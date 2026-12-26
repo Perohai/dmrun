@@ -5449,3 +5449,69 @@ fn client_images_alpha_inheritance_visible_invisible_vis_contents_and_screen() {
     let v2 = next_view(&mut vm);
     assert!(find_atom(v2["atoms"].as_array().unwrap(), img_invis_inherit).unwrap()[5].get("a").is_none());
 }
+
+#[test]
+fn mouse_drag_pointer_wire_view_and_runtime_mutation_delta() {
+    let dir = tempfile::tempdir().unwrap();
+    let dme = dir.path().join("dp_wire.dme");
+    std::fs::write(
+        &dme,
+        r#"
+/world
+    maxx = 5
+    maxy = 5
+    maxz = 1
+    view = 2
+/turf
+    icon = 'floor.dmi'
+    mouse_drag_pointer = MOUSE_ACTIVE_POINTER
+/obj/static_prop
+    icon = 'prop.dmi'
+    mouse_drag_pointer = 0
+/obj/item/tool
+    icon = 'tool.dmi'
+    mouse_drag_pointer = MOUSE_ACTIVE_POINTER
+/mob/Login()
+    ..()
+    loc = locate(3, 3, 1)
+    mouse_drag_pointer = MOUSE_ACTIVE_POINTER
+"#,
+    )
+    .unwrap();
+    let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+    let mut vm = Vm::new(ctx, tree, dir.path().into(), Default::default());
+    vm.boot(&[]).unwrap();
+    let tile = *vm.grid.get(&(3, 3, 1)).unwrap();
+    let prop = vm.instantiate(vm.find_type("/obj/static_prop").unwrap()).unwrap();
+    vm.relocate(prop, Some(tile));
+    let tool = vm.instantiate(vm.find_type("/obj/item/tool").unwrap()).unwrap();
+    vm.relocate(tool, Some(tile));
+    let peer = join(&mut vm, "DragTester", false);
+
+    let next_view = |vm: &mut Vm| -> serde_json::Value {
+        vm.send_views();
+        let wire = peer.rx.try_iter().find(|w| w.starts_with("{\"t\":\"view\"")).unwrap();
+        serde_json::from_str(&wire).unwrap()
+    };
+    let find_atom = |v: &serde_json::Value, id: ObjId| {
+        v["atoms"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r[0].as_u64() == Some(u64::from(id.0)))
+            .cloned()
+            .unwrap()
+    };
+
+    let v0 = next_view(&mut vm);
+    assert!(find_atom(&v0, tile)[5].get("dp").is_none(), "turf must never emit dp");
+    assert!(find_atom(&v0, prop)[5].get("dp").is_none(), "static_prop with mouse_drag_pointer=0 omits dp");
+    assert_eq!(find_atom(&v0, tool)[5]["dp"], 1, "draggable tool emits dp=1");
+
+    // Mutate mouse_drag_pointer at runtime: view row proof/cache must invalidate and update wire dp.
+    vm.set_var(&Value::Ref(prop), "mouse_drag_pointer", Value::Num(1.0)).unwrap();
+    vm.set_var(&Value::Ref(tool), "mouse_drag_pointer", Value::Num(0.0)).unwrap();
+    let v1 = next_view(&mut vm);
+    assert_eq!(find_atom(&v1, prop)[5]["dp"], 1, "runtime enable of mouse_drag_pointer must update wire view");
+    assert!(find_atom(&v1, tool)[5].get("dp").is_none(), "runtime disable of mouse_drag_pointer must clear wire dp");
+}

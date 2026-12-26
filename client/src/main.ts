@@ -108,6 +108,7 @@ import type { SlowFrameStages, SocketReceipt } from './movement-telemetry.js';
 import { MapFrameMotion, snapTexel, relativeTexel, viewStepMap } from './map-frame-motion.js';
 import { bindChatHistory, bindCommandBar } from './command-panel.js';
 import { GameInput, isCompositionKey, macroCommand, mouseButton, screenLoc } from './input.js';
+import { normalizeCursorSpec } from './map-cursor.js';
 
 export { mapOverlayControls, controlBox } from './skin.js';
 
@@ -729,8 +730,10 @@ class Game extends InGameShellController {
   private input!: GameInput;
   private pendingPings = new Map<number, number>();
   private lastPongAt: number | null = null;
-  mousePress: { button: 'left' | 'right' | 'middle'; x: number; y: number; dragging: boolean; pointerId: number; readonly source: ReturnType<Game['hit']> } | null = null;
+  mousePress: { button: 'left' | 'right' | 'middle'; x: number; y: number; downAt: number; dragging: boolean; previewReady: boolean; pointerId: number; readonly source: ReturnType<Game['hit']> } | null = null;
   private dragPreview?: { ghost: HTMLCanvasElement; offsetX: number; offsetY: number };
+  private hasCustomMapCursor = false;
+  private dragGhostEnabled = true;
   devtools: DevTools;
   suppressClick = false;
   suppressDblClick = false;
@@ -764,6 +767,7 @@ class Game extends InGameShellController {
     super(new WebGameHostAdapter(document, msg => this.send(msg)));
     this.replayMode = replay;
     this.playerKey = key;
+    this.dragGhostEnabled = this.settings.display.dragGhost !== false;
     const search = this.search;
     this.startWebGPU();
     // Prefer the page origin so a single reverse-proxied port serves both.
@@ -1008,6 +1012,7 @@ class Game extends InGameShellController {
         this.devtools.setNetworkRtt(null);
         this.cancelMousePress();
         this.input.dispose();
+        this.hasCustomMapCursor = false;
         void this.mapCursor.set(null);
         unsubscribe();
         if (retryDelta) reconnectGame(key);
@@ -1124,6 +1129,7 @@ class Game extends InGameShellController {
       this.lastPipelineOps = null;
     }
     this.settings = settings;
+    this.setDragGhostEnabled(settings.display.dragGhost !== false);
     this.updateListener(this.view ?? undefined, performance.now());
     if (rescale) this.fitCanvas();
   }
@@ -1260,6 +1266,7 @@ class Game extends InGameShellController {
     this.cancelMousePress();
     this.verbMenu.close();
     this.skinActionRowCtl?.close();
+    this.hasCustomMapCursor = false;
     void this.mapCursor.set(null);
     this.hovered = 0;
     this.lastMoveSent = undefined;
@@ -1400,7 +1407,10 @@ class Game extends InGameShellController {
         this.updateListener(m, now);
         if (!previous && this.devtools.movement) this.send({ t: 'movement_trace', enabled: true, transportCapture: this.devtools.movement.transportCapture });
         this.rememberDepartingSurfaces(m);
-        if (this.dragPreview && previous?.mobId !== m.mobId) this.clearDragPreview();
+        if (previous?.mobId !== m.mobId) {
+          if (this.mousePress) this.mousePress.previewReady = false;
+          if (this.dragPreview) this.clearDragPreview();
+        }
         // Identical rows cannot add atlas paths, so skip both the scan and layout.
         if (previous && !m.edgeForget?.length && m.atoms === previous.atoms && m.screen === previous.screen &&
             m.cx === previous.cx && m.cy === previous.cy && m.cz === previous.cz && m.eyeId === previous.eyeId && m.eyeMount === previous.eyeMount &&
@@ -1487,9 +1497,13 @@ class Game extends InGameShellController {
       case 'locale':
         if (m.locale === 'en' || m.locale === 'zh-Hans') setLocale(m.locale);
         break;
-      case 'map_cursor':
+      case 'map_cursor': {
+        const custom = normalizeCursorSpec(m.cursor) !== null;
+        this.hasCustomMapCursor = custom;
+        if (custom) this.clearDragPreview();
         void this.mapCursor.set(m.cursor);
         break;
+      }
       case 'clock':
         this.clock = { wt: m.wt, at: performance.now() };
         if (this.replayMode && m.wt !== this.replayAnimLastWt) {
@@ -3235,8 +3249,66 @@ class Game extends InGameShellController {
     return { image: tint(ic.img, frame % cols * w, Math.floor(frame / cols) * h, w, h, op.colors), sw: w, sh: h };
   }
 
+  setDragGhostEnabled(enabled: boolean): void {
+    this.dragGhostEnabled = enabled;
+    if (!enabled) this.clearDragPreview();
+  }
+
+  private isDragGhostEnabled(): boolean {
+    return this.dragGhostEnabled && this.settings.display.dragGhost !== false;
+  }
+
+  private appReportsDragPointer(app: App | undefined, depth = 0): boolean {
+    if (!app) return false;
+    if (app.dp !== undefined) return true;
+    if (depth >= 8) return false;
+    return Boolean(
+      app.o?.some(c => this.appReportsDragPointer(c, depth + 1)) ||
+      app.u?.some(c => this.appReportsDragPointer(c, depth + 1)),
+    );
+  }
+
+  private findVisDragPointer(app: App | undefined, targetId: number, depth = 0): number | undefined {
+    if (!app) return undefined;
+    if (app.vi === targetId) return app.dp;
+    if (depth >= 8) return undefined;
+    for (const list of [app.o, app.u]) {
+      if (!list) continue;
+      for (const child of list) {
+        const found = this.findVisDragPointer(child, targetId, depth + 1);
+        if (found !== undefined) return found;
+      }
+    }
+    return undefined;
+  }
+
   private canPreviewDrag(source: NonNullable<ReturnType<Game['hit']>>): boolean {
-    if (source.op.grid) return false;
+    if (!this.isDragGhostEnabled() || this.hasCustomMapCursor || source.op.grid) return false;
+    const targetId = source.op.hitId ?? source.id;
+    let dp: number | undefined;
+    if (source.op.screen) {
+      dp = this.view?.screen.find(s => s[0] === targetId)?.[3]?.dp;
+      if (dp === undefined && this.view) {
+        for (const s of this.view.screen) {
+          dp = this.findVisDragPointer(s[3], targetId);
+          if (dp !== undefined) break;
+        }
+      }
+    } else {
+      dp = this.view?.atoms.find(a => a[0] === targetId)?.[5]?.dp;
+      if (dp === undefined && this.view) {
+        for (const a of this.view.atoms) {
+          dp = this.findVisDragPointer(a[5], targetId);
+          if (dp !== undefined) break;
+        }
+      }
+    }
+    if (dp !== undefined) return dp !== 0 && (source.op.mo ?? 1) > 0;
+    const viewHasDp = Boolean(
+      this.view?.atoms.some(a => this.appReportsDragPointer(a[5])) ||
+      this.view?.screen.some(s => this.appReportsDragPointer(s[3])),
+    );
+    if (viewHasDp) return false;
     if (source.op.screen) return (source.op.mo ?? 1) > 0;
     if (source.id === this.view?.mobId) return true;
     const row = this.view?.atoms.find(a => a[0] === source.id);
@@ -3375,6 +3447,7 @@ class Game extends InGameShellController {
       this.suppressClick = false;
       this.suppressDblClick = false;
       let source = this.sendMouse(e, 'mouse_down', button);
+      let previewReady = false;
       if (source && button === 'left' && this.canPreviewDrag(source)) {
         // Animation can update the drawn slots before the drag threshold is reached.
         const { op: root, id, ops } = source;
@@ -3385,17 +3458,22 @@ class Game extends InGameShellController {
           (id === root.id || op.hitId === id) &&
           (op.groupAnchor || (op.mo !== 0 && planeModes.get(op.plane) !== 'transparent')));
         source = { ...source, op: { ...root }, ops: members.map(op => ({ ...op })) };
+        previewReady = true;
       }
-      this.mousePress = { button, x: e.clientX, y: e.clientY, dragging: false, pointerId: e.pointerId, source };
+      this.mousePress = { button, x: e.clientX, y: e.clientY, downAt: performance.now(), dragging: false, previewReady, pointerId: e.pointerId, source };
     });
     window.addEventListener('pointermove', (e) => {
       const press = this.mousePress;
       if (!press?.source || e.pointerId !== press.pointerId) return;
+      const dist = Math.hypot(e.clientX - press.x, e.clientY - press.y);
       if (!press.dragging) {
-        if (Math.hypot(e.clientX - press.x, e.clientY - press.y) < (press.button === 'left' ? 6 : 3)) return;
+        if (dist < (press.button === 'left' ? 6 : 3)) return;
         press.dragging = true;
         document.body.classList.add('map-dragging');
-        if (press.button === 'left' && this.canPreviewDrag(press.source)) {
+      }
+      if (press.dragging && press.button === 'left' && press.previewReady && !this.dragPreview &&
+          !this.hasCustomMapCursor && this.isDragGhostEnabled() && this.canPreviewDrag(press.source)) {
+        if (press.source.op.screen || (dist >= 12 && (performance.now() - press.downAt) >= 80)) {
           this.startDragPreview(press.source);
         }
       }

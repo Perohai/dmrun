@@ -602,6 +602,20 @@ fn fits_u8_exact(v: f32) -> Option<u8> {
 
 // ── Canonical DMRB v1 Encoder ────────────────────────────────────────────────
 
+fn encode_app_complex_extra(app: &App) -> Option<String> {
+    if app.gs.is_none() && app.dp.is_none() {
+        return None;
+    }
+    let mut extra = serde_json::Map::new();
+    if let Some(gs) = app.gs {
+        extra.insert("gs".to_string(), serde_json::json!(gs));
+    }
+    if let Some(dp) = app.dp {
+        extra.insert("dp".to_string(), Value::Number(dp.into()));
+    }
+    Some(Value::Object(extra).to_string())
+}
+
 fn collect_app_strings(
     app: &App,
     overlay_refs: Option<&[DmrbLayerRef]>,
@@ -642,6 +656,9 @@ fn collect_app_strings(
     }
     if let Some(p) = &app.particles {
         let s = serde_json::to_string(p).map_err(|e| format!("encode particles: {e}"))?;
+        pool.intern(&s);
+    }
+    if let Some(s) = encode_app_complex_extra(app) {
         pool.intern(&s);
     }
     if let Some(refs) = overlay_refs {
@@ -773,7 +790,7 @@ fn write_app(
         | u8::from(app.an.is_some()) * COMPLEX_ANIM_TRACKS
         | u8::from(app.anim_slice.is_some()) * COMPLEX_ANIM_SLICE
         | u8::from(app.particles.is_some()) * COMPLEX_PARTICLES
-        | u8::from(app.gs.is_some()) * COMPLEX_EXTRA;
+        | u8::from(app.gs.is_some() || app.dp.is_some()) * COMPLEX_EXTRA;
     if complex_mask != 0 {
         ext |= EXT_COMPLEX;
     }
@@ -928,8 +945,7 @@ fn write_app(
                 let s = serde_json::to_string(p).map_err(|e| format!("encode particles: {e}"))?;
                 write_var_u32(out, pool.intern(&s));
             }
-            if let Some(gs) = app.gs {
-                let s = serde_json::json!({ "gs": gs }).to_string();
+            if let Some(s) = encode_app_complex_extra(app) {
                 write_var_u32(out, pool.intern(&s));
             }
         }
@@ -1865,6 +1881,18 @@ fn read_app(
                         .filter(|f| f.is_finite())
                     {
                         app.gs = Some(gs as f32);
+                    }
+                    if let Some(dp) = map.get("dp").and_then(|v| {
+                        v.as_u64()
+                            .map(|n| n.min(u64::from(u8::MAX)) as u8)
+                            .or_else(|| v.as_bool().map(u8::from))
+                            .or_else(|| {
+                                v.as_f64()
+                                    .filter(|f| f.is_finite() && *f >= 0.0)
+                                    .map(|f| f.round().min(255.0) as u8)
+                            })
+                    }) {
+                        app.dp = Some(dp);
                     }
                 }
             }
@@ -3118,5 +3146,98 @@ mod tests {
         packet.truncate(n);
         packet.extend([0xe2, 4, 0, 65]);
         assert!(decode_dmrb_frame(&packet, &mut ViewAppearances::new()).is_err());
+    }
+
+    #[test]
+    fn dmrb_app_dp_and_gs_round_trip_in_complex_extra() {
+        let app_dp_only = App {
+            i: Some("icons/obj/items.dmi".into()),
+            s: Some("toolbox".into()),
+            dp: Some(1),
+            ..Default::default()
+        };
+        let app_dp_and_gs = App {
+            i: Some("icons/mob/human.dmi".into()),
+            s: Some("body".into()),
+            gs: Some(8.0),
+            dp: Some(1),
+            ..Default::default()
+        };
+        let app_no_dp = App {
+            i: Some("icons/turf/walls.dmi".into()),
+            s: Some("metal".into()),
+            ..Default::default()
+        };
+        let spec = DmrbFrameSpec {
+            is_delta: false,
+            reset_cache: true,
+            pipeline: true,
+            cx: 5,
+            cy: 5,
+            rx: 2,
+            ry: 2,
+            atoms: vec![
+                DmrbAtomSpec {
+                    id: 101,
+                    x: 5,
+                    y: 5,
+                    rank: 1,
+                    name: "toolbox".into(),
+                    app: DmrbAppRef::Inline(app_dp_only.clone()),
+                    glide: None,
+                    loc: None,
+                    anchor_x: None,
+                    anchor_y: None,
+                    loc_mouse: None,
+                    loc_plane: None,
+                },
+                DmrbAtomSpec {
+                    id: 102,
+                    x: 5,
+                    y: 5,
+                    rank: 2,
+                    name: "crew".into(),
+                    app: DmrbAppRef::Inline(app_dp_and_gs.clone()),
+                    glide: None,
+                    loc: None,
+                    anchor_x: None,
+                    anchor_y: None,
+                    loc_mouse: None,
+                    loc_plane: None,
+                },
+                DmrbAtomSpec {
+                    id: 103,
+                    x: 6,
+                    y: 5,
+                    rank: 1,
+                    name: "wall".into(),
+                    app: DmrbAppRef::Inline(app_no_dp.clone()),
+                    glide: None,
+                    loc: None,
+                    anchor_x: None,
+                    anchor_y: None,
+                    loc_mouse: None,
+                    loc_plane: None,
+                },
+            ],
+            screen: vec![DmrbScreenSpec {
+                id: 201,
+                screen_loc: "1,1".into(),
+                name: "slot".into(),
+                app: DmrbAppRef::Inline(app_dp_only),
+            }],
+            ..Default::default()
+        };
+        for compress in [false, true] {
+            let bytes = encode_dmrb_frame(&spec, compress).expect("encode dp frame");
+            let mut apps = ViewAppearances::new();
+            let decoded = decode_dmrb_frame(&bytes, &mut apps).expect("decode dp frame");
+            assert_eq!(decoded.atoms[0].app.dp, Some(1));
+            assert_eq!(decoded.atoms[0].app.gs, None);
+            assert_eq!(decoded.atoms[1].app.dp, Some(1));
+            assert_eq!(decoded.atoms[1].app.gs, Some(8.0));
+            assert_eq!(decoded.atoms[2].app.dp, None);
+            assert_eq!(decoded.screen[0].app.dp, Some(1));
+        }
     }
 }

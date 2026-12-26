@@ -119,6 +119,7 @@ pub struct RenderSettings {
     pub vsync: bool,
     pub max_fps: u32,
     pub smooth_camera: bool,
+    pub drag_ghost: bool,
     pub anti_aliasing: AntiAliasingMode,
     pub bloom: BloomLevel,
     pub tonemap: TonemapMode,
@@ -151,6 +152,7 @@ impl RenderSettings {
             vsync: true,
             max_fps: 0,
             smooth_camera: true,
+            drag_ghost: true,
             anti_aliasing: if ultra {
                 AntiAliasingMode::Smaa
             } else if enhanced {
@@ -193,6 +195,7 @@ impl RenderSettings {
             vsync: self.vsync,
             max_fps: self.max_fps,
             smooth_camera: self.smooth_camera,
+            drag_ghost: self.drag_ghost,
             resolution_scale: if preset == GraphicsPreset::Performance {
                 self.resolution_scale.min(1.0)
             } else {
@@ -287,6 +290,8 @@ struct SavedSettings {
     max_fps: Option<u32>,
     #[serde(alias = "smoothCamera")]
     smooth_camera: Option<bool>,
+    #[serde(alias = "dragGhost")]
+    drag_ghost: Option<bool>,
     #[serde(alias = "antiAliasing")]
     anti_aliasing: Option<AntiAliasingMode>,
     bloom: Option<BloomLevel>,
@@ -326,6 +331,7 @@ impl From<SavedSettings> for RenderSettings {
             vsync,
             max_fps,
             smooth_camera,
+            drag_ghost,
             anti_aliasing,
             bloom,
             tonemap,

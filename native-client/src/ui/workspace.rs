@@ -107,6 +107,8 @@ pub struct WorkspaceState {
     pub skin_tree: ClientSkinTree,
     pub user_dock_width: Option<f32>,
     active_drag: Option<ActiveDrag>,
+    has_custom_map_cursor: bool,
+    drag_ghost_enabled: bool,
     images: WorkspaceImages,
     browse_documents: LruCache<String, (String, Vec<ChatSegment>)>,
     http_origin: Option<String>,
@@ -169,6 +171,8 @@ impl WorkspaceState {
             last_viewport_logical: Vec2::new(800.0, 600.0),
             skin_tree: ClientSkinTree::new(),
             active_drag: None,
+            has_custom_map_cursor: false,
+            drag_ghost_enabled: true,
             user_dock_width: None,
             http_origin: None,
             cache_scope: None,
@@ -187,6 +191,7 @@ impl WorkspaceState {
         self.total_wire_bytes = 0;
         self.total_inflated_bytes = 0;
         self.active_drag = None;
+        self.has_custom_map_cursor = false;
         self.last_map_rect = None;
         self.last_stage_rect = None;
         self.images = WorkspaceImages::default();
@@ -3713,6 +3718,9 @@ struct ActiveDrag {
     preview: Option<egui::TextureHandle>,
     asset_revision: Option<u64>,
     start_pos: Pos2,
+    start_ms: f64,
+    is_screen: bool,
+    can_preview: bool,
     button: &'static str,
     dragging: bool,
     target: MapTarget,
@@ -3725,6 +3733,12 @@ impl WorkspaceState {
     }
     pub fn set_cache_scope(&mut self, scope: Option<String>) {
         self.cache_scope = scope;
+    }
+    pub fn set_has_custom_map_cursor(&mut self, active: bool) {
+        self.has_custom_map_cursor = active;
+    }
+    pub fn set_drag_ghost_enabled(&mut self, enabled: bool) {
+        self.drag_ghost_enabled = enabled;
     }
     pub fn is_dragging(&self) -> bool {
         self.active_drag.as_ref().is_some_and(|d| d.dragging)
@@ -3773,9 +3787,24 @@ impl WorkspaceState {
         Some(found.label)
     }
 
+    #[cfg(test)]
     fn begin_drag(
         &mut self,
         pos: Pos2,
+        target: MapTarget,
+        button: &'static str,
+        view: Option<&DecodedView>,
+        ops: &[crate::scene::DrawOp],
+        actions: &mut Vec<WorkspaceAction>,
+    ) {
+        self.begin_drag_at(pos, 0.0, target, button, view, ops, actions);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn begin_drag_at(
+        &mut self,
+        pos: Pos2,
+        start_ms: f64,
         target: MapTarget,
         button: &'static str,
         view: Option<&DecodedView>,
@@ -3793,6 +3822,19 @@ impl WorkspaceState {
             })
             .cloned()
             .unwrap_or_default();
+        let root_op = ops
+            .iter()
+            .rev()
+            .find(|op| !op.group_anchor && op.hit_id.unwrap_or(op.id) == id);
+        let is_screen = root_op.map_or_else(
+            || view.is_some_and(|v| v.screen.iter().any(|s| s.id == id)),
+            |op| op.screen,
+        );
+        let hit_mouse_opacity = root_op.map_or(1, |op| op.mouse_opacity);
+        let can_preview = button == "left"
+            && view.is_some_and(|v| {
+                crate::scene::flatten::can_preview_drag(v, id, is_screen, hit_mouse_opacity)
+            });
         // The hit-test list already contains the ordered base, underlays and app.o overlays
         // with inherited icon states, directions, pixel offsets, alpha and colour matrices.
         let layers = ops
@@ -3808,6 +3850,9 @@ impl WorkspaceState {
             preview: None,
             asset_revision: None,
             start_pos: pos,
+            start_ms,
+            is_screen,
+            can_preview,
             button,
             dragging: false,
             target,
@@ -3941,8 +3986,9 @@ impl WorkspaceState {
                     if pressed && self.active_drag.is_none() && inside(pos) {
                         let hit = target(pos, modifiers);
                         // Collect appearance layers only on press, from the same ordered scene as the hit.
-                        self.begin_drag(
+                        self.begin_drag_at(
                             pos,
+                            now_ms,
                             hit,
                             wire,
                             view,
@@ -3980,8 +4026,19 @@ impl WorkspaceState {
                 _ => {}
             }
         }
-        if let (Some(d), Some(pos)) = (self.active_drag.as_mut().filter(|d| d.dragging), cursor) {
-            d.paint(ui, pos, assets, time_ds);
+        if !self.has_custom_map_cursor && self.drag_ghost_enabled {
+            if let (Some(d), Some(pos)) = (self.active_drag.as_mut().filter(|d| d.dragging), cursor)
+            {
+                let reveal_ready = d.can_preview
+                    && (d.is_screen
+                        || (pos.distance(d.start_pos)
+                            >= crate::scene::flatten::WORLD_DRAG_GHOST_THRESHOLD_PX as f32
+                            && (now_ms - d.start_ms)
+                                >= crate::scene::flatten::WORLD_DRAG_GHOST_DELAY_MS));
+                if reveal_ready {
+                    d.paint(ui, pos, assets, time_ds);
+                }
+            }
         }
     }
 

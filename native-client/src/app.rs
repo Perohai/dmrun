@@ -1900,6 +1900,7 @@ pub struct DmrunApp {
     bg_wake_queued: Arc<AtomicBool>,
     stage_rect: Option<StageRectInfo>,
     stage_pointer: StagePointerState,
+    has_custom_map_cursor: bool,
     hit_test_cache: HitTestCache,
     last_status_push: Instant,
     last_view_meta: Option<(u32, u32)>,
@@ -2142,6 +2143,7 @@ impl DmrunApp {
         let mut workspace = WorkspaceState::new();
         workspace.locale = UiLocale::from_code(&config.locale);
         workspace.developer_mode = config.developer_mode;
+        workspace.set_drag_ghost_enabled(config.render.drag_ghost);
         let (pending_font_tx, pending_font_rx) = std::sync::mpsc::channel();
         let initial_screen = if launch_opts.is_game_window_mode() {
             AppScreen::Workspace
@@ -2211,6 +2213,7 @@ impl DmrunApp {
             bg_wake_queued: Arc::new(AtomicBool::new(false)),
             stage_rect: None,
             stage_pointer: StagePointerState::default(),
+            has_custom_map_cursor: false,
             hit_test_cache: HitTestCache::new(),
             last_status_push: Instant::now(),
             last_view_meta: None,
@@ -4318,6 +4321,7 @@ impl DmrunApp {
             ..WsConnectOptions::default()
         };
 
+        self.has_custom_map_cursor = false;
         self.workspace.reset_for_connection(title.clone());
         self.workspace
             .set_http_origin(Some(endpoint.http_base.clone()));
@@ -5040,6 +5044,14 @@ impl DmrunApp {
         self.disconnect_inner(true);
     }
 
+    fn apply_map_cursor_state(&mut self, active: bool) {
+        self.has_custom_map_cursor = active;
+        self.workspace.set_has_custom_map_cursor(active);
+        if active && self.stage_pointer.drag_ghost.take().is_some() {
+            self.swapchain_dirty = true;
+        }
+    }
+
     fn reset_round_state(&mut self) {
         self.auto_save_session_replay_if_enabled();
         if self.replay.recording() {
@@ -5068,6 +5080,8 @@ impl DmrunApp {
         self.pending_flicks.clear();
         self.pending_animates.clear();
         self.stage_pointer = StagePointerState::default();
+        self.has_custom_map_cursor = false;
+        self.workspace.set_has_custom_map_cursor(false);
         self.last_view_meta = None;
         self.last_skin_packet = None;
         self.submaps_dirty = false;
@@ -6170,8 +6184,10 @@ impl DmrunApp {
                         self.view_rev = self.view_rev.wrapping_add(1);
                     }
                 }
-                SessionEvent::MapCursor(_)
-                | SessionEvent::ContextMenu(_)
+                SessionEvent::MapCursor(cursor) => {
+                    self.apply_map_cursor_state(cursor.is_some());
+                }
+                SessionEvent::ContextMenu(_)
                 | SessionEvent::Measure(_)
                 | SessionEvent::RenderIcon(_)
                 | SessionEvent::ReloadSkin { .. }
@@ -6943,6 +6959,13 @@ impl DmrunApp {
                             self.config.refresh_shared_from_default();
                             self.workspace.locale = UiLocale::from_code(&self.config.locale);
                             self.camera.smooth_camera = self.config.render.smooth_camera;
+                            self.workspace
+                                .set_drag_ghost_enabled(self.config.render.drag_ghost);
+                            if !self.config.render.drag_ghost
+                                && self.stage_pointer.drag_ghost.take().is_some()
+                            {
+                                self.swapchain_dirty = true;
+                            }
                             self.audio.update_mixer(&self.config.audio);
                         }
                         self.push_settings_state();
@@ -7227,10 +7250,24 @@ impl DmrunApp {
                     {
                         drag.dragging = true;
                     }
-                    if drag.dragging {
+                    if self.has_custom_map_cursor || !self.config.render.drag_ghost {
+                        if self.stage_pointer.drag_ghost.take().is_some() {
+                            self.swapchain_dirty = true;
+                        }
+                    } else if drag.dragging {
                         if let Some(ghost) = self.stage_pointer.drag_ghost.as_mut() {
                             ghost.update_cursor([point.x.get(), point.y.get()]);
-                            ghost.activate();
+                            if !ghost.is_active() {
+                                let dist_css = (x - drag.start_x).hypot(y - drag.start_y);
+                                let dist_logical = f64::from(
+                                    (point.x.get() - drag.start_logical[0])
+                                        .hypot(point.y.get() - drag.start_logical[1]),
+                                );
+                                let elapsed_ms = (now_ms - drag.press_started_ms).max(0.0);
+                                if ghost.can_activate(dist_css, dist_logical, elapsed_ms) {
+                                    ghost.activate();
+                                }
+                            }
                         }
                     }
                     if drag.dragging
@@ -7330,7 +7367,7 @@ impl DmrunApp {
                     }
                     return;
                 }
-                if button == 0 {
+                if button == 0 && self.config.render.drag_ghost && !self.has_custom_map_cursor {
                     if let (Some(h), Some(view)) = (hit.as_ref(), self.current_view.as_ref()) {
                         let ops = self.hit_test_cache.get_ops(
                             view,
@@ -7395,6 +7432,7 @@ impl DmrunApp {
                     start_x: x,
                     start_y: y,
                     start_logical: [point.x.get(), point.y.get()],
+                    press_started_ms: now_ms,
                     dragging: false,
                     last_drag_ms: f64::NEG_INFINITY,
                     last_target: (id, ix, iy, sl.clone()),
@@ -9093,6 +9131,11 @@ impl DmrunApp {
                     matches!(self.config.render.preset, GraphicsPreset::Performance);
             }
             self.camera.smooth_camera = self.config.render.smooth_camera;
+            self.workspace
+                .set_drag_ghost_enabled(self.config.render.drag_ghost);
+            if !self.config.render.drag_ghost && self.stage_pointer.drag_ghost.take().is_some() {
+                self.swapchain_dirty = true;
+            }
             self.workspace.developer_mode = self.config.developer_mode;
             self.audio.update_mixer(&self.config.audio);
             let updated_eff_max_fps =
@@ -11660,6 +11703,14 @@ impl HeadlessAgentRuntime {
                     matches!(self.app.config.render.preset, GraphicsPreset::Ultra);
             }
             self.app.camera.smooth_camera = self.app.config.render.smooth_camera;
+            self.app
+                .workspace
+                .set_drag_ghost_enabled(self.app.config.render.drag_ghost);
+            if !self.app.config.render.drag_ghost
+                && self.app.stage_pointer.drag_ghost.take().is_some()
+            {
+                self.app.swapchain_dirty = true;
+            }
             self.app.audio.update_mixer(&self.app.config.audio);
         }
         for act in launcher_actions {
@@ -13651,6 +13702,113 @@ mod tests {
     }
 
     #[test]
+    fn map_cursor_and_drag_ghost_setting_control_stage_drag_ghost() {
+        let opts = LaunchOptions {
+            headless_gpu: true,
+            ..Default::default()
+        };
+        let mut app = DmrunApp::new(opts).expect("init app");
+        app.config = AppConfig::default();
+        assert!(app.config.render.drag_ghost);
+        assert!(!app.has_custom_map_cursor);
+
+        let item = AtomRow {
+            id: 50,
+            x: 5,
+            y: 5,
+            rank: 1,
+            name: "Toolbox".into(),
+            app: Arc::new(App {
+                i: Some("icons/obj/storage.dmi".into()),
+                s: Some("red".into()),
+                dp: Some(1),
+                ..Default::default()
+            }),
+            glide: None,
+            loc: None,
+            anchor_x: None,
+            anchor_y: None,
+            loc_mouse: None,
+            loc_plane: None,
+        };
+        let view = DecodedView {
+            is_delta: false,
+            mob_id: Some(1),
+            eye_id: Some(1),
+            eye_step: None,
+            eye_pixel: [0.0, 0.0],
+            client_anim: None,
+            eye_glide: None,
+            eye_mount: None,
+            sight_shade: None,
+            sight_opaque: None,
+            ack_seq: None,
+            eye_step_frac: None,
+            sight_solid_opaque: None,
+            visible_lights: None,
+            sight_turf_opaque: None,
+            sight_flags: 0,
+            cx: 5,
+            cy: 5,
+            cz: Some(1),
+            rx: 2,
+            ry: 2,
+            wt: Some(10.0),
+            tl: 0.5,
+            pipeline: true,
+            atoms: vec![item],
+            screen: Vec::new(),
+        };
+        let ops = crate::scene::build_hit_test_ops(&view);
+        let capture = || {
+            let mut g = crate::scene::flatten::DragGhostState::capture_from_ops(
+                &view,
+                &ops,
+                50,
+                false,
+                0,
+                2.0,
+                [16.0, 16.0],
+                |op| [op.px, op.py],
+            )
+            .expect("dp=1 item captures drag ghost");
+            g.activate();
+            g
+        };
+
+        // Custom map cursor (e.g. weapon reticle) immediately clears active drag ghost.
+        app.stage_pointer.drag_ghost = Some(capture());
+        app.swapchain_dirty = false;
+        app.apply_map_cursor_state(true);
+        assert!(app.has_custom_map_cursor);
+        assert!(app.stage_pointer.drag_ghost.is_none());
+        assert!(app.swapchain_dirty);
+
+        // Clearing map cursor restores eligibility.
+        app.apply_map_cursor_state(false);
+        assert!(!app.has_custom_map_cursor);
+
+        // Disabling render.dragGhost via settings_bridge clears active ghost and persists.
+        app.stage_pointer.drag_ghost = Some(capture());
+        app.swapchain_dirty = false;
+        let mut ws_actions = Vec::new();
+        app.apply_settings_patch(
+            &serde_json::json!({ "render": { "dragGhost": false } }),
+            &mut ws_actions,
+        );
+        assert!(!app.config.render.drag_ghost);
+        assert!(app.stage_pointer.drag_ghost.is_none());
+        assert!(app.swapchain_dirty);
+
+        // Re-enabling via snake_case alias works too.
+        app.apply_settings_patch(
+            &serde_json::json!({ "render": { "drag_ghost": true } }),
+            &mut ws_actions,
+        );
+        assert!(app.config.render.drag_ghost);
+    }
+
+    #[test]
     fn ensure_embed_query_param_preserves_hash_and_avoids_duplicates() {
         assert_eq!(
             ensure_embed_query_param("http://127.0.0.1:8400/#atelier"),
@@ -15062,6 +15220,7 @@ mod tests {
                 start_x: 100.0,
                 start_y: 100.0,
                 start_logical: [50.0, 50.0],
+                press_started_ms: 0.0,
                 dragging,
                 last_drag_ms: f64::NEG_INFINITY,
                 last_target: (42, 16, 16, "8:16,8:16".into()),
@@ -15128,6 +15287,7 @@ mod tests {
             start_x: 100.0,
             start_y: 100.0,
             start_logical: [50.0, 50.0],
+            press_started_ms: 0.0,
             dragging: false,
             last_drag_ms: f64::NEG_INFINITY,
             last_target: (42, 16, 16, "8:16,8:16".into()),
@@ -15269,6 +15429,7 @@ mod tests {
                 start_x: 100.0,
                 start_y: 100.0,
                 start_logical: [50.0, 50.0],
+                press_started_ms: 0.0,
                 dragging,
                 last_drag_ms: f64::NEG_INFINITY,
                 last_target: (500, 14, 18, "8:14,8:18".into()),

@@ -54,6 +54,7 @@ impl DmrunApp {
                 "preset": self.config.render.preset,
                 "resolutionScale": self.config.render.resolution_scale,
                 "smoothCamera": self.config.render.smooth_camera,
+                "dragGhost": self.config.render.drag_ghost,
                 "antiAliasing": self.config.render.anti_aliasing,
                 "bloom": self.config.render.bloom, "tonemap":self.config.render.tonemap,
                 "scalingMode":self.config.render.scaling_mode,
@@ -293,6 +294,17 @@ impl DmrunApp {
                 self.camera.smooth_camera = v;
             }
             if let Some(v) = render
+                .get("dragGhost")
+                .or_else(|| render.get("drag_ghost"))
+                .and_then(serde_json::Value::as_bool)
+            {
+                self.config.render.drag_ghost = v;
+                self.workspace.set_drag_ghost_enabled(v);
+                if !v && self.stage_pointer.drag_ghost.take().is_some() {
+                    self.swapchain_dirty = true;
+                }
+            }
+            if let Some(v) = render
                 .get("antiAliasing")
                 .or_else(|| render.get("anti_aliasing"))
                 .and_then(crate::render::settings::parse_aa)
@@ -482,6 +494,11 @@ impl DmrunApp {
         self.workspace.locale = UiLocale::from_code(&self.config.locale);
         self.workspace.developer_mode = self.config.developer_mode;
         self.camera.smooth_camera = self.config.render.smooth_camera;
+        self.workspace
+            .set_drag_ghost_enabled(self.config.render.drag_ghost);
+        if !self.config.render.drag_ghost && self.stage_pointer.drag_ghost.take().is_some() {
+            self.swapchain_dirty = true;
+        }
         if self.config.render.vsync != prev_vsync
             || effective_swapchain_vsync(self.config.render.vsync, self.config.render.max_fps)
                 != prev_effective_vsync

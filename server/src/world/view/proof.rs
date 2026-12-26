@@ -6,7 +6,10 @@ use crate::appearance::{AppearanceDir, APPEARANCE_VAR_SYMS, FILTER_FIELDS, MAX_D
 fn appearance_field(k: Sym) -> bool {
     ((sym::ICON.0..=sym::UNDERLAYS.0).contains(&k.0)
         && !matches!(k, sym::NAME | sym::DESC | sym::SCREEN_LOC | sym::GENDER | sym::SUFFIX))
-        || matches!(k, sym::STEP_X | sym::STEP_Y | sym::FILTERS | sym::PARTICLES | sym::VIS_CONTENTS)
+        || matches!(
+            k,
+            sym::STEP_X | sym::STEP_Y | sym::FILTERS | sym::PARTICLES | sym::VIS_CONTENTS | sym::MOUSE_DRAG_POINTER
+        )
 }
 
 fn scalar(v: &Value) -> bool {
@@ -307,13 +310,14 @@ impl Dependencies {
                 self.child_animations.push((id, tracks.into_boxed_slice()));
             }
         }
-        for &k in APPEARANCE_VAR_SYMS.iter().chain(&[sym::STEP_X, sym::STEP_Y, sym::PARTICLES]) {
+        for &k in APPEARANCE_VAR_SYMS.iter().chain(&[sym::STEP_X, sym::STEP_Y, sym::PARTICLES, sym::MOUSE_DRAG_POINTER]) {
             if !appearance_field(k) || matches!(k, sym::UNDERLAYS | sym::OVERLAYS | sym::FILTERS) {
                 continue;
             }
             match o.vars.get_sym(k) {
                 None => {}
                 Some(v) if scalar(v) => {}
+                Some(Value::Icon(_) | Value::Ref(_) | Value::Path(_)) if k == sym::MOUSE_DRAG_POINTER => {}
                 Some(Value::List(l)) if matches!(k, sym::COLOR | sym::TRANSFORM) => {
                     if !l.borrow().items.iter().all(scalar) {
                         return None;
@@ -896,7 +900,7 @@ fn graph(vm: &mut Vm, out: &mut Vec<Input>, id: ObjId, depth: u32) -> Option<()>
         .then(|| o.loc.filter(|&aid| vm.area_has_visuals(aid)))
         .flatten();
     out.push(Input::Atom(o.ty.index(), o.kind, o.dir_mode));
-    for &k in APPEARANCE_VAR_SYMS.iter().chain(&[sym::STEP_X, sym::STEP_Y]) {
+    for &k in APPEARANCE_VAR_SYMS.iter().chain(&[sym::STEP_X, sym::STEP_Y, sym::MOUSE_DRAG_POINTER]) {
         if !appearance_field(k) || matches!(k, sym::OVERLAYS | sym::UNDERLAYS | sym::FILTERS) {
             continue;
         }

@@ -1589,10 +1589,70 @@ pub const DRAG_GHOST_ALPHA: f32 = 0.55;
 pub const DRAG_GHOST_GROUP_ID: u64 = u64::MAX - 4096;
 /// Cursor travel distance (CSS pixels) before a left-button press becomes an active drag.
 pub const DRAG_START_THRESHOLD_PX: f64 = 5.0;
+/// Minimum cursor travel distance (both CSS and logical pixels) before revealing a world atom's
+/// translucent drag ghost, preventing brief combat flicks from flashing a sprite under the cursor.
+pub const WORLD_DRAG_GHOST_THRESHOLD_PX: f64 = 12.0;
+/// Minimum hold duration (milliseconds) before revealing a world atom's translucent drag ghost.
+pub const WORLD_DRAG_GHOST_DELAY_MS: f64 = 80.0;
+
+fn app_reports_drag_pointer(app: &App, depth: u8) -> bool {
+    if app.dp.is_some() {
+        return true;
+    }
+    if depth >= 8 {
+        return false;
+    }
+    app.o
+        .as_deref()
+        .is_some_and(|list| list.iter().any(|c| app_reports_drag_pointer(c, depth + 1)))
+        || app
+            .u
+            .as_deref()
+            .is_some_and(|list| list.iter().any(|c| app_reports_drag_pointer(c, depth + 1)))
+}
+
+fn find_vis_drag_pointer(app: &App, hit_id: u64, depth: u8) -> Option<u8> {
+    if app.vi == Some(hit_id) {
+        return app.dp;
+    }
+    if depth >= 8 {
+        return None;
+    }
+    if let Some(list) = app.o.as_deref() {
+        for child in list {
+            if let Some(dp) = find_vis_drag_pointer(child, hit_id, depth + 1) {
+                return Some(dp);
+            }
+        }
+    }
+    if let Some(list) = app.u.as_deref() {
+        for child in list {
+            if let Some(dp) = find_vis_drag_pointer(child, hit_id, depth + 1) {
+                return Some(dp);
+            }
+        }
+    }
+    None
+}
+
+/// Returns `true` when the server/view includes BYOND `mouse_drag_pointer` metadata (`dp`)
+/// on at least one visible atom or HUD screen object.
+pub fn view_reports_drag_pointer(view: &DecodedView) -> bool {
+    view.atoms
+        .iter()
+        .any(|a| app_reports_drag_pointer(&a.app, 0))
+        || view
+            .screen
+            .iter()
+            .any(|s| app_reports_drag_pointer(&s.app, 0))
+}
 
 /// Returns `true` when clicking/dragging the hit target should show a translucent sprite ghost,
-/// matching `client/src/main.ts::canPreviewDrag` 1:1 (HUD objects with `mouse_opacity > 0`,
-/// the player's own mob, or any movable atom with `rank > 0`; never turfs).
+/// matching `client/src/main.ts::canPreviewDrag` 1:1:
+/// - When the view reports BYOND `mouse_drag_pointer` (`dp`), only targets with active `dp != 0`
+///   and `mouse_opacity > 0` produce a drag ghost.
+/// - Otherwise (older servers / bridge / legacy unit tests without `dp`), falls back to HUD
+///   objects with `mouse_opacity > 0`, the player's own mob, or any movable atom with `rank > 0`.
 pub fn can_preview_drag(
     view: &DecodedView,
     hit_id: u64,
@@ -1600,6 +1660,33 @@ pub fn can_preview_drag(
     hit_mouse_opacity: u8,
 ) -> bool {
     if hit_id == 0 {
+        return false;
+    }
+    let target_dp = if hit_screen {
+        view.screen
+            .iter()
+            .find(|s| s.id == hit_id)
+            .and_then(|s| s.app.dp)
+            .or_else(|| {
+                view.screen
+                    .iter()
+                    .find_map(|s| find_vis_drag_pointer(&s.app, hit_id, 0))
+            })
+    } else {
+        view.atoms
+            .iter()
+            .find(|a| a.id == hit_id)
+            .and_then(|a| a.app.dp)
+            .or_else(|| {
+                view.atoms
+                    .iter()
+                    .find_map(|a| find_vis_drag_pointer(&a.app, hit_id, 0))
+            })
+    };
+    if let Some(dp) = target_dp {
+        return dp != 0 && hit_mouse_opacity > 0;
+    }
+    if view_reports_drag_pointer(view) {
         return false;
     }
     if hit_screen {
@@ -1636,7 +1723,9 @@ pub struct DragGhostState {
     cursor_logical: [f32; 2],
     /// Overall ghost translucency (default [`DRAG_GHOST_ALPHA`]).
     alpha: f32,
-    /// Becomes `true` once pointer movement exceeds [`DRAG_START_THRESHOLD_PX`].
+    /// `true` when the grabbed source is a HUD screen object (`client.screen`).
+    is_screen: bool,
+    /// Becomes `true` once pointer movement satisfies [`Self::can_activate`].
     active: bool,
 }
 
@@ -1833,8 +1922,29 @@ impl DragGhostState {
             grab_offset,
             cursor_logical,
             alpha: DRAG_GHOST_ALPHA,
+            is_screen: hit_screen,
             active: false,
         })
+    }
+
+    /// Returns `true` when the dragged source is a HUD screen object.
+    #[inline]
+    pub fn is_screen(&self) -> bool {
+        self.is_screen
+    }
+
+    /// Returns `true` when an already-dragging gesture should reveal the visual ghost preview:
+    /// HUD/inventory items reveal immediately once dragging starts, whereas world atoms require
+    /// both [`WORLD_DRAG_GHOST_THRESHOLD_PX`] travel and [`WORLD_DRAG_GHOST_DELAY_MS`] hold time.
+    #[inline]
+    pub fn can_activate(&self, dist_css: f64, dist_logical: f64, elapsed_ms: f64) -> bool {
+        if self.is_screen {
+            true
+        } else {
+            dist_css >= WORLD_DRAG_GHOST_THRESHOLD_PX
+                && dist_logical >= WORLD_DRAG_GHOST_THRESHOLD_PX
+                && elapsed_ms >= WORLD_DRAG_GHOST_DELAY_MS
+        }
     }
 
     /// Mark the drag ghost visible once pointer movement passes the drag threshold.
@@ -3225,5 +3335,145 @@ mod tests {
         // Image with RESET_ALPHA ignores loc alpha at every point.
         assert!((flatten_at(&reset_row, 107.5).0 - 1.0).abs() < 1e-5);
         assert!((flatten_at(&reset_row, 116.0).0 - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn can_preview_drag_respects_server_dp_and_world_reveal_gate() {
+        let mk_atom = |id: u64, rank: u8, dp: Option<u8>, vi_child: Option<(u64, Option<u8>)>| {
+            let mut app = App {
+                i: Some("icons/obj/test.dmi".into()),
+                s: Some("item".into()),
+                dp,
+                ..Default::default()
+            };
+            if let Some((cid, cdp)) = vi_child {
+                app.o = Some(vec![App {
+                    i: Some("icons/obj/test.dmi".into()),
+                    s: Some("child".into()),
+                    vi: Some(cid),
+                    dp: cdp,
+                    ..Default::default()
+                }]);
+            }
+            AtomRow {
+                id,
+                x: 5,
+                y: 5,
+                rank,
+                name: format!("a{id}").into(),
+                app: Arc::new(app),
+                glide: None,
+                loc: None,
+                anchor_x: None,
+                anchor_y: None,
+                loc_mouse: None,
+                loc_plane: None,
+            }
+        };
+        let mk_screen = |id: u64, dp: Option<u8>| ScreenObjRow {
+            id,
+            screen_loc: "1,1".into(),
+            name: format!("s{id}").into(),
+            app: Arc::new(App {
+                i: Some("icons/hud.dmi".into()),
+                s: Some("slot".into()),
+                dp,
+                ..Default::default()
+            }),
+        };
+
+        // View reporting BYOND mouse_drag_pointer (`dp`) metadata:
+        let dp_view = DecodedView {
+            is_delta: false,
+            mob_id: Some(20),
+            eye_id: Some(20),
+            eye_step: None,
+            eye_pixel: [0.0, 0.0],
+            client_anim: None,
+            eye_glide: None,
+            eye_mount: None,
+            sight_shade: None,
+            sight_opaque: None,
+            ack_seq: None,
+            eye_step_frac: None,
+            sight_solid_opaque: None,
+            visible_lights: None,
+            sight_turf_opaque: None,
+            sight_flags: 0,
+            cx: 5,
+            cy: 5,
+            cz: Some(1),
+            rx: 2,
+            ry: 2,
+            wt: Some(10.0),
+            tl: 0.5,
+            pipeline: true,
+            atoms: vec![
+                mk_atom(10, 0, None, None),             // turf (no dp)
+                mk_atom(11, 1, None, None),             // wall/door movable without mouse_drag_pointer
+                mk_atom(12, 1, Some(0), None),          // explicit dp=0
+                mk_atom(20, 2, Some(1), None),          // draggable mob
+                mk_atom(21, 1, None, Some((22, Some(1)))), // holder with draggable vis_contents child
+            ],
+            screen: vec![
+                mk_screen(30, None),    // static HUD button without mouse_drag_pointer
+                mk_screen(31, Some(1)), // draggable inventory slot
+            ],
+        };
+        assert!(view_reports_drag_pointer(&dp_view));
+        assert!(!can_preview_drag(&dp_view, 10, false, 1)); // turf
+        assert!(!can_preview_drag(&dp_view, 11, false, 1)); // wall/door with no dp
+        assert!(!can_preview_drag(&dp_view, 12, false, 1)); // explicit dp=0
+        assert!(can_preview_drag(&dp_view, 20, false, 1));  // mob with dp=1
+        assert!(!can_preview_drag(&dp_view, 20, false, 0)); // click-through rejected even with dp=1
+        assert!(can_preview_drag(&dp_view, 22, false, 1));  // vis_contents child with dp=1
+        assert!(!can_preview_drag(&dp_view, 30, true, 1));  // static HUD button
+        assert!(can_preview_drag(&dp_view, 31, true, 1));   // draggable HUD slot
+        assert!(!can_preview_drag(&dp_view, 31, true, 0));  // click-through HUD slot
+
+        // Legacy view without any `dp` fields preserves fallback eligibility.
+        let legacy_view = DecodedView {
+            atoms: vec![mk_atom(10, 0, None, None), mk_atom(11, 1, None, None)],
+            screen: vec![mk_screen(30, None)],
+            ..dp_view.clone()
+        };
+        assert!(!view_reports_drag_pointer(&legacy_view));
+        assert!(!can_preview_drag(&legacy_view, 10, false, 1));
+        assert!(can_preview_drag(&legacy_view, 11, false, 1));
+        assert!(can_preview_drag(&legacy_view, 30, true, 1));
+
+        // DragGhostState::can_activate: HUD ghosts reveal immediately; world ghosts wait for 12px & 80ms.
+        let ops = crate::scene::build_hit_test_ops(&dp_view);
+        let world_ghost = DragGhostState::capture_from_ops(
+            &dp_view,
+            &ops,
+            20,
+            false,
+            0,
+            2.0,
+            [16.0, 16.0],
+            |op| [op.px, op.py],
+        )
+        .expect("world dp=1 ghost captures");
+        assert!(!world_ghost.is_screen());
+        assert!(!world_ghost.can_activate(6.0, 6.0, 0.0));
+        assert!(!world_ghost.can_activate(11.9, 11.9, 100.0));
+        assert!(!world_ghost.can_activate(16.0, 16.0, 79.9));
+        assert!(!world_ghost.can_activate(20.0, 10.0, 120.0)); // logical dist < 12 on 2x DPI
+        assert!(world_ghost.can_activate(12.0, 12.0, 80.0));
+
+        let hud_ghost = DragGhostState::capture_from_ops(
+            &dp_view,
+            &ops,
+            31,
+            true,
+            0,
+            2.0,
+            [16.0, 16.0],
+            |op| [op.px, op.py],
+        )
+        .expect("HUD dp=1 ghost captures");
+        assert!(hud_ghost.is_screen());
+        assert!(hud_ghost.can_activate(6.0, 6.0, 0.0));
     }
 }

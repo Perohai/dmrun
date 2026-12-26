@@ -20,6 +20,17 @@ const FLOAT_PLANE: f32 = -32767.0;
 /// BYOND `appearance_flags` bit preventing alpha inheritance from the parent atom.
 pub(crate) const RESET_ALPHA: i32 = 4;
 
+/// True when an atom's BYOND `mouse_drag_pointer` indicates it can be dragged.
+#[inline]
+fn is_active_drag_pointer(val: Option<&Value>) -> bool {
+    match val {
+        Some(Value::Num(n)) => n.is_finite() && *n != 0.0,
+        Some(Value::Resource(_) | Value::Icon(_)) => true,
+        Some(Value::Text(t)) => !t.is_empty(),
+        _ => false,
+    }
+}
+
 /// Planes that only exist for tg's render pipeline (lighting masks,
 /// emissives, blockers): drawn as plain sprites they cover everything.
 fn hidden_plane(plane: f32) -> bool {
@@ -1594,6 +1605,18 @@ impl Vm {
                     write_field(out, start_len, "m");
                     push_json_f32(out, m);
                 }
+                if (depth == 0 || owns_input)
+                    && o.kind.is_movable()
+                    && mouse != Some(0.0)
+                    && {
+                        let dp = o.vars.get_sym(sym::MOUSE_DRAG_POINTER);
+                        is_active_drag_pointer(dp)
+                            || matches!(dp, Some(Value::Ref(ic)) if self.ext.icons.contains_key(ic))
+                    }
+                {
+                    write_field(out, start_len, "dp");
+                    out.push('1');
+                }
                 let step = if (depth == 0 || vis.is_some_and(|v| v.from_turf)) && o.kind.is_movable() {
                     [num(sym::STEP_X).unwrap_or(0.0), num(sym::STEP_Y).unwrap_or(0.0)]
                 } else { [0.0; 2] };
@@ -2710,6 +2733,140 @@ mod tests {
         assert_eq!(nested.len(), 1);
         assert_eq!(nested[0]["i"], "actions_spells.dmi");
         assert_eq!(nested[0]["s"], "sub_badge");
+    }
+
+    #[test]
+    fn mouse_drag_pointer_emits_dp_flag_for_movables_and_invalidates_cache() {
+        use dmrun_protocol::binary_view::{
+            app_from_json, app_to_json, decode_view_frame, encode_view_frame, frame_from_json,
+            AppRef, EncodeOptions,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let dme = dir.path().join("drag_pointer.dme");
+        std::fs::write(&dme, r#"
+/turf/floor
+    icon = 'floor.dmi'
+    icon_state = "tile"
+    mouse_drag_pointer = MOUSE_ACTIVE_POINTER
+
+/obj/wall
+    icon = 'wall.dmi'
+    icon_state = "wall"
+    mouse_drag_pointer = MOUSE_INACTIVE_POINTER
+
+/obj/item/active_num
+    icon = 'item.dmi'
+    icon_state = "num"
+    mouse_drag_pointer = MOUSE_ACTIVE_POINTER
+
+/obj/item/active_drag_const
+    icon = 'item.dmi'
+    icon_state = "drag"
+    mouse_drag_pointer = MOUSE_DRAG_POINTER
+
+/obj/item/active_rsc
+    icon = 'item.dmi'
+    icon_state = "rsc"
+    mouse_drag_pointer = 'cursor.dmi'
+
+/obj/item/active_state
+    icon = 'item.dmi'
+    icon_state = "state"
+    mouse_drag_pointer = "grab"
+
+/obj/item/click_through
+    icon = 'item.dmi'
+    icon_state = "ghost"
+    mouse_opacity = 0
+    mouse_drag_pointer = MOUSE_ACTIVE_POINTER
+
+/obj/item/null_dp
+    icon = 'item.dmi'
+    icon_state = "none"
+    mouse_drag_pointer = null
+
+/obj/holder
+    icon = 'holder.dmi'
+    icon_state = "base"
+
+/world
+    maxx = 3
+    maxy = 3
+    maxz = 1
+    turf = /turf/floor
+"#).unwrap();
+        let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+        let mut vm = Vm::new(ctx, tree, dir.path().into(), Default::default());
+        vm.boot(&[]).unwrap();
+
+        let mk = |vm: &mut Vm, path: &str| {
+            let ty = vm.find_type(path).unwrap();
+            vm.instantiate(ty).unwrap()
+        };
+        let turf_id = *vm.grid.get(&(2, 2, 1)).unwrap();
+        let wall = mk(&mut vm, "/obj/wall");
+        let num_item = mk(&mut vm, "/obj/item/active_num");
+        let drag_const = mk(&mut vm, "/obj/item/active_drag_const");
+        let rsc_item = mk(&mut vm, "/obj/item/active_rsc");
+        let state_item = mk(&mut vm, "/obj/item/active_state");
+        let click_through = mk(&mut vm, "/obj/item/click_through");
+        let null_dp = mk(&mut vm, "/obj/item/null_dp");
+        let holder = mk(&mut vm, "/obj/holder");
+
+        // Turfs never emit "dp", even if mouse_drag_pointer is set.
+        assert!(vm.appearance_json(&Value::Ref(turf_id), None, 0).unwrap().get("dp").is_none());
+        // Inactive (0), null, and mouse_opacity=0 movables omit "dp".
+        assert!(vm.appearance_json(&Value::Ref(wall), None, 0).unwrap().get("dp").is_none());
+        assert!(vm.appearance_json(&Value::Ref(null_dp), None, 0).unwrap().get("dp").is_none());
+        assert!(vm.appearance_json(&Value::Ref(click_through), None, 0).unwrap().get("dp").is_none());
+
+        // Active movables (num != 0, resource, non-empty text) emit "dp": 1.
+        for id in [num_item, drag_const, rsc_item, state_item] {
+            let app = vm.appearance_json(&Value::Ref(id), None, 0).unwrap();
+            assert_eq!(app["dp"], 1, "expected dp=1 for {app}");
+        }
+
+        // Decorative overlays (depth > 0, !owns_input) never emit "dp"; interactive vis_contents do.
+        let overlays = vm.get_var(&Value::Ref(holder), "overlays").unwrap();
+        vm.call_value_method(overlays, "Add", vec![Value::Ref(num_item)]).unwrap();
+        let vis = vm.get_var(&Value::Ref(holder), "vis_contents").unwrap();
+        vm.call_value_method(vis, "Add", vec![Value::Ref(rsc_item)]).unwrap();
+        let holder_app = vm.appearance_json(&Value::Ref(holder), None, 0).unwrap();
+        assert!(holder_app.get("dp").is_none());
+        let layers = holder_app["o"].as_array().unwrap();
+        let overlay_layer = layers.iter().find(|l| l["s"] == "num").unwrap();
+        assert!(overlay_layer.get("dp").is_none(), "decorative overlay must not emit dp: {overlay_layer}");
+        let vis_layer = layers.iter().find(|l| l["s"] == "rsc").unwrap();
+        assert_eq!(vis_layer["vi"], u64::from(rsc_item.0));
+        assert_eq!(vis_layer["dp"], 1, "interactive vis_contents movable must emit dp=1: {vis_layer}");
+
+        // Runtime mutation of mouse_drag_pointer invalidates atom_app_cache and updates "dp".
+        let cached_before = vm.appearance_json_str(&Value::Ref(wall), None, 0).unwrap();
+        assert!(!cached_before.contains("\"dp\""));
+        vm.set_var(&Value::Ref(wall), "mouse_drag_pointer", Value::Num(1.0)).unwrap();
+        let after_enable = vm.appearance_json_str(&Value::Ref(wall), None, 0).unwrap();
+        assert!(after_enable.contains("\"dp\":1"), "enabling mouse_drag_pointer must update cache: {after_enable}");
+        vm.set_var(&Value::Ref(wall), "mouse_drag_pointer", Value::Num(0.0)).unwrap();
+        let after_disable = vm.appearance_json_str(&Value::Ref(wall), None, 0).unwrap();
+        assert!(!after_disable.contains("\"dp\""), "disabling mouse_drag_pointer must update cache: {after_disable}");
+
+        // DMRB v1 binary round-trip preserves "dp": 1 through COMPLEX_EXTRA cleanly.
+        let raw_json = vm.appearance_json(&Value::Ref(num_item), None, 0).unwrap();
+        let bin_app = app_from_json(&raw_json).unwrap();
+        assert!(bin_app.extra_json.as_deref().unwrap_or("").contains("\"dp\":1"));
+        let view_json = serde_json::json!({
+            "t": "view",
+            "cx": 2, "cy": 2, "cz": 1, "rx": 1, "ry": 1, "tl": 0.5, "pipeline": true,
+            "atoms": [[num_item.0, 2, 2, 1, "num", raw_json]],
+            "screen": [],
+        });
+        let frame = frame_from_json(&view_json, 1, (32, 32)).unwrap();
+        let bytes = encode_view_frame(&frame, EncodeOptions::default());
+        let decoded = decode_view_frame(&bytes).unwrap();
+        let AppRef::Inline(decoded_app) = &decoded.atoms[0].app else { panic!("expected inline app") };
+        let rt_json = app_to_json(decoded_app);
+        assert_eq!(rt_json["dp"], 1);
     }
 
 }

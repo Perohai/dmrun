@@ -2235,6 +2235,8 @@ impl Vm {
                 self.note_early_view_atom_moved(id);
             }
             self.sync_bounds_locs(id);
+        } else if k.is_movable() && sym == sym::MOUSE_DRAG_POINTER {
+            self.invalidate_appearance_json_cache(id);
         }
         Ok(())
     }

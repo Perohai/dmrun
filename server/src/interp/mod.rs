@@ -607,6 +607,7 @@ impl VarStore {
                     | sym::PARTICLES
                     | sym::GLIDE_SIZE
                     | sym::ANIMATE_MOVEMENT
+                    | sym::MOUSE_DRAG_POINTER
             )
     }
 
