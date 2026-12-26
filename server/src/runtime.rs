@@ -132,7 +132,7 @@ pub(super) fn run(settings: ResolvedRunSettings) -> anyhow::Result<()> {
     let cli_map_args = parse_cli_flag_list(&args, "--map")?;
     let cli_maps = resolve_cli_map_overrides(&cli_map_args, &cwd, &dme_dir)?;
     let config = compat::load_config(&dme_dir)?;
-    let defines = build_predefines(&config.defines, &settings.extra_defines);
+    let defines = build_predefines(dme, &config.defines, &settings.extra_defines);
     let lenient = settings.lenient;
 
     let mut history = None;

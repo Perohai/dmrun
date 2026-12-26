@@ -53,10 +53,11 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Default::default(),
         Err(e) => return Err(e.into()),
     };
+    let defines = crate::build_predefines(&dme, &config.defines, &settings.extra_defines);
     let ctx = dm::Context::default();
     let mut pp = dm::preprocessor::Preprocessor::new(&ctx, dme)
         .map_err(|_| anyhow::anyhow!("cannot read project source"))?;
-    for (key, value) in crate::build_predefines(&config.defines, &settings.extra_defines) {
+    for (key, value) in defines {
         pp.define(&key, &value);
     }
     // As in prewarm, --lenient controls runtime compatibility, not parse errors.

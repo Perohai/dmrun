@@ -505,7 +505,7 @@ fn thread_usage() -> Option<(u64, u64)> {
     (ok != 0).then(|| (micros(user), micros(kernel)))
 }
 
-fn build_predefines(config_defines: &[String], extra: &[String]) -> Vec<(String, String)> {
+fn build_predefines(dme: &Path, config_defines: &[String], extra: &[String]) -> Vec<(String, String)> {
     let mut out: Vec<String> = config_defines.to_vec();
     if crate::settings::early_observer_views_enabled() {
         out.push("DMRUN_CAP_EARLY_OBSERVER_VIEW".into());
@@ -515,13 +515,23 @@ fn build_predefines(config_defines: &[String], extra: &[String]) -> Vec<(String,
     }
     out.push("DMRUN_CAP_MOVEMENT_TRACE".into());
     out.extend(extra.iter().cloned());
-    out.into_iter()
+    let mut defines: Vec<_> = out.into_iter()
         .map(|d| match d.split_once('=') {
             Some((k, v)) => (k.trim().to_string(), v.trim().to_string()),
             None => (d.trim().to_string(), String::new()),
         })
         .filter(|(k, _)| !k.is_empty())
-        .collect()
+        .collect();
+
+    // Direct launches bypass tg's build script. Its map switch selects editor-only
+    // defaults without CBT, including lists where runtime smoothing expects text.
+    if dme.file_name().is_some_and(|name| name.eq_ignore_ascii_case("tgstation.dme"))
+        && !defines.iter().any(|(key, _)| matches!(key.as_str(), "CBT" | "TGS" | "SPACEMAN_DMM" | "OPENDREAM"))
+        && dme.with_file_name("code/__DEFINES/map_switch.dm").is_file()
+    {
+        defines.push(("CBT".into(), String::new()));
+    }
+    defines
 }
 
 /// Macros to define before reading the .dme: `"defines"` in the game's
@@ -541,7 +551,7 @@ pub fn predefines(dme: &Path) -> Vec<(String, String)> {
         }
         i += 1;
     }
-    build_predefines(&config_defines, &extra)
+    build_predefines(dme, &config_defines, &extra)
 }
 
 /// Unwind payload used when running headless worlds in-process (`run_headless_case` / `batch-diff`)
@@ -649,7 +659,7 @@ pub fn parse_headless_world(
     let parent = dme.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
     let dme_dir = parent.canonicalize()?;
     let config = compat::load_config(&dme_dir)?;
-    let defines = build_predefines(&config.defines, extra_defines);
+    let defines = build_predefines(dme, &config.defines, extra_defines);
     let dme_source = std::fs::read_to_string(dme).unwrap_or_default();
     let in_dme = dme_source.lines().any(|l| {
         let mut w = l.split_whitespace();
@@ -1819,7 +1829,7 @@ fn prewarm(settings: ResolvedRunSettings) -> anyhow::Result<()> {
     let dme = settings.dme.as_path();
     let parent = dme.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
     let config = compat::load_config(&parent.canonicalize()?)?;
-    let defines = build_predefines(&config.defines, &settings.extra_defines);
+    let defines = build_predefines(dme, &config.defines, &settings.extra_defines);
     let mut history = None;
     let allow_parse_errors = std::env::args().any(|arg| arg == "--allow-parse-errors");
     let (_, tree, outputs) = load_with_history(dme, &defines, allow_parse_errors, settings.lenient, None, Some(&mut history))?;

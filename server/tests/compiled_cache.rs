@@ -32,6 +32,53 @@ fn setup() -> tempfile::TempDir {
 }
 
 #[test]
+fn tg_runtime_uses_build_defines_on_direct_launch_and_prewarm() {
+    let dir = tempfile::tempdir().unwrap();
+    let game = dir.path();
+    let source = r#"
+#ifdef CBT
+var/groups = "1,2,"
+#else
+var/groups = list(1, 2)
+#endif
+/world/New()
+    if(istext(groups))
+        var/list/values = json_decode("\[[groups]0\]")
+        world.log << "runtime=[values.len]"
+    else
+        world.log << "editor"
+"#;
+    fs::write(game.join("tgstation.dme"), source).unwrap();
+    fs::write(game.join("world.dme"), source).unwrap();
+    let invoke = |mode: &str, extra: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_dmrun")).current_dir(game)
+            .env_remove("DMRUN_CACHE_DIR").env_remove("DMRUN_CACHE")
+            .args([mode, "tgstation.dme"]).args(extra).output().unwrap();
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(output.status.success(), "{stderr}");
+        (String::from_utf8(output.stdout).unwrap(), stderr)
+    };
+    let headless = ["--headless", "--ticks", "0"];
+    assert!(invoke("run", &headless).0.contains("[world.log] editor"));
+    fs::create_dir_all(game.join("code/__DEFINES")).unwrap();
+    fs::write(game.join("code/__DEFINES/map_switch.dm"), "").unwrap();
+    assert!(invoke("prewarm", &[]).1.contains("[cache] stored"));
+    let (out, log) = invoke("run", &headless);
+    assert!(log.contains("[cache] hit"), "{log}");
+    assert!(out.contains("[world.log] runtime=3"), "{out}");
+    assert!(run(game, &[], &[]).0.contains("[world.log] editor"));
+    for mode in ["TGS", "SPACEMAN_DMM", "OPENDREAM"] {
+        let (out, _) = invoke("run", &["--headless", "--ticks", "0", "-D", mode]);
+        assert!(out.contains("[world.log] editor"), "{mode}: {out}");
+    }
+
+    fs::write(game.join("dmrun.json"), r#"{"defines":["CBT=7"]}"#).unwrap();
+    let (_, log) = invoke("run", &headless);
+    let macros = log.lines().find(|line| line.starts_with("[parse] predefined:")).unwrap();
+    assert!(macros.contains("CBT=7") && macros.matches("CBT").count() == 1, "{macros}");
+}
+
+#[test]
 fn prewarm_populates_run_cache_without_starting_world_or_hiding_write_failure() {
     let dir = setup();
     let game = dir.path();

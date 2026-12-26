@@ -114,6 +114,11 @@ Open `http://127.0.0.1:8380/` in your browser.
 ./target/release/dmrun run /path/to/tgstation.dme --lenient -D CBT --http 8390
 ```
 
+When a `tgstation.dme` project contains `code/__DEFINES/map_switch.dm`, DMRun supplies
+`CBT` automatically so direct launches use the same runtime definitions as the tg build
+script. Explicit `CBT` values and builds defining `TGS`, `SPACEMAN_DMM` or `OPENDREAM`
+keep their own settings.
+
 For production Linux builds with jemalloc + Cranelift JIT:
 
 ```sh
