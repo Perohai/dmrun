@@ -6988,20 +6988,8 @@ impl DmrunApp {
         // Advance continuous held movement (for servers without `.dmf` `Any` macros).
         self.workspace.tick_held_movement(now_ms, &mut ws_actions);
 
-        // Forward any `.winset` mutations emitted by local `.dmf` key macros to the Shell.
-        let macro_winsets = self.workspace.drain_macro_winsets();
-        if !macro_winsets.is_empty() {
-            for (control, params) in macro_winsets {
-                if let Some(bridge) = self.ui_bridge.as_ref() {
-                    bridge.send_server_packet(&serde_json::json!({
-                        "t": "winset",
-                        "control": control,
-                        "params": params,
-                    }));
-                }
-            }
-            self.pending_viewport_config = Some(self.effective_viewport_config());
-        }
+        // Forward any `.winset` and `.output` mutations emitted by local `.dmf` key macros.
+        self.flush_workspace_macro_side_effects();
 
         for act in ws_actions {
             match act {
@@ -7022,6 +7010,42 @@ impl DmrunApp {
             self.pending_reconnect = false;
             if let Some((ep, player, token, title)) = self.last_connect_params.clone() {
                 self.connect(ep, player, token, title);
+            }
+        }
+    }
+
+    /// Forward any `.winset` and `.output` mutations emitted by local `.dmf` key macros
+    /// to the Unified Native WebView Shell (`ui_bridge`) or legacy companion `WebViewHost`.
+    pub(crate) fn flush_workspace_macro_side_effects(&mut self) {
+        let macro_winsets = self.workspace.drain_macro_winsets();
+        if !macro_winsets.is_empty() {
+            for (control, params) in macro_winsets {
+                if let Some(bridge) = self.ui_bridge.as_ref() {
+                    bridge.send_server_packet(&serde_json::json!({
+                        "t": "winset",
+                        "control": control,
+                        "params": params,
+                    }));
+                } else {
+                    self.webview.apply_winset(&control, &params);
+                }
+            }
+            self.pending_viewport_config = Some(self.effective_viewport_config());
+        }
+
+        let macro_outputs = self.workspace.drain_macro_outputs();
+        if !macro_outputs.is_empty() {
+            for (control, text) in macro_outputs {
+                if let Some(bridge) = self.ui_bridge.as_ref() {
+                    bridge.send_server_packet(&serde_json::json!({
+                        "t": "output",
+                        "control": control,
+                        "text": text,
+                        "single": true,
+                    }));
+                } else {
+                    self.webview.dispatch_window_js_single(&control, &text);
+                }
             }
         }
     }
@@ -7622,6 +7646,7 @@ impl DmrunApp {
                         let mut acts = Vec::new();
                         self.workspace.release_all_keys(&mut acts);
                         self.stage_pointer.cancel_active_button(&mut acts);
+                        self.flush_workspace_macro_side_effects();
                         for act in acts {
                             if let WorkspaceAction::SendPacket(pkt) = act {
                                 if let Some(ws) = self.ws.as_ref() {
@@ -8104,6 +8129,7 @@ impl DmrunApp {
                 } else {
                     let mut acts = Vec::new();
                     self.workspace.release_all_keys(&mut acts);
+                    self.flush_workspace_macro_side_effects();
                     for act in acts {
                         if let WorkspaceAction::SendPacket(pkt) = act {
                             if let Some(ws) = self.ws.as_ref() {
@@ -10215,6 +10241,7 @@ impl ApplicationHandler<AppWakeup> for DmrunApp {
                 if !effective_focused {
                     let mut acts = Vec::new();
                     self.workspace.release_all_keys(&mut acts);
+                    self.flush_workspace_macro_side_effects();
                     for act in acts {
                         if let WorkspaceAction::SendPacket(pkt) = act {
                             if let Some(ws) = self.ws.as_ref() {
@@ -11331,6 +11358,7 @@ impl HeadlessAgentRuntime {
                 }
             }
         }
+        self.app.flush_workspace_macro_side_effects();
     }
 
     fn dispatch_webview_actions(&mut self, sent_packets: &mut Vec<serde_json::Value>) {
@@ -12258,7 +12286,14 @@ impl HeadlessAgentRuntime {
             _ => {}
         }
 
-        if byond_key == "F3" && matches!(action.as_str(), "down" | "tap") {
+        if byond_key == "F3"
+            && !payload.ctrl
+            && !payload.shift
+            && ((!payload.alt && !self.app.workspace.has_macro_or_any("F3"))
+                || (payload.alt
+                    && !self.app.workspace.has_explicit_macro("F3", true, false, false)))
+            && matches!(action.as_str(), "down" | "tap")
+        {
             self.app.workspace.toggle_f3();
             if render_frame {
                 let mods = self.held_modifiers;
@@ -16041,5 +16076,93 @@ mod tests {
         let late_end = late_start + Duration::from_millis(1);
         let next_late = advance_headless_frame_deadline(due1, late_start, late_end, budget);
         assert_eq!(next_late, late_start + budget);
+    }
+
+    #[test]
+    fn f3_map_key_forwards_output_macro_to_ui_bridge_with_single_true_and_to_webview_fallback() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let payload = "%7b%22type%22%3a%22open%22%2c%22payload%22%3a%7b%22channel%22%3a%22Admin%22%7d%7d";
+
+        // 1. Unified Native WebView Shell path (`ui_bridge` active):
+        //    F3 `MapKey` -> `workspace.handle_key_down("F3")` -> `drain_macro_outputs()` ->
+        //    `{"t":"output","control":"tgui_say.browser:update","text":payload,"single":true}`.
+        let mut app = DmrunApp::new(LaunchOptions {
+            headless_gpu: true,
+            ..Default::default()
+        })
+        .expect("init app");
+        app.screen = AppScreen::Workspace;
+        app.workspace.handle_winset(
+            "default-[0x1234]",
+            &format!("parent=default;name=F3;command=.output tgui_say.browser:update {payload}"),
+        );
+        let ws_url = app.start_ui_bridge_if_needed().expect("bridge").ws_url();
+
+        let rt = app.rt.handle().clone();
+        rt.block_on(async {
+            let (mut ws, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
+            ws.send(Message::Text(r#"{"t":"shell_ready"}"#.into()))
+                .await
+                .unwrap();
+            ws.send(Message::Text(
+                r#"{"t":"map_key","kind":"down","code":"F3","key":"F3","shift":false,"ctrl":false,"alt":false,"repeat":false}"#
+                    .into(),
+            ))
+            .await
+            .unwrap();
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            app.drain_ui_bridge_events(None, 50.0, 0.05, 0.5);
+
+            let mut received_output = None;
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < deadline {
+                match tokio::time::timeout(Duration::from_millis(80), ws.next()).await {
+                    Ok(Some(Ok(Message::Text(txt)))) => {
+                        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&txt) {
+                            if v.get("t").and_then(|x| x.as_str()) == Some("output") {
+                                received_output = Some(v);
+                                break;
+                            }
+                        }
+                    }
+                    _ => break,
+                }
+            }
+            let out = received_output.expect("expected forwarded .output packet over ui_bridge");
+            assert_eq!(out["control"], "tgui_say.browser:update");
+            assert_eq!(out["text"], payload);
+            assert_eq!(out["single"], true);
+            assert!(app.workspace.chat.is_empty());
+            let _ = ws.close(None).await;
+        });
+        if let Some(bridge) = app.ui_bridge.take() {
+            bridge.shutdown();
+        }
+
+        // 2. Legacy WebViewHost path (`ui_bridge == None`, e.g., native winit / egui fallback):
+        let mut legacy_app = DmrunApp::new(LaunchOptions {
+            headless_gpu: true,
+            ..Default::default()
+        })
+        .expect("init legacy app");
+        legacy_app.screen = AppScreen::Workspace;
+        legacy_app.webview.open_or_update(
+            "window=tgui_say;file=tgui_say.html;titlebar=0;size=231x30",
+            "<html><head><script src='tgui-say.bundle.js'></script></head><body></body></html>",
+        );
+        legacy_app.workspace.handle_winset(
+            "default-F3",
+            &format!("parent=default;name=F3;command=\".output tgui_say.browser:update {payload}\""),
+        );
+        let mut acts = Vec::new();
+        assert!(legacy_app
+            .workspace
+            .handle_key_down("F3", false, false, false, 100.0, &mut acts));
+        legacy_app.flush_workspace_macro_side_effects();
+        assert_eq!(legacy_app.webview.visible_window_ids(), vec!["tgui_say"]);
+        assert_eq!(legacy_app.webview.pending_js_for("tgui_say").len(), 1);
+        assert!(legacy_app.webview.pending_js_for("tgui_say")[0].contains(",true);"));
     }
 }

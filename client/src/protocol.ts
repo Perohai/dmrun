@@ -273,7 +273,7 @@ export type ServerMsg =
   | { t: 'msg'; text: string }
   | { t: 'verbs'; list: string[] }
   | { t: 'browse'; options: string; html: string }
-  | { t: 'output'; control: string; text: string }
+  | { t: 'output'; control: string; text: string; single?: boolean }
   | { t: 'winset'; control: string; params: string }
   | ({ t: 'sound' } & SoundCue)
   | { t: 'winget'; id: number; controls: string[]; props: string[] }

@@ -881,6 +881,21 @@ impl WebViewHost {
     /// Dispatch a live `output(msg, "win:jsFunc")` payload into an active TGUI/HTML WebView.
     /// Returns `true` if targeted to an active/open TGUI or HTML WebView window.
     pub fn dispatch_window_js(&mut self, target_control: &str, payload: &str) -> bool {
+        self.dispatch_window_js_with_mode(target_control, payload, false)
+    }
+
+    /// Dispatch a client-side `.output win:jsFunc payload` macro callback using single-argument
+    /// decoding (`single = true`), preserving literal `&` and `+` characters inside `payload`.
+    pub fn dispatch_window_js_single(&mut self, target_control: &str, payload: &str) -> bool {
+        self.dispatch_window_js_with_mode(target_control, payload, true)
+    }
+
+    fn dispatch_window_js_with_mode(
+        &mut self,
+        target_control: &str,
+        payload: &str,
+        single: bool,
+    ) -> bool {
         let Some((win_part, js_fn)) = parse_window_js_target(target_control) else {
             return false;
         };
@@ -903,11 +918,11 @@ impl WebViewHost {
             return false;
         };
 
-        let script = build_dispatch_output_js(js_fn, payload);
+        let script = build_dispatch_output_js_with_mode(js_fn, payload, single);
         let fn_lower = js_fn.trim().to_ascii_lowercase();
         let parsed_tgui = if matches!(fn_lower.as_str(), "update" | "updatemessage" | "receivemessage")
         {
-            decode_tgui_output_json(payload)
+            decode_tgui_output_json_with_mode(payload, single)
         } else {
             None
         };
@@ -2114,11 +2129,22 @@ pub fn parse_window_js_target(target_control: &str) -> Option<(&str, &str)> {
 
 /// Build safe JavaScript invoking `window.dmrunDispatchOutput(js_fn, payload)` inside a hosted WebView.
 pub fn build_dispatch_output_js(js_fn: &str, payload: &str) -> String {
+    build_dispatch_output_js_with_mode(js_fn, payload, false)
+}
+
+/// Build safe JavaScript invoking `window.dmrunDispatchOutput(js_fn, payload[, true])` inside a hosted WebView.
+pub fn build_dispatch_output_js_with_mode(js_fn: &str, payload: &str, single: bool) -> String {
     let fn_json = js_safe_json(&serde_json::Value::String(js_fn.to_string()));
     let payload_json = js_safe_json(&serde_json::Value::String(payload.to_string()));
-    format!(
-        "window.dmrunDispatchOutput&&window.dmrunDispatchOutput({fn_json},{payload_json});"
-    )
+    if single {
+        format!(
+            "window.dmrunDispatchOutput&&window.dmrunDispatchOutput({fn_json},{payload_json},true);"
+        )
+    } else {
+        format!(
+            "window.dmrunDispatchOutput&&window.dmrunDispatchOutput({fn_json},{payload_json});"
+        )
+    }
 }
 
 fn js_safe_json(val: &serde_json::Value) -> String {
@@ -2130,7 +2156,7 @@ fn js_safe_json(val: &serde_json::Value) -> String {
 }
 
 /// Decode a raw or BYOND-URL-encoded TGUI JSON packet (`output(msg, "tgui-window-1:update")`).
-fn decode_tgui_output_json(payload: &str) -> Option<serde_json::Value> {
+fn decode_tgui_output_json_with_mode(payload: &str, single: bool) -> Option<serde_json::Value> {
     let trimmed = payload.trim();
     if trimmed.is_empty() {
         return None;
@@ -2140,7 +2166,11 @@ fn decode_tgui_output_json(payload: &str) -> Option<serde_json::Value> {
             return Some(val);
         }
     }
-    let decoded = percent_decode_plus(trimmed);
+    let decoded = if single {
+        percent_decode_strict(trimmed)
+    } else {
+        percent_decode_plus(trimmed)
+    };
     serde_json::from_str::<serde_json::Value>(decoded.trim()).ok()
 }
 
@@ -3069,12 +3099,20 @@ fn parse_query_pairs(query: &str) -> Vec<(String, String)> {
 }
 
 fn percent_decode_plus(input: &str) -> String {
+    percent_decode_impl(input, true)
+}
+
+fn percent_decode_strict(input: &str) -> String {
+    percent_decode_impl(input, false)
+}
+
+fn percent_decode_impl(input: &str, plus_as_space: bool) -> String {
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
         match bytes[i] {
-            b'+' => {
+            b'+' if plus_as_space => {
                 out.push(b' ');
                 i += 1;
             }
@@ -3898,6 +3936,28 @@ mod tests {
                 "?tgui=1&window_id=escape_menu&type=action&payload=%7B%22action%22%3A%22closed%22%7D"
                     .into()
             )]
+        );
+    }
+
+    #[test]
+    fn dispatch_window_js_single_opens_tgui_say_and_sets_single_flag() {
+        let mut wv = WebViewHost::new();
+        wv.open_or_update(
+            "window=tgui_say;file=tgui_say.html;titlebar=0;size=231x30",
+            "<html><head><script src='tgui-say.bundle.js'></script></head><body></body></html>",
+        );
+        assert!(wv.visible_window_ids().is_empty());
+
+        let payload = "%7b%22type%22%3a%22open%22%2c%22payload%22%3a%7b%22channel%22%3a%22Admin%22%7d%7d";
+        assert!(wv.dispatch_window_js_single("tgui_say.browser:update", payload));
+        assert_eq!(wv.visible_window_ids(), vec!["tgui_say"]);
+        let queued = wv.pending_js_for("tgui_say");
+        assert_eq!(queued.len(), 1);
+        assert_eq!(
+            queued[0],
+            format!(
+                "window.dmrunDispatchOutput&&window.dmrunDispatchOutput(\"update\",\"{payload}\",true);"
+            )
         );
     }
 }
