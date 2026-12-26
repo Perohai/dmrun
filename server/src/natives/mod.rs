@@ -27,6 +27,7 @@ pub(crate) mod pixel_ops;
 mod rand;
 mod regex;
 pub(crate) mod rust_g;
+mod rust_utils;
 mod rustg_ext;
 mod sound;
 mod state;

@@ -928,6 +928,7 @@ version = "0.1.27"
 dependencies = [
  "aho-corasick",
  "anyhow",
+ "base64",
  "bincode",
  "brotli",
  "chrono",
@@ -958,6 +959,7 @@ dependencies = [
  "md-5",
  "rand 0.9.5",
  "rayon",
+ "regex",
  "rusqlite",
  "serde",
  "serde_json",

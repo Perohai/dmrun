@@ -182,6 +182,7 @@ pub struct ExtState {
     pub gags: crate::gags::Gags,
     /// rust_g jobs: results are removed after they are collected.
     pub jobs: HashMap<String, RustgJob>,
+    pub(super) rust_utils: Option<Box<super::rust_utils::State>>,
     pub(super) astar: super::rust_g::AstarGraph,
     pub(super) redis_rq: super::rust_g::RedisQueue,
     /// Pixel data of /icon objects.

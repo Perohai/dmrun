@@ -26,16 +26,20 @@ pub(super) struct RustgRequest {
     request: ureq::Request,
     body: Vec<u8>,
     output: Option<std::path::PathBuf>,
+    accept_error_status: bool,
 }
 
 impl RustgRequest {
-    pub(super) fn prepare(method: &str, url: &str, body: String, headers: &str, options: &str) -> anyhow::Result<Self> {
+    pub(super) fn prepare(method: &str, url: &str, body: String, headers: &str, options: &str, utils: Option<&ureq::Agent>) -> anyhow::Result<Self> {
         let options: FileOptions = if options.is_empty() { FileOptions::default() } else { serde_json::from_str(options)? };
         let method = match method {
             "post" => "POST", "put" => "PUT", "patch" => "PATCH",
             "delete" => "DELETE", "head" => "HEAD", _ => "GET",
         };
-        let mut request = AGENT.request(method, url).set("User-Agent", "dmrun-rustg-subset");
+        let mut request = match utils {
+            Some(agent) => agent.request(method, url).set("User-Agent", "rust-utils/0.2.0"),
+            None => AGENT.request(method, url).set("User-Agent", "dmrun-rustg-subset"),
+        };
         if !headers.is_empty() {
             for (name, value) in serde_json::from_str::<std::collections::BTreeMap<String, String>>(headers)? {
                 request = request.set(&name, &value);
@@ -48,11 +52,15 @@ impl RustgRequest {
             Some(path) => std::fs::read(path)?,
             None => body.into_bytes(),
         };
-        Ok(Self { request, body, output: options.output_filename })
+        Ok(Self { request, body, output: options.output_filename, accept_error_status: utils.is_some() })
     }
 
     pub(super) fn send(self, discard: bool) -> anyhow::Result<String> {
-        let response = self.request.send_bytes(&self.body)?;
+        // rust-utils reports HTTP failures as responses. Keep rust_g's error strings.
+        let response = match self.request.send_bytes(&self.body) {
+            Err(ureq::Error::Status(_, response)) if self.accept_error_status => response,
+            result => result?,
+        };
         if discard { return Ok(String::new()); }
         let status = response.status();
         let mut headers = serde_json::Map::new();

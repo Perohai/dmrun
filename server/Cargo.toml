@@ -38,6 +38,8 @@ wtransport = { version = "0.7.2", default-features = false, features = ["ring"],
 tiny_http = "0.12"
 corosensei = "0.2"
 fancy-regex = "0.14"
+regex = "1"
+base64 = "0.22"
 md-5 = "0.10"
 sha1 = "0.10"
 sha2 = "0.10"

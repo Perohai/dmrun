@@ -85,6 +85,21 @@ Run the fixed-corpus checks against a locally built engine with `python3 tools/m
 - Set `DMRUN_RUSTG_EXTERNAL=1` to prefer an external library, or configure `DMRUN_EXTENSION_DIR` / `DMRUN_EXTENSION_GAME_DIR=1`.
 - Out-of-process 32-bit and 64-bit BYONDAPI extension hosts (`DMRUN_EXTENSION_HOST` / `DMRUN_EXTENSION_HOST64`) can be built from [`tools/byondapi/`](../tools/byondapi/).
 
+### SS220 rust-utils
+
+The built-in `librust_utils` implementation covers the 11 exports used by Primera
+from [rust-utils 0.2.1](https://github.com/ss220club/rust-utils/tree/0.2.1).
+The release reports the package version `0.2.0` via `get_version`.
+DMRun accepts both `librust_utils` and `./librust_utils.so` without a native
+library. An explicitly configured external implementation takes precedence.
+
+- `regex_replace` applies Rust regex flags and replacements globally. Invalid patterns return `Words replace.` for compatibility.
+- `cyrillic_to_latin` and `latin_to_cyrillic` use the library's transliteration conventions.
+- `file_write` decodes standard Base64 when argument three is `"true"`. Invalid data returns an error and leaves the existing file intact.
+- `start_http_client` and `shutdown_http_client` manage a per-VM HTTP client. The blocking, asynchronous, polling and fire-and-forget calls share the engine's HTTP implementation. HTTP error responses retain their status, headers and body.
+
+Run `cargo test -p dmrun --test rust_utils` for DM-level checks using a local HTTP server.
+
 ## 6. Compatibility Switches (`dmrun.json`)
 
 Place an optional `dmrun.json` next to your `.dme` to tune compatibility flags or Rust native proc overrides:

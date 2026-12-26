@@ -85,11 +85,12 @@ impl Vm {
     fn extension(&mut self, library: &str, func: &str, args: &[Value], execute: bool, usr: Value) -> RtResult<Value> {
         let rustg = matches!(library.rsplit('/').next(), Some("rust_g" | "rust_g.dll" | "librust_g.so"))
             && crate::byond_api::relative_library_path(library).is_some();
+        let utils = super::rust_utils::matches_library(library);
         if self.standby_mode {
             // Only the built-in implementation is isolated. Never enter an
             // external library or run an export that writes shared state.
             let external = crate::settings::env_var_os("DMRUN_RUSTG_EXTERNAL").as_deref() == Some("1".as_ref());
-            if !rustg || external {
+            if !(rustg || utils) || external {
                 crate::standby::abort_standby(&format!("rust_g:external:{library}:{func}"));
             }
             if execute {
@@ -128,16 +129,17 @@ impl Vm {
             crate::standby::opened(Path::new(self.flat(&arg(args, pos)).as_ref()));
         }
         let response = (|| {
-            if !rustg {
+            if !(rustg || utils) {
                 return self.byond_api_call(library, func, args, usr, execute);
             }
-            if crate::settings::env_var_os("DMRUN_RUSTG_EXTERNAL").as_deref() == Some("1".as_ref()) {
+            // An operator-provided rust-utils worker still takes precedence.
+            if (utils && !self.standby_mode) || crate::settings::env_var_os("DMRUN_RUSTG_EXTERNAL").as_deref() == Some("1".as_ref()) {
                 if let Some(value) = self.byond_api_call(library, func, args, usr, execute)? {
                     return Ok(Some(value));
                 }
-                return self.rustg_export(func, args, execute);
+                return self.rustg_export(func, args, execute, utils);
             }
-            if let Some(value) = self.rustg_export(func, args, execute)? {
+            if let Some(value) = self.rustg_export(func, args, execute, utils)? {
                 return Ok(Some(value));
             }
             if self.standby_mode {
@@ -206,8 +208,13 @@ impl Vm {
         staged.to_string_lossy().into_owned()
     }
 
-    fn rustg_export(&mut self, func: &str, a: &[Value], execute: bool) -> RtResult<Option<Value>> {
+    fn rustg_export(&mut self, func: &str, a: &[Value], execute: bool, utils: bool) -> RtResult<Option<Value>> {
         let s = |vm: &Vm, i: usize| -> String { vm.flat(&arg(a, i)).to_string() };
+        if utils && !matches!(func, "http_request_async" | "http_request_blocking" | "http_request_fire_and_forget"
+            | "http_check_request" | "file_write")
+        {
+            return Ok(self.rust_utils_export(func, a, execute));
+        }
         let truthy = |b: bool| Value::str(if b { "true" } else { "false" });
         Ok(Some(exports!(func, execute;
             "uuid_v4" => Value::str(&uuid::Uuid::new_v4().to_string()),
@@ -262,7 +269,16 @@ impl Vm {
                         }
                     }
                 }
-                let req = match super::http::RustgRequest::prepare(&method, &url, s(self, 2), &s(self, 3), &options) {
+                let (body, headers) = (s(self, 2), s(self, 3));
+                let agent = if utils {
+                    let Some(agent) = self.ext.rust_utils.get_or_insert_with(Default::default).http.as_ref() else {
+                        return Ok(Some(Value::str("HTTP client is shut down")));
+                    };
+                    Some(agent)
+                } else {
+                    None
+                };
+                let req = match super::http::RustgRequest::prepare(&method, &url, body, &headers, &options, agent) {
                     Ok(req) => req,
                     Err(e) => return Ok(Some(Value::str(&e.to_string()))),
                 };
@@ -344,6 +360,17 @@ impl Vm {
             },
             "file_write" | "file_append" | "log_write" => {
                 let (data, path) = if func == "log_write" { (s(self, 1), s(self, 0)) } else { (s(self, 0), s(self, 1)) };
+                let decoded;
+                let bytes = if utils && s(self, 2) == "true" {
+                    use ::base64::Engine;
+                    decoded = match ::base64::prelude::BASE64_STANDARD.decode(&data) {
+                        Ok(bytes) => bytes,
+                        Err(e) => return Ok(Some(Value::str(&e.to_string()))),
+                    };
+                    decoded.as_slice()
+                } else {
+                    data.as_bytes()
+                };
                 let icon_key = icon_cache_key(&path);
                 if self.standby_mode && crate::standby::overlay_active() {
                     self.snapshot_file_icons(&icon_key);
@@ -357,7 +384,7 @@ impl Vm {
                         crate::standby::abort_standby(&format!("rust_g:{func}:outside:{path}"));
                     };
                     let result = match func {
-                        "file_write" => write_rustg_file(&staged, &data),
+                        "file_write" => write_rustg_file(&staged, bytes),
                         "file_append" => std::fs::OpenOptions::new()
                             .create(true)
                             .append(true)
@@ -379,7 +406,7 @@ impl Vm {
                     "file_write" => {
                         self.ext.sf.io_before_overwrite(target);
                         RUSTG_LOGS.with(|logs| { logs.borrow_mut().remove(target); });
-                        let res = write_rustg_file(target, &data);
+                        let res = write_rustg_file(target, bytes);
                         if res.is_ok() {
                             self.ext.sf.io_overwrite_completed(target, true);
                         }
@@ -761,7 +788,7 @@ fn rustg_parent(path: &Path) -> &Path {
         .unwrap_or(Path::new("."))
 }
 
-fn write_rustg_file(path: &Path, data: &str) -> io::Result<()> {
+fn write_rustg_file(path: &Path, data: &[u8]) -> io::Result<()> {
     let parent = rustg_parent(path);
     std::fs::create_dir_all(parent)?;
     #[cfg(unix)]
@@ -773,7 +800,7 @@ fn write_rustg_file(path: &Path, data: &str) -> io::Result<()> {
     };
     #[cfg(not(unix))]
     let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
-    temporary.write_all(data.as_bytes())?;
+    temporary.write_all(data)?;
     // Defer fsync to clean shutdown / explicit Flush to avoid tick-thread btrfs stalls
     // while still guaranteeing atomic inode replacement with zero partial reads.
     temporary.persist(path).map_err(|e| e.error)?;
