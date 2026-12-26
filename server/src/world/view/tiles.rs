@@ -673,6 +673,17 @@ impl Tiles {
         // Remaining atoms are movables in `tile.contents` (never turfs).
         for id in tile.contents.iter() {
             let Some(o) = vm.obj(id) else { continue };
+            // A floating layer is ordered within its visual parent. Drawing
+            // it again at its turf with the default object layer leaves a
+            // detached copy behind (e.g. masked items in a closing locker).
+            // Check the live reverse link before reusing the tile cache:
+            // attaching/detaching doesn't necessarily change the child.
+            if o.has_vis_locs
+                && o.vars.get_sym(sym::LAYER).and_then(Value::as_num).is_some_and(|l| l < 0.0)
+                && vm.vis_locs_lists.get(&id).is_some_and(|parents| !parents.borrow().items.is_empty())
+            {
+                continue;
+            }
             let stamp = proof::Stamp::of_non_turf(o);
             let multi = has_multi && vm.ext.bound_locs.contains_key(&id);
             multi_any |= multi;

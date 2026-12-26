@@ -3294,6 +3294,104 @@ fn push_am_and_pull_emit_matching_smooth_glide_over_json_poses_and_dmrb() {
 }
 
 #[test]
+fn floating_vis_contents_draw_once_and_return_to_the_turf_on_detach() {
+    let dir = tempfile::tempdir().unwrap();
+    let dme = dir.path().join("floating.dme");
+    std::fs::write(&dme, r#"
+/world
+    maxx = 5
+    maxy = 5
+    maxz = 1
+/obj/locker
+    icon = 'locker.dmi'
+    pixel_y = 32
+/obj/item
+    icon = 'item.dmi'
+    layer = -2
+/mob/Login()
+    ..()
+    loc = locate(3, 3, 1)
+    var/obj/locker/L = new(loc)
+    L.tag = "locker"
+    var/obj/item/I = new(loc)
+    I.tag = "item"
+"#).unwrap();
+    let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+    let mut vm = Vm::new(ctx, tree, dir.path().into(), Default::default());
+    vm.boot(&[]).unwrap();
+    let peer = join(&mut vm, "Locker", false);
+    let locker = vm.tags["locker"];
+    let item = vm.tags["item"];
+    let read = |vm: &mut Vm| {
+        vm.send_views();
+        let packet = peer.rx.try_iter().find(|s| s.starts_with("{\"t\":\"view\"")).unwrap();
+        let view: serde_json::Value = serde_json::from_str(&packet).unwrap();
+        let rows = view["atoms"].as_array().unwrap();
+        let root = rows.iter().any(|r| r[0] == item.0);
+        let parent = rows.iter().find(|r| r[0] == locker.0).unwrap();
+        let child = parent[5]["o"].as_array().is_some_and(|overlays| {
+            overlays.iter().any(|a| a["vi"] == item.0 && a["i"] == "item.dmi")
+        });
+        (root, child)
+    };
+    assert_eq!(read(&mut vm), (true, false));
+    assert!(vm.vis_link_at(locker, &Value::Ref(item), None));
+    assert_eq!(read(&mut vm), (false, true));
+    assert!(vm.vis_unlink(locker, item));
+    assert_eq!(read(&mut vm), (true, false));
+    vm.set_var(&Value::Ref(item), "layer", Value::Num(3.0)).unwrap();
+    assert!(vm.vis_link_at(locker, &Value::Ref(item), None));
+    assert_eq!(read(&mut vm), (true, true), "absolute layers can be mirrored");
+}
+
+#[test]
+fn long_range_scope_streams_shifted_view_and_keeps_walls_opaque() {
+    let dir = tempfile::tempdir().unwrap();
+    let dme = dir.path().join("scope.dme");
+    std::fs::write(&dme, r#"
+/world
+    maxx = 60
+    maxy = 50
+    maxz = 1
+    view = "19x15"
+/turf
+    icon = 'floor.dmi'
+/turf/wall
+    opacity = 1
+/obj/marker
+    icon = 'marker.dmi'
+/mob/Login()
+    ..()
+    loc = locate(10, 10, 1)
+    new /obj/marker(locate(10, 40, 1))
+    new /turf/wall(locate(10, 41, 1))
+    new /obj/marker(locate(10, 42, 1))
+    new /obj/marker(locate(48, 10, 1))
+"#).unwrap();
+    let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+    let mut vm = Vm::new(ctx, tree, dir.path().into(), Default::default());
+    vm.boot(&[]).unwrap();
+    let peer = join(&mut vm, "Scope", false);
+    let client = Value::Ref(peer.id);
+    let markers = |vm: &mut Vm| {
+        let mut atoms = Vec::new();
+        vm.client_map_positioned(peer.id, &mut atoms).unwrap();
+        atoms.into_iter().filter_map(|(id, x, y, _)| {
+            (vm.obj(id)?.ty == vm.find_type("/obj/marker")?).then_some((x, y))
+        }).collect::<Vec<_>>()
+    };
+    assert!(markers(&mut vm).is_empty());
+    vm.set_var(&client, "pixel_y", Value::Num(960.0)).unwrap();
+    assert_eq!(markers(&mut vm), [(10, 40)]);
+    vm.set_var(&client, "pixel_y", Value::Num(0.0)).unwrap();
+    vm.set_var(&client, "pixel_x", Value::Num(1216.0)).unwrap();
+    assert_eq!(markers(&mut vm), [(48, 10)]);
+    vm.set_var(&client, "pixel_x", Value::Num(-100_000.0)).unwrap();
+    vm.set_var(&client, "pixel_y", Value::Num(-100_000.0)).unwrap();
+    assert_eq!(vm.client_view_shift(peer.id), [38, 30]);
+}
+
+#[test]
 fn client_pixel_offset_and_animate_expand_pvs_preserve_los_and_stream_json_and_dmrb() {
     use dmrun_protocol::binary_view::{decode_view_frame, frame_to_json, BinaryViewStreamDecoder};
     use std::net::{TcpListener, TcpStream};

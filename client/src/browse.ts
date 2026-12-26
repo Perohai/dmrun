@@ -1309,13 +1309,24 @@ window.addEventListener('unhandledrejection', function (e) {
   dmrunReportError('unhandled rejection: ' + String(r && r.message || r),
     r && (r.fileName || r.sourceURL) || '', r && r.lineNumber || 0, r && r.columnNumber || 0, r);
 });
-// Goon ships navigation writes in classic scripts. Load them in source order
-// through CORS so we can rewrite the writes and keep their source URLs.
+// External classic scripts can send BYOND commands via location, just like
+// inline scripts. Keep their source order and URLs when rewriting navigation.
 var dmrunScripts = Promise.resolve();
+var dmrunLobbyParsed;
+var dmrunFinishLobbyParse;
 (function () {
   var rewrite = ${REWRITE_NAVIGATION};
-  window.__dmrunLoadScript = function (src, charset) {
+  window.__dmrunLoadScript = function (src, charset, deferLobby) {
     var url = new URL(src, document.baseURI).href;
+    // A title script captures DOM nodes at top level. Even a cached response
+    // must wait until the parser has created the buttons and progress bar.
+    if (deferLobby && !dmrunLobbyParsed) {
+      dmrunLobbyParsed = new Promise(function (resolve) {
+        dmrunFinishLobbyParse = resolve;
+        document.addEventListener('DOMContentLoaded', resolve, { once: true });
+      });
+      dmrunLobbyParsed.then(dmrunDocumentReady);
+    }
     dmrunScripts = dmrunScripts.then(async function () {
       var source;
       try {
@@ -1325,6 +1336,7 @@ var dmrunScripts = Promise.resolve();
       } catch (error) {
         dmrunReportError('Could not read script for navigation rewriting: ' + error.message, '', 0, 0, error, url);
       }
+      if (deferLobby) await dmrunLobbyParsed;
       var script = document.createElement('script');
       if (charset) script.charset = charset;
       if (source !== undefined) {
@@ -1453,11 +1465,17 @@ window.__dmrunSeen = {};
     return result;
   };
 })();
-window.addEventListener('load', function () {
+// The lobby can receive output as soon as its deferred callbacks exist.
+// Waiting for window.load also waits for background art and video frames.
+var dmrunReadySent = false;
+function dmrunDocumentReady() {
   dmrunScripts.then(function () {
+    if (dmrunReadySent) return;
+    dmrunReadySent = true;
     parent.postMessage({ dmrunDocumentLoaded: window.__dmrunDocument }, '*');
   });
-}, { once: true });
+}
+window.addEventListener('load', dmrunDocumentReady, { once: true });
 function bridgeUrl(url) {
   var u = String(url).trim();
   if (/^byond:\\/\\//i.test(u)) return 'byond://' + u.slice(8);
@@ -2474,6 +2492,8 @@ export function startIframeMoveDrag(options: IframeMoveDragOptions): IframeMoveD
 }
 
 export interface Win {
+  /** Browser control name, when known to the host. */
+  id?: string;
   box: HTMLDivElement;
   frame: HTMLIFrameElement;
   dragStrip?: HTMLDivElement;
@@ -2677,7 +2697,11 @@ addEventListener('message', function(e) {
 });
 </script>`;
   const head = `<base href="${origin}${cachePath}"><style>html{-webkit-font-smoothing:antialiased}</style><script>window.__dmrunDocument=${generation}</script>${box}${tooltip}${BRIDGE}`;
-  html = rewriteBrowseScripts(html, origin + cachePath);
+  const lobby = /(?:^|\.)(?:nova_)?title_browser$/i.test(w?.id ?? '');
+  html = rewriteBrowseScripts(html, origin + cachePath, lobby);
+  // A background frame can stall the document's load events. At the end of
+  // the markup even a hot-cache title script can safely bind all controls.
+  if (lobby) html += '<script>if (window.dmrunFinishLobbyParse) window.dmrunFinishLobbyParse()</script>';
   // tgui's helpers only talk to the game when served from BYOND's local
   // web server; our bridge stands in for it.
   html = html.replace('location.hostname==="127.0.0.1"', 'true');
@@ -2689,7 +2713,7 @@ addEventListener('message', function(e) {
   return /<head\b[^>]*>/i.test(html) ? html.replace(/<head\b[^>]*>/i, (m) => m + head) : head + html;
 }
 
-function rewriteBrowseScripts(html: string, base: string): string {
+function rewriteBrowseScripts(html: string, base: string, lobby: boolean): string {
   const scripts = /<!--[\s\S]*?-->|<(style|textarea|title)\b[^>]*>[\s\S]*?<\/\1\s*>|<script\b((?:[^"'<>]|"[^"]*"|'[^']*')*)>([\s\S]*?)<\/script\s*>/gi;
   return html.replace(scripts, (full, _raw, attrs: string | undefined, body: string | undefined) => {
     if (attrs === undefined) return full;
@@ -2710,11 +2734,15 @@ function rewriteBrowseScripts(html: string, base: string): string {
       return full;
     }
     const localCache = url.origin === new URL(base).origin && url.pathname.startsWith(serverPath('/cache/'));
+    // tg-based games publish title_screen.js under a content hash. The
+    // window and local cache identify it even when the name is opaque.
+    const deferLobby = lobby && localCache && attributes.has('defer') &&
+      !attributes.has('async') && !attributes.has('nomodule');
     // The Goon asset pipeline can append a content hash to the filename.
     if (classic && !attributes.has('integrity') && /^https?:$/.test(url.protocol) &&
-        /\/(?:browserOutput|errorHandler|tooltip)(?:[.-][\da-f]{6,})?\.js$/i.test(url.pathname)) {
+        (deferLobby || /\/(?:browserOutput|errorHandler|tooltip)(?:[.-][\da-f]{6,})?\.js$/i.test(url.pathname))) {
       const args = JSON.stringify([url.href, attributes.get('charset') ?? '']).slice(1, -1).replace(/</g, '\\u003c');
-      return '<script>window.__dmrunLoadScript(' + args + ')</script>';
+      return '<script>window.__dmrunLoadScript(' + args + (deferLobby ? ',true' : '') + ')</script>';
     }
     return localCache && !attributes.has('crossorigin')
       ? '<script crossorigin="anonymous"' + attrs + '>' + body + '</script>'

@@ -2110,10 +2110,13 @@ where
             let Some([inv_x, inv_y]) = inverse_point(tr, rel_x, rel_y) else {
                 continue;
             };
-            let vis_half_w = (tr[0].abs() * icon_w + tr[1].abs() * icon_h) * 0.5;
-            let vis_half_h = (tr[2].abs() * icon_w + tr[3].abs() * icon_h) * 0.5;
-            let vis_x = (cur_x - (sx + icon_w * 0.5 + tr[4] - vis_half_w)).floor() as i32;
-            let vis_y = (cur_y - (sy + icon_h * 0.5 + tr[5] - vis_half_h)).floor() as i32;
+            // BYOND stores two rows [a b tx; d e ty]. vis-x/y are relative
+            // to the bottom left of the transformed bounding box.
+            let [a, b, tx, d, e, ty] = tr;
+            let vis_half_w = (a.abs() * icon_w + b.abs() * icon_h) * 0.5;
+            let vis_half_h = (d.abs() * icon_w + e.abs() * icon_h) * 0.5;
+            let vis_x = (rel_x - tx + vis_half_w).floor() as i32;
+            let vis_y = (rel_y - ty + vis_half_h).floor() as i32;
             (inv_x + icon_w * 0.5, inv_y + icon_h * 0.5, Some(vis_x), Some(vis_y))
         } else {
             (cur_x - sx, cur_y - sy, None, None)
@@ -2279,6 +2282,45 @@ mod tests {
             ops[0].plane, 0,
             "omitted screen plane must remain 0, not HUD_PLANE=40"
         );
+    }
+
+    #[test]
+    fn scaled_scope_reports_visual_pixels_across_the_whole_hud() {
+        let mut view = empty_view(10, 10, 9, 7);
+        view.screen.push(ScreenObjRow {
+            id: 701,
+            screen_loc: "CENTER-7,CENTER-7".into(),
+            name: "scope".into(),
+            app: Arc::new(App {
+                i: Some("scope.dmi".into()),
+                p: Some(40),
+                tr: Some([608.0 / 480.0, 0.0, 0.0, 0.0, 1.0, 0.0]),
+                ..Default::default()
+            }),
+        });
+        let sheet = Arc::new(DecodedSpriteSheet {
+            path: "scope.dmi".into(),
+            width: 480,
+            height: 480,
+            rgba: vec![255; 480 * 480 * 4],
+            meta: DmiMetadata {
+                version: "4.0".into(),
+                width: 480,
+                height: 480,
+                states: Default::default(),
+                total_frames: 1,
+            },
+        });
+        let mut cam = CameraFollow::default();
+        cam.on_view(&view, 0.0);
+        let ops = build_hit_test_ops(&view);
+        for (x, y) in [(0, 0), (303, 239), (303, 479), (607, 479)] {
+            let point = LogicalVec2::new(x as f32 + 0.5, y as f32 + 0.5);
+            let hit = hit_test(&ops, &cam, point, 0.0, 0.0, |_| Some(Arc::clone(&sheet)))
+                .expect("scope should receive pointer events up to the top edge");
+            assert_eq!((hit.id, hit.vx, hit.vy), (701, Some(x), Some(y)));
+            assert_eq!(hit.iy, y);
+        }
     }
 
     #[test]

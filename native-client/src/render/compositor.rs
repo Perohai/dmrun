@@ -9221,11 +9221,10 @@ fn try_inline_trivial_group(
     instances: &mut [SpriteInstanceCompact],
     cms: &mut Vec<ColorMatrixGpu>,
 ) -> bool {
-    if group.target.is_some() || !group.filters.is_empty() {
+    if group.target.is_some() {
         return false;
     }
-    // Discard 0-sprite groups and fully transparent groups outright.
-    if group.items.is_empty() || group.alpha <= 0.0 {
+    if group.filters.is_empty() && (group.items.is_empty() || group.alpha <= 0.0) {
         group.items.clear();
         return true;
     }
@@ -9268,6 +9267,35 @@ fn try_inline_trivial_group(
                 gd * sb + ge * se,
             ];
         };
+    // An isolated group is drawn into a viewport-sized target. Clipping it
+    // there before rotation loses offscreen tiles that should rotate into
+    // view (notably additive star fields). Transform the sprite geometry
+    // before rasterization, keeping blend, alpha and filters on the group.
+    // split_group_translation already moved the pivot and the children.
+    if !group.filters.is_empty() || group.blend >= 2 || group.alpha < 0.999 {
+        if let Some(tr) = group.transform {
+            let can_bake = tr[2] == 0.0 && tr[5] == 0.0 && group.items.iter().all(|item| {
+                let PlaneDrawItem::Sprites { range, .. } = item else { return false };
+                range.clone().all(|i| instances.get(i as usize).is_some_and(|inst| {
+                    let [x0, y0, x1, y1] = inst.clip_rect;
+                    x1 <= x0 || y1 <= y0
+                }))
+            });
+            if can_bake {
+                for item in &group.items {
+                    if let PlaneDrawItem::Sprites { range, .. } = item {
+                        for i in range.clone() {
+                            apply_group_transform_to_inst(&mut instances[i as usize], group.pivot, tr);
+                        }
+                    }
+                }
+                group.transform = None;
+            }
+        }
+        if !group.filters.is_empty() {
+            return false;
+        }
+    }
     let inst_cm_stages = |inst: &SpriteInstanceCompact| -> usize {
         if inst.cm_index > 0 {
             ((inst.cm_index >> 20) as usize) + 1
@@ -14345,6 +14373,76 @@ mod tests {
             2.0,
             4
         ));
+    }
+
+    #[test]
+    fn additive_parallax_tiles_cover_view_before_and_after_rotation() {
+        let Ok(gpu) = crate::render::GpuContext::initialize_headless() else {
+            eprintln!("No headless GPU, skipping parallax readback");
+            return;
+        };
+        let mut comp = WgpuCompositor::new_for_gpu(&gpu, 608, 480);
+        let assets = AssetManager::new(8);
+        assets.insert_sheet(make_solid_sheet("stars.dmi", 480, 480, [40, 80, 180, 255]));
+        let mut cam = CameraFollow::new(false);
+        let mut tiles = Vec::new();
+        for x in -2..=2 {
+            for y in -2..=2 {
+                if (x, y) != (0, 0) {
+                    tiles.push(App {
+                        i: Some("stars.dmi".into()),
+                        w: Some((480 * x) as f32),
+                        z: Some((480 * y) as f32),
+                        l: Some(-1.0),
+                        p: Some(-32767),
+                        ..Default::default()
+                    });
+                }
+            }
+        }
+        let k = std::f32::consts::FRAC_1_SQRT_2;
+        for (frame, tr) in [
+            [1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+            [0.0, 1.0, 0.0, -1.0, 0.0, -480.0],
+            [k, k, 119.0, -k, k, -290.0],
+            [-1.0, 0.0, -480.0, 0.0, -1.0, -480.0],
+            [k, -k, -137.0, k, k, 85.0],
+            [1.0, 0.0, -239.0, 0.0, 1.0, 239.0],
+        ].into_iter().enumerate() {
+            let layer = App {
+                i: Some("stars.dmi".into()),
+                p: Some(-20),
+                l: Some(1.0),
+                f: Some(570), // APPEARANCE_UI | KEEP_TOGETHER
+                b: Some(2),
+                tr: Some(tr),
+                o: Some(tiles.clone()),
+                ..Default::default()
+            };
+            let home = crate::protocol::ScreenObjRow {
+                id: 501,
+                screen_loc: "CENTER-7,CENTER-7".into(),
+                name: "".into(),
+                app: Arc::new(App {
+                    p: Some(-20),
+                    f: Some(794),
+                    b: Some(2),
+                    o: Some(vec![layer]),
+                    ..Default::default()
+                }),
+            };
+            let mut view = make_test_view(10, 10, vec![], vec![
+                test_master(App { p: Some(-20), ..Default::default() }), home,
+            ]);
+            view.rx = 9;
+            let (w, h, pixels) = render_and_readback_rgba(
+                &gpu, &mut comp, &view, frame as u64 + 1, &mut cam, &assets,
+                &RenderSettings::default(), frame as f64 * 50.0, frame as f64 * 0.5,
+            );
+            assert_eq!((w, h), (608, 480));
+            let gaps = pixels.chunks_exact(4).filter(|p| p[2] < 140 || p[0] > 100).count();
+            assert_eq!(gaps, 0, "uncovered pixels in frame {frame}, transform {tr:?}");
+        }
     }
 
     #[test]

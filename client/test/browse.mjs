@@ -77,6 +77,59 @@ assert.ok(scripts.includes('window.__dmrunLoadScript("https://cdn.example/js/bro
 assert.ok(scripts.includes('<script type="application/json">{"example":"location = 1"}</script>'));
 assert.ok(scripts.includes('<!-- <script src="not-a-script.js"></script> -->'));
 
+// Hashed title scripts read the DOM and signal readiness via BYOND navigation.
+// Keep the document load event blocked to model a slow background movie.
+{
+  const title = '<script defer src="asset.1234abcd.js"></script>';
+  const messages = [];
+  const html = prepareDocument('<html><head>' + title + '</head><body><button disabled>13%</button></body></html>',
+    { id: 'mapwindow.title_browser' }, 17, 'scope', {});
+  const dom = new JSDOM(html, {
+    url: 'http://127.0.0.1/',
+    runScripts: 'dangerously',
+    beforeParse(w) {
+      w.parent = { postMessage: data => messages.push(data) };
+      w.addEventListener('load', e => e.stopImmediatePropagation(), { once: true });
+      w.document.addEventListener('DOMContentLoaded', e => e.stopImmediatePropagation(), { once: true });
+      w.fetch = async url => {
+        assert.equal(url, 'http://127.0.0.1/cache/scope/asset.1234abcd.js');
+        return { ok: true, text: async () => `
+          const button = document.querySelector('button');
+          function updateLoadedCount(n) { button.textContent = n + '%'; }
+          function finishLoading() { button.disabled = false; }
+          window.location = 'byond://?src=0x1;titleReady=true';
+        ` };
+      };
+    },
+  });
+  try {
+    const w = dom.window;
+    await new Promise(resolve => setImmediate(resolve));
+    assert.ok(messages.some(m => m.dmrunCall === 'byond://?src=0x1;titleReady=true'));
+    const ready = () => messages.filter(m => m.dmrunDocumentLoaded === 17).length;
+    assert.equal(ready(), 1);
+    for (const [func, text] of [['updateLoadedCount', '100'], ['finishLoading', '']]) {
+      w.dispatchEvent(new w.MessageEvent('message', {
+        source: w.parent, data: { dmrunOutput: { func, text }, generation: 17 },
+      }));
+    }
+    assert.equal(w.document.querySelector('button').textContent, '100%');
+    assert.equal(w.document.querySelector('button').disabled, false);
+    w.dispatchEvent(new w.Event('load'));
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(ready(), 1);
+  } finally {
+    dom.window.close();
+  }
+  for (const [id, script] of [
+    ['chat', title], ['title_browser', title.replace('defer', 'async defer')],
+    ['title_browser', title.replace('defer', 'defer integrity="sha256-abc"')],
+    ['title_browser', title.replace('asset.', 'https://cdn.example/asset.')],
+  ]) {
+    assert.ok(!prepareDocument(script, { id }, 17, 'scope', {}).includes('window.__dmrunLoadScript("'));
+  }
+}
+
 // Verify BRIDGE runtime hooks in a sandboxed VM context (window.open, navigation, form submit, runByond).
 const match = BRIDGE.match(/<script>([\s\S]*)<\/script>/i);
 assert.ok(match, 'BRIDGE must contain <script>');

@@ -24,7 +24,12 @@ const SEE_TURFS: i32 = 1 << 4;
 const SEE_SELF: i32 = 1 << 5;
 const SEE_THRU: i32 = 1 << 9;
 const BLIND_OVERRIDE_MASK: i32 = SEE_MOBS | SEE_OBJS | SEE_TURFS | SEE_SELF;
-const MAX_EYE_PIXEL_TILE_SHIFT: i32 = 16;
+// Small views retain the original 16-tile margin. Long-range scopes can pan
+// by twice the viewport on either axis. Bound the extra LOS work even for
+// very large views or malformed animation endpoints.
+fn eye_shift_limit(radius: i32) -> i32 {
+    (2 * (2 * radius + 1)).clamp(16, 48)
+}
 /// Sub-tile camera shake deadzone (1/4 tile = 8 px on 32×32 tiles): ignores
 /// tiny gun-recoil kicks for PVS/LOS expansion so shooting does not thrash
 /// `LOS_CACHE`, churn outer-ring tiles, or clear `departing_ground`.
@@ -4202,27 +4207,29 @@ impl Vm {
         }
         let iw = f32::from(icon_size.0.max(1));
         let ih = f32::from(icon_size.1.max(1));
+        let (rx, ry) = self.client_view_extent(client);
+        let (max_x, max_y) = (eye_shift_limit(rx), eye_shift_limit(ry));
         let dead_x = iw * EYE_PIXEL_SHIFT_DEADZONE_FRAC;
         let dead_y = ih * EYE_PIXEL_SHIFT_DEADZONE_FRAC;
         let min_dx = if total_min_x >= -dead_x {
             0
         } else {
-            ((total_min_x / iw).floor() as i32).clamp(-MAX_EYE_PIXEL_TILE_SHIFT, 0)
+            ((total_min_x / iw).floor() as i32).clamp(-max_x, 0)
         };
         let max_dx = if total_max_x <= dead_x {
             0
         } else {
-            ((total_max_x / iw).ceil() as i32).clamp(0, MAX_EYE_PIXEL_TILE_SHIFT)
+            ((total_max_x / iw).ceil() as i32).clamp(0, max_x)
         };
         let min_dy = if total_min_y >= -dead_y {
             0
         } else {
-            ((total_min_y / ih).floor() as i32).clamp(-MAX_EYE_PIXEL_TILE_SHIFT, 0)
+            ((total_min_y / ih).floor() as i32).clamp(-max_y, 0)
         };
         let max_dy = if total_max_y <= dead_y {
             0
         } else {
-            ((total_max_y / ih).ceil() as i32).clamp(0, MAX_EYE_PIXEL_TILE_SHIFT)
+            ((total_max_y / ih).ceil() as i32).clamp(0, max_y)
         };
         (min_dx, max_dx, min_dy, max_dy)
     }
