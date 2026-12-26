@@ -1199,7 +1199,7 @@ export class NativeShell extends InGameShellController {
         this.browse(msg.options, msg.html);
         return;
       case 'output':
-        this.output(msg.control, msg.text);
+        this.output(msg.control, msg.text, msg.single ? true : undefined);
         return;
       case 'winset':
         this.winset(msg.control, parseWinsetParams(msg.params), false);

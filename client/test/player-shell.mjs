@@ -249,7 +249,7 @@ test('display preferences normalize invalid storage and provide predictable scal
   const storage = memoryStorage();
   const defaults = {
     uiScale: 100, sightShade: true, preferBinaryView: true,
-    pixelMovement: true, cameraSmoothing: true, clickRipples: false, interfaceMotion: true, performanceHud: false, developerMode: false,
+    pixelMovement: true, cameraSmoothing: true, dragGhost: true, clickRipples: false, interfaceMotion: true, performanceHud: false, developerMode: false,
   };
   assert.deepEqual(loadDisplaySettings(storage), { ...defaults, renderer: 'auto', scaling: 'fit' });
   storage.setItem('dmrun-settings.display', '{"renderer":"canvas","scaling":"pixel","hoverHints":true}');
@@ -842,7 +842,7 @@ test('display settings persist the HUD and effects, with live localized performa
     input.dispatchEvent(new window.Event('change', { bubbles: true }));
   };
   assert.ok(hud.hidden);
-  assert.ok(get('pixel-movement').checked && get('camera-smoothing').checked && !get('click-ripples').checked);
+  assert.ok(get('pixel-movement').checked && get('camera-smoothing').checked && get('drag-ghost-pref').checked && !get('click-ripples').checked);
   const preset = get('quality-preset'), upscaler = get('quality-antiAliasing');
   preset.value = 'ultra';
   preset.dispatchEvent(new window.Event('change', { bubbles: true }));
@@ -884,12 +884,13 @@ test('display settings persist the HUD and effects, with live localized performa
 
   toggle('pixel-movement', false);
   toggle('camera-smoothing', false);
+  toggle('drag-ghost-pref', false);
   toggle('click-ripples', false);
   toggle('interface-motion', false);
   assert.equal(window.document.documentElement.classList.contains('no-interface-motion'), true);
   assert.deepEqual(shell.loadDisplaySettings(), {
     renderer: 'auto', scaling: 'fit', uiScale: 100, sightShade: true, preferBinaryView: true,
-    pixelMovement: false, cameraSmoothing: false, clickRipples: false,
+    pixelMovement: false, cameraSmoothing: false, dragGhost: false, clickRipples: false,
     interfaceMotion: false, performanceHud: true, developerMode: false,
   });
   toggle('performance-hud-pref', false);

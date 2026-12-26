@@ -221,6 +221,87 @@ fn a_reused_wire_id_comes_with_a_new_serial() {
     assert!(section(&frames, T_OBJ_POSITION, 1).iter().any(|r| (r.0, r.1) == (reused, 2)));
 }
 
+// DreamSeeker deletes an object named with a serial other than the one it was placed with.
+#[test]
+fn messages_about_a_movable_carry_its_serial_whichever_way_it_faces() {
+    use crate::byond_media::{decode_flick, FlickTarget, FLICK};
+    let (_root, mut vm) = room();
+    let (client, rx) = connect(&mut vm, "owner");
+    let mob = vm.client_mob(client).unwrap();
+    let near = *vm.grid.get(&(3, 1, 1)).unwrap();
+    let alt = *vm.grid.get(&(4, 1, 1)).unwrap();
+    let old = create(&mut vm, "/obj/token");
+    vm.relocate(old, Some(near));
+    view(&mut vm, client, &rx);
+    let reused = wire(&vm, client, old);
+    vm.relocate(old, None);
+    for step in 0..=wire_ids::COOLDOWN_VIEWS + 1 {
+        vm.relocate(mob, Some(if step % 2 == 0 { near } else { alt }));
+        view(&mut vm, client, &rx);
+    }
+    let token = create(&mut vm, "/obj/token");
+    vm.relocate(token, Some(near));
+    view(&mut vm, client, &rx);
+    assert_eq!(wire(&vm, client, token), reused);
+
+    let expected = [(token, 2, reused, 2), (mob, 3, wire(&vm, client, mob), 1)];
+    for dir in [2., 4., 8., 1.] {
+        for (id, kind, reference, serial) in expected {
+            vm.set_var(&Value::Ref(id), "dir", Value::Num(dir)).unwrap();
+            vm.ext.animations.insert(id, vec![pulse(vm.time)]);
+            vm.set_var(&Value::Ref(id), "name", Value::str("moving")).unwrap();
+            let started = packets(&view(&mut vm, client, &rx));
+            assert_eq!(started.iter().map(|p| (p.atom_kind, p.atom_id, p.serial)).collect::<Vec<_>>(), [(kind, reference, serial)]);
+            vm.ext.animations.remove(&id);
+            vm.set_var(&Value::Ref(id), "name", Value::str("still")).unwrap();
+            let cleared = packets(&view(&mut vm, client, &rx));
+            assert_eq!(cleared.iter().map(|p| (p.atom_kind, p.atom_id, p.serial, p.steps.len())).collect::<Vec<_>>(), [(kind, reference, serial, 0)]);
+
+            let mut frame = Frame::new(Value::Null, Value::Null);
+            vm.call_global_pub(&mut frame, "flick", vec![(None, Value::str("body")), (None, Value::Ref(id))]).unwrap();
+            vm.tick();
+            let flick = rx.try_iter().find_map(|p| match p {
+                WsPayload::Native(FLICK, body) => decode_flick(&body),
+                _ => None,
+            });
+            let FlickTarget::State { atom_kind, atom_id, serial: sent, .. } = flick.unwrap() else { panic!() };
+            assert_eq!((atom_kind, atom_id, sent), (if kind == 3 { 0 } else { 2 }, reference, serial));
+            let native = vm.clients[&client].native.as_ref().unwrap();
+            let (stat_kind, stat_id, stat_serial, _) = native.movable_stat_info(id).unwrap();
+            assert_eq!((stat_kind, stat_id, stat_serial), (kind, reference, serial));
+        }
+    }
+}
+
+// DreamDaemon sends no type 240 for what it just removed, and a clear would bring back an empty object.
+#[test]
+fn an_animated_movable_that_leaves_is_only_removed() {
+    let (_root, mut vm) = room();
+    let (client, rx) = connect(&mut vm, "owner");
+    let near = *vm.grid.get(&(3, 1, 1)).unwrap();
+    let far = *vm.grid.get(&(25, 1, 1)).unwrap();
+    let token = create(&mut vm, "/obj/token");
+    vm.relocate(token, Some(near));
+    vm.ext.animations.insert(token, vec![pulse(vm.time)]);
+    assert_eq!(packets(&view(&mut vm, client, &rx)).len(), 1);
+    let reference = wire(&vm, client, token);
+    vm.relocate(token, Some(far));
+    let left = view(&mut vm, client, &rx);
+    assert_eq!(section(&left, T_OBJ_POSITION, 0), [(reference, 1, vec![])]);
+    assert!(packets(&left).is_empty());
+    vm.relocate(token, Some(near));
+    assert_eq!(packets(&view(&mut vm, client, &rx)).len(), 1);
+}
+
+fn pulse(start: f32) -> AnimTrack {
+    AnimTrack {
+        parallel: false,
+        start,
+        loops: -1,
+        steps: vec![AnimStep { time: 5., easing: 0, vars: vec![("y", json!(0), json!(8))] }],
+    }
+}
+
 #[test]
 fn a_glide_size_change_alone_reaches_the_client() {
     let (_root, mut vm) = room();
@@ -233,6 +314,80 @@ fn a_glide_size_change_alone_reaches_the_client() {
     let glide = [0x10, 0, 0, 0x80, 0x40];
     assert!(frames.iter().any(|(kind, b)| *kind == T_APPEARANCE && b.windows(5).any(|w| w == glide)));
     assert!(frames.iter().any(|(kind, _)| *kind == T_OBJ_POSITION));
+}
+
+// DreamDaemon 516.1689 with world.fps = 20: the value set, the type 55 body and what fps reads back.
+#[test]
+fn client_fps_reaches_the_client_as_whole_milliseconds() {
+    let (_root, mut vm) = room_from(r#"
+/client/authenticate = 0
+/client/proc/frames(v)
+    fps = v
+/client/proc/lag(v)
+    tick_lag = v
+/world
+    fps = 20
+    maxx = 5
+    maxy = 5
+/mob/Login()
+    ..()
+    loc = locate(3,3,1)
+"#);
+    let (client, rx) = connect(&mut vm, "owner");
+    let ticks = |vm: &mut Vm| -> Vec<String> {
+        view(vm, client, &rx).iter().filter(|f| f.0 == 55).map(|f| f.1.iter().map(|b| format!("{b:02x}")).collect()).collect()
+    };
+    assert_eq!(ticks(&mut vm), ["3200000032000000"]);
+    let read = |vm: &mut Vm, name: &str| vm.get_var(&Value::Ref(client), name).unwrap().as_num().unwrap();
+    assert_eq!((read(&mut vm, "fps"), read(&mut vm, "tick_lag")), (0., 0.));
+
+    let null = || Value::Null;
+    for (setter, value, body, fps, lag) in [
+        ("frames", Value::Num(100.), "320000000a000000", 100., 0.1),
+        ("frames", Value::Num(60.), "3200000010000000", 63., 0.16),
+        ("frames", Value::Num(30.), "3200000021000000", 30., 0.33),
+        ("frames", Value::Num(144.), "3200000006000000", 167., 0.06),
+        ("frames", Value::Num(501.), "3200000001000000", 1000., 0.01),
+        ("frames", Value::Num(1001.), "3200000032000000", 0., 0.),
+        ("frames", Value::Num(7.), "320000008e000000", 7., 1.42),
+        ("frames", Value::Num(0.5), "32000000d0070000", 1., 20.),
+        ("frames", Value::Num(-5.), "3200000032000000", 0., 0.),
+        ("frames", Value::Num(59.9), "3200000010000000", 63., 0.16),
+        ("frames", Value::str("abc"), "3200000032000000", 0., 0.),
+        ("lag", Value::Num(0.25), "3200000019000000", 40., 0.25),
+        ("lag", null(), "3200000032000000", 0., 0.),
+        ("lag", Value::Num(0.29), "320000001d000000", 34., 0.29),
+        ("lag", Value::Num(0.259), "3200000019000000", 40., 0.25),
+        ("lag", Value::Num(0.001), "3200000032000000", 0., 0.),
+        ("lag", Value::Num(1000.), "32000000a0860100", 0., 1000.),
+        ("frames", Value::Num(0.0000001), "3200000032000000", 0., 0.),
+        ("frames", Value::Num(100.), "320000000a000000", 100., 0.1),
+    ] {
+        vm.call_proc(Value::Ref(client), setter, vec![(None, value.clone())], Value::Null).unwrap();
+        assert_eq!(ticks(&mut vm), [body], "{setter} {value:?}");
+        assert_eq!((read(&mut vm, "fps"), read(&mut vm, "tick_lag")), (fps, lag), "{setter} {value:?}");
+        assert!(ticks(&mut vm).is_empty());
+    }
+
+    let world = vm.world;
+    let world_fps = |vm: &mut Vm, fps: f32| {
+        vm.set_var(&Value::Ref(world), "fps", Value::Num(fps)).unwrap();
+        ticks(vm)
+    };
+    assert_eq!(world_fps(&mut vm, 10.), ["640000000a000000"]);
+    vm.set_var(&Value::Ref(client), "fps", Value::Num(0.)).unwrap();
+    assert_eq!(world_fps(&mut vm, 60.), ["1000000010000000"]);
+}
+
+#[test]
+fn a_frame_rate_declared_on_the_client_type_applies_from_the_first_view() {
+    for (declared, body, fps) in [("fps = 60", [50, 0, 0, 0, 16, 0, 0, 0], 63.), ("tick_lag = 0.255", [50, 0, 0, 0, 25, 0, 0, 0], 40.)] {
+        let (_root, mut vm) = room_from(&format!("/client/authenticate = 0\n/client/{declared}\n/world/fps = 20\n/world/maxx = 3\n/world/maxy = 3\n"));
+        let (client, rx) = connect(&mut vm, "owner");
+        let sent = view(&mut vm, client, &rx);
+        assert_eq!(sent.iter().filter(|f| f.0 == 55).map(|f| f.1.clone()).collect::<Vec<_>>(), [body]);
+        assert_eq!(vm.get_var(&Value::Ref(client), "fps").unwrap().as_num(), Some(fps));
+    }
 }
 
 #[test]
@@ -380,6 +535,135 @@ fn shared_particle_datum_reaches_map_and_secondary_hud_owners() {
 }
 
 #[test]
+fn unchanged_atoms_keep_their_appearance_until_any_input_changes() {
+    let root = tempfile::tempdir().unwrap();
+    let dme = root.path().join("room.dme");
+    std::fs::write(root.path().join("equipment.dmi"), include_bytes!("../../../../tests/native/equipment.dmi")).unwrap();
+    std::fs::write(&dme, r#"
+/world
+    maxx = 3
+    maxy = 3
+    maxz = 1
+/turf/icon = 'equipment.dmi'
+/world/New()
+    ..()
+    new /obj/step(locate(1,1,1))
+/obj
+    icon = 'equipment.dmi'
+/obj/step
+    var/obj/held
+    var/image/badge
+    var/list/kept
+    New()
+        ..()
+        held = new
+        badge = image('equipment.dmi', "body")
+        kept = overlays
+        overlays += badge
+    proc/change(n)
+        switch(n)
+            if(1) icon_state = "body"
+            if(2) kept += image('equipment.dmi', "other")
+            if(3) vis_contents += held
+            if(4) held.icon_state = "deep"
+            if(5) held.overlays += badge
+            if(6) color = list(0,1,0, 1,0,0, 0,0,1)
+            if(7) color[1] = 0.5
+            if(8) transform = matrix(2, 0, 0, 0, 2, 0)
+            if(9) filters += filter(type="blur", size=2)
+            if(10) filters[1].size = 4
+            if(11)
+                var/area/a = loc.loc
+                a.overlays += badge
+            if(12) invisibility = 101
+"#).unwrap();
+    let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+    let mut vm = Vm::new(ctx, tree, root.path().into(), Default::default());
+    vm.boot(&[]).unwrap();
+    let turf = *vm.grid.get(&(1, 1, 1)).unwrap();
+    let step = vm.obj(turf).unwrap().contents.iter().next().unwrap();
+    let held = vm.obj(step).unwrap().vars.get(&vm.syms, "held").and_then(Value::as_ref).unwrap();
+    let looks = |vm: &mut Vm| [step, held, turf].map(|id| visual::appearance(vm, id, &mut HashMap::default()));
+    let mut previous = looks(&mut vm);
+    for n in 1..=12 {
+        for (again, before) in looks(&mut vm).iter().zip(&previous) {
+            assert!(Rc::ptr_eq(again.as_ref().unwrap(), before.as_ref().unwrap()), "serialized again before change {n}");
+        }
+        vm.call_proc(Value::Ref(step), "change", vec![(None, Value::Num(n as f32))], Value::Null).unwrap();
+        let next = looks(&mut vm);
+        assert_ne!(next, previous, "change {n} was missed");
+        previous = next;
+    }
+}
+
+#[test]
+fn appearance_cache_handles_animations_deleted_objects_cap_and_last_native_disconnect() {
+    let (_root, mut vm) = room();
+
+    // 1. Direct cache miss when a zero-var delay animate() starts on a cached atom.
+    let token = create(&mut vm, "/obj/token");
+    vm.relocate(token, Some(*vm.grid.get(&(2, 1, 1)).unwrap()));
+    let first = visual::appearance(&mut vm, token, &mut HashMap::default()).unwrap();
+    let second = visual::appearance(&mut vm, token, &mut HashMap::default()).unwrap();
+    assert!(Rc::ptr_eq(&first, &second));
+    assert!(vm.caches.native_appearances.contains(token));
+
+    vm.ext.animations.insert(token, vec![AnimTrack {
+        parallel: false,
+        start: vm.time,
+        loops: 1,
+        steps: vec![AnimStep { time: 5., easing: 1, vars: Vec::new() }],
+    }]);
+    let mut cache = std::mem::take(&mut vm.caches.native_appearances);
+    assert!(cache.get(&vm, token).is_none(), "active zero-var animation must bypass AppearanceCache");
+    vm.caches.native_appearances = cache;
+    let _ = visual::appearance(&mut vm, token, &mut HashMap::default());
+    assert!(!vm.caches.native_appearances.contains(token), "animated atom must not stay in timeless cache");
+    vm.ext.animations.remove(&token);
+
+    // 2. sweep() drops del()'ed objects immediately and enforces the hard entry cap.
+    vm.caches.native_appearances.clear();
+    let objs: Vec<ObjId> = (0..6).map(|i| {
+        vm.tick_count = 100 + i;
+        let id = create(&mut vm, "/obj/token");
+        vm.relocate(id, Some(*vm.grid.get(&(2, 1, 1)).unwrap()));
+        let _ = visual::appearance(&mut vm, id, &mut HashMap::default());
+        id
+    }).collect();
+    assert_eq!(vm.caches.native_appearances.len(), 6);
+    let doomed = objs[5];
+    vm.delete(doomed).unwrap();
+    let mut cache = std::mem::take(&mut vm.caches.native_appearances);
+    cache.sweep_for_test(&vm, 64, 0);
+    assert!(!cache.contains(doomed), "deleted object must be evicted by sweep()");
+    assert_eq!(cache.len(), 5);
+    // Hard cap of 4 evicts oldest entries down to target = 2 (keeping ticks 103, 104).
+    cache.sweep_for_test(&vm, 4, 0);
+    assert_eq!(cache.len(), 2);
+    assert!(cache.contains(objs[3]) && cache.contains(objs[4]));
+    assert!(!cache.contains(objs[0]) && !cache.contains(objs[1]) && !cache.contains(objs[2]));
+    vm.caches.native_appearances = cache;
+
+    // 3. Disconnecting the last DreamSeeker client clears native_appearances (even if a web client remains).
+    let (c1, rx1) = connect(&mut vm, "native1");
+    let (c2, _rx2) = connect(&mut vm, "native2");
+    let (web_tx, _web_rx) = channel();
+    let web_login = Login {
+        key: "webuser".into(), locale: "en".into(), address: "127.0.0.1".into(),
+        token: String::new(), cid: String::new(), view_delta: false,
+    };
+    let c_web = vm.connect(&web_login, WsOut::from_channel(web_tx));
+    assert!(vm.clients[&c_web].native.is_none());
+
+    let _ = view(&mut vm, c1, &rx1);
+    assert!(vm.caches.native_appearances.len() > 0);
+    vm.detach_client(c1);
+    assert!(vm.caches.native_appearances.len() > 0, "cache stays warm while another native client is connected");
+    vm.detach_client(c2);
+    assert_eq!(vm.caches.native_appearances.len(), 0, "last native client disconnect must clear native_appearances");
+}
+
+#[test]
 fn turf_membership_matches_the_stock_516_1689_bridge_capture() {
     // Same hello-room attach/detach records read by bridge::view's
     // stock_visual_contents_attach_and_detach_from_turf test.
@@ -433,7 +717,7 @@ fn generated_flick_is_announced_in_each_recipients_slot_space() {
                     icon_slot: slot,
                     atom_kind: 2,
                     atom_id: 50,
-                    dir: 2,
+                    serial: 2,
                 }),
             );
         }
@@ -452,7 +736,7 @@ fn generated_flick_is_announced_in_each_recipients_slot_space() {
                     icon_slot: first,
                     atom_kind: 2,
                     atom_id: 50,
-                    dir: 2
+                    serial: 2
                 })
             );
         }
@@ -507,6 +791,159 @@ fn crowded_tiles_and_large_layer_lists_survive_a_single_view() {
     assert!(frames
         .iter()
         .any(|(kind, b)| *kind == T_APPEARANCE && &b[..4] == child));
+}
+
+/// The parts of a type 38 body the layer and cursor tests look at.
+struct Drawn {
+    name: String,
+    icon_state: String,
+    drop_zone: bool,
+    pointers: [(u8, u32); 3],
+    layers: [Vec<u32>; 2],
+    layer: f32,
+}
+
+fn drawn(frames: &[(u16, Vec<u8>)]) -> std::collections::BTreeMap<u32, Drawn> {
+    fn take<'a>(b: &mut &'a [u8], n: usize) -> &'a [u8] {
+        let (head, tail) = b.split_at(n);
+        *b = tail;
+        head
+    }
+    fn text(b: &mut &[u8]) -> String {
+        let end = b.iter().position(|&c| c == 0).unwrap();
+        let text = String::from_utf8_lossy(take(b, end)).into_owned();
+        take(b, 1);
+        text
+    }
+    let word = |b: &mut &[u8]| usize::from(u16::from_le_bytes(take(b, 2).try_into().unwrap()));
+    let long = |b: &mut &[u8]| u32::from_le_bytes(take(b, 4).try_into().unwrap());
+    frames.iter().filter(|f| f.0 == T_APPEARANCE).map(|(_, body)| {
+        let b = &mut &body[..];
+        let id = long(b);
+        let name = text(b);
+        take(b, 5);
+        let icon_state = text(b);
+        take(b, 1 + usize::from(!name.is_empty()));
+        text(b);
+        take(b, 10);
+        let drop_zone = take(b, 3)[0] & 1 != 0;
+        let pointers = std::array::from_fn(|_| match take(b, 1)[0] {
+            2 => (2, long(b)),
+            shape => (shape, 0),
+        });
+        take(b, 4);
+        let verbs = word(b);
+        take(b, 2 * verbs);
+        let layers = std::array::from_fn(|_| (0..word(b)).map(|_| long(b)).collect());
+        let layer = f32::from_le_bytes(take(b, 4).try_into().unwrap());
+        (id, Drawn { name, icon_state, drop_zone, pointers, layers, layer })
+    }).collect()
+}
+
+#[test]
+fn overlays_go_out_sorted_by_layer_however_they_were_added() {
+    // DD 516.1689: ascending at every depth, ties keep their order, planes do not count, negative layers become -1.
+    let (_root, mut vm) = room_from(r#"
+/client/authenticate = 0
+/world
+    maxx = 5
+    maxy = 5
+    view = 2
+/turf/icon = 'equipment.dmi'
+/obj/icon = 'equipment.dmi'
+/proc/lay(l, s, p = 0)
+    var/image/I = image('equipment.dmi', null, s, l)
+    I.plane = p
+    return I
+/obj/worn/New()
+    ..()
+    for(var/l in list(-14, -19, -1, -23, 4, -16, 3.5))
+        overlays += lay(l, "[l]")
+    overlays += lay(-19, "again")
+    underlays += lay(-14, "over")
+    underlays += lay(-19, "under")
+/obj/nested/New()
+    ..()
+    var/image/I = lay(-7, "outer")
+    I.overlays += lay(-2, "in2")
+    I.overlays += lay(-9, "in9")
+    I.overlays += lay(4, "in4")
+    overlays += I
+    overlays += lay(-8, "first")
+/obj/planes/New()
+    ..()
+    overlays = list(lay(-2, "a", 5), lay(-3, "b", -5), lay(-0.5, "c"), lay(-0.2, "d"), lay(6, "e", -3), lay(5, "f", 9), lay(0, "g"))
+/obj/sunk/layer = -5
+/world/New()
+    ..()
+    for(var/T in list(/obj/worn, /obj/nested, /obj/planes, /obj/sunk))
+        new T(locate(2, 2, 1))
+/mob/Login()
+    ..()
+    loc = locate(2, 2, 1)
+"#);
+    let (client, rx) = connect(&mut vm, "owner");
+    let seen = drawn(&view(&mut vm, client, &rx));
+    let states = |ids: &[u32]| ids.iter().map(|id| seen[id].icon_state.as_str()).collect::<Vec<_>>().join(" ");
+    let named = |name: &str| seen.values().find(|a| a.name == name).unwrap();
+    let worn = named("worn");
+    assert_eq!(states(&worn.layers[0]), "-23 -19 again -16 -14 -1 3.5 4");
+    assert_eq!(states(&worn.layers[1]), "under over");
+    assert_eq!(worn.layers[0].iter().map(|id| seen[id].layer).collect::<Vec<_>>(), [-1., -1., -1., -1., -1., -1., 3.5, 4.]);
+    let nested = named("nested");
+    assert_eq!(states(&nested.layers[0]), "first outer");
+    assert_eq!(states(&seen[&nested.layers[0][1]].layers[0]), "in9 in2 in4");
+    assert_eq!(states(&named("planes").layers[0]), "b a c d g f e");
+    assert_eq!(named("sunk").layer, -1.);
+}
+
+#[test]
+fn mouse_cursors_of_an_atom_reach_the_client() {
+    // DD 516.1689 rooms lay and lay2, pointers in the order over, drag, drop.
+    let (_root, mut vm) = room_from(r#"
+/client/authenticate = 0
+/world
+    maxx = 5
+    maxy = 5
+    view = 2
+/turf/icon = 'equipment.dmi'
+/obj/icon = 'equipment.dmi'
+/obj/none
+/obj/drag/mouse_drag_pointer = MOUSE_ACTIVE_POINTER
+/obj/hand/mouse_over_pointer = MOUSE_HAND_POINTER
+/obj/drop/mouse_drop_pointer = MOUSE_DROP_POINTER
+/obj/nodrop/mouse_drop_pointer = MOUSE_INACTIVE_POINTER
+/obj/zone/mouse_drop_zone = 1
+/obj/file/mouse_drag_pointer = 'equipment.dmi'
+/obj/state/mouse_drag_pointer = "body"
+/world/New()
+    ..()
+    for(var/T in typesof(/obj) - list(/obj, /obj/none))
+        new T(locate(2, 2, 1))
+/mob/Login()
+    ..()
+    loc = locate(2, 2, 1)
+"#);
+    let none = create(&mut vm, "/obj/none");
+    vm.relocate(none, Some(*vm.grid.get(&(2, 2, 1)).unwrap()));
+    let (client, rx) = connect(&mut vm, "owner");
+    let seen = drawn(&view(&mut vm, client, &rx));
+    let named = |name: &str| seen.values().find(|a| a.name == name).unwrap();
+    for (name, shapes) in [
+        ("none", [0, 0, 1]), ("drag", [0, 1, 1]), ("hand", [7, 0, 1]), ("drop", [0, 0, 4]), ("nodrop", [0, 0, 0]),
+        ("zone", [0, 0, 1]), ("file", [0, 2, 1]), ("state", [0, 2, 1]),
+    ] {
+        assert_eq!(named(name).pointers.map(|p| p.0), shapes, "{name}");
+        assert_eq!(named(name).drop_zone, name == "zone", "{name}");
+    }
+    for (name, state) in [("file", ""), ("state", "body")] {
+        let picture = &seen[&named(name).pointers[1].1];
+        assert_eq!((picture.icon_state.as_str(), picture.layer, picture.pointers), (state, -1., [(0, 0); 3]), "{name}");
+    }
+
+    vm.set_var(&Value::Ref(none), "mouse_drag_pointer", Value::Num(1.)).unwrap();
+    let changed = drawn(&view(&mut vm, client, &rx));
+    assert_eq!(changed.values().map(|a| a.pointers.map(|p| p.0)).collect::<Vec<_>>(), [[0, 1, 1]]);
 }
 
 #[test]
@@ -1028,7 +1465,7 @@ fn native_flick_uses_compact_wire_ids_for_movables_and_skips_turfs_and_areas() {
     ));
     assert!(matches!(
         &movable_flicks[1],
-        FlickTarget::State { state, atom_kind: 1, atom_id, .. }
+        FlickTarget::State { state, atom_kind: 0, atom_id, .. }
             if state == "body" && *atom_id == mob_wire
     ));
 }
@@ -1282,7 +1719,7 @@ fn native_statpanels_and_missile_emit_compact_wire_ids() {
     assert!(mob_wire < 16 && token_wire < 16);
 
     // 1. Native STATPANELS StatValue::Atom must carry compact wire ID.
-    let (kind, stat_wire, dir, app_id) = vm.clients[&client]
+    let (kind, stat_wire, serial, app_id) = vm.clients[&client]
         .native
         .as_ref()
         .unwrap()
@@ -1307,7 +1744,7 @@ fn native_statpanels_and_missile_emit_compact_wire_ids() {
                 value: StatValue::Atom {
                     kind: 2,
                     id: token_wire,
-                    dir,
+                    serial,
                     app_id,
                 },
                 index: 0,
@@ -1315,15 +1752,15 @@ fn native_statpanels_and_missile_emit_compact_wire_ids() {
         )
     );
 
-    // 2. emit_missile start_atom must carry compact wire IDs for both mob and obj emitters.
+    // 2. emit_missile end_atom must carry compact wire IDs for both mob and obj targets.
     let mut frame = Frame::new(Value::Null, Value::Null);
     vm.call_global_pub(
         &mut frame,
         "missile",
         vec![
             (None, Value::Ref(token)),
-            (None, Value::Ref(mob)),
             (None, Value::Ref(end_turf)),
+            (None, Value::Ref(mob)),
         ],
     )
     .unwrap();
@@ -1332,8 +1769,8 @@ fn native_statpanels_and_missile_emit_compact_wire_ids() {
         "missile",
         vec![
             (None, Value::Ref(token)),
-            (None, Value::Ref(token)),
             (None, Value::Ref(end_turf)),
+            (None, Value::Ref(token)),
         ],
     )
     .unwrap();
@@ -1345,8 +1782,8 @@ fn native_statpanels_and_missile_emit_compact_wire_ids() {
         })
         .collect();
     assert_eq!(missiles.len(), 2);
-    assert_eq!(missiles[0].start_atom, Some((1, mob_wire)));
-    assert_eq!(missiles[1].start_atom, Some((2, token_wire)));
+    assert_eq!(missiles[0].end_atom, Some((1, mob_wire)));
+    assert_eq!(missiles[1].end_atom, Some((2, token_wire)));
 }
 
 #[test]
@@ -1483,37 +1920,115 @@ fn steps_inside_the_buffer_send_no_grid_and_leaving_it_scrolls() {
 }
 
 #[test]
-fn the_ring_keeps_the_sight_rules_of_the_view() {
+fn hidden_tiles_reach_the_client_but_no_input_does() {
     let (_root, mut vm) = open_room(r#"
     for(var/yy in 18 to 22)
-        new /turf/wall(locate(23, yy, 1))
-    new /turf/wall(locate(16, 24, 1))
+        new /turf/wall(locate(22, yy, 1))
 "#);
-    let token = create(&mut vm, "/obj/token");
-    vm.relocate(token, Some(*vm.grid.get(&(16, 22, 1)).unwrap()));
-    vm.set_var(&Value::Ref(token), "invisibility", Value::Num(30.)).unwrap();
+    let place = |vm: &mut Vm, x| {
+        let token = create(vm, "/obj/token");
+        vm.relocate(token, Some(*vm.grid.get(&(x, 20, 1)).unwrap()));
+        token
+    };
+    let hidden = place(&mut vm, 23);
+    let unseen = place(&mut vm, 18);
+    vm.set_var(&Value::Ref(unseen), "invisibility", Value::Num(30.)).unwrap();
     let (client, rx) = connect(&mut vm, "sight");
     let mob = vm.client_mob(client).unwrap();
     let frames = view(&mut vm, client, &rx);
     let mut grid = CachedGrid::default();
     grid.apply(&frames);
-    assert_eq!(grid.turf(27, 20), Some(0));
-    assert_ne!(grid.turf(23, 20), Some(0));
-    assert_ne!(grid.turf(11, 20), Some(0));
-    assert_seen_as_by_a_wider_view(&mut vm, client, &grid);
-    assert!(!positioned_ids(&frames).contains(&on_wire(&vm, client, token)));
+    assert!(grid.cells.iter().all(|&turf| turf != 0));
+    let ids = positioned_ids(&frames);
+    assert!(ids.contains(&on_wire(&vm, client, hidden)) && !ids.contains(&on_wire(&vm, client, unseen)));
+    assert!(!vm.clients[&client].view_contains(hidden));
+    assert!(!vm.clients[&client].view_contains(*vm.grid.get(&(23, 20, 1)).unwrap()));
+    assert_eq!(native_click(&mut vm, client, hidden, (23, 20)), 0.);
 
-    // A step inside the buffer that changes what is seen sends a patch, not the grid.
+    // What the mob sees changes, the grid does not.
     step(&mut vm, mob, 0, 1);
-    let frames = view(&mut vm, client, &rx);
-    assert_eq!(kinds(&frames), [241]);
-    grid.apply(&frames);
-    assert_seen_as_by_a_wider_view(&mut vm, client, &grid);
+    assert!(kinds(&view(&mut vm, client, &rx)).is_empty());
 
-    vm.set_var(&Value::Ref(mob), "see_invisible", Value::Num(30.)).unwrap();
+    vm.set_var(&Value::Ref(mob), "sight", Value::Num(28.)).unwrap();
     let frames = view(&mut vm, client, &rx);
-    assert!(positioned_ids(&frames).contains(&on_wire(&vm, client, token)));
-    assert!(!vm.clients[&client].view_contains(token));
+    assert_eq!(frames.iter().map(|f| f.0).collect::<Vec<_>>(), [T_MOB_POSITION]);
+    assert_eq!(frames[0].1[..2], [0x21, 28]);
+    assert!(vm.clients[&client].view_contains(hidden));
+
+    // Going pure BLIND (EyeSight::None) clears hidden turfs and movables while sending sight=BLIND.
+    vm.set_var(&Value::Ref(mob), "sight", Value::Num(1.)).unwrap();
+    let blind_frames = view(&mut vm, client, &rx);
+    let mob_frame = blind_frames.iter().find(|f| f.0 == T_MOB_POSITION).unwrap();
+    assert_eq!(mob_frame.1[..2], [0x21, 1]);
+    grid.apply(&blind_frames);
+    assert!(grid.cells.iter().all(|&turf| turf == 0));
+    assert!(!vm.clients[&client].view_contains(hidden));
+    assert!(vm.clients[&client].native.as_ref().unwrap().movables.is_empty());
+}
+
+#[test]
+fn blind_mob_streams_zero_hidden_turfs_or_movables_even_in_default_mode() {
+    let (_root, mut vm) = open_room(r#"
+    for(var/yy in 18 to 22)
+        new /turf/wall(locate(22, yy, 1))
+"#);
+    let hidden = create(&mut vm, "/obj/token");
+    vm.relocate(hidden, Some(*vm.grid.get(&(23, 20, 1)).unwrap()));
+    let (client, rx) = connect(&mut vm, "blind");
+    let mob = vm.client_mob(client).unwrap();
+    vm.set_var(&Value::Ref(mob), "sight", Value::Num(1.)).unwrap();
+    vm.send_native_view_with_strict_los(client, &mut HashMap::default(), false);
+    let frames: Vec<_> = rx.try_iter().filter_map(|p| match p {
+        WsPayload::Native(kind, body) => Some((kind, body)),
+        _ => None,
+    }).collect();
+    let mut grid = CachedGrid::default();
+    grid.apply(&frames);
+    assert!(grid.cells.iter().all(|&turf| turf == 0), "blind client must receive no hidden turfs");
+    assert!(positioned_ids(&frames).is_empty(), "blind client must receive no hidden movables");
+    assert!(!vm.clients[&client].view_contains(hidden));
+}
+
+#[test]
+fn strict_los_mode_prefetches_outer_turfs_without_leaking_wall_occluded_movables() {
+    let (_root, mut vm) = open_room(r#"
+    for(var/yy in 17 to 23)
+        new /turf/wall(locate(22, yy, 1))
+"#);
+    let place = |vm: &mut Vm, kind: &str, x, y| {
+        let id = create(vm, kind);
+        vm.relocate(id, Some(*vm.grid.get(&(x, y, 1)).unwrap()));
+        id
+    };
+    let hidden_obj = place(&mut vm, "/obj/token", 23, 20);
+    let hidden_mob = place(&mut vm, "/mob", 23, 21);
+    let visible_obj = place(&mut vm, "/obj/token", 19, 20);
+    let (client, rx) = connect(&mut vm, "strict");
+    let mob = vm.client_mob(client).unwrap();
+    let send_strict = |vm: &mut Vm| {
+        vm.send_native_view_with_strict_los(client, &mut HashMap::default(), true);
+        rx.try_iter().filter_map(|p| match p {
+            WsPayload::Native(kind, body) => Some((kind, body)),
+            _ => None,
+        }).collect::<Vec<_>>()
+    };
+
+    let frames = send_strict(&mut vm);
+    let mut grid = CachedGrid::default();
+    grid.apply(&frames);
+    // Outer buffer turfs are prefetched (0 blank tiles while scrolling).
+    assert!(grid.cells.iter().all(|&turf| turf != 0));
+    let ids = positioned_ids(&frames);
+    assert!(ids.contains(&on_wire(&vm, client, visible_obj)));
+    assert!(!ids.contains(&on_wire(&vm, client, hidden_obj)), "wall-occluded obj leaked in strict mode");
+    assert!(!ids.contains(&on_wire(&vm, client, hidden_mob)), "wall-occluded mob leaked in strict mode");
+
+    // SEE_MOBS (4) reveals mobs behind walls in strict mode while keeping occluded objs hidden.
+    vm.set_var(&Value::Ref(mob), "sight", Value::Num(4.)).unwrap();
+    let frames = send_strict(&mut vm);
+    let ids = positioned_ids(&frames);
+    assert!(ids.contains(&on_wire(&vm, client, hidden_mob)));
+    assert!(!ids.contains(&on_wire(&vm, client, hidden_obj)));
 }
 
 #[test]
@@ -1565,7 +2080,7 @@ fn multi_tile_movable_anchored_in_ring_is_not_duplicated_by_margin() {
     let mut map = vm.client_map(client).unwrap();
     let in_view = map.atoms.len();
     assert!(map.atoms.contains(&wide));
-    vm.client_map_margin(client, [(11, 29), (11, 29)], (5, 5), &mut map.atoms);
+    vm.client_map_margin(client, [(11, 29), (11, 29)], (5, 5), false, &mut map.atoms);
     assert_eq!(map.atoms.iter().filter(|&&id| id == wide).count(), 1);
     assert!(!map.atoms[in_view..].contains(&wide));
 
@@ -1575,27 +2090,71 @@ fn multi_tile_movable_anchored_in_ring_is_not_duplicated_by_margin() {
     assert!(vm.clients[&client].view_contains(wide));
 }
 
-// Inside the view a cell is drawn when its turf is clickable; in the ring, when a view reaching the buffer edge would include it.
-fn assert_seen_as_by_a_wider_view(vm: &mut Vm, client: ObjId, grid: &CachedGrid) {
-    let (cx, cy, _) = vm.coords(vm.client_mob(client).unwrap()).unwrap();
-    let [x0, y0] = [grid.origin[0], grid.origin[1]].map(|v| i32::from(v) + 1);
-    let side = i32::from(CachedGrid::SIDE);
-    let [wx, wy] = [(cx - x0).max(x0 + side - 1 - cx), (cy - y0).max(y0 + side - 1 - cy)];
-    vm.set_var(&Value::Ref(client), "view", Value::str(&format!("{}x{}", 2 * wx + 1, 2 * wy + 1))).unwrap();
-    let wide: crate::fast::HashSet<ObjId> = vm.client_map(client).unwrap().atoms.into_iter().collect();
-    vm.set_var(&Value::Ref(client), "view", Value::Num(3.)).unwrap();
-    for y in y0..y0 + side {
-        for x in x0..x0 + side {
-            let turf = *vm.grid.get(&(x, y, 1)).unwrap();
-            let drawn = grid.turf(x as u16, y as u16).unwrap() != 0;
-            let expected = if (x - cx).abs() <= 3 && (y - cy).abs() <= 3 {
-                vm.clients[&client].view_contains(turf)
-            } else {
-                wide.contains(&turf)
-            };
-            assert_eq!(drawn, expected, "turf {x},{y}");
-        }
-    }
+#[test]
+fn luminosity_above_six_preserves_full_extended_byte_and_compact_flags() {
+    let (_root, mut vm) = room();
+    let (client, rx) = connect(&mut vm, "lumtest");
+    let lamp = create(&mut vm, "/obj/token");
+    vm.relocate(lamp, Some(*vm.grid.get(&(2, 1, 1)).unwrap()));
+    vm.set_var(&Value::Ref(lamp), "name", Value::str("bright_lamp")).unwrap();
+    vm.set_var(&Value::Ref(lamp), "luminosity", Value::Num(10.)).unwrap();
+    vm.set_var(&Value::Ref(lamp), "opacity", Value::Num(1.)).unwrap();
+    vm.set_var(&Value::Ref(lamp), "density", Value::Num(1.)).unwrap();
+
+    let parse_flags_and_lum = |body: &[u8]| -> Option<(String, u8, u8)> {
+        let mut s = &body[4..];
+        let name_end = s.iter().position(|&b| b == 0)?;
+        let name = String::from_utf8_lossy(&s[..name_end]).into_owned();
+        s = &s[name_end + 2 + 4..]; // NUL + desc NUL + icon slot
+        let state_end = s.iter().position(|&b| b == 0)?;
+        s = &s[state_end + 1..];
+        let init_end = s.iter().position(|&b| b == 0)?;
+        s = &s[init_end + 1..];
+        let mt_end = s.iter().position(|&b| b == 0)?;
+        s = &s[mt_end + 1 + 8..]; // maptext + w/h/x/y
+        let flags = s[1];
+        s = &s[12..]; // dir, flags, fixed0..2, [0,0], [1,255,255,0,0]
+        let verbs = usize::from(u16::from_le_bytes(s[..2].try_into().ok()?));
+        s = &s[2 + verbs * 2..];
+        let ov = usize::from(u16::from_le_bytes(s[..2].try_into().ok()?));
+        s = &s[2 + ov * 4..];
+        let uv = usize::from(u16::from_le_bytes(s[..2].try_into().ok()?));
+        s = &s[2 + uv * 4 + 4..]; // underlays + layer f32
+        let sl_end = s.iter().position(|&b| b == 0)?;
+        s = &s[sl_end + 1..];
+        let ext = if s[0] & 0x80 != 0 {
+            let v = u32::from_le_bytes(s[..4].try_into().ok()?);
+            s = &s[4..];
+            v
+        } else {
+            let v = u32::from(s[0]);
+            s = &s[1..];
+            v
+        };
+        let lum = if ext & 2 != 0 { s[0] } else { 0 };
+        Some((name, flags, lum))
+    };
+
+    let frames = view(&mut vm, client, &rx);
+    let (_, flags, lum) = frames.iter()
+        .filter(|(k, _)| *k == T_APPEARANCE)
+        .filter_map(|(_, b)| parse_flags_and_lum(b))
+        .find(|(n, _, _)| n == "bright_lamp")
+        .expect("bright_lamp appearance");
+    // 3-bit compact luminosity clamped to 7 (0x38) | drawn (0x04) | dense (0x02) | opaque (0x01) = 0x3f.
+    assert_eq!(flags, (7 << 3) | 4 | 2 | 1);
+    assert_eq!(lum, 10, "extended luminosity must not be truncated to compact 3-bit range");
+
+    // Changing luminosity from 10 to 15 (same compact flags 0x3f) must still emit a new appearance.
+    vm.set_var(&Value::Ref(lamp), "luminosity", Value::Num(15.)).unwrap();
+    let frames = view(&mut vm, client, &rx);
+    let (_, flags2, lum2) = frames.iter()
+        .filter(|(k, _)| *k == T_APPEARANCE)
+        .filter_map(|(_, b)| parse_flags_and_lum(b))
+        .find(|(n, _, _)| n == "bright_lamp")
+        .expect("updated bright_lamp appearance");
+    assert_eq!(flags2, (7 << 3) | 4 | 2 | 1);
+    assert_eq!(lum2, 15);
 }
 
 fn open_room(extra: &str) -> (tempfile::TempDir, Vm) {
@@ -1776,6 +2335,39 @@ fn native_click(vm: &mut Vm, client: ObjId, target: ObjId, (x, y): (i32, i32)) -
         "target": target, "loc": {"kind": "turf", "x": x, "y": y},
     }).to_string());
     vm.get_var(&Value::Ref(client), "clicks").unwrap().as_num().unwrap()
+}
+
+#[test]
+fn a_screen_button_takes_the_click_dreamseeker_sends_for_it() {
+    let (_root, mut vm) = open_room("");
+    let (client, rx) = connect(&mut vm, "owner");
+    let mob = vm.client_mob(client).unwrap();
+    let button = create(&mut vm, "/obj/token");
+    vm.set_var(&Value::Ref(button), "screen_loc", Value::str("1,1")).unwrap();
+    vm.set_var(&Value::Ref(client), "screen", Value::list(vec![Value::Ref(button)])).unwrap();
+    view(&mut vm, client, &rx);
+    let number = wire(&vm, client, button);
+    // Recorded from the 516.1689 client engine: a click on a screen object has no location.
+    let click = |number: u32| [
+        &[3, 0, 255, 255, 1][..], &number.to_le_bytes(), &[3, 0, 0, 255, 255, 0, 0, 2],
+        b"mapwindow.map\0\x02icon-x=5;icon-y=14;left=1;screen-loc=7:29,1:20\0",
+    ].concat();
+    let press = |vm: &mut Vm, number| {
+        let msg = crate::byond_native::client_input(2, &click(number)).unwrap();
+        vm.handle_input(client, &msg.to_string());
+        (vm.get_var(&Value::Ref(client), "clicks").unwrap().as_num().unwrap(), msg)
+    };
+    let (clicks, msg) = press(&mut vm, number);
+    assert_eq!(clicks, 1.);
+    assert_eq!(vm.describe_native_click(client, mob, &msg, None), format!(
+        r#"native_click passed on: {{"kind":"ref","id":{number}}} is /obj/token own=false screen=true view=true visible=true"#
+    ));
+    vm.set_var(&Value::Ref(client), "screen", Value::Null).unwrap();
+    view(&mut vm, client, &rx);
+    let (clicks, msg) = press(&mut vm, number);
+    assert_eq!(clicks, 1.);
+    let line = vm.describe_native_click(client, mob, &msg, Some("target"));
+    assert!(line.starts_with("native_click REFUSED for its target"), "{line}");
 }
 
 #[test]
@@ -1992,7 +2584,7 @@ fn verb_definitions_match_dreamdaemon_masks_ranges_and_sources() {
         let dd: Vec<u8> = (0..dd.len()).step_by(2).map(|i| u8::from_str_radix(&dd[i..i + 2], 16).unwrap()).collect();
         let owner = vm.find_type(owner).unwrap();
         let native = vm.native_verb(verb.into(), owner, vm.kind_of_type(owner)).unwrap();
-        assert_eq!(native.definition(u16::from_le_bytes([dd[0], dd[1]])), dd, "{verb}");
+        assert_eq!(native.definition(u16::from_le_bytes([dd[0], dd[1]]), 0), dd, "{verb}");
     }
     let turf = vm.find_type("/turf").unwrap();
     let default_turf = vm.native_verb("t_default".into(), turf, Kind::Turf).unwrap();
@@ -2306,4 +2898,1019 @@ fn turf_visuals_flushes_before_exceeding_frame_byte_cap() {
     turfs.finish(&mut frames);
     assert_eq!(frames.len(), 2);
     assert!(frames.iter().all(|(kind, body)| *kind == 216 && body.len() <= 2 + 32 * 1024));
+}
+
+#[test]
+fn a_movables_pixel_offsets_leave_its_appearance() {
+    let (_root, mut vm) = room();
+    let (client, rx) = connect(&mut vm, "owner");
+    let token = create(&mut vm, "/obj/token");
+    vm.relocate(token, Some(*vm.grid.get(&(3, 1, 1)).unwrap()));
+    let tile = *vm.grid.get(&(2, 1, 1)).unwrap();
+    vm.set_var(&Value::Ref(token), "pixel_x", Value::Num(5.)).unwrap();
+    vm.set_var(&Value::Ref(token), "pixel_z", Value::Num(-3.)).unwrap();
+    let frames = view(&mut vm, client, &rx);
+    let id = wire(&vm, client, token);
+    let sent = |frames: &[_], n| section(frames, T_OBJ_POSITION, n).into_iter().find(|r| r.0 == id).map(|r| r.2);
+    assert_eq!(sent(&frames, 5), Some(vec![5, 0, 0, 0, 0, 0, 0xfd, 0xff]));
+
+    vm.set_var(&Value::Ref(token), "pixel_x", Value::Num(9.)).unwrap();
+    let frames = view(&mut vm, client, &rx);
+    assert_eq!(frames.iter().map(|f| f.0).collect::<Vec<_>>(), [T_OBJ_POSITION]);
+    assert_eq!((sent(&frames, 4), sent(&frames, 5)), (None, Some(vec![9, 0, 0, 0, 0, 0, 0xfd, 0xff])));
+
+    // A turf has no position record, its offset stays in the appearance.
+    vm.set_var(&Value::Ref(tile), "pixel_x", Value::Num(5.)).unwrap();
+    assert!(view(&mut vm, client, &rx).iter().any(|(kind, b)| *kind == T_APPEARANCE && b.ends_with(&[8, 5, 0, 0, 0, 0, 0, 0, 0])));
+}
+
+#[test]
+fn step_offsets_and_animations_keep_raw_pixel_offsets_without_folding_or_snapping() {
+    let (_root, mut vm) = room();
+    let (client, rx) = connect(&mut vm, "animstep");
+    let parse_ext_offsets_and_alpha = |body: &[u8]| -> (u32, Option<[i16; 4]>, Option<u8>) {
+        let app_id = u32::from_le_bytes(body[..4].try_into().unwrap());
+        let mut s = &body[4..];
+        let skip_cstr = |s: &mut &[u8]| {
+            let end = s.iter().position(|&b| b == 0).unwrap();
+            *s = &s[end + 1..];
+        };
+        skip_cstr(&mut s); // name
+        assert_eq!(s[0], 0);
+        s = &s[5..]; // desc NUL + icon slot
+        skip_cstr(&mut s); // icon_state
+        skip_cstr(&mut s); // initial glyph
+        skip_cstr(&mut s); // maptext
+        s = &s[8 + 12..]; // maptext w/h/x/y + dir/flags/fixed/etc.
+        let verbs = usize::from(u16::from_le_bytes(s[..2].try_into().unwrap()));
+        s = &s[2 + verbs * 2..];
+        let ov = usize::from(u16::from_le_bytes(s[..2].try_into().unwrap()));
+        s = &s[2 + ov * 4..];
+        let uv = usize::from(u16::from_le_bytes(s[..2].try_into().unwrap()));
+        s = &s[2 + uv * 4 + 4..]; // underlays + layer f32
+        skip_cstr(&mut s); // screen_loc
+        let ext = if s[0] & 0x80 != 0 {
+            let v = u32::from_le_bytes(s[..4].try_into().unwrap());
+            s = &s[4..];
+            v
+        } else {
+            let v = u32::from(s[0]);
+            s = &s[1..];
+            v
+        };
+        if ext & 2 != 0 { s = &s[1..]; }
+        if ext & 4 != 0 { s = &s[1..]; }
+        let offsets = if ext & 8 != 0 {
+            let o = [0, 2, 4, 6].map(|i| i16::from_le_bytes(s[i..i + 2].try_into().unwrap()));
+            s = &s[8..];
+            Some(o)
+        } else {
+            None
+        };
+        if ext & 0x10 != 0 { s = &s[4..]; }
+        if ext & 0x20 != 0 { s = &s[24..]; }
+        let alpha = if ext & 0x40 != 0 { Some(s[3]) } else { None };
+        (app_id, offsets, alpha)
+    };
+
+    // 1. Movable with both pixel_* and step_*: Section 5 carries raw pixel_*, Section 7 carries step_*.
+    let stepped = create(&mut vm, "/obj/token");
+    vm.relocate(stepped, Some(*vm.grid.get(&(3, 1, 1)).unwrap()));
+    vm.set_var(&Value::Ref(stepped), "pixel_x", Value::Num(5.)).unwrap();
+    vm.set_var(&Value::Ref(stepped), "pixel_y", Value::Num(-3.)).unwrap();
+    vm.set_var(&Value::Ref(stepped), "step_x", Value::Num(7.)).unwrap();
+    vm.set_var(&Value::Ref(stepped), "step_y", Value::Num(4.)).unwrap();
+
+    let frames = view(&mut vm, client, &rx);
+    let sid = wire(&vm, client, stepped);
+    let sec = |frames: &[_], id, n| section(frames, T_OBJ_POSITION, n).into_iter().find(|r| r.0 == id).map(|r| r.2);
+    assert_eq!(sec(&frames, sid, 5), Some(streams::tests::bytes("0500fdff00000000")));
+    assert_eq!(sec(&frames, sid, 7), Some(streams::tests::bytes("0700040000000042")));
+    let base_app_id = u32::from_le_bytes(sec(&frames, sid, 4).unwrap().try_into().unwrap());
+    let apps: HashMap<u32, (Option<[i16; 4]>, Option<u8>)> = frames.iter()
+        .filter(|(k, _)| *k == T_APPEARANCE)
+        .map(|(_, b)| { let (id, off, a) = parse_ext_offsets_and_alpha(b); (id, (off, a)) })
+        .collect();
+    assert_eq!(apps[&base_app_id].0, None, "base movable type-38 must strip pixel offsets");
+
+    // 2. animate(pixel_x = 20) on stepped movable: endpoints use raw pixel_x (5 -> 20) with no step_x jump.
+    let start = vm.time;
+    vm.set_var(&Value::Ref(stepped), "pixel_x", Value::Num(20.)).unwrap();
+    vm.ext.animations.insert(stepped, vec![AnimTrack {
+        parallel: false,
+        start,
+        loops: 1,
+        steps: vec![AnimStep { time: 10., easing: 1, vars: vec![("x", json!(5), json!(20))] }],
+    }]);
+    let frames = view(&mut vm, client, &rx);
+    assert_eq!(sec(&frames, sid, 5), Some(streams::tests::bytes("1400fdff00000000")));
+    assert_eq!(sec(&frames, sid, 7), None, "unchanged step_x/step_y must not resend");
+    let anim = packets(&frames).into_iter().find(|p| (p.atom_kind, p.atom_id) == (2, sid)).unwrap();
+    let apps: HashMap<u32, (Option<[i16; 4]>, Option<u8>)> = frames.iter()
+        .filter(|(k, _)| *k == T_APPEARANCE)
+        .map(|(_, b)| { let (id, off, a) = parse_ext_offsets_and_alpha(b); (id, (off, a)) })
+        .collect();
+    assert_eq!(apps[&anim.steps[0].from_app].0, Some([5, -3, 0, 0]));
+    assert_eq!(apps[&anim.steps[0].to_app].0, Some([20, -3, 0, 0]));
+
+    // 3. animate(alpha = 100) on an offset+stepped movable keeps raw pixel_x=6 in animation step appearances (no snap to 0 or 15).
+    let faded = create(&mut vm, "/obj/token");
+    vm.relocate(faded, Some(*vm.grid.get(&(2, 1, 1)).unwrap()));
+    vm.set_var(&Value::Ref(faded), "pixel_x", Value::Num(6.)).unwrap();
+    vm.set_var(&Value::Ref(faded), "step_x", Value::Num(9.)).unwrap();
+    let _ = view(&mut vm, client, &rx);
+    let fid = wire(&vm, client, faded);
+    vm.set_var(&Value::Ref(faded), "alpha", Value::Num(100.)).unwrap();
+    vm.ext.animations.insert(faded, vec![AnimTrack {
+        parallel: false,
+        start: vm.time,
+        loops: 1,
+        steps: vec![AnimStep { time: 10., easing: 1, vars: vec![("a", json!(255), json!(100))] }],
+    }]);
+    let frames = view(&mut vm, client, &rx);
+    let base_faded_app = u32::from_le_bytes(sec(&frames, fid, 4).unwrap().try_into().unwrap());
+    let anim = packets(&frames).into_iter().find(|p| (p.atom_kind, p.atom_id) == (2, fid)).unwrap();
+    let apps: HashMap<u32, (Option<[i16; 4]>, Option<u8>)> = frames.iter()
+        .filter(|(k, _)| *k == T_APPEARANCE)
+        .map(|(_, b)| { let (id, off, a) = parse_ext_offsets_and_alpha(b); (id, (off, a)) })
+        .collect();
+    assert_eq!(apps[&base_faded_app], (None, Some(100)));
+    assert_eq!(apps[&anim.steps[0].from_app], (Some([6, 0, 0, 0]), None));
+    assert_eq!(apps[&anim.steps[0].to_app], (Some([6, 0, 0, 0]), Some(100)));
+
+    // 4. Clearing step_x/step_y back to 0 emits Section 7 with [0, 0, 32.0].
+    vm.set_var(&Value::Ref(stepped), "step_x", Value::Num(0.)).unwrap();
+    vm.set_var(&Value::Ref(stepped), "step_y", Value::Num(0.)).unwrap();
+    let frames = view(&mut vm, client, &rx);
+    assert_eq!(sec(&frames, sid, 7), Some(streams::tests::bytes("0000000000000042")));
+}
+
+#[test]
+fn camera_glides_with_eye_and_encodes_all_animate_movement_and_perspective_modes() {
+    let (_root, mut vm) = open_room("");
+    let (client, rx) = connect(&mut vm, "camglide");
+    let mob = vm.client_mob(client).unwrap();
+    let _ = view(&mut vm, client, &rx);
+
+    let eye_record = |frames: &[(u16, Vec<u8>)]| -> Option<(u8, [u8; 17])> {
+        let body = &frames.iter().find(|(k, _)| *k == T_MOB_POSITION)?.1;
+        let (header, _) = streams::tests::decode(T_MOB_POSITION, body);
+        let flags = header[0];
+        if flags & 6 == 0 {
+            return None;
+        }
+        let mut at = 1 + 4 * (flags & 6).count_ones() as usize;
+        at += if header[at] == 0 { 6 } else { 1 };
+        Some((flags, header[at..at + 17].try_into().unwrap()))
+    };
+
+    // 1. Stationary glide_size change emits a type-7 camera record matching DreamDaemon 516.1689.
+    vm.set_var(&Value::Ref(mob), "glide_size", Value::Num(8.)).unwrap();
+    let frames = view(&mut vm, client, &rx);
+    let (flags, rec) = eye_record(&frames).expect("stationary glide_size must emit camera record");
+    assert_eq!(flags, 0x03);
+    assert_eq!(&rec[..5], &[0x03, 0x06, 0x00, 0x00, 0x00]);
+    assert_eq!(&rec[9..13], &8f32.to_le_bytes());
+    assert_eq!(&rec[13..17], &32f32.to_le_bytes());
+
+    // 2. All animate_movement values (0, 1, 2, 3) flow through native_motion -> encode_camera.
+    for (i, (am, expected_byte)) in [(0., 0xc4u8), (1., 0x00), (2., 0x40), (3., 0x80)].into_iter().enumerate() {
+        vm.set_var(&Value::Ref(mob), "animate_movement", Value::Num(am)).unwrap();
+        let target = *vm.grid.get(&(21 + i as i32, 20, 1)).unwrap();
+        vm.relocate(mob, Some(target));
+        let frames = view(&mut vm, client, &rx);
+        let (_, rec) = eye_record(&frames).expect("step must emit camera record");
+        assert_eq!(rec[0], 0x03);
+        assert_eq!(rec[1], 0x06);
+        assert_eq!(rec[2], expected_byte, "animate_movement={am} wire byte mismatch");
+        assert_eq!(&rec[9..13], &8f32.to_le_bytes());
+    }
+
+    // 3. Toggling EDGE_PERSPECTIVE (2) while stationary must emit a camera record with updated mode.
+    vm.set_var(&Value::Ref(mob), "animate_movement", Value::Num(1.)).unwrap();
+    vm.set_var(&Value::Ref(client), "perspective", Value::Num(2.)).unwrap();
+    let frames = view(&mut vm, client, &rx);
+    let (flags, rec) = eye_record(&frames).expect("enabling EDGE_PERSPECTIVE while stationary must resend camera");
+    assert_eq!(flags, 0x03);
+    assert_eq!(rec[0], 0x21);
+
+    vm.set_var(&Value::Ref(client), "perspective", Value::Num(0.)).unwrap();
+    let frames = view(&mut vm, client, &rx);
+    let (flags, rec) = eye_record(&frames).expect("disabling EDGE_PERSPECTIVE while stationary must resend camera");
+    assert_eq!(flags, 0x03);
+    assert_eq!(rec[0], 0x03);
+
+    // 4. Changing density alone while stationary does not resend the camera header.
+    vm.set_var(&Value::Ref(mob), "density", Value::Num(0.)).unwrap();
+    let frames = view(&mut vm, client, &rx);
+    assert_eq!(eye_record(&frames), None);
+
+    // 5. Pointing client.eye at a turf sets mode=4, flags=4, movement=0, glide=0.
+    let turf = *vm.grid.get(&(24, 21, 1)).unwrap();
+    vm.set_var(&Value::Ref(client), "eye", Value::Ref(turf)).unwrap();
+    let frames = view(&mut vm, client, &rx);
+    let (_, rec) = eye_record(&frames).expect("turf eye must emit camera record");
+    assert_eq!(&rec[..5], &[0x04, 0x04, 0x00, 0x00, 0x00]);
+    assert_eq!(&rec[9..13], &0f32.to_le_bytes());
+}
+
+const QUESTION_ROOM: &str = r#"
+/client/authenticate = 0
+/world
+    maxx = 60
+    maxy = 40
+    view = 7
+/var/log = ""
+/var/list/dyn = list("alpha","beta","gamma ray")
+/turf/icon = 'equipment.dmi'
+/obj/marker/icon = 'equipment.dmi'
+/mob/icon = 'equipment.dmi'
+/mob/npc/name = "Bob Smith"
+/obj/marker/verb/olist(x in list("o1","o2"))
+    set name = "Obj Pick"
+    set src in view()
+    log = "OBJPICK [x] [src.name]"
+/mob/player/verb/examine_it(atom/A as mob|obj|turf in view())
+    set name = "Examine"
+    log = "EXAMINE [A.name] [A.x],[A.y]"
+/client/verb/vv(datum/D in world)
+    set name = "View Variables"
+    log = "VV [D:name]"
+/client/verb/jump(mob/M in world)
+    set name = "Jump To Mob"
+    log = "JUMP [M.name]"
+/client/verb/list_a(x as anything in list("one","two"))
+    set name = "Pick A"
+    log = "PICKA [x]"
+/client/verb/list_dyn(x in dyn)
+    set name = "Pick Dyn"
+    log = "PICKDYN [x]"
+/client/verb/drop_beta()
+    set name = "Drop Beta"
+    dyn -= "beta"
+/client/verb/list_types(x in typesof(/obj/marker))
+    set name = "Pick Type"
+    log = "PICKTYPE [x]"
+/client/verb/slow(x in slow_list())
+    set name = "Pick Slow"
+    log = "PICKSLOW [x]"
+/client/verb/broken(x in broken_list())
+    set name = "Pick Broken"
+/client/verb/two(a as text, b in list("five","six"))
+    set name = "Two"
+    log = "TWO [a] [b]"
+/client/verb/three(a in list("p","q"), b in list("r","s"))
+    set name = "Three"
+    log = "THREE [a] [b]"
+/client/verb/mobs(mob/M in every_mob())
+    set name = "Pick Mob"
+    log = "PICKMOB [M.name]"
+/client/verb/keyDown(k as text)
+    log = "KEY [k]"
+/proc/slow_list()
+    sleep(1)
+    return list("late")
+/proc/broken_list()
+    var/datum/D
+    return D.vars
+/proc/every_mob()
+    . = list()
+    for(var/mob/M in world)
+        . += M
+/world/mob = /mob/player
+/mob/player/Login()
+    ..()
+    name = "Player"
+    loc = locate(20, 20, 1)
+"#;
+
+struct Questions {
+    _root: tempfile::TempDir,
+    vm: Vm,
+    client: ObjId,
+    rx: Receiver<WsPayload>,
+    verbs: HashMap<String, (u16, Vec<u8>)>,
+}
+
+impl Questions {
+    fn new() -> Self {
+        let (_root, mut vm) = room_from(QUESTION_ROOM);
+        let (client, rx) = connect(&mut vm, "asker");
+        let mut place = |path, name: &str, x, y| {
+            let id = create(&mut vm, path);
+            vm.set_var(&Value::Ref(id), "name", Value::str(name)).unwrap();
+            vm.relocate(id, vm.grid.get(&(x, y, 1)).copied());
+        };
+        place("/obj/marker", "red door", 21, 20);
+        place("/obj/marker", "far door", 50, 35);
+        place("/mob/npc", "Bob Smith", 19, 20);
+        place("/mob/npc", "far mob", 48, 35);
+        let verbs = view(&mut vm, client, &rx).into_iter().filter(|f| f.0 == 17).map(|(_, body)| {
+            let end = 2 + body[2..].iter().position(|&b| b == 0).unwrap();
+            (String::from_utf8(body[2..end].to_vec()).unwrap(), (u16::from_le_bytes([body[0], body[1]]), body[end + 1..].to_vec()))
+        }).collect();
+        Self { _root, vm, client, rx, verbs }
+    }
+
+    fn find(&self, name: &str) -> ObjId {
+        [Kind::Mob, Kind::Obj].into_iter().flat_map(|k| self.vm.world_by_kind[k as usize].iter().collect::<Vec<_>>())
+            .find(|&id| &*self.vm.view_name(id, None) == name).unwrap()
+    }
+
+    fn wire(&self, name: &str) -> u32 {
+        wire(&self.vm, self.client, self.find(name))
+    }
+
+    fn ask(&mut self, kind: u16, body: &[u8]) -> Vec<(u16, Vec<u8>)> {
+        self.rx.try_iter().for_each(drop);
+        match crate::byond_native::client_input(kind, body) {
+            Some(msg) => self.vm.handle_input(self.client, &msg.to_string()),
+            None => return crate::byond_native::unanswered(kind).into_iter().collect(),
+        }
+        self.rx.try_iter().filter_map(|m| match m { WsPayload::NativeBatch(f) => Some(f), WsPayload::Native(k, b) => Some(vec![(k, b)]), _ => None })
+            .flatten().filter(|(k, _)| matches!(k, 57 | 63)).collect()
+    }
+
+    fn name(&mut self, mask: u32, text: &str) -> Vec<u8> {
+        let mut replies = self.ask(45, &[&mask.to_le_bytes()[..], text.as_bytes(), &[0]].concat());
+        assert_eq!(replies.len(), 1, "{text}");
+        assert_eq!(replies[0].0, 57);
+        replies.remove(0).1
+    }
+
+    fn list_body(&self, verb: &str, arg: usize, source: (u8, u32), args: &[u8], text: &str) -> Vec<u8> {
+        let tail = &self.verbs[verb].1;
+        let from = tail.len() - 6 * (usize::from(tail[tail.len() - 1] != 0x7d && verb == "Three") + 1) + 6 * arg;
+        let number = u16::from_le_bytes([tail[from + 4], tail[from + 5]]);
+        assert_eq!(number & 0xf000, 0x4000, "{verb}");
+        [&(number & 0xfff).to_le_bytes()[..], &tail[from..from + 4], &[source.0], &source.1.to_le_bytes(), args, text.as_bytes(), &[0]].concat()
+    }
+
+    fn pick(&mut self, verb: &str, text: &str) -> Vec<u8> {
+        let body = self.list_body(verb, 0, (8, 0x9d580c00), &[0], text);
+        let mut replies = self.ask(57, &body);
+        assert_eq!(replies.len(), 1, "{verb} {text}");
+        replies.remove(0).1
+    }
+
+    /// The verb with the answer's first five bytes as its argument, as DreamSeeker sends it.
+    fn call(&mut self, verb: &str, source: (u8, u32), args: &[&[u8]]) -> String {
+        let log = self.vm.intern("log");
+        self.vm.globals.insert(log, Value::str(""));
+        let mut body = [&[2, 0][..], &self.verbs[verb].0.to_le_bytes(), &[source.0], &source.1.to_le_bytes(), &[args.len() as u8]].concat();
+        for arg in args { body.extend(*arg); }
+        assert!(self.ask(2, &body).is_empty());
+        self.log()
+    }
+
+    fn log(&mut self) -> String {
+        let log = self.vm.intern("log");
+        let said = self.vm.get_global_sym(log).unwrap().unwrap();
+        self.vm.flat(&said).to_string()
+    }
+}
+
+fn argument(answer: &[u8]) -> Vec<u8> {
+    [&[0][..], &answer[..5]].concat()
+}
+
+const CLIENT: (u8, u32) = (8, 0);
+const NOTHING: [u8; 9] = [0, 0xff, 0xff, 0, 0, 0, 0, 0, 0];
+
+fn answered(kind: u8, id: u32) -> Vec<u8> {
+    [&[kind][..], &id.to_le_bytes(), &[0; 4]].concat()
+}
+
+fn refused(reference: u32) -> Vec<u8> {
+    [&NOTHING[..5], &reference.to_le_bytes()].concat()
+}
+
+// Question and answer forms from DreamDaemon 516.1689, ids are the connection's own.
+#[test]
+fn a_menu_pick_is_answered_and_its_verb_runs() {
+    let mut q = Questions::new();
+    let (door, bob, me) = (q.wire("red door"), q.wire("Bob Smith"), q.wire("Player"));
+    let door_ref = format!("red-door.{:#x}", 0x2000000 | door);
+    assert_eq!(q.name(0x123, &door_ref), answered(1, door));
+    assert_eq!(q.call("Examine", (2, me), &[&argument(&answered(1, door))]), "EXAMINE red door 21,20");
+    assert_eq!(q.name(0x123, &format!("Bob-Smith.{:#x}", 0x3000000 | bob)), answered(2, bob));
+    assert_eq!(q.call("View Variables", CLIENT, &[&argument(&answered(2, bob))]), "VV Bob Smith");
+    assert_eq!(q.name(0x123, "turf.0x1000487"), answered(7, 0x487));
+    assert_eq!(q.call("Examine", (2, me), &[&argument(&answered(7, 0x487))]), "EXAMINE turf 20,20");
+    let area = q.vm.world_by_kind[Kind::Area as usize].iter().next().unwrap().0;
+    assert_eq!(q.name(0x123, &format!("area.{:#x}", 0x4000000 | area)), answered(4, area));
+    assert_eq!(q.call("View Variables", CLIENT, &[&argument(&answered(4, area))]), "VV area");
+
+    assert_eq!(q.name(1, &door_ref), refused(0x2000000 | door));
+    assert_eq!(q.name(0x123, &format!("nonsense.{:#x}", 0x2000000 | door)), refused(0x2000000 | door));
+    for text in ["red-door.0x2000999", ".0xffffffff", "red-door.0x1ffffff", "red-door.0x0", "red-door.0xzz", "0x2000001", "red", "far", "zzz", ""] {
+        assert_eq!(q.name(0x123, text), NOTHING, "{text}");
+    }
+}
+
+#[test]
+fn a_typed_name_finds_the_only_thing_called_that() {
+    let mut q = Questions::new();
+    let (door, me) = (q.wire("red door"), q.wire("Player"));
+    for text in ["red-door", "red door"] {
+        assert_eq!(q.name(0x123, text), answered(1, door));
+    }
+    let far = q.name(1, "far-mob");
+    assert_eq!((far[0], &far[5..]), (2, &[0; 4][..]));
+    assert_eq!(q.vm.clients[&q.client].native.as_ref().unwrap().wire_object(u32::from_le_bytes(far[1..5].try_into().unwrap())), None);
+    view(&mut q.vm, q.client, &q.rx);
+    // The answer does not reach past a verb's own range.
+    assert_eq!(q.call("Examine", (2, me), &[&argument(&far)]), "");
+    assert_eq!(q.call("Jump To Mob", CLIENT, &[&argument(&far)]), "JUMP far mob");
+}
+
+#[test]
+fn a_stale_menu_pick_is_refused() {
+    let mut q = Questions::new();
+    let (id, door) = (q.find("red door"), q.wire("red door"));
+    let far = q.vm.grid.get(&(55, 5, 1)).copied();
+    q.vm.relocate(id, far);
+    view(&mut q.vm, q.client, &q.rx);
+    // The view that removes it still knows the number, and it is still the same door.
+    assert_eq!(q.name(0x123, &format!("red-door.{:#x}", 0x2000000 | door)), answered(1, door));
+    let near = q.vm.grid.get(&(21, 20, 1)).copied();
+    for n in 0..wire_ids::COOLDOWN_VIEWS + 2 {
+        let new = create(&mut q.vm, "/obj/marker");
+        q.vm.set_var(&Value::Ref(new), "name", Value::str(&format!("new {n}"))).unwrap();
+        q.vm.relocate(new, near);
+        view(&mut q.vm, q.client, &q.rx);
+        assert!(matches!(q.name(0x123, &format!("red-door.{:#x}", 0x2000000 | door))[..5], [0, 0xff, 0xff, 0, 0]), "view {n}");
+    }
+}
+
+#[test]
+fn a_late_verb_hits_the_asked_thing_or_nothing() {
+    let mut q = Questions::new();
+    let door = q.find("red door");
+    let old = q.name(2, "red-door");
+    let far = q.name(1, "far-mob");
+    let numbers = [&old, &far].map(|a| u32::from_le_bytes(a[1..5].try_into().unwrap()));
+    let place = q.vm.grid.get(&(55, 5, 1)).copied();
+    q.vm.relocate(door, place);
+    let near = q.vm.grid.get(&(21, 20, 1)).copied();
+    for n in 0..40 {
+        let new = create(&mut q.vm, "/obj/marker");
+        q.vm.set_var(&Value::Ref(new), "name", Value::str(&format!("new {n}"))).unwrap();
+        q.vm.relocate(new, near);
+        view(&mut q.vm, q.client, &q.rx);
+        assert!(!numbers.contains(&wire(&q.vm, q.client, new)), "view {n}");
+        if n % 2 == 0 { q.vm.relocate(new, place); }
+    }
+    assert_eq!(q.call("View Variables", CLIENT, &[&argument(&old)]), "VV red door");
+    assert_eq!(q.call("Jump To Mob", CLIENT, &[&argument(&far)]), "JUMP far mob");
+    // One answer is good for one verb.
+    assert_eq!(q.call("Jump To Mob", CLIENT, &[&argument(&far)]), "");
+    let again = q.name(1, "far-mob");
+    let mob = q.find("far mob");
+    q.vm.delete(mob).unwrap();
+    assert_eq!(q.call("Jump To Mob", CLIENT, &[&argument(&again)]), "");
+}
+
+#[test]
+fn an_old_answer_does_not_replace_what_the_client_sees() {
+    let mut q = Questions::new();
+    let door = q.find("red door");
+    let old = q.name(2, "red-door");
+    let number = u32::from_le_bytes(old[1..5].try_into().unwrap());
+    let place = q.vm.grid.get(&(55, 5, 1)).copied();
+    q.vm.relocate(door, place);
+    for _ in 0..64 { q.name(1, "Bob-Smith"); }
+    let near = q.vm.grid.get(&(21, 20, 1)).copied();
+    let mut seen = None;
+    for n in 0..40 {
+        let new = create(&mut q.vm, "/obj/marker");
+        q.vm.set_var(&Value::Ref(new), "name", Value::str(&format!("new {n}"))).unwrap();
+        q.vm.relocate(new, near);
+        view(&mut q.vm, q.client, &q.rx);
+        if wire(&q.vm, q.client, new) == number { seen = Some(format!("VV new {n}")); }
+    }
+    assert_eq!(q.call("View Variables", CLIENT, &[&argument(&old)]), seen.expect("the number is used again"));
+}
+
+#[test]
+fn a_list_answer_is_good_for_one_verb_and_not_for_long() {
+    let mut q = Questions::new();
+    let one = q.pick("Pick A", "one");
+    assert_eq!(q.call("Pick A", CLIENT, &[&argument(&one)]), "PICKA one");
+    assert_eq!(q.call("Pick A", CLIENT, &[&argument(&one)]), "");
+    let one = q.pick("Pick A", "one");
+    q.vm.time += 299.;
+    let two = q.pick("Pick A", "two");
+    q.vm.time += 2.;
+    assert_eq!(q.call("Pick A", CLIENT, &[&argument(&one)]), "");
+    assert_eq!(q.call("Pick A", CLIENT, &[&argument(&two)]), "PICKA two");
+}
+
+#[test]
+fn list_arguments_are_told_apart_and_answered() {
+    let mut q = Questions::new();
+    let me = q.wire("Player");
+    let one = q.pick("Pick A", "one");
+    assert_eq!((one[0], &one[5..]), (6, &[0; 4][..]));
+    assert_eq!(q.call("Pick A", CLIENT, &[&argument(&one)]), "PICKA one");
+    for text in ["gamma-ray", "GAMMA ray"] {
+        let ray = q.pick("Pick Dyn", text);
+        assert_eq!(q.call("Pick Dyn", CLIENT, &[&argument(&ray)]), "PICKDYN gamma ray");
+        assert_eq!(q.call("Pick A", CLIENT, &[&argument(&ray)]), "");
+    }
+    for text in ["gam", "zz", ""] {
+        assert_eq!(q.pick("Pick Dyn", text), NOTHING);
+    }
+
+    let kind = q.pick("Pick Type", "/obj/marker");
+    assert_eq!(q.call("Pick Type", CLIENT, &[&argument(&kind)]), "PICKTYPE /obj/marker");
+    let beta = q.pick("Pick Dyn", "beta");
+    q.call("Drop Beta", CLIENT, &[]);
+    assert_eq!(q.call("Pick Dyn", CLIENT, &[&argument(&beta)]), "", "the list lost the entry after the answer");
+
+    let body = q.list_body("Two", 0, CLIENT, b"\x01\x02hello\0", "five");
+    let five = q.ask(57, &body).remove(0).1;
+    assert_eq!(q.call("Two", CLIENT, &[b"\x02hello\0", &argument(&five)]), "TWO hello five");
+    let p = q.pick("Three", "p");
+    let body = q.list_body("Three", 1, CLIENT, &[&[1][..], &argument(&p)].concat(), "r");
+    let r = q.ask(57, &body).remove(0).1;
+    assert_eq!(q.call("Three", CLIENT, &[&argument(&p), &argument(&r)]), "THREE p r");
+
+    let bob = q.wire("Bob Smith");
+    assert_eq!(q.pick("Pick Mob", "Bob-Smith"), answered(2, bob));
+    assert_eq!(q.call("Pick Mob", CLIENT, &[&argument(&answered(2, bob))]), "PICKMOB Bob Smith");
+    let far = q.pick("Pick Mob", "far-mob");
+    assert_eq!(q.call("Pick Mob", CLIENT, &[&argument(&far)]), "PICKMOB far mob");
+
+    let door = q.wire("red door");
+    let body = q.list_body("Obj Pick", 0, (1, door), &[0], "o1");
+    let o1 = q.ask(57, &body).remove(0).1;
+    assert_eq!(q.call("Obj Pick", (1, door), &[&argument(&o1)]), "OBJPICK o1 red door");
+    let body = q.list_body("Obj Pick", 0, (1, 0x7777), &[0], "o1");
+    assert_eq!(q.ask(57, &body), [(57, NOTHING.to_vec())]);
+    assert_eq!(q.call("keyDown", CLIENT, &[b"\x02W\0"]), "KEY W");
+    assert_eq!(q.call("Examine", (2, me), &[b"\x02W\0"]), "");
+}
+
+#[test]
+fn name_lists_are_filtered_by_their_start() {
+    let mut q = Questions::new();
+    let names = |q: &mut Questions, kind: u16, body: Vec<u8>| -> Vec<String> {
+        let replies = q.ask(kind, &body);
+        assert_eq!((replies.len(), replies[0].0), (1, 63));
+        crate::byond_ui::list_choices(&replies[0].1).unwrap()
+    };
+    let of = |mask: u32, text: &str| [&mask.to_le_bytes()[..], text.as_bytes(), &[0]].concat();
+    assert_eq!(names(&mut q, 124, of(1, "")).len(), 3);
+    assert_eq!(names(&mut q, 124, of(1, "Bob-S")), ["Bob Smith"]);
+    assert_eq!(names(&mut q, 124, of(0x123, "far")), ["far mob", "far door"]);
+    assert!(names(&mut q, 124, of(1, "zzz")).is_empty());
+    for (start, wanted) in [("", vec!["alpha", "beta", "gamma ray"]), ("g", vec!["gamma ray"]), ("zz", vec![])] {
+        let body = q.list_body("Pick Dyn", 0, CLIENT, &[0], start);
+        assert_eq!(names(&mut q, 63, body), wanted);
+    }
+}
+
+#[test]
+fn every_question_is_answered() {
+    let mut q = Questions::new();
+    for kind in [45, 57, 99] {
+        for body in [&b""[..], b"\0", b"\x01\0\0\0no end", b"\x23\x01\0\0\xff\xfe\0", b"\xff\x0f\0\0\0\0\x08\0\0\0\0\0a\0", b"\0\0\0\0\0\0\x09\0\0\0\0\0a\0"] {
+            assert_eq!(q.ask(kind, body), [(57, NOTHING.to_vec())], "{kind} {body:?}");
+        }
+    }
+    for kind in [63, 100, 124] {
+        for body in [&b""[..], b"\0", b"\xff\x0f\0\0\0\0\x08\0\0\0\0\0a\0"] {
+            assert_eq!(q.ask(kind, body), [(63, vec![0, 0])], "{kind} {body:?}");
+        }
+    }
+    assert_eq!(q.pick("Pick Broken", "a"), NOTHING);
+
+    let body = q.list_body("Pick Slow", 0, CLIENT, &[0], "late");
+    assert!(q.ask(57, &body).is_empty());
+    let mut replies = Vec::new();
+    for _ in 0..5 {
+        q.vm.tick();
+        replies.extend(q.rx.try_iter().filter_map(|m| match m { WsPayload::Native(57, b) => Some(b), _ => None }));
+    }
+    assert_eq!(replies.len(), 1);
+    // The list is made again for the check, so the verb waits for it too.
+    assert_eq!(q.call("Pick Slow", CLIENT, &[&argument(&replies[0])]), "");
+    for _ in 0..5 { q.vm.tick(); }
+    assert_eq!(q.log(), "PICKSLOW late");
+}
+
+#[test]
+fn atom_questions_filter_invisibility_nullspace_include_areas_and_deduplicate_names() {
+    let mut q = Questions::new();
+    let mob = q.vm.client_mob(q.client).unwrap();
+    let ghost = create(&mut q.vm, "/mob/npc");
+    q.vm.set_var(&Value::Ref(ghost), "name", Value::str("Spooky Ghost")).unwrap();
+    q.vm.set_var(&Value::Ref(ghost), "invisibility", Value::Num(101.)).unwrap();
+    q.vm.relocate(ghost, q.vm.grid.get(&(21, 20, 1)).copied());
+
+    let null_mob = create(&mut q.vm, "/mob/npc");
+    q.vm.set_var(&Value::Ref(null_mob), "name", Value::str("Null Mob")).unwrap();
+    q.vm.relocate(null_mob, None);
+
+    let null_obj = create(&mut q.vm, "/obj/marker");
+    q.vm.set_var(&Value::Ref(null_obj), "name", Value::str("Null Box")).unwrap();
+    q.vm.relocate(null_obj, None);
+
+    let names = |q: &mut Questions, mask: u32, text: &str| -> Vec<String> {
+        let body = [&mask.to_le_bytes()[..], text.as_bytes(), &[0]].concat();
+        let replies = q.ask(124, &body);
+        assert_eq!((replies.len(), replies[0].0), (1, 63));
+        crate::byond_ui::list_choices(&replies[0].1).unwrap()
+    };
+
+    // (a) Default see_invisible = 0: ghost and nullspace atoms are hidden in 124 and 45; Area is included.
+    let mobs = names(&mut q, 1, "");
+    assert!(!mobs.contains(&"Spooky Ghost".to_string()));
+    assert!(!mobs.contains(&"Null Mob".to_string()));
+    assert_eq!(q.name(1, "Spooky-Ghost"), NOTHING);
+    assert_eq!(q.name(1, "Null-Mob"), NOTHING);
+    assert!(!names(&mut q, 2, "").contains(&"Null Box".to_string()));
+    assert_eq!(q.name(2, "Null-Box"), NOTHING);
+
+    let areas = names(&mut q, 0x100, "");
+    assert_eq!(areas, ["area"]);
+    let area = q.vm.world_by_kind[Kind::Area as usize].iter().next().unwrap();
+    assert_eq!(q.name(0x100, "area"), answered(4, area.0));
+
+    // (b) Raising see_invisible = 101 reveals the ghost in 124 and 45, while nullspace stays hidden.
+    q.vm.set_var(&Value::Ref(mob), "see_invisible", Value::Num(101.)).unwrap();
+    assert!(names(&mut q, 1, "Spooky").contains(&"Spooky Ghost".to_string()));
+    let ghost_ans = q.name(1, "Spooky-Ghost");
+    assert_eq!(ghost_ans[0], 2);
+    assert_eq!(q.name(1, "Null-Mob"), NOTHING);
+
+    // (c) Stale menu pick (.0x...) on a now-invisible or nullspace atom is rejected with NOTHING (no existence oracle).
+    let door = q.find("red door");
+    let door_wire = q.wire("red door");
+    let door_ref = format!("red-door.{:#x}", 0x2000000 | door_wire);
+    q.vm.set_var(&Value::Ref(mob), "see_invisible", Value::Num(0.)).unwrap();
+    q.vm.set_var(&Value::Ref(door), "invisibility", Value::Num(101.)).unwrap();
+    assert_eq!(q.name(0x123, &door_ref), NOTHING);
+    q.vm.set_var(&Value::Ref(door), "invisibility", Value::Num(0.)).unwrap();
+    q.vm.relocate(door, None);
+    assert_eq!(q.name(0x123, &door_ref), NOTHING);
+
+    // (d) Packet 124 deduplicates repeated turf names (60*40 identical "turf" tiles -> 1 entry).
+    let turfs = names(&mut q, 0x20, "");
+    assert_eq!(turfs, ["turf"]);
+}
+
+#[test]
+fn inventory_verb_rejects_dropped_item_and_given_answers_are_bound_to_mob() {
+    let (_root, mut vm) = room_from(r#"
+/client/authenticate = 0
+/world
+    maxx = 20
+    maxy = 20
+    view = 5
+/var/log = ""
+/turf/icon = 'equipment.dmi'
+/obj/item/icon = 'equipment.dmi'
+/mob/icon = 'equipment.dmi'
+/mob/var/dummy = 0
+/mob/verb/use_inv(obj/O in usr)
+    set name = "Use Inv"
+    log = "INV [O.name]"
+/client/verb/pick_a(x as anything in list("one", "two"))
+    set name = "Pick A"
+    log = "PICKA [x]"
+/client/verb/jump(mob/M in world)
+    set name = "Jump"
+    log = "JUMP [M.name]"
+/mob/Login()
+    ..()
+    name = "Mob1"
+    loc = locate(10, 10, 1)
+"#);
+    let (client, rx) = connect(&mut vm, "inv");
+    let mob1 = vm.client_mob(client).unwrap();
+    let item = create(&mut vm, "/obj/item");
+    vm.set_var(&Value::Ref(item), "name", Value::str("keycard")).unwrap();
+    vm.relocate(item, Some(mob1));
+    let far_mob = create(&mut vm, "/mob");
+    vm.set_var(&Value::Ref(far_mob), "name", Value::str("Far Target")).unwrap();
+    vm.relocate(far_mob, vm.grid.get(&(19, 19, 1)).copied());
+
+    let verbs: HashMap<String, (u16, Vec<u8>)> = view(&mut vm, client, &rx)
+        .into_iter()
+        .filter(|f| f.0 == 17)
+        .map(|(_, body)| {
+            let end = 2 + body[2..].iter().position(|&b| b == 0).unwrap();
+            (
+                String::from_utf8(body[2..end].to_vec()).unwrap(),
+                (u16::from_le_bytes([body[0], body[1]]), body[end + 1..].to_vec()),
+            )
+        })
+        .collect();
+    let list_body = |verb: &str, source: (u8, u32), text: &str| -> Vec<u8> {
+        let tail = &verbs[verb].1;
+        let from = tail.len() - 6;
+        let number = u16::from_le_bytes([tail[from + 4], tail[from + 5]]);
+        assert_eq!(number & 0xf000, 0x4000, "{verb}");
+        [&(number & 0xfff).to_le_bytes()[..], &tail[from..from + 4], &[source.0], &source.1.to_le_bytes(), &[0], text.as_bytes(), &[0]].concat()
+    };
+    let ask = |vm: &mut Vm, kind: u16, body: &[u8]| -> Vec<(u16, Vec<u8>)> {
+        rx.try_iter().for_each(drop);
+        let msg = crate::byond_native::client_input(kind, body).unwrap();
+        vm.handle_input(client, &msg.to_string());
+        rx.try_iter()
+            .filter_map(|m| match m {
+                WsPayload::NativeBatch(f) => Some(f),
+                WsPayload::Native(k, b) => Some(vec![(k, b)]),
+                _ => None,
+            })
+            .flatten()
+            .filter(|(k, _)| matches!(k, 57 | 63))
+            .collect()
+    };
+    let call_verb = |vm: &mut Vm, verb: &str, source: (u8, u32), arg: &[u8]| -> String {
+        let log = vm.intern("log");
+        vm.globals.insert(log, Value::str(""));
+        let mut body = [&[2, 0][..], &verbs[verb].0.to_le_bytes(), &[source.0], &source.1.to_le_bytes(), &[1]].concat();
+        body.extend_from_slice(arg);
+        let msg = crate::byond_native::client_input(2, &body).unwrap();
+        vm.handle_input(client, &msg.to_string());
+        let val = vm.get_global_sym(log).unwrap().unwrap();
+        vm.flat(&val).to_string()
+    };
+
+    let mob1_wire = wire(&vm, client, mob1);
+    // (a) Valid in usr item succeeds while held.
+    let ans = ask(&mut vm, 57, &list_body("Use Inv", (2, mob1_wire), "keycard")).remove(0).1;
+    assert_eq!(ans[0], 1);
+    assert_eq!(call_verb(&mut vm, "Use Inv", (2, mob1_wire), &argument(&ans)), "INV keycard");
+
+    // (b) Dropping the item after packet 57 answered it causes Use Inv to reject it.
+    let ans2 = ask(&mut vm, 57, &list_body("Use Inv", (2, mob1_wire), "keycard")).remove(0).1;
+    vm.relocate(item, vm.grid.get(&(11, 10, 1)).copied());
+    assert_eq!(call_verb(&mut vm, "Use Inv", (2, mob1_wire), &argument(&ans2)), "");
+
+    // (c) Forging a "choice" argument for built-in atom scope (`in usr`) is rejected.
+    let choice = ask(&mut vm, 57, &list_body("Pick A", CLIENT, "one")).remove(0).1;
+    assert_eq!(choice[0], 6);
+    assert_eq!(call_verb(&mut vm, "Use Inv", (2, mob1_wire), &argument(&choice)), "");
+
+    // (d) Changing client.mob invalidates previously given answers (both choice and off-screen atom).
+    let far_ans = ask(&mut vm, 45, &[&1u32.to_le_bytes()[..], b"Far-Target\0"].concat()).remove(0).1;
+    assert_eq!(far_ans[0], 2);
+    let mob2 = create(&mut vm, "/mob");
+    vm.set_var(&Value::Ref(mob2), "name", Value::str("Mob2")).unwrap();
+    vm.relocate(mob2, vm.grid.get(&(10, 10, 1)).copied());
+    vm.set_var(&Value::Ref(client), "mob", Value::Ref(mob2)).unwrap();
+    view(&mut vm, client, &rx);
+    assert_eq!(call_verb(&mut vm, "Pick A", CLIENT, &argument(&choice)), "");
+    assert_eq!(call_verb(&mut vm, "Jump", CLIENT, &argument(&far_ans)), "");
+}
+
+#[test]
+fn async_list_questions_allow_one_in_flight_recheck_auth_and_validate_argc() {
+    let (_root, mut vm) = room_from(r#"
+/client/authenticate = 0
+/world
+    maxx = 20
+    maxy = 20
+    view = 5
+/var/log = ""
+/var/slow_runs = 0
+/turf/icon = 'equipment.dmi'
+/obj/box/icon = 'equipment.dmi'
+/obj/box/verb/box_slow(x in slow_list())
+    set name = "Box Slow"
+    set src in view(1)
+    log = "BOX [x]"
+/mob/icon = 'equipment.dmi'
+/client/verb/slow(x in slow_list())
+    set name = "Pick Slow"
+    log = "SLOW [x]"
+/client/verb/two(a as text, b in list("five", "six"))
+    set name = "Two"
+    log = "TWO [a] [b]"
+/proc/slow_list()
+    slow_runs += 1
+    sleep(2)
+    return list("late")
+/mob/Login()
+    ..()
+    loc = locate(10, 10, 1)
+"#);
+    let (client, rx) = connect(&mut vm, "async");
+    let box_obj = create(&mut vm, "/obj/box");
+    vm.relocate(box_obj, vm.grid.get(&(11, 10, 1)).copied());
+    let verbs: HashMap<String, (u16, Vec<u8>)> = view(&mut vm, client, &rx)
+        .into_iter()
+        .filter(|f| f.0 == 17)
+        .map(|(_, body)| {
+            let end = 2 + body[2..].iter().position(|&b| b == 0).unwrap();
+            (
+                String::from_utf8(body[2..end].to_vec()).unwrap(),
+                (u16::from_le_bytes([body[0], body[1]]), body[end + 1..].to_vec()),
+            )
+        })
+        .collect();
+    let list_body = |verb: &str, source: (u8, u32), args: &[u8], text: &str| -> Vec<u8> {
+        let tail = &verbs[verb].1;
+        let from = tail.len() - 6;
+        let number = u16::from_le_bytes([tail[from + 4], tail[from + 5]]);
+        [&(number & 0xfff).to_le_bytes()[..], &tail[from..from + 4], &[source.0], &source.1.to_le_bytes(), args, text.as_bytes(), &[0]].concat()
+    };
+    let drain_answers = || -> Vec<(u16, Vec<u8>)> {
+        rx.try_iter()
+            .filter_map(|m| match m {
+                WsPayload::NativeBatch(f) => Some(f),
+                WsPayload::Native(k, b) => Some(vec![(k, b)]),
+                _ => None,
+            })
+            .flatten()
+            .filter(|(k, _)| matches!(k, 57 | 63))
+            .collect()
+    };
+    let ask = |vm: &mut Vm, kind: u16, body: &[u8]| -> Vec<(u16, Vec<u8>)> {
+        rx.try_iter().for_each(drop);
+        let msg = crate::byond_native::client_input(kind, body).unwrap();
+        vm.handle_input(client, &msg.to_string());
+        drain_answers()
+    };
+    let tick_answers = |vm: &mut Vm| -> Vec<(u16, Vec<u8>)> {
+        let mut out = Vec::new();
+        for _ in 0..5 {
+            vm.tick();
+            out.extend(drain_answers());
+        }
+        out
+    };
+    let slow_runs = |vm: &mut Vm| -> f32 {
+        let sym = vm.intern("slow_runs");
+        vm.get_global_sym(sym).unwrap().unwrap().as_num().unwrap()
+    };
+
+    // (a) asked_list rejects wrong prior argument counts (fewer or more than arg=1 for Two).
+    assert_eq!(ask(&mut vm, 57, &list_body("Two", CLIENT, &[0], "five")), [(57, NOTHING.to_vec())]);
+    assert_eq!(ask(&mut vm, 57, &list_body("Two", CLIENT, b"\x02\x02a\0\x02b\0", "five")), [(57, NOTHING.to_vec())]);
+    let valid_two = ask(&mut vm, 57, &list_body("Two", CLIENT, b"\x01\x02ok\0", "five"));
+    assert_eq!(valid_two.len(), 1);
+    assert_eq!(valid_two[0].1[0], 6);
+
+    // (b) Concurrent second 57/63 while slow_list() sleeps gets immediate unanswered without re-running slow_list().
+    let slow_body = list_body("Pick Slow", CLIENT, &[0], "late");
+    assert!(ask(&mut vm, 57, &slow_body).is_empty());
+    assert_eq!(slow_runs(&mut vm), 1.);
+    assert_eq!(ask(&mut vm, 57, &slow_body), [(57, NOTHING.to_vec())]);
+    assert_eq!(ask(&mut vm, 63, &slow_body), [(63, vec![0, 0])]);
+    assert_eq!(slow_runs(&mut vm), 1., "second concurrent question must not spawn a second slow_list() task");
+
+    let replies = tick_answers(&mut vm);
+    assert_eq!(replies.len(), 1);
+    assert_eq!(replies[0].0, 57);
+    assert_eq!(replies[0].1[0], 6);
+
+    // (c) After the first finishes, a subsequent 57 runs slow_list() again and succeeds.
+    assert!(ask(&mut vm, 57, &slow_body).is_empty());
+    assert_eq!(slow_runs(&mut vm), 2.);
+    let replies = tick_answers(&mut vm);
+    assert_eq!(replies.len(), 1);
+    assert_eq!(replies[0].1[0], 6);
+
+    // (d) Post-sleep authorization check on atom target: moving out of set src in view(1) refuses the answer.
+    let box_wire = wire(&vm, client, box_obj);
+    let box_body = list_body("Box Slow", (1, box_wire), &[0], "late");
+    assert!(ask(&mut vm, 57, &box_body).is_empty());
+    vm.relocate(box_obj, vm.grid.get(&(15, 10, 1)).copied());
+    assert_eq!(tick_answers(&mut vm), [(57, NOTHING.to_vec())]);
+
+    // (e) Post-sleep authorization check on client verb: changing client.mob refuses the answer
+    // and clears in_flight_list_question so a new question for the new mob can run cleanly afterwards.
+    assert!(ask(&mut vm, 57, &slow_body).is_empty());
+    let mob2 = create(&mut vm, "/mob");
+    vm.relocate(mob2, vm.grid.get(&(10, 10, 1)).copied());
+    vm.set_var(&Value::Ref(client), "mob", Value::Ref(mob2)).unwrap();
+    assert_eq!(tick_answers(&mut vm), [(57, NOTHING.to_vec())]);
+    view(&mut vm, client, &rx);
+    assert!(ask(&mut vm, 57, &slow_body).is_empty());
+    let replies = tick_answers(&mut vm);
+    assert_eq!(replies.len(), 1);
+    assert_eq!(replies[0].1[0], 6);
+}
+
+#[test]
+fn strict_los_restricts_atom_questions_to_view_unless_world_verb_covers_kind() {
+    let (_root, mut vm) = room_from(r#"
+/client/authenticate = 0
+/world
+    maxx = 40
+    maxy = 40
+    view = 3
+/turf/icon = 'equipment.dmi'
+/turf/wall
+    opacity = 1
+/obj/marker/icon = 'equipment.dmi'
+/mob/icon = 'equipment.dmi'
+/mob/npc
+/mob/verb/examine_it(atom/A as mob|obj|turf in view())
+/mob/Login()
+    ..()
+    name = "Player"
+    loc = locate(20, 20, 1)
+/world/New()
+    ..()
+    for(var/yy in 17 to 23)
+        new /turf/wall(locate(22, yy, 1))
+"#);
+    let place = |vm: &mut Vm, path: &str, name: &str, x, y| -> ObjId {
+        let id = create(vm, path);
+        vm.set_var(&Value::Ref(id), "name", Value::str(name)).unwrap();
+        vm.relocate(id, vm.grid.get(&(x, y, 1)).copied());
+        id
+    };
+    let near_obj = place(&mut vm, "/obj/marker", "near door", 19, 20);
+    let occluded_obj = place(&mut vm, "/obj/marker", "hidden door", 23, 20);
+    let far_mob = place(&mut vm, "/mob/npc", "far mob", 38, 38);
+    let far_obj = place(&mut vm, "/obj/marker", "far box", 38, 38);
+    let (client, rx) = connect(&mut vm, "strictq");
+    vm.send_native_view_with_strict_los(client, &mut HashMap::default(), true);
+    rx.try_iter().for_each(drop);
+
+    let ask_strict = |vm: &mut Vm, kind: u16, mask: u32, text: &str, strict: bool| -> Vec<(u16, Vec<u8>)> {
+        rx.try_iter().for_each(drop);
+        let body = [&mask.to_le_bytes()[..], text.as_bytes(), &[0]].concat();
+        let msg = crate::byond_native::client_input(kind, &body).unwrap();
+        vm.answer_native_question_with_strict_los(client, &msg, strict);
+        rx.try_iter()
+            .filter_map(|m| match m {
+                WsPayload::NativeBatch(f) => Some(f),
+                WsPayload::Native(k, b) => Some(vec![(k, b)]),
+                _ => None,
+            })
+            .flatten()
+            .collect()
+    };
+
+    // Under strict LOS with no `in world` verb: only in-view atoms are visible; occluded/far atoms are hidden.
+    let list_strict = crate::byond_ui::list_choices(&ask_strict(&mut vm, 124, 0x123, "", true)[0].1).unwrap();
+    assert!(list_strict.contains(&"near door".to_string()));
+    assert!(!list_strict.contains(&"hidden door".to_string()));
+    assert!(!list_strict.contains(&"far mob".to_string()));
+    assert!(!list_strict.contains(&"far box".to_string()));
+    assert_eq!(ask_strict(&mut vm, 45, 0x123, "near-door", true)[0].1, answered(1, wire(&vm, client, near_obj)));
+    assert_eq!(ask_strict(&mut vm, 45, 0x123, "hidden-door", true)[0].1, NOTHING);
+    assert_eq!(ask_strict(&mut vm, 45, 1, "far-mob", true)[0].1, NOTHING);
+    assert_eq!(ask_strict(&mut vm, 45, 2, "far-box", true)[0].1, NOTHING);
+    // In default mode (strict = false), stock BYOND 516 behavior answers across world for visible on-map atoms.
+    assert_eq!(ask_strict(&mut vm, 45, 1, "far-mob", false)[0].1[0], 2);
+    assert_eq!(ask_strict(&mut vm, 45, 2, "far-box", false)[0].1[0], 1);
+    let _ = (occluded_obj, far_mob, far_obj);
+
+    // With a `mob/M in world` verb (only MOB), strict LOS allows off-screen mobs while still hiding off-screen objs.
+    let (_root2, mut vm2) = room_from(r#"
+/client/authenticate = 0
+/world
+    maxx = 40
+    maxy = 40
+    view = 3
+/turf/icon = 'equipment.dmi'
+/obj/marker/icon = 'equipment.dmi'
+/mob/icon = 'equipment.dmi'
+/mob/npc
+/client/verb/jump(mob/M in world)
+/mob/Login()
+    ..()
+    name = "Admin"
+    loc = locate(20, 20, 1)
+"#);
+    let far_m = create(&mut vm2, "/mob/npc");
+    vm2.set_var(&Value::Ref(far_m), "name", Value::str("far mob")).unwrap();
+    vm2.relocate(far_m, vm2.grid.get(&(38, 38, 1)).copied());
+    let far_o = create(&mut vm2, "/obj/marker");
+    vm2.set_var(&Value::Ref(far_o), "name", Value::str("far box")).unwrap();
+    vm2.relocate(far_o, vm2.grid.get(&(38, 38, 1)).copied());
+    let (client2, rx2) = connect(&mut vm2, "admin");
+    vm2.send_native_view_with_strict_los(client2, &mut HashMap::default(), true);
+    rx2.try_iter().for_each(drop);
+
+    let ask2 = |vm: &mut Vm, kind: u16, mask: u32, text: &str| -> Vec<u8> {
+        rx2.try_iter().for_each(drop);
+        let body = [&mask.to_le_bytes()[..], text.as_bytes(), &[0]].concat();
+        let msg = crate::byond_native::client_input(kind, &body).unwrap();
+        vm.answer_native_question_with_strict_los(client2, &msg, true);
+        rx2.try_iter()
+            .filter_map(|m| match m {
+                WsPayload::NativeBatch(f) => Some(f),
+                WsPayload::Native(k, b) => Some(vec![(k, b)]),
+                _ => None,
+            })
+            .flatten()
+            .next()
+            .unwrap()
+            .1
+    };
+    let names2 = crate::byond_ui::list_choices(&ask2(&mut vm2, 124, 0x123, "")).unwrap();
+    assert!(names2.contains(&"far mob".to_string()));
+    assert!(!names2.contains(&"far box".to_string()));
+    assert_eq!(ask2(&mut vm2, 45, 1, "far-mob")[0], 2);
+    assert_eq!(ask2(&mut vm2, 45, 2, "far-box"), NOTHING);
 }

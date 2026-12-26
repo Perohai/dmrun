@@ -1782,6 +1782,8 @@ test('game entry integrates the shell, iframe bridge and wire protocol', async t
     const mouse = (target, type, x, y = 48) => event(target, type, { clientX: x, clientY: y, button: 0 });
     const ghost = () => document.body.querySelector('.drag-ghost');
     const outline = () => document.body.querySelector('.drag-target');
+    let now = performance.now() + 1000;
+    st.mock.method(performance, 'now', () => now);
 
     for (const [x, id, expectGhost] of [[29, 10, false], [90, 12, false], [155, 13, true]]) {
       mouse(view, 'pointerdown', x);
@@ -1805,10 +1807,19 @@ test('game entry integrates the shell, iframe bridge and wire protocol', async t
     assert.equal(ws.sent.at(-1).t, 'mouse_up');
     assert.notEqual(ws.sent.at(-2).t, 'mouse_drop');
     mouse(view, 'pointerdown', 30);
+    // 6px starts mouse_drag immediately for instant combat aim tracking, WITHOUT flashing a world ghost yet.
     mouse(win, 'pointermove', 36);
+    assert.equal(ws.sent.at(-1).t, 'mouse_drag');
+    assert.equal(ghost(), null);
+    // 12px before 80ms still keeps world ghost hidden.
+    mouse(win, 'pointermove', 42);
+    assert.equal(ghost(), null);
+    // Once >= 12px AND >= 80ms elapse, the world ghost reveals at the exact grab offset.
+    now += 80;
+    mouse(win, 'pointermove', 42);
     assert.equal(ghost().tagName, 'CANVAS');
     assert.equal(ghost().childElementCount, 0);
-    assert.equal(ghost().style.left, '16px');
+    assert.equal(ghost().style.left, '22px');
     assert.equal(ghost().style.top, '20px');
     assert.equal(ghost().style.width, '64px');
     const content = ghost().imageDraw[0];
@@ -1829,6 +1840,7 @@ test('game entry integrates the shell, iframe bridge and wire protocol', async t
 
     for (const cancel of [() => event(win, 'blur'), () => press('Escape', 'Escape'), () => mouse(win, 'contextmenu', 90)]) {
       mouse(view, 'pointerdown', 30);
+      now += 80;
       mouse(win, 'pointermove', 90);
       assert.ok(ghost());
       cancel();
@@ -1840,6 +1852,118 @@ test('game entry integrates the shell, iframe bridge and wire protocol', async t
       mouse(win, 'pointerup', 90);
       assert.equal(ws.sent.length, sent);
     }
+  });
+
+  await t.test('drag ghost respects dp metadata, custom map_cursor suppression, world reveal delay, and dragGhost toggle', (st) => {
+    const view = get('view');
+    const { width, height } = view;
+    const oldView = game.view;
+    const oldOps = game.mouseOps;
+    const rect = { left: 0, top: 0, right: 256, bottom: 64, width: 256, height: 64 };
+    st.mock.method(view, 'getBoundingClientRect', () => rect);
+    Object.assign(view, { width: 128, height: 32 });
+    game.canvasRect = null;
+    const sprite = 'drag-dp.dmi';
+    const img = { naturalWidth: 32, naturalHeight: 32 };
+    st.after(() => {
+      game.cancelMousePress();
+      icons.delete(sprite);
+      rawPixels.delete(img);
+      game.view = oldView;
+      game.mouseOps = oldOps;
+      game.canvasRect = null;
+      game.setDragGhostEnabled(true);
+      ws.receive({ t: 'map_cursor', cursor: null });
+      Object.assign(view, { width, height });
+    });
+    const pixels = new Uint8Array(32 * 32 * 4);
+    for (let i = 0; i < 32 * 32; i++) pixels[i * 4 + 3] = 255;
+    rawPixels.set(img, { data: pixels, width: 32, height: 32 });
+    icons.set(sprite, { img, meta: { w: 32, h: 32, cols: 1, states: { '': { o: 0, d: 1, f: 1 } } } });
+    const wall = [201, 4, 10, 1, 'Wall', { i: sprite, m: 2 }];
+    const item = [202, 5, 10, 1, 'Toolbox', { i: sprite, m: 2, dp: 1 }];
+    const staticHud = [203, '3,1', 'Static HUD', { i: sprite, m: 2 }];
+    const dragHud = [204, '4,1', 'Inventory Slot', { i: sprite, m: 2, dp: 1 }];
+    game.view = {
+      t: 'view', mobId: 202, eyeId: 202, cx: 5, cy: 10, rx: 1, ry: 0,
+      atoms: [wall, item], screen: [staticHud, dragHud],
+    };
+    const ops = [], seq = { n: 0 };
+    flatten(wall, ops, seq);
+    flatten(item, ops, seq);
+    const hudBase = ops[0];
+    ops.push(
+      { ...hudBase, id: 203, mo: 2, screen: true, abs: [64, 0] },
+      { ...hudBase, id: 204, mo: 2, screen: true, abs: [96, 0] },
+    );
+    game.mouseOps = game.orderOps(ops);
+    let now = performance.now() + 2000;
+    st.mock.method(performance, 'now', () => now);
+    const mouse = (target, type, x, y = 32) => event(target, type, { clientX: x, clientY: y, button: 0 });
+    const ghost = () => document.body.querySelector('.drag-ghost');
+
+    // 1. On a dp-reporting view, wall (no dp) and static HUD button (no dp) produce NO ghost,
+    //    while item (dp: 1) and inventory slot HUD (dp: 1) DO produce a ghost.
+    mouse(view, 'pointerdown', 20); // hits wall (201)
+    assert.equal(ws.sent.at(-1).id, 201);
+    now += 100;
+    mouse(win, 'pointermove', 40);
+    assert.equal(ws.sent.at(-1).t, 'mouse_drag');
+    assert.equal(ghost(), null, 'movable without dp must not show drag ghost on dp-reporting view');
+    mouse(win, 'pointerup', 40);
+
+    mouse(view, 'pointerdown', 140); // hits static HUD (203)
+    assert.equal(ws.sent.at(-1).id, 203);
+    now += 100;
+    mouse(win, 'pointermove', 160);
+    assert.equal(ghost(), null, 'static HUD without dp must not show drag ghost on dp-reporting view');
+    mouse(win, 'pointerup', 160);
+
+    // Draggable HUD (204, dp: 1) reveals ghost IMMEDIATELY at 6px with 0ms delay.
+    mouse(view, 'pointerdown', 200);
+    assert.equal(ws.sent.at(-1).id, 204);
+    mouse(win, 'pointermove', 206);
+    assert.equal(ws.sent.at(-1).t, 'mouse_drag');
+    assert.equal(ghost()?.tagName, 'CANVAS', 'HUD with dp:1 reveals ghost immediately at 6px');
+    mouse(win, 'pointerup', 206);
+    assert.equal(ghost(), null);
+
+    // 2. World item (202, dp: 1): mouse_drag fires at 6px without ghost; ghost reveals at >=12px & >=80ms.
+    mouse(view, 'pointerdown', 80);
+    assert.equal(ws.sent.at(-1).id, 202);
+    mouse(win, 'pointermove', 86);
+    assert.equal(ws.sent.at(-1).t, 'mouse_drag');
+    assert.equal(ghost(), null, 'world item must not flash ghost at 6px / 0ms');
+    now += 80;
+    mouse(win, 'pointermove', 92);
+    assert.equal(ghost()?.tagName, 'CANVAS', 'world item with dp:1 reveals ghost at >=12px and >=80ms');
+
+    // 3. Custom map_cursor mid-drag immediately kills active ghost AND suppresses new ghosts until reset to null.
+    ws.receive({ t: 'map_cursor', cursor: { icon: 'weapon_pointer.dmi', state: 'all' } });
+    assert.equal(ghost(), null, 'non-null map_cursor must clear active drag ghost immediately');
+    mouse(win, 'pointermove', 110);
+    assert.equal(ghost(), null, 'ghost must stay suppressed while custom map_cursor is active');
+    mouse(win, 'pointerup', 110);
+
+    mouse(view, 'pointerdown', 200);
+    mouse(win, 'pointermove', 220);
+    assert.equal(ghost(), null, 'custom map_cursor suppresses even HUD drag ghost on start');
+    mouse(win, 'pointerup', 220);
+
+    ws.receive({ t: 'map_cursor', cursor: null });
+    mouse(view, 'pointerdown', 200);
+    mouse(win, 'pointermove', 206);
+    assert.equal(ghost()?.tagName, 'CANVAS', 'clearing map_cursor restores drag ghost eligibility');
+
+    // 4. Toggling dragGhostEnabled=false clears active ghost and suppresses future ghosts.
+    game.setDragGhostEnabled(false);
+    assert.equal(ghost(), null);
+    mouse(win, 'pointerup', 206);
+    mouse(view, 'pointerdown', 200);
+    mouse(win, 'pointermove', 220);
+    assert.equal(ghost(), null, 'dragGhostEnabled=false suppresses drag ghost');
+    mouse(win, 'pointerup', 220);
+    game.setDragGhostEnabled(true);
   });
 
   await t.test('ambience and quick mute share the mixer setting and retain other bus levels', () => {
@@ -3649,11 +3773,14 @@ test('game entry integrates the shell, iframe bridge and wire protocol', async t
     assert.deepEqual(hover(), [['mouse_entered', 91]]);
     assert.equal(game.shown(tooltip), true);
     ws.receive({ ...view, t: 'view_delta', atoms: [], atom_order: [91], screen: [[92, 'CENTER,CENTER', 'HUD action', { m: 2 }]], screen_order: [92] });
+    let dragNow = performance.now() + 1000;
+    st.mock.method(performance, 'now', () => dragNow);
     const pressPoint = { ...pointer, button: 0, pointerId: 1 };
-    const dragPoint = { ...pressPoint, clientX: pointer.clientX + 6 };
+    const dragPoint = { ...pressPoint, clientX: pointer.clientX + 12 };
     event(canvas, 'pointerdown', pressPoint);
     assert.deepEqual([ws.sent.at(-1).t, ws.sent.at(-1).id], ['mouse_down', 91]);
     const source = game.mousePress.source;
+    dragNow += 80;
     event(win, 'pointermove', dragPoint);
     const ghost = document.body.querySelector('.drag-ghost');
     assert.ok(ghost);

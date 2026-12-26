@@ -2742,3 +2742,66 @@ test('native shell sound/file/icon upload prompts and color prompt work end-to-e
     value: null,
   });
 });
+
+test('dynamic winset F3 .output macro yields F3 HUD in developer mode and forwards single:true output to tgui_say', (t) => {
+  const { window, document, shell, sent, frameMessages, postFromFrame } = createHarness(t);
+  shell.handleHostMessage({ t: 'native_mode', mode: 'ingame' });
+  shell.handleHostMessage({
+    t: 'skin',
+    skin: {
+      windows: {
+        mainwindow: { elems: [{ id: 'mainwindow', type: 'MAIN', macro: 'default' }] },
+        tgui_say: { elems: [{ id: 'tgui_say', type: 'MAIN', size: '231x30', titlebar: 'false', 'is-visible': 'false' }] },
+      },
+      macros: { default: { elems: [] } },
+    },
+  });
+  shell.handleHostMessage({ t: 'native_settings_state', settings: { developerMode: true } });
+
+  // Register TianGuan13-style dynamic F3 Admin Say macro via winset (no ANY macro in skin).
+  const payload = '%7b%22type%22%3a%22open%22%2c%22payload%22%3a%7b%22channel%22%3a%22Admin%22%2c%22expr%22%3a%22a+b&c%22%7d%7d';
+  shell.handleHostMessage({
+    t: 'winset',
+    control: 'default-[0x1234]',
+    params: `parent=default;name=F3;command=.output tgui_say.browser:update ${payload}`,
+  });
+  assert.equal(shell.macros.has('F3'), true, 'dynamic winset must register F3 in shell.macros');
+
+  // Pressing F3 in developer mode must NOT open the performance HUD; it must forward map_key to Rust.
+  sent.length = 0;
+  const view = document.getElementById('view');
+  const f3Ev = new window.KeyboardEvent('keydown', { code: 'F3', key: 'F3', bubbles: true, cancelable: true });
+  view.dispatchEvent(f3Ev);
+  assert.equal(f3Ev.defaultPrevented, true);
+  assert.ok(sent.some(m => m.t === 'map_key' && m.kind === 'down' && m.code === 'F3'));
+  assert.ok(!sent.some(m => m.t === 'native_action' && m.action === 'toggle_f3'));
+  view.dispatchEvent(new window.KeyboardEvent('keyup', { code: 'F3', key: 'F3', bubbles: true, cancelable: true }));
+
+  // Load tgui_say window and verify `{ t: 'output', single: true }` forwards `single: true` to the iframe,
+  // while normal server `{ t: 'output' }` without `single` keeps `single` undefined.
+  shell.handleHostMessage({ t: 'browse', options: 'window=tgui_say;size=231x30', html: '<html><body><input id="say"/></body></html>' });
+  const tguiSay = shell.windows.get('tgui_say');
+  assert.ok(tguiSay);
+  postFromFrame(tguiSay.frame, { dmrunDocumentLoaded: 1 });
+  frameMessages.get(tguiSay.frame).length = 0;
+
+  shell.handleHostMessage({
+    t: 'output',
+    control: 'tgui_say.browser:update',
+    text: payload,
+    single: true,
+  });
+  shell.handleHostMessage({
+    t: 'output',
+    control: 'tgui_say.browser:update',
+    text: 'a=1&b=2',
+  });
+
+  const outputs = frameMessages.get(tguiSay.frame)
+    .map(m => m?.dmrunOutput)
+    .filter(Boolean);
+  assert.deepEqual(outputs, [
+    { func: 'update', text: payload, single: true },
+    { func: 'update', text: 'a=1&b=2' },
+  ]);
+});

@@ -449,6 +449,15 @@ impl SettingsDrawerState {
                                         );
                                         changed |= settings_checkbox(
                                             ui,
+                                            &mut render_settings.drag_ghost,
+                                            locale.tr("拖放半透明预览", "Drag Preview Ghost"),
+                                            locale.tr(
+                                                "拖动可交互物品、角色或界面槽位时在指针旁显示半透明虚影预览。",
+                                                "Show a translucent sprite preview under the cursor when dragging draggable items, mobs, or HUD slots.",
+                                            ),
+                                        );
+                                        changed |= settings_checkbox(
+                                            ui,
                                             &mut render_settings.fog_of_war,
                                             locale.tr("柔和射线光影", "Soft Ray Shadows"),
                                             locale.tr(

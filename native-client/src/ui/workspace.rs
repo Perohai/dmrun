@@ -100,12 +100,15 @@ pub struct WorkspaceState {
     last_map_rect: Option<Rect>,
     last_stage_rect: Option<Rect>,
     pending_webview_winsets: Vec<(String, String)>,
+    pending_webview_outputs: Vec<(String, String)>,
     pub tgui_chat_ready: bool,
     recent_chat_dedup: VecDeque<(bool, String)>,
     pub last_viewport_logical: Vec2,
     pub skin_tree: ClientSkinTree,
     pub user_dock_width: Option<f32>,
     active_drag: Option<ActiveDrag>,
+    has_custom_map_cursor: bool,
+    drag_ghost_enabled: bool,
     images: WorkspaceImages,
     browse_documents: LruCache<String, (String, Vec<ChatSegment>)>,
     http_origin: Option<String>,
@@ -162,11 +165,14 @@ impl WorkspaceState {
             last_map_rect: None,
             last_stage_rect: None,
             pending_webview_winsets: Vec::new(),
+            pending_webview_outputs: Vec::new(),
             tgui_chat_ready: false,
             recent_chat_dedup: VecDeque::with_capacity(MAX_CHAT_DEDUP),
             last_viewport_logical: Vec2::new(800.0, 600.0),
             skin_tree: ClientSkinTree::new(),
             active_drag: None,
+            has_custom_map_cursor: false,
+            drag_ghost_enabled: true,
             user_dock_width: None,
             http_origin: None,
             cache_scope: None,
@@ -185,6 +191,7 @@ impl WorkspaceState {
         self.total_wire_bytes = 0;
         self.total_inflated_bytes = 0;
         self.active_drag = None;
+        self.has_custom_map_cursor = false;
         self.last_map_rect = None;
         self.last_stage_rect = None;
         self.images = WorkspaceImages::default();
@@ -212,6 +219,7 @@ impl WorkspaceState {
         self.next_move_repeat_ms = None;
         self.last_modifiers = (false, false, false);
         self.pending_webview_winsets.clear();
+        self.pending_webview_outputs.clear();
         self.tgui_chat_ready = false;
         self.recent_chat_dedup.clear();
         self.move_seq = 0;
@@ -468,16 +476,19 @@ impl WorkspaceState {
                 continue;
             }
             let lower = trimmed.to_ascii_lowercase();
-            if lower == ".output" || lower.starts_with(".output ") {
-                if let Some(rest) = trimmed.get(7..).map(str::trim) {
-                    let mut parts = rest.splitn(2, char::is_whitespace);
-                    if let Some(target) = parts.next() {
-                        let msg = parts.next().unwrap_or("");
-                        self.handle_chat_output(Some(target), msg);
-                    }
+            if let Some(rest) = trimmed.get(7..).filter(|r| {
+                lower.starts_with(".output") && (r.is_empty() || r.starts_with(char::is_whitespace))
+            }) {
+                if let Some((target, msg)) = parse_macro_output_args(rest) {
+                    self.handle_chat_output(Some(target), msg);
+                    self.pending_webview_outputs
+                        .push((target.to_string(), msg.to_string()));
                 }
-            } else if lower == ".winset" || lower.starts_with(".winset ") {
-                if let Some(raw_ws) = trimmed.get(7..).map(str::trim) {
+            } else if let Some(rest) = trimmed.get(7..).filter(|r| {
+                lower.starts_with(".winset") && (r.is_empty() || r.starts_with(char::is_whitespace))
+            }) {
+                let raw_ws = rest.trim();
+                if !raw_ws.is_empty() {
                     let unquoted = strip_outer_quotes(raw_ws).replace("\\\"", "\"");
                     self.eval_client_winset(&unquoted);
                 }
@@ -583,6 +594,13 @@ impl WorkspaceState {
     /// to `UiBridgeHandle`.
     pub fn drain_macro_winsets(&mut self) -> Vec<(String, String)> {
         std::mem::take(&mut self.pending_webview_winsets)
+    }
+
+    /// Drain `.output` payloads emitted by local `.dmf` key macros (such as TianGuan13's `F3`
+    /// Admin Say `.output tgui_say.browser:update ...`) so `app.rs` can forward them to
+    /// `UiBridgeHandle` or `WebViewHost`.
+    pub fn drain_macro_outputs(&mut self) -> Vec<(String, String)> {
+        std::mem::take(&mut self.pending_webview_outputs)
     }
 
     /// Update live map mouse position and viewport dimensions for `[[map.mouse-pos]]` and
@@ -958,9 +976,12 @@ impl WorkspaceState {
         if webview.is_docked_browser_ready("browseroutput") {
             self.tgui_chat_ready = true;
         }
-        // Apply any `.winset` mutations emitted by local macros to the WebView host too.
+        // Apply any `.winset` and `.output` mutations emitted by local macros to the WebView host too.
         for (ctrl, params) in self.pending_webview_winsets.drain(..) {
             webview.apply_winset(&ctrl, &params);
+        }
+        for (ctrl, text) in self.pending_webview_outputs.drain(..) {
+            webview.dispatch_window_js_single(&ctrl, &text);
         }
 
         // Drain any asynchronous IPC events from native `wry` WebView windows.
@@ -1360,10 +1381,14 @@ impl WorkspaceState {
                 }
             });
 
-        // Apply any `.winset` mutations emitted by keyboard macros on this frame immediately
-        // so Escape / hotkeys toggle floating browse/TGUI windows with zero frame lag.
+        // Apply any `.winset` and `.output` mutations emitted by keyboard macros on this frame
+        // immediately so Escape / F3 / hotkeys open or toggle floating browse/TGUI windows with
+        // zero frame lag.
         for (ctrl, params) in self.pending_webview_winsets.drain(..) {
             webview.apply_winset(&ctrl, &params);
+        }
+        for (ctrl, text) in self.pending_webview_outputs.drain(..) {
+            webview.dispatch_window_js_single(&ctrl, &text);
         }
 
         // ── Floating `browse()` / TGUI Windows ──
@@ -3326,6 +3351,19 @@ fn normalize_webview_map_selector(stmt: &str) -> String {
     }
 }
 
+/// Split the remainder after `.output` into `(target, msg)` matching
+/// `client/src/main.ts::runCommand` (`/^\.output\s+(\S+)(?:\s+(.*))?$/i`).
+fn parse_macro_output_args(rest: &str) -> Option<(&str, &str)> {
+    let rest = rest.trim_start();
+    if rest.is_empty() {
+        return None;
+    }
+    match rest.find(char::is_whitespace) {
+        Some(idx) => Some((&rest[..idx], rest[idx..].trim_start())),
+        None => Some((rest, "")),
+    }
+}
+
 /// Split a `.dmf` / `winset` macro command into executable lines (port of `client/src/skin.ts::skinCommandLines`).
 fn split_skin_command_lines(command: &str) -> Vec<String> {
     let trimmed = command.trim();
@@ -3680,6 +3718,9 @@ struct ActiveDrag {
     preview: Option<egui::TextureHandle>,
     asset_revision: Option<u64>,
     start_pos: Pos2,
+    start_ms: f64,
+    is_screen: bool,
+    can_preview: bool,
     button: &'static str,
     dragging: bool,
     target: MapTarget,
@@ -3692,6 +3733,12 @@ impl WorkspaceState {
     }
     pub fn set_cache_scope(&mut self, scope: Option<String>) {
         self.cache_scope = scope;
+    }
+    pub fn set_has_custom_map_cursor(&mut self, active: bool) {
+        self.has_custom_map_cursor = active;
+    }
+    pub fn set_drag_ghost_enabled(&mut self, enabled: bool) {
+        self.drag_ghost_enabled = enabled;
     }
     pub fn is_dragging(&self) -> bool {
         self.active_drag.as_ref().is_some_and(|d| d.dragging)
@@ -3740,9 +3787,24 @@ impl WorkspaceState {
         Some(found.label)
     }
 
+    #[cfg(test)]
     fn begin_drag(
         &mut self,
         pos: Pos2,
+        target: MapTarget,
+        button: &'static str,
+        view: Option<&DecodedView>,
+        ops: &[crate::scene::DrawOp],
+        actions: &mut Vec<WorkspaceAction>,
+    ) {
+        self.begin_drag_at(pos, 0.0, target, button, view, ops, actions);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn begin_drag_at(
+        &mut self,
+        pos: Pos2,
+        start_ms: f64,
         target: MapTarget,
         button: &'static str,
         view: Option<&DecodedView>,
@@ -3760,6 +3822,19 @@ impl WorkspaceState {
             })
             .cloned()
             .unwrap_or_default();
+        let root_op = ops
+            .iter()
+            .rev()
+            .find(|op| !op.group_anchor && op.hit_id.unwrap_or(op.id) == id);
+        let is_screen = root_op.map_or_else(
+            || view.is_some_and(|v| v.screen.iter().any(|s| s.id == id)),
+            |op| op.screen,
+        );
+        let hit_mouse_opacity = root_op.map_or(1, |op| op.mouse_opacity);
+        let can_preview = button == "left"
+            && view.is_some_and(|v| {
+                crate::scene::flatten::can_preview_drag(v, id, is_screen, hit_mouse_opacity)
+            });
         // The hit-test list already contains the ordered base, underlays and app.o overlays
         // with inherited icon states, directions, pixel offsets, alpha and colour matrices.
         let layers = ops
@@ -3775,6 +3850,9 @@ impl WorkspaceState {
             preview: None,
             asset_revision: None,
             start_pos: pos,
+            start_ms,
+            is_screen,
+            can_preview,
             button,
             dragging: false,
             target,
@@ -3908,8 +3986,9 @@ impl WorkspaceState {
                     if pressed && self.active_drag.is_none() && inside(pos) {
                         let hit = target(pos, modifiers);
                         // Collect appearance layers only on press, from the same ordered scene as the hit.
-                        self.begin_drag(
+                        self.begin_drag_at(
                             pos,
+                            now_ms,
                             hit,
                             wire,
                             view,
@@ -3947,8 +4026,19 @@ impl WorkspaceState {
                 _ => {}
             }
         }
-        if let (Some(d), Some(pos)) = (self.active_drag.as_mut().filter(|d| d.dragging), cursor) {
-            d.paint(ui, pos, assets, time_ds);
+        if !self.has_custom_map_cursor && self.drag_ghost_enabled {
+            if let (Some(d), Some(pos)) = (self.active_drag.as_mut().filter(|d| d.dragging), cursor)
+            {
+                let reveal_ready = d.can_preview
+                    && (d.is_screen
+                        || (pos.distance(d.start_pos)
+                            >= crate::scene::flatten::WORLD_DRAG_GHOST_THRESHOLD_PX as f32
+                            && (now_ms - d.start_ms)
+                                >= crate::scene::flatten::WORLD_DRAG_GHOST_DELAY_MS));
+                if reveal_ready {
+                    d.paint(ui, pos, assets, time_ds);
+                }
+            }
         }
     }
 
@@ -6427,6 +6517,83 @@ mod workspace_tests {
             forwarded.iter().any(|(_, p)| p == "map.right-click=true"),
             "forwarded macro winset should normalize :map. -> map. for WebView shell: {forwarded:?}"
         );
+    }
+
+    #[test]
+    fn f3_output_macro_queues_browser_callback_without_polluting_chat() {
+        let mut ws = WorkspaceState::new();
+        let payload = "%7b%22type%22%3a%22open%22%2c%22payload%22%3a%7b%22channel%22%3a%22Admin%22%7d%7d";
+
+        // 1. Quoted command form: `winset("default-F3", "parent=default;name=F3;command=\".output ...\"")`.
+        ws.handle_winset(
+            "default-F3",
+            &format!("parent=default;name=F3;command=\".output tgui_say.browser:update {payload}\""),
+        );
+        assert!(ws.has_explicit_macro("F3", false, false, false));
+        assert!(ws.has_macro_or_any("F3"));
+
+        let mut actions = Vec::new();
+        assert!(ws.handle_key_down("F3", false, false, false, 100.0, &mut actions));
+        assert!(
+            actions.is_empty(),
+            "client-side .output macro must not send a server command: {actions:?}"
+        );
+        assert!(
+            ws.chat.is_empty(),
+            "tgui_say.browser:update callback must never be dumped into chat"
+        );
+        assert_eq!(
+            ws.drain_macro_outputs(),
+            vec![("tgui_say.browser:update".to_string(), payload.to_string())]
+        );
+        assert!(ws.drain_macro_outputs().is_empty());
+        ws.handle_key_up("F3", &mut actions);
+
+        // 2. Unquoted TianGuan13 form: `winset("default-[0x1234]", "parent=default;name=F3;command=.output ...")`.
+        let mut ws_unquoted = WorkspaceState::new();
+        ws_unquoted.handle_winset(
+            "default-[0x1234]",
+            &format!("parent=default;name=F3;command=.output tgui_say.browser:update {payload}"),
+        );
+        let mut actions2 = Vec::new();
+        assert!(ws_unquoted.handle_key_down("F3", false, false, false, 100.0, &mut actions2));
+        assert!(actions2.is_empty());
+        assert!(ws_unquoted.chat.is_empty());
+        assert_eq!(
+            ws_unquoted.drain_macro_outputs(),
+            vec![("tgui_say.browser:update".to_string(), payload.to_string())]
+        );
+
+        // 3. `.output` targeting chat preserves multi-token spacing and adds a single chat entry.
+        let mut ws_chat = WorkspaceState::new();
+        ws_chat.handle_winset(
+            "default-F6",
+            "parent=default;name=F6;command=\".output   chatwindow   Hello   from   macro\"",
+        );
+        ws_chat.handle_winset(
+            "default-F7",
+            "parent=default;name=F7;command=\".output\ttgui_say.browser:focus\"",
+        );
+        ws_chat.handle_winset("default-F9", "parent=default;name=F9;command=\".output\"");
+        let mut chat_acts = Vec::new();
+        assert!(ws_chat.handle_key_down("F6", false, false, false, 100.0, &mut chat_acts));
+        assert!(ws_chat.handle_key_down("F7", false, false, false, 120.0, &mut chat_acts));
+        assert!(ws_chat.handle_key_down("F9", false, false, false, 140.0, &mut chat_acts));
+        assert!(chat_acts.is_empty());
+        assert_eq!(ws_chat.chat.len(), 1);
+        assert_eq!(
+            ws_chat.drain_macro_outputs(),
+            vec![
+                ("chatwindow".to_string(), "Hello   from   macro".to_string()),
+                ("tgui_say.browser:focus".to_string(), String::new()),
+            ]
+        );
+
+        // 4. `reset_for_connection` discards stale queued macro outputs.
+        ws_chat.handle_key_up("F6", &mut chat_acts);
+        assert!(ws_chat.handle_key_down("F6", false, false, false, 200.0, &mut chat_acts));
+        ws_chat.reset_for_connection("Next".into());
+        assert!(ws_chat.drain_macro_outputs().is_empty());
     }
 
     #[test]

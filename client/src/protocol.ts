@@ -62,6 +62,7 @@ export interface App {
   oid?: number; // visual-contents object that owns this particle stream
   vi?: number; // click ID for visual contents (0 is click-through)
   gs?: number; // glide_size for movable visual contents inside turfs (-1 = NO_STEPS, 0 = auto)
+  dp?: number; // 1 when atom.mouse_drag_pointer is active
   mw?: number; mh?: number; mx?: number; my?: number; // maptext box, when not 32x32 at 0,0
   o?: App[];
   u?: App[];
@@ -273,7 +274,7 @@ export type ServerMsg =
   | { t: 'msg'; text: string }
   | { t: 'verbs'; list: string[] }
   | { t: 'browse'; options: string; html: string }
-  | { t: 'output'; control: string; text: string }
+  | { t: 'output'; control: string; text: string; single?: boolean }
   | { t: 'winset'; control: string; params: string }
   | ({ t: 'sound' } & SoundCue)
   | { t: 'winget'; id: number; controls: string[]; props: string[] }

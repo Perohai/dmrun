@@ -148,6 +148,30 @@ where
     }
 }
 
+fn de_opt_u8_or_bool<'de, D>(deserializer: D) -> Result<Option<u8>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let val = Option::<Value>::deserialize(deserializer)?;
+    let Some(v) = val else { return Ok(None) };
+    match v {
+        Value::Null => Ok(None),
+        Value::Bool(b) => Ok(Some(u8::from(b))),
+        Value::Number(n) => {
+            if let Some(u) = n.as_u64() {
+                Ok(Some(u.min(u8::MAX as u64) as u8))
+            } else if let Some(i) = n.as_i64() {
+                Ok(Some(i.clamp(0, u8::MAX as i64) as u8))
+            } else if let Some(f) = n.as_f64().filter(|f| f.is_finite()) {
+                Ok(Some(f.round().clamp(0.0, 255.0) as u8))
+            } else {
+                Ok(None)
+            }
+        }
+        _ => Ok(None),
+    }
+}
+
 fn de_opt_i32<'de, D>(deserializer: D) -> Result<Option<i32>, D::Error>
 where
     D: Deserializer<'de>,
@@ -644,6 +668,13 @@ pub struct App {
     /// Visual-contents movable glide speed (`px/tick`, `0` = auto, `-1` = `NO_STEPS`).
     #[serde(default, deserialize_with = "de_lenient_opt_f32")]
     pub gs: Option<f32>,
+    /// Active BYOND `mouse_drag_pointer` indicator (`1` when draggable).
+    #[serde(
+        default,
+        deserialize_with = "de_opt_u8_or_bool",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub dp: Option<u8>,
     /// `maptext_width`, `maptext_height`, `maptext_x`, `maptext_y`.
     #[serde(default)]
     pub mw: Option<f32>,

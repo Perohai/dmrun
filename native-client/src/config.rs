@@ -1377,6 +1377,7 @@ mod tests {
         assert_eq!(cfg.theme_mode, ThemeMode::Dark);
         assert!(cfg.prefer_binary_view);
         assert!(cfg.render.smooth_camera);
+        assert!(cfg.render.drag_ghost);
         assert!(!cfg.developer_mode);
         assert!(cfg.sso_providers.is_empty());
         assert_eq!(
@@ -1393,6 +1394,7 @@ mod tests {
             serde_json::from_str(r#"{"player_name":"LegacyPlayer"}"#).expect("legacy config loads");
         assert!(legacy.prefer_binary_view);
         assert!(legacy.render.smooth_camera);
+        assert!(legacy.render.drag_ghost);
         assert!(!legacy.developer_mode);
 
         let dir = std::env::temp_dir().join(format!("dmrun-devmode-test-{}", std::process::id()));
@@ -1400,10 +1402,12 @@ mod tests {
         let mut cfg = AppConfig::default();
         cfg.developer_mode = true;
         cfg.prefer_binary_view = false;
+        cfg.render.drag_ghost = false;
         cfg.save_to(&path).expect("save succeeds");
         let loaded = AppConfig::load_from(&path).expect("reload succeeds");
         assert!(loaded.developer_mode);
         assert!(!loaded.prefer_binary_view);
+        assert!(!loaded.render.drag_ghost);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

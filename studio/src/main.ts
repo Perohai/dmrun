@@ -26,6 +26,7 @@ import {
 } from "./ui";
 import { overview } from "./views/overview";
 import { operator } from "./views/operator";
+import { recentSync } from "./views/server-actions";
 import { loadTools, toolView } from "./load-tools";
 import { loadDesk } from "./load-desk";
 import type { DeskApp, DeskShell } from "./desk/app";
@@ -153,7 +154,7 @@ const canView = (v: View) =>
     : true;
 let desk: DeskShell | undefined;
 const app: DeskApp = {
-  banner, main, canView, unlock, preference, chooseLanguage, chooseTheme, styleField,
+  banner, main, canView, unlock, preference, chooseLanguage, chooseTheme, styleField, create,
   state: () => ({ view, tool: activeAtelierTool, status, info, instances, selected, themeMode }),
   open(next, tool, id) {
     activeAtelierTool = tool ?? activeAtelierTool;
@@ -167,7 +168,7 @@ function styleField() {
     let current = true;
     try {
       current = await setFlat(next);
-      if (current) preference("style", next ? "flat" : "default");
+      if (current) preference("style", desk ? "flat" : "default");
     } finally {
       if (current) look.value = desk ? "flat" : "default";
     }
@@ -181,6 +182,8 @@ async function setFlat(on: boolean): Promise<boolean> {
   const kit = on ? await loadDesk() : undefined;
   if (seq !== flatSeq || wantFlat !== on) return false;
   if (on !== !!desk) {
+    if ((await desk?.leave()) === false) return true;
+    if (seq !== flatSeq) return false;
     desk?.close();
     desk = kit?.open(app);
     render();
@@ -441,7 +444,7 @@ function render() {
     create,
     ...page?.ctx,
   };
-  run(() => views[view](ctx));
+  run(() => (page?.view ?? views[view])(ctx));
 }
 async function create(chosen?: string) {
   const preset = chosen ?? "nova";
@@ -503,6 +506,16 @@ async function create(chosen?: string) {
     }),
   );
 }
+function forgetSession() {
+  api.worldDraft?.forget();
+  recentSync.clear();
+  desk?.forget();
+  try {
+    sessionStorage.removeItem("dmrun-studio-live-edits");
+  } catch {
+    /* ignore storage errors */
+  }
+}
 function unlock() {
   if (authDialog?.open) return;
   const token = input(api.token, "password");
@@ -554,7 +567,7 @@ function unlock() {
       if (next !== api.token) {
         if ((await api.worldDraft?.confirmSwitch()) === false) return;
         if (!dialog.open || dialog !== authDialog || api.session !== session) return;
-        api.worldDraft?.forget();
+        forgetSession();
         api.token = next;
       } else if (status === "online" && view === "atelier") {
         // Rechecking the current token need not stop play or reset the viewport.
@@ -569,7 +582,7 @@ function unlock() {
       const session = api.session;
       if ((await api.worldDraft?.confirmSwitch()) === false) return;
       if (!dialog.open || dialog !== authDialog || api.session !== session) return;
-      api.worldDraft?.forget();
+      forgetSession();
       api.token = "";
       preference("token", "");
       dialog.close();
@@ -582,6 +595,8 @@ function unlock() {
 }
 api.onUnauthorized = () => {
   status = "locked";
+  instances = [];
+  recentSync.clear();
   render();
   unlock();
 };
@@ -590,12 +605,13 @@ async function boot(demo = location.protocol === "file:") {
     const session = api.session;
     if ((await api.worldDraft?.confirmSwitch()) === false) return;
     if (api.session !== session) return;
-    api.worldDraft?.forget();
+    forgetSession();
   }
   const session = ++api.session;
   listVersion++;
   status = "connecting";
   api.demo = undefined;
+  instances = [];
   render();
   try {
     if (demo) {
@@ -622,6 +638,7 @@ async function boot(demo = location.protocol === "file:") {
   } catch (e) {
     if (api.session !== session) return;
     status = e instanceof HttpError && e.status === 401 ? "locked" : "offline";
+    if (status === "locked") recentSync.clear();
   }
   render();
   if (embedded && parent !== window) {

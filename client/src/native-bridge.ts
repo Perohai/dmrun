@@ -40,6 +40,7 @@ export interface NativeRenderSettings {
   preset: GraphicsPresetId;
   resolutionScale: number;
   smoothCamera: boolean;
+  dragGhost?: boolean;
   antiAliasing: GraphicsQuality['antiAliasing'] | 'sharp_bilinear' | 'xbr_lite' | boolean;
   smoothLighting?: boolean;
   bloom?: GraphicsQuality['bloom'];

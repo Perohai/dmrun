@@ -48,6 +48,9 @@ pub const OMIT_SCREEN: u32 = 1 << 11;
 pub const OMIT_RESOURCES: u32 = 1 << 12;
 pub const OMIT_PARSE: u32 = 1 << 14;
 
+/// The cursor byte followed by an appearance id.
+const CURSOR_PICTURE: u8 = 2;
+
 const REPORT_TEXT: &[(u32, &str)] = &[
     (TRUNCATED_LAYERS, "an overlay, underlay or visual contents list exceeded the native 16-bit count"),
     (OMIT_FILTERS, "some appearance filters could not be encoded"),
@@ -74,7 +77,7 @@ pub struct NativeView {
     perspective: u8,
     /// None until a view resends the settings record, so the login record's value stands.
     popup_menus_hidden: Option<bool>,
-    see_invisible: u8,
+    senses: Senses,
     geometry: Option<(u16, u16, u16, u16)>,
     pub(super) mob: Option<ObjId>,
     mob_bound: bool,
@@ -89,10 +92,14 @@ pub struct NativeView {
     reported: u32,
     pub(super) verbs: Vec<NativeVerb>,
     verb_ids: HashMap<NativeVerb, u16>,
+    /// Verb id and argument behind each number a list argument is advertised with.
+    lists: Vec<(u16, usize)>,
+    pub(super) answers: super::native_questions::Answers,
     pub(super) mob_verb_ids: Vec<u16>,
     pub(super) client_verb_ids: Vec<u16>,
     client_app_id: Option<u32>,
-    tick_ms: Option<u32>,
+    /// None until the first view, the world may have changed its tick since the login record was made.
+    tick_ms: Option<[u32; 2]>,
     pub(super) hover: Option<NativeHover>,
     pub(crate) last_native_stat: Vec<u8>,
     sent_anims: animation::Sent,
@@ -106,18 +113,44 @@ impl NativeView {
         self.geometry.is_some()
     }
 
+    /// Kind, id, serial and appearance of a movable in the current view.
     pub(crate) fn movable_stat_info(&self, id: ObjId) -> Option<(u8, u32, u16, u32)> {
         let placed = self.movables.get(&id)?;
-        let kind = if placed.kind == T_MOB_POSITION { 1 } else { 2 };
-        Some((kind, self.wire.get(id)?, u16::from(placed.dir), placed.appearance))
+        let kind = if placed.kind == T_MOB_POSITION { 3 } else { 2 };
+        let wire = self.wire.get(id)?;
+        Some((kind, wire, self.wire.serial(wire), placed.appearance))
     }
 
     pub(crate) fn wire_id(&self, id: ObjId) -> Option<u32> {
         self.wire.get(id)
     }
 
+    pub(crate) fn wire_ref(&self, id: ObjId) -> Option<(u32, u16)> {
+        self.wire.get(id).map(|wire| (wire, self.wire.serial(wire)))
+    }
+
     pub(crate) fn wire_object(&self, wire: u32) -> Option<ObjId> {
         self.wire.obj(wire)
+    }
+
+    pub(super) fn pin_wire_id(&mut self, id: ObjId) -> u32 {
+        self.wire.pin(id)
+    }
+
+    pub(super) fn unpin_wire_id(&mut self, wire: u32) {
+        self.wire.unpin(wire);
+    }
+
+    pub(super) fn verb(&self, id: u16) -> Option<&NativeVerb> {
+        self.verbs.get(usize::from(id.checked_sub(FIRST_VERB)?))
+    }
+
+    pub(super) fn listed_argument(&self, list: usize) -> Option<(u16, usize)> {
+        self.lists.get(list).copied()
+    }
+
+    pub(super) fn list_index(&self, verb: u16, arg: usize) -> Option<u16> {
+        self.lists.iter().position(|&l| l == (verb, arg)).map(|list| list as u16)
     }
 }
 
@@ -167,6 +200,8 @@ impl AppearanceTable {
 struct CachedNativeRow {
     revision: u64,
     dir: u8,
+    offset: [i16; 4],
+    step: ([i16; 2], u32),
     appearance: u32,
     // All descendants must stay pinned while the parent uses their IDs.
     pins: smallvec::SmallVec<[u32; 2]>,
@@ -189,7 +224,12 @@ pub(super) struct NativeVerb {
 }
 
 impl NativeVerb {
-    fn definition(&self, id: u16) -> Vec<u8> {
+    fn list_arguments(&self) -> impl Iterator<Item = usize> + '_ {
+        (0..self.args.len()).filter(|&arg| self.args[arg].1 == LIST_ARGUMENT)
+    }
+
+    /// DreamSeeker names a list argument by the number in its tail, counted over the connection from `lists`.
+    fn definition(&self, id: u16, lists: usize) -> Vec<u8> {
         let mut out = id.to_le_bytes().to_vec();
         push_str(&mut out, &self.name);
         push_str(&mut out, &self.desc);
@@ -205,15 +245,22 @@ impl NativeVerb {
         }
         let argc = self.args.len().min(16);
         out.push(argc as u8);
+        let mut lists = lists;
         for &(mask, tail) in self.args.iter().take(argc) {
             push_u32(&mut out, mask);
-            out.extend(tail);
+            if tail == LIST_ARGUMENT {
+                push_u16(&mut out, 0x4000 | lists.min(0x0fff) as u16);
+                lists += 1;
+            } else {
+                out.extend(tail);
+            }
         }
         out
     }
 }
 
 pub(super) const FIRST_VERB: u16 = 5;
+const LIST_ARGUMENT: [u8; 2] = [0, 0x40];
 
 #[derive(Debug, Clone, Default)]
 pub struct NativeFilter {
@@ -278,12 +325,35 @@ pub struct NativeAppearance {
     luminosity: u8,
     pub mouse_track: bool,
     pub mouse_flags: u8,
+    cursors: Cursors,
     pub glide_size: f32,
     pub movement_flags: u8,
     pub unsupported: u32,
     screen_loc: String,
     overlays: Vec<NativeAppearance>,
     underlays: Vec<NativeAppearance>,
+}
+
+#[derive(Debug, Clone, Hash)]
+enum Cursor {
+    Shape(u8),
+    /// Without an icon the state belongs to the atom's own icon.
+    Picture { icon: Option<String>, state: String },
+    /// A picture's appearance in the client's table.
+    Known(u32),
+}
+
+/// Cursors over an atom, dragging it and dropping on it.
+#[derive(Debug, Clone, Hash)]
+struct Cursors {
+    pointers: [Cursor; 3],
+    drop_zone: bool,
+}
+
+impl Default for Cursors {
+    fn default() -> Self {
+        Self { pointers: [Cursor::Shape(0), Cursor::Shape(0), Cursor::Shape(1)], drop_zone: false }
+    }
 }
 
 #[derive(Default, serde::Deserialize)]
@@ -322,6 +392,7 @@ struct RawAppearance {
     #[serde(default)] y: Option<f32>,
     #[serde(default)] w: Option<f32>,
     #[serde(default)] z: Option<f32>,
+    #[serde(default)] step: Option<[f32; 2]>,
     #[serde(default)] m: Option<f32>,
     #[serde(default)] a: Option<f32>,
     #[serde(default)] c: Option<serde_json::Value>,
@@ -507,8 +578,8 @@ fn resolve_appearance(raw: RawAppearance, child: bool, default_maptext: (u16, u1
         rgba: [255, 255, 255, raw.a.unwrap_or(255.0) as u8],
         color_matrix: None,
         mouse_opacity: raw.m,
-        pixel_x: raw.x.unwrap_or(0.0),
-        pixel_y: raw.y.unwrap_or(0.0),
+        pixel_x: raw.x.unwrap_or(0.0) - if child { 0.0 } else { raw.step.map_or(0.0, |s| s[0]) },
+        pixel_y: raw.y.unwrap_or(0.0) - if child { 0.0 } else { raw.step.map_or(0.0, |s| s[1]) },
         pixel_w: raw.w.unwrap_or(0.0),
         pixel_z: raw.z.unwrap_or(0.0),
         transform: None,
@@ -527,6 +598,7 @@ fn resolve_appearance(raw: RawAppearance, child: bool, default_maptext: (u16, u1
         luminosity: 0,
         mouse_track: false,
         mouse_flags: 0,
+        cursors: Default::default(),
         glide_size: 0.0,
         movement_flags: 0,
         unsupported: 0,
@@ -820,24 +892,34 @@ fn encode_appearance(name: &str, slot: Option<u32>, flags: u8, app: &NativeAppea
     let dir_flag = if app.explicit_layer_dir { 0x02 } else { 0 };
     let screen_flag = if app.in_screen || !app.screen_loc.is_empty() { 0x02 } else { 0 };
     let mouse_track_flag = if app.mouse_track || app.mouse_flags != 0 { 0x08 } else { 0 };
-    let fixed0 = mouse | screen_flag | dir_flag | mouse_track_flag | app.movement_flags;
+    let fixed0 = mouse | screen_flag | dir_flag | mouse_track_flag | app.movement_flags | u8::from(app.cursors.drop_zone);
     let fixed12 = (((app.appearance_flags & 0x07ff) << 5) as u16)
         | if app.explicit_layer_dir { 0x0002 } else { 0 }
         | if app.image_override { 0x0004 } else { 0 }
         | u16::from(app.mouse_flags);
     b.push(fixed0);
     b.extend(fixed12.to_le_bytes());
-    b.extend([0, 0]);
-    b.extend([1, 255, 255, 0, 0]);
+    for cursor in &app.cursors.pointers {
+        match cursor {
+            Cursor::Shape(shape) => b.push(*shape),
+            Cursor::Known(id) => {
+                b.push(CURSOR_PICTURE);
+                push_u32(&mut b, *id);
+            }
+            Cursor::Picture { .. } => b.push(0),
+        }
+    }
+    b.extend([255, 255, 0, 0]);
     push_u16(&mut b, verb_ids.len() as u16);
     for &id in verb_ids { push_u16(&mut b, id); }
     for ids in layers {
         push_u16(&mut b, ids.len() as u16);
         for &id in ids { push_u32(&mut b, id); }
     }
-    b.extend(app.layer.to_le_bytes());
+    // DreamDaemon has already sorted by the exact layer, all floating ones go out as FLOAT_LAYER.
+    b.extend(if app.layer < 0.0 { -1f32 } else { app.layer }.to_le_bytes());
     push_str(&mut b, &app.screen_loc);
-    let offsets = [app.pixel_x, app.pixel_y, app.pixel_w, app.pixel_z].map(|v| v as i16);
+    let offsets = pixel_offsets(app);
     let mut ext = if offsets != [0; 4] { 8u32 } else { 0 };
     if app.luminosity != 0 { ext |= 2; }
     if app.invisibility != 0 { ext |= 4; }
@@ -963,6 +1045,9 @@ impl LayerEncoder<'_> {
         self.unsupported |= app.unsupported;
         let mut layers = [Vec::new(), Vec::new()];
         for (ids, children) in layers.iter_mut().zip([&app.overlays, &app.underlays]) {
+            // DreamSeeker draws them in the order sent, whatever their layers are.
+            let mut children: Vec<_> = children.iter().collect();
+            children.sort_by(|a, b| a.layer.total_cmp(&b.layer));
             for child in children {
                 if ids.len() == usize::from(u16::MAX) {
                     self.unsupported |= TRUNCATED_LAYERS;
@@ -978,8 +1063,24 @@ impl LayerEncoder<'_> {
             }
         }
         if slot.is_none() && !app.icon.is_empty() { self.unsupported |= OMIT_RESOURCES; }
-        let resolved = self.resolve_filters(app);
+        let mut resolved = self.resolve_filters(app);
+        if app.cursors.pointers.iter().any(|c| matches!(c, Cursor::Picture { .. })) {
+            resolved.to_mut().cursors.pointers = app.cursors.pointers.clone().map(|c| self.cursor(c, app));
+        }
         self.palette.intern(encode_appearance(name, slot, flags, &resolved, verb_ids, &layers), self.frames)
+    }
+
+    fn cursor(&mut self, cursor: Cursor, owner: &NativeAppearance) -> Cursor {
+        let Cursor::Picture { icon, state } = cursor else { return cursor };
+        let icon = icon.unwrap_or_else(|| owner.icon.clone());
+        let Some(slot) = self.slot(&icon) else {
+            self.unsupported |= OMIT_RESOURCES;
+            return Cursor::Shape(0);
+        };
+        let mut picture = parse_appearance_with_defaults("{}", true, (owner.maptext_width, owner.maptext_height));
+        picture.icon_state = state;
+        picture.cursors.pointers = [0; 3].map(Cursor::Shape);
+        Cursor::Known(self.encode(&picture, "", 0, &[], Some(slot)))
     }
 }
 
@@ -1023,6 +1124,69 @@ struct Camera {
     center: [u16; 3],
     // None follows the player. A remote eye has its own typed wire reference.
     reference: Option<(u8, u32)>,
+    // The view glides with the eye, so it needs the eye's glide_size (as bits).
+    glide: u32,
+    look: Look,
+}
+
+/// How the client follows the eye. Stock DreamDaemon copies the eye atom's `flags` and `fixed0`
+/// appearance bytes into the type-7 eye record (`[mode, flags, movement, 0, 0]`); `flags` and
+/// `movement` changes alone do not trigger a camera update while stationary, whereas `mode` does.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+struct Look {
+    mode: u8,
+    flags: u8,
+    movement: u8,
+}
+
+/// What the mob can see. DreamSeeker hides tiles and objects by these.
+#[derive(Clone, Copy, Debug, Default, Hash, PartialEq, Eq)]
+struct Senses {
+    sight: u16,
+    infrared: u8,
+    see_in_dark: u8,
+    see_invisible: u8,
+}
+
+impl Senses {
+    fn of(vm: &Vm, mob: ObjId) -> Self {
+        let byte = |key, default: f32| {
+            vm.obj(mob).and_then(|o| o.vars.get_sym(key)).and_then(Value::as_num).unwrap_or(default) as u8
+        };
+        Self {
+            sight: vm.sight_flags(mob) as u16,
+            infrared: byte(sym::SEE_INFRARED, 0.),
+            see_in_dark: byte(sym::SEE_IN_DARK, 2.),
+            see_invisible: byte(sym::SEE_INVISIBLE, 0.),
+        }
+    }
+
+    /// Type 7 flags for what changed, the plain sight byte (0x20) and the masked record (0x80).
+    /// Sight above one byte and infrared travel in the masked record instead of the plain byte.
+    fn encode(self, previous: Option<Self>) -> (u8, Vec<u8>, Vec<u8>) {
+        let changed = |field: fn(Self) -> u8| previous.is_none_or(|p| field(p) != field(self));
+        let (mut sight, mut extended) = (Vec::new(), vec![0]);
+        if changed(|s| s.see_in_dark) {
+            extended[0] |= 1;
+            extended.push(self.see_in_dark);
+        }
+        if changed(|s| s.see_invisible) {
+            extended[0] |= 2;
+            extended.push(self.see_invisible);
+        }
+        if previous.is_none_or(|p| (p.sight, p.infrared) != (self.sight, self.infrared)) {
+            let [low, high] = self.sight.to_le_bytes();
+            if high != 0 || self.infrared != 0 {
+                extended[0] |= 4;
+                extended.extend([low, high, self.infrared, 0]);
+            } else {
+                sight.push(low);
+            }
+        }
+        if extended[0] == 0 { extended.clear(); }
+        let flags = if sight.is_empty() { 0 } else { 0x20 } | if extended.is_empty() { 0 } else { 0x80 };
+        (flags, sight, extended)
+    }
 }
 
 // The object stream (type 8, bits 1/2) and the mob stream (type 7, bits
@@ -1050,24 +1214,32 @@ fn encode_object_scroll(offsets: [Option<u16>; 2]) -> Option<Vec<u8>> {
 // Type 7 carries the two X coordinates, then the two Y coordinates. Moving
 // the body can change the first member of each pair while the eye stays put.
 fn encode_camera(
-    camera: Camera, previous: Option<Camera>, world: [u16; 2], offsets: [Option<u16>; 2], see_invisible: Option<u8>,
+    camera: Camera, previous: Option<Camera>, world: [u16; 2], offsets: [Option<u16>; 2],
+    senses: Senses, previous_senses: Option<Senses>,
 ) -> Option<Vec<u8>> {
-    if previous == Some(camera) {
-        return see_invisible.map(|see| vec![0x81, 2, see]);
+    let (sense_flags, sight, extended) = senses.encode(previous_senses);
+    let same_camera = previous.is_some_and(|old| {
+        (old.body, old.center, old.reference, old.glide, old.look.mode)
+            == (camera.body, camera.center, camera.reference, camera.glide, camera.look.mode)
+    });
+    if same_camera {
+        return (sense_flags != 0).then(|| [vec![1 | sense_flags], sight, extended].concat());
     }
     let [x, y, _] = camera.center.map(|n| n.saturating_sub(1));
     let [mx, my] = camera.body.map(|n| n.saturating_sub(1));
     // A fresh 516 cache starts with zero scroll offsets. DD omits both
     // offset words (0xe7) when the first eye is near the lower-left corner.
-    let mut flags = 0xe7;
+    let mut flags = 0xc7 | sense_flags;
     if let Some(old) = previous {
-        flags = 1 | u8::from(see_invisible.is_some()) << 7;
+        flags = 1 | sense_flags;
         let new_eye = camera.reference != old.reference || camera.center[2] != old.center[2];
         for axis in 0..2 {
             if new_eye || camera.body[axis] != old.body[axis] || camera.center[axis] != old.center[axis] {
                 flags |= 2 << axis;
             }
         }
+        // The eye record needs a coordinate to follow, DD repeats x.
+        if flags & 6 == 0 { flags |= 2; }
     }
     for axis in 0..2 {
         if offsets[axis].is_some() {
@@ -1089,24 +1261,30 @@ fn encode_camera(
     } else {
         b.push(1);
     }
-    b.push(0x21);
-    for v in [6, 0, 0, 32f32.to_bits()] { push_u32(&mut b, v); }
+    b.extend([camera.look.mode, camera.look.flags, camera.look.movement, 0, 0]);
+    for v in [0, camera.glide, 32f32.to_bits()] { push_u32(&mut b, v); }
     push_u16(&mut b, x);
     push_u16(&mut b, y);
     // Scroll origins for the visible rectangle plus its two-cell margin.
     for value in offsets.into_iter().flatten() {
         push_u16(&mut b, value);
     }
+    b.extend(sight);
     if previous.is_none() {
-        b.extend([0, 4]);
+        b.push(4);
         push_u32(&mut b, 0);
         push_u32(&mut b, 1);
-        b.extend([0x73, 2, see_invisible.unwrap_or(0)]);
+        if let Some((&mask, rest)) = extended.split_first() {
+            b.push(0x70 | mask);
+            b.extend_from_slice(rest);
+        } else {
+            b.push(0x70);
+        }
         for word in [0, 0, 0, 0, 0, 0, 0, 0, world[0].saturating_sub(1), world[1].saturating_sub(1)] {
             push_u16(&mut b, word);
         }
-    } else if let Some(see) = see_invisible {
-        b.extend([2, see]);
+    } else {
+        b.extend(extended);
     }
     Some(b)
 }
@@ -1122,6 +1300,59 @@ fn push_u32(b: &mut Vec<u8>, v: u32) {
 fn push_str(b: &mut Vec<u8>, text: &str) {
     b.extend(text.as_bytes().iter().copied().filter(|&c| c != 0));
     b.push(0);
+}
+
+fn pixel_offsets(app: &NativeAppearance) -> [i16; 4] {
+    [app.pixel_x, app.pixel_y, app.pixel_w, app.pixel_z]
+        .map(|v| v.clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16)
+}
+
+fn native_raw_pixel_offsets(vm: &Vm, id: ObjId) -> Option<[f32; 4]> {
+    let obj = vm.obj(id)?;
+    let num = |key| obj.vars.get_sym(key).and_then(Value::as_num).filter(|n| n.is_finite()).unwrap_or(0.0);
+    Some([num(sym::PIXEL_X), num(sym::PIXEL_Y), num(sym::PIXEL_W), num(sym::PIXEL_Z)])
+}
+
+fn native_step(vm: &Vm, id: ObjId, default_size: f32) -> ([i16; 2], u32) {
+    let Some(obj) = vm.obj(id).filter(|o| o.kind.is_movable()) else {
+        return ([0, 0], default_size.to_bits());
+    };
+    let num = |key| obj.vars.get_sym(key).and_then(Value::as_num).filter(|n| n.is_finite());
+    let coord = |key| num(key).unwrap_or(0.0).clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16;
+    let size = num(sym::STEP_SIZE_PROC).filter(|&s| s > 0.0).unwrap_or(default_size);
+    ([coord(sym::STEP_X), coord(sym::STEP_Y)], size.to_bits())
+}
+
+fn parse_native_strict_los(value: Option<&str>) -> bool {
+    value.is_some_and(|raw| matches!(raw.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+}
+
+pub(super) fn native_strict_los() -> bool {
+    static STRICT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *STRICT.get_or_init(|| {
+        parse_native_strict_los(crate::settings::env_var("DMRUN_NATIVE_STRICT_LOS").ok().as_deref())
+    })
+}
+
+fn native_luminosity(vm: &Vm, id: ObjId) -> u8 {
+    let Some(obj) = vm.obj(id) else { return 0 };
+    let default = if obj.kind == Kind::Area { 1. } else { 0. };
+    obj.vars
+        .get_sym(sym::LUMINOSITY)
+        .and_then(Value::as_num)
+        .unwrap_or(default)
+        .clamp(0., 255.) as u8
+}
+
+/// The appearance flag byte: opacity, density, drawn, then 3-bit compact luminosity (0..=7).
+fn native_flags(vm: &Vm, id: ObjId) -> u8 {
+    let Some(obj) = vm.obj(id) else { return 4 };
+    let var = |key| obj.vars.get_sym(key);
+    let luminosity = native_luminosity(vm, id).min(7);
+    u8::from(var(sym::OPACITY).is_some_and(Value::truthy))
+        | u8::from(vm.is_dense(id)) << 1
+        | 4
+        | luminosity << 3
 }
 
 fn native_visibility(vm: &Vm, id: ObjId, key: crate::interp::Sym) -> u8 {
@@ -1144,6 +1375,8 @@ struct DrawRow {
     mouse_flags: u8,
     revision: u64,
     dir: u8,
+    offset: [i16; 4],
+    step: ([i16; 2], u32),
     appearance: u32,
     /// Hash the VM appearance before parsing or encoding a changed view.
     app_json: Rc<str>,
@@ -1244,6 +1477,15 @@ impl Vm {
     /// Native counterpart of `send_view`. Produces appearance, grid, camera and
     /// object-update bodies for the client’s current view.
     pub(super) fn send_native_view(&mut self, client: ObjId, appearances: &mut HashMap<ObjId, Option<Rc<str>>>) {
+        self.send_native_view_with_strict_los(client, appearances, native_strict_los());
+    }
+
+    pub(super) fn send_native_view_with_strict_los(
+        &mut self,
+        client: ObjId,
+        appearances: &mut HashMap<ObjId, Option<Rc<str>>>,
+        strict_los: bool,
+    ) {
         let started = (*VIEW_STATS).then(Instant::now);
         let Some(native) = self.clients.get(&client).and_then(|c| c.native.as_ref()) else { return };
         let positioned = self.client_map(client);
@@ -1264,7 +1506,7 @@ impl Vm {
                                                      self.client_view_shift(client));
         let in_view = atoms.len();
         if on_map {
-            self.client_map_margin(client, window.bounds(), (rx + 2, ry + 2), &mut atoms);
+            self.client_map_margin(client, window.bounds(), (rx + 2, ry + 2), strict_los, &mut atoms);
         }
 
         let mut rows: Vec<DrawRow> = Vec::with_capacity(atoms.len());
@@ -1303,26 +1545,25 @@ impl Vm {
             let (x,y,z) = if kind == Kind::Area { (0,0,0) } else {
                 let Some(coords) = self.coords(id) else { continue }; coords
             };
+            let flags = native_flags(self, id);
             let app_json = match visual::appearance(self, id, appearances) {
                 Some(json) => json,
+                // The client needs opaque and luminous objects to work out what is hidden or dark.
                 None if matches!(kind, Kind::Area | Kind::Turf) || image_hosts.contains(&id) ||
-                    id == mob || self.ext.animations.contains_key(&id) => visual::blank(self, id),
+                    id == mob || flags & !6 != 0 || self.ext.animations.contains_key(&id) => visual::blank(self, id),
                 None => continue,
             };
-            let opacity = self.obj(id).and_then(|o| o.vars.get_sym(sym::OPACITY)).is_some_and(Value::truthy);
-            let flags = 4 | (u8::from(self.is_dense(id)) << 1) | u8::from(opacity);
             let rank = match kind {
                 Kind::Turf => 0,
                 Kind::Obj => 1,
                 _ => 2,
             };
-            rows.push(DrawRow { id, kind, x, y, z, visual_only: false, ring, invisibility: 0, rank, flags, mouse_track: false, mouse_flags: 0, revision: 0, dir: 2, appearance: 0, app_json, hud: None });
+            rows.push(DrawRow { id, kind, x, y, z, visual_only: false, ring, invisibility: 0, rank, flags, mouse_track: false, mouse_flags: 0, revision: 0, dir: 2, offset: [0; 4], step: streams::DEFAULT_STEP, appearance: 0, app_json, hud: None });
         }
 
         unsupported |= hud::collect(self, client, appearances, &mut rows);
         let scene = visual::collect(self, &images, appearances, &mut rows);
         if scene.truncated { unsupported |= TRUNCATED_LAYERS; }
-        let light = self.intern("luminosity");
         let cat = self.catalog_for(client);
         for row in &mut rows {
             row.invisibility = native_visibility(self, row.id, sym::INVISIBILITY);
@@ -1348,16 +1589,23 @@ impl Vm {
                 _ => None,
             }
         };
-        let camera = Camera { body, center, reference };
         let perspective = self.obj(client).and_then(|o| o.vars.get_sym(sym::PERSPECTIVE))
             .and_then(Value::as_num).unwrap_or(0.0) as i32 as u8;
         let popup_menus_hidden = !self.popup_menus_enabled(client);
+        let (glide, movement) = native_motion(self, eye);
+        let mode = match reference {
+            Some((1, _)) => 4,
+            _ if perspective & 2 != 0 => 0x21,
+            _ => 3,
+        };
+        let look = Look { mode, flags: native_flags(self, eye), movement };
+        let camera = Camera { body, center, reference, glide: glide.to_bits(), look };
         let mob_verbs = self.build_native_verbs(mob);
         let client_verbs = self.build_native_verbs(client);
         let client_mouse = self.obj(client)
             .map(|o| self.type_mouse_tracking(o.ty, &mut mouse_cache))
             .unwrap_or((false, 0));
-        let tick_ms = (self.tick_lag() * 100.0).round().clamp(1.0, u32::MAX as f32) as u32;
+        let tick_ms = self.tick_ms(client);
         let mut h = foldhash::fast::FixedState::default().build_hasher();
         images.hash(&mut h);
         scene.hash(&mut h);
@@ -1365,11 +1613,12 @@ impl Vm {
             if let Some(tracks) = self.ext.animations.get(&image.id) { animation_fingerprint(tracks).hash(&mut h); }
         }
         omitted.hash(&mut h);
-        let see_invisible = native_visibility(self, mob, sym::SEE_INVISIBLE);
-        (perspective, see_invisible, popup_menus_hidden).hash(&mut h);
+        let senses = Senses::of(self, mob);
+        (perspective, senses, popup_menus_hidden, strict_los).hash(&mut h);
         (&mob_verbs, &client_verbs, client_mouse, tick_ms).hash(&mut h);
         (geometry, camera, &window, mob.0, rows.len()).hash(&mut h);
         let icon_size = self.world_icon_size();
+        let default_step_size = f32::from(icon_size.0);
         icon_size.hash(&mut h);
         for row in &mut rows {
             if row.kind == Kind::Turf {
@@ -1377,14 +1626,14 @@ impl Vm {
             }
             let obj = self.obj(row.id);
             let vis = obj.and_then(|o| o.vars.get_sym(sym::VIS_FLAGS)).and_then(Value::as_num).map(f32::to_bits);
-            let luminosity = obj.filter(|_| row.kind == Kind::Area)
-                .and_then(|o| o.vars.get_sym(light)).and_then(Value::as_num).map(f32::to_bits);
+            let luminosity = native_luminosity(self, row.id);
+            let step = native_step(self, row.id, default_step_size);
             let name = self.view_name(row.id, cat);
             let (glide, movement) = native_motion(self, row.id);
             row.revision = foldhash::fast::FixedState::default().hash_one((
                 row.app_json.as_bytes(), name.as_ref(), row.mouse_track, row.mouse_flags,
-                row.invisibility, row.flags, &row.hud, vis, luminosity, icon_size,
-                row.kind == Kind::Area, (row.id == mob, glide.to_bits(), movement),
+                row.invisibility, (row.flags, luminosity), &row.hud, vis, icon_size,
+                row.kind == Kind::Area, (row.id == mob, glide.to_bits(), movement, step, native_cursors(self, row.id)),
             ));
             (row.id.0, row.x, row.y, row.z, row.visual_only, row.ring, row.rank, row.revision).hash(&mut h);
             if row.id != mob && obj.is_some_and(|o| matches!(o.vars.get_sym(sym::VERBS), Some(Value::List(_)))) {
@@ -1408,6 +1657,7 @@ impl Vm {
         let mut membership = std::mem::take(&mut native.images);
         let mut registered_verbs = std::mem::take(&mut native.verbs);
         let mut verb_id_map = std::mem::take(&mut native.verb_ids);
+        let mut lists = std::mem::take(&mut native.lists);
         let mut wire = std::mem::take(&mut native.wire);
         let mob_wire = wire.wire(mob);
         let camera = Camera {
@@ -1430,7 +1680,8 @@ impl Vm {
             }
             let offset = registered_verbs.len();
             let id = FIRST_VERB.checked_add(u16::try_from(offset).ok()?)?;
-            frames.push((17, verb.definition(id)));
+            frames.push((17, verb.definition(id, lists.len())));
+            lists.extend(verb.list_arguments().map(|arg| (id, arg)));
             verb_id_map.insert(verb.clone(), id);
             registered_verbs.push(verb);
             Some(id)
@@ -1466,9 +1717,8 @@ impl Vm {
                              crate::byond_native::client_settings(resource_count, perspective, caps)));
             }
         }
-        if prev_tick_ms.is_some_and(|t| t != tick_ms) {
-            let lag = u64::from(tick_ms) | (u64::from(tick_ms) << 32);
-            frames.push((55, lag.to_le_bytes().to_vec()));
+        if prev_tick_ms != Some(tick_ms) {
+            frames.push((55, tick_ms.map(u32::to_le_bytes).concat()));
         }
         if prev_mob != Some(mob) {
             frames.push((T_SINGLE_ID, encode_single_id(mob_wire)));
@@ -1517,6 +1767,8 @@ impl Vm {
             if let Some(hit) = cached_rows.get_mut(&key).filter(|r| !animated && r.revision == revision) {
                 hit.used = true;
                 row.dir = hit.dir;
+                row.offset = hit.offset;
+                row.step = hit.step;
                 row.appearance = hit.appearance;
                 encoder.unsupported |= hit.unsupported;
                 for &id in &hit.pins { encoder.palette.used[id as usize] = true; }
@@ -1533,29 +1785,33 @@ impl Vm {
                     app.screen_loc.clone_from(&hud.screen_loc);
                     app.in_screen = true;
                 }
-                if row.kind == Kind::Area {
-                    row.flags = 12;
-                    app.luminosity = self
-                        .obj(row.id)
-                        .and_then(|o| o.vars.get_sym(light))
-                        .and_then(Value::as_num)
-                        .unwrap_or(1.0) as u8;
-                }
+                app.luminosity = native_luminosity(self, row.id);
                 if row.invisibility != 0 {
                     row.flags &= !4;
                 }
                 app.mouse_track = row.mouse_track;
                 app.mouse_flags = row.mouse_flags;
+                app.cursors = native_cursors(self, row.id);
                 (app.glide_size, app.movement_flags) = native_motion(self, row.id);
+                if row.kind.is_movable() {
+                    if let Some([px, py, pw, pz]) = native_raw_pixel_offsets(self, row.id) {
+                        (app.pixel_x, app.pixel_y, app.pixel_w, app.pixel_z) = (px, py, pw, pz);
+                    }
+                    row.offset = pixel_offsets(&app);
+                    row.step = native_step(self, row.id, default_step_size);
+                }
                 row.dir = app.dir;
                 let previous = std::mem::take(&mut encoder.unsupported);
                 encoder.palette.recording = Some(Default::default());
-                row.appearance = encoder.appearance(&app, &name, row.flags, verbs);
+                let stationary = row.kind.is_movable().then(|| NativeAppearance {
+                    pixel_x: 0., pixel_y: 0., pixel_w: 0., pixel_z: 0., ..app.clone()
+                });
+                row.appearance = encoder.appearance(stationary.as_ref().unwrap_or(&app), &name, row.flags, verbs);
                 let pins = encoder.palette.recording.take().unwrap();
                 // Dynamic particle and animation bindings still need per-view work.
                 if app.particles.is_none() && !animated && encoder.unsupported & OMIT_RESOURCES == 0 {
                     cached_rows.insert(key, CachedNativeRow {
-                        revision, dir: row.dir, appearance: row.appearance, pins,
+                        revision, dir: row.dir, offset: row.offset, step: row.step, appearance: row.appearance, pins,
                         unsupported: encoder.unsupported, used: true,
                     });
                 } else {
@@ -1570,16 +1826,12 @@ impl Vm {
                     _ => None,
                 };
                 if let (Some(target), Some(tracks)) = (target, self.ext.animations.get(&row.id)) {
-                    let dir = if row.kind.is_movable() {
-                        u16::from(app.dir)
-                    } else {
-                        0
-                    };
+                    let serial = if row.kind.is_movable() { wire.serial(target.1) } else { 0 };
                     animations.track(
                         &mut encoder,
                         row.id,
                         target,
-                        dir,
+                        serial,
                         tracks,
                         &app,
                         &name,
@@ -1668,7 +1920,6 @@ impl Vm {
                 &[],
             );
         }
-        animations.finish();
         let layer_count = encoder.layer_count;
         unsupported |= encoder.unsupported;
         let screen = hud::members(&rows, &mut wire);
@@ -1690,24 +1941,32 @@ impl Vm {
         // A remote eye is a wire reference even when the eye has no sprite
         // or the player's perspective excludes its turf. Keep its position
         // bound to the blank appearance without adding a visible/clickable row.
+        let default_step = ([0, 0], default_step_size.to_bits());
         let anchor = match camera.reference {
             Some((kind @ (2 | 3), _)) if !rows.iter().any(|r| r.id == eye) => {
                 let kind = if kind == 3 { T_MOB_POSITION } else { T_OBJ_POSITION };
-                Some((eye, streams::Placed { kind, on_map: true, position: center, dir: 2, appearance: 0 }))
+                Some((eye, streams::Placed { kind, on_map: true, position: center, dir: 2, offset: [0; 4], step: default_step, appearance: 0 }))
             }
             _ => None,
         };
-        let see = (previous_camera.is_none() || prev.is_some_and(|v| v.see_invisible != see_invisible)).then_some(see_invisible);
-        let mut objects = streams::Stream::new(T_OBJ_POSITION, encode_object_scroll(offsets));
+        let previous_senses = prev.filter(|_| previous_camera.is_some()).map(|v| v.senses);
+        let mut objects = streams::Stream::new(T_OBJ_POSITION, encode_object_scroll(offsets))
+            .with_default_step_size(default_step_size.to_bits());
         let mut mobs = streams::Stream::new(T_MOB_POSITION,
-            encode_camera(camera, previous_camera, [geometry.0, geometry.1], offsets, see));
+            encode_camera(camera, previous_camera, [geometry.0, geometry.1], offsets, senses, previous_senses))
+            .with_default_step_size(default_step_size.to_bits());
         let mut current_movables: HashMap<ObjId, streams::Placed> = rows.iter().filter(|r| r.kind.is_movable()).map(|row| {
             let kind = if row.kind == Kind::Mob { T_MOB_POSITION } else { T_OBJ_POSITION };
             let on_map = row.x != 0 && !row.hud.as_ref().is_some_and(|hud| hud.screen_only);
             let position = if on_map { [word(row.x), word(row.y), word(row.z)] } else { [0; 3] };
-            (row.id, streams::Placed { kind, on_map, position, dir: row.dir, appearance: row.appearance })
+            (row.id, streams::Placed { kind, on_map, position, dir: row.dir, offset: row.offset, step: row.step, appearance: row.appearance })
         }).collect();
         current_movables.extend(anchor);
+        animations.finish(|id, (kind, reference)| match kind {
+            2 | 3 => current_movables.contains_key(&id),
+            13 => membership.handle(id) == Some(reference),
+            _ => true,
+        });
         for (&id, old) in prev.into_iter().flat_map(|v| &v.movables) {
             if current_movables.get(&id).is_none_or(|new| new.kind != old.kind) {
                 let id_on_wire = wire.wire(id);
@@ -1755,7 +2014,7 @@ impl Vm {
             nv.particles = attachments;
             nv.perspective = perspective;
             nv.popup_menus_hidden = Some(popup_menus_hidden);
-            nv.see_invisible = see_invisible;
+            nv.senses = senses;
             nv.geometry = Some(geometry);
             nv.mob = Some(mob);
             nv.mob_bound = mob_bound;
@@ -1764,6 +2023,7 @@ impl Vm {
             nv.turfs = Some(cells);
             nv.verbs = registered_verbs;
             nv.verb_ids = verb_id_map;
+            nv.lists = lists;
             nv.mob_verb_ids = mob_verb_ids;
             nv.client_verb_ids = client_verb_ids;
             nv.client_app_id = Some(client_app_id);
@@ -1785,7 +2045,7 @@ impl Vm {
             }
         }
         // Hidden HUD members keep their wire bindings, but cannot receive input.
-        c.view_ids = rows.iter().filter(|r| !r.ring && r.invisibility < 101 && r.invisibility <= see_invisible)
+        c.view_ids = rows.iter().filter(|r| !r.ring && r.invisibility < 101 && r.invisibility <= senses.see_invisible)
             .map(|r| r.id).collect();
         if let Some(started) = started {
             let definitions = frames.iter().filter(|f| f.0 == T_APPEARANCE).count();
@@ -1808,6 +2068,23 @@ fn native_motion(vm: &Vm, id: ObjId) -> (f32, u8) {
         _ => 0,
     };
     (glide, movement)
+}
+
+fn native_cursors(vm: &Vm, id: ObjId) -> Cursors {
+    let mut cursors = Cursors::default();
+    let Some(obj) = vm.obj(id) else { return cursors };
+    let keys = [sym::MOUSE_OVER_POINTER, sym::MOUSE_DRAG_POINTER, sym::MOUSE_DROP_POINTER];
+    for (cursor, key) in cursors.pointers.iter_mut().zip(keys) {
+        *cursor = match obj.vars.get_sym(key) {
+            Some(Value::Num(n)) => Cursor::Shape(Some(*n as u8).filter(|&n| n != CURSOR_PICTURE).unwrap_or(0)),
+            Some(Value::Resource(path)) => Cursor::Picture { icon: Some(path.normalized().as_ref().to_owned()), state: String::new() },
+            Some(Value::Text(state)) => Cursor::Picture { icon: None, state: state.flat().to_string() },
+            Some(_) => Cursor::Shape(0),
+            None => continue,
+        };
+    }
+    cursors.drop_zone = obj.vars.get_sym(sym::MOUSE_DROP_ZONE).is_some_and(Value::truthy);
+    cursors
 }
 
 fn word(v: i32) -> u16 {
@@ -1852,7 +2129,7 @@ fn wire_range(scope: super::context_menu::Scope) -> [u8; 2] {
             };
             [range, kind]
         }
-        _ => [0, 0x40],
+        _ => LIST_ARGUMENT,
     }
 }
 
@@ -1874,13 +2151,39 @@ fn declared_atom_mask(path: &[dm::ast::Ident]) -> Option<u32> {
 mod tests {
     use super::*;
 
+    const FOLLOW: Camera = Camera {
+        body: [1; 2], center: [1; 3], reference: None, glide: 0, look: Look { mode: 3, flags: 6, movement: 0 },
+    };
+
+    // DreamDaemon 516.1689: stationary glide_size update, step, animate_movement bits, EDGE_PERSPECTIVE toggle, and turf eye.
+    #[test]
+    fn the_camera_glides_with_its_eye() {
+        let still = Senses::default();
+        let frame = |camera, old, offsets| encode_camera(camera, Some(old), [60, 40], offsets, still, Some(still));
+        let hex = streams::tests::bytes;
+        let old = Camera { body: [20, 20], center: [20, 20, 1], ..FOLLOW };
+        let faster = Camera { glide: 8f32.to_bits(), ..old };
+        assert_eq!(frame(faster, old, [None; 2]).unwrap(), hex("031300130001030600000000000000000000410000004213001300"));
+        let step = Camera { body: [21, 20], center: [21, 20, 1], ..faster };
+        assert_eq!(frame(step, faster, [Some(12), None]).unwrap(), hex("0b14001400010306000000000000000000004100000042140013000c00"));
+        // Changing flags or movement alone while stationary does not emit a camera record.
+        let thinner = Camera { look: Look { flags: 4, ..step.look }, ..step };
+        assert_eq!(frame(thinner, step, [None; 2]), None);
+        // Toggling look.mode (e.g., EDGE_PERSPECTIVE) while stationary DOES emit a camera record.
+        let edge = Camera { look: Look { mode: 0x21, ..step.look }, ..step };
+        assert_eq!(frame(edge, step, [None; 2]).unwrap(), hex("031400140001210600000000000000000000410000004214001300"));
+        let turf = Camera { body: [33, 21], center: [30, 20, 1], reference: Some((1, 0x491)), glide: 0, look: Look { mode: 4, flags: 4, movement: 0 } };
+        assert_eq!(frame(turf, step, [Some(20), Some(10)]).unwrap(),
+                   hex("1f20001d001400130000019104000004040000000000000000000000000000421d00130014000a00"));
+    }
+
     #[test]
     fn stock_camera_room_scrolls_objects_even_without_position_updates() {
-        let home = Camera { body: [5, 6], center: [5, 6, 1], reference: None };
+        let home = Camera { body: [5, 6], center: [5, 6, 1], ..FOLLOW };
         let away = Camera { center: [18, 6, 1], reference: Some((3, 1)), ..home };
         let step = Camera { center: [17, 7, 1], ..away };
         let scroll = |new, old| encode_object_scroll(scroll_delta(new, old, [4, 4], false));
-        assert_eq!(encode_camera(home, None, [23, 11], [None, None], None).unwrap()[0], 0xe7);
+        assert_eq!(encode_camera(home, None, [23, 11], [None, None], Senses::default(), None).unwrap()[0], 0xe7);
         assert_eq!(scroll_delta(home, None, [4, 4], true), [Some(0), Some(0)]);
         assert_eq!(scroll(home, None), None);
         assert_eq!(scroll(away, Some(home)).unwrap()[..3], [3, 11, 0]);
@@ -1891,8 +2194,8 @@ mod tests {
 
     #[test]
     fn camera_update_separates_body_position_and_remote_eye() {
-        let camera = Camera { body: [5, 6], center: [18, 6, 1], reference: Some((3, 41)) };
-        let frame = |camera, prev| encode_camera(camera, prev, [23, 11], scroll_delta(camera, prev, [4, 4], false), None);
+        let camera = Camera { body: [5, 6], center: [18, 6, 1], reference: Some((3, 41)), ..FOLLOW };
+        let frame = |camera, prev| encode_camera(camera, prev, [23, 11], scroll_delta(camera, prev, [4, 4], false), Senses::default(), prev.map(|_| Senses::default()));
         let initial = frame(camera, None).unwrap();
         assert_eq!(&initial[..15], &[0xef, 4,0, 17,0, 5,0, 5,0, 0,3, 41,0,0,0]);
         assert_eq!(&initial[32..40], &[17,0, 5,0, 11,0, 0,4]);
@@ -1905,6 +2208,58 @@ mod tests {
         assert_eq!(&same_tile[9..15], &[0,2, 42,0,0,0]);
         let home = frame(Camera { center: [5, 6, 1], reference: None, ..camera }, Some(camera)).unwrap();
         assert_eq!(&home[..10], &[0x0f, 4,0, 4,0, 5,0, 5,0, 1]);
+    }
+
+    // DreamDaemon 516.1689, rooms s1, lum and first.
+    #[test]
+    fn senses_use_the_stock_flags() {
+        let start = Senses { sight: 0, infrared: 0, see_in_dark: 2, see_invisible: 0 };
+        let sent = |new: Senses, old: Senses| {
+            let (flags, sight, extended) = new.encode(Some(old));
+            [vec![1 | flags], sight, extended].concat()
+        };
+        assert_eq!(sent(start, start), [1]);
+        assert_eq!(sent(Senses { sight: 60, ..start }, start), [0x21, 0x3c]);
+        assert_eq!(sent(start, Senses { sight: 60, ..start }), [0x21, 0]);
+        assert_eq!(sent(Senses { sight: 256, ..start }, start), [0x81, 4, 0, 1, 0, 0]);
+        assert_eq!(sent(Senses { sight: 64, ..start }, Senses { sight: 512, ..start }), [0x21, 0x40]);
+        assert_eq!(sent(Senses { infrared: 1, ..start }, start), [0x81, 4, 0, 0, 1, 0]);
+        assert_eq!(sent(Senses { see_in_dark: 8, ..start }, start), [0x81, 1, 8]);
+        assert_eq!(sent(Senses { see_invisible: 60, ..start }, start), [0x81, 2, 0x3c]);
+
+        let camera = Camera { body: [20, 20], center: [20, 20, 1], ..FOLLOW };
+        let first = Senses { sight: 1024 | 256 | 28, infrared: 1, see_in_dark: 0x40, see_invisible: 60 };
+        let entry = encode_camera(camera, None, [40, 40], [Some(13); 2], first, None).unwrap();
+        assert_eq!((entry[0], entry[1..].len()), (0xdf, 70));
+        assert!(entry.ends_with(&streams::tests::bytes(concat!(
+            "0d000d00", "040000000001000000", "77403c1c050100", "0000000000000000000000000000000027002700"))));
+        let plain = encode_camera(camera, None, [40, 40], [Some(13); 2], start, None).unwrap();
+        assert!(plain.ends_with(&streams::tests::bytes(concat!(
+            "0d000d00", "00", "040000000001000000", "730200", "0000000000000000000000000000000027002700"))));
+        assert_eq!(plain[0], 0xff);
+
+        let next = Senses { sight: 512 | 4, infrared: 0, see_in_dark: 5, see_invisible: 10 };
+        let step = Camera { body: [21, 20], center: [21, 20, 1], ..camera };
+        let moved = encode_camera(step, Some(camera), [40, 40], [Some(14), None], next, Some(first)).unwrap();
+        assert_eq!(moved[0], 0x8b);
+        assert!(moved.ends_with(&streams::tests::bytes("0e0007050a04020000")));
+
+        // Initial camera with unchanged senses must still emit the 0x70 bounds block without panicking.
+        let unchanged = encode_camera(camera, None, [40, 40], [None; 2], start, Some(start)).unwrap();
+        assert_eq!(unchanged[0] & 0x80, 0x80);
+        assert!(unchanged.ends_with(&streams::tests::bytes(concat!(
+            "040000000001000000", "70", "0000000000000000000000000000000027002700"))));
+    }
+
+    #[test]
+    fn parse_native_strict_los_defaults_false_and_accepts_truthy_values() {
+        assert!(!parse_native_strict_los(None));
+        assert!(!parse_native_strict_los(Some("")));
+        assert!(!parse_native_strict_los(Some("0")));
+        assert!(!parse_native_strict_los(Some("false")));
+        for v in ["1", "true", "TRUE", "yes", " on "] {
+            assert!(parse_native_strict_los(Some(v)), "expected true for {v:?}");
+        }
     }
 
     #[test]
@@ -2149,31 +2504,31 @@ mod tests {
             proc: "ctx_atom".into(), name: "Ctx Atom".into(), desc: String::new(), category: String::new(),
             hidden: true, instant: false, popup_menu: true, src: [0xff, 0], args: vec![(0x0123, [0x7f, 0x10])],
         };
-        assert_eq!(ctx_atom.definition(30), hex_at(10, 17));
+        assert_eq!(ctx_atom.definition(30, 0), hex_at(10, 17));
 
         let mob_action = NativeVerb {
             owner: dummy_owner,
             proc: "mob_action".into(), name: "Mob Action".into(), desc: "Mob test".into(), category: "IC".into(),
             hidden: false, instant: false, popup_menu: true, src: [0xff, 0], args: vec![(0x04, [125, 1]), (0x08, [125, 1])],
         };
-        assert_eq!(mob_action.definition(26), hex_at(14, 17));
+        assert_eq!(mob_action.definition(26, 0), hex_at(14, 17));
 
         let no_popup = NativeVerb {
             owner: dummy_owner,
             proc: "no_popup".into(), name: "No Popup".into(), desc: String::new(), category: String::new(),
             hidden: false, instant: false, popup_menu: false, src: [0xff, 0], args: Vec::new(),
         };
-        assert_eq!(no_popup.definition(19), hex_at(21, 17));
+        assert_eq!(no_popup.definition(19, 0), hex_at(21, 17));
 
         let hid_nopopup = NativeVerb { hidden: true, name: "Hid NoPopup".into(), ..no_popup.clone() };
-        assert_eq!(hid_nopopup.definition(18), hex_at(22, 17));
+        assert_eq!(hid_nopopup.definition(18, 0), hex_at(22, 17));
 
         let vis_inst = NativeVerb {
             owner: dummy_owner,
             proc: "vis_inst".into(), name: "Vis Inst".into(), desc: String::new(), category: String::new(),
             hidden: false, instant: true, popup_menu: true, src: [0xff, 0], args: Vec::new(),
         };
-        assert_eq!(vis_inst.definition(17), hex_at(23, 17));
+        assert_eq!(vis_inst.definition(17, 0), hex_at(23, 17));
 
         let key_down = NativeVerb {
             owner: dummy_owner,
@@ -2181,7 +2536,7 @@ mod tests {
             hidden: true, instant: true, popup_menu: true, src: [0xff, 0],
             args: vec![(0x04, [125, 1]), (0x08, [125, 1]), (0x08, [125, 1]), (0x08, [125, 1]), (0x08, [125, 1])],
         };
-        assert_eq!(key_down.definition(12), hex_at(28, 17));
+        assert_eq!(key_down.definition(12, 0), hex_at(28, 17));
 
         let mut client_app = parse_appearance("{}");
         client_app.layer = 0.0;

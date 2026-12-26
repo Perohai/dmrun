@@ -142,6 +142,7 @@ const BASE_STRINGS = {
     smoothGain: "音量平滑过渡",
     pixelMovement: "像素级移动过渡",
     cameraSmoothing: "镜头切换过渡",
+    dragGhost: "拖放半透明预览",
     clickRipples: "点击反馈涟漪",
     interfaceMotion: "界面过渡动画",
     performanceHud: "性能悬浮条",
@@ -253,6 +254,7 @@ const BASE_STRINGS = {
     tipPreferBinaryView: "使用紧凑的 DMRB v1 二进制协议（?view=bin）传输视野数据，降低带宽与解析开销；下次连接生效。",
     tipPixelMovement: "对角色和物体在格间移动进行逐帧像素平滑过渡。",
     tipCameraSmoothing: "在视角切换与跟踪移动时启用平滑相机插值。",
+    tipDragGhost: "拖动可交互物品、角色或界面槽位时在指针旁显示半透明虚影预览。",
     tipClickRipples: "点击地图时显示轻微的视觉涟漪反馈。",
     tipInterfaceMotion: "启用侧栏弹窗、提示条和设置面板的过渡动画。",
     tipPerformanceHud: "在地图左下角显示实时帧率、绘制耗时、延迟与下行带宽悬浮条。",
@@ -539,6 +541,7 @@ const BASE_STRINGS = {
     smoothGain: "Smooth volume changes",
     pixelMovement: "Pixel-smooth movement",
     cameraSmoothing: "Smooth camera shifts",
+    dragGhost: "Drag preview ghost",
     clickRipples: "Click ripples",
     interfaceMotion: "Interface transitions",
     performanceHud: "Performance HUD",
@@ -650,6 +653,7 @@ const BASE_STRINGS = {
     tipPreferBinaryView: "Use the compact DMRB v1 binary view protocol (?view=bin) for lower bandwidth and faster decoding on the next connection, with automatic JSON delta fallback.",
     tipPixelMovement: "Smoothly interpolate atom movement across tile steps.",
     tipCameraSmoothing: "Smoothly interpolate camera shifts as your viewpoint moves.",
+    tipDragGhost: "Show a translucent sprite preview under the cursor when dragging draggable items, mobs, or HUD slots.",
     tipClickRipples: "Show a brief visual ripple where you click on the map.",
     tipInterfaceMotion: "Animate interface transitions for settings, toasts, and dialogs.",
     tipPerformanceHud: "Display a compact live FPS, draw-time, RTT, and downlink HUD over the map.",
@@ -936,6 +940,7 @@ const BASE_STRINGS = {
     smoothGain: '音量平滑過渡',
     pixelMovement: '像素級移動過渡',
     cameraSmoothing: '鏡頭切換過渡',
+    dragGhost: '拖放半透明預覽',
     clickRipples: '點擊回饋漣漪',
     interfaceMotion: '介面過渡動畫',
     performanceHud: '效能懸浮條',
@@ -1047,6 +1052,7 @@ const BASE_STRINGS = {
     tipPreferBinaryView: '使用緊湊的 DMRB v1 二進位協定（?view=bin）傳輸視野資料，降低頻寬與解析開銷；下次連線生效。',
     tipPixelMovement: '對角色和物體在格間移動進行逐影格像素平滑過渡。',
     tipCameraSmoothing: '在視角切換與跟隨移動時啟用平滑相機插值。',
+    tipDragGhost: '拖曳可互動道具、角色或介面槽位時在指標旁顯示半透明虛影預覽。',
     tipClickRipples: '點擊地圖時顯示輕微的視覺漣漪回饋。',
     tipInterfaceMotion: '啟用側欄彈窗、提示條和設定面板的過渡動畫。',
     tipPerformanceHud: '在地圖左下角顯示即時影格率、繪製耗時、延遲與下行頻寬懸浮條。',
@@ -1333,6 +1339,7 @@ const BASE_STRINGS = {
     smoothGain: '音量の滑らかな変化',
     pixelMovement: 'ピクセル補間移動',
     cameraSmoothing: 'カメラ補間',
+    dragGhost: 'ドラッグ半透明プレビュー',
     clickRipples: 'クリック波紋',
     interfaceMotion: 'UI アニメーション',
     performanceHud: 'パフォーマンス HUD',
@@ -1695,6 +1702,7 @@ const BASE_STRINGS = {
     smoothGain: '부드러운 볼륨 전환',
     pixelMovement: '픽셀 단위 부드러운 이동',
     cameraSmoothing: '부드러운 카메라 이동',
+    dragGhost: '드래그 반투명 미리보기',
     clickRipples: '클릭 파동 효과',
     interfaceMotion: '인터페이스 전환 애니메이션',
     performanceHud: '성능 HUD',
@@ -2057,6 +2065,7 @@ const BASE_STRINGS = {
     smoothGain: 'Плавная громкость',
     pixelMovement: 'Плавное пиксельное движение',
     cameraSmoothing: 'Плавная камера',
+    dragGhost: 'Предпросмотр перетаскивания',
     clickRipples: 'Волны при клике',
     interfaceMotion: 'Анимации интерфейса',
     performanceHud: 'Панель производительности',
@@ -2419,6 +2428,7 @@ const BASE_STRINGS = {
     smoothGain: 'Cambios suaves de volumen',
     pixelMovement: 'Movimiento suave por píxel',
     cameraSmoothing: 'Cámara suave',
+    dragGhost: 'Vista previa al arrastrar',
     clickRipples: 'Ondas al hacer clic',
     interfaceMotion: 'Transiciones de interfaz',
     performanceHud: 'HUD de rendimiento',
@@ -3423,7 +3433,7 @@ export type MapScaling = 'fit' | 'integer' | 'pixel' | 'stretch';
 export interface DisplaySettings {
   renderer: RendererPreference; scaling: MapScaling;
   uiScale: number; sightShade: boolean; preferBinaryView: boolean;
-  pixelMovement: boolean; cameraSmoothing: boolean; clickRipples: boolean; interfaceMotion: boolean; performanceHud: boolean;
+  pixelMovement: boolean; cameraSmoothing: boolean; dragGhost: boolean; clickRipples: boolean; interfaceMotion: boolean; performanceHud: boolean;
   developerMode: boolean;
 }
 export interface GameplaySettings { spatialAcoustics: boolean; occlusionStrength: number }
@@ -3444,6 +3454,7 @@ const displayToggles = {
   preferBinaryView: 'prefer-binary-view',
   pixelMovement: 'pixel-movement',
   cameraSmoothing: 'camera-smoothing',
+  dragGhost: 'drag-ghost-pref',
   clickRipples: 'click-ripples',
   interfaceMotion: 'interface-motion',
   performanceHud: 'performance-hud-pref',
@@ -3482,6 +3493,7 @@ function normalizeDisplay(value: Partial<DisplaySettings>): DisplaySettings {
     preferBinaryView: value.preferBinaryView !== false,
     pixelMovement: value.pixelMovement !== false,
     cameraSmoothing: value.cameraSmoothing !== false,
+    dragGhost: value.dragGhost !== false,
     clickRipples: value.clickRipples === true,
     interfaceMotion: value.interfaceMotion !== false,
     performanceHud: value.performanceHud === true,
@@ -4741,11 +4753,12 @@ function setupPlayerControls() {
               setAudio(next);
             }
             if (p.uiScale !== undefined || p.developerMode !== undefined || p.preferBinaryView !== undefined ||
-                r?.smoothCamera !== undefined || r?.fogOfWar !== undefined) {
+                r?.smoothCamera !== undefined || r?.dragGhost !== undefined || r?.fogOfWar !== undefined) {
               const d = currentSettings.display;
               setDisplay({ ...d, uiScale: p.uiScale === undefined ? d.uiScale : normalizeUiScale(Math.round(p.uiScale * 100)),
                 developerMode: p.developerMode ?? d.developerMode, preferBinaryView: p.preferBinaryView ?? d.preferBinaryView,
-                cameraSmoothing: r?.smoothCamera ?? d.cameraSmoothing, sightShade: r?.fogOfWar ?? d.sightShade });
+                cameraSmoothing: r?.smoothCamera ?? d.cameraSmoothing, dragGhost: r?.dragGhost ?? d.dragGhost,
+                sightShade: r?.fogOfWar ?? d.sightShade });
             }
             if (r) {
               const name = namedPreset(r.preset);
@@ -4771,7 +4784,7 @@ function setupPlayerControls() {
       locale, themeMode: activeShellThemeMode, themeStyle: normalizeThemeStyle(document.documentElement.dataset.style), uiScale: d.uiScale / 100, developerMode: d.developerMode,
       preferBinaryView: d.preferBinaryView,
       render: { ...q, resolutionScale: parseFloat(q.resolutionScale) / 100 || 1, smoothCamera: d.cameraSmoothing,
-        fogOfWar: d.sightShade, radianceCascades: q.gi2d, vsync: q.fpsLimit === 'vsync', maxFps: Number(q.fpsLimit) || 0 },
+        dragGhost: d.dragGhost, fogOfWar: d.sightShade, radianceCascades: q.gi2d, vsync: q.fpsLimit === 'vsync', maxFps: Number(q.fpsLimit) || 0 },
       audio: { ...audio, backgroundAudio: audio.background, spatialAcoustics: gameplay.spatialAcoustics,
         occlusionStrength: gameplay.occlusionStrength },
     });

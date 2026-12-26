@@ -1945,6 +1945,10 @@ impl Vm {
             }
             return Ok(());
         }
+        if k == Kind::Client && matches!(sym, sym::FPS | sym::TICK_LAG) {
+            self.set_client_tick(id, sym, &v);
+            return Ok(());
+        }
         // world.fps and world.tick_lag set each other.
         if k == Kind::World && matches!(sym, sym::FPS | sym::TICK_LAG) {
             let (fps, lag) = match v {
@@ -2231,6 +2235,8 @@ impl Vm {
                 self.note_early_view_atom_moved(id);
             }
             self.sync_bounds_locs(id);
+        } else if k.is_movable() && sym == sym::MOUSE_DRAG_POINTER {
+            self.invalidate_appearance_json_cache(id);
         }
         Ok(())
     }

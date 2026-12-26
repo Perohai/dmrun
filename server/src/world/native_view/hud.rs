@@ -21,7 +21,9 @@ pub(super) fn collect(
     let list = list.clone();
     let screen = list.borrow();
     if screen.items.is_empty() { return 0; }
-    let mut indices: HashMap<_, _> = rows.iter().enumerate().map(|(n, r)| (r.id, n)).collect();
+    let shown: crate::fast::HashSet<_> = screen.items.iter().filter_map(Value::as_ref).collect();
+    let mut indices: HashMap<_, _> = rows.iter().enumerate().filter(|(_, r)| shown.contains(&r.id))
+        .map(|(n, r)| (r.id, n)).collect();
     let mut omitted = 0;
     for (order, id) in screen.items.iter().filter_map(Value::as_ref).enumerate() {
         let Some(obj) = vm.obj(id) else { continue };
@@ -40,13 +42,12 @@ pub(super) fn collect(
         }
         let hud = Some(Placement { screen_loc: loc.to_owned(), screen_only: true, order });
         let kind = obj.kind;
-        let opaque = obj.vars.get_sym(sym::OPACITY).is_some_and(Value::truthy);
-        let flags = 4 | (u8::from(vm.is_dense(id)) << 1) | u8::from(opaque);
+        let flags = native_flags(vm, id);
         let app_json = visual::appearance(vm, id, appearances).unwrap_or_else(|| visual::blank(vm, id));
         indices.insert(id, rows.len());
         rows.push(DrawRow {
             id, kind, x: 0, y: 0, z: 0, visual_only: false, ring: false, invisibility: 0, rank: 1, flags, mouse_track: false, mouse_flags: 0,
-            revision: 0, dir: 2, appearance: 0, app_json, hud,
+            revision: 0, dir: 2, offset: [0; 4], step: streams::DEFAULT_STEP, appearance: 0, app_json, hud,
         });
     }
     omitted
@@ -122,7 +123,7 @@ mod tests {
 
     fn position(id: u32, serial: u16, appearance: u32) -> Vec<u8> {
         let mut objects = streams::Stream::new(T_OBJ_POSITION, None);
-        objects.place(id, serial, None, &streams::Placed { kind: T_OBJ_POSITION, on_map: false, position: [0; 3], dir: 2, appearance });
+        objects.place(id, serial, None, &streams::Placed { kind: T_OBJ_POSITION, on_map: false, position: [0; 3], dir: 2, offset: [0; 4], step: streams::DEFAULT_STEP, appearance });
         let mut frames = Vec::new();
         objects.finish(false, &mut frames);
         frames.pop().unwrap().1

@@ -22,6 +22,7 @@ pub(super) struct ActiveStageButton {
     pub(super) start_x: f64,
     pub(super) start_y: f64,
     pub(super) start_logical: [f32; 2],
+    pub(super) press_started_ms: f64,
     pub(super) dragging: bool,
     pub(super) last_drag_ms: f64,
     pub(super) last_target: (u64, i32, i32, String),
