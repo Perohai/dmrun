@@ -531,6 +531,18 @@ fn build_predefines(dme: &Path, config_defines: &[String], extra: &[String]) -> 
     {
         defines.push(("CBT".into(), String::new()));
     }
+    // On Windows tg checks for a local DLL, even when the operator has not
+    // enabled native extensions. Use tg's own compile switch in that case.
+    // An explicit extension root keeps the API enabled and exposes any
+    // configuration errors instead of silently dropping a requested worker.
+    #[cfg(windows)]
+    if dme.file_name().is_some_and(|name| name.eq_ignore_ascii_case("tgstation.dme"))
+        && !defines.iter().any(|(key, _)| key == "DISABLE_DREAMLUAU")
+        && dme.with_file_name("code/__HELPERS/_dreamluau.dm").is_file()
+        && byond_api::extension_dir(dme.parent().unwrap_or(Path::new("."))).is_none()
+    {
+        defines.push(("DISABLE_DREAMLUAU".into(), String::new()));
+    }
     defines
 }
 

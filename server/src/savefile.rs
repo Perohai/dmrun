@@ -1146,6 +1146,12 @@ impl Savefiles {
 
     pub(crate) fn io_path_pending_exists(&self, path: &Path) -> bool {
         let Some(io) = self.io.get() else { return false };
+        // Canonicalization can open both the leaf and its parent on a miss.
+        // No canonical key can match an idle writer. Keep the normal disk
+        // check in the caller so external changes are visible immediately.
+        if io.shared.0.lock().unwrap().all_idle() {
+            return false;
+        }
         io.path_pending_exists(&canonical_io_key(path))
     }
 

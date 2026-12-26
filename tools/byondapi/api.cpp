@@ -6,7 +6,6 @@
 #include <cstdio>
 #include <cstring>
 #include <deque>
-#include <dlfcn.h>
 #include <functional>
 #include <future>
 #include <iostream>
@@ -16,15 +15,29 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
-#include <unistd.h>
 #include <vector>
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#include <io.h>
+#include <fcntl.h>
+#include <process.h>
+#else
+#include <dlfcn.h>
+#include <unistd.h>
+#endif
 
 using json = nlohmann::json;
 using V = CByondValue;
 static_assert(sizeof(V) == 8);
 static_assert(sizeof(CByondXYZ) == 8 && sizeof(CByondPixLoc) == 12);
 static FILE *channel;
+#ifdef _WIN32
+static HMODULE library;
+#else
 static void *library;
+#endif
 static thread_local std::string last_error;
 static std::thread::id main_thread;
 static std::mutex channel_mutex, strings_mutex, jobs_mutex;
@@ -72,6 +85,10 @@ static json pack(V v) {
     if (v.type == 6) return {6, string_at(v.data.ref)};
     return {v.type, v.data.ref};
 }
+// A single packed value is itself JSON. MSVC can select the JSON move
+// constructor for {pack(v)}, flattening the argument list from [[tag,id]]
+// to [tag,id]. Always preserve the outer array in the wire protocol.
+static json one_arg(V v) { return json::array({pack(v)}); }
 static void send(json const& msg) {
     auto line = msg.dump(-1, ' ', false, json::error_handler_t::replace);
     std::lock_guard<std::mutex> lock(channel_mutex);
@@ -112,7 +129,11 @@ static void invoke(json const& request) {
     }
     std::string name = request.at(1);
     using Fn = V (*)(u4c,V*);
+#ifdef _WIN32
+    auto fn = GetProcAddress(library, name.c_str());
+#else
     auto fn = dlsym(library, name.c_str());
+#endif
     if (!fn) { send({"missing"}); return; }
     if (request.at(0) == "resolve") { send({"result",pack(V{})}); return; }
     if (request.at(0) == "classic") {
@@ -136,12 +157,28 @@ static void invoke(json const& request) {
         send({"result",pack(reinterpret_cast<Fn>(fn)(args.size(),args.data()))});
     }
 }
+#ifdef _WIN32
+extern "C" __declspec(dllexport) int dmrun_extension_host(wchar_t const *path) {
+    main_thread = std::this_thread::get_id();
+    // Reserve stdout for the protocol. DLL output must not corrupt the JSON stream.
+    channel = _fdopen(_dup(_fileno(stdout)), "wb");
+    if (!channel || _dup2(_fileno(stderr), _fileno(stdout)) < 0) return 1;
+    SetStdHandle(STD_OUTPUT_HANDLE, GetStdHandle(STD_ERROR_HANDLE));
+    _setmode(_fileno(stdin), _O_BINARY);
+    library = LoadLibraryExW(path, nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR |
+        LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!library) {
+        send({"fatal", "LoadLibraryExW failed with Windows error " + std::to_string(GetLastError())});
+        return 1;
+    }
+#else
 extern "C" int dmrun_extension_host(char const *path) {
     main_thread = std::this_thread::get_id();
     channel = fdopen(dup(STDOUT_FILENO), "w");
     if (!channel || dup2(STDERR_FILENO, STDOUT_FILENO) < 0) return 1;
     library = dlopen(path, RTLD_NOW | RTLD_LOCAL);
     if (!library) { send({"fatal", dlerror()}); return 1; }
+#endif
     for (;;) invoke(receive());
 }
 static bool request_main(char const *op, json args, json& result, bool persistent) {
@@ -215,7 +252,7 @@ bool ByondValue_Equals(V const *a,V const *b) {
 bool Byond_ToString(V const *v,char *buf,u4c *n) {
     if (v->type == 6) return copied(string_at(v->data.ref),buf,n);
     json r;
-    return request("string",{pack(*v)},r) && copied(r.get<std::string>(),buf,n);
+    return request("string",one_arg(*v),r) && copied(r.get<std::string>(),buf,n);
 }
 bool Byond_ReadVar(V const *v,char const *name,V *out) { return value("get",{pack(*v),name},out); }
 bool Byond_ReadVarByStrId(V const *v,u4c name,V *out) {
@@ -303,13 +340,13 @@ bool Byond_CallGlobalProcByStrId(u4c name,V const *args,u4c n,V *out) {
     std::string text;
     return lookup_string(name,text) && Byond_CallGlobalProc(text.c_str(),args,n,out);
 }
-bool Byond_Length(V const *v,V *out) { return value("length",{pack(*v)},out); }
+bool Byond_Length(V const *v,V *out) { return value("length",one_arg(*v),out); }
 bool Byond_LocateXYZ(CByondXYZ const *pos,V *out) {
     return value("locate",{pos->x,pos->y,pos->z},out);
 }
 bool Byond_XYZ(V const *v,CByondXYZ *pos) {
     json r;
-    if (!request("xyz",{pack(*v)},r)) return false;
+    if (!request("xyz",one_arg(*v),r)) return false;
     *pos={r.at(0).get<s2c>(),r.at(1).get<s2c>(),r.at(2).get<s2c>(),0};
     return true;
 }
@@ -317,12 +354,12 @@ bool Byond_New(V const *type,V const *args,u4c n,V *out) {
     return value("new",{pack(*type),values(args,n)},out);
 }
 bool Byond_TestRef(V *v) {
-    json r; if (!request("valid",{pack(*v)},r) || !r.get<bool>()) { *v={}; return false; }
+    json r; if (!request("valid",one_arg(*v),r) || !r.get<bool>()) { *v={}; return false; }
     return true;
 }
 static bool managed(V const *v) { return v->type && v->type != 6 && v->type != 42 && v->type != 14; }
-void ByondValue_IncRef(V const *v) { if (!managed(v)) return; json r; request("retain",{pack(*v)},r); }
-void ByondValue_DecRef(V const *v) { if (!managed(v)) return; json r; request("release",{pack(*v)},r); }
+void ByondValue_IncRef(V const *v) { if (!managed(v)) return; json r; request("retain",one_arg(*v),r); }
+void ByondValue_DecRef(V const *v) { if (!managed(v)) return; json r; request("release",one_arg(*v),r); }
 void Byond_CRASH(char const *msg) { send({"fatal",msg}); _exit(2); }
 u4c Byond_GetDMBVersion() { return 516; }
 bool ByondValue_Equiv(V const *a,V const *b) {
@@ -331,25 +368,28 @@ bool ByondValue_Equiv(V const *a,V const *b) {
 bool ByondValue_IsType(V const *a,char const *type) {
     json r; return request("istype",{pack(*a),type},r) && r.get<bool>();
 }
-bool Byond_ReadPointer(V const *p,V *out) { return value("deref",{pack(*p)},out); }
+bool Byond_ReadPointer(V const *p,V *out) { return value("deref",one_arg(*p),out); }
 bool Byond_WritePointer(V const *p,V const *v) {
     json r; return request("set_pointer",{pack(*p),pack(*v)},r);
 }
 bool Byond_Refcount(V const *v,u4c *n) {
-    json r; if (!request("refcount",{pack(*v)},r)) return false;
+    json r; if (!request("refcount",one_arg(*v),r)) return false;
     *n=r.get<u4c>(); return true;
 }
 u4c Byond_ListRemove(V const *v,V const *args,u4c n) {
     json r; return request("remove",{pack(*v),values(args,n)},r) ? r.get<u4c>() : 0;
 }
 bool Byond_LocateIn(V const *type,V const *list,V *out) {
-    return value("locate_in",{pack(*type),pack(*list)},out);
+    // A null container pointer means locate(type) in the world, distinct
+    // from a pointer to a DM null value.
+    return value("locate_in",{pack(*type),list ? pack(*list) : json(nullptr)},out);
 }
 bool Byond_NewArglist(V const *type,V const *args,V *out) {
     return value("new_arglist",{pack(*type),pack(*args)},out);
 }
 bool Byond_CreateDimensionalList(V *out,u4c const *sizes,u4c n) {
-    return value("dimlist",{std::vector<u4c>(sizes,sizes+n)},out);
+    if (!n) return Byond_CreateList(out);
+    return sizes && value("dimlist",json::array({std::vector<u4c>(sizes,sizes+n)}),out);
 }
 static bool pixloc(char const *op, json args, CByondPixLoc *out) {
     json r;
@@ -361,7 +401,7 @@ static bool pixloc(char const *op, json args, CByondPixLoc *out) {
     return true;
 }
 bool Byond_PixLoc(V const *src, CByondPixLoc *out) {
-    return pixloc("pixloc", {pack(*src)}, out);
+    return pixloc("pixloc", one_arg(*src), out);
 }
 bool Byond_BoundPixLoc(V const *src, u1c dir, CByondPixLoc *out) {
     return pixloc("bound_pixloc", {pack(*src), dir}, out);

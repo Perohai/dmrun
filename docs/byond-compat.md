@@ -100,6 +100,41 @@ library. An explicitly configured external implementation takes precedence.
 
 Run `cargo test -p dmrun --test rust_utils` for DM-level checks using a local HTTP server.
 
+### Windows BYONDAPI worker and DreamLuau
+
+On Windows, a `tgstation.dme` project with `code/__HELPERS/_dreamluau.dm`
+uses its own `DISABLE_DREAMLUAU` switch when no native extension root is
+configured. This keeps ordinary startup independent of a DLL that happens
+to be in the game directory. Explicit project defines still apply.
+
+To enable DreamLuau, build the x86 worker with Visual Studio 2022 C++ tools,
+BYOND 516 headers and the nlohmann/json single-include directory. The latter
+must contain `nlohmann/json.hpp`. Run the following from the repository root
+in PowerShell, adjusting the paths for your installation.
+
+```powershell
+./tools/byondapi/build-windows.ps1 -OutputDir ./target/byondapi -JsonInclude C:\sdk\json\single_include -BuildTestExtension
+$env:DMRUN_EXTENSION_HOST = (Resolve-Path ./target/byondapi/dmrun-extension-host.exe).Path
+$env:DMRUN_EXTENSION_DIR = 'C:\dmrun\trusted-extensions'
+./target/release/dmrun.exe run C:\games\Primera\tgstation.dme --bind 127.0.0.1 --http 8380
+```
+
+Keep the generated `byondcore.dll` next to the worker, separate from BYOND.
+Place only trusted libraries in the selected directory. For Primera the
+tested extension is `dreamluau.dll` 0.1.2 (x86). The worker runs native code
+with the current user's permissions. It does not require `--trusted`.
+`DMRUN_EXTENSION_GAME_DIR=1` also enables extensions and trusts the entire
+game directory when no separate root is set. Prefer a dedicated directory.
+
+To exercise both the callback test DLL built above and a locally supplied
+DreamLuau DLL, run the opt-in integration tests in the same shell.
+
+```powershell
+$env:DMRUN_TEST_EXTENSION_HOST = $env:DMRUN_EXTENSION_HOST
+$env:DMRUN_TEST_EXTENSION_DIR = $env:DMRUN_EXTENSION_DIR
+cargo test -p dmrun --test windows_extensions -- --include-ignored
+```
+
 ## 6. Compatibility Switches (`dmrun.json`)
 
 Place an optional `dmrun.json` next to your `.dme` to tune compatibility flags or Rust native proc overrides:

@@ -1,7 +1,7 @@
 //! Load operator-configured DM extensions and serve BYONDAPI callbacks for workers.
 //! DM objects stay in the VM. Worker sessions are shared by all calls to a library.
 use crate::gc::TemporaryRoots;
-use crate::interp::{err, Frame, Kind, Place, RtResult, Vm};
+use crate::interp::{err, CallArgs, Frame, Kind, Place, RtResult, Vm};
 use crate::value::{Key, ObjId, Value};
 use serde_json::{json, Value as Json};
 use std::cell::{Cell, RefCell};
@@ -15,8 +15,7 @@ use std::time::{Duration, Instant};
 const AWAIT_PREFIX: &str = "byond,await:";
 const WAITING_PROC: u64 = 88;
 
-// Keep BYOND's extensionless and DLL aliases on Linux, without searching the
-// process loader's library paths. The caller must still select a trusted root.
+// Never search the process loader's library paths. The caller must select a trusted root.
 pub(crate) fn relative_library_path(library: &str) -> Option<&Path> {
     let path = Path::new(library);
     (!library.contains(['\\', '\0'])
@@ -32,6 +31,17 @@ pub(crate) fn relative_library_path(library: &str) -> Option<&Path> {
 fn library_paths(library: &str) -> Option<Vec<PathBuf>> {
     let path = relative_library_path(library)?;
     let name = path.file_name()?.to_str()?;
+    #[cfg(windows)]
+    match path.extension().and_then(|ext| ext.to_str()) {
+        Some("dll") => Some(vec![path.to_owned()]),
+        Some("so") => Some(vec![path.with_file_name(format!(
+            "{}.dll",
+            path.file_stem()?.to_str()?.strip_prefix("lib")?
+        ))]),
+        None => Some(vec![path.with_file_name(format!("{name}.dll"))]),
+        _ => None,
+    }
+    #[cfg(not(windows))]
     match path.extension().and_then(|ext| ext.to_str()) {
         Some("so") => Some(vec![path.to_owned()]),
         Some("dll") => {
@@ -46,6 +56,17 @@ fn library_paths(library: &str) -> Option<Vec<PathBuf>> {
         ]),
         _ => None,
     }
+}
+
+pub(crate) fn extension_dir(game: &Path) -> Option<PathBuf> {
+    crate::settings::env_var_os("DMRUN_EXTENSION_DIR")
+        .filter(|dir| !dir.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            (crate::settings::env_var_os("DMRUN_EXTENSION_GAME_DIR").as_deref()
+                == Some("1".as_ref()))
+            .then(|| game.to_owned())
+        })
 }
 
 fn resolve_library(dir: &Path, paths: &[PathBuf]) -> std::io::Result<Option<PathBuf>> {
@@ -96,6 +117,32 @@ enum Architecture {
     Host,
 }
 
+#[cfg(windows)]
+fn library_architecture(path: &Path) -> std::io::Result<Architecture> {
+    use std::io::{Seek, SeekFrom};
+    let invalid = || std::io::Error::other("unsupported extension PE architecture or invalid DLL");
+    let mut file = std::fs::File::open(path)?;
+    let mut dos = [0; 64];
+    file.read_exact(&mut dos)?;
+    if !dos.starts_with(b"MZ") {
+        return Err(invalid());
+    }
+    let offset = u32::from_le_bytes(dos[60..64].try_into().unwrap());
+    file.seek(SeekFrom::Start(offset.into()))?;
+    let mut pe = [0; 24];
+    file.read_exact(&mut pe)?;
+    // PE signature followed by the COFF header. Require IMAGE_FILE_DLL.
+    if !pe.starts_with(b"PE\0\0") || u16::from_le_bytes([pe[22], pe[23]]) & 0x2000 == 0 {
+        return Err(invalid());
+    }
+    match (u16::from_le_bytes([pe[4], pe[5]]), std::env::consts::ARCH) {
+        (0x014c, "x86" | "x86_64" | "aarch64") => Ok(Architecture::I686),
+        (0x8664, "x86_64") | (0xaa64, "aarch64") => Ok(Architecture::Host),
+        _ => Err(invalid()),
+    }
+}
+
+#[cfg(not(windows))]
 fn library_architecture(path: &Path) -> std::io::Result<Architecture> {
     let mut header = [0; 20];
     std::fs::File::open(path)?.read_exact(&mut header)?;
@@ -149,6 +196,13 @@ fn find_host(
         names
             .iter()
             .map(|name| dir.join(name))
+            .map(|path| {
+                if cfg!(windows) {
+                    path.with_extension("exe")
+                } else {
+                    path
+                }
+            })
             .find(|path| path.is_file())
     })
 }
@@ -236,7 +290,13 @@ impl Host {
         if !file.is_absolute() || !host.is_absolute() {
             return Err("extension library and host must be absolute".into());
         }
-        let mut process = Command::new(host)
+        let mut command = Command::new(host);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(0x08000000); // CREATE_NO_WINDOW
+        }
+        let mut process = command
             .arg(file)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -277,6 +337,40 @@ impl Host {
         // SAFETY: fd is initialized and the child stdout owns it throughout poll.
         !self.output.buffer().is_empty() || unsafe { libc::poll(&mut fd, 1, 0) } > 0
     }
+
+    #[cfg(windows)]
+    fn ready(&self) -> bool {
+        use std::os::windows::io::{AsRawHandle, RawHandle};
+        use std::ptr::null_mut;
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn PeekNamedPipe(
+                pipe: RawHandle,
+                buf: *mut u8,
+                size: u32,
+                read: *mut u32,
+                available: *mut u32,
+                remaining: *mut u32,
+            ) -> i32;
+        }
+        if !self.output.buffer().is_empty() {
+            return true;
+        }
+        let mut available = 0;
+        // SAFETY: stdout owns the pipe handle, no payload buffer is supplied,
+        // and the count is writable. A broken pipe must also wake the poller.
+        let ok = unsafe {
+            PeekNamedPipe(
+                self.output.get_ref().as_raw_handle(),
+                null_mut(),
+                0,
+                null_mut(),
+                &mut available,
+                null_mut(),
+            )
+        };
+        ok == 0 || available != 0
+    }
 }
 impl Drop for Host {
     fn drop(&mut self) {
@@ -305,6 +399,8 @@ struct Handles {
 }
 #[derive(Default)]
 pub struct Extensions {
+    /// Before the first Luau state, no DM reference can be cached in Lua.
+    dreamluau_started: bool,
     sessions: HashMap<PathBuf, Rc<Session>>,
     retries: HashMap<PathBuf, Retry>,
     #[cfg(target_os = "linux")]
@@ -535,6 +631,45 @@ impl Session {
                 self.args(vm, &a[1])?,
             ),
             "call" => vm.call_proc(self.unpack(vm, &a[0])?, text(1), self.args(vm, &a[2])?, usr),
+            "deref" | "set_pointer" => {
+                let Value::Pointer(target) = self.unpack(vm, &a[0])? else {
+                    return err("expected BYONDAPI pointer");
+                };
+                let mut frame = Frame::new(Value::Null, usr);
+                let place = Place::Deref(target);
+                if op == "deref" {
+                    return vm.read(&frame, &place);
+                }
+                vm.write(&mut frame, &place, self.unpack(vm, &a[1])?)?;
+                Ok(Value::Null)
+            }
+            "remove" => {
+                let Value::List(list) = self.unpack(vm, &a[0])? else {
+                    return Ok(Value::Num(0.0));
+                };
+                let items = self.args(vm, &a[1])?;
+                let before = vm.list_len(&list);
+                // Byond_ListRemove treats a nested list as one item, whereas
+                // DM's Remove(list) would expand it. Cut the matching slot.
+                for (_, item) in items {
+                    if matches!(item, Value::List(_)) {
+                        let pos = vm
+                            .list_items_vec(&list)
+                            .iter()
+                            .rposition(|v| v.list_eq(&item));
+                        if let Some(idx) = pos {
+                            vm.call_value_method(
+                                Value::List(list.clone()),
+                                "Cut",
+                                vec![Value::Num((idx + 1) as f32), Value::Num((idx + 2) as f32)],
+                            )?;
+                        }
+                    } else {
+                        vm.call_value_method(Value::List(list.clone()), "Remove", vec![item])?;
+                    }
+                }
+                Ok(Value::Num(before.saturating_sub(vm.list_len(&list)) as f32))
+            }
             "get" => vm.get_var(&self.unpack(vm, &a[0])?, text(1)),
             "set" => {
                 vm.set_var(&self.unpack(vm, &a[0])?, text(1), self.unpack(vm, &a[2])?)?;
@@ -571,7 +706,7 @@ impl Session {
                 }
                 Ok(Value::Null)
             }
-            "new" => {
+            "new" | "new_arglist" => {
                 let ty = match self.unpack(vm, &a[0])? {
                     Value::Path(ty) => ty,
                     Value::Text(path) => match vm.find_type(&path.flat()) {
@@ -580,7 +715,17 @@ impl Session {
                     },
                     _ => return err("expected type path"),
                 };
-                vm.create(ty, self.args(vm, &a[1])?, usr).map(Value::Ref)
+                let args = if op == "new_arglist" {
+                    let Value::List(list) = self.unpack(vm, &a[1])? else {
+                        return err("expected BYONDAPI argument list");
+                    };
+                    let mut expanded = Vec::new();
+                    vm.vm_expand_args(Value::List(list), &mut expanded);
+                    expanded
+                } else {
+                    self.args(vm, &a[1])?
+                };
+                vm.new_value(ty, CallArgs::Named(args), usr, None)
             }
             _ => unreachable!("non-DM callback dispatched to task"),
         }
@@ -601,6 +746,7 @@ impl Call<'_> {
         let op = request[1].as_str().unwrap_or_default();
         let a = &request[2];
         let persistent = request[3].as_bool().unwrap_or(false);
+        let returns_count = op == "remove";
         let text = |i: usize| a[i].as_str().unwrap_or_default();
         let num = |i: usize| a[i].as_i64().unwrap_or_default() as i32;
         let v = match op {
@@ -623,6 +769,15 @@ impl Call<'_> {
                 .copied()
                 .map(Value::Ref)
                 .unwrap_or(Value::Null),
+            "locate_in" => {
+                let needle = self.session.unpack(vm, &a[0])?;
+                let container = if a[1].is_null() {
+                    None
+                } else {
+                    Some(self.session.unpack(vm, &a[1])?)
+                };
+                vm.vm_locate(&needle, container)
+            }
             "xyz" => {
                 let Some(c) = self
                     .session
@@ -719,69 +874,88 @@ impl Call<'_> {
                 *slot = Some(result);
                 return Ok(json!(true));
             }
-            "list" => {
-                let n = a[0].as_u64().unwrap_or(0);
-                if n > i32::MAX as u64 {
-                    return err("invalid list length");
+            "dimlist" | "list" => {
+                let shape = if op == "dimlist" { &a[0] } else { a };
+                let Some(sizes) = shape.as_array() else {
+                    return err("invalid BYONDAPI list dimensions");
+                };
+                let mut dimensions = Vec::with_capacity(sizes.len());
+                for size in sizes {
+                    let Some(n) = size.as_u64().filter(|&n| n <= i32::MAX as u64) else {
+                        return err("invalid list length");
+                    };
+                    dimensions.push(Value::Num(n as f32));
                 }
-                Value::list(vec![Value::Null; n as usize])
+                // Reuse DM's shape checks and cumulative allocation budget.
+                let ty = vm.find_type("/list").expect("built-in list type");
+                let list = vm.new_value(ty, CallArgs::Pos(&dimensions), Value::Null, None)?;
+                if !matches!(list, Value::List(_)) {
+                    return err("BYONDAPI list allocation failed");
+                }
+                list
             }
             "string" => return Ok(json!(vm.flat(&self.session.unpack(vm, &a[0])?).as_ref())),
-            "items" | "length" => {
+            "length" => {
+                let v = self.session.unpack(vm, &a[0])?;
+                let name = if vm.compat.byte_string_indices {
+                    "length"
+                } else {
+                    "length_char"
+                };
+                vm.global_text(&mut Frame::new(Value::Null, usr.clone()), name, &[v])?
+                    .unwrap_or(Value::Null)
+            }
+            "items" => {
                 let list = self.session.unpack(vm, &a[0])?;
                 let Value::List(l) = &list else {
                     return err("expected BYONDAPI list");
                 };
-                match op {
-                    "length" => Value::Num(vm.list_len(l) as f32),
-                    _ => {
-                        let borrow = l.borrow();
-                        if a[2].as_bool() == Some(true)
-                            && a[1].as_bool() == Some(false)
-                            && !borrow.has_index_hooks()
-                            && borrow.items.len() >= 64
-                        {
-                            let mut bytes = Vec::with_capacity(borrow.items.len() * 4);
-                            for v in &borrow.items {
-                                let Value::Num(n) = v else { break };
-                                bytes.extend_from_slice(&n.to_le_bytes());
-                            }
-                            if bytes.len() / 4 == borrow.items.len() {
-                                return Ok(
-                                    json!({"count":borrow.items.len(),"f32le":crate::natives::base64(&bytes)}),
-                                );
-                            }
-                        }
-                        drop(borrow);
-                        let items = vm.list_items_vec(l);
-                        let assoc = a[1].as_bool() == Some(true);
-                        let count = items.len() * if assoc { 2 } else { 1 };
-                        if a[3].as_u64().is_some_and(|cap| cap < count as u64) {
-                            return Ok(json!({"count": count}));
-                        }
-                        let mut out = Vec::with_capacity(count);
-                        for item in items {
-                            out.push(self.pack_result(vm, &item, persistent));
-                            if assoc {
-                                let assoc = l
-                                    .borrow()
-                                    .assoc
-                                    .get(&item.key())
-                                    .cloned()
-                                    .unwrap_or(Value::Null);
-                                out.push(self.pack_result(vm, &assoc, persistent));
-                            }
-                        }
-                        return Ok(Json::Array(out));
+                let borrow = l.borrow();
+                if a[2].as_bool() == Some(true)
+                    && a[1].as_bool() == Some(false)
+                    && !borrow.has_index_hooks()
+                    && borrow.items.len() >= 64
+                {
+                    let mut bytes = Vec::with_capacity(borrow.items.len() * 4);
+                    for v in &borrow.items {
+                        let Value::Num(n) = v else { break };
+                        bytes.extend_from_slice(&n.to_le_bytes());
+                    }
+                    if bytes.len() / 4 == borrow.items.len() {
+                        return Ok(
+                            json!({"count":borrow.items.len(),"f32le":crate::natives::base64(&bytes)}),
+                        );
                     }
                 }
+                drop(borrow);
+                let items = vm.list_items_vec(l);
+                let assoc = a[1].as_bool() == Some(true);
+                let count = items.len() * if assoc { 2 } else { 1 };
+                if a[3].as_u64().is_some_and(|cap| cap < count as u64) {
+                    return Ok(json!({"count": count}));
+                }
+                let mut out = Vec::with_capacity(count);
+                for item in items {
+                    out.push(self.pack_result(vm, &item, persistent));
+                    if assoc {
+                        let assoc = l
+                            .borrow()
+                            .assoc
+                            .get(&item.key())
+                            .cloned()
+                            .unwrap_or(Value::Null);
+                        out.push(self.pack_result(vm, &assoc, persistent));
+                    }
+                }
+                return Ok(Json::Array(out));
             }
             // These operations can run arbitrary DM, including through list
             // hooks, variable initializers, client transfers or constructors.
-            "get" | "set" | "index" | "store" | "replace" | "call" | "global" | "new" => {
+            "get" | "set" | "index" | "store" | "replace" | "call" | "global" | "new"
+            | "new_arglist" | "deref" | "set_pointer" | "remove" => {
                 let on_sleep: fn(&Frame) -> Value = match op {
-                    "new" => |f| f.src.clone(),
-                    "set" | "store" | "replace" => |_| Value::Null,
+                    "new" | "new_arglist" => |f| f.src.clone(),
+                    "set" | "store" | "replace" | "set_pointer" => |_| Value::Null,
                     _ => |f| f.dot.clone(),
                 };
                 let session = self.session.clone();
@@ -865,6 +1039,9 @@ impl Call<'_> {
             }
             _ => return err(format!("unsupported BYONDAPI callback: {op}")),
         };
+        if returns_count {
+            return Ok(json!(v.as_num().unwrap_or_default() as u32));
+        }
         Ok(self.pack_result(vm, &v, persistent))
     }
 }
@@ -922,7 +1099,7 @@ impl Vm {
         let session = Rc::new(Session::new(host));
         ext.sessions.insert(library.to_owned(), session.clone());
 
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         {
             let weak = Rc::downgrade(&session);
             let library = library.to_owned();
@@ -1067,17 +1244,16 @@ impl Vm {
         if abi.name().is_empty() || abi.name().contains('\0') {
             return err(format!("{library}: invalid extension symbol"));
         }
-        let dir = crate::settings::env_var_os("DMRUN_EXTENSION_DIR")
-            .map(PathBuf::from)
-            .or_else(|| {
-                (crate::settings::env_var_os("DMRUN_EXTENSION_GAME_DIR").as_deref() == Some("1".as_ref()))
-                    .then(|| self.rsc_root.clone())
-            });
         let clear_userdata = matches!(abi, Abi::Byond("clear_ref_userdata"))
-            && paths
-                .iter()
-                .any(|path| path == Path::new("libdreamluau.so"));
-        let Some(dir) = dir else {
+            && paths.iter().any(|path| {
+                path == Path::new("libdreamluau.so") || path == Path::new("dreamluau.dll")
+            });
+        // tg calls this for several lists per atom destroyed during map load.
+        // DreamLuau iterates all Lua states. An empty set needs no IPC.
+        if clear_userdata && execute && !self.ext.byond_api.dreamluau_started {
+            return Ok(Some(Value::Null));
+        }
+        let Some(dir) = extension_dir(&self.rsc_root) else {
             return Ok(clear_userdata.then_some(Value::Null));
         };
         let executable = std::env::current_exe().ok();
@@ -1139,6 +1315,10 @@ impl Vm {
         let name = abi.name();
         if !execute {
             return self.extension_exchange(library, session, "resolve", name, args, usr, None);
+        }
+        if matches!(abi, Abi::Byond("new_state")) {
+            // Set before invoking the extension, including reentrant callbacks.
+            self.ext.byond_api.dreamluau_started = true;
         }
         match abi {
             Abi::Classic(_) => {
@@ -1249,7 +1429,10 @@ mod tests {
     fn discovers_host_beside_executable_and_honors_override() {
         let root = tempfile::tempdir().unwrap();
         let dmrun = root.path().join("dmrun");
-        let sibling = root.path().join("dmrun-byondapi-host");
+        let sibling = root.path().join(format!(
+            "dmrun-byondapi-host{}",
+            std::env::consts::EXE_SUFFIX
+        ));
         let explicit = root.path().join("custom");
         let names = ["dmrun-byondapi-host", "dmrun-extension-host"];
         assert!(find_host(None, Some(&dmrun), &names).is_none());
@@ -1269,7 +1452,12 @@ mod tests {
         std::fs::set_permissions(&draft, std::fs::Permissions::from_mode(0o700)).unwrap();
         // Linux refuses to start a file while a process forked by another test still has it open for writing.
         let _ = std::fs::remove_file(&path);
-        assert!(Command::new("cp").arg(&draft).arg(&path).status().unwrap().success());
+        assert!(Command::new("cp")
+            .arg(&draft)
+            .arg(&path)
+            .status()
+            .unwrap()
+            .success());
         path
     }
 
