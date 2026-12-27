@@ -1,0 +1,20 @@
+/world/New()
+	var/image/I = new
+	var/list/rows = list("#005bf7", "#fff0", "#0000", null, null)
+	I.color = rows
+	var/list/matrix = I.color
+	world.log << "image [matrix.len] [jointext(matrix, ",")]"
+	matrix[6] -= matrix[2]
+	var/list/again = I.color
+	world.log << "edited [matrix[6]] [again[6]] [rows[2]] [again == matrix]"
+
+	var/obj/O = new
+	O.color = list(null, "#f0f", null, null, "#00f")
+	world.log << "atom [jointext(O.color, ",")]"
+	O.color = list(null, null, null, "#0008", null)
+	world.log << "diagonal [isnull(O.color)] [O.alpha]"
+
+	var/mutable_appearance/A = new
+	A.color = rows
+	world.log << "mutable [A.color == rows] [length(A.color)]"
+	del world
