@@ -454,6 +454,11 @@ window.cef_to_byond = function (url) {
   var seq = dmrunGeometryRequest(url);
   parent.postMessage({ dmrunCall: url, generation: window.__dmrunDocument, ...(seq && { geometrySequence: seq }) }, '*');
   dmrunSubMapTracker.onWinset(url);
+  // A title screen can announce that its callbacks exist while its media
+  // frame is still loading. Wait for the script queue before releasing output.
+  if (window.__dmrunTitle && /^byond:\\/\\/\\?/i.test(url) && /[?;&]titleReady=(?:1|true)(?:[;&]|$)/i.test(url)) {
+    dmrunDocumentReady();
+  }
 };
 if (window.__dmrunOverlay) window.addEventListener('keydown', function (e) {
   if (e.key !== 'Escape' || e.repeat || e.isComposing || e.keyCode === 229 || e.ctrlKey || e.altKey || e.shiftKey || e.metaKey) return;
@@ -1309,13 +1314,22 @@ window.addEventListener('unhandledrejection', function (e) {
   dmrunReportError('unhandled rejection: ' + String(r && r.message || r),
     r && (r.fileName || r.sourceURL) || '', r && r.lineNumber || 0, r && r.columnNumber || 0, r);
 });
-// Goon ships navigation writes in classic scripts. Load them in source order
-// through CORS so we can rewrite the writes and keep their source URLs.
+// Rewrite navigation in external classic scripts. Queue deferred loads
+// separately so later ordinary scripts can initialize their dependencies.
 var dmrunScripts = Promise.resolve();
 (function () {
   var rewrite = ${REWRITE_NAVIGATION};
-  window.__dmrunLoadScript = function (src, charset) {
+  var deferred = [];
+  window.__dmrunFlushDeferred = function () {
+    for (var load of deferred.splice(0)) load();
+  };
+  document.addEventListener('DOMContentLoaded', window.__dmrunFlushDeferred, { once: true });
+  window.__dmrunLoadScript = function (src, charset, defer) {
     var url = new URL(src, document.baseURI).href;
+    if (defer) {
+      deferred.push(function () { window.__dmrunLoadScript(url, charset); });
+      return;
+    }
     dmrunScripts = dmrunScripts.then(async function () {
       var source;
       try {
@@ -1453,11 +1467,15 @@ window.__dmrunSeen = {};
     return result;
   };
 })();
-window.addEventListener('load', function () {
+var dmrunReadySent = false;
+function dmrunDocumentReady() {
   dmrunScripts.then(function () {
+    if (dmrunReadySent) return;
+    dmrunReadySent = true;
     parent.postMessage({ dmrunDocumentLoaded: window.__dmrunDocument }, '*');
   });
-}, { once: true });
+}
+window.addEventListener('load', dmrunDocumentReady, { once: true });
 function bridgeUrl(url) {
   var u = String(url).trim();
   if (/^byond:\\/\\//i.test(u)) return 'byond://' + u.slice(8);
@@ -2501,6 +2519,7 @@ export function startIframeMoveDrag(options: IframeMoveDragOptions): IframeMoveD
 }
 
 export interface Win {
+  id?: string;
   box: HTMLDivElement;
   frame: HTMLIFrameElement;
   dragStrip?: HTMLDivElement;
@@ -2687,7 +2706,9 @@ export function prepareDocument(
   // Relative URLs (browse_rsc'd assets) resolve against the server's cache.
   const origin = typeof location !== 'undefined' ? location.origin : 'http://127.0.0.1';
   const ids = JSON.stringify(browserIds ?? null).replace(/</g, '\\u003c');
+  const title = /(?:^|\.)(?:nova_)?title_browser$/i.test(w?.id ?? '');
   const box = w ? `<script>
+window.__dmrunTitle=${title};
 window.__dmrunBox=${JSON.stringify(geometry ?? windowBox(w))};
 window.__dmrunTgui=${!!w.selfManaged};
 window.__dmrunOverlay=${!!w.overlay};
@@ -2704,7 +2725,7 @@ addEventListener('message', function(e) {
 });
 </script>`;
   const head = `<base href="${origin}${cachePath}"><style>html{-webkit-font-smoothing:antialiased}</style><script>window.__dmrunDocument=${generation}</script>${box}${tooltip}${BRIDGE}`;
-  html = rewriteBrowseScripts(html, origin + cachePath);
+  html = rewriteBrowseScripts(html, origin + cachePath, title);
   // tgui's helpers only talk to the game when served from BYOND's local
   // web server; our bridge stands in for it.
   html = html.replace('location.hostname==="127.0.0.1"', 'true');
@@ -2716,9 +2737,10 @@ addEventListener('message', function(e) {
   return /<head\b[^>]*>/i.test(html) ? html.replace(/<head\b[^>]*>/i, (m) => m + head) : head + html;
 }
 
-function rewriteBrowseScripts(html: string, base: string): string {
+function rewriteBrowseScripts(html: string, base: string, title: boolean): string {
+  let hasDeferred = false;
   const scripts = /<!--[\s\S]*?-->|<(style|textarea|title)\b[^>]*>[\s\S]*?<\/\1\s*>|<script\b((?:[^"'<>]|"[^"]*"|'[^']*')*)>([\s\S]*?)<\/script\s*>/gi;
-  return html.replace(scripts, (full, _raw, attrs: string | undefined, body: string | undefined) => {
+  const rewritten = html.replace(scripts, (full, _raw, attrs: string | undefined, body: string | undefined) => {
     if (attrs === undefined) return full;
     const attributes = new Map<string, string>();
     for (const [, name, double, single, bare] of attrs.matchAll(/(?:^|\s)([^\s="'<>/]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+)))?/g)) {
@@ -2737,14 +2759,21 @@ function rewriteBrowseScripts(html: string, base: string): string {
       return full;
     }
     const localCache = url.origin === new URL(base).origin && url.pathname.startsWith(serverPath('/cache/'));
-    // The Goon asset pipeline can append a content hash to the filename.
+    const deferred = attributes.has('defer') && !attributes.has('async') && !attributes.has('nomodule');
+    // Title screens can publish scripts under a content hash. Only extend
+    // the rewrite to their own cached, deferred classic scripts.
     if (classic && !attributes.has('integrity') && /^https?:$/.test(url.protocol) &&
-        /\/(?:browserOutput|errorHandler|tooltip)(?:[.-][\da-f]{6,})?\.js$/i.test(url.pathname)) {
+        ((title && localCache && deferred) ||
+         /\/(?:browserOutput|errorHandler|tooltip)(?:[.-][\da-f]{6,})?\.js$/i.test(url.pathname))) {
       const args = JSON.stringify([url.href, attributes.get('charset') ?? '']).slice(1, -1).replace(/</g, '\\u003c');
-      return '<script>window.__dmrunLoadScript(' + args + ')</script>';
+      if (deferred) hasDeferred = true;
+      return '<script>window.__dmrunLoadScript(' + args + (deferred ? ',true' : '') + ')</script>';
     }
     return localCache && !attributes.has('crossorigin')
       ? '<script crossorigin="anonymous"' + attrs + '>' + body + '</script>'
       : full;
   });
+  // Run after the markup, without waiting for images or subframes. Only
+  // loaders reached by the parser were queued (e.g. templates stay inert).
+  return hasDeferred ? rewritten + '<script>window.__dmrunFlushDeferred()</script>' : rewritten;
 }
