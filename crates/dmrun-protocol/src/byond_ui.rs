@@ -2,7 +2,10 @@ use serde_json::{json, Value};
 
 /// DreamDaemon 516.1689 requests a new world session on the existing connection.
 pub const WORLD_REBOOT: u16 = 0x001e;
+pub const RESOURCE_ANNOUNCE: u16 = 14;
 pub const MSG: u16 = 39;
+pub const RESOURCE_UPLOAD: u16 = 40;
+pub const RESOURCE_UPLOAD_ID: u16 = 41;
 pub const SEND_PAGE: u16 = 95;
 pub const INPUT: u16 = 98;
 pub const LINK: u16 = 121;
@@ -307,9 +310,13 @@ pub fn encode_display(msg: &Value) -> Option<(u16, Vec<u8>)> {
         }
         "prompt" => {
             let (mask, tail): (u32, u16) = match text("kind") {
-                "text" => (4, 0),
-                "num" => (8, 0),
-                "message" => (2048, 0),
+                "text" => (0x0000_0004, 0),
+                "num" => (0x0000_0008, 0),
+                "file" => (0x0000_0010, 0),
+                "icon" => (0x0000_0200, 0),
+                "sound" => (0x0000_0400, 0),
+                "message" => (0x0000_0800, 0),
+                "color" => (0x0002_0000, 0),
                 "list" => (0, 0x4000),
                 _ => return None,
             };
@@ -343,9 +350,26 @@ pub fn decode_reply(kind: u16, mut bytes: &[u8]) -> Option<Value> {
                 }
                 2 => string(&mut bytes)?,
                 0 => {
-                    bytes = bytes.strip_prefix(&CANCELLED)?;
-                    let id = word(&mut bytes)?;
-                    return bytes.is_empty().then(|| json!({"t":"prompt_reply", "id":id, "value":null}));
+                    if let Some(mut rest) = bytes.strip_prefix(&CANCELLED) {
+                        let id = word(&mut rest)?;
+                        return rest
+                            .is_empty()
+                            .then(|| json!({"t":"prompt_reply", "id":id, "value":null}));
+                    }
+                    // Uploaded file/icon/sound reference: [0x05][resource_id u32 LE][prompt_id u32 LE].
+                    // resource_id == 0xffff indicates a denied/null upload (stock 516.1689).
+                    if let Some(mut rest) = bytes.strip_prefix(&[5]) {
+                        let resource_id = word(&mut rest)?;
+                        let id = word(&mut rest)?;
+                        return rest.is_empty().then(|| {
+                            if resource_id == 0xffff {
+                                json!({"t":"prompt_reply", "id":id, "value":null, "denied":true})
+                            } else {
+                                json!({"t":"prompt_reply", "id":id, "native_resource_id":resource_id})
+                            }
+                        });
+                    }
+                    return None;
                 }
                 _ => return None,
             };
@@ -396,8 +420,16 @@ mod tests {
         assert_eq!(ask("num", true), [0x88, 0, 0, 0, 0, 0, 7, 0, 0, 0]);
         assert_eq!(ask("list", false), [0, 0, 0, 0, 0, 0x40, 7, 0, 0, 0]);
         assert_eq!(ask("list", true), [0x80, 0, 0, 0, 0, 0x40, 7, 0, 0, 0]);
+        assert_eq!(ask("file", false), [0x10, 0, 0, 0, 0, 0, 7, 0, 0, 0]);
+        assert_eq!(ask("file", true), [0x90, 0, 0, 0, 0, 0, 7, 0, 0, 0]);
+        assert_eq!(ask("icon", true), [0x80, 0x02, 0, 0, 0, 0, 7, 0, 0, 0]);
+        assert_eq!(ask("sound", true), [0x80, 0x04, 0, 0, 0, 0, 7, 0, 0, 0]);
+        assert_eq!(ask("color", true), [0x80, 0, 0x02, 0, 0, 0, 7, 0, 0, 0]);
         assert_eq!(decode_reply(98, &[0, 0, 0, 0xff, 0xff, 0, 0, 7, 0, 0, 0]), None);
         assert_eq!(decode_reply(98, &[0, 0, 0xff, 0xff, 0, 0, 7, 0, 0, 0]), Some(json!({"t":"prompt_reply", "id":7, "value":null})));
+        assert_eq!(decode_reply(98, &[0, 5, 1, 0, 0, 0, 7, 0, 0, 0]), Some(json!({"t":"prompt_reply", "id":7, "native_resource_id":1})));
+        assert_eq!(decode_reply(98, &[0, 5, 0xff, 0xff, 0, 0, 7, 0, 0, 0]), Some(json!({"t":"prompt_reply", "id":7, "value":null, "denied":true})));
+        assert_eq!(decode_reply(98, b"\x02#112233\x00\x07\x00\x00\x00"), Some(json!({"t":"prompt_reply", "id":7, "value":"#112233"})));
     }
 
     #[test]

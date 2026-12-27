@@ -79,6 +79,7 @@ pub(super) fn start(
             vm.native_map_layout(),
             caps,
             initial_package,
+            vm.rsc_root.clone(),
         )?;
         if byond_topic_port == Some(port) {
             eprintln!("[net] BYOND world.Topic shares native port {port}");

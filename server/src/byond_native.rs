@@ -5,15 +5,18 @@
 //! VM (`world::native_view`) and arrive here as `WsPayload::Native`, which this
 //! module frames and RUNSUB-encrypts.
 
+use std::borrow::Cow;
+use std::collections::{HashMap, VecDeque};
 use std::io::{self, IoSlice, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use crate::byond_resources::Resources;
+use crate::byond_resources::{update_content_id, Resources};
 use crate::byond::{read_body, read_native_header, runsub_decrypt, runsub_encrypt};
 use crate::net::{ByondVersion, NetEvent, WsOut, CLOSE};
 
@@ -45,6 +48,302 @@ const PRE_READY_READ_TIMEOUT_MAX_SECS: u64 = 1800;
 const PRE_READY_READ_TIMEOUT: Duration = Duration::from_secs(PRE_READY_READ_TIMEOUT_DEFAULT_SECS);
 const MAX_PRE_READY_UNKNOWN_FRAMES: usize = 32;
 const MAX_RETAINED_BATCH_BUF: usize = 256 * 1024;
+const MAX_PRE_VIEW_UI_FRAMES: usize = 4096;
+const MAX_UPLOAD_CACHE_ENTRIES: usize = 64;
+const MAX_UPLOAD_CACHE_BYTES: usize = 64 * 1024 * 1024;
+const UPLOAD_DENIED_RESOURCE_ID: u32 = 0xffff;
+
+/// Decode text coming from Windows DreamSeeker 516: fast-path valid UTF-8, and
+/// decode legacy Windows-1252 single-byte payloads instead of dropping frames.
+fn decode_byond_text(bytes: &[u8]) -> Cow<'_, str> {
+    if let Ok(s) = std::str::from_utf8(bytes) {
+        return Cow::Borrowed(s);
+    }
+    const CP1252_80_9F: [char; 32] = [
+        '\u{20AC}', '\u{0081}', '\u{201A}', '\u{0192}', '\u{201E}', '\u{2026}', '\u{2020}', '\u{2021}',
+        '\u{02C6}', '\u{2030}', '\u{0160}', '\u{2039}', '\u{0152}', '\u{008D}', '\u{017D}', '\u{008F}',
+        '\u{0090}', '\u{2018}', '\u{2019}', '\u{201C}', '\u{201D}', '\u{2022}', '\u{2013}', '\u{2014}',
+        '\u{02DC}', '\u{2122}', '\u{0161}', '\u{203A}', '\u{0153}', '\u{009D}', '\u{017E}', '\u{0178}',
+    ];
+    let mut out = String::with_capacity(bytes.len());
+    for &b in bytes {
+        let ch = if b < 0x80 || b >= 0xa0 {
+            b as char
+        } else {
+            CP1252_80_9F[(b - 0x80) as usize]
+        };
+        out.push(ch);
+    }
+    Cow::Owned(out)
+}
+
+#[derive(Clone)]
+struct PendingUploadPrompt {
+    token: String,
+    max_bytes: usize,
+}
+
+struct InFlightUpload {
+    seq: u64,
+    hash: u32,
+    slot: u32,
+    total_packets: u32,
+    expected_packet: u32,
+    file_len: usize,
+    resource_kind: u8,
+    filename: String,
+    approved: bool,
+    buf: Vec<u8>,
+}
+
+struct CompletedUpload {
+    filename: String,
+    bytes: Arc<[u8]>,
+}
+
+struct NativeUploads {
+    active_prompts: HashMap<u32, PendingUploadPrompt>,
+    in_flight: Option<InFlightUpload>,
+    next_seq: u64,
+    completed: HashMap<u32, CompletedUpload>,
+    completed_order: VecDeque<u32>,
+    completed_bytes: usize,
+}
+
+impl Default for NativeUploads {
+    fn default() -> Self {
+        Self {
+            active_prompts: HashMap::new(),
+            in_flight: None,
+            next_seq: 1,
+            completed: HashMap::new(),
+            completed_order: VecDeque::new(),
+            completed_bytes: 0,
+        }
+    }
+}
+
+enum UploadOfferAction {
+    AllowCheck { seq: u64, filename: String, file_len: u32 },
+    Deny { hash: u32, slot: u32 },
+    Ignore,
+}
+
+#[derive(Debug)]
+enum UploadChunkAction {
+    RequestNext { hash: u32, slot: u32, next_packet: u32 },
+    Complete { hash: u32, resource_kind: u8, filename: String, bytes: Arc<[u8]> },
+    Deny { hash: u32, slot: u32 },
+    Ignore,
+}
+
+fn upload_ack_frame(hash: u32, slot: u32, next_packet: u32) -> (u16, Vec<u8>) {
+    let mut body = Vec::with_capacity(13);
+    body.extend_from_slice(&hash.to_le_bytes());
+    body.extend_from_slice(&slot.to_le_bytes());
+    body.push(0);
+    body.extend_from_slice(&next_packet.to_le_bytes());
+    (crate::byond_ui::RESOURCE_UPLOAD, body)
+}
+
+fn upload_deny_frames(hash: u32, slot: u32) -> Vec<(u16, Vec<u8>)> {
+    let mut deny = Vec::with_capacity(9);
+    deny.extend_from_slice(&hash.to_le_bytes());
+    deny.extend_from_slice(&slot.to_le_bytes());
+    deny.push(2);
+    vec![
+        (crate::byond_ui::RESOURCE_UPLOAD, deny),
+        (crate::byond_ui::RESOURCE_UPLOAD_ID, UPLOAD_DENIED_RESOURCE_ID.to_le_bytes().to_vec()),
+    ]
+}
+
+impl NativeUploads {
+    fn register_prompt(&mut self, id: u32, token: String, max_bytes: usize) {
+        self.active_prompts.insert(id, PendingUploadPrompt { token, max_bytes });
+    }
+
+    fn max_allowed_bytes(&self) -> Option<usize> {
+        self.active_prompts.values().map(|p| p.max_bytes).max()
+    }
+
+    fn store_completed(&mut self, resource_id: u32, filename: String, bytes: Arc<[u8]>) {
+        if let Some(prev) = self.completed.remove(&resource_id) {
+            self.completed_bytes = self.completed_bytes.saturating_sub(prev.bytes.len());
+            self.completed_order.retain(|&id| id != resource_id);
+        }
+        let len = bytes.len();
+        while !self.completed_order.is_empty()
+            && (self.completed.len() >= MAX_UPLOAD_CACHE_ENTRIES
+                || self.completed_bytes.saturating_add(len) > MAX_UPLOAD_CACHE_BYTES)
+        {
+            if let Some(old_id) = self.completed_order.pop_front() {
+                if let Some(old) = self.completed.remove(&old_id) {
+                    self.completed_bytes = self.completed_bytes.saturating_sub(old.bytes.len());
+                }
+            }
+        }
+        self.completed_bytes = self.completed_bytes.saturating_add(len);
+        self.completed.insert(resource_id, CompletedUpload { filename, bytes });
+        self.completed_order.push_back(resource_id);
+    }
+
+    /// Parse a `C->S kind=40` (`0x0028`) upload offer (`packet_index == 0`).
+    fn handle_offer(&mut self, data: &[u8]) -> UploadOfferAction {
+        if data.len() < 23 {
+            return UploadOfferAction::Ignore;
+        }
+        let hash = u32::from_le_bytes(data[0..4].try_into().unwrap());
+        let slot = u32::from_le_bytes(data[4..8].try_into().unwrap());
+        let packet_index = u32::from_le_bytes(data[8..12].try_into().unwrap());
+        let total_packets = u32::from_le_bytes(data[12..16].try_into().unwrap());
+        if packet_index != 0 {
+            return UploadOfferAction::Ignore;
+        }
+        let Some(max_bytes) = self.max_allowed_bytes() else {
+            return UploadOfferAction::Deny { hash, slot };
+        };
+        let offer_flag = data[16];
+        let file_len = u32::from_le_bytes(data[17..21].try_into().unwrap());
+        let resource_kind = data[21];
+        let mut name_rest = &data[22..];
+        let Some(raw_name) = read_cstr(&mut name_rest, 512) else {
+            return UploadOfferAction::Deny { hash, slot };
+        };
+        let file_len_usize = file_len as usize;
+        let max_packets = 1u32.saturating_add(
+            u32::try_from(file_len_usize.div_ceil(crate::byond::FILE_BLOCK_SIZE)).unwrap_or(u32::MAX),
+        ).saturating_add(2);
+        if offer_flag != 1
+            || file_len == 0
+            || file_len_usize > max_bytes
+            || total_packets < 2
+            || total_packets > max_packets
+        {
+            return UploadOfferAction::Deny { hash, slot };
+        }
+        let filename = raw_name.into_owned();
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.wrapping_add(1);
+        self.in_flight = Some(InFlightUpload {
+            seq,
+            hash,
+            slot,
+            total_packets,
+            expected_packet: 1,
+            file_len: file_len_usize,
+            resource_kind,
+            filename: filename.clone(),
+            approved: false,
+            buf: Vec::new(),
+        });
+        UploadOfferAction::AllowCheck { seq, filename, file_len }
+    }
+
+    fn apply_allow_decision(&mut self, seq: u64, allowed: bool) -> Option<crate::net::WsPayload> {
+        let Some(flight) = self.in_flight.as_mut() else { return None };
+        if flight.seq != seq {
+            return None;
+        }
+        let (hash, slot) = (flight.hash, flight.slot);
+        if allowed {
+            flight.approved = true;
+            let (kind, body) = upload_ack_frame(hash, slot, 1);
+            Some(crate::net::WsPayload::Native(kind, body))
+        } else {
+            self.in_flight = None;
+            Some(crate::net::WsPayload::NativeBatch(upload_deny_frames(hash, slot)))
+        }
+    }
+
+    /// Parse a `C->S kind=40` (`0x0028`) upload data chunk (`packet_index >= 1`).
+    fn handle_chunk(&mut self, data: &[u8]) -> UploadChunkAction {
+        if data.len() < 20 {
+            return UploadChunkAction::Ignore;
+        }
+        let hash = u32::from_le_bytes(data[0..4].try_into().unwrap());
+        let slot = u32::from_le_bytes(data[4..8].try_into().unwrap());
+        let packet_index = u32::from_le_bytes(data[8..12].try_into().unwrap());
+        let total_packets = u32::from_le_bytes(data[12..16].try_into().unwrap());
+        let offset = u32::from_le_bytes(data[16..20].try_into().unwrap()) as usize;
+        let payload = &data[20..];
+
+        let Some(flight) = self.in_flight.as_mut() else {
+            return UploadChunkAction::Deny { hash, slot };
+        };
+        if !flight.approved
+            || flight.hash != hash
+            || flight.slot != slot
+            || flight.total_packets != total_packets
+            || packet_index != flight.expected_packet
+            || offset != flight.buf.len()
+            || flight.buf.len().saturating_add(payload.len()) > flight.file_len
+        {
+            self.in_flight = None;
+            return UploadChunkAction::Deny { hash, slot };
+        }
+        if flight.buf.is_empty() {
+            flight.buf.reserve_exact(flight.file_len);
+        }
+        flight.buf.extend_from_slice(payload);
+        if packet_index + 1 < flight.total_packets {
+            flight.expected_packet = packet_index + 1;
+            return UploadChunkAction::RequestNext { hash, slot, next_packet: packet_index + 1 };
+        }
+        let completed = self.in_flight.take().unwrap();
+        if completed.buf.len() != completed.file_len
+            || update_content_id(u32::MAX, &completed.buf) != completed.hash
+        {
+            return UploadChunkAction::Deny { hash, slot };
+        }
+        UploadChunkAction::Complete {
+            hash: completed.hash,
+            resource_kind: completed.resource_kind,
+            filename: completed.filename,
+            bytes: Arc::from(completed.buf),
+        }
+    }
+
+    fn resolve_prompt_reply(&mut self, rsc_root: &std::path::Path, msg: &mut serde_json::Value) {
+        let Some(prompt_id) = msg["id"].as_u64().and_then(|v| u32::try_from(v).ok()) else {
+            return;
+        };
+        if let Some(resource_id) = msg.get("native_resource_id").and_then(|v| v.as_u64()).and_then(|v| u32::try_from(v).ok()) {
+            let prompt = self.active_prompts.remove(&prompt_id);
+            let stored = prompt.and_then(|p| {
+                let file = self.completed.get(&resource_id)?;
+                crate::prompt_upload::store_upload(
+                    rsc_root,
+                    u64::from(prompt_id),
+                    &p.token,
+                    &file.filename,
+                    &file.bytes,
+                )
+                .ok()
+                .map(|_| p.token)
+            });
+            *msg = match stored {
+                Some(token) => serde_json::json!({"t": "prompt_reply", "id": prompt_id, "value": token}),
+                None => serde_json::json!({"t": "prompt_reply", "id": prompt_id, "value": null, "denied": true}),
+            };
+        } else if msg.get("value").is_some_and(serde_json::Value::is_null) {
+            self.active_prompts.remove(&prompt_id);
+        }
+    }
+}
+
+fn is_pre_ready_deferrable_ui(kind: u16) -> bool {
+    matches!(
+        kind,
+        crate::byond_ui::WINSET
+            | crate::byond_ui::WINGET
+            | crate::byond_ui::WINCLONE
+            | crate::byond_ui::BROWSE
+            | crate::byond_ui::OUTPUT
+            | crate::byond_ui::MEASURE_TEXT
+            | crate::byond_ui::ALERT
+            | crate::byond_ui::INPUT
+    )
+}
 
 fn parse_pre_ready_read_timeout(raw: Option<&str>) -> Duration {
     raw.and_then(|s| s.trim().parse::<u64>().ok())
@@ -364,7 +663,7 @@ impl ListOffers {
             const MAX_LIST_OFFER_BYTES: usize = 1 << 20;
             let mut body = vec![0, 0];
             let mut count = 0u16;
-            for name in choices.iter().filter(|choice| name_like(choice, asked).is_some()) {
+            for name in choices.iter().filter(|choice| name_like(choice, &asked).is_some()) {
                 if count == u16::MAX || body.len() + name.len() >= MAX_LIST_OFFER_BYTES {
                     break;
                 }
@@ -374,7 +673,7 @@ impl ListOffers {
             body[..2].copy_from_slice(&count.to_le_bytes());
             return Some((LIST_NAMES, body));
         }
-        let value = asked.strip_suffix(' ').unwrap_or(asked);
+        let value = asked.strip_suffix(' ').unwrap_or(&asked);
         let index = choices.iter().position(|choice| choice == value)
             .or_else(|| choices.iter().position(|choice| !value.is_empty() && name_like(choice, value) == Some(true)))? as u32 + 1;
         *selected = Some(index);
@@ -400,10 +699,10 @@ pub(crate) fn unanswered(question: u16) -> Option<(u16, Vec<u8>)> {
     }
 }
 
-fn read_cstr<'a>(data: &mut &'a [u8], max_len: usize) -> Option<&'a str> {
+fn read_cstr<'a>(data: &mut &'a [u8], max_len: usize) -> Option<Cow<'a, str>> {
     let end = data.iter().position(|&b| b == 0)?;
     if end > max_len { return None; }
-    let text = std::str::from_utf8(&data[..end]).ok()?;
+    let text = decode_byond_text(&data[..end]);
     *data = &data[end + 1..];
     Some(text)
 }
@@ -637,35 +936,78 @@ pub(crate) fn client_input(kind: u16, data: &[u8]) -> Option<serde_json::Value> 
 }
 
 fn command_line(data: &[u8]) -> Option<serde_json::Value> {
-    let text = std::str::from_utf8(data).ok()?;
+    let text = decode_byond_text(data);
     let trimmed = text.trim_end_matches(['\r', '\n', '\0']).trim();
     if trimmed.is_empty() { return None; }
     let line: String = trimmed.chars().take(512).collect();
     Some(serde_json::json!({"t": "command", "text": line}))
 }
 
-fn translate_output(writer: &mut TcpStream, raw: &str, key: u32, offers: &std::sync::Mutex<ListOffers>) -> io::Result<bool> {
+enum JsonOutputAction {
+    Close,
+    Ignore,
+    Frame(u16, Vec<u8>),
+}
+
+fn encode_json_output(
+    raw: &str,
+    offers: &Mutex<ListOffers>,
+    uploads: Option<&Mutex<NativeUploads>>,
+) -> JsonOutputAction {
     if raw == CLOSE {
-        write_frame(writer, QUIT, &0u16.to_le_bytes(), key)?;
-        return Ok(false);
+        return JsonOutputAction::Close;
     }
-    let Ok(msg) = serde_json::from_str::<serde_json::Value>(raw) else { return Ok(true) };
-    if let Some((kind, body)) = crate::byond_ui::encode_display(&msg) {
-        if msg["t"] == "prompt" && msg["kind"] == "list" {
-            let choices = msg["choices"].as_array().unwrap().iter().map(|value| value.as_str().unwrap_or("").to_owned()).collect();
-            offers.lock().unwrap().0.insert(msg["id"].as_u64().unwrap() as u32, (choices, None));
-        }
-        write_frame(writer, kind, &body, key)?;
-        if kind == crate::byond_ui::BROWSE && crate::settings::env_var_os("DMRUN_NATIVE_UI_STATS").is_some() {
-            let window = msg["options"].as_str().unwrap_or("").split(';')
-                .find_map(|part| part.trim().strip_prefix("window="))
-                .filter(|id| id.len() <= 100 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)));
-            if let Some(window) = window {
-                eprintln!("[native-ui] browse window={window} html_bytes={}", msg["html"].as_str().unwrap_or("").len());
+    let Ok(msg) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return JsonOutputAction::Ignore;
+    };
+    let Some((kind, body)) = crate::byond_ui::encode_display(&msg) else {
+        return JsonOutputAction::Ignore;
+    };
+    if msg["t"] == "prompt" {
+        if msg["kind"] == "list" {
+            if let (Some(id), Some(choices)) = (msg["id"].as_u64(), msg["choices"].as_array()) {
+                let choices = choices
+                    .iter()
+                    .map(|value| value.as_str().unwrap_or("").to_owned())
+                    .collect();
+                offers.lock().unwrap().0.insert(id as u32, (choices, None));
             }
+        } else if let (Some(uploads), Some(id), Some(token)) = (
+            uploads,
+            msg["id"].as_u64().and_then(|v| u32::try_from(v).ok()),
+            msg["upload_token"].as_str(),
+        ) {
+            let max_bytes = msg["max_bytes"]
+                .as_u64()
+                .and_then(|v| usize::try_from(v).ok())
+                .unwrap_or_else(crate::prompt_upload::configured_max_bytes);
+            uploads.lock().unwrap().register_prompt(id, token.to_owned(), max_bytes);
         }
     }
-    Ok(true)
+    if kind == crate::byond_ui::BROWSE && crate::settings::env_var_os("DMRUN_NATIVE_UI_STATS").is_some() {
+        let window = msg["options"].as_str().unwrap_or("").split(';')
+            .find_map(|part| part.trim().strip_prefix("window="))
+            .filter(|id| id.len() <= 100 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)));
+        if let Some(window) = window {
+            eprintln!("[native-ui] browse window={window} html_bytes={}", msg["html"].as_str().unwrap_or("").len());
+        }
+    }
+    JsonOutputAction::Frame(kind, body)
+}
+
+#[cfg(test)]
+fn translate_output(writer: &mut TcpStream, raw: &str, key: u32, offers: &Mutex<ListOffers>) -> io::Result<bool> {
+    match encode_json_output(raw, offers, None) {
+        JsonOutputAction::Close => {
+            write_frame(writer, QUIT, &0u16.to_le_bytes(), key)?;
+            Ok(false)
+        }
+        JsonOutputAction::Ignore => Ok(true),
+        JsonOutputAction::Frame(kind, body) => {
+            write_frame(writer, kind, &body, key)?;
+            Ok(true)
+        }
+    }
 }
 
 fn write_login_denial(stream: &mut impl Write, message: &str, key: u32) -> io::Result<()> {
@@ -983,7 +1325,7 @@ fn link_only_allows(kind: u16) -> bool {
     matches!(kind, 58 | 11 | 25)
 }
 
-fn native_session(mut stream: TcpStream, handshake: crate::net::admission::Handshake, conn: u64, events: Sender<NetEvent>, world_name: String, initial_view: Arc<std::sync::RwLock<Arc<Vec<u8>>>>, resources: Arc<Resources>, skin: Arc<EntrySkin>, allow_topic: bool, tick_ms: u32, layout: MapLayout, caps: ClientCapabilities, initial_package: Arc<str>) -> io::Result<()> {
+fn native_session(mut stream: TcpStream, handshake: crate::net::admission::Handshake, conn: u64, events: Sender<NetEvent>, world_name: String, initial_view: Arc<std::sync::RwLock<Arc<Vec<u8>>>>, resources: Arc<Resources>, skin: Arc<EntrySkin>, allow_topic: bool, tick_ms: u32, layout: MapLayout, caps: ClientCapabilities, initial_package: Arc<str>, rsc_root: Arc<PathBuf>) -> io::Result<()> {
     stream.set_nodelay(true)?;
     stream.set_read_timeout(Some(Duration::from_secs(15)))?;
     stream.set_write_timeout(Some(HANDSHAKE_WRITE_TIMEOUT))?;
@@ -1079,10 +1421,14 @@ fn native_session(mut stream: TcpStream, handshake: crate::net::admission::Hands
 
     let (out_tx, out_rx) = crate::net::NativeSender::socket_channel(Arc::new(stream.try_clone()?));
     let catalog = Arc::new(std::sync::Mutex::new(browser_resource::Catalog::new(resources.len())));
+    let reader_catalog = catalog.clone();
     let mut browser_resources = browser_resource::Session::new(catalog.clone(), resources.clone());
     let reply_tx = out_tx.clone();
-    let lists = Arc::new(std::sync::Mutex::new(ListOffers::default()));
+    let lists = Arc::new(Mutex::new(ListOffers::default()));
     let reader_lists = lists.clone();
+    let uploads = Arc::new(Mutex::new(NativeUploads::default()));
+    let reader_uploads = uploads.clone();
+    let reader_rsc_root = rsc_root.clone();
     let out = WsOut::with_native_catalog(out_tx, catalog);
     stream.set_read_timeout(None)?;
     stream.set_write_timeout(Some(POST_READY_WRITE_TIMEOUT))?;
@@ -1118,6 +1464,7 @@ fn native_session(mut stream: TcpStream, handshake: crate::net::admission::Hands
                         if reply_tx.send(crate::net::WsPayload::Native(crate::byond_ui::WINSET, layout.to_vec())).is_err() { break; }
                     }
                     if reply_tx.send(crate::net::WsPayload::Native(24, Vec::new())).is_err() { break; }
+                    if reply_tx.send(crate::net::WsPayload::BrowserResource(browser_resource::Event::InterfaceReady)).is_err() { break; }
                 }
                 Ok(packet) if matches!(packet.kind, 60 | 159) => {
                     let event = match packet.kind {
@@ -1126,6 +1473,72 @@ fn native_session(mut stream: TcpStream, handshake: crate::net::admission::Hands
                         _ => break,
                     };
                     if reply_tx.send(crate::net::WsPayload::BrowserResource(event)).is_err() { break; }
+                }
+                Ok(packet) if packet.kind == crate::byond_ui::RESOURCE_UPLOAD => {
+                    let packet_index = packet.data.get(8..12)
+                        .map(|b| u32::from_le_bytes(b.try_into().unwrap()));
+                    if packet_index == Some(0) {
+                        let action = reader_uploads.lock().unwrap().handle_offer(&packet.data);
+                        match action {
+                            UploadOfferAction::AllowCheck { seq, filename, file_len } => {
+                                let cb_uploads = reader_uploads.clone();
+                                let cb_tx = reply_tx.clone();
+                                let on_decision = Box::new(move |allowed: bool| {
+                                    if let Some(payload) = cb_uploads.lock().unwrap().apply_allow_decision(seq, allowed) {
+                                        let _ = cb_tx.send(payload);
+                                    }
+                                });
+                                if input_events.send(NetEvent::CheckNativeUpload { conn, filename, file_len, on_decision }).is_err() {
+                                    break;
+                                }
+                            }
+                            UploadOfferAction::Deny { hash, slot } => {
+                                if reply_tx.send(crate::net::WsPayload::NativeBatch(upload_deny_frames(hash, slot))).is_err() {
+                                    break;
+                                }
+                            }
+                            UploadOfferAction::Ignore => {}
+                        }
+                    } else {
+                        let action = reader_uploads.lock().unwrap().handle_chunk(&packet.data);
+                        match action {
+                            UploadChunkAction::RequestNext { hash, slot, next_packet } => {
+                                let (kind, body) = upload_ack_frame(hash, slot, next_packet);
+                                if reply_tx.send(crate::net::WsPayload::Native(kind, body)).is_err() {
+                                    break;
+                                }
+                            }
+                            UploadChunkAction::Complete { hash, resource_kind, filename, bytes } => {
+                                // Hold the catalog lock while enqueuing type-14 + type-41 so
+                                // slot numbering stays strictly ordered with DreamSeeker's table.
+                                let publish_result = {
+                                    let mut cat = reader_catalog.lock().unwrap();
+                                    match cat.publish_uploaded(hash, resource_kind, filename.clone(), bytes.clone()) {
+                                        Ok((resource_id, mut frames)) => {
+                                            frames.push((
+                                                crate::byond_ui::RESOURCE_UPLOAD_ID,
+                                                resource_id.to_le_bytes().to_vec(),
+                                            ));
+                                            reader_uploads.lock().unwrap().store_completed(resource_id, filename, bytes);
+                                            reply_tx.send(crate::net::WsPayload::NativeBatch(frames)).is_ok()
+                                        }
+                                        Err(_) => {
+                                            reply_tx.send(crate::net::WsPayload::NativeBatch(upload_deny_frames(hash, u32::MAX))).is_ok()
+                                        }
+                                    }
+                                };
+                                if !publish_result {
+                                    break;
+                                }
+                            }
+                            UploadChunkAction::Deny { hash, slot } => {
+                                if reply_tx.send(crate::net::WsPayload::NativeBatch(upload_deny_frames(hash, slot))).is_err() {
+                                    break;
+                                }
+                            }
+                            UploadChunkAction::Ignore => {}
+                        }
+                    }
                 }
                 Ok(packet) if packet.kind == 129 => {
                     let bytes = packet.data.split(|&b| b == 0).next().unwrap_or(&[]);
@@ -1141,7 +1554,10 @@ fn native_session(mut stream: TcpStream, handshake: crate::net::admission::Hands
                         }
                         continue;
                     }
-                    if let Some(msg) = client_input(packet.kind, &packet.data) {
+                    if let Some(mut msg) = client_input(packet.kind, &packet.data) {
+                        if msg["t"] == "prompt_reply" {
+                            reader_uploads.lock().unwrap().resolve_prompt_reply(&reader_rsc_root, &mut msg);
+                        }
                         if msg["t"] == "command" {
                             if let Some(message) = crate::auth::get().and_then(|a| a.native_command_with_guard(
                                 msg["text"].as_str()?, &parsed_auth, hub_verified, guard_approved, address)) {
@@ -1167,10 +1583,50 @@ fn native_session(mut stream: TcpStream, handshake: crate::net::admission::Hands
     });
     let result = (|| {
         let mut batch_buf = Vec::new();
+        // DreamSeeker 516.1689 silently drops WINSET macro creations (`parent=...`)
+        // that arrive before it completes skin instantiation and sends C->S kind=25.
+        // Buffer pre-ready WINSET/WINGET/WINCLONE frames and flush them right after
+        // handling C->S kind=25.
+        let mut interface_ready = false;
+        let mut pre_ready_ui: Vec<(u16, Vec<u8>)> = Vec::new();
         while let Ok(item) = out_rx.recv() {
             match item.payload {
                 crate::net::WsPayload::Json(raw) => {
-                    if !translate_output(&mut stream, &raw, key, &lists)? { break; }
+                    match encode_json_output(&raw, &lists, Some(&uploads)) {
+                        JsonOutputAction::Close => {
+                            if !pre_ready_ui.is_empty() {
+                                write_native_batch(&mut stream, &pre_ready_ui, key, &mut batch_buf)?;
+                                pre_ready_ui.clear();
+                            }
+                            write_frame(&mut stream, QUIT, &0u16.to_le_bytes(), key)?;
+                            break;
+                        }
+                        JsonOutputAction::Ignore => {}
+                        JsonOutputAction::Frame(kind, body) => {
+                            if !interface_ready && is_pre_ready_deferrable_ui(kind) {
+                                if pre_ready_ui.len() < MAX_PRE_VIEW_UI_FRAMES {
+                                    pre_ready_ui.push((kind, body));
+                                } else {
+                                    // Preserve strict FIFO ordering if the pre-ready cap is hit.
+                                    write_native_batch(&mut stream, &pre_ready_ui, key, &mut batch_buf)?;
+                                    pre_ready_ui.clear();
+                                    write_frame(&mut stream, kind, &body, key)?;
+                                }
+                            } else {
+                                write_frame(&mut stream, kind, &body, key)?;
+                            }
+                        }
+                    }
+                }
+                crate::net::WsPayload::BrowserResource(browser_resource::Event::InterfaceReady) => {
+                    if !interface_ready {
+                        interface_ready = true;
+                        if !pre_ready_ui.is_empty() {
+                            write_native_batch(&mut stream, &pre_ready_ui, key, &mut batch_buf)?;
+                            pre_ready_ui.clear();
+                            pre_ready_ui.shrink_to_fit();
+                        }
+                    }
                 }
                 crate::net::WsPayload::BrowserResource(event) => {
                     for (kind, body) in browser_resources.handle(event)? {
@@ -1195,9 +1651,10 @@ fn native_session(mut stream: TcpStream, handshake: crate::net::admission::Hands
     result
 }
 
-pub fn spawn(bind: std::net::SocketAddr, events: Sender<NetEvent>, next_conn: Arc<AtomicU64>, world_name: String, initial_view: Arc<std::sync::RwLock<Arc<Vec<u8>>>>, resources: Arc<Resources>, skin_source: Option<String>, world_hub: String, allow_topic: bool, tick_ms: u32, layout: MapLayout, caps: ClientCapabilities, initial_package: String) -> anyhow::Result<()> {
+pub fn spawn(bind: std::net::SocketAddr, events: Sender<NetEvent>, next_conn: Arc<AtomicU64>, world_name: String, initial_view: Arc<std::sync::RwLock<Arc<Vec<u8>>>>, resources: Arc<Resources>, skin_source: Option<String>, world_hub: String, allow_topic: bool, tick_ms: u32, layout: MapLayout, caps: ClientCapabilities, initial_package: String, rsc_root: PathBuf) -> anyhow::Result<()> {
     let skin = Arc::new(EntrySkin::new(skin_source, world_hub)?);
     let initial_package: Arc<str> = initial_package.into();
+    let rsc_root = Arc::new(rsc_root);
     let listener = TcpListener::bind(bind)?;
     thread::spawn(move || {
         for stream in listener.incoming().flatten() {
@@ -1209,10 +1666,11 @@ pub fn spawn(bind: std::net::SocketAddr, events: Sender<NetEvent>, next_conn: Ar
             let initial_view = initial_view.clone();
             let skin = skin.clone();
             let initial_package = initial_package.clone();
+            let rsc_root = rsc_root.clone();
             let _ = thread::Builder::new()
                 .name("dmrun-byond-session".into())
                 .spawn(move || {
-                    if let Err(e) = native_session(stream, handshake, conn, events, world_name, initial_view, resources, skin, allow_topic, tick_ms, layout, caps, initial_package) {
+                    if let Err(e) = native_session(stream, handshake, conn, events, world_name, initial_view, resources, skin, allow_topic, tick_ms, layout, caps, initial_package, rsc_root) {
                         eprintln!("[byond] native session ended: {e}");
                     }
                 });
@@ -2707,5 +3165,187 @@ var/entered = 0
             peer.read_to_end(&mut trailing).unwrap();
             assert!(trailing.is_empty());
         }
+    }
+
+    #[test]
+    fn decode_byond_text_cp1252_and_utf8_in_command_and_verb() {
+        // Valid UTF-8 fast path.
+        assert_eq!(decode_byond_text("KeyDown café ☃".as_bytes()), "KeyDown café ☃");
+        // CP1252 high bytes (0x80='€', 0xE9='é', 0xA7='§') must decode cleanly instead of dropping.
+        assert_eq!(decode_byond_text(&[0x80, b' ', 0xe9, 0xa7]), "€ é§");
+
+        let cmd = command_line(&[b'K', b'e', b'y', b' ', 0xe9, 0]).unwrap();
+        assert_eq!(cmd["t"], "command");
+        assert_eq!(cmd["text"], "Key é");
+
+        // Verb invocation (`C->S kind=2` [2, 0, id_lo, id_hi, src_kind=8, ref(4), argc=1, tag=2, cstr]).
+        let mut pkt = vec![2, 0, 7, 0, 8, 1, 0, 0, 0, 1, 2];
+        pkt.extend_from_slice(&[b'a', 0x80, 0xe9, 0]);
+        let msg = verb_invocation(&pkt).expect("CP1252 verb text arg must decode");
+        assert_eq!(msg["t"], "native_verb");
+        assert_eq!(msg["id"], 7);
+        assert_eq!(msg["args"][0]["v"], "a€é");
+    }
+
+    #[test]
+    fn native_uploads_single_multi_chunk_repeat_deny_and_crc_mismatch() {
+        let make_offer = |hash: u32, slot: u32, total_packets: u32, len: u32, kind: u8, name: &str| {
+            let mut body = Vec::new();
+            body.extend_from_slice(&hash.to_le_bytes());
+            body.extend_from_slice(&slot.to_le_bytes());
+            body.extend_from_slice(&0u32.to_le_bytes());
+            body.extend_from_slice(&total_packets.to_le_bytes());
+            body.push(1);
+            body.extend_from_slice(&len.to_le_bytes());
+            body.push(kind);
+            body.extend_from_slice(name.as_bytes());
+            body.extend_from_slice(&[0, 0, 0]);
+            body
+        };
+        let make_chunk = |hash: u32, slot: u32, idx: u32, total: u32, offset: u32, payload: &[u8]| {
+            let mut body = Vec::new();
+            body.extend_from_slice(&hash.to_le_bytes());
+            body.extend_from_slice(&slot.to_le_bytes());
+            body.extend_from_slice(&idx.to_le_bytes());
+            body.extend_from_slice(&total.to_le_bytes());
+            body.extend_from_slice(&offset.to_le_bytes());
+            body.extend_from_slice(payload);
+            body
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut uploads = NativeUploads::default();
+        let mut catalog = browser_resource::Catalog::new(0);
+
+        // Offer with no active upload prompt is denied.
+        let sample = b"hello dmrun 516.1689\n";
+        let sample_hash = update_content_id(u32::MAX, sample);
+        assert!(matches!(
+            uploads.handle_offer(&make_offer(sample_hash, u32::MAX, 2, sample.len() as u32, 0, "sample.txt")),
+            UploadOfferAction::Deny { .. }
+        ));
+
+        // 1. Single-chunk upload + AllowUpload(true) + Catalog slot 0 + prompt resolution.
+        let tok_10 = crate::prompt_upload::register(10, "file", 1024);
+        uploads.register_prompt(10, tok_10.clone(), 1024);
+        let UploadOfferAction::AllowCheck { seq, filename, file_len } =
+            uploads.handle_offer(&make_offer(sample_hash, u32::MAX, 2, sample.len() as u32, 0, "sample.txt"))
+        else {
+            panic!("expected AllowCheck");
+        };
+        assert_eq!(filename, "sample.txt");
+        assert_eq!(file_len as usize, sample.len());
+        match uploads.apply_allow_decision(seq, true) {
+            Some(crate::net::WsPayload::Native(kind, body)) => {
+                assert_eq!(kind, crate::byond_ui::RESOURCE_UPLOAD);
+                assert_eq!(body.len(), 13);
+                assert_eq!(&body[0..4], &sample_hash.to_le_bytes());
+                assert_eq!(body[8], 0);
+                assert_eq!(&body[9..13], &1u32.to_le_bytes());
+            }
+            other => panic!("expected upload ack, got {other:?}"),
+        }
+        let UploadChunkAction::Complete { hash, resource_kind, filename, bytes } =
+            uploads.handle_chunk(&make_chunk(sample_hash, u32::MAX, 1, 2, 0, sample))
+        else {
+            panic!("expected Complete");
+        };
+        assert_eq!(hash, sample_hash);
+        assert_eq!(resource_kind, 0);
+        let (slot_0, frames_0) = catalog.publish_uploaded(hash, resource_kind, filename.clone(), bytes.clone()).unwrap();
+        assert_eq!(slot_0, 0, "first uploaded resource must land at catalog slot 0 when resources.len()==0");
+        assert_eq!(frames_0.len(), 1);
+        assert_eq!(frames_0[0].0, crate::byond_ui::RESOURCE_ANNOUNCE);
+        uploads.store_completed(slot_0, filename, bytes);
+
+        let mut reply_10 = serde_json::json!({"t": "prompt_reply", "id": 10, "native_resource_id": slot_0});
+        uploads.resolve_prompt_reply(tmp.path(), &mut reply_10);
+        assert_eq!(reply_10["value"], tok_10);
+        let rel_10 = crate::prompt_upload::take_uploaded(10, &tok_10).expect("stored upload");
+        assert_eq!(std::fs::read(tmp.path().join(&rel_10)).unwrap(), sample);
+
+        // 2. Repeat upload of same file reuses slot 0 without re-uploading.
+        let tok_11 = crate::prompt_upload::register(11, "file", 1024);
+        uploads.register_prompt(11, tok_11.clone(), 1024);
+        let mut reply_11 = serde_json::json!({"t": "prompt_reply", "id": 11, "native_resource_id": slot_0});
+        uploads.resolve_prompt_reply(tmp.path(), &mut reply_11);
+        assert_eq!(reply_11["value"], tok_11);
+        let rel_11 = crate::prompt_upload::take_uploaded(11, &tok_11).expect("repeat upload");
+        assert_eq!(std::fs::read(tmp.path().join(&rel_11)).unwrap(), sample);
+
+        // Re-publishing identical (hash, kind) to catalog deduplicates to slot 0 with 0 extra kind=14 frames.
+        let (dup_slot, dup_frames) = catalog
+            .publish_uploaded(sample_hash, 0, "sample.txt".into(), Arc::from(&sample[..]))
+            .unwrap();
+        assert_eq!(dup_slot, 0);
+        assert!(dup_frames.is_empty());
+
+        // 3. Multi-chunk upload (total_packets = 3 -> 2 data chunks).
+        let big_part_a = b"AAAA_chunk_1_";
+        let big_part_b = b"BBBB_chunk_2!";
+        let mut big = Vec::new();
+        big.extend_from_slice(big_part_a);
+        big.extend_from_slice(big_part_b);
+        let big_hash = update_content_id(u32::MAX, &big);
+        uploads.register_prompt(12, "tok_12".into(), 4096);
+        let UploadOfferAction::AllowCheck { seq, .. } =
+            uploads.handle_offer(&make_offer(big_hash, u32::MAX, 3, big.len() as u32, 0, "big.bin"))
+        else {
+            panic!("expected AllowCheck");
+        };
+        assert!(uploads.apply_allow_decision(seq, true).is_some());
+        match uploads.handle_chunk(&make_chunk(big_hash, u32::MAX, 1, 3, 0, big_part_a)) {
+            UploadChunkAction::RequestNext { next_packet, .. } => assert_eq!(next_packet, 2),
+            other => panic!("expected RequestNext(2), got {other:?}"),
+        }
+        match uploads.handle_chunk(&make_chunk(big_hash, u32::MAX, 2, 3, big_part_a.len() as u32, big_part_b)) {
+            UploadChunkAction::Complete { bytes, .. } => {
+                assert_eq!(&*bytes, &big[..]);
+                let (slot_1, _) = catalog.publish_uploaded(big_hash, 0, "big.bin".into(), bytes).unwrap();
+                assert_eq!(slot_1, 1);
+            }
+            other => panic!("expected Complete, got {other:?}"),
+        }
+
+        // 4. AllowUpload(false) returns deny + 0xffff resource ID and clears prompt.
+        uploads.register_prompt(13, "tok_13".into(), 1024);
+        let UploadOfferAction::AllowCheck { seq, .. } =
+            uploads.handle_offer(&make_offer(sample_hash, u32::MAX, 2, sample.len() as u32, 0, "denied.txt"))
+        else {
+            panic!("expected AllowCheck");
+        };
+        match uploads.apply_allow_decision(seq, false) {
+            Some(crate::net::WsPayload::NativeBatch(frames)) => {
+                assert_eq!(frames.len(), 2);
+                assert_eq!(frames[0].0, crate::byond_ui::RESOURCE_UPLOAD);
+                assert_eq!(frames[0].1[8], 2);
+                assert_eq!(frames[1], (crate::byond_ui::RESOURCE_UPLOAD_ID, 0xffffu32.to_le_bytes().to_vec()));
+            }
+            other => panic!("expected deny batch, got {other:?}"),
+        }
+        let mut denied_reply = serde_json::json!({"t": "prompt_reply", "id": 13, "value": null, "denied": true});
+        uploads.resolve_prompt_reply(tmp.path(), &mut denied_reply);
+        assert_eq!(denied_reply["denied"], true);
+
+        // 5. CRC32 mismatch on chunk completion is rejected.
+        uploads.register_prompt(14, "tok_14".into(), 1024);
+        let UploadOfferAction::AllowCheck { seq, .. } =
+            uploads.handle_offer(&make_offer(0xdead_beef, u32::MAX, 2, 4, 0, "bad.bin"))
+        else {
+            panic!("expected AllowCheck");
+        };
+        assert!(uploads.apply_allow_decision(seq, true).is_some());
+        assert!(matches!(
+            uploads.handle_chunk(&make_chunk(0xdead_beef, u32::MAX, 1, 2, 0, b"nope")),
+            UploadChunkAction::Deny { .. }
+        ));
+
+        // 6. Oversized file is denied immediately before AllowUpload.
+        let mut small_limit = NativeUploads::default();
+        small_limit.register_prompt(15, "tok_15".into(), 16);
+        assert!(matches!(
+            small_limit.handle_offer(&make_offer(sample_hash, u32::MAX, 2, 32, 0, "too_big.bin")),
+            UploadOfferAction::Deny { .. }
+        ));
     }
 }

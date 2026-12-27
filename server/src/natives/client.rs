@@ -75,9 +75,6 @@ impl Vm {
             return Ok(None);
         }
         let native = self.clients.get(&client).is_some_and(|conn| conn.native.is_some());
-        if native && matches!(kind, "file" | "sound" | "icon" | "color") {
-            return Ok(None);
-        }
         if kind == "list" && native
             && (choices.is_empty() || choices.len() > u16::MAX as usize || choices.iter().any(|choice| choice.contains('\0'))
                 || choices.iter().map(|choice| choice.len() + 1).sum::<usize>() > (16 << 20) - 3) {
@@ -216,7 +213,14 @@ impl Vm {
         if !self.in_task() {
             return None;
         }
-        let connection = self.clients.get(&client)?;
+        let has_mob = self.client_mob(client).is_some();
+        let connection = self.clients.get_mut(&client)?;
+        // DreamSeeker does not answer WINGET (169) or MEASURE_TEXT (252) until it
+        // receives the initial view frames; stop deferring the first view so the
+        // reply does not stall behind CLIENT_NEW_FIRST_VIEW_DEFER_DS.
+        if connection.native.is_some() && has_mob && connection.client_new_pending {
+            connection.client_new_pending = false;
+        }
         self.prompt_seq += 1;
         let id = self.prompt_seq;
         msg["id"] = serde_json::json!(id);
@@ -500,6 +504,15 @@ impl Vm {
         }
         let controls = if controls.is_empty() { vec![String::new()] } else { controls };
         let native = self.clients[&client].native.is_some();
+        if native
+            && self.client_mob(client).is_none()
+            && self.clients[&client].native.as_ref().is_none_or(|n| !n.has_view())
+        {
+            // Stock DreamDaemon 516.1689 returns "" without blocking when winget()
+            // runs inside /client/New() before ..() attaches client.mob and before
+            // the client has received its initial view.
+            return Ok(Value::str(""));
+        }
         if !native {
             self.ensure_client_skin(client);
             if let Some(answer) = self
@@ -1099,33 +1112,46 @@ window "panel_tpl"
     }
 
     #[test]
-    fn prompt_optional_returns_none_immediately_for_native_unsupported_kinds() {
+    fn prompt_optional_supports_native_file_sound_icon_and_color_prompts() {
         let (_dir, mut vm) = test_world();
-        let (client, _rx) = connect(&mut vm);
+        let (client, rx) = connect(&mut vm);
         vm.clients.get_mut(&client).unwrap().native = Some(Default::default());
 
         for kind in ["file", "sound", "icon", "color"] {
-            let outcome = vm
-                .run_task(move |vm| {
-                    let res = vm.prompt_optional(
-                        &Value::Ref(client),
-                        kind,
-                        &Value::str("msg"),
-                        &Value::str("title"),
-                        &[],
-                        None,
-                        true,
-                    )?;
-                    Ok(match res {
-                        None => Value::Num(1.0),
-                        Some(_) => Value::Num(0.0),
-                    })
+            let outcome = vm.run_task(move |vm| {
+                let res = vm.prompt_optional(
+                    &Value::Ref(client),
+                    kind,
+                    &Value::str("msg"),
+                    &Value::str("title"),
+                    &[],
+                    None,
+                    true,
+                )?;
+                Ok(match res {
+                    None => Value::Num(1.0),
+                    Some(_) => Value::Num(0.0),
                 })
-                .expect("native unsupported prompt must complete immediately without suspending")
-                .unwrap();
-            assert_eq!(outcome.as_num(), Some(1.0), "expected None for native kind={kind}");
-            assert!(vm.prompts.is_empty(), "must not register PromptState for native kind={kind}");
-            assert_eq!(vm.prompt_seq, 0, "must not allocate prompt id / upload slot for native kind={kind}");
+            });
+            assert!(outcome.is_none(), "native prompt kind={kind} must suspend awaiting client reply");
+            let prompt_id = vm.prompt_seq;
+            let state = vm.prompts.get(&prompt_id).expect("PromptState registered");
+            assert_eq!(state.is_color, kind == "color");
+            assert_eq!(state.upload_token.is_some(), kind != "color");
+            let sent: Vec<Json> = rx
+                .try_iter()
+                .filter_map(|s| serde_json::from_str::<Json>(&s).ok())
+                .collect();
+            let prompt_msg = sent
+                .iter()
+                .find(|m| m["t"] == "prompt" && m["id"].as_u64() == Some(prompt_id))
+                .expect("prompt message emitted");
+            assert_eq!(prompt_msg["kind"], kind);
+            // Cancel cleanly so the next iteration starts fresh.
+            vm.handle_input(client, &json!({"t": "prompt_reply", "id": prompt_id, "value": null}).to_string());
+            vm.tick();
+            vm.tick();
+            assert!(vm.prompts.is_empty());
         }
     }
 }

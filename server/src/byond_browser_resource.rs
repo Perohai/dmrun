@@ -216,6 +216,7 @@ pub(crate) enum Event {
     Announced(Vec<(u16, Vec<u8>)>),
     Request(Vec<u8>),
     Ack(Vec<u8>),
+    InterfaceReady,
 }
 
 struct Transfer {
@@ -337,6 +338,20 @@ impl Catalog {
             frames.push((254, binding));
         }
         Ok((slot, frames))
+    }
+
+    /// Reserve a catalog slot for a client-uploaded file/icon/sound (`C->S kind=40`)
+    /// so `S->C kind=14` / `kind=41` stay synchronized with DreamSeeker's resource
+    /// table and never collide with concurrent `browse_rsc` or generated icon slots.
+    pub(crate) fn publish_uploaded(
+        &mut self,
+        id: u32,
+        kind: u8,
+        name: String,
+        bytes: Arc<[u8]>,
+    ) -> io::Result<(u32, Frames)> {
+        let asset = Arc::new(Asset { name, id, kind, bytes });
+        self.publish(asset, None)
     }
 
     // The transport's late-slot operation holds the catalog lock until the
@@ -589,6 +604,7 @@ impl Session {
                 out.push((159, chunk));
                 if finished { self.active = None; }
             }
+            Event::InterfaceReady => {}
         }
         if self.active.is_none() {
             if !self.wanted_icons.is_empty() {

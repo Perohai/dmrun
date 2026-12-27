@@ -130,6 +130,7 @@ impl WsPayload {
                     |acc, (_, body)| acc.saturating_add(body.len()),
                 ),
                 ResourceEvent::Request(bytes) | ResourceEvent::Ack(bytes) => bytes.len(),
+                ResourceEvent::InterfaceReady => 0,
             },
         }
     }
@@ -678,6 +679,12 @@ pub enum NetEvent {
         reply: Sender<Result<(crate::world::AdmittedGuest, crate::world::NativeAuthPolicy), String>>,
     },
     NativeReady { guest: crate::world::AdmittedGuest, out: WsOut },
+    CheckNativeUpload {
+        conn: u64,
+        filename: String,
+        file_len: u32,
+        on_decision: Box<dyn FnOnce(bool) + Send>,
+    },
     Input { conn: u64, text: String },
     Disconnect { conn: u64 },
     Topic { query: crate::byond::IncomingTopic, address: String, reply: TopicReply },

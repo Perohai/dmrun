@@ -610,6 +610,89 @@ impl Vm {
         if msg["t"] == "native_question" {
             return self.answer_native_question(client, &msg);
         }
+        match msg["t"].as_str() {
+            Some("winget_reply") => {
+                // Only this client's own pending winget; accept even when client.mob
+                // is transiently null (e.g. during /client/New() or mob swaps).
+                let id = msg["id"].as_u64().unwrap_or(0);
+                if let (Some((owner, slot)), Some(values)) = (self.wingets.get_mut(&id), msg["values"].as_object()) {
+                    if *owner == client {
+                        let values = values.iter().take(64).map(|(k, v)| {
+                            let value = if k == "sounds" {
+                                let sounds = v.as_array().into_iter().flatten().take(64).filter_map(|sound| {
+                                    let sound = sound.as_object()?;
+                                    let mut clean = serde_json::Map::new();
+                                    if let Some(file) = sound.get("file").and_then(|v| v.as_str()) {
+                                        clean.insert("file".into(), serde_json::Value::String(file.chars().take(256).collect()));
+                                    }
+                                    for key in ["channel", "repeat", "status", "offset", "len", "wait"] {
+                                        if let Some(number) = sound.get(key).and_then(|v| v.as_number()) {
+                                            clean.insert(key.into(), serde_json::Value::Number(number.clone()));
+                                        }
+                                    }
+                                    Some(serde_json::Value::Object(clean))
+                                }).collect();
+                                serde_json::Value::Array(sounds)
+                            } else {
+                                serde_json::Value::String(v.as_str().unwrap_or("").chars().take(65536).collect())
+                            };
+                            (k.chars().take(128).collect(), value)
+                        }).collect();
+                        *slot = Some(values);
+                    }
+                }
+                return;
+            }
+            Some("prompt_reply") => {
+                // Accept the first valid reply from the connection that owns the prompt,
+                // even when client.mob is transiently null.
+                let id = msg["id"].as_u64().unwrap_or(0);
+                if let Some(prompt) = self.prompts.get_mut(&id).filter(|prompt| prompt.client == client && prompt.answer.is_none()) {
+                    if let Some(expected_token) = prompt.upload_token.as_deref() {
+                        match msg.get("value") {
+                            Some(serde_json::Value::Null) if prompt.cancelable || msg["denied"] == true => {
+                                prompt.answer = Some(Value::Null);
+                            }
+                            Some(serde_json::Value::String(tok)) => {
+                                if crate::prompt_upload::tokens_eq(expected_token, tok) {
+                                    if let Some(rel_path) = crate::prompt_upload::take_uploaded(id, tok) {
+                                        prompt.answer = Some(Value::Resource(ResourceFile::Filesystem(rel_path.into())));
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    } else if prompt.is_color {
+                        match msg.get("value") {
+                            Some(serde_json::Value::Null) if prompt.cancelable => {
+                                prompt.answer = Some(Value::Null);
+                            }
+                            Some(serde_json::Value::String(value)) => {
+                                prompt.answer = Some(
+                                    crate::natives::normalize_prompt_hex_color(value)
+                                        .map(|hex| Value::str(&hex))
+                                        .unwrap_or(Value::Null),
+                                );
+                            }
+                            _ => {}
+                        }
+                    } else {
+                        match msg.get("value") {
+                            Some(serde_json::Value::Null) if prompt.cancelable => prompt.answer = Some(Value::Null),
+                            Some(serde_json::Value::String(value)) => {
+                                let answer: String = value.chars().take(4096).collect();
+                                if prompt.choices.is_empty() || prompt.choices.contains(&answer) {
+                                    prompt.answer = Some(Value::str(&answer));
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                return;
+            }
+            _ => {}
+        }
         let Some(mob) = self.client_mob(client) else { return };
         let usr = Value::Ref(mob);
         let mut resolve_cmd: Option<(Vec<String>, bool)> = None;
@@ -1128,84 +1211,6 @@ impl Vm {
                     );
                 }
                 (Value::Ref(client), None, "Click".into(), vec![(None, Value::Ref(id)), (None, Value::Null), (None, Value::str("statwindow.stat")), (None, Value::str("left=1"))])
-            }
-            Some("winget_reply") => {
-                // Only this client's own pending winget.
-                let id = msg["id"].as_u64().unwrap_or(0);
-                if let (Some((owner, slot)), Some(values)) = (self.wingets.get_mut(&id), msg["values"].as_object()) {
-                    if *owner == client {
-                        let values = values.iter().take(64).map(|(k, v)| {
-                            let value = if k == "sounds" {
-                                let sounds = v.as_array().into_iter().flatten().take(64).filter_map(|sound| {
-                                    let sound = sound.as_object()?;
-                                    let mut clean = serde_json::Map::new();
-                                    if let Some(file) = sound.get("file").and_then(|v| v.as_str()) {
-                                        clean.insert("file".into(), serde_json::Value::String(file.chars().take(256).collect()));
-                                    }
-                                    for key in ["channel", "repeat", "status", "offset", "len", "wait"] {
-                                        if let Some(number) = sound.get(key).and_then(|v| v.as_number()) {
-                                            clean.insert(key.into(), serde_json::Value::Number(number.clone()));
-                                        }
-                                    }
-                                    Some(serde_json::Value::Object(clean))
-                                }).collect();
-                                serde_json::Value::Array(sounds)
-                            } else {
-                                serde_json::Value::String(v.as_str().unwrap_or("").chars().take(65536).collect())
-                            };
-                            (k.chars().take(128).collect(), value)
-                        }).collect();
-                        *slot = Some(values);
-                    }
-                }
-                return;
-            }
-            Some("prompt_reply") => {
-                // Accept the first valid reply from the connection that owns the prompt.
-                let id = msg["id"].as_u64().unwrap_or(0);
-                if let Some(prompt) = self.prompts.get_mut(&id).filter(|prompt| prompt.client == client && prompt.answer.is_none()) {
-                    if let Some(expected_token) = prompt.upload_token.as_deref() {
-                        match msg.get("value") {
-                            Some(serde_json::Value::Null) if prompt.cancelable => {
-                                prompt.answer = Some(Value::Null);
-                            }
-                            Some(serde_json::Value::String(tok)) => {
-                                if crate::prompt_upload::tokens_eq(expected_token, tok) {
-                                    if let Some(rel_path) = crate::prompt_upload::take_uploaded(id, tok) {
-                                        prompt.answer = Some(Value::Resource(ResourceFile::Filesystem(rel_path.into())));
-                                    }
-                                }
-                            }
-                            _ => {}
-                        }
-                    } else if prompt.is_color {
-                        match msg.get("value") {
-                            Some(serde_json::Value::Null) if prompt.cancelable => {
-                                prompt.answer = Some(Value::Null);
-                            }
-                            Some(serde_json::Value::String(value)) => {
-                                prompt.answer = Some(
-                                    crate::natives::normalize_prompt_hex_color(value)
-                                        .map(|hex| Value::str(&hex))
-                                        .unwrap_or(Value::Null),
-                                );
-                            }
-                            _ => {}
-                        }
-                    } else {
-                        match msg.get("value") {
-                            Some(serde_json::Value::Null) if prompt.cancelable => prompt.answer = Some(Value::Null),
-                            Some(serde_json::Value::String(value)) => {
-                                let answer: String = value.chars().take(4096).collect();
-                                if prompt.choices.is_empty() || prompt.choices.contains(&answer) {
-                                    prompt.answer = Some(Value::str(&answer));
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-                return;
             }
             Some("topic") => {
                 // A link clicked in a browse() window: "?src=[0x..]&a=b" or "byond://?...".
@@ -2969,6 +2974,55 @@ world/maxz = 1
         vm.handle_input(client, &msg.to_string());
         let stored = vm.wingets.get(&42).and_then(|(_, v)| v.as_ref()).unwrap();
         assert_eq!(stored.get("native_result").and_then(|v| v.as_str()), Some(long_macros.as_str()));
+    }
+
+    #[test]
+    fn winget_and_prompt_reply_accepted_without_mob_and_denied_upload() {
+        let mut vm = test_vm(r#"
+world/maxx = 5
+world/maxy = 5
+world/maxz = 1
+world/var/pre_wg = "unset"
+/client/New()
+    world.pre_wg = winget(src, "default.*", "command")
+    ..()
+"#);
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let client = vm.connect(
+            &Login { key: "Tester".into(), locale: "en".into(), token: String::new(), cid: String::new(), address: "127.0.0.1".into(), view_delta: false },
+            crate::net::WsOut::from_native_channel(tx),
+        );
+        // Native winget() before ..() (no mob / no initial view) returns "" immediately without blocking.
+        vm.tick();
+        let pre_wg = vm.get_var(&Value::Ref(vm.world), "pre_wg").unwrap();
+        assert_eq!(vm.flat(&pre_wg).as_ref(), "");
+
+        // Detach mob: winget_reply and denied non-cancelable prompt_reply must still be delivered.
+        vm.obj_mut(client).unwrap().vars.insert_sym(crate::interp::sym::MOB, Value::Null);
+        assert!(vm.client_mob(client).is_none());
+
+        vm.wingets.insert(77, (client, None));
+        vm.handle_input(client, &json!({"t": "winget_reply", "id": 77, "values": {"native_result": "ok"}}).to_string());
+        assert_eq!(
+            vm.wingets.get(&77).and_then(|(_, v)| v.as_ref()).and_then(|m| m.get("native_result")).and_then(|v| v.as_str()),
+            Some("ok")
+        );
+
+        let prompt_id = 88u64;
+        vm.prompts.insert(prompt_id, super::PromptState {
+            client,
+            choices: Vec::new(),
+            cancelable: false,
+            is_color: false,
+            upload_token: Some("tok_88".into()),
+            answer: None,
+        });
+        // Normal cancel without `denied: true` is rejected when allow_null == false.
+        vm.handle_input(client, &json!({"t": "prompt_reply", "id": prompt_id, "value": null}).to_string());
+        assert!(vm.prompts.get(&prompt_id).and_then(|p| p.answer.as_ref()).is_none());
+        // AllowUpload denial (`denied: true`) resolves non-cancelable file prompt to Value::Null.
+        vm.handle_input(client, &json!({"t": "prompt_reply", "id": prompt_id, "value": null, "denied": true}).to_string());
+        assert!(matches!(vm.prompts.get(&prompt_id).and_then(|p| p.answer.as_ref()), Some(Value::Null)));
     }
 
     #[test]

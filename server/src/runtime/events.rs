@@ -145,6 +145,37 @@ pub(super) fn dispatch<'a>(
                 }
                 Some("input:native_ready")
             }
+            net::NetEvent::CheckNativeUpload {
+                conn,
+                filename,
+                file_len,
+                on_decision,
+            } => {
+                if let Some(&client) = conns.get(&conn) {
+                    vm.top_level(move |vm| {
+                        let allowed = match vm.call_proc(
+                            value::Value::Ref(client),
+                            "AllowUpload",
+                            vec![
+                                (None, value::Value::str(&filename)),
+                                (None, value::Value::Num(file_len as f32)),
+                            ],
+                            value::Value::Null,
+                        ) {
+                            Ok(val) => val.truthy(),
+                            Err(err) => {
+                                vm.report(&err);
+                                false
+                            }
+                        };
+                        on_decision(allowed);
+                        Ok(value::Value::Null)
+                    });
+                } else {
+                    on_decision(false);
+                }
+                Some("input:check_native_upload")
+            }
             net::NetEvent::Admission { conn, denial } => 'arm: {
                 // A sleeping IsBanned can finish after the socket has closed.
                 let Some((login, out, ckey, local)) = pending.remove(&conn) else {

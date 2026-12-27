@@ -227,6 +227,7 @@ pub fn run(config: BridgeConfig) -> anyhow::Result<()> {
                 }
             }
             NetEvent::Admission { .. } | NetEvent::CheckNativeLogin { .. } | NetEvent::NativeReady { .. } => {}
+            NetEvent::CheckNativeUpload { on_decision, .. } => on_decision(false),
             NetEvent::Mapping { reply, .. } => {
                 let _ = reply.send((503, json!({"ok": false, "error": "mapping bridge unavailable"})));
             }
