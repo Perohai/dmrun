@@ -4,7 +4,7 @@ use crate::gc::TemporaryRoots;
 use crate::interp::{err, CallArgs, Frame, Kind, Place, RtResult, Vm};
 use crate::value::{Key, ObjId, Value};
 use serde_json::{json, Value as Json};
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, LazyCell, RefCell};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
@@ -1405,9 +1405,11 @@ impl Vm {
         let Some(dir) = dir else {
             return Ok(clear_userdata.then_some(Value::Null));
         };
-        let executable = std::env::current_exe().ok();
-        let host32 = configured_host(Architecture::I686, executable.as_deref());
-        let host64 = configured_host(Architecture::Host, executable.as_deref());
+        // Discover workers only if this call needs one. Keep the results local so
+        // the next call still observes changes to the executable directory.
+        let executable = LazyCell::new(|| std::env::current_exe().ok());
+        let host32 = LazyCell::new(|| configured_host(Architecture::I686, executable.as_deref()));
+        let host64 = LazyCell::new(|| configured_host(Architecture::Host, executable.as_deref()));
         if clear_userdata && host32.is_none() && host64.is_none() {
             return Ok(Some(Value::Null));
         }
@@ -1432,11 +1434,11 @@ impl Vm {
             ..Default::default()
         })?;
         let (host, variable) = match arch {
-            Architecture::I686 => (host32, "DMRUN_EXTENSION_HOST"),
-            Architecture::Host => (host64, "DMRUN_EXTENSION_HOST64"),
+            Architecture::I686 => (host32.as_deref(), "DMRUN_EXTENSION_HOST"),
+            Architecture::Host => (host64.as_deref(), "DMRUN_EXTENSION_HOST64"),
         };
         if let Some(host) = host {
-            let session = self.extension_session(&path, &host)?;
+            let session = self.extension_session(&path, host)?;
             return self.invoke_extension(&path, &session, abi, args, &usr, execute);
         }
         #[cfg(target_os = "linux")]
