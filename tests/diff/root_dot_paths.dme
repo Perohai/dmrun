@@ -1,0 +1,20 @@
+// A type-qualified proc macro can take the root as its type.
+#define PROC_NAME(TYPE, X) nameof(##TYPE.proc/##X)
+
+/proc/root_probe()
+	return "global"
+
+/datum/proc/root_probe()
+	return "local"
+
+/verb/root_verb()
+
+/datum/proc/check_paths()
+	var/p = /.proc/root_probe
+	world.log << "[p] [p == /proc/root_probe] [call(p)()] [PROC_NAME(/, root_probe)]"
+	world.log << "[.proc/root_probe] [/.verb/root_verb] [/.datum]"
+
+/world/New()
+	var/datum/d = new
+	d.check_paths()
+	del world

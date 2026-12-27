@@ -661,6 +661,11 @@ impl Parser<'_> {
             while self.at_punct(Punctuation::Slash) && matches!(self.next_token(), Token::Ident(_, _) | Token::Punct(Punctuation::Slash)) {
                 self.advance();
             }
+            // A dot at the root (e.g. /.proc/name) still starts at the
+            // root, even when a proc of the same name exists on src.
+            if self.at_punct(Punctuation::TightDot) && matches!(self.next_token(), Token::Ident(_, _)) {
+                self.advance();
+            }
         }
         let mut path = Vec::new();
         if let Some((name, _)) = self.take_ident() {
