@@ -66,12 +66,26 @@ try {
       await filter.waitFor();
       // Exercise real line boxes in Chromium. A measuring wrapper must not
       // impose a minimum height on a nested span, even under fractional zoom.
-      await page.locator('#maptext').evaluate(el => { el.style.zoom = '2.5'; });
-      const reply = once(measurements, 'reply', { signal: AbortSignal.timeout(5000) });
-      post({ t: 'measure', id: 81, width: 112, style: '',
-        text: '<span style="color:red"><span style="line-height:6px">aa<br>bb</span></span>' });
-      assert.deepEqual(await reply, [{ t: 'measure_reply', id: 81, width: 112, height: 12 }]);
-      await page.locator('#maptext').evaluate(el => { el.style.zoom = ''; });
+      const layer = page.locator('#maptext');
+      const measure = async (id, text) => {
+        const reply = once(measurements, 'reply', { signal: AbortSignal.timeout(5000) });
+        post({ t: 'measure', id, width: 112, style: '', text });
+        const [packet] = await reply;
+        assert.equal(packet.id, id);
+        assert.equal(packet.width, 112);
+        assert.ok(packet.height > 0);
+        return packet.height;
+      };
+      // Compare logical heights on the same system, independent of which
+      // fallback font the browser uses for Cyrillic or Chinese.
+      const text = '<span style="font-size:10px">Привет<br>你好</span>';
+      await layer.evaluate(el => { el.style.zoom = '1'; });
+      const normal = await measure(80, text);
+      await layer.evaluate(el => { el.style.zoom = '2.5'; });
+      assert.equal(await measure(81, text), normal);
+      assert.equal(await measure(82,
+        '<span style="color:red"><span style="line-height:6px">aa<br>bb</span></span>'), 12);
+      await layer.evaluate(el => { el.style.zoom = ''; });
       await page.evaluate(value => window.dmrunNativeShell.setSidebarWidth(value), side);
       assert.ok(await button.getAttribute('aria-label'));
       assert.ok(await filter.getAttribute('aria-label'));
