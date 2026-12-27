@@ -163,25 +163,27 @@ async function scenario(watch) {
     assert.equal(bad.ok,false,JSON.stringify(bad));
     assert.ok(bad.errors.join().includes('game.dm'));
     await query('v2');
+    // Dynamic type-tree, parent_type, var removal/addition, and proc changes now reload live!
+    if (!watch) file('macros.dm','#ifdef FIXTURE\n#define VALUE(X) X\n#endif\n');
     const v3 = game('v3').replace('parent_type = /obj/base','parent_type = /obj/other')
-      .replace('var/old_field','var/new_field')+'/obj/brand_new\n';
+      .replace('var/old_field','var/new_field = "hot"')+'/obj/brand_new\n';
     file('game.dm',v3);
     if (!watch) child.kill('SIGUSR1');
-    await wait(()=>log.includes('new type /obj/brand_new'),'watch or SIGUSR1');
-    // Atomic hot-reload keeps v2 active whenever unsupported structural changes require a reboot.
-    await query('v2');
-    const report = await run('reload',['game.dm']);
-    assert.equal(report.procs_reloaded,0,JSON.stringify(report));
-    for (const name of ['old_field','parent_type','brand_new']) assert.match(report.needs_reboot.join(),new RegExp(name));
-    // Supported structural addition (new constant-initialized var) + proc update reloads cleanly.
-    if (!watch) file('macros.dm','#ifdef FIXTURE\n#define VALUE(X) X\n#endif\n');
-    file('game.dm',game('v3')+'    var/new_field = "hot"\n');
-    const clean = await run('reload',['game.dm']);
-    assert.ok(clean.ok && clean.needs_reboot.length===0 && clean.vars_reloaded>=(watch ? 0 : 1),JSON.stringify(clean));
+    await wait(()=>log.includes('"types_added":1') && log.includes('"types_reparented":1'),'watch or SIGUSR1');
+    await query('v3');
     const statusRes = await fetch(base+'/admin/hot-reload/status',{headers:watch?{}:{Authorization:'Bearer fixture-secret'}});
     assert.equal(statusRes.status,200);
     const reloadStatus = await statusRes.json();
-    assert.ok(reloadStatus.ok && reloadStatus.total_vars_reloaded >= 1,JSON.stringify(reloadStatus));
+    assert.ok(reloadStatus.ok && !reloadStatus.needs_reboot_pending && reloadStatus.total_vars_reloaded >= 2,JSON.stringify(reloadStatus));
+    // Protected builtin reparent still reports needs_reboot without poisoning sibling proc reloads,
+    // and reverting clears needs_reboot_pending cleanly.
+    file('game.dm',game('v3_partial')+'    var/new_field = "hot"\n/obj\n    parent_type = /datum\n');
+    const partial = await run('reload',['game.dm']);
+    assert.ok(partial.ok && partial.needs_reboot.some(s=>s.includes('/obj/parent_type')),JSON.stringify(partial));
+    await query('v3_partial');
+    file('game.dm',game('v3')+'    var/new_field = "hot"\n');
+    const clean = await run('reload',['game.dm']);
+    assert.ok(clean.ok && clean.needs_reboot.length===0,JSON.stringify(clean));
     await query('v3');
     const meta = async () => (await fetch(base+'/meta/art.dmi')).json();
     const oldMeta = await meta();
