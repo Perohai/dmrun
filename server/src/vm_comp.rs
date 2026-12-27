@@ -77,6 +77,7 @@ struct CompProc<'a> {
     owner_ty: NodeIndex,
     proc_idx: usize,
     pname: &'static str,
+    proc_assigns_src: bool,
     slot_syms: Vec<Sym>,
     slot_types: Vec<Option<NodeIndex>>,
     typed_slots: HashMap<(Sym, Option<NodeIndex>), u16>,
@@ -206,12 +207,13 @@ impl BlockCtx {
 }
 
 impl<'a> CompProc<'a> {
-    fn new(vm: &'a mut Vm, owner_ty: NodeIndex, proc_idx: usize, pname: &'static str) -> Self {
+    fn new(vm: &'a mut Vm, owner_ty: NodeIndex, proc_idx: usize, pname: &'static str, proc_assigns_src: bool) -> Self {
         Self {
             vm,
             owner_ty,
             proc_idx,
             pname,
+            proc_assigns_src,
             slot_syms: Vec::new(),
             slot_types: Vec::new(),
             typed_slots: HashMap::default(),
@@ -292,17 +294,13 @@ impl<'a> CompProc<'a> {
     fn collect_local_names_stmt(&mut self, stmt: &'static Statement) {
         match stmt {
             Statement::Var(v) => {
-                if !v.var_type.flags.is_static() {
-                    let sym = self.vm.intern(v.name.as_str());
-                    self.any_local_syms.insert(sym);
-                }
+                let sym = self.vm.intern(v.name.as_str());
+                self.any_local_syms.insert(sym);
             }
             Statement::Vars(vs) => {
                 for v in vs.iter() {
-                    if !v.var_type.flags.is_static() {
-                        let sym = self.vm.intern(v.name.as_str());
-                        self.any_local_syms.insert(sym);
-                    }
+                    let sym = self.vm.intern(v.name.as_str());
+                    self.any_local_syms.insert(sym);
                 }
             }
             Statement::ForList(fl) => {
@@ -477,6 +475,10 @@ impl<'a> CompProc<'a> {
         if sym.0 < 256 {
             flags |= FIELD_IC_LOW_SYM;
         }
+        let not_const = !self.vm.is_const_member_sym(sym);
+        if not_const {
+            flags |= FIELD_IC_NOT_CONST;
+        }
         if !self.vm.static_member_names.contains(&sym) {
             if !crate::vm_exec::is_special_field_sym(sym) {
                 flags |= FIELD_IC_PLAIN_READ;
@@ -485,11 +487,158 @@ impl<'a> CompProc<'a> {
                 flags |= FIELD_IC_PLAIN_WRITE;
                 if crate::interp::converts_on_write(sym) {
                     flags |= FIELD_IC_CONVERTS;
+                } else if not_const
+                    && !crate::interp::VarStore::is_visual_sym(sym)
+                    && !crate::interp::VarStore::is_light_sym(sym)
+                {
+                    flags |= FIELD_IC_PURE_DATA;
                 }
             }
         }
         self.field_ics.push(FieldIC::new(sym, flags));
         idx
+    }
+
+    /// True iff bare identifier `name` (`sym`) is statically proven to resolve to a plain
+    /// writable instance variable on `self.src` (declared on `owner_ty` or an ancestor,
+    /// not shadowed by any local/param/proc-static/global/type-static/special name,
+    /// not declared `var/const` on `owner_ty`'s chain, and `src` is never reassigned).
+    fn is_provably_self_plain_writable_ident(&self, bctx: &BlockCtx, sym: Sym, name: &str) -> bool {
+        let root = self.vm.tree.root().index();
+        if self.owner_ty == root
+            || self.proc_assigns_src
+            || bctx.ambiguous.contains(&sym)
+            || bctx.bound_locals.contains_key(&sym)
+            || bctx.bound_statics.contains_key(&sym)
+            || self.any_local_syms.contains(&sym)
+            || self.vm.global_decl_names.contains(&sym)
+            || self.vm.static_member_names.contains(&sym)
+            || matches!(
+                sym,
+                sym::DOT
+                    | sym::SRC
+                    | sym::USR
+                    | sym::ARGS
+                    | sym::WORLD
+                    | sym::GLOBAL
+                    | sym::CALLEE
+                    | sym::CALLER
+                    | sym::VARS
+            )
+            || !crate::vm_exec::is_plain_writable_field_sym(sym)
+            || sym == self.vm.sym_anchored
+        {
+            return false;
+        }
+        let mut cur = Some(self.owner_ty);
+        let mut declared = false;
+        while let Some(t) = cur.filter(|t| *t != root) {
+            if let Some(var) = self.vm.ty(t).vars.get(name) {
+                declared = true;
+                if let Some(decl) = &var.declaration {
+                    if decl.var_type.flags.is_const() || decl.var_type.flags.is_static() {
+                        return false;
+                    }
+                    break;
+                }
+            }
+            if !self.vm.hot_var_types.is_empty() {
+                if let Some(h) = self.vm.hot_var_decls.get(&(t, sym)) {
+                    if h.is_static {
+                        return false;
+                    }
+                    declared = true;
+                    break;
+                }
+            }
+            cur = self.vm.ty(t).parent_type_index();
+        }
+        declared
+    }
+
+    /// True iff an unscoped call `name(...)` inside `self.owner_ty` is statically guaranteed
+    /// to resolve to global `/proc/name` (or global native) and can never hit a member proc.
+    fn can_devirtualize_unscoped_to_global(&self, name: &str, sym: Sym) -> bool {
+        let root = self.vm.tree.root().index();
+        // Fast path: no non-root type anywhere defines `sym` as a member proc or builtin method.
+        if !self.vm.member_proc_names.contains(&sym) && !self.vm.builtin_method_names.contains(&sym) {
+            return true;
+        }
+        // If another type defines member proc `sym`, we can only devirtualize inside a
+        // non-root owner type whose `src` is never reassigned, and only when neither
+        // `owner_ty`, its ancestors, nor any of its subtypes define `name`.
+        if self.owner_ty == root || self.proc_assigns_src {
+            return false;
+        }
+        if !self.vm.root_user_procs.contains_key(&sym) {
+            return false;
+        }
+        if self.vm.find_proc_sym(self.owner_ty, sym).is_some() {
+            return false;
+        }
+        let range = &self.vm.caches.subtree_ranges[self.owner_ty.index()];
+        if range.end.saturating_sub(range.start) > 1024 {
+            return false;
+        }
+        let mut stack: Vec<NodeIndex> = self.vm.caches.children[self.owner_ty.index()].clone();
+        while let Some(sub) = stack.pop() {
+            if self.vm.tree[sub].procs.contains_key(name)
+                || (!self.vm.hot_proc_chains.is_empty() && self.vm.hot_proc_chains.contains_key(&(sub, sym)))
+            {
+                return false;
+            }
+            stack.extend(self.vm.caches.children[sub.index()].iter().copied());
+        }
+        true
+    }
+
+    /// True iff evaluating `cond` (whose bytecode is `ops`) can neither push expression roots
+    /// nor invoke DM code nor queue GC candidates, so `StmtEnd` after `JumpIfFalse` is a no-op.
+    fn cond_is_root_and_gc_free(&self, bctx: &BlockCtx, cond: &Expression, ops: &[Op]) -> bool {
+        let numeric_expr = is_provably_numeric_expr(bctx, self.vm, cond);
+        ops.iter().all(|&op| match op {
+            Op::LoadNull
+            | Op::LoadNum(_)
+            | Op::LoadConst(_)
+            | Op::LoadSlot(_)
+            | Op::LoadSrc
+            | Op::LoadUsr
+            | Op::LoadWorld
+            | Op::LoadGlobalObj
+            | Op::LoadDot
+            | Op::LoadInstanceVar(_)
+            | Op::Eq
+            | Op::NotEq
+            | Op::Not
+            | Op::Jump(_)
+            | Op::JumpIfFalse(_)
+            | Op::JumpIfFalseKeep(_)
+            | Op::JumpIfTrueKeep(_)
+            | Op::JumpIfNullKeep(_) => true,
+            Op::GetField(ic) | Op::LoadSelfField(ic) | Op::LoadSlotField(_, ic) => {
+                (self.field_ics[ic as usize].flags & FIELD_IC_PLAIN_READ) != 0
+            }
+            Op::Add
+            | Op::Sub
+            | Op::Mul
+            | Op::Div
+            | Op::Mod
+            | Op::FloatMod
+            | Op::BitAnd
+            | Op::BitOr
+            | Op::BitXor
+            | Op::LShift
+            | Op::RShift
+            | Op::Less
+            | Op::Greater
+            | Op::LessEq
+            | Op::GreaterEq
+            | Op::LessOrGreater
+            | Op::Neg
+            | Op::BitNot
+            | Op::KeepExprRoot => numeric_expr,
+            _ => false,
+        })
     }
 
     fn add_call_ic(&mut self, name: &str) -> u32 {
@@ -752,6 +901,8 @@ impl<'a> CompProc<'a> {
                 let saved_statics = bctx.bound_statics.clone();
                 let saved_types = bctx.lexical_types.clone();
                 let mut always_taken = false;
+                let has_else = else_arm.is_some();
+                let mut last_arm_needs_false_stmt_end = false;
                 for (arm_i, (cond, block)) in arms.iter().enumerate() {
                     bctx.bound_locals = saved.clone();
                     bctx.bound_statics = saved_statics.clone();
@@ -779,15 +930,27 @@ impl<'a> CompProc<'a> {
                         bctx.locs.push(cond.location);
                         bctx.emit(Op::Stmt(cond_loc_idx));
                     }
+                    let cond_start = bctx.code.len();
                     self.emit_expr(bctx, &cond.elem)?;
                     let jf = bctx.emit(Op::JumpIfFalse(0));
-                    bctx.emit(Op::StmtEnd);
+                    let cond_gc_free = self.cond_is_root_and_gc_free(bctx, &cond.elem, &bctx.code[cond_start..jf]);
+                    if !cond_gc_free {
+                        bctx.emit(Op::StmtEnd);
+                    }
                     self.compile_block_body(bctx, block)?;
-                    let jend = bctx.emit(Op::Jump(0));
-                    exit_jumps.push(jend);
-                    let next_pc = bctx.code.len();
-                    bctx.patch_jump(jf, next_pc);
-                    bctx.emit(Op::StmtEnd);
+                    if !has_else && arm_i + 1 == arms.len() {
+                        let next_pc = bctx.code.len();
+                        bctx.patch_jump(jf, next_pc);
+                        last_arm_needs_false_stmt_end = !cond_gc_free;
+                    } else {
+                        let jend = bctx.emit(Op::Jump(0));
+                        exit_jumps.push(jend);
+                        let next_pc = bctx.code.len();
+                        bctx.patch_jump(jf, next_pc);
+                        if !cond_gc_free {
+                            bctx.emit(Op::StmtEnd);
+                        }
+                    }
                 }
                 bctx.bound_locals = saved.clone();
                 bctx.bound_statics = saved_statics.clone();
@@ -800,6 +963,9 @@ impl<'a> CompProc<'a> {
                 let end_pc = bctx.code.len();
                 for j in exit_jumps {
                     bctx.patch_jump(j, end_pc);
+                }
+                if last_arm_needs_false_stmt_end {
+                    bctx.emit(Op::StmtEnd);
                 }
                 bctx.bound_locals = saved;
                 bctx.bound_statics = saved_statics;
@@ -2061,6 +2227,17 @@ impl<'a> CompProc<'a> {
                             }
                         }
                         if !rhs_implied {
+                            if self.is_provably_self_plain_writable_ident(bctx, sym, name.as_str()) {
+                                let ic = self.add_field_ic(name.as_str());
+                                self.emit_expr(bctx, rhs)?;
+                                if discard {
+                                    bctx.emit(Op::StoreSelfField(ic));
+                                } else {
+                                    bctx.emit(Op::LoadSrc);
+                                    bctx.emit(Op::SetField(ic));
+                                }
+                                return Ok(());
+                            }
                             let si = self.intern_sym(name.as_str());
                             self.emit_expr(bctx, rhs)?;
                             bctx.emit(if discard { Op::StoreIdent(si) } else { Op::StoreIdentKeep(si) });
@@ -2094,6 +2271,18 @@ impl<'a> CompProc<'a> {
                         && !matches!(sym, sym::DOT | sym::SRC | sym::USR)
                         && !matches!(op, AssignOp::Assign | AssignOp::AndAssign | AssignOp::OrAssign)
                     {
+                        if self.is_provably_self_plain_writable_ident(bctx, sym, name.as_str()) {
+                            let ic = self.add_field_ic(name.as_str());
+                            if let Ok(ic16) = u16::try_from(ic) {
+                                self.emit_expr(bctx, rhs)?;
+                                bctx.emit(if discard {
+                                    Op::SelfFieldCompoundPop(ic16, op)
+                                } else {
+                                    Op::SelfFieldCompound(ic16, op)
+                                });
+                                return Ok(());
+                            }
+                        }
                         let si = self.intern_sym(name.as_str());
                         if let Ok(si16) = u16::try_from(si) {
                             let is_global = !bctx.ambiguous.contains(&sym) && self.global_before_subtype_field(sym);
@@ -3469,6 +3658,11 @@ impl<'a> CompProc<'a> {
                 bctx.emit(Op::CallBuiltinSlice(pack_u24_u8(si, args.len() as u8)));
                 return Ok(());
             }
+            if self.can_devirtualize_unscoped_to_global(name, sym) {
+                let ic = self.add_global_call_ic(name);
+                bctx.emit(Op::CallGlobalPos(pack_u24_u8(ic, args.len() as u8)));
+                return Ok(());
+            }
             let ic = self.add_unscoped_call_ic(name);
             bctx.emit(Op::CallUnscopedPos(pack_u24_u8(ic, args.len() as u8)));
             return Ok(());
@@ -3568,6 +3762,41 @@ fn is_provably_numeric_range_ident(bctx: &BlockCtx, vm: &Vm, e: &Expression) -> 
     bctx.numeric_range_vars.contains(&sym)
         && !bctx.ambiguous.contains(&sym)
         && !bctx.bound_statics.contains_key(&sym)
+}
+
+fn is_provably_numeric_expr(bctx: &BlockCtx, vm: &Vm, e: &Expression) -> bool {
+    match e {
+        Expression::Base { term, follow } => {
+            let base_num = match &term.elem {
+                Term::Int(_) | Term::Float(_) => true,
+                Term::Expr(inner) => is_provably_numeric_expr(bctx, vm, inner),
+                Term::Ident(name) => vm.sym_opt(name.as_str()).is_some_and(|sym| {
+                    bctx.numeric_range_vars.contains(&sym)
+                        && !bctx.ambiguous.contains(&sym)
+                        && !bctx.bound_statics.contains_key(&sym)
+                }),
+                _ => false,
+            };
+            base_num
+                && follow.iter().all(|f| {
+                    matches!(
+                        f.elem,
+                        Follow::Unary(UnaryOp::Neg | UnaryOp::Not | UnaryOp::BitNot)
+                    )
+                })
+        }
+        Expression::BinaryOp { op, lhs, rhs } => {
+            !matches!(op, BinaryOp::In | BinaryOp::To)
+                && is_provably_numeric_expr(bctx, vm, lhs)
+                && is_provably_numeric_expr(bctx, vm, rhs)
+        }
+        Expression::TernaryOp { cond, if_, else_ } => {
+            is_provably_numeric_expr(bctx, vm, cond)
+                && is_provably_numeric_expr(bctx, vm, if_)
+                && is_provably_numeric_expr(bctx, vm, else_)
+        }
+        Expression::AssignOp { .. } => false,
+    }
 }
 
 fn expr_mentions_ident(e: &Expression, target: &str) -> bool {
@@ -4289,6 +4518,68 @@ fn is_direct_consumer_2(op: Op) -> bool {
     )
 }
 
+#[inline]
+fn consumer_pop_count(op: Op, field_ics: &[FieldIC]) -> Option<usize> {
+    if is_direct_consumer_2(op) {
+        return Some(2);
+    }
+    match op {
+        Op::CallProcPos(packed) => Some(1 + unpack_u24_u8(packed).1),
+        Op::CallGlobalPos(packed) | Op::CallUnscopedPos(packed) | Op::CallBuiltinSlice(packed) => {
+            Some(unpack_u24_u8(packed).1)
+        }
+        Op::CallNative(_, argc) | Op::CallSelfPos(argc) => Some(argc as usize),
+        Op::CallParentPos(argc) if argc != 0xFF => Some(argc as usize),
+        Op::FieldCompound(_) => Some(2),
+        Op::StoreSelfField(ic) if (field_ics[ic as usize].flags & FIELD_IC_PLAIN_WRITE) != 0 => Some(1),
+        Op::SelfFieldCompound(ic, _) | Op::SelfFieldCompoundPop(ic, _)
+            if (field_ics[ic as usize].flags & FIELD_IC_PLAIN_WRITE) != 0 =>
+        {
+            Some(1)
+        }
+        Op::SetIndex
+        | Op::SetIndexPop
+        | Op::SetVarsIndex
+        | Op::SetVarsIndexPop
+        | Op::IndexCompound(_)
+        | Op::InRange => Some(3),
+        Op::MakeListPos(n) => Some(n as usize),
+        _ => None,
+    }
+}
+
+/// True iff a `KeepExprRoot` at `read` can be elided because every op between `read`
+/// and the consumer that pops the kept value is provably GC-free (no DM code, no GC).
+fn is_dead_keep_expr_root(code: &[Op], target: &[bool], field_ics: &[FieldIC], read: usize) -> bool {
+    let mut pushed = 0usize;
+    let limit = (read + 1 + 16).min(code.len());
+    let mut p = read + 1;
+    while p < limit {
+        if target[p] {
+            return false;
+        }
+        let next = code[p];
+        if matches!(next, Op::KeepExprRoot) {
+            p += 1;
+            continue;
+        }
+        if is_pure_non_gc_load(next) {
+            pushed += 1;
+            p += 1;
+            continue;
+        }
+        if matches!(next, Op::Not) && pushed >= 1 {
+            p += 1;
+            continue;
+        }
+        if let Some(pop_n) = consumer_pop_count(next, field_ics) {
+            return pushed < pop_n;
+        }
+        return false;
+    }
+    false
+}
+
 fn mark_targets(code: &mut [Op], handlers: &mut [TryHandlerSpec], tables: &mut [SwitchTable]) -> Vec<bool> {
     let mut target = vec![false; code.len() + 1];
     for op in code.iter_mut() {
@@ -4303,7 +4594,7 @@ fn remap_targets(code: &mut [Op], handlers: &mut [TryHandlerSpec], tables: &mut 
     }
 }
 
-fn fuse_block(code: &mut Vec<Op>, handlers: &mut [TryHandlerSpec], tables: &mut [SwitchTable]) {
+fn fuse_block(code: &mut Vec<Op>, handlers: &mut [TryHandlerSpec], tables: &mut [SwitchTable], field_ics: &[FieldIC]) {
     // Pass 1: primary instruction fusions (fields, compare-jumps, local inc/const, iterators).
     {
         let target = mark_targets(code, handlers, tables);
@@ -4319,6 +4610,10 @@ fn fuse_block(code: &mut Vec<Op>, handlers: &mut [TryHandlerSpec], tables: &mut 
                     (Op::LoadSlot(slot), Op::GetField(ic)) => Some(Op::LoadSlotField(slot, ic)),
                     (Op::LoadSrc, Op::GetField(ic)) => Some(Op::LoadSelfField(ic)),
                     (Op::LoadSrc, Op::SetFieldPop(ic)) => Some(Op::StoreSelfField(ic)),
+                    (Op::LoadSrc, Op::FieldCompound(packed)) => {
+                        let (ic, aop) = unpack_slot_op(packed);
+                        Some(Op::SelfFieldCompound(ic as u16, aop))
+                    }
                     (Op::LoadSlot(slot), Op::JumpIfFalse(pc)) => Some(Op::SlotJumpIfFalse(slot, pc)),
                     (Op::LoadSrc, Op::CallProcPos(ic)) if ic >> 24 == 0 => Some(Op::SelfMethod0(ic)),
                     (Op::LoadSlot(slot), Op::CallProcPos(ic)) if ic >> 24 == 0 => Some(Op::SlotMethod0(slot, ic)),
@@ -4361,13 +4656,7 @@ fn fuse_block(code: &mut Vec<Op>, handlers: &mut [TryHandlerSpec], tables: &mut 
         while read < code.len() {
             offsets[read] = write as u32;
             let op = code[read];
-            if matches!(op, Op::KeepExprRoot)
-                && read + 2 < code.len()
-                && !target[read + 1]
-                && !target[read + 2]
-                && is_pure_non_gc_load(code[read + 1])
-                && is_direct_consumer_2(code[read + 2])
-            {
+            if matches!(op, Op::KeepExprRoot) && is_dead_keep_expr_root(code, &target, field_ics, read) {
                 read += 1;
                 continue;
             }
@@ -4393,6 +4682,7 @@ fn fuse_block(code: &mut Vec<Op>, handlers: &mut [TryHandlerSpec], tables: &mut 
                     (Op::LoadSlot(slot), Op::KeepExprRoot) => Some(Op::LoadSlotRoot(slot)),
                     (Op::GetField(ic), Op::KeepExprRoot) => Some(Op::GetFieldRoot(ic)),
                     (Op::LoadSlotField(slot, ic), Op::Add) => Some(Op::AddSlotField(slot, ic)),
+                    (Op::SelfFieldCompound(ic, aop), Op::Pop) => Some(Op::SelfFieldCompoundPop(ic, aop)),
                     (Op::StmtEnd, Op::Stmt(loc)) => Some(Op::NextStmt(loc)),
                     (Op::Pop, Op::StmtEnd) => Some(Op::PopStmtEnd),
                     _ => None,
@@ -4426,7 +4716,8 @@ fn compile_proc(
     pv: &'static ProcValue,
 ) -> CResult<CProc> {
     let code = pv.code.as_ref().ok_or(Unsupported("missing body"))?;
-    let mut comp = CompProc::new(vm, ty, idx, pname);
+    let proc_assigns_src = block_mutates_ident(code, "src");
+    let mut comp = CompProc::new(vm, ty, idx, pname, proc_assigns_src);
     let mut param_defaults = Vec::new();
     let mut param_has_code = false;
     let mut initial_bound = HashMap::default();
@@ -4447,7 +4738,7 @@ fn compile_proc(
                 [Op::LoadConst(i)] => Some(ParamDefault::Literal(comp.consts[*i as usize].value())),
                 _ => {
                     ctx.emit(Op::ReturnDefault);
-                    fuse_block(&mut ctx.code, &mut comp.try_handlers, &mut comp.switch_tables);
+                    fuse_block(&mut ctx.code, &mut comp.try_handlers, &mut comp.switch_tables, &comp.field_ics);
                     Some(ParamDefault::Code(CBlock {
                         code: CodeBuf::from_boxed(ctx.code.into_boxed_slice()),
                         locs: ctx.locs.into_boxed_slice(),
@@ -4491,15 +4782,22 @@ fn compile_proc(
         }
     }
 
-    fuse_block(&mut bctx.code, &mut comp.try_handlers, &mut comp.switch_tables);
+    fuse_block(&mut bctx.code, &mut comp.try_handlers, &mut comp.switch_tables, &comp.field_ics);
     let spawns: Box<[CBlock]> = comp
         .spawns
         .into_iter()
         .map(|(mut code, locs)| {
-            fuse_block(&mut code, &mut comp.try_handlers, &mut comp.switch_tables);
+            fuse_block(&mut code, &mut comp.try_handlers, &mut comp.switch_tables, &comp.field_ics);
             CBlock { code: CodeBuf::from_boxed(code.into_boxed_slice()), locs: locs.into_boxed_slice() }
         })
         .collect();
+
+    let is_operator_dot_src = matches!(
+        pname,
+        "operator+=" | "operator-=" | "operator*=" | "operator/=" | "operator%=" | "operator%%="
+            | "operator|=" | "operator&=" | "operator^=" | "operator<<=" | "operator>>="
+            | "operator:=" | "operator++" | "operator--"
+    );
 
     let pure_leaf = pv.parameters.iter().all(|p| p.default.is_none())
         && spawns.is_empty()
@@ -4562,10 +4860,124 @@ fn compile_proc(
             )
         });
 
+    let pure_numeric_leaf = pure_leaf
+        && bctx.code.iter().all(|op| {
+            matches!(
+                op,
+                Op::LoadNum(_)
+                    | Op::LoadSlot(_)
+                    | Op::LoadDot
+                    | Op::StoreDot
+                    | Op::StoreDotPop
+                    | Op::LoadInstanceVar(_)
+                    | Op::Add
+                    | Op::Sub
+                    | Op::Mul
+                    | Op::Div
+                    | Op::BitAnd
+                    | Op::BitOr
+                    | Op::BitXor
+                    | Op::Eq
+                    | Op::NotEq
+                    | Op::Less
+                    | Op::Greater
+                    | Op::LessEq
+                    | Op::GreaterEq
+                    | Op::Neg
+                    | Op::Not
+                    | Op::Pop
+                    | Op::Jump(_)
+                    | Op::SlotJumpIfFalse(_, _)
+                    | Op::NotJumpIfFalse(_)
+                    | Op::JumpIfFalse(_)
+                    | Op::JumpIfFalseKeep(_)
+                    | Op::JumpIfTrueKeep(_)
+                    | Op::JumpIfEq(_)
+                    | Op::JumpIfNotEq(_)
+                    | Op::JumpIfNotLess(_)
+                    | Op::JumpIfNotLessEq(_)
+                    | Op::JumpIfNotGreater(_)
+                    | Op::JumpIfNotGreaterEq(_)
+                    | Op::Stmt(_)
+                    | Op::StmtEnd
+                    | Op::NextStmt(_)
+                    | Op::PopNextStmt(_)
+                    | Op::PopStmtEnd
+                    | Op::Ret
+                    | Op::RetVoid
+            )
+        });
+
     let field_getter = match bctx.code.as_slice() {
         [Op::Stmt(_), Op::LoadInstanceVar(i), Op::Ret, Op::RetVoid] if fixed_params == 0 => Some(comp.syms[*i as usize].0),
         _ => None,
     };
+
+    let leaf_mutator = if !is_operator_dot_src
+        && !param_has_code
+        && pv.parameters.iter().all(|p| p.default.is_none() && p.name != "...")
+        && spawns.is_empty()
+        && comp.try_handlers.is_empty()
+        && comp.static_vars.is_empty()
+    {
+        let mutator_rhs = |op: Op| -> Option<MutatorRhs> {
+            match op {
+                Op::LoadSlot(s) if (s as usize) < fixed_params && s < u8::MAX as u16 => Some(MutatorRhs::Param(s as u8)),
+                Op::LoadNum(k) => Some(MutatorRhs::Const(k)),
+                _ => None,
+            }
+        };
+        let mutator_op = |aop: AssignOp| -> Option<MutatorOp> {
+            match aop {
+                AssignOp::AddAssign => Some(MutatorOp::Add),
+                AssignOp::SubAssign => Some(MutatorOp::Sub),
+                AssignOp::MulAssign => Some(MutatorOp::Mul),
+                _ => None,
+            }
+        };
+        match bctx.code.as_slice() {
+            [Op::Stmt(_), rhs_op, Op::StoreSelfField(ic), Op::StmtEnd, Op::RetVoid] => {
+                let ic16 = u16::try_from(*ic).ok();
+                ic16.and_then(|field_ic| {
+                    ((comp.field_ics[field_ic as usize].flags & FIELD_IC_PURE_DATA) != 0)
+                        .then(|| mutator_rhs(*rhs_op))
+                        .flatten()
+                        .map(|rhs| SimpleLeafMutator {
+                            field_ic,
+                            op: MutatorOp::Assign,
+                            rhs,
+                            return_new: false,
+                        })
+                })
+            }
+            [Op::Stmt(_), rhs_op, Op::SelfFieldCompoundPop(ic, aop), Op::StmtEnd, Op::RetVoid] => {
+                ((comp.field_ics[*ic as usize].flags & FIELD_IC_PURE_DATA) != 0)
+                    .then(|| mutator_rhs(*rhs_op).zip(mutator_op(*aop)))
+                    .flatten()
+                    .map(|(rhs, op)| SimpleLeafMutator {
+                        field_ic: *ic,
+                        op,
+                        rhs,
+                        return_new: false,
+                    })
+            }
+            [Op::Stmt(_), rhs_op, Op::SelfFieldCompound(ic, aop), Op::Ret, Op::RetVoid] => {
+                ((comp.field_ics[*ic as usize].flags & FIELD_IC_PURE_DATA) != 0)
+                    .then(|| mutator_rhs(*rhs_op).zip(mutator_op(*aop)))
+                    .flatten()
+                    .map(|(rhs, op)| SimpleLeafMutator {
+                        field_ic: *ic,
+                        op,
+                        rhs,
+                        return_new: true,
+                    })
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
+
     // Straight-line numeric helpers can use an unboxed stack. Reject loops,
     // arguments and anything that could call back into DM or inspect a frame.
     let numeric_leaf = fixed_params == 0 && field_getter.is_none() && bctx.code.len() <= 64
@@ -4601,9 +5013,12 @@ fn compile_proc(
         slot_syms: comp.slot_syms.into_boxed_slice(),
         slot_types: comp.slot_types.into_boxed_slice(),
         param_has_code,
+        is_operator_dot_src,
         pure_leaf,
+        pure_numeric_leaf,
         field_getter,
         numeric_leaf,
+        leaf_mutator,
         may_sleep,
         param_defaults: param_defaults.into_boxed_slice(),
         main: CBlock { code: CodeBuf::from_boxed(bctx.code.into_boxed_slice()), locs: bctx.locs.into_boxed_slice() },
@@ -4832,7 +5247,8 @@ fn analyze_block_may_sleep(
             | Op::Ret
             | Op::RetVoid => {}
 
-            Op::SetField(ic) | Op::SetFieldPop(ic) | Op::StoreSelfField(ic) => {
+            Op::SetField(ic) | Op::SetFieldPop(ic) | Op::StoreSelfField(ic)
+            | Op::StoreSelfFieldNumIC(ic) | Op::SetFieldPopNumIC(ic) => {
                 if is_hook_write_sym(field_ics[ic as usize].sym) {
                     flags |= MAY_SLEEP_DIRECT;
                 }
@@ -4855,9 +5271,16 @@ fn analyze_block_may_sleep(
                     flags |= MAY_SLEEP_OPERATOR;
                 }
             }
-            Op::FieldCompound(packed) => {
+            Op::FieldCompound(packed) | Op::FieldCompoundNumIC(packed) => {
                 let (ic_idx, _) = unpack_slot_op(packed);
                 if is_hook_write_sym(field_ics[ic_idx].sym) {
+                    flags |= MAY_SLEEP_DIRECT;
+                } else {
+                    flags |= MAY_SLEEP_OPERATOR;
+                }
+            }
+            Op::SelfFieldCompound(ic, _) | Op::SelfFieldCompoundPop(ic, _) | Op::SelfFieldCompoundPopNumIC(ic, _) => {
+                if is_hook_write_sym(field_ics[ic as usize].sym) {
                     flags |= MAY_SLEEP_DIRECT;
                 } else {
                     flags |= MAY_SLEEP_OPERATOR;
@@ -6977,6 +7400,497 @@ var/global/OUT = ""
             }
             assert!(vm.vm_stats.jit_compiled >= 3, "jit_compiled={}", vm.vm_stats.jit_compiled);
             assert!(vm.vm_stats.jit_calls >= 18, "jit_calls={}", vm.vm_stats.jit_calls);
+        });
+    }
+
+    #[test]
+    fn vm_opt_layout_invariants() {
+        assert_eq!(std::mem::size_of::<Value>(), 16);
+        assert_eq!(std::mem::size_of::<Option<Value>>(), 16);
+        assert_eq!(std::mem::size_of::<crate::interp::Obj>(), 80);
+        assert_eq!(std::mem::offset_of!(crate::interp::ObjPage, slots), 0);
+        assert_eq!(std::mem::size_of::<Op>(), 8);
+    }
+
+    #[test]
+    fn vm_opt_bare_ident_self_field_writes_and_shadowing_edge_cases() {
+        let src = r#"
+var/global/OUT = ""
+var/global/G_SHARED = 100
+
+/datum/base
+    var/n = 0
+    var/m = 10
+    var/const/C_LOCKED = 7
+    var/static/S_SHARED = 50
+    var/G_SHARED = 200
+    var/v_subconst = 3
+
+    proc/set_n(x)
+        n = x
+
+    proc/bump_n(x)
+        n += x
+
+    proc/ops_n(x)
+        n += x
+        n -= 2
+        n *= 3
+        n /= 2
+        n |= 1
+        n &= 255
+        n ^= 4
+        return n
+
+    proc/write_v_subconst(x)
+        v_subconst = x
+        v_subconst += 1
+
+    proc/shadow_param(n)
+        n = 99
+        n += 1
+        return n
+
+    proc/shadow_local()
+        var/n = 11
+        n = 22
+        n += 3
+        return n
+
+    proc/shadow_proc_static()
+        var/static/n = 5
+        n += 2
+        return n
+
+    proc/shadow_type_static()
+        S_SHARED = 60
+        S_SHARED += 5
+        return S_SHARED
+
+    proc/write_const_direct()
+        C_LOCKED = 99
+
+    proc/write_const_compound()
+        C_LOCKED += 1
+
+    proc/write_global_shadowed()
+        G_SHARED += 1
+        return G_SHARED
+
+    proc/div_zero()
+        n /= 0
+
+    proc/write_after_del()
+        var/datum/base/me = src
+        try
+            del(me)
+        catch
+            n = 123
+
+/datum/base/sub_const
+    var/const/v_subconst = 3
+
+/obj/special_tester
+    var/anchored = 0
+    var/plain_num = 1
+
+    proc/mutate_specials()
+        density = 5
+        pixel_x += 40000
+        dir = EAST
+        anchored = 1
+        plain_num += 4
+        return "[density],[pixel_x],[dir],[anchored],[plain_num]"
+
+/world/New()
+    var/datum/base/B = new
+    B.set_n(5)
+    B.bump_n(3)
+    B.bump_n(2)
+    var/r_ops = B.ops_n(4)
+    var/r_param = B.shadow_param(1)
+    var/r_local = B.shadow_local()
+    var/r_pstat = "[B.shadow_proc_static()],[B.shadow_proc_static()]"
+    var/r_tstat = B.shadow_type_static()
+    var/r_gsh = B.write_global_shadowed()
+
+    var/e_const1 = ""
+    var/e_const2 = ""
+    var/e_subconst = ""
+    var/e_div0 = ""
+    try { B.write_const_direct() } catch(var/exception/e) { e_const1 = e.name }
+    try { B.write_const_compound() } catch(var/exception/e) { e_const2 = e.name }
+    B.write_v_subconst(10)
+    var/datum/base/sub_const/SC = new
+    try { SC.write_v_subconst(10) } catch(var/exception/e) { e_subconst = e.name }
+    try { B.div_zero() } catch(var/exception/e) { e_div0 = e.name }
+
+    var/obj/special_tester/O = new
+    var/r_spec = O.mutate_specials()
+
+    var/datum/base/D = new
+    var/e_del = "ok"
+    try { D.write_after_del() } catch(var/exception/e) { e_del = e.name }
+
+    OUT = "[B.n]|[r_ops]|[r_param]|[r_local]|[r_pstat]|[r_tstat]|[r_gsh]|[G_SHARED]|[B.v_subconst]|[SC.v_subconst]|[e_const1]|[e_const2]|[e_subconst]|[e_div0]|[r_spec]|[e_del]"
+"#;
+        run_all_tiers(src, true, |vm, tier| {
+            assert_eq!(
+                get_global_str(vm, "OUT"),
+                "23|23|100|25|7,9|65|201|100|11|3|Cannot write to /datum/base/var/const/C_LOCKED|Cannot write to /datum/base/var/const/C_LOCKED|Cannot write to /datum/base/sub_const/var/const/v_subconst|Division by zero|1,32767,4,1,5|ok",
+                "tier={tier}"
+            );
+        });
+
+        // Verify bytecode emission & quickening directly.
+        with_quicken_override(true, || {
+            #[cfg(feature = "jit")]
+            let mut vm = with_jit_override(false, 64, || vm_for(src));
+            #[cfg(not(feature = "jit"))]
+            let mut vm = vm_for(src);
+
+            let cp_set = compile_type_proc(&mut vm, "/datum/base", "set_n");
+            assert!(cp_set.main.code.read_slice(|ops| ops.iter().any(|op| matches!(
+                op, Op::StoreSelfField(_) | Op::StoreSelfFieldNumIC(_)
+            ))), "bare-ident plain write must emit StoreSelfField");
+            assert!(!cp_set.main.code.read_slice(|ops| ops.iter().any(|op| matches!(
+                op, Op::StoreIdent(_) | Op::StoreIdentKeep(_)
+            ))));
+
+            let cp_bump = compile_type_proc(&mut vm, "/datum/base", "bump_n");
+            assert!(cp_bump.main.code.read_slice(|ops| ops.iter().any(|op| matches!(
+                op, Op::SelfFieldCompoundPop(_, AssignOp::AddAssign) | Op::SelfFieldCompoundPopNumIC(_, AssignOp::AddAssign)
+            ))), "bare-ident compound write must emit SelfFieldCompoundPop");
+            assert!(!cp_bump.main.code.read_slice(|ops| ops.iter().any(|op| matches!(op, Op::IdentCompound(_)))));
+
+            // Shadowed/static/const procs must NOT emit StoreSelfField/SelfFieldCompoundPop.
+            for pname in ["shadow_param", "shadow_local", "shadow_proc_static", "shadow_type_static", "write_const_direct", "write_const_compound"] {
+                let cp = compile_type_proc(&mut vm, "/datum/base", pname);
+                assert!(!cp.main.code.read_slice(|ops| ops.iter().any(|op| matches!(
+                    op,
+                    Op::StoreSelfField(_) | Op::StoreSelfFieldNumIC(_)
+                    | Op::SelfFieldCompound(_, _) | Op::SelfFieldCompoundPop(_, _) | Op::SelfFieldCompoundPopNumIC(_, _)
+                ))), "{pname} must not emit self-field write opcodes");
+            }
+        });
+    }
+
+    #[test]
+    fn vm_opt_hud_watchers_fast_gate_tracks_register_invalidate_and_reset() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        crate::interp::reset_huds();
+        assert!(crate::interp::hud_watchers_empty());
+
+        let mut vm = vm_for(r#"
+/datum/thing
+    var/n = 0
+    proc/bump(x)
+        n += x
+/world/New()
+    return
+"#);
+        let ty = vm.find_type("/datum/thing").unwrap();
+        let id = vm.instantiate(ty).unwrap();
+        // Promote `n` to `own` first so subsequent `bump` takes the frameless `try_update_own_num_slot` fast path.
+        vm.call_proc(Value::Ref(id), "bump", vec![(None, Value::Num(1.0))], Value::Null).unwrap();
+        assert!(crate::interp::hud_watchers_empty());
+
+        // Register a watcher on the datum's VarStore -> gate flips non-empty.
+        let valid = Rc::new(Cell::new(true));
+        vm.obj(id).unwrap().vars.watch_hud(&valid);
+        assert!(!crate::interp::hud_watchers_empty());
+        assert!(valid.get());
+
+        // Fast frameless numeric mutator write must still invalidate the HUD watcher AND re-arm empty gate.
+        vm.call_proc(Value::Ref(id), "bump", vec![(None, Value::Num(2.0))], Value::Null).unwrap();
+        assert!(!valid.get(), "HUD watcher must be invalidated by fast own-slot datum write");
+        assert!(crate::interp::hud_watchers_empty(), "empty HUD_WATCHERS map must re-arm fast gate");
+
+        // Explicit reset_huds() also resets the fast gate.
+        let valid2 = Rc::new(Cell::new(true));
+        vm.obj(id).unwrap().vars.watch_hud(&valid2);
+        assert!(!crate::interp::hud_watchers_empty());
+        crate::interp::reset_huds();
+        assert!(crate::interp::hud_watchers_empty());
+        assert_eq!(vm.get_var(&Value::Ref(id), "n").unwrap().as_num(), Some(3.0));
+    }
+
+    #[test]
+    fn vm_opt_devirtualize_unscoped_to_global_respects_subtype_overrides_and_src_reassign() {
+        let src = r#"
+var/global/OUT = ""
+
+/proc/only_global(x)
+    return x + 10
+
+/proc/shared_proc(x)
+    return "global:[x]"
+
+/proc/overridden_proc(x)
+    return "global_ov:[x]"
+
+/datum/unrelated
+    proc/shared_proc(x)
+        return "unrelated:[x]"
+
+/datum/clean
+    proc/call_both()
+        return "[only_global(5)]|[shared_proc(1)]"
+
+/datum/base
+    proc/call_ov()
+        return overridden_proc(7)
+
+/datum/base/child
+    proc/overridden_proc(x)
+        return "child_ov:[x]"
+
+/datum/reassigns_src
+    proc/call_after_reassign()
+        src = new /datum/unrelated()
+        return shared_proc(2)
+
+/world/New()
+    var/datum/clean/C = new
+    var/datum/base/B = new
+    var/datum/base/child/CH = new
+    var/datum/reassigns_src/R = new
+    OUT = "[C.call_both()]|[B.call_ov()]|[CH.call_ov()]|[R.call_after_reassign()]|[only_global(1)]"
+"#;
+        run_all_tiers(src, true, |vm, tier| {
+            assert_eq!(
+                get_global_str(vm, "OUT"),
+                "15|global:1|global_ov:7|child_ov:7|unrelated:2|11",
+                "tier={tier}"
+            );
+        });
+
+        let mut vm = vm_for(src);
+        // 1. /datum/clean/proc/call_both: both `only_global` and `shared_proc` must devirtualize to CallGlobalPos.
+        let cp_clean = compile_type_proc(&mut vm, "/datum/clean", "call_both");
+        let global_calls = cp_clean.main.code.read_slice(|ops| ops.iter().filter(|op| matches!(op, Op::CallGlobalPos(_))).count());
+        let unscoped_calls = cp_clean.main.code.read_slice(|ops| ops.iter().filter(|op| matches!(op, Op::CallUnscopedPos(_))).count());
+        assert_eq!(global_calls, 2, "clean proc must devirtualize both global calls");
+        assert_eq!(unscoped_calls, 0, "clean proc must emit zero CallUnscopedPos");
+
+        // 2. /datum/base/proc/call_ov: subtype /datum/base/child defines `overridden_proc` -> MUST NOT devirtualize!
+        let cp_base = compile_type_proc(&mut vm, "/datum/base", "call_ov");
+        assert!(cp_base.main.code.read_slice(|ops| ops.iter().any(|op| matches!(op, Op::CallUnscopedPos(_)))),
+            "subtype override must prevent devirtualization to CallGlobalPos");
+        assert!(!cp_base.main.code.read_slice(|ops| ops.iter().any(|op| matches!(op, Op::CallGlobalPos(_)))));
+
+        // 3. /datum/reassigns_src/proc/call_after_reassign: mutates `src` -> MUST NOT devirtualize `shared_proc`!
+        let cp_re = compile_type_proc(&mut vm, "/datum/reassigns_src", "call_after_reassign");
+        assert!(cp_re.main.code.read_slice(|ops| ops.iter().any(|op| matches!(op, Op::CallUnscopedPos(_)))),
+            "src reassignment must prevent devirtualizing proc name defined on another type");
+    }
+
+    #[test]
+    fn vm_opt_dead_keep_expr_root_elision_and_if_without_else_stmt_end() {
+        let src = r#"
+var/global/OUT = ""
+
+/datum/box
+    var/n = 0
+    proc/bump(x)
+        n += x
+
+/datum/holder
+    var/datum/box/b
+    proc/drop_and_val()
+        b = null
+        return 7
+    proc/call_with_gc_arg()
+        b = new /datum/box()
+        b.bump(drop_and_val())
+        return isnull(b)
+
+/proc/side_flag(x)
+    return x == 0
+
+/proc/hot_bench_shape()
+    var/datum/box/T = new
+    var/list/L = list()
+    var/s = 0
+    for(var/i = 1 to 200)
+        T.bump(1)
+        if(i % 100 == 0)
+            L += i
+        if(i % 50 == 0)
+            s += 1
+    if(side_flag(0))
+        s += 10
+    s += 1
+    var/ln = length(L)
+    return T.n + ln + s
+
+/world/New()
+    var/datum/holder/H = new
+    var/dropped = H.call_with_gc_arg()
+    OUT = "[hot_bench_shape()]|[dropped]"
+"#;
+        run_all_tiers(src, true, |vm, tier| {
+            assert_eq!(get_global_str(vm, "OUT"), "217|1", "tier={tier}");
+        });
+
+        let mut vm = vm_for(src);
+        let cp_hot = compile_global(&mut vm, "hot_bench_shape");
+        // `T.bump(1)` has a pure GC-free arg -> ZERO KeepExprRoot / LoadSlotRoot in `hot_bench_shape`.
+        assert!(
+            !cp_hot.main.code.read_slice(|ops| ops.iter().any(|op| matches!(op, Op::KeepExprRoot | Op::LoadSlotRoot(_)))),
+            "GC-free call args must elide KeepExprRoot / LoadSlotRoot"
+        );
+        // Neither pure numeric `if` nor impure `if` without `else` may jump to an unfused `Op::StmtEnd`.
+        cp_hot.main.code.read_slice(|ops| {
+            let mut branch_count = 0usize;
+            for &op in ops {
+                let target = match op {
+                    Op::JumpIfFalse(pc)
+                    | Op::JumpIfNotEq(pc)
+                    | Op::NeNumJump(pc)
+                    | Op::JumpIfEq(pc)
+                    | Op::EqNumJump(pc) => Some(pc as usize),
+                    _ => None,
+                };
+                if let Some(t) = target {
+                    branch_count += 1;
+                    assert!(
+                        !matches!(ops[t], Op::StmtEnd),
+                        "if-without-else false branch must never target an unfused StmtEnd (got {:?} at pc {t})",
+                        ops[t]
+                    );
+                }
+            }
+            assert!(branch_count >= 3, "expected at least 3 if-branches in hot_bench_shape");
+        });
+
+        // `b.bump(drop_and_val())` MUST keep its GC root on `b` across `drop_and_val()`.
+        let cp_gc = compile_type_proc(&mut vm, "/datum/holder", "call_with_gc_arg");
+        assert!(
+            cp_gc.main.code.read_slice(|ops| ops.iter().any(|op| matches!(
+                op, Op::KeepExprRoot | Op::LoadSlotRoot(_) | Op::GetFieldRoot(_)
+            ))),
+            "call with GC-capable argument must preserve receiver KeepExprRoot"
+        );
+    }
+
+    #[test]
+    fn vm_opt_frameless_leaf_mutator_inline_ranges_and_pure_leaf_jit_promotion() {
+        let src = r#"
+var/global/OUT = ""
+
+/datum/thing
+    var/n = 0
+    var/const/locked = 5
+    proc/bump(x)
+        n += x
+    proc/set_n(x)
+        n = x
+    proc/bump_ret(x)
+        return (n += x)
+    proc/inc_const()
+        n += 2
+    proc/bad_const(x)
+        locked += x
+
+/proc/add2(a, b)
+    return a + b
+
+/proc/boxes_overlap(ax1, ay1, ax2, ay2, bx1, by1, bx2, by2)
+    return ax1 <= bx2 && ax2 >= bx1 && ay1 <= by2 && ay2 >= by1
+
+/proc/deep_nested_ranges()
+    var/s = 0
+    for(var/a = 1 to 2)
+        for(var/b = 1 to 2)
+            for(var/c = 1 to 2)
+                for(var/d = 1 to 2)
+                    for(var/e = 1 to 2)
+                        for(var/f = 1 to 2)
+                            s += 1
+    var/caught = 0
+    try
+        for(var/i = 1 to 5)
+            for(var/j = 1 to 5)
+                if(i == 2 && j == 3)
+                    throw "stop"
+                caught += 1
+    catch(var/e)
+        caught += 100
+    return "[s],[caught]"
+
+/world/New()
+    var/datum/thing/T = new
+    for(var/i = 1 to 20)
+        T.bump(1)
+    T.inc_const()
+    var/r_ret = T.bump_ret(3)
+    T.set_n(40)
+    T.bump(2)
+    // Ephemeral unreferenced receiver: GC verify ensures frameless mutator still queues candidates.
+    (new /datum/thing()).bump(1)
+    // Non-numeric fallback parity (text + null).
+    var/datum/thing/S = new
+    S.set_n("hi")
+    S.bump("_ok")
+    var/datum/thing/U = new
+    U.bump(null)
+    // Deleted src fallback.
+    var/datum/thing/Dead = new
+    del(Dead)
+    var/e_del = ""
+    try { Dead.bump(1) } catch(var/exception/e) { e_del = "del_err" }
+    // Const var rejection.
+    var/e_const = ""
+    try { T.bad_const(1) } catch(var/exception/e) { e_const = "const_err" }
+
+    var/sum = 0
+    var/hits = 0
+    for(var/k = 1 to 20)
+        sum = add2(sum, k)
+        if(boxes_overlap(0, 0, 10, 10, k - 5, 0, k, 5))
+            hits += 1
+    var/str_add = add2("a", "b")
+    OUT = "[T.n]|[r_ret]|[S.n]|[U.n]|[e_del]|[e_const]|[sum]|[hits]|[str_add]|[deep_nested_ranges()]"
+"#;
+        run_all_tiers(src, true, |vm, tier| {
+            assert_eq!(
+                get_global_str(vm, "OUT"),
+                "42|25|hi_ok|0|del_err|const_err|210|15|ab|64,107",
+                "tier={tier}"
+            );
+        });
+
+        // Verify SimpleLeafMutator detection, unboxed pure_numeric_leaf, and >12-op pure_leaf JIT promotion.
+        #[cfg(feature = "jit")]
+        with_jit_override(true, 4, || {
+            let mut vm = vm_for(src);
+            for name in ["bump", "set_n", "bump_ret", "inc_const"] {
+                let cp = compile_type_proc(&mut vm, "/datum/thing", name);
+                assert!(cp.leaf_mutator.is_some(), "{name} must detect SimpleLeafMutator");
+            }
+            let cp_const = compile_type_proc(&mut vm, "/datum/thing", "bad_const");
+            assert!(cp_const.leaf_mutator.is_none(), "var/const write must not detect SimpleLeafMutator");
+
+            let cp_add = compile_global(&mut vm, "add2");
+            assert!(cp_add.pure_leaf && cp_add.pure_numeric_leaf);
+            assert!(cp_add.call_count.get() >= 20, "frameless pure_leaf must bump call_count");
+
+            let cp_box = compile_global(&mut vm, "boxes_overlap");
+            assert!(cp_box.pure_leaf && cp_box.pure_numeric_leaf);
+            assert!(cp_box.main.code.len() > 12, "boxes_overlap must have > 12 ops");
+            assert_eq!(
+                cp_box.jit_state.get(),
+                JIT_STATE_READY,
+                "larger pure_leaf (> 12 ops) must promote to Cranelift JIT"
+            );
+
+            // Verify JIT invalidation hook resets jit_state & jit_code_ptr cleanly.
+            vm.invalidate_all_jit();
+            assert_eq!(cp_box.jit_state.get(), JIT_STATE_UNCOMPILED);
+            assert_eq!(cp_box.jit_code_ptr.get(), 0);
         });
     }
 }

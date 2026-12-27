@@ -90,21 +90,42 @@ pub const FIELD_IC_PLAIN_READ: u8 = 1 << 0;
 pub const FIELD_IC_PLAIN_WRITE: u8 = 1 << 1;
 pub const FIELD_IC_LOW_SYM: u8 = 1 << 2;
 pub const FIELD_IC_CONVERTS: u8 = 1 << 3;
+/// True when no type in the ObjectTree declares `sym` as `var/const`.
+pub const FIELD_IC_NOT_CONST: u8 = 1 << 4;
+/// True when `sym` is plain-writable, non-const, non-converting, non-visual, and non-light.
+pub const FIELD_IC_PURE_DATA: u8 = 1 << 5;
 
 #[derive(Debug)]
 pub struct FieldIC {
     /// Interned `TypeDefaults::syms.as_ptr() as usize` keys (`0` = empty slot).
     pub syms_ptrs: [usize; 4],
     pub slots: [u16; 4],
+    /// Monomorphic `OwnVars::layout_raw_word()` cache (`0` = unpopulated) for in-place own-slot writes.
+    pub own_layout_word: usize,
     pub sym: Sym,
+    /// Slot index inside `own.vals` corresponding to `own_layout_word` (`u16::MAX` = unpopulated).
+    pub own_slot: u16,
     pub flags: u8,
 }
 
-const _: () = assert!(std::mem::size_of::<FieldIC>() == 48);
+const _: () = assert!(std::mem::size_of::<FieldIC>() == 56);
 
 impl FieldIC {
     pub fn new(sym: Sym, flags: u8) -> Self {
-        Self { syms_ptrs: [0; 4], slots: [u16::MAX; 4], sym, flags }
+        Self {
+            syms_ptrs: [0; 4],
+            slots: [u16::MAX; 4],
+            own_layout_word: 0,
+            sym,
+            own_slot: u16::MAX,
+            flags,
+        }
+    }
+
+    #[inline(always)]
+    pub fn set_own_cache(&mut self, layout_word: usize, slot: u16) {
+        self.own_layout_word = layout_word;
+        self.own_slot = slot;
     }
 
     #[inline]
@@ -433,6 +454,8 @@ pub enum Op {
     GlobalCompound(u32),
     IdentCompound(u32),
     FieldCompound(u32),
+    SelfFieldCompound(u16, AssignOp),
+    SelfFieldCompoundPop(u16, AssignOp),
     IndexCompound(u8),
     PlaceSlot(u16),
     PlaceIdent(u32),
@@ -677,6 +700,10 @@ pub enum Op {
     LoadSlotFieldNumIC(u16, u32),
     AddSlotFieldNumIC(u16, u32),
     LoadSelfFieldNumIC(u32),
+    StoreSelfFieldNumIC(u32),
+    SetFieldPopNumIC(u32),
+    SelfFieldCompoundPopNumIC(u16, AssignOp),
+    FieldCompoundNumIC(u32),
 
     // Exit
     ReturnDefault,
@@ -919,6 +946,30 @@ impl ParentEntryCell {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub enum MutatorRhs {
+    Param(u8),
+    Const(f32),
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum MutatorOp {
+    Assign,
+    Add,
+    Sub,
+    Mul,
+}
+
+/// Compile-time descriptor for a frameless pure-data scalar mutator proc
+/// (e.g., `/datum/thing/proc/bump(x) { n += x }` or `set_x(v) { x = v }`).
+#[derive(Clone, Copy, Debug)]
+pub struct SimpleLeafMutator {
+    pub field_ic: u16,
+    pub op: MutatorOp,
+    pub rhs: MutatorRhs,
+    pub return_new: bool,
+}
+
 #[derive(Debug)]
 pub struct CProc {
     pub version: &'static dm::objtree::ProcValue,
@@ -930,9 +981,14 @@ pub struct CProc {
     pub slot_syms: Box<[Sym]>,
     pub slot_types: Box<[Option<NodeIndex>]>,
     pub param_has_code: bool,
+    /// Precomputed `operator_defaults_dot_to_src(pname)` to avoid per-call string matching.
+    pub is_operator_dot_src: bool,
     pub pure_leaf: bool,
+    /// True if `pure_leaf` ops can execute on an unboxed `[f32; 8]` stack when inputs are numeric.
+    pub pure_numeric_leaf: bool,
     pub field_getter: Option<Sym>,
     pub numeric_leaf: bool,
+    pub leaf_mutator: Option<SimpleLeafMutator>,
     /// Bitmask of `MAY_SLEEP_*` flags computed statically from bytecode.
     pub may_sleep: u8,
     pub param_defaults: Box<[Option<ParamDefault>]>,
@@ -995,6 +1051,22 @@ impl CProc {
         } else {
             self.deopt_count.set(self.deopt_count.get().saturating_add(1));
         }
+    }
+
+    #[inline]
+    pub fn invalidate_jit(&self) {
+        self.jit_state.set(JIT_STATE_UNCOMPILED);
+        self.jit_code_ptr.set(0);
+        self.jit_bailouts.set(0);
+    }
+
+    pub fn has_global_call_ic_for(&self, names: &crate::fast::HashSet<&'static str>) -> bool {
+        for i in 0..self.global_call_ics.len() {
+            if self.global_call_ics.read(i, |ic| names.contains(ic.name)) {
+                return true;
+            }
+        }
+        false
     }
 
     pub fn clear_call_ics_for(&self, names: &crate::fast::HashSet<&'static str>) {

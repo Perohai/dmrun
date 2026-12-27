@@ -408,8 +408,7 @@ impl OwnVars {
         &self.layout
     }
 
-    #[cfg(feature = "jit")]
-    #[inline]
+    #[inline(always)]
     pub(crate) fn layout_raw_word(&self) -> usize {
         // SAFETY: `Rc<VarLayout>` is a single pointer-sized thin handle (`NonNull<RcBox<VarLayout>>`).
         const _: () = assert!(std::mem::size_of::<Rc<VarLayout>>() == std::mem::size_of::<usize>());
@@ -557,13 +556,67 @@ impl VarStore {
         layout.lookup(k).map(|i| unsafe { &*self.own.vals.add(i) })
     }
 
-    #[cfg(feature = "jit")]
     #[inline]
     pub(crate) fn lookup_own_slot(&self, k: Sym) -> Option<usize> {
         if self.own_mask & VarLayout::bit(k) == 0 {
             return None;
         }
         self.own.layout.lookup(k)
+    }
+
+    /// Monomorphic-IC fast path for pure-data (non-visual, non-light, non-converting)
+    /// in-place numeric updates on an existing own `Value::Num` slot.
+    ///
+    /// Guards both `layout_raw_word == cached_layout` AND `keys.get(cached_slot) == Some(&k)`
+    /// (preventing ABA/out-of-bounds access if a `VarLayout` was evicted and its address reused).
+    #[inline(always)]
+    pub(crate) fn try_update_own_num_slot(
+        &mut self,
+        k: Sym,
+        cached_layout: usize,
+        cached_slot: usize,
+        op: impl FnOnce(f32) -> f32,
+    ) -> Option<f32> {
+        if self.own.layout_raw_word() != cached_layout {
+            return None;
+        }
+        if self.own.layout.keys.get(cached_slot) != Some(&k) {
+            return None;
+        }
+        // SAFETY: `cached_slot < self.own.layout.keys.len()`, and `0..keys.len()`
+        // are all initialized in `self.own.vals`.
+        let slot = unsafe { &mut *self.own.vals.add(cached_slot) };
+        let Value::Num(n) = slot else {
+            return None;
+        };
+        let next = op(*n);
+        *n = next;
+        if self.rev & 1 == 0 {
+            self.bump_rev();
+        }
+        Some(next)
+    }
+
+    /// In-place numeric update at a verified `own` slot index (`slot < own.len()`),
+    /// for pure-data (non-visual, non-light, non-converting) fields.
+    #[inline(always)]
+    pub(crate) fn try_update_own_num_at(
+        &mut self,
+        slot_idx: usize,
+        op: impl FnOnce(f32) -> f32,
+    ) -> Option<f32> {
+        debug_assert!(slot_idx < self.own.len());
+        // SAFETY: caller verified `slot_idx < self.own.len()`.
+        let slot = unsafe { &mut *self.own.vals.add(slot_idx) };
+        let Value::Num(n) = slot else {
+            return None;
+        };
+        let next = op(*n);
+        *n = next;
+        if self.rev & 1 == 0 {
+            self.bump_rev();
+        }
+        Some(next)
     }
 
     #[cfg(feature = "jit")]
@@ -1651,7 +1704,14 @@ const _: () = assert!(std::mem::size_of::<Obj>() == 80);
 thread_local! {
     static HUD_WATCHERS: std::cell::RefCell<crate::fast::HashMap<usize, Vec<std::rc::Weak<std::cell::Cell<bool>>>>> =
         Default::default();
+    static HUD_WATCHERS_NONEMPTY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
+
+#[inline(always)]
+pub(crate) fn hud_watchers_empty() -> bool {
+    !HUD_WATCHERS_NONEMPTY.get()
+}
+
 impl VarStore {
     pub(crate) fn watch_hud(&self, valid: &Rc<std::cell::Cell<bool>>) {
         HUD_WATCHERS.with_borrow_mut(|all| {
@@ -1659,21 +1719,36 @@ impl VarStore {
             watchers.retain(|w| w.strong_count() != 0);
             watchers.push(Rc::downgrade(valid));
         });
+        HUD_WATCHERS_NONEMPTY.set(true);
     }
+
+    #[inline]
     pub(crate) fn invalidate_huds(&self) {
+        if hud_watchers_empty() {
+            return;
+        }
+        self.invalidate_huds_slow();
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn invalidate_huds_slow(&self) {
         HUD_WATCHERS.with_borrow_mut(|all| {
-            if !all.is_empty() {
-                if let Some(watchers) = all.remove(&(self as *const _ as usize)) {
-                    for flag in watchers.into_iter().filter_map(|w| w.upgrade()) {
-                        flag.set(false);
-                    }
+            if let Some(watchers) = all.remove(&(self as *const _ as usize)) {
+                for flag in watchers.into_iter().filter_map(|w| w.upgrade()) {
+                    flag.set(false);
                 }
+            }
+            if all.is_empty() {
+                HUD_WATCHERS_NONEMPTY.set(false);
             }
         });
     }
 }
+
 pub(crate) fn reset_huds() {
     HUD_WATCHERS.with_borrow_mut(|all| all.clear());
+    HUD_WATCHERS_NONEMPTY.set(false);
 }
 
 static LIGHT_REV: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -1825,7 +1900,9 @@ pub(crate) struct LiveFrame {
 }
 
 thread_local! {
-    static NEXT_FRAME: std::cell::Cell<u64> = const { std::cell::Cell::new(1) };
+    // Disjoint high-bit ID space for standalone `Frame::new` calls without `&mut Vm`,
+    // preventing any collision with `Vm::frame_seq` (which uses bit 63 = 0).
+    static NEXT_FRAME: std::cell::Cell<u64> = const { std::cell::Cell::new((1u64 << 63) + 1) };
 }
 
 impl Frame {
@@ -1837,8 +1914,8 @@ impl Frame {
         })
     }
 
-    #[inline]
-    pub fn new(src: Value, usr: Value) -> Frame {
+    #[inline(always)]
+    pub(crate) fn new_with_id(src: Value, usr: Value, id: u64) -> Frame {
         Frame {
             src,
             usr,
@@ -1853,9 +1930,14 @@ impl Frame {
             declared_mask: 0,
             proc: None,
             implied: None,
-            id: Self::next_id(),
+            id,
             cold: None,
         }
+    }
+
+    #[inline]
+    pub fn new(src: Value, usr: Value) -> Frame {
+        Self::new_with_id(src, usr, Self::next_id())
     }
 
     #[inline(always)]
@@ -2738,6 +2820,8 @@ pub struct Vm {
     pub(crate) call_stack: Vec<(NodeIndex, &'static str)>,
     /// Live proc call frames in progress, outermost first.
     pub(crate) frame_stack: Vec<LiveFrame>,
+    /// Monotonic frame sequence counter (bit 63 = 0) replacing TLS `NEXT_FRAME` on hot VM calls.
+    pub(crate) frame_seq: u64,
     /// Cached lowest (z, y, x) turf coords per area for O(1) `area.x/y/z` reads.
     pub(crate) area_var_coords_cache: RefCell<HashMap<ObjId, (i32, i32, i32)>>,
     /// Placed movables with non-default bounds, avoiding full-world scans on `world.maxz++`.
@@ -2817,6 +2901,8 @@ pub struct Vm {
     /// Bytecode VM state and compiled proc cache (`DMRUN_VM=off` disables compilation).
     pub(crate) vm_enabled: bool,
     pub(crate) user_proc_names: HashSet<Sym>,
+    /// Proc names defined on at least one non-root type (user or hot-reloaded).
+    pub(crate) member_proc_names: HashSet<Sym>,
     pub(crate) builtin_method_names: HashSet<Sym>,
     /// Root global user procs: `(proc_idx, &'static str, proc_entry_id_or_max)`.
     pub(crate) root_user_procs: HashMap<Sym, (usize, &'static str, u32)>,
@@ -2892,6 +2978,19 @@ pub(crate) fn emit_world_log_sink(sink: &Option<std::cell::RefCell<Vec<String>>>
 }
 
 impl Vm {
+    #[inline(always)]
+    pub(crate) fn next_frame_id(&mut self) -> u64 {
+        let id = self.frame_seq;
+        self.frame_seq = id + 1;
+        id
+    }
+
+    #[inline(always)]
+    pub(crate) fn new_frame(&mut self, src: Value, usr: Value) -> Frame {
+        let id = self.next_frame_id();
+        Frame::new_with_id(src, usr, id)
+    }
+
     #[inline]
     pub(crate) fn emit_world_log(&self, line: &str) {
         emit_world_log_sink(&self.log_sink, line);
@@ -2952,9 +3051,9 @@ pub(crate) struct Caches {
     /// (type, proc name) -> the type and index of its most derived definition.
     procs: std::cell::RefCell<HashMap<(NodeIndex, Sym), Option<(NodeIndex, usize)>>>,
     /// Direct subtypes of each type (by index).
-    children: Vec<Vec<NodeIndex>>,
+    pub(crate) children: Vec<Vec<NodeIndex>>,
     /// Inheritance forms a forest. Each subtree occupies one preorder interval.
-    subtree_ranges: Vec<std::ops::Range<u32>>,
+    pub(crate) subtree_ranges: Vec<std::ops::Range<u32>>,
     kinds: Vec<Kind>,
     /// Only immutable literal defaults and missing fields may be reused.
     initial_literals: HashMap<(NodeIndex, Sym), Option<Value>>,

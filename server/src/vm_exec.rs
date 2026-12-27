@@ -76,11 +76,73 @@ enum IterState {
     Ids { items: Vec<ObjId>, idx: usize },
 }
 
+const INLINE_RANGES_CAP: usize = 4;
+
 #[derive(Clone, Copy, Debug)]
 struct RangeState {
     cur: f32,
     end: f32,
     step: f32,
+}
+
+/// Inline stack of up to 4 nested `for(var/i = a to b)` range states so common loops
+/// never touch TLS `BLOCK_STATES` or heap-allocate a `BlockState`.
+struct InlineRanges {
+    inline: [RangeState; INLINE_RANGES_CAP],
+    len: usize,
+    overflow: Vec<RangeState>,
+}
+
+impl InlineRanges {
+    #[inline(always)]
+    fn new() -> Self {
+        Self {
+            inline: [RangeState { cur: 0.0, end: 0.0, step: 0.0 }; INLINE_RANGES_CAP],
+            len: 0,
+            overflow: Vec::new(),
+        }
+    }
+
+    #[inline(always)]
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline(always)]
+    fn push(&mut self, state: RangeState) {
+        if self.len < INLINE_RANGES_CAP {
+            self.inline[self.len] = state;
+        } else {
+            self.overflow.push(state);
+        }
+        self.len += 1;
+    }
+
+    #[inline(always)]
+    fn last_mut(&mut self) -> &mut RangeState {
+        debug_assert!(self.len > 0);
+        if self.len <= INLINE_RANGES_CAP {
+            &mut self.inline[self.len - 1]
+        } else {
+            self.overflow.last_mut().unwrap()
+        }
+    }
+
+    #[inline(always)]
+    fn pop_n(&mut self, n: usize) {
+        let target = self.len.saturating_sub(n);
+        self.truncate(target);
+    }
+
+    #[inline(always)]
+    fn truncate(&mut self, target: usize) {
+        if target < self.len {
+            if self.len > INLINE_RANGES_CAP {
+                self.overflow.truncate(target.saturating_sub(INLINE_RANGES_CAP));
+            }
+            self.len = target;
+        }
+    }
 }
 
 #[derive(Default)]
@@ -89,7 +151,6 @@ struct BlockState {
     places: Vec<Place>,
     implied_types: Vec<Option<dm::objtree::NodeIndex>>,
     iters: Vec<IterState>,
-    ranges: Vec<RangeState>,
     switch_vals: Vec<((usize, usize, usize), Value)>,
     scope_marks: Vec<(usize, usize, usize)>,
     interp_marks: Vec<(usize, usize, usize)>,
@@ -128,7 +189,6 @@ impl Drop for BlockLease {
             + allocated(&state.places)
             + allocated(&state.implied_types)
             + allocated(&state.iters)
-            + allocated(&state.ranges)
             + allocated(&state.switch_vals)
             + allocated(&state.scope_marks)
             + allocated(&state.interp_marks)
@@ -138,7 +198,6 @@ impl Drop for BlockLease {
         state.places.clear();
         state.implied_types.clear();
         state.iters.clear();
-        state.ranges.clear();
         state.switch_vals.clear();
         state.scope_marks.clear();
         state.interp_marks.clear();
@@ -297,6 +356,32 @@ pub(crate) fn is_special_field_sym(sym: Sym) -> bool {
     )
 }
 
+const PLAIN_DATUM_DISALLOWED_FLAGS: u16 = tflags::IMAGE
+    | tflags::DM_FILTER
+    | tflags::PIXLOC
+    | tflags::VECTOR
+    | tflags::MATRIX
+    | tflags::SAVEFILE
+    | tflags::PARTICLES
+    | tflags::GENERATOR
+    | tflags::ICON
+    | tflags::MUTABLE_APPEARANCE;
+
+#[inline(always)]
+fn apply_pure_num_assign(cur: f32, rhs: f32, op: Option<AssignOp>) -> Option<f32> {
+    match op {
+        None => Some(rhs),
+        Some(AssignOp::AddAssign) => Some(cur + rhs),
+        Some(AssignOp::SubAssign) => Some(cur - rhs),
+        Some(AssignOp::MulAssign) => Some(cur * rhs),
+        Some(AssignOp::DivAssign) if rhs != 0.0 => Some(cur / rhs),
+        Some(AssignOp::BitAndAssign) => Some(bits::and(cur, rhs)),
+        Some(AssignOp::BitOrAssign) => Some(bits::or(cur, rhs)),
+        Some(AssignOp::BitXorAssign) => Some(bits::xor(cur, rhs)),
+        _ => None,
+    }
+}
+
 #[inline]
 pub(crate) fn is_plain_writable_field_sym(sym: Sym) -> bool {
     !is_special_field_sym(sym)
@@ -356,11 +441,195 @@ impl Vm {
         })
     }
 
+    /// Unboxed `[f32; 8]` speculative fast path for `pure_numeric_leaf` procs:
+    /// avoids `[Value::Null; 8]` init/drop overhead when all inputs and intermediates are `Num`.
+    #[inline]
+    fn pure_leaf_num_result(&self, cp: &CProc, src: &Value, pos: &[Value]) -> Option<(Value, u64)> {
+        cp.main.code.read_slice(|code| {
+            let mut stack = [0.0f32; 8];
+            let mut dot: Option<f32> = None;
+            let (mut sp, mut pc, mut statements) = (0usize, 0usize, 0u64);
+            while let Some(&op) = code.get(pc) {
+                pc += 1;
+                match op {
+                    Op::LoadNum(n) => {
+                        if sp >= stack.len() { return None; }
+                        stack[sp] = n;
+                        sp += 1;
+                    }
+                    Op::LoadSlot(s) => {
+                        if sp >= stack.len() { return None; }
+                        let Value::Num(n) = pos.get(s as usize)? else { return None };
+                        stack[sp] = *n;
+                        sp += 1;
+                    }
+                    Op::LoadDot => {
+                        if sp >= stack.len() { return None; }
+                        stack[sp] = dot?;
+                        sp += 1;
+                    }
+                    Op::StoreDot => {
+                        if sp == 0 { return None; }
+                        dot = Some(stack[sp - 1]);
+                    }
+                    Op::StoreDotPop => {
+                        sp = sp.checked_sub(1)?;
+                        dot = Some(stack[sp]);
+                    }
+                    Op::LoadInstanceVar(i) => {
+                        if sp >= stack.len() { return None; }
+                        let Value::Ref(id) = src else { return None };
+                        let o = self.obj(*id)?;
+                        if o.kind == Kind::World
+                            || self.has_type_flag(o.ty, tflags::PIXLOC | tflags::SAVEFILE | tflags::VECTOR)
+                        {
+                            return None;
+                        }
+                        let Value::Num(n) = o.vars.get_sym(cp.syms[i as usize].0)? else { return None };
+                        stack[sp] = *n;
+                        sp += 1;
+                    }
+                    Op::Add | Op::AddNum | Op::Sub | Op::SubNum | Op::Mul | Op::MulNum | Op::Div | Op::DivNum
+                    | Op::BitAnd | Op::BitAndNum | Op::BitOr | Op::BitOrNum | Op::BitXor | Op::BitXorNum => {
+                        sp = sp.checked_sub(2)?;
+                        let (a, b) = (stack[sp], stack[sp + 1]);
+                        stack[sp] = match op {
+                            Op::Add | Op::AddNum => a + b,
+                            Op::Sub | Op::SubNum => a - b,
+                            Op::Mul | Op::MulNum => a * b,
+                            Op::Div | Op::DivNum if b != 0.0 => a / b,
+                            Op::BitAnd | Op::BitAndNum => bits::and(a, b),
+                            Op::BitOr | Op::BitOrNum => bits::or(a, b),
+                            Op::BitXor | Op::BitXorNum => bits::xor(a, b),
+                            _ => return None,
+                        };
+                        sp += 1;
+                    }
+                    Op::Eq | Op::NotEq | Op::Less | Op::Greater | Op::LessEq | Op::GreaterEq => {
+                        sp = sp.checked_sub(2)?;
+                        let (a, b) = (stack[sp], stack[sp + 1]);
+                        let hit = match op {
+                            Op::Eq => a == b,
+                            Op::NotEq => a != b,
+                            Op::Less => a < b,
+                            Op::Greater => a > b,
+                            Op::LessEq => a <= b,
+                            _ => a >= b,
+                        };
+                        stack[sp] = if hit { 1.0 } else { 0.0 };
+                        sp += 1;
+                    }
+                    Op::Neg => {
+                        if sp == 0 { return None; }
+                        stack[sp - 1] = -stack[sp - 1];
+                    }
+                    Op::Not => {
+                        if sp == 0 { return None; }
+                        stack[sp - 1] = if stack[sp - 1] == 0.0 { 1.0 } else { 0.0 };
+                    }
+                    Op::Jump(target) => {
+                        let target = target as usize;
+                        if target <= pc { return None; }
+                        pc = target;
+                    }
+                    Op::SlotJumpIfFalse(s, target) => {
+                        let target = target as usize;
+                        if target <= pc { return None; }
+                        let Value::Num(n) = pos.get(s as usize)? else { return None };
+                        if *n == 0.0 { pc = target; }
+                    }
+                    Op::JumpIfFalse(target) => {
+                        let target = target as usize;
+                        if target <= pc { return None; }
+                        sp = sp.checked_sub(1)?;
+                        if stack[sp] == 0.0 { pc = target; }
+                    }
+                    Op::NotJumpIfFalse(target) => {
+                        let target = target as usize;
+                        if target <= pc { return None; }
+                        sp = sp.checked_sub(1)?;
+                        if stack[sp] != 0.0 { pc = target; }
+                    }
+                    Op::JumpIfFalseKeep(target) => {
+                        let target = target as usize;
+                        if target <= pc || sp == 0 { return None; }
+                        if stack[sp - 1] == 0.0 {
+                            pc = target;
+                        } else {
+                            sp -= 1;
+                        }
+                    }
+                    Op::JumpIfTrueKeep(target) => {
+                        let target = target as usize;
+                        if target <= pc || sp == 0 { return None; }
+                        if stack[sp - 1] != 0.0 {
+                            pc = target;
+                        } else {
+                            sp -= 1;
+                        }
+                    }
+                    Op::JumpIfEq(target) | Op::JumpIfNotEq(target) | Op::EqNumJump(target) | Op::NeNumJump(target) => {
+                        let target = target as usize;
+                        if target <= pc { return None; }
+                        sp = sp.checked_sub(2)?;
+                        let eq = stack[sp] == stack[sp + 1];
+                        if eq == matches!(op, Op::JumpIfEq(_) | Op::EqNumJump(_)) { pc = target; }
+                    }
+                    Op::JumpIfNotLess(target)
+                    | Op::JumpIfNotLessEq(target)
+                    | Op::JumpIfNotGreater(target)
+                    | Op::JumpIfNotGreaterEq(target)
+                    | Op::LtNumJump(target)
+                    | Op::LeNumJump(target)
+                    | Op::GtNumJump(target)
+                    | Op::GeNumJump(target) => {
+                        let target = target as usize;
+                        if target <= pc { return None; }
+                        sp = sp.checked_sub(2)?;
+                        let (a, b) = (stack[sp], stack[sp + 1]);
+                        let ok = match op {
+                            Op::JumpIfNotLess(_) | Op::LtNumJump(_) => a < b,
+                            Op::JumpIfNotLessEq(_) | Op::LeNumJump(_) => a <= b,
+                            Op::JumpIfNotGreater(_) | Op::GtNumJump(_) => a > b,
+                            _ => a >= b,
+                        };
+                        if !ok { pc = target; }
+                    }
+                    Op::Pop | Op::PopStmtEnd => {
+                        sp = sp.checked_sub(1)?;
+                    }
+                    Op::PopNextStmt(_) => {
+                        sp = sp.checked_sub(1)?;
+                        statements += 1;
+                        if statements > 64 { return None; }
+                    }
+                    Op::Stmt(_) | Op::NextStmt(_) => {
+                        statements += 1;
+                        if statements > 64 { return None; }
+                    }
+                    Op::StmtEnd => {}
+                    Op::Ret => {
+                        sp = sp.checked_sub(1)?;
+                        return Some((Value::Num(stack[sp]), statements));
+                    }
+                    Op::RetVoid => return Some((dot.map_or(Value::Null, Value::Num), statements)),
+                    _ => return None,
+                }
+            }
+            Some((dot.map_or(Value::Null, Value::Num), statements))
+        })
+    }
+
     /// Frameless speculative evaluator for small `pure_leaf` procs (no mutations,
     /// no nested calls, no backward jumps, stack depth <= 8). On any runtime error,
     /// special list hook, lazy global, or stack overflow, returns `None` so the
     /// standard frame runs the body and preserves diagnostics.
     pub(crate) fn pure_leaf_result(&self, cp: &CProc, src: &Value, usr: &Value, pos: &[Value]) -> Option<(Value, u64)> {
+        if cp.pure_numeric_leaf {
+            if let Some(res) = self.pure_leaf_num_result(cp, src, pos) {
+                return Some(res);
+            }
+        }
         cp.main.code.read_slice(|code| {
         let mut stack = [const { Value::Null }; 8];
         let mut dot = Value::Null;
@@ -767,6 +1036,7 @@ impl Vm {
     ) -> RtResult<()> {
         let mut stack = self.take_value_vec(16);
         let mut lease = BlockLease::default();
+        let mut ranges = InlineRanges::new();
         let mut pending_exc: Option<Value> = None;
         let mut stmt_base = base_roots;
         let mut cur_loc_idx: Option<u32> = None;
@@ -1130,10 +1400,18 @@ impl Vm {
                         let base = stack.pop().unwrap();
                         let rhs = stack.pop().unwrap();
                         let (sym, flags) = cp.field_ics.read(ic_idx, |ic| (ic.sym, ic.flags));
-                        if (flags & (FIELD_IC_PLAIN_WRITE | FIELD_IC_CONVERTS)) == FIELD_IC_PLAIN_WRITE
+                        if (flags & FIELD_IC_PURE_DATA) != 0 {
+                            if let (Value::Ref(id), Value::Num(b)) = (&base, &rhs) {
+                                if let Some(val) = self.vm_try_pure_num_field_update(cp, ic_idx, *id, *b, Some(aop)) {
+                                    try_quicken!(Op::FieldCompoundNumIC(packed));
+                                    stack.push(Value::Num(val));
+                                    break 'step Ok(false);
+                                }
+                            }
+                        } else if (flags & (FIELD_IC_PLAIN_WRITE | FIELD_IC_NOT_CONST | FIELD_IC_CONVERTS))
+                            == (FIELD_IC_PLAIN_WRITE | FIELD_IC_NOT_CONST)
                             && matches!(aop, AssignOp::AddAssign | AssignOp::SubAssign | AssignOp::MulAssign)
                             && !crate::interp::trace_write_active()
-                            && !self.is_const_member_sym(sym)
                         {
                             if let (Value::Ref(id), Value::Num(b)) = (&base, &rhs) {
                                 let id = *id;
@@ -1152,7 +1430,7 @@ impl Vm {
                                     let plain_obj = kind.is_atom()
                                         || (kind == Kind::Datum
                                             && (type_flags_slice.get(obj.ty.index()).copied().unwrap_or(0)
-                                                & (tflags::PIXLOC | tflags::SAVEFILE | tflags::VECTOR | tflags::DM_FILTER))
+                                                & PLAIN_DATUM_DISALLOWED_FLAGS)
                                                 == 0);
                                     if plain_obj {
                                         let next = obj.vars.try_update_own_num(sym, !is_light, |a| match aop {
@@ -1191,6 +1469,75 @@ impl Vm {
                         let place = Place::Var(base, sym);
                         let out = vtry!(self.apply_compound_place(f, &place, aop, cur, rhs));
                         stack.push(out);
+                    }
+                    Op::FieldCompoundNumIC(packed) => {
+                        let (ic_idx, aop) = unpack_slot_op(packed);
+                        let n = stack.len();
+                        if let (Value::Num(b), Value::Ref(id)) = (&stack[n - 2], &stack[n - 1]) {
+                            let (id, b) = (*id, *b);
+                            if let Some(val) = self.vm_try_pure_num_field_update(cp, ic_idx, id, b, Some(aop)) {
+                                // SAFETY: both `stack[n - 2]` (`Num`) and `stack[n - 1]` (`Ref`) are Copy/no-Drop.
+                                unsafe {
+                                    std::ptr::write(stack.as_mut_ptr().add(n - 2), Value::Num(val));
+                                    stack.set_len(n - 1);
+                                }
+                                break 'step Ok(false);
+                            }
+                        }
+                        deopt_op!(Op::FieldCompound(packed));
+                        let base = stack.pop().unwrap();
+                        let rhs = stack.pop().unwrap();
+                        let sym = cp.field_ics.read(ic_idx, |ic| ic.sym);
+                        let cur = vtry!(self.vm_get_field_ic(cp, ic_idx as u32, &base));
+                        let place = Place::Var(base, sym);
+                        let out = vtry!(self.apply_compound_place(f, &place, aop, cur, rhs));
+                        stack.push(out);
+                    }
+                    Op::SelfFieldCompound(ic16, aop) | Op::SelfFieldCompoundPop(ic16, aop) => {
+                        let ic_idx = ic16 as usize;
+                        let discard = matches!(op, Op::SelfFieldCompoundPop(..));
+                        let rhs = stack.pop().unwrap();
+                        if f.dead_catch().is_none() {
+                            if let (Value::Ref(id), Value::Num(b)) = (&f.src, &rhs) {
+                                if let Some(val) = self.vm_try_pure_num_field_update(cp, ic_idx, *id, *b, Some(aop)) {
+                                    if discard {
+                                        try_quicken!(Op::SelfFieldCompoundPopNumIC(ic16, aop));
+                                    } else {
+                                        stack.push(Value::Num(val));
+                                    }
+                                    break 'step Ok(false);
+                                }
+                            }
+                        }
+                        let sym = cp.field_ics.read(ic_idx, |ic| ic.sym);
+                        let base = self.read_frame_src(f);
+                        let cur = vtry!(self.vm_get_field_ic(cp, ic_idx as u32, &base));
+                        let place = Place::Var(base, sym);
+                        let out = vtry!(self.apply_compound_place(f, &place, aop, cur, rhs));
+                        if !discard {
+                            stack.push(out);
+                        }
+                    }
+                    Op::SelfFieldCompoundPopNumIC(ic16, aop) => {
+                        let ic_idx = ic16 as usize;
+                        let n = stack.len();
+                        if f.dead_catch().is_none() {
+                            if let (Value::Ref(id), Value::Num(b)) = (&f.src, &stack[n - 1]) {
+                                let (id, b) = (*id, *b);
+                                if self.vm_try_pure_num_field_update(cp, ic_idx, id, b, Some(aop)).is_some() {
+                                    // SAFETY: `stack[n - 1]` is `Value::Num` (no Drop work).
+                                    unsafe { stack.set_len(n - 1); }
+                                    break 'step Ok(false);
+                                }
+                            }
+                        }
+                        deopt_op!(Op::SelfFieldCompoundPop(ic16, aop));
+                        let rhs = stack.pop().unwrap();
+                        let sym = cp.field_ics.read(ic_idx, |ic| ic.sym);
+                        let base = self.read_frame_src(f);
+                        let cur = vtry!(self.vm_get_field_ic(cp, ic_idx as u32, &base));
+                        let place = Place::Var(base, sym);
+                        vtry!(self.apply_compound_place(f, &place, aop, cur, rhs));
                     }
                     Op::IndexCompound(op_byte) => {
                         let aop = unpack_assign_op(op_byte);
@@ -1667,6 +2014,31 @@ impl Vm {
                         }
                     }
                     Op::StoreSelfField(ic) => {
+                        let val = stack.pop().unwrap();
+                        if f.dead_catch().is_none() {
+                            if let (Value::Ref(id), Value::Num(b)) = (&f.src, &val) {
+                                if self.vm_try_pure_num_field_update(cp, ic as usize, *id, *b, None).is_some() {
+                                    try_quicken!(Op::StoreSelfFieldNumIC(ic));
+                                    break 'step Ok(false);
+                                }
+                            }
+                        }
+                        let base = self.read_frame_src(f);
+                        vtry!(self.vm_set_field_ic(cp, ic, base, val));
+                    }
+                    Op::StoreSelfFieldNumIC(ic) => {
+                        let n = stack.len();
+                        if f.dead_catch().is_none() {
+                            if let (Value::Ref(id), Value::Num(b)) = (&f.src, &stack[n - 1]) {
+                                let (id, b) = (*id, *b);
+                                if self.vm_try_pure_num_field_update(cp, ic as usize, id, b, None).is_some() {
+                                    // SAFETY: `stack[n - 1]` is `Value::Num` (no Drop work).
+                                    unsafe { stack.set_len(n - 1); }
+                                    break 'step Ok(false);
+                                }
+                            }
+                        }
+                        deopt_op!(Op::StoreSelfField(ic));
                         let base = self.read_frame_src(f);
                         vtry!(self.vm_set_field_ic(cp, ic, base, stack.pop().unwrap()));
                     }
@@ -1687,6 +2059,27 @@ impl Vm {
                         vtry!(self.vm_set_field_ic(cp, ic_idx, base, val));
                     }
                     Op::SetFieldPop(ic_idx) => {
+                        let base = stack.pop().unwrap();
+                        let val = stack.pop().unwrap();
+                        if let (Value::Ref(id), Value::Num(b)) = (&base, &val) {
+                            if self.vm_try_pure_num_field_update(cp, ic_idx as usize, *id, *b, None).is_some() {
+                                try_quicken!(Op::SetFieldPopNumIC(ic_idx));
+                                break 'step Ok(false);
+                            }
+                        }
+                        vtry!(self.vm_set_field_ic(cp, ic_idx, base, val));
+                    }
+                    Op::SetFieldPopNumIC(ic_idx) => {
+                        let n = stack.len();
+                        if let (Value::Num(b), Value::Ref(id)) = (&stack[n - 2], &stack[n - 1]) {
+                            let (id, b) = (*id, *b);
+                            if self.vm_try_pure_num_field_update(cp, ic_idx as usize, id, b, None).is_some() {
+                                // SAFETY: both `stack[n - 2]` (`Num`) and `stack[n - 1]` (`Ref`) have no Drop work.
+                                unsafe { stack.set_len(n - 2); }
+                                break 'step Ok(false);
+                            }
+                        }
+                        deopt_op!(Op::SetFieldPop(ic_idx));
                         let base = stack.pop().unwrap();
                         let val = stack.pop().unwrap();
                         vtry!(self.vm_set_field_ic(cp, ic_idx, base, val));
@@ -2404,7 +2797,7 @@ impl Vm {
                             implied_depth: extra.implied_types.len(),
                             implied: f.implied,
                             iter_depth: extra.iters.len(),
-                            range_depth: extra.ranges.len(),
+                            range_depth: ranges.len(),
                             switch_depth: extra.switch_vals.len(),
                             interp_depth: extra.interp_marks.len(),
                             in_try: std::mem::replace(&mut f.in_try, true),
@@ -2768,47 +3161,43 @@ impl Vm {
                     }
 
                     Op::RangeInit => {
-                        let extra = lease.get();
                         let Value::Num(step) = stack.pop().unwrap() else { break 'step err("bad number"); };
                         let Value::Num(end) = stack.pop().unwrap() else { break 'step err("bad number"); };
                         let Value::Num(start) = stack.pop().unwrap() else { break 'step err("bad number"); };
-                        extra.ranges.push(RangeState { cur: start, end, step });
+                        ranges.push(RangeState { cur: start, end, step });
                     }
                     Op::RangeNext(exit_pc) | Op::RangeNextSlot(_, exit_pc) => {
-                        let extra = lease.get();
-                        let r = extra.ranges.last_mut().unwrap();
-                        let active = if r.step > 0.0 {
-                            r.cur <= r.end
-                        } else if r.step == 0.0 {
-                            false
+                        let r = ranges.last_mut();
+                        let cur = r.cur;
+                        let step = r.step;
+                        let active = if step > 0.0 {
+                            cur <= r.end
+                        } else if step < 0.0 {
+                            cur >= r.end
                         } else {
-                            r.cur >= r.end
+                            false
                         };
                         if active {
-                            let val = r.cur;
-                            r.cur += r.step;
+                            r.cur = cur + step;
                             if let Op::RangeNextSlot(slot, _) = op {
                                 let s = slot as usize;
                                 if let Value::Num(n) = &mut f.slot_locals[s] {
-                                    *n = val;
+                                    *n = cur;
                                     if s < f.arg_params && f.args_used.get() {
                                         self.sync_arg_item(f, s, &f.slot_locals[s]);
                                     }
                                 } else {
-                                    self.write_slot(f, s, Value::Num(val));
+                                    self.write_slot(f, s, Value::Num(cur));
                                 }
                             } else {
-                                stack.push(Value::Num(val));
+                                stack.push(Value::Num(cur));
                             }
                         } else {
                             pc = exit_pc as usize;
                         }
                     }
                     Op::RangePop(n) => {
-                        let extra = lease.get();
-                        for _ in 0..n {
-                            extra.ranges.pop();
-                        }
+                        ranges.pop_n(n as usize);
                     }
 
                     Op::SwitchPush => {
@@ -3351,7 +3740,7 @@ impl Vm {
                         extra.implied_types.truncate(handler.implied_depth);
                         f.implied = handler.implied;
                         f.in_try = handler.in_try;
-                        extra.ranges.truncate(handler.range_depth);
+                        ranges.truncate(handler.range_depth);
                         if extra.iters.len() > handler.iter_depth
                             || extra.switch_vals.len() > handler.switch_depth
                             || extra.interp_marks.len() > handler.interp_depth
@@ -3665,12 +4054,88 @@ impl Vm {
         self.get_var_sym(base, name)
     }
 
+    /// Monomorphic own-slot numeric write/compound fast path for `FIELD_IC_PURE_DATA` fields.
+    /// Zero GC retain/release, zero `VarLayout` lookup on L1 hit, zero `TypeDefaults` probe,
+    /// zero `is_const_member_sym` lookup. Falls back (`None`) on first write (promoting default -> own)
+    /// or any type/object/trace mismatch.
+    #[inline(always)]
+    pub(crate) fn vm_try_pure_num_field_update(
+        &mut self,
+        cp: &CProc,
+        ic_idx: usize,
+        id: ObjId,
+        rhs: f32,
+        op: Option<AssignOp>,
+    ) -> Option<f32> {
+        let (sym, flags, cached_layout, cached_slot) = cp.field_ics.read(ic_idx, |ic| {
+            (ic.sym, ic.flags, ic.own_layout_word, ic.own_slot)
+        });
+        if (flags & FIELD_IC_PURE_DATA) == 0 || crate::interp::trace_write_active() {
+            return None;
+        }
+        if !matches!(
+            op,
+            None | Some(
+                AssignOp::AddAssign
+                    | AssignOp::SubAssign
+                    | AssignOp::MulAssign
+                    | AssignOp::DivAssign
+                    | AssignOp::BitAndAssign
+                    | AssignOp::BitOrAssign
+                    | AssignOp::BitXorAssign
+            )
+        ) || (matches!(op, Some(AssignOp::DivAssign)) && rhs == 0.0)
+        {
+            return None;
+        }
+        let type_flags_slice = &self.type_flags;
+        let obj_opt = {
+            let o = self.objs.get_mut(id.0 as usize);
+            #[cfg(test)]
+            let o = o.or_else(|| self.test_high_objs.get_mut(&id).map(|b| b.as_mut()));
+            o
+        };
+        let obj = obj_opt?;
+        let plain_obj = obj.kind.is_atom()
+            || (obj.kind == Kind::Datum
+                && (type_flags_slice.get(obj.ty.index()).copied().unwrap_or(0)
+                    & PLAIN_DATUM_DISALLOWED_FLAGS)
+                    == 0);
+        if !plain_obj {
+            return None;
+        }
+        if cached_layout != 0 {
+            if let Some(next) = obj.vars.try_update_own_num_slot(
+                sym,
+                cached_layout,
+                cached_slot as usize,
+                |a| apply_pure_num_assign(a, rhs, op).unwrap_or(a),
+            ) {
+                if vm_stats_enabled() { self.vm_stats.field_ic_hits += 1; }
+                return Some(next);
+            }
+        }
+        // L2: field is already in `own` under a new/unseen `VarLayout` — cache `(layout_word, slot)`.
+        let slot = obj.vars.lookup_own_slot(sym)?;
+        let layout_word = obj.vars.own.layout_raw_word();
+        let next = obj.vars.try_update_own_num_at(slot, |a| {
+            apply_pure_num_assign(a, rhs, op).unwrap_or(a)
+        })?;
+        if slot < u16::MAX as usize {
+            cp.field_ics.update(ic_idx, |ic| ic.set_own_cache(layout_word, slot as u16));
+        }
+        if vm_stats_enabled() { self.vm_stats.field_ic_hits += 1; }
+        Some(next)
+    }
+
     #[inline]
     fn vm_set_field_ic(&mut self, cp: &CProc, ic_idx: u32, base: Value, mut val: Value) -> RtResult<()> {
         let (name, flags) = cp.field_ics.read(ic_idx as usize, |ic| (ic.sym, ic.flags));
         if !crate::interp::trace_write_active() {
             if let Value::Ref(id) = base {
-                if (flags & FIELD_IC_PLAIN_WRITE) != 0 && !self.is_const_member_sym(name) {
+                if (flags & (FIELD_IC_PLAIN_WRITE | FIELD_IC_NOT_CONST))
+                    == (FIELD_IC_PLAIN_WRITE | FIELD_IC_NOT_CONST)
+                {
                     if (flags & FIELD_IC_CONVERTS) != 0 && !crate::interp::kept_as_written(name, &val) {
                         if let Some(obj) = self.obj(id) {
                             let (kind, ty) = (obj.kind, obj.ty);
@@ -3764,7 +4229,7 @@ impl Vm {
                         self.gc_release(&val);
                     }
                 } else if matches!(name, sym::DIR | sym::ALPHA | sym::OPACITY)
-                    && !self.is_const_member_sym(name)
+                    && (flags & FIELD_IC_NOT_CONST) != 0
                     && !self.static_member_names.contains(&name)
                 {
                     let obj_opt = {

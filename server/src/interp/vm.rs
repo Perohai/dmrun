@@ -126,6 +126,7 @@ impl Vm {
             depth: 0,
             call_stack: Vec::new(),
             frame_stack: Vec::new(),
+            frame_seq: 1,
             area_var_coords_cache: RefCell::default(),
             non_default_bounds: HashSet::default(),
             world_tick_cache: None,
@@ -188,6 +189,7 @@ impl Vm {
             child_ns: 0,
             vm_enabled: !crate::settings::env_var_os("DMRUN_VM").is_some_and(|v| v == "off" || v == "0"),
             user_proc_names: HashSet::default(),
+            member_proc_names: HashSet::default(),
             builtin_method_names: HashSet::default(),
             root_user_procs: HashMap::default(),
             hot_statics: HashMap::default(),
@@ -239,6 +241,9 @@ impl Vm {
                 let sym = vm.syms.intern(k);
                 if ti != root_idx && pv.value.iter().any(|v| v.code.is_none() && v.location.is_builtins()) {
                     vm.builtin_method_names.insert(sym);
+                }
+                if ti != root_idx && !pv.value.is_empty() {
+                    vm.member_proc_names.insert(sym);
                 }
                 if ti == root_idx {
                     let idx = pv.value.iter().position(|v| v.is_declaration && !v.location.is_builtins())

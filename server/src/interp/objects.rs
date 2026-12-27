@@ -478,6 +478,7 @@ impl Vm {
                     }
                 } else if chain.iter().any(|v| v.code.is_some() || !v.location.is_builtins()) {
                     self.user_proc_names.insert(sym);
+                    self.member_proc_names.insert(sym);
                     if pname == "operator\"\"" {
                         self.any_op_stringify = true;
                     }
@@ -594,7 +595,7 @@ impl Vm {
     /// run until another DM call returns or it resumes from a sleep.
     pub(crate) fn enter_frame_catch(&self, f: &mut Frame) {
         if self.frame_src_deleted(f) {
-            f.set_dead_catch(Some((NEXT_FRAME.get(), self.sleep_seq)));
+            f.set_dead_catch(Some((self.frame_seq, self.sleep_seq)));
         }
     }
 
@@ -610,7 +611,7 @@ impl Vm {
     #[inline]
     pub(crate) fn returned_to_deleted_src(&self, f: &Frame, before: usize) -> bool {
         if let Some(stamp) = f.dead_catch() {
-            stamp != (NEXT_FRAME.get(), self.sleep_seq) && self.frame_src_deleted(f)
+            stamp != (self.frame_seq, self.sleep_seq) && self.frame_src_deleted(f)
         } else {
             before != self.deleted_count && self.frame_src_deleted(f)
         }

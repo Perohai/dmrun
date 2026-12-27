@@ -463,6 +463,15 @@ impl Vm {
                     self.user_proc_names.remove(&sym);
                 }
             }
+            if snap.ty != root {
+                let still_member = self.hot_proc_chains.keys().any(|&(t, s)| t != root && s == sym)
+                    || self.tree.iter_types().any(|t| {
+                        t.index() != root && t.get().procs.get(snap.name).is_some_and(|p| !p.value.is_empty())
+                    });
+                if !still_member {
+                    self.member_proc_names.remove(&sym);
+                }
+            }
             self.compiled_procs
                 .retain(|&(t, _, n), _| !(t == snap.ty && n == snap.name));
             affected_types.insert(snap.ty);
@@ -584,6 +593,7 @@ impl Vm {
                 }
             }
             self.compiled_procs.remove(&(ty, idx, name));
+            self.invalidate_all_jit();
             return true;
         }
         let prev = self
@@ -599,6 +609,7 @@ impl Vm {
                 }
             }
             self.compiled_procs.remove(&(ty, idx, name));
+            self.invalidate_all_jit();
             return true;
         }
         false
@@ -646,6 +657,7 @@ impl Vm {
             }
         } else if chain.iter().any(|v| v.code.is_some() || !v.location.is_builtins()) {
             self.user_proc_names.insert(sym);
+            self.member_proc_names.insert(sym);
             if pname == "operator\"\"" {
                 self.any_op_stringify = true;
             }
@@ -653,10 +665,14 @@ impl Vm {
                 self.any_op_overload = true;
             }
         }
+        if ty != self.tree.root().index() && !chain.is_empty() {
+            self.member_proc_names.insert(sym);
+        }
         self.del_may_sleep_cache.clear();
         self.hot_proc_chains.insert((ty, sym), (pname, chain));
         self.hot_proc_types.insert(ty);
         self.compiled_procs.retain(|&(t, _, n), _| !(t == ty && n == pname));
+        self.invalidate_all_jit();
         Some(pname)
     }
 
@@ -678,6 +694,41 @@ impl Vm {
         }
     }
 
+    /// Invalidate all compiled Cranelift JIT tiers across cached procs, entries, and queued spawns.
+    /// Ensures speculative JIT inlining or direct-call edges never execute stale native code after
+    /// hot-reload or proc override installation.
+    pub(crate) fn invalidate_all_jit(&self) {
+        for cp in self.compiled_procs.values().flatten() {
+            cp.invalidate_jit();
+        }
+        for entry in &self.proc_entries {
+            if let Some(cp) = &entry.compiled {
+                cp.invalidate_jit();
+            }
+        }
+        for s in &self.spawns {
+            if let Some((cp, _)) = &s.compiled {
+                cp.invalidate_jit();
+            }
+        }
+        for s in &self.same_tick_spawns {
+            if let Some((cp, _)) = &s.compiled {
+                cp.invalidate_jit();
+            }
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn set_proc_override(&mut self, ty: NodeIndex, sym: Sym, func: crate::compat::NativeFn) {
+        self.overrides.insert((ty, sym), func);
+        for entry in &mut self.proc_entries {
+            if entry.ty == ty && entry.sym == sym {
+                entry.has_override = true;
+            }
+        }
+        self.invalidate_all_jit();
+    }
+
     pub(crate) fn invalidate_structural_procs(
         &mut self,
         affected_types: &crate::fast::HashSet<NodeIndex>,
@@ -689,6 +740,9 @@ impl Vm {
         if names.is_empty() {
             return;
         }
+        self.invalidate_all_jit();
+        let root = self.tree.root().index();
+        let has_non_root_affected = affected_types.iter().any(|&t| t != root);
         let name_syms: HashSet<Sym> = names.iter().filter_map(|n| self.sym_opt(n)).collect();
         self.caches.procs.borrow_mut().retain(|(_, s), _| !name_syms.contains(s));
         self.proc_dispatch.retain(|(_, s), _| !name_syms.contains(s));
@@ -716,10 +770,16 @@ impl Vm {
             }
         }
         self.clear_same_tick_spawn_ics(names);
+        let can_recompile_callers = has_non_root_affected && !crate::compiled_cache::ast_pruning_enabled();
         let stale_compiled: Vec<(NodeIndex, usize, &'static str)> = self
             .compiled_procs
             .iter()
             .filter_map(|(&(t, i, n), opt_cp)| {
+                if can_recompile_callers
+                    && opt_cp.as_ref().is_some_and(|cp| cp.has_global_call_ic_for(names))
+                {
+                    return Some((t, i, n));
+                }
                 if !names.contains(n) {
                     return None;
                 }
@@ -734,10 +794,22 @@ impl Vm {
         for key in stale_compiled {
             self.compiled_procs.remove(&key);
         }
+        if can_recompile_callers {
+            for entry in &mut self.proc_entries {
+                if entry
+                    .compiled
+                    .as_ref()
+                    .is_some_and(|cp| cp.has_global_call_ic_for(names))
+                {
+                    entry.stale = true;
+                }
+            }
+        }
         self.invalidate_proc_settings(names);
     }
 
     pub(crate) fn invalidate_proc_settings(&mut self, names: &HashSet<&'static str>) {
+        self.invalidate_all_jit();
         self.no_wait_cache.clear();
         self.del_may_sleep_cache.clear();
         // Inline caches, including ones in sleeping callers, retain stable
@@ -1124,8 +1196,24 @@ impl Vm {
         if self.recursion_too_deep() {
             return self.fail_recursion(ty, pname, src.clone(), usr.clone()).map(Some);
         }
+        #[cfg(feature = "jit")]
+        let mut tried_jit = false;
+        #[cfg(feature = "jit")]
+        if cp.jit_state.get() == crate::vm_code::JIT_STATE_READY
+            && !self.export_dot_next
+            && !cp.is_operator_dot_src
+            && !self.profile.enabled
+            && !proc_stats_enabled()
+            && !self.has_gc_pending()
+        {
+            tried_jit = true;
+            if let Some(value) = self.try_exec_jit_frameless(cp, src, usr, pos) {
+                let _ = self.next_frame_id();
+                return self.end_proc(value).map(Some);
+            }
+        }
         if (cp.field_getter.is_some() || cp.numeric_leaf) && pos.is_empty() && !self.export_dot_next
-            && !operator_defaults_dot_to_src(pname)
+            && !cp.is_operator_dot_src
             && !self.profile.enabled && !proc_stats_enabled() && !native_stats_enabled()
             && !self.has_runnable_gc() && self.budget < 1_999_999_936 && self.budget % 65_536 < 65_472
         {
@@ -1138,7 +1226,8 @@ impl Vm {
                     self.numeric_leaf_result(cp, obj)
                 };
                 if let Some((value, statements)) = result {
-                    let _ = Frame::next_id();
+                    let _ = self.next_frame_id();
+                    cp.call_count.set(cp.call_count.get().saturating_add(1));
                     self.budget += statements;
                     self.vm_stats.vm_calls += 1;
                     let rooted = |v: &Value| match v {
@@ -1157,9 +1246,56 @@ impl Vm {
                 }
             }
         }
+        if let Some(mutator) = cp.leaf_mutator {
+            if pos.len() <= cp.fixed_params
+                && !self.export_dot_next
+                && !self.profile.enabled
+                && !proc_stats_enabled()
+                && !native_stats_enabled()
+                && !self.has_runnable_gc()
+                && self.budget < 1_999_999_936
+                && self.budget % 65_536 < 65_472
+            {
+                let rhs = match mutator.rhs {
+                    crate::vm_code::MutatorRhs::Param(i) => match pos.get(i as usize) {
+                        Some(Value::Num(n)) => Some(*n),
+                        _ => None,
+                    },
+                    crate::vm_code::MutatorRhs::Const(k) => Some(k),
+                };
+                if let (Value::Ref(id), Some(rhs)) = (src, rhs) {
+                    let id = *id;
+                    let aop = match mutator.op {
+                        crate::vm_code::MutatorOp::Assign => None,
+                        crate::vm_code::MutatorOp::Add => Some(AssignOp::AddAssign),
+                        crate::vm_code::MutatorOp::Sub => Some(AssignOp::SubAssign),
+                        crate::vm_code::MutatorOp::Mul => Some(AssignOp::MulAssign),
+                    };
+                    if let Some(new_val) = self.vm_try_pure_num_field_update(cp, mutator.field_ic as usize, id, rhs, aop) {
+                        let _ = self.next_frame_id();
+                        cp.call_count.set(cp.call_count.get().saturating_add(1));
+                        cp.heat.set(cp.heat.get().saturating_add(1));
+                        self.budget += 1;
+                        self.vm_stats.vm_calls += 1;
+                        let rooted = |v: &Value| match v {
+                            Value::Ref(oid) | Value::Icon(oid) => self.gc_counts.as_ref()
+                                .is_some_and(|counts| counts.count(*oid) != 0),
+                            _ => !v.is_gc(),
+                        };
+                        let (keep_src, keep_usr) = (!rooted(src), !rooted(usr));
+                        if keep_src { self.gc_retain(src); }
+                        if keep_usr { self.gc_retain(usr); }
+                        if keep_src { self.gc_release(src); }
+                        if keep_usr { self.gc_release(usr); }
+                        let ret = if mutator.return_new { Value::Num(new_val) } else { Value::Null };
+                        return self.end_proc(ret).map(Some);
+                    }
+                }
+            }
+        }
         if cp.pure_leaf
             && pos.len() <= cp.fixed_params
-            && !operator_defaults_dot_to_src(pname)
+            && !cp.is_operator_dot_src
             && !self.profile.enabled
             && !proc_stats_enabled()
             && !self.export_dot_next
@@ -1167,8 +1303,25 @@ impl Vm {
             && self.budget < 1_999_999_936
             && self.budget % 65_536 < 65_472
         {
+            // Larger read-only leaves (> 12 ops, e.g. geometry helpers) promote to Cranelift JIT
+            // once hot while running framelessly in `pure_leaf_result` when cold or rejected.
+            #[cfg(feature = "jit")]
+            if !tried_jit
+                && cp.main.code.len() > 12
+                && crate::vm_code::jit_enabled()
+                && cp.jit_state.get() != crate::vm_code::JIT_STATE_REJECTED
+                && !self.has_gc_pending()
+            {
+                tried_jit = true;
+                if let Some(value) = self.try_exec_jit_frameless(cp, src, usr, pos) {
+                    let _ = self.next_frame_id();
+                    return self.end_proc(value).map(Some);
+                }
+            }
             if let Some((value, statements)) = self.pure_leaf_result(cp, src, usr, pos) {
-                let _ = Frame::next_id();
+                let _ = self.next_frame_id();
+                cp.call_count.set(cp.call_count.get().saturating_add(1));
+                cp.heat.set(cp.heat.get().saturating_add(1));
                 self.budget += statements;
                 self.vm_stats.vm_calls += 1;
                 if value.is_gc() {
@@ -1179,13 +1332,15 @@ impl Vm {
             }
         }
         #[cfg(feature = "jit")]
-        if !self.export_dot_next
-            && !operator_defaults_dot_to_src(pname)
+        if !tried_jit
+            && !self.export_dot_next
+            && !cp.is_operator_dot_src
             && !self.profile.enabled
             && !proc_stats_enabled()
             && !self.has_gc_pending()
         {
             if let Some(value) = self.try_exec_jit_frameless(cp, src, usr, pos) {
+                let _ = self.next_frame_id();
                 return self.end_proc(value).map(Some);
             }
         }
@@ -1220,15 +1375,15 @@ impl Vm {
         usr: Value,
         pos: &[Value],
     ) -> RtResult<Value> {
-        let mut f = Frame::new(src, usr);
+        let mut f = self.new_frame(src, usr);
         f.proc = Some((ty, idx, pname));
-        if operator_defaults_dot_to_src(pname) {
+        if cp.is_operator_dot_src {
             f.dot = f.src.clone();
         }
         let fixed_count = cp.fixed_params;
         if cp.pure_leaf
             && pos.len() <= fixed_count
-            && !operator_defaults_dot_to_src(pname)
+            && !cp.is_operator_dot_src
             && !self.profile.enabled
             && !proc_stats_enabled()
             && !self.export_dot_next
@@ -1318,9 +1473,9 @@ impl Vm {
                 if self.recursion_too_deep() {
                     return self.fail_recursion(ty, pname, src, usr);
                 }
-                let mut f = Frame::new(src, usr);
+                let mut f = self.new_frame(src, usr);
                 f.proc = Some((ty, idx, pname));
-                if operator_defaults_dot_to_src(pname) {
+                if cp.is_operator_dot_src {
                     f.dot = f.src.clone();
                 }
                 let fixed_count = cp.fixed_params;
@@ -1464,7 +1619,7 @@ impl Vm {
         } else {
             None
         };
-        let mut f = Frame::new(src, usr);
+        let mut f = self.new_frame(src, usr);
         f.proc = Some((ty, idx, pname));
         f.set_proc_version(Some(pv));
         if operator_defaults_dot_to_src(pname) {
@@ -1662,7 +1817,8 @@ impl Vm {
     #[cold]
     fn fail_recursion(&mut self, ty: NodeIndex, pname: &'static str, src: Value, usr: Value) -> RtResult<Value> {
         self.export_dot_next = false;
-        err_stack_overflow().or_else(|e| self.end_failed_proc(&mut Frame::new(src, usr), ty, pname, e))
+        let mut f = self.new_frame(src, usr);
+        err_stack_overflow().or_else(|e| self.end_failed_proc(&mut f, ty, pname, e))
     }
 
     /// A runtime error ends only the failing proc, and the caller receives its `.`.
@@ -1712,7 +1868,8 @@ impl Vm {
     pub(crate) fn callback_value(&mut self, result: RtResult<Value>) -> RtResult<Value> {
         match result {
             Err(mut e) if e.abort_fiber => {
-                self.report_failed_frame(&mut e, &Frame::new(Value::Null, Value::Null), self.tree.root().index(), "");
+                let f = self.new_frame(Value::Null, Value::Null);
+                self.report_failed_frame(&mut e, &f, self.tree.root().index(), "");
                 self.end_callers(e)?;
                 Ok(Value::Null)
             }

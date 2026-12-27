@@ -636,6 +636,10 @@ fn canonical_op(op: Op) -> Op {
         Op::LoadSlotFieldNumIC(s, ic) => Op::LoadSlotField(s, ic),
         Op::AddSlotFieldNumIC(s, ic) => Op::AddSlotField(s, ic),
         Op::LoadSelfFieldNumIC(ic) => Op::LoadSelfField(ic),
+        Op::StoreSelfFieldNumIC(ic) => Op::StoreSelfField(ic),
+        Op::SetFieldPopNumIC(ic) => Op::SetFieldPop(ic),
+        Op::SelfFieldCompoundPopNumIC(ic, aop) => Op::SelfFieldCompoundPop(ic, aop),
+        Op::FieldCompoundNumIC(packed) => Op::FieldCompound(packed),
         other => other,
     }
 }
