@@ -6067,7 +6067,7 @@ impl Vm {
                                     let self_visible = a.id == mob && sight.sees_self() && a.invisibility <= 100.0;
                                     if a.invisibility >= 101.0 || !(a.invisibility <= 0.0 || a.invisibility <= see || self_visible) { continue; }
                                     if (!tile_full || a.multi) && !sight.sees_atom(a.id, a.kind, a.x, a.y) { continue; }
-                                    if let Some(row) = a.visible_row(self, &mut pass.builder, client, catalog, z, tile_pass, icon_size, budget) {
+                                    if let Some(row) = a.visible_row(self, &mut pass.builder, client, catalog, z, see, tile_pass, icon_size, budget) {
                                         if want_ext2 {
                                             if let Some(o) = self.obj(row.id) {
                                                 if o.kind == Kind::Mob || eval_obj_has_light_power(o, &mut pass.ty_default_light) {
@@ -6179,7 +6179,7 @@ impl Vm {
                                 let self_visible = a.id == mob && sight.sees_self() && a.invisibility <= 100.0;
                                 if a.invisibility >= 101.0 || !(a.invisibility <= 0.0 || a.invisibility <= see || self_visible) { continue; }
                                 if (!tile_full || a.multi) && !sight.sees_atom(a.id, a.kind, a.x, a.y) { continue; }
-                                if let Some(row) = a.visible_row(self, &mut pass.builder, client, catalog, z, tile_pass, icon_size, budget) {
+                                if let Some(row) = a.visible_row(self, &mut pass.builder, client, catalog, z, see, tile_pass, icon_size, budget) {
                                     incoming.push(row);
                                 }
                             }
@@ -6483,7 +6483,7 @@ impl Vm {
                     if a.multi && !s.multi.insert(a.id) {
                         continue;
                     }
-                    if let Some(row) = a.visible_row(self, &mut pass.builder, client, catalog, z, tile_pass, icon_size, budget) {
+                    if let Some(row) = a.visible_row(self, &mut pass.builder, client, catalog, z, see, tile_pass, icon_size, budget) {
                         if want_ext2 && s.light_candidates_complete {
                             if let Some(o) = self.obj(row.id) {
                                 if o.kind == Kind::Mob || eval_obj_has_light_power(o, &mut pass.ty_default_light) {
@@ -6550,7 +6550,7 @@ impl Vm {
                 loc_alpha: loc_alpha.to_bits(),
                 force_reset_alpha,
             };
-            if let Some(row) = pass.builder.row(self, img, pos, client, snap.atoms.previous(img, incoming.len()).or_else(|| snap.omitted.get(&img)), budget) {
+            if let Some(row) = pass.builder.row(self, img, pos, client, see, snap.atoms.previous(img, incoming.len()).or_else(|| snap.omitted.get(&img)), budget) {
                 if row.json.is_empty() { s.omitted.insert(img, row); continue; }
                 incoming.push(&row);
                 if is_override {
@@ -6600,7 +6600,7 @@ impl Vm {
                         continue;
                     }
                     if !self.edge_guard_visuals_are_local(a.id, see, syms) { continue; }
-                    if let Some(row) = a.visible_row(self, &mut pass.builder, client, catalog, z, tile_pass, icon_size, budget) {
+                    if let Some(row) = a.visible_row(self, &mut pass.builder, client, catalog, z, see, tile_pass, icon_size, budget) {
                         s.edge_guard.insert(row.id);
                         if want_ext2 && s.light_candidates_complete {
                             if let Some(o) = self.obj(row.id) {
@@ -6634,7 +6634,7 @@ impl Vm {
                             glide: self.obj(row.id).map(|o| wire_glide(o).to_bits()),
                         })
                     }) {
-                        if let Some(filtered) = pass.builder.row_excluding(self, row.id, placement, client, excluded, budget) {
+                        if let Some(filtered) = pass.builder.row_excluding(self, row.id, placement, client, see, excluded, budget) {
                             *row = filtered;
                         }
                     }
@@ -6708,7 +6708,7 @@ impl Vm {
                             let ok = if let Some(stamp) = fstamp {
                                 self.obj(id).is_some_and(|obj| stamp.current_non_turf(obj))
                             } else {
-                                snap.screen.order[pos].screen_reusable(self, icon_size, &mut pass.builder.inputs)
+                                snap.screen.order[pos].screen_reusable(self, see, icon_size, &mut pass.builder.inputs)
                             };
                             if !ok {
                                 return Some(false);
@@ -6755,11 +6755,11 @@ impl Vm {
                     while idx < items.len() {
                         if let Some(id) = items[idx].as_ref() {
                             if let Some(row) = snap.screen.previous(id, hud.len())
-                                .filter(|row| pipeline && row.screen_reusable(self, icon_size, &mut pass.builder.inputs))
+                                .filter(|row| pipeline && row.screen_reusable(self, see, icon_size, &mut pass.builder.inputs))
                             {
                                 hud.push(row);
                             } else if let Some(omitted) = snap.screen_omitted.get(&id)
-                                .filter(|row| pipeline && row.screen_reusable(self, icon_size, &mut pass.builder.inputs))
+                                .filter(|row| pipeline && row.screen_reusable(self, see, icon_size, &mut pass.builder.inputs))
                             {
                                 s.screen_omitted.insert(id, omitted.clone());
                             } else {
@@ -6775,11 +6775,11 @@ impl Vm {
             if let Some((list, start_idx)) = screen_miss {
                 for id in list.borrow().items[start_idx..].iter().filter_map(Value::as_ref) {
                     let previous = snap.screen.previous(id, hud.len());
-                    if let Some(row) = previous.filter(|row| pipeline && row.screen_reusable(self, icon_size, &mut pass.builder.inputs)) {
+                    if let Some(row) = previous.filter(|row| pipeline && row.screen_reusable(self, see, icon_size, &mut pass.builder.inputs)) {
                         hud.push(row);
                         continue;
                     }
-                    if let Some(omitted) = snap.screen_omitted.get(&id).filter(|row| pipeline && row.screen_reusable(self, icon_size, &mut pass.builder.inputs)) {
+                    if let Some(omitted) = snap.screen_omitted.get(&id).filter(|row| pipeline && row.screen_reusable(self, see, icon_size, &mut pass.builder.inputs)) {
                         s.screen_omitted.insert(id, omitted.clone());
                         continue;
                     }
@@ -6787,7 +6787,7 @@ impl Vm {
                     let master = matches!(o.vars.get_sym(sym::APPEARANCE_FLAGS), Some(Value::Num(n)) if *n as i32 & 128 != 0);
                     if !master && !matches!(o.vars.get_sym(sym::SCREEN_LOC), Some(Value::Text(t)) if !t.is_empty()) { continue; }
                     if !pipeline && o.vars.get_sym(sym::RENDER_TARGET).is_some_and(|v| !matches!(v, Value::Null) && !self.flat(v).is_empty()) { continue; }
-                    if let Some(row) = pass.builder.row(self, id, Placement::Screen, client, previous.or_else(|| snap.screen_omitted.get(&id)), budget) {
+                    if let Some(row) = pass.builder.row(self, id, Placement::Screen, client, see, previous.or_else(|| snap.screen_omitted.get(&id)), budget) {
                         if row.json.is_empty() { s.screen_omitted.insert(id, row); } else { hud.push(&row); }
                     }
                 }
@@ -6853,6 +6853,7 @@ impl Vm {
                             img,
                             pos,
                             client,
+                            see,
                             snap.screen.previous(img, hud.len()).or_else(|| snap.screen_omitted.get(&img)),
                             budget,
                         ) {
@@ -6879,7 +6880,7 @@ impl Vm {
                 let base_len = screen_base_count.min(s.screen.len());
                 for row in s.screen[..base_len].iter_mut() {
                     if let Some(excluded) = s.screen_hidden_vis.get(&row.id) {
-                        match pass.builder.row_excluding(self, row.id, Placement::Screen, client, excluded, budget) {
+                        match pass.builder.row_excluding(self, row.id, Placement::Screen, client, see, excluded, budget) {
                             Some(filtered) if !filtered.json.is_empty() => *row = filtered,
                             _ => {
                                 s.screen_hidden.insert(row.id);

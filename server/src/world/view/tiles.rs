@@ -25,11 +25,12 @@ impl Candidate {
         client: ObjId,
         catalog: Option<std::num::NonZeroU64>,
         z: i32,
+        see: f32,
         tile_pass: u64,
         icon_size: (u16, u16),
         budget: &Rc<Budget>,
     ) -> Option<&'a Handle> {
-        self.row_handle_with_hint(vm, builder, client, catalog, z, tile_pass, icon_size, None, budget)
+        self.row_handle_with_hint(vm, builder, client, catalog, z, see, tile_pass, icon_size, None, budget)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -40,12 +41,15 @@ impl Candidate {
         client: ObjId,
         catalog: Option<std::num::NonZeroU64>,
         z: i32,
+        see: f32,
         tile_pass: u64,
         icon_size: (u16, u16),
         external_hint: Option<&Handle>,
         budget: &Rc<Budget>,
     ) -> Option<&'a Handle> {
-        if self.row_pass != tile_pass || self.row.as_ref().is_none_or(|(lang, _)| *lang != catalog) {
+        if self.row_pass != tile_pass || self.row.as_ref().is_none_or(|(lang, row)| {
+            *lang != catalog || row.as_ref().is_none_or(|r| !r.see_range.contains(&see))
+        }) {
             let placement = Placement::World {
                 x: self.x,
                 y: self.y,
@@ -59,7 +63,7 @@ impl Candidate {
                     .as_ref()
                     .and_then(|(lang, r)| (*lang == catalog).then_some(r.as_ref()).flatten())
                     .or(external_hint);
-                builder.world_row(vm, self.id, placement, client, catalog, self.stamp, icon_size, hint, budget)
+                builder.world_row(vm, self.id, placement, client, see, catalog, self.stamp, icon_size, hint, budget)
             };
             self.row = Some((catalog, built));
             self.row_pass = tile_pass;
@@ -75,11 +79,12 @@ impl Candidate {
         client: ObjId,
         catalog: Option<std::num::NonZeroU64>,
         z: i32,
+        see: f32,
         tile_pass: u64,
         icon_size: (u16, u16),
         budget: &Rc<Budget>,
     ) -> Option<&'a Handle> {
-        self.row_handle(vm, builder, client, catalog, z, tile_pass, icon_size, budget)
+        self.row_handle(vm, builder, client, catalog, z, see, tile_pass, icon_size, budget)
             .filter(|r| !r.json.is_empty())
     }
 }
@@ -316,11 +321,15 @@ impl Tile {
                     client,
                     catalog,
                     z,
+                    see,
                     tile_pass,
                     icon_size,
                     external_hint,
                     budget,
                 ) {
+                    // A visible tile can still contain a viewer-dependent lower floor.
+                    see_min = see_min.max(row.see_range.start);
+                    see_max_excl = see_max_excl.min(row.see_range.end);
                     if !row.json.is_empty() {
                         if let Some(dst) = slot.drawn.get_mut(idx) {
                             if !Rc::ptr_eq(dst, row) {

@@ -2,6 +2,7 @@
 //! Evicting a snapshot releases its witnesses. Admission of new witnesses is
 //! also limited across all clients, including overlapping old/new snapshots.
 use super::*;
+use crate::appearance::TurfVisibility;
 use std::cell::Cell;
 use std::mem::size_of;
 use std::sync::{Arc, OnceLock};
@@ -622,13 +623,14 @@ impl WireRow {
 
 pub(super) struct Row {
     pub(super) wire: WireRow,
+    pub(super) see_range: std::ops::Range<f32>,
     witness: Option<Box<Witness>>,
 }
 
 impl Row {
     #[cfg(test)]
     pub(super) fn test_from_wire(wire: WireRow) -> Self {
-        Self { wire, witness: None }
+        Self { wire, witness: None, see_range: f32::NEG_INFINITY..f32::INFINITY }
     }
 }
 
@@ -644,8 +646,8 @@ impl Row {
     // A retained screen row already passed the HUD eligibility checks. The
     // root's revision covers screen_loc, appearance_flags, name and target.
     #[inline]
-    pub(super) fn screen_reusable(&self, vm: &Vm, icon_size: (u16, u16), scratch: &mut Vec<proof::Input>) -> bool {
-        self.witness.as_deref().is_some_and(|w| {
+    pub(super) fn screen_reusable(&self, vm: &Vm, see: f32, icon_size: (u16, u16), scratch: &mut Vec<proof::Input>) -> bool {
+        self.see_range.contains(&see) && self.witness.as_deref().is_some_and(|w| {
             w.placement == Placement::Screen
                 && w.icon_size == icon_size
                 && w.inputs.matches_revision(vm, self.wire.id, scratch)
@@ -1416,6 +1418,7 @@ impl Builder {
         id: ObjId,
         placement: Placement,
         client: ObjId,
+        see: f32,
         locale: Locale,
         stamp: proof::Stamp,
         icon_size: (u16, u16),
@@ -1429,7 +1432,7 @@ impl Builder {
             .filter(|&i| self.world.get(i).is_some_and(|e| e.row.id == id));
         let previous = if let Some(i) = existing {
             let e = &mut self.world[i];
-            if e.placement == placement && e.icon_size == icon_size && e.locale == locale {
+            if e.placement == placement && e.icon_size == icon_size && e.locale == locale && e.row.see_range.contains(&see) {
                 if e.pass == self.pass || (e.simple == Some(stamp) && stamp.reusable()) {
                     e.pass = self.pass;
                     e.full_pass = self.full_pass;
@@ -1453,6 +1456,7 @@ impl Builder {
             // Revalidate a row retained on `Tile`/`Candidate` even after
             // `Builder::finish_pass` evicted its redundant copy.
             if stamp.reusable()
+                && h.see_range.contains(&see)
                 && h.witness.as_deref().is_some_and(|w| {
                     w.placement == placement
                         && w.icon_size == icon_size
@@ -1466,7 +1470,7 @@ impl Builder {
         } else {
             None
         };
-        let row = self.row_inner(vm, id, placement, client, locale, previous.as_ref(), None, budget)?;
+        let row = self.row_inner(vm, id, placement, client, see, locale, previous.as_ref(), None, budget)?;
         if let Some(w) = &row.witness {
             let simple = match &*w.inputs {
                 proof::Proof::Revision(stamp, None) => Some(*stamp),
@@ -1506,11 +1510,12 @@ impl Builder {
         id: ObjId,
         placement: Placement,
         client: ObjId,
+        see: f32,
         hidden_vis: &crate::fast::HashSet<ObjId>,
         budget: &Rc<Budget>,
     ) -> Option<Handle> {
         let locale = vm.catalog_for(client).map(crate::i18n::Catalog::id);
-        self.row_inner(vm, id, placement, client, locale, None, Some(hidden_vis), budget)
+        self.row_inner(vm, id, placement, client, see, locale, None, Some(hidden_vis), budget)
     }
 
     pub fn clear_world_examples(&mut self) {
@@ -1526,7 +1531,7 @@ impl Builder {
         previous: Option<&Handle>,
         budget: &Rc<Budget>,
     ) -> Option<Handle> {
-        let row = self.row_inner(vm, id, placement, client, None, previous, None, budget)?;
+        let row = self.row_inner(vm, id, placement, client, 0.0, None, previous, None, budget)?;
         if let (Placement::World { rank, .. }, Some(w)) = (placement, &row.witness) {
             if matches!(&*w.inputs, proof::Proof::Revision(_, None)) && row.appearance.len() <= 4096 {
                 if let Some(slots) = self.world_examples.get_mut(usize::from(rank)) {
@@ -1545,11 +1550,12 @@ impl Builder {
         id: ObjId,
         placement: Placement,
         client: ObjId,
+        see: f32,
         previous: Option<&Handle>,
         budget: &Rc<Budget>,
     ) -> Option<Handle> {
         let locale = vm.catalog_for(client).map(crate::i18n::Catalog::id);
-        self.row_inner(vm, id, placement, client, locale, previous, None, budget)
+        self.row_inner(vm, id, placement, client, see, locale, previous, None, budget)
     }
 
     fn row_inner(
@@ -1558,12 +1564,14 @@ impl Builder {
         id: ObjId,
         placement: Placement,
         client: ObjId,
+        see: f32,
         locale: Locale,
         previous: Option<&Handle>,
         hidden_vis: Option<&crate::fast::HashSet<ObjId>>,
         budget: &Rc<Budget>,
     ) -> Option<Handle> {
         let icon_size = vm.world_icon_size();
+        let previous = previous.filter(|row| row.see_range.contains(&see));
         let same_app_overrides = |w: &Witness| -> bool {
             match (w.placement, placement) {
                 (
@@ -1744,7 +1752,9 @@ impl Builder {
         let mut rebased_proof: Option<proof::Proof> = None;
         let mut shared_app_cache: Option<Arc<CachedAppearance>> = None;
         let mut shared_pose_base: Option<Arc<CachedAppearance>> = None;
+        let mut visibility = TurfVisibility::new(see);
         let drawn = if let Some((old, _)) = valid {
+            visibility.range = old.see_range.clone();
             buf.push_str(&old.json[old.appearance.clone()]);
             shared_app_cache = Some(Arc::clone(&old.wire.app_cache));
             shared_pose_base = Some(Arc::clone(&old.wire.pose_base));
@@ -1786,7 +1796,7 @@ impl Builder {
                 {
                     POSE_FAST_HITS.with(|c| c.set(c.get() + 1));
                     let mut oracle = String::new();
-                    let drew_oracle = vm.write_view_appearance(&mut oracle, id);
+                    let drew_oracle = vm.write_view_appearance(&mut oracle, id, &mut TurfVisibility::new(see));
                     let surface_oracle = matches!(placement, Placement::World { rank: 1, .. })
                         && self.surface_types(vm).into_iter().flatten().any(|parent| vm.is_subtype(obj_ty, parent));
                     if drew_oracle && surface_oracle {
@@ -1808,6 +1818,7 @@ impl Builder {
                     shared_app_cache = Some(Arc::clone(&old.wire.app_cache));
                 }
                 shared_pose_base = Some(Arc::clone(&old.wire.pose_base));
+                visibility.range = old.see_range.clone();
                 rebased_proof = Some(proof_rebased);
                 true
             } else {
@@ -1818,7 +1829,7 @@ impl Builder {
                         .flatten()
                         .any(|parent| vm.is_subtype(obj_ty, parent));
                 let buf = &mut self.buf;
-                let drew = vm.write_view_appearance(buf, id);
+                let drew = vm.write_view_appearance(buf, id, &mut visibility);
                 if drew && surface {
                     buf.pop();
                     if buf.ends_with('{') {
@@ -1843,7 +1854,7 @@ impl Builder {
                 tys.into_iter().flatten().any(|parent| vm.is_subtype(obj_ty, parent))
             });
             let drew = match (placement, hidden_vis) {
-                (_, Some(excluded)) => vm.write_view_appearance_excluding(buf, id, excluded),
+                (_, Some(excluded)) => vm.write_view_appearance_excluding(buf, id, excluded, &mut visibility),
                 (Placement::Image { loc_alpha, force_reset_alpha, .. }, None)
                     if loc_alpha != 255.0_f32.to_bits() || force_reset_alpha =>
                 {
@@ -1857,6 +1868,7 @@ impl Builder {
                             inherited_alpha: (alpha < 255.0).then_some(alpha),
                             force_reset_alpha,
                         },
+                        &mut visibility,
                     )
                 }
                 (Placement::ScreenImage { loc_plane, loc_alpha, non_override, .. }, None) => {
@@ -1870,9 +1882,10 @@ impl Builder {
                             inherited_alpha: (non_override && alpha < 255.0).then_some(alpha),
                             force_reset_alpha: false,
                         },
+                        &mut visibility,
                     )
                 }
-                (_, None) => vm.write_view_appearance(buf, id),
+                (_, None) => vm.write_view_appearance(buf, id, &mut visibility),
             };
             if drew && surface {
                 buf.pop();
@@ -2001,6 +2014,7 @@ impl Builder {
         let app_cache = shared_app_cache.unwrap_or_else(|| Arc::new(CachedAppearance::default()));
         let pose_base = shared_pose_base.unwrap_or_else(|| Arc::clone(&app_cache));
         Some(Rc::new(Row {
+            see_range: visibility.range,
             wire: WireRow {
                 id,
                 json: buf.as_str().into(),
@@ -2277,6 +2291,7 @@ pub(super) fn full_len(atoms: &[Handle], screen: &[Handle]) -> usize {
 pub(super) fn test_row(id: ObjId, wire: String) -> Handle {
     let app_cache = Arc::new(CachedAppearance::default());
     Rc::new(Row {
+        see_range: f32::NEG_INFINITY..f32::INFINITY,
         wire: WireRow {
             id,
             json: wire.into_boxed_str(),
