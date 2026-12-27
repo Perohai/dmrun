@@ -34,7 +34,7 @@ DMRun runs unmodified DreamMaker (`.dme`) projects — including full-size Space
 - **Multi-language UI** — Switch interface language on the fly without leaving the game.
 
 ### For Server Hosts
-- **Built for big rounds** — 64-bit Rust runtime with no 32-bit memory cap, ~9× faster script execution than BYOND 516, built-in `rust-g`, and optional JIT so one server can smoothly hold hundreds of players.
+- **Built for big rounds** — 64-bit Rust runtime with no 32-bit memory cap, **16× faster bytecode VM** and up to **157× faster with Cranelift JIT** than BYOND 516 on `bench.dme`, built-in `rust-g`, so one server can smoothly hold hundreds of players.
 - **Live hot-reload & fast round changes** — Update DM code, sprites, skins, and translations mid-round without kicking players; use pre-warmed memory standby and world snapshots to cut round restarts down to seconds.
 - **Web Operator Console (DMRun Studio)** — Manage servers, branches, PR test-merges, hot configs, live players, and round replays from one browser dashboard with role-based tokens.
 - **Works with BYOND 516** — Let browser, desktop, and classic `DreamSeeker` players play together on the same server, or bridge browsers to an existing `DreamDaemon` server.
@@ -68,13 +68,13 @@ Browse community servers, launch desktop or browser sessions in one click, and o
 
 | Workload | BYOND 516 / Legacy | DMRun | Improvement |
 | --- | --- | --- | --- |
-| **DM script benchmark** ([`bench.dme`](examples/bench/bench.dme), 1M iterations) | ~3.5 s (`DreamDaemon 516.1688`) | **0.39 s** (faster with JIT) | **~8.9× faster** |
-| **Large SS13 codebase startup** (255×255 `/tg/station`-class `.dme`) | 25–60+ s cold compile | **5.3 s** cold / **0.15 s** cached (**2.8 s** full boot) | **-97% warm parse** |
+| **DM script benchmark** ([`bench.dme`](examples/bench/bench.dme), 1M iterations) | **2.67 s** (`DreamDaemon 516.1689`) | **0.17 s** (Bytecode VM) / **0.017 s** (Cranelift JIT) | **16× (VM) / 157× (JIT)** |
+| **Large SS13 codebase parse** (255×255 ~29k-file `.dme`) | **37.5 s** (`DreamMaker 516.1689`) | **3.3 s** cold / **0.16 s** warm cache | **11× cold / >200× warm** |
 | **300 active moving players** (`examples/hello/hello.dme`) | Legacy 32-bit single-thread | **300/300** joined in **0.1 s**, **0** overruns, **211 MB** RAM | Scales to **300+ players** |
 | **200 concurrent players on 255×255 SS13** | ~3–4 GB 32-bit cap; heavy lag >100–150 | **200/200** connected in **1.0 s**, **0.5 ms** p95 tick, **969 MB** RAM | Smooth high-pop rounds |
 | **Movement bandwidth** (27 frames) | 106 KB (uncompressed full snapshots) | **1.7 KB** (binary delta + deflate) | **-98% traffic** |
 
-*Measured on Linux x86_64 release builds without JIT. Real capacity depends on the codebase, map, hardware, and player activity.*
+*DM script and parse numbers measured on Linux x86_64 (Intel Core i7-12800HX) release builds (`--features jemalloc,jit`, thin LTO) against stock BYOND 516.1689 (5–7 run medians; DMRun script times include `.dme` parse and JIT compile). Real capacity depends on the codebase, map, hardware, and player activity.*
 
 ## Optional Modern Enhancements
 
