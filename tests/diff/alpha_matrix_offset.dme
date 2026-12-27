@@ -1,0 +1,8 @@
+/obj/lo
+/world/New()
+	var/obj/lo/L = new()
+	L.color = list(1, 0.95, 0.92, 0,  1, 0.95, 0.92, 0,  1, 0.95, 0.92, 0,  1, 0.95, 0.92, 0,  0, 0, 0, 1)
+	world.log << "before [L.alpha] [jointext(L.color,",")]"
+	L.alpha = 128
+	world.log << "after [L.alpha] [jointext(L.color,",")]"
+	del world
