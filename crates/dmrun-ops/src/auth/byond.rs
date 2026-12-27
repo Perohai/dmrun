@@ -566,17 +566,34 @@ impl Auth {
         Ok(!collision)
     }
 
+    pub fn check_byond_guard(
+        &self,
+        identity: &dmrun_protocol::byond_auth::ParsedAuth,
+        peer: std::net::IpAddr,
+    ) -> Option<std::result::Result<(), String>> {
+        if !self.bypass_hub(peer) {
+            return None;
+        }
+        self.byond_guard
+            .as_ref()
+            .map(|guard| guard.check(identity, peer))
+    }
+
     fn verify_native_trust(
         &self,
         identity: &dmrun_protocol::byond_auth::ParsedAuth,
         hub_verified: bool,
+        guard_approved: bool,
         peer: std::net::IpAddr,
         hub_required_msg: &'static str,
     ) -> std::result::Result<(), String> {
         if identity.is_guest {
             return Err(hub_required_msg.into());
         }
-        if hub_verified || (self.offline_link && peer.is_loopback()) {
+        if hub_verified
+            || (guard_approved && self.bypass_hub(peer))
+            || (self.offline_link && peer.is_loopback())
+        {
             return Ok(());
         }
         if self.bypass_hub(peer) {
@@ -596,6 +613,17 @@ impl Auth {
         hub_verified: bool,
         peer: std::net::IpAddr,
     ) -> Option<String> {
+        self.native_command_with_guard(line, identity, hub_verified, false, peer)
+    }
+
+    pub fn native_command_with_guard(
+        &self,
+        line: &str,
+        identity: &dmrun_protocol::byond_auth::ParsedAuth,
+        hub_verified: bool,
+        guard_approved: bool,
+        peer: std::net::IpAddr,
+    ) -> Option<String> {
         let mut words = line.split_ascii_whitespace();
         let command = words.next()?.to_ascii_lowercase();
         if !matches!(command.as_str(), ".byondlink" | ".weblogin") {
@@ -604,6 +632,7 @@ impl Auth {
         if let Err(msg) = self.verify_native_trust(
             identity,
             hub_verified,
+            guard_approved,
             peer,
             "A named BYOND account verified by the Hub is required.",
         ) {
@@ -721,9 +750,20 @@ impl Auth {
         hub_verified: bool,
         peer: std::net::IpAddr,
     ) -> Option<String> {
+        self.byond_web_complete_native_with_guard(identity, hub_verified, false, peer)
+    }
+
+    pub fn byond_web_complete_native_with_guard(
+        &self,
+        identity: &dmrun_protocol::byond_auth::ParsedAuth,
+        hub_verified: bool,
+        guard_approved: bool,
+        peer: std::net::IpAddr,
+    ) -> Option<String> {
         if let Err(msg) = self.verify_native_trust(
             identity,
             hub_verified,
+            guard_approved,
             peer,
             "BYOND Hub verification is required.",
         ) {
@@ -1399,6 +1439,124 @@ mod tests {
         let guest = dmrun_protocol::byond_auth::ParsedAuth::anonymous_guest();
         assert_eq!(
             auth.byond_web_complete_native(&guest, false, cidr_peer)
+                .as_deref(),
+            Some("BYOND Hub verification is required.")
+        );
+    }
+
+    #[test]
+    fn byond_guard_precheck_and_with_guard_skip_redundant_http_and_require_cidr() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut auth = Auth::open(dir.path(), false, Some(8382)).unwrap();
+        auth.offline_link = false;
+        auth.no_hub_cidrs = CidrList::parse("198.51.100.0/24\n").unwrap();
+
+        let cidr_peer: std::net::IpAddr = "198.51.100.17".parse().unwrap();
+        let mapped_peer: std::net::IpAddr = "::ffff:198.51.100.17".parse().unwrap();
+        let other_peer: std::net::IpAddr = "203.0.113.42".parse().unwrap();
+
+        let mut identity = dmrun_protocol::byond_auth::ParsedAuth::anonymous_guest();
+        identity.is_guest = false;
+        identity.key = "Space Captain".into();
+        identity.ckey = "spacecaptain".into();
+        identity.computer_id = "1234567890".into();
+
+        // Closed port proves no HTTP request is made when skipped.
+        let closed_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed_addr = closed_listener.local_addr().unwrap();
+        drop(closed_listener);
+
+        // 1. check_byond_guard returns None when byond_guard is unconfigured or peer is outside CIDR.
+        assert!(auth.check_byond_guard(&identity, cidr_peer).is_none());
+        auth.byond_guard = Some(ByondGuard {
+            url: format!("http://{closed_addr}/never"),
+            secret: "guard_tok_secret".into(),
+        });
+        assert!(auth.check_byond_guard(&identity, other_peer).is_none());
+
+        // 2. check_byond_guard returns Some(Ok(())) on allow and Some(Err(msg)) on deny for CIDR peers.
+        let (ok_url, ok_handle) = spawn_mock_webhook("200 OK", r#"{"allow":true}"#);
+        auth.byond_guard = Some(ByondGuard {
+            url: ok_url,
+            secret: "guard_tok_secret".into(),
+        });
+        assert_eq!(auth.check_byond_guard(&identity, mapped_peer), Some(Ok(())));
+        let _ = ok_handle.join().unwrap();
+
+        let (deny_url, deny_handle) = spawn_mock_webhook(
+            "200 OK",
+            r#"{"allow":false,"message":"admin_protected: verify via BYOND Hub"}"#,
+        );
+        auth.byond_guard = Some(ByondGuard {
+            url: deny_url,
+            secret: "guard_tok_secret".into(),
+        });
+        assert_eq!(
+            auth.check_byond_guard(&identity, cidr_peer),
+            Some(Err("admin_protected: verify via BYOND Hub".into()))
+        );
+        let _ = deny_handle.join().unwrap();
+
+        // 3. guard_approved = true on CIDR peer skips redundant HTTP call to byond_guard.
+        auth.byond_guard = Some(ByondGuard {
+            url: format!("http://{closed_addr}/must-not-be-called"),
+            secret: "guard_tok_secret".into(),
+        });
+        let (wh_url, wh_handle) = spawn_mock_webhook(
+            "200 OK",
+            r#"{"matched":true,"message":"Pre-approved CN -> webhook ok"}"#,
+        );
+        auth.byond_webhook = Some(ByondWebhook {
+            url: wh_url,
+            secret: "wh_tok_secret".into(),
+        });
+        let reply = auth
+            .byond_web_complete_native_with_guard(&identity, false, true, mapped_peer)
+            .unwrap();
+        assert_eq!(reply, "Pre-approved CN -> webhook ok");
+        let _ = wh_handle.join().unwrap();
+
+        // Same for native_command_with_guard (.weblogin -> local ticket without contacting guard).
+        auth.byond_webhook = None;
+        let cmd_reply = auth
+            .native_command_with_guard(".weblogin", &identity, false, true, cidr_peer)
+            .unwrap();
+        assert!(cmd_reply.starts_with("Browser login code: "));
+
+        // 4. hub_verified = true on CIDR peer (after fallback Hub approval) also skips byond_guard.
+        let (wh_url2, wh_handle2) = spawn_mock_webhook(
+            "200 OK",
+            r#"{"matched":true,"message":"Hub fallback -> webhook ok"}"#,
+        );
+        auth.byond_webhook = Some(ByondWebhook {
+            url: wh_url2,
+            secret: "wh_tok_secret".into(),
+        });
+        let hub_reply = auth
+            .byond_web_complete_native_with_guard(&identity, true, false, cidr_peer)
+            .unwrap();
+        assert_eq!(hub_reply, "Hub fallback -> webhook ok");
+        let _ = wh_handle2.join().unwrap();
+
+        // 5. Spoofed guard_approved = true MUST NOT bypass non-CIDR IPs or guests.
+        auth.byond_webhook = Some(ByondWebhook {
+            url: format!("http://{closed_addr}/never-webhook"),
+            secret: "wh_tok_secret".into(),
+        });
+        assert_eq!(
+            auth.byond_web_complete_native_with_guard(&identity, false, true, other_peer)
+                .as_deref(),
+            Some("BYOND Hub verification is required.")
+        );
+        assert_eq!(
+            auth.native_command_with_guard(".weblogin", &identity, false, true, other_peer)
+                .as_deref(),
+            Some("A named BYOND account verified by the Hub is required.")
+        );
+
+        let guest = dmrun_protocol::byond_auth::ParsedAuth::anonymous_guest();
+        assert_eq!(
+            auth.byond_web_complete_native_with_guard(&guest, false, true, cidr_peer)
                 .as_deref(),
             Some("BYOND Hub verification is required.")
         );
