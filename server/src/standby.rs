@@ -1196,6 +1196,8 @@ struct RoundEndWatcher {
     initial_watch_stamp: Option<FileStamp>,
     candidate_watch_stamp: Option<FileStamp>,
     failed_this_round: bool,
+    sources_invalidated: bool,
+    skipped_reason: Option<&'static str>,
 }
 
 impl Default for RoundEndWatcher {
@@ -1207,6 +1209,8 @@ impl Default for RoundEndWatcher {
             initial_watch_stamp: watched_selector_stamp(),
             candidate_watch_stamp: None,
             failed_this_round: false,
+            sources_invalidated: false,
+            skipped_reason: None,
         }
     }
 }
@@ -1218,6 +1222,8 @@ impl RoundEndWatcher {
         self.initial_watch_stamp = watched_selector_stamp();
         self.candidate_watch_stamp = None;
         self.failed_this_round = false;
+        self.sources_invalidated = false;
+        self.skipped_reason = None;
     }
 }
 
@@ -1250,7 +1256,6 @@ pub struct WorldBaton {
     closing: Vec<net::WsOut>,
     drive: Drive,
     planner: Planner,
-    sources: Sources,
     input: Option<Arc<std::sync::Mutex<crate::InputQueue>>>,
     swap: Option<Instant>,
 }
@@ -1259,6 +1264,7 @@ pub struct Planner {
     mode: Mode,
     make: Factory,
     maps: Vec<PathBuf>,
+    sources: Sources,
     reads: BootReadTracker,
     image: Option<snapshot::Golden>,
     live: Option<Candidate>,
@@ -1335,6 +1341,43 @@ enum Exit {
 }
 
 impl Planner {
+    fn cold_reboot_skip_reason(&mut self) -> Option<&'static str> {
+        if crate::staged_binary_pending() {
+            return Some("pending_engine_upgrade");
+        }
+        if net::admission::verifying() {
+            return Some("admission_verifying");
+        }
+        if self.watcher.sources_invalidated || !self.sources.stamps.current() {
+            // Source files changed on disk since boot (e.g. git pull / hot-reload);
+            // this process is guaranteed to cold-reboot at round end so never spin up
+            // a doomed standby VM (which wastes RAM and inserts phantom round DB rows).
+            self.watcher.sources_invalidated = true;
+            return Some("sources_changed");
+        }
+        None
+    }
+
+    fn record_prewarm_skip(&mut self, skip_reason: &'static str) {
+        if self.watcher.skipped_reason == Some(skip_reason) {
+            return;
+        }
+        self.watcher.skipped_reason = Some(skip_reason);
+        eprintln!(
+            "[standby] skipping prewarm: cold reboot already required (reason={skip_reason})"
+        );
+        let fallback_code = if self.image.is_some() { 2 } else { 0 };
+        metrics::global()
+            .warm_standby_state
+            .store(fallback_code, Relaxed);
+        update_status(|s| {
+            s.mode = self.mode.as_str().to_string();
+            s.state_code = fallback_code;
+            s.state = if fallback_code == 2 { "snapshot" } else { "idle" }.to_string();
+            s.reason = Some(skip_reason.to_string());
+        });
+    }
+
     pub fn poll(&mut self) {
         self.poll_inner(None);
     }
@@ -1378,6 +1421,7 @@ impl Planner {
             if self.live.is_none() {
                 self.armed = true;
                 self.watcher.failed_this_round = false;
+                self.watcher.skipped_reason = None;
                 self.arm_reason = reason;
             }
         }
@@ -1418,33 +1462,38 @@ impl Planner {
             {
                 if let Some(live_vm) = vm {
                     if let Some(matched) = pol.trigger_when.iter().find(|rule| rule.eval(live_vm)) {
-                        let watch_updated = pol.watch_file.is_some()
-                            && cur_watch_stamp != self.watcher.initial_watch_stamp;
-                        let wait_satisfied = watch_updated
-                            || pol.wait_until.iter().any(|rule| rule.eval(live_vm));
-                        let should_wait = !wait_satisfied
-                            && pol.wait_when.iter().any(|rule| rule.eval(live_vm));
+                        if let Some(skip_reason) = self.cold_reboot_skip_reason() {
+                            self.record_prewarm_skip(skip_reason);
+                        } else {
+                            self.watcher.skipped_reason = None;
+                            let watch_updated = pol.watch_file.is_some()
+                                && cur_watch_stamp != self.watcher.initial_watch_stamp;
+                            let wait_satisfied = watch_updated
+                                || pol.wait_until.iter().any(|rule| rule.eval(live_vm));
+                            let should_wait = !wait_satisfied
+                                && pol.wait_when.iter().any(|rule| rule.eval(live_vm));
 
-                        if should_wait {
-                            let started = *self
-                                .watcher
-                                .wait_started
-                                .get_or_insert_with(Instant::now);
-                            if started.elapsed() >= self.watcher.wait_limit {
+                            if should_wait {
+                                let started = *self
+                                    .watcher
+                                    .wait_started
+                                    .get_or_insert_with(Instant::now);
+                                if started.elapsed() >= self.watcher.wait_limit {
+                                    self.armed = true;
+                                    self.arm_reason = Some(matched.label.clone());
+                                } else {
+                                    m.warm_standby_state.store(4, Relaxed);
+                                    update_status(|s| {
+                                        s.state_code = 4;
+                                        s.state = "waiting_vote".to_string();
+                                        s.map_name = read_watched_selector_name();
+                                        s.reason = Some("waiting_map_vote".to_string());
+                                    });
+                                }
+                            } else {
                                 self.armed = true;
                                 self.arm_reason = Some(matched.label.clone());
-                            } else {
-                                m.warm_standby_state.store(4, Relaxed);
-                                update_status(|s| {
-                                    s.state_code = 4;
-                                    s.state = "waiting_vote".to_string();
-                                    s.map_name = read_watched_selector_name();
-                                    s.reason = Some("waiting_map_vote".to_string());
-                                });
                             }
-                        } else {
-                            self.armed = true;
-                            self.arm_reason = Some(matched.label.clone());
                         }
                     }
                 }
@@ -1461,6 +1510,19 @@ impl Planner {
             };
 
         if should_spawn {
+            if !self.armed
+                && self.watcher.skipped_reason.is_some()
+                && self.watcher.last_check.elapsed() < Duration::from_secs(2)
+            {
+                return;
+            }
+            if let Some(skip_reason) = self.cold_reboot_skip_reason() {
+                self.armed = false;
+                self.watcher.last_check = Instant::now();
+                self.record_prewarm_skip(skip_reason);
+                return;
+            }
+            self.watcher.skipped_reason = None;
             self.armed = false;
             let reason = self.arm_reason.clone().unwrap_or_else(|| "auto".to_string());
             let map_name = read_watched_selector_name();
@@ -1810,7 +1872,7 @@ impl WorldBaton {
             reset_thread_round_caches();
             self.planner.poll();
             let p = &mut self.planner;
-            let sources_ok = self.sources.valid();
+            let sources_ok = p.sources.valid();
             let base_valid = p.mode != Mode::Off && !net::admission::verifying() && sources_ok;
             if base_valid {
                 // Live standby candidate carries its own fresh BootReadTracker (`c.built`),
@@ -1868,7 +1930,7 @@ impl WorldBaton {
                     }
                 }
             } else if p.mode != Mode::Off && !sources_ok {
-                let changed: Vec<String> = self
+                let changed: Vec<String> = p
                     .sources
                     .stamps
                     .changed_paths(5)
@@ -1941,6 +2003,7 @@ pub(super) fn serve(
             mode,
             make,
             maps,
+            sources,
             reads,
             image,
             live: None,
@@ -1950,7 +2013,6 @@ pub(super) fn serve(
             watcher: RoundEndWatcher::default(),
             boot_seed: None,
         },
-        sources,
         input,
         swap: None,
     };
@@ -2143,6 +2205,10 @@ mod tests {
             mode: Mode::RoundEnd,
             make,
             maps: Vec::new(),
+            sources: Sources {
+                stamps: BootReadTracker::default(),
+                _deps: None,
+            },
             reads: BootReadTracker::default(),
             image: None,
             live: Some(Candidate {

@@ -60,7 +60,7 @@ struct SharedState {
     web_dir: PathBuf,
     dmrun_bin: Option<PathBuf>,
     atelier_handler: Option<AtelierHandler>,
-    worlds: crate::preview::Worlds,
+    worlds: Arc<crate::preview::Worlds>,
     live_mapping: Arc<crate::live_mapping::LiveMappingManager>,
     self_updater: Arc<SelfUpdater>,
     platform_updater: Arc<PlatformUpdater>,
@@ -178,6 +178,7 @@ pub(crate) fn start_server(
 
     let token_copy = auth.token().map(str::to_string);
     let live_mapping = Arc::new(crate::live_mapping::LiveMappingManager::new());
+    let worlds = Arc::new(crate::preview::Worlds::default());
     let self_updater = Arc::new(SelfUpdater::new(config.self_update));
     let platform_updater = PlatformUpdater::new(
         config.platform_update,
@@ -187,6 +188,41 @@ pub(crate) fn start_server(
         Arc::clone(&shutdown),
         enable_background_loops,
     );
+    struct StudioRoundSwapHandoff {
+        operator: std::sync::Weak<OperatorManager>,
+        live_mapping: Arc<crate::live_mapping::LiveMappingManager>,
+        worlds: Arc<crate::preview::Worlds>,
+        self_updater: Arc<SelfUpdater>,
+        platform_updater: std::sync::Weak<PlatformUpdater>,
+    }
+    impl crate::operator::supervisor::RoundSwapHandoffHook for StudioRoundSwapHandoff {
+        fn can_handoff(&self, exiting_id: &str) -> bool {
+            let Some(operator) = self.operator.upgrade() else {
+                return false;
+            };
+            let platform_busy = self
+                .platform_updater
+                .upgrade()
+                .is_some_and(|p| p.is_busy());
+            self.self_updater.can_handoff_round_swap(
+                exiting_id,
+                &operator,
+                &self.live_mapping,
+                &self.worlds,
+                platform_busy,
+            )
+        }
+        fn trigger_handoff(&self, _exiting_id: &str) {
+            self.self_updater.trigger_round_swap_handoff();
+        }
+    }
+    operator.set_handoff_hook(Arc::new(StudioRoundSwapHandoff {
+        operator: Arc::downgrade(&operator),
+        live_mapping: Arc::clone(&live_mapping),
+        worlds: Arc::clone(&worlds),
+        self_updater: Arc::clone(&self_updater),
+        platform_updater: Arc::downgrade(&platform_updater),
+    }));
     if enable_background_loops {
         operator.start_background_loops()?;
     }
@@ -201,7 +237,7 @@ pub(crate) fn start_server(
         web_dir,
         dmrun_bin,
         atelier_handler: config.atelier_handler,
-        worlds: crate::preview::Worlds::default(),
+        worlds,
         live_mapping: Arc::clone(&live_mapping),
         self_updater: Arc::clone(&self_updater),
         platform_updater: Arc::clone(&platform_updater),

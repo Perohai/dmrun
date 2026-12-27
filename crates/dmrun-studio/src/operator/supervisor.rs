@@ -203,6 +203,15 @@ fn can_resume_reboot(code: Option<i32>, supervised: bool, stopped: bool, accepte
     supervised && code == Some(REBOOT_REQUESTED) && !stopped && accepted
 }
 
+/// Hook allowing `Supervisor` to hand off to Studio self-replacement right at the
+/// round boundary (after an exiting managed child has stopped and BEFORE spawning the
+/// next round), avoiding a redundant cold boot that would immediately be killed when
+/// Studio replaces itself.
+pub trait RoundSwapHandoffHook: Send + Sync {
+    fn can_handoff(&self, exiting_id: &str) -> bool;
+    fn trigger_handoff(&self, exiting_id: &str);
+}
+
 /// Manages live child processes, log buffers, telemetry polling, and lifecycle actions.
 pub struct Supervisor {
     store: Arc<Store>,
@@ -212,6 +221,7 @@ pub struct Supervisor {
     logs: Mutex<HashMap<String, Arc<LogHub>>>,
     crashes: Mutex<HashMap<String, VecDeque<Instant>>>,
     lkg_hook: RwLock<Option<Arc<dyn EngineLkgHook>>>,
+    handoff_hook: RwLock<Option<Arc<dyn RoundSwapHandoffHook>>>,
     verified_engine_sha256s: RwLock<HashSet<String>>,
     boot_rollback_attempted: Mutex<HashMap<String, HashSet<String>>>,
     next_gen: AtomicU64,
@@ -232,6 +242,7 @@ impl Supervisor {
             logs: Mutex::new(HashMap::new()),
             crashes: Mutex::default(),
             lkg_hook: RwLock::new(None),
+            handoff_hook: RwLock::new(None),
             verified_engine_sha256s: RwLock::new(HashSet::new()),
             boot_rollback_attempted: Mutex::new(HashMap::new()),
             next_gen: AtomicU64::new(1),
@@ -241,6 +252,22 @@ impl Supervisor {
 
     pub fn set_lkg_hook(&self, hook: Arc<dyn EngineLkgHook>) {
         *self.lkg_hook.write().unwrap() = Some(hook);
+    }
+
+    pub fn set_handoff_hook(&self, hook: Arc<dyn RoundSwapHandoffHook>) {
+        *self.handoff_hook.write().unwrap() = Some(hook);
+    }
+
+    fn can_handoff_to_studio(&self, exiting_id: &str) -> bool {
+        let hook = self.handoff_hook.read().unwrap().clone();
+        hook.is_some_and(|h| h.can_handoff(exiting_id))
+    }
+
+    fn trigger_handoff_to_studio(&self, exiting_id: &str) {
+        let hook = self.handoff_hook.read().unwrap().clone();
+        if let Some(h) = hook {
+            h.trigger_handoff(exiting_id);
+        }
     }
 
     pub(crate) fn pin_binary_sha256(path: &Path) -> anyhow::Result<String> {
@@ -524,6 +551,19 @@ impl Supervisor {
     /// True if any instance currently has an active git-sync, prewarm, or deployment job.
     pub fn has_active_deployment_lock(&self) -> bool {
         let locks: Vec<Arc<Mutex<()>>> = self.deployments.lock().unwrap().values().cloned().collect();
+        locks.iter().any(|m| m.try_lock().is_err())
+    }
+
+    /// True if any instance OTHER than `exclude_id` holds an active deployment lock.
+    pub fn has_other_active_deployment_lock(&self, exclude_id: &str) -> bool {
+        let locks: Vec<Arc<Mutex<()>>> = self
+            .deployments
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(id, _)| id.as_str() != exclude_id)
+            .map(|(_, lock)| Arc::clone(lock))
+            .collect();
         locks.iter().any(|m| m.try_lock().is_err())
     }
 
@@ -848,6 +888,40 @@ impl Supervisor {
                     }
                 } else if authorized && auto_restart.is_ok() {
                     let plan = plan.take().unwrap();
+                    let can_defer_to_studio_self_replace = plan.is_engine_only()
+                        && sup
+                            .store
+                            .get(&id_owned)
+                            .is_some_and(|r| r.config.auto_start && !r.config.external_managed)
+                        && sup.can_handoff_to_studio(&id_owned);
+                    if can_defer_to_studio_self_replace {
+                        let persisted = sup.store.mutate_record(&id_owned, true, |r| {
+                            r.runtime.state = "stopped".into();
+                            r.runtime.pending_deploy = false;
+                            let d = &mut r.runtime.deployment;
+                            d.previous_sha256 = Some(managed.binary.sha256.clone());
+                            d.plan = None;
+                            d.candidate_sha256 = None;
+                            d.failed_prewarm_sha256 = None;
+                            d.candidate_commit = None;
+                            d.base_commit = None;
+                            d.retry_held = false;
+                            d.transition("active", None);
+                        });
+                        if persisted.is_ok() {
+                            // Release the workspace lock BEFORE triggering Studio self-replacement
+                            // so the restarted Studio can immediately auto-start this instance
+                            // once on the newly staged binary with zero wasted rounds.
+                            drop(workspace);
+                            let msg = format!(
+                                "deferring launch of '{id_owned}' until Studio self-replacement completes (reason=round_swap_handoff)"
+                            );
+                            eprintln!("[studio] {msg}");
+                            hub_watch.push("studio", msg);
+                            sup.trigger_handoff_to_studio(&id_owned);
+                            return;
+                        }
+                    }
                     if let Err(e) = sup.activate(&id_owned, &plan, Some(&managed.binary), workspace) {
                         hub_watch.push("studio", format!("activation failed: {e:#}"));
                     }

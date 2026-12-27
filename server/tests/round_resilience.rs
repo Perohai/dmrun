@@ -1219,3 +1219,108 @@ var/round_seed = 0
     };
     assert_ne!(first_name, second["name"].as_str().unwrap_or(""));
 }
+
+#[test]
+fn round_end_skips_prewarm_when_sources_changed() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    fs::create_dir_all(d.join("data")).unwrap();
+    fs::write(
+        d.join("dmrun.toml"),
+        r#"
+[warm_standby]
+mode = "round-end"
+trigger_when = [
+  "shuttle_escape@SSshuttle.emergency.mode=escape",
+]
+"#,
+    )
+    .unwrap();
+    let base_dme = r#"
+/datum/shuttle_port
+    var/mode = "idle"
+/datum/shuttle_sys
+    var/datum/shuttle_port/emergency
+var/datum/shuttle_sys/SSshuttle
+
+/world/New()
+    SSshuttle = new
+    SSshuttle.emergency = new
+    text2file("boot\n", "data/boots.log")
+    spawn(0)
+        loop()
+
+/world/proc/loop()
+    while(1)
+        if(fexists("data/cmd.txt"))
+            var/cmd = file2text("data/cmd.txt")
+            fdel("data/cmd.txt")
+            if(cmd == "escape")
+                SSshuttle.emergency.mode = "escape"
+        sleep(1)
+"#;
+    fs::write(d.join("game.dme"), base_dme).unwrap();
+
+    let port = TcpListener::bind(("127.0.0.1", 0))
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let _server = launch(d, "round-end", &["--http", &port.to_string()]);
+
+    let get_status = || -> serde_json::Value {
+        let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        s.write_all(b"GET /status HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        let mut buf = String::new();
+        s.read_to_string(&mut buf).unwrap();
+        let body = buf.split("\r\n\r\n").nth(1).unwrap_or("");
+        serde_json::from_str(body).unwrap_or(serde_json::Value::Null)
+    };
+
+    let t0 = Instant::now();
+    loop {
+        if let Ok(mut s) = TcpStream::connect(("127.0.0.1", port)) {
+            let _ = s.write_all(b"GET /readyz HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+            let mut buf = String::new();
+            let _ = s.read_to_string(&mut buf);
+            if buf.contains("200 OK") {
+                break;
+            }
+        }
+        assert!(t0.elapsed() < Duration::from_secs(15), "{}", fs::read_to_string(d.join("stderr")).unwrap_or_default());
+        thread::sleep(Duration::from_millis(50));
+    }
+
+    // Modify source file on disk (simulating Studio git pull / hot-reload).
+    // Because cold reboot is now guaranteed at round end, warm standby MUST skip prewarm
+    // instead of spawning a doomed standby VM (which would insert phantom SQL round rows).
+    thread::sleep(Duration::from_millis(20));
+    fs::write(d.join("game.dme"), format!("{base_dme}\n// hot-reloaded edit\n")).unwrap();
+    fs::write(d.join("data/cmd.txt"), "escape").unwrap();
+
+    let t1 = Instant::now();
+    loop {
+        let st = get_status();
+        if st["warm_standby"]["reason"] == "sources_changed" {
+            assert_eq!(st["warm_standby"]["state"], "idle");
+            break;
+        }
+        assert!(
+            t1.elapsed() < Duration::from_secs(10),
+            "expected warm_standby to skip prewarm with sources_changed, status={st}, stderr={}",
+            fs::read_to_string(d.join("stderr")).unwrap_or_default()
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
+    let stderr = fs::read_to_string(d.join("stderr")).unwrap_or_default();
+    assert!(
+        stderr.contains("[standby] skipping prewarm: cold reboot already required (reason=sources_changed)"),
+        "expected skip log, got:\n{stderr}"
+    );
+    assert!(
+        !stderr.contains("[standby] warming next round"),
+        "must not spawn a doomed warm standby when sources changed:\n{stderr}"
+    );
+}

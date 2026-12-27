@@ -88,6 +88,12 @@ pub(super) struct Plan {
     pub(super) round_end_armed: bool,
 }
 
+impl Plan {
+    pub(super) fn is_engine_only(&self) -> bool {
+        self.checkout.is_none()
+    }
+}
+
 fn write_control(child: &ManagedChild, message: Request) -> anyhow::Result<()> {
     let mut guard = child.child.lock().unwrap();
     let stdin = guard.as_mut().and_then(|c| c.stdin.as_mut()).context("child has exited")?;
@@ -267,6 +273,77 @@ impl Supervisor {
         *child.plan.lock().unwrap() = Some(plan);
         self.push_studio_log(id, message.clone());
         Ok(ArmUpgradeResult { ok: true, armed_on_server: false, pending_deploy: true, message })
+    }
+
+    /// True if `id` currently has a queued engine-only upgrade plan that has not yet
+    /// started an in-world cooperative drain (`sent.is_none() && checkout.is_none()`).
+    pub(crate) fn is_pending_engine_only_idle_plan(&self, id: &str) -> bool {
+        let Some(child) = self.processes.lock().unwrap().get(id).cloned() else {
+            return false;
+        };
+        let guard = child.plan.lock().unwrap();
+        guard
+            .as_ref()
+            .is_some_and(|p| p.sent.is_none() && p.checkout.is_none())
+    }
+
+    /// Refresh an already-queued engine-only upgrade plan to the newest staged `dmrun`
+    /// binary without cancelling an armed `RoundEndDrain` or clobbering deployment phase.
+    ///
+    /// Caller MUST hold `deployment_lock(id)`.
+    pub(crate) fn refresh_pending_engine_binary_locked(
+        &self,
+        id: &str,
+        staged: Binary,
+    ) -> anyhow::Result<bool> {
+        let Some(rec) = self.store.get(id) else {
+            return Ok(false);
+        };
+        let Some(child) = self.processes.lock().unwrap().get(id).cloned() else {
+            return Ok(false);
+        };
+        let needs_refresh = {
+            let guard = child.plan.lock().unwrap();
+            guard.as_ref().is_some_and(|p| {
+                p.sent.is_none() && p.checkout.is_none() && p.binary.sha256 != staged.sha256
+            })
+        };
+        if !needs_refresh {
+            return Ok(false);
+        }
+        staged.verify()?;
+        staged.check_protocol()?;
+        if cache_enabled(&rec.config) {
+            let warm = self.prewarm_locked(id, &staged)?;
+            if !warm.ok {
+                bail!("{}", warm.message);
+            }
+        }
+        staged.verify()?;
+        let mut guard = child.plan.lock().unwrap();
+        let Some(plan) = guard.as_mut() else {
+            return Ok(false);
+        };
+        if plan.sent.is_some() || plan.checkout.is_some() || plan.binary.sha256 == staged.sha256 {
+            return Ok(false);
+        }
+        let prev_sha = plan.binary.sha256.clone();
+        let plan_id = plan.id;
+        plan.binary = staged.clone();
+        drop(guard);
+        let _ = self.store.mutate_record(id, true, |r| {
+            r.runtime.deployment.candidate_sha256 = Some(staged.sha256.clone());
+            r.runtime.deployment.failed_prewarm_sha256 = None;
+        });
+        self.push_studio_log(
+            id,
+            format!(
+                "refreshed queued round-end plan {plan_id} engine target {} -> {}",
+                &prev_sha[..prev_sha.len().min(7)],
+                &staged.sha256[..staged.sha256.len().min(7)],
+            ),
+        );
+        Ok(true)
     }
 
     pub(super) fn best_effort_cancel_round_end(&self, id: &str, plan: &Plan) {
