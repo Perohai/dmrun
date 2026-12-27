@@ -1109,6 +1109,58 @@ impl CProc {
         self.parent_entry.clear();
     }
 
+    /// Reset cached `TypeDefaults`/`OwnVars` slots and recompute `FIELD_IC_*`
+    /// flags in-place for every `FieldIC` referencing any symbol in `syms`.
+    /// Protects even suspended fibers still holding an `Rc<CProc>`.
+    pub fn invalidate_field_ics_for(
+        &self,
+        syms: &crate::fast::HashSet<Sym>,
+        vm: &crate::interp::Vm,
+    ) {
+        if syms.is_empty() {
+            return;
+        }
+        for i in 0..self.field_ics.len() {
+            self.field_ics.update(i, |ic| {
+                if !syms.contains(&ic.sym) {
+                    return;
+                }
+                ic.syms_ptrs = [0; 4];
+                ic.slots = [u16::MAX; 4];
+                ic.own_layout_word = 0;
+                ic.own_slot = u16::MAX;
+                let sym = ic.sym;
+                let mut flags = 0u8;
+                if sym.0 < 256 {
+                    flags |= FIELD_IC_LOW_SYM;
+                }
+                let not_const = !vm.is_const_member_sym_uncached(sym);
+                if not_const {
+                    flags |= FIELD_IC_NOT_CONST;
+                }
+                if !vm.static_member_names.contains(&sym) {
+                    if !crate::vm_exec::is_special_field_sym(sym) {
+                        flags |= FIELD_IC_PLAIN_READ;
+                    }
+                    if crate::vm_exec::is_plain_writable_field_sym(sym)
+                        && sym != vm.sym_anchored
+                    {
+                        flags |= FIELD_IC_PLAIN_WRITE;
+                        if crate::interp::converts_on_write(sym) {
+                            flags |= FIELD_IC_CONVERTS;
+                        } else if not_const
+                            && !crate::interp::VarStore::is_visual_sym(sym)
+                            && !crate::interp::VarStore::is_light_sym(sym)
+                        {
+                            flags |= FIELD_IC_PURE_DATA;
+                        }
+                    }
+                }
+                ic.flags = flags;
+            });
+        }
+    }
+
     pub fn default_blocks(&self) -> impl Iterator<Item = &CBlock> {
         self.param_defaults.iter().filter_map(|default| match default {
             Some(ParamDefault::Code(block)) => Some(block),

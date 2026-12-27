@@ -411,8 +411,23 @@ impl Vm {
             if let Some(s) = sym {
                 if self.hot_var_types.contains(&t) {
                     if let Some(entry) = self.hot_var_decls.get(&(t, s)) {
-                        if let Some(path) = entry.decl_type_path.as_deref() {
-                            return self.resolve_hot_type_path(path);
+                        match entry {
+                            HotVarEntry::Defined {
+                                decl_flags: Some(_),
+                                decl_type_path,
+                                ..
+                            } => {
+                                return decl_type_path
+                                    .as_deref()
+                                    .and_then(|path| self.resolve_hot_type_path(path));
+                            }
+                            HotVarEntry::Defined {
+                                decl_flags: None, ..
+                            }
+                            | HotVarEntry::Removed => {
+                                cur = self.parent_type_of(t);
+                                continue;
+                            }
                         }
                     }
                 }

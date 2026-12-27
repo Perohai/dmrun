@@ -1200,6 +1200,8 @@ impl Runtime {
                 if cfg.reboot_on_structural_vars {
                     let kind_label = if var.is_new {
                         "new var"
+                    } else if matches!(var.op, crate::interp::HotVarOp::Remove) {
+                        "removed var"
                     } else {
                         "structural var"
                     };
@@ -1231,6 +1233,7 @@ impl Runtime {
         let mut watched_procs = crate::fast::HashSet::default();
         let mut rolled_back_targets = Vec::new();
         let mut blocked_rollback_candidate = BlockedRollback::default();
+        let mut pending_hot_vars = None;
 
         if can_apply {
             if had_type_changes {
@@ -1272,7 +1275,7 @@ impl Runtime {
                     let owner = var.target.display_path(vm).trim_end_matches('/');
                     new_vars_for_hook.push(format!("{owner}/var/{}", var.name));
                 }
-                report.vars_reloaded = vm.install_hot_vars(batch.hot_vars);
+                pending_hot_vars = Some(vm.install_hot_var_decls(batch.hot_vars));
             }
             for (ty, idx, name, value) in pending_procs {
                 if vm.install_proc(ty, idx, name, value) {
@@ -1331,6 +1334,9 @@ impl Runtime {
         }
         if !slot_changed_names.is_empty() {
             vm.invalidate_proc_settings(&slot_changed_names);
+        }
+        if let Some(pending) = pending_hot_vars {
+            report.vars_reloaded = vm.finalize_hot_vars(pending);
         }
         if (can_apply && had_type_changes)
             || !structural_names.is_empty()
@@ -1846,7 +1852,7 @@ mod tests {
     fn needs_reboot_pending_latches_true_after_structural_change() {
         let base_src = |ver: &str, extra: &str| {
             format!(
-                "/world\n    maxx = 2\n    maxy = 2\n    maxz = 1\n/datum/base\n/proc/val()\n    return \"{ver}\"\n{extra}\n"
+                "/world\n    maxx = 2\n    maxy = 2\n    maxz = 1\n/datum/base\nvar/datum/base/LIVE_BASE\n/world/New()\n    ..()\n    LIVE_BASE = new /datum/base()\n/proc/val()\n    return \"{ver}\"\n{extra}\n"
             )
         };
         let (dir, _dme, mut vm, mut runtime, _sockets) = setup_world(&base_src("v1", ""));
@@ -1859,23 +1865,24 @@ mod tests {
         assert!(clean["needs_reboot"].as_array().unwrap().is_empty());
         assert!(!runtime.needs_reboot_pending());
 
-        // 2a. Adding a brand-new type now hot-reloads cleanly without latching needs_reboot.
+        // 2a. Adding a brand-new type + complex var initializer now hot-reloads cleanly without latching needs_reboot.
         std::fs::write(
             dir.path().join("game.dm"),
-            base_src("v2", "/datum/added_after_boot\n    var/x = 1"),
+            base_src("v2", "/datum/added_after_boot\n    var/x = 1\n/datum/base/var/impure = new /datum()"),
         )
         .unwrap();
         let added = run_action(&mut runtime, &mut vm, Action::Scan(Some(vec!["game.dm".into()])));
         assert_eq!(added["ok"], true, "{added}");
         assert_eq!(added["types_added"], 1, "{added}");
+        assert_eq!(added["vars_reloaded"], 1, "{added}");
         assert!(added["needs_reboot"].as_array().unwrap().is_empty(), "{added}");
         assert!(!runtime.needs_reboot_pending());
 
-        // 2b. Unreloadable structural change (impure non-constant new var on existing type)
+        // 2b. Unreloadable structural change (cross-Kind reparenting with a live instance)
         //     reports needs_reboot and latches true.
         std::fs::write(
             dir.path().join("game.dm"),
-            base_src("v2", "/datum/base/var/impure = new /datum()"),
+            base_src("v2", "/datum/base\n    parent_type = /obj"),
         )
         .unwrap();
         let structural = run_action(&mut runtime, &mut vm, Action::Scan(Some(vec!["game.dm".into()])));
@@ -2224,11 +2231,11 @@ var/datum/child/live_child
         assert_eq!(r2["types_reparented"], 1, "{r2}");
         assert_eq!(eval_val(&mut vm), "v2_ok");
 
-        // 3. Impure non-constant new var initializer + edited proc -> MUST atomically skip ALL.
+        // 3. Complex `new /datum/other()` new var initializer + edited proc now hot-reloads cleanly!
         std::fs::write(
             dir.path().join("game.dm"),
             make_src(
-                "v4_should_not_apply",
+                "v4_live_complex",
                 "/datum/other",
                 "/datum/hot_added\n    var/x = 7\n/datum/base/var/impure = new /datum/other()",
             ),
@@ -2236,17 +2243,10 @@ var/datum/child/live_child
         .unwrap();
         let r3 = run_action(&mut runtime, &mut vm, Action::Scan(Some(vec!["game.dm".into()])));
         assert_eq!(r3["ok"], true, "{r3}");
-        assert_eq!(r3["procs_reloaded"], 0, "{r3}");
-        assert_eq!(r3["vars_reloaded"], 0, "{r3}");
-        assert!(
-            r3["needs_reboot"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|s| s.as_str().is_some_and(|s| s.contains("impure"))),
-            "{r3}"
-        );
-        assert_eq!(eval_val(&mut vm), "v2_ok");
+        assert_eq!(r3["procs_reloaded"], 1, "{r3}");
+        assert_eq!(r3["vars_reloaded"], 1, "{r3}");
+        assert!(r3["needs_reboot"].as_array().unwrap().is_empty(), "{r3}");
+        assert_eq!(eval_val(&mut vm), "v4_live_complex");
 
         // 4. Missing #include in .dme under --lenient -> hard compile error, atomic skip.
         std::fs::write(&dme, "#include \"does_not_exist.dm\"\n#include \"game.dm\"\n").unwrap();
@@ -2259,7 +2259,7 @@ var/datum/child/live_child
         assert_eq!(r4["ok"], false, "{r4}");
         assert_eq!(r4["procs_reloaded"], 0, "{r4}");
         assert!(!r4["errors"].as_array().unwrap().is_empty(), "{r4}");
-        assert_eq!(eval_val(&mut vm), "v2_ok");
+        assert_eq!(eval_val(&mut vm), "v4_live_complex");
 
         // 5. Fix .dme and make a clean edit -> reloads cleanly and clears needs_reboot_pending.
         std::fs::write(&dme, "#include \"game.dm\"\n").unwrap();
@@ -4009,5 +4009,390 @@ var/world_errors = 0
                 .as_num(),
             Some(42.0)
         );
+    }
+
+    #[test]
+    fn wave2a_sponsor_paint_chain_list_edit_and_override_removal_live() {
+        for vm_enabled in [true, false] {
+            let v1 = "\
+/world
+    maxx = 2
+    maxy = 2
+    maxz = 1
+
+/datum/paint
+    var/list/ckeywhitelist = null
+    var/private_ckey_lock = 0
+
+/datum/paint/sub_a
+    ckeywhitelist = list(\"lv19874900\")
+
+/datum/paint/sub_b
+    ckeywhitelist = list(\"oldowner\")
+    private_ckey_lock = 1
+
+var/datum/paint/sub_a/LIVE_A
+var/datum/paint/sub_a/LIVE_A_MUT
+var/datum/paint/sub_b/LIVE_B
+
+/world/New()
+    ..()
+    LIVE_A = new /datum/paint/sub_a()
+    LIVE_A_MUT = new /datum/paint/sub_a()
+    LIVE_A_MUT.ckeywhitelist += \"runtime_vip\"
+    LIVE_B = new /datum/paint/sub_b()
+
+/proc/check_state()
+    var/datum/paint/sub_a/fresh_a = new /datum/paint/sub_a()
+    var/datum/paint/sub_b/fresh_b = new /datum/paint/sub_b()
+    // Ensure live & fresh copies are independent lists.
+    fresh_a.ckeywhitelist += \"fresh_only\"
+    var/a_live = islist(LIVE_A.ckeywhitelist) ? jointext(LIVE_A.ckeywhitelist, \",\") : \"null\"
+    var/a_fresh = islist(fresh_a.ckeywhitelist) ? jointext(fresh_a.ckeywhitelist, \",\") : \"null\"
+    var/a_mut = islist(LIVE_A_MUT.ckeywhitelist) ? jointext(LIVE_A_MUT.ckeywhitelist, \",\") : \"null\"
+    var/b_live = islist(LIVE_B.ckeywhitelist) ? jointext(LIVE_B.ckeywhitelist, \",\") : \"null\"
+    var/b_fresh = islist(fresh_b.ckeywhitelist) ? jointext(fresh_b.ckeywhitelist, \",\") : \"null\"
+    return \"[a_live]|[a_fresh]|[a_mut]|[b_live]:[LIVE_B.private_ckey_lock]|[b_fresh]:[fresh_b.private_ckey_lock]\"
+";
+            let (dir, _dme, mut vm, mut runtime, _sockets) = setup_world(v1);
+            vm.vm_enabled = vm_enabled;
+            vm.gc_verify_override = Some((1, true));
+            assert_eq!(
+                eval_global(&mut vm, "check_state"),
+                "lv19874900|lv19874900,fresh_only|lv19874900,runtime_vip|oldowner:1|oldowner:1",
+                "vm={vm_enabled}"
+            );
+
+            // Exact TianGuan13 sponsor_paint_chain.dm edit:
+            // - subtype A extends non-empty list initializer
+            // - subtype B removes both ckeywhitelist and private_ckey_lock overrides
+            let v2 = "\
+/world
+    maxx = 2
+    maxy = 2
+    maxz = 1
+
+/datum/paint
+    var/list/ckeywhitelist = null
+    var/private_ckey_lock = 0
+
+/datum/paint/sub_a
+    ckeywhitelist = list(\"lv19874900\", \"apchan\")
+
+/datum/paint/sub_b
+
+var/datum/paint/sub_a/LIVE_A
+var/datum/paint/sub_a/LIVE_A_MUT
+var/datum/paint/sub_b/LIVE_B
+
+/world/New()
+    ..()
+    LIVE_A = new /datum/paint/sub_a()
+    LIVE_A_MUT = new /datum/paint/sub_a()
+    LIVE_A_MUT.ckeywhitelist += \"runtime_vip\"
+    LIVE_B = new /datum/paint/sub_b()
+
+/proc/check_state()
+    var/datum/paint/sub_a/fresh_a = new /datum/paint/sub_a()
+    var/datum/paint/sub_b/fresh_b = new /datum/paint/sub_b()
+    fresh_a.ckeywhitelist += \"fresh_only\"
+    var/a_live = islist(LIVE_A.ckeywhitelist) ? jointext(LIVE_A.ckeywhitelist, \",\") : \"null\"
+    var/a_fresh = islist(fresh_a.ckeywhitelist) ? jointext(fresh_a.ckeywhitelist, \",\") : \"null\"
+    var/a_mut = islist(LIVE_A_MUT.ckeywhitelist) ? jointext(LIVE_A_MUT.ckeywhitelist, \",\") : \"null\"
+    var/b_live = islist(LIVE_B.ckeywhitelist) ? jointext(LIVE_B.ckeywhitelist, \",\") : \"null\"
+    var/b_fresh = islist(fresh_b.ckeywhitelist) ? jointext(fresh_b.ckeywhitelist, \",\") : \"null\"
+    return \"[a_live]|[a_fresh]|[a_mut]|[b_live]:[LIVE_B.private_ckey_lock]|[b_fresh]:[fresh_b.private_ckey_lock]\"
+";
+            std::fs::write(dir.path().join("game.dm"), v2).unwrap();
+            let r = run_action(&mut runtime, &mut vm, Action::Scan(Some(vec!["game.dm".into()])));
+            assert_eq!(r["ok"], true, "vm={vm_enabled}: {r}");
+            assert!(r["needs_reboot"].as_array().unwrap().is_empty(), "vm={vm_enabled}: {r}");
+            assert_eq!(r["vars_reloaded"], 3, "vm={vm_enabled}: {r}");
+
+            assert_eq!(
+                eval_global(&mut vm, "check_state"),
+                "lv19874900,apchan|lv19874900,apchan,fresh_only|lv19874900,runtime_vip|null:0|null:0",
+                "vm={vm_enabled}"
+            );
+            vm.collect_garbage().unwrap();
+        }
+    }
+
+    #[test]
+    fn wave2a_complex_var_initializers_and_same_batch_proc_calls() {
+        for vm_enabled in [true, false] {
+            let v1 = "\
+/world
+    maxx = 2
+    maxy = 2
+    maxz = 1
+
+/datum/sub
+    var/tag_num = 10
+
+/datum/holder
+    var/hp = 5
+
+var/datum/holder/LIVE_H
+
+/world/New()
+    ..()
+    LIVE_H = new /datum/holder()
+
+/proc/probe()
+    return \"[LIVE_H.hp]\"
+";
+            let (dir, _dme, mut vm, mut runtime, _sockets) = setup_world(v1);
+            vm.vm_enabled = vm_enabled;
+            vm.gc_verify_override = Some((1, true));
+            assert_eq!(eval_global(&mut vm, "probe"), "5", "vm={vm_enabled}");
+
+            // Add assoc list, `new /datum/sub()`, prefab with var overrides, `icon('art.dmi')`,
+            // and runtime expressions calling a brand-new proc added in the SAME batch
+            // (on both instance vars, a global var, and a static var!).
+            let v2 = "\
+/world
+    maxx = 2
+    maxy = 2
+    maxz = 1
+
+/datum/sub
+    var/tag_num = 10
+
+/proc/make_bonus(n)
+    return n * 3
+
+var/global/G_COMPUTED = make_bonus(7)
+
+/datum/holder
+    var/hp = 5
+    var/list/assoc_cfg = list(\"a\" = 1, \"b\" = 2)
+    var/datum/sub/child = new /datum/sub()
+    var/datum/sub/prefab_child = new /datum/sub{ tag_num = 77 }()
+    var/icon/art = icon('art.dmi')
+    var/computed = make_bonus(4)
+    var/static/S_COMPUTED = make_bonus(9)
+
+var/datum/holder/LIVE_H
+
+/world/New()
+    ..()
+    LIVE_H = new /datum/holder()
+
+/proc/probe()
+    var/datum/holder/fresh = new /datum/holder()
+    var/distinct_children = (LIVE_H.child != fresh.child) && (LIVE_H.prefab_child != fresh.prefab_child)
+    return \"[G_COMPUTED]|[LIVE_H.S_COMPUTED]|[LIVE_H.assoc_cfg[\"a\"]]:[LIVE_H.assoc_cfg[\"b\"]]|[LIVE_H.child.tag_num]|[LIVE_H.prefab_child.tag_num]|[istype(LIVE_H.art, /icon)]|[LIVE_H.computed]|[distinct_children]|[fresh.prefab_child.tag_num]\"
+";
+            std::fs::write(dir.path().join("game.dm"), v2).unwrap();
+            let r = run_action(&mut runtime, &mut vm, Action::Scan(Some(vec!["game.dm".into()])));
+            assert_eq!(r["ok"], true, "vm={vm_enabled}: {r}");
+            assert!(r["needs_reboot"].as_array().unwrap().is_empty(), "vm={vm_enabled}: {r}");
+            assert_eq!(
+                eval_global(&mut vm, "probe"),
+                "21|27|1:2|10|77|1|12|1|77",
+                "vm={vm_enabled}"
+            );
+            vm.collect_garbage().unwrap();
+        }
+    }
+
+    #[test]
+    fn wave2a_remove_declaring_var_and_revert_builtin_override() {
+        for vm_enabled in [true, false] {
+            let v1 = "\
+/world
+    maxx = 2
+    maxy = 2
+    maxz = 1
+
+/atom
+    icon = 'art.dmi'
+
+/datum/payload
+    var/id = 1
+
+/datum/box
+    var/keep_me = 10
+    var/drop_me = new /datum/payload()
+
+var/global/G_DROP = new /datum/payload()
+var/datum/box/LIVE_BOX
+var/obj/LIVE_OBJ
+
+/world/New()
+    ..()
+    LIVE_BOX = new /datum/box()
+    LIVE_OBJ = new /obj(locate(1, 1, 1))
+
+/proc/probe()
+    return \"[(\"drop_me\" in LIVE_BOX.vars)]|[(\"G_DROP\" in global.vars)]|[isnull(LIVE_OBJ.icon)]\"
+";
+            let (dir, _dme, mut vm, mut runtime, _sockets) = setup_world(v1);
+            vm.vm_enabled = vm_enabled;
+            vm.gc_verify_override = Some((1, true));
+            assert_eq!(eval_global(&mut vm, "probe"), "1|1|0", "vm={vm_enabled}");
+
+            // Remove declaring var `drop_me` (holding a GC-tracked datum!), remove global `G_DROP`,
+            // and remove `/atom { icon = 'art.dmi' }` reverting to builtin `null`!
+            let v2 = "\
+/world
+    maxx = 2
+    maxy = 2
+    maxz = 1
+
+/datum/payload
+    var/id = 1
+
+/datum/box
+    var/keep_me = 10
+
+var/datum/box/LIVE_BOX
+var/obj/LIVE_OBJ
+
+/world/New()
+    ..()
+    LIVE_BOX = new /datum/box()
+    LIVE_OBJ = new /obj(locate(1, 1, 1))
+
+/proc/probe()
+    var/obj/fresh_obj = new /obj(locate(1, 1, 1))
+    return \"[(\"drop_me\" in LIVE_BOX.vars)]|[(\"G_DROP\" in global.vars)]|[isnull(LIVE_OBJ.icon)]|[isnull(fresh_obj.icon)]\"
+";
+            std::fs::write(dir.path().join("game.dm"), v2).unwrap();
+            let r = run_action(&mut runtime, &mut vm, Action::Scan(Some(vec!["game.dm".into()])));
+            assert_eq!(r["ok"], true, "vm={vm_enabled}: {r}");
+            assert!(r["needs_reboot"].as_array().unwrap().is_empty(), "vm={vm_enabled}: {r}");
+            assert_eq!(eval_global(&mut vm, "probe"), "0|0|1|1", "vm={vm_enabled}");
+            vm.collect_garbage().unwrap();
+        }
+    }
+
+    #[test]
+    fn wave2a_static_and_const_toggles_invalidate_field_ics_and_jit() {
+        for vm_enabled in [true, false] {
+            let v1 = "\
+/world
+    maxx = 2
+    maxy = 2
+    maxz = 1
+
+var/global/const/G_LIMIT = 10
+
+/datum/unit
+    var/hp = 100
+    var/static/shared = 5
+    var/writable_flag = 1
+
+/datum/unit/sub
+    hp = 200
+
+var/datum/unit/U1
+var/datum/unit/U2
+var/datum/unit/sub/S1
+
+/world/New()
+    ..()
+    U1 = new /datum/unit()
+    U2 = new /datum/unit()
+    S1 = new /datum/unit/sub()
+    U2.hp = 77
+    U1.shared = 88
+
+/proc/read_hp(datum/unit/u)
+    return u.hp
+
+/proc/write_flag(datum/unit/u, v)
+    try
+        u.writable_flag = v
+        return \"ok:[u.writable_flag]\"
+    catch(var/exception/e)
+        return \"err\"
+
+/proc/probe()
+    return \"[G_LIMIT]|[read_hp(U1)],[read_hp(U2)],[read_hp(S1)]|[U1.shared],[U2.shared]|[write_flag(U1, 2)]\"
+";
+            let (dir, _dme, mut vm, mut runtime, _sockets) = setup_world(v1);
+            vm.vm_enabled = vm_enabled;
+            vm.gc_verify_override = Some((1, true));
+            // Warm up FieldICs & JIT before hot-reloading.
+            for _ in 0..8 {
+                assert_eq!(
+                    eval_global(&mut vm, "probe"),
+                    "10|100,77,200|88,88|ok:2",
+                    "vm={vm_enabled}"
+                );
+            }
+
+            // 1. Flip `hp` non-static -> `var/static/hp = 300`, flip `shared` static -> non-static `var/shared = 15`,
+            //    toggle `writable_flag` -> `var/const/writable_flag = 9`, and update `G_LIMIT = 42`!
+            let v2 = "\
+/world
+    maxx = 2
+    maxy = 2
+    maxz = 1
+
+var/global/const/G_LIMIT = 42
+
+/datum/unit
+    var/static/hp = 300
+    var/shared = 15
+    var/const/writable_flag = 9
+
+/datum/unit/sub
+    hp = 200
+
+var/datum/unit/U1
+var/datum/unit/U2
+var/datum/unit/sub/S1
+
+/world/New()
+    ..()
+    U1 = new /datum/unit()
+    U2 = new /datum/unit()
+    S1 = new /datum/unit/sub()
+    U2.hp = 77
+    U1.shared = 88
+
+/proc/read_hp(datum/unit/u)
+    return u.hp
+
+/proc/write_flag(datum/unit/u, v)
+    try
+        u.writable_flag = v
+        return \"ok:[u.writable_flag]\"
+    catch(var/exception/e)
+        return \"err\"
+
+/proc/probe()
+    U1.hp = 350
+    U1.shared = 99
+    var/datum/unit/fresh = new /datum/unit()
+    return \"[G_LIMIT]|[read_hp(U1)],[read_hp(U2)],[read_hp(S1)]|[U1.shared],[U2.shared],[fresh.shared]|[write_flag(U1, 5)]\"
+";
+            std::fs::write(dir.path().join("game.dm"), v2).unwrap();
+            let r1 = run_action(&mut runtime, &mut vm, Action::Scan(Some(vec!["game.dm".into()])));
+            assert_eq!(r1["ok"], true, "vm={vm_enabled}: {r1}");
+            assert!(r1["needs_reboot"].as_array().unwrap().is_empty(), "vm={vm_enabled}: {r1}");
+
+            assert_eq!(
+                eval_global(&mut vm, "probe"),
+                "42|350,350,350|99,15,15|err",
+                "vm={vm_enabled}"
+            );
+
+            // 2. Toggle `var/const/writable_flag` BACK to mutable `var/writable_flag = 9`!
+            let v3 = v2.replace("var/const/writable_flag = 9", "var/writable_flag = 9");
+            std::fs::write(dir.path().join("game.dm"), v3).unwrap();
+            let r2 = run_action(&mut runtime, &mut vm, Action::Scan(Some(vec!["game.dm".into()])));
+            assert_eq!(r2["ok"], true, "vm={vm_enabled}: {r2}");
+            assert!(r2["needs_reboot"].as_array().unwrap().is_empty(), "vm={vm_enabled}: {r2}");
+            assert_eq!(
+                eval_global(&mut vm, "probe"),
+                "42|350,350,350|99,15,15|ok:5",
+                "vm={vm_enabled}"
+            );
+            vm.collect_garbage().unwrap();
+        }
     }
 }

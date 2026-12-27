@@ -292,6 +292,8 @@ unsafe impl Send for SendCodePtr {}
 
 static PRUNABLE_PROCS: std::sync::OnceLock<std::sync::Mutex<crate::fast::HashMap<usize, SendCodePtr>>> =
     std::sync::OnceLock::new();
+static PRUNED_PROC_PTRS: std::sync::OnceLock<std::sync::Mutex<crate::fast::HashSet<usize>>> =
+    std::sync::OnceLock::new();
 static PRUNED_PROCS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static PRUNED_STMTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
@@ -437,10 +439,24 @@ pub(crate) fn prune_proc_body(pv: &dm::objtree::ProcValue) -> (bool, usize) {
         }
         let dropped = total_stmts.saturating_sub(settings.len());
         *slot = Some(settings.into_boxed_slice());
+        PRUNED_PROC_PTRS
+            .get_or_init(|| std::sync::Mutex::new(crate::fast::HashSet::default()))
+            .lock()
+            .unwrap()
+            .insert(key);
         PRUNED_PROCS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         PRUNED_STMTS.fetch_add(dropped, std::sync::atomic::Ordering::Relaxed);
         (true, dropped)
     }
+}
+
+/// True iff `prune_proc_body` has already stripped the executable AST statements from `pv`.
+pub(crate) fn is_proc_body_pruned(pv: &dm::objtree::ProcValue) -> bool {
+    let Some(set) = PRUNED_PROC_PTRS.get() else {
+        return false;
+    };
+    let key = pv as *const dm::objtree::ProcValue as usize;
+    set.lock().unwrap().contains(&key)
 }
 
 pub(crate) fn pruning_stats() -> (usize, usize) {

@@ -533,21 +533,40 @@ impl<'a> CompProc<'a> {
         let mut cur = Some(self.owner_ty);
         let mut declared = false;
         while let Some(t) = cur.filter(|t| *t != root) {
+            if !self.vm.hot_var_types.is_empty() && self.vm.hot_var_types.contains(&t) {
+                if let Some(h) = self.vm.hot_var_decls.get(&(t, sym)) {
+                    match h {
+                        crate::interp::HotVarEntry::Defined {
+                            decl_flags,
+                            is_static,
+                            ..
+                        } => {
+                            if *is_static {
+                                return false;
+                            }
+                            declared = true;
+                            if let Some(flags) = decl_flags {
+                                if flags.is_const() || flags.is_static() {
+                                    return false;
+                                }
+                                break;
+                            }
+                            cur = self.vm.parent_type_of(t);
+                            continue;
+                        }
+                        crate::interp::HotVarEntry::Removed => {
+                            cur = self.vm.parent_type_of(t);
+                            continue;
+                        }
+                    }
+                }
+            }
             if let Some(var) = self.vm.ty(t).vars.get(name) {
                 declared = true;
                 if let Some(decl) = &var.declaration {
                     if decl.var_type.flags.is_const() || decl.var_type.flags.is_static() {
                         return false;
                     }
-                    break;
-                }
-            }
-            if !self.vm.hot_var_types.is_empty() {
-                if let Some(h) = self.vm.hot_var_decls.get(&(t, sym)) {
-                    if h.is_static {
-                        return false;
-                    }
-                    declared = true;
                     break;
                 }
             }
@@ -694,9 +713,18 @@ impl<'a> CompProc<'a> {
         let name_str = self.vm.sym_str(sym);
         let mut cur = Some(self.owner_ty);
         while let Some(t) = cur.filter(|t| *t != root) {
-            if self.vm.ty(t).vars.contains_key(name_str)
-                || (!self.vm.hot_var_types.is_empty() && self.vm.hot_var_decls.contains_key(&(t, sym)))
-            {
+            if !self.vm.hot_var_types.is_empty() && self.vm.hot_var_types.contains(&t) {
+                if let Some(h) = self.vm.hot_var_decls.get(&(t, sym)) {
+                    match h {
+                        crate::interp::HotVarEntry::Defined { .. } => return false,
+                        crate::interp::HotVarEntry::Removed => {
+                            cur = self.vm.parent_type_of(t);
+                            continue;
+                        }
+                    }
+                }
+            }
+            if self.vm.ty(t).vars.contains_key(name_str) {
                 return false;
             }
             cur = self.vm.parent_type_of(t);
@@ -5440,6 +5468,7 @@ impl Vm {
                 if self.vm_enabled
                     && self.hot_procs.is_empty()
                     && self.hot_proc_chains.is_empty()
+                    && self.hot_var_decls.is_empty()
                     && cp.static_vars.is_empty()
                     && cp.spawn_specs.is_empty()
                     && cp.exprs.is_empty()
@@ -6471,6 +6500,9 @@ var/OUT = ""
         let v1_src = r#"
 var/global/G_EXISTING = 1
 
+/datum/gear
+    var/tier = 1
+
 /datum/unit
     var/hp = 100
     var/static/total = 5
@@ -6488,6 +6520,9 @@ var/global/G_EXISTING = 1
 var/global/G_EXISTING = 1
 var/global/G_HOT = 42
 
+/datum/gear
+    var/tier = 1
+
 /datum/unit
     var/hp = 200
     var/armor = 25
@@ -6496,7 +6531,7 @@ var/global/G_HOT = 42
     var/static/total = 5
     var/static/bonus = 12
     var/list/bad_list = list(1, 2)
-    var/bad_new = new /datum/unit()
+    var/bad_new = new /datum/gear()
 
 /datum/unit/boss
     hp = 500
@@ -6542,27 +6577,49 @@ var/global/G_HOT = 42
 
         let make_patch = |ty: NodeIndex, src_ty: NodeIndex, name: &str, is_static: bool| {
             let tv = &tree2[src_ty].vars[name];
+            let decl_flags = tv.declaration.as_ref().map(|d| {
+                let mut f = dm::ast::VarTypeFlags::empty();
+                if d.var_type.flags.is_const() {
+                    f |= dm::ast::VarTypeFlags::CONST;
+                }
+                if d.var_type.flags.is_tmp() {
+                    f |= dm::ast::VarTypeFlags::TMP;
+                }
+                if is_static && ty != root {
+                    f |= dm::ast::VarTypeFlags::STATIC;
+                }
+                f
+            });
             crate::interp::HotVarPatch {
                 target: crate::interp::HotTypeTarget::Boot(ty),
                 name: name.to_owned(),
-                is_static,
                 is_new: !tree1[ty].vars.contains_key(name),
-                value: tv.value.clone(),
-                decl_type_path: tv.declaration.as_ref().map(|d| d.var_type.type_path.to_vec()),
+                op: crate::interp::HotVarOp::Set {
+                    value: tv.value.clone(),
+                    decl_flags,
+                    is_static,
+                    decl_type_path: tv
+                        .declaration
+                        .as_ref()
+                        .and_then(|d| (!d.var_type.type_path.is_empty()).then(|| d.var_type.type_path.to_vec())),
+                },
             }
         };
 
-        // Impure initializers and static/non-static conflicts must be rejected.
-        assert!(!vm.can_install_hot_var(&make_patch(ty_unit, v2_unit, "bad_list", false)));
-        assert!(!vm.can_install_hot_var(&make_patch(ty_unit, v2_unit, "bad_new", false)));
-        assert!(!vm.can_install_hot_var(&make_patch(ty_unit, v2_unit, "hp", true)));
-        assert!(!vm.can_install_hot_var(&make_patch(ty_unit, v2_unit, "total", false)));
+        // Arbitrary/complex initializers (`list(1, 2)`, `new /datum/unit()`) and static flips
+        // are now supported cleanly!
+        assert!(vm.can_install_hot_var(&make_patch(ty_unit, v2_unit, "bad_list", false)));
+        assert!(vm.can_install_hot_var(&make_patch(ty_unit, v2_unit, "bad_new", false)));
+        assert!(vm.can_install_hot_var(&make_patch(ty_unit, v2_unit, "hp", true)));
+        assert!(vm.can_install_hot_var(&make_patch(ty_unit, v2_unit, "total", false)));
 
         let patches = vec![
             make_patch(ty_unit, v2_unit, "hp", false),
             make_patch(ty_unit, v2_unit, "armor", false),
             make_patch(ty_unit, v2_unit, "buffs", false),
             make_patch(ty_unit, v2_unit, "target", false),
+            make_patch(ty_unit, v2_unit, "bad_list", false),
+            make_patch(ty_unit, v2_unit, "bad_new", false),
             make_patch(ty_unit, v2_unit, "total", true),
             make_patch(ty_unit, v2_unit, "bonus", true),
             make_patch(root, v2_root, "G_EXISTING", true),
@@ -6571,15 +6628,32 @@ var/global/G_HOT = 42
         for p in &patches {
             assert!(vm.can_install_hot_var(p), "patch {} must be valid", p.name);
         }
-        assert_eq!(vm.install_hot_vars(patches), 8);
+        assert_eq!(vm.install_hot_vars(patches), 10);
 
         // Live heap defaults swap + FieldIC automatic invalidation.
         assert_eq!(vm.call_global_pub(&mut frame, "read_hp", vec![(None, Value::Ref(u1))]).unwrap().as_num(), Some(200.0));
         assert_eq!(vm.call_global_pub(&mut frame, "read_hp", vec![(None, Value::Ref(u2))]).unwrap().as_num(), Some(77.0));
         assert_eq!(vm.call_global_pub(&mut frame, "read_hp", vec![(None, Value::Ref(b1))]).unwrap().as_num(), Some(500.0));
 
-        // Newly added instance var on live objects, subclass, and freshly instantiated object.
+        // Newly added complex initializers (`list(1, 2)` and `new /datum/unit()`) materialized cleanly on live & new instances!
         let u3 = vm.instantiate(ty_unit).unwrap();
+        let l_u1 = vm.get_var(&Value::Ref(u1), "bad_list").unwrap();
+        let l_u3 = vm.get_var(&Value::Ref(u3), "bad_list").unwrap();
+        if let (Value::List(a), Value::List(b)) = (&l_u1, &l_u3) {
+            assert!(!Rc::ptr_eq(a, b));
+            assert_eq!(a.borrow().items.len(), 2);
+            assert_eq!(b.borrow().items.len(), 2);
+            assert_eq!(a.borrow().items[0].as_num(), Some(1.0));
+            assert_eq!(a.borrow().items[1].as_num(), Some(2.0));
+        } else {
+            panic!("expected list values for bad_list");
+        }
+        let n_u1 = vm.get_var(&Value::Ref(u1), "bad_new").unwrap();
+        let n_u3 = vm.get_var(&Value::Ref(u3), "bad_new").unwrap();
+        assert!(matches!(n_u1, Value::Ref(id) if id != u1));
+        assert!(matches!(n_u3, Value::Ref(id) if id != u3 && Some(id) != n_u1.as_ref()));
+
+        // Newly added instance var on live objects, subclass, and freshly instantiated object.
         assert_eq!(vm.get_var(&Value::Ref(u1), "armor").unwrap().as_num(), Some(25.0));
         assert_eq!(vm.get_var(&Value::Ref(b1), "armor").unwrap().as_num(), Some(25.0));
         assert_eq!(vm.get_var(&Value::Ref(u3), "armor").unwrap().as_num(), Some(25.0));
@@ -6610,6 +6684,26 @@ var/global/G_HOT = 42
         assert_eq!(vm.initial_type_var(ty_unit, "hp").unwrap().as_num(), Some(200.0));
         assert_eq!(vm.initial_type_var(ty_unit, "armor").unwrap().as_num(), Some(25.0));
         assert_eq!(vm.type_var_default(ty_boss, "hp").unwrap().as_num(), Some(500.0));
+
+        // Now flip `hp` non-static -> static AND `total` static -> non-static live!
+        assert_eq!(
+            vm.install_hot_vars(vec![
+                make_patch(ty_unit, v2_unit, "hp", true),
+                make_patch(ty_unit, v2_unit, "total", false),
+            ]),
+            2
+        );
+        // `hp` is now static (stale own value `77` on u2 was stripped so u1/u2/b1 share static hp=200!).
+        assert_eq!(vm.call_global_pub(&mut frame, "read_hp", vec![(None, Value::Ref(u1))]).unwrap().as_num(), Some(200.0));
+        assert_eq!(vm.call_global_pub(&mut frame, "read_hp", vec![(None, Value::Ref(u2))]).unwrap().as_num(), Some(200.0));
+        vm.set_var(&Value::Ref(u1), "hp", Value::Num(333.0)).unwrap();
+        assert_eq!(vm.call_global_pub(&mut frame, "read_hp", vec![(None, Value::Ref(u2))]).unwrap().as_num(), Some(333.0));
+        // `total` is now non-static per-instance (defaults to 5, independent across instances!).
+        assert_eq!(vm.get_var(&Value::Ref(u1), "total").unwrap().as_num(), Some(5.0));
+        assert_eq!(vm.get_var(&Value::Ref(u2), "total").unwrap().as_num(), Some(5.0));
+        vm.set_var(&Value::Ref(u1), "total", Value::Num(11.0)).unwrap();
+        assert_eq!(vm.get_var(&Value::Ref(u1), "total").unwrap().as_num(), Some(11.0));
+        assert_eq!(vm.get_var(&Value::Ref(u2), "total").unwrap().as_num(), Some(5.0));
     }
 
     #[test]

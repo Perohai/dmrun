@@ -3,14 +3,13 @@
 //! vars, or proc layouts change.
 use crate::interp::{
     HotProcChainPatch, HotTypeAdd, HotTypeBatch, HotTypeRemove, HotTypeReparent, HotTypeTarget,
-    HotVarPatch,
+    HotVarOp, HotVarPatch,
 };
 use dm::{
     ast::{
-        Block, Case, Expression, Follow, Parameter, PathOp, ProcDeclKind, Statement, Term, UnaryOp,
-        VarStatement,
+        Block, Case, Expression, Follow, Parameter, ProcDeclKind, Statement, Term, VarStatement,
     },
-    constants::{Constant, Pop},
+    constants::Constant,
     objtree::{NodeIndex, ObjectTree, ProcValue, TypeProc, VarValue},
     preprocessor::Preprocessor,
     Context, FileId,
@@ -544,25 +543,52 @@ impl Sources {
                 }
                 match new_ty.get().vars.get(name) {
                     None => {
-                        needs_reboot.push(format!("removed var {path}/var/{name}"));
+                        var_patches.push((
+                            type_depth(&new_tree, new_ty.index()),
+                            HotVarPatch {
+                                target: target.clone(),
+                                name: name.clone(),
+                                is_new: false,
+                                op: HotVarOp::Remove,
+                            },
+                        ));
                     }
                     Some(new_var) => {
-                        let lost_decl = base_var
-                            .declaration
-                            .as_ref()
-                            .is_some_and(|d| !d.location.is_builtins())
-                            && new_var
-                                .declaration
-                                .as_ref()
-                                .is_none_or(|d| d.location.is_builtins());
                         let reverted_to_builtin = new_var.value.location.is_builtins()
                             && new_var
                                 .declaration
                                 .as_ref()
                                 .is_none_or(|d| d.location.is_builtins());
-                        if lost_decl || reverted_to_builtin {
-                            needs_reboot.push(format!("removed var {path}/var/{name}"));
+                        if reverted_to_builtin {
+                            let new_decl = new_var
+                                .declaration
+                                .as_deref()
+                                .or_else(|| new_ty.get_var_declaration(name));
+                            let new_is_static = new_ty.is_root()
+                                || new_decl.is_some_and(|d| d.var_type.flags.is_static());
+                            let new_decl_type_path = new_var.declaration.as_deref().and_then(|d| {
+                                (!d.var_type.type_path.is_empty())
+                                    .then(|| d.var_type.type_path.to_vec())
+                            });
+                            var_patches.push((
+                                type_depth(&new_tree, new_ty.index()),
+                                HotVarPatch {
+                                    target: target.clone(),
+                                    name: name.clone(),
+                                    is_new: false,
+                                    op: HotVarOp::Set {
+                                        value: new_var.value.clone(),
+                                        decl_flags: new_var
+                                            .declaration
+                                            .as_ref()
+                                            .map(|d| d.var_type.flags),
+                                        is_static: new_is_static,
+                                        decl_type_path: new_decl_type_path,
+                                    },
+                                },
+                            ));
                         }
+                        // Note: `lost_decl` when `!reverted_to_builtin` is emitted once in 2b below.
                     }
                 }
             }
@@ -586,7 +612,8 @@ impl Sources {
                     .or_else(|| new_ty.get_var_declaration(name));
                 let new_is_static =
                     new_ty.is_root() || new_decl.is_some_and(|d| d.var_type.flags.is_static());
-                let new_decl_type_path = new_decl.and_then(|d| {
+                let new_decl_flags = new_var.declaration.as_ref().map(|d| d.var_type.flags);
+                let new_decl_type_path = new_var.declaration.as_deref().and_then(|d| {
                     (!d.var_type.type_path.is_empty()).then(|| d.var_type.type_path.to_vec())
                 });
 
@@ -597,56 +624,51 @@ impl Sources {
                         .or_else(|| base_ty.get_var_declaration(name));
                     let base_is_static = base_ty.is_root()
                         || base_decl.is_some_and(|d| d.var_type.flags.is_static());
-                    if new_is_static != base_is_static {
-                        needs_reboot.push(format!("changed static flag {path}/var/{name}"));
-                        continue;
-                    }
                     let base_was_builtin = base_var.value.location.is_builtins()
                         && base_var
                             .declaration
                             .as_ref()
                             .is_none_or(|d| d.location.is_builtins());
-                    let base_decl_type_path = base_decl.and_then(|d| {
+                    let base_decl_flags = base_var.declaration.as_ref().map(|d| d.var_type.flags);
+                    let base_decl_type_path = base_var.declaration.as_deref().and_then(|d| {
                         (!d.var_type.type_path.is_empty()).then(|| d.var_type.type_path.to_vec())
                     });
-                    let newly_declared =
-                        new_var.declaration.is_some() && base_var.declaration.is_none();
+                    let base_decl_is_user = base_var
+                        .declaration
+                        .as_ref()
+                        .is_some_and(|d| !d.location.is_builtins());
+                    let new_decl_is_user = new_var
+                        .declaration
+                        .as_ref()
+                        .is_some_and(|d| !d.location.is_builtins());
+                    let newly_declared = new_decl_is_user && !base_decl_is_user;
                     let is_new = base_was_builtin || newly_declared;
                     let changed = is_new
+                        || new_is_static != base_is_static
+                        || new_decl_flags != base_decl_flags
+                        || new_decl_is_user != base_decl_is_user
                         || new_decl_type_path != base_decl_type_path
                         || !var_value_eq_no_loc(&base_var.value, &new_var.value);
                     (changed, is_new)
                 } else {
-                    // Check whether an inherited var had a conflicting static flag.
-                    if let Some(base_inherited) = base_ty.get_var_declaration(name) {
-                        let base_is_static =
-                            base_ty.is_root() || base_inherited.var_type.flags.is_static();
-                        if new_is_static != base_is_static {
-                            needs_reboot.push(format!("changed static flag {path}/var/{name}"));
-                            continue;
-                        }
-                    }
                     (true, true)
                 };
 
                 if !changed {
                     continue;
                 }
-                let Some(normalized) = normalize_hot_var_value(&new_var.value) else {
-                    needs_reboot.push(format!(
-                        "complex non-constant var initializer {path}/var/{name}"
-                    ));
-                    continue;
-                };
                 var_patches.push((
                     type_depth(&new_tree, new_ty.index()),
                     HotVarPatch {
                         target: target.clone(),
                         name: name.clone(),
-                        is_static: new_is_static,
                         is_new,
-                        value: normalized,
-                        decl_type_path: new_decl_type_path,
+                        op: HotVarOp::Set {
+                            value: new_var.value.clone(),
+                            decl_flags: new_decl_flags,
+                            is_static: new_is_static,
+                            decl_type_path: new_decl_type_path,
+                        },
                     },
                 ));
             }
@@ -795,95 +817,6 @@ fn type_depth(tree: &ObjectTree, mut ty: NodeIndex) -> usize {
         ty = parent;
     }
     depth
-}
-
-fn is_empty_list_expr(mut expr: &Expression) -> bool {
-    while let Some(Term::Expr(inner)) = expr.as_term() {
-        expr = inner;
-    }
-    matches!(expr.as_term(), Some(Term::List(items)) if items.is_empty())
-}
-
-fn try_fold_literal_expr(expr: &Expression) -> Option<Constant> {
-    match expr {
-        Expression::Base { term, follow } => {
-            if follow.is_empty() {
-                match &term.elem {
-                    Term::Null => Some(Constant::Null(None)),
-                    Term::Int(i) => Some(Constant::Float(*i as f32)),
-                    Term::Float(f) => Some(Constant::Float(*f)),
-                    Term::String(s) if !s.is_raw() => Some(Constant::String(s.clone())),
-                    Term::Resource(r) => Some(Constant::Resource(dm::ast::Ident2::from(r.as_str()))),
-                    Term::Prefab(p)
-                        if p.vars.is_empty()
-                            && !p.path.is_empty()
-                            && p.path.iter().all(|(op, _)| matches!(op, PathOp::Slash)) =>
-                    {
-                        let path: Box<[String]> =
-                            p.path.iter().map(|(_, seg)| seg.clone()).collect();
-                        Some(Constant::Prefab(Box::new(Pop {
-                            path,
-                            vars: Box::new([]),
-                        })))
-                    }
-                    Term::Expr(inner) => try_fold_literal_expr(inner),
-                    _ => None,
-                }
-            } else if follow.len() == 1 {
-                match (&follow[0].elem, &term.elem) {
-                    (Follow::Unary(UnaryOp::Neg), Term::Int(i)) => {
-                        Some(Constant::Float(-(*i as f32)))
-                    }
-                    (Follow::Unary(UnaryOp::Neg), Term::Float(f)) => Some(Constant::Float(-*f)),
-                    (Follow::Unary(UnaryOp::Neg), Term::Expr(inner)) => {
-                        match try_fold_literal_expr(inner) {
-                            Some(Constant::Float(f)) => Some(Constant::Float(-f)),
-                            _ => None,
-                        }
-                    }
-                    _ => None,
-                }
-            } else {
-                None
-            }
-        }
-        _ => None,
-    }
-}
-
-fn normalize_hot_var_value(raw: &VarValue) -> Option<VarValue> {
-    let mut val = raw.clone();
-    match &val.constant {
-        Some(Constant::List(items)) => {
-            if !items.is_empty() {
-                return None;
-            }
-            if let Some(expr) = val.expression.as_ref() {
-                if !is_empty_list_expr(expr) {
-                    return None;
-                }
-            }
-            Some(val)
-        }
-        Some(Constant::New { .. }) | Some(Constant::Call(..)) => None,
-        Some(Constant::Prefab(pop)) if !pop.vars.is_empty() => None,
-        Some(
-            Constant::Null(_)
-            | Constant::Float(_)
-            | Constant::String(_)
-            | Constant::Resource(_)
-            | Constant::Prefab(_),
-        ) => Some(val),
-        None => match val.expression.as_ref() {
-            None => Some(val),
-            Some(expr) if is_empty_list_expr(expr) => Some(val),
-            Some(expr) => {
-                let folded = try_fold_literal_expr(expr)?;
-                val.constant = Some(folded);
-                Some(val)
-            }
-        },
-    }
 }
 
 /// Compare a fragment-parsed `VarValue` (unfolded) against a compacted baseline

@@ -841,6 +841,53 @@ impl VarStore {
     pub fn own_len(&self) -> usize {
         self.own.len()
     }
+
+    /// Remove any own-var entries matching `remove`, rebuilding `OwnVars` layout
+    /// and `own_mask` and bumping `rev`. Returns the removed `(sym, value)` pairs
+    /// so the caller can `gc_release` non-weak values cleanly with zero leaks.
+    pub(crate) fn remove_own_syms(&mut self, remove: &HashSet<Sym>) -> Vec<(Sym, Value)> {
+        if remove.is_empty() || self.own.len() == 0 {
+            return Vec::new();
+        }
+        let remove_mask = remove
+            .iter()
+            .fold(0u32, |mask, &k| mask | VarLayout::bit(k));
+        if (self.own_mask & remove_mask) == 0 {
+            return Vec::new();
+        }
+        if !self.own.layout.keys.iter().any(|k| remove.contains(k)) {
+            return Vec::new();
+        }
+        let old_own = std::mem::replace(
+            &mut self.own,
+            OwnVars::empty(self.defaults.layouts.empty.clone()),
+        );
+        let mut kept = Vec::with_capacity(old_own.len());
+        let mut removed = Vec::new();
+        for (k, v) in old_own {
+            if remove.contains(&k) {
+                removed.push((k, v));
+            } else {
+                kept.push((k, v));
+            }
+        }
+        if kept.len() >= Self::SORTED_AT {
+            kept.sort_unstable_by_key(|(k, _)| *k);
+        }
+        if kept.is_empty() {
+            self.own_mask = 0;
+        } else {
+            let layout = self.defaults.layouts.complete(&kept);
+            self.own_mask = layout
+                .keys
+                .iter()
+                .fold(0, |mask, &k| mask | VarLayout::bit(k));
+            let vals: Vec<Value> = kept.into_iter().map(|(_, v)| v).collect();
+            self.own = OwnVars::from_values(layout, vals);
+        }
+        self.bump_rev();
+        removed
+    }
 }
 
 const CONTENTS_TOMBSTONE: ObjId = ObjId(u32::MAX);
@@ -2312,14 +2359,27 @@ pub(crate) struct HotTypeApplyReport {
     pub reparented: Vec<(NodeIndex, &'static str)>,
 }
 
-/// Structural hot-reload patch adding or updating a variable declaration on a live type.
+/// Operation performed by a structural variable hot-reload patch.
+pub(crate) enum HotVarOp {
+    /// Add or update a var declaration or subtype override with an arbitrary `VarValue`.
+    Set {
+        value: dm::objtree::VarValue,
+        /// `Some(flags)` when this type itself declares `var/.../name`; `None` for pure value override.
+        decl_flags: Option<dm::ast::VarTypeFlags>,
+        /// Effective static status (`ty == root`, own `var/static`, or inherited `var/static`).
+        is_static: bool,
+        decl_type_path: Option<Vec<String>>,
+    },
+    /// Remove a var declaration or subtype override from `ty`.
+    Remove,
+}
+
+/// Structural hot-reload patch adding, updating, or removing a variable declaration/override on a live type.
 pub(crate) struct HotVarPatch {
     pub target: HotTypeTarget,
     pub name: String,
-    pub is_static: bool,
     pub is_new: bool,
-    pub value: dm::objtree::VarValue,
-    pub decl_type_path: Option<Vec<String>>,
+    pub op: HotVarOp,
 }
 
 /// Structural hot-reload patch installing a new or extended proc chain on a live type.
@@ -2349,10 +2409,14 @@ pub(crate) struct HotReloadErrorHit {
 }
 
 #[derive(Clone)]
-pub(crate) struct HotVarEntry {
-    pub value: &'static dm::objtree::VarValue,
-    pub is_static: bool,
-    pub decl_type_path: Option<Vec<String>>,
+pub(crate) enum HotVarEntry {
+    Defined {
+        value: &'static dm::objtree::VarValue,
+        decl_flags: Option<dm::ast::VarTypeFlags>,
+        is_static: bool,
+        decl_type_path: Option<Vec<String>>,
+    },
+    Removed,
 }
 
 pub(crate) struct PromptState {
