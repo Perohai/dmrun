@@ -1,9 +1,11 @@
 //! Per-connection, post-READY browse_rsc announcements and cold downloads.
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::fs::File;
+use std::fs::{File, Metadata};
 use std::io::{self, Read, Write};
-use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::num::NonZeroUsize;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::UNIX_EPOCH;
 
 use flate2::{write::GzEncoder, Compression};
 
@@ -13,6 +15,109 @@ const MAX_SLOTS: usize = 65_535;
 const MAX_LOGIN_REQUESTS: usize = 4096;
 const MAX_LOGIN_BYTES: usize = MAX_SESSION;
 const CHUNK: usize = 523_776;
+const GENERATED_ICON_CACHE_MAX_ENTRIES: usize = 2048;
+const GENERATED_ICON_CACHE_MAX_BYTES: usize = 128 << 20;
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct GeneratedIconKey {
+    canonical_path: PathBuf,
+    file_len: u64,
+    mtime_nanos: u128,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    expected_name: String,
+    kind: u8,
+}
+
+impl GeneratedIconKey {
+    fn from_metadata(
+        canonical_path: PathBuf,
+        meta: &Metadata,
+        expected_name: String,
+        kind: u8,
+    ) -> Option<Self> {
+        let mtime_nanos = meta
+            .modified()
+            .ok()?
+            .duration_since(UNIX_EPOCH)
+            .ok()?
+            .as_nanos();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Some(Self {
+                canonical_path,
+                file_len: meta.len(),
+                mtime_nanos,
+                dev: meta.dev(),
+                ino: meta.ino(),
+                expected_name,
+                kind,
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            Some(Self {
+                canonical_path,
+                file_len: meta.len(),
+                mtime_nanos,
+                expected_name,
+                kind,
+            })
+        }
+    }
+}
+
+struct GeneratedIconCache {
+    entries: lru::LruCache<GeneratedIconKey, Arc<Asset>>,
+    bytes: usize,
+    max_bytes: usize,
+}
+
+impl GeneratedIconCache {
+    fn new(max_entries: usize, max_bytes: usize) -> Self {
+        Self {
+            entries: lru::LruCache::new(NonZeroUsize::new(max_entries.max(1)).unwrap()),
+            bytes: 0,
+            max_bytes,
+        }
+    }
+
+    fn get(&mut self, key: &GeneratedIconKey) -> Option<Arc<Asset>> {
+        self.entries.get(key).cloned()
+    }
+
+    fn insert(&mut self, key: GeneratedIconKey, asset: Arc<Asset>) {
+        let len = asset.bytes.len();
+        if len > self.max_bytes {
+            return;
+        }
+        if let Some(prev) = self.entries.pop(&key) {
+            self.bytes = self.bytes.saturating_sub(prev.bytes.len());
+        }
+        while self.bytes + len > self.max_bytes || self.entries.len() == self.entries.cap().get() {
+            let Some((_, evicted)) = self.entries.pop_lru() else {
+                break;
+            };
+            self.bytes = self.bytes.saturating_sub(evicted.bytes.len());
+        }
+        self.bytes += len;
+        self.entries.put(key, asset);
+    }
+}
+
+static GENERATED_ICON_CACHE: OnceLock<Mutex<GeneratedIconCache>> = OnceLock::new();
+
+fn generated_icon_cache() -> &'static Mutex<GeneratedIconCache> {
+    GENERATED_ICON_CACHE.get_or_init(|| {
+        Mutex::new(GeneratedIconCache::new(
+            GENERATED_ICON_CACHE_MAX_ENTRIES,
+            GENERATED_ICON_CACHE_MAX_BYTES,
+        ))
+    })
+}
 
 fn content_id(bytes: &[u8]) -> u32 {
     crate::byond_resources::update_content_id(u32::MAX, bytes)
@@ -249,8 +354,44 @@ impl Catalog {
             }
             let name = Path::new(path).file_name()?.to_str()?;
             let source = crate::net::safe_join(root, path, true)?;
-            let asset = Asset::read(&crate::net::CachedFile::Path(source), name).ok()?;
-            let (slot, frames) = self.publish(Arc::new(asset), None).ok()?;
+            let asset = if content_addressed {
+                let meta = std::fs::metadata(&source).ok()?;
+                if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_FILE as u64 {
+                    return None;
+                }
+                let cache_key = GeneratedIconKey::from_metadata(
+                    source.clone(),
+                    &meta,
+                    name.to_owned(),
+                    6,
+                );
+                let cached = cache_key
+                    .as_ref()
+                    .and_then(|key| generated_icon_cache().lock().unwrap().get(key));
+                if let Some(cached) = cached {
+                    cached
+                } else {
+                    let asset = Arc::new(
+                        Asset::read(&crate::net::CachedFile::Path(source.clone()), name).ok()?,
+                    );
+                    if let Some(key) = std::fs::metadata(&source)
+                        .ok()
+                        .filter(|m| m.is_file() && m.len() == asset.bytes.len() as u64)
+                        .and_then(|m| {
+                            GeneratedIconKey::from_metadata(source, &m, name.to_owned(), 6)
+                        })
+                    {
+                        generated_icon_cache()
+                            .lock()
+                            .unwrap()
+                            .insert(key, Arc::clone(&asset));
+                    }
+                    asset
+                }
+            } else {
+                Arc::new(Asset::read(&crate::net::CachedFile::Path(source), name).ok()?)
+            };
+            let (slot, frames) = self.publish(asset, None).ok()?;
             if content_addressed {
                 self.generated.insert(path.to_owned(), slot);
             }
@@ -291,16 +432,50 @@ impl Catalog {
             base.split_once('-')?.0
         };
         if digest.len() != 32 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) { return None; }
-        let file = File::open(crate::net::safe_join(root, path, true)?).ok()?;
-        let limit = (16 << 20).min(MAX_SESSION - self.size);
-        let meta = file.metadata().ok()?;
+        let canonical = crate::net::safe_join(root, path, true)?;
+        let limit = (16 << 20).min(MAX_SESSION.saturating_sub(self.size));
+        let meta = std::fs::metadata(&canonical).ok()?;
         if !meta.is_file() || meta.len() == 0 || meta.len() > limit as u64 { return None; }
-        let mut bytes = Vec::with_capacity(meta.len() as usize);
-        file.take(limit as u64 + 1).read_to_end(&mut bytes).ok()?;
-        if bytes.len() > limit || crate::natives::hash("md5", &bytes)?.as_str() != digest { return None; }
-        crate::bridge::validate_dmi(&bytes).ok()?;
-        let asset = Asset { id: content_id(&bytes), name: format!("icon-{digest}.dmi"), kind: 3, bytes: bytes.into() };
-        let (slot, frames) = self.publish(Arc::new(asset), None).ok()?;
+        let expected_name = format!("icon-{digest}.dmi");
+        let cache_key =
+            GeneratedIconKey::from_metadata(canonical.clone(), &meta, expected_name.clone(), 3);
+        let cached = cache_key
+            .as_ref()
+            .and_then(|key| generated_icon_cache().lock().unwrap().get(key));
+        let asset = if let Some(cached) = cached {
+            cached
+        } else {
+            let file = File::open(&canonical).ok()?;
+            let open_meta = file.metadata().ok()?;
+            if !open_meta.is_file() || open_meta.len() == 0 || open_meta.len() > limit as u64 {
+                return None;
+            }
+            let mut bytes = Vec::with_capacity(open_meta.len() as usize);
+            file.take(limit as u64 + 1).read_to_end(&mut bytes).ok()?;
+            if bytes.len() > limit || crate::natives::hash("md5", &bytes)?.as_str() != digest {
+                return None;
+            }
+            crate::bridge::validate_dmi(&bytes).ok()?;
+            let read_len = bytes.len() as u64;
+            let asset = Arc::new(Asset {
+                id: content_id(&bytes),
+                name: expected_name.clone(),
+                kind: 3,
+                bytes: bytes.into(),
+            });
+            if read_len == open_meta.len() {
+                if let Some(open_key) =
+                    GeneratedIconKey::from_metadata(canonical, &open_meta, expected_name, 3)
+                {
+                    generated_icon_cache()
+                        .lock()
+                        .unwrap()
+                        .insert(open_key, Arc::clone(&asset));
+                }
+            }
+            asset
+        };
+        let (slot, frames) = self.publish(asset, None).ok()?;
         self.generated.insert(path.to_owned(), slot);
         Some((slot, frames))
     }
@@ -905,5 +1080,92 @@ mod tests {
         assert!(catalog.generated_icon(dir.path(), non_generated_path).is_some());
         std::fs::remove_file(dir.path().join(non_generated_path)).unwrap();
         assert!(catalog.generated_icon(dir.path(), non_generated_path).is_none());
+    }
+
+    #[test]
+    fn generated_dmi_shares_arc_across_catalogs_and_invalidates_on_change() {
+        use std::time::{Duration, SystemTime};
+
+        let dir = tempfile::tempdir().unwrap();
+        let pixels = include_bytes!("../../tests/native/garments.dmi");
+        let digest = crate::natives::hash("md5", pixels).unwrap();
+        let rel = format!("data/dmrun-rsc/icon-{digest}.dmi");
+        let full = dir.path().join(&rel);
+        std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+        std::fs::write(&full, pixels).unwrap();
+
+        // Two separate Catalog instances hit the shared cache and reuse the exact Arc<Asset>.
+        let mut cat1 = Catalog::new(5);
+        let mut cat2 = Catalog::new(11);
+        let (slot1, frames1) = cat1.generated_icon(dir.path(), &rel).unwrap();
+        let (slot2, frames2) = cat2.generated_icon(dir.path(), &rel).unwrap();
+        assert_eq!((slot1, frames1.len()), (5, 1));
+        assert_eq!((slot2, frames2.len()), (11, 1));
+        assert!(
+            Arc::ptr_eq(&cat1.assets[0], &cat2.assets[0]),
+            "separate native sessions must share cached generated DMI Arc<Asset>"
+        );
+
+        // Modifying size invalidates the cache (wrong MD5 is rejected instead of returning stale data).
+        let mut longer = pixels.to_vec();
+        longer.push(0);
+        std::fs::write(&full, &longer).unwrap();
+        let mut cat3 = Catalog::new(20);
+        assert!(cat3.generated_icon(dir.path(), &rel).is_none());
+
+        // Modifying content with identical size + updated mtime also invalidates the cache.
+        let mut same_len_bad = pixels.to_vec();
+        same_len_bad[0] ^= 0xff;
+        std::fs::write(&full, &same_len_bad).unwrap();
+        File::options()
+            .write(true)
+            .open(&full)
+            .unwrap()
+            .set_modified(SystemTime::now() + Duration::from_secs(5))
+            .unwrap();
+        let mut cat4 = Catalog::new(25);
+        assert!(cat4.generated_icon(dir.path(), &rel).is_none());
+
+        // Restoring valid bytes with a newer mtime repopulates a fresh shared Arc<Asset>.
+        std::fs::write(&full, pixels).unwrap();
+        File::options()
+            .write(true)
+            .open(&full)
+            .unwrap()
+            .set_modified(SystemTime::now() + Duration::from_secs(10))
+            .unwrap();
+        let mut cat5 = Catalog::new(30);
+        let mut cat6 = Catalog::new(35);
+        assert!(cat5.generated_icon(dir.path(), &rel).is_some());
+        assert!(cat6.generated_icon(dir.path(), &rel).is_some());
+        assert!(!Arc::ptr_eq(&cat1.assets[0], &cat5.assets[0]));
+        assert!(Arc::ptr_eq(&cat5.assets[0], &cat6.assets[0]));
+
+        // Verify cache respects entry and byte bounds cleanly.
+        let mut small = GeneratedIconCache::new(2, 10);
+        let mk_key = |name: &str| GeneratedIconKey {
+            canonical_path: PathBuf::from(name),
+            file_len: 4,
+            mtime_nanos: 1,
+            #[cfg(unix)]
+            dev: 1,
+            #[cfg(unix)]
+            ino: 1,
+            expected_name: name.to_owned(),
+            kind: 3,
+        };
+        let mk_asset = |name: &str, len: usize| {
+            Arc::new(Asset {
+                name: name.to_owned(),
+                id: 1,
+                kind: 3,
+                bytes: vec![0u8; len].into(),
+            })
+        };
+        small.insert(mk_key("a"), mk_asset("a", 6));
+        small.insert(mk_key("b"), mk_asset("b", 6));
+        assert!(small.get(&mk_key("a")).is_none());
+        assert!(small.get(&mk_key("b")).is_some());
+        assert_eq!(small.bytes, 6);
     }
 }

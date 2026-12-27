@@ -4,14 +4,19 @@
 //! Secret credential material (passwords, password hashes, and raw auth blobs)
 //! must never be logged or included in error messages.
 
+use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::byond::{runsub_decrypt, runsub_encrypt};
 
 const BLOB_KEY: &[u8] = b"<|3^\nq\r[";
 const DEFAULT_HUB_ADDR: &str = "hub.byond.com:6001";
+const DEFAULT_HUB_POOL_IDLE_TTL: Duration = Duration::from_secs(60);
+const DEFAULT_HUB_POOL_MAX_PER_ADDR: usize = 2;
+const DEFAULT_HUB_POOL_MAX_ADDRS: usize = 16;
 const HUB_PROTOCOL_VERSION: u32 = 516;
 const HUB_CLIENT_BUILD: u16 = 1689;
 
@@ -462,7 +467,272 @@ fn hub_read_result(stream: &mut TcpStream, hub_key: u32) -> io::Result<(u8, Stri
     Err(invalid("BYOND Hub sent too many control ACKs"))
 }
 
-/// Verify a client's Hub certificate against the configured BYOND Hub.
+fn build_cert_verify_payload(
+    key_id: u32,
+    cert_id: u32,
+    ckey: &str,
+    client_ip: &str,
+    hwid_hex: &str,
+    world_hub: &str,
+    world_hub_password: &str,
+) -> Vec<u8> {
+    let mut plain = Vec::with_capacity(
+        16 + ckey.len() + client_ip.len() + hwid_hex.len() + world_hub.len() + world_hub_password.len(),
+    );
+    plain.extend_from_slice(&key_id.to_le_bytes());
+    plain.extend_from_slice(&cert_id.to_le_bytes());
+    push_cstring(&mut plain, ckey);
+    push_cstring(&mut plain, client_ip);
+    push_cstring(&mut plain, hwid_hex);
+    push_cstring(&mut plain, world_hub);
+    push_cstring(&mut plain, world_hub_password);
+    plain.push(0);
+    plain
+}
+
+fn exchange_cert_verify(
+    stream: &mut TcpStream,
+    hub_key: u32,
+    plain: &[u8],
+) -> io::Result<HubVerifyResult> {
+    let encrypted = runsub_encrypt(plain, hub_key);
+    write_hub_frame(stream, HUB_MSG_CERT_VERIFY, &encrypted)?;
+
+    let (status, msg) = hub_read_result(stream, hub_key)?;
+    if status > 0 {
+        // Hub 0x0043 approval payload is `<cert_hex>[;meta...]`.
+        let cert = msg.split(';').next().unwrap_or("").trim().to_owned();
+        Ok(HubVerifyResult::Approved(cert))
+    } else if let Some(reason) = msg.strip_prefix("Banned by hub;") {
+        Ok(HubVerifyResult::HubBanned(reason.trim().to_owned()))
+    } else {
+        Ok(HubVerifyResult::Rejected(msg))
+    }
+}
+
+fn is_stale_conn_error(err: &io::Error) -> bool {
+    matches!(
+        err.kind(),
+        io::ErrorKind::UnexpectedEof
+            | io::ErrorKind::BrokenPipe
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::NotConnected
+            | io::ErrorKind::WriteZero
+    )
+}
+
+fn is_conn_alive(stream: &TcpStream) -> bool {
+    if stream.set_nonblocking(true).is_err() {
+        return false;
+    }
+    let mut byte = [0u8; 1];
+    let alive = match stream.peek(&mut byte) {
+        Ok(0) => false,
+        Ok(_) => true,
+        Err(e) if e.kind() == io::ErrorKind::WouldBlock => true,
+        Err(_) => false,
+    };
+    if stream.set_nonblocking(false).is_err() {
+        return false;
+    }
+    alive
+}
+
+struct PooledHubConn {
+    stream: TcpStream,
+    hub_key: u32,
+    last_used: Instant,
+}
+
+#[derive(Default)]
+struct AddrPoolState {
+    idle: Vec<PooledHubConn>,
+    in_flight: usize,
+}
+
+#[derive(Default)]
+struct AddrSlot {
+    state: Mutex<AddrPoolState>,
+    ready: Condvar,
+}
+
+struct InFlightGuard<'a> {
+    slot: &'a AddrSlot,
+    max_per_addr: usize,
+    returned: Option<PooledHubConn>,
+}
+
+impl Drop for InFlightGuard<'_> {
+    fn drop(&mut self) {
+        let mut state = self.slot.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(conn) = self.returned.take() {
+            if state.idle.len() < self.max_per_addr {
+                state.idle.push(conn);
+            }
+        }
+        state.in_flight = state.in_flight.saturating_sub(1);
+        self.slot.ready.notify_one();
+    }
+}
+
+/// Persistent pooled BYOND Hub certificate verifier keyed by target Hub address.
+///
+/// Reuses authenticated Hub TCP sessions (`0x007b` -> `0x0042` -> `0x00db`)
+/// across consecutive `0x0048` (`HUB_MSG_CERT_VERIFY`) exchanges to avoid
+/// tripping `hub.byond.com:6001` IP rate limits during login waves.
+pub struct HubCertPool {
+    idle_ttl: Duration,
+    max_per_addr: usize,
+    addrs: Mutex<HashMap<String, Arc<AddrSlot>>>,
+}
+
+impl HubCertPool {
+    pub fn new(idle_ttl: Duration, max_per_addr: usize) -> Self {
+        Self {
+            idle_ttl,
+            max_per_addr: max_per_addr.max(1),
+            addrs: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn slot_for(&self, addr: &str) -> Arc<AddrSlot> {
+        let mut map = self.addrs.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(slot) = map.get(addr) {
+            return Arc::clone(slot);
+        }
+        if map.len() >= DEFAULT_HUB_POOL_MAX_ADDRS {
+            let idle_ttl = self.idle_ttl;
+            let victim = map
+                .iter()
+                .filter_map(|(k, slot)| {
+                    let mut st = slot.state.lock().unwrap_or_else(|e| e.into_inner());
+                    st.idle.retain(|c| c.last_used.elapsed() < idle_ttl);
+                    (st.in_flight == 0).then(|| {
+                        let newest = st.idle.iter().map(|c| c.last_used).max();
+                        (k.clone(), newest)
+                    })
+                })
+                .min_by_key(|(_, newest)| *newest)
+                .map(|(k, _)| k);
+            if let Some(victim) = victim {
+                map.remove(&victim);
+            }
+        }
+        let slot = Arc::new(AddrSlot::default());
+        map.insert(addr.to_owned(), Arc::clone(&slot));
+        slot
+    }
+
+    /// Verify a client's Hub certificate against `addr`, reusing an idle Hub
+    /// connection when available and transparently reconnecting once if a
+    /// cached connection was closed by the peer. Genuine `0x0043` rejections
+    /// and Hub bans are never retried.
+    pub fn verify_certificate(
+        &self,
+        addr: &str,
+        key_id: u32,
+        cert_id: u32,
+        ckey: &str,
+        client_ip: &str,
+        hwid_hex: &str,
+        world_hub: &str,
+        world_hub_password: &str,
+        timeout: Duration,
+    ) -> io::Result<HubVerifyResult> {
+        let deadline = Instant::now() + timeout;
+        let slot = self.slot_for(addr);
+        let cached = {
+            let mut state = slot.state.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                state.idle.retain(|c| c.last_used.elapsed() < self.idle_ttl);
+                if state.in_flight < self.max_per_addr {
+                    state.in_flight += 1;
+                    break state.idle.pop();
+                }
+                let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "timed out waiting for pooled BYOND Hub connection",
+                    ));
+                };
+                let (next_state, wait_res) = slot
+                    .ready
+                    .wait_timeout(state, remaining)
+                    .unwrap_or_else(|e| e.into_inner());
+                state = next_state;
+                if wait_res.timed_out() && state.in_flight >= self.max_per_addr {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "timed out waiting for pooled BYOND Hub connection",
+                    ));
+                }
+            }
+        };
+        let mut guard = InFlightGuard {
+            slot: &slot,
+            max_per_addr: self.max_per_addr,
+            returned: None,
+        };
+
+        let plain = build_cert_verify_payload(
+            key_id,
+            cert_id,
+            ckey,
+            client_ip,
+            hwid_hex,
+            world_hub,
+            world_hub_password,
+        );
+
+        if let Some(mut conn) = cached.filter(|c| is_conn_alive(&c.stream)) {
+            let remaining = deadline
+                .checked_duration_since(Instant::now())
+                .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "BYOND Hub verify timed out"))?;
+            let reused_attempt = conn
+                .stream
+                .set_read_timeout(Some(remaining))
+                .and_then(|()| conn.stream.set_write_timeout(Some(remaining)))
+                .and_then(|()| exchange_cert_verify(&mut conn.stream, conn.hub_key, &plain));
+            match reused_attempt {
+                Ok(result) => {
+                    conn.last_used = Instant::now();
+                    guard.returned = Some(conn);
+                    return Ok(result);
+                }
+                Err(err) if is_stale_conn_error(&err) => {
+                    // Transparently drop the stale cached socket and retry once on a fresh session.
+                    drop(conn);
+                }
+                Err(err) => return Err(err),
+            }
+        }
+
+        let remaining = deadline
+            .checked_duration_since(Instant::now())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "BYOND Hub verify timed out"))?;
+        let (mut stream, hub_key) = connect_hub(addr, remaining)?;
+        let result = exchange_cert_verify(&mut stream, hub_key, &plain)?;
+        guard.returned = Some(PooledHubConn {
+            stream,
+            hub_key,
+            last_used: Instant::now(),
+        });
+        Ok(result)
+    }
+}
+
+static DEFAULT_HUB_CERT_POOL: OnceLock<HubCertPool> = OnceLock::new();
+
+/// Process-wide BYOND Hub certificate verification pool.
+pub fn default_hub_cert_pool() -> &'static HubCertPool {
+    DEFAULT_HUB_CERT_POOL.get_or_init(|| {
+        HubCertPool::new(DEFAULT_HUB_POOL_IDLE_TTL, DEFAULT_HUB_POOL_MAX_PER_ADDR)
+    })
+}
+
+/// Verify a client's Hub certificate against the configured BYOND Hub using the
+/// process-wide persistent connection pool.
 pub fn verify_certificate(
     key_id: u32,
     cert_id: u32,
@@ -473,7 +743,7 @@ pub fn verify_certificate(
     world_hub_password: &str,
     timeout: Duration,
 ) -> io::Result<HubVerifyResult> {
-    verify_certificate_at(
+    verify_certificate_pooled(
         &hub_addr(),
         key_id,
         cert_id,
@@ -486,6 +756,35 @@ pub fn verify_certificate(
     )
 }
 
+/// Verify a client's Hub certificate against `addr` using the process-wide
+/// persistent connection pool.
+pub fn verify_certificate_pooled(
+    addr: &str,
+    key_id: u32,
+    cert_id: u32,
+    ckey: &str,
+    client_ip: &str,
+    hwid_hex: &str,
+    world_hub: &str,
+    world_hub_password: &str,
+    timeout: Duration,
+) -> io::Result<HubVerifyResult> {
+    default_hub_cert_pool().verify_certificate(
+        addr,
+        key_id,
+        cert_id,
+        ckey,
+        client_ip,
+        hwid_hex,
+        world_hub,
+        world_hub_password,
+        timeout,
+    )
+}
+
+/// Verify a client's Hub certificate against `addr` over a fresh single-use Hub
+/// TCP connection. Prefer [`verify_certificate`] or [`verify_certificate_pooled`]
+/// in production to reuse Hub sessions.
 pub fn verify_certificate_at(
     addr: &str,
     key_id: u32,
@@ -498,30 +797,16 @@ pub fn verify_certificate_at(
     timeout: Duration,
 ) -> io::Result<HubVerifyResult> {
     let (mut stream, hub_key) = connect_hub(addr, timeout)?;
-    let mut plain = Vec::with_capacity(
-        16 + ckey.len() + client_ip.len() + hwid_hex.len() + world_hub.len() + world_hub_password.len(),
+    let plain = build_cert_verify_payload(
+        key_id,
+        cert_id,
+        ckey,
+        client_ip,
+        hwid_hex,
+        world_hub,
+        world_hub_password,
     );
-    plain.extend_from_slice(&key_id.to_le_bytes());
-    plain.extend_from_slice(&cert_id.to_le_bytes());
-    push_cstring(&mut plain, ckey);
-    push_cstring(&mut plain, client_ip);
-    push_cstring(&mut plain, hwid_hex);
-    push_cstring(&mut plain, world_hub);
-    push_cstring(&mut plain, world_hub_password);
-    plain.push(0);
-    let encrypted = runsub_encrypt(&plain, hub_key);
-    write_hub_frame(&mut stream, HUB_MSG_CERT_VERIFY, &encrypted)?;
-
-    let (status, msg) = hub_read_result(&mut stream, hub_key)?;
-    if status > 0 {
-        // Hub 0x0043 approval payload is `<cert_hex>[;meta...]`.
-        let cert = msg.split(';').next().unwrap_or("").trim().to_owned();
-        Ok(HubVerifyResult::Approved(cert))
-    } else if let Some(reason) = msg.strip_prefix("Banned by hub;") {
-        Ok(HubVerifyResult::HubBanned(reason.trim().to_owned()))
-    } else {
-        Ok(HubVerifyResult::Rejected(msg))
-    }
+    exchange_cert_verify(&mut stream, hub_key, &plain)
 }
 
 /// Request a short-lived certificate from the BYOND Hub for a client session.
@@ -707,5 +992,162 @@ mod tests {
             request_certificate_at(&cert_addr, 42, "hash-value", timeout).unwrap(),
             0x00ab_cdef
         );
+    }
+
+    fn hub_handshake_server(sock: &mut TcpStream, hub_key: u32) {
+        let (kind, body) = read_hub_frame(sock).unwrap();
+        assert_eq!(kind, HUB_MSG_VERSION);
+        assert_eq!(u32::from_le_bytes(body[0..4].try_into().unwrap()), HUB_PROTOCOL_VERSION);
+
+        let mut hello = [0u8; 20];
+        hello[12..16].copy_from_slice(&hub_key.to_le_bytes());
+        write_hub_frame(sock, HUB_MSG_HELLO, &hello).unwrap();
+
+        let (kind, body) = read_hub_frame(sock).unwrap();
+        assert_eq!(kind, HUB_MSG_ACK);
+        assert_eq!(body.len(), 9);
+    }
+
+    #[test]
+    fn pooled_hub_verifier_reuses_single_tcp_handshake_and_recovers_from_closed_conn() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let timeout = Duration::from_secs(3);
+
+        // 1. Five consecutive verifications execute over ONE single TCP accept / handshake
+        //    (5x 0x0048 -> 5x 0x0043), including both approvals and non-retried rejections.
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap().to_string();
+            let accepts = Arc::new(AtomicUsize::new(0));
+            let verifications = Arc::new(AtomicUsize::new(0));
+            let accepts_s = Arc::clone(&accepts);
+            let verifications_s = Arc::clone(&verifications);
+
+            let server = thread::spawn(move || {
+                let (mut sock, _) = listener.accept().unwrap();
+                sock.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+                accepts_s.fetch_add(1, Ordering::SeqCst);
+                let hub_key = 0x1357_2468u32;
+                hub_handshake_server(&mut sock, hub_key);
+
+                for i in 0..5usize {
+                    let (kind, body) = read_hub_frame(&mut sock).unwrap();
+                    assert_eq!(kind, HUB_MSG_CERT_VERIFY);
+                    let plain = runsub_decrypt(&body, hub_key).unwrap();
+                    let cert_id = u32::from_le_bytes(plain[4..8].try_into().unwrap());
+                    assert_eq!(cert_id, 0x100 + i as u32);
+                    verifications_s.fetch_add(1, Ordering::SeqCst);
+
+                    let resp = match i {
+                        3 => b"\x00No such certificate.\0".to_vec(),
+                        4 => b"\x00Banned by hub; test\0".to_vec(),
+                        _ => format!("\x01010123456{i};pp=0\0").into_bytes(),
+                    };
+                    write_hub_frame(&mut sock, HUB_MSG_RESULT, &runsub_encrypt(&resp, hub_key))
+                        .unwrap();
+                }
+            });
+
+            let hwid = "00".repeat(16);
+            for i in 0..5u32 {
+                let res = verify_certificate_pooled(
+                    &addr,
+                    42,
+                    0x100 + i,
+                    "pooluser",
+                    "127.0.0.1",
+                    &hwid,
+                    "",
+                    "",
+                    timeout,
+                )
+                .unwrap();
+                match i {
+                    3 => assert_eq!(res, HubVerifyResult::Rejected("No such certificate.".into())),
+                    4 => assert_eq!(res, HubVerifyResult::HubBanned("test".into())),
+                    _ => assert_eq!(res, HubVerifyResult::Approved(format!("010123456{i}"))),
+                }
+            }
+            server.join().unwrap();
+            assert_eq!(accepts.load(Ordering::SeqCst), 1);
+            assert_eq!(verifications.load(Ordering::SeqCst), 5);
+        }
+
+        // 2. If the mock Hub closes the idle connection between calls OR drops mid-request
+        //    on a reused socket, the pool transparently reconnects ONCE and succeeds.
+        for drop_after_reading_verify in [false, true] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap().to_string();
+            let accepts = Arc::new(AtomicUsize::new(0));
+            let accepts_s = Arc::clone(&accepts);
+            let (closed_tx, closed_rx) = std::sync::mpsc::channel();
+
+            let server = thread::spawn(move || {
+                // First TCP session: serve call #1, then close (either immediately while idle
+                // or right after reading call #2's 0x0048 without replying).
+                {
+                    let (mut sock, _) = listener.accept().unwrap();
+                    sock.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+                    accepts_s.fetch_add(1, Ordering::SeqCst);
+                    let hub_key = 0x2222_3333u32;
+                    hub_handshake_server(&mut sock, hub_key);
+
+                    let (kind, body) = read_hub_frame(&mut sock).unwrap();
+                    assert_eq!(kind, HUB_MSG_CERT_VERIFY);
+                    let _ = runsub_decrypt(&body, hub_key).unwrap();
+                    write_hub_frame(
+                        &mut sock,
+                        HUB_MSG_RESULT,
+                        &runsub_encrypt(b"\x0101aaaaaaaa;pp=0\0", hub_key),
+                    )
+                    .unwrap();
+
+                    if drop_after_reading_verify {
+                        let (kind, _) = read_hub_frame(&mut sock).unwrap();
+                        assert_eq!(kind, HUB_MSG_CERT_VERIFY);
+                    }
+                    drop(sock);
+                    let _ = closed_tx.send(());
+                }
+
+                // Second TCP session: transparent reconnect serves call #2.
+                let (mut sock, _) = listener.accept().unwrap();
+                sock.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+                accepts_s.fetch_add(1, Ordering::SeqCst);
+                let hub_key = 0x4444_5555u32;
+                hub_handshake_server(&mut sock, hub_key);
+
+                let (kind, body) = read_hub_frame(&mut sock).unwrap();
+                assert_eq!(kind, HUB_MSG_CERT_VERIFY);
+                let _ = runsub_decrypt(&body, hub_key).unwrap();
+                write_hub_frame(
+                    &mut sock,
+                    HUB_MSG_RESULT,
+                    &runsub_encrypt(b"\x0101bbbbbbbb;pp=0\0", hub_key),
+                )
+                .unwrap();
+            });
+
+            let pool = HubCertPool::new(Duration::from_secs(60), 2);
+            let hwid = "11".repeat(16);
+            assert_eq!(
+                pool.verify_certificate(&addr, 7, 1, "alice", "127.0.0.1", &hwid, "", "", timeout)
+                    .unwrap(),
+                HubVerifyResult::Approved("01aaaaaaaa".into())
+            );
+            if !drop_after_reading_verify {
+                closed_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                // Allow kernel FIN delivery on loopback.
+                thread::sleep(Duration::from_millis(20));
+            }
+            assert_eq!(
+                pool.verify_certificate(&addr, 7, 2, "bob", "127.0.0.1", &hwid, "", "", timeout)
+                    .unwrap(),
+                HubVerifyResult::Approved("01bbbbbbbb".into())
+            );
+            server.join().unwrap();
+            assert_eq!(accepts.load(Ordering::SeqCst), 2);
+        }
     }
 }

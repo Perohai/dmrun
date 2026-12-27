@@ -7,12 +7,17 @@ use crate::value::*;
 
 use std::time::{Duration, Instant};
 
+const MID_TICK_VIEW_MIN_INTERVAL_SECS: f32 = 0.2;
+const MID_TICK_VIEW_REPEAT_INTERVAL: Duration = Duration::from_secs(1);
+
 pub(crate) struct TickUsageSamples {
     samples: [(f32, f32); 16],
     next: usize,
     partial_work: Duration,
     partial_maps: Duration,
     budget_scale: f32,
+    last_view_sent_at: Option<Instant>,
+    last_mid_tick_view_tick: u64,
 }
 
 impl Default for TickUsageSamples {
@@ -23,6 +28,8 @@ impl Default for TickUsageSamples {
             partial_work: Duration::ZERO,
             partial_maps: Duration::ZERO,
             budget_scale: 1.0,
+            last_view_sent_at: None,
+            last_mid_tick_view_tick: 0,
         }
     }
 }
@@ -278,6 +285,35 @@ impl Vm {
         };
     }
 
+    /// Mid-tick scheduler/world-Tick yields return to the host loop to service
+    /// I/O while continuing the *same* DM tick (`world.time` has not advanced).
+    /// Pace `send_views()` on those continuation slices so heavy round-start
+    /// bursts do not re-render and re-send partial frames on every slice.
+    fn maybe_send_mid_tick_views(&mut self) -> Duration {
+        if self.clients.is_empty() {
+            return Duration::ZERO;
+        }
+        let now = Instant::now();
+        let min_interval = if self.tick_usage_samples.last_mid_tick_view_tick == self.tick_count {
+            MID_TICK_VIEW_REPEAT_INTERVAL
+        } else {
+            Duration::from_secs_f32((self.clock_tick_lag * 0.2).max(MID_TICK_VIEW_MIN_INTERVAL_SECS))
+        };
+        if self
+            .tick_usage_samples
+            .last_view_sent_at
+            .is_some_and(|last| now.saturating_duration_since(last) < min_interval)
+        {
+            return Duration::ZERO;
+        }
+        let start = Instant::now();
+        self.send_views();
+        let maps = start.elapsed();
+        self.tick_usage_samples.last_view_sent_at = Some(Instant::now());
+        self.tick_usage_samples.last_mid_tick_view_tick = self.tick_count;
+        maps
+    }
+
     pub fn tick(&mut self) -> Duration {
         let prof = !self.standby_mode && crate::profiler::vm_hook_active();
         let vm_start = if prof {
@@ -307,8 +343,7 @@ impl Vm {
         }
         if !self.run_scheduler() {
             let start = Instant::now();
-            self.send_views();
-            let maps = start.elapsed();
+            let maps = self.maybe_send_mid_tick_views();
             let work = self.tick_start.elapsed();
             if let Some(vm_start) = vm_start {
                 let vm_dur = start.saturating_duration_since(vm_start);
@@ -324,8 +359,7 @@ impl Vm {
             let world = Value::Ref(self.world);
             if !self.run_world_tick_proc(world) {
                 let start = Instant::now();
-                self.send_views();
-                let maps = start.elapsed();
+                let maps = self.maybe_send_mid_tick_views();
                 let work = self.tick_start.elapsed();
                 if let Some(vm_start) = vm_start {
                     let vm_dur = start.saturating_duration_since(vm_start);
@@ -387,6 +421,9 @@ impl Vm {
         self.caches.view_time = Some(frame_time);
         self.send_views();
         self.caches.view_time = None;
+        if !self.clients.is_empty() {
+            self.tick_usage_samples.last_view_sent_at = Some(Instant::now());
+        }
         for (id, flick) in std::mem::take(&mut self.ext.flicks) {
             if crate::replay_visual::recording(){
                 let v=match &flick{
@@ -830,5 +867,97 @@ mod adaptive_budget_tests {
         assert_eq!(msg["active"], "Stats");
         assert_eq!(msg["panels"][0]["name"], "Stats");
         assert_eq!(msg["panels"][1]["name"], "Gear");
+    }
+
+    #[test]
+    fn mid_tick_scheduler_yield_skips_redundant_send_views_within_same_tick() {
+        let dir = tempfile::tempdir().unwrap();
+        let dme = dir.path().join("mid_tick_yield.dme");
+        std::fs::write(
+            &dme,
+            r#"
+/world
+    maxx = 3
+    maxy = 3
+    maxz = 1
+    fps = 20
+/turf
+    name = "floor"
+    mouse_opacity = 2
+/mob/Login()
+    ..()
+    loc = locate(2, 2, 1)
+"#,
+        )
+        .unwrap();
+        let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+        let mut vm = Vm::new(ctx, tree, dir.path().to_path_buf(), Default::default());
+        vm.boot(&[]).unwrap();
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let _client = vm.connect(
+            &crate::net::Login {
+                key: "YieldWatcher".into(),
+                locale: "en".into(),
+                token: String::new(),
+                cid: String::new(),
+                address: "127.0.0.1".into(),
+                view_delta: false,
+            },
+            crate::net::WsOut::from_channel(tx),
+        );
+        // Complete one normal tick so the initial view is delivered and last_view_sent_at is stamped.
+        vm.tick_start = Instant::now();
+        vm.tick();
+        let count_views = |rx: &std::sync::mpsc::Receiver<String>| {
+            rx.try_iter()
+                .filter_map(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+                .filter(|m| matches!(m["t"].as_str(), Some("view" | "view_delta")))
+                .count()
+        };
+        assert_eq!(count_views(&rx), 1);
+
+        // Schedule a task that mutates the visible turf and hits sleep(-1) across 4 slices.
+        let tile = *vm.grid.get(&(2, 2, 1)).unwrap();
+        vm.top_level(move |vm| {
+            vm.sleep_task(0.0);
+            for i in 1..=4 {
+                vm.set_var(&Value::Ref(tile), "name", Value::str(&format!("slice-{i}")))?;
+                vm.global_sleep("sleep", &[Value::Num(-1.0)])?;
+            }
+            vm.set_var(&Value::Ref(tile), "name", Value::str("final"))?;
+            Ok(Value::Null)
+        });
+
+        // Slices 1..=2 yield within the same DM tick right after the previous end-of-tick view:
+        // mid-tick send_views() must be skipped on both slices.
+        for _ in 0..2 {
+            vm.tick_start = Instant::now() - Duration::from_secs(1);
+            let maps = vm.tick();
+            assert!(vm.continuing_pass());
+            assert_eq!(maps, Duration::ZERO);
+            assert_eq!(count_views(&rx), 0);
+        }
+
+        // Once enough wall time elapses (>200ms) on a stalled tick, Slice 3 sends ONE mid-tick
+        // progress view, and Slice 4 immediately afterward skips again until the 1s repeat window.
+        vm.tick_usage_samples.last_view_sent_at =
+            Some(Instant::now() - Duration::from_millis(250));
+        vm.tick_start = Instant::now() - Duration::from_secs(1);
+        vm.tick();
+        assert!(vm.continuing_pass());
+        assert_eq!(count_views(&rx), 1);
+
+        vm.tick_start = Instant::now() - Duration::from_secs(1);
+        let maps = vm.tick();
+        assert!(vm.continuing_pass());
+        assert_eq!(maps, Duration::ZERO);
+        assert_eq!(count_views(&rx), 0);
+
+        // Final slice finishes the tick and delivers the authoritative end-of-tick view.
+        vm.tick_start = Instant::now();
+        vm.tick();
+        assert!(!vm.continuing_pass());
+        assert_eq!(count_views(&rx), 1);
     }
 }

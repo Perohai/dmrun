@@ -4,7 +4,9 @@ use super::{connect_stream, invalid, runsub_decrypt, runsub_encrypt};
 use md5::{Digest, Md5};
 use std::io::{self, Read, Write};
 use std::sync::{mpsc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+const DEFAULT_UPDATE_DEBOUNCE: Duration = Duration::from_secs(10);
 
 fn md5(text: &str) -> String {
     format!("{:x}", Md5::digest(text.as_bytes()))
@@ -147,9 +149,14 @@ struct Publisher {
 }
 
 impl Publisher {
+    #[cfg(test)]
     fn new(address: String, interval: Duration) -> Self {
+        Self::with_debounce(address, interval, Duration::ZERO)
+    }
+
+    fn with_debounce(address: String, interval: Duration, debounce: Duration) -> Self {
         let (tx, rx) = mpsc::channel();
-        std::thread::spawn(move || worker(&address, interval, rx));
+        std::thread::spawn(move || worker(&address, interval, debounce, rx));
         Self { tx, last: None }
     }
 
@@ -168,13 +175,15 @@ impl Publisher {
     }
 }
 
-fn worker(address: &str, interval: Duration, rx: mpsc::Receiver<Command>) {
+fn worker(address: &str, interval: Duration, debounce: Duration, rx: mpsc::Receiver<Command>) {
     let id = rand::random::<u32>();
     let mut desired: Option<Listing> = None;
     let mut published: Option<Listing> = None;
     let mut revision = 1u8;
     let mut confirmed = false;
-    let mut delay = interval;
+    let mut last_publish_at: Option<Instant> = None;
+    let mut next_heartbeat_at: Option<Instant> = None;
+    let mut pending_publish_at: Option<Instant> = None;
     loop {
         let mut stopping = None;
         let command = if desired.is_none() && published.is_none() {
@@ -183,7 +192,14 @@ fn worker(address: &str, interval: Duration, rx: mpsc::Receiver<Command>) {
                 Err(_) => break,
             }
         } else {
-            match rx.recv_timeout(delay) {
+            let wait_until = match (pending_publish_at, next_heartbeat_at) {
+                (Some(p), Some(h)) => p.min(h),
+                (Some(p), None) => p,
+                (None, Some(h)) => h,
+                (None, None) => Instant::now(),
+            };
+            let wait = wait_until.saturating_duration_since(Instant::now());
+            match rx.recv_timeout(wait) {
                 Ok(cmd) => Some(cmd),
                 Err(mpsc::RecvTimeoutError::Timeout) => None,
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -207,18 +223,39 @@ fn worker(address: &str, interval: Duration, rx: mpsc::Receiver<Command>) {
                 {
                     exchange(address, 0xaa, &old.record(id, false, revision)?)?;
                     published = None;
+                    confirmed = false;
+                    last_publish_at = None;
+                    next_heartbeat_at = None;
+                    pending_publish_at = None;
                 }
             }
             if let Some(listing) = &desired {
-                if confirmed && published.as_ref() == Some(listing) {
-                    let mut ping = id.to_le_bytes().to_vec();
-                    ping.extend(listing.players.to_le_bytes());
-                    let seconds = exchange(address, 0xae, &ping)?;
-                    if seconds > 0 {
-                        delay = interval.max(Duration::from_secs(seconds as u64));
+                let now = Instant::now();
+                if published.as_ref() == Some(listing) {
+                    pending_publish_at = None;
+                    if next_heartbeat_at.is_some_and(|due| now < due) {
                         return Ok(());
                     }
+                    if confirmed {
+                        let mut ping = id.to_le_bytes().to_vec();
+                        ping.extend(listing.players.to_le_bytes());
+                        let seconds = exchange(address, 0xae, &ping)?;
+                        if seconds > 0 {
+                            next_heartbeat_at =
+                                Some(Instant::now() + interval.max(Duration::from_secs(seconds as u64)));
+                            return Ok(());
+                        }
+                    }
+                } else if published.is_some() && !debounce.is_zero() {
+                    if let Some(last) = last_publish_at {
+                        let ready_at = last + debounce;
+                        if now < ready_at {
+                            pending_publish_at = Some(ready_at);
+                            return Ok(());
+                        }
+                    }
                 }
+                pending_publish_at = None;
                 if published.as_ref() != Some(listing) {
                     revision = if revision >= 254 { 1 } else { revision + 1 };
                 }
@@ -227,10 +264,13 @@ fn worker(address: &str, interval: Duration, rx: mpsc::Receiver<Command>) {
                 // its identity so a subsequent hide or shutdown withdraws it.
                 published = Some(listing.clone());
                 confirmed = false;
+                last_publish_at = Some(Instant::now());
                 exchange(address, 0xaa, &record)?;
                 confirmed = true;
+                let done_at = Instant::now();
+                last_publish_at = Some(done_at);
+                next_heartbeat_at = Some(done_at + interval);
             }
-            delay = interval;
             Ok(())
         })();
         if let Some(done) = stopping {
@@ -239,7 +279,8 @@ fn worker(address: &str, interval: Duration, rx: mpsc::Receiver<Command>) {
         }
         if let Err(error) = result {
             eprintln!("[hub] {error}");
-            delay = interval;
+            pending_publish_at = None;
+            next_heartbeat_at = Some(Instant::now() + interval);
         }
     }
 }
@@ -268,7 +309,7 @@ pub fn update(listing: Option<Listing>) {
             .ok()
             .filter(|a| !a.is_empty())
             .unwrap_or_else(|| "hub.byond.com:6001".into());
-        Publisher::new(address, Duration::from_secs(30))
+        Publisher::with_debounce(address, Duration::from_secs(30), DEFAULT_UPDATE_DEBOUNCE)
     });
     worker.update(listing);
 }
@@ -378,6 +419,111 @@ mod tests {
         assert_eq!(reopened[revision_offset], update[revision_offset] + 1);
         publisher.stop();
         assert_eq!(next(), (170, hide));
+        hub.join().unwrap();
+    }
+
+    #[test]
+    fn rapid_player_count_bursts_coalesce_while_lifecycle_transitions_stay_immediate() {
+        let server = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let address = server.local_addr().unwrap().to_string();
+        let (tx, rx) = mpsc::channel();
+        let hub = std::thread::spawn(move || {
+            for _ in 0..5 {
+                let (mut peer, _) = server.accept().unwrap();
+                peer.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+                assert_eq!(
+                    read(&mut peer).unwrap(),
+                    (123, vec![4, 2, 0, 0, 2, 0, 0, 0])
+                );
+                let mut hello = [0; 29];
+                let key = 0x1020_3040u32;
+                hello[12..16].copy_from_slice(&key.to_le_bytes());
+                frame(&mut peer, 66, &hello).unwrap();
+                assert_eq!(
+                    read(&mut peer).unwrap(),
+                    (219, vec![2, 0, 1, 0, 4, 2, 153, 6, 0])
+                );
+                let (kind, body) = read(&mut peer).unwrap();
+                frame(&mut peer, 219, &[]).unwrap();
+                frame(&mut peer, 67, &runsub_encrypt(&[30, 0], key)).unwrap();
+                tx.send((kind, runsub_decrypt(&body, key).unwrap()))
+                    .unwrap();
+            }
+        });
+
+        let mut world = Listing {
+            hub: "Fixture.Burst".into(),
+            password: listing_password("FixtureSeed"),
+            name: "BurstWorld".into(),
+            status: "Starting".into(),
+            port: 40381,
+            players: 0,
+            game_state: 0,
+            version: 0,
+        };
+        let debounce = Duration::from_millis(250);
+        let mut publisher =
+            Publisher::with_debounce(address, Duration::from_secs(10), debounce);
+
+        // 1. Initial publish is immediate (does not wait for debounce).
+        let t0 = Instant::now();
+        publisher.update(Some(world.clone()));
+        let (kind, initial) = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(kind, 170);
+        assert!(
+            t0.elapsed() < debounce,
+            "initial publish must not wait for debounce"
+        );
+        assert_eq!(initial[initial.len() - 4..], 0u32.to_le_bytes());
+
+        // 2. Rapid burst of 12 player-count & status changes coalesces into 1 Hub exchange.
+        for players in 1..=12u32 {
+            world.players = players;
+            world.status = format!("Players: {players}");
+            publisher.update(Some(world.clone()));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // Still inside debounce window: nothing sent yet.
+        assert!(rx.recv_timeout(Duration::from_millis(40)).is_err());
+
+        // After debounce window elapses: exactly ONE coalesced update carrying final players=12.
+        let (kind, coalesced) = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(kind, 170);
+        assert_eq!(coalesced[coalesced.len() - 4..], 12u32.to_le_bytes());
+        assert!(coalesced.windows(12).any(|w| w == b"Players: 12\0"));
+
+        // 3. Visibility hide immediately after a publish bypasses debounce.
+        let hide_start = Instant::now();
+        publisher.update(None);
+        let (kind, hide) = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(kind, 170);
+        assert_eq!(&hide[4..], &[0, 1]);
+        assert!(
+            hide_start.elapsed() < debounce,
+            "hide unpublish must bypass debounce"
+        );
+
+        // 4. Re-open after hide is also immediate.
+        let reopen_start = Instant::now();
+        publisher.update(Some(world));
+        let (kind, reopened) = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(kind, 170);
+        assert_eq!(reopened[reopened.len() - 4..], 12u32.to_le_bytes());
+        assert!(
+            reopen_start.elapsed() < debounce,
+            "re-open publish must bypass debounce"
+        );
+
+        // 5. Shutdown immediately unpublishes.
+        let stop_start = Instant::now();
+        publisher.stop();
+        let (kind, stop_hide) = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(kind, 170);
+        assert_eq!(&stop_hide[4..], &[0, 1]);
+        assert!(
+            stop_start.elapsed() < debounce,
+            "shutdown unpublish must bypass debounce"
+        );
         hub.join().unwrap();
     }
 }

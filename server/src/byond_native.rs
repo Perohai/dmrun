@@ -32,11 +32,30 @@ const QUIT: u16 = 0x0000;
 const QUIT_AUTH_FAILED: u16 = 9;
 const QUIT_BANNED: u16 = 10;
 const CERT_REPLY_READ_TIMEOUT: Duration = Duration::from_secs(60);
-/// Non-member DreamSeeker clients display an ad screen after resource transfer
-/// before sending `READY`; 120s covers the ad wait without stalling forever.
-const PRE_READY_READ_TIMEOUT: Duration = Duration::from_secs(120);
+const HANDSHAKE_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
+const PRE_READY_WRITE_TIMEOUT: Duration = Duration::from_secs(60);
+const POST_READY_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
+const PRE_READY_READ_TIMEOUT_DEFAULT_SECS: u64 = 300;
+const PRE_READY_READ_TIMEOUT_MIN_SECS: u64 = 30;
+const PRE_READY_READ_TIMEOUT_MAX_SECS: u64 = 1800;
+/// Non-member DreamSeeker clients may spend minutes downloading/unpacking
+/// `preload_rsc` or sitting on the BYOND ad screen before sending `READY`;
+/// default 300s (configurable via `DMRUN_NATIVE_PRE_READY_TIMEOUT_SECS`,
+/// clamped to `30..=1800`).
+const PRE_READY_READ_TIMEOUT: Duration = Duration::from_secs(PRE_READY_READ_TIMEOUT_DEFAULT_SECS);
 const MAX_PRE_READY_UNKNOWN_FRAMES: usize = 32;
 const MAX_RETAINED_BATCH_BUF: usize = 256 * 1024;
+
+fn parse_pre_ready_read_timeout(raw: Option<&str>) -> Duration {
+    raw.and_then(|s| s.trim().parse::<u64>().ok())
+        .map(|s| Duration::from_secs(s.clamp(PRE_READY_READ_TIMEOUT_MIN_SECS, PRE_READY_READ_TIMEOUT_MAX_SECS)))
+        .unwrap_or(PRE_READY_READ_TIMEOUT)
+}
+
+fn pre_ready_read_timeout() -> Duration {
+    let raw = crate::settings::env_var("DMRUN_NATIVE_PRE_READY_TIMEOUT_SECS").ok();
+    parse_pre_ready_read_timeout(raw.as_deref())
+}
 
 struct Frame {
     sequence: u16,
@@ -822,7 +841,7 @@ fn begin_native_entry_with_guard(
                             *expected = next_sequence(*expected);
                             let cert_id = u32::from_le_bytes(cert.data[1..5].try_into().unwrap());
                             let verify = match hub_addr {
-                                Some(addr) => crate::byond_auth::verify_certificate_at(
+                                Some(addr) => crate::byond_auth::verify_certificate_pooled(
                                     addr,
                                     auth.key_id,
                                     cert_id,
@@ -870,7 +889,8 @@ fn begin_native_entry_with_guard(
                                 }
                             }
                         }
-                        stream.set_read_timeout(Some(PRE_READY_READ_TIMEOUT))?;
+                        stream.set_read_timeout(Some(pre_ready_read_timeout()))?;
+                        stream.set_write_timeout(Some(PRE_READY_WRITE_TIMEOUT))?;
                         send_initial(stream, *key, resources, caps, package_url)?;
                         return Ok(Some(NativeAdmission { guest, hub_verified, guard_approved }));
                     }
@@ -966,7 +986,7 @@ fn link_only_allows(kind: u16) -> bool {
 fn native_session(mut stream: TcpStream, handshake: crate::net::admission::Handshake, conn: u64, events: Sender<NetEvent>, world_name: String, initial_view: Arc<std::sync::RwLock<Arc<Vec<u8>>>>, resources: Arc<Resources>, skin: Arc<EntrySkin>, allow_topic: bool, tick_ms: u32, layout: MapLayout, caps: ClientCapabilities, initial_package: Arc<str>) -> io::Result<()> {
     stream.set_nodelay(true)?;
     stream.set_read_timeout(Some(Duration::from_secs(15)))?;
-    stream.set_write_timeout(Some(Duration::from_secs(15)))?;
+    stream.set_write_timeout(Some(HANDSHAKE_WRITE_TIMEOUT))?;
     let hello = if allow_topic {
         let mut kind = [0u8; 2];
         stream.read_exact(&mut kind).map_err(|e| phase_err("hello", e))?;
@@ -1065,6 +1085,7 @@ fn native_session(mut stream: TcpStream, handshake: crate::net::admission::Hands
     let reader_lists = lists.clone();
     let out = WsOut::with_native_catalog(out_tx, catalog);
     stream.set_read_timeout(None)?;
+    stream.set_write_timeout(Some(POST_READY_WRITE_TIMEOUT))?;
     let mut disconnect_reader = stream.try_clone()?;
     let input_events = events.clone();
     let input_socket = stream.try_clone()?;
@@ -1949,14 +1970,14 @@ var/entered = 0
     }
 
     #[test]
-    fn pre_ready_read_timeout_is_120s_while_cert_reply_stays_60s() {
+    fn pre_ready_read_timeout_is_300s_and_write_timeout_is_60s_while_cert_reply_stays_60s() {
         use crate::interp::Vm;
 
         let hwid = [0x34u8; 16];
         let auth_bytes = crate::byond_auth::encode_named_auth("AdWatcher", 88, hwid, "").unwrap();
         let parsed = crate::byond_auth::parse_auth_packet(&auth_bytes, "").unwrap();
 
-        // 1. Non-auth path sets PRE_READY_READ_TIMEOUT (120s).
+        // 1. Non-auth path sets PRE_READY_READ_TIMEOUT (300s) and PRE_READY_WRITE_TIMEOUT (60s).
         {
             let root = tempfile::tempdir().unwrap();
             let room = root.path().join("noauth.dme");
@@ -1986,7 +2007,7 @@ var/entered = 0
                     "",
                     None,
                 );
-                (res, socket.read_timeout().unwrap())
+                (res, socket.read_timeout().unwrap(), socket.write_timeout().unwrap())
             });
             let NetEvent::CheckNativeLogin { conn, key, cid, peer: ip, version, reply } =
                 requests.recv_timeout(Duration::from_secs(2)).unwrap()
@@ -1995,15 +2016,17 @@ var/entered = 0
             };
             vm.check_native_login(conn, key, cid, ip, version, reply);
             vm.tick();
-            let (res, timeout) = worker.join().unwrap();
+            let (res, read_timeout, write_timeout) = worker.join().unwrap();
             assert!(res.unwrap().is_some());
-            assert_eq!(timeout, Some(PRE_READY_READ_TIMEOUT));
-            assert_eq!(timeout, Some(Duration::from_secs(120)));
+            assert_eq!(read_timeout, Some(PRE_READY_READ_TIMEOUT));
+            assert_eq!(read_timeout, Some(Duration::from_secs(300)));
+            assert_eq!(write_timeout, Some(PRE_READY_WRITE_TIMEOUT));
+            assert_eq!(write_timeout, Some(Duration::from_secs(60)));
             let first = read_frame(&mut peer, false, Some(99)).unwrap();
             assert_eq!(first.kind, T_CLIENT_SETTINGS);
         }
 
-        // 2. Auth path uses 60s during CERT_REPLY and switches to PRE_READY_READ_TIMEOUT (120s) before READY.
+        // 2. Auth path uses 60s during CERT_REPLY and switches to PRE_READY timeouts (300s read / 60s write) before READY.
         for send_quit_during_cert in [true, false] {
             let root = tempfile::tempdir().unwrap();
             let room = root.path().join("auth.dme");
@@ -2068,7 +2091,7 @@ var/entered = 0
                     "",
                     Some(&hub_addr),
                 );
-                (res, socket.read_timeout().unwrap())
+                (res, socket.read_timeout().unwrap(), socket.write_timeout().unwrap())
             });
             let NetEvent::CheckNativeLogin { conn, key, cid, peer: ip, version, reply } =
                 requests.recv_timeout(Duration::from_secs(2)).unwrap()
@@ -2084,23 +2107,40 @@ var/entered = 0
                 let quit_frame = crate::byond_client::encode_client_frame(10, QUIT, &[], 99).unwrap();
                 peer.write_all(&quit_frame).unwrap();
                 peer.flush().unwrap();
-                let (res, timeout) = worker.join().unwrap();
+                let (res, read_timeout, _) = worker.join().unwrap();
                 assert!(res.unwrap().is_none());
-                assert_eq!(timeout, Some(CERT_REPLY_READ_TIMEOUT));
-                assert_eq!(timeout, Some(Duration::from_secs(60)));
+                assert_eq!(read_timeout, Some(CERT_REPLY_READ_TIMEOUT));
+                assert_eq!(read_timeout, Some(Duration::from_secs(60)));
             } else {
                 let mut cert_body = [0u8; 5];
                 cert_body[1..5].copy_from_slice(&0x1234_5678u32.to_le_bytes());
                 let cert_frame = crate::byond_client::encode_client_frame(10, CERT_REPLY, &cert_body, 99).unwrap();
                 peer.write_all(&cert_frame).unwrap();
                 peer.flush().unwrap();
-                let (res, timeout) = worker.join().unwrap();
+                let (res, read_timeout, write_timeout) = worker.join().unwrap();
                 hub_server.unwrap().join().unwrap();
                 assert!(res.unwrap().is_some());
-                assert_eq!(timeout, Some(PRE_READY_READ_TIMEOUT));
-                assert_eq!(timeout, Some(Duration::from_secs(120)));
+                assert_eq!(read_timeout, Some(PRE_READY_READ_TIMEOUT));
+                assert_eq!(read_timeout, Some(Duration::from_secs(300)));
+                assert_eq!(write_timeout, Some(PRE_READY_WRITE_TIMEOUT));
+                assert_eq!(write_timeout, Some(Duration::from_secs(60)));
             }
         }
+    }
+
+    #[test]
+    fn pre_ready_read_timeout_env_parsing_and_clamping() {
+        assert_eq!(parse_pre_ready_read_timeout(None), Duration::from_secs(300));
+        assert_eq!(parse_pre_ready_read_timeout(Some("")), Duration::from_secs(300));
+        assert_eq!(parse_pre_ready_read_timeout(Some("not-a-number")), Duration::from_secs(300));
+        assert_eq!(parse_pre_ready_read_timeout(Some("-10")), Duration::from_secs(300));
+        assert_eq!(parse_pre_ready_read_timeout(Some("0")), Duration::from_secs(30));
+        assert_eq!(parse_pre_ready_read_timeout(Some("29")), Duration::from_secs(30));
+        assert_eq!(parse_pre_ready_read_timeout(Some("30")), Duration::from_secs(30));
+        assert_eq!(parse_pre_ready_read_timeout(Some(" 450 ")), Duration::from_secs(450));
+        assert_eq!(parse_pre_ready_read_timeout(Some("1800")), Duration::from_secs(1800));
+        assert_eq!(parse_pre_ready_read_timeout(Some("1801")), Duration::from_secs(1800));
+        assert_eq!(parse_pre_ready_read_timeout(Some("999999")), Duration::from_secs(1800));
     }
 
     #[test]

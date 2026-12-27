@@ -74,7 +74,7 @@ Browse community servers, launch desktop or browser sessions in one click, and o
 | **200 concurrent players on 255×255 SS13** | ~3–4 GB 32-bit cap; heavy lag >100–150 | **200/200** connected in **1.0 s**, **0.5 ms** p95 tick, **969 MB** RAM | Smooth high-pop rounds |
 | **Movement bandwidth** (27 frames) | 106 KB (uncompressed full snapshots) | **1.7 KB** (binary delta + deflate) | **-98% traffic** |
 
-*DM script and parse numbers measured on Linux x86_64 (Intel Core i7-12800HX) release builds (`--features jemalloc,jit`, thin LTO) against stock BYOND 516.1689 (5–7 run medians; DMRun script times include `.dme` parse and JIT compile). Real capacity depends on the codebase, map, hardware, and player activity.*
+*DM script and parse numbers measured on Linux x86_64 (Intel Core i7-12800HX) release builds (`--features jemalloc,jit`, thin LTO) against stock BYOND 516.1689 (5–7 run medians; DMRun script times include `.dme` parse and JIT compile). The 200/300-player concurrency benchmarks were measured on DMRun's WebSocket / DMRun native client protocol; stock BYOND DreamSeeker (`--byond-native`) compatibility bridge performance is tracked separately. Real capacity depends on the codebase, map, hardware, and player activity.*
 
 ## Optional Modern Enhancements
 

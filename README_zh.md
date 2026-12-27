@@ -73,7 +73,7 @@ DMRun 可以直接运行**未经修改的 DreamMaker（`.dme`）项目**（如 `
 | **255×255 完整 SS13 200 并发** | 32 位 ~3–4 GB 上限，百人后易卡顿 | **1.0 秒**连入 200 人，p95 帧耗 **0.5 ms**，内存 **969 MB** | 高人数依然流畅 |
 | **移动画面网络流量**（27 帧） | 106 KB（未压缩整帧） | **1.7 KB**（二进制增量 + 压缩） | **省 98% 流量** |
 
-*DM 脚本与解析耗时基于 Linux x86_64（Intel Core i7-12800HX）Release 构建（`--features jemalloc,jit`，thin LTO）与原版 BYOND 516.1689 同机多轮中位数实测（DMRun 脚本耗时含 `.dme` 解析与 JIT 编译）；实际承载上限取决于具体代码库、地图与硬件。*
+*DM 脚本与解析耗时基于 Linux x86_64（Intel Core i7-12800HX）Release 构建（`--features jemalloc,jit`，thin LTO）与原版 BYOND 516.1689 同机多轮中位数实测（DMRun 脚本耗时含 `.dme` 解析与 JIT 编译）。200/300 人并发基准基于 DMRun WebSocket / DMRun 原生客户端协议测得，原版 BYOND DreamSeeker（`--byond-native`）兼容桥接性能另行跟踪。实际承载上限取决于具体代码库、地图与硬件。*
 
 ## 可选现代特性（全部可自由开关）
 
