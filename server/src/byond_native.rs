@@ -671,9 +671,23 @@ fn write_hub_ban(stream: &mut impl Write, reason: &str, key: u32) -> io::Result<
     response.flush()
 }
 
+fn write_auth_failure(stream: &mut impl Write, message: Option<&str>, key: u32) -> io::Result<()> {
+    let mut response = io::BufWriter::new(stream);
+    if let Some(message) = message {
+        let clean = message.replace('\0', "");
+        if !clean.trim().is_empty() {
+            let body = format!("{clean}\n\0");
+            write_frame(&mut response, LOGIN_MESSAGE, body.as_bytes(), key)?;
+        }
+    }
+    write_frame(&mut response, QUIT, &QUIT_AUTH_FAILED.to_le_bytes(), key)?;
+    response.flush()
+}
+
 struct NativeAdmission {
     guest: crate::world::AdmittedGuest,
     hub_verified: bool,
+    guard_approved: bool,
 }
 
 fn begin_native_entry(
@@ -689,13 +703,45 @@ fn begin_native_entry(
     package_url: &str,
     hub_addr: Option<&str>,
 ) -> io::Result<Option<NativeAdmission>> {
+    begin_native_entry_with_guard(
+        stream,
+        conn,
+        events,
+        auth,
+        version,
+        key,
+        expected,
+        resources,
+        caps,
+        package_url,
+        hub_addr,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn begin_native_entry_with_guard(
+    stream: &mut TcpStream,
+    conn: u64,
+    events: &Sender<NetEvent>,
+    auth: &crate::byond_auth::ParsedAuth,
+    version: ByondVersion,
+    key: &mut u32,
+    expected: &mut u16,
+    resources: &Resources,
+    caps: ClientCapabilities,
+    package_url: &str,
+    hub_addr: Option<&str>,
+    guard_override: Option<std::result::Result<(), String>>,
+) -> io::Result<Option<NativeAdmission>> {
+    let peer = crate::net::admission::address(Some(stream.peer_addr()?.ip()), None);
     let (reply, decision) = channel();
     events
         .send(NetEvent::CheckNativeLogin {
             conn,
             key: auth.key.clone(),
             cid: auth.computer_id.clone(),
-            peer: crate::net::admission::address(Some(stream.peer_addr()?.ip()), None),
+            peer,
             version,
             reply,
         })
@@ -718,10 +764,40 @@ fn begin_native_entry(
                 match decision {
                     Ok((guest, policy)) => {
                         let mut hub_verified = false;
-                        let peer = crate::net::admission::address(Some(stream.peer_addr()?.ip()), None);
-                        let bypass_hub = crate::auth::get().is_some_and(|a| a.bypass_hub(peer));
+                        let mut guard_approved = false;
+                        let mut guard_denial: Option<String> = None;
+                        let bypass_hub = guard_override.is_some()
+                            || crate::auth::get().is_some_and(|a| a.bypass_hub(peer));
                         let require_hub = crate::auth::get().is_some_and(|a| a.require_hub(peer));
-                        if !bypass_hub && (policy.authenticate || require_hub) && !auth.is_guest {
+                        let should_authenticate =
+                            (policy.authenticate || require_hub || bypass_hub) && !auth.is_guest;
+                        let needs_hub_cert = if should_authenticate {
+                            if bypass_hub {
+                                let guard_result = guard_override.or_else(|| {
+                                    crate::auth::get().and_then(|a| a.check_byond_guard(auth, peer))
+                                });
+                                match guard_result {
+                                    Some(Ok(())) => {
+                                        guard_approved = true;
+                                        false
+                                    }
+                                    Some(Err(msg)) => {
+                                        eprintln!(
+                                            "[byond-native] byond_guard denied conn={conn} ckey={}, falling back to hub cert_request",
+                                            auth.ckey
+                                        );
+                                        guard_denial = Some(msg);
+                                        true
+                                    }
+                                    None => true,
+                                }
+                            } else {
+                                true
+                            }
+                        } else {
+                            false
+                        };
+                        if needs_hub_cert {
                             stream.set_read_timeout(Some(CERT_REPLY_READ_TIMEOUT))?;
                             write_frame(stream, CERT_REQUEST, &[0u8], *key)?;
                             let cert = read_frame(stream, true, Some(*key)).map_err(|err| {
@@ -740,7 +816,7 @@ fn begin_native_entry(
                                     "[byond-native] phase=cert_reply conn={conn} ckey={} invalid reply kind={} len={}",
                                     auth.ckey, cert.kind, cert.data.len()
                                 );
-                                write_frame(stream, QUIT, &QUIT_AUTH_FAILED.to_le_bytes(), *key)?;
+                                write_auth_failure(stream, guard_denial.as_deref(), *key)?;
                                 return Ok(None);
                             }
                             *expected = next_sequence(*expected);
@@ -784,19 +860,19 @@ fn begin_native_entry(
                                 }
                                 Ok(crate::byond_auth::HubVerifyResult::Rejected(reason)) => {
                                     eprintln!("[byond-native] hub cert rejected conn={conn} ckey={}: {reason}", auth.ckey);
-                                    write_frame(stream, QUIT, &QUIT_AUTH_FAILED.to_le_bytes(), *key)?;
+                                    write_auth_failure(stream, guard_denial.as_deref(), *key)?;
                                     return Ok(None);
                                 }
                                 Err(err) => {
                                     eprintln!("[byond-native] hub cert verify error conn={conn} ckey={}: {err}", auth.ckey);
-                                    write_frame(stream, QUIT, &QUIT_AUTH_FAILED.to_le_bytes(), *key)?;
+                                    write_auth_failure(stream, guard_denial.as_deref(), *key)?;
                                     return Ok(None);
                                 }
                             }
                         }
                         stream.set_read_timeout(Some(PRE_READY_READ_TIMEOUT))?;
                         send_initial(stream, *key, resources, caps, package_url)?;
-                        return Ok(Some(NativeAdmission { guest, hub_verified }));
+                        return Ok(Some(NativeAdmission { guest, hub_verified, guard_approved }));
                     }
                     Err(message) => {
                         write_login_denial(stream, &message, *key)?;
@@ -945,21 +1021,22 @@ fn native_session(mut stream: TcpStream, handshake: crate::net::admission::Hands
         }
     };
     let mut expected = next_sequence(sequence);
-    let Some(NativeAdmission { guest, hub_verified }) = begin_native_entry(&mut stream, conn, &events, &parsed_auth, version, &mut key, &mut expected, &resources, caps, &initial_package, None)
+    let Some(NativeAdmission { guest, hub_verified, guard_approved }) = begin_native_entry(&mut stream, conn, &events, &parsed_auth, version, &mut key, &mut expected, &resources, caps, &initial_package, None)
         .map_err(|e| if e.to_string().starts_with("cert_reply:") { e } else { phase_err("admission", e) })? else {
         return Ok(());
     };
     let link_only = if let Some(auth) = crate::auth::get().filter(|_| !parsed_auth.is_guest) {
         !auth.native_world_access(&parsed_auth.ckey).map_err(|_| invalid("account storage unavailable"))?
     } else { false };
-    // Complete BYOND web one-click verification immediately once Hub verification succeeds
-    // so browser polling succeeds without waiting for DreamSeeker's resource transfer,
-    // while still retaining the fallback-code message to display in-world after READY.
+    // Complete BYOND web one-click verification immediately once Hub verification or
+    // CIDR guard approval succeeds so browser polling succeeds without waiting for
+    // DreamSeeker's resource transfer, while still retaining the fallback-code
+    // message to display in-world after READY.
     let auto_verify_enabled =
         crate::settings::env_var("DMRUN_AUTH_AUTO_VERIFY").ok().as_deref() == Some("1");
-    let early_auto_verify_attempted = !link_only && hub_verified && auto_verify_enabled;
+    let early_auto_verify_attempted = !link_only && (hub_verified || guard_approved) && auto_verify_enabled;
     let early_auto_verify_msg = if early_auto_verify_attempted {
-        crate::auth::get().and_then(|a| a.byond_web_complete_native(&parsed_auth, hub_verified, address))
+        crate::auth::get().and_then(|a| a.byond_web_complete_native_with_guard(&parsed_auth, hub_verified, guard_approved, address))
     } else {
         None
     };
@@ -998,7 +1075,7 @@ fn native_session(mut stream: TcpStream, handshake: crate::net::admission::Hands
     } else {
         if let Some(message) = early_auto_verify_msg.or_else(|| {
             (!early_auto_verify_attempted && auto_verify_enabled)
-                .then(|| crate::auth::get().and_then(|a| a.byond_web_complete_native(&parsed_auth, hub_verified, address)))
+                .then(|| crate::auth::get().and_then(|a| a.byond_web_complete_native_with_guard(&parsed_auth, hub_verified, guard_approved, address)))
                 .flatten()
         }) {
             let _ = out.send(serde_json::json!({"t":"msg","text":message}).to_string());
@@ -1045,8 +1122,8 @@ fn native_session(mut stream: TcpStream, handshake: crate::net::admission::Hands
                     }
                     if let Some(msg) = client_input(packet.kind, &packet.data) {
                         if msg["t"] == "command" {
-                            if let Some(message) = crate::auth::get().and_then(|a| a.native_command(
-                                msg["text"].as_str()?, &parsed_auth, hub_verified, address)) {
+                            if let Some(message) = crate::auth::get().and_then(|a| a.native_command_with_guard(
+                                msg["text"].as_str()?, &parsed_auth, hub_verified, guard_approved, address)) {
                                 let reply = serde_json::json!({"t":"msg","text":message});
                                 if reply_tx.send(crate::net::WsPayload::Json(reply.to_string())).is_err() { break; }
                                 continue;
@@ -1678,8 +1755,9 @@ var/entered = 0
             let first = read_frame(&mut peer, false, Some(99)).unwrap();
             assert_eq!(first.kind, T_CLIENT_SETTINGS);
             let (out, _rx) = channel();
-            let NativeAdmission { guest, hub_verified } = guest.unwrap().unwrap();
+            let NativeAdmission { guest, hub_verified, guard_approved } = guest.unwrap().unwrap();
             assert!(!hub_verified);
+            assert!(!guard_approved);
             let (_, client, _) = guest.enter(&mut vm, WsOut::from_native_channel(out)).unwrap();
             let client_key = vm.get_var(&Value::Ref(client), "key").unwrap();
             let client_ckey = vm.get_var(&Value::Ref(client), "ckey").unwrap();
@@ -2166,5 +2244,428 @@ var/entered = 0
         )
         .unwrap();
         assert_eq!(advertised, "https://cdn.example.com/pkg.zip");
+    }
+
+    #[test]
+    fn cn_byond_guard_precheck_skips_hub_on_approve_and_falls_back_to_hub_on_deny() {
+        use crate::interp::Vm;
+
+        let hwid = [0x56u8; 16];
+        let auth_bytes = crate::byond_auth::encode_named_auth("AdminCN", 99, hwid, "").unwrap();
+        let parsed = crate::byond_auth::parse_auth_packet(&auth_bytes, "").unwrap();
+
+        let spawn_mock_hub = |resp: &'static [u8]| {
+            let hub_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let hub_addr = hub_listener.local_addr().unwrap().to_string();
+            let handle = thread::spawn(move || {
+                let (mut sock, _) = hub_listener.accept().unwrap();
+                let mut hdr = [0u8; 4];
+                sock.read_exact(&mut hdr).unwrap();
+                let len = u16::from_be_bytes([hdr[2], hdr[3]]) as usize;
+                let mut body = vec![0u8; len];
+                sock.read_exact(&mut body).unwrap();
+                let hub_key = 0x5566_7788u32;
+                let mut hello = [0u8; 20];
+                hello[12..16].copy_from_slice(&hub_key.to_le_bytes());
+                let mut f = vec![0x00, 0x42, 0x00, 20];
+                f.extend_from_slice(&hello);
+                sock.write_all(&f).unwrap();
+                sock.read_exact(&mut hdr).unwrap();
+                let ack_len = u16::from_be_bytes([hdr[2], hdr[3]]) as usize;
+                let mut ack = vec![0u8; ack_len];
+                sock.read_exact(&mut ack).unwrap();
+                sock.read_exact(&mut hdr).unwrap();
+                let vlen = u16::from_be_bytes([hdr[2], hdr[3]]) as usize;
+                let mut vbody = vec![0u8; vlen];
+                sock.read_exact(&mut vbody).unwrap();
+                let _ = crate::byond::runsub_decrypt(&vbody, hub_key).unwrap();
+                let enc = crate::byond::runsub_encrypt(resp, hub_key);
+                let mut rf = Vec::with_capacity(4 + enc.len());
+                rf.extend_from_slice(&0x0043u16.to_be_bytes());
+                rf.extend_from_slice(&(enc.len() as u16).to_be_bytes());
+                rf.extend_from_slice(&enc);
+                sock.write_all(&rf).unwrap();
+                sock.flush().unwrap();
+            });
+            (hub_addr, handle)
+        };
+
+        let make_vm = |authenticate: u8| {
+            let root = tempfile::tempdir().unwrap();
+            let room = root.path().join("guard.dme");
+            std::fs::write(&room, format!("/client\n    authenticate = {authenticate}\n")).unwrap();
+            let (ctx, tree, _) = crate::load(&room, false, None).unwrap();
+            let mut vm = Vm::new(ctx, tree, root.path().into(), Default::default());
+            vm.boot(&[]).unwrap();
+            (root, vm)
+        };
+
+        // 1. CN IP + guard Ok(()) -> skips CERT_REQUEST, returns guard_approved = true, hub_verified = false.
+        for authenticate in [0u8, 1u8] {
+            let (_root, mut vm) = make_vm(authenticate);
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let mut peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let (mut socket, _) = listener.accept().unwrap();
+            let (events, requests) = channel();
+            let auth_copy = parsed.clone();
+            let worker = thread::spawn(move || {
+                let mut seq = 10;
+                let mut key = 99;
+                let res = begin_native_entry_with_guard(
+                    &mut socket,
+                    1,
+                    &events,
+                    &auth_copy,
+                    ByondVersion { major: 516, build: 1689 },
+                    &mut key,
+                    &mut seq,
+                    &Resources::default(),
+                    ClientCapabilities::default(),
+                    "",
+                    None,
+                    Some(Ok(())),
+                );
+                (res, seq, key)
+            });
+            let NetEvent::CheckNativeLogin { conn, key, cid, peer: ip, version, reply } =
+                requests.recv_timeout(Duration::from_secs(2)).unwrap()
+            else {
+                panic!()
+            };
+            vm.check_native_login(conn, key, cid, ip, version, reply);
+            vm.tick();
+            let (res, seq, final_key) = worker.join().unwrap();
+            assert_eq!(seq, 10);
+            assert_eq!(final_key, 99);
+            let admission = res.unwrap().unwrap();
+            assert!(!admission.hub_verified);
+            assert!(admission.guard_approved);
+            let first = read_frame(&mut peer, false, Some(99)).unwrap();
+            assert_eq!(first.kind, T_CLIENT_SETTINGS);
+        }
+
+        // 2. CN IP + guard Err("admin_protected...") + mock Hub Approved -> sends CERT_REQUEST,
+        // verifies with Hub, rekeys session, returns hub_verified = true, guard_approved = false.
+        // Tested with authenticate = 0 to prove CN guard-or-Hub enforcement even when DM leaves authenticate = 0.
+        {
+            let (_root, mut vm) = make_vm(0);
+            let (hub_addr, hub_server) = spawn_mock_hub(b"\x010101234567;gender=neuter\0");
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let mut peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let (mut socket, _) = listener.accept().unwrap();
+            let (events, requests) = channel();
+            let auth_copy = parsed.clone();
+            let worker = thread::spawn(move || {
+                let mut seq = 10;
+                let mut key = 99;
+                let res = begin_native_entry_with_guard(
+                    &mut socket,
+                    1,
+                    &events,
+                    &auth_copy,
+                    ByondVersion { major: 516, build: 1689 },
+                    &mut key,
+                    &mut seq,
+                    &Resources::default(),
+                    ClientCapabilities::default(),
+                    "",
+                    Some(&hub_addr),
+                    Some(Err("admin_protected: please verify via BYOND Hub".into())),
+                );
+                (res, seq, key)
+            });
+            let NetEvent::CheckNativeLogin { conn, key, cid, peer: ip, version, reply } =
+                requests.recv_timeout(Duration::from_secs(2)).unwrap()
+            else {
+                panic!()
+            };
+            vm.check_native_login(conn, key, cid, ip, version, reply);
+            vm.tick();
+
+            let challenge = read_frame(&mut peer, false, Some(99)).unwrap();
+            assert_eq!(challenge.kind, CERT_REQUEST);
+            let mut cert_body = [0u8; 5];
+            cert_body[1..5].copy_from_slice(&0x1234_5678u32.to_le_bytes());
+            let client_frame =
+                crate::byond_client::encode_client_frame(10, CERT_REPLY, &cert_body, 99).unwrap();
+            peer.write_all(&client_frame).unwrap();
+            peer.flush().unwrap();
+
+            let (res, seq, final_key) = worker.join().unwrap();
+            hub_server.join().unwrap();
+            assert_eq!(seq, next_sequence(10));
+            let admission = res.unwrap().unwrap();
+            assert!(admission.hub_verified);
+            assert!(!admission.guard_approved);
+            let ack = read_frame(&mut peer, false, Some(99)).unwrap();
+            assert_eq!(ack.kind, CERT_REPLY);
+            assert!(ack.data.is_empty());
+            let expected_key = crate::byond_auth::rekey_after_cert(99, "0101234567");
+            assert_eq!(final_key, expected_key);
+            let settings = read_frame(&mut peer, false, Some(expected_key)).unwrap();
+            assert_eq!(settings.kind, T_CLIENT_SETTINGS);
+        }
+
+        // 3. CN IP + guard Err("admin_protected\0...") + mock Hub Rejected -> sends LOGIN_MESSAGE
+        // with NUL-stripped guard policy message followed by QUIT(QUIT_AUTH_FAILED), returns Ok(None).
+        {
+            let (_root, mut vm) = make_vm(1);
+            let (hub_addr, hub_server) = spawn_mock_hub(b"\x00No such certificate.\0");
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let mut peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let (mut socket, _) = listener.accept().unwrap();
+            let (events, requests) = channel();
+            let auth_copy = parsed.clone();
+            let worker = thread::spawn(move || {
+                let mut seq = 10;
+                let mut key = 99;
+                begin_native_entry_with_guard(
+                    &mut socket,
+                    1,
+                    &events,
+                    &auth_copy,
+                    ByondVersion { major: 516, build: 1689 },
+                    &mut key,
+                    &mut seq,
+                    &Resources::default(),
+                    ClientCapabilities::default(),
+                    "",
+                    Some(&hub_addr),
+                    Some(Err("admin_protected\0: please verify via BYOND Hub".into())),
+                )
+            });
+            let NetEvent::CheckNativeLogin { conn, key, cid, peer: ip, version, reply } =
+                requests.recv_timeout(Duration::from_secs(2)).unwrap()
+            else {
+                panic!()
+            };
+            vm.check_native_login(conn, key, cid, ip, version, reply);
+            vm.tick();
+
+            let challenge = read_frame(&mut peer, false, Some(99)).unwrap();
+            assert_eq!(challenge.kind, CERT_REQUEST);
+            let mut cert_body = [0u8; 5];
+            cert_body[1..5].copy_from_slice(&0x1234_5678u32.to_le_bytes());
+            let client_frame =
+                crate::byond_client::encode_client_frame(10, CERT_REPLY, &cert_body, 99).unwrap();
+            peer.write_all(&client_frame).unwrap();
+            peer.flush().unwrap();
+
+            assert!(worker.join().unwrap().unwrap().is_none());
+            hub_server.join().unwrap();
+            let msg = read_frame(&mut peer, false, Some(99)).unwrap();
+            assert_eq!(msg.kind, LOGIN_MESSAGE);
+            assert_eq!(msg.data, b"admin_protected: please verify via BYOND Hub\n\0");
+            let quit = read_frame(&mut peer, false, Some(99)).unwrap();
+            assert_eq!(quit.kind, QUIT);
+            assert_eq!(quit.data, QUIT_AUTH_FAILED.to_le_bytes());
+        }
+
+        // 4. CN IP + guard Err("cid_mismatch...") + invalid cert reply -> sends LOGIN_MESSAGE + QUIT_AUTH_FAILED.
+        {
+            let (_root, mut vm) = make_vm(1);
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let mut peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let (mut socket, _) = listener.accept().unwrap();
+            let (events, requests) = channel();
+            let auth_copy = parsed.clone();
+            let worker = thread::spawn(move || {
+                let mut seq = 10;
+                let mut key = 99;
+                begin_native_entry_with_guard(
+                    &mut socket,
+                    1,
+                    &events,
+                    &auth_copy,
+                    ByondVersion { major: 516, build: 1689 },
+                    &mut key,
+                    &mut seq,
+                    &Resources::default(),
+                    ClientCapabilities::default(),
+                    "",
+                    None,
+                    Some(Err("cid_mismatch: please verify via BYOND Hub".into())),
+                )
+            });
+            let NetEvent::CheckNativeLogin { conn, key, cid, peer: ip, version, reply } =
+                requests.recv_timeout(Duration::from_secs(2)).unwrap()
+            else {
+                panic!()
+            };
+            vm.check_native_login(conn, key, cid, ip, version, reply);
+            vm.tick();
+
+            let challenge = read_frame(&mut peer, false, Some(99)).unwrap();
+            assert_eq!(challenge.kind, CERT_REQUEST);
+            let bad_reply =
+                crate::byond_client::encode_client_frame(10, CERT_REPLY, &[1, 0, 0, 0, 0], 99)
+                    .unwrap();
+            peer.write_all(&bad_reply).unwrap();
+            peer.flush().unwrap();
+
+            assert!(worker.join().unwrap().unwrap().is_none());
+            let msg = read_frame(&mut peer, false, Some(99)).unwrap();
+            assert_eq!(msg.kind, LOGIN_MESSAGE);
+            assert_eq!(msg.data, b"cid_mismatch: please verify via BYOND Hub\n\0");
+            let quit = read_frame(&mut peer, false, Some(99)).unwrap();
+            assert_eq!(quit.kind, QUIT);
+            assert_eq!(quit.data, QUIT_AUTH_FAILED.to_le_bytes());
+        }
+
+        // 5. CN IP + guard Err("feedback_bound...") + verify_certificate Err (unreachable Hub) ->
+        // sends LOGIN_MESSAGE + QUIT_AUTH_FAILED.
+        {
+            let (_root, mut vm) = make_vm(1);
+            let closed = TcpListener::bind("127.0.0.1:0").unwrap();
+            let closed_addr = closed.local_addr().unwrap().to_string();
+            drop(closed);
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let mut peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let (mut socket, _) = listener.accept().unwrap();
+            let (events, requests) = channel();
+            let auth_copy = parsed.clone();
+            let worker = thread::spawn(move || {
+                let mut seq = 10;
+                let mut key = 99;
+                begin_native_entry_with_guard(
+                    &mut socket,
+                    1,
+                    &events,
+                    &auth_copy,
+                    ByondVersion { major: 516, build: 1689 },
+                    &mut key,
+                    &mut seq,
+                    &Resources::default(),
+                    ClientCapabilities::default(),
+                    "",
+                    Some(&closed_addr),
+                    Some(Err("feedback_bound: please verify via BYOND Hub".into())),
+                )
+            });
+            let NetEvent::CheckNativeLogin { conn, key, cid, peer: ip, version, reply } =
+                requests.recv_timeout(Duration::from_secs(2)).unwrap()
+            else {
+                panic!()
+            };
+            vm.check_native_login(conn, key, cid, ip, version, reply);
+            vm.tick();
+
+            let challenge = read_frame(&mut peer, false, Some(99)).unwrap();
+            assert_eq!(challenge.kind, CERT_REQUEST);
+            let mut cert_body = [0u8; 5];
+            cert_body[1..5].copy_from_slice(&0x1234_5678u32.to_le_bytes());
+            let client_frame =
+                crate::byond_client::encode_client_frame(10, CERT_REPLY, &cert_body, 99).unwrap();
+            peer.write_all(&client_frame).unwrap();
+            peer.flush().unwrap();
+
+            assert!(worker.join().unwrap().unwrap().is_none());
+            let msg = read_frame(&mut peer, false, Some(99)).unwrap();
+            assert_eq!(msg.kind, LOGIN_MESSAGE);
+            assert_eq!(msg.data, b"feedback_bound: please verify via BYOND Hub\n\0");
+            let quit = read_frame(&mut peer, false, Some(99)).unwrap();
+            assert_eq!(quit.kind, QUIT);
+            assert_eq!(quit.data, QUIT_AUTH_FAILED.to_le_bytes());
+        }
+
+        // 6. CN IP + guard Err + HubBanned -> preserves write_hub_ban (QUIT_BANNED).
+        {
+            let (_root, mut vm) = make_vm(1);
+            let (hub_addr, hub_server) = spawn_mock_hub(b"\x00Banned by hub; test ban\0");
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let mut peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let (mut socket, _) = listener.accept().unwrap();
+            let (events, requests) = channel();
+            let auth_copy = parsed.clone();
+            let worker = thread::spawn(move || {
+                let mut seq = 10;
+                let mut key = 99;
+                begin_native_entry_with_guard(
+                    &mut socket,
+                    1,
+                    &events,
+                    &auth_copy,
+                    ByondVersion { major: 516, build: 1689 },
+                    &mut key,
+                    &mut seq,
+                    &Resources::default(),
+                    ClientCapabilities::default(),
+                    "",
+                    Some(&hub_addr),
+                    Some(Err("admin_protected".into())),
+                )
+            });
+            let NetEvent::CheckNativeLogin { conn, key, cid, peer: ip, version, reply } =
+                requests.recv_timeout(Duration::from_secs(2)).unwrap()
+            else {
+                panic!()
+            };
+            vm.check_native_login(conn, key, cid, ip, version, reply);
+            vm.tick();
+
+            let challenge = read_frame(&mut peer, false, Some(99)).unwrap();
+            assert_eq!(challenge.kind, CERT_REQUEST);
+            let mut cert_body = [0u8; 5];
+            cert_body[1..5].copy_from_slice(&0x1234_5678u32.to_le_bytes());
+            let client_frame =
+                crate::byond_client::encode_client_frame(10, CERT_REPLY, &cert_body, 99).unwrap();
+            peer.write_all(&client_frame).unwrap();
+            peer.flush().unwrap();
+
+            assert!(worker.join().unwrap().unwrap().is_none());
+            hub_server.join().unwrap();
+            let msg = read_frame(&mut peer, false, Some(99)).unwrap();
+            assert_eq!(msg.kind, LOGIN_MESSAGE);
+            assert_eq!(msg.data, b"The BYOND hub reports: test ban\n\0");
+            let quit = read_frame(&mut peer, false, Some(99)).unwrap();
+            assert_eq!(quit.kind, QUIT);
+            assert_eq!(quit.data, QUIT_BANNED.to_le_bytes());
+        }
+
+        // 7. CN IP + guard Err + client sends QUIT -> returns Ok(None) cleanly without writing LOGIN_MESSAGE/QUIT.
+        {
+            let (_root, mut vm) = make_vm(1);
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let mut peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let (mut socket, _) = listener.accept().unwrap();
+            let (events, requests) = channel();
+            let auth_copy = parsed.clone();
+            let worker = thread::spawn(move || {
+                let mut seq = 10;
+                let mut key = 99;
+                begin_native_entry_with_guard(
+                    &mut socket,
+                    1,
+                    &events,
+                    &auth_copy,
+                    ByondVersion { major: 516, build: 1689 },
+                    &mut key,
+                    &mut seq,
+                    &Resources::default(),
+                    ClientCapabilities::default(),
+                    "",
+                    None,
+                    Some(Err("admin_protected".into())),
+                )
+            });
+            let NetEvent::CheckNativeLogin { conn, key, cid, peer: ip, version, reply } =
+                requests.recv_timeout(Duration::from_secs(2)).unwrap()
+            else {
+                panic!()
+            };
+            vm.check_native_login(conn, key, cid, ip, version, reply);
+            vm.tick();
+
+            let challenge = read_frame(&mut peer, false, Some(99)).unwrap();
+            assert_eq!(challenge.kind, CERT_REQUEST);
+            let quit_frame = crate::byond_client::encode_client_frame(10, QUIT, &[], 99).unwrap();
+            peer.write_all(&quit_frame).unwrap();
+            peer.flush().unwrap();
+
+            assert!(worker.join().unwrap().unwrap().is_none());
+            let mut trailing = Vec::new();
+            peer.read_to_end(&mut trailing).unwrap();
+            assert!(trailing.is_empty());
+        }
     }
 }
