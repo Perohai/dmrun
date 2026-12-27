@@ -308,9 +308,33 @@ struct VarLayouts {
     empty: Rc<VarLayout>,
     transitions: RefCell<Vec<Option<LayoutTransition>>>,
     appearance_layouts: RefCell<Vec<Option<Rc<VarLayout>>>>,
+    /// Cached layouts indexed by 6-bit subset mask of `[a, b, c, d, e, f]`
+    /// so non-identity `/matrix` instances allocate only non-default own vars
+    /// in a single allocation while matching `VarStore::insert_sym` elision.
+    matrix_layouts: RefCell<Option<Box<[Option<Rc<VarLayout>>; 64]>>>,
 }
 
 impl VarLayouts {
+    /// Cached subset layout for `/matrix` fields indicated by 6-bit `mask`
+    /// over `[a, b, c, d, e, f]`.
+    #[inline]
+    fn matrix_layout_for_mask(&self, mask: u8) -> Rc<VarLayout> {
+        const MAT_SYMS: [Sym; 6] = [sym::A, sym::B, sym::C, sym::D, sym::E, sym::F];
+        let mut table = self.matrix_layouts.borrow_mut();
+        let slots = table.get_or_insert_with(|| Box::new(std::array::from_fn(|_| None)));
+        if let Some(layout) = &slots[mask as usize] {
+            return layout.clone();
+        }
+        let mut keys = Vec::with_capacity(mask.count_ones() as usize);
+        for (i, &sym) in MAT_SYMS.iter().enumerate() {
+            if (mask & (1u8 << i)) != 0 {
+                keys.push(sym);
+            }
+        }
+        let layout = Rc::new(VarLayout { keys, hints: Default::default() });
+        slots[mask as usize] = Some(layout.clone());
+        layout
+    }
     /// Immutable appearances arrive as complete rows. Reuse their final key
     /// array directly, without constructing all of the intermediate layouts.
     fn complete(&self, pairs: &[(Sym, Value)]) -> Rc<VarLayout> {
@@ -389,6 +413,26 @@ impl OwnVars {
         let vals = ptr.cast::<Value>();
         for (i, v) in values.into_iter().enumerate() {
             unsafe { std::ptr::write(vals.add(i), v); }
+        }
+        Self { layout, vals }
+    }
+
+    #[inline]
+    fn from_nums(layout: Rc<VarLayout>, values: &[f32]) -> Self {
+        let len = layout.keys.len();
+        debug_assert_eq!(len, values.len());
+        let cap = own_vals_cap(len);
+        if cap == 0 {
+            return Self { layout, vals: std::ptr::NonNull::dangling().as_ptr() };
+        }
+        let al = std::alloc::Layout::array::<Value>(cap).expect("own vars overflow");
+        let ptr = unsafe { std::alloc::alloc(al) };
+        if ptr.is_null() {
+            std::alloc::handle_alloc_error(al);
+        }
+        let vals = ptr.cast::<Value>();
+        for (i, &v) in values.iter().enumerate() {
+            unsafe { std::ptr::write(vals.add(i), Value::Num(v)); }
         }
         Self { layout, vals }
     }
@@ -534,6 +578,24 @@ impl VarStore {
         let own_mask = layout.keys.iter().fold(0, |mask, &k| mask | VarLayout::bit(k));
         let vals: Vec<Value> = pairs.into_iter().map(|(_, v)| v).collect();
         Self { own: OwnVars::from_values(layout, vals), own_mask, rev: 0, defaults }
+    }
+
+    /// Populate a fresh empty `/matrix` store with the non-default subset of
+    /// `[a, b, c, d, e, f]` (indicated by 6-bit `mask`) in a single allocation.
+    #[inline]
+    pub(crate) fn init_matrix_subset(&mut self, mask: u8, values: &[f32]) {
+        debug_assert_eq!(self.own.len(), 0);
+        debug_assert_ne!(mask, 0);
+        const MAT_SYMS: [Sym; 6] = [sym::A, sym::B, sym::C, sym::D, sym::E, sym::F];
+        let mut own_mask = 0u32;
+        for (i, &sym) in MAT_SYMS.iter().enumerate() {
+            if (mask & (1u8 << i)) != 0 {
+                own_mask |= VarLayout::bit(sym);
+            }
+        }
+        let layout = self.defaults.layouts.matrix_layout_for_mask(mask);
+        self.own = OwnVars::from_nums(layout, values);
+        self.own_mask = own_mask;
     }
 
     #[inline]
@@ -2880,6 +2942,9 @@ pub struct Vm {
     empty_name: Text,
     /// Deleted slots are never reused; only their count is needed for diagnostics.
     pub(crate) deleted_count: usize,
+    /// Monotonically incremented whenever any `ObjId` becomes dead/removed from `objs`,
+    /// allowing `/alist` dead-ref pruning to short-circuit in O(1).
+    pub(crate) obj_del_epoch: u64,
     pub(crate) interned_appearance_changes: u64,
     /// Number of live atom instances (`Kind::is_atom()`), kept in O(1) for `world.contents.len`.
     pub(crate) world_atom_count: usize,

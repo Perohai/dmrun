@@ -2413,6 +2413,19 @@ fn dispatch_instance_api(
             let root = state.operator.store.resolve_worktree_dir(&rec.config);
             let external = &rec.config.external_storage;
             let data_dir = state.operator.store.data_dir();
+            if *method == Method::Delete && sub[1] != "folder" {
+                let canon_rel = match config_files::resolve_sandboxed_config_path_with_external(
+                    &root, external, &rel, false,
+                ) {
+                    Ok((canon_rel, _)) => canon_rel,
+                    Err(e) => return config_error(e),
+                };
+                if config_files::is_dbconfig_path(&canon_rel) {
+                    if let Err(resp) = need(Permission::ManageAccess) {
+                        return resp;
+                    }
+                }
+            }
             let _workspace = match state.operator.supervisor.live_workspace(&rec.config) {
                 Ok(lock) => lock,
                 Err(error) => return StudioResponse::error(409, format!("{error:#}")),

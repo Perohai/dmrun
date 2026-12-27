@@ -1115,6 +1115,7 @@ impl Vm {
             self.gc_release(&target);
         }
         let Some(mut new_obj) = self.objs.take(fresh.0 as usize) else { return };
+        self.obj_del_epoch = self.obj_del_epoch.wrapping_add(1).max(1);
         let Some(old_obj) = self.objs.take(old.0 as usize) else { return };
         if let Some(counts) = &mut self.flight_counts {
             counts.remove(old_obj.ty.index());

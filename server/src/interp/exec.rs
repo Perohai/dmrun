@@ -281,7 +281,8 @@ impl Vm {
                 let mut items: Box<dyn Iterator<Item = Value>> = match &fl.in_list {
                     Some(e) => match self.eval(f, e)? {
                         Value::List(l) => {
-                            if let Some(id) = l.borrow().contents_of() {
+                            let contents_owner = l.borrow().contents_of();
+                            if let Some(id) = contents_owner {
                                 let items = if id == self.world {
                                     world_iteration = true;
                                     self.filtered_world_objects(filter, input)
@@ -415,7 +416,8 @@ impl Vm {
                 let Some(e) = &kv.in_list else { return err("for(k, v) needs a list") };
                 let pairs: Vec<(Value, Value)> = match self.eval(f, e)? {
                     Value::List(l) => {
-                        if let Some(owner) = l.borrow().contents_of() {
+                        let contents_owner = l.borrow().contents_of();
+                        if let Some(owner) = contents_owner {
                             self.atom_contents(owner).into_iter().map(|id| (Value::Ref(id), Value::Null)).collect()
                         } else {
                             let backing = self.resolve_args_list(&l);

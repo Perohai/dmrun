@@ -1374,19 +1374,45 @@ impl Vm {
     /// Prune deleted `ObjId` keys from an `/alist` and release their GC counts cleanly.
     #[inline]
     pub(crate) fn prune_alist_dead_refs(&mut self, l: &ListRef) -> usize {
-        if !l.borrow().has_dead_refs(|id| self.obj(id).is_some()) {
-            return 0;
+        {
+            let b = l.borrow();
+            if !b.alist || !b.has_ref_keys || b.pruned_del_epoch == self.obj_del_epoch {
+                return 0;
+            }
         }
         self.prune_alist_dead_refs_slow(l)
     }
 
     #[cold]
     fn prune_alist_dead_refs_slow(&mut self, l: &ListRef) -> usize {
+        let (has_any_ref, has_dead_ref) = {
+            let b = l.borrow();
+            let mut any_ref = false;
+            let mut dead_ref = false;
+            for v in &b.items {
+                if let Value::Ref(id) = v {
+                    any_ref = true;
+                    if self.obj(*id).is_none() {
+                        dead_ref = true;
+                        break;
+                    }
+                }
+            }
+            (any_ref, dead_ref)
+        };
+        if !has_dead_ref {
+            if let Ok(mut lm) = l.try_borrow_mut() {
+                lm.mark_alist_pruned(has_any_ref, self.obj_del_epoch);
+            }
+            return 0;
+        }
         let mode = self.gc_list_mode(l);
         let tracked = mode != crate::gc::GcListMode::None;
         let mut released = Vec::new();
-        let pruned = l.borrow_mut().prune_dead_refs(
+        let del_epoch = self.obj_del_epoch;
+        let pruned = l.borrow_mut().prune_dead_refs_with_epoch(
             |id| self.obj(id).is_some(),
+            del_epoch,
             tracked.then_some(&mut released),
         );
         for old in released {
@@ -2914,6 +2940,10 @@ impl Vm {
                 self.gc_list_retain_item(l, &v);
                 let mut released = Vec::new();
                 let mut register_alist_key = false;
+                let key_is_live = match i {
+                    Value::Ref(id) => self.obj(*id).is_some(),
+                    _ => true,
+                };
                 {
                     let mut lm = l.borrow_mut();
                     let alist = lm.alist;
@@ -2933,17 +2963,10 @@ impl Vm {
                             if alist && matches!(key, Value::Ref(_)) {
                                 register_alist_key = true;
                             }
-                            match lm.assoc.replace_existing(key, v) {
-                                Ok(old) => released.push(old),
-                                Err(v) => {
-                                    // Every item is an assoc key and this key is new: no scan needed.
-                                    let known = lm.assoc.len() != lm.items.len() && lm.contains(key);
-                                    if !known {
-                                        self.gc_list_retain_item(l, key);
-                                        lm.items.push(key.clone());
-                                    }
-                                    lm.assoc.insert(key.key(), v);
-                                }
+                            if let Some(old) = lm.put_alist_assoc(key, v, key_is_live, || {
+                                self.gc_list_retain_item(l, key);
+                            }) {
+                                released.push(old);
                             }
                         }
                     }
@@ -3023,6 +3046,7 @@ impl Vm {
                     }
                     released.push(item);
                 }
+                list.clear_alist_if_empty(self.obj_del_epoch);
             } else if n > list.items.len() {
                 let extra = n - list.items.len();
                 if list.items.try_reserve_exact(extra).is_err() {

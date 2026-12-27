@@ -899,6 +899,45 @@ impl Icon {
         self.states.iter().find(|(n, _)| n == name).map(|(_, s)| s)
     }
 
+    fn select_sprite(
+        sprite: &Sprite,
+        dir: Option<usize>,
+        frame: Option<usize>,
+        moving: Option<bool>,
+    ) -> Sprite {
+        if frame.is_none() && dir.is_none() {
+            let mut selected = sprite.clone();
+            if moving.is_some() {
+                selected.movement = false;
+            }
+            return selected;
+        }
+        let frames = frame.map_or(sprite.frames, |_| 1);
+        let dirs = dir.map_or(sprite.dirs, |_| 1);
+        let mut images = Vec::with_capacity(frames * dirs);
+        for f in 0..frames {
+            let sf = frame.unwrap_or(f);
+            for d in 0..dirs {
+                images.push(sprite.at(dir.unwrap_or(d), sf).clone());
+            }
+        }
+        let delays = match frame {
+            Some(f) => sprite.delays.get(f).copied().into_iter().collect(),
+            None => sprite.delays.clone(),
+        };
+        Sprite {
+            w: sprite.w,
+            h: sprite.h,
+            dirs,
+            frames,
+            movement: if moving.is_some() { false } else { sprite.movement },
+            loop_count: sprite.loop_count,
+            rewind: sprite.rewind,
+            delays,
+            images,
+        }
+    }
+
     pub(crate) fn select(
         &self,
         name: Option<&str>,
@@ -913,33 +952,17 @@ impl Icon {
             return self.clone();
         }
         let mut states = Vec::new();
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = crate::fast::HashSet::default();
         for (state, sprite) in &self.states {
             if name.is_some_and(|n| n != state)
                 || moving.is_some_and(|m| m != sprite.movement)
-                || !seen.insert((state, sprite.movement))
+                || !seen.insert((state.as_str(), sprite.movement))
                 || dir.is_some_and(|d| d >= sprite.dirs)
                 || frame.is_some_and(|f| f >= sprite.frames)
             {
                 continue;
             }
-            let mut selected = sprite.clone();
-            if moving.is_some() {
-                selected.movement = false;
-            }
-            if frame.is_some() || dir.is_some() {
-                selected.frames = frame.map_or(sprite.frames, |_| 1);
-                selected.dirs = dir.map_or(sprite.dirs, |_| 1);
-                selected.images = (0..selected.frames)
-                    .flat_map(|f| {
-                        (0..selected.dirs)
-                            .map(move |d| sprite.at(dir.unwrap_or(d), frame.unwrap_or(f)).clone())
-                    })
-                    .collect();
-                if let Some(f) = frame {
-                    selected.delays = sprite.delays.get(f).copied().into_iter().collect();
-                }
-            }
+            let selected = Self::select_sprite(sprite, dir, frame, moving);
             states.push((
                 if name.is_some() {
                     String::new()
@@ -1115,6 +1138,7 @@ pub(crate) struct LoadedFile {
     checked_at: Cell<Option<std::time::Instant>>,
     slot: Cell<Option<u64>>,
     generated: Option<GeneratedSource>,
+    state_index: std::cell::OnceCell<HashMap<String, smallvec::SmallVec<[usize; 2]>>>,
 }
 
 // Export omits latent delays and the empty icon's dimensions. Retain the
@@ -1125,25 +1149,132 @@ struct GeneratedSource {
     delays: Vec<Vec<f32>>,
 }
 
+const MAX_DECODED_SELECTIONS: usize = 512;
+const MAX_UNFILTERED_SELECTIONS: usize = 32;
+
+type SelectionEntry = (Option<usize>, Option<usize>, Rc<Icon>);
+
 struct DecodedFile {
     icon: Rc<Icon>,
-    selections: RefCell<HashMap<String, Rc<Icon>>>,
-    state_index: std::cell::OnceCell<HashMap<String, usize>>,
+    named_selections: RefCell<HashMap<String, smallvec::SmallVec<[SelectionEntry; 2]>>>,
+    unfiltered_selections: RefCell<smallvec::SmallVec<[SelectionEntry; 4]>>,
+    selection_count: Cell<usize>,
+    state_index: std::cell::OnceCell<HashMap<String, smallvec::SmallVec<[usize; 2]>>>,
 }
 
 impl DecodedFile {
+    fn state_map(&self) -> &HashMap<String, smallvec::SmallVec<[usize; 2]>> {
+        self.state_index.get_or_init(|| {
+            let mut map: HashMap<String, smallvec::SmallVec<[usize; 2]>> =
+                HashMap::with_capacity_and_hasher(self.icon.states.len(), Default::default());
+            for (i, (state_name, _)) in self.icon.states.iter().enumerate() {
+                map.entry(state_name.clone()).or_default().push(i);
+            }
+            map
+        })
+    }
+
     fn state(&self, name: &str) -> Option<&Sprite> {
         if self.icon.states.len() <= 8 {
             return self.icon.state(name);
         }
-        let index = self.state_index.get_or_init(|| {
-            let mut map = HashMap::with_capacity_and_hasher(self.icon.states.len(), Default::default());
-            for (i, (state_name, _)) in self.icon.states.iter().enumerate() {
-                map.entry(state_name.clone()).or_insert(i);
+        self.state_map()
+            .get(name)
+            .and_then(|indices| indices.first())
+            .map(|&i| &self.icon.states[i].1)
+    }
+
+    /// O(1) indexed + bounded-cached selection of `(state, dir, frame)` without
+    /// scanning all DMI states or pre-cloning unselected frames.
+    fn select(&self, name: Option<&str>, dir: Option<usize>, frame: Option<usize>) -> Rc<Icon> {
+        let Some(name) = name else {
+            if dir.is_none() && frame.is_none() {
+                return self.icon.clone();
             }
-            map
+            {
+                let cache = self.unfiltered_selections.borrow();
+                if let Some((_, _, hit)) = cache.iter().find(|(d, f, _)| *d == dir && *f == frame) {
+                    return hit.clone();
+                }
+            }
+            let selection = Rc::new(self.icon.select(None, dir, frame, None));
+            let mut cache = self.unfiltered_selections.borrow_mut();
+            if cache.len() < MAX_UNFILTERED_SELECTIONS {
+                cache.push((dir, frame, selection.clone()));
+            }
+            return selection;
+        };
+
+        {
+            let cache = self.named_selections.borrow();
+            if let Some(entries) = cache.get(name) {
+                if let Some((_, _, hit)) = entries.iter().find(|(d, f, _)| *d == dir && *f == frame) {
+                    return hit.clone();
+                }
+            }
+        }
+
+        let mut states = Vec::new();
+        let mut seen_move = [false; 2];
+        let found = if self.icon.states.len() <= 8 {
+            let mut matched = false;
+            for (state_name, sprite) in &self.icon.states {
+                if state_name != name {
+                    continue;
+                }
+                matched = true;
+                let mv = usize::from(sprite.movement);
+                if seen_move[mv] {
+                    continue;
+                }
+                seen_move[mv] = true;
+                if dir.is_some_and(|d| d >= sprite.dirs)
+                    || frame.is_some_and(|f| f >= sprite.frames)
+                {
+                    continue;
+                }
+                states.push((String::new(), Icon::select_sprite(sprite, dir, frame, None)));
+            }
+            matched
+        } else if let Some(indices) = self.state_map().get(name) {
+            for &i in indices {
+                let sprite = &self.icon.states[i].1;
+                let mv = usize::from(sprite.movement);
+                if seen_move[mv] {
+                    continue;
+                }
+                seen_move[mv] = true;
+                if dir.is_some_and(|d| d >= sprite.dirs)
+                    || frame.is_some_and(|f| f >= sprite.frames)
+                {
+                    continue;
+                }
+                states.push((String::new(), Icon::select_sprite(sprite, dir, frame, None)));
+            }
+            true
+        } else {
+            false
+        };
+
+        if !found {
+            return self.icon.clone();
+        }
+
+        let selection = Rc::new(Icon {
+            w: self.icon.w,
+            h: self.icon.h,
+            states,
         });
-        index.get(name).map(|&i| &self.icon.states[i].1)
+        let count = self.selection_count.get();
+        if count < MAX_DECODED_SELECTIONS {
+            self.named_selections
+                .borrow_mut()
+                .entry(name.to_owned())
+                .or_default()
+                .push((dir, frame, selection.clone()));
+            self.selection_count.set(count + 1);
+        }
+        selection
     }
 }
 
@@ -1189,7 +1320,7 @@ thread_local! {
     static FILES: RefCell<HashMap<String, LoadedFile>> = RefCell::default();
     static DECODED: RefCell<FilePixels> = RefCell::new(FilePixels::new(
         crate::settings::env_var("DMRUN_DMI_CACHE_MB").ok().and_then(|s| s.parse::<usize>().ok())
-            .unwrap_or(32).saturating_mul(1024 * 1024)
+            .unwrap_or(128).saturating_mul(1024 * 1024)
     ));
 }
 
@@ -1305,7 +1436,14 @@ fn with_file_inner<T>(
     drop(files_ref);
     let bytes = read()?;
     let meta = read_layout(&bytes)?;
-    let file = LoadedFile { meta, stamp, checked_at: Cell::new(now), slot: Cell::default(), generated: None };
+    let file = LoadedFile {
+        meta,
+        stamp,
+        checked_at: Cell::new(now),
+        slot: Cell::default(),
+        generated: None,
+        state_index: std::cell::OnceCell::new(),
+    };
     let mut files = files.borrow_mut();
     let file = files.entry(name.to_owned()).insert_entry(file);
     use_file(file.get(), &read, Some(&bytes))
@@ -1332,7 +1470,9 @@ impl LoadedFile {
             .map(|p| p.capacity() * size_of::<RGBA>()).sum();
         let decoded = Rc::new(DecodedFile {
             icon: Rc::new(icon),
-            selections: RefCell::default(),
+            named_selections: RefCell::default(),
+            unfiltered_selections: RefCell::default(),
+            selection_count: Cell::new(0),
             state_index: std::cell::OnceCell::new(),
         });
         DECODED.with_borrow_mut(|cache| cache.remember(&self.slot, decoded.clone(), cost));
@@ -1343,6 +1483,25 @@ impl LoadedFile {
         self.generated.as_ref().map_or((self.meta.width, self.meta.height), |g| g.size)
     }
 
+    fn state_map(&self) -> &HashMap<String, smallvec::SmallVec<[usize; 2]>> {
+        self.state_index.get_or_init(|| {
+            let mut map: HashMap<String, smallvec::SmallVec<[usize; 2]>> =
+                HashMap::with_capacity_and_hasher(self.meta.states.len(), Default::default());
+            for (i, state) in self.meta.states.iter().enumerate() {
+                map.entry(state.name.clone()).or_default().push(i);
+            }
+            map
+        })
+    }
+
+    fn has_state_name(&self, name: &str) -> bool {
+        if self.meta.states.len() <= 8 {
+            self.meta.states.iter().any(|s| s.name == name)
+        } else {
+            self.state_map().contains_key(name)
+        }
+    }
+
     fn names(&self, name: Option<&str>, dir: Option<usize>, frame: Option<usize>) -> Vec<String> {
         if self.generated.as_ref().is_some_and(|g| g.delays.is_empty()) { return Vec::new(); }
         if self.meta.states.is_empty() {
@@ -1350,16 +1509,73 @@ impl LoadedFile {
                 vec![String::new()]
             } else { Vec::new() };
         }
-        let selectors = name.is_none_or(|n| self.meta.states.iter().any(|s| s.name == n));
-        let mut seen = crate::fast::HashSet::default();
-        let mut variants = crate::fast::HashSet::default();
+        if let Some(wanted) = name {
+            if self.meta.states.len() <= 8 {
+                let mut found = false;
+                let mut seen_move = [false; 2];
+                for state in &self.meta.states {
+                    if state.name != wanted {
+                        continue;
+                    }
+                    found = true;
+                    let mv = usize::from(state.movement);
+                    if seen_move[mv] {
+                        continue;
+                    }
+                    seen_move[mv] = true;
+                    if dir.is_some_and(|d| d >= state.dirs.count())
+                        || frame.is_some_and(|f| f >= state.frames.count())
+                    {
+                        continue;
+                    }
+                    return vec![String::new()];
+                }
+                if found {
+                    return Vec::new();
+                }
+            } else if let Some(indices) = self.state_map().get(wanted) {
+                let mut seen_move = [false; 2];
+                for &idx in indices {
+                    let state = &self.meta.states[idx];
+                    let mv = usize::from(state.movement);
+                    if seen_move[mv] {
+                        continue;
+                    }
+                    seen_move[mv] = true;
+                    if dir.is_some_and(|d| d >= state.dirs.count())
+                        || frame.is_some_and(|f| f >= state.frames.count())
+                    {
+                        continue;
+                    }
+                    return vec![String::new()];
+                }
+                return Vec::new();
+            }
+            // Missing `name` selector leaves the source intact: list all unique state names.
+            let mut seen: crate::fast::HashSet<&str> = crate::fast::HashSet::default();
+            let mut names = Vec::new();
+            for state in &self.meta.states {
+                let n = state.name.as_str();
+                if seen.insert(n) {
+                    names.push(n.to_owned());
+                }
+            }
+            return names;
+        }
+        let mut seen: crate::fast::HashSet<&str> = crate::fast::HashSet::default();
+        let mut variants: crate::fast::HashSet<(&str, bool)> = crate::fast::HashSet::default();
         let mut names = Vec::new();
         for state in &self.meta.states {
-            let n = state.name.clone();
-            if selectors && (name.is_some_and(|wanted| wanted != n) || !variants.insert((n.clone(), state.movement))
-                || dir.is_some_and(|d| d >= state.dirs.count()) || frame.is_some_and(|f| f >= state.frames.count())) { continue; }
-            let selected = if selectors && name.is_some() { String::new() } else { n };
-            if seen.insert(selected.clone()) { names.push(selected); }
+            let n = state.name.as_str();
+            if !variants.insert((n, state.movement))
+                || dir.is_some_and(|d| d >= state.dirs.count())
+                || frame.is_some_and(|f| f >= state.frames.count())
+            {
+                continue;
+            }
+            if seen.insert(n) {
+                names.push(n.to_owned());
+            }
         }
         names
     }
@@ -1819,17 +2035,7 @@ impl Vm {
             IconSrc::Data(i) => i.clone(),
             IconSrc::Lazy { file, state, dir, frame } => self.with_icon_file(file, |entry, read, bytes| {
                 let decoded = entry.decoded(read, bytes)?;
-                let icon = &decoded.icon;
-                if dir.is_none() && frame.is_none() {
-                    let Some(name) = state.as_deref() else { return Ok(icon.clone()) };
-                    let mut selections = decoded.selections.borrow_mut();
-                    if let Some(hit) = selections.get(name) { return Ok(hit.clone()); }
-                    if icon.state(name).is_none() { return Ok(icon.clone()); }
-                    let selection = Rc::new(icon.select(Some(name), None, None, None));
-                    selections.insert(name.to_owned(), selection.clone());
-                    return Ok(selection);
-                }
-                Ok(Rc::new(icon.select(state.as_deref(), *dir, *frame, None)))
+                Ok(decoded.select(state.as_deref(), *dir, *frame))
             }).unwrap_or_else(|_| Rc::new(Icon { w: 32, h: 32, states: Vec::new() })),
         }
     }
@@ -2118,11 +2324,11 @@ impl Vm {
         &LoadedFile, &dyn Fn() -> std::io::Result<Vec<u8>>, Option<&[u8]>
     ) -> std::io::Result<T>) -> std::io::Result<T> {
         match file {
-            ResourceFile::Cached(_) => with_file(&self.ext.cached_icon_files, file, false, || self.read_resource_limited(file, dm::dmi::MAX_PNG_BYTES), run),
+            ResourceFile::Cached(_) => with_file_fast(&self.ext.cached_icon_files, file, false, || self.read_resource_limited(file, dm::dmi::MAX_PNG_BYTES), run),
             ResourceFile::Filesystem(rel) => {
                 let disk_path = self.resolve_prompt_fs_path(rel.as_ref());
                 let disk_key = disk_path.to_string_lossy();
-                FILES.with(|files| with_file(files, disk_key.as_ref(), true,
+                FILES.with(|files| with_file_fast(files, disk_key.as_ref(), true,
                     || dm::dmi::read_png(resolve_icon_disk_path(disk_key.as_ref())?.as_ref()), run))
             }
         }
@@ -2147,8 +2353,7 @@ impl Vm {
             if entry.meta.states.is_empty() {
                 return Ok(None);
             }
-            let found = entry.meta.states.iter().any(|s| s.name == state);
-            Ok(Some(found))
+            Ok(Some(entry.has_state_name(state)))
         };
         let normalized = file.normalized();
         if let Ok(result) = self.with_icon_file(&normalized, |entry, _, _| check(entry)) {
@@ -2292,9 +2497,16 @@ impl Vm {
             if let std::collections::hash_map::Entry::Vacant(slot) = files.entry(path.clone()) {
                 if let Some(png) = encoded.or_else(|| encode_dmi(&icon).ok()) {
                     if let Ok(meta) = read_layout(&png) {
-                        slot.insert(LoadedFile { meta, stamp: None, checked_at: Cell::new(None), slot: Cell::default(), generated: Some(GeneratedSource {
-                            png, size: (icon.w, icon.h), delays: icon.states.iter().map(|(_, s)| s.delays.clone()).collect(),
-                        }) });
+                        slot.insert(LoadedFile {
+                            meta,
+                            stamp: None,
+                            checked_at: Cell::new(None),
+                            slot: Cell::default(),
+                            generated: Some(GeneratedSource {
+                                png, size: (icon.w, icon.h), delays: icon.states.iter().map(|(_, s)| s.delays.clone()).collect(),
+                            }),
+                            state_index: std::cell::OnceCell::new(),
+                        });
                     }
                 }
             }
@@ -3103,6 +3315,75 @@ mod pixel_tests {
                 "expected unified /icon missing proc error (vm={vm_enabled}): {:?}",
                 res.world_log
             );
+        }
+    }
+
+    #[test]
+    fn loaded_file_names_and_decoded_file_select_match_icon_select_on_large_dmi() {
+        // Build a 16-state DMI (above the >8 state_index threshold) including a
+        // movement duplicate and multi-dir/multi-frame states.
+        let mut states = Vec::new();
+        for i in 0..14 {
+            let mut sp = Sprite::empty(2, 2);
+            sp.dirs = if i % 2 == 0 { 4 } else { 1 };
+            sp.frames = if i % 3 == 0 { 3 } else { 1 };
+            sp.delays = vec![1.0; sp.frames];
+            sp.images = (0..sp.dirs * sp.frames)
+                .map(|k| Rc::new(vec![RGBA::new(i as u8 * 10, k as u8 * 15, 42, 255); 4]))
+                .collect();
+            states.push((format!("state_{i}"), sp));
+        }
+        // Add a movement variant of state_0 and a duplicate non-movement state_0
+        // with different dirs to verify duplicate-(name, movement) parity.
+        let mut sp_mv = Sprite::empty(2, 2);
+        sp_mv.movement = true;
+        sp_mv.dirs = 4;
+        sp_mv.frames = 2;
+        sp_mv.delays = vec![1.0, 2.0];
+        sp_mv.images = (0..8)
+            .map(|k| Rc::new(vec![RGBA::new(200, k as u8 * 20, 99, 255); 4]))
+            .collect();
+        states.push(("state_0".into(), sp_mv));
+        let mut sp_dup = Sprite::empty(2, 2);
+        sp_dup.dirs = 8;
+        sp_dup.frames = 1;
+        sp_dup.images = (0..8).map(|_| Rc::new(vec![RGBA::new(1, 2, 3, 255); 4])).collect();
+        states.push(("state_0".into(), sp_dup));
+
+        let icon = Icon { w: 2, h: 2, states };
+        let png = encode_dmi(&icon).unwrap();
+        let meta = read_layout(&png).unwrap();
+        let loaded = LoadedFile {
+            meta,
+            stamp: None,
+            checked_at: Cell::new(None),
+            slot: Cell::default(),
+            generated: None,
+            state_index: std::cell::OnceCell::new(),
+        };
+        let decoded = loaded.decoded(&|| Ok(png.clone()), Some(&png)).unwrap();
+
+        for name in [None, Some("state_0"), Some("state_1"), Some("state_6"), Some("missing")] {
+            for dir in [None, Some(0), Some(2), Some(5)] {
+                for frame in [None, Some(0), Some(2), Some(4)] {
+                    let got = decoded.select(name, dir, frame);
+                    let got_again = decoded.select(name, dir, frame);
+                    assert!(
+                        Rc::ptr_eq(&got, &got_again),
+                        "expected cached selection hit for ({name:?}, {dir:?}, {frame:?})"
+                    );
+                    if name.is_none() && dir.is_none() && frame.is_none() {
+                        assert!(Rc::ptr_eq(&got, &decoded.icon));
+                    } else {
+                        let expected = decoded.icon.select(name, dir, frame, None);
+                        assert_eq!(got.render_key(), expected.render_key(), "select mismatch for ({name:?}, {dir:?}, {frame:?})");
+                    }
+
+                    let expected_names: Vec<String> = decoded.icon.select(name, dir, frame, None).names().cloned().collect();
+                    let got_names = loaded.names(name, dir, frame);
+                    assert_eq!(got_names, expected_names, "names mismatch for ({name:?}, {dir:?}, {frame:?})");
+                }
+            }
         }
     }
 

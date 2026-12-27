@@ -521,46 +521,121 @@ impl Vm {
             },
             BitAnd | BitOr | BitXor | RShift => {
                 let Some((a, b)) = nums(&l, &r) else {
-                    if let (Value::List(a), BitAnd | BitOr | BitXor) = (&l, op) {
-                        let a = a.borrow();
+                    if let (Value::List(a_rc), BitAnd | BitOr | BitXor) = (&l, op) {
                         if op == BitAnd {
-                            return Ok(Value::List(ListCell::new_rc(match &r {
+                            let a = a_rc.borrow();
+                            let c = match &r {
                                 Value::List(o) => a.intersection(&o.borrow().items),
                                 v => a.intersection(std::slice::from_ref(v)),
-                            })));
+                            };
+                            let is_alist = c.alist && c.has_ref_keys;
+                            let lr = ListCell::new_rc(c);
+                            if is_alist {
+                                let keys: Vec<Value> = lr
+                                    .borrow()
+                                    .items
+                                    .iter()
+                                    .filter(|v| matches!(v, Value::Ref(_)))
+                                    .cloned()
+                                    .collect();
+                                for k in &keys {
+                                    self.register_alist_ref_key(&lr, k);
+                                }
+                            }
+                            return Ok(Value::List(lr));
                         }
+                        if op == BitXor {
+                            if let Value::List(o_rc) = &r {
+                                let c = if Rc::ptr_eq(a_rc, o_rc) {
+                                    let mut empty = DmList::default();
+                                    let a = a_rc.borrow();
+                                    if a.alist {
+                                        empty.init_alist(false, self.obj_del_epoch);
+                                    }
+                                    empty
+                                } else {
+                                    a_rc.borrow().sym_diff(&o_rc.borrow())
+                                };
+                                let is_alist = c.alist && c.has_ref_keys;
+                                let lr = ListCell::new_rc(c);
+                                if is_alist {
+                                    let keys: Vec<Value> = lr
+                                        .borrow()
+                                        .items
+                                        .iter()
+                                        .filter(|v| matches!(v, Value::Ref(_)))
+                                        .cloned()
+                                        .collect();
+                                    for k in &keys {
+                                        self.register_alist_ref_key(&lr, k);
+                                    }
+                                }
+                                return Ok(Value::List(lr));
+                            }
+                        }
+                        let a = a_rc.borrow();
                         let mut c = a.copy();
                         match &r {
                             Value::List(o) => {
                                 let o = o.borrow();
                                 let distinct = a.fully_indexed() && o.fully_indexed();
                                 let missing = a.missing_from(&o.items, distinct);
-                                if op == BitXor {
-                                    let shared: Vec<Value> = o.items.iter().zip(&missing)
-                                        .filter(|(_, &missing)| !missing).map(|(item, _)| item.clone()).collect();
-                                    c.remove_all_slice(&shared, None);
-                                }
                                 for (item, _) in o.items.iter().zip(&missing).filter(|(_, &missing)| missing) {
-                                    if c.alist && c.contains(item) {
-                                        continue;
-                                    }
-                                    if !o.assoc.is_empty() && (distinct || !a.contains(item)) {
-                                        let key = item.key();
-                                        if let Some(value) = o.assoc.get(&key) {
-                                            c.assoc.insert(key, value.clone());
+                                    if c.alist {
+                                        if c.contains(item) {
+                                            continue;
                                         }
+                                        let assoc_val = if !o.assoc.is_empty() && (distinct || !a.contains(item)) {
+                                            o.assoc.get(&item.key()).cloned().unwrap_or(Value::Null)
+                                        } else {
+                                            Value::Null
+                                        };
+                                        let key_is_live = match item {
+                                            Value::Ref(id) => self.obj(*id).is_some(),
+                                            _ => true,
+                                        };
+                                        c.push_alist_entry_unchecked(item.clone(), assoc_val, key_is_live);
+                                    } else {
+                                        if !o.assoc.is_empty() && (distinct || !a.contains(item)) {
+                                            let key = item.key();
+                                            if let Some(value) = o.assoc.get(&key) {
+                                                c.assoc.insert(key, value.clone());
+                                            }
+                                        }
+                                        c.items.push(item.clone());
                                     }
-                                    c.items.push(item.clone());
                                 }
                             }
                             v => {
                                 let known = if op == BitXor { c.remove_first_collecting(v, None) } else { a.contains(v) };
                                 if !known {
-                                    c.items.push(v.clone());
+                                    if c.alist {
+                                        let key_is_live = match v {
+                                            Value::Ref(id) => self.obj(*id).is_some(),
+                                            _ => true,
+                                        };
+                                        c.push_alist_entry_unchecked(v.clone(), Value::Null, key_is_live);
+                                    } else {
+                                        c.items.push(v.clone());
+                                    }
                                 }
                             }
                         }
-                        return Ok(Value::List(ListCell::new_rc(c)));
+                        let is_alist = c.alist && c.has_ref_keys;
+                        let lr = ListCell::new_rc(c);
+                        if is_alist {
+                            let keys: Vec<Value> = lr
+                                .borrow()
+                                .items
+                                .iter()
+                                .filter(|v| matches!(v, Value::Ref(_)))
+                                .cloned()
+                                .collect();
+                            for k in &keys {
+                                self.register_alist_ref_key(&lr, k);
+                            }
+                        }
+                        return Ok(Value::List(lr));
                     }
                     return err(format!("bad operands for {:?}", op));
                 };
@@ -1057,22 +1132,42 @@ impl Vm {
                     let is_alist = lm.alist;
                     let mut new_ref_keys = Vec::new();
                     for (item, assoc) in add {
-                        if is_alist && lm.contains(&item) {
-                            continue;
-                        }
-                        if is_alist && matches!(item, Value::Ref(_)) {
-                            new_ref_keys.push(item.clone());
-                        }
-                        if let Some(value) = assoc {
-                            self.gc_retain_in_mode(l, mode, &value);
-                            if let Some(old) = lm.assoc.insert(item.key(), value) {
+                        if is_alist {
+                            if lm.contains(&item) {
+                                continue;
+                            }
+                            let key_is_live = match &item {
+                                Value::Ref(id) => {
+                                    new_ref_keys.push(item.clone());
+                                    self.obj(*id).is_some()
+                                }
+                                _ => true,
+                            };
+                            let val = match assoc {
+                                Some(value) => {
+                                    self.gc_retain_in_mode(l, mode, &value);
+                                    value
+                                }
+                                None => Value::Null,
+                            };
+                            self.gc_retain_in_mode(l, mode, &item);
+                            if let Some(old) = lm.push_alist_entry_unchecked(item, val, key_is_live) {
                                 if tracked && old.is_gc() {
                                     released.push(old);
                                 }
                             }
+                        } else {
+                            if let Some(value) = assoc {
+                                self.gc_retain_in_mode(l, mode, &value);
+                                if let Some(old) = lm.assoc.insert(item.key(), value) {
+                                    if tracked && old.is_gc() {
+                                        released.push(old);
+                                    }
+                                }
+                            }
+                            self.gc_retain_in_mode(l, mode, &item);
+                            lm.items.push(item);
                         }
-                        self.gc_retain_in_mode(l, mode, &item);
-                        lm.items.push(item);
                     }
                     drop(lm);
                     for k in &new_ref_keys {
@@ -2142,7 +2237,7 @@ impl Vm {
             // alist(k = v, ...): keys may be numbers; L[n] looks up key n.
             let l = Value::list(Vec::new());
             let Value::List(lr) = &l else { unreachable!() };
-            lr.borrow_mut().alist = true;
+            lr.borrow_mut().init_alist(false, self.obj_del_epoch);
             self.gc_push_expression_root(l.clone());
             for item in arg_exprs.iter() {
                 if let Expression::AssignOp { op: AssignOp::Assign, lhs, rhs } = item {
@@ -2152,17 +2247,14 @@ impl Vm {
                         _ => self.eval(f, lhs)?,
                     };
                     let v = self.eval_holding(f, &[&key], rhs)?;
-                    let known = lr.borrow().contains(&key);
-                    if !known {
-                        self.gc_list_retain_item(lr, &key);
-                    }
+                    let key_is_live = match &key {
+                        Value::Ref(id) => self.obj(*id).is_some(),
+                        _ => true,
+                    };
                     self.gc_list_retain_item(lr, &v);
-                    let mut lm = lr.borrow_mut();
-                    if !known {
-                        lm.items.push(key.clone());
-                    }
-                    let old = lm.assoc.insert(key.key(), v);
-                    drop(lm);
+                    let old = lr.borrow_mut().put_alist_assoc(&key, v, key_is_live, || {
+                        self.gc_list_retain_item(lr, &key);
+                    });
                     if matches!(key, Value::Ref(_)) {
                         self.register_alist_ref_key(lr, &key);
                     }
@@ -2172,8 +2264,12 @@ impl Vm {
                 } else {
                     let v = self.eval(f, item)?;
                     if !lr.borrow().contains(&v) {
+                        let key_is_live = match &v {
+                            Value::Ref(id) => self.obj(*id).is_some(),
+                            _ => true,
+                        };
                         self.gc_list_retain_item(lr, &v);
-                        lr.borrow_mut().items.push(v.clone());
+                        lr.borrow_mut().push_alist_entry_unchecked(v.clone(), Value::Null, key_is_live);
                         if matches!(v, Value::Ref(_)) {
                             self.register_alist_ref_key(lr, &v);
                         }

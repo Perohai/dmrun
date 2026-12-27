@@ -164,6 +164,27 @@ impl Vm {
         Self::mob_can_see_obj(viewer, target, obj, sight, see_invis)
     }
 
+    /// Visibility parameters for fused `for(var/turf/T in view/oview(...))` loops,
+    /// matching `spatial_query("view" | "oview", ...)`.
+    /// Returns `None` if `center` is a `BLIND` mob; otherwise returns
+    /// `Some((bypass_los, see_invis, see_turfs))` where a turf `obj` is visible iff
+    /// `inv <= see_invis || (see_turfs && inv <= 100.0)`.
+    #[inline]
+    pub(crate) fn view_turf_sight(&self, center: ObjId) -> Option<(bool, f32, bool)> {
+        if self.obj(center).is_some_and(|o| o.kind == Kind::Mob) {
+            let sight = self.mob_sight_flags(center);
+            if sight & SIGHT_BLIND != 0 {
+                return None;
+            }
+            let see_invis = self.mob_see_invisible(center);
+            let bypass_los = (sight & SIGHT_SEE_THRU != 0)
+                || (sight & SIGHT_SEE_ALL_MATTER == SIGHT_SEE_ALL_MATTER);
+            Some((bypass_los, see_invis, (sight & SIGHT_SEE_TURFS) != 0))
+        } else {
+            Some((false, 100.0, false))
+        }
+    }
+
     /// Single-pass spatial collector: filters inline while each `&Obj` is loaded
     /// and emits `Value::Ref` directly into one pre-sized `Vec<Value>`, avoiding
     /// unconditional `HashSet` allocations (`SmallObjSet` + lazy `seen_multi`),

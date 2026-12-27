@@ -1482,6 +1482,9 @@ impl Vm {
     pub(crate) fn gc_list_add_all(&mut self, target: &ListRef, value: &Value) {
         let is_alist = target.borrow().alist;
         if !matches!(value, Value::List(_)) {
+            if is_alist && target.borrow().contains(value) {
+                return;
+            }
             self.gc_list_retain_item(target, value);
             target.borrow_mut().add_all(value);
             if is_alist && matches!(value, Value::Ref(_)) {

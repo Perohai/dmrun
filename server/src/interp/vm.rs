@@ -54,6 +54,7 @@ impl Vm {
             flight_counts: crate::flight_recorder::enabled().then(Default::default),
             empty_name: Text::plain(""),
             deleted_count: 0,
+            obj_del_epoch: 1,
             interned_appearance_changes: 0,
             world_atom_count: 0,
             world_by_kind: Default::default(),

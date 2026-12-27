@@ -1957,6 +1957,7 @@ impl Vm {
         assert!(self.obj(to).is_none(), "target test ObjId {to:?} is already occupied");
         let mut obj = self.objs.take(from.0 as usize)
             .expect("source ObjId must exist for test relocation");
+        self.obj_del_epoch = self.obj_del_epoch.wrapping_add(1).max(1);
         obj.birth = to;
         self.test_high_objs.insert(to, obj);
         self.gc_invalidate();
@@ -3598,6 +3599,7 @@ impl Vm {
                 counts.remove(obj.ty.index());
             }
         }
+        self.obj_del_epoch = self.obj_del_epoch.wrapping_add(1).max(1);
         // Outgoing variables and containment edges are released below. Keep
         // the cache live so a deletion storm does not rebuild it per object.
         // These side tables own native resources, which otherwise outlive the

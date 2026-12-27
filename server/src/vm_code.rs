@@ -605,6 +605,7 @@ pub enum Op {
     CatchBindSlot(u16),
     IterStart(u32),
     IterStartRangeTurfs(u32),
+    IterStartViewTurfs(u32),
     IterStartKv(u32),
     IterNext(u32),
     IterNextSlot(u16, u32),

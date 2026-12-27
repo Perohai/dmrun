@@ -1203,27 +1203,40 @@ impl<'a> CompProc<'a> {
                 } else {
                     crate::interp::DatumLoop::World
                 };
-                let range_fast = if let (Some(e), Some(fty)) = (&fl.in_list, filter_ty) {
+                let spatial_turf_fast = if let (Some(e), Some(fty)) = (&fl.in_list, filter_ty) {
                     let is_turf = self.vm.ty_turf.is_some_and(|tt| fty == tt || self.vm.is_subtype(fty, tt));
                     if is_turf {
                         if let Expression::Base { term, follow } = e {
                             if follow.is_empty() {
                                 match &term.elem {
-                                    Term::Call(name, args) if matches!(name.as_str(), "range" | "orange")
-                                        && args.len() <= 2 && is_pure_pos_args(args) =>
+                                    Term::Call(name, args)
+                                        if matches!(name.as_str(), "range" | "orange" | "view" | "oview")
+                                            && args.len() <= 2
+                                            && is_pure_pos_args(args) =>
                                     {
                                         let rsym = self.vm.intern(name.as_str());
                                         let root_idx = self.vm.tree.root().index();
                                         (!self.vm.user_proc_names.contains(&rsym)
                                             && !(self.owner_ty != root_idx && self.vm.builtin_method_names.contains(&rsym)))
-                                            .then_some((fty, name.as_str() == "orange", args.as_ref()))
+                                            .then_some((
+                                                fty,
+                                                matches!(name.as_str(), "view" | "oview"),
+                                                name.starts_with('o'),
+                                                args.as_ref(),
+                                            ))
                                     }
-                                    Term::GlobalCall(name, args) if matches!(name.as_str(), "range" | "orange")
-                                        && args.len() <= 2 && is_pure_pos_args(args) =>
+                                    Term::GlobalCall(name, args)
+                                        if matches!(name.as_str(), "range" | "orange" | "view" | "oview")
+                                            && args.len() <= 2
+                                            && is_pure_pos_args(args) =>
                                     {
                                         let rsym = self.vm.intern(name.as_str());
-                                        (!self.vm.root_user_procs.contains_key(&rsym))
-                                            .then_some((fty, name.as_str() == "orange", args.as_ref()))
+                                        (!self.vm.root_user_procs.contains_key(&rsym)).then_some((
+                                            fty,
+                                            matches!(name.as_str(), "view" | "oview"),
+                                            name.starts_with('o'),
+                                            args.as_ref(),
+                                        ))
                                     }
                                     _ => None,
                                 }
@@ -1232,7 +1245,7 @@ impl<'a> CompProc<'a> {
                     } else { None }
                 } else { None };
 
-                if let Some((fty, exclude_center, args)) = range_fast {
+                if let Some((fty, is_view, exclude_center, args)) = spatial_turf_fast {
                     for (i, a) in args.iter().enumerate() {
                         self.emit_expr(bctx, a)?;
                         if i + 1 < args.len() {
@@ -1245,7 +1258,11 @@ impl<'a> CompProc<'a> {
                         exclude_center,
                         arg_count: args.len() as u8,
                     });
-                    bctx.emit(Op::IterStartRangeTurfs(spec_idx));
+                    bctx.emit(if is_view {
+                        Op::IterStartViewTurfs(spec_idx)
+                    } else {
+                        Op::IterStartRangeTurfs(spec_idx)
+                    });
                 } else {
                     let has_in_list = if let Some(e) = &fl.in_list {
                         self.emit_expr(bctx, e)?;
@@ -5217,6 +5234,7 @@ fn analyze_block_may_sleep(
             | Op::CatchBindSlot(_)
             | Op::IterStart(_)
             | Op::IterStartRangeTurfs(_)
+            | Op::IterStartViewTurfs(_)
             | Op::IterStartKv(_)
             | Op::IterNext(_)
             | Op::IterNextSlot(_, _)
@@ -8041,5 +8059,323 @@ var/global/OUT = ""
             assert_eq!(cp_box.jit_osr_ptr.get(), 0);
             assert_ne!(vm.jit_epoch.get(), prev_epoch);
         });
+    }
+
+    #[test]
+    fn alist_fast_lookup_dead_ref_pruning_numeric_keys_and_o1_dedup() {
+        let src = r#"
+/var/global/OUT = ""
+/datum/item
+    var/id = 0
+    New(i)
+        id = i
+
+/world/New()
+    // 1. String-keyed alist lookup & mutation after unrelated del()s
+    var/alist/S = alist("alpha" = 10, "beta" = 20)
+    var/datum/item/tmp = new(1)
+    del(tmp)
+    S["gamma"] = 30
+    S["alpha"] += 5
+    var/s_out = "[S["alpha"]],[S["beta"]],[S["gamma"]],[isnull(S["missing"])],[S.len]"
+
+    // 2. Numeric-keyed alist lookup is associative (NOT positional index 1!)
+    var/alist/N = alist(10 = "ten", 2 = "two")
+    var/n1 = isnull(N[1])
+    var/n2 = N[2]
+    var/n10 = N[10]
+    N[1] = "one"
+    N[0] = "zero"
+    N[-1] = "neg"
+    N[1.5] = "frac"
+    var/n_out = "[n1],[n2],[n10],[N[1]],[N[0]],[N[-1]],[N[1.5]],[N.len]"
+
+    // 3. Dead-ref pruning after del()
+    var/datum/item/D1 = new(1)
+    var/datum/item/D2 = new(2)
+    var/datum/item/D3 = new(3)
+    var/alist/R = alist((D1) = "d1", (D2) = "d2", "keep" = "str")
+    R += D3
+    del(D2)
+    var/r_len_after_del = R.len
+    var/r_keys = ""
+    for(var/k in R)
+        r_keys += "[istype(k, /datum/item) ? k:id : k]:[R[k]];"
+    del(D1)
+    del(D3)
+    var/r_final = "[R.len],[R["keep"]]"
+
+    // 4. O(1) dedup via alist += / |= / ^= with many datum refs
+    var/alist/SET = alist()
+    var/list/objs = list()
+    for(var/i = 1 to 500)
+        var/datum/item/O = new(i)
+        objs += O
+        SET += O
+        SET += O
+    var/in_hit = (objs[250] in SET)
+    SET |= objs[1]
+    var/set_len = SET.len
+    SET ^= objs[1]
+    var/after_xor_len = SET.len
+    var/in_removed = (objs[1] in SET)
+
+    OUT = "[s_out]|[n_out]|[r_len_after_del]|[r_keys]|[r_final]|[in_hit],[set_len],[after_xor_len],[in_removed]"
+"#;
+        run_all_tiers(src, true, |vm, tier| {
+            assert_eq!(
+                get_global_str(vm, "OUT"),
+                "15,20,30,1,3|1,two,ten,one,zero,neg,frac,6|3|keep:str;1:d1;3:;|1,str|1,500,499,0",
+                "tier={tier}"
+            );
+        });
+    }
+
+    #[test]
+    fn index_compound_list_xor_and_positional_dynamic_call_parity() {
+        let src = r#"
+/var/global/OUT = ""
+
+/datum/over
+    var/list/data = list("x" = 10)
+    proc/operator[](k)
+        return data[k]
+    proc/operator[]=(k, v)
+        data[k] = v + 100
+
+/datum/sig_target
+    var/acc = 0
+    proc/on_sig(a, b, c = 1)
+        acc += a * 10 + b + c
+        return acc
+    proc/named_proc(a = 1, b = 2)
+        return a * 100 + b
+
+/proc/global_sig(x, y)
+    return x + y * 2
+
+/world/New()
+    // 1. IndexCompound on plain positional list, plain assoc list, clean alist, missing key, div0, text, overload
+    var/list/P = list(10, 20, "hi")
+    var/r1 = (P[1] += 5)
+    var/r2 = (P[2] -= 3)
+    var/r3 = (P[1] *= 2)
+    var/r4 = (P[1] /= 5)
+    P[3] += "!"
+    var/div0_err = 0
+    try
+        P[1] /= 0
+    catch(var/exception/e)
+        div0_err = 1
+    var/oob_err = 0
+    try
+        P[99] += 1
+    catch(var/exception/e)
+        oob_err = 1
+
+    var/list/A = list("k" = 4)
+    A["k"] += 6
+    A["k"] *= 3
+    A["new"] += 7
+
+    var/alist/AL = alist("x" = 8, 2 = 12)
+    AL["x"] /= 2
+    AL[2] -= 5
+    AL["fresh"] += 9
+
+    var/datum/over/OV = new
+    OV["x"] += 5
+
+    // 2. List ^ List: identical, distinct assoc, duplicates with assoc drop, alist
+    var/list/L1 = list("a" = 1, "b" = 2)
+    var/list/L2 = list("a" = 9, "b" = 8)
+    var/x_self = length(L1 ^ L1)
+    var/x_same = length(L1 ^ L2)
+    var/list/L3 = list("a" = 1, "b" = 2, "c" = 3)
+    var/list/L4 = list("b" = 20, "d" = 4)
+    var/list/XD = L3 ^ L4
+    var/xd_str = "[XD.len]:[XD[1]]=[XD[XD[1]]],[XD[2]]=[XD[XD[2]]],[XD[3]]=[XD[XD[3]]]"
+    var/list/DUP1 = list("a" = 1, "b" = 2, "a")
+    var/list/DUP2 = list("a", "c" = 3)
+    var/list/XDUP = DUP1 ^ DUP2
+    var/xdup_str = "[XDUP.len]:[XDUP[1]]=[isnull(XDUP["a"])],[XDUP[2]]=[XDUP["b"]],[XDUP[3]]=[XDUP["c"]]"
+    var/alist/AL1 = alist("k1" = 1, "k2" = 2)
+    var/alist/AL2 = alist("k2" = 9, "k3" = 3)
+    var/alist/ALX = AL1 ^ AL2
+    var/alx_str = "[istype(ALX, /alist)]:[ALX.len]:[ALX["k1"]],[ALX["k3"]]"
+
+    // 3. Positional DynamicCall (direct pos, arglist pos, text proc name, global procref, named arglist fallback, errors)
+    var/datum/sig_target/T = new
+    var/list/pos_args = list(2, 3, 4)
+    var/dc1 = 0
+    for(var/i = 1 to 20)
+        dc1 = call(T, /datum/sig_target/proc/on_sig)(arglist(pos_args))
+    var/dc2 = call(T, /datum/sig_target/proc/on_sig)(1, 2)
+    var/dc3 = call(T, "on_sig")(1, 0, 0)
+    var/dc4 = call(/proc/global_sig)(3, 4)
+    var/dc5 = call("/proc/global_sig")(5, 6)
+    var/dc6 = call(T, /datum/sig_target/proc/named_proc)(b = 7, a = 3)
+    var/list/named_al = list("b" = 9, "a" = 4)
+    var/dc7 = call(T, /datum/sig_target/proc/named_proc)(arglist(named_al))
+    var/dc_null_err = 0
+    try
+        call(null, "nope")()
+    catch(var/exception/e)
+        dc_null_err = 1
+
+    OUT = "[r1],[r2],[r3],[r4],[P[3]],[div0_err],[oob_err]|[A["k"]],[A["new"]]|[AL["x"]],[AL[2]],[AL["fresh"]]|[OV.data["x"]]|[x_self],[x_same]|[xd_str]|[xdup_str]|[alx_str]|[dc1],[dc2],[dc3],[dc4],[dc5],[dc6],[dc7],[dc_null_err]"
+"#;
+        run_all_tiers(src, true, |vm, tier| {
+            assert_eq!(
+                get_global_str(vm, "OUT"),
+                "15,17,30,6,hi!,1,1|30,7|4,7,9|115|0,0|3:a=1,c=3,d=4|3:a=1,b=2,c=3|1:2:1,3|540,553,563,11,17,307,409,1",
+                "tier={tier}"
+            );
+        });
+    }
+
+    #[test]
+    fn fused_iter_start_view_turfs_matches_view_list_across_los_sight_and_subtypes() {
+        let src = r#"
+/var/global/OUT = ""
+
+/world
+    maxx = 9
+    maxy = 9
+    maxz = 1
+
+/turf/open
+    opacity = 0
+
+/turf/wall
+    opacity = 1
+
+/turf/invis_low
+    opacity = 0
+    invisibility = 50
+
+/turf/invis_abs
+    opacity = 0
+    invisibility = 101
+
+/mob/observer
+
+/proc/fused_view_all(dist, atom/center)
+    var/list/res = list()
+    for(var/turf/T in view(dist, center))
+        res += "[T.x],[T.y]"
+    return jointext(res, ";")
+
+/proc/list_view_all(dist, atom/center)
+    var/list/L = view(dist, center)
+    var/list/res = list()
+    for(var/turf/T in L)
+        res += "[T.x],[T.y]"
+    return jointext(res, ";")
+
+/proc/fused_oview_all(dist, atom/center)
+    var/list/res = list()
+    for(var/turf/T in oview(dist, center))
+        res += "[T.x],[T.y]"
+    return jointext(res, ";")
+
+/proc/list_oview_all(dist, atom/center)
+    var/list/L = oview(dist, center)
+    var/list/res = list()
+    for(var/turf/T in L)
+        res += "[T.x],[T.y]"
+    return jointext(res, ";")
+
+/proc/fused_view_open(dist, atom/center)
+    var/list/res = list()
+    for(var/turf/open/T in view(dist, center))
+        res += "[T.x],[T.y]"
+    return jointext(res, ";")
+
+/proc/list_view_open(dist, atom/center)
+    var/list/L = view(dist, center)
+    var/list/res = list()
+    for(var/turf/open/T in L)
+        res += "[T.x],[T.y]"
+    return jointext(res, ";")
+
+/world/New()
+    for(var/x = 1 to 9)
+        for(var/y = 1 to 9)
+            new /turf/open(locate(x, y, 1))
+    // Place opaque walls casting both straight and diagonal shadows from (5,5)
+    new /turf/wall(locate(6, 5, 1))
+    new /turf/wall(locate(5, 7, 1))
+    new /turf/wall(locate(4, 4, 1))
+    // Place invisible turfs
+    new /turf/invis_low(locate(5, 6, 1))
+    new /turf/invis_abs(locate(4, 5, 1))
+
+    var/turf/C = locate(5, 5, 1)
+    var/mob/observer/M = new(C)
+
+    var/list/mismatches = list()
+    // 1. Turf center: view & oview, numeric & text view specs, subtype filter
+    for(var/d in list(3, 0, -1, "7x7", "6x6", "7x5"))
+        if(fused_view_all(d, C) != list_view_all(d, C))
+            mismatches += "turf_view_[d]"
+        if(fused_oview_all(d, C) != list_oview_all(d, C))
+            mismatches += "turf_oview_[d]"
+        if(fused_view_open(d, C) != list_view_open(d, C))
+            mismatches += "turf_open_[d]"
+
+    // 2. Mob center: normal sight, SEE_TURFS, SEE_THRU, BLIND, high see_invisible
+    var/list/sight_modes = list(0, SEE_TURFS, SEE_THRU, SEE_TURFS | SEE_THRU, BLIND, SEE_MOBS | SEE_OBJS | SEE_TURFS)
+    for(var/s in sight_modes)
+        M.sight = s
+        M.see_invisible = 0
+        if(fused_view_all(3, M) != list_view_all(3, M))
+            mismatches += "mob_view_s[s]"
+        if(fused_oview_all(3, M) != list_oview_all(3, M))
+            mismatches += "mob_oview_s[s]"
+        if(fused_view_open(3, M) != list_view_open(3, M))
+            mismatches += "mob_open_s[s]"
+    M.sight = 0
+    M.see_invisible = 101
+    if(fused_view_all(3, M) != list_view_all(3, M))
+        mismatches += "mob_invis101"
+
+    // 3. Null center & non-atom center
+    if(fused_view_all(3, null) != list_view_all(3, null))
+        mismatches += "null_center"
+
+    // Sanity check that walls actually occluded tiles behind (6,5) e.g. (7,5)
+    var/wall_occluded = !findtext(fused_view_all(3, C), "7,5")
+    M.sight = SEE_THRU
+    var/seethru_sees = !!findtext(fused_view_all(3, M), "7,5")
+    M.sight = BLIND
+    var/blind_empty = (fused_view_all(3, M) == "")
+
+    OUT = "[mismatches.len]|[jointext(mismatches, ",")]|[wall_occluded],[seethru_sees],[blind_empty]"
+"#;
+        run_all_tiers(src, true, |vm, tier| {
+            assert_eq!(
+                get_global_str(vm, "OUT"),
+                "0||1,1,1",
+                "tier={tier}"
+            );
+        });
+
+        let mut vm = vm_for(src);
+        let cp_view = compile_global(&mut vm, "fused_view_all");
+        assert!(
+            cp_view.main.code.read_slice(|ops| ops.iter().any(|op| matches!(op, Op::IterStartViewTurfs(_)))),
+            "fused_view_all must emit Op::IterStartViewTurfs"
+        );
+        let cp_oview = compile_global(&mut vm, "fused_oview_all");
+        assert!(
+            cp_oview.main.code.read_slice(|ops| ops.iter().any(|op| matches!(op, Op::IterStartViewTurfs(_)))),
+            "fused_oview_all must emit Op::IterStartViewTurfs"
+        );
+        let cp_open = compile_global(&mut vm, "fused_view_open");
+        assert!(
+            cp_open.main.code.read_slice(|ops| ops.iter().any(|op| matches!(op, Op::IterStartViewTurfs(_)))),
+            "fused_view_open must emit Op::IterStartViewTurfs"
+        );
     }
 }

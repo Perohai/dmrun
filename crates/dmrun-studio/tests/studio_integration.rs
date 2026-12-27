@@ -2834,6 +2834,14 @@ fn config_files_can_be_uploaded_downloaded_and_deleted_by_operators_only() {
         assert_eq!(http_json("GET", &format!("{configs}/file?path=config/pub_alias/creds.txt"), Some(&developer), &[], None).0, 403);
         assert_eq!(http_json("GET", &format!("{configs}/download?path=config/pub_alias/creds.txt"), Some(&developer), &[], None).0, 403);
         assert_eq!(http_json("DELETE", &format!("{configs}/file?path=config/pub_alias/creds.txt"), Some(&operator), &[], None).0, 403);
+        // Even while the workspace is externally locked, unauthorized DELETE on a symlinked dbconfig must return 403, not 409.
+        {
+            let _held = dmrun_core::deployment::lock_workspace(&game).unwrap();
+            assert_eq!(
+                http_json("DELETE", &format!("{configs}/file?path=config/pub_alias/creds.txt"), Some(&operator), &[], None).0,
+                403
+            );
+        }
         assert!(game.join("config/dbconfig_dir/creds.txt").is_file());
     }
 

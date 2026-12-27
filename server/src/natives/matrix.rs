@@ -127,8 +127,28 @@ impl Vm {
         let Some(ty) = self.ty_matrix else { return err("no builtin type /matrix") };
         let id = self.instantiate(ty)?;
         let vars = &mut self.obj_mut(id).unwrap().vars;
-        for (sym, v) in MAT_SYMS.into_iter().zip(m) {
-            vars.insert_sym(sym, Value::Num(v));
+        if vars.own.len() == 0
+            && MAT_SYMS.into_iter().zip(IDENTITY).all(|(s, d)| {
+                matches!(vars.defaults.get(s), Some(Value::Num(v)) if v.to_bits() == d.to_bits())
+            })
+        {
+            let mut mask = 0u8;
+            let mut vals = [0.0f32; 6];
+            let mut len = 0usize;
+            for i in 0..6 {
+                if m[i].to_bits() != IDENTITY[i].to_bits() {
+                    mask |= 1u8 << i;
+                    vals[len] = m[i];
+                    len += 1;
+                }
+            }
+            if mask != 0 {
+                vars.init_matrix_subset(mask, &vals[..len]);
+            }
+        } else {
+            for (sym, v) in MAT_SYMS.into_iter().zip(m) {
+                vars.insert_sym(sym, Value::Num(v));
+            }
         }
         self.gc_queue_candidate(id);
         Ok(Value::Ref(id))
@@ -612,6 +632,45 @@ mod tests {
                 "ctor6_add: 1 0 0 0 6 6",
                 "sub_def: 99 0 0 0 88 0 | 99 0 0 0 88 0",
             ],
+        );
+    }
+
+    #[test]
+    fn new_matrix_identity_allocates_zero_own_vars_and_non_identity_uses_cached_layout() {
+        let dir = tempfile::tempdir().unwrap();
+        let dme = dir.path().join("mat_own.dme");
+        std::fs::write(&dme, "/world/New()\n").unwrap();
+        let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+        let mut vm = crate::interp::Vm::new(ctx, tree, dir.path().into(), Default::default());
+        vm.boot(&[]).unwrap();
+
+        let id_val = vm.new_matrix(super::IDENTITY).unwrap();
+        let id = id_val.as_ref().unwrap();
+        assert_eq!(vm.obj(id).unwrap().vars.own.len(), 0, "IDENTITY matrix should allocate zero own vars");
+        assert_eq!(vm.mat_of(id), super::IDENTITY);
+        assert_eq!(vm.obj(id).unwrap().vars.get_sym(crate::interp::sym::A).and_then(crate::value::Value::as_num), Some(1.0));
+        assert_eq!(vm.obj(id).unwrap().vars.get_sym(crate::interp::sym::E).and_then(crate::value::Value::as_num), Some(1.0));
+
+        // Scale/translate only stores the non-default fields (matching VarStore::insert_sym elision).
+        let s1 = vm.new_matrix([2.0, 0.0, 3.0, 0.0, 4.0, 5.0]).unwrap().as_ref().unwrap();
+        let s2 = vm.new_matrix([5.0, 0.0, -2.0, 0.0, 6.0, 7.0]).unwrap().as_ref().unwrap();
+        assert_eq!(vm.obj(s1).unwrap().vars.own.len(), 4);
+        assert_eq!(vm.mat_of(s1), [2.0, 0.0, 3.0, 0.0, 4.0, 5.0]);
+        assert_eq!(vm.mat_of(s2), [5.0, 0.0, -2.0, 0.0, 6.0, 7.0]);
+        assert!(
+            std::rc::Rc::ptr_eq(vm.obj(s1).unwrap().vars.own.layout(), vm.obj(s2).unwrap().vars.own.layout()),
+            "same-mask matrices must share the cached VarLayout"
+        );
+
+        // Full 6-slot non-default matrices share the cached 6-slot [a,b,c,d,e,f] VarLayout.
+        let m1 = vm.new_matrix([2.0, 1.0, 3.0, -1.0, 4.0, 5.0]).unwrap().as_ref().unwrap();
+        let m2 = vm.new_matrix([0.0, 2.0, -2.0, -3.0, 0.0, 7.0]).unwrap().as_ref().unwrap();
+        assert_eq!(vm.obj(m1).unwrap().vars.own.len(), 6);
+        assert_eq!(vm.mat_of(m1), [2.0, 1.0, 3.0, -1.0, 4.0, 5.0]);
+        assert_eq!(vm.mat_of(m2), [0.0, 2.0, -2.0, -3.0, 0.0, 7.0]);
+        assert!(
+            std::rc::Rc::ptr_eq(vm.obj(m1).unwrap().vars.own.layout(), vm.obj(m2).unwrap().vars.own.layout()),
+            "non-identity 6-slot matrices must share the cached 6-slot VarLayout"
         );
     }
 }

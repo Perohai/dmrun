@@ -353,6 +353,185 @@ impl Vm {
         self.call_global_on(f, src, &pr.name, args)
     }
 
+    #[inline]
+    fn invoke_procref_entry_pos(
+        &mut self,
+        ty: NodeIndex,
+        idx: usize,
+        name: &str,
+        src: Value,
+        usr: Value,
+        pos: &[Value],
+    ) -> RtResult<Value> {
+        let sym = self.intern(name);
+        let proc_id = if let Some(&id) = self.proc_ids.get(&(ty, idx, sym)) {
+            id
+        } else {
+            let pname = crate::vm_code::intern_static_str(name);
+            self.resolve_proc_entry(ty, idx, sym, pname)
+        };
+        self.invoke_proc_entry_pos(proc_id, src, usr, pos)
+    }
+
+    pub(crate) fn call_global_procref_pos(
+        &mut self,
+        f: &mut Frame,
+        src: Value,
+        pr: &crate::value::ProcRef,
+        pos: &[Value],
+    ) -> RtResult<Value> {
+        if let Some(idx) = pr.idx {
+            let root = self.tree.root().index();
+            if idx < self.active_proc_chain_len(root, &pr.name) {
+                return self.invoke_procref_entry_pos(root, idx, &pr.name, src, f.usr.clone(), pos);
+            }
+        }
+        let sym = self.intern(&pr.name);
+        if let Some(&(idx, pname, mut proc_id)) = self.root_user_procs.get(&sym) {
+            if proc_id == u32::MAX {
+                let root = self.tree.root().index();
+                proc_id = self.resolve_proc_entry(root, idx, sym, pname);
+                if let Some(entry) = self.root_user_procs.get_mut(&sym) {
+                    entry.2 = proc_id;
+                }
+            }
+            return self.invoke_proc_entry_pos(proc_id, src, f.usr.clone(), pos);
+        }
+        if matches!(pr.name.as_ref(), "lowertext" | "uppertext") {
+            if let Some(v) = pos.first().filter(|v| !matches!(v, Value::Text(_))) {
+                return Ok(v.clone());
+            }
+        }
+        if crate::interp::native_stats_enabled() {
+            let t0 = std::time::Instant::now();
+            let r = self.native_global_pos(f, &pr.name, pos);
+            let e = self.native_stats.entry(pr.name.to_string()).or_default();
+            e.0 += 1;
+            e.1 += t0.elapsed();
+            return r;
+        }
+        self.native_global_pos(f, &pr.name, pos)
+    }
+
+    /// Positional fast path for `call(...)(args...)` when all call arguments are
+    /// unnamed. Borrows `&[Value]` directly and dispatches through
+    /// `resolve_proc_entry` -> `invoke_proc_entry_pos` so signal callbacks and
+    /// dynamic dispatches unlock frameless execution and Cranelift JIT.
+    pub(crate) fn dynamic_call_pos(
+        &mut self,
+        f: &mut Frame,
+        a: &[(Option<String>, Value)],
+        pos: &[Value],
+    ) -> RtResult<Value> {
+        match (a.first().map(|x| &x.1), a.get(1).map(|x| &x.1)) {
+            (Some(Value::Text(library)), Some(Value::Text(symbol))) => {
+                self.call_ext(&library.flat(), &symbol.flat(), pos, f.usr.clone())
+            }
+            (Some(obj @ Value::Ref(id)), Some(Value::Text(name))) => {
+                let name = name.as_str();
+                let Some(ty) = self.obj(*id).map(|o| o.ty) else {
+                    return err(format!("Cannot call {name}() on deleted object"));
+                };
+                let direct = self
+                    .sym_opt(name)
+                    .filter(|_| !self.proc_text_contested(*id, name))
+                    .and_then(|sym| self.resolve_proc_dispatch(ty, sym, name));
+                match direct.or_else(|| self.proc_by_text(*id, ty, name)) {
+                    Some(entry) => self.invoke_proc_entry_pos(entry, obj.clone(), f.usr.clone(), pos),
+                    None if name.contains('_') => err(format!("undefined proc or verb {}/{name}().\n", self.type_path(ty))),
+                    None => self.native_method_pos_checked(obj, name, pos, f.usr.clone(), false),
+                }
+            }
+            (Some(Value::List(l)), Some(Value::Text(name))) => {
+                let name = name.as_str();
+                if matches!(
+                    name,
+                    "Add" | "Find" | "Copy" | "Cut" | "Remove" | "RemoveAll" | "Insert" | "Join" | "Swap" | "Splice"
+                ) {
+                    self.call_value_method(Value::List(l.clone()), name, pos.to_vec())
+                } else {
+                    err(format!("undefined proc or verb {}/{name}().\n", l.borrow().type_path()))
+                }
+            }
+            (Some(Value::List(l)), Some(_)) => {
+                err(format!("undefined proc or verb {}/().\n", l.borrow().type_path()))
+            }
+            (Some(obj @ Value::Ref(_)), Some(Value::ProcRef(pr))) if pr.global => {
+                self.call_global_procref_pos(f, obj.clone(), pr, pos)
+            }
+            (Some(obj @ Value::Ref(_)), Some(Value::ProcRef(pr))) => {
+                if let Some(owner) = pr.ty {
+                    let Some((ty, idx)) = self.resolve_procref_target(owner, &pr.name, pr.idx) else {
+                        return err(format!("undefined proc {}.{}()", self.type_path(owner), pr.name));
+                    };
+                    self.invoke_procref_entry_pos(ty, idx, &pr.name, obj.clone(), f.usr.clone(), pos)
+                } else {
+                    let sym = self.intern(&pr.name);
+                    self.call_proc_pos(obj.clone(), sym, &pr.name, pos, f.usr.clone())
+                }
+            }
+            (Some(Value::Null), Some(Value::ProcRef(pr))) if pr.global => {
+                self.call_global_procref_pos(f, Value::Null, pr, pos)
+            }
+            (Some(Value::Null), Some(Value::ProcRef(pr))) if pr.ty.is_some() => {
+                let owner = pr.ty.unwrap();
+                let Some((ty, idx)) = self.resolve_procref_target(owner, &pr.name, pr.idx) else {
+                    return err(format!("undefined proc {}.{}()", self.type_path(owner), pr.name));
+                };
+                self.invoke_procref_entry_pos(ty, idx, &pr.name, Value::Null, f.usr.clone(), pos)
+            }
+            (Some(Value::Path(ty)), Some(Value::Text(name))) => {
+                let path = self.type_path(*ty);
+                err(format!("Cannot execute {path} ({path}).{}().", name.as_str()))
+            }
+            (Some(Value::Null), Some(Value::Text(name))) => {
+                err(format!("Cannot execute null.{}().", name.as_str()))
+            }
+            (Some(Value::ProcRef(pr)), None) if pr.global => {
+                self.call_global_procref_pos(f, Value::Null, pr, pos)
+            }
+            (Some(Value::Global), Some(Value::ProcRef(pr))) => {
+                self.call_global_procref_pos(f, Value::Null, pr, pos)
+            }
+            (Some(Value::ProcRef(pr)), None) if !pr.global && pr.ty.is_some() => {
+                let owner = pr.ty.unwrap();
+                let name = pr.name.clone();
+                let Some((ty, idx)) = self.resolve_procref_target(owner, &name, pr.idx) else {
+                    return err(format!("undefined proc {}.{name}()", self.type_path(owner)));
+                };
+                self.invoke_procref_entry_pos(ty, idx, &name, Value::Null, f.usr.clone(), pos)
+            }
+            (Some(Value::Text(name)), None) => {
+                let name = name.as_str();
+                let parsed = if let Some(g) = name.strip_prefix("/proc/") {
+                    Some((self.tree.root().index(), dm::ast::ProcDeclKind::Proc, g))
+                } else if let Some(g) = name.strip_prefix("/verb/") {
+                    Some((self.tree.root().index(), dm::ast::ProcDeclKind::Verb, g))
+                } else if let Some((owner, pname)) = name.rsplit_once("/proc/") {
+                    self.find_type(owner).map(|ty| (ty, dm::ast::ProcDeclKind::Proc, pname))
+                } else if let Some((owner, pname)) = name.rsplit_once("/verb/") {
+                    self.find_type(owner).map(|ty| (ty, dm::ast::ProcDeclKind::Verb, pname))
+                } else {
+                    None
+                };
+                let Some((owner, expected_kind, pname)) = parsed else {
+                    return err("bad proc");
+                };
+                if self.proc_decl(owner, pname).map(|d| d.kind) != Some(expected_kind) {
+                    return err("bad proc");
+                }
+                let Some(idx) = self.declared_proc_slot(owner, pname) else {
+                    return err("bad proc");
+                };
+                self.invoke_procref_entry_pos(owner, idx, pname, Value::Null, f.usr.clone(), pos)
+            }
+            (Some(Value::Ref(id)), Some(_)) if self.obj(*id).is_some() => {
+                err(format!("undefined proc or verb {}/().\n", self.type_path(self.obj(*id).unwrap().ty)))
+            }
+            _ => err("call() form not supported"),
+        }
+    }
+
     pub(crate) fn dynamic_call(&mut self, f: &mut Frame, a: &[(Option<String>, Value)], args: Vec<(Option<String>, Value)>) -> RtResult<Value> {
         match (a.first().map(|x| &x.1), a.get(1).map(|x| &x.1)) {
             (Some(Value::Text(library)), Some(Value::Text(symbol))) => {
