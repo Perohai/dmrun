@@ -1412,7 +1412,7 @@ impl Vm {
         }
         match v {
             Value::LazyEmptyList => "/list[0]".into(),
-            Value::EmptyListInitializer(_) => "initializer".into(),
+            Value::EmptyListInitializer(_) | Value::GlobalInitializer(_) => "initializer".into(),
             Value::Null => "null".into(),
             Value::DeletedSrc(id) => format!("#{} (deleted)", id.0),
             Value::Num(n) => crate::text::fmt_num(*n),

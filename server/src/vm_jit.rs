@@ -231,6 +231,7 @@ fn value_num_null_jit_layout() -> Option<(usize, u8, usize, Option<u8>)> {
                     Value::LazyEmptyList,
                     Value::EmptyListInitializer(EmptyListInitializer::Literal),
                     Value::EmptyListInitializer(EmptyListInitializer::Constructor),
+                    Value::GlobalInitializer(0),
                 ]
             };
             let distinct = make_non_null()

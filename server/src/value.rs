@@ -267,6 +267,8 @@ pub enum Value {
     LazyEmptyList,
     /// The compile-time value returned by initial() for an empty-list field.
     EmptyListInitializer(EmptyListInitializer),
+    /// Opaque value visible while a global directly constructs an object.
+    GlobalInitializer(u32),
 }
 
 const _: () = assert!(std::mem::size_of::<Value>() == 16);
@@ -336,6 +338,7 @@ pub(crate) fn value_num_jit_layout() -> Option<(usize, u8, usize)> {
                 Value::LazyEmptyList,
                 Value::EmptyListInitializer(EmptyListInitializer::Literal),
                 Value::EmptyListInitializer(EmptyListInitializer::Constructor),
+                Value::GlobalInitializer(0),
             ]
         };
         let num_aa: Vec<[u8; 16]> = make_nums().into_iter().map(|v| sample_bytes(v, 0xAA)).collect();
@@ -412,6 +415,7 @@ pub enum Key {
     Global,
     LazyEmptyList,
     EmptyListInitializer(EmptyListInitializer),
+    GlobalInitializer(u32),
 }
 
 const _: () = assert!(std::mem::size_of::<Key>() == 16);
@@ -435,6 +439,7 @@ pub(crate) enum KeyRef<'a> {
     Global,
     LazyEmptyList,
     EmptyListInitializer(EmptyListInitializer),
+    GlobalInitializer(u32),
 }
 
 impl<'a> KeyRef<'a> {
@@ -444,6 +449,7 @@ impl<'a> KeyRef<'a> {
             Value::Null => Self::Null,
             Value::LazyEmptyList => Self::LazyEmptyList,
             Value::EmptyListInitializer(init) => Self::EmptyListInitializer(*init),
+            Value::GlobalInitializer(id) => Self::GlobalInitializer(*id),
             Value::Num(n) => Self::Num(num_key_bits(*n)),
             Value::Text(t) => Self::Text(t),
             Value::Ref(r) => Self::Ref(*r),
@@ -480,6 +486,7 @@ impl Key {
             Key::Global => KeyRef::Global,
             Key::LazyEmptyList => KeyRef::LazyEmptyList,
             Key::EmptyListInitializer(init) => KeyRef::EmptyListInitializer(*init),
+            Key::GlobalInitializer(id) => KeyRef::GlobalInitializer(*id),
         }
     }
 }
@@ -503,6 +510,7 @@ impl PartialEq for KeyRef<'_> {
             (Self::Res(a), Self::Res(b)) => a == b,
             (Self::Proc(a), Self::Proc(b)) => std::ptr::eq(a, b) || a == b,
             (Self::EmptyListInitializer(a), Self::EmptyListInitializer(b)) => a == b,
+            (Self::GlobalInitializer(a), Self::GlobalInitializer(b)) => a == b,
             _ => false,
         }
     }
@@ -562,6 +570,10 @@ impl std::hash::Hash for KeyRef<'_> {
                 state.write_u8(14);
                 init.hash(state);
             }
+            Self::GlobalInitializer(id) => {
+                state.write_u8(15);
+                id.hash(state);
+            }
         }
     }
 }
@@ -611,6 +623,7 @@ fn hash_key_ref(kr: KeyRef<'_>) -> u64 {
         KeyRef::Global => finalize_assoc_hash(0x1c),
         KeyRef::LazyEmptyList => finalize_assoc_hash(0x1d),
         KeyRef::EmptyListInitializer(init) => finalize_assoc_hash(0x20 + init as u64),
+        KeyRef::GlobalInitializer(id) => finalize_assoc_hash(0x22 + u64::from(id)),
         KeyRef::Res(_) | KeyRef::Proc(_) => hash_key_ref_cold(kr),
     }
 }
@@ -1514,6 +1527,7 @@ impl Value {
             Value::Null => Key::Null,
             Value::LazyEmptyList => Key::LazyEmptyList,
             Value::EmptyListInitializer(init) => Key::EmptyListInitializer(*init),
+            Value::GlobalInitializer(id) => Key::GlobalInitializer(*id),
             Value::Num(n) => Key::Num(num_key_bits(*n)),
             Value::Text(t) => Key::Text(TextKey(t.flattened())),
             Value::Ref(r) => Key::Ref(*r),
@@ -1581,6 +1595,7 @@ impl Value {
         match (self, o) {
             (Value::Null, Value::Null) => true,
             (Value::EmptyListInitializer(a), Value::EmptyListInitializer(b)) => a == b,
+            (Value::GlobalInitializer(a), Value::GlobalInitializer(b)) => a == b,
             (Value::Num(a), Value::Num(b)) => a == b,
             (Value::Text(a), Value::Text(b)) => a.dm_eq(b),
             (Value::Ref(a), Value::Ref(b)) | (Value::DeletedSrc(a), Value::DeletedSrc(b)) => a == b,
@@ -1611,7 +1626,7 @@ impl Value {
         match self {
             Value::Null => "null",
             Value::LazyEmptyList => unreachable!("unmaterialized instance field"),
-            Value::EmptyListInitializer(_) => "initializer",
+            Value::EmptyListInitializer(_) | Value::GlobalInitializer(_) => "initializer",
             Value::Num(_) => "num",
             Value::Text(_) => "text",
             Value::Ref(_) => "ref",

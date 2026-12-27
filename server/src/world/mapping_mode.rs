@@ -1220,6 +1220,7 @@ fn format_vv_value(vm: &Vm, val: &Value) -> String {
         Value::External(ext) => format!("external({}:{})", ext.0, ext.1),
         Value::Pointer(_) => "pointer".to_owned(),
         Value::EmptyListInitializer(_) => "list()".to_owned(),
+        Value::GlobalInitializer(_) => String::new(),
         Value::Num(n) => format!("{n}"),
         Value::Resource(r) => format!("'{}'", r.as_ref().replace('\\', "/")),
         _ => "null".to_owned(),

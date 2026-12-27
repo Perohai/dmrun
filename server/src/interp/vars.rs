@@ -1016,7 +1016,7 @@ impl Vm {
             }
         };
         // A global initializer may read global.vars, including its own slot.
-        // Expose its initial null value until the initializer finishes.
+        // Start at null. A direct new expression installs its own marker during New().
         self.globals.insert(sym, Value::Null);
         let mut f = Frame::new(Value::Null, Value::Null);
         f.implied = implied;

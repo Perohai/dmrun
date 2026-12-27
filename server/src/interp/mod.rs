@@ -1992,7 +1992,7 @@ pub struct FrameCold {
     /// Target of the most recent animation sequence in this frame.
     pub last_animation: Value,
     pub(crate) proc_version: Option<&'static dm::objtree::ProcValue>,
-    /// Global receiving a directly constructed object, published before New().
+    /// Global holding an initializer marker during a direct new expression.
     pub(crate) init_global: Option<Sym>,
     /// Type whose `var/static` initializer is running (src is null there).
     pub(crate) ctx_ty: Option<NodeIndex>,
@@ -3773,6 +3773,8 @@ impl Vm {
         match v {
             Value::LazyEmptyList => unreachable!("unmaterialized instance field"),
             Value::EmptyListInitializer(init) => format!("[0x3e00000{}]", *init as u8),
+            // The first two initializer references are reserved for empty lists.
+            Value::GlobalInitializer(id) => format!("[0x3e{:06x}]", id.wrapping_add(2) & 0x00ff_ffff),
             Value::Null | Value::Pointer(_) | Value::External(_) | Value::WorldLog | Value::Global => REF_NULL.to_string(),
             Value::Num(n) => num_ref_string(*n),
             Value::Text(t) => text_ref_string(&t.flat()),
