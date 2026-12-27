@@ -3110,12 +3110,19 @@ export abstract class InGameShellController {
     const box = this.doc.createElement('div');
     box.className = 'mt';
     box.style.cssText = `visibility:hidden;left:-10000px;top:0;width:${m.width ? `${m.width}px` : 'max-content'};`;
+    // MeasureText starts with the font's natural line box, independent of
+    // the map renderer's compact line-height: 1. Explicit styles still win.
+    box.style.lineHeight = 'normal';
     const inner = this.doc.createElement('div');
     inner.setAttribute('style', safeStyle(m.style));
     inner.append(this.sanitizeOutput(m.text));
     box.append(inner);
     this.maptextEl.append(box);
     void Promise.all([this.skinFontsReady, decodeInlineImages(box)]).finally(() => {
+      // A resize can change the layer's CSS zoom while resources load.
+      // Cancel it before layout so glyph rounding uses logical map pixels.
+      const zoom = Number(this.maptextEl.style.zoom);
+      if (zoom > 0 && zoom !== 1) box.style.zoom = String(1 / zoom);
       const rect = box.getBoundingClientRect();
       const width = Math.round(box.offsetWidth || rect.width);
       const height = Math.round(box.offsetHeight || rect.height);

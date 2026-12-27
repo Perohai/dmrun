@@ -1107,6 +1107,29 @@ test('TGUI walk ownership ends on focus loss, replacement, hide, disconnect, ses
   hold(last.frame, () => shell.dispose());
 });
 
+test('MeasureText uses font metrics by default and keeps explicit line heights', async (t) => {
+  const { document, shell, sent } = createHarness(t);
+  const layer = document.getElementById('maptext');
+  layer.style.lineHeight = '1';
+  layer.style.zoom = '2';
+  const boxes = [];
+  for (const [id, style] of [[81, ''], [82, 'line-height:20px']]) {
+    shell.handleHostMessage({ t: 'measure', id, text: 'first<br>second', style, width: 112 });
+    const box = layer.lastElementChild;
+    boxes.push(box);
+    assert.equal(box.style.lineHeight, 'normal');
+    assert.equal(box.firstElementChild.style.lineHeight, style ? '20px' : '');
+  }
+  // Resize before the pending measurements finish.
+  layer.style.zoom = '2.5';
+  await new Promise((r) => setTimeout(r, 20));
+  for (const box of boxes) assert.equal(Number(box.style.zoom), 0.4);
+  assert.equal(sent.filter(m => m.t === 'measure_reply').length, 2);
+  assert.equal(layer.style.lineHeight, '1');
+  assert.equal(layer.style.zoom, '2.5');
+  assert.equal(layer.childElementCount, 0);
+});
+
 test('IME-guarded map_key, map_pointer, SkinWindows, context_menu, prompt, link, measure, and render_icon', async (t) => {
   const { window, document, shell, sent } = createHarness(t);
   shell.handleHostMessage({ t: 'skin', skin: NOVA_SKIN });
