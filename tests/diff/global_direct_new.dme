@@ -2,6 +2,7 @@ var/global/datum/first/current = new
 var/global/datum/second/other = new /datum/second()
 var/global/datum/third/indirect = make_third()
 var/global/seen
+var/global/other_seen
 var/global/list/pending_keys = list()
 
 /datum/first/New()
@@ -14,6 +15,7 @@ var/global/list/pending_keys = list()
 		world.log << "assigned [current == src] [global.vars["current"] == src]"
 
 /datum/second/New()
+	other_seen = other
 	world.log << "explicit [isnull(other)] [!!other] [istype(other)] [other == src] [other == seen]"
 	pending_keys[other] = "second"
 
@@ -25,4 +27,8 @@ var/global/list/pending_keys = list()
 
 /world/New()
 	world.log << "after [istype(current)] [istype(other)] [istype(indirect)] [seen == current] [pending_keys.len] [pending_keys[seen]]"
+	// Exercise lookup by both saved values after the list grows beyond a small linear scan.
+	for(var/i in 1 to 10)
+		pending_keys["extra[i]"] = i
+	world.log << "expanded [pending_keys[seen]] [pending_keys[other_seen]] [pending_keys.Find(seen)] [pending_keys.Find(other_seen)]"
 	del world
