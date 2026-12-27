@@ -2,7 +2,367 @@
 //! Input is a centered, row-major rectangle: zero blocks sight, nonzero is clear.
 //! Sight flags, illumination and the visibility of individual atoms are applied by the caller.
 
+use std::sync::OnceLock;
+
 use super::grid::{any_zero_u8, TurfGrid};
+
+const POLAR_BINS: usize = 4096;
+const POLAR_BLOCKS: usize = POLAR_BINS / 64;
+const POLAR_MAX_DIST: f32 = 64.0;
+
+fn polar_lut() -> &'static (Box<[f64; POLAR_BINS]>, Box<[f64; POLAR_BINS]>) {
+    static LUT: OnceLock<(Box<[f64; POLAR_BINS]>, Box<[f64; POLAR_BINS]>)> = OnceLock::new();
+    LUT.get_or_init(|| {
+        let mut cos_lut = Box::new([0.0_f64; POLAR_BINS]);
+        let mut sin_lut = Box::new([0.0_f64; POLAR_BINS]);
+        let step = std::f64::consts::TAU / (POLAR_BINS as f64);
+        for i in 0..POLAR_BINS {
+            let a = (i as f64 + 0.5) * step;
+            cos_lut[i] = a.cos();
+            sin_lut[i] = a.sin();
+        }
+        (cos_lut, sin_lut)
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn raster_polar_seg(
+    dist_arr: &mut [f32; POLAR_BINS],
+    is_vertical: bool,
+    fixed_coord: f64,
+    span_a: f64,
+    span_b: f64,
+    ex: f64,
+    ey: f64,
+    cos_lut: &[f64; POLAR_BINS],
+    sin_lut: &[f64; POLAR_BINS],
+) {
+    let (x0, y0, x1, y1, numer) = if is_vertical {
+        let rx = fixed_coord - ex;
+        (rx, span_a - ey, rx, span_b - ey, rx)
+    } else {
+        let ry = fixed_coord - ey;
+        (span_a - ex, ry, span_b - ex, ry, ry)
+    };
+    let tau = std::f64::consts::TAU;
+    let mut a0 = y0.atan2(x0);
+    if a0 < 0.0 {
+        a0 += tau;
+    }
+    let mut a1 = y1.atan2(x1);
+    if a1 < 0.0 {
+        a1 += tau;
+    }
+    let mut diff = a1 - a0;
+    if diff < 0.0 {
+        diff += tau;
+    }
+    if diff > std::f64::consts::PI {
+        a0 = a1;
+        diff = tau - diff;
+    }
+    if diff <= 1e-9 {
+        return;
+    }
+    let inv_tau_bins = (POLAR_BINS as f64) / tau;
+    let f0 = a0 * inv_tau_bins;
+    let f1 = (a0 + diff) * inv_tau_bins;
+    let b0 = (f0 - 0.5 - 1e-9).ceil() as i64;
+    let b1 = (f1 - 0.5 + 1e-9).floor() as i64;
+    let lut = if is_vertical { cos_lut } else { sin_lut };
+    let mask = (POLAR_BINS - 1) as i64;
+    let mut bi = b0;
+    while bi <= b1 {
+        let k = (bi & mask) as usize;
+        let denom = lut[k];
+        if numer * denom > 1e-18 {
+            let t = (numer / denom) as f32;
+            if t < dist_arr[k] {
+                dist_arr[k] = t;
+            }
+        }
+        bi += 1;
+    }
+}
+
+/// Normalize `(eye_x, eye_y)` identically to the client's 1D polar shadow map
+/// so integer grid lines never produce degenerate zero-length edges.
+#[inline]
+fn normalize_polar_eye(eye_x: f32, eye_y: f32, width: i32, height: i32) -> (f64, f64, i32, i32) {
+    let wf = width as f64;
+    let hf = height as f64;
+    let mut ex = (eye_x as f64).clamp(1e-4, wf - 1e-4);
+    let mut ey = (eye_y as f64).clamp(1e-4, hf - 1e-4);
+    let eye_cx = (ex.floor() as i32).clamp(0, width - 1);
+    let eye_cy = (ey.floor() as i32).clamp(0, height - 1);
+    let frac_x = ex - eye_cx as f64;
+    if frac_x < 1e-4 {
+        ex = eye_cx as f64 + 1e-4;
+    } else if frac_x > 1.0 - 1e-4 {
+        ex = eye_cx as f64 + 1.0 - 1e-4;
+    }
+    let frac_y = ey - eye_cy as f64;
+    if frac_y < 1e-4 {
+        ey = eye_cy as f64 + 1e-4;
+    } else if frac_y > 1.0 - 1e-4 {
+        ey = eye_cy as f64 + 1.0 - 1e-4;
+    }
+    (ex, ey, eye_cx, eye_cy)
+}
+
+fn build_polar_occluder_map(
+    clear: &[u8],
+    width: i32,
+    height: i32,
+    ex: f64,
+    ey: f64,
+    eye_cx: i32,
+    eye_cy: i32,
+    cos_lut: &[f64; POLAR_BINS],
+    sin_lut: &[f64; POLAR_BINS],
+    polar_dist: &mut [f32; POLAR_BINS],
+    block_max: &mut [f32; POLAR_BLOCKS],
+) {
+    polar_dist.fill(POLAR_MAX_DIST);
+    let is_occ = |x: i32, y: i32| -> bool {
+        x >= 0
+            && x < width
+            && y >= 0
+            && y < height
+            && !(x == eye_cx && y == eye_cy)
+            && clear[(y * width + x) as usize] == 0
+    };
+    for cy in 0..height {
+        let row = (cy * width) as usize;
+        let cy_f = cy as f64;
+        for cx in 0..width {
+            if cx == eye_cx && cy == eye_cy {
+                continue;
+            }
+            if clear[row + cx as usize] != 0 {
+                continue;
+            }
+            let cx_f = cx as f64;
+            if ex < cx_f && !is_occ(cx - 1, cy) {
+                raster_polar_seg(polar_dist, true, cx_f, cy_f, cy_f + 1.0, ex, ey, cos_lut, sin_lut);
+            }
+            if ex > cx_f + 1.0 && !is_occ(cx + 1, cy) {
+                raster_polar_seg(
+                    polar_dist,
+                    true,
+                    cx_f + 1.0,
+                    cy_f,
+                    cy_f + 1.0,
+                    ex,
+                    ey,
+                    cos_lut,
+                    sin_lut,
+                );
+            }
+            if ey < cy_f && !is_occ(cx, cy - 1) {
+                raster_polar_seg(polar_dist, false, cy_f, cx_f, cx_f + 1.0, ex, ey, cos_lut, sin_lut);
+            }
+            if ey > cy_f + 1.0 && !is_occ(cx, cy + 1) {
+                raster_polar_seg(
+                    polar_dist,
+                    false,
+                    cy_f + 1.0,
+                    cx_f,
+                    cx_f + 1.0,
+                    ex,
+                    ey,
+                    cos_lut,
+                    sin_lut,
+                );
+            }
+        }
+    }
+    for (blk, chunk) in block_max.iter_mut().zip(polar_dist.chunks_exact(64)) {
+        let mut m = 0.0_f32;
+        for &d in chunk {
+            if d > m {
+                m = d;
+            }
+        }
+        *blk = m;
+    }
+}
+
+/// Returns `true` if ANY polar ray bin passing strictly through the unit box `[gx, gx+1] x [gy, gy+1]`
+/// enters the box before hitting an occluder in `polar_dist`.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn polar_box_visible(
+    polar_dist: &[f32; POLAR_BINS],
+    block_max: &[f32; POLAR_BLOCKS],
+    gx: i32,
+    gy: i32,
+    ex: f64,
+    ey: f64,
+    cos_lut: &[f64; POLAR_BINS],
+    sin_lut: &[f64; POLAR_BINS],
+) -> bool {
+    let x0 = gx as f64 - ex;
+    let x1 = x0 + 1.0;
+    let y0 = gy as f64 - ey;
+    let y1 = y0 + 1.0;
+    let d_min = 0.0_f64.clamp(x0, x1).hypot(0.0_f64.clamp(y0, y1)) as f32;
+
+    let tau = std::f64::consts::TAU;
+    let norm = |a: f64| if a < 0.0 { a + tau } else { a };
+    let mut angs = [
+        norm(y0.atan2(x0)),
+        norm(y0.atan2(x1)),
+        norm(y1.atan2(x0)),
+        norm(y1.atan2(x1)),
+    ];
+    // 4-element sorting network.
+    if angs[0] > angs[1] { angs.swap(0, 1); }
+    if angs[2] > angs[3] { angs.swap(2, 3); }
+    if angs[0] > angs[2] { angs.swap(0, 2); }
+    if angs[1] > angs[3] { angs.swap(1, 3); }
+    if angs[1] > angs[2] { angs.swap(1, 2); }
+
+    let mut max_gap = -1.0_f64;
+    let mut start_idx = 0usize;
+    for i in 0..4 {
+        let next = (i + 1) & 3;
+        let mut g = angs[next] - angs[i];
+        if g < 0.0 {
+            g += tau;
+        }
+        if g > max_gap {
+            max_gap = g;
+            start_idx = next;
+        }
+    }
+    let a_start = angs[start_idx];
+    let a_span = tau - max_gap;
+    if a_span <= 1e-9 {
+        return false;
+    }
+    let inv_tau_bins = (POLAR_BINS as f64) / tau;
+    let b0 = (a_start * inv_tau_bins - 0.5).ceil() as i64;
+    let b1 = ((a_start + a_span) * inv_tau_bins - 0.5).floor() as i64;
+    let mask = (POLAR_BINS - 1) as i64;
+    let mut bi = b0;
+    while bi <= b1 {
+        let k = (bi & mask) as usize;
+        if block_max[k >> 6] <= d_min + 1e-4 {
+            bi += 64 - (bi & 63);
+            continue;
+        }
+        let d_occ = polar_dist[k];
+        if d_occ > d_min + 1e-4 {
+            let dx = cos_lut[k];
+            let dy = sin_lut[k];
+            let mut tmin = 0.0_f64;
+            let mut tmax = 1e9_f64;
+            let mut hit = true;
+            if dx.abs() > 1e-7 {
+                let inv_x = 1.0 / dx;
+                let tx1 = x0 * inv_x;
+                let tx2 = x1 * inv_x;
+                tmin = tmin.max(tx1.min(tx2));
+                tmax = tmax.min(tx1.max(tx2));
+            } else if 0.0 < x0 || 0.0 > x1 {
+                hit = false;
+            }
+            if hit {
+                if dy.abs() > 1e-7 {
+                    let inv_y = 1.0 / dy;
+                    let ty1 = y0 * inv_y;
+                    let ty2 = y1 * inv_y;
+                    tmin = tmin.max(ty1.min(ty2));
+                    tmax = tmax.min(ty1.max(ty2));
+                } else if 0.0 < y0 || 0.0 > y1 {
+                    hit = false;
+                }
+            }
+            if hit && tmax > tmin + 1e-4 && (d_occ as f64) > tmin + 1e-4 {
+                return true;
+            }
+        }
+        bi += 1;
+    }
+    false
+}
+
+/// Returns `true` if any bin hitting an opaque cell's exposed cardinal front face
+/// reaches that face without being blocked by a closer occluder.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn polar_face_visible(
+    polar_dist: &[f32; POLAR_BINS],
+    block_max: &[f32; POLAR_BLOCKS],
+    is_vertical: bool,
+    fixed_coord: f64,
+    span_a: f64,
+    span_b: f64,
+    ex: f64,
+    ey: f64,
+    cos_lut: &[f64; POLAR_BINS],
+    sin_lut: &[f64; POLAR_BINS],
+) -> bool {
+    let sa = span_a + 0.005;
+    let sb = span_b - 0.005;
+    let (x0, y0, x1, y1, numer, d_min) = if is_vertical {
+        let rx = fixed_coord - ex;
+        let ya = sa - ey;
+        let yb = sb - ey;
+        let dm = rx.hypot(0.0_f64.clamp(ya, yb)) as f32;
+        (rx, ya, rx, yb, rx, dm)
+    } else {
+        let ry = fixed_coord - ey;
+        let xa = sa - ex;
+        let xb = sb - ex;
+        let dm = 0.0_f64.clamp(xa, xb).hypot(ry) as f32;
+        (xa, ry, xb, ry, ry, dm)
+    };
+    let tau = std::f64::consts::TAU;
+    let mut a0 = y0.atan2(x0);
+    if a0 < 0.0 {
+        a0 += tau;
+    }
+    let mut a1 = y1.atan2(x1);
+    if a1 < 0.0 {
+        a1 += tau;
+    }
+    let mut diff = a1 - a0;
+    if diff < 0.0 {
+        diff += tau;
+    }
+    if diff > std::f64::consts::PI {
+        a0 = a1;
+        diff = tau - diff;
+    }
+    if diff <= 1e-9 {
+        return false;
+    }
+    let inv_tau_bins = (POLAR_BINS as f64) / tau;
+    let b0 = (a0 * inv_tau_bins - 0.5).ceil() as i64;
+    let b1 = ((a0 + diff) * inv_tau_bins - 0.5).floor() as i64;
+    let lut = if is_vertical { cos_lut } else { sin_lut };
+    let mask = (POLAR_BINS - 1) as i64;
+    let mut bi = b0;
+    while bi <= b1 {
+        let k = (bi & mask) as usize;
+        if block_max[k >> 6] < d_min - 1e-3 {
+            bi += 64 - (bi & 63);
+            continue;
+        }
+        let denom = lut[k];
+        if numer * denom > 1e-18 {
+            let t = (numer / denom) as f32;
+            if polar_dist[k] >= t - 1e-3 {
+                return true;
+            }
+        }
+        bi += 1;
+    }
+    false
+}
 
 /// Auto-vectorized conversion from row-major `clear` (`0` = opaque, nonzero = clear)
 /// to boolean `opaque` mask (`true` = opaque).
@@ -150,105 +510,10 @@ pub(super) fn visual_visibility_from_soa(
     Some(visual_visibility(clear_scratch, rx, ry))
 }
 
-#[inline]
-fn ray_clear(
-    clear: &[u8],
-    width: i32,
-    height: i32,
-    ox: f32,
-    oy: f32,
-    tx: f32,
-    ty: f32,
-    stop_x: i32,
-    stop_y: i32,
-) -> bool {
-    let wf = width as f32 - 0.001;
-    let hf = height as f32 - 0.001;
-    let orig_x = ox.clamp(0.001, wf);
-    let orig_y = oy.clamp(0.001, hf);
-    let dest_x = tx.clamp(0.001, wf);
-    let dest_y = ty.clamp(0.001, hf);
-    let dx = dest_x - orig_x;
-    let dy = dest_y - orig_y;
-    let mut cx = orig_x.floor() as i32;
-    let mut cy = orig_y.floor() as i32;
-    if cx == stop_x && cy == stop_y {
-        return true;
-    }
-    let w_u = width as u32;
-    let h_u = height as u32;
-    if (cx as u32) >= w_u || (cy as u32) >= h_u {
-        return false;
-    }
-    let step_x: i32 = if dx >= 0.0 { 1 } else { -1 };
-    let step_y: i32 = if dy >= 0.0 { 1 } else { -1 };
-    let inv_x = if dx.abs() > 1e-5 { 1.0 / dx } else { 1e6 };
-    let inv_y = if dy.abs() > 1e-5 { 1.0 / dy } else { 1e6 };
-    let t_delta_x = inv_x.abs();
-    let t_delta_y = inv_y.abs();
-    let next_x = if dx >= 0.0 { (cx + 1) as f32 } else { cx as f32 };
-    let next_y = if dy >= 0.0 { (cy + 1) as f32 } else { cy as f32 };
-    let mut t_max_x = ((next_x - orig_x) * inv_x).abs();
-    let mut t_max_y = ((next_y - orig_y) * inv_y).abs();
-    let max_steps = (width + height + 8) as usize;
-    // Peel s = 0 (skip opacity check on origin cell) so the hot loop has no `s > 0` branch.
-    if t_max_x >= 1.0 && t_max_y >= 1.0 {
-        return true;
-    }
-    if (t_max_x - t_max_y).abs() < 1e-5 {
-        let nx = cx + step_x;
-        let ny = cy + step_y;
-        let bx = (nx as u32) < w_u && clear[(cy * width + nx) as usize] == 0;
-        let by = (ny as u32) < h_u && clear[(ny * width + cx) as usize] == 0;
-        if bx && by {
-            return false;
-        }
-    }
-    if t_max_x < t_max_y {
-        t_max_x += t_delta_x;
-        cx += step_x;
-    } else {
-        t_max_y += t_delta_y;
-        cy += step_y;
-    }
-    for _ in 1..max_steps {
-        if cx == stop_x && cy == stop_y {
-            return true;
-        }
-        if (cx as u32) >= w_u || (cy as u32) >= h_u {
-            return false;
-        }
-        if clear[(cy * width + cx) as usize] == 0 {
-            return false;
-        }
-        if t_max_x >= 1.0 && t_max_y >= 1.0 {
-            return true;
-        }
-        if (t_max_x - t_max_y).abs() < 1e-5 {
-            let nx = cx + step_x;
-            let ny = cy + step_y;
-            let bx = (nx as u32) < w_u && clear[(cy * width + nx) as usize] == 0;
-            let by = (ny as u32) < h_u && clear[(ny * width + cx) as usize] == 0;
-            if bx && by {
-                return false;
-            }
-        }
-        if t_max_x < t_max_y {
-            t_max_x += t_delta_x;
-            cx += step_x;
-        } else {
-            t_max_y += t_delta_y;
-            cy += step_y;
-        }
-    }
-    false
-}
-
 /// Mark all cells reachable from `origins` via 4-connected steps through
 /// `clear[cell] != 0` cells (the origin cell itself is always seeded even if
-/// opaque, matching `ray_clear`'s `s = 0` skip). Because `ray_clear` only ever
-/// steps 4-connected through `clear != 0` cells, any target/stop cell not
-/// marked reachable is guaranteed to return `false` for every origin in `origins`.
+/// opaque, matching polar ray emission from inside the origin cell). Any target
+/// cell not marked reachable is sealed behind walls and guaranteed invisible.
 fn mark_reachable_from_origins(
     clear: &[u8],
     width: i32,
@@ -309,9 +574,10 @@ fn mark_reachable_from_origins(
     }
 }
 
-/// Extend an existing visibility mask with sub-tile DDA rays from `origins`
-/// only on cells that are currently `false`. Bit-exact with testing `origins`
-/// inside `ray_box_visibility_soft`.
+/// Extend an existing visibility mask with analytic 1D polar-slab visibility
+/// from `origins` only on cells that are currently `false`. Matches the client's
+/// 4096-bin analytic polar FoW shadow map so narrow oblique beams through windows
+/// never expose culled black tiles.
 pub(super) fn ray_box_visibility_soft_extend(
     visible: &mut [bool],
     clear: &[u8],
@@ -348,55 +614,69 @@ pub(super) fn ray_box_visibility_soft_extend(
     let mut queue = Vec::with_capacity(len.min(512));
     mark_reachable_from_origins(clear, width, height, origins, reachable, &mut queue);
 
+    let (cos_lut, sin_lut) = polar_lut();
+    let mut polar_dist = [POLAR_MAX_DIST; POLAR_BINS];
+    let mut block_max = [POLAR_MAX_DIST; POLAR_BLOCKS];
     let w = width as usize;
-    for gy in 0..height {
-        let row = (gy * width) as usize;
-        for gx in 0..width {
-            let idx = row + gx as usize;
-            if visible[idx] {
-                continue;
-            }
-            if clear[idx] != 0 {
-                if !reachable[idx] {
+
+    for &(eye_x, eye_y) in origins {
+        let (ex, ey, eye_cx, eye_cy) = normalize_polar_eye(eye_x, eye_y, width, height);
+        build_polar_occluder_map(
+            clear,
+            width,
+            height,
+            ex,
+            ey,
+            eye_cx,
+            eye_cy,
+            cos_lut,
+            sin_lut,
+            &mut polar_dist,
+            &mut block_max,
+        );
+        for gy in 0..height {
+            let row = (gy * width) as usize;
+            let gy_f = gy as f64;
+            for gx in 0..width {
+                let idx = row + gx as usize;
+                if visible[idx] {
                     continue;
                 }
-                let fx = gx as f32;
-                let fy = gy as f32;
-                let samples = [
-                    (fx + 0.5, fy + 0.5),
-                    (fx + 0.03, fy + 0.03),
-                    (fx + 0.97, fy + 0.03),
-                    (fx + 0.03, fy + 0.97),
-                    (fx + 0.97, fy + 0.97),
-                ];
-                if origins.iter().any(|&(eye_x, eye_y)| {
-                    samples
-                        .iter()
-                        .any(|&(tx, ty)| ray_clear(clear, width, height, eye_x, eye_y, tx, ty, gx, gy))
-                }) {
-                    visible[idx] = true;
-                }
-            } else {
-                // Skip walls completely surrounded by unreachable cells.
-                let any_adj = (gx > 0 && reachable[idx - 1])
-                    || (gx + 1 < width && reachable[idx + 1])
-                    || (gy > 0 && reachable[idx - w])
-                    || (gy + 1 < height && reachable[idx + w]);
-                if !any_adj {
-                    continue;
-                }
-                let mut wall_seen = false;
-                for &(eye_x, eye_y) in origins {
-                    let sx = if eye_x <= gx as f32 {
+                if clear[idx] != 0 {
+                    if !reachable[idx] {
+                        continue;
+                    }
+                    if polar_box_visible(
+                        &polar_dist,
+                        &block_max,
+                        gx,
+                        gy,
+                        ex,
+                        ey,
+                        cos_lut,
+                        sin_lut,
+                    ) {
+                        visible[idx] = true;
+                    }
+                } else {
+                    let any_adj = (gx > 0 && reachable[idx - 1])
+                        || (gx + 1 < width && reachable[idx + 1])
+                        || (gy > 0 && reachable[idx - w])
+                        || (gy + 1 < height && reachable[idx + w]);
+                    if !any_adj {
+                        continue;
+                    }
+                    let gx_f = gx as f64;
+                    let sx = if ex <= gx_f {
                         -1
-                    } else if eye_x >= (gx + 1) as f32 {
+                    } else if ex >= gx_f + 1.0 {
                         1
                     } else {
                         0
                     };
-                    let sy = if eye_y <= gy as f32 {
+                    let sy = if ey <= gy_f {
                         -1
-                    } else if eye_y >= (gy + 1) as f32 {
+                    } else if ey >= gy_f + 1.0 {
                         1
                     } else {
                         0
@@ -413,32 +693,40 @@ pub(super) fn ray_box_visibility_soft_extend(
                         && ny < height
                         && reachable[(ny * width + gx) as usize]
                         && clear[(ny * width + gx) as usize] != 0;
+                    let mut wall_seen = false;
                     if open_x {
-                        let tx = gx as f32 + if sx < 0 { -0.02 } else { 1.02 };
-                        let fy = gy as f32;
-                        for ty in [fy + 0.05, fy + 0.5, fy + 0.95] {
-                            if ray_clear(clear, width, height, eye_x, eye_y, tx, ty, nx, gy) {
-                                wall_seen = true;
-                                break;
-                            }
-                        }
+                        let face_x = gx_f + if sx < 0 { 0.0 } else { 1.0 };
+                        wall_seen = polar_face_visible(
+                            &polar_dist,
+                            &block_max,
+                            true,
+                            face_x,
+                            gy_f,
+                            gy_f + 1.0,
+                            ex,
+                            ey,
+                            cos_lut,
+                            sin_lut,
+                        );
                     }
                     if !wall_seen && open_y {
-                        let ty = gy as f32 + if sy < 0 { -0.02 } else { 1.02 };
-                        let fx = gx as f32;
-                        for tx in [fx + 0.05, fx + 0.5, fx + 0.95] {
-                            if ray_clear(clear, width, height, eye_x, eye_y, tx, ty, gx, ny) {
-                                wall_seen = true;
-                                break;
-                            }
-                        }
+                        let face_y = gy_f + if sy < 0 { 0.0 } else { 1.0 };
+                        wall_seen = polar_face_visible(
+                            &polar_dist,
+                            &block_max,
+                            false,
+                            face_y,
+                            gx_f,
+                            gx_f + 1.0,
+                            ex,
+                            ey,
+                            cos_lut,
+                            sin_lut,
+                        );
                     }
                     if wall_seen {
-                        break;
+                        visible[idx] = true;
                     }
-                }
-                if wall_seen {
-                    visible[idx] = true;
                 }
             }
         }
@@ -587,8 +875,8 @@ mod tests {
     }
 
     /// Unpruned brute-force reference implementation of `ray_box_visibility_soft`
-    /// used to verify that 4-connected reachability BFS pruning and base+extend
-    /// union decomposition are 100% bit-exact.
+    /// used to verify that 4-connected reachability BFS pruning, 64-bin block-max
+    /// culling, and base+extend union decomposition are 100% bit-exact.
     fn ray_box_visibility_soft_reference(
         clear: &[u8],
         rx: i32,
@@ -603,70 +891,130 @@ mod tests {
             let eye_cell_y = (eye_y.floor() as i32).clamp(0, height - 1);
             visible[(eye_cell_y * width + eye_cell_x) as usize] = true;
         }
-        for gy in 0..height {
-            let row = (gy * width) as usize;
-            for gx in 0..width {
-                let idx = row + gx as usize;
-                if visible[idx] {
-                    continue;
-                }
-                if clear[idx] != 0 {
-                    let fx = gx as f32;
-                    let fy = gy as f32;
-                    let samples = [
-                        (fx + 0.5, fy + 0.5),
-                        (fx + 0.03, fy + 0.03),
-                        (fx + 0.97, fy + 0.03),
-                        (fx + 0.03, fy + 0.97),
-                        (fx + 0.97, fy + 0.97),
-                    ];
-                    if origins.iter().any(|&(eye_x, eye_y)| {
-                        samples
-                            .iter()
-                            .any(|&(tx, ty)| ray_clear(clear, width, height, eye_x, eye_y, tx, ty, gx, gy))
-                    }) {
-                        visible[idx] = true;
+        let (cos_lut, sin_lut) = polar_lut();
+        let mut polar_dist = [POLAR_MAX_DIST; POLAR_BINS];
+        let full_block_max = [POLAR_MAX_DIST; POLAR_BLOCKS];
+        let mut tmp_block_max = [POLAR_MAX_DIST; POLAR_BLOCKS];
+        for &(eye_x, eye_y) in origins {
+            let (ex, ey, eye_cx, eye_cy) = normalize_polar_eye(eye_x, eye_y, width, height);
+            build_polar_occluder_map(
+                clear,
+                width,
+                height,
+                ex,
+                ey,
+                eye_cx,
+                eye_cy,
+                cos_lut,
+                sin_lut,
+                &mut polar_dist,
+                &mut tmp_block_max,
+            );
+            for gy in 0..height {
+                let row = (gy * width) as usize;
+                let gy_f = gy as f64;
+                for gx in 0..width {
+                    let idx = row + gx as usize;
+                    if visible[idx] {
+                        continue;
                     }
-                } else {
-                    let mut wall_seen = false;
-                    for &(eye_x, eye_y) in origins {
-                        let sx = if eye_x <= gx as f32 { -1 } else if eye_x >= (gx + 1) as f32 { 1 } else { 0 };
-                        let sy = if eye_y <= gy as f32 { -1 } else if eye_y >= (gy + 1) as f32 { 1 } else { 0 };
+                    if clear[idx] != 0 {
+                        if polar_box_visible(
+                            &polar_dist,
+                            &full_block_max,
+                            gx,
+                            gy,
+                            ex,
+                            ey,
+                            cos_lut,
+                            sin_lut,
+                        ) {
+                            visible[idx] = true;
+                        }
+                    } else {
+                        let gx_f = gx as f64;
+                        let sx = if ex <= gx_f { -1 } else if ex >= gx_f + 1.0 { 1 } else { 0 };
+                        let sy = if ey <= gy_f { -1 } else if ey >= gy_f + 1.0 { 1 } else { 0 };
                         let nx = gx + sx;
                         let ny = gy + sy;
                         let open_x = sx != 0 && nx >= 0 && nx < width && clear[row + nx as usize] != 0;
                         let open_y = sy != 0 && ny >= 0 && ny < height && clear[(ny * width + gx) as usize] != 0;
+                        let mut wall_seen = false;
                         if open_x {
-                            let tx = gx as f32 + if sx < 0 { -0.02 } else { 1.02 };
-                            let fy = gy as f32;
-                            for ty in [fy + 0.05, fy + 0.5, fy + 0.95] {
-                                if ray_clear(clear, width, height, eye_x, eye_y, tx, ty, nx, gy) {
-                                    wall_seen = true;
-                                    break;
-                                }
-                            }
+                            let face_x = gx_f + if sx < 0 { 0.0 } else { 1.0 };
+                            wall_seen = polar_face_visible(
+                                &polar_dist,
+                                &full_block_max,
+                                true,
+                                face_x,
+                                gy_f,
+                                gy_f + 1.0,
+                                ex,
+                                ey,
+                                cos_lut,
+                                sin_lut,
+                            );
                         }
                         if !wall_seen && open_y {
-                            let ty = gy as f32 + if sy < 0 { -0.02 } else { 1.02 };
-                            let fx = gx as f32;
-                            for tx in [fx + 0.05, fx + 0.5, fx + 0.95] {
-                                if ray_clear(clear, width, height, eye_x, eye_y, tx, ty, gx, ny) {
-                                    wall_seen = true;
-                                    break;
-                                }
-                            }
+                            let face_y = gy_f + if sy < 0 { 0.0 } else { 1.0 };
+                            wall_seen = polar_face_visible(
+                                &polar_dist,
+                                &full_block_max,
+                                false,
+                                face_y,
+                                gx_f,
+                                gx_f + 1.0,
+                                ex,
+                                ey,
+                                cos_lut,
+                                sin_lut,
+                            );
                         }
                         if wall_seen {
-                            break;
+                            visible[idx] = true;
                         }
-                    }
-                    if wall_seen {
-                        visible[idx] = true;
                     }
                 }
             }
         }
         visible
+    }
+
+    #[test]
+    fn polar_visibility_keeps_narrow_oblique_window_beam_tiles_without_black_holes() {
+        // Reproduces MetaStation LAW/PODS hallway (player at (121, 146) looking through
+        // 1-tile window (125, 149) flanked by closed opaque doors (125, 150) & (125, 148)):
+        // the narrow oblique beam crosses (126, 150)'s south/east edges without hitting its
+        // center or inset corners, so legacy 5-point DDA culled (126, 150) into a black square.
+        let (rx, ry) = (10, 10);
+        let w = 2 * rx + 1;
+        let ox = 121 - rx;
+        let oy = 146 - ry;
+        let mut clear = vec![1u8; (w * w) as usize];
+        let set_occ = |clear: &mut [u8], wx: i32, wy: i32| {
+            let gx = wx - ox;
+            let gy = wy - oy;
+            if gx >= 0 && gx < w && gy >= 0 && gy < w {
+                clear[(gy * w + gx) as usize] = 0;
+            }
+        };
+        for &(wx, wy) in &[
+            (119, 154), (125, 154), (125, 153), (119, 152), (125, 152),
+            (119, 151), (120, 151), (122, 151), (124, 151), (125, 151),
+            (119, 150), (125, 150), (119, 149), (125, 148),
+            (119, 147), (124, 147), (125, 147), (126, 147), (127, 147), (128, 147), (129, 147), (130, 147),
+            (118, 146), (119, 146), (124, 146), (128, 146), (130, 146),
+        ] {
+            set_occ(&mut clear, wx, wy);
+        }
+        let seen = ray_box_visibility(&clear, rx, ry, rx as f32 + 0.5, ry as f32 + 0.5);
+        let is_seen = |wx: i32, wy: i32| seen[((wy - oy) * w + (wx - ox)) as usize];
+        assert!(is_seen(126, 149), "floor immediately east of window (125, 149) must stay visible");
+        assert!(is_seen(126, 150), "narrow oblique window beam tile (126, 150) must NOT be culled into a black square");
+        assert!(is_seen(127, 150), "continuation tile (127, 150) must stay visible");
+        assert!(is_seen(127, 151), "continuation tile (127, 151) must stay visible");
+        assert!(!is_seen(126, 148), "tile directly behind closed door (125, 148) must stay hidden");
+        assert!(!is_seen(125, 151), "sealed outer corner wall behind LAW+(125,150) must stay hidden");
     }
 
     #[test]

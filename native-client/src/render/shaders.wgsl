@@ -1129,8 +1129,8 @@ fn fs_present_stage(in: QuadOut) -> @location(0) vec4<f32> {
 
 /// Analytic 1D polar shadow map lookup (2048x2 RGBA8 = 4096 bins in `aux_tex`):
 /// RG = 16-bit nearest solid wall front-edge distance, BA = 16-bit movable-opaque exit-edge distance.
-/// `mov_mode`: 0 = hard block at d_mov (walls), 1 = soft 0.24-tile penumbra behind d_mov (open floor),
-///             2 = center-ray check against prior movable occluders (movable-opaque cells).
+/// `mov_mode`: 0/1 = crisp block at min(d_solid, d_mov) (walls & open floor behind closed doors/smoke),
+///             2 = center-ray check against prior movable occluders (movable-opaque cells stay lit).
 fn eval_polar_vis(eye_center: vec2<f32>, pt: vec2<f32>, mov_mode: i32) -> f32 {
     let d = pt - eye_center;
     let dist = length(d);
@@ -1156,20 +1156,12 @@ fn eval_polar_vis(eye_center: vec2<f32>, pt: vec2<f32>, mov_mode: i32) -> f32 {
         if (i == 4) {
             center_dm = dm;
         }
-        var sv = 1.0 - smoothstep(ds - 0.015, ds + 0.025, dist);
-        if (mov_mode == 0) {
-            if (dist > dm - 0.015) {
-                sv = min(sv, 1.0 - smoothstep(dm - 0.015, dm + 0.025, dist));
-            }
-        } else if (mov_mode == 1) {
-            if (dist > dm) {
-                sv = min(sv, 1.0 - smoothstep(0.0, 0.24, dist - dm));
-            }
-        }
+        let d_occ = select(min(ds, dm), ds, mov_mode == 2);
+        let sv = 1.0 - smoothstep(d_occ - 0.015, d_occ + 0.025, dist);
         acc = acc + w * sv;
     }
     if (mov_mode == 2 && dist > center_dm + 0.05) {
-        acc = min(acc, 1.0 - smoothstep(0.05, 0.25, dist - center_dm));
+        acc = min(acc, 1.0 - smoothstep(0.05, 0.15, dist - center_dm));
     }
     return clamp(acc, 0.0, 1.0);
 }

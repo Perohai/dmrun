@@ -2225,14 +2225,13 @@ impl Vm {
         let eye_y = (ry as f32 + 0.5 + step[1] as f32 / 32.0).clamp(0.01, height as f32 - 0.01);
         let eye_cx = (eye_x.floor() as i32).clamp(0, width - 1);
         let eye_cy = (eye_y.floor() as i32).clamp(0, height - 1);
-        let mut origins = Vec::with_capacity(9);
+        let mut origins = Vec::with_capacity(5);
         origins.push((eye_x, eye_y));
-        const APERTURE_R: f32 = 0.36;
-        const APERTURE_DR: f32 = APERTURE_R * std::f32::consts::FRAC_1_SQRT_2;
+        // Analytic 1D polar FoW evaluates a single eye point with a 0.05-tile angular PCF
+        // penumbra; keep a small 0.08-tile cardinal collar so PCF edges never graze culled tiles.
+        const APERTURE_R: f32 = 0.08;
         for (dx, dy) in [
             (APERTURE_R, 0.0), (-APERTURE_R, 0.0), (0.0, APERTURE_R), (0.0, -APERTURE_R),
-            (APERTURE_DR, APERTURE_DR), (-APERTURE_DR, APERTURE_DR),
-            (APERTURE_DR, -APERTURE_DR), (-APERTURE_DR, -APERTURE_DR),
         ] {
             let px = eye_x + dx;
             let py = eye_y + dy;

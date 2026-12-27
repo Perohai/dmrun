@@ -15059,6 +15059,7 @@ mod tests {
         set_bit(&mut opaque_nibbles, 5, 7); // closed airlock (movable-opaque)
         set_bit(&mut opaque_nibbles, 4, 7); // solid wall directly behind closed airlock
         set_bit(&mut turf_nibbles, 4, 7);
+        set_bit(&mut opaque_nibbles, 5, 6); // second closed airlock with open floor (4, 6) behind it
         // 2) Diagonal 0px wall corner: walls at (8, 8) and (9, 7) meeting at vertex (9, 8) NE of eye (7, 7).
         set_bit(&mut opaque_nibbles, 8, 8);
         set_bit(&mut turf_nibbles, 8, 8);
@@ -15153,6 +15154,17 @@ mod tests {
         assert!(
             wall_behind_airlock_px[0] < 35,
             "wall directly behind closed airlock must stay occluded; got {wall_behind_airlock_px:?}"
+        );
+        // Open floor immediately behind closed airlock (5, 6) must be dark with zero ~8px shadow gap.
+        let airlock2_px = sample_world(5.5, 6.5);
+        let floor_right_behind_airlock_px = sample_world(4.92, 6.5);
+        assert!(
+            airlock2_px[0] > 140,
+            "second closed airlock (5, 6) facing eye must stay lit; got {airlock2_px:?}"
+        );
+        assert!(
+            floor_right_behind_airlock_px[0] < 20,
+            "open floor 0.08 tiles (~2.5px) behind closed airlock must have zero light gap; got {floor_right_behind_airlock_px:?}"
         );
         // Diagonal 0px corner (8, 8) + (9, 7) must completely seal (9, 8), (10, 9), (11, 10) with zero leak.
         for (wx, wy) in [(9.5, 8.5), (10.5, 9.5), (11.5, 10.5)] {

@@ -458,13 +458,16 @@ test('web client fixes #194 drone flicker, smoke FoW protocol/shaders/fallback, 
     const canvasShade = game.sightShadePlane(scene.targets, scene.checks, nodes);
     assert.ok(canvasShade && canvasShade.cells.length > 0, 'Canvas fallback must still compute sightShadePlane cells');
 
-    // Both WebGPU (WGSL) and WebGL2 (GLSL) FoW shaders distinguish solid wall (ds) vs movable (dm)
-    // and use spec-safe 1.0 - smoothstep(0.0, 0.24, dist - dm) (never undefined reversed smoothstep).
+    // Both WebGPU (WGSL) and WebGL2 (GLSL) FoW shaders distinguish solid wall (ds) vs movable (dm),
+    // apply crisp spec-safe smoothstep(dOcc - 0.015, dOcc + 0.025, dist) with zero 0.24-tile door gap,
+    // and never use undefined reversed smoothstep bounds.
     const glSource = readFileSync(new URL('../src/gl-compositor.ts', import.meta.url), 'utf8');
     for (const [label, src] of [['WGSL', COMPOSITE_WGSL], ['GLSL', glSource]]) {
       assert.ok(src.includes('targetTurfOpaque = tCellData.g > 0.5'), `${label} FoW shader must test solid turfOpaque (tCellData.g)`);
-      assert.ok(src.includes('1.0 - smoothstep(0.0, 0.24, dist - dm)'),
-        `${label} FoW shader must apply spec-safe soft penumbra behind movable blockers`);
+      assert.ok(src.includes('1.0 - smoothstep(dOcc - 0.015, dOcc + 0.025, dist)'),
+        `${label} FoW shader must apply crisp spec-safe occlusion behind both walls and closed doors`);
+      assert.equal(src.includes('smoothstep(0.0, 0.24, dist - dm)'), false,
+        `${label} FoW shader must not leave a 0.24-tile light gap behind closed doors`);
       assert.equal(src.includes('smoothstep(0.24, 0.0'), false,
         `${label} FoW shader must never use undefined reversed smoothstep(0.24, 0.0, ...)`);
     }

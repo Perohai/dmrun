@@ -585,15 +585,15 @@ fn raster_fog_polar_seg(
     let inv_tau_bins = (FOG_POLAR_BINS as f64) / tau;
     let f0 = a0 * inv_tau_bins;
     let f1 = (a0 + diff) * inv_tau_bins;
-    let b0 = (f0 - 0.5).ceil() as i64;
-    let b1 = (f1 - 0.5).floor() as i64;
+    let b0 = (f0 - 0.5 - 1e-9).ceil() as i64;
+    let b1 = (f1 - 0.5 + 1e-9).floor() as i64;
     let lut = if is_vertical { cos_lut } else { sin_lut };
     let mask = (FOG_POLAR_BINS - 1) as i64;
     let mut bi = b0;
     while bi <= b1 {
         let k = (bi & mask) as usize;
         let denom = lut[k];
-        if numer * denom > 1e-7 {
+        if numer * denom > 1e-18 {
             let t = (numer / denom) as f32;
             if t < dist_arr[k] {
                 dist_arr[k] = t;
@@ -647,14 +647,17 @@ pub fn build_fog_polar_map(fog: &FogGrid, eye: [f32; 2], out: &mut [u8; FOG_POLA
                 return false;
             }
             let (ux, uy) = (x as usize, y as usize);
-            ux < cols && uy < rows && rgba[(uy * cols + ux) * 4 + 1] > 127
+            ux < cols
+                && uy < rows
+                && !(ux == eye_cell_x && uy == eye_cell_y)
+                && rgba[(uy * cols + ux) * 4 + 1] > 127
         };
         let is_mov = |x: isize, y: isize| -> bool {
             if x < 0 || y < 0 {
                 return false;
             }
             let (ux, uy) = (x as usize, y as usize);
-            if ux >= cols || uy >= rows {
+            if ux >= cols || uy >= rows || (ux == eye_cell_x && uy == eye_cell_y) {
                 return false;
             }
             let o = (uy * cols + ux) * 4;
