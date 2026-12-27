@@ -1315,18 +1315,51 @@ window.addEventListener('unhandledrejection', function (e) {
     r && (r.fileName || r.sourceURL) || '', r && r.lineNumber || 0, r && r.columnNumber || 0, r);
 });
 // Rewrite navigation in external classic scripts. Queue deferred loads
-// separately so later ordinary scripts can initialize their dependencies.
+// separately so later ordinary scripts and native deferred scripts can
+// initialize their dependencies first.
 var dmrunScripts = Promise.resolve();
+var dmrunDocumentReady;
 (function () {
   var rewrite = ${REWRITE_NAVIGATION};
   var deferred = [];
-  window.__dmrunFlushDeferred = function () {
-    for (var load of deferred.splice(0)) load();
+  var deferredFlushed = false;
+  var readyPending = false;
+  var readySent = false;
+  dmrunDocumentReady = function () {
+    if (readySent) return;
+    if (!deferredFlushed) {
+      readyPending = true;
+      return;
+    }
+    var current = dmrunScripts;
+    current.then(function () {
+      if (dmrunScripts !== current) return dmrunDocumentReady();
+      if (readySent) return;
+      readySent = true;
+      parent.postMessage({ dmrunDocumentLoaded: window.__dmrunDocument }, '*');
+    });
   };
-  document.addEventListener('DOMContentLoaded', window.__dmrunFlushDeferred, { once: true });
+  window.__dmrunFlushDeferred = function () {
+    if (deferredFlushed) return;
+    deferredFlushed = true;
+    for (var load of deferred.splice(0)) load();
+    if (readyPending) {
+      readyPending = false;
+      dmrunDocumentReady();
+    }
+  };
+  if (document.readyState === 'interactive' || document.readyState === 'complete') {
+    Promise.resolve().then(window.__dmrunFlushDeferred);
+  } else {
+    document.addEventListener('DOMContentLoaded', window.__dmrunFlushDeferred, { once: true });
+  }
+  window.addEventListener('load', function () {
+    window.__dmrunFlushDeferred();
+    dmrunDocumentReady();
+  }, { once: true });
   window.__dmrunLoadScript = function (src, charset, defer) {
     var url = new URL(src, document.baseURI).href;
-    if (defer) {
+    if (defer && !deferredFlushed) {
       deferred.push(function () { window.__dmrunLoadScript(url, charset); });
       return;
     }
@@ -1467,15 +1500,6 @@ window.__dmrunSeen = {};
     return result;
   };
 })();
-var dmrunReadySent = false;
-function dmrunDocumentReady() {
-  dmrunScripts.then(function () {
-    if (dmrunReadySent) return;
-    dmrunReadySent = true;
-    parent.postMessage({ dmrunDocumentLoaded: window.__dmrunDocument }, '*');
-  });
-}
-window.addEventListener('load', dmrunDocumentReady, { once: true });
 function bridgeUrl(url) {
   var u = String(url).trim();
   if (/^byond:\\/\\//i.test(u)) return 'byond://' + u.slice(8);
@@ -2738,9 +2762,8 @@ addEventListener('message', function(e) {
 }
 
 function rewriteBrowseScripts(html: string, base: string, title: boolean): string {
-  let hasDeferred = false;
   const scripts = /<!--[\s\S]*?-->|<(style|textarea|title)\b[^>]*>[\s\S]*?<\/\1\s*>|<script\b((?:[^"'<>]|"[^"]*"|'[^']*')*)>([\s\S]*?)<\/script\s*>/gi;
-  const rewritten = html.replace(scripts, (full, _raw, attrs: string | undefined, body: string | undefined) => {
+  return html.replace(scripts, (full, _raw, attrs: string | undefined, body: string | undefined) => {
     if (attrs === undefined) return full;
     const attributes = new Map<string, string>();
     for (const [, name, double, single, bare] of attrs.matchAll(/(?:^|\s)([^\s="'<>/]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+)))?/g)) {
@@ -2766,14 +2789,10 @@ function rewriteBrowseScripts(html: string, base: string, title: boolean): strin
         ((title && localCache && deferred) ||
          /\/(?:browserOutput|errorHandler|tooltip)(?:[.-][\da-f]{6,})?\.js$/i.test(url.pathname))) {
       const args = JSON.stringify([url.href, attributes.get('charset') ?? '']).slice(1, -1).replace(/</g, '\\u003c');
-      if (deferred) hasDeferred = true;
       return '<script>window.__dmrunLoadScript(' + args + (deferred ? ',true' : '') + ')</script>';
     }
     return localCache && !attributes.has('crossorigin')
       ? '<script crossorigin="anonymous"' + attrs + '>' + body + '</script>'
       : full;
   });
-  // Run after the markup, without waiting for images or subframes. Only
-  // loaders reached by the parser were queued (e.g. templates stay inert).
-  return hasDeferred ? rewritten + '<script>window.__dmrunFlushDeferred()</script>' : rewritten;
 }

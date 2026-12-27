@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import vm from 'node:vm';
-import { JSDOM, VirtualConsole } from 'jsdom';
+import { JSDOM, ResourceLoader, VirtualConsole } from 'jsdom';
 import {
   BRIDGE,
   createReplacementFrame,
@@ -102,8 +102,54 @@ assert.ok(scripts.includes('<!-- <script src="not-a-script.js"></script> -->'));
   }
 }
 
+// A native deferred script must run before a subsequent rewritten deferred
+// script, even when the rewritten script resolves immediately.
+{
+  const messages = [];
+  let releaseVendor;
+  const vendorReady = new Promise(resolve => { releaseVendor = resolve; });
+  class DelayedVendorLoader extends ResourceLoader {
+    fetch(url) {
+      if (url === 'http://127.0.0.1/cache/scope/vendor.js') {
+        return vendorReady.then(() => Buffer.from('window.sequence = (window.sequence || "") + "vendor:";'));
+      }
+      return null;
+    }
+  }
+  const html = prepareDocument('<head><script defer src="vendor.js"></script>' +
+    '<script defer src="browserOutput.js"></script></head><body><button>ok</button></body>', undefined, 160, 'scope');
+  assert.ok(!html.includes('<script>window.__dmrunFlushDeferred()</script>'));
+  const dom = new JSDOM(html, {
+    url: 'http://127.0.0.1/',
+    runScripts: 'dangerously',
+    resources: new DelayedVendorLoader(),
+    beforeParse(w) {
+      w.parent = { postMessage: data => messages.push(data) };
+      w.fetch = async url => {
+        assert.equal(url, 'http://127.0.0.1/cache/scope/browserOutput.js');
+        return {
+          ok: true,
+          text: async () => 'window.sequence = (window.sequence || "") + document.querySelector("button").textContent;',
+        };
+      };
+    },
+  });
+  try {
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(dom.window.sequence, undefined);
+    releaseVendor();
+    await new Promise(resolve => setImmediate(resolve));
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(dom.window.sequence, 'vendor:ok');
+    assert.equal(messages.filter(m => m.dmrunDocumentLoaded === 160).length, 1);
+  } finally {
+    dom.window.close();
+  }
+}
+
 // Hashed title scripts read the DOM and signal readiness via BYOND navigation.
-// Keep the document load event blocked to model a slow background movie.
+// Keep the document load event blocked to model a slow background movie (which
+// delays window.load without blocking DOMContentLoaded).
 {
   const title = '<script defer src="asset.1234abcd.js"></script>';
   const messages = [];
@@ -115,7 +161,6 @@ assert.ok(scripts.includes('<!-- <script src="not-a-script.js"></script> -->'));
     beforeParse(w) {
       w.parent = { postMessage: data => messages.push(data) };
       w.addEventListener('load', e => e.stopImmediatePropagation(), { once: true });
-      w.document.addEventListener('DOMContentLoaded', e => e.stopImmediatePropagation(), { once: true });
       w.fetch = async url => {
         assert.equal(url, 'http://127.0.0.1/cache/scope/asset.1234abcd.js');
         return { ok: true, text: async () => `
@@ -157,6 +202,116 @@ assert.ok(scripts.includes('<!-- <script src="not-a-script.js"></script> -->'));
   ]) {
     assert.ok(!prepareDocument(script, { id }, 17, 'scope', {}).includes('window.__dmrunLoadScript("'));
   }
+}
+
+// Calling titleReady=true from an inline script while deferred scripts are
+// still queued (or appended while waiting) must wait for all deferred scripts
+// to execute before posting dmrunDocumentLoaded.
+{
+  const messages = [];
+  let releaseFirst, releaseSecond, releaseThird;
+  const firstGate = new Promise(resolve => { releaseFirst = resolve; });
+  const secondGate = new Promise(resolve => { releaseSecond = resolve; });
+  const thirdGate = new Promise(resolve => { releaseThird = resolve; });
+  const html = prepareDocument(
+    '<html><head>' +
+      '<script defer src="asset.1111aaaa.js"></script>' +
+      '<script>window.cef_to_byond("byond://?src=0x1;titleReady=true");</script>' +
+      '<script defer src="asset.2222bbbb.js"></script>' +
+    '</head><body><button>ready</button></body></html>',
+    { id: 'mapwindow.title_browser' }, 171, 'scope', {},
+  );
+  const dom = new JSDOM(html, {
+    url: 'http://127.0.0.1/',
+    runScripts: 'dangerously',
+    beforeParse(w) {
+      w.parent = { postMessage: data => messages.push(data) };
+      w.order = [];
+      w.addEventListener('load', e => e.stopImmediatePropagation(), { once: true });
+      w.fetch = async url => {
+        if (url.endsWith('/asset.1111aaaa.js')) {
+          await firstGate;
+          return { ok: true, text: async () => 'window.order.push("first");' };
+        }
+        if (url.endsWith('/asset.2222bbbb.js')) {
+          await secondGate;
+          return {
+            ok: true,
+            text: async () => 'window.order.push("second"); window.__dmrunLoadScript("asset.3333cccc.js", "", true);',
+          };
+        }
+        if (url.endsWith('/asset.3333cccc.js')) {
+          await thirdGate;
+          return { ok: true, text: async () => 'window.order.push("third:" + document.querySelector("button").textContent);' };
+        }
+        throw new Error('unexpected fetch: ' + url);
+      };
+    },
+  });
+  try {
+    const ready = () => messages.filter(m => m.dmrunDocumentLoaded === 171).length;
+    await new Promise(resolve => setImmediate(resolve));
+    assert.ok(messages.some(m => m.dmrunCall === 'byond://?src=0x1;titleReady=true'));
+    assert.deepEqual(dom.window.order, []);
+    assert.equal(ready(), 0);
+    releaseFirst();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(dom.window.order, ['first']);
+    assert.equal(ready(), 0);
+    releaseSecond();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(dom.window.order, ['first', 'second']);
+    assert.equal(ready(), 0);
+    releaseThird();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(dom.window.order, ['first', 'second', 'third:ready']);
+    assert.equal(ready(), 1);
+  } finally {
+    dom.window.close();
+  }
+}
+
+// If the bridge shim executes when document.readyState is already past
+// "loading", deferred scripts must still flush without waiting for another
+// DOMContentLoaded event.
+{
+  const bridgeMatch = BRIDGE.match(/<script>([\s\S]*)<\/script>/i);
+  assert.ok(bridgeMatch);
+  const ran = [];
+  const completeSandbox = {
+    EventTarget: class extends EventTarget {},
+    URL,
+    URLSearchParams,
+    location: { href: 'about:srcdoc', assign() {}, replace() {} },
+    document: {
+      readyState: 'complete',
+      baseURI: 'http://127.0.0.1/cache/',
+      createElement() { return { remove() {} }; },
+      head: { append(script) { vm.runInContext(script.text, completeContext); } },
+      addEventListener() {},
+      dispatchEvent() {},
+    },
+    screen: {},
+    console: { log() {}, warn() {}, error() {} },
+    parent: { postMessage() {} },
+    XMLHttpRequest: function () {},
+    addEventListener() {},
+    removeEventListener() {},
+    fetch: async url => ({ ok: true, text: async () => `ran.push(${JSON.stringify(url)});` }),
+    ran,
+  };
+  completeSandbox.XMLHttpRequest.prototype = {
+    open() {}, send() {}, get status() { return 200; }, get statusText() { return 'OK'; },
+  };
+  completeSandbox.window = completeSandbox;
+  const completeContext = vm.createContext(completeSandbox);
+  vm.runInContext(bridgeMatch[1], completeContext);
+  completeSandbox.__dmrunLoadScript('first.js', '', true);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(ran, ['http://127.0.0.1/cache/first.js']);
+  completeSandbox.__dmrunLoadScript('second.js', '', true);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(ran, ['http://127.0.0.1/cache/first.js', 'http://127.0.0.1/cache/second.js']);
 }
 
 // Neither a different window nor an unrelated title-screen command should
