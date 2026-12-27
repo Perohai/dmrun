@@ -562,6 +562,10 @@ u4c Byond_ListRemove(V const *v,V const *args,u4c n) {
 }
 bool Byond_LocateIn(V const *type,V const *list,V *out) {
     return guard_bool([&] {
+        if (!type || !out) {
+            last_error = !type ? "null type pointer" : "null result pointer";
+            return false;
+        }
         // A null container pointer means locate(type) in the world, distinct
         // from a pointer to a DM null value.
         return value("locate_in",{pack(*type),list ? pack(*list) : json(nullptr)},out);
@@ -572,8 +576,20 @@ bool Byond_NewArglist(V const *type,V const *args,V *out) {
 }
 bool Byond_CreateDimensionalList(V *out,u4c const *sizes,u4c n) {
     return guard_bool([&] {
+        if (!out) {
+            last_error = "null result pointer";
+            return false;
+        }
         if (!n) return Byond_CreateList(out);
-        return sizes && value("dimlist",json::array({std::vector<u4c>(sizes,sizes+n)}),out);
+        if (!sizes) {
+            last_error = "null dimension array";
+            return false;
+        }
+        if (n > 255) {
+            last_error = "too many BYONDAPI list dimensions";
+            return false;
+        }
+        return value("dimlist",json::array({std::vector<u4c>(sizes,sizes+n)}),out);
     });
 }
 static bool pixloc(char const *op, json args, CByondPixLoc *out) {
