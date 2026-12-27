@@ -1546,16 +1546,22 @@ impl Vm {
         let mut caps = crate::byond_native::ClientCapabilities::default();
         let Some(client_root) = self.find_type("/client") else { return caps };
         let atom_root = self.find_type("/atom");
-        for ty in self.tree.iter_types() {
-            let client = ty.index() == client_root || ty.is_subtype_of(&self.tree[client_root]);
-            let atom = atom_root.is_some_and(|root| ty.index() == root || ty.is_subtype_of(&self.tree[root]));
+        for ty in self.all_type_indices() {
+            let client = self.is_subtype(ty, client_root);
+            let atom = atom_root.is_some_and(|root| self.is_subtype(ty, root));
             if !client && !atom {
                 continue;
             }
             // DD counts an empty-bodied override too.
             let defined = |name: &str| {
-                ty.get().procs.get(name).is_some_and(|p| p.value.iter().map(|v| self.active_proc(v))
-                    .any(|v| v.code.is_some() || !v.location.is_builtins()))
+                self.hot_proc_chain(ty, name)
+                    .is_some_and(|chain| chain.iter().any(|v| v.code.is_some() || !v.location.is_builtins()))
+                    || self.ty(ty).procs.get(name).is_some_and(|p| {
+                        p.value
+                            .iter()
+                            .map(|v| self.active_proc(v))
+                            .any(|v| v.code.is_some() || !v.location.is_builtins())
+                    })
             };
             caps.click |= defined("Click");
             caps.dbl_click |= defined("DblClick");
@@ -1622,7 +1628,7 @@ impl Vm {
             enter_or_exit |= defined("MouseEntered") || defined("MouseExited");
             has_move |= defined("MouseMove");
             has_wheel |= defined("MouseWheel");
-            cur = self.ty(t).parent_type_index();
+            cur = self.parent_type_of(t);
         }
         let res = (
             enter_or_exit || has_move || has_wheel,

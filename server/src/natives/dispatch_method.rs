@@ -37,7 +37,7 @@ impl Vm {
                     return true;
                 }
             }
-            cur = self.ty(ty).parent_type_index();
+            cur = self.parent_type_of(ty);
         }
         false
     }
@@ -210,7 +210,7 @@ impl Vm {
                                     return Some(pname.clone());
                                 }
                             }
-                            cur = vm.ty(ty).parent_type_index();
+                            cur = vm.parent_type_of(ty);
                         }
                         None
                     };

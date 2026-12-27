@@ -121,15 +121,14 @@ impl Vm {
 
     #[cold]
     fn build_proc_names(&self) -> ProcNames {
-        let tree: &'static ObjectTree = self.tree;
-        let root = tree.root().index();
+        let root = self.tree.root().index();
         let mut given: HashMap<&'static str, SmallVec<[&'static str; 1]>> = HashMap::default();
         let mut def_counts: HashMap<&'static str, u32> = HashMap::default();
         let mut rivals: HashMap<&'static str, u8> = HashMap::default();
 
-        for ty in tree.iter_types().map(|t| t.index()) {
+        for ty in self.all_type_indices() {
             let is_root = ty == root;
-            for (name, proc) in &tree[ty].procs {
+            for (name, proc) in &self.ty(ty).procs {
                 let name = name.as_str();
                 if let Some(chain) = self.hot_proc_chain(ty, name) {
                     let count = if is_root {
@@ -159,7 +158,7 @@ impl Vm {
             }
         }
         for (&(ty, _), &(name, ref chain)) in &self.hot_proc_chains {
-            if tree[ty].procs.contains_key(name) {
+            if self.ty(ty).procs.contains_key(name) {
                 continue;
             }
             let is_root = ty == root;
@@ -221,11 +220,10 @@ impl Vm {
             pn.given.remove(key);
         }
 
-        let tree: &'static ObjectTree = self.tree;
-        let root = tree.root().index();
+        let root = self.tree.root().index();
         let name_syms: Vec<(&'static str, Option<Sym>)> = names.iter().map(|&n| (n, self.sym_opt(n))).collect();
         let mut def_counts: HashMap<&'static str, u32> = HashMap::default();
-        for ty in tree.iter_types().map(|t| t.index()) {
+        for ty in self.all_type_indices() {
             let is_root = ty == root;
             for &(name, sym) in &name_syms {
                 let chain_opt = sym.and_then(|s| self.hot_proc_chains.get(&(ty, s)).map(|(_, c)| c.as_slice()));
@@ -241,7 +239,7 @@ impl Vm {
                     if let Some(text) = given_name(chain.iter().copied()) {
                         add_given(&mut pn.given, &mut pn.rivals, name, text);
                     }
-                } else if let Some(proc) = tree[ty].procs.get(name) {
+                } else if let Some(proc) = self.ty(ty).procs.get(name) {
                     let count = if is_root {
                         proc.value.iter().filter(|pv| !pv.location.is_builtins()).count()
                     } else {
@@ -401,7 +399,7 @@ impl Vm {
                     }
                 }
             }
-            let Some(parent) = self.ty(owner).parent_type_index() else { return false };
+            let Some(parent) = self.parent_type_of(owner) else { return false };
             owner = parent;
         }
     }
@@ -558,12 +556,12 @@ mod tests {
         let mut affected_names = HashSet::default();
         affected_types.insert(a);
         affected_names.insert(vm.install_proc_chain(HotProcChainPatch {
-            ty: a,
+            target: HotTypeTarget::Boot(a),
             name: "old_one".into(),
             values: new_old,
         }).unwrap());
         affected_names.insert(vm.install_proc_chain(HotProcChainPatch {
-            ty: a,
+            target: HotTypeTarget::Boot(a),
             name: "brand_new".into(),
             values: new_brand,
         }).unwrap());

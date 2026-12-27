@@ -3,9 +3,47 @@ use super::*;
 impl Vm {
     // -----------------------------------------------------------------------
     // Types
+    #[inline]
     pub fn ty(&self, idx: NodeIndex) -> &'static Type {
-        let tree: &'static ObjectTree = self.tree;
-        &tree[idx]
+        let i = idx.index();
+        let boot_len = self.tree.type_count();
+        if i < boot_len {
+            &self.tree[idx]
+        } else {
+            self.hot_types[i - boot_len]
+        }
+    }
+
+    #[inline]
+    pub fn total_type_count(&self) -> usize {
+        self.tree.type_count() + self.hot_types.len()
+    }
+
+    #[inline]
+    pub fn parent_type_of(&self, idx: NodeIndex) -> Option<NodeIndex> {
+        self.caches
+            .parent_types
+            .get(idx.index())
+            .copied()
+            .filter(|&p| p != NodeIndex::end())
+    }
+
+    #[inline]
+    pub fn is_type_removed(&self, idx: NodeIndex) -> bool {
+        !self.removed_types.is_empty() && self.removed_types.contains(&idx)
+    }
+
+    #[inline]
+    pub fn all_type_indices(&self) -> impl Iterator<Item = NodeIndex> {
+        (0..self.total_type_count()).map(NodeIndex::new)
+    }
+
+    #[inline]
+    #[allow(dead_code)]
+    pub fn live_type_indices(&self) -> impl Iterator<Item = NodeIndex> + '_ {
+        (0..self.total_type_count())
+            .map(NodeIndex::new)
+            .filter(|&idx| !self.is_type_removed(idx))
     }
 
     pub fn type_path(&self, idx: NodeIndex) -> &'static str {
@@ -17,11 +55,9 @@ impl Vm {
         }
     }
 
+    #[inline]
     pub fn find_type(&self, path: &str) -> Option<NodeIndex> {
-        match self.caches.type_by_path.get(path) {
-            Some(t) => Some(*t),
-            None => self.tree.find(path).map(|t| t.index()),
-        }
+        self.caches.type_by_path.get(path).copied()
     }
 
     /// The type and every type below it, ordered like the type list.
@@ -30,11 +66,16 @@ impl Vm {
             return v.clone();
         }
         let mut out = Vec::new();
-        let mut stack = vec![ty];
-        while let Some(t) = stack.pop() {
-            out.push(t);
-            if let Some(c) = self.caches.children.get(t.index()) {
-                stack.extend(c.iter().rev().copied());
+        if !self.is_type_removed(ty) {
+            let mut stack = vec![ty];
+            while let Some(t) = stack.pop() {
+                if self.is_type_removed(t) {
+                    continue;
+                }
+                out.push(t);
+                if let Some(c) = self.caches.children.get(t.index()) {
+                    stack.extend(c.iter().rev().copied());
+                }
             }
         }
         let out = Rc::new(out);
@@ -90,11 +131,13 @@ impl Vm {
     /// (proc defined before subtype), BYOND resolves the path to that overriding proc.
     pub(crate) fn path_or_override(&self, ty: NodeIndex) -> Value {
         let t = self.ty(ty);
-        if let Some(parent) = t.parent_path_index() {
-            let name = t.name();
-            if let Some(idx) = self.first_override_slot(parent, name) {
-                let is_root = parent == self.tree.root().index();
-                return Value::proc_ref_at((!is_root).then_some(parent), name, is_root, Some(idx));
+        if !t.is_root() {
+            if let Some(parent) = self.find_type(t.parent_path_str()) {
+                let name = t.name();
+                if let Some(idx) = self.first_override_slot(parent, name) {
+                    let is_root = parent == self.tree.root().index();
+                    return Value::proc_ref_at((!is_root).then_some(parent), name, is_root, Some(idx));
+                }
             }
         }
         Value::Path(ty)
@@ -377,7 +420,7 @@ impl Vm {
             if let Some(d) = self.ty(t).vars.get(name).and_then(|v| v.declaration.as_ref()) {
                 return self.tree_path_type(&d.var_type.type_path);
             }
-            cur = self.ty(t).parent_type_index();
+            cur = self.parent_type_of(t);
         }
         None
     }
@@ -428,7 +471,7 @@ impl Vm {
             for (_, _, name, idx) in entries {
                 out.push(Value::proc_ref_at(Some(t), name, false, Some(idx)));
             }
-            cur = self.ty(t).parent_type_index();
+            cur = self.parent_type_of(t);
         }
         Value::list(out)
     }
@@ -504,7 +547,7 @@ impl Vm {
             return Value::Text(self.to_text(&Value::ProcRef(pr.clone())));
         }
         let owner = pr.ty.unwrap_or_else(|| self.tree.root().index());
-        // Walk up the parent_type_index() chain, most-derived setting winning per key.
+        // Walk up the active parent_type chain, most-derived setting winning per key.
         let mut settings: Vec<(&'static str, Value)> = Vec::new();
         let mut cur = Some((owner, pr.idx));
         while let Some((ty, max_idx)) = cur {
@@ -513,7 +556,7 @@ impl Vm {
                     settings.push((k, v));
                 }
             }
-            cur = self.ty(ty).parent_type_index().map(|parent| (parent, None));
+            cur = self.parent_type_of(ty).map(|parent| (parent, None));
         }
         let set = |k: &str| settings.iter().find(|(n, _)| *n == k).map(|(_, v)| v.clone());
         match var {
@@ -569,7 +612,7 @@ impl Vm {
                     return Some((t, p.value.len() - 1));
                 }
             }
-            cur = self.ty(t).parent_type_index();
+            cur = self.parent_type_of(t);
         }
         None
     }
@@ -581,7 +624,7 @@ impl Vm {
         if idx > 0 {
             return Some((ty, idx - 1));
         }
-        self.ty(ty).parent_type_index().and_then(|p| self.find_proc(p, name))
+        self.parent_type_of(ty).and_then(|p| self.find_proc(p, name))
     }
 }
 

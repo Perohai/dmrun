@@ -551,7 +551,7 @@ impl<'a> CompProc<'a> {
                     break;
                 }
             }
-            cur = self.vm.ty(t).parent_type_index();
+            cur = self.vm.parent_type_of(t);
         }
         declared
     }
@@ -582,12 +582,20 @@ impl<'a> CompProc<'a> {
         }
         let mut stack: Vec<NodeIndex> = self.vm.caches.children[self.owner_ty.index()].clone();
         while let Some(sub) = stack.pop() {
-            if self.vm.tree[sub].procs.contains_key(name)
+            if self.vm.ty(sub).procs.contains_key(name)
                 || (!self.vm.hot_proc_chains.is_empty() && self.vm.hot_proc_chains.contains_key(&(sub, sym)))
             {
                 return false;
             }
             stack.extend(self.vm.caches.children[sub.index()].iter().copied());
+        }
+        for &rem in &self.vm.removed_types {
+            if self.vm.is_subtype(rem, self.owner_ty)
+                && (self.vm.ty(rem).procs.contains_key(name)
+                    || (!self.vm.hot_proc_chains.is_empty() && self.vm.hot_proc_chains.contains_key(&(rem, sym))))
+            {
+                return false;
+            }
         }
         true
     }
@@ -691,7 +699,7 @@ impl<'a> CompProc<'a> {
             {
                 return false;
             }
-            cur = self.vm.ty(t).parent_type_index();
+            cur = self.vm.parent_type_of(t);
         }
         true
     }
@@ -6408,7 +6416,7 @@ var/OUT = ""
         ] {
             let pname = vm
                 .install_proc_chain(crate::interp::HotProcChainPatch {
-                    ty,
+                    target: crate::interp::HotTypeTarget::Boot(ty),
                     name: name.to_owned(),
                     values,
                 })
@@ -6535,7 +6543,7 @@ var/global/G_HOT = 42
         let make_patch = |ty: NodeIndex, src_ty: NodeIndex, name: &str, is_static: bool| {
             let tv = &tree2[src_ty].vars[name];
             crate::interp::HotVarPatch {
-                ty,
+                target: crate::interp::HotTypeTarget::Boot(ty),
                 name: name.to_owned(),
                 is_static,
                 is_new: !tree1[ty].vars.contains_key(name),
@@ -6719,7 +6727,7 @@ var/global/G_HOT = 42
         ] {
             let pname = vm
                 .install_proc_chain(crate::interp::HotProcChainPatch {
-                    ty,
+                    target: crate::interp::HotTypeTarget::Boot(ty),
                     name: "greet".to_owned(),
                     values,
                 })

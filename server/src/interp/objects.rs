@@ -152,7 +152,624 @@ fn classify_hot_var_value(value: &dm::objtree::VarValue) -> Option<HotVarKind<'_
     }
 }
 
+/// Builtin engine root types that cannot be removed or reparented at runtime.
+pub(crate) fn is_protected_builtin_type_path(path: &str) -> bool {
+    matches!(
+        path,
+        "" | "/datum"
+            | "/atom"
+            | "/atom/movable"
+            | "/area"
+            | "/turf"
+            | "/obj"
+            | "/mob"
+            | "/client"
+            | "/world"
+            | "/list"
+            | "/alist"
+            | "/image"
+            | "/mutable_appearance"
+            | "/dm_filter"
+            | "/icon"
+            | "/particles"
+            | "/pixloc"
+            | "/vector"
+            | "/matrix"
+            | "/savefile"
+            | "/generator"
+            | "/database"
+            | "/regex"
+            | "/sound"
+            | "/exception"
+            | "/callee"
+    )
+}
+
 impl Vm {
+    pub(crate) fn build_dfs_children(&self) -> (Vec<NodeIndex>, Vec<Vec<NodeIndex>>) {
+        let n_types = self.total_type_count();
+        let mut roots = Vec::new();
+        let mut children = vec![Vec::new(); n_types];
+        for i in 0..n_types {
+            let idx = NodeIndex::new(i);
+            match self.parent_type_of(idx) {
+                Some(p) => children[p.index()].push(idx),
+                None => roots.push(idx),
+            }
+        }
+        (roots, children)
+    }
+
+    fn compute_kinds_and_flags(
+        &self,
+        n_types: usize,
+        dfs_children: &[Vec<NodeIndex>],
+        subtree_ranges: &[std::ops::Range<u32>],
+    ) -> (Vec<Kind>, Vec<u16>) {
+        let mut kinds = vec![Kind::Datum; n_types];
+        for i in 0..n_types {
+            let start = subtree_ranges[i].start;
+            if let Some((_, kind)) = self.root_kinds.iter().find(|(root, _)| {
+                *root != NodeIndex::end()
+                    && root.index() < subtree_ranges.len()
+                    && subtree_ranges[root.index()].contains(&start)
+            }) {
+                kinds[i] = *kind;
+            }
+        }
+        let mut flags = vec![0u16; n_types];
+        let mut mark_subtree = |root: Option<NodeIndex>, flag: u16| {
+            let Some(root) = root else { return };
+            if root.index() >= dfs_children.len() {
+                return;
+            }
+            let mut stack = vec![root];
+            while let Some(t) = stack.pop() {
+                flags[t.index()] |= flag;
+                stack.extend(dfs_children[t.index()].iter().copied());
+            }
+        };
+        let ty_atom = self.root_kinds.iter().find(|(_, k)| *k == Kind::Atom).map(|(r, _)| *r).filter(|r| *r != NodeIndex::end());
+        let ty_movable = self.root_kinds.iter().find(|(_, k)| *k == Kind::Movable).map(|(r, _)| *r).filter(|r| *r != NodeIndex::end());
+        mark_subtree(ty_atom, tflags::ATOM);
+        mark_subtree(ty_movable, tflags::MOVABLE);
+        mark_subtree(self.ty_image, tflags::IMAGE);
+        mark_subtree(self.ty_dm_filter, tflags::DM_FILTER);
+        mark_subtree(self.ty_mutable_appearance, tflags::MUTABLE_APPEARANCE);
+        mark_subtree(self.ty_icon, tflags::ICON);
+        mark_subtree(self.ty_particles, tflags::PARTICLES);
+        mark_subtree(self.ty_pixloc, tflags::PIXLOC);
+        mark_subtree(self.ty_vector, tflags::VECTOR);
+        mark_subtree(self.ty_matrix, tflags::MATRIX);
+        mark_subtree(self.ty_savefile, tflags::SAVEFILE);
+        mark_subtree(self.ty_generator, tflags::GENERATOR);
+        mark_subtree(self.find_type("/exception"), tflags::EXCEPTION);
+        mark_subtree(self.find_type("/datum"), tflags::DATUM);
+        mark_subtree(self.find_type("/callee"), tflags::CALLEE);
+        (kinds, flags)
+    }
+
+    fn register_hot_type_metadata(&mut self, ty: &'static dm::objtree::Type) {
+        for (k, var) in &ty.vars {
+            let sym = self.syms.intern(k.as_str());
+            if var
+                .declaration
+                .as_ref()
+                .is_some_and(|decl| decl.var_type.flags.is_static())
+            {
+                self.static_member_names.insert(sym);
+            }
+        }
+        for (k, pv) in &ty.procs {
+            let sym = self.syms.intern(k.as_str());
+            if pv
+                .value
+                .iter()
+                .any(|v| v.code.is_none() && v.location.is_builtins())
+            {
+                self.builtin_method_names.insert(sym);
+            }
+            if !pv.value.is_empty() {
+                self.member_proc_names.insert(sym);
+            }
+            if pv
+                .value
+                .iter()
+                .any(|v| v.code.is_some() || !v.location.is_builtins())
+            {
+                self.user_proc_names.insert(sym);
+                if k.as_str() == "operator\"\"" {
+                    self.any_op_stringify = true;
+                }
+                if k.as_str().starts_with("operator") {
+                    self.any_op_overload = true;
+                }
+            }
+        }
+    }
+
+    /// Phase 1 atomic pre-validation for dynamic type-tree mutations (zero VM state changes).
+    pub(crate) fn validate_hot_type_batch(&self, batch: &HotTypeBatch) -> Result<(), Vec<String>> {
+        if batch.is_empty() {
+            return Ok(());
+        }
+        let mut errors = Vec::new();
+        let base = self.total_type_count();
+
+        // 1. Validate removals and protect builtin roots.
+        let mut removed_set: HashSet<NodeIndex> = HashSet::default();
+        for rem in &batch.removes {
+            if is_protected_builtin_type_path(&rem.path) {
+                let disp = if rem.path.is_empty() { "/" } else { rem.path.as_str() };
+                errors.push(format!("cannot remove builtin root type {disp}"));
+                continue;
+            }
+            match self.find_type(&rem.path) {
+                None => errors.push(format!("cannot remove unknown type {}", rem.path)),
+                Some(idx) => {
+                    if !removed_set.insert(idx) {
+                        errors.push(format!("duplicate remove for type {}", rem.path));
+                    }
+                }
+            }
+        }
+
+        // 2. Stage additions with virtual indices and validate uniqueness.
+        let mut staged_adds: HashMap<&str, NodeIndex> = HashMap::default();
+        for (k, add) in batch.adds.iter().enumerate() {
+            if add.path.is_empty() || is_protected_builtin_type_path(&add.path) {
+                let disp = if add.path.is_empty() { "/" } else { add.path.as_str() };
+                errors.push(format!("cannot hot-add builtin root type {disp}"));
+                continue;
+            }
+            if staged_adds.contains_key(add.path.as_str()) {
+                errors.push(format!("duplicate add for type {}", add.path));
+                continue;
+            }
+            if let Some(existing) = self.find_type(&add.path) {
+                if !removed_set.contains(&existing) {
+                    errors.push(format!("type {} already exists", add.path));
+                    continue;
+                }
+            }
+            staged_adds.insert(add.path.as_str(), NodeIndex::new(base + k));
+        }
+
+        let resolve_post = |path: &str| -> Option<NodeIndex> {
+            if let Some(&idx) = staged_adds.get(path) {
+                return Some(idx);
+            }
+            self.find_type(path).filter(|idx| !removed_set.contains(idx))
+        };
+
+        // 3. Validate add parents (lexical and inheritance).
+        for add in &batch.adds {
+            if resolve_post(&add.parent_path).is_none() {
+                errors.push(format!(
+                    "new type {} has missing lexical parent {}",
+                    add.path,
+                    if add.parent_path.is_empty() { "/" } else { add.parent_path.as_str() }
+                ));
+            }
+            if let Some(pt_path) = add.parent_type_path.as_deref() {
+                if resolve_post(pt_path).is_none() {
+                    errors.push(format!(
+                        "new type {} has missing parent_type {pt_path}",
+                        add.path
+                    ));
+                }
+            }
+        }
+
+        // 4. Validate reparents and protect builtin roots.
+        let mut reparent_map: HashMap<NodeIndex, NodeIndex> = HashMap::default();
+        for rep in &batch.reparents {
+            if is_protected_builtin_type_path(&rep.path) {
+                let disp = if rep.path.is_empty() { "/" } else { rep.path.as_str() };
+                errors.push(format!("cannot reparent builtin root type {disp}"));
+                continue;
+            }
+            let Some(ty) = self.find_type(&rep.path) else {
+                errors.push(format!("cannot reparent unknown type {}", rep.path));
+                continue;
+            };
+            if removed_set.contains(&ty) {
+                errors.push(format!("cannot reparent removed type {}", rep.path));
+                continue;
+            }
+            let new_parent = match rep.new_parent_path.as_deref() {
+                Some(p) => match resolve_post(p) {
+                    Some(pidx) => pidx,
+                    None => {
+                        errors.push(format!(
+                            "reparenting {} to missing or removed parent {p}",
+                            rep.path
+                        ));
+                        continue;
+                    }
+                },
+                None => NodeIndex::end(),
+            };
+            if reparent_map.insert(ty, new_parent).is_some() {
+                errors.push(format!("duplicate reparent for type {}", rep.path));
+            }
+        }
+
+        if !errors.is_empty() {
+            return Err(errors);
+        }
+
+        // 5. Simulate full post-batch parent_types graph and check surviving children + acyclicity.
+        let new_total = base + batch.adds.len();
+        let mut sim_parents = Vec::with_capacity(new_total);
+        sim_parents.extend_from_slice(&self.caches.parent_types);
+        for add in &batch.adds {
+            let p = add
+                .parent_type_path
+                .as_deref()
+                .and_then(&resolve_post)
+                .unwrap_or(NodeIndex::end());
+            sim_parents.push(p);
+        }
+        for (&ty, &new_p) in &reparent_map {
+            sim_parents[ty.index()] = new_p;
+        }
+
+        for idx in 0..base {
+            let ni = NodeIndex::new(idx);
+            if self.is_type_removed(ni) || removed_set.contains(&ni) {
+                continue;
+            }
+            let p = sim_parents[idx];
+            if p != NodeIndex::end() && (self.is_type_removed(p) || removed_set.contains(&p)) {
+                errors.push(format!(
+                    "cannot remove type {} while live subtype {} still inherits from it",
+                    self.type_path(p),
+                    self.type_path(ni)
+                ));
+            }
+        }
+
+        let mut visit_state = vec![0u8; new_total]; // 0 = unvisited, 1 = visiting, 2 = done
+        let mut path_buf = Vec::new();
+        for start in 0..new_total {
+            if visit_state[start] != 0 {
+                continue;
+            }
+            path_buf.clear();
+            let mut cur = start;
+            loop {
+                if visit_state[cur] == 1 {
+                    let name = if cur < base {
+                        self.type_path(NodeIndex::new(cur))
+                    } else {
+                        batch.adds[cur - base].path.as_str()
+                    };
+                    errors.push(format!("parent_type cycle detected involving {name}"));
+                    break;
+                }
+                if visit_state[cur] == 2 {
+                    break;
+                }
+                visit_state[cur] = 1;
+                path_buf.push(cur);
+                let p = sim_parents[cur];
+                if p == NodeIndex::end() {
+                    break;
+                }
+                cur = p.index();
+            }
+            for &node in &path_buf {
+                visit_state[node] = 2;
+            }
+        }
+
+        if !errors.is_empty() {
+            return Err(errors);
+        }
+
+        // 6. Cross-Kind / Cross-tflags / Cross-native-backing safety gate on reparents.
+        if !reparent_map.is_empty() {
+            let mut sim_roots = Vec::new();
+            let mut sim_children = vec![Vec::new(); new_total];
+            for i in 0..new_total {
+                let p = sim_parents[i];
+                if p == NodeIndex::end() {
+                    sim_roots.push(NodeIndex::new(i));
+                } else {
+                    sim_children[p.index()].push(NodeIndex::new(i));
+                }
+            }
+            let mut sim_ranges = vec![0u32..0u32; new_total];
+            let mut visits: Vec<(NodeIndex, bool)> =
+                sim_roots.into_iter().map(|r| (r, false)).collect();
+            let mut next = 0u32;
+            while let Some((ty, exiting)) = visits.pop() {
+                let i = ty.index();
+                if exiting {
+                    sim_ranges[i].end = next;
+                } else {
+                    sim_ranges[i].start = next;
+                    next += 1;
+                    visits.push((ty, true));
+                    visits.extend(sim_children[i].iter().map(|&c| (c, false)));
+                }
+            }
+            let (sim_kinds, sim_tflags) =
+                self.compute_kinds_and_flags(new_total, &sim_children, &sim_ranges);
+
+            // Also track native-backed roots without dedicated `tflags` bits.
+            let extra_roots: [Option<NodeIndex>; 5] = [
+                self.ty_database,
+                self.ty_regex,
+                self.ty_sound,
+                self.find_type("/list"),
+                self.find_type("/alist"),
+            ];
+            let native_mask_in = |idx: usize, ranges: &[std::ops::Range<u32>]| -> u8 {
+                let start = ranges[idx].start;
+                let mut m = 0u8;
+                for (bit, root) in extra_roots.iter().enumerate() {
+                    if let Some(r) = root {
+                        if r.index() < ranges.len() && ranges[r.index()].contains(&start) {
+                            m |= 1u8 << bit;
+                        }
+                    }
+                }
+                m
+            };
+
+            let mut changed_kind_or_flags: HashSet<NodeIndex> = HashSet::default();
+            for idx in 0..base {
+                let old_mask = native_mask_in(idx, &self.caches.subtree_ranges);
+                let new_mask = native_mask_in(idx, &sim_ranges);
+                if sim_kinds[idx] != self.caches.kinds[idx]
+                    || sim_tflags[idx] != self.type_flags[idx]
+                    || new_mask != old_mask
+                {
+                    changed_kind_or_flags.insert(NodeIndex::new(idx));
+                }
+            }
+
+            if !changed_kind_or_flags.is_empty() {
+                let mut live_counts: HashMap<NodeIndex, usize> = HashMap::default();
+                for (_, o) in self.objs.iter_live() {
+                    if changed_kind_or_flags.contains(&o.ty) {
+                        *live_counts.entry(o.ty).or_insert(0) += 1;
+                    }
+                }
+                #[cfg(test)]
+                for o in self.test_high_objs.values() {
+                    if changed_kind_or_flags.contains(&o.ty) {
+                        *live_counts.entry(o.ty).or_insert(0) += 1;
+                    }
+                }
+                if !live_counts.is_empty() {
+                    let mut items: Vec<(NodeIndex, usize)> = live_counts.into_iter().collect();
+                    items.sort_by_key(|(ty, _)| self.type_path(*ty));
+                    for (ty, count) in items {
+                        errors.push(format!(
+                            "reparenting {} changes runtime kind/flags while {count} live instance(s) exist",
+                            self.type_path(ty)
+                        ));
+                    }
+                    return Err(errors);
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Phase 2 atomic apply of a pre-validated dynamic type-tree batch.
+    pub(crate) fn apply_hot_type_batch(&mut self, batch: HotTypeBatch) -> HotTypeApplyReport {
+        if batch.is_empty() {
+            return HotTypeApplyReport::default();
+        }
+        let mut report = HotTypeApplyReport::default();
+
+        // 1. Tombstone removed types first (keeping `parent_types[idx]` intact for live instances).
+        for rem in batch.removes {
+            let Some(idx) = self.find_type(&rem.path) else {
+                continue;
+            };
+            let path_static = self.ty(idx).path.as_str();
+            self.caches.type_by_path.remove(path_static);
+            self.removed_types.insert(idx);
+            report.removed.push((idx, path_static));
+        }
+
+        // 2. Two-phase allocation for added / re-added types (always fresh `NodeIndex`).
+        if !batch.adds.is_empty() {
+            let base = self.total_type_count();
+            let mut staged: HashMap<String, NodeIndex> = HashMap::default();
+            staged.reserve(batch.adds.len());
+            for (k, add) in batch.adds.iter().enumerate() {
+                staged.insert(add.path.clone(), NodeIndex::new(base + k));
+            }
+            let resolve = |path: &str, type_by_path: &HashMap<&'static str, NodeIndex>| -> Option<NodeIndex> {
+                staged
+                    .get(path)
+                    .copied()
+                    .or_else(|| type_by_path.get(path).copied())
+            };
+            let root_idx = self.tree.root().index();
+            for (k, add) in batch.adds.into_iter().enumerate() {
+                let new_idx = NodeIndex::new(base + k);
+                let parent_path_idx =
+                    resolve(&add.parent_path, &self.caches.type_by_path).unwrap_or(root_idx);
+                let parent_type_idx = add
+                    .parent_type_path
+                    .as_deref()
+                    .and_then(|p| resolve(p, &self.caches.type_by_path))
+                    .unwrap_or(NodeIndex::end());
+                let mut detached = add.ty.clone_detached(parent_path_idx, parent_type_idx);
+                detached.compact_for_runtime();
+                let leaked: &'static dm::objtree::Type = Box::leak(Box::new(detached));
+                self.hot_types.push(leaked);
+                self.caches.parent_types.push(parent_type_idx);
+                self.caches.type_by_path.insert(leaked.path.as_str(), new_idx);
+                self.register_hot_type_metadata(leaked);
+                report.added.push((new_idx, leaked.path.as_str()));
+            }
+        }
+
+        // 3. Apply reparents (may target existing live types OR newly added types from step 2).
+        let mut reparented_roots = Vec::with_capacity(batch.reparents.len());
+        for rep in batch.reparents {
+            let Some(ty) = self.find_type(&rep.path) else {
+                continue;
+            };
+            let new_parent = rep
+                .new_parent_path
+                .as_deref()
+                .and_then(|p| self.find_type(p))
+                .unwrap_or(NodeIndex::end());
+            self.caches.parent_types[ty.index()] = new_parent;
+            reparented_roots.push(ty);
+            report.reparented.push((ty, self.ty(ty).path.as_str()));
+        }
+
+        // 4. Rebuild topology caches, invalidate bytecode/JIT/ICs, and swap reparented defaults.
+        self.rebuild_type_topology(&reparented_roots);
+        report
+    }
+
+    /// Rebuild all derived type-topology structures and invalidate caches after type mutations.
+    pub(crate) fn rebuild_type_topology(&mut self, reparented_roots: &[NodeIndex]) {
+        self.type_tree_epoch = self.type_tree_epoch.wrapping_add(1);
+        let n_types = self.total_type_count();
+        let root_idx = self.tree.root().index();
+
+        // Build full DFS children (live + tombstoned) and live-only children (`caches.children`).
+        let mut dfs_roots = Vec::new();
+        let mut dfs_children = vec![Vec::new(); n_types];
+        let mut live_children = vec![Vec::new(); n_types];
+        for i in 0..n_types {
+            let idx = NodeIndex::new(i);
+            let is_live = !self.is_type_removed(idx);
+            match self.parent_type_of(idx) {
+                Some(p) => {
+                    dfs_children[p.index()].push(idx);
+                    if is_live && !self.is_type_removed(p) {
+                        live_children[p.index()].push(idx);
+                    }
+                }
+                None => dfs_roots.push(idx),
+            }
+        }
+        self.caches.children = live_children;
+
+        // Preorder DFS over both live AND tombstoned nodes so live instances of tombstoned
+        // types continue to satisfy `istype(obj, /surviving/ancestor)` and layouts stay exact.
+        self.caches.subtree_ranges = vec![0..0; n_types];
+        self.caches.method_layout = vec![root_idx; n_types];
+        self.caches.declaration_layout = vec![root_idx; n_types];
+        let mut visits: Vec<(NodeIndex, bool)> =
+            dfs_roots.into_iter().map(|r| (r, false)).collect();
+        let mut next = 0u32;
+        while let Some((ty, exiting)) = visits.pop() {
+            let i = ty.index();
+            if exiting {
+                self.caches.subtree_ranges[i].end = next;
+            } else {
+                let parent = self.parent_type_of(ty);
+                let has_own_procs = !self.ty(ty).procs.is_empty() || self.hot_proc_types.contains(&ty);
+                self.caches.method_layout[i] = parent
+                    .filter(|_| !has_own_procs)
+                    .map_or(ty, |p| self.caches.method_layout[p.index()]);
+                let has_own_decl = self.ty(ty).vars.values().any(|v| v.declaration.is_some())
+                    || self.hot_var_types.contains(&ty);
+                self.caches.declaration_layout[i] = parent
+                    .filter(|_| !has_own_decl)
+                    .map_or(ty, |p| self.caches.declaration_layout[p.index()]);
+                self.caches.subtree_ranges[i].start = next;
+                next += 1;
+                visits.push((ty, true));
+                visits.extend(dfs_children[i].iter().map(|&c| (c, false)));
+            }
+        }
+
+        // Recompute dense runtime Kinds and tflags.
+        let (kinds, flags) =
+            self.compute_kinds_and_flags(n_types, &dfs_children, &self.caches.subtree_ranges);
+        self.caches.kinds = kinds;
+        self.type_flags = flags;
+
+        // Clear derived caches.
+        self.caches.subtypes.get_mut().clear();
+        self.caches.ast_paths.get_mut().clear();
+        self.caches.procs.get_mut().clear();
+        self.caches.statics.get_mut().clear();
+        self.caches.decl_types.get_mut().clear();
+        self.caches.initial_literals.clear();
+        self.caches.inherited_literals.clear();
+        self.caches.verb_settings.get_mut().clear();
+        self.caches.type_verbs.get_mut().clear();
+        self.caches.resolved_verbs.get_mut().clear();
+        *self.caches.proc_names.get_mut() = None;
+        self.caches.view_pass = None;
+        self.proc_dispatch.clear();
+        self.proc_dispatch_l1.fill((u32::MAX, 0, 0));
+        self.no_wait_cache.clear();
+        self.del_may_sleep_cache.clear();
+        self.builtin_overridden.clear();
+        self.world_tick_cache = None;
+        self.stat_defined = None;
+        self.var_inits.clear();
+        self.type_defaults.clear();
+        self.caches.synthesized_name_types.clear();
+        self.clear_vm_vars_caches();
+
+        // Invalidate ALL compiled bytecode, inline caches, parent_entry, and JIT tiers safely
+        // (including suspended coroutines in `frame_stack` and queued spawns).
+        for cp in self.compiled_procs.values().flatten() {
+            cp.clear_all_call_ics();
+        }
+        for entry in &self.proc_entries {
+            if let Some(cp) = &entry.compiled {
+                cp.clear_all_call_ics();
+            }
+        }
+        for s in &self.spawns {
+            if let Some((cp, _)) = &s.compiled {
+                cp.clear_all_call_ics();
+            }
+        }
+        for s in &self.same_tick_spawns {
+            if let Some((cp, _)) = &s.compiled {
+                cp.clear_all_call_ics();
+            }
+        }
+        for live in &self.frame_stack {
+            // SAFETY: `frame_stack` only retains live/suspended frames, and
+            // `rebuild_type_topology` runs between ticks on the world thread.
+            let frame = unsafe { &*live.ptr };
+            if let Some(cp) = &frame.cproc {
+                cp.clear_all_call_ics();
+            }
+        }
+        self.invalidate_all_jit();
+        if !crate::compiled_cache::ast_pruning_enabled() {
+            self.compiled_procs.clear();
+            for entry in &mut self.proc_entries {
+                entry.stale = true;
+            }
+        }
+
+        // Swap live defaults on all reparented subtrees (including any tombstoned descendants).
+        if !reparented_roots.is_empty() {
+            let mut reparented_subtree: HashSet<NodeIndex> = HashSet::default();
+            let mut stack: Vec<NodeIndex> = reparented_roots.to_vec();
+            while let Some(t) = stack.pop() {
+                if reparented_subtree.insert(t) {
+                    stack.extend(dfs_children[t.index()].iter().copied());
+                }
+            }
+            self.apply_hot_var_heap_swap(&reparented_subtree);
+        }
+    }
+
     pub(crate) fn hot_var_initial_value(
         &mut self,
         value: &'static dm::objtree::VarValue,
@@ -214,27 +831,30 @@ impl Vm {
     }
 
     pub(crate) fn can_install_hot_var(&self, patch: &HotVarPatch) -> bool {
+        let Some(ty) = patch.target.resolve(self) else {
+            return false;
+        };
         let Some(kind) = classify_hot_var_value(&patch.value) else {
             return false;
         };
         let root = self.tree.root().index();
-        if patch.ty == root {
+        if ty == root {
             return true;
         }
         let sym = self.sym_opt(&patch.name);
         if !patch.is_static && matches!(kind, HotVarKind::EmptyList) {
             if let Some(s) = sym {
-                if self.is_special_list_var_sym(self.kind_of_type(patch.ty), patch.ty, s) {
+                if self.is_special_list_var_sym(self.kind_of_type(ty), ty, s) {
                     return false;
                 }
             }
         }
-        let existing_static = self.static_owner_uncached(patch.ty, &patch.name);
+        let existing_static = self.static_owner_uncached(ty, &patch.name);
         if existing_static.is_some() && !patch.is_static {
             return false;
         }
         if patch.is_static && existing_static.is_none() {
-            let mut cur = Some(patch.ty);
+            let mut cur = Some(ty);
             while let Some(t) = cur.filter(|&t| t != root) {
                 if let Some(s) = sym {
                     if !self.hot_var_types.is_empty() && self.hot_var_types.contains(&t) {
@@ -248,11 +868,11 @@ impl Vm {
                 if self.ty(t).vars.contains_key(&patch.name) {
                     return false;
                 }
-                cur = self.ty(t).parent_type_index();
+                cur = self.parent_type_of(t);
             }
         }
-        for &sub in self.subtypes_of(patch.ty).iter() {
-            if sub == patch.ty {
+        for &sub in self.subtypes_of(ty).iter() {
+            if sub == ty {
                 continue;
             }
             if let Some(s) = sym {
@@ -278,21 +898,22 @@ impl Vm {
     }
 
     pub(crate) fn recompute_declaration_layout(&mut self) {
-        let mut stack: Vec<NodeIndex> = self
-            .tree
-            .iter_types()
-            .filter(|ty| ty.parent_type_index().is_none())
-            .map(|ty| ty.index())
-            .collect();
+        let n_types = self.total_type_count();
+        if self.caches.declaration_layout.len() != n_types {
+            self.caches
+                .declaration_layout
+                .resize(n_types, self.tree.root().index());
+        }
+        let (mut stack, dfs_children) = self.build_dfs_children();
         while let Some(ty) = stack.pop() {
             let i = ty.index();
-            let parent = self.tree[ty].parent_type_index();
-            let has_decl = self.tree[ty].vars.values().any(|v| v.declaration.is_some())
+            let parent = self.parent_type_of(ty);
+            let has_decl = self.ty(ty).vars.values().any(|v| v.declaration.is_some())
                 || self.hot_var_types.contains(&ty);
             self.caches.declaration_layout[i] = parent
                 .filter(|_| !has_decl)
                 .map_or(ty, |p| self.caches.declaration_layout[p.index()]);
-            stack.extend(self.caches.children[i].iter().copied());
+            stack.extend(dfs_children[i].iter().copied());
         }
     }
 
@@ -358,7 +979,9 @@ impl Vm {
             if !self.can_install_hot_var(&patch) {
                 continue;
             }
-            let ty = patch.ty;
+            let Some(ty) = patch.target.resolve(self) else {
+                continue;
+            };
             let sym = self.intern(&patch.name);
             let is_static = patch.is_static;
             let decl_type_path = patch.decl_type_path;
@@ -409,6 +1032,12 @@ impl Vm {
                     self.caches.initial_literals.remove(&(sub, sym));
                     stale_proc_types.insert(sub);
                 }
+                for &rem in &self.removed_types {
+                    if self.is_subtype(rem, ty) {
+                        self.caches.initial_literals.remove(&(rem, sym));
+                        stale_proc_types.insert(rem);
+                    }
+                }
                 installed += 1;
                 continue;
             }
@@ -429,6 +1058,14 @@ impl Vm {
                 affected_types.insert(sub);
                 if shadows_global {
                     stale_proc_types.insert(sub);
+                }
+            }
+            for &rem in &self.removed_types {
+                if self.is_subtype(rem, ty) {
+                    affected_types.insert(rem);
+                    if shadows_global {
+                        stale_proc_types.insert(rem);
+                    }
                 }
             }
             installed += 1;
@@ -455,6 +1092,32 @@ impl Vm {
     }
 
     pub(crate) fn transfer_hot_state_from(&mut self, prev: &mut Vm) {
+        if !prev.hot_types.is_empty() || !prev.removed_types.is_empty() || prev.type_tree_epoch != 0 {
+            let boot_len = self.tree.type_count();
+            let prev_hot_types = std::mem::take(&mut prev.hot_types);
+            let prev_removed = std::mem::take(&mut prev.removed_types);
+            let prev_parents = std::mem::take(&mut prev.caches.parent_types);
+            let prev_type_by_path = std::mem::take(&mut prev.caches.type_by_path);
+            let mut reparented_roots = Vec::new();
+            for i in 0..boot_len.min(prev_parents.len()) {
+                let boot_p = self.tree[NodeIndex::new(i)]
+                    .parent_type_index()
+                    .unwrap_or(NodeIndex::end());
+                if prev_parents[i] != boot_p {
+                    reparented_roots.push(NodeIndex::new(i));
+                }
+            }
+            self.hot_types = prev_hot_types;
+            self.removed_types = prev_removed;
+            self.caches.parent_types = prev_parents;
+            self.caches.type_by_path = prev_type_by_path;
+            let hot_snapshot: Vec<&'static dm::objtree::Type> = self.hot_types.clone();
+            for ty in hot_snapshot {
+                self.register_hot_type_metadata(ty);
+            }
+            self.rebuild_type_topology(&reparented_roots);
+        }
+
         self.hot_procs = std::mem::take(&mut prev.hot_procs);
         self.hot_statics = std::mem::take(&mut prev.hot_statics);
         self.hot_static_names = std::mem::take(&mut prev.hot_static_names);
@@ -543,18 +1206,31 @@ impl Vm {
         value: &dm::objtree::VarValue,
         decl_ty: Option<NodeIndex>,
     ) -> Option<crate::value::EmptyListInitializer> {
-        let list_ty = self.tree.find("/list");
+        let list_ty = self.find_type("/list");
+        let builtin_list_new = list_ty.is_some_and(|lt| {
+            self.find_proc(lt, "New")
+                .and_then(|(owner, idx)| self.active_proc_at(owner, idx, "New"))
+                .is_none_or(|p| p.location.is_builtins())
+        });
         let initializer = empty_list_initializer(
             value,
-            list_ty.is_some_and(|t| decl_ty == Some(t.index())),
-            list_ty.is_some_and(|t| t.get_proc("New").is_none_or(|p| p.is_builtin())),
+            list_ty.is_some_and(|t| decl_ty == Some(t)),
+            builtin_list_new,
         )?;
+        if crate::vm_exec::is_special_field_sym(sym) {
+            return None;
+        }
         // Built-in fields can have attached list behavior or native readers.
-        (!crate::vm_exec::is_special_field_sym(sym)
-            && self.tree.find(self.type_path(ty))
-                .and_then(|t| t.get_var_declaration(self.sym_str(sym)))
-                .is_some_and(|d| !d.location.is_builtins() && !d.var_type.flags.is_static()))
-            .then_some(initializer)
+        let name = self.sym_str(sym);
+        let mut cur = Some(ty);
+        let user_non_static_decl = loop {
+            let Some(t) = cur else { break false };
+            if let Some(d) = self.ty(t).vars.get(name).and_then(|v| v.declaration.as_ref()) {
+                break !d.location.is_builtins() && !d.var_type.flags.is_static();
+            }
+            cur = self.parent_type_of(t);
+        };
+        user_non_static_decl.then_some(initializer)
     }
 
     /// The caller's `try` does not catch errors in `body`, it only keeps them out of the log
@@ -917,7 +1593,7 @@ impl Vm {
         let root = self.tree.root().index();
         let is_atom = self.has_type_flag(ty, tflags::ATOM);
         if ty != root && self.ty(ty).vars.is_empty() && !self.hot_var_types.contains(&ty) {
-            if let Some(parent) = self.ty(ty).parent_type_index() {
+            if let Some(parent) = self.parent_type_of(ty) {
                 if parent != root {
                     let res = self.var_inits(parent);
                     // Only share parent defaults directly for atoms when the
@@ -955,7 +1631,7 @@ impl Vm {
                     }
                 }
             }
-            walk = self.ty(t).parent_type_index();
+            walk = self.parent_type_of(t);
         }
         // Root-level vars are globals, not instance vars of every type.
         while let Some(t) = cur.filter(|t| *t != root) {
@@ -1029,7 +1705,7 @@ impl Vm {
                     list.push(VarInit { name: s, value: &var.value, decl_ty, lazy_empty_list });
                 }
             }
-            cur = tyv.parent_type_index();
+            cur = self.parent_type_of(t);
         }
         let flags = self.type_flags.get(ty.index()).copied().unwrap_or(0);
         if is_atom || flags & tflags::IMAGE != 0 {
@@ -1092,7 +1768,7 @@ impl Vm {
                     }
                 }
                 if alpha.is_some() { break 'types; }
-                current = self.ty(t).parent_type_index();
+                current = self.parent_type_of(t);
             }
             if !list.iter().any(|vi| vi.name == sym::COLOR) {
                 if let Some(original @ Value::Text(_)) = defaults.get(&sym::COLOR) {
@@ -1367,7 +2043,7 @@ impl Vm {
     fn read_type_var_default(&mut self, ty: NodeIndex, sym: Sym, initial: bool) -> RtResult<Option<Value>> {
         match sym {
             sym::TYPE => return Ok(Some(Value::Path(ty))),
-            sym::PARENT_TYPE => return Ok(Some(self.ty(ty).parent_type_index().map(Value::Path).unwrap_or(Value::Null))),
+            sym::PARENT_TYPE => return Ok(Some(self.parent_type_of(ty).map(Value::Path).unwrap_or(Value::Null))),
             _ => {}
         }
         if let Some(value) = self.caches.initial_literals.get(&(ty, sym)) {
@@ -1449,7 +2125,7 @@ impl Vm {
                 }
                 return Ok(Some(value));
             }
-            cur = self.ty(t).parent_type_index();
+            cur = self.parent_type_of(t);
         }
         self.caches.initial_literals.insert((ty, sym), None);
         Ok(None)
@@ -1661,7 +2337,7 @@ impl Vm {
             if let Some(decl) = self.ty(t).vars.get(name).and_then(|v| v.declaration.as_ref()) {
                 return decl.var_type.flags.is_const();
             }
-            cur = self.ty(t).parent_type_index();
+            cur = self.parent_type_of(t);
         }
         false
     }

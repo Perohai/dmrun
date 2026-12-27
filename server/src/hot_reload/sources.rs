@@ -1,7 +1,10 @@
 //! Match fragments by source file and override order on the fast path, and
 //! escalate to a background full-tree structural diff when macros, includes,
 //! vars, or proc layouts change.
-use crate::interp::{HotProcChainPatch, HotVarPatch};
+use crate::interp::{
+    HotProcChainPatch, HotTypeAdd, HotTypeBatch, HotTypeRemove, HotTypeReparent, HotTypeTarget,
+    HotVarPatch,
+};
 use dm::{
     ast::{
         Block, Case, Expression, Follow, Parameter, PathOp, ProcDeclKind, Statement, Term, UnaryOp,
@@ -54,6 +57,7 @@ pub(super) struct FullDiffResult {
     pub slot_patches: Vec<Patch>,
     pub chain_patches: Vec<HotProcChainPatch>,
     pub var_patches: Vec<HotVarPatch>,
+    pub type_patches: HotTypeBatch,
     pub needs_reboot: Vec<String>,
     pub new_source_files: Vec<PathBuf>,
     pub structural_reloaded: bool,
@@ -62,6 +66,7 @@ pub(super) struct FullDiffResult {
 
 #[derive(Default)]
 struct Layout {
+    types: HashSet<String>,
     procs: HashMap<(String, String), Vec<usize>>,
     vars: HashSet<(String, String)>,
     var_values: HashSet<(String, String)>,
@@ -71,7 +76,8 @@ struct BaselineSnapshot {
     context: Context,
     active_tree: Option<ObjectTree>,
     history: crate::compiled_cache::BootHistory,
-    dirty_since_baseline: HashSet<(NodeIndex, String)>,
+    dirty_since_baseline: HashSet<(String, String)>,
+    tombstoned_boot_paths: HashSet<String>,
 }
 
 pub(super) struct Sources {
@@ -82,7 +88,8 @@ pub(super) struct Sources {
     defines: Vec<(String, String)>,
     history: crate::compiled_cache::BootHistory,
     layouts: Option<HashMap<FileId, Layout>>,
-    dirty_since_baseline: HashSet<(NodeIndex, String)>,
+    dirty_since_baseline: HashSet<(String, String)>,
+    tombstoned_boot_paths: HashSet<String>,
     pending_rollback: Option<(Arc<AtomicU8>, BaselineSnapshot)>,
 }
 
@@ -103,12 +110,20 @@ impl Sources {
             history,
             layouts: None,
             dirty_since_baseline: HashSet::new(),
+            tombstoned_boot_paths: HashSet::new(),
             pending_rollback: None,
         }
     }
 
     fn baseline_tree(&self) -> &ObjectTree {
         self.active_tree.as_ref().unwrap_or(self.world)
+    }
+
+    fn live_boot_owner(&self, path: &str) -> Option<dm::objtree::TypeRef<'static>> {
+        if self.tombstoned_boot_paths.contains(path) {
+            return None;
+        }
+        self.world.find(path)
     }
 
     /// Reconcile any in-flight structural commit with the main thread's atomic
@@ -127,6 +142,7 @@ impl Sources {
                 self.active_tree = prev.active_tree;
                 self.history = prev.history;
                 self.dirty_since_baseline = prev.dirty_since_baseline;
+                self.tombstoned_boot_paths = prev.tombstoned_boot_paths;
                 self.layouts = None;
             }
             _ => {}
@@ -145,6 +161,13 @@ impl Sources {
         let mut files = HashMap::<_, Layout>::new();
         for ty in tree.iter_types() {
             let path = ty.get().path.as_str();
+            if !ty.is_root() && !ty.get().location.is_builtins() {
+                files
+                    .entry(ty.get().location.file)
+                    .or_default()
+                    .types
+                    .insert(path.to_owned());
+            }
             for (name, proc) in &ty.get().procs {
                 for (i, value) in proc
                     .value
@@ -259,18 +282,20 @@ impl Sources {
 
         let mut slot_patches = Vec::new();
         let mut chain_patches = Vec::new();
+        let mut seen_types = HashSet::new();
         let mut seen_vars = HashSet::new();
         let mut seen_var_values = HashSet::new();
         let mut seen_procs = HashSet::new();
 
         for ty in tree.iter_types() {
             let path_str = ty.get().path.as_str();
-            let Some(boot_owner) = self.world.find(path_str) else {
-                return Ok(ParseOutcome::NeedsFullTreeDiff);
-            };
+            if !ty.is_root() && ty.get().location.file == id {
+                seen_types.insert(path_str.to_owned());
+            }
             let Some(base_owner) = baseline.find(path_str) else {
                 return Ok(ParseOutcome::NeedsFullTreeDiff);
             };
+            let boot_owner = self.live_boot_owner(path_str);
 
             for (name, var) in &ty.get().vars {
                 let name_str = name.as_str();
@@ -354,20 +379,21 @@ impl Sources {
                     return Ok(ParseOutcome::NeedsFullTreeDiff);
                 }
 
-                let boot_proc = boot_owner.get().procs.get_key_value(name.as_str());
+                let boot_proc = boot_owner.and_then(|bo| bo.get().procs.get_key_value(name.as_str()));
                 if let Some((stable_name, _)) =
                     boot_proc.filter(|(_, p)| p.value.len() == base_proc.value.len())
                 {
                     let stable_name = stable_name.as_str();
+                    let boot_idx = boot_owner.unwrap().index();
                     for (&idx, value) in indices.iter().zip(values) {
-                        slot_patches.push((boot_owner.index(), idx, stable_name, value.clone()));
+                        slot_patches.push((boot_idx, idx, stable_name, value.clone()));
                     }
                 } else {
-                    // Hot-added proc or hot-extended chain from an earlier structural reload.
+                    // Hot-added type, re-added type, or hot-extended proc chain from an earlier structural reload.
                     if indices.len() != base_proc.value.len()
                         && self
                             .dirty_since_baseline
-                            .contains(&(boot_owner.index(), name.clone()))
+                            .contains(&(path_str.to_owned(), name.clone()))
                     {
                         return Ok(ParseOutcome::NeedsFullTreeDiff);
                     }
@@ -378,8 +404,12 @@ impl Sources {
                         }
                         merged[idx] = value.clone();
                     }
+                    let target = match boot_owner {
+                        Some(bo) => HotTypeTarget::Boot(bo.index()),
+                        None => HotTypeTarget::Path(path_str.to_owned()),
+                    };
                     chain_patches.push(HotProcChainPatch {
-                        ty: boot_owner.index(),
+                        target,
                         name: name.clone(),
                         values: merged,
                     });
@@ -387,7 +417,8 @@ impl Sources {
             }
         }
 
-        if layout.vars.iter().any(|k| !seen_vars.contains(k))
+        if layout.types.iter().any(|t| !seen_types.contains(t))
+            || layout.vars.iter().any(|k| !seen_vars.contains(k))
             || layout.var_values.iter().any(|k| !seen_var_values.contains(k))
             || layout.procs.keys().any(|k| !seen_procs.contains(k))
         {
@@ -395,11 +426,16 @@ impl Sources {
         }
 
         for (ty, _, name, _) in &slot_patches {
-            self.dirty_since_baseline.insert((*ty, (*name).to_owned()));
+            self.dirty_since_baseline
+                .insert((self.world[*ty].path.clone(), (*name).to_owned()));
         }
         for chain in &chain_patches {
+            let owner_path = match &chain.target {
+                HotTypeTarget::Boot(ty) => self.world[*ty].path.clone(),
+                HotTypeTarget::Path(p) => p.clone(),
+            };
             self.dirty_since_baseline
-                .insert((chain.ty, chain.name.clone()));
+                .insert((owner_path, chain.name.clone()));
         }
 
         Ok(ParseOutcome::Fast {
@@ -429,33 +465,68 @@ impl Sources {
         let baseline = self.baseline_tree();
         let mut slot_patches = Vec::new();
         let mut chain_patches = Vec::new();
-        let mut var_patches = Vec::new();
+        let mut var_patches: Vec<(usize, HotVarPatch)> = Vec::new();
+        let mut type_patches = HotTypeBatch::default();
+        let mut next_tombstoned_boot_paths = self.tombstoned_boot_paths.clone();
         let mut needs_reboot = Vec::new();
 
         // 1. Removed types.
         for base_ty in baseline.iter_types() {
             let path = base_ty.get().path.as_str();
             if new_tree.find(path).is_none() {
-                needs_reboot.push(format!("removed type {path}"));
+                if crate::interp::is_protected_builtin_type_path(path) {
+                    needs_reboot.push(format!("removed builtin type {path}"));
+                } else {
+                    type_patches.removes.push(HotTypeRemove {
+                        path: path.to_owned(),
+                    });
+                    if self.world.find(path).is_some() {
+                        next_tombstoned_boot_paths.insert(path.to_owned());
+                    }
+                }
             }
         }
 
         // 2. New types, parent_type changes, vars, and procs on surviving types.
         for new_ty in new_tree.iter_types() {
             let path = new_ty.get().path.as_str();
-            let Some(boot_ty) = self.world.find(path) else {
-                needs_reboot.push(format!("new type {path}"));
+            let Some(base_ty) = baseline.find(path) else {
+                if crate::interp::is_protected_builtin_type_path(path) {
+                    needs_reboot.push(format!("new builtin type {path}"));
+                    continue;
+                }
+                let ty_ref = new_ty.get();
+                let parent_path = if ty_ref.is_root() {
+                    String::new()
+                } else {
+                    ty_ref.parent_path_str().to_owned()
+                };
+                type_patches.adds.push(HotTypeAdd {
+                    path: path.to_owned(),
+                    parent_path,
+                    parent_type_path: new_ty.parent_type().map(|p| p.get().path.clone()),
+                    ty: ty_ref.clone_detached(NodeIndex::end(), NodeIndex::end()),
+                });
                 continue;
             };
-            let Some(base_ty) = baseline.find(path) else {
-                needs_reboot.push(format!("new type {path}"));
-                continue;
+
+            let boot_ty = self.live_boot_owner(path);
+            let target = match boot_ty {
+                Some(bt) => HotTypeTarget::Boot(bt.index()),
+                None => HotTypeTarget::Path(path.to_owned()),
             };
 
             let new_parent = new_ty.parent_type().map(|p| p.get().path.as_str());
             let base_parent = base_ty.parent_type().map(|p| p.get().path.as_str());
             if new_parent != base_parent {
-                needs_reboot.push(format!("changed {path}/parent_type"));
+                if crate::interp::is_protected_builtin_type_path(path) {
+                    needs_reboot.push(format!("changed {path}/parent_type"));
+                } else {
+                    type_patches.reparents.push(HotTypeReparent {
+                        path: path.to_owned(),
+                        new_parent_path: new_parent.map(str::to_owned),
+                    });
+                }
             }
 
             // 2a. Removed vars on this type.
@@ -567,14 +638,17 @@ impl Sources {
                     ));
                     continue;
                 };
-                var_patches.push(HotVarPatch {
-                    ty: boot_ty.index(),
-                    name: name.clone(),
-                    is_static: new_is_static,
-                    is_new,
-                    value: normalized,
-                    decl_type_path: new_decl_type_path,
-                });
+                var_patches.push((
+                    type_depth(&new_tree, new_ty.index()),
+                    HotVarPatch {
+                        target: target.clone(),
+                        name: name.clone(),
+                        is_static: new_is_static,
+                        is_new,
+                        value: normalized,
+                        decl_type_path: new_decl_type_path,
+                    },
+                ));
             }
 
             // 2c. Removed procs on this type.
@@ -601,7 +675,7 @@ impl Sources {
                     continue;
                 }
                 let base_proc = base_ty.get().procs.get(name);
-                let boot_proc = boot_ty.get().procs.get_key_value(name);
+                let boot_proc = boot_ty.and_then(|bt| bt.get().procs.get_key_value(name));
 
                 if let Some(base_proc) = base_proc {
                     let decl_sig = |p: &TypeProc| p.declaration.as_ref().map(|d| (d.kind, d.flags));
@@ -627,7 +701,7 @@ impl Sources {
 
                 let is_dirty = self
                     .dirty_since_baseline
-                    .contains(&(boot_ty.index(), name.clone()));
+                    .contains(&(path.to_owned(), name.clone()));
                 let same_as_base = base_proc.is_some_and(|bp| {
                     bp.value.len() == new_vals.len()
                         && bp
@@ -640,26 +714,28 @@ impl Sources {
                     continue;
                 }
 
-                if boot_len > 0 && new_vals.len() == boot_len {
-                    let (stable_name, _) = boot_proc.unwrap();
-                    let stable_name = stable_name.as_str();
-                    for (idx, new_val) in new_vals.iter().enumerate() {
-                        let slot_unchanged = !is_dirty
-                            && base_proc
-                                .and_then(|bp| bp.value.get(idx))
-                                .is_some_and(|old_val| proc_value_eq_no_loc(old_val, new_val));
-                        if slot_unchanged {
-                            continue;
+                if let Some(bt) = boot_ty {
+                    if boot_len > 0 && new_vals.len() == boot_len {
+                        let (stable_name, _) = boot_proc.unwrap();
+                        let stable_name = stable_name.as_str();
+                        for (idx, new_val) in new_vals.iter().enumerate() {
+                            let slot_unchanged = !is_dirty
+                                && base_proc
+                                    .and_then(|bp| bp.value.get(idx))
+                                    .is_some_and(|old_val| proc_value_eq_no_loc(old_val, new_val));
+                            if slot_unchanged {
+                                continue;
+                            }
+                            slot_patches.push((bt.index(), idx, stable_name, new_val.clone()));
                         }
-                        slot_patches.push((boot_ty.index(), idx, stable_name, new_val.clone()));
+                        continue;
                     }
-                } else {
-                    chain_patches.push(HotProcChainPatch {
-                        ty: boot_ty.index(),
-                        name: name.clone(),
-                        values: new_vals.clone(),
-                    });
                 }
+                chain_patches.push(HotProcChainPatch {
+                    target: target.clone(),
+                    name: name.clone(),
+                    values: new_vals.clone(),
+                });
             }
         }
 
@@ -670,6 +746,7 @@ impl Sources {
                 slot_patches: Vec::new(),
                 chain_patches: Vec::new(),
                 var_patches: Vec::new(),
+                type_patches: HotTypeBatch::default(),
                 needs_reboot,
                 new_source_files,
                 structural_reloaded: false,
@@ -677,8 +754,9 @@ impl Sources {
             });
         }
 
-        // Install parent-type var patches before subtype overrides.
-        var_patches.sort_by_key(|patch| type_depth(self.world, patch.ty));
+        // Install parent-type var patches before subtype overrides (using `new_tree` depths).
+        var_patches.sort_by_key(|(depth, _)| *depth);
+        let var_patches: Vec<HotVarPatch> = var_patches.into_iter().map(|(_, p)| p).collect();
 
         let status = Arc::new(AtomicU8::new(COMMIT_PENDING));
         let prev = BaselineSnapshot {
@@ -689,6 +767,10 @@ impl Sources {
                 crate::compiled_cache::BootHistory::Ready(Arc::new(new_history)),
             ),
             dirty_since_baseline: std::mem::take(&mut self.dirty_since_baseline),
+            tombstoned_boot_paths: std::mem::replace(
+                &mut self.tombstoned_boot_paths,
+                next_tombstoned_boot_paths,
+            ),
         };
         self.layouts = None;
         self.pending_rollback = Some((status.clone(), prev));
@@ -697,6 +779,7 @@ impl Sources {
             slot_patches,
             chain_patches,
             var_patches,
+            type_patches,
             needs_reboot,
             new_source_files,
             structural_reloaded: true,

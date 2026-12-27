@@ -1088,6 +1088,7 @@ impl ViewScratch {
 #[derive(Clone, Copy)]
 struct ViewSyms {
     vm_id: usize,
+    type_tree_epoch: u32,
     buckled: Option<Sym>,
     buckled_mobs: Option<Sym>,
     mouse_pointer_icon: Option<Sym>,
@@ -1102,6 +1103,7 @@ impl ViewSyms {
     fn for_vm(vm: &Vm) -> Self {
         Self {
             vm_id: vm as *const Vm as usize,
+            type_tree_epoch: vm.type_tree_epoch,
             buckled: vm.sym_opt("buckled"),
             buckled_mobs: vm.sym_opt("buckled_mobs"),
             mouse_pointer_icon: vm.sym_opt("mouse_pointer_icon"),
@@ -1523,7 +1525,7 @@ impl ViewPass {
     fn cached_syms(&mut self, vm: &Vm) -> ViewSyms {
         let vm_id = vm as *const Vm as usize;
         if let Some(s) = self.syms {
-            if s.vm_id == vm_id {
+            if s.vm_id == vm_id && s.type_tree_epoch == vm.type_tree_epoch {
                 return s;
             }
         }

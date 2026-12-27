@@ -347,6 +347,7 @@ impl Vm {
         }
         *declarations[i].get_or_insert_with(|| self.empty_mapped_declaration(o.ty))
             && self.overrides.is_empty() && self.hot_procs.is_empty() && self.hot_proc_chains.is_empty()
+            && self.hot_types.is_empty()
             && !self.profile.enabled && !self.profile.maps_enabled
             && !trace_active() && !proc_stats_enabled() && !native_stats_enabled()
     }

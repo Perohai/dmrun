@@ -22,7 +22,7 @@ use crate::value::*;
 mod vm;
 mod types;
 mod objects;
-pub(crate) use objects::DatumLoop;
+pub(crate) use objects::{is_protected_builtin_type_path, DatumLoop};
 mod display;
 mod vars;
 mod stored;
@@ -2239,9 +2239,82 @@ pub struct VarInit {
     pub(crate) lazy_empty_list: bool,
 }
 
-/// Structural hot-reload patch adding or updating a variable declaration on an existing type.
+/// Target type identifier for structural hot-reload patches (supports both
+/// immutable boot `NodeIndex`es and dynamically added/re-added type paths).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum HotTypeTarget {
+    Boot(NodeIndex),
+    Path(String),
+}
+
+impl HotTypeTarget {
+    pub(crate) fn resolve(&self, vm: &Vm) -> Option<NodeIndex> {
+        match self {
+            Self::Boot(idx) => {
+                (!vm.is_type_removed(*idx) && idx.index() < vm.total_type_count()).then_some(*idx)
+            }
+            Self::Path(path) => vm.find_type(path),
+        }
+    }
+
+    pub(crate) fn display_path<'a>(&'a self, vm: &'a Vm) -> &'a str {
+        match self {
+            Self::Boot(idx) => vm.type_path(*idx),
+            Self::Path(path) => {
+                if path.is_empty() {
+                    "/"
+                } else {
+                    path.as_str()
+                }
+            }
+        }
+    }
+}
+
+/// Structural hot-reload patch adding a brand-new or re-added DM type.
+pub(crate) struct HotTypeAdd {
+    pub path: String,
+    pub parent_path: String,
+    pub parent_type_path: Option<String>,
+    pub ty: dm::objtree::Type,
+}
+
+/// Structural hot-reload patch tombstoning a removed DM type.
+pub(crate) struct HotTypeRemove {
+    pub path: String,
+}
+
+/// Structural hot-reload patch changing `parent_type` on a live DM type.
+pub(crate) struct HotTypeReparent {
+    pub path: String,
+    pub new_parent_path: Option<String>,
+}
+
+/// Atomic batch of dynamic type-tree topology mutations.
+#[derive(Default)]
+pub(crate) struct HotTypeBatch {
+    pub adds: Vec<HotTypeAdd>,
+    pub removes: Vec<HotTypeRemove>,
+    pub reparents: Vec<HotTypeReparent>,
+}
+
+impl HotTypeBatch {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.adds.is_empty() && self.removes.is_empty() && self.reparents.is_empty()
+    }
+}
+
+/// Summary of applied dynamic type-tree operations for reporting and hooks.
+#[derive(Default, Debug)]
+pub(crate) struct HotTypeApplyReport {
+    pub added: Vec<(NodeIndex, &'static str)>,
+    pub removed: Vec<(NodeIndex, &'static str)>,
+    pub reparented: Vec<(NodeIndex, &'static str)>,
+}
+
+/// Structural hot-reload patch adding or updating a variable declaration on a live type.
 pub(crate) struct HotVarPatch {
-    pub ty: NodeIndex,
+    pub target: HotTypeTarget,
     pub name: String,
     pub is_static: bool,
     pub is_new: bool,
@@ -2249,9 +2322,9 @@ pub(crate) struct HotVarPatch {
     pub decl_type_path: Option<Vec<String>>,
 }
 
-/// Structural hot-reload patch installing a new or extended proc chain on an existing type.
+/// Structural hot-reload patch installing a new or extended proc chain on a live type.
 pub(crate) struct HotProcChainPatch {
-    pub ty: NodeIndex,
+    pub target: HotTypeTarget,
     pub name: String,
     pub values: Vec<dm::objtree::ProcValue>,
 }
@@ -2665,6 +2738,12 @@ pub struct Vm {
     pub(crate) headless: bool,
     pub ctx: VmContext,
     pub tree: &'static ObjectTree,
+    /// Append-only dynamically hot-added types indexed by `idx.index() - self.tree.type_count()`.
+    pub(crate) hot_types: Vec<&'static dm::objtree::Type>,
+    /// Tombstoned types hidden from path lookups & `typesof()`, while staying readable for live instances.
+    pub(crate) removed_types: HashSet<NodeIndex>,
+    /// Monotonically bumped on every type-tree add, remove, or reparent.
+    pub(crate) type_tree_epoch: u32,
     /// Interned variable, proc, and global symbol table.
     pub(crate) syms: SymTable,
     pub(crate) sym_anchored: Sym,
@@ -3050,6 +3129,8 @@ pub(crate) struct Caches {
     literal_lists: HashMap<usize, Option<DmList>>,
     /// "/obj/item" -> type.
     type_by_path: HashMap<&'static str, NodeIndex>,
+    /// Dense active `parent_type` per `NodeIndex` (`NodeIndex::end()` = no parent).
+    pub(crate) parent_types: Vec<NodeIndex>,
     method_layout: Vec<NodeIndex>,
     declaration_layout: Vec<NodeIndex>,
     /// Type paths written in the code (keyed by the AST node's address).
@@ -3116,6 +3197,7 @@ impl Caches {
             + map_b(&self.inherited_literals)
             + map_b(&self.literal_lists)
             + map_b(&self.type_by_path)
+            + self.parent_types.capacity() * size_of::<NodeIndex>()
             + self.method_layout.capacity() * size_of::<NodeIndex>()
             + self.declaration_layout.capacity() * size_of::<NodeIndex>()
             + map_b(&self.ast_paths.borrow())
@@ -3533,7 +3615,7 @@ impl Vm {
         }
         if (REF_PATH_BASE..REF_PATH_END).contains(&raw) {
             let idx = (raw - REF_PATH_BASE) as usize;
-            return (idx < self.tree.type_count()).then(|| Value::Path(NodeIndex::new(idx)));
+            return (idx < self.total_type_count()).then(|| Value::Path(NodeIndex::new(idx)));
         }
         if (REF_PROC_BASE..REF_PROC_END).contains(&raw) {
             return self.proc_refs.borrow().get(raw - REF_PROC_BASE).cloned().map(Value::ProcRef);

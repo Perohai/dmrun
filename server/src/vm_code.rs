@@ -1096,6 +1096,19 @@ impl CProc {
         }
     }
 
+    pub fn clear_all_call_ics(&self) {
+        for i in 0..self.call_ics.len() {
+            self.call_ics.update(i, CallIC::clear);
+        }
+        for i in 0..self.unscoped_call_ics.len() {
+            self.unscoped_call_ics.update(i, UnscopedCallIC::clear);
+        }
+        for i in 0..self.global_call_ics.len() {
+            self.global_call_ics.update(i, GlobalCallIC::clear);
+        }
+        self.parent_entry.clear();
+    }
+
     pub fn default_blocks(&self) -> impl Iterator<Item = &CBlock> {
         self.param_defaults.iter().filter_map(|default| match default {
             Some(ParamDefault::Code(block)) => Some(block),

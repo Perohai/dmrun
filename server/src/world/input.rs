@@ -746,7 +746,7 @@ impl Vm {
                             let line = if text_arg.is_empty() { verb.clone() } else { format!("{verb} {text_arg}") };
                             break 'arm (Value::Ref(client), None, "Command".to_string(), vec![(None, Value::str(&line))]);
                         }
-                        t = self.ty(ty).parent_type_index();
+                        t = self.parent_type_of(ty);
                     }
                 }
                 let Some((target, verb, owner)) = found else {

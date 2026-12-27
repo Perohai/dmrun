@@ -3330,7 +3330,7 @@ impl Vm {
                 }
                 names.push(name.clone());
             }
-            cur = self.ty(t).parent_type_index();
+            cur = self.parent_type_of(t);
         }
         let atom = o.kind.is_atom();
         let mob = o.kind == Kind::Mob;

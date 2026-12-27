@@ -35,8 +35,8 @@ struct VarsProxyCache {
     global_index: HashMap<usize, Rc<VarsKeyIndex>>,
     /// Cached `global.vars` proxy per `Vm`.
     global_proxy: HashMap<VmCacheKey, ListRef>,
-    /// Per-type cached `VarsKeyIndex` keyed by `(tree_ptr, type_index)`.
-    type_index: HashMap<(usize, usize), Rc<VarsKeyIndex>>,
+    /// Per-type cached `VarsKeyIndex` keyed by `(tree_ptr, type_tree_epoch, type_index)`.
+    type_index: HashMap<(usize, u32, usize), Rc<VarsKeyIndex>>,
     /// Per-VM set of user-declared member `var/const` symbols for O(1) write checks.
     const_members: HashMap<VmCacheKey, Rc<HashSet<Sym>>>,
     /// Per-VM set of global `var/const` symbols (including built-ins) for O(1) write checks.
@@ -344,7 +344,7 @@ impl Vm {
             if let Some(decl) = self.ty(t).vars.get(name).and_then(|v| v.declaration.as_ref()) {
                 return decl.var_type.flags.is_const();
             }
-            cur = self.ty(t).parent_type_index();
+            cur = self.parent_type_of(t);
         }
         false
     }
@@ -362,7 +362,7 @@ impl Vm {
             if t == root {
                 return false;
             }
-            cur = self.ty(t).parent_type_index();
+            cur = self.parent_type_of(t);
         }
         false
     }
@@ -428,7 +428,7 @@ impl Vm {
                         }
                         return self.folded_const_is_scalar(job.owner, name);
                     }
-                    cur = self.ty(t).parent_type_index();
+                    cur = self.parent_type_of(t);
                 }
             }
         }
@@ -522,7 +522,7 @@ impl Vm {
             let ty = self.ty(idx);
             let order = type_start[&idx];
             let has_explicit_parent = ty.vars.get("parent_type").is_some_and(|v| !v.value.location.is_builtins());
-            let parent = ty.parent_type_index().filter(|&p| p != root);
+            let parent = self.parent_type_of(idx).filter(|&p| p != root);
             let mut dependencies = Vec::new();
             let mut forward = false;
             if has_explicit_parent {
@@ -863,7 +863,7 @@ impl Vm {
                                     }
                                 }
                             }
-                            cur = self.ty(c).parent_type_index();
+                            cur = self.parent_type_of(c);
                         }
                     }
                 }
@@ -973,7 +973,7 @@ impl Vm {
                     return decl.var_type.flags.is_static().then_some(t);
                 }
             }
-            cur = self.ty(t).parent_type_index();
+            cur = self.parent_type_of(t);
         }
         None
     }
@@ -1009,6 +1009,7 @@ impl Vm {
 
     pub(crate) fn clear_vm_vars_caches(&self) {
         let key = self.vm_cache_key();
+        let tree_ptr = self.tree as *const ObjectTree as usize;
         if CONST_EMPTY_FAST.get().0 == key {
             CONST_EMPTY_FAST.set((0, true));
         }
@@ -1023,6 +1024,7 @@ impl Vm {
             }
             cache.weak.retain(|(k, _), (_, w)| *k != key && w.strong_count() != 0);
             cache.global_proxy.remove(&key);
+            cache.type_index.retain(|&(tp, _, _), _| tp != tree_ptr);
             cache.const_members.remove(&key);
             cache.global_consts.remove(&key);
             cache.list_tags.retain(|(k, _), w| *k != key && w.strong_count() != 0);
@@ -1032,8 +1034,9 @@ impl Vm {
 
     fn type_vars_index(&self, ty: NodeIndex) -> Rc<VarsKeyIndex> {
         let tree_ptr = self.tree as *const ObjectTree as usize;
+        let epoch = self.type_tree_epoch;
         if self.hot_var_types.is_empty() {
-            if let Some(hit) = VARS_CACHE.with_borrow(|c| c.type_index.get(&(tree_ptr, ty.index())).cloned()) {
+            if let Some(hit) = VARS_CACHE.with_borrow(|c| c.type_index.get(&(tree_ptr, epoch, ty.index())).cloned()) {
                 return hit;
             }
         }
@@ -1060,12 +1063,12 @@ impl Vm {
                     items.push(Value::str(name.as_str()));
                 }
             }
-            cur = self.ty(t).parent_type_index();
+            cur = self.parent_type_of(t);
         }
         let index = Rc::new(VarsKeyIndex::new(items));
         if self.hot_var_types.is_empty() {
             VARS_CACHE.with_borrow_mut(|c| {
-                c.type_index.insert((tree_ptr, ty.index()), index.clone());
+                c.type_index.insert((tree_ptr, epoch, ty.index()), index.clone());
             });
         }
         index
@@ -1281,11 +1284,11 @@ impl Vm {
         }
         let root = self.tree.root().index();
         let mut set = HashSet::default();
-        for ty in self.tree.iter_types() {
-            if ty.index() == root {
+        for ty in self.all_type_indices() {
+            if ty == root {
                 continue;
             }
-            for (name, var) in &ty.get().vars {
+            for (name, var) in &self.ty(ty).vars {
                 if var.value.location.is_builtins() {
                     continue;
                 }
@@ -1313,7 +1316,7 @@ impl Vm {
             if let Some(decl) = self.ty(t).vars.get(name).and_then(|v| v.declaration.as_ref()) {
                 return decl.var_type.flags.is_const().then_some(t);
             }
-            cur = self.ty(t).parent_type_index();
+            cur = self.parent_type_of(t);
         }
         None
     }
@@ -1526,7 +1529,7 @@ impl Vm {
         }
         match sym {
             sym::TYPE => return Ok(Value::Path(ty)),
-            sym::PARENT_TYPE => return Ok(self.ty(ty).parent_type_index().map(Value::Path).unwrap_or(Value::Null)),
+            sym::PARENT_TYPE => return Ok(self.parent_type_of(ty).map(Value::Path).unwrap_or(Value::Null)),
             // An image's loc is a plain var: images are never in contents.
             sym::LOC if !kind.is_atom() && o.vars.contains_sym(sym::LOC) => return Ok(self.live(o.vars.get_sym(sym::LOC).cloned().unwrap_or(Value::Null))),
             sym::LOC => return Ok(o.loc.map(Value::Ref).unwrap_or(Value::Null)),
@@ -3277,7 +3280,7 @@ impl Vm {
             {
                 return false;
             }
-            cur = self.ty(t).parent_type_index();
+            cur = self.parent_type_of(t);
         }
         true
     }
@@ -3307,7 +3310,7 @@ impl Vm {
                     }
                 }
             }
-            cur = self.ty(ty).parent_type_index();
+            cur = self.parent_type_of(ty);
         }
         false
     }

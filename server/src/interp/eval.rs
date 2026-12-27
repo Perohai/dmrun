@@ -1707,7 +1707,7 @@ impl Vm {
                 if name == "type" {
                     Value::Path(t)
                 } else {
-                    self.ty(t).parent_type_index().map(Value::Path).unwrap_or(Value::Null)
+                    self.parent_type_of(t).map(Value::Path).unwrap_or(Value::Null)
                 }
             }
             Term::Ident(name) => {

@@ -340,7 +340,7 @@ impl Vm {
                 }
             }
         }
-        self.tree[ty]
+        self.ty(ty)
             .procs
             .get(name)
             .and_then(|p| p.value.get(idx))
@@ -355,7 +355,7 @@ impl Vm {
                 }
             }
         }
-        self.tree[ty].procs.get_key_value(name).map(|(k, _)| k.as_str())
+        self.ty(ty).procs.get_key_value(name).map(|(k, _)| k.as_str())
     }
 
     pub(crate) fn active_proc_chain_len(&self, ty: NodeIndex, name: &str) -> usize {
@@ -366,7 +366,7 @@ impl Vm {
                 }
             }
         }
-        self.tree[ty].procs.get(name).map_or(0, |p| p.value.len())
+        self.ty(ty).procs.get(name).map_or(0, |p| p.value.len())
     }
 
     pub(crate) fn snapshot_proc_for_rollback(
@@ -378,7 +378,7 @@ impl Vm {
             .proc_static_name(ty, name)
             .unwrap_or_else(|| self.intern_static_name(name));
         let sym = self.sym_opt(pname);
-        let boot_hot_procs: Vec<(usize, Option<&'static dm::objtree::ProcValue>)> = self.tree[ty]
+        let boot_hot_procs: Vec<(usize, Option<&'static dm::objtree::ProcValue>)> = self.ty(ty)
             .procs
             .get(pname)
             .map(|p| {
@@ -452,8 +452,8 @@ impl Vm {
             }
             if !snap.had_user_proc_name {
                 let still_defined = self.hot_proc_chains.keys().any(|&(_, s)| s == sym)
-                    || self.tree.iter_types().any(|t| {
-                        t.get().procs.get(snap.name).is_some_and(|p| {
+                    || self.all_type_indices().any(|t| {
+                        self.ty(t).procs.get(snap.name).is_some_and(|p| {
                             p.value
                                 .iter()
                                 .any(|v| v.code.is_some() || !v.location.is_builtins())
@@ -465,8 +465,8 @@ impl Vm {
             }
             if snap.ty != root {
                 let still_member = self.hot_proc_chains.keys().any(|&(t, s)| t != root && s == sym)
-                    || self.tree.iter_types().any(|t| {
-                        t.index() != root && t.get().procs.get(snap.name).is_some_and(|p| !p.value.is_empty())
+                    || self.all_type_indices().any(|t| {
+                        t != root && self.ty(t).procs.get(snap.name).is_some_and(|p| !p.value.is_empty())
                     });
                 if !still_member {
                     self.member_proc_names.remove(&sym);
@@ -560,7 +560,7 @@ impl Vm {
         if values.is_empty() {
             return false;
         }
-        let boot_len = self.tree[ty]
+        let boot_len = self.ty(ty)
             .procs
             .get(name)
             .map_or(0, |p| p.value.len());
@@ -580,7 +580,7 @@ impl Vm {
         }
         self.del_may_sleep_cache.clear();
         let sym = self.intern(name);
-        if let Some(original) = self.tree[ty].procs.get(name).and_then(|p| p.value.get(idx)) {
+        if let Some(original) = self.ty(ty).procs.get(name).and_then(|p| p.value.get(idx)) {
             let prev = self.active_proc(original);
             // AST addresses are also cache keys and may be held by queued spawns.
             // Keep accepted generations for this round, as for the boot tree.
@@ -616,15 +616,15 @@ impl Vm {
     }
 
     pub(crate) fn install_proc_chain(&mut self, patch: HotProcChainPatch) -> Option<&'static str> {
-        if !self.can_install_proc_chain(patch.ty, &patch.name, &patch.values) {
+        let ty = patch.target.resolve(self)?;
+        if !self.can_install_proc_chain(ty, &patch.name, &patch.values) {
             return None;
         }
-        let ty = patch.ty;
         let sym = self.intern(&patch.name);
         let pname = self
             .proc_static_name(ty, &patch.name)
             .unwrap_or_else(|| self.intern_static_name(&patch.name));
-        let boot_vals: &'static [dm::objtree::ProcValue] = self.tree[ty]
+        let boot_vals: &'static [dm::objtree::ProcValue] = self.ty(ty)
             .procs
             .get(&patch.name)
             .map(|p| p.value.as_slice())
@@ -677,24 +677,26 @@ impl Vm {
     }
 
     pub(crate) fn recompute_method_layout(&mut self) {
-        let mut stack: Vec<NodeIndex> = self
-            .tree
-            .iter_types()
-            .filter(|ty| ty.parent_type_index().is_none())
-            .map(|ty| ty.index())
-            .collect();
+        let n_types = self.total_type_count();
+        if self.caches.method_layout.len() != n_types {
+            self.caches
+                .method_layout
+                .resize(n_types, self.tree.root().index());
+        }
+        let (mut stack, dfs_children) = self.build_dfs_children();
         while let Some(ty) = stack.pop() {
             let i = ty.index();
-            let parent = self.tree[ty].parent_type_index();
-            let has_own = !self.tree[ty].procs.is_empty() || self.hot_proc_types.contains(&ty);
+            let parent = self.parent_type_of(ty);
+            let has_own = !self.ty(ty).procs.is_empty() || self.hot_proc_types.contains(&ty);
             self.caches.method_layout[i] = parent
                 .filter(|_| !has_own)
                 .map_or(ty, |p| self.caches.method_layout[p.index()]);
-            stack.extend(self.caches.children[i].iter().copied());
+            stack.extend(dfs_children[i].iter().copied());
         }
     }
 
-    /// Invalidate all compiled Cranelift JIT tiers across cached procs, entries, and queued spawns.
+    /// Invalidate all compiled Cranelift JIT tiers across cached procs, entries, queued spawns,
+    /// and active/suspended coroutine frames.
     /// Ensures speculative JIT inlining or direct-call edges never execute stale native code after
     /// hot-reload or proc override installation.
     pub(crate) fn invalidate_all_jit(&self) {
@@ -714,6 +716,13 @@ impl Vm {
         }
         for s in &self.same_tick_spawns {
             if let Some((cp, _)) = &s.compiled {
+                cp.invalidate_jit();
+            }
+        }
+        for live in &self.frame_stack {
+            // SAFETY: `frame_stack` only retains live/suspended frames and Vm is single-threaded.
+            let frame = unsafe { &*live.ptr };
+            if let Some(cp) = &frame.cproc {
                 cp.invalidate_jit();
             }
         }

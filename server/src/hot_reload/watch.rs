@@ -653,6 +653,7 @@ impl Watch {
                         batch.procs = result.slot_patches;
                         batch.hot_chains = result.chain_patches;
                         batch.hot_vars = result.var_patches;
+                        batch.hot_types = result.type_patches;
                         if batch.report.errors.is_empty() {
                             batch.full_tree_verified = true;
                         }

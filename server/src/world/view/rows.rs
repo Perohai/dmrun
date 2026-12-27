@@ -1074,7 +1074,7 @@ pub(super) struct Builder {
     world: Vec<WorldRow>,
     pass: u64,
     full_pass: u64,
-    surface_types: Option<(usize, [Option<dm::objtree::NodeIndex>; 3])>,
+    surface_types: Option<(usize, u32, [Option<dm::objtree::NodeIndex>; 3])>,
     // Bound the search to one candidate per rank and bucket. Interleaved
     // turf and object types need not evict each other on every tile.
     world_examples: [[Option<Handle>; 32]; 2],
@@ -1146,8 +1146,9 @@ impl Builder {
     #[inline]
     fn surface_types(&mut self, vm: &Vm) -> [Option<dm::objtree::NodeIndex>; 3] {
         let vm_id = vm as *const Vm as usize;
-        if let Some((cached, tys)) = self.surface_types {
-            if cached == vm_id {
+        let epoch = vm.type_tree_epoch;
+        if let Some((cached, cached_epoch, tys)) = self.surface_types {
+            if cached == vm_id && cached_epoch == epoch {
                 return tys;
             }
         }
@@ -1156,7 +1157,7 @@ impl Builder {
             vm.find_type("/obj/machinery"),
             vm.find_type("/obj/item"),
         ];
-        self.surface_types = Some((vm_id, tys));
+        self.surface_types = Some((vm_id, epoch, tys));
         tys
     }
 

@@ -46,7 +46,15 @@ impl Vm {
         if let Some(b) = self.stat_defined {
             return b;
         }
-        let b = self.tree.iter_types().any(|t| t.get().procs.get("Stat").is_some_and(|p| p.value.iter().any(|v| self.active_proc(v).code.is_some())));
+        let b = self.all_type_indices().any(|t| {
+            self.hot_proc_chain(t, "Stat")
+                .is_some_and(|chain| chain.iter().any(|v| v.code.is_some()))
+                || self
+                    .ty(t)
+                    .procs
+                    .get("Stat")
+                    .is_some_and(|p| p.value.iter().any(|v| self.active_proc(v).code.is_some()))
+        });
         self.stat_defined = Some(b);
         b
     }

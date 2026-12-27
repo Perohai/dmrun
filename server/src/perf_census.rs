@@ -496,7 +496,7 @@ pub(crate) fn dump(vm: &Vm) {
     eprintln!(
         "[heap-extra] caches_mib={:.2} vm_tables_mib={:.2} ext_mib={:.2} own_vars_slack_mib={:.2} lazy_empty_in_own={} cprocs={} tree_types={} contents_hist={}/{}/{}/{}/{}",
         mib(caches_bytes), mib(vm_tables_bytes), mib(ext_bytes), mib(own_vars_slack_bytes),
-        lazy_empty_in_own, census.compiled.len(), vm.tree.type_count(),
+        lazy_empty_in_own, census.compiled.len(), vm.total_type_count(),
         contents_hist[0], contents_hist[1], contents_hist[2], contents_hist[3], contents_hist[4],
     );
 }

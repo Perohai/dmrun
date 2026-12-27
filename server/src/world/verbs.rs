@@ -98,7 +98,7 @@ enum VerbSource {
 
 impl Vm {
     fn parse_verb_settings(&self, owner: NodeIndex, name: &str) -> VerbSettings {
-        let mut settings = self.ty(owner).parent_type_index()
+        let mut settings = self.parent_type_of(owner)
             .and_then(|parent| self.find_proc(parent, name))
             .map(|(parent, _)| (*self.verb_settings(parent, name)).clone())
             .unwrap_or_default();
@@ -207,7 +207,7 @@ impl Vm {
                     });
                 }
             }
-            cur = self.ty(t).parent_type_index();
+            cur = self.parent_type_of(t);
         }
         let rc = Rc::new(out);
         self.caches.type_verbs.borrow_mut().insert(ty, rc.clone());
@@ -765,7 +765,7 @@ mod tests {
         affected_types.insert(v_ty);
         affected_names.insert(
             vm.install_proc_chain(HotProcChainPatch {
-                ty: v_ty,
+                target: crate::interp::HotTypeTarget::Boot(v_ty),
                 name: "hot_added".into(),
                 values: hot_vals,
             })
