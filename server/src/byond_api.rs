@@ -32,33 +32,69 @@ pub(crate) fn relative_library_path(library: &str) -> Option<&Path> {
     .then_some(path)
 }
 
-fn library_paths(library: &str) -> Option<Vec<PathBuf>> {
+fn library_paths_for(library: &str, windows: bool) -> Option<Vec<PathBuf>> {
     let path = relative_library_path(library)?;
     let name = path.file_name()?.to_str()?;
-    #[cfg(windows)]
-    match path.extension().and_then(|ext| ext.to_str()) {
-        Some(ext) if ext.eq_ignore_ascii_case("dll") => Some(vec![path.to_owned()]),
-        Some("so") => Some(vec![path.with_file_name(format!(
-            "{}.dll",
-            path.file_stem()?.to_str()?.strip_prefix("lib")?
-        ))]),
-        None => Some(vec![path.with_file_name(format!("{name}.dll"))]),
-        _ => None,
-    }
-    #[cfg(not(windows))]
-    match path.extension().and_then(|ext| ext.to_str()) {
-        Some("so") => Some(vec![path.to_owned()]),
-        Some("dll") => {
-            Some(vec![path.with_file_name(format!(
+    if windows {
+        match path.extension().and_then(|ext| ext.to_str()) {
+            Some(ext) if ext.eq_ignore_ascii_case("dll") => Some(vec![path.to_owned()]),
+            Some("so") => {
+                let stem = path.file_stem()?.to_str()?;
+                let stem = stem.strip_prefix("lib").unwrap_or(stem);
+                (!stem.is_empty()).then(|| vec![path.with_file_name(format!("{stem}.dll"))])
+            }
+            None => Some(vec![path.with_file_name(format!("{name}.dll"))]),
+            _ => None,
+        }
+    } else {
+        match path.extension().and_then(|ext| ext.to_str()) {
+            Some("so") => Some(vec![path.to_owned()]),
+            Some("dll") => Some(vec![path.with_file_name(format!(
                 "lib{}.so",
                 path.file_stem()?.to_str()?
-            ))])
+            ))]),
+            None => Some(vec![
+                path.with_file_name(format!("{name}.so")),
+                path.with_file_name(format!("lib{name}.so")),
+            ]),
+            _ => None,
         }
-        None => Some(vec![
-            path.with_file_name(format!("{name}.so")),
-            path.with_file_name(format!("lib{name}.so")),
-        ]),
-        _ => None,
+    }
+}
+
+fn library_paths(library: &str) -> Option<Vec<PathBuf>> {
+    library_paths_for(library, cfg!(windows))
+}
+
+#[cfg(any(windows, test))]
+fn strip_windows_verbatim_str(path: &str) -> std::borrow::Cow<'_, str> {
+    let Some(rest) = path.strip_prefix(r"\\?\") else {
+        return std::borrow::Cow::Borrowed(path);
+    };
+    if rest.len() >= 4 && rest[..4].eq_ignore_ascii_case(r"UNC\") {
+        let tail = &rest[4..];
+        if !tail.is_empty() && 2 + tail.encode_utf16().count() < 260 {
+            return std::borrow::Cow::Owned(format!(r"\\{tail}"));
+        }
+        return std::borrow::Cow::Borrowed(path);
+    }
+    let bytes = rest.as_bytes();
+    if bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && bytes[2] == b'\\'
+        && rest.encode_utf16().count() < 260
+    {
+        return std::borrow::Cow::Borrowed(rest);
+    }
+    std::borrow::Cow::Borrowed(path)
+}
+
+#[cfg(windows)]
+fn normalize_windows_library_path(path: &Path) -> PathBuf {
+    match path.to_str() {
+        Some(text) => PathBuf::from(strip_windows_verbatim_str(text).as_ref()),
+        None => path.to_owned(),
     }
 }
 
@@ -173,7 +209,9 @@ fn configured_host(architecture: Architecture, executable: Option<&Path>) -> Opt
         ),
     };
     find_host(
-        crate::settings::env_var_os(variable).map(PathBuf::from),
+        crate::settings::env_var_os(variable)
+            .filter(|p| !p.is_empty())
+            .map(PathBuf::from),
         executable,
         &names,
     )
@@ -184,7 +222,9 @@ fn find_host(
     executable: Option<&Path>,
     names: &[&str],
 ) -> Option<PathBuf> {
-    explicit.or_else(|| {
+    explicit
+        .filter(|p| !p.as_os_str().is_empty())
+        .or_else(|| {
         let dir = executable?.parent()?;
         names
             .iter()
@@ -289,6 +329,8 @@ impl Host {
             use std::os::windows::process::CommandExt;
             command.creation_flags(0x08000000); // CREATE_NO_WINDOW
         }
+        #[cfg(windows)]
+        let file = normalize_windows_library_path(file);
         let mut process = command
             .arg(file)
             .stdin(Stdio::piped())
@@ -1164,7 +1206,10 @@ impl Vm {
             });
         let clear_userdata = matches!(abi, Abi::Byond("clear_ref_userdata"))
             && paths.iter().any(|path| {
-                path == Path::new("libdreamluau.so") || path == Path::new("dreamluau.dll")
+                path == Path::new("libdreamluau.so")
+                    || path
+                        .to_str()
+                        .is_some_and(|p| p.eq_ignore_ascii_case("dreamluau.dll"))
             });
         let Some(dir) = dir else {
             return Ok(clear_userdata.then_some(Value::Null));
@@ -1334,6 +1379,58 @@ mod tests {
             .is_none());
     }
 
+    #[test]
+    fn normalizes_windows_verbatim_library_paths() {
+        assert_eq!(
+            strip_windows_verbatim_str(r"\\?\C:\game\ext\dreamluau.dll"),
+            r"C:\game\ext\dreamluau.dll"
+        );
+        assert_eq!(
+            strip_windows_verbatim_str(r"\\?\c:\game\ext\dreamluau.dll"),
+            r"c:\game\ext\dreamluau.dll"
+        );
+        assert_eq!(
+            strip_windows_verbatim_str(r"\\?\UNC\server\share\dreamluau.dll"),
+            r"\\server\share\dreamluau.dll"
+        );
+        assert_eq!(
+            strip_windows_verbatim_str(r"\\?\unc\server\share\dreamluau.dll"),
+            r"\\server\share\dreamluau.dll"
+        );
+        assert_eq!(
+            strip_windows_verbatim_str(r"C:\game\ext\dreamluau.dll"),
+            r"C:\game\ext\dreamluau.dll"
+        );
+        assert_eq!(
+            strip_windows_verbatim_str(r"\\?\Volume{1234}\dreamluau.dll"),
+            r"\\?\Volume{1234}\dreamluau.dll"
+        );
+        let exact_259 = format!(r"\\?\C:\{}.dll", "a".repeat(252));
+        assert_eq!(exact_259.len() - 4, 259);
+        assert_eq!(strip_windows_verbatim_str(&exact_259), &exact_259[4..]);
+        let long_drive = format!(r"\\?\C:\{}.dll", "a".repeat(253));
+        assert_eq!(long_drive.len() - 4, 260);
+        assert_eq!(strip_windows_verbatim_str(&long_drive), long_drive);
+        let long_unc = format!(r"\\?\UNC\srv\sh\{}.dll", "a".repeat(250));
+        assert_eq!(strip_windows_verbatim_str(&long_unc), long_unc);
+    }
+
+    #[test]
+    fn windows_library_name_mapping_handles_so_prefixes_and_empty_stems() {
+        let expected = vec![PathBuf::from("plugins/example.dll")];
+        for name in [
+            "plugins/example",
+            "plugins/example.dll",
+            "plugins/libexample.so",
+            "plugins/example.so",
+        ] {
+            assert_eq!(library_paths_for(name, true).unwrap(), expected, "{name}");
+        }
+        assert!(library_paths_for("lib.so", true).is_none());
+        assert!(library_paths_for("plugins/lib.so", true).is_none());
+        assert!(library_paths_for("example.DLL", true).is_some());
+    }
+
     #[cfg(windows)]
     #[test]
     fn windows_library_names_resolve_under_the_operator_root() {
@@ -1342,9 +1439,11 @@ mod tests {
             "plugins/example",
             "plugins/example.dll",
             "plugins/libexample.so",
+            "plugins/example.so",
         ] {
             assert_eq!(library_paths(name).unwrap(), expected);
         }
+        assert!(library_paths("lib.so").is_none());
         assert!(library_paths("example.DLL").is_some());
         for name in [
             "../bad.dll",
@@ -1394,7 +1493,11 @@ mod tests {
         let names = ["dmrun-byondapi-host", "dmrun-extension-host"];
         assert!(find_host(None, Some(&dmrun), &names).is_none());
         std::fs::write(&sibling, "").unwrap();
-        assert_eq!(find_host(None, Some(&dmrun), &names), Some(sibling));
+        assert_eq!(find_host(None, Some(&dmrun), &names), Some(sibling.clone()));
+        assert_eq!(
+            find_host(Some(PathBuf::new()), Some(&dmrun), &names),
+            Some(sibling)
+        );
         assert_eq!(
             find_host(Some(explicit.clone()), Some(&dmrun), &names),
             Some(explicit)
