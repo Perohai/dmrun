@@ -651,8 +651,8 @@ export class GLCompositor implements GPUBackend {
       }`,
       `      // Analytic 1D polar shadow map lookup (2048x2 RGBA8 = 4096 bins in dst):
       // RG = 16-bit solid wall front-edge distance, BA = 16-bit movable-opaque exit-edge distance.
-      // movMode: 0 = hard block at d_mov (walls), 1 = soft 0.24-tile penumbra behind d_mov (open floor),
-      //          2 = center-ray check against prior movable occluders (movable-opaque cells).
+      // movMode: 0/1 = crisp block at min(d_solid, d_mov) (walls & open floor behind closed doors/smoke),
+      //          2 = center-ray check against prior movable occluders (movable-opaque cells stay lit).
       float evalPolarVis(vec2 eyeCenter, vec2 pt, int movMode) {
         vec2 d = pt - eyeCenter;
         float dist = length(d);
@@ -672,20 +672,12 @@ export class GLCompositor implements GPUBackend {
           float ds = (p.r * 65280.0 + p.g * 255.0) * scale;
           float dm = (p.b * 65280.0 + p.a * 255.0) * scale;
           if (i == 4) centerDm = dm;
-          float sv = 1.0 - smoothstep(ds - 0.015, ds + 0.025, dist);
-          if (movMode == 0) {
-            if (dist > dm - 0.015) {
-              sv = min(sv, 1.0 - smoothstep(dm - 0.015, dm + 0.025, dist));
-            }
-          } else if (movMode == 1) {
-            if (dist > dm) {
-              sv = min(sv, 1.0 - smoothstep(0.0, 0.24, dist - dm));
-            }
-          }
+          float dOcc = movMode == 2 ? ds : min(ds, dm);
+          float sv = 1.0 - smoothstep(dOcc - 0.015, dOcc + 0.025, dist);
           acc += w * sv;
         }
         if (movMode == 2 && dist > centerDm + 0.05) {
-          acc = min(acc, 1.0 - smoothstep(0.05, 0.25, dist - centerDm));
+          acc = min(acc, 1.0 - smoothstep(0.05, 0.15, dist - centerDm));
         }
         return clamp(acc, 0.0, 1.0);
       }

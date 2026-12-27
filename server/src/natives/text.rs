@@ -781,8 +781,7 @@ impl Vm {
                         };
                         let global = owner.is_empty();
                         let ty = if global { self.tree.root().index() } else { self.find_type(owner)? };
-                        let declaration = self.ty(ty).procs.get(name)?.declaration.as_deref()?;
-                        (declaration.kind == kind && !declaration.location.is_builtins())
+                        (self.user_proc_decl(ty, name) == Some(kind))
                             .then(|| self.declared_proc_ref((!global).then_some(ty), name))
                     })
                     .unwrap_or(Value::Null)

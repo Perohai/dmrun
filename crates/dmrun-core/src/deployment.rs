@@ -9,11 +9,13 @@ pub use workspace::{inherit_workspace, lock_workspace, lock_workspace_parent, Wo
 
 fn try_lock(file: &File, shared: bool) -> io::Result<()> {
     // A concurrent fork can hold a CLOEXEC descriptor briefly before exec.
-    for attempt in 0..=4 {
+    const BACKOFF_MS: [u64; 5] = [5, 10, 20, 40, 80];
+    for attempt in 0..=BACKOFF_MS.len() {
         let result = if shared { file.try_lock_shared() } else { file.try_lock() };
         match result {
-            Err(std::fs::TryLockError::WouldBlock) if attempt < 4 =>
-                std::thread::sleep(std::time::Duration::from_millis(5)),
+            Err(std::fs::TryLockError::WouldBlock) if attempt < BACKOFF_MS.len() => {
+                std::thread::sleep(std::time::Duration::from_millis(BACKOFF_MS[attempt]))
+            }
             other => return other.map_err(Into::into),
         }
     }

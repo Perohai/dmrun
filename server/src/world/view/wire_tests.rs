@@ -379,6 +379,213 @@ fn pixel_eye_edge_only_publishes_visible_terrain_for_rendering() {
     }
 }
 
+#[test]
+fn edge_guard_allows_nullspace_turf_visual_overlays_without_leaking_nonlocal_children() {
+    let dir = tempfile::tempdir().unwrap();
+    let dme = dir.path().join("edge_gas.dme");
+    std::fs::write(&dme, r#"
+/world
+    maxx = 9
+    maxy = 9
+    maxz = 2
+    view = 2
+/turf
+    icon = 'floor.dmi'
+    var/atom/movable/lighting_object/lighting_object
+/atom/movable/lighting_object
+    icon = 'turf-light.dmi'
+    invisibility = 60
+    var/turf/affected_turf
+/obj/effect/overlay/gas
+    icon = 'atmos.dmi'
+    icon_state = "water_vapor"
+    mouse_opacity = 0
+/obj/effect/overlay/gas/New()
+    ..()
+    var/mutable_appearance/blocker = mutable_appearance('atmos.dmi', "water_vapor")
+    overlays += blocker
+/obj/effect/overlay/plasma
+    icon = 'atmos.dmi'
+    icon_state = "plasma"
+    mouse_opacity = 0
+/obj/effect/overlay/clickable
+    icon = 'atmos.dmi'
+    mouse_opacity = 1
+/obj/effect/overlay/ghost_only
+    icon = 'atmos.dmi'
+    mouse_opacity = 0
+    invisibility = 60
+/obj/effect/overlay/mirror
+    icon = 'atmos.dmi'
+    mouse_opacity = 0
+    render_source = "*secret_target"
+/obj/secret
+    icon = 'secret.dmi'
+/mob/Login()
+    ..()
+    loc = locate(5, 5, 2)
+"#).unwrap();
+    let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+    let mut vm = Vm::new(ctx, tree, dir.path().into(), Default::default());
+    vm.boot(&[]).unwrap();
+
+    let attach = |vm: &mut Vm, parent, child| {
+        let list = vm.get_var(&Value::Ref(parent), "vis_contents").unwrap();
+        vm.call_value_method(list, "Add", vec![Value::Ref(child)]).unwrap();
+    };
+    let own_light = |vm: &mut Vm, turf| {
+        let id = vm.instantiate(vm.find_type("/atom/movable/lighting_object").unwrap()).unwrap();
+        vm.set_var(&Value::Ref(turf), "lighting_object", Value::Ref(id)).unwrap();
+        vm.set_var(&Value::Ref(id), "affected_turf", Value::Ref(turf)).unwrap();
+        attach(vm, turf, id);
+        id
+    };
+
+    let gas = vm.instantiate(vm.find_type("/obj/effect/overlay/gas").unwrap()).unwrap();
+    let plasma = vm.instantiate(vm.find_type("/obj/effect/overlay/plasma").unwrap()).unwrap();
+    let clickable = vm.instantiate(vm.find_type("/obj/effect/overlay/clickable").unwrap()).unwrap();
+    let ghost_only = vm.instantiate(vm.find_type("/obj/effect/overlay/ghost_only").unwrap()).unwrap();
+    let mirror = vm.instantiate(vm.find_type("/obj/effect/overlay/mirror").unwrap()).unwrap();
+    let carrier_contents = vm.instantiate(vm.find_type("/obj/effect/overlay/gas").unwrap()).unwrap();
+    let carrier_vis = vm.instantiate(vm.find_type("/obj/effect/overlay/gas").unwrap()).unwrap();
+    let carrier_overlay_rs = vm.instantiate(vm.find_type("/obj/effect/overlay/gas").unwrap()).unwrap();
+    let located_gas = vm.instantiate(vm.find_type("/obj/effect/overlay/gas").unwrap()).unwrap();
+    let secret = vm.instantiate(vm.find_type("/obj/secret").unwrap()).unwrap();
+    let secret_in_carrier = vm.instantiate(vm.find_type("/obj/secret").unwrap()).unwrap();
+    vm.relocate(secret_in_carrier, Some(carrier_contents));
+    attach(&mut vm, carrier_vis, secret);
+    let ov_list = vm.get_var(&Value::Ref(carrier_overlay_rs), "overlays").unwrap();
+    vm.call_value_method(ov_list, "Add", vec![Value::Ref(mirror)]).unwrap();
+
+    // Top edge row y = 8 for eye at (5, 5, 2) with view = 2 (rx=2, ry=2) and step_y > 0: x in 3..=7.
+    let t_sand = *vm.grid.get(&(3, 8, 2)).unwrap(); // light + gas
+    let t_multi_gas = *vm.grid.get(&(4, 8, 2)).unwrap(); // gas + light + plasma (order-independent)
+    let t_gas_only = *vm.grid.get(&(5, 8, 2)).unwrap(); // gas without lighting_object
+    let t_openspace = *vm.grid.get(&(6, 8, 2)).unwrap(); // light + lower-Z turf (must NOT leak!)
+    let t_ghost_ov = *vm.grid.get(&(7, 8, 2)).unwrap(); // light + invisibility=60 overlay
+
+    own_light(&mut vm, t_sand);
+    attach(&mut vm, t_sand, gas);
+
+    attach(&mut vm, t_multi_gas, gas);
+    own_light(&mut vm, t_multi_gas);
+    attach(&mut vm, t_multi_gas, plasma);
+
+    attach(&mut vm, t_gas_only, gas);
+
+    let lower_turf = *vm.grid.get(&(6, 8, 1)).unwrap();
+    let lower_secret = vm.instantiate(vm.find_type("/obj/secret").unwrap()).unwrap();
+    vm.relocate(lower_secret, Some(lower_turf));
+    own_light(&mut vm, t_openspace);
+    attach(&mut vm, t_openspace, lower_turf);
+
+    own_light(&mut vm, t_ghost_ov);
+    attach(&mut vm, t_ghost_ov, ghost_only);
+
+    // Bottom edge row y = 2 for step_y < 0: x in 3..=7 — all unsafe overlays must be rejected.
+    let b_clickable = *vm.grid.get(&(3, 2, 2)).unwrap();
+    let b_mirror = *vm.grid.get(&(4, 2, 2)).unwrap();
+    let b_contents = *vm.grid.get(&(5, 2, 2)).unwrap();
+    let b_vis = *vm.grid.get(&(6, 2, 2)).unwrap();
+    let b_overlay = *vm.grid.get(&(7, 2, 2)).unwrap();
+    // East edge column x = 8 for step_x > 0: world-located gas overlay must be rejected.
+    let e_located = *vm.grid.get(&(8, 5, 2)).unwrap();
+    vm.relocate(located_gas, Some(e_located));
+    own_light(&mut vm, e_located);
+    attach(&mut vm, e_located, located_gas);
+    for (turf, bad) in [
+        (b_clickable, clickable),
+        (b_mirror, mirror),
+        (b_contents, carrier_contents),
+        (b_vis, carrier_vis),
+        (b_overlay, carrier_overlay_rs),
+    ] {
+        own_light(&mut vm, turf);
+        attach(&mut vm, turf, bad);
+    }
+
+    use crate::net::{self, NetEvent};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::{Arc, atomic::AtomicU64};
+    use std::time::Duration;
+
+    let (events, recv) = channel();
+    let addr = (0..5).find_map(|_| {
+        let addr = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        net::spawn_ws(addr, events.clone(), Arc::new(AtomicU64::new(1))).ok().map(|_| addr)
+    }).expect("loopback listener");
+    let timeout = Duration::from_secs(4);
+    let stream = TcpStream::connect_timeout(&addr, timeout).unwrap();
+    stream.set_read_timeout(Some(timeout)).unwrap();
+    let (mut ws, _) = tungstenite::client(
+        format!("ws://{addr}/?key=MoonWalker&view=full&edge=guard"),
+        stream,
+    ).unwrap();
+    let NetEvent::Connect { login, out, .. } = recv.recv_timeout(timeout).unwrap() else {
+        panic!("expected login");
+    };
+    let client = vm.connect(&login, out);
+    let mob = vm.client_mob(client).unwrap();
+
+    let mut read_view = |vm: &mut Vm| -> serde_json::Value {
+        vm.send_views();
+        loop {
+            let line = ws.read().unwrap().into_text().unwrap();
+            let msg: serde_json::Value = serde_json::from_str(&line).unwrap();
+            if msg["t"] == "view" || msg["t"] == "view_delta" {
+                break msg;
+            }
+        }
+    };
+    let guard_set = |msg: &serde_json::Value| -> crate::fast::HashSet<u32> {
+        msg["edgeGuard"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|id| id.as_u64().unwrap() as u32)
+            .collect()
+    };
+
+    // Stepping North (+12px): t_sand, t_multi_gas, t_gas_only must be published; t_openspace & t_ghost_ov rejected.
+    assert!(vm.set_player_step(mob, 0.0, 12.0));
+    let north = read_view(&mut vm);
+    let north_guard = guard_set(&north);
+    assert!(north_guard.contains(&t_sand.0), "turf with lighting_object + water_vapor gas overlay must publish in edgeGuard");
+    assert!(north_guard.contains(&t_multi_gas.0), "turf with multiple gas overlays must publish in edgeGuard");
+    assert!(north_guard.contains(&t_gas_only.0), "turf with nullspace gas overlay alone must publish in edgeGuard");
+    assert!(!north_guard.contains(&t_openspace.0), "openspace turf referencing lower-Z turf must be rejected from edgeGuard");
+    assert!(!north_guard.contains(&t_ghost_ov.0), "invisibility=60 overlay must not publish when see_invisible=0");
+    assert!(!north.to_string().contains("secret.dmi"), "must never leak secret atom from lower-Z turf");
+    let sand_row = north["atoms"].as_array().unwrap().iter().find(|r| r[0] == t_sand.0).unwrap().to_string();
+    assert!(sand_row.contains("turf-light.dmi") && sand_row.contains("atmos.dmi"));
+
+    // With see_invisible >= 60, the nullspace ghost_only overlay becomes visible and allowed.
+    vm.set_var(&Value::Ref(mob), "see_invisible", Value::Num(60.0)).unwrap();
+    let north_see = read_view(&mut vm);
+    assert!(guard_set(&north_see).contains(&t_ghost_ov.0));
+    assert!(!guard_set(&north_see).contains(&t_openspace.0));
+
+    // Stepping South (-12px): every unsafe nullspace overlay variant must be rejected.
+    assert!(vm.set_player_step(mob, 0.0, -12.0));
+    let south = read_view(&mut vm);
+    let south_guard = guard_set(&south);
+    for (label, turf) in [
+        ("clickable", b_clickable),
+        ("render_source mirror", b_mirror),
+        ("non-empty contents", b_contents),
+        ("nested vis_contents", b_vis),
+        ("render_source in overlays", b_overlay),
+    ] {
+        assert!(!south_guard.contains(&turf.0), "{label} overlay must be rejected from edgeGuard");
+    }
+    assert!(!south.to_string().contains("secret.dmi"));
+
+    // Stepping East (+12px): world-located overlay (loc != null) must be rejected.
+    assert!(vm.set_player_step(mob, 12.0, 0.0));
+    let east = read_view(&mut vm);
+    assert!(!guard_set(&east).contains(&e_located.0), "world-located vis_contents child must be rejected from edgeGuard");
+}
+
 fn check(vm: &mut Vm, peers: &mut [Peer]) {
     vm.send_views();
     for peer in peers {

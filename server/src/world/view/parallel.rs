@@ -116,8 +116,8 @@ pub(super) enum LosJobKind {
     Ray {
         key: RayKey,
         base_key: RayKey,
-        base_origins: Vec<(f32, f32)>,
-        prev_origins: Vec<(f32, f32)>,
+        base_disk: Option<(f32, f32, f32)>,
+        prev_disks: Vec<(f32, f32, f32)>,
         cached_base: Option<Vec<bool>>,
     },
 }
@@ -128,24 +128,27 @@ impl LosJob {
             LosJobKind::Visual(_) => {
                 self.seen = crate::world::stock_visibility::visual_visibility(&self.clear, self.rx, self.ry);
             }
-            LosJobKind::Ray { key, base_key, base_origins, prev_origins, cached_base } => {
+            LosJobKind::Ray { key, base_key, base_disk, prev_disks, cached_base } => {
                 if let Some(mut base) = cached_base.take() {
                     crate::world::stock_visibility::ray_box_visibility_soft_extend(
                         &mut base,
                         &self.clear,
                         self.rx,
                         self.ry,
-                        prev_origins,
+                        prev_disks,
                     );
                     self.seen = base;
                 } else {
-                    let base = crate::world::stock_visibility::ray_box_visibility_soft(
-                        &self.clear,
-                        self.rx,
-                        self.ry,
-                        base_origins,
-                    );
-                    if prev_origins.is_empty() || *key == *base_key {
+                    let base = match *base_disk {
+                        Some(disk) => crate::world::stock_visibility::ray_box_visibility_soft(
+                            &self.clear,
+                            self.rx,
+                            self.ry,
+                            &[disk],
+                        ),
+                        None => crate::world::stock_visibility::visual_visibility(&self.clear, self.rx, self.ry),
+                    };
+                    if prev_disks.is_empty() || *key == *base_key {
                         self.seen = base;
                     } else {
                         let mut extended = base.clone();
@@ -154,7 +157,7 @@ impl LosJob {
                             &self.clear,
                             self.rx,
                             self.ry,
-                            prev_origins,
+                            prev_disks,
                         );
                         self.base_seen = Some(base);
                         self.seen = extended;
@@ -535,6 +538,7 @@ pub(super) struct MainCommit<T> {
     pub transport: T,
     pub moving: bool,
     pub measure_start: Option<Instant>,
+    pub early_dedup: Option<EarlyDedupState>,
 }
 
 /// Encoded per-client output produced by Phase 2 workers.
@@ -774,6 +778,7 @@ pub(super) unsafe fn run_encode_jobs(
     pool: &rayon::ThreadPool,
     dict: &dictionary::Dictionary,
     jobs: &mut [Phase2Job],
+    min_parallel: usize,
 ) {
     let encode = |chunk: &mut [Phase2Job]| {
         ENCODE_SCRATCH.with_borrow_mut(|scratch| {
@@ -785,7 +790,7 @@ pub(super) unsafe fn run_encode_jobs(
             }
         });
     };
-    if jobs.len() < 4 {
+    if jobs.len() < min_parallel {
         encode(jobs);
     } else {
         let batch = jobs.len().div_ceil(pool.current_num_threads() * 4).clamp(1, 16);

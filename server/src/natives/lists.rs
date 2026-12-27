@@ -921,29 +921,53 @@ impl Vm {
                 };
                 let end = end.max(start);
                 if name == "Copy" {
-                    let (items, live_vars, has_assoc, is_alist) = {
+                    let (items, live_vars, has_assoc, is_alist, src_epoch) = {
                         let lb = l.borrow();
                         let src_items = if lb.alist { lb.iter_order() } else { lb.items.to_vec() };
-                        (src_items[start..end].to_vec(), lb.is_vars_proxy(), !lb.assoc.is_empty(), lb.alist)
+                        (
+                            src_items[start..end].to_vec(),
+                            lb.is_vars_proxy(),
+                            !lb.assoc.is_empty(),
+                            lb.alist,
+                            lb.pruned_del_epoch,
+                        )
                     };
                     let mut c = DmList::default();
-                    c.alist = is_alist;
-                    c.items = items.into();
-                    if live_vars || has_assoc {
-                        let (items, associations) = c.entries_mut();
-                        for item in items.iter() {
-                            if live_vars && matches!(item, Value::Text(_)) {
-                                let v = self.list_get(l, item)?;
-                                associations.insert(item.key(), v);
-                            } else if has_assoc {
-                                if let Some(v) = l.borrow().assoc.get_value(item).cloned() {
+                    let mut has_refs = false;
+                    if is_alist {
+                        c.items.reserve(items.len());
+                        let lb = l.borrow();
+                        for item in items {
+                            if matches!(item, Value::Ref(_)) {
+                                has_refs = true;
+                            }
+                            let v = if has_assoc {
+                                lb.assoc.get_value(&item).cloned().unwrap_or(Value::Null)
+                            } else {
+                                Value::Null
+                            };
+                            c.assoc.insert(item.key(), v);
+                            c.items.push(item);
+                        }
+                        c.init_alist(has_refs, src_epoch);
+                    } else {
+                        c.items = items.into();
+                        if live_vars || has_assoc {
+                            let (items, associations) = c.entries_mut();
+                            for item in items.iter() {
+                                if live_vars && matches!(item, Value::Text(_)) {
+                                    let v = self.list_get(l, item)?;
                                     associations.insert(item.key(), v);
+                                } else if has_assoc {
+                                    if let Some(v) = l.borrow().assoc.get_value(item).cloned() {
+                                        associations.insert(item.key(), v);
+                                    }
                                 }
                             }
                         }
                     }
                     let lr = crate::value::ListCell::new_rc(c);
-                    if is_alist {
+                    if is_alist && has_refs {
                         let ref_keys: Vec<Value> = lr.borrow().items.iter().filter(|v| matches!(v, Value::Ref(_))).cloned().collect();
                         for k in &ref_keys {
                             self.register_alist_ref_key(&lr, k);
@@ -972,6 +996,7 @@ impl Vm {
                                 released.push(item);
                             }
                         }
+                        list.clear_alist_if_empty(self.obj_del_epoch);
                     }
                     for old in released {
                         self.gc_release_in_mode(mode, &old);

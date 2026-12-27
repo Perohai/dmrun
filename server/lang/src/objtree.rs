@@ -392,6 +392,30 @@ impl Type {
     pub fn pretty_path(&self) -> &str { if self.is_root() { "(global)" } else { &self.path } }
     pub fn is_subpath_of(&self, parent: &str) -> bool { ispath(&self.path, parent) }
 
+    /// Clone this type's data for dynamic hot-reload attachment without duplicating the tree.
+    pub fn clone_detached(&self, parent_path: NodeIndex, parent_type: NodeIndex) -> Self {
+        Self {
+            declaration_end: self.declaration_end,
+            path: self.path.clone(),
+            path_last_slash: self.path_last_slash,
+            location: self.location,
+            location_specificity: self.location_specificity,
+            vars: self.vars.clone(),
+            procs: self.procs.clone(),
+            parent_path,
+            parent_type,
+            docs: self.docs.clone(),
+            id: self.id,
+            children: Vec::new(),
+        }
+    }
+
+    /// Compact initializers and strip unused metadata so hot-added types match boot types.
+    pub fn compact_for_runtime(&mut self) {
+        compact_runtime_type(self.is_root(), self);
+        strip_unused_type_metadata(self);
+    }
+
     pub(crate) fn get_value<'a>(&'a self, name: &str, tree: &'a ObjectTree) -> Option<&'a VarValue> {
         let mut current = Some(self);
         while let Some(ty) = current {
@@ -638,6 +662,46 @@ impl Hash for ProcRef<'_> {
     fn hash<H: Hasher>(&self, state: &mut H) { self.ty.hash(state); self.name.hash(state); self.idx.hash(state); }
 }
 
+fn compact_runtime_type(is_root: bool, ty: &mut Type) {
+    for var in ty.vars.values_mut() {
+        let value = &mut var.value;
+        let Some(expr) = value.expression.as_ref() else { continue };
+        if matches!(value.constant, Some(Constant::List(_) | Constant::Call(..) | Constant::New { .. })) {
+            value.constant = None;
+            continue;
+        }
+        if is_root || var.declaration.as_ref().is_some_and(|d| d.var_type.flags.is_static()) {
+            continue;
+        }
+        let identical = match (expr.as_term(), &value.constant) {
+            (Some(Term::Null), Some(Constant::Null(_))) => true,
+            (Some(Term::Int(a)), Some(Constant::Float(b))) => (*a as f32).to_bits() == b.to_bits(),
+            (Some(Term::Float(a)), Some(Constant::Float(b))) => a.to_bits() == b.to_bits(),
+            (Some(Term::String(a)), Some(Constant::String(b))) => !a.is_raw() && a == b,
+            _ => false,
+        };
+        if identical {
+            value.expression = None;
+        }
+    }
+}
+
+fn strip_unused_type_metadata(ty: &mut Type) {
+    ty.docs = DocCollection::default();
+    for var in ty.vars.values_mut() {
+        var.value.docs = DocCollection::default();
+    }
+    for proc in ty.procs.values_mut() {
+        if let Some(decl) = proc.declaration.as_mut() {
+            decl.return_type = ProcReturnType::default();
+        }
+        for pv in &mut proc.value {
+            pv.docs = DocCollection::default();
+            pv.body_range = None;
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct ObjectTree {
     graph: Vec<Type>,
@@ -656,58 +720,25 @@ impl ObjectTree {
     /// Keep their executable expression and release the unused folded copy.
     /// Plain instance literals, conversely, can use their folded scalar alone.
     pub fn compact_runtime_initializers(&mut self) {
-        fn compact_type(index: usize, ty: &mut Type) {
-            for var in ty.vars.values_mut() {
-                let value = &mut var.value;
-                let Some(expr) = value.expression.as_ref() else { continue };
-                if matches!(value.constant, Some(Constant::List(_) | Constant::Call(..) | Constant::New { .. })) {
-                    value.constant = None;
-                    continue;
-                }
-                if index == 0 || var.declaration.as_ref().is_some_and(|d| d.var_type.flags.is_static()) {
-                    continue;
-                }
-                let identical = match (expr.as_term(), &value.constant) {
-                    (Some(Term::Null), Some(Constant::Null(_))) => true,
-                    (Some(Term::Int(a)), Some(Constant::Float(b))) => (*a as f32).to_bits() == b.to_bits(),
-                    (Some(Term::Float(a)), Some(Constant::Float(b))) => a.to_bits() == b.to_bits(),
-                    (Some(Term::String(a)), Some(Constant::String(b))) => !a.is_raw() && a == b,
-                    _ => false,
-                };
-                if identical { value.expression = None; }
-            }
-        }
         if self.graph.len() >= 1024 {
-            self.graph.par_iter_mut().enumerate().for_each(|(i, ty)| compact_type(i, ty));
+            self.graph
+                .par_iter_mut()
+                .enumerate()
+                .for_each(|(i, ty)| compact_runtime_type(i == 0, ty));
         } else {
             for (i, ty) in self.graph.iter_mut().enumerate() {
-                compact_type(i, ty);
+                compact_runtime_type(i == 0, ty);
             }
         }
     }
 
     /// Drop doc comments, return-type annotations and body ranges unused at runtime.
     pub fn strip_unused_metadata(&mut self) {
-        fn strip_type(ty: &mut Type) {
-            ty.docs = DocCollection::default();
-            for var in ty.vars.values_mut() {
-                var.value.docs = DocCollection::default();
-            }
-            for proc in ty.procs.values_mut() {
-                if let Some(decl) = proc.declaration.as_mut() {
-                    decl.return_type = ProcReturnType::default();
-                }
-                for pv in &mut proc.value {
-                    pv.docs = DocCollection::default();
-                    pv.body_range = None;
-                }
-            }
-        }
         if self.graph.len() >= 1024 {
-            self.graph.par_iter_mut().for_each(strip_type);
+            self.graph.par_iter_mut().for_each(strip_unused_type_metadata);
         } else {
             for ty in &mut self.graph {
-                strip_type(ty);
+                strip_unused_type_metadata(ty);
             }
         }
     }

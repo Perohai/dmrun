@@ -161,12 +161,48 @@ pub(crate) struct EyePose {
     pub(crate) step: [i32; 2],
 }
 
-#[derive(Clone, Copy)]
+#[cfg(test)]
+thread_local! {
+    static TEST_EARLY_DEDUP_SKIPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[derive(Clone)]
+pub(super) struct EarlyDedupState {
+    frame_tick: u64,
+    mob: ObjId,
+    eye: ObjId,
+    center: (i32, i32, i32),
+    extent: (i32, i32),
+    shift: (i32, i32, i32, i32),
+    eye_step: [i32; 2],
+    eye_pixel: [u32; 2],
+    eye_glide: u32,
+    eye_rev: u32,
+    mob_sight_flags: i32,
+    perspective: i32,
+    see_bits: u32,
+    catalog: Option<std::num::NonZeroU64>,
+    icon_size: (u16, u16),
+    tl_bits: u32,
+    pipeline: bool,
+    mount: Option<ObjId>,
+    viewport_opacity_rev: u64,
+    level_opacity_rev: u64,
+    global_light_rev: u64,
+    vp_light_hash: u64,
+    ack_seq: Option<u32>,
+    eye_step_frac: Option<[i32; 2]>,
+    had_images: bool,
+    chunks: smallvec::SmallVec<[(chunk_fanout::SpatialChunkKey, u64); 9]>,
+}
+
+#[derive(Clone)]
 struct EarlyClientRecord {
     attempted_tick: u64,
     sent_tick: Option<u64>,
     pose: EyePose,
     prev_delta: [i32; 2],
+    dedup: Option<EarlyDedupState>,
 }
 
 /// Engine-level per-tick state for generic input-driven early view flushes.
@@ -225,6 +261,7 @@ impl EarlyInputViews {
     fn record_attempted(&mut self, client: ObjId, frame_tick: u64) {
         if let Some(rec) = self.records.get_mut(&client) {
             rec.attempted_tick = frame_tick;
+            rec.dedup = None;
         } else {
             self.records.insert(
                 client,
@@ -233,6 +270,7 @@ impl EarlyInputViews {
                     sent_tick: None,
                     pose: EyePose { eye: ObjId(0), mob: ObjId(0), center: (0, 0, 0), step: [0, 0] },
                     prev_delta: [0, 0],
+                    dedup: None,
                 },
             );
         }
@@ -240,15 +278,38 @@ impl EarlyInputViews {
 
     #[inline]
     fn record_sent(&mut self, client: ObjId, frame_tick: u64, pose: EyePose, prev_delta: [i32; 2]) {
-        self.records.insert(
-            client,
-            EarlyClientRecord {
-                attempted_tick: frame_tick,
-                sent_tick: Some(frame_tick),
-                pose,
-                prev_delta,
-            },
-        );
+        if let Some(rec) = self.records.get_mut(&client) {
+            rec.attempted_tick = frame_tick;
+            rec.sent_tick = Some(frame_tick);
+            rec.pose = pose;
+            rec.prev_delta = prev_delta;
+        } else {
+            self.records.insert(
+                client,
+                EarlyClientRecord {
+                    attempted_tick: frame_tick,
+                    sent_tick: Some(frame_tick),
+                    pose,
+                    prev_delta,
+                    dedup: None,
+                },
+            );
+        }
+    }
+
+    #[inline]
+    fn set_dedup(&mut self, client: ObjId, dedup: Option<EarlyDedupState>) {
+        if let Some(rec) = self.records.get_mut(&client) {
+            rec.dedup = dedup;
+        }
+    }
+
+    #[inline]
+    fn dedup_state(&self, client: ObjId, frame_tick: u64) -> Option<&EarlyDedupState> {
+        self.records
+            .get(&client)
+            .and_then(|r| r.dedup.as_ref())
+            .filter(|d| d.frame_tick == frame_tick)
     }
 
     #[inline]
@@ -721,6 +782,12 @@ impl LosPlan {
     }
 }
 
+struct LosEntry {
+    rev: u64,
+    clear: Box<[u8]>,
+    seen: Rc<[bool]>,
+}
+
 struct VisualEntry {
     rev: u64,
     clear: Box<[u8]>,
@@ -1001,7 +1068,7 @@ struct LosCache {
     marked: Vec<u16>,
     cached_vm: usize,
     cached_rev: u64,
-    results: BoundedLos<(i32, i32, i32, i32, i32), Rc<[bool]>>,
+    results: BoundedLos<(i32, i32, i32, i32, i32), LosEntry>,
     visual_results: BoundedLos<(i32, i32, i32, i32, i32), VisualEntry>,
     ray_results: BoundedLos<(i32, i32, i32, i32, i32, i32, i32, i32, i32), VisualEntry>,
     opacity_pass: bool,
@@ -1047,6 +1114,9 @@ struct ViewScratch {
     light_candidates: Vec<ObjId>,
     cached_lights: Vec<(ObjId, i32, i32, f32, dmrun_protocol::binary_view::VisibleLight)>,
     light_candidates_complete: bool,
+    used_chunks: smallvec::SmallVec<[(chunk_fanout::SpatialChunkKey, u64); 9]>,
+    used_chunks_complete: bool,
+    had_perim_hits: bool,
 }
 
 impl ViewScratch {
@@ -1082,12 +1152,16 @@ impl ViewScratch {
         self.light_candidates.clear();
         self.cached_lights.clear();
         self.light_candidates_complete = false;
+        self.used_chunks.clear();
+        self.used_chunks_complete = false;
+        self.had_perim_hits = false;
     }
 }
 
 #[derive(Clone, Copy)]
 struct ViewSyms {
     vm_id: usize,
+    type_tree_epoch: u32,
     buckled: Option<Sym>,
     buckled_mobs: Option<Sym>,
     mouse_pointer_icon: Option<Sym>,
@@ -1102,6 +1176,7 @@ impl ViewSyms {
     fn for_vm(vm: &Vm) -> Self {
         Self {
             vm_id: vm as *const Vm as usize,
+            type_tree_epoch: vm.type_tree_epoch,
             buckled: vm.sym_opt("buckled"),
             buckled_mobs: vm.sym_opt("buckled_mobs"),
             mouse_pointer_icon: vm.sym_opt("mouse_pointer_icon"),
@@ -1523,7 +1598,7 @@ impl ViewPass {
     fn cached_syms(&mut self, vm: &Vm) -> ViewSyms {
         let vm_id = vm as *const Vm as usize;
         if let Some(s) = self.syms {
-            if s.vm_id == vm_id {
+            if s.vm_id == vm_id && s.type_tree_epoch == vm.type_tree_epoch {
                 return s;
             }
         }
@@ -2218,61 +2293,6 @@ impl Vm {
         }
     }
 
-    fn ray_base_origins(clear: &[u8], rx: i32, ry: i32, step: [i32; 2]) -> Vec<(f32, f32)> {
-        let width = 2 * rx + 1;
-        let height = 2 * ry + 1;
-        let eye_x = (rx as f32 + 0.5 + step[0] as f32 / 32.0).clamp(0.01, width as f32 - 0.01);
-        let eye_y = (ry as f32 + 0.5 + step[1] as f32 / 32.0).clamp(0.01, height as f32 - 0.01);
-        let eye_cx = (eye_x.floor() as i32).clamp(0, width - 1);
-        let eye_cy = (eye_y.floor() as i32).clamp(0, height - 1);
-        let mut origins = Vec::with_capacity(9);
-        origins.push((eye_x, eye_y));
-        const APERTURE_R: f32 = 0.36;
-        const APERTURE_DR: f32 = APERTURE_R * std::f32::consts::FRAC_1_SQRT_2;
-        for (dx, dy) in [
-            (APERTURE_R, 0.0), (-APERTURE_R, 0.0), (0.0, APERTURE_R), (0.0, -APERTURE_R),
-            (APERTURE_DR, APERTURE_DR), (-APERTURE_DR, APERTURE_DR),
-            (APERTURE_DR, -APERTURE_DR), (-APERTURE_DR, -APERTURE_DR),
-        ] {
-            let px = eye_x + dx;
-            let py = eye_y + dy;
-            if px > 0.0 && px < width as f32 && py > 0.0 && py < height as f32 {
-                let gx = px.floor() as i32;
-                let gy = py.floor() as i32;
-                if clear[(gy * width + gx) as usize] != 0
-                    && (gx == eye_cx || clear[(gy * width + eye_cx) as usize] != 0)
-                    && (gy == eye_cy || clear[(eye_cy * width + gx) as usize] != 0)
-                {
-                    origins.push((px, py));
-                }
-            }
-        }
-        origins
-    }
-
-    fn ray_prev_origins(clear: &[u8], rx: i32, ry: i32, step: [i32; 2], prev_delta: [i32; 2]) -> Vec<(f32, f32)> {
-        if prev_delta == [0, 0] {
-            return Vec::new();
-        }
-        let width = 2 * rx + 1;
-        let height = 2 * ry + 1;
-        let eye_x = (rx as f32 + 0.5 + step[0] as f32 / 32.0).clamp(0.01, width as f32 - 0.01);
-        let eye_y = (ry as f32 + 0.5 + step[1] as f32 / 32.0).clamp(0.01, height as f32 - 0.01);
-        let prev_x = eye_x + prev_delta[0] as f32 / 32.0;
-        let prev_y = eye_y + prev_delta[1] as f32 / 32.0;
-        let mut origins = Vec::with_capacity(2);
-        for (px, py) in [(prev_x, prev_y), (0.5 * (eye_x + prev_x), 0.5 * (eye_y + prev_y))] {
-            if px >= 0.01 && px <= width as f32 - 0.01 && py >= 0.01 && py <= height as f32 - 0.01 {
-                let gx = (px.floor() as i32).clamp(0, width - 1);
-                let gy = (py.floor() as i32).clamp(0, height - 1);
-                if clear[(gy * width + gx) as usize] != 0 {
-                    origins.push((px, py));
-                }
-            }
-        }
-        origins
-    }
-
     fn sync_los_cache_header(cache: &mut LosCache, vm_id: usize, rev: u64) {
         if cache.cached_vm != vm_id {
             cache.results.clear();
@@ -2284,7 +2304,8 @@ impl Vm {
             cache.cached_vm = vm_id;
             cache.cached_rev = rev;
         } else if cache.cached_rev != rev {
-            cache.results.clear();
+            // Per-viewport opacity hashes validate `results`, `visual_results`, and `ray_results`
+            // individually so an opacity edit in one chunk never wipes all 4,096 cached viewports.
             cache.cached_rev = rev;
         }
     }
@@ -2355,7 +2376,9 @@ impl Vm {
     ) -> (Rc<[bool]>, Rc<[bool]>, Rc<[bool]>) {
         let vm_id = self as *const Vm as usize;
         let rev = self.grid.viewport_opacity_rev_hash(cz, cx - rx, cx + rx, cy - ry, cy + ry, self.opacity_rev);
-        let key = (cx, cy, cz, rx, ry, step[0], step[1], prev_delta[0], prev_delta[1]);
+        let (q_step, eff_prev, base_disk, err) =
+            super::stock_visibility::quantize_ray_params(rx, ry, step, prev_delta);
+        let key = (cx, cy, cz, rx, ry, q_step[0], q_step[1], eff_prev[0], eff_prev[1]);
         LOS_CACHE.with(|cell| {
             let mut guard = cell.borrow_mut();
             let cache = &mut *guard;
@@ -2377,11 +2400,18 @@ impl Vm {
                     return (Rc::clone(&entry.seen), op, top);
                 }
             }
-            let base_key = (cx, cy, cz, rx, ry, step[0], step[1], 0, 0);
-            let prev_origins = Self::ray_prev_origins(&cache.clear, rx, ry, step, prev_delta);
+            let base_key = (cx, cy, cz, rx, ry, q_step[0], q_step[1], 0, 0);
+            let prev_disks = super::stock_visibility::ray_prev_disks(
+                &cache.clear,
+                rx,
+                ry,
+                base_disk,
+                err,
+                eff_prev,
+            );
             // Compute or reuse the stationary base mask `(..., 0, 0)` so the
-            // tick after a move gets a 100% cache hit and other players passing
-            // through this tile only trace the 1-2 prev origins.
+            // tick after a move gets a 100% cache hit and pixel steps within the
+            // same quantized bucket share the single conservative polar map.
             let (base_seen, opaque, turf_opaque) = if key != base_key {
                 if let Some(entry) = cache.ray_results.get_mut(&base_key) {
                     if entry.rev == rev || entry.clear.as_ref() == cache.clear.as_slice() {
@@ -2391,10 +2421,9 @@ impl Vm {
                         let top = entry.ensure_turf_opaque();
                         (Rc::clone(&entry.seen), op, top)
                     } else {
-                        let base_origins = Self::ray_base_origins(&cache.clear, rx, ry, step);
                         let op: Rc<[bool]> = super::stock_visibility::clear_to_opaque(&cache.clear).into();
                         let top: Rc<[bool]> = cache.turf_opaque.iter().map(|&b| b != 0).collect::<Vec<bool>>().into();
-                        let seen: Rc<[bool]> = super::stock_visibility::ray_box_visibility_soft(&cache.clear, rx, ry, &base_origins).into();
+                        let seen: Rc<[bool]> = super::stock_visibility::ray_box_visibility_soft(&cache.clear, rx, ry, &[base_disk]).into();
                         *entry = VisualEntry {
                             rev,
                             clear: cache.clear.as_slice().into(),
@@ -2406,10 +2435,9 @@ impl Vm {
                         (seen, op, top)
                     }
                 } else {
-                    let base_origins = Self::ray_base_origins(&cache.clear, rx, ry, step);
                     let op: Rc<[bool]> = super::stock_visibility::clear_to_opaque(&cache.clear).into();
                     let top: Rc<[bool]> = cache.turf_opaque.iter().map(|&b| b != 0).collect::<Vec<bool>>().into();
-                    let seen: Rc<[bool]> = super::stock_visibility::ray_box_visibility_soft(&cache.clear, rx, ry, &base_origins).into();
+                    let seen: Rc<[bool]> = super::stock_visibility::ray_box_visibility_soft(&cache.clear, rx, ry, &[base_disk]).into();
 
                     cache.ray_results.put(
                         base_key,
@@ -2425,17 +2453,16 @@ impl Vm {
                     (seen, op, top)
                 }
             } else {
-                let base_origins = Self::ray_base_origins(&cache.clear, rx, ry, step);
                 let op: Rc<[bool]> = super::stock_visibility::clear_to_opaque(&cache.clear).into();
                 let top: Rc<[bool]> = cache.turf_opaque.iter().map(|&b| b != 0).collect::<Vec<bool>>().into();
-                let seen: Rc<[bool]> = super::stock_visibility::ray_box_visibility_soft(&cache.clear, rx, ry, &base_origins).into();
+                let seen: Rc<[bool]> = super::stock_visibility::ray_box_visibility_soft(&cache.clear, rx, ry, &[base_disk]).into();
                 (seen, op, top)
             };
-            let seen = if prev_origins.is_empty() {
+            let seen = if prev_disks.is_empty() {
                 base_seen
             } else {
                 let mut ext = base_seen.to_vec();
-                super::stock_visibility::ray_box_visibility_soft_extend(&mut ext, &cache.clear, rx, ry, &prev_origins);
+                super::stock_visibility::ray_box_visibility_soft_extend(&mut ext, &cache.clear, rx, ry, &prev_disks);
                 ext.into()
             };
 
@@ -2572,11 +2599,8 @@ impl Vm {
                 let Some((ox, oy, oz)) = origin.filter(|&(x, y, oz)| oz == z && (x - cx).abs() <= 2 * los_rx && (y - cy).abs() <= 2 * los_ry) else {
                     continue;
                 };
-                // Pre-warm perimeter wallmount expanded LOS `(ox, oy, oz, los_rx + 1, los_ry + 1)`
-                // when the viewer lacks SEE_OBJS (which bypasses perimeter LOS in collect_perimeter).
-                if (flags & SEE_OBJS) == 0 {
-                    enqueue_visual(cache, &mut jobs, (ox, oy, oz, los_rx + 1, los_ry + 1));
-                }
+                // Perimeter wall-mount LOS `(los_rx + 1, los_ry + 1)` is evaluated lazily
+                // per hit via `visual_visibility_point` only when `perim_hits` is non-empty.
                 let use_ray = conn.out.sight_shade() && pipeline && self.eye_uses_ray_fow(mob, eye, perspective);
                 if use_ray {
                     let rev = self.grid.viewport_opacity_rev_hash(
@@ -2590,7 +2614,9 @@ impl Vm {
                     let prev_delta = conn.last_snapshot.as_ref().map_or([0, 0], |snap| {
                         self.effective_prev_eye_delta(client, snap, eye, mob, (cx, cy, z), eye_step)
                     });
-                    let key = (ox, oy, oz, los_rx, los_ry, eye_step[0], eye_step[1], prev_delta[0], prev_delta[1]);
+                    let (q_step, eff_prev, base_disk, err) =
+                        super::stock_visibility::quantize_ray_params(los_rx, los_ry, eye_step, prev_delta);
+                    let key = (ox, oy, oz, los_rx, los_ry, q_step[0], q_step[1], eff_prev[0], eff_prev[1]);
                     if let Some(entry) = cache.ray_results.get(&key) {
                         if entry.rev == rev {
                             continue;
@@ -2607,8 +2633,15 @@ impl Vm {
                             continue;
                         }
                     }
-                    let base_key = (ox, oy, oz, los_rx, los_ry, eye_step[0], eye_step[1], 0, 0);
-                    let prev_origins = Self::ray_prev_origins(&cache.clear, los_rx, los_ry, eye_step, prev_delta);
+                    let base_key = (ox, oy, oz, los_rx, los_ry, q_step[0], q_step[1], 0, 0);
+                    let prev_disks = super::stock_visibility::ray_prev_disks(
+                        &cache.clear,
+                        los_rx,
+                        los_ry,
+                        base_disk,
+                        err,
+                        eff_prev,
+                    );
                     let cached_base = if key != base_key {
                         cache.ray_results.get_mut(&base_key).and_then(|entry| {
                             if entry.rev == rev || entry.clear.as_ref() == cache.clear.as_slice() {
@@ -2622,17 +2655,12 @@ impl Vm {
                     } else {
                         None
                     };
-                    let base_origins = if cached_base.is_some() {
-                        Vec::new()
-                    } else {
-                        Self::ray_base_origins(&cache.clear, los_rx, los_ry, eye_step)
-                    };
                     jobs.push(parallel::LosJob {
                         kind: parallel::LosJobKind::Ray {
                             key,
                             base_key,
-                            base_origins,
-                            prev_origins,
+                            base_disk: cached_base.is_none().then_some(base_disk),
+                            prev_disks,
                             cached_base,
                         },
                         clear: cache.clear.as_slice().into(),
@@ -2834,13 +2862,17 @@ impl Vm {
         let n = (w * h) as usize;
         let vm_id = self as *const Vm as usize;
         let rev = self.opacity_rev;
+        let vp_rev = self.grid.viewport_opacity_rev_hash(cz, cx - rx, cx + rx, cy - ry, cy + ry, rev);
         let size = (area.west + area.east + 1, area.south + area.north + 1);
         let key = (cx, cy, cz, size.0, size.1);
         LOS_CACHE.with(|cell| {
-            let mut cache = cell.borrow_mut();
-            Self::sync_los_cache_header(&mut cache, vm_id, rev);
-            if let Some(hit) = cache.results.get(&key) {
-                return Rc::clone(hit);
+            let mut guard = cell.borrow_mut();
+            let cache = &mut *guard;
+            Self::sync_los_cache_header(cache, vm_id, rev);
+            if let Some(entry) = cache.results.get_mut(&key) {
+                if entry.rev == vp_rev {
+                    return Rc::clone(&entry.seen);
+                }
             }
             cache.clear.clear();
             if !self.grid.sample_clear_rect_soa(cz, cx - rx, cx + rx, cy - ry, cy + ry, rev, &mut cache.clear) {
@@ -2856,6 +2888,12 @@ impl Vm {
                             }
                         }
                     }
+                }
+            }
+            if let Some(entry) = cache.results.get_mut(&key) {
+                if entry.clear.as_ref() == cache.clear.as_slice() {
+                    entry.rev = vp_rev;
+                    return Rc::clone(&entry.seen);
                 }
             }
             cache.vis2.clear();
@@ -2925,7 +2963,8 @@ impl Vm {
                 vis[i as usize] = -1;
             }
             let out: Rc<[bool]> = vis.iter().map(|&v| v != 0).collect::<Vec<bool>>().into();
-            cache.results.put(key, Rc::clone(&out));
+            let clear_box: Box<[u8]> = cache.clear.as_slice().into();
+            cache.results.put(key, LosEntry { rev: vp_rev, clear: clear_box, seen: Rc::clone(&out) });
             out
         })
     }
@@ -3312,13 +3351,130 @@ impl Vm {
         }
     }
 
+    /// Shared load-shedding budget for speculative early input views, aligned with
+    /// `input_observer_allowance()` (`avg_tick_ms <= 55%` and `avg_map_ms <= 15%`)
+    /// so heavy multi-player ticks don't burn MC `TICK_USAGE` on early views.
+    fn early_input_view_allowance(&self) -> Duration {
+        let target_ms = self.tick_lag() * 100.0;
+        if !target_ms.is_finite() || target_ms <= 0.0 {
+            return Duration::ZERO;
+        }
+        if (self.last_tick_ms > 0.0
+            && (self.last_tick_ms > target_ms * 0.75 || self.avg_tick_ms > target_ms * 0.55))
+            || self.avg_map_ms > target_ms * 0.15
+        {
+            return Duration::ZERO;
+        }
+        let normal = self.caches.input_observer_steps.regular_view_cost;
+        if normal >= Duration::from_secs_f32(target_ms * 0.25 / 1000.0) {
+            return Duration::ZERO;
+        }
+        Duration::from_secs_f32((target_ms * 0.025 / 1000.0).clamp(0.000_05, 0.001_25))
+    }
+
     pub(crate) fn flush_task_early_views(&mut self) {
-        if !self.caches.early_input_views.has_pending_task_moves() {
+        if !early_input_views_active() || !self.caches.early_input_views.has_pending_task_moves() {
+            self.caches.early_input_views.clear_moved_clients();
             return;
         }
         let moved = self.caches.early_input_views.take_moved_clients();
+        let base_allowance = self.early_input_view_allowance();
+        if base_allowance.is_zero() {
+            return;
+        }
+        let slice_remaining = self
+            .scheduler_slice_budget()
+            .saturating_sub(self.tick_start.elapsed());
+        let allowance = base_allowance.min(slice_remaining);
+        if allowance.is_zero() {
+            return;
+        }
+        let frame_tick = self.early_view_frame_tick();
+        let now = Instant::now();
+        let mut admitted: smallvec::SmallVec<[ObjId; 8]> = smallvec::SmallVec::new();
+        let mut poses: smallvec::SmallVec<[(ObjId, EyePose, [i32; 2]); 8]> = smallvec::SmallVec::new();
         for client in moved {
-            self.publish_early_client_view(client);
+            if self.caches.early_input_views.already_attempted(client, frame_tick) {
+                continue;
+            }
+            let Some(conn) = self.clients.get(&client).filter(|c| {
+                c.native.is_none()
+                    && !c.force_full
+                    && !c.out.waiting_for_full()
+                    && c.out.pending_views() < 2
+                    && c.early_observer_sent_tick != Some(self.tick_count)
+            }) else {
+                continue;
+            };
+            let Some(snap) = conn.last_snapshot.as_ref() else {
+                continue;
+            };
+            let Some(current_pose) = self.early_view_pose(client) else {
+                continue;
+            };
+            let snap_pose = snap.eye.map(|old| EyePose {
+                eye: old.id,
+                mob: old.mob,
+                center: (snap.header.cx, snap.header.cy, old.z),
+                step: old.step,
+            });
+            if snap_pose == Some(current_pose) {
+                continue;
+            }
+            let early_prev_delta = snap
+                .eye
+                .filter(|old| {
+                    old.id == current_pose.eye
+                        && old.mob == current_pose.mob
+                        && old.z == current_pose.center.2
+                        && (snap.header.cx - current_pose.center.0).abs() <= 4
+                        && (snap.header.cy - current_pose.center.1).abs() <= 4
+                })
+                .map_or([0, 0], |old| [
+                    (snap.header.cx - current_pose.center.0) * 32 + old.step[0] - current_pose.step[0],
+                    (snap.header.cy - current_pose.center.1) * 32 + old.step[1] - current_pose.step[1],
+                ]);
+            let last_grant = conn.early_observer_view_order;
+            self.caches.early_input_views.record_attempted(client, frame_tick);
+            let Some(order) = self.caches.early_observer_budget.admit(
+                frame_tick,
+                last_grant,
+                now,
+                allowance,
+                Duration::ZERO,
+            ) else {
+                continue;
+            };
+            self.clients.get_mut(&client).unwrap().early_observer_view_order = Some(order);
+            admitted.push(client);
+            poses.push((client, current_pose, early_prev_delta));
+        }
+        if admitted.is_empty() {
+            return;
+        }
+        // Isolate profiler attribution: deduct early-view wall time from any open DM proc
+        // frame (e.g. Master/RunQueue) and attribute it to `view_us` instead of `vm_us`.
+        let _prof_guard = crate::profiler::enter_early_view(true);
+        let vm_prof_start = (self.profile.enabled || crate::interp::proc_stats_enabled()).then(Instant::now);
+        let mut sent_clients: smallvec::SmallVec<[ObjId; 8]> = smallvec::SmallVec::new();
+        self.send_views_for_batch(Some(&admitted), Some(&mut sent_clients));
+        let spent = now.elapsed();
+        if let Some(t0) = vm_prof_start {
+            let ns = t0.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+            self.profile.paused_ns = self.profile.paused_ns.saturating_add(ns);
+        }
+        self.caches.early_observer_budget.spent += spent;
+        for (client, current_pose, early_prev_delta) in poses {
+            if sent_clients.contains(&client) {
+                self.caches
+                    .early_input_views
+                    .record_sent(client, frame_tick, current_pose, early_prev_delta);
+            }
+        }
+        if !sent_clients.is_empty() {
+            self.caches
+                .early_input_views
+                .prune_disconnected(&self.clients, frame_tick);
         }
     }
 
@@ -3361,12 +3517,8 @@ impl Vm {
         if snap_pose == Some(current_pose) {
             return false;
         }
-        let target_ms = self.tick_lag() * 100.0;
-        if target_ms.is_finite()
-            && target_ms > 0.0
-            && self.last_tick_ms > 0.0
-            && (self.last_tick_ms > target_ms * 0.85 || self.avg_tick_ms > target_ms * 0.75)
-        {
+        let allowance = self.early_input_view_allowance();
+        if allowance.is_zero() {
             return false;
         }
         let early_prev_delta = snap.eye
@@ -3382,10 +3534,6 @@ impl Vm {
                 (snap.header.cy - current_pose.center.1) * 32 + old.step[1] - current_pose.step[1],
             ]);
         let now = Instant::now();
-        // Per-tick early-view cap: at most 4% of tick_lag (clamped to [50us, 2ms])
-        // and at most 8 grants per tick with round-robin fairness so large crowds
-        // cannot stall the tick or starve individual players.
-        let allowance = Duration::from_secs_f32((self.tick_lag() * 0.004).clamp(0.000_05, 0.002));
         let last_grant = conn.early_observer_view_order;
         self.caches.early_input_views.record_attempted(client, frame_tick);
         let Some(order) = self.caches.early_observer_budget.admit(
@@ -3398,7 +3546,10 @@ impl Vm {
             return false;
         };
         self.clients.get_mut(&client).unwrap().early_observer_view_order = Some(order);
-        let sent = self.send_views_for(Some(client));
+        let _prof_guard = crate::profiler::enter_early_view(false);
+        let mut sent_clients: smallvec::SmallVec<[ObjId; 8]> = smallvec::SmallVec::new();
+        self.send_views_for_batch(Some(&[client]), Some(&mut sent_clients));
+        let sent = !sent_clients.is_empty();
         let spent = now.elapsed();
         self.caches.early_observer_budget.spent += spent;
         if sent {
@@ -3571,7 +3722,506 @@ impl Vm {
     }
 
     fn send_views_for(&mut self, selected: Option<ObjId>) -> bool {
-        let measure = selected.is_none() && crate::settings::input_observer_views_enabled();
+        match selected {
+            Some(client) => {
+                let mut sent: smallvec::SmallVec<[ObjId; 8]> = smallvec::SmallVec::new();
+                self.send_views_for_batch(Some(&[client]), Some(&mut sent));
+                !sent.is_empty()
+            }
+            None => self.send_views_for_batch(None, None),
+        }
+    }
+
+    /// Fast-check whether an early-flushed client's scene is 100% unchanged since its
+    /// same-tick early subpass, allowing end-of-tick `send_views` to skip Phase 1 and
+    /// Phase 2 completely while STILL delivering any genuine post-`SSinput` deltas.
+    #[allow(clippy::too_many_arguments)]
+    fn try_skip_early_flushed_client(
+        &mut self,
+        client: ObjId,
+        camera: Option<Camera>,
+        pre_images: Option<&[parallel::ImageFilterItem]>,
+        pass: &mut ViewPass,
+        syms: ViewSyms,
+        icon_size: (u16, u16),
+    ) -> bool {
+        let Some(Camera { mob, eye, center: (cx, cy, z), extent: (rx, ry), shift, .. }) = camera else {
+            return false;
+        };
+        let frame_tick = self.early_view_frame_tick();
+        let Some(dedup) = self.caches.early_input_views.dedup_state(client, frame_tick).cloned() else {
+            return false;
+        };
+        let Some(conn) = self.clients.get(&client) else {
+            return false;
+        };
+        if conn.native.is_some()
+            || conn.force_full
+            || conn.out.waiting_for_full()
+            || conn.move_trace.is_some()
+            || self.ext.animations.contains_key(&client)
+        {
+            return false;
+        }
+        let Some(snap) = conn.last_snapshot.as_ref() else {
+            return false;
+        };
+        if snap.client_anim.is_some() || snap.screen_has_images {
+            return false;
+        }
+        if dedup.mob != mob
+            || dedup.eye != eye
+            || dedup.center != (cx, cy, z)
+            || dedup.extent != (rx, ry)
+            || dedup.shift != shift
+            || dedup.icon_size != icon_size
+            || dedup.tl_bits != self.tick_lag().to_bits()
+            || dedup.pipeline != crate::appearance::render_pipeline()
+        {
+            return false;
+        }
+        let Some(eye_obj) = self.obj(eye) else {
+            return false;
+        };
+        if eye_obj.vars.rev() != dedup.eye_rev
+            || wire_glide(eye_obj).to_bits() != dedup.eye_glide
+            || self.eye_step(eye) != dedup.eye_step
+            || self.client_eye_pixel_bits(client) != dedup.eye_pixel
+        {
+            return false;
+        }
+        if self.sight_flags(mob) != dedup.mob_sight_flags
+            || self.client_perspective(client) != dedup.perspective
+        {
+            return false;
+        }
+        let see = self
+            .obj(mob)
+            .and_then(|o| o.vars.get_sym(sym::SEE_INVISIBLE))
+            .and_then(Value::as_num)
+            .unwrap_or(0.0);
+        if see.to_bits() != dedup.see_bits {
+            return false;
+        }
+        let catalog = self.catalog_for(client).map(crate::i18n::Catalog::id);
+        if catalog != dedup.catalog {
+            return false;
+        }
+        let eye_state = Eye {
+            id: eye,
+            mob,
+            z,
+            mount: None,
+            glide: dedup.eye_glide,
+            step: dedup.eye_step,
+            pixel: dedup.eye_pixel,
+        };
+        let mount = self
+            .eye_mount(eye_state, syms)
+            .filter(|id| snap.atoms.index.contains_key(id) && !snap.edge_guard.contains(id));
+        if mount != dedup.mount {
+            return false;
+        }
+        let (los_rx, los_ry) = expanded_los_extent((rx, ry), shift);
+        let vp_op_rev = self.grid.viewport_opacity_rev_hash(
+            z,
+            cx - los_rx - 2,
+            cx + los_rx + 2,
+            cy - los_ry - 2,
+            cy + los_ry + 2,
+            self.opacity_rev,
+        );
+        if vp_op_rev != dedup.viewport_opacity_rev
+            || self.grid.level_opacity_revision(z, self.opacity_rev) != dedup.level_opacity_rev
+        {
+            return false;
+        }
+        if conn.out.ext2() {
+            if conn.last_input_seq != dedup.ack_seq {
+                return false;
+            }
+            if crate::interp::current_light_rev() != dedup.global_light_rev {
+                return false;
+            }
+            let vp_light_hash = self
+                .grid
+                .viewport_light_rev_hash(z, cx - rx, cx + rx, cy - ry, cy + ry);
+            if vp_light_hash != dedup.vp_light_hash {
+                return false;
+            }
+            let carrier = self.eye_turf_carrier(eye);
+            let q4 = |key| {
+                carrier
+                    .and_then(|o| o.vars.get_sym(key))
+                    .and_then(Value::as_num)
+                    .map_or(0, |n| (n * 16.).round() as i32)
+            };
+            if Some([q4(sym::STEP_X), q4(sym::STEP_Y)]) != dedup.eye_step_frac {
+                return false;
+            }
+        }
+        // Verify `client.images` has no visible items.
+        if dedup.had_images {
+            return false;
+        }
+        if let Some(Value::List(list)) = self.obj(client).and_then(|o| o.vars.get_sym(sym::IMAGES)) {
+            if !list.borrow().items.is_empty()
+                && pre_images.is_none_or(|imgs| !imgs.is_empty())
+            {
+                return false;
+            }
+        }
+        // Verify HUD `client.screen` is unchanged in O(1).
+        let hud_clean = match self.obj(client).and_then(|o| o.vars.get_sym(sym::SCREEN)) {
+            None | Some(Value::Null) => snap.screen.order.is_empty() && snap.screen_omitted.is_empty(),
+            Some(Value::List(list)) => {
+                if list.borrow().items.is_empty() {
+                    snap.screen.order.is_empty() && snap.screen_omitted.is_empty()
+                } else if let Some(w) = snap.hud_valid.borrow().as_ref() {
+                    w.icon_size == icon_size
+                        && w.catalog == catalog
+                        && w.list.as_ptr() == Rc::as_ptr(list)
+                        && w.valid.get()
+                        && w.dep_lists.iter().all(|v| v.get())
+                        && (w.interned.is_empty()
+                            || (self.interned_appearance_changes != u64::MAX
+                                && (w.interned_epoch.get() == self.interned_appearance_changes
+                                    || (w.interned.iter().all(|&(id, st)| {
+                                        self.obj(id).is_some_and(|o| st.current_non_turf(o))
+                                    }) && {
+                                        w.interned_epoch.set(self.interned_appearance_changes);
+                                        true
+                                    }))))
+                        && (w.icon_resources.is_empty()
+                            || w.icon_resources.iter().all(|(id, file)| {
+                                self.ext.icons.get(id).and_then(|i| i.ready_resource()) == Some(file)
+                            }))
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        };
+        if !hud_clean {
+            return false;
+        }
+        // Verify every visible chunk from the early flush is still `Clean` with matching `content_rev`.
+        if !pass.chunks.validate_early_dedup_chunks(
+            self,
+            &pass.multi_turfs,
+            &pass.multi_turf_chunks,
+            see,
+            &dedup.chunks,
+            &mut pass.builder.inputs,
+        ) {
+            return false;
+        }
+        // Verify no pixel-shifted wall-mounted object appeared on the 1-tile perimeter after the early flush.
+        let (min_dx, max_dx, min_dy, max_dy) = shift;
+        let (left, right) = (cx - rx + min_dx, cx + rx + max_dx);
+        let (bottom, top) = (cy - ry + min_dy, cy + ry + max_dy);
+        if self.has_perim_shifted_hit(pass, z, left, right, bottom, top, catalog, see, icon_size) {
+            return false;
+        }
+        #[cfg(test)]
+        TEST_EARLY_DEDUP_SKIPS.with(|c| c.set(c.get() + 1));
+        if profile_view_phases_enabled() {
+            pass.phase_timings.fast_skipped += 1;
+        }
+        self.send_map_cursor(client, syms.mouse_pointer_icon);
+        true
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn has_perim_shifted_hit(
+        &self,
+        pass: &mut ViewPass,
+        z: i32,
+        left: i32,
+        right: i32,
+        bottom: i32,
+        top: i32,
+        catalog: Option<std::num::NonZeroU64>,
+        see: f32,
+        icon_size: (u16, u16),
+    ) -> bool {
+        let iw = (icon_size.0.max(1)) as f32;
+        let ih = (icon_size.1.max(1)) as f32;
+        let half_w = iw * 0.5;
+        let half_h = ih * 0.5;
+        let top_y = top + 1;
+        let bot_y = bottom - 1;
+        let left_x = left - 1;
+        let right_x = right + 1;
+        let perim_pass = pass.perim_pass.max(1);
+        pass.perim_pass = perim_pass;
+        let fanout_on = chunk_fanout::chunk_fanout_enabled();
+        let (pcx_lo, _) = super::grid::tile_to_chunk(left_x);
+        let (pcx_hi, _) = super::grid::tile_to_chunk(right_x);
+        let (pcy_lo, _) = super::grid::tile_to_chunk(bot_y);
+        let (pcy_hi, _) = super::grid::tile_to_chunk(top_y);
+        for pcy in pcy_lo..=pcy_hi {
+            let cy_origin = super::grid::chunk_origin(pcy);
+            let cy_end = cy_origin + (super::grid::CHUNK_SIZE as i32) - 1;
+            let has_top = top_y >= cy_origin && top_y <= cy_end;
+            let has_bot = bot_y >= cy_origin && bot_y <= cy_end;
+            let side_y0 = cy_origin.max(bottom);
+            let side_y1 = cy_end.min(top);
+            for pcx in pcx_lo..=pcx_hi {
+                let cx_origin = super::grid::chunk_origin(pcx);
+                let cx_end = cx_origin + (super::grid::CHUNK_SIZE as i32) - 1;
+                let has_left = left_x >= cx_origin && left_x <= cx_end;
+                let has_right = right_x >= cx_origin && right_x <= cx_end;
+                if !has_top && !has_bot && !(side_y0 <= side_y1 && (has_left || has_right)) {
+                    continue;
+                }
+                let mut need = [0u16; super::grid::CHUNK_SIZE];
+                if has_top || has_bot {
+                    let hx0 = cx_origin.max(left_x);
+                    let hx1 = cx_end.min(right_x);
+                    if hx0 <= hx1 {
+                        let hmask = chunk_fanout::span_mask((hx0 - cx_origin) as usize, (hx1 - cx_origin) as usize);
+                        if has_top {
+                            need[(top_y - cy_origin) as usize] |= hmask;
+                        }
+                        if has_bot {
+                            need[(bot_y - cy_origin) as usize] |= hmask;
+                        }
+                    }
+                }
+                if side_y0 <= side_y1 && (has_left || has_right) {
+                    let mut vmask = 0u16;
+                    if has_left {
+                        vmask |= 1u16 << ((left_x - cx_origin) as usize);
+                    }
+                    if has_right {
+                        vmask |= 1u16 << ((right_x - cx_origin) as usize);
+                    }
+                    let ly0 = (side_y0 - cy_origin) as usize;
+                    let ly1 = (side_y1 - cy_origin) as usize;
+                    for slot in &mut need[ly0..=ly1] {
+                        *slot |= vmask;
+                    }
+                }
+                if chunk_fanout::mask_is_empty(&need) {
+                    continue;
+                }
+                if fanout_on {
+                    if let Some(payload) = pass.chunks.current_pass_payload(z, pcx, pcy, catalog, see, icon_size) {
+                        let mut hit_mask = [0u16; super::grid::CHUNK_SIZE];
+                        let mut any_hit = false;
+                        for ly in 0..super::grid::CHUNK_SIZE {
+                            let n = need[ly];
+                            if n == 0 {
+                                continue;
+                            }
+                            let covered = n & payload.populated_mask[ly] & !payload.multi_mask[ly];
+                            if covered != 0 {
+                                need[ly] = n & !covered;
+                                if payload.has_any_perim_shifted {
+                                    let h = covered & payload.perim_shifted_mask[ly];
+                                    if h != 0 {
+                                        hit_mask[ly] = h;
+                                        any_hit = true;
+                                    }
+                                }
+                            }
+                        }
+                        if any_hit {
+                            for &(sly, slx, dx, dy) in payload.perim_shifts.as_ref() {
+                                let ly_u = usize::from(sly);
+                                if (hit_mask[ly_u] & (1u16 << slx)) == 0 {
+                                    continue;
+                                }
+                                let px = cx_origin + i32::from(slx);
+                                let py = cy_origin + i32::from(sly);
+                                if (left..=right).contains(&(px + i32::from(dx)))
+                                    && (bottom..=top).contains(&(py + i32::from(dy)))
+                                {
+                                    return true;
+                                }
+                            }
+                        }
+                        if chunk_fanout::mask_is_empty(&need) {
+                            continue;
+                        }
+                    }
+                }
+                let entry = pass.perim_chunks.entry((z, pcx, pcy, icon_size)).or_default();
+                if entry.pass != perim_pass {
+                    entry.pass = perim_pass;
+                    entry.scanned_mask = [0u16; super::grid::CHUNK_SIZE];
+                    entry.shifted_mask = [0u16; super::grid::CHUNK_SIZE];
+                    entry.has_any_shifted = false;
+                    entry.shifts.clear();
+                }
+                let mut hit_mask = [0u16; super::grid::CHUNK_SIZE];
+                let mut any_hit = false;
+                for ly in 0..super::grid::CHUNK_SIZE {
+                    let n = need[ly];
+                    if n == 0 {
+                        continue;
+                    }
+                    let mut missing = n & !entry.scanned_mask[ly];
+                    if missing != 0 {
+                        let wy = cy_origin + ly as i32;
+                        let row_slice = self.grid.row_slice(wy, z);
+                        entry.scanned_mask[ly] |= missing;
+                        while missing != 0 {
+                            let lx = missing.trailing_zeros() as usize;
+                            let bit = 1u16 << lx;
+                            missing &= missing - 1;
+                            let wx = cx_origin + lx as i32;
+                            let Some(turf) = self.grid.get_in_row(row_slice, wx, wy, z) else { continue };
+                            let Some(turf_obj) = self.obj(turf) else { continue };
+                            if turf_obj.contents.is_empty() { continue; }
+                            let before = entry.shifts.len();
+                            for cid in turf_obj.contents.iter() {
+                                let Some(obj) = self.obj(cid) else { continue };
+                                if obj.kind != Kind::Obj { continue; }
+                                if !obj.vars.may_have_own_pixel_shift()
+                                    && !eval_obj_has_default_pixel(obj, &mut pass.ty_default_pixel)
+                                {
+                                    continue;
+                                }
+                                let num = |k| obj.vars.get_sym(k).and_then(Value::as_num).unwrap_or(0.0);
+                                let ox = num(sym::PIXEL_X) + num(sym::PIXEL_W);
+                                let oy = num(sym::PIXEL_Y) + num(sym::PIXEL_Z);
+                                if ox.abs() < half_w && oy.abs() < half_h { continue; }
+                                let inv = obj.vars.get_sym(sym::INVISIBILITY).and_then(Value::as_num).unwrap_or(0.0);
+                                if inv >= 101.0 { continue; }
+                                let dx = (ox / iw).round().clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16;
+                                let dy = (oy / ih).round().clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16;
+                                entry.shifts.push((ly as u8, lx as u8, turf, dx, dy));
+                            }
+                            if entry.shifts.len() > before {
+                                entry.shifted_mask[ly] |= bit;
+                                entry.has_any_shifted = true;
+                            }
+                        }
+                    }
+                    if entry.has_any_shifted {
+                        let h = n & entry.shifted_mask[ly];
+                        if h != 0 {
+                            hit_mask[ly] = h;
+                            any_hit = true;
+                        }
+                    }
+                }
+                if any_hit {
+                    for &(sly, slx, _, dx, dy) in &entry.shifts {
+                        let ly_u = usize::from(sly);
+                        if (hit_mask[ly_u] & (1u16 << slx)) == 0 { continue; }
+                        let px = cx_origin + i32::from(slx);
+                        let py = cy_origin + i32::from(sly);
+                        if (left..=right).contains(&(px + i32::from(dx)))
+                            && (bottom..=top).contains(&(py + i32::from(dy)))
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_early_dedup_state(
+        &self,
+        client: ObjId,
+        mob: ObjId,
+        eye: ObjId,
+        center: (i32, i32, i32),
+        extent: (i32, i32),
+        shift: (i32, i32, i32, i32),
+        eye_state: Eye,
+        header: Header,
+        mob_sight_flags: i32,
+        sight: &EyeSight,
+        snap: &ViewSnapshot,
+        scratch: &ViewScratch,
+        icon_size: (u16, u16),
+    ) -> Option<EarlyDedupState> {
+        if !scratch.used_chunks_complete
+            || scratch.had_perim_hits
+            || !scratch.images.is_empty()
+            || !snap.edge_guard.is_empty()
+            || snap.client_anim.is_some()
+            || snap.screen_has_images
+            || self.ext.animations.contains_key(&client)
+            || self.clients.get(&client).is_none_or(|c| c.move_trace.is_some())
+        {
+            return None;
+        }
+        if !matches!(sight, EyeSight::All)
+            && (mob_sight_flags & (SEE_MOBS | SEE_OBJS | SEE_TURFS)) != 0
+        {
+            return None;
+        }
+        let eye_rev = self.obj(eye)?.vars.rev();
+        let see = self
+            .obj(mob)
+            .and_then(|o| o.vars.get_sym(sym::SEE_INVISIBLE))
+            .and_then(Value::as_num)
+            .unwrap_or(0.0);
+        let (cx, cy, z) = center;
+        let (rx, ry) = extent;
+        let (los_rx, los_ry) = expanded_los_extent((rx, ry), shift);
+        let vp_op_rev = self.grid.viewport_opacity_rev_hash(
+            z,
+            cx - los_rx - 2,
+            cx + los_rx + 2,
+            cy - los_ry - 2,
+            cy + los_ry + 2,
+            self.opacity_rev,
+        );
+        let carrier = self.eye_turf_carrier(eye);
+        let q4 = |key| {
+            carrier
+                .and_then(|o| o.vars.get_sym(key))
+                .and_then(Value::as_num)
+                .map_or(0, |n| (n * 16.).round() as i32)
+        };
+        Some(EarlyDedupState {
+            frame_tick: self.early_view_frame_tick(),
+            mob,
+            eye,
+            center,
+            extent,
+            shift,
+            eye_step: eye_state.step,
+            eye_pixel: eye_state.pixel,
+            eye_glide: eye_state.glide,
+            eye_rev,
+            mob_sight_flags,
+            perspective: self.client_perspective(client),
+            see_bits: see.to_bits(),
+            catalog: self.catalog_for(client).map(crate::i18n::Catalog::id),
+            icon_size,
+            tl_bits: header.tl,
+            pipeline: header.pipeline,
+            mount: eye_state.mount,
+            viewport_opacity_rev: vp_op_rev,
+            level_opacity_rev: self.grid.level_opacity_revision(z, self.opacity_rev),
+            global_light_rev: crate::interp::current_light_rev(),
+            vp_light_hash: self
+                .grid
+                .viewport_light_rev_hash(z, cx - rx, cx + rx, cy - ry, cy + ry),
+            ack_seq: self.clients[&client].last_input_seq,
+            eye_step_frac: Some([q4(sym::STEP_X), q4(sym::STEP_Y)]),
+            had_images: false,
+            chunks: scratch.used_chunks.clone(),
+        })
+    }
+
+    fn send_views_for_batch(
+        &mut self,
+        selected: Option<&[ObjId]>,
+        mut sent_out: Option<&mut smallvec::SmallVec<[ObjId; 8]>>,
+    ) -> bool {
+        let is_subpass = selected.is_some();
+        let measure = !is_subpass && crate::settings::input_observer_views_enabled();
         if self.clients.is_empty() {
             self.caches.view_pass = None;
             self.caches.input_observer_steps.regular_view_cost = Duration::ZERO;
@@ -3579,7 +4229,7 @@ impl Vm {
         }
         let mut any_sent = false;
         let regular_start = measure.then(Instant::now);
-        let prof_phases = selected.is_none() && profile_view_phases_enabled();
+        let prof_phases = !is_subpass && profile_view_phases_enabled();
         let prof_t0 = prof_phases.then(Instant::now);
         #[cfg(test)]
         let profile_start = {
@@ -3587,7 +4237,10 @@ impl Vm {
             ENABLED.get_or_init(|| std::env::var_os("DMRUN_PROFILE_FANOUT").is_some()).then(Instant::now)
         };
         let mut estimated_regular_cost = Duration::ZERO;
-        let reuse_opacity = selected.is_none() && self.clients.len() > 1;
+        let reuse_opacity = match selected {
+            None => self.clients.len() > 1,
+            Some(batch) => batch.len() > 1,
+        };
         #[cfg(test)]
         let reuse_opacity = reuse_opacity && LOS_CACHE.with(|cell| !cell.borrow().disable_opacity_reuse);
         if reuse_opacity {
@@ -3648,7 +4301,7 @@ impl Vm {
             }
             let budget = pass.budget.clone();
             match selected {
-                Some(client) => pass.clients.push(client),
+                Some(batch) => pass.clients.extend_from_slice(batch),
                 None => pass.clients.extend(self.clients.keys().copied()),
             }
             static INITIAL:std::sync::LazyLock<usize>=std::sync::LazyLock::new(||crate::settings::env_var("DMRUN_INITIAL_VIEW_BUDGET").ok().and_then(|s|s.parse().ok()).unwrap_or(24).max(1));
@@ -3808,11 +4461,17 @@ impl Vm {
                     }
                 }
             }
-            if selected.is_none() {
+            if !is_subpass {
                 // Release buffers retained for clients that have since disconnected.
                 pass.row_buffers.truncate(browser_count);
             }
-            let threads = if selected.is_none() && browser_count >= 4 {
+            let threads = if is_subpass {
+                if browser_count >= 2 {
+                    parallel::view_threads()
+                } else {
+                    1
+                }
+            } else if browser_count >= 4 {
                 parallel::view_threads()
             } else {
                 1
@@ -3841,11 +4500,28 @@ impl Vm {
                     let pre_images = pass.pre_filtered_images.get_mut(i).and_then(Option::take);
                     if self.clients[&client].native.is_some() {
                         self.send_native_view(client, &mut pass.appearances);
+                    } else if !is_subpass
+                        && self.try_skip_early_flushed_client(
+                            client,
+                            pass.cameras[i],
+                            pre_images.as_deref(),
+                            pass,
+                            syms,
+                            icon_size,
+                        )
+                    {
+                        // Early-flushed client had zero post-SSinput scene/HUD/ext2 changes.
                     } else {
                         let start = measure.then(Instant::now);
                         let transport = self.clients[&client].out.view_start();
-                        if !self.prepare_view_job(client, transport, pass.cameras[i], pre_images.as_deref(), pass, &budget, syms, icon_size, start, &mut commits, &mut jobs) {
+                        if let Some(direct_sent) = self.prepare_view_job(client, transport, pass.cameras[i], pre_images.as_deref(), pass, &budget, syms, icon_size, start, is_subpass, &mut commits, &mut jobs) {
                             // Shared public window or early fallback ran directly on main thread.
+                            if direct_sent {
+                                any_sent = true;
+                                if let Some(ref mut out) = sent_out {
+                                    out.push(client);
+                                }
+                            }
                             self.send_map_cursor(client, syms.mouse_pointer_icon);
                             if let Some(start) = start {
                                 let cost = start.elapsed() + Duration::from_micros(100);
@@ -3879,10 +4555,11 @@ impl Vm {
                 #[cfg(test)]
                 let gathered = profile_start.map(|t| t.elapsed());
                 if !jobs.is_empty() {
+                    let min_parallel = if is_subpass { 2 } else { 4 };
                     // SAFETY: `commits` is immutable and lives until Phase 3 below; workers
                     // only read `WireRow` / `bool` slices owned by `commits`.
                     unsafe {
-                        parallel::run_encode_jobs(pool, &pass.dictionary, &mut jobs);
+                        parallel::run_encode_jobs(pool, &pass.dictionary, &mut jobs, min_parallel);
                     }
                 }
                 let prof_p2_end = prof_phases.then(Instant::now);
@@ -3936,16 +4613,31 @@ impl Vm {
                     snap.header = job.header;
                     let c = self.clients.get_mut(&client).unwrap();
                     c.binary_seq = job.binary_seq;
-                    match job.output.take() {
+                    let client_sent = match job.output.take() {
                         Some(parallel::Phase2Output::Text(is_delta, packet)) => {
                             let _ = c.out.send_view_traced(is_delta, packet, commit.transport, commit.moving);
+                            true
                         }
                         Some(parallel::Phase2Output::Binary(is_delta, packet)) => {
                             let _ = c.out.send_view_binary(is_delta, packet, commit.transport, commit.moving);
+                            true
                         }
-                        None => {}
-                    }
+                        None => false,
+                    };
                     c.last_snapshot = Some(snap);
+                    if client_sent {
+                        any_sent = true;
+                        if let Some(ref mut out) = sent_out {
+                            out.push(client);
+                        }
+                        if is_subpass {
+                            let mut dedup = commit.early_dedup;
+                            if let Some(ref mut d) = dedup {
+                                d.mount = job.eye_state.mount;
+                            }
+                            self.caches.early_input_views.set_dedup(client, dedup);
+                        }
+                    }
                     self.send_map_cursor(client, syms.mouse_pointer_icon);
                     if let Some(start) = commit.measure_start {
                         let cost = start.elapsed() + Duration::from_micros(100);
@@ -4012,11 +4704,25 @@ impl Vm {
                     let client = pass.clients[i];
                     if self.clients[&client].native.is_some() {
                         self.send_native_view(client, &mut pass.appearances);
+                    } else if !is_subpass
+                        && self.try_skip_early_flushed_client(
+                            client,
+                            pass.cameras[i],
+                            None,
+                            pass,
+                            syms,
+                            icon_size,
+                        )
+                    {
+                        // Early-flushed client had zero post-SSinput scene/HUD/ext2 changes.
                     } else {
                         let start = measure.then(Instant::now);
-                        let sent = self.send_view(client, pass.cameras[i], pass, &budget, syms, icon_size);
+                        let sent = self.send_view(client, pass.cameras[i], pass, &budget, syms, icon_size, is_subpass);
                         if sent {
                             any_sent = true;
+                            if let Some(ref mut out) = sent_out {
+                                out.push(client);
+                            }
                         }
                         self.send_map_cursor(client, syms.mouse_pointer_icon);
                         if let Some(start) = start {
@@ -4374,29 +5080,104 @@ impl Vm {
         EyeSight::Remote { x, y, rx, ry, los, opaque, turf_opaque, flags, blind, mob }
     }
 
-    fn edge_guard_visuals_are_local(&self, id: ObjId, syms: ViewSyms) -> bool {
-        let has_visuals = |id| self.vis_contents_lists.get(&id).or_else(|| {
+    fn vis_contents_is_empty(&self, id: ObjId) -> bool {
+        let list = self.vis_contents_lists.get(&id).or_else(|| {
             self.obj(id)?.vars.get_sym(sym::VIS_CONTENTS).and_then(|v| {
                 if let Value::List(list) = v { Some(list) } else { None }
             })
         });
-        let Some(visuals) = has_visuals(id) else { return true };
-        match visuals.borrow().items.as_slice() {
-            [] => true,
-            [Value::Ref(light)] => {
-                // tg represents each turf's light on that turf's appearance.
-                // The lighting object must be owned by this turf and have no children.
-                self.obj(id).is_some_and(|turf| {
-                    turf.kind == Kind::Turf
-                        && syms.lighting_object.and_then(|k| turf.vars.get_sym(k)).and_then(Value::as_ref) == Some(*light)
-                }) && self.obj(*light).is_some_and(|lighting| {
-                    Some(lighting.ty) == syms.ty_lighting_object && lighting.loc.is_none()
-                        && syms.affected_turf.and_then(|k| lighting.vars.get_sym(k)).and_then(Value::as_ref) == Some(id)
-                        && has_visuals(*light).is_none_or(|list| list.borrow().items.is_empty())
-                })
+        list.is_none_or(|list| list.borrow().items.is_empty())
+    }
+
+    fn edge_guard_layers_are_static(&self, obj: &Obj) -> bool {
+        for sym_k in [sym::OVERLAYS, sym::UNDERLAYS] {
+            let Some(Value::List(list)) = obj.vars.get_sym(sym_k) else { continue };
+            for item in &list.borrow().items {
+                if let Value::Ref(rid) = *item {
+                    let Some(layer) = self.obj(rid) else { return false };
+                    let is_appearance = layer.kind == Kind::Appearance
+                        || self.has_type_flag(layer.ty, tflags::MUTABLE_APPEARANCE | tflags::IMAGE);
+                    if !is_appearance
+                        || layer.loc.is_some()
+                        || !layer.contents.is_empty()
+                        || !self.vis_contents_is_empty(rid)
+                        || matches!(
+                            layer.vars.get_sym(sym::RENDER_SOURCE),
+                            Some(Value::Text(s)) if !s.is_empty()
+                        )
+                    {
+                        return false;
+                    }
+                    for nested_k in [sym::OVERLAYS, sym::UNDERLAYS] {
+                        if let Some(Value::List(nl)) = layer.vars.get_sym(nested_k) {
+                            if !nl.borrow().items.is_empty() {
+                                return false;
+                            }
+                        }
+                    }
+                }
             }
-            _ => false,
         }
+        true
+    }
+
+    fn edge_guard_visuals_are_local(&self, id: ObjId, see: f32, syms: ViewSyms) -> bool {
+        let visuals = self.vis_contents_lists.get(&id).or_else(|| {
+            self.obj(id)?.vars.get_sym(sym::VIS_CONTENTS).and_then(|v| {
+                if let Value::List(list) = v { Some(list) } else { None }
+            })
+        });
+        let Some(visuals) = visuals else { return true };
+        let items = visuals.borrow();
+        if items.items.is_empty() {
+            return true;
+        }
+        let Some(turf) = self.obj(id).filter(|o| o.kind == Kind::Turf) else {
+            return false;
+        };
+        let turf_light = syms
+            .lighting_object
+            .and_then(|k| turf.vars.get_sym(k))
+            .and_then(Value::as_ref);
+        items.items.iter().all(|item| {
+            let Value::Ref(child_id) = *item else { return false };
+            let Some(child) = self.obj(child_id) else { return false };
+            // tg represents each turf's light on that turf's appearance.
+            // The lighting object must be owned by this turf and have no children.
+            if Some(child.ty) == syms.ty_lighting_object {
+                return turf_light == Some(child_id)
+                    && child.loc.is_none()
+                    && child.contents.is_empty()
+                    && syms
+                        .affected_turf
+                        .and_then(|k| child.vars.get_sym(k))
+                        .and_then(Value::as_ref)
+                        == Some(id)
+                    && self.vis_contents_is_empty(child_id);
+            }
+            // Also allow pure nullspace, non-interactive leaf visual overlays attached to a
+            // turf (such as gas overlays like water_vapor/plasma/miasma or pool/liquid turf
+            // overlays), while rejecting world-located objects, mobs, multi-Z lower turfs,
+            // render_source mirrors, hidden overlays, and containers/nested vis_contents.
+            child.kind == Kind::Obj
+                && child.loc.is_none()
+                && child.contents.is_empty()
+                && self.vis_contents_is_empty(child_id)
+                && child.vars.get_sym(sym::MOUSE_OPACITY).and_then(Value::as_num) == Some(0.0)
+                && {
+                    let inv = child
+                        .vars
+                        .get_sym(sym::INVISIBILITY)
+                        .and_then(Value::as_num)
+                        .unwrap_or(0.0);
+                    inv < 101.0 && (inv <= 0.0 || inv <= see)
+                }
+                && !matches!(
+                    child.vars.get_sym(sym::RENDER_SOURCE),
+                    Some(Value::Text(s)) if !s.is_empty()
+                )
+                && self.edge_guard_layers_are_static(child)
+        })
     }
 
     fn revoke_departing_ground(&self, snap: &mut ViewSnapshot, eye: Eye, header: Header) -> Vec<(i32, i32)> {
@@ -5062,6 +5843,7 @@ impl Vm {
             incoming.extend(after_order);
         } else if matches!(sight, EyeSight::None) {
             s.light_candidates_complete = true;
+            s.used_chunks_complete = true;
         } else {
             let share_strips = pass.clients.len() > 1;
             let has_xray_flags = match sight {
@@ -5084,6 +5866,7 @@ impl Vm {
             const MAX_BAND_CHUNKS: usize = 6;
             if chunk_fanout::chunk_fanout_enabled() && num_cx <= MAX_BAND_CHUNKS {
                 s.light_candidates_complete = true;
+                s.used_chunks_complete = true;
                 let (cy_lo, _) = super::grid::tile_to_chunk(bottom);
                 let (cy_hi, _) = super::grid::tile_to_chunk(top);
                 let see_bits = see.to_bits();
@@ -5163,7 +5946,19 @@ impl Vm {
                                 &mut pass.ty_default_pixel,
                                 budget,
                             );
+                            if let Some(ref p) = band_chunks[ci] {
+                                if s.used_chunks.len() < 9 {
+                                    s.used_chunks.push((p.key.spatial(), p.content_rev));
+                                } else {
+                                    s.used_chunks_complete = false;
+                                }
+                            } else {
+                                s.used_chunks_complete = false;
+                            }
                         }
+                    }
+                    if any_band_multi {
+                        s.used_chunks_complete = false;
                     }
 
                     for y in band_y0..=band_y1 {
@@ -5231,6 +6026,7 @@ impl Vm {
                                     }
                                 }
                                 let Some(&turf) = self.grid.get(&(x, y, z)) else { continue };
+                                s.used_chunks_complete = false;
                                 if !tile_full
                                     && !has_xray_flags
                                     && !is_self_tile
@@ -5623,7 +6419,7 @@ impl Vm {
                     }
                 });
             }
-            let mut expanded_los: Option<(i32, i32, i32, i32, Rc<[bool]>)> = None;
+            s.had_perim_hits = !perim_hits.is_empty();
             for (px, py, turf) in perim_hits {
                 let Some(tile) = pass.tiles.at_turf(self, turf, (px, py, z)) else { continue };
                 let tile_pass = tile.pass();
@@ -5660,17 +6456,24 @@ impl Vm {
                         EyeSight::Remote { blind: true, flags, .. } => (*flags & SEE_OBJS) != 0,
                         EyeSight::Remote { flags, .. } if (*flags & (SEE_THRU | SEE_OBJS)) != 0 => true,
                         EyeSight::Remote { los: None, .. } => true,
-                        EyeSight::Remote { x: sx, y: sy, rx: srx, ry: sry, los: Some(_), .. } => {
+                        EyeSight::Remote { x: sx, y: sy, rx: srx, ry: sry, los: Some(_), opaque, .. } => {
                             let (erx, ery) = (*srx + 1, *sry + 1);
                             let (dx, dy) = (px - *sx, py - *sy);
                             if dx.abs() > erx || dy.abs() > ery {
                                 false
                             } else {
-                                let (_, _, lrx, lry, los_buf) = expanded_los.get_or_insert_with(|| {
-                                    (*sx, *sy, erx, ery, self.visual_line_of_sight_seen(*sx, *sy, z, erx, ery))
-                                });
-                                let idx = ((dy + *lry) * (2 * *lrx + 1) + dx + *lrx) as usize;
-                                los_buf.get(idx).copied().unwrap_or(false)
+                                let w_op = (2 * *srx + 1) as usize;
+                                super::stock_visibility::visual_visibility_point(dx, dy, |tx, ty| {
+                                    if let Some(op) = opaque.as_deref() {
+                                        if tx.abs() <= *srx && ty.abs() <= *sry {
+                                            let idx = ((ty + *sry) as usize) * w_op + (tx + *srx) as usize;
+                                            return !op[idx];
+                                        }
+                                    }
+                                    self.grid
+                                        .get(&(*sx + tx, *sy + ty, z))
+                                        .is_none_or(|&t| !self.opaque_turf(t))
+                                })
                             }
                         }
                     };
@@ -5796,7 +6599,7 @@ impl Vm {
                         || a.rank != 0 && !light.is_some_and(|ty| self.obj(a.id).is_some_and(|o| o.ty == ty)) {
                         continue;
                     }
-                    if !self.edge_guard_visuals_are_local(a.id, syms) { continue; }
+                    if !self.edge_guard_visuals_are_local(a.id, see, syms) { continue; }
                     if let Some(row) = a.visible_row(self, &mut pass.builder, client, catalog, z, tile_pass, icon_size, budget) {
                         s.edge_guard.insert(row.id);
                         if want_ext2 && s.light_candidates_complete {
@@ -6104,10 +6907,10 @@ impl Vm {
     }
 
     /// Phase 1 staging for one browser client under multi-core parallel view fanout.
-    /// Returns `true` if the client was queued into `(commits, jobs)` (or had no
-    /// eye / no changes and was finalized immediately); returns `false` if handled
-    /// directly by `send_view` (shared public window), in which case the caller
-    /// finishes cursor and timing.
+    /// Returns `None` if the client was queued into `(commits, jobs)` (or had no
+    /// changes and was finalized immediately); returns `Some(sent)` if handled
+    /// directly by `send_view` (shared public window) or had no eye, in which case
+    /// the caller finishes cursor, `sent_out`, and timing.
     #[allow(clippy::too_many_arguments)]
     fn prepare_view_job<T>(
         &mut self,
@@ -6120,11 +6923,12 @@ impl Vm {
         syms: ViewSyms,
         icon_size: (u16, u16),
         measure_start: Option<Instant>,
+        is_subpass: bool,
         commits: &mut Vec<parallel::MainCommit<T>>,
         jobs: &mut Vec<parallel::Phase2Job>,
-    ) -> bool {
+    ) -> Option<bool> {
         let Some(Camera { mob, eye, center: center @ (cx, cy, z), extent: (rx, ry), shift, public }) = camera else {
-            return false;
+            return Some(false);
         };
         let out=&self.clients[&client].out;
         let view_binary = out.view_binary();
@@ -6141,8 +6945,8 @@ impl Vm {
         if window.is_some() {
             // Preserve `Rc::ptr_eq` Transition sharing for identical public windows.
             drop(transport);
-            let _ = self.send_view(client, camera, pass, budget, syms, icon_size);
-            return false;
+            let sent = self.send_view(client, camera, pass, budget, syms, icon_size, is_subpass);
+            return Some(sent);
         }
         let (los_rx, los_ry) = expanded_los_extent((rx, ry), shift);
         let mut eye_state = Eye {
@@ -6334,8 +7138,28 @@ impl Vm {
             snap.header = header;
             self.clients.get_mut(&client).unwrap().last_snapshot = Some(snap);
             self.send_map_cursor(client, syms.mouse_pointer_icon);
-            return true;
+            return None;
         }
+
+        let early_dedup = (is_subpass && !first)
+            .then(|| {
+                self.build_early_dedup_state(
+                    client,
+                    mob,
+                    eye,
+                    center,
+                    (rx, ry),
+                    shift,
+                    eye_state,
+                    header,
+                    mob_sight_flags,
+                    &sight,
+                    &snap,
+                    s,
+                    icon_size,
+                )
+            })
+            .flatten();
 
         let spare = pass.row_buffers.pop().unwrap_or_default();
         let incoming_atoms = std::mem::replace(&mut s.atoms, spare.atoms);
@@ -6370,6 +7194,7 @@ impl Vm {
             transport,
             moving,
             measure_start,
+            early_dedup,
         });
         jobs.push(parallel::Phase2Job {
             ext2,
@@ -6414,10 +7239,10 @@ impl Vm {
             screen_order: dmrun_protocol::binary_view::OrderUpdate::Unchanged,
             output: None,
         });
-        true
+        None
     }
 
-    fn send_view(&mut self, client: ObjId, camera: Option<Camera>, pass: &mut ViewPass, budget: &Rc<Budget>, syms: ViewSyms, icon_size: (u16, u16)) -> bool {
+    fn send_view(&mut self, client: ObjId, camera: Option<Camera>, pass: &mut ViewPass, budget: &Rc<Budget>, syms: ViewSyms, icon_size: (u16, u16), is_subpass: bool) -> bool {
         let transport = self.clients[&client].out.view_start();
         let Some(Camera { mob, eye, center: center @ (cx, cy, z), extent: (rx, ry), shift, public }) = camera else { return false };
         let view_now = self.caches.view_time.unwrap_or(self.time);
@@ -6704,7 +7529,29 @@ impl Vm {
         snap.eye = Some(eye_state);
         snap.client_anim = client_anim;
         snap.header = header;
-        c.last_snapshot = Some(snap);
+        let early_dedup = (is_subpass && should_send && !first)
+            .then(|| {
+                self.build_early_dedup_state(
+                    client,
+                    mob,
+                    eye,
+                    center,
+                    (rx, ry),
+                    shift,
+                    eye_state,
+                    header,
+                    mob_sight_flags,
+                    &sight,
+                    &snap,
+                    s,
+                    icon_size,
+                )
+            })
+            .flatten();
+        self.clients.get_mut(&client).unwrap().last_snapshot = Some(snap);
+        if is_subpass && should_send {
+            self.caches.early_input_views.set_dedup(client, early_dedup);
+        }
         should_send
     }
 }
@@ -8755,8 +9602,9 @@ fn precompute_los_parallel_warms_perimeter_and_edge_guard_and_skips_ghosts() {
 
     LOS_CACHE.with(|cell| {
         let cache = cell.borrow();
-        // Stepping living player has BOTH perimeter (4,4) and edge_guard (4,3) pre-warmed.
-        assert!(cache.visual_results.peek(&(8, 8, 1, 4, 4)).is_some(), "perimeter expanded LOS must be precomputed");
+        // Stepping living player has edge_guard (4,3) pre-warmed, while perimeter (4,4)
+        // is no longer unconditionally precomputed (evaluated lazily per shifted hit).
+        assert!(cache.visual_results.peek(&(8, 8, 1, 4, 4)).is_none(), "perimeter expanded LOS must not be unconditionally precomputed");
         assert!(cache.visual_results.peek(&(8, 8, 1, 4, 3)).is_some(), "edge_guard LOS must be precomputed");
         // SEE_OBJS viewer skips perimeter expanded LOS.
         assert!(cache.visual_results.peek(&(8, 10, 1, 4, 4)).is_none(), "SEE_OBJS viewer must not waste perimeter LOS");
@@ -8764,9 +9612,8 @@ fn precompute_los_parallel_warms_perimeter_and_edge_guard_and_skips_ghosts() {
         assert!(cache.visual_results.peek(&(8, 12, 1, 3, 3)).is_none(), "ghost must not precompute main LOS");
         assert!(cache.visual_results.peek(&(8, 12, 1, 4, 4)).is_none(), "ghost must not precompute perimeter LOS");
         assert!(cache.visual_results.peek(&(8, 12, 1, 4, 3)).is_none(), "stepping ghost must not precompute edge_guard LOS");
-        // All-clear living player is cached directly as all-true.
-        let clear_entry = cache.visual_results.peek(&(24, 24, 1, 4, 4)).expect("all-clear perimeter cached");
-        assert!(clear_entry.seen.iter().all(|&v| v), "all-clear LOS must be all-visible");
+        // All-clear living player has its main (3,3) ray/visual LOS cached without perimeter waste.
+        assert!(cache.visual_results.peek(&(24, 24, 1, 4, 4)).is_none(), "all-clear perimeter must not be precomputed");
     });
 
     // Running a full view pass for the stepping ghost must ALSO never populate edge_guard LOS on main thread.
@@ -11390,4 +12237,574 @@ fn early_input_view_sheds_load_caps_crowd_and_preserves_peer_caches() {
             "every moved client must receive exactly 1 total update across early + end-of-tick"
         );
     }
+}
+
+#[test]
+fn early_input_view_batches_throttles_and_dedups_end_of_tick() {
+    let src = r#"
+/world
+	maxx = 40
+	maxy = 20
+	maxz = 1
+	view = 4
+	tick_lag = 0.5
+	turf = /turf/floor
+/turf/floor
+	icon = 't.dmi'
+	icon_state = "floor"
+/obj/prop
+	icon = 't.dmi'
+	icon_state = "prop_a"
+/mob
+	icon = 't.dmi'
+	icon_state = "crew"
+/proc/ssinput_move_all(list/clients)
+	set waitfor = FALSE
+	for(var/client/C in clients)
+		C.mob.Move(get_step(C.mob, EAST), EAST)
+/proc/ssair_nop(list/clients)
+	set waitfor = FALSE
+	for(var/client/C in clients)
+		C << "ssair_nop"
+/proc/ssair_mutate(list/clients, obj/prop/P)
+	set waitfor = FALSE
+	P.icon_state = "prop_b"
+	for(var/client/C in clients)
+		C << "ssair_mutated"
+/proc/run_master_nop(list/clients)
+	spawn(0)
+		ssinput_move_all(clients)
+		ssair_nop(clients)
+/proc/run_master_mutate(list/clients, obj/prop/P)
+	spawn(0)
+		ssinput_move_all(clients)
+		ssair_mutate(clients, P)
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    let dme = dir.path().join("early_batch.dme");
+    std::fs::write(&dme, src).unwrap();
+    let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+    let mut vm = Vm::new(ctx, tree, dir.path().to_path_buf(), Default::default());
+    vm.headless = true;
+    vm.boot(&[]).unwrap();
+
+    let prop = vm.instantiate(vm.find_type("/obj/prop").unwrap()).unwrap();
+    vm.relocate(prop, Some(*vm.grid.get(&(8, 10, 1)).unwrap()));
+
+    let mut clients = Vec::new();
+    let mut rxs = Vec::new();
+    for i in 0..3 {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let login = crate::net::Login {
+            key: format!("BatchCrew{i}"),
+            locale: "en".into(),
+            token: String::new(),
+            cid: format!("bc{i}"),
+            address: "127.0.0.1".into(),
+            view_delta: true,
+        };
+        let c = vm.connect(&login, crate::net::WsOut::from_channel(tx));
+        let m = vm.client_mob(c).unwrap();
+        vm.relocate(m, Some(*vm.grid.get(&(6, 8 + i * 2, 1)).unwrap()));
+        clients.push(c);
+        rxs.push(rx);
+    }
+    let client_list = Value::list(clients.iter().copied().map(Value::Ref).collect());
+    let drain = |rx: &std::sync::mpsc::Receiver<String>| -> Vec<serde_json::Value> {
+        rx.try_iter()
+            .filter_map(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+            .filter(|m| matches!(m["t"].as_str(), Some("view" | "view_delta" | "msg")))
+            .collect()
+    };
+
+    // Warm snapshot on Tick 1.
+    vm.tick_start = Instant::now();
+    vm.tick();
+    for rx in &rxs {
+        drain(rx);
+    }
+
+    // 1. Batched early flush + end-of-tick deduplication when post-SSinput scene is unchanged:
+    //    All 3 moved clients flush in ONE single `chunks.pass` epoch (NOT 3), BEFORE `ssair_nop`,
+    //    and end-of-tick skips redundant re-encoding via `try_skip_early_flushed_client`!
+    let pass_before = vm.caches.view_pass.as_ref().unwrap().chunks.pass();
+    let dedup_before = TEST_EARLY_DEDUP_SKIPS.with(std::cell::Cell::get);
+    vm.call_proc(
+        Value::Global,
+        "run_master_nop",
+        vec![(None, client_list.clone())],
+        Value::Null,
+    )
+    .unwrap();
+    vm.tick_start = Instant::now();
+    vm.tick();
+    let pass_after = vm.caches.view_pass.as_ref().unwrap().chunks.pass();
+    let dedup_after = TEST_EARLY_DEDUP_SKIPS.with(std::cell::Cell::get);
+    // Exactly 1 early batch subpass + 1 regular end-of-tick pass = +2 (NOT +4!).
+    assert_eq!(
+        pass_after - pass_before,
+        2,
+        "3 moved clients must share ONE batched early subpass (+1) plus end-of-tick (+1), got +{}",
+        pass_after - pass_before
+    );
+    assert!(
+        dedup_after >= dedup_before + 3,
+        "all 3 unchanged early-flushed clients must skip redundant end-of-tick encoding (skips={})",
+        dedup_after - dedup_before
+    );
+    for (i, rx) in rxs.iter().enumerate() {
+        let evs = drain(rx);
+        assert_eq!(evs.len(), 2, "client {i}: expected [early_view, ssair_nop] with NO duplicate eot view, got {evs:?}");
+        assert!(matches!(evs[0]["t"].as_str(), Some("view" | "view_delta")));
+        assert_eq!(evs[1]["t"], "msg");
+    }
+
+    // 2. Genuine post-SSinput delta (`ssair_mutate` changes visible prop `icon_state`):
+    //    Early flush runs BEFORE `ssair_mutate`, AND end-of-tick MUST NOT skip — it delivers `prop_b`!
+    vm.call_proc(
+        Value::Global,
+        "run_master_mutate",
+        vec![(None, client_list.clone()), (None, Value::Ref(prop))],
+        Value::Null,
+    )
+    .unwrap();
+    vm.tick_start = Instant::now();
+    vm.tick();
+    for (i, rx) in rxs.iter().enumerate() {
+        let evs = drain(rx);
+        assert_eq!(evs.len(), 3, "client {i}: expected [early_view, ssair_mutated, eot_delta], got {evs:?}");
+        assert!(matches!(evs[0]["t"].as_str(), Some("view" | "view_delta")));
+        assert_eq!(evs[1]["t"], "msg");
+        assert_eq!(evs[2]["t"], "view_delta");
+        assert!(evs[2].to_string().contains("prop_b"));
+    }
+
+    // 3. Throttling aligned with `input_observer_allowance()`:
+    //    `avg_map_ms > target_ms * 0.15` OR `avg_tick_ms > target_ms * 0.55` sheds early flush.
+    vm.last_tick_ms = 10.0;
+    vm.avg_tick_ms = 10.0;
+    vm.avg_map_ms = 10.0; // > 15% of 50ms (= 7.5ms)
+    assert!(vm.early_input_view_allowance().is_zero());
+    vm.avg_map_ms = 2.0;
+    vm.avg_tick_ms = 30.0; // > 55% of 50ms (= 27.5ms)
+    assert!(vm.early_input_view_allowance().is_zero());
+    vm.avg_tick_ms = 20.0; // <= 55% and avg_map_ms <= 15%
+    assert!(!vm.early_input_view_allowance().is_zero());
+}
+
+#[test]
+fn chunk_fanout_in_place_expansion_preserves_witnesses_lights_and_perim_shifts() {
+    let src = r#"
+/world
+	maxx = 32
+	maxy = 32
+	maxz = 1
+	view = 3
+	turf = /turf/floor
+/turf/floor
+	icon = 't.dmi'
+	icon_state = "floor"
+/turf/wall
+	icon = 't.dmi'
+	icon_state = "wall"
+	opacity = 1
+/obj/lamp
+	icon = 't.dmi'
+	icon_state = "lamp"
+	light_range = 3
+	light_power = 2
+/obj/wallmount
+	icon = 't.dmi'
+	icon_state = "poster"
+	pixel_y = 24
+/mob
+	icon = 't.dmi'
+	icon_state = "crew"
+/world/New()
+	..()
+	// Walled chunk (cx=0, cy=0 -> tiles 1..=16): vertical wall at x=8 with doorway at y=5.
+	for(var/y = 1 to 16)
+		if(y != 5)
+			new /turf/wall(locate(8, y, 1))
+	new /obj/lamp(locate(5, 5, 1))
+	new /obj/wallmount(locate(6, 5, 1))
+	new /obj/lamp(locate(10, 5, 1))
+/mob/Login()
+	..()
+	loc = locate(5, 5, 1)
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    let dme = dir.path().join("chunk_expand.dme");
+    std::fs::write(&dme, src).unwrap();
+    let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+    let mut vm = Vm::new(ctx, tree, dir.path().to_path_buf(), Default::default());
+    vm.headless = true;
+    vm.boot(&[]).unwrap();
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let login = crate::net::Login {
+        key: "Expander".into(),
+        locale: "en".into(),
+        token: String::new(),
+        cid: "ex1".into(),
+        address: "127.0.0.1".into(),
+        view_delta: true,
+    };
+    let client = vm.connect(&login, crate::net::WsOut::from_channel(tx));
+    let mob = vm.client_mob(client).unwrap();
+
+    // Tick 1 at (5, 5): populates only tiles 2..=8 inside walled chunk (0, 0).
+    vm.tick_count = 1;
+    vm.send_views();
+    let _ = rx.try_iter().count();
+    let stats_t1 = vm.caches.view_pass.as_ref().unwrap().chunks.stats;
+    assert_eq!(stats_t1.in_place_expansions, 0);
+
+    // Tick 2 at (6, 5): reveals x=9 inside the SAME walled chunk (0, 0) -> triggers in-place expansion!
+    vm.tick_count = 2;
+    vm.relocate(mob, Some(*vm.grid.get(&(6, 5, 1)).unwrap()));
+    vm.send_views();
+    let msg_fanout = rx
+        .try_iter()
+        .filter_map(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+        .find(|m| matches!(m["t"].as_str(), Some("view" | "view_delta")))
+        .expect("fanout view message");
+    let stats_t2 = vm.caches.view_pass.as_ref().unwrap().chunks.stats;
+    assert!(
+        stats_t2.in_place_expansions >= 1,
+        "walled chunk tile expansion must happen in-place without swap_remove + full rebuild: {stats_t2:?}"
+    );
+    assert!(
+        stats_t2.surgical_tile_reuses > stats_t1.surgical_tile_reuses,
+        "clean tiles inside expanded chunk must be reused surgically: {stats_t1:?} -> {stats_t2:?}"
+    );
+
+    // Tick 3 at (7, 5): reveals x=10 (including second lamp) -> expands in-place again AND
+    // matches legacy non-fanout byte-for-byte!
+    vm.tick_count = 3;
+    vm.relocate(mob, Some(*vm.grid.get(&(7, 5, 1)).unwrap()));
+    vm.send_views();
+    let stats_t3 = vm.caches.view_pass.as_ref().unwrap().chunks.stats;
+    assert!(stats_t3.in_place_expansions > stats_t2.in_place_expansions);
+    let _ = msg_fanout;
+
+    // Compare full frame against legacy non-fanout to guarantee exact parity.
+    vm.clients.get_mut(&client).unwrap().force_full = true;
+    vm.tick_count = 4;
+    vm.send_views();
+    let full_fanout: String = rx
+        .try_iter()
+        .find(|s| s.contains("\"t\":\"view\""))
+        .expect("fanout full frame");
+
+    chunk_fanout::set_test_chunk_fanout(Some(false));
+    vm.clients.get_mut(&client).unwrap().force_full = true;
+    vm.tick_count = 5;
+    vm.send_views();
+    chunk_fanout::set_test_chunk_fanout(None);
+    let full_legacy: String = rx
+        .try_iter()
+        .find(|s| s.contains("\"t\":\"view\""))
+        .expect("legacy full frame");
+    assert_eq!(
+        full_fanout, full_legacy,
+        "in-place expanded chunk must produce byte-for-byte identical wire output to legacy"
+    );
+}
+
+#[test]
+fn pose_only_row_fast_path_reuses_pose_base_and_invalidates_on_bytecode_visual_edits() {
+    // Hard layout invariants (Obj 80 B, Value 16 B, ObjPage::slots offset 0).
+    assert_eq!(std::mem::size_of::<crate::interp::Obj>(), 80);
+    assert_eq!(std::mem::size_of::<crate::value::Value>(), 16);
+
+    let src = r#"
+/world
+	maxx = 20
+	maxy = 20
+	maxz = 1
+	view = 4
+	turf = /turf/floor
+/turf/floor
+	icon = 't.dmi'
+	icon_state = "floor"
+/obj/item/crate
+	icon = 't.dmi'
+	icon_state = "crate"
+/obj/vis_badge
+	icon = 't.dmi'
+	icon_state = "badge"
+	vis_flags = 4
+/mob/walker
+	icon = 't.dmi'
+	icon_state = "crew"
+	glide_size = 8
+/mob/walker/New()
+	..()
+	var/mutable_appearance/hat = new()
+	hat.icon = 't.dmi'
+	hat.icon_state = "hat"
+	overlays += hat
+/mob/walker/proc/set_injured()
+	icon_state = "injured"
+/mob/walker/proc/step_pose(sx, sy, d, gs)
+	step_x = sx
+	step_y = sy
+	dir = d
+	glide_size = gs
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    let dme = dir.path().join("pose_fast.dme");
+    std::fs::write(&dme, src).unwrap();
+    let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+    let mut vm = Vm::new(ctx, tree, dir.path().to_path_buf(), Default::default());
+    vm.headless = true;
+    vm.vm_enabled = true;
+    vm.boot(&[]).unwrap();
+
+    let walker = vm.instantiate(vm.find_type("/mob/walker").unwrap()).unwrap();
+    vm.relocate(walker, Some(*vm.grid.get(&(6, 5, 1)).unwrap()));
+    let crate_obj = vm.instantiate(vm.find_type("/obj/item/crate").unwrap()).unwrap();
+    vm.relocate(crate_obj, Some(*vm.grid.get(&(7, 5, 1)).unwrap()));
+    let vis_mob = vm.instantiate(vm.find_type("/mob/walker").unwrap()).unwrap();
+    vm.relocate(vis_mob, Some(*vm.grid.get(&(6, 6, 1)).unwrap()));
+    let badge = vm.instantiate(vm.find_type("/obj/vis_badge").unwrap()).unwrap();
+    let vc = vm.get_var(&Value::Ref(vis_mob), "vis_contents").unwrap();
+    vm.call_value_method(vc, "Add", vec![Value::Ref(badge)]).unwrap();
+
+    let login = crate::net::Login {
+        key: "PoseWatcher".into(),
+        locale: "en".into(),
+        token: String::new(),
+        cid: "pw1".into(),
+        address: "127.0.0.1".into(),
+        view_delta: true,
+    };
+    let client = vm.connect(&login, crate::net::WsOut::test_browser_full());
+    let eye_mob = vm.client_mob(client).unwrap();
+    vm.relocate(eye_mob, Some(*vm.grid.get(&(5, 5, 1)).unwrap()));
+
+    // Tick 1: warm rows & arm POSE_CHAIN_BIT.
+    vm.tick_count = 1;
+    vm.send_views();
+    vm.clients[&client].out.clear_test_views();
+    assert!(vm.obj(walker).unwrap().vars.pose_chain_intact());
+    assert!(vm.pose_base_rev.contains_key(&walker));
+    let walker_row_t1 = vm.clients[&client]
+        .last_snapshot
+        .as_ref()
+        .unwrap()
+        .atoms
+        .order
+        .iter()
+        .find(|r| r.id == walker)
+        .unwrap()
+        .clone();
+
+    let crate_row_t1 = vm.clients[&client]
+        .last_snapshot
+        .as_ref()
+        .unwrap()
+        .atoms
+        .order
+        .iter()
+        .find(|r| r.id == crate_obj)
+        .unwrap()
+        .clone();
+
+    // Tick 2: Pose-only mutation via compiled DM bytecode (`step_x`, `step_y`, `dir`, `glide_size`)
+    // plus tile crossing (`relocate`) on crate_obj (surface:true)!
+    let hits_before = rows::POSE_FAST_HITS.with(std::cell::Cell::get);
+    vm.call_proc(
+        Value::Ref(walker),
+        "step_pose",
+        vec![
+            (None, Value::Num(8.0)),
+            (None, Value::Num(4.0)),
+            (None, Value::Num(4.0)),
+            (None, Value::Num(12.0)),
+        ],
+        Value::Null,
+    )
+    .unwrap();
+    vm.relocate(crate_obj, Some(*vm.grid.get(&(7, 6, 1)).unwrap()));
+    assert!(vm.obj(walker).unwrap().vars.pose_chain_intact());
+    assert!(vm.obj(crate_obj).unwrap().vars.pose_chain_intact());
+
+    vm.tick_count = 2;
+    vm.send_views();
+    vm.clients[&client].out.clear_test_views();
+    let hits_after = rows::POSE_FAST_HITS.with(std::cell::Cell::get);
+    assert!(
+        hits_after >= hits_before + 2,
+        "expected pose-only fast path hits on walker + crate_obj, got +{}",
+        hits_after - hits_before
+    );
+    let walker_row_t2 = vm.clients[&client]
+        .last_snapshot
+        .as_ref()
+        .unwrap()
+        .atoms
+        .order
+        .iter()
+        .find(|r| r.id == walker)
+        .unwrap()
+        .clone();
+    let crate_row_t2 = vm.clients[&client]
+        .last_snapshot
+        .as_ref()
+        .unwrap()
+        .atoms
+        .order
+        .iter()
+        .find(|r| r.id == crate_obj)
+        .unwrap()
+        .clone();
+    assert!(
+        std::sync::Arc::ptr_eq(&walker_row_t1.wire.pose_base, &walker_row_t2.wire.pose_base),
+        "pose-only update must preserve shared pose_base Arc"
+    );
+    assert!(
+        std::sync::Arc::ptr_eq(&crate_row_t1.wire.app_cache, &crate_row_t2.wire.app_cache),
+        "tile-crossing relocate without dir/step change must reuse app_cache Arc verbatim"
+    );
+    let ptr_eq_before = rows::POSE_DELTA_PTR_EQ_HITS.with(std::cell::Cell::get);
+    let wp = walker_row_t1.wire.pose_delta(&walker_row_t2.wire).expect("walker pose_delta");
+    assert_eq!((wp.sx, wp.sy, wp.dir), (8, 4, 4));
+    let cp = crate_row_t1.wire.pose_delta(&crate_row_t2.wire).expect("crate pose_delta");
+    assert_eq!((cp.x, cp.y), (7, 6));
+    let ptr_eq_after = rows::POSE_DELTA_PTR_EQ_HITS.with(std::cell::Cell::get);
+    assert_eq!(
+        ptr_eq_after - ptr_eq_before,
+        2,
+        "WireRow::pose_delta must resolve both walker and crate via O(1) Arc::ptr_eq"
+    );
+
+    // Tick 3: GLIDE_SIZE-only change keeps `app_cache` identical (`Arc::ptr_eq`) too!
+    vm.gc_assign_own_sym(walker, sym::GLIDE_SIZE, Value::Num(16.0));
+    vm.tick_count = 3;
+    vm.send_views();
+    vm.clients[&client].out.clear_test_views();
+    let walker_row_t3 = vm.clients[&client]
+        .last_snapshot
+        .as_ref()
+        .unwrap()
+        .atoms
+        .order
+        .iter()
+        .find(|r| r.id == walker)
+        .unwrap()
+        .clone();
+    assert!(
+        std::sync::Arc::ptr_eq(&walker_row_t2.wire.app_cache, &walker_row_t3.wire.app_cache),
+        "GLIDE_SIZE-only mutation must reuse app_cache Arc verbatim"
+    );
+
+    // Tick 4: Non-pose visual edit (`icon_state = "injured"`) via COMPILED BYTECODE (`vm_exec.rs`)
+    // MUST clear `POSE_CHAIN_BIT` and emit the new icon_state!
+    vm.call_proc(Value::Ref(walker), "set_injured", vec![], Value::Null)
+        .unwrap();
+    assert!(
+        !vm.obj(walker).unwrap().vars.pose_chain_intact(),
+        "bytecode non-pose visual write must clear POSE_CHAIN_BIT!"
+    );
+    // Also change `dir` on `vis_mob` (which has `vis_contents` inheriting dir) -> must update child `"d"`!
+    vm.gc_assign_own_sym(vis_mob, sym::DIR, Value::Num(8.0));
+    vm.tick_count = 4;
+    vm.send_views();
+    let walker_row_t4 = vm.clients[&client]
+        .last_snapshot
+        .as_ref()
+        .unwrap()
+        .atoms
+        .order
+        .iter()
+        .find(|r| r.id == walker)
+        .unwrap()
+        .clone();
+    assert!(
+        walker_row_t4.json.contains("\"s\":\"injured\""),
+        "walker row must reflect bytecode icon_state edit: {}",
+        walker_row_t4.json
+    );
+    assert!(
+        !std::sync::Arc::ptr_eq(&walker_row_t3.wire.pose_base, &walker_row_t4.wire.pose_base),
+        "non-pose visual edit must allocate a fresh pose_base Arc"
+    );
+    let vis_row_t4 = vm.clients[&client]
+        .last_snapshot
+        .as_ref()
+        .unwrap()
+        .atoms
+        .order
+        .iter()
+        .find(|r| r.id == vis_mob)
+        .unwrap()
+        .clone();
+    // Child badge inherits `dir = 8` via VIS_INHERIT_DIR.
+    assert!(
+        vis_row_t4.json.contains("\"s\":\"badge\",\"d\":8"),
+        "vis_contents child with VIS_INHERIT_DIR must receive updated dir=8: {}",
+        vis_row_t4.json
+    );
+}
+
+#[test]
+fn los_cache_results_validates_per_viewport_without_global_wipe() {
+    let src = r#"
+/world
+	maxx = 60
+	maxy = 60
+	maxz = 1
+	turf = /turf/floor
+/turf/floor
+	icon = 't.dmi'
+	opacity = 0
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    let dme = dir.path().join("los_vp.dme");
+    std::fs::write(&dme, src).unwrap();
+    let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+    let mut vm = Vm::new(ctx, tree, dir.path().to_path_buf(), Default::default());
+    vm.headless = true;
+    vm.boot(&[]).unwrap();
+
+    // Populate `LOS_CACHE.results` for two distant viewports: Room A at (8, 8) and Room B at (50, 50).
+    let area = QueryBox { west: 4, east: 4, south: 4, north: 4 };
+    let seen_a1 = vm.line_of_sight(8, 8, 1, area);
+    let seen_b1 = vm.line_of_sight(50, 50, 1, area);
+    let w = 9usize;
+    assert!(seen_b1[4 * w + 6], "tile (52, 50) initially visible from (50, 50)");
+
+    // Mutate opacity inside Room B at (51, 50), bumping global `vm.opacity_rev`.
+    let wall_turf = *vm.grid.get(&(51, 50, 1)).unwrap();
+    vm.set_var_sym(&Value::Ref(wall_turf), sym::OPACITY, Value::Num(1.0))
+        .unwrap();
+
+    // Room A's viewport opacity hash is unchanged: `LOS_CACHE.results` MUST return the exact
+    // same `Rc<[bool]>` without wiping or recomputing!
+    let seen_a2 = vm.line_of_sight(8, 8, 1, area);
+    assert!(
+        Rc::ptr_eq(&seen_a1, &seen_a2),
+        "distant opacity bump must NOT wipe or recompute unaffected LOS_CACHE.results entry"
+    );
+
+    // Room B's viewport changed: `LOS_CACHE.results` MUST recompute and occlude (52, 50) behind (51, 50)!
+    let seen_b2 = vm.line_of_sight(50, 50, 1, area);
+    assert!(!Rc::ptr_eq(&seen_b1, &seen_b2));
+    assert!(seen_b2[4 * w + 5], "wall itself at (51, 50) is visible");
+    assert!(!seen_b2[4 * w + 6], "tile (52, 50) behind opaque (51, 50) must be occluded");
+
+    // Toggle an unrelated tile inside Room B's chunk on and off so `vp_rev` changes while
+    // `clear` stays identical to `seen_b2`: fallback `clear` memcmp must reuse `seen_b2`!
+    let dummy_turf = *vm.grid.get(&(50, 50, 1)).unwrap();
+    vm.set_var_sym(&Value::Ref(dummy_turf), sym::OPACITY, Value::Num(1.0))
+        .unwrap();
+    vm.set_var_sym(&Value::Ref(dummy_turf), sym::OPACITY, Value::Num(0.0))
+        .unwrap();
+    let seen_b3 = vm.line_of_sight(50, 50, 1, area);
+    assert!(
+        Rc::ptr_eq(&seen_b2, &seen_b3),
+        "no-op opacity toggle with identical clear grid must reuse cached LOS_CACHE.results via clear equality"
+    );
 }

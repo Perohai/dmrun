@@ -11,7 +11,7 @@ impl Vm {
         let (src_text, usr_text) = (shown(self, src), if usr.dm_eq(src) { "(src)".to_string() } else { shown(self, usr) });
         // A proc declared here shows as /type/proc/name; an override of an
         // inherited or built-in proc as /type/name (BYOND names the source form).
-        let declared = self.ty(ty).procs.get(name).and_then(|p| p.declaration.as_ref()).is_some_and(|d| !d.location.is_builtins());
+        let declared = self.user_proc_decl(ty, name).is_some();
         let owner = self.type_path(ty).trim_end_matches('/');
         let path = if declared || ty == self.tree.root().index() { format!("{owner}/proc/{name}") } else { format!("{owner}/{name}") };
         vec![
@@ -70,11 +70,8 @@ impl Vm {
         // The caller already excluded DM try/catch. Count once before world/Error
         // can consume the exception or emit a multi-line diagnostic.
         if !self.standby_mode {crate::metrics::global().inc_runtime_errors();}
-        let tree: &'static ObjectTree = self.tree;
         let world_ty = self.find_type("/world");
-        let user_handler = world_ty
-            .and_then(|w| tree[w].procs.get("Error"))
-            .is_some_and(|p| p.value.iter().any(|v| self.active_proc(v).code.is_some()));
+        let user_handler = world_ty.is_some_and(|w| self.type_has_code_proc(w, "Error"));
         let in_error = self.in_error_handler
             || world_ty.is_some_and(|w| {
                 (ty == w && name == "Error")

@@ -335,12 +335,12 @@ impl Vm {
     ) -> Option<&'static dm::objtree::ProcValue> {
         if !self.hot_proc_chains.is_empty() {
             if let Some(sym) = self.sym_opt(name) {
-                if let Some((_, chain)) = self.hot_proc_chains.get(&(ty, sym)) {
-                    return chain.get(idx).copied();
+                if let Some(entry) = self.hot_proc_chains.get(&(ty, sym)) {
+                    return entry.chain.get(idx).copied();
                 }
             }
         }
-        self.tree[ty]
+        self.ty(ty)
             .procs
             .get(name)
             .and_then(|p| p.value.get(idx))
@@ -350,23 +350,156 @@ impl Vm {
     pub(crate) fn proc_static_name(&self, ty: NodeIndex, name: &str) -> Option<&'static str> {
         if !self.hot_proc_chains.is_empty() {
             if let Some(sym) = self.sym_opt(name) {
-                if let Some((pname, _)) = self.hot_proc_chains.get(&(ty, sym)) {
-                    return Some(*pname);
+                if let Some(entry) = self.hot_proc_chains.get(&(ty, sym)) {
+                    return Some(entry.name);
                 }
             }
         }
-        self.tree[ty].procs.get_key_value(name).map(|(k, _)| k.as_str())
+        self.ty(ty).procs.get_key_value(name).map(|(k, _)| k.as_str())
     }
 
     pub(crate) fn active_proc_chain_len(&self, ty: NodeIndex, name: &str) -> usize {
         if !self.hot_proc_chains.is_empty() {
             if let Some(sym) = self.sym_opt(name) {
-                if let Some((_, chain)) = self.hot_proc_chains.get(&(ty, sym)) {
-                    return chain.len();
+                if let Some(entry) = self.hot_proc_chains.get(&(ty, sym)) {
+                    return entry.chain.len();
                 }
             }
         }
-        self.tree[ty].procs.get(name).map_or(0, |p| p.value.len())
+        self.ty(ty).procs.get(name).map_or(0, |p| p.value.len())
+    }
+
+    /// Whether `ty` itself currently has at least one active (non-tombstoned) proc chain.
+    pub(crate) fn type_has_active_procs(&self, ty: NodeIndex) -> bool {
+        if !self.hot_proc_types.contains(&ty) {
+            return !self.ty(ty).procs.is_empty();
+        }
+        for name in self.ty(ty).procs.keys() {
+            if self.active_proc_chain_len(ty, name.as_str()) > 0 {
+                return true;
+            }
+        }
+        self.hot_proc_chains
+            .iter()
+            .any(|(&(t, _), entry)| t == ty && !entry.chain.is_empty())
+    }
+
+    /// Whether `ty` itself has any active user-defined (or code-bearing) proc slot for `name`,
+    /// respecting `hot_proc_chains` tombstones.
+    pub(crate) fn type_has_user_proc(&self, ty: NodeIndex, sym: Sym, name: &str) -> bool {
+        if !self.hot_proc_chains.is_empty() {
+            if let Some(entry) = self.hot_proc_chains.get(&(ty, sym)) {
+                return entry
+                    .chain
+                    .iter()
+                    .any(|v| v.code.is_some() || !v.location.is_builtins());
+            }
+        }
+        self.ty(ty).procs.get(name).is_some_and(|p| {
+            p.value.iter().any(|v| {
+                let active = self.active_proc(v);
+                active.code.is_some() || !active.location.is_builtins()
+            })
+        })
+    }
+
+    /// Whether `ty` itself has any active proc slot for `name` with executable code,
+    /// respecting `hot_proc_chains` tombstones.
+    pub(crate) fn type_has_code_proc(&self, ty: NodeIndex, name: &str) -> bool {
+        if let Some(chain) = self.hot_proc_chain(ty, name) {
+            return chain.iter().any(|v| v.code.is_some());
+        }
+        self.ty(ty)
+            .procs
+            .get(name)
+            .is_some_and(|p| p.value.iter().any(|v| self.active_proc(v).code.is_some()))
+    }
+
+    /// Recompute `user_proc_names` and `member_proc_names` membership for `(sym, name)`.
+    pub(crate) fn refresh_proc_name_sets(&mut self, sym: Sym, name: &str) {
+        let root = self.tree.root().index();
+        let any_user = self
+            .all_type_indices()
+            .any(|t| self.type_has_user_proc(t, sym, name));
+        if any_user {
+            self.user_proc_names.insert(sym);
+        } else {
+            self.user_proc_names.remove(&sym);
+        }
+        let any_member = self
+            .all_type_indices()
+            .any(|t| t != root && self.active_proc_chain_len(t, name) > 0);
+        if any_member {
+            self.member_proc_names.insert(sym);
+        } else {
+            self.member_proc_names.remove(&sym);
+        }
+    }
+
+    /// Synchronize materialized `.verbs` lists on live instances of `ty` (including subtypes
+    /// and tombstoned subtypes) when `ty`'s own verb declaration status changes.
+    fn sync_materialized_verbs(&mut self, ty: NodeIndex, pname: &'static str, added: bool) {
+        if ty == self.tree.root().index() {
+            return;
+        }
+        let lists: Vec<ListRef> = self
+            .objs
+            .iter_live()
+            .filter_map(|(_, o)| {
+                if !self.is_subtype(o.ty, ty) {
+                    return None;
+                }
+                match o.vars.get_own_sym(sym::VERBS) {
+                    Some(Value::List(l)) => Some(l.clone()),
+                    _ => None,
+                }
+            })
+            .collect();
+        if lists.is_empty() {
+            return;
+        }
+        if added {
+            let verb_ref = self.declared_proc_ref(Some(ty), pname);
+            for l in lists {
+                let _ = self.verb_list_add_unique(&l, &verb_ref);
+            }
+        } else {
+            for l in lists {
+                let mode = self.gc_list_mode(&l);
+                let tracked = mode != crate::gc::GcListMode::None;
+                let current = l.borrow().items.to_vec();
+                let mut kept = Vec::with_capacity(current.len());
+                let mut released = Vec::new();
+                let mut removed_any = false;
+                for item in current {
+                    let matches = matches!(
+                        &item,
+                        Value::ProcRef(pr)
+                            if !pr.is_group()
+                                && pr.name.as_ref() == pname
+                                && pr.ty.is_some_and(|pr_ty| {
+                                    pr_ty == ty
+                                        || (self.is_subtype(pr_ty, ty)
+                                            && !self.is_verb(pr_ty, pname))
+                                })
+                    );
+                    if matches {
+                        removed_any = true;
+                        if tracked && item.is_gc() {
+                            released.push(item);
+                        }
+                    } else {
+                        kept.push(item);
+                    }
+                }
+                if removed_any {
+                    l.borrow_mut().items = kept.into();
+                    for old in released {
+                        self.gc_release_in_mode(mode, &old);
+                    }
+                }
+            }
+        }
     }
 
     pub(crate) fn snapshot_proc_for_rollback(
@@ -378,7 +511,7 @@ impl Vm {
             .proc_static_name(ty, name)
             .unwrap_or_else(|| self.intern_static_name(name));
         let sym = self.sym_opt(pname);
-        let boot_hot_procs: Vec<(usize, Option<&'static dm::objtree::ProcValue>)> = self.tree[ty]
+        let boot_hot_procs: Vec<(usize, Option<&'static dm::objtree::ProcValue>)> = self.ty(ty)
             .procs
             .get(pname)
             .map(|p| {
@@ -397,6 +530,11 @@ impl Vm {
             .then(|| sym.and_then(|s| self.root_user_procs.get(&s).copied()))
             .flatten();
         let had_user_proc_name = sym.is_some_and(|s| self.user_proc_names.contains(&s));
+        let had_member_proc_name = sym.is_some_and(|s| self.member_proc_names.contains(&s));
+        let prev_was_verb = ty != root
+            && self
+                .proc_decl(ty, pname)
+                .is_some_and(|d| d.kind == dm::ast::ProcDeclKind::Verb);
         ProcRollbackSnapshot {
             ty,
             name: pname,
@@ -404,6 +542,8 @@ impl Vm {
             prev_chain,
             prev_root_user_proc,
             had_user_proc_name,
+            had_member_proc_name,
+            prev_was_verb,
         }
     }
 
@@ -417,6 +557,10 @@ impl Vm {
         let mut restored = 0usize;
         for snap in snapshots {
             let sym = self.intern(snap.name);
+            let current_was_verb = snap.ty != root
+                && self
+                    .proc_decl(snap.ty, snap.name)
+                    .is_some_and(|d| d.kind == dm::ast::ProcDeclKind::Verb);
             for (orig_addr, prev_val) in snap.boot_hot_procs {
                 match prev_val {
                     Some(pv) => {
@@ -450,27 +594,25 @@ impl Vm {
                     }
                 }
             }
-            if !snap.had_user_proc_name {
-                let still_defined = self.hot_proc_chains.keys().any(|&(_, s)| s == sym)
-                    || self.tree.iter_types().any(|t| {
-                        t.get().procs.get(snap.name).is_some_and(|p| {
-                            p.value
-                                .iter()
-                                .any(|v| v.code.is_some() || !v.location.is_builtins())
-                        })
-                    });
-                if !still_defined {
-                    self.user_proc_names.remove(&sym);
-                }
+            if snap.had_user_proc_name {
+                self.user_proc_names.insert(sym);
+            } else if !self
+                .all_type_indices()
+                .any(|t| self.type_has_user_proc(t, sym, snap.name))
+            {
+                self.user_proc_names.remove(&sym);
             }
-            if snap.ty != root {
-                let still_member = self.hot_proc_chains.keys().any(|&(t, s)| t != root && s == sym)
-                    || self.tree.iter_types().any(|t| {
-                        t.index() != root && t.get().procs.get(snap.name).is_some_and(|p| !p.value.is_empty())
-                    });
-                if !still_member {
-                    self.member_proc_names.remove(&sym);
-                }
+            if snap.had_member_proc_name {
+                self.member_proc_names.insert(sym);
+            } else if snap.ty != root
+                && !self
+                    .all_type_indices()
+                    .any(|t| t != root && self.active_proc_chain_len(t, snap.name) > 0)
+            {
+                self.member_proc_names.remove(&sym);
+            }
+            if snap.ty != root && snap.prev_was_verb != current_was_verb {
+                self.sync_materialized_verbs(snap.ty, snap.name, snap.prev_was_verb);
             }
             self.compiled_procs
                 .retain(|&(t, _, n), _| !(t == snap.ty && n == snap.name));
@@ -554,21 +696,10 @@ impl Vm {
     pub(crate) fn can_install_proc_chain(
         &self,
         ty: NodeIndex,
-        name: &str,
-        values: &[dm::objtree::ProcValue],
+        _name: &str,
+        _values: &[dm::objtree::ProcValue],
     ) -> bool {
-        if values.is_empty() {
-            return false;
-        }
-        let boot_len = self.tree[ty]
-            .procs
-            .get(name)
-            .map_or(0, |p| p.value.len());
-        let existing_len = self
-            .sym_opt(name)
-            .and_then(|sym| self.hot_proc_chains.get(&(ty, sym)))
-            .map_or(boot_len, |(_, chain)| chain.len());
-        values.len() >= boot_len.max(existing_len)
+        ty.index() < self.total_type_count()
     }
 
     pub(crate) fn install_proc(&mut self, ty: NodeIndex, idx: usize, name: &'static str, value: dm::objtree::ProcValue) -> bool {
@@ -580,16 +711,16 @@ impl Vm {
         }
         self.del_may_sleep_cache.clear();
         let sym = self.intern(name);
-        if let Some(original) = self.tree[ty].procs.get(name).and_then(|p| p.value.get(idx)) {
+        if let Some(original) = self.ty(ty).procs.get(name).and_then(|p| p.value.get(idx)) {
             let prev = self.active_proc(original);
             // AST addresses are also cache keys and may be held by queued spawns.
             // Keep accepted generations for this round, as for the boot tree.
             let leaked: &'static dm::objtree::ProcValue = Box::leak(Box::new(value));
             self.bind_reloaded_statics(Some(prev), leaked);
             self.hot_procs.insert(original as *const _ as usize, leaked);
-            if let Some((_, chain)) = self.hot_proc_chains.get_mut(&(ty, sym)) {
-                if idx < chain.len() {
-                    chain[idx] = leaked;
+            if let Some(entry) = self.hot_proc_chains.get_mut(&(ty, sym)) {
+                if idx < entry.chain.len() {
+                    entry.chain[idx] = leaked;
                 }
             }
             self.compiled_procs.remove(&(ty, idx, name));
@@ -599,13 +730,13 @@ impl Vm {
         let prev = self
             .hot_proc_chains
             .get(&(ty, sym))
-            .and_then(|(_, chain)| chain.get(idx).copied());
+            .and_then(|entry| entry.chain.get(idx).copied());
         if let Some(prev) = prev {
             let leaked: &'static dm::objtree::ProcValue = Box::leak(Box::new(value));
             self.bind_reloaded_statics(Some(prev), leaked);
-            if let Some((_, chain)) = self.hot_proc_chains.get_mut(&(ty, sym)) {
-                if idx < chain.len() {
-                    chain[idx] = leaked;
+            if let Some(entry) = self.hot_proc_chains.get_mut(&(ty, sym)) {
+                if idx < entry.chain.len() {
+                    entry.chain[idx] = leaked;
                 }
             }
             self.compiled_procs.remove(&(ty, idx, name));
@@ -616,15 +747,25 @@ impl Vm {
     }
 
     pub(crate) fn install_proc_chain(&mut self, patch: HotProcChainPatch) -> Option<&'static str> {
-        if !self.can_install_proc_chain(patch.ty, &patch.name, &patch.values) {
+        let ty = patch.target.resolve(self)?;
+        if !self.can_install_proc_chain(ty, &patch.name, &patch.values) {
             return None;
         }
-        let ty = patch.ty;
         let sym = self.intern(&patch.name);
         let pname = self
             .proc_static_name(ty, &patch.name)
             .unwrap_or_else(|| self.intern_static_name(&patch.name));
-        let boot_vals: &'static [dm::objtree::ProcValue] = self.tree[ty]
+        let root = self.tree.root().index();
+        let prev_was_verb = ty != root
+            && self
+                .proc_decl(ty, pname)
+                .is_some_and(|d| d.kind == dm::ast::ProcDeclKind::Verb);
+        let new_is_verb = ty != root
+            && patch
+                .declaration
+                .is_some_and(|d| d.kind == dm::ast::ProcDeclKind::Verb);
+        let boot_vals: &'static [dm::objtree::ProcValue] = self
+            .ty(ty)
             .procs
             .get(&patch.name)
             .map(|p| p.value.as_slice())
@@ -632,7 +773,7 @@ impl Vm {
         let prev_chain: Option<Vec<&'static dm::objtree::ProcValue>> = self
             .hot_proc_chains
             .get(&(ty, sym))
-            .map(|(_, chain)| chain.clone());
+            .map(|entry| entry.chain.clone());
         let mut chain = Vec::with_capacity(patch.values.len());
         for (idx, value) in patch.values.into_iter().enumerate() {
             let prev = prev_chain
@@ -646,18 +787,28 @@ impl Vm {
             }
             chain.push(leaked);
         }
-        if ty == self.tree.root().index() {
+        for original in boot_vals.iter().skip(chain.len()) {
+            self.hot_procs.remove(&(original as *const _ as usize));
+        }
+
+        if ty == root {
             let decl_idx = chain
                 .iter()
                 .position(|v| v.is_declaration && !v.location.is_builtins())
-                .or_else(|| chain.iter().position(|v| v.code.is_some() || !v.location.is_builtins()));
+                .or_else(|| {
+                    chain
+                        .iter()
+                        .position(|v| v.code.is_some() || !v.location.is_builtins())
+                });
             if let Some(decl_idx) = decl_idx {
-                self.user_proc_names.insert(sym);
                 self.root_user_procs.insert(sym, (decl_idx, pname, u32::MAX));
+            } else {
+                self.root_user_procs.remove(&sym);
             }
-        } else if chain.iter().any(|v| v.code.is_some() || !v.location.is_builtins()) {
-            self.user_proc_names.insert(sym);
-            self.member_proc_names.insert(sym);
+        } else if chain
+            .iter()
+            .any(|v| v.code.is_some() || !v.location.is_builtins())
+        {
             if pname == "operator\"\"" {
                 self.any_op_stringify = true;
             }
@@ -665,36 +816,47 @@ impl Vm {
                 self.any_op_overload = true;
             }
         }
-        if ty != self.tree.root().index() && !chain.is_empty() {
-            self.member_proc_names.insert(sym);
-        }
         self.del_may_sleep_cache.clear();
-        self.hot_proc_chains.insert((ty, sym), (pname, chain));
+        self.hot_proc_chains.insert(
+            (ty, sym),
+            HotProcEntry {
+                name: pname,
+                chain,
+                declaration: patch.declaration,
+            },
+        );
         self.hot_proc_types.insert(ty);
-        self.compiled_procs.retain(|&(t, _, n), _| !(t == ty && n == pname));
+        self.refresh_proc_name_sets(sym, pname);
+        if ty != root && prev_was_verb != new_is_verb {
+            self.sync_materialized_verbs(ty, pname, new_is_verb);
+        }
+        self.compiled_procs
+            .retain(|&(t, _, n), _| !(t == ty && n == pname));
         self.invalidate_all_jit();
         Some(pname)
     }
 
     pub(crate) fn recompute_method_layout(&mut self) {
-        let mut stack: Vec<NodeIndex> = self
-            .tree
-            .iter_types()
-            .filter(|ty| ty.parent_type_index().is_none())
-            .map(|ty| ty.index())
-            .collect();
+        let n_types = self.total_type_count();
+        if self.caches.method_layout.len() != n_types {
+            self.caches
+                .method_layout
+                .resize(n_types, self.tree.root().index());
+        }
+        let (mut stack, dfs_children) = self.build_dfs_children();
         while let Some(ty) = stack.pop() {
             let i = ty.index();
-            let parent = self.tree[ty].parent_type_index();
-            let has_own = !self.tree[ty].procs.is_empty() || self.hot_proc_types.contains(&ty);
+            let parent = self.parent_type_of(ty);
+            let has_own = self.type_has_active_procs(ty);
             self.caches.method_layout[i] = parent
                 .filter(|_| !has_own)
                 .map_or(ty, |p| self.caches.method_layout[p.index()]);
-            stack.extend(self.caches.children[i].iter().copied());
+            stack.extend(dfs_children[i].iter().copied());
         }
     }
 
-    /// Invalidate all compiled Cranelift JIT tiers across cached procs, entries, and queued spawns.
+    /// Invalidate all compiled Cranelift JIT tiers across cached procs, entries, queued spawns,
+    /// and active/suspended coroutine frames.
     /// Ensures speculative JIT inlining or direct-call edges never execute stale native code after
     /// hot-reload or proc override installation.
     pub(crate) fn invalidate_all_jit(&self) {
@@ -714,6 +876,13 @@ impl Vm {
         }
         for s in &self.same_tick_spawns {
             if let Some((cp, _)) = &s.compiled {
+                cp.invalidate_jit();
+            }
+        }
+        for live in &self.frame_stack {
+            // SAFETY: `frame_stack` only retains live/suspended frames and Vm is single-threaded.
+            let frame = unsafe { &*live.ptr };
+            if let Some(cp) = &frame.cproc {
                 cp.invalidate_jit();
             }
         }
@@ -764,6 +933,17 @@ impl Vm {
         }
         for s in &self.spawns {
             if let Some((cp, _)) = &s.compiled {
+                cp.clear_call_ics_for(names);
+                if names.contains(cp.pname) {
+                    cp.parent_entry.clear();
+                }
+            }
+        }
+        for live in &self.frame_stack {
+            // SAFETY: `frame_stack` only retains live/suspended frames, and
+            // `invalidate_structural_procs` runs between ticks on the world thread.
+            let frame = unsafe { &*live.ptr };
+            if let Some(cp) = &frame.cproc {
                 cp.clear_call_ics_for(names);
                 if names.contains(cp.pname) {
                     cp.parent_entry.clear();
@@ -842,17 +1022,21 @@ impl Vm {
             entry.stale = false;
             entry.has_code = false;
             entry.is_user_empty = true;
+            entry.is_mob_new = false;
             entry.no_wait = false;
             entry.compiled = None;
             return;
         };
         let has_code = pv.code.is_some();
+        let is_user_empty = !has_code && !pv.location.is_builtins();
+        let is_mob_new = !has_code && !is_user_empty && name == "New" && self.type_path(ty) == "/mob";
         let no_wait = has_code && self.no_wait(ty, idx, name);
         let compiled = if has_code && self.vm_enabled { self.get_or_compile_proc(ty, idx, name) } else { None };
         let entry = &mut self.proc_entries[id as usize];
         entry.stale = false;
         entry.has_code = has_code;
-        entry.is_user_empty = !has_code && !pv.location.is_builtins();
+        entry.is_user_empty = is_user_empty;
+        entry.is_mob_new = is_mob_new;
         entry.no_wait = no_wait;
         entry.compiled = compiled;
     }
@@ -1070,7 +1254,9 @@ impl Vm {
         usr: Value,
         args: CallArgs<'_>,
     ) -> RtResult<Value> {
-        let pname = self.proc_static_name(ty, name).unwrap();
+        let Some(pname) = self.proc_static_name(ty, name) else {
+            return self.end_proc(Value::Null);
+        };
         if !self.overrides.is_empty() {
             let sym = self.intern(pname);
             if let Some(native) = self.overrides.get(&(ty, sym)).copied() {
@@ -1093,7 +1279,9 @@ impl Vm {
         usr: Value,
         args: CallArgs<'_>,
     ) -> RtResult<Value> {
-        let pv = self.active_proc_at(ty, idx, pname).unwrap();
+        let Some(pv) = self.active_proc_at(ty, idx, pname) else {
+            return self.end_proc(Value::Null);
+        };
         if pv.code.is_none() {
             if !pv.location.is_builtins() {
                 if self.recursion_too_deep() {
@@ -1623,8 +1811,12 @@ impl Vm {
         args: CallArgs<'_>,
     ) -> RtResult<Value> {
         let name = pname;
-        let pv = self.active_proc_at(ty, idx, name).unwrap();
-        let code = pv.code.as_ref().unwrap();
+        let Some(pv) = self.active_proc_at(ty, idx, name) else {
+            return self.end_proc(Value::Null);
+        };
+        let Some(code) = pv.code.as_ref() else {
+            return self.end_proc(Value::Null);
+        };
         if self.recursion_too_deep() {
             return self.fail_recursion(ty, pname, src, usr);
         }

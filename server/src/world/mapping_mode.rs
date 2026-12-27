@@ -1481,8 +1481,7 @@ fn handle_vv_obj(vm: &Vm, id: u32) -> MappingReply {
     // Populate computed built-in vars so VV reflects live runtime state.
     all_vars.insert("type".to_owned(), vm.type_path(obj.ty).to_owned());
     let parent_str = vm
-        .ty(obj.ty)
-        .parent_type_index()
+        .parent_type_of(obj.ty)
         .map(|p| vm.type_path(p).to_owned())
         .unwrap_or_else(|| "null".to_owned());
     all_vars.insert("parent_type".to_owned(), parent_str);

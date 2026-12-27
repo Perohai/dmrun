@@ -3102,7 +3102,7 @@ impl Vm {
             SVal::Path(p) => {
                 if let Some((owner, name)) = p.split_once("/proc/").or_else(|| p.split_once("/verb/")) {
                     let ty = if owner.is_empty() { Some(self.tree.root().index()) } else { self.find_type(owner) };
-                    ty.filter(|&ty| if owner.is_empty() { self.ty(ty).procs.contains_key(name) } else { self.find_proc(ty, name).is_some() })
+                    ty.filter(|&ty| if owner.is_empty() { self.active_proc_chain_len(ty, name) > 0 } else { self.find_proc(ty, name).is_some() })
                         .map(|ty| self.declared_proc_ref((!owner.is_empty()).then_some(ty), name))
                         .unwrap_or(Value::Null)
                 } else {
@@ -3317,11 +3317,49 @@ impl Vm {
         let Some(o) = self.obj(obj) else { return Vec::new() };
         let root = self.tree.root().index();
         let mut names = Vec::new();
+        let mut seen_decls: crate::fast::HashSet<String> = crate::fast::HashSet::default();
         let mut cur = Some(o.ty);
         while let Some(t) = cur.filter(|t| *t != root) {
+            let hot_t = !self.hot_var_types.is_empty() && self.hot_var_types.contains(&t);
+            if hot_t {
+                for (&(ht, sym), entry) in &self.hot_var_decls {
+                    if ht != t {
+                        continue;
+                    }
+                    if let crate::interp::HotVarEntry::Defined {
+                        value,
+                        decl_flags: Some(flags),
+                        ..
+                    } = entry
+                    {
+                        let name = self.sym_str(sym);
+                        let is_builtin = value.location.is_builtins()
+                            || self
+                                .ty(t)
+                                .vars
+                                .get(name)
+                                .and_then(|v| v.declaration.as_ref())
+                                .is_some_and(|d| d.location.is_builtins());
+                        if is_builtin || !seen_decls.insert(name.to_owned()) {
+                            continue;
+                        }
+                        if flags.is_tmp() || flags.is_const() || flags.is_static() {
+                            continue;
+                        }
+                        names.push(name.to_owned());
+                    }
+                }
+            }
             for (name, var) in self.ty(t).vars.iter() {
+                if hot_t
+                    && self
+                        .sym_opt(name.as_str())
+                        .is_some_and(|s| self.hot_var_decls.contains_key(&(t, s)))
+                {
+                    continue;
+                }
                 let Some(decl) = var.declaration.as_ref() else { continue };
-                if decl.location.is_builtins() || names.contains(name) {
+                if decl.location.is_builtins() || !seen_decls.insert(name.clone()) {
                     continue;
                 }
                 let flags = &decl.var_type.flags;
@@ -3330,7 +3368,7 @@ impl Vm {
                 }
                 names.push(name.clone());
             }
-            cur = self.ty(t).parent_type_index();
+            cur = self.parent_type_of(t);
         }
         let atom = o.kind.is_atom();
         let mob = o.kind == Kind::Mob;

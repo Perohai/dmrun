@@ -660,6 +660,14 @@ fn tree_sites_for(tree: &'static ObjectTree) -> TreeSiteIndex {
 /// client sockets, open SQLite connections, pending `rust_g` worker threads,
 /// and open `/savefile` handles with actionable diagnostics.
 pub fn validate_quiescent(vm: &Vm) -> Result<()> {
+    if !vm.hot_types.is_empty() || !vm.removed_types.is_empty() || vm.type_tree_epoch != 0 {
+        bail!(
+            "cannot snapshot VM after dynamic type-tree hot-reload ({} hot type(s), {} removed type(s), epoch {})",
+            vm.hot_types.len(),
+            vm.removed_types.len(),
+            vm.type_tree_epoch
+        );
+    }
     if !vm.yielders.is_empty() {
         bail!("cannot snapshot VM while executing inside an active coroutine");
     }
@@ -2715,7 +2723,7 @@ fn restore_heap_into_vm(
             let ty = restorer.node_idx(vm.tree, ty_raw)?;
             let def_idx = def_idx_raw as usize;
             let pname_owned = restorer.get_str(pname_idx)?.to_owned();
-            let (pname_static, proc_entry) = vm.tree[ty]
+            let (pname_static, proc_entry) = vm.ty(ty)
                 .procs
                 .get_key_value(pname_owned.as_str())
                 .with_context(|| format!("pending spawn proc {pname_owned} not found on type #{ty_raw}"))?;
@@ -2865,6 +2873,7 @@ fn rebuild_appearance_cache(vm: &mut Vm, appearance_ids: &[ObjId]) -> Result<()>
             }
         }
         vm.objs.truncate(saved_objs_len);
+        vm.obj_del_epoch = vm.obj_del_epoch.wrapping_add(1).max(1);
     }
 
     vm.appearance_cache = rebuilt;

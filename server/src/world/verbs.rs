@@ -98,7 +98,7 @@ enum VerbSource {
 
 impl Vm {
     fn parse_verb_settings(&self, owner: NodeIndex, name: &str) -> VerbSettings {
-        let mut settings = self.ty(owner).parent_type_index()
+        let mut settings = self.parent_type_of(owner)
             .and_then(|parent| self.find_proc(parent, name))
             .map(|(parent, _)| (*self.verb_settings(parent, name)).clone())
             .unwrap_or_default();
@@ -190,24 +190,51 @@ impl Vm {
         if let Some(cached) = self.caches.type_verbs.borrow().get(&ty).cloned() {
             return cached;
         }
+        let root = self.tree.root().index();
         let mut out: Vec<CachedVerb> = Vec::new();
         let mut seen: HashSet<&'static str> = HashSet::default();
         let mut cur = Some(ty);
         while let Some(t) = cur {
-            for (name, p) in &self.ty(t).procs {
-                if p.declaration.as_ref().is_some_and(|d| d.kind == dm::ast::ProcDeclKind::Verb)
-                    && seen.insert(name.as_str())
+            if t == root {
+                break;
+            }
+            for name in self.ty(t).procs.keys() {
+                let name = name.as_str();
+                if self
+                    .proc_decl(t, name)
+                    .is_some_and(|d| d.kind == dm::ast::ProcDeclKind::Verb)
+                    && seen.insert(name)
                 {
-                    let settings = self.verb_settings(t, name.as_str());
+                    let settings = self.verb_settings(t, name);
                     out.push(CachedVerb {
-                        name: name.as_str(),
+                        name,
                         owner: t,
-                        name_norm: norm_verb_name(name.as_str()).into_boxed_str(),
+                        name_norm: norm_verb_name(name).into_boxed_str(),
                         settings,
                     });
                 }
             }
-            cur = self.ty(t).parent_type_index();
+            if !self.hot_proc_chains.is_empty() && self.hot_proc_types.contains(&t) {
+                for (&(ht, _), entry) in &self.hot_proc_chains {
+                    if ht != t || self.ty(t).procs.contains_key(entry.name) {
+                        continue;
+                    }
+                    if entry
+                        .declaration
+                        .is_some_and(|d| d.kind == dm::ast::ProcDeclKind::Verb)
+                        && seen.insert(entry.name)
+                    {
+                        let settings = self.verb_settings(t, entry.name);
+                        out.push(CachedVerb {
+                            name: entry.name,
+                            owner: t,
+                            name_norm: norm_verb_name(entry.name).into_boxed_str(),
+                            settings,
+                        });
+                    }
+                }
+            }
+            cur = self.parent_type_of(t);
         }
         let rc = Rc::new(out);
         self.caches.type_verbs.borrow_mut().insert(ty, rc.clone());
@@ -245,7 +272,7 @@ impl Vm {
 
     /// Find a verb on an object by command name (proc name or `set name`),
     /// compared the way BYOND compares commands (case-insensitive, spaces as hyphens).
-    pub(super) fn find_object_verb(&self, holder: ObjId, command: &str) -> Option<(String, NodeIndex)> {
+    pub(crate) fn find_object_verb(&self, holder: ObjId, command: &str) -> Option<(String, NodeIndex)> {
         let obj = self.obj(holder)?;
         let want = norm_verb_name(command);
         if let Some(Value::List(l)) = obj.vars.get_sym(crate::interp::sym::VERBS) {
@@ -759,15 +786,18 @@ mod tests {
         return "hot"
 "#).unwrap();
         let (_ctx2, tree2, _) = crate::load(&hot_dme, false, None).unwrap();
-        let hot_vals = tree2.find("/obj/v").unwrap().procs.get("hot_added").unwrap().value.clone();
+        let v2 = tree2.find("/obj/v").unwrap();
+        let hot_proc = v2.procs.get("hot_added").unwrap();
+        let hot_vals = hot_proc.value.clone();
         let mut affected_types = HashSet::default();
         let mut affected_names = HashSet::default();
         affected_types.insert(v_ty);
         affected_names.insert(
             vm.install_proc_chain(HotProcChainPatch {
-                ty: v_ty,
+                target: crate::interp::HotTypeTarget::Boot(v_ty),
                 name: "hot_added".into(),
                 values: hot_vals,
+                declaration: hot_proc.declaration.as_deref().map(HotProcDecl::from),
             })
             .unwrap(),
         );

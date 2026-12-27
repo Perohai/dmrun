@@ -231,6 +231,7 @@ function bundleModule(contents, resolveDir) {
   const { outputFiles } = esbuild.buildSync({
     stdin: { contents, resolveDir: fileURLToPath(new URL(resolveDir, import.meta.url)), loader: "ts" },
     bundle: true, write: false, format: "esm", target: "es2022",
+    loader: { ".css": "empty" },
     define: { __DESK_CSS_VER__: '"test"' },
   });
   return "data:text/javascript;base64," + Buffer.from(outputFiles[0].text).toString("base64");
@@ -485,9 +486,244 @@ test("locked screen clears stale server list and tabs, and sign-out/token-switch
   });
 });
 
+function withControls(services) {
+  services.btn = services.action = (label, fn, cls = "") => {
+    const b = services.el("button", cls, label);
+    b.type = "button";
+    b.onclick = () => fn();
+    return b;
+  };
+  services.area = (v = "") => { const n = services.el("textarea"); n.value = v; return n; };
+  services.muted = (text) => services.el("small", "muted", text);
+  services.row = (...c) => services.el("div", "row", ...c);
+  services.stack = (...c) => services.el("div", "stack", ...c);
+  services.panel = (k, ...c) => services.el("section", "panel", services.el("h3", "", k), ...c);
+  services.segment = (items, current, change) => services.el("div", "segments", ...items.map((key) =>
+    services.btn(key, () => change(key), key === current ? "selected" : "")));
+}
+
+test("config files: binary files stay closed, a forbidden link says so instead of showing empty files", async () => {
+  await withDom(async ({ dom, services, api }) => {
+    withControls(services);
+    const mod = await import(bundleModule('export * from "./config-files";', "../src/views/") + "#config-files");
+    const life = new dom.window.AbortController(), sent = [];
+    let tree = { files: [{ path: "config/config.txt", exists: false }, { path: "dmrun.json", exists: true }], folders: [], undeclared_link: "/srv/shared/config" };
+    api.request = async (path, options = {}) => {
+      sent.push([options.method ?? "GET", path, options.body]);
+      if (path.endsWith("/configs")) return tree;
+      if (path.endsWith("/configs/file")) return { raw: "", entries: [], format: options.query.path.endsWith(".ogg") ? "binary" : "json" };
+      return options.wrap ? { external_storage: { data: "/srv/data" } } : {};
+    };
+    assert.deepEqual(mod.configNames(tree), ["dmrun.json"]);
+    const may = (...list) => ({ can: (p) => list.includes(p) });
+    assert.equal(mod.linkNotice(may("edit_configs"), "instances/a", tree, life.signal).textContent, "cfg_linkOther");
+    assert.equal(mod.linkNotice(may("manage_instances"), "instances/a", { ...tree, undeclared_link: undefined }, life.signal), undefined);
+    const notice = mod.linkNotice(may("manage_instances"), "instances/a", tree, life.signal, () => {});
+    await notice.querySelector("button").onclick();
+    assert.deepEqual(sent.at(-1), ["PATCH", "instances/a", { external_storage: { data: "/srv/data", config: "/srv/shared/config" } }]);
+
+    tree = { files: [{ path: "config/a/song.ogg", exists: true, writable: true }], folders: ["config/a", "config/b"] };
+    assert.equal(mod.isEmpty(tree, "config/a"), false);
+    assert.equal(mod.isEmpty(tree, "config/b"), true);
+    assert.equal(mod.MAX_CONFIG_UPLOAD_BYTES, 16 * 1024 * 1024);
+    assert.equal(mod.removable({ path: "config/x.bak-old", exists: true, writable: false }), false);
+    assert.equal(mod.removable({ path: "config/dbconfig.txt", exists: true, writable: true }, false), false);
+    assert.equal(mod.removable({ path: "config/dbconfig.txt", exists: true, writable: true }, true), true);
+    assert.equal(mod.removable({ path: "config/config.txt", exists: true, writable: true }, false), true);
+    const editor = mod.configEditor(may("edit_configs"), "instances/a", tree.files, life.signal);
+    await editor.load("config/a/song.ogg");
+    assert.equal(editor.body.textContent, "cfg_binary");
+    assert.equal(editor.body.querySelector("button"), null);
+    life.abort();
+  });
+});
+
+test("Access page asks only for what the role may see and forgets a secret with the next choice", async () => {
+  await withDom(async ({ dom, services, api }) => {
+    const { el } = services, asked = [];
+    dom.window.document.documentElement.lang = "en";
+    const token = (id) => ({ id, label: id, role: "viewer", token_prefix: "dmst_", allowed_instances: [], created_at_ms: 1, created_by: "root", revoked: false, use_count: 0, status: "active" });
+    services.action = (text, fn, cls = "") => {
+      const b = el("button", cls, text);
+      b.type = "button";
+      b.onclick = () => fn();
+      return b;
+    };
+    services.numeric = (v) => services.input(String(v), "number");
+    api.desk = { layout: defaultLayout(), saveLayout() {} };
+    api.request = async (path, { method = "GET" } = {}) => {
+      asked.push(method + " " + path);
+      if (method === "POST") return { token: "dmst_secret", record: token("new") };
+      return path === "access/audit" ? { entries: [] } : { tokens: [token("old"), token("new")] };
+    };
+    const { accessPage } = await import(bundleModule('export * from "./access-page";', "../src/desk/") + "#access");
+    const open = async (...can) => {
+      const root = el("div"), life = new dom.window.AbortController();
+      dom.window.document.body.replaceChildren(root);
+      accessPage({ root, signal: life.signal, info: {}, instances: [], can: (p) => can.includes(p) });
+      await new Promise((r) => setTimeout(r, 0));
+      return root;
+    };
+    let page = await open("view_audit");
+    assert.deepEqual(asked, ["GET access/audit"]);
+    assert.equal(page.querySelector("form"), null);
+    asked.length = 0;
+    page = await open("manage_access");
+    assert.deepEqual(asked, ["GET access/tokens"]);
+    page.querySelector("form input").value = "new";
+    await page.querySelector("form .primary").onclick();
+    assert.equal(page.querySelector(".dk-acc-secret input").value, "dmst_secret");
+    page.querySelector("button.dk-acc-token").click();
+    assert.equal(page.querySelector(".dk-acc-secret"), null);
+    page.querySelectorAll("button.dk-acc-token")[1].click();
+    assert.equal(page.querySelector(".dk-acc-secret"), null);
+    api.desk = undefined;
+  });
+});
+
+test("Access page refuses invalid custom expiry and whitespace-only names, and wraps copy() errors via run()", async () => {
+  await withDom(async ({ dom, services, api }) => {
+    const { el } = services;
+    const posts = [], runErrors = [];
+    dom.window.document.documentElement.lang = "en";
+    const token = (id, label = id) => ({
+      id, label, role: "operator", token_prefix: "dmst_", allowed_instances: [],
+      created_at_ms: 1, created_by: "root", revoked: false, use_count: 0, status: "active",
+    });
+    services.action = (text, fn, cls = "") => {
+      const b = el("button", cls, text);
+      b.type = "button";
+      b.onclick = () => fn();
+      return b;
+    };
+    services.numeric = (v = "", min, max) => {
+      const i = services.input(String(v), "number");
+      if (min !== undefined) i.min = String(min);
+      if (max !== undefined) i.max = String(max);
+      return i;
+    };
+    services.run = (work) => {
+      void Promise.resolve().then(work).catch((err) => runErrors.push(err instanceof Error ? err.message : String(err)));
+    };
+    services.copy = async () => { throw new Error("clipboard denied"); };
+    services.badge = (text, cls = "") => el("span", "badge " + cls, text);
+    services.scoped = (parent) => {
+      const ac = new dom.window.AbortController();
+      parent?.addEventListener("abort", () => ac.abort(), { once: true });
+      return ac;
+    };
+    services.btn = (k, fn, cls = "") => services.action(k, fn, cls);
+    services.row = (...c) => el("div", "row", ...c);
+    services.stack = (...c) => el("div", "stack", ...c);
+    services.mono = (v) => el("span", "mono", String(v));
+    services.muted = (v) => el("small", "muted", v);
+    services.panel = (k, ...c) => el("section", "panel", k, ...c);
+    services.imports = () => el("div");
+    services.buildApiUrl = (p) => "/api/v1/" + p;
+    services.HttpError = class HttpError extends Error {};
+
+    api.desk = { layout: defaultLayout(), saveLayout() {} };
+    api.request = async (path, { method = "GET", body } = {}) => {
+      if (method === "POST" && path === "access/tokens") {
+        posts.push(body);
+        return { token: "dmst_secret", record: token("tok" + posts.length, body.label) };
+      }
+      if (path === "dev/toolchain") return {};
+      if (path.endsWith("/replays")) return { replays: [] };
+      return { tokens: posts.map((p, i) => token("tok" + (i + 1), p.label)) };
+    };
+
+    const { accessPage } = await import(bundleModule('export * from "./access-page";', "../src/desk/") + "#access-validation");
+    const { developerPage } = await import(bundleModule('export * from "./developer-page";', "../src/desk/") + "#dev-copy-wrap");
+
+    const root = el("div"), life = new dom.window.AbortController();
+    dom.window.document.body.replaceChildren(root);
+    accessPage({ root, signal: life.signal, info: {}, instances: [], can: (p) => p === "manage_access" });
+    await new Promise((r) => setTimeout(r, 0));
+
+    const form = root.querySelector("form");
+    const [nameInput, ownInput] = form.querySelectorAll("input");
+    const [, hoursSelect] = form.querySelectorAll("select");
+    const submitBtn = form.querySelector(".primary");
+
+    // Initial state: custom hours hidden and not required
+    assert.equal(ownInput.required, false);
+    assert.equal(ownInput.closest("label").hidden, true);
+
+    // 1. Whitespace-only token label must be rejected (never POST)
+    nameInput.value = "   ";
+    await submitBtn.onclick();
+    assert.equal(posts.length, 0, "whitespace-only label must not POST");
+
+    // 2. Selecting "own" toggles required=true; empty, 0, negative, or NaN values refuse to POST (never send expires_in_hours: null)
+    nameInput.value = "  CI Bot  ";
+    nameInput.oninput();
+    hoursSelect.value = "own";
+    hoursSelect.onchange();
+    assert.equal(ownInput.required, true);
+    assert.equal(ownInput.closest("label").hidden, false);
+
+    for (const bad of ["", "   ", "0", "-10", "abc"]) {
+      ownInput.value = bad;
+      ownInput.oninput();
+      await submitBtn.onclick();
+      assert.equal(posts.length, 0, `custom expiry ${JSON.stringify(bad)} must refuse to POST`);
+    }
+
+    // 3. Valid custom expiry + padded label trims label and sends positive integer expires_in_hours
+    ownInput.value = "48";
+    ownInput.oninput();
+    await submitBtn.onclick();
+    assert.equal(posts.length, 1);
+    assert.deepEqual(posts[0], { label: "CI Bot", role: "operator", allowed_instances: [], expires_in_hours: 48 });
+
+    // 4. Secret copy button routes rejections through run() (no unhandled rejection)
+    const secretCopy = root.querySelector('.dk-acc-secret button[aria-label="copy"]');
+    assert.ok(secretCopy);
+    secretCopy.click();
+    await new Promise((r) => setTimeout(r, 0));
+    assert.deepEqual(runErrors, ["clipboard denied"]);
+
+    // 5. Explicit "0" ("Never") clears own.required and legitimately sends expires_in_hours: null
+    root.querySelector("button.dk-btn.primary").click();
+    const form2 = root.querySelector("form");
+    const [name2, own2] = form2.querySelectorAll("input");
+    const [, hours2] = form2.querySelectorAll("select");
+    hours2.value = "own";
+    hours2.onchange();
+    own2.value = "";
+    assert.equal(own2.required, true);
+    hours2.value = "0";
+    hours2.onchange();
+    assert.equal(own2.required, false);
+    name2.value = "Permanent Bot";
+    await form2.querySelector(".primary").onclick();
+    assert.equal(posts.length, 2);
+    assert.equal(posts[1].expires_in_hours, null);
+
+    // 6. Developer page copyEditorSettings button also wraps rejections via run()
+    const devRoot = el("div"), devLife = new dom.window.AbortController();
+    dom.window.document.body.replaceChildren(devRoot);
+    developerPage({
+      root: devRoot, signal: devLife.signal, info: {}, instances: [], selected: "",
+      can: () => true, navigate: () => {}, sampleFleet: async () => [],
+    });
+    const vscodeBtn = [...devRoot.querySelectorAll("button")].find((b) => b.textContent.includes("pg_vscode"));
+    assert.ok(vscodeBtn);
+    vscodeBtn.click();
+    await new Promise((r) => setTimeout(r, 0));
+    assert.deepEqual(runErrors, ["clipboard denied", "clipboard denied"]);
+
+    life.abort();
+    devLife.abort();
+    api.desk = undefined;
+  });
+});
+
 test("configEditor locks all inputs read-only when edit_configs permission is missing", async () => {
-  await withDom(async ({ dom }) => {
-    const mod = await import(bundleModule('export { configEditor } from "./settings"; export { api } from "../api";', "../src/views/") + "#readonly-config");
+  await withDom(async ({ dom, services }) => {
+    withControls(services);
+    const mod = await import(bundleModule('export { configEditor } from "./config-files"; export { api } from "../tools-host";', "../src/views/") + "#readonly-config");
     const files = [{ path: "config/config.txt", exists: true }, { path: "config/game.json", exists: true }];
     const origReq = mod.api.request;
     mod.api.request = async (_path, opts) => {
@@ -661,5 +897,297 @@ test("locked layer objects cannot be mutated via context menu or DeskInspector r
     assert.equal(doc.getStack(1, 1).length, 5);
     inspectorLife.abort();
     await new Promise((r) => setTimeout(r, 0));
+  });
+});
+
+test("sign-out, token switch, and demo/live mode switch clear SpriteFiles, beforeunload, and dirty tab retention", async () => {
+  await withDom(async ({ dom, services, api }) => {
+    dom.window.document.documentElement.lang = "en";
+    services.buildApiUrl = (p) => "/api/v1/" + p;
+    services.HttpError = class HttpError extends Error {};
+    const mod = await import(
+      bundleModule(
+        'export { desk } from "./desk"; export { SpriteFiles } from "../sprites/files"; export { SpriteDoc } from "../sprites/doc"; export { layOut } from "../sheet";',
+        "../src/desk/",
+      ) + "#sprite-session-isolation",
+    );
+    const makeDirtyFile = (path) => {
+      const sheet = mod.layOut(
+        { path, width: 2, height: 2, sheet_width: 2, sheet_height: 2, cols: 1, rows: 1, states: [] },
+        [{ name: "idle", dirs: 1, frames: 1, delays: [1], rewind: false, loop_count: 0, movement: false, hotspot: null, first_slot: 0 }],
+      );
+      const doc = new mod.SpriteDoc(sheet, { width: 2, height: 2, data: new Uint8ClampedArray(16) });
+      doc.begin();
+      doc.draw(new Uint8ClampedArray(16).fill(200));
+      return { path, doc, stamp: "st1", view: { zoom: 0, x: 0, y: 0, query: "" } };
+    };
+    const fireBeforeUnload = () => {
+      const ev = new dom.window.Event("beforeunload", { cancelable: true });
+      dom.window.dispatchEvent(ev);
+      return ev.defaultPrevented;
+    };
+
+    const sprites = api.sprites = new mod.SpriteFiles();
+    api.token = "tokA";
+    api.session = 1;
+    let prefs = new Map();
+    let state = { view: "atelier", tool: "dmi", status: "online", info: {}, instances: [], selected: "", themeMode: "dark" };
+    const openShell = () => mod.desk.open({
+      banner: dom.window.document.querySelector(".demo-banner"),
+      main: dom.window.document.querySelector(".main"),
+      state: () => state,
+      canView: () => true,
+      open: (view, tool, id) => { state = { ...state, view, tool: tool ?? state.tool, selected: id ?? state.selected }; },
+      unlock: () => {},
+      preference: (k, v) => (v === undefined ? prefs.get(k) ?? null : (prefs.set(k, v), v)),
+      chooseLanguage: () => {},
+      chooseTheme: () => {},
+      styleField: () => services.el("div"),
+      create: () => {},
+    });
+
+    let shell = openShell();
+    api.desk.openSprite("icons/secret.dmi");
+    sprites.keep(makeDirtyFile("icons/secret.dmi"));
+    shell.sync();
+    assert.equal(sprites.anyUnsaved, true);
+    assert.equal(fireBeforeUnload(), true);
+    assert.ok(dom.window.document.querySelector(".dk-tabs .dk-dot"), "dirty dot shown for active session");
+
+    // 1. Token switch immediately disables beforeunload and syncSession() clears SpriteFiles
+    api.token = "tokB";
+    assert.equal(fireBeforeUnload(), false);
+    assert.equal(sprites.anyUnsaved, false);
+    api.session = 2;
+    shell.sync();
+    assert.equal(dom.window.document.querySelector(".dk-tabs .dk-dot"), null);
+    api.token = "tokA";
+    api.session = 1;
+    assert.equal(sprites.get("icons/secret.dmi"), undefined, "syncSession cleared cached SpriteFiles");
+
+    // 2. Sign-out via forget() clears SpriteFiles, beforeunload, and dirty tab retention on reopen
+    api.token = "tokA";
+    api.session = 3;
+    shell.sync();
+    sprites.keep(makeDirtyFile("icons/secret2.dmi"));
+    api.desk.openSprite("icons/secret2.dmi");
+    shell.sync();
+    assert.equal(fireBeforeUnload(), true);
+
+    shell.forget();
+    api.token = "";
+    api.session = 4;
+    shell.sync();
+    assert.equal(sprites.anyUnsaved, false);
+    assert.deepEqual(sprites.unsaved, []);
+    assert.equal(sprites.get("icons/secret2.dmi"), undefined);
+    assert.equal(fireBeforeUnload(), false);
+    assert.equal(dom.window.document.querySelector(".dk-tabs .dk-dot"), null);
+
+    // Reopening desk with clean prefs must not retain dirty tabs from previous session
+    shell.close();
+    prefs = new Map();
+    shell = openShell();
+    shell.sync();
+    assert.doesNotMatch(dom.window.document.querySelector(".dk-tabs").textContent, /secret2\.dmi/);
+
+    // 3. Editing a sprite in demo mode must not trigger live beforeunload or resurface dirty tabs
+    api.demo = () => ({});
+    api.session = 5;
+    state = { ...state, status: "demo" };
+    shell.sync();
+    sprites.keep(makeDirtyFile("icons/demo.dmi"));
+    assert.equal(fireBeforeUnload(), true);
+
+    api.demo = undefined;
+    state = { ...state, status: "online" };
+    assert.equal(sprites.anyUnsaved, false);
+    assert.equal(fireBeforeUnload(), false);
+
+    shell.close();
+    prefs = new Map();
+    shell = openShell();
+    shell.sync();
+    assert.doesNotMatch(dom.window.document.querySelector(".dk-tabs").textContent, /demo\.dmi/);
+    shell.close();
+  });
+});
+
+test("creating a new sprite file from an open sprite tab keeps the active tab and reuses an empty dmi tab", async () => {
+  await withDom(async ({ dom, services, api }) => {
+    dom.window.document.documentElement.lang = "en";
+    const ctx2d = {
+      imageSmoothingEnabled: false,
+      clearRect() {}, putImageData() {}, drawImage() {}, fillRect() {},
+      save() {}, restore() {}, scale() {}, translate() {}, setTransform() {},
+      getImageData: (_x, _y, w, h) => ({ width: w, height: h, data: new Uint8ClampedArray(w * h * 4) }),
+    };
+    dom.window.HTMLCanvasElement.prototype.getContext = () => ctx2d;
+    const prevRaf = Object.getOwnPropertyDescriptor(globalThis, "requestAnimationFrame");
+    const prevImgData = Object.getOwnPropertyDescriptor(globalThis, "ImageData");
+    const prevElement = Object.getOwnPropertyDescriptor(globalThis, "Element");
+    const prevMatchMedia = Object.getOwnPropertyDescriptor(globalThis, "matchMedia");
+    const prevRO = Object.getOwnPropertyDescriptor(globalThis, "ResizeObserver");
+    const prevIO = Object.getOwnPropertyDescriptor(globalThis, "IntersectionObserver");
+    const prevInputEl = Object.getOwnPropertyDescriptor(globalThis, "HTMLInputElement");
+    Object.defineProperty(globalThis, "requestAnimationFrame", { value: () => 0, configurable: true, writable: true });
+    Object.defineProperty(globalThis, "ImageData", { value: class ImageData { constructor(d, w, h) { this.data = d; this.width = w; this.height = h; } }, configurable: true, writable: true });
+    Object.defineProperty(globalThis, "Element", { value: dom.window.Element, configurable: true, writable: true });
+    Object.defineProperty(globalThis, "matchMedia", { value: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }), configurable: true, writable: true });
+    Object.defineProperty(globalThis, "ResizeObserver", { value: class ResizeObserver { observe() {} disconnect() {} }, configurable: true, writable: true });
+    Object.defineProperty(globalThis, "IntersectionObserver", { value: class IntersectionObserver { observe() {} unobserve() {} disconnect() {} }, configurable: true, writable: true });
+    Object.defineProperty(globalThis, "HTMLInputElement", { value: dom.window.HTMLInputElement, configurable: true, writable: true });
+
+    const created = [];
+    api.request = async (route, opts) => {
+      if (route === "atelier/dmi/tree") return [];
+      if (route === "atelier/dmi/create") { created.push(opts.body.path); return {}; }
+      return {};
+    };
+    services.buildApiUrl = (p) => "/api/v1/" + p;
+    services.HttpError = class HttpError extends Error {};
+    services.scoped = (parent) => {
+      const ac = new dom.window.AbortController();
+      parent?.addEventListener("abort", () => ac.abort(), { once: true });
+      return ac;
+    };
+    services.numeric = (v = "", min, max) => {
+      const i = services.input(String(v), "number");
+      if (min !== undefined) i.min = String(min);
+      if (max !== undefined) i.max = String(max);
+      Object.defineProperty(i, "valueAsNumber", { get: () => Number(i.value), configurable: true });
+      return i;
+    };
+    services.grid = (...c) => services.el("div", "grid", ...c);
+    let lastDialog;
+    services.modal = (_k, ...children) => {
+      const d = services.el("dialog", "dialog", ...children);
+      d.open = true;
+      d.close = () => { d.open = false; d.remove(); };
+      dom.window.document.body.append(d);
+      lastDialog = d;
+      return d;
+    };
+    services.form = (_k, controls, submit) => {
+      const f = services.el("form", "", ...controls);
+      const b = services.el("button", "primary", "create");
+      b.type = "submit";
+      f.append(b);
+      f._submit = submit;
+      return f;
+    };
+
+    try {
+      const mod = await import(
+        bundleModule(
+          'export { desk } from "./desk"; export { SpriteFiles } from "../sprites/files"; export { SpriteDoc } from "../sprites/doc"; export { layOut } from "../sheet"; import "../sprites/page";',
+          "../src/desk/",
+        ) + "#new-sprite-tab-preserve",
+      );
+      const mountSprite = dom.window.document.currentScript.mount;
+      const sprites = api.sprites = new mod.SpriteFiles();
+      const sheet = mod.layOut(
+        { path: "icons/existing.dmi", width: 2, height: 2, sheet_width: 2, sheet_height: 2, cols: 1, rows: 1, states: [] },
+        [{ name: "idle", dirs: 1, frames: 1, delays: [1], rewind: false, loop_count: 0, movement: false, hotspot: null, first_slot: 0 }],
+      );
+      const doc = new mod.SpriteDoc(sheet, { width: 2, height: 2, data: new Uint8ClampedArray(16) });
+      doc.begin();
+      doc.draw(new Uint8ClampedArray(16).fill(150));
+      sprites.keep({ path: "icons/existing.dmi", doc, stamp: "s1", view: { zoom: 0, x: 0, y: 0, query: "" } });
+
+      const prefs = new Map();
+      let state = { view: "atelier", tool: "dmi", status: "online", info: {}, instances: [], selected: "", themeMode: "dark" };
+      let pageLife = new dom.window.AbortController();
+      let shell;
+      const mountCurrent = () => {
+        pageLife.abort();
+        pageLife = new dom.window.AbortController();
+        const page = shell.page();
+        const root = services.el("div");
+        dom.window.document.querySelector(".main").replaceChildren(root);
+        mountSprite({
+          root, signal: pageLife.signal, instances: [], info: {}, selected: "", can: () => true,
+          navigate: () => {}, refresh: async () => {}, sampleFleet: async () => [], create: () => {}, ...page.ctx,
+        }, sprites);
+      };
+      shell = mod.desk.open({
+        banner: dom.window.document.querySelector(".demo-banner"),
+        main: dom.window.document.querySelector(".main"),
+        state: () => state,
+        canView: () => true,
+        open: (view, tool, id) => {
+          state = { ...state, view, tool: tool ?? state.tool, selected: id ?? state.selected };
+          shell.sync();
+          if (view === "atelier" && state.tool === "dmi") mountCurrent();
+        },
+        unlock: () => {},
+        preference: (k, v) => (v === undefined ? prefs.get(k) ?? null : (prefs.set(k, v), v)),
+        chooseLanguage: () => {},
+        chooseTheme: () => {},
+        styleField: () => services.el("div"),
+        create: () => {},
+      });
+
+      // Open existing unsaved sprite tab and wait for editor mount
+      api.desk.openSprite("icons/existing.dmi");
+      await new Promise((r) => setTimeout(r, 0));
+      shell.sync();
+      const tabNames = () => [...dom.window.document.querySelectorAll(".dk-tab .dk-tab-name")].map((b) => ({
+        title: b.title, selected: b.getAttribute("aria-selected"), dot: !!b.parentElement.querySelector(".dk-dot"),
+      }));
+      assert.deepEqual(tabNames().filter((t) => t.title.endsWith(".dmi")), [
+        { title: "icons/existing.dmi", selected: "true", dot: true },
+      ]);
+
+      // Create a new sprite from the open sprite tab's files dock "+" button
+      const newBtn = dom.window.document.querySelector('button[aria-label="dk_newSprite"]');
+      assert.ok(newBtn);
+      newBtn.click();
+      assert.ok(lastDialog);
+      lastDialog.querySelector("input").value = "icons/created.dmi";
+      await lastDialog.querySelector("form")._submit();
+      await new Promise((r) => setTimeout(r, 0));
+
+      assert.deepEqual(created, ["icons/created.dmi"]);
+      assert.deepEqual(tabNames().filter((t) => t.title.endsWith(".dmi")), [
+        { title: "icons/existing.dmi", selected: "false", dot: true },
+        { title: "icons/created.dmi", selected: "true", dot: false },
+      ], "creating from an open sprite tab must preserve existing tab and its unsaved dot");
+
+      // Creating from an empty dmi tab (via + menu -> dk_newSprite) must reuse that empty tab
+      dom.window.document.querySelector('button[aria-label="dk_newTab"]').click();
+      const menuNewSprite = [...dom.window.document.querySelectorAll(".dk-menu button")].find((b) => b.textContent.includes("dk_newSprite"));
+      assert.ok(menuNewSprite);
+      menuNewSprite.click();
+      assert.ok(lastDialog);
+      lastDialog.querySelector("input").value = "icons/from-empty.dmi";
+      await lastDialog.querySelector("form")._submit();
+      await new Promise((r) => setTimeout(r, 0));
+
+      const allDmiTabs = tabNames().filter((t) => t.title.endsWith(".dmi") || t.title === "dk_sprites");
+      assert.deepEqual(allDmiTabs, [
+        { title: "icons/existing.dmi", selected: "false", dot: true },
+        { title: "icons/created.dmi", selected: "false", dot: false },
+        { title: "icons/from-empty.dmi", selected: "true", dot: false },
+      ], "creating from an empty dmi tab must reuse the empty tab without leaving an orphan");
+
+      pageLife.abort();
+      shell.close();
+    } finally {
+      if (prevRaf) Object.defineProperty(globalThis, "requestAnimationFrame", prevRaf);
+      else delete globalThis.requestAnimationFrame;
+      if (prevImgData) Object.defineProperty(globalThis, "ImageData", prevImgData);
+      else delete globalThis.ImageData;
+      if (prevElement) Object.defineProperty(globalThis, "Element", prevElement);
+      else delete globalThis.Element;
+      if (prevMatchMedia) Object.defineProperty(globalThis, "matchMedia", prevMatchMedia);
+      else delete globalThis.matchMedia;
+      if (prevRO) Object.defineProperty(globalThis, "ResizeObserver", prevRO);
+      else delete globalThis.ResizeObserver;
+      if (prevIO) Object.defineProperty(globalThis, "IntersectionObserver", prevIO);
+      else delete globalThis.IntersectionObserver;
+      if (prevInputEl) Object.defineProperty(globalThis, "HTMLInputElement", prevInputEl);
+      else delete globalThis.HTMLInputElement;
+    }
   });
 });

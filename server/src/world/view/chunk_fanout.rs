@@ -56,7 +56,7 @@ pub(super) struct SpatialChunkKey {
 
 impl ChunkKey {
     #[inline]
-    fn spatial(self) -> SpatialChunkKey {
+    pub(super) fn spatial(self) -> SpatialChunkKey {
         SpatialChunkKey {
             z: self.z,
             cx: self.cx,
@@ -576,10 +576,10 @@ impl ChunkEntry {
         }
     }
 
-    /// In-place surgical patch for an existing `ChunkEntry` whose `populated_mask` already
-    /// covers `needed_mask` and only the bits in `dirty_mask` changed.
-    ///
-    /// Never copies, clones, drops, or sorts witnesses for any untouched tile.
+    /// In-place surgical patch & tile-mask expansion for an existing `ChunkEntry`:
+    /// - Rebuilds only tiles in `dirty_mask` (mutated) and `missing_mask` (newly revealed).
+    /// - Keeps clean tiles' `TileWitness`es, `lights_cache`, and `perim_shifts` intact with
+    ///   zero `swap_remove` and zero full 256-slot rebuilds on walled chunks!
     #[allow(clippy::too_many_arguments)]
     fn patch_dirty_tiles(
         &mut self,
@@ -593,6 +593,7 @@ impl ChunkEntry {
         pass: u64,
         full_pass: u64,
         dirty_mask: [u16; CHUNK_SIZE],
+        missing_mask: [u16; CHUNK_SIZE],
         areas_ok: bool,
         global_light_rev: u64,
         chunk_light_rev: u64,
@@ -606,40 +607,62 @@ impl ChunkEntry {
         let base_y = chunk_origin(key.cy);
 
         let old_payload = Rc::clone(&self.payload);
+        let mut new_populated_mask = old_payload.populated_mask;
+        let mut patch_mask = [0u16; CHUNK_SIZE];
+        let mut expanding = false;
+        for ly in 0..CHUNK_SIZE {
+            debug_assert_eq!(dirty_mask[ly] & missing_mask[ly], 0);
+            debug_assert_eq!(old_payload.populated_mask[ly] & missing_mask[ly], 0);
+            if missing_mask[ly] != 0 {
+                expanding = true;
+                new_populated_mask[ly] |= missing_mask[ly];
+            }
+            patch_mask[ly] = dirty_mask[ly] | missing_mask[ly];
+        }
+        if expanding {
+            stats.in_place_expansions += 1;
+        }
         let mut new_multi_mask = old_payload.multi_mask;
         let mut dirty_built_rows: Vec<Handle> = Vec::with_capacity(32);
         let mut dirty_spans: smallvec::SmallVec<[(u8, u8, usize, usize); 16]> = smallvec::SmallVec::new();
-        let mut all_rows_identical = true;
+        let mut all_rows_identical = !expanding;
         let mut need_rebuild_areas = !areas_ok;
         let mut clean_reused = 0u64;
+        let mut cur_non_flat = usize::from(self.non_flat_count);
 
         for ly in 0..CHUNK_SIZE {
             let clean_bits = old_payload.populated_mask[ly] & !old_payload.multi_mask[ly] & !dirty_mask[ly];
             clean_reused += u64::from(clean_bits.count_ones());
 
-            let mut dm = dirty_mask[ly];
-            if dm == 0 {
+            let mut pm = patch_mask[ly];
+            if pm == 0 {
                 continue;
             }
             let wy = base_y + ly as i32;
             let row_slice = vm.grid.row_slice(wy, key.z);
             let mut turfs = [None; CHUNK_SIZE];
-            let mut active = dm;
+            let mut active = pm;
             while active != 0 {
                 let lx = active.trailing_zeros() as usize;
                 turfs[lx] = vm.grid.get_in_row(row_slice, base_x + lx as i32, wy, key.z);
                 active &= active - 1;
             }
-            while dm != 0 {
-                let lx = dm.trailing_zeros() as usize;
+            while pm != 0 {
+                let lx = pm.trailing_zeros() as usize;
                 let bit = 1u16 << lx;
-                dm &= dm - 1;
+                pm &= pm - 1;
                 let local_idx = ly * CHUNK_SIZE + lx;
                 let wx = base_x + lx as i32;
                 let r0 = dirty_built_rows.len();
+                let old_was_non_flat = self.tile_witnesses[local_idx]
+                    .as_ref()
+                    .is_some_and(|w| !w.tile_flat_ok);
 
                 let Some(turf_id) = turfs[lx] else {
                     self.tile_witnesses[local_idx] = None;
+                    if old_was_non_flat {
+                        cur_non_flat = cur_non_flat.saturating_sub(1);
+                    }
                     if old_payload.tile_rows(ly, lx).is_some_and(|r| !r.is_empty()) {
                         all_rows_identical = false;
                     }
@@ -652,6 +675,9 @@ impl ChunkEntry {
                         new_multi_mask[ly] |= bit;
                         self.multi_tiles.push(turf_id);
                         self.tile_witnesses[local_idx] = None;
+                        if old_was_non_flat {
+                            cur_non_flat = cur_non_flat.saturating_sub(1);
+                        }
                         all_rows_identical = false;
                         dirty_spans.push((ly as u8, lx as u8, r0, r0));
                         continue;
@@ -679,10 +705,7 @@ impl ChunkEntry {
                     }
                     dirty_built_rows.extend_from_slice(drawn);
 
-                    let old_was_non_flat = self.tile_witnesses[local_idx]
-                        .as_ref()
-                        .is_some_and(|w| !w.tile_flat_ok);
-                    let eff_non_flat = usize::from(self.non_flat_count) - usize::from(old_was_non_flat);
+                    let eff_non_flat = cur_non_flat.saturating_sub(usize::from(old_was_non_flat));
                     if let Some(tw) = build_tile_witness(vm, turf_id, tile, eff_non_flat) {
                         if !need_rebuild_areas {
                             if let Some((aid, rev)) = tw.turf_stamp.area_pair() {
@@ -691,13 +714,18 @@ impl ChunkEntry {
                                 }
                             }
                         }
+                        cur_non_flat = eff_non_flat + usize::from(!tw.tile_flat_ok);
                         self.tile_witnesses[local_idx] = Some(tw);
                     } else {
+                        cur_non_flat = eff_non_flat;
                         self.tile_witnesses[local_idx] = None;
                         self.flat_valid = false;
                     }
                 } else {
                     self.tile_witnesses[local_idx] = None;
+                    if old_was_non_flat {
+                        cur_non_flat = cur_non_flat.saturating_sub(1);
+                    }
                     if old_payload.tile_rows(ly, lx).is_some_and(|r| !r.is_empty()) {
                         all_rows_identical = false;
                     }
@@ -711,20 +739,25 @@ impl ChunkEntry {
         self.pass = pass;
         self.full_pass = full_pass;
         self.built_see_bits = see.to_bits();
-        self.content_rev = self.content_rev.wrapping_add(1).max(1);
+        if !mask_is_empty(&dirty_mask) {
+            self.content_rev = self.content_rev.wrapping_add(1).max(1);
+        }
         self.preval = PreValidation::Unchecked;
         self.preval_pass = u64::MAX;
 
-        if !all_rows_identical || new_multi_mask != old_payload.multi_mask {
-            let mut rows_out = Vec::with_capacity(old_payload.rows.len() + 16);
+        if !all_rows_identical
+            || new_multi_mask != old_payload.multi_mask
+            || new_populated_mask != old_payload.populated_mask
+        {
+            let mut rows_out = Vec::with_capacity(old_payload.rows.len() + dirty_built_rows.len());
             let mut row_starts = [0u32; CHUNK_SIZE];
             let mut tile_ends = [[0u32; CHUNK_SIZE]; CHUNK_SIZE];
             let mut dirty_cursor = 0usize;
 
             for ly in 0..CHUNK_SIZE {
                 row_starts[ly] = rows_out.len() as u32;
-                let dm = dirty_mask[ly];
-                if dm == 0 {
+                let pm = patch_mask[ly];
+                if pm == 0 {
                     let old_s = old_payload.row_starts[ly] as usize;
                     let old_e = old_payload.tile_ends[ly][CHUNK_SIZE - 1] as usize;
                     let delta = rows_out.len() as i64 - old_s as i64;
@@ -741,7 +774,7 @@ impl ChunkEntry {
                 let mut lx = 0usize;
                 while lx < CHUNK_SIZE {
                     let bit = 1u16 << lx;
-                    if (dm & bit) != 0 {
+                    if (pm & bit) != 0 {
                         let (dly, dlx, r0, r1) = dirty_spans[dirty_cursor];
                         debug_assert_eq!((usize::from(dly), usize::from(dlx)), (ly, lx));
                         dirty_cursor += 1;
@@ -750,7 +783,7 @@ impl ChunkEntry {
                         lx += 1;
                     } else {
                         let run_start = lx;
-                        while lx < CHUNK_SIZE && (dm & (1u16 << lx)) == 0 {
+                        while lx < CHUNK_SIZE && (pm & (1u16 << lx)) == 0 {
                             lx += 1;
                         }
                         let run_end = lx - 1;
@@ -864,7 +897,7 @@ impl ChunkEntry {
                 key: ChunkKey { see_bits: see.to_bits(), ..key },
                 grid_chunk_rev: self.grid_chunk_rev,
                 content_rev: self.content_rev,
-                populated_mask: old_payload.populated_mask,
+                populated_mask: new_populated_mask,
                 multi_mask: new_multi_mask,
                 row_starts,
                 tile_ends,
@@ -916,6 +949,7 @@ pub(super) struct ChunkStats {
     pub cross_pass_revalidations: u64,
     pub rebuilds: u64,
     pub surgical_tile_reuses: u64,
+    pub in_place_expansions: u64,
 }
 
 #[cfg(test)]
@@ -1167,6 +1201,79 @@ impl ChunkFanoutCache {
         self.entry_count
     }
 
+    #[cfg(test)]
+    pub(super) fn pass(&self) -> u64 {
+        self.pass
+    }
+
+    /// Validate that every chunk in `expected_chunks` still exists in `self`, matches `see`,
+    /// retains the exact `content_rev` captured during an early view subpass, and passes
+    /// read-only witness validation as `Clean` (consuming any parallel Pre-Phase result).
+    /// When ALL chunks are clean, marks them touched on `(self.pass, self.full_pass)` so
+    /// end-of-tick `clear_with_budget` keeps them active.
+    pub fn validate_early_dedup_chunks(
+        &mut self,
+        vm: &Vm,
+        multi_turfs: &crate::fast::HashSet<ObjId>,
+        multi_turf_chunks: &crate::fast::HashSet<(i32, i32, i32)>,
+        see: f32,
+        expected_chunks: &[(SpatialChunkKey, u64)],
+        scratch: &mut Vec<proof::Input>,
+    ) -> bool {
+        let pass = self.pass;
+        let full_pass = self.full_pass;
+        let has_any_multi = !multi_turf_chunks.is_empty();
+        // First pass: verify every chunk is strictly clean before mutating `pass`/`full_pass`.
+        let mut verified: smallvec::SmallVec<[(SpatialChunkKey, usize, Option<u64>, bool); 9]> =
+            smallvec::SmallVec::new();
+        for &(skey, expected_rev) in expected_chunks {
+            if has_any_multi && multi_turf_chunks.contains(&(skey.z, skey.cx, skey.cy)) {
+                return false;
+            }
+            let Some(entries) = self.chunks.get(&skey) else {
+                return false;
+            };
+            let Some((idx, entry)) = entries
+                .iter()
+                .enumerate()
+                .find(|(_, e)| e.matches_see(see) && e.content_rev == expected_rev)
+            else {
+                return false;
+            };
+            if entry.pass == pass {
+                verified.push((skey, idx, None, false));
+                continue;
+            }
+            let preval = if entry.preval_pass == pass {
+                entry.preval
+            } else {
+                entry.validate_or_diff_readonly(vm, multi_turfs, false, scratch)
+            };
+            match preval {
+                PreValidation::Clean { new_interned_epoch } => {
+                    verified.push((skey, idx, new_interned_epoch, true));
+                }
+                _ => return false,
+            }
+        }
+        // All chunks verified clean: mark them active on this full pass.
+        for (skey, idx, new_epoch, revalidated) in verified {
+            if let Some(entry) = self.chunks.get_mut(&skey).and_then(|v| v.get_mut(idx)) {
+                if let Some(ep) = new_epoch {
+                    entry.flat_interned_epoch.set(ep);
+                }
+                entry.pass = pass;
+                entry.full_pass = full_pass;
+                if revalidated {
+                    self.stats.cross_pass_revalidations += 1;
+                } else {
+                    self.stats.in_pass_hits += 1;
+                }
+            }
+        }
+        true
+    }
+
     /// Obtain an immutable `Rc<ChunkPayload>` covering every tile bit set in `needed_mask`.
     ///
     /// - Fast path 1 (in-pass hit): `entry.pass == self.pass` and `populated_mask` already covers
@@ -1221,19 +1328,34 @@ impl ChunkFanoutCache {
                 .map(|(i, _)| i)
         });
 
-        let mut prev_tiles_valid = false;
-        let mut prev_dirty: Option<([u16; CHUNK_SIZE], bool)> = None;
+        let mut in_place_patch: Option<([u16; CHUNK_SIZE], [u16; CHUNK_SIZE], bool)> = None;
 
         if let Some(idx) = match_idx {
             let entry = &mut self.chunks.get_mut(&skey).unwrap()[idx];
             let covered = masks_cover(&entry.payload.populated_mask, &needed_mask);
+            let compute_missing = |populated: &[u16; CHUNK_SIZE], vm: &Vm, hints: &HashMap<(i32, i32, i32), [u16; CHUNK_SIZE]>| -> [u16; CHUNK_SIZE] {
+                let mut target = if fill_all { [0xFFFF; CHUNK_SIZE] } else { needed_mask };
+                if !fill_all && vm.grid.chunk_has_opaque(key.z, key.cx, key.cy, vm.opacity_rev) == Some(false) {
+                    if let Some(hint) = hints.get(&(key.z, key.cx, key.cy)) {
+                        for ly in 0..CHUNK_SIZE {
+                            target[ly] |= hint[ly];
+                        }
+                    }
+                }
+                let mut missing = [0u16; CHUNK_SIZE];
+                for ly in 0..CHUNK_SIZE {
+                    missing[ly] = target[ly] & !populated[ly];
+                }
+                missing
+            };
             if entry.pass == pass {
                 if covered {
                     entry.full_pass = full_pass;
                     self.stats.in_pass_hits += 1;
                     return Some(Rc::clone(&entry.payload));
                 }
-                prev_tiles_valid = true;
+                let missing = compute_missing(&entry.payload.populated_mask, vm, &self.viewport_hints);
+                in_place_patch = Some(([0u16; CHUNK_SIZE], missing, true));
             } else {
                 let preval = if entry.preval_pass == pass {
                     std::mem::replace(&mut entry.preval, PreValidation::Unchecked)
@@ -1251,47 +1373,56 @@ impl ChunkFanoutCache {
                             self.stats.cross_pass_revalidations += 1;
                             return Some(Rc::clone(&entry.payload));
                         }
-                        prev_tiles_valid = true;
+                        let missing = compute_missing(&entry.payload.populated_mask, vm, &self.viewport_hints);
+                        in_place_patch = Some(([0u16; CHUNK_SIZE], missing, true));
                     }
                     PreValidation::DirtyTiles {
                         dirty_mask,
                         areas_ok,
                         ..
                     } => {
-                        if covered {
-                            // Fast Path 3: In-place surgical patch of ONLY the dirty tiles!
-                            self.stats.rebuilds += 1;
-                            entry.patch_dirty_tiles(
-                                vm,
-                                tiles,
-                                builder,
-                                multi_turfs,
-                                chunk_has_multi,
-                                client,
-                                see,
-                                pass,
-                                full_pass,
-                                dirty_mask,
-                                areas_ok,
-                                global_light_rev,
-                                chunk_light_rev,
-                                ty_default_light,
-                                ty_default_pixel,
-                                budget,
-                                &mut self.stats,
-                            );
-                            return Some(Rc::clone(&entry.payload));
-                        }
-                        prev_dirty = Some((dirty_mask, areas_ok));
+                        let missing = if covered {
+                            [0u16; CHUNK_SIZE]
+                        } else {
+                            compute_missing(&entry.payload.populated_mask, vm, &self.viewport_hints)
+                        };
+                        in_place_patch = Some((dirty_mask, missing, areas_ok));
                     }
                     PreValidation::Unchecked | PreValidation::FullRebuild => {}
                 }
+            }
+            if let Some((dirty_mask, missing_mask, areas_ok)) = in_place_patch {
+                // Fast Path 3: In-place surgical patch and/or tile expansion — zero `swap_remove`,
+                // zero full 256-slot rebuild, preserving clean `TileWitness`es, `lights_cache`,
+                // and `perim_shifts`!
+                self.stats.rebuilds += 1;
+                entry.patch_dirty_tiles(
+                    vm,
+                    tiles,
+                    builder,
+                    multi_turfs,
+                    chunk_has_multi,
+                    client,
+                    see,
+                    pass,
+                    full_pass,
+                    dirty_mask,
+                    missing_mask,
+                    areas_ok,
+                    global_light_rev,
+                    chunk_light_rev,
+                    ty_default_light,
+                    ty_default_pixel,
+                    budget,
+                    &mut self.stats,
+                );
+                return Some(Rc::clone(&entry.payload));
             }
         } else if self.entry_count >= MAX_CHUNKS {
             return None;
         }
 
-        // Cold build or mask expansion (moving clean witnesses from `prev` in place!).
+        // Cold build or full rebuild (`grid_chunk_rev` changed or unwitnessed chunk).
         self.stats.rebuilds += 1;
         let prev = match_idx.map(|idx| {
             let entries = self.chunks.get_mut(&skey).unwrap();
@@ -1309,8 +1440,8 @@ impl ChunkFanoutCache {
             key,
             needed_mask,
             fill_all,
-            prev_tiles_valid,
-            prev_dirty,
+            false,
+            None,
             global_light_rev,
             chunk_light_rev,
             ty_default_light,

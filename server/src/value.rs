@@ -681,6 +681,27 @@ impl AssocTable {
     }
 
     #[inline]
+    fn get_mut_key_ref(&mut self, kr: KeyRef<'_>) -> Option<&mut Value> {
+        let h = hash_key_ref(kr);
+        let mask = self.hashes.len() - 1;
+        let mut idx = (h as usize) & mask;
+        loop {
+            // SAFETY: `self.hashes.len()` is a power of two and equals `self.entries.len()`.
+            let sh = unsafe { *self.hashes.get_unchecked(idx) };
+            if sh == 0 {
+                return None;
+            }
+            if sh == h {
+                let matched = unsafe { self.entries.get_unchecked(idx).0.eq_key_ref(kr) };
+                if matched {
+                    return Some(unsafe { &mut self.entries.get_unchecked_mut(idx).1 });
+                }
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+
+    #[inline]
     fn replace_existing(&mut self, kr: KeyRef<'_>, v: Value) -> Result<Value, Value> {
         let h = hash_key_ref(kr);
         let mask = self.hashes.len() - 1;
@@ -871,20 +892,45 @@ pub struct ListStorage {
 
 /// Most lists only need their items and associations. Allocate the flags and
 /// owner ID together for live views, argument lists and alists.
-#[derive(Default, Debug)]
+#[derive(Debug)]
 pub struct ListProperties {
     /// `alist()`: numbers index by key, not position.
     pub alist: bool,
+    /// True if this `/alist` may contain `Value::Ref(_)` keys that need dead-ref pruning.
+    pub has_ref_keys: bool,
     /// A live view of global variables.
     pub global_vars: bool,
     owner_kind: ListOwner,
     has_args_of: bool,
     other_owners_mask: u16,
     owner_id: u32,
+    /// Last `Vm::obj_del_epoch` at which this `/alist` was confirmed free of dead `Value::Ref` keys.
+    pub pruned_del_epoch: u64,
     numeric_sum: Option<f32>,
     view_watchers: Option<Box<ListWatchers>>,
     iter_snap: Option<(Rc<[Value]>, bool)>,
     extra: Option<Box<ListSpecial>>,
+}
+
+impl Default for ListProperties {
+    fn default() -> Self {
+        Self {
+            alist: false,
+            // Conservative default so raw `lm.alist = true` on a populated list
+            // cannot skip dead-ref pruning until explicitly pruned or initialized.
+            has_ref_keys: true,
+            global_vars: false,
+            owner_kind: ListOwner::None,
+            has_args_of: false,
+            other_owners_mask: 0,
+            owner_id: 0,
+            pruned_del_epoch: 0,
+            numeric_sum: None,
+            view_watchers: None,
+            iter_snap: None,
+            extra: None,
+        }
+    }
 }
 
 /// A proof can depend on several aliased lists. Any mutable access invalidates
@@ -946,6 +992,48 @@ impl DmList {
         (&mut storage.items, &mut storage.assoc)
     }
 
+    /// Mutable access to `ListStorage` that clears view/sum/iter caches while
+    /// preserving `/alist` dead-ref tracking (`has_ref_keys`, `pruned_del_epoch`).
+    /// Callers must maintain `has_ref_keys` / `pruned_del_epoch` if inserting new keys.
+    #[inline]
+    fn storage_mut_keep_alist(&mut self) -> &mut ListStorage {
+        if let Some(props) = &mut self.storage.properties {
+            props.view_watchers = None;
+            props.numeric_sum = None;
+            props.iter_snap = None;
+        }
+        &mut self.storage
+    }
+
+    #[inline]
+    pub(crate) fn init_alist(&mut self, has_ref_keys: bool, pruned_del_epoch: u64) {
+        let props = self.storage.properties.get_or_insert_with(Default::default);
+        props.alist = true;
+        props.has_ref_keys = has_ref_keys;
+        props.pruned_del_epoch = pruned_del_epoch;
+    }
+
+    /// Record the result of a dead-ref check without invalidating view/iter/sum caches.
+    #[inline]
+    pub(crate) fn mark_alist_pruned(&mut self, has_ref_keys: bool, del_epoch: u64) {
+        if let Some(props) = &mut self.storage.properties {
+            props.has_ref_keys = has_ref_keys;
+            props.pruned_del_epoch = del_epoch;
+        }
+    }
+
+    #[inline]
+    pub(crate) fn clear_alist_if_empty(&mut self, del_epoch: u64) {
+        if self.storage.items.is_empty() {
+            if let Some(props) = &mut self.storage.properties {
+                if props.alist {
+                    props.has_ref_keys = false;
+                    props.pruned_del_epoch = del_epoch;
+                }
+            }
+        }
+    }
+
     #[inline]
     pub(crate) fn cached_iter_snap_ref(&self) -> Option<&(Rc<[Value]>, bool)> {
         self.storage.properties.as_deref().and_then(|p| p.iter_snap.as_ref())
@@ -989,6 +1077,10 @@ impl std::ops::DerefMut for DmList {
             props.view_watchers = None;
             props.numeric_sum = None;
             props.iter_snap = None;
+            if props.alist {
+                props.has_ref_keys = true;
+                props.pruned_del_epoch = 0;
+            }
         }
         &mut self.storage
     }
@@ -999,7 +1091,18 @@ impl std::ops::Deref for ListStorage {
 
     fn deref(&self) -> &Self::Target {
         const PLAIN: &ListProperties = &ListProperties {
-            alist: false, global_vars: false, owner_kind: ListOwner::None, has_args_of: false, other_owners_mask: 0, owner_id: 0, numeric_sum: None, view_watchers: None, iter_snap: None, extra: None,
+            alist: false,
+            has_ref_keys: false,
+            global_vars: false,
+            owner_kind: ListOwner::None,
+            has_args_of: false,
+            other_owners_mask: 0,
+            owner_id: 0,
+            pruned_del_epoch: 0,
+            numeric_sum: None,
+            view_watchers: None,
+            iter_snap: None,
+            extra: None,
         };
         self.properties.as_deref().unwrap_or(PLAIN)
     }
@@ -1046,14 +1149,18 @@ impl Membership {
         }
     }
 
-    fn same_number(a: &Value, b: &Value) -> bool {
-        matches!((a, b), (Value::Num(a), Value::Num(b)) if a.to_bits() == b.to_bits())
+    fn same_scalar(a: &Value, b: &Value) -> bool {
+        match (a, b) {
+            (Value::Num(a), Value::Num(b)) => a.to_bits() == b.to_bits(),
+            (Value::Null, Value::Null) => true,
+            _ => false,
+        }
     }
 
     fn from_pairs(pairs: &[(Key, Value)], key: &Key, value: &Value) -> Option<Self> {
         let objects = matches!(key, Key::Ref(_));
         let index = Self::index(objects, key)?;
-        if !pairs.iter().all(|(k, v)| Self::index(objects, k).is_some() && Self::same_number(v, value)) {
+        if !pairs.iter().all(|(k, v)| Self::index(objects, k).is_some() && Self::same_scalar(v, value)) {
             return None;
         }
         let mut keys = HashSet::with_capacity_and_hasher(pairs.len() + 1, Default::default());
@@ -1135,7 +1242,7 @@ impl Associations {
                 if !set.keys.contains(&i) {
                     return Err(v);
                 }
-                if Membership::same_number(&set.value, &v) {
+                if Membership::same_scalar(&set.value, &v) {
                     return Ok(set.value.clone());
                 }
                 let mut map = set.expand();
@@ -1143,6 +1250,56 @@ impl Associations {
                 *storage = AssocStorage::Table(Box::new(map));
                 Ok(old)
             }
+        }
+    }
+
+    /// Single-lookup in-place numeric update for an existing `Value::Num` association.
+    /// Returns `Some(new_val)` on hit, leaving storage untouched (`None`) on miss,
+    /// non-`Num`, or uniform `Membership` storage.
+    #[inline]
+    pub fn try_update_num_existing(&mut self, k: &Value, op: impl FnOnce(f32) -> f32) -> Option<f32> {
+        let shared = self.0.as_ref()?;
+        let kr = KeyRef::from_value(k);
+        if Rc::strong_count(shared) > 1 {
+            if !matches!(self.get_key_ref(kr), Some(Value::Num(_))) {
+                return None;
+            }
+        } else if matches!(shared.as_ref(), AssocStorage::Membership(_)) {
+            return None;
+        }
+        match Rc::make_mut(self.0.as_mut().unwrap()) {
+            AssocStorage::One((ek, ev)) => {
+                if ek.as_key_ref() == kr {
+                    if let Value::Num(n) = ev {
+                        let next = op(*n);
+                        *n = next;
+                        return Some(next);
+                    }
+                }
+                None
+            }
+            AssocStorage::Small(entries) => {
+                for (ek, ev) in entries.iter_mut() {
+                    if ek.as_key_ref() == kr {
+                        if let Value::Num(n) = ev {
+                            let next = op(*n);
+                            *n = next;
+                            return Some(next);
+                        }
+                        return None;
+                    }
+                }
+                None
+            }
+            AssocStorage::Table(map) => {
+                if let Some(Value::Num(n)) = map.get_mut_key_ref(kr) {
+                    let next = op(*n);
+                    *n = next;
+                    return Some(next);
+                }
+                None
+            }
+            AssocStorage::Membership(_) => None,
         }
     }
 
@@ -1224,7 +1381,7 @@ impl Associations {
             AssocStorage::Table(map) => return map.insert(key, value),
             AssocStorage::Membership(set) => {
                 if let Some(i) = Membership::index(set.objects, &key) {
-                    if Membership::same_number(&set.value, &value) {
+                    if Membership::same_scalar(&set.value, &value) {
                         return (!set.keys.insert(i)).then(|| set.value.clone());
                     }
                 }
@@ -1517,6 +1674,19 @@ impl DmList {
         !p.alist && !self.has_index_hooks()
     }
 
+    /// True if this is a hook-free `/alist` confirmed free of dead `Value::Ref`
+    /// keys at `del_epoch` (either it has no ref keys at all, or it was already
+    /// pruned at `del_epoch`).
+    #[inline(always)]
+    pub fn is_clean_alist(&self, del_epoch: u64) -> bool {
+        let Some(p) = self.storage.properties.as_deref() else {
+            return false;
+        };
+        p.alist
+            && !self.has_index_hooks()
+            && (!p.has_ref_keys || p.pruned_del_epoch == del_epoch)
+    }
+
     #[inline(always)]
     pub fn has_index_hooks(&self) -> bool {
         let Some(p) = self.storage.properties.as_deref() else {
@@ -1676,18 +1846,43 @@ impl DmList {
     pub fn prune_dead_refs(
         &mut self,
         is_alive: impl Fn(ObjId) -> bool,
+        removed: Option<&mut Vec<Value>>,
+    ) -> usize {
+        self.prune_dead_refs_with_epoch(is_alive, 0, removed)
+    }
+
+    pub(crate) fn prune_dead_refs_with_epoch(
+        &mut self,
+        is_alive: impl Fn(ObjId) -> bool,
+        del_epoch: u64,
         mut removed: Option<&mut Vec<Value>>,
     ) -> usize {
-        if !self.has_dead_refs(&is_alive) {
+        if !self.storage.alist {
             return 0;
         }
-        let before = self.storage.items.len();
-        let (items, assoc) = self.entries_mut();
-        let has_assoc = !assoc.is_empty();
-        items.retain(|item| {
+        let mut any_ref = false;
+        let mut any_dead = false;
+        for v in &self.storage.items {
+            if let Value::Ref(id) = v {
+                any_ref = true;
+                if !is_alive(*id) {
+                    any_dead = true;
+                    break;
+                }
+            }
+        }
+        if !any_dead {
+            self.mark_alist_pruned(any_ref, del_epoch);
+            return 0;
+        }
+        let storage = self.storage_mut_keep_alist();
+        let before = storage.items.len();
+        let has_assoc = !storage.assoc.is_empty();
+        let mut remaining_ref = false;
+        storage.items.retain(|item| {
             if let Value::Ref(id) = item {
                 if !is_alive(*id) {
-                    let old = if has_assoc { assoc.remove_value(item) } else { None };
+                    let old = if has_assoc { storage.assoc.remove_value(item) } else { None };
                     if let Some(out) = removed.as_deref_mut() {
                         out.push(item.clone());
                         if let Some(val) = old {
@@ -1698,10 +1893,16 @@ impl DmList {
                     }
                     return false;
                 }
+                remaining_ref = true;
             }
             true
         });
-        before - items.len()
+        let pruned = before - storage.items.len();
+        if let Some(props) = &mut storage.properties {
+            props.has_ref_keys = remaining_ref;
+            props.pruned_del_epoch = del_epoch;
+        }
+        pruned
     }
 
     /// Live length of the list, excluding deleted object keys in an `/alist`.
@@ -1770,6 +1971,93 @@ impl DmList {
                 None
             }
         }
+    }
+
+    /// Associative assignment on an `/alist` (or plain list via `Place::ListIdx`),
+    /// preserving `/alist` dead-ref tracking when non-ref keys are inserted or updated.
+    #[inline]
+    pub(crate) fn put_alist_assoc(
+        &mut self,
+        key: &Value,
+        value: Value,
+        key_is_live: bool,
+        retain_key: impl FnOnce(),
+    ) -> Option<Value> {
+        let storage = self.storage_mut_keep_alist();
+        match storage.assoc.replace_existing(key, value) {
+            Ok(old) => Some(old),
+            Err(value) => {
+                let full_index = storage.assoc.len() == storage.items.len();
+                let known = !full_index && {
+                    let items = &storage.items;
+                    match key {
+                        Value::Ref(id) => items.iter().any(|i| matches!(i, Value::Ref(x) if x == id)),
+                        Value::Num(n) => {
+                            let bits = num_key_bits(*n);
+                            items.iter().any(|i| matches!(i, Value::Num(x) if num_key_bits(*x) == bits))
+                        }
+                        Value::Null => items.iter().any(|i| matches!(i, Value::Null)),
+                        Value::Path(p) => items.iter().any(|i| matches!(i, Value::Path(x) if x == p)),
+                        _ => items.iter().any(|i| i.list_eq(key)),
+                    }
+                };
+                if !known {
+                    retain_key();
+                    storage.items.push(key.clone());
+                    if matches!(key, Value::Ref(_)) {
+                        if let Some(props) = &mut storage.properties {
+                            if props.alist {
+                                props.has_ref_keys = true;
+                                if !key_is_live {
+                                    props.pruned_del_epoch = 0;
+                                }
+                            }
+                        }
+                    }
+                }
+                storage.assoc.insert(key.key(), value);
+                None
+            }
+        }
+    }
+
+    /// Single-lookup in-place numeric update on an existing association value
+    /// (used by `Op::IndexCompound` for plain lists and clean alists).
+    #[inline]
+    pub(crate) fn try_update_assoc_num(&mut self, key: &Value, op: impl FnOnce(f32) -> f32) -> Option<f32> {
+        let next = self.storage.assoc.try_update_num_existing(key, op)?;
+        if let Some(props) = &mut self.storage.properties {
+            props.view_watchers = None;
+            props.numeric_sum = None;
+            props.iter_snap = None;
+        }
+        Some(next)
+    }
+
+    /// Push a new item+assoc entry onto an `/alist` (or plain list) without dirtying
+    /// `/alist` dead-ref tracking when the key is not a `Value::Ref`.
+    #[inline]
+    pub(crate) fn push_alist_entry_unchecked(
+        &mut self,
+        key: Value,
+        assoc_value: Value,
+        key_is_live: bool,
+    ) -> Option<Value> {
+        let is_ref = matches!(key, Value::Ref(_));
+        let storage = self.storage_mut_keep_alist();
+        let old = storage.assoc.insert(key.key(), assoc_value);
+        storage.items.push(key);
+        if is_ref {
+            if let Some(props) = &mut storage.properties {
+                if props.alist {
+                    props.has_ref_keys = true;
+                    if !key_is_live {
+                        props.pruned_del_epoch = 0;
+                    }
+                }
+            }
+        }
+        old
     }
 
     pub fn contains(&self, v: &Value) -> bool {
@@ -1843,8 +2131,16 @@ impl DmList {
 
     /// Losing one copy of a repeated key drops its association.
     fn remove_at(&mut self, pos: usize, mut removed: Option<&mut Vec<Value>>) {
-        let item = self.items.remove(pos);
-        let assoc = if self.assoc.is_empty() { None } else { self.assoc.remove_value(&item) };
+        let storage = self.storage_mut_keep_alist();
+        let item = storage.items.remove(pos);
+        let assoc = if storage.assoc.is_empty() { None } else { storage.assoc.remove_value(&item) };
+        if storage.items.is_empty() {
+            if let Some(props) = &mut storage.properties {
+                if props.alist {
+                    props.has_ref_keys = false;
+                }
+            }
+        }
         if let Some(out) = removed.as_deref_mut() {
             if item.is_gc() { out.push(item); }
             out.extend(assoc.filter(Value::is_gc));
@@ -1854,22 +2150,154 @@ impl DmList {
     /// `L & other`: keeps one copy per matching copy in `other`, earliest first.
     pub(crate) fn intersection(&self, other: &[Value]) -> DmList {
         let mut out = DmList::default();
-        if self.alist { out.alist = true; }
+        let is_alist = self.alist;
         let paired = pair_off(&self.items, other, false);
         let entries = || self.items.iter().zip(&paired);
-        out.items.extend(entries().filter(|(_, &keep)| keep).map(|(item, _)| item.clone()));
-        if !self.assoc.is_empty() {
+        let mut has_refs = false;
+        for (item, &keep) in entries() {
+            if keep {
+                if is_alist && matches!(item, Value::Ref(_)) {
+                    has_refs = true;
+                }
+                out.storage.items.push(item.clone());
+            }
+        }
+        if is_alist {
+            for (item, _) in entries().filter(|(_, &keep)| keep) {
+                let value = self.assoc.get_value(item).cloned().unwrap_or(Value::Null);
+                out.storage.assoc.insert(item.key(), value);
+            }
+            out.init_alist(has_refs, self.pruned_del_epoch);
+        } else if !self.assoc.is_empty() {
             for (item, _) in entries().filter(|(_, &keep)| keep) {
                 if let Some(value) = self.assoc.get_value(item) {
-                    out.assoc.insert(item.key(), value.clone());
+                    out.storage.assoc.insert(item.key(), value.clone());
                 }
             }
             if !self.fully_indexed() {
                 for (item, _) in entries().filter(|(_, &keep)| !keep) {
-                    if out.assoc.is_empty() { break; }
-                    out.assoc.remove_value(item);
+                    if out.storage.assoc.is_empty() { break; }
+                    out.storage.assoc.remove_value(item);
                 }
             }
+        }
+        out
+    }
+
+    /// `L ^ other`: symmetric difference constructed directly without copying `self`
+    /// or building a temporary `shared` removal buffer.
+    pub(crate) fn sym_diff(&self, other: &DmList) -> DmList {
+        let is_alist = self.alist;
+        let mut out = DmList::default();
+        // Zero-alloc fast path when both lists hold identical keys in identical order.
+        if self.items.len() == other.items.len()
+            && self.items.iter().zip(&other.items).all(|(a, b)| a.list_eq(b))
+        {
+            if is_alist {
+                out.init_alist(false, self.pruned_del_epoch);
+            }
+            return out;
+        }
+        let distinct = self.fully_indexed() && other.fully_indexed();
+        let mut has_refs = false;
+        let mut right_ref_added = false;
+        if distinct {
+            for item in &self.items {
+                if !other.contains(item) {
+                    if is_alist && matches!(item, Value::Ref(_)) {
+                        has_refs = true;
+                    }
+                    if let Some(v) = self.assoc.get_value(item) {
+                        out.storage.assoc.insert(item.key(), v.clone());
+                    } else if is_alist {
+                        out.storage.assoc.insert(item.key(), Value::Null);
+                    }
+                    out.storage.items.push(item.clone());
+                }
+            }
+            for item in &other.items {
+                if !self.contains(item) {
+                    if is_alist && out.contains(item) {
+                        continue;
+                    }
+                    if is_alist && matches!(item, Value::Ref(_)) {
+                        has_refs = true;
+                        right_ref_added = true;
+                    }
+                    if let Some(v) = other.assoc.get_value(item) {
+                        out.storage.assoc.insert(item.key(), v.clone());
+                    } else if is_alist {
+                        out.storage.assoc.insert(item.key(), Value::Null);
+                    }
+                    out.storage.items.push(item.clone());
+                }
+            }
+        } else {
+            let left_paired = pair_off(&self.items, &other.items, true);
+            let right_missing = self.missing_from(&other.items, false);
+            let left_has_assoc = !self.assoc.is_empty();
+            let left_full = self.fully_indexed();
+            for (item, &paired) in self.items.iter().zip(&left_paired) {
+                if !paired {
+                    if is_alist && matches!(item, Value::Ref(_)) {
+                        has_refs = true;
+                    }
+                    out.storage.items.push(item.clone());
+                    if left_has_assoc {
+                        if let Some(v) = self.assoc.get_value(item) {
+                            out.storage.assoc.insert(item.key(), v.clone());
+                        } else if is_alist {
+                            out.storage.assoc.insert(item.key(), Value::Null);
+                        }
+                    } else if is_alist {
+                        out.storage.assoc.insert(item.key(), Value::Null);
+                    }
+                }
+            }
+            // Losing one copy of a repeated key drops its association (unless fully indexed).
+            if left_has_assoc && !left_full {
+                for (item, &paired) in self.items.iter().zip(&left_paired) {
+                    if paired {
+                        if out.storage.assoc.is_empty() { break; }
+                        out.storage.assoc.remove_value(item);
+                    }
+                }
+            }
+            if is_alist {
+                out.init_alist(has_refs, 0);
+            }
+            let right_has_assoc = !other.assoc.is_empty();
+            for (item, &missing) in other.items.iter().zip(&right_missing) {
+                if !missing {
+                    continue;
+                }
+                if is_alist && out.contains(item) {
+                    continue;
+                }
+                if is_alist && matches!(item, Value::Ref(_)) {
+                    has_refs = true;
+                    right_ref_added = true;
+                }
+                let assoc_val = if right_has_assoc && !self.contains(item) {
+                    other.assoc.get_value(item).cloned()
+                } else {
+                    None
+                };
+                if let Some(v) = assoc_val {
+                    out.storage.assoc.insert(item.key(), v);
+                } else if is_alist {
+                    out.storage.assoc.insert(item.key(), Value::Null);
+                }
+                out.storage.items.push(item.clone());
+            }
+        }
+        if is_alist {
+            let epoch = if !has_refs || !right_ref_added {
+                self.pruned_del_epoch
+            } else {
+                0
+            };
+            out.init_alist(has_refs, epoch);
         }
         out
     }
@@ -1943,23 +2371,35 @@ impl DmList {
             Value::List(l) => {
                 let other = l.borrow();
                 if is_alist {
+                    let mut added_ref = false;
                     for item in &other.items {
                         if self.contains(item) {
                             continue;
                         }
-                        self.items.push(item.clone());
+                        if matches!(item, Value::Ref(_)) {
+                            added_ref = true;
+                        }
+                        let assoc_val = other.assoc.get_value(item).cloned();
                         if !GC_ONLY || item.is_gc() {
                             if let Some(ret) = &mut retained { ret.push(item.clone()); }
                         }
-                        if let Some(a) = other.assoc.get_value(item) {
+                        if let Some(a) = &assoc_val {
                             if !GC_ONLY || a.is_gc() {
                                 if let Some(ret) = &mut retained { ret.push(a.clone()); }
                             }
-                            if let Some(old) = self.assoc.insert(item.key(), a.clone()) {
-                                if !GC_ONLY || old.is_gc() {
-                                    if let Some(rep) = &mut replaced { rep.push(old); }
-                                }
+                        }
+                        let storage = self.storage_mut_keep_alist();
+                        storage.items.push(item.clone());
+                        if let Some(old) = storage.assoc.insert(item.key(), assoc_val.unwrap_or(Value::Null)) {
+                            if !GC_ONLY || old.is_gc() {
+                                if let Some(rep) = &mut replaced { rep.push(old); }
                             }
+                        }
+                    }
+                    if added_ref {
+                        if let Some(props) = &mut self.storage.properties {
+                            props.has_ref_keys = true;
+                            props.pruned_del_epoch = 0;
                         }
                     }
                     return;
@@ -1990,7 +2430,23 @@ impl DmList {
                 }
             }
             other => {
-                if is_alist && self.contains(other) {
+                if is_alist {
+                    if self.contains(other) {
+                        return;
+                    }
+                    if !GC_ONLY || other.is_gc() {
+                        if let Some(ret) = &mut retained { ret.push(other.clone()); }
+                    }
+                    let is_ref = matches!(other, Value::Ref(_));
+                    let storage = self.storage_mut_keep_alist();
+                    storage.assoc.insert(other.key(), Value::Null);
+                    storage.items.push(other.clone());
+                    if is_ref {
+                        if let Some(props) = &mut storage.properties {
+                            props.has_ref_keys = true;
+                            props.pruned_del_epoch = 0;
+                        }
+                    }
                     return;
                 }
                 if !GC_ONLY || other.is_gc() {
@@ -2038,17 +2494,24 @@ impl DmList {
     /// Keeps the items whose flag equals `keep`. Losing one copy of a repeated key drops its association.
     fn retain_flagged(&mut self, flags: &[bool], keep: bool, mut removed: Option<&mut Vec<Value>>) {
         if flags.iter().all(|&flag| flag == keep) { return; }
-        let (items, assoc) = self.entries_mut();
+        let storage = self.storage_mut_keep_alist();
         let mut flags = flags.iter();
-        items.retain(|item| {
+        storage.items.retain(|item| {
             if *flags.next().unwrap() == keep { return true; }
-            let old = if assoc.is_empty() { None } else { assoc.remove_value(item) };
+            let old = if storage.assoc.is_empty() { None } else { storage.assoc.remove_value(item) };
             if let Some(out) = removed.as_deref_mut() {
                 let item = std::mem::replace(item, Value::Null);
                 out.extend([Some(item), old].into_iter().flatten().filter(Value::is_gc));
             }
             false
         });
+        if storage.items.is_empty() {
+            if let Some(props) = &mut storage.properties {
+                if props.alist {
+                    props.has_ref_keys = false;
+                }
+            }
+        }
     }
 
     pub fn copy(&self) -> DmList {
@@ -2058,7 +2521,9 @@ impl DmList {
             self.items.clone()
         };
         let mut copy = DmList { storage: ListStorage { items, assoc: self.assoc.clone(), ..Default::default() } };
-        if self.alist { copy.alist = true; }
+        if self.alist {
+            copy.init_alist(self.has_ref_keys, self.pruned_del_epoch);
+        }
         copy
     }
 }
@@ -2570,6 +3035,68 @@ mod compact_list_tests {
         assert_eq!(al.items.len(), 2);
         assert!(al.assoc.get_value(&Value::Ref(ObjId(5))).is_none());
         assert_eq!(removed.len(), 2);
+    }
+
+    #[test]
+    fn alist_key_only_append_uses_membership_and_tracks_ref_keys_and_sym_diff() {
+        // Key-only append on an alist inserts Value::Null into assoc so it stays fully_indexed()
+        // and uses AssocStorage::Membership for ObjId keys.
+        let mut al = DmList::default();
+        al.init_alist(false, 1);
+        assert!(al.is_clean_alist(1));
+        for i in 1..=32u32 {
+            al.add_all(&Value::Ref(ObjId(i)));
+            al.add_all(&Value::Ref(ObjId(i))); // dedup
+        }
+        assert_eq!(al.items.len(), 32);
+        assert!(al.fully_indexed());
+        assert!(al.has_ref_keys);
+        assert!(matches!(al.assoc.0.as_deref(), Some(AssocStorage::Membership(_))));
+        assert!(al.contains(&Value::Ref(ObjId(17))));
+        assert!(!al.contains(&Value::Ref(ObjId(999))));
+
+        // Pruning at epoch 5 keeps has_ref_keys = true while live refs remain,
+        // and resets has_ref_keys = false once all refs are pruned.
+        assert_eq!(al.prune_dead_refs_with_epoch(|id| id.0 <= 20, 5, None), 12);
+        assert_eq!(al.items.len(), 20);
+        assert!(al.has_ref_keys);
+        assert!(al.is_clean_alist(5));
+        assert!(!al.is_clean_alist(6));
+        assert_eq!(al.prune_dead_refs_with_epoch(|_| false, 6, None), 20);
+        assert_eq!(al.items.len(), 0);
+        assert!(!al.has_ref_keys);
+        assert!(al.is_clean_alist(999));
+
+        // String-keyed alist stays has_ref_keys = false across updates & try_update_assoc_num.
+        let mut str_al = DmList::default();
+        str_al.init_alist(false, 1);
+        str_al.put_alist_assoc(&Value::str("hp"), Value::Num(10.0), true, || {});
+        assert!(!str_al.has_ref_keys);
+        assert!(str_al.is_clean_alist(42));
+        assert_eq!(str_al.try_update_assoc_num(&Value::str("hp"), |n| n + 5.0), Some(15.0));
+        assert_eq!(str_al.get_plain_assoc(&Value::str("hp")).and_then(Value::as_num), Some(15.0));
+        assert!(!str_al.has_ref_keys);
+        assert!(str_al.is_clean_alist(42));
+
+        // sym_diff identical fast path + non-identical direct construction.
+        let mut a = DmList::default();
+        a.items.extend([Value::str("a"), Value::str("b"), Value::str("a")]);
+        a.assoc.insert(Value::str("a").key(), Value::Num(1.0));
+        a.assoc.insert(Value::str("b").key(), Value::Num(2.0));
+        assert!(a.sym_diff(&a).items.is_empty());
+
+        let mut b = DmList::default();
+        b.items.extend([Value::str("a"), Value::str("c")]);
+        b.assoc.insert(Value::str("c").key(), Value::Num(3.0));
+        let diff = a.sym_diff(&b);
+        assert_eq!(diff.items.len(), 3);
+        assert!(diff.items[0].dm_eq(&Value::str("a")));
+        assert!(diff.items[1].dm_eq(&Value::str("b")));
+        assert!(diff.items[2].dm_eq(&Value::str("c")));
+        // Losing one copy of "a" drops "a"'s association; "b" and "c" keep theirs.
+        assert!(diff.assoc.get_value(&Value::str("a")).is_none());
+        assert_eq!(diff.assoc.get_value(&Value::str("b")).and_then(Value::as_num), Some(2.0));
+        assert_eq!(diff.assoc.get_value(&Value::str("c")).and_then(Value::as_num), Some(3.0));
     }
 }
 

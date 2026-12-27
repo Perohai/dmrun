@@ -3,9 +3,47 @@ use super::*;
 impl Vm {
     // -----------------------------------------------------------------------
     // Types
+    #[inline]
     pub fn ty(&self, idx: NodeIndex) -> &'static Type {
-        let tree: &'static ObjectTree = self.tree;
-        &tree[idx]
+        let i = idx.index();
+        let boot_len = self.tree.type_count();
+        if i < boot_len {
+            &self.tree[idx]
+        } else {
+            self.hot_types[i - boot_len]
+        }
+    }
+
+    #[inline]
+    pub fn total_type_count(&self) -> usize {
+        self.tree.type_count() + self.hot_types.len()
+    }
+
+    #[inline]
+    pub fn parent_type_of(&self, idx: NodeIndex) -> Option<NodeIndex> {
+        self.caches
+            .parent_types
+            .get(idx.index())
+            .copied()
+            .filter(|&p| p != NodeIndex::end())
+    }
+
+    #[inline]
+    pub fn is_type_removed(&self, idx: NodeIndex) -> bool {
+        !self.removed_types.is_empty() && self.removed_types.contains(&idx)
+    }
+
+    #[inline]
+    pub fn all_type_indices(&self) -> impl Iterator<Item = NodeIndex> {
+        (0..self.total_type_count()).map(NodeIndex::new)
+    }
+
+    #[inline]
+    #[allow(dead_code)]
+    pub fn live_type_indices(&self) -> impl Iterator<Item = NodeIndex> + '_ {
+        (0..self.total_type_count())
+            .map(NodeIndex::new)
+            .filter(|&idx| !self.is_type_removed(idx))
     }
 
     pub fn type_path(&self, idx: NodeIndex) -> &'static str {
@@ -17,11 +55,9 @@ impl Vm {
         }
     }
 
+    #[inline]
     pub fn find_type(&self, path: &str) -> Option<NodeIndex> {
-        match self.caches.type_by_path.get(path) {
-            Some(t) => Some(*t),
-            None => self.tree.find(path).map(|t| t.index()),
-        }
+        self.caches.type_by_path.get(path).copied()
     }
 
     /// The type and every type below it, ordered like the type list.
@@ -30,11 +66,16 @@ impl Vm {
             return v.clone();
         }
         let mut out = Vec::new();
-        let mut stack = vec![ty];
-        while let Some(t) = stack.pop() {
-            out.push(t);
-            if let Some(c) = self.caches.children.get(t.index()) {
-                stack.extend(c.iter().rev().copied());
+        if !self.is_type_removed(ty) {
+            let mut stack = vec![ty];
+            while let Some(t) = stack.pop() {
+                if self.is_type_removed(t) {
+                    continue;
+                }
+                out.push(t);
+                if let Some(c) = self.caches.children.get(t.index()) {
+                    stack.extend(c.iter().rev().copied());
+                }
             }
         }
         let out = Rc::new(out);
@@ -90,11 +131,13 @@ impl Vm {
     /// (proc defined before subtype), BYOND resolves the path to that overriding proc.
     pub(crate) fn path_or_override(&self, ty: NodeIndex) -> Value {
         let t = self.ty(ty);
-        if let Some(parent) = t.parent_path_index() {
-            let name = t.name();
-            if let Some(idx) = self.first_override_slot(parent, name) {
-                let is_root = parent == self.tree.root().index();
-                return Value::proc_ref_at((!is_root).then_some(parent), name, is_root, Some(idx));
+        if !t.is_root() {
+            if let Some(parent) = self.find_type(t.parent_path_str()) {
+                let name = t.name();
+                if let Some(idx) = self.first_override_slot(parent, name) {
+                    let is_root = parent == self.tree.root().index();
+                    return Value::proc_ref_at((!is_root).then_some(parent), name, is_root, Some(idx));
+                }
             }
         }
         Value::Path(ty)
@@ -153,13 +196,27 @@ impl Vm {
         Some(Value::proc_ref_at(Some(ty), *name, false, Some(idx)))
     }
 
-    /// User-written `proc/` or `verb/` declaration kind on `ty` itself (ignoring builtins).
-    pub(crate) fn user_proc_decl(&self, ty: NodeIndex, name: &str) -> Option<dm::ast::ProcDeclKind> {
+    /// Authoritative `proc/` or `verb/` declaration on `ty` itself (including builtins),
+    /// respecting `hot_proc_chains` tombstones and re-declarations.
+    pub(crate) fn proc_decl(&self, ty: NodeIndex, name: &str) -> Option<HotProcDecl> {
+        if !self.hot_proc_chains.is_empty() {
+            if let Some(sym) = self.sym_opt(name) {
+                if let Some(entry) = self.hot_proc_chains.get(&(ty, sym)) {
+                    return entry.declaration;
+                }
+            }
+        }
         self.ty(ty)
             .procs
             .get(name)
             .and_then(|p| p.declaration.as_deref())
-            .filter(|d| !d.location.is_builtins())
+            .map(HotProcDecl::from)
+    }
+
+    /// User-written `proc/` or `verb/` declaration kind on `ty` itself (ignoring builtins).
+    pub(crate) fn user_proc_decl(&self, ty: NodeIndex, name: &str) -> Option<dm::ast::ProcDeclKind> {
+        self.proc_decl(ty, name)
+            .filter(|d| !d.is_builtin)
             .map(|d| d.kind)
     }
 
@@ -178,8 +235,8 @@ impl Vm {
         };
         if !self.hot_proc_chains.is_empty() {
             if let Some(sym) = self.sym_opt(name) {
-                if let Some((_, chain)) = self.hot_proc_chains.get(&(ty, sym)) {
-                    for (idx, pv) in chain.iter().enumerate() {
+                if let Some(entry) = self.hot_proc_chains.get(&(ty, sym)) {
+                    for (idx, pv) in entry.chain.iter().enumerate() {
                         visit(idx, pv);
                     }
                     return Some((decl_slot, first_override));
@@ -368,8 +425,23 @@ impl Vm {
             if let Some(s) = sym {
                 if self.hot_var_types.contains(&t) {
                     if let Some(entry) = self.hot_var_decls.get(&(t, s)) {
-                        if let Some(path) = entry.decl_type_path.as_deref() {
-                            return self.resolve_hot_type_path(path);
+                        match entry {
+                            HotVarEntry::Defined {
+                                decl_flags: Some(_),
+                                decl_type_path,
+                                ..
+                            } => {
+                                return decl_type_path
+                                    .as_deref()
+                                    .and_then(|path| self.resolve_hot_type_path(path));
+                            }
+                            HotVarEntry::Defined {
+                                decl_flags: None, ..
+                            }
+                            | HotVarEntry::Removed => {
+                                cur = self.parent_type_of(t);
+                                continue;
+                            }
                         }
                     }
                 }
@@ -377,7 +449,7 @@ impl Vm {
             if let Some(d) = self.ty(t).vars.get(name).and_then(|v| v.declaration.as_ref()) {
                 return self.tree_path_type(&d.var_type.type_path);
             }
-            cur = self.ty(t).parent_type_index();
+            cur = self.parent_type_of(t);
         }
         None
     }
@@ -412,11 +484,12 @@ impl Vm {
                 }
             }
             if !self.hot_proc_chains.is_empty() && self.hot_proc_types.contains(&t) {
-                for (&(ht, _), &(name, ref chain)) in &self.hot_proc_chains {
+                for (&(ht, _), entry) in &self.hot_proc_chains {
+                    let name = entry.name;
                     if ht != t || self.ty(t).procs.contains_key(name) || !self.is_verb(t, name) {
                         continue;
                     }
-                    for (idx, pv) in chain.iter().enumerate() {
+                    for (idx, pv) in entry.chain.iter().enumerate() {
                         if !pv.location.is_builtins() {
                             entries.push((!pv.is_declaration, pv.declaration_order, name, idx));
                         }
@@ -428,7 +501,7 @@ impl Vm {
             for (_, _, name, idx) in entries {
                 out.push(Value::proc_ref_at(Some(t), name, false, Some(idx)));
             }
-            cur = self.ty(t).parent_type_index();
+            cur = self.parent_type_of(t);
         }
         Value::list(out)
     }
@@ -486,8 +559,8 @@ impl Vm {
         }
         if !self.hot_proc_chains.is_empty() {
             if let Some(sym) = self.sym_opt(name) {
-                if let Some((_, chain)) = self.hot_proc_chains.get(&(owner, sym)) {
-                    visit_slots(chain.len(), max_idx, decl_slot, |idx| collect_from(chain[idx]));
+                if let Some(entry) = self.hot_proc_chains.get(&(owner, sym)) {
+                    visit_slots(entry.chain.len(), max_idx, decl_slot, |idx| collect_from(entry.chain[idx]));
                     return out;
                 }
             }
@@ -504,7 +577,7 @@ impl Vm {
             return Value::Text(self.to_text(&Value::ProcRef(pr.clone())));
         }
         let owner = pr.ty.unwrap_or_else(|| self.tree.root().index());
-        // Walk up the parent_type_index() chain, most-derived setting winning per key.
+        // Walk up the active parent_type chain, most-derived setting winning per key.
         let mut settings: Vec<(&'static str, Value)> = Vec::new();
         let mut cur = Some((owner, pr.idx));
         while let Some((ty, max_idx)) = cur {
@@ -513,7 +586,7 @@ impl Vm {
                     settings.push((k, v));
                 }
             }
-            cur = self.ty(ty).parent_type_index().map(|parent| (parent, None));
+            cur = self.parent_type_of(ty).map(|parent| (parent, None));
         }
         let set = |k: &str| settings.iter().find(|(n, _)| *n == k).map(|(_, v)| v.clone());
         match var {
@@ -558,10 +631,13 @@ impl Vm {
                 return None;
             }
             if let Some(s) = sym {
-                if let Some((_, chain)) = self.hot_proc_chains.get(&(t, s)) {
-                    if !chain.is_empty() {
-                        return Some((t, chain.len() - 1));
+                if let Some(entry) = self.hot_proc_chains.get(&(t, s)) {
+                    if !entry.chain.is_empty() {
+                        return Some((t, entry.chain.len() - 1));
                     }
+                    // Empty tombstone chain masks boot `self.ty(t).procs` and falls through to parent.
+                    cur = self.parent_type_of(t);
+                    continue;
                 }
             }
             if let Some(p) = self.ty(t).procs.get(name) {
@@ -569,7 +645,7 @@ impl Vm {
                     return Some((t, p.value.len() - 1));
                 }
             }
-            cur = self.ty(t).parent_type_index();
+            cur = self.parent_type_of(t);
         }
         None
     }
@@ -578,10 +654,14 @@ impl Vm {
         if ty == self.tree.root().index() {
             return None;
         }
-        if idx > 0 {
+        let len = self.active_proc_chain_len(ty, name);
+        if idx > 0 && idx <= len {
             return Some((ty, idx - 1));
         }
-        self.ty(ty).parent_type_index().and_then(|p| self.find_proc(p, name))
+        if idx > len && len > 0 {
+            return Some((ty, len - 1));
+        }
+        self.parent_type_of(ty).and_then(|p| self.find_proc(p, name))
     }
 }
 

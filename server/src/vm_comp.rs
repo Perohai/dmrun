@@ -533,6 +533,34 @@ impl<'a> CompProc<'a> {
         let mut cur = Some(self.owner_ty);
         let mut declared = false;
         while let Some(t) = cur.filter(|t| *t != root) {
+            if !self.vm.hot_var_types.is_empty() && self.vm.hot_var_types.contains(&t) {
+                if let Some(h) = self.vm.hot_var_decls.get(&(t, sym)) {
+                    match h {
+                        crate::interp::HotVarEntry::Defined {
+                            decl_flags,
+                            is_static,
+                            ..
+                        } => {
+                            if *is_static {
+                                return false;
+                            }
+                            declared = true;
+                            if let Some(flags) = decl_flags {
+                                if flags.is_const() || flags.is_static() {
+                                    return false;
+                                }
+                                break;
+                            }
+                            cur = self.vm.parent_type_of(t);
+                            continue;
+                        }
+                        crate::interp::HotVarEntry::Removed => {
+                            cur = self.vm.parent_type_of(t);
+                            continue;
+                        }
+                    }
+                }
+            }
             if let Some(var) = self.vm.ty(t).vars.get(name) {
                 declared = true;
                 if let Some(decl) = &var.declaration {
@@ -542,16 +570,7 @@ impl<'a> CompProc<'a> {
                     break;
                 }
             }
-            if !self.vm.hot_var_types.is_empty() {
-                if let Some(h) = self.vm.hot_var_decls.get(&(t, sym)) {
-                    if h.is_static {
-                        return false;
-                    }
-                    declared = true;
-                    break;
-                }
-            }
-            cur = self.vm.ty(t).parent_type_index();
+            cur = self.vm.parent_type_of(t);
         }
         declared
     }
@@ -582,12 +601,17 @@ impl<'a> CompProc<'a> {
         }
         let mut stack: Vec<NodeIndex> = self.vm.caches.children[self.owner_ty.index()].clone();
         while let Some(sub) = stack.pop() {
-            if self.vm.tree[sub].procs.contains_key(name)
-                || (!self.vm.hot_proc_chains.is_empty() && self.vm.hot_proc_chains.contains_key(&(sub, sym)))
-            {
+            if self.vm.active_proc_chain_len(sub, name) > 0 {
                 return false;
             }
             stack.extend(self.vm.caches.children[sub.index()].iter().copied());
+        }
+        for &rem in &self.vm.removed_types {
+            if self.vm.is_subtype(rem, self.owner_ty)
+                && self.vm.active_proc_chain_len(rem, name) > 0
+            {
+                return false;
+            }
         }
         true
     }
@@ -686,12 +710,21 @@ impl<'a> CompProc<'a> {
         let name_str = self.vm.sym_str(sym);
         let mut cur = Some(self.owner_ty);
         while let Some(t) = cur.filter(|t| *t != root) {
-            if self.vm.ty(t).vars.contains_key(name_str)
-                || (!self.vm.hot_var_types.is_empty() && self.vm.hot_var_decls.contains_key(&(t, sym)))
-            {
+            if !self.vm.hot_var_types.is_empty() && self.vm.hot_var_types.contains(&t) {
+                if let Some(h) = self.vm.hot_var_decls.get(&(t, sym)) {
+                    match h {
+                        crate::interp::HotVarEntry::Defined { .. } => return false,
+                        crate::interp::HotVarEntry::Removed => {
+                            cur = self.vm.parent_type_of(t);
+                            continue;
+                        }
+                    }
+                }
+            }
+            if self.vm.ty(t).vars.contains_key(name_str) {
                 return false;
             }
-            cur = self.vm.ty(t).parent_type_index();
+            cur = self.vm.parent_type_of(t);
         }
         true
     }
@@ -1170,27 +1203,40 @@ impl<'a> CompProc<'a> {
                 } else {
                     crate::interp::DatumLoop::World
                 };
-                let range_fast = if let (Some(e), Some(fty)) = (&fl.in_list, filter_ty) {
+                let spatial_turf_fast = if let (Some(e), Some(fty)) = (&fl.in_list, filter_ty) {
                     let is_turf = self.vm.ty_turf.is_some_and(|tt| fty == tt || self.vm.is_subtype(fty, tt));
                     if is_turf {
                         if let Expression::Base { term, follow } = e {
                             if follow.is_empty() {
                                 match &term.elem {
-                                    Term::Call(name, args) if matches!(name.as_str(), "range" | "orange")
-                                        && args.len() <= 2 && is_pure_pos_args(args) =>
+                                    Term::Call(name, args)
+                                        if matches!(name.as_str(), "range" | "orange" | "view" | "oview")
+                                            && args.len() <= 2
+                                            && is_pure_pos_args(args) =>
                                     {
                                         let rsym = self.vm.intern(name.as_str());
                                         let root_idx = self.vm.tree.root().index();
                                         (!self.vm.user_proc_names.contains(&rsym)
                                             && !(self.owner_ty != root_idx && self.vm.builtin_method_names.contains(&rsym)))
-                                            .then_some((fty, name.as_str() == "orange", args.as_ref()))
+                                            .then_some((
+                                                fty,
+                                                matches!(name.as_str(), "view" | "oview"),
+                                                name.starts_with('o'),
+                                                args.as_ref(),
+                                            ))
                                     }
-                                    Term::GlobalCall(name, args) if matches!(name.as_str(), "range" | "orange")
-                                        && args.len() <= 2 && is_pure_pos_args(args) =>
+                                    Term::GlobalCall(name, args)
+                                        if matches!(name.as_str(), "range" | "orange" | "view" | "oview")
+                                            && args.len() <= 2
+                                            && is_pure_pos_args(args) =>
                                     {
                                         let rsym = self.vm.intern(name.as_str());
-                                        (!self.vm.root_user_procs.contains_key(&rsym))
-                                            .then_some((fty, name.as_str() == "orange", args.as_ref()))
+                                        (!self.vm.root_user_procs.contains_key(&rsym)).then_some((
+                                            fty,
+                                            matches!(name.as_str(), "view" | "oview"),
+                                            name.starts_with('o'),
+                                            args.as_ref(),
+                                        ))
                                     }
                                     _ => None,
                                 }
@@ -1199,7 +1245,7 @@ impl<'a> CompProc<'a> {
                     } else { None }
                 } else { None };
 
-                if let Some((fty, exclude_center, args)) = range_fast {
+                if let Some((fty, is_view, exclude_center, args)) = spatial_turf_fast {
                     for (i, a) in args.iter().enumerate() {
                         self.emit_expr(bctx, a)?;
                         if i + 1 < args.len() {
@@ -1212,7 +1258,11 @@ impl<'a> CompProc<'a> {
                         exclude_center,
                         arg_count: args.len() as u8,
                     });
-                    bctx.emit(Op::IterStartRangeTurfs(spec_idx));
+                    bctx.emit(if is_view {
+                        Op::IterStartViewTurfs(spec_idx)
+                    } else {
+                        Op::IterStartRangeTurfs(spec_idx)
+                    });
                 } else {
                     let has_in_list = if let Some(e) = &fl.in_list {
                         self.emit_expr(bctx, e)?;
@@ -5184,6 +5234,7 @@ fn analyze_block_may_sleep(
             | Op::CatchBindSlot(_)
             | Op::IterStart(_)
             | Op::IterStartRangeTurfs(_)
+            | Op::IterStartViewTurfs(_)
             | Op::IterStartKv(_)
             | Op::IterNext(_)
             | Op::IterNextSlot(_, _)
@@ -5432,6 +5483,7 @@ impl Vm {
                 if self.vm_enabled
                     && self.hot_procs.is_empty()
                     && self.hot_proc_chains.is_empty()
+                    && self.hot_var_decls.is_empty()
                     && cp.static_vars.is_empty()
                     && cp.spawn_specs.is_empty()
                     && cp.exprs.is_empty()
@@ -6357,12 +6409,12 @@ var/OUT = ""
         assert_eq!(r_help.as_num(), Some(1.0));
         assert_eq!(r_st1.as_num(), Some(1.0));
 
-        // Validation checks before applying.
+        // Validation checks before applying (empty removal & shrunk chains are now allowed!).
         let v2_base = tree2.find("/datum/base").unwrap().index();
         let v2_mid = tree2.find("/datum/base/mid").unwrap().index();
         let v2_root = tree2.root().index();
 
-        assert!(!vm.can_install_proc_chain(ty_base, "greet", &[]));
+        assert!(vm.can_install_proc_chain(ty_base, "greet", &[]));
         assert!(vm.can_install_proc_chain(
             ty_base,
             "hot_new_static",
@@ -6399,18 +6451,22 @@ var/OUT = ""
         let mut affected = crate::fast::HashSet::default();
         let mut names = crate::fast::HashSet::default();
 
-        for (ty, name, values) in [
-            (ty_base, "greet", tree2[v2_base].procs["greet"].value.clone()),
-            (ty_mid, "greet", tree2[v2_mid].procs["greet"].value.clone()),
-            (ty_base, "brand_new", tree2[v2_base].procs["brand_new"].value.clone()),
-            (ty_base, "hot_new_static", tree2[v2_base].procs["hot_new_static"].value.clone()),
-            (root, "new_global", tree2[v2_root].procs["new_global"].value.clone()),
+        for (ty, name, proc_ref) in [
+            (ty_base, "greet", &tree2[v2_base].procs["greet"]),
+            (ty_mid, "greet", &tree2[v2_mid].procs["greet"]),
+            (ty_base, "brand_new", &tree2[v2_base].procs["brand_new"]),
+            (ty_base, "hot_new_static", &tree2[v2_base].procs["hot_new_static"]),
+            (root, "new_global", &tree2[v2_root].procs["new_global"]),
         ] {
             let pname = vm
                 .install_proc_chain(crate::interp::HotProcChainPatch {
-                    ty,
+                    target: crate::interp::HotTypeTarget::Boot(ty),
                     name: name.to_owned(),
-                    values,
+                    values: proc_ref.value.clone(),
+                    declaration: proc_ref
+                        .declaration
+                        .as_deref()
+                        .map(crate::interp::HotProcDecl::from),
                 })
                 .expect("chain install must succeed");
             affected.insert(ty);
@@ -6450,18 +6506,54 @@ var/OUT = ""
         assert_eq!(r_new_st1.as_num(), Some(1.0));
         assert_eq!(r_new_st2.as_num(), Some(2.0));
         assert_eq!(r_st2.as_num(), Some(11.0));
-        // Shrinking an already-extended override chain must still be rejected.
-        assert!(!vm.can_install_proc_chain(
+
+        // Shrinking an extended override chain AND removing a subtype override via empty tombstone
+        // are now supported live, restoring slot 0 and invalidating CallIC + parent_entry!
+        assert!(vm.can_install_proc_chain(
             ty_base,
             "greet",
             &tree2[v2_base].procs["greet"].value[..1],
         ));
+        let mut shrink_types = crate::fast::HashSet::default();
+        let mut shrink_names = crate::fast::HashSet::default();
+        shrink_names.insert(
+            vm.install_proc_chain(crate::interp::HotProcChainPatch {
+                target: crate::interp::HotTypeTarget::Boot(ty_base),
+                name: "greet".to_owned(),
+                values: tree2[v2_base].procs["greet"].value[..1].to_vec(),
+                declaration: tree2[v2_base].procs["greet"]
+                    .declaration
+                    .as_deref()
+                    .map(crate::interp::HotProcDecl::from),
+            })
+            .expect("shrinking override chain must succeed"),
+        );
+        shrink_types.insert(ty_base);
+        shrink_names.insert(
+            vm.install_proc_chain(crate::interp::HotProcChainPatch {
+                target: crate::interp::HotTypeTarget::Boot(ty_mid),
+                name: "greet".to_owned(),
+                values: Vec::new(),
+                declaration: None,
+            })
+            .expect("empty removal tombstone must succeed"),
+        );
+        shrink_types.insert(ty_mid);
+        vm.invalidate_structural_procs(&shrink_types, &shrink_names);
+
+        let r_mid3 = vm.call_global_pub(&mut frame, "run_greet", vec![(None, Value::Ref(mid_id))]).unwrap();
+        let r_leaf3 = vm.call_global_pub(&mut frame, "run_greet", vec![(None, Value::Ref(leaf_id))]).unwrap();
+        assert_eq!(vm.flat(&r_mid3).as_ref(), "base");
+        assert_eq!(vm.flat(&r_leaf3).as_ref(), "leaf:base");
     }
 
     #[test]
     fn hot_vars_swap_live_defaults_and_reject_conflicts_or_impure_inits() {
         let v1_src = r#"
 var/global/G_EXISTING = 1
+
+/datum/gear
+    var/tier = 1
 
 /datum/unit
     var/hp = 100
@@ -6480,6 +6572,9 @@ var/global/G_EXISTING = 1
 var/global/G_EXISTING = 1
 var/global/G_HOT = 42
 
+/datum/gear
+    var/tier = 1
+
 /datum/unit
     var/hp = 200
     var/armor = 25
@@ -6488,7 +6583,7 @@ var/global/G_HOT = 42
     var/static/total = 5
     var/static/bonus = 12
     var/list/bad_list = list(1, 2)
-    var/bad_new = new /datum/unit()
+    var/bad_new = new /datum/gear()
 
 /datum/unit/boss
     hp = 500
@@ -6534,27 +6629,49 @@ var/global/G_HOT = 42
 
         let make_patch = |ty: NodeIndex, src_ty: NodeIndex, name: &str, is_static: bool| {
             let tv = &tree2[src_ty].vars[name];
+            let decl_flags = tv.declaration.as_ref().map(|d| {
+                let mut f = dm::ast::VarTypeFlags::empty();
+                if d.var_type.flags.is_const() {
+                    f |= dm::ast::VarTypeFlags::CONST;
+                }
+                if d.var_type.flags.is_tmp() {
+                    f |= dm::ast::VarTypeFlags::TMP;
+                }
+                if is_static && ty != root {
+                    f |= dm::ast::VarTypeFlags::STATIC;
+                }
+                f
+            });
             crate::interp::HotVarPatch {
-                ty,
+                target: crate::interp::HotTypeTarget::Boot(ty),
                 name: name.to_owned(),
-                is_static,
                 is_new: !tree1[ty].vars.contains_key(name),
-                value: tv.value.clone(),
-                decl_type_path: tv.declaration.as_ref().map(|d| d.var_type.type_path.to_vec()),
+                op: crate::interp::HotVarOp::Set {
+                    value: tv.value.clone(),
+                    decl_flags,
+                    is_static,
+                    decl_type_path: tv
+                        .declaration
+                        .as_ref()
+                        .and_then(|d| (!d.var_type.type_path.is_empty()).then(|| d.var_type.type_path.to_vec())),
+                },
             }
         };
 
-        // Impure initializers and static/non-static conflicts must be rejected.
-        assert!(!vm.can_install_hot_var(&make_patch(ty_unit, v2_unit, "bad_list", false)));
-        assert!(!vm.can_install_hot_var(&make_patch(ty_unit, v2_unit, "bad_new", false)));
-        assert!(!vm.can_install_hot_var(&make_patch(ty_unit, v2_unit, "hp", true)));
-        assert!(!vm.can_install_hot_var(&make_patch(ty_unit, v2_unit, "total", false)));
+        // Arbitrary/complex initializers (`list(1, 2)`, `new /datum/unit()`) and static flips
+        // are now supported cleanly!
+        assert!(vm.can_install_hot_var(&make_patch(ty_unit, v2_unit, "bad_list", false)));
+        assert!(vm.can_install_hot_var(&make_patch(ty_unit, v2_unit, "bad_new", false)));
+        assert!(vm.can_install_hot_var(&make_patch(ty_unit, v2_unit, "hp", true)));
+        assert!(vm.can_install_hot_var(&make_patch(ty_unit, v2_unit, "total", false)));
 
         let patches = vec![
             make_patch(ty_unit, v2_unit, "hp", false),
             make_patch(ty_unit, v2_unit, "armor", false),
             make_patch(ty_unit, v2_unit, "buffs", false),
             make_patch(ty_unit, v2_unit, "target", false),
+            make_patch(ty_unit, v2_unit, "bad_list", false),
+            make_patch(ty_unit, v2_unit, "bad_new", false),
             make_patch(ty_unit, v2_unit, "total", true),
             make_patch(ty_unit, v2_unit, "bonus", true),
             make_patch(root, v2_root, "G_EXISTING", true),
@@ -6563,15 +6680,32 @@ var/global/G_HOT = 42
         for p in &patches {
             assert!(vm.can_install_hot_var(p), "patch {} must be valid", p.name);
         }
-        assert_eq!(vm.install_hot_vars(patches), 8);
+        assert_eq!(vm.install_hot_vars(patches), 10);
 
         // Live heap defaults swap + FieldIC automatic invalidation.
         assert_eq!(vm.call_global_pub(&mut frame, "read_hp", vec![(None, Value::Ref(u1))]).unwrap().as_num(), Some(200.0));
         assert_eq!(vm.call_global_pub(&mut frame, "read_hp", vec![(None, Value::Ref(u2))]).unwrap().as_num(), Some(77.0));
         assert_eq!(vm.call_global_pub(&mut frame, "read_hp", vec![(None, Value::Ref(b1))]).unwrap().as_num(), Some(500.0));
 
-        // Newly added instance var on live objects, subclass, and freshly instantiated object.
+        // Newly added complex initializers (`list(1, 2)` and `new /datum/unit()`) materialized cleanly on live & new instances!
         let u3 = vm.instantiate(ty_unit).unwrap();
+        let l_u1 = vm.get_var(&Value::Ref(u1), "bad_list").unwrap();
+        let l_u3 = vm.get_var(&Value::Ref(u3), "bad_list").unwrap();
+        if let (Value::List(a), Value::List(b)) = (&l_u1, &l_u3) {
+            assert!(!Rc::ptr_eq(a, b));
+            assert_eq!(a.borrow().items.len(), 2);
+            assert_eq!(b.borrow().items.len(), 2);
+            assert_eq!(a.borrow().items[0].as_num(), Some(1.0));
+            assert_eq!(a.borrow().items[1].as_num(), Some(2.0));
+        } else {
+            panic!("expected list values for bad_list");
+        }
+        let n_u1 = vm.get_var(&Value::Ref(u1), "bad_new").unwrap();
+        let n_u3 = vm.get_var(&Value::Ref(u3), "bad_new").unwrap();
+        assert!(matches!(n_u1, Value::Ref(id) if id != u1));
+        assert!(matches!(n_u3, Value::Ref(id) if id != u3 && Some(id) != n_u1.as_ref()));
+
+        // Newly added instance var on live objects, subclass, and freshly instantiated object.
         assert_eq!(vm.get_var(&Value::Ref(u1), "armor").unwrap().as_num(), Some(25.0));
         assert_eq!(vm.get_var(&Value::Ref(b1), "armor").unwrap().as_num(), Some(25.0));
         assert_eq!(vm.get_var(&Value::Ref(u3), "armor").unwrap().as_num(), Some(25.0));
@@ -6602,6 +6736,26 @@ var/global/G_HOT = 42
         assert_eq!(vm.initial_type_var(ty_unit, "hp").unwrap().as_num(), Some(200.0));
         assert_eq!(vm.initial_type_var(ty_unit, "armor").unwrap().as_num(), Some(25.0));
         assert_eq!(vm.type_var_default(ty_boss, "hp").unwrap().as_num(), Some(500.0));
+
+        // Now flip `hp` non-static -> static AND `total` static -> non-static live!
+        assert_eq!(
+            vm.install_hot_vars(vec![
+                make_patch(ty_unit, v2_unit, "hp", true),
+                make_patch(ty_unit, v2_unit, "total", false),
+            ]),
+            2
+        );
+        // `hp` is now static (stale own value `77` on u2 was stripped so u1/u2/b1 share static hp=200!).
+        assert_eq!(vm.call_global_pub(&mut frame, "read_hp", vec![(None, Value::Ref(u1))]).unwrap().as_num(), Some(200.0));
+        assert_eq!(vm.call_global_pub(&mut frame, "read_hp", vec![(None, Value::Ref(u2))]).unwrap().as_num(), Some(200.0));
+        vm.set_var(&Value::Ref(u1), "hp", Value::Num(333.0)).unwrap();
+        assert_eq!(vm.call_global_pub(&mut frame, "read_hp", vec![(None, Value::Ref(u2))]).unwrap().as_num(), Some(333.0));
+        // `total` is now non-static per-instance (defaults to 5, independent across instances!).
+        assert_eq!(vm.get_var(&Value::Ref(u1), "total").unwrap().as_num(), Some(5.0));
+        assert_eq!(vm.get_var(&Value::Ref(u2), "total").unwrap().as_num(), Some(5.0));
+        vm.set_var(&Value::Ref(u1), "total", Value::Num(11.0)).unwrap();
+        assert_eq!(vm.get_var(&Value::Ref(u1), "total").unwrap().as_num(), Some(11.0));
+        assert_eq!(vm.get_var(&Value::Ref(u2), "total").unwrap().as_num(), Some(5.0));
     }
 
     #[test]
@@ -6713,15 +6867,19 @@ var/global/G_HOT = 42
         let v2_mid = tree2.find("/datum/base/mid").unwrap().index();
         let mut affected = crate::fast::HashSet::default();
         let mut names = crate::fast::HashSet::default();
-        for (ty, values) in [
-            (ty_base, tree2[v2_base].procs["greet"].value.clone()),
-            (ty_mid, tree2[v2_mid].procs["greet"].value.clone()),
+        for (ty, proc_ref) in [
+            (ty_base, &tree2[v2_base].procs["greet"]),
+            (ty_mid, &tree2[v2_mid].procs["greet"]),
         ] {
             let pname = vm
                 .install_proc_chain(crate::interp::HotProcChainPatch {
-                    ty,
+                    target: crate::interp::HotTypeTarget::Boot(ty),
                     name: "greet".to_owned(),
-                    values,
+                    values: proc_ref.value.clone(),
+                    declaration: proc_ref
+                        .declaration
+                        .as_deref()
+                        .map(crate::interp::HotProcDecl::from),
                 })
                 .expect("chain install must succeed");
             affected.insert(ty);
@@ -7901,5 +8059,323 @@ var/global/OUT = ""
             assert_eq!(cp_box.jit_osr_ptr.get(), 0);
             assert_ne!(vm.jit_epoch.get(), prev_epoch);
         });
+    }
+
+    #[test]
+    fn alist_fast_lookup_dead_ref_pruning_numeric_keys_and_o1_dedup() {
+        let src = r#"
+/var/global/OUT = ""
+/datum/item
+    var/id = 0
+    New(i)
+        id = i
+
+/world/New()
+    // 1. String-keyed alist lookup & mutation after unrelated del()s
+    var/alist/S = alist("alpha" = 10, "beta" = 20)
+    var/datum/item/tmp = new(1)
+    del(tmp)
+    S["gamma"] = 30
+    S["alpha"] += 5
+    var/s_out = "[S["alpha"]],[S["beta"]],[S["gamma"]],[isnull(S["missing"])],[S.len]"
+
+    // 2. Numeric-keyed alist lookup is associative (NOT positional index 1!)
+    var/alist/N = alist(10 = "ten", 2 = "two")
+    var/n1 = isnull(N[1])
+    var/n2 = N[2]
+    var/n10 = N[10]
+    N[1] = "one"
+    N[0] = "zero"
+    N[-1] = "neg"
+    N[1.5] = "frac"
+    var/n_out = "[n1],[n2],[n10],[N[1]],[N[0]],[N[-1]],[N[1.5]],[N.len]"
+
+    // 3. Dead-ref pruning after del()
+    var/datum/item/D1 = new(1)
+    var/datum/item/D2 = new(2)
+    var/datum/item/D3 = new(3)
+    var/alist/R = alist((D1) = "d1", (D2) = "d2", "keep" = "str")
+    R += D3
+    del(D2)
+    var/r_len_after_del = R.len
+    var/r_keys = ""
+    for(var/k in R)
+        r_keys += "[istype(k, /datum/item) ? k:id : k]:[R[k]];"
+    del(D1)
+    del(D3)
+    var/r_final = "[R.len],[R["keep"]]"
+
+    // 4. O(1) dedup via alist += / |= / ^= with many datum refs
+    var/alist/SET = alist()
+    var/list/objs = list()
+    for(var/i = 1 to 500)
+        var/datum/item/O = new(i)
+        objs += O
+        SET += O
+        SET += O
+    var/in_hit = (objs[250] in SET)
+    SET |= objs[1]
+    var/set_len = SET.len
+    SET ^= objs[1]
+    var/after_xor_len = SET.len
+    var/in_removed = (objs[1] in SET)
+
+    OUT = "[s_out]|[n_out]|[r_len_after_del]|[r_keys]|[r_final]|[in_hit],[set_len],[after_xor_len],[in_removed]"
+"#;
+        run_all_tiers(src, true, |vm, tier| {
+            assert_eq!(
+                get_global_str(vm, "OUT"),
+                "15,20,30,1,3|1,two,ten,one,zero,neg,frac,6|3|keep:str;1:d1;3:;|1,str|1,500,499,0",
+                "tier={tier}"
+            );
+        });
+    }
+
+    #[test]
+    fn index_compound_list_xor_and_positional_dynamic_call_parity() {
+        let src = r#"
+/var/global/OUT = ""
+
+/datum/over
+    var/list/data = list("x" = 10)
+    proc/operator[](k)
+        return data[k]
+    proc/operator[]=(k, v)
+        data[k] = v + 100
+
+/datum/sig_target
+    var/acc = 0
+    proc/on_sig(a, b, c = 1)
+        acc += a * 10 + b + c
+        return acc
+    proc/named_proc(a = 1, b = 2)
+        return a * 100 + b
+
+/proc/global_sig(x, y)
+    return x + y * 2
+
+/world/New()
+    // 1. IndexCompound on plain positional list, plain assoc list, clean alist, missing key, div0, text, overload
+    var/list/P = list(10, 20, "hi")
+    var/r1 = (P[1] += 5)
+    var/r2 = (P[2] -= 3)
+    var/r3 = (P[1] *= 2)
+    var/r4 = (P[1] /= 5)
+    P[3] += "!"
+    var/div0_err = 0
+    try
+        P[1] /= 0
+    catch(var/exception/e)
+        div0_err = 1
+    var/oob_err = 0
+    try
+        P[99] += 1
+    catch(var/exception/e)
+        oob_err = 1
+
+    var/list/A = list("k" = 4)
+    A["k"] += 6
+    A["k"] *= 3
+    A["new"] += 7
+
+    var/alist/AL = alist("x" = 8, 2 = 12)
+    AL["x"] /= 2
+    AL[2] -= 5
+    AL["fresh"] += 9
+
+    var/datum/over/OV = new
+    OV["x"] += 5
+
+    // 2. List ^ List: identical, distinct assoc, duplicates with assoc drop, alist
+    var/list/L1 = list("a" = 1, "b" = 2)
+    var/list/L2 = list("a" = 9, "b" = 8)
+    var/x_self = length(L1 ^ L1)
+    var/x_same = length(L1 ^ L2)
+    var/list/L3 = list("a" = 1, "b" = 2, "c" = 3)
+    var/list/L4 = list("b" = 20, "d" = 4)
+    var/list/XD = L3 ^ L4
+    var/xd_str = "[XD.len]:[XD[1]]=[XD[XD[1]]],[XD[2]]=[XD[XD[2]]],[XD[3]]=[XD[XD[3]]]"
+    var/list/DUP1 = list("a" = 1, "b" = 2, "a")
+    var/list/DUP2 = list("a", "c" = 3)
+    var/list/XDUP = DUP1 ^ DUP2
+    var/xdup_str = "[XDUP.len]:[XDUP[1]]=[isnull(XDUP["a"])],[XDUP[2]]=[XDUP["b"]],[XDUP[3]]=[XDUP["c"]]"
+    var/alist/AL1 = alist("k1" = 1, "k2" = 2)
+    var/alist/AL2 = alist("k2" = 9, "k3" = 3)
+    var/alist/ALX = AL1 ^ AL2
+    var/alx_str = "[istype(ALX, /alist)]:[ALX.len]:[ALX["k1"]],[ALX["k3"]]"
+
+    // 3. Positional DynamicCall (direct pos, arglist pos, text proc name, global procref, named arglist fallback, errors)
+    var/datum/sig_target/T = new
+    var/list/pos_args = list(2, 3, 4)
+    var/dc1 = 0
+    for(var/i = 1 to 20)
+        dc1 = call(T, /datum/sig_target/proc/on_sig)(arglist(pos_args))
+    var/dc2 = call(T, /datum/sig_target/proc/on_sig)(1, 2)
+    var/dc3 = call(T, "on_sig")(1, 0, 0)
+    var/dc4 = call(/proc/global_sig)(3, 4)
+    var/dc5 = call("/proc/global_sig")(5, 6)
+    var/dc6 = call(T, /datum/sig_target/proc/named_proc)(b = 7, a = 3)
+    var/list/named_al = list("b" = 9, "a" = 4)
+    var/dc7 = call(T, /datum/sig_target/proc/named_proc)(arglist(named_al))
+    var/dc_null_err = 0
+    try
+        call(null, "nope")()
+    catch(var/exception/e)
+        dc_null_err = 1
+
+    OUT = "[r1],[r2],[r3],[r4],[P[3]],[div0_err],[oob_err]|[A["k"]],[A["new"]]|[AL["x"]],[AL[2]],[AL["fresh"]]|[OV.data["x"]]|[x_self],[x_same]|[xd_str]|[xdup_str]|[alx_str]|[dc1],[dc2],[dc3],[dc4],[dc5],[dc6],[dc7],[dc_null_err]"
+"#;
+        run_all_tiers(src, true, |vm, tier| {
+            assert_eq!(
+                get_global_str(vm, "OUT"),
+                "15,17,30,6,hi!,1,1|30,7|4,7,9|115|0,0|3:a=1,c=3,d=4|3:a=1,b=2,c=3|1:2:1,3|540,553,563,11,17,307,409,1",
+                "tier={tier}"
+            );
+        });
+    }
+
+    #[test]
+    fn fused_iter_start_view_turfs_matches_view_list_across_los_sight_and_subtypes() {
+        let src = r#"
+/var/global/OUT = ""
+
+/world
+    maxx = 9
+    maxy = 9
+    maxz = 1
+
+/turf/open
+    opacity = 0
+
+/turf/wall
+    opacity = 1
+
+/turf/invis_low
+    opacity = 0
+    invisibility = 50
+
+/turf/invis_abs
+    opacity = 0
+    invisibility = 101
+
+/mob/observer
+
+/proc/fused_view_all(dist, atom/center)
+    var/list/res = list()
+    for(var/turf/T in view(dist, center))
+        res += "[T.x],[T.y]"
+    return jointext(res, ";")
+
+/proc/list_view_all(dist, atom/center)
+    var/list/L = view(dist, center)
+    var/list/res = list()
+    for(var/turf/T in L)
+        res += "[T.x],[T.y]"
+    return jointext(res, ";")
+
+/proc/fused_oview_all(dist, atom/center)
+    var/list/res = list()
+    for(var/turf/T in oview(dist, center))
+        res += "[T.x],[T.y]"
+    return jointext(res, ";")
+
+/proc/list_oview_all(dist, atom/center)
+    var/list/L = oview(dist, center)
+    var/list/res = list()
+    for(var/turf/T in L)
+        res += "[T.x],[T.y]"
+    return jointext(res, ";")
+
+/proc/fused_view_open(dist, atom/center)
+    var/list/res = list()
+    for(var/turf/open/T in view(dist, center))
+        res += "[T.x],[T.y]"
+    return jointext(res, ";")
+
+/proc/list_view_open(dist, atom/center)
+    var/list/L = view(dist, center)
+    var/list/res = list()
+    for(var/turf/open/T in L)
+        res += "[T.x],[T.y]"
+    return jointext(res, ";")
+
+/world/New()
+    for(var/x = 1 to 9)
+        for(var/y = 1 to 9)
+            new /turf/open(locate(x, y, 1))
+    // Place opaque walls casting both straight and diagonal shadows from (5,5)
+    new /turf/wall(locate(6, 5, 1))
+    new /turf/wall(locate(5, 7, 1))
+    new /turf/wall(locate(4, 4, 1))
+    // Place invisible turfs
+    new /turf/invis_low(locate(5, 6, 1))
+    new /turf/invis_abs(locate(4, 5, 1))
+
+    var/turf/C = locate(5, 5, 1)
+    var/mob/observer/M = new(C)
+
+    var/list/mismatches = list()
+    // 1. Turf center: view & oview, numeric & text view specs, subtype filter
+    for(var/d in list(3, 0, -1, "7x7", "6x6", "7x5"))
+        if(fused_view_all(d, C) != list_view_all(d, C))
+            mismatches += "turf_view_[d]"
+        if(fused_oview_all(d, C) != list_oview_all(d, C))
+            mismatches += "turf_oview_[d]"
+        if(fused_view_open(d, C) != list_view_open(d, C))
+            mismatches += "turf_open_[d]"
+
+    // 2. Mob center: normal sight, SEE_TURFS, SEE_THRU, BLIND, high see_invisible
+    var/list/sight_modes = list(0, SEE_TURFS, SEE_THRU, SEE_TURFS | SEE_THRU, BLIND, SEE_MOBS | SEE_OBJS | SEE_TURFS)
+    for(var/s in sight_modes)
+        M.sight = s
+        M.see_invisible = 0
+        if(fused_view_all(3, M) != list_view_all(3, M))
+            mismatches += "mob_view_s[s]"
+        if(fused_oview_all(3, M) != list_oview_all(3, M))
+            mismatches += "mob_oview_s[s]"
+        if(fused_view_open(3, M) != list_view_open(3, M))
+            mismatches += "mob_open_s[s]"
+    M.sight = 0
+    M.see_invisible = 101
+    if(fused_view_all(3, M) != list_view_all(3, M))
+        mismatches += "mob_invis101"
+
+    // 3. Null center & non-atom center
+    if(fused_view_all(3, null) != list_view_all(3, null))
+        mismatches += "null_center"
+
+    // Sanity check that walls actually occluded tiles behind (6,5) e.g. (7,5)
+    var/wall_occluded = !findtext(fused_view_all(3, C), "7,5")
+    M.sight = SEE_THRU
+    var/seethru_sees = !!findtext(fused_view_all(3, M), "7,5")
+    M.sight = BLIND
+    var/blind_empty = (fused_view_all(3, M) == "")
+
+    OUT = "[mismatches.len]|[jointext(mismatches, ",")]|[wall_occluded],[seethru_sees],[blind_empty]"
+"#;
+        run_all_tiers(src, true, |vm, tier| {
+            assert_eq!(
+                get_global_str(vm, "OUT"),
+                "0||1,1,1",
+                "tier={tier}"
+            );
+        });
+
+        let mut vm = vm_for(src);
+        let cp_view = compile_global(&mut vm, "fused_view_all");
+        assert!(
+            cp_view.main.code.read_slice(|ops| ops.iter().any(|op| matches!(op, Op::IterStartViewTurfs(_)))),
+            "fused_view_all must emit Op::IterStartViewTurfs"
+        );
+        let cp_oview = compile_global(&mut vm, "fused_oview_all");
+        assert!(
+            cp_oview.main.code.read_slice(|ops| ops.iter().any(|op| matches!(op, Op::IterStartViewTurfs(_)))),
+            "fused_oview_all must emit Op::IterStartViewTurfs"
+        );
+        let cp_open = compile_global(&mut vm, "fused_view_open");
+        assert!(
+            cp_open.main.code.read_slice(|ops| ops.iter().any(|op| matches!(op, Op::IterStartViewTurfs(_)))),
+            "fused_view_open must emit Op::IterStartViewTurfs"
+        );
     }
 }

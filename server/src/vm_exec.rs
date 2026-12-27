@@ -725,7 +725,9 @@ impl Vm {
                     let base = std::mem::replace(&mut stack[sp], Value::Null);
                     let Value::List(ref l) = base else { return None };
                     let b = l.try_borrow().ok()?;
-                    if b.has_index_hooks() { return None; }
+                    if b.has_index_hooks() || (b.alist && !b.is_clean_alist(self.obj_del_epoch)) {
+                        return None;
+                    }
                     let out = self.list_get_plain(&b, &idx).ok()?;
                     drop(b);
                     stack[sp] = out;
@@ -1554,6 +1556,71 @@ impl Vm {
                         let idx = stack.pop().unwrap();
                         let base = stack.pop().unwrap();
                         let rhs = stack.pop().unwrap();
+                        if let (Value::List(l), Value::Num(r)) = (&base, &rhs) {
+                            let r = *r;
+                            let can_arith = match aop {
+                                AssignOp::AddAssign | AssignOp::SubAssign | AssignOp::MulAssign => true,
+                                AssignOp::DivAssign => r != 0.0,
+                                _ => false,
+                            };
+                            if can_arith {
+                                let apply = |cur: f32| match aop {
+                                    AssignOp::AddAssign => cur + r,
+                                    AssignOp::SubAssign => cur - r,
+                                    AssignOp::MulAssign => cur * r,
+                                    AssignOp::DivAssign => cur / r,
+                                    _ => unreachable!(),
+                                };
+                                let updated = match &idx {
+                                    Value::Num(n) => {
+                                        let n = *n;
+                                        let mut b = l.borrow_mut();
+                                        if b.is_plain() {
+                                            let i = n as usize;
+                                            if b.assoc.is_empty()
+                                                && n >= 1.0
+                                                && i <= b.items.len()
+                                                && matches!(b.items[i - 1], Value::Num(_))
+                                            {
+                                                if let Value::Num(cur) = &mut b.items[i - 1] {
+                                                    let next = apply(*cur);
+                                                    *cur = next;
+                                                    Some(next)
+                                                } else {
+                                                    None
+                                                }
+                                            } else {
+                                                None
+                                            }
+                                        } else if b.is_clean_alist(self.obj_del_epoch) {
+                                            b.try_update_assoc_num(&idx, apply)
+                                        } else {
+                                            None
+                                        }
+                                    }
+                                    Value::Text(_) | Value::Ref(_) | Value::Path(_) => {
+                                        let mut b = l.borrow_mut();
+                                        if b.is_plain() || b.is_clean_alist(self.obj_del_epoch) {
+                                            b.try_update_assoc_num(&idx, apply)
+                                        } else {
+                                            None
+                                        }
+                                    }
+                                    _ => {
+                                        let mut b = l.borrow_mut();
+                                        if b.is_clean_alist(self.obj_del_epoch) {
+                                            b.try_update_assoc_num(&idx, apply)
+                                        } else {
+                                            None
+                                        }
+                                    }
+                                };
+                                if let Some(next) = updated {
+                                    stack.push(Value::Num(next));
+                                    break 'step Ok(false);
+                                }
+                            }
+                        }
                         let place = match base {
                             Value::List(l) => Place::ListIdx(l, idx),
                             other @ Value::Ref(_)
@@ -2100,13 +2167,25 @@ impl Vm {
                         let fast = match (&base, &idx) {
                             (Value::List(l), Value::Num(n)) => {
                                 let b = l.borrow();
-                                let i = *n as usize;
-                                (b.is_plain() && *n >= 1.0 && i <= b.items.len())
-                                    .then(|| b.items[i - 1].clone())
+                                if b.is_plain() {
+                                    let i = *n as usize;
+                                    (*n >= 1.0 && i <= b.items.len())
+                                        .then(|| b.items[i - 1].clone())
+                                } else if b.is_clean_alist(self.obj_del_epoch) {
+                                    Some(b.get_plain_assoc(&idx).cloned().unwrap_or(Value::Null))
+                                } else {
+                                    None
+                                }
                             }
                             (Value::List(l), Value::Text(_) | Value::Ref(_) | Value::Path(_)) => {
                                 let b = l.borrow();
-                                b.is_plain().then(|| b.get_plain_assoc(&idx).cloned().unwrap_or(Value::Null))
+                                (b.is_plain() || b.is_clean_alist(self.obj_del_epoch))
+                                    .then(|| b.get_plain_assoc(&idx).cloned().unwrap_or(Value::Null))
+                            }
+                            (Value::List(l), _) => {
+                                let b = l.borrow();
+                                b.is_clean_alist(self.obj_del_epoch)
+                                    .then(|| b.get_plain_assoc(&idx).cloned().unwrap_or(Value::Null))
                             }
                             _ => None,
                         };
@@ -3056,6 +3135,155 @@ impl Vm {
                             None => IterState::SmallIds { buf, len: small_len, idx: 0 },
                         });
                     }
+                    Op::IterStartViewTurfs(spec_idx) => {
+                        let extra = lease.get();
+                        let spec = &cp.iter_range_turfs[spec_idx as usize];
+                        let arg_count = spec.arg_count as usize;
+                        let mut args = [Value::Null, Value::Null];
+                        for i in (0..arg_count).rev() {
+                            args[i] = stack.pop().unwrap();
+                        }
+                        let (mut dist, center_val) = vtry!(self.parse_spatial_args(&args[..arg_count], &f.usr));
+                        let mark = self.gc_root_lens(task);
+                        let mut center = center_val.and_then(|v| match v {
+                            Value::Ref(id) if self.obj(id).is_some_and(|o| o.kind.is_atom() || o.kind == Kind::Client) => Some(id),
+                            _ => None,
+                        });
+                        let mut empty = center.is_none();
+                        if let Some(c) = center {
+                            if self.obj(c).is_some_and(|o| o.kind == Kind::Client) {
+                                if dist.is_none() {
+                                    dist = Some(self.default_query_box(Some(c)));
+                                }
+                                center = self.obj(c).and_then(|o| o.vars.get_sym(sym::MOB)).and_then(Value::as_ref);
+                                if center.is_none() {
+                                    empty = true;
+                                }
+                            }
+                        }
+                        let mut buf = [ObjId(0); 25];
+                        let mut small_len = 0u8;
+                        let mut big: Option<Vec<ObjId>> = None;
+                        let all_turfs = self.ty_turf == Some(spec.filter_ty);
+                        if !empty {
+                            let c = center.unwrap();
+                            if let Some((bypass_los, see_invis, see_turfs)) = self.view_turf_sight(c) {
+                                let turf_visible = |o: &Obj| {
+                                    let inv = o.vars.get_sym(sym::INVISIBILITY).and_then(Value::as_num).unwrap_or(0.0);
+                                    inv <= see_invis || (see_turfs && inv <= 100.0)
+                                };
+                                let origin_meta = self.obj(c).map(|o| (o.kind, o.loc, o.ty, turf_visible(o)));
+                                if let Some((origin_kind, loc, origin_ty, origin_vis)) = origin_meta {
+                                    if origin_kind == Kind::Area {
+                                        let area_matches: Vec<ObjId> = self.obj(c)
+                                            .map(|origin| {
+                                                origin.contents.iter().filter(|&tid| {
+                                                    self.obj(tid).is_some_and(|o| {
+                                                        o.kind == Kind::Turf
+                                                            && (all_turfs || self.is_subtype(o.ty, spec.filter_ty))
+                                                            && turf_visible(o)
+                                                    })
+                                                }).collect()
+                                            })
+                                            .unwrap_or_default();
+                                        if area_matches.len() > buf.len() {
+                                            big = Some(area_matches.clone());
+                                        } else {
+                                            for (i, &tid) in area_matches.iter().enumerate() {
+                                                buf[i] = tid;
+                                            }
+                                            small_len = area_matches.len() as u8;
+                                        }
+                                        for tid in area_matches {
+                                            self.gc_push_id_root(tid);
+                                        }
+                                    } else if origin_kind != Kind::Turf
+                                        && loc.and_then(|id| self.obj(id)).is_some_and(|obj| obj.kind != Kind::Turf)
+                                    {
+                                        let parent = loc.unwrap();
+                                        let area_matches: Vec<ObjId> = self.obj(parent)
+                                            .filter(|pobj| pobj.kind == Kind::Area)
+                                            .map(|pobj| {
+                                                pobj.contents.iter().filter(|&tid| {
+                                                    (!spec.exclude_center || tid != c)
+                                                        && self.obj(tid).is_some_and(|o| {
+                                                            o.kind == Kind::Turf
+                                                                && (all_turfs || self.is_subtype(o.ty, spec.filter_ty))
+                                                                && turf_visible(o)
+                                                        })
+                                                }).collect()
+                                            })
+                                            .unwrap_or_default();
+                                        if area_matches.len() > buf.len() {
+                                            big = Some(area_matches.clone());
+                                        } else {
+                                            for (i, &tid) in area_matches.iter().enumerate() {
+                                                buf[i] = tid;
+                                            }
+                                            small_len = area_matches.len() as u8;
+                                        }
+                                        for tid in area_matches {
+                                            self.gc_push_id_root(tid);
+                                        }
+                                    } else if let Some((cx, cy, cz)) = self.coords(c) {
+                                        self.gc_push_id_root(c);
+                                        let area = dist.unwrap_or_else(|| self.default_query_box(None));
+                                        let tiles = area.clipped((cx, cy), self.maxx, self.maxy);
+                                        if !area.is_empty() && !tiles.is_empty() {
+                                            let (rx, ry) = (area.west, area.south);
+                                            let width = 2 * rx + 1;
+                                            let seen = (!bypass_los).then(|| self.line_of_sight(cx, cy, cz, area));
+                                            let count_bound = ((tiles.west + tiles.east + 1).max(0)
+                                                * (tiles.south + tiles.north + 1).max(0)) as usize;
+                                            if count_bound > buf.len() {
+                                                big = Some(Vec::with_capacity(count_bound));
+                                            }
+                                            let try_push = |dx: i32, dy: i32| {
+                                                if let Some(ref s) = seen {
+                                                    if !s[((dy + ry) * width + (dx + rx)) as usize] {
+                                                        return;
+                                                    }
+                                                }
+                                                if let Some(&tid) = self.grid.get(&(cx + dx, cy + dy, cz)) {
+                                                    if spec.exclude_center && tid == c {
+                                                        return;
+                                                    }
+                                                    let ok = self.obj(tid).is_some_and(|o| {
+                                                        (all_turfs || self.is_subtype(o.ty, spec.filter_ty))
+                                                            && turf_visible(o)
+                                                    });
+                                                    if ok {
+                                                        self.gc_push_id_root(tid);
+                                                        if let Some(v) = &mut big {
+                                                            v.push(tid);
+                                                        } else {
+                                                            buf[small_len as usize] = tid;
+                                                            small_len += 1;
+                                                        }
+                                                    }
+                                                }
+                                            };
+                                            tiles.for_each_ring(try_push);
+                                        }
+                                    } else if origin_kind == Kind::Turf
+                                        && !spec.exclude_center
+                                        && (all_turfs || self.is_subtype(origin_ty, spec.filter_ty))
+                                        && origin_vis
+                                    {
+                                        self.gc_push_id_root(c);
+                                        buf[0] = c;
+                                        small_len = 1;
+                                    }
+                                }
+                            }
+                        }
+                        extra.scope_marks.push(mark);
+                        stmt_base = self.gc_root_lens(task);
+                        extra.iters.push(match big {
+                            Some(items) => IterState::Ids { items, idx: 0 },
+                            None => IterState::SmallIds { buf, len: small_len, idx: 0 },
+                        });
+                    }
                     Op::IterStartKv(spec_idx) => {
                         let extra = lease.get();
                         let spec = &cp.iter_kvs[spec_idx as usize];
@@ -3415,8 +3643,37 @@ impl Vm {
                         };
                         stack.push(target);
                     }
+                    Op::DynamicCall(idx) => {
+                        let sp = &cp.named_calls[idx as usize];
+                        let out = match &sp.keys {
+                            Some(keys) if keys.iter().all(Option::is_none) => {
+                                let selector = lease.get().arg_groups.pop().unwrap();
+                                let base = stack.len() - keys.len();
+                                let res = self.dynamic_call_pos(f, &selector, &stack[base..]);
+                                stack.truncate(base);
+                                res
+                            }
+                            Some(_) => {
+                                let args = take_named_args(sp, &mut stack, &mut lease.get().arg_groups);
+                                let selector = lease.get().arg_groups.pop().unwrap();
+                                self.dynamic_call(f, &selector, args)
+                            }
+                            None => {
+                                let args = lease.get().arg_groups.pop().unwrap();
+                                let selector = lease.get().arg_groups.pop().unwrap();
+                                if args.iter().all(|(k, _)| k.is_none()) {
+                                    let pos: smallvec::SmallVec<[Value; 8]> =
+                                        args.into_iter().map(|(_, v)| v).collect();
+                                    self.dynamic_call_pos(f, &selector, &pos)
+                                } else {
+                                    self.dynamic_call(f, &selector, args)
+                                }
+                            }
+                        };
+                        stack.push(vtry!(out));
+                    }
                     Op::CallUnscopedNamed(idx) | Op::CallGlobalNamed(idx) | Op::CallProcNamed(idx)
-                    | Op::CallSelfNamed(idx) | Op::CallParentNamed(idx) | Op::DynamicCall(idx)
+                    | Op::CallSelfNamed(idx) | Op::CallParentNamed(idx)
                     | Op::ExternalCall(idx) | Op::NewMiniNamed(idx) => {
                         let sp = &cp.named_calls[idx as usize];
                         let args = take_named_args(sp, &mut stack, &mut lease.get().arg_groups);
@@ -3428,7 +3685,6 @@ impl Vm {
                                 Some((ty, idx)) => self.invoke(ty, idx, cp.pname, f.src.clone(), f.usr.clone(), args),
                                 None => Ok(Value::Null),
                             },
-                            Op::DynamicCall(_) => self.dynamic_call(f, &lease.get().arg_groups.pop().unwrap(), args),
                             Op::ExternalCall(_) => {
                                 let Value::External(target) = stack.pop().unwrap() else { unreachable!() };
                                 let values: Vec<_> = args.into_iter().map(|(_, v)| v).collect();
@@ -3462,38 +3718,77 @@ impl Vm {
                         let mut drained = stack.drain(base..);
                         let mut list = DmList::default();
                         list.items = smallvec::SmallVec::with_capacity(spec.is_assoc.len());
-                        list.alist = spec.is_alist;
-                        for &is_assoc in spec.is_assoc.iter() {
-                            if is_assoc {
-                                let k = drained.next().unwrap();
-                                let v = drained.next().unwrap();
-                                let known = list.contains(&k);
-                                list.assoc.insert(k.key(), v);
-                                if !known {
-                                    list.items.push(k);
+                        if spec.is_alist {
+                            let mut has_refs = false;
+                            let mut all_refs_live = true;
+                            list.init_alist(false, self.obj_del_epoch);
+                            for &is_assoc in spec.is_assoc.iter() {
+                                if is_assoc {
+                                    let k = drained.next().unwrap();
+                                    let v = drained.next().unwrap();
+                                    let key_is_live = match &k {
+                                        Value::Ref(id) => {
+                                            has_refs = true;
+                                            let live = self.obj(*id).is_some();
+                                            all_refs_live &= live;
+                                            live
+                                        }
+                                        _ => true,
+                                    };
+                                    list.put_alist_assoc(&k, v, key_is_live, || {});
+                                } else {
+                                    let v = drained.next().unwrap();
+                                    if !list.contains(&v) {
+                                        let key_is_live = match &v {
+                                            Value::Ref(id) => {
+                                                has_refs = true;
+                                                let live = self.obj(*id).is_some();
+                                                all_refs_live &= live;
+                                                live
+                                            }
+                                            _ => true,
+                                        };
+                                        list.push_alist_entry_unchecked(v, Value::Null, key_is_live);
+                                    }
                                 }
-                            } else {
-                                let v = drained.next().unwrap();
-                                if !(spec.is_alist && list.contains(&v)) {
+                            }
+                            list.init_alist(
+                                has_refs,
+                                if !has_refs || all_refs_live { self.obj_del_epoch } else { 0 },
+                            );
+                            drop(drained);
+                            let lr = ListCell::new_rc(list);
+                            if has_refs {
+                                let ref_keys: Vec<Value> = lr
+                                    .borrow()
+                                    .items
+                                    .iter()
+                                    .filter(|v| matches!(v, Value::Ref(_)))
+                                    .cloned()
+                                    .collect();
+                                for k in &ref_keys {
+                                    self.register_alist_ref_key(&lr, k);
+                                }
+                            }
+                            stack.push(Value::List(lr));
+                        } else {
+                            for &is_assoc in spec.is_assoc.iter() {
+                                if is_assoc {
+                                    let k = drained.next().unwrap();
+                                    let v = drained.next().unwrap();
+                                    let known = list.contains(&k);
+                                    list.assoc.insert(k.key(), v);
+                                    if !known {
+                                        list.items.push(k);
+                                    }
+                                } else {
+                                    let v = drained.next().unwrap();
                                     list.items.push(v);
                                 }
                             }
+                            drop(drained);
+                            stack.push(Value::List(ListCell::new_rc(list)));
                         }
-                        drop(drained);
-                        let lr = ListCell::new_rc(list);
-                        if spec.is_alist {
-                            let ref_keys: Vec<Value> = lr
-                                .borrow()
-                                .items
-                                .iter()
-                                .filter(|v| matches!(v, Value::Ref(_)))
-                                .cloned()
-                                .collect();
-                            for k in &ref_keys {
-                                self.register_alist_ref_key(&lr, k);
-                            }
-                        }
-                        stack.push(Value::List(lr));
                     }
                     Op::InterpIcon => {
                         let v = stack.last_mut().unwrap();
@@ -3883,7 +4178,7 @@ impl Vm {
             }
         }
         match base {
-            // Keep the interpreter as the fallback for owners, alists and
+            // Keep the interpreter as the fallback for owners and
             // keys whose GC retention can recursively traverse containers.
             Value::List(l) if matches!(&idx, Value::Text(_) | Value::Ref(_) | Value::Path(_))
                 && l.borrow().is_plain() =>
@@ -3891,6 +4186,23 @@ impl Vm {
                 self.gc_list_retain_item(&l, &val);
                 let old = l.borrow_mut().put_plain_assoc(&idx, val, || self.gc_list_retain_item(&l, &idx));
                 // A replaced value may alias the list. Release it after dropping RefMut.
+                if let Some(old) = old {
+                    self.gc_list_release_item(&l, &old);
+                }
+                Ok(())
+            }
+            Value::List(l) if l.borrow().is_clean_alist(self.obj_del_epoch) => {
+                let key_is_live = match &idx {
+                    Value::Ref(id) => self.obj(*id).is_some(),
+                    _ => true,
+                };
+                self.gc_list_retain_item(&l, &val);
+                let old = l.borrow_mut().put_alist_assoc(&idx, val, key_is_live, || {
+                    self.gc_list_retain_item(&l, &idx);
+                });
+                if matches!(&idx, Value::Ref(_)) {
+                    self.register_alist_ref_key(&l, &idx);
+                }
                 if let Some(old) = old {
                     self.gc_list_release_item(&l, &old);
                 }

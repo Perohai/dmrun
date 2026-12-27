@@ -35,8 +35,8 @@ struct VarsProxyCache {
     global_index: HashMap<usize, Rc<VarsKeyIndex>>,
     /// Cached `global.vars` proxy per `Vm`.
     global_proxy: HashMap<VmCacheKey, ListRef>,
-    /// Per-type cached `VarsKeyIndex` keyed by `(tree_ptr, type_index)`.
-    type_index: HashMap<(usize, usize), Rc<VarsKeyIndex>>,
+    /// Per-type cached `VarsKeyIndex` keyed by `(tree_ptr, type_tree_epoch, type_index)`.
+    type_index: HashMap<(usize, u32, usize), Rc<VarsKeyIndex>>,
     /// Per-VM set of user-declared member `var/const` symbols for O(1) write checks.
     const_members: HashMap<VmCacheKey, Rc<HashSet<Sym>>>,
     /// Per-VM set of global `var/const` symbols (including built-ins) for O(1) write checks.
@@ -336,15 +336,37 @@ impl Drop for ContextConstGuard {
 impl Vm {
     fn is_type_const(&self, ty: NodeIndex, name: &str) -> bool {
         let root = self.tree.root().index();
+        let sym = (!self.hot_var_types.is_empty())
+            .then(|| self.sym_opt(name))
+            .flatten();
         let mut cur = Some(ty);
         while let Some(t) = cur {
             if t == root {
                 return false;
             }
+            if let Some(s) = sym {
+                if self.hot_var_types.contains(&t) {
+                    if let Some(entry) = self.hot_var_decls.get(&(t, s)) {
+                        match entry {
+                            HotVarEntry::Defined {
+                                decl_flags: Some(flags),
+                                ..
+                            } => return flags.is_const(),
+                            HotVarEntry::Defined {
+                                decl_flags: None, ..
+                            }
+                            | HotVarEntry::Removed => {
+                                cur = self.parent_type_of(t);
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
             if let Some(decl) = self.ty(t).vars.get(name).and_then(|v| v.declaration.as_ref()) {
                 return decl.var_type.flags.is_const();
             }
-            cur = self.ty(t).parent_type_index();
+            cur = self.parent_type_of(t);
         }
         false
     }
@@ -362,7 +384,7 @@ impl Vm {
             if t == root {
                 return false;
             }
-            cur = self.ty(t).parent_type_index();
+            cur = self.parent_type_of(t);
         }
         false
     }
@@ -428,7 +450,7 @@ impl Vm {
                         }
                         return self.folded_const_is_scalar(job.owner, name);
                     }
-                    cur = self.ty(t).parent_type_index();
+                    cur = self.parent_type_of(t);
                 }
             }
         }
@@ -522,7 +544,7 @@ impl Vm {
             let ty = self.ty(idx);
             let order = type_start[&idx];
             let has_explicit_parent = ty.vars.get("parent_type").is_some_and(|v| !v.value.location.is_builtins());
-            let parent = ty.parent_type_index().filter(|&p| p != root);
+            let parent = self.parent_type_of(idx).filter(|&p| p != root);
             let mut dependencies = Vec::new();
             let mut forward = false;
             if has_explicit_parent {
@@ -559,12 +581,16 @@ impl Vm {
         }
 
         for ty in self.tree.iter_types() {
+            let owner = ty.index();
+            let hot_owner = !self.hot_var_types.is_empty() && self.hot_var_types.contains(&owner);
             for (name, var) in &ty.get().vars {
                 if var.value.location.is_builtins() { continue; }
-                let owner = ty.index();
                 let Some(decl) = &var.declaration else { continue };
                 if owner != root && !decl.var_type.flags.is_static() { continue; }
                 let sym = self.intern(name);
+                if hot_owner && self.hot_var_decls.contains_key(&(owner, sym)) {
+                    continue;
+                }
                 let already_set = if owner == root {
                     self.globals.contains_key(&sym)
                 } else {
@@ -586,6 +612,72 @@ impl Vm {
                     expr: var.value.expression.as_ref(),
                     dependencies, forward: false,
                     is_const: decl.var_type.flags.is_const(),
+                });
+            }
+        }
+        if !self.hot_var_decls.is_empty() {
+            let hot_static_entries: Vec<(
+                NodeIndex,
+                Sym,
+                &'static dm::objtree::VarValue,
+                Option<dm::ast::VarTypeFlags>,
+                Option<Vec<String>>,
+            )> = self
+                .hot_var_decls
+                .iter()
+                .filter_map(|(&(owner, sym), entry)| {
+                    let HotVarEntry::Defined {
+                        value,
+                        decl_flags,
+                        decl_type_path,
+                        ..
+                    } = entry
+                    else {
+                        return None;
+                    };
+                    if value.location.is_builtins() {
+                        return None;
+                    }
+                    if owner != root && !decl_flags.is_some_and(|f| f.is_static()) {
+                        return None;
+                    }
+                    Some((owner, sym, *value, *decl_flags, decl_type_path.clone()))
+                })
+                .collect();
+            for (owner, sym, val, decl_flags, decl_type_path) in hot_static_entries {
+                let already_set = if owner == root {
+                    self.globals.contains_key(&sym)
+                } else {
+                    self.statics.contains_key(&(owner, sym))
+                };
+                if already_set {
+                    continue;
+                }
+                if owner == root {
+                    self.globals.insert(sym, Value::Null);
+                } else {
+                    self.statics.insert((owner, sym), Value::Null);
+                }
+                let mut dependencies = Vec::new();
+                if owner != root && type_start.contains_key(&owner) {
+                    dependencies.push(StaticSlot::Type(owner));
+                }
+                let implied = decl_type_path
+                    .as_deref()
+                    .and_then(|p| self.resolve_hot_type_path(p));
+                jobs.push(Initializer {
+                    slot: StaticSlot::Member(owner, sym),
+                    order: val.declaration_order,
+                    tie_break: (1, 0),
+                    owner,
+                    implied,
+                    proc: None,
+                    locals: Vec::new(),
+                    local_consts: Vec::new(),
+                    expr: val.expression.as_ref(),
+                    dependencies,
+                    forward: false,
+                    is_const: decl_flags.is_some_and(|f| f.is_const()),
                 });
             }
         }
@@ -863,7 +955,7 @@ impl Vm {
                                     }
                                 }
                             }
-                            cur = self.ty(c).parent_type_index();
+                            cur = self.parent_type_of(c);
                         }
                     }
                 }
@@ -896,26 +988,52 @@ impl Vm {
             return Ok(Some(self.live(v.clone())));
         }
         let root_idx = self.tree.root().index();
-        if !self.hot_var_types.is_empty() && self.hot_var_types.contains(&root_idx) {
-            if let Some(entry) = self.hot_var_decls.get(&(root_idx, sym)) {
-                let val = entry.value;
-                let v = self.hot_var_initial_value(val, false);
-                self.gc_retain(&v);
-                self.globals.insert(sym, v.clone());
-                return Ok(Some(self.live(v)));
+        let hot_entry: Option<Option<&'static dm::objtree::VarValue>> =
+            if !self.hot_var_types.is_empty() && self.hot_var_types.contains(&root_idx) {
+                self.hot_var_decls.get(&(root_idx, sym)).map(|entry| match entry {
+                    HotVarEntry::Defined { value, .. } => Some(*value),
+                    HotVarEntry::Removed => None,
+                })
+            } else {
+                None
+            };
+        let (val, implied) = match hot_entry {
+            Some(None) => return Ok(None),
+            Some(Some(val)) => {
+                let implied = self.declared_type_sym(root_idx, sym);
+                (val, implied)
             }
-        }
-        let root = self.tree.root().get();
-        let Some(var) = root.vars.get(self.sym_str(sym)) else { return Ok(None) };
+            None => {
+                let root = self.tree.root().get();
+                let Some(var) = root.vars.get(self.sym_str(sym)) else {
+                    return Ok(None);
+                };
+                let implied = var
+                    .declaration
+                    .as_ref()
+                    .and_then(|d| self.tree_path_type(&d.var_type.type_path));
+                (&var.value, implied)
+            }
+        };
         // A global initializer may read global.vars, including its own slot.
         // Expose its initial null value until the initializer finishes.
         self.globals.insert(sym, Value::Null);
         let mut f = Frame::new(Value::Null, Value::Null);
-        f.implied = var.declaration.as_ref().and_then(|d| self.tree_path_type(&d.var_type.type_path));
-        if matches!(&var.value.expression, Some(Expression::Base { term, follow }) if follow.is_empty() && matches!(term.elem, Term::NewImplicit { .. } | Term::NewPrefab { .. } | Term::NewMiniExpr { .. })) {
+        f.implied = implied;
+        if matches!(
+            &val.expression,
+            Some(Expression::Base { term, follow })
+                if follow.is_empty()
+                    && matches!(
+                        term.elem,
+                        Term::NewImplicit { .. }
+                            | Term::NewPrefab { .. }
+                            | Term::NewMiniExpr { .. }
+                    )
+        ) {
             f.set_init_global(Some(sym));
         }
-        let v = self.eval_var_value(&mut f, &var.value)?;
+        let v = self.eval_var_value(&mut f, val)?;
         let published = self.globals.get(&sym).is_some_and(|old| old.dm_eq(&v));
         if !published {
             self.gc_retain(&v);
@@ -962,8 +1080,18 @@ impl Vm {
             if let Some(s) = sym {
                 if self.hot_var_types.contains(&t) {
                     if let Some(entry) = self.hot_var_decls.get(&(t, s)) {
-                        if entry.is_static {
-                            return Some(t);
+                        match entry {
+                            HotVarEntry::Defined {
+                                decl_flags: Some(flags),
+                                ..
+                            } => return flags.is_static().then_some(t),
+                            HotVarEntry::Defined {
+                                decl_flags: None, ..
+                            }
+                            | HotVarEntry::Removed => {
+                                cur = self.parent_type_of(t);
+                                continue;
+                            }
                         }
                     }
                 }
@@ -973,7 +1101,7 @@ impl Vm {
                     return decl.var_type.flags.is_static().then_some(t);
                 }
             }
-            cur = self.ty(t).parent_type_index();
+            cur = self.parent_type_of(t);
         }
         None
     }
@@ -983,22 +1111,44 @@ impl Vm {
         if let Some(v) = self.statics.get(&key) {
             return Ok(v.clone());
         }
-        if !self.hot_var_types.is_empty() && self.hot_var_types.contains(&owner) {
-            if let Some(entry) = self.hot_var_decls.get(&(owner, sym)) {
-                let val = entry.value;
-                let v = self.hot_var_initial_value(val, false);
-                self.gc_retain(&v);
-                self.statics.insert(key, v.clone());
-                return Ok(v);
+        let (val, implied) = if !self.hot_var_types.is_empty() && self.hot_var_types.contains(&owner) {
+            match self.hot_var_decls.get(&(owner, sym)) {
+                Some(HotVarEntry::Defined { value, .. }) => {
+                    let implied = self.declared_type_sym(owner, sym);
+                    (*value, implied)
+                }
+                Some(HotVarEntry::Removed) => return Ok(Value::Null),
+                None => {
+                    let Some(var) = self.ty(owner).vars.get(self.sym_str(sym)) else {
+                        return Ok(Value::Null);
+                    };
+                    let implied = var
+                        .declaration
+                        .as_ref()
+                        .and_then(|d| self.tree_path_type(&d.var_type.type_path));
+                    (&var.value, implied)
+                }
             }
-        }
-        let var = &self.ty(owner).vars[self.sym_str(sym)];
+        } else {
+            let Some(var) = self.ty(owner).vars.get(self.sym_str(sym)) else {
+                return Ok(Value::Null);
+            };
+            let implied = var
+                .declaration
+                .as_ref()
+                .and_then(|d| self.tree_path_type(&d.var_type.type_path));
+            (&var.value, implied)
+        };
+        // Pre-insert Null for re-entrancy safety if the initializer reads this static.
+        self.statics.insert(key, Value::Null);
         let mut f = Frame::new(Value::Null, Value::Null);
         f.set_ctx_ty(Some(owner));
-        f.implied = var.declaration.as_ref().and_then(|d| self.tree_path_type(&d.var_type.type_path));
-        let v = self.eval_var_value(&mut f, &var.value)?;
+        f.implied = implied;
+        let v = self.eval_var_value(&mut f, val)?;
         self.gc_retain(&v);
-        self.statics.insert(key, v.clone());
+        if let Some(old) = self.statics.insert(key, v.clone()) {
+            self.gc_release(&old);
+        }
         Ok(v)
     }
 
@@ -1009,6 +1159,7 @@ impl Vm {
 
     pub(crate) fn clear_vm_vars_caches(&self) {
         let key = self.vm_cache_key();
+        let tree_ptr = self.tree as *const ObjectTree as usize;
         if CONST_EMPTY_FAST.get().0 == key {
             CONST_EMPTY_FAST.set((0, true));
         }
@@ -1023,6 +1174,7 @@ impl Vm {
             }
             cache.weak.retain(|(k, _), (_, w)| *k != key && w.strong_count() != 0);
             cache.global_proxy.remove(&key);
+            cache.type_index.retain(|&(tp, _, _), _| tp != tree_ptr);
             cache.const_members.remove(&key);
             cache.global_consts.remove(&key);
             cache.list_tags.retain(|(k, _), w| *k != key && w.strong_count() != 0);
@@ -1032,8 +1184,9 @@ impl Vm {
 
     fn type_vars_index(&self, ty: NodeIndex) -> Rc<VarsKeyIndex> {
         let tree_ptr = self.tree as *const ObjectTree as usize;
+        let epoch = self.type_tree_epoch;
         if self.hot_var_types.is_empty() {
-            if let Some(hit) = VARS_CACHE.with_borrow(|c| c.type_index.get(&(tree_ptr, ty.index())).cloned()) {
+            if let Some(hit) = VARS_CACHE.with_borrow(|c| c.type_index.get(&(tree_ptr, epoch, ty.index())).cloned()) {
                 return hit;
             }
         }
@@ -1045,9 +1198,10 @@ impl Vm {
             if t == root {
                 break;
             }
-            if !self.hot_var_types.is_empty() && self.hot_var_types.contains(&t) {
-                for &(ht, sym) in self.hot_var_decls.keys() {
-                    if ht == t {
+            let hot_t = !self.hot_var_types.is_empty() && self.hot_var_types.contains(&t);
+            if hot_t {
+                for (&(ht, sym), entry) in &self.hot_var_decls {
+                    if ht == t && matches!(entry, HotVarEntry::Defined { .. }) {
                         let name = self.sym_str(sym);
                         if seen.insert(name) {
                             items.push(Value::str(name));
@@ -1056,16 +1210,23 @@ impl Vm {
                 }
             }
             for name in self.ty(t).vars.keys() {
+                if hot_t
+                    && self
+                        .sym_opt(name.as_str())
+                        .is_some_and(|s| self.hot_var_decls.contains_key(&(t, s)))
+                {
+                    continue;
+                }
                 if seen.insert(name.as_str()) {
                     items.push(Value::str(name.as_str()));
                 }
             }
-            cur = self.ty(t).parent_type_index();
+            cur = self.parent_type_of(t);
         }
         let index = Rc::new(VarsKeyIndex::new(items));
         if self.hot_var_types.is_empty() {
             VARS_CACHE.with_borrow_mut(|c| {
-                c.type_index.insert((tree_ptr, ty.index()), index.clone());
+                c.type_index.insert((tree_ptr, epoch, ty.index()), index.clone());
             });
         }
         index
@@ -1213,19 +1374,45 @@ impl Vm {
     /// Prune deleted `ObjId` keys from an `/alist` and release their GC counts cleanly.
     #[inline]
     pub(crate) fn prune_alist_dead_refs(&mut self, l: &ListRef) -> usize {
-        if !l.borrow().has_dead_refs(|id| self.obj(id).is_some()) {
-            return 0;
+        {
+            let b = l.borrow();
+            if !b.alist || !b.has_ref_keys || b.pruned_del_epoch == self.obj_del_epoch {
+                return 0;
+            }
         }
         self.prune_alist_dead_refs_slow(l)
     }
 
     #[cold]
     fn prune_alist_dead_refs_slow(&mut self, l: &ListRef) -> usize {
+        let (has_any_ref, has_dead_ref) = {
+            let b = l.borrow();
+            let mut any_ref = false;
+            let mut dead_ref = false;
+            for v in &b.items {
+                if let Value::Ref(id) = v {
+                    any_ref = true;
+                    if self.obj(*id).is_none() {
+                        dead_ref = true;
+                        break;
+                    }
+                }
+            }
+            (any_ref, dead_ref)
+        };
+        if !has_dead_ref {
+            if let Ok(mut lm) = l.try_borrow_mut() {
+                lm.mark_alist_pruned(has_any_ref, self.obj_del_epoch);
+            }
+            return 0;
+        }
         let mode = self.gc_list_mode(l);
         let tracked = mode != crate::gc::GcListMode::None;
         let mut released = Vec::new();
-        let pruned = l.borrow_mut().prune_dead_refs(
+        let del_epoch = self.obj_del_epoch;
+        let pruned = l.borrow_mut().prune_dead_refs_with_epoch(
             |id| self.obj(id).is_some(),
+            del_epoch,
             tracked.then_some(&mut released),
         );
         for old in released {
@@ -1245,10 +1432,28 @@ impl Vm {
 
     #[cold]
     fn is_global_const_slow(&mut self, vm_key: VmCacheKey, sym: Sym) -> bool {
+        let root = self.tree.root().index();
+        let hot_root = !self.hot_var_types.is_empty() && self.hot_var_types.contains(&root);
         let mut set = HashSet::default();
         for (name, var) in &self.tree.root().get().vars {
+            let s = self.intern(name.as_str());
+            if hot_root && self.hot_var_decls.contains_key(&(root, s)) {
+                continue;
+            }
             if var.declaration.as_ref().is_some_and(|d| d.var_type.flags.is_const()) {
-                set.insert(self.intern(name.as_str()));
+                set.insert(s);
+            }
+        }
+        if hot_root {
+            for (&(ht, s), entry) in &self.hot_var_decls {
+                if ht == root
+                    && matches!(
+                        entry,
+                        HotVarEntry::Defined { decl_flags: Some(flags), .. } if flags.is_const()
+                    )
+                {
+                    set.insert(s);
+                }
             }
         }
         let hit = set.contains(&sym);
@@ -1281,16 +1486,33 @@ impl Vm {
         }
         let root = self.tree.root().index();
         let mut set = HashSet::default();
-        for ty in self.tree.iter_types() {
-            if ty.index() == root {
+        for ty in self.all_type_indices() {
+            if ty == root {
                 continue;
             }
-            for (name, var) in &ty.get().vars {
+            let hot_t = !self.hot_var_types.is_empty() && self.hot_var_types.contains(&ty);
+            for (name, var) in &self.ty(ty).vars {
                 if var.value.location.is_builtins() {
                     continue;
                 }
+                let s = self.intern(name.as_str());
+                if hot_t && self.hot_var_decls.contains_key(&(ty, s)) {
+                    continue;
+                }
                 if var.declaration.as_ref().is_some_and(|d| d.var_type.flags.is_const()) {
-                    set.insert(self.intern(name.as_str()));
+                    set.insert(s);
+                }
+            }
+        }
+        if !self.hot_var_decls.is_empty() {
+            for (&(ht, s), entry) in &self.hot_var_decls {
+                if ht != root
+                    && matches!(
+                        entry,
+                        HotVarEntry::Defined { decl_flags: Some(flags), .. } if flags.is_const()
+                    )
+                {
+                    set.insert(s);
                 }
             }
         }
@@ -1305,15 +1527,37 @@ impl Vm {
 
     fn const_decl_owner(&self, ty: NodeIndex, name: &str) -> Option<NodeIndex> {
         let root = self.tree.root().index();
+        let sym = (!self.hot_var_types.is_empty())
+            .then(|| self.sym_opt(name))
+            .flatten();
         let mut cur = Some(ty);
         while let Some(t) = cur {
             if t == root {
                 return None;
             }
+            if let Some(s) = sym {
+                if self.hot_var_types.contains(&t) {
+                    if let Some(entry) = self.hot_var_decls.get(&(t, s)) {
+                        match entry {
+                            HotVarEntry::Defined {
+                                decl_flags: Some(flags),
+                                ..
+                            } => return flags.is_const().then_some(t),
+                            HotVarEntry::Defined {
+                                decl_flags: None, ..
+                            }
+                            | HotVarEntry::Removed => {
+                                cur = self.parent_type_of(t);
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
             if let Some(decl) = self.ty(t).vars.get(name).and_then(|v| v.declaration.as_ref()) {
                 return decl.var_type.flags.is_const().then_some(t);
             }
-            cur = self.ty(t).parent_type_index();
+            cur = self.parent_type_of(t);
         }
         None
     }
@@ -1355,17 +1599,27 @@ impl Vm {
             let mut items = Vec::with_capacity(GLOBAL_VARS_BUILTINS.len() + self.tree.root().get().vars.len());
             let mut seen: HashSet<&str> = HashSet::default();
             for &name in GLOBAL_VARS_BUILTINS {
-                if self.tree.root().get().vars.contains_key(name) && seen.insert(name) {
+                if self.tree.root().get().vars.contains_key(name)
+                    && !self
+                        .sym_opt(name)
+                        .is_some_and(|s| matches!(self.hot_var_decls.get(&(root, s)), Some(HotVarEntry::Removed)))
+                    && seen.insert(name)
+                {
                     items.push(Value::str(name));
                 }
             }
             for (name, var) in &self.tree.root().get().vars {
-                if !var.value.location.is_builtins() && seen.insert(name.as_str()) {
+                if !var.value.location.is_builtins()
+                    && !self
+                        .sym_opt(name.as_str())
+                        .is_some_and(|s| matches!(self.hot_var_decls.get(&(root, s)), Some(HotVarEntry::Removed)))
+                    && seen.insert(name.as_str())
+                {
                     items.push(Value::str(name.as_str()));
                 }
             }
-            for &(ht, sym) in self.hot_var_decls.keys() {
-                if ht == root {
+            for (&(ht, sym), entry) in &self.hot_var_decls {
+                if ht == root && matches!(entry, HotVarEntry::Defined { .. }) {
                     let s = self.sym_str(sym);
                     if seen.insert(s) {
                         items.push(Value::str(s));
@@ -1526,7 +1780,7 @@ impl Vm {
         }
         match sym {
             sym::TYPE => return Ok(Value::Path(ty)),
-            sym::PARENT_TYPE => return Ok(self.ty(ty).parent_type_index().map(Value::Path).unwrap_or(Value::Null)),
+            sym::PARENT_TYPE => return Ok(self.parent_type_of(ty).map(Value::Path).unwrap_or(Value::Null)),
             // An image's loc is a plain var: images are never in contents.
             sym::LOC if !kind.is_atom() && o.vars.contains_sym(sym::LOC) => return Ok(self.live(o.vars.get_sym(sym::LOC).cloned().unwrap_or(Value::Null))),
             sym::LOC => return Ok(o.loc.map(Value::Ref).unwrap_or(Value::Null)),
@@ -2686,6 +2940,10 @@ impl Vm {
                 self.gc_list_retain_item(l, &v);
                 let mut released = Vec::new();
                 let mut register_alist_key = false;
+                let key_is_live = match i {
+                    Value::Ref(id) => self.obj(*id).is_some(),
+                    _ => true,
+                };
                 {
                     let mut lm = l.borrow_mut();
                     let alist = lm.alist;
@@ -2705,17 +2963,10 @@ impl Vm {
                             if alist && matches!(key, Value::Ref(_)) {
                                 register_alist_key = true;
                             }
-                            match lm.assoc.replace_existing(key, v) {
-                                Ok(old) => released.push(old),
-                                Err(v) => {
-                                    // Every item is an assoc key and this key is new: no scan needed.
-                                    let known = lm.assoc.len() != lm.items.len() && lm.contains(key);
-                                    if !known {
-                                        self.gc_list_retain_item(l, key);
-                                        lm.items.push(key.clone());
-                                    }
-                                    lm.assoc.insert(key.key(), v);
-                                }
+                            if let Some(old) = lm.put_alist_assoc(key, v, key_is_live, || {
+                                self.gc_list_retain_item(l, key);
+                            }) {
+                                released.push(old);
                             }
                         }
                     }
@@ -2795,6 +3046,7 @@ impl Vm {
                     }
                     released.push(item);
                 }
+                list.clear_alist_if_empty(self.obj_del_epoch);
             } else if n > list.items.len() {
                 let extra = n - list.items.len();
                 if list.items.try_reserve_exact(extra).is_err() {
@@ -3272,12 +3524,21 @@ impl Vm {
         let name_str = self.sym_str(name);
         let mut cur = Some(owner);
         while let Some(t) = cur.filter(|t| *t != root) {
-            if self.ty(t).vars.contains_key(name_str)
-                || (!self.hot_var_types.is_empty() && self.hot_var_decls.contains_key(&(t, name)))
-            {
+            if !self.hot_var_types.is_empty() && self.hot_var_types.contains(&t) {
+                if let Some(entry) = self.hot_var_decls.get(&(t, name)) {
+                    match entry {
+                        HotVarEntry::Defined { .. } => return false,
+                        HotVarEntry::Removed => {
+                            cur = self.parent_type_of(t);
+                            continue;
+                        }
+                    }
+                }
+            }
+            if self.ty(t).vars.contains_key(name_str) {
                 return false;
             }
-            cur = self.ty(t).parent_type_index();
+            cur = self.parent_type_of(t);
         }
         true
     }
@@ -3296,18 +3557,32 @@ impl Vm {
         let sym = self.sym_opt(&name);
         let mut cur = Some(obj.ty);
         while let Some(ty) = cur.filter(|ty| *ty != root) {
+            if let Some(s) = sym {
+                if !self.hot_var_types.is_empty() && self.hot_var_types.contains(&ty) {
+                    if let Some(entry) = self.hot_var_decls.get(&(ty, s)) {
+                        match entry {
+                            HotVarEntry::Defined {
+                                decl_flags: Some(flags),
+                                ..
+                            } => {
+                                return !flags.is_tmp() && !flags.is_const() && !flags.is_static();
+                            }
+                            HotVarEntry::Defined {
+                                decl_flags: None, ..
+                            }
+                            | HotVarEntry::Removed => {
+                                cur = self.parent_type_of(ty);
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
             if let Some(decl) = self.ty(ty).vars.get(&name).and_then(|v| v.declaration.as_ref()) {
                 let flags = &decl.var_type.flags;
                 return !flags.is_tmp() && !flags.is_const() && !flags.is_static();
             }
-            if let Some(s) = sym {
-                if !self.hot_var_types.is_empty() && self.hot_var_types.contains(&ty) {
-                    if let Some(entry) = self.hot_var_decls.get(&(ty, s)) {
-                        return !entry.is_static;
-                    }
-                }
-            }
-            cur = self.ty(ty).parent_type_index();
+            cur = self.parent_type_of(ty);
         }
         false
     }

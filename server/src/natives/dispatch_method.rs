@@ -37,7 +37,7 @@ impl Vm {
                     return true;
                 }
             }
-            cur = self.ty(ty).parent_type_index();
+            cur = self.parent_type_of(ty);
         }
         false
     }
@@ -193,30 +193,9 @@ impl Vm {
                 if !trimmed.is_empty() {
                     let (verb_word, rest) = trimmed.split_once(' ').unwrap_or((trimmed, ""));
                     let mob = self.obj(client_id).and_then(|o| o.vars.get_sym(sym::MOB)).and_then(Value::as_ref);
-                    let find_verb = |vm: &Vm, holder: ObjId| -> Option<String> {
-                        let mut cur = Some(vm.obj(holder)?.ty);
-                        let root = vm.tree.root().index();
-                        while let Some(ty) = cur {
-                            if ty == root {
-                                break;
-                            }
-                            for (pname, p) in &vm.ty(ty).procs {
-                                let is_verb = p.declaration.as_deref()
-                                    .is_some_and(|d| d.kind == dm::ast::ProcDeclKind::Verb);
-                                if is_verb
-                                    && (pname.eq_ignore_ascii_case(verb_word)
-                                        || pname.replace('_', "-").eq_ignore_ascii_case(verb_word))
-                                {
-                                    return Some(pname.clone());
-                                }
-                            }
-                            cur = vm.ty(ty).parent_type_index();
-                        }
-                        None
-                    };
                     let found = mob
-                        .and_then(|m| find_verb(self, m).map(|n| (Value::Ref(m), n)))
-                        .or_else(|| find_verb(self, client_id).map(|n| (Value::Ref(client_id), n)));
+                        .and_then(|m| self.find_object_verb(m, verb_word).map(|(n, _)| (Value::Ref(m), n)))
+                        .or_else(|| self.find_object_verb(client_id, verb_word).map(|(n, _)| (Value::Ref(client_id), n)));
                     if let Some((target, verb_name)) = found {
                         let rest = rest.trim();
                         let fwd = if rest.is_empty() { Vec::new() } else { vec![(None, Value::str(rest))] };

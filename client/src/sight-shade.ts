@@ -125,13 +125,13 @@ function rasterFogPolarSeg(
   if (diff <= 1e-9) return;
   const f0 = a0 * FOG_INV_TWO_PI_BINS;
   const f1 = (a0 + diff) * FOG_INV_TWO_PI_BINS;
-  const b0 = Math.ceil(f0 - 0.5);
-  const b1 = Math.floor(f1 - 0.5);
+  const b0 = Math.ceil(f0 - 0.5 - 1e-9);
+  const b1 = Math.floor(f1 - 0.5 + 1e-9);
   const lut = isVertical ? FOG_POLAR_COS : FOG_POLAR_SIN;
   for (let bi = b0; bi <= b1; bi++) {
     const k = bi & (FOG_POLAR_BINS - 1);
     const denom = lut[k];
-    if (numer * denom > 1e-7) {
+    if (numer * denom > 1e-18) {
       const t = numer / denom;
       if (t < distArr[k]) distArr[k] = t;
     }
@@ -173,9 +173,10 @@ export function buildFogPolarMap(
     }
 
     const isSolid = (x: number, y: number): boolean =>
-      x >= 0 && x < cols && y >= 0 && y < rows && gridPixels[(y * cols + x) * 4 + 1] > 127;
+      x >= 0 && x < cols && y >= 0 && y < rows && !(x === eyeCellX && y === eyeCellY)
+      && gridPixels[(y * cols + x) * 4 + 1] > 127;
     const isMov = (x: number, y: number): boolean => {
-      if (x < 0 || x >= cols || y < 0 || y >= rows) return false;
+      if (x < 0 || x >= cols || y < 0 || y >= rows || (x === eyeCellX && y === eyeCellY)) return false;
       const o = (y * cols + x) * 4;
       return gridPixels[o] > 127 && gridPixels[o + 1] <= 127;
     };

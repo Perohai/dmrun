@@ -104,9 +104,13 @@ cargo test -p dmrun --test windows_extensions -- --ignored classic_and_typed_cal
 
 For a game, set `DMRUN_EXTENSION_HOST` to the absolute path of the worker and
 `DMRUN_EXTENSION_DIR` to the directory of approved DLLs. The worker can also
-be discovered next to `dmrun.exe`. With these settings, `foo`, `foo.dll` and
-`libfoo.so` resolve to `foo.dll` inside the extension directory. Both classic
-string exports and synchronous `byond:` calls are supported. The build script
+be discovered next to `dmrun.exe`. A bare `foo` resolves to `foo.dll`.
+For `libfoo`, the worker loader tries `libfoo.dll` first and then `foo.dll`.
+For `libfoo.so`, it tries `foo.dll` first and then `libfoo.dll`.
+Explicit DLL names are exact. All candidates stay in the requested subdirectory
+under the configured extension root.
+
+Both classic string exports and synchronous `byond:` calls are supported. The build script
 targets 32-bit DLLs. Async `byond,await:` calls still require Linux.
 
 To run the optional DreamLuau check, set `DMRUN_TEST_EXTENSION_DIR` to a folder

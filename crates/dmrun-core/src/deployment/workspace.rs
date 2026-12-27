@@ -1,6 +1,11 @@
 //! Linux Studio and ops/role-release.py share a workspace flock protocol.
 //! Windows uses LockFileEx on sidecars keyed by volume and directory ID.
-use std::{io, path::Path, process::Command};
+use std::{
+    io,
+    path::Path,
+    process::Command,
+    sync::atomic::{AtomicBool, Ordering},
+};
 
 const INHERITED: &str = "DMRUN_STUDIO_WORKSPACE_FDS";
 
@@ -11,6 +16,7 @@ pub struct WorkspaceLock {
     #[cfg(windows)]
     locks: win::Locks,
     parent_only: bool,
+    passed: AtomicBool,
 }
 
 /// Exclude all other managed users of this directory and nested workspaces.
@@ -50,19 +56,38 @@ impl WorkspaceLock {
         cmd.env(INHERITED, &self.locks.identity);
         #[cfg(target_os = "linux")]
         linux::pass_to(&self.files, cmd)?;
+        self.passed.store(true, Ordering::Release);
         Ok(())
+    }
+}
+
+impl Drop for WorkspaceLock {
+    fn drop(&mut self) {
+        #[cfg(target_os = "linux")]
+        if !self.passed.load(Ordering::Acquire) {
+            for file in &self.files {
+                let _ = file.unlock();
+            }
+        }
     }
 }
 
 fn acquire(path: &Path, parent_only: bool, inherit: bool) -> io::Result<WorkspaceLock> {
     #[cfg(not(target_os = "linux"))]
     let _ = (path, inherit);
+    #[cfg(target_os = "linux")]
+    let (files, inherited_fds) = linux::acquire(path, parent_only, inherit)?;
+    #[cfg(not(target_os = "linux"))]
+    let inherited_fds = false;
     let lock = WorkspaceLock {
         #[cfg(target_os = "linux")]
-        files: linux::acquire(path, parent_only, inherit)?,
+        files,
         #[cfg(windows)]
         locks: win::acquire(path, parent_only, inherit)?,
         parent_only,
+        // Inherited descriptors share an open file description with the
+        // supervisor and the Reboot descriptor; do not unlock them on drop.
+        passed: AtomicBool::new(inherited_fds),
     };
     lock.verify(path)?;
     Ok(lock)
@@ -119,13 +144,18 @@ mod linux {
         Ok(())
     }
 
-    pub(super) fn acquire(path: &Path, parent_only: bool, inherit: bool) -> io::Result<Vec<File>> {
+    pub(super) fn acquire(
+        path: &Path,
+        parent_only: bool,
+        inherit: bool,
+    ) -> io::Result<(Vec<File>, bool)> {
         let resolved = path.canonicalize()?;
         let inherited = if inherit {
             std::env::var_os(INHERITED)
         } else {
             None
         };
+        let inherited_fds = inherited.is_some();
         let mut fds = inherited
             .as_ref()
             .map(|raw| {
@@ -165,7 +195,7 @@ mod linux {
         if fds.is_some_and(|mut fds| fds.next().is_some()) {
             return Err(io::Error::other("unexpected workspace descriptors"));
         }
-        Ok(files)
+        Ok((files, inherited_fds))
     }
 
     pub(super) fn pass_to(files: &[File], cmd: &mut Command) -> io::Result<()> {
@@ -259,6 +289,48 @@ mod tests {
         assert!(lock_workspace(dir.path()).is_err());
         child.stdin.take().unwrap().write_all(&[1]).unwrap();
         assert!(child.wait().unwrap().success());
+        let _reused = lock_workspace(dir.path()).unwrap();
+    }
+
+    #[test]
+    fn unpassed_drop_unlocks_immediately_even_with_cloned_fd() {
+        let dir = tempfile::tempdir().unwrap();
+        let held = lock_workspace(dir.path()).unwrap();
+        // Simulate a concurrent fork inheriting an open CLOEXEC copy of the
+        // locked open file description while the transient lock is dropped.
+        let leaked_copy = held.files[0].try_clone().unwrap();
+        assert!(lock_workspace(dir.path()).is_err());
+        drop(held);
+        // Drop must have called flock(LOCK_UN) on the unpassed lock so a new
+        // acquisition succeeds immediately even while `leaked_copy` is still open.
+        let _reacquired = lock_workspace(dir.path()).unwrap();
+        drop(leaked_copy);
+    }
+
+    #[test]
+    fn inherited_child_exit_does_not_unlock_live_supervisor() {
+        const CHILD: &str = "DMRUN_TEST_WORKSPACE_SUPERVISOR_KEEPS_LOCK";
+        if let Some(path) = std::env::var_os(CHILD) {
+            let held = inherit_workspace(Path::new(&path)).unwrap();
+            held.verify(Path::new(&path)).unwrap();
+            // Returning drops `held`; this must NOT unlock the supervisor's OFD.
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let supervisor_lock = lock_workspace(dir.path()).unwrap();
+        let mut cmd = Command::new(std::env::current_exe().unwrap());
+        cmd.args([
+            "--exact",
+            "deployment::workspace::tests::inherited_child_exit_does_not_unlock_live_supervisor",
+        ])
+        .env(CHILD, dir.path());
+        supervisor_lock.pass_to(&mut cmd).unwrap();
+        let status = cmd.status().unwrap();
+        drop(cmd);
+        assert!(status.success());
+        // Supervisor still holds the lock, so a fresh lock must fail.
+        assert!(lock_workspace(dir.path()).is_err());
+        drop(supervisor_lock);
         let _reused = lock_workspace(dir.path()).unwrap();
     }
 }

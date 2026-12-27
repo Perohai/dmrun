@@ -347,6 +347,7 @@ impl Vm {
         }
         *declarations[i].get_or_insert_with(|| self.empty_mapped_declaration(o.ty))
             && self.overrides.is_empty() && self.hot_procs.is_empty() && self.hot_proc_chains.is_empty()
+            && self.hot_types.is_empty()
             && !self.profile.enabled && !self.profile.maps_enabled
             && !trace_active() && !proc_stats_enabled() && !native_stats_enabled()
     }
@@ -1114,6 +1115,7 @@ impl Vm {
             self.gc_release(&target);
         }
         let Some(mut new_obj) = self.objs.take(fresh.0 as usize) else { return };
+        self.obj_del_epoch = self.obj_del_epoch.wrapping_add(1).max(1);
         let Some(old_obj) = self.objs.take(old.0 as usize) else { return };
         if let Some(counts) = &mut self.flight_counts {
             counts.remove(old_obj.ty.index());

@@ -24,6 +24,9 @@ impl Vm {
             headless: false,
             ctx,
             tree,
+            hot_types: Vec::new(),
+            removed_types: HashSet::default(),
+            type_tree_epoch: 0,
             syms,
             sym_anchored,
             type_flags: Vec::new(),
@@ -51,6 +54,7 @@ impl Vm {
             flight_counts: crate::flight_recorder::enabled().then(Default::default),
             empty_name: Text::plain(""),
             deleted_count: 0,
+            obj_del_epoch: 1,
             interned_appearance_changes: 0,
             world_atom_count: 0,
             world_by_kind: Default::default(),
@@ -216,6 +220,7 @@ impl Vm {
             appearance_json_cache: HashMap::default(),
             appearance_json_inherited_cache: HashMap::default(),
             atom_app_cache: HashMap::default(),
+            pose_base_rev: HashMap::default(),
             tags: HashMap::default(),
             log_sink: None,
             vm_id: NEXT_VM_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
@@ -226,6 +231,7 @@ impl Vm {
         };
         let n_types = tree.iter_types().map(|t| t.index().index() + 1).max().unwrap_or(0);
         vm.caches.children = vec![Vec::new(); n_types];
+        vm.caches.parent_types = vec![NodeIndex::end(); n_types];
         vm.caches.type_by_path.reserve(n_types);
         vm.type_flags = vec![0; n_types];
         let root_idx = tree.root().index();
@@ -233,6 +239,7 @@ impl Vm {
             let ti = t.index();
             vm.caches.type_by_path.insert(tree[ti].path.as_str(), ti);
             if let Some(p) = t.parent_type_index() {
+                vm.caches.parent_types[ti.index()] = p;
                 vm.caches.children[p.index()].push(ti);
             }
             for k in t.vars.keys() {

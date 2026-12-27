@@ -22,7 +22,7 @@ use crate::value::*;
 mod vm;
 mod types;
 mod objects;
-pub(crate) use objects::DatumLoop;
+pub(crate) use objects::{is_protected_builtin_type_path, DatumLoop};
 mod display;
 mod vars;
 mod stored;
@@ -308,9 +308,33 @@ struct VarLayouts {
     empty: Rc<VarLayout>,
     transitions: RefCell<Vec<Option<LayoutTransition>>>,
     appearance_layouts: RefCell<Vec<Option<Rc<VarLayout>>>>,
+    /// Cached layouts indexed by 6-bit subset mask of `[a, b, c, d, e, f]`
+    /// so non-identity `/matrix` instances allocate only non-default own vars
+    /// in a single allocation while matching `VarStore::insert_sym` elision.
+    matrix_layouts: RefCell<Option<Box<[Option<Rc<VarLayout>>; 64]>>>,
 }
 
 impl VarLayouts {
+    /// Cached subset layout for `/matrix` fields indicated by 6-bit `mask`
+    /// over `[a, b, c, d, e, f]`.
+    #[inline]
+    fn matrix_layout_for_mask(&self, mask: u8) -> Rc<VarLayout> {
+        const MAT_SYMS: [Sym; 6] = [sym::A, sym::B, sym::C, sym::D, sym::E, sym::F];
+        let mut table = self.matrix_layouts.borrow_mut();
+        let slots = table.get_or_insert_with(|| Box::new(std::array::from_fn(|_| None)));
+        if let Some(layout) = &slots[mask as usize] {
+            return layout.clone();
+        }
+        let mut keys = Vec::with_capacity(mask.count_ones() as usize);
+        for (i, &sym) in MAT_SYMS.iter().enumerate() {
+            if (mask & (1u8 << i)) != 0 {
+                keys.push(sym);
+            }
+        }
+        let layout = Rc::new(VarLayout { keys, hints: Default::default() });
+        slots[mask as usize] = Some(layout.clone());
+        layout
+    }
     /// Immutable appearances arrive as complete rows. Reuse their final key
     /// array directly, without constructing all of the intermediate layouts.
     fn complete(&self, pairs: &[(Sym, Value)]) -> Rc<VarLayout> {
@@ -389,6 +413,26 @@ impl OwnVars {
         let vals = ptr.cast::<Value>();
         for (i, v) in values.into_iter().enumerate() {
             unsafe { std::ptr::write(vals.add(i), v); }
+        }
+        Self { layout, vals }
+    }
+
+    #[inline]
+    fn from_nums(layout: Rc<VarLayout>, values: &[f32]) -> Self {
+        let len = layout.keys.len();
+        debug_assert_eq!(len, values.len());
+        let cap = own_vals_cap(len);
+        if cap == 0 {
+            return Self { layout, vals: std::ptr::NonNull::dangling().as_ptr() };
+        }
+        let al = std::alloc::Layout::array::<Value>(cap).expect("own vars overflow");
+        let ptr = unsafe { std::alloc::alloc(al) };
+        if ptr.is_null() {
+            std::alloc::handle_alloc_error(al);
+        }
+        let vals = ptr.cast::<Value>();
+        for (i, &v) in values.iter().enumerate() {
+            unsafe { std::ptr::write(vals.add(i), Value::Num(v)); }
         }
         Self { layout, vals }
     }
@@ -536,17 +580,74 @@ impl VarStore {
         Self { own: OwnVars::from_values(layout, vals), own_mask, rev: 0, defaults }
     }
 
+    /// Populate a fresh empty `/matrix` store with the non-default subset of
+    /// `[a, b, c, d, e, f]` (indicated by 6-bit `mask`) in a single allocation.
     #[inline]
-    pub fn rev(&self) -> u32 {
-        self.rev >> 1
+    pub(crate) fn init_matrix_subset(&mut self, mask: u8, values: &[f32]) {
+        debug_assert_eq!(self.own.len(), 0);
+        debug_assert_ne!(mask, 0);
+        const MAT_SYMS: [Sym; 6] = [sym::A, sym::B, sym::C, sym::D, sym::E, sym::F];
+        let mut own_mask = 0u32;
+        for (i, &sym) in MAT_SYMS.iter().enumerate() {
+            if (mask & (1u8 << i)) != 0 {
+                own_mask |= VarLayout::bit(sym);
+            }
+        }
+        let layout = self.defaults.layouts.matrix_layout_for_mask(mask);
+        self.own = OwnVars::from_nums(layout, values);
+        self.own_mask = own_mask;
     }
 
-    pub(crate) const LAST_REV: u32 = u32::MAX >> 1;
+    /// High bit of `rev` records that every visual mutation since `rows::Builder`
+    /// recorded `Vm::pose_base_rev[id]` touched ONLY pose fields
+    /// (`STEP_X | STEP_Y | DIR | GLIDE_SIZE`) or a movable's turf-to-turf `relocate`.
+    /// Cleared unconditionally by `bump_rev()` on ANY other visual mutation.
+    const POSE_CHAIN_BIT: u32 = 1 << 31;
+    const REV_VALUE_MASK: u32 = !Self::POSE_CHAIN_BIT;
+
+    #[inline]
+    pub fn rev(&self) -> u32 {
+        (self.rev & Self::REV_VALUE_MASK) >> 1
+    }
+
+    pub(crate) const LAST_REV: u32 = Self::REV_VALUE_MASK >> 1;
 
     #[inline]
     pub fn bump_rev(&mut self) {
         self.invalidate_huds();
-        self.rev = self.rev.saturating_add(2);
+        let val = self.rev & Self::REV_VALUE_MASK;
+        let max_val = Self::REV_VALUE_MASK - (1 - (val & 1));
+        self.rev = val.saturating_add(2).min(max_val);
+    }
+
+    #[inline]
+    pub(crate) fn bump_pose_rev(&mut self) {
+        self.invalidate_huds();
+        let chain = self.rev & Self::POSE_CHAIN_BIT;
+        let val = self.rev & Self::REV_VALUE_MASK;
+        let max_val = Self::REV_VALUE_MASK - (1 - (val & 1));
+        self.rev = val.saturating_add(2).min(max_val) | chain;
+    }
+
+    #[inline]
+    pub(crate) fn is_visual_tracked(&self) -> bool {
+        (self.rev & 1) != 0
+    }
+
+    #[inline]
+    pub(crate) fn set_pose_chain(&mut self) {
+        debug_assert!(self.rev & 1 != 0);
+        self.rev |= Self::POSE_CHAIN_BIT;
+    }
+
+    #[inline]
+    pub(crate) fn pose_chain_intact(&self) -> bool {
+        (self.rev & Self::POSE_CHAIN_BIT) != 0
+    }
+
+    #[inline]
+    pub(crate) fn is_pose_sym(k: Sym) -> bool {
+        matches!(k, sym::STEP_X | sym::STEP_Y | sym::DIR | sym::GLIDE_SIZE)
     }
 
     #[inline]
@@ -698,7 +799,11 @@ impl VarStore {
         let Some(i) = self.own.layout.lookup(k) else {
             return Err(v);
         };
-        if self.rev & 1 == 0 || Self::is_visual_sym(k) {
+        if self.rev & 1 == 0 {
+            self.bump_rev();
+        } else if Self::is_pose_sym(k) {
+            self.bump_pose_rev();
+        } else if Self::is_visual_sym(k) {
             self.bump_rev();
         }
         if bump_global_light && Self::is_light_sym(k) {
@@ -730,7 +835,11 @@ impl VarStore {
         };
         let next = op(*n);
         *n = next;
-        if self.rev & 1 == 0 || Self::is_visual_sym(k) {
+        if self.rev & 1 == 0 {
+            self.bump_rev();
+        } else if Self::is_pose_sym(k) {
+            self.bump_pose_rev();
+        } else if Self::is_visual_sym(k) {
             self.bump_rev();
         }
         if bump_global_light && Self::is_light_sym(k) {
@@ -741,7 +850,11 @@ impl VarStore {
 
     #[inline]
     pub(crate) fn insert_sym_inner(&mut self, k: Sym, v: Value, bump_global_light: bool) -> Option<Value> {
-        if self.rev & 1 == 0 || Self::is_visual_sym(k) {
+        if self.rev & 1 == 0 {
+            self.bump_rev();
+        } else if Self::is_pose_sym(k) {
+            self.bump_pose_rev();
+        } else if Self::is_visual_sym(k) {
             self.bump_rev();
         }
         if bump_global_light && Self::is_light_sym(k) {
@@ -840,6 +953,53 @@ impl VarStore {
 
     pub fn own_len(&self) -> usize {
         self.own.len()
+    }
+
+    /// Remove any own-var entries matching `remove`, rebuilding `OwnVars` layout
+    /// and `own_mask` and bumping `rev`. Returns the removed `(sym, value)` pairs
+    /// so the caller can `gc_release` non-weak values cleanly with zero leaks.
+    pub(crate) fn remove_own_syms(&mut self, remove: &HashSet<Sym>) -> Vec<(Sym, Value)> {
+        if remove.is_empty() || self.own.len() == 0 {
+            return Vec::new();
+        }
+        let remove_mask = remove
+            .iter()
+            .fold(0u32, |mask, &k| mask | VarLayout::bit(k));
+        if (self.own_mask & remove_mask) == 0 {
+            return Vec::new();
+        }
+        if !self.own.layout.keys.iter().any(|k| remove.contains(k)) {
+            return Vec::new();
+        }
+        let old_own = std::mem::replace(
+            &mut self.own,
+            OwnVars::empty(self.defaults.layouts.empty.clone()),
+        );
+        let mut kept = Vec::with_capacity(old_own.len());
+        let mut removed = Vec::new();
+        for (k, v) in old_own {
+            if remove.contains(&k) {
+                removed.push((k, v));
+            } else {
+                kept.push((k, v));
+            }
+        }
+        if kept.len() >= Self::SORTED_AT {
+            kept.sort_unstable_by_key(|(k, _)| *k);
+        }
+        if kept.is_empty() {
+            self.own_mask = 0;
+        } else {
+            let layout = self.defaults.layouts.complete(&kept);
+            self.own_mask = layout
+                .keys
+                .iter()
+                .fold(0, |mask, &k| mask | VarLayout::bit(k));
+            let vals: Vec<Value> = kept.into_iter().map(|(_, v)| v).collect();
+            self.own = OwnVars::from_values(layout, vals);
+        }
+        self.bump_rev();
+        removed
     }
 }
 
@@ -2239,21 +2399,137 @@ pub struct VarInit {
     pub(crate) lazy_empty_list: bool,
 }
 
-/// Structural hot-reload patch adding or updating a variable declaration on an existing type.
-pub(crate) struct HotVarPatch {
-    pub ty: NodeIndex,
-    pub name: String,
-    pub is_static: bool,
-    pub is_new: bool,
-    pub value: dm::objtree::VarValue,
-    pub decl_type_path: Option<Vec<String>>,
+/// Target type identifier for structural hot-reload patches (supports both
+/// immutable boot `NodeIndex`es and dynamically added/re-added type paths).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum HotTypeTarget {
+    Boot(NodeIndex),
+    Path(String),
 }
 
-/// Structural hot-reload patch installing a new or extended proc chain on an existing type.
-pub(crate) struct HotProcChainPatch {
-    pub ty: NodeIndex,
+impl HotTypeTarget {
+    pub(crate) fn resolve(&self, vm: &Vm) -> Option<NodeIndex> {
+        match self {
+            Self::Boot(idx) => {
+                (!vm.is_type_removed(*idx) && idx.index() < vm.total_type_count()).then_some(*idx)
+            }
+            Self::Path(path) => vm.find_type(path),
+        }
+    }
+
+    pub(crate) fn display_path<'a>(&'a self, vm: &'a Vm) -> &'a str {
+        match self {
+            Self::Boot(idx) => vm.type_path(*idx),
+            Self::Path(path) => {
+                if path.is_empty() {
+                    "/"
+                } else {
+                    path.as_str()
+                }
+            }
+        }
+    }
+}
+
+/// Structural hot-reload patch adding a brand-new or re-added DM type.
+pub(crate) struct HotTypeAdd {
+    pub path: String,
+    pub parent_path: String,
+    pub parent_type_path: Option<String>,
+    pub ty: dm::objtree::Type,
+}
+
+/// Structural hot-reload patch tombstoning a removed DM type.
+pub(crate) struct HotTypeRemove {
+    pub path: String,
+}
+
+/// Structural hot-reload patch changing `parent_type` on a live DM type.
+pub(crate) struct HotTypeReparent {
+    pub path: String,
+    pub new_parent_path: Option<String>,
+}
+
+/// Atomic batch of dynamic type-tree topology mutations.
+#[derive(Default)]
+pub(crate) struct HotTypeBatch {
+    pub adds: Vec<HotTypeAdd>,
+    pub removes: Vec<HotTypeRemove>,
+    pub reparents: Vec<HotTypeReparent>,
+}
+
+impl HotTypeBatch {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.adds.is_empty() && self.removes.is_empty() && self.reparents.is_empty()
+    }
+}
+
+/// Summary of applied dynamic type-tree operations for reporting and hooks.
+#[derive(Default, Debug)]
+pub(crate) struct HotTypeApplyReport {
+    pub added: Vec<(NodeIndex, &'static str)>,
+    pub removed: Vec<(NodeIndex, &'static str)>,
+    pub reparented: Vec<(NodeIndex, &'static str)>,
+}
+
+/// Operation performed by a structural variable hot-reload patch.
+pub(crate) enum HotVarOp {
+    /// Add or update a var declaration or subtype override with an arbitrary `VarValue`.
+    Set {
+        value: dm::objtree::VarValue,
+        /// `Some(flags)` when this type itself declares `var/.../name`; `None` for pure value override.
+        decl_flags: Option<dm::ast::VarTypeFlags>,
+        /// Effective static status (`ty == root`, own `var/static`, or inherited `var/static`).
+        is_static: bool,
+        decl_type_path: Option<Vec<String>>,
+    },
+    /// Remove a var declaration or subtype override from `ty`.
+    Remove,
+}
+
+/// Structural hot-reload patch adding, updating, or removing a variable declaration/override on a live type.
+pub(crate) struct HotVarPatch {
+    pub target: HotTypeTarget,
     pub name: String,
+    pub is_new: bool,
+    pub op: HotVarOp,
+}
+
+/// Authoritative proc/verb declaration metadata for a hot-reloaded proc chain.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct HotProcDecl {
+    pub kind: dm::ast::ProcDeclKind,
+    pub flags: dm::objtree::ProcFlags,
+    pub is_builtin: bool,
+}
+
+impl From<&dm::objtree::ProcDeclaration> for HotProcDecl {
+    #[inline]
+    fn from(d: &dm::objtree::ProcDeclaration) -> Self {
+        Self {
+            kind: d.kind,
+            flags: d.flags,
+            is_builtin: d.location.is_builtins(),
+        }
+    }
+}
+
+/// Structural hot-reload patch installing, shrinking, removing, or re-declaring a proc chain on a live type.
+pub(crate) struct HotProcChainPatch {
+    pub target: HotTypeTarget,
+    pub name: String,
+    /// Empty `Vec::new()` = removed proc/verb on `ty` (tombstone; falls through to parent).
     pub values: Vec<dm::objtree::ProcValue>,
+    /// Authoritative declaration on `ty`: `None` for pure override or removed proc.
+    pub declaration: Option<HotProcDecl>,
+}
+
+/// Installed hot-reloaded proc chain and authoritative declaration on `(ty, sym)`.
+#[derive(Clone)]
+pub(crate) struct HotProcEntry {
+    pub name: &'static str,
+    pub chain: Vec<&'static dm::objtree::ProcValue>,
+    pub declaration: Option<HotProcDecl>,
 }
 
 /// Pre-reload proc state snapshot allowing atomic rollback if a runtime circuit breaker trips.
@@ -2261,9 +2537,11 @@ pub(crate) struct ProcRollbackSnapshot {
     pub(crate) ty: NodeIndex,
     pub(crate) name: &'static str,
     pub(crate) boot_hot_procs: Vec<(usize, Option<&'static dm::objtree::ProcValue>)>,
-    pub(crate) prev_chain: Option<(&'static str, Vec<&'static dm::objtree::ProcValue>)>,
+    pub(crate) prev_chain: Option<HotProcEntry>,
     pub(crate) prev_root_user_proc: Option<(usize, &'static str, u32)>,
     pub(crate) had_user_proc_name: bool,
+    pub(crate) had_member_proc_name: bool,
+    pub(crate) prev_was_verb: bool,
 }
 
 /// Runtime error attributed to a watched hot-reloaded proc during a rollback window.
@@ -2276,10 +2554,14 @@ pub(crate) struct HotReloadErrorHit {
 }
 
 #[derive(Clone)]
-pub(crate) struct HotVarEntry {
-    pub value: &'static dm::objtree::VarValue,
-    pub is_static: bool,
-    pub decl_type_path: Option<Vec<String>>,
+pub(crate) enum HotVarEntry {
+    Defined {
+        value: &'static dm::objtree::VarValue,
+        decl_flags: Option<dm::ast::VarTypeFlags>,
+        is_static: bool,
+        decl_type_path: Option<Vec<String>>,
+    },
+    Removed,
 }
 
 pub(crate) struct PromptState {
@@ -2665,6 +2947,12 @@ pub struct Vm {
     pub(crate) headless: bool,
     pub ctx: VmContext,
     pub tree: &'static ObjectTree,
+    /// Append-only dynamically hot-added types indexed by `idx.index() - self.tree.type_count()`.
+    pub(crate) hot_types: Vec<&'static dm::objtree::Type>,
+    /// Tombstoned types hidden from path lookups & `typesof()`, while staying readable for live instances.
+    pub(crate) removed_types: HashSet<NodeIndex>,
+    /// Monotonically bumped on every type-tree add, remove, or reparent.
+    pub(crate) type_tree_epoch: u32,
     /// Interned variable, proc, and global symbol table.
     pub(crate) syms: SymTable,
     pub(crate) sym_anchored: Sym,
@@ -2705,6 +2993,9 @@ pub struct Vm {
     empty_name: Text,
     /// Deleted slots are never reused; only their count is needed for diagnostics.
     pub(crate) deleted_count: usize,
+    /// Monotonically incremented whenever any `ObjId` becomes dead/removed from `objs`,
+    /// allowing `/alist` dead-ref pruning to short-circuit in O(1).
+    pub(crate) obj_del_epoch: u64,
     pub(crate) interned_appearance_changes: u64,
     /// Number of live atom instances (`Kind::is_atom()`), kept in O(1) for `world.contents.len`.
     pub(crate) world_atom_count: usize,
@@ -2910,7 +3201,7 @@ pub struct Vm {
     pub(crate) root_user_procs: HashMap<Sym, (usize, &'static str, u32)>,
     pub(crate) hot_statics: HashMap<usize,usize>,
     pub(crate) hot_procs: HashMap<usize, &'static dm::objtree::ProcValue>,
-    pub(crate) hot_proc_chains: HashMap<(NodeIndex, Sym), (&'static str, Vec<&'static dm::objtree::ProcValue>)>,
+    pub(crate) hot_proc_chains: HashMap<(NodeIndex, Sym), HotProcEntry>,
     pub(crate) hot_proc_types: HashSet<NodeIndex>,
     pub(crate) hot_var_decls: HashMap<(NodeIndex, Sym), HotVarEntry>,
     pub(crate) hot_var_types: HashSet<NodeIndex>,
@@ -2942,6 +3233,7 @@ pub struct Vm {
     pub(crate) appearance_json_inherited_cache: HashMap<(ObjId, u8), Vec<(Option<Box<str>>, Option<Rc<str>>)>>,
     /// Cached top-level appearance JSON for simple atoms keyed by VarStore + overlay signature.
     pub(crate) atom_app_cache: HashMap<ObjId, (u64, Option<Rc<str>>)>,
+    pub(crate) pose_base_rev: HashMap<ObjId, u32>,
     /// Objects by `tag`, for locate("tag").
     pub tags: HashMap<String, ObjId>,
     /// Optional in-memory sink for `[world.log]` lines (in-process headless runner).
@@ -3050,6 +3342,8 @@ pub(crate) struct Caches {
     literal_lists: HashMap<usize, Option<DmList>>,
     /// "/obj/item" -> type.
     type_by_path: HashMap<&'static str, NodeIndex>,
+    /// Dense active `parent_type` per `NodeIndex` (`NodeIndex::end()` = no parent).
+    pub(crate) parent_types: Vec<NodeIndex>,
     method_layout: Vec<NodeIndex>,
     declaration_layout: Vec<NodeIndex>,
     /// Type paths written in the code (keyed by the AST node's address).
@@ -3116,6 +3410,7 @@ impl Caches {
             + map_b(&self.inherited_literals)
             + map_b(&self.literal_lists)
             + map_b(&self.type_by_path)
+            + self.parent_types.capacity() * size_of::<NodeIndex>()
             + self.method_layout.capacity() * size_of::<NodeIndex>()
             + self.declaration_layout.capacity() * size_of::<NodeIndex>()
             + map_b(&self.ast_paths.borrow())
@@ -3533,7 +3828,7 @@ impl Vm {
         }
         if (REF_PATH_BASE..REF_PATH_END).contains(&raw) {
             let idx = (raw - REF_PATH_BASE) as usize;
-            return (idx < self.tree.type_count()).then(|| Value::Path(NodeIndex::new(idx)));
+            return (idx < self.total_type_count()).then(|| Value::Path(NodeIndex::new(idx)));
         }
         if (REF_PROC_BASE..REF_PROC_END).contains(&raw) {
             return self.proc_refs.borrow().get(raw - REF_PROC_BASE).cloned().map(Value::ProcRef);

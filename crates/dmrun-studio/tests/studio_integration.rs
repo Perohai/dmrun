@@ -76,6 +76,36 @@ fn http_raw(
     (status, ctype, text)
 }
 
+fn http_raw_bytes(
+    method: &str,
+    url: &str,
+    extra_headers: &[(&str, &str)],
+    body: Option<&[u8]>,
+) -> (u16, String, Vec<u8>) {
+    use std::io::Read;
+    let agent = ureq::AgentBuilder::new()
+        .timeout(Duration::from_secs(20))
+        .build();
+    let mut req = agent.request(method, url);
+    for (k, v) in extra_headers {
+        req = req.set(k, v);
+    }
+    let result = if let Some(b) = body {
+        req.send_bytes(b)
+    } else {
+        req.call()
+    };
+    let resp = match result {
+        Ok(r) | Err(ureq::Error::Status(_, r)) => r,
+        Err(e) => panic!("HTTP {method} {url} transport error: {e}"),
+    };
+    let status = resp.status();
+    let ctype = resp.header("Content-Type").unwrap_or("").to_string();
+    let mut bytes = Vec::new();
+    resp.into_reader().read_to_end(&mut bytes).unwrap();
+    (status, ctype, bytes)
+}
+
 fn git_in(dir: &Path, args: &[&str]) -> String {
     let mut cmd = Command::new("git");
     cmd.args([
@@ -2658,6 +2688,213 @@ fn only_owners_declare_external_storage_and_runtime_generated_files() {
     assert_eq!(st, 200, "{saved}");
     assert_eq!(saved["instance"]["external_storage"], json!({"config": "", "data": shared_data_str}));
     assert_eq!(saved["instance"]["runtime_generated"], json!(["icons/map_icons"]));
+}
+
+#[test]
+fn config_files_can_be_uploaded_downloaded_and_deleted_by_operators_only() {
+    let tmp = tempfile::tempdir().unwrap();
+    let game = tmp.path().join("game");
+    fs::create_dir_all(game.join("config")).unwrap();
+    fs::write(game.join("config/config.txt"), "SERVERNAME Alpha\n").unwrap();
+    fs::write(game.join("config/config.txt.old"), "SERVERNAME Old\n").unwrap();
+    fs::write(game.join("config/dbconfig.txt"), "FEEDBACK_PASSWORD x\n").unwrap();
+    let handle = spawn_for_test(StudioConfig {
+        http_port: 0,
+        data_dir: tmp.path().join("studio-files"),
+        workspace_root: workspace_root_dir(),
+        token: Some("files-owner".into()),
+        ..Default::default()
+    })
+    .unwrap();
+    let api = format!("{}/api/v1", handle.base_url());
+    let owner = Some("files-owner");
+    let (st, created) = http_json("POST", &format!("{api}/instances"), owner, &[],
+        Some(&json!({"id": "files", "name": "Files", "http_port": 18397, "worktree_dir": game.to_string_lossy()})));
+    assert_eq!(st, 201, "{created}");
+    let issue = |role: &str| {
+        let (st, issued) = http_json("POST", &format!("{api}/access/tokens"), owner, &[],
+            Some(&json!({"label": role, "role": role, "allowed_instances": ["files"]})));
+        assert_eq!(st, 201, "{issued}");
+        issued["token"].as_str().unwrap().to_string()
+    };
+    let (operator, developer) = (issue("operator"), issue("developer"));
+    let configs = format!("{api}/instances/files/configs");
+    let upload = |token: &str, path: &str, bytes: &[u8]| {
+        let auth = format!("Bearer {token}");
+        http_raw("PUT", &format!("{configs}/upload?path={path}"), &[("Authorization", &auth)], Some(bytes)).0
+    };
+
+    assert_eq!(upload(&developer, "config/a.png", b"\x89PNG"), 403);
+    assert_eq!(upload(&operator, "config/a.png", b"\x89PNG"), 200);
+    assert_eq!(upload(&operator, "config/a.png", b"other"), 409);
+    assert_eq!(upload(&operator, "config/a.png&replace=1", b"other"), 200);
+    assert_eq!(upload(&operator, "config/run.sh", b"#!/bin/sh"), 400);
+    assert_eq!(upload(&operator, "../a.png", b"x"), 400);
+    assert_eq!(fs::read(game.join("config/a.png")).unwrap(), b"other");
+
+    let (st, _) = http_json("PUT", &format!("{configs}/file"), Some(&operator), &[],
+        Some(&json!({"path": "config/config.txt", "raw": "", "create": true})));
+    assert_eq!(st, 409);
+
+    let listed = |token: &str| {
+        let (st, body) = http_json("GET", &configs, Some(token), &[], None);
+        assert_eq!(st, 200, "{body}");
+        body["files"].as_array().unwrap().iter().map(|f| f["path"].as_str().unwrap().to_string()).collect::<Vec<_>>()
+    };
+    for hidden in ["config/a.png", "config/config.txt.old", "config/dbconfig.txt"] {
+        assert!(listed(&operator).iter().any(|p| p == hidden));
+        assert!(!listed(&developer).iter().any(|p| p == hidden));
+        assert_eq!(http_json("GET", &format!("{configs}/download?path={hidden}"), Some(&developer), &[], None).0, 403);
+    }
+    let auth = format!("Bearer {developer}");
+    let (st, _, text) = http_raw("GET", &format!("{configs}/download?path=config/config.txt"), &[("Authorization", &auth)], None);
+    assert_eq!((st, text.as_str()), (200, "SERVERNAME Alpha\n"));
+
+    assert_eq!(http_json("POST", &format!("{configs}/folder?path=config/maps"), Some(&operator), &[], None).0, 200);
+    assert_eq!(http_json("DELETE", &format!("{configs}/folder?path=config/maps"), Some(&developer), &[], None).0, 403);
+    assert_eq!(http_json("DELETE", &format!("{configs}/folder?path=config/maps"), Some(&operator), &[], None).0, 200);
+    assert_eq!(http_json("DELETE", &format!("{configs}/file?path=config/a.png"), Some(&developer), &[], None).0, 403);
+    assert_eq!(http_json("DELETE", &format!("{configs}/file?path=config/a.png"), Some(&operator), &[], None).0, 200);
+    assert!(!game.join("config/a.png").exists());
+
+    // 1. >1 MiB upload (1.5 MiB) passes vendored tiny_http body-limit override and downloads byte-exact.
+    let large_payload: Vec<u8> = (0..(1536 * 1024))
+        .map(|i| ((i * 31 + (i >> 8)) & 0xff) as u8)
+        .collect();
+    assert_eq!(upload(&operator, "config/large.ogg", &large_payload), 200);
+    assert_eq!(upload(&operator, "config/large.ogg", b"no-replace"), 409);
+    let op_auth = format!("Bearer {operator}");
+    let (st, _, downloaded) = http_raw_bytes(
+        "GET",
+        &format!("{configs}/download?path=config/large.ogg"),
+        &[("Authorization", &op_auth)],
+        None,
+    );
+    assert_eq!(st, 200);
+    assert_eq!(downloaded, large_payload);
+
+    // 2. Hidden files with any extension (.json/.txt/.toml) are rejected for both Developer and Operator.
+    fs::create_dir_all(game.join("config/.private")).unwrap();
+    fs::write(game.join("config/.secrets.json"), "{\"secret\":true}\n").unwrap();
+    fs::write(game.join("config/.env.txt"), "API_KEY=xyz\n").unwrap();
+    fs::write(game.join("config/.private/tokens.toml"), "token = \"abc\"\n").unwrap();
+    for hidden in [
+        "config/.secrets.json",
+        "config/.env.txt",
+        "config/.private/tokens.toml",
+    ] {
+        for tok in [&developer, &operator] {
+            assert_eq!(http_json("GET", &format!("{configs}/file?path={hidden}"), Some(tok), &[], None).0, 400, "{hidden}");
+            assert_eq!(http_json("GET", &format!("{configs}/download?path={hidden}"), Some(tok), &[], None).0, 400, "{hidden}");
+        }
+        assert_eq!(upload(&operator, hidden, b"clobber"), 400, "{hidden}");
+        assert_eq!(
+            http_json("PUT", &format!("{configs}/file"), Some(&operator), &[], Some(&json!({"path": hidden, "raw": "x"}))).0,
+            400,
+            "{hidden}"
+        );
+        assert_eq!(http_json("DELETE", &format!("{configs}/file?path={hidden}"), Some(&operator), &[], None).0, 400, "{hidden}");
+    }
+
+    // 3. Metadata-only existence check rejects create:true / !replace on >64 MiB files without overwriting.
+    let huge_ogg = game.join("config/huge.ogg");
+    fs::File::create(&huge_ogg).unwrap().set_len(65 * 1024 * 1024).unwrap();
+    assert_eq!(upload(&operator, "config/huge.ogg", b"overwrite"), 409);
+    assert_eq!(fs::metadata(&huge_ogg).unwrap().len(), 65 * 1024 * 1024);
+    let huge_txt = game.join("config/huge.txt");
+    fs::File::create(&huge_txt).unwrap().set_len(65 * 1024 * 1024).unwrap();
+    assert_eq!(
+        http_json("PUT", &format!("{configs}/file"), Some(&operator), &[],
+            Some(&json!({"path": "config/huge.txt", "raw": "clobber", "create": true}))).0,
+        409
+    );
+    assert_eq!(fs::metadata(&huge_txt).unwrap().len(), 65 * 1024 * 1024);
+
+    // 4. In-sandbox symlinks cannot bypass RBAC or trick Operator writes/uploads.
+    #[cfg(unix)]
+    {
+        fs::create_dir_all(game.join("config/dbconfig_dir")).unwrap();
+        fs::write(game.join("config/dbconfig_dir/creds.txt"), "DB_PASS topsecret\n").unwrap();
+        std::os::unix::fs::symlink("dbconfig.txt", game.join("config/public.txt")).unwrap();
+        std::os::unix::fs::symlink("dbconfig_dir", game.join("config/pub_alias")).unwrap();
+
+        // Leaf symlink refused for Developer read/download and Operator save/upload/delete.
+        assert_eq!(http_json("GET", &format!("{configs}/file?path=config/public.txt"), Some(&developer), &[], None).0, 400);
+        assert_eq!(http_json("GET", &format!("{configs}/download?path=config/public.txt"), Some(&developer), &[], None).0, 400);
+        assert_eq!(
+            http_json("PUT", &format!("{configs}/file"), Some(&operator), &[],
+                Some(&json!({"path": "config/public.txt", "raw": "overwritten\n"}))).0,
+            400
+        );
+        assert_eq!(upload(&operator, "config/public.txt&replace=1", b"overwritten\n"), 400);
+        assert_eq!(http_json("DELETE", &format!("{configs}/file?path=config/public.txt"), Some(&operator), &[], None).0, 400);
+        assert_eq!(fs::read_to_string(game.join("config/dbconfig.txt")).unwrap(), "FEEDBACK_PASSWORD x\n");
+
+        // Directory symlink into dbconfig_dir re-checks canonical path for Developer read/download and Operator delete.
+        assert_eq!(http_json("GET", &format!("{configs}/file?path=config/pub_alias/creds.txt"), Some(&developer), &[], None).0, 403);
+        assert_eq!(http_json("GET", &format!("{configs}/download?path=config/pub_alias/creds.txt"), Some(&developer), &[], None).0, 403);
+        assert_eq!(http_json("DELETE", &format!("{configs}/file?path=config/pub_alias/creds.txt"), Some(&operator), &[], None).0, 403);
+        // Even while the workspace is externally locked, unauthorized DELETE on a symlinked dbconfig must return 403, not 409.
+        {
+            let _held = dmrun_core::deployment::lock_workspace(&game).unwrap();
+            assert_eq!(
+                http_json("DELETE", &format!("{configs}/file?path=config/pub_alias/creds.txt"), Some(&operator), &[], None).0,
+                403
+            );
+        }
+        assert!(game.join("config/dbconfig_dir/creds.txt").is_file());
+    }
+
+    // 5. Deleting *dbconfig* requires ManageAccess (Owner) and keeps a backup; Operator gets 403.
+    assert_eq!(http_json("DELETE", &format!("{configs}/file?path=config/dbconfig.txt"), Some(&operator), &[], None).0, 403);
+    assert!(game.join("config/dbconfig.txt").is_file());
+    let (st, del_owner) = http_json("DELETE", &format!("{configs}/file?path=config/dbconfig.txt"), owner, &[], None);
+    assert_eq!(st, 200, "{del_owner}");
+    assert!(!game.join("config/dbconfig.txt").exists());
+    let db_backup = PathBuf::from(del_owner["backup_path"].as_str().unwrap());
+    assert_eq!(fs::read_to_string(&db_backup).unwrap(), "FEEDBACK_PASSWORD x\n");
+
+    // 6. Audit log records target rel path for both PUT /configs/file (JSON body) and GET /configs/download.
+    let (st, saved_cfg) = http_json(
+        "PUT",
+        &format!("{configs}/file"),
+        Some(&operator),
+        &[],
+        Some(&json!({"path": "config/config.txt", "raw": "SERVERNAME Audited\n"})),
+    );
+    assert_eq!(st, 200, "{saved_cfg}");
+    let (st, _, dl_bytes) = http_raw_bytes(
+        "GET",
+        &format!("{configs}/download?path=config/config.txt"),
+        &[("Authorization", &op_auth)],
+        None,
+    );
+    assert_eq!((st, dl_bytes.as_slice()), (200, b"SERVERNAME Audited\n".as_slice()));
+
+    let audit_raw = fs::read_to_string(tmp.path().join("studio-files/studio-audit.jsonl")).unwrap();
+    let audit_rows: Vec<Value> = audit_raw
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert!(
+        audit_rows.iter().any(|e| {
+            e["method"] == "PUT"
+                && e["action"] == "instance.configs.file"
+                && e["status"] == 200
+                && e["detail"] == "config/config.txt"
+        }),
+        "missing PUT /configs/file target rel in studio-audit.jsonl: {audit_raw}"
+    );
+    assert!(
+        audit_rows.iter().any(|e| {
+            e["method"] == "GET"
+                && e["action"] == "instance.configs.download"
+                && e["status"] == 200
+                && e["detail"] == "config/config.txt"
+        }),
+        "missing GET /configs/download target rel in studio-audit.jsonl: {audit_raw}"
+    );
 }
 
 #[cfg(unix)]
