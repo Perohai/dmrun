@@ -1,6 +1,8 @@
 //! Per-connection DreamSeeker 516 map, screen, visual membership and animation updates.
 
 mod animation;
+#[cfg(test)]
+mod filter_tests;
 mod grid_window;
 mod hud;
 mod images;
@@ -20,6 +22,8 @@ use crate::fast::HashMap;
 use crate::interp::*;
 use crate::value::*;
 
+/// How an animation names the client itself.
+const CLIENT_TARGET: (u8, u32) = (5, 0);
 const T_MOB_POSITION: u16 = 7;
 const T_OBJ_POSITION: u16 = 8;
 const T_APPEARANCE: u16 = 38;
@@ -78,6 +82,8 @@ pub struct NativeView {
     /// None until a view resends the settings record, so the login record's value stands.
     popup_menus_hidden: Option<bool>,
     senses: Senses,
+    /// None until initialized or resent; holds the validated package URL last sent to the client.
+    resource_package: Option<String>,
     geometry: Option<(u16, u16, u16, u16)>,
     pub(super) mob: Option<ObjId>,
     mob_bound: bool,
@@ -109,6 +115,9 @@ pub struct NativeView {
 }
 
 impl NativeView {
+    pub(crate) fn for_compiled_package(package: String) -> Self {
+        Self { resource_package: Some(package), ..Self::default() }
+    }
     pub(crate) fn has_view(&self) -> bool {
         self.geometry.is_some()
     }
@@ -266,6 +275,7 @@ const LIST_ARGUMENT: [u8; 2] = [0, 0x40];
 pub struct NativeFilter {
     pub kind: String,
     pub name: String,
+    pub number: u8,
     pub x: f32,
     pub y: f32,
     pub size: f32,
@@ -287,6 +297,12 @@ pub struct NativeFilter {
     pub icon_slot: Option<u32>,
     pub blend_mode: u8,
     pub transform: Option<[f32; 6]>,
+}
+
+impl NativeFilter {
+    fn is(&self, key: &crate::natives::FilterKey) -> bool {
+        self.kind == key.kind && self.name == key.name && (!key.name.is_empty() || self.number == key.number)
+    }
 }
 
 /// Scalar appearance fields the native wire can carry. Parsed from the VM's
@@ -479,35 +495,17 @@ fn diagonal_rgba(m: &[f32; 20]) -> Option<[u8; 4]> {
 }
 
 fn parse_filter(raw: RawFilter) -> Option<NativeFilter> {
-    let color_matrix = raw.color.as_ref().and_then(json_to_color_matrix).unwrap_or(IDENTITY_CM);
-    let color_rgba = match &raw.color {
-        Some(serde_json::Value::String(s)) => crate::icons::parse_color(s)
-            .map(|c| [c.r, c.g, c.b, c.a]).unwrap_or([255, 255, 255, 255]),
-        Some(serde_json::Value::Array(_)) => diagonal_rgba(&color_matrix).unwrap_or([255, 255, 255, 255]),
-        _ => match raw.kind.as_str() {
+    let (color_rgba, color_matrix) = raw.color.as_ref().and_then(filter_color).unwrap_or_else(|| {
+        let rgba = match raw.kind.as_str() {
             "drop_shadow" => [0, 0, 0, 128],
             "outline" => [0, 0, 0, 255],
-            _ => [255, 255, 255, 255],
-        },
-    };
+            _ => [255; 4],
+        };
+        (rgba, IDENTITY_CM)
+    });
     let is_rays = raw.kind == "rays";
-    let (threshold_rgb, threshold_num) = match &raw.threshold {
-        Some(serde_json::Value::String(s)) => {
-            let c = crate::icons::parse_color(s).unwrap_or(crate::icons::RGBA::new(0, 0, 0, 255));
-            ([c.r, c.g, c.b], 0.0)
-        }
-        Some(serde_json::Value::Number(n)) => {
-            let f = n.as_f64().unwrap_or(0.0) as f32;
-            if raw.kind == "bloom" && f.fract() == 0.0 {
-                let [_, r, g, b] = (f.clamp(0.0, 16777215.0) as u32).to_be_bytes();
-                ([r, g, b], f)
-            } else {
-                let b = (f.clamp(0.0, 1.0) * 255.0).round() as u8;
-                ([b, b, b], f)
-            }
-        }
-        _ => ([0, 0, 0], if is_rays { 0.5 } else { 0.0 }),
-    };
+    let (threshold_rgb, threshold_num) = raw.threshold.as_ref().and_then(|v| filter_threshold(&raw.kind, v))
+        .unwrap_or(([0; 3], if is_rays { 0.5 } else { 0.0 }));
     let default_size = match raw.kind.as_str() {
         "blur" | "outline" | "radial_blur" | "ripple" | "wave" => 1.0,
         "angular_blur" => 0.01,
@@ -518,6 +516,7 @@ fn parse_filter(raw: RawFilter) -> Option<NativeFilter> {
     Some(NativeFilter {
         kind: raw.kind,
         name: raw.name.unwrap_or_default(),
+        number: 1,
         x: raw.x.unwrap_or(0.0),
         y: raw.y.unwrap_or(0.0),
         size: raw.size.unwrap_or(default_size),
@@ -540,6 +539,35 @@ fn parse_filter(raw: RawFilter) -> Option<NativeFilter> {
         blend_mode: raw.blend_mode.unwrap_or(0.0).clamp(0.0, 255.0) as u8,
         transform,
     })
+}
+
+fn filter_color(v: &serde_json::Value) -> Option<([u8; 4], [f32; 20])> {
+    let matrix = json_to_color_matrix(v).unwrap_or(IDENTITY_CM);
+    let rgba = match v {
+        serde_json::Value::String(s) => crate::icons::parse_color(s).map(|c| [c.r, c.g, c.b, c.a]),
+        serde_json::Value::Array(_) => diagonal_rgba(&matrix),
+        _ => return None,
+    };
+    Some((rgba.unwrap_or([255; 4]), matrix))
+}
+
+fn filter_threshold(kind: &str, v: &serde_json::Value) -> Option<([u8; 3], f32)> {
+    match v {
+        serde_json::Value::String(s) => {
+            let c = crate::icons::parse_color(s).unwrap_or(crate::icons::RGBA::new(0, 0, 0, 255));
+            Some(([c.r, c.g, c.b], 0.0))
+        }
+        serde_json::Value::Number(n) => {
+            let f = n.as_f64().unwrap_or(0.0) as f32;
+            if kind == "bloom" && f.fract() == 0.0 {
+                let [_, r, g, b] = (f.clamp(0.0, 16777215.0) as u32).to_be_bytes();
+                Some(([r, g, b], f))
+            } else {
+                Some(([(f.clamp(0.0, 1.0) * 255.0).round() as u8; 3], f))
+            }
+        }
+        _ => None,
+    }
 }
 
 /// Parse the VM's compact appearance JSON into native wire fields.
@@ -611,7 +639,8 @@ fn resolve_appearance(raw: RawAppearance, child: bool, default_maptext: (u16, u1
             for item in items {
                 if let Some(ftype) = filter_type_id(&item.kind) {
                     let _ = ftype;
-                    if let Some(f) = parse_filter(item) {
+                    if let Some(mut f) = parse_filter(item) {
+                        f.number = 1 + out.filters.iter().filter(|other| other.kind == f.kind).count().min(254) as u8;
                         out.filters.push(f);
                     }
                 } else {
@@ -725,25 +754,78 @@ fn patch_native_app_var(app: &mut NativeAppearance, key: &str, v: &serde_json::V
     }
 }
 
-fn animation_fingerprint(tracks: &[crate::natives::AnimTrack]) -> u64 {
-    let mut h = foldhash::fast::FixedState::default().build_hasher();
-    tracks.len().hash(&mut h);
-    for t in tracks {
-        t.start.to_bits().hash(&mut h);
-        t.loops.hash(&mut h);
-        t.steps.len().hash(&mut h);
-        for s in &t.steps {
-            s.time.to_bits().hash(&mut h);
-            s.easing.hash(&mut h);
-            s.vars.len().hash(&mut h);
-            for (k, from_v, to_v) in &s.vars {
-                k.hash(&mut h);
-                from_v.to_string().hash(&mut h);
-                to_v.to_string().hash(&mut h);
+fn color_has_explicit_alpha(s: &str) -> bool {
+    s.trim()
+        .strip_prefix('#')
+        .is_some_and(|h| h.is_ascii() && matches!(h.len(), 4 | 8))
+}
+
+fn patch_filter_var(filter: &mut NativeFilter, key: &str, v: &serde_json::Value) {
+    let number = v.as_f64().map(|n| n as f32);
+    let field = match key {
+        "x" => &mut filter.x,
+        "y" => &mut filter.y,
+        "size" => &mut filter.size,
+        "offset" => &mut filter.offset,
+        "radius" => &mut filter.radius,
+        "falloff" => &mut filter.falloff,
+        "factor" => &mut filter.factor,
+        "density" => &mut filter.density,
+        "repeat" => &mut filter.repeat,
+        "a" => {
+            match (filter.kind.as_str(), number) {
+                ("color" | "layer" | "rays", Some(alpha)) => filter.color_matrix[15] = alpha,
+                (_, Some(alpha)) => {
+                    filter.alpha = alpha.clamp(0.0, 255.0).round() as u8;
+                    filter.color_rgba[3] = filter.alpha;
+                }
+                _ => {}
             }
+            return;
         }
+        "c" => {
+            if let Some((mut rgba, mut matrix)) = filter_color(v) {
+                if let Some(s) = v.as_str() {
+                    if color_has_explicit_alpha(s) {
+                        if !matches!(filter.kind.as_str(), "color" | "layer" | "rays") {
+                            filter.alpha = rgba[3];
+                        }
+                    } else if matches!(filter.kind.as_str(), "color" | "layer" | "rays") {
+                        matrix[15] = filter.color_matrix[15];
+                    } else if filter.alpha != 255 {
+                        rgba[3] = filter.alpha;
+                    }
+                }
+                (filter.color_rgba, filter.color_matrix) = (rgba, matrix);
+            }
+            return;
+        }
+        "threshold" => {
+            if let Some((rgb, number)) = filter_threshold(&filter.kind, v) {
+                (filter.threshold_rgb, filter.threshold_num) = (rgb, number);
+                if let Some(s) = v.as_str().filter(|s| color_has_explicit_alpha(s)) {
+                    if let Some(color) = crate::icons::parse_color(s) {
+                        filter.alpha = color.a;
+                    }
+                }
+            }
+            return;
+        }
+        "tr" => {
+            if let Ok(matrix) = serde_json::from_value(v.clone()) {
+                filter.transform = Some(matrix).filter(|m| *m != [1.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
+            }
+            return;
+        }
+        _ => return,
+    };
+    if let Some(number) = number { *field = number; }
+}
+
+fn set_filter_numbers(app: &mut NativeAppearance, numbers: &[u8]) {
+    if numbers.len() == app.filters.len() {
+        for (filter, &number) in app.filters.iter_mut().zip(numbers) { filter.number = number; }
     }
-    h.finish()
 }
 
 fn filter_type_id(kind: &str) -> Option<u8> {
@@ -803,7 +885,7 @@ fn encode_filter(b: &mut Vec<u8>, f: &NativeFilter) {
         _ => return,
     };
     b.push(ftype);
-    b.push(1);
+    b.push(f.number);
     push_u32(b, filter_name_id(&f.name));
     push_var_mask(b, mask);
     if mask & 0x0001 != 0 {
@@ -985,6 +1067,37 @@ pub(crate) fn native_flick_icon_slot(
     slot
 }
 
+/// DreamSeeker finds a picture inside text by its resource, not by a URL.
+pub(crate) fn native_inline_icons(text: &str, mut slot: impl FnMut(&str) -> Option<u32>) -> std::borrow::Cow<'_, str> {
+    const MAX_INLINE_ICONS: usize = 64;
+    use crate::icons::{INLINE_ICON_HEAD, INLINE_ICON_TAIL};
+    let mut parts = text.split(INLINE_ICON_HEAD);
+    let start = parts.next().unwrap_or_default();
+    if start.len() == text.len() { return text.into(); }
+    let mut out = start.to_owned();
+    let mut seen: HashMap<&str, Option<u32>> = HashMap::default();
+    let mut icons = 0usize;
+    for part in parts {
+        let Some((path, rest)) = part.split_once(INLINE_ICON_TAIL) else {
+            out.push_str(INLINE_ICON_HEAD);
+            out.push_str(part);
+            continue;
+        };
+        if icons < MAX_INLINE_ICONS
+            && crate::icons::generated_resource_name(path)
+                .filter(|name| dmrun_core::media_path::generated_icon(name))
+                .is_some()
+        {
+            icons += 1;
+            if let Some(slot) = *seen.entry(path).or_insert_with(|| slot(path)) {
+                out.push_str(&format!("<IMG CLASS=icon SRC=[{:#x}]>", 0x0c00_0000 | slot));
+            }
+        }
+        out.push_str(rest);
+    }
+    out.into()
+}
+
 fn report_missing_icon(path: &str) {
     const REPORTED: usize = 64;
     const MAX_KEY_LEN: usize = 256;
@@ -1067,6 +1180,9 @@ impl LayerEncoder<'_> {
         if app.cursors.pointers.iter().any(|c| matches!(c, Cursor::Picture { .. })) {
             resolved.to_mut().cursors.pointers = app.cursors.pointers.clone().map(|c| self.cursor(c, app));
         }
+        if let std::borrow::Cow::Owned(text) = native_inline_icons(&app.maptext, |path| self.slot(path)) {
+            resolved.to_mut().maptext = text;
+        }
         self.palette.intern(encode_appearance(name, slot, flags, &resolved, verb_ids, &layers), self.frames)
     }
 
@@ -1100,19 +1216,28 @@ fn encode_runs(cells: &[u32]) -> Vec<u8> {
     out
 }
 
+pub(crate) fn validate_preload_rsc_url(raw: &str) -> String {
+    if raw.is_empty() {
+        return String::new();
+    }
+    crate::bridge::http_preload::parse_url(raw)
+        .map(String::from)
+        .unwrap_or_default()
+}
+
 /// Type 113: the client's mob id (a single dereferenced id, `[capture]` purpose).
 pub fn encode_single_id(id: u32) -> Vec<u8> {
     id.to_le_bytes().to_vec()
 }
 
-/// 516 inner and outer buffers surround the visible rectangle.
-pub(crate) fn encode_view_resize(max_x: u16, max_y: u16, rx: u16, ry: u16, margin: u16) -> Vec<u8> {
+/// 516 inner and outer buffers surround the visible rectangle. `margins` are left, bottom, right and top.
+pub(crate) fn encode_view_resize(max_x: u16, max_y: u16, rx: u16, ry: u16, margins: [u16; 4]) -> Vec<u8> {
     let w = rx.saturating_mul(2).saturating_add(1);
     let h = ry.saturating_mul(2).saturating_add(1);
     let mut b = Vec::new();
-    let pad = margin * 2;
-    for v in [max_x, max_y, grid_window::outer_size(rx, margin), grid_window::outer_size(ry, margin),
-              w.saturating_add(pad), h.saturating_add(pad), w, h, margin, margin, margin, margin] {
+    let [left, bottom, right, top] = margins;
+    for v in [max_x, max_y, grid_window::outer_size(rx, [left, right]), grid_window::outer_size(ry, [bottom, top]),
+              w.saturating_add(left.saturating_add(right)), h.saturating_add(bottom.saturating_add(top)), w, h, left, bottom, right, top] {
         push_u16(&mut b, v);
     }
     b
@@ -1122,8 +1247,12 @@ pub(crate) fn encode_view_resize(max_x: u16, max_y: u16, rx: u16, ry: u16, margi
 struct Camera {
     body: [u16; 2],
     center: [u16; 3],
-    // None follows the player. A remote eye has its own typed wire reference.
+    // None follows the player. A remote eye and whatever holds the player have their own typed wire reference.
     reference: Option<(u8, u32)>,
+    // The client's own pixel_x, pixel_y, pixel_w and pixel_z.
+    pixel: [i16; 4],
+    // Tiles sent past the view to the left, bottom, right and top.
+    margins: [u16; 4],
     // The view glides with the eye, so it needs the eye's glide_size (as bits).
     glide: u32,
     look: Look,
@@ -1189,11 +1318,19 @@ impl Senses {
     }
 }
 
+/// Two tiles all around and what a pixel offset uncovers. A margin one tile too wide stays, as with DreamDaemon.
+fn view_margins(previous: Option<[u16; 4]>, reach: [u16; 4]) -> [u16; 4] {
+    std::array::from_fn(|side| {
+        let needed = 2 + reach[side];
+        previous.map(|old| old[side]).filter(|&old| old == needed + 1).unwrap_or(needed)
+    })
+}
+
 // The object stream (type 8, bits 1/2) and the mob stream (type 7, bits
-// 3/4) have separate scroll origins. Both use the inner two-cell margin.
+// 3/4) have separate scroll origins. Both start at the inner margin.
 fn scroll_delta(camera: Camera, previous: Option<Camera>, radius: [u16; 2], rebind: bool) -> [Option<u16>; 2] {
     [0, 1].map(|axis| {
-        let origin = |c: Camera| c.center[axis].saturating_sub(1).saturating_sub(radius[axis].saturating_add(2));
+        let origin = |c: Camera| c.center[axis].saturating_sub(1).saturating_sub(radius[axis].saturating_add(c.margins[axis]));
         let value = origin(camera);
         (rebind || value != previous.map_or(0, origin)).then_some(value)
     })
@@ -1211,16 +1348,21 @@ fn encode_object_scroll(offsets: [Option<u16>; 2]) -> Option<Vec<u8>> {
     Some(b)
 }
 
+/// DreamDaemon sends pixel_x and pixel_y twice, the second time with pixel_w and pixel_z.
+fn encode_eye_pixel([x, y, w, z]: [i16; 4]) -> Vec<u8> {
+    [x, y, x, y, w, z].into_iter().flat_map(i16::to_le_bytes).collect()
+}
+
 // Type 7 carries the two X coordinates, then the two Y coordinates. Moving
 // the body can change the first member of each pair while the eye stays put.
 fn encode_camera(
     camera: Camera, previous: Option<Camera>, world: [u16; 2], offsets: [Option<u16>; 2],
     senses: Senses, previous_senses: Option<Senses>,
 ) -> Option<Vec<u8>> {
-    let (sense_flags, sight, extended) = senses.encode(previous_senses);
+    let (sense_flags, sight, mut extended) = senses.encode(previous_senses);
     let same_camera = previous.is_some_and(|old| {
-        (old.body, old.center, old.reference, old.glide, old.look.mode)
-            == (camera.body, camera.center, camera.reference, camera.glide, camera.look.mode)
+        (old.body, old.center, old.reference, old.pixel, old.margins, old.glide, old.look.mode)
+            == (camera.body, camera.center, camera.reference, camera.pixel, camera.margins, camera.glide, camera.look.mode)
     });
     if same_camera {
         return (sense_flags != 0).then(|| [vec![1 | sense_flags], sight, extended].concat());
@@ -1232,6 +1374,11 @@ fn encode_camera(
     let mut flags = 0xc7 | sense_flags;
     if let Some(old) = previous {
         flags = 1 | sense_flags;
+        if camera.pixel != old.pixel {
+            flags |= 0x86;
+            if extended.is_empty() { extended.push(0); }
+            extended[0] |= 0x30;
+        }
         let new_eye = camera.reference != old.reference || camera.center[2] != old.center[2];
         for axis in 0..2 {
             if new_eye || camera.body[axis] != old.body[axis] || camera.center[axis] != old.center[axis] {
@@ -1265,7 +1412,7 @@ fn encode_camera(
     for v in [0, camera.glide, 32f32.to_bits()] { push_u32(&mut b, v); }
     push_u16(&mut b, x);
     push_u16(&mut b, y);
-    // Scroll origins for the visible rectangle plus its two-cell margin.
+    // Scroll origins for the visible rectangle plus its margin.
     for value in offsets.into_iter().flatten() {
         push_u16(&mut b, value);
     }
@@ -1280,11 +1427,14 @@ fn encode_camera(
         } else {
             b.push(0x70);
         }
-        for word in [0, 0, 0, 0, 0, 0, 0, 0, world[0].saturating_sub(1), world[1].saturating_sub(1)] {
+        b.extend(encode_eye_pixel(camera.pixel));
+        for word in [0, 0, world[0].saturating_sub(1), world[1].saturating_sub(1)] {
             push_u16(&mut b, word);
         }
     } else {
+        let slid = extended.first().is_some_and(|mask| mask & 0x30 != 0);
         b.extend(extended);
+        if slid { b.extend(encode_eye_pixel(camera.pixel)); }
     }
     Some(b)
 }
@@ -1384,6 +1534,14 @@ struct DrawRow {
 }
 
 impl Vm {
+    pub(crate) fn native_map_layout(&self) -> crate::byond_native::MapLayout {
+        let format = u16::try_from(self.world_map_format())
+            .ok()
+            .filter(|&f| (f & !0x8003) == 0 && (f & 3) <= 2)
+            .unwrap_or(0);
+        crate::byond_native::MapLayout { icon_size: self.world_icon_size(), format }
+    }
+
     pub(crate) fn native_client_caps(&self) -> crate::byond_native::ClientCapabilities {
         let mut caps = crate::byond_native::ClientCapabilities::default();
         let Some(client_root) = self.find_type("/client") else { return caps };
@@ -1416,7 +1574,36 @@ impl Vm {
         caps.hide_popup_menus = self.tree.find("/client").and_then(|t| t.get_value("show_popup_menus"))
             .and_then(|v| v.constant.as_ref())
             .is_some_and(|c| matches!(c, dm::constants::Constant::Float(n) if *n == 0.0) || matches!(c, dm::constants::Constant::Null(_)));
+        use crate::byond_native::ResourceLoading;
+        caps.resources = match self.tree.find("/client").and_then(|t| t.get_value("preload_rsc")).and_then(|v| v.constant.as_ref()) {
+            Some(dm::constants::Constant::Float(n)) if *n == 0.0 => ResourceLoading::OnDemand,
+            Some(dm::constants::Constant::Null(_)) => ResourceLoading::OnDemand,
+            Some(dm::constants::Constant::Float(n)) if *n == 2.0 => ResourceLoading::PreloadAll,
+            Some(dm::constants::Constant::String(_)) => ResourceLoading::OnDemand,
+            _ => ResourceLoading::Preload,
+        };
         caps
+    }
+
+    pub(crate) fn native_compiled_resource_package(&self) -> String {
+        match self
+            .tree
+            .find("/client")
+            .and_then(|t| t.get_value("preload_rsc"))
+            .and_then(|v| v.constant.as_ref())
+        {
+            Some(dm::constants::Constant::String(url)) => {
+                validate_preload_rsc_url(&crate::text::parse_plain(url))
+            }
+            _ => String::new(),
+        }
+    }
+
+    fn resource_package(&self, client: ObjId) -> String {
+        match self.obj(client).and_then(|c| c.vars.get(&self.syms, "preload_rsc")) {
+            Some(Value::Text(url)) => validate_preload_rsc_url(&url.flat()),
+            _ => String::new(),
+        }
     }
 
     fn type_mouse_tracking(&self, ty: dm::objtree::NodeIndex, cache: &mut HashMap<dm::objtree::NodeIndex, (bool, u8)>) -> (bool, u8) {
@@ -1474,6 +1661,18 @@ impl Vm {
         })
     }
 
+    /// What stands on the map for `id`: itself, or the movable it is inside of.
+    fn outermost(&self, id: ObjId) -> ObjId {
+        let mut at = id;
+        for _ in 0..64 {
+            let Some(holder) = self.obj(at).and_then(|o| o.loc).filter(|&l| self.obj(l).is_some_and(|o| o.kind.is_movable())) else {
+                break;
+            };
+            at = holder;
+        }
+        at
+    }
+
     /// Native counterpart of `send_view`. Produces appearance, grid, camera and
     /// object-update bodies for the client’s current view.
     pub(super) fn send_native_view(&mut self, client: ObjId, appearances: &mut HashMap<ObjId, Option<Rc<str>>>) {
@@ -1502,11 +1701,12 @@ impl Vm {
         let geometry = (self.maxx.max(0).min(u16::MAX as i32) as u16, self.maxy.max(0).min(u16::MAX as i32) as u16, rx.max(0) as u16, ry.max(0) as u16);
         let center = [word(cx), word(cy), word(cz)];
         let kept = native.turfs.as_ref().filter(|_| native.geometry == Some(geometry)).map(|t| &t.window);
-        let window = grid_window::GridWindow::follow(kept, [geometry.0, geometry.1], [geometry.2, geometry.3], center, 2,
-                                                     self.client_view_shift(client));
+        let margins = view_margins(native.camera.map(|c| c.margins), self.client_pixel_reach(client));
+        let window = grid_window::GridWindow::follow(kept, [geometry.0, geometry.1], [geometry.2, geometry.3], center, margins);
         let in_view = atoms.len();
         if on_map {
-            self.client_map_margin(client, window.bounds(), (rx + 2, ry + 2), strict_los, &mut atoms);
+            let [left, bottom, right, top] = margins.map(i32::from);
+            self.client_map_margin(client, window.bounds(), (rx + left.max(right), ry + bottom.max(top)), strict_los, &mut atoms);
         }
 
         let mut rows: Vec<DrawRow> = Vec::with_capacity(atoms.len());
@@ -1539,7 +1739,8 @@ impl Vm {
             // Invisible areas still carry area lighting and turf references in
             // the type-32 area table; DreamSeeker hides their sprite client-side
             // via the type-38 invisibility field while view_ids blocks clicks.
-            if kind != Kind::Area && !self.visible_to(mob, id) {
+            // The camera hangs on the player's own mob, so the client gets it however hidden it is.
+            if kind != Kind::Area && id != mob && !self.visible_to(mob, id) {
                 continue;
             }
             let (x,y,z) = if kind == Kind::Area { (0,0,0) } else {
@@ -1550,7 +1751,7 @@ impl Vm {
                 Some(json) => json,
                 // The client needs opaque and luminous objects to work out what is hidden or dark.
                 None if matches!(kind, Kind::Area | Kind::Turf) || image_hosts.contains(&id) ||
-                    id == mob || flags & !6 != 0 || self.ext.animations.contains_key(&id) => visual::blank(self, id),
+                    id == mob || flags & !6 != 0 || self.ext.animations.contains_key(&id) || self.ext.chains.contains_key(&id) => visual::blank(self, id),
                 None => continue,
             };
             let rank = match kind {
@@ -1577,15 +1778,16 @@ impl Vm {
         let body = if eye == mob { [center[0], center[1]] } else {
             self.coords(mob).map_or([0, 0], |(x, y, _)| [word(x), word(y)])
         };
-        let reference = if eye == mob { None } else {
-            match self.obj(eye).map(|o| o.kind) {
+        let seat = self.outermost(eye);
+        let reference = if seat == mob { None } else {
+            match self.obj(seat).map(|o| o.kind) {
                 Some(Kind::Turf) => {
                     let [x, y, z] = center.map(|v| u64::from(v.saturating_sub(1)));
                     let cell = (z * u64::from(geometry.1) + y) * u64::from(geometry.0) + x;
                     u32::try_from(cell).ok().map(|id| (1, id))
                 }
-                Some(Kind::Mob) => Some((3, eye.0)),
-                Some(kind) if kind.is_movable() => Some((2, eye.0)),
+                Some(Kind::Mob) => Some((3, seat.0)),
+                Some(kind) if kind.is_movable() => Some((2, seat.0)),
                 _ => None,
             }
         };
@@ -1598,8 +1800,12 @@ impl Vm {
             _ if perspective & 2 != 0 => 0x21,
             _ => 3,
         };
-        let look = Look { mode, flags: native_flags(self, eye), movement };
-        let camera = Camera { body, center, reference, glide: glide.to_bits(), look };
+        let drawn = if native_visibility(self, eye, sym::INVISIBILITY) == 0 { 0xff } else { !4 };
+        let look = Look { mode, flags: native_flags(self, eye) & drawn, movement };
+        let pixel = [sym::PIXEL_X, sym::PIXEL_Y, sym::PIXEL_W, sym::PIXEL_Z].map(|key| {
+            self.obj(client).and_then(|o| o.vars.get_sym(key)).and_then(Value::as_num).unwrap_or(0.0)
+        });
+        let camera = Camera { body, center, reference, pixel: pixel.map(|v| v as i16), margins, glide: glide.to_bits(), look };
         let mob_verbs = self.build_native_verbs(mob);
         let client_verbs = self.build_native_verbs(client);
         let client_mouse = self.obj(client)
@@ -1610,13 +1816,16 @@ impl Vm {
         images.hash(&mut h);
         scene.hash(&mut h);
         for image in &images {
-            if let Some(tracks) = self.ext.animations.get(&image.id) { animation_fingerprint(tracks).hash(&mut h); }
+            if let Some(chains) = animation::chains(self, image.id) { animation::fingerprint(chains).hash(&mut h); }
+            self.filter_numbers(image.id).hash(&mut h);
         }
         omitted.hash(&mut h);
         let senses = Senses::of(self, mob);
-        (perspective, senses, popup_menus_hidden, strict_los).hash(&mut h);
+        let resource_package = self.resource_package(client);
+        (perspective, senses, popup_menus_hidden, strict_los, &resource_package).hash(&mut h);
         (&mob_verbs, &client_verbs, client_mouse, tick_ms).hash(&mut h);
         (geometry, camera, &window, mob.0, rows.len()).hash(&mut h);
+        if let Some(chains) = animation::chains(self, client) { animation::fingerprint(chains).hash(&mut h); }
         let icon_size = self.world_icon_size();
         let default_step_size = f32::from(icon_size.0);
         icon_size.hash(&mut h);
@@ -1631,7 +1840,7 @@ impl Vm {
             let name = self.view_name(row.id, cat);
             let (glide, movement) = native_motion(self, row.id);
             row.revision = foldhash::fast::FixedState::default().hash_one((
-                row.app_json.as_bytes(), name.as_ref(), row.mouse_track, row.mouse_flags,
+                row.app_json.as_bytes(), name.as_ref(), row.mouse_track, row.mouse_flags, self.filter_numbers(row.id),
                 row.invisibility, (row.flags, luminosity), &row.hud, vis, icon_size,
                 row.kind == Kind::Area, (row.id == mob, glide.to_bits(), movement, step, native_cursors(self, row.id)),
             ));
@@ -1639,8 +1848,8 @@ impl Vm {
             if row.id != mob && obj.is_some_and(|o| matches!(o.vars.get_sym(sym::VERBS), Some(Value::List(_)))) {
                 self.object_verbs(row.id).hash(&mut h);
             }
-            if let Some(tracks) = self.ext.animations.get(&row.id) {
-                animation_fingerprint(tracks).hash(&mut h);
+            if let Some(chains) = animation::chains(self, row.id) {
+                animation::fingerprint(chains).hash(&mut h);
             }
         }
         let hash = h.finish();
@@ -1669,6 +1878,7 @@ impl Vm {
         };
         let prev = self.clients.get(&client).and_then(|c| c.native.as_ref());
         let prev_geometry = prev.and_then(|n| n.geometry);
+        let resized = prev_geometry != Some(geometry) || prev.and_then(|n| n.camera).map(|c| c.margins) != Some(margins);
         let prev_mob = prev.and_then(|n| n.mob);
         let prev_mob_bound = prev.is_some_and(|n| n.mob == Some(mob) && n.mob_bound);
         let prev_tick_ms = prev.and_then(|n| n.tick_ms);
@@ -1707,14 +1917,25 @@ impl Vm {
             if !ids.is_empty() { object_verb_ids.insert(row.id, ids); }
         }
         let sent_popup_menus_hidden = prev.and_then(|v| v.popup_menus_hidden);
+        let sent_resource_package = prev.and_then(|v| v.resource_package.as_deref());
         let perspective_changed = perspective != prev.map_or(0, |v| v.perspective);
-        if perspective_changed || sent_popup_menus_hidden != Some(popup_menus_hidden) {
+        if perspective_changed
+            || sent_popup_menus_hidden != Some(popup_menus_hidden)
+            || sent_resource_package != Some(resource_package.as_str())
+        {
             let mut caps = self.native_client_caps();
-            if perspective_changed || sent_popup_menus_hidden.unwrap_or(caps.hide_popup_menus) != popup_menus_hidden {
+            let package_changed = match sent_resource_package {
+                Some(prev_pkg) => prev_pkg != resource_package,
+                None => self.native_compiled_resource_package() != resource_package,
+            };
+            if perspective_changed
+                || package_changed
+                || sent_popup_menus_hidden.unwrap_or(caps.hide_popup_menus) != popup_menus_hidden
+            {
                 caps.hide_popup_menus = popup_menus_hidden;
                 let resource_count = self.ext.native_resources.as_ref().map_or(0, |resources| resources.len());
                 frames.push((crate::byond_native::T_CLIENT_SETTINGS,
-                             crate::byond_native::client_settings(resource_count, perspective, caps)));
+                             crate::byond_native::client_settings(resource_count, perspective, caps, &resource_package)));
             }
         }
         if prev_tick_ms != Some(tick_ms) {
@@ -1740,8 +1961,8 @@ impl Vm {
             body.extend([0; 8]);
             encoder.frames.push((56, body));
         }
-        if prev_geometry != Some(geometry) {
-            encoder.frames.push((T_VIEW_RESIZE, encode_view_resize(geometry.0, geometry.1, geometry.2, geometry.3, 2)));
+        if resized {
+            encoder.frames.push((T_VIEW_RESIZE, encode_view_resize(geometry.0, geometry.1, geometry.2, geometry.3, margins)));
         }
         // Zero is an appearance id on BYOND, so define the blank we use to
         // erase hidden turf cells. Allocated appearance IDs start at one.
@@ -1754,8 +1975,13 @@ impl Vm {
             previous: prev.map_or(&empty_anims, |v| &v.sent_anims),
             current: HashMap::default(),
             bodies: Vec::new(),
-            now: self.time,
+            // At the next tick's time a one-tick animation would already be over.
+            now: self.caches.view_time.unwrap_or(self.time),
         };
+        if let Some(chains) = animation::chains(self, client) {
+            [client_app.pixel_x, client_app.pixel_y, client_app.pixel_w, client_app.pixel_z] = pixel;
+            animations.track(&mut encoder, client, CLIENT_TARGET, 0, chains, &client_app, "client", 0, &client_verb_ids);
+        }
         let mut attachments = particles::Attachments::default();
         for row in &mut rows {
             let key = (row.id, row.hud.is_some());
@@ -1763,7 +1989,8 @@ impl Vm {
                 object_verb_ids.get(&row.id).map_or(&[], |ids| ids)
             };
             let revision = foldhash::fast::FixedState::default().hash_one((row.revision, verbs));
-            let animated = self.ext.animations.contains_key(&row.id);
+            let chains = animation::chains(self, row.id);
+            let animated = chains.is_some();
             if let Some(hit) = cached_rows.get_mut(&key).filter(|r| !animated && r.revision == revision) {
                 hit.used = true;
                 row.dir = hit.dir;
@@ -1775,6 +2002,7 @@ impl Vm {
             } else {
                 let name = self.view_name(row.id, cat);
                 let mut app = parse_appearance_with_defaults(&row.app_json, false, icon_size);
+                set_filter_numbers(&mut app, &self.filter_numbers(row.id));
                 app.invisibility = row.invisibility;
                 app.vis_flags = self
                     .obj(row.id)
@@ -1825,14 +2053,14 @@ impl Vm {
                     k if k.is_movable() => Some((2, wire.wire(row.id))),
                     _ => None,
                 };
-                if let (Some(target), Some(tracks)) = (target, self.ext.animations.get(&row.id)) {
+                if let (Some(target), Some(chains)) = (target, chains) {
                     let serial = if row.kind.is_movable() { wire.serial(target.1) } else { 0 };
                     animations.track(
                         &mut encoder,
                         row.id,
                         target,
                         serial,
-                        tracks,
+                        chains,
                         &app,
                         &name,
                         row.flags,
@@ -1887,12 +2115,13 @@ impl Vm {
             .iter()
             .map(|image| {
                 let mut app = parse_appearance_with_defaults(&image.appearance, true, icon_size);
+                set_filter_numbers(&mut app, &self.filter_numbers(image.id));
                 app.invisibility = image.invisibility;
                 app.image_override = image.image_override;
                 app.explicit_layer_dir = image.explicit_dir;
                 let appearance = encoder.appearance(&app, "", 4, &[]);
-                if self.ext.animations.contains_key(&image.id) {
-                    image_apps.push((image.id, app));
+                if let Some(chains) = animation::chains(self, image.id) {
+                    image_apps.push((image.id, app, chains));
                 }
                 let host = match image.host_kind {
                     1 | 2 => wire.wire(ObjId(image.host)),
@@ -1906,14 +2135,14 @@ impl Vm {
             })
             .collect::<Vec<_>>();
         membership.update(&bindings, &mut image_edits);
-        for (id, app) in image_apps {
+        for (id, app, chains) in image_apps {
             let handle = membership.handle(id).unwrap();
             animations.track(
                 &mut encoder,
                 id,
                 (13, handle),
                 0,
-                &self.ext.animations[&id],
+                chains,
                 &app,
                 "",
                 4,
@@ -1924,7 +2153,7 @@ impl Vm {
         unsupported |= encoder.unsupported;
         let screen = hud::members(&rows, &mut wire);
         hud::update(prev.map_or(&[], |v| v.screen.as_slice()), &screen, &mut frames);
-        let sent_turfs = prev.filter(|v| v.geometry == Some(geometry)).and_then(|v| v.turfs.as_ref());
+        let sent_turfs = prev.filter(|_| !resized).and_then(|v| v.turfs.as_ref());
         let grid_start = frames.len();
         grid_window::update(sent_turfs, &cells, [geometry.0, geometry.1], &mut frames);
         if *VIEW_STATS && frames.len() > grid_start {
@@ -1943,9 +2172,9 @@ impl Vm {
         // bound to the blank appearance without adding a visible/clickable row.
         let default_step = ([0, 0], default_step_size.to_bits());
         let anchor = match camera.reference {
-            Some((kind @ (2 | 3), _)) if !rows.iter().any(|r| r.id == eye) => {
+            Some((kind @ (2 | 3), _)) if !rows.iter().any(|r| r.id == seat) => {
                 let kind = if kind == 3 { T_MOB_POSITION } else { T_OBJ_POSITION };
-                Some((eye, streams::Placed { kind, on_map: true, position: center, dir: 2, offset: [0; 4], step: default_step, appearance: 0 }))
+                Some((seat, streams::Placed { kind, on_map: true, position: center, dir: 2, offset: [0; 4], step: default_step, appearance: 0 }))
             }
             _ => None,
         };
@@ -1999,8 +2228,8 @@ impl Vm {
             visual::update(&previous.visual, &visual, placed_wire, &mut objects, &mut mobs, &mut turf_visuals);
             particles::update(&previous.particles, &attachments, placed, &wire, &mut objects, &mut mobs);
         }
-        // DD completes private image changes with both messages, empty or not.
-        objects.finish(images_changed, &mut frames);
+        // DD completes private image changes with both messages, empty or not, and a resize with an object one.
+        objects.finish(images_changed || resized, &mut frames);
         mobs.finish(images_changed, &mut frames);
         turf_visuals.finish(&mut frames);
         for body in animations.bodies {
@@ -2015,6 +2244,7 @@ impl Vm {
             nv.perspective = perspective;
             nv.popup_menus_hidden = Some(popup_menus_hidden);
             nv.senses = senses;
+            nv.resource_package = Some(resource_package);
             nv.geometry = Some(geometry);
             nv.mob = Some(mob);
             nv.mob_bound = mob_bound;
@@ -2152,7 +2382,7 @@ mod tests {
     use super::*;
 
     const FOLLOW: Camera = Camera {
-        body: [1; 2], center: [1; 3], reference: None, glide: 0, look: Look { mode: 3, flags: 6, movement: 0 },
+        body: [1; 2], center: [1; 3], reference: None, pixel: [0; 4], margins: [2; 4], glide: 0, look: Look { mode: 3, flags: 6, movement: 0 },
     };
 
     // DreamDaemon 516.1689: stationary glide_size update, step, animate_movement bits, EDGE_PERSPECTIVE toggle, and turf eye.
@@ -2172,7 +2402,7 @@ mod tests {
         // Toggling look.mode (e.g., EDGE_PERSPECTIVE) while stationary DOES emit a camera record.
         let edge = Camera { look: Look { mode: 0x21, ..step.look }, ..step };
         assert_eq!(frame(edge, step, [None; 2]).unwrap(), hex("031400140001210600000000000000000000410000004214001300"));
-        let turf = Camera { body: [33, 21], center: [30, 20, 1], reference: Some((1, 0x491)), glide: 0, look: Look { mode: 4, flags: 4, movement: 0 } };
+        let turf = Camera { body: [33, 21], center: [30, 20, 1], reference: Some((1, 0x491)), look: Look { mode: 4, flags: 4, movement: 0 }, ..FOLLOW };
         assert_eq!(frame(turf, step, [Some(20), Some(10)]).unwrap(),
                    hex("1f20001d001400130000019104000004040000000000000000000000000000421d00130014000a00"));
     }
@@ -2387,7 +2617,7 @@ mod tests {
 
     #[test]
     fn stock_hello_resize() {
-        let b = encode_view_resize(15,11,6,6,2);
+        let b = encode_view_resize(15,11,6,6,[2; 4]);
         assert_eq!(b, [15,0,11,0,25,0,25,0,17,0,17,0,13,0,13,0,2,0,2,0,2,0,2,0]);
     }
 

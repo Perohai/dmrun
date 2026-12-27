@@ -2110,7 +2110,7 @@ where
             let Some([inv_x, inv_y]) = inverse_point(tr, rel_x, rel_y) else {
                 continue;
             };
-            // BYOND stores two rows [a b tx; d e ty]. vis-x/y are relative
+            // The matrix has rows [a b tx] and [d e ty]. vis-x/y are relative
             // to the bottom left of the transformed bounding box.
             let [a, b, tx, d, e, ty] = tr;
             let vis_half_w = (a.abs() * icon_w + b.abs() * icon_h) * 0.5;
@@ -2285,42 +2285,39 @@ mod tests {
     }
 
     #[test]
-    fn scaled_scope_reports_visual_pixels_across_the_whole_hud() {
-        let mut view = empty_view(10, 10, 9, 7);
-        view.screen.push(ScreenObjRow {
-            id: 701,
-            screen_loc: "CENTER-7,CENTER-7".into(),
-            name: "scope".into(),
-            app: Arc::new(App {
-                i: Some("scope.dmi".into()),
-                p: Some(40),
-                tr: Some([608.0 / 480.0, 0.0, 0.0, 0.0, 1.0, 0.0]),
-                ..Default::default()
-            }),
-        });
-        let sheet = Arc::new(DecodedSpriteSheet {
-            path: "scope.dmi".into(),
-            width: 480,
-            height: 480,
-            rgba: vec![255; 480 * 480 * 4],
-            meta: DmiMetadata {
-                version: "4.0".into(),
-                width: 480,
-                height: 480,
-                states: Default::default(),
-                total_frames: 1,
-            },
-        });
-        let mut cam = CameraFollow::default();
-        cam.on_view(&view, 0.0);
-        let ops = build_hit_test_ops(&view);
-        for (x, y) in [(0, 0), (303, 239), (303, 479), (607, 479)] {
-            let point = LogicalVec2::new(x as f32 + 0.5, y as f32 + 0.5);
-            let hit = hit_test(&ops, &cam, point, 0.0, 0.0, |_| Some(Arc::clone(&sheet)))
-                .expect("scope should receive pointer events up to the top edge");
-            assert_eq!((hit.id, hit.vx, hit.vy), (701, Some(x), Some(y)));
-            assert_eq!(hit.iy, y);
-        }
+    fn transformed_screen_hit_reports_visual_and_icon_coordinates() {
+        // A 32px screen object at (2,2) starts out centered on (48,48).
+        let check = |tr, x, y, visual: (i32, i32), icon| {
+            let mut view = empty_view(10, 10, 2, 2);
+            view.screen.push(ScreenObjRow {
+                id: 701,
+                screen_loc: "2,2".into(),
+                name: "panel".into(),
+                app: Arc::new(App {
+                    i: Some("panel.dmi".into()),
+                    m: Some(2),
+                    tr: Some(tr),
+                    ..Default::default()
+                }),
+            });
+            let mut cam = CameraFollow::default();
+            cam.on_view(&view, 0.0);
+            let ops = build_hit_test_ops(&view);
+            let hit = hit_test(&ops, &cam, LogicalVec2::new(x, y), 0.0, 0.0, |_| None)
+                .expect("point inside the transformed screen object");
+            assert_eq!((hit.ix, hit.iy), icon);
+            assert_eq!((hit.vx, hit.vy), (Some(visual.0), Some(visual.1)));
+        };
+
+        // Horizontal scaling leaves the full vertical range available.
+        let scale = [2.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+        check(scale, 16.5, 32.5, (0, 0), (0, 0));
+        check(scale, 79.5, 63.5, (63, 31), (31, 31));
+
+        // A quarter turn, stretch and translation give bounds (37,13)..(69,77).
+        let turn = [0.0, -1.0, 5.0, 2.0, 0.0, -3.0];
+        check(turn, 37.5, 13.5, (0, 0), (0, 31));
+        check(turn, 68.5, 76.5, (31, 63), (31, 0));
     }
 
     #[test]

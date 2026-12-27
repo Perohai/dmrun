@@ -295,10 +295,10 @@ impl Vm {
     /// Rejects path traversal so prompt-prefix resolution can never escape `<rsc_root>/tmp/dmrun-prompt/`.
     pub(crate) fn resolve_prompt_fs_path(&self, rel: &str) -> PathBuf {
         let p = Path::new(rel);
-        // Ordinary game resources never use the prompt fallback. Avoid a
-        // redundant filesystem probe before every read, fexists or fcopy.
-        if !crate::prompt_upload::is_safe_prompt_rel_path(rel)
-            || p.is_absolute()
+        // Only uploaded prompt files can fall back to the resource root.
+        // Other paths need no filesystem probe here.
+        if p.is_absolute()
+            || !crate::prompt_upload::is_safe_prompt_rel_path(rel)
             || self.rsc_root.as_os_str().is_empty()
             || p.exists()
         {

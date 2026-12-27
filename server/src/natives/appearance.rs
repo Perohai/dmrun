@@ -1,11 +1,13 @@
 use crate::interp::*;
 use crate::value::*;
 use super::color::color_bytes;
-use super::state::{anim_key, filter_anim_key, AnimStep, AnimTrack};
+use super::chains::{continued_start, Sequence};
+use super::state::{anim_key, filter_anim_key, AnimStep, AnimTrack, FilterKey};
 
 pub(crate) const FILTER_FIELDS: &[&str] = &["type", "size", "color", "x", "y", "offset", "flags", "border", "render_source", "icon", "space", "transform", "blend_mode", "density", "threshold", "factor", "repeat", "radius", "falloff", "alpha", "name"];
 
 const FILTER_HANDLE_SYM_NAME: &str = "__dm_filter_handle";
+const FILTER_NUMBER_SYM_NAME: &str = "__dm_filter_number";
 
 #[repr(u8)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -24,6 +26,10 @@ pub(crate) enum FilterKind {
     Rays,
     Ripple,
     Wave,
+}
+
+impl FilterKind {
+    const COUNT: usize = Self::Wave as usize + 1;
 }
 
 #[repr(u8)]
@@ -340,7 +346,7 @@ impl Vm {
         let Some(id) = value.as_ref() else { return Ok(value.clone()) };
         let Some(obj) = self.obj(id) else { return Ok(value.clone()) };
         if self.ty_dm_filter != Some(obj.ty) { return Ok(value.clone()); }
-        let fields: Vec<(Sym, Value)> = FILTER_FIELDS.iter().filter_map(|key| {
+        let fields: Vec<(Sym, Value)> = FILTER_FIELDS.iter().chain(&[FILTER_NUMBER_SYM_NAME]).filter_map(|key| {
             let sym = self.intern(key);
             self.obj(id)?.vars.get_sym(sym).cloned().map(|v| (sym, v))
         }).collect();
@@ -459,6 +465,92 @@ impl Vm {
         }
     }
 
+    /// The atom an attached filter belongs to and what identifies the filter there.
+    pub(crate) fn attached_filter(&self, id: ObjId) -> Option<(ObjId, FilterKey)> {
+        let tag = self.obj(id)?.vars.get(&self.syms, FILTER_HANDLE_SYM_NAME)?.as_num()? as u32;
+        let list = FILTER_HANDLES.with_borrow(|map| map.get(&tag)?.list.upgrade())?;
+        let owner = list.borrow().filters_of()?;
+        Some((owner, FilterKey {
+            kind: self.filter_kind_of(id)?.as_str(),
+            name: self.filter_name(&Value::Ref(id)).map_or_else(String::new, |name| name.to_string()),
+            number: self.filter_number(id).unwrap_or(1),
+        }))
+    }
+
+    /// Numbers of an atom's filters in list order.
+    pub(crate) fn filter_numbers(&self, atom: ObjId) -> smallvec::SmallVec<[u8; 8]> {
+        let Some(Value::List(list)) = self.obj(atom).and_then(|o| o.vars.get_sym(sym::FILTERS)) else {
+            return Default::default();
+        };
+        let num_sym = self.syms.get(FILTER_NUMBER_SYM_NAME);
+        let list = list.borrow();
+        list.items.iter().filter_map(Value::as_ref).filter(|&id| self.filter_kind_of(id).is_some())
+            .map(|id| self.filter_number_with(id, num_sym).unwrap_or(1)).collect()
+    }
+
+    #[inline]
+    fn filter_number_with(&self, id: ObjId, num_sym: Option<Sym>) -> Option<u8> {
+        let sym = num_sym?;
+        self.obj(id)?.vars.get_sym(sym)?.as_num().map(|n| n as u8)
+    }
+
+    fn filter_number(&self, id: ObjId) -> Option<u8> {
+        self.filter_number_with(id, self.syms.get(FILTER_NUMBER_SYM_NAME))
+    }
+
+    #[inline]
+    fn max_filter_number_in(&self, target: &ListRef, kind: Option<FilterKind>, num_sym: Sym) -> u8 {
+        target
+            .borrow()
+            .items
+            .iter()
+            .filter_map(Value::as_ref)
+            .filter(|&other| self.filter_kind_of(other) == kind)
+            .filter_map(|other| self.filter_number_with(other, Some(num_sym)))
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// The client tells filters of one type apart by number: one more than the highest in `target`.
+    fn number_filter_from_list(&mut self, id: ObjId, target: &ListRef) {
+        let num_sym = self.intern(FILTER_NUMBER_SYM_NAME);
+        let kind = self.filter_kind_of(id);
+        let highest = self.max_filter_number_in(target, kind, num_sym);
+        if let Some(o) = self.obj_mut(id) {
+            o.vars.insert_sym(num_sym, Value::Num(f32::from(highest.saturating_add(1))));
+        }
+    }
+
+    /// A filter keeps its number however often the list it sits in is assigned.
+    fn number_new_filters(&mut self, value: &Value) {
+        let num_sym = self.intern(FILTER_NUMBER_SYM_NAME);
+        let mut highest = [0u8; FilterKind::COUNT];
+        let mut assign_item = |vm: &mut Self, item: &Value| {
+            let Some(id) = item.as_ref() else { return };
+            let Some(kind) = vm.filter_kind_of(id) else { return };
+            let slot = &mut highest[kind as usize];
+            if let Some(n) = vm.filter_number_with(id, Some(num_sym)) {
+                *slot = (*slot).max(n);
+            } else {
+                let next = slot.saturating_add(1);
+                *slot = next;
+                if let Some(o) = vm.obj_mut(id) {
+                    o.vars.insert_sym(num_sym, Value::Num(f32::from(next)));
+                }
+            }
+        };
+        match value {
+            Value::List(list) => {
+                let backing = self.resolve_args_list(list);
+                let src = backing.as_ref().unwrap_or(list);
+                for item in &src.borrow().items {
+                    assign_item(self, item);
+                }
+            }
+            item => assign_item(self, item),
+        }
+    }
+
     /// Returns `Ok(peers)` if `id` is either a standalone filter or a live attached filter;
     /// returns `err("bad filter")` if `id` was removed or replaced from its owner's filter list.
     fn check_filter_handle_live(&self, id: ObjId) -> RtResult<smallvec::SmallVec<[ObjId; 2]>> {
@@ -564,6 +656,7 @@ impl Vm {
         if let (Some(old_id), Some(on), Some(nn)) = (old_val.as_ref(), old_name.as_deref(), new_name.as_deref()) {
             if on == nn {
                 self.copy_filter_fields_into(copied_id, old_id)?;
+                self.number_filter_from_list(old_id, target);
                 let mut released = Vec::new();
                 let mut idx = 0;
                 loop {
@@ -583,6 +676,7 @@ impl Vm {
                 return Ok(());
             }
         }
+        self.number_filter_from_list(copied_id, target);
         self.attach_filter_handle(copied_id, target, smallvec::SmallVec::new());
         let mut released = Vec::new();
         self.gc_list_retain_item(target, &copied);
@@ -616,16 +710,69 @@ impl Vm {
             Value::List(l) => l.borrow().items.to_vec(),
             item => vec![item],
         };
+        let num_sym = self.intern(FILTER_NUMBER_SYM_NAME);
+        let mut highest = [0u8; FilterKind::COUNT];
+        let mut dirty: u16 = u16::MAX;
         for item in items {
             if let Some(name) = self.filter_name(&item) {
                 let old_index = target.borrow().items.iter().position(|v| self.filter_name(v).as_ref() == Some(&name));
                 if let Some(i) = old_index {
                     let old = target.borrow_mut().items.remove(i);
+                    if let Some(old_id) = old.as_ref() {
+                        if let Some(old_kind) = self.filter_kind_of(old_id) {
+                            let mask = 1u16 << (old_kind as u8);
+                            if dirty & mask == 0
+                                && self.filter_number_with(old_id, Some(num_sym)) == Some(highest[old_kind as usize])
+                            {
+                                dirty |= mask;
+                            }
+                        }
+                    }
                     self.gc_list_release_item(target, &old);
                 }
             }
             if let Some(fid) = item.as_ref() {
                 if self.obj(fid).is_some_and(|o| self.ty_dm_filter == Some(o.ty)) {
+                    if let Some(kind) = self.filter_kind_of(fid) {
+                        let mask = 1u16 << (kind as u8);
+                        if dirty & mask != 0 {
+                            highest[kind as usize] = self.max_filter_number_in(target, Some(kind), num_sym);
+                            dirty &= !mask;
+                        }
+                        let cur = self.filter_number_with(fid, Some(num_sym));
+                        let needs_number = match cur {
+                            None => true,
+                            Some(n) if n > highest[kind as usize] => false,
+                            Some(n) => target
+                                .borrow()
+                                .items
+                                .iter()
+                                .filter_map(Value::as_ref)
+                                .any(|other| {
+                                    self.filter_kind_of(other) == Some(kind)
+                                        && self.filter_number_with(other, Some(num_sym)) == Some(n)
+                                }),
+                        };
+                        if needs_number {
+                            let next = highest[kind as usize].saturating_add(1);
+                            highest[kind as usize] = next;
+                            if let Some(o) = self.obj_mut(fid) {
+                                o.vars.insert_sym(num_sym, Value::Num(f32::from(next)));
+                            }
+                        } else if let Some(n) = cur {
+                            highest[kind as usize] = highest[kind as usize].max(n);
+                        }
+                    } else {
+                        let cur = self.filter_number_with(fid, Some(num_sym));
+                        let collides = cur.is_none()
+                            || target.borrow().items.iter().filter_map(Value::as_ref).any(|other| {
+                                self.filter_kind_of(other).is_none()
+                                    && self.filter_number_with(other, Some(num_sym)) == cur
+                            });
+                        if collides {
+                            self.number_filter_from_list(fid, target);
+                        }
+                    }
                     self.attach_filter_handle(fid, target, smallvec::SmallVec::new());
                 }
             }
@@ -637,6 +784,7 @@ impl Vm {
 
     /// Assignment collapses duplicate names at the first position.
     pub fn assign_filters(&mut self, value: &Value) -> RtResult<Value> {
+        self.number_new_filters(value);
         let copy = self.copy_filter(value)?;
         if let Value::List(list) = &copy {
             let items = std::mem::take(&mut list.borrow_mut().items);
@@ -895,11 +1043,12 @@ impl Vm {
             }
             pos += 1;
         }
-        self.apply_animate(f, target, Vec::new(), time, loops, easing, flags, delay)
+        self.apply_animate(f, target, Vec::new(), time, loops, easing, flags, delay, None)
     }
 
     pub(crate) fn native_animate(&mut self, f: &mut Frame, args: Vec<(Option<String>, Value)>) -> RtResult<Value> {
         let mut target = None;
+        let mut tag = None;
         let mut changes = Vec::new();
         let (mut time, mut loops, mut easing, mut flags, mut delay) = (0.0f32, 1i32, 0i32, 0i32, 0.0f32);
         let mut pos = 0;
@@ -928,7 +1077,10 @@ impl Vm {
                     delay = value.as_num().unwrap_or(0.0);
                     pos = pos.max(5);
                 }
-                Some("tag" | "command" | "space") => {}
+                Some("tag") => {
+                    if let Value::Text(text) = &value { tag = Some(text.flat().to_string()); }
+                }
+                Some("command" | "space") => {}
                 Some(name) => changes.push((name.to_owned(), value)),
                 None if pos == 0 && target.is_none() => match &value {
                     Value::Ref(id) => {
@@ -965,7 +1117,7 @@ impl Vm {
                 }
             }
         }
-        self.apply_animate(f, target, changes, time, loops, easing, flags, delay)
+        self.apply_animate(f, target, changes, time, loops, easing, flags, delay, tag)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -979,6 +1131,7 @@ impl Vm {
         easing: i32,
         flags: i32,
         delay: f32,
+        tag: Option<String>,
     ) -> RtResult<Value> {
         // ANIMATION_PARALLEL can start a new track on the previous target.
         let new_sequence = target.is_some() || flags & 4 != 0;
@@ -1018,6 +1171,15 @@ impl Vm {
             }
         }
         let now = self.time;
+        let atom = if is_filter {
+            self.attached_filter(id).map(|(atom, filter)| (atom, Some(filter)))
+        } else {
+            self.ext.chains.contains_key(&id).then_some((id, None))
+        };
+        if let Some((atom, filter)) = atom {
+            let step = AnimStep { time, easing, vars: vars.clone() };
+            self.extend_chains(atom, filter, step, new_sequence.then_some(Sequence { loops, flags, delay, tag }));
+        }
         let tracks = self.ext.animations.entry(id).or_default();
         if new_sequence {
             // ANIMATION_PARALLEL (4) and ANIMATION_CONTINUE (512) keep what runs;
@@ -1045,23 +1207,7 @@ impl Vm {
                 // instead of starting an overlapping duplicate track at `t = now`.
                 // Calls on disjoint vars (e.g. runechat pixel_z alongside alpha) or
                 // alongside infinite loops still start at `now + delay`.
-                let chain_start = if flags & 512 != 0 {
-                    tracks
-                        .iter()
-                        .filter(|t| {
-                            t.loops > 0
-                                && (vars.is_empty()
-                                    || t.steps.iter().any(|s| {
-                                        s.vars.iter().any(|(k, _, _)| {
-                                            vars.iter().any(|(vk, _, _)| vk == k)
-                                        })
-                                    }))
-                        })
-                        .map(|t| t.start + t.duration() * t.loops as f32)
-                        .fold(now, f32::max)
-                } else {
-                    now
-                };
+                let chain_start = if flags & 512 != 0 { continued_start(tracks.iter(), &vars, now) } else { now };
                 tracks.push(AnimTrack {
                     parallel: flags & 4 != 0,
                     start: chain_start + delay,

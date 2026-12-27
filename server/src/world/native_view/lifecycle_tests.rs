@@ -6,7 +6,7 @@ use crate::net::{Login, WsOut, WsPayload};
 use serde_json::json;
 use std::sync::mpsc::{channel, Receiver};
 
-fn view(vm: &mut Vm, client: ObjId, rx: &Receiver<WsPayload>) -> Vec<(u16, Vec<u8>)> {
+pub(super) fn view(vm: &mut Vm, client: ObjId, rx: &Receiver<WsPayload>) -> Vec<(u16, Vec<u8>)> {
     vm.send_native_view(client, &mut HashMap::default());
     rx.try_iter()
         .filter_map(|msg| match msg {
@@ -15,7 +15,7 @@ fn view(vm: &mut Vm, client: ObjId, rx: &Receiver<WsPayload>) -> Vec<(u16, Vec<u
         })
         .collect()
 }
-fn connect(vm: &mut Vm, key: &str) -> (ObjId, Receiver<WsPayload>) {
+pub(super) fn connect(vm: &mut Vm, key: &str) -> (ObjId, Receiver<WsPayload>) {
     let (tx, rx) = channel();
     let client = vm.connect(
         &Login {
@@ -30,7 +30,7 @@ fn connect(vm: &mut Vm, key: &str) -> (ObjId, Receiver<WsPayload>) {
     );
     (client, rx)
 }
-fn create(vm: &mut Vm, path: &str) -> ObjId {
+pub(super) fn create(vm: &mut Vm, path: &str) -> ObjId {
     vm.create(vm.tree.find(path).unwrap().index(), Vec::new(), Value::Null)
         .unwrap()
 }
@@ -64,7 +64,7 @@ fn room() -> (tempfile::TempDir, Vm) {
 "#,
     )
 }
-fn packets(frames: &[(u16, Vec<u8>)]) -> Vec<AnimatePacket> {
+pub(super) fn packets(frames: &[(u16, Vec<u8>)]) -> Vec<AnimatePacket> {
     frames
         .iter()
         .filter(|(t, _)| *t == ANIMATE)
@@ -591,7 +591,8 @@ fn unchanged_atoms_keep_their_appearance_until_any_input_changes() {
         }
         vm.call_proc(Value::Ref(step), "change", vec![(None, Value::Num(n as f32))], Value::Null).unwrap();
         let next = looks(&mut vm);
-        assert_ne!(next, previous, "change {n} was missed");
+        // An area reaches DreamSeeker on its own, its tiles stay as they are.
+        assert_eq!(next == previous, n == 11, "change {n}");
         previous = next;
     }
 }
@@ -947,6 +948,107 @@ fn mouse_cursors_of_an_atom_reach_the_client() {
 }
 
 #[test]
+fn icons_inside_text_reach_dreamseeker_as_resources() {
+    // DD 516.1689 sends <IMG CLASS=icon SRC=[0xc000000] ICONSTATE='body'>, the low bits are the resource slot.
+    use crate::icons::{INLINE_ICON_HEAD, INLINE_ICON_TAIL};
+    let (root, mut vm) = room();
+    let path = "data/dmrun-rsc/icon-0123456789abcdef0123456789abcdef.png";
+    std::fs::create_dir_all(root.path().join("data/dmrun-rsc")).unwrap();
+    std::fs::write(root.path().join(path), lodepng::encode32(&[lodepng::RGBA::new(1, 2, 3, 255)], 1, 1).unwrap()).unwrap();
+    let tag = format!("{INLINE_ICON_HEAD}{path}{INLINE_ICON_TAIL}");
+    let (client, rx) = connect(&mut vm, "owner");
+    let mob = vm.get_var(&Value::Ref(client), "mob").unwrap();
+    vm.set_var(&mob, "maptext", Value::str(&format!("a {tag} b {tag} c"))).unwrap();
+    view(&mut vm, client, &rx);
+    vm.set_var(&mob, "maptext", Value::str(&format!("d {tag} e {tag} f"))).unwrap();
+    vm.send_native_view(client, &mut HashMap::default());
+    let text = Value::str(&format!("{tag} <b>g</b>"));
+    vm.run_task(move |vm| vm.call_proc(Value::Ref(client), "MeasureText", vec![(None, text)], Value::Null));
+    let sent: Vec<_> = rx.try_iter().collect();
+    let slot = native_flick_icon_slot(None, &vm.clients[&client].out, root.path(), path).unwrap();
+    let icon = format!("<IMG CLASS=icon SRC=[{:#x}]>", 0x0c00_0000 | slot);
+    let in_view = format!("d {icon} e {icon} f\0");
+    assert!(sent.iter().any(|m| matches!(m, WsPayload::Native(T_APPEARANCE, b) if b.windows(in_view.len()).any(|w| w == in_view.as_bytes()))));
+    assert!(sent.iter().any(|m| matches!(m, WsPayload::Json(text) if text.contains(&format!("{icon} <b>g</b>")))));
+
+    assert_eq!(native_inline_icons("<b>plain</b>", |_| None), "<b>plain</b>");
+    let foreign = format!("x{INLINE_ICON_HEAD}config/key.png{INLINE_ICON_TAIL}y");
+    assert_eq!(native_inline_icons(&foreign, |_| Some(1)), "xy");
+}
+
+#[test]
+fn native_inline_icons_validates_paths_preserves_unclosed_dedups_and_caps() {
+    use crate::icons::{INLINE_ICON_HEAD, INLINE_ICON_TAIL};
+
+    // (1) Non-generated PNG paths under data/dmrun-rsc/ are rejected without calling slot().
+    let mut lookups = 0usize;
+    for bad in [
+        "data/dmrun-rsc/render-0123456789abcdef0123456789abcdef.png",
+        "data/dmrun-rsc/sub/icon-0123456789abcdef0123456789abcdef.png",
+        "data/dmrun-rsc/arbitrary.png",
+        "data/dmrun-rsc/../config/key.png",
+        "config/key.png",
+    ] {
+        let input = format!("a{INLINE_ICON_HEAD}{bad}{INLINE_ICON_TAIL}b");
+        let out = native_inline_icons(&input, |_| {
+            lookups += 1;
+            Some(9)
+        });
+        assert_eq!(out, "ab", "must reject {bad}");
+    }
+    assert_eq!(lookups, 0);
+
+    // (2) Repeated inline icon path deduplicates slot lookups within a string.
+    let valid = "data/dmrun-rsc/icon-0123456789abcdef0123456789abcdef.png";
+    let tag = format!("{INLINE_ICON_HEAD}{valid}{INLINE_ICON_TAIL}");
+    let mut calls = 0usize;
+    let repeated = format!("1 {tag} 2 {tag} 3 {tag}");
+    let out = native_inline_icons(&repeated, |p| {
+        assert_eq!(p, valid);
+        calls += 1;
+        Some(7)
+    });
+    assert_eq!(calls, 1);
+    assert_eq!(
+        out,
+        "1 <IMG CLASS=icon SRC=[0xc000007]> 2 <IMG CLASS=icon SRC=[0xc000007]> 3 <IMG CLASS=icon SRC=[0xc000007]>"
+    );
+
+    // (3) Unclosed INLINE_ICON_HEAD preserves trailing literal text.
+    let unclosed = format!("before {INLINE_ICON_HEAD}{valid} trailing");
+    assert_eq!(native_inline_icons(&unclosed, |_| Some(7)), unclosed);
+    let mixed = format!("a {INLINE_ICON_HEAD}unclosed {tag} z");
+    assert_eq!(
+        native_inline_icons(&mixed, |_| Some(7)),
+        format!("a {INLINE_ICON_HEAD}unclosed <IMG CLASS=icon SRC=[0xc000007]> z")
+    );
+
+    // (4) Replacement cap prevents tag spam (both repeated and distinct paths).
+    let mut spam_calls = 0usize;
+    let repeated_spam = vec![tag.as_str(); 80].join(".");
+    let capped_repeated = native_inline_icons(&repeated_spam, |_| {
+        spam_calls += 1;
+        Some(5)
+    });
+    assert_eq!(spam_calls, 1);
+    assert_eq!(capped_repeated.matches("<IMG CLASS=icon SRC=[0xc000005]>").count(), 64);
+    assert_eq!(capped_repeated.matches('.').count(), 79);
+
+    let mut distinct_calls = 0usize;
+    let distinct_spam = (0..80usize)
+        .map(|i| format!("{INLINE_ICON_HEAD}data/dmrun-rsc/icon-{i:032x}.png{INLINE_ICON_TAIL}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let capped_distinct = native_inline_icons(&distinct_spam, |_| {
+        distinct_calls += 1;
+        Some(distinct_calls as u32)
+    });
+    assert_eq!(distinct_calls, 64);
+    assert_eq!(capped_distinct.matches("<IMG CLASS=icon SRC=").count(), 64);
+    assert_eq!(capped_distinct.matches(',').count(), 79);
+}
+
+#[test]
 fn nullspace_eye_still_receives_private_screen_edits_and_map_removals() {
     let (_root, mut vm) = room();
     let (client, rx) = connect(&mut vm, "owner");
@@ -1098,6 +1200,18 @@ fn stock_png_icon_slot_is_announced_before_its_screen_appearance() {
         }
     }
     assert!(definition.is_some());
+}
+
+#[test]
+fn an_area_overlay_stays_out_of_the_tiles_under_it() {
+    let (_root, mut vm) = open_room("/client/proc/rain()\n    var/area/A = mob.loc.loc\n    A.overlays += image('equipment.dmi', \"badge\")");
+    let (client, rx) = connect(&mut vm, "wet");
+    view(&mut vm, client, &rx);
+    vm.call_proc(Value::Ref(client), "rain", vec![], Value::Null).unwrap();
+    let frames = view(&mut vm, client, &rx);
+    assert_eq!(kinds(&frames), [241]);
+    let looks = drawn(&frames);
+    assert_eq!((looks.len(), looks.values().filter(|look| look.layers[0].len() == 1).count()), (2, 1));
 }
 
 #[test]
@@ -2184,7 +2298,7 @@ fn open_room(extra: &str) -> (tempfile::TempDir, Vm) {
 "#))
 }
 
-fn room_from(source: &str) -> (tempfile::TempDir, Vm) {
+pub(super) fn room_from(source: &str) -> (tempfile::TempDir, Vm) {
     let root = tempfile::tempdir().unwrap();
     let dme = root.path().join("room.dme");
     std::fs::write(
@@ -2389,9 +2503,14 @@ fn client_settings_report_the_mouse_hooks_and_command_the_world_defines() {
             "0100010100010000010000000421e001",
         ),
         ("/client/show_popup_menus = 0", "00000101000100000100000000210010"),
+        ("/client/preload_rsc = 0", "00000101000101000100000000290000"),
+        ("/client/preload_rsc = null", "00000101000101000100000000290000"),
+        ("/client/preload_rsc = 1", "00000101000100000100000000210000"),
+        ("/client/preload_rsc = 2", "00000101000100010100000000310000"),
+        ("/client/preload_rsc = \"http://127.0.0.1:9/a.zip\"", "00000101000101000100000000290000"),
     ] {
         let (_root, vm) = hook_room(hooks);
-        let settings = crate::byond_native::client_settings(1, 0, vm.native_client_caps());
+        let settings = crate::byond_native::client_settings(1, 0, vm.native_client_caps(), "");
         assert_eq!(hex(&settings[..16]), head, "{hooks}");
     }
 }
@@ -2413,11 +2532,103 @@ fn runtime_show_popup_menus_resends_client_settings() {
 }
 
 #[test]
+fn a_resource_package_url_set_at_runtime_reaches_the_client() {
+    // DD 516.1689: a new URL or its removal resends the record, the same URL does not.
+    let (_root, mut vm) = hook_room("/client/New()\n    preload_rsc = \"http://127.0.0.1:9/a.zip\"\n    return ..()");
+    let (client, rx) = connect(&mut vm, "package");
+    let packages = |frames: Vec<(u16, Vec<u8>)>| -> Vec<String> {
+        frames.into_iter().filter(|(t, _)| *t == crate::byond_native::T_CLIENT_SETTINGS).map(|(_, b)| {
+            assert_eq!(hex(&b[..16]), "00000101000100000000000000210000");
+            String::from_utf8(b[22..].split(|&c| c == 0).next().unwrap().to_vec()).unwrap()
+        }).collect()
+    };
+    assert_eq!(packages(view(&mut vm, client, &rx)), ["http://127.0.0.1:9/a.zip"]);
+    for (value, sent) in [
+        (Value::str("http://127.0.0.1:9/a.zip"), &[][..]),
+        (Value::str("http://127.0.0.1:9/b.zip"), &["http://127.0.0.1:9/b.zip"][..]),
+        (Value::Num(0.), &[""][..]),
+    ] {
+        vm.set_var(&Value::Ref(client), "preload_rsc", value).unwrap();
+        assert_eq!(packages(view(&mut vm, client, &rx)), sent);
+    }
+}
+
+#[test]
 fn compiled_show_popup_menus_is_not_resent_after_login() {
     let (_root, mut vm) = hook_room("/client/show_popup_menus = 0");
     let (client, rx) = connect(&mut vm, "popup");
     let frames = view(&mut vm, client, &rx);
     assert!(!frames.iter().any(|(t, _)| *t == crate::byond_native::T_CLIENT_SETTINGS));
+}
+
+#[test]
+fn preload_rsc_url_validation_sanitizes_invalid_urls_and_keeps_https() {
+    assert_eq!(validate_preload_rsc_url("file:///etc/passwd"), "");
+    assert_eq!(validate_preload_rsc_url(r"\\host\share\pkg.zip"), "");
+    assert_eq!(validate_preload_rsc_url("https://cdn.example.com/a.zip\r\nX-Injected: 1"), "");
+    assert_eq!(validate_preload_rsc_url(&format!("https://cdn.example.com/{}", "a".repeat(4096))), "");
+    assert_eq!(
+        validate_preload_rsc_url("https://cdn.example.com/pkg.zip"),
+        "https://cdn.example.com/pkg.zip"
+    );
+
+    let (_root, mut vm) = hook_room("");
+    let (client, rx) = connect(&mut vm, "validate");
+    let packages = |frames: Vec<(u16, Vec<u8>)>| -> Vec<String> {
+        frames
+            .into_iter()
+            .filter(|(t, _)| *t == crate::byond_native::T_CLIENT_SETTINGS)
+            .map(|(_, b)| String::from_utf8(b[22..].split(|&c| c == 0).next().unwrap().to_vec()).unwrap())
+            .collect()
+    };
+    assert!(packages(view(&mut vm, client, &rx)).is_empty());
+
+    for invalid in [
+        "file:///etc/passwd",
+        r"\\host\share\pkg.zip",
+        "https://cdn.example.com/a.zip\r\nX-Bad: 1",
+    ] {
+        vm.set_var(&Value::Ref(client), "preload_rsc", Value::str(invalid)).unwrap();
+        assert!(packages(view(&mut vm, client, &rx)).is_empty(), "invalid URL should stay empty: {invalid:?}");
+    }
+
+    vm.set_var(&Value::Ref(client), "preload_rsc", Value::str("https://cdn.example.com/pkg.zip")).unwrap();
+    assert_eq!(packages(view(&mut vm, client, &rx)), ["https://cdn.example.com/pkg.zip"]);
+
+    // Replacing a valid URL with an invalid URL clears it to "".
+    vm.set_var(&Value::Ref(client), "preload_rsc", Value::str("file:///etc/passwd")).unwrap();
+    assert_eq!(packages(view(&mut vm, client, &rx)), [""]);
+}
+
+#[test]
+fn compiled_preload_rsc_url_is_not_resent_redundantly_post_ready() {
+    let (_root, mut vm) = hook_room("/client/preload_rsc = \"https://cdn.example.com/pkg.zip\"");
+    assert_eq!(vm.native_client_caps().resources, crate::byond_native::ResourceLoading::OnDemand);
+    assert_eq!(vm.native_compiled_resource_package(), "https://cdn.example.com/pkg.zip");
+
+    let (client, rx) = connect(&mut vm, "compiled");
+    let packages = |frames: Vec<(u16, Vec<u8>)>| -> Vec<String> {
+        frames
+            .into_iter()
+            .filter(|(t, _)| *t == crate::byond_native::T_CLIENT_SETTINGS)
+            .map(|(_, b)| String::from_utf8(b[22..].split(|&c| c == 0).next().unwrap().to_vec()).unwrap())
+            .collect()
+    };
+    // Already advertised in initial pre-READY Msg 59; must not be resent post-READY.
+    assert!(packages(view(&mut vm, client, &rx)).is_empty());
+
+    // Changing at runtime resends only when the validated URL actually changes.
+    vm.set_var(&Value::Ref(client), "preload_rsc", Value::str("https://cdn.example.com/v2.zip")).unwrap();
+    assert_eq!(packages(view(&mut vm, client, &rx)), ["https://cdn.example.com/v2.zip"]);
+    vm.set_var(&Value::Ref(client), "preload_rsc", Value::Num(0.)).unwrap();
+    assert_eq!(packages(view(&mut vm, client, &rx)), [""]);
+
+    // If /client/New() clears a compiled preload_rsc URL, the first post-READY view clears it.
+    let (_root, mut vm) = hook_room(
+        "/client/preload_rsc = \"https://cdn.example.com/pkg.zip\"\n/client/New()\n    preload_rsc = 0\n    return ..()",
+    );
+    let (client, rx) = connect(&mut vm, "cleared");
+    assert_eq!(packages(view(&mut vm, client, &rx)), [""]);
 }
 
 fn hook_room(hooks: &str) -> (tempfile::TempDir, Vm) {
@@ -3043,6 +3254,134 @@ fn step_offsets_and_animations_keep_raw_pixel_offsets_without_folding_or_snappin
     vm.set_var(&Value::Ref(stepped), "step_y", Value::Num(0.)).unwrap();
     let frames = view(&mut vm, client, &rx);
     assert_eq!(sec(&frames, sid, 7), Some(streams::tests::bytes("0000000000000042")));
+}
+
+struct Eye {
+    _root: tempfile::TempDir,
+    vm: Vm,
+    client: ObjId,
+    rx: Receiver<WsPayload>,
+}
+
+impl Eye {
+    /// The room DreamDaemon 516.1689 was recorded in.
+    fn new() -> Self {
+        let (_root, mut vm) = room_from(r#"
+/client/authenticate = 0
+/world
+    maxx = 40
+    maxy = 40
+    view = 4
+/turf/icon = 'equipment.dmi'
+/mob/icon = 'equipment.dmi'
+/obj/car/icon = 'equipment.dmi'
+/mob/Login()
+    ..()
+    loc = locate(15, 11, 1)
+/client/proc/hide()
+    mob.invisibility = 61
+/client/proc/enter()
+    mob.loc = new /obj/car(mob.loc)
+/client/proc/trailer()
+    var/obj/car/C = mob.loc
+    C.loc = new /obj/car(C.loc)
+/client/proc/look(x)
+    pixel_x = x
+/client/proc/slide()
+    pixel_x = 12
+    pixel_y = 3
+    animate(src, pixel_x = 20, pixel_y = 5, time = 0.5, flags = ANIMATION_PARALLEL | ANIMATION_CONTINUE)
+/client/proc/blink()
+    animate(mob, pixel_x = 6, time = 0.5)
+"#);
+        let (client, rx) = connect(&mut vm, "driver");
+        let mut eye = Self { _root, vm, client, rx };
+        eye.see();
+        eye
+    }
+
+    fn see(&mut self) -> Vec<(u16, Vec<u8>)> {
+        view(&mut self.vm, self.client, &self.rx)
+    }
+
+    fn after(&mut self, name: &str, args: &[f32]) -> Vec<(u16, Vec<u8>)> {
+        let args = args.iter().map(|&n| (None, Value::Num(n))).collect();
+        self.vm.call_proc(Value::Ref(self.client), name, args, Value::Null).unwrap();
+        self.see()
+    }
+
+    fn mob(&self) -> ObjId {
+        self.vm.client_mob(self.client).unwrap()
+    }
+}
+
+fn body(frames: &[(u16, Vec<u8>)], kind: u16) -> String {
+    hex(&frames.iter().find(|f| f.0 == kind).unwrap_or_else(|| panic!("no {kind}")).1)
+}
+
+#[test]
+fn the_camera_follows_a_player_who_cannot_see_themselves() {
+    let mut eye = Eye::new();
+    let mob = eye.mob();
+    let me = wire(&eye.vm, eye.client, mob);
+    let hidden = eye.after("hide", &[]);
+    assert!(body(&hidden, 7).starts_with(&format!("010000000001{}", hex(&me.to_le_bytes()))));
+    assert!(hidden.iter().any(|(kind, look)| *kind == T_APPEARANCE && hex(look).ends_with("00043d")));
+    step(&mut eye.vm, mob, 1, 0);
+    let walked = eye.see();
+    assert!(body(&walked, 7).starts_with("0b0f000f00"));
+    assert_eq!(positioned_ids(&walked), [me]);
+}
+
+#[test]
+fn the_camera_sits_in_the_outermost_thing_a_player_is_inside() {
+    let mut eye = Eye::new();
+    let mob = eye.mob();
+    let frames = eye.after("enter", &[]);
+    let car = eye.vm.obj(mob).unwrap().loc.unwrap();
+    let seat = |eye: &Eye, id| format!("070e000e000a000a000002{}03", hex(&wire(&eye.vm, eye.client, id).to_le_bytes()));
+    assert!(body(&frames, 7).starts_with(&seat(&eye, car)));
+    let frames = eye.after("trailer", &[]);
+    let trailer = eye.vm.obj(car).unwrap().loc.unwrap();
+    assert!(body(&frames, 7).starts_with(&seat(&eye, trailer)));
+}
+
+#[test]
+fn a_client_pixel_offset_moves_the_camera_and_widens_the_view() {
+    let mut eye = Eye::new();
+    let frames = eye.after("look", &[10.]);
+    assert_eq!(body(&frames, 62), "28002800160015000e000d00090009000200020003000200");
+    let camera = body(&frames, 7);
+    assert!(camera.starts_with("870e000e000a000a00"), "{camera}");
+    assert!(camera.ends_with("300a0000000a000000000000000000000000000000000000"));
+    // One tile too wide stays, more than that goes back.
+    assert!(!eye.after("look", &[0.]).iter().any(|f| f.0 == 62));
+    eye.after("look", &[70.]);
+    let frames = eye.after("look", &[0.]);
+    assert_eq!(body(&frames, 62), "28002800150015000d000d00090009000200020002000200");
+}
+
+#[test]
+fn a_client_offset_animates_from_the_moment_it_is_set() {
+    let mut eye = Eye::new();
+    let frames = eye.after("slide", &[]);
+    assert_eq!(body(&frames, 62), "28002800160016000e000e00090009000200020003000300");
+    let camera = body(&frames, 7);
+    assert!(camera.contains("301400050014000500"), "{camera}");
+    let sent = body(&frames, 240);
+    assert!(sent.starts_with("05000000000000000000000101"));
+    assert!(sent.ends_with("0000003f010000000000010000000000"), "{sent}");
+    let mut offsets: Vec<_> = frames.iter().filter(|(kind, look)| *kind == T_APPEARANCE && look[4..].starts_with(b"client\0"))
+        .map(|(_, look)| hex(&look[look.len() - 9..])).collect();
+    offsets.sort();
+    assert_eq!(offsets, ["080c00030000000000", "081400050000000000"]);
+}
+
+#[test]
+fn a_one_tick_animation_reaches_the_client_before_it_is_over() {
+    let mut eye = Eye::new();
+    let packets = packets(&eye.after("blink", &[]));
+    assert_eq!((packets.len(), packets[0].elapsed_ds), (1, 0.));
 }
 
 #[test]
@@ -3913,4 +4252,39 @@ fn strict_los_restricts_atom_questions_to_view_unless_world_verb_covers_kind() {
     assert!(!names2.contains(&"far box".to_string()));
     assert_eq!(ask2(&mut vm2, 45, 1, "far-mob")[0], 2);
     assert_eq!(ask2(&mut vm2, 45, 2, "far-box"), NOTHING);
+}
+
+#[test]
+fn native_map_layout_reads_world_format_and_icon_size_and_validates_format() {
+    let (_root, mut vm) = room_from(
+        r#"
+/world
+    maxx = 1
+    maxy = 1
+    map_format = SIDE_MAP
+    icon_size = "48x32"
+"#,
+    );
+    let layout = vm.native_map_layout();
+    assert_eq!(layout.icon_size, (48, 32));
+    assert_eq!(layout.format, 2);
+
+    for (raw, expected) in [
+        (0.0, 0u16),
+        (1.0, 1u16),
+        (2.0, 2u16),
+        (0x8000 as f32, 0x8000u16),
+        (0x8002 as f32, 0x8002u16),
+        (-1.0, 0u16),
+        (-32768.0, 0u16),
+        (3.0, 0u16),
+        (4.0, 0u16),
+        (0x8003 as f32, 0u16),
+        (0x10000 as f32, 0u16),
+    ] {
+        vm.gc_assign_own_sym(vm.world, sym::MAP_FORMAT, Value::Num(raw));
+        let layout = vm.native_map_layout();
+        assert_eq!(layout.icon_size, (48, 32), "raw={raw}");
+        assert_eq!(layout.format, expected, "raw={raw}");
+    }
 }

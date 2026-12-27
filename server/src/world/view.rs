@@ -25,11 +25,12 @@ const SEE_TURFS: i32 = 1 << 4;
 const SEE_SELF: i32 = 1 << 5;
 const SEE_THRU: i32 = 1 << 9;
 const BLIND_OVERRIDE_MASK: i32 = SEE_MOBS | SEE_OBJS | SEE_TURFS | SEE_SELF;
-// Small views retain the original 16-tile margin. Long-range scopes can pan
-// by twice the viewport on either axis. Bound the extra LOS work even for
-// very large views or malformed animation endpoints.
+const MAX_EYE_PIXEL_TILE_SHIFT: i32 = 16;
+/// A scope may pan by up to two view widths. Keep the combined sight
+/// radius bounded even when the view itself is large (up to radius 30).
 fn eye_shift_limit(radius: i32) -> i32 {
-    (2 * (2 * radius + 1)).clamp(16, 48)
+    const MAX_SIGHT_RADIUS: i32 = 48;
+    (2 * (2 * radius + 1)).min(MAX_SIGHT_RADIUS - radius).max(MAX_EYE_PIXEL_TILE_SHIFT)
 }
 /// Sub-tile camera shake deadzone (1/4 tile = 8 px on 32×32 tiles): ignores
 /// tiny gun-recoil kicks for PVS/LOS expansion so shooting does not thrash
@@ -3113,11 +3114,13 @@ impl Vm {
         }
     }
 
-    /// Tiles the view slides past its radius while the client's pixel offset moves it.
-    pub(super) fn client_view_shift(&self, client: ObjId) -> [u16; 2] {
-        let view_now = self.caches.view_time.unwrap_or(self.time);
-        let (min_dx, max_dx, min_dy, max_dy) = self.client_eye_tile_shift(client, self.world_icon_size(), view_now);
-        [min_dx.abs().max(max_dx.abs()) as u16, min_dy.abs().max(max_dy.abs()) as u16]
+    /// Tiles the client's pixel offset uncovers to the left, bottom, right and top.
+    pub(super) fn client_pixel_reach(&self, client: ObjId) -> [u16; 4] {
+        let (width, height) = self.world_icon_size();
+        let (min_x, max_x, min_y, max_y) = self.client_eye_pixel_range(client, self.caches.view_time.unwrap_or(self.time));
+        [(-min_x, width), (-min_y, height), (max_x, width), (max_y, height)].map(|(pixels, icon)| {
+            (pixels / f32::from(icon.max(1))).ceil().clamp(0.0, MAX_EYE_PIXEL_TILE_SHIFT as f32) as u16
+        })
     }
 
     pub(super) fn client_map(&self, client: ObjId) -> Option<ClientMap> {
@@ -4190,8 +4193,9 @@ impl Vm {
         (json.len() <= MAX_CLIENT_ANIM_BYTES).then_some(json)
     }
 
-    pub(super) fn client_eye_tile_shift(&self, client: ObjId, icon_size: (u16, u16), now: f32) -> (i32, i32, i32, i32) {
-        let Some(c) = self.obj(client) else { return (0, 0, 0, 0) };
+    /// Lowest and highest x, then y, of the client's pixel offset while its animations run.
+    fn client_eye_pixel_range(&self, client: ObjId, now: f32) -> (f32, f32, f32, f32) {
+        let Some(c) = self.obj(client) else { return (0.0, 0.0, 0.0, 0.0) };
         let num = |k: Sym| c.vars.get_sym(k).and_then(Value::as_num).filter(|n| n.is_finite()).unwrap_or(0.0);
         let (mut x_min, mut x_max) = { let v = num(sym::PIXEL_X); (v, v) };
         let (mut w_min, mut w_max) = { let v = num(sym::PIXEL_W); (v, v) };
@@ -4219,17 +4223,28 @@ impl Vm {
                 }
             }
         }
-        let total_min_x = (x_min + w_min).min(0.0);
-        let total_max_x = (x_max + w_max).max(0.0);
-        let total_min_y = (y_min + z_min).min(0.0);
-        let total_max_y = (y_max + z_max).max(0.0);
+        ((x_min + w_min).min(0.0), (x_max + w_max).max(0.0), (y_min + z_min).min(0.0), (y_max + z_max).max(0.0))
+    }
+
+    pub(super) fn client_eye_tile_shift(&self, client: ObjId, icon_size: (u16, u16), now: f32) -> (i32, i32, i32, i32) {
+        let (total_min_x, total_max_x, total_min_y, total_max_y) = self.client_eye_pixel_range(client, now);
         if total_min_x == 0.0 && total_max_x == 0.0 && total_min_y == 0.0 && total_max_y == 0.0 {
             return (0, 0, 0, 0);
         }
         let iw = f32::from(icon_size.0.max(1));
         let ih = f32::from(icon_size.1.max(1));
-        let (rx, ry) = self.client_view_extent(client);
-        let (max_x, max_y) = (eye_shift_limit(rx), eye_shift_limit(ry));
+        // Only DMRun view streams can use the extra rows. DreamSeeker's
+        // grid window has a separate sizing policy. Avoid another extent
+        // lookup for camera shake and offsets within the existing margin.
+        let limit = MAX_EYE_PIXEL_TILE_SHIFT;
+        let long_pan = total_max_x.max(-total_min_x) > iw * limit as f32
+            || total_max_y.max(-total_min_y) > ih * limit as f32;
+        let (max_x, max_y) = if long_pan && self.clients.get(&client).is_some_and(|c| c.native.is_none()) {
+            let (rx, ry) = self.client_view_extent(client);
+            (eye_shift_limit(rx), eye_shift_limit(ry))
+        } else {
+            (limit, limit)
+        };
         let dead_x = iw * EYE_PIXEL_SHIFT_DEADZONE_FRAC;
         let dead_y = ih * EYE_PIXEL_SHIFT_DEADZONE_FRAC;
         let min_dx = if total_min_x >= -dead_x {

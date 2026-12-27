@@ -8,6 +8,9 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $out = (New-Item -ItemType Directory -Force -Path $OutputDir).FullName
+if (Test-Path -LiteralPath (Join-Path $out 'dreamdaemon.exe')) {
+    throw 'Build the worker in a separate directory, outside the BYOND installation'
+}
 $json = (Resolve-Path -LiteralPath $JsonInclude).Path
 $ByondInclude = (Resolve-Path -LiteralPath $ByondInclude).Path
 $header = Get-Content -Raw -LiteralPath (Join-Path $ByondInclude 'byondapi.h')

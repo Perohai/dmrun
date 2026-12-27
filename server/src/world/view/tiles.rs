@@ -680,6 +680,9 @@ impl Tiles {
             // attaching/detaching doesn't necessarily change the child.
             if o.has_vis_locs
                 && o.vars.get_sym(sym::LAYER).and_then(Value::as_num).is_some_and(|l| l < 0.0)
+                // VIS_HIDE suppresses the visual copy, so the original must stay.
+                && o.vars.get_sym(sym::VIS_FLAGS).and_then(Value::as_num)
+                    .is_none_or(|flags| flags as i32 & crate::appearance::VIS_HIDE == 0)
                 && vm.vis_locs_lists.get(&id).is_some_and(|parents| !parents.borrow().items.is_empty())
             {
                 continue;

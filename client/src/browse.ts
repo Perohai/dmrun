@@ -454,6 +454,11 @@ window.cef_to_byond = function (url) {
   var seq = dmrunGeometryRequest(url);
   parent.postMessage({ dmrunCall: url, generation: window.__dmrunDocument, ...(seq && { geometrySequence: seq }) }, '*');
   dmrunSubMapTracker.onWinset(url);
+  // A title screen can announce that its callbacks exist while its media
+  // frame is still loading. Wait for the script queue before releasing output.
+  if (window.__dmrunTitle && /^byond:\\/\\/\\?/i.test(url) && /[?;&]titleReady=(?:1|true)(?:[;&]|$)/i.test(url)) {
+    dmrunDocumentReady();
+  }
 };
 if (window.__dmrunOverlay) window.addEventListener('keydown', function (e) {
   if (e.key !== 'Escape' || e.repeat || e.isComposing || e.keyCode === 229 || e.ctrlKey || e.altKey || e.shiftKey || e.metaKey) return;
@@ -1309,23 +1314,54 @@ window.addEventListener('unhandledrejection', function (e) {
   dmrunReportError('unhandled rejection: ' + String(r && r.message || r),
     r && (r.fileName || r.sourceURL) || '', r && r.lineNumber || 0, r && r.columnNumber || 0, r);
 });
-// External classic scripts can send BYOND commands via location, just like
-// inline scripts. Keep their source order and URLs when rewriting navigation.
+// Rewrite navigation in external classic scripts. Queue deferred loads
+// separately so later ordinary scripts and native deferred scripts can
+// initialize their dependencies first.
 var dmrunScripts = Promise.resolve();
-var dmrunLobbyParsed;
-var dmrunFinishLobbyParse;
+var dmrunDocumentReady;
 (function () {
   var rewrite = ${REWRITE_NAVIGATION};
-  window.__dmrunLoadScript = function (src, charset, deferLobby) {
+  var deferred = [];
+  var deferredFlushed = false;
+  var readyPending = false;
+  var readySent = false;
+  dmrunDocumentReady = function () {
+    if (readySent) return;
+    if (!deferredFlushed) {
+      readyPending = true;
+      return;
+    }
+    var current = dmrunScripts;
+    current.then(function () {
+      if (dmrunScripts !== current) return dmrunDocumentReady();
+      if (readySent) return;
+      readySent = true;
+      parent.postMessage({ dmrunDocumentLoaded: window.__dmrunDocument }, '*');
+    });
+  };
+  window.__dmrunFlushDeferred = function () {
+    if (deferredFlushed) return;
+    deferredFlushed = true;
+    for (var load of deferred.splice(0)) load();
+    if (readyPending) {
+      readyPending = false;
+      dmrunDocumentReady();
+    }
+  };
+  if (document.readyState === 'interactive' || document.readyState === 'complete') {
+    Promise.resolve().then(window.__dmrunFlushDeferred);
+  } else {
+    document.addEventListener('DOMContentLoaded', window.__dmrunFlushDeferred, { once: true });
+  }
+  window.addEventListener('load', function () {
+    window.__dmrunFlushDeferred();
+    dmrunDocumentReady();
+  }, { once: true });
+  window.__dmrunLoadScript = function (src, charset, defer) {
     var url = new URL(src, document.baseURI).href;
-    // A title script captures DOM nodes at top level. Even a cached response
-    // must wait until the parser has created the buttons and progress bar.
-    if (deferLobby && !dmrunLobbyParsed) {
-      dmrunLobbyParsed = new Promise(function (resolve) {
-        dmrunFinishLobbyParse = resolve;
-        document.addEventListener('DOMContentLoaded', resolve, { once: true });
-      });
-      dmrunLobbyParsed.then(dmrunDocumentReady);
+    if (defer && !deferredFlushed) {
+      deferred.push(function () { window.__dmrunLoadScript(url, charset); });
+      return;
     }
     dmrunScripts = dmrunScripts.then(async function () {
       var source;
@@ -1336,7 +1372,6 @@ var dmrunFinishLobbyParse;
       } catch (error) {
         dmrunReportError('Could not read script for navigation rewriting: ' + error.message, '', 0, 0, error, url);
       }
-      if (deferLobby) await dmrunLobbyParsed;
       var script = document.createElement('script');
       if (charset) script.charset = charset;
       if (source !== undefined) {
@@ -1465,17 +1500,6 @@ window.__dmrunSeen = {};
     return result;
   };
 })();
-// The lobby can receive output as soon as its deferred callbacks exist.
-// Waiting for window.load also waits for background art and video frames.
-var dmrunReadySent = false;
-function dmrunDocumentReady() {
-  dmrunScripts.then(function () {
-    if (dmrunReadySent) return;
-    dmrunReadySent = true;
-    parent.postMessage({ dmrunDocumentLoaded: window.__dmrunDocument }, '*');
-  });
-}
-window.addEventListener('load', dmrunDocumentReady, { once: true });
 function bridgeUrl(url) {
   var u = String(url).trim();
   if (/^byond:\\/\\//i.test(u)) return 'byond://' + u.slice(8);
@@ -2519,7 +2543,6 @@ export function startIframeMoveDrag(options: IframeMoveDragOptions): IframeMoveD
 }
 
 export interface Win {
-  /** Browser control name, when known to the host. */
   id?: string;
   box: HTMLDivElement;
   frame: HTMLIFrameElement;
@@ -2707,7 +2730,9 @@ export function prepareDocument(
   // Relative URLs (browse_rsc'd assets) resolve against the server's cache.
   const origin = typeof location !== 'undefined' ? location.origin : 'http://127.0.0.1';
   const ids = JSON.stringify(browserIds ?? null).replace(/</g, '\\u003c');
+  const title = /(?:^|\.)(?:nova_)?title_browser$/i.test(w?.id ?? '');
   const box = w ? `<script>
+window.__dmrunTitle=${title};
 window.__dmrunBox=${JSON.stringify(geometry ?? windowBox(w))};
 window.__dmrunTgui=${!!w.selfManaged};
 window.__dmrunOverlay=${!!w.overlay};
@@ -2724,11 +2749,7 @@ addEventListener('message', function(e) {
 });
 </script>`;
   const head = `<base href="${origin}${cachePath}"><style>html{-webkit-font-smoothing:antialiased}</style><script>window.__dmrunDocument=${generation}</script>${box}${tooltip}${BRIDGE}`;
-  const lobby = /(?:^|\.)(?:nova_)?title_browser$/i.test(w?.id ?? '');
-  html = rewriteBrowseScripts(html, origin + cachePath, lobby);
-  // A background frame can stall the document's load events. At the end of
-  // the markup even a hot-cache title script can safely bind all controls.
-  if (lobby) html += '<script>if (window.dmrunFinishLobbyParse) window.dmrunFinishLobbyParse()</script>';
+  html = rewriteBrowseScripts(html, origin + cachePath, title);
   // tgui's helpers only talk to the game when served from BYOND's local
   // web server; our bridge stands in for it.
   html = html.replace('location.hostname==="127.0.0.1"', 'true');
@@ -2740,7 +2761,7 @@ addEventListener('message', function(e) {
   return /<head\b[^>]*>/i.test(html) ? html.replace(/<head\b[^>]*>/i, (m) => m + head) : head + html;
 }
 
-function rewriteBrowseScripts(html: string, base: string, lobby: boolean): string {
+function rewriteBrowseScripts(html: string, base: string, title: boolean): string {
   const scripts = /<!--[\s\S]*?-->|<(style|textarea|title)\b[^>]*>[\s\S]*?<\/\1\s*>|<script\b((?:[^"'<>]|"[^"]*"|'[^']*')*)>([\s\S]*?)<\/script\s*>/gi;
   return html.replace(scripts, (full, _raw, attrs: string | undefined, body: string | undefined) => {
     if (attrs === undefined) return full;
@@ -2761,15 +2782,14 @@ function rewriteBrowseScripts(html: string, base: string, lobby: boolean): strin
       return full;
     }
     const localCache = url.origin === new URL(base).origin && url.pathname.startsWith(serverPath('/cache/'));
-    // tg-based games publish title_screen.js under a content hash. The
-    // window and local cache identify it even when the name is opaque.
-    const deferLobby = lobby && localCache && attributes.has('defer') &&
-      !attributes.has('async') && !attributes.has('nomodule');
-    // The Goon asset pipeline can append a content hash to the filename.
+    const deferred = attributes.has('defer') && !attributes.has('async') && !attributes.has('nomodule');
+    // Title screens can publish scripts under a content hash. Only extend
+    // the rewrite to their own cached, deferred classic scripts.
     if (classic && !attributes.has('integrity') && /^https?:$/.test(url.protocol) &&
-        (deferLobby || /\/(?:browserOutput|errorHandler|tooltip)(?:[.-][\da-f]{6,})?\.js$/i.test(url.pathname))) {
+        ((title && localCache && deferred) ||
+         /\/(?:browserOutput|errorHandler|tooltip)(?:[.-][\da-f]{6,})?\.js$/i.test(url.pathname))) {
       const args = JSON.stringify([url.href, attributes.get('charset') ?? '']).slice(1, -1).replace(/</g, '\\u003c');
-      return '<script>window.__dmrunLoadScript(' + args + (deferLobby ? ',true' : '') + ')</script>';
+      return '<script>window.__dmrunLoadScript(' + args + (deferred ? ',true' : '') + ')</script>';
     }
     return localCache && !attributes.has('crossorigin')
       ? '<script crossorigin="anonymous"' + attrs + '>' + body + '</script>'

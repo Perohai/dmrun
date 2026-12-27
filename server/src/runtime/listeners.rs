@@ -57,19 +57,14 @@ pub(super) fn start(
         let (rx, ry) = vm.world_view_extent();
         let dimensions = [vm.maxx, vm.maxy, rx, ry].map(|v| v.clamp(0, i32::from(u16::MAX)) as u16);
         let [mx, my, rx, ry] = dimensions;
-        let view = world::native_view::encode_view_resize(mx, my, rx, ry, 1);
+        let view = world::native_view::encode_view_resize(mx, my, rx, ry, [1; 4]);
         let world_hub = match vm.get_var(&value::Value::Ref(vm.world), "hub") {
             Ok(value::Value::Text(text)) => text.flat().to_string(),
             _ => String::new(),
         };
-        let icon_size = match vm.get_var(&value::Value::Ref(vm.world), "icon_size") {
-            Ok(value::Value::Num(n)) if n >= 1.0 => {
-                n.round().clamp(1.0, f32::from(u16::MAX)) as u16
-            }
-            _ => 32,
-        };
         let tick_ms = (vm.tick_lag() * 100.0).round().clamp(1.0, u32::MAX as f32) as u32;
         let caps = vm.native_client_caps();
+        let initial_package = vm.native_compiled_resource_package();
         byond_native::spawn(
             (bind_ip, port).into(),
             tx.clone(),
@@ -81,8 +76,9 @@ pub(super) fn start(
             world_hub,
             byond_topic_port == Some(port),
             tick_ms,
-            icon_size,
+            vm.native_map_layout(),
             caps,
+            initial_package,
         )?;
         if byond_topic_port == Some(port) {
             eprintln!("[net] BYOND world.Topic shares native port {port}");

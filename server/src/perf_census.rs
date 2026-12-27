@@ -242,6 +242,7 @@ impl Census {
         for list in vm
             .list_refs
             .borrow()
+            .lists()
             .values()
             .filter_map(|list| list.upgrade())
         {
@@ -479,7 +480,8 @@ pub(crate) fn dump(vm: &Vm) {
         + map_bytes(&vm.vis_image_holders)
         + map_bytes(&vm.areas)
         + map_bytes(&vm.tags)
-        + map_bytes(&vm.list_refs.borrow())
+        + map_bytes(vm.list_refs.borrow().lists())
+        + map_bytes(vm.list_refs.borrow().numbers())
         + map_bytes(&vm.str_cache)
         + map_bytes(&vm.tpl_cache)
         + vm.world_by_kind.iter().map(|c| c.approx_bytes()).sum::<usize>();
@@ -489,7 +491,8 @@ pub(crate) fn dump(vm: &Vm) {
         + map_bytes(&vm.ext.regexes)
         + map_bytes(&vm.ext.generators)
         + map_bytes(&vm.ext.bound_locs)
-        + map_bytes(&vm.ext.animations);
+        + map_bytes(&vm.ext.animations)
+        + map_bytes(&vm.ext.chains);
     eprintln!(
         "[heap-extra] caches_mib={:.2} vm_tables_mib={:.2} ext_mib={:.2} own_vars_slack_mib={:.2} lazy_empty_in_own={} cprocs={} tree_types={} contents_hist={}/{}/{}/{}/{}",
         mib(caches_bytes), mib(vm_tables_bytes), mib(ext_bytes), mib(own_vars_slack_bytes),

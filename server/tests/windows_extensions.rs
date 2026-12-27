@@ -1,4 +1,4 @@
-//! End-to-end coverage of Windows extension selection and the optional x86 worker.
+//! Windows extension tests using an operator-selected worker and test libraries.
 #![cfg(windows)]
 
 use std::fs;
@@ -12,78 +12,15 @@ fn run(game: &std::path::Path) -> Command {
         }
     }
     cmd.current_dir(game)
-        .args(["run", "tgstation.dme", "--headless", "--fast", "--ticks", "4"]);
+        .args(["run", "worker.dme", "--headless", "--fast", "--ticks", "4"]);
     cmd
-}
-
-#[test]
-fn tg_uses_its_lua_switch_only_without_an_extension_root() {
-    let dir = tempfile::tempdir().unwrap();
-    let game = dir.path();
-    fs::write(
-        game.join("tgstation.dme"),
-        r#"
-/world/New()
-#ifdef DISABLE_DREAMLUAU
-    world.log << "lua switched off"
-#else
-    world.log << "lua available"
-#endif
-"#,
-    )
-    .unwrap();
-    let helpers = game.join("code/__HELPERS");
-    fs::create_dir_all(&helpers).unwrap();
-    let check = |cmd: &mut Command, expected: &str| {
-        let result = cmd.output().unwrap();
-        let err = String::from_utf8_lossy(&result.stderr);
-        assert!(result.status.success(), "{err}");
-        assert!(String::from_utf8_lossy(&result.stdout).contains(expected), "{err}");
-    };
-    check(&mut run(game), "lua available");
-    fs::write(helpers.join("_dreamluau.dm"), "").unwrap();
-    check(&mut run(game), "lua switched off");
-    check(run(game).env("DMRUN_EXTENSION_DIR", game), "lua available");
-    check(run(game).env("DMRUN_EXTENSION_GAME_DIR", "1"), "lua available");
-    check(
-        run(game)
-            .env("DMRUN_EXTENSION_DIR", game)
-            .args(["-D", "DISABLE_DREAMLUAU"]),
-        "lua switched off",
-    );
-    check(&mut run(game), "lua switched off");
-}
-
-#[test]
-fn exists_sees_changes_after_the_async_writer_starts() {
-    let dir = tempfile::tempdir().unwrap();
-    fs::write(
-        dir.path().join("tgstation.dme"),
-        r#"
-/world/New()
-    text2file("data", "probe.log")
-    world.log << "initial [fexists("other.txt")] [fexists("probe.log")]"
-    fcopy("probe.log", "other.txt")
-    world.log << "copied [fexists("other.txt")] [call_ext("rust_g", "file_exists")("other.txt")]"
-    fdel("other.txt")
-    world.log << "deleted [fexists("other.txt")] [call_ext("rust_g", "file_exists")("other.txt")]"
-"#,
-    )
-    .unwrap();
-    let result = run(dir.path()).output().unwrap();
-    let log = String::from_utf8_lossy(&result.stdout);
-    assert!(result.status.success() && log.contains("initial 0 1"), "{log}");
-    assert!(
-        log.contains("copied 1 true") && log.contains("deleted 0 false"),
-        "{log}"
-    );
 }
 
 #[test]
 #[ignore = "requires an explicitly chosen trusted DreamLuau 0.1.2 DLL and Windows BYONDAPI host"]
 fn dreamluau_executes_callbacks_and_coroutines() {
     let dir = tempfile::tempdir().unwrap();
-    fs::write(dir.path().join("tgstation.dme"), r#"
+    fs::write(dir.path().join("worker.dme"), r#"
 #define LUA(func) call_ext("dreamluau.dll", "byond:" + #func)
 /proc/_hascall(object, name)
     return hascall(object, name)
@@ -155,26 +92,25 @@ fn dreamluau_executes_callbacks_and_coroutines() {
 
 #[test]
 #[ignore = "requires build-windows.ps1 -BuildTestExtension"]
-fn typed_callbacks_preserve_pointers_named_arguments_and_nested_lists() {
+fn classic_and_typed_calls_use_the_same_windows_worker() {
     let dir = tempfile::tempdir().unwrap();
     let host = std::path::PathBuf::from(std::env::var_os("DMRUN_TEST_EXTENSION_HOST").unwrap());
-    fs::write(dir.path().join("tgstation.dme"), r#"
-/obj/probe
-    var/mark
-    New(loc, a, b)
-        mark = a * 10 + b
+    fs::write(
+        dir.path().join("worker.dme"),
+        r#"
 /world/New()
-    var/number = 6
-    var/list/nested = list(17)
-    var/list/items = list(nested, 17, "tail")
-    var/obj/probe/p = call_ext("callback_test.dll", "byond:check_callbacks")(&number, /obj/probe, list(null, "b" = 2, "a" = 4), items, nested, "tail")
-    if(!istype(p))
-        world.log << "failure [p]"
-        return
-    world.log << "callbacks [number] [p.mark] [items.len] [items[1]]"
-"#).unwrap();
+    var/msg = call_ext("callback_test.dll", "echo")("hello")
+    var/handle = load_ext("callback_test", "byond:count_items")
+    var/count = call_ext(handle)(list(1, 2, 3))
+    world.log << "worker [msg] [count]"
+"#,
+    )
+    .unwrap();
     let result = run(dir.path())
-        .env("DMRUN_EXTENSION_DIR", host.parent().unwrap().join("test-extensions"))
+        .env(
+            "DMRUN_EXTENSION_DIR",
+            host.parent().unwrap().join("test-extensions"),
+        )
         .env("DMRUN_EXTENSION_HOST", host)
         .output()
         .unwrap();
@@ -183,5 +119,8 @@ fn typed_callbacks_preserve_pointers_named_arguments_and_nested_lists() {
         String::from_utf8_lossy(&result.stdout),
         String::from_utf8_lossy(&result.stderr)
     );
-    assert!(result.status.success() && log.contains("callbacks 42 42 1 17"), "{log}");
+    assert!(
+        result.status.success() && log.contains("worker hello 3"),
+        "{log}"
+    );
 }

@@ -436,6 +436,14 @@ impl OperatorManager {
         }
     }
 
+    pub fn set_handoff_hook(&self, hook: Arc<dyn supervisor::RoundSwapHandoffHook>) {
+        self.supervisor.set_handoff_hook(hook);
+    }
+
+    pub fn is_running(&self, instance_id: &str) -> bool {
+        self.supervisor.is_running(instance_id)
+    }
+
     pub fn managed_child_count(&self) -> usize {
         self.supervisor.managed_child_count()
     }
@@ -446,6 +454,10 @@ impl OperatorManager {
 
     pub fn has_active_deployment_job(&self) -> bool {
         self.supervisor.has_active_deployment_lock()
+    }
+
+    pub fn has_other_active_deployment_job(&self, exclude_id: &str) -> bool {
+        self.supervisor.has_other_active_deployment_lock(exclude_id)
     }
 
     /// Return `(instance_id, boot_epoch_ms)` for every instance with live `/status` telemetry.
@@ -1001,9 +1013,7 @@ impl OperatorManager {
             let Some(current) = self.store.get(&id) else {
                 continue;
             };
-            if current.runtime.pending_deploy
-                || automatic_runtime_sync_blocker(&current.runtime).is_some()
-            {
+            if automatic_runtime_sync_blocker(&current.runtime).is_some() {
                 continue;
             }
             let Some(running_sha) = self.supervisor.running_binary_sha256(&id) else {
@@ -1013,6 +1023,32 @@ impl OperatorManager {
                 continue;
             };
             if staged.sha256 == running_sha {
+                if current.runtime.pending_deploy
+                    && self.supervisor.is_pending_engine_only_idle_plan(&id)
+                {
+                    if self.supervisor.cancel_pending(&id).is_ok() {
+                        self.supervisor.push_studio_log(
+                            &id,
+                            "cancelled queued round-end engine upgrade after rollback to running binary",
+                        );
+                    }
+                }
+                continue;
+            }
+            if current.runtime.pending_deploy {
+                match self
+                    .supervisor
+                    .refresh_pending_engine_binary_locked(&id, staged)
+                {
+                    Ok(true) => armed.push(id),
+                    Ok(false) => {}
+                    Err(err) => {
+                        self.supervisor.push_studio_log(
+                            &id,
+                            format!("refresh staged engine target skipped: {err:#}"),
+                        );
+                    }
+                }
                 continue;
             }
             // Engine-only upgrade: keep the live checkout untouched (`candidate_commit = None`).

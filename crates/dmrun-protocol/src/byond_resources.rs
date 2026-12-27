@@ -17,18 +17,14 @@ const CHUNK: usize = 523_776;
 const NO_TRANSLATION: u32 = u32::MAX;
 pub const RESOURCE_SOUND: u8 = 2;
 pub const RESOURCE_ICON: u8 = 3;
+pub const RESOURCE_FONT: u8 = 14;
 
 pub fn resource_kind_for_path(path: &str) -> Option<u8> {
-    let ext = Path::new(path).extension()?.to_str()?;
-    if ext.eq_ignore_ascii_case("dmi") {
-        Some(RESOURCE_ICON)
-    } else if matches!(
-        ext.to_ascii_lowercase().as_str(),
-        "wav" | "ogg" | "mp3" | "mid" | "midi" | "mod" | "xm" | "s3m" | "it" | "raw"
-    ) {
-        Some(RESOURCE_SOUND)
-    } else {
-        None
+    match Path::new(path).extension()?.to_str()?.to_ascii_lowercase().as_str() {
+        "dmi" => Some(RESOURCE_ICON),
+        "wav" | "ogg" | "mp3" | "mid" | "midi" | "mod" | "xm" | "s3m" | "it" | "raw" => Some(RESOURCE_SOUND),
+        "ttf" | "otf" => Some(RESOURCE_FONT),
+        _ => None,
     }
 }
 
@@ -147,7 +143,7 @@ impl Resources {
             let is_icon = rtype == RESOURCE_ICON;
             let min_len = if is_icon { 8 } else { 1 };
             if header[4] == 1
-                && matches!(rtype, RESOURCE_SOUND | RESOURCE_ICON)
+                && matches!(rtype, RESOURCE_SOUND | RESOURCE_ICON | RESOURCE_FONT)
                 && len <= ICON_LIMIT
                 && len <= SNAPSHOT_LIMIT - size
                 && result.icons.len() < 65535
@@ -360,6 +356,10 @@ impl Resources {
         self.slots.get(name).copied()
     }
 
+    pub fn slot_len(&self, slot: u32) -> Option<u32> {
+        self.icons.get(slot as usize)?.as_ref().map(|icon| icon.len)
+    }
+
     pub fn announcement(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(self.icons.len() * 5);
         for icon in &self.icons {
@@ -374,6 +374,10 @@ impl Resources {
     }
 
     pub fn transfer(&self, request: &[u8]) -> io::Result<Transfer> {
+        self.transfer_with_cache(request, true)
+    }
+
+    pub fn transfer_with_cache(&self, request: &[u8], cache_as_latest: bool) -> io::Result<Transfer> {
         // A repeated single slot is the stock bulk form for one resource.
         let request = match request.split_at_checked(4) {
             Some((slot, repeated)) if slot == repeated => slot,
@@ -396,6 +400,26 @@ impl Resources {
                 ));
             }
             slots.push(slot);
+        }
+        if !cache_as_latest {
+            let cached = {
+                let latest = self.latest.lock().unwrap();
+                latest.as_ref().filter(|last| last.slots == slots).cloned()
+            };
+            if let Some(slot_set) = cached {
+                let mut packed = slot_set.packed.lock().unwrap();
+                let bundle = match packed.as_ref() {
+                    Some(bundle) => Arc::clone(bundle),
+                    None => {
+                        let bundle = self.pack(&slot_set.slots)?;
+                        *packed = Some(Arc::clone(&bundle));
+                        bundle
+                    }
+                };
+                return Ok(Transfer { bundle, next: 1 });
+            }
+            let bundle = self.pack(&slots)?;
+            return Ok(Transfer { bundle, next: 1 });
         }
         let slot_set = {
             let mut latest = self.latest.lock().unwrap();
@@ -548,6 +572,10 @@ impl Transfer {
 
     pub fn is_finished(&self) -> bool {
         (self.next as usize - 1).saturating_mul(CHUNK) >= self.bundle.packed_len as usize
+    }
+
+    pub fn same_bundle(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.bundle, &other.bundle)
     }
 }
 
@@ -937,6 +965,26 @@ mod tests {
         assert!(b.is_finished());
     }
 
+    // Announced by DreamDaemon 516.1689, which goes by the extension alone.
+    #[test]
+    fn fonts_are_announced_for_text_on_the_map() {
+        let dir = tempfile::tempdir().unwrap();
+        let files: [(&str, &[u8], &str); 6] = [
+            ("CAPS.TTF", b"\0\x01\0\0caps", "d60af6ab0e"),
+            ("junk.ttf", b"junk", "c9a7fb300e"),
+            ("one.ttf", b"\0\x01\0\0font", "c56260be0e"),
+            ("three.ttf", b"OTTOfont2", "2a3c07290e"),
+            ("two.otf", b"OTTOfont", "4c0729ec0e"),
+            ("web.woff", b"wOFFfont", ""),
+        ];
+        for (name, bytes, _) in files {
+            std::fs::write(dir.path().join(name), bytes).unwrap();
+        }
+        let resources = Resources::from_sources(dir.path(), files.map(|(name, ..)| name.into()).to_vec()).unwrap();
+        let announced: String = resources.announcement().iter().map(|byte| format!("{byte:02x}")).collect();
+        assert_eq!(announced, files.map(|(.., record)| record).concat());
+    }
+
     #[test]
     fn loads_and_packs_sound_resources_alongside_icons() {
         let dir = tempfile::tempdir().unwrap();
@@ -957,5 +1005,27 @@ mod tests {
         assert_eq!(ann[9], RESOURCE_ICON);
         assert_eq!(u32::from_le_bytes(ann[0..4].try_into().unwrap()), 0xe8cbe4e0);
         assert_eq!(u32::from_le_bytes(ann[5..9].try_into().unwrap()), 0xbac88c1c);
+    }
+
+    #[test]
+    fn uncached_transfer_does_not_evict_latest_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::copy(stock_icon("floors.dmi"), dir.path().join("a.dmi")).unwrap();
+        std::fs::copy(stock_icon("walls.dmi"), dir.path().join("b.dmi")).unwrap();
+        let resources = Resources::from_sources(
+            dir.path(),
+            vec!["a.dmi".into(), "b.dmi".into()],
+        )
+        .unwrap();
+        let both: Vec<u8> = [0u32, 1].into_iter().flat_map(u32::to_le_bytes).collect();
+        let initial = resources.transfer(&both).unwrap();
+        let partial = resources.transfer_with_cache(&0u32.to_le_bytes(), false).unwrap();
+        assert!(!initial.same_bundle(&partial));
+        // The cached full bundle must remain intact after an uncached partial transfer.
+        let cached_again = resources.transfer(&both).unwrap();
+        assert!(initial.same_bundle(&cached_again));
+        // An uncached request that matches `latest` still reuses the cached bundle.
+        let uncached_hit = resources.transfer_with_cache(&both, false).unwrap();
+        assert!(initial.same_bundle(&uncached_hit));
     }
 }

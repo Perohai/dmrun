@@ -335,6 +335,30 @@ impl Drop for EarlyTaskMoveGuard {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TaskProcLabel {
+    primary: (dm::objtree::NodeIndex, &'static str),
+    via: Option<(dm::objtree::NodeIndex, &'static str)>,
+}
+
+impl TaskProcLabel {
+    #[inline]
+    fn direct(proc_info: (dm::objtree::NodeIndex, &'static str)) -> Self {
+        Self { primary: proc_info, via: None }
+    }
+
+    #[inline]
+    fn from_parked_frames(frames: &[(dm::objtree::NodeIndex, &'static str)]) -> Option<Self> {
+        let &leaf = frames.last()?;
+        if leaf.1 == "stoplag" {
+            if let Some(&caller) = frames.iter().rev().skip(1).find(|&&(_, name)| name != "stoplag") {
+                return Some(Self { primary: caller, via: Some(leaf) });
+            }
+        }
+        Some(Self { primary: leaf, via: None })
+    }
+}
+
 #[inline(never)]
 fn park(vm: &mut Vm, y: *const Yielder<TaskTurn, TaskDelay>, delay: TaskDelay) -> TaskTurn {
     let _ = &vm; // the caller must assume `vm` changed across this call
@@ -782,20 +806,39 @@ impl Vm {
         completed
     }
 
+    #[inline]
+    fn parked_task_proc_label(&self, task_id: u64) -> Option<TaskProcLabel> {
+        self.parked
+            .get(&task_id)
+            .and_then(|(_, frames)| TaskProcLabel::from_parked_frames(frames))
+    }
+
+    #[cold]
+    fn format_proc_path(&self, ty: dm::objtree::NodeIndex, name: &'static str) -> String {
+        let owner = self.type_path(ty).trim_end_matches('/');
+        if owner.is_empty() {
+            format!("/proc/{name}")
+        } else {
+            format!("{owner}/{name}")
+        }
+    }
+
     #[cold]
     fn format_task_proc_label(
         &self,
-        proc_info: Option<(dm::objtree::NodeIndex, &'static str)>,
+        proc_info: Option<TaskProcLabel>,
         fallback: &'static str,
     ) -> String {
         match proc_info {
-            Some((ty, name)) => {
-                let owner = self.type_path(ty).trim_end_matches('/');
-                if owner.is_empty() {
-                    format!("/proc/{name}")
-                } else {
-                    format!("{owner}/{name}")
-                }
+            Some(TaskProcLabel { primary: (ty, name), via: Some((via_ty, via_name)) }) => {
+                format!(
+                    "{} (via {})",
+                    self.format_proc_path(ty, name),
+                    self.format_proc_path(via_ty, via_name),
+                )
+            }
+            Some(TaskProcLabel { primary: (ty, name), via: None }) => {
+                self.format_proc_path(ty, name)
             }
             None => fallback.to_owned(),
         }
@@ -929,6 +972,7 @@ impl Vm {
                                 .as_ref()
                                 .map(|(cp, _)| (cp.ty, cp.pname))
                                 .or_else(|| frame.proc.map(|(ty, _, name)| (ty, name)))
+                                .map(TaskProcLabel::direct)
                         })
                         .flatten();
                     let completed = self.top_level_in(turn, move |vm| {
@@ -945,7 +989,7 @@ impl Vm {
                 } else {
                     let t = self.same_tick_tasks.pop_front().expect("same-tick task present");
                     let task_proc = track_slow
-                        .then(|| self.parked.get(&t.id).and_then(|(_, frames)| frames.last().copied()))
+                        .then(|| self.parked_task_proc_label(t.id))
                         .flatten();
                     let completed = self.resume_sleeper(t, turn);
                     (completed, task_proc, "task:sleeper")
@@ -995,7 +1039,7 @@ impl Vm {
         if let Some(logical_start) = self.tasks.first().and_then(|t| t.interrupted_tick) {
             let t = self.tasks.swap_remove(0);
             let task_proc = track_slow
-                .then(|| self.parked.get(&t.id).and_then(|(_, frames)| frames.last().copied()))
+                .then(|| self.parked_task_proc_label(t.id))
                 .flatten();
             let entry_start = track_slow.then(Instant::now);
             let start = std::mem::replace(&mut self.tick_start, logical_start);
@@ -1099,6 +1143,7 @@ impl Vm {
                                 .as_ref()
                                 .map(|(cp, _)| (cp.ty, cp.pname))
                                 .or_else(|| frame.proc.map(|(ty, _, name)| (ty, name)))
+                                .map(TaskProcLabel::direct)
                         })
                         .flatten();
                     let completed = self.top_level_in(turn, move |vm| {
@@ -1113,7 +1158,7 @@ impl Vm {
                 }
                 Entry::Task(t) => {
                     let task_proc = track_slow
-                        .then(|| self.parked.get(&t.id).and_then(|(_, frames)| frames.last().copied()))
+                        .then(|| self.parked_task_proc_label(t.id))
                         .flatten();
                     let completed = self.resume_sleeper(t, turn);
                     (completed, task_proc, "task:sleeper")
@@ -1855,5 +1900,71 @@ mod tests {
             );
             assert!(!vm.outer_try);
         }
+    }
+
+    #[test]
+    fn sleeper_task_label_unwraps_stoplag_to_caller() {
+        let dir = tempfile::tempdir().unwrap();
+        let dme = dir.path().join("stoplag_label.dme");
+        std::fs::write(
+            &dme,
+            r#"
+/proc/stoplag()
+    sleep(1)
+
+/datum/worker
+    proc/heavy_step()
+        stoplag()
+    proc/direct_sleep()
+        sleep(1)
+"#,
+        )
+        .unwrap();
+        let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+        let mut vm = Vm::new(ctx, tree, dir.path().into(), Default::default());
+        vm.boot(&[]).unwrap();
+
+        let worker_ty = vm.find_type("/datum/worker").unwrap();
+        let worker = vm.instantiate(worker_ty).unwrap();
+        let root_ty = dm::objtree::NodeIndex::new(0);
+
+        // 1. Live parked task sleeping inside /proc/stoplag called by /datum/worker/heavy_step
+        let w1 = Value::Ref(worker);
+        vm.top_level(move |vm| vm.call_proc(w1, "heavy_step", vec![], Value::Null));
+        let stoplag_task_id = vm.tasks.last().expect("stoplag sleeper parked").id;
+        assert_eq!(
+            vm.format_task_proc_label(vm.parked_task_proc_label(stoplag_task_id), "task:sleeper"),
+            "/datum/worker/heavy_step (via /proc/stoplag)"
+        );
+
+        // 2. Live parked task sleeping directly in /datum/worker/direct_sleep
+        let w2 = Value::Ref(worker);
+        vm.top_level(move |vm| vm.call_proc(w2, "direct_sleep", vec![], Value::Null));
+        let direct_task_id = vm.tasks.last().expect("direct sleeper parked").id;
+        assert_eq!(
+            vm.format_task_proc_label(vm.parked_task_proc_label(direct_task_id), "task:sleeper"),
+            "/datum/worker/direct_sleep"
+        );
+
+        // 3. Nested stoplag frames still unwrap to first non-stoplag caller
+        let nested = TaskProcLabel::from_parked_frames(&[
+            (worker_ty, "heavy_step"),
+            (root_ty, "stoplag"),
+            (root_ty, "stoplag"),
+        ]);
+        assert_eq!(
+            vm.format_task_proc_label(nested, "task:sleeper"),
+            "/datum/worker/heavy_step (via /proc/stoplag)"
+        );
+
+        // 4. Bare /proc/stoplag with no caller falls back cleanly to /proc/stoplag
+        let bare = TaskProcLabel::from_parked_frames(&[(root_ty, "stoplag")]);
+        assert_eq!(vm.format_task_proc_label(bare, "task:sleeper"), "/proc/stoplag");
+
+        // 5. Empty frames fall back to "task:sleeper"
+        assert_eq!(
+            vm.format_task_proc_label(TaskProcLabel::from_parked_frames(&[]), "task:sleeper"),
+            "task:sleeper"
+        );
     }
 }

@@ -17,6 +17,10 @@ const WAITING_PROC: u64 = 88;
 
 // Never search the process loader's library paths. The caller must select a trusted root.
 pub(crate) fn relative_library_path(library: &str) -> Option<&Path> {
+    #[cfg(windows)]
+    if library.contains(':') {
+        return None;
+    }
     let path = Path::new(library);
     (!library.contains(['\\', '\0'])
         && path.components().all(|part| {
@@ -28,33 +32,69 @@ pub(crate) fn relative_library_path(library: &str) -> Option<&Path> {
     .then_some(path)
 }
 
-fn library_paths(library: &str) -> Option<Vec<PathBuf>> {
+fn library_paths_for(library: &str, windows: bool) -> Option<Vec<PathBuf>> {
     let path = relative_library_path(library)?;
     let name = path.file_name()?.to_str()?;
-    #[cfg(windows)]
-    match path.extension().and_then(|ext| ext.to_str()) {
-        Some("dll") => Some(vec![path.to_owned()]),
-        Some("so") => Some(vec![path.with_file_name(format!(
-            "{}.dll",
-            path.file_stem()?.to_str()?.strip_prefix("lib")?
-        ))]),
-        None => Some(vec![path.with_file_name(format!("{name}.dll"))]),
-        _ => None,
-    }
-    #[cfg(not(windows))]
-    match path.extension().and_then(|ext| ext.to_str()) {
-        Some("so") => Some(vec![path.to_owned()]),
-        Some("dll") => {
-            Some(vec![path.with_file_name(format!(
+    if windows {
+        match path.extension().and_then(|ext| ext.to_str()) {
+            Some(ext) if ext.eq_ignore_ascii_case("dll") => Some(vec![path.to_owned()]),
+            Some("so") => {
+                let stem = path.file_stem()?.to_str()?;
+                let stem = stem.strip_prefix("lib").unwrap_or(stem);
+                (!stem.is_empty()).then(|| vec![path.with_file_name(format!("{stem}.dll"))])
+            }
+            None => Some(vec![path.with_file_name(format!("{name}.dll"))]),
+            _ => None,
+        }
+    } else {
+        match path.extension().and_then(|ext| ext.to_str()) {
+            Some("so") => Some(vec![path.to_owned()]),
+            Some("dll") => Some(vec![path.with_file_name(format!(
                 "lib{}.so",
                 path.file_stem()?.to_str()?
-            ))])
+            ))]),
+            None => Some(vec![
+                path.with_file_name(format!("{name}.so")),
+                path.with_file_name(format!("lib{name}.so")),
+            ]),
+            _ => None,
         }
-        None => Some(vec![
-            path.with_file_name(format!("{name}.so")),
-            path.with_file_name(format!("lib{name}.so")),
-        ]),
-        _ => None,
+    }
+}
+
+fn library_paths(library: &str) -> Option<Vec<PathBuf>> {
+    library_paths_for(library, cfg!(windows))
+}
+
+#[cfg(any(windows, test))]
+fn strip_windows_verbatim_str(path: &str) -> std::borrow::Cow<'_, str> {
+    let Some(rest) = path.strip_prefix(r"\\?\") else {
+        return std::borrow::Cow::Borrowed(path);
+    };
+    if rest.len() >= 4 && rest[..4].eq_ignore_ascii_case(r"UNC\") {
+        let tail = &rest[4..];
+        if !tail.is_empty() && 2 + tail.encode_utf16().count() < 260 {
+            return std::borrow::Cow::Owned(format!(r"\\{tail}"));
+        }
+        return std::borrow::Cow::Borrowed(path);
+    }
+    let bytes = rest.as_bytes();
+    if bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && bytes[2] == b'\\'
+        && rest.encode_utf16().count() < 260
+    {
+        return std::borrow::Cow::Borrowed(rest);
+    }
+    std::borrow::Cow::Borrowed(path)
+}
+
+#[cfg(windows)]
+fn normalize_windows_library_path(path: &Path) -> PathBuf {
+    match path.to_str() {
+        Some(text) => PathBuf::from(strip_windows_verbatim_str(text).as_ref()),
+        None => path.to_owned(),
     }
 }
 
@@ -180,7 +220,9 @@ fn configured_host(architecture: Architecture, executable: Option<&Path>) -> Opt
         ),
     };
     find_host(
-        crate::settings::env_var_os(variable).map(PathBuf::from),
+        crate::settings::env_var_os(variable)
+            .filter(|p| !p.is_empty())
+            .map(PathBuf::from),
         executable,
         &names,
     )
@@ -191,7 +233,9 @@ fn find_host(
     executable: Option<&Path>,
     names: &[&str],
 ) -> Option<PathBuf> {
-    explicit.or_else(|| {
+    explicit
+        .filter(|p| !p.as_os_str().is_empty())
+        .or_else(|| {
         let dir = executable?.parent()?;
         names
             .iter()
@@ -296,6 +340,8 @@ impl Host {
             use std::os::windows::process::CommandExt;
             command.creation_flags(0x08000000); // CREATE_NO_WINDOW
         }
+        #[cfg(windows)]
+        let file = normalize_windows_library_path(file);
         let mut process = command
             .arg(file)
             .stdin(Stdio::piped())
@@ -399,8 +445,6 @@ struct Handles {
 }
 #[derive(Default)]
 pub struct Extensions {
-    /// Before the first Luau state, no DM reference can be cached in Lua.
-    dreamluau_started: bool,
     sessions: HashMap<PathBuf, Rc<Session>>,
     retries: HashMap<PathBuf, Retry>,
     #[cfg(target_os = "linux")]
@@ -540,10 +584,60 @@ impl Call<'_> {
     }
 }
 
+fn allocate_dimensional_list(dims: &[usize]) -> RtResult<Value> {
+    const MAX_TOTAL_ELEMS: usize = 1 << 26;
+    if dims.len() > 255 {
+        return err("too many BYONDAPI list dimensions");
+    }
+    let mut nodes: usize = 1;
+    let mut total: usize = 0;
+    for &dim in dims {
+        if dim > MAX_TOTAL_ELEMS {
+            return err("BYONDAPI list allocation failed");
+        }
+        let Some(level) = nodes.checked_mul(dim) else {
+            return err("BYONDAPI list allocation failed");
+        };
+        let Some(next_total) = total.checked_add(level) else {
+            return err("BYONDAPI list allocation failed");
+        };
+        if next_total > MAX_TOTAL_ELEMS {
+            return err("BYONDAPI list allocation failed");
+        }
+        total = next_total;
+        nodes = level;
+    }
+    fn build(dims: &[usize]) -> RtResult<Value> {
+        let [len, rest @ ..] = dims else {
+            return Ok(Value::list(Vec::new()));
+        };
+        let mut items = Vec::new();
+        if items.try_reserve_exact(*len).is_err() {
+            return err("BYONDAPI list allocation failed");
+        }
+        if rest.is_empty() {
+            items.resize(*len, Value::Null);
+            return Ok(Value::list(items));
+        }
+        for _ in 0..*len {
+            items.push(build(rest)?);
+        }
+        Ok(Value::list(items))
+    }
+    build(dims)
+}
+
 impl Session {
     fn new(host: Host) -> Self {
         Self {
             host: RefCell::new(Some(host)),
+            ..Self::disconnected()
+        }
+    }
+
+    fn disconnected() -> Self {
+        Self {
+            host: RefCell::new(None),
             opened: Instant::now(),
             in_call: Cell::new(false),
             wake: Cell::new(false),
@@ -632,44 +726,23 @@ impl Session {
             ),
             "call" => vm.call_proc(self.unpack(vm, &a[0])?, text(1), self.args(vm, &a[2])?, usr),
             "deref" | "set_pointer" => {
-                let Value::Pointer(target) = self.unpack(vm, &a[0])? else {
+                let ptr = self.unpack(vm, &a[0])?;
+                let Value::Pointer(target) = &ptr else {
                     return err("expected BYONDAPI pointer");
                 };
+                let _roots = TemporaryRoots::new(vm);
+                vm.gc_push_expression_root(ptr.clone());
                 let mut frame = Frame::new(Value::Null, usr);
-                let place = Place::Deref(target);
+                let place = Place::Deref(target.clone());
                 if op == "deref" {
                     return vm.read(&frame, &place);
                 }
-                vm.write(&mut frame, &place, self.unpack(vm, &a[1])?)?;
+                let val = self.unpack(vm, &a[1])?;
+                vm.gc_push_expression_root(val.clone());
+                vm.write(&mut frame, &place, val)?;
                 Ok(Value::Null)
             }
-            "remove" => {
-                let Value::List(list) = self.unpack(vm, &a[0])? else {
-                    return Ok(Value::Num(0.0));
-                };
-                let items = self.args(vm, &a[1])?;
-                let before = vm.list_len(&list);
-                // Byond_ListRemove treats a nested list as one item, whereas
-                // DM's Remove(list) would expand it. Cut the matching slot.
-                for (_, item) in items {
-                    if matches!(item, Value::List(_)) {
-                        let pos = vm
-                            .list_items_vec(&list)
-                            .iter()
-                            .rposition(|v| v.list_eq(&item));
-                        if let Some(idx) = pos {
-                            vm.call_value_method(
-                                Value::List(list.clone()),
-                                "Cut",
-                                vec![Value::Num((idx + 1) as f32), Value::Num((idx + 2) as f32)],
-                            )?;
-                        }
-                    } else {
-                        vm.call_value_method(Value::List(list.clone()), "Remove", vec![item])?;
-                    }
-                }
-                Ok(Value::Num(before.saturating_sub(vm.list_len(&list)) as f32))
-            }
+            "remove" => self.dm_remove(vm, a, None).map(|n| Value::Num(n as f32)),
             "get" => vm.get_var(&self.unpack(vm, &a[0])?, text(1)),
             "set" => {
                 vm.set_var(&self.unpack(vm, &a[0])?, text(1), self.unpack(vm, &a[2])?)?;
@@ -715,20 +788,90 @@ impl Session {
                     },
                     _ => return err("expected type path"),
                 };
+                let _roots = TemporaryRoots::new(vm);
                 let args = if op == "new_arglist" {
                     let Value::List(list) = self.unpack(vm, &a[1])? else {
                         return err("expected BYONDAPI argument list");
                     };
+                    vm.gc_push_expression_root(Value::List(list.clone()));
+                    vm.prune_alist_dead_refs(&list);
                     let mut expanded = Vec::new();
                     vm.vm_expand_args(Value::List(list), &mut expanded);
                     expanded
                 } else {
-                    self.args(vm, &a[1])?
+                    let args = self.args(vm, &a[1])?;
+                    for (_, v) in &args {
+                        vm.gc_push_expression_root(v.clone());
+                    }
+                    args
                 };
                 vm.new_value(ty, CallArgs::Named(args), usr, None)
             }
             _ => unreachable!("non-DM callback dispatched to task"),
         }
+    }
+
+    fn dm_remove(&self, vm: &mut Vm, a: &Json, removed_out: Option<&Rc<Cell<u32>>>) -> RtResult<u32> {
+        let Value::List(list) = self.unpack(vm, &a[0])? else {
+            return Ok(0);
+        };
+        let items = self.args(vm, &a[1])?;
+        let _roots = TemporaryRoots::new(vm);
+        vm.gc_push_expression_root(Value::List(list.clone()));
+        for (_, v) in &items {
+            vm.gc_push_expression_root(v.clone());
+        }
+        if !list.borrow().has_index_hooks() {
+            vm.prune_alist_dead_refs(&list);
+            let mode = vm.gc_list_mode(&list);
+            let tracked = mode != crate::gc::GcListMode::None;
+            let mut released = Vec::new();
+            let mut removed: u32 = 0;
+            {
+                let mut lm = list.borrow_mut();
+                for (_, item) in &items {
+                    if lm.remove_one_collecting(item, tracked.then_some(&mut released)) {
+                        removed = removed.saturating_add(1);
+                    }
+                }
+            }
+            for old in released {
+                vm.gc_release_in_mode(mode, &old);
+            }
+            if let Some(cell) = removed_out {
+                cell.set(removed);
+            }
+            return Ok(removed);
+        }
+        let mut removed: u32 = 0;
+        for (_, item) in items {
+            let did_remove = if matches!(item, Value::List(_)) {
+                let pos = vm
+                    .list_items_vec(&list)
+                    .iter()
+                    .rposition(|v| v.list_eq(&item));
+                if let Some(idx) = pos {
+                    vm.call_value_method(
+                        Value::List(list.clone()),
+                        "Cut",
+                        vec![Value::Num((idx + 1) as f32), Value::Num((idx + 2) as f32)],
+                    )
+                    .is_ok()
+                } else {
+                    false
+                }
+            } else {
+                vm.call_value_method(Value::List(list.clone()), "Remove", vec![item])
+                    .is_ok_and(|v| v.truthy())
+            };
+            if did_remove {
+                removed = removed.saturating_add(1);
+                if let Some(cell) = removed_out {
+                    cell.set(removed);
+                }
+            }
+        }
+        Ok(removed)
     }
 }
 
@@ -746,7 +889,6 @@ impl Call<'_> {
         let op = request[1].as_str().unwrap_or_default();
         let a = &request[2];
         let persistent = request[3].as_bool().unwrap_or(false);
-        let returns_count = op == "remove";
         let text = |i: usize| a[i].as_str().unwrap_or_default();
         let num = |i: usize| a[i].as_i64().unwrap_or_default() as i32;
         let v = match op {
@@ -879,20 +1021,17 @@ impl Call<'_> {
                 let Some(sizes) = shape.as_array() else {
                     return err("invalid BYONDAPI list dimensions");
                 };
-                let mut dimensions = Vec::with_capacity(sizes.len());
+                if sizes.len() > 255 {
+                    return err("too many BYONDAPI list dimensions");
+                }
+                let mut dims = Vec::with_capacity(sizes.len());
                 for size in sizes {
-                    let Some(n) = size.as_u64().filter(|&n| n <= i32::MAX as u64) else {
+                    let Some(n) = size.as_u64().and_then(|n| usize::try_from(n).ok()) else {
                         return err("invalid list length");
                     };
-                    dimensions.push(Value::Num(n as f32));
+                    dims.push(n);
                 }
-                // Reuse DM's shape checks and cumulative allocation budget.
-                let ty = vm.find_type("/list").expect("built-in list type");
-                let list = vm.new_value(ty, CallArgs::Pos(&dimensions), Value::Null, None)?;
-                if !matches!(list, Value::List(_)) {
-                    return err("BYONDAPI list allocation failed");
-                }
-                list
+                allocate_dimensional_list(&dims)?
             }
             "string" => return Ok(json!(vm.flat(&self.session.unpack(vm, &a[0])?).as_ref())),
             "length" => {
@@ -949,10 +1088,28 @@ impl Call<'_> {
                 }
                 return Ok(Json::Array(out));
             }
+            "remove" => {
+                let removed = Rc::new(Cell::new(0u32));
+                let removed_task = removed.clone();
+                let session = self.session.clone();
+                run_dm_callback(
+                    vm,
+                    move |vm| {
+                        session
+                            .dm_remove(vm, &request[2], Some(&removed_task))
+                            .map(|n| Value::Num(n as f32))
+                    },
+                    |_| Value::Num(0.0),
+                )?;
+                if self.session.host.borrow().is_none() {
+                    return err("extension worker disconnected during callback");
+                }
+                return Ok(json!(removed.get()));
+            }
             // These operations can run arbitrary DM, including through list
             // hooks, variable initializers, client transfers or constructors.
             "get" | "set" | "index" | "store" | "replace" | "call" | "global" | "new"
-            | "new_arglist" | "deref" | "set_pointer" | "remove" => {
+            | "new_arglist" | "deref" | "set_pointer" => {
                 let on_sleep: fn(&Frame) -> Value = match op {
                     "new" | "new_arglist" => |f| f.src.clone(),
                     "set" | "store" | "replace" | "set_pointer" => |_| Value::Null,
@@ -1039,9 +1196,6 @@ impl Call<'_> {
             }
             _ => return err(format!("unsupported BYONDAPI callback: {op}")),
         };
-        if returns_count {
-            return Ok(json!(v.as_num().unwrap_or_default() as u32));
-        }
         Ok(self.pack_result(vm, &v, persistent))
     }
 }
@@ -1244,16 +1398,15 @@ impl Vm {
         if abi.name().is_empty() || abi.name().contains('\0') {
             return err(format!("{library}: invalid extension symbol"));
         }
+        let dir = extension_dir(&self.rsc_root);
         let clear_userdata = matches!(abi, Abi::Byond("clear_ref_userdata"))
             && paths.iter().any(|path| {
-                path == Path::new("libdreamluau.so") || path == Path::new("dreamluau.dll")
+                path == Path::new("libdreamluau.so")
+                    || path
+                        .to_str()
+                        .is_some_and(|p| p.eq_ignore_ascii_case("dreamluau.dll"))
             });
-        // tg calls this for several lists per atom destroyed during map load.
-        // DreamLuau iterates all Lua states. An empty set needs no IPC.
-        if clear_userdata && execute && !self.ext.byond_api.dreamluau_started {
-            return Ok(Some(Value::Null));
-        }
-        let Some(dir) = extension_dir(&self.rsc_root) else {
+        let Some(dir) = dir else {
             return Ok(clear_userdata.then_some(Value::Null));
         };
         let executable = std::env::current_exe().ok();
@@ -1315,10 +1468,6 @@ impl Vm {
         let name = abi.name();
         if !execute {
             return self.extension_exchange(library, session, "resolve", name, args, usr, None);
-        }
-        if matches!(abi, Abi::Byond("new_state")) {
-            // Set before invoking the extension, including reentrant callbacks.
-            self.ext.byond_api.dreamluau_started = true;
         }
         match abi {
             Abi::Classic(_) => {
@@ -1393,11 +1542,303 @@ mod tests {
     fn test_vm() -> (tempfile::TempDir, Vm) {
         let root = tempfile::tempdir().unwrap();
         let dme = root.path().join("test.dme");
-        std::fs::write(&dme, "/world\n    maxx = 3\n    maxy = 3\n    maxz = 2\n").unwrap();
+        std::fs::write(
+            &dme,
+            concat!(
+                "/world\n    maxx = 3\n    maxy = 3\n    maxz = 2\n",
+                "/obj/probe\n    var/mark\n    New(loc, a, b)\n        mark = a * 10 + b\n"
+            ),
+        )
+        .unwrap();
         let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
         let mut vm = Vm::new(ctx, tree, root.path().into(), Default::default());
         vm.boot(&[]).unwrap();
         (root, vm)
+    }
+
+    #[test]
+    fn typed_callbacks_use_dm_pointer_targets_and_remove_nested_lists_as_items() {
+        let (_dir, mut vm) = test_vm();
+        let session = Rc::new(Session::disconnected());
+        let mut call = Call {
+            session: &session,
+            nested: false,
+        };
+        let nested = Value::list(vec![Value::Num(17.0)]);
+        let Value::List(items) = Value::list(vec![
+            nested.clone(),
+            Value::Num(17.0),
+            Value::Num(6.0),
+            nested.clone(),
+        ]) else {
+            unreachable!()
+        };
+        let ptr = Value::Pointer(Rc::new(crate::interp::PointerTarget {
+            place: Place::ListIdx(items.clone(), Value::Num(3.0)),
+            frame: 0,
+        }));
+        let pointer = call.pack(&vm, &ptr);
+        let list = call.pack(&vm, &Value::List(items.clone()));
+        let child = call.pack(&vm, &nested);
+        let number = call.pack(&vm, &Value::Num(42.0));
+        let mut dm =
+            |op, args| session.dm_operation(&mut vm, Value::Null, json!(["callback", op, args]));
+        assert_eq!(dm("deref", json!([pointer])).unwrap().as_num(), Some(6.0));
+        dm("set_pointer", json!([pointer, number])).unwrap();
+        assert_eq!(
+            dm("remove", json!([list, [child, number]]))
+                .unwrap()
+                .as_num(),
+            Some(2.0)
+        );
+        assert!(matches!(
+            vm.list_items_vec(&items).as_slice(),
+            [Value::List(_), Value::Num(17.0)]
+        ));
+    }
+
+    #[test]
+    fn typed_callbacks_expand_constructor_arguments_and_distinguish_locate_scopes() {
+        let (_dir, mut vm) = test_vm();
+        let session = Rc::new(Session::disconnected());
+        let mut call = Call {
+            session: &session,
+            nested: false,
+        };
+        let ty = call.pack(&vm, &Value::Path(vm.find_type("/obj/probe").unwrap()));
+        let turf = Value::Ref(*vm.grid.get(&(2, 2, 1)).unwrap());
+        let params = Value::list(vec![turf.clone()]);
+        let Value::List(l) = &params else {
+            unreachable!()
+        };
+        for (key, n) in [("b", 2.0), ("a", 4.0)] {
+            l.borrow_mut()
+                .put_plain_assoc(&Value::str(key), Value::Num(n), || {});
+        }
+        let args = call.pack(&vm, &params);
+        let obj = session
+            .dm_operation(
+                &mut vm,
+                Value::Null,
+                json!(["callback", "new_arglist", [ty, args]]),
+            )
+            .unwrap();
+        assert!(vm.get_var(&obj, "loc").unwrap().dm_eq(&turf));
+        assert_eq!(vm.get_var(&obj, "mark").unwrap().as_num(), Some(42.0));
+        let expected = call.pack(&vm, &obj);
+        vm.compat.byte_string_indices = true;
+        let mut cb = |op, args| call.callback(&mut vm, &Value::Null, json!(["callback", op, args]));
+        assert_eq!(cb("locate_in", json!([ty, null])).unwrap(), expected);
+        assert_eq!(cb("locate_in", json!([ty, args])).unwrap(), json!([0, 0]));
+        assert!(cb("dimlist", json!([[-1]])).is_err());
+        assert!(cb("dimlist", json!([vec![1; 256]])).is_err());
+        assert_eq!(
+            cb("length", json!([[6, "éΩ"]])).unwrap(),
+            json!([42, 4f32.to_bits()])
+        );
+        let grid = cb("dimlist", json!([[2, 3]])).unwrap();
+        let Value::List(rows) = session.unpack(&vm, &grid).unwrap() else {
+            panic!()
+        };
+        assert_eq!(vm.list_len(&rows), 2);
+        let row = |i: usize| vm.list_items_vec(&rows)[i].clone();
+        assert!(!row(0).list_eq(&row(1)));
+        let Value::List(cells) = row(1) else { panic!() };
+        assert_eq!(vm.list_len(&cells), 3);
+    }
+
+    #[test]
+    fn alist_remove_handles_nested_lists_and_ignores_pruned_dead_refs() {
+        let (_dir, mut vm) = test_vm();
+        let session = Rc::new(Session::disconnected());
+        let mut call = Call {
+            session: &session,
+            nested: false,
+        };
+        let nested = Value::list(vec![Value::Num(17.0)]);
+        let keep = Value::str("keep");
+        let Value::List(alist) = Value::list(vec![]) else {
+            unreachable!()
+        };
+        {
+            let mut lm = alist.borrow_mut();
+            lm.alist = true;
+            lm.items.push(nested.clone());
+            lm.assoc.insert(nested.key(), Value::Num(99.0));
+            lm.items.push(keep.clone());
+            lm.assoc.insert(keep.key(), Value::Num(5.0));
+        }
+        let packed_alist = call.pack(&vm, &Value::List(alist.clone()));
+        let packed_nested = call.pack(&vm, &nested);
+        assert_eq!(
+            session
+                .dm_operation(
+                    &mut vm,
+                    Value::Null,
+                    json!(["callback", "remove", [packed_alist, [packed_nested]]]),
+                )
+                .unwrap()
+                .as_num(),
+            Some(1.0)
+        );
+        assert_eq!(alist.borrow().items.len(), 1);
+        assert!(alist.borrow().items[0].dm_eq(&keep));
+        assert!(alist.borrow().assoc.get(&nested.key()).is_none());
+
+        // Inject a dead ObjId key into the /alist and verify removing an absent
+        // item prunes the dead ref without miscounting it as a removal.
+        let dead_id = ObjId(999_999);
+        assert!(vm.obj(dead_id).is_none());
+        alist.borrow_mut().items.push(Value::Ref(dead_id));
+        assert_eq!(alist.borrow().items.len(), 2);
+        let absent = call.pack(&vm, &Value::Num(123.0));
+        assert_eq!(
+            session
+                .dm_operation(
+                    &mut vm,
+                    Value::Null,
+                    json!(["callback", "remove", [packed_alist, [absent]]]),
+                )
+                .unwrap()
+                .as_num(),
+            Some(0.0)
+        );
+        assert_eq!(alist.borrow().items.len(), 1);
+        assert!(alist.borrow().items[0].dm_eq(&keep));
+    }
+
+    #[test]
+    fn special_list_remove_never_fails_on_readonly_and_preserves_nested_lists() {
+        let (_dir, mut vm) = test_vm();
+        let session = Rc::new(Session::disconnected());
+        let mut call = Call {
+            session: &session,
+            nested: false,
+        };
+        let turf = Value::Ref(*vm.grid.get(&(2, 2, 1)).unwrap());
+        let ty = vm.find_type("/obj").unwrap();
+        let obj = Value::Ref(
+            vm.create(ty, vec![(None, turf.clone())], Value::Null)
+                .unwrap(),
+        );
+        let nested_with_obj = Value::list(vec![obj.clone()]);
+        let world_contents = vm.get_var(&Value::Ref(vm.world), "contents").unwrap();
+        let obj_vars = vm.get_var(&obj, "vars").unwrap();
+        let turf_contents = vm.get_var(&turf, "contents").unwrap();
+
+        let p_world_contents = call.pack(&vm, &world_contents);
+        let p_obj_vars = call.pack(&vm, &obj_vars);
+        let p_turf_contents = call.pack(&vm, &turf_contents);
+        let p_obj = call.pack(&vm, &obj);
+        let p_nested = call.pack(&vm, &nested_with_obj);
+        let p_key = call.pack(&vm, &Value::str("name"));
+
+        let dm = |vm: &mut Vm, args| {
+            session.dm_operation(vm, Value::Null, json!(["callback", "remove", args]))
+        };
+        assert_eq!(
+            dm(&mut vm, json!([p_world_contents, [p_obj, p_nested]]))
+                .unwrap()
+                .as_num(),
+            Some(0.0)
+        );
+        assert_eq!(
+            dm(&mut vm, json!([p_obj_vars, [p_key, p_nested]]))
+                .unwrap()
+                .as_num(),
+            Some(0.0)
+        );
+        // Removing a nested list from turf.contents must not expand it to remove `obj`.
+        assert_eq!(
+            dm(&mut vm, json!([p_turf_contents, [p_nested]]))
+                .unwrap()
+                .as_num(),
+            Some(0.0)
+        );
+        assert!(vm.get_var(&obj, "loc").unwrap().dm_eq(&turf));
+        // Removing `obj` directly from turf.contents removes it and returns 1.
+        assert_eq!(
+            dm(&mut vm, json!([p_turf_contents, [p_obj]]))
+                .unwrap()
+                .as_num(),
+            Some(1.0)
+        );
+        assert!(matches!(vm.get_var(&obj, "loc").unwrap(), Value::Null));
+    }
+
+    #[test]
+    fn dimlist_rejects_overflowing_inner_dimensions_and_excess_rank() {
+        let (_dir, mut vm) = test_vm();
+        let session = Rc::new(Session::disconnected());
+        let mut call = Call {
+            session: &session,
+            nested: false,
+        };
+        let mut cb = |vm: &mut Vm, args| {
+            call.callback(vm, &Value::Null, json!(["callback", "dimlist", args]))
+        };
+        // Inner dimension exceeding MAX_TOTAL_ELEMS must error, never return [null, null].
+        assert!(cb(&mut vm, json!([[2, 100_000_000]])).is_err());
+        // Cumulative total exceeding MAX_TOTAL_ELEMS even when each dimension fits must error.
+        assert!(cb(&mut vm, json!([[2, 40_000_000]])).is_err());
+        // More than 255 dimensions must error.
+        assert!(cb(&mut vm, json!([vec![1; 256]])).is_err());
+        // Empty dimensions and zero-length inner dimensions succeed cleanly.
+        let empty = cb(&mut vm, json!([[]])).unwrap();
+        let Value::List(empty_list) = session.unpack(&vm, &empty).unwrap() else {
+            panic!()
+        };
+        assert_eq!(vm.list_len(&empty_list), 0);
+        let zero_inner = cb(&mut vm, json!([[2, 0, 5]])).unwrap();
+        let Value::List(outer) = session.unpack(&vm, &zero_inner).unwrap() else {
+            panic!()
+        };
+        assert_eq!(vm.list_len(&outer), 2);
+        for row in vm.list_items_vec(&outer) {
+            let Value::List(inner) = row else { panic!() };
+            assert_eq!(vm.list_len(&inner), 0);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remove_callback_returns_exact_json_count() {
+        let (dir, mut vm) = test_vm();
+        let host = Host::open(
+            &worker(dir.path(), "read -r call"),
+            &dir.path().join("test.so"),
+        )
+        .unwrap();
+        let session = Rc::new(Session::new(host));
+        let mut call = Call {
+            session: &session,
+            nested: false,
+        };
+        let nested = Value::list(vec![Value::Num(3.0)]);
+        let Value::List(alist) = Value::list(vec![nested.clone()]) else {
+            unreachable!()
+        };
+        alist.borrow_mut().alist = true;
+        let p_alist = call.pack(&vm, &Value::List(alist));
+        let p_nested = call.pack(&vm, &nested);
+        assert_eq!(
+            call.callback(
+                &mut vm,
+                &Value::Null,
+                json!(["callback", "remove", [p_alist, [p_nested]]])
+            )
+            .unwrap(),
+            json!(1)
+        );
+        assert_eq!(
+            call.callback(
+                &mut vm,
+                &Value::Null,
+                json!(["callback", "remove", [p_alist, [p_nested]]])
+            )
+            .unwrap(),
+            json!(0)
+        );
     }
 
     #[test]
@@ -1426,6 +1867,108 @@ mod tests {
     }
 
     #[test]
+    fn normalizes_windows_verbatim_library_paths() {
+        assert_eq!(
+            strip_windows_verbatim_str(r"\\?\C:\game\ext\dreamluau.dll"),
+            r"C:\game\ext\dreamluau.dll"
+        );
+        assert_eq!(
+            strip_windows_verbatim_str(r"\\?\c:\game\ext\dreamluau.dll"),
+            r"c:\game\ext\dreamluau.dll"
+        );
+        assert_eq!(
+            strip_windows_verbatim_str(r"\\?\UNC\server\share\dreamluau.dll"),
+            r"\\server\share\dreamluau.dll"
+        );
+        assert_eq!(
+            strip_windows_verbatim_str(r"\\?\unc\server\share\dreamluau.dll"),
+            r"\\server\share\dreamluau.dll"
+        );
+        assert_eq!(
+            strip_windows_verbatim_str(r"C:\game\ext\dreamluau.dll"),
+            r"C:\game\ext\dreamluau.dll"
+        );
+        assert_eq!(
+            strip_windows_verbatim_str(r"\\?\Volume{1234}\dreamluau.dll"),
+            r"\\?\Volume{1234}\dreamluau.dll"
+        );
+        let exact_259 = format!(r"\\?\C:\{}.dll", "a".repeat(252));
+        assert_eq!(exact_259.len() - 4, 259);
+        assert_eq!(strip_windows_verbatim_str(&exact_259), &exact_259[4..]);
+        let long_drive = format!(r"\\?\C:\{}.dll", "a".repeat(253));
+        assert_eq!(long_drive.len() - 4, 260);
+        assert_eq!(strip_windows_verbatim_str(&long_drive), long_drive);
+        let long_unc = format!(r"\\?\UNC\srv\sh\{}.dll", "a".repeat(250));
+        assert_eq!(strip_windows_verbatim_str(&long_unc), long_unc);
+    }
+
+    #[test]
+    fn windows_library_name_mapping_handles_so_prefixes_and_empty_stems() {
+        let expected = vec![PathBuf::from("plugins/example.dll")];
+        for name in [
+            "plugins/example",
+            "plugins/example.dll",
+            "plugins/libexample.so",
+            "plugins/example.so",
+        ] {
+            assert_eq!(library_paths_for(name, true).unwrap(), expected, "{name}");
+        }
+        assert!(library_paths_for("lib.so", true).is_none());
+        assert!(library_paths_for("plugins/lib.so", true).is_none());
+        assert!(library_paths_for("example.DLL", true).is_some());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_library_names_resolve_under_the_operator_root() {
+        let expected = vec![PathBuf::from("plugins/example.dll")];
+        for name in [
+            "plugins/example",
+            "plugins/example.dll",
+            "plugins/libexample.so",
+            "plugins/example.so",
+        ] {
+            assert_eq!(library_paths(name).unwrap(), expected);
+        }
+        assert!(library_paths("lib.so").is_none());
+        assert!(library_paths("example.DLL").is_some());
+        for name in [
+            "../bad.dll",
+            "/bad.dll",
+            "C:/bad.dll",
+            "file:stream.dll",
+            "bad.exe",
+        ] {
+            assert!(library_paths(name).is_none(), "{name}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_worker_selection_requires_a_dll_header() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.dll");
+        let mut header = [0u8; 120];
+        header[..2].copy_from_slice(b"MZ");
+        header[60] = 96;
+        header[96..100].copy_from_slice(b"PE\0\0");
+        header[100..102].copy_from_slice(&0x014cu16.to_le_bytes());
+        std::fs::write(&path, header).unwrap();
+        assert!(library_architecture(&path).is_err());
+        header[119] = 0x20;
+        std::fs::write(&path, header).unwrap();
+        assert!(matches!(
+            library_architecture(&path),
+            Ok(Architecture::I686)
+        ));
+        header[100..102].fill(0);
+        std::fs::write(&path, header).unwrap();
+        assert!(library_architecture(&path).is_err());
+        std::fs::write(&path, &header[..63]).unwrap();
+        assert!(library_architecture(&path).is_err());
+    }
+
+    #[test]
     fn discovers_host_beside_executable_and_honors_override() {
         let root = tempfile::tempdir().unwrap();
         let dmrun = root.path().join("dmrun");
@@ -1437,7 +1980,11 @@ mod tests {
         let names = ["dmrun-byondapi-host", "dmrun-extension-host"];
         assert!(find_host(None, Some(&dmrun), &names).is_none());
         std::fs::write(&sibling, "").unwrap();
-        assert_eq!(find_host(None, Some(&dmrun), &names), Some(sibling));
+        assert_eq!(find_host(None, Some(&dmrun), &names), Some(sibling.clone()));
+        assert_eq!(
+            find_host(Some(PathBuf::new()), Some(&dmrun), &names),
+            Some(sibling)
+        );
         assert_eq!(
             find_host(Some(explicit.clone()), Some(&dmrun), &names),
             Some(explicit)
@@ -1452,12 +1999,7 @@ mod tests {
         std::fs::set_permissions(&draft, std::fs::Permissions::from_mode(0o700)).unwrap();
         // Linux refuses to start a file while a process forked by another test still has it open for writing.
         let _ = std::fs::remove_file(&path);
-        assert!(Command::new("cp")
-            .arg(&draft)
-            .arg(&path)
-            .status()
-            .unwrap()
-            .success());
+        assert!(Command::new("cp").arg(&draft).arg(&path).status().unwrap().success());
         path
     }
 

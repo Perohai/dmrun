@@ -1,5 +1,5 @@
 //! Per-connection, post-READY browse_rsc announcements and cold downloads.
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::path::Path;
@@ -10,6 +10,8 @@ use flate2::{write::GzEncoder, Compression};
 const MAX_FILE: usize = 32 << 20;
 const MAX_SESSION: usize = 256 << 20;
 const MAX_SLOTS: usize = 65_535;
+const MAX_LOGIN_REQUESTS: usize = 4096;
+const MAX_LOGIN_BYTES: usize = MAX_SESSION;
 const CHUNK: usize = 523_776;
 
 fn content_id(bytes: &[u8]) -> u32 {
@@ -238,10 +240,21 @@ impl Catalog {
         // A plain PNG used as an appearance or flick is a type 6 resource.
         // DreamMaker keeps its original kind even in an icon slot.
         if is_png(path) {
+            let content_addressed = crate::icons::generated_resource_name(path)
+                .is_some_and(dmrun_core::media_path::generated_icon);
+            if content_addressed {
+                if let Some(&slot) = self.generated.get(path) {
+                    return Some((slot, Vec::new()));
+                }
+            }
             let name = Path::new(path).file_name()?.to_str()?;
             let source = crate::net::safe_join(root, path, true)?;
             let asset = Asset::read(&crate::net::CachedFile::Path(source), name).ok()?;
-            return self.publish(Arc::new(asset), None).ok();
+            let (slot, frames) = self.publish(Arc::new(asset), None).ok()?;
+            if content_addressed {
+                self.generated.insert(path.to_owned(), slot);
+            }
+            return Some((slot, frames));
         }
         if is_sound(path) {
             let name = Path::new(path).file_name()?.to_str()?;
@@ -309,18 +322,28 @@ pub(crate) fn late_sound_slot(out: &crate::net::WsOut, root: &Path, path: &str) 
     out.generated_icon_slot(root, path)
 }
 
+enum Active {
+    Late(Transfer),
+    Icons(crate::byond_resources::Transfer),
+}
+
 #[derive(Default)]
 pub(super) struct Session {
     catalog: Arc<Mutex<Catalog>>,
+    icons: Arc<crate::byond_resources::Resources>,
     announced: usize,
     queue: Vec<Arc<Asset>>,
     queued: HashSet<usize>,
-    active: Option<Transfer>,
+    wanted_icons: BTreeSet<u32>,
+    delivered_login_slots: HashSet<u32>,
+    login_requests: usize,
+    login_bytes: usize,
+    active: Option<Active>,
 }
 
 impl Session {
-    pub(super) fn new(catalog: Arc<Mutex<Catalog>>) -> Self {
-        Self { catalog, ..Self::default() }
+    pub(super) fn new(catalog: Arc<Mutex<Catalog>>, icons: Arc<crate::byond_resources::Resources>) -> Self {
+        Self { catalog, icons, ..Self::default() }
     }
 
     pub(super) fn handle(&mut self, event: Event) -> io::Result<Frames> {
@@ -333,13 +356,38 @@ impl Session {
             Event::Request(body) => {
                 if body.is_empty()
                     || body.len() % 4 != 0
-                    || body.len() / 4 + self.queue.len() > MAX_SLOTS
+                    || body.len() / 4 + self.queue.len() + self.wanted_icons.len() > MAX_SLOTS
                 {
                     return Err(io::Error::other("invalid native browser resource request"));
                 }
                 let catalog = self.catalog.lock().unwrap();
+                let mut counted_login_request = false;
                 for word in body.chunks_exact(4) {
                     let slot = u32::from_le_bytes(word.try_into().unwrap());
+                    if slot < catalog.first_slot {
+                        let Some(slot_len) = self.icons.slot_len(slot) else {
+                            return Err(io::Error::other("unannounced native login resource"));
+                        };
+                        if self.delivered_login_slots.contains(&slot)
+                            || self.wanted_icons.contains(&slot)
+                        {
+                            continue;
+                        }
+                        if !counted_login_request {
+                            self.login_requests = self.login_requests.saturating_add(1);
+                            if self.login_requests > MAX_LOGIN_REQUESTS {
+                                return Err(io::Error::other("native login resource request limit exceeded"));
+                            }
+                            counted_login_request = true;
+                        }
+                        let next_bytes = self.login_bytes.saturating_add(slot_len as usize);
+                        if next_bytes > MAX_LOGIN_BYTES {
+                            return Err(io::Error::other("native login resource byte limit exceeded"));
+                        }
+                        self.login_bytes = next_bytes;
+                        self.wanted_icons.insert(slot);
+                        continue;
+                    }
                     let index = slot
                         .checked_sub(catalog.first_slot)
                         .map(|n| n as usize)
@@ -355,19 +403,32 @@ impl Session {
                     .active
                     .as_mut()
                     .ok_or_else(|| io::Error::other("unsolicited native resource ack"))?;
-                out.push((159, active.chunk(&body)?));
-                if active.next == active.count {
-                    self.active = None;
-                }
+                let (chunk, finished) = match active {
+                    Active::Late(transfer) => (transfer.chunk(&body)?, transfer.next == transfer.count),
+                    Active::Icons(transfer) => {
+                        let chunk = transfer.chunk(&body)
+                            .ok_or_else(|| io::Error::other("invalid native icon acknowledgement"))?;
+                        (chunk, transfer.is_finished())
+                    }
+                };
+                out.push((159, chunk));
+                if finished { self.active = None; }
             }
         }
         if self.active.is_none() {
-            if !self.queue.is_empty() {
+            if !self.wanted_icons.is_empty() {
+                let wanted = std::mem::take(&mut self.wanted_icons);
+                let slots: Vec<u8> = wanted.iter().copied().flat_map(u32::to_le_bytes).collect();
+                let transfer = self.icons.transfer_with_cache(&slots, false)?;
+                self.delivered_login_slots.extend(wanted);
+                out.push((159, transfer.offer()));
+                self.active = Some(Active::Icons(transfer));
+            } else if !self.queue.is_empty() {
                 let (transfer, offer) = Transfer::new(&self.queue)?;
                 self.queue.clear();
                 self.queued.clear();
                 out.push((159, offer));
-                self.active = Some(transfer);
+                self.active = Some(Active::Late(transfer));
             }
         }
         Ok(out)
@@ -379,7 +440,7 @@ mod tests {
     use super::*;
 
     fn session(first_slot: u32) -> Session {
-        Session::new(Arc::new(Mutex::new(Catalog::new(first_slot))))
+        Session::new(Arc::new(Mutex::new(Catalog::new(first_slot))), Default::default())
     }
 
     fn publish(s: &mut Session, alias: &str, asset: Arc<Asset>) -> io::Result<Frames> {
@@ -453,6 +514,99 @@ mod tests {
         };
         let changed = publish(&mut s, "a.js", Arc::new(changed_asset)).unwrap();
         assert_eq!(&changed[1].1[..4], &8u32.to_le_bytes());
+    }
+
+    #[test]
+    fn login_icons_can_be_requested_after_login() {
+        // DD 516.1689: a late request for login slots gets the same archive form.
+        let root = tempfile::tempdir().unwrap();
+        let mut icons = Vec::new();
+        for (name, pixels) in [
+            ("a.dmi", include_bytes!("../../tests/native/garments.dmi").as_slice()),
+            ("b.dmi", include_bytes!("../../examples/hello/icons/toy.dmi").as_slice()),
+        ] {
+            std::fs::write(root.path().join(name), pixels).unwrap();
+            icons.push((name, pixels));
+        }
+        let resources = Arc::new(crate::byond_resources::Resources::load(root.path(), icons.iter().map(|(n, _)| (*n).to_string()).collect(), &root.path().join("room.rsc"), false).unwrap());
+        assert_eq!(resources.len(), 2);
+        let mut s = Session::new(Arc::new(Mutex::new(Catalog::new(2))), resources);
+        publish(&mut s, "x.js", Arc::new(Asset { name: "x.js".into(), id: content_id(b"js"), kind: 0, bytes: b"js"[..].into() })).unwrap();
+        let ask = |slots: &[u32]| Event::Request(slots.iter().flat_map(|s| s.to_le_bytes()).collect());
+        let ack = |offer: &[u8]| Event::Ack([&offer[..8], &[0, 1, 0, 0, 0]].concat());
+
+        let offers = s.handle(ask(&[1, 0, 1, 2])).unwrap();
+        assert_eq!(offers.len(), 1);
+        assert!(offers[0].1[21..].starts_with(b"\x0aresources\0##action=load_rsc\0\x01"));
+        let replies = s.handle(ack(&offers[0].1)).unwrap();
+        let mut raw = Vec::new();
+        flate2::read::GzDecoder::new(&replies[0].1[20..]).read_to_end(&mut raw).unwrap();
+        for (_, pixels) in &icons {
+            assert!(raw.windows(pixels.len()).any(|part| part == *pixels));
+        }
+        // The late file asked for in the same request follows as its own transfer.
+        assert_eq!(replies.len(), 2);
+        let replies = s.handle(ack(&replies[1].1)).unwrap();
+        assert_eq!(&replies[0].1[20..], b"js");
+        assert_eq!(replies.len(), 1);
+        // Re-requesting an already-delivered login slot is ignored.
+        assert!(s.handle(ask(&[0])).unwrap().is_empty());
+    }
+
+    #[test]
+    fn duplicate_post_ready_login_slot_is_ignored_and_preserves_latest_cache() {
+        let root = tempfile::tempdir().unwrap();
+        let a_pixels = include_bytes!("../../tests/native/garments.dmi").as_slice();
+        let b_pixels = include_bytes!("../../examples/hello/icons/toy.dmi").as_slice();
+        std::fs::write(root.path().join("a.dmi"), a_pixels).unwrap();
+        std::fs::write(root.path().join("b.dmi"), b_pixels).unwrap();
+        let resources = Arc::new(
+            crate::byond_resources::Resources::load(
+                root.path(),
+                vec!["a.dmi".into(), "b.dmi".into()],
+                &root.path().join("room.rsc"),
+                false,
+            )
+            .unwrap(),
+        );
+        let both: Vec<u8> = [0u32, 1].into_iter().flat_map(u32::to_le_bytes).collect();
+        let initial_cached = resources.transfer(&both).unwrap();
+
+        let mut s = Session::new(Arc::new(Mutex::new(Catalog::new(2))), resources.clone());
+        let ask = |slots: &[u32]| Event::Request(slots.iter().flat_map(|s| s.to_le_bytes()).collect());
+        let ack = |offer: &[u8]| Event::Ack([&offer[..8], &[0, 1, 0, 0, 0]].concat());
+
+        // First post-READY request for slot 0 succeeds without evicting Resources::latest.
+        let offers = s.handle(ask(&[0])).unwrap();
+        assert_eq!(offers.len(), 1);
+        // Duplicate request while slot 0 is in flight is skipped.
+        assert!(s.handle(ask(&[0])).unwrap().is_empty());
+        let replies = s.handle(ack(&offers[0].1)).unwrap();
+        assert_eq!(replies.len(), 1);
+        assert!(initial_cached.same_bundle(&resources.transfer(&both).unwrap()));
+
+        // Duplicate request after delivery is ignored.
+        assert!(s.handle(ask(&[0])).unwrap().is_empty());
+
+        // Requesting [0, 1] delivers only undelivered slot 1 and keeps Resources::latest intact.
+        let offers = s.handle(ask(&[0, 1])).unwrap();
+        assert_eq!(offers.len(), 1);
+        let replies = s.handle(ack(&offers[0].1)).unwrap();
+        let mut raw = Vec::new();
+        flate2::read::GzDecoder::new(&replies[0].1[20..]).read_to_end(&mut raw).unwrap();
+        assert!(!raw.windows(a_pixels.len()).any(|part| part == a_pixels));
+        assert!(raw.windows(b_pixels.len()).any(|part| part == b_pixels));
+        assert!(initial_cached.same_bundle(&resources.transfer(&both).unwrap()));
+        assert!(s.handle(ask(&[1])).unwrap().is_empty());
+
+        // Per-session request and byte caps reject abusive login-slot floods.
+        let mut capped_reqs = Session::new(Arc::new(Mutex::new(Catalog::new(2))), resources.clone());
+        capped_reqs.login_requests = MAX_LOGIN_REQUESTS;
+        assert!(capped_reqs.handle(ask(&[0])).is_err());
+
+        let mut capped_bytes = Session::new(Arc::new(Mutex::new(Catalog::new(2))), resources);
+        capped_bytes.login_bytes = MAX_LOGIN_BYTES;
+        assert!(capped_bytes.handle(ask(&[0])).is_err());
     }
 
     #[test]
@@ -723,5 +877,33 @@ mod tests {
         std::fs::write(&bad, b"notajpeg").unwrap();
         let file = crate::net::CachedFile::snapshot(&bad).unwrap();
         assert!(Asset::read(&file, "bad.jpg").is_err());
+    }
+
+    #[test]
+    fn generated_png_hits_catalog_cache_without_rereading_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let png = lodepng::encode32(&[lodepng::RGBA::new(10, 20, 30, 255)], 1, 1).unwrap();
+        let generated_path = "data/dmrun-rsc/icon-0123456789abcdef0123456789abcdef.png";
+        let non_generated_path = "data/dmrun-rsc/render-0123456789abcdef0123456789abcdef.png";
+        std::fs::create_dir_all(dir.path().join("data/dmrun-rsc")).unwrap();
+        std::fs::write(dir.path().join(generated_path), &png).unwrap();
+        std::fs::write(dir.path().join(non_generated_path), &png).unwrap();
+
+        let mut catalog = Catalog::new(5);
+        let (slot, frames) = catalog.generated_icon(dir.path(), generated_path).unwrap();
+        assert_eq!(slot, 5);
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].0, 14);
+
+        // Removing the file proves subsequent lookups hit `self.generated` without touching disk.
+        std::fs::remove_file(dir.path().join(generated_path)).unwrap();
+        let (cached_slot, cached_frames) = catalog.generated_icon(dir.path(), generated_path).unwrap();
+        assert_eq!(cached_slot, slot);
+        assert!(cached_frames.is_empty());
+
+        // Non-generated PNGs are not cached in `self.generated` and still read from disk.
+        assert!(catalog.generated_icon(dir.path(), non_generated_path).is_some());
+        std::fs::remove_file(dir.path().join(non_generated_path)).unwrap();
+        assert!(catalog.generated_icon(dir.path(), non_generated_path).is_none());
     }
 }

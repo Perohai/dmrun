@@ -156,15 +156,27 @@ pub(crate) struct ClientCapabilities {
     pub mouse_move: bool,
     pub mouse_wheel: bool,
     pub hide_popup_menus: bool,
+    pub resources: ResourceLoading,
 }
 
-/// DreamDaemon resends the complete settings record when client.perspective
-/// or client.show_popup_menus changes. A camera binding alone does not move
+/// How client.preload_rsc was compiled. A later assignment only changes the package URL.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum ResourceLoading {
+    OnDemand,
+    #[default]
+    Preload,
+    PreloadAll,
+}
+
+/// DreamDaemon resends the complete settings record when client.perspective,
+/// client.show_popup_menus or client.preload_rsc changes. A camera binding alone does not move
 /// DreamSeeker's sight origin.
-pub(crate) fn client_settings(resource_count: u32, perspective: u8, caps: ClientCapabilities) -> Vec<u8> {
+pub(crate) fn client_settings(resource_count: u32, perspective: u8, caps: ClientCapabilities, package_url: &str) -> Vec<u8> {
     // The native auth commands (.weblogin) reach the server only as raw command lines.
     let command = caps.command || crate::auth::get().is_some();
-    let mut policy = vec![u8::from(caps.click), u8::from(caps.dbl_click), 1, 1, 0, 1, 0, 0];
+    let on_demand = u8::from(caps.resources == ResourceLoading::OnDemand);
+    let preload_all = u8::from(caps.resources == ResourceLoading::PreloadAll);
+    let mut policy = vec![u8::from(caps.click), u8::from(caps.dbl_click), 1, 1, 0, 1, on_demand, preload_all];
     policy.extend(resource_count.to_le_bytes());
     policy.extend(caps.flags(command, perspective).to_le_bytes());
     if caps.extended_mouse() != 0 {
@@ -172,7 +184,8 @@ pub(crate) fn client_settings(resource_count: u32, perspective: u8, caps: Client
     }
     policy.extend(516u16.to_le_bytes());
     policy.extend(490u16.to_le_bytes());
-    policy.extend([0, 0, 0]);
+    policy.extend([0, 0]);
+    push_string(&mut policy, package_url);
     push_string(&mut policy, "Commands");
     policy.push(255);
     policy.extend(1689u32.to_le_bytes());
@@ -185,6 +198,8 @@ impl ClientCapabilities {
         [
             (self.click, 0x04),
             (self.dbl_click, 0x08),
+            (self.resources == ResourceLoading::OnDemand, 0x0800),
+            (self.resources == ResourceLoading::PreloadAll, 0x1000),
             (command, 0x4000),
             (self.mouse_up, 0x0020_0000),
             (self.mouse_down, 0x0040_0000),
@@ -205,8 +220,14 @@ impl ClientCapabilities {
     }
 }
 
-fn send_initial<W: Write>(writer: &mut W, key: u32, resources: &Resources, caps: ClientCapabilities) -> io::Result<()> {
-    write_frame(writer, T_CLIENT_SETTINGS, &client_settings(resources.len(), 0, caps), key)?;
+fn send_initial<W: Write>(
+    writer: &mut W,
+    key: u32,
+    resources: &Resources,
+    caps: ClientCapabilities,
+    package_url: &str,
+) -> io::Result<()> {
+    write_frame(writer, T_CLIENT_SETTINGS, &client_settings(resources.len(), 0, caps, package_url), key)?;
     let mut name = Vec::new();
     name.extend_from_slice(&u32::MAX.to_le_bytes());
     push_string(&mut name, "");
@@ -217,13 +238,23 @@ fn send_initial<W: Write>(writer: &mut W, key: u32, resources: &Resources, caps:
     write_frame(writer, 205, &[], key)
 }
 
-fn send_ready_state<W: Write>(writer: &mut W, key: u32, tick_ms: u32, icon_size: u16) -> io::Result<()> {
+/// How DreamSeeker lays out the map and orders what stands on it.
+#[derive(Clone, Copy)]
+pub struct MapLayout {
+    pub icon_size: (u16, u16),
+    pub format: u16,
+}
+
+impl MapLayout {
+    fn body(self) -> Vec<u8> {
+        [self.icon_size.0, self.icon_size.1, self.format].map(u16::to_le_bytes).concat()
+    }
+}
+
+fn send_ready_state<W: Write>(writer: &mut W, key: u32, tick_ms: u32, layout: MapLayout) -> io::Result<()> {
     let lag = u64::from(tick_ms) | (u64::from(tick_ms) << 32);
     write_frame(writer, 55, &lag.to_le_bytes(), key)?;
-    let mut size = [0u8; 6];
-    size[..2].copy_from_slice(&icon_size.to_le_bytes());
-    size[2..4].copy_from_slice(&icon_size.to_le_bytes());
-    write_frame(writer, 200, &size, key)
+    write_frame(writer, 200, &layout.body(), key)
 }
 
 /// A stock 516.1688 skin definition is the verbatim DMF, hub and custom-skin flag.
@@ -655,6 +686,7 @@ fn begin_native_entry(
     expected: &mut u16,
     resources: &Resources,
     caps: ClientCapabilities,
+    package_url: &str,
     hub_addr: Option<&str>,
 ) -> io::Result<Option<NativeAdmission>> {
     let (reply, decision) = channel();
@@ -763,7 +795,7 @@ fn begin_native_entry(
                             }
                         }
                         stream.set_read_timeout(Some(PRE_READY_READ_TIMEOUT))?;
-                        send_initial(stream, *key, resources, caps)?;
+                        send_initial(stream, *key, resources, caps, package_url)?;
                         return Ok(Some(NativeAdmission { guest, hub_verified }));
                     }
                     Err(message) => {
@@ -851,7 +883,11 @@ fn wait_for_ready<S: Read + Write>(
     }
 }
 
-fn native_session(mut stream: TcpStream, handshake: crate::net::admission::Handshake, conn: u64, events: Sender<NetEvent>, world_name: String, initial_view: Arc<std::sync::RwLock<Arc<Vec<u8>>>>, resources: Arc<Resources>, skin: Arc<EntrySkin>, allow_topic: bool, tick_ms: u32, icon_size: u16, caps: ClientCapabilities) -> io::Result<()> {
+fn link_only_allows(kind: u16) -> bool {
+    matches!(kind, 58 | 11 | 25)
+}
+
+fn native_session(mut stream: TcpStream, handshake: crate::net::admission::Handshake, conn: u64, events: Sender<NetEvent>, world_name: String, initial_view: Arc<std::sync::RwLock<Arc<Vec<u8>>>>, resources: Arc<Resources>, skin: Arc<EntrySkin>, allow_topic: bool, tick_ms: u32, layout: MapLayout, caps: ClientCapabilities, initial_package: Arc<str>) -> io::Result<()> {
     stream.set_nodelay(true)?;
     stream.set_read_timeout(Some(Duration::from_secs(15)))?;
     stream.set_write_timeout(Some(Duration::from_secs(15)))?;
@@ -909,7 +945,7 @@ fn native_session(mut stream: TcpStream, handshake: crate::net::admission::Hands
         }
     };
     let mut expected = next_sequence(sequence);
-    let Some(NativeAdmission { guest, hub_verified }) = begin_native_entry(&mut stream, conn, &events, &parsed_auth, version, &mut key, &mut expected, &resources, caps, None)
+    let Some(NativeAdmission { guest, hub_verified }) = begin_native_entry(&mut stream, conn, &events, &parsed_auth, version, &mut key, &mut expected, &resources, caps, &initial_package, None)
         .map_err(|e| if e.to_string().starts_with("cert_reply:") { e } else { phase_err("admission", e) })? else {
         return Ok(());
     };
@@ -933,7 +969,7 @@ fn native_session(mut stream: TcpStream, handshake: crate::net::admission::Hands
     if crate::settings::env_var_os("DMRUN_NATIVE_RESOURCE_STATS").is_some() {
         eprintln!("[native-cache] announced={} requested={requested_slots} ready=1", resources.len());
     }
-    send_ready_state(&mut stream, key, tick_ms, icon_size).map_err(|e| phase_err("world_entry", e))?;
+    send_ready_state(&mut stream, key, tick_ms, layout).map_err(|e| phase_err("world_entry", e))?;
     let initial_view=initial_view.read().unwrap().clone();
     write_frame(&mut stream, 62, &initial_view, key).map_err(|e| phase_err("world_entry", e))?;
     send_world_entry(&mut stream, key, &world_name, &skin).map_err(|e| phase_err("world_entry", e))?;
@@ -946,7 +982,7 @@ fn native_session(mut stream: TcpStream, handshake: crate::net::admission::Hands
 
     let (out_tx, out_rx) = crate::net::NativeSender::socket_channel(Arc::new(stream.try_clone()?));
     let catalog = Arc::new(std::sync::Mutex::new(browser_resource::Catalog::new(resources.len())));
-    let mut browser_resources = browser_resource::Session::new(catalog.clone());
+    let mut browser_resources = browser_resource::Session::new(catalog.clone(), resources.clone());
     let reply_tx = out_tx.clone();
     let lists = Arc::new(std::sync::Mutex::new(ListOffers::default()));
     let reader_lists = lists.clone();
@@ -973,7 +1009,7 @@ fn native_session(mut stream: TcpStream, handshake: crate::net::admission::Hands
         loop {
             match read_frame(&mut disconnect_reader, true, Some(key)) {
                 Ok(packet) if packet.kind == QUIT => break,
-                Ok(packet) if link_only && !matches!(packet.kind, 58 | 11 | 25 | 60 | 159) => continue,
+                Ok(packet) if link_only && !link_only_allows(packet.kind) => continue,
                 Ok(packet) if packet.kind == 11 => {
                     // Appearance bindings were already sent with the VM view.
                     if reply_tx.send(crate::net::WsPayload::Native(24, Vec::new())).is_err() { break; }
@@ -1061,8 +1097,9 @@ fn native_session(mut stream: TcpStream, handshake: crate::net::admission::Hands
     result
 }
 
-pub fn spawn(bind: std::net::SocketAddr, events: Sender<NetEvent>, next_conn: Arc<AtomicU64>, world_name: String, initial_view: Arc<std::sync::RwLock<Arc<Vec<u8>>>>, resources: Arc<Resources>, skin_source: Option<String>, world_hub: String, allow_topic: bool, tick_ms: u32, icon_size: u16, caps: ClientCapabilities) -> anyhow::Result<()> {
+pub fn spawn(bind: std::net::SocketAddr, events: Sender<NetEvent>, next_conn: Arc<AtomicU64>, world_name: String, initial_view: Arc<std::sync::RwLock<Arc<Vec<u8>>>>, resources: Arc<Resources>, skin_source: Option<String>, world_hub: String, allow_topic: bool, tick_ms: u32, layout: MapLayout, caps: ClientCapabilities, initial_package: String) -> anyhow::Result<()> {
     let skin = Arc::new(EntrySkin::new(skin_source, world_hub)?);
+    let initial_package: Arc<str> = initial_package.into();
     let listener = TcpListener::bind(bind)?;
     thread::spawn(move || {
         for stream in listener.incoming().flatten() {
@@ -1073,10 +1110,11 @@ pub fn spawn(bind: std::net::SocketAddr, events: Sender<NetEvent>, next_conn: Ar
             let resources = resources.clone();
             let initial_view = initial_view.clone();
             let skin = skin.clone();
+            let initial_package = initial_package.clone();
             let _ = thread::Builder::new()
                 .name("dmrun-byond-session".into())
                 .spawn(move || {
-                    if let Err(e) = native_session(stream, handshake, conn, events, world_name, initial_view, resources, skin, allow_topic, tick_ms, icon_size, caps) {
+                    if let Err(e) = native_session(stream, handshake, conn, events, world_name, initial_view, resources, skin, allow_topic, tick_ms, layout, caps, initial_package) {
                         eprintln!("[byond] native session ended: {e}");
                     }
                 });
@@ -1240,7 +1278,7 @@ var/entered = 0
             let worker = thread::spawn(move || {
                 let mut seq = 1;
                 let mut key = 42;
-                begin_native_entry(&mut socket, conn, &events, &auth, version, &mut key, &mut seq, &Resources::default(), ClientCapabilities::default(), None)
+                begin_native_entry(&mut socket, conn, &events, &auth, version, &mut key, &mut seq, &Resources::default(), ClientCapabilities::default(), "", None)
             });
             let NetEvent::CheckNativeLogin { conn: requested, key: check_key, cid: check_cid, peer: ip, version, reply } =
                 requests.recv_timeout(Duration::from_secs(2)).unwrap() else { panic!("expected admission request") };
@@ -1367,14 +1405,14 @@ var/entered = 0
     #[test]
     fn client_settings_follow_the_sight_origin_in_all_four_perspectives() {
         // DD 516.1688 changed only byte 15, bit 3 for perspectives 1 and 3.
-        let body = client_settings(23, 0, ClientCapabilities::default());
+        let body = client_settings(23, 0, ClientCapabilities::default(), "");
         assert_eq!(body[8..12], 23u32.to_le_bytes());
         assert_eq!(body[15], 0);
         let mut eye = body.clone();
         eye[15] |= 8;
-        assert_eq!(client_settings(23, 1, ClientCapabilities::default()), eye);
-        assert_eq!(client_settings(23, 2, ClientCapabilities::default()), body);
-        assert_eq!(client_settings(23, 3, ClientCapabilities::default()), eye);
+        assert_eq!(client_settings(23, 1, ClientCapabilities::default(), ""), eye);
+        assert_eq!(client_settings(23, 2, ClientCapabilities::default(), ""), body);
+        assert_eq!(client_settings(23, 3, ClientCapabilities::default(), ""), eye);
     }
 
     #[test]
@@ -1404,9 +1442,11 @@ var/entered = 0
             (0, ClientCapabilities { mouse_over: true, mouse_move: true, ..none }, "0000010100010000010000000021008201000000"),
             (0, ClientCapabilities { mouse_wheel: true, ..none }, "0000010100010000010000000021008002000000"),
             (0, all, "0101010100010000010000000c61e08303000000"),
+            (0, ClientCapabilities { resources: ResourceLoading::OnDemand, ..none }, "00000101000101000100000000290000"),
+            (0, ClientCapabilities { resources: ResourceLoading::PreloadAll, ..none }, "00000101000100010100000000310000"),
             (1, all, "0101010100010000010000000c61e08b03000000"),
         ] {
-            assert_eq!(client_settings(1, perspective, caps), hex(&format!("{head}{tail}")), "{caps:?}");
+            assert_eq!(client_settings(1, perspective, caps, ""), hex(&format!("{head}{tail}")), "{caps:?}");
         }
     }
 
@@ -1521,6 +1561,19 @@ var/entered = 0
         assert!(skin.custom);
     }
 
+    // DreamDaemon 516.1689.
+    #[test]
+    fn the_map_format_follows_the_icon_size() {
+        for (icon_size, format, stock) in [
+            ((32, 32), 0, [0x20, 0, 0x20, 0, 0, 0]),
+            ((32, 32), 1, [0x20, 0, 0x20, 0, 1, 0]),
+            ((32, 32), 2, [0x20, 0, 0x20, 0, 2, 0]),
+            ((48, 32), 0x8000, [0x30, 0, 0x20, 0, 0, 0x80]),
+        ] {
+            assert_eq!(MapLayout { icon_size, format }.body(), stock);
+        }
+    }
+
     #[test]
     fn world_entry_creates_skin_and_world_information() {
         let key = 0x12345678;
@@ -1614,7 +1667,7 @@ var/entered = 0
             let worker = thread::spawn(move || {
                 let mut seq = 10;
                 let mut key = 99;
-                let res = begin_native_entry(&mut socket, 1, &events, &auth_copy, version, &mut key, &mut seq, &Resources::default(), ClientCapabilities::default(), None);
+                let res = begin_native_entry(&mut socket, 1, &events, &auth_copy, version, &mut key, &mut seq, &Resources::default(), ClientCapabilities::default(), "", None);
                 (res, seq)
             });
             let NetEvent::CheckNativeLogin { conn, key, cid, peer: ip, version, reply } = requests.recv_timeout(Duration::from_secs(2)).unwrap() else { panic!() };
@@ -1695,7 +1748,7 @@ var/entered = 0
             let worker = thread::spawn(move || {
                 let mut seq = 10;
                 let mut key = 99;
-                let res = begin_native_entry(&mut socket, 1, &events, &auth_copy, version, &mut key, &mut seq, &Resources::default(), ClientCapabilities::default(), Some(&hub_addr));
+                let res = begin_native_entry(&mut socket, 1, &events, &auth_copy, version, &mut key, &mut seq, &Resources::default(), ClientCapabilities::default(), "", Some(&hub_addr));
                 (res, seq, key)
             });
             let NetEvent::CheckNativeLogin { conn, key, cid, peer: ip, version, reply } = requests.recv_timeout(Duration::from_secs(2)).unwrap() else { panic!() };
@@ -1852,6 +1905,7 @@ var/entered = 0
                     &mut seq,
                     &Resources::default(),
                     ClientCapabilities::default(),
+                    "",
                     None,
                 );
                 (res, socket.read_timeout().unwrap())
@@ -1933,6 +1987,7 @@ var/entered = 0
                     &mut seq,
                     &Resources::default(),
                     ClientCapabilities::default(),
+                    "",
                     Some(&hub_addr),
                 );
                 (res, socket.read_timeout().unwrap())
@@ -2072,5 +2127,44 @@ var/entered = 0
             assert_eq!(err.kind(), io::ErrorKind::InvalidData);
             assert!(err.to_string().contains("too many unexpected pre-READY frames"), "{err}");
         }
+    }
+
+    #[test]
+    fn link_only_rejects_resource_transfer_frames() {
+        assert!(!link_only_allows(60));
+        assert!(!link_only_allows(159));
+        assert!(link_only_allows(58));
+        assert!(link_only_allows(11));
+        assert!(link_only_allows(25));
+    }
+
+    #[test]
+    fn send_initial_advertises_compiled_preload_rsc_package_url() {
+        use crate::interp::Vm;
+
+        let root = tempfile::tempdir().unwrap();
+        let dme = root.path().join("pkg.dme");
+        std::fs::write(
+            &dme,
+            "/client/preload_rsc = \"https://cdn.example.com/pkg.zip\"\n/world/maxx = 1\n/world/maxy = 1\n",
+        )
+        .unwrap();
+        let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+        let vm = Vm::new(ctx, tree, root.path().into(), Default::default());
+        let caps = vm.native_client_caps();
+        let pkg = vm.native_compiled_resource_package();
+        assert_eq!(caps.resources, ResourceLoading::OnDemand);
+        assert_eq!(pkg, "https://cdn.example.com/pkg.zip");
+
+        let mut wire = Vec::new();
+        send_initial(&mut wire, 0x1234_5678, &Resources::default(), caps, &pkg).unwrap();
+        let mut cursor = io::Cursor::new(wire);
+        let first = read_frame(&mut cursor, false, Some(0x1234_5678)).unwrap();
+        assert_eq!(first.kind, T_CLIENT_SETTINGS);
+        let advertised = String::from_utf8(
+            first.data[22..].split(|&c| c == 0).next().unwrap().to_vec(),
+        )
+        .unwrap();
+        assert_eq!(advertised, "https://cdn.example.com/pkg.zip");
     }
 }

@@ -291,6 +291,8 @@ impl SelfUpdater {
         let mut reasons = Vec::new();
         if operator.managed_children_busy() {
             reasons.push("managed_players_online");
+        } else if operator.managed_child_count() > 0 {
+            reasons.push("managed_world_running");
         }
         if operator.has_active_deployment_job() {
             reasons.push("deployment_job_active");
@@ -311,6 +313,46 @@ impl SelfUpdater {
             reasons.push("active_request");
         }
         reasons
+    }
+
+    /// True when Studio should self-replace right at the round boundary of `exiting_id`
+    /// (after the old round exits cleanly and BEFORE spawning the next round) instead of
+    /// spawning a doomed child under the old Studio binary and killing it seconds later.
+    pub(crate) fn can_handoff_round_swap(
+        &self,
+        exiting_id: &str,
+        operator: &OperatorManager,
+        live_mapping: &LiveMappingManager,
+        worlds: &Worlds,
+        platform_update_busy: bool,
+    ) -> bool {
+        if !self.config.auto_restart_on_round_swap || self.restart_requested() {
+            return false;
+        }
+        if !self.check_staged_now() {
+            return false;
+        }
+        if operator.managed_child_count() > 0 {
+            return false;
+        }
+        if operator.has_other_active_deployment_job(exiting_id) {
+            return false;
+        }
+        if self.has_unverified_staged_engine(operator) {
+            return false;
+        }
+        if live_mapping.is_active()
+            || worlds.active_count() > 0
+            || platform_update_busy
+            || self.active_interactive_reqs.load(Ordering::Acquire) > 0
+        {
+            return false;
+        }
+        true
+    }
+
+    pub(crate) fn trigger_round_swap_handoff(&self) {
+        self.trigger("round_swap_handoff");
     }
 
     /// Observe binary status & instance round-swap epochs, arming a graceful self-restart
@@ -338,12 +380,14 @@ impl SelfUpdater {
                 .staged_pending
         };
 
-        // Always track instance boot epochs so we recognize the exact round-swap transition.
+        // Track boot epochs only for externally managed / non-child instances so Studio
+        // never reacts to a freshly-booted Studio-managed child by killing it post-boot
+        // (managed children hand off between rounds via `can_handoff_round_swap` instead).
         let epochs = operator.instance_boot_epochs();
         let swap_seen = {
             let mut st = self.watcher.lock().unwrap_or_else(|e| e.into_inner());
             for (id, boot) in epochs {
-                if boot == 0 {
+                if boot == 0 || operator.is_running(&id) {
                     continue;
                 }
                 match st.seen_boots.get(&id).copied() {
@@ -713,5 +757,96 @@ mod tests {
             "SelfUpdater should arm round_swap once staged engine is verified"
         );
         assert_eq!(self_updater.restart_reason().as_deref(), Some("round_swap"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn can_handoff_round_swap_ignores_exiting_deployment_lock_and_checks_staged_engine() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::Arc;
+        use crate::operator::store::CreateInstanceRequest;
+
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let wt = dir.path().join("worktree");
+        let v1_dir = dir.path().join("v1");
+        let v2_dir = dir.path().join("v2");
+        for d in [&data_dir, &wt, &v1_dir, &v2_dir] {
+            fs::create_dir_all(d).unwrap();
+        }
+        fs::write(wt.join("tgstation.dme"), "// dme\n").unwrap();
+
+        let v1_bin = v1_dir.join("dmrun");
+        let v2_bin = v2_dir.join("dmrun");
+        fs::write(&v1_bin, b"#!/bin/sh\necho 'usage: dmrun v1'\n").unwrap();
+        fs::write(
+            &v2_bin,
+            b"#!/bin/sh\nif [ \"$1\" = \"prewarm\" ]; then exit 0; fi\necho 'usage: dmrun v2'\n",
+        )
+        .unwrap();
+        fs::set_permissions(&v1_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&v2_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let studio_link = dir.path().join("studio-active");
+        std::os::unix::fs::symlink(&v1_dir, &studio_link).unwrap();
+        let target_exe = studio_link.join("dmrun");
+        let fp1 = BinaryFingerprint::capture(&target_exe).unwrap();
+
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let operator = OperatorManager::new(data_dir, Some(v1_bin), shutdown, false).unwrap();
+        operator
+            .store
+            .create(CreateInstanceRequest {
+                id: Some("game".into()),
+                name: "Game".into(),
+                worktree_dir: Some(wt.to_string_lossy().into_owned()),
+                dme_path: Some("tgstation.dme".into()),
+                http_port: Some(18391),
+                auto_start: Some(true),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let live_mapping = LiveMappingManager::new();
+        let worlds = Worlds::default();
+        let updater = SelfUpdater::with_target_and_fp(
+            SelfUpdateConfig {
+                reboot_exe: Some(target_exe.clone()),
+                auto_restart_idle_secs: 0,
+                auto_restart_on_round_swap: true,
+                reboot_exit_code: Some(75),
+            },
+            Some(target_exe),
+            Some(fp1),
+        );
+
+        // No staged binary yet -> cannot hand off.
+        assert!(!updater.can_handoff_round_swap("game", &operator, &live_mapping, &worlds, false));
+
+        // Flip to verified v2 -> even while "game"'s own deployment lock is held by the
+        // exit monitor, handoff succeeds; an unrelated instance's lock still blocks it.
+        let tmp_link = dir.path().join("studio-active.new");
+        std::os::unix::fs::symlink(&v2_dir, &tmp_link).unwrap();
+        fs::rename(&tmp_link, &studio_link).unwrap();
+        operator.validate_engine_binary_pre_flip(&v2_bin, "v2").unwrap();
+
+        let game_lock = operator.supervisor.deployment_lock("game");
+        let _game_guard = game_lock.lock().unwrap();
+        assert!(
+            updater.can_handoff_round_swap("game", &operator, &live_mapping, &worlds, false),
+            "exiting instance's own deployment lock must not block round-swap handoff"
+        );
+
+        let other_lock = operator.supervisor.deployment_lock("other");
+        let _other_guard = other_lock.lock().unwrap();
+        assert!(
+            !updater.can_handoff_round_swap("game", &operator, &live_mapping, &worlds, false),
+            "another instance's active deployment lock must block round-swap handoff"
+        );
+        drop(_other_guard);
+
+        updater.trigger_round_swap_handoff();
+        assert!(updater.restart_requested());
+        assert_eq!(updater.restart_reason().as_deref(), Some("round_swap_handoff"));
     }
 }

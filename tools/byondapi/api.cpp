@@ -112,6 +112,43 @@ static json receive() {
     if (!std::getline(std::cin, line)) _exit(0);
     return json::parse(line);
 }
+static std::string last_error_safe(char const *msg) {
+    return msg ? msg : "";
+}
+template<class F>
+static bool guard_bool(F&& f) noexcept {
+    try {
+        return f();
+    } catch (std::exception const& e) {
+        try { last_error = e.what(); } catch (...) {}
+        return false;
+    } catch (...) {
+        try { last_error = "unexpected C++ exception"; } catch (...) {}
+        return false;
+    }
+}
+template<class T, class F>
+static T guard_value(T fallback, F&& f) noexcept {
+    try {
+        return f();
+    } catch (std::exception const& e) {
+        try { last_error = e.what(); } catch (...) {}
+        return fallback;
+    } catch (...) {
+        try { last_error = "unexpected C++ exception"; } catch (...) {}
+        return fallback;
+    }
+}
+template<class F>
+static void guard_void(F&& f) noexcept {
+    try {
+        f();
+    } catch (std::exception const& e) {
+        try { last_error = e.what(); } catch (...) {}
+    } catch (...) {
+        try { last_error = "unexpected C++ exception"; } catch (...) {}
+    }
+}
 static void invoke(json const& request) {
     if (request.at(0) == "capabilities") {
         send({"capabilities", 1});
@@ -130,6 +167,11 @@ static void invoke(json const& request) {
     std::string name = request.at(1);
     using Fn = V (*)(u4c,V*);
 #ifdef _WIN32
+    // Reject BYOND's @-prefixed stdcall exports rather than invoking them via __cdecl.
+    if (!name.empty() && name[0] == '@') {
+        send({"error", "stdcall (@-prefixed) exports are not supported by this worker: " + name});
+        return;
+    }
     auto fn = GetProcAddress(library, name.c_str());
 #else
     auto fn = dlsym(library, name.c_str());
@@ -158,29 +200,113 @@ static void invoke(json const& request) {
     }
 }
 #ifdef _WIN32
+static std::wstring normalize_windows_library_path(wchar_t const *raw) {
+    std::wstring path(raw);
+    if (path.rfind(L"\\\\?\\", 0) != 0) return path;
+    std::wstring rest = path.substr(4);
+    if (rest.size() >= 4 &&
+        (rest[0] == L'U' || rest[0] == L'u') &&
+        (rest[1] == L'N' || rest[1] == L'n') &&
+        (rest[2] == L'C' || rest[2] == L'c') &&
+        rest[3] == L'\\') {
+        std::wstring tail = rest.substr(4);
+        if (!tail.empty() && 2 + tail.size() < MAX_PATH) return L"\\\\" + tail;
+        return path;
+    }
+    if (rest.size() >= 3 &&
+        ((rest[0] >= L'A' && rest[0] <= L'Z') || (rest[0] >= L'a' && rest[0] <= L'z')) &&
+        rest[1] == L':' && rest[2] == L'\\' &&
+        rest.size() < MAX_PATH) {
+        return rest;
+    }
+    return path;
+}
 extern "C" __declspec(dllexport) int dmrun_extension_host(wchar_t const *path) {
-    main_thread = std::this_thread::get_id();
-    // Reserve stdout for the protocol. DLL output must not corrupt the JSON stream.
-    channel = _fdopen(_dup(_fileno(stdout)), "wb");
-    if (!channel || _dup2(_fileno(stderr), _fileno(stdout)) < 0) return 1;
-    SetStdHandle(STD_OUTPUT_HANDLE, GetStdHandle(STD_ERROR_HANDLE));
-    _setmode(_fileno(stdin), _O_BINARY);
-    library = LoadLibraryExW(path, nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR |
-        LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
-    if (!library) {
-        send({"fatal", "LoadLibraryExW failed with Windows error " + std::to_string(GetLastError())});
+    try {
+        if (!path) return 1;
+        main_thread = std::this_thread::get_id();
+        // Reserve stdout for the protocol. DLL output must not corrupt the JSON stream.
+        int out_fd = _fileno(stdout);
+        if (out_fd < 0) return 1;
+        int channel_fd = _dup(out_fd);
+        if (channel_fd < 0) return 1;
+        channel = _fdopen(channel_fd, "wb");
+        if (!channel) {
+            _close(channel_fd);
+            return 1;
+        }
+        int err_fd = _fileno(stderr);
+        if (err_fd >= 0) {
+            if (_dup2(err_fd, out_fd) < 0) return 1;
+            SetStdHandle(STD_OUTPUT_HANDLE, GetStdHandle(STD_ERROR_HANDLE));
+        } else {
+            FILE *nul = nullptr;
+            if (freopen_s(&nul, "NUL", "w", stdout) != 0 || !nul) return 1;
+            HANDLE nul_handle = CreateFileW(
+                L"NUL",
+                GENERIC_WRITE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                nullptr,
+                OPEN_EXISTING,
+                0,
+                nullptr);
+            if (nul_handle == INVALID_HANDLE_VALUE) return 1;
+            if (!SetStdHandle(STD_OUTPUT_HANDLE, nul_handle)) {
+                CloseHandle(nul_handle);
+                return 1;
+            }
+        }
+        int in_fd = _fileno(stdin);
+        if (in_fd < 0 || _setmode(in_fd, _O_BINARY) < 0) return 1;
+        std::wstring load_path = normalize_windows_library_path(path);
+        library = LoadLibraryExW(load_path.c_str(), nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR |
+            LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if (!library) {
+            send({"fatal", "LoadLibraryExW failed with Windows error " + std::to_string(GetLastError())});
+            return 1;
+        }
+        for (;;) invoke(receive());
+    } catch (std::exception const& e) {
+        if (channel) {
+            try { send({"fatal", e.what()}); } catch (...) {}
+        }
+        return 1;
+    } catch (...) {
+        if (channel) {
+            try { send({"fatal", "unexpected C++ exception"}); } catch (...) {}
+        }
         return 1;
     }
+}
 #else
 extern "C" int dmrun_extension_host(char const *path) {
-    main_thread = std::this_thread::get_id();
-    channel = fdopen(dup(STDOUT_FILENO), "w");
-    if (!channel || dup2(STDERR_FILENO, STDOUT_FILENO) < 0) return 1;
-    library = dlopen(path, RTLD_NOW | RTLD_LOCAL);
-    if (!library) { send({"fatal", dlerror()}); return 1; }
-#endif
-    for (;;) invoke(receive());
+    try {
+        if (!path) return 1;
+        main_thread = std::this_thread::get_id();
+        int channel_fd = dup(STDOUT_FILENO);
+        if (channel_fd < 0) return 1;
+        channel = fdopen(channel_fd, "w");
+        if (!channel) {
+            close(channel_fd);
+            return 1;
+        }
+        if (dup2(STDERR_FILENO, STDOUT_FILENO) < 0) return 1;
+        library = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+        if (!library) { send({"fatal", dlerror()}); return 1; }
+        for (;;) invoke(receive());
+    } catch (std::exception const& e) {
+        if (channel) {
+            try { send({"fatal", e.what()}); } catch (...) {}
+        }
+        return 1;
+    } catch (...) {
+        if (channel) {
+            try { send({"fatal", "unexpected C++ exception"}); } catch (...) {}
+        }
+        return 1;
+    }
 }
+#endif
 static bool request_main(char const *op, json args, json& result, bool persistent) {
     send({"callback", op, std::move(args), persistent});
     for (;;) {
@@ -217,7 +343,7 @@ static bool copied(std::string const& s, char *buf, u4c *size) {
 }
 void Byond_GetVersion(u4c *v,u4c *b) { *v=516; *b=1689; }
 bool Byond_LastError(char *buf,u4c *n) { return copied(last_error,buf,n); }
-void Byond_SetLastError(char const *msg) { last_error=msg; }
+void Byond_SetLastError(char const *msg) { guard_void([&] { last_error = last_error_safe(msg); }); }
 void ByondValue_Clear(V *v) { *v = {}; }
 ByondValueType ByondValue_Type(V const *v) { return v->type; }
 bool ByondValue_IsNull(V const *v) { return v->type == 0; }
@@ -225,48 +351,72 @@ bool ByondValue_IsNum(V const *v) { return v->type == 42; }
 bool ByondValue_IsStr(V const *v) { return v->type == 6; }
 bool ByondValue_IsList(V const *v) { return v->type == 15; }
 bool ByondValue_IsTrue(V const *v) {
-    if (!v->type) return false;
-    if (v->type == 42) return v->data.num != 0;
-    if (v->type == 6) return !string_at(v->data.ref).empty();
-    return true;
+    return guard_bool([&] {
+        if (!v->type) return false;
+        if (v->type == 42) return v->data.num != 0;
+        if (v->type == 6) return !string_at(v->data.ref).empty();
+        return true;
+    });
 }
 float ByondValue_GetNum(V const *v) { return v->type == 42 ? v->data.num : 0; }
 u4c ByondValue_GetRef(V const *v) { return v->data.ref; }
 void ByondValue_SetNum(V *v,float n) { *v={}; v->type=42; v->data.num=n; }
 void ByondValue_SetRef(V *v,ByondValueType t,u4c id) { *v={}; v->type=t; v->data.ref=id; }
 void ByondValue_SetStrId(V *v,u4c id) { ByondValue_SetRef(v,6,id); }
-void ByondValue_SetStr(V *v,char const *s) { ByondValue_SetStrId(v,intern(s)); }
-u4c Byond_AddGetStrId(char const *s) { return intern(s); }
+void ByondValue_SetStr(V *v,char const *s) {
+    guard_void([&] {
+        if (!s) { *v = {}; return; }
+        ByondValue_SetStrId(v, intern(s));
+    });
+}
+u4c Byond_AddGetStrId(char const *s) {
+    return guard_value(u4c(-1), [&] { return s ? intern(s) : u4c(-1); });
+}
 u4c Byond_GetStrId(char const *s) {
-    {
-        std::lock_guard<std::mutex> lock(strings_mutex);
-        auto i=strings.find(s);
-        if (i != strings.end()) return i->second;
-    }
-    json r;
-    return request("known_string",{s},r) && r.get<bool>() ? intern(s) : u4c(-1);
+    return guard_value(u4c(-1), [&] {
+        if (!s) return u4c(-1);
+        {
+            std::lock_guard<std::mutex> lock(strings_mutex);
+            auto i=strings.find(s);
+            if (i != strings.end()) return i->second;
+        }
+        json r;
+        return request("known_string",{s},r) && r.get<bool>() ? intern(s) : u4c(-1);
+    });
 }
 bool ByondValue_Equals(V const *a,V const *b) {
     return a->type == b->type && (a->type == 42 ? a->data.num == b->data.num : a->data.ref == b->data.ref);
 }
 bool Byond_ToString(V const *v,char *buf,u4c *n) {
-    if (v->type == 6) return copied(string_at(v->data.ref),buf,n);
-    json r;
-    return request("string",one_arg(*v),r) && copied(r.get<std::string>(),buf,n);
+    return guard_bool([&] {
+        if (v->type == 6) return copied(string_at(v->data.ref),buf,n);
+        json r;
+        return request("string",one_arg(*v),r) && copied(r.get<std::string>(),buf,n);
+    });
 }
-bool Byond_ReadVar(V const *v,char const *name,V *out) { return value("get",{pack(*v),name},out); }
+bool Byond_ReadVar(V const *v,char const *name,V *out) {
+    return guard_bool([&] { return value("get",{pack(*v),name},out); });
+}
 bool Byond_ReadVarByStrId(V const *v,u4c name,V *out) {
-    std::string text;
-    return lookup_string(name,text) && Byond_ReadVar(v,text.c_str(),out);
+    return guard_bool([&] {
+        std::string text;
+        return lookup_string(name,text) && value("get",{pack(*v),text},out);
+    });
 }
 bool Byond_WriteVar(V const *v,char const *name,V const *val) {
-    json r; return request("set",{pack(*v),name,pack(*val)},r);
+    return guard_bool([&] { json r; return request("set",{pack(*v),name,pack(*val)},r); });
 }
 bool Byond_WriteVarByStrId(V const *v,u4c name,V const *val) {
-    std::string text;
-    return lookup_string(name,text) && Byond_WriteVar(v,text.c_str(),val);
+    return guard_bool([&] {
+        std::string text;
+        if (!lookup_string(name,text)) return false;
+        json r;
+        return request("set",{pack(*v),text,pack(*val)},r);
+    });
 }
-bool Byond_CreateListLen(V *out,u4c n) { return value("list",{n},out); }
+bool Byond_CreateListLen(V *out,u4c n) {
+    return guard_bool([&] { return value("list",{n},out); });
+}
 bool Byond_CreateList(V *out) { return Byond_CreateListLen(out,0); }
 // A map update can contain tens of thousands of numbers. Decode directly into
 // the caller's BYONDAPI buffer, preserving every IEEE-754 bit of each number.
@@ -296,21 +446,23 @@ static bool number_list(std::string const& packed,V *items,u4c count) {
     return bytes==4ULL*count;
 }
 static bool read_list(V const *v,V *items,u4c *n,bool assoc) {
-    json r;
-    if (!items) {
-        if (!request("item_count",{pack(*v),assoc},r)) { *n=0; return false; }
-        *n=r.get<u4c>();
-        return *n == 0;
-    }
-    if (!request("items",{pack(*v),assoc,true,*n},r)) { *n=0; return false; }
-    if (r.is_object()) {
-        u4c cap=*n; *n=r.at("count").get<u4c>();
-        return cap>=*n && number_list(r.at("f32le").get_ref<const std::string&>(),items,*n);
-    }
-    u4c cap=*n; *n=r.size();
-    if (*n && (!items || cap < *n)) return false;
-    for (size_t i=0; i<*n; ++i) items[i]=unpack(r[i]);
-    return true;
+    return guard_bool([&] {
+        json r;
+        if (!items) {
+            if (!request("item_count",{pack(*v),assoc},r)) { *n=0; return false; }
+            *n=r.get<u4c>();
+            return *n == 0;
+        }
+        if (!request("items",{pack(*v),assoc,true,*n},r)) { *n=0; return false; }
+        if (r.is_object()) {
+            u4c cap=*n; *n=r.at("count").get<u4c>();
+            return cap>=*n && number_list(r.at("f32le").get_ref<const std::string&>(),items,*n);
+        }
+        u4c cap=*n; *n=r.size();
+        if (*n && (!items || cap < *n)) return false;
+        for (size_t i=0; i<*n; ++i) items[i]=unpack(r[i]);
+        return true;
+    });
 }
 bool Byond_ReadList(V const *v,V *items,u4c *n) { return read_list(v,items,n,false); }
 bool Byond_ReadListAssoc(V const *v,V *items,u4c *n) { return read_list(v,items,n,true); }
@@ -320,114 +472,171 @@ static json values(V const *args,u4c n) {
     return out;
 }
 bool Byond_WriteList(V const *v,V const *args,u4c n) {
-    json r; return request("replace",{pack(*v),values(args,n)},r);
+    return guard_bool([&] { json r; return request("replace",{pack(*v),values(args,n)},r); });
 }
-bool Byond_ReadListIndex(V const *v,V const *idx,V *out) { return value("index",{pack(*v),pack(*idx)},out); }
+bool Byond_ReadListIndex(V const *v,V const *idx,V *out) {
+    return guard_bool([&] { return value("index",{pack(*v),pack(*idx)},out); });
+}
 bool Byond_WriteListIndex(V const *v,V const *idx,V const *item) {
-    json r; return request("store",{pack(*v),pack(*idx),pack(*item)},r);
+    return guard_bool([&] { json r; return request("store",{pack(*v),pack(*idx),pack(*item)},r); });
 }
 bool Byond_CallProc(V const *v,char const *name,V const *args,u4c n,V *out) {
-    return value("call",{pack(*v),name,values(args,n)},out);
+    return guard_bool([&] { return value("call",{pack(*v),name,values(args,n)},out); });
 }
 bool Byond_CallProcByStrId(V const *v,u4c name,V const *args,u4c n,V *out) {
-    std::string text;
-    return lookup_string(name,text) && Byond_CallProc(v,text.c_str(),args,n,out);
+    return guard_bool([&] {
+        std::string text;
+        return lookup_string(name,text) && value("call",{pack(*v),text,values(args,n)},out);
+    });
 }
 bool Byond_CallGlobalProc(char const *name,V const *args,u4c n,V *out) {
-    return value("global",{name,values(args,n)},out);
+    return guard_bool([&] { return value("global",{name,values(args,n)},out); });
 }
 bool Byond_CallGlobalProcByStrId(u4c name,V const *args,u4c n,V *out) {
-    std::string text;
-    return lookup_string(name,text) && Byond_CallGlobalProc(text.c_str(),args,n,out);
+    return guard_bool([&] {
+        std::string text;
+        return lookup_string(name,text) && value("global",{text,values(args,n)},out);
+    });
 }
-bool Byond_Length(V const *v,V *out) { return value("length",one_arg(*v),out); }
+bool Byond_Length(V const *v,V *out) {
+    return guard_bool([&] { return value("length",one_arg(*v),out); });
+}
 bool Byond_LocateXYZ(CByondXYZ const *pos,V *out) {
-    return value("locate",{pos->x,pos->y,pos->z},out);
+    return guard_bool([&] { return value("locate",{pos->x,pos->y,pos->z},out); });
 }
 bool Byond_XYZ(V const *v,CByondXYZ *pos) {
-    json r;
-    if (!request("xyz",one_arg(*v),r)) return false;
-    *pos={r.at(0).get<s2c>(),r.at(1).get<s2c>(),r.at(2).get<s2c>(),0};
-    return true;
+    return guard_bool([&] {
+        json r;
+        if (!request("xyz",one_arg(*v),r)) return false;
+        *pos={r.at(0).get<s2c>(),r.at(1).get<s2c>(),r.at(2).get<s2c>(),0};
+        return true;
+    });
 }
 bool Byond_New(V const *type,V const *args,u4c n,V *out) {
-    return value("new",{pack(*type),values(args,n)},out);
+    return guard_bool([&] { return value("new",{pack(*type),values(args,n)},out); });
 }
 bool Byond_TestRef(V *v) {
-    json r; if (!request("valid",one_arg(*v),r) || !r.get<bool>()) { *v={}; return false; }
-    return true;
+    return guard_bool([&] {
+        json r; if (!request("valid",one_arg(*v),r) || !r.get<bool>()) { *v={}; return false; }
+        return true;
+    });
 }
 static bool managed(V const *v) { return v->type && v->type != 6 && v->type != 42 && v->type != 14; }
-void ByondValue_IncRef(V const *v) { if (!managed(v)) return; json r; request("retain",one_arg(*v),r); }
-void ByondValue_DecRef(V const *v) { if (!managed(v)) return; json r; request("release",one_arg(*v),r); }
-void Byond_CRASH(char const *msg) { send({"fatal",msg}); _exit(2); }
+void ByondValue_IncRef(V const *v) {
+    guard_void([&] { if (!managed(v)) return; json r; request("retain",one_arg(*v),r); });
+}
+void ByondValue_DecRef(V const *v) {
+    guard_void([&] { if (!managed(v)) return; json r; request("release",one_arg(*v),r); });
+}
+void Byond_CRASH(char const *msg) {
+    try { send({"fatal", last_error_safe(msg)}); } catch (...) {}
+    _exit(2);
+}
 u4c Byond_GetDMBVersion() { return 516; }
 bool ByondValue_Equiv(V const *a,V const *b) {
-    json r; return request("equiv",{pack(*a),pack(*b)},r) && r.get<bool>();
+    return guard_bool([&] {
+        json r; return request("equiv",{pack(*a),pack(*b)},r) && r.get<bool>();
+    });
 }
 bool ByondValue_IsType(V const *a,char const *type) {
-    json r; return request("istype",{pack(*a),type},r) && r.get<bool>();
+    return guard_bool([&] {
+        json r; return request("istype",{pack(*a),type},r) && r.get<bool>();
+    });
 }
-bool Byond_ReadPointer(V const *p,V *out) { return value("deref",one_arg(*p),out); }
+bool Byond_ReadPointer(V const *p,V *out) {
+    return guard_bool([&] { return value("deref",one_arg(*p),out); });
+}
 bool Byond_WritePointer(V const *p,V const *v) {
-    json r; return request("set_pointer",{pack(*p),pack(*v)},r);
+    return guard_bool([&] { json r; return request("set_pointer",{pack(*p),pack(*v)},r); });
 }
 bool Byond_Refcount(V const *v,u4c *n) {
-    json r; if (!request("refcount",one_arg(*v),r)) return false;
-    *n=r.get<u4c>(); return true;
+    return guard_bool([&] {
+        json r; if (!request("refcount",one_arg(*v),r)) return false;
+        *n=r.get<u4c>(); return true;
+    });
 }
 u4c Byond_ListRemove(V const *v,V const *args,u4c n) {
-    json r; return request("remove",{pack(*v),values(args,n)},r) ? r.get<u4c>() : 0;
+    return guard_value(u4c(0), [&] {
+        json r; return request("remove",{pack(*v),values(args,n)},r) ? r.get<u4c>() : u4c(0);
+    });
 }
 bool Byond_LocateIn(V const *type,V const *list,V *out) {
-    // A null container pointer means locate(type) in the world, distinct
-    // from a pointer to a DM null value.
-    return value("locate_in",{pack(*type),list ? pack(*list) : json(nullptr)},out);
+    return guard_bool([&] {
+        if (!type || !out) {
+            last_error = !type ? "null type pointer" : "null result pointer";
+            return false;
+        }
+        // A null container pointer means locate(type) in the world, distinct
+        // from a pointer to a DM null value.
+        return value("locate_in",{pack(*type),list ? pack(*list) : json(nullptr)},out);
+    });
 }
 bool Byond_NewArglist(V const *type,V const *args,V *out) {
-    return value("new_arglist",{pack(*type),pack(*args)},out);
+    return guard_bool([&] { return value("new_arglist",{pack(*type),pack(*args)},out); });
 }
 bool Byond_CreateDimensionalList(V *out,u4c const *sizes,u4c n) {
-    if (!n) return Byond_CreateList(out);
-    return sizes && value("dimlist",json::array({std::vector<u4c>(sizes,sizes+n)}),out);
+    return guard_bool([&] {
+        if (!out) {
+            last_error = "null result pointer";
+            return false;
+        }
+        if (!n) return Byond_CreateList(out);
+        if (!sizes) {
+            last_error = "null dimension array";
+            return false;
+        }
+        if (n > 255) {
+            last_error = "too many BYONDAPI list dimensions";
+            return false;
+        }
+        return value("dimlist",json::array({std::vector<u4c>(sizes,sizes+n)}),out);
+    });
 }
 static bool pixloc(char const *op, json args, CByondPixLoc *out) {
-    json r;
-    if (!request(op, std::move(args), r)) return false;
-    u4c x = r.at(0).get<u4c>(), y = r.at(1).get<u4c>();
-    memcpy(&out->x, &x, sizeof(x));
-    memcpy(&out->y, &y, sizeof(y));
-    out->z = r.at(2).get<s2c>();
-    return true;
+    return guard_bool([&] {
+        json r;
+        if (!request(op, std::move(args), r)) return false;
+        u4c x = r.at(0).get<u4c>(), y = r.at(1).get<u4c>();
+        memcpy(&out->x, &x, sizeof(x));
+        memcpy(&out->y, &y, sizeof(y));
+        out->z = r.at(2).get<s2c>();
+        return true;
+    });
 }
 bool Byond_PixLoc(V const *src, CByondPixLoc *out) {
-    return pixloc("pixloc", one_arg(*src), out);
+    return guard_bool([&] { return pixloc("pixloc", one_arg(*src), out); });
 }
 bool Byond_BoundPixLoc(V const *src, u1c dir, CByondPixLoc *out) {
-    return pixloc("bound_pixloc", {pack(*src), dir}, out);
+    return guard_bool([&] { return pixloc("bound_pixloc", {pack(*src), dir}, out); });
 }
 bool Byond_Block(CByondXYZ const *a, CByondXYZ const *b, V *items, u4c *n) {
-    json r;
-    if (!request("block", {a->x,a->y,a->z,b->x,b->y,b->z,items ? *n : 0}, r)) {
-        *n = 0;
-        return false;
-    }
-    *n = r.at("count").get<u4c>();
-    if (!r.contains("items")) return *n == 0;
-    for (u4c i = 0; i < *n; ++i) items[i] = unpack(r["items"][i]);
-    return true;
+    return guard_bool([&] {
+        json r;
+        if (!request("block", {a->x,a->y,a->z,b->x,b->y,b->z,items ? *n : 0}, r)) {
+            *n = 0;
+            return false;
+        }
+        *n = r.at("count").get<u4c>();
+        if (!r.contains("items")) return *n == 0;
+        for (u4c i = 0; i < *n; ++i) items[i] = unpack(r["items"][i]);
+        return true;
+    });
 }
 bool Byond_Return(V const *waiting, V const *result) {
-    json r;
-    return request("complete", {pack(*waiting),pack(*result)}, r) && r.get<bool>();
+    return guard_bool([&] {
+        json r;
+        return request("complete", {pack(*waiting),pack(*result)}, r) && r.get<bool>();
+    });
 }
 V Byond_ThreadSync(ByondCallback callback, void *data, bool block) {
-    auto run = [=] {
-        ResultRefs persistent(true);
-        return callback(data);
-    };
-    if (std::this_thread::get_id() == main_thread) return run();
-    if (block) return on_main(run);
-    enqueue([run] { run(); });
-    return {};
+    return guard_value(V{}, [&] {
+        auto run = [=] {
+            ResultRefs persistent(true);
+            return callback(data);
+        };
+        if (std::this_thread::get_id() == main_thread) return run();
+        if (block) return on_main(run);
+        enqueue([run] { run(); });
+        return V{};
+    });
 }

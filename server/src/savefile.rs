@@ -886,8 +886,14 @@ impl AsyncIo {
         None
     }
 
-    fn path_pending_exists(&self, key: &Path) -> bool {
+    fn path_pending_exists(&self, path: &Path) -> bool {
         let (lock, _) = &*self.shared;
+        // Canonicalization can probe both a missing file and its parent.
+        // Skip it when no queued write can match. Never hold the lock over I/O.
+        if lock.lock().unwrap().all_idle() {
+            return false;
+        }
+        let key = &canonical_io_key(path);
         let st = lock.lock().unwrap();
         st.save_pending.keys().any(|p| IoState::path_matches(p, key))
             || st.save_in_flight.keys().any(|p| IoState::path_matches(p, key))
@@ -1146,13 +1152,7 @@ impl Savefiles {
 
     pub(crate) fn io_path_pending_exists(&self, path: &Path) -> bool {
         let Some(io) = self.io.get() else { return false };
-        // Canonicalization can open both the leaf and its parent on a miss.
-        // No canonical key can match an idle writer. Keep the normal disk
-        // check in the caller so external changes are visible immediately.
-        if io.shared.0.lock().unwrap().all_idle() {
-            return false;
-        }
-        io.path_pending_exists(&canonical_io_key(path))
+        io.path_pending_exists(path)
     }
 
     pub(crate) fn io_latest_savefile_bytes(&self, path: &Path) -> Option<Arc<[u8]>> {
