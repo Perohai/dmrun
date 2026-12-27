@@ -15,9 +15,12 @@ use std::time::{Duration, Instant};
 const AWAIT_PREFIX: &str = "byond,await:";
 const WAITING_PROC: u64 = 88;
 
-// Keep BYOND's extensionless and DLL aliases on Linux, without searching the
-// process loader's library paths. The caller must still select a trusted root.
+// Never search the process loader's library paths. The caller must select a trusted root.
 pub(crate) fn relative_library_path(library: &str) -> Option<&Path> {
+    #[cfg(windows)]
+    if library.contains(':') {
+        return None;
+    }
     let path = Path::new(library);
     (!library.contains(['\\', '\0'])
         && path.components().all(|part| {
@@ -32,6 +35,17 @@ pub(crate) fn relative_library_path(library: &str) -> Option<&Path> {
 fn library_paths(library: &str) -> Option<Vec<PathBuf>> {
     let path = relative_library_path(library)?;
     let name = path.file_name()?.to_str()?;
+    #[cfg(windows)]
+    match path.extension().and_then(|ext| ext.to_str()) {
+        Some(ext) if ext.eq_ignore_ascii_case("dll") => Some(vec![path.to_owned()]),
+        Some("so") => Some(vec![path.with_file_name(format!(
+            "{}.dll",
+            path.file_stem()?.to_str()?.strip_prefix("lib")?
+        ))]),
+        None => Some(vec![path.with_file_name(format!("{name}.dll"))]),
+        _ => None,
+    }
+    #[cfg(not(windows))]
     match path.extension().and_then(|ext| ext.to_str()) {
         Some("so") => Some(vec![path.to_owned()]),
         Some("dll") => {
@@ -96,6 +110,32 @@ enum Architecture {
     Host,
 }
 
+#[cfg(windows)]
+fn library_architecture(path: &Path) -> std::io::Result<Architecture> {
+    use std::io::{Seek, SeekFrom};
+    let invalid = || std::io::Error::other("unsupported extension PE architecture or invalid DLL");
+    let mut file = std::fs::File::open(path)?;
+    let mut dos = [0; 64];
+    file.read_exact(&mut dos)?;
+    if !dos.starts_with(b"MZ") {
+        return Err(invalid());
+    }
+    let offset = u32::from_le_bytes(dos[60..64].try_into().unwrap());
+    file.seek(SeekFrom::Start(offset.into()))?;
+    let mut pe = [0; 24];
+    file.read_exact(&mut pe)?;
+    // PE signature followed by the COFF header. Require IMAGE_FILE_DLL.
+    if !pe.starts_with(b"PE\0\0") || u16::from_le_bytes([pe[22], pe[23]]) & 0x2000 == 0 {
+        return Err(invalid());
+    }
+    match (u16::from_le_bytes([pe[4], pe[5]]), std::env::consts::ARCH) {
+        (0x014c, "x86" | "x86_64" | "aarch64") => Ok(Architecture::I686),
+        (0x8664, "x86_64") | (0xaa64, "aarch64") => Ok(Architecture::Host),
+        _ => Err(invalid()),
+    }
+}
+
+#[cfg(not(windows))]
 fn library_architecture(path: &Path) -> std::io::Result<Architecture> {
     let mut header = [0; 20];
     std::fs::File::open(path)?.read_exact(&mut header)?;
@@ -149,6 +189,13 @@ fn find_host(
         names
             .iter()
             .map(|name| dir.join(name))
+            .map(|path| {
+                if cfg!(windows) {
+                    path.with_extension("exe")
+                } else {
+                    path
+                }
+            })
             .find(|path| path.is_file())
     })
 }
@@ -236,7 +283,13 @@ impl Host {
         if !file.is_absolute() || !host.is_absolute() {
             return Err("extension library and host must be absolute".into());
         }
-        let mut process = Command::new(host)
+        let mut command = Command::new(host);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(0x08000000); // CREATE_NO_WINDOW
+        }
+        let mut process = command
             .arg(file)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -276,6 +329,40 @@ impl Host {
         // Include HUP so an idle crash is noticed without another DM call.
         // SAFETY: fd is initialized and the child stdout owns it throughout poll.
         !self.output.buffer().is_empty() || unsafe { libc::poll(&mut fd, 1, 0) } > 0
+    }
+
+    #[cfg(windows)]
+    fn ready(&self) -> bool {
+        use std::os::windows::io::{AsRawHandle, RawHandle};
+        use std::ptr::null_mut;
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn PeekNamedPipe(
+                pipe: RawHandle,
+                buf: *mut u8,
+                size: u32,
+                read: *mut u32,
+                available: *mut u32,
+                remaining: *mut u32,
+            ) -> i32;
+        }
+        if !self.output.buffer().is_empty() {
+            return true;
+        }
+        let mut available = 0;
+        // SAFETY: stdout owns the pipe handle, no payload buffer is supplied,
+        // and the count is writable. A broken pipe must also wake the poller.
+        let ok = unsafe {
+            PeekNamedPipe(
+                self.output.get_ref().as_raw_handle(),
+                null_mut(),
+                0,
+                null_mut(),
+                &mut available,
+                null_mut(),
+            )
+        };
+        ok == 0 || available != 0
     }
 }
 impl Drop for Host {
@@ -922,7 +1009,7 @@ impl Vm {
         let session = Rc::new(Session::new(host));
         ext.sessions.insert(library.to_owned(), session.clone());
 
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         {
             let weak = Rc::downgrade(&session);
             let library = library.to_owned();
@@ -1068,15 +1155,17 @@ impl Vm {
             return err(format!("{library}: invalid extension symbol"));
         }
         let dir = crate::settings::env_var_os("DMRUN_EXTENSION_DIR")
+            .filter(|dir| !dir.is_empty())
             .map(PathBuf::from)
             .or_else(|| {
-                (crate::settings::env_var_os("DMRUN_EXTENSION_GAME_DIR").as_deref() == Some("1".as_ref()))
-                    .then(|| self.rsc_root.clone())
+                (crate::settings::env_var_os("DMRUN_EXTENSION_GAME_DIR").as_deref()
+                    == Some("1".as_ref()))
+                .then(|| self.rsc_root.clone())
             });
         let clear_userdata = matches!(abi, Abi::Byond("clear_ref_userdata"))
-            && paths
-                .iter()
-                .any(|path| path == Path::new("libdreamluau.so"));
+            && paths.iter().any(|path| {
+                path == Path::new("libdreamluau.so") || path == Path::new("dreamluau.dll")
+            });
         let Some(dir) = dir else {
             return Ok(clear_userdata.then_some(Value::Null));
         };
@@ -1245,11 +1334,62 @@ mod tests {
             .is_none());
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn windows_library_names_resolve_under_the_operator_root() {
+        let expected = vec![PathBuf::from("plugins/example.dll")];
+        for name in [
+            "plugins/example",
+            "plugins/example.dll",
+            "plugins/libexample.so",
+        ] {
+            assert_eq!(library_paths(name).unwrap(), expected);
+        }
+        assert!(library_paths("example.DLL").is_some());
+        for name in [
+            "../bad.dll",
+            "/bad.dll",
+            "C:/bad.dll",
+            "file:stream.dll",
+            "bad.exe",
+        ] {
+            assert!(library_paths(name).is_none(), "{name}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_worker_selection_requires_a_dll_header() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.dll");
+        let mut header = [0u8; 120];
+        header[..2].copy_from_slice(b"MZ");
+        header[60] = 96;
+        header[96..100].copy_from_slice(b"PE\0\0");
+        header[100..102].copy_from_slice(&0x014cu16.to_le_bytes());
+        std::fs::write(&path, header).unwrap();
+        assert!(library_architecture(&path).is_err());
+        header[119] = 0x20;
+        std::fs::write(&path, header).unwrap();
+        assert!(matches!(
+            library_architecture(&path),
+            Ok(Architecture::I686)
+        ));
+        header[100..102].fill(0);
+        std::fs::write(&path, header).unwrap();
+        assert!(library_architecture(&path).is_err());
+        std::fs::write(&path, &header[..63]).unwrap();
+        assert!(library_architecture(&path).is_err());
+    }
+
     #[test]
     fn discovers_host_beside_executable_and_honors_override() {
         let root = tempfile::tempdir().unwrap();
         let dmrun = root.path().join("dmrun");
-        let sibling = root.path().join("dmrun-byondapi-host");
+        let sibling = root.path().join(format!(
+            "dmrun-byondapi-host{}",
+            std::env::consts::EXE_SUFFIX
+        ));
         let explicit = root.path().join("custom");
         let names = ["dmrun-byondapi-host", "dmrun-extension-host"];
         assert!(find_host(None, Some(&dmrun), &names).is_none());
