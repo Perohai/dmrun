@@ -561,13 +561,20 @@ u4c Byond_ListRemove(V const *v,V const *args,u4c n) {
     });
 }
 bool Byond_LocateIn(V const *type,V const *list,V *out) {
-    return guard_bool([&] { return value("locate_in",{pack(*type),pack(*list)},out); });
+    return guard_bool([&] {
+        // A null container pointer means locate(type) in the world, distinct
+        // from a pointer to a DM null value.
+        return value("locate_in",{pack(*type),list ? pack(*list) : json(nullptr)},out);
+    });
 }
 bool Byond_NewArglist(V const *type,V const *args,V *out) {
     return guard_bool([&] { return value("new_arglist",{pack(*type),pack(*args)},out); });
 }
 bool Byond_CreateDimensionalList(V *out,u4c const *sizes,u4c n) {
-    return guard_bool([&] { return value("dimlist",{std::vector<u4c>(sizes,sizes+n)},out); });
+    return guard_bool([&] {
+        if (!n) return Byond_CreateList(out);
+        return sizes && value("dimlist",json::array({std::vector<u4c>(sizes,sizes+n)}),out);
+    });
 }
 static bool pixloc(char const *op, json args, CByondPixLoc *out) {
     return guard_bool([&] {
