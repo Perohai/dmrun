@@ -560,10 +560,10 @@ pub fn flatten_atom_with_side_map_glide_alpha(
             stack_sub
         };
         let mut here = if is_absolute {
-            let l = if top {
-                eff_layer.filter(|&l| l >= 0.0).unwrap_or(base_layer)
-            } else {
-                eff_layer.unwrap_or(base_layer)
+            let l = match eff_layer {
+                Some(l) if l >= 0.0 => l,
+                Some(_) => ctx.layer,
+                None => base_layer,
             };
             LayerCtx {
                 layer: l,
@@ -1112,6 +1112,14 @@ pub fn flatten_atom_with_side_map_glide_alpha(
     } else {
         None
     };
+    // BYOND gives a floating map movable layer zero when drawn on its own.
+    // The same appearance in vis_contents floats in its owner's stack.
+    // An omitted layer still uses the default for the atom's rank.
+    let root_float_layer = if matches!(atom.rank, 1 | 2) && atom.loc.is_none() && abs.is_none() {
+        0.0
+    } else {
+        base_layer
+    };
     let mut root_stack_sub = 0u64;
     walk(
         &atom.app,
@@ -1124,7 +1132,7 @@ pub fn flatten_atom_with_side_map_glide_alpha(
         abs,
         2, // BYOND default SOUTH
         LayerCtx {
-            layer: base_layer,
+            layer: root_float_layer,
             stack_seq: 0,
         },
         root_plane,
@@ -3048,6 +3056,59 @@ mod tests {
 
         let box_op = batch.ops.iter().find(|o| o.hit_id == Some(3003)).expect("iconless mo=2 hitbox preserved");
         assert_eq!(box_op.mo, 2);
+    }
+
+    #[test]
+    fn negative_map_layer_stays_below_the_floor_but_floats_in_vis_contents() {
+        let child = App {
+            i: Some("item.dmi".into()),
+            l: Some(-2.0),
+            ..Default::default()
+        };
+        let row = |id, rank, app| AtomRow {
+            id,
+            rank,
+            x: 2,
+            y: 2,
+            name: "".into(),
+            app: Arc::new(app),
+            glide: None,
+            loc: None,
+            anchor_x: None,
+            anchor_y: None,
+            loc_mouse: None,
+            loc_plane: None,
+        };
+        let floor = row(1, 0, App { i: Some("floor.dmi".into()), ..Default::default() });
+        let item = row(2, 1, child.clone());
+        let parent = row(3, 1, App {
+            i: Some("owner.dmi".into()),
+            o: Some(vec![App { vi: Some(item.id), ..child.clone() }]),
+            ..Default::default()
+        });
+        let mut ops = Vec::new();
+        let mut seq = 1;
+        for atom in [&floor, &item, &parent] {
+            flatten_atom(atom, &mut ops, &mut Vec::new(), &mut seq, None);
+        }
+        let ordered = order_grouped_ops(ops);
+        let layers: Vec<_> = ordered.iter().map(|op| (op.icon.as_str(), op.layer)).collect();
+        assert_eq!(layers, [
+            ("item.dmi", 0.0), ("floor.dmi", 2.0),
+            ("owner.dmi", 3.0), ("item.dmi", 3.0),
+        ]);
+
+        let layer = |atom: AtomRow, abs| {
+            let mut ops = Vec::new();
+            flatten_atom(&atom, &mut ops, &mut Vec::new(), &mut 1, abs);
+            ops[0].layer
+        };
+        assert_eq!(layer(row(4, 2, child.clone()), None), 0.0);
+        assert_eq!(layer(row(5, 0, child.clone()), None), 2.0);
+        assert_eq!(layer(row(6, 1, child.clone()), Some([0.0, 0.0])), 3.0);
+        let mut image = row(7, 1, child);
+        image.loc = Some(parent.id);
+        assert_eq!(layer(image, None), 3.0);
     }
 
     #[test]
