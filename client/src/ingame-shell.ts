@@ -3116,6 +3116,29 @@ export abstract class InGameShellController {
     box.append(inner);
     this.maptextEl.append(box);
     void Promise.all([this.skinFontsReady, decodeInlineImages(box)]).finally(() => {
+      // A resize can change the layer's CSS zoom while resources load.
+      // Cancel it before layout so glyph rounding uses logical map pixels.
+      const zoom = Number(this.maptextEl.style.zoom);
+      if (zoom > 0 && zoom !== 1) box.style.zoom = String(1 / zoom);
+      // Use natural metrics for the map font. Leave runs switching to a
+      // different typeface under the skin's own line-height rules.
+      if (!inner.style.lineHeight && !inner.style.fontFamily) {
+        const family = this.win.getComputedStyle(box).fontFamily;
+        const customFont = Array.from(inner.querySelectorAll('[class], [style], font'))
+          .some(el => this.win.getComputedStyle(el).fontFamily !== family);
+        if (!customFont) {
+          box.style.lineHeight = '0';
+          inner.style.lineHeight = 'normal';
+          // A single chain of wrapper spans must pass styles down without
+          // imposing a minimum line height on a smaller inner span.
+          let parent: HTMLElement = inner;
+          while (parent.childNodes.length === 1 && parent.firstElementChild?.tagName === 'SPAN') {
+            if (parent !== inner && this.win.getComputedStyle(parent).display !== 'inline') break;
+            parent.style.display = 'contents';
+            parent = parent.firstElementChild as HTMLElement;
+          }
+        }
+      }
       const rect = box.getBoundingClientRect();
       const width = Math.round(box.offsetWidth || rect.width);
       const height = Math.round(box.offsetHeight || rect.height);

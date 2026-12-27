@@ -1,6 +1,7 @@
 // Chromium renders the shipped transparent native overlay. The local WebSocket
 // fixture stands in for the Rust host; no GPU map or server is required.
 import assert from 'node:assert/strict';
+import { EventEmitter, once } from 'node:events';
 import { mkdirSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { resolve } from 'node:path';
@@ -35,6 +36,7 @@ try {
       return file ? route.fulfill({ path: resolve(dist, file) }) : route.abort();
     });
     let post, close, connected = true;
+    const measurements = new EventEmitter();
     await ctx.routeWebSocket('ws://127.0.0.1/ws**', bridge => {
       post = packet => bridge.send(JSON.stringify(packet));
       close = () => bridge.close();
@@ -45,6 +47,8 @@ try {
           post({ t: 'native_settings_state', themeMode: theme });
           post({ t: 'native_status', connected });
           post({ t: 'verbs', list: verbs });
+        } else if (packet.t === 'measure_reply') {
+          measurements.emit('reply', packet);
         } else if (packet.t === 'command' || packet.t === 'map_key') {
           sent.push(packet);
           post({ t: 'chat', text: 'Confirmed ' + packet.text });
@@ -60,6 +64,28 @@ try {
       const filter = page.locator('.verb-search'), cmd = page.locator('#cmd');
       const button = page.locator('#cmd-send'), jump = page.locator('#jump-latest');
       await filter.waitFor();
+      // Exercise real line boxes in Chromium. A measuring wrapper must not
+      // impose a minimum height on a nested span, even under fractional zoom.
+      const layer = page.locator('#maptext');
+      const measure = async (id, text) => {
+        const reply = once(measurements, 'reply', { signal: AbortSignal.timeout(5000) });
+        post({ t: 'measure', id, width: 112, style: '', text });
+        const [packet] = await reply;
+        assert.equal(packet.id, id);
+        assert.equal(packet.width, 112);
+        assert.ok(packet.height > 0);
+        return packet.height;
+      };
+      // Compare logical heights on the same system, independent of which
+      // fallback font the browser uses for Cyrillic or Chinese.
+      const text = '<span style="font-size:10px">Привет<br>你好</span>';
+      await layer.evaluate(el => { el.style.zoom = '1'; });
+      const normal = await measure(80, text);
+      await layer.evaluate(el => { el.style.zoom = '2.5'; });
+      assert.equal(await measure(81, text), normal);
+      assert.equal(await measure(82,
+        '<span style="color:red"><span style="line-height:6px">aa<br>bb</span></span>'), 12);
+      await layer.evaluate(el => { el.style.zoom = ''; });
       await page.evaluate(value => window.dmrunNativeShell.setSidebarWidth(value), side);
       assert.ok(await button.getAttribute('aria-label'));
       assert.ok(await filter.getAttribute('aria-label'));
