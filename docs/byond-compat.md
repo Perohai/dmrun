@@ -85,6 +85,34 @@ Run the fixed-corpus checks against a locally built engine with `python3 tools/m
 - Set `DMRUN_RUSTG_EXTERNAL=1` to prefer an external library, or configure `DMRUN_EXTENSION_DIR` / `DMRUN_EXTENSION_GAME_DIR=1`.
 - Out-of-process 32-bit and 64-bit BYONDAPI extension hosts (`DMRUN_EXTENSION_HOST` / `DMRUN_EXTENSION_HOST64`) can be built from [`tools/byondapi/`](../tools/byondapi/).
 
+### Windows DLLs
+
+Use a dedicated directory for the worker and its companion `byondcore.dll`. Keep
+both separate from the BYOND installation and the directory of game extensions.
+The worker runs native code with your account's permissions. Only load trusted
+libraries and their dependencies.
+
+Build the x86 worker from the repository root with Visual Studio 2022 C++ tools,
+the public BYOND 516 headers and a directory containing `nlohmann/json.hpp`.
+The script accepts `-ByondInclude` for a non-default SDK location.
+
+```powershell
+./tools/byondapi/build-windows.ps1 -OutputDir ./worker -JsonInclude C:/deps/include -BuildTestExtension
+$env:DMRUN_TEST_EXTENSION_HOST = (Resolve-Path ./worker/dmrun-extension-host.exe).Path
+cargo test -p dmrun --test windows_extensions -- --ignored classic_and_typed_calls
+```
+
+For a game, set `DMRUN_EXTENSION_HOST` to the absolute path of the worker and
+`DMRUN_EXTENSION_DIR` to the directory of approved DLLs. The worker can also
+be discovered next to `dmrun.exe`. With these settings, `foo`, `foo.dll` and
+`libfoo.so` resolve to `foo.dll` inside the extension directory. Both classic
+string exports and synchronous `byond:` calls are supported. The build script
+targets 32-bit DLLs. Async `byond,await:` calls still require Linux.
+
+To run the optional DreamLuau check, set `DMRUN_TEST_EXTENSION_DIR` to a folder
+containing a trusted DreamLuau 0.1.2 `dreamluau.dll` and run the same test
+command with the filter `dreamluau_executes`.
+
 ## 6. Compatibility Switches (`dmrun.json`)
 
 Place an optional `dmrun.json` next to your `.dme` to tune compatibility flags or Rust native proc overrides:
