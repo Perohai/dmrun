@@ -1,0 +1,7 @@
+# Savefile tests compare exported bytes against BYOND's original output.
+/tests/savefile/*.export -text
+/tests/savefile/*.sav -text
+# These fixture bytes determine the stock browser resource IDs.
+/tests/native/browser-resources/page.html -text
+/tests/native/browser-resources/style.css -text
+/tests/native/browser-resources/script.js -text
