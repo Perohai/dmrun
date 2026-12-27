@@ -2382,11 +2382,41 @@ pub(crate) struct HotVarPatch {
     pub op: HotVarOp,
 }
 
-/// Structural hot-reload patch installing a new or extended proc chain on a live type.
+/// Authoritative proc/verb declaration metadata for a hot-reloaded proc chain.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct HotProcDecl {
+    pub kind: dm::ast::ProcDeclKind,
+    pub flags: dm::objtree::ProcFlags,
+    pub is_builtin: bool,
+}
+
+impl From<&dm::objtree::ProcDeclaration> for HotProcDecl {
+    #[inline]
+    fn from(d: &dm::objtree::ProcDeclaration) -> Self {
+        Self {
+            kind: d.kind,
+            flags: d.flags,
+            is_builtin: d.location.is_builtins(),
+        }
+    }
+}
+
+/// Structural hot-reload patch installing, shrinking, removing, or re-declaring a proc chain on a live type.
 pub(crate) struct HotProcChainPatch {
     pub target: HotTypeTarget,
     pub name: String,
+    /// Empty `Vec::new()` = removed proc/verb on `ty` (tombstone; falls through to parent).
     pub values: Vec<dm::objtree::ProcValue>,
+    /// Authoritative declaration on `ty`: `None` for pure override or removed proc.
+    pub declaration: Option<HotProcDecl>,
+}
+
+/// Installed hot-reloaded proc chain and authoritative declaration on `(ty, sym)`.
+#[derive(Clone)]
+pub(crate) struct HotProcEntry {
+    pub name: &'static str,
+    pub chain: Vec<&'static dm::objtree::ProcValue>,
+    pub declaration: Option<HotProcDecl>,
 }
 
 /// Pre-reload proc state snapshot allowing atomic rollback if a runtime circuit breaker trips.
@@ -2394,9 +2424,11 @@ pub(crate) struct ProcRollbackSnapshot {
     pub(crate) ty: NodeIndex,
     pub(crate) name: &'static str,
     pub(crate) boot_hot_procs: Vec<(usize, Option<&'static dm::objtree::ProcValue>)>,
-    pub(crate) prev_chain: Option<(&'static str, Vec<&'static dm::objtree::ProcValue>)>,
+    pub(crate) prev_chain: Option<HotProcEntry>,
     pub(crate) prev_root_user_proc: Option<(usize, &'static str, u32)>,
     pub(crate) had_user_proc_name: bool,
+    pub(crate) had_member_proc_name: bool,
+    pub(crate) prev_was_verb: bool,
 }
 
 /// Runtime error attributed to a watched hot-reloaded proc during a rollback window.
@@ -3053,7 +3085,7 @@ pub struct Vm {
     pub(crate) root_user_procs: HashMap<Sym, (usize, &'static str, u32)>,
     pub(crate) hot_statics: HashMap<usize,usize>,
     pub(crate) hot_procs: HashMap<usize, &'static dm::objtree::ProcValue>,
-    pub(crate) hot_proc_chains: HashMap<(NodeIndex, Sym), (&'static str, Vec<&'static dm::objtree::ProcValue>)>,
+    pub(crate) hot_proc_chains: HashMap<(NodeIndex, Sym), HotProcEntry>,
     pub(crate) hot_proc_types: HashSet<NodeIndex>,
     pub(crate) hot_var_decls: HashMap<(NodeIndex, Sym), HotVarEntry>,
     pub(crate) hot_var_types: HashSet<NodeIndex>,

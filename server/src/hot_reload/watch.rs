@@ -609,7 +609,7 @@ impl Watch {
                         .map(|rel| self.root.join(rel))
                         .collect();
                     let mut fixed_delta: isize = 0;
-                    if result.needs_reboot.is_empty() {
+                    if result.structural_reloaded {
                         let removed: Vec<PathBuf> = self
                             .fixed
                             .iter()
@@ -649,11 +649,11 @@ impl Watch {
 
                     batch.report.structural_reload = result.structural_reloaded;
                     batch.structural_commit = result.commit_status;
+                    batch.procs = result.slot_patches;
+                    batch.hot_chains = result.chain_patches;
+                    batch.hot_vars = result.var_patches;
+                    batch.hot_types = result.type_patches;
                     if result.needs_reboot.is_empty() {
-                        batch.procs = result.slot_patches;
-                        batch.hot_chains = result.chain_patches;
-                        batch.hot_vars = result.var_patches;
-                        batch.hot_types = result.type_patches;
                         if batch.report.errors.is_empty() {
                             batch.full_tree_verified = true;
                         }

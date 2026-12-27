@@ -608,7 +608,45 @@ impl Batch {
 #[derive(Default)]
 struct BlockedRollback {
     procs: HashMap<(NodeIndex, usize, String), &'static dm::objtree::ProcValue>,
-    chains: HashMap<(NodeIndex, String), Vec<&'static dm::objtree::ProcValue>>,
+    chains: HashMap<
+        (NodeIndex, String),
+        (
+            Option<crate::interp::HotProcDecl>,
+            Vec<&'static dm::objtree::ProcValue>,
+        ),
+    >,
+}
+
+fn hot_var_matches_vm(vm: &Vm, ty: NodeIndex, var: &crate::interp::HotVarPatch) -> bool {
+    let Some(sym) = vm.sym_opt(&var.name) else {
+        return false;
+    };
+    let Some(existing) = vm.hot_var_decls.get(&(ty, sym)) else {
+        return false;
+    };
+    match (existing, &var.op) {
+        (crate::interp::HotVarEntry::Removed, crate::interp::HotVarOp::Remove) => true,
+        (
+            crate::interp::HotVarEntry::Defined {
+                value: ex_val,
+                decl_flags: ex_flags,
+                is_static: ex_static,
+                decl_type_path: ex_decl_ty,
+            },
+            crate::interp::HotVarOp::Set {
+                value,
+                decl_flags,
+                is_static,
+                decl_type_path,
+            },
+        ) => {
+            *ex_static == *is_static
+                && *ex_flags == *decl_flags
+                && *ex_decl_ty == *decl_type_path
+                && sources::var_value_eq_no_loc(ex_val, value)
+        }
+        _ => false,
+    }
 }
 
 struct RollbackGuard {
@@ -1095,48 +1133,98 @@ impl Runtime {
         let mut structural_types = crate::fast::HashSet::default();
         let mut structural_names = crate::fast::HashSet::default();
 
-        // Filter unchanged slot and chain patches, then atomically pre-validate
-        // every patch before mutating ANY VM state (even under `--lenient`).
+        // Filter unchanged slot/chain/var patches and separate partial non-blocking
+        // `needs_reboot` items from atomic `policy_blocked` gates (compile errors,
+        // Layer-2 structural var policies, and Layer-3 `blocked_rollback`).
         let mut pending_procs = Vec::new();
         let mut pending_chains: Vec<(NodeIndex, crate::interp::HotProcChainPatch)> = Vec::new();
-        if report.errors.is_empty() && report.needs_reboot.is_empty() {
-            // Phase 1a: Pre-validate dynamic type-tree batch (zero VM mutations).
+        let mut pending_vars = Vec::new();
+        let mut policy_blocked = !report.errors.is_empty();
+        let mut type_batch_valid = true;
+        let mut skipped_any_item = false;
+        let mut skipped_type_paths = crate::fast::HashSet::default();
+
+        if !policy_blocked {
+            // Phase 1a: Pre-validate dynamic type-tree batch atomically (zero VM mutations).
+            // If invalid (e.g., cross-Kind reparent while live instances exist), skip ONLY
+            // the type-tree batch + patches targeting those skipped types; unrelated safe
+            // proc/var patches still apply cleanly (non-poisoning)!
             if !batch.hot_types.is_empty() {
                 if let Err(type_reasons) = vm.validate_hot_type_batch(&batch.hot_types) {
                     report.needs_reboot.extend(type_reasons);
+                    type_batch_valid = false;
+                    for a in &batch.hot_types.adds {
+                        skipped_type_paths.insert(a.path.clone());
+                    }
+                    for r in &batch.hot_types.removes {
+                        skipped_type_paths.insert(r.path.clone());
+                    }
+                    for rp in &batch.hot_types.reparents {
+                        skipped_type_paths.insert(rp.path.clone());
+                    }
                 }
             }
 
             for (ty, idx, name, value) in batch.procs {
+                if !skipped_type_paths.is_empty()
+                    && skipped_type_paths.contains(vm.type_path(ty))
+                {
+                    continue;
+                }
                 if let Some(old) = vm.active_proc_at(ty, idx, name) {
                     if sources::proc_value_eq_no_loc(old, &value) {
                         continue;
                     }
                 }
+                if !vm.can_install_proc(ty, idx, name, &value) {
+                    report.needs_reboot.push(format!(
+                        "incompatible proc slot {}/{name}",
+                        vm.type_path(ty).trim_end_matches('/')
+                    ));
+                    skipped_any_item = true;
+                    continue;
+                }
                 pending_procs.push((ty, idx, name, value));
             }
+
             for chain in batch.hot_chains {
+                let raw_path = chain.target.display_path(vm).to_owned();
+                if skipped_type_paths.contains(&raw_path) {
+                    continue;
+                }
                 let Some(ty) = chain.target.resolve(vm) else {
                     report.needs_reboot.push(format!(
                         "incompatible proc chain {}/{}",
-                        chain.target.display_path(vm).trim_end_matches('/'),
+                        raw_path.trim_end_matches('/'),
                         chain.name
                     ));
+                    skipped_any_item = true;
                     continue;
                 };
-                let unchanged = (0..chain.values.len()).all(|idx| {
-                    vm.active_proc_at(ty, idx, &chain.name)
-                        .is_some_and(|old| sources::proc_value_eq_no_loc(old, &chain.values[idx]))
-                }) && vm
-                    .active_proc_at(ty, chain.values.len(), &chain.name)
-                    .is_none();
+                let unchanged = vm.proc_decl(ty, &chain.name) == chain.declaration
+                    && (0..chain.values.len()).all(|idx| {
+                        vm.active_proc_at(ty, idx, &chain.name)
+                            .is_some_and(|old| sources::proc_value_eq_no_loc(old, &chain.values[idx]))
+                    })
+                    && vm
+                        .active_proc_at(ty, chain.values.len(), &chain.name)
+                        .is_none();
                 if unchanged {
+                    continue;
+                }
+                if !vm.can_install_proc_chain(ty, &chain.name, &chain.values) {
+                    report.needs_reboot.push(format!(
+                        "incompatible proc chain {}/{}",
+                        vm.type_path(ty).trim_end_matches('/'),
+                        chain.name
+                    ));
+                    skipped_any_item = true;
                     continue;
                 }
                 pending_chains.push((ty, chain));
             }
 
-            // Phase 1b: Atomic pre-validation of procs, chains, and vars (zero VM mutations).
+            // Phase 1b: Atomic policy validation (blocked_rollback + Layer-2 var policies).
             if let Some(blocked) = &self.blocked_rollback {
                 for (ty, idx, name, value) in &pending_procs {
                     if blocked
@@ -1148,15 +1236,17 @@ impl Runtime {
                             "blocked re-apply of rolled-back proc {}",
                             format_proc_target(vm, *ty, name)
                         ));
+                        policy_blocked = true;
                     }
                 }
                 for (ty, chain) in &pending_chains {
                     if blocked
                         .chains
                         .get(&(*ty, chain.name.clone()))
-                        .is_some_and(|bad| {
-                            bad.len() == chain.values.len()
-                                && bad
+                        .is_some_and(|(bad_decl, bad_vals)| {
+                            *bad_decl == chain.declaration
+                                && bad_vals.len() == chain.values.len()
+                                && bad_vals
                                     .iter()
                                     .zip(&chain.values)
                                     .all(|(a, b)| sources::proc_value_eq_no_loc(a, b))
@@ -1166,37 +1256,32 @@ impl Runtime {
                             "blocked re-apply of rolled-back proc {}",
                             format_proc_target(vm, *ty, &chain.name)
                         ));
+                        policy_blocked = true;
                     }
                 }
             }
-            for (ty, idx, name, value) in &pending_procs {
-                if !vm.can_install_proc(*ty, *idx, name, value) {
-                    report.needs_reboot.push(format!(
-                        "incompatible proc slot {}/{name}",
-                        vm.type_path(*ty).trim_end_matches('/')
-                    ));
+
+            for var in batch.hot_vars {
+                let raw_path = var.target.display_path(vm).to_owned();
+                if skipped_type_paths.contains(&raw_path) {
+                    continue;
                 }
-            }
-            for (ty, chain) in &pending_chains {
-                if !vm.can_install_proc_chain(*ty, &chain.name, &chain.values) {
-                    report.needs_reboot.push(format!(
-                        "incompatible proc chain {}/{}",
-                        vm.type_path(*ty).trim_end_matches('/'),
-                        chain.name
-                    ));
+                if let Some(ty) = var.target.resolve(vm) {
+                    if hot_var_matches_vm(vm, ty, &var) {
+                        continue;
+                    }
                 }
-            }
-            for var in &batch.hot_vars {
-                let raw_path = var.target.display_path(vm);
                 let display_owner = raw_path.trim_end_matches('/');
-                if !vm.can_install_hot_var(var) {
+                if !vm.can_install_hot_var(&var) {
                     report.needs_reboot.push(format!(
                         "incompatible hot var {display_owner}/var/{}",
                         var.name
                     ));
+                    skipped_any_item = true;
                     continue;
                 }
-                // Layer 2: Config-driven structural var gating.
+                // Layer 2: Config-driven structural var gating (atomic policy block).
+                let mut var_policy_blocked = false;
                 if cfg.reboot_on_structural_vars {
                     let kind_label = if var.is_new {
                         "new var"
@@ -1209,21 +1294,29 @@ impl Runtime {
                         "{kind_label} {display_owner}/var/{} blocked by reboot_on_structural_vars",
                         var.name
                     ));
+                    var_policy_blocked = true;
                 }
-                if var.is_new && matches_reboot_type_pattern(raw_path, &cfg.reboot_on_new_vars_in) {
+                if var.is_new && matches_reboot_type_pattern(&raw_path, &cfg.reboot_on_new_vars_in)
+                {
                     report.needs_reboot.push(format!(
                         "new var {display_owner}/var/{} blocked by reboot_on_new_vars_in",
                         var.name
                     ));
+                    var_policy_blocked = true;
                 }
+                if var_policy_blocked {
+                    policy_blocked = true;
+                    continue;
+                }
+                pending_vars.push(var);
             }
         }
 
-        // Phase 2: Atomic apply — only mutate VM when ZERO errors AND ZERO needs_reboot.
-        let can_apply = report.errors.is_empty() && report.needs_reboot.is_empty();
-        let had_hot_vars = !batch.hot_vars.is_empty();
-        let had_type_changes = !batch.hot_types.is_empty();
-        let had_structural_state = had_hot_vars || had_type_changes;
+        // Phase 2: Apply all valid, non-policy-blocked mutations!
+        let can_apply = report.errors.is_empty() && !policy_blocked;
+        let apply_types = can_apply && type_batch_valid && !batch.hot_types.is_empty();
+        let had_hot_vars = !pending_vars.is_empty();
+        let had_structural_state = had_hot_vars || apply_types;
         let mut new_vars_for_hook = Vec::new();
         let mut new_procs_for_hook = Vec::new();
         let mut types_added_for_hook = Vec::new();
@@ -1236,7 +1329,7 @@ impl Runtime {
         let mut pending_hot_vars = None;
 
         if can_apply {
-            if had_type_changes {
+            if apply_types {
                 let type_report = vm.apply_hot_type_batch(std::mem::take(&mut batch.hot_types));
                 report.types_added = type_report.added.len();
                 report.types_removed = type_report.removed.len();
@@ -1270,12 +1363,12 @@ impl Runtime {
                 }
             }
 
-            if !batch.hot_vars.is_empty() {
-                for var in &batch.hot_vars {
+            if !pending_vars.is_empty() {
+                for var in &pending_vars {
                     let owner = var.target.display_path(vm).trim_end_matches('/');
                     new_vars_for_hook.push(format!("{owner}/var/{}", var.name));
                 }
-                pending_hot_vars = Some(vm.install_hot_var_decls(batch.hot_vars));
+                pending_hot_vars = Some(vm.install_hot_var_decls(pending_vars));
             }
             for (ty, idx, name, value) in pending_procs {
                 if vm.install_proc(ty, idx, name, value) {
@@ -1292,17 +1385,28 @@ impl Runtime {
                         "incompatible proc slot {}/{name}",
                         vm.type_path(ty).trim_end_matches('/')
                     ));
+                    skipped_any_item = true;
                 }
             }
             for (ty, chain) in pending_chains {
                 let name_for_report = chain.name.clone();
                 let new_chain_len = chain.values.len();
+                let new_decl = chain.declaration;
                 let prev_chain_len = vm.active_proc_chain_len(ty, &name_for_report);
-                let is_new_proc = prev_chain_len == 0 || new_chain_len > prev_chain_len;
+                let is_new_proc =
+                    new_chain_len > 0 && (prev_chain_len == 0 || new_chain_len > prev_chain_len);
                 if let Some(stable_name) = vm.install_proc_chain(chain) {
                     if is_new_proc {
                         let owner = vm.type_path(ty).trim_end_matches('/');
-                        new_procs_for_hook.push(format!("{owner}/proc/{name_for_report}"));
+                        let kind_seg = if new_decl
+                            .is_some_and(|d| d.kind == dm::ast::ProcDeclKind::Verb)
+                        {
+                            "verb"
+                        } else {
+                            "proc"
+                        };
+                        new_procs_for_hook
+                            .push(format!("{owner}/{kind_seg}/{name_for_report}"));
                     }
                     let installed_chain: Vec<&'static dm::objtree::ProcValue> = (0..new_chain_len)
                         .filter_map(|idx| vm.active_proc_at(ty, idx, &name_for_report))
@@ -1310,7 +1414,7 @@ impl Runtime {
                     if installed_chain.len() == new_chain_len {
                         blocked_rollback_candidate
                             .chains
-                            .insert((ty, name_for_report.clone()), installed_chain);
+                            .insert((ty, name_for_report.clone()), (new_decl, installed_chain));
                     }
                     structural_types.insert(ty);
                     structural_names.insert(stable_name);
@@ -1323,6 +1427,7 @@ impl Runtime {
                         "incompatible proc chain {}/{name_for_report}",
                         vm.type_path(ty).trim_end_matches('/')
                     ));
+                    skipped_any_item = true;
                 }
             }
         } else {
@@ -1338,17 +1443,25 @@ impl Runtime {
         if let Some(pending) = pending_hot_vars {
             report.vars_reloaded = vm.finalize_hot_vars(pending);
         }
-        if (can_apply && had_type_changes)
-            || !structural_names.is_empty()
-            || !slot_changed_names.is_empty()
-        {
+        if apply_types || !structural_names.is_empty() || !slot_changed_names.is_empty() {
             for id in vm.clients.keys().copied().collect::<Vec<_>>() {
                 vm.send_verbs(id);
             }
         }
 
-        let committed_cleanly = can_apply && report.needs_reboot.is_empty();
-        if committed_cleanly
+        // Reconcile worker baseline commit status:
+        // - If `hot_types` or an individual item was skipped while no type-tree batch applied,
+        //   signal `COMMIT_PARTIAL_NO_TYPES` immediately so the next scan keeps re-detecting
+        //   the skipped type/item while marking applied procs dirty.
+        // - If policy-blocked or hard errors, signal `COMMIT_REJECTED`.
+        // - Otherwise, commit cleanly (or defer behind an active rollback guard).
+        let partial_no_types = can_apply && !apply_types && (!type_batch_valid || skipped_any_item);
+        if partial_no_types {
+            if let Some(commit) = batch.structural_commit.take() {
+                commit.store(sources::COMMIT_PARTIAL_NO_TYPES, Ordering::Release);
+            }
+        }
+        if can_apply
             && !rollback_snapshots.is_empty()
             && cfg.rollback_window_ms > 0
             && cfg.rollback_error_threshold > 0
@@ -1391,7 +1504,7 @@ impl Runtime {
         } else {
             if let Some(commit) = batch.structural_commit.take() {
                 commit.store(
-                    if committed_cleanly {
+                    if can_apply {
                         sources::COMMIT_APPLIED
                     } else {
                         sources::COMMIT_REJECTED
@@ -1399,7 +1512,7 @@ impl Runtime {
                     Ordering::Release,
                 );
             }
-            if committed_cleanly && batch.full_tree_verified {
+            if can_apply && report.needs_reboot.is_empty() && batch.full_tree_verified {
                 self.blocked_rollback = None;
             }
         }
@@ -1410,7 +1523,7 @@ impl Runtime {
             || report.types_added > 0
             || report.types_removed > 0
             || report.types_reparented > 0;
-        if committed_cleanly && any_code_or_type_change {
+        if can_apply && any_code_or_type_change {
             if let Some(proc_spec) = cfg.post_reload_proc.as_deref() {
                 let mut reloaded_procs = Vec::with_capacity(report.recompiled_procs.len());
                 for target in &report.recompiled_procs {
@@ -2188,11 +2301,13 @@ var/datum/child/live_child
         vm.lenient = true;
         assert_eq!(eval_val(&mut vm), "v1");
 
-        // 1. Cross-Kind reparent with a live instance + valid new var + edited proc -> MUST atomically skip ALL installs.
+        // 1. Cross-Kind reparent with a live instance skips ONLY the invalid type-tree batch
+        //    (non-poisoning): unrelated safe var + edited proc STILL apply cleanly while
+        //    `needs_reboot_pending` latches true!
         std::fs::write(
             dir.path().join("game.dm"),
             make_src(
-                "v2_should_not_apply",
+                "v2_applied_non_poisoning",
                 "/obj",
                 "/datum/base/var/safe_var = 1",
             ),
@@ -2200,8 +2315,8 @@ var/datum/child/live_child
         .unwrap();
         let r1 = run_action(&mut runtime, &mut vm, Action::Scan(Some(vec!["game.dm".into()])));
         assert_eq!(r1["ok"], true, "{r1}");
-        assert_eq!(r1["procs_reloaded"], 0, "{r1}");
-        assert_eq!(r1["vars_reloaded"], 0, "{r1}");
+        assert_eq!(r1["procs_reloaded"], 1, "{r1}");
+        assert_eq!(r1["vars_reloaded"], 1, "{r1}");
         assert_eq!(r1["types_reparented"], 0, "{r1}");
         assert!(
             r1["needs_reboot"]
@@ -2212,7 +2327,7 @@ var/datum/child/live_child
             "{r1}"
         );
         assert!(runtime.needs_reboot_pending());
-        assert_eq!(eval_val(&mut vm), "v1");
+        assert_eq!(eval_val(&mut vm), "v2_applied_non_poisoning");
 
         // 2. Same-Kind parent_type change + new type now hot-reloads cleanly!
         std::fs::write(
@@ -2220,7 +2335,7 @@ var/datum/child/live_child
             make_src(
                 "v2_ok",
                 "/datum/other",
-                "/datum/hot_added\n    var/x = 7",
+                "/datum/base/var/safe_var = 1\n/datum/hot_added\n    var/x = 7",
             ),
         )
         .unwrap();
@@ -2237,7 +2352,7 @@ var/datum/child/live_child
             make_src(
                 "v4_live_complex",
                 "/datum/other",
-                "/datum/hot_added\n    var/x = 7\n/datum/base/var/impure = new /datum/other()",
+                "/datum/base/var/safe_var = 1\n/datum/hot_added\n    var/x = 7\n/datum/base/var/impure = new /datum/other()",
             ),
         )
         .unwrap();
@@ -2252,7 +2367,7 @@ var/datum/child/live_child
         std::fs::write(&dme, "#include \"does_not_exist.dm\"\n#include \"game.dm\"\n").unwrap();
         std::fs::write(
             dir.path().join("game.dm"),
-            make_src("v5_should_not_apply", "/datum/other", "/datum/hot_added\n    var/x = 7"),
+            make_src("v5_should_not_apply", "/datum/other", "/datum/base/var/safe_var = 1\n/datum/hot_added\n    var/x = 7"),
         )
         .unwrap();
         let r4 = run_action(&mut runtime, &mut vm, Action::Scan(None));
@@ -2265,7 +2380,7 @@ var/datum/child/live_child
         std::fs::write(&dme, "#include \"game.dm\"\n").unwrap();
         std::fs::write(
             dir.path().join("game.dm"),
-            make_src("v_clean", "/datum/base", ""),
+            make_src("v_clean", "/datum/base", "/datum/base/var/safe_var = 1"),
         )
         .unwrap();
         let r5 = run_action(&mut runtime, &mut vm, Action::Scan(None));
@@ -3798,8 +3913,9 @@ var/datum/morph/holder
             assert_eq!(eval_global(&mut vm, "spawn_sub"), "1|1", "vm={vm_enabled}");
 
             // 2. Cross-Kind reparent back (`/obj` -> `/datum`) while a live subtype instance exists
-            //    MUST atomically gate to `needs_reboot` with ZERO mutations (proc edit also skipped)!
-            std::fs::write(dir.path().join("game.dm"), make_src("/datum", "v3_blocked")).unwrap();
+            //    skips ONLY the invalid type-tree mutation (non-poisoning), while the unrelated
+            //    sibling proc edit STILL applies cleanly and `needs_reboot_pending` latches true!
+            std::fs::write(dir.path().join("game.dm"), make_src("/datum", "v3_applied")).unwrap();
             let r2 = run_action(
                 &mut runtime,
                 &mut vm,
@@ -3807,7 +3923,7 @@ var/datum/morph/holder
             );
             assert_eq!(r2["ok"], true, "vm={vm_enabled}: {r2}");
             assert_eq!(r2["types_reparented"], 0, "vm={vm_enabled}: {r2}");
-            assert_eq!(r2["procs_reloaded"], 0, "vm={vm_enabled}: {r2}");
+            assert_eq!(r2["procs_reloaded"], 1, "vm={vm_enabled}: {r2}");
             assert!(
                 r2["needs_reboot"]
                     .as_array()
@@ -3816,7 +3932,8 @@ var/datum/morph/holder
                     .any(|s| s.as_str().is_some_and(|s| s.contains("live instance"))),
                 "vm={vm_enabled}: {r2}"
             );
-            assert_eq!(eval_val(&mut vm), "v2", "vm={vm_enabled}: atomic skip must preserve v2");
+            assert!(runtime.needs_reboot_pending());
+            assert_eq!(eval_val(&mut vm), "v3_applied", "vm={vm_enabled}: sibling proc edit must not be poisoned");
 
             // 3. Builtin root protection (direct validation check).
             let rem_datum = crate::interp::HotTypeBatch {
@@ -4393,6 +4510,743 @@ var/datum/unit/sub/S1
                 "vm={vm_enabled}"
             );
             vm.collect_garbage().unwrap();
+        }
+    }
+
+    #[test]
+    fn wave2b_remove_subtype_override_falls_through_to_parent_in_vm_jit_and_ast() {
+        for vm_enabled in [true, false] {
+            let v1 = "\
+/world
+    maxx = 2
+    maxy = 2
+    maxz = 1
+/datum/base
+    proc/greet()
+        return \"base\"
+/datum/base/mid
+    greet()
+        return \"mid:\" + ..()
+/datum/base/mid/leaf
+    greet()
+        return \"leaf:\" + ..()
+var/datum/base/mid/m_inst
+var/datum/base/mid/leaf/l_inst
+/world/New()
+    ..()
+    m_inst = new /datum/base/mid()
+    l_inst = new /datum/base/mid/leaf()
+/proc/hot_loop()
+    var/out = \"\"
+    for(var/i = 1 to 140)
+        out = \"[m_inst.greet()]|[l_inst.greet()]\"
+    return out
+";
+            let (dir, _dme, mut vm, mut runtime, _sockets) = setup_world(v1);
+            vm.vm_enabled = vm_enabled;
+            // Warm CallIC, method_layout, parent_entry, and Cranelift JIT.
+            for _ in 0..4 {
+                assert_eq!(
+                    eval_global(&mut vm, "hot_loop"),
+                    "mid:base|leaf:mid:base",
+                    "vm={vm_enabled}"
+                );
+            }
+
+            // Remove `/datum/base/mid/greet()` override live -> falls through cleanly to `/datum/base/proc/greet()`.
+            let v2 = v1.replace(
+                "/datum/base/mid\n    greet()\n        return \"mid:\" + ..()\n",
+                "/datum/base/mid\n",
+            );
+            std::fs::write(dir.path().join("game.dm"), &v2).unwrap();
+            let r1 = run_action(
+                &mut runtime,
+                &mut vm,
+                Action::Scan(Some(vec!["game.dm".into()])),
+            );
+            assert_eq!(r1["ok"], true, "vm={vm_enabled}: {r1}");
+            assert!(r1["needs_reboot"].as_array().unwrap().is_empty(), "vm={vm_enabled}: {r1}");
+            assert!(!runtime.needs_reboot_pending());
+            assert_eq!(
+                eval_global(&mut vm, "hot_loop"),
+                "base|leaf:base",
+                "vm={vm_enabled}: mid must fall through to base and leaf ..() must hit base"
+            );
+
+            // Re-adding `/datum/base/mid/greet()` with a new body works live too!
+            let v3 = v2.replace(
+                "/datum/base/mid\n",
+                "/datum/base/mid\n    greet()\n        return \"mid2:\" + ..()\n",
+            );
+            std::fs::write(dir.path().join("game.dm"), &v3).unwrap();
+            let r2 = run_action(
+                &mut runtime,
+                &mut vm,
+                Action::Scan(Some(vec!["game.dm".into()])),
+            );
+            assert_eq!(r2["ok"], true, "vm={vm_enabled}: {r2}");
+            assert!(r2["needs_reboot"].as_array().unwrap().is_empty(), "vm={vm_enabled}: {r2}");
+            assert_eq!(
+                eval_global(&mut vm, "hot_loop"),
+                "mid2:base|leaf:mid2:base",
+                "vm={vm_enabled}"
+            );
+        }
+    }
+
+    #[test]
+    fn wave2b_remove_global_proc_updates_root_user_procs_typesof_and_text2path() {
+        for vm_enabled in [true, false] {
+            let v1 = "\
+/world
+    maxx = 2
+    maxy = 2
+    maxz = 1
+/proc/foo()
+    return \"alive\"
+/proc/inspect()
+    var/list/all = typesof(/proc)
+    var/has_foo = (/proc/foo in all)
+    var/p = text2path(\"/proc/foo\")
+    return \"has=[has_foo]|p=[isnull(p) ? \"null\" : \"[p]\"]\"
+/proc/try_call_foo()
+    try
+        return call(\"/proc/foo\")()
+    catch(var/exception/e)
+        return \"err:[e.name]\"
+";
+            let (dir, _dme, mut vm, mut runtime, _sockets) = setup_world(v1);
+            vm.vm_enabled = vm_enabled;
+            assert_eq!(eval_global(&mut vm, "inspect"), "has=1|p=/proc/foo", "vm={vm_enabled}");
+            assert_eq!(eval_global(&mut vm, "try_call_foo"), "alive", "vm={vm_enabled}");
+            let foo_sym = vm.sym_opt("foo").unwrap();
+            assert!(vm.root_user_procs.contains_key(&foo_sym));
+
+            // Remove `/proc/foo()` live!
+            let v2 = "\
+/world
+    maxx = 2
+    maxy = 2
+    maxz = 1
+/proc/inspect()
+    var/list/all = typesof(/proc)
+    var/found = 0
+    for(var/x in all)
+        if(\"[x]\" == \"/proc/foo\")
+            found = 1
+    var/p = text2path(\"/proc/foo\")
+    return \"has=[found]|p=[isnull(p) ? \"null\" : \"[p]\"]\"
+/proc/try_call_foo()
+    try
+        return call(\"/proc/foo\")()
+    catch(var/exception/e)
+        return \"err:[e.name]\"
+";
+            std::fs::write(dir.path().join("game.dm"), v2).unwrap();
+            let r1 = run_action(
+                &mut runtime,
+                &mut vm,
+                Action::Scan(Some(vec!["game.dm".into()])),
+            );
+            assert_eq!(r1["ok"], true, "vm={vm_enabled}: {r1}");
+            assert!(r1["needs_reboot"].as_array().unwrap().is_empty(), "vm={vm_enabled}: {r1}");
+            assert!(!runtime.needs_reboot_pending());
+            assert!(
+                !vm.root_user_procs.contains_key(&foo_sym),
+                "vm={vm_enabled}: /proc/foo must be removed from root_user_procs"
+            );
+            assert_eq!(eval_global(&mut vm, "inspect"), "has=0|p=null", "vm={vm_enabled}");
+            assert!(
+                eval_global(&mut vm, "try_call_foo").starts_with("err:"),
+                "vm={vm_enabled}: call(\"/proc/foo\")() must fail after removal"
+            );
+        }
+    }
+
+    #[test]
+    fn wave2b_shrink_override_chain_updates_dispatch_and_suspended_fiber_never_panics() {
+        for vm_enabled in [true, false] {
+            let v1 = "\
+/world
+    maxx = 2
+    maxy = 2
+    maxz = 1
+/datum/parent
+    proc/work()
+        return \"parent\"
+/datum/base
+    parent_type = /datum/parent
+    proc/work()
+        return \"slot0\"
+    work()
+        return \"slot1:\" + ..()
+    proc/sleepy()
+        return \"sleep0\"
+    sleepy()
+        sleep(1)
+        return \"woke:\" + ..()
+/datum/base/sub
+    work()
+        return \"sub:\" + ..()
+var/datum/base/b_inst
+var/datum/base/sub/s_inst
+var/fiber_out = \"pending\"
+/world/New()
+    ..()
+    b_inst = new /datum/base()
+    s_inst = new /datum/base/sub()
+/proc/run_work()
+    var/out = \"\"
+    for(var/i = 1 to 140)
+        out = \"[b_inst.work()]|[s_inst.work()]\"
+    return out
+/proc/start_sleepy()
+    spawn(0)
+        fiber_out = b_inst.sleepy()
+    return \"started\"
+/proc/get_fiber()
+    return fiber_out
+";
+            let (dir, _dme, mut vm, mut runtime, _sockets) = setup_world(v1);
+            vm.vm_enabled = vm_enabled;
+            // Warm CallIC, parent_entry, and Cranelift JIT on 2-slot chain.
+            for _ in 0..4 {
+                assert_eq!(
+                    eval_global(&mut vm, "run_work"),
+                    "slot1:slot0|sub:slot1:slot0",
+                    "vm={vm_enabled}"
+                );
+            }
+
+            // Suspend a fiber inside `/datum/base/sleepy()` slot 1 across `sleep(1)`.
+            assert_eq!(eval_global(&mut vm, "start_sleepy"), "started", "vm={vm_enabled}");
+            let _ = vm.tick();
+            assert_eq!(eval_global(&mut vm, "get_fiber"), "pending", "vm={vm_enabled}");
+            assert!(!vm.tasks.is_empty(), "vm={vm_enabled}: expected suspended fiber");
+
+            // Shrink BOTH `work()` (2 -> 1) and `sleepy()` (2 -> 1) while fiber is parked in slot 1!
+            let v2 = "\
+/world
+    maxx = 2
+    maxy = 2
+    maxz = 1
+/datum/parent
+    proc/work()
+        return \"parent\"
+/datum/base
+    parent_type = /datum/parent
+    proc/work()
+        return \"slot0_only\"
+    proc/sleepy()
+        return \"sleep0_shrunk\"
+/datum/base/sub
+    work()
+        return \"sub:\" + ..()
+var/datum/base/b_inst
+var/datum/base/sub/s_inst
+var/fiber_out = \"pending\"
+/world/New()
+    ..()
+    b_inst = new /datum/base()
+    s_inst = new /datum/base/sub()
+/proc/run_work()
+    var/out = \"\"
+    for(var/i = 1 to 140)
+        out = \"[b_inst.work()]|[s_inst.work()]\"
+    return out
+/proc/start_sleepy()
+    spawn(0)
+        fiber_out = b_inst.sleepy()
+    return \"started\"
+/proc/get_fiber()
+    return fiber_out
+";
+            std::fs::write(dir.path().join("game.dm"), v2).unwrap();
+            let r1 = run_action(
+                &mut runtime,
+                &mut vm,
+                Action::Scan(Some(vec!["game.dm".into()])),
+            );
+            assert_eq!(r1["ok"], true, "vm={vm_enabled}: {r1}");
+            assert!(r1["needs_reboot"].as_array().unwrap().is_empty(), "vm={vm_enabled}: {r1}");
+            assert!(!runtime.needs_reboot_pending());
+
+            // Unmodified `run_work()` must immediately hit slot 0 for both base and sub!
+            assert_eq!(
+                eval_global(&mut vm, "run_work"),
+                "slot0_only|sub:slot0_only",
+                "vm={vm_enabled}"
+            );
+
+            // Wake the suspended fiber that was parked in removed slot 1 -> MUST NOT PANIC,
+            // and `..()` cleanly clamps to slot 0 (`sleep0_shrunk`)!
+            for _ in 0..5 {
+                let _ = vm.tick();
+                if eval_global(&mut vm, "get_fiber") != "pending" {
+                    break;
+                }
+            }
+            assert_eq!(
+                eval_global(&mut vm, "get_fiber"),
+                "woke:sleep0_shrunk",
+                "vm={vm_enabled}"
+            );
+        }
+    }
+
+    #[test]
+    fn wave2b_verb_hot_add_promote_demote_remove_syncs_live_verbs_typesof_text2path_and_clients() {
+        for vm_enabled in [true, false] {
+            let v1 = "\
+/world
+    maxx = 2
+    maxy = 2
+    maxz = 1
+var/last_cmd = \"\"
+/mob/player
+    proc/flip_me()
+        set name = \"Flip Me\"
+        last_cmd = \"flip-proc\"
+        return \"flip-proc\"
+    verb/old_verb()
+        set name = \"Old Verb\"
+        last_cmd = \"old-verb\"
+        return \"old-verb\"
+/world/mob = /mob/player
+/proc/materialize_verbs(mob/M)
+    return length(M.verbs)
+/proc/inspect_meta(mob/M)
+    var/list/mv = typesof(/mob/player/verb)
+    var/list/mp = typesof(/mob/player/proc)
+    var/list/live = list()
+    for(var/v in M.verbs)
+        live += \"[v]\"
+    return \"tv=[jointext(mv, \",\")]|tp=[jointext(mp, \",\")]|live=[jointext(live, \",\")]|t2p_fv=[isnull(text2path(\"/mob/player/verb/flip_me\")) ? \"null\" : \"[text2path(\"/mob/player/verb/flip_me\")]\"]|t2p_fp=[isnull(text2path(\"/mob/player/proc/flip_me\")) ? \"null\" : \"[text2path(\"/mob/player/proc/flip_me\")]\"]|t2p_nv=[isnull(text2path(\"/mob/player/verb/hot_shout\")) ? \"null\" : \"[text2path(\"/mob/player/verb/hot_shout\")]\"]\"
+/proc/get_last_cmd()
+    return last_cmd
+";
+            let (dir, _dme, mut vm, mut runtime, sockets) = setup_world(v1);
+            vm.vm_enabled = vm_enabled;
+            let (&client_id, rx) = sockets.iter().next().unwrap();
+            let mob_id = vm.client_mob(client_id).expect("connected client must have mob");
+            let player_ty = vm.find_type("/mob/player").unwrap();
+
+            // Materialize `mob.verbs` on the live mob BEFORE any hot-reload!
+            assert_eq!(
+                eval_global_args(&mut vm, "materialize_verbs", vec![crate::value::Value::Ref(mob_id)]),
+                "1",
+                "vm={vm_enabled}"
+            );
+            while rx.try_recv().is_ok() {}
+
+            // 1. Hot-reload:
+            //    - Brand-new `verb/hot_shout()`
+            //    - Promote `proc/flip_me()` -> `verb/flip_me()`
+            //    - Demote `verb/old_verb()` -> `proc/old_verb()`
+            let v2 = "\
+/world
+    maxx = 2
+    maxy = 2
+    maxz = 1
+var/last_cmd = \"\"
+/mob/player
+    verb/flip_me()
+        set name = \"Flip Me\"
+        last_cmd = \"flip-verb\"
+        return \"flip-verb\"
+    proc/old_verb()
+        set name = \"Old Verb\"
+        last_cmd = \"old-proc\"
+        return \"old-proc\"
+    verb/hot_shout()
+        set name = \"Hot Shout\"
+        last_cmd = \"hot-shout\"
+        return \"hot-shout\"
+/world/mob = /mob/player
+/proc/materialize_verbs(mob/M)
+    return length(M.verbs)
+/proc/inspect_meta(mob/M)
+    var/list/mv = typesof(/mob/player/verb)
+    var/list/mp = typesof(/mob/player/proc)
+    var/list/live = list()
+    for(var/v in M.verbs)
+        live += \"[v]\"
+    return \"tv=[jointext(mv, \",\")]|tp=[jointext(mp, \",\")]|live=[jointext(live, \",\")]|t2p_fv=[isnull(text2path(\"/mob/player/verb/flip_me\")) ? \"null\" : \"[text2path(\"/mob/player/verb/flip_me\")]\"]|t2p_fp=[isnull(text2path(\"/mob/player/proc/flip_me\")) ? \"null\" : \"[text2path(\"/mob/player/proc/flip_me\")]\"]|t2p_nv=[isnull(text2path(\"/mob/player/verb/hot_shout\")) ? \"null\" : \"[text2path(\"/mob/player/verb/hot_shout\")]\"]\"
+/proc/get_last_cmd()
+    return last_cmd
+";
+            std::fs::write(dir.path().join("game.dm"), v2).unwrap();
+            let r1 = run_action(
+                &mut runtime,
+                &mut vm,
+                Action::Scan(Some(vec!["game.dm".into()])),
+            );
+            assert_eq!(r1["ok"], true, "vm={vm_enabled}: {r1}");
+            assert!(r1["needs_reboot"].as_array().unwrap().is_empty(), "vm={vm_enabled}: {r1}");
+            assert!(!runtime.needs_reboot_pending());
+
+            // Check type_verbs cache directly.
+            let tverbs: Vec<String> = vm.verbs_of(player_ty).into_iter().map(|(n, _)| n).collect();
+            assert!(tverbs.contains(&"flip_me".to_string()), "vm={vm_enabled}: {tverbs:?}");
+            assert!(tverbs.contains(&"hot_shout".to_string()), "vm={vm_enabled}: {tverbs:?}");
+            assert!(!tverbs.contains(&"old_verb".to_string()), "vm={vm_enabled}: {tverbs:?}");
+
+            // Check materialized `.verbs`, `typesof`, `text2path`!
+            let meta1 = eval_global_args(&mut vm, "inspect_meta", vec![crate::value::Value::Ref(mob_id)]);
+            assert!(meta1.contains("/mob/player/verb/flip_me"), "vm={vm_enabled}: {meta1}");
+            assert!(meta1.contains("/mob/player/verb/hot_shout"), "vm={vm_enabled}: {meta1}");
+            assert!(meta1.contains("tp=/mob/player/proc/old_verb"), "vm={vm_enabled}: {meta1}");
+            assert!(meta1.contains("t2p_fv=/mob/player/verb/flip_me"), "vm={vm_enabled}: {meta1}");
+            assert!(meta1.contains("t2p_fp=null"), "vm={vm_enabled}: {meta1}");
+            assert!(meta1.contains("t2p_nv=/mob/player/verb/hot_shout"), "vm={vm_enabled}: {meta1}");
+            assert!(!meta1.contains("/mob/player/verb/old_verb"), "vm={vm_enabled}: {meta1}");
+            // Verify live mob.verbs contains BOTH flip_me and hot_shout, and NOT old_verb!
+            let live_part = meta1.split("|live=").nth(1).unwrap().split('|').next().unwrap();
+            assert!(live_part.contains("/mob/player/verb/flip_me"), "vm={vm_enabled}: {live_part}");
+            assert!(live_part.contains("/mob/player/verb/hot_shout"), "vm={vm_enabled}: {live_part}");
+            assert!(!live_part.contains("old_verb"), "vm={vm_enabled}: {live_part}");
+
+            // Verify connected client received `send_verbs` frame with the updated verb list!
+            let frames1: Vec<Value> = rx
+                .try_iter()
+                .filter_map(|s| serde_json::from_str(&s).ok())
+                .collect();
+            let verbs_frame1 = frames1
+                .iter()
+                .rev()
+                .find(|f| f["t"] == "verbs")
+                .unwrap_or_else(|| panic!("vm={vm_enabled}: expected verbs frame, got {frames1:?}"));
+            let sent_list1: Vec<&str> = verbs_frame1["list"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|v| v.as_str())
+                .collect();
+            assert!(sent_list1.contains(&"flip_me"), "vm={vm_enabled}: {sent_list1:?}");
+            assert!(sent_list1.contains(&"hot_shout"), "vm={vm_enabled}: {sent_list1:?}");
+            assert!(!sent_list1.contains(&"old_verb"), "vm={vm_enabled}: {sent_list1:?}");
+
+            // Verify default `client.Command("hot-shout")` executes the brand-new verb!
+            vm.call_proc(
+                crate::value::Value::Ref(client_id),
+                "Command",
+                vec![(None, crate::value::Value::str("hot-shout"))],
+                crate::value::Value::Ref(mob_id),
+            )
+            .unwrap();
+            assert_eq!(eval_global(&mut vm, "get_last_cmd"), "hot-shout", "vm={vm_enabled}");
+
+            // 2. Remove `verb/hot_shout()` completely -> removed from type_verbs, live `.verbs`,
+            //    `typesof`, `text2path`, and client `verbs` frame!
+            let v3 = v2.replace(
+                "    verb/hot_shout()\n        set name = \"Hot Shout\"\n        last_cmd = \"hot-shout\"\n        return \"hot-shout\"\n",
+                "",
+            );
+            std::fs::write(dir.path().join("game.dm"), &v3).unwrap();
+            let r2 = run_action(
+                &mut runtime,
+                &mut vm,
+                Action::Scan(Some(vec!["game.dm".into()])),
+            );
+            assert_eq!(r2["ok"], true, "vm={vm_enabled}: {r2}");
+            assert!(r2["needs_reboot"].as_array().unwrap().is_empty(), "vm={vm_enabled}: {r2}");
+
+            let meta2 = eval_global_args(&mut vm, "inspect_meta", vec![crate::value::Value::Ref(mob_id)]);
+            assert!(!meta2.contains("hot_shout"), "vm={vm_enabled}: {meta2}");
+            assert!(meta2.contains("t2p_nv=null"), "vm={vm_enabled}: {meta2}");
+            let frames2: Vec<Value> = rx
+                .try_iter()
+                .filter_map(|s| serde_json::from_str(&s).ok())
+                .collect();
+            let verbs_frame2 = frames2
+                .iter()
+                .rev()
+                .find(|f| f["t"] == "verbs")
+                .expect("expected verbs frame after verb removal");
+            let sent_list2: Vec<&str> = verbs_frame2["list"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|v| v.as_str())
+                .collect();
+            assert!(sent_list2.contains(&"flip_me"), "vm={vm_enabled}: {sent_list2:?}");
+            assert!(!sent_list2.contains(&"hot_shout"), "vm={vm_enabled}: {sent_list2:?}");
+        }
+    }
+
+    #[test]
+    fn wave2b_circuit_breaker_rollback_restores_verb_declarations_and_materialized_verbs() {
+        for vm_enabled in [true, false] {
+            let v1 = "\
+/world
+    maxx = 2
+    maxy = 2
+    maxz = 1
+var/world_errs = 0
+/world/Error(exception/E)
+    world_errs += 1
+/mob/player
+    proc/action()
+        return \"ok-proc\"
+    verb/keep_me()
+        return \"ok-verb\"
+/world/mob = /mob/player
+/proc/materialize(mob/M)
+    return length(M.verbs)
+/proc/run_action(mob/M)
+    return M.action()
+/proc/verb_state(mob/M)
+    var/list/mv = typesof(/mob/player/verb)
+    var/list/mp = typesof(/mob/player/proc)
+    var/list/live = list()
+    for(var/v in M.verbs)
+        live += \"[v]\"
+    return \"tv=[jointext(mv, \",\")]|tp=[jointext(mp, \",\")]|live=[jointext(live, \",\")]\"
+";
+            let (dir, _dme, mut vm, mut runtime, sockets) = setup_world(v1);
+            vm.vm_enabled = vm_enabled;
+            runtime
+                .admin
+                .configure(HotReloadConfigPatch {
+                    rollback_window_ms: Some(30_000),
+                    rollback_error_threshold: Some(4),
+                    rollback_burst_ms: Some(3_000),
+                    ..Default::default()
+                })
+                .unwrap();
+            let (&client_id, rx) = sockets.iter().next().unwrap();
+            let mob_id = vm.client_mob(client_id).unwrap();
+            assert_eq!(
+                eval_global_args(&mut vm, "materialize", vec![crate::value::Value::Ref(mob_id)]),
+                "1",
+                "vm={vm_enabled}"
+            );
+            assert_eq!(
+                eval_global_args(&mut vm, "run_action", vec![crate::value::Value::Ref(mob_id)]),
+                "ok-proc",
+                "vm={vm_enabled}"
+            );
+
+            // Promote `proc/action` -> crashing `verb/action`, remove `verb/keep_me`, add `verb/extra_v`.
+            let v2 = "\
+/world
+    maxx = 2
+    maxy = 2
+    maxz = 1
+var/world_errs = 0
+/world/Error(exception/E)
+    world_errs += 1
+/mob/player
+    verb/action()
+        var/list/bad = null
+        return bad[\"boom\"]
+    verb/extra_v()
+        return \"extra\"
+/world/mob = /mob/player
+/proc/materialize(mob/M)
+    return length(M.verbs)
+/proc/run_action(mob/M)
+    return M.action()
+/proc/verb_state(mob/M)
+    var/list/mv = typesof(/mob/player/verb)
+    var/list/mp = typesof(/mob/player/proc)
+    var/list/live = list()
+    for(var/v in M.verbs)
+        live += \"[v]\"
+    return \"tv=[jointext(mv, \",\")]|tp=[jointext(mp, \",\")]|live=[jointext(live, \",\")]\"
+";
+            std::fs::write(dir.path().join("game.dm"), v2).unwrap();
+            let r1 = run_action(
+                &mut runtime,
+                &mut vm,
+                Action::Scan(Some(vec!["game.dm".into()])),
+            );
+            assert_eq!(r1["ok"], true, "vm={vm_enabled}: {r1}");
+            assert!(r1["needs_reboot"].as_array().unwrap().is_empty(), "vm={vm_enabled}: {r1}");
+
+            let mid_state = eval_global_args(&mut vm, "verb_state", vec![crate::value::Value::Ref(mob_id)]);
+            assert!(mid_state.contains("/mob/player/verb/action"), "vm={vm_enabled}: {mid_state}");
+            assert!(mid_state.contains("/mob/player/verb/extra_v"), "vm={vm_enabled}: {mid_state}");
+            assert!(!mid_state.contains("keep_me"), "vm={vm_enabled}: {mid_state}");
+
+            while rx.try_recv().is_ok() {}
+            // Trip the circuit breaker (4 errors in `action`).
+            for _ in 0..4 {
+                let _ = eval_global_args(&mut vm, "run_action", vec![crate::value::Value::Ref(mob_id)]);
+            }
+            let conns = crate::fast::HashMap::default();
+            runtime.tick(&mut vm, &conns);
+
+            assert_eq!(runtime.admin.hot_reload_status()["rollback_count"], 1);
+            assert_eq!(
+                eval_global_args(&mut vm, "run_action", vec![crate::value::Value::Ref(mob_id)]),
+                "ok-proc",
+                "vm={vm_enabled}"
+            );
+            let restored = eval_global_args(&mut vm, "verb_state", vec![crate::value::Value::Ref(mob_id)]);
+            assert_eq!(
+                restored,
+                "tv=/mob/player/verb/keep_me|tp=/mob/player/proc/action|live=/mob/player/verb/keep_me",
+                "vm={vm_enabled}: rollback must restore original HotProcEntry declarations & live .verbs"
+            );
+            let frames: Vec<Value> = rx
+                .try_iter()
+                .filter_map(|s| serde_json::from_str(&s).ok())
+                .collect();
+            let verbs_frame = frames
+                .iter()
+                .rev()
+                .find(|f| f["t"] == "verbs")
+                .expect("expected verbs frame after circuit-breaker rollback");
+            assert_eq!(verbs_frame["list"], json!(["keep_me"]), "vm={vm_enabled}");
+        }
+    }
+
+    #[test]
+    fn wave2b_needs_reboot_does_not_poison_sibling_or_subsequent_unrelated_proc_reloads() {
+        for vm_enabled in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let dme = root.join("fixture.dme");
+            std::fs::write(&dme, "#include \"game.dm\"\n#include \"other.dm\"\n").unwrap();
+            let make_game = |parent: &str, val_ret: &str, extra_var: &str| {
+                format!(
+                    "\
+/world
+    maxx = 2
+    maxy = 2
+    maxz = 1
+/datum/base
+{extra_var}
+/datum/morph
+    parent_type = {parent}
+var/datum/morph/live_morph
+/world/New()
+    ..()
+    live_morph = new /datum/morph()
+/proc/val()
+    return \"{val_ret}\"
+"
+                )
+            };
+            let make_other = |ret: &str| format!("/proc/other_val()\n    return \"{ret}\"\n");
+            std::fs::write(root.join("game.dm"), make_game("/datum", "v1", "")).unwrap();
+            std::fs::write(root.join("other.dm"), make_other("o1")).unwrap();
+
+            let ctx: &'static mut dm::Context = Box::leak(Box::default());
+            let mut pp = dm::preprocessor::Preprocessor::with_dependencies(ctx, dme.clone(), false).unwrap();
+            pp.record_history();
+            let tokens: Vec<_> = pp.by_ref().collect();
+            let history = crate::compiled_cache::BootHistory::Ready(Arc::new(pp.take_history().unwrap()));
+            let indents = dm::indents::IndentProcessor::new(ctx, tokens);
+            let mut parser = dm::parser::Parser::new(ctx, indents);
+            parser.enable_procs();
+            let (fatal, mut tree) = parser.parse_object_tree_2();
+            assert!(!fatal);
+            tree.compact_runtime_initializers();
+            let tree: &'static dm::objtree::ObjectTree = Box::leak(Box::new(tree));
+            let mut vm = Vm::new(ctx, tree, root.into(), Default::default());
+            vm.vm_enabled = vm_enabled;
+            let mut runtime = Runtime::start(
+                &dme,
+                &vm,
+                history,
+                &[],
+                vec![],
+                None,
+                HotReloadConfig::default(),
+                SystemTime::now() - Duration::from_secs(1),
+            )
+            .unwrap();
+            vm.boot(&[]).unwrap();
+            assert_eq!(eval_val(&mut vm), "v1");
+            assert_eq!(eval_global(&mut vm, "other_val"), "o1");
+
+            // 1. Trigger a `needs_reboot` (cross-Kind reparent `/datum` -> `/obj` with live instance)
+            //    ALONGSIDE a sibling proc edit (`val` -> `"v2_sibling"`).
+            std::fs::write(root.join("game.dm"), make_game("/obj", "v2_sibling", "")).unwrap();
+            let r1 = run_action(&mut runtime, &mut vm, Action::Scan(Some(vec!["game.dm".into()])));
+            assert_eq!(r1["ok"], true, "vm={vm_enabled}: {r1}");
+            assert_eq!(r1["types_reparented"], 0, "vm={vm_enabled}: {r1}");
+            assert_eq!(r1["procs_reloaded"], 1, "vm={vm_enabled}: sibling proc must reload live: {r1}");
+            assert!(!r1["needs_reboot"].as_array().unwrap().is_empty(), "vm={vm_enabled}: {r1}");
+            assert!(runtime.needs_reboot_pending());
+            assert_eq!(eval_val(&mut vm), "v2_sibling", "vm={vm_enabled}");
+
+            // 2. While the unreloadable cross-Kind reparent is STILL on disk in `game.dm`,
+            //    edit an UNRELATED file `other.dm` -> MUST still hot-reload live (`procs_reloaded == 1`),
+            //    while `needs_reboot_pending` STAYS `true`!
+            std::fs::write(root.join("other.dm"), make_other("o2_live")).unwrap();
+            let r2 = run_action(&mut runtime, &mut vm, Action::Scan(Some(vec!["other.dm".into()])));
+            assert_eq!(r2["ok"], true, "vm={vm_enabled}: {r2}");
+            assert_eq!(r2["procs_reloaded"], 1, "vm={vm_enabled}: unrelated file must reload live without double-counting: {r2}");
+            assert!(
+                r2["needs_reboot"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|s| s.as_str().is_some_and(|s| s.contains("live instance"))),
+                "vm={vm_enabled}: unapplied reparent must stay detected: {r2}"
+            );
+            assert!(runtime.needs_reboot_pending());
+            assert_eq!(eval_val(&mut vm), "v2_sibling", "vm={vm_enabled}");
+            assert_eq!(eval_global(&mut vm, "other_val"), "o2_live", "vm={vm_enabled}");
+
+            // 3. Also test a sources.rs-side `needs_reboot` (protected builtin `/obj` reparent)
+            //    ALONGSIDE a complex `var/impure = new /datum()` (which now reloads live!) and
+            //    an unrelated proc edit in `other.dm`.
+            std::fs::write(
+                root.join("game.dm"),
+                make_game(
+                    "/datum",
+                    "v2_sibling",
+                    "    var/impure = new /datum()
+/obj
+    parent_type = /datum",
+                ),
+            )
+            .unwrap();
+            std::fs::write(root.join("other.dm"), make_other("o3_live")).unwrap();
+            let r3 = run_action(&mut runtime, &mut vm, Action::Scan(None));
+            assert_eq!(r3["ok"], true, "vm={vm_enabled}: {r3}");
+            assert_eq!(r3["procs_reloaded"], 1, "vm={vm_enabled}: {r3}");
+            assert_eq!(r3["vars_reloaded"], 1, "vm={vm_enabled}: complex var must reload live: {r3}");
+            assert!(
+                r3["needs_reboot"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|s| s.as_str().is_some_and(|s| s.contains("/obj/parent_type"))),
+                "vm={vm_enabled}: {r3}"
+            );
+            assert!(runtime.needs_reboot_pending());
+            assert_eq!(eval_global(&mut vm, "other_val"), "o3_live", "vm={vm_enabled}");
+
+            // 4. Subsequent unrelated edit in `other.dm` while protected `/obj` reparent is still on disk
+            //    STILL reloads and STILL keeps `needs_reboot_pending == true`!
+            std::fs::write(root.join("other.dm"), make_other("o4_live")).unwrap();
+            let r4 = run_action(&mut runtime, &mut vm, Action::Scan(Some(vec!["other.dm".into()])));
+            assert_eq!(r4["ok"], true, "vm={vm_enabled}: {r4}");
+            assert_eq!(r4["procs_reloaded"], 1, "vm={vm_enabled}: {r4}");
+            assert!(
+                r4["needs_reboot"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|s| s.as_str().is_some_and(|s| s.contains("/obj/parent_type"))),
+                "vm={vm_enabled}: protected builtin reparent must remain detected until reverted: {r4}"
+            );
+            assert!(runtime.needs_reboot_pending());
+            assert_eq!(eval_global(&mut vm, "other_val"), "o4_live", "vm={vm_enabled}");
+
+            // 5. Reverting the protected builtin reparent clears `needs_reboot_pending` cleanly!
+            std::fs::write(root.join("game.dm"), make_game("/datum", "v3_clean", "    var/impure = new /datum()")).unwrap();
+            let r5 = run_action(&mut runtime, &mut vm, Action::Scan(None));
+            assert_eq!(r5["ok"], true, "vm={vm_enabled}: {r5}");
+            assert!(r5["needs_reboot"].as_array().unwrap().is_empty(), "vm={vm_enabled}: {r5}");
+            assert!(!runtime.needs_reboot_pending());
+            assert_eq!(eval_val(&mut vm), "v3_clean", "vm={vm_enabled}");
+            assert_eq!(eval_global(&mut vm, "other_val"), "o4_live", "vm={vm_enabled}");
         }
     }
 }

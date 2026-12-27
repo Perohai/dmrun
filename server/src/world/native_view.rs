@@ -1554,14 +1554,18 @@ impl Vm {
             }
             // DD counts an empty-bodied override too.
             let defined = |name: &str| {
-                self.hot_proc_chain(ty, name)
-                    .is_some_and(|chain| chain.iter().any(|v| v.code.is_some() || !v.location.is_builtins()))
-                    || self.ty(ty).procs.get(name).is_some_and(|p| {
+                if let Some(chain) = self.hot_proc_chain(ty, name) {
+                    chain
+                        .iter()
+                        .any(|v| v.code.is_some() || !v.location.is_builtins())
+                } else {
+                    self.ty(ty).procs.get(name).is_some_and(|p| {
                         p.value
                             .iter()
                             .map(|v| self.active_proc(v))
                             .any(|v| v.code.is_some() || !v.location.is_builtins())
                     })
+                }
             };
             caps.click |= defined("Click");
             caps.dbl_click |= defined("DblClick");
@@ -1621,13 +1625,10 @@ impl Vm {
         let mut has_wheel = false;
         let mut cur = Some(ty);
         while let Some(t) = cur {
-            let procs = &self.ty(t).procs;
-            let defined = |name: &str| {
-                procs.get(name).is_some_and(|p| p.value.iter().any(|v| self.active_proc(v).code.is_some()))
-            };
-            enter_or_exit |= defined("MouseEntered") || defined("MouseExited");
-            has_move |= defined("MouseMove");
-            has_wheel |= defined("MouseWheel");
+            enter_or_exit |= self.type_has_code_proc(t, "MouseEntered")
+                || self.type_has_code_proc(t, "MouseExited");
+            has_move |= self.type_has_code_proc(t, "MouseMove");
+            has_wheel |= self.type_has_code_proc(t, "MouseWheel");
             cur = self.parent_type_of(t);
         }
         let res = (
@@ -1648,7 +1649,8 @@ impl Vm {
 
     fn native_verb(&self, proc: String, owner: dm::objtree::NodeIndex, kind: Kind) -> Option<NativeVerb> {
         let settings = self.verb_settings(owner, &proc);
-        let parameters = &self.active_proc(self.ty(owner).procs.get(proc.as_str())?.value.last()?).parameters;
+        let len = self.active_proc_chain_len(owner, proc.as_str());
+        let parameters = &self.active_proc_at(owner, len.checked_sub(1)?, proc.as_str())?.parameters;
         if parameters.len() > 16 {
             return None;
         }

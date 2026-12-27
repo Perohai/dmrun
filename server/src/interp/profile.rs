@@ -122,8 +122,7 @@ impl Vm {
             samples.sort_unstable_by_key(|((ty, name), row)| (std::cmp::Reverse(row.exclusive), ty.index(), *name));
             for (&(ty, name), row) in samples {
                 let owner = self.type_path(ty).trim_end_matches('/');
-                let declaration = self.ty(ty).procs.get(name).and_then(|p| p.declaration.as_ref());
-                let prefix = match declaration.filter(|d| !d.location.is_builtins()).map(|d| d.kind) {
+                let prefix = match self.user_proc_decl(ty, name) {
                     Some(ProcDeclKind::Verb) => "/verb",
                     Some(ProcDeclKind::Proc) => "/proc",
                     None if owner.is_empty() => "/proc",

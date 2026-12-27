@@ -564,15 +564,7 @@ impl Vm {
         if let Some(b) = self.builtin_overridden.get(name) {
             return *b;
         }
-        let b = self.all_type_indices().any(|t| {
-            self.hot_proc_chain(t, name)
-                .is_some_and(|chain| chain.iter().any(|v| v.code.is_some()))
-                || self
-                    .ty(t)
-                    .procs
-                    .get(name)
-                    .is_some_and(|p| p.value.iter().any(|v| self.active_proc(v).code.is_some()))
-        });
+        let b = self.all_type_indices().any(|t| self.type_has_code_proc(t, name));
         self.builtin_overridden.insert(name, b);
         b
     }

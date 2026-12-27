@@ -81,7 +81,7 @@ impl Vm {
             return None;
         }
         let sym = self.sym_opt(name)?;
-        self.hot_proc_chains.get(&(ty, sym)).map(|(_, chain)| chain.as_slice())
+        self.hot_proc_chains.get(&(ty, sym)).map(|entry| entry.chain.as_slice())
     }
 
     /// The name BYOND shows for a proc: its `set name`, else the path name with spaces for underscores.
@@ -157,7 +157,9 @@ impl Vm {
                 }
             }
         }
-        for (&(ty, _), &(name, ref chain)) in &self.hot_proc_chains {
+        for (&(ty, _), entry) in &self.hot_proc_chains {
+            let name = entry.name;
+            let chain = &entry.chain;
             if self.ty(ty).procs.contains_key(name) {
                 continue;
             }
@@ -226,7 +228,7 @@ impl Vm {
         for ty in self.all_type_indices() {
             let is_root = ty == root;
             for &(name, sym) in &name_syms {
-                let chain_opt = sym.and_then(|s| self.hot_proc_chains.get(&(ty, s)).map(|(_, c)| c.as_slice()));
+                let chain_opt = sym.and_then(|s| self.hot_proc_chains.get(&(ty, s)).map(|e| e.chain.as_slice()));
                 if let Some(chain) = chain_opt {
                     let count = if is_root {
                         chain.iter().filter(|pv| !pv.location.is_builtins()).count()
@@ -387,17 +389,9 @@ impl Vm {
     }
 
     pub(crate) fn is_verb(&self, mut owner: NodeIndex, name: &str) -> bool {
-        let sym = (!self.hot_proc_chains.is_empty()).then(|| self.sym_opt(name)).flatten();
         loop {
-            if let Some(d) = self.ty(owner).procs.get(name).and_then(|p| p.declaration.as_ref()) {
+            if let Some(d) = self.proc_decl(owner, name) {
                 return d.kind == ProcDeclKind::Verb;
-            }
-            if let Some(s) = sym {
-                if let Some((_, chain)) = self.hot_proc_chains.get(&(owner, s)) {
-                    if chain.iter().any(|pv| pv.is_declaration) {
-                        return false;
-                    }
-                }
             }
             let Some(parent) = self.parent_type_of(owner) else { return false };
             owner = parent;
@@ -549,8 +543,10 @@ mod tests {
 "#).unwrap();
         let (_ctx2, tree2, _) = crate::load(&hot_dme, false, None).unwrap();
         let a2 = tree2.find("/obj/a").unwrap();
-        let new_old = a2.procs.get("old_one").unwrap().value.clone();
-        let new_brand = a2.procs.get("brand_new").unwrap().value.clone();
+        let old_p = a2.procs.get("old_one").unwrap();
+        let brand_p = a2.procs.get("brand_new").unwrap();
+        let new_old = old_p.value.clone();
+        let new_brand = brand_p.value.clone();
 
         let mut affected_types = HashSet::default();
         let mut affected_names = HashSet::default();
@@ -559,11 +555,13 @@ mod tests {
             target: HotTypeTarget::Boot(a),
             name: "old_one".into(),
             values: new_old,
+            declaration: old_p.declaration.as_deref().map(HotProcDecl::from),
         }).unwrap());
         affected_names.insert(vm.install_proc_chain(HotProcChainPatch {
             target: HotTypeTarget::Boot(a),
             name: "brand_new".into(),
             values: new_brand,
+            declaration: brand_p.declaration.as_deref().map(HotProcDecl::from),
         }).unwrap());
         vm.invalidate_structural_procs(&affected_types, &affected_names);
 

@@ -196,13 +196,27 @@ impl Vm {
         Some(Value::proc_ref_at(Some(ty), *name, false, Some(idx)))
     }
 
-    /// User-written `proc/` or `verb/` declaration kind on `ty` itself (ignoring builtins).
-    pub(crate) fn user_proc_decl(&self, ty: NodeIndex, name: &str) -> Option<dm::ast::ProcDeclKind> {
+    /// Authoritative `proc/` or `verb/` declaration on `ty` itself (including builtins),
+    /// respecting `hot_proc_chains` tombstones and re-declarations.
+    pub(crate) fn proc_decl(&self, ty: NodeIndex, name: &str) -> Option<HotProcDecl> {
+        if !self.hot_proc_chains.is_empty() {
+            if let Some(sym) = self.sym_opt(name) {
+                if let Some(entry) = self.hot_proc_chains.get(&(ty, sym)) {
+                    return entry.declaration;
+                }
+            }
+        }
         self.ty(ty)
             .procs
             .get(name)
             .and_then(|p| p.declaration.as_deref())
-            .filter(|d| !d.location.is_builtins())
+            .map(HotProcDecl::from)
+    }
+
+    /// User-written `proc/` or `verb/` declaration kind on `ty` itself (ignoring builtins).
+    pub(crate) fn user_proc_decl(&self, ty: NodeIndex, name: &str) -> Option<dm::ast::ProcDeclKind> {
+        self.proc_decl(ty, name)
+            .filter(|d| !d.is_builtin)
             .map(|d| d.kind)
     }
 
@@ -221,8 +235,8 @@ impl Vm {
         };
         if !self.hot_proc_chains.is_empty() {
             if let Some(sym) = self.sym_opt(name) {
-                if let Some((_, chain)) = self.hot_proc_chains.get(&(ty, sym)) {
-                    for (idx, pv) in chain.iter().enumerate() {
+                if let Some(entry) = self.hot_proc_chains.get(&(ty, sym)) {
+                    for (idx, pv) in entry.chain.iter().enumerate() {
                         visit(idx, pv);
                     }
                     return Some((decl_slot, first_override));
@@ -470,11 +484,12 @@ impl Vm {
                 }
             }
             if !self.hot_proc_chains.is_empty() && self.hot_proc_types.contains(&t) {
-                for (&(ht, _), &(name, ref chain)) in &self.hot_proc_chains {
+                for (&(ht, _), entry) in &self.hot_proc_chains {
+                    let name = entry.name;
                     if ht != t || self.ty(t).procs.contains_key(name) || !self.is_verb(t, name) {
                         continue;
                     }
-                    for (idx, pv) in chain.iter().enumerate() {
+                    for (idx, pv) in entry.chain.iter().enumerate() {
                         if !pv.location.is_builtins() {
                             entries.push((!pv.is_declaration, pv.declaration_order, name, idx));
                         }
@@ -544,8 +559,8 @@ impl Vm {
         }
         if !self.hot_proc_chains.is_empty() {
             if let Some(sym) = self.sym_opt(name) {
-                if let Some((_, chain)) = self.hot_proc_chains.get(&(owner, sym)) {
-                    visit_slots(chain.len(), max_idx, decl_slot, |idx| collect_from(chain[idx]));
+                if let Some(entry) = self.hot_proc_chains.get(&(owner, sym)) {
+                    visit_slots(entry.chain.len(), max_idx, decl_slot, |idx| collect_from(entry.chain[idx]));
                     return out;
                 }
             }
@@ -616,10 +631,13 @@ impl Vm {
                 return None;
             }
             if let Some(s) = sym {
-                if let Some((_, chain)) = self.hot_proc_chains.get(&(t, s)) {
-                    if !chain.is_empty() {
-                        return Some((t, chain.len() - 1));
+                if let Some(entry) = self.hot_proc_chains.get(&(t, s)) {
+                    if !entry.chain.is_empty() {
+                        return Some((t, entry.chain.len() - 1));
                     }
+                    // Empty tombstone chain masks boot `self.ty(t).procs` and falls through to parent.
+                    cur = self.parent_type_of(t);
+                    continue;
                 }
             }
             if let Some(p) = self.ty(t).procs.get(name) {
@@ -636,8 +654,12 @@ impl Vm {
         if ty == self.tree.root().index() {
             return None;
         }
-        if idx > 0 {
+        let len = self.active_proc_chain_len(ty, name);
+        if idx > 0 && idx <= len {
             return Some((ty, idx - 1));
+        }
+        if idx > len && len > 0 {
+            return Some((ty, len - 1));
         }
         self.parent_type_of(ty).and_then(|p| self.find_proc(p, name))
     }

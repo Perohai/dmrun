@@ -438,20 +438,7 @@ impl Vm {
                 let Some((owner, expected_kind, pname)) = parsed else {
                     return err("bad proc");
                 };
-                let decl_kind = self
-                    .ty(owner)
-                    .procs
-                    .get(pname)
-                    .and_then(|p| p.declaration.as_deref())
-                    .map(|d| d.kind)
-                    .or_else(|| {
-                        let chain = self.hot_proc_chain(owner, pname)?;
-                        chain
-                            .iter()
-                            .any(|pv| pv.is_declaration && !pv.location.is_builtins())
-                            .then_some(dm::ast::ProcDeclKind::Proc)
-                    });
-                if decl_kind != Some(expected_kind) {
+                if self.proc_decl(owner, pname).map(|d| d.kind) != Some(expected_kind) {
                     return err("bad proc");
                 }
                 let Some(idx) = self.declared_proc_slot(owner, pname) else {

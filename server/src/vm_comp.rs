@@ -601,17 +601,14 @@ impl<'a> CompProc<'a> {
         }
         let mut stack: Vec<NodeIndex> = self.vm.caches.children[self.owner_ty.index()].clone();
         while let Some(sub) = stack.pop() {
-            if self.vm.ty(sub).procs.contains_key(name)
-                || (!self.vm.hot_proc_chains.is_empty() && self.vm.hot_proc_chains.contains_key(&(sub, sym)))
-            {
+            if self.vm.active_proc_chain_len(sub, name) > 0 {
                 return false;
             }
             stack.extend(self.vm.caches.children[sub.index()].iter().copied());
         }
         for &rem in &self.vm.removed_types {
             if self.vm.is_subtype(rem, self.owner_ty)
-                && (self.vm.ty(rem).procs.contains_key(name)
-                    || (!self.vm.hot_proc_chains.is_empty() && self.vm.hot_proc_chains.contains_key(&(rem, sym))))
+                && self.vm.active_proc_chain_len(rem, name) > 0
             {
                 return false;
             }
@@ -6394,12 +6391,12 @@ var/OUT = ""
         assert_eq!(r_help.as_num(), Some(1.0));
         assert_eq!(r_st1.as_num(), Some(1.0));
 
-        // Validation checks before applying.
+        // Validation checks before applying (empty removal & shrunk chains are now allowed!).
         let v2_base = tree2.find("/datum/base").unwrap().index();
         let v2_mid = tree2.find("/datum/base/mid").unwrap().index();
         let v2_root = tree2.root().index();
 
-        assert!(!vm.can_install_proc_chain(ty_base, "greet", &[]));
+        assert!(vm.can_install_proc_chain(ty_base, "greet", &[]));
         assert!(vm.can_install_proc_chain(
             ty_base,
             "hot_new_static",
@@ -6436,18 +6433,22 @@ var/OUT = ""
         let mut affected = crate::fast::HashSet::default();
         let mut names = crate::fast::HashSet::default();
 
-        for (ty, name, values) in [
-            (ty_base, "greet", tree2[v2_base].procs["greet"].value.clone()),
-            (ty_mid, "greet", tree2[v2_mid].procs["greet"].value.clone()),
-            (ty_base, "brand_new", tree2[v2_base].procs["brand_new"].value.clone()),
-            (ty_base, "hot_new_static", tree2[v2_base].procs["hot_new_static"].value.clone()),
-            (root, "new_global", tree2[v2_root].procs["new_global"].value.clone()),
+        for (ty, name, proc_ref) in [
+            (ty_base, "greet", &tree2[v2_base].procs["greet"]),
+            (ty_mid, "greet", &tree2[v2_mid].procs["greet"]),
+            (ty_base, "brand_new", &tree2[v2_base].procs["brand_new"]),
+            (ty_base, "hot_new_static", &tree2[v2_base].procs["hot_new_static"]),
+            (root, "new_global", &tree2[v2_root].procs["new_global"]),
         ] {
             let pname = vm
                 .install_proc_chain(crate::interp::HotProcChainPatch {
                     target: crate::interp::HotTypeTarget::Boot(ty),
                     name: name.to_owned(),
-                    values,
+                    values: proc_ref.value.clone(),
+                    declaration: proc_ref
+                        .declaration
+                        .as_deref()
+                        .map(crate::interp::HotProcDecl::from),
                 })
                 .expect("chain install must succeed");
             affected.insert(ty);
@@ -6487,12 +6488,45 @@ var/OUT = ""
         assert_eq!(r_new_st1.as_num(), Some(1.0));
         assert_eq!(r_new_st2.as_num(), Some(2.0));
         assert_eq!(r_st2.as_num(), Some(11.0));
-        // Shrinking an already-extended override chain must still be rejected.
-        assert!(!vm.can_install_proc_chain(
+
+        // Shrinking an extended override chain AND removing a subtype override via empty tombstone
+        // are now supported live, restoring slot 0 and invalidating CallIC + parent_entry!
+        assert!(vm.can_install_proc_chain(
             ty_base,
             "greet",
             &tree2[v2_base].procs["greet"].value[..1],
         ));
+        let mut shrink_types = crate::fast::HashSet::default();
+        let mut shrink_names = crate::fast::HashSet::default();
+        shrink_names.insert(
+            vm.install_proc_chain(crate::interp::HotProcChainPatch {
+                target: crate::interp::HotTypeTarget::Boot(ty_base),
+                name: "greet".to_owned(),
+                values: tree2[v2_base].procs["greet"].value[..1].to_vec(),
+                declaration: tree2[v2_base].procs["greet"]
+                    .declaration
+                    .as_deref()
+                    .map(crate::interp::HotProcDecl::from),
+            })
+            .expect("shrinking override chain must succeed"),
+        );
+        shrink_types.insert(ty_base);
+        shrink_names.insert(
+            vm.install_proc_chain(crate::interp::HotProcChainPatch {
+                target: crate::interp::HotTypeTarget::Boot(ty_mid),
+                name: "greet".to_owned(),
+                values: Vec::new(),
+                declaration: None,
+            })
+            .expect("empty removal tombstone must succeed"),
+        );
+        shrink_types.insert(ty_mid);
+        vm.invalidate_structural_procs(&shrink_types, &shrink_names);
+
+        let r_mid3 = vm.call_global_pub(&mut frame, "run_greet", vec![(None, Value::Ref(mid_id))]).unwrap();
+        let r_leaf3 = vm.call_global_pub(&mut frame, "run_greet", vec![(None, Value::Ref(leaf_id))]).unwrap();
+        assert_eq!(vm.flat(&r_mid3).as_ref(), "base");
+        assert_eq!(vm.flat(&r_leaf3).as_ref(), "leaf:base");
     }
 
     #[test]
@@ -6815,15 +6849,19 @@ var/global/G_HOT = 42
         let v2_mid = tree2.find("/datum/base/mid").unwrap().index();
         let mut affected = crate::fast::HashSet::default();
         let mut names = crate::fast::HashSet::default();
-        for (ty, values) in [
-            (ty_base, tree2[v2_base].procs["greet"].value.clone()),
-            (ty_mid, tree2[v2_mid].procs["greet"].value.clone()),
+        for (ty, proc_ref) in [
+            (ty_base, &tree2[v2_base].procs["greet"]),
+            (ty_mid, &tree2[v2_mid].procs["greet"]),
         ] {
             let pname = vm
                 .install_proc_chain(crate::interp::HotProcChainPatch {
                     target: crate::interp::HotTypeTarget::Boot(ty),
                     name: "greet".to_owned(),
-                    values,
+                    values: proc_ref.value.clone(),
+                    declaration: proc_ref
+                        .declaration
+                        .as_deref()
+                        .map(crate::interp::HotProcDecl::from),
                 })
                 .expect("chain install must succeed");
             affected.insert(ty);

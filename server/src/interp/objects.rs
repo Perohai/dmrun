@@ -650,7 +650,7 @@ impl Vm {
                 self.caches.subtree_ranges[i].end = next;
             } else {
                 let parent = self.parent_type_of(ty);
-                let has_own_procs = !self.ty(ty).procs.is_empty() || self.hot_proc_types.contains(&ty);
+                let has_own_procs = self.type_has_active_procs(ty);
                 self.caches.method_layout[i] = parent
                     .filter(|_| !has_own_procs)
                     .map_or(ty, |p| self.caches.method_layout[p.index()]);
@@ -1539,20 +1539,31 @@ impl Vm {
             let root = self.tree.root().index();
             let mut affected_types = HashSet::default();
             let mut changed_names = HashSet::default();
-            for ((ty, _old_sym), (pname, chain)) in prev_proc_chains {
+            let mut refresh_syms = Vec::new();
+            for ((ty, _old_sym), entry) in prev_proc_chains {
+                let pname = entry.name;
                 let sym = self.intern(pname);
                 if ty == root {
-                    let decl_idx = chain
+                    let decl_idx = entry
+                        .chain
                         .iter()
                         .position(|v| v.is_declaration && !v.location.is_builtins())
-                        .or_else(|| chain.iter().position(|v| v.code.is_some() || !v.location.is_builtins()));
+                        .or_else(|| {
+                            entry
+                                .chain
+                                .iter()
+                                .position(|v| v.code.is_some() || !v.location.is_builtins())
+                        });
                     if let Some(decl_idx) = decl_idx {
-                        self.user_proc_names.insert(sym);
                         self.root_user_procs.insert(sym, (decl_idx, pname, u32::MAX));
+                    } else {
+                        self.root_user_procs.remove(&sym);
                     }
-                } else if chain.iter().any(|v| v.code.is_some() || !v.location.is_builtins()) {
-                    self.user_proc_names.insert(sym);
-                    self.member_proc_names.insert(sym);
+                } else if entry
+                    .chain
+                    .iter()
+                    .any(|v| v.code.is_some() || !v.location.is_builtins())
+                {
                     if pname == "operator\"\"" {
                         self.any_op_stringify = true;
                     }
@@ -1560,10 +1571,15 @@ impl Vm {
                         self.any_op_overload = true;
                     }
                 }
-                self.hot_proc_chains.insert((ty, sym), (pname, chain));
+                self.hot_proc_chains.insert((ty, sym), entry);
                 self.hot_proc_types.insert(ty);
                 affected_types.insert(ty);
-                changed_names.insert(pname);
+                if changed_names.insert(pname) {
+                    refresh_syms.push((sym, pname));
+                }
+            }
+            for (sym, pname) in refresh_syms {
+                self.refresh_proc_name_sets(sym, pname);
             }
             self.invalidate_structural_procs(&affected_types, &changed_names);
         }

@@ -2,12 +2,12 @@
 //! escalate to a background full-tree structural diff when macros, includes,
 //! vars, or proc layouts change.
 use crate::interp::{
-    HotProcChainPatch, HotTypeAdd, HotTypeBatch, HotTypeRemove, HotTypeReparent, HotTypeTarget,
-    HotVarOp, HotVarPatch,
+    HotProcChainPatch, HotProcDecl, HotTypeAdd, HotTypeBatch, HotTypeRemove, HotTypeReparent,
+    HotTypeTarget, HotVarOp, HotVarPatch,
 };
 use dm::{
     ast::{
-        Block, Case, Expression, Follow, Parameter, ProcDeclKind, Statement, Term, VarStatement,
+        Block, Case, Expression, Follow, Parameter, Statement, Term, VarStatement,
     },
     constants::Constant,
     objtree::{NodeIndex, ObjectTree, ProcValue, TypeProc, VarValue},
@@ -32,6 +32,11 @@ pub(super) const COMMIT_REJECTED: u8 = 2;
 /// Keeps `BaselineSnapshot` available until the guard either expires cleanly
 /// (`COMMIT_APPLIED`) or triggers a circuit-breaker rollback (`COMMIT_REJECTED`).
 pub(super) const COMMIT_APPLIED_GUARDED: u8 = 3;
+/// Type-tree batch (or an individual item) was skipped on the VM while unrelated
+/// proc/var patches applied cleanly: restore the pre-batch baseline tree so skipped
+/// diffs stay accurately re-detected, while marking applied procs dirty so subsequent
+/// reverts of those procs are never missed.
+pub(super) const COMMIT_PARTIAL_NO_TYPES: u8 = 4;
 
 pub(super) enum ParseError {
     Diagnostics(Vec<super::Diagnostic>),
@@ -77,6 +82,7 @@ struct BaselineSnapshot {
     history: crate::compiled_cache::BootHistory,
     dirty_since_baseline: HashSet<(String, String)>,
     tombstoned_boot_paths: HashSet<String>,
+    batch_proc_keys: Vec<(String, String)>,
 }
 
 pub(super) struct Sources {
@@ -137,6 +143,16 @@ impl Sources {
             }
             COMMIT_REJECTED => {
                 let (_, prev) = self.pending_rollback.take().unwrap();
+                self.context = prev.context;
+                self.active_tree = prev.active_tree;
+                self.history = prev.history;
+                self.dirty_since_baseline = prev.dirty_since_baseline;
+                self.tombstoned_boot_paths = prev.tombstoned_boot_paths;
+                self.layouts = None;
+            }
+            COMMIT_PARTIAL_NO_TYPES => {
+                let (_, mut prev) = self.pending_rollback.take().unwrap();
+                prev.dirty_since_baseline.extend(prev.batch_proc_keys);
                 self.context = prev.context;
                 self.active_tree = prev.active_tree;
                 self.history = prev.history;
@@ -379,9 +395,10 @@ impl Sources {
                 }
 
                 let boot_proc = boot_owner.and_then(|bo| bo.get().procs.get_key_value(name.as_str()));
-                if let Some((stable_name, _)) =
-                    boot_proc.filter(|(_, p)| p.value.len() == base_proc.value.len())
-                {
+                if let Some((stable_name, _)) = boot_proc.filter(|(_, p)| {
+                    p.value.len() == base_proc.value.len()
+                        && proc_decl_of(p) == proc_decl_of(base_proc)
+                }) {
                     let stable_name = stable_name.as_str();
                     let boot_idx = boot_owner.unwrap().index();
                     for (&idx, value) in indices.iter().zip(values) {
@@ -411,6 +428,7 @@ impl Sources {
                         target,
                         name: name.clone(),
                         values: merged,
+                        declaration: proc_decl_of(base_proc),
                     });
                 }
             }
@@ -448,7 +466,7 @@ impl Sources {
     /// `dmrun-reload` worker thread.
     pub fn full_tree_diff(&mut self) -> std::result::Result<FullDiffResult, ParseError> {
         self.reconcile_pending_commit();
-        let (new_ctx, new_tree, new_history) =
+        let (new_ctx, mut new_tree, new_history) =
             match crate::parse_tree_for_hot_reload(&self.dme, &self.defines)? {
                 Ok(parsed) => parsed,
                 Err(diagnostics) => return Err(ParseError::Diagnostics(diagnostics)),
@@ -469,13 +487,30 @@ impl Sources {
         let mut next_tombstoned_boot_paths = self.tombstoned_boot_paths.clone();
         let mut needs_reboot = Vec::new();
 
+        // 0. Check protected builtin types directly against the boot tree so any
+        // unresolved protected-builtin edit stays accurately reported across diffs.
+        for boot_ty in self.world.iter_types() {
+            let path = boot_ty.get().path.as_str();
+            if !crate::interp::is_protected_builtin_type_path(path) {
+                continue;
+            }
+            match new_tree.find(path) {
+                None => needs_reboot.push(format!("removed builtin type {path}")),
+                Some(new_ty) => {
+                    let new_parent = new_ty.parent_type().map(|p| p.get().path.as_str());
+                    let boot_parent = boot_ty.parent_type().map(|p| p.get().path.as_str());
+                    if new_parent != boot_parent {
+                        needs_reboot.push(format!("changed {path}/parent_type"));
+                    }
+                }
+            }
+        }
+
         // 1. Removed types.
         for base_ty in baseline.iter_types() {
             let path = base_ty.get().path.as_str();
             if new_tree.find(path).is_none() {
-                if crate::interp::is_protected_builtin_type_path(path) {
-                    needs_reboot.push(format!("removed builtin type {path}"));
-                } else {
+                if !crate::interp::is_protected_builtin_type_path(path) {
                     type_patches.removes.push(HotTypeRemove {
                         path: path.to_owned(),
                     });
@@ -491,7 +526,9 @@ impl Sources {
             let path = new_ty.get().path.as_str();
             let Some(base_ty) = baseline.find(path) else {
                 if crate::interp::is_protected_builtin_type_path(path) {
-                    needs_reboot.push(format!("new builtin type {path}"));
+                    if self.world.find(path).is_none() {
+                        needs_reboot.push(format!("new builtin type {path}"));
+                    }
                     continue;
                 }
                 let ty_ref = new_ty.get();
@@ -517,15 +554,11 @@ impl Sources {
 
             let new_parent = new_ty.parent_type().map(|p| p.get().path.as_str());
             let base_parent = base_ty.parent_type().map(|p| p.get().path.as_str());
-            if new_parent != base_parent {
-                if crate::interp::is_protected_builtin_type_path(path) {
-                    needs_reboot.push(format!("changed {path}/parent_type"));
-                } else {
-                    type_patches.reparents.push(HotTypeReparent {
-                        path: path.to_owned(),
-                        new_parent_path: new_parent.map(str::to_owned),
-                    });
-                }
+            if new_parent != base_parent && !crate::interp::is_protected_builtin_type_path(path) {
+                type_patches.reparents.push(HotTypeReparent {
+                    path: path.to_owned(),
+                    new_parent_path: new_parent.map(str::to_owned),
+                });
             }
 
             // 2a. Removed vars on this type.
@@ -673,23 +706,36 @@ impl Sources {
                 ));
             }
 
-            // 2c. Removed procs on this type.
+            // 2c. Removed procs on this type (full removal -> empty tombstone; revert to builtin -> builtin chain).
             for (name, base_proc) in &base_ty.get().procs {
                 let base_has_user = base_proc.value.iter().any(|v| !v.location.is_builtins());
                 if !base_has_user {
                     continue;
                 }
-                let still_has_user = new_ty
-                    .get()
-                    .procs
-                    .get(name)
-                    .is_some_and(|p| p.value.iter().any(|v| !v.location.is_builtins()));
-                if !still_has_user {
-                    needs_reboot.push(format!("removed proc {path}/{name}"));
+                match new_ty.get().procs.get(name) {
+                    None => {
+                        chain_patches.push(HotProcChainPatch {
+                            target: target.clone(),
+                            name: name.clone(),
+                            values: Vec::new(),
+                            declaration: None,
+                        });
+                    }
+                    Some(new_proc) => {
+                        let still_has_user = new_proc.value.iter().any(|v| !v.location.is_builtins());
+                        if !still_has_user {
+                            chain_patches.push(HotProcChainPatch {
+                                target: target.clone(),
+                                name: name.clone(),
+                                values: new_proc.value.clone(),
+                                declaration: proc_decl_of(new_proc),
+                            });
+                        }
+                    }
                 }
             }
 
-            // 2d. New or modified procs on this type.
+            // 2d. New, modified, shrunk, or re-declared procs/verbs on this type.
             for (name, new_proc) in &new_ty.get().procs {
                 let new_vals = &new_proc.value;
                 let new_has_user = new_vals.iter().any(|v| !v.location.is_builtins());
@@ -699,47 +745,37 @@ impl Sources {
                 let base_proc = base_ty.get().procs.get(name);
                 let boot_proc = boot_ty.and_then(|bt| bt.get().procs.get_key_value(name));
 
-                if let Some(base_proc) = base_proc {
-                    let decl_sig = |p: &TypeProc| p.declaration.as_ref().map(|d| (d.kind, d.flags));
-                    if decl_sig(base_proc) != decl_sig(new_proc) {
-                        needs_reboot.push(format!("changed proc or verb declaration {path}/{name}"));
-                        continue;
-                    }
-                } else if new_proc
-                    .declaration
-                    .as_ref()
-                    .is_some_and(|d| d.kind == ProcDeclKind::Verb)
-                {
-                    needs_reboot.push(format!("new verb declaration {path}/{name}"));
+                let new_decl = proc_decl_of(new_proc);
+                let base_decl = base_proc.and_then(proc_decl_of);
+                let decl_changed = base_decl != new_decl;
+
+                let is_dirty = self
+                    .dirty_since_baseline
+                    .contains(&(path.to_owned(), name.clone()));
+                let same_as_base = !decl_changed
+                    && base_proc.is_some_and(|bp| {
+                        bp.value.len() == new_vals.len()
+                            && bp
+                                .value
+                                .iter()
+                                .zip(new_vals)
+                                .all(|(a, b)| proc_value_eq_no_loc(a, b))
+                    });
+                if same_as_base && !is_dirty {
                     continue;
                 }
 
                 let boot_len = boot_proc.map_or(0, |(_, p)| p.value.len());
                 let base_len = base_proc.map_or(0, |p| p.value.len());
-                if new_vals.len() < boot_len || new_vals.len() < base_len {
-                    needs_reboot.push(format!("shrunk override chain {path}/{name}"));
-                    continue;
-                }
-
-                let is_dirty = self
-                    .dirty_since_baseline
-                    .contains(&(path.to_owned(), name.clone()));
-                let same_as_base = base_proc.is_some_and(|bp| {
-                    bp.value.len() == new_vals.len()
-                        && bp
-                            .value
-                            .iter()
-                            .zip(new_vals)
-                            .all(|(a, b)| proc_value_eq_no_loc(a, b))
-                });
-                if same_as_base && !is_dirty {
-                    continue;
-                }
-
-                if let Some(bt) = boot_ty {
-                    if boot_len > 0 && new_vals.len() == boot_len {
-                        let (stable_name, _) = boot_proc.unwrap();
+                if let Some((stable_name, bp)) = boot_proc {
+                    if boot_len > 0
+                        && new_vals.len() == boot_len
+                        && base_len == boot_len
+                        && proc_decl_of(bp) == new_decl
+                        && !decl_changed
+                    {
                         let stable_name = stable_name.as_str();
+                        let bt_idx = boot_ty.unwrap().index();
                         for (idx, new_val) in new_vals.iter().enumerate() {
                             let slot_unchanged = !is_dirty
                                 && base_proc
@@ -748,7 +784,7 @@ impl Sources {
                             if slot_unchanged {
                                 continue;
                             }
-                            slot_patches.push((bt.index(), idx, stable_name, new_val.clone()));
+                            slot_patches.push((bt_idx, idx, stable_name, new_val.clone()));
                         }
                         continue;
                     }
@@ -757,28 +793,58 @@ impl Sources {
                     target: target.clone(),
                     name: name.clone(),
                     values: new_vals.clone(),
+                    declaration: new_decl,
                 });
             }
         }
 
-        // Strict atomic safety: if ANY unreloadable change exists, discard ALL
-        // patches and drop `new_ctx`/`new_tree`/`new_history` cleanly (zero leaks).
-        if !needs_reboot.is_empty() {
-            return Ok(FullDiffResult {
-                slot_patches: Vec::new(),
-                chain_patches: Vec::new(),
-                var_patches: Vec::new(),
-                type_patches: HotTypeBatch::default(),
-                needs_reboot,
-                new_source_files,
-                structural_reloaded: false,
-                commit_status: None,
-            });
+        // Non-poisoning baseline sync: revert any un-applied var entries referenced by
+        // `needs_reboot` inside `new_tree` back to `baseline` so they stay accurately
+        // re-detected on subsequent full diffs while ALL valid sibling patches still apply!
+        let mut skipped_var_restores: Vec<(NodeIndex, String, Option<dm::objtree::TypeVar>)> =
+            Vec::new();
+        for reason in &needs_reboot {
+            if let Some(target_spec) = reason.rsplit(' ').next() {
+                if let Some((owner_path, var_name)) = target_spec.rsplit_once("/var/") {
+                    if let (Some(base_ty), Some(new_idx)) = (
+                        baseline.find(owner_path),
+                        new_tree.find(owner_path).map(|t| t.index()),
+                    ) {
+                        skipped_var_restores.push((
+                            new_idx,
+                            var_name.to_owned(),
+                            base_ty.get().vars.get(var_name).cloned(),
+                        ));
+                    }
+                }
+            }
+        }
+        for (new_idx, var_name, orig_var) in skipped_var_restores {
+            match orig_var {
+                Some(v) => {
+                    new_tree[new_idx].vars.insert(var_name, v);
+                }
+                None => {
+                    remove_var_from_type(&mut new_tree[new_idx], &var_name);
+                }
+            }
         }
 
         // Install parent-type var patches before subtype overrides (using `new_tree` depths).
         var_patches.sort_by_key(|(depth, _)| *depth);
         let var_patches: Vec<HotVarPatch> = var_patches.into_iter().map(|(_, p)| p).collect();
+
+        let mut batch_proc_keys = Vec::with_capacity(slot_patches.len() + chain_patches.len());
+        for (ty, _, name, _) in &slot_patches {
+            batch_proc_keys.push((self.world[*ty].path.clone(), (*name).to_owned()));
+        }
+        for chain in &chain_patches {
+            let owner_path = match &chain.target {
+                HotTypeTarget::Boot(ty) => self.world[*ty].path.clone(),
+                HotTypeTarget::Path(p) => p.clone(),
+            };
+            batch_proc_keys.push((owner_path, chain.name.clone()));
+        }
 
         let status = Arc::new(AtomicU8::new(COMMIT_PENDING));
         let prev = BaselineSnapshot {
@@ -793,6 +859,7 @@ impl Sources {
                 &mut self.tombstoned_boot_paths,
                 next_tombstoned_boot_paths,
             ),
+            batch_proc_keys,
         };
         self.layouts = None;
         self.pending_rollback = Some((status.clone(), prev));
@@ -807,6 +874,22 @@ impl Sources {
             structural_reloaded: true,
             commit_status: Some(status),
         })
+    }
+}
+
+fn proc_decl_of(p: &TypeProc) -> Option<HotProcDecl> {
+    p.declaration.as_deref().map(HotProcDecl::from)
+}
+
+fn remove_var_from_type(ty: &mut dm::objtree::Type, var_name: &str) {
+    if !ty.vars.contains_key(var_name) {
+        return;
+    }
+    let old = std::mem::replace(&mut ty.vars, dm::objtree::OrderedMap::new());
+    for (k, v) in old.iter() {
+        if k.as_str() != var_name {
+            ty.vars.insert(k.clone(), v.clone());
+        }
     }
 }
 
@@ -852,7 +935,7 @@ pub(super) fn proc_value_eq_no_loc(a: &ProcValue, b: &ProcValue) -> bool {
         }
 }
 
-fn var_value_eq_no_loc(a: &VarValue, b: &VarValue) -> bool {
+pub(super) fn var_value_eq_no_loc(a: &VarValue, b: &VarValue) -> bool {
     a.constant == b.constant
         && match (&a.expression, &b.expression) {
             (None, None) => true,

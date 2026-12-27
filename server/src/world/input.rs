@@ -733,7 +733,7 @@ impl Vm {
                     // A command no verb understands goes to client.Command() when the game defines it.
                     let mut t = Some(client_ty);
                     while let Some(ty) = t {
-                        if self.ty(ty).procs.get("Command").is_some_and(|p| p.value.iter().any(|v| self.active_proc(v).code.is_some())) {
+                        if self.type_has_code_proc(ty, "Command") {
                             if crate::replay_visual::capturing_inputs() {
                                 crate::replay_visual::record_input_verb(
                                     self.replay_tick_ms(),

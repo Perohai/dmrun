@@ -105,9 +105,29 @@ impl Vm {
     /// Procs or verbs the type itself declares in the code, without overrides and built-ins.
     fn push_declared_procs(&self, ty: Option<NodeIndex>, group: &str, out: &mut Vec<Value>) {
         let kind = if group == "verb" { ProcDeclKind::Verb } else { ProcDeclKind::Proc };
-        for (name, p) in self.ty(ty.unwrap_or(self.tree.root().index())).procs.iter() {
-            if p.declaration.as_deref().is_some_and(|d| d.kind == kind && !d.location.is_builtins()) {
-                out.push(self.declared_proc_ref(ty, name.as_str()));
+        let owner = ty.unwrap_or_else(|| self.tree.root().index());
+        for name in self.ty(owner).procs.keys() {
+            let name = name.as_str();
+            if self.user_proc_decl(owner, name) == Some(kind) {
+                out.push(self.declared_proc_ref(ty, name));
+            }
+        }
+        if !self.hot_proc_chains.is_empty() && self.hot_proc_types.contains(&owner) {
+            let mut added: Vec<&'static str> = self
+                .hot_proc_chains
+                .iter()
+                .filter_map(|(&(ht, _), entry)| {
+                    (ht == owner
+                        && !self.ty(owner).procs.contains_key(entry.name)
+                        && entry
+                            .declaration
+                            .is_some_and(|d| d.kind == kind && !d.is_builtin))
+                    .then_some(entry.name)
+                })
+                .collect();
+            added.sort_unstable();
+            for name in added {
+                out.push(self.declared_proc_ref(ty, name));
             }
         }
     }

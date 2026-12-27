@@ -3102,7 +3102,7 @@ impl Vm {
             SVal::Path(p) => {
                 if let Some((owner, name)) = p.split_once("/proc/").or_else(|| p.split_once("/verb/")) {
                     let ty = if owner.is_empty() { Some(self.tree.root().index()) } else { self.find_type(owner) };
-                    ty.filter(|&ty| if owner.is_empty() { self.ty(ty).procs.contains_key(name) } else { self.find_proc(ty, name).is_some() })
+                    ty.filter(|&ty| if owner.is_empty() { self.active_proc_chain_len(ty, name) > 0 } else { self.find_proc(ty, name).is_some() })
                         .map(|ty| self.declared_proc_ref((!owner.is_empty()).then_some(ty), name))
                         .unwrap_or(Value::Null)
                 } else {
