@@ -3294,6 +3294,62 @@ fn push_am_and_pull_emit_matching_smooth_glide_over_json_poses_and_dmrb() {
 }
 
 #[test]
+fn long_range_scope_streams_shifted_view_and_keeps_walls_opaque() {
+    let dir = tempfile::tempdir().unwrap();
+    let dme = dir.path().join("scope.dme");
+    std::fs::write(&dme, r#"
+/world
+    maxx = 60
+    maxy = 50
+    maxz = 1
+    view = "19x15"
+/turf
+    icon = 'floor.dmi'
+/turf/wall
+    opacity = 1
+/obj/marker
+    icon = 'marker.dmi'
+/mob/Login()
+    ..()
+    loc = locate(10, 10, 1)
+    var/obj/marker/north = new(locate(10, 40, 1))
+    north.tag = "north"
+    new /turf/wall(locate(10, 41, 1))
+    var/obj/marker/hidden = new(locate(10, 42, 1))
+    hidden.tag = "hidden"
+    var/obj/marker/east = new(locate(48, 10, 1))
+    east.tag = "east"
+"#).unwrap();
+    let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+    let mut vm = Vm::new(ctx, tree, dir.path().into(), Default::default());
+    vm.boot(&[]).unwrap();
+    let peer = join(&mut vm, "Scope", false);
+    let client = Value::Ref(peer.id);
+    let markers = |vm: &mut Vm| {
+        vm.send_views();
+        let packet = peer.rx.try_iter().find(|s| s.starts_with("{\"t\":\"view\"")).unwrap();
+        let view: serde_json::Value = serde_json::from_str(&packet).unwrap();
+        let rows = view["atoms"].as_array().unwrap();
+        ["north", "hidden", "east"].map(|tag| rows.iter().any(|row| row[0] == vm.tags[tag].0))
+    };
+    assert_eq!(markers(&mut vm), [false, false, false]);
+    vm.set_var(&client, "pixel_y", Value::Num(960.0)).unwrap();
+    assert_eq!(markers(&mut vm), [true, false, false]);
+    vm.set_var(&client, "pixel_y", Value::Num(0.0)).unwrap();
+    vm.set_var(&client, "pixel_x", Value::Num(1216.0)).unwrap();
+    assert_eq!(markers(&mut vm), [false, false, true]);
+
+    // Preserve the per-axis limit, the sight budget and the small-view clamp.
+    vm.set_var(&client, "pixel_x", Value::Num(-100_000.0)).unwrap();
+    vm.set_var(&client, "pixel_y", Value::Num(-100_000.0)).unwrap();
+    assert_eq!(vm.client_eye_tile_shift(peer.id, (32, 32), vm.time), (-38, 0, -30, 0));
+    vm.set_var(&client, "view", Value::Num(30.0)).unwrap();
+    assert_eq!(vm.client_eye_tile_shift(peer.id, (32, 32), vm.time), (-18, 0, -18, 0));
+    vm.set_var(&client, "view", Value::Num(2.0)).unwrap();
+    assert_eq!(vm.client_eye_tile_shift(peer.id, (32, 32), vm.time), (-16, 0, -16, 0));
+}
+
+#[test]
 fn client_pixel_offset_and_animate_expand_pvs_preserve_los_and_stream_json_and_dmrb() {
     use dmrun_protocol::binary_view::{decode_view_frame, frame_to_json, BinaryViewStreamDecoder};
     use std::net::{TcpListener, TcpStream};
