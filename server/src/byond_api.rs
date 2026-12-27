@@ -1,7 +1,7 @@
 //! Load operator-configured DM extensions and serve BYONDAPI callbacks for workers.
 //! DM objects stay in the VM. Worker sessions are shared by all calls to a library.
 use crate::gc::TemporaryRoots;
-use crate::interp::{err, Frame, Kind, Place, RtResult, Vm};
+use crate::interp::{err, CallArgs, Frame, Kind, Place, RtResult, Vm};
 use crate::value::{Key, ObjId, Value};
 use serde_json::{json, Value as Json};
 use std::cell::{Cell, RefCell};
@@ -577,6 +577,13 @@ impl Session {
     fn new(host: Host) -> Self {
         Self {
             host: RefCell::new(Some(host)),
+            ..Self::disconnected()
+        }
+    }
+
+    fn disconnected() -> Self {
+        Self {
+            host: RefCell::new(None),
             opened: Instant::now(),
             in_call: Cell::new(false),
             wake: Cell::new(false),
@@ -664,6 +671,45 @@ impl Session {
                 self.args(vm, &a[1])?,
             ),
             "call" => vm.call_proc(self.unpack(vm, &a[0])?, text(1), self.args(vm, &a[2])?, usr),
+            "deref" | "set_pointer" => {
+                let Value::Pointer(target) = self.unpack(vm, &a[0])? else {
+                    return err("expected BYONDAPI pointer");
+                };
+                let mut frame = Frame::new(Value::Null, usr);
+                let place = Place::Deref(target);
+                if op == "deref" {
+                    return vm.read(&frame, &place);
+                }
+                vm.write(&mut frame, &place, self.unpack(vm, &a[1])?)?;
+                Ok(Value::Null)
+            }
+            "remove" => {
+                let Value::List(list) = self.unpack(vm, &a[0])? else {
+                    return Ok(Value::Num(0.0));
+                };
+                let items = self.args(vm, &a[1])?;
+                let before = vm.list_len(&list);
+                // Byond_ListRemove treats a nested list as one item, whereas
+                // DM's Remove(list) would expand it. Cut the matching slot.
+                for (_, item) in items {
+                    if matches!(item, Value::List(_)) {
+                        let pos = vm
+                            .list_items_vec(&list)
+                            .iter()
+                            .rposition(|v| v.list_eq(&item));
+                        if let Some(idx) = pos {
+                            vm.call_value_method(
+                                Value::List(list.clone()),
+                                "Cut",
+                                vec![Value::Num((idx + 1) as f32), Value::Num((idx + 2) as f32)],
+                            )?;
+                        }
+                    } else {
+                        vm.call_value_method(Value::List(list.clone()), "Remove", vec![item])?;
+                    }
+                }
+                Ok(Value::Num(before.saturating_sub(vm.list_len(&list)) as f32))
+            }
             "get" => vm.get_var(&self.unpack(vm, &a[0])?, text(1)),
             "set" => {
                 vm.set_var(&self.unpack(vm, &a[0])?, text(1), self.unpack(vm, &a[2])?)?;
@@ -700,7 +746,7 @@ impl Session {
                 }
                 Ok(Value::Null)
             }
-            "new" => {
+            "new" | "new_arglist" => {
                 let ty = match self.unpack(vm, &a[0])? {
                     Value::Path(ty) => ty,
                     Value::Text(path) => match vm.find_type(&path.flat()) {
@@ -709,7 +755,17 @@ impl Session {
                     },
                     _ => return err("expected type path"),
                 };
-                vm.create(ty, self.args(vm, &a[1])?, usr).map(Value::Ref)
+                let args = if op == "new_arglist" {
+                    let Value::List(list) = self.unpack(vm, &a[1])? else {
+                        return err("expected BYONDAPI argument list");
+                    };
+                    let mut expanded = Vec::new();
+                    vm.vm_expand_args(Value::List(list), &mut expanded);
+                    expanded
+                } else {
+                    self.args(vm, &a[1])?
+                };
+                vm.new_value(ty, CallArgs::Named(args), usr, None)
             }
             _ => unreachable!("non-DM callback dispatched to task"),
         }
@@ -730,6 +786,7 @@ impl Call<'_> {
         let op = request[1].as_str().unwrap_or_default();
         let a = &request[2];
         let persistent = request[3].as_bool().unwrap_or(false);
+        let returns_count = op == "remove";
         let text = |i: usize| a[i].as_str().unwrap_or_default();
         let num = |i: usize| a[i].as_i64().unwrap_or_default() as i32;
         let v = match op {
@@ -752,6 +809,15 @@ impl Call<'_> {
                 .copied()
                 .map(Value::Ref)
                 .unwrap_or(Value::Null),
+            "locate_in" => {
+                let needle = self.session.unpack(vm, &a[0])?;
+                let container = if a[1].is_null() {
+                    None
+                } else {
+                    Some(self.session.unpack(vm, &a[1])?)
+                };
+                vm.vm_locate(&needle, container)
+            }
             "xyz" => {
                 let Some(c) = self
                     .session
@@ -848,69 +914,92 @@ impl Call<'_> {
                 *slot = Some(result);
                 return Ok(json!(true));
             }
-            "list" => {
-                let n = a[0].as_u64().unwrap_or(0);
-                if n > i32::MAX as u64 {
-                    return err("invalid list length");
+            "dimlist" | "list" => {
+                let shape = if op == "dimlist" { &a[0] } else { a };
+                let Some(sizes) = shape.as_array() else {
+                    return err("invalid BYONDAPI list dimensions");
+                };
+                // Each dimension consumes one recursive list allocation frame.
+                if sizes.len() > 255 {
+                    return err("too many BYONDAPI list dimensions");
                 }
-                Value::list(vec![Value::Null; n as usize])
+                let mut dimensions = Vec::with_capacity(sizes.len());
+                for size in sizes {
+                    let Some(n) = size.as_u64().filter(|&n| n <= i32::MAX as u64) else {
+                        return err("invalid list length");
+                    };
+                    dimensions.push(Value::Num(n as f32));
+                }
+                // Reuse DM's shape checks and cumulative allocation budget.
+                let ty = vm.find_type("/list").expect("built-in list type");
+                let list = vm.new_value(ty, CallArgs::Pos(&dimensions), Value::Null, None)?;
+                if !matches!(list, Value::List(_)) {
+                    return err("BYONDAPI list allocation failed");
+                }
+                list
             }
             "string" => return Ok(json!(vm.flat(&self.session.unpack(vm, &a[0])?).as_ref())),
-            "items" | "length" => {
+            "length" => {
+                let v = self.session.unpack(vm, &a[0])?;
+                let name = if vm.compat.byte_string_indices {
+                    "length"
+                } else {
+                    "length_char"
+                };
+                vm.global_text(&mut Frame::new(Value::Null, usr.clone()), name, &[v])?
+                    .unwrap_or(Value::Null)
+            }
+            "items" => {
                 let list = self.session.unpack(vm, &a[0])?;
                 let Value::List(l) = &list else {
                     return err("expected BYONDAPI list");
                 };
-                match op {
-                    "length" => Value::Num(vm.list_len(l) as f32),
-                    _ => {
-                        let borrow = l.borrow();
-                        if a[2].as_bool() == Some(true)
-                            && a[1].as_bool() == Some(false)
-                            && !borrow.has_index_hooks()
-                            && borrow.items.len() >= 64
-                        {
-                            let mut bytes = Vec::with_capacity(borrow.items.len() * 4);
-                            for v in &borrow.items {
-                                let Value::Num(n) = v else { break };
-                                bytes.extend_from_slice(&n.to_le_bytes());
-                            }
-                            if bytes.len() / 4 == borrow.items.len() {
-                                return Ok(
-                                    json!({"count":borrow.items.len(),"f32le":crate::natives::base64(&bytes)}),
-                                );
-                            }
-                        }
-                        drop(borrow);
-                        let items = vm.list_items_vec(l);
-                        let assoc = a[1].as_bool() == Some(true);
-                        let count = items.len() * if assoc { 2 } else { 1 };
-                        if a[3].as_u64().is_some_and(|cap| cap < count as u64) {
-                            return Ok(json!({"count": count}));
-                        }
-                        let mut out = Vec::with_capacity(count);
-                        for item in items {
-                            out.push(self.pack_result(vm, &item, persistent));
-                            if assoc {
-                                let assoc = l
-                                    .borrow()
-                                    .assoc
-                                    .get(&item.key())
-                                    .cloned()
-                                    .unwrap_or(Value::Null);
-                                out.push(self.pack_result(vm, &assoc, persistent));
-                            }
-                        }
-                        return Ok(Json::Array(out));
+                let borrow = l.borrow();
+                if a[2].as_bool() == Some(true)
+                    && a[1].as_bool() == Some(false)
+                    && !borrow.has_index_hooks()
+                    && borrow.items.len() >= 64
+                {
+                    let mut bytes = Vec::with_capacity(borrow.items.len() * 4);
+                    for v in &borrow.items {
+                        let Value::Num(n) = v else { break };
+                        bytes.extend_from_slice(&n.to_le_bytes());
+                    }
+                    if bytes.len() / 4 == borrow.items.len() {
+                        return Ok(
+                            json!({"count":borrow.items.len(),"f32le":crate::natives::base64(&bytes)}),
+                        );
                     }
                 }
+                drop(borrow);
+                let items = vm.list_items_vec(l);
+                let assoc = a[1].as_bool() == Some(true);
+                let count = items.len() * if assoc { 2 } else { 1 };
+                if a[3].as_u64().is_some_and(|cap| cap < count as u64) {
+                    return Ok(json!({"count": count}));
+                }
+                let mut out = Vec::with_capacity(count);
+                for item in items {
+                    out.push(self.pack_result(vm, &item, persistent));
+                    if assoc {
+                        let assoc = l
+                            .borrow()
+                            .assoc
+                            .get(&item.key())
+                            .cloned()
+                            .unwrap_or(Value::Null);
+                        out.push(self.pack_result(vm, &assoc, persistent));
+                    }
+                }
+                return Ok(Json::Array(out));
             }
             // These operations can run arbitrary DM, including through list
             // hooks, variable initializers, client transfers or constructors.
-            "get" | "set" | "index" | "store" | "replace" | "call" | "global" | "new" => {
+            "get" | "set" | "index" | "store" | "replace" | "call" | "global" | "new"
+            | "new_arglist" | "deref" | "set_pointer" | "remove" => {
                 let on_sleep: fn(&Frame) -> Value = match op {
-                    "new" => |f| f.src.clone(),
-                    "set" | "store" | "replace" => |_| Value::Null,
+                    "new" | "new_arglist" => |f| f.src.clone(),
+                    "set" | "store" | "replace" | "set_pointer" => |_| Value::Null,
                     _ => |f| f.dot.clone(),
                 };
                 let session = self.session.clone();
@@ -994,6 +1083,9 @@ impl Call<'_> {
             }
             _ => return err(format!("unsupported BYONDAPI callback: {op}")),
         };
+        if returns_count {
+            return Ok(json!(v.as_num().unwrap_or_default() as u32));
+        }
         Ok(self.pack_result(vm, &v, persistent))
     }
 }
@@ -1347,11 +1439,109 @@ mod tests {
     fn test_vm() -> (tempfile::TempDir, Vm) {
         let root = tempfile::tempdir().unwrap();
         let dme = root.path().join("test.dme");
-        std::fs::write(&dme, "/world\n    maxx = 3\n    maxy = 3\n    maxz = 2\n").unwrap();
+        std::fs::write(
+            &dme,
+            concat!(
+                "/world\n    maxx = 3\n    maxy = 3\n    maxz = 2\n",
+                "/obj/probe\n    var/mark\n    New(loc, a, b)\n        mark = a * 10 + b\n"
+            ),
+        )
+        .unwrap();
         let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
         let mut vm = Vm::new(ctx, tree, root.path().into(), Default::default());
         vm.boot(&[]).unwrap();
         (root, vm)
+    }
+
+    #[test]
+    fn typed_callbacks_use_dm_pointer_targets_and_remove_nested_lists_as_items() {
+        let (_dir, mut vm) = test_vm();
+        let session = Rc::new(Session::disconnected());
+        let mut call = Call {
+            session: &session,
+            nested: false,
+        };
+        let nested = Value::list(vec![Value::Num(17.0)]);
+        let Value::List(items) = Value::list(vec![
+            nested.clone(),
+            Value::Num(17.0),
+            Value::Num(6.0),
+            nested.clone(),
+        ]) else {
+            unreachable!()
+        };
+        let ptr = Value::Pointer(Rc::new(crate::interp::PointerTarget {
+            place: Place::ListIdx(items.clone(), Value::Num(3.0)),
+            frame: 0,
+        }));
+        let pointer = call.pack(&vm, &ptr);
+        let list = call.pack(&vm, &Value::List(items.clone()));
+        let child = call.pack(&vm, &nested);
+        let number = call.pack(&vm, &Value::Num(42.0));
+        let mut dm =
+            |op, args| session.dm_operation(&mut vm, Value::Null, json!(["callback", op, args]));
+        assert_eq!(dm("deref", json!([pointer])).unwrap().as_num(), Some(6.0));
+        dm("set_pointer", json!([pointer, number])).unwrap();
+        assert_eq!(
+            dm("remove", json!([list, [child, number]]))
+                .unwrap()
+                .as_num(),
+            Some(2.0)
+        );
+        assert!(matches!(
+            vm.list_items_vec(&items).as_slice(),
+            [Value::List(_), Value::Num(17.0)]
+        ));
+    }
+
+    #[test]
+    fn typed_callbacks_expand_constructor_arguments_and_distinguish_locate_scopes() {
+        let (_dir, mut vm) = test_vm();
+        let session = Rc::new(Session::disconnected());
+        let mut call = Call {
+            session: &session,
+            nested: false,
+        };
+        let ty = call.pack(&vm, &Value::Path(vm.find_type("/obj/probe").unwrap()));
+        let turf = Value::Ref(*vm.grid.get(&(2, 2, 1)).unwrap());
+        let params = Value::list(vec![turf.clone()]);
+        let Value::List(l) = &params else {
+            unreachable!()
+        };
+        for (key, n) in [("b", 2.0), ("a", 4.0)] {
+            l.borrow_mut()
+                .put_plain_assoc(&Value::str(key), Value::Num(n), || {});
+        }
+        let args = call.pack(&vm, &params);
+        let obj = session
+            .dm_operation(
+                &mut vm,
+                Value::Null,
+                json!(["callback", "new_arglist", [ty, args]]),
+            )
+            .unwrap();
+        assert!(vm.get_var(&obj, "loc").unwrap().dm_eq(&turf));
+        assert_eq!(vm.get_var(&obj, "mark").unwrap().as_num(), Some(42.0));
+        let expected = call.pack(&vm, &obj);
+        vm.compat.byte_string_indices = true;
+        let mut cb = |op, args| call.callback(&mut vm, &Value::Null, json!(["callback", op, args]));
+        assert_eq!(cb("locate_in", json!([ty, null])).unwrap(), expected);
+        assert_eq!(cb("locate_in", json!([ty, args])).unwrap(), json!([0, 0]));
+        assert!(cb("dimlist", json!([[-1]])).is_err());
+        assert!(cb("dimlist", json!([vec![1; 256]])).is_err());
+        assert_eq!(
+            cb("length", json!([[6, "éΩ"]])).unwrap(),
+            json!([42, 4f32.to_bits()])
+        );
+        let grid = cb("dimlist", json!([[2, 3]])).unwrap();
+        let Value::List(rows) = session.unpack(&vm, &grid).unwrap() else {
+            panic!()
+        };
+        assert_eq!(vm.list_len(&rows), 2);
+        let row = |i: usize| vm.list_items_vec(&rows)[i].clone();
+        assert!(!row(0).list_eq(&row(1)));
+        let Value::List(cells) = row(1) else { panic!() };
+        assert_eq!(vm.list_len(&cells), 3);
     }
 
     #[test]
