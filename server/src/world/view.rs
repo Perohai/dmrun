@@ -4375,29 +4375,104 @@ impl Vm {
         EyeSight::Remote { x, y, rx, ry, los, opaque, turf_opaque, flags, blind, mob }
     }
 
-    fn edge_guard_visuals_are_local(&self, id: ObjId, syms: ViewSyms) -> bool {
-        let has_visuals = |id| self.vis_contents_lists.get(&id).or_else(|| {
+    fn vis_contents_is_empty(&self, id: ObjId) -> bool {
+        let list = self.vis_contents_lists.get(&id).or_else(|| {
             self.obj(id)?.vars.get_sym(sym::VIS_CONTENTS).and_then(|v| {
                 if let Value::List(list) = v { Some(list) } else { None }
             })
         });
-        let Some(visuals) = has_visuals(id) else { return true };
-        match visuals.borrow().items.as_slice() {
-            [] => true,
-            [Value::Ref(light)] => {
-                // tg represents each turf's light on that turf's appearance.
-                // The lighting object must be owned by this turf and have no children.
-                self.obj(id).is_some_and(|turf| {
-                    turf.kind == Kind::Turf
-                        && syms.lighting_object.and_then(|k| turf.vars.get_sym(k)).and_then(Value::as_ref) == Some(*light)
-                }) && self.obj(*light).is_some_and(|lighting| {
-                    Some(lighting.ty) == syms.ty_lighting_object && lighting.loc.is_none()
-                        && syms.affected_turf.and_then(|k| lighting.vars.get_sym(k)).and_then(Value::as_ref) == Some(id)
-                        && has_visuals(*light).is_none_or(|list| list.borrow().items.is_empty())
-                })
+        list.is_none_or(|list| list.borrow().items.is_empty())
+    }
+
+    fn edge_guard_layers_are_static(&self, obj: &Obj) -> bool {
+        for sym_k in [sym::OVERLAYS, sym::UNDERLAYS] {
+            let Some(Value::List(list)) = obj.vars.get_sym(sym_k) else { continue };
+            for item in &list.borrow().items {
+                if let Value::Ref(rid) = *item {
+                    let Some(layer) = self.obj(rid) else { return false };
+                    let is_appearance = layer.kind == Kind::Appearance
+                        || self.has_type_flag(layer.ty, tflags::MUTABLE_APPEARANCE | tflags::IMAGE);
+                    if !is_appearance
+                        || layer.loc.is_some()
+                        || !layer.contents.is_empty()
+                        || !self.vis_contents_is_empty(rid)
+                        || matches!(
+                            layer.vars.get_sym(sym::RENDER_SOURCE),
+                            Some(Value::Text(s)) if !s.is_empty()
+                        )
+                    {
+                        return false;
+                    }
+                    for nested_k in [sym::OVERLAYS, sym::UNDERLAYS] {
+                        if let Some(Value::List(nl)) = layer.vars.get_sym(nested_k) {
+                            if !nl.borrow().items.is_empty() {
+                                return false;
+                            }
+                        }
+                    }
+                }
             }
-            _ => false,
         }
+        true
+    }
+
+    fn edge_guard_visuals_are_local(&self, id: ObjId, see: f32, syms: ViewSyms) -> bool {
+        let visuals = self.vis_contents_lists.get(&id).or_else(|| {
+            self.obj(id)?.vars.get_sym(sym::VIS_CONTENTS).and_then(|v| {
+                if let Value::List(list) = v { Some(list) } else { None }
+            })
+        });
+        let Some(visuals) = visuals else { return true };
+        let items = visuals.borrow();
+        if items.items.is_empty() {
+            return true;
+        }
+        let Some(turf) = self.obj(id).filter(|o| o.kind == Kind::Turf) else {
+            return false;
+        };
+        let turf_light = syms
+            .lighting_object
+            .and_then(|k| turf.vars.get_sym(k))
+            .and_then(Value::as_ref);
+        items.items.iter().all(|item| {
+            let Value::Ref(child_id) = *item else { return false };
+            let Some(child) = self.obj(child_id) else { return false };
+            // tg represents each turf's light on that turf's appearance.
+            // The lighting object must be owned by this turf and have no children.
+            if Some(child.ty) == syms.ty_lighting_object {
+                return turf_light == Some(child_id)
+                    && child.loc.is_none()
+                    && child.contents.is_empty()
+                    && syms
+                        .affected_turf
+                        .and_then(|k| child.vars.get_sym(k))
+                        .and_then(Value::as_ref)
+                        == Some(id)
+                    && self.vis_contents_is_empty(child_id);
+            }
+            // Also allow pure nullspace, non-interactive leaf visual overlays attached to a
+            // turf (such as gas overlays like water_vapor/plasma/miasma or pool/liquid turf
+            // overlays), while rejecting world-located objects, mobs, multi-Z lower turfs,
+            // render_source mirrors, hidden overlays, and containers/nested vis_contents.
+            child.kind == Kind::Obj
+                && child.loc.is_none()
+                && child.contents.is_empty()
+                && self.vis_contents_is_empty(child_id)
+                && child.vars.get_sym(sym::MOUSE_OPACITY).and_then(Value::as_num) == Some(0.0)
+                && {
+                    let inv = child
+                        .vars
+                        .get_sym(sym::INVISIBILITY)
+                        .and_then(Value::as_num)
+                        .unwrap_or(0.0);
+                    inv < 101.0 && (inv <= 0.0 || inv <= see)
+                }
+                && !matches!(
+                    child.vars.get_sym(sym::RENDER_SOURCE),
+                    Some(Value::Text(s)) if !s.is_empty()
+                )
+                && self.edge_guard_layers_are_static(child)
+        })
     }
 
     fn revoke_departing_ground(&self, snap: &mut ViewSnapshot, eye: Eye, header: Header) -> Vec<(i32, i32)> {
@@ -5797,7 +5872,7 @@ impl Vm {
                         || a.rank != 0 && !light.is_some_and(|ty| self.obj(a.id).is_some_and(|o| o.ty == ty)) {
                         continue;
                     }
-                    if !self.edge_guard_visuals_are_local(a.id, syms) { continue; }
+                    if !self.edge_guard_visuals_are_local(a.id, see, syms) { continue; }
                     if let Some(row) = a.visible_row(self, &mut pass.builder, client, catalog, z, tile_pass, icon_size, budget) {
                         s.edge_guard.insert(row.id);
                         if want_ext2 && s.light_candidates_complete {
