@@ -2488,13 +2488,15 @@ fn build_hook_runs_before_prewarm_and_launch_and_only_owners_configure_it() {
     })));
     assert_eq!(st, 400, "{bad_cmd}");
 
+    // Keep both ports distinct from the config-file and webhook tests.
+    // Parallel mutations briefly bind each instance's port in check_unmanaged.
     // Meaningful empty arguments after argv[0] are preserved verbatim.
     let (st, created) = http_json("POST", &format!("{api}/instances"), owner, &[], Some(&json!({
         "id": "builder",
         "name": "Builder",
         "repo_url": bare_url,
         "branch": "master",
-        "http_port": 18397,
+        "http_port": 18393,
         "extra_env": {"DMRUN_CACHE_DIR": tmp.path().join("mock-cache")},
         "build_command": [build.to_string_lossy(), "", "--secret-flag=topsecret"],
     })));
@@ -2510,7 +2512,7 @@ fn build_hook_runs_before_prewarm_and_launch_and_only_owners_configure_it() {
         "name": "Plain",
         "repo_url": bare_url,
         "branch": "master",
-        "http_port": 18399,
+        "http_port": 18394,
     })));
     assert_eq!(st, 201, "{plain_created}");
 
