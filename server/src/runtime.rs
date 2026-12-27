@@ -560,6 +560,7 @@ pub(super) fn run(settings: ResolvedRunSettings) -> anyhow::Result<()> {
             }
             let mut ticks = 0u64;
             let mut loop_iters = 0u64;
+            let mut tick_pacer = TickPacer::default();
             const START_PAUSED_INIT_MAX_DURATION: Duration = Duration::from_secs(90);
             let mut mapping = world::mapping_mode::MappingState::default();
             let mut pause_after_init = false;
@@ -994,6 +995,7 @@ pub(super) fn run(settings: ResolvedRunSettings) -> anyhow::Result<()> {
                 }
                 let now_paused_idle = paused_idle || mapping.is_paused();
                 if (fast || fast_init.is_active()) && conns.is_empty() && !now_paused_idle {
+                    tick_pacer.reset();
                     if !fast && fast_init_async_yield {
                         shutdown::sleep_until(start + FAST_INIT_ASYNC_POLL_SLEEP);
                     }
@@ -1001,12 +1003,20 @@ pub(super) fn run(settings: ResolvedRunSettings) -> anyhow::Result<()> {
                 }
                 // One tick every world.tick_lag (tg runs at 20 fps: 50 ms).
                 // When paused in mapping mode, poll faster for low-latency live edits and VV.
-                let tick = if now_paused_idle {
-                    Duration::from_millis(16)
+                if now_paused_idle || fast || fast_init.is_active() {
+                    tick_pacer.reset();
+                    let tick = if now_paused_idle {
+                        Duration::from_millis(16)
+                    } else {
+                        Duration::from_secs_f32(vm.tick_lag() / 10.0)
+                    };
+                    shutdown::sleep_until(start + tick);
                 } else {
-                    Duration::from_secs_f32(vm.tick_lag() / 10.0)
-                };
-                shutdown::sleep_until(start + tick);
+                    let tick = Duration::from_secs_f32(vm.tick_lag() / 10.0);
+                    if let Some(deadline) = tick_pacer.next_sleep_deadline(start, Instant::now(), tick) {
+                        shutdown::sleep_until(deadline);
+                    }
+                }
             }
 
             net::probe().set_shutting_down();
@@ -1041,4 +1051,147 @@ pub(super) fn run(settings: ResolvedRunSettings) -> anyhow::Result<()> {
             Ok(())
         }),
     )
+}
+
+/// Fixed-phase tick deadline tracker for steady-state server ticks.
+///
+/// Advances each target deadline by `tick` from the previous scheduled deadline
+/// instead of from each tick's measured `start`, absorbing sub-millisecond OS
+/// sleep wakeup overshoots on the very next tick rather than accumulating drift
+/// into `REALTIMEOFDAY - world.time`.
+///
+/// Automatically drops stale phase whenever `tick_lag` changes or execution
+/// falls behind by a full tick or more (`now >= target + tick`) so a real lag
+/// spike never triggers catch-up tick bursts.
+#[derive(Default, Debug)]
+struct TickPacer {
+    next_deadline: Option<Instant>,
+    tick_duration: Option<Duration>,
+}
+
+impl TickPacer {
+    fn reset(&mut self) {
+        self.next_deadline = None;
+        self.tick_duration = None;
+    }
+
+    fn next_sleep_deadline(
+        &mut self,
+        start: Instant,
+        now: Instant,
+        tick: Duration,
+    ) -> Option<Instant> {
+        if tick.is_zero() {
+            self.reset();
+            return None;
+        }
+        if self.tick_duration != Some(tick) {
+            self.next_deadline = None;
+            self.tick_duration = Some(tick);
+        }
+        let target = match self.next_deadline {
+            Some(prev) => prev + tick,
+            None => start + tick,
+        };
+        if now.saturating_duration_since(target) >= tick {
+            // Fell behind by a full tick or more; re-anchor phase on the next tick
+            // without sleeping extra or bursting catch-up ticks.
+            self.next_deadline = None;
+            return None;
+        }
+        self.next_deadline = Some(target);
+        (now < target).then_some(target)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::TickPacer;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn tick_pacer_absorbs_sleep_overshoots_without_cumulative_drift() {
+        let mut pacer = TickPacer::default();
+        let tick = Duration::from_millis(50);
+        let t0 = Instant::now();
+        let mut start = t0;
+
+        for i in 1..=200u32 {
+            let work = Duration::from_millis(2);
+            let now = start + work;
+            let deadline = pacer
+                .next_sleep_deadline(start, now, tick)
+                .expect("steady tick must return a sleep deadline");
+            assert_eq!(
+                deadline,
+                t0 + tick * i,
+                "tick {i} deadline must remain phase-locked to t0 + i * tick"
+            );
+            // Simulate Linux sleep wakeup overshoot (150-350 us every tick).
+            let overshoot = Duration::from_micros(150 + u64::from((i * 37) % 200));
+            start = deadline + overshoot;
+        }
+
+        // A small single-tick overrun (< 1 full tick past target) skips sleeping on
+        // the overrun tick and seamlessly restores phase on the very next tick.
+        let overrun_now = start + Duration::from_millis(60);
+        assert_eq!(pacer.next_sleep_deadline(start, overrun_now, tick), None);
+        let next_start = overrun_now;
+        let next_deadline = pacer
+            .next_sleep_deadline(next_start, next_start + Duration::from_millis(2), tick)
+            .expect("phase recovers cleanly on the tick after a mild overrun");
+        assert_eq!(next_deadline, t0 + tick * 202);
+    }
+
+    #[test]
+    fn tick_pacer_resets_cleanly_after_multi_tick_overrun_or_mode_change() {
+        let mut pacer = TickPacer::default();
+        let tick = Duration::from_millis(50);
+        let t0 = Instant::now();
+
+        // Warm steady phase for 3 ticks.
+        let mut start = t0;
+        for i in 1..=3u32 {
+            let d = pacer
+                .next_sleep_deadline(start, start + Duration::from_millis(1), tick)
+                .unwrap();
+            assert_eq!(d, t0 + tick * i);
+            start = d + Duration::from_micros(200);
+        }
+
+        // Multi-tick lag spike (230ms work): must drop stale phase and not sleep extra.
+        let spike_end = start + Duration::from_millis(230);
+        assert_eq!(pacer.next_sleep_deadline(start, spike_end, tick), None);
+
+        // Immediately following tick must re-anchor at resume_start + tick (no catch-up burst).
+        let resume_start = spike_end;
+        let d1 = pacer
+            .next_sleep_deadline(resume_start, resume_start + Duration::from_millis(2), tick)
+            .expect("post-spike tick must sleep a full tick instead of bursting");
+        assert_eq!(d1, resume_start + tick);
+        let d2 = pacer
+            .next_sleep_deadline(d1 + Duration::from_micros(250), d1 + Duration::from_millis(2), tick)
+            .unwrap();
+        assert_eq!(d2, resume_start + tick * 2);
+
+        // Explicit reset (e.g. pause or fast_init) re-anchors on next steady tick.
+        pacer.reset();
+        let after_pause = d2 + Duration::from_secs(3);
+        assert_eq!(
+            pacer.next_sleep_deadline(after_pause, after_pause + Duration::from_millis(1), tick),
+            Some(after_pause + tick)
+        );
+
+        // Changing tick_lag re-anchors cleanly without drifting against the old interval.
+        let new_tick = Duration::from_millis(100);
+        let lag_change_start = after_pause + tick + Duration::from_micros(300);
+        assert_eq!(
+            pacer.next_sleep_deadline(
+                lag_change_start,
+                lag_change_start + Duration::from_millis(2),
+                new_tick,
+            ),
+            Some(lag_change_start + new_tick)
+        );
+    }
 }
