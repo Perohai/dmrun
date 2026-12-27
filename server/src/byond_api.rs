@@ -1412,6 +1412,7 @@ impl Vm {
             });
         let clear_userdata = matches!(abi, Abi::Byond("clear_ref_userdata"))
             && paths.iter().any(|path| {
+                let path = path.strip_prefix(".").unwrap_or(path);
                 path == Path::new("libdreamluau.so")
                     || path
                         .to_str()
@@ -1863,16 +1864,36 @@ mod tests {
             return;
         }
         let (_root, mut vm) = test_vm();
-        assert!(matches!(
-            vm.byond_api_call(
-                "libdreamluau.so",
+        for library in [
+            "libdreamluau.so",
+            "./libdreamluau.so",
+            "dreamluau.dll",
+            "./dreamluau.dll",
+        ] {
+            assert!(
+                matches!(
+                    vm.byond_api_call(
+                        library,
+                        "byond:clear_ref_userdata",
+                        &[Value::Null],
+                        Value::Null,
+                        true
+                    ),
+                    Ok(Some(Value::Null))
+                ),
+                "{library}"
+            );
+        }
+        assert!(vm
+            .byond_api_call(
+                "plugins/libdreamluau.so",
                 "byond:clear_ref_userdata",
                 &[Value::Null],
                 Value::Null,
                 true
-            ),
-            Ok(Some(Value::Null))
-        ));
+            )
+            .unwrap()
+            .is_none());
         assert!(vm
             .byond_api_call("libdreamluau.so", "byond:new_state", &[], Value::Null, true)
             .unwrap()
