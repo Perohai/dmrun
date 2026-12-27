@@ -239,7 +239,7 @@ try {
   await page.goto(origin + '/?lang=zh-Hans#developer');
   await page.locator('.view.developer .panel').first().waitFor();
   assert.equal(loads, 1);
-  await page.unroute('**/*');
+  await page.unrouteAll({ behavior: 'ignoreErrors' });
   await page.goto(pathToFileURL(resolve(root, 'index.html')).href + '?tool=dmi#atelier');
   await page.locator('.atelier-layout .pixel-layout').first().waitFor();
   await page.locator('.demo-banner').waitFor();
