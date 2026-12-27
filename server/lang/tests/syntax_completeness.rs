@@ -869,6 +869,7 @@ fn close_colon_paths_new_colon_and_top_level_var_arrays() {
 #[test]
 fn a_dot_and_a_name_is_a_relative_path() {
     let (ctx, tree, _, _) = compile_files("relative_path", &[("main.dme", r#"
+/proc/foo()
 /mob/proc/foo()
 /mob/frozen/foo()
 /mob/frozen/deep
@@ -879,6 +880,8 @@ fn a_dot_and_a_name_is_a_relative_path() {
 	return .foo
 	return .
 	return . to 5
+	return /.proc/foo
+	return /.mob/frozen
 "#)]);
     assert_eq!(error_count(&ctx), 0, "errors: {:?}", &*ctx.errors());
     let code = tree.expect("/mob/frozen/deep").get_proc("test").unwrap().code.clone().unwrap();
@@ -896,6 +899,7 @@ fn a_dot_and_a_name_is_a_relative_path() {
     };
     assert_eq!([path(0), path(1), path(2)], ["/mob/frozen", "/mob/frozen/deep/proc/test", "/mob/proc/foo"]);
     assert_eq!([path(3), path(4), path(5)], ["/mob/frozen/foo", ".", "operator"]);
+    assert_eq!([path(6), path(7)], ["/proc/foo", "/mob/frozen"]);
 }
 
 #[test]
