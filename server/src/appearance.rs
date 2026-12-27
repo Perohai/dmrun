@@ -1015,6 +1015,35 @@ pub(crate) const VIS_INHERIT_ID: i32 = 32;
 const VIS_UNDERLAY: i32 = 64;
 pub(crate) const VIS_HIDE: i32 = 128;
 
+/// Visibility of movables reached through a turf in vis_contents. Record the
+/// interval of viewers that would get the same row, including hidden children.
+pub(crate) struct TurfVisibility {
+    see: f32,
+    pub(crate) range: std::ops::Range<f32>,
+}
+
+impl TurfVisibility {
+    pub(crate) fn new(see: f32) -> Self {
+        Self { see, range: f32::NEG_INFINITY..f32::INFINITY }
+    }
+
+    fn includes(&mut self, invisibility: f32) -> bool {
+        if invisibility >= 101.0 {
+            return false;
+        }
+        if invisibility <= 0.0 {
+            return true;
+        }
+        if invisibility <= self.see {
+            self.range.start = self.range.start.max(invisibility);
+            true
+        } else {
+            self.range.end = self.range.end.min(invisibility);
+            false
+        }
+    }
+}
+
 /// The look a visual-contents child inherits when its vis_flags ask for it.
 /// These are the parent's *resolved* values, so a chain of children inherits
 /// what is actually drawn rather than a raw var that is itself inherited.
@@ -1276,7 +1305,7 @@ impl Vm {
                 }
             }
         }
-        let res = self.serialize_appearance(v, parent_icon, depth, true);
+        let res = self.serialize_appearance(v, parent_icon, depth, true, 0.0);
         if let (&Value::Ref(id), Some(_)) = (v, atom_rev) {
             if let Some(rev) = self.simple_atom_cache_rev(id, depth) {
                 self.atom_app_cache.insert(id, (rev, res.clone()));
@@ -1285,9 +1314,9 @@ impl Vm {
         res
     }
 
-    pub(crate) fn serialize_appearance(&mut self, v: &Value, parent_icon: Option<&str>, depth: u32, cache_leaves: bool) -> Option<Rc<str>> {
+    pub(crate) fn serialize_appearance(&mut self, v: &Value, parent_icon: Option<&str>, depth: u32, cache_leaves: bool, see: f32) -> Option<Rc<str>> {
         let mut out = String::with_capacity(128);
-        if self.appearance_json_str_inner(&mut out, v, parent_icon, depth, None, None, cache_leaves, None, false, None) {
+        if self.appearance_json_str_inner(&mut out, v, parent_icon, depth, None, None, cache_leaves, None, false, None, &mut TurfVisibility::new(see)) {
             Some(Rc::from(out))
         } else {
             None
@@ -1298,13 +1327,13 @@ impl Vm {
     pub(crate) fn turf_appearance_without_area(&mut self, turf: ObjId, area: ObjId) -> Option<Rc<str>> {
         let hidden = [area].into_iter().collect();
         let mut out = String::with_capacity(128);
-        self.appearance_json_str_inner(&mut out, &Value::Ref(turf), None, 0, None, None, true, Some(&hidden), false, None)
+        self.appearance_json_str_inner(&mut out, &Value::Ref(turf), None, 0, None, None, true, Some(&hidden), false, None, &mut TurfVisibility::new(0.0))
             .then(|| Rc::from(out))
     }
 
     /// Write directly into a new wire row after its exact dependency check missed.
-    pub(crate) fn write_view_appearance(&mut self, out: &mut String, id: ObjId) -> bool {
-        self.appearance_json_str_inner(out, &Value::Ref(id), None, 0, None, None, false, None, false, None)
+    pub(crate) fn write_view_appearance(&mut self, out: &mut String, id: ObjId, visibility: &mut TurfVisibility) -> bool {
+        self.appearance_json_str_inner(out, &Value::Ref(id), None, 0, None, None, false, None, false, None, visibility)
     }
 
     pub(crate) fn write_view_appearance_excluding(
@@ -1312,8 +1341,9 @@ impl Vm {
         out: &mut String,
         id: ObjId,
         hidden_vis: &crate::fast::HashSet<ObjId>,
+        visibility: &mut TurfVisibility,
     ) -> bool {
-        self.appearance_json_str_inner(out, &Value::Ref(id), None, 0, None, None, false, Some(hidden_vis), false, None)
+        self.appearance_json_str_inner(out, &Value::Ref(id), None, 0, None, None, false, Some(hidden_vis), false, None, visibility)
     }
 
     /// Write a `client.images` appearance with optional root-only overrides
@@ -1323,8 +1353,9 @@ impl Vm {
         out: &mut String,
         id: ObjId,
         overrides: ImageAppearanceOverrides,
+        visibility: &mut TurfVisibility,
     ) -> bool {
-        self.appearance_json_str_inner(out, &Value::Ref(id), None, 0, None, None, false, None, false, Some(overrides))
+        self.appearance_json_str_inner(out, &Value::Ref(id), None, 0, None, None, false, None, false, Some(overrides), visibility)
     }
 
     fn appearance_cache_slot(&self, id: ObjId, depth: u32) -> Option<(u8, bool)> {
@@ -1392,6 +1423,7 @@ impl Vm {
         hidden_vis: Option<&crate::fast::HashSet<ObjId>>,
         area_overlay: bool,
         root_overrides: Option<ImageAppearanceOverrides>,
+        visibility: &mut TurfVisibility,
     ) -> bool {
         use std::fmt::Write as _;
         #[inline]
@@ -1945,11 +1977,9 @@ impl Vm {
                                         if !co.kind.is_movable() {
                                             continue;
                                         }
-                                        if co.vars.get_sym(sym::INVISIBILITY).and_then(Value::as_num).unwrap_or(0.0) > 0.0 {
-                                            continue;
-                                        }
                                         let cflags = co.vars.get_sym(sym::VIS_FLAGS).and_then(Value::as_num).unwrap_or(0.0) as i32;
-                                        if cflags & VIS_HIDE != 0 {
+                                        let invis = co.vars.get_sym(sym::INVISIBILITY).and_then(Value::as_num).unwrap_or(0.0);
+                                        if cflags & VIS_HIDE != 0 || !visibility.includes(invis) {
                                             continue;
                                         }
                                         vis_over.push((cid, offset, true));
@@ -1989,7 +2019,7 @@ impl Vm {
                                     out.push(',');
                                 }
                                 let elem_pos = out.len();
-                                if !self.appearance_json_str_inner(out, it, pi, depth + 1, None, None, cache_leaves, None, false, None) {
+                                if !self.appearance_json_str_inner(out, it, pi, depth + 1, None, None, cache_leaves, None, false, None, visibility) {
                                     out.truncate(if elem_pos > content_start { elem_pos - 1 } else { elem_pos });
                                 }
                             }
@@ -2000,7 +2030,7 @@ impl Vm {
                             }
                             let elem_pos = out.len();
                             let vis_ctx = VisParent { offset, from_turf, ..parent };
-                            if !self.appearance_json_str_inner(out, &Value::Ref(it), None, depth + 1, Some(&vis_ctx), Some(it), cache_leaves, hidden_vis, false, None) {
+                            if !self.appearance_json_str_inner(out, &Value::Ref(it), None, depth + 1, Some(&vis_ctx), Some(it), cache_leaves, hidden_vis, false, None, visibility) {
                                 out.truncate(if elem_pos > content_start { elem_pos - 1 } else { elem_pos });
                             }
                         }
@@ -2009,7 +2039,7 @@ impl Vm {
                                 out.push(',');
                             }
                             let elem_pos = out.len();
-                            if !self.appearance_json_str_inner(out, &Value::Ref(aid), None, depth + 1, None, Some(aid), cache_leaves, None, true, None) {
+                            if !self.appearance_json_str_inner(out, &Value::Ref(aid), None, depth + 1, None, Some(aid), cache_leaves, None, true, None, visibility) {
                                 out.truncate(if elem_pos > content_start { elem_pos - 1 } else { elem_pos });
                             }
                         }
@@ -2040,7 +2070,7 @@ impl Vm {
                             }
                             let elem_pos = out.len();
                             let vis_ctx = VisParent { offset, from_turf, ..parent };
-                            if !self.appearance_json_str_inner(out, &Value::Ref(it), None, depth + 1, Some(&vis_ctx), Some(it), cache_leaves, hidden_vis, false, None) {
+                            if !self.appearance_json_str_inner(out, &Value::Ref(it), None, depth + 1, Some(&vis_ctx), Some(it), cache_leaves, hidden_vis, false, None, visibility) {
                                 out.truncate(if elem_pos > content_start { elem_pos - 1 } else { elem_pos });
                             }
                         }
@@ -2050,7 +2080,7 @@ impl Vm {
                                     out.push(',');
                                 }
                                 let elem_pos = out.len();
-                                if !self.appearance_json_str_inner(out, it, pi, depth + 1, None, None, cache_leaves, None, false, None) {
+                                if !self.appearance_json_str_inner(out, it, pi, depth + 1, None, None, cache_leaves, None, false, None, visibility) {
                                     out.truncate(if elem_pos > content_start { elem_pos - 1 } else { elem_pos });
                                 }
                             }

@@ -49,6 +49,7 @@ fn frame(vm: &mut Vm, client: ObjId) -> Frame {
     let mut candidates = Vec::new();
     let (mob, (cx, cy, z), (rx, ry)) = vm.client_map_positioned(client, &mut candidates).unwrap();
     let pipeline = crate::appearance::render_pipeline();
+    let see = vm.obj(mob).unwrap().vars.get_sym(sym::SEE_INVISIBLE).and_then(Value::as_num).unwrap_or(0.0);
     let mut atoms = Vec::new();
     let mut placements = HashMap::default();
     for (id, x, y, rank) in candidates {
@@ -60,7 +61,7 @@ fn frame(vm: &mut Vm, client: ObjId) -> Frame {
         if !vm.visible_to(mob, id) {
             continue;
         }
-        let Some(app) = vm.serialize_appearance(&Value::Ref(id), None, 0, false) else { continue };
+        let Some(app) = vm.serialize_appearance(&Value::Ref(id), None, 0, false, see) else { continue };
         let name = quoted(&vm.view_name(id, vm.catalog_for(client)));
         let g = if rank > 0 && glide != 0.0 { format!(",{}", num(glide)) } else { String::new() };
         atoms.push((id, format!("[{},{x},{y},{rank},{name},{app}{g}]", id.0)));
@@ -74,7 +75,7 @@ fn frame(vm: &mut Vm, client: ObjId) -> Frame {
             }
             let Some(loc) = vm.obj(img).unwrap().vars.get_sym(sym::LOC).and_then(Value::as_ref) else { continue };
             let Some((x, y, rank, glide)) = placements.get(&loc) else { continue };
-            let Some(app) = vm.serialize_appearance(&Value::Ref(img), None, 0, false) else { continue };
+            let Some(app) = vm.serialize_appearance(&Value::Ref(img), None, 0, false, see) else { continue };
             if vm.obj(img).unwrap().vars.get_sym(sym::OVERRIDE).is_some_and(Value::truthy) {
                 hidden.insert(loc);
             }
@@ -100,7 +101,7 @@ fn frame(vm: &mut Vm, client: ObjId) -> Frame {
         if sl.is_empty() && flags & 128 == 0 || !pipeline && !names(sym::RENDER_TARGET).is_empty() {
             continue;
         }
-        if let Some(app) = vm.serialize_appearance(&Value::Ref(id), None, 0, false) {
+        if let Some(app) = vm.serialize_appearance(&Value::Ref(id), None, 0, false, see) {
             screen.push((id, format!("[{},{},{},{app}]", id.0, quoted(&sl), quoted(&name))));
         }
     }
@@ -1263,10 +1264,10 @@ fn row_admission_limits_and_exact_fallback_preserve_wire() {
     let b = Rc::new(Budget::default());
     let mut builder = rows::Builder::default();
     let pos = Placement::World { x: 1, y: 2, z: 1, rank: 1, glide: None };
-    let row = builder.row(&mut vm, id, pos, id, None, &b).unwrap();
+    let row = builder.row(&mut vm, id, pos, id, 0.0, None, &b).unwrap();
     assert!(b.bytes.get() > row.json.len());
     assert_eq!(b.rows.get(), 1);
-    let hit = builder.row(&mut vm, id, pos, id, Some(&row), &b).unwrap();
+    let hit = builder.row(&mut vm, id, pos, id, 0.0, Some(&row), &b).unwrap();
     assert!(Rc::ptr_eq(&row, &hit));
     let expected = hit.json.clone();
     drop((row, hit));
@@ -1276,7 +1277,7 @@ fn row_admission_limits_and_exact_fallback_preserve_wire() {
     for (bytes, count) in [(rows::CACHE_BYTES - 1, 0), (0, rows::CACHE_ROWS)] {
         b.bytes.set(bytes);
         b.rows.set(count);
-        let row = builder.row(&mut vm, id, pos, id, None, &b).unwrap();
+        let row = builder.row(&mut vm, id, pos, id, 0.0, None, &b).unwrap();
         assert!(!row.has_witness());
         assert_eq!(row.json, expected);
         assert_eq!((b.bytes.get(), b.rows.get()), (bytes, count));
@@ -5418,6 +5419,67 @@ fn nested_carrier_eye_inherits_turf_carrier_step_and_step_frac() {
     assert_eq!(frame.extras.eye_step_frac, Some([196, 72]));
     let _ = ws.close(None);
 }
+
+#[test]
+fn vis_contents_turf_respects_each_viewers_see_invisible() {
+    let dir = tempfile::tempdir().unwrap();
+    let dme = dir.path().join("vis_turf.dme");
+    std::fs::write(&dme, r#"
+/world
+    maxx = 16
+    maxy = 16
+    maxz = 2
+    view = 7
+/obj/marker
+    icon = 'item.dmi'
+/mob/Login()
+    ..()
+    loc = locate(8, 8, 2)
+    var/obj/camera = new
+    camera.screen_loc = "1,1"
+    camera.vis_contents += locate(9, 8, 1)
+    client.screen += camera
+/world/New()
+    ..()
+    var/turf/top = locate(9, 8, 2)
+    var/turf/below = locate(9, 8, 1)
+    top.vis_contents += below
+    for(var/level in list(0, 20, 60, 100, 101))
+        var/obj/marker/M = new(below)
+        M.invisibility = level
+        M.icon_state = "level[level]"
+    var/obj/marker/hidden = new(below)
+    hidden.icon_state = "hidden"
+    hidden.vis_flags = VIS_HIDE
+"#).unwrap();
+    let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+    let mut vm = Vm::new(ctx, tree, dir.path().into(), Default::default());
+    vm.boot(&[]).unwrap();
+    let mut peers = [join(&mut vm, "A", false), join(&mut vm, "B", true)];
+    let top = *vm.grid.get(&(9, 8, 2)).unwrap();
+    // Swap the two viewers' thresholds without changing the turf or any child.
+    // Exercise both the full and delta wires, including steady-state cache hits.
+    for levels in [[0, 25], [25, 0], [20, 60], [101, 100], [0, 0]] {
+        for (peer, level) in peers.iter().zip(levels) {
+            let mob = vm.client_mob(peer.id).unwrap();
+            vm.set_var(&Value::Ref(mob), "see_invisible", Value::Num(level as f32)).unwrap();
+        }
+        check(&mut vm, &mut peers);
+        check(&mut vm, &mut peers);
+        for (peer, level) in peers.iter().zip(levels) {
+            let frame = peer.previous.as_ref().unwrap();
+            let (_, row) = frame.atoms.iter().find(|(id, _)| *id == top).unwrap();
+            for contents in [row, &frame.screen[0].1] {
+                for inv in [0, 20, 60, 100, 101] {
+                    let visible = contents.contains(&format!("\"level{inv}\""));
+                    assert_eq!(visible, inv <= level && inv < 101, "see={level}, row={contents}");
+                }
+                assert!(!contents.contains("\"hidden\""));
+            }
+        }
+    }
+}
+
 
 #[test]
 fn openspace_vis_contents_turf_uses_flat_chunk_cache_and_invalidates_on_below_changes() {

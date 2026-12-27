@@ -249,7 +249,7 @@ pub(super) fn blank(vm: &mut Vm, id: ObjId) -> Rc<str> {
     // A layer can inherit an empty icon. This keeps e.g. filters and
     // transforms even when the browser normally discards an iconless row.
     let mut app = vm
-        .serialize_appearance(&Value::Ref(id), Some(""), 1, false)
+        .serialize_appearance(&Value::Ref(id), Some(""), 1, false, 0.0)
         .and_then(|raw| {
             serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&raw).ok()
         })

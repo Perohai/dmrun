@@ -277,7 +277,8 @@ impl Dependencies {
             self.child(vm, cid)?;
             let invis = co.vars.get_sym(sym::INVISIBILITY).and_then(Value::as_num).unwrap_or(0.0);
             let flags = co.vars.get_sym(sym::VIS_FLAGS).and_then(Value::as_num).unwrap_or(0.0) as i32;
-            if !(invis > 0.0) && (flags & VIS_HIDE) == 0 {
+            // A viewer may see nonzero invisibility through this turf.
+            if !(invis >= 101.0) && (flags & VIS_HIDE) == 0 {
                 self.atom_inner(vm, cid, depth + 1, false, lists)?;
             }
         }
