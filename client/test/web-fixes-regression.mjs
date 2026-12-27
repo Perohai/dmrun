@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { icons } from '../dist/sprites.js';
-import { SEE_MOBS, SEE_OBJS, SEE_TURFS } from '../dist/sight-shade.js';
+import { buildFogPolarMap, FOG_POLAR_BINS, FOG_POLAR_MAX_DIST, SEE_MOBS, SEE_OBJS, SEE_TURFS } from '../dist/sight-shade.js';
 import { COMPOSITE_WGSL } from '../dist/wgpu-shaders.js';
 
 class FakeElement extends EventTarget {
@@ -458,15 +458,15 @@ test('web client fixes #194 drone flicker, smoke FoW protocol/shaders/fallback, 
     const canvasShade = game.sightShadePlane(scene.targets, scene.checks, nodes);
     assert.ok(canvasShade && canvasShade.cells.length > 0, 'Canvas fallback must still compute sightShadePlane cells');
 
-    // Both WebGPU (WGSL) and WebGL2 (GLSL) FoW shaders distinguish G (turfOpaque) vs R (anyOpaque)
-    // and use spec-safe 1.0 - smoothstep(0.0, 0.95, distBehind) (never undefined smoothstep(0.95, 0.0, ...)).
+    // Both WebGPU (WGSL) and WebGL2 (GLSL) FoW shaders distinguish solid wall (ds) vs movable (dm)
+    // and use spec-safe 1.0 - smoothstep(0.0, 0.24, dist - dm) (never undefined reversed smoothstep).
     const glSource = readFileSync(new URL('../src/gl-compositor.ts', import.meta.url), 'utf8');
     for (const [label, src] of [['WGSL', COMPOSITE_WGSL], ['GLSL', glSource]]) {
-      assert.ok(src.includes('cell.g > 0.5'), `${label} FoW shader must test solid turfOpaque (cell.g)`);
-      assert.ok(src.includes('1.0 - smoothstep(0.0, 0.95, distBehind)'),
+      assert.ok(src.includes('targetTurfOpaque = tCellData.g > 0.5'), `${label} FoW shader must test solid turfOpaque (tCellData.g)`);
+      assert.ok(src.includes('1.0 - smoothstep(0.0, 0.24, dist - dm)'),
         `${label} FoW shader must apply spec-safe soft penumbra behind movable blockers`);
-      assert.equal(src.includes('smoothstep(0.95, 0.0'), false,
-        `${label} FoW shader must never use undefined reversed smoothstep(0.95, 0.0, ...)`);
+      assert.equal(src.includes('smoothstep(0.24, 0.0'), false,
+        `${label} FoW shader must never use undefined reversed smoothstep(0.24, 0.0, ...)`);
     }
   });
 
@@ -679,21 +679,79 @@ test('web client fixes #194 drone flicker, smoke FoW protocol/shaders/fallback, 
     game.layout(detachedView);
     assert.equal(game.drawsEye, false, 'detached observer without drawn eye must set drawsEye=false');
 
-    // 2) Both WebGPU (WGSL) and WebGL2 (GLSL) FoW shaders use noise-free zero-array analytical-CDF
-    //    1D transverse quadrature with 3-probe early-out, tiered mask resolution, Pass-1 caching, and smoothstep-UV Pass 2.
+    // 2) Both WebGPU (WGSL) and WebGL2 (GLSL) FoW shaders use an SS14-style 4096-bin analytic 1D polar
+    //    shadow map with 9-tap adaptive screen-space PCF, full 1:1 logical mask resolution (<=1024px),
+    //    Pass-1 caching, and smoothstep-UV Pass 2 — zero 64-step DDA loops or stochastic noise.
     const glSource = readFileSync(new URL('../src/gl-compositor.ts', import.meta.url), 'utf8');
     const wgpuCompSource = readFileSync(new URL('../src/wgpu-compositor.ts', import.meta.url), 'utf8');
     assert.ok(COMPOSITE_WGSL.includes('if (mode == 1)'), 'WGSL FoW must support Pass 2 smoothstep-UV bilinear composite (mode == 1)');
     assert.ok(COMPOSITE_WGSL.includes('textureSampleLevel(dstTex, linSamp, visUv, 0.0).r'), 'WGSL FoW Pass 2 must smoothstep-UV bilinearly sample visibility mask');
-    assert.ok(COMPOSITE_WGSL.includes('v0 >= 0.999 && v2 >= 0.999 && v4 >= 0.999'), 'WGSL FoW must early-out fully lit pixels in 3 rays');
-    assert.ok(COMPOSITE_WGSL.includes('fn fog_bell_cdf('), 'WGSL FoW must use zero-array analytical-CDF quadrature');
+    assert.ok(COMPOSITE_WGSL.includes('fn eval_polar_vis('), 'WGSL FoW must evaluate the analytic 1D polar shadow map');
+    assert.ok(!COMPOSITE_WGSL.includes('trace_fog_ray'), 'WGSL FoW must not use legacy discrete 2D DDA raymarching');
     assert.ok(!COMPOSITE_WGSL.includes('fog_ign_world'), 'WGSL FoW must not inject stochastic IGN noise into penumbras');
     assert.ok(wgpuCompSource.includes('this.fogVisKey !== nextVisKey'), 'WebGPUCompositor.fogOfWar must cache Pass 1 when camera & grid are unchanged');
+    assert.ok(wgpuCompSource.includes('buildFogPolarMap('), 'WebGPUCompositor.fogOfWar must build and upload the analytic polar shadow map');
     assert.ok(glSource.includes('if (mode == 1)'), 'GLSL FoW must support Pass 2 smoothstep-UV bilinear composite (mode == 1)');
-    assert.ok(glSource.includes('v0 >= 0.999 && v2 >= 0.999 && v4 >= 0.999'), 'GLSL FoW must early-out fully lit pixels in 3 rays');
-    assert.ok(glSource.includes('float fogBellCdf('), 'GLSL FoW must use zero-array analytical-CDF quadrature');
+    assert.ok(glSource.includes('float evalPolarVis('), 'GLSL FoW must evaluate the analytic 1D polar shadow map');
+    assert.ok(!glSource.includes('traceFogRay'), 'GLSL FoW must not use legacy discrete 2D DDA raymarching');
     assert.ok(!glSource.includes('fogIgnWorld'), 'GLSL FoW must not inject stochastic IGN noise into penumbras');
     assert.ok(glSource.includes('this.fogVisKey !== nextVisKey'), 'GLCompositor.fogOfWar must cache Pass 1 when camera & grid are unchanged');
+    assert.ok(glSource.includes('buildFogPolarMap('), 'GLCompositor.fogOfWar must build and upload the analytic polar shadow map');
+
+    // 3) Analytic 1D polar shadow map invariants:
+    //    (a) Oblique 1-tile window slit between solid wall & closed airlock stays completely clear through the cone.
+    //    (b) Diagonal 0px wall corners seal every single polar bin with zero light leak.
+    //    (c) Contiguous smoke cloud suppresses internal edges and exits cleanly on the far perimeter.
+    const decodePolar = (buf, dx, dy) => {
+      let ang = Math.atan2(dy, dx);
+      if (ang < 0) ang += Math.PI * 2;
+      const k = Math.round(ang * (FOG_POLAR_BINS / (Math.PI * 2)) - 0.5) & (FOG_POLAR_BINS - 1);
+      const o = k * 4;
+      const ds = ((buf[o] << 8) | buf[o + 1]) * (FOG_POLAR_MAX_DIST / 65535);
+      const dm = ((buf[o + 2] << 8) | buf[o + 3]) * (FOG_POLAR_MAX_DIST / 65535);
+      return { ds, dm };
+    };
+    const makeGrid = (cols, rows, solidCells, movCells = []) => {
+      const px = new Uint8Array(cols * rows * 4);
+      for (let i = 0; i < cols * rows; i++) px[i * 4 + 3] = 255;
+      for (const [x, y] of solidCells) {
+        const o = (y * cols + x) * 4;
+        px[o] = 255; px[o + 1] = 255;
+      }
+      for (const [x, y] of movCells) {
+        const o = (y * cols + x) * 4;
+        px[o] = 255; px[o + 1] = 0;
+      }
+      return px;
+    };
+
+    // (a) Oblique 1-tile window at (6, 8) between solid wall (6, 9..10) and closed airlock (6, 7), eye at (8.5, 7.5).
+    //     Clear geometric cone spans 149.04..161.56 deg (slope 0.333..0.600) through (6, 8).
+    const obliqueGrid = makeGrid(15, 15, [[6, 9], [6, 10]], [[6, 7]]);
+    const obliquePolar = buildFogPolarMap(obliqueGrid, 15, 15, 8.5, 7.5);
+    for (const [tx, ty] of [[5.5, 8.9], [4.5, 9.35], [3.5, 9.8], [2.5, 10.25]]) {
+      const dist = Math.hypot(tx - 8.5, ty - 7.5);
+      const { ds, dm } = decodePolar(obliquePolar, tx - 8.5, ty - 7.5);
+      assert.ok(ds > dist + 1.0 && dm > dist + 1.0,
+        `oblique window ray to (${tx},${ty}) must stay unoccluded (dist=${dist.toFixed(2)}, ds=${ds.toFixed(2)}, dm=${dm.toFixed(2)})`);
+    }
+
+    // (b) Diagonal 0px corner: walls at (6, 8) and (7, 7) meeting at vertex (7, 8), eye at (6.5, 7.5).
+    const diagGrid = makeGrid(15, 15, [[6, 8], [7, 7]]);
+    const diagPolar = buildFogPolarMap(diagGrid, 15, 15, 6.5, 7.5);
+    for (let deg = 10; deg <= 80; deg += 0.25) {
+      const rad = (deg * Math.PI) / 180;
+      const { ds } = decodePolar(diagPolar, Math.cos(rad), Math.sin(rad));
+      assert.ok(ds < 1.2, `diagonal 0px wall corner must seal angle ${deg} deg (got ds=${ds.toFixed(3)})`);
+    }
+
+    // (c) Contiguous 2-tile smoke cloud (8, 7) + (9, 7) with eye at (6.5, 7.5):
+    //     internal edge x=9 must not occlude (9, 7); exit edge must sit at x=10 (dist=3.5).
+    const smokeGrid = makeGrid(15, 15, [], [[8, 7], [9, 7]]);
+    const smokePolar = buildFogPolarMap(smokeGrid, 15, 15, 6.5, 7.5);
+    const { ds: smokeDs, dm: smokeDm } = decodePolar(smokePolar, 3.0, 0.0);
+    assert.ok(smokeDs > 60, `smoke must not write solid distance (got ${smokeDs})`);
+    assert.ok(Math.abs(smokeDm - 3.5) < 0.02, `2-tile smoke exit edge must sit at x=10 (dist 3.5), got ${smokeDm.toFixed(3)}`);
   });
 
   await t.test('Fix 7 (Feedback #206 SIDE_MAP Depth Sorting): explicit map_format and TOPDOWN_LAYER inference sort southern structures in front of northern mobs', () => {
@@ -747,11 +805,11 @@ test('web client fixes #194 drone flicker, smoke FoW protocol/shaders/fallback, 
       'Web FoW eyeX must quantize at 1/32 tile (1px) rather than 1/8 tile (4px)');
     assert.ok(mainSource.includes('Math.round((curView.ry + 0.5 + (esy + egy) / TILE) * 32) / 32'),
       'Web FoW eyeY must quantize at 1/32 tile (1px) rather than 1/8 tile (4px)');
-    assert.ok(glSource.includes('bool hasClearFace = (openX && nxData.r <= 0.5) || (openY && nyData.r <= 0.5);'),
+    assert.ok(glSource.includes('bool hasClearFace = (openX && !nxBlocked) || (openY && !nyBlocked);'),
       'GLSL FoW must distinguish clear cardinal faces from opaque-movable neighbors');
     assert.ok(glSource.includes('if (!hasClearFace && sx != 0 && sy != 0 && wVis < 0.999)'),
       'GLSL FoW must allow diagonal corner fallback for walls flanking closed opaque airlocks');
-    assert.ok(COMPOSITE_WGSL.includes('let hasClearFace = (openX && nxData.r <= 0.5) || (openY && nyData.r <= 0.5);'),
+    assert.ok(COMPOSITE_WGSL.includes('let hasClearFace = (openX && !nxBlocked) || (openY && !nyBlocked);'),
       'WGSL FoW must distinguish clear cardinal faces from opaque-movable neighbors');
     assert.ok(COMPOSITE_WGSL.includes('if (!hasClearFace && sx != 0 && sy != 0 && wVis < 0.999)'),
       'WGSL FoW must allow diagonal corner fallback for walls flanking closed opaque airlocks');

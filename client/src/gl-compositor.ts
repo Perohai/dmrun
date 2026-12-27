@@ -3,6 +3,7 @@ import {
   expandSpriteBounds, finishSpriteBounds, isEmptyBounds, relayContentBounds, relayBoundsClip, scaledRelayContentBounds,
   type SurfaceBounds,
 } from './gpu-sprite-bounds.js';
+import { buildFogPolarMap, FOG_POLAR_BINS, FOG_POLAR_H, FOG_POLAR_W } from './sight-shade.js';
 import { postFragmentGLSL, POST_SAMPLE_GLSL } from './ultra-glsl.js';
 import { sharpScale, type MapSize } from './graphics-quality.js';
 import { classifyGpuTier, type GpuInfo } from './gpu-info.js';
@@ -52,6 +53,9 @@ export class GLCompositor implements GPUBackend {
   private smallScratchPool: GLSurface[] = [];
   private fogVisSurface?: GLSurface;
   private fogVisKey = '';
+  private fogPolarSurface?: GLSurface;
+  private fogPolarBuf = new Uint8Array(FOG_POLAR_BINS * 4);
+  private fogPolarKey = '';
   private programs = new Map<number,{program:WebGLProgram; uniforms:Record<string,Uniform>}>();
   private useComposite: (kind:number) => void;
   private runs: { start:number; count:number; blend:number; clip:GPUSprite['clip'];
@@ -645,147 +649,45 @@ export class GLCompositor implements GPUBackend {
 
         if (result.a < (0.5 / 255.0) && preserveTransparent == 0) result = vec4(0.0);
       }`,
-      `      float traceFogRay(vec2 eyeCenter, vec2 dest, ivec2 fogDims, bool turfOnly, bool softMovable) {
-        vec2 boxMin = vec2(0.001);
-        vec2 boxMax = vec2(fogDims) - vec2(0.001);
-        vec2 orig = clamp(eyeCenter, boxMin, boxMax);
-        vec2 seg = dest - orig;
-        float tx = abs(seg.x) > 1e-5 ? (seg.x > 0.0 ? (boxMax.x - orig.x) / seg.x : (boxMin.x - orig.x) / seg.x) : 1.0;
-        float ty = abs(seg.y) > 1e-5 ? (seg.y > 0.0 ? (boxMax.y - orig.y) / seg.y : (boxMin.y - orig.y) / seg.y) : 1.0;
-        float tExit = clamp(min(1.0, min(tx, ty)), 0.0, 1.0);
-        vec2 clippedDest = clamp(orig + seg * tExit, boxMin, boxMax);
-        ivec2 stopCell = clamp(ivec2(floor(clippedDest)), ivec2(0), fogDims - ivec2(1));
-        ivec2 c = ivec2(floor(orig));
-        vec2 d = clippedDest - orig;
-        ivec2 stepDir = ivec2(d.x >= 0.0 ? 1 : -1, d.y >= 0.0 ? 1 : -1);
-        vec2 invD = vec2(abs(d.x) > 1e-5 ? 1.0 / d.x : 1e6, abs(d.y) > 1e-5 ? 1.0 / d.y : 1e6);
-        vec2 tDelta = abs(invD);
-        vec2 nextEdge = vec2(d.x >= 0.0 ? float(c.x + 1) : float(c.x), d.y >= 0.0 ? float(c.y + 1) : float(c.y));
-        vec2 tMax = vec2(
-          abs(d.x) > 1e-5 ? abs((nextEdge.x - orig.x) * invD.x) : 1e6,
-          abs(d.y) > 1e-5 ? abs((nextEdge.y - orig.y) * invD.y) : 1e6
-        );
-        int movableState = 0;
-        float movableExitT = 0.0;
-        for (int s = 0; s < 64; s++) {
-          if (c.x == stopCell.x && c.y == stopCell.y) break;
-          if (c.x < 0 || c.y < 0 || c.x >= fogDims.x || c.y >= fogDims.y) break;
-          if (s > 0) {
-            vec4 cell = texelFetch(dst, c, 0);
-            if (cell.g > 0.5) {
-              return 0.0;
-            }
-            if (!turfOnly) {
-              if (cell.r > 0.5) {
-                if (!softMovable) {
-                  return 0.0;
-                }
-                if (movableState < 2) {
-                  movableState = 1;
-                  movableExitT = min(1.0, min(tMax.x, tMax.y));
-                }
-              } else if (movableState == 1) {
-                movableState = 2;
-              }
-            }
-          }
-          if (tMax.x >= 1.0 && tMax.y >= 1.0) break;
-          if (tMax.x < tMax.y) { tMax.x += tDelta.x; c.x += stepDir.x; }
-          else { tMax.y += tDelta.y; c.y += stepDir.y; }
-        }
-        if (movableState > 0) {
-          vec2 hitPos = orig + d * movableExitT;
-          float distBehind = length(dest - hitPos);
-          return 1.0 - smoothstep(0.0, 0.95, distBehind);
-        }
-        return 1.0;
-      }
-      vec2 eyeApertureOrigin(vec2 eyeCenter, ivec2 eyeCell, ivec2 fogDims, vec2 offset, bool turfOnly) {
-        vec2 boxMin = vec2(0.001);
-        vec2 boxMax = vec2(fogDims) - vec2(0.001);
-        vec2 p = clamp(eyeCenter + offset, boxMin, boxMax);
-        ivec2 c = clamp(ivec2(floor(p)), ivec2(0), fogDims - ivec2(1));
-        vec2 cellMin = min(eyeCenter, vec2(eyeCell) + vec2(0.02));
-        vec2 cellMax = max(eyeCenter, vec2(eyeCell) + vec2(0.98));
-        bool blockX = false;
-        bool blockY = false;
-        if (c.x != eyeCell.x) {
-          vec4 cxData = texelFetch(dst, ivec2(c.x, eyeCell.y), 0);
-          if ((turfOnly ? cxData.g : cxData.r) > 0.5) {
-            p.x = clamp(p.x, cellMin.x, cellMax.x);
-            blockX = true;
-          }
-        }
-        if (c.y != eyeCell.y) {
-          vec4 cyData = texelFetch(dst, ivec2(eyeCell.x, c.y), 0);
-          if ((turfOnly ? cyData.g : cyData.r) > 0.5) {
-            p.y = clamp(p.y, cellMin.y, cellMax.y);
-            blockY = true;
-          }
-        }
-        ivec2 c2 = clamp(ivec2(floor(p)), ivec2(0), fogDims - ivec2(1));
-        if (c2.x != eyeCell.x || c2.y != eyeCell.y) {
-          vec4 cData = texelFetch(dst, c2, 0);
-          if ((turfOnly ? cData.g : cData.r) > 0.5) {
-            p = (!blockX && !blockY) ? clamp(p, cellMin, cellMax) : eyeCenter;
-          }
-        }
-        return p;
-      }
-      // Exact CDF of C1 parabolic bell kernel W(u) = 0.75 * (1 - u^2) on u in [-1, +1].
-      float fogBellCdf(float u) {
-        float t = clamp(0.5 * u + 0.5, 0.0, 1.0);
-        return t * t * (3.0 - 2.0 * t);
-      }
-      float fogIntegrateSpan(vec2 eyeCenter, ivec2 eyeCell, vec2 dest, ivec2 fogDims, vec2 perp, bool turfOnly, bool softMovable, float a, float b, float va, float vb, int refineSteps) {
-        float fa = fogBellCdf(a);
-        float fb = fogBellCdf(b);
-        if (abs(va - vb) <= 0.03) {
-          return (fb - fa) * 0.5 * (va + vb);
-        }
-        float acc = 0.0;
-        for (int r = 0; r < 4; r++) {
-          if (r >= refineSteps) break;
-          float mid = 0.5 * (a + b);
-          float fm = fogBellCdf(mid);
-          float vm = traceFogRay(eyeApertureOrigin(eyeCenter, eyeCell, fogDims, perp * mid, turfOnly), dest, fogDims, turfOnly, softMovable);
-          if (abs(vm - va) <= abs(vb - vm)) {
-            acc += (fm - fa) * 0.5 * (va + vm);
-            a = mid; fa = fm; va = vm;
-          } else {
-            acc += (fb - fm) * 0.5 * (vm + vb);
-            b = mid; fb = fm; vb = vm;
-          }
-        }
-        return acc + (fb - fa) * 0.5 * (va + vb);
-      }
-      // Deterministic, noise-free, zero-array 1D transverse aperture quadrature with analytical-CDF binary edge refinement.
-      // 3 rays in open/dark (~90% of screen), 9 rays on shadow edges — zero register spills and sub-8-bit smooth penumbras.
-      float sampleSoftFogVis(vec2 eyeCenter, ivec2 eyeCell, vec2 dest, ivec2 fogDims, int refineSteps, bool turfOnly, bool softMovable) {
-        vec2 toDest = dest - eyeCenter;
-        float dist = length(toDest);
+      `      // Analytic 1D polar shadow map lookup (2048x2 RGBA8 = 4096 bins in dst):
+      // RG = 16-bit solid wall front-edge distance, BA = 16-bit movable-opaque exit-edge distance.
+      // movMode: 0 = hard block at d_mov (walls), 1 = soft 0.24-tile penumbra behind d_mov (open floor),
+      //          2 = center-ray check against prior movable occluders (movable-opaque cells).
+      float evalPolarVis(vec2 eyeCenter, vec2 pt, int movMode) {
+        vec2 d = pt - eyeCenter;
+        float dist = length(d);
         if (dist < 1e-4) return 1.0;
-        vec2 perp = vec2(-toDest.y, toDest.x) * (0.34 / dist);
-
-        float v0 = traceFogRay(eyeApertureOrigin(eyeCenter, eyeCell, fogDims, perp * -0.96, turfOnly), dest, fogDims, turfOnly, softMovable);
-        float v2 = traceFogRay(eyeCenter, dest, fogDims, turfOnly, softMovable);
-        float v4 = traceFogRay(eyeApertureOrigin(eyeCenter, eyeCell, fogDims, perp *  0.96, turfOnly), dest, fogDims, turfOnly, softMovable);
-        if (v0 >= 0.999 && v2 >= 0.999 && v4 >= 0.999) return 1.0;
-        if (v0 <= 0.001 && v2 <= 0.001 && v4 <= 0.001) return 0.0;
-
-        float v1 = traceFogRay(eyeApertureOrigin(eyeCenter, eyeCell, fogDims, perp * -0.48, turfOnly), dest, fogDims, turfOnly, softMovable);
-        float v3 = traceFogRay(eyeApertureOrigin(eyeCenter, eyeCell, fogDims, perp *  0.48, turfOnly), dest, fogDims, turfOnly, softMovable);
-        float maxDev = max(max(abs(v0 - v2), abs(v4 - v2)), max(abs(v1 - v2), abs(v3 - v2)));
-        if (maxDev <= 0.025) {
-          return 0.06 * (v0 + v4) + 0.28 * (v1 + v3) + 0.32 * v2;
+        float ang = atan(d.y, d.x);
+        if (ang < 0.0) ang += 6.283185307;
+        float f = ang * (4096.0 / 6.283185307) - 0.5;
+        float halfBins = clamp((0.05 / max(dist, 0.45)) * (4096.0 / 6.283185307), 1.5, 14.0);
+        float scale = 64.0 / 65535.0;
+        float acc = 0.0;
+        float centerDm = 64.0;
+        for (int i = 0; i < 9; i++) {
+          float u = float(i - 4) * 0.25;
+          float w = (1.0 - 0.8 * u * u) * (1.0 / 6.0);
+          int k = int(floor(f + u * halfBins + 0.5)) & 4095;
+          vec4 p = texelFetch(dst, ivec2(k & 2047, k >> 11), 0);
+          float ds = (p.r * 65280.0 + p.g * 255.0) * scale;
+          float dm = (p.b * 65280.0 + p.a * 255.0) * scale;
+          if (i == 4) centerDm = dm;
+          float sv = 1.0 - smoothstep(ds - 0.015, ds + 0.025, dist);
+          if (movMode == 0) {
+            if (dist > dm - 0.015) {
+              sv = min(sv, 1.0 - smoothstep(dm - 0.015, dm + 0.025, dist));
+            }
+          } else if (movMode == 1) {
+            if (dist > dm) {
+              sv = min(sv, 1.0 - smoothstep(0.0, 0.24, dist - dm));
+            }
+          }
+          acc += w * sv;
         }
-
-        float visSum =
-          fogIntegrateSpan(eyeCenter, eyeCell, dest, fogDims, perp, turfOnly, softMovable, -1.0,  -0.48, v0, v1, refineSteps) +
-          fogIntegrateSpan(eyeCenter, eyeCell, dest, fogDims, perp, turfOnly, softMovable, -0.48,  0.0,  v1, v2, refineSteps) +
-          fogIntegrateSpan(eyeCenter, eyeCell, dest, fogDims, perp, turfOnly, softMovable,  0.0,   0.48, v2, v3, refineSteps) +
-          fogIntegrateSpan(eyeCenter, eyeCell, dest, fogDims, perp, turfOnly, softMovable,  0.48,  1.0,  v3, v4, refineSteps);
-        return clamp(visSum, 0.0, 1.0);
+        if (movMode == 2 && dist > centerDm + 0.05) {
+          acc = min(acc, 1.0 - smoothstep(0.05, 0.25, dist - centerDm));
+        }
+        return clamp(acc, 0.0, 1.0);
       }
       void main() {
           int fogMode = int(filterParams1.z);
@@ -809,13 +711,11 @@ export class GLCompositor implements GPUBackend {
             }
           } else {
             ivec2 fogDims = ivec2(int(filterParams1.x), int(filterParams1.y));
-            int refineSteps = clamp(int(filterParams1.w), 2, 4);
-            int wallRefineSteps = min(refineSteps, 3);
             vec2 fdims = sourceBounds.x > 0.0 && sourceBounds.y > 0.0 ? sourceBounds.xy : vec2(textureSize(src, 0));
             vec2 gridPos = (uv * fdims - filterParams0.zw) / 32.0;
             ivec2 targetCell = clamp(ivec2(floor(gridPos)), ivec2(0), fogDims - ivec2(1));
             vec2 eyeCenter = filterParams0.xy;
-            vec4 tCellData = texelFetch(dst, targetCell, 0);
+            vec4 tCellData = texelFetch(src, targetCell, 0);
             bool targetOpaque = tCellData.r > 0.5;
             bool targetTurfOpaque = tCellData.g > 0.5;
 
@@ -830,51 +730,40 @@ export class GLCompositor implements GPUBackend {
               ivec2 nyCell = targetCell + ivec2(0, sy);
               bool nxInBounds = sx != 0 && nxCell.x >= 0 && nxCell.x < fogDims.x;
               bool nyInBounds = sy != 0 && nyCell.y >= 0 && nyCell.y < fogDims.y;
-              vec4 nxData = nxInBounds ? texelFetch(dst, nxCell, 0) : vec4(1.0);
-              vec4 nyData = nyInBounds ? texelFetch(dst, nyCell, 0) : vec4(1.0);
+              vec4 nxData = nxInBounds ? texelFetch(src, nxCell, 0) : vec4(1.0);
+              vec4 nyData = nyInBounds ? texelFetch(src, nyCell, 0) : vec4(1.0);
               bool openX = nxInBounds && nxData.g <= 0.5;
               bool openY = nyInBounds && nyData.g <= 0.5;
-              bool hasClearFace = (openX && nxData.r <= 0.5) || (openY && nyData.r <= 0.5);
+              bool nxBlocked = nxData.r > 0.5 && (nxCell.x != eyeCell.x || nxCell.y != eyeCell.y);
+              bool nyBlocked = nyData.r > 0.5 && (nyCell.x != eyeCell.x || nyCell.y != eyeCell.y);
+              bool hasClearFace = (openX && !nxBlocked) || (openY && !nyBlocked);
               float wVis = 0.0;
-              bool tracedGridPos = false;
-              if (openX) {
-                if (nxData.r > 0.5) {
-                  tracedGridPos = true;
-                  wVis = sampleSoftFogVis(eyeCenter, eyeCell, gridPos, fogDims, wallRefineSteps, false, false);
-                } else {
-                  float fx = float(targetCell.x) + (sx < 0 ? -0.02 : 1.02);
-                  float fy = clamp(gridPos.y, float(targetCell.y) + 0.05, float(targetCell.y) + 0.95);
-                  wVis = sampleSoftFogVis(eyeCenter, eyeCell, vec2(fx, fy), fogDims, wallRefineSteps, false, false);
-                }
+              if (openX && !nxBlocked) {
+                float fx = float(targetCell.x) + (sx < 0 ? -0.06 : 1.06);
+                float fy = clamp(gridPos.y, float(targetCell.y) + 0.05, float(targetCell.y) + 0.95);
+                wVis = evalPolarVis(eyeCenter, vec2(fx, fy), 0);
               }
-              if (openY && wVis < 0.999) {
-                if (nyData.r > 0.5) {
-                  if (!tracedGridPos) {
-                    wVis = max(wVis, sampleSoftFogVis(eyeCenter, eyeCell, gridPos, fogDims, wallRefineSteps, false, false));
-                  }
-                } else {
-                  float fx = clamp(gridPos.x, float(targetCell.x) + 0.05, float(targetCell.x) + 0.95);
-                  float fy = float(targetCell.y) + (sy < 0 ? -0.02 : 1.02);
-                  wVis = max(wVis, sampleSoftFogVis(eyeCenter, eyeCell, vec2(fx, fy), fogDims, wallRefineSteps, false, false));
-                }
+              if (openY && !nyBlocked && wVis < 0.999) {
+                float fx = clamp(gridPos.x, float(targetCell.x) + 0.05, float(targetCell.x) + 0.95);
+                float fy = float(targetCell.y) + (sy < 0 ? -0.06 : 1.06);
+                wVis = max(wVis, evalPolarVis(eyeCenter, vec2(fx, fy), 0));
               }
               if (!hasClearFace && sx != 0 && sy != 0 && wVis < 0.999) {
                 ivec2 dCell = targetCell + ivec2(sx, sy);
                 if (dCell.x >= 0 && dCell.x < fogDims.x && dCell.y >= 0 && dCell.y < fogDims.y) {
-                  vec4 dData = texelFetch(dst, dCell, 0);
-                  if (dData.r <= 0.5 && dData.g <= 0.5) {
-                    float fx = float(targetCell.x) + (sx < 0 ? -0.02 : 1.02);
-                    float fy = float(targetCell.y) + (sy < 0 ? -0.02 : 1.02);
-                    float diagVis = sampleSoftFogVis(eyeCenter, eyeCell, vec2(fx, fy), fogDims, wallRefineSteps, false, false);
-                    wVis = max(wVis, diagVis);
+                  vec4 dData = texelFetch(src, dCell, 0);
+                  if (dData.g <= 0.5 && (dData.r <= 0.5 || (dCell.x == eyeCell.x && dCell.y == eyeCell.y))) {
+                    float fx = float(targetCell.x) + (sx < 0 ? -0.06 : 1.06);
+                    float fy = float(targetCell.y) + (sy < 0 ? -0.06 : 1.06);
+                    wVis = max(wVis, evalPolarVis(eyeCenter, vec2(fx, fy), 0));
                   }
                 }
               }
               rawVis = wVis;
             } else if (targetOpaque) {
-              rawVis = sampleSoftFogVis(eyeCenter, eyeCell, gridPos, fogDims, refineSteps, true, false);
+              rawVis = evalPolarVis(eyeCenter, gridPos, 2);
             } else {
-              rawVis = sampleSoftFogVis(eyeCenter, eyeCell, gridPos, fogDims, refineSteps, false, true);
+              rawVis = evalPolarVis(eyeCenter, gridPos, 1);
             }
             float vis = mix(rawVis, smoothstep(0.0, 1.0, rawVis), 0.35);
             result = vec4(vis, vis, vis, 1.0);
@@ -1291,6 +1180,11 @@ export class GLCompositor implements GPUBackend {
       this.destroy(this.fogVisSurface);
       this.fogVisSurface = undefined;
       this.fogVisKey = '';
+    }
+    if (this.fogPolarSurface) {
+      this.destroy(this.fogPolarSurface);
+      this.fogPolarSurface = undefined;
+      this.fogPolarKey = '';
     }
     for (const post of this.ultraPrograms.values()) this.gl.deleteProgram(post.program);
     this.gl.deleteShader(this.postVertex);
@@ -2072,10 +1966,7 @@ export class GLCompositor implements GPUBackend {
     const gl = this.gl;
     const logicalW = fog.logicalWidth ?? source.width;
     const logicalH = fog.logicalHeight ?? source.height;
-    const isDiscrete = this.gpuInfo.tier === 'discrete';
-    const baseScale = isDiscrete ? 0.625 : 0.5;
-    const maxDim = isDiscrete ? 640 : 512;
-    const maskScale = Math.min(baseScale, maxDim / Math.max(1, logicalW, logicalH));
+    const maskScale = Math.min(1.0, 1024 / Math.max(1, logicalW, logicalH));
     const maskW = Math.max(1, Math.round(logicalW * maskScale));
     const maskH = Math.max(1, Math.round(logicalH * maskScale));
     if (!this.fogVisSurface || this.fogVisSurface.width !== maskW || this.fogVisSurface.height !== maskH) {
@@ -2083,18 +1974,32 @@ export class GLCompositor implements GPUBackend {
       this.fogVisSurface = this.create(maskW, maskH);
       this.fogVisKey = '';
     }
+    if (!this.fogPolarSurface) {
+      this.fogPolarSurface = this.create(FOG_POLAR_W, FOG_POLAR_H);
+      this.fogPolarBuf.fill(255);
+      this.upload(this.fogPolarSurface, this.fogPolarBuf);
+      this.fogPolarKey = '';
+    }
     const padY = fog.padY ?? fog.padPx;
+    const nextPolarKey = fog.gridVersion
+      ? `${fog.gridVersion}|${fog.cols}x${fog.rows}|${fog.eyeX.toFixed(4)},${fog.eyeY.toFixed(4)}`
+      : '';
     const nextVisKey = fog.gridVersion
-      ? `${fog.gridVersion}|${maskW}x${maskH}|${logicalW}x${logicalH}|${fog.cols}x${fog.rows}|${fog.mode}|${fog.eyeX.toFixed(4)},${fog.eyeY.toFixed(4)}|${fog.padPx.toFixed(2)},${padY.toFixed(2)}`
+      ? `${nextPolarKey}|${maskW}x${maskH}|${logicalW}x${logicalH}|${fog.mode}|${fog.padPx.toFixed(2)},${padY.toFixed(2)}`
       : '';
     this.useComposite(2);
     gl.uniform4f(this.uniforms.sourceBounds, logicalW, logicalH, 0, 0);
     gl.uniform4f(this.uniforms.filterParams0, fog.eyeX, fog.eyeY, fog.padPx, padY);
-    gl.uniform4f(this.uniforms.filterParams1, fog.cols, fog.rows, fog.mode, 4);
+    gl.uniform4f(this.uniforms.filterParams1, fog.cols, fog.rows, fog.mode, 0);
     gl.uniform1i(this.uniforms.preserveTransparent, 1);
-    // Pass 1: trace deterministic noise-free visibility mask (skipped when grid & camera are unchanged).
+    // Pass 1: evaluate analytic 1D polar visibility mask (skipped when grid & camera are unchanged).
     if (!nextVisKey || this.fogVisKey !== nextVisKey) {
-      this.draw(this.fogVisSurface, source as GLSurface, fog.grid as GLSurface, 19, 0, 0, 0, 1, undefined);
+      if (fog.gridPixels && (!nextPolarKey || this.fogPolarKey !== nextPolarKey)) {
+        buildFogPolarMap(fog.gridPixels, fog.cols, fog.rows, fog.eyeX, fog.eyeY, this.fogPolarBuf);
+        this.upload(this.fogPolarSurface, this.fogPolarBuf);
+        this.fogPolarKey = nextPolarKey;
+      }
+      this.draw(this.fogVisSurface, fog.grid as GLSurface, this.fogPolarSurface, 19, 0, 0, 0, 1, undefined);
       this.fogVisKey = nextVisKey;
     }
     // Pass 2: smoothstep-UV bilinear upsample of the visibility mask over the full-res world plate.

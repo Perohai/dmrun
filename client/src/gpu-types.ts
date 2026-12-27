@@ -178,6 +178,7 @@ export const ultraEntry = {
 
 export interface GPUFogSpec {
   grid: GPUSurface;
+  gridPixels?: Uint8Array;
   gridVersion?: string;
   eyeX: number;
   eyeY: number;

@@ -620,6 +620,7 @@ class Game extends InGameShellController {
   private shadeGeometry?: { key: string; cells: (ReturnType<typeof sightShadeCells>[number] & { memory?: RememberedSurface })[] };
   private shadeLights?: { view: ViewMsg; tones: Int8Array; key: string };
   private fogGridSurface?: GPUSurface;
+  private fogGridPixels?: Uint8Array;
   private fogGridKey = '';
   /** The object under the pointer (MouseEntered/MouseExited/MouseMove). */
   private hovered = 0;
@@ -4271,6 +4272,7 @@ class Game extends InGameShellController {
     if (this.fogGridSurface) {
       this.gpu?.destroy(this.fogGridSurface);
       this.fogGridSurface = undefined;
+      this.fogGridPixels = undefined;
       this.fogGridKey = '';
     }
     this.gpuGraph?.dispose();
@@ -4360,10 +4362,11 @@ class Game extends InGameShellController {
       backend.dispose();
       return false;
     }
-    const { gpuGraph: graph, gpuTextures: textures, gpuSize: size, fogGridSurface: oldFogSurface, fogGridKey: oldFogKey } = this;
+    const { gpuGraph: graph, gpuTextures: textures, gpuSize: size, fogGridSurface: oldFogSurface, fogGridPixels: oldFogPixels, fogGridKey: oldFogKey } = this;
     this.gpuGraph = null;
     this.gpuTextures = null;
     this.fogGridSurface = undefined;
+    this.fogGridPixels = undefined;
     this.fogGridKey = '';
     let presented = false;
     try {
@@ -4389,6 +4392,7 @@ class Game extends InGameShellController {
     this.gpuTextures = textures;
     this.gpuSize = size;
     this.fogGridSurface = oldFogSurface;
+    this.fogGridPixels = oldFogPixels;
     this.fogGridKey = oldFogKey;
     return false;
   }
@@ -6169,6 +6173,7 @@ class Game extends InGameShellController {
             if (gpuFogActive && curView && srcId === fogPlateId && !os && this.fogGridSurface) {
               fog = {
                 grid: this.fogGridSurface,
+                gridPixels: this.fogGridPixels,
                 gridVersion: this.fogGridKey,
                 eyeX: fogEyeX,
                 eyeY: fogEyeY,
@@ -6490,12 +6495,14 @@ class Game extends InGameShellController {
         if (!this.fogGridSurface || this.fogGridSurface.width !== cols || this.fogGridSurface.height !== rows) {
           if (this.fogGridSurface) gpu.destroy(this.fogGridSurface);
           this.fogGridSurface = gpu.create(cols, rows);
+          this.fogGridPixels = undefined;
           this.fogGridKey = '';
         }
         if (this.fogGridKey !== nextFogKey) {
           const gridPixels = buildFogGrid(curView.sightOpaque ? curView : {...curView, sightOpaque:curView.sightSolidOpaque ?? curView.sightTurfOpaque});
           if (gridPixels) {
             gpu.upload(this.fogGridSurface, gridPixels);
+            this.fogGridPixels = gridPixels;
             this.fogGridKey = nextFogKey;
           }
         }

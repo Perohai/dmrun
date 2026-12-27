@@ -954,7 +954,9 @@ pub fn is_full_xray(flags: u32) -> bool {
         || (flags & (SEE_MOBS | SEE_OBJS | SEE_TURFS)) == (SEE_MOBS | SEE_OBJS | SEE_TURFS)
 }
 
-pub use dmrun_client_core::scene_math::{FogGrid, build_fog_grid};
+pub use dmrun_client_core::scene_math::{
+    FOG_POLAR_BINS, FOG_POLAR_H, FOG_POLAR_W, FogGrid, build_fog_grid, build_fog_polar_map,
+};
 
 /// Pixel-accurate hit-testing result.
 #[derive(Debug, Clone, PartialEq)]

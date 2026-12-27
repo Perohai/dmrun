@@ -1127,293 +1127,61 @@ fn fs_present_stage(in: QuadOut) -> @location(0) vec4<f32> {
     return vec4<f32>(c.rgb, 1.0);
 }
 
-fn trace_fog_ray(eye_center: vec2<f32>, dest: vec2<f32>, fog_dims: vec2<i32>, turf_only: bool) -> f32 {
-    let box_min = vec2<f32>(0.001, 0.001);
-    let box_max = vec2<f32>(fog_dims) - vec2<f32>(0.001, 0.001);
-    let orig = clamp(eye_center, box_min, box_max);
-    let seg = dest - orig;
-    let tx = select(
-        1.0,
-        select((box_min.x - orig.x) / seg.x, (box_max.x - orig.x) / seg.x, seg.x > 0.0),
-        abs(seg.x) > 1e-5,
-    );
-    let ty = select(
-        1.0,
-        select((box_min.y - orig.y) / seg.y, (box_max.y - orig.y) / seg.y, seg.y > 0.0),
-        abs(seg.y) > 1e-5,
-    );
-    let t_exit = clamp(min(1.0, min(tx, ty)), 0.0, 1.0);
-    let clipped_dest = clamp(orig + seg * t_exit, box_min, box_max);
-    let stop_cell = clamp(vec2<i32>(floor(clipped_dest)), vec2<i32>(0), fog_dims - vec2<i32>(1));
-    var cell = vec2<i32>(floor(orig));
-    let d = clipped_dest - orig;
-    let ray_len = length(d);
-    let step_dir = vec2<i32>(select(-1, 1, d.x >= 0.0), select(-1, 1, d.y >= 0.0));
-    let inv_d = vec2<f32>(
-        select(1e6, 1.0 / d.x, abs(d.x) > 1e-5),
-        select(1e6, 1.0 / d.y, abs(d.y) > 1e-5),
-    );
-    let t_delta = abs(inv_d);
-    let next_edge = vec2<f32>(
-        select(f32(cell.x), f32(cell.x + 1), d.x >= 0.0),
-        select(f32(cell.y), f32(cell.y + 1), d.y >= 0.0),
-    );
-    var t_max = vec2<f32>(
-        select(1e6, abs((next_edge.x - orig.x) * inv_d.x), abs(d.x) > 1e-5),
-        select(1e6, abs((next_edge.y - orig.y) * inv_d.y), abs(d.y) > 1e-5),
-    );
-    var blocked = false;
-    var t_cur = 0.0;
-    var has_mov_hit = false;
-    var mov_exit_t = 0.0;
-
-    // Runtime-bounded DDA step cap (`W + H` strictly exceeds max grid crossings `(W-1)+(H-1)`)
-    // so DX12 FXC SM 5.1 never attempts to unroll the 64-step ray marcher.
-    let max_steps = min(64, max(fog_dims.x + fog_dims.y, 1));
-    for (var s: i32 = 0; s < max_steps; s = s + 1) {
-        if (cell.x == stop_cell.x && cell.y == stop_cell.y) {
-            break;
+/// Analytic 1D polar shadow map lookup (2048x2 RGBA8 = 4096 bins in `aux_tex`):
+/// RG = 16-bit nearest solid wall front-edge distance, BA = 16-bit movable-opaque exit-edge distance.
+/// `mov_mode`: 0 = hard block at d_mov (walls), 1 = soft 0.24-tile penumbra behind d_mov (open floor),
+///             2 = center-ray check against prior movable occluders (movable-opaque cells).
+fn eval_polar_vis(eye_center: vec2<f32>, pt: vec2<f32>, mov_mode: i32) -> f32 {
+    let d = pt - eye_center;
+    let dist = length(d);
+    if (dist < 1e-4) {
+        return 1.0;
+    }
+    var ang = atan2(d.y, d.x);
+    if (ang < 0.0) {
+        ang = ang + 6.283185307;
+    }
+    let f = ang * (4096.0 / 6.283185307) - 0.5;
+    let half_bins = clamp((0.05 / max(dist, 0.45)) * (4096.0 / 6.283185307), 1.5, 14.0);
+    let scale = 64.0 / 65535.0;
+    var acc = 0.0;
+    var center_dm = 64.0;
+    for (var i: i32 = 0; i < 9; i = i + 1) {
+        let u = f32(i - 4) * 0.25;
+        let w = (1.0 - 0.8 * u * u) * (1.0 / 6.0);
+        let k = i32(round(f + u * half_bins)) & 4095;
+        let p = textureLoad(aux_tex, vec2<i32>(k & 2047, k >> 11), 0);
+        let ds = (p.r * 65280.0 + p.g * 255.0) * scale;
+        let dm = (p.b * 65280.0 + p.a * 255.0) * scale;
+        if (i == 4) {
+            center_dm = dm;
         }
-        if (cell.x < 0 || cell.y < 0 || cell.x >= fog_dims.x || cell.y >= fog_dims.y) {
-            break;
-        }
-        if (s > 0) {
-            let cell_tex = textureLoad(aux_tex, cell, 0);
-            if (cell_tex.g > 0.5) {
-                blocked = true;
-                break;
+        var sv = 1.0 - smoothstep(ds - 0.015, ds + 0.025, dist);
+        if (mov_mode == 0) {
+            if (dist > dm - 0.015) {
+                sv = min(sv, 1.0 - smoothstep(dm - 0.015, dm + 0.025, dist));
             }
-            if (!turf_only) {
-                if (has_mov_hit && (t_cur - mov_exit_t) * ray_len >= 0.95) {
-                    blocked = true;
-                    break;
-                }
-                if (cell_tex.r > 0.5) {
-                    has_mov_hit = true;
-                    mov_exit_t = min(1.0, min(t_max.x, t_max.y));
-                }
+        } else if (mov_mode == 1) {
+            if (dist > dm) {
+                sv = min(sv, 1.0 - smoothstep(0.0, 0.24, dist - dm));
             }
         }
-        if (t_max.x >= 1.0 && t_max.y >= 1.0) {
-            break;
-        }
-        if (t_max.x < t_max.y) {
-            t_cur = t_max.x;
-            t_max.x = t_max.x + t_delta.x;
-            cell.x = cell.x + step_dir.x;
-        } else {
-            t_cur = t_max.y;
-            t_max.y = t_max.y + t_delta.y;
-            cell.y = cell.y + step_dir.y;
-        }
+        acc = acc + w * sv;
     }
-    var out_vis = 1.0;
-    if (blocked) {
-        out_vis = 0.0;
-    } else if (has_mov_hit) {
-        let dist_behind = max(0.0, (1.0 - mov_exit_t) * ray_len);
-        out_vis = 1.0 - smoothstep(0.0, 0.95, dist_behind);
+    if (mov_mode == 2 && dist > center_dm + 0.05) {
+        acc = min(acc, 1.0 - smoothstep(0.05, 0.25, dist - center_dm));
     }
-    return out_vis;
+    return clamp(acc, 0.0, 1.0);
 }
 
-fn eye_aperture_origin(
-    eye_center: vec2<f32>,
-    eye_cell: vec2<i32>,
-    fog_dims: vec2<i32>,
-    offset: vec2<f32>,
-    turf_only: bool,
-) -> vec2<f32> {
-    let box_min = vec2<f32>(0.001, 0.001);
-    let box_max = vec2<f32>(fog_dims) - vec2<f32>(0.001, 0.001);
-    var p = clamp(eye_center + offset, box_min, box_max);
-    let c = clamp(vec2<i32>(floor(p)), vec2<i32>(0), fog_dims - vec2<i32>(1));
-    let cell_min = min(eye_center, vec2<f32>(eye_cell) + vec2<f32>(0.02, 0.02));
-    let cell_max = max(eye_center, vec2<f32>(eye_cell) + vec2<f32>(0.98, 0.98));
-    var block_x = false;
-    var block_y = false;
-    if (c.x != eye_cell.x) {
-        let cx_val = textureLoad(aux_tex, vec2<i32>(c.x, eye_cell.y), 0);
-        if (select(cx_val.r, cx_val.g, turf_only) > 0.5) {
-            p.x = clamp(p.x, cell_min.x, cell_max.x);
-            block_x = true;
-        }
-    }
-    if (c.y != eye_cell.y) {
-        let cy_val = textureLoad(aux_tex, vec2<i32>(eye_cell.x, c.y), 0);
-        if (select(cy_val.r, cy_val.g, turf_only) > 0.5) {
-            p.y = clamp(p.y, cell_min.y, cell_max.y);
-            block_y = true;
-        }
-    }
-    let c2 = clamp(vec2<i32>(floor(p)), vec2<i32>(0), fog_dims - vec2<i32>(1));
-    if (c2.x != eye_cell.x || c2.y != eye_cell.y) {
-        let c_val = textureLoad(aux_tex, c2, 0);
-        if (select(c_val.r, c_val.g, turf_only) > 0.5) {
-            p = select(eye_center, clamp(p, cell_min, cell_max), !block_x && !block_y);
-        }
-    }
-    return p;
-}
-
-/// Exact CDF of C1 parabolic bell kernel W(u) = 0.75 * (1 - u^2) on u in [-1, +1].
-fn fog_bell_cdf(u: f32) -> f32 {
-    let t = clamp(0.5 * u + 0.5, 0.0, 1.0);
-    return t * t * (3.0 - 2.0 * t);
-}
-
-/// Deterministic, noise-free, zero-array 1D transverse aperture quadrature with analytical-CDF binary edge refinement.
-/// Unified single-call-site state machine (`trace_fog_ray` and `eye_aperture_origin` each appear ONCE)
-/// so DX12 FXC SM 5.1 compiles `fs_fog_vis_mask` / `fs_fog_of_war` in milliseconds instead of exploding
-/// into 100+ inlined copies of the 64-step DDA loop.
-/// 3 rays in open/dark (~90% of screen), 9 rays on shadow edges — zero register spills and sub-8-bit smooth penumbras.
-fn sample_soft_fog_vis(
-    eye_center: vec2<f32>,
-    eye_cell: vec2<i32>,
-    dest: vec2<f32>,
-    fog_dims: vec2<i32>,
-    refine_steps: i32,
-    turf_only: bool,
-) -> f32 {
-    let to_dest = dest - eye_center;
-    let dist = length(to_dest);
-    var result = 1.0;
-    if (dist >= 1e-4) {
-        let perp = vec2<f32>(-to_dest.y, to_dest.x) * (0.34 / dist);
-
-        var v0 = 0.0;
-        var v1 = 0.0;
-        var v2 = 0.0;
-        var v3 = 0.0;
-        var v4 = 0.0;
-
-        // Unified state machine (single syntactic `trace_fog_ray` call site, single exit):
-        //   phase == 0: base probes step 0..4 (-0.96, 0.0, +0.96, -0.48, +0.48) with 3-ray & 5-ray early-outs
-        //   phase == 1: adaptive binary edge refinement across the 4 spans [-1,-0.48], [-0.48,0], [0,0.48], [0.48,1]
-        var phase: i32 = 0;
-        var step: i32 = 0;
-        var span_idx: i32 = 0;
-        var span_step: i32 = -1;
-        var a = 0.0;
-        var b = 0.0;
-        var va = 0.0;
-        var vb = 0.0;
-        var fa = 0.0;
-        var fb = 0.0;
-        var vis_sum = 0.0;
-
-        // Runtime-bounded iteration cap (5 base probes + 4 span transitions + 4 * refine_steps + 1 exit)
-        // guarded by a uniform term so FXC SM 5.1 emits a real hardware loop instead of unrolling.
-        let max_iters = 10 + 4 * max(refine_steps, 0) + select(0, 1, post.p1.w < 0.0);
-        for (var ray_iter: i32 = 0; ray_iter < max_iters; ray_iter = ray_iter + 1) {
-            var sample_u = 0.0;
-            var use_center_origin = false;
-
-            if (phase == 0) {
-                let u01 = select(-0.96, 0.0, step == 1);
-                let u23 = select(0.96, -0.48, step == 3);
-                sample_u = select(select(u01, u23, step >= 2), 0.48, step >= 4);
-                use_center_origin = step == 1;
-            } else {
-                if (span_step < 0) {
-                    if (span_idx >= 4) {
-                        result = clamp(vis_sum, 0.0, 1.0);
-                        break;
-                    }
-                    let s_lo = select(
-                        vec4<f32>(-1.0, -0.48, v0, v1),
-                        vec4<f32>(-0.48, 0.0, v1, v2),
-                        span_idx == 1,
-                    );
-                    let s_hi = select(
-                        vec4<f32>(0.0, 0.48, v2, v3),
-                        vec4<f32>(0.48, 1.0, v3, v4),
-                        span_idx >= 3,
-                    );
-                    let sp = select(s_lo, s_hi, span_idx >= 2);
-                    a = sp.x;
-                    b = sp.y;
-                    va = sp.z;
-                    vb = sp.w;
-                    fa = fog_bell_cdf(a);
-                    fb = fog_bell_cdf(b);
-                    if (abs(va - vb) <= 0.03 || refine_steps <= 0) {
-                        vis_sum = vis_sum + (fb - fa) * 0.5 * (va + vb);
-                        span_idx = span_idx + 1;
-                        continue;
-                    }
-                    span_step = 0;
-                }
-                sample_u = 0.5 * (a + b);
-            }
-
-            // Single syntactic `eye_aperture_origin` + `trace_fog_ray` call site for the entire FoW shader.
-            var orig = eye_center;
-            if (!use_center_origin) {
-                orig = eye_aperture_origin(eye_center, eye_cell, fog_dims, perp * sample_u, turf_only);
-            }
-            let vr = trace_fog_ray(orig, dest, fog_dims, turf_only);
-
-            if (phase == 0) {
-                v0 = select(v0, vr, step == 0);
-                v2 = select(v2, vr, step == 1);
-                v4 = select(v4, vr, step == 2);
-                v1 = select(v1, vr, step == 3);
-                v3 = select(v3, vr, step == 4);
-                if (step == 2) {
-                    if (v0 >= 0.999 && v2 >= 0.999 && v4 >= 0.999) {
-                        result = 1.0;
-                        break;
-                    }
-                    if (v0 <= 0.001 && v2 <= 0.001 && v4 <= 0.001) {
-                        result = 0.0;
-                        break;
-                    }
-                } else if (step == 4) {
-                    let max_dev = max(max(abs(v0 - v2), abs(v4 - v2)), max(abs(v1 - v2), abs(v3 - v2)));
-                    if (max_dev <= 0.025) {
-                        result = 0.06 * (v0 + v4) + 0.28 * (v1 + v3) + 0.32 * v2;
-                        break;
-                    }
-                    phase = 1;
-                    span_idx = 0;
-                    span_step = -1;
-                }
-                step = step + 1;
-            } else {
-                let fm = fog_bell_cdf(sample_u);
-                let go_left = abs(vr - va) <= abs(vb - vr);
-                vis_sum = vis_sum + select(
-                    (fb - fm) * 0.5 * (vr + vb),
-                    (fm - fa) * 0.5 * (va + vr),
-                    go_left,
-                );
-                a = select(a, sample_u, go_left);
-                fa = select(fa, fm, go_left);
-                va = select(va, vr, go_left);
-                b = select(sample_u, b, go_left);
-                fb = select(fm, fb, go_left);
-                vb = select(vr, vb, go_left);
-                span_step = span_step + 1;
-                if (span_step >= refine_steps) {
-                    vis_sum = vis_sum + (fb - fa) * 0.5 * (va + vb);
-                    span_idx = span_idx + 1;
-                    span_step = -1;
-                }
-            }
-        }
-    }
-    return result;
-}
-
-fn eval_fog_soft_visibility(in_uv: vec2<f32>, open_refine: i32, wall_refine: i32) -> f32 {
+fn eval_fog_soft_visibility(in_uv: vec2<f32>) -> f32 {
     let fog_dims = max(vec2<i32>(i32(post.p0.z + 0.5), i32(post.p0.w + 0.5)), vec2<i32>(1));
     let tile_px = max(post.p1.y, 1.0);
 
     let logical_pos = vec2<f32>(in_uv.x * post.logical_size.x, (1.0 - in_uv.y) * post.logical_size.y);
     let grid_pos = (logical_pos - post.offset_xy) / tile_px;
     let target_cell = clamp(vec2<i32>(floor(grid_pos)), vec2<i32>(0), fog_dims - vec2<i32>(1));
-    let cell_data = textureLoad(aux_tex, target_cell, 0);
+    let cell_data = textureLoad(src_tex, target_cell, 0);
     let target_opaque = cell_data.r > 0.5;
     let target_turf_opaque = cell_data.g > 0.5;
     let target_movable_opaque = target_opaque && !target_turf_opaque;
@@ -1426,22 +1194,17 @@ fn eval_fog_soft_visibility(in_uv: vec2<f32>, open_refine: i32, wall_refine: i32
     var pt0 = grid_pos;
     var pt1 = grid_pos;
     var pt2 = grid_pos;
-    var refine_steps = open_refine;
-    var turf_only = false;
+    var mov_mode: i32 = 1;
 
     if (target_cell.x == eye_cell.x && target_cell.y == eye_cell.y) {
         raw_vis = 1.0;
     } else if (target_movable_opaque) {
-        // Movable-opaque cells (smoke, closed airlocks, shutters): trace LOS against
-        // solid turf walls only (`G > 0.5`) so spreading smoke cloud interiors are never
-        // blackened by their own front tiles, while smoke behind solid walls stays hidden.
+        // Movable-opaque cells (smoke, closed airlocks, shutters): stay lit unless behind a solid wall or prior movable occluder.
         point_count = 1;
         pt0 = grid_pos;
-        refine_steps = open_refine;
-        turf_only = true;
+        mov_mode = 2;
     } else if (target_turf_opaque) {
-        refine_steps = wall_refine;
-        turf_only = false;
+        mov_mode = 0;
         let sx = select(
             select(0, 1, eye_center.x >= f32(target_cell.x + 1)),
             -1,
@@ -1458,56 +1221,41 @@ fn eval_fog_soft_visibility(in_uv: vec2<f32>, open_refine: i32, wall_refine: i32
         let ny_in_bounds = sy != 0 && ny_cell.y >= 0 && ny_cell.y < fog_dims.y;
         var nx_data = vec4<f32>(1.0);
         if (nx_in_bounds) {
-            nx_data = textureLoad(aux_tex, nx_cell, 0);
+            nx_data = textureLoad(src_tex, nx_cell, 0);
         }
         var ny_data = vec4<f32>(1.0);
         if (ny_in_bounds) {
-            ny_data = textureLoad(aux_tex, ny_cell, 0);
+            ny_data = textureLoad(src_tex, ny_cell, 0);
         }
         let open_x = nx_in_bounds && nx_data.g <= 0.5;
         let open_y = ny_in_bounds && ny_data.g <= 0.5;
-        let has_clear_face = (open_x && nx_data.r <= 0.5) || (open_y && ny_data.r <= 0.5);
-        var traced_grid_pos = false;
-        if (open_x) {
-            var cand_x = grid_pos;
-            if (nx_data.r > 0.5) {
-                traced_grid_pos = true;
-            } else {
-                let fx = f32(target_cell.x) + select(1.02, -0.02, sx < 0);
-                let fy = clamp(grid_pos.y, f32(target_cell.y) + 0.05, f32(target_cell.y) + 0.95);
-                cand_x = vec2<f32>(fx, fy);
-            }
-            pt0 = cand_x;
+        let nx_blocked = nx_data.r > 0.5 && (nx_cell.x != eye_cell.x || nx_cell.y != eye_cell.y);
+        let ny_blocked = ny_data.r > 0.5 && (ny_cell.x != eye_cell.x || ny_cell.y != eye_cell.y);
+        let has_clear_face = (open_x && !nx_blocked) || (open_y && !ny_blocked);
+        if (open_x && !nx_blocked) {
+            let fx = f32(target_cell.x) + select(1.06, -0.06, sx < 0);
+            let fy = clamp(grid_pos.y, f32(target_cell.y) + 0.05, f32(target_cell.y) + 0.95);
+            pt0 = vec2<f32>(fx, fy);
             point_count = 1;
         }
-        if (open_y) {
-            var add_y = true;
-            var cand_y = grid_pos;
-            if (ny_data.r > 0.5) {
-                if (traced_grid_pos) {
-                    add_y = false;
-                }
+        if (open_y && !ny_blocked) {
+            let fx = clamp(grid_pos.x, f32(target_cell.x) + 0.05, f32(target_cell.x) + 0.95);
+            let fy = f32(target_cell.y) + select(1.06, -0.06, sy < 0);
+            let cand_y = vec2<f32>(fx, fy);
+            if (point_count == 0) {
+                pt0 = cand_y;
             } else {
-                let fx = clamp(grid_pos.x, f32(target_cell.x) + 0.05, f32(target_cell.x) + 0.95);
-                let fy = f32(target_cell.y) + select(1.02, -0.02, sy < 0);
-                cand_y = vec2<f32>(fx, fy);
+                pt1 = cand_y;
             }
-            if (add_y) {
-                if (point_count == 0) {
-                    pt0 = cand_y;
-                } else {
-                    pt1 = cand_y;
-                }
-                point_count = point_count + 1;
-            }
+            point_count = point_count + 1;
         }
         if (!has_clear_face && sx != 0 && sy != 0) {
             let d_cell = target_cell + vec2<i32>(sx, sy);
             if (d_cell.x >= 0 && d_cell.x < fog_dims.x && d_cell.y >= 0 && d_cell.y < fog_dims.y) {
-                let d_data = textureLoad(aux_tex, d_cell, 0);
-                if (d_data.r <= 0.5 && d_data.g <= 0.5) {
-                    let fx = f32(target_cell.x) + select(1.02, -0.02, sx < 0);
-                    let fy = f32(target_cell.y) + select(1.02, -0.02, sy < 0);
+                let d_data = textureLoad(src_tex, d_cell, 0);
+                if (d_data.g <= 0.5 && (d_data.r <= 0.5 || (d_cell.x == eye_cell.x && d_cell.y == eye_cell.y))) {
+                    let fx = f32(target_cell.x) + select(1.06, -0.06, sx < 0);
+                    let fy = f32(target_cell.y) + select(1.06, -0.06, sy < 0);
                     let cand_d = vec2<f32>(fx, fy);
                     if (point_count == 0) {
                         pt0 = cand_d;
@@ -1523,24 +1271,16 @@ fn eval_fog_soft_visibility(in_uv: vec2<f32>, open_refine: i32, wall_refine: i32
     } else {
         point_count = 1;
         pt0 = grid_pos;
-        refine_steps = open_refine;
-        turf_only = false;
+        mov_mode = 1;
     }
 
-    // Single syntactic `sample_soft_fog_vis` call site; runtime `point_count` prevents FXC unrolling.
+    // Single syntactic `eval_polar_vis` call site keeps DX12 FXC compilation instant.
     for (var p: i32 = 0; p < point_count; p = p + 1) {
         if (raw_vis >= 0.999) {
             break;
         }
         let dest = select(select(pt0, pt1, p == 1), pt2, p == 2);
-        let vis = sample_soft_fog_vis(
-            eye_center,
-            eye_cell,
-            dest,
-            fog_dims,
-            refine_steps,
-            turf_only,
-        );
+        let vis = eval_polar_vis(eye_center, dest, mov_mode);
         raw_vis = max(raw_vis, vis);
     }
 
@@ -1564,10 +1304,10 @@ fn shade_fog_pixel(base: vec4<f32>, soft_vis: f32, fog_mode: i32) -> vec4<f32> {
     return vec4<f32>(shaded_rgb, out_a);
 }
 
-/// Pass 2A: Compact tiered-res noise-free deterministic soft-ray visibility mask.
+/// Pass 2A: Full-logical-res (<=1024px) analytic 1D polar visibility mask (`src_tex` = FogGrid, `aux_tex` = 2048x2 FogPolar).
 @fragment
 fn fs_fog_vis_mask(in: QuadOut) -> @location(0) vec4<f32> {
-    let soft_vis = eval_fog_soft_visibility(in.uv, 4, 3);
+    let soft_vis = eval_fog_soft_visibility(in.uv);
     return vec4<f32>(soft_vis, soft_vis, soft_vis, 1.0);
 }
 
@@ -1588,12 +1328,12 @@ fn fs_fog_composite(in: QuadOut) -> @location(0) vec4<f32> {
     return shade_fog_pixel(base, soft_vis, fog_mode);
 }
 
-/// Single-pass DDA fog-of-war entry point (preserved for compatibility & shader verification).
+/// Preserved fog-of-war entry point (compatibility & shader entry-point verification).
 @fragment
 fn fs_fog_of_war(in: QuadOut) -> @location(0) vec4<f32> {
     let base = textureSample(src_tex, post_samp, in.uv);
     let fog_mode = i32(post.p1.x + 0.5);
-    let soft_vis = eval_fog_soft_visibility(in.uv, 4, 3);
+    let soft_vis = eval_fog_soft_visibility(in.uv);
     return shade_fog_pixel(base, soft_vis, fog_mode);
 }
 

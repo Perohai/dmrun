@@ -73,6 +73,150 @@ export function buildFogGrid(view: ViewMsg): Uint8Array | null {
   return out;
 }
 
+export const FOG_POLAR_BINS = 4096;
+export const FOG_POLAR_W = 2048;
+export const FOG_POLAR_H = 2;
+export const FOG_POLAR_MAX_DIST = 64.0;
+
+const FOG_TWO_PI = Math.PI * 2;
+const FOG_INV_TWO_PI_BINS = FOG_POLAR_BINS / FOG_TWO_PI;
+const FOG_DIST_TO_U16 = 65535 / FOG_POLAR_MAX_DIST;
+const FOG_POLAR_COS = new Float64Array(FOG_POLAR_BINS);
+const FOG_POLAR_SIN = new Float64Array(FOG_POLAR_BINS);
+for (let i = 0; i < FOG_POLAR_BINS; i++) {
+  const a = ((i + 0.5) * FOG_TWO_PI) / FOG_POLAR_BINS;
+  FOG_POLAR_COS[i] = Math.cos(a);
+  FOG_POLAR_SIN[i] = Math.sin(a);
+}
+const FOG_SOLID_SCRATCH = new Float32Array(FOG_POLAR_BINS);
+const FOG_MOV_SCRATCH = new Float32Array(FOG_POLAR_BINS);
+
+function rasterFogPolarSeg(
+  distArr: Float32Array,
+  isVertical: boolean,
+  fixedCoord: number,
+  spanA: number,
+  spanB: number,
+  ex: number,
+  ey: number,
+): void {
+  let x0: number, y0: number, x1: number, y1: number, numer: number;
+  if (isVertical) {
+    numer = fixedCoord - ex;
+    x0 = numer; y0 = spanA - ey;
+    x1 = numer; y1 = spanB - ey;
+  } else {
+    numer = fixedCoord - ey;
+    x0 = spanA - ex; y0 = numer;
+    x1 = spanB - ex; y1 = numer;
+  }
+  let a0 = Math.atan2(y0, x0);
+  if (a0 < 0) a0 += FOG_TWO_PI;
+  let a1 = Math.atan2(y1, x1);
+  if (a1 < 0) a1 += FOG_TWO_PI;
+  let diff = a1 - a0;
+  if (diff < 0) diff += FOG_TWO_PI;
+  if (diff > Math.PI) {
+    const tmp = a0;
+    a0 = a1;
+    a1 = tmp;
+    diff = FOG_TWO_PI - diff;
+  }
+  if (diff <= 1e-9) return;
+  const f0 = a0 * FOG_INV_TWO_PI_BINS;
+  const f1 = (a0 + diff) * FOG_INV_TWO_PI_BINS;
+  const b0 = Math.ceil(f0 - 0.5);
+  const b1 = Math.floor(f1 - 0.5);
+  const lut = isVertical ? FOG_POLAR_COS : FOG_POLAR_SIN;
+  for (let bi = b0; bi <= b1; bi++) {
+    const k = bi & (FOG_POLAR_BINS - 1);
+    const denom = lut[k];
+    if (numer * denom > 1e-7) {
+      const t = numer / denom;
+      if (t < distArr[k]) distArr[k] = t;
+    }
+  }
+}
+
+/** Build a 4096-bin (2048x2 RGBA8) analytic 1D polar shadow map around (eyeX, eyeY):
+ * RG = 16-bit nearest solid wall front-edge distance, BA = 16-bit nearest movable-opaque exit-edge distance. */
+export function buildFogPolarMap(
+  gridPixels: Uint8Array,
+  cols: number,
+  rows: number,
+  eyeX: number,
+  eyeY: number,
+  out = new Uint8Array(FOG_POLAR_BINS * 4),
+): Uint8Array {
+  FOG_SOLID_SCRATCH.fill(FOG_POLAR_MAX_DIST);
+  FOG_MOV_SCRATCH.fill(FOG_POLAR_MAX_DIST);
+  if (cols > 0 && rows > 0 && gridPixels.length >= cols * rows * 4) {
+    let ex = eyeX;
+    let ey = eyeY;
+    const inBoundsX = ex >= 0 && ex <= cols;
+    const inBoundsY = ey >= 0 && ey <= rows;
+    const eyeCellX = Math.max(0, Math.min(cols - 1, Math.floor(ex)));
+    const eyeCellY = Math.max(0, Math.min(rows - 1, Math.floor(ey)));
+    if (inBoundsX) {
+      const fracX = ex - eyeCellX;
+      if (fracX < 1e-4) ex = eyeCellX + 1e-4;
+      else if (fracX > 1 - 1e-4) ex = eyeCellX + 1 - 1e-4;
+    } else if (Math.abs(ex - Math.round(ex)) < 1e-4) {
+      ex += 1e-4;
+    }
+    if (inBoundsY) {
+      const fracY = ey - eyeCellY;
+      if (fracY < 1e-4) ey = eyeCellY + 1e-4;
+      else if (fracY > 1 - 1e-4) ey = eyeCellY + 1 - 1e-4;
+    } else if (Math.abs(ey - Math.round(ey)) < 1e-4) {
+      ey += 1e-4;
+    }
+
+    const isSolid = (x: number, y: number): boolean =>
+      x >= 0 && x < cols && y >= 0 && y < rows && gridPixels[(y * cols + x) * 4 + 1] > 127;
+    const isMov = (x: number, y: number): boolean => {
+      if (x < 0 || x >= cols || y < 0 || y >= rows) return false;
+      const o = (y * cols + x) * 4;
+      return gridPixels[o] > 127 && gridPixels[o + 1] <= 127;
+    };
+
+    for (let cy = 0; cy < rows; cy++) {
+      const rowBase = cy * cols;
+      for (let cx = 0; cx < cols; cx++) {
+        if (cx === eyeCellX && cy === eyeCellY) continue;
+        const off = (rowBase + cx) * 4;
+        const r = gridPixels[off];
+        if (r <= 127) continue;
+        const g = gridPixels[off + 1];
+        if (g > 127) {
+          // Solid wall: rasterize eye-facing exposed front edges.
+          if (ex < cx && !isSolid(cx - 1, cy)) rasterFogPolarSeg(FOG_SOLID_SCRATCH, true, cx, cy, cy + 1, ex, ey);
+          if (ex > cx + 1 && !isSolid(cx + 1, cy)) rasterFogPolarSeg(FOG_SOLID_SCRATCH, true, cx + 1, cy, cy + 1, ex, ey);
+          if (ey < cy && !isSolid(cx, cy - 1)) rasterFogPolarSeg(FOG_SOLID_SCRATCH, false, cy, cx, cx + 1, ex, ey);
+          if (ey > cy + 1 && !isSolid(cx, cy + 1)) rasterFogPolarSeg(FOG_SOLID_SCRATCH, false, cy + 1, cx, cx + 1, ex, ey);
+        } else {
+          // Movable opaque (smoke, closed airlock, shutter): rasterize eye-away exposed exit edges.
+          if (ex < cx + 1 && !isMov(cx + 1, cy)) rasterFogPolarSeg(FOG_MOV_SCRATCH, true, cx + 1, cy, cy + 1, ex, ey);
+          if (ex > cx && !isMov(cx - 1, cy)) rasterFogPolarSeg(FOG_MOV_SCRATCH, true, cx, cy, cy + 1, ex, ey);
+          if (ey < cy + 1 && !isMov(cx, cy + 1)) rasterFogPolarSeg(FOG_MOV_SCRATCH, false, cy + 1, cx, cx + 1, ex, ey);
+          if (ey > cy && !isMov(cx, cy - 1)) rasterFogPolarSeg(FOG_MOV_SCRATCH, false, cy, cx, cx + 1, ex, ey);
+        }
+      }
+    }
+  }
+
+  for (let i = 0; i < FOG_POLAR_BINS; i++) {
+    const qs = Math.max(0, Math.min(65535, Math.round(FOG_SOLID_SCRATCH[i] * FOG_DIST_TO_U16)));
+    const qm = Math.max(0, Math.min(65535, Math.round(FOG_MOV_SCRATCH[i] * FOG_DIST_TO_U16)));
+    const o = i * 4;
+    out[o] = qs >> 8;
+    out[o + 1] = qs & 255;
+    out[o + 2] = qm >> 8;
+    out[o + 3] = qm & 255;
+  }
+  return out;
+}
+
 export function ordinaryEye(view: ViewMsg): boolean {
   return view.sightShade !== undefined && view.mobId !== undefined && view.cz !== undefined
     && !((view.sightFlags ?? 0) & (SEE_MOBS | SEE_OBJS | SEE_TURFS | SEE_THRU));

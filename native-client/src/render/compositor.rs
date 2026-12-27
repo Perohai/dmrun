@@ -44,9 +44,10 @@ use crate::scene::dmi::{
 use crate::scene::layer::{SideMapOverlapKey, resolve_side_map_overlaps};
 use crate::scene::{
     Affine2D, AnimationState, AssetManager, CameraFollow, ColorMatrix, DpiScale, DrawOp,
-    FlattenAnimCtx, FogGrid, MaptextOp, PLANE_MASTER, PhysicalVec2, PlateMasterInfo, PlateRelayOp,
-    RESET_ALPHA, SIDE_MAP, SubmapBatch, ViewportConfig, ZoomMode, app_has_any_tracks,
-    app_has_root_alpha_tracks, build_fog_grid, compare_depth, compare_draw_ops,
+    FOG_POLAR_BINS, FOG_POLAR_H, FOG_POLAR_W, FlattenAnimCtx, FogGrid, MaptextOp, PLANE_MASTER,
+    PhysicalVec2, PlateMasterInfo, PlateRelayOp, RESET_ALPHA, SIDE_MAP, SubmapBatch,
+    ViewportConfig, ZoomMode, app_has_any_tracks, app_has_root_alpha_tracks, build_fog_grid,
+    build_fog_polar_map, compare_depth, compare_draw_ops,
     compute_stage_present_rect, extract_submap_batches_from_view, flatten_atom_with_side_map,
     flatten_atom_with_side_map_glide, flatten_atom_with_side_map_glide_alpha, infer_side_map,
     is_game_color_plate, is_secondary_map_screen_loc, order_grouped_ops, parse_color,
@@ -412,6 +413,7 @@ enum BgTexKey {
     Output,
     OutputSrgb,
     Fog,
+    FogPolar,
     FogVis,
 }
 
@@ -1576,6 +1578,9 @@ pub struct WgpuCompositor {
     last_logical_size: [f32; 2],
     last_egui_filter: Option<wgpu::FilterMode>,
     fog_tex: Option<(wgpu::Texture, wgpu::TextureView, u32, u32)>,
+    fog_polar_tex: Option<(wgpu::Texture, wgpu::TextureView)>,
+    fog_polar_buf: Box<[u8; FOG_POLAR_BINS * 4]>,
+    fog_polar_cache_key: Option<(u64, [i32; 2])>,
     fog_vis_target: Option<OffscreenTarget>,
     fog_vis_cache_key: Option<(u64, u32, u32, [u32; 2], [i32; 2], [i32; 2], u32)>,
     fog_uploaded_rev: u64,
@@ -1797,6 +1802,8 @@ impl WgpuCompositor {
         self.unresolved_static_indices.clear();
         self.mp_scratch.sliced_cell_cache.clear();
         self.fog_tex = None;
+        self.fog_polar_tex = None;
+        self.fog_polar_cache_key = None;
         self.fog_vis_target = None;
         self.fog_vis_cache_key = None;
         self.fog_uploaded_rev = 0;
@@ -1814,6 +1821,8 @@ impl WgpuCompositor {
         self.particles = None;
         self.cached_view_rev = 0;
         self.fog_uploaded_rev = 0;
+        self.fog_polar_cache_key = None;
+        self.fog_vis_cache_key = None;
         self.rc_grid.cached = None;
         self.rc_grid.cached_cpu_key = None;
         self.rc_grid.cached_gi_view_key = None;
@@ -7227,6 +7236,10 @@ impl WgpuCompositor {
                 .fog_tex
                 .as_ref()
                 .map_or(&self.output_target.view, |(_, v, _, _)| v),
+            BgTexKey::FogPolar => self
+                .fog_polar_tex
+                .as_ref()
+                .map_or(&self.output_target.view, |(_, v)| v),
             BgTexKey::FogVis => self
                 .fog_vis_target
                 .as_ref()
@@ -8011,10 +8024,11 @@ impl WgpuCompositor {
         }
     }
 
-    /// Fast 2-pass noise-free Soft-Ray GPU 2D DDA Fog-of-War:
-    /// - Pass 1 (`fs_fog_vis_mask`): evaluates deterministic 1D transverse aperture quadrature with
-    ///   adaptive binary edge refinement and 3/5-ray early-out into a full-logical-res `fog_vis_target`
-    ///   (capped <=1024px, still far smaller than 2.5K/4K HiDPI output while keeping crisp 1:1 tile edges).
+    /// Fast 2-pass SS14-style Analytic 1D Polar Shadow Map Fog-of-War:
+    /// - CPU builds a 4096-bin (`2048x2` RGBA8, 16 KiB) analytic polar distance texture (`FogPolar`)
+    ///   storing exact solid wall front-edge distances (RG) and movable-opaque exit-edge distances (BA).
+    /// - Pass 1 (`fs_fog_vis_mask`): evaluates a loop-free 9-tap adaptive screen-space PCF lookup at
+    ///   full 1:1 logical resolution (capped <=1024px) into `fog_vis_target`, skipped when unchanged.
     /// - Pass 2 (`fs_fog_composite`): full-res composite reading bit-exact scene texels via
     ///   `textureLoad` and smoothstep-UV bilinearly upsampled soft visibility from `fog_vis_target`.
     #[allow(clippy::too_many_arguments)]
@@ -8044,14 +8058,11 @@ impl WgpuCompositor {
             0.0
         };
 
-        // Tiered visibility mask target (0.5x <=512px on constrained GPUs, 0.75x <=768px on discrete GPUs).
+        // Full 1:1 logical visibility mask (capped <=1024px) — loop-free 9-tap polar PCF is
+        // L1-resident and cheap enough to run crisp 1:1 on both integrated and discrete GPUs.
         let max_dim = logical_size[0].max(logical_size[1]).max(1.0);
-        let (base_scale, max_cap) = if self.is_constrained_gpu {
-            (0.5_f32, 512.0_f32)
-        } else {
-            (0.75_f32, 768.0_f32)
-        };
-        let mask_scale = (max_cap / max_dim).min(base_scale);
+        let max_cap = 1024.0_f32;
+        let mask_scale = (max_cap / max_dim).min(1.0);
         let vis_w = (logical_size[0] * mask_scale).round().clamp(64.0, max_cap) as u32;
         let vis_h = (logical_size[1] * mask_scale).round().clamp(64.0, max_cap) as u32;
         let need_vis_alloc = match &self.fog_vis_target {
@@ -8069,10 +8080,30 @@ impl WgpuCompositor {
             self.cached_post_bgs.clear();
             self.cached_post_linear_bgs.clear();
         }
+        if self.fog_polar_tex.is_none() {
+            let tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("fog_polar_tex"),
+                size: wgpu::Extent3d {
+                    width: FOG_POLAR_W,
+                    height: FOG_POLAR_H,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: TARGET_FORMAT,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+            self.fog_polar_tex = Some((tex, view));
+            self.fog_polar_cache_key = None;
+            self.cached_post_bgs.clear();
+            self.cached_post_linear_bgs.clear();
+        }
 
-        // Quantize `q_cam` and `eye_tile` cleanly to 0.25 logical px (well below 1 FogVis texel
-        // of 1.33–2.0 logical px) so -0.0/+0.0 and tiny sub-quarter-pixel float jitter never
-        // trigger redundant Pass-1 soft-ray DDA invalidations!
+        // Quantize `q_cam` and `eye_tile` cleanly to 0.25 logical px so -0.0/+0.0 and tiny
+        // sub-quarter-pixel float jitter never trigger redundant Pass-1 invalidations.
         let q_cam_q = [
             (q_cam[0] * 4.0).round() as i32,
             (q_cam[1] * 4.0).round() as i32,
@@ -8106,11 +8137,39 @@ impl WgpuCompositor {
             eye_q,
             fog_mode.to_bits(),
         );
-        // Pass 1: Compact noise-free soft-ray visibility mask (`Fog` -> `FogVis`), skipped when unchanged.
+        // Pass 1: Analytic 1D polar visibility mask (`Fog`, `FogPolar` -> `FogVis`), skipped when unchanged.
         if self.fog_vis_cache_key != Some(vis_cache_key) {
+            let polar_key = (self.fog_uploaded_rev, eye_q);
+            if self.fog_polar_cache_key != Some(polar_key) {
+                if let (Some(fog), Some((polar_tex, _))) =
+                    (self.cached_fog_grid.as_ref(), self.fog_polar_tex.as_ref())
+                {
+                    build_fog_polar_map(fog, fog_eye, &mut self.fog_polar_buf);
+                    queue.write_texture(
+                        wgpu::TexelCopyTextureInfo {
+                            texture: polar_tex,
+                            mip_level: 0,
+                            origin: wgpu::Origin3d::ZERO,
+                            aspect: wgpu::TextureAspect::All,
+                        },
+                        &self.fog_polar_buf[..],
+                        wgpu::TexelCopyBufferLayout {
+                            offset: 0,
+                            bytes_per_row: Some(FOG_POLAR_W * 4),
+                            rows_per_image: Some(FOG_POLAR_H),
+                        },
+                        wgpu::Extent3d {
+                            width: FOG_POLAR_W,
+                            height: FOG_POLAR_H,
+                            depth_or_array_layers: 1,
+                        },
+                    );
+                    self.fog_polar_cache_key = Some(polar_key);
+                }
+            }
             self.ensure_fog_vis_pipeline(device);
-            self.ensure_post_bg(device, BgTexKey::Fog, BgTexKey::Fog);
-            let bg_mask = &self.cached_post_bgs[&(BgTexKey::Fog, BgTexKey::Fog)];
+            self.ensure_post_bg(device, BgTexKey::Fog, BgTexKey::FogPolar);
+            let bg_mask = &self.cached_post_bgs[&(BgTexKey::Fog, BgTexKey::FogPolar)];
             if let (Some(vis_target), Some(fog_vis_pipe)) =
                 (self.fog_vis_target.as_ref(), self.fog_vis_pipeline.as_ref())
             {
@@ -10084,7 +10143,11 @@ fn resolve_view_from<'a>(
             .unwrap_or(&output_target.view),
         BgTexKey::Output => &output_target.view,
         BgTexKey::OutputSrgb => &output_target.egui_view,
-        BgTexKey::FilterIcon(_) | BgTexKey::FilterHalf(_) | BgTexKey::Fog | BgTexKey::FogVis => {
+        BgTexKey::FilterIcon(_)
+        | BgTexKey::FilterHalf(_)
+        | BgTexKey::Fog
+        | BgTexKey::FogPolar
+        | BgTexKey::FogVis => {
             &output_target.view
         }
     }
@@ -14945,8 +15008,8 @@ mod tests {
     #[test]
     fn fog_wgsl_has_single_trace_fog_ray_call_site_to_prevent_fxc_inlining_explosion() {
         // DX12 FXC SM 5.1 inlines all HLSL functions and unrolls constant loops.
-        // Multiple syntactic call sites to `sample_soft_fog_vis` / `trace_fog_ray` exploded
-        // `fs_fog_vis_mask` into ~127 copies of the 64-step DDA loop (196s compile freeze!).
+        // Analytic 1D polar FoW eliminates the 64-step DDA loop completely and keeps a single
+        // syntactic `eval_polar_vis` call site so `fs_fog_vis_mask` compiles in milliseconds.
         let count_calls = |ident: &str| -> usize {
             let def_pat = format!("fn {ident}(");
             let call_pat = format!("{ident}(");
@@ -14956,24 +15019,149 @@ mod tests {
             total.saturating_sub(defs)
         };
         assert_eq!(
-            count_calls("trace_fog_ray"),
+            count_calls("eval_polar_vis"),
             1,
-            "trace_fog_ray must have exactly 1 syntactic call site in shaders.wgsl"
+            "eval_polar_vis must have exactly 1 syntactic call site in shaders.wgsl"
         );
-        assert_eq!(
-            count_calls("eye_aperture_origin"),
-            1,
-            "eye_aperture_origin must have exactly 1 syntactic call site in shaders.wgsl"
-        );
-        assert_eq!(
-            count_calls("sample_soft_fog_vis"),
-            1,
-            "sample_soft_fog_vis must have exactly 1 syntactic call site in shaders.wgsl"
+        assert!(
+            !SHADERS_WGSL.contains("fn trace_fog_ray("),
+            "legacy 64-step DDA trace_fog_ray must be replaced by analytic polar FoW"
         );
         assert!(
             !SHADERS_WGSL.contains("fn fog_integrate_span("),
-            "fog_integrate_span must remain folded into sample_soft_fog_vis single-call loop"
+            "legacy aperture quadrature must be replaced by analytic polar FoW"
         );
+    }
+
+    #[test]
+    fn fog_analytic_polar_oblique_window_and_diagonal_corner_no_streaks() {
+        let Ok(gpu) = crate::render::GpuContext::initialize_headless() else {
+            return;
+        };
+        let cols = 15usize;
+        let rows = 15usize;
+        let mut comp = WgpuCompositor::new_for_gpu(&gpu, (cols * 32) as u32, (rows * 32) as u32);
+        let assets = AssetManager::new(16);
+        assets.insert_sheet(make_solid_sheet("fow_tile.dmi", 32, 32, [210, 210, 210, 255]));
+
+        let mut opaque_nibbles = vec![0u8; (cols * rows).div_ceil(4)];
+        let mut turf_nibbles = vec![0u8; (cols * rows).div_ceil(4)];
+        let set_bit = |nibbles: &mut [u8], tx: usize, ty: usize| {
+            let idx = ty * cols + tx;
+            nibbles[idx >> 2] |= 1u8 << (idx & 3);
+        };
+        // 1) Oblique 1-tile window slit at (5, 8) between solid wall (5, 9..=11) and closed airlock (5, 7),
+        //    plus a wall (4, 7) directly behind the closed airlock (5, 7) from eye (7.5, 7.5).
+        for wy in 9..=11 {
+            set_bit(&mut opaque_nibbles, 5, wy);
+            set_bit(&mut turf_nibbles, 5, wy);
+        }
+        set_bit(&mut opaque_nibbles, 5, 7); // closed airlock (movable-opaque)
+        set_bit(&mut opaque_nibbles, 4, 7); // solid wall directly behind closed airlock
+        set_bit(&mut turf_nibbles, 4, 7);
+        // 2) Diagonal 0px wall corner: walls at (8, 8) and (9, 7) meeting at vertex (9, 8) NE of eye (7, 7).
+        set_bit(&mut opaque_nibbles, 8, 8);
+        set_bit(&mut turf_nibbles, 8, 8);
+        set_bit(&mut opaque_nibbles, 9, 7);
+        set_bit(&mut turf_nibbles, 9, 7);
+
+        let mut atoms = Vec::new();
+        let mut next_id = 1u64;
+        for ty in 0..rows as i32 {
+            for tx in 0..cols as i32 {
+                atoms.push(make_tile_atom(next_id, tx, ty, "fow_tile.dmi", None));
+                next_id += 1;
+            }
+        }
+        let to_hex = |n: &[u8]| -> String {
+            n.iter()
+                .map(|&v| char::from_digit(u32::from(v), 16).unwrap())
+                .collect()
+        };
+        let view = DecodedView {
+            is_delta: false,
+            mob_id: None,
+            eye_id: None,
+            eye_step: Some([0.0, 0.0]),
+            eye_pixel: [0.0, 0.0],
+            client_anim: None,
+            eye_glide: None,
+            eye_mount: None,
+            sight_shade: None,
+            sight_opaque: Some(to_hex(&opaque_nibbles)),
+            ack_seq: None,
+            eye_step_frac: None,
+            sight_solid_opaque: None,
+            visible_lights: None,
+            sight_turf_opaque: Some(to_hex(&turf_nibbles)),
+            sight_flags: 0,
+            cx: 7,
+            cy: 7,
+            cz: Some(1),
+            rx: 7,
+            ry: 7,
+            wt: Some(0.0),
+            tl: 0.5,
+            pipeline: false,
+            atoms,
+            screen: vec![],
+        };
+        let mut cam = CameraFollow::new(false);
+        let mut settings = RenderSettings::default();
+        settings.fog_of_war = true;
+        settings.radiance_cascades = false;
+        settings.smooth_camera = false;
+
+        let (w, h, rgba) = render_and_readback_rgba(
+            &gpu,
+            &mut comp,
+            &view,
+            1,
+            &mut cam,
+            &assets,
+            &settings,
+            0.0,
+            0.0,
+        );
+        let sample_world = |wx: f32, wy: f32| -> [u8; 4] {
+            let u = wx / cols as f32;
+            let v = 1.0 - wy / rows as f32;
+            let px = ((u * w as f32) as u32).min(w - 1);
+            let py = ((v * h as f32) as u32).min(h - 1);
+            let o = ((py * w + px) * 4) as usize;
+            [rgba[o], rgba[o + 1], rgba[o + 2], rgba[o + 3]]
+        };
+
+        // Oblique 1-tile window cone must have zero black streak/dots all the way across the room!
+        for step in 1..=20 {
+            let t = step as f32 / 20.0;
+            let wx = 4.5 - 3.5 * t;
+            let wy = 8.9 + 1.6 * t;
+            let px = sample_world(wx, wy);
+            assert!(
+                px[0] > 140,
+                "oblique window cone at ({wx:.2}, {wy:.2}) must stay brightly lit without dark streaks; got {px:?}"
+            );
+        }
+        // Closed airlock (5, 7) must stay visible, while solid wall (4, 7) directly behind it must be dark.
+        let airlock_px = sample_world(5.5, 7.5);
+        let wall_behind_airlock_px = sample_world(4.5, 7.5);
+        assert!(
+            airlock_px[0] > 140,
+            "closed airlock facing eye must stay lit; got {airlock_px:?}"
+        );
+        assert!(
+            wall_behind_airlock_px[0] < 35,
+            "wall directly behind closed airlock must stay occluded; got {wall_behind_airlock_px:?}"
+        );
+        // Diagonal 0px corner (8, 8) + (9, 7) must completely seal (9, 8), (10, 9), (11, 10) with zero leak.
+        for (wx, wy) in [(9.5, 8.5), (10.5, 9.5), (11.5, 10.5)] {
+            let px = sample_world(wx, wy);
+            assert!(
+                px[0] < 35,
+                "diagonal 0px wall corner must seal ({wx}, {wy}) without light leak; got {px:?}"
+            );
+        }
     }
 
     #[test]

@@ -8,6 +8,7 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use std::cmp::{Ordering, Reverse};
 use std::collections::{BinaryHeap, HashMap};
+use std::sync::OnceLock;
 
 pub const COLOR_IDENTITY: [f32; 20] = [
     1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., 0., 0., 0.,
@@ -521,6 +522,284 @@ pub fn build_fog_grid(
     })
 }
 
+pub const FOG_POLAR_BINS: usize = 4096;
+pub const FOG_POLAR_W: u32 = 2048;
+pub const FOG_POLAR_H: u32 = 2;
+pub const FOG_POLAR_MAX_DIST: f32 = 64.0;
+
+fn fog_polar_lut() -> &'static (Box<[f64; FOG_POLAR_BINS]>, Box<[f64; FOG_POLAR_BINS]>) {
+    static LUT: OnceLock<(Box<[f64; FOG_POLAR_BINS]>, Box<[f64; FOG_POLAR_BINS]>)> =
+        OnceLock::new();
+    LUT.get_or_init(|| {
+        let mut cos_lut = Box::new([0.0_f64; FOG_POLAR_BINS]);
+        let mut sin_lut = Box::new([0.0_f64; FOG_POLAR_BINS]);
+        let step = std::f64::consts::TAU / (FOG_POLAR_BINS as f64);
+        for i in 0..FOG_POLAR_BINS {
+            let a = (i as f64 + 0.5) * step;
+            cos_lut[i] = a.cos();
+            sin_lut[i] = a.sin();
+        }
+        (cos_lut, sin_lut)
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn raster_fog_polar_seg(
+    dist_arr: &mut [f32; FOG_POLAR_BINS],
+    is_vertical: bool,
+    fixed_coord: f64,
+    span_a: f64,
+    span_b: f64,
+    ex: f64,
+    ey: f64,
+    cos_lut: &[f64; FOG_POLAR_BINS],
+    sin_lut: &[f64; FOG_POLAR_BINS],
+) {
+    let (x0, y0, x1, y1, numer) = if is_vertical {
+        let rx = fixed_coord - ex;
+        (rx, span_a - ey, rx, span_b - ey, rx)
+    } else {
+        let ry = fixed_coord - ey;
+        (span_a - ex, ry, span_b - ex, ry, ry)
+    };
+    let tau = std::f64::consts::TAU;
+    let mut a0 = y0.atan2(x0);
+    if a0 < 0.0 {
+        a0 += tau;
+    }
+    let mut a1 = y1.atan2(x1);
+    if a1 < 0.0 {
+        a1 += tau;
+    }
+    let mut diff = a1 - a0;
+    if diff < 0.0 {
+        diff += tau;
+    }
+    if diff > std::f64::consts::PI {
+        a0 = a1;
+        diff = tau - diff;
+    }
+    if diff <= 1e-9 {
+        return;
+    }
+    let inv_tau_bins = (FOG_POLAR_BINS as f64) / tau;
+    let f0 = a0 * inv_tau_bins;
+    let f1 = (a0 + diff) * inv_tau_bins;
+    let b0 = (f0 - 0.5).ceil() as i64;
+    let b1 = (f1 - 0.5).floor() as i64;
+    let lut = if is_vertical { cos_lut } else { sin_lut };
+    let mask = (FOG_POLAR_BINS - 1) as i64;
+    let mut bi = b0;
+    while bi <= b1 {
+        let k = (bi & mask) as usize;
+        let denom = lut[k];
+        if numer * denom > 1e-7 {
+            let t = (numer / denom) as f32;
+            if t < dist_arr[k] {
+                dist_arr[k] = t;
+            }
+        }
+        bi += 1;
+    }
+}
+
+/// Build a 4096-bin (2048x2 RGBA8) analytic 1D polar shadow map around `eye`:
+/// RG = 16-bit nearest solid wall front-edge distance, BA = 16-bit nearest movable-opaque exit-edge distance.
+pub fn build_fog_polar_map(fog: &FogGrid, eye: [f32; 2], out: &mut [u8; FOG_POLAR_BINS * 4]) {
+    let mut solid_dist = [FOG_POLAR_MAX_DIST; FOG_POLAR_BINS];
+    let mut mov_dist = [FOG_POLAR_MAX_DIST; FOG_POLAR_BINS];
+    let cols = fog.cols as usize;
+    let rows = fog.rows as usize;
+    if cols > 0 && rows > 0 && fog.rgba.len() >= cols * rows * 4 {
+        let (cos_lut, sin_lut) = fog_polar_lut();
+        let mut ex = eye[0] as f64;
+        let mut ey = eye[1] as f64;
+        let cols_f = cols as f64;
+        let rows_f = rows as f64;
+        let in_bounds_x = (0.0..=cols_f).contains(&ex);
+        let in_bounds_y = (0.0..=rows_f).contains(&ey);
+        let eye_cell_x = (ex.floor() as isize).clamp(0, (cols - 1) as isize) as usize;
+        let eye_cell_y = (ey.floor() as isize).clamp(0, (rows - 1) as isize) as usize;
+        if in_bounds_x {
+            let frac_x = ex - eye_cell_x as f64;
+            if frac_x < 1e-4 {
+                ex = eye_cell_x as f64 + 1e-4;
+            } else if frac_x > 1.0 - 1e-4 {
+                ex = eye_cell_x as f64 + 1.0 - 1e-4;
+            }
+        } else if (ex - ex.round()).abs() < 1e-4 {
+            ex += 1e-4;
+        }
+        if in_bounds_y {
+            let frac_y = ey - eye_cell_y as f64;
+            if frac_y < 1e-4 {
+                ey = eye_cell_y as f64 + 1e-4;
+            } else if frac_y > 1.0 - 1e-4 {
+                ey = eye_cell_y as f64 + 1.0 - 1e-4;
+            }
+        } else if (ey - ey.round()).abs() < 1e-4 {
+            ey += 1e-4;
+        }
+
+        let rgba = &fog.rgba;
+        let is_solid = |x: isize, y: isize| -> bool {
+            if x < 0 || y < 0 {
+                return false;
+            }
+            let (ux, uy) = (x as usize, y as usize);
+            ux < cols && uy < rows && rgba[(uy * cols + ux) * 4 + 1] > 127
+        };
+        let is_mov = |x: isize, y: isize| -> bool {
+            if x < 0 || y < 0 {
+                return false;
+            }
+            let (ux, uy) = (x as usize, y as usize);
+            if ux >= cols || uy >= rows {
+                return false;
+            }
+            let o = (uy * cols + ux) * 4;
+            rgba[o] > 127 && rgba[o + 1] <= 127
+        };
+
+        for cy in 0..rows {
+            let row_base = cy * cols;
+            let cy_i = cy as isize;
+            let cy_f = cy as f64;
+            for cx in 0..cols {
+                if cx == eye_cell_x && cy == eye_cell_y {
+                    continue;
+                }
+                let off = (row_base + cx) * 4;
+                if rgba[off] <= 127 {
+                    continue;
+                }
+                let cx_i = cx as isize;
+                let cx_f = cx as f64;
+                if rgba[off + 1] > 127 {
+                    // Solid wall: rasterize eye-facing exposed front edges.
+                    if ex < cx_f && !is_solid(cx_i - 1, cy_i) {
+                        raster_fog_polar_seg(
+                            &mut solid_dist,
+                            true,
+                            cx_f,
+                            cy_f,
+                            cy_f + 1.0,
+                            ex,
+                            ey,
+                            cos_lut,
+                            sin_lut,
+                        );
+                    }
+                    if ex > cx_f + 1.0 && !is_solid(cx_i + 1, cy_i) {
+                        raster_fog_polar_seg(
+                            &mut solid_dist,
+                            true,
+                            cx_f + 1.0,
+                            cy_f,
+                            cy_f + 1.0,
+                            ex,
+                            ey,
+                            cos_lut,
+                            sin_lut,
+                        );
+                    }
+                    if ey < cy_f && !is_solid(cx_i, cy_i - 1) {
+                        raster_fog_polar_seg(
+                            &mut solid_dist,
+                            false,
+                            cy_f,
+                            cx_f,
+                            cx_f + 1.0,
+                            ex,
+                            ey,
+                            cos_lut,
+                            sin_lut,
+                        );
+                    }
+                    if ey > cy_f + 1.0 && !is_solid(cx_i, cy_i + 1) {
+                        raster_fog_polar_seg(
+                            &mut solid_dist,
+                            false,
+                            cy_f + 1.0,
+                            cx_f,
+                            cx_f + 1.0,
+                            ex,
+                            ey,
+                            cos_lut,
+                            sin_lut,
+                        );
+                    }
+                } else {
+                    // Movable opaque (smoke, closed airlock, shutter): rasterize eye-away exposed exit edges.
+                    if ex < cx_f + 1.0 && !is_mov(cx_i + 1, cy_i) {
+                        raster_fog_polar_seg(
+                            &mut mov_dist,
+                            true,
+                            cx_f + 1.0,
+                            cy_f,
+                            cy_f + 1.0,
+                            ex,
+                            ey,
+                            cos_lut,
+                            sin_lut,
+                        );
+                    }
+                    if ex > cx_f && !is_mov(cx_i - 1, cy_i) {
+                        raster_fog_polar_seg(
+                            &mut mov_dist,
+                            true,
+                            cx_f,
+                            cy_f,
+                            cy_f + 1.0,
+                            ex,
+                            ey,
+                            cos_lut,
+                            sin_lut,
+                        );
+                    }
+                    if ey < cy_f + 1.0 && !is_mov(cx_i, cy_i + 1) {
+                        raster_fog_polar_seg(
+                            &mut mov_dist,
+                            false,
+                            cy_f + 1.0,
+                            cx_f,
+                            cx_f + 1.0,
+                            ex,
+                            ey,
+                            cos_lut,
+                            sin_lut,
+                        );
+                    }
+                    if ey > cy_f && !is_mov(cx_i, cy_i - 1) {
+                        raster_fog_polar_seg(
+                            &mut mov_dist,
+                            false,
+                            cy_f,
+                            cx_f,
+                            cx_f + 1.0,
+                            ex,
+                            ey,
+                            cos_lut,
+                            sin_lut,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    let dist_to_u16 = 65535.0_f32 / FOG_POLAR_MAX_DIST;
+    for i in 0..FOG_POLAR_BINS {
+        let qs = (solid_dist[i] * dist_to_u16).round().clamp(0.0, 65535.0) as u16;
+        let qm = (mov_dist[i] * dist_to_u16).round().clamp(0.0, 65535.0) as u16;
+        let o = i * 4;
+        out[o] = (qs >> 8) as u8;
+        out[o + 1] = (qs & 0xff) as u8;
+        out[o + 2] = (qm >> 8) as u8;
+        out[o + 3] = (qm & 0xff) as u8;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -832,5 +1111,71 @@ mod tests {
             vec!["mob_64", "table_s", "cup_s", "door_s"],
             "64x64 pixel_z=-16 mob must stay behind southern table, cup, and door"
         );
+    }
+
+    #[test]
+    fn fog_polar_map_seals_diagonal_corners_clears_oblique_windows_and_exits_smoke() {
+        let make_grid = |cols: usize, rows: usize, solid: &[(usize, usize)], mov: &[(usize, usize)]| {
+            let mut rgba = vec![0u8; cols * rows * 4];
+            for i in 0..(cols * rows) {
+                rgba[i * 4 + 3] = 255;
+            }
+            for &(x, y) in solid {
+                let o = (y * cols + x) * 4;
+                rgba[o] = 255;
+                rgba[o + 1] = 255;
+            }
+            for &(x, y) in mov {
+                let o = (y * cols + x) * 4;
+                rgba[o] = 255;
+                rgba[o + 1] = 0;
+            }
+            FogGrid {
+                cols: cols as u32,
+                rows: rows as u32,
+                rgba,
+            }
+        };
+        let decode = |buf: &[u8; FOG_POLAR_BINS * 4], dx: f64, dy: f64| -> (f32, f32) {
+            let mut ang = dy.atan2(dx);
+            if ang < 0.0 {
+                ang += std::f64::consts::TAU;
+            }
+            let k = ((ang * (FOG_POLAR_BINS as f64 / std::f64::consts::TAU) - 0.5).round() as i64
+                & (FOG_POLAR_BINS as i64 - 1)) as usize;
+            let o = k * 4;
+            let scale = FOG_POLAR_MAX_DIST / 65535.0;
+            let ds = (u16::from_be_bytes([buf[o], buf[o + 1]]) as f32) * scale;
+            let dm = (u16::from_be_bytes([buf[o + 2], buf[o + 3]]) as f32) * scale;
+            (ds, dm)
+        };
+
+        // 1) Oblique 1-tile window at (6, 8) between solid wall (6, 9..=10) and closed airlock (6, 7), eye (8.5, 7.5).
+        let oblique = make_grid(15, 15, &[(6, 9), (6, 10)], &[(6, 7)]);
+        let mut buf = [0u8; FOG_POLAR_BINS * 4];
+        build_fog_polar_map(&oblique, [8.5, 7.5], &mut buf);
+        for (tx, ty) in [(5.5, 8.9), (4.5, 9.35), (3.5, 9.8), (2.5, 10.25)] {
+            let dist = ((tx - 8.5_f64).hypot(ty - 7.5_f64)) as f32;
+            let (ds, dm) = decode(&buf, tx - 8.5, ty - 7.5);
+            assert!(
+                ds > dist + 1.0 && dm > dist + 1.0,
+                "oblique window ray to ({tx},{ty}) must stay unoccluded (dist={dist:.2}, ds={ds:.2}, dm={dm:.2})"
+            );
+        }
+
+        // 2) Diagonal 0px corner: walls at (6, 8) and (7, 7) meeting at (7, 8), eye (6.5, 7.5).
+        let diag = make_grid(15, 15, &[(6, 8), (7, 7)], &[]);
+        build_fog_polar_map(&diag, [6.5, 7.5], &mut buf);
+        for step in 40..=320 {
+            let rad = (step as f64 * 0.25).to_radians();
+            let (ds, _) = decode(&buf, rad.cos(), rad.sin());
+            assert!(ds < 1.2, "diagonal corner leaked at {:.2} deg (ds={ds:.3})", step as f64 * 0.25);
+        }
+
+        // 3) Contiguous 2-tile smoke cloud (8, 7) + (9, 7) with eye (6.5, 7.5): exit edge sits at x=10 (dist=3.5).
+        let smoke = make_grid(15, 15, &[], &[(8, 7), (9, 7)]);
+        build_fog_polar_map(&smoke, [6.5, 7.5], &mut buf);
+        let (ds, dm) = decode(&buf, 3.0, 0.0);
+        assert!(ds > 60.0 && (dm - 3.5).abs() < 0.02, "expected ds>60 and dm~=3.5, got ds={ds}, dm={dm}");
     }
 }

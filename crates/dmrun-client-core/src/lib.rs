@@ -100,10 +100,11 @@ pub use prediction::{
 };
 pub use replay_player::{ReplayPlayer, ReplayTimeline, ReplayWorldState};
 pub use scene_math::{
-    Depth, FogGrid, Transform2D, apply_color_matrix_chain, apply_color_matrix_clamped,
-    build_fog_grid, compare_depth, compare_layers, infer_side_map, side_map_glide_row_delta,
-    side_map_offset_row, side_map_row, side_map_step_row, SIDE_MAP, BACKGROUND_LAYER, TOPDOWN_LAYER,
-    EFFECTS_LAYER, COLOR_IDENTITY,
+    Depth, FOG_POLAR_BINS, FOG_POLAR_H, FOG_POLAR_MAX_DIST, FOG_POLAR_W, FogGrid, Transform2D,
+    apply_color_matrix_chain, apply_color_matrix_clamped, build_fog_grid, build_fog_polar_map,
+    compare_depth, compare_layers, infer_side_map, side_map_glide_row_delta, side_map_offset_row,
+    side_map_row, side_map_step_row, SIDE_MAP, BACKGROUND_LAYER, TOPDOWN_LAYER, EFFECTS_LAYER,
+    COLOR_IDENTITY,
 };
 pub use view_delta::{
     OrderError, OrderRun, Pose, PoseDelta, apply_pose_delta, expand_order_rle, resolve_order,

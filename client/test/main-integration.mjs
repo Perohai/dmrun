@@ -5544,13 +5544,15 @@ test('game entry integrates the shell, iframe bridge and wire protocol', async t
     assert.equal(relayOp.height, 96);
     // Blood pool outline(size=0) must be skipped instead of creating a filtered group op.
     assert.equal(gamePlane.operations.some(op => op.type === 'group' && op.filters?.some(f => f.type === 'outline')), false);
-    // Both WebGL2 and WebGPU fog raymarchers must guard tMax against 0 * 1e6 on exact-integer eye seams.
+    // Analytic polar FoW guards exact-integer eye seams inside buildFogPolarMap and evaluates
+    // the 4096-bin polar shadow map in both WebGL2 and WebGPU shaders.
     const glSrc = readFileSync(new URL('../src/gl-compositor.ts', import.meta.url), 'utf8');
     const wgSrc = readFileSync(new URL('../src/wgpu-shaders.ts', import.meta.url), 'utf8');
-    assert.match(glSrc, /abs\(d\.x\)\s*>\s*1e-5\s*\?\s*abs\(\(nextEdge\.x\s*-\s*orig\.x\)\s*\*\s*invD\.x\)\s*:\s*1e6/);
-    assert.match(glSrc, /abs\(d\.y\)\s*>\s*1e-5\s*\?\s*abs\(\(nextEdge\.y\s*-\s*orig\.y\)\s*\*\s*invD\.y\)\s*:\s*1e6/);
-    assert.match(wgSrc, /select\(1e6,\s*abs\(\(nextEdge\.x\s*-\s*orig\.x\)\s*\*\s*invD\.x\),\s*abs\(d\.x\)\s*>\s*1e-5\)/);
-    assert.match(wgSrc, /select\(1e6,\s*abs\(\(nextEdge\.y\s*-\s*orig\.y\)\s*\*\s*invD\.y\),\s*abs\(d\.y\)\s*>\s*1e-5\)/);
+    const ssSrc = readFileSync(new URL('../src/sight-shade.ts', import.meta.url), 'utf8');
+    assert.match(ssSrc, /if \(fracX < 1e-4\) ex = eyeCellX \+ 1e-4;/);
+    assert.match(ssSrc, /if \(fracY < 1e-4\) ey = eyeCellY \+ 1e-4;/);
+    assert.match(glSrc, /float evalPolarVis\(vec2 eyeCenter, vec2 pt, int movMode\)/);
+    assert.match(wgSrc, /fn eval_polar_vis\(eyeCenter: vec2<f32>, pt: vec2<f32>, movMode: i32\) -> f32/);
   });
 
   await t.test('multi-Z Floor 1 gates gameColor/world/enhance/walls to active Game #1 and handles missing plane-master render_source on GPU (#298)', async st => {

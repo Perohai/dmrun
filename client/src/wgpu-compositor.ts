@@ -20,6 +20,7 @@ import {
 } from './gpu-types.js';
 import { WebGPULocalFilters, type LocalFilterEntry } from './wgpu-local-filters.js';
 import { CASCADE_WGSL, postModuleWGSL } from './ultra-wgsl.js';
+import { buildFogPolarMap, FOG_POLAR_BINS, FOG_POLAR_H, FOG_POLAR_W } from './sight-shade.js';
 import { COMPOSITE_WGSL, COMPUTE_WGSL, SPRITE_WGSL } from './wgpu-shaders.js';
 import {
   expandSpriteBounds, finishSpriteBounds, isEmptyBounds, relayBoundsClip, relayContentBounds, scaledRelayContentBounds,
@@ -114,6 +115,9 @@ export class WebGPUCompositor implements GPUBackend {
   private regionBloomGlow?: WGPUSurface;
   private fogVisSurface?: WGPUSurface;
   private fogVisKey = '';
+  private fogPolarSurface?: WGPUSurface;
+  private fogPolarBuf = new Uint8Array(FOG_POLAR_BINS * 4);
+  private fogPolarKey = '';
   private activeFilter?: LocalFilterEntry;
   private spriteBgl: GPUBindGroupLayout;
   private compBgl: GPUBindGroupLayout;
@@ -1715,10 +1719,7 @@ export class WebGPUCompositor implements GPUBackend {
   fogOfWar(target: GPUSurface, source: GPUSurface, fog: import('./gpu-types.js').GPUFogSpec): void {
     const logicalW = fog.logicalWidth ?? source.width;
     const logicalH = fog.logicalHeight ?? source.height;
-    const isDiscrete = this.gpuInfo.tier === 'discrete';
-    const baseScale = isDiscrete ? 0.75 : 0.5;
-    const maxDim = isDiscrete ? 768 : 512;
-    const maskScale = Math.min(baseScale, maxDim / Math.max(1, logicalW, logicalH));
+    const maskScale = Math.min(1.0, 1024 / Math.max(1, logicalW, logicalH));
     const maskW = Math.max(1, Math.round(logicalW * maskScale));
     const maskH = Math.max(1, Math.round(logicalH * maskScale));
     if (!this.fogVisSurface || this.fogVisSurface.width !== maskW || this.fogVisSurface.height !== maskH) {
@@ -1726,9 +1727,18 @@ export class WebGPUCompositor implements GPUBackend {
       this.fogVisSurface = this.create(maskW, maskH);
       this.fogVisKey = '';
     }
+    if (!this.fogPolarSurface) {
+      this.fogPolarSurface = this.create(FOG_POLAR_W, FOG_POLAR_H);
+      this.fogPolarBuf.fill(255);
+      this.upload(this.fogPolarSurface, this.fogPolarBuf);
+      this.fogPolarKey = '';
+    }
     const padY = fog.padY ?? fog.padPx;
+    const nextPolarKey = fog.gridVersion
+      ? `${fog.gridVersion}|${fog.cols}x${fog.rows}|${fog.eyeX.toFixed(4)},${fog.eyeY.toFixed(4)}`
+      : '';
     const nextVisKey = fog.gridVersion
-      ? `${fog.gridVersion}|${maskW}x${maskH}|${logicalW}x${logicalH}|${fog.cols}x${fog.rows}|${fog.mode}|${fog.eyeX.toFixed(4)},${fog.eyeY.toFixed(4)}|${fog.padPx.toFixed(2)},${padY.toFixed(2)}`
+      ? `${nextPolarKey}|${maskW}x${maskH}|${logicalW}x${logicalH}|${fog.mode}|${fog.padPx.toFixed(2)},${padY.toFixed(2)}`
       : '';
     this.paramFloats.fill(0);
     this.paramFloats[20] = logicalW;
@@ -1740,10 +1750,15 @@ export class WebGPUCompositor implements GPUBackend {
     this.paramFloats[40] = fog.cols;
     this.paramFloats[41] = fog.rows;
     this.paramFloats[42] = fog.mode;
-    this.paramFloats[43] = 4;
-    // Pass 1: trace deterministic noise-free visibility mask (skipped when grid & camera are unchanged).
+    this.paramFloats[43] = 0;
+    // Pass 1: evaluate analytic 1D polar visibility mask (skipped when grid & camera are unchanged).
     if (!nextVisKey || this.fogVisKey !== nextVisKey) {
-      this.runFilter(this.fogVisSurface, source as WGPUSurface, fog.grid as WGPUSurface, 12, 0, 1);
+      if (fog.gridPixels && (!nextPolarKey || this.fogPolarKey !== nextPolarKey)) {
+        buildFogPolarMap(fog.gridPixels, fog.cols, fog.rows, fog.eyeX, fog.eyeY, this.fogPolarBuf);
+        this.upload(this.fogPolarSurface, this.fogPolarBuf);
+        this.fogPolarKey = nextPolarKey;
+      }
+      this.runFilter(this.fogVisSurface, fog.grid as WGPUSurface, this.fogPolarSurface, 12, 0, 1);
       this.fogVisKey = nextVisKey;
     }
     // Pass 2: smoothstep-UV bilinear upsample of the visibility mask over the full-res world plate.
@@ -1872,6 +1887,11 @@ export class WebGPUCompositor implements GPUBackend {
       this.fogVisSurface.tex.destroy();
       this.fogVisSurface = undefined;
       this.fogVisKey = '';
+    }
+    if (this.fogPolarSurface) {
+      this.fogPolarSurface.tex.destroy();
+      this.fogPolarSurface = undefined;
+      this.fogPolarKey = '';
     }
     this.dummyTex.destroy();
     this.vertexBuffer.destroy();

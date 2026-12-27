@@ -17,7 +17,8 @@ pub use animate_state::{
 };
 pub use assets::{AssetManager, DecodedSpriteSheet};
 pub use camera::{
-    CameraFollow, FogGrid, HitResult, StepGlide, ViewportConfig, ZoomMode, build_fog_grid,
+    CameraFollow, FOG_POLAR_BINS, FOG_POLAR_H, FOG_POLAR_W, FogGrid, HitResult, StepGlide,
+    ViewportConfig, ZoomMode, build_fog_grid, build_fog_polar_map,
     build_hit_test_ops, build_hit_test_ops_animated, build_hit_test_ops_with_anim,
     compute_stage_present_rect, departing_view_edge, hit_test,
 };
