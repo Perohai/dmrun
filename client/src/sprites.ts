@@ -193,7 +193,7 @@ export function flatten(atom: Atom, ops: DrawOp[], seq: { n: number }, abs?: [nu
     const isAbsolute = top || (app.l !== undefined && app.l >= 0);
     const here: Ctx = isAbsolute
       // An absolute layer starts its own ordering and float-layer stack.
-      ? { layer: top ? (app.l !== undefined && app.l >= 0 ? app.l : baseLayer) : app.l!, stack: { seq: -1, nextSub: 0 } }
+      ? { layer: app.l === undefined ? baseLayer : app.l >= 0 ? app.l : ctx.layer, stack: { seq: -1, nextSub: 0 } }
       : { layer: ctx.layer, stack: ctx.stack };
     const opsStart = ops.length;
     const hitStart = hitBoxes?.length ?? 0;
@@ -396,7 +396,12 @@ export function flatten(atom: Atom, ops: DrawOp[], seq: { n: number }, abs?: [nu
   const rgy = !abs && sideMap ? Math.round(glideY) : 0;
   const glideRowDelta = rgy === 0 ? 0 : sideMapGlideRowDelta(rgy);
   const rootSideY = !abs && sideMap ? ty * TILE + anchorY + rgy : undefined;
-  walk(atom[5], 2, { layer: baseLayer, stack: { seq: 0, nextSub: 0 } }, atom[11] ?? 0, atom[8] ?? 0, anchorY, rootSideY, ty + glideRowDelta, ty, anchorY, undefined, rootSideY, false, inheritedAlpha, [], 0, undefined, true, []);
+  // A floating map movable draws at layer zero on its own, but floats in
+  // its owner's stack in vis_contents. A missing layer keeps the rank default.
+  walk(atom[5], 2, {
+    layer: (rank === 1 || rank === 2) && atom[7] == null && !abs ? 0 : baseLayer,
+    stack: { seq: 0, nextSub: 0 },
+  }, atom[11] ?? 0, atom[8] ?? 0, anchorY, rootSideY, ty + glideRowDelta, ty, anchorY, undefined, rootSideY, false, inheritedAlpha, [], 0, undefined, true, []);
 }
 
 export function blendMode(blend: number): GlobalCompositeOperation {

@@ -707,4 +707,29 @@ assert.equal(sideMapRow(10 * 32 - 32), 9);
   }
 }
 
+// A movable can appear on its own tile and in another atom's vis_contents.
+// On an opaque floor only the floating copy is visible. A transparent floor
+// must still reveal the original, including when the parent is off screen.
+{
+  const item = { i: 'item.dmi', l: -2 };
+  const ops = [], seq = { n: 1 };
+  flatten([1, 2, 2, 0, 'floor', { i: 'floor.dmi' }], ops, seq);
+  flatten([2, 2, 2, 1, 'item', item], ops, seq);
+  flatten([3, 2, 2, 1, 'owner', { i: 'owner.dmi', o: [{ ...item, vi: 2 }] }], ops, seq);
+  sortDrawOps(ops);
+  assert.deepEqual(ops.map(op => [op.icon, op.layer]), [
+    ['item.dmi', 0], ['floor.dmi', 2], ['owner.dmi', 3], ['item.dmi', 3],
+  ]);
+
+  function rootLayer(rank, abs, loc) {
+    const ops = [];
+    flatten([4, 2, 2, rank, 'item', item, 0, loc], ops, { n: 1 }, abs);
+    return ops[0].layer;
+  }
+  assert.equal(rootLayer(2), 0);
+  assert.equal(rootLayer(0), 2);
+  assert.equal(rootLayer(1, [0, 0]), 3);
+  assert.equal(rootLayer(1, undefined, 3), 3);
+}
+
 console.log('PASS background layer & SIDE_MAP ordering');
