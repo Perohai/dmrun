@@ -187,11 +187,17 @@ pub fn normalize_color(value: &Value) -> (Value, Option<f32>) {
                 }
             }
             5 => {
-                if list.items.iter().all(|v| matches!(v, Value::Text(_))) {
+                if list.items.iter().all(|v| matches!(v, Value::Text(_) | Value::Null)) {
                     let mut rows = [[0u8; 4]; 5];
                     let mut ok = true;
                     for (i, cell) in list.items.iter().enumerate() {
-                        let Value::Text(t) = cell else { ok = false; break };
+                        // Null keeps the corresponding identity row. The offset row is zero.
+                        let Value::Text(t) = cell else {
+                            if i < 4 {
+                                rows[i][i] = 255;
+                            }
+                            continue;
+                        };
                         let Some(([r, g, b], a)) = parse_matrix_color_str(t.as_str()) else {
                             ok = false;
                             break;

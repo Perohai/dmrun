@@ -344,6 +344,7 @@ pub(crate) fn is_special_field_sym(sym: Sym) -> bool {
             | sym::PIXLOC
             | sym::APPEARANCE
             | sym::ALPHA
+            | sym::COLOR
             | sym::FILTERS
             | sym::OVERLAYS
             | sym::UNDERLAYS
@@ -395,7 +396,7 @@ fn apply_pure_num_assign(cur: f32, rhs: f32, op: Option<AssignOp>) -> Option<f32
 #[inline]
 pub(crate) fn is_plain_writable_field_sym(sym: Sym) -> bool {
     !is_special_field_sym(sym)
-        && !matches!(sym, sym::DIR | sym::ICON | sym::ALPHA | sym::COLOR | sym::TAG | sym::OPACITY | sym::GENDER | sym::EYE)
+        && !matches!(sym, sym::DIR | sym::ICON | sym::TAG | sym::OPACITY | sym::GENDER | sym::EYE)
 }
 
 impl Vm {

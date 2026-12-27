@@ -1907,6 +1907,17 @@ impl Vm {
                 return Ok(Value::Num(f32::from(if sym == sym::MAPTEXT_WIDTH { w } else { h })));
             }
         }
+        if sym == sym::COLOR && (kind.is_atom() || kind == Kind::Appearance
+            || (self.has_type_flag(o.ty, tflags::IMAGE) && !self.has_type_flag(o.ty, tflags::MUTABLE_APPEARANCE)))
+        {
+            // BYOND returns a copy of the matrix. Editing it must not mutate the appearance.
+            if let Some(Value::List(color)) = o.vars.get_sym(sym::COLOR) {
+                let color = color.borrow();
+                if color.items.len() == 20 {
+                    return Ok(Value::list(color.items.to_vec()));
+                }
+            }
+        }
         if sym == sym::ALPHA && (kind.is_atom() || kind == Kind::Appearance || self.has_type_flag(o.ty, tflags::IMAGE)) {
             if let Some(Value::List(color)) = o.vars.get_sym(sym::COLOR) {
                 let color = color.borrow();
@@ -2454,7 +2465,8 @@ impl Vm {
         if !o.vars.contains_sym(sym) {
             return err(format!("undefined var {}", self.sym_str(sym)));
         }
-        let appearance_color = sym == sym::COLOR && (atom || self.has_type_flag(ty, tflags::IMAGE));
+        let appearance_color = sym == sym::COLOR && (atom || (self.has_type_flag(ty, tflags::IMAGE)
+            && !(matches!(v, Value::List(_)) && self.has_type_flag(ty, tflags::MUTABLE_APPEARANCE))));
         let anchored_truthy = k.is_movable() && sym == self.sym_anchored && v.truthy();
         let (v, alpha) = if appearance_color { crate::appearance::normalize_color(&v) } else { (v, None) };
         self.gc_assign_own_sym(id, sym, v);
