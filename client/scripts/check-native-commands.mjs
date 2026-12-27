@@ -1,6 +1,7 @@
 // Chromium renders the shipped transparent native overlay. The local WebSocket
 // fixture stands in for the Rust host; no GPU map or server is required.
 import assert from 'node:assert/strict';
+import { EventEmitter, once } from 'node:events';
 import { mkdirSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { resolve } from 'node:path';
@@ -35,6 +36,7 @@ try {
       return file ? route.fulfill({ path: resolve(dist, file) }) : route.abort();
     });
     let post, close, connected = true;
+    const measurements = new EventEmitter();
     await ctx.routeWebSocket('ws://127.0.0.1/ws**', bridge => {
       post = packet => bridge.send(JSON.stringify(packet));
       close = () => bridge.close();
@@ -45,6 +47,8 @@ try {
           post({ t: 'native_settings_state', themeMode: theme });
           post({ t: 'native_status', connected });
           post({ t: 'verbs', list: verbs });
+        } else if (packet.t === 'measure_reply') {
+          measurements.emit('reply', packet);
         } else if (packet.t === 'command' || packet.t === 'map_key') {
           sent.push(packet);
           post({ t: 'chat', text: 'Confirmed ' + packet.text });
@@ -60,6 +64,14 @@ try {
       const filter = page.locator('.verb-search'), cmd = page.locator('#cmd');
       const button = page.locator('#cmd-send'), jump = page.locator('#jump-latest');
       await filter.waitFor();
+      // Exercise real line boxes in Chromium. A measuring wrapper must not
+      // impose a minimum height on a nested span, even under fractional zoom.
+      await page.locator('#maptext').evaluate(el => { el.style.zoom = '2.5'; });
+      const reply = once(measurements, 'reply', { signal: AbortSignal.timeout(5000) });
+      post({ t: 'measure', id: 81, width: 112, style: '',
+        text: '<span style="color:red"><span style="line-height:6px">aa<br>bb</span></span>' });
+      assert.deepEqual(await reply, [{ t: 'measure_reply', id: 81, width: 112, height: 12 }]);
+      await page.locator('#maptext').evaluate(el => { el.style.zoom = ''; });
       await page.evaluate(value => window.dmrunNativeShell.setSidebarWidth(value), side);
       assert.ok(await button.getAttribute('aria-label'));
       assert.ok(await filter.getAttribute('aria-label'));
