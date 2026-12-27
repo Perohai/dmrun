@@ -1,19 +1,22 @@
-//! Pure-Rust Cranelift hot-proc JIT compiler (`--features jit`).
+//! Pure-Rust Cranelift hot-proc JIT & natural-loop OSR compiler (`--features jit`).
 //!
-//! Targets hot, side-effect-free, non-sleeping DM procedures dominated by
-//! numeric arithmetic, bitwise math, branches, switches, `for(var/i in a to b)`
-//! range loops, `for(var/T in list)` field-scanning loops, scalar math builtins,
-//! nullable `Obj`/`List` operations, plain field/coord reads, and read-only
-//! type/list predicates.
+//! Targets hot DM procedures and natural loops dominated by numeric arithmetic,
+//! bitwise math, branches, switches, `for(var/i in a to b)` range loops,
+//! `for(var/T in list)` field-scanning loops, scalar math builtins, nullable
+//! `Obj`/`List` operations, plain field/coord reads, read-only type/list
+//! predicates, side-effect-safe pure-data numeric field writes (A1), speculative
+//! compile-time inlining of small callees up to depth 2 (B1), and natural-loop
+//! On-Stack Replacement with statement-boundary cold-branch side-exits (C).
 //!
-//! ## Deopt / Bailout Safety Guarantee
-//! JIT-compiled procedures never mutate DM heap objects, globals, lists, GC
-//! refcounts, or `Frame::slot_locals` prior to returning. On any dynamic guard
-//! failure (non-`Num` operand, division/modulo by zero, field IC miss or non-`Num`
-//! field, non-plain list, or tick budget exhaustion), the native code returns
-//! `JIT_BAILOUT` (`0`), leaving the VM completely unmodified so the bytecode
-//! interpreter executes the procedure from `pc = 0` with 100% BYOND 516.1689
-//! parity (exact runtime errors, exceptions, operator overloads, and GC).
+//! ## Deopt / Bailout & Zero-Double-Write Safety Guarantee
+//! - Whole-proc JIT only allows A1 field writes once all bailout-capable
+//!   operations have already succeeded (no bailout-capable op is reachable after
+//!   the first write, and `max_budget >= straight_line_budget` is guarded at
+//!   entry). Therefore `JIT_BAILOUT` (`0`) leaves the VM completely unmodified.
+//! - Loop OSR commits completed statements' dirty `Num | Null` slots and range
+//!   state on statement-boundary exits (`JIT_OSR_EXIT`, `JIT_OSR_COLD_EXIT`,
+//!   `JIT_OSR_GUARD_EXIT`) and forbids any bailout-capable op after a mutation
+//!   within the same statement, making double-writes mathematically impossible.
 
 use std::cell::{RefCell, UnsafeCell};
 use std::collections::VecDeque;
@@ -22,8 +25,8 @@ use std::rc::Rc;
 
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::{
-    types, AbiParam, Block, InstBuilder, MemFlagsData, StackSlotData, StackSlotKind,
-    Value as ClifVal,
+    types, AbiParam, Block, FuncRef, InstBuilder, MemFlagsData, StackSlot, StackSlotData,
+    StackSlotKind, Value as ClifVal,
 };
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
@@ -33,7 +36,7 @@ use dm::ast::{AssignOp, Expression, Follow, Term};
 use dm::objtree::NodeIndex;
 
 use crate::interp::{
-    sym, tflags, Frame, Kind, Obj, ObjPage, OwnVars, Place, PointerTarget, TypeDefaults,
+    sym, tflags, Frame, Kind, Obj, ObjPage, OwnVars, Place, PointerTarget, Sym, TypeDefaults,
     VarLayout, VarStore, Vm,
 };
 use crate::value::{
@@ -41,6 +44,7 @@ use crate::value::{
     Value,
 };
 use crate::vm_code::*;
+use crate::vm_exec::RangeState;
 
 const _: () = assert!(std::mem::size_of::<Option<Box<ObjPage>>>() == std::mem::size_of::<usize>());
 const _: () = assert!(std::mem::size_of::<Option<Box<Obj>>>() == std::mem::size_of::<usize>());
@@ -120,10 +124,23 @@ const MAX_JIT_OPS: usize = 2048;
 const MAX_JIT_PROCS_PER_THREAD: usize = 4096;
 const MAX_CONSECUTIVE_JIT_BAILOUTS: u8 = 8;
 
+const MAX_INLINE_DEPTH: usize = 2;
+const MAX_INLINE_OPS: usize = 64;
+const MAX_INLINE_SLOTS: usize = 16;
+
+const MAX_OSR_LOOPS_PER_PROC: usize = 8;
+const MAX_OSR_UNITS_PER_THREAD: usize = 4096;
+const MAX_CONSECUTIVE_OSR_GUARD_EXITS: u8 = 8;
+const OSR_STATE_READY: u8 = 1;
+const OSR_STATE_REJECTED: u8 = 2;
+
 pub(super) const JIT_BAILOUT: i32 = 0;
 pub(super) const JIT_OK_NUM: i32 = 1;
 pub(super) const JIT_OK_NULL: i32 = 2;
 pub(super) const JIT_OK_OBJ: i32 = 3;
+pub(super) const JIT_OSR_EXIT: i32 = 4;
+pub(super) const JIT_OSR_COLD_EXIT: i32 = 5;
+pub(super) const JIT_OSR_GUARD_EXIT: i32 = 6;
 
 const SLOT_KIND_UNUSED: u8 = 0;
 const SLOT_KIND_NUM: u8 = 1;
@@ -238,6 +255,20 @@ thread_local! {
         const { std::cell::Cell::new([const { Vec::new() }; MAX_JIT_ITERS]) };
 }
 
+struct JitPins {
+    pinned_layouts: RefCell<Vec<Rc<VarLayout>>>,
+    pinned_defaults: RefCell<Vec<Rc<TypeDefaults>>>,
+}
+
+impl JitPins {
+    fn new() -> Self {
+        Self {
+            pinned_layouts: RefCell::new(Vec::new()),
+            pinned_defaults: RefCell::new(Vec::new()),
+        }
+    }
+}
+
 #[repr(C)]
 struct JitCtx {
     vm: *mut Vm,
@@ -245,18 +276,26 @@ struct JitCtx {
     obj_pages_ptr: *const *const ObjPage,
     obj_pages_len: usize,
     mono_caches_ptr: *mut JitFieldICCache,
-    compiled: *const JitCompiled,
-    num_args: *const f32,
-    num_arg_tags: *const u8,
+    compiled_pins: *const JitPins,
+    num_args: *mut f32,
+    num_arg_tags: *mut u8,
     obj_args: *const u32,
     list_args: *const *const ListCell,
     iter_ptrs: MaybeUninit<[*const u32; MAX_JIT_ITERS]>,
     iter_lens: MaybeUninit<[u64; MAX_JIT_ITERS]>,
     max_budget: u64,
     budget_used: u64,
+    inlined_calls: u64,
+    dirty_slots: u64,
     src_obj: u32,
     out_num: f32,
     out_obj: u32,
+    range_cur: f32,
+    range_end: f32,
+    range_step: f32,
+    osr_exit_pc: u32,
+    osr_loc_idx: u32,
+    hud_watchers_empty: u8,
     // Rust-only storage, never accessed directly by JIT IR.
     iter_storage: Option<[Vec<u32>; MAX_JIT_ITERS]>,
 }
@@ -265,16 +304,45 @@ type JitEntryFn = unsafe extern "C" fn(*mut JitCtx) -> i32;
 
 struct JitCompiled {
     entry: JitEntryFn,
+    epoch: u32,
     param_kinds: [u8; MAX_JIT_PARAMS],
     fixed_params: usize,
     needs_src_obj: bool,
+    has_writes: bool,
+    straight_line_budget: u64,
+    max_inline_depth: usize,
     has_num_params: bool,
     has_obj_params: bool,
     has_list_params: bool,
     has_iters: bool,
     mono_caches: UnsafeCell<Box<[JitFieldICCache]>>,
-    pinned_layouts: RefCell<Vec<Rc<VarLayout>>>,
-    pinned_defaults: RefCell<Vec<Rc<TypeDefaults>>>,
+    pins: JitPins,
+}
+
+struct OsrCompiled {
+    entry: JitEntryFn,
+    epoch: u32,
+    num_import_slots: Box<[u16]>,
+    obj_import_slots: Box<[u16]>,
+    list_import_slots: Box<[u16]>,
+    needs_src_obj: bool,
+    needs_outer_range: bool,
+    has_writes: bool,
+    max_inline_depth: usize,
+    mono_caches: UnsafeCell<Box<[JitFieldICCache]>>,
+    pins: JitPins,
+}
+
+struct OsrSlotEntry {
+    header_pc: u32,
+    state: u8,
+    guard_exits: u8,
+    compiled: Option<Box<OsrCompiled>>,
+}
+
+struct OsrProcTable {
+    epoch: u32,
+    entries: Vec<OsrSlotEntry>,
 }
 
 #[inline]
@@ -291,7 +359,7 @@ unsafe fn populate_mono_cache(
     ctx: &JitCtx,
     cache_idx: usize,
     obj: &Obj,
-    sym: crate::sym::Sym,
+    sym: Sym,
     num_or_null: Option<f32>,
 ) {
     if ctx.mono_caches_ptr.is_null() {
@@ -318,26 +386,26 @@ unsafe fn populate_mono_cache(
     if dup {
         return;
     }
-    let compiled = &*ctx.compiled;
+    let pins = &*ctx.compiled_pins;
     let cache = &mut site.entries[slot];
     if let Some(own_slot) = obj.vars.lookup_own_slot(sym) {
-        compiled
-            .pinned_layouts
+        let Ok(byte_off) = u32::try_from(own_slot * std::mem::size_of::<Value>()) else {
+            return;
+        };
+        pins.pinned_layouts
             .borrow_mut()
             .push(obj.vars.own.layout().clone());
         cache.layout_word = layout_word;
         cache.defaults_word = 0;
-        cache.val_offset_or_bits = (own_slot * std::mem::size_of::<Value>()) as u32;
+        cache.val_offset_or_bits = byte_off;
         cache.ty_idx = ty_idx;
         cache.kind = kind;
         cache.mode = MONO_MODE_OWN;
     } else {
-        compiled
-            .pinned_layouts
+        pins.pinned_layouts
             .borrow_mut()
             .push(obj.vars.own.layout().clone());
-        compiled
-            .pinned_defaults
+        pins.pinned_defaults
             .borrow_mut()
             .push(obj.vars.defaults.clone());
         cache.layout_word = layout_word;
@@ -358,6 +426,53 @@ unsafe fn populate_mono_cache(
 }
 
 #[inline]
+unsafe fn populate_mono_write_cache(
+    ctx: &JitCtx,
+    cache_idx: usize,
+    obj: &Obj,
+    own_slot: usize,
+) {
+    if ctx.mono_caches_ptr.is_null() {
+        return;
+    }
+    let Ok(byte_off) = u32::try_from(own_slot * std::mem::size_of::<Value>()) else {
+        return;
+    };
+    let site = &mut *ctx.mono_caches_ptr.add(cache_idx);
+    let slot = if site.entries[0].mode == MONO_MODE_EMPTY {
+        Some(0)
+    } else if site.entries[1].mode == MONO_MODE_EMPTY {
+        Some(1)
+    } else {
+        None
+    };
+    let Some(slot) = slot else {
+        return;
+    };
+    let layout_word = obj.vars.own.layout_raw_word();
+    let ty_idx = obj.ty.index() as u32;
+    let kind = obj.kind as u8;
+    let dup = slot == 1
+        && site.entries[0].layout_word == layout_word
+        && site.entries[0].ty_idx == ty_idx
+        && site.entries[0].kind == kind;
+    if dup {
+        return;
+    }
+    let pins = &*ctx.compiled_pins;
+    pins.pinned_layouts
+        .borrow_mut()
+        .push(obj.vars.own.layout().clone());
+    let cache = &mut site.entries[slot];
+    cache.layout_word = layout_word;
+    cache.defaults_word = 0;
+    cache.val_offset_or_bits = byte_off;
+    cache.ty_idx = ty_idx;
+    cache.kind = kind;
+    cache.mode = MONO_MODE_OWN;
+}
+
+#[inline]
 fn live_list_ptr(vm: &Vm, list: &Rc<ListCell>) -> Option<*const ListCell> {
     if !list.is_atom_view() {
         return Some(Rc::as_ptr(list));
@@ -374,53 +489,12 @@ fn live_list_ptr(vm: &Vm, list: &Rc<ListCell>) -> Option<*const ListCell> {
 // Extern "C" runtime helpers called from Cranelift native code
 // ---------------------------------------------------------------------------
 
-/// Slow path for `FieldIC`-backed numeric/null reads. Returns `1` (Num), `2` (Null), or `0` (bail).
+/// Slow path for plain numeric/null field reads (`FieldIC` or `LoadInstanceVar`,
+/// root proc or inlined callee). Returns `1` (Num), `2` (Null), or `0` (bail).
 unsafe extern "C" fn jit_read_num_field(
     ctx: *mut JitCtx,
     obj_id: u32,
-    ic_idx: u32,
-    out_num: *mut f32,
-) -> i32 {
-    if obj_id == NULL_OBJ_ID {
-        return 0;
-    }
-    let ctx = &*ctx;
-    let vm = &*ctx.vm;
-    let cp = &*ctx.cp;
-    let Some(obj) = vm.obj(ObjId(obj_id)) else {
-        return 0;
-    };
-    if !is_plain_field_obj(vm, obj) {
-        return 0;
-    }
-    let (name, flags) = cp.field_ics.read(ic_idx as usize, |ic| (ic.sym, ic.flags));
-    if (flags & FIELD_IC_PLAIN_READ) == 0 {
-        return 0;
-    }
-    let Some(val) = obj.vars.get_sym(name) else {
-        return 0;
-    };
-    match val {
-        Value::Num(n) => {
-            *out_num = *n;
-            populate_mono_cache(ctx, ic_idx as usize, obj, name, Some(*n));
-            1
-        }
-        Value::Null => {
-            *out_num = 0.0;
-            populate_mono_cache(ctx, ic_idx as usize, obj, name, None);
-            2
-        }
-        _ => 0,
-    }
-}
-
-/// Slow path for `Op::LoadInstanceVar` numeric/null reads with 2-way `JitFieldICCache` population.
-/// Returns `1` (Num), `2` (Null), or `0` (bail).
-unsafe extern "C" fn jit_read_instance_num(
-    ctx: *mut JitCtx,
-    obj_id: u32,
-    sym_idx: u32,
+    sym_raw: u32,
     cache_idx: u32,
     out_num: *mut f32,
 ) -> i32 {
@@ -429,33 +503,120 @@ unsafe extern "C" fn jit_read_instance_num(
     }
     let ctx = &*ctx;
     let vm = &*ctx.vm;
-    let cp = &*ctx.cp;
     let Some(obj) = vm.obj(ObjId(obj_id)) else {
         return 0;
     };
     if !is_plain_field_obj(vm, obj) {
         return 0;
     }
-    let sym = cp.syms[sym_idx as usize].0;
-    if crate::vm_exec::is_special_field_sym(sym) || vm.static_member_names.contains(&sym) {
-        return 0;
-    }
-    let Some(val) = obj.vars.get_sym(sym) else {
+    let name = Sym(sym_raw);
+    let Some(val) = obj.vars.get_sym(name) else {
         return 0;
     };
     match val {
         Value::Num(n) => {
             *out_num = *n;
-            populate_mono_cache(ctx, cache_idx as usize, obj, sym, Some(*n));
+            populate_mono_cache(ctx, cache_idx as usize, obj, name, Some(*n));
             1
         }
         Value::Null => {
             *out_num = 0.0;
-            populate_mono_cache(ctx, cache_idx as usize, obj, sym, None);
+            populate_mono_cache(ctx, cache_idx as usize, obj, name, None);
             2
         }
         _ => 0,
     }
+}
+
+/// Cold path for side-effect-safe pure-data numeric field writes and compound writes.
+/// Validates ALL preconditions BEFORE mutating, promotes default->own when needed,
+/// populates the 2-way write `JitFieldICCache` (`MONO_MODE_OWN`), and returns `1` on
+/// success or `0` on bailout/side-exit (guaranteed zero mutations on `0`!).
+unsafe extern "C" fn jit_write_num_field(
+    ctx: *mut JitCtx,
+    obj_id: u32,
+    sym_raw: u32,
+    cache_idx: u32,
+    aop_byte: u32,
+    rhs: f32,
+    out_num: *mut f32,
+) -> i32 {
+    if obj_id == NULL_OBJ_ID || crate::interp::trace_write_active() {
+        return 0;
+    }
+    let ctx = &*ctx;
+    let vm = &mut *ctx.vm;
+    let name = Sym(sym_raw);
+    let type_flags_ptr = vm.type_flags.as_ptr();
+    let type_flags_len = vm.type_flags.len();
+    let obj_opt = {
+        let o = vm.objs.get_mut(obj_id as usize);
+        #[cfg(test)]
+        let o = o.or_else(|| vm.test_high_objs.get_mut(&ObjId(obj_id)).map(|b| b.as_mut()));
+        o
+    };
+    let Some(obj) = obj_opt else {
+        return 0;
+    };
+    let ty_flags = if obj.ty.index() < type_flags_len {
+        *type_flags_ptr.add(obj.ty.index())
+    } else {
+        0
+    };
+    let plain_obj = obj.kind.is_atom()
+        || (obj.kind == Kind::Datum && (ty_flags & crate::vm_exec::PLAIN_DATUM_DISALLOWED_FLAGS) == 0);
+    if !plain_obj {
+        return 0;
+    }
+    // Plain datums (`rev & 1 == 0`) must bail before mutating if HUD watchers are active.
+    if (obj.vars.rev & 1) == 0 && !crate::interp::hud_watchers_empty() {
+        return 0;
+    }
+    let Some(cur_val) = obj.vars.get_sym(name) else {
+        return 0;
+    };
+    let aop = unpack_assign_op(aop_byte as u8);
+    let new_val = match (aop, cur_val) {
+        (AssignOp::Assign, Value::Num(_) | Value::Null) => rhs,
+        (AssignOp::AddAssign, Value::Num(cur)) => *cur + rhs,
+        (AssignOp::SubAssign, Value::Num(cur)) => *cur - rhs,
+        (AssignOp::MulAssign, Value::Num(cur)) => *cur * rhs,
+        (AssignOp::DivAssign, Value::Num(cur)) => {
+            if rhs == 0.0 {
+                return 0;
+            }
+            *cur / rhs
+        }
+        (AssignOp::ModAssign, Value::Num(cur)) => {
+            if !(cur.abs() < 2147483648.0 && rhs.abs() < 2147483648.0) {
+                return 0;
+            }
+            let (ia, ib) = (*cur as i32, rhs as i32);
+            if ib == 0 {
+                return 0;
+            }
+            (ia % ib) as f32
+        }
+        _ => return 0,
+    };
+    if let Some(own_slot) = obj.vars.lookup_own_slot(name) {
+        // SAFETY: `own_slot < obj.vars.own.len()` and `cur_val` was `Num | Null` (non-GC).
+        *obj.vars.own.vals.add(own_slot) = Value::Num(new_val);
+        if (obj.vars.rev & 1) == 0 {
+            obj.vars.rev = obj.vars.rev.saturating_add(2);
+        }
+        populate_mono_write_cache(ctx, cache_idx as usize, obj, own_slot);
+    } else {
+        // First write promotes from TypeDefaults -> OwnVars safely (`FIELD_IC_PURE_DATA`
+        // guarantees non-light, non-visual, non-const, non-converting).
+        let old = obj.vars.insert_sym_inner(name, Value::Num(new_val), false);
+        debug_assert!(old.is_none());
+        if let Some(own_slot) = obj.vars.lookup_own_slot(name) {
+            populate_mono_write_cache(ctx, cache_idx as usize, obj, own_slot);
+        }
+    }
+    *out_num = new_val;
+    1
 }
 
 /// Slow path for `x`/`y`/`z` coordinate reads (`coord_idx`: 0 = x, 1 = y, 2 = z).
@@ -523,12 +684,12 @@ unsafe extern "C" fn jit_read_coord_field(
     0
 }
 
-/// Read an `Obj`-typed (or `Null`) field via `FieldIC` (supports plain fields and `sym::LOC`).
+/// Read an `Obj`-typed (or `Null`) field by `Sym` (supports plain fields and `sym::LOC`).
 /// Returns `1` (ok, `out_obj` = live id or `NULL_OBJ_ID`), or `0` (bail).
 unsafe extern "C" fn jit_read_obj_field(
     ctx: *mut JitCtx,
     obj_id: u32,
-    ic_idx: u32,
+    sym_raw: u32,
     out_obj: *mut u32,
 ) -> i32 {
     if obj_id == NULL_OBJ_ID {
@@ -536,15 +697,11 @@ unsafe extern "C" fn jit_read_obj_field(
     }
     let ctx = &*ctx;
     let vm = &*ctx.vm;
-    let cp = &*ctx.cp;
     let Some(obj) = vm.obj(ObjId(obj_id)) else {
         return 0;
     };
-    let (name, flags) = cp.field_ics.read(ic_idx as usize, |ic| (ic.sym, ic.flags));
+    let name = Sym(sym_raw);
     if name == sym::LOC {
-        if vm.static_member_names.contains(&sym::LOC) {
-            return 0;
-        }
         if obj.kind.is_atom() {
             let target = match obj.loc {
                 Some(l) if l.0 == NULL_OBJ_ID => return 0,
@@ -585,7 +742,7 @@ unsafe extern "C" fn jit_read_obj_field(
         }
         return 0;
     }
-    if (flags & FIELD_IC_PLAIN_READ) == 0 || !is_plain_field_obj(vm, obj) {
+    if !is_plain_field_obj(vm, obj) {
         return 0;
     }
     let Some(val) = obj.vars.get_sym(name) else {
@@ -611,57 +768,11 @@ unsafe extern "C" fn jit_read_obj_field(
     }
 }
 
-/// Read an `Obj`-typed (or `Null`) plain instance variable (`Op::LoadInstanceVar`).
-unsafe extern "C" fn jit_read_instance_obj(
-    ctx: *mut JitCtx,
-    obj_id: u32,
-    sym_idx: u32,
-    out_obj: *mut u32,
-) -> i32 {
-    if obj_id == NULL_OBJ_ID {
-        return 0;
-    }
-    let ctx = &*ctx;
-    let vm = &*ctx.vm;
-    let cp = &*ctx.cp;
-    let Some(obj) = vm.obj(ObjId(obj_id)) else {
-        return 0;
-    };
-    if !is_plain_field_obj(vm, obj) {
-        return 0;
-    }
-    let sym = cp.syms[sym_idx as usize].0;
-    if crate::vm_exec::is_special_field_sym(sym) || vm.static_member_names.contains(&sym) {
-        return 0;
-    }
-    let Some(val) = obj.vars.get_sym(sym) else {
-        return 0;
-    };
-    match val {
-        Value::Null => {
-            *out_obj = NULL_OBJ_ID;
-            1
-        }
-        Value::Ref(id) => {
-            if id.0 == NULL_OBJ_ID {
-                return 0;
-            }
-            *out_obj = if vm.obj(*id).is_some() {
-                id.0
-            } else {
-                NULL_OBJ_ID
-            };
-            1
-        }
-        _ => 0,
-    }
-}
-
-/// Read a `List`-typed (or `Null`) plain field via `FieldIC`.
+/// Read a `List`-typed (or `Null`) plain field by `Sym`.
 unsafe extern "C" fn jit_read_list_field(
     ctx: *mut JitCtx,
     obj_id: u32,
-    ic_idx: u32,
+    sym_raw: u32,
     out_list: *mut *const ListCell,
 ) -> i32 {
     if obj_id == NULL_OBJ_ID {
@@ -669,60 +780,14 @@ unsafe extern "C" fn jit_read_list_field(
     }
     let ctx = &*ctx;
     let vm = &*ctx.vm;
-    let cp = &*ctx.cp;
     let Some(obj) = vm.obj(ObjId(obj_id)) else {
         return 0;
     };
     if !is_plain_field_obj(vm, obj) {
         return 0;
     }
-    let (name, flags) = cp.field_ics.read(ic_idx as usize, |ic| (ic.sym, ic.flags));
-    if (flags & FIELD_IC_PLAIN_READ) == 0 {
-        return 0;
-    }
+    let name = Sym(sym_raw);
     let Some(val) = obj.vars.get_sym(name) else {
-        return 0;
-    };
-    match val {
-        Value::Null => {
-            *out_list = std::ptr::null();
-            1
-        }
-        Value::List(rc) => {
-            let Some(ptr) = live_list_ptr(vm, rc) else {
-                return 0;
-            };
-            *out_list = ptr;
-            1
-        }
-        _ => 0,
-    }
-}
-
-/// Read a `List`-typed (or `Null`) plain instance var (`Op::LoadInstanceVar`).
-unsafe extern "C" fn jit_read_instance_list(
-    ctx: *mut JitCtx,
-    obj_id: u32,
-    sym_idx: u32,
-    out_list: *mut *const ListCell,
-) -> i32 {
-    if obj_id == NULL_OBJ_ID {
-        return 0;
-    }
-    let ctx = &*ctx;
-    let vm = &*ctx.vm;
-    let cp = &*ctx.cp;
-    let Some(obj) = vm.obj(ObjId(obj_id)) else {
-        return 0;
-    };
-    if !is_plain_field_obj(vm, obj) {
-        return 0;
-    }
-    let sym = cp.syms[sym_idx as usize].0;
-    if crate::vm_exec::is_special_field_sym(sym) || vm.static_member_names.contains(&sym) {
-        return 0;
-    }
-    let Some(val) = obj.vars.get_sym(sym) else {
         return 0;
     };
     match val {
@@ -743,13 +808,12 @@ unsafe extern "C" fn jit_read_instance_list(
 
 unsafe extern "C" fn jit_read_global_num(
     ctx: *mut JitCtx,
-    sym_idx: u32,
+    sym_raw: u32,
     out_num: *mut f32,
 ) -> i32 {
     let ctx = &*ctx;
     let vm = &*ctx.vm;
-    let cp = &*ctx.cp;
-    let sym = cp.syms[sym_idx as usize].0;
+    let sym = Sym(sym_raw);
     match vm.globals.get(&sym) {
         Some(Value::Num(n)) => {
             *out_num = *n;
@@ -1127,12 +1191,10 @@ unsafe extern "C" fn jit_assign_shr(a: f32, b: f32) -> f32 {
 
 struct HelperIds {
     read_num_field: FuncId,
-    read_instance_num: FuncId,
+    write_num_field: FuncId,
     read_coord_field: FuncId,
     read_obj_field: FuncId,
-    read_instance_obj: FuncId,
     read_list_field: FuncId,
-    read_instance_list: FuncId,
     read_global_num: FuncId,
     iter_start: FuncId,
     list_get_num: FuncId,
@@ -1160,12 +1222,84 @@ struct HelperIds {
     assign_shr: FuncId,
 }
 
+struct LocalHelpers {
+    read_num_field: FuncRef,
+    write_num_field: FuncRef,
+    read_coord_field: FuncRef,
+    read_obj_field: FuncRef,
+    read_list_field: FuncRef,
+    read_global_num: FuncRef,
+    iter_start: FuncRef,
+    list_get_num: FuncRef,
+    list_get_obj: FuncRef,
+    list_len: FuncRef,
+    length_list: FuncRef,
+    length_obj_ok: FuncRef,
+    values_sum: FuncRef,
+    obj_kind: FuncRef,
+    istype_obj: FuncRef,
+    istype_obj_obj: FuncRef,
+    istype_list: FuncRef,
+    equiv_obj: FuncRef,
+    fmodf: FuncRef,
+    powf: FuncRef,
+    clamp: FuncRef,
+    sin: FuncRef,
+    cos: FuncRef,
+    tan: FuncRef,
+    arctan1: FuncRef,
+    arctan2: FuncRef,
+    log1: FuncRef,
+    log2: FuncRef,
+    assign_shl: FuncRef,
+    assign_shr: FuncRef,
+}
+
+impl LocalHelpers {
+    fn declare(module: &mut JITModule, ids: &HelperIds, func: &mut cranelift_codegen::ir::Function) -> Self {
+        Self {
+            read_num_field: module.declare_func_in_func(ids.read_num_field, func),
+            write_num_field: module.declare_func_in_func(ids.write_num_field, func),
+            read_coord_field: module.declare_func_in_func(ids.read_coord_field, func),
+            read_obj_field: module.declare_func_in_func(ids.read_obj_field, func),
+            read_list_field: module.declare_func_in_func(ids.read_list_field, func),
+            read_global_num: module.declare_func_in_func(ids.read_global_num, func),
+            iter_start: module.declare_func_in_func(ids.iter_start, func),
+            list_get_num: module.declare_func_in_func(ids.list_get_num, func),
+            list_get_obj: module.declare_func_in_func(ids.list_get_obj, func),
+            list_len: module.declare_func_in_func(ids.list_len, func),
+            length_list: module.declare_func_in_func(ids.length_list, func),
+            length_obj_ok: module.declare_func_in_func(ids.length_obj_ok, func),
+            values_sum: module.declare_func_in_func(ids.values_sum, func),
+            obj_kind: module.declare_func_in_func(ids.obj_kind, func),
+            istype_obj: module.declare_func_in_func(ids.istype_obj, func),
+            istype_obj_obj: module.declare_func_in_func(ids.istype_obj_obj, func),
+            istype_list: module.declare_func_in_func(ids.istype_list, func),
+            equiv_obj: module.declare_func_in_func(ids.equiv_obj, func),
+            fmodf: module.declare_func_in_func(ids.fmodf, func),
+            powf: module.declare_func_in_func(ids.powf, func),
+            clamp: module.declare_func_in_func(ids.clamp, func),
+            sin: module.declare_func_in_func(ids.sin, func),
+            cos: module.declare_func_in_func(ids.cos, func),
+            tan: module.declare_func_in_func(ids.tan, func),
+            arctan1: module.declare_func_in_func(ids.arctan1, func),
+            arctan2: module.declare_func_in_func(ids.arctan2, func),
+            log1: module.declare_func_in_func(ids.log1, func),
+            log2: module.declare_func_in_func(ids.log2, func),
+            assign_shl: module.declare_func_in_func(ids.assign_shl, func),
+            assign_shr: module.declare_func_in_func(ids.assign_shr, func),
+        }
+    }
+}
+
 struct JitEngine {
     module: JITModule,
     fbx: FunctionBuilderContext,
     helpers: HelperIds,
     next_id: u64,
     compiled: Vec<Box<JitCompiled>>,
+    osr_tables: Vec<Box<OsrProcTable>>,
+    osr_unit_count: usize,
 }
 
 impl JitEngine {
@@ -1185,12 +1319,10 @@ impl JitEngine {
             .ok()?;
         let mut builder = JITBuilder::with_isa(isa, cranelift_module::default_libcall_names());
         builder.symbol("dmrun_jit_read_num_field", jit_read_num_field as *const u8);
-        builder.symbol("dmrun_jit_read_instance_num", jit_read_instance_num as *const u8);
+        builder.symbol("dmrun_jit_write_num_field", jit_write_num_field as *const u8);
         builder.symbol("dmrun_jit_read_coord_field", jit_read_coord_field as *const u8);
         builder.symbol("dmrun_jit_read_obj_field", jit_read_obj_field as *const u8);
-        builder.symbol("dmrun_jit_read_instance_obj", jit_read_instance_obj as *const u8);
         builder.symbol("dmrun_jit_read_list_field", jit_read_list_field as *const u8);
-        builder.symbol("dmrun_jit_read_instance_list", jit_read_instance_list as *const u8);
         builder.symbol("dmrun_jit_read_global_num", jit_read_global_num as *const u8);
         builder.symbol("dmrun_jit_iter_start", jit_iter_start as *const u8);
         builder.symbol("dmrun_jit_list_get_num", jit_list_get_num as *const u8);
@@ -1236,13 +1368,13 @@ impl JitEngine {
             read_num_field: decl(
                 &mut module,
                 "dmrun_jit_read_num_field",
-                &[ptr_ty, types::I32, types::I32, ptr_ty],
+                &[ptr_ty, types::I32, types::I32, types::I32, ptr_ty],
                 types::I32,
             )?,
-            read_instance_num: decl(
+            write_num_field: decl(
                 &mut module,
-                "dmrun_jit_read_instance_num",
-                &[ptr_ty, types::I32, types::I32, types::I32, ptr_ty],
+                "dmrun_jit_write_num_field",
+                &[ptr_ty, types::I32, types::I32, types::I32, types::I32, types::F32, ptr_ty],
                 types::I32,
             )?,
             read_coord_field: decl(
@@ -1257,21 +1389,9 @@ impl JitEngine {
                 &[ptr_ty, types::I32, types::I32, ptr_ty],
                 types::I32,
             )?,
-            read_instance_obj: decl(
-                &mut module,
-                "dmrun_jit_read_instance_obj",
-                &[ptr_ty, types::I32, types::I32, ptr_ty],
-                types::I32,
-            )?,
             read_list_field: decl(
                 &mut module,
                 "dmrun_jit_read_list_field",
-                &[ptr_ty, types::I32, types::I32, ptr_ty],
-                types::I32,
-            )?,
-            read_instance_list: decl(
-                &mut module,
-                "dmrun_jit_read_instance_list",
                 &[ptr_ty, types::I32, types::I32, ptr_ty],
                 types::I32,
             )?,
@@ -1413,6 +1533,8 @@ impl JitEngine {
             helpers,
             next_id: 0,
             compiled: Vec::new(),
+            osr_tables: Vec::new(),
+            osr_unit_count: 0,
         })
     }
 }
@@ -1425,31 +1547,634 @@ thread_local! {
 // Static Bytecode Analysis & Abstract Stack/Type Verification
 // ---------------------------------------------------------------------------
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BodyMode {
+    WholeProc,
+    Inlined {
+        depth: usize,
+    },
+    Osr {
+        header_pc: usize,
+        latch_pc: usize,
+        entry_rdepth: usize,
+    },
+}
+
+#[derive(Clone, Copy, Debug)]
+enum ReceiverGuard {
+    NoneGlobal,
+    CallerSrcNull,
+    CallerSrcTypeGlobal(u32),
+    RecvObjType(u32),
+}
+
+struct InlinedCallPlan {
+    callee: Rc<CProc>,
+    callee_ops: Vec<Op>,
+    analyzed: Box<AnalyzedBody>,
+    argc: usize,
+    guard: ReceiverGuard,
+    ret_kind: ValKind,
+}
+
+enum InlineLookup {
+    Ready(InlinedCallPlan),
+    Unwarmed,
+    NotInlinable,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct PcState {
     stack: Vec<ValKind>,
     switch_stack: Vec<ValKind>,
     range_depth: usize,
     iter_depth: usize,
+    /// WholeProc/Inlined: true once ANY heap write has occurred on any path to this PC.
+    /// Osr: true once ANY heap/slot/range mutation has occurred since `clean_pc`
+    /// (resets to `false` at every `sp == 0, sw == 0, rdepth == entry_rdepth` PC).
+    written: bool,
+    /// Osr only: latest clean `sp == 0, sw == 0, rdepth == entry_rdepth` PC.
+    clean_pc: usize,
 }
 
-struct AnalyzedProc {
+struct AnalyzedBody {
     slot_kinds: Vec<u8>,
     param_kinds: [u8; MAX_JIT_PARAMS],
     /// Output kind (`FIELD_KIND_*`) for each field/index-reading PC.
     field_kinds: Vec<u8>,
-    /// Cache slot index inside `JitCompiled::mono_caches` for numeric `LoadInstanceVar` PCs.
-    inst_cache_slots: Vec<u32>,
+    /// Dedicated `JitFieldICCache` slot index inside root `mono_caches` for numeric field
+    /// reads and A1 field writes (`u32::MAX` if unused).
+    mono_cache_slots: Vec<u32>,
     total_mono_caches: usize,
     /// Statically resolved declared type for each `Op::IsTypeDeclared` PC (`Some(ty)` or `None`).
     declared_types: Vec<Option<Option<NodeIndex>>>,
+    /// Speculatively inlined callees indexed by PC.
+    inlined_calls: Vec<Option<InlinedCallPlan>>,
+    /// For OSR: true for PCs that are cold-branch side-exit targets.
+    cold_exits: Vec<bool>,
+    /// Joined return `ValKind` across all reachable `Ret`/`RetVoid` (used by B1 inlining).
+    ret_kind: ValKind,
     needs_src_obj: bool,
+    needs_outer_range: bool,
+    has_writes: bool,
+    /// Upper bound on straight-line `Stmt` count (including inlined callees) for tail-write budget guard.
+    straight_line_budget: u64,
+    max_inline_depth: usize,
     max_stack: usize,
     max_ranges: usize,
     max_iters: usize,
     max_switches: usize,
     leaders: Vec<bool>,
     entry_states: Vec<Option<PcState>>,
+    num_import_slots: Vec<u16>,
+    obj_import_slots: Vec<u16>,
+    list_import_slots: Vec<u16>,
+}
+
+enum AnalyzeOutcome<T> {
+    Ready(T),
+    DeferForWarmIC,
+    Reject,
+}
+
+enum SinglePassOutcome {
+    Ready(AnalyzedBody),
+    DeferForWarmIC,
+    PruneAt(usize),
+    Reject,
+}
+
+#[inline]
+fn is_supported_write_aop(aop: AssignOp) -> bool {
+    matches!(
+        aop,
+        AssignOp::Assign
+            | AssignOp::AddAssign
+            | AssignOp::SubAssign
+            | AssignOp::MulAssign
+            | AssignOp::DivAssign
+            | AssignOp::ModAssign
+    )
+}
+
+#[inline]
+fn assign_op_byte(aop: AssignOp) -> u8 {
+    match aop {
+        AssignOp::Assign => 0,
+        AssignOp::AddAssign => 1,
+        AssignOp::SubAssign => 2,
+        AssignOp::MulAssign => 3,
+        AssignOp::DivAssign => 4,
+        AssignOp::ModAssign => 5,
+        _ => 0,
+    }
+}
+
+const RT_SLOT_UNSUPPORTED: u8 = 255;
+
+#[inline]
+fn runtime_slot_kind(v: &Value) -> u8 {
+    match v {
+        Value::Num(_) => SLOT_KIND_NUM,
+        Value::Ref(_) => SLOT_KIND_OBJ,
+        Value::List(_) => SLOT_KIND_LIST,
+        Value::Null => SLOT_KIND_UNUSED,
+        _ => RT_SLOT_UNSUPPORTED,
+    }
+}
+
+#[inline]
+fn val_kind_to_infer(vk: ValKind) -> InferSrc {
+    match vk {
+        ValKind::Null => InferSrc::Null,
+        ValKind::NumOrNull => InferSrc::Num,
+        ValKind::Obj => InferSrc::Obj,
+        ValKind::List | ValKind::Path(_) => InferSrc::Unknown,
+    }
+}
+
+#[inline]
+fn val_kind_matches_slot_kind(vk: ValKind, sk: u8) -> bool {
+    match sk {
+        SLOT_KIND_UNUSED => true,
+        SLOT_KIND_NUM => matches!(vk, ValKind::NumOrNull | ValKind::Null),
+        SLOT_KIND_OBJ => matches!(vk, ValKind::Obj | ValKind::Null),
+        SLOT_KIND_LIST => matches!(vk, ValKind::List | ValKind::Null),
+        _ => false,
+    }
+}
+
+/// True iff `op` at `pc` can branch to `bailout_block` / `fail_blk` at runtime.
+/// Used to enforce zero-double-write safety: no bailout-capable op may follow a
+/// heap write in WholeProc/Inlined, or any mutation before the next `sp == 0`
+/// commit point in Loop OSR.
+fn op_can_bail(
+    op: Op,
+    pc: usize,
+    entry_st: &PcState,
+    declared_ty: Option<Option<NodeIndex>>,
+    mode: BodyMode,
+) -> bool {
+    let sp = entry_st.stack.len();
+    match op {
+        Op::Add
+        | Op::Div
+        | Op::Mod
+        | Op::FloatMod
+        | Op::Pow
+        | Op::BitAnd
+        | Op::BitOr
+        | Op::BitXor
+        | Op::LShift
+        | Op::RShift
+        | Op::BitNot
+        | Op::IncrSlot(_, _)
+        | Op::IncrSlotPop(_, _)
+        | Op::SlotAddNum(_)
+        | Op::SlotSubNum(_)
+        | Op::SlotCompound(_)
+        | Op::LoadGlobal(_)
+        | Op::LoadSlotField(_, _)
+        | Op::AddSlotField(_, _)
+        | Op::LoadSelfField(_)
+        | Op::LoadInstanceVar(_)
+        | Op::GetField(_)
+        | Op::GetIndex
+        | Op::StoreSelfField(_)
+        | Op::SelfFieldCompound(_, _)
+        | Op::SelfFieldCompoundPop(_, _)
+        | Op::SetField(_)
+        | Op::SetFieldPop(_)
+        | Op::FieldCompound(_)
+        | Op::CallGlobalPos(_)
+        | Op::CallUnscopedPos(_)
+        | Op::CallProcPos(_)
+        | Op::SelfMethod0(_)
+        | Op::SlotMethod0(_, _)
+        | Op::RangeInit
+        | Op::IterStart(_) => true,
+        Op::Equiv | Op::NotEquiv => {
+            matches!(entry_st.stack.get(sp.wrapping_sub(1)), Some(ValKind::Obj))
+                || matches!(entry_st.stack.get(sp.wrapping_sub(2)), Some(ValKind::Obj))
+        }
+        Op::IsTypeDeclared(_) => {
+            matches!(entry_st.stack.get(sp.wrapping_sub(1)), Some(ValKind::List))
+                && matches!(declared_ty, Some(Some(_)))
+        }
+        Op::CallNative(nop, argc) => match nop {
+            NativeOp::Sqrt | NativeOp::Log | NativeOp::Clamp => true,
+            NativeOp::Round => argc == 2,
+            NativeOp::Length => {
+                matches!(
+                    entry_st.stack.get(sp.wrapping_sub(1)),
+                    Some(ValKind::List | ValKind::Obj)
+                )
+            }
+            NativeOp::ValuesSum => {
+                matches!(entry_st.stack.get(sp.wrapping_sub(1)), Some(ValKind::List))
+            }
+            NativeOp::IsType => {
+                matches!(entry_st.stack.get(sp.wrapping_sub(2)), Some(ValKind::List))
+            }
+            _ => false,
+        },
+        Op::Jump(t)
+        | Op::JumpIfFalse(t)
+        | Op::NotJumpIfFalse(t)
+        | Op::SlotJumpIfFalse(_, t)
+        | Op::JumpIfFalseKeep(t)
+        | Op::JumpIfTrueKeep(t)
+        | Op::JumpIfNullKeep(t)
+        | Op::JumpIfEq(t)
+        | Op::JumpIfNotEq(t)
+        | Op::JumpIfNotLess(t)
+        | Op::JumpIfNotLessEq(t)
+        | Op::JumpIfNotGreater(t)
+        | Op::JumpIfNotGreaterEq(t) => {
+            let target = t as usize;
+            if target <= pc {
+                // In OSR, jumping back to `header_pc` with empty stack exits cleanly to
+                // `header_pc` on budget exhaustion (committing all preceding writes).
+                !matches!(
+                    mode,
+                    BodyMode::Osr { header_pc, .. }
+                        if target == header_pc
+                            && matches!(op, Op::Jump(_))
+                            && entry_st.stack.is_empty()
+                            && entry_st.switch_stack.is_empty()
+                )
+            } else {
+                false
+            }
+        }
+        _ => false,
+    }
+}
+
+/// Resolve and recursively analyze a small warmed callee for B1 compile-time inlining.
+fn resolve_inline_candidate(
+    vm: &Vm,
+    cp: &CProc,
+    op: Op,
+    cur_depth: usize,
+    inline_stack: &[usize],
+) -> InlineLookup {
+    if cur_depth >= MAX_INLINE_DEPTH {
+        return InlineLookup::NotInlinable;
+    }
+    let root = vm.tree.root().index();
+    let (proc_id, argc, guard) = match op {
+        Op::CallGlobalPos(packed) => {
+            let (ic_idx, argc) = unpack_u24_u8(packed);
+            let (sym, mut pid) = cp.global_call_ics.read(ic_idx, |ic| (ic.sym, ic.proc_id));
+            if pid == GLOBAL_IC_EMPTY {
+                if let Some(&(_, _, known_pid)) = vm.root_user_procs.get(&sym) {
+                    if known_pid != u32::MAX {
+                        pid = known_pid;
+                    } else {
+                        return InlineLookup::Unwarmed;
+                    }
+                } else {
+                    return InlineLookup::Unwarmed;
+                }
+            }
+            if pid >= GLOBAL_IC_NATIVE {
+                return InlineLookup::NotInlinable;
+            }
+            (pid, argc, ReceiverGuard::NoneGlobal)
+        }
+        Op::CallUnscopedPos(packed) => {
+            let (ic_idx, argc) = unpack_u24_u8(packed);
+            let entries = cp.unscoped_call_ics.read(ic_idx, |ic| ic.entries);
+            let entry = if entries[0].proc_id != UNSCOPED_IC_EMPTY {
+                entries[0]
+            } else {
+                return InlineLookup::Unwarmed;
+            };
+            if entries[1].proc_id != UNSCOPED_IC_EMPTY && entries[1].proc_id != entry.proc_id {
+                return InlineLookup::NotInlinable;
+            }
+            if entry.proc_id >= UNSCOPED_IC_NATIVE {
+                return InlineLookup::NotInlinable;
+            }
+            if entry.cached_ty != root {
+                let flags = vm
+                    .type_flags
+                    .get(entry.cached_ty.index())
+                    .copied()
+                    .unwrap_or(0);
+                if (flags & (tflags::VECTOR | tflags::SAVEFILE)) != 0 {
+                    return InlineLookup::NotInlinable;
+                }
+            }
+            let guard = if entry.is_global {
+                if entry.cached_ty == root {
+                    ReceiverGuard::CallerSrcNull
+                } else {
+                    ReceiverGuard::CallerSrcTypeGlobal(entry.cached_ty.index() as u32)
+                }
+            } else {
+                if entry.cached_ty == root {
+                    return InlineLookup::NotInlinable;
+                }
+                ReceiverGuard::RecvObjType(entry.cached_ty.index() as u32)
+            };
+            (entry.proc_id, argc, guard)
+        }
+        Op::CallProcPos(packed) => {
+            let (ic_idx, argc) = unpack_u24_u8(packed);
+            let entry = cp.call_ics.read(ic_idx, |ic| ic.entries[0]);
+            if entry.cached_ty == NodeIndex::end() {
+                return InlineLookup::Unwarmed;
+            }
+            if entry.proc_id == u32::MAX {
+                return InlineLookup::NotInlinable;
+            }
+            let flags = vm
+                .type_flags
+                .get(entry.cached_ty.index())
+                .copied()
+                .unwrap_or(0);
+            if (flags & (tflags::VECTOR | tflags::SAVEFILE)) != 0 {
+                return InlineLookup::NotInlinable;
+            }
+            (
+                entry.proc_id,
+                argc,
+                ReceiverGuard::RecvObjType(entry.cached_ty.index() as u32),
+            )
+        }
+        Op::SelfMethod0(ic) | Op::SlotMethod0(_, ic) => {
+            let entry = cp.call_ics.read(ic as usize, |ic| ic.entries[0]);
+            if entry.cached_ty == NodeIndex::end() {
+                return InlineLookup::Unwarmed;
+            }
+            if entry.proc_id == u32::MAX {
+                return InlineLookup::NotInlinable;
+            }
+            let flags = vm
+                .type_flags
+                .get(entry.cached_ty.index())
+                .copied()
+                .unwrap_or(0);
+            if (flags & (tflags::VECTOR | tflags::SAVEFILE)) != 0 {
+                return InlineLookup::NotInlinable;
+            }
+            (
+                entry.proc_id,
+                0,
+                ReceiverGuard::RecvObjType(entry.cached_ty.index() as u32),
+            )
+        }
+        _ => return InlineLookup::NotInlinable,
+    };
+
+    let Some(entry) = vm.proc_entries.get(proc_id as usize) else {
+        return InlineLookup::NotInlinable;
+    };
+    if entry.stale || !entry.has_code || entry.has_override || entry.no_wait {
+        return InlineLookup::NotInlinable;
+    }
+    let Some(callee_rc) = entry.compiled.clone() else {
+        return InlineLookup::Unwarmed;
+    };
+    let callee = callee_rc.as_ref();
+    let callee_ptr = Rc::as_ptr(&callee_rc) as usize;
+    if inline_stack.contains(&callee_ptr)
+        || callee.param_has_code
+        || callee.is_operator_dot_src
+        || !callee.spawns.is_empty()
+        || !callee.try_handlers.is_empty()
+        || !callee.static_vars.is_empty()
+        || callee.num_slots as usize > MAX_INLINE_SLOTS
+        || callee.fixed_params > MAX_JIT_PARAMS
+        || argc > callee.fixed_params
+    {
+        return InlineLookup::NotInlinable;
+    }
+    for i in 0..callee.fixed_params {
+        match callee.param_defaults.get(i).and_then(|d| d.as_ref()) {
+            None
+            | Some(ParamDefault::Literal(Value::Null))
+            | Some(ParamDefault::Literal(Value::Num(_))) => {}
+            _ => return InlineLookup::NotInlinable,
+        }
+    }
+    let callee_ops: Vec<Op> = callee.main.code.read_slice(|s| s.to_vec());
+    if callee_ops.is_empty() || callee_ops.len() > MAX_INLINE_OPS {
+        return InlineLookup::NotInlinable;
+    }
+
+    let mut next_stack = Vec::with_capacity(inline_stack.len() + 1);
+    next_stack.extend_from_slice(inline_stack);
+    next_stack.push(callee_ptr);
+    let analyzed = match analyze_body_single_pass(
+        vm,
+        callee,
+        &callee_ops,
+        BodyMode::Inlined {
+            depth: cur_depth + 1,
+        },
+        &next_stack,
+        None,
+        None,
+    ) {
+        SinglePassOutcome::Ready(a) => a,
+        SinglePassOutcome::DeferForWarmIC => return InlineLookup::Unwarmed,
+        SinglePassOutcome::PruneAt(_) | SinglePassOutcome::Reject => {
+            return InlineLookup::NotInlinable;
+        }
+    };
+    if analyzed.max_iters > 0 {
+        return InlineLookup::NotInlinable;
+    }
+    for i in 0..callee.fixed_params {
+        if matches!(
+            callee.param_defaults.get(i).and_then(|d| d.as_ref()),
+            Some(ParamDefault::Literal(Value::Num(_)))
+        ) && !matches!(
+            analyzed.param_kinds[i],
+            SLOT_KIND_NUM | SLOT_KIND_UNUSED
+        ) {
+            return InlineLookup::NotInlinable;
+        }
+    }
+    let ret_kind = analyzed.ret_kind;
+    InlineLookup::Ready(InlinedCallPlan {
+        callee: callee_rc,
+        callee_ops,
+        analyzed: Box::new(analyzed),
+        argc,
+        guard,
+        ret_kind,
+    })
+}
+
+/// Assign disjoint `JitFieldICCache` indices for every numeric field read and every A1
+/// field write across a root body and all of its transitively inlined callees.
+/// Read caches and write caches NEVER share slots (preserving read vs write type-flag
+/// safety, e.g. `/matrix` is readable as plain data but excluded by `PLAIN_DATUM_DISALLOWED_FLAGS`).
+fn assign_mono_caches(
+    analyzed: &mut AnalyzedBody,
+    cp: &CProc,
+    ops: &[Op],
+    next_cache: &mut u32,
+) {
+    let mut read_sym_to_cache: Vec<(u32, u32)> = Vec::new();
+    let mut write_sym_to_cache: Vec<(u32, u32)> = Vec::new();
+    let alloc_cache = |map: &mut Vec<(u32, u32)>, sym_raw: u32, next_cache: &mut u32| -> u32 {
+        if let Some(&(_, slot)) = map.iter().find(|&&(s, _)| s == sym_raw) {
+            slot
+        } else {
+            let slot = *next_cache;
+            *next_cache += 1;
+            map.push((sym_raw, slot));
+            slot
+        }
+    };
+    for (pc, &raw_op) in ops.iter().enumerate() {
+        if analyzed.entry_states[pc].is_none() {
+            continue;
+        }
+        let op = canonical_op(raw_op);
+        match op {
+            Op::LoadSlotField(_, ic)
+            | Op::AddSlotField(_, ic)
+            | Op::LoadSelfField(ic)
+            | Op::GetField(ic)
+                if analyzed.field_kinds[pc] == FIELD_KIND_NUM =>
+            {
+                let sym = cp.field_ics.read(ic as usize, |x| x.sym);
+                if sym != sym::LEN && coord_index_for_sym(sym).is_none() {
+                    analyzed.mono_cache_slots[pc] =
+                        alloc_cache(&mut read_sym_to_cache, sym.0, next_cache);
+                }
+            }
+            Op::LoadInstanceVar(si) if analyzed.field_kinds[pc] == FIELD_KIND_NUM => {
+                let sym = cp.syms[si as usize].0;
+                analyzed.mono_cache_slots[pc] =
+                    alloc_cache(&mut read_sym_to_cache, sym.0, next_cache);
+            }
+            Op::StoreSelfField(ic) | Op::SetField(ic) | Op::SetFieldPop(ic) => {
+                let sym = cp.field_ics.read(ic as usize, |x| x.sym);
+                analyzed.mono_cache_slots[pc] =
+                    alloc_cache(&mut write_sym_to_cache, sym.0, next_cache);
+            }
+            Op::SelfFieldCompound(ic16, _) | Op::SelfFieldCompoundPop(ic16, _) => {
+                let sym = cp.field_ics.read(ic16 as usize, |x| x.sym);
+                analyzed.mono_cache_slots[pc] =
+                    alloc_cache(&mut write_sym_to_cache, sym.0, next_cache);
+            }
+            Op::FieldCompound(packed) => {
+                let (ic_idx, _) = unpack_slot_op(packed);
+                let sym = cp.field_ics.read(ic_idx, |x| x.sym);
+                analyzed.mono_cache_slots[pc] =
+                    alloc_cache(&mut write_sym_to_cache, sym.0, next_cache);
+            }
+            Op::CallGlobalPos(_)
+            | Op::CallUnscopedPos(_)
+            | Op::CallProcPos(_)
+            | Op::SelfMethod0(_)
+            | Op::SlotMethod0(_, _) => {
+                if let Some(plan) = analyzed.inlined_calls[pc].as_mut() {
+                    assign_mono_caches(&mut plan.analyzed, &plan.callee, &plan.callee_ops, next_cache);
+                }
+            }
+            _ => {}
+        }
+    }
+    analyzed.total_mono_caches = *next_cache as usize;
+}
+
+fn analyze_proc(vm: &Vm, cp: &CProc, ops: &[Op]) -> AnalyzeOutcome<AnalyzedBody> {
+    let inline_stack = [cp as *const CProc as usize];
+    match analyze_body_single_pass(
+        vm,
+        cp,
+        ops,
+        BodyMode::WholeProc,
+        &inline_stack,
+        None,
+        None,
+    ) {
+        SinglePassOutcome::Ready(mut analyzed) => {
+            let mut next_cache = 0u32;
+            assign_mono_caches(&mut analyzed, cp, ops, &mut next_cache);
+            AnalyzeOutcome::Ready(analyzed)
+        }
+        SinglePassOutcome::DeferForWarmIC => AnalyzeOutcome::DeferForWarmIC,
+        SinglePassOutcome::PruneAt(_) | SinglePassOutcome::Reject => AnalyzeOutcome::Reject,
+    }
+}
+
+fn analyze_osr_loop(
+    vm: &Vm,
+    cp: &CProc,
+    ops: &[Op],
+    runtime_slots: &[Value],
+    header_pc: usize,
+    latch_pc: usize,
+    has_outer_range: bool,
+) -> Option<AnalyzedBody> {
+    let n = ops.len();
+    if header_pc > latch_pc
+        || latch_pc >= n
+        || (latch_pc - header_pc + 1) > MAX_JIT_OPS
+        || cp.num_slots as usize > MAX_JIT_SLOTS
+        || runtime_slots.len() < cp.num_slots as usize
+        || is_operator_dot_src(cp.pname)
+    {
+        return None;
+    }
+    let header_op = canonical_op(ops[header_pc]);
+    let entry_rdepth = match header_op {
+        Op::RangeNextSlot(_, _) | Op::RangeNext(_) => {
+            if !has_outer_range {
+                return None;
+            }
+            1
+        }
+        _ => 0,
+    };
+
+    let inline_stack = [cp as *const CProc as usize];
+    let mut cold_exits = vec![false; n];
+    for _round in 0..16 {
+        match analyze_body_single_pass(
+            vm,
+            cp,
+            ops,
+            BodyMode::Osr {
+                header_pc,
+                latch_pc,
+                entry_rdepth,
+            },
+            &inline_stack,
+            Some(&cold_exits),
+            Some(runtime_slots),
+        ) {
+            SinglePassOutcome::Ready(mut analyzed) => {
+                let mut next_cache = 0u32;
+                assign_mono_caches(&mut analyzed, cp, ops, &mut next_cache);
+                return Some(analyzed);
+            }
+            SinglePassOutcome::PruneAt(boundary) => {
+                if boundary <= header_pc || boundary > latch_pc || cold_exits[boundary] {
+                    return None;
+                }
+                cold_exits[boundary] = true;
+                // Hoist cold exit across a single immediately preceding `Op::Stmt(_)` so
+                // cold branches exit directly to the branch's first `Stmt` (never double-charging budget).
+                if boundary >= header_pc + 2
+                    && matches!(canonical_op(ops[boundary - 1]), Op::Stmt(_))
+                {
+                    cold_exits[boundary - 1] = true;
+                }
+            }
+            SinglePassOutcome::DeferForWarmIC | SinglePassOutcome::Reject => return None,
+        }
+    }
+    None
 }
 
 fn is_operator_dot_src(name: &str) -> bool {
@@ -1603,27 +2328,53 @@ enum InferSrc {
     Field(u16),
 }
 
-fn analyze_proc(vm: &Vm, cp: &CProc, ops: &[Op]) -> Option<AnalyzedProc> {
+fn analyze_body_single_pass(
+    vm: &Vm,
+    cp: &CProc,
+    ops: &[Op],
+    mode: BodyMode,
+    inline_stack: &[usize],
+    cold_exits: Option<&[bool]>,
+    runtime_slots: Option<&[Value]>,
+) -> SinglePassOutcome {
     let n = ops.len();
+    let (entry_pc, region_start, region_end, entry_rdepth, is_osr, cur_inline_depth) = match mode {
+        BodyMode::WholeProc => (0usize, 0usize, n.saturating_sub(1), 0usize, false, 0usize),
+        BodyMode::Inlined { depth } => (0usize, 0usize, n.saturating_sub(1), 0usize, false, depth),
+        BodyMode::Osr {
+            header_pc,
+            latch_pc,
+            entry_rdepth,
+        } => (header_pc, header_pc, latch_pc, entry_rdepth, true, 0usize),
+    };
     if n == 0
-        || n > MAX_JIT_OPS
+        || (!is_osr && n > MAX_JIT_OPS)
+        || (is_osr && (region_end < region_start || region_end >= n || region_end - region_start + 1 > MAX_JIT_OPS))
         || cp.num_slots as usize > MAX_JIT_SLOTS
-        || cp.fixed_params > MAX_JIT_PARAMS
-        || !cp.spawns.is_empty()
-        || !cp.try_handlers.is_empty()
-        || !cp.static_vars.is_empty()
+        || (!is_osr && cp.fixed_params > MAX_JIT_PARAMS)
+        || (!is_osr && (!cp.spawns.is_empty() || !cp.try_handlers.is_empty() || !cp.static_vars.is_empty()))
         || is_operator_dot_src(cp.pname)
     {
-        return None;
+        return SinglePassOutcome::Reject;
     }
 
     let num_slots = cp.num_slots as usize;
     let mut slot_kinds = vec![SLOT_KIND_UNUSED; num_slots];
     let mut field_kinds = vec![FIELD_KIND_NONE; n];
     let mut declared_types: Vec<Option<Option<NodeIndex>>> = vec![None; n];
+    let mut inlined_calls: Vec<Option<InlinedCallPlan>> = (0..n).map(|_| None).collect();
     let mut needs_src_obj = false;
     let mut has_interesting_work = false;
+    let mut has_writes = false;
     let mut dead_mask = vec![false; n];
+    let mut reachable_hot = vec![false; n];
+    let mut touched_slots = vec![false; num_slots];
+    let mut saw_unwarmed_ic = false;
+    let has_val_layout = value_num_null_jit_layout().is_some();
+
+    let is_cold = |pc: usize| cold_exits.is_some_and(|c| c[pc]);
+    let in_region = |pc: usize| pc >= region_start && pc <= region_end;
+    let is_ext_exit = |pc: usize| is_osr && !in_region(pc) && pc < n;
 
     let set_slot_kind = |kinds: &mut [u8], slot: usize, want: u8| -> Option<()> {
         if slot >= kinds.len() {
@@ -1650,7 +2401,7 @@ fn analyze_proc(vm: &Vm, cp: &CProc, ops: &[Op]) -> Option<AnalyzedProc> {
         }
     };
 
-    let allowed_field_ic = |ic: u32| -> Option<(crate::sym::Sym, u8)> {
+    let allowed_field_ic = |ic: u32| -> Option<(Sym, u8)> {
         let (s, flags) = cp.field_ics.read(ic as usize, |x| (x.sym, x.flags));
         if (flags & FIELD_IC_PLAIN_READ) != 0 {
             return Some((s, flags));
@@ -1665,305 +2416,980 @@ fn analyze_proc(vm: &Vm, cp: &CProc, ops: &[Op]) -> Option<AnalyzedProc> {
         None
     };
 
-    // Pass 1: quick opcode eligibility + direct slot/field constraints.
-    let mut pc = 0usize;
-    while pc < n {
-        let op = canonical_op(ops[pc]);
-        match op {
-            Op::SavefileCheck(not_sf_pc) => {
-                let target = not_sf_pc as usize;
-                if target <= pc || target >= n {
-                    return None;
+    let allowed_write_ic = |ic: usize| -> bool {
+        if !has_val_layout || ic >= cp.field_ics.len() {
+            return false;
+        }
+        let flags = cp.field_ics.read(ic, |x| x.flags);
+        (flags & FIELD_IC_PURE_DATA) != 0
+    };
+
+    let native_op_ok = |nop: NativeOp, argc: u8| -> bool {
+        match (nop, argc) {
+            (
+                NativeOp::Abs
+                | NativeOp::Floor
+                | NativeOp::Ceil
+                | NativeOp::Round
+                | NativeOp::Sqrt
+                | NativeOp::Sin
+                | NativeOp::Cos
+                | NativeOp::Tan
+                | NativeOp::ArcTan
+                | NativeOp::Log
+                | NativeOp::Sign
+                | NativeOp::Trunc
+                | NativeOp::Fract
+                | NativeOp::IsInf
+                | NativeOp::IsNan
+                | NativeOp::IsNull
+                | NativeOp::IsNum
+                | NativeOp::IsList
+                | NativeOp::IsText
+                | NativeOp::IsPath
+                | NativeOp::IsTurf
+                | NativeOp::IsMob
+                | NativeOp::IsObj
+                | NativeOp::IsArea
+                | NativeOp::IsLoc
+                | NativeOp::IsMovable
+                | NativeOp::Length
+                | NativeOp::ValuesSum,
+                1,
+            ) => true,
+            (
+                NativeOp::Round
+                | NativeOp::ArcTan
+                | NativeOp::Log
+                | NativeOp::IsType
+                | NativeOp::IsPath,
+                2,
+            ) => true,
+            (NativeOp::Min | NativeOp::Max, a) if (2..=MAX_JIT_STACK as u8).contains(&a) => true,
+            (NativeOp::Clamp | NativeOp::Lerp, 3) => true,
+            _ => false,
+        }
+    };
+
+    // Pass 1: opcode eligibility + direct constraints + B1 callee resolution.
+    // For OSR, walk CFG from `entry_pc` tracking `(sp, rdepth, swdepth, clean_pc)` so
+    // unsupported cold branches cleanly prune back to their enclosing `clean_pc`.
+    if is_osr {
+        let rt = runtime_slots.unwrap();
+        let prune_or_reject = |boundary: usize| -> SinglePassOutcome {
+            if boundary <= entry_pc {
+                SinglePassOutcome::Reject
+            } else {
+                SinglePassOutcome::PruneAt(boundary)
+            }
+        };
+        let rt_slot_read_ok = |s: usize| -> bool {
+            s < num_slots && s < MAX_JIT_SLOTS && runtime_slot_kind(&rt[s]) != RT_SLOT_UNSUPPORTED
+        };
+        let rt_slot_write_num_ok = |s: usize| -> bool {
+            s < num_slots
+                && s < MAX_JIT_SLOTS
+                && matches!(
+                    runtime_slot_kind(&rt[s]),
+                    SLOT_KIND_NUM | SLOT_KIND_UNUSED
+                )
+                && cp.slot_types.get(s).copied().flatten().is_none()
+        };
+
+        let mut cfg_states: Vec<Option<(usize, usize, usize, usize)>> = vec![None; n];
+        cfg_states[entry_pc] = Some((0, entry_rdepth, 0, entry_pc));
+        let mut cfg_wl = VecDeque::new();
+        cfg_wl.push_back(entry_pc);
+        let mut saw_backedge = false;
+
+        let push_cfg = |target: usize,
+                        sp: usize,
+                        rd: usize,
+                        swd: usize,
+                        clean_pc: usize,
+                        cfg_states: &mut [Option<(usize, usize, usize, usize)>],
+                        cfg_wl: &mut VecDeque<usize>,
+                        saw_backedge: &mut bool|
+         -> Result<(), usize> {
+            if sp > MAX_JIT_STACK || rd > MAX_JIT_RANGES || swd > MAX_JIT_SWITCHES || target >= n {
+                return Err(clean_pc);
+            }
+            if is_ext_exit(target) || is_cold(target) {
+                if sp == 0 && rd == entry_rdepth && swd == 0 {
+                    return Ok(());
                 }
-                for dead_pc in (pc + 1)..target {
-                    dead_mask[dead_pc] = true;
+                return Err(clean_pc);
+            }
+            if !in_region(target) {
+                return Err(clean_pc);
+            }
+            if target == entry_pc {
+                *saw_backedge = true;
+            }
+            let next_clean = if sp == 0 && rd == entry_rdepth && swd == 0 {
+                target
+            } else {
+                clean_pc
+            };
+            match cfg_states[target] {
+                None => {
+                    cfg_states[target] = Some((sp, rd, swd, next_clean));
+                    cfg_wl.push_back(target);
+                    Ok(())
                 }
-                has_interesting_work = true;
-                pc = target;
+                Some((esp, erd, eswd, eclean)) => {
+                    if esp != sp || erd != rd || eswd != swd || ((sp > 0 || swd > 0) && eclean != next_clean) {
+                        Err(clean_pc)
+                    } else {
+                        Ok(())
+                    }
+                }
+            }
+        };
+
+        while let Some(pc) = cfg_wl.pop_front() {
+            if is_cold(pc) || !in_region(pc) {
                 continue;
             }
-            Op::LoadNull | Op::LoadNum(_) | Op::Pop | Op::KeepExprRoot | Op::Stmt(_)
-            | Op::StmtEnd | Op::NextStmt(_) | Op::PopStmtEnd | Op::PopNextStmt(_)
-            | Op::LoadDot | Op::StoreDot | Op::StoreDotPop | Op::Ret | Op::RetVoid
-            | Op::RangeInit | Op::RangePop(_) | Op::IterPop(_) | Op::SwitchPush
-            | Op::SwitchPop => {}
+            let (mut sp, rdepth, mut swdepth, mut clean_pc) = cfg_states[pc].unwrap();
+            if sp == 0 && rdepth == entry_rdepth && swdepth == 0 {
+                clean_pc = pc;
+            }
+            reachable_hot[pc] = true;
+            let op = canonical_op(ops[pc]);
+            let next_pc = pc + 1;
 
-            Op::LoadConst(ci) => match cp.consts.get(ci as usize)? {
-                ConstVal::Path(_) | ConstVal::As(_) => {}
-                _ => return None,
-            },
-
-            Op::LoadSrc => {
-                needs_src_obj = true;
-                has_interesting_work = true;
+            macro_rules! osr_try {
+                ($cond:expr) => {
+                    if !($cond) {
+                        return prune_or_reject(clean_pc);
+                    }
+                };
+            }
+            macro_rules! osr_edge {
+                ($t:expr, $sp:expr, $rd:expr, $swd:expr) => {
+                    if let Err(b) = push_cfg(
+                        $t,
+                        $sp,
+                        $rd,
+                        $swd,
+                        clean_pc,
+                        &mut cfg_states,
+                        &mut cfg_wl,
+                        &mut saw_backedge,
+                    ) {
+                        return prune_or_reject(b);
+                    }
+                };
             }
 
-            Op::LoadGlobal(_) => {
-                has_interesting_work = true;
-            }
-
-            Op::Add | Op::Sub | Op::Mul | Op::Div | Op::Pow | Op::Mod | Op::FloatMod
-            | Op::BitAnd | Op::BitOr | Op::BitXor | Op::LShift | Op::RShift | Op::BitNot
-            | Op::Eq | Op::NotEq | Op::Equiv | Op::NotEquiv | Op::Less | Op::Greater
-            | Op::LessEq | Op::GreaterEq | Op::LessOrGreater | Op::InRange | Op::Neg
-            | Op::Not => {
-                has_interesting_work = true;
-            }
-
-            Op::Jump(t) => {
-                if (t as usize) >= n {
-                    return None;
+            match op {
+                Op::SavefileCheck(not_sf_pc) => {
+                    let target = not_sf_pc as usize;
+                    osr_try!(sp >= 1 && target > pc && target <= region_end);
+                    osr_edge!(target, sp, rdepth, swdepth);
+                    continue;
                 }
-                if (t as usize) <= pc {
+                Op::LoadNull | Op::LoadNum(_) | Op::LoadGlobal(_) => {
+                    sp += 1;
+                }
+                Op::LoadConst(ci) => {
+                    osr_try!(matches!(
+                        cp.consts.get(ci as usize),
+                        Some(ConstVal::Path(_) | ConstVal::As(_))
+                    ));
+                    sp += 1;
+                }
+                Op::LoadSrc => {
+                    needs_src_obj = true;
+                    sp += 1;
+                }
+                Op::LoadSlot(s) | Op::LoadSlotRoot(s) => {
+                    osr_try!(rt_slot_read_ok(s as usize));
+                    touched_slots[s as usize] = true;
+                    sp += 1;
+                }
+                Op::StoreSlot(s) | Op::InitSlot(s) => {
+                    osr_try!(
+                        sp >= 1
+                            && rt_slot_write_num_ok(s as usize)
+                            && set_slot_kind(&mut slot_kinds, s as usize, SLOT_KIND_NUM).is_some()
+                    );
+                    touched_slots[s as usize] = true;
+                    sp -= 1;
+                }
+                Op::StoreSlotKeep(s) => {
+                    osr_try!(
+                        sp >= 1
+                            && rt_slot_write_num_ok(s as usize)
+                            && set_slot_kind(&mut slot_kinds, s as usize, SLOT_KIND_NUM).is_some()
+                    );
+                    touched_slots[s as usize] = true;
+                }
+                Op::IncrSlot(s, _) => {
+                    osr_try!(rt_slot_write_num_ok(s as usize));
+                    osr_try!(set_slot_kind(&mut slot_kinds, s as usize, SLOT_KIND_NUM).is_some());
+                    touched_slots[s as usize] = true;
+                    sp += 1;
+                }
+                Op::IncrSlotPop(s, _) | Op::SlotAddConst(s, _) => {
+                    osr_try!(rt_slot_write_num_ok(s as usize));
+                    osr_try!(set_slot_kind(&mut slot_kinds, s as usize, SLOT_KIND_NUM).is_some());
+                    touched_slots[s as usize] = true;
+                }
+                Op::SlotAddNum(s) | Op::SlotSubNum(s) => {
+                    osr_try!(sp >= 1 && rt_slot_write_num_ok(s as usize));
+                    osr_try!(set_slot_kind(&mut slot_kinds, s as usize, SLOT_KIND_NUM).is_some());
+                    touched_slots[s as usize] = true;
+                    sp -= 1;
+                }
+                Op::SlotCompound(packed) => {
+                    let (slot, aop) = unpack_slot_op(packed);
+                    osr_try!(
+                        sp >= 1
+                            && !matches!(aop, AssignOp::AndAssign | AssignOp::OrAssign)
+                            && rt_slot_write_num_ok(slot)
+                    );
+                    osr_try!(set_slot_kind(&mut slot_kinds, slot, SLOT_KIND_NUM).is_some());
+                    touched_slots[slot] = true;
+                }
+                Op::Pop | Op::PopStmtEnd | Op::PopNextStmt(_) => {
+                    osr_try!(sp >= 1);
+                    sp -= 1;
+                }
+                Op::KeepExprRoot | Op::Stmt(_) | Op::StmtEnd | Op::NextStmt(_) => {}
+                Op::LoadSlotField(s, ic) => {
+                    osr_try!(rt_slot_read_ok(s as usize));
+                    let Some((sym, flags)) = allowed_field_ic(ic) else {
+                        return prune_or_reject(clean_pc);
+                    };
+                    touched_slots[s as usize] = true;
+                    if sym == sym::LEN {
+                        osr_try!(matches!(
+                            runtime_slot_kind(&rt[s as usize]),
+                            SLOT_KIND_LIST | SLOT_KIND_UNUSED
+                        ));
+                        osr_try!(set_slot_kind(&mut slot_kinds, s as usize, SLOT_KIND_LIST).is_some());
+                        osr_try!(set_field_kind(&mut field_kinds, pc, FIELD_KIND_NUM).is_some());
+                    } else {
+                        osr_try!(matches!(
+                            runtime_slot_kind(&rt[s as usize]),
+                            SLOT_KIND_OBJ | SLOT_KIND_UNUSED
+                        ));
+                        osr_try!(set_slot_kind(&mut slot_kinds, s as usize, SLOT_KIND_OBJ).is_some());
+                        if sym == sym::LOC {
+                            osr_try!(set_field_kind(&mut field_kinds, pc, FIELD_KIND_OBJ).is_some());
+                        } else if coord_index_for_sym(sym).is_some()
+                            && (flags & FIELD_IC_PLAIN_READ) == 0
+                        {
+                            osr_try!(set_field_kind(&mut field_kinds, pc, FIELD_KIND_NUM).is_some());
+                        }
+                    }
+                    sp += 1;
+                }
+                Op::AddSlotField(s, ic) => {
+                    osr_try!(sp >= 1 && rt_slot_read_ok(s as usize));
+                    let Some((sym, flags)) = allowed_field_ic(ic) else {
+                        return prune_or_reject(clean_pc);
+                    };
+                    osr_try!(
+                        sym != sym::LEN
+                            && sym != sym::LOC
+                            && ((flags & FIELD_IC_PLAIN_READ) != 0
+                                || coord_index_for_sym(sym).is_some())
+                            && matches!(
+                                runtime_slot_kind(&rt[s as usize]),
+                                SLOT_KIND_OBJ | SLOT_KIND_UNUSED
+                            )
+                    );
+                    touched_slots[s as usize] = true;
+                    osr_try!(set_slot_kind(&mut slot_kinds, s as usize, SLOT_KIND_OBJ).is_some());
+                    osr_try!(set_field_kind(&mut field_kinds, pc, FIELD_KIND_NUM).is_some());
+                }
+                Op::LoadSelfField(ic) => {
+                    let Some((sym, flags)) = allowed_field_ic(ic) else {
+                        return prune_or_reject(clean_pc);
+                    };
+                    osr_try!(sym != sym::LEN);
+                    if sym == sym::LOC {
+                        osr_try!(set_field_kind(&mut field_kinds, pc, FIELD_KIND_OBJ).is_some());
+                    } else if coord_index_for_sym(sym).is_some()
+                        && (flags & FIELD_IC_PLAIN_READ) == 0
+                    {
+                        osr_try!(set_field_kind(&mut field_kinds, pc, FIELD_KIND_NUM).is_some());
+                    }
+                    needs_src_obj = true;
+                    sp += 1;
+                }
+                Op::LoadInstanceVar(si) => {
+                    let Some(sym) = cp.syms.get(si as usize).map(|x| x.0) else {
+                        return prune_or_reject(clean_pc);
+                    };
+                    osr_try!(
+                        !crate::vm_exec::is_special_field_sym(sym)
+                            && !vm.static_member_names.contains(&sym)
+                    );
+                    needs_src_obj = true;
+                    sp += 1;
+                }
+                Op::GetField(ic) => {
+                    osr_try!(sp >= 1);
+                    let Some((sym, flags)) = allowed_field_ic(ic) else {
+                        return prune_or_reject(clean_pc);
+                    };
+                    if sym == sym::LOC {
+                        osr_try!(set_field_kind(&mut field_kinds, pc, FIELD_KIND_OBJ).is_some());
+                    } else if sym == sym::LEN
+                        || (coord_index_for_sym(sym).is_some()
+                            && (flags & FIELD_IC_PLAIN_READ) == 0)
+                    {
+                        osr_try!(set_field_kind(&mut field_kinds, pc, FIELD_KIND_NUM).is_some());
+                    }
+                }
+                Op::GetIndex => {
+                    osr_try!(sp >= 2);
+                    sp -= 1;
+                }
+                Op::StoreSelfField(ic) => {
+                    osr_try!(sp >= 1 && allowed_write_ic(ic as usize));
+                    needs_src_obj = true;
+                    has_writes = true;
+                    sp -= 1;
+                }
+                Op::SelfFieldCompound(ic16, aop) => {
+                    osr_try!(sp >= 1 && is_supported_write_aop(aop) && allowed_write_ic(ic16 as usize));
+                    needs_src_obj = true;
+                    has_writes = true;
+                }
+                Op::SelfFieldCompoundPop(ic16, aop) => {
+                    osr_try!(sp >= 1 && is_supported_write_aop(aop) && allowed_write_ic(ic16 as usize));
+                    needs_src_obj = true;
+                    has_writes = true;
+                    sp -= 1;
+                }
+                Op::SetField(ic) => {
+                    osr_try!(sp >= 2 && allowed_write_ic(ic as usize));
+                    has_writes = true;
+                    sp -= 1;
+                }
+                Op::SetFieldPop(ic) => {
+                    osr_try!(sp >= 2 && allowed_write_ic(ic as usize));
+                    has_writes = true;
+                    sp -= 2;
+                }
+                Op::FieldCompound(packed) => {
+                    let (ic_idx, aop) = unpack_slot_op(packed);
+                    osr_try!(sp >= 2 && is_supported_write_aop(aop) && allowed_write_ic(ic_idx));
+                    has_writes = true;
+                    sp -= 1;
+                }
+                Op::Add | Op::Sub | Op::Mul | Op::Div | Op::Pow | Op::Mod | Op::FloatMod
+                | Op::BitAnd | Op::BitOr | Op::BitXor | Op::LShift | Op::RShift
+                | Op::Eq | Op::NotEq | Op::Equiv | Op::NotEquiv | Op::Less | Op::Greater
+                | Op::LessEq | Op::GreaterEq | Op::LessOrGreater => {
+                    osr_try!(sp >= 2);
+                    sp -= 1;
+                }
+                Op::InRange => {
+                    osr_try!(sp >= 3);
+                    sp -= 2;
+                }
+                Op::Neg | Op::Not | Op::BitNot => {
+                    osr_try!(sp >= 1);
+                }
+                Op::IsTypeDeclared(idx) => {
+                    osr_try!(sp >= 1);
+                    let Some(expr) = cp.exprs.get(idx as usize) else {
+                        return prune_or_reject(clean_pc);
+                    };
+                    let prev_slot = if pc > region_start && reachable_hot[pc - 1] {
+                        match canonical_op(ops[pc - 1]) {
+                            Op::LoadSlot(s) | Op::LoadSlotRoot(s) => Some(s as usize),
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    };
+                    let Some(resolved) = resolve_static_decl_type(vm, cp, expr, prev_slot) else {
+                        return prune_or_reject(clean_pc);
+                    };
+                    declared_types[pc] = Some(resolved);
+                }
+                Op::CallNative(nop, argc) => {
+                    osr_try!(sp >= argc as usize && native_op_ok(nop, argc));
+                    sp = sp - argc as usize + 1;
+                }
+                Op::CallGlobalPos(packed) | Op::CallUnscopedPos(packed) => {
+                    let (_, argc) = unpack_u24_u8(packed);
+                    osr_try!(sp >= argc);
+                    let InlineLookup::Ready(plan) =
+                        resolve_inline_candidate(vm, cp, op, cur_inline_depth, inline_stack)
+                    else {
+                        return prune_or_reject(clean_pc);
+                    };
+                    if matches!(
+                        plan.guard,
+                        ReceiverGuard::CallerSrcNull
+                            | ReceiverGuard::CallerSrcTypeGlobal(_)
+                            | ReceiverGuard::RecvObjType(_)
+                    ) {
+                        needs_src_obj = true;
+                    }
+                    if plan.analyzed.has_writes {
+                        has_writes = true;
+                    }
+                    inlined_calls[pc] = Some(plan);
+                    sp = sp - argc + 1;
+                }
+                Op::CallProcPos(packed) => {
+                    let (_, argc) = unpack_u24_u8(packed);
+                    osr_try!(sp >= argc + 1);
+                    let InlineLookup::Ready(plan) =
+                        resolve_inline_candidate(vm, cp, op, cur_inline_depth, inline_stack)
+                    else {
+                        return prune_or_reject(clean_pc);
+                    };
+                    if plan.analyzed.has_writes {
+                        has_writes = true;
+                    }
+                    inlined_calls[pc] = Some(plan);
+                    sp -= argc;
+                }
+                Op::SelfMethod0(_) => {
+                    let InlineLookup::Ready(plan) =
+                        resolve_inline_candidate(vm, cp, op, cur_inline_depth, inline_stack)
+                    else {
+                        return prune_or_reject(clean_pc);
+                    };
+                    needs_src_obj = true;
+                    if plan.analyzed.has_writes {
+                        has_writes = true;
+                    }
+                    inlined_calls[pc] = Some(plan);
+                    sp += 1;
+                }
+                Op::SlotMethod0(s, _) => {
+                    osr_try!(
+                        rt_slot_read_ok(s as usize)
+                            && matches!(
+                                runtime_slot_kind(&rt[s as usize]),
+                                SLOT_KIND_OBJ | SLOT_KIND_UNUSED
+                            )
+                    );
+                    let InlineLookup::Ready(plan) =
+                        resolve_inline_candidate(vm, cp, op, cur_inline_depth, inline_stack)
+                    else {
+                        return prune_or_reject(clean_pc);
+                    };
+                    touched_slots[s as usize] = true;
+                    osr_try!(set_slot_kind(&mut slot_kinds, s as usize, SLOT_KIND_OBJ).is_some());
+                    if plan.analyzed.has_writes {
+                        has_writes = true;
+                    }
+                    inlined_calls[pc] = Some(plan);
+                    sp += 1;
+                }
+                Op::RangeNext(exit_pc) => {
+                    osr_try!(rdepth >= 1);
+                    osr_edge!(exit_pc as usize, sp, rdepth, swdepth);
+                    osr_edge!(next_pc, sp + 1, rdepth, swdepth);
+                    continue;
+                }
+                Op::RangeNextSlot(s, exit_pc) => {
+                    osr_try!(rdepth >= 1 && rt_slot_write_num_ok(s as usize));
+                    touched_slots[s as usize] = true;
+                    osr_try!(set_slot_kind(&mut slot_kinds, s as usize, SLOT_KIND_NUM).is_some());
+                    osr_edge!(exit_pc as usize, sp, rdepth, swdepth);
+                    osr_edge!(next_pc, sp, rdepth, swdepth);
+                    continue;
+                }
+                Op::SwitchPush => {
+                    osr_try!(sp >= 1);
+                    sp -= 1;
+                    swdepth += 1;
+                }
+                Op::SwitchPop => {
+                    osr_try!(swdepth >= 1);
+                    swdepth -= 1;
+                }
+                Op::SwitchMatchExact(t) => {
+                    osr_try!(sp >= 1 && swdepth >= 1);
+                    sp -= 1;
+                    osr_edge!(next_pc, sp, rdepth, swdepth);
+                    osr_edge!(t as usize, sp, rdepth, swdepth - 1);
+                    continue;
+                }
+                Op::SwitchMatchRange(t) => {
+                    osr_try!(sp >= 2 && swdepth >= 1);
+                    sp -= 2;
+                    osr_edge!(next_pc, sp, rdepth, swdepth);
+                    osr_edge!(t as usize, sp, rdepth, swdepth - 1);
+                    continue;
+                }
+                Op::SwitchTable(idx) => {
+                    let Some(tab) = cp.switch_tables.get(idx as usize) else {
+                        return prune_or_reject(clean_pc);
+                    };
+                    osr_try!(swdepth >= 1 && tab.nums.len() <= MAX_JIT_SWITCH_TABLE_ARMS);
+                    let next_sw = swdepth - 1;
+                    for &t in tab.nums.values() {
+                        osr_edge!(t as usize, sp, rdepth, next_sw);
+                    }
+                    if let Some(t) = tab.null_target {
+                        osr_edge!(t as usize, sp, rdepth, next_sw);
+                    }
+                    osr_edge!(tab.default_target as usize, sp, rdepth, next_sw);
+                    continue;
+                }
+                Op::Jump(t) => {
+                    osr_edge!(t as usize, sp, rdepth, swdepth);
+                    continue;
+                }
+                Op::JumpIfFalse(t) | Op::NotJumpIfFalse(t) => {
+                    osr_try!(sp >= 1);
+                    sp -= 1;
+                    osr_edge!(t as usize, sp, rdepth, swdepth);
+                    osr_edge!(next_pc, sp, rdepth, swdepth);
+                    continue;
+                }
+                Op::SlotJumpIfFalse(s, t) => {
+                    osr_try!(rt_slot_read_ok(s as usize));
+                    touched_slots[s as usize] = true;
+                    osr_edge!(t as usize, sp, rdepth, swdepth);
+                    osr_edge!(next_pc, sp, rdepth, swdepth);
+                    continue;
+                }
+                Op::JumpIfFalseKeep(t) | Op::JumpIfTrueKeep(t) => {
+                    osr_try!(sp >= 1);
+                    osr_edge!(t as usize, sp, rdepth, swdepth);
+                    osr_edge!(next_pc, sp - 1, rdepth, swdepth);
+                    continue;
+                }
+                Op::JumpIfNullKeep(t) => {
+                    osr_try!(sp >= 1);
+                    osr_edge!(t as usize, sp, rdepth, swdepth);
+                    osr_edge!(next_pc, sp, rdepth, swdepth);
+                    continue;
+                }
+                Op::JumpIfEq(t)
+                | Op::JumpIfNotEq(t)
+                | Op::JumpIfNotLess(t)
+                | Op::JumpIfNotLessEq(t)
+                | Op::JumpIfNotGreater(t)
+                | Op::JumpIfNotGreaterEq(t) => {
+                    osr_try!(sp >= 2);
+                    sp -= 2;
+                    osr_edge!(t as usize, sp, rdepth, swdepth);
+                    osr_edge!(next_pc, sp, rdepth, swdepth);
+                    continue;
+                }
+                _ => return prune_or_reject(clean_pc),
+            }
+
+            osr_edge!(next_pc, sp, rdepth, swdepth);
+        }
+
+        if !saw_backedge {
+            return SinglePassOutcome::Reject;
+        }
+        // Seed `slot_kinds` from live runtime values for touched hot slots.
+        for s in 0..num_slots {
+            if touched_slots[s] && slot_kinds[s] == SLOT_KIND_UNUSED {
+                let rk = runtime_slot_kind(&rt[s]);
+                if rk != SLOT_KIND_UNUSED && rk != RT_SLOT_UNSUPPORTED {
+                    slot_kinds[s] = rk;
+                }
+            }
+        }
+    } else {
+        // Non-OSR (WholeProc / Inlined): linear Pass 1 over `0..n`.
+        let mut pc = 0usize;
+        while pc < n {
+            reachable_hot[pc] = true;
+            let op = canonical_op(ops[pc]);
+            match op {
+                Op::SavefileCheck(not_sf_pc) => {
+                    let target = not_sf_pc as usize;
+                    if target <= pc || target >= n {
+                        return SinglePassOutcome::Reject;
+                    }
+                    for dead_pc in (pc + 1)..target {
+                        dead_mask[dead_pc] = true;
+                    }
+                    has_interesting_work = true;
+                    pc = target;
+                    continue;
+                }
+                Op::LoadNull | Op::LoadNum(_) | Op::Pop | Op::KeepExprRoot | Op::Stmt(_)
+                | Op::StmtEnd | Op::NextStmt(_) | Op::PopStmtEnd | Op::PopNextStmt(_)
+                | Op::LoadDot | Op::StoreDot | Op::StoreDotPop | Op::Ret | Op::RetVoid
+                | Op::RangeInit | Op::RangePop(_) | Op::SwitchPush | Op::SwitchPop => {}
+
+                Op::IterPop(_) => {
+                    if cur_inline_depth > 0 {
+                        return SinglePassOutcome::Reject;
+                    }
+                }
+
+                Op::LoadConst(ci) => match cp.consts.get(ci as usize) {
+                    Some(ConstVal::Path(_) | ConstVal::As(_)) => {}
+                    _ => return SinglePassOutcome::Reject,
+                },
+
+                Op::LoadSrc => {
+                    needs_src_obj = true;
                     has_interesting_work = true;
                 }
-            }
-            Op::JumpIfFalse(t)
-            | Op::JumpIfFalseKeep(t)
-            | Op::JumpIfTrueKeep(t)
-            | Op::JumpIfNullKeep(t)
-            | Op::NotJumpIfFalse(t)
-            | Op::JumpIfEq(t)
-            | Op::JumpIfNotEq(t)
-            | Op::JumpIfNotLess(t)
-            | Op::JumpIfNotLessEq(t)
-            | Op::JumpIfNotGreater(t)
-            | Op::JumpIfNotGreaterEq(t)
-            | Op::RangeNext(t)
-            | Op::SwitchMatchExact(t)
-            | Op::SwitchMatchRange(t) => {
-                if (t as usize) >= n {
-                    return None;
-                }
-                has_interesting_work = true;
-            }
 
-            Op::SwitchTable(idx) => {
-                let tab = cp.switch_tables.get(idx as usize)?;
-                if tab.nums.len() > MAX_JIT_SWITCH_TABLE_ARMS
-                    || (tab.default_target as usize) >= n
-                    || tab.null_target.is_some_and(|t| (t as usize) >= n)
-                    || tab.nums.values().any(|&t| (t as usize) >= n)
-                {
-                    return None;
+                Op::LoadGlobal(_) => {
+                    has_interesting_work = true;
                 }
-                has_interesting_work = true;
-            }
 
-            Op::SlotJumpIfFalse(s, t) => {
-                if (t as usize) >= n || (s as usize) >= num_slots {
-                    return None;
+                Op::Add | Op::Sub | Op::Mul | Op::Div | Op::Pow | Op::Mod | Op::FloatMod
+                | Op::BitAnd | Op::BitOr | Op::BitXor | Op::LShift | Op::RShift | Op::BitNot
+                | Op::Eq | Op::NotEq | Op::Equiv | Op::NotEquiv | Op::Less | Op::Greater
+                | Op::LessEq | Op::GreaterEq | Op::LessOrGreater | Op::InRange | Op::Neg
+                | Op::Not => {
+                    has_interesting_work = true;
                 }
-                has_interesting_work = true;
-            }
-            Op::RangeNextSlot(s, t) => {
-                if (t as usize) >= n {
-                    return None;
-                }
-                set_slot_kind(&mut slot_kinds, s as usize, SLOT_KIND_NUM)?;
-                has_interesting_work = true;
-            }
-            Op::IncrSlot(s, _)
-            | Op::IncrSlotPop(s, _)
-            | Op::SlotAddConst(s, _)
-            | Op::SlotAddNum(s)
-            | Op::SlotSubNum(s) => {
-                set_slot_kind(&mut slot_kinds, s as usize, SLOT_KIND_NUM)?;
-                has_interesting_work = true;
-            }
-            Op::SlotCompound(packed) => {
-                let (slot, aop) = unpack_slot_op(packed);
-                if matches!(aop, AssignOp::AndAssign | AssignOp::OrAssign) {
-                    return None;
-                }
-                set_slot_kind(&mut slot_kinds, slot, SLOT_KIND_NUM)?;
-                has_interesting_work = true;
-            }
 
-            Op::LoadSlot(s)
-            | Op::LoadSlotRoot(s)
-            | Op::StoreSlot(s)
-            | Op::InitSlot(s)
-            | Op::StoreSlotKeep(s) => {
-                if (s as usize) >= num_slots {
-                    return None;
+                Op::Jump(t) => {
+                    if (t as usize) >= n {
+                        return SinglePassOutcome::Reject;
+                    }
+                    if (t as usize) <= pc {
+                        has_interesting_work = true;
+                    }
                 }
-            }
+                Op::JumpIfFalse(t)
+                | Op::JumpIfFalseKeep(t)
+                | Op::JumpIfTrueKeep(t)
+                | Op::JumpIfNullKeep(t)
+                | Op::NotJumpIfFalse(t)
+                | Op::JumpIfEq(t)
+                | Op::JumpIfNotEq(t)
+                | Op::JumpIfNotLess(t)
+                | Op::JumpIfNotLessEq(t)
+                | Op::JumpIfNotGreater(t)
+                | Op::JumpIfNotGreaterEq(t)
+                | Op::RangeNext(t)
+                | Op::SwitchMatchExact(t)
+                | Op::SwitchMatchRange(t) => {
+                    if (t as usize) >= n {
+                        return SinglePassOutcome::Reject;
+                    }
+                    has_interesting_work = true;
+                }
 
-            Op::IterStart(spec_idx) => {
-                let spec = cp.iter_lists.get(spec_idx as usize)?;
-                if !spec.has_in_list {
-                    return None;
-                }
-                has_interesting_work = true;
-            }
-            Op::IterNextSlot(s, t) => {
-                if (t as usize) >= n {
-                    return None;
-                }
-                set_slot_kind(&mut slot_kinds, s as usize, SLOT_KIND_OBJ)?;
-                has_interesting_work = true;
-            }
-
-            Op::LoadSlotField(s, ic) => {
-                if (s as usize) >= num_slots {
-                    return None;
-                }
-                let (sym, flags) = allowed_field_ic(ic)?;
-                if sym == sym::LEN {
-                    set_slot_kind(&mut slot_kinds, s as usize, SLOT_KIND_LIST)?;
-                    set_field_kind(&mut field_kinds, pc, FIELD_KIND_NUM)?;
-                } else {
-                    set_slot_kind(&mut slot_kinds, s as usize, SLOT_KIND_OBJ)?;
-                    if sym == sym::LOC {
-                        set_field_kind(&mut field_kinds, pc, FIELD_KIND_OBJ)?;
-                    } else if coord_index_for_sym(sym).is_some() && (flags & FIELD_IC_PLAIN_READ) == 0
+                Op::SwitchTable(idx) => {
+                    let Some(tab) = cp.switch_tables.get(idx as usize) else {
+                        return SinglePassOutcome::Reject;
+                    };
+                    if tab.nums.len() > MAX_JIT_SWITCH_TABLE_ARMS
+                        || (tab.default_target as usize) >= n
+                        || tab.null_target.is_some_and(|t| (t as usize) >= n)
+                        || tab.nums.values().any(|&t| (t as usize) >= n)
                     {
-                        set_field_kind(&mut field_kinds, pc, FIELD_KIND_NUM)?;
+                        return SinglePassOutcome::Reject;
+                    }
+                    has_interesting_work = true;
+                }
+
+                Op::SlotJumpIfFalse(s, t) => {
+                    if (t as usize) >= n || (s as usize) >= num_slots {
+                        return SinglePassOutcome::Reject;
+                    }
+                    touched_slots[s as usize] = true;
+                    has_interesting_work = true;
+                }
+                Op::RangeNextSlot(s, t) => {
+                    if (t as usize) >= n
+                        || set_slot_kind(&mut slot_kinds, s as usize, SLOT_KIND_NUM).is_none()
+                    {
+                        return SinglePassOutcome::Reject;
+                    }
+                    touched_slots[s as usize] = true;
+                    has_interesting_work = true;
+                }
+                Op::IncrSlot(s, _)
+                | Op::IncrSlotPop(s, _)
+                | Op::SlotAddConst(s, _)
+                | Op::SlotAddNum(s)
+                | Op::SlotSubNum(s) => {
+                    if set_slot_kind(&mut slot_kinds, s as usize, SLOT_KIND_NUM).is_none() {
+                        return SinglePassOutcome::Reject;
+                    }
+                    touched_slots[s as usize] = true;
+                    has_interesting_work = true;
+                }
+                Op::SlotCompound(packed) => {
+                    let (slot, aop) = unpack_slot_op(packed);
+                    if matches!(aop, AssignOp::AndAssign | AssignOp::OrAssign)
+                        || set_slot_kind(&mut slot_kinds, slot, SLOT_KIND_NUM).is_none()
+                    {
+                        return SinglePassOutcome::Reject;
+                    }
+                    touched_slots[slot] = true;
+                    has_interesting_work = true;
+                }
+
+                Op::LoadSlot(s)
+                | Op::LoadSlotRoot(s)
+                | Op::StoreSlot(s)
+                | Op::InitSlot(s)
+                | Op::StoreSlotKeep(s) => {
+                    if (s as usize) >= num_slots {
+                        return SinglePassOutcome::Reject;
+                    }
+                    touched_slots[s as usize] = true;
+                }
+
+                Op::IterStart(spec_idx) => {
+                    if cur_inline_depth > 0 {
+                        return SinglePassOutcome::Reject;
+                    }
+                    let Some(spec) = cp.iter_lists.get(spec_idx as usize) else {
+                        return SinglePassOutcome::Reject;
+                    };
+                    if !spec.has_in_list {
+                        return SinglePassOutcome::Reject;
+                    }
+                    has_interesting_work = true;
+                }
+                Op::IterNextSlot(s, t) => {
+                    if cur_inline_depth > 0
+                        || (t as usize) >= n
+                        || set_slot_kind(&mut slot_kinds, s as usize, SLOT_KIND_OBJ).is_none()
+                    {
+                        return SinglePassOutcome::Reject;
+                    }
+                    touched_slots[s as usize] = true;
+                    has_interesting_work = true;
+                }
+
+                Op::LoadSlotField(s, ic) => {
+                    if (s as usize) >= num_slots {
+                        return SinglePassOutcome::Reject;
+                    }
+                    let Some((sym, flags)) = allowed_field_ic(ic) else {
+                        return SinglePassOutcome::Reject;
+                    };
+                    touched_slots[s as usize] = true;
+                    if sym == sym::LEN {
+                        if set_slot_kind(&mut slot_kinds, s as usize, SLOT_KIND_LIST).is_none()
+                            || set_field_kind(&mut field_kinds, pc, FIELD_KIND_NUM).is_none()
+                        {
+                            return SinglePassOutcome::Reject;
+                        }
+                    } else {
+                        if set_slot_kind(&mut slot_kinds, s as usize, SLOT_KIND_OBJ).is_none() {
+                            return SinglePassOutcome::Reject;
+                        }
+                        if sym == sym::LOC {
+                            if set_field_kind(&mut field_kinds, pc, FIELD_KIND_OBJ).is_none() {
+                                return SinglePassOutcome::Reject;
+                            }
+                        } else if coord_index_for_sym(sym).is_some()
+                            && (flags & FIELD_IC_PLAIN_READ) == 0
+                            && set_field_kind(&mut field_kinds, pc, FIELD_KIND_NUM).is_none()
+                        {
+                            return SinglePassOutcome::Reject;
+                        }
+                    }
+                    has_interesting_work = true;
+                }
+                Op::AddSlotField(s, ic) => {
+                    let Some((sym, flags)) = allowed_field_ic(ic) else {
+                        return SinglePassOutcome::Reject;
+                    };
+                    if sym == sym::LEN
+                        || sym == sym::LOC
+                        || ((flags & FIELD_IC_PLAIN_READ) == 0
+                            && coord_index_for_sym(sym).is_none())
+                        || set_slot_kind(&mut slot_kinds, s as usize, SLOT_KIND_OBJ).is_none()
+                        || set_field_kind(&mut field_kinds, pc, FIELD_KIND_NUM).is_none()
+                    {
+                        return SinglePassOutcome::Reject;
+                    }
+                    touched_slots[s as usize] = true;
+                    has_interesting_work = true;
+                }
+                Op::LoadSelfField(ic) => {
+                    let Some((sym, flags)) = allowed_field_ic(ic) else {
+                        return SinglePassOutcome::Reject;
+                    };
+                    if sym == sym::LEN {
+                        return SinglePassOutcome::Reject;
+                    }
+                    if sym == sym::LOC {
+                        if set_field_kind(&mut field_kinds, pc, FIELD_KIND_OBJ).is_none() {
+                            return SinglePassOutcome::Reject;
+                        }
+                    } else if coord_index_for_sym(sym).is_some()
+                        && (flags & FIELD_IC_PLAIN_READ) == 0
+                        && set_field_kind(&mut field_kinds, pc, FIELD_KIND_NUM).is_none()
+                    {
+                        return SinglePassOutcome::Reject;
+                    }
+                    needs_src_obj = true;
+                    has_interesting_work = true;
+                }
+                Op::LoadInstanceVar(si) => {
+                    let Some(sym) = cp.syms.get(si as usize).map(|x| x.0) else {
+                        return SinglePassOutcome::Reject;
+                    };
+                    if crate::vm_exec::is_special_field_sym(sym)
+                        || vm.static_member_names.contains(&sym)
+                    {
+                        return SinglePassOutcome::Reject;
+                    }
+                    needs_src_obj = true;
+                    has_interesting_work = true;
+                }
+                Op::GetField(ic) => {
+                    let Some((sym, flags)) = allowed_field_ic(ic) else {
+                        return SinglePassOutcome::Reject;
+                    };
+                    if sym == sym::LOC {
+                        if set_field_kind(&mut field_kinds, pc, FIELD_KIND_OBJ).is_none() {
+                            return SinglePassOutcome::Reject;
+                        }
+                    } else if (sym == sym::LEN
+                        || (coord_index_for_sym(sym).is_some()
+                            && (flags & FIELD_IC_PLAIN_READ) == 0))
+                        && set_field_kind(&mut field_kinds, pc, FIELD_KIND_NUM).is_none()
+                    {
+                        return SinglePassOutcome::Reject;
+                    }
+                    has_interesting_work = true;
+                }
+                Op::GetIndex => {
+                    has_interesting_work = true;
+                }
+
+                // Expansion A1: Side-effect-safe pure-data numeric field writes.
+                Op::StoreSelfField(ic) => {
+                    if !allowed_write_ic(ic as usize) {
+                        return SinglePassOutcome::Reject;
+                    }
+                    needs_src_obj = true;
+                    has_writes = true;
+                    has_interesting_work = true;
+                }
+                Op::SelfFieldCompound(ic16, aop) | Op::SelfFieldCompoundPop(ic16, aop) => {
+                    if !is_supported_write_aop(aop) || !allowed_write_ic(ic16 as usize) {
+                        return SinglePassOutcome::Reject;
+                    }
+                    needs_src_obj = true;
+                    has_writes = true;
+                    has_interesting_work = true;
+                }
+                Op::SetField(ic) | Op::SetFieldPop(ic) => {
+                    if !allowed_write_ic(ic as usize) {
+                        return SinglePassOutcome::Reject;
+                    }
+                    has_writes = true;
+                    has_interesting_work = true;
+                }
+                Op::FieldCompound(packed) => {
+                    let (ic_idx, aop) = unpack_slot_op(packed);
+                    if !is_supported_write_aop(aop) || !allowed_write_ic(ic_idx) {
+                        return SinglePassOutcome::Reject;
+                    }
+                    has_writes = true;
+                    has_interesting_work = true;
+                }
+
+                // Expansion B1: Speculative compile-time JIT inlining of small callees.
+                Op::CallGlobalPos(_)
+                | Op::CallUnscopedPos(_)
+                | Op::CallProcPos(_)
+                | Op::SelfMethod0(_)
+                | Op::SlotMethod0(_, _) => {
+                    if let Op::SlotMethod0(s, _) = op {
+                        if set_slot_kind(&mut slot_kinds, s as usize, SLOT_KIND_OBJ).is_none() {
+                            return SinglePassOutcome::Reject;
+                        }
+                        touched_slots[s as usize] = true;
+                    }
+                    match resolve_inline_candidate(vm, cp, op, cur_inline_depth, inline_stack) {
+                        InlineLookup::Ready(plan) => {
+                            if matches!(op, Op::SelfMethod0(_))
+                                || matches!(
+                                    plan.guard,
+                                    ReceiverGuard::CallerSrcNull
+                                        | ReceiverGuard::CallerSrcTypeGlobal(_)
+                                )
+                                || (matches!(op, Op::CallUnscopedPos(_))
+                                    && matches!(plan.guard, ReceiverGuard::RecvObjType(_)))
+                            {
+                                needs_src_obj = true;
+                            }
+                            if plan.analyzed.has_writes {
+                                has_writes = true;
+                            }
+                            inlined_calls[pc] = Some(plan);
+                            has_interesting_work = true;
+                        }
+                        InlineLookup::Unwarmed => {
+                            saw_unwarmed_ic = true;
+                        }
+                        InlineLookup::NotInlinable => return SinglePassOutcome::Reject,
                     }
                 }
-                has_interesting_work = true;
-            }
-            Op::AddSlotField(s, ic) => {
-                let (sym, flags) = allowed_field_ic(ic)?;
-                if sym == sym::LEN || sym == sym::LOC {
-                    return None;
-                }
-                if (flags & FIELD_IC_PLAIN_READ) == 0 && coord_index_for_sym(sym).is_none() {
-                    return None;
-                }
-                set_slot_kind(&mut slot_kinds, s as usize, SLOT_KIND_OBJ)?;
-                set_field_kind(&mut field_kinds, pc, FIELD_KIND_NUM)?;
-                has_interesting_work = true;
-            }
-            Op::LoadSelfField(ic) => {
-                let (sym, flags) = allowed_field_ic(ic)?;
-                if sym == sym::LEN {
-                    return None;
-                }
-                if sym == sym::LOC {
-                    set_field_kind(&mut field_kinds, pc, FIELD_KIND_OBJ)?;
-                } else if coord_index_for_sym(sym).is_some() && (flags & FIELD_IC_PLAIN_READ) == 0 {
-                    set_field_kind(&mut field_kinds, pc, FIELD_KIND_NUM)?;
-                }
-                needs_src_obj = true;
-                has_interesting_work = true;
-            }
-            Op::LoadInstanceVar(si) => {
-                let sym = cp.syms.get(si as usize)?.0;
-                if crate::vm_exec::is_special_field_sym(sym)
-                    || vm.static_member_names.contains(&sym)
-                {
-                    return None;
-                }
-                needs_src_obj = true;
-                has_interesting_work = true;
-            }
-            Op::GetField(ic) => {
-                let (sym, flags) = allowed_field_ic(ic)?;
-                if sym == sym::LOC {
-                    set_field_kind(&mut field_kinds, pc, FIELD_KIND_OBJ)?;
-                } else if sym == sym::LEN
-                    || (coord_index_for_sym(sym).is_some() && (flags & FIELD_IC_PLAIN_READ) == 0)
-                {
-                    set_field_kind(&mut field_kinds, pc, FIELD_KIND_NUM)?;
-                }
-                has_interesting_work = true;
-            }
-            Op::GetIndex => {
-                has_interesting_work = true;
-            }
 
-            Op::IsTypeDeclared(idx) => {
-                let expr = cp.exprs.get(idx as usize)?;
-                let prev_slot = if pc > 0 && !dead_mask[pc - 1] {
-                    match canonical_op(ops[pc - 1]) {
-                        Op::LoadSlot(s) | Op::LoadSlotRoot(s) => Some(s as usize),
-                        _ => None,
+                Op::IsTypeDeclared(idx) => {
+                    let Some(expr) = cp.exprs.get(idx as usize) else {
+                        return SinglePassOutcome::Reject;
+                    };
+                    let prev_slot = if pc > 0 && !dead_mask[pc - 1] {
+                        match canonical_op(ops[pc - 1]) {
+                            Op::LoadSlot(s) | Op::LoadSlotRoot(s) => Some(s as usize),
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    };
+                    let Some(resolved) = resolve_static_decl_type(vm, cp, expr, prev_slot) else {
+                        return SinglePassOutcome::Reject;
+                    };
+                    declared_types[pc] = Some(resolved);
+                    has_interesting_work = true;
+                }
+
+                Op::CallNative(nop, argc) => {
+                    if !native_op_ok(nop, argc) {
+                        return SinglePassOutcome::Reject;
                     }
-                } else {
-                    None
-                };
-                let resolved = resolve_static_decl_type(vm, cp, expr, prev_slot)?;
-                declared_types[pc] = Some(resolved);
-                has_interesting_work = true;
-            }
-
-            Op::CallNative(nop, argc) => {
-                let ok = match (nop, argc) {
-                    (
-                        NativeOp::Abs
-                        | NativeOp::Floor
-                        | NativeOp::Ceil
-                        | NativeOp::Round
-                        | NativeOp::Sqrt
-                        | NativeOp::Sin
-                        | NativeOp::Cos
-                        | NativeOp::Tan
-                        | NativeOp::ArcTan
-                        | NativeOp::Log
-                        | NativeOp::Sign
-                        | NativeOp::Trunc
-                        | NativeOp::Fract
-                        | NativeOp::IsInf
-                        | NativeOp::IsNan
-                        | NativeOp::IsNull
-                        | NativeOp::IsNum
-                        | NativeOp::IsList
-                        | NativeOp::IsText
-                        | NativeOp::IsPath
-                        | NativeOp::IsTurf
-                        | NativeOp::IsMob
-                        | NativeOp::IsObj
-                        | NativeOp::IsArea
-                        | NativeOp::IsLoc
-                        | NativeOp::IsMovable
-                        | NativeOp::Length
-                        | NativeOp::ValuesSum,
-                        1,
-                    ) => true,
-                    (
-                        NativeOp::Round
-                        | NativeOp::ArcTan
-                        | NativeOp::Log
-                        | NativeOp::IsType
-                        | NativeOp::IsPath,
-                        2,
-                    ) => true,
-                    (NativeOp::Min | NativeOp::Max, a) if (2..=MAX_JIT_STACK as u8).contains(&a) => {
-                        true
-                    }
-                    (NativeOp::Clamp | NativeOp::Lerp, 3) => true,
-                    _ => false,
-                };
-                if !ok {
-                    return None;
+                    has_interesting_work = true;
                 }
-                has_interesting_work = true;
-            }
 
-            _ => return None,
+                _ => return SinglePassOutcome::Reject,
+            }
+            pc += 1;
         }
-        pc += 1;
-    }
 
-    if !has_interesting_work {
-        return None;
+        if saw_unwarmed_ic {
+            return SinglePassOutcome::DeferForWarmIC;
+        }
+        if matches!(mode, BodyMode::WholeProc) && !has_interesting_work {
+            return SinglePassOutcome::Reject;
+        }
     }
 
     // Pass 1b: lightweight producer-consumer constraint inference for `slot_kinds` and `field_kinds`.
-    // Seed with explicit DM slot type declarations for unused slots where unambiguous,
+    // Seed with explicit DM slot type declarations for unused touched slots where unambiguous,
     // after collecting usage constraints first so actual usage wins over untyped/mismatched vars.
     let mut infer_stacks: Vec<Option<Vec<InferSrc>>> = vec![None; n];
-    infer_stacks[0] = Some(Vec::new());
+    infer_stacks[entry_pc] = Some(Vec::new());
     let mut infer_wl = VecDeque::new();
-    infer_wl.push_back(0usize);
+    infer_wl.push_back(entry_pc);
 
     let merge_infer = |target: usize,
                        st: &[InferSrc],
                        stacks: &mut [Option<Vec<InferSrc>>],
                        wl: &mut VecDeque<usize>| {
-        if target >= n || st.len() > MAX_JIT_STACK {
+        if target >= n || st.len() > MAX_JIT_STACK || is_ext_exit(target) || is_cold(target) || !in_region(target) {
             return;
         }
         match &mut stacks[target] {
@@ -1998,86 +3424,137 @@ fn analyze_proc(vm: &Vm, cp: &CProc, ops: &[Op]) -> Option<AnalyzedProc> {
     let mut direct_constraints: Vec<(InferSrc, u8)> = Vec::new();
     let mut soft_constraints: Vec<(InferSrc, u8)> = Vec::new();
 
-    while let Some(pc) = infer_wl.pop_front() {
-        if dead_mask[pc] {
-            continue;
-        }
-        let Some(mut st) = infer_stacks[pc].clone() else {
-            continue;
-        };
-        let op = canonical_op(ops[pc]);
-        let next_pc = pc + 1;
-
-        match op {
-            Op::SavefileCheck(t) => {
-                merge_infer(t as usize, &st, &mut infer_stacks, &mut infer_wl);
+    let infer_ok: Option<()> = (|| {
+        while let Some(pc) = infer_wl.pop_front() {
+            if dead_mask[pc] || !reachable_hot[pc] || is_cold(pc) {
                 continue;
             }
-            Op::LoadNull => st.push(InferSrc::Null),
-            Op::LoadNum(_) | Op::LoadDot | Op::LoadGlobal(_) => st.push(InferSrc::Num),
-            Op::LoadConst(ci) => match cp.consts[ci as usize] {
-                ConstVal::Path(ty) => st.push(InferSrc::Path(ty.index() as u32)),
-                ConstVal::As(_) => st.push(InferSrc::Num),
-                _ => return None,
-            },
-            Op::LoadSrc => st.push(InferSrc::Obj),
-            Op::LoadSlot(s) | Op::LoadSlotRoot(s) => st.push(InferSrc::Slot(s)),
-            Op::StoreSlot(s) | Op::InitSlot(s) => {
-                let v = st.pop()?;
-                eq_pairs.push((InferSrc::Slot(s), v));
-            }
-            Op::StoreSlotKeep(s) => {
-                let v = *st.last()?;
-                eq_pairs.push((InferSrc::Slot(s), v));
-            }
-            Op::StoreDot => {
-                let v = *st.last()?;
-                direct_constraints.push((v, SLOT_KIND_NUM));
-            }
-            Op::StoreDotPop => {
-                let v = st.pop()?;
-                direct_constraints.push((v, SLOT_KIND_NUM));
-            }
-            Op::IncrSlot(_, _) => st.push(InferSrc::Num),
-            Op::IncrSlotPop(_, _) | Op::SlotAddConst(_, _) => {}
-            Op::SlotAddNum(_) | Op::SlotSubNum(_) => {
-                let v = st.pop()?;
-                direct_constraints.push((v, SLOT_KIND_NUM));
-            }
-            Op::SlotCompound(_) => {
-                let v = st.pop()?;
-                direct_constraints.push((v, SLOT_KIND_NUM));
-                st.push(InferSrc::Num);
-            }
-            Op::Pop | Op::PopStmtEnd | Op::PopNextStmt(_) => {
-                st.pop()?;
-            }
-            Op::KeepExprRoot | Op::Stmt(_) | Op::StmtEnd | Op::NextStmt(_) => {}
-            Op::LoadSlotField(_, _) | Op::LoadSelfField(_) | Op::LoadInstanceVar(_) => {
-                st.push(InferSrc::Field(pc as u16));
-            }
-            Op::AddSlotField(_, _) => {
-                let v = *st.last()?;
-                direct_constraints.push((v, SLOT_KIND_NUM));
-                *st.last_mut()? = InferSrc::Num;
-            }
-            Op::GetField(ic) => {
-                let base = st.pop()?;
-                let sym = cp.field_ics.read(ic as usize, |x| x.sym);
-                if sym == sym::LEN {
-                    direct_constraints.push((base, SLOT_KIND_LIST));
-                } else {
-                    direct_constraints.push((base, SLOT_KIND_OBJ));
+            let Some(mut st) = infer_stacks[pc].clone() else {
+                continue;
+            };
+            let op = canonical_op(ops[pc]);
+            let next_pc = pc + 1;
+
+            match op {
+                Op::SavefileCheck(t) => {
+                    merge_infer(t as usize, &st, &mut infer_stacks, &mut infer_wl);
+                    continue;
                 }
-                st.push(InferSrc::Field(pc as u16));
-            }
-            Op::GetIndex => {
-                let idx = st.pop()?;
-                let base = st.pop()?;
-                direct_constraints.push((idx, SLOT_KIND_NUM));
-                direct_constraints.push((base, SLOT_KIND_LIST));
-                st.push(InferSrc::Field(pc as u16));
-            }
+                Op::LoadNull => st.push(InferSrc::Null),
+                Op::LoadNum(_) | Op::LoadDot | Op::LoadGlobal(_) => st.push(InferSrc::Num),
+                Op::LoadConst(ci) => match cp.consts[ci as usize] {
+                    ConstVal::Path(ty) => st.push(InferSrc::Path(ty.index() as u32)),
+                    ConstVal::As(_) => st.push(InferSrc::Num),
+                    _ => return None,
+                },
+                Op::LoadSrc => st.push(InferSrc::Obj),
+                Op::LoadSlot(s) | Op::LoadSlotRoot(s) => st.push(InferSrc::Slot(s)),
+                Op::StoreSlot(s) | Op::InitSlot(s) => {
+                    let v = st.pop()?;
+                    eq_pairs.push((InferSrc::Slot(s), v));
+                }
+                Op::StoreSlotKeep(s) => {
+                    let v = *st.last()?;
+                    eq_pairs.push((InferSrc::Slot(s), v));
+                }
+                Op::StoreDot => {
+                    let v = *st.last()?;
+                    direct_constraints.push((v, SLOT_KIND_NUM));
+                }
+                Op::StoreDotPop => {
+                    let v = st.pop()?;
+                    direct_constraints.push((v, SLOT_KIND_NUM));
+                }
+                Op::IncrSlot(_, _) => st.push(InferSrc::Num),
+                Op::IncrSlotPop(_, _) | Op::SlotAddConst(_, _) => {}
+                Op::SlotAddNum(_) | Op::SlotSubNum(_) => {
+                    let v = st.pop()?;
+                    direct_constraints.push((v, SLOT_KIND_NUM));
+                }
+                Op::SlotCompound(_) => {
+                    let v = st.pop()?;
+                    direct_constraints.push((v, SLOT_KIND_NUM));
+                    st.push(InferSrc::Num);
+                }
+                Op::Pop | Op::PopStmtEnd | Op::PopNextStmt(_) => {
+                    st.pop()?;
+                }
+                Op::KeepExprRoot | Op::Stmt(_) | Op::StmtEnd | Op::NextStmt(_) => {}
+                Op::LoadSlotField(_, _) | Op::LoadSelfField(_) | Op::LoadInstanceVar(_) => {
+                    st.push(InferSrc::Field(pc as u16));
+                }
+                Op::AddSlotField(_, _) => {
+                    let v = *st.last()?;
+                    direct_constraints.push((v, SLOT_KIND_NUM));
+                    *st.last_mut()? = InferSrc::Num;
+                }
+                Op::GetField(ic) => {
+                    let base = st.pop()?;
+                    let sym = cp.field_ics.read(ic as usize, |x| x.sym);
+                    if sym == sym::LEN {
+                        direct_constraints.push((base, SLOT_KIND_LIST));
+                    } else {
+                        direct_constraints.push((base, SLOT_KIND_OBJ));
+                    }
+                    st.push(InferSrc::Field(pc as u16));
+                }
+                Op::GetIndex => {
+                    let idx = st.pop()?;
+                    let base = st.pop()?;
+                    direct_constraints.push((idx, SLOT_KIND_NUM));
+                    direct_constraints.push((base, SLOT_KIND_LIST));
+                    st.push(InferSrc::Field(pc as u16));
+                }
+                Op::StoreSelfField(_) | Op::SelfFieldCompoundPop(_, _) => {
+                    let v = st.pop()?;
+                    direct_constraints.push((v, SLOT_KIND_NUM));
+                }
+                Op::SelfFieldCompound(_, _) => {
+                    let v = st.pop()?;
+                    direct_constraints.push((v, SLOT_KIND_NUM));
+                    st.push(InferSrc::Num);
+                }
+                Op::SetField(_) => {
+                    let base = st.pop()?;
+                    let val = *st.last()?;
+                    direct_constraints.push((base, SLOT_KIND_OBJ));
+                    direct_constraints.push((val, SLOT_KIND_NUM));
+                }
+                Op::SetFieldPop(_) => {
+                    let base = st.pop()?;
+                    let val = st.pop()?;
+                    direct_constraints.push((base, SLOT_KIND_OBJ));
+                    direct_constraints.push((val, SLOT_KIND_NUM));
+                }
+                Op::FieldCompound(_) => {
+                    let base = st.pop()?;
+                    let rhs = st.pop()?;
+                    direct_constraints.push((base, SLOT_KIND_OBJ));
+                    direct_constraints.push((rhs, SLOT_KIND_NUM));
+                    st.push(InferSrc::Num);
+                }
+                Op::CallGlobalPos(_)
+                | Op::CallUnscopedPos(_)
+                | Op::CallProcPos(_)
+                | Op::SelfMethod0(_)
+                | Op::SlotMethod0(_, _) => {
+                    let plan = inlined_calls[pc].as_ref()?;
+                    let mut args = [InferSrc::Unknown; MAX_JIT_PARAMS];
+                    for k in (0..plan.argc).rev() {
+                        args[k] = st.pop()?;
+                    }
+                    if matches!(op, Op::CallProcPos(_)) {
+                        let recv = st.pop()?;
+                        direct_constraints.push((recv, SLOT_KIND_OBJ));
+                    }
+                    for k in 0..plan.argc {
+                        let pk = plan.analyzed.param_kinds[k];
+                        if pk != SLOT_KIND_UNUSED {
+                            direct_constraints.push((args[k], pk));
+                        }
+                    }
+                    st.push(val_kind_to_infer(plan.ret_kind));
+                }
             Op::Add | Op::Sub | Op::Mul | Op::Div | Op::Pow | Op::Mod | Op::FloatMod
             | Op::BitAnd | Op::BitOr | Op::BitXor | Op::LShift | Op::RShift | Op::Less
             | Op::Greater | Op::LessEq | Op::GreaterEq | Op::LessOrGreater => {
@@ -2297,9 +3774,14 @@ fn analyze_proc(vm: &Vm, cp: &CProc, ops: &[Op]) -> Option<AnalyzedProc> {
             _ => return None,
         }
 
-        if next_pc < n {
-            merge_infer(next_pc, &st, &mut infer_stacks, &mut infer_wl);
+            if next_pc < n {
+                merge_infer(next_pc, &st, &mut infer_stacks, &mut infer_wl);
+            }
         }
+        Some(())
+    })();
+    if infer_ok.is_none() {
+        return SinglePassOutcome::Reject;
     }
 
     // Apply hard direct constraints first, then soft hints (e.g., `length`/`values_sum`/`islist`),
@@ -2310,7 +3792,7 @@ fn analyze_proc(vm: &Vm, cp: &CProc, ops: &[Op]) -> Option<AnalyzedProc> {
     {
         match src {
             InferSrc::Slot(s) => {
-                if slot_kinds[s as usize] == SLOT_KIND_UNUSED {
+                if touched_slots[s as usize] && slot_kinds[s as usize] == SLOT_KIND_UNUSED {
                     slot_kinds[s as usize] = kind;
                 }
             }
@@ -2323,9 +3805,9 @@ fn analyze_proc(vm: &Vm, cp: &CProc, ops: &[Op]) -> Option<AnalyzedProc> {
         }
     }
 
-    // Seed remaining unclassified slots using declared DM slot types (`cp.slot_types`).
+    // Seed remaining unclassified touched slots using declared DM slot types (`cp.slot_types`).
     for (s, &decl_ty) in cp.slot_types.iter().enumerate().take(num_slots) {
-        if slot_kinds[s] == SLOT_KIND_UNUSED {
+        if touched_slots[s] && slot_kinds[s] == SLOT_KIND_UNUSED {
             if let Some(ty) = decl_ty {
                 slot_kinds[s] = if is_list_type_path(vm, ty) {
                     SLOT_KIND_LIST
@@ -2354,8 +3836,10 @@ fn analyze_proc(vm: &Vm, cp: &CProc, ops: &[Op]) -> Option<AnalyzedProc> {
             if ka != SLOT_KIND_UNUSED && kb == SLOT_KIND_UNUSED {
                 match b {
                     InferSrc::Slot(s) => {
-                        slot_kinds[s as usize] = ka;
-                        changed = true;
+                        if touched_slots[s as usize] {
+                            slot_kinds[s as usize] = ka;
+                            changed = true;
+                        }
                     }
                     InferSrc::Field(fpc) => {
                         field_kinds[fpc as usize] = ka;
@@ -2366,8 +3850,10 @@ fn analyze_proc(vm: &Vm, cp: &CProc, ops: &[Op]) -> Option<AnalyzedProc> {
             } else if kb != SLOT_KIND_UNUSED && ka == SLOT_KIND_UNUSED {
                 match a {
                     InferSrc::Slot(s) => {
-                        slot_kinds[s as usize] = kb;
-                        changed = true;
+                        if touched_slots[s as usize] {
+                            slot_kinds[s as usize] = kb;
+                            changed = true;
+                        }
                     }
                     InferSrc::Field(fpc) => {
                         field_kinds[fpc as usize] = kb;
@@ -2384,7 +3870,7 @@ fn analyze_proc(vm: &Vm, cp: &CProc, ops: &[Op]) -> Option<AnalyzedProc> {
 
     // Default any remaining touched unclassified slots/fields to Num.
     for (pc, &raw_op) in ops.iter().enumerate() {
-        if dead_mask[pc] {
+        if dead_mask[pc] || !reachable_hot[pc] || is_cold(pc) {
             continue;
         }
         match canonical_op(raw_op) {
@@ -2413,65 +3899,63 @@ fn analyze_proc(vm: &Vm, cp: &CProc, ops: &[Op]) -> Option<AnalyzedProc> {
 
     // Validate `GetIndex` output kind (only Num or Obj supported; List-in-List bails cleanly).
     for (pc, &raw_op) in ops.iter().enumerate() {
-        if dead_mask[pc] {
+        if dead_mask[pc] || !reachable_hot[pc] || is_cold(pc) {
             continue;
         }
         if matches!(canonical_op(raw_op), Op::GetIndex)
             && !matches!(field_kinds[pc], FIELD_KIND_NUM | FIELD_KIND_OBJ)
         {
-            return None;
-        }
-    }
-
-    // Assign `JitFieldICCache` slots for numeric `LoadInstanceVar` ops (packed after `cp.field_ics`).
-    let mut inst_cache_slots = vec![u32::MAX; n];
-    let mut sym_to_cache: Vec<(u32, u32)> = Vec::new();
-    let mut total_mono_caches = cp.field_ics.len();
-    for (pc, &raw_op) in ops.iter().enumerate() {
-        if dead_mask[pc] {
-            continue;
-        }
-        if let Op::LoadInstanceVar(si) = canonical_op(raw_op) {
-            if field_kinds[pc] == FIELD_KIND_NUM {
-                let slot = if let Some(&(_, existing)) =
-                    sym_to_cache.iter().find(|&&(s, _)| s == si)
-                {
-                    existing
-                } else {
-                    let next = total_mono_caches as u32;
-                    total_mono_caches += 1;
-                    sym_to_cache.push((si, next));
-                    next
-                };
-                inst_cache_slots[pc] = slot;
+            if is_osr {
+                // Force Pass 2 to prune the enclosing statement cleanly.
+                field_kinds[pc] = FIELD_KIND_NONE;
+            } else {
+                return SinglePassOutcome::Reject;
             }
         }
     }
 
     // Pass 2: strict worklist abstract interpretation to verify exact stack depths,
-    // value kinds (with `Null` widening lattice), range/iter/switch depths, and block leaders.
+    // value kinds (with `Null` widening lattice), range/iter/switch depths, zero-double-write
+    // ordering, and block leaders.
     let mut leaders = vec![false; n];
-    leaders[0] = true;
+    leaders[entry_pc] = true;
     let mut entry_states: Vec<Option<PcState>> = vec![None; n];
     let init_state = PcState {
         stack: Vec::new(),
         switch_stack: Vec::new(),
-        range_depth: 0,
+        range_depth: entry_rdepth,
         iter_depth: 0,
+        written: false,
+        clean_pc: entry_pc,
     };
-    entry_states[0] = Some(init_state);
+    entry_states[entry_pc] = Some(init_state);
     let mut worklist = VecDeque::new();
-    worklist.push_back(0usize);
+    worklist.push_back(entry_pc);
 
     let mut max_stack = 0usize;
-    let mut max_ranges = 0usize;
+    let mut max_ranges = entry_rdepth;
     let mut max_iters = 0usize;
     let mut max_switches = 0usize;
+    let mut writes_dot = false;
+    let mut joined_ret: Option<ValKind> = None;
+    let mut saw_ret_void = false;
+    let mut saw_fallthrough_end = false;
+    let mut saw_backedge_p2 = false;
+    let mut max_inline_depth = 0usize;
+
+    let fail_p2 = |clean_pc: usize| -> SinglePassOutcome {
+        if is_osr && clean_pc > entry_pc {
+            SinglePassOutcome::PruneAt(clean_pc)
+        } else {
+            SinglePassOutcome::Reject
+        }
+    };
 
     let merge_edge = |target: usize,
                       st: &PcState,
                       entry_states: &mut [Option<PcState>],
-                      worklist: &mut VecDeque<usize>|
+                      worklist: &mut VecDeque<usize>,
+                      saw_backedge_p2: &mut bool|
      -> Option<()> {
         if target >= n
             || st.stack.len() > MAX_JIT_STACK
@@ -2481,34 +3965,74 @@ fn analyze_proc(vm: &Vm, cp: &CProc, ops: &[Op]) -> Option<AnalyzedProc> {
         {
             return None;
         }
+        if is_ext_exit(target) || is_cold(target) {
+            if st.stack.is_empty()
+                && st.switch_stack.is_empty()
+                && st.range_depth == entry_rdepth
+                && st.iter_depth == 0
+            {
+                return Some(());
+            }
+            return None;
+        }
+        if !in_region(target) {
+            return None;
+        }
+        if is_osr && target == entry_pc {
+            *saw_backedge_p2 = true;
+        }
+        let mut next_st = st.clone();
+        if is_osr
+            && next_st.stack.is_empty()
+            && next_st.switch_stack.is_empty()
+            && next_st.range_depth == entry_rdepth
+            && next_st.iter_depth == 0
+        {
+            next_st.clean_pc = target;
+            next_st.written = false;
+        }
         match &mut entry_states[target] {
             None => {
-                entry_states[target] = Some(st.clone());
+                entry_states[target] = Some(next_st);
                 worklist.push_back(target);
                 Some(())
             }
             Some(existing) => {
-                if existing.stack.len() != st.stack.len()
-                    || existing.switch_stack.len() != st.switch_stack.len()
-                    || existing.range_depth != st.range_depth
-                    || existing.iter_depth != st.iter_depth
+                if existing.stack.len() != next_st.stack.len()
+                    || existing.switch_stack.len() != next_st.switch_stack.len()
+                    || existing.range_depth != next_st.range_depth
+                    || existing.iter_depth != next_st.iter_depth
+                {
+                    return None;
+                }
+                if is_osr
+                    && (!next_st.stack.is_empty() || !next_st.switch_stack.is_empty())
+                    && existing.clean_pc != next_st.clean_pc
                 {
                     return None;
                 }
                 let mut changed = false;
-                for (ex, &inc) in existing.stack.iter_mut().zip(st.stack.iter()) {
+                for (ex, &inc) in existing.stack.iter_mut().zip(next_st.stack.iter()) {
                     let joined = join_val_kind(*ex, inc)?;
                     if *ex != joined {
                         *ex = joined;
                         changed = true;
                     }
                 }
-                for (ex, &inc) in existing.switch_stack.iter_mut().zip(st.switch_stack.iter()) {
+                for (ex, &inc) in existing
+                    .switch_stack
+                    .iter_mut()
+                    .zip(next_st.switch_stack.iter())
+                {
                     let joined = join_val_kind(*ex, inc)?;
                     if *ex != joined {
                         *ex = joined;
                         changed = true;
                     }
+                }
+                if next_st.written && !existing.written {
+                    existing.written = true;
+                    changed = true;
                 }
                 if changed {
                     worklist.push_back(target);
@@ -2528,12 +4052,26 @@ fn analyze_proc(vm: &Vm, cp: &CProc, ops: &[Op]) -> Option<AnalyzedProc> {
     };
 
     while let Some(pc) = worklist.pop_front() {
-        if dead_mask[pc] {
-            return None;
+        if dead_mask[pc] || is_cold(pc) || !in_region(pc) {
+            return SinglePassOutcome::Reject;
         }
         let mut st = entry_states[pc].clone().unwrap();
+        if is_osr
+            && st.stack.is_empty()
+            && st.switch_stack.is_empty()
+            && st.range_depth == entry_rdepth
+            && st.iter_depth == 0
+        {
+            st.clean_pc = pc;
+            st.written = false;
+        }
+        let cur_clean = st.clean_pc;
         let op = canonical_op(ops[pc]);
         let next_pc = pc + 1;
+
+        if st.written && op_can_bail(op, pc, &st, declared_types[pc], mode) {
+            return fail_p2(cur_clean);
+        }
 
         let pop_num = |st: &mut PcState| -> Option<()> {
             match st.stack.pop()? {
@@ -2542,544 +4080,785 @@ fn analyze_proc(vm: &Vm, cp: &CProc, ops: &[Op]) -> Option<AnalyzedProc> {
             }
         };
 
-        match op {
-            Op::SavefileCheck(not_sf_pc) => match *st.stack.last()? {
-                ValKind::Null | ValKind::NumOrNull | ValKind::List => {
-                    let t = not_sf_pc as usize;
-                    leaders[t] = true;
-                    if next_pc < n {
-                        leaders[next_pc] = true;
+        let step_ok: Option<()> = (|| {
+            match op {
+                Op::SavefileCheck(not_sf_pc) => match *st.stack.last()? {
+                    ValKind::Null | ValKind::NumOrNull | ValKind::List => {
+                        let t = not_sf_pc as usize;
+                        if in_region(t) {
+                            leaders[t] = true;
+                        }
+                        if next_pc < n && in_region(next_pc) {
+                            leaders[next_pc] = true;
+                        }
+                        merge_edge(t, &st, &mut entry_states, &mut worklist, &mut saw_backedge_p2)?;
+                        return Some(());
                     }
-                    merge_edge(t, &st, &mut entry_states, &mut worklist)?;
-                    continue;
+                    ValKind::Obj | ValKind::Path(_) => return None,
+                },
+                Op::LoadNull => st.stack.push(ValKind::Null),
+                Op::LoadNum(_) | Op::LoadDot | Op::LoadGlobal(_) => {
+                    st.stack.push(ValKind::NumOrNull);
                 }
-                ValKind::Obj | ValKind::Path(_) => return None,
-            },
-            Op::LoadNull => st.stack.push(ValKind::Null),
-            Op::LoadNum(_) | Op::LoadDot | Op::LoadGlobal(_) => {
-                st.stack.push(ValKind::NumOrNull);
-            }
-            Op::LoadConst(ci) => match cp.consts[ci as usize] {
-                ConstVal::Path(ty) => st.stack.push(ValKind::Path(ty.index() as u32)),
-                ConstVal::As(_) => st.stack.push(ValKind::NumOrNull),
-                _ => return None,
-            },
-            Op::LoadSrc => st.stack.push(ValKind::Obj),
-            Op::LoadSlot(s) | Op::LoadSlotRoot(s) => match slot_kinds[s as usize] {
-                SLOT_KIND_NUM => st.stack.push(ValKind::NumOrNull),
-                SLOT_KIND_OBJ => st.stack.push(ValKind::Obj),
-                SLOT_KIND_LIST => st.stack.push(ValKind::List),
-                _ => return None,
-            },
-            Op::StoreSlot(s) | Op::InitSlot(s) => {
-                let v = st.stack.pop()?;
-                match (slot_kinds[s as usize], v) {
-                    (SLOT_KIND_NUM, ValKind::NumOrNull | ValKind::Null)
-                    | (SLOT_KIND_OBJ, ValKind::Obj | ValKind::Null)
-                    | (SLOT_KIND_LIST, ValKind::List | ValKind::Null) => {}
+                Op::LoadConst(ci) => match cp.consts[ci as usize] {
+                    ConstVal::Path(ty) => st.stack.push(ValKind::Path(ty.index() as u32)),
+                    ConstVal::As(_) => st.stack.push(ValKind::NumOrNull),
                     _ => return None,
-                }
-            }
-            Op::StoreSlotKeep(s) => {
-                let v = *st.stack.last()?;
-                match (slot_kinds[s as usize], v) {
-                    (SLOT_KIND_NUM, ValKind::NumOrNull | ValKind::Null)
-                    | (SLOT_KIND_OBJ, ValKind::Obj | ValKind::Null)
-                    | (SLOT_KIND_LIST, ValKind::List | ValKind::Null) => {}
+                },
+                Op::LoadSrc => st.stack.push(ValKind::Obj),
+                Op::LoadSlot(s) | Op::LoadSlotRoot(s) => match slot_kinds[s as usize] {
+                    SLOT_KIND_NUM => st.stack.push(ValKind::NumOrNull),
+                    SLOT_KIND_OBJ => st.stack.push(ValKind::Obj),
+                    SLOT_KIND_LIST => st.stack.push(ValKind::List),
                     _ => return None,
+                },
+                Op::StoreSlot(s) | Op::InitSlot(s) => {
+                    let v = st.stack.pop()?;
+                    let sk = slot_kinds[s as usize];
+                    if is_osr && sk != SLOT_KIND_NUM {
+                        return None;
+                    }
+                    match (sk, v) {
+                        (SLOT_KIND_NUM, ValKind::NumOrNull | ValKind::Null)
+                        | (SLOT_KIND_OBJ, ValKind::Obj | ValKind::Null)
+                        | (SLOT_KIND_LIST, ValKind::List | ValKind::Null) => {}
+                        _ => return None,
+                    }
+                    if is_osr {
+                        st.written = true;
+                    }
                 }
-            }
-            Op::StoreDot => {
-                if !matches!(st.stack.last()?, ValKind::NumOrNull | ValKind::Null) {
-                    return None;
+                Op::StoreSlotKeep(s) => {
+                    let v = *st.stack.last()?;
+                    let sk = slot_kinds[s as usize];
+                    if is_osr && sk != SLOT_KIND_NUM {
+                        return None;
+                    }
+                    match (sk, v) {
+                        (SLOT_KIND_NUM, ValKind::NumOrNull | ValKind::Null)
+                        | (SLOT_KIND_OBJ, ValKind::Obj | ValKind::Null)
+                        | (SLOT_KIND_LIST, ValKind::List | ValKind::Null) => {}
+                        _ => return None,
+                    }
+                    if is_osr {
+                        st.written = true;
+                    }
                 }
-            }
-            Op::StoreDotPop => {
-                pop_num(&mut st)?;
-            }
-            Op::IncrSlot(_, _) => {
-                st.stack.push(ValKind::NumOrNull);
-            }
-            Op::IncrSlotPop(_, _) | Op::SlotAddConst(_, _) => {}
-            Op::SlotAddNum(_) | Op::SlotSubNum(_) => {
-                pop_num(&mut st)?;
-            }
-            Op::SlotCompound(_) => {
-                pop_num(&mut st)?;
-                st.stack.push(ValKind::NumOrNull);
-            }
-            Op::Pop | Op::PopStmtEnd | Op::PopNextStmt(_) => {
-                st.stack.pop()?;
-            }
-            Op::KeepExprRoot | Op::Stmt(_) | Op::StmtEnd | Op::NextStmt(_) => {}
+                Op::StoreDot => {
+                    if !matches!(st.stack.last()?, ValKind::NumOrNull | ValKind::Null) {
+                        return None;
+                    }
+                    writes_dot = true;
+                }
+                Op::StoreDotPop => {
+                    pop_num(&mut st)?;
+                    writes_dot = true;
+                }
+                Op::IncrSlot(_, _) => {
+                    st.stack.push(ValKind::NumOrNull);
+                    if is_osr {
+                        st.written = true;
+                    }
+                }
+                Op::IncrSlotPop(_, _) | Op::SlotAddConst(_, _) => {
+                    if is_osr {
+                        st.written = true;
+                    }
+                }
+                Op::SlotAddNum(_) | Op::SlotSubNum(_) => {
+                    pop_num(&mut st)?;
+                    if is_osr {
+                        st.written = true;
+                    }
+                }
+                Op::SlotCompound(_) => {
+                    pop_num(&mut st)?;
+                    st.stack.push(ValKind::NumOrNull);
+                    if is_osr {
+                        st.written = true;
+                    }
+                }
+                Op::Pop | Op::PopStmtEnd | Op::PopNextStmt(_) => {
+                    st.stack.pop()?;
+                }
+                Op::KeepExprRoot | Op::Stmt(_) | Op::StmtEnd | Op::NextStmt(_) => {}
 
-            Op::LoadSlotField(s, ic) => {
-                let sym = cp.field_ics.read(ic as usize, |x| x.sym);
-                match slot_kinds[s as usize] {
-                    SLOT_KIND_LIST if sym == sym::LEN => st.stack.push(ValKind::NumOrNull),
-                    SLOT_KIND_OBJ if sym != sym::LEN => {
-                        st.stack.push(field_val_kind(field_kinds[pc])?);
+                Op::LoadSlotField(s, ic) => {
+                    let sym = cp.field_ics.read(ic as usize, |x| x.sym);
+                    match slot_kinds[s as usize] {
+                        SLOT_KIND_LIST if sym == sym::LEN => st.stack.push(ValKind::NumOrNull),
+                        SLOT_KIND_OBJ if sym != sym::LEN => {
+                            st.stack.push(field_val_kind(field_kinds[pc])?);
+                        }
+                        _ => return None,
                     }
-                    _ => return None,
                 }
-            }
-            Op::AddSlotField(s, _) => {
-                if slot_kinds[s as usize] != SLOT_KIND_OBJ {
-                    return None;
-                }
-                if !matches!(st.stack.last()?, ValKind::NumOrNull | ValKind::Null) {
-                    return None;
-                }
-                *st.stack.last_mut()? = ValKind::NumOrNull;
-            }
-            Op::LoadSelfField(_) | Op::LoadInstanceVar(_) => {
-                st.stack.push(field_val_kind(field_kinds[pc])?);
-            }
-            Op::GetField(ic) => {
-                let sym = cp.field_ics.read(ic as usize, |x| x.sym);
-                match st.stack.pop()? {
-                    ValKind::List if sym == sym::LEN => st.stack.push(ValKind::NumOrNull),
-                    ValKind::Obj if sym != sym::LEN => {
-                        st.stack.push(field_val_kind(field_kinds[pc])?);
+                Op::AddSlotField(s, _) => {
+                    if slot_kinds[s as usize] != SLOT_KIND_OBJ {
+                        return None;
                     }
-                    ValKind::Null => {
-                        // `null.field` always bails at runtime -> keep type valid.
-                        st.stack.push(field_val_kind(field_kinds[pc])?);
+                    if !matches!(st.stack.last()?, ValKind::NumOrNull | ValKind::Null) {
+                        return None;
                     }
-                    _ => return None,
+                    *st.stack.last_mut()? = ValKind::NumOrNull;
                 }
-            }
-            Op::GetIndex => {
-                pop_num(&mut st)?;
-                match st.stack.pop()? {
-                    ValKind::List | ValKind::Null => {
-                        st.stack.push(field_val_kind(field_kinds[pc])?);
+                Op::LoadSelfField(_) | Op::LoadInstanceVar(_) => {
+                    st.stack.push(field_val_kind(field_kinds[pc])?);
+                }
+                Op::GetField(ic) => {
+                    let sym = cp.field_ics.read(ic as usize, |x| x.sym);
+                    match st.stack.pop()? {
+                        ValKind::List if sym == sym::LEN => st.stack.push(ValKind::NumOrNull),
+                        ValKind::Obj if sym != sym::LEN => {
+                            st.stack.push(field_val_kind(field_kinds[pc])?);
+                        }
+                        ValKind::Null => {
+                            st.stack.push(field_val_kind(field_kinds[pc])?);
+                        }
+                        _ => return None,
                     }
-                    _ => return None,
                 }
-            }
+                Op::GetIndex => {
+                    pop_num(&mut st)?;
+                    match st.stack.pop()? {
+                        ValKind::List | ValKind::Null => {
+                            st.stack.push(field_val_kind(field_kinds[pc])?);
+                        }
+                        _ => return None,
+                    }
+                }
 
-            Op::Add | Op::Sub | Op::Mul | Op::Div | Op::Pow | Op::Mod | Op::FloatMod
-            | Op::BitAnd | Op::BitOr | Op::BitXor | Op::LShift | Op::RShift | Op::Less
-            | Op::Greater | Op::LessEq | Op::GreaterEq | Op::LessOrGreater => {
-                pop_num(&mut st)?;
-                pop_num(&mut st)?;
-                st.stack.push(ValKind::NumOrNull);
-            }
-            Op::Eq | Op::NotEq => {
-                let r = st.stack.pop()?;
-                let l = st.stack.pop()?;
-                let ok = !matches!(l, ValKind::Path(_)) && !matches!(r, ValKind::Path(_))
-                    || matches!((l, r), (ValKind::Path(_), ValKind::Path(_)));
-                if !ok {
-                    return None;
+                // Expansion A1: field writes
+                Op::StoreSelfField(_) | Op::SelfFieldCompoundPop(_, _) => {
+                    pop_num(&mut st)?;
+                    st.written = true;
+                    has_writes = true;
                 }
-                st.stack.push(ValKind::NumOrNull);
-            }
-            Op::Equiv | Op::NotEquiv => {
-                let r = st.stack.pop()?;
-                let l = st.stack.pop()?;
-                match (l, r) {
-                    (ValKind::NumOrNull | ValKind::Null, ValKind::NumOrNull | ValKind::Null)
-                    | (ValKind::Obj | ValKind::Null, ValKind::Obj | ValKind::Null) => {}
-                    _ => return None,
+                Op::SelfFieldCompound(_, _) => {
+                    pop_num(&mut st)?;
+                    st.stack.push(ValKind::NumOrNull);
+                    st.written = true;
+                    has_writes = true;
                 }
-                st.stack.push(ValKind::NumOrNull);
-            }
-            Op::InRange => {
-                pop_num(&mut st)?;
-                pop_num(&mut st)?;
-                pop_num(&mut st)?;
-                st.stack.push(ValKind::NumOrNull);
-            }
-            Op::Neg | Op::BitNot => {
-                pop_num(&mut st)?;
-                st.stack.push(ValKind::NumOrNull);
-            }
-            Op::Not => {
-                st.stack.pop()?;
-                st.stack.push(ValKind::NumOrNull);
-            }
-            Op::IsTypeDeclared(_) => {
-                let v = st.stack.pop()?;
-                if matches!(v, ValKind::Path(_)) {
-                    return None;
+                Op::SetField(_) => {
+                    match st.stack.pop()? {
+                        ValKind::Obj | ValKind::Null => {}
+                        _ => return None,
+                    }
+                    if !matches!(st.stack.last()?, ValKind::NumOrNull | ValKind::Null) {
+                        return None;
+                    }
+                    st.written = true;
+                    has_writes = true;
                 }
-                st.stack.push(ValKind::NumOrNull);
-            }
+                Op::SetFieldPop(_) => {
+                    match st.stack.pop()? {
+                        ValKind::Obj | ValKind::Null => {}
+                        _ => return None,
+                    }
+                    pop_num(&mut st)?;
+                    st.written = true;
+                    has_writes = true;
+                }
+                Op::FieldCompound(_) => {
+                    match st.stack.pop()? {
+                        ValKind::Obj | ValKind::Null => {}
+                        _ => return None,
+                    }
+                    pop_num(&mut st)?;
+                    st.stack.push(ValKind::NumOrNull);
+                    st.written = true;
+                    has_writes = true;
+                }
 
-            Op::CallNative(nop, argc) => {
-                let mut args = [ValKind::Null; MAX_JIT_STACK];
-                for k in (0..argc as usize).rev() {
-                    args[k] = st.stack.pop()?;
-                }
-                match nop {
-                    NativeOp::IsNull
-                    | NativeOp::IsNum
-                    | NativeOp::IsList
-                    | NativeOp::IsText
-                    | NativeOp::IsTurf
-                    | NativeOp::IsMob
-                    | NativeOp::IsObj
-                    | NativeOp::IsArea
-                    | NativeOp::IsLoc
-                    | NativeOp::IsMovable
-                    | NativeOp::ValuesSum
-                    | NativeOp::Length => {}
-                    NativeOp::IsPath => {
-                        if argc == 2
-                            && !matches!(
-                                (args[0], args[1]),
-                                (ValKind::Path(_), ValKind::Path(_))
-                                    | (ValKind::Null | ValKind::NumOrNull | ValKind::Obj | ValKind::List, _)
-                            )
-                        {
+                // Expansion B1: speculatively inlined calls
+                Op::CallGlobalPos(_)
+                | Op::CallUnscopedPos(_)
+                | Op::CallProcPos(_)
+                | Op::SelfMethod0(_)
+                | Op::SlotMethod0(_, _) => {
+                    let plan = inlined_calls[pc].as_ref()?;
+                    let mut arg_kinds = [ValKind::Null; MAX_JIT_PARAMS];
+                    for k in (0..plan.argc).rev() {
+                        arg_kinds[k] = st.stack.pop()?;
+                    }
+                    if matches!(op, Op::CallProcPos(_)) {
+                        match st.stack.pop()? {
+                            ValKind::Obj | ValKind::Null => {}
+                            _ => return None,
+                        }
+                    }
+                    for k in 0..plan.argc {
+                        if !val_kind_matches_slot_kind(arg_kinds[k], plan.analyzed.param_kinds[k]) {
                             return None;
                         }
                     }
-                    NativeOp::IsType => match (args[0], args[1]) {
-                        (
-                            ValKind::Obj | ValKind::List | ValKind::NumOrNull | ValKind::Null,
-                            ValKind::Path(_) | ValKind::Obj | ValKind::Null,
-                        ) => {}
+                    st.stack.push(plan.ret_kind);
+                    if plan.analyzed.has_writes {
+                        st.written = true;
+                        has_writes = true;
+                    }
+                    max_inline_depth = max_inline_depth.max(1 + plan.analyzed.max_inline_depth);
+                }
+
+                Op::Add | Op::Sub | Op::Mul | Op::Div | Op::Pow | Op::Mod | Op::FloatMod
+                | Op::BitAnd | Op::BitOr | Op::BitXor | Op::LShift | Op::RShift | Op::Less
+                | Op::Greater | Op::LessEq | Op::GreaterEq | Op::LessOrGreater => {
+                    pop_num(&mut st)?;
+                    pop_num(&mut st)?;
+                    st.stack.push(ValKind::NumOrNull);
+                }
+                Op::Eq | Op::NotEq => {
+                    let r = st.stack.pop()?;
+                    let l = st.stack.pop()?;
+                    let ok = !matches!(l, ValKind::Path(_)) && !matches!(r, ValKind::Path(_))
+                        || matches!((l, r), (ValKind::Path(_), ValKind::Path(_)));
+                    if !ok {
+                        return None;
+                    }
+                    st.stack.push(ValKind::NumOrNull);
+                }
+                Op::Equiv | Op::NotEquiv => {
+                    let r = st.stack.pop()?;
+                    let l = st.stack.pop()?;
+                    match (l, r) {
+                        (ValKind::NumOrNull | ValKind::Null, ValKind::NumOrNull | ValKind::Null)
+                        | (ValKind::Obj | ValKind::Null, ValKind::Obj | ValKind::Null) => {}
                         _ => return None,
-                    },
-                    _ => {
-                        for &a in &args[..argc as usize] {
-                            if !matches!(a, ValKind::NumOrNull | ValKind::Null) {
+                    }
+                    st.stack.push(ValKind::NumOrNull);
+                }
+                Op::InRange => {
+                    pop_num(&mut st)?;
+                    pop_num(&mut st)?;
+                    pop_num(&mut st)?;
+                    st.stack.push(ValKind::NumOrNull);
+                }
+                Op::Neg | Op::BitNot => {
+                    pop_num(&mut st)?;
+                    st.stack.push(ValKind::NumOrNull);
+                }
+                Op::Not => {
+                    st.stack.pop()?;
+                    st.stack.push(ValKind::NumOrNull);
+                }
+                Op::IsTypeDeclared(_) => {
+                    let v = st.stack.pop()?;
+                    if matches!(v, ValKind::Path(_)) {
+                        return None;
+                    }
+                    st.stack.push(ValKind::NumOrNull);
+                }
+
+                Op::CallNative(nop, argc) => {
+                    let mut args = [ValKind::Null; MAX_JIT_STACK];
+                    for k in (0..argc as usize).rev() {
+                        args[k] = st.stack.pop()?;
+                    }
+                    match nop {
+                        NativeOp::IsNull
+                        | NativeOp::IsNum
+                        | NativeOp::IsList
+                        | NativeOp::IsText
+                        | NativeOp::IsTurf
+                        | NativeOp::IsMob
+                        | NativeOp::IsObj
+                        | NativeOp::IsArea
+                        | NativeOp::IsLoc
+                        | NativeOp::IsMovable
+                        | NativeOp::ValuesSum
+                        | NativeOp::Length => {}
+                        NativeOp::IsPath => {
+                            if argc == 2
+                                && !matches!(
+                                    (args[0], args[1]),
+                                    (ValKind::Path(_), ValKind::Path(_))
+                                        | (ValKind::Null | ValKind::NumOrNull | ValKind::Obj | ValKind::List, _)
+                                )
+                            {
                                 return None;
                             }
                         }
+                        NativeOp::IsType => match (args[0], args[1]) {
+                            (
+                                ValKind::Obj | ValKind::List | ValKind::NumOrNull | ValKind::Null,
+                                ValKind::Path(_) | ValKind::Obj | ValKind::Null,
+                            ) => {}
+                            _ => return None,
+                        },
+                        _ => {
+                            for &a in &args[..argc as usize] {
+                                if !matches!(a, ValKind::NumOrNull | ValKind::Null) {
+                                    return None;
+                                }
+                            }
+                        }
                     }
+                    st.stack.push(ValKind::NumOrNull);
                 }
-                st.stack.push(ValKind::NumOrNull);
+
+                Op::RangeInit => {
+                    pop_num(&mut st)?;
+                    pop_num(&mut st)?;
+                    pop_num(&mut st)?;
+                    st.range_depth += 1;
+                    max_ranges = max_ranges.max(st.range_depth);
+                }
+                Op::RangePop(cnt) => {
+                    st.range_depth = st.range_depth.checked_sub(cnt as usize)?;
+                }
+                Op::RangeNext(exit_pc) => {
+                    if st.range_depth == 0 {
+                        return None;
+                    }
+                    let exit = exit_pc as usize;
+                    if in_region(exit) {
+                        leaders[exit] = true;
+                    }
+                    if next_pc < n && in_region(next_pc) {
+                        leaders[next_pc] = true;
+                    }
+                    merge_edge(exit, &st, &mut entry_states, &mut worklist, &mut saw_backedge_p2)?;
+                    st.stack.push(ValKind::NumOrNull);
+                    if is_osr {
+                        st.written = true;
+                    }
+                    max_stack = max_stack.max(st.stack.len());
+                    merge_edge(next_pc, &st, &mut entry_states, &mut worklist, &mut saw_backedge_p2)?;
+                    return Some(());
+                }
+                Op::RangeNextSlot(_, exit_pc) => {
+                    if st.range_depth == 0 {
+                        return None;
+                    }
+                    let exit = exit_pc as usize;
+                    if in_region(exit) {
+                        leaders[exit] = true;
+                    }
+                    if next_pc < n && in_region(next_pc) {
+                        leaders[next_pc] = true;
+                    }
+                    merge_edge(exit, &st, &mut entry_states, &mut worklist, &mut saw_backedge_p2)?;
+                    if is_osr {
+                        st.written = true;
+                    }
+                    merge_edge(next_pc, &st, &mut entry_states, &mut worklist, &mut saw_backedge_p2)?;
+                    return Some(());
+                }
+
+                Op::IterStart(_) => {
+                    match st.stack.pop()? {
+                        ValKind::List | ValKind::Null => {}
+                        _ => return None,
+                    }
+                    st.iter_depth += 1;
+                    max_iters = max_iters.max(st.iter_depth);
+                }
+                Op::IterPop(cnt) => {
+                    st.iter_depth = st.iter_depth.checked_sub(cnt as usize)?;
+                }
+                Op::IterNextSlot(_, exit_pc) => {
+                    if st.iter_depth == 0 {
+                        return None;
+                    }
+                    let exit = exit_pc as usize;
+                    leaders[exit] = true;
+                    if next_pc < n {
+                        leaders[next_pc] = true;
+                    }
+                    merge_edge(exit, &st, &mut entry_states, &mut worklist, &mut saw_backedge_p2)?;
+                    merge_edge(next_pc, &st, &mut entry_states, &mut worklist, &mut saw_backedge_p2)?;
+                    return Some(());
+                }
+
+                Op::SwitchPush => {
+                    let v = st.stack.pop()?;
+                    let sk = match v {
+                        ValKind::NumOrNull | ValKind::Null => ValKind::NumOrNull,
+                        ValKind::Obj => ValKind::Obj,
+                        _ => return None,
+                    };
+                    st.switch_stack.push(sk);
+                    max_switches = max_switches.max(st.switch_stack.len());
+                }
+                Op::SwitchPop => {
+                    st.switch_stack.pop()?;
+                }
+                Op::SwitchMatchExact(target) => {
+                    let sw_kind = *st.switch_stack.last()?;
+                    let case_kind = st.stack.pop()?;
+                    match (sw_kind, case_kind) {
+                        (ValKind::NumOrNull, ValKind::NumOrNull | ValKind::Null)
+                        | (ValKind::Obj, ValKind::Obj | ValKind::Null) => {}
+                        _ => return None,
+                    }
+                    let t = target as usize;
+                    if in_region(t) {
+                        leaders[t] = true;
+                    }
+                    if next_pc < n && in_region(next_pc) {
+                        leaders[next_pc] = true;
+                    }
+                    merge_edge(next_pc, &st, &mut entry_states, &mut worklist, &mut saw_backedge_p2)?;
+                    st.switch_stack.pop()?;
+                    merge_edge(t, &st, &mut entry_states, &mut worklist, &mut saw_backedge_p2)?;
+                    return Some(());
+                }
+                Op::SwitchMatchRange(target) => {
+                    let sw_kind = *st.switch_stack.last()?;
+                    if sw_kind != ValKind::NumOrNull {
+                        return None;
+                    }
+                    pop_num(&mut st)?;
+                    pop_num(&mut st)?;
+                    let t = target as usize;
+                    if in_region(t) {
+                        leaders[t] = true;
+                    }
+                    if next_pc < n && in_region(next_pc) {
+                        leaders[next_pc] = true;
+                    }
+                    merge_edge(next_pc, &st, &mut entry_states, &mut worklist, &mut saw_backedge_p2)?;
+                    st.switch_stack.pop()?;
+                    merge_edge(t, &st, &mut entry_states, &mut worklist, &mut saw_backedge_p2)?;
+                    return Some(());
+                }
+                Op::SwitchTable(idx) => {
+                    let sw_kind = st.switch_stack.pop()?;
+                    if sw_kind != ValKind::NumOrNull {
+                        return None;
+                    }
+                    let tab = &cp.switch_tables[idx as usize];
+                    for &t in tab.nums.values() {
+                        if in_region(t as usize) {
+                            leaders[t as usize] = true;
+                        }
+                        merge_edge(t as usize, &st, &mut entry_states, &mut worklist, &mut saw_backedge_p2)?;
+                    }
+                    if let Some(t) = tab.null_target {
+                        if in_region(t as usize) {
+                            leaders[t as usize] = true;
+                        }
+                        merge_edge(t as usize, &st, &mut entry_states, &mut worklist, &mut saw_backedge_p2)?;
+                    }
+                    let def = tab.default_target as usize;
+                    if in_region(def) {
+                        leaders[def] = true;
+                    }
+                    merge_edge(def, &st, &mut entry_states, &mut worklist, &mut saw_backedge_p2)?;
+                    if next_pc < n && in_region(next_pc) {
+                        leaders[next_pc] = true;
+                    }
+                    return Some(());
+                }
+
+                Op::Jump(target) => {
+                    let t = target as usize;
+                    if in_region(t) {
+                        leaders[t] = true;
+                    }
+                    if next_pc < n && in_region(next_pc) {
+                        leaders[next_pc] = true;
+                    }
+                    merge_edge(t, &st, &mut entry_states, &mut worklist, &mut saw_backedge_p2)?;
+                    return Some(());
+                }
+                Op::JumpIfFalse(target) | Op::NotJumpIfFalse(target) => {
+                    st.stack.pop()?;
+                    let t = target as usize;
+                    if in_region(t) {
+                        leaders[t] = true;
+                    }
+                    if next_pc < n && in_region(next_pc) {
+                        leaders[next_pc] = true;
+                    }
+                    merge_edge(t, &st, &mut entry_states, &mut worklist, &mut saw_backedge_p2)?;
+                    merge_edge(next_pc, &st, &mut entry_states, &mut worklist, &mut saw_backedge_p2)?;
+                    return Some(());
+                }
+                Op::SlotJumpIfFalse(_, target) => {
+                    let t = target as usize;
+                    if in_region(t) {
+                        leaders[t] = true;
+                    }
+                    if next_pc < n && in_region(next_pc) {
+                        leaders[next_pc] = true;
+                    }
+                    merge_edge(t, &st, &mut entry_states, &mut worklist, &mut saw_backedge_p2)?;
+                    merge_edge(next_pc, &st, &mut entry_states, &mut worklist, &mut saw_backedge_p2)?;
+                    return Some(());
+                }
+                Op::JumpIfFalseKeep(target) => {
+                    let top = *st.stack.last()?;
+                    let t = target as usize;
+                    if in_region(t) {
+                        leaders[t] = true;
+                    }
+                    if next_pc < n && in_region(next_pc) {
+                        leaders[next_pc] = true;
+                    }
+                    match top {
+                        ValKind::NumOrNull => {
+                            merge_edge(t, &st, &mut entry_states, &mut worklist, &mut saw_backedge_p2)?;
+                            st.stack.pop()?;
+                            merge_edge(next_pc, &st, &mut entry_states, &mut worklist, &mut saw_backedge_p2)?;
+                        }
+                        ValKind::Null => {
+                            merge_edge(t, &st, &mut entry_states, &mut worklist, &mut saw_backedge_p2)?;
+                        }
+                        ValKind::Obj | ValKind::List => {
+                            let mut taken = st.clone();
+                            *taken.stack.last_mut().unwrap() = ValKind::Null;
+                            merge_edge(t, &taken, &mut entry_states, &mut worklist, &mut saw_backedge_p2)?;
+                            st.stack.pop()?;
+                            merge_edge(next_pc, &st, &mut entry_states, &mut worklist, &mut saw_backedge_p2)?;
+                        }
+                        ValKind::Path(_) => {
+                            st.stack.pop()?;
+                            merge_edge(next_pc, &st, &mut entry_states, &mut worklist, &mut saw_backedge_p2)?;
+                        }
+                    }
+                    return Some(());
+                }
+                Op::JumpIfTrueKeep(target) => {
+                    let top = *st.stack.last()?;
+                    let t = target as usize;
+                    if in_region(t) {
+                        leaders[t] = true;
+                    }
+                    if next_pc < n && in_region(next_pc) {
+                        leaders[next_pc] = true;
+                    }
+                    match top {
+                        ValKind::Null => {
+                            st.stack.pop()?;
+                            merge_edge(next_pc, &st, &mut entry_states, &mut worklist, &mut saw_backedge_p2)?;
+                        }
+                        ValKind::Path(_) => {
+                            merge_edge(t, &st, &mut entry_states, &mut worklist, &mut saw_backedge_p2)?;
+                        }
+                        ValKind::NumOrNull | ValKind::Obj | ValKind::List => {
+                            merge_edge(t, &st, &mut entry_states, &mut worklist, &mut saw_backedge_p2)?;
+                            st.stack.pop()?;
+                            merge_edge(next_pc, &st, &mut entry_states, &mut worklist, &mut saw_backedge_p2)?;
+                        }
+                    }
+                    return Some(());
+                }
+                Op::JumpIfNullKeep(target) => {
+                    let top = *st.stack.last()?;
+                    let t = target as usize;
+                    if in_region(t) {
+                        leaders[t] = true;
+                    }
+                    if next_pc < n && in_region(next_pc) {
+                        leaders[next_pc] = true;
+                    }
+                    match top {
+                        ValKind::Null => {
+                            merge_edge(t, &st, &mut entry_states, &mut worklist, &mut saw_backedge_p2)?;
+                        }
+                        ValKind::Path(_) => {
+                            merge_edge(next_pc, &st, &mut entry_states, &mut worklist, &mut saw_backedge_p2)?;
+                        }
+                        ValKind::NumOrNull | ValKind::Obj | ValKind::List => {
+                            let mut taken = st.clone();
+                            *taken.stack.last_mut().unwrap() = ValKind::Null;
+                            merge_edge(t, &taken, &mut entry_states, &mut worklist, &mut saw_backedge_p2)?;
+                            merge_edge(next_pc, &st, &mut entry_states, &mut worklist, &mut saw_backedge_p2)?;
+                        }
+                    }
+                    return Some(());
+                }
+                Op::JumpIfEq(target) | Op::JumpIfNotEq(target) => {
+                    let r = st.stack.pop()?;
+                    let l = st.stack.pop()?;
+                    let ok = !matches!(l, ValKind::Path(_)) && !matches!(r, ValKind::Path(_))
+                        || matches!((l, r), (ValKind::Path(_), ValKind::Path(_)));
+                    if !ok {
+                        return None;
+                    }
+                    let t = target as usize;
+                    if in_region(t) {
+                        leaders[t] = true;
+                    }
+                    if next_pc < n && in_region(next_pc) {
+                        leaders[next_pc] = true;
+                    }
+                    merge_edge(t, &st, &mut entry_states, &mut worklist, &mut saw_backedge_p2)?;
+                    merge_edge(next_pc, &st, &mut entry_states, &mut worklist, &mut saw_backedge_p2)?;
+                    return Some(());
+                }
+                Op::JumpIfNotLess(target)
+                | Op::JumpIfNotLessEq(target)
+                | Op::JumpIfNotGreater(target)
+                | Op::JumpIfNotGreaterEq(target) => {
+                    pop_num(&mut st)?;
+                    pop_num(&mut st)?;
+                    let t = target as usize;
+                    if in_region(t) {
+                        leaders[t] = true;
+                    }
+                    if next_pc < n && in_region(next_pc) {
+                        leaders[next_pc] = true;
+                    }
+                    merge_edge(t, &st, &mut entry_states, &mut worklist, &mut saw_backedge_p2)?;
+                    merge_edge(next_pc, &st, &mut entry_states, &mut worklist, &mut saw_backedge_p2)?;
+                    return Some(());
+                }
+
+                Op::Ret => {
+                    if is_osr {
+                        return None;
+                    }
+                    let rk = st.stack.pop()?;
+                    match rk {
+                        ValKind::NumOrNull | ValKind::Null | ValKind::Obj => {}
+                        _ => return None,
+                    }
+                    joined_ret = Some(match joined_ret {
+                        None => rk,
+                        Some(prev) => join_val_kind(prev, rk)?,
+                    });
+                    if next_pc < n {
+                        leaders[next_pc] = true;
+                    }
+                    return Some(());
+                }
+                Op::RetVoid => {
+                    if is_osr {
+                        return None;
+                    }
+                    saw_ret_void = true;
+                    if next_pc < n {
+                        leaders[next_pc] = true;
+                    }
+                    return Some(());
+                }
+
+                _ => return None,
             }
 
-            Op::RangeInit => {
-                pop_num(&mut st)?;
-                pop_num(&mut st)?;
-                pop_num(&mut st)?;
-                st.range_depth += 1;
-                max_ranges = max_ranges.max(st.range_depth);
+            max_stack = max_stack.max(st.stack.len());
+            if next_pc < n {
+                merge_edge(next_pc, &st, &mut entry_states, &mut worklist, &mut saw_backedge_p2)?;
+            } else if !is_osr {
+                saw_fallthrough_end = true;
+            } else {
+                return None;
             }
-            Op::RangePop(cnt) => {
-                st.range_depth = st.range_depth.checked_sub(cnt as usize)?;
-            }
-            Op::RangeNext(exit_pc) => {
-                if st.range_depth == 0 {
-                    return None;
-                }
-                let exit = exit_pc as usize;
-                leaders[exit] = true;
-                if next_pc < n {
-                    leaders[next_pc] = true;
-                }
-                merge_edge(exit, &st, &mut entry_states, &mut worklist)?;
-                st.stack.push(ValKind::NumOrNull);
-                max_stack = max_stack.max(st.stack.len());
-                merge_edge(next_pc, &st, &mut entry_states, &mut worklist)?;
-                continue;
-            }
-            Op::RangeNextSlot(_, exit_pc) => {
-                if st.range_depth == 0 {
-                    return None;
-                }
-                let exit = exit_pc as usize;
-                leaders[exit] = true;
-                if next_pc < n {
-                    leaders[next_pc] = true;
-                }
-                merge_edge(exit, &st, &mut entry_states, &mut worklist)?;
-                merge_edge(next_pc, &st, &mut entry_states, &mut worklist)?;
-                continue;
-            }
+            Some(())
+        })();
 
-            Op::IterStart(_) => {
-                match st.stack.pop()? {
-                    ValKind::List | ValKind::Null => {}
-                    _ => return None,
-                }
-                st.iter_depth += 1;
-                max_iters = max_iters.max(st.iter_depth);
-            }
-            Op::IterPop(cnt) => {
-                st.iter_depth = st.iter_depth.checked_sub(cnt as usize)?;
-            }
-            Op::IterNextSlot(_, exit_pc) => {
-                if st.iter_depth == 0 {
-                    return None;
-                }
-                let exit = exit_pc as usize;
-                leaders[exit] = true;
-                if next_pc < n {
-                    leaders[next_pc] = true;
-                }
-                merge_edge(exit, &st, &mut entry_states, &mut worklist)?;
-                merge_edge(next_pc, &st, &mut entry_states, &mut worklist)?;
-                continue;
-            }
-
-            Op::SwitchPush => {
-                let v = st.stack.pop()?;
-                let sk = match v {
-                    ValKind::NumOrNull | ValKind::Null => ValKind::NumOrNull,
-                    ValKind::Obj => ValKind::Obj,
-                    _ => return None,
-                };
-                st.switch_stack.push(sk);
-                max_switches = max_switches.max(st.switch_stack.len());
-            }
-            Op::SwitchPop => {
-                st.switch_stack.pop()?;
-            }
-            Op::SwitchMatchExact(target) => {
-                let sw_kind = *st.switch_stack.last()?;
-                let case_kind = st.stack.pop()?;
-                match (sw_kind, case_kind) {
-                    (ValKind::NumOrNull, ValKind::NumOrNull | ValKind::Null)
-                    | (ValKind::Obj, ValKind::Obj | ValKind::Null) => {}
-                    _ => return None,
-                }
-                let t = target as usize;
-                leaders[t] = true;
-                if next_pc < n {
-                    leaders[next_pc] = true;
-                }
-                // Fallthrough keeps switch value; taken pops it!
-                merge_edge(next_pc, &st, &mut entry_states, &mut worklist)?;
-                st.switch_stack.pop()?;
-                merge_edge(t, &st, &mut entry_states, &mut worklist)?;
-                continue;
-            }
-            Op::SwitchMatchRange(target) => {
-                let sw_kind = *st.switch_stack.last()?;
-                if sw_kind != ValKind::NumOrNull {
-                    return None;
-                }
-                pop_num(&mut st)?;
-                pop_num(&mut st)?;
-                let t = target as usize;
-                leaders[t] = true;
-                if next_pc < n {
-                    leaders[next_pc] = true;
-                }
-                merge_edge(next_pc, &st, &mut entry_states, &mut worklist)?;
-                st.switch_stack.pop()?;
-                merge_edge(t, &st, &mut entry_states, &mut worklist)?;
-                continue;
-            }
-            Op::SwitchTable(idx) => {
-                let sw_kind = st.switch_stack.pop()?;
-                if sw_kind != ValKind::NumOrNull {
-                    return None;
-                }
-                let tab = &cp.switch_tables[idx as usize];
-                for &t in tab.nums.values() {
-                    leaders[t as usize] = true;
-                    merge_edge(t as usize, &st, &mut entry_states, &mut worklist)?;
-                }
-                if let Some(t) = tab.null_target {
-                    leaders[t as usize] = true;
-                    merge_edge(t as usize, &st, &mut entry_states, &mut worklist)?;
-                }
-                let def = tab.default_target as usize;
-                leaders[def] = true;
-                merge_edge(def, &st, &mut entry_states, &mut worklist)?;
-                if next_pc < n {
-                    leaders[next_pc] = true;
-                }
-                continue;
-            }
-
-            Op::Jump(target) => {
-                let t = target as usize;
-                leaders[t] = true;
-                if next_pc < n {
-                    leaders[next_pc] = true;
-                }
-                merge_edge(t, &st, &mut entry_states, &mut worklist)?;
-                continue;
-            }
-            Op::JumpIfFalse(target) | Op::NotJumpIfFalse(target) => {
-                st.stack.pop()?;
-                let t = target as usize;
-                leaders[t] = true;
-                if next_pc < n {
-                    leaders[next_pc] = true;
-                }
-                merge_edge(t, &st, &mut entry_states, &mut worklist)?;
-                merge_edge(next_pc, &st, &mut entry_states, &mut worklist)?;
-                continue;
-            }
-            Op::SlotJumpIfFalse(_, target) => {
-                let t = target as usize;
-                leaders[t] = true;
-                if next_pc < n {
-                    leaders[next_pc] = true;
-                }
-                merge_edge(t, &st, &mut entry_states, &mut worklist)?;
-                merge_edge(next_pc, &st, &mut entry_states, &mut worklist)?;
-                continue;
-            }
-            Op::JumpIfFalseKeep(target) => {
-                let top = *st.stack.last()?;
-                let t = target as usize;
-                leaders[t] = true;
-                if next_pc < n {
-                    leaders[next_pc] = true;
-                }
-                match top {
-                    ValKind::NumOrNull => {
-                        merge_edge(t, &st, &mut entry_states, &mut worklist)?;
-                        st.stack.pop()?;
-                        merge_edge(next_pc, &st, &mut entry_states, &mut worklist)?;
-                    }
-                    ValKind::Null => {
-                        // Always falsy -> only taken edge reachable.
-                        merge_edge(t, &st, &mut entry_states, &mut worklist)?;
-                    }
-                    ValKind::Obj | ValKind::List => {
-                        // On falsy taken edge, live Obj/List MUST be Value::Null!
-                        let mut taken = st.clone();
-                        *taken.stack.last_mut().unwrap() = ValKind::Null;
-                        merge_edge(t, &taken, &mut entry_states, &mut worklist)?;
-                        st.stack.pop()?;
-                        merge_edge(next_pc, &st, &mut entry_states, &mut worklist)?;
-                    }
-                    ValKind::Path(_) => {
-                        // Path is always truthy -> pops and falls through.
-                        st.stack.pop()?;
-                        merge_edge(next_pc, &st, &mut entry_states, &mut worklist)?;
-                    }
-                }
-                continue;
-            }
-            Op::JumpIfTrueKeep(target) => {
-                let top = *st.stack.last()?;
-                let t = target as usize;
-                leaders[t] = true;
-                if next_pc < n {
-                    leaders[next_pc] = true;
-                }
-                match top {
-                    ValKind::Null => {
-                        // Always falsy -> pops and falls through.
-                        st.stack.pop()?;
-                        merge_edge(next_pc, &st, &mut entry_states, &mut worklist)?;
-                    }
-                    ValKind::Path(_) => {
-                        // Always truthy -> taken keeps Path.
-                        merge_edge(t, &st, &mut entry_states, &mut worklist)?;
-                    }
-                    ValKind::NumOrNull | ValKind::Obj | ValKind::List => {
-                        merge_edge(t, &st, &mut entry_states, &mut worklist)?;
-                        st.stack.pop()?;
-                        merge_edge(next_pc, &st, &mut entry_states, &mut worklist)?;
-                    }
-                }
-                continue;
-            }
-            Op::JumpIfNullKeep(target) => {
-                let top = *st.stack.last()?;
-                let t = target as usize;
-                leaders[t] = true;
-                if next_pc < n {
-                    leaders[next_pc] = true;
-                }
-                match top {
-                    ValKind::Null => {
-                        merge_edge(t, &st, &mut entry_states, &mut worklist)?;
-                    }
-                    ValKind::Path(_) => {
-                        merge_edge(next_pc, &st, &mut entry_states, &mut worklist)?;
-                    }
-                    ValKind::NumOrNull | ValKind::Obj | ValKind::List => {
-                        let mut taken = st.clone();
-                        *taken.stack.last_mut().unwrap() = ValKind::Null;
-                        merge_edge(t, &taken, &mut entry_states, &mut worklist)?;
-                        merge_edge(next_pc, &st, &mut entry_states, &mut worklist)?;
-                    }
-                }
-                continue;
-            }
-            Op::JumpIfEq(target) | Op::JumpIfNotEq(target) => {
-                let r = st.stack.pop()?;
-                let l = st.stack.pop()?;
-                let ok = !matches!(l, ValKind::Path(_)) && !matches!(r, ValKind::Path(_))
-                    || matches!((l, r), (ValKind::Path(_), ValKind::Path(_)));
-                if !ok {
-                    return None;
-                }
-                let t = target as usize;
-                leaders[t] = true;
-                if next_pc < n {
-                    leaders[next_pc] = true;
-                }
-                merge_edge(t, &st, &mut entry_states, &mut worklist)?;
-                merge_edge(next_pc, &st, &mut entry_states, &mut worklist)?;
-                continue;
-            }
-            Op::JumpIfNotLess(target)
-            | Op::JumpIfNotLessEq(target)
-            | Op::JumpIfNotGreater(target)
-            | Op::JumpIfNotGreaterEq(target) => {
-                pop_num(&mut st)?;
-                pop_num(&mut st)?;
-                let t = target as usize;
-                leaders[t] = true;
-                if next_pc < n {
-                    leaders[next_pc] = true;
-                }
-                merge_edge(t, &st, &mut entry_states, &mut worklist)?;
-                merge_edge(next_pc, &st, &mut entry_states, &mut worklist)?;
-                continue;
-            }
-
-            Op::Ret => {
-                match st.stack.pop()? {
-                    ValKind::NumOrNull | ValKind::Null | ValKind::Obj => {}
-                    _ => return None,
-                }
-                if next_pc < n {
-                    leaders[next_pc] = true;
-                }
-                continue;
-            }
-            Op::RetVoid => {
-                if next_pc < n {
-                    leaders[next_pc] = true;
-                }
-                continue;
-            }
-
-            _ => return None,
+        if step_ok.is_none() {
+            return fail_p2(cur_clean);
         }
+    }
 
-        max_stack = max_stack.max(st.stack.len());
-        if next_pc < n {
-            merge_edge(next_pc, &st, &mut entry_states, &mut worklist)?;
+    if is_osr && !saw_backedge_p2 {
+        return SinglePassOutcome::Reject;
+    }
+
+    let ret_kind = if is_osr {
+        ValKind::Null
+    } else {
+        let mut rk = joined_ret;
+        if saw_ret_void || saw_fallthrough_end {
+            let dot_k = if writes_dot {
+                ValKind::NumOrNull
+            } else {
+                ValKind::Null
+            };
+            rk = Some(match rk {
+                None => dot_k,
+                Some(prev) => match join_val_kind(prev, dot_k) {
+                    Some(j) => j,
+                    None => return SinglePassOutcome::Reject,
+                },
+            });
+        }
+        match rk {
+            Some(k) => k,
+            None => {
+                if matches!(mode, BodyMode::Inlined { .. }) {
+                    return SinglePassOutcome::Reject;
+                }
+                ValKind::Null
+            }
+        }
+    };
+
+    // Compute straight-line statement budget bound (for tail-write budget entry guard).
+    let mut straight_line_budget: u64 = 1;
+    for (pc, &raw_op) in ops.iter().enumerate() {
+        if entry_states[pc].is_none() {
+            continue;
+        }
+        match canonical_op(raw_op) {
+            Op::Stmt(_) | Op::NextStmt(_) | Op::PopNextStmt(_) => {
+                straight_line_budget = straight_line_budget.saturating_add(1);
+            }
+            Op::CallGlobalPos(_)
+            | Op::CallUnscopedPos(_)
+            | Op::CallProcPos(_)
+            | Op::SelfMethod0(_)
+            | Op::SlotMethod0(_, _) => {
+                if let Some(plan) = &inlined_calls[pc] {
+                    straight_line_budget =
+                        straight_line_budget.saturating_add(plan.analyzed.straight_line_budget);
+                }
+            }
+            _ => {}
         }
     }
 
     let mut param_kinds = [SLOT_KIND_UNUSED; MAX_JIT_PARAMS];
-    for (i, slot_kind) in slot_kinds.iter().take(cp.fixed_params).enumerate() {
+    for (i, slot_kind) in slot_kinds
+        .iter()
+        .take(cp.fixed_params.min(MAX_JIT_PARAMS))
+        .enumerate()
+    {
         param_kinds[i] = *slot_kind;
     }
 
-    Some(AnalyzedProc {
+    let mut num_import_slots = Vec::new();
+    let mut obj_import_slots = Vec::new();
+    let mut list_import_slots = Vec::new();
+    if is_osr {
+        for (s, &k) in slot_kinds.iter().enumerate() {
+            match k {
+                SLOT_KIND_NUM => num_import_slots.push(s as u16),
+                SLOT_KIND_OBJ => obj_import_slots.push(s as u16),
+                SLOT_KIND_LIST => list_import_slots.push(s as u16),
+                _ => {}
+            }
+        }
+    }
+
+    SinglePassOutcome::Ready(AnalyzedBody {
         slot_kinds,
         param_kinds,
         field_kinds,
-        inst_cache_slots,
-        total_mono_caches,
+        mono_cache_slots: vec![u32::MAX; n],
+        total_mono_caches: 0,
         declared_types,
+        inlined_calls,
+        cold_exits: cold_exits.map_or_else(|| vec![false; n], |c| c.to_vec()),
+        ret_kind,
         needs_src_obj,
+        needs_outer_range: entry_rdepth > 0,
+        has_writes,
+        straight_line_budget,
+        max_inline_depth,
         max_stack,
         max_ranges,
         max_iters,
         max_switches,
         leaders,
         entry_states,
+        num_import_slots,
+        obj_import_slots,
+        list_import_slots,
     })
 }
 
@@ -3087,17 +4866,10 @@ fn analyze_proc(vm: &Vm, cp: &CProc, ops: &[Op]) -> Option<AnalyzedProc> {
 // Cranelift IR Emitter
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Copy)]
-enum FieldSlowKind {
-    FieldIC(u32),
-    InstanceVar(u32, u32), // (sym_idx, cache_idx)
-}
-
 fn emit_switch_bsearch(
     b: &mut FunctionBuilder<'_>,
     bits_val: ClifVal,
-    entries: &[(u32, u32)],
-    pc_blocks: &[Option<Block>],
+    entries: &[(u32, Block)],
     default_blk: Block,
 ) {
     if entries.is_empty() {
@@ -3105,20 +4877,18 @@ fn emit_switch_bsearch(
         return;
     }
     if entries.len() == 1 {
-        let (key, target_pc) = entries[0];
+        let (key, target_blk) = entries[0];
         let k = b.ins().iconst(types::I32, key as i64);
         let eq = b.ins().icmp(IntCC::Equal, bits_val, k);
-        b.ins()
-            .brif(eq, pc_blocks[target_pc as usize].unwrap(), &[], default_blk, &[]);
+        b.ins().brif(eq, target_blk, &[], default_blk, &[]);
         return;
     }
     let mid = entries.len() / 2;
-    let (key, target_pc) = entries[mid];
+    let (key, target_blk) = entries[mid];
     let k = b.ins().iconst(types::I32, key as i64);
     let eq = b.ins().icmp(IntCC::Equal, bits_val, k);
     let ne_blk = b.create_block();
-    b.ins()
-        .brif(eq, pc_blocks[target_pc as usize].unwrap(), &[], ne_blk, &[]);
+    b.ins().brif(eq, target_blk, &[], ne_blk, &[]);
     b.switch_to_block(ne_blk);
     let lt = b.ins().icmp(IntCC::UnsignedLessThan, bits_val, k);
     let lo_blk = if mid > 0 {
@@ -3134,200 +4904,1138 @@ fn emit_switch_bsearch(
     b.ins().brif(lt, lo_blk, &[], hi_blk, &[]);
     if mid > 0 {
         b.switch_to_block(lo_blk);
-        emit_switch_bsearch(b, bits_val, &entries[..mid], pc_blocks, default_blk);
+        emit_switch_bsearch(b, bits_val, &entries[..mid], default_blk);
     }
     if mid + 1 < entries.len() {
         b.switch_to_block(hi_blk);
-        emit_switch_bsearch(b, bits_val, &entries[mid + 1..], pc_blocks, default_blk);
+        emit_switch_bsearch(b, bits_val, &entries[mid + 1..], default_blk);
     }
 }
 
-fn compile_to_native(engine: &mut JitEngine, vm: &Vm, cp: &CProc) -> Option<Box<JitCompiled>> {
-    if engine.compiled.len() >= MAX_JIT_PROCS_PER_THREAD {
-        return None;
+struct OsrExitState {
+    header_pc: usize,
+    latch_pc: usize,
+    common_exit_blk: Block,
+    exit_pc_var: Variable,
+    exit_status_var: Variable,
+    cur_loc_var: Variable,
+    dirty_slots_var: Variable,
+    normal_exits: Vec<(usize, Block)>,
+    cold_exits: Vec<(usize, Block)>,
+    guard_exits: Vec<(usize, Block)>,
+}
+
+impl OsrExitState {
+    fn get_or_make_trampoline(
+        list: &mut Vec<(usize, Block)>,
+        b: &mut FunctionBuilder<'_>,
+        target_pc: usize,
+    ) -> Block {
+        if let Some(&(_, blk)) = list.iter().find(|&&(pc, _)| pc == target_pc) {
+            return blk;
+        }
+        let blk = b.create_block();
+        list.push((target_pc, blk));
+        blk
     }
-    let ops: Vec<Op> = cp.main.code.read_slice(|s| s.to_vec());
-    let analyzed = analyze_proc(vm, cp, &ops)?;
 
-    let ptr_ty = engine.module.target_config().pointer_type();
-    let mut sig = engine.module.make_signature();
-    sig.params.push(AbiParam::new(ptr_ty));
-    sig.returns.push(AbiParam::new(types::I32));
+    fn normal_exit(&mut self, b: &mut FunctionBuilder<'_>, target_pc: usize) -> Block {
+        Self::get_or_make_trampoline(&mut self.normal_exits, b, target_pc)
+    }
 
-    let fn_id_num = engine.next_id;
-    engine.next_id += 1;
-    let sym_name = format!("dmrun_jit_p{fn_id_num}");
-    let func_id = engine
-        .module
-        .declare_function(&sym_name, Linkage::Local, &sig)
-        .ok()?;
+    fn cold_exit(&mut self, b: &mut FunctionBuilder<'_>, target_pc: usize) -> Block {
+        Self::get_or_make_trampoline(&mut self.cold_exits, b, target_pc)
+    }
 
-    let mut ctx = engine.module.make_context();
-    ctx.func.signature = sig;
+    fn guard_exit(&mut self, b: &mut FunctionBuilder<'_>, clean_pc: usize) -> Block {
+        Self::get_or_make_trampoline(&mut self.guard_exits, b, clean_pc)
+    }
 
-    let fn_read_field = engine
-        .module
-        .declare_func_in_func(engine.helpers.read_num_field, &mut ctx.func);
-    let fn_read_inst = engine
-        .module
-        .declare_func_in_func(engine.helpers.read_instance_num, &mut ctx.func);
-    let fn_read_coord = engine
-        .module
-        .declare_func_in_func(engine.helpers.read_coord_field, &mut ctx.func);
-    let fn_read_obj_field = engine
-        .module
-        .declare_func_in_func(engine.helpers.read_obj_field, &mut ctx.func);
-    let fn_read_inst_obj = engine
-        .module
-        .declare_func_in_func(engine.helpers.read_instance_obj, &mut ctx.func);
-    let fn_read_list_field = engine
-        .module
-        .declare_func_in_func(engine.helpers.read_list_field, &mut ctx.func);
-    let fn_read_inst_list = engine
-        .module
-        .declare_func_in_func(engine.helpers.read_instance_list, &mut ctx.func);
-    let fn_read_global = engine
-        .module
-        .declare_func_in_func(engine.helpers.read_global_num, &mut ctx.func);
-    let fn_iter_start = engine
-        .module
-        .declare_func_in_func(engine.helpers.iter_start, &mut ctx.func);
-    let fn_list_get_num = engine
-        .module
-        .declare_func_in_func(engine.helpers.list_get_num, &mut ctx.func);
-    let fn_list_get_obj = engine
-        .module
-        .declare_func_in_func(engine.helpers.list_get_obj, &mut ctx.func);
-    let fn_list_len = engine
-        .module
-        .declare_func_in_func(engine.helpers.list_len, &mut ctx.func);
-    let fn_length_list = engine
-        .module
-        .declare_func_in_func(engine.helpers.length_list, &mut ctx.func);
-    let fn_length_obj_ok = engine
-        .module
-        .declare_func_in_func(engine.helpers.length_obj_ok, &mut ctx.func);
-    let fn_values_sum = engine
-        .module
-        .declare_func_in_func(engine.helpers.values_sum, &mut ctx.func);
-    let fn_obj_kind = engine
-        .module
-        .declare_func_in_func(engine.helpers.obj_kind, &mut ctx.func);
-    let fn_istype_obj = engine
-        .module
-        .declare_func_in_func(engine.helpers.istype_obj, &mut ctx.func);
-    let fn_istype_obj_obj = engine
-        .module
-        .declare_func_in_func(engine.helpers.istype_obj_obj, &mut ctx.func);
-    let fn_istype_list = engine
-        .module
-        .declare_func_in_func(engine.helpers.istype_list, &mut ctx.func);
-    let fn_equiv_obj = engine
-        .module
-        .declare_func_in_func(engine.helpers.equiv_obj, &mut ctx.func);
-    let fn_fmodf = engine
-        .module
-        .declare_func_in_func(engine.helpers.fmodf, &mut ctx.func);
-    let fn_powf = engine
-        .module
-        .declare_func_in_func(engine.helpers.powf, &mut ctx.func);
-    let fn_clamp = engine
-        .module
-        .declare_func_in_func(engine.helpers.clamp, &mut ctx.func);
-    let fn_sin = engine
-        .module
-        .declare_func_in_func(engine.helpers.sin, &mut ctx.func);
-    let fn_cos = engine
-        .module
-        .declare_func_in_func(engine.helpers.cos, &mut ctx.func);
-    let fn_tan = engine
-        .module
-        .declare_func_in_func(engine.helpers.tan, &mut ctx.func);
-    let fn_arctan1 = engine
-        .module
-        .declare_func_in_func(engine.helpers.arctan1, &mut ctx.func);
-    let fn_arctan2 = engine
-        .module
-        .declare_func_in_func(engine.helpers.arctan2, &mut ctx.func);
-    let fn_log1 = engine
-        .module
-        .declare_func_in_func(engine.helpers.log1, &mut ctx.func);
-    let fn_log2 = engine
-        .module
-        .declare_func_in_func(engine.helpers.log2, &mut ctx.func);
-    let fn_assign_shl = engine
-        .module
-        .declare_func_in_func(engine.helpers.assign_shl, &mut ctx.func);
-    let fn_assign_shr = engine
-        .module
-        .declare_func_in_func(engine.helpers.assign_shr, &mut ctx.func);
+    /// Emit all deferred OSR exit trampolines after the current block is terminated.
+    fn emit_trampolines(&self, b: &mut FunctionBuilder<'_>) {
+        for &(target_pc, blk) in &self.normal_exits {
+            b.switch_to_block(blk);
+            let pc_val = b.ins().iconst(types::I32, target_pc as i64);
+            let st_val = b.ins().iconst(types::I32, JIT_OSR_EXIT as i64);
+            b.def_var(self.exit_pc_var, pc_val);
+            b.def_var(self.exit_status_var, st_val);
+            b.ins().jump(self.common_exit_blk, &[]);
+        }
+        for &(target_pc, blk) in &self.cold_exits {
+            b.switch_to_block(blk);
+            let pc_val = b.ins().iconst(types::I32, target_pc as i64);
+            let st_val = b.ins().iconst(types::I32, JIT_OSR_COLD_EXIT as i64);
+            b.def_var(self.exit_pc_var, pc_val);
+            b.def_var(self.exit_status_var, st_val);
+            b.ins().jump(self.common_exit_blk, &[]);
+        }
+        for &(clean_pc, blk) in &self.guard_exits {
+            b.switch_to_block(blk);
+            let pc_val = b.ins().iconst(types::I32, clean_pc as i64);
+            let st_val = b.ins().iconst(types::I32, JIT_OSR_GUARD_EXIT as i64);
+            b.def_var(self.exit_pc_var, pc_val);
+            b.def_var(self.exit_status_var, st_val);
+            b.ins().jump(self.common_exit_blk, &[]);
+        }
+    }
+}
 
-    let off_obj_pages_ptr = std::mem::offset_of!(JitCtx, obj_pages_ptr) as i32;
-    let off_obj_pages_len = std::mem::offset_of!(JitCtx, obj_pages_len) as i32;
-    let off_mono_caches_ptr = std::mem::offset_of!(JitCtx, mono_caches_ptr) as i32;
-    let off_num_args = std::mem::offset_of!(JitCtx, num_args) as i32;
-    let off_num_arg_tags = std::mem::offset_of!(JitCtx, num_arg_tags) as i32;
-    let off_obj_args = std::mem::offset_of!(JitCtx, obj_args) as i32;
-    let off_list_args = std::mem::offset_of!(JitCtx, list_args) as i32;
-    let off_iter_ptrs = std::mem::offset_of!(JitCtx, iter_ptrs) as i32;
-    let off_iter_lens = std::mem::offset_of!(JitCtx, iter_lens) as i32;
-    let off_max_budget = std::mem::offset_of!(JitCtx, max_budget) as i32;
-    let off_budget_used = std::mem::offset_of!(JitCtx, budget_used) as i32;
-    let off_src_obj = std::mem::offset_of!(JitCtx, src_obj) as i32;
-    let off_out_num = std::mem::offset_of!(JitCtx, out_num) as i32;
-    let off_out_obj = std::mem::offset_of!(JitCtx, out_obj) as i32;
-    let ptr_bytes = ptr_ty.bytes() as i32;
+enum ExitMode<'a> {
+    WholeProc {
+        bailout_blk: Block,
+    },
+    Inlined {
+        ret_blk: Block,
+        ret_kind: ValKind,
+        ret_val: Variable,
+        ret_tag: Variable,
+        ret_obj: Variable,
+        fail_blk: Block,
+    },
+    Osr(&'a mut OsrExitState),
+}
 
-    // Struct offsets for inline ObjTable + VarStore reads.
-    let off_obj_ty = std::mem::offset_of!(Obj, ty) as i32;
-    let off_obj_kind = std::mem::offset_of!(Obj, kind) as i32;
-    let off_obj_xyz = std::mem::offset_of!(Obj, xyz) as i32;
-    let off_obj_own_layout = (std::mem::offset_of!(Obj, vars)
-        + std::mem::offset_of!(VarStore, own)
-        + std::mem::offset_of!(OwnVars, layout)) as i32;
-    let off_obj_own_vals = (std::mem::offset_of!(Obj, vars)
-        + std::mem::offset_of!(VarStore, own)
-        + std::mem::offset_of!(OwnVars, vals)) as i32;
-    let off_obj_defaults =
-        (std::mem::offset_of!(Obj, vars) + std::mem::offset_of!(VarStore, defaults)) as i32;
-    let site_stride = std::mem::size_of::<JitFieldICCache>() as i64;
-    let entry_stride = std::mem::size_of::<JitMonoFieldCache>() as i64;
-    let off_mc_layout = std::mem::offset_of!(JitMonoFieldCache, layout_word) as i32;
-    let off_mc_defaults = std::mem::offset_of!(JitMonoFieldCache, defaults_word) as i32;
-    let off_mc_val_off = std::mem::offset_of!(JitMonoFieldCache, val_offset_or_bits) as i32;
-    let off_mc_ty = std::mem::offset_of!(JitMonoFieldCache, ty_idx) as i32;
-    let off_mc_kind = std::mem::offset_of!(JitMonoFieldCache, kind) as i32;
-    let off_mc_mode = std::mem::offset_of!(JitMonoFieldCache, mode) as i32;
+struct BodySlotVars {
+    slot_val: Vec<Variable>,
+    slot_tag: Vec<Variable>,
+    slot_obj: Vec<Variable>,
+    slot_list: Vec<Variable>,
+    r_cur: Vec<Variable>,
+    r_end: Vec<Variable>,
+    r_step: Vec<Variable>,
+}
 
-    let ty_dm_filter_idx = vm.ty_dm_filter.map(|t| t.index() as u32);
-    let val_layout = value_num_null_jit_layout();
+struct EmitShared {
+    ptr_ty: types::Type,
+    ptr_bytes: i32,
+    helpers: LocalHelpers,
+    ctx_ptr: ClifVal,
+    budget_var: Variable,
+    backedge_var: Variable,
+    inlined_calls_var: Variable,
+    max_budget_var: Variable,
+    obj_pages_ptr_var: Variable,
+    obj_pages_len_var: Variable,
+    mono_caches_ptr_var: Variable,
+    hud_empty_var: Variable,
+    field_tmp_val: Variable,
+    field_tmp_tag: Variable,
+    tmp_i32_var: Variable,
+    out_slot: StackSlot,
+    ty_dm_filter_idx: Option<u32>,
+    val_layout: Option<(usize, u8, usize, Option<u8>)>,
+    off_iter_ptrs: i32,
+    off_iter_lens: i32,
+    off_budget_used: i32,
+    off_inlined_calls: i32,
+    off_out_num: i32,
+    off_out_obj: i32,
+    off_obj_ty: i32,
+    off_obj_kind: i32,
+    off_obj_xyz: i32,
+    off_obj_own_layout: i32,
+    off_obj_own_vals: i32,
+    off_obj_defaults: i32,
+    off_obj_rev: i32,
+    site_stride: i64,
+    entry_stride: i64,
+    off_mc_layout: i32,
+    off_mc_defaults: i32,
+    off_mc_val_off: i32,
+    off_mc_ty: i32,
+    off_mc_kind: i32,
+    off_mc_mode: i32,
+}
 
-    {
-        let mut b = FunctionBuilder::new(&mut ctx.func, &mut engine.fbx);
+impl EmitShared {
+    fn new(
+        b: &mut FunctionBuilder<'_>,
+        ptr_ty: types::Type,
+        helpers: LocalHelpers,
+        ctx_ptr: ClifVal,
+        ty_dm_filter_idx: Option<u32>,
+        val_layout: Option<(usize, u8, usize, Option<u8>)>,
+    ) -> Self {
+        let budget_var = b.declare_var(types::I64);
+        let backedge_var = b.declare_var(types::I64);
+        let inlined_calls_var = b.declare_var(types::I64);
+        let max_budget_var = b.declare_var(types::I64);
+        let obj_pages_ptr_var = b.declare_var(ptr_ty);
+        let obj_pages_len_var = b.declare_var(types::I64);
+        let mono_caches_ptr_var = b.declare_var(ptr_ty);
+        let hud_empty_var = b.declare_var(types::I8);
+        let field_tmp_val = b.declare_var(types::F32);
+        let field_tmp_tag = b.declare_var(types::I8);
+        let tmp_i32_var = b.declare_var(types::I32);
+        let out_slot =
+            b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 8, 3));
 
-        let entry_block = b.create_block();
-        b.append_block_params_for_function_params(entry_block);
-        let bailout_block = b.create_block();
+        let fzero = b.ins().f32const(0.0);
+        let zero8 = b.ins().iconst(types::I8, 0);
+        let null_obj32 = b.ins().iconst(types::I32, NULL_OBJ_ID as i64);
+        let zero64 = b.ins().iconst(types::I64, 0);
 
+        let off_obj_pages_ptr = std::mem::offset_of!(JitCtx, obj_pages_ptr) as i32;
+        let off_obj_pages_len = std::mem::offset_of!(JitCtx, obj_pages_len) as i32;
+        let off_mono_caches_ptr = std::mem::offset_of!(JitCtx, mono_caches_ptr) as i32;
+        let off_max_budget = std::mem::offset_of!(JitCtx, max_budget) as i32;
+        let off_hud_empty = std::mem::offset_of!(JitCtx, hud_watchers_empty) as i32;
+
+        let max_b = b
+            .ins()
+            .load(types::I64, MemFlagsData::trusted(), ctx_ptr, off_max_budget);
+        let pages_ptr_init =
+            b.ins()
+                .load(ptr_ty, MemFlagsData::trusted(), ctx_ptr, off_obj_pages_ptr);
+        let pages_len_init =
+            b.ins()
+                .load(types::I64, MemFlagsData::trusted(), ctx_ptr, off_obj_pages_len);
+        let mono_ptr_init =
+            b.ins()
+                .load(ptr_ty, MemFlagsData::trusted(), ctx_ptr, off_mono_caches_ptr);
+        let hud_empty_init =
+            b.ins()
+                .load(types::I8, MemFlagsData::trusted(), ctx_ptr, off_hud_empty);
+
+        b.def_var(max_budget_var, max_b);
+        b.def_var(budget_var, zero64);
+        b.def_var(backedge_var, zero64);
+        b.def_var(inlined_calls_var, zero64);
+        b.def_var(obj_pages_ptr_var, pages_ptr_init);
+        b.def_var(obj_pages_len_var, pages_len_init);
+        b.def_var(mono_caches_ptr_var, mono_ptr_init);
+        b.def_var(hud_empty_var, hud_empty_init);
+        b.def_var(field_tmp_val, fzero);
+        b.def_var(field_tmp_tag, zero8);
+        b.def_var(tmp_i32_var, null_obj32);
+
+        Self {
+            ptr_ty,
+            ptr_bytes: ptr_ty.bytes() as i32,
+            helpers,
+            ctx_ptr,
+            budget_var,
+            backedge_var,
+            inlined_calls_var,
+            max_budget_var,
+            obj_pages_ptr_var,
+            obj_pages_len_var,
+            mono_caches_ptr_var,
+            hud_empty_var,
+            field_tmp_val,
+            field_tmp_tag,
+            tmp_i32_var,
+            out_slot,
+            ty_dm_filter_idx,
+            val_layout,
+            off_iter_ptrs: std::mem::offset_of!(JitCtx, iter_ptrs) as i32,
+            off_iter_lens: std::mem::offset_of!(JitCtx, iter_lens) as i32,
+            off_budget_used: std::mem::offset_of!(JitCtx, budget_used) as i32,
+            off_inlined_calls: std::mem::offset_of!(JitCtx, inlined_calls) as i32,
+            off_out_num: std::mem::offset_of!(JitCtx, out_num) as i32,
+            off_out_obj: std::mem::offset_of!(JitCtx, out_obj) as i32,
+            off_obj_ty: std::mem::offset_of!(Obj, ty) as i32,
+            off_obj_kind: std::mem::offset_of!(Obj, kind) as i32,
+            off_obj_xyz: std::mem::offset_of!(Obj, xyz) as i32,
+            off_obj_own_layout: (std::mem::offset_of!(Obj, vars)
+                + std::mem::offset_of!(VarStore, own)
+                + std::mem::offset_of!(OwnVars, layout)) as i32,
+            off_obj_own_vals: (std::mem::offset_of!(Obj, vars)
+                + std::mem::offset_of!(VarStore, own)
+                + std::mem::offset_of!(OwnVars, vals)) as i32,
+            off_obj_defaults: (std::mem::offset_of!(Obj, vars)
+                + std::mem::offset_of!(VarStore, defaults)) as i32,
+            off_obj_rev: (std::mem::offset_of!(Obj, vars)
+                + std::mem::offset_of!(VarStore, rev)) as i32,
+            site_stride: std::mem::size_of::<JitFieldICCache>() as i64,
+            entry_stride: std::mem::size_of::<JitMonoFieldCache>() as i64,
+            off_mc_layout: std::mem::offset_of!(JitMonoFieldCache, layout_word) as i32,
+            off_mc_defaults: std::mem::offset_of!(JitMonoFieldCache, defaults_word) as i32,
+            off_mc_val_off: std::mem::offset_of!(JitMonoFieldCache, val_offset_or_bits) as i32,
+            off_mc_ty: std::mem::offset_of!(JitMonoFieldCache, ty_idx) as i32,
+            off_mc_kind: std::mem::offset_of!(JitMonoFieldCache, kind) as i32,
+            off_mc_mode: std::mem::offset_of!(JitMonoFieldCache, mode) as i32,
+        }
+    }
+
+    fn emit_lookup_obj_ptr(
+        &self,
+        b: &mut FunctionBuilder<'_>,
+        obj_id: ClifVal,
+        miss_blk: Block,
+    ) -> ClifVal {
+        let check_page_blk = b.create_block();
+        let load_obj_blk = b.create_block();
+        let found_blk = b.create_block();
+
+        let id64 = b.ins().uextend(types::I64, obj_id);
+        let page_idx = b.ins().ushr_imm_u(id64, OBJ_PAGE_SHIFT);
+        let pages_len = b.use_var(self.obj_pages_len_var);
+        let in_pages = b.ins().icmp(IntCC::UnsignedLessThan, page_idx, pages_len);
+        b.ins().brif(in_pages, check_page_blk, &[], miss_blk, &[]);
+
+        b.switch_to_block(check_page_blk);
+        let pages_ptr = b.use_var(self.obj_pages_ptr_var);
+        let page_byte_off = b.ins().ishl_imm_u(page_idx, 3);
+        let page_slot_ptr = b.ins().iadd(pages_ptr, page_byte_off);
+        let page_ptr = b
+            .ins()
+            .load(self.ptr_ty, MemFlagsData::trusted(), page_slot_ptr, 0);
+        let page_ok = b.ins().icmp_imm_s(IntCC::NotEqual, page_ptr, 0);
+        b.ins().brif(page_ok, load_obj_blk, &[], miss_blk, &[]);
+
+        b.switch_to_block(load_obj_blk);
+        let slot_idx = b.ins().band_imm_s(id64, OBJ_PAGE_MASK);
+        let obj_byte_off = b.ins().ishl_imm_u(slot_idx, 3);
+        let obj_slot_ptr = b.ins().iadd(page_ptr, obj_byte_off);
+        let obj_ptr = b
+            .ins()
+            .load(self.ptr_ty, MemFlagsData::trusted(), obj_slot_ptr, 0);
+        let obj_ok = b.ins().icmp_imm_s(IntCC::NotEqual, obj_ptr, 0);
+        b.ins().brif(obj_ok, found_blk, &[], miss_blk, &[]);
+
+        b.switch_to_block(found_blk);
+        obj_ptr
+    }
+
+    fn emit_read_field_inline(
+        &self,
+        b: &mut FunctionBuilder<'_>,
+        obj_id: ClifVal,
+        sym: Sym,
+        cache_idx: u32,
+        fail_blk: Block,
+    ) -> (ClifVal, ClifVal) {
+        let slow_blk = b.create_block();
+        let check_e1_blk = b.create_block();
+        let done_blk = b.create_block();
+
+        let obj_ptr = self.emit_lookup_obj_ptr(b, obj_id, slow_blk);
+
+        let mono_base = b.use_var(self.mono_caches_ptr_var);
+        let site_ptr = b
+            .ins()
+            .iadd_imm_s(mono_base, (cache_idx as i64) * self.site_stride);
+        let obj_layout = b.ins().load(
+            self.ptr_ty,
+            MemFlagsData::trusted(),
+            obj_ptr,
+            self.off_obj_own_layout,
+        );
+        let obj_ty = b
+            .ins()
+            .load(types::I32, MemFlagsData::trusted(), obj_ptr, self.off_obj_ty);
+        let obj_kind = b
+            .ins()
+            .load(types::I8, MemFlagsData::trusted(), obj_ptr, self.off_obj_kind);
+
+        let emit_probe_entry = |b: &mut FunctionBuilder<'_>, cache_ptr: ClifVal, miss_blk: Block| {
+            let cached_layout = b.ins().load(
+                self.ptr_ty,
+                MemFlagsData::trusted(),
+                cache_ptr,
+                self.off_mc_layout,
+            );
+            let layout_eq = b.ins().icmp(IntCC::Equal, obj_layout, cached_layout);
+            let meta_blk = b.create_block();
+            b.ins().brif(layout_eq, meta_blk, &[], miss_blk, &[]);
+
+            b.switch_to_block(meta_blk);
+            let cached_ty =
+                b.ins()
+                    .load(types::I32, MemFlagsData::trusted(), cache_ptr, self.off_mc_ty);
+            let ty_eq = b.ins().icmp(IntCC::Equal, obj_ty, cached_ty);
+            let cached_kind = b.ins().load(
+                types::I8,
+                MemFlagsData::trusted(),
+                cache_ptr,
+                self.off_mc_kind,
+            );
+            let kind_eq = b.ins().icmp(IntCC::Equal, obj_kind, cached_kind);
+            let meta_ok = b.ins().band(ty_eq, kind_eq);
+            let mode_blk = b.create_block();
+            b.ins().brif(meta_ok, mode_blk, &[], miss_blk, &[]);
+
+            b.switch_to_block(mode_blk);
+            let mode = b.ins().load(
+                types::I8,
+                MemFlagsData::trusted(),
+                cache_ptr,
+                self.off_mc_mode,
+            );
+            let is_own = b
+                .ins()
+                .icmp_imm_s(IntCC::Equal, mode, MONO_MODE_OWN as i64);
+            let own_blk = b.create_block();
+            let def_blk = b.create_block();
+            b.ins().brif(is_own, own_blk, &[], def_blk, &[]);
+
+            b.switch_to_block(own_blk);
+            if let Some((tag_off, num_tag, f32_off, null_tag_opt)) = self.val_layout {
+                let vals_ptr = b.ins().load(
+                    self.ptr_ty,
+                    MemFlagsData::trusted(),
+                    obj_ptr,
+                    self.off_obj_own_vals,
+                );
+                let val_off32 = b.ins().load(
+                    types::I32,
+                    MemFlagsData::trusted(),
+                    cache_ptr,
+                    self.off_mc_val_off,
+                );
+                let val_off = b.ins().uextend(self.ptr_ty, val_off32);
+                let val_ptr = b.ins().iadd(vals_ptr, val_off);
+                let vtag = b.ins().load(
+                    types::I8,
+                    MemFlagsData::trusted(),
+                    val_ptr,
+                    tag_off as i32,
+                );
+                let is_num_tag = b.ins().icmp_imm_s(IntCC::Equal, vtag, num_tag as i64);
+                let load_num_blk = b.create_block();
+                let non_num_blk = if null_tag_opt.is_some() {
+                    b.create_block()
+                } else {
+                    slow_blk
+                };
+                b.ins()
+                    .brif(is_num_tag, load_num_blk, &[], non_num_blk, &[]);
+
+                b.switch_to_block(load_num_blk);
+                let own_num = b.ins().load(
+                    types::F32,
+                    MemFlagsData::trusted(),
+                    val_ptr,
+                    f32_off as i32,
+                );
+                let o8 = b.ins().iconst(types::I8, 1);
+                b.def_var(self.field_tmp_val, own_num);
+                b.def_var(self.field_tmp_tag, o8);
+                b.ins().jump(done_blk, &[]);
+
+                if let Some(null_tag) = null_tag_opt {
+                    b.switch_to_block(non_num_blk);
+                    let is_null_tag = b.ins().icmp_imm_s(IntCC::Equal, vtag, null_tag as i64);
+                    let null_ok_blk = b.create_block();
+                    b.ins().brif(is_null_tag, null_ok_blk, &[], slow_blk, &[]);
+                    b.switch_to_block(null_ok_blk);
+                    let fz = b.ins().f32const(0.0);
+                    let z8 = b.ins().iconst(types::I8, 0);
+                    b.def_var(self.field_tmp_val, fz);
+                    b.def_var(self.field_tmp_tag, z8);
+                    b.ins().jump(done_blk, &[]);
+                }
+            } else {
+                b.ins().jump(slow_blk, &[]);
+            }
+
+            b.switch_to_block(def_blk);
+            let obj_defs = b.ins().load(
+                self.ptr_ty,
+                MemFlagsData::trusted(),
+                obj_ptr,
+                self.off_obj_defaults,
+            );
+            let cached_defs = b.ins().load(
+                self.ptr_ty,
+                MemFlagsData::trusted(),
+                cache_ptr,
+                self.off_mc_defaults,
+            );
+            let defs_eq = b.ins().icmp(IntCC::Equal, obj_defs, cached_defs);
+            let load_def_blk = b.create_block();
+            b.ins().brif(defs_eq, load_def_blk, &[], miss_blk, &[]);
+
+            b.switch_to_block(load_def_blk);
+            let is_def_num = b
+                .ins()
+                .icmp_imm_s(IntCC::Equal, mode, MONO_MODE_DEFAULT_NUM as i64);
+            let raw_def_num = b.ins().load(
+                types::F32,
+                MemFlagsData::trusted(),
+                cache_ptr,
+                self.off_mc_val_off,
+            );
+            let fz = b.ins().f32const(0.0);
+            let o8 = b.ins().iconst(types::I8, 1);
+            let z8 = b.ins().iconst(types::I8, 0);
+            let def_val = b.ins().select(is_def_num, raw_def_num, fz);
+            let def_tag = b.ins().select(is_def_num, o8, z8);
+            b.def_var(self.field_tmp_val, def_val);
+            b.def_var(self.field_tmp_tag, def_tag);
+            b.ins().jump(done_blk, &[]);
+        };
+
+        emit_probe_entry(b, site_ptr, check_e1_blk);
+
+        b.switch_to_block(check_e1_blk);
+        let e1_ptr = b.ins().iadd_imm_s(site_ptr, self.entry_stride);
+        emit_probe_entry(b, e1_ptr, slow_blk);
+
+        b.switch_to_block(slow_blk);
+        let out_addr = b.ins().stack_addr(self.ptr_ty, self.out_slot, 0);
+        let sym_val = b.ins().iconst(types::I32, sym.0 as i64);
+        let ci_val = b.ins().iconst(types::I32, cache_idx as i64);
+        let call = b.ins().call(
+            self.helpers.read_num_field,
+            &[self.ctx_ptr, obj_id, sym_val, ci_val, out_addr],
+        );
+        let kind_code = b.inst_results(call)[0];
+        let ok_flag = b.ins().icmp_imm_s(IntCC::NotEqual, kind_code, 0);
+        let slow_ok_blk = b.create_block();
+        b.ins().brif(ok_flag, slow_ok_blk, &[], fail_blk, &[]);
+
+        b.switch_to_block(slow_ok_blk);
+        let is_num = b.ins().icmp_imm_s(IntCC::Equal, kind_code, 1);
+        let slow_num = b
+            .ins()
+            .load(types::F32, MemFlagsData::trusted(), out_addr, 0);
+        let fz = b.ins().f32const(0.0);
+        let o8 = b.ins().iconst(types::I8, 1);
+        let z8 = b.ins().iconst(types::I8, 0);
+        let sval = b.ins().select(is_num, slow_num, fz);
+        let stag = b.ins().select(is_num, o8, z8);
+        b.def_var(self.field_tmp_val, sval);
+        b.def_var(self.field_tmp_tag, stag);
+        b.ins().jump(done_blk, &[]);
+
+        b.switch_to_block(done_blk);
+        (b.use_var(self.field_tmp_val), b.use_var(self.field_tmp_tag))
+    }
+
+    /// Expansion A1: Inline 2-way `MONO_MODE_OWN` pure-data numeric field write / compound write.
+    /// Guards RHS `Num` tag, div/mod-by-zero, live `Obj`, cached `(layout, ty, kind, MONO_MODE_OWN)`,
+    /// existing `own.vals[slot]` tag == `num_tag`, and `hud_watchers_empty` (for datums `rev & 1 == 0`)
+    /// BEFORE any store. Falls back to `jit_write_num_field` on miss / first default->own promotion.
+    fn emit_write_field_inline(
+        &self,
+        b: &mut FunctionBuilder<'_>,
+        obj_id: ClifVal,
+        sym: Sym,
+        cache_idx: u32,
+        aop: AssignOp,
+        rhs_val: ClifVal,
+        rhs_tag: ClifVal,
+        fail_blk: Block,
+    ) -> ClifVal {
+        // 1. Validate RHS is `Value::Num` and non-zero for Div/Mod BEFORE touching memory.
+        let rhs_ok_blk = b.create_block();
+        let rhs_is_num = b.ins().icmp_imm_s(IntCC::NotEqual, rhs_tag, 0);
+        b.ins().brif(rhs_is_num, rhs_ok_blk, &[], fail_blk, &[]);
+        b.switch_to_block(rhs_ok_blk);
+
+        match aop {
+            AssignOp::DivAssign => {
+                let fz = b.ins().f32const(0.0);
+                let is_zero = b.ins().fcmp(FloatCC::Equal, rhs_val, fz);
+                let cont = b.create_block();
+                b.ins().brif(is_zero, fail_blk, &[], cont, &[]);
+                b.switch_to_block(cont);
+            }
+            AssignOp::ModAssign => {
+                let lim = b.ins().f32const(2147483648.0);
+                let abs_r = b.ins().fabs(rhs_val);
+                let in_range = b.ins().fcmp(FloatCC::LessThan, abs_r, lim);
+                let ib = b.ins().fcvt_to_sint_sat(types::I64, rhs_val);
+                let nz = b.ins().icmp_imm_s(IntCC::NotEqual, ib, 0);
+                let ok = b.ins().band(in_range, nz);
+                let cont = b.create_block();
+                b.ins().brif(ok, cont, &[], fail_blk, &[]);
+                b.switch_to_block(cont);
+            }
+            _ => {}
+        }
+
+        let slow_blk = b.create_block();
+        let check_e1_blk = b.create_block();
+        let done_blk = b.create_block();
+
+        let obj_ptr = self.emit_lookup_obj_ptr(b, obj_id, slow_blk);
+
+        let mono_base = b.use_var(self.mono_caches_ptr_var);
+        let site_ptr = b
+            .ins()
+            .iadd_imm_s(mono_base, (cache_idx as i64) * self.site_stride);
+        let obj_layout = b.ins().load(
+            self.ptr_ty,
+            MemFlagsData::trusted(),
+            obj_ptr,
+            self.off_obj_own_layout,
+        );
+        let obj_ty = b
+            .ins()
+            .load(types::I32, MemFlagsData::trusted(), obj_ptr, self.off_obj_ty);
+        let obj_kind = b
+            .ins()
+            .load(types::I8, MemFlagsData::trusted(), obj_ptr, self.off_obj_kind);
+
+        let (tag_off, num_tag, f32_off, _) = self.val_layout.unwrap();
+
+        let emit_write_probe = |b: &mut FunctionBuilder<'_>, cache_ptr: ClifVal, miss_blk: Block| {
+            let cached_layout = b.ins().load(
+                self.ptr_ty,
+                MemFlagsData::trusted(),
+                cache_ptr,
+                self.off_mc_layout,
+            );
+            let layout_eq = b.ins().icmp(IntCC::Equal, obj_layout, cached_layout);
+            let meta_blk = b.create_block();
+            b.ins().brif(layout_eq, meta_blk, &[], miss_blk, &[]);
+
+            b.switch_to_block(meta_blk);
+            let cached_ty =
+                b.ins()
+                    .load(types::I32, MemFlagsData::trusted(), cache_ptr, self.off_mc_ty);
+            let ty_eq = b.ins().icmp(IntCC::Equal, obj_ty, cached_ty);
+            let cached_kind = b.ins().load(
+                types::I8,
+                MemFlagsData::trusted(),
+                cache_ptr,
+                self.off_mc_kind,
+            );
+            let kind_eq = b.ins().icmp(IntCC::Equal, obj_kind, cached_kind);
+            let mode = b.ins().load(
+                types::I8,
+                MemFlagsData::trusted(),
+                cache_ptr,
+                self.off_mc_mode,
+            );
+            let is_own = b
+                .ins()
+                .icmp_imm_s(IntCC::Equal, mode, MONO_MODE_OWN as i64);
+            let m0 = b.ins().band(ty_eq, kind_eq);
+            let meta_ok = b.ins().band(m0, is_own);
+            let slot_blk = b.create_block();
+            b.ins().brif(meta_ok, slot_blk, &[], miss_blk, &[]);
+
+            b.switch_to_block(slot_blk);
+            let vals_ptr = b.ins().load(
+                self.ptr_ty,
+                MemFlagsData::trusted(),
+                obj_ptr,
+                self.off_obj_own_vals,
+            );
+            let val_off32 = b.ins().load(
+                types::I32,
+                MemFlagsData::trusted(),
+                cache_ptr,
+                self.off_mc_val_off,
+            );
+            let val_off = b.ins().uextend(self.ptr_ty, val_off32);
+            let val_ptr = b.ins().iadd(vals_ptr, val_off);
+            let vtag = b.ins().load(
+                types::I8,
+                MemFlagsData::trusted(),
+                val_ptr,
+                tag_off as i32,
+            );
+            let is_num_tag = b.ins().icmp_imm_s(IntCC::Equal, vtag, num_tag as i64);
+            let rev_guard_blk = b.create_block();
+            b.ins()
+                .brif(is_num_tag, rev_guard_blk, &[], slow_blk, &[]);
+
+            // Guard HUD watchers for plain datums (`rev & 1 == 0`) BEFORE writing.
+            b.switch_to_block(rev_guard_blk);
+            let cur_rev = b
+                .ins()
+                .load(types::I32, MemFlagsData::trusted(), obj_ptr, self.off_obj_rev);
+            let rev_low = b.ins().band_imm_s(cur_rev, 1);
+            let is_datum_rev = b.ins().icmp_imm_s(IntCC::Equal, rev_low, 0);
+            let hud_empty = b.use_var(self.hud_empty_var);
+            let hud_nonempty = b.ins().icmp_imm_s(IntCC::Equal, hud_empty, 0);
+            let need_hud_bail = b.ins().band(is_datum_rev, hud_nonempty);
+            let compute_blk = b.create_block();
+            b.ins()
+                .brif(need_hud_bail, fail_blk, &[], compute_blk, &[]);
+
+            b.switch_to_block(compute_blk);
+            let new_val = match aop {
+                AssignOp::Assign => rhs_val,
+                AssignOp::AddAssign => {
+                    let cur = b.ins().load(
+                        types::F32,
+                        MemFlagsData::trusted(),
+                        val_ptr,
+                        f32_off as i32,
+                    );
+                    b.ins().fadd(cur, rhs_val)
+                }
+                AssignOp::SubAssign => {
+                    let cur = b.ins().load(
+                        types::F32,
+                        MemFlagsData::trusted(),
+                        val_ptr,
+                        f32_off as i32,
+                    );
+                    b.ins().fsub(cur, rhs_val)
+                }
+                AssignOp::MulAssign => {
+                    let cur = b.ins().load(
+                        types::F32,
+                        MemFlagsData::trusted(),
+                        val_ptr,
+                        f32_off as i32,
+                    );
+                    b.ins().fmul(cur, rhs_val)
+                }
+                AssignOp::DivAssign => {
+                    let cur = b.ins().load(
+                        types::F32,
+                        MemFlagsData::trusted(),
+                        val_ptr,
+                        f32_off as i32,
+                    );
+                    b.ins().fdiv(cur, rhs_val)
+                }
+                AssignOp::ModAssign => {
+                    let cur = b.ins().load(
+                        types::F32,
+                        MemFlagsData::trusted(),
+                        val_ptr,
+                        f32_off as i32,
+                    );
+                    let lim = b.ins().f32const(2147483648.0);
+                    let abs_a = b.ins().fabs(cur);
+                    let ok_a = b.ins().fcmp(FloatCC::LessThan, abs_a, lim);
+                    let mod_ok_blk = b.create_block();
+                    b.ins().brif(ok_a, mod_ok_blk, &[], fail_blk, &[]);
+                    b.switch_to_block(mod_ok_blk);
+                    let ia = b.ins().fcvt_to_sint_sat(types::I64, cur);
+                    let ib = b.ins().fcvt_to_sint_sat(types::I64, rhs_val);
+                    let rem = b.ins().srem(ia, ib);
+                    b.ins().fcvt_from_sint(types::F32, rem)
+                }
+                _ => unreachable!(),
+            };
+            // Commit in-place `f32` store (tag is already `num_tag`, zero GC work!).
+            b.ins()
+                .store(MemFlagsData::trusted(), new_val, val_ptr, f32_off as i32);
+            b.def_var(self.field_tmp_val, new_val);
+            let bump_rev_blk = b.create_block();
+            b.ins()
+                .brif(is_datum_rev, bump_rev_blk, &[], done_blk, &[]);
+
+            b.switch_to_block(bump_rev_blk);
+            let max_m2 = b.ins().iconst(types::I32, (u32::MAX - 2) as i64);
+            let can_add = b
+                .ins()
+                .icmp(IntCC::UnsignedLessThanOrEqual, cur_rev, max_m2);
+            let added = b.ins().iadd_imm_s(cur_rev, 2);
+            let sat = b.ins().iconst(types::I32, u32::MAX as i64);
+            let next_rev = b.ins().select(can_add, added, sat);
+            b.ins()
+                .store(MemFlagsData::trusted(), next_rev, obj_ptr, self.off_obj_rev);
+            b.ins().jump(done_blk, &[]);
+        };
+
+        emit_write_probe(b, site_ptr, check_e1_blk);
+
+        b.switch_to_block(check_e1_blk);
+        let e1_ptr = b.ins().iadd_imm_s(site_ptr, self.entry_stride);
+        emit_write_probe(b, e1_ptr, slow_blk);
+
+        b.switch_to_block(slow_blk);
+        let out_addr = b.ins().stack_addr(self.ptr_ty, self.out_slot, 0);
+        let sym_val = b.ins().iconst(types::I32, sym.0 as i64);
+        let ci_val = b.ins().iconst(types::I32, cache_idx as i64);
+        let aop_val = b.ins().iconst(types::I32, assign_op_byte(aop) as i64);
+        let call = b.ins().call(
+            self.helpers.write_num_field,
+            &[
+                self.ctx_ptr,
+                obj_id,
+                sym_val,
+                ci_val,
+                aop_val,
+                rhs_val,
+                out_addr,
+            ],
+        );
+        let ok = b.inst_results(call)[0];
+        let ok_flag = b.ins().icmp_imm_s(IntCC::NotEqual, ok, 0);
+        let slow_ok_blk = b.create_block();
+        b.ins().brif(ok_flag, slow_ok_blk, &[], fail_blk, &[]);
+
+        b.switch_to_block(slow_ok_blk);
+        let written_num = b
+            .ins()
+            .load(types::F32, MemFlagsData::trusted(), out_addr, 0);
+        b.def_var(self.field_tmp_val, written_num);
+        b.ins().jump(done_blk, &[]);
+
+        b.switch_to_block(done_blk);
+        b.use_var(self.field_tmp_val)
+    }
+
+    /// Expansion B1: Inline receiver concrete-type guard for speculatively inlined calls.
+    fn emit_receiver_guard(
+        &self,
+        b: &mut FunctionBuilder<'_>,
+        guard: ReceiverGuard,
+        recv_or_caller_src: ClifVal,
+        fail_blk: Block,
+    ) -> ClifVal {
+        let null_obj32 = b.ins().iconst(types::I32, NULL_OBJ_ID as i64);
+        match guard {
+            ReceiverGuard::NoneGlobal => null_obj32,
+            ReceiverGuard::CallerSrcNull => {
+                let is_null = b
+                    .ins()
+                    .icmp_imm_s(IntCC::Equal, recv_or_caller_src, NULL_OBJ_ID as i64);
+                let ok_blk = b.create_block();
+                b.ins().brif(is_null, ok_blk, &[], fail_blk, &[]);
+                b.switch_to_block(ok_blk);
+                null_obj32
+            }
+            ReceiverGuard::CallerSrcTypeGlobal(expected_ty)
+            | ReceiverGuard::RecvObjType(expected_ty) => {
+                let not_null =
+                    b.ins()
+                        .icmp_imm_s(IntCC::NotEqual, recv_or_caller_src, NULL_OBJ_ID as i64);
+                let lookup_blk = b.create_block();
+                b.ins().brif(not_null, lookup_blk, &[], fail_blk, &[]);
+                b.switch_to_block(lookup_blk);
+                let obj_ptr = self.emit_lookup_obj_ptr(b, recv_or_caller_src, fail_blk);
+                let obj_ty = b.ins().load(
+                    types::I32,
+                    MemFlagsData::trusted(),
+                    obj_ptr,
+                    self.off_obj_ty,
+                );
+                let ty_ok = b.ins().icmp_imm_s(IntCC::Equal, obj_ty, expected_ty as i64);
+                let obj_kind = b.ins().load(
+                    types::I8,
+                    MemFlagsData::trusted(),
+                    obj_ptr,
+                    self.off_obj_kind,
+                );
+                let not_app =
+                    b.ins()
+                        .icmp_imm_s(IntCC::NotEqual, obj_kind, Kind::Appearance as i64);
+                let ok = b.ins().band(ty_ok, not_app);
+                let ok_blk = b.create_block();
+                b.ins().brif(ok, ok_blk, &[], fail_blk, &[]);
+                b.switch_to_block(ok_blk);
+                if matches!(guard, ReceiverGuard::RecvObjType(_)) {
+                    recv_or_caller_src
+                } else {
+                    null_obj32
+                }
+            }
+        }
+    }
+
+    fn emit_read_coord_inline(
+        &self,
+        b: &mut FunctionBuilder<'_>,
+        obj_id: ClifVal,
+        coord_idx: u32,
+        fail_blk: Block,
+    ) -> (ClifVal, ClifVal) {
+        let slow_blk = b.create_block();
+        let turf_blk = b.create_block();
+        let done_blk = b.create_block();
+
+        let obj_ptr = self.emit_lookup_obj_ptr(b, obj_id, slow_blk);
+        let obj_kind = b
+            .ins()
+            .load(types::I8, MemFlagsData::trusted(), obj_ptr, self.off_obj_kind);
+        let is_turf = b
+            .ins()
+            .icmp_imm_s(IntCC::Equal, obj_kind, Kind::Turf as i64);
+        b.ins().brif(is_turf, turf_blk, &[], slow_blk, &[]);
+
+        b.switch_to_block(turf_blk);
+        let coord_i32 = b.ins().load(
+            types::I32,
+            MemFlagsData::trusted(),
+            obj_ptr,
+            self.off_obj_xyz + (coord_idx as i32) * 4,
+        );
+        let coord_f32 = b.ins().fcvt_from_sint(types::F32, coord_i32);
+        let o8 = b.ins().iconst(types::I8, 1);
+        b.def_var(self.field_tmp_val, coord_f32);
+        b.def_var(self.field_tmp_tag, o8);
+        b.ins().jump(done_blk, &[]);
+
+        b.switch_to_block(slow_blk);
+        let c_val = b.ins().iconst(types::I32, coord_idx as i64);
+        let out_addr = b.ins().stack_addr(self.ptr_ty, self.out_slot, 0);
+        let call = b.ins().call(
+            self.helpers.read_coord_field,
+            &[self.ctx_ptr, obj_id, c_val, out_addr],
+        );
+        let kind_code = b.inst_results(call)[0];
+        let ok_flag = b.ins().icmp_imm_s(IntCC::NotEqual, kind_code, 0);
+        let slow_ok_blk = b.create_block();
+        b.ins().brif(ok_flag, slow_ok_blk, &[], fail_blk, &[]);
+
+        b.switch_to_block(slow_ok_blk);
+        let is_num = b.ins().icmp_imm_s(IntCC::Equal, kind_code, 1);
+        let slow_num = b
+            .ins()
+            .load(types::F32, MemFlagsData::trusted(), out_addr, 0);
+        let fz = b.ins().f32const(0.0);
+        let o8 = b.ins().iconst(types::I8, 1);
+        let z8 = b.ins().iconst(types::I8, 0);
+        let sval = b.ins().select(is_num, slow_num, fz);
+        let stag = b.ins().select(is_num, o8, z8);
+        b.def_var(self.field_tmp_val, sval);
+        b.def_var(self.field_tmp_tag, stag);
+        b.ins().jump(done_blk, &[]);
+
+        b.switch_to_block(done_blk);
+        (b.use_var(self.field_tmp_val), b.use_var(self.field_tmp_tag))
+    }
+
+    fn emit_istype_obj_path(
+        &self,
+        b: &mut FunctionBuilder<'_>,
+        obj_id: ClifVal,
+        expected_ty: u32,
+    ) -> ClifVal {
+        let done_blk = b.create_block();
+        let check_blk = b.create_block();
+        let slow_blk = b.create_block();
+        let fz = b.ins().f32const(0.0);
+        let f1 = b.ins().f32const(1.0);
+        b.def_var(self.field_tmp_val, fz);
+
+        let is_null = b
+            .ins()
+            .icmp_imm_s(IntCC::Equal, obj_id, NULL_OBJ_ID as i64);
+        b.ins().brif(is_null, done_blk, &[], check_blk, &[]);
+
+        b.switch_to_block(check_blk);
+        let obj_ptr = self.emit_lookup_obj_ptr(b, obj_id, slow_blk);
+        let obj_kind = b
+            .ins()
+            .load(types::I8, MemFlagsData::trusted(), obj_ptr, self.off_obj_kind);
+        let is_app = b
+            .ins()
+            .icmp_imm_s(IntCC::Equal, obj_kind, Kind::Appearance as i64);
+        let not_app_blk = b.create_block();
+        b.ins().brif(is_app, done_blk, &[], not_app_blk, &[]);
+
+        b.switch_to_block(not_app_blk);
+        if self.ty_dm_filter_idx != Some(expected_ty) {
+            let obj_ty = b
+                .ins()
+                .load(types::I32, MemFlagsData::trusted(), obj_ptr, self.off_obj_ty);
+            let exact = b.ins().icmp_imm_s(IntCC::Equal, obj_ty, expected_ty as i64);
+            let hit_blk = b.create_block();
+            b.ins().brif(exact, hit_blk, &[], slow_blk, &[]);
+
+            b.switch_to_block(hit_blk);
+            b.def_var(self.field_tmp_val, f1);
+            b.ins().jump(done_blk, &[]);
+        } else {
+            b.ins().jump(slow_blk, &[]);
+        }
+
+        b.switch_to_block(slow_blk);
+        let ty_val = b.ins().iconst(types::I32, expected_ty as i64);
+        let call = b
+            .ins()
+            .call(self.helpers.istype_obj, &[self.ctx_ptr, obj_id, ty_val]);
+        let res = b.inst_results(call)[0];
+        let hit = b.ins().icmp_imm_s(IntCC::NotEqual, res, 0);
+        let out = b.ins().select(hit, f1, fz);
+        b.def_var(self.field_tmp_val, out);
+        b.ins().jump(done_blk, &[]);
+
+        b.switch_to_block(done_blk);
+        b.use_var(self.field_tmp_val)
+    }
+
+    fn emit_istype_list_path(
+        &self,
+        b: &mut FunctionBuilder<'_>,
+        list_ptr: ClifVal,
+        expected_ty: u32,
+        fail_blk: Block,
+    ) -> ClifVal {
+        let ty_val = b.ins().iconst(types::I32, expected_ty as i64);
+        let call = b
+            .ins()
+            .call(self.helpers.istype_list, &[self.ctx_ptr, list_ptr, ty_val]);
+        let res = b.inst_results(call)[0];
+        let bad = b.ins().icmp_imm_s(IntCC::SignedLessThan, res, 0);
+        let ok_blk = b.create_block();
+        b.ins().brif(bad, fail_blk, &[], ok_blk, &[]);
+        b.switch_to_block(ok_blk);
+        let hit = b.ins().icmp_imm_s(IntCC::NotEqual, res, 0);
+        let f1 = b.ins().f32const(1.0);
+        let f0 = b.ins().f32const(0.0);
+        b.ins().select(hit, f1, f0)
+    }
+
+    fn emit_load_obj_kind(&self, b: &mut FunctionBuilder<'_>, obj_id: ClifVal) -> ClifVal {
+        let done_blk = b.create_block();
+        let check_blk = b.create_block();
+        let slow_blk = b.create_block();
+        let neg1 = b.ins().iconst(types::I32, -1);
+        b.def_var(self.tmp_i32_var, neg1);
+
+        let is_null = b
+            .ins()
+            .icmp_imm_s(IntCC::Equal, obj_id, NULL_OBJ_ID as i64);
+        b.ins().brif(is_null, done_blk, &[], check_blk, &[]);
+
+        b.switch_to_block(check_blk);
+        let obj_ptr = self.emit_lookup_obj_ptr(b, obj_id, slow_blk);
+        let k8 = b
+            .ins()
+            .load(types::I8, MemFlagsData::trusted(), obj_ptr, self.off_obj_kind);
+        let k32 = b.ins().uextend(types::I32, k8);
+        b.def_var(self.tmp_i32_var, k32);
+        b.ins().jump(done_blk, &[]);
+
+        b.switch_to_block(slow_blk);
+        let call = b
+            .ins()
+            .call(self.helpers.obj_kind, &[self.ctx_ptr, obj_id]);
+        let sk = b.inst_results(call)[0];
+        b.def_var(self.tmp_i32_var, sk);
+        b.ins().jump(done_blk, &[]);
+
+        b.switch_to_block(done_blk);
+        b.use_var(self.tmp_i32_var)
+    }
+
+    fn emit_bit_binop(
+        &self,
+        b: &mut FunctionBuilder<'_>,
+        op_kind: Op,
+        a: ClifVal,
+        r: ClifVal,
+        fail_blk: Block,
+    ) -> ClifVal {
+        let shift = matches!(op_kind, Op::LShift | Op::RShift);
+        let ia64 = b.ins().fcvt_to_sint_sat(types::I64, a);
+        let ib64 = b.ins().fcvt_to_sint_sat(types::I64, r);
+        let mut biased = b.ins().iadd_imm_s(ia64, 1 << 31);
+        if !shift {
+            let biased_r = b.ins().iadd_imm_s(ib64, 1 << 31);
+            biased = b.ins().bor(biased, biased_r);
+        }
+        let out_of_range = b.ins().ushr_imm_u(biased, 32);
+        let cont = b.create_block();
+        b.ins().brif(out_of_range, fail_blk, &[], cont, &[]);
+        b.switch_to_block(cont);
+        let ia = b.ins().ireduce(types::I32, ia64);
+        let ia = b.ins().band_imm_s(ia, 0xFF_FFFF);
+        let res = if shift {
+            let fz = b.ins().f32const(0.0);
+            let f_u32_max = b.ins().f32const(u32::MAX as f32);
+            let gt_zero = b.ins().fcmp(FloatCC::GreaterThan, r, fz);
+            let le_max = b.ins().fcmp(FloatCC::LessThanOrEqual, r, f_u32_max);
+            let ib32 = b.ins().ireduce(types::I32, ib64);
+            let mod32 = b.ins().band_imm_s(ib32, 31);
+            let c31 = b.ins().iconst(types::I32, 31);
+            let c0 = b.ins().iconst(types::I32, 0);
+            let pos_count = b.ins().select(le_max, mod32, c31);
+            let count = b.ins().select(gt_zero, pos_count, c0);
+            if matches!(op_kind, Op::LShift) {
+                let sh = b.ins().ishl(ia, count);
+                b.ins().band_imm_s(sh, 0xFF_FFFF)
+            } else {
+                b.ins().sshr(ia, count)
+            }
+        } else {
+            let ib = b.ins().ireduce(types::I32, ib64);
+            let ib = b.ins().band_imm_s(ib, 0xFF_FFFF);
+            match op_kind {
+                Op::BitAnd => b.ins().band(ia, ib),
+                Op::BitOr => b.ins().bor(ia, ib),
+                _ => b.ins().bxor(ia, ib),
+            }
+        };
+        b.ins().fcvt_from_sint(types::F32, res)
+    }
+
+    fn emit_int24(&self, b: &mut FunctionBuilder<'_>, v: ClifVal, fail_blk: Block) -> ClifVal {
+        let i64v = b.ins().fcvt_to_sint_sat(types::I64, v);
+        let biased = b.ins().iadd_imm_s(i64v, 1 << 31);
+        let out_of_range = b.ins().ushr_imm_u(biased, 32);
+        let cont = b.create_block();
+        b.ins().brif(out_of_range, fail_blk, &[], cont, &[]);
+        b.switch_to_block(cont);
+        let i32v = b.ins().ireduce(types::I32, i64v);
+        let masked = b.ins().band_imm_s(i32v, 0xFF_FFFF);
+        b.ins().fcvt_from_sint(types::F32, masked)
+    }
+
+    /// Recursively emit Cranelift IR for a whole-proc JIT, an inlined callee (depth 1..2),
+    /// or a Loop OSR body. Caller initializes `vars` (`slot_*`, `r_*`) and jumps into
+    /// the entry block returned by `pc_blocks[entry_pc]` (or switches into `entry_blk`).
+    fn emit_body(
+        &self,
+        mut b: &mut FunctionBuilder<'_>,
+        vm: &Vm,
+        cp: &CProc,
+        ops: &[Op],
+        analyzed: &AnalyzedBody,
+        vars: &BodySlotVars,
+        src_obj_val: ClifVal,
+        entry_pc: usize,
+        mut exit_mode: ExitMode<'_>,
+    ) {
         let n = ops.len();
+        let ptr_ty = self.ptr_ty;
+        let ptr_bytes = self.ptr_bytes;
+        let ctx_ptr = self.ctx_ptr;
+        let out_slot = self.out_slot;
+        let budget_var = self.budget_var;
+        let backedge_var = self.backedge_var;
+        let max_budget_var = self.max_budget_var;
+        let field_tmp_val = self.field_tmp_val;
+        let off_iter_ptrs = self.off_iter_ptrs;
+        let off_iter_lens = self.off_iter_lens;
+        let off_budget_used = self.off_budget_used;
+        let off_inlined_calls = self.off_inlined_calls;
+        let off_out_num = self.off_out_num;
+        let off_out_obj = self.off_out_obj;
+
+        let fn_read_obj_field = self.helpers.read_obj_field;
+        let fn_read_list_field = self.helpers.read_list_field;
+        let fn_read_global = self.helpers.read_global_num;
+        let fn_iter_start = self.helpers.iter_start;
+        let fn_list_get_num = self.helpers.list_get_num;
+        let fn_list_get_obj = self.helpers.list_get_obj;
+        let fn_list_len = self.helpers.list_len;
+        let fn_length_list = self.helpers.length_list;
+        let fn_length_obj_ok = self.helpers.length_obj_ok;
+        let fn_values_sum = self.helpers.values_sum;
+        let fn_istype_obj_obj = self.helpers.istype_obj_obj;
+        let fn_equiv_obj = self.helpers.equiv_obj;
+        let fn_fmodf = self.helpers.fmodf;
+        let fn_powf = self.helpers.powf;
+        let fn_clamp = self.helpers.clamp;
+        let fn_sin = self.helpers.sin;
+        let fn_cos = self.helpers.cos;
+        let fn_tan = self.helpers.tan;
+        let fn_arctan1 = self.helpers.arctan1;
+        let fn_arctan2 = self.helpers.arctan2;
+        let fn_log1 = self.helpers.log1;
+        let fn_log2 = self.helpers.log2;
+        let fn_assign_shl = self.helpers.assign_shl;
+        let fn_assign_shr = self.helpers.assign_shr;
+
+        let slot_val = &vars.slot_val;
+        let slot_tag = &vars.slot_tag;
+        let slot_obj = &vars.slot_obj;
+        let slot_list = &vars.slot_list;
+        let r_cur = &vars.r_cur;
+        let r_end = &vars.r_end;
+        let r_step = &vars.r_step;
+
         let mut pc_blocks: Vec<Option<Block>> = vec![None; n];
         for pc in 0..n {
             if analyzed.leaders[pc] && analyzed.entry_states[pc].is_some() {
                 pc_blocks[pc] = Some(b.create_block());
             }
-        }
-
-        // Declare SSA variables for local slots, operand stack, range loops, list iters, switches.
-        let num_slots = analyzed.slot_kinds.len();
-        let mut slot_val: Vec<Variable> = Vec::with_capacity(num_slots);
-        let mut slot_tag: Vec<Variable> = Vec::with_capacity(num_slots);
-        let mut slot_obj: Vec<Variable> = Vec::with_capacity(num_slots);
-        let mut slot_list: Vec<Variable> = Vec::with_capacity(num_slots);
-        for _ in 0..num_slots {
-            slot_val.push(b.declare_var(types::F32));
-            slot_tag.push(b.declare_var(types::I8));
-            slot_obj.push(b.declare_var(types::I32));
-            slot_list.push(b.declare_var(ptr_ty));
         }
 
         let mut stack_val: Vec<Variable> = Vec::with_capacity(analyzed.max_stack);
@@ -3339,15 +6047,6 @@ fn compile_to_native(engine: &mut JitEngine, vm: &Vm, cp: &CProc) -> Option<Box<
             stack_tag.push(b.declare_var(types::I8));
             stack_obj.push(b.declare_var(types::I32));
             stack_list.push(b.declare_var(ptr_ty));
-        }
-
-        let mut r_cur: Vec<Variable> = Vec::with_capacity(analyzed.max_ranges);
-        let mut r_end: Vec<Variable> = Vec::with_capacity(analyzed.max_ranges);
-        let mut r_step: Vec<Variable> = Vec::with_capacity(analyzed.max_ranges);
-        for _ in 0..analyzed.max_ranges {
-            r_cur.push(b.declare_var(types::F32));
-            r_end.push(b.declare_var(types::F32));
-            r_step.push(b.declare_var(types::F32));
         }
 
         let mut it_ptr: Vec<Variable> = Vec::with_capacity(analyzed.max_iters);
@@ -3370,142 +6069,18 @@ fn compile_to_native(engine: &mut JitEngine, vm: &Vm, cp: &CProc) -> Option<Box<
 
         let dot_val = b.declare_var(types::F32);
         let dot_tag = b.declare_var(types::I8);
-        let budget_var = b.declare_var(types::I64);
-        let backedge_var = b.declare_var(types::I64);
-        let max_budget_var = b.declare_var(types::I64);
-        let src_obj_var = b.declare_var(types::I32);
-        let obj_pages_ptr_var = b.declare_var(ptr_ty);
-        let obj_pages_len_var = b.declare_var(types::I64);
-        let mono_caches_ptr_var = b.declare_var(ptr_ty);
-        let field_tmp_val = b.declare_var(types::F32);
-        let field_tmp_tag = b.declare_var(types::I8);
-        let tmp_i32_var = b.declare_var(types::I32);
-        let out_slot =
-            b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 8, 3));
-
-        // --- Entry block ---
-        b.switch_to_block(entry_block);
-        let ctx_ptr = b.block_params(entry_block)[0];
         let fzero = b.ins().f32const(0.0);
-        let fone = b.ins().f32const(1.0);
         let zero8 = b.ins().iconst(types::I8, 0);
         let null_obj32 = b.ins().iconst(types::I32, NULL_OBJ_ID as i64);
         let zero64 = b.ins().iconst(types::I64, 0);
         let zero_ptr = b.ins().iconst(ptr_ty, 0);
-
-        let max_b = b
-            .ins()
-            .load(types::I64, MemFlagsData::trusted(), ctx_ptr, off_max_budget);
-        b.def_var(max_budget_var, max_b);
-        b.def_var(budget_var, zero64);
-        b.def_var(backedge_var, zero64);
         b.def_var(dot_val, fzero);
         b.def_var(dot_tag, zero8);
-        let src_obj_init = b
-            .ins()
-            .load(types::I32, MemFlagsData::trusted(), ctx_ptr, off_src_obj);
-        b.def_var(src_obj_var, src_obj_init);
-        let pages_ptr_init =
-            b.ins()
-                .load(ptr_ty, MemFlagsData::trusted(), ctx_ptr, off_obj_pages_ptr);
-        let pages_len_init =
-            b.ins()
-                .load(types::I64, MemFlagsData::trusted(), ctx_ptr, off_obj_pages_len);
-        let mono_ptr_init =
-            b.ins()
-                .load(ptr_ty, MemFlagsData::trusted(), ctx_ptr, off_mono_caches_ptr);
-        b.def_var(obj_pages_ptr_var, pages_ptr_init);
-        b.def_var(obj_pages_len_var, pages_len_init);
-        b.def_var(mono_caches_ptr_var, mono_ptr_init);
-        b.def_var(field_tmp_val, fzero);
-        b.def_var(field_tmp_tag, zero8);
-        b.def_var(tmp_i32_var, null_obj32);
-
-        let has_num_params = analyzed.param_kinds[..cp.fixed_params]
-            .contains(&SLOT_KIND_NUM);
-        let has_obj_params = analyzed.param_kinds[..cp.fixed_params]
-            .contains(&SLOT_KIND_OBJ);
-        let has_list_params = analyzed.param_kinds[..cp.fixed_params]
-            .contains(&SLOT_KIND_LIST);
-
-        let num_args_ptr = has_num_params
-            .then(|| b.ins().load(ptr_ty, MemFlagsData::trusted(), ctx_ptr, off_num_args));
-        let num_arg_tags_ptr = has_num_params
-            .then(|| b.ins().load(ptr_ty, MemFlagsData::trusted(), ctx_ptr, off_num_arg_tags));
-        let obj_args_ptr = has_obj_params
-            .then(|| b.ins().load(ptr_ty, MemFlagsData::trusted(), ctx_ptr, off_obj_args));
-        let list_args_ptr = has_list_params
-            .then(|| b.ins().load(ptr_ty, MemFlagsData::trusted(), ctx_ptr, off_list_args));
-
-        for s in 0..num_slots {
-            if s < cp.fixed_params {
-                match analyzed.slot_kinds[s] {
-                    SLOT_KIND_NUM => {
-                        let v = b.ins().load(
-                            types::F32,
-                            MemFlagsData::trusted(),
-                            num_args_ptr.unwrap(),
-                            (s * 4) as i32,
-                        );
-                        let t = b.ins().load(
-                            types::I8,
-                            MemFlagsData::trusted(),
-                            num_arg_tags_ptr.unwrap(),
-                            s as i32,
-                        );
-                        b.def_var(slot_val[s], v);
-                        b.def_var(slot_tag[s], t);
-                        b.def_var(slot_obj[s], null_obj32);
-                        b.def_var(slot_list[s], zero_ptr);
-                    }
-                    SLOT_KIND_OBJ => {
-                        let id = b.ins().load(
-                            types::I32,
-                            MemFlagsData::trusted(),
-                            obj_args_ptr.unwrap(),
-                            (s * 4) as i32,
-                        );
-                        b.def_var(slot_val[s], fzero);
-                        b.def_var(slot_tag[s], zero8);
-                        b.def_var(slot_obj[s], id);
-                        b.def_var(slot_list[s], zero_ptr);
-                    }
-                    SLOT_KIND_LIST => {
-                        let lp = b.ins().load(
-                            ptr_ty,
-                            MemFlagsData::trusted(),
-                            list_args_ptr.unwrap(),
-                            (s as i32) * ptr_bytes,
-                        );
-                        b.def_var(slot_val[s], fzero);
-                        b.def_var(slot_tag[s], zero8);
-                        b.def_var(slot_obj[s], null_obj32);
-                        b.def_var(slot_list[s], lp);
-                    }
-                    _ => {
-                        b.def_var(slot_val[s], fzero);
-                        b.def_var(slot_tag[s], zero8);
-                        b.def_var(slot_obj[s], null_obj32);
-                        b.def_var(slot_list[s], zero_ptr);
-                    }
-                }
-            } else {
-                b.def_var(slot_val[s], fzero);
-                b.def_var(slot_tag[s], zero8);
-                b.def_var(slot_obj[s], null_obj32);
-                b.def_var(slot_list[s], zero_ptr);
-            }
-        }
         for d in 0..analyzed.max_stack {
             b.def_var(stack_val[d], fzero);
             b.def_var(stack_tag[d], zero8);
             b.def_var(stack_obj[d], null_obj32);
             b.def_var(stack_list[d], zero_ptr);
-        }
-        for d in 0..analyzed.max_ranges {
-            b.def_var(r_cur[d], fzero);
-            b.def_var(r_end[d], fzero);
-            b.def_var(r_step[d], fone);
         }
         for d in 0..analyzed.max_iters {
             b.def_var(it_ptr[d], zero_ptr);
@@ -3517,15 +6092,9 @@ fn compile_to_native(engine: &mut JitEngine, vm: &Vm, cp: &CProc) -> Option<Box<
             b.def_var(sw_tag[d], zero8);
             b.def_var(sw_obj[d], null_obj32);
         }
-        b.ins().jump(pc_blocks[0].unwrap(), &[]);
+        b.ins().jump(pc_blocks[entry_pc].unwrap(), &[]);
 
-        // --- Bailout block ---
-        b.switch_to_block(bailout_block);
-        let bail_code = b.ins().iconst(types::I32, JIT_BAILOUT as i64);
-        b.ins().return_(&[bail_code]);
-
-        // Helper closures for common guards, truthiness, null materialization, and inline reads.
-        let require_num = |b: &mut FunctionBuilder<'_>, tag: ClifVal, bail: Block| {
+        let require_num = |b: &mut &mut FunctionBuilder<'_>, tag: ClifVal, bail: Block| {
             let cont = b.create_block();
             let is_num = b.ins().icmp_imm_s(IntCC::NotEqual, tag, 0);
             b.ins().brif(is_num, cont, &[], bail, &[]);
@@ -3533,7 +6102,7 @@ fn compile_to_native(engine: &mut JitEngine, vm: &Vm, cp: &CProc) -> Option<Box<
         };
 
         let require_both_num =
-            |b: &mut FunctionBuilder<'_>, t1: ClifVal, t2: ClifVal, bail: Block| {
+            |b: &mut &mut FunctionBuilder<'_>, t1: ClifVal, t2: ClifVal, bail: Block| {
                 let cont = b.create_block();
                 let both = b.ins().band(t1, t2);
                 let is_num = b.ins().icmp_imm_s(IntCC::NotEqual, both, 0);
@@ -3541,14 +6110,15 @@ fn compile_to_native(engine: &mut JitEngine, vm: &Vm, cp: &CProc) -> Option<Box<
                 b.switch_to_block(cont);
             };
 
-        let emit_truthy_num = |b: &mut FunctionBuilder<'_>, val: ClifVal, tag: ClifVal| -> ClifVal {
-            let fz = b.ins().f32const(0.0);
-            let nonzero = b.ins().fcmp(FloatCC::NotEqual, val, fz);
-            let is_num = b.ins().icmp_imm_s(IntCC::NotEqual, tag, 0);
-            b.ins().band(is_num, nonzero)
-        };
+        let emit_truthy_num =
+            |b: &mut &mut FunctionBuilder<'_>, val: ClifVal, tag: ClifVal| -> ClifVal {
+                let fz = b.ins().f32const(0.0);
+                let nonzero = b.ins().fcmp(FloatCC::NotEqual, val, fz);
+                let is_num = b.ins().icmp_imm_s(IntCC::NotEqual, tag, 0);
+                b.ins().band(is_num, nonzero)
+            };
 
-        let emit_dm_eq_num = |b: &mut FunctionBuilder<'_>,
+        let emit_dm_eq_num = |b: &mut &mut FunctionBuilder<'_>,
                               lv: ClifVal,
                               lt: ClifVal,
                               rv: ClifVal,
@@ -3563,7 +6133,7 @@ fn compile_to_native(engine: &mut JitEngine, vm: &Vm, cp: &CProc) -> Option<Box<
             b.ins().bor(both_null, num_eq)
         };
 
-        let emit_write_null_all = |b: &mut FunctionBuilder<'_>, d: usize| {
+        let emit_write_null_all = |b: &mut &mut FunctionBuilder<'_>, d: usize| {
             let fz = b.ins().f32const(0.0);
             let z8 = b.ins().iconst(types::I8, 0);
             let no32 = b.ins().iconst(types::I32, NULL_OBJ_ID as i64);
@@ -3574,460 +6144,8 @@ fn compile_to_native(engine: &mut JitEngine, vm: &Vm, cp: &CProc) -> Option<Box<
             b.def_var(stack_list[d], zp);
         };
 
-        // Emit inline paged-ObjTable lookup: branches to `found_blk` (with `obj_ptr` defined)
-        // or `miss_blk` (if null/deleted/out-of-range page).
-        let emit_lookup_obj_ptr = |b: &mut FunctionBuilder<'_>,
-                                   obj_id: ClifVal,
-                                   miss_blk: Block|
-         -> ClifVal {
-            let check_page_blk = b.create_block();
-            let load_obj_blk = b.create_block();
-            let found_blk = b.create_block();
-
-            let id64 = b.ins().uextend(types::I64, obj_id);
-            let page_idx = b.ins().ushr_imm_u(id64, OBJ_PAGE_SHIFT);
-            let pages_len = b.use_var(obj_pages_len_var);
-            let in_pages = b.ins().icmp(IntCC::UnsignedLessThan, page_idx, pages_len);
-            b.ins().brif(in_pages, check_page_blk, &[], miss_blk, &[]);
-
-            b.switch_to_block(check_page_blk);
-            let pages_ptr = b.use_var(obj_pages_ptr_var);
-            let page_byte_off = b.ins().ishl_imm_u(page_idx, 3);
-            let page_slot_ptr = b.ins().iadd(pages_ptr, page_byte_off);
-            let page_ptr = b
-                .ins()
-                .load(ptr_ty, MemFlagsData::trusted(), page_slot_ptr, 0);
-            let page_ok = b.ins().icmp_imm_s(IntCC::NotEqual, page_ptr, 0);
-            b.ins().brif(page_ok, load_obj_blk, &[], miss_blk, &[]);
-
-            b.switch_to_block(load_obj_blk);
-            let slot_idx = b.ins().band_imm_s(id64, OBJ_PAGE_MASK);
-            let obj_byte_off = b.ins().ishl_imm_u(slot_idx, 3);
-            let obj_slot_ptr = b.ins().iadd(page_ptr, obj_byte_off);
-            let obj_ptr = b
-                .ins()
-                .load(ptr_ty, MemFlagsData::trusted(), obj_slot_ptr, 0);
-            let obj_ok = b.ins().icmp_imm_s(IntCC::NotEqual, obj_ptr, 0);
-            b.ins().brif(obj_ok, found_blk, &[], miss_blk, &[]);
-
-            b.switch_to_block(found_blk);
-            obj_ptr
-        };
-
-        // Emit inline 2-way polymorphic paged-ObjTable + VarStore numeric/null field read
-        // for both `FieldIC`-backed ops and `Op::LoadInstanceVar`.
-        let emit_read_field_inline = |b: &mut FunctionBuilder<'_>,
-                                      obj_id: ClifVal,
-                                      cache_idx: u32,
-                                      slow_kind: FieldSlowKind|
-         -> (ClifVal, ClifVal) {
-            let slow_blk = b.create_block();
-            let check_e1_blk = b.create_block();
-            let done_blk = b.create_block();
-
-            let obj_ptr = emit_lookup_obj_ptr(b, obj_id, slow_blk);
-
-            let mono_base = b.use_var(mono_caches_ptr_var);
-            let site_ptr = b
-                .ins()
-                .iadd_imm_s(mono_base, (cache_idx as i64) * site_stride);
-            let obj_layout =
-                b.ins()
-                    .load(ptr_ty, MemFlagsData::trusted(), obj_ptr, off_obj_own_layout);
-            let obj_ty = b
-                .ins()
-                .load(types::I32, MemFlagsData::trusted(), obj_ptr, off_obj_ty);
-            let obj_kind = b
-                .ins()
-                .load(types::I8, MemFlagsData::trusted(), obj_ptr, off_obj_kind);
-
-            let emit_probe_entry = |b: &mut FunctionBuilder<'_>,
-                                    cache_ptr: ClifVal,
-                                    miss_blk: Block| {
-                let cached_layout =
-                    b.ins()
-                        .load(ptr_ty, MemFlagsData::trusted(), cache_ptr, off_mc_layout);
-                let layout_eq = b.ins().icmp(IntCC::Equal, obj_layout, cached_layout);
-                let meta_blk = b.create_block();
-                b.ins().brif(layout_eq, meta_blk, &[], miss_blk, &[]);
-
-                b.switch_to_block(meta_blk);
-                let cached_ty =
-                    b.ins()
-                        .load(types::I32, MemFlagsData::trusted(), cache_ptr, off_mc_ty);
-                let ty_eq = b.ins().icmp(IntCC::Equal, obj_ty, cached_ty);
-                let cached_kind =
-                    b.ins()
-                        .load(types::I8, MemFlagsData::trusted(), cache_ptr, off_mc_kind);
-                let kind_eq = b.ins().icmp(IntCC::Equal, obj_kind, cached_kind);
-                let meta_ok = b.ins().band(ty_eq, kind_eq);
-                let mode_blk = b.create_block();
-                b.ins().brif(meta_ok, mode_blk, &[], miss_blk, &[]);
-
-                b.switch_to_block(mode_blk);
-                let mode = b
-                    .ins()
-                    .load(types::I8, MemFlagsData::trusted(), cache_ptr, off_mc_mode);
-                let is_own = b
-                    .ins()
-                    .icmp_imm_s(IntCC::Equal, mode, MONO_MODE_OWN as i64);
-                let own_blk = b.create_block();
-                let def_blk = b.create_block();
-                b.ins().brif(is_own, own_blk, &[], def_blk, &[]);
-
-                b.switch_to_block(own_blk);
-                if let Some((tag_off, num_tag, f32_off, null_tag_opt)) = val_layout {
-                    let vals_ptr =
-                        b.ins()
-                            .load(ptr_ty, MemFlagsData::trusted(), obj_ptr, off_obj_own_vals);
-                    let val_off32 = b.ins().load(
-                        types::I32,
-                        MemFlagsData::trusted(),
-                        cache_ptr,
-                        off_mc_val_off,
-                    );
-                    let val_off = b.ins().uextend(ptr_ty, val_off32);
-                    let val_ptr = b.ins().iadd(vals_ptr, val_off);
-                    let vtag = b.ins().load(
-                        types::I8,
-                        MemFlagsData::trusted(),
-                        val_ptr,
-                        tag_off as i32,
-                    );
-                    let is_num_tag = b.ins().icmp_imm_s(IntCC::Equal, vtag, num_tag as i64);
-                    let load_num_blk = b.create_block();
-                    let non_num_blk = if null_tag_opt.is_some() {
-                        b.create_block()
-                    } else {
-                        slow_blk
-                    };
-                    b.ins()
-                        .brif(is_num_tag, load_num_blk, &[], non_num_blk, &[]);
-
-                    b.switch_to_block(load_num_blk);
-                    let own_num = b.ins().load(
-                        types::F32,
-                        MemFlagsData::trusted(),
-                        val_ptr,
-                        f32_off as i32,
-                    );
-                    let o8 = b.ins().iconst(types::I8, 1);
-                    b.def_var(field_tmp_val, own_num);
-                    b.def_var(field_tmp_tag, o8);
-                    b.ins().jump(done_blk, &[]);
-
-                    if let Some(null_tag) = null_tag_opt {
-                        b.switch_to_block(non_num_blk);
-                        let is_null_tag = b.ins().icmp_imm_s(IntCC::Equal, vtag, null_tag as i64);
-                        let null_ok_blk = b.create_block();
-                        b.ins().brif(is_null_tag, null_ok_blk, &[], slow_blk, &[]);
-                        b.switch_to_block(null_ok_blk);
-                        let fz = b.ins().f32const(0.0);
-                        let z8 = b.ins().iconst(types::I8, 0);
-                        b.def_var(field_tmp_val, fz);
-                        b.def_var(field_tmp_tag, z8);
-                        b.ins().jump(done_blk, &[]);
-                    }
-                } else {
-                    b.ins().jump(slow_blk, &[]);
-                }
-
-                b.switch_to_block(def_blk);
-                let obj_defs =
-                    b.ins()
-                        .load(ptr_ty, MemFlagsData::trusted(), obj_ptr, off_obj_defaults);
-                let cached_defs =
-                    b.ins()
-                        .load(ptr_ty, MemFlagsData::trusted(), cache_ptr, off_mc_defaults);
-                let defs_eq = b.ins().icmp(IntCC::Equal, obj_defs, cached_defs);
-                let load_def_blk = b.create_block();
-                b.ins().brif(defs_eq, load_def_blk, &[], miss_blk, &[]);
-
-                b.switch_to_block(load_def_blk);
-                let is_def_num = b
-                    .ins()
-                    .icmp_imm_s(IntCC::Equal, mode, MONO_MODE_DEFAULT_NUM as i64);
-                let raw_def_num = b.ins().load(
-                    types::F32,
-                    MemFlagsData::trusted(),
-                    cache_ptr,
-                    off_mc_val_off,
-                );
-                let fz = b.ins().f32const(0.0);
-                let o8 = b.ins().iconst(types::I8, 1);
-                let z8 = b.ins().iconst(types::I8, 0);
-                let def_val = b.ins().select(is_def_num, raw_def_num, fz);
-                let def_tag = b.ins().select(is_def_num, o8, z8);
-                b.def_var(field_tmp_val, def_val);
-                b.def_var(field_tmp_tag, def_tag);
-                b.ins().jump(done_blk, &[]);
-            };
-
-            emit_probe_entry(b, site_ptr, check_e1_blk);
-
-            b.switch_to_block(check_e1_blk);
-            let e1_ptr = b.ins().iadd_imm_s(site_ptr, entry_stride);
-            emit_probe_entry(b, e1_ptr, slow_blk);
-
-            b.switch_to_block(slow_blk);
-            let out_addr = b.ins().stack_addr(ptr_ty, out_slot, 0);
-            let call = match slow_kind {
-                FieldSlowKind::FieldIC(ic) => {
-                    let ic_val = b.ins().iconst(types::I32, ic as i64);
-                    b.ins()
-                        .call(fn_read_field, &[ctx_ptr, obj_id, ic_val, out_addr])
-                }
-                FieldSlowKind::InstanceVar(si, ci) => {
-                    let si_val = b.ins().iconst(types::I32, si as i64);
-                    let ci_val = b.ins().iconst(types::I32, ci as i64);
-                    b.ins()
-                        .call(fn_read_inst, &[ctx_ptr, obj_id, si_val, ci_val, out_addr])
-                }
-            };
-            let kind_code = b.inst_results(call)[0];
-            let ok_flag = b.ins().icmp_imm_s(IntCC::NotEqual, kind_code, 0);
-            let slow_ok_blk = b.create_block();
-            b.ins().brif(ok_flag, slow_ok_blk, &[], bailout_block, &[]);
-
-            b.switch_to_block(slow_ok_blk);
-            let is_num = b.ins().icmp_imm_s(IntCC::Equal, kind_code, 1);
-            let slow_num = b
-                .ins()
-                .load(types::F32, MemFlagsData::trusted(), out_addr, 0);
-            let fz = b.ins().f32const(0.0);
-            let o8 = b.ins().iconst(types::I8, 1);
-            let z8 = b.ins().iconst(types::I8, 0);
-            let sval = b.ins().select(is_num, slow_num, fz);
-            let stag = b.ins().select(is_num, o8, z8);
-            b.def_var(field_tmp_val, sval);
-            b.def_var(field_tmp_tag, stag);
-            b.ins().jump(done_blk, &[]);
-
-            b.switch_to_block(done_blk);
-            (b.use_var(field_tmp_val), b.use_var(field_tmp_tag))
-        };
-
-        // Emit inline turf `x`/`y`/`z` read, falling back to `jit_read_coord_field` for
-        // movable atoms, areas, and plain datums.
-        let emit_read_coord_inline =
-            |b: &mut FunctionBuilder<'_>, obj_id: ClifVal, coord_idx: u32| -> (ClifVal, ClifVal) {
-                let slow_blk = b.create_block();
-                let turf_blk = b.create_block();
-                let done_blk = b.create_block();
-
-                let obj_ptr = emit_lookup_obj_ptr(b, obj_id, slow_blk);
-                let obj_kind = b
-                    .ins()
-                    .load(types::I8, MemFlagsData::trusted(), obj_ptr, off_obj_kind);
-                let is_turf = b
-                    .ins()
-                    .icmp_imm_s(IntCC::Equal, obj_kind, Kind::Turf as i64);
-                b.ins().brif(is_turf, turf_blk, &[], slow_blk, &[]);
-
-                b.switch_to_block(turf_blk);
-                let coord_i32 = b.ins().load(
-                    types::I32,
-                    MemFlagsData::trusted(),
-                    obj_ptr,
-                    off_obj_xyz + (coord_idx as i32) * 4,
-                );
-                let coord_f32 = b.ins().fcvt_from_sint(types::F32, coord_i32);
-                let o8 = b.ins().iconst(types::I8, 1);
-                b.def_var(field_tmp_val, coord_f32);
-                b.def_var(field_tmp_tag, o8);
-                b.ins().jump(done_blk, &[]);
-
-                b.switch_to_block(slow_blk);
-                let c_val = b.ins().iconst(types::I32, coord_idx as i64);
-                let out_addr = b.ins().stack_addr(ptr_ty, out_slot, 0);
-                let call = b
-                    .ins()
-                    .call(fn_read_coord, &[ctx_ptr, obj_id, c_val, out_addr]);
-                let kind_code = b.inst_results(call)[0];
-                let ok_flag = b.ins().icmp_imm_s(IntCC::NotEqual, kind_code, 0);
-                let slow_ok_blk = b.create_block();
-                b.ins().brif(ok_flag, slow_ok_blk, &[], bailout_block, &[]);
-
-                b.switch_to_block(slow_ok_blk);
-                let is_num = b.ins().icmp_imm_s(IntCC::Equal, kind_code, 1);
-                let slow_num = b
-                    .ins()
-                    .load(types::F32, MemFlagsData::trusted(), out_addr, 0);
-                let fz = b.ins().f32const(0.0);
-                let o8 = b.ins().iconst(types::I8, 1);
-                let z8 = b.ins().iconst(types::I8, 0);
-                let sval = b.ins().select(is_num, slow_num, fz);
-                let stag = b.ins().select(is_num, o8, z8);
-                b.def_var(field_tmp_val, sval);
-                b.def_var(field_tmp_tag, stag);
-                b.ins().jump(done_blk, &[]);
-
-                b.switch_to_block(done_blk);
-                (b.use_var(field_tmp_val), b.use_var(field_tmp_tag))
-            };
-
-        // Emit inline `istype(obj_id, expected_ty)` with fast exact-type check + subtype helper.
-        let emit_istype_obj_path =
-            |b: &mut FunctionBuilder<'_>, obj_id: ClifVal, expected_ty: u32| -> ClifVal {
-                let done_blk = b.create_block();
-                let check_blk = b.create_block();
-                let slow_blk = b.create_block();
-                let fz = b.ins().f32const(0.0);
-                let f1 = b.ins().f32const(1.0);
-                b.def_var(field_tmp_val, fz);
-
-                let is_null = b
-                    .ins()
-                    .icmp_imm_s(IntCC::Equal, obj_id, NULL_OBJ_ID as i64);
-                b.ins().brif(is_null, done_blk, &[], check_blk, &[]);
-
-                b.switch_to_block(check_blk);
-                let obj_ptr = emit_lookup_obj_ptr(b, obj_id, slow_blk);
-                let obj_kind = b
-                    .ins()
-                    .load(types::I8, MemFlagsData::trusted(), obj_ptr, off_obj_kind);
-                let is_app = b
-                    .ins()
-                    .icmp_imm_s(IntCC::Equal, obj_kind, Kind::Appearance as i64);
-                let not_app_blk = b.create_block();
-                b.ins().brif(is_app, done_blk, &[], not_app_blk, &[]);
-
-                b.switch_to_block(not_app_blk);
-                if ty_dm_filter_idx != Some(expected_ty) {
-                    let obj_ty = b
-                        .ins()
-                        .load(types::I32, MemFlagsData::trusted(), obj_ptr, off_obj_ty);
-                    let exact = b.ins().icmp_imm_s(IntCC::Equal, obj_ty, expected_ty as i64);
-                    let hit_blk = b.create_block();
-                    b.ins().brif(exact, hit_blk, &[], slow_blk, &[]);
-
-                    b.switch_to_block(hit_blk);
-                    b.def_var(field_tmp_val, f1);
-                    b.ins().jump(done_blk, &[]);
-                } else {
-                    b.ins().jump(slow_blk, &[]);
-                }
-
-                b.switch_to_block(slow_blk);
-                let ty_val = b.ins().iconst(types::I32, expected_ty as i64);
-                let call = b.ins().call(fn_istype_obj, &[ctx_ptr, obj_id, ty_val]);
-                let res = b.inst_results(call)[0];
-                let hit = b.ins().icmp_imm_s(IntCC::NotEqual, res, 0);
-                let out = b.ins().select(hit, f1, fz);
-                b.def_var(field_tmp_val, out);
-                b.ins().jump(done_blk, &[]);
-
-                b.switch_to_block(done_blk);
-                b.use_var(field_tmp_val)
-            };
-
-        let emit_istype_list_path =
-            |b: &mut FunctionBuilder<'_>, list_ptr: ClifVal, expected_ty: u32| -> ClifVal {
-                let ty_val = b.ins().iconst(types::I32, expected_ty as i64);
-                let call = b.ins().call(fn_istype_list, &[ctx_ptr, list_ptr, ty_val]);
-                let res = b.inst_results(call)[0];
-                let bad = b.ins().icmp_imm_s(IntCC::SignedLessThan, res, 0);
-                let ok_blk = b.create_block();
-                b.ins().brif(bad, bailout_block, &[], ok_blk, &[]);
-                b.switch_to_block(ok_blk);
-                let hit = b.ins().icmp_imm_s(IntCC::NotEqual, res, 0);
-                let f1 = b.ins().f32const(1.0);
-                let f0 = b.ins().f32const(0.0);
-                b.ins().select(hit, f1, f0)
-            };
-
-        // Emit inline ObjTable kind lookup (`Kind as i32`, or `-1` if null/deleted).
-        let emit_load_obj_kind = |b: &mut FunctionBuilder<'_>, obj_id: ClifVal| -> ClifVal {
-            let done_blk = b.create_block();
-            let check_blk = b.create_block();
-            let slow_blk = b.create_block();
-            let neg1 = b.ins().iconst(types::I32, -1);
-            b.def_var(tmp_i32_var, neg1);
-
-            let is_null = b
-                .ins()
-                .icmp_imm_s(IntCC::Equal, obj_id, NULL_OBJ_ID as i64);
-            b.ins().brif(is_null, done_blk, &[], check_blk, &[]);
-
-            b.switch_to_block(check_blk);
-            let obj_ptr = emit_lookup_obj_ptr(b, obj_id, slow_blk);
-            let k8 = b
-                .ins()
-                .load(types::I8, MemFlagsData::trusted(), obj_ptr, off_obj_kind);
-            let k32 = b.ins().uextend(types::I32, k8);
-            b.def_var(tmp_i32_var, k32);
-            b.ins().jump(done_blk, &[]);
-
-            b.switch_to_block(slow_blk);
-            let call = b.ins().call(fn_obj_kind, &[ctx_ptr, obj_id]);
-            let sk = b.inst_results(call)[0];
-            b.def_var(tmp_i32_var, sk);
-            b.ins().jump(done_blk, &[]);
-
-            b.switch_to_block(done_blk);
-            b.use_var(tmp_i32_var)
-        };
-
-        // Emit exact BYOND 24-bit bitwise op for two `f32` operands (bails on out-of-i32 saturation).
-        let emit_bit_binop =
-            |b: &mut FunctionBuilder<'_>, op_kind: Op, a: ClifVal, r: ClifVal| -> ClifVal {
-                let shift = matches!(op_kind, Op::LShift | Op::RShift);
-                let ia64 = b.ins().fcvt_to_sint_sat(types::I64, a);
-                let ib64 = b.ins().fcvt_to_sint_sat(types::I64, r);
-                let mut biased = b.ins().iadd_imm_s(ia64, 1 << 31);
-                if !shift {
-                    let biased_r = b.ins().iadd_imm_s(ib64, 1 << 31);
-                    biased = b.ins().bor(biased, biased_r);
-                }
-                let out_of_range = b.ins().ushr_imm_u(biased, 32);
-                let cont = b.create_block();
-                b.ins().brif(out_of_range, bailout_block, &[], cont, &[]);
-                b.switch_to_block(cont);
-                let ia = b.ins().ireduce(types::I32, ia64);
-                let ia = b.ins().band_imm_s(ia, 0xFF_FFFF);
-                let res = if shift {
-                    let fz = b.ins().f32const(0.0);
-                    let f_u32_max = b.ins().f32const(u32::MAX as f32);
-                    let gt_zero = b.ins().fcmp(FloatCC::GreaterThan, r, fz);
-                    let le_max = b.ins().fcmp(FloatCC::LessThanOrEqual, r, f_u32_max);
-                    let ib32 = b.ins().ireduce(types::I32, ib64);
-                    let mod32 = b.ins().band_imm_s(ib32, 31);
-                    let c31 = b.ins().iconst(types::I32, 31);
-                    let c0 = b.ins().iconst(types::I32, 0);
-                    let pos_count = b.ins().select(le_max, mod32, c31);
-                    let count = b.ins().select(gt_zero, pos_count, c0);
-                    if matches!(op_kind, Op::LShift) {
-                        let sh = b.ins().ishl(ia, count);
-                        b.ins().band_imm_s(sh, 0xFF_FFFF)
-                    } else {
-                        b.ins().sshr(ia, count)
-                    }
-                } else {
-                    let ib = b.ins().ireduce(types::I32, ib64);
-                    let ib = b.ins().band_imm_s(ib, 0xFF_FFFF);
-                    match op_kind {
-                        Op::BitAnd => b.ins().band(ia, ib),
-                        Op::BitOr => b.ins().bor(ia, ib),
-                        _ => b.ins().bxor(ia, ib),
-                    }
-                };
-                b.ins().fcvt_from_sint(types::F32, res)
-            };
-
-        let emit_int24 = |b: &mut FunctionBuilder<'_>, v: ClifVal| -> ClifVal {
-            let i64v = b.ins().fcvt_to_sint_sat(types::I64, v);
-            let biased = b.ins().iadd_imm_s(i64v, 1 << 31);
-            let out_of_range = b.ins().ushr_imm_u(biased, 32);
-            let cont = b.create_block();
-            b.ins().brif(out_of_range, bailout_block, &[], cont, &[]);
-            b.switch_to_block(cont);
-            let i32v = b.ins().ireduce(types::I32, i64v);
-            let masked = b.ins().band_imm_s(i32v, 0xFF_FFFF);
-            b.ins().fcvt_from_sint(types::F32, masked)
-        };
-
         let emit_stack_truthy =
-            |b: &mut FunctionBuilder<'_>, d: usize, kind: ValKind| -> ClifVal {
+            |b: &mut &mut FunctionBuilder<'_>, d: usize, kind: ValKind| -> ClifVal {
                 match kind {
                     ValKind::Null => b.ins().iconst(types::I8, 0),
                     ValKind::Path(_) => b.ins().iconst(types::I8, 1),
@@ -4048,7 +6166,7 @@ fn compile_to_native(engine: &mut JitEngine, vm: &Vm, cp: &CProc) -> Option<Box<
                 }
             };
 
-        let emit_dm_eq_values = |b: &mut FunctionBuilder<'_>,
+        let emit_dm_eq_values = |b: &mut &mut FunctionBuilder<'_>,
                                  ld: usize,
                                  lk: ValKind,
                                  rd: usize,
@@ -4146,6 +6264,44 @@ fn compile_to_native(engine: &mut JitEngine, vm: &Vm, cp: &CProc) -> Option<Box<
             }
         };
 
+        let resolve_target = |b: &mut &mut FunctionBuilder<'_>,
+                              exit_mode: &mut ExitMode<'_>,
+                              target: usize|
+         -> Block {
+            match exit_mode {
+                ExitMode::Osr(osr) => {
+                    if target < osr.header_pc || target > osr.latch_pc {
+                        osr.normal_exit(b, target)
+                    } else if analyzed.cold_exits[target] {
+                        osr.cold_exit(b, target)
+                    } else {
+                        pc_blocks[target].unwrap()
+                    }
+                }
+                _ => pc_blocks[target].unwrap(),
+            }
+        };
+
+        let mark_slot_dirty =
+            |b: &mut &mut FunctionBuilder<'_>, exit_mode: &ExitMode<'_>, idx: usize| {
+                if let ExitMode::Osr(osr) = exit_mode {
+                    let cur = b.use_var(osr.dirty_slots_var);
+                    let bit = b.ins().iconst(types::I64, (1u64 << idx) as i64);
+                    let next = b.ins().bor(cur, bit);
+                    b.def_var(osr.dirty_slots_var, next);
+                }
+            };
+
+        let body_mode_for_bail = match &exit_mode {
+            ExitMode::WholeProc { .. } => BodyMode::WholeProc,
+            ExitMode::Inlined { .. } => BodyMode::Inlined { depth: 1 },
+            ExitMode::Osr(osr) => BodyMode::Osr {
+                header_pc: osr.header_pc,
+                latch_pc: osr.latch_pc,
+                entry_rdepth: usize::from(analyzed.needs_outer_range),
+            },
+        };
+
         // --- Translate reachable bytecode blocks ---
         let mut terminated = true;
         for pc in 0..n {
@@ -4169,37 +6325,57 @@ fn compile_to_native(engine: &mut JitEngine, vm: &Vm, cp: &CProc) -> Option<Box<
             let swdepth = entry_st.switch_stack.len();
             let next_pc = pc + 1;
 
-            let push_num = |b: &mut FunctionBuilder<'_>, d: usize, v: ClifVal| {
+            let bailout_block = match &mut exit_mode {
+                ExitMode::WholeProc { bailout_blk } => *bailout_blk,
+                ExitMode::Inlined { fail_blk, .. } => *fail_blk,
+                ExitMode::Osr(osr) => {
+                    if op_can_bail(op, pc, entry_st, analyzed.declared_types[pc], body_mode_for_bail)
+                    {
+                        osr.guard_exit(b, entry_st.clean_pc)
+                    } else {
+                        osr.common_exit_blk
+                    }
+                }
+            };
+
+            let push_num = |b: &mut &mut FunctionBuilder<'_>, d: usize, v: ClifVal| {
                 let o8 = b.ins().iconst(types::I8, 1);
                 b.def_var(stack_val[d], v);
                 b.def_var(stack_tag[d], o8);
             };
-            let push_val_tag = |b: &mut FunctionBuilder<'_>, d: usize, v: ClifVal, t: ClifVal| {
-                b.def_var(stack_val[d], v);
-                b.def_var(stack_tag[d], t);
-            };
-            let read_num_or_null = |b: &mut FunctionBuilder<'_>, d: usize, k: ValKind| -> (ClifVal, ClifVal) {
+            let push_val_tag =
+                |b: &mut &mut FunctionBuilder<'_>, d: usize, v: ClifVal, t: ClifVal| {
+                    b.def_var(stack_val[d], v);
+                    b.def_var(stack_tag[d], t);
+                };
+            let read_num_or_null = |b: &mut &mut FunctionBuilder<'_>,
+                                    d: usize,
+                                    k: ValKind|
+             -> (ClifVal, ClifVal) {
                 match k {
                     ValKind::Null => (b.ins().f32const(0.0), b.ins().iconst(types::I8, 0)),
                     _ => (b.use_var(stack_val[d]), b.use_var(stack_tag[d])),
                 }
             };
-            let read_obj_or_null = |b: &mut FunctionBuilder<'_>, d: usize, k: ValKind| -> ClifVal {
-                match k {
-                    ValKind::Null => b.ins().iconst(types::I32, NULL_OBJ_ID as i64),
-                    _ => b.use_var(stack_obj[d]),
-                }
-            };
-            let read_list_or_null = |b: &mut FunctionBuilder<'_>, d: usize, k: ValKind| -> ClifVal {
-                match k {
-                    ValKind::Null => b.ins().iconst(ptr_ty, 0),
-                    _ => b.use_var(stack_list[d]),
-                }
-            };
+            let read_obj_or_null =
+                |b: &mut &mut FunctionBuilder<'_>, d: usize, k: ValKind| -> ClifVal {
+                    match k {
+                        ValKind::Null => b.ins().iconst(types::I32, NULL_OBJ_ID as i64),
+                        _ => b.use_var(stack_obj[d]),
+                    }
+                };
+            let read_list_or_null =
+                |b: &mut &mut FunctionBuilder<'_>, d: usize, k: ValKind| -> ClifVal {
+                    match k {
+                        ValKind::Null => b.ins().iconst(ptr_ty, 0),
+                        _ => b.use_var(stack_list[d]),
+                    }
+                };
 
             match op {
                 Op::SavefileCheck(not_sf_pc) => {
-                    b.ins().jump(pc_blocks[not_sf_pc as usize].unwrap(), &[]);
+                    let target_blk = resolve_target(&mut b, &mut exit_mode, not_sf_pc as usize);
+                    b.ins().jump(target_blk, &[]);
                     terminated = true;
                 }
                 Op::LoadNull => {
@@ -4218,13 +6394,13 @@ fn compile_to_native(engine: &mut JitEngine, vm: &Vm, cp: &CProc) -> Option<Box<
                     _ => unreachable!(),
                 },
                 Op::LoadSrc => {
-                    let id = b.use_var(src_obj_var);
-                    b.def_var(stack_obj[sp], id);
+                    b.def_var(stack_obj[sp], src_obj_val);
                 }
                 Op::LoadGlobal(si) => {
-                    let si_val = b.ins().iconst(types::I32, si as i64);
+                    let sym_raw = cp.syms[si as usize].0 .0;
+                    let sym_val = b.ins().iconst(types::I32, sym_raw as i64);
                     let out_addr = b.ins().stack_addr(ptr_ty, out_slot, 0);
-                    let call = b.ins().call(fn_read_global, &[ctx_ptr, si_val, out_addr]);
+                    let call = b.ins().call(fn_read_global, &[ctx_ptr, sym_val, out_addr]);
                     let kind_code = b.inst_results(call)[0];
                     let ok_flag = b.ins().icmp_imm_s(IntCC::NotEqual, kind_code, 0);
                     let cont = b.create_block();
@@ -4278,6 +6454,7 @@ fn compile_to_native(engine: &mut JitEngine, vm: &Vm, cp: &CProc) -> Option<Box<
                             let (v, t) = read_num_or_null(&mut b, sp - 1, src_k);
                             b.def_var(slot_val[idx], v);
                             b.def_var(slot_tag[idx], t);
+                            mark_slot_dirty(&mut b, &exit_mode, idx);
                         }
                         SLOT_KIND_OBJ => {
                             let id = read_obj_or_null(&mut b, sp - 1, src_k);
@@ -4298,6 +6475,7 @@ fn compile_to_native(engine: &mut JitEngine, vm: &Vm, cp: &CProc) -> Option<Box<
                     let step = b.ins().f32const(if delta > 0 { 1.0 } else { -1.0 });
                     let new_v = b.ins().fadd(old, step);
                     b.def_var(slot_val[idx], new_v);
+                    mark_slot_dirty(&mut b, &exit_mode, idx);
                     if matches!(op, Op::IncrSlot(..)) {
                         push_num(&mut b, sp, if delta.abs() == 1 { new_v } else { old });
                     }
@@ -4313,6 +6491,7 @@ fn compile_to_native(engine: &mut JitEngine, vm: &Vm, cp: &CProc) -> Option<Box<
                     let o8 = b.ins().iconst(types::I8, 1);
                     b.def_var(slot_val[idx], res);
                     b.def_var(slot_tag[idx], o8);
+                    mark_slot_dirty(&mut b, &exit_mode, idx);
                 }
                 Op::SlotAddNum(s) | Op::SlotSubNum(s) => {
                     let idx = s as usize;
@@ -4333,6 +6512,7 @@ fn compile_to_native(engine: &mut JitEngine, vm: &Vm, cp: &CProc) -> Option<Box<
                     let o8 = b.ins().iconst(types::I8, 1);
                     b.def_var(slot_val[idx], res);
                     b.def_var(slot_tag[idx], o8);
+                    mark_slot_dirty(&mut b, &exit_mode, idx);
                 }
                 Op::SlotCompound(packed) => {
                     let (idx, aop) = unpack_slot_op(packed);
@@ -4402,7 +6582,7 @@ fn compile_to_native(engine: &mut JitEngine, vm: &Vm, cp: &CProc) -> Option<Box<
                             let done_blk = b.create_block();
                             b.ins().brif(both_num, num_blk, &[], null_blk, &[]);
                             b.switch_to_block(num_blk);
-                            let r = emit_bit_binop(&mut b, Op::BitAnd, old, rv);
+                            let r = self.emit_bit_binop(b, Op::BitAnd, old, rv, bailout_block);
                             b.def_var(field_tmp_val, r);
                             b.ins().jump(done_blk, &[]);
                             b.switch_to_block(null_blk);
@@ -4435,12 +6615,12 @@ fn compile_to_native(engine: &mut JitEngine, vm: &Vm, cp: &CProc) -> Option<Box<
                             } else {
                                 Op::BitXor
                             };
-                            let r = emit_bit_binop(&mut b, bop, old, rv);
+                            let r = self.emit_bit_binop(b, bop, old, rv, bailout_block);
                             b.def_var(field_tmp_val, r);
                             b.ins().jump(done_blk, &[]);
 
                             b.switch_to_block(l_null_blk);
-                            let r_int = emit_int24(&mut b, rv);
+                            let r_int = self.emit_int24(b, rv, bailout_block);
                             let nres = b.ins().select(r_is_num, r_int, fz);
                             b.def_var(field_tmp_val, nres);
                             b.ins().jump(done_blk, &[]);
@@ -4460,11 +6640,16 @@ fn compile_to_native(engine: &mut JitEngine, vm: &Vm, cp: &CProc) -> Option<Box<
                     };
                     b.def_var(slot_val[idx], res_v);
                     b.def_var(slot_tag[idx], res_t);
+                    mark_slot_dirty(&mut b, &exit_mode, idx);
                     push_val_tag(&mut b, sp - 1, res_v, res_t);
                 }
 
                 Op::Pop | Op::PopStmtEnd | Op::KeepExprRoot | Op::StmtEnd => {}
-                Op::Stmt(_) | Op::NextStmt(_) | Op::PopNextStmt(_) => {
+                Op::Stmt(loc) | Op::NextStmt(loc) | Op::PopNextStmt(loc) => {
+                    if let ExitMode::Osr(osr) = &exit_mode {
+                        let loc_v = b.ins().iconst(types::I32, loc as i64);
+                        b.def_var(osr.cur_loc_var, loc_v);
+                    }
                     let cur_b = b.use_var(budget_var);
                     let inc_b = b.ins().iadd_imm_s(cur_b, 1);
                     b.def_var(budget_var, inc_b);
@@ -4491,23 +6676,24 @@ fn compile_to_native(engine: &mut JitEngine, vm: &Vm, cp: &CProc) -> Option<Box<
                         match analyzed.field_kinds[pc] {
                             FIELD_KIND_NUM => {
                                 let (lv, lt) = if let Some(ci) = coord_index_for_sym(sym) {
-                                    emit_read_coord_inline(&mut b, obj_id, ci)
+                                    self.emit_read_coord_inline(b, obj_id, ci, bailout_block)
                                 } else {
-                                    emit_read_field_inline(
-                                        &mut b,
+                                    self.emit_read_field_inline(
+                                        b,
                                         obj_id,
-                                        ic,
-                                        FieldSlowKind::FieldIC(ic),
+                                        sym,
+                                        analyzed.mono_cache_slots[pc],
+                                        bailout_block,
                                     )
                                 };
                                 push_val_tag(&mut b, sp, lv, lt);
                             }
                             FIELD_KIND_OBJ => {
-                                let ic_val = b.ins().iconst(types::I32, ic as i64);
+                                let sym_val = b.ins().iconst(types::I32, sym.0 as i64);
                                 let out_addr = b.ins().stack_addr(ptr_ty, out_slot, 0);
                                 let call = b.ins().call(
                                     fn_read_obj_field,
-                                    &[ctx_ptr, obj_id, ic_val, out_addr],
+                                    &[ctx_ptr, obj_id, sym_val, out_addr],
                                 );
                                 let ok = b.inst_results(call)[0];
                                 let ok_flag = b.ins().icmp_imm_s(IntCC::NotEqual, ok, 0);
@@ -4519,11 +6705,11 @@ fn compile_to_native(engine: &mut JitEngine, vm: &Vm, cp: &CProc) -> Option<Box<
                                 b.def_var(stack_obj[sp], loaded);
                             }
                             FIELD_KIND_LIST => {
-                                let ic_val = b.ins().iconst(types::I32, ic as i64);
+                                let sym_val = b.ins().iconst(types::I32, sym.0 as i64);
                                 let out_addr = b.ins().stack_addr(ptr_ty, out_slot, 0);
                                 let call = b.ins().call(
                                     fn_read_list_field,
-                                    &[ctx_ptr, obj_id, ic_val, out_addr],
+                                    &[ctx_ptr, obj_id, sym_val, out_addr],
                                 );
                                 let ok = b.inst_results(call)[0];
                                 let ok_flag = b.ins().icmp_imm_s(IntCC::NotEqual, ok, 0);
@@ -4545,37 +6731,44 @@ fn compile_to_native(engine: &mut JitEngine, vm: &Vm, cp: &CProc) -> Option<Box<
                     let obj_id = b.use_var(slot_obj[idx]);
                     let sym = cp.field_ics.read(ic as usize, |x| x.sym);
                     let (loaded_v, loaded_t) = if let Some(ci) = coord_index_for_sym(sym) {
-                        emit_read_coord_inline(&mut b, obj_id, ci)
+                        self.emit_read_coord_inline(b, obj_id, ci, bailout_block)
                     } else {
-                        emit_read_field_inline(&mut b, obj_id, ic, FieldSlowKind::FieldIC(ic))
+                        self.emit_read_field_inline(
+                            b,
+                            obj_id,
+                            sym,
+                            analyzed.mono_cache_slots[pc],
+                            bailout_block,
+                        )
                     };
                     require_num(&mut b, loaded_t, bailout_block);
                     let sum = b.ins().fadd(top_v, loaded_v);
                     push_num(&mut b, sp - 1, sum);
                 }
                 Op::LoadSelfField(ic) => {
-                    let obj_id = b.use_var(src_obj_var);
+                    let obj_id = src_obj_val;
                     let sym = cp.field_ics.read(ic as usize, |x| x.sym);
                     match analyzed.field_kinds[pc] {
                         FIELD_KIND_NUM => {
                             let (lv, lt) = if let Some(ci) = coord_index_for_sym(sym) {
-                                emit_read_coord_inline(&mut b, obj_id, ci)
+                                self.emit_read_coord_inline(b, obj_id, ci, bailout_block)
                             } else {
-                                emit_read_field_inline(
-                                    &mut b,
+                                self.emit_read_field_inline(
+                                    b,
                                     obj_id,
-                                    ic,
-                                    FieldSlowKind::FieldIC(ic),
+                                    sym,
+                                    analyzed.mono_cache_slots[pc],
+                                    bailout_block,
                                 )
                             };
                             push_val_tag(&mut b, sp, lv, lt);
                         }
                         FIELD_KIND_OBJ => {
-                            let ic_val = b.ins().iconst(types::I32, ic as i64);
+                            let sym_val = b.ins().iconst(types::I32, sym.0 as i64);
                             let out_addr = b.ins().stack_addr(ptr_ty, out_slot, 0);
                             let call = b.ins().call(
                                 fn_read_obj_field,
-                                &[ctx_ptr, obj_id, ic_val, out_addr],
+                                &[ctx_ptr, obj_id, sym_val, out_addr],
                             );
                             let ok = b.inst_results(call)[0];
                             let ok_flag = b.ins().icmp_imm_s(IntCC::NotEqual, ok, 0);
@@ -4587,11 +6780,11 @@ fn compile_to_native(engine: &mut JitEngine, vm: &Vm, cp: &CProc) -> Option<Box<
                             b.def_var(stack_obj[sp], loaded);
                         }
                         FIELD_KIND_LIST => {
-                            let ic_val = b.ins().iconst(types::I32, ic as i64);
+                            let sym_val = b.ins().iconst(types::I32, sym.0 as i64);
                             let out_addr = b.ins().stack_addr(ptr_ty, out_slot, 0);
                             let call = b.ins().call(
                                 fn_read_list_field,
-                                &[ctx_ptr, obj_id, ic_val, out_addr],
+                                &[ctx_ptr, obj_id, sym_val, out_addr],
                             );
                             let ok = b.inst_results(call)[0];
                             let ok_flag = b.ins().icmp_imm_s(IntCC::NotEqual, ok, 0);
@@ -4606,24 +6799,21 @@ fn compile_to_native(engine: &mut JitEngine, vm: &Vm, cp: &CProc) -> Option<Box<
                     }
                 }
                 Op::LoadInstanceVar(si) => {
-                    let obj_id = b.use_var(src_obj_var);
+                    let obj_id = src_obj_val;
+                    let sym = cp.syms[si as usize].0;
                     match analyzed.field_kinds[pc] {
                         FIELD_KIND_NUM => {
-                            let cache_idx = analyzed.inst_cache_slots[pc];
-                            let (lv, lt) = emit_read_field_inline(
-                                &mut b,
-                                obj_id,
-                                cache_idx,
-                                FieldSlowKind::InstanceVar(si, cache_idx),
-                            );
+                            let cache_idx = analyzed.mono_cache_slots[pc];
+                            let (lv, lt) =
+                                self.emit_read_field_inline(b, obj_id, sym, cache_idx, bailout_block);
                             push_val_tag(&mut b, sp, lv, lt);
                         }
                         FIELD_KIND_OBJ => {
-                            let si_val = b.ins().iconst(types::I32, si as i64);
+                            let sym_val = b.ins().iconst(types::I32, sym.0 as i64);
                             let out_addr = b.ins().stack_addr(ptr_ty, out_slot, 0);
                             let call = b.ins().call(
-                                fn_read_inst_obj,
-                                &[ctx_ptr, obj_id, si_val, out_addr],
+                                fn_read_obj_field,
+                                &[ctx_ptr, obj_id, sym_val, out_addr],
                             );
                             let ok = b.inst_results(call)[0];
                             let ok_flag = b.ins().icmp_imm_s(IntCC::NotEqual, ok, 0);
@@ -4635,11 +6825,11 @@ fn compile_to_native(engine: &mut JitEngine, vm: &Vm, cp: &CProc) -> Option<Box<
                             b.def_var(stack_obj[sp], loaded);
                         }
                         FIELD_KIND_LIST => {
-                            let si_val = b.ins().iconst(types::I32, si as i64);
+                            let sym_val = b.ins().iconst(types::I32, sym.0 as i64);
                             let out_addr = b.ins().stack_addr(ptr_ty, out_slot, 0);
                             let call = b.ins().call(
-                                fn_read_inst_list,
-                                &[ctx_ptr, obj_id, si_val, out_addr],
+                                fn_read_list_field,
+                                &[ctx_ptr, obj_id, sym_val, out_addr],
                             );
                             let ok = b.inst_results(call)[0];
                             let ok_flag = b.ins().icmp_imm_s(IntCC::NotEqual, ok, 0);
@@ -4677,23 +6867,24 @@ fn compile_to_native(engine: &mut JitEngine, vm: &Vm, cp: &CProc) -> Option<Box<
                         match analyzed.field_kinds[pc] {
                             FIELD_KIND_NUM => {
                                 let (lv, lt) = if let Some(ci) = coord_index_for_sym(sym) {
-                                    emit_read_coord_inline(&mut b, obj_id, ci)
+                                    self.emit_read_coord_inline(b, obj_id, ci, bailout_block)
                                 } else {
-                                    emit_read_field_inline(
-                                        &mut b,
+                                    self.emit_read_field_inline(
+                                        b,
                                         obj_id,
-                                        ic,
-                                        FieldSlowKind::FieldIC(ic),
+                                        sym,
+                                        analyzed.mono_cache_slots[pc],
+                                        bailout_block,
                                     )
                                 };
                                 push_val_tag(&mut b, sp - 1, lv, lt);
                             }
                             FIELD_KIND_OBJ => {
-                                let ic_val = b.ins().iconst(types::I32, ic as i64);
+                                let sym_val = b.ins().iconst(types::I32, sym.0 as i64);
                                 let out_addr = b.ins().stack_addr(ptr_ty, out_slot, 0);
                                 let call = b.ins().call(
                                     fn_read_obj_field,
-                                    &[ctx_ptr, obj_id, ic_val, out_addr],
+                                    &[ctx_ptr, obj_id, sym_val, out_addr],
                                 );
                                 let ok = b.inst_results(call)[0];
                                 let ok_flag = b.ins().icmp_imm_s(IntCC::NotEqual, ok, 0);
@@ -4705,11 +6896,11 @@ fn compile_to_native(engine: &mut JitEngine, vm: &Vm, cp: &CProc) -> Option<Box<
                                 b.def_var(stack_obj[sp - 1], loaded);
                             }
                             FIELD_KIND_LIST => {
-                                let ic_val = b.ins().iconst(types::I32, ic as i64);
+                                let sym_val = b.ins().iconst(types::I32, sym.0 as i64);
                                 let out_addr = b.ins().stack_addr(ptr_ty, out_slot, 0);
                                 let call = b.ins().call(
                                     fn_read_list_field,
-                                    &[ctx_ptr, obj_id, ic_val, out_addr],
+                                    &[ctx_ptr, obj_id, sym_val, out_addr],
                                 );
                                 let ok = b.inst_results(call)[0];
                                 let ok_flag = b.ins().icmp_imm_s(IntCC::NotEqual, ok, 0);
@@ -4722,6 +6913,232 @@ fn compile_to_native(engine: &mut JitEngine, vm: &Vm, cp: &CProc) -> Option<Box<
                             }
                             _ => unreachable!(),
                         }
+                    }
+                }
+                // Expansion A1: Side-effect-safe pure-data numeric field writes
+                Op::StoreSelfField(ic) => {
+                    let sym = cp.field_ics.read(ic as usize, |x| x.sym);
+                    let (rv, rt) = read_num_or_null(&mut b, sp - 1, entry_st.stack[sp - 1]);
+                    let _ = self.emit_write_field_inline(
+                        b,
+                        src_obj_val,
+                        sym,
+                        analyzed.mono_cache_slots[pc],
+                        AssignOp::Assign,
+                        rv,
+                        rt,
+                        bailout_block,
+                    );
+                }
+                Op::SelfFieldCompound(ic16, aop) | Op::SelfFieldCompoundPop(ic16, aop) => {
+                    let sym = cp.field_ics.read(ic16 as usize, |x| x.sym);
+                    let (rv, rt) = read_num_or_null(&mut b, sp - 1, entry_st.stack[sp - 1]);
+                    let new_v = self.emit_write_field_inline(
+                        b,
+                        src_obj_val,
+                        sym,
+                        analyzed.mono_cache_slots[pc],
+                        aop,
+                        rv,
+                        rt,
+                        bailout_block,
+                    );
+                    if matches!(op, Op::SelfFieldCompound(_, _)) {
+                        push_num(&mut b, sp - 1, new_v);
+                    }
+                }
+                Op::SetField(ic) | Op::SetFieldPop(ic) => {
+                    let sym = cp.field_ics.read(ic as usize, |x| x.sym);
+                    let obj_id = read_obj_or_null(&mut b, sp - 1, entry_st.stack[sp - 1]);
+                    let (rv, rt) = read_num_or_null(&mut b, sp - 2, entry_st.stack[sp - 2]);
+                    let new_v = self.emit_write_field_inline(
+                        b,
+                        obj_id,
+                        sym,
+                        analyzed.mono_cache_slots[pc],
+                        AssignOp::Assign,
+                        rv,
+                        rt,
+                        bailout_block,
+                    );
+                    if matches!(op, Op::SetField(_)) {
+                        push_num(&mut b, sp - 2, new_v);
+                    }
+                }
+                Op::FieldCompound(packed) => {
+                    let (ic_idx, aop) = unpack_slot_op(packed);
+                    let sym = cp.field_ics.read(ic_idx, |x| x.sym);
+                    let obj_id = read_obj_or_null(&mut b, sp - 1, entry_st.stack[sp - 1]);
+                    let (rv, rt) = read_num_or_null(&mut b, sp - 2, entry_st.stack[sp - 2]);
+                    let new_v = self.emit_write_field_inline(
+                        b,
+                        obj_id,
+                        sym,
+                        analyzed.mono_cache_slots[pc],
+                        aop,
+                        rv,
+                        rt,
+                        bailout_block,
+                    );
+                    push_num(&mut b, sp - 2, new_v);
+                }
+
+                // Expansion B1: Speculatively inlined small DM proc calls
+                Op::CallGlobalPos(_)
+                | Op::CallUnscopedPos(_)
+                | Op::CallProcPos(_)
+                | Op::SelfMethod0(_)
+                | Op::SlotMethod0(_, _) => {
+                    let plan = analyzed.inlined_calls[pc].as_ref().unwrap();
+                    let arg_base = sp - plan.argc;
+                    let result_slot = if matches!(op, Op::CallProcPos(_)) {
+                        arg_base - 1
+                    } else {
+                        arg_base
+                    };
+                    let raw_recv = match op {
+                        Op::CallProcPos(_) => {
+                            read_obj_or_null(&mut b, arg_base - 1, entry_st.stack[arg_base - 1])
+                        }
+                        Op::SlotMethod0(s, _) => b.use_var(slot_obj[s as usize]),
+                        _ => src_obj_val,
+                    };
+                    let callee_src =
+                        self.emit_receiver_guard(b, plan.guard, raw_recv, bailout_block);
+
+                    let callee = &plan.callee;
+                    let c_an = &plan.analyzed;
+                    let c_num_slots = c_an.slot_kinds.len();
+                    let mut c_vars = BodySlotVars {
+                        slot_val: Vec::with_capacity(c_num_slots),
+                        slot_tag: Vec::with_capacity(c_num_slots),
+                        slot_obj: Vec::with_capacity(c_num_slots),
+                        slot_list: Vec::with_capacity(c_num_slots),
+                        r_cur: Vec::with_capacity(c_an.max_ranges),
+                        r_end: Vec::with_capacity(c_an.max_ranges),
+                        r_step: Vec::with_capacity(c_an.max_ranges),
+                    };
+                    let fz = b.ins().f32const(0.0);
+                    let f1 = b.ins().f32const(1.0);
+                    let z8 = b.ins().iconst(types::I8, 0);
+                    let o8 = b.ins().iconst(types::I8, 1);
+                    let no32 = b.ins().iconst(types::I32, NULL_OBJ_ID as i64);
+                    let zp = b.ins().iconst(ptr_ty, 0);
+                    for s in 0..c_num_slots {
+                        c_vars.slot_val.push(b.declare_var(types::F32));
+                        c_vars.slot_tag.push(b.declare_var(types::I8));
+                        c_vars.slot_obj.push(b.declare_var(types::I32));
+                        c_vars.slot_list.push(b.declare_var(ptr_ty));
+                        b.def_var(c_vars.slot_val[s], fz);
+                        b.def_var(c_vars.slot_tag[s], z8);
+                        b.def_var(c_vars.slot_obj[s], no32);
+                        b.def_var(c_vars.slot_list[s], zp);
+                        if s < callee.fixed_params {
+                            let def_num = match callee.param_defaults.get(s).and_then(|d| d.as_ref()) {
+                                Some(ParamDefault::Literal(Value::Num(dn))) => Some(*dn),
+                                _ => None,
+                            };
+                            match c_an.slot_kinds[s] {
+                                SLOT_KIND_NUM => {
+                                    if s < plan.argc {
+                                        let (av, at) = read_num_or_null(
+                                            &mut b,
+                                            arg_base + s,
+                                            entry_st.stack[arg_base + s],
+                                        );
+                                        if let Some(dn) = def_num {
+                                            let is_null = b.ins().icmp_imm_s(IntCC::Equal, at, 0);
+                                            let dv = b.ins().f32const(dn);
+                                            let iv = b.ins().select(is_null, dv, av);
+                                            let it = b.ins().select(is_null, o8, at);
+                                            b.def_var(c_vars.slot_val[s], iv);
+                                            b.def_var(c_vars.slot_tag[s], it);
+                                        } else {
+                                            b.def_var(c_vars.slot_val[s], av);
+                                            b.def_var(c_vars.slot_tag[s], at);
+                                        }
+                                    } else if let Some(dn) = def_num {
+                                        let dv = b.ins().f32const(dn);
+                                        b.def_var(c_vars.slot_val[s], dv);
+                                        b.def_var(c_vars.slot_tag[s], o8);
+                                    }
+                                }
+                                SLOT_KIND_OBJ => {
+                                    if s < plan.argc {
+                                        let id = read_obj_or_null(
+                                            &mut b,
+                                            arg_base + s,
+                                            entry_st.stack[arg_base + s],
+                                        );
+                                        b.def_var(c_vars.slot_obj[s], id);
+                                    }
+                                }
+                                SLOT_KIND_LIST => {
+                                    if s < plan.argc {
+                                        let lp = read_list_or_null(
+                                            &mut b,
+                                            arg_base + s,
+                                            entry_st.stack[arg_base + s],
+                                        );
+                                        b.def_var(c_vars.slot_list[s], lp);
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    for d in 0..c_an.max_ranges {
+                        c_vars.r_cur.push(b.declare_var(types::F32));
+                        c_vars.r_end.push(b.declare_var(types::F32));
+                        c_vars.r_step.push(b.declare_var(types::F32));
+                        b.def_var(c_vars.r_cur[d], fz);
+                        b.def_var(c_vars.r_end[d], fz);
+                        b.def_var(c_vars.r_step[d], f1);
+                    }
+
+                    let ret_blk = b.create_block();
+                    let ret_val = b.declare_var(types::F32);
+                    let ret_tag = b.declare_var(types::I8);
+                    let ret_obj = b.declare_var(types::I32);
+                    b.def_var(ret_val, fz);
+                    b.def_var(ret_tag, z8);
+                    b.def_var(ret_obj, no32);
+
+                    self.emit_body(
+                        b,
+                        vm,
+                        callee,
+                        &plan.callee_ops,
+                        c_an,
+                        &c_vars,
+                        callee_src,
+                        0,
+                        ExitMode::Inlined {
+                            ret_blk,
+                            ret_kind: plan.ret_kind,
+                            ret_val,
+                            ret_tag,
+                            ret_obj,
+                            fail_blk: bailout_block,
+                        },
+                    );
+
+                    b.switch_to_block(ret_blk);
+                    let cur_ic = b.use_var(self.inlined_calls_var);
+                    let next_ic = b.ins().iadd_imm_s(cur_ic, 1);
+                    b.def_var(self.inlined_calls_var, next_ic);
+                    match plan.ret_kind {
+                        ValKind::Null => emit_write_null_all(&mut b, result_slot),
+                        ValKind::NumOrNull => {
+                            let rv = b.use_var(ret_val);
+                            let rt = b.use_var(ret_tag);
+                            push_val_tag(&mut b, result_slot, rv, rt);
+                        }
+                        ValKind::Obj => {
+                            let rid = b.use_var(ret_obj);
+                            b.def_var(stack_obj[result_slot], rid);
+                        }
+                        _ => unreachable!(),
                     }
                 }
                 Op::GetIndex => {
@@ -4859,7 +7276,7 @@ fn compile_to_native(engine: &mut JitEngine, vm: &Vm, cp: &CProc) -> Option<Box<
                     let (a, lt) = read_num_or_null(&mut b, sp - 2, entry_st.stack[sp - 2]);
                     let (r, rt) = read_num_or_null(&mut b, sp - 1, entry_st.stack[sp - 1]);
                     require_both_num(&mut b, lt, rt, bailout_block);
-                    let out = emit_bit_binop(&mut b, op, a, r);
+                    let out = self.emit_bit_binop(b, op, a, r, bailout_block);
                     push_num(&mut b, sp - 2, out);
                 }
                 Op::BitNot => {
@@ -4977,11 +7394,11 @@ fn compile_to_native(engine: &mut JitEngine, vm: &Vm, cp: &CProc) -> Option<Box<
                             match vk {
                                 ValKind::Obj => {
                                     let id = b.use_var(stack_obj[sp - 1]);
-                                    emit_istype_obj_path(&mut b, id, ty_idx)
+                                    self.emit_istype_obj_path(b, id, ty_idx)
                                 }
                                 ValKind::List => {
                                     let lp = b.use_var(stack_list[sp - 1]);
-                                    emit_istype_list_path(&mut b, lp, ty_idx)
+                                    self.emit_istype_list_path(b, lp, ty_idx, bailout_block)
                                 }
                                 ValKind::Null | ValKind::NumOrNull => f0,
                                 ValKind::Path(_) => unreachable!(),
@@ -5146,7 +7563,7 @@ fn compile_to_native(engine: &mut JitEngine, vm: &Vm, cp: &CProc) -> Option<Box<
                                     _ => unreachable!(),
                                 };
                                 let id = b.use_var(stack_obj[base]);
-                                let k32 = emit_load_obj_kind(&mut b, id);
+                                let k32 = self.emit_load_obj_kind(b, id);
                                 let valid = b.ins().icmp_imm_s(IntCC::SignedGreaterThanOrEqual, k32, 0);
                                 let bit_one = b.ins().iconst(types::I32, 1);
                                 let shifted = b.ins().ishl(bit_one, k32);
@@ -5165,7 +7582,7 @@ fn compile_to_native(engine: &mut JitEngine, vm: &Vm, cp: &CProc) -> Option<Box<
                             let out = match (vk, tk) {
                                 (ValKind::Obj, ValKind::Path(ty_idx)) => {
                                     let id = b.use_var(stack_obj[base]);
-                                    emit_istype_obj_path(&mut b, id, ty_idx)
+                                    self.emit_istype_obj_path(b, id, ty_idx)
                                 }
                                 (ValKind::Obj, ValKind::Obj) => {
                                     let id = b.use_var(stack_obj[base]);
@@ -5177,7 +7594,7 @@ fn compile_to_native(engine: &mut JitEngine, vm: &Vm, cp: &CProc) -> Option<Box<
                                 }
                                 (ValKind::List, ValKind::Path(ty_idx)) => {
                                     let lp = b.use_var(stack_list[base]);
-                                    emit_istype_list_path(&mut b, lp, ty_idx)
+                                    self.emit_istype_list_path(b, lp, ty_idx, bailout_block)
                                 }
                                 _ => f0,
                             };
@@ -5401,24 +7818,18 @@ fn compile_to_native(engine: &mut JitEngine, vm: &Vm, cp: &CProc) -> Option<Box<
                     let end = b.use_var(r_end[d]);
                     let step = b.use_var(r_step[d]);
                     let fz = b.ins().f32const(0.0);
+                    // NaN-safe positive/negative step check: matches `step > 0.0` / `step < 0.0`.
                     let pos_step = b.ins().fcmp(FloatCC::GreaterThan, step, fz);
-                    let nz_step = b.ins().fcmp(FloatCC::NotEqual, step, fz);
-                    let o8 = b.ins().iconst(types::I8, 1);
-                    let not_pos = b.ins().bxor(pos_step, o8);
-                    let else_step = b.ins().band(nz_step, not_pos);
+                    let neg_step = b.ins().fcmp(FloatCC::LessThan, step, fz);
                     let le_end = b.ins().fcmp(FloatCC::LessThanOrEqual, cur, end);
                     let ge_end = b.ins().fcmp(FloatCC::GreaterThanOrEqual, cur, end);
                     let ok_pos = b.ins().band(pos_step, le_end);
-                    let ok_else = b.ins().band(else_step, ge_end);
-                    let active = b.ins().bor(ok_pos, ok_else);
+                    let ok_neg = b.ins().band(neg_step, ge_end);
+                    let active = b.ins().bor(ok_pos, ok_neg);
+                    let exit_blk = resolve_target(&mut b, &mut exit_mode, exit_pc as usize);
+                    let next_blk = resolve_target(&mut b, &mut exit_mode, next_pc);
                     let body_prep = b.create_block();
-                    b.ins().brif(
-                        active,
-                        body_prep,
-                        &[],
-                        pc_blocks[exit_pc as usize].unwrap(),
-                        &[],
-                    );
+                    b.ins().brif(active, body_prep, &[], exit_blk, &[]);
                     b.switch_to_block(body_prep);
                     let next_cur = b.ins().fadd(cur, step);
                     b.def_var(r_cur[d], next_cur);
@@ -5426,10 +7837,11 @@ fn compile_to_native(engine: &mut JitEngine, vm: &Vm, cp: &CProc) -> Option<Box<
                         let o8 = b.ins().iconst(types::I8, 1);
                         b.def_var(slot_val[slot as usize], cur);
                         b.def_var(slot_tag[slot as usize], o8);
+                        mark_slot_dirty(&mut b, &exit_mode, slot as usize);
                     } else {
                         push_num(&mut b, sp, cur);
                     }
-                    b.ins().jump(pc_blocks[next_pc].unwrap(), &[]);
+                    b.ins().jump(next_blk, &[]);
                     terminated = true;
                 }
 
@@ -5468,14 +7880,10 @@ fn compile_to_native(engine: &mut JitEngine, vm: &Vm, cp: &CProc) -> Option<Box<
                     let idx = b.use_var(it_idx[d]);
                     let len = b.use_var(it_len[d]);
                     let has_more = b.ins().icmp(IntCC::UnsignedLessThan, idx, len);
+                    let exit_blk = resolve_target(&mut b, &mut exit_mode, exit_pc as usize);
+                    let next_blk = resolve_target(&mut b, &mut exit_mode, next_pc);
                     let body_prep = b.create_block();
-                    b.ins().brif(
-                        has_more,
-                        body_prep,
-                        &[],
-                        pc_blocks[exit_pc as usize].unwrap(),
-                        &[],
-                    );
+                    b.ins().brif(has_more, body_prep, &[], exit_blk, &[]);
                     b.switch_to_block(body_prep);
                     let base_ptr = b.use_var(it_ptr[d]);
                     let byte_off = b.ins().ishl_imm_u(idx, 2);
@@ -5486,7 +7894,7 @@ fn compile_to_native(engine: &mut JitEngine, vm: &Vm, cp: &CProc) -> Option<Box<
                     let next_idx = b.ins().iadd_imm_s(idx, 1);
                     b.def_var(it_idx[d], next_idx);
                     b.def_var(slot_obj[slot as usize], obj_id);
-                    b.ins().jump(pc_blocks[next_pc].unwrap(), &[]);
+                    b.ins().jump(next_blk, &[]);
                     terminated = true;
                 }
 
@@ -5524,8 +7932,8 @@ fn compile_to_native(engine: &mut JitEngine, vm: &Vm, cp: &CProc) -> Option<Box<
                         }
                         _ => unreachable!(),
                     };
-                    let target_blk = pc_blocks[target as usize].unwrap();
-                    let next_blk = pc_blocks[next_pc].unwrap();
+                    let target_blk = resolve_target(&mut b, &mut exit_mode, target as usize);
+                    let next_blk = resolve_target(&mut b, &mut exit_mode, next_pc);
                     b.ins().brif(eq, target_blk, &[], next_blk, &[]);
                     terminated = true;
                 }
@@ -5542,8 +7950,8 @@ fn compile_to_native(engine: &mut JitEngine, vm: &Vm, cp: &CProc) -> Option<Box<
                     let le = b.ins().fcmp(FloatCC::LessThanOrEqual, sv, hi_v);
                     let in_bounds = b.ins().band(ge, le);
                     let ok = b.ins().band(is_num, in_bounds);
-                    let target_blk = pc_blocks[target as usize].unwrap();
-                    let next_blk = pc_blocks[next_pc].unwrap();
+                    let target_blk = resolve_target(&mut b, &mut exit_mode, target as usize);
+                    let next_blk = resolve_target(&mut b, &mut exit_mode, next_pc);
                     b.ins().brif(ok, target_blk, &[], next_blk, &[]);
                     terminated = true;
                 }
@@ -5552,10 +7960,11 @@ fn compile_to_native(engine: &mut JitEngine, vm: &Vm, cp: &CProc) -> Option<Box<
                     let sv = b.use_var(sw_val[d]);
                     let st = b.use_var(sw_tag[d]);
                     let tab = &cp.switch_tables[idx as usize];
-                    let default_blk = pc_blocks[tab.default_target as usize].unwrap();
-                    let null_blk = tab
-                        .null_target
-                        .map_or(default_blk, |t| pc_blocks[t as usize].unwrap());
+                    let default_blk =
+                        resolve_target(&mut b, &mut exit_mode, tab.default_target as usize);
+                    let null_blk = tab.null_target.map_or(default_blk, |t| {
+                        resolve_target(&mut b, &mut exit_mode, t as usize)
+                    });
                     let is_null = b.ins().icmp_imm_s(IntCC::Equal, st, 0);
                     let num_blk = b.create_block();
                     b.ins().brif(is_null, null_blk, &[], num_blk, &[]);
@@ -5565,39 +7974,79 @@ fn compile_to_native(engine: &mut JitEngine, vm: &Vm, cp: &CProc) -> Option<Box<
                     let is_zero = b.ins().fcmp(FloatCC::Equal, sv, fz);
                     let norm = b.ins().select(is_zero, fz, sv);
                     let bits_val = b.ins().bitcast(types::I32, MemFlagsData::new(), norm);
-                    let mut entries: Vec<(u32, u32)> =
+                    let mut raw_entries: Vec<(u32, u32)> =
                         tab.nums.iter().map(|(&k, &t)| (k, t)).collect();
-                    entries.sort_unstable_by_key(|&(k, _)| k);
-                    emit_switch_bsearch(&mut b, bits_val, &entries, &pc_blocks, default_blk);
+                    raw_entries.sort_unstable_by_key(|&(k, _)| k);
+                    let entries: Vec<(u32, Block)> = raw_entries
+                        .into_iter()
+                        .map(|(k, t)| (k, resolve_target(&mut b, &mut exit_mode, t as usize)))
+                        .collect();
+                    emit_switch_bsearch(b, bits_val, &entries, default_blk);
                     terminated = true;
                 }
 
                 Op::Jump(target) => {
                     let t = target as usize;
+                    let target_blk = resolve_target(&mut b, &mut exit_mode, t);
                     if t <= pc {
                         let cur_b = b.use_var(budget_var);
                         let cur_be = b.use_var(backedge_var);
                         let next_be = b.ins().iadd_imm_s(cur_be, 1);
                         b.def_var(backedge_var, next_be);
                         let max_b = b.use_var(max_budget_var);
-                        let ex_b = b.ins().icmp(IntCC::UnsignedGreaterThan, cur_b, max_b);
-                        let ex_be = b.ins().icmp(IntCC::UnsignedGreaterThan, next_be, max_b);
+                        let ex_b = b.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, cur_b, max_b);
+                        let ex_be =
+                            b.ins()
+                                .icmp(IntCC::UnsignedGreaterThanOrEqual, next_be, max_b);
                         let exceeded = b.ins().bor(ex_b, ex_be);
-                        b.ins()
-                            .brif(exceeded, bailout_block, &[], pc_blocks[t].unwrap(), &[]);
+                        let limit_blk = match &mut exit_mode {
+                            ExitMode::Osr(osr) if sp == 0 && swdepth == 0 && t == osr.header_pc => {
+                                osr.guard_exit(b, osr.header_pc)
+                            }
+                            ExitMode::Osr(osr) => osr.guard_exit(b, entry_st.clean_pc),
+                            _ => bailout_block,
+                        };
+                        b.ins().brif(exceeded, limit_blk, &[], target_blk, &[]);
                     } else {
-                        b.ins().jump(pc_blocks[t].unwrap(), &[]);
+                        b.ins().jump(target_blk, &[]);
                     }
                     terminated = true;
                 }
                 Op::JumpIfFalse(target) | Op::NotJumpIfFalse(target) => {
                     let truthy = emit_stack_truthy(&mut b, sp - 1, entry_st.stack[sp - 1]);
-                    let target_blk = pc_blocks[target as usize].unwrap();
-                    let next_blk = pc_blocks[next_pc].unwrap();
+                    let t = target as usize;
+                    let real_target = resolve_target(&mut b, &mut exit_mode, t);
+                    let next_blk = resolve_target(&mut b, &mut exit_mode, next_pc);
+                    let backedge = (t <= pc).then(|| {
+                        let check_blk = b.create_block();
+                        let limit_blk = match &mut exit_mode {
+                            ExitMode::Osr(osr) if sp == 1 && swdepth == 0 && t == osr.header_pc => {
+                                osr.guard_exit(b, osr.header_pc)
+                            }
+                            ExitMode::Osr(osr) => osr.guard_exit(b, entry_st.clean_pc),
+                            _ => bailout_block,
+                        };
+                        (check_blk, real_target, limit_blk)
+                    });
+                    let target_blk = backedge.map_or(real_target, |(cb, _, _)| cb);
                     if matches!(op, Op::JumpIfFalse(_)) {
                         b.ins().brif(truthy, next_blk, &[], target_blk, &[]);
                     } else {
                         b.ins().brif(truthy, target_blk, &[], next_blk, &[]);
+                    }
+                    if let Some((check_blk, dest_blk, limit_blk)) = backedge {
+                        b.switch_to_block(check_blk);
+                        let cur_b = b.use_var(budget_var);
+                        let cur_be = b.use_var(backedge_var);
+                        let next_be = b.ins().iadd_imm_s(cur_be, 1);
+                        b.def_var(backedge_var, next_be);
+                        let max_b = b.use_var(max_budget_var);
+                        let ex_b = b.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, cur_b, max_b);
+                        let ex_be =
+                            b.ins()
+                                .icmp(IntCC::UnsignedGreaterThanOrEqual, next_be, max_b);
+                        let exceeded = b.ins().bor(ex_b, ex_be);
+                        b.ins().brif(exceeded, limit_blk, &[], dest_blk, &[]);
                     }
                     terminated = true;
                 }
@@ -5620,92 +8069,163 @@ fn compile_to_native(engine: &mut JitEngine, vm: &Vm, cp: &CProc) -> Option<Box<
                         }
                         _ => unreachable!(),
                     };
-                    let target_blk = pc_blocks[target as usize].unwrap();
-                    let next_blk = pc_blocks[next_pc].unwrap();
+                    let t = target as usize;
+                    let real_target = resolve_target(&mut b, &mut exit_mode, t);
+                    let next_blk = resolve_target(&mut b, &mut exit_mode, next_pc);
+                    let backedge = (t <= pc).then(|| {
+                        let check_blk = b.create_block();
+                        let limit_blk = match &mut exit_mode {
+                            ExitMode::Osr(osr) if sp == 0 && swdepth == 0 && t == osr.header_pc => {
+                                osr.guard_exit(b, osr.header_pc)
+                            }
+                            ExitMode::Osr(osr) => osr.guard_exit(b, entry_st.clean_pc),
+                            _ => bailout_block,
+                        };
+                        (check_blk, real_target, limit_blk)
+                    });
+                    let target_blk = backedge.map_or(real_target, |(cb, _, _)| cb);
                     b.ins().brif(truthy, next_blk, &[], target_blk, &[]);
+                    if let Some((check_blk, dest_blk, limit_blk)) = backedge {
+                        b.switch_to_block(check_blk);
+                        let cur_b = b.use_var(budget_var);
+                        let cur_be = b.use_var(backedge_var);
+                        let next_be = b.ins().iadd_imm_s(cur_be, 1);
+                        b.def_var(backedge_var, next_be);
+                        let max_b = b.use_var(max_budget_var);
+                        let ex_b = b.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, cur_b, max_b);
+                        let ex_be =
+                            b.ins()
+                                .icmp(IntCC::UnsignedGreaterThanOrEqual, next_be, max_b);
+                        let exceeded = b.ins().bor(ex_b, ex_be);
+                        b.ins().brif(exceeded, limit_blk, &[], dest_blk, &[]);
+                    }
                     terminated = true;
                 }
                 Op::JumpIfFalseKeep(target) => {
                     let top = entry_st.stack[sp - 1];
-                    let target_blk = pc_blocks[target as usize].unwrap();
+                    let t = target as usize;
+                    let real_target = resolve_target(&mut b, &mut exit_mode, t);
+                    let backedge = (t <= pc).then(|| {
+                        let check_blk = b.create_block();
+                        let limit_blk = match &mut exit_mode {
+                            ExitMode::Osr(osr) => osr.guard_exit(b, entry_st.clean_pc),
+                            _ => bailout_block,
+                        };
+                        (check_blk, real_target, limit_blk)
+                    });
+                    let target_blk = backedge.map_or(real_target, |(cb, _, _)| cb);
                     match top {
                         ValKind::Null => {
                             emit_write_null_all(&mut b, sp - 1);
                             b.ins().jump(target_blk, &[]);
                         }
                         ValKind::Path(_) => {
-                            b.ins().jump(pc_blocks[next_pc].unwrap(), &[]);
+                            let next_blk = resolve_target(&mut b, &mut exit_mode, next_pc);
+                            b.ins().jump(next_blk, &[]);
                         }
                         ValKind::NumOrNull => {
                             let v = b.use_var(stack_val[sp - 1]);
-                            let t = b.use_var(stack_tag[sp - 1]);
-                            let truthy = emit_truthy_num(&mut b, v, t);
-                            b.ins().brif(
-                                truthy,
-                                pc_blocks[next_pc].unwrap(),
-                                &[],
-                                target_blk,
-                                &[],
-                            );
+                            let tag = b.use_var(stack_tag[sp - 1]);
+                            let truthy = emit_truthy_num(&mut b, v, tag);
+                            let next_blk = resolve_target(&mut b, &mut exit_mode, next_pc);
+                            b.ins().brif(truthy, next_blk, &[], target_blk, &[]);
                         }
                         ValKind::Obj | ValKind::List => {
-                            // Falsy taken edge is provably `Value::Null`: materialize all null
-                            // sentinels in a trampoline block so CFG joins to NumOrNull/Obj/List
-                            // always observe exact Null!
                             let truthy = emit_stack_truthy(&mut b, sp - 1, top);
+                            let next_blk = resolve_target(&mut b, &mut exit_mode, next_pc);
                             let falsy_blk = b.create_block();
-                            b.ins().brif(
-                                truthy,
-                                pc_blocks[next_pc].unwrap(),
-                                &[],
-                                falsy_blk,
-                                &[],
-                            );
+                            b.ins().brif(truthy, next_blk, &[], falsy_blk, &[]);
                             b.switch_to_block(falsy_blk);
                             emit_write_null_all(&mut b, sp - 1);
                             b.ins().jump(target_blk, &[]);
                         }
                     }
+                    if let Some((check_blk, dest_blk, limit_blk)) = backedge {
+                        b.switch_to_block(check_blk);
+                        let cur_b = b.use_var(budget_var);
+                        let cur_be = b.use_var(backedge_var);
+                        let next_be = b.ins().iadd_imm_s(cur_be, 1);
+                        b.def_var(backedge_var, next_be);
+                        let max_b = b.use_var(max_budget_var);
+                        let ex_b = b.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, cur_b, max_b);
+                        let ex_be =
+                            b.ins()
+                                .icmp(IntCC::UnsignedGreaterThanOrEqual, next_be, max_b);
+                        let exceeded = b.ins().bor(ex_b, ex_be);
+                        b.ins().brif(exceeded, limit_blk, &[], dest_blk, &[]);
+                    }
                     terminated = true;
                 }
                 Op::JumpIfTrueKeep(target) => {
                     let top = entry_st.stack[sp - 1];
+                    let t = target as usize;
+                    let real_target = resolve_target(&mut b, &mut exit_mode, t);
+                    let backedge = (t <= pc).then(|| {
+                        let check_blk = b.create_block();
+                        let limit_blk = match &mut exit_mode {
+                            ExitMode::Osr(osr) => osr.guard_exit(b, entry_st.clean_pc),
+                            _ => bailout_block,
+                        };
+                        (check_blk, real_target, limit_blk)
+                    });
+                    let target_blk = backedge.map_or(real_target, |(cb, _, _)| cb);
                     match top {
                         ValKind::Null => {
-                            b.ins().jump(pc_blocks[next_pc].unwrap(), &[]);
+                            let next_blk = resolve_target(&mut b, &mut exit_mode, next_pc);
+                            b.ins().jump(next_blk, &[]);
                         }
                         ValKind::Path(_) => {
-                            b.ins().jump(pc_blocks[target as usize].unwrap(), &[]);
+                            b.ins().jump(target_blk, &[]);
                         }
                         ValKind::NumOrNull | ValKind::Obj | ValKind::List => {
                             let truthy = emit_stack_truthy(&mut b, sp - 1, top);
-                            b.ins().brif(
-                                truthy,
-                                pc_blocks[target as usize].unwrap(),
-                                &[],
-                                pc_blocks[next_pc].unwrap(),
-                                &[],
-                            );
+                            let next_blk = resolve_target(&mut b, &mut exit_mode, next_pc);
+                            b.ins().brif(truthy, target_blk, &[], next_blk, &[]);
                         }
+                    }
+                    if let Some((check_blk, dest_blk, limit_blk)) = backedge {
+                        b.switch_to_block(check_blk);
+                        let cur_b = b.use_var(budget_var);
+                        let cur_be = b.use_var(backedge_var);
+                        let next_be = b.ins().iadd_imm_s(cur_be, 1);
+                        b.def_var(backedge_var, next_be);
+                        let max_b = b.use_var(max_budget_var);
+                        let ex_b = b.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, cur_b, max_b);
+                        let ex_be =
+                            b.ins()
+                                .icmp(IntCC::UnsignedGreaterThanOrEqual, next_be, max_b);
+                        let exceeded = b.ins().bor(ex_b, ex_be);
+                        b.ins().brif(exceeded, limit_blk, &[], dest_blk, &[]);
                     }
                     terminated = true;
                 }
                 Op::JumpIfNullKeep(target) => {
                     let top = entry_st.stack[sp - 1];
-                    let target_blk = pc_blocks[target as usize].unwrap();
+                    let t = target as usize;
+                    let real_target = resolve_target(&mut b, &mut exit_mode, t);
+                    let backedge = (t <= pc).then(|| {
+                        let check_blk = b.create_block();
+                        let limit_blk = match &mut exit_mode {
+                            ExitMode::Osr(osr) => osr.guard_exit(b, entry_st.clean_pc),
+                            _ => bailout_block,
+                        };
+                        (check_blk, real_target, limit_blk)
+                    });
+                    let target_blk = backedge.map_or(real_target, |(cb, _, _)| cb);
                     match top {
                         ValKind::Null => {
                             emit_write_null_all(&mut b, sp - 1);
                             b.ins().jump(target_blk, &[]);
                         }
                         ValKind::Path(_) => {
-                            b.ins().jump(pc_blocks[next_pc].unwrap(), &[]);
+                            let next_blk = resolve_target(&mut b, &mut exit_mode, next_pc);
+                            b.ins().jump(next_blk, &[]);
                         }
                         ValKind::NumOrNull | ValKind::Obj | ValKind::List => {
                             let is_null = match top {
                                 ValKind::NumOrNull => {
-                                    let t = b.use_var(stack_tag[sp - 1]);
-                                    b.ins().icmp_imm_s(IntCC::Equal, t, 0)
+                                    let tag = b.use_var(stack_tag[sp - 1]);
+                                    b.ins().icmp_imm_s(IntCC::Equal, tag, 0)
                                 }
                                 ValKind::Obj => {
                                     let id = b.use_var(stack_obj[sp - 1]);
@@ -5718,18 +8238,27 @@ fn compile_to_native(engine: &mut JitEngine, vm: &Vm, cp: &CProc) -> Option<Box<
                                 }
                                 _ => unreachable!(),
                             };
+                            let next_blk = resolve_target(&mut b, &mut exit_mode, next_pc);
                             let null_blk = b.create_block();
-                            b.ins().brif(
-                                is_null,
-                                null_blk,
-                                &[],
-                                pc_blocks[next_pc].unwrap(),
-                                &[],
-                            );
+                            b.ins().brif(is_null, null_blk, &[], next_blk, &[]);
                             b.switch_to_block(null_blk);
                             emit_write_null_all(&mut b, sp - 1);
                             b.ins().jump(target_blk, &[]);
                         }
+                    }
+                    if let Some((check_blk, dest_blk, limit_blk)) = backedge {
+                        b.switch_to_block(check_blk);
+                        let cur_b = b.use_var(budget_var);
+                        let cur_be = b.use_var(backedge_var);
+                        let next_be = b.ins().iadd_imm_s(cur_be, 1);
+                        b.def_var(backedge_var, next_be);
+                        let max_b = b.use_var(max_budget_var);
+                        let ex_b = b.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, cur_b, max_b);
+                        let ex_be =
+                            b.ins()
+                                .icmp(IntCC::UnsignedGreaterThanOrEqual, next_be, max_b);
+                        let exceeded = b.ins().bor(ex_b, ex_be);
+                        b.ins().brif(exceeded, limit_blk, &[], dest_blk, &[]);
                     }
                     terminated = true;
                 }
@@ -5737,12 +8266,39 @@ fn compile_to_native(engine: &mut JitEngine, vm: &Vm, cp: &CProc) -> Option<Box<
                     let lk = entry_st.stack[sp - 2];
                     let rk = entry_st.stack[sp - 1];
                     let eq = emit_dm_eq_values(&mut b, sp - 2, lk, sp - 1, rk);
-                    let target_blk = pc_blocks[target as usize].unwrap();
-                    let next_blk = pc_blocks[next_pc].unwrap();
+                    let t = target as usize;
+                    let real_target = resolve_target(&mut b, &mut exit_mode, t);
+                    let next_blk = resolve_target(&mut b, &mut exit_mode, next_pc);
+                    let backedge = (t <= pc).then(|| {
+                        let check_blk = b.create_block();
+                        let limit_blk = match &mut exit_mode {
+                            ExitMode::Osr(osr) if sp == 2 && swdepth == 0 && t == osr.header_pc => {
+                                osr.guard_exit(b, osr.header_pc)
+                            }
+                            ExitMode::Osr(osr) => osr.guard_exit(b, entry_st.clean_pc),
+                            _ => bailout_block,
+                        };
+                        (check_blk, real_target, limit_blk)
+                    });
+                    let target_blk = backedge.map_or(real_target, |(cb, _, _)| cb);
                     if matches!(op, Op::JumpIfEq(_)) {
                         b.ins().brif(eq, target_blk, &[], next_blk, &[]);
                     } else {
                         b.ins().brif(eq, next_blk, &[], target_blk, &[]);
+                    }
+                    if let Some((check_blk, dest_blk, limit_blk)) = backedge {
+                        b.switch_to_block(check_blk);
+                        let cur_b = b.use_var(budget_var);
+                        let cur_be = b.use_var(backedge_var);
+                        let next_be = b.ins().iadd_imm_s(cur_be, 1);
+                        b.def_var(backedge_var, next_be);
+                        let max_b = b.use_var(max_budget_var);
+                        let ex_b = b.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, cur_b, max_b);
+                        let ex_be =
+                            b.ins()
+                                .icmp(IntCC::UnsignedGreaterThanOrEqual, next_be, max_b);
+                        let exceeded = b.ins().bor(ex_b, ex_be);
+                        b.ins().brif(exceeded, limit_blk, &[], dest_blk, &[]);
                     }
                     terminated = true;
                 }
@@ -5759,24 +8315,133 @@ fn compile_to_native(engine: &mut JitEngine, vm: &Vm, cp: &CProc) -> Option<Box<
                         _ => FloatCC::GreaterThanOrEqual,
                     };
                     let ok = b.ins().fcmp(cc, a, r);
-                    let target_blk = pc_blocks[target as usize].unwrap();
-                    let next_blk = pc_blocks[next_pc].unwrap();
+                    let t = target as usize;
+                    let real_target = resolve_target(&mut b, &mut exit_mode, t);
+                    let next_blk = resolve_target(&mut b, &mut exit_mode, next_pc);
+                    let backedge = (t <= pc).then(|| {
+                        let check_blk = b.create_block();
+                        let limit_blk = match &mut exit_mode {
+                            ExitMode::Osr(osr) if sp == 2 && swdepth == 0 && t == osr.header_pc => {
+                                osr.guard_exit(b, osr.header_pc)
+                            }
+                            ExitMode::Osr(osr) => osr.guard_exit(b, entry_st.clean_pc),
+                            _ => bailout_block,
+                        };
+                        (check_blk, real_target, limit_blk)
+                    });
+                    let target_blk = backedge.map_or(real_target, |(cb, _, _)| cb);
                     b.ins().brif(ok, next_blk, &[], target_blk, &[]);
+                    if let Some((check_blk, dest_blk, limit_blk)) = backedge {
+                        b.switch_to_block(check_blk);
+                        let cur_b = b.use_var(budget_var);
+                        let cur_be = b.use_var(backedge_var);
+                        let next_be = b.ins().iadd_imm_s(cur_be, 1);
+                        b.def_var(backedge_var, next_be);
+                        let max_b = b.use_var(max_budget_var);
+                        let ex_b = b.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, cur_b, max_b);
+                        let ex_be =
+                            b.ins()
+                                .icmp(IntCC::UnsignedGreaterThanOrEqual, next_be, max_b);
+                        let exceeded = b.ins().bor(ex_b, ex_be);
+                        b.ins().brif(exceeded, limit_blk, &[], dest_blk, &[]);
+                    }
                     terminated = true;
                 }
 
                 Op::Ret => {
-                    let used = b.use_var(budget_var);
-                    b.ins()
-                        .store(MemFlagsData::trusted(), used, ctx_ptr, off_budget_used);
-                    match entry_st.stack[sp - 1] {
-                        ValKind::Null => {
-                            let ok_null = b.ins().iconst(types::I32, JIT_OK_NULL as i64);
-                            b.ins().return_(&[ok_null]);
+                    match &exit_mode {
+                        ExitMode::WholeProc { .. } => {
+                            let used = b.use_var(budget_var);
+                            b.ins()
+                                .store(MemFlagsData::trusted(), used, ctx_ptr, off_budget_used);
+                            let ic = b.use_var(self.inlined_calls_var);
+                            b.ins()
+                                .store(MemFlagsData::trusted(), ic, ctx_ptr, off_inlined_calls);
+                            match entry_st.stack[sp - 1] {
+                                ValKind::Null => {
+                                    let ok_null = b.ins().iconst(types::I32, JIT_OK_NULL as i64);
+                                    b.ins().return_(&[ok_null]);
+                                }
+                                ValKind::NumOrNull => {
+                                    let v = b.use_var(stack_val[sp - 1]);
+                                    let t = b.use_var(stack_tag[sp - 1]);
+                                    b.ins().store(
+                                        MemFlagsData::trusted(),
+                                        v,
+                                        ctx_ptr,
+                                        off_out_num,
+                                    );
+                                    let is_num = b.ins().icmp_imm_s(IntCC::NotEqual, t, 0);
+                                    let ok_num = b.ins().iconst(types::I32, JIT_OK_NUM as i64);
+                                    let ok_null = b.ins().iconst(types::I32, JIT_OK_NULL as i64);
+                                    let code = b.ins().select(is_num, ok_num, ok_null);
+                                    b.ins().return_(&[code]);
+                                }
+                                ValKind::Obj => {
+                                    let id = b.use_var(stack_obj[sp - 1]);
+                                    b.ins().store(
+                                        MemFlagsData::trusted(),
+                                        id,
+                                        ctx_ptr,
+                                        off_out_obj,
+                                    );
+                                    let is_null = b
+                                        .ins()
+                                        .icmp_imm_s(IntCC::Equal, id, NULL_OBJ_ID as i64);
+                                    let ok_null = b.ins().iconst(types::I32, JIT_OK_NULL as i64);
+                                    let ok_obj = b.ins().iconst(types::I32, JIT_OK_OBJ as i64);
+                                    let code = b.ins().select(is_null, ok_null, ok_obj);
+                                    b.ins().return_(&[code]);
+                                }
+                                _ => unreachable!(),
+                            }
                         }
-                        ValKind::NumOrNull => {
-                            let v = b.use_var(stack_val[sp - 1]);
-                            let t = b.use_var(stack_tag[sp - 1]);
+                        ExitMode::Inlined {
+                            ret_blk,
+                            ret_kind,
+                            ret_val,
+                            ret_tag,
+                            ret_obj,
+                            ..
+                        } => {
+                            let fz = b.ins().f32const(0.0);
+                            let z8 = b.ins().iconst(types::I8, 0);
+                            let no32 = b.ins().iconst(types::I32, NULL_OBJ_ID as i64);
+                            match (entry_st.stack[sp - 1], *ret_kind) {
+                                (ValKind::Null, _) => {
+                                    b.def_var(*ret_val, fz);
+                                    b.def_var(*ret_tag, z8);
+                                    b.def_var(*ret_obj, no32);
+                                }
+                                (ValKind::NumOrNull, ValKind::NumOrNull) => {
+                                    let v = b.use_var(stack_val[sp - 1]);
+                                    let t = b.use_var(stack_tag[sp - 1]);
+                                    b.def_var(*ret_val, v);
+                                    b.def_var(*ret_tag, t);
+                                }
+                                (ValKind::Obj, ValKind::Obj) => {
+                                    let id = b.use_var(stack_obj[sp - 1]);
+                                    b.def_var(*ret_obj, id);
+                                }
+                                _ => unreachable!(),
+                            }
+                            b.ins().jump(*ret_blk, &[]);
+                        }
+                        ExitMode::Osr(_) => unreachable!("Ret inside OSR hot body"),
+                    }
+                    terminated = true;
+                }
+                Op::RetVoid => {
+                    match &exit_mode {
+                        ExitMode::WholeProc { .. } => {
+                            let v = b.use_var(dot_val);
+                            let t = b.use_var(dot_tag);
+                            let used = b.use_var(budget_var);
+                            b.ins()
+                                .store(MemFlagsData::trusted(), used, ctx_ptr, off_budget_used);
+                            let ic = b.use_var(self.inlined_calls_var);
+                            b.ins()
+                                .store(MemFlagsData::trusted(), ic, ctx_ptr, off_inlined_calls);
                             b.ins()
                                 .store(MemFlagsData::trusted(), v, ctx_ptr, off_out_num);
                             let is_num = b.ins().icmp_imm_s(IntCC::NotEqual, t, 0);
@@ -5785,28 +8450,66 @@ fn compile_to_native(engine: &mut JitEngine, vm: &Vm, cp: &CProc) -> Option<Box<
                             let code = b.ins().select(is_num, ok_num, ok_null);
                             b.ins().return_(&[code]);
                         }
-                        ValKind::Obj => {
-                            let id = b.use_var(stack_obj[sp - 1]);
-                            b.ins()
-                                .store(MemFlagsData::trusted(), id, ctx_ptr, off_out_obj);
-                            let is_null = b
-                                .ins()
-                                .icmp_imm_s(IntCC::Equal, id, NULL_OBJ_ID as i64);
-                            let ok_null = b.ins().iconst(types::I32, JIT_OK_NULL as i64);
-                            let ok_obj = b.ins().iconst(types::I32, JIT_OK_OBJ as i64);
-                            let code = b.ins().select(is_null, ok_null, ok_obj);
-                            b.ins().return_(&[code]);
+                        ExitMode::Inlined {
+                            ret_blk,
+                            ret_kind,
+                            ret_val,
+                            ret_tag,
+                            ret_obj,
+                            ..
+                        } => {
+                            let fz = b.ins().f32const(0.0);
+                            let z8 = b.ins().iconst(types::I8, 0);
+                            let no32 = b.ins().iconst(types::I32, NULL_OBJ_ID as i64);
+                            match *ret_kind {
+                                ValKind::NumOrNull => {
+                                    let v = b.use_var(dot_val);
+                                    let t = b.use_var(dot_tag);
+                                    b.def_var(*ret_val, v);
+                                    b.def_var(*ret_tag, t);
+                                }
+                                ValKind::Obj => {
+                                    b.def_var(*ret_obj, no32);
+                                }
+                                ValKind::Null => {
+                                    b.def_var(*ret_val, fz);
+                                    b.def_var(*ret_tag, z8);
+                                    b.def_var(*ret_obj, no32);
+                                }
+                                _ => unreachable!(),
+                            }
+                            b.ins().jump(*ret_blk, &[]);
                         }
-                        _ => unreachable!(),
+                        ExitMode::Osr(_) => unreachable!("RetVoid inside OSR hot body"),
                     }
                     terminated = true;
                 }
-                Op::RetVoid => {
+
+                _ => unreachable!("unexpected op in JIT emitter: {op:?}"),
+            }
+
+            if !terminated {
+                if let ExitMode::Osr(osr) = &mut exit_mode {
+                    if next_pc > osr.latch_pc || analyzed.cold_exits[next_pc] {
+                        let target_blk = resolve_target(&mut b, &mut exit_mode, next_pc);
+                        b.ins().jump(target_blk, &[]);
+                        terminated = true;
+                    }
+                }
+            }
+        }
+
+        if !terminated {
+            match &exit_mode {
+                ExitMode::WholeProc { .. } => {
                     let v = b.use_var(dot_val);
                     let t = b.use_var(dot_tag);
                     let used = b.use_var(budget_var);
                     b.ins()
                         .store(MemFlagsData::trusted(), used, ctx_ptr, off_budget_used);
+                    let ic = b.use_var(self.inlined_calls_var);
+                    b.ins()
+                        .store(MemFlagsData::trusted(), ic, ctx_ptr, off_inlined_calls);
                     b.ins()
                         .store(MemFlagsData::trusted(), v, ctx_ptr, off_out_num);
                     let is_num = b.ins().icmp_imm_s(IntCC::NotEqual, t, 0);
@@ -5814,27 +8517,524 @@ fn compile_to_native(engine: &mut JitEngine, vm: &Vm, cp: &CProc) -> Option<Box<
                     let ok_null = b.ins().iconst(types::I32, JIT_OK_NULL as i64);
                     let code = b.ins().select(is_num, ok_num, ok_null);
                     b.ins().return_(&[code]);
-                    terminated = true;
                 }
+                ExitMode::Inlined {
+                    ret_blk,
+                    ret_kind,
+                    ret_val,
+                    ret_tag,
+                    ret_obj,
+                    ..
+                } => {
+                    let fz = b.ins().f32const(0.0);
+                    let z8 = b.ins().iconst(types::I8, 0);
+                    let no32 = b.ins().iconst(types::I32, NULL_OBJ_ID as i64);
+                    match *ret_kind {
+                        ValKind::NumOrNull => {
+                            let v = b.use_var(dot_val);
+                            let t = b.use_var(dot_tag);
+                            b.def_var(*ret_val, v);
+                            b.def_var(*ret_tag, t);
+                        }
+                        ValKind::Obj => {
+                            b.def_var(*ret_obj, no32);
+                        }
+                        ValKind::Null => {
+                            b.def_var(*ret_val, fz);
+                            b.def_var(*ret_tag, z8);
+                            b.def_var(*ret_obj, no32);
+                        }
+                        _ => unreachable!(),
+                    }
+                    b.ins().jump(*ret_blk, &[]);
+                }
+                ExitMode::Osr(_) => unreachable!("unterminated OSR hot block"),
+            }
+        }
+    }
+}
 
-                _ => unreachable!("unexpected op in JIT emitter: {op:?}"),
+fn compile_to_native(
+    engine: &mut JitEngine,
+    vm: &Vm,
+    cp: &CProc,
+) -> AnalyzeOutcome<Box<JitCompiled>> {
+    if engine.compiled.len() >= MAX_JIT_PROCS_PER_THREAD {
+        return AnalyzeOutcome::Reject;
+    }
+    let ops: Vec<Op> = cp.main.code.read_slice(|s| s.to_vec());
+    let analyzed = match analyze_proc(vm, cp, &ops) {
+        AnalyzeOutcome::Ready(a) => a,
+        AnalyzeOutcome::DeferForWarmIC => return AnalyzeOutcome::DeferForWarmIC,
+        AnalyzeOutcome::Reject => return AnalyzeOutcome::Reject,
+    };
+    let ptr_ty = engine.module.target_config().pointer_type();
+    let ptr_bytes = ptr_ty.bytes() as i32;
+
+    let mut sig = engine.module.make_signature();
+    sig.params.push(AbiParam::new(ptr_ty));
+    sig.returns.push(AbiParam::new(types::I32));
+    let id = engine.next_id;
+    engine.next_id += 1;
+    let Ok(func_id) = engine
+        .module
+        .declare_function(&format!("dmrun_jit_{id}"), Linkage::Local, &sig)
+    else {
+        return AnalyzeOutcome::Reject;
+    };
+
+    let mut ctx = engine.module.make_context();
+    ctx.func.signature = sig;
+    let helpers = LocalHelpers::declare(&mut engine.module, &engine.helpers, &mut ctx.func);
+    let ty_dm_filter_idx = vm.ty_dm_filter.map(|ti| ti.index() as u32);
+    let val_layout = value_num_null_jit_layout();
+
+    {
+        let mut b = FunctionBuilder::new(&mut ctx.func, &mut engine.fbx);
+        let entry_blk = b.create_block();
+        b.append_block_params_for_function_params(entry_blk);
+        b.switch_to_block(entry_blk);
+
+        let ctx_ptr = b.block_params(entry_blk)[0];
+        let shared = EmitShared::new(
+            &mut b,
+            ptr_ty,
+            helpers,
+            ctx_ptr,
+            ty_dm_filter_idx,
+            val_layout,
+        );
+        let bailout_blk = b.create_block();
+
+        let off_num_args = std::mem::offset_of!(JitCtx, num_args) as i32;
+        let off_num_arg_tags = std::mem::offset_of!(JitCtx, num_arg_tags) as i32;
+        let off_obj_args = std::mem::offset_of!(JitCtx, obj_args) as i32;
+        let off_list_args = std::mem::offset_of!(JitCtx, list_args) as i32;
+        let off_src_obj = std::mem::offset_of!(JitCtx, src_obj) as i32;
+
+        let fzero = b.ins().f32const(0.0);
+        let fone = b.ins().f32const(1.0);
+        let zero8 = b.ins().iconst(types::I8, 0);
+        let null_obj32 = b.ins().iconst(types::I32, NULL_OBJ_ID as i64);
+        let zero_ptr = b.ins().iconst(ptr_ty, 0);
+
+        let src_obj_val = if analyzed.needs_src_obj {
+            b.ins()
+                .load(types::I32, MemFlagsData::trusted(), ctx_ptr, off_src_obj)
+        } else {
+            null_obj32
+        };
+
+        let num_slots = cp.num_slots as usize;
+        let mut vars = BodySlotVars {
+            slot_val: Vec::with_capacity(num_slots),
+            slot_tag: Vec::with_capacity(num_slots),
+            slot_obj: Vec::with_capacity(num_slots),
+            slot_list: Vec::with_capacity(num_slots),
+            r_cur: Vec::with_capacity(analyzed.max_ranges),
+            r_end: Vec::with_capacity(analyzed.max_ranges),
+            r_step: Vec::with_capacity(analyzed.max_ranges),
+        };
+        for s in 0..num_slots {
+            vars.slot_val.push(b.declare_var(types::F32));
+            vars.slot_tag.push(b.declare_var(types::I8));
+            vars.slot_obj.push(b.declare_var(types::I32));
+            vars.slot_list.push(b.declare_var(ptr_ty));
+            b.def_var(vars.slot_val[s], fzero);
+            b.def_var(vars.slot_tag[s], zero8);
+            b.def_var(vars.slot_obj[s], null_obj32);
+            b.def_var(vars.slot_list[s], zero_ptr);
+        }
+        for d in 0..analyzed.max_ranges {
+            vars.r_cur.push(b.declare_var(types::F32));
+            vars.r_end.push(b.declare_var(types::F32));
+            vars.r_step.push(b.declare_var(types::F32));
+            b.def_var(vars.r_cur[d], fzero);
+            b.def_var(vars.r_end[d], fzero);
+            b.def_var(vars.r_step[d], fone);
+        }
+
+        let has_num_p = analyzed.param_kinds[..cp.fixed_params].contains(&SLOT_KIND_NUM);
+        let has_obj_p = analyzed.param_kinds[..cp.fixed_params].contains(&SLOT_KIND_OBJ);
+        let has_list_p = analyzed.param_kinds[..cp.fixed_params].contains(&SLOT_KIND_LIST);
+        let num_args_ptr = has_num_p.then(|| {
+            b.ins()
+                .load(ptr_ty, MemFlagsData::trusted(), ctx_ptr, off_num_args)
+        });
+        let num_tags_ptr = has_num_p.then(|| {
+            b.ins()
+                .load(ptr_ty, MemFlagsData::trusted(), ctx_ptr, off_num_arg_tags)
+        });
+        let obj_args_ptr = has_obj_p.then(|| {
+            b.ins()
+                .load(ptr_ty, MemFlagsData::trusted(), ctx_ptr, off_obj_args)
+        });
+        let list_args_ptr = has_list_p.then(|| {
+            b.ins()
+                .load(ptr_ty, MemFlagsData::trusted(), ctx_ptr, off_list_args)
+        });
+        for s in 0..cp.fixed_params {
+            match analyzed.param_kinds[s] {
+                SLOT_KIND_NUM => {
+                    let v = b.ins().load(
+                        types::F32,
+                        MemFlagsData::trusted(),
+                        num_args_ptr.unwrap(),
+                        (s as i32) * 4,
+                    );
+                    let t = b.ins().load(
+                        types::I8,
+                        MemFlagsData::trusted(),
+                        num_tags_ptr.unwrap(),
+                        s as i32,
+                    );
+                    b.def_var(vars.slot_val[s], v);
+                    b.def_var(vars.slot_tag[s], t);
+                }
+                SLOT_KIND_OBJ => {
+                    let id_v = b.ins().load(
+                        types::I32,
+                        MemFlagsData::trusted(),
+                        obj_args_ptr.unwrap(),
+                        (s as i32) * 4,
+                    );
+                    b.def_var(vars.slot_obj[s], id_v);
+                }
+                SLOT_KIND_LIST => {
+                    let lp_v = b.ins().load(
+                        ptr_ty,
+                        MemFlagsData::trusted(),
+                        list_args_ptr.unwrap(),
+                        (s as i32) * ptr_bytes,
+                    );
+                    b.def_var(vars.slot_list[s], lp_v);
+                }
+                _ => {}
             }
         }
 
-        if !terminated {
-            let v = b.use_var(dot_val);
-            let t = b.use_var(dot_tag);
-            let used = b.use_var(budget_var);
+        shared.emit_body(
+            &mut b,
+            vm,
+            cp,
+            &ops,
+            &analyzed,
+            &vars,
+            src_obj_val,
+            0,
+            ExitMode::WholeProc { bailout_blk },
+        );
+
+        b.switch_to_block(bailout_blk);
+        let bail_code = b.ins().iconst(types::I32, JIT_BAILOUT as i64);
+        b.ins().return_(&[bail_code]);
+
+        b.seal_all_blocks();
+        b.finalize(engine.module.target_config());
+    }
+
+    if engine.module.define_function(func_id, &mut ctx).is_err() {
+        engine.module.clear_context(&mut ctx);
+        return AnalyzeOutcome::Reject;
+    }
+    engine.module.clear_context(&mut ctx);
+    if engine.module.finalize_definitions().is_err() {
+        return AnalyzeOutcome::Reject;
+    }
+    let code_ptr = engine.module.get_finalized_function(func_id);
+    // SAFETY: Signature matches `unsafe extern "C" fn(*mut JitCtx) -> i32`.
+    let entry: JitEntryFn = unsafe { std::mem::transmute(code_ptr) };
+
+    let mono_caches =
+        vec![JitFieldICCache::empty(); analyzed.total_mono_caches].into_boxed_slice();
+    let has_num_params = analyzed.param_kinds[..cp.fixed_params].contains(&SLOT_KIND_NUM);
+    let has_obj_params = analyzed.param_kinds[..cp.fixed_params].contains(&SLOT_KIND_OBJ);
+    let has_list_params = analyzed.param_kinds[..cp.fixed_params].contains(&SLOT_KIND_LIST);
+    AnalyzeOutcome::Ready(Box::new(JitCompiled {
+        entry,
+        epoch: vm.jit_epoch.get(),
+        param_kinds: analyzed.param_kinds,
+        fixed_params: cp.fixed_params,
+        needs_src_obj: analyzed.needs_src_obj,
+        has_writes: analyzed.has_writes,
+        straight_line_budget: analyzed.straight_line_budget,
+        max_inline_depth: analyzed.max_inline_depth,
+        has_num_params,
+        has_obj_params,
+        has_list_params,
+        has_iters: analyzed.max_iters > 0,
+        mono_caches: UnsafeCell::new(mono_caches),
+        pins: JitPins::new(),
+    }))
+}
+
+fn compile_osr_loop(
+    engine: &mut JitEngine,
+    vm: &Vm,
+    cp: &CProc,
+    runtime_slots: &[Value],
+    header_pc: usize,
+    latch_pc: usize,
+    has_outer_range: bool,
+) -> Option<Box<OsrCompiled>> {
+    if engine.osr_unit_count >= MAX_OSR_UNITS_PER_THREAD {
+        return None;
+    }
+    let ops: Vec<Op> = cp.main.code.read_slice(|s| s.to_vec());
+    let analyzed =
+        analyze_osr_loop(vm, cp, &ops, runtime_slots, header_pc, latch_pc, has_outer_range)?;
+    let ptr_ty = engine.module.target_config().pointer_type();
+    let ptr_bytes = ptr_ty.bytes() as i32;
+
+    let mut sig = engine.module.make_signature();
+    sig.params.push(AbiParam::new(ptr_ty));
+    sig.returns.push(AbiParam::new(types::I32));
+    let id = engine.next_id;
+    engine.next_id += 1;
+    let func_id = engine
+        .module
+        .declare_function(&format!("dmrun_osr_{id}"), Linkage::Local, &sig)
+        .ok()?;
+
+    let mut ctx = engine.module.make_context();
+    ctx.func.signature = sig;
+    let helpers = LocalHelpers::declare(&mut engine.module, &engine.helpers, &mut ctx.func);
+    let ty_dm_filter_idx = vm.ty_dm_filter.map(|ti| ti.index() as u32);
+    let val_layout = value_num_null_jit_layout();
+
+    {
+        let mut b = FunctionBuilder::new(&mut ctx.func, &mut engine.fbx);
+        let entry_blk = b.create_block();
+        b.append_block_params_for_function_params(entry_blk);
+        b.switch_to_block(entry_blk);
+
+        let ctx_ptr = b.block_params(entry_blk)[0];
+        let shared = EmitShared::new(
+            &mut b,
+            ptr_ty,
+            helpers,
+            ctx_ptr,
+            ty_dm_filter_idx,
+            val_layout,
+        );
+        let common_exit_blk = b.create_block();
+
+        let exit_pc_var = b.declare_var(types::I32);
+        let exit_status_var = b.declare_var(types::I32);
+        let cur_loc_var = b.declare_var(types::I32);
+        let dirty_slots_var = b.declare_var(types::I64);
+
+        let off_num_args = std::mem::offset_of!(JitCtx, num_args) as i32;
+        let off_num_arg_tags = std::mem::offset_of!(JitCtx, num_arg_tags) as i32;
+        let off_obj_args = std::mem::offset_of!(JitCtx, obj_args) as i32;
+        let off_list_args = std::mem::offset_of!(JitCtx, list_args) as i32;
+        let off_src_obj = std::mem::offset_of!(JitCtx, src_obj) as i32;
+        let off_dirty_slots = std::mem::offset_of!(JitCtx, dirty_slots) as i32;
+        let off_range_cur = std::mem::offset_of!(JitCtx, range_cur) as i32;
+        let off_range_end = std::mem::offset_of!(JitCtx, range_end) as i32;
+        let off_range_step = std::mem::offset_of!(JitCtx, range_step) as i32;
+        let off_osr_exit_pc = std::mem::offset_of!(JitCtx, osr_exit_pc) as i32;
+        let off_osr_loc_idx = std::mem::offset_of!(JitCtx, osr_loc_idx) as i32;
+
+        let init_loc = b
+            .ins()
+            .load(types::I32, MemFlagsData::trusted(), ctx_ptr, off_osr_loc_idx);
+        let init_pc = b.ins().iconst(types::I32, header_pc as i64);
+        let init_st = b.ins().iconst(types::I32, JIT_OSR_GUARD_EXIT as i64);
+        let zero64 = b.ins().iconst(types::I64, 0);
+        b.def_var(cur_loc_var, init_loc);
+        b.def_var(exit_pc_var, init_pc);
+        b.def_var(exit_status_var, init_st);
+        b.def_var(dirty_slots_var, zero64);
+
+        let fzero = b.ins().f32const(0.0);
+        let fone = b.ins().f32const(1.0);
+        let zero8 = b.ins().iconst(types::I8, 0);
+        let null_obj32 = b.ins().iconst(types::I32, NULL_OBJ_ID as i64);
+        let zero_ptr = b.ins().iconst(ptr_ty, 0);
+
+        let src_obj_val = if analyzed.needs_src_obj {
             b.ins()
-                .store(MemFlagsData::trusted(), used, ctx_ptr, off_budget_used);
-            b.ins()
-                .store(MemFlagsData::trusted(), v, ctx_ptr, off_out_num);
-            let is_num = b.ins().icmp_imm_s(IntCC::NotEqual, t, 0);
-            let ok_num = b.ins().iconst(types::I32, JIT_OK_NUM as i64);
-            let ok_null = b.ins().iconst(types::I32, JIT_OK_NULL as i64);
-            let code = b.ins().select(is_num, ok_num, ok_null);
-            b.ins().return_(&[code]);
+                .load(types::I32, MemFlagsData::trusted(), ctx_ptr, off_src_obj)
+        } else {
+            null_obj32
+        };
+
+        let num_slots = cp.num_slots as usize;
+        let mut vars = BodySlotVars {
+            slot_val: Vec::with_capacity(num_slots),
+            slot_tag: Vec::with_capacity(num_slots),
+            slot_obj: Vec::with_capacity(num_slots),
+            slot_list: Vec::with_capacity(num_slots),
+            r_cur: Vec::with_capacity(analyzed.max_ranges),
+            r_end: Vec::with_capacity(analyzed.max_ranges),
+            r_step: Vec::with_capacity(analyzed.max_ranges),
+        };
+        for s in 0..num_slots {
+            vars.slot_val.push(b.declare_var(types::F32));
+            vars.slot_tag.push(b.declare_var(types::I8));
+            vars.slot_obj.push(b.declare_var(types::I32));
+            vars.slot_list.push(b.declare_var(ptr_ty));
+            b.def_var(vars.slot_val[s], fzero);
+            b.def_var(vars.slot_tag[s], zero8);
+            b.def_var(vars.slot_obj[s], null_obj32);
+            b.def_var(vars.slot_list[s], zero_ptr);
         }
+        for d in 0..analyzed.max_ranges {
+            vars.r_cur.push(b.declare_var(types::F32));
+            vars.r_end.push(b.declare_var(types::F32));
+            vars.r_step.push(b.declare_var(types::F32));
+            b.def_var(vars.r_cur[d], fzero);
+            b.def_var(vars.r_end[d], fzero);
+            b.def_var(vars.r_step[d], fone);
+        }
+
+        // Selectively import ONLY slots actually touched by the hot loop region.
+        let num_args_ptr = (!analyzed.num_import_slots.is_empty()).then(|| {
+            b.ins()
+                .load(ptr_ty, MemFlagsData::trusted(), ctx_ptr, off_num_args)
+        });
+        let num_tags_ptr = (!analyzed.num_import_slots.is_empty()).then(|| {
+            b.ins()
+                .load(ptr_ty, MemFlagsData::trusted(), ctx_ptr, off_num_arg_tags)
+        });
+        let obj_args_ptr = (!analyzed.obj_import_slots.is_empty()).then(|| {
+            b.ins()
+                .load(ptr_ty, MemFlagsData::trusted(), ctx_ptr, off_obj_args)
+        });
+        let list_args_ptr = (!analyzed.list_import_slots.is_empty()).then(|| {
+            b.ins()
+                .load(ptr_ty, MemFlagsData::trusted(), ctx_ptr, off_list_args)
+        });
+
+        for &s16 in &analyzed.num_import_slots {
+            let s = s16 as usize;
+            let v = b.ins().load(
+                types::F32,
+                MemFlagsData::trusted(),
+                num_args_ptr.unwrap(),
+                (s as i32) * 4,
+            );
+            let t = b.ins().load(
+                types::I8,
+                MemFlagsData::trusted(),
+                num_tags_ptr.unwrap(),
+                s as i32,
+            );
+            b.def_var(vars.slot_val[s], v);
+            b.def_var(vars.slot_tag[s], t);
+        }
+        for &s16 in &analyzed.obj_import_slots {
+            let s = s16 as usize;
+            let id_v = b.ins().load(
+                types::I32,
+                MemFlagsData::trusted(),
+                obj_args_ptr.unwrap(),
+                (s as i32) * 4,
+            );
+            b.def_var(vars.slot_obj[s], id_v);
+        }
+        for &s16 in &analyzed.list_import_slots {
+            let s = s16 as usize;
+            let lp_v = b.ins().load(
+                ptr_ty,
+                MemFlagsData::trusted(),
+                list_args_ptr.unwrap(),
+                (s as i32) * ptr_bytes,
+            );
+            b.def_var(vars.slot_list[s], lp_v);
+        }
+
+        if analyzed.needs_outer_range {
+            let rc = b
+                .ins()
+                .load(types::F32, MemFlagsData::trusted(), ctx_ptr, off_range_cur);
+            let re = b
+                .ins()
+                .load(types::F32, MemFlagsData::trusted(), ctx_ptr, off_range_end);
+            let rs = b
+                .ins()
+                .load(types::F32, MemFlagsData::trusted(), ctx_ptr, off_range_step);
+            b.def_var(vars.r_cur[0], rc);
+            b.def_var(vars.r_end[0], re);
+            b.def_var(vars.r_step[0], rs);
+        }
+
+        let mut osr_exit = OsrExitState {
+            header_pc,
+            latch_pc,
+            common_exit_blk,
+            exit_pc_var,
+            exit_status_var,
+            cur_loc_var,
+            dirty_slots_var,
+            normal_exits: Vec::new(),
+            cold_exits: Vec::new(),
+            guard_exits: Vec::new(),
+        };
+
+        shared.emit_body(
+            &mut b,
+            vm,
+            cp,
+            &ops,
+            &analyzed,
+            &vars,
+            src_obj_val,
+            header_pc,
+            ExitMode::Osr(&mut osr_exit),
+        );
+        osr_exit.emit_trampolines(&mut b);
+
+        b.switch_to_block(common_exit_blk);
+        let used = b.use_var(shared.budget_var);
+        b.ins()
+            .store(MemFlagsData::trusted(), used, ctx_ptr, shared.off_budget_used);
+        let ic = b.use_var(shared.inlined_calls_var);
+        b.ins().store(
+            MemFlagsData::trusted(),
+            ic,
+            ctx_ptr,
+            shared.off_inlined_calls,
+        );
+        let dirty = b.use_var(dirty_slots_var);
+        b.ins()
+            .store(MemFlagsData::trusted(), dirty, ctx_ptr, off_dirty_slots);
+        let epc = b.use_var(exit_pc_var);
+        b.ins()
+            .store(MemFlagsData::trusted(), epc, ctx_ptr, off_osr_exit_pc);
+        let eloc = b.use_var(cur_loc_var);
+        b.ins()
+            .store(MemFlagsData::trusted(), eloc, ctx_ptr, off_osr_loc_idx);
+        if analyzed.needs_outer_range {
+            let rc = b.use_var(vars.r_cur[0]);
+            let re = b.use_var(vars.r_end[0]);
+            let rs = b.use_var(vars.r_step[0]);
+            b.ins()
+                .store(MemFlagsData::trusted(), rc, ctx_ptr, off_range_cur);
+            b.ins()
+                .store(MemFlagsData::trusted(), re, ctx_ptr, off_range_end);
+            b.ins()
+                .store(MemFlagsData::trusted(), rs, ctx_ptr, off_range_step);
+        }
+        if !analyzed.num_import_slots.is_empty() {
+            let nptr = b
+                .ins()
+                .load(ptr_ty, MemFlagsData::trusted(), ctx_ptr, off_num_args);
+            let tptr = b
+                .ins()
+                .load(ptr_ty, MemFlagsData::trusted(), ctx_ptr, off_num_arg_tags);
+            for &s16 in &analyzed.num_import_slots {
+                let s = s16 as usize;
+                let v = b.use_var(vars.slot_val[s]);
+                let t = b.use_var(vars.slot_tag[s]);
+                b.ins()
+                    .store(MemFlagsData::trusted(), v, nptr, (s as i32) * 4);
+                b.ins().store(MemFlagsData::trusted(), t, tptr, s as i32);
+            }
+        }
+        let st = b.use_var(exit_status_var);
+        b.ins().return_(&[st]);
 
         b.seal_all_blocks();
         b.finalize(engine.module.target_config());
@@ -5851,24 +9051,22 @@ fn compile_to_native(engine: &mut JitEngine, vm: &Vm, cp: &CProc) -> Option<Box<
     let code_ptr = engine.module.get_finalized_function(func_id);
     // SAFETY: Signature matches `unsafe extern "C" fn(*mut JitCtx) -> i32`.
     let entry: JitEntryFn = unsafe { std::mem::transmute(code_ptr) };
+    engine.osr_unit_count += 1;
 
     let mono_caches =
         vec![JitFieldICCache::empty(); analyzed.total_mono_caches].into_boxed_slice();
-    let has_num_params = analyzed.param_kinds[..cp.fixed_params].contains(&SLOT_KIND_NUM);
-    let has_obj_params = analyzed.param_kinds[..cp.fixed_params].contains(&SLOT_KIND_OBJ);
-    let has_list_params = analyzed.param_kinds[..cp.fixed_params].contains(&SLOT_KIND_LIST);
-    Some(Box::new(JitCompiled {
+    Some(Box::new(OsrCompiled {
         entry,
-        param_kinds: analyzed.param_kinds,
-        fixed_params: cp.fixed_params,
+        epoch: vm.jit_epoch.get(),
+        num_import_slots: analyzed.num_import_slots.into_boxed_slice(),
+        obj_import_slots: analyzed.obj_import_slots.into_boxed_slice(),
+        list_import_slots: analyzed.list_import_slots.into_boxed_slice(),
         needs_src_obj: analyzed.needs_src_obj,
-        has_num_params,
-        has_obj_params,
-        has_list_params,
-        has_iters: analyzed.max_iters > 0,
+        needs_outer_range: analyzed.needs_outer_range,
+        has_writes: analyzed.has_writes,
+        max_inline_depth: analyzed.max_inline_depth,
         mono_caches: UnsafeCell::new(mono_caches),
-        pinned_layouts: RefCell::new(Vec::new()),
-        pinned_defaults: RefCell::new(Vec::new()),
+        pins: JitPins::new(),
     }))
 }
 
@@ -5888,36 +9086,55 @@ fn resolve_or_compile_jit(
     cp: &CProc,
     next_call_delta: u32,
 ) -> Option<*const JitCompiled> {
+    let cur_epoch = vm.jit_epoch.get();
     let state = cp.jit_state.get();
     if state == JIT_STATE_READY {
-        return Some(cp.jit_code_ptr.get() as *const JitCompiled);
-    }
-    if state == JIT_STATE_REJECTED {
+        let ptr = cp.jit_code_ptr.get() as *const JitCompiled;
+        if !ptr.is_null() && unsafe { (*ptr).epoch == cur_epoch } {
+            return Some(ptr);
+        }
+        // Stale epoch (hot-reload / proc override): recompile cleanly.
+        cp.invalidate_jit();
+    } else if state == JIT_STATE_REJECTED {
         return None;
     }
     let thresh = jit_threshold();
-    if cp.call_count.get().saturating_add(next_call_delta) < thresh
-        && cp.heat.get().saturating_add(next_call_delta) < thresh
-    {
+    let eff_calls = cp.call_count.get().saturating_add(next_call_delta);
+    let eff_heat = cp.heat.get().saturating_add(next_call_delta);
+    if eff_calls < thresh && eff_heat < thresh {
         return None;
     }
-    let ptr_opt = JIT_ENGINE.with(|cell| {
+    let outcome = JIT_ENGINE.with(|cell| {
         let mut guard = cell.borrow_mut();
         let engine_opt = guard.get_or_insert_with(JitEngine::new);
-        let engine = engine_opt.as_mut()?;
-        let compiled = compile_to_native(engine, vm, cp)?;
-        let raw = (&*compiled) as *const JitCompiled;
-        engine.compiled.push(compiled);
-        Some(raw)
+        let Some(engine) = engine_opt.as_mut() else {
+            return AnalyzeOutcome::Reject;
+        };
+        match compile_to_native(engine, vm, cp) {
+            AnalyzeOutcome::Ready(compiled) => {
+                let raw = (&*compiled) as *const JitCompiled;
+                engine.compiled.push(compiled);
+                AnalyzeOutcome::Ready(raw)
+            }
+            AnalyzeOutcome::DeferForWarmIC => AnalyzeOutcome::DeferForWarmIC,
+            AnalyzeOutcome::Reject => AnalyzeOutcome::Reject,
+        }
     });
-    match ptr_opt {
-        Some(raw) => {
+    match outcome {
+        AnalyzeOutcome::Ready(raw) => {
             cp.jit_code_ptr.set(raw as usize);
             cp.jit_state.set(JIT_STATE_READY);
             vm.vm_stats.jit_compiled += 1;
             Some(raw)
         }
-        None => {
+        AnalyzeOutcome::DeferForWarmIC => {
+            // Allow interpreted warm-up runs so callee compilation & call ICs can populate.
+            if eff_calls >= 8 && eff_heat >= 8 {
+                cp.jit_state.set(JIT_STATE_REJECTED);
+            }
+            None
+        }
+        AnalyzeOutcome::Reject => {
             cp.jit_state.set(JIT_STATE_REJECTED);
             None
         }
@@ -5943,7 +9160,7 @@ fn unbox_src_obj(vm: &Vm, src: &Value) -> Option<u32> {
 }
 
 /// Unbox one parameter into the `MaybeUninit` argument arrays.
-/// SAFETY: `i < MAX_JIT_PARAMS` and the caller passes the buffer matching `kind`.
+/// SAFETY: `i < buf_len` and the caller passes the buffer matching `kind`.
 #[inline]
 unsafe fn unbox_param(
     vm: &Vm,
@@ -6025,6 +9242,25 @@ pub(super) fn try_exec_jit_frameless(
     // and `Rc<CProc>` is `!Send`.
     let compiled = unsafe { &*compiled_ptr };
 
+    let max_budget = 2_000_000_000u64.saturating_sub(vm.budget);
+    if max_budget == 0 {
+        return None;
+    }
+    if compiled.has_writes
+        && (crate::interp::trace_write_active() || max_budget < compiled.straight_line_budget)
+    {
+        return None;
+    }
+    if compiled.max_inline_depth > 0
+        && (crate::interp::trace_active()
+            || crate::interp::proc_stats_enabled()
+            || vm.profile.enabled
+            || vm.depth + compiled.max_inline_depth + 1 >= crate::interp::MAX_DEPTH
+            || vm.stack_is_low())
+    {
+        return None;
+    }
+
     // Use `MaybeUninit` so unused parameter slots are never zero-initialized on entry;
     // JIT IR only reads indices `i` with matching `compiled.param_kinds[i]`.
     let mut num_args = MaybeUninit::<[f32; MAX_JIT_PARAMS]>::uninit();
@@ -6070,11 +9306,6 @@ pub(super) fn try_exec_jit_frameless(
         NULL_OBJ_ID
     };
 
-    let max_budget = 2_000_000_000u64.saturating_sub(vm.budget);
-    if max_budget == 0 {
-        return None;
-    }
-
     let mono_caches_ptr = unsafe {
         let slice = &mut *compiled.mono_caches.get();
         if slice.is_empty() {
@@ -6089,16 +9320,16 @@ pub(super) fn try_exec_jit_frameless(
         obj_pages_ptr: vm.objs.pages_as_ptr(),
         obj_pages_len: vm.objs.pages_len(),
         mono_caches_ptr,
-        compiled: compiled_ptr,
+        compiled_pins: &compiled.pins as *const JitPins,
         num_args: if compiled.has_num_params {
             num_ptr
         } else {
-            std::ptr::null()
+            std::ptr::null_mut()
         },
         num_arg_tags: if compiled.has_num_params {
             tag_ptr
         } else {
-            std::ptr::null()
+            std::ptr::null_mut()
         },
         obj_args: if compiled.has_obj_params {
             obj_ptr
@@ -6114,9 +9345,17 @@ pub(super) fn try_exec_jit_frameless(
         iter_lens: MaybeUninit::uninit(),
         max_budget,
         budget_used: 0,
+        inlined_calls: 0,
+        dirty_slots: 0,
         src_obj,
         out_num: 0.0,
         out_obj: NULL_OBJ_ID,
+        range_cur: 0.0,
+        range_end: 0.0,
+        range_step: 1.0,
+        osr_exit_pc: 0,
+        osr_loc_idx: u32::MAX,
+        hud_watchers_empty: u8::from(crate::interp::hud_watchers_empty()),
         iter_storage: compiled.has_iters.then(|| JIT_ITERS.take()),
     };
 
@@ -6131,8 +9370,9 @@ pub(super) fn try_exec_jit_frameless(
             cp.call_count.set(cp.call_count.get().saturating_add(1));
             cp.jit_bailouts.set(0);
             vm.budget = vm.budget.saturating_add(jit_ctx.budget_used);
-            vm.vm_stats.vm_calls += 1;
+            vm.vm_stats.vm_calls += 1 + jit_ctx.inlined_calls;
             vm.vm_stats.jit_calls += 1;
+            vm.vm_stats.jit_inlined_calls += jit_ctx.inlined_calls;
             if let Value::Ref(id) = src {
                 if vm.gc_counts.as_ref().is_some_and(|c| c.count(*id) == 0) {
                     vm.gc_queue_candidate(*id);
@@ -6184,6 +9424,25 @@ pub(super) fn try_exec_jit(vm: &mut Vm, f: &mut Frame, cp: &CProc) -> bool {
     // and `Rc<CProc>` is `!Send`.
     let compiled = unsafe { &*compiled_ptr };
 
+    let max_budget = 2_000_000_000u64.saturating_sub(vm.budget);
+    if max_budget == 0 {
+        return false;
+    }
+    if compiled.has_writes
+        && (crate::interp::trace_write_active() || max_budget < compiled.straight_line_budget)
+    {
+        return false;
+    }
+    if compiled.max_inline_depth > 0
+        && (crate::interp::trace_active()
+            || crate::interp::proc_stats_enabled()
+            || vm.profile.enabled
+            || vm.depth + compiled.max_inline_depth >= crate::interp::MAX_DEPTH
+            || vm.stack_is_low())
+    {
+        return false;
+    }
+
     let mut num_args = MaybeUninit::<[f32; MAX_JIT_PARAMS]>::uninit();
     let mut num_arg_tags = MaybeUninit::<[u8; MAX_JIT_PARAMS]>::uninit();
     let mut obj_args = MaybeUninit::<[u32; MAX_JIT_PARAMS]>::uninit();
@@ -6224,11 +9483,6 @@ pub(super) fn try_exec_jit(vm: &mut Vm, f: &mut Frame, cp: &CProc) -> bool {
         NULL_OBJ_ID
     };
 
-    let max_budget = 2_000_000_000u64.saturating_sub(vm.budget);
-    if max_budget == 0 {
-        return false;
-    }
-
     let mono_caches_ptr = unsafe {
         let slice = &mut *compiled.mono_caches.get();
         if slice.is_empty() {
@@ -6243,16 +9497,16 @@ pub(super) fn try_exec_jit(vm: &mut Vm, f: &mut Frame, cp: &CProc) -> bool {
         obj_pages_ptr: vm.objs.pages_as_ptr(),
         obj_pages_len: vm.objs.pages_len(),
         mono_caches_ptr,
-        compiled: compiled_ptr,
+        compiled_pins: &compiled.pins as *const JitPins,
         num_args: if compiled.has_num_params {
             num_ptr
         } else {
-            std::ptr::null()
+            std::ptr::null_mut()
         },
         num_arg_tags: if compiled.has_num_params {
             tag_ptr
         } else {
-            std::ptr::null()
+            std::ptr::null_mut()
         },
         obj_args: if compiled.has_obj_params {
             obj_ptr
@@ -6268,9 +9522,17 @@ pub(super) fn try_exec_jit(vm: &mut Vm, f: &mut Frame, cp: &CProc) -> bool {
         iter_lens: MaybeUninit::uninit(),
         max_budget,
         budget_used: 0,
+        inlined_calls: 0,
+        dirty_slots: 0,
         src_obj,
         out_num: 0.0,
         out_obj: NULL_OBJ_ID,
+        range_cur: 0.0,
+        range_end: 0.0,
+        range_step: 1.0,
+        osr_exit_pc: 0,
+        osr_loc_idx: u32::MAX,
+        hud_watchers_empty: u8::from(crate::interp::hud_watchers_empty()),
         iter_storage: compiled.has_iters.then(|| JIT_ITERS.take()),
     };
 
@@ -6283,8 +9545,9 @@ pub(super) fn try_exec_jit(vm: &mut Vm, f: &mut Frame, cp: &CProc) -> bool {
         JIT_OK_NUM => {
             cp.jit_bailouts.set(0);
             vm.budget = vm.budget.saturating_add(jit_ctx.budget_used);
-            vm.vm_stats.vm_calls += 1;
+            vm.vm_stats.vm_calls += 1 + jit_ctx.inlined_calls;
             vm.vm_stats.jit_calls += 1;
+            vm.vm_stats.jit_inlined_calls += jit_ctx.inlined_calls;
             let old = std::mem::replace(&mut f.dot, Value::Num(jit_ctx.out_num));
             if old.is_gc() {
                 vm.gc_release(&old);
@@ -6294,8 +9557,9 @@ pub(super) fn try_exec_jit(vm: &mut Vm, f: &mut Frame, cp: &CProc) -> bool {
         JIT_OK_NULL => {
             cp.jit_bailouts.set(0);
             vm.budget = vm.budget.saturating_add(jit_ctx.budget_used);
-            vm.vm_stats.vm_calls += 1;
+            vm.vm_stats.vm_calls += 1 + jit_ctx.inlined_calls;
             vm.vm_stats.jit_calls += 1;
+            vm.vm_stats.jit_inlined_calls += jit_ctx.inlined_calls;
             let old = std::mem::replace(&mut f.dot, Value::Null);
             if old.is_gc() {
                 vm.gc_release(&old);
@@ -6305,8 +9569,9 @@ pub(super) fn try_exec_jit(vm: &mut Vm, f: &mut Frame, cp: &CProc) -> bool {
         JIT_OK_OBJ => {
             cp.jit_bailouts.set(0);
             vm.budget = vm.budget.saturating_add(jit_ctx.budget_used);
-            vm.vm_stats.vm_calls += 1;
+            vm.vm_stats.vm_calls += 1 + jit_ctx.inlined_calls;
             vm.vm_stats.jit_calls += 1;
+            vm.vm_stats.jit_inlined_calls += jit_ctx.inlined_calls;
             let new_val = Value::Ref(ObjId(jit_ctx.out_obj));
             vm.gc_retain(&new_val);
             let old = std::mem::replace(&mut f.dot, new_val);
@@ -6320,6 +9585,334 @@ pub(super) fn try_exec_jit(vm: &mut Vm, f: &mut Frame, cp: &CProc) -> bool {
             false
         }
     }
+}
+
+/// Expansion C: Natural-loop On-Stack Replacement (OSR) entry called from
+/// `exec_cblock_inner` on a hot loop backedge (`header_pc <= latch_pc`).
+/// Returns `Some((exit_pc, out_loc_idx))` if OSR executed and committed state;
+/// returns `None` if OSR is unavailable/rejected/inapplicable (zero VM state modified).
+pub(super) fn try_exec_osr(
+    vm: &mut Vm,
+    f: &mut Frame,
+    cp: &CProc,
+    header_pc: usize,
+    latch_pc: usize,
+    mut range_top: Option<&mut RangeState>,
+    cur_loc_idx: Option<u32>,
+) -> Option<(usize, Option<u32>)> {
+    if !jit_enabled()
+        || vm.has_gc_pending()
+        || f.dead_catch().is_some()
+        || f.args_used.get()
+        || f.has_locals()
+        || f.has_statics()
+        || crate::interp::trace_active()
+        || crate::interp::proc_stats_enabled()
+        || vm.profile.enabled
+        || vm.export_dot_next
+        || f.slot_locals.len() < cp.num_slots as usize
+        || (cp.num_slots as usize) > MAX_JIT_SLOTS
+    {
+        return None;
+    }
+
+    let max_budget = 2_000_000_000u64.saturating_sub(vm.budget);
+    if max_budget == 0 {
+        return None;
+    }
+
+    let cur_epoch = vm.jit_epoch.get();
+    let mut table_ptr = cp.jit_osr_ptr.get() as *mut OsrProcTable;
+    if table_ptr.is_null() {
+        let new_ptr = JIT_ENGINE.with(|cell| {
+            let mut guard = cell.borrow_mut();
+            let engine_opt = guard.get_or_insert_with(JitEngine::new);
+            let engine = engine_opt.as_mut()?;
+            let mut tbl = Box::new(OsrProcTable {
+                epoch: cur_epoch,
+                entries: Vec::new(),
+            });
+            let raw = (&mut *tbl) as *mut OsrProcTable;
+            engine.osr_tables.push(tbl);
+            Some(raw)
+        })?;
+        cp.jit_osr_ptr.set(new_ptr as usize);
+        table_ptr = new_ptr;
+    }
+
+    // SAFETY: `table_ptr` lives in this thread's `JIT_ENGINE` for the thread lifetime,
+    // and OSR is strictly non-reentrant (no nested DM calls ever escape OSR).
+    let table = unsafe { &mut *table_ptr };
+    if table.epoch != cur_epoch {
+        table.entries.clear();
+        table.epoch = cur_epoch;
+    }
+
+    let header32 = u32::try_from(header_pc).ok()?;
+    let entry_idx = match table.entries.iter().position(|e| e.header_pc == header32) {
+        Some(idx) => {
+            if table.entries[idx].state == OSR_STATE_REJECTED {
+                return None;
+            }
+            idx
+        }
+        None => {
+            if table.entries.len() >= MAX_OSR_LOOPS_PER_PROC {
+                return None;
+            }
+            let compiled_opt = JIT_ENGINE.with(|cell| {
+                let mut guard = cell.borrow_mut();
+                let engine_opt = guard.get_or_insert_with(JitEngine::new);
+                let engine = engine_opt.as_mut()?;
+                compile_osr_loop(
+                    engine,
+                    vm,
+                    cp,
+                    &f.slot_locals,
+                    header_pc,
+                    latch_pc,
+                    range_top.is_some(),
+                )
+            });
+            let idx = table.entries.len();
+            match compiled_opt {
+                Some(compiled) => {
+                    vm.vm_stats.osr_compiled += 1;
+                    table.entries.push(OsrSlotEntry {
+                        header_pc: header32,
+                        state: OSR_STATE_READY,
+                        guard_exits: 0,
+                        compiled: Some(compiled),
+                    });
+                    idx
+                }
+                None => {
+                    table.entries.push(OsrSlotEntry {
+                        header_pc: header32,
+                        state: OSR_STATE_REJECTED,
+                        guard_exits: 0,
+                        compiled: None,
+                    });
+                    return None;
+                }
+            }
+        }
+    };
+
+    let osr_ptr: *const OsrCompiled = match table.entries[entry_idx].compiled.as_deref() {
+        Some(c) if c.epoch == cur_epoch => c as *const OsrCompiled,
+        _ => return None,
+    };
+    let osr = unsafe { &*osr_ptr };
+
+    if osr.has_writes && crate::interp::trace_write_active() {
+        return None;
+    }
+    if osr.max_inline_depth > 0
+        && (vm.depth + osr.max_inline_depth >= crate::interp::MAX_DEPTH || vm.stack_is_low())
+    {
+        return None;
+    }
+    if osr.needs_outer_range && range_top.is_none() {
+        return None;
+    }
+
+    let mut num_args = MaybeUninit::<[f32; MAX_JIT_SLOTS]>::uninit();
+    let mut num_arg_tags = MaybeUninit::<[u8; MAX_JIT_SLOTS]>::uninit();
+    let mut obj_args = MaybeUninit::<[u32; MAX_JIT_SLOTS]>::uninit();
+    let mut list_args = MaybeUninit::<[*const ListCell; MAX_JIT_SLOTS]>::uninit();
+    let num_ptr = num_args.as_mut_ptr().cast::<f32>();
+    let tag_ptr = num_arg_tags.as_mut_ptr().cast::<u8>();
+    let obj_ptr = obj_args.as_mut_ptr().cast::<u32>();
+    let list_ptr = list_args.as_mut_ptr().cast::<*const ListCell>();
+
+    for &s16 in osr.num_import_slots.iter() {
+        let s = s16 as usize;
+        let ok = unsafe {
+            unbox_param(
+                vm,
+                SLOT_KIND_NUM,
+                s,
+                &f.slot_locals[s],
+                num_ptr,
+                tag_ptr,
+                obj_ptr,
+                list_ptr,
+            )
+        };
+        if !ok {
+            return None;
+        }
+    }
+    for &s16 in osr.obj_import_slots.iter() {
+        let s = s16 as usize;
+        let ok = unsafe {
+            unbox_param(
+                vm,
+                SLOT_KIND_OBJ,
+                s,
+                &f.slot_locals[s],
+                num_ptr,
+                tag_ptr,
+                obj_ptr,
+                list_ptr,
+            )
+        };
+        if !ok {
+            return None;
+        }
+    }
+    for &s16 in osr.list_import_slots.iter() {
+        let s = s16 as usize;
+        let ok = unsafe {
+            unbox_param(
+                vm,
+                SLOT_KIND_LIST,
+                s,
+                &f.slot_locals[s],
+                num_ptr,
+                tag_ptr,
+                obj_ptr,
+                list_ptr,
+            )
+        };
+        if !ok {
+            return None;
+        }
+    }
+
+    let src_obj = if osr.needs_src_obj {
+        unbox_src_obj(vm, &f.src)?
+    } else {
+        NULL_OBJ_ID
+    };
+
+    let (range_cur, range_end, range_step) = if osr.needs_outer_range {
+        let r = range_top.as_deref().unwrap();
+        (r.cur, r.end, r.step)
+    } else {
+        (0.0, 0.0, 1.0)
+    };
+
+    let mono_caches_ptr = unsafe {
+        let slice = &mut *osr.mono_caches.get();
+        if slice.is_empty() {
+            std::ptr::null_mut()
+        } else {
+            slice.as_mut_ptr()
+        }
+    };
+
+    let mut jit_ctx = JitCtx {
+        vm: vm as *mut Vm,
+        cp: cp as *const CProc,
+        obj_pages_ptr: vm.objs.pages_as_ptr(),
+        obj_pages_len: vm.objs.pages_len(),
+        mono_caches_ptr,
+        compiled_pins: &osr.pins as *const JitPins,
+        num_args: if osr.num_import_slots.is_empty() {
+            std::ptr::null_mut()
+        } else {
+            num_ptr
+        },
+        num_arg_tags: if osr.num_import_slots.is_empty() {
+            std::ptr::null_mut()
+        } else {
+            tag_ptr
+        },
+        obj_args: if osr.obj_import_slots.is_empty() {
+            std::ptr::null()
+        } else {
+            obj_ptr
+        },
+        list_args: if osr.list_import_slots.is_empty() {
+            std::ptr::null()
+        } else {
+            list_ptr
+        },
+        iter_ptrs: MaybeUninit::uninit(),
+        iter_lens: MaybeUninit::uninit(),
+        max_budget,
+        budget_used: 0,
+        inlined_calls: 0,
+        dirty_slots: 0,
+        src_obj,
+        out_num: 0.0,
+        out_obj: NULL_OBJ_ID,
+        range_cur,
+        range_end,
+        range_step,
+        osr_exit_pc: header32,
+        osr_loc_idx: cur_loc_idx.unwrap_or(u32::MAX),
+        hud_watchers_empty: u8::from(crate::interp::hud_watchers_empty()),
+        iter_storage: None,
+    };
+
+    // SAFETY: `jit_ctx` pointers remain valid for the duration of this non-reentrant OSR call.
+    let status = unsafe { (osr.entry)(&mut jit_ctx) };
+    if !matches!(
+        status,
+        JIT_OSR_EXIT | JIT_OSR_COLD_EXIT | JIT_OSR_GUARD_EXIT
+    ) {
+        return None;
+    }
+
+    vm.budget = vm.budget.saturating_add(jit_ctx.budget_used);
+    vm.vm_stats.vm_calls += jit_ctx.inlined_calls;
+    vm.vm_stats.jit_inlined_calls += jit_ctx.inlined_calls;
+    vm.vm_stats.osr_entries += 1;
+
+    // Commit ONLY modified `SLOT_KIND_NUM` slots back to `f.slot_locals`.
+    // Entry unboxing verified every imported `SLOT_KIND_NUM` slot held `Num | Null` (non-GC).
+    let mut dirty = jit_ctx.dirty_slots;
+    while dirty != 0 {
+        let s = dirty.trailing_zeros() as usize;
+        dirty &= dirty - 1;
+        debug_assert!(s < f.slot_locals.len());
+        let tag = unsafe { *tag_ptr.add(s) };
+        let val = if tag != 0 {
+            Value::Num(unsafe { *num_ptr.add(s) })
+        } else {
+            Value::Null
+        };
+        debug_assert!(!f.slot_locals[s].is_gc());
+        f.slot_locals[s] = val;
+        f.set_slot_declared(s);
+    }
+
+    if osr.needs_outer_range {
+        if let Some(r) = range_top.as_deref_mut() {
+            r.cur = jit_ctx.range_cur;
+            r.end = jit_ctx.range_end;
+            r.step = jit_ctx.range_step;
+        }
+    }
+
+    let entry = &mut table.entries[entry_idx];
+    match status {
+        JIT_OSR_EXIT => {
+            entry.guard_exits = 0;
+        }
+        JIT_OSR_COLD_EXIT => {
+            entry.guard_exits = 0;
+            vm.vm_stats.osr_side_exits += 1;
+        }
+        JIT_OSR_GUARD_EXIT => {
+            vm.vm_stats.osr_side_exits += 1;
+            if jit_ctx.budget_used == 0 && vm.budget < 2_000_000_000 {
+                entry.guard_exits = entry.guard_exits.saturating_add(1);
+                if entry.guard_exits >= MAX_CONSECUTIVE_OSR_GUARD_EXITS {
+                    entry.state = OSR_STATE_REJECTED;
+                }
+            } else {
+                entry.guard_exits = 0;
+            }
+        }
+        _ => {}
+    }
+
+    let out_loc = (jit_ctx.osr_loc_idx != u32::MAX).then_some(jit_ctx.osr_loc_idx);
+    Some((jit_ctx.osr_exit_pc as usize, out_loc))
 }
 
 
@@ -7052,5 +10645,666 @@ var/global/OUT = ""
     OUT = "[a]|[caught]"
 "#;
         assert_three_tier_parity(err_src, &["read_x"], &[], Some(2));
+    }
+
+    #[test]
+    fn wave2_a1_scalar_numeric_field_writes_parity() {
+        let src = r#"
+/world
+    maxx = 2
+    maxy = 2
+    maxz = 1
+
+var/global/OUT = ""
+var/global/datum/thing/G_THING = null
+var/global/obj/counter/G_ATOM = null
+
+/datum/thing
+    var/n = 0
+    var/const/k = 7
+
+/datum/thing/proc/set_n(x)
+    n = x
+
+/datum/thing/proc/bump_pop(x)
+    n += x
+
+/datum/thing/proc/bump_ret(x)
+    return (n += x)
+
+/datum/thing/proc/sub_pop(x)
+    n -= x
+
+/datum/thing/proc/mul_pop(x)
+    n *= x
+
+/datum/thing/proc/div_pop(x)
+    n /= x
+
+/datum/thing/proc/mod_pop(x)
+    n %= x
+
+/datum/thing/proc/bump_then_div(d)
+    n += 1
+    var/r = 10 / d
+    return r
+
+/datum/thing/proc/write_const(x)
+    k = x
+
+/obj/counter
+    var/n = 10
+    var/light_range = 0
+
+/obj/counter/proc/bump_pop(x)
+    n += x
+
+/obj/counter/proc/set_visual(x)
+    alpha = x
+
+/obj/counter/proc/set_light(x)
+    light_range = x
+
+/proc/ext_set_pop(datum/thing/T, x)
+    T.n = x
+
+/proc/ext_set_ret(datum/thing/T, x)
+    return (T.n = x)
+
+/proc/ext_add(datum/thing/T, x)
+    return (T.n += x)
+
+/proc/ext_sub(datum/thing/T, x)
+    return (T.n -= x)
+
+/proc/ext_mul(datum/thing/T, x)
+    return (T.n *= x)
+
+/proc/ext_div(datum/thing/T, x)
+    return (T.n /= x)
+
+/proc/ext_mod(datum/thing/T, x)
+    return (T.n %= x)
+
+/world/New()
+    // 1. First-write default->own promotion + fast-path own writes across all 6 A1 ops
+    var/datum/thing/T = new
+    G_THING = T
+    T.bump_pop(1)
+    T.bump_pop(4)
+    var/r1 = T.bump_ret(5)
+    T.sub_pop(2)
+    T.mul_pop(3)
+    T.div_pop(4)
+    T.mod_pop(5)
+    var/after_self = "[r1],[T.n]"
+
+    T.set_n(10)
+    T.set_n(20)
+    var/r2 = ext_set_ret(T, 30)
+    ext_set_pop(T, 40)
+    var/r3 = ext_add(T, 10)
+    var/r4 = ext_sub(T, 5)
+    var/r5 = ext_mul(T, 2)
+    var/r6 = ext_div(T, 3)
+    var/r7 = ext_mod(T, 7)
+    var/after_ext = "[r2],[r3],[r4],[r5],[r6],[r7],[T.n]"
+
+    // 2. Plain /atom counter (zero rev bump, compiles cleanly)
+    var/obj/counter/A = new
+    G_ATOM = A
+    A.bump_pop(5)
+    A.bump_pop(7)
+    // Visual & light vars must be rejected from A1 JIT and still work identically
+    A.set_visual(128)
+    A.set_light(3)
+    var/atom_out = "[A.n],[A.alpha],[A.light_range]"
+
+    // 3. Zero-double-write guarantee: proc with fallible op after write
+    var/datum/thing/D = new
+    D.set_n(100)
+    var/ok_div = D.bump_then_div(2)
+    var/err_div = 0
+    try
+        D.bump_then_div(0)
+    catch(var/exception/e)
+        err_div = 1
+    // Must be 102 (100 + 1 + 1), NEVER 103!
+    var/zdw = "[ok_div],[err_div],[D.n]"
+
+    // 4. Bail-before-mutate on div-by-zero, mod-by-zero, null.n, deleted src, const write
+    var/datum/thing/E = new
+    E.set_n(12)
+    var/e_div0 = 0
+    try
+        E.div_pop(0)
+    catch(var/exception/e1)
+        e_div0 = 1
+    var/e_mod0 = 0
+    try
+        E.mod_pop(0)
+    catch(var/exception/e2)
+        e_mod0 = 1
+    var/e_null = 0
+    try
+        ext_set_pop(null, 5)
+    catch(var/exception/e3)
+        e_null = 1
+    var/e_const = 0
+    try
+        E.write_const(9)
+    catch(var/exception/e4)
+        e_const = 1
+    // Non-numeric field write bails cleanly to interpreter
+    E.set_n("hello")
+    var/e_str = E.n
+    E.set_n(99)
+    var/errs = "[e_div0],[e_mod0],[e_null],[e_const],[e_str],[E.n]"
+
+    // 5. Matrix write excluded by PLAIN_DATUM_DISALLOWED_FLAGS (bails cleanly, preserves semantics)
+    var/matrix/M = matrix()
+    ext_set_pop(M, 42)
+
+    OUT = "[after_self]|[after_ext]|[atom_out]|[zdw]|[errs]"
+"#;
+        let (mut vm, _out) = assert_three_tier_parity(
+            src,
+            &[
+                "ext_set_pop",
+                "ext_set_ret",
+                "ext_add",
+                "ext_sub",
+                "ext_mul",
+                "ext_div",
+                "ext_mod",
+            ],
+            &[
+                ("/datum/thing", "set_n"),
+                ("/datum/thing", "bump_pop"),
+                ("/datum/thing", "bump_ret"),
+                ("/datum/thing", "sub_pop"),
+                ("/datum/thing", "mul_pop"),
+                ("/datum/thing", "div_pop"),
+                ("/datum/thing", "mod_pop"),
+                ("/obj/counter", "bump_pop"),
+            ],
+            None,
+        );
+
+        // Verify static rejections: post-write fallible op, var/const, visual, light.
+        let ty_thing = vm.find_type("/datum/thing").unwrap();
+        for &rej in &["bump_then_div", "write_const"] {
+            let cp = vm.get_or_compile_proc(ty_thing, 0, rej).unwrap();
+            assert_eq!(
+                cp.jit_state.get(),
+                JIT_STATE_REJECTED,
+                "/datum/thing/proc/{rej} must NOT compile to A1 whole-proc JIT"
+            );
+        }
+        let ty_counter = vm.find_type("/obj/counter").unwrap();
+        for &rej in &["set_visual", "set_light"] {
+            let cp = vm.get_or_compile_proc(ty_counter, 0, rej).unwrap();
+            assert_eq!(
+                cp.jit_state.get(),
+                JIT_STATE_REJECTED,
+                "/obj/counter/proc/{rej} must NOT compile to A1 JIT"
+            );
+        }
+
+        // Verify datum rev bumps by +2 per JIT write, atom rev stays odd and unchanged,
+        // and HUD watcher invalidates cleanly on datum write while atom stays on JIT fast path!
+        with_jit_override(true, 1, || {
+            let g_thing_sym = vm.intern("G_THING");
+            let g_atom_sym = vm.intern("G_ATOM");
+            let Value::Ref(thing_id) = vm.get_global_sym(g_thing_sym).unwrap().unwrap() else {
+                panic!("expected G_THING ref");
+            };
+            let Value::Ref(atom_id) = vm.get_global_sym(g_atom_sym).unwrap().unwrap() else {
+                panic!("expected G_ATOM ref");
+            };
+
+            let rev_datum_before = vm.obj(thing_id).unwrap().vars.rev;
+            let rev_atom_before = vm.obj(atom_id).unwrap().vars.rev;
+            assert_eq!(rev_datum_before & 1, 0, "datum rev must be even");
+            assert_eq!(rev_atom_before & 1, 1, "atom rev must be odd");
+
+            let bail_before = vm.vm_stats.jit_bailouts;
+            vm.call_proc(
+                Value::Ref(thing_id),
+                "bump_pop",
+                vec![(None, Value::Num(3.0))],
+                Value::Null,
+            )
+            .unwrap();
+            assert_eq!(
+                vm.vm_stats.jit_bailouts, bail_before,
+                "warmed datum bump_pop must run on inline JIT fast path with 0 bailouts"
+            );
+            assert_eq!(
+                vm.obj(thing_id).unwrap().vars.rev,
+                rev_datum_before.saturating_add(2),
+                "datum JIT write must bump vars.rev by +2"
+            );
+
+            vm.call_proc(
+                Value::Ref(atom_id),
+                "bump_pop",
+                vec![(None, Value::Num(4.0))],
+                Value::Null,
+            )
+            .unwrap();
+            assert_eq!(
+                vm.vm_stats.jit_bailouts, bail_before,
+                "warmed atom bump_pop must run on inline JIT fast path with 0 bailouts"
+            );
+            assert_eq!(
+                vm.obj(atom_id).unwrap().vars.rev,
+                rev_atom_before,
+                "plain /atom JIT write must NOT bump vars.rev"
+            );
+
+            // Register a HUD watcher on the datum: atom JIT write must NOT bail;
+            // datum JIT write MUST bail to interpreter and invalidate the watcher flag!
+            let hud_valid = Rc::new(std::cell::Cell::new(true));
+            vm.obj(thing_id).unwrap().vars.watch_hud(&hud_valid);
+            assert!(!crate::interp::hud_watchers_empty());
+
+            let b_atom = vm.vm_stats.jit_bailouts;
+            vm.call_proc(
+                Value::Ref(atom_id),
+                "bump_pop",
+                vec![(None, Value::Num(1.0))],
+                Value::Null,
+            )
+            .unwrap();
+            assert_eq!(
+                vm.vm_stats.jit_bailouts, b_atom,
+                "plain /atom write must stay on JIT fast path even when HUD watchers exist"
+            );
+            assert!(hud_valid.get(), "atom write must not invalidate datum HUD watcher");
+
+            vm.call_proc(
+                Value::Ref(thing_id),
+                "bump_pop",
+                vec![(None, Value::Num(2.0))],
+                Value::Null,
+            )
+            .unwrap();
+            assert!(
+                vm.vm_stats.jit_bailouts > b_atom,
+                "datum write must bail from JIT when HUD watchers are active"
+            );
+            assert!(
+                !hud_valid.get(),
+                "datum write via interpreter fallback must invalidate HUD watcher"
+            );
+            assert!(
+                crate::interp::hud_watchers_empty(),
+                "HUD watcher table must be clean after invalidation"
+            );
+        });
+    }
+
+    #[test]
+    fn wave2_b1_speculative_inlining_and_invalidation() {
+        let src = r#"
+var/global/OUT = ""
+
+/proc/leaf_add(a, b)
+    return a + b
+
+/proc/leaf_def(a, b = 10)
+    return a + b
+
+/proc/mid_calc(x, y)
+    return leaf_add(x * 2, leaf_def(y))
+
+/proc/top_nested(x, y)
+    return mid_calc(x, y) + 1
+
+/proc/hot_val(x)
+    return x + 1
+
+/proc/call_hot_val(x)
+    return hot_val(x) * 2
+
+/datum/base
+    var/n = 0
+
+/datum/base/proc/bump(x)
+    n += x
+
+/datum/base/proc/get_n()
+    return n
+
+/datum/base/proc/self_double()
+    return get_n() * 2
+
+/datum/sub
+    parent_type = /datum/base
+
+/datum/sub/proc/bump(x)
+    n += x * 10
+
+/proc/apply_bump(datum/base/B, x)
+    B.bump(x)
+
+/proc/read_slot_method0(datum/base/B)
+    return B.get_n() + 5
+
+/proc/rec_sum(n)
+    if(n <= 0)
+        return 0
+    return n + rec_sum(n - 1)
+
+/world/New()
+    // Warm & run depth-2 nested inline + literal default args
+    var/n1 = mid_calc(1, 2) + mid_calc(3, 4)
+    for(var/i = 1 to 10)
+        n1 += top_nested(i, i)
+    var/d_def = "[leaf_def(5)],[leaf_def(5, null)],[leaf_def(5, 3)]"
+
+    // Warm & run SelfMethod0, SlotMethod0, CallProcPos(A1 write)
+    var/datum/base/A = new
+    var/datum/sub/S = new
+    for(var/i = 1 to 10)
+        apply_bump(A, 1)
+    var/a_self = A.self_double()
+    a_self = A.self_double()
+    var/a_slot = read_slot_method0(A)
+    a_slot = read_slot_method0(A)
+
+    // Polymorphic receiver switch: warmed on /datum/base, then called with /datum/sub, then /datum/base!
+    apply_bump(S, 2)
+    apply_bump(A, 3)
+    apply_bump(S, 4)
+    var/poly = "[A.n],[S.n]"
+
+    // Hot-reload target warmed directly so `call_hot_val` itself compiles to JIT_STATE_READY
+    var/hv = call_hot_val(10)
+    hv = call_hot_val(10)
+    hv = call_hot_val(10)
+
+    // Recursive proc (must not blow up or mis-inline)
+    var/rc = rec_sum(20)
+
+    OUT = "[n1]|[d_def]|[a_self],[a_slot]|[poly]|[hv]|[rc]"
+"#;
+        let (mut vm, _out) = assert_three_tier_parity(
+            src,
+            &["top_nested", "mid_calc", "call_hot_val", "read_slot_method0"],
+            &[("/datum/base", "self_double")],
+            None,
+        );
+        assert!(
+            vm.vm_stats.jit_inlined_calls > 0,
+            "expected B1 inlined calls > 0, got {}",
+            vm.vm_stats.jit_inlined_calls
+        );
+
+        // Verify hot-reload / proc-override invalidates inlined callers immediately!
+        with_jit_override(true, 1, || {
+            let mut f = Frame::new(Value::Null, Value::Null);
+            let v_before = vm
+                .call_global_pub(&mut f, "call_hot_val", vec![(None, Value::Num(10.0))])
+                .unwrap();
+            assert_eq!(v_before.as_num(), Some(22.0));
+
+            let root = vm.tree.root().index();
+            let hot_sym = vm.intern("hot_val");
+            fn override_hot_val(
+                _vm: &mut Vm,
+                args: &[(Option<String>, Value)],
+            ) -> crate::vm_exec::RtResult<Option<Value>> {
+                let x = args.first().and_then(|(_, v)| v.as_num()).unwrap_or(0.0);
+                Ok(Some(Value::Num(x + 100.0)))
+            }
+            vm.set_proc_override(root, hot_sym, override_hot_val);
+
+            let v_after = vm
+                .call_global_pub(&mut f, "call_hot_val", vec![(None, Value::Num(10.0))])
+                .unwrap();
+            assert_eq!(
+                v_after.as_num(),
+                Some(220.0),
+                "set_proc_override must immediately invalidate stale inlined JIT code"
+            );
+        });
+    }
+
+    #[test]
+    fn wave2_c_osr_bench_dme_and_side_exits() {
+        // 1. Exact `examples/bench/bench.dme` pattern (10k for 3-tier AST==BC==JIT parity).
+        let bench_template = |n: usize| {
+            format!(
+                r#"
+var/global/OUT = ""
+
+/proc/add(a, b)
+    return a + b
+
+/datum/thing
+    var/n = 0
+
+/datum/thing/proc/bump(x)
+    n += x
+
+/world/New()
+    var/total = 0
+    var/datum/thing/T = new
+    var/list/L = list()
+    var/s = ""
+    for(var/i = 1 to {n})
+        total = add(total, i % 7)
+        T.bump(1)
+        if(i % 100 == 0)
+            L += i
+        if(i % 1000 == 0)
+            s = "[s][i % 10]"
+    OUT = "total=[total] n=[T.n] len=[length(L)] s=[length(s)]"
+"#
+            )
+        };
+        let (vm_10k, out_10k) = assert_three_tier_parity(&bench_template(10_000), &[], &[], Some(0));
+        assert_eq!(out_10k, "total=29998 n=10000 len=100 s=10");
+        assert!(vm_10k.vm_stats.osr_compiled > 0, "expected OSR loop to compile");
+        assert!(vm_10k.vm_stats.osr_entries > 0, "expected OSR loop entries > 0");
+        assert!(
+            vm_10k.vm_stats.jit_inlined_calls > 0,
+            "expected add() and T.bump() to inline inside OSR loop"
+        );
+        assert_eq!(
+            vm_10k.vm_stats.jit_bailouts, 0,
+            "happy-path bench.dme must have 0 whole-proc bailouts"
+        );
+
+        // 2. Full 1,000,000-iteration `bench.dme` exact parity check (JIT with gc-verify).
+        let (vm_1m, out_1m) = run_mode(&bench_template(1_000_000), true, true, 64, true);
+        assert_eq!(
+            out_1m, "total=2999998 n=1000000 len=10000 s=1000",
+            "1M bench.dme OSR output must match BYOND exact result"
+        );
+        assert!(vm_1m.vm_stats.osr_compiled > 0);
+        assert!(vm_1m.vm_stats.osr_entries > 0);
+        assert!(vm_1m.vm_stats.jit_inlined_calls > 1_900_000);
+        assert_eq!(vm_1m.vm_stats.jit_bailouts, 0);
+
+        // 3. Edge cases: mid-loop polymorphic receiver swap, mid-statement fallible op
+        // zero-double-write, break, continue, early return, negative & fractional steps,
+        // while loop without RangeNextSlot, and hot-reload OSR invalidation!
+        let edge_src = r#"
+var/global/OUT = ""
+
+/datum/acc
+    var/n = 0
+
+/datum/acc/proc/bump(x)
+    n += x
+
+/datum/acc_big
+    parent_type = /datum/acc
+
+/datum/acc_big/proc/bump(x)
+    n += x * 10
+
+/proc/test_early_return(limit)
+    var/s = 0
+    for(var/i = 1 to 500)
+        s += i
+        if(i == limit)
+            return s
+    return -1
+
+/proc/test_poly_loop()
+    var/datum/acc/A = new
+    var/datum/acc_big/B = new
+    var/datum/acc/cur = A
+    var/list/log_hits = list()
+    for(var/i = 1 to 200)
+        cur.bump(1)
+        if(i == 100)
+            cur = B
+            log_hits += i
+    return A.n * 10000 + B.n + length(log_hits)
+
+/proc/test_mid_stmt_zdw()
+    var/datum/acc/A = new
+    var/x = 0
+    var/caught = 0
+    for(var/i = 1 to 100)
+        var/d = (i == 60 ? 0 : 1)
+        try
+            var/y = (A.n += 1) + (10 / d)
+            x += y
+        catch(var/exception/e)
+            caught += 1
+    // A.n must be 100 (NEVER 101!)
+    return "[A.n],[caught],[x]"
+
+/proc/test_control_flow_and_steps()
+    var/sum_break = 0
+    for(var/i = 1 to 500)
+        if(i % 2 == 0)
+            continue
+        if(i > 99)
+            break
+        sum_break += i
+
+    var/sum_neg = 0
+    for(var/i = 200 to 1 step -3)
+        sum_neg += i
+
+    var/sum_frac = 0
+    for(var/i = 0 to 50 step 0.5)
+        sum_frac += i
+
+    var/w = 0
+    var/k = 1
+    while(k <= 300)
+        w += k
+        if(k % 50 == 0)
+            var/list/tmp = list(k)
+            w += length(tmp)
+        k += 1
+
+    return "[sum_break],[sum_neg],[sum_frac],[w]"
+
+/world/New()
+    var/r1 = test_early_return(123)
+    var/r2 = test_poly_loop()
+    var/r3 = test_mid_stmt_zdw()
+    var/r4 = test_control_flow_and_steps()
+    OUT = "[r1]|[r2]|[r3]|[r4]"
+"#;
+        let (vm_edges, _) = assert_three_tier_parity(edge_src, &[], &[], None);
+        assert!(vm_edges.vm_stats.osr_compiled >= 3);
+        assert!(vm_edges.vm_stats.osr_entries > 0);
+
+        // 4. Infinite loop / instruction budget limit inside OSR must stop cleanly without hanging!
+        let inf_src = r#"
+/proc/spin()
+    var/x = 0
+    while(1)
+        x += 1
+    return x
+"#;
+        with_jit_override(true, 1, || {
+            let dir = tempfile::tempdir().unwrap();
+            let dme = dir.path().join("inf_osr.dme");
+            std::fs::write(&dme, inf_src).unwrap();
+            let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+            let mut vm = Vm::new(ctx, tree, dir.path().into(), Default::default());
+            vm.vm_enabled = true;
+            vm.gc_verify_override = Some((1, true));
+            vm.boot(&[]).unwrap();
+            // Leave room for ~500 statements so OSR compiles, enters, and hits budget cap cleanly.
+            vm.budget = 1_999_999_500;
+            let mut f = Frame::new(Value::Null, Value::Null);
+            let res = vm.call_global_pub(&mut f, "spin", vec![]);
+            // Top-level uncaught runtime error is reported via `report_error` and returns Null,
+            // leaving `vm.budget > 2_000_000_000`.
+            assert!(res.is_ok() || res.as_ref().unwrap_err().msg.contains("too many instructions"));
+            assert!(
+                vm.budget > 2_000_000_000,
+                "spin loop must exhaust instruction budget cleanly (budget={})",
+                vm.budget
+            );
+            assert!(
+                vm.vm_stats.osr_entries > 0 && vm.vm_stats.osr_side_exits > 0,
+                "spin loop should have entered OSR and side-exited on budget exhaustion"
+            );
+        });
+
+        // 5. Hot-reload / proc-override invalidation of an OSR loop's inlined callee!
+        let osr_reload_src = r#"
+/proc/step_val(x)
+    return x + 1
+
+/proc/sum_loop(n)
+    var/acc = 0
+    var/list/sink = list()
+    for(var/i = 1 to n)
+        acc += step_val(1)
+        if(i == n)
+            sink += acc
+    return acc
+"#;
+        with_jit_override(true, 1, || {
+            let dir = tempfile::tempdir().unwrap();
+            let dme = dir.path().join("osr_reload.dme");
+            std::fs::write(&dme, osr_reload_src).unwrap();
+            let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+            let mut vm = Vm::new(ctx, tree, dir.path().into(), Default::default());
+            vm.vm_enabled = true;
+            vm.gc_verify_override = Some((1, true));
+            vm.boot(&[]).unwrap();
+
+            let mut f = Frame::new(Value::Null, Value::Null);
+            let r1 = vm
+                .call_global_pub(&mut f, "sum_loop", vec![(None, Value::Num(100.0))])
+                .unwrap();
+            assert_eq!(r1.as_num(), Some(200.0));
+            assert!(vm.vm_stats.osr_entries > 0);
+
+            let root = vm.tree.root().index();
+            let sym = vm.intern("step_val");
+            fn override_step(
+                _vm: &mut Vm,
+                args: &[(Option<String>, Value)],
+            ) -> crate::vm_exec::RtResult<Option<Value>> {
+                let x = args.first().and_then(|(_, v)| v.as_num()).unwrap_or(0.0);
+                Ok(Some(Value::Num(x + 9.0)))
+            }
+            vm.set_proc_override(root, sym, override_step);
+
+            let r2 = vm
+                .call_global_pub(&mut f, "sum_loop", vec![(None, Value::Num(100.0))])
+                .unwrap();
+            assert_eq!(
+                r2.as_num(),
+                Some(1000.0),
+                "set_proc_override must immediately invalidate OSR loop's stale inlined callee"
+            );
+        });
     }
 }

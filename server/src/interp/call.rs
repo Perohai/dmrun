@@ -1,6 +1,6 @@
 use super::*;
 
-const MAX_DEPTH: usize = 399;
+pub(crate) const MAX_DEPTH: usize = 399;
 /// Extra levels for world/Error() on top of a full stack
 const ERROR_HANDLER_DEPTH: usize = 49;
 /// Nested `waitfor = 0` calls have a native stack each, so `loop_checks = 0` needs a limit too
@@ -698,6 +698,7 @@ impl Vm {
     /// Ensures speculative JIT inlining or direct-call edges never execute stale native code after
     /// hot-reload or proc override installation.
     pub(crate) fn invalidate_all_jit(&self) {
+        self.jit_epoch.set(self.jit_epoch.get().wrapping_add(1));
         for cp in self.compiled_procs.values().flatten() {
             cp.invalidate_jit();
         }
@@ -1256,6 +1257,19 @@ impl Vm {
                 && self.budget < 1_999_999_936
                 && self.budget % 65_536 < 65_472
             {
+                #[cfg(feature = "jit")]
+                if !tried_jit
+                    && crate::vm_code::jit_enabled()
+                    && cp.jit_state.get() == crate::vm_code::JIT_STATE_UNCOMPILED
+                    && cp.call_count.get().saturating_add(1) >= crate::vm_code::jit_threshold()
+                    && !self.has_gc_pending()
+                {
+                    tried_jit = true;
+                    if let Some(value) = self.try_exec_jit_frameless(cp, src, usr, pos) {
+                        let _ = self.next_frame_id();
+                        return self.end_proc(value).map(Some);
+                    }
+                }
                 let rhs = match mutator.rhs {
                     crate::vm_code::MutatorRhs::Param(i) => match pos.get(i as usize) {
                         Some(Value::Num(n)) => Some(*n),

@@ -79,10 +79,10 @@ enum IterState {
 const INLINE_RANGES_CAP: usize = 4;
 
 #[derive(Clone, Copy, Debug)]
-struct RangeState {
-    cur: f32,
-    end: f32,
-    step: f32,
+pub(super) struct RangeState {
+    pub(super) cur: f32,
+    pub(super) end: f32,
+    pub(super) step: f32,
 }
 
 /// Inline stack of up to 4 nested `for(var/i = a to b)` range states so common loops
@@ -125,6 +125,16 @@ impl InlineRanges {
             &mut self.inline[self.len - 1]
         } else {
             self.overflow.last_mut().unwrap()
+        }
+    }
+
+    #[cfg(feature = "jit")]
+    #[inline(always)]
+    fn last_mut_opt(&mut self) -> Option<&mut RangeState> {
+        if self.len == 0 {
+            None
+        } else {
+            Some(self.last_mut())
         }
     }
 
@@ -356,7 +366,7 @@ pub(crate) fn is_special_field_sym(sym: Sym) -> bool {
     )
 }
 
-const PLAIN_DATUM_DISALLOWED_FLAGS: u16 = tflags::IMAGE
+pub(crate) const PLAIN_DATUM_DISALLOWED_FLAGS: u16 = tflags::IMAGE
     | tflags::DM_FILTER
     | tflags::PIXLOC
     | tflags::VECTOR
@@ -3714,10 +3724,41 @@ impl Vm {
                     // the quickening threshold. Keep counting even after quickening.
                     if pc <= op_pc && (cfg!(feature = "jit") || !hot) {
                         let heat = cp.heat.get();
-                        if heat < 1024 {
+                        if heat < 1_000_000 {
                             cp.heat.set(heat + 1);
                         }
                         hot = cp.heat.get() >= QUICKEN_HEAT_THRESHOLD;
+                        #[cfg(feature = "jit")]
+                        if std::ptr::eq(blk, &cp.main)
+                            && stack.is_empty()
+                            && jit_enabled()
+                            && cp.heat.get() >= jit_threshold()
+                            && lease.0.as_ref().is_none_or(|extra| {
+                                extra.try_stack.is_empty()
+                                    && extra.places.is_empty()
+                                    && extra.arg_groups.is_empty()
+                                    && extra.implied_types.is_empty()
+                                    && extra.iters.is_empty()
+                                    && extra.switch_vals.is_empty()
+                                    && extra.scope_marks.is_empty()
+                                    && extra.interp_marks.is_empty()
+                            })
+                            && self.gc_root_lens(task) == stmt_base
+                        {
+                            if let Some((exit_pc, out_loc)) = vm_jit::try_exec_osr(
+                                self,
+                                f,
+                                cp,
+                                pc,
+                                op_pc,
+                                ranges.last_mut_opt(),
+                                cur_loc_idx,
+                            ) {
+                                pc = exit_pc;
+                                cur_loc_idx = out_loc;
+                                deletions = self.deleted_count;
+                            }
+                        }
                     }
                 }
                 Err(mut e) => {

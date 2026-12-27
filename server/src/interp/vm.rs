@@ -219,6 +219,7 @@ impl Vm {
             tags: HashMap::default(),
             log_sink: None,
             vm_id: NEXT_VM_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            jit_epoch: std::cell::Cell::new(0),
             gc_verify_override: None,
             gc_verify_seq: 0,
             gc_last_clean: None,

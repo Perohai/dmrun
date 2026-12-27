@@ -1032,6 +1032,8 @@ pub struct CProc {
     pub jit_bailouts: std::cell::Cell<u8>,
     /// Cached native JIT entrypoint address when `jit_state == JIT_STATE_READY`.
     pub jit_code_ptr: std::cell::Cell<usize>,
+    /// Cached per-proc Loop OSR table pointer (`0` = empty).
+    pub jit_osr_ptr: std::cell::Cell<usize>,
 }
 
 impl CProc {
@@ -1058,6 +1060,7 @@ impl CProc {
         self.jit_state.set(JIT_STATE_UNCOMPILED);
         self.jit_code_ptr.set(0);
         self.jit_bailouts.set(0);
+        self.jit_osr_ptr.set(0);
     }
 
     pub fn has_global_call_ic_for(&self, names: &crate::fast::HashSet<&'static str>) -> bool {
@@ -1155,6 +1158,10 @@ pub struct VmStats {
     pub jit_compiled: u64,
     pub jit_calls: u64,
     pub jit_bailouts: u64,
+    pub jit_inlined_calls: u64,
+    pub osr_compiled: u64,
+    pub osr_entries: u64,
+    pub osr_side_exits: u64,
 }
 
 pub fn vm_stats_enabled() -> bool {
@@ -1176,7 +1183,7 @@ impl Drop for VmStats {
         if vm_stats_enabled() {
             let (pruned_procs, pruned_stmts) = crate::compiled_cache::pruning_stats();
             eprintln!(
-                "[vm-stats] bytecode_ops={} ast_sites={} quickened={} deopts={} jit_compiled={} jit_calls={} jit_bailouts={} pruned_procs={} pruned_stmts={}",
+                "[vm-stats] bytecode_ops={} ast_sites={} quickened={} deopts={} jit_compiled={} jit_calls={} jit_bailouts={} jit_inlined={} osr_compiled={} osr_entries={} osr_side_exits={} pruned_procs={} pruned_stmts={}",
                 self.compiled_ops,
                 self.ast_sites,
                 self.quickened_sites,
@@ -1184,6 +1191,10 @@ impl Drop for VmStats {
                 self.jit_compiled,
                 self.jit_calls,
                 self.jit_bailouts,
+                self.jit_inlined_calls,
+                self.osr_compiled,
+                self.osr_entries,
+                self.osr_side_exits,
                 pruned_procs,
                 pruned_stmts,
             );

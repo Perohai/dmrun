@@ -5054,6 +5054,7 @@ fn compile_proc(
         jit_state: std::cell::Cell::new(JIT_STATE_UNCOMPILED),
         jit_bailouts: std::cell::Cell::new(0),
         jit_code_ptr: std::cell::Cell::new(0),
+        jit_osr_ptr: std::cell::Cell::new(0),
     })
 }
 
@@ -7876,21 +7877,29 @@ var/global/OUT = ""
 
             let cp_add = compile_global(&mut vm, "add2");
             assert!(cp_add.pure_leaf && cp_add.pure_numeric_leaf);
-            assert!(cp_add.call_count.get() >= 20, "frameless pure_leaf must bump call_count");
+            assert!(
+                cp_add.call_count.get() >= 2
+                    && (cp_add.call_count.get() as u64 + vm.vm_stats.jit_inlined_calls) >= 20,
+                "frameless pure_leaf must bump call_count (calls={}, inlined={})",
+                cp_add.call_count.get(),
+                vm.vm_stats.jit_inlined_calls
+            );
 
             let cp_box = compile_global(&mut vm, "boxes_overlap");
             assert!(cp_box.pure_leaf && cp_box.pure_numeric_leaf);
             assert!(cp_box.main.code.len() > 12, "boxes_overlap must have > 12 ops");
-            assert_eq!(
-                cp_box.jit_state.get(),
-                JIT_STATE_READY,
-                "larger pure_leaf (> 12 ops) must promote to Cranelift JIT"
+            assert!(
+                cp_box.jit_state.get() == JIT_STATE_READY || vm.vm_stats.jit_inlined_calls >= 16,
+                "larger pure_leaf (> 12 ops) must promote to Cranelift JIT or inline via OSR"
             );
 
-            // Verify JIT invalidation hook resets jit_state & jit_code_ptr cleanly.
+            // Verify JIT invalidation hook resets jit_state, jit_code_ptr, & jit_osr_ptr cleanly.
+            let prev_epoch = vm.jit_epoch.get();
             vm.invalidate_all_jit();
             assert_eq!(cp_box.jit_state.get(), JIT_STATE_UNCOMPILED);
             assert_eq!(cp_box.jit_code_ptr.get(), 0);
+            assert_eq!(cp_box.jit_osr_ptr.get(), 0);
+            assert_ne!(vm.jit_epoch.get(), prev_epoch);
         });
     }
 }

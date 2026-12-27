@@ -31,6 +31,8 @@ mod eval;
 mod exec;
 mod call;
 pub(crate) use call::{CallArgs, LiveFrameGuard};
+#[cfg(feature = "jit")]
+pub(crate) use call::MAX_DEPTH;
 mod error;
 mod profile;
 pub(crate) mod resources;
@@ -510,7 +512,7 @@ pub struct VarStore {
     own_mask: u32,
     // Low bit selects visual-field writes for atoms and images. Other datums
     // (including filters and matrices) track every write.
-    rev: u32,
+    pub(crate) rev: u32,
     pub(crate) defaults: Rc<TypeDefaults>,
 }
 
@@ -2947,6 +2949,7 @@ pub struct Vm {
     /// Optional per-VM GC verification `(stride, fatal)` override.
     /// Monotonic per-VM identifier used to isolate thread-local caches across VM lifetimes.
     pub(crate) vm_id: u64,
+    pub(crate) jit_epoch: std::cell::Cell<u32>,
     pub(crate) gc_verify_override: Option<(usize, bool)>,
     pub(crate) gc_verify_seq: usize,
     pub(crate) gc_last_clean: Option<String>,
@@ -2956,7 +2959,10 @@ pub struct Vm {
 pub(crate) struct CompiledProcEntry {
     pub(crate) ty: NodeIndex,
     pub(crate) idx: usize,
-    #[expect(dead_code, reason = "part of the compiled procedure identity")]
+    #[cfg_attr(
+        not(feature = "jit"),
+        expect(dead_code, reason = "part of the compiled procedure identity")
+    )]
     pub(crate) sym: Sym,
     pub(crate) pname: &'static str,
     pub(crate) stale: bool,
