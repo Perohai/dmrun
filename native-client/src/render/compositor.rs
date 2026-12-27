@@ -9365,7 +9365,12 @@ fn try_inline_trivial_group(
         }
     }
 
-    if group.blend >= 2 || group.alpha < 0.999 {
+    // A group with its own blend or opacity still needs a separate pass.
+    // For sprite-only groups we can move the geometry before rasterization:
+    // rotating the viewport-sized scratch texture loses offscreen sprites
+    // that would have rotated into view.
+    let needs_pass = group.blend >= 2 || group.alpha < 0.999;
+    if needs_pass && (group.transform.is_none() || group.composed_cm.is_some()) {
         return false;
     }
     match &group.composed_cm {
@@ -9377,7 +9382,7 @@ fn try_inline_trivial_group(
                         blend_bucket,
                         range,
                     } => {
-                        is_std_src_over(*blend_bucket)
+                        (needs_pass || is_std_src_over(*blend_bucket))
                             && range.clone().all(|idx| {
                                 instances.get(idx as usize).is_some_and(|s| {
                                     pure_tr
@@ -9402,7 +9407,10 @@ fn try_inline_trivial_group(
                         }
                     }
                 }
-                true
+                // The sprites already carry the transform. In the separate
+                // pass, composite them once with the original blend and alpha.
+                group.transform = None;
+                !needs_pass
             } else {
                 // Src-over with `alpha >= 0.999`, identity transform, and no color matrix is
                 // strictly associative across standard src-over sprites, src-over relays, and
@@ -11688,6 +11696,21 @@ mod tests {
             }],
         };
         assert!(!try_inline_trivial_group(&mut ghost_group, &mut instances, &mut cms));
+
+        // The group must stay separate, but can rotate its sprites before
+        // clipping. One clipped child must prevent rotating the entire batch.
+        let turn = [0.0, -1.0, 0.0, 1.0, 0.0, 0.0];
+        ghost_group.transform = Some(turn);
+        instances[1].clip_rect = [32.0, 0.0, 48.0, 32.0];
+        assert!(!try_inline_trivial_group(&mut ghost_group, &mut instances, &mut cms));
+        assert_eq!(ghost_group.transform, Some(turn));
+        assert_eq!(instances[0].affine_abcd, [1.0, 0.0, 0.0, 1.0]);
+        instances[1].clip_rect = [0.0; 4];
+        assert!(!try_inline_trivial_group(&mut ghost_group, &mut instances, &mut cms));
+        assert_eq!(ghost_group.transform, None);
+        assert_eq!(instances[1].pos_size, [0.0, 32.0, 32.0, 32.0]);
+        assert_eq!(instances[1].alpha_bits, 1.0f32.to_bits());
+        assert_eq!(ghost_group.alpha, 0.5);
 
         // 2b. 0-sprite group discards cleanly and 1-sprite group folds alpha/transform/blend/ColorRun::One!
         let mut empty_group = PlaneGroupItem {
@@ -14345,6 +14368,76 @@ mod tests {
             2.0,
             4
         ));
+    }
+
+    #[test]
+    fn additive_parallax_tiles_cover_view_before_and_after_rotation() {
+        let Ok(gpu) = crate::render::GpuContext::initialize_headless() else {
+            eprintln!("No headless GPU, skipping parallax readback");
+            return;
+        };
+        let mut comp = WgpuCompositor::new_for_gpu(&gpu, 608, 480);
+        let assets = AssetManager::new(8);
+        assets.insert_sheet(make_solid_sheet("stars.dmi", 480, 480, [40, 80, 180, 255]));
+        let mut cam = CameraFollow::new(false);
+        let mut tiles = Vec::new();
+        for x in -2..=2 {
+            for y in -2..=2 {
+                if (x, y) != (0, 0) {
+                    tiles.push(App {
+                        i: Some("stars.dmi".into()),
+                        w: Some((480 * x) as f32),
+                        z: Some((480 * y) as f32),
+                        l: Some(-1.0),
+                        p: Some(-32767),
+                        ..Default::default()
+                    });
+                }
+            }
+        }
+        let k = std::f32::consts::FRAC_1_SQRT_2;
+        for (frame, tr) in [
+            [1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+            [0.0, 1.0, 0.0, -1.0, 0.0, -480.0],
+            [k, k, 119.0, -k, k, -290.0],
+            [-1.0, 0.0, -480.0, 0.0, -1.0, -480.0],
+            [k, -k, -137.0, k, k, 85.0],
+            [1.0, 0.0, -239.0, 0.0, 1.0, 239.0],
+        ].into_iter().enumerate() {
+            let layer = App {
+                i: Some("stars.dmi".into()),
+                p: Some(-20),
+                l: Some(1.0),
+                f: Some(570), // KEEP_TOGETHER with UI and reset flags
+                b: Some(2),
+                tr: Some(tr),
+                o: Some(tiles.clone()),
+                ..Default::default()
+            };
+            let home = crate::protocol::ScreenObjRow {
+                id: 501,
+                screen_loc: "CENTER-7,CENTER-7".into(),
+                name: "".into(),
+                app: Arc::new(App {
+                    p: Some(-20),
+                    f: Some(794),
+                    b: Some(2),
+                    o: Some(vec![layer]),
+                    ..Default::default()
+                }),
+            };
+            let mut view = make_test_view(10, 10, vec![], vec![
+                test_master(App { p: Some(-20), ..Default::default() }), home,
+            ]);
+            view.rx = 9;
+            let (w, h, pixels) = render_and_readback_rgba(
+                &gpu, &mut comp, &view, frame as u64 + 1, &mut cam, &assets,
+                &RenderSettings::default(), frame as f64 * 50.0, frame as f64 * 0.5,
+            );
+            assert_eq!((w, h), (608, 480));
+            let gaps = pixels.chunks_exact(4).filter(|p| p[2] < 140 || p[0] > 100).count();
+            assert_eq!(gaps, 0, "uncovered pixels in frame {frame}, transform {tr:?}");
+        }
     }
 
     #[test]
