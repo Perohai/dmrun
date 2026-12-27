@@ -71,7 +71,7 @@ fn strip_windows_verbatim_str(path: &str) -> std::borrow::Cow<'_, str> {
     let Some(rest) = path.strip_prefix(r"\\?\") else {
         return std::borrow::Cow::Borrowed(path);
     };
-    if rest.len() >= 4 && rest[..4].eq_ignore_ascii_case(r"UNC\") {
+    if rest.get(..4).is_some_and(|prefix| prefix.eq_ignore_ascii_case(r"UNC\")) {
         let tail = &rest[4..];
         if !tail.is_empty() && 2 + tail.encode_utf16().count() < 260 {
             return std::borrow::Cow::Owned(format!(r"\\{tail}"));
@@ -1864,6 +1864,15 @@ mod tests {
 
     #[test]
     fn normalizes_windows_verbatim_library_paths() {
+        // The fourth byte of a drive path may be part of a multibyte character.
+        assert_eq!(
+            strip_windows_verbatim_str(r"\\?\C:\Игры\mods\example.dll"),
+            r"C:\Игры\mods\example.dll"
+        );
+        assert_eq!(
+            strip_windows_verbatim_str(r"\\?\UNC\сервер\мир\example.dll"),
+            r"\\сервер\мир\example.dll"
+        );
         assert_eq!(
             strip_windows_verbatim_str(r"\\?\C:\game\ext\dreamluau.dll"),
             r"C:\game\ext\dreamluau.dll"
