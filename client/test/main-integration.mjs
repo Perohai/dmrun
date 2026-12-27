@@ -1789,11 +1789,11 @@ test('game entry integrates the shell, iframe bridge and wire protocol', async t
     for (const [x, id, expectGhost] of [[29, 10, false], [90, 12, false], [155, 13, true]]) {
       mouse(view, 'pointerdown', x);
       assert.deepEqual([ws.sent.at(-1).t, ws.sent.at(-1).id], ['mouse_down', id]);
-      mouse(win, 'pointermove', 38);
+      mouse(win, 'pointermove', 40);
       if (expectGhost) assert.equal(ghost()?.tagName, 'CANVAS');
       else assert.equal(ghost(), null);
       assert.equal(document.body.classList.contains('map-dragging'), true);
-      mouse(win, 'pointerup', 38);
+      mouse(win, 'pointerup', 40);
       assert.deepEqual(ws.sent.slice(-3).map(p => [p.t, p.id]),
         [['mouse_drag', 10], ['mouse_drop', 10], ['mouse_up', 10]]);
       assert.equal(ghost(), null);
@@ -1808,8 +1808,11 @@ test('game entry integrates the shell, iframe bridge and wire protocol', async t
     assert.equal(ws.sent.at(-1).t, 'mouse_up');
     assert.notEqual(ws.sent.at(-2).t, 'mouse_drop');
     mouse(view, 'pointerdown', 30);
-    // 6px starts mouse_drag immediately for instant combat aim tracking, WITHOUT flashing a world ghost yet.
+    // At 2x zoom, 6 CSS px (3 logical px <= 5) stays below the dual drag threshold;
+    // 11 CSS px (5.5 logical px > 5) starts mouse_drag immediately WITHOUT flashing a world ghost yet.
     mouse(win, 'pointermove', 36);
+    assert.equal(ws.sent.at(-1).t, 'mouse_down');
+    mouse(win, 'pointermove', 41);
     assert.equal(ws.sent.at(-1).t, 'mouse_drag');
     assert.equal(ghost(), null);
     // 12px before 80ms still keeps world ghost hidden.
@@ -1845,7 +1848,10 @@ test('game entry integrates the shell, iframe bridge and wire protocol', async t
       mouse(win, 'pointermove', 90);
       assert.ok(ghost());
       cancel();
-      assert.deepEqual(ws.sent.at(-1), { t: 'mouse_up', id: 0, button: 'left' });
+      assert.deepEqual(ws.sent.slice(-2), [
+        { t: 'mouse_drop', id: 0, button: 'left' },
+        { t: 'mouse_up', id: 0, button: 'left' },
+      ]);
       assert.equal(ghost(), null);
       assert.equal(outline(), null);
       assert.equal(document.body.classList.contains('map-dragging'), false);
@@ -1920,21 +1926,23 @@ test('game entry integrates the shell, iframe bridge and wire protocol', async t
     assert.equal(ghost(), null, 'static HUD without dp must not show drag ghost on dp-reporting view');
     mouse(win, 'pointerup', 160);
 
-    // Draggable HUD (204, dp: 1) reveals ghost IMMEDIATELY at 6px with 0ms delay.
+    // Draggable HUD (204, dp: 1) stays click at 6 CSS px (3 logical px at 2x) and reveals ghost IMMEDIATELY once dual threshold is crossed (>5 logical px).
     mouse(view, 'pointerdown', 200);
     assert.equal(ws.sent.at(-1).id, 204);
     mouse(win, 'pointermove', 206);
+    assert.equal(ws.sent.at(-1).t, 'mouse_down');
+    mouse(win, 'pointermove', 211);
     assert.equal(ws.sent.at(-1).t, 'mouse_drag');
-    assert.equal(ghost()?.tagName, 'CANVAS', 'HUD with dp:1 reveals ghost immediately at 6px');
-    mouse(win, 'pointerup', 206);
+    assert.equal(ghost()?.tagName, 'CANVAS', 'HUD with dp:1 reveals ghost immediately on drag start');
+    mouse(win, 'pointerup', 211);
     assert.equal(ghost(), null);
 
-    // 2. World item (202, dp: 1): mouse_drag fires at 6px without ghost; ghost reveals at >=12px & >=80ms.
+    // 2. World item (202, dp: 1): mouse_drag fires once dual threshold (>5 logical px) is crossed without ghost; ghost reveals at >=12px & >=80ms.
     mouse(view, 'pointerdown', 80);
     assert.equal(ws.sent.at(-1).id, 202);
-    mouse(win, 'pointermove', 86);
+    mouse(win, 'pointermove', 91);
     assert.equal(ws.sent.at(-1).t, 'mouse_drag');
-    assert.equal(ghost(), null, 'world item must not flash ghost at 6px / 0ms');
+    assert.equal(ghost(), null, 'world item must not flash ghost before 12px / 80ms');
     now += 80;
     mouse(win, 'pointermove', 92);
     assert.equal(ghost()?.tagName, 'CANVAS', 'world item with dp:1 reveals ghost at >=12px and >=80ms');
@@ -1953,13 +1961,13 @@ test('game entry integrates the shell, iframe bridge and wire protocol', async t
 
     ws.receive({ t: 'map_cursor', cursor: null });
     mouse(view, 'pointerdown', 200);
-    mouse(win, 'pointermove', 206);
+    mouse(win, 'pointermove', 211);
     assert.equal(ghost()?.tagName, 'CANVAS', 'clearing map_cursor restores drag ghost eligibility');
 
     // 4. Toggling dragGhostEnabled=false clears active ghost and suppresses future ghosts.
     game.setDragGhostEnabled(false);
     assert.equal(ghost(), null);
-    mouse(win, 'pointerup', 206);
+    mouse(win, 'pointerup', 211);
     mouse(view, 'pointerdown', 200);
     mouse(win, 'pointermove', 220);
     assert.equal(ghost(), null, 'dragGhostEnabled=false suppresses drag ghost');
@@ -3777,7 +3785,8 @@ test('game entry integrates the shell, iframe bridge and wire protocol', async t
     let dragNow = performance.now() + 1000;
     st.mock.method(performance, 'now', () => dragNow);
     const pressPoint = { ...pointer, button: 0, pointerId: 1 };
-    const dragPoint = { ...pressPoint, clientX: pointer.clientX + 12 };
+    const dragDx = Math.max(12, Math.ceil(6 * rect.width / canvas.width));
+    const dragPoint = { ...pressPoint, clientX: pointer.clientX + dragDx };
     event(canvas, 'pointerdown', pressPoint);
     assert.deepEqual([ws.sent.at(-1).t, ws.sent.at(-1).id], ['mouse_down', 91]);
     const source = game.mousePress.source;
@@ -3787,8 +3796,9 @@ test('game entry integrates the shell, iframe bridge and wire protocol', async t
     assert.ok(ghost);
     event(canvas, 'mousemove', dragPoint);
     assert.deepEqual(hover(), [['mouse_entered', 91]]);
+    // Hover transitions are suppressed while actively dragging (#312).
     draw();
-    assert.deepEqual(hover(), [['mouse_entered', 91], ['mouse_exited', 91], ['mouse_entered', 92]]);
+    assert.deepEqual(hover(), [['mouse_entered', 91]]);
     assert.equal(game.mousePress.source, source);
     assert.equal(document.body.querySelector('.drag-ghost'), ghost);
     ws.receive({ ...view, t: 'view_delta', mobId: 93, atoms: [], atom_order: [91], screen: [], screen_order: [92] });
@@ -3797,6 +3807,9 @@ test('game entry integrates the shell, iframe bridge and wire protocol', async t
     event(win, 'pointerup', dragPoint);
     assert.deepEqual(ws.sent.slice(-2).map(m => [m.t, m.id]), [['mouse_drop', 92], ['mouse_up', 92]]);
     assert.equal(document.body.classList.contains('map-dragging'), false);
+    // Once the drag ends, the next draw resumes hover tracking cleanly onto 92, then exits when 92 leaves.
+    draw();
+    assert.deepEqual(hover(), [['mouse_entered', 91], ['mouse_exited', 91], ['mouse_entered', 92]]);
     ws.receive({ ...view, t: 'view_delta', atoms: [[91, 8, 5, ...row.slice(3)]], atom_order: [91], screen_order: [] });
     draw();
     assert.deepEqual(hover(), [['mouse_entered', 91], ['mouse_exited', 91], ['mouse_entered', 92], ['mouse_exited', 92]]);
@@ -5861,6 +5874,244 @@ test('game entry integrates the shell, iframe bridge and wire protocol', async t
     assert.deepEqual(cursor.mock.calls.at(-1).arguments, [null]);
     assert.equal(input.mock.callCount(), 1);
     assert.equal(get('view').style.cursor, 'auto');
+  });
+
+  await t.test('FB #314: multi-Z AI (!drawsEye) master transform animation settles and backing toggles never cache blank FBO', async st => {
+    const { qualityPreset } = await import('../dist/graphics-quality.js');
+    const tilePath = 'moon-station-314.dmi';
+    icons.set(tilePath, { img: {}, meta: { w: 32, h: 32, cols: 1, states: { '': { o: 0, f: 1, d: 1 } } } });
+    const prevQuality = game.settings.quality;
+    const prevPres = { ...game.presentationSize };
+    const prevRaster = [...game.rasterScale];
+    st.after(() => {
+      icons.delete(tilePath);
+      game.settings.quality = prevQuality;
+      game.presentationSize = prevPres;
+      game.rasterScale = prevRaster;
+      game.gpuAdaptiveFast = false;
+      game.disposeGpu();
+      game.masters.clear();
+      game.view = null;
+    });
+    st.mock.property(game, 'gpuMode', 'webgl');
+    st.mock.property(game, 'webgpuStartup', undefined);
+    st.mock.property(game.settings.display, 'cameraSmoothing', true);
+    st.mock.property(game, 'view', null);
+    st.mock.property(game, 'camera', new CameraFollow());
+    st.mock.property(game, 'glides', new Map());
+    st.mock.property(game, 'departingAtoms', []);
+    st.mock.property(game, 'cameraOffset', [0, 0]);
+    st.mock.property(game, 'cameraPhase', [0, 0]);
+    game.settings.quality = qualityPreset('original');
+    game.presentationSize = { width: 320, height: 320 };
+    game.rasterScale = [1, 1];
+    game.gpuAdaptiveFast = false;
+
+    const renderedPlanes = [];
+    const gpu = {
+      kind: 'webgl', canvas: new Element(document, 'canvas'),
+      create: (width, height) => ({ width, height, drawnSprites: 0 }),
+      dispose() {}, destroy() {},
+      sprites(target, list) { target.drawnSprites = (target.drawnSprites ?? 0) + list.length; },
+      clear() {}, unpremultiply() {}, premultiply() {},
+      blend(target) { target.drawnSprites = (target.drawnSprites ?? 0) + 1; },
+      blendOpaque(target) { target.drawnSprites = (target.drawnSprites ?? 0) + 1; },
+      color(target) { target.drawnSprites = (target.drawnSprites ?? 0) + 1; },
+      mask() {}, post() {}, displace() {}, present() {},
+    };
+    game.attachGpu(gpu);
+    st.mock.method(game.gpuTextures, 'frame', () => ({ image: { width: 32, height: 32 }, uv: [0, 0, 1, 1] }));
+
+    const g0 = '*Game rendering plate #0: AUTOGENERATED RENDER TGT #0';
+    const ng0 = '*Non-Game rendering plate #0: AUTOGENERATED RENDER TGT #0';
+    // AI view (`eyeId: 999` not present in atoms -> !drawsEye) with Moon Station Z-switch transform animation on plane master 0.
+    ws.receive({
+      t: 'view', cx: 5, cy: 5, rx: 2, ry: 2, tl: 0.5, wt: 100, eyeId: 999, mobId: 2, cz: 2, pipeline: true,
+      atoms: [
+        [1, 5, 5, 0, 'floor', { i: tilePath, p: -4, l: 2 }],
+      ],
+      screen: [
+        [10, '1,1', 'pm_master0', {
+          p: 0, f: 128,
+          an: [{ s: 100, l: 1, st: [{ t: 0.5, e: 0, v: [['tr', [1.05, 0, 0, 0, 1.05, 0], null]] }] }],
+        }],
+        [11, '1,1', 'pm_game0', { p: -4, f: 128, rt: g0 }],
+        [12, '1,1', 'pm_ng0', { p: 1, f: 128, rt: ng0 }],
+        [13, '1,1', 'r_m0_g0', { p: 0, rs: g0 }],
+        [14, '1,1', 'r_m0_ng0', { p: 0, rs: ng0 }],
+        [15, '1,1', 'hud0', { p: 1, i: tilePath }],
+      ],
+    });
+
+    // Frame 1 at wt=100 (mid-animation, master.tr is non-null -> physicalCameraRelay() returns undefined).
+    game.ensureLayout(1000);
+    game.updateAnimations(100);
+    assert.equal(game.physicalCameraRelay(), undefined, 'animated transform disables physicalCameraRelay while active');
+    game.phaseRelay = game.physicalCameraRelay();
+    assert.equal(game.drawGPUPipeline(1000), true);
+    const revBeforeSettle = game.masterAnimVersion;
+    const overscanKeyBefore = game.gpuPlan?.overscan?.key;
+
+    // Frame 2 at wt=101 (after 0.5 ds animation settles -> master.tr becomes undefined/null).
+    game.updateAnimations(101);
+    assert.ok(game.masterAnimVersion > revBeforeSettle, 'settling plane master transform animation must bump masterAnimVersion');
+    const settledRelay = game.physicalCameraRelay();
+    assert.ok(settledRelay, 'cachedPhysicalRelay must invalidate once master transform animation settles');
+    assert.equal(settledRelay.plane, 0);
+    game.phaseRelay = settledRelay;
+
+    // Draw with displayBacking now active on plane 0 -> must render real sprites at 320x320 (NOT blank FBO!).
+    assert.equal(game.drawGPUPipeline(1050), true);
+    assert.notEqual(game.gpuPlan?.overscan?.key, overscanKeyBefore, 'plan.overscan key must include masterAnimVersion');
+    const cached0 = game.gpuGraph.cache.get(0);
+    if (cached0?.surface) {
+      assert.deepEqual([cached0.surface.width, cached0.surface.height], [320, 320]);
+      assert.ok(cached0.surface.drawnSprites > 0, 'displayBacking toggle must not cache a blank FBO');
+    }
+
+    // Toggle presentationSize, physicalMotion, and gpuAdaptiveFast across subsequent frames on the same view:
+    // every cached plane must stay non-blank and match its expected backing dimensions.
+    for (const [pres, raster, fast] of [
+      [{ width: 480, height: 480 }, [1, 1], false],
+      [{ width: 480, height: 480 }, [2, 2], false],
+      [{ width: 480, height: 480 }, [2, 2], true],
+      [{ width: 320, height: 320 }, [1, 1], false],
+    ]) {
+      game.presentationSize = pres;
+      game.rasterScale = raster;
+      game.gpuAdaptiveFast = fast;
+      game.phaseRelay = game.physicalCameraRelay();
+      assert.equal(game.drawGPUPipeline(1100), true);
+      for (const [pid, entry] of game.gpuGraph.cache) {
+        if (entry.surface) {
+          assert.ok(entry.surface.drawnSprites > 0, `plane ${pid} must never be cached blank after backing toggle`);
+        }
+      }
+      renderedPlanes.push(game.gpuGraph.cache.size);
+    }
+    assert.ok(renderedPlanes.length === 4);
+  });
+
+  await t.test('FB #312: web drag parity — 0x0 rect guard, clamped sl, pointer capture, throttling, hover suppression, cancel drop', st => {
+    const view = get('view');
+    const { width, height } = view;
+    const oldView = game.view;
+    const oldOps = game.mouseOps;
+    const oldHover = game.hovered;
+    let rect = { left: 0, top: 0, right: 192, bottom: 64, width: 192, height: 64 }; // 2x CSS scale over 96x32 logical
+    st.mock.method(view, 'getBoundingClientRect', () => rect);
+    Object.assign(view, { width: 96, height: 32 });
+    game.canvasRect = null;
+    const captured = [];
+    const released = [];
+    view.setPointerCapture = id => captured.push(id);
+    view.releasePointerCapture = id => released.push(id);
+    const sprite = 'drag-312.dmi';
+    const img = { naturalWidth: 32, naturalHeight: 32 };
+    st.after(() => {
+      game.cancelMousePress();
+      delete view.setPointerCapture;
+      delete view.releasePointerCapture;
+      icons.delete(sprite);
+      rawPixels.delete(img);
+      game.view = oldView;
+      game.mouseOps = oldOps;
+      game.hovered = oldHover;
+      game.hoverPoint = undefined;
+      game.canvasRect = null;
+      Object.assign(view, { width, height });
+    });
+    const pixels = new Uint8Array(32 * 32 * 4).fill(255);
+    rawPixels.set(img, { data: pixels, width: 32, height: 32 });
+    icons.set(sprite, { img, meta: { w: 32, h: 32, cols: 1, states: { '': { o: 0, d: 1, f: 1 } } } });
+    const btnA = [301, '1,1', 'Action A', { i: sprite, m: 2, dp: 1 }];
+    const btnB = [302, '2,1', 'Action B', { i: sprite, m: 2, dp: 1 }];
+    game.view = { t: 'view', mobId: 1, eyeId: 1, cx: 5, cy: 5, rx: 1, ry: 0, atoms: [], screen: [btnA, btnB] };
+    const baseOp = { id: 301, icon: sprite, state: '', dir: 2, layer: 1, plane: 0, seq: 1, tx: 0, ty: 0, px: 0, py: 0,
+      alpha: 1, blend: 0, colors: [], mo: 2, screen: true, abs: [0, 0] };
+    game.mouseOps = game.orderOps([
+      baseOp,
+      { ...baseOp, id: 302, seq: 2, abs: [32, 0] },
+    ]);
+
+    // 1. 0x0 rect guard in canvasPoint prevents NaN coordinates.
+    rect = { left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 };
+    game.canvasRect = null;
+    assert.deepEqual(game.canvasPoint({ clientX: 50, clientY: 50 }), [0, 0]);
+    rect = { left: 0, top: 0, right: 192, bottom: 64, width: 192, height: 64 };
+    game.canvasRect = null;
+
+    let now = Math.ceil(performance.now()) + 5000;
+    st.mock.method(performance, 'now', () => now);
+    const pEvent = (target, type, x, y = 32, pointerId = 7) =>
+      event(target, type, { clientX: x, clientY: y, button: 0, pointerId });
+
+    // 2. Pointer capture + dual drag threshold at 2x zoom: 8 CSS px (4 logical px <= 5) does NOT start drag.
+    ws.sent.length = 0;
+    pEvent(view, 'pointerdown', 20, 32, 7);
+    assert.deepEqual(captured, [7], 'pointerdown must capture pointer on canvas');
+    assert.equal(ws.sent.at(-1).t, 'mouse_down');
+    pEvent(win, 'pointermove', 28, 32, 7); // 8 CSS px, 4 logical px
+    assert.equal(game.mousePress.dragging, false, '4 logical px at 2x zoom must not start left drag');
+    assert.equal(ws.sent.length, 1);
+
+    // 3. Crossing >5 logical px (12 CSS px = 6 logical px) starts drag and sends first mouse_drag immediately.
+    pEvent(win, 'pointermove', 32, 32, 7);
+    assert.equal(game.mousePress.dragging, true);
+    assert.equal(ws.sent.filter(m => m.t === 'mouse_drag').length, 1);
+
+    // 4. Hover (mouse_entered/mouse_exited/mouse_move) is suppressed while dragging.
+    game.hovered = 301;
+    game.hoverPoint = { clientX: 90, clientY: 32, shiftKey: false, ctrlKey: false, altKey: false };
+    game.updateHover(now);
+    assert.equal(
+      ws.sent.some(m => m.t === 'mouse_entered' || m.t === 'mouse_exited' || m.t === 'mouse_move'),
+      false,
+      'hover messages must be suppressed while actively dragging',
+    );
+
+    // 5. mouse_drag throttling: same target within 33.3ms is throttled; >=33.3ms sends; target change sends immediately.
+    now += 10;
+    pEvent(win, 'pointermove', 36, 32, 7); // still on btnA (id 301), only 10ms elapsed
+    assert.equal(ws.sent.filter(m => m.t === 'mouse_drag').length, 1, 'same-target drag within 33.3ms is throttled');
+    now += 25; // total 35ms >= 33.3ms
+    pEvent(win, 'pointermove', 40, 32, 7); // still on btnA
+    assert.equal(ws.sent.filter(m => m.t === 'mouse_drag').length, 2, 'same-target drag sends once >= 33.3ms elapses');
+    now += 5; // only 5ms elapsed, but target changes to btnB (id 302, x=64..128)
+    pEvent(win, 'pointermove', 90, 32, 7);
+    assert.equal(ws.sent.filter(m => m.t === 'mouse_drag').length, 3, 'target change sends mouse_drag immediately');
+    assert.equal(ws.sent.at(-1).id, 302);
+
+    // 6. Dragging outside canvas bounds clamps mouse_drag/mouse_drop screen-loc into [0, canvas] instead of negative/out-of-bounds.
+    now += 40;
+    pEvent(win, 'pointermove', -50, 200, 7);
+    assert.equal(ws.sent.at(-1).t, 'mouse_drag');
+    assert.equal(ws.sent.at(-1).sl, '1:1,1:1', 'off-left/off-bottom drag clamps screen-loc to 1:1,1:1');
+    pEvent(win, 'pointerup', 500, -50, 7);
+    assert.deepEqual(released, [7], 'pointerup must release pointer capture');
+    const dropMsg = ws.sent.at(-2);
+    assert.equal(dropMsg.t, 'mouse_drop');
+    assert.equal(dropMsg.id, 0);
+    assert.equal(dropMsg.sl, '3:32,1:32', 'off-right/off-top drop clamps screen-loc inside 96x32 canvas');
+    assert.equal(ws.sent.at(-1).t, 'mouse_up');
+
+    // 7. cancelMousePress when NOT dragging sends only mouse_up (no mouse_drop); when dragging sends mouse_drop(id:0) then mouse_up(id:0).
+    ws.sent.length = 0;
+    pEvent(view, 'pointerdown', 20, 32, 8);
+    game.cancelMousePress();
+    assert.deepEqual(ws.sent.slice(-1), [{ t: 'mouse_up', id: 0, button: 'left' }]);
+    assert.equal(ws.sent.some(m => m.t === 'mouse_drop'), false);
+    assert.ok(released.includes(8), 'cancelMousePress must release pointer capture');
+
+    ws.sent.length = 0;
+    pEvent(view, 'pointerdown', 20, 32, 9);
+    pEvent(win, 'pointermove', 40, 32, 9);
+    game.cancelMousePress();
+    assert.deepEqual(ws.sent.slice(-2), [
+      { t: 'mouse_drop', id: 0, button: 'left' },
+      { t: 'mouse_up', id: 0, button: 'left' },
+    ]);
+    assert.ok(released.includes(9));
   });
 });
 

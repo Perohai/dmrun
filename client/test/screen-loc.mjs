@@ -64,3 +64,17 @@ test('screenPositions expands full 29x17 WEST,SOUTH to EAST,NORTH without trunca
   const capped = screenPositions('WEST,SOUTH to EAST,NORTH', 100, 100);
   assert.equal(capped.length, 4096);
 });
+
+test('screenLoc handles NaN/non-finite and negative coordinates via Euclidean modulo (#312)', async () => {
+  const { screenLoc } = await import('../dist/input.js');
+  assert.equal(screenLoc(0, 0), '1:1,1:1');
+  assert.equal(screenLoc(31.9, 32.0), '1:32,2:1');
+  // NaN / Infinity must never emit "NaN:NaN,NaN:NaN".
+  assert.equal(screenLoc(NaN, 10), '1:1,1:1');
+  assert.equal(screenLoc(10, NaN), '1:1,1:1');
+  assert.equal(screenLoc(Infinity, -Infinity), '1:1,1:1');
+  // Negative coordinates must match Rust rem_euclid (pixel offset stays in 1..=32).
+  assert.equal(screenLoc(-0.1, -0.1), '0:32,0:32');
+  assert.equal(screenLoc(-1, -5), '0:32,0:28');
+  assert.equal(screenLoc(-32, -32.1), '0:1,-1:32');
+});

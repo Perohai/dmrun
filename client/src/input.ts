@@ -576,5 +576,10 @@ export function mouseButton(e: MouseEvent): 'left' | 'right' | 'middle' {
 }
 
 export function screenLoc(mx: number, my: number): string {
-  return `${Math.floor(mx / TILE) + 1}:${Math.floor(mx % TILE) + 1},${Math.floor(my / TILE) + 1}:${Math.floor(my % TILE) + 1}`;
+  if (!Number.isFinite(mx) || !Number.isFinite(my)) return '1:1,1:1';
+  const fx = Math.floor(mx);
+  const fy = Math.floor(my);
+  const px = ((fx % TILE) + TILE) % TILE + 1;
+  const py = ((fy % TILE) + TILE) % TILE + 1;
+  return `${Math.floor(mx / TILE) + 1}:${px},${Math.floor(my / TILE) + 1}:${py}`;
 }

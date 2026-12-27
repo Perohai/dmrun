@@ -719,6 +719,7 @@ class Game extends InGameShellController {
   private layoutSeq = 0;
   private lastHoverLayoutSeq = -1;
   private cachedPhysicalRelay?: { scene: ReturnType<Game['indexScene']>; key: string; op: DrawOp | undefined };
+  private masterAnimVersion = 0;
   private presentationSize = { width: 1, height: 1 };
   private presentationDpr = 1;
   private canvasPresentation?: HTMLCanvasElement;
@@ -731,7 +732,7 @@ class Game extends InGameShellController {
   private input!: GameInput;
   private pendingPings = new Map<number, number>();
   private lastPongAt: number | null = null;
-  mousePress: { button: 'left' | 'right' | 'middle'; x: number; y: number; downAt: number; dragging: boolean; previewReady: boolean; pointerId: number; readonly source: ReturnType<Game['hit']> } | null = null;
+  mousePress: { button: 'left' | 'right' | 'middle'; x: number; y: number; lx: number; ly: number; downAt: number; dragging: boolean; previewReady: boolean; pointerId: number; lastDragId: number | undefined; lastDragAt: number; readonly source: ReturnType<Game['hit']> } | null = null;
   private dragPreview?: { ghost: HTMLCanvasElement; offsetX: number; offsetY: number };
   private hasCustomMapCursor = false;
   private dragGhostEnabled = true;
@@ -1942,6 +1943,7 @@ class Game extends InGameShellController {
   /** Canvas pixel under the mouse, y measured from the bottom. */
   canvasPoint(ev: Pick<MouseEvent, 'clientX' | 'clientY'>): [number, number] {
     const rect = this.getCanvasRect();
+    if (!(rect.width > 0 && rect.height > 0)) return [0, 0];
     // DOM pixels include their top edge. In Y-up coordinates the top edge
     // belongs to the row immediately below it (including the first canvas row).
     const y = (rect.bottom - ev.clientY) / rect.height * this.canvas.height;
@@ -2683,7 +2685,10 @@ class Game extends InGameShellController {
                 changed = true;
               }
             }
-            if (changed) dirty.add(plane);
+            if (changed) {
+              dirty.add(plane);
+              this.masterAnimVersion++;
+            }
           };
           if (this.lastAnimationSample !== null) update(this.lastAnimationSample, this.dirtyPlanes);
           const end = appearanceEnd(app);
@@ -3132,13 +3137,18 @@ class Game extends InGameShellController {
     const pending = this.pendingMovePayload;
     this.pendingMovePayload = undefined;
     this.pendingMoveFlushAt = Infinity;
-    if (!pending || !this.hoverPoint || this.hovered !== pending.msg.id) return;
+    if (!pending || !this.hoverPoint || this.hovered !== pending.msg.id || this.mousePress?.dragging) return;
     this.lastMoveSendMs = now;
     this.lastMoveSent = pending.sent;
     this.send(pending.msg);
   }
 
   private updateHover(now = performance.now()) {
+    if (this.mousePress?.dragging) {
+      this.pendingMovePayload = undefined;
+      this.pendingMoveFlushAt = Infinity;
+      return;
+    }
     const point = this.hoverPoint;
     if (!point) return;
     const canvasPoint = this.canvasPoint(point);
@@ -3230,11 +3240,25 @@ class Game extends InGameShellController {
     return [x - this.cameraPhase[0], y - this.cameraPhase[1]];
   }
 
-  sendMouse(ev: MouseEvent, t: 'mouse_down' | 'mouse_up' | 'mouse_drag' | 'mouse_drop', button: 'left' | 'right' | 'middle') {
-    const rect = this.getCanvasRect();
-    const inside = ev.clientX >= rect.left && ev.clientX < rect.right && ev.clientY >= rect.top && ev.clientY < rect.bottom;
-    const h = inside ? this.hit(ev) : null;
-    const [mx, my] = this.canvasPoint(ev);
+  sendMouse(
+    ev: MouseEvent,
+    t: 'mouse_down' | 'mouse_up' | 'mouse_drag' | 'mouse_drop',
+    button: 'left' | 'right' | 'middle',
+    hitOverride?: ReturnType<Game['hit']> | null,
+  ) {
+    let h: ReturnType<Game['hit']> | null;
+    if (hitOverride !== undefined) {
+      h = hitOverride;
+    } else {
+      const rect = this.getCanvasRect();
+      const inside = ev.clientX >= rect.left && ev.clientX < rect.right && ev.clientY >= rect.top && ev.clientY < rect.bottom;
+      h = inside ? this.hit(ev) : null;
+    }
+    let [mx, my] = this.canvasPoint(ev);
+    if (t === 'mouse_drag' || t === 'mouse_drop') {
+      mx = Math.max(0, Math.min(Math.max(0, this.canvas.width - 1e-6), mx));
+      my = Math.max(0, Math.min(Math.max(0, this.canvas.height - 1e-6), my));
+    }
     const sl = screenLoc(mx, my);
     const vis = h?.vx !== undefined && h?.vy !== undefined ? { vx: h.vx + 1, vy: h.vy + 1 } : {};
     this.send({ t, id: h?.id ?? 0, ix: (h?.ix ?? 15) + 1, iy: (h?.iy ?? 15) + 1, ...vis, button, shift: ev.shiftKey, ctrl: ev.ctrlKey, alt: ev.altKey, sl });
@@ -3351,9 +3375,14 @@ class Game extends InGameShellController {
     const press = this.mousePress;
     if (!press) return;
     this.mousePress = null;
+    try { this.canvas.releasePointerCapture(press.pointerId); } catch {}
     this.clearDragPreview();
     this.suppressClick = true;
     this.suppressDblClick = true;
+    if (press.dragging) {
+      this.send({ t: 'mouse_drop', id: 0, button: press.button });
+      if (this.hoverPoint) this.hoverPending = true;
+    }
     this.send({ t: 'mouse_up', id: 0, button: press.button });
   }
 
@@ -3461,7 +3490,13 @@ class Game extends InGameShellController {
         source = { ...source, op: { ...root }, ops: members.map(op => ({ ...op })) };
         previewReady = true;
       }
-      this.mousePress = { button, x: e.clientX, y: e.clientY, downAt: performance.now(), dragging: false, previewReady, pointerId: e.pointerId, source };
+      const [lx, ly] = this.canvasPoint(e);
+      try { this.canvas.setPointerCapture(e.pointerId); } catch {}
+      this.mousePress = {
+        button, x: e.clientX, y: e.clientY, lx, ly, downAt: performance.now(),
+        dragging: false, previewReady, pointerId: e.pointerId,
+        lastDragId: undefined, lastDragAt: -Infinity, source,
+      };
     });
     window.addEventListener('pointermove', (e) => {
       const press = this.mousePress;
@@ -3469,16 +3504,31 @@ class Game extends InGameShellController {
       const dist = Math.hypot(e.clientX - press.x, e.clientY - press.y);
       if (!press.dragging) {
         if (dist < (press.button === 'left' ? 6 : 3)) return;
+        if (press.button === 'left') {
+          const [lx, ly] = this.canvasPoint(e);
+          if (Math.hypot(lx - press.lx, ly - press.ly) <= 5) return;
+        }
         press.dragging = true;
+        this.pendingMovePayload = undefined;
+        this.pendingMoveFlushAt = Infinity;
         document.body.classList.add('map-dragging');
       }
+      const now = performance.now();
       if (press.dragging && press.button === 'left' && press.previewReady && !this.dragPreview &&
           !this.hasCustomMapCursor && this.isDragGhostEnabled() && this.canPreviewDrag(press.source)) {
-        if (press.source.op.screen || (dist >= 12 && (performance.now() - press.downAt) >= 80)) {
+        if (press.source.op.screen || (dist >= 12 && (now - press.downAt) >= 80)) {
           this.startDragPreview(press.source);
         }
       }
-      this.sendMouse(e, 'mouse_drag', press.button);
+      const rect = this.getCanvasRect();
+      const inside = e.clientX >= rect.left && e.clientX < rect.right && e.clientY >= rect.top && e.clientY < rect.bottom;
+      const h = inside ? this.hit(e) : null;
+      const targetId = h?.id ?? 0;
+      if (press.lastDragId === undefined || targetId !== press.lastDragId || now - press.lastDragAt >= 1000 / 30) {
+        press.lastDragId = targetId;
+        press.lastDragAt = now;
+        this.sendMouse(e, 'mouse_drag', press.button, h);
+      }
       this.moveDragPreview(e);
     });
     window.addEventListener('pointerup', (e) => {
@@ -3486,7 +3536,11 @@ class Game extends InGameShellController {
       if (!press || e.pointerId !== press.pointerId) return;
       const button = mouseButton(e);
       if (button !== press.button) return;
-      if (press.dragging) this.sendMouse(e, 'mouse_drop', button);
+      try { this.canvas.releasePointerCapture(press.pointerId); } catch {}
+      if (press.dragging) {
+        this.sendMouse(e, 'mouse_drop', button);
+        if (this.hoverPoint) this.hoverPending = true;
+      }
       this.sendMouse(e, 'mouse_up', button);
       this.suppressClick = press.dragging;
       this.suppressDblClick = press.dragging;
@@ -4950,7 +5004,7 @@ class Game extends InGameShellController {
     if (q.resolutionScale !== 'auto-integer' || worldEffects(q) || protectPresentation(q) || q.smoothLighting ||
         this.presentationSize.width <= this.canvas.width || this.presentationSize.height <= this.canvas.height) return;
     const scene = this.sceneIndex();
-    const key = `${this.presentationSize.width}x${this.presentationSize.height}|${this.canvas.width}x${this.canvas.height}`;
+    const key = `${this.presentationSize.width}x${this.presentationSize.height}|${this.canvas.width}x${this.canvas.height}|${this.masterAnimVersion}`;
     if (this.cachedPhysicalRelay?.scene === scene && this.cachedPhysicalRelay.key === key) {
       return this.cachedPhysicalRelay.op;
     }
@@ -5308,7 +5362,7 @@ class Game extends InGameShellController {
           op.grid[0] * TILE >= w - 4 && op.grid[1] * TILE >= h - 4 && !op.clip;
         return !isFullGrid;
       });
-      const key = `${w}/${h}/${activeGamePlateId}`;
+      const key = `${w}/${h}/${activeGamePlateId}/${this.masterAnimVersion}`;
       if (plan.overscan?.key !== key) plan.overscan = {
         key, planes:computeOverscanPlanes(targets, planeOps, checks, this.masters, activeGamePlateId, textPlane, hasScreenAnchoredArt),
       };
@@ -5555,6 +5609,35 @@ class Game extends InGameShellController {
       const srcId = this.phaseRelay.source ? targets.get(this.phaseRelay.source) : undefined;
       if (node && (srcId === undefined || !overscanPlanes.has(srcId))) node.local += `|cameraPhase=${this.cameraPhase.join(',')}`;
       planeFor(id).displayBacking = true;
+    }
+    const physicalMotion = this.rasterScale.some(s => s > 1);
+    const adaptiveFast = this.gpuAdaptiveFast;
+    const reconstruct = reconstructsWorldPixels(quality);
+    const scaled = quality.resolutionScale !== 'auto-integer';
+    const presW = this.presentationSize.width, presH = this.presentationSize.height;
+    for (const [id, plane] of planes) {
+      plane.hiDpi = quality.hidpiMaptext && textSurfaces.has(`plane:${id}`) && !plane.world && !overscanPlanes.has(id);
+      const node = nodes.get(`plane:${id}`);
+      if (!node) continue;
+      const dataPlane = !!plane.lighting || /mask|light|emissive|shadow|ambient|specular/i.test(plane.target ?? '');
+      const usesPhysical = !!plane.hiDpi || !!plane.displayBacking;
+      const usesMotion = !usesPhysical && physicalMotion && !adaptiveFast && !dataPlane && !reconstruct
+        && (quality.resolutionScale === 'auto-integer' || quality.resolutionScale === '100%')
+        && (plane.width === undefined || (!!(plane.width && plane.height) && plane.width >= w && plane.height >= h));
+      const usesScaled = !usesPhysical && !usesMotion && scaled && plane.width === undefined && plane.height === undefined
+        && (!!plane.overlay || (!adaptiveFast && !reconstruct && !dataPlane && (!plane.target?.startsWith('*') || !!plane.world)));
+      const backingFlags = (plane.displayBacking ? 1 : 0) | (plane.hiDpi ? 2 : 0)
+        | (adaptiveFast ? 4 : 0) | (physicalMotion ? 8 : 0);
+      if (usesPhysical || usesMotion || usesScaled) {
+        node.local += `|bk=${backingFlags}:${presW}x${presH}`;
+      } else if (backingFlags) {
+        node.local += `|bk=${backingFlags}`;
+      }
+    }
+    for (const [name] of synthIds) {
+      const hiDpi = quality.hidpiMaptext && textSurfaces.has(`sprite:${name}`);
+      const node = nodes.get(`sprite:${name}`);
+      if (node && hiDpi) node.local += `|bk=2:${presW}x${presH}`;
     }
     const { revisions, cycleNode } = this.gpuRevisions.update(nodes);
     if (cycleNode !== undefined) return this.failedGPUFrame({ code: 'cycle_detected', detail: cycleNode });
@@ -6550,7 +6633,13 @@ class Game extends InGameShellController {
           }
         }
         for (const name of synthIds.keys()) spriteSource(name);
-        const needSplitHud = protectPresentation(quality) && (quality.sharpening > 0 || quality.atmosphere || quality.resolutionScale === 'auto-integer');
+        const needSplitHud = protectPresentation(quality) && (
+          quality.sharpening > 0
+          || quality.atmosphere
+          || quality.resolutionScale === 'auto-integer'
+          || this.presentationSize.width > w
+          || this.presentationSize.height > h
+        );
         const emitMtsInto = (dest: GPUPlaneOperation[], list: readonly MaptextOp[] | undefined, os: boolean) => {
           if (!list?.length) return;
           const sprites: GPUSprite[] = [];
@@ -6596,7 +6685,11 @@ class Game extends InGameShellController {
           const plane = planeFor(id);
           if (plane.empty || plane.alpha === 0) continue;
           const os = overscanPlanes.has(id);
-          if (this.gpuGraph!.hasCached(id, plane.revision) && !(needSplitHud && plane.gameRelay)) continue;
+          const requireHud = needSplitHud && !!plane.gameRelay;
+          if (this.gpuGraph!.hasCached(plane, this.presentationSize, requireHud) && !requireHud) {
+            plane.operationsElided = true;
+            continue;
+          }
           const outOps = plane.operations as GPUPlaneOperation[];
           outOps.length = 0;
           const planeAnimRev = this.animationRevisions.get(id) ?? 0;
@@ -6914,9 +7007,6 @@ class Game extends InGameShellController {
           for (const id of this.planeSpriteCache.keys()) if (!planeOps.has(id)) this.planeSpriteCache.delete(id);
         }
 
-        for (const [id, plane] of planes) {
-          plane.hiDpi = quality.hidpiMaptext && textSurfaces.has(`plane:${id}`) && !plane.world && !overscanPlanes.has(id);
-        }
         for (const [name, id] of synthIds) {
           const plane = planes.get(id);
           if (plane) plane.hiDpi = quality.hidpiMaptext && textSurfaces.has(`sprite:${name}`);

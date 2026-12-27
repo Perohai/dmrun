@@ -237,6 +237,8 @@ export interface GPUPlane {
   /** This plane carries maptext, directly or through a render source. */
   hiDpi?: boolean;
   displayBacking?: boolean;
+  /** True when the caller skipped populating operations to reuse a cached surface. */
+  operationsElided?: boolean;
   /** Known transparent from the wire before cached operations are elided. */
   empty?: boolean;
   world?: boolean;

@@ -876,6 +876,17 @@ impl NativeWebViewHost {
         }
     }
 
+    /// Restore any non-alphanumeric OS IME state previously saved by
+    /// [`Self::switch_ime_to_alphanumeric`] when focus moves into a text input or TGUI iframe
+    /// (Windows IME/TSF; no-op on other platforms).
+    pub fn restore_ime_state(&self) {
+        match &self.inner {
+            #[cfg(all(target_os = "windows", feature = "webview"))]
+            NativeWebViewInner::Windows(w) => w.restore_ime_state(),
+            NativeWebViewInner::Stub(_) => {}
+        }
+    }
+
     /// Synthesize a left-button release before handing control to the OS modal window drag loop,
     /// preventing WebView2 from staying stuck with a pressed pointer state after dragging.
     pub fn release_pointer_for_window_drag(&mut self, phys_x: f32, phys_y: f32) {

@@ -1790,6 +1790,12 @@ pub fn should_open_right_click_context_menu(
     button == 2 && popup_menus_enabled && (shift || !map_right_click_enabled)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PendingImeAction {
+    SwitchAlphanumeric,
+    RestoreSaved,
+}
+
 /// Tokio runtime wrapper that guarantees bounded shutdown (<=200ms) on drop or quit so
 /// lingering `spawn_blocking` threads (HTTP probes, cache writes, audio) NEVER freeze OS exit.
 struct BoundedRuntime {
@@ -1922,7 +1928,7 @@ pub struct DmrunApp {
     key_mods_alt: bool,
     pending_webview_move: Option<(f32, f32, WebViewModifierKeys)>,
     pending_webview_focus: bool,
-    pending_switch_ime_alphanumeric: bool,
+    pending_ime_action: Option<PendingImeAction>,
     pending_surface_resize: Option<(u32, u32)>,
     live_window_phys_size: Option<(u32, u32)>,
     swapchain_resize_debouncer: SwapchainResizeDebouncer,
@@ -2235,7 +2241,7 @@ impl DmrunApp {
             key_mods_alt: false,
             pending_webview_move: None,
             pending_webview_focus: false,
-            pending_switch_ime_alphanumeric: false,
+            pending_ime_action: None,
             pending_surface_resize: None,
             live_window_phys_size: None,
             swapchain_resize_debouncer: SwapchainResizeDebouncer::new(),
@@ -6482,11 +6488,20 @@ impl DmrunApp {
                         });
                     }
                 }
-                UiBridgeEvent::StageFocus { focused } => {
+                UiBridgeEvent::StageFocus {
+                    focused,
+                    restore_ime,
+                } => {
                     if focused {
-                        self.pending_switch_ime_alphanumeric = true;
+                        self.pending_ime_action = Some(PendingImeAction::SwitchAlphanumeric);
                     } else {
-                        self.pending_switch_ime_alphanumeric = false;
+                        if restore_ime {
+                            self.pending_ime_action = Some(PendingImeAction::RestoreSaved);
+                        } else if self.pending_ime_action
+                            == Some(PendingImeAction::SwitchAlphanumeric)
+                        {
+                            self.pending_ime_action = None;
+                        }
                         self.workspace.release_all_keys(&mut ws_actions);
                         self.stage_pointer.cancel_active_button(&mut ws_actions);
                     }
@@ -7204,41 +7219,7 @@ impl DmrunApp {
                         )
                     },
                 );
-                if id != self.stage_pointer.hover_id {
-                    let prev = self.stage_pointer.hover_id;
-                    self.stage_pointer.hover_id = id;
-                    self.stage_pointer.last_move_sent = None;
-                    if prev != 0 {
-                        actions.push(WorkspaceAction::SendPacket(ClientPacket::MouseExited {
-                            id: prev,
-                            ix,
-                            iy,
-                            vx,
-                            vy,
-                            button: "left",
-                            shift,
-                            ctrl,
-                            alt,
-                            sl: sl.clone(),
-                            control: None,
-                        }));
-                    }
-                    if id != 0 {
-                        actions.push(WorkspaceAction::SendPacket(ClientPacket::MouseEntered {
-                            id,
-                            ix,
-                            iy,
-                            vx,
-                            vy,
-                            button: "left",
-                            shift,
-                            ctrl,
-                            alt,
-                            sl: sl.clone(),
-                            control: None,
-                        }));
-                    }
-                }
+                let mut is_dragging = false;
                 if let Some(drag) = self.stage_pointer.active_button.as_mut() {
                     if !drag.dragging
                         && StagePointerState::exceeds_drag_threshold(
@@ -7250,6 +7231,7 @@ impl DmrunApp {
                     {
                         drag.dragging = true;
                     }
+                    is_dragging = drag.dragging;
                     if self.has_custom_map_cursor || !self.config.render.drag_ghost {
                         if self.stage_pointer.drag_ghost.take().is_some() {
                             self.swapchain_dirty = true;
@@ -7286,24 +7268,67 @@ impl DmrunApp {
                             control: None,
                         }));
                     }
-                    drag.last_target = (id, ix, iy, sl);
-                } else if self
-                    .stage_pointer
-                    .should_send_mouse_move(id, vx.unwrap_or(ix), vy.unwrap_or(iy), is_hud, now_ms)
-                {
-                    actions.push(WorkspaceAction::SendPacket(ClientPacket::MouseMove {
-                        id,
-                        ix,
-                        iy,
-                        vx,
-                        vy,
-                        button: "left",
-                        shift,
-                        ctrl,
-                        alt,
-                        sl,
-                        control: None,
-                    }));
+                    drag.last_target = (id, ix, iy, sl.clone());
+                }
+                if !is_dragging {
+                    if id != self.stage_pointer.hover_id {
+                        let prev = self.stage_pointer.hover_id;
+                        self.stage_pointer.hover_id = id;
+                        self.stage_pointer.last_move_sent = None;
+                        if prev != 0 {
+                            actions.push(WorkspaceAction::SendPacket(ClientPacket::MouseExited {
+                                id: prev,
+                                ix,
+                                iy,
+                                vx,
+                                vy,
+                                button: "left",
+                                shift,
+                                ctrl,
+                                alt,
+                                sl: sl.clone(),
+                                control: None,
+                            }));
+                        }
+                        if id != 0 {
+                            actions.push(WorkspaceAction::SendPacket(ClientPacket::MouseEntered {
+                                id,
+                                ix,
+                                iy,
+                                vx,
+                                vy,
+                                button: "left",
+                                shift,
+                                ctrl,
+                                alt,
+                                sl: sl.clone(),
+                                control: None,
+                            }));
+                        }
+                    }
+                    if self.stage_pointer.active_button.is_none()
+                        && self.stage_pointer.should_send_mouse_move(
+                            id,
+                            vx.unwrap_or(ix),
+                            vy.unwrap_or(iy),
+                            is_hud,
+                            now_ms,
+                        )
+                    {
+                        actions.push(WorkspaceAction::SendPacket(ClientPacket::MouseMove {
+                            id,
+                            ix,
+                            iy,
+                            vx,
+                            vy,
+                            button: "left",
+                            shift,
+                            ctrl,
+                            alt,
+                            sl,
+                            control: None,
+                        }));
+                    }
                 }
             }
             "down" => {
@@ -7817,10 +7842,12 @@ impl DmrunApp {
 
         // Drain UI bridge events, flush pending fonts/invalidation/submaps, and push ~4 Hz telemetry.
         self.drain_ui_bridge_events(state.compositor.as_mut(), now_ms, now_s, time_ds);
-        if self.pending_switch_ime_alphanumeric {
-            self.pending_switch_ime_alphanumeric = false;
+        if let Some(action) = self.pending_ime_action.take() {
             if let Some(host) = state.native_webview.as_ref() {
-                host.switch_ime_to_alphanumeric();
+                match action {
+                    PendingImeAction::SwitchAlphanumeric => host.switch_ime_to_alphanumeric(),
+                    PendingImeAction::RestoreSaved => host.restore_ime_state(),
+                }
             }
         }
         if let Some(comp) = state.compositor.as_mut() {
@@ -9628,10 +9655,16 @@ impl ApplicationHandler<AppWakeup> for DmrunApp {
                         now_s,
                         time_ds,
                     );
-                    if self.pending_switch_ime_alphanumeric {
-                        self.pending_switch_ime_alphanumeric = false;
+                    if let Some(action) = self.pending_ime_action.take() {
                         if let Some(host) = state.native_webview.as_ref() {
-                            host.switch_ime_to_alphanumeric();
+                            match action {
+                                PendingImeAction::SwitchAlphanumeric => {
+                                    host.switch_ime_to_alphanumeric();
+                                }
+                                PendingImeAction::RestoreSaved => {
+                                    host.restore_ime_state();
+                                }
+                            }
                         }
                     }
                     if should_wake_render {
@@ -15968,7 +16001,7 @@ mod tests {
     }
 
     #[test]
-    fn stage_focus_triggers_ime_switch_without_releasing_keys_and_blur_releases_keys() {
+    fn stage_focus_triggers_ime_switch_restore_and_blur_releases_keys() {
         use futures_util::SinkExt;
         use tokio_tungstenite::tungstenite::Message;
 
@@ -15981,11 +16014,12 @@ mod tests {
         let ws_url = app.start_ui_bridge_if_needed().expect("bridge").ws_url();
 
         // Press a key so workspace holds an active key, then verify StageFocus(true) preserves it
-        // and requests IME-to-alphanumeric switch while StageFocus(false) clears both.
+        // and queues SwitchAlphanumeric while StageFocus(false, restoreIme=false) clears only
+        // SwitchAlphanumeric and StageFocus(false, restoreIme=true) queues RestoreSaved.
         let mut acts = Vec::new();
         app.workspace
             .handle_key_down("W", false, false, false, 10.0, &mut acts);
-        assert!(!app.pending_switch_ime_alphanumeric);
+        assert_eq!(app.pending_ime_action, None);
 
         let rt = app.rt.handle().clone();
         rt.block_on(async {
@@ -15997,14 +16031,15 @@ mod tests {
             .unwrap();
             tokio::time::sleep(Duration::from_millis(30)).await;
             app.drain_ui_bridge_events(None, 20.0, 0.02, 0.2);
-            assert!(
-                app.pending_switch_ime_alphanumeric,
+            assert_eq!(
+                app.pending_ime_action,
+                Some(PendingImeAction::SwitchAlphanumeric),
                 "StageFocus(true) must queue Windows IME alphanumeric switch"
             );
             // Key W must still be held (releasing all keys should emit a release action).
             let mut probe = Vec::new();
             app.workspace.handle_key_up("W", &mut probe);
-            // Re-hold W before testing StageFocus(false).
+            // Re-hold W before testing StageFocus(false) without restoreIme.
             app.workspace
                 .handle_key_down("W", false, false, false, 30.0, &mut probe);
 
@@ -16015,9 +16050,9 @@ mod tests {
             .unwrap();
             tokio::time::sleep(Duration::from_millis(30)).await;
             app.drain_ui_bridge_events(None, 40.0, 0.04, 0.4);
-            assert!(
-                !app.pending_switch_ime_alphanumeric,
-                "StageFocus(false) must clear pending IME switch"
+            assert_eq!(
+                app.pending_ime_action, None,
+                "StageFocus(false, restoreIme=false) must clear pending SwitchAlphanumeric"
             );
             // After StageFocus(false), releasing W again emits no extra release packet.
             let mut after_blur = Vec::new();
@@ -16026,11 +16061,155 @@ mod tests {
                 after_blur.is_empty(),
                 "StageFocus(false) should have already released held keys"
             );
+
+            // Re-hold W and focus a text input / TGUI iframe (`restoreIme: true`):
+            // must queue RestoreSaved AND still release held map keys.
+            app.workspace
+                .handle_key_down("W", false, false, false, 50.0, &mut probe);
+            ws.send(Message::Text(
+                r#"{"t":"stage_focus","focused":false,"restoreIme":true}"#.into(),
+            ))
+            .await
+            .unwrap();
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            app.drain_ui_bridge_events(None, 60.0, 0.06, 0.6);
+            assert_eq!(
+                app.pending_ime_action,
+                Some(PendingImeAction::RestoreSaved),
+                "StageFocus(false, restoreIme=true) must queue RestoreSaved"
+            );
+            let mut after_restore = Vec::new();
+            app.workspace.handle_key_up("W", &mut after_restore);
+            assert!(
+                after_restore.is_empty(),
+                "StageFocus(false, restoreIme=true) must also release held keys"
+            );
+
+            // A subsequent non-restoring StageFocus(false) before flush must NOT wipe RestoreSaved.
+            ws.send(Message::Text(
+                r#"{"t":"stage_focus","focused":false}"#.into(),
+            ))
+            .await
+            .unwrap();
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            app.drain_ui_bridge_events(None, 70.0, 0.07, 0.7);
+            assert_eq!(
+                app.pending_ime_action,
+                Some(PendingImeAction::RestoreSaved),
+                "StageFocus(false, restoreIme=false) must not clobber pending RestoreSaved"
+            );
+
             let _ = ws.close(None).await;
         });
         if let Some(bridge) = app.ui_bridge.take() {
             bridge.shutdown();
         }
+    }
+
+    #[test]
+    fn stage_pointer_suppresses_hover_while_actively_dragging() {
+        let mut app = DmrunApp::new(LaunchOptions {
+            headless_gpu: true,
+            ..Default::default()
+        })
+        .expect("init app");
+        app.screen = AppScreen::Workspace;
+        app.stage_rect = Some(StageRectInfo {
+            x: 0.0,
+            y: 0.0,
+            w: 480.0,
+            h: 480.0,
+            dpr: 1.0,
+            vw: 480.0,
+            vh: 480.0,
+            phys_x: 0,
+            phys_y: 0,
+            phys_w: 480,
+            phys_h: 480,
+        });
+        let mk_hud = |id: u64, screen_loc: &str| crate::protocol::ScreenObjRow {
+            id,
+            screen_loc: screen_loc.into(),
+            name: format!("btn{id}").into(),
+            app: Arc::new(App {
+                m: Some(2),
+                ..Default::default()
+            }),
+        };
+        let view = DecodedView {
+            is_delta: false,
+            mob_id: Some(1),
+            eye_id: Some(1),
+            eye_step: None,
+            eye_pixel: [0.0, 0.0],
+            client_anim: None,
+            eye_glide: None,
+            eye_mount: None,
+            sight_shade: None,
+            sight_opaque: None,
+            ack_seq: None,
+            eye_step_frac: None,
+            sight_solid_opaque: None,
+            visible_lights: None,
+            sight_turf_opaque: None,
+            sight_flags: 0,
+            cx: 8,
+            cy: 8,
+            cz: Some(1),
+            rx: 7,
+            ry: 7,
+            wt: Some(10.0),
+            tl: 1.0,
+            pipeline: true,
+            atoms: Vec::new(),
+            screen: vec![mk_hud(101, "1,1"), mk_hud(102, "2,1")],
+        };
+        app.camera.on_view(&view, 0.0);
+        app.current_view = Some(Arc::new(view));
+        app.view_rev = 1;
+        let vcfg = ViewportConfig::default();
+        let anim = crate::scene::AnimationState::default();
+        let mut actions = Vec::new();
+
+        // 1. Hover btn101 (tile 1,1 -> CSS x=16, y=464) -> emits MouseEntered(101).
+        app.handle_stage_pointer_with_anim(
+            vcfg, &anim, "move", 16.0, 464.0, 0, 0.0, 0.0, false, false, false, 100.0, 0.1, 1.0,
+            &mut actions,
+        );
+        assert!(actions.iter().any(|a| matches!(
+            a,
+            WorkspaceAction::SendPacket(ClientPacket::MouseEntered { id: 101, .. })
+        )));
+        actions.clear();
+
+        // 2. Press down on btn101 and drag across to btn102 (tile 2,1 -> CSS x=48, y=464).
+        app.handle_stage_pointer_with_anim(
+            vcfg, &anim, "down", 16.0, 464.0, 0, 0.0, 0.0, false, false, false, 120.0, 0.12, 1.2,
+            &mut actions,
+        );
+        actions.clear();
+        app.handle_stage_pointer_with_anim(
+            vcfg, &anim, "move", 48.0, 464.0, 0, 0.0, 0.0, false, false, false, 150.0, 0.15, 1.5,
+            &mut actions,
+        );
+        assert!(
+            actions.iter().any(|a| matches!(
+                a,
+                WorkspaceAction::SendPacket(ClientPacket::MouseDrag { id: 102, .. })
+            )),
+            "dragging onto btn102 must emit MouseDrag(102), got {actions:?}"
+        );
+        assert!(
+            !actions.iter().any(|a| matches!(
+                a,
+                WorkspaceAction::SendPacket(
+                    ClientPacket::MouseEntered { .. }
+                        | ClientPacket::MouseExited { .. }
+                        | ClientPacket::MouseMove { .. }
+                )
+            )),
+            "hover packets must be suppressed while actively dragging, got {actions:?}"
+        );
     }
 
     #[test]

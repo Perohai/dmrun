@@ -108,6 +108,7 @@ pub enum UiBridgeEvent {
     },
     StageFocus {
         focused: bool,
+        restore_ime: bool,
     },
     MapPointer {
         kind: String,
@@ -3526,6 +3527,7 @@ fn parse_shell_event(tag: &str, val: &Value) -> Option<UiBridgeEvent> {
         }
         "stage_focus" => Some(UiBridgeEvent::StageFocus {
             focused: bool_at("focused"),
+            restore_ime: bool_at("restoreIme"),
         }),
         "map_pointer" => Some(UiBridgeEvent::MapPointer {
             kind: str_at("kind"),
@@ -4775,6 +4777,8 @@ mod tests {
             let inbound = [
                 r#"{"t":"stage_rect","x":0,"y":0,"w":900,"h":860,"dpr":2.0,"physX":0,"physY":0,"physW":1800,"physH":1720}"#,
                 r#"{"t":"stage_focus","focused":true}"#,
+                r#"{"t":"stage_focus","focused":false}"#,
+                r#"{"t":"stage_focus","focused":false,"restoreIme":true}"#,
                 r#"{"t":"map_pointer","kind":"down","x":12.5,"y":34.5,"button":0,"buttons":1,"deltaY":0,"shift":true,"ctrl":false,"alt":false}"#,
                 r#"{"t":"map_key","kind":"down","code":"KeyW","key":"w","shift":false,"ctrl":false,"alt":false,"repeat":false}"#,
                 r#"{"t":"topic","href":"?src=1;action=ready","window":"nova_title_browser"}"#,
@@ -4814,6 +4818,27 @@ mod tests {
                 phys_w: 1800,
                 phys_h: 1720,
                 ..
+            }
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            UiBridgeEvent::StageFocus {
+                focused: true,
+                restore_ime: false,
+            }
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            UiBridgeEvent::StageFocus {
+                focused: false,
+                restore_ime: false,
+            }
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            UiBridgeEvent::StageFocus {
+                focused: false,
+                restore_ime: true,
             }
         )));
         assert!(events.iter().any(|e| matches!(

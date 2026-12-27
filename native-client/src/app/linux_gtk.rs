@@ -823,7 +823,7 @@ impl DmrunApp {
                         app.drain_ui_bridge_events(None, now_ms, now_s, time_ds);
                     }
                 }
-                app.pending_switch_ime_alphanumeric = false;
+                app.pending_ime_action = None;
                 app.poll_audio();
 
                 if let Some(LinuxPresenter::CairoReadback {

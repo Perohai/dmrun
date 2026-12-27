@@ -639,7 +639,7 @@ export type ShellToHostMsg =
   | { t: 'telemetry' }
   | { t: 'shell_ready' }
   | StageRectMsg
-  | { t: 'stage_focus'; focused: boolean }
+  | { t: 'stage_focus'; focused: boolean; restoreIme?: boolean }
   | MapPointerMsg
   | SubmapMouseMsg
   | MapKeyMsg

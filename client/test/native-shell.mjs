@@ -2832,3 +2832,106 @@ test('dynamic winset F3 .output macro yields F3 HUD in developer mode and forwar
     { func: 'update', text: 'a=1&b=2' },
   ]);
 });
+
+test('stage_focus sends restoreIme:true for #cmd, TGUI/tgui_say iframes, and text prompts, and omits it on blur/non-editable UI (#310)', async (t) => {
+  const { window, document, shell, sent, postFromFrame } = createHarness(t);
+  shell.handleHostMessage({ t: 'native_mode', mode: 'ingame' });
+  let docFocused = true;
+  document.hasFocus = () => docFocused;
+
+  const focusMsgs = () => sent.filter(m => m.t === 'stage_focus');
+
+  // 1. Focusing the map stage sends stage_focus(true) and marks IME suppressed.
+  sent.length = 0;
+  shell.focusMap();
+  assert.deepEqual(focusMsgs(), [{ t: 'stage_focus', focused: true }]);
+
+  // 2. Focusing #cmd sends stage_focus(false, restoreIme: true) once.
+  sent.length = 0;
+  const cmd = document.getElementById('cmd');
+  cmd.focus();
+  cmd.dispatchEvent(new window.FocusEvent('focusin', { bubbles: true }));
+  assert.deepEqual(focusMsgs(), [{ t: 'stage_focus', focused: false, restoreIme: true }]);
+
+  // Re-focusing #cmd without returning to the map does not emit a duplicate restore.
+  sent.length = 0;
+  cmd.dispatchEvent(new window.FocusEvent('focusin', { bubbles: true }));
+  assert.deepEqual(focusMsgs(), []);
+
+  // 3. Return to map, then open a non-editable dialog (stageFocused becomes false WITHOUT restoreIme),
+  //    then focus a TGUI / tgui_say iframe -> must STILL send restoreIme: true even though stageFocused was already false!
+  sent.length = 0;
+  shell.focusMap();
+  assert.deepEqual(focusMsgs(), [{ t: 'stage_focus', focused: true }]);
+
+  sent.length = 0;
+  shell.toggleSettingsDrawer();
+  assert.deepEqual(focusMsgs(), [{ t: 'stage_focus', focused: false }]);
+  assert.equal(focusMsgs()[0].restoreIme, undefined, 'opening non-editable settings drawer must not restore IME');
+  shell.toggleSettingsDrawer(); // close settings drawer without returning focus to stage
+
+  shell.handleHostMessage({
+    t: 'browse',
+    options: 'window=tgui_say;size=231x30',
+    html: '<html><body><input id="say"/></body></html>',
+  });
+  const tguiSay = shell.windows.get('tgui_say');
+  assert.ok(tguiSay);
+  postFromFrame(tguiSay.frame, { dmrunDocumentLoaded: 1 });
+  sent.length = 0;
+  tguiSay.frame.focus();
+  tguiSay.frame.dispatchEvent(new window.FocusEvent('focusin', { bubbles: true }));
+  assert.deepEqual(focusMsgs(), [{ t: 'stage_focus', focused: false, restoreIme: true }]);
+
+  // 4. Return to map, then Alt-Tab blur (`doc.hasFocus() === false`) -> must NOT set restoreIme: true.
+  sent.length = 0;
+  shell.focusMap();
+  assert.deepEqual(focusMsgs(), [{ t: 'stage_focus', focused: true }]);
+
+  sent.length = 0;
+  docFocused = false;
+  window.dispatchEvent(new window.Event('blur'));
+  await new Promise(r => setTimeout(r, 15));
+  assert.deepEqual(focusMsgs(), [{ t: 'stage_focus', focused: false }]);
+  assert.equal(focusMsgs()[0].restoreIme, undefined, 'Alt-Tab window blur must not set restoreIme');
+  docFocused = true;
+
+  // 5. Return to map, then switch to launcher mode -> must NOT set restoreIme: true.
+  sent.length = 0;
+  shell.focusMap();
+  assert.deepEqual(focusMsgs(), [{ t: 'stage_focus', focused: true }]);
+  sent.length = 0;
+  shell.handleHostMessage({ t: 'native_mode', mode: 'launcher' });
+  assert.deepEqual(focusMsgs(), [{ t: 'stage_focus', focused: false }]);
+  assert.equal(focusMsgs()[0].restoreIme, undefined, 'switching to launcher must not set restoreIme');
+
+  // 6. Back in game: return to map, open a text prompt modal -> mounting modal sends focused:false without restoreIme,
+  //    then focusing the modal's <input> sends focused:false with restoreIme:true!
+  shell.handleHostMessage({ t: 'native_mode', mode: 'ingame' });
+  sent.length = 0;
+  shell.focusMap();
+  assert.deepEqual(focusMsgs(), [{ t: 'stage_focus', focused: true }]);
+
+  sent.length = 0;
+  shell.handleHostMessage({
+    t: 'prompt',
+    id: 410,
+    kind: 'text',
+    title: 'Say',
+    message: 'Enter text',
+    choices: [],
+    cancelable: true,
+    default: '',
+  });
+  await new Promise(r => setTimeout(r, 15));
+  const modalInput = document.querySelector('.modal input');
+  assert.ok(modalInput);
+  modalInput.focus();
+  modalInput.dispatchEvent(new window.FocusEvent('focusin', { bubbles: true }));
+  assert.ok(
+    focusMsgs().some(m => m.focused === false && m.restoreIme === true),
+    `focusing prompt modal input must emit restoreIme:true, got ${JSON.stringify(focusMsgs())}`,
+  );
+  // Clean up modal
+  document.querySelector('.modal')?.remove();
+});

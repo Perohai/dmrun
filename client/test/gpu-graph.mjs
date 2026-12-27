@@ -2378,3 +2378,82 @@ test('UltraWorld keeps independent per-plane temporal GI priors without cross-pl
   assert.equal(gpu.calls.filter(([op]) => op === 'create').length, gpu.calls.filter(([op]) => op === 'destroy').length,
     'all UltraWorld surfaces including per-plane priors are destroyed on dispose');
 });
+
+test('hasCached verifies backing dimensions & hud split, and defensive guard prevents blank FBO caching (#314)', async () => {
+  const { qualityPreset } = await import('../dist/graphics-quality.js');
+  const gpu = backend();
+  gpu.kind = 'webgl';
+  let clearCount = 0;
+  let spriteDraws = 0;
+  const origClear = gpu.clear;
+  const origSprites = gpu.sprites;
+  gpu.clear = (target, color) => { clearCount++; return origClear(target, color); };
+  gpu.sprites = (target, list, ...rest) => { spriteDraws += list.length; return origSprites(target, list, ...rest); };
+  gpu.color = () => {};
+  gpu.blend = () => {};
+  gpu.blendOpaque = () => {};
+  gpu.post = () => {};
+  gpu.premultiply = () => {};
+  gpu.unpremultiply = () => {};
+
+  const graph = new GLPlaneGraph(gpu, 480, 480, undefined, undefined, qualityPreset('original'));
+  const tex = surface(32, 32);
+  const spriteOp = { type: 'sprites', sprites: [{ image: tex, x: 0, y: 0, width: 32, height: 32, alpha: 1, blend: 0 }] };
+  const display2x = { width: 960, height: 960 };
+  const display3x = { width: 1440, height: 1440 };
+
+  // 1. Seed cached plane at logical 480x480 (`target` bypasses directSprites so renderPlane caches it).
+  const basePlane = { id: 10, revision: 1, target: 'world', operations: [spriteOp] };
+  assert.ok(graph.tryRender([basePlane], undefined, display2x).ok);
+  assert.equal(graph.hasCached(basePlane, display2x), true);
+  assert.equal(graph.hasCached(basePlane, display2x, true), false, 'requireHud rejects cache entry without split hud surface');
+  assert.deepEqual([graph.cache.get(10).surface.width, graph.cache.get(10).surface.height], [480, 480]);
+
+  // 2. Toggling displayBacking -> expectedBacking becomes 960x960 -> hasCached must return false.
+  const displayBacked = { ...basePlane, displayBacking: true };
+  assert.deepEqual(graph.expectedBacking(displayBacked, display2x), { width: 960, height: 960 });
+  assert.equal(graph.hasCached(displayBacked, display2x), false, 'toggling displayBacking must invalidate hasCached');
+
+  // Re-render with populated operations at displayBacking=true -> cached at 960x960.
+  assert.ok(graph.tryRender([displayBacked], undefined, display2x).ok);
+  assert.deepEqual([graph.cache.get(10).surface.width, graph.cache.get(10).surface.height], [960, 960]);
+  assert.equal(graph.hasCached(displayBacked, display2x), true);
+
+  // 3. Changing presentationSize while displayBacking=true -> hasCached must return false.
+  assert.equal(graph.hasCached(displayBacked, display3x), false, 'changing presentationSize must invalidate hasCached');
+
+  // 4. Toggling hiDpi on a logical cached plane -> hasCached must return false.
+  assert.ok(graph.tryRender([basePlane], undefined, display2x).ok);
+  assert.equal(graph.hasCached({ ...basePlane, hiDpi: true }, display2x), false, 'toggling hiDpi must invalidate hasCached');
+
+  // 5. Toggling physicalMotion and adaptiveFast -> hasCached reflects expectedBacking changes.
+  graph.physicalMotion = true;
+  assert.equal(graph.hasCached(basePlane, display2x), false, 'enabling physicalMotion changes expectedBacking to 960x960');
+  assert.ok(graph.tryRender([basePlane], undefined, display2x).ok);
+  assert.deepEqual([graph.cache.get(10).surface.width, graph.cache.get(10).surface.height], [960, 960]);
+  assert.equal(graph.hasCached(basePlane, display2x), true);
+
+  graph.setAdaptiveFast(true);
+  assert.equal(graph.hasCached(basePlane, display2x), false, 'enabling adaptiveFast reverts WebGL backing to 480x480');
+  assert.ok(graph.tryRender([basePlane], undefined, display2x).ok);
+  assert.deepEqual([graph.cache.get(10).surface.width, graph.cache.get(10).surface.height], [480, 480]);
+  graph.setAdaptiveFast(false);
+  graph.physicalMotion = false;
+
+  // 6. Defensive guard: if a plane with operationsElided=true arrives even with mismatched backing,
+  //    renderPrepared must NEVER evict the valid cached surface and cache a blank [] FBO.
+  assert.ok(graph.tryRender([basePlane], undefined, display2x).ok);
+  const validSurface = graph.cache.get(10).surface;
+  spriteDraws = 0;
+  clearCount = 0;
+  const elidedMismatch = { id: 10, revision: 1, displayBacking: true, operationsElided: true, operations: [] };
+  assert.ok(graph.tryRender([elidedMismatch], undefined, display2x).ok);
+  assert.equal(graph.cache.get(10).surface, validSurface, 'defensive guard retains valid cached surface instead of replacing with blank FBO');
+
+  // And if an uncached plane arrives with operationsElided=true, it must NOT cache a blank FBO under its revision.
+  const elidedUncached = { id: 99, revision: 7, operationsElided: true, operations: [] };
+  assert.ok(graph.tryRender([elidedUncached], undefined, display2x).ok);
+  assert.equal(graph.cache.has(99), false, 'elided cache miss must never permanently cache a blank FBO');
+
+  graph.dispose();
+});

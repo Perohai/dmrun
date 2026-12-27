@@ -611,6 +611,7 @@ export class NativeShell extends InGameShellController {
   private viewMeta: NativeViewMetaMsg = { t: 'view_meta', width: 480, height: 480, iconSize: TILE };
   private mouse: [number, number] = [0, 0];
   private stageFocused = false;
+  private imeSuppressed = false;
   private lastStageRectKey = '';
   private stageOrigin: [number, number] | null = null;
   private composing = false;
@@ -2715,14 +2716,27 @@ export class NativeShell extends InGameShellController {
     this.refreshInputMode();
   }
 
-  protected setStageFocus(focused: boolean): void {
+  protected setStageFocus(focused: boolean, restoreIme = false): void {
     // The body accepts map keys before the first map click. In that case
     // moving to chat must still release them even if stageFocused was false.
     if (!focused) this.releaseHeldMapKeys();
     else this.releaseFrameWalk();
-    if (this.stageFocused === focused) return;
-    this.stageFocused = focused;
-    this.send({ t: 'stage_focus', focused });
+    if (focused) {
+      if (this.stageFocused === focused) return;
+      this.stageFocused = true;
+      this.imeSuppressed = true;
+      this.send({ t: 'stage_focus', focused: true });
+      return;
+    }
+    const shouldRestore = restoreIme && this.imeSuppressed;
+    if (this.stageFocused === false && !shouldRestore) return;
+    this.stageFocused = false;
+    if (shouldRestore) {
+      this.imeSuppressed = false;
+      this.send({ t: 'stage_focus', focused: false, restoreIme: true });
+    } else {
+      this.send({ t: 'stage_focus', focused: false });
+    }
   }
 
   protected releaseFrameWalk(frame = this.walkFrame): void {
@@ -2969,9 +2983,16 @@ export class NativeShell extends InGameShellController {
         active === this.viewEl || active === this.stageEl || active === this.doc.body || active === null ||
         this.isMapOnlyPopupElement(active)
       );
+      const wantsTextIme = !onStage && windowFocused && !this.doc.hidden && this.mode === 'ingame' && (
+        this.isEditableTarget(active)
+        || active?.tagName?.toUpperCase() === 'IFRAME'
+        || !!this.doc.querySelector('.modal input, .modal textarea')
+      );
       // The delayed parent blur check can run after a focused iframe has
       // already sent Alt. Don't release that same document's new hold.
-      if (!this.walkFrame || this.walkFrame !== active || blocked || !windowFocused) this.setStageFocus(onStage);
+      if (!this.walkFrame || this.walkFrame !== active || blocked || !windowFocused) {
+        this.setStageFocus(onStage, wantsTextIme);
+      }
       this.refreshInputMode(active);
     };
 

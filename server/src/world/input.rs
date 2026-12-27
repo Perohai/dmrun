@@ -1117,10 +1117,11 @@ impl Vm {
                 let id = ObjId(msg["id"].as_u64().unwrap_or(0) as u32);
                 let (object, location) = match self.mouse_target(client, mob, id) {
                     Some(pair) => pair,
-                    // A button release must still invoke `client.MouseUp()` and clear `mouse_down`
-                    // even if the atom under the cursor was deleted or left view mid-flight;
-                    // otherwise full-auto weapons and autoclick loops stay stuck firing.
-                    None if kind == "mouse_up" => (Value::Null, Value::Null),
+                    // A button release or drop must still invoke `client.MouseUp()` / `client.MouseDrop()`
+                    // (with `null` over-object/over-location) even if the pointer ended off-target or the
+                    // atom under the cursor was deleted or left view mid-flight; otherwise full-auto weapons
+                    // stay stuck firing and HUD action-button drags never receive their drop notification.
+                    None if matches!(kind, "mouse_up" | "mouse_drop") => (Value::Null, Value::Null),
                     None => return,
                 };
                 let params = Self::mouse_params(&msg);
@@ -1995,6 +1996,59 @@ world/maxz = 1
         assert!(vm.mouse_target(owner, mob, item).is_none());
         vm.set_var(&Value::Ref(item), "vis_flags", Value::Num(crate::appearance::VIS_HIDE as f32)).unwrap();
         assert!(vm.mouse_target(owner, mob, item).is_none());
+    }
+
+    #[test]
+    fn browser_mouse_drop_with_zero_id_dispatches_null_over_target() {
+        let mut vm = test_vm(r#"
+world/maxx = 5
+world/maxy = 5
+world/maxz = 1
+/obj/action_btn
+  screen_loc = "1,1"
+  var/drop_count = 0
+  var/last_over_null = 0
+  var/last_over_loc_null = 0
+  var/last_params = ""
+  MouseDrop(over_object, src_location, over_location, src_control, over_control, params)
+    drop_count += 1
+    last_over_null = isnull(over_object)
+    last_over_loc_null = isnull(over_location)
+    last_params = params
+"#);
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let client = vm.connect(
+            &Login {
+                key: "Dragger".into(),
+                locale: "en".into(),
+                token: String::new(),
+                cid: String::new(),
+                address: "127.0.0.1".into(),
+                view_delta: false,
+            },
+            crate::net::WsOut::from_channel(tx),
+        );
+        let btn = vm.instantiate(vm.find_type("/obj/action_btn").unwrap()).unwrap();
+        vm.set_var(&Value::Ref(client), "screen", Value::list(vec![Value::Ref(btn)])).unwrap();
+
+        vm.handle_input(client, &json!({ "t": "mouse_down", "id": btn.0, "button": "left", "sl": "1:16,1:16" }).to_string());
+        // Dropping on empty space or canceling a drag sends id: 0; MouseDrop must still dispatch with null over_object/over_location.
+        vm.handle_input(client, &json!({ "t": "mouse_drop", "id": 0, "button": "left", "sl": "5:10,3:20" }).to_string());
+        vm.handle_input(client, &json!({ "t": "mouse_up", "id": 0, "button": "left", "sl": "5:10,3:20" }).to_string());
+
+        assert_eq!(vm.get_var(&Value::Ref(btn), "drop_count").unwrap().as_num(), Some(1.0));
+        assert_eq!(vm.get_var(&Value::Ref(btn), "last_over_null").unwrap().as_num(), Some(1.0));
+        assert_eq!(vm.get_var(&Value::Ref(btn), "last_over_loc_null").unwrap().as_num(), Some(1.0));
+        let params = vm.get_var(&Value::Ref(btn), "last_params").unwrap();
+        let params_text = vm.flat(&params);
+        assert!(
+            params_text.contains("screen-loc=5%3A10%2C3%3A20") || params_text.contains("screen-loc=5:10,3:20"),
+            "expected screen-loc in MouseDrop params, got {params_text:?}"
+        );
+
+        // After mouse_up cleared mouse_down, a stray mouse_drop with id: 0 must not invoke MouseDrop again.
+        vm.handle_input(client, &json!({ "t": "mouse_drop", "id": 0, "button": "left", "sl": "2:2,2:2" }).to_string());
+        assert_eq!(vm.get_var(&Value::Ref(btn), "drop_count").unwrap().as_num(), Some(1.0));
     }
 
     #[test]

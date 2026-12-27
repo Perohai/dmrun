@@ -705,8 +705,65 @@ export class GLPlaneGraph {
     for (const entry of this.groupCache.values()) this.gpu.destroy(entry.surface);
     this.groupCache.clear(); this.groupCacheBytes = 0;
   }
-  hasCached(id: number, revision: number | undefined): boolean {
-    return revision !== undefined && this.cache.get(id)?.revision === revision;
+  private backingMetrics(display?: MapSize) {
+    // Reconstruction filters need the native sprite texel grid as input.
+    const webglFast = this.gpu.kind === 'webgl' && this.ultra.adaptiveFast;
+    const reconstruct = reconstructsWorldPixels(this.quality);
+    const scaled = this.quality.resolutionScale !== 'auto-integer' && !!display;
+    const outputSize = worldBackingSize({ width: this.width, height: this.height }, display, this.quality.resolutionScale);
+    const physical = { width: Math.max(this.width, display?.width ?? 0), height: Math.max(this.height, display?.height ?? 0) };
+    const motionDensity = {
+      width: Math.min(physical.width, this.width * 2),
+      height: Math.min(physical.height, this.height * 2),
+    };
+    const worldSize = webglFast
+      ? { width: this.width, height: this.height }
+      : this.physicalMotion && this.quality.resolutionScale === 'auto-integer' ? motionDensity : outputSize;
+    return { webglFast, reconstruct, scaled, physical, motionDensity, worldSize };
+  }
+
+  private computeBacking(
+    plane: GPUPlane | undefined,
+    display: MapSize | undefined,
+    metrics: ReturnType<GLPlaneGraph['backingMetrics']>,
+  ): MapSize {
+    const width = plane?.width ?? this.width;
+    const height = plane?.height ?? this.height;
+    if (!plane) return { width, height };
+    const { webglFast, reconstruct, scaled, physical, motionDensity, worldSize } = metrics;
+    // Lighting, mask, emissive, and specular data planes never benefit from
+    // supersampling to display resolution and run heavy spatial passes.
+    const dataPlane = !!plane.lighting || /mask|light|emissive|shadow|ambient|specular/i.test(plane.target ?? '');
+    const isPadded = !!(plane.width && plane.height);
+    // Synthetic sprite and displacement inputs retain their authored texel size.
+    let density: MapSize | undefined;
+    if (plane.hiDpi || plane.displayBacking) density = physical;
+    else if (this.physicalMotion && !webglFast && !dataPlane && !reconstruct
+      && (this.quality.resolutionScale === 'auto-integer' || this.quality.resolutionScale === '100%')
+      && (plane.width === undefined || (isPadded && width >= this.width && height >= this.height))) {
+      density = motionDensity;
+    } else if (scaled && plane.width === undefined && plane.height === undefined) {
+      if (plane.overlay) density = display;
+      else if (!webglFast && !reconstruct && !dataPlane && (!plane.target?.startsWith('*') || plane.world)) density = worldSize;
+    }
+    return density ? {
+      width: Math.max(1, Math.round(width * density.width / this.width)),
+      height: Math.max(1, Math.round(height * density.height / this.height)),
+    } : { width, height };
+  }
+
+  expectedBacking(plane: GPUPlane | undefined, display?: MapSize): MapSize {
+    return this.computeBacking(plane, display, this.backingMetrics(display));
+  }
+
+  hasCached(plane: GPUPlane, display?: MapSize, requireHud = false): boolean {
+    if (plane.revision === undefined) return false;
+    const entry = this.cache.get(plane.id);
+    if (!entry || entry.revision !== plane.revision) return false;
+    if (requireHud && entry.hud === undefined) return false;
+    if (entry.surface === null) return true;
+    const { width: pw, height: ph } = this.expectedBacking(plane, display);
+    return entry.surface.width === pw && entry.surface.height === ph;
   }
 
   /** Resample a mask/data source at the receiving surface's texel density.
@@ -1386,47 +1443,15 @@ export class GLPlaneGraph {
       if (byId.has(plane.id)) throw new Error('Duplicate plane');
       byId.set(plane.id, plane);
     }
-    // Reconstruction filters need the native sprite texel grid as input.
-    const webglFast = this.gpu.kind === 'webgl' && this.ultra.adaptiveFast;
-    const reconstruct = reconstructsWorldPixels(this.quality);
-    const scaled = this.quality.resolutionScale !== 'auto-integer' && !!display;
-    const outputSize = worldBackingSize({ width: this.width, height: this.height }, display, this.quality.resolutionScale);
-    const physical = { width: Math.max(this.width, display?.width ?? 0), height: Math.max(this.height, display?.height ?? 0) };
-    const motionDensity = {
-      width: Math.min(physical.width, this.width * 2),
-      height: Math.min(physical.height, this.height * 2),
-    };
-    const worldSize = webglFast
-      ? { width: this.width, height: this.height }
-      : this.physicalMotion && this.quality.resolutionScale === 'auto-integer' ? motionDensity : outputSize;
+    const metrics = this.backingMetrics(display);
+    const { scaled, physical, worldSize } = metrics;
     const planeSize: PlaneSize = id => ({ width: byId.get(id)?.width ?? this.width, height: byId.get(id)?.height ?? this.height });
-    const backing = (id: number): MapSize => {
-      const { width, height } = planeSize(id);
-      const plane = byId.get(id);
-      // Lighting, mask, emissive, and specular data planes never benefit from
-      // supersampling to display resolution and run heavy spatial passes.
-      const dataPlane = !!plane?.lighting || this.emissivePlanes.has(id) || this.specularMaskPlanes.has(id)
-        || /mask|light|emissive|shadow|ambient|specular/i.test(plane?.target ?? '');
-      // Synthetic sprite and displacement inputs retain their authored texel size.
-      let density: MapSize | undefined;
-      if (plane?.hiDpi || plane?.displayBacking) density = physical;
-      else if (this.physicalMotion && !webglFast && !dataPlane && !reconstruct
-        && (this.quality.resolutionScale === 'auto-integer' || this.quality.resolutionScale === '100%')
-        && (plane?.width === undefined || (this.padded.has(id) && width >= this.width && height >= this.height))) {
-        density = motionDensity;
-      } else if (scaled && plane?.width === undefined && plane?.height === undefined) {
-        if (plane?.overlay) density = display;
-        else if (!webglFast && !reconstruct && !dataPlane && (!plane?.target?.startsWith('*') || plane.world)) density = worldSize;
-      }
-      return density ? {
-        width: Math.max(1, Math.round(width * density.width / this.width)),
-        height: Math.max(1, Math.round(height * density.height / this.height)),
-      } : { width, height };
-    };
+    const backing = (id: number): MapSize => this.computeBacking(byId.get(id), display, metrics);
     for (const [id, entry] of this.cache) {
       const plane = byId.get(id);
       const { width: pw, height: ph } = backing(id);
       if (plane?.revision !== entry.revision || (entry.surface !== null && (entry.surface.width !== pw || entry.surface.height !== ph))) {
+        if (plane?.operationsElided && plane.revision === entry.revision) continue;
         this.uncache(id);
       }
     }
@@ -1451,7 +1476,7 @@ export class GLPlaneGraph {
       const { width: pw, height: ph } = backing(id), size = planeSize(id);
       const sx = pw / size.width, sy = ph / size.height;
       const cached = this.cache.get(id);
-      if (cached && cached.revision === plane.revision && (cached.surface === null || (cached.surface.width === pw && cached.surface.height === ph))) {
+      if (cached && cached.revision === plane.revision && (plane.operationsElided || cached.surface === null || (cached.surface.width === pw && cached.surface.height === ph))) {
         this.cache.delete(id); this.cache.set(id, cached);
         done.set(id, cached.surface); return cached.surface;
       }
@@ -1459,14 +1484,14 @@ export class GLPlaneGraph {
       const filters: GPUPlaneFilter[] = plane.color ? [{ type: 'color', matrix: plane.color }, ...(plane.filters ?? [])] : [...(plane.filters ?? [])];
       if (filters.length && this.isMaskedEmpty(filters, renderPlane)) {
         active.delete(id); done.set(id, null);
-        if (plane.revision !== undefined) this.cacheSurface(id, plane.revision, null);
+        if (plane.revision !== undefined && !plane.operationsElided) this.cacheSurface(id, plane.revision, null);
         return null;
       }
       const rendered = this.renderOperations(pw, ph, plane.operations, renderPlane, filterIcon, true, planeSize, sx, sy, plane.hiDpi, plane.hiDpi ? undefined : id);
       let output = rendered.surface, owned = rendered.owned;
       if (!output && rendered.culled && !filters.some(filterCanMaterialize)) {
         active.delete(id); done.set(id, null);
-        if (plane.revision !== undefined) this.cacheSurface(id, plane.revision, null);
+        if (plane.revision !== undefined && !plane.operationsElided) this.cacheSurface(id, plane.revision, null);
         return null;
       }
       if (filters.length) {
@@ -1476,7 +1501,7 @@ export class GLPlaneGraph {
         output = filtered.surface; owned = filtered.owned;
         if (!output) {
           active.delete(id); done.set(id, null);
-          if (plane.revision !== undefined) this.cacheSurface(id, plane.revision, null);
+          if (plane.revision !== undefined && !plane.operationsElided) this.cacheSurface(id, plane.revision, null);
           return null;
         }
       }
@@ -1514,7 +1539,7 @@ export class GLPlaneGraph {
       }
       if (plane.hiDpi) output = this.smoothText(output, owned);
       active.delete(id); done.set(id, output);
-      if (plane.revision !== undefined) this.cacheSurface(id, plane.revision, output);
+      if (plane.revision !== undefined && !plane.operationsElided) this.cacheSurface(id, plane.revision, output);
       return output;
     };
     try {

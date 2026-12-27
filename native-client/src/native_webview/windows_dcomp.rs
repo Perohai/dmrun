@@ -346,6 +346,12 @@ enum PendingContent {
     Html(String),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SavedImeState {
+    open_status: Option<usize>,
+    conv_mode: Option<usize>,
+}
+
 struct AsyncWebViewState {
     dcomp_device: IDCompositionDesktopDevice,
     ui_visual: IDCompositionVisual,
@@ -376,6 +382,8 @@ struct AsyncWebViewState {
     dcomp_commit_failed: Arc<AtomicBool>,
     crash_limiter: ProcessCrashRateLimiter,
     last_system_cursor_id: Option<u32>,
+    saved_ime_states: Vec<(isize, SavedImeState)>,
+    ime_forced_alphanumeric: bool,
     events: VecDeque<NativeWebViewEvent>,
 }
 
@@ -537,6 +545,8 @@ impl WindowsDCompHost {
                 PROCESS_FAILED_MAX_RECOVERIES,
             ),
             last_system_cursor_id: None,
+            saved_ime_states: Vec::new(),
+            ime_forced_alphanumeric: false,
             events: VecDeque::new(),
         }));
 
@@ -1206,16 +1216,7 @@ impl WindowsDCompHost {
         Ok(())
     }
 
-    /// Switch active Windows IME(s) on this window and its WebView2 child HWNDs back to
-    /// alphanumeric / English mode using non-blocking `SendMessageTimeoutW(WM_IME_CONTROL, ...)`.
-    ///
-    /// Called when DOM keyboard focus returns to the non-editable SS13 map stage (`StageFocus(true)`),
-    /// preventing Microsoft Pinyin / CJK IMEs from staying stuck in Chinese composition mode after
-    /// closing chat, prompt modals, or TGUI windows.
-    pub fn switch_ime_to_alphanumeric(&self) {
-        if !self.is_parent_window_foreground() {
-            return;
-        }
+    fn collect_ime_windows(&self) -> Vec<HWND> {
         fn push_unique_hwnd(list: &mut Vec<HWND>, h: HWND) {
             if !h.is_invalid() && !list.iter().any(|existing| *existing == h) {
                 list.push(h);
@@ -1269,18 +1270,38 @@ impl WindowsDCompHost {
             // 3. Parent HWND itself as fallback.
             push_unique_hwnd(&mut targets, self.hwnd);
 
-            // 4. Deduplicate default IME windows and switch each back to alphanumeric mode.
+            // 4. Deduplicate default IME windows.
             let mut ime_wnds: Vec<HWND> = Vec::with_capacity(targets.len());
             for target in targets {
                 let ime_wnd = ImmGetDefaultIMEWnd(target);
                 push_unique_hwnd(&mut ime_wnds, ime_wnd);
             }
+            ime_wnds
+        }
+    }
 
-            let flags = SMTO_ABORTIFHUNG | SMTO_NORMAL;
-            let clear_mask = (IME_CMODE_NATIVE.0 | IME_CMODE_FULLSHAPE.0) as usize;
+    /// Switch active Windows IME(s) on this window and its WebView2 child HWNDs back to
+    /// alphanumeric / English mode using non-blocking `SendMessageTimeoutW(WM_IME_CONTROL, ...)`,
+    /// saving any non-alphanumeric IME state so [`Self::restore_ime_state`] can restore it when
+    /// the player next focuses an editable text control or TGUI iframe.
+    ///
+    /// Called when DOM keyboard focus returns to the non-editable SS13 map stage (`StageFocus(true)`),
+    /// preventing Microsoft Pinyin / CJK IMEs from staying stuck in Chinese composition mode after
+    /// closing chat, prompt modals, or TGUI windows.
+    pub fn switch_ime_to_alphanumeric(&self) {
+        if !self.is_parent_window_foreground() {
+            return;
+        }
+        let ime_wnds = self.collect_ime_windows();
+        let flags = SMTO_ABORTIFHUNG | SMTO_NORMAL;
+        let clear_mask = (IME_CMODE_NATIVE.0 | IME_CMODE_FULLSHAPE.0) as usize;
+        let should_save = !self.state.borrow().ime_forced_alphanumeric;
+        let mut newly_saved: Vec<(isize, SavedImeState)> = Vec::new();
+
+        unsafe {
             for ime_wnd in ime_wnds {
                 let mut conv_mode: usize = 0;
-                if SendMessageTimeoutW(
+                let got_conv = SendMessageTimeoutW(
                     ime_wnd,
                     WM_IME_CONTROL,
                     WPARAM(IMC_GETCONVERSIONMODE),
@@ -1289,24 +1310,10 @@ impl WindowsDCompHost {
                     IME_SEND_TIMEOUT_MS,
                     Some(&mut conv_mode),
                 )
-                .0 != 0
-                {
-                    let next_mode = conv_mode & !clear_mask;
-                    if next_mode != conv_mode {
-                        let _ = SendMessageTimeoutW(
-                            ime_wnd,
-                            WM_IME_CONTROL,
-                            WPARAM(IMC_SETCONVERSIONMODE as usize),
-                            LPARAM(next_mode as isize),
-                            flags,
-                            IME_SEND_TIMEOUT_MS,
-                            None,
-                        );
-                    }
-                }
+                .0 != 0;
 
                 let mut open_status: usize = 0;
-                if SendMessageTimeoutW(
+                let got_open = SendMessageTimeoutW(
                     ime_wnd,
                     WM_IME_CONTROL,
                     WPARAM(IMC_GETOPENSTATUS),
@@ -1315,9 +1322,34 @@ impl WindowsDCompHost {
                     IME_SEND_TIMEOUT_MS,
                     Some(&mut open_status),
                 )
-                .0 != 0
-                    && open_status != 0
-                {
+                .0 != 0;
+
+                let needs_clear_conv = got_conv && (conv_mode & clear_mask) != 0;
+                let needs_clear_open = got_open && open_status != 0;
+                if should_save && (needs_clear_conv || needs_clear_open) {
+                    newly_saved.push((
+                        ime_wnd.0 as isize,
+                        SavedImeState {
+                            open_status: got_open.then_some(open_status),
+                            conv_mode: got_conv.then_some(conv_mode),
+                        },
+                    ));
+                }
+
+                if needs_clear_conv {
+                    let next_mode = conv_mode & !clear_mask;
+                    let _ = SendMessageTimeoutW(
+                        ime_wnd,
+                        WM_IME_CONTROL,
+                        WPARAM(IMC_SETCONVERSIONMODE as usize),
+                        LPARAM(next_mode as isize),
+                        flags,
+                        IME_SEND_TIMEOUT_MS,
+                        None,
+                    );
+                }
+
+                if needs_clear_open {
                     let _ = SendMessageTimeoutW(
                         ime_wnd,
                         WM_IME_CONTROL,
@@ -1327,6 +1359,81 @@ impl WindowsDCompHost {
                         IME_SEND_TIMEOUT_MS,
                         None,
                     );
+                }
+            }
+        }
+
+        if should_save {
+            let mut st = self.state.borrow_mut();
+            if !st.ime_forced_alphanumeric {
+                st.saved_ime_states = newly_saved;
+                st.ime_forced_alphanumeric = !st.saved_ime_states.is_empty();
+            }
+        }
+    }
+
+    /// Restore any non-alphanumeric Windows IME state previously saved by
+    /// [`Self::switch_ime_to_alphanumeric`] when DOM focus moves into an editable control
+    /// (`#cmd`, prompt input) or TGUI / `tgui_say` iframe.
+    pub fn restore_ime_state(&self) {
+        if !self.is_parent_window_foreground() {
+            return;
+        }
+        let saved = {
+            let mut st = self.state.borrow_mut();
+            st.ime_forced_alphanumeric = false;
+            std::mem::take(&mut st.saved_ime_states)
+        };
+        if saved.is_empty() {
+            return;
+        }
+
+        let current_ime_wnds = self.collect_ime_windows();
+        let flags = SMTO_ABORTIFHUNG | SMTO_NORMAL;
+        let restore_one = |ime_wnd: HWND, state: SavedImeState| unsafe {
+            if let Some(open_status) = state.open_status {
+                if open_status != 0 {
+                    let _ = SendMessageTimeoutW(
+                        ime_wnd,
+                        WM_IME_CONTROL,
+                        WPARAM(IMC_SETOPENSTATUS as usize),
+                        LPARAM(open_status as isize),
+                        flags,
+                        IME_SEND_TIMEOUT_MS,
+                        None,
+                    );
+                }
+            }
+            if let Some(conv_mode) = state.conv_mode {
+                let _ = SendMessageTimeoutW(
+                    ime_wnd,
+                    WM_IME_CONTROL,
+                    WPARAM(IMC_SETCONVERSIONMODE as usize),
+                    LPARAM(conv_mode as isize),
+                    flags,
+                    IME_SEND_TIMEOUT_MS,
+                    None,
+                );
+            }
+        };
+
+        let mut restored_wnds: Vec<HWND> = Vec::with_capacity(current_ime_wnds.len());
+        let mut unmatched_fallback: Option<SavedImeState> = None;
+        for (raw_hwnd, state) in saved {
+            let ime_wnd = HWND(raw_hwnd as *mut c_void);
+            if current_ime_wnds.contains(&ime_wnd) {
+                restore_one(ime_wnd, state);
+                if !restored_wnds.contains(&ime_wnd) {
+                    restored_wnds.push(ime_wnd);
+                }
+            } else if unmatched_fallback.is_none() {
+                unmatched_fallback = Some(state);
+            }
+        }
+        if let Some(fallback_state) = unmatched_fallback {
+            for ime_wnd in current_ime_wnds {
+                if !restored_wnds.contains(&ime_wnd) {
+                    restore_one(ime_wnd, fallback_state);
                 }
             }
         }
