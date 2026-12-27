@@ -1,0 +1,28 @@
+var/global/datum/first/current = new
+var/global/datum/second/other = new /datum/second()
+var/global/datum/third/indirect = make_third()
+var/global/seen
+var/global/list/pending_keys = list()
+
+/datum/first/New()
+	seen = current
+	world.log << "implicit [isnull(current)] [!!current] [istype(current)] [current == src] [current == global.vars["current"]]"
+	world.log << "marker '[current]' [isnum(current)] [istext(current)] [ispath(current)] [islist(current)]"
+	pending_keys[current] = "first"
+	if(current != src)
+		current = src
+		world.log << "assigned [current == src] [global.vars["current"] == src]"
+
+/datum/second/New()
+	world.log << "explicit [isnull(other)] [!!other] [istype(other)] [other == src] [other == seen]"
+	pending_keys[other] = "second"
+
+/proc/make_third()
+	return new /datum/third
+
+/datum/third/New()
+	world.log << "indirect [isnull(indirect)] [indirect == src]"
+
+/world/New()
+	world.log << "after [istype(current)] [istype(other)] [istype(indirect)] [seen == current] [pending_keys.len] [pending_keys[seen]]"
+	del world

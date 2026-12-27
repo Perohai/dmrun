@@ -217,6 +217,7 @@ enum SnapValue {
     LazyEmptyList,
     EmptyListInitializer(u8),
     ProcRefAt { ty: Option<u32>, name: u32, global: bool, idx: u32 },
+    GlobalInitializer(u32),
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -257,6 +258,7 @@ enum SnapAssocKey {
     RawProcAt { ty: Option<u32>, name: u32, global: bool, idx: u32 },
     RawDeletedSrc(u32),
     RawGlobal,
+    RawGlobalInitializer(u32),
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Hash)]
@@ -876,6 +878,7 @@ impl<'a> Serializer<'a> {
             Value::Pointer(ptr) => SnapValue::Pointer(self.intern_ptr(ptr)),
             Value::LazyEmptyList => SnapValue::LazyEmptyList,
             Value::EmptyListInitializer(init) => SnapValue::EmptyListInitializer(*init as u8),
+            Value::GlobalInitializer(id) => SnapValue::GlobalInitializer(*id),
         }
     }
 
@@ -913,6 +916,7 @@ impl<'a> Serializer<'a> {
             Key::Global => SnapAssocKey::RawGlobal,
             Key::LazyEmptyList => SnapAssocKey::RawLazyEmptyList,
             Key::EmptyListInitializer(init) => SnapAssocKey::RawEmptyListInit(*init as u8),
+            Key::GlobalInitializer(id) => SnapAssocKey::RawGlobalInitializer(*id),
             // Key::List / Key::External orphan keys (absent from items) have no recoverable identity.
             Key::List(_) | Key::External(_) => return None,
         })
@@ -1952,6 +1956,7 @@ impl Restorer {
                 1 => EmptyListInitializer::Constructor,
                 _ => bail!("invalid EmptyListInitializer tag {b}"),
             }),
+            SnapValue::GlobalInitializer(id) => Value::GlobalInitializer(*id),
         })
     }
 
@@ -2275,6 +2280,7 @@ fn restore_heap_into_vm(
                     1 => EmptyListInitializer::Constructor,
                     _ => bail!("invalid assoc EmptyListInitializer {b}"),
                 }),
+                SnapAssocKey::RawGlobalInitializer(id) => Key::GlobalInitializer(*id),
             };
             assoc_pairs.push((key, val));
         }

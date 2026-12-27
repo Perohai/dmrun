@@ -2816,8 +2816,9 @@ impl Vm {
             }
         }
         if let Some(name) = global {
-            self.gc_retain_id(id);
-            if let Some(old_global) = self.globals.insert(name, Value::Ref(id)) {
+            // Direct global new expressions expose a truthy initializer during New().
+            // The global store publishes the result once the expression returns.
+            if let Some(old_global) = self.globals.insert(name, Value::GlobalInitializer(name.0)) {
                 self.gc_release(&old_global);
             }
         }
