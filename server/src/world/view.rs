@@ -26,6 +26,12 @@ const SEE_SELF: i32 = 1 << 5;
 const SEE_THRU: i32 = 1 << 9;
 const BLIND_OVERRIDE_MASK: i32 = SEE_MOBS | SEE_OBJS | SEE_TURFS | SEE_SELF;
 const MAX_EYE_PIXEL_TILE_SHIFT: i32 = 16;
+/// A scope may pan by up to two view widths. Keep the combined sight
+/// radius bounded even when the view itself is large (up to radius 30).
+fn eye_shift_limit(radius: i32) -> i32 {
+    const MAX_SIGHT_RADIUS: i32 = 48;
+    (2 * (2 * radius + 1)).min(MAX_SIGHT_RADIUS - radius).max(MAX_EYE_PIXEL_TILE_SHIFT)
+}
 /// Sub-tile camera shake deadzone (1/4 tile = 8 px on 32×32 tiles): ignores
 /// tiny gun-recoil kicks for PVS/LOS expansion so shooting does not thrash
 /// `LOS_CACHE`, churn outer-ring tiles, or clear `departing_ground`.
@@ -4223,27 +4229,39 @@ impl Vm {
         }
         let iw = f32::from(icon_size.0.max(1));
         let ih = f32::from(icon_size.1.max(1));
+        // Only DMRun view streams can use the extra rows. DreamSeeker's
+        // grid window has a separate sizing policy. Avoid another extent
+        // lookup for camera shake and offsets within the existing margin.
+        let limit = MAX_EYE_PIXEL_TILE_SHIFT;
+        let long_pan = total_max_x.max(-total_min_x) > iw * limit as f32
+            || total_max_y.max(-total_min_y) > ih * limit as f32;
+        let (max_x, max_y) = if long_pan && self.clients.get(&client).is_some_and(|c| c.native.is_none()) {
+            let (rx, ry) = self.client_view_extent(client);
+            (eye_shift_limit(rx), eye_shift_limit(ry))
+        } else {
+            (limit, limit)
+        };
         let dead_x = iw * EYE_PIXEL_SHIFT_DEADZONE_FRAC;
         let dead_y = ih * EYE_PIXEL_SHIFT_DEADZONE_FRAC;
         let min_dx = if total_min_x >= -dead_x {
             0
         } else {
-            ((total_min_x / iw).floor() as i32).clamp(-MAX_EYE_PIXEL_TILE_SHIFT, 0)
+            ((total_min_x / iw).floor() as i32).clamp(-max_x, 0)
         };
         let max_dx = if total_max_x <= dead_x {
             0
         } else {
-            ((total_max_x / iw).ceil() as i32).clamp(0, MAX_EYE_PIXEL_TILE_SHIFT)
+            ((total_max_x / iw).ceil() as i32).clamp(0, max_x)
         };
         let min_dy = if total_min_y >= -dead_y {
             0
         } else {
-            ((total_min_y / ih).floor() as i32).clamp(-MAX_EYE_PIXEL_TILE_SHIFT, 0)
+            ((total_min_y / ih).floor() as i32).clamp(-max_y, 0)
         };
         let max_dy = if total_max_y <= dead_y {
             0
         } else {
-            ((total_max_y / ih).ceil() as i32).clamp(0, MAX_EYE_PIXEL_TILE_SHIFT)
+            ((total_max_y / ih).ceil() as i32).clamp(0, max_y)
         };
         (min_dx, max_dx, min_dy, max_dy)
     }
