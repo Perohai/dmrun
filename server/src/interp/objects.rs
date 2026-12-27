@@ -1037,6 +1037,7 @@ impl Vm {
 
         if swapped_visual {
             self.atom_app_cache.clear();
+            self.pose_base_rev.clear();
             self.appearance_json_cache.clear();
             self.appearance_json_inherited_cache.clear();
             self.caches.native_appearances.clear();
@@ -3552,6 +3553,7 @@ impl Vm {
             self.invalidate_appearance_json_cache(id);
         } else {
             self.atom_app_cache.remove(&id);
+            self.pose_base_rev.remove(&id);
         }
         let released: Vec<Value> = self.obj(id).map(|object| {
             (&object.vars.own).into_iter()
@@ -4414,7 +4416,13 @@ impl Vm {
             }
         }
         if let Some(o) = self.obj_mut(id) {
-            if old != new { o.vars.bump_rev(); }
+            if old != new {
+                if o.kind.is_movable() {
+                    o.vars.bump_pose_rev();
+                } else {
+                    o.vars.bump_rev();
+                }
+            }
             o.loc = new;
         }
         if let Some(new) = new {

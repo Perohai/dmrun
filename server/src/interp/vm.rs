@@ -220,6 +220,7 @@ impl Vm {
             appearance_json_cache: HashMap::default(),
             appearance_json_inherited_cache: HashMap::default(),
             atom_app_cache: HashMap::default(),
+            pose_base_rev: HashMap::default(),
             tags: HashMap::default(),
             log_sink: None,
             vm_id: NEXT_VM_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),

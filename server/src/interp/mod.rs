@@ -598,17 +598,56 @@ impl VarStore {
         self.own_mask = own_mask;
     }
 
+    /// High bit of `rev` records that every visual mutation since `rows::Builder`
+    /// recorded `Vm::pose_base_rev[id]` touched ONLY pose fields
+    /// (`STEP_X | STEP_Y | DIR | GLIDE_SIZE`) or a movable's turf-to-turf `relocate`.
+    /// Cleared unconditionally by `bump_rev()` on ANY other visual mutation.
+    const POSE_CHAIN_BIT: u32 = 1 << 31;
+    const REV_VALUE_MASK: u32 = !Self::POSE_CHAIN_BIT;
+
     #[inline]
     pub fn rev(&self) -> u32 {
-        self.rev >> 1
+        (self.rev & Self::REV_VALUE_MASK) >> 1
     }
 
-    pub(crate) const LAST_REV: u32 = u32::MAX >> 1;
+    pub(crate) const LAST_REV: u32 = Self::REV_VALUE_MASK >> 1;
 
     #[inline]
     pub fn bump_rev(&mut self) {
         self.invalidate_huds();
-        self.rev = self.rev.saturating_add(2);
+        let val = self.rev & Self::REV_VALUE_MASK;
+        let max_val = Self::REV_VALUE_MASK - (1 - (val & 1));
+        self.rev = val.saturating_add(2).min(max_val);
+    }
+
+    #[inline]
+    pub(crate) fn bump_pose_rev(&mut self) {
+        self.invalidate_huds();
+        let chain = self.rev & Self::POSE_CHAIN_BIT;
+        let val = self.rev & Self::REV_VALUE_MASK;
+        let max_val = Self::REV_VALUE_MASK - (1 - (val & 1));
+        self.rev = val.saturating_add(2).min(max_val) | chain;
+    }
+
+    #[inline]
+    pub(crate) fn is_visual_tracked(&self) -> bool {
+        (self.rev & 1) != 0
+    }
+
+    #[inline]
+    pub(crate) fn set_pose_chain(&mut self) {
+        debug_assert!(self.rev & 1 != 0);
+        self.rev |= Self::POSE_CHAIN_BIT;
+    }
+
+    #[inline]
+    pub(crate) fn pose_chain_intact(&self) -> bool {
+        (self.rev & Self::POSE_CHAIN_BIT) != 0
+    }
+
+    #[inline]
+    pub(crate) fn is_pose_sym(k: Sym) -> bool {
+        matches!(k, sym::STEP_X | sym::STEP_Y | sym::DIR | sym::GLIDE_SIZE)
     }
 
     #[inline]
@@ -760,7 +799,11 @@ impl VarStore {
         let Some(i) = self.own.layout.lookup(k) else {
             return Err(v);
         };
-        if self.rev & 1 == 0 || Self::is_visual_sym(k) {
+        if self.rev & 1 == 0 {
+            self.bump_rev();
+        } else if Self::is_pose_sym(k) {
+            self.bump_pose_rev();
+        } else if Self::is_visual_sym(k) {
             self.bump_rev();
         }
         if bump_global_light && Self::is_light_sym(k) {
@@ -792,7 +835,11 @@ impl VarStore {
         };
         let next = op(*n);
         *n = next;
-        if self.rev & 1 == 0 || Self::is_visual_sym(k) {
+        if self.rev & 1 == 0 {
+            self.bump_rev();
+        } else if Self::is_pose_sym(k) {
+            self.bump_pose_rev();
+        } else if Self::is_visual_sym(k) {
             self.bump_rev();
         }
         if bump_global_light && Self::is_light_sym(k) {
@@ -803,7 +850,11 @@ impl VarStore {
 
     #[inline]
     pub(crate) fn insert_sym_inner(&mut self, k: Sym, v: Value, bump_global_light: bool) -> Option<Value> {
-        if self.rev & 1 == 0 || Self::is_visual_sym(k) {
+        if self.rev & 1 == 0 {
+            self.bump_rev();
+        } else if Self::is_pose_sym(k) {
+            self.bump_pose_rev();
+        } else if Self::is_visual_sym(k) {
             self.bump_rev();
         }
         if bump_global_light && Self::is_light_sym(k) {
@@ -3182,6 +3233,7 @@ pub struct Vm {
     pub(crate) appearance_json_inherited_cache: HashMap<(ObjId, u8), Vec<(Option<Box<str>>, Option<Rc<str>>)>>,
     /// Cached top-level appearance JSON for simple atoms keyed by VarStore + overlay signature.
     pub(crate) atom_app_cache: HashMap<ObjId, (u64, Option<Rc<str>>)>,
+    pub(crate) pose_base_rev: HashMap<ObjId, u32>,
     /// Objects by `tag`, for locate("tag").
     pub tags: HashMap<String, ObjId>,
     /// Optional in-memory sink for `[world.log]` lines (in-process headless runner).

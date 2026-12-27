@@ -349,7 +349,7 @@ impl Dictionary {
             return;
         }
         known.ensure_len(SLOTS);
-        let st = *row.slot_tag.get_or_init(|| self.slot_tag(appearance));
+        let st = *row.app_cache.slot_tag.get_or_init(|| self.slot_tag(appearance));
         out.push_str(&row.json[..row.appearance.start]);
         let (slot, hit) = known.lookup_or_insert(st);
         if hit {
@@ -360,7 +360,7 @@ impl Dictionary {
             out.push(',');
             let mut end = 0;
             if let Some(known_l) = known_layers.filter(|_| appearance.len() >= 256) {
-                let spans = row.layers.get_or_init(|| scan_layers(appearance, self));
+                let spans = row.app_cache.layers.get_or_init(|| scan_layers(appearance, self));
                 if !spans.is_empty() {
                     known_l.ensure_len(LAYER_SLOTS);
                 }
@@ -432,7 +432,7 @@ mod tests {
             let r = Rc::get_mut(&mut row).unwrap();
             r.wire.appearance = 3..3 + body.len();
             // Force all appearances into the same 4-way set (set 4 -> slots 16..20).
-            let _ = r.wire.slot_tag.set(SlotTag { slot: 17, tag: table.tag(body) });
+            let _ = r.wire.app_cache.slot_tag.set(SlotTag { slot: 17, tag: table.tag(body) });
             row
         };
         let a = row(r#"{"layer":2}"#);

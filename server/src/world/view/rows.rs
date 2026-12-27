@@ -4,7 +4,7 @@
 use super::*;
 use std::cell::Cell;
 use std::mem::size_of;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 pub(super) const CACHE_BYTES: usize = 96 << 20;
 pub(super) const CACHE_ROWS: usize = 262_144;
@@ -13,6 +13,8 @@ pub(super) const CACHE_ROWS: usize = 262_144;
 thread_local! {
     pub(super) static EXAMPLE_REUSE: Cell<bool> = const { Cell::new(true) };
     pub(super) static EXAMPLE_HITS: Cell<usize> = const { Cell::new(0) };
+    pub(super) static POSE_FAST_HITS: Cell<usize> = const { Cell::new(0) };
+    pub(super) static POSE_DELTA_PTR_EQ_HITS: Cell<usize> = const { Cell::new(0) };
 }
 
 #[derive(Default)]
@@ -362,14 +364,210 @@ fn app_eq_ignoring_pose(a: &str, b: &str) -> bool {
     }
 }
 
+/// Shared, thread-safe lazily-derived appearance caches (`slot_tag`, JSON layer spans,
+/// parsed `BinaryApp`, and DMRB `LayerTemplate`). Every field is a pure deterministic
+/// function of the serialized appearance JSON slice, so identical appearances (tile
+/// crossings, `common_appearance` clones, and `GLIDE_SIZE`-only updates) share one `Arc`.
+#[derive(Default)]
+pub(super) struct CachedAppearance {
+    pub(super) slot_tag: OnceLock<dictionary::SlotTag>,
+    pub(super) layers: OnceLock<Box<[dictionary::Layer]>>,
+    pub(super) binary_app: OnceLock<Option<dmrun_protocol::binary_view::BinaryApp>>,
+    pub(super) binary_layers: OnceLock<Option<Box<super::binary_wire::LayerTemplate>>>,
+}
+
+/// Rewrite ONLY the top-level pose fields (`"d"`, `"step"`, `"x"`, `"y"`) in the
+/// prefix of an existing `write_view_appearance` JSON object, preserving the exact
+/// canonical field order of `appearance.rs` and copying the entire tail verbatim.
+///
+/// Returns `Some(changed)` on success (`false` iff the output is byte-identical to
+/// `old_app`), or `None` if a fallback to full `write_view_appearance` is required
+/// (e.g. `"d"` changed on an atom with `vis_contents` that might inherit dir).
+#[allow(clippy::too_many_arguments)]
+fn rewrite_pose_appearance_json(
+    out: &mut String,
+    old_app: &str,
+    dir: Option<f32>,
+    step: [f32; 2],
+    eff_x: Option<f32>,
+    eff_y: Option<f32>,
+    allow_dir_change: bool,
+) -> Option<bool> {
+    let bytes = old_app.as_bytes();
+    if bytes.first() != Some(&b'{') || bytes.last() != Some(&b'}') {
+        return None;
+    }
+    let start_out = out.len();
+    out.push('{');
+    let push_raw_field = |out: &mut String, field: &str| {
+        if out.len() > start_out + 1 {
+            out.push(',');
+        }
+        out.push_str(field);
+    };
+
+    let mut stage = 0u8;
+    let mut old_d_val: Option<&str> = None;
+    let mut pos = 1usize;
+    let mut tail_start: Option<usize> = None;
+
+    let flush_to = |target: u8, stage: &mut u8, out: &mut String| {
+        if *stage < 1 && target >= 1 {
+            if let Some(d) = dir {
+                if out.len() > start_out + 1 {
+                    out.push(',');
+                }
+                out.push_str("\"d\":");
+                push_json_f32(out, d);
+            }
+            *stage = 1;
+        }
+        if *stage < 2 && target >= 2 {
+            if step != [0.0, 0.0] {
+                if out.len() > start_out + 1 {
+                    out.push(',');
+                }
+                out.push_str("\"step\":[");
+                push_json_f32(out, step[0]);
+                out.push(',');
+                push_json_f32(out, step[1]);
+                out.push(']');
+            }
+            *stage = 2;
+        }
+        if *stage < 3 && target >= 3 {
+            if let Some(x) = eff_x.filter(|&n| n != 0.0) {
+                if out.len() > start_out + 1 {
+                    out.push(',');
+                }
+                out.push_str("\"x\":");
+                push_json_f32(out, x);
+            }
+            *stage = 3;
+        }
+        if *stage < 4 && target >= 4 {
+            if let Some(y) = eff_y.filter(|&n| n != 0.0) {
+                if out.len() > start_out + 1 {
+                    out.push(',');
+                }
+                out.push_str("\"y\":");
+                push_json_f32(out, y);
+            }
+            *stage = 4;
+        }
+    };
+
+    while pos < bytes.len() {
+        if bytes[pos] == b',' {
+            pos += 1;
+        }
+        if bytes.get(pos) == Some(&b'}') {
+            break;
+        }
+        if bytes.get(pos) != Some(&b'"') {
+            out.truncate(start_out);
+            return None;
+        }
+        let field_start = pos;
+        let mut i = pos + 1;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'\\' => i += 2,
+                b'"' => break,
+                _ => i += 1,
+            }
+        }
+        if bytes.get(i) != Some(&b'"') || bytes.get(i + 1) != Some(&b':') {
+            out.truncate(start_out);
+            return None;
+        }
+        let key = &bytes[field_start + 1..i];
+        let val_start = i + 2;
+        let Some(val_end) = scan_json_value(bytes, val_start) else {
+            out.truncate(start_out);
+            return None;
+        };
+        match key {
+            b"particles" | b"i" | b"s" => {
+                if stage > 0 {
+                    out.truncate(start_out);
+                    return None;
+                }
+                push_raw_field(out, &old_app[field_start..val_end]);
+            }
+            b"d" => {
+                old_d_val = Some(&old_app[val_start..val_end]);
+                flush_to(1, &mut stage, out);
+            }
+            b"vi" | b"m" | b"dp" => {
+                if stage > 1 {
+                    out.truncate(start_out);
+                    return None;
+                }
+                flush_to(1, &mut stage, out);
+                push_raw_field(out, &old_app[field_start..val_end]);
+            }
+            b"step" => {
+                flush_to(2, &mut stage, out);
+            }
+            b"gs" | b"l" | b"p" => {
+                if stage > 2 {
+                    out.truncate(start_out);
+                    return None;
+                }
+                flush_to(2, &mut stage, out);
+                push_raw_field(out, &old_app[field_start..val_end]);
+            }
+            b"x" => {
+                flush_to(3, &mut stage, out);
+            }
+            b"y" => {
+                flush_to(4, &mut stage, out);
+            }
+            _ => {
+                flush_to(4, &mut stage, out);
+                tail_start = Some(field_start);
+                break;
+            }
+        }
+        pos = val_end;
+    }
+
+    if !allow_dir_change {
+        let mut new_d_buf = String::new();
+        let new_d = dir.map(|d| {
+            push_json_f32(&mut new_d_buf, d);
+            new_d_buf.as_str()
+        });
+        if old_d_val != new_d {
+            out.truncate(start_out);
+            return None;
+        }
+    }
+
+    flush_to(4, &mut stage, out);
+    if let Some(ts) = tail_start {
+        if out.len() > start_out + 1 {
+            out.push(',');
+        }
+        out.push_str(&old_app[ts..]);
+    } else {
+        out.push('}');
+    }
+    let changed = &out[start_out..] != old_app;
+    Some(changed)
+}
+
 /// Immutable, thread-safe wire payload for a row. Shared across clients and
 /// safely read by parallel view encoder workers without cloning `Rc<Row>`.
 pub(super) struct WireRow {
     pub id: ObjId,
     pub json: Box<str>,
     pub(super) appearance: std::ops::Range<usize>,
-    pub(super) slot_tag: OnceLock<dictionary::SlotTag>,
-    pub(super) layers: OnceLock<Box<[dictionary::Layer]>>,
+    pub(super) app_cache: Arc<CachedAppearance>,
+    /// Shared identity token across pose-only updates (`STEP_X | STEP_Y | DIR | GLIDE_SIZE`
+    /// and tile crossings) enabling O(1) `Arc::ptr_eq` in `pose_delta`.
+    pub(super) pose_base: Arc<CachedAppearance>,
     pub(super) binary_cache: OnceLock<Box<super::binary_wire::CachedWireBinary>>,
     pose: Option<Pose>,
 }
@@ -383,9 +581,21 @@ impl WireRow {
         let a_name = self.json.get(a.name_start as usize..self.appearance.start.saturating_sub(1))?;
         let b_name = new.json.get(b.name_start as usize..new.appearance.start.saturating_sub(1))?;
         if a_name != b_name { return None; }
-        let a_app = self.json.get(self.appearance.clone())?;
-        let b_app = new.json.get(new.appearance.clone())?;
-        app_eq_ignoring_pose(a_app, b_app).then_some(PoseDelta {
+        let same_base = if Arc::ptr_eq(&self.pose_base, &new.pose_base) {
+            #[cfg(test)]
+            POSE_DELTA_PTR_EQ_HITS.with(|c| c.set(c.get() + 1));
+            debug_assert!({
+                let a_app = self.json.get(self.appearance.clone()).unwrap_or("");
+                let b_app = new.json.get(new.appearance.clone()).unwrap_or("");
+                app_eq_ignoring_pose(a_app, b_app)
+            });
+            true
+        } else {
+            let a_app = self.json.get(self.appearance.clone())?;
+            let b_app = new.json.get(new.appearance.clone())?;
+            app_eq_ignoring_pose(a_app, b_app)
+        };
+        same_base.then_some(PoseDelta {
             id: new.id,
             x: b.x,
             y: b.y,
@@ -397,12 +607,13 @@ impl WireRow {
     }
     #[cfg(test)]
     pub(super) fn test_stub(id: ObjId, json: &str, appearance: std::ops::Range<usize>) -> Self {
+        let app_cache = Arc::new(CachedAppearance::default());
         Self {
             id,
             json: json.into(),
             appearance,
-            slot_tag: OnceLock::new(),
-            layers: OnceLock::new(),
+            pose_base: Arc::clone(&app_cache),
+            app_cache,
             binary_cache: OnceLock::new(),
             pose: None,
         }
@@ -1104,7 +1315,7 @@ impl Builder {
         vm: &Vm,
         id: ObjId,
         placement: Placement,
-    ) -> Option<(&'a str, proof::Stamp)> {
+    ) -> Option<(&'a str, proof::Stamp, Arc<CachedAppearance>)> {
         let Placement::World { rank, .. } = placement else { return None };
         #[cfg(test)]
         if !EXAMPLE_REUSE.get() { return None; }
@@ -1140,7 +1351,11 @@ impl Builder {
         EXAMPLE_HITS.set(EXAMPLE_HITS.get() + 1);
         // Both roots are dependency-free by construction. Give the new
         // witness its own birth ID, revision and area stamp.
-        Some((&example.json[example.appearance.clone()], proof::Stamp::of(vm, obj)))
+        Some((
+            &example.json[example.appearance.clone()],
+            proof::Stamp::of(vm, obj),
+            Arc::clone(&example.wire.app_cache),
+        ))
     }
 
     #[inline]
@@ -1419,14 +1634,57 @@ impl Builder {
             }
         }
         let o = vm.obj(id)?;
+        // Pose-only fast path for movables (`Placement::World`): when every mutation since
+        // `vm.pose_base_rev[id]` touched ONLY `STEP_X | STEP_Y | DIR | GLIDE_SIZE` or a
+        // turf-to-turf `relocate`, skip `write_view_appearance` and `Proof::capture`, rewrite
+        // only the top-level `"d"`, `"step"`, `"x"`, `"y"` prefix, and share `pose_base` (and
+        // `app_cache` when the appearance JSON is unchanged) across rows!
+        let pose_reuse = if valid.is_none() && hidden_vis.is_none() && o.kind.is_movable() {
+            if let (Placement::World { rank: new_rank, .. }, Some(old)) = (placement, previous) {
+                if !old.json.is_empty() && o.vars.pose_chain_intact() {
+                    if let (Some(w), Some(&base_rev)) = (old.witness.as_deref(), vm.pose_base_rev.get(&id)) {
+                        if w.icon_size == icon_size
+                            && matches!(w.placement, Placement::World { rank: old_rank, .. } if old_rank == new_rank)
+                        {
+                            w.inputs
+                                .rebase_pose(vm, id, o, base_rev, &mut self.inputs)
+                                .map(|rebased_proof| (old, w, rebased_proof))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let raw_name = o.vars.get_sym(sym::NAME);
         let obj_ty = o.ty;
+        let obj_is_movable = o.kind.is_movable();
         let name: Rc<str> = match placement {
             Placement::World { .. } => {
-                let display = vm.view_name(id, vm.catalog_for(client));
-                match raw_name {
-                    Some(Value::Text(t)) if std::ptr::eq(t.as_str(), display.as_ref()) => t.flat(),
-                    _ => Rc::from(display.as_ref()),
+                if let Some((_, w, _)) = &pose_reuse {
+                    if w.locale == locale {
+                        Rc::clone(&w.name)
+                    } else {
+                        let display = vm.view_name(id, vm.catalog_for(client));
+                        match raw_name {
+                            Some(Value::Text(t)) if std::ptr::eq(t.as_str(), display.as_ref()) => t.flat(),
+                            _ => Rc::from(display.as_ref()),
+                        }
+                    }
+                } else {
+                    let display = vm.view_name(id, vm.catalog_for(client));
+                    match raw_name {
+                        Some(Value::Text(t)) if std::ptr::eq(t.as_str(), display.as_ref()) => t.flat(),
+                        _ => Rc::from(display.as_ref()),
+                    }
                 }
             }
             Placement::Screen => raw_name.map_or_else(|| Rc::from(""), |v| vm.flat(v)),
@@ -1443,7 +1701,7 @@ impl Builder {
             },
             _ => None,
         };
-        let surface_tys = if valid.is_none() && matches!(placement, Placement::World { rank: 1, .. }) {
+        let surface_tys = if valid.is_none() && pose_reuse.is_none() && matches!(placement, Placement::World { rank: 1, .. }) {
             Some(self.surface_types(vm))
         } else {
             None
@@ -1483,14 +1741,100 @@ impl Builder {
         buf.push(',');
         let app_start = buf.len();
         let mut simple = None;
+        let mut rebased_proof: Option<proof::Proof> = None;
+        let mut shared_app_cache: Option<Arc<CachedAppearance>> = None;
+        let mut shared_pose_base: Option<Arc<CachedAppearance>> = None;
         let drawn = if let Some((old, _)) = valid {
             buf.push_str(&old.json[old.appearance.clone()]);
+            shared_app_cache = Some(Arc::clone(&old.wire.app_cache));
+            shared_pose_base = Some(Arc::clone(&old.wire.pose_base));
             true
-        } else if let Some((app, stamp)) = hidden_vis.is_none()
+        } else if let Some((old, _, proof_rebased)) = pose_reuse {
+            let o = vm.obj(id)?;
+            let num = |k: Sym| match o.vars.get_sym(k) {
+                Some(Value::Num(n)) => Some(*n),
+                _ => None,
+            };
+            let dir = num(sym::DIR);
+            let step = [num(sym::STEP_X).unwrap_or(0.0), num(sym::STEP_Y).unwrap_or(0.0)];
+            let eff_x = if step[0] != 0.0 {
+                Some(num(sym::PIXEL_X).unwrap_or(0.0) + step[0])
+            } else {
+                num(sym::PIXEL_X)
+            };
+            let eff_y = if step[1] != 0.0 {
+                Some(num(sym::PIXEL_Y).unwrap_or(0.0) + step[1])
+            } else {
+                num(sym::PIXEL_Y)
+            };
+            let has_vis_contents = vm
+                .vis_contents_lists
+                .get(&id)
+                .is_some_and(|l| !l.borrow().items.is_empty())
+                || matches!(o.vars.get_sym(sym::VIS_CONTENTS), Some(Value::List(l)) if !l.borrow().items.is_empty());
+            let old_app = &old.json[old.appearance.clone()];
+            if let Some(app_changed) = rewrite_pose_appearance_json(
+                buf,
+                old_app,
+                dir,
+                step,
+                eff_x,
+                eff_y,
+                !has_vis_contents,
+            ) {
+                #[cfg(test)]
+                {
+                    POSE_FAST_HITS.with(|c| c.set(c.get() + 1));
+                    let mut oracle = String::new();
+                    let drew_oracle = vm.write_view_appearance(&mut oracle, id);
+                    let surface_oracle = matches!(placement, Placement::World { rank: 1, .. })
+                        && self.surface_types(vm).into_iter().flatten().any(|parent| vm.is_subtype(obj_ty, parent));
+                    if drew_oracle && surface_oracle {
+                        oracle.pop();
+                        if oracle.ends_with('{') {
+                            oracle.push_str("\"surface\":true}");
+                        } else {
+                            oracle.push_str(",\"surface\":true}");
+                        }
+                    }
+                    assert!(drew_oracle, "pose-only fast path hit on undrawn atom {id:?}");
+                    assert_eq!(
+                        &self.buf[app_start..],
+                        oracle.as_str(),
+                        "pose-only fast path JSON mismatch for atom {id:?}"
+                    );
+                }
+                if !app_changed {
+                    shared_app_cache = Some(Arc::clone(&old.wire.app_cache));
+                }
+                shared_pose_base = Some(Arc::clone(&old.wire.pose_base));
+                rebased_proof = Some(proof_rebased);
+                true
+            } else {
+                let surface = matches!(placement, Placement::World { rank: 1, .. })
+                    && self
+                        .surface_types(vm)
+                        .into_iter()
+                        .flatten()
+                        .any(|parent| vm.is_subtype(obj_ty, parent));
+                let buf = &mut self.buf;
+                let drew = vm.write_view_appearance(buf, id);
+                if drew && surface {
+                    buf.pop();
+                    if buf.ends_with('{') {
+                        buf.push_str("\"surface\":true}");
+                    } else {
+                        buf.push_str(",\"surface\":true}");
+                    }
+                }
+                drew
+            }
+        } else if let Some((app, stamp, cache)) = hidden_vis.is_none()
             .then(|| Self::common_appearance(&self.world_examples, vm, id, placement)).flatten()
         {
             buf.push_str(app);
             simple = Some(stamp);
+            shared_app_cache = Some(cache);
             // A scalar root without an icon or other drawable fields can
             // legitimately serialize to nothing. Keep its own witness.
             !app.is_empty()
@@ -1540,6 +1884,7 @@ impl Builder {
             }
             drew
         };
+        let buf = &mut self.buf;
         let appearance = if drawn { app_start..buf.len() } else { 0..0 };
         match placement {
             Placement::World { glide: Some(g), .. } | Placement::Image { glide: g, .. } => {
@@ -1597,6 +1942,7 @@ impl Builder {
                 }
                 valid
                     .map(|(_, w)| w.inputs.clone())
+                    .or_else(|| rebased_proof.map(Rc::new))
                     .or_else(|| simple.map(|stamp| Rc::new(proof::Proof::Revision(stamp, None))))
                     .or_else(|| proof::Proof::capture(vm, id, &mut self.inputs).map(Rc::new))
             })
@@ -1629,14 +1975,39 @@ impl Builder {
         if !drawn && witness.is_none() {
             return None;
         }
+        // Arm the pose-only chain when building a fresh reusable World row for a movable.
+        if drawn && obj_is_movable && hidden_vis.is_none() && matches!(placement, Placement::World { .. }) {
+            if let Some(w) = witness.as_deref() {
+                if let proof::Proof::Revision(stamp, _) = &*w.inputs {
+                    if stamp.reusable() {
+                        let missing_base = !vm.pose_base_rev.contains_key(&id);
+                        let armed = vm.obj_mut(id).is_some_and(|obj| {
+                            if obj.vars.is_visual_tracked()
+                                && (!obj.vars.pose_chain_intact() || missing_base)
+                            {
+                                obj.vars.set_pose_chain();
+                                true
+                            } else {
+                                false
+                            }
+                        });
+                        if armed {
+                            vm.pose_base_rev.insert(id, stamp.revision);
+                        }
+                    }
+                }
+            }
+        }
+        let app_cache = shared_app_cache.unwrap_or_else(|| Arc::new(CachedAppearance::default()));
+        let pose_base = shared_pose_base.unwrap_or_else(|| Arc::clone(&app_cache));
         Some(Rc::new(Row {
             wire: WireRow {
                 id,
                 json: buf.as_str().into(),
                 appearance,
                 pose,
-                slot_tag: OnceLock::new(),
-                layers: OnceLock::new(),
+                app_cache,
+                pose_base,
                 binary_cache: OnceLock::new(),
             },
             witness,
@@ -1904,14 +2275,15 @@ pub(super) fn full_len(atoms: &[Handle], screen: &[Handle]) -> usize {
 
 #[cfg(test)]
 pub(super) fn test_row(id: ObjId, wire: String) -> Handle {
+    let app_cache = Arc::new(CachedAppearance::default());
     Rc::new(Row {
         wire: WireRow {
             id,
             json: wire.into_boxed_str(),
             appearance: 0..0,
             pose: None,
-            slot_tag: OnceLock::new(),
-            layers: OnceLock::new(),
+            pose_base: Arc::clone(&app_cache),
+            app_cache,
             binary_cache: OnceLock::new(),
         },
         witness: None,

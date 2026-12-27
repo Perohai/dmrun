@@ -1089,6 +1089,7 @@ struct StackFrame {
     start: Instant,
     ts_us: u64,
     child_ns: u64,
+    paused_ns: u64,
     task: Option<u64>,
     first: bool,
     path_start: usize,
@@ -1119,7 +1120,8 @@ impl TraceStack {
 
     fn finish(&mut self, end: Instant, park: bool) -> Option<StackFrame> {
         let entry = self.frames.pop()?;
-        let elapsed = end.saturating_duration_since(entry.start).as_nanos().min(u64::MAX as u128) as u64;
+        let wall = end.saturating_duration_since(entry.start).as_nanos().min(u64::MAX as u128) as u64;
+        let elapsed = wall.saturating_sub(entry.paused_ns);
         let own = elapsed.saturating_sub(entry.child_ns);
         if let Some(parent) = self.frames.last_mut().filter(|p| p.session_id == entry.session_id) {
             parent.child_ns = parent.child_ns.saturating_add(elapsed);
@@ -1148,6 +1150,7 @@ thread_local! {
     static PENDING_HOST_PHASES: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
     static TICK_GC_NS: Cell<u64> = const { Cell::new(0) };
     static PENDING_INPUT_GC_NS: Cell<u64> = const { Cell::new(0) };
+    static TICK_EARLY_VIEW_NS: Cell<u64> = const { Cell::new(0) };
     static VM_BRIDGE: RefCell<VmProfileBridge> = RefCell::new(VmProfileBridge::default());
 }
 
@@ -1206,6 +1209,7 @@ fn enter_proc_slow(
             start: Instant::now(),
             ts_us,
             child_ns: 0,
+            paused_ns: 0,
             task,
             first: true,
             path_start: 0,
@@ -1255,6 +1259,7 @@ impl Drop for ParkedProcs {
                 frame.ts_us = frame.ts_us.saturating_add(gap);
                 frame.start = now;
                 frame.child_ns = 0;
+                frame.paused_ns = 0;
                 frame.first = false;
                 stack.push(frame);
             }
@@ -1267,6 +1272,43 @@ impl Drop for ProcGuard {
     fn drop(&mut self) {
         if self.active {
             exit_proc_slow();
+        }
+    }
+}
+
+/// Zero-overhead RAII guard isolating mid-tick early view flushes from whichever
+/// DM proc happens to be on top of `CALL_STACK` (e.g. `Master/RunQueue`), deducting
+/// early-view wall time from active proc frames and attributing it to `view_us`.
+pub(crate) struct EarlyViewGuard {
+    start: Option<Instant>,
+    in_vm: bool,
+}
+
+#[inline(always)]
+pub(crate) fn enter_early_view(in_vm: bool) -> EarlyViewGuard {
+    if !is_active() {
+        return EarlyViewGuard { start: None, in_vm };
+    }
+    EarlyViewGuard {
+        start: Some(Instant::now()),
+        in_vm,
+    }
+}
+
+impl Drop for EarlyViewGuard {
+    #[inline(always)]
+    fn drop(&mut self) {
+        if let Some(start) = self.start {
+            let elapsed_ns = start.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+            CALL_STACK.with(|stack| {
+                let mut stack = stack.borrow_mut();
+                for frame in &mut stack.frames {
+                    frame.paused_ns = frame.paused_ns.saturating_add(elapsed_ns);
+                }
+            });
+            if self.in_vm && is_active() {
+                TICK_EARLY_VIEW_NS.with(|c| c.set(c.get().saturating_add(elapsed_ns)));
+            }
         }
     }
 }
@@ -1316,6 +1358,7 @@ pub(crate) fn set_pending_host_phases(hot_reload: Duration, input: Duration) {
     // `on_vm_tick_end` never subtracts input-phase GC from `vm_dur`.
     let input_gc = TICK_GC_NS.with(|c| c.replace(0));
     PENDING_INPUT_GC_NS.with(|c| c.set(input_gc));
+    TICK_EARLY_VIEW_NS.with(|c| c.set(0));
     PENDING_HOST_PHASES.with(|c| c.set((hr, inp)));
 }
 
@@ -1491,6 +1534,7 @@ pub(crate) fn detach_round(vm: &mut Vm) {
     VM_BRIDGE.with_borrow_mut(|bridge| bridge.restore_vm(vm));
     TICK_GC_NS.with(|c| c.set(0));
     PENDING_INPUT_GC_NS.with(|c| c.set(0));
+    TICK_EARLY_VIEW_NS.with(|c| c.set(0));
     let mut state = GLOBAL.state.lock().unwrap();
     state.vm_attached = false;
     VM_HOOK_ACTIVE.store(state.active, Ordering::Release);
@@ -1522,9 +1566,10 @@ pub(crate) fn on_vm_tick_begin(vm: &mut Vm) {
 pub(crate) fn on_vm_tick_end(vm: &mut Vm, vm_dur: Duration, view_dur: Duration, total_dur: Duration) {
     let (hot_reload_us, input_us) = take_pending_host_phases();
     let (vm_gc_us, gc_us) = take_tick_gc_us();
+    let early_view_us = ns_to_us_nonzero(TICK_EARLY_VIEW_NS.with(|c| c.replace(0)));
     let raw_vm_us = vm_dur.as_micros().min(u64::MAX as u128) as u64;
-    let vm_us = raw_vm_us.saturating_sub(vm_gc_us);
-    let view_us = view_dur.as_micros().min(u64::MAX as u128) as u64;
+    let vm_us = raw_vm_us.saturating_sub(vm_gc_us).saturating_sub(early_view_us);
+    let view_us = (view_dur.as_micros().min(u64::MAX as u128) as u64).saturating_add(early_view_us);
     let total_us = total_dur.as_micros().min(u64::MAX as u128) as u64;
     let budget_us = (f64::from(vm.tick_lag()) * 100_000.0).round().max(1.0) as u64;
 
@@ -2211,5 +2256,126 @@ var/started = 0
         assert_eq!(take_pending_host_phases(), (1_000, 40_000));
         assert_eq!(take_tick_gc_us(), (5_000, 35_000));
         assert_eq!(take_tick_gc_us(), (0, 0));
+    }
+
+    #[test]
+    fn early_view_guard_deducts_from_open_proc_self_ns_and_credits_view_phase() {
+        let _lock = GLOBAL_TEST_LOCK.lock().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let dme = dir.path().join("early_prof.dme");
+        std::fs::write(
+            &dme,
+            r#"
+/world
+    maxx = 20
+    maxy = 20
+    maxz = 1
+    view = 4
+    tick_lag = 0.5
+    turf = /turf/floor
+/turf/floor
+    icon = 't.dmi'
+    icon_state = "floor"
+/mob
+    icon = 't.dmi'
+    icon_state = "crew"
+/mob/Login()
+    ..()
+    loc = locate(5, 5, 1)
+/proc/ssinput_move(client/C)
+    set waitfor = FALSE
+    C.mob.Move(get_step(C.mob, EAST), EAST)
+/proc/run_queue(client/C)
+    spawn(0)
+        ssinput_move(C)
+"#,
+        )
+        .unwrap();
+        let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+        let mut vm = Vm::new(ctx, tree, dir.path().into(), Default::default());
+        vm.headless = true;
+        vm.boot(&[]).unwrap();
+
+        let login = crate::net::Login {
+            key: "ProfCrew".into(),
+            locale: "en".into(),
+            token: String::new(),
+            cid: "pc1".into(),
+            address: "127.0.0.1".into(),
+            view_delta: true,
+        };
+        let client = vm.connect(&login, crate::net::WsOut::test_browser_full());
+        // Warm snapshot & caches across 2 ticks so steady-state `regular_view_cost` is warm.
+        for _ in 0..2 {
+            vm.tick_start = Instant::now();
+            vm.tick();
+            vm.clients[&client].out.clear_test_views();
+        }
+
+        // Direct guard verification: sleeping inside `enter_early_view(true)` while a
+        // DM proc frame is open must NOT be charged to that proc's `self_ns`!
+        start(ProfileConfig {
+            max_ticks: Some(10),
+            max_seconds: None,
+        });
+        {
+            let _outer = enter_proc("/datum/controller/master/proc/RunQueue");
+            {
+                let _ev = enter_early_view(true);
+                std::thread::sleep(Duration::from_millis(8));
+            }
+        }
+        let early_ns = TICK_EARLY_VIEW_NS.with(Cell::get);
+        assert!(
+            early_ns >= 5_000_000,
+            "TICK_EARLY_VIEW_NS must accumulate early-view wall time, got {early_ns}"
+        );
+        let summary: Value = serde_json::from_str(&stop_and_export(ExportFormat::Json)).unwrap();
+        let run_q = summary["top_procs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["name"] == "/datum/controller/master/proc/RunQueue")
+            .expect("RunQueue should be recorded");
+        let self_ms = run_q["self_ms"].as_f64().unwrap();
+        assert!(
+            self_ms < 4.0,
+            "RunQueue self_ms ({self_ms}) must exclude the 8ms early-view pause!"
+        );
+
+        // End-to-end integration: Master/RunQueue -> waitfor=FALSE ssinput_move flushes
+        // early view inside `Vm::tick()` while `run_task` is active (deducting from open
+        // proc `self_ns` and restoring task-local `paused_ns` on task exit) AND crediting
+        // the early view wall time to `phases_ms.view` in the tick profiler!
+        vm.last_tick_ms = 5.0;
+        vm.avg_tick_ms = 5.0;
+        vm.avg_map_ms = 1.0;
+        start(ProfileConfig {
+            max_ticks: Some(2),
+            max_seconds: None,
+        });
+        vm.call_proc(
+            crate::value::Value::Global,
+            "run_queue",
+            vec![(None, crate::value::Value::Ref(client))],
+            crate::value::Value::Null,
+        )
+        .unwrap();
+        vm.tick_start = Instant::now();
+        vm.tick();
+        assert_eq!(
+            vm.clients[&client].early_observer_view_order,
+            Some(1),
+            "flush_task_early_views must have admitted and flushed the moved client"
+        );
+        assert_eq!(
+            vm.profile.paused_ns, 0,
+            "task-local paused_ns must be cleanly restored after run_task finishes"
+        );
+        let tick_summary: Value = serde_json::from_str(&stop_and_export(ExportFormat::Json)).unwrap();
+        assert!(
+            tick_summary["phases_ms"]["view"]["max_ms"].as_f64().unwrap() > 0.0,
+            "early view wall time must be credited to profiler view phase: {tick_summary}"
+        );
     }
 }

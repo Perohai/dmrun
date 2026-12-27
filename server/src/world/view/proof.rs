@@ -18,9 +18,9 @@ fn scalar(v: &Value) -> bool {
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) struct Stamp {
-    birth: ObjId,
-    revision: u32,
-    dir: AppearanceDir,
+    pub(super) birth: ObjId,
+    pub(super) revision: u32,
+    pub(super) dir: AppearanceDir,
     area_id: u32,
     area_rev: u32,
 }
@@ -581,7 +581,7 @@ impl AppearanceCache {
 }
 
 pub(super) enum Proof {
-    Revision(Stamp, Option<Box<Dependencies>>),
+    Revision(Stamp, Option<Rc<Dependencies>>),
     Graph(Box<[Input]>),
 }
 
@@ -611,13 +611,55 @@ impl Proof {
                     deps.interned.shrink_to_fit();
                     deps.icon_resources.shrink_to_fit();
                     deps.child_animations.shrink_to_fit();
-                    Box::new(deps)
+                    Rc::new(deps)
                 });
             return Some(Self::Revision(Stamp::of(vm, vm.obj(id)?), deps));
         }
         scratch.clear();
         graph(vm, scratch, id, 0)?;
         Some(Self::Graph(scratch.clone().into_boxed_slice()))
+    }
+
+    /// Validate that all external dependencies of a `Proof::Revision` still hold
+    /// for a pose-only mutation on movable `id`, returning a rebased `Proof::Revision`
+    /// sharing `Rc<Dependencies>` in O(1) without calling `Proof::capture`.
+    #[inline]
+    pub(super) fn rebase_pose(
+        &self,
+        vm: &Vm,
+        id: ObjId,
+        o: &Obj,
+        base_rev: u32,
+        scratch: &mut Vec<Input>,
+    ) -> Option<Self> {
+        let Self::Revision(old_stamp, deps) = self else {
+            return None;
+        };
+        let current_rev = o.vars.rev();
+        if !old_stamp.reusable()
+            || current_rev == VarStore::LAST_REV
+            || old_stamp.birth != o.birth
+            || base_rev > old_stamp.revision
+            || old_stamp.revision > current_rev
+        {
+            return None;
+        }
+        match deps {
+            None => {
+                if vm.ext.animations.contains_key(&id) {
+                    return None;
+                }
+            }
+            Some(d) => {
+                if d.animation.is_none() && vm.ext.animations.contains_key(&id) {
+                    return None;
+                }
+                if !d.matches(vm, id, scratch) {
+                    return None;
+                }
+            }
+        }
+        Some(Self::Revision(Stamp::of_non_turf(o), deps.clone()))
     }
 
     pub(super) fn matches(&self, vm: &mut Vm, id: ObjId, scratch: &mut Vec<Input>) -> bool {

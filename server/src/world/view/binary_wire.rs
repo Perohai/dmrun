@@ -7,7 +7,7 @@
 #[cfg(test)]
 use dmrun_protocol::binary_view::{encode_chunk_rows, AppRef, BinaryAtomRow};
 
-use std::sync::{atomic::{AtomicU64, Ordering}, LazyLock, OnceLock};
+use std::sync::{atomic::{AtomicU64, Ordering}, LazyLock};
 
 mod appearance;
 
@@ -32,12 +32,11 @@ use dmrun_protocol::binary_view::{
 use super::rows::{Handle, PoseDelta, WireRef, WireRow, WireSeq};
 use super::*;
 
-/// Lazily parsed immutable binary envelope & appearance cached on `WireRow`.
-/// Never allocated for JSON-only clients; initialized at most once across all 400+ viewers.
+/// Lazily parsed immutable binary row envelope cached on `WireRow`.
+/// Parsed `BinaryApp` and `LayerTemplate` live on `WireRow::app_cache` (`Arc<CachedAppearance>`)
+/// so tile crossings, `common_appearance`, and `GLIDE_SIZE`-only updates share them zero-copy.
 pub(super) struct CachedWireBinary {
     kind: CachedRowKind,
-    app: OnceLock<Option<BinaryApp>>,
-    layers: OnceLock<Option<Box<LayerTemplate>>>,
 }
 
 enum CachedRowKind {
@@ -69,7 +68,7 @@ impl CachedWireBinary {
             },
             None => CachedRowKind::Invalid,
         };
-        Self { kind, app: OnceLock::new(), layers: OnceLock::new() }
+        Self { kind }
     }
 
     fn from_screen_row(row: &WireRow) -> Self {
@@ -80,12 +79,13 @@ impl CachedWireBinary {
             },
             None => CachedRowKind::Invalid,
         };
-        Self { kind, app: OnceLock::new(), layers: OnceLock::new() }
+        Self { kind }
     }
 
     #[inline]
-    fn parsed_app(&self, row: &WireRow) -> Option<&BinaryApp> {
-        self.app
+    fn parsed_app<'a>(row: &'a WireRow) -> Option<&'a BinaryApp> {
+        row.app_cache
+            .binary_app
             .get_or_init(|| {
                 let appearance = row.json.get(row.appearance.clone())?;
                 appearance::parse(appearance)
@@ -323,7 +323,7 @@ fn parse_screen_row_envelope(row: &WireRow) -> Option<(String, String)> {
 
 /// The typical viewer either knows a layer or can receive its definition
 /// before any rows. In both cases the same slot-only template can be borrowed.
-struct LayerTemplate {
+pub(super) struct LayerTemplate {
     app: BinaryApp,
     bindings: Vec<(bool, usize, dictionary::SlotTag)>,
 }
@@ -375,9 +375,9 @@ fn encode_chunk_handles(
         };
         let appearance = &row.json[row.appearance.clone()];
         let app = if (8..=32 * 1024).contains(&appearance.len()) {
-            let st = *row.slot_tag.get_or_init(|| dict.slot_tag(appearance));
+            let st = *row.app_cache.slot_tag.get_or_init(|| dict.slot_tag(appearance));
             AppRef::Slot(st.slot)
-        } else if let Some(parsed) = cached.parsed_app(row) {
+        } else if let Some(parsed) = CachedWireBinary::parsed_app(row) {
             AppRef::Inline(Box::new(parsed.clone()))
         } else {
             dmrb_warn("chunk_app_parse_failed", row.id, "falling back to empty inline BinaryApp");
@@ -407,7 +407,7 @@ enum DeferredRef<'a> {
 #[allow(clippy::too_many_arguments)]
 fn resolve_deferred<'a>(
     row: &'a WireRow,
-    cached: &'a CachedWireBinary,
+    _cached: &'a CachedWireBinary,
     dict: &dictionary::Dictionary,
     state: &mut BinaryClientState,
     slot_touched: &mut [bool; APP_SLOTS],
@@ -420,22 +420,22 @@ fn resolve_deferred<'a>(
 ) -> Option<DeferredRef<'a>> {
     let appearance = &row.json[row.appearance.clone()];
     if !use_dict || !(8..=32 * 1024).contains(&appearance.len()) {
-        let app = cached.parsed_app(row)?;
+        let app = CachedWireBinary::parsed_app(row)?;
         return Some(DeferredRef::InlineCached(app));
     }
-    let st = *row.slot_tag.get_or_init(|| dict.slot_tag(appearance));
+    let st = *row.app_cache.slot_tag.get_or_init(|| dict.slot_tag(appearance));
     if let Some(hit_slot) = state.known_appearances.lookup(st) {
         slot_touched[usize::from(hit_slot)] = true;
         return Some(DeferredRef::Slot(hit_slot));
     }
-    let base_app = cached.parsed_app(row)?;
+    let base_app = CachedWireBinary::parsed_app(row)?;
     let app_slot = state.known_appearances.insert(st);
     let slot = usize::from(app_slot);
     let mut app = base_app;
     let mut inline = std::mem::replace(&mut slot_touched[slot], true);
     let mut private = None;
     if appearance.len() >= 256 && (base_app.overlays.is_some() || base_app.underlays.is_some()) {
-        if let Some(template) = cached.layers.get_or_init(|| LayerTemplate::build(base_app, dict)) {
+        if let Some(template) = row.app_cache.binary_layers.get_or_init(|| LayerTemplate::build(base_app, dict)) {
             app = &template.app;
             state.known_layers.ensure_len(LAYER_SLOTS);
             for &(underlay, index, tag) in &template.bindings {
@@ -1496,7 +1496,7 @@ mod tests {
             let app_start = json.find('{').unwrap();
             let app_end = json.rfind('}').unwrap() + 1;
             let row = WireRow::test_stub(ObjId(id), &json, app_start..app_end);
-            let _ = row.slot_tag.set(dictionary::SlotTag {
+            let _ = row.app_cache.slot_tag.set(dictionary::SlotTag {
                 slot: forced_slot,
                 tag: dict.tag(&app),
             });
