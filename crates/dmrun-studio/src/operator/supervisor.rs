@@ -190,6 +190,9 @@ struct ManagedChild {
     // through activation and rollback.
     workspace: Mutex<Option<Arc<WorkspaceLock>>>,
     plan: Mutex<Option<Plan>>,
+    // Held outside the deployment lock, so cancellation can wait for
+    // a telemetry sample without queueing behind a real deployment.
+    polling: Mutex<()>,
     accepted: AtomicBool,
     /// True once this process generation has confirmed `ready: true` at least once.
     ever_ready: AtomicBool,
@@ -731,6 +734,7 @@ impl Supervisor {
             binary: binary.clone(),
             workspace: Mutex::new(Some(workspace)),
             plan: Mutex::default(),
+            polling: Mutex::default(),
             accepted: AtomicBool::new(hold.is_none()),
             ever_ready: AtomicBool::new(false),
             lkg_recorded: AtomicBool::new(false),
@@ -1185,7 +1189,23 @@ impl Supervisor {
 
     pub(crate) fn cancel_upgrade(&self, id: &str) -> anyhow::Result<()> {
         let lock = self.deployment_lock(id);
-        let _guard = lock.try_lock().map_err(|_| anyhow::anyhow!("deployment in progress"))?;
+        let _guard = match lock.try_lock() {
+            Ok(guard) => guard,
+            Err(_) => {
+                const BUSY: &str = "deployment in progress";
+                let child = self.processes.lock().unwrap().get(id).cloned().context(BUSY)?;
+                let pending = || self.store.get(id)
+                    .filter(|r| r.runtime.pid == Some(child.pid) && r.runtime.pending_deploy)
+                    .and_then(|r| r.runtime.deployment.plan);
+                let plan = pending().context(BUSY)?;
+                // A concurrent poll may have published its sample but still
+                // be checking the candidate. Never cancel a replacement plan.
+                let _poll = child.polling.lock().map_err(|_| anyhow::anyhow!(BUSY))?;
+                let guard = lock.try_lock().map_err(|_| anyhow::anyhow!(BUSY))?;
+                anyhow::ensure!(pending() == Some(plan), "deployment changed during cancellation");
+                guard
+            }
+        };
         self.cancel_pending(id)
     }
 
@@ -1307,9 +1327,12 @@ impl Supervisor {
         let agent = ureq::AgentBuilder::new().redirects(0)
             .timeout(Duration::from_millis(1200)).build();
         for id in managed_ids {
+            let Some(child) = self.processes.lock().unwrap().get(&id).cloned() else { continue };
+            let Ok(_poll) = child.polling.try_lock() else { continue };
             let lock = self.deployment_lock(&id);
             let Ok(_guard) = lock.try_lock() else { continue };
             let Some(rec) = self.store.get(&id) else { continue };
+            if rec.runtime.pid != Some(child.pid) { continue; }
             let base = instance_http_base(&rec.config);
             let mut current = poll_instance_telemetry(&agent, &base, rec.runtime.pid);
             if let Some(sample) = current.as_mut() {

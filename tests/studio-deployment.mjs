@@ -122,7 +122,15 @@ try {
   console.log('PASS damaged active DMM blocks both automatic modes with player still connected');
   const v2 = version('v2');
   await api('/idle/deploy',{mode:'round_end'});
-  const firstPlan = (await deployments()).plan;
+  const staged = await runtime();
+  const firstPlan = staged.deployment.plan;
+  // Cancel as soon as Studio publishes a fresh sample. The monitor may
+  // still be verifying the candidate with the player connected.
+  await waitFor(async () => {
+    const r = await runtime();
+    assert.equal(r.deployment.plan, firstPlan);
+    return r.telemetry?.players === 1 && r.telemetry.tick !== staged.telemetry?.tick;
+  }, 'occupied sample before cancellation');
   assert.equal((await api('/idle/cancel-deploy',{})).ok, true);
   assert.equal((await runtime()).pending_deploy, false);
   assert.equal((await deployments()).phase, 'cancelled');
