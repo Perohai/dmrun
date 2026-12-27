@@ -581,6 +581,18 @@ impl MaptextEngine {
         (FontFamily::Name(Arc::from(chain_name.as_str())), is_pixel, 1.0)
     }
 
+    fn pixel_font_covers(&self, style: &MaptextStyle, text: &str) -> bool {
+        let Some(family) = &style.font_family else { return false };
+        if !self.pixel_families.contains(family) {
+            return false;
+        }
+        let Some(font) = self.custom_fonts.get(family).and_then(|hash| self.font_blobs.get(hash)) else {
+            return false;
+        };
+        let Some(cmap) = sfnt_table(&font.font, font.index, b"cmap") else { return false };
+        text.chars().all(|ch| ch.is_whitespace() || cmap_has_glyph(cmap, ch))
+    }
+
     fn ensure_fonts(&mut self, scale: f32) -> &Fonts {
         self.sync_cjk_fallback();
         let scale_clamped = scale.clamp(1.0, 4.0);
@@ -772,6 +784,7 @@ impl MaptextEngine {
             MaptextHAlign::Right => Align::RIGHT,
         };
 
+        let mut pixel_grid = any_pixelated;
         let mut run_meta: Vec<(&MaptextStyle, bool)> = Vec::with_capacity(resolved_runs.len());
         for (run, family, is_pix, fallback_scale) in &resolved_runs {
             let color = Color32::from_rgba_unmultiplied(
@@ -817,7 +830,11 @@ impl MaptextEngine {
                 MaptextTransform::Uppercase => Some(run.text.to_uppercase()),
                 MaptextTransform::Lowercase => Some(run.text.to_lowercase()),
             };
-            job.append(transformed.as_deref().unwrap_or(&run.text), 0.0, fmt);
+            let text = transformed.as_deref().unwrap_or(&run.text);
+            // A pixel family may fall back to an outline font for CJK or symbols.
+            // Preserve full resolution for the whole row when that happens.
+            pixel_grid = pixel_grid && *is_pix && self.pixel_font_covers(&run.style, text);
+            job.append(text, 0.0, fmt);
             run_meta.push((&run.style, *is_pix));
         }
 
@@ -825,13 +842,54 @@ impl MaptextEngine {
             return None;
         }
 
-        let scale_clamped = scale.clamp(1.0, 4.0);
+        // epaint rounds advances to physical pixels. For pixel fonts, wrapping
+        // and character positions must instead stay on the game's pixel grid.
+        let center_pixels = pixel_grid && parsed.halign == MaptextHAlign::Center;
+        if center_pixels {
+            job.halign = Align::LEFT;
+        }
+        let first = &resolved_runs[0].0.style;
+        let line = if pixel_grid
+            && parsed.valign == MaptextVAlign::Bottom
+            && resolved_runs.iter().all(|(run, ..)| {
+                run.style.font_size == first.font_size
+                    && run.style.line_height_mult == first.line_height_mult
+                    && run.style.font_families == first.font_families
+            })
+        {
+            first.line_height_mult.and_then(|factor| {
+                let hash = self.custom_fonts.get(first.font_family.as_ref()?)?;
+                let font = &self.font_blobs.get(hash)?.font;
+                pixel_line_metrics(font, first.font_size, factor)
+            })
+        } else {
+            None
+        };
+        if let Some((height, _)) = line {
+            for section in &mut job.sections {
+                section.format.line_height = Some(height);
+            }
+        }
+        let scale_clamped = if pixel_grid { 1.0 } else { scale.clamp(1.0, 4.0) };
+        let glyph_zoom = if pixel_grid { scale as usize } else { 1 };
         let glyph_atlas_size = self.glyph_atlas_size;
         let fonts = self.ensure_fonts(scale_clamped);
         // Reset epaint's glyph atlas cleanly once >80% full and flush stale galley cache entries
         // so long CJK/runechat sessions never overflow the glyph atlas or leak galley RAM.
         fonts.begin_pass(scale_clamped, glyph_atlas_size);
         let galley = fonts.layout_job(job);
+        // Center a whole row once. Rounding individual positions on both
+        // sides of x=0 inserts a gap in rows with an odd advance.
+        let row_shift = |row: &egui::epaint::text::Row| {
+            if !center_pixels {
+                return 0.0;
+            }
+            let mut ink = row.glyphs.iter().filter(|g| !g.chr.is_whitespace());
+            let Some(first) = ink.next() else { return 0.0 };
+            let last = ink.next_back().unwrap_or(first);
+            let width = (last.pos.x + last.advance_width - first.pos.x).round();
+            (((lw - width) * 0.5).floor() - first.pos.x) * scale
+        };
         let font_img = fonts.image();
         let fw = font_img.width();
         let fh = font_img.height();
@@ -842,8 +900,14 @@ impl MaptextEngine {
             MaptextVAlign::Middle => ((lh - galley_h) * 0.5).max(0.0),
             MaptextVAlign::Bottom => (lh - galley_h).max(0.0),
         };
+        if let Some((_, baseline)) = line {
+            if let Some(row) = galley.rows.iter().find(|row| !row.glyphs.is_empty()) {
+                y_base_pt += baseline - (row.glyphs[0].pos.y - row.rect.top());
+            }
+        }
         let mut x_base_pt = match parsed.halign {
             MaptextHAlign::Left => 0.0,
+            MaptextHAlign::Center if center_pixels => 0.0,
             MaptextHAlign::Center => lw * 0.5,
             MaptextHAlign::Right => lw,
         };
@@ -867,14 +931,17 @@ impl MaptextEngine {
         if box_w as usize * box_h as usize > MAPTEXT_CROP_PIXEL_THRESHOLD {
             let mut lo = [box_w as i32, box_h as i32];
             let mut hi = [0; 2];
-            for glyph in galley.rows.iter().flat_map(|r| &r.glyphs) {
-                let x = x_base_px + glyph.pos.x * scale;
+            for (shift, glyph) in galley.rows.iter().flat_map(|row| {
+                let shift = row_shift(row);
+                row.glyphs.iter().map(move |glyph| (shift, glyph))
+            }) {
+                let x = x_base_px + shift + glyph.pos.x * scale;
                 let y = y_base_px + glyph.pos.y * scale;
                 let uv = glyph.uv_rect;
                 let gx = x + uv.offset.x * scale;
                 let gy = y + uv.offset.y * scale;
-                let height = f32::from(uv.max[1].saturating_sub(uv.min[1]));
-                let width = f32::from(uv.max[0].saturating_sub(uv.min[0]));
+                let height = f32::from(uv.max[1].saturating_sub(uv.min[1])) * glyph_zoom as f32;
+                let width = f32::from(uv.max[0].saturating_sub(uv.min[0])) * glyph_zoom as f32;
                 let top = y - glyph.font_ascent * scale;
                 lo[0] = lo[0].min(x.min(gx).floor() as i32 - 10);
                 lo[1] = lo[1].min(top.min(gy).floor() as i32 - 10);
@@ -933,6 +1000,7 @@ impl MaptextEngine {
         };
 
         for row in &galley.rows {
+            let x_base_px = x_base_px + row_shift(row);
             for glyph in &row.glyphs {
                 let (style, run_is_pixel) = run_meta
                     .get(glyph.section_index as usize)
@@ -975,8 +1043,8 @@ impl MaptextEngine {
                 let uv_min_y = usize::from(glyph.uv_rect.min[1]);
                 let uv_max_x = usize::from(glyph.uv_rect.max[0]).min(fw);
                 let uv_max_y = usize::from(glyph.uv_rect.max[1]).min(fh);
-                let gw = uv_max_x.saturating_sub(uv_min_x);
-                let gh = uv_max_y.saturating_sub(uv_min_y);
+                let gw = uv_max_x.saturating_sub(uv_min_x) * glyph_zoom;
+                let gh = uv_max_y.saturating_sub(uv_min_y) * glyph_zoom;
                 if gw == 0 || gh == 0 {
                     continue;
                 }
@@ -997,9 +1065,9 @@ impl MaptextEngine {
                         } else {
                             0
                         };
-                        let src_row = (uv_min_y + sy) * fw;
+                        let src_row = (uv_min_y + sy / glyph_zoom) * fw;
                         for sx in 0..gw {
-                            let cov = font_img.pixels[src_row + uv_min_x + sx];
+                            let cov = font_img.pixels[src_row + uv_min_x + sx / glyph_zoom];
                             if cov <= 1e-4 {
                                 continue;
                             }
@@ -2713,42 +2781,46 @@ fn read_be_u32(bytes: &[u8], off: usize) -> Option<u32> {
     Some(u32::from_be_bytes([slice[0], slice[1], slice[2], slice[3]]))
 }
 
+fn sfnt_table<'a>(bytes: &'a [u8], face_index: u32, tag: &[u8; 4]) -> Option<&'a [u8]> {
+    let off = resolve_sfnt_offset_at(bytes, face_index)?;
+    let count = usize::from(read_be_u16(bytes, off + 4)?);
+    if !(4..=512).contains(&count) {
+        return None;
+    }
+    for i in 0..count {
+        let rec = off + 12 + i * 16;
+        if bytes.get(rec..rec + 4)? == tag {
+            let start = read_be_u32(bytes, rec + 8)? as usize;
+            let len = read_be_u32(bytes, rec + 12)? as usize;
+            return bytes.get(start..start.checked_add(len)?);
+        }
+    }
+    None
+}
+
+// DreamSeeker spaces bottom-aligned pixel text using the Windows ascent
+// for unitless line-height, keeping room for descenders on the last line.
+fn pixel_line_metrics(bytes: &[u8], size: f32, factor: f32) -> Option<(f32, f32)> {
+    let em = f32::from(read_be_u16(sfnt_table(bytes, 0, b"head")?, 18)?);
+    let os2 = sfnt_table(bytes, 0, b"OS/2")?;
+    let ascent = (f32::from(read_be_u16(os2, 74)?) * size / em).round();
+    let descent = (f32::from(read_be_u16(os2, 76)?) * size / em).round();
+    if !(1.0..=2.0 * size).contains(&ascent) || descent > size {
+        return None;
+    }
+    let height = (ascent * factor).floor().clamp(4.0, 128.0);
+    (height > descent).then_some((height, ascent.min(height - descent)))
+}
+
 /// Check whether an SFNT face's `cmap` table maps `ch` to a non-zero glyph ID (supporting
 /// Format 4 BMP and Format 12 UCS-4 Unicode subtables). Prevents selecting Latin-only fallback
 /// fonts (e.g. `DejaVuSans.ttf` returned by `fc-match :lang=zh-cn` on minimal Linux hosts)
 /// as a CJK fallback font.
 fn sfnt_face_has_glyph(bytes: &[u8], face_index: u32, ch: char) -> bool {
-    let Some(off) = resolve_sfnt_offset_at(bytes, face_index) else {
-        return false;
-    };
-    let Some(num_tables) = read_be_u16(bytes, off + 4).map(usize::from) else {
-        return false;
-    };
-    if num_tables < 4 || num_tables > 512 {
-        return false;
-    }
-    let mut cmap_slice: Option<&[u8]> = None;
-    for i in 0..num_tables {
-        let rec = off + 12 + i * 16;
-        let Some(tag) = bytes.get(rec..rec + 4) else {
-            return false;
-        };
-        if tag == b"cmap" {
-            let Some(tbl_off) = read_be_u32(bytes, rec + 8).map(|v| v as usize) else {
-                return false;
-            };
-            let Some(tbl_len) = read_be_u32(bytes, rec + 12).map(|v| v as usize) else {
-                return false;
-            };
-            cmap_slice = tbl_off
-                .checked_add(tbl_len)
-                .and_then(|end| bytes.get(tbl_off..end));
-            break;
-        }
-    }
-    let Some(cmap) = cmap_slice else {
-        return false;
-    };
+    sfnt_table(bytes, face_index, b"cmap").is_some_and(|cmap| cmap_has_glyph(cmap, ch))
+}
+
+fn cmap_has_glyph(cmap: &[u8], ch: char) -> bool {
     let Some(num_subtables) = read_be_u16(cmap, 2).map(usize::from) else {
         return false;
     };
@@ -2785,25 +2857,31 @@ fn sfnt_face_has_glyph(bytes: &[u8], face_index: u32, ch: char) -> bool {
                 continue;
             }
             let cp16 = cp as u16;
-            for seg in 0..seg_count {
-                let Some(end_c) = read_be_u16(sub, end_base + seg * 2) else {
-                    break;
-                };
-                if cp16 > end_c {
-                    continue;
+            // Format 4 segments are sorted by end code. Avoid a linear scan
+            // per character when a project includes a large CJK pixel font.
+            let (mut lo, mut hi) = (0, seg_count);
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2;
+                if read_be_u16(sub, end_base + mid * 2).is_some_and(|end| end < cp16) {
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
                 }
+            }
+            if lo < seg_count {
+                let seg = lo;
                 let Some(start_c) = read_be_u16(sub, start_base + seg * 2) else {
-                    break;
+                    continue;
                 };
                 if cp16 < start_c {
-                    break;
+                    continue;
                 }
                 let Some(id_delta) = read_be_u16(sub, delta_base + seg * 2) else {
-                    break;
+                    continue;
                 };
                 let range_pos = range_base + seg * 2;
                 let Some(id_range_off) = read_be_u16(sub, range_pos).map(usize::from) else {
-                    break;
+                    continue;
                 };
                 let gid = if id_range_off == 0 {
                     cp16.wrapping_add(id_delta)
@@ -2819,7 +2897,6 @@ fn sfnt_face_has_glyph(bytes: &[u8], face_index: u32, ch: char) -> bool {
                 if gid != 0 {
                     return true;
                 }
-                break;
             }
         } else if format == 12 {
             let Some(num_groups) = read_be_u32(sub, 12).map(|v| v as usize) else {
@@ -3455,6 +3532,72 @@ mod tests {
             .rasterize(html, 64.0, 24.0, 1.0)
             .expect("cached maptext");
         assert!(Arc::ptr_eq(&first, &second), "second call should hit LRU cache");
+    }
+
+    #[test]
+    fn pixel_maptext_keeps_glyph_spacing_and_wrap_at_different_zoom_levels() {
+        let mut engine = MaptextEngine::new();
+        // Exercise a fractional advance without relying on a system or game font.
+        let defs = FontDefinitions::default();
+        let bytes = defs.font_data["Hack"].font.to_vec();
+        assert!(engine.register_font_resource("Grid.ttf", bytes));
+        for width in [112, 43] {
+            let html = "<span style='font-family:Grid;font-size:8px;text-align:center'>СБ идёт на юг</span>";
+            let base = engine.rasterize(html, width as f32, 36., 1.).unwrap();
+            assert!(base.pixelated);
+            for (dpr, zoom) in [(1.5, 2), (2., 2), (2.84, 3)] {
+                let scaled = engine.rasterize(html, width as f32, 36., dpr).unwrap();
+                // Large textures can be tightly cropped. Compare in the original box.
+                let x0 = (scaled.logical_offset_x * zoom as f32).round() as u32;
+                let y0 = 36 * zoom - scaled.height
+                    - (scaled.logical_offset_y * zoom as f32).round() as u32;
+                for y in 0..36 * zoom {
+                    for x in 0..width * zoom {
+                        let a = (y / zoom * width + x / zoom) as usize * 4;
+                        let alpha = if (x0..x0 + scaled.width).contains(&x)
+                            && (y0..y0 + scaled.height).contains(&y)
+                        {
+                            let b = ((y - y0) * scaled.width + x - x0) as usize * 4;
+                            scaled.rgba[b + 3]
+                        } else {
+                            0
+                        };
+                        assert_eq!(base.rgba[a + 3], alpha, "width={width} dpr={dpr} ({x},{y})");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn missing_pixel_glyphs_keep_system_fallback_at_display_resolution() {
+        let mut engine = MaptextEngine::new();
+        let defs = FontDefinitions::default();
+        assert!(engine.register_font_resource("Grid.ttf", defs.font_data["Hack"].font.to_vec()));
+        let mut style = MaptextStyle::default();
+        style.set_font_families(vec!["grid".to_owned()]);
+        assert!(engine.pixel_font_covers(&style, "СБ 123"));
+        assert!(!engine.pixel_font_covers(&style, "舰桥 СБ 船长"));
+        assert!(!engine.pixel_font_covers(&style, "漢字測試"));
+    }
+
+    #[test]
+    fn pixel_line_spacing_uses_the_windows_ascent_and_reserves_descent() {
+        // Minimal table directory for an 8px font with 10px ascent and 2px descent.
+        let mut font = [0u8; 174];
+        font[..6].copy_from_slice(&[0, 1, 0, 0, 0, 4]);
+        font[12..16].copy_from_slice(b"head");
+        font[23] = 76;
+        font[27] = 20;
+        font[28..32].copy_from_slice(b"OS/2");
+        font[39] = 96;
+        font[43] = 78;
+        font[94..96].copy_from_slice(&2048u16.to_be_bytes());
+        font[170..172].copy_from_slice(&2560u16.to_be_bytes());
+        font[172..174].copy_from_slice(&512u16.to_be_bytes());
+        assert_eq!(pixel_line_metrics(&font, 8., 1.), Some((10., 8.)));
+        assert_eq!(pixel_line_metrics(&font, 8., 1.4), Some((14., 10.)));
+        assert_eq!(pixel_line_metrics(&font[..173], 8., 1.), None);
     }
 
     #[test]
