@@ -348,6 +348,30 @@ mod tests {
     }
 
     #[test]
+    fn fexists_sees_external_changes_after_the_writer_goes_idle() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut vm = test_vm(tmp.path());
+        let exists = |vm: &mut Vm, path: &std::path::Path| {
+            let args = [Value::str(path.to_str().unwrap())];
+            vm.ext_io("fexists", &args).unwrap().unwrap().truthy()
+        };
+
+        let log = tmp.path().join("probe.log");
+        let args = [Value::str("queued"), Value::str(log.to_str().unwrap())];
+        assert!(vm.ext_io("text2file", &args).unwrap().unwrap().truthy());
+        assert!(exists(&mut vm, &log));
+        vm.ext.sf.io_flush_all();
+        assert!(exists(&mut vm, &log));
+
+        let other = tmp.path().join("other.txt");
+        assert!(!exists(&mut vm, &other));
+        std::fs::write(&other, "created externally").unwrap();
+        assert!(exists(&mut vm, &other));
+        std::fs::remove_file(&other).unwrap();
+        assert!(!exists(&mut vm, &other));
+    }
+
+    #[test]
     fn async_text2file_preserves_order_and_read_after_write_coherence() {
         let tmp = tempfile::tempdir().unwrap();
         let mut vm = test_vm(tmp.path());
