@@ -102,7 +102,9 @@ fn classic_and_typed_calls_use_the_same_windows_worker() {
     var/msg = call_ext("callback_test.dll", "echo")("hello")
     var/handle = load_ext("callback_test", "byond:count_items")
     var/count = call_ext(handle)(list(1, 2, 3))
-    world.log << "worker [msg] [count]"
+    var/bare = call_ext("libcallback_test", "echo")("bare")
+    var/unix = call_ext("./libcallback_test.so", "echo")("unix")
+    world.log << "worker [msg] [count] [bare] [unix]"
 "#,
     )
     .unwrap();
@@ -120,7 +122,7 @@ fn classic_and_typed_calls_use_the_same_windows_worker() {
         String::from_utf8_lossy(&result.stderr)
     );
     assert!(
-        result.status.success() && log.contains("worker hello 3"),
+        result.status.success() && log.contains("worker hello 3 bare unix"),
         "{log}"
     );
 }

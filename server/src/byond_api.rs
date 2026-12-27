@@ -38,12 +38,27 @@ fn library_paths_for(library: &str, windows: bool) -> Option<Vec<PathBuf>> {
     if windows {
         match path.extension().and_then(|ext| ext.to_str()) {
             Some(ext) if ext.eq_ignore_ascii_case("dll") => Some(vec![path.to_owned()]),
+            // Unix aliases prefer the native DLL spelling. A bare name prefers
+            // its exact spelling. Never rewrite an explicit DLL name.
             Some("so") => {
                 let stem = path.file_stem()?.to_str()?;
-                let stem = stem.strip_prefix("lib").unwrap_or(stem);
-                (!stem.is_empty()).then(|| vec![path.with_file_name(format!("{stem}.dll"))])
+                let base = stem.strip_prefix("lib").unwrap_or(stem);
+                if base.is_empty() {
+                    return None;
+                }
+                let mut paths = vec![path.with_file_name(format!("{base}.dll"))];
+                if base != stem {
+                    paths.push(path.with_file_name(format!("{stem}.dll")));
+                }
+                Some(paths)
             }
-            None => Some(vec![path.with_file_name(format!("{name}.dll"))]),
+            None => {
+                let mut paths = vec![path.with_file_name(format!("{name}.dll"))];
+                if let Some(base) = name.strip_prefix("lib").filter(|s| !s.is_empty()) {
+                    paths.push(path.with_file_name(format!("{base}.dll")));
+                }
+                Some(paths)
+            }
             _ => None,
         }
     } else {
@@ -1904,11 +1919,24 @@ mod tests {
         for name in [
             "plugins/example",
             "plugins/example.dll",
-            "plugins/libexample.so",
             "plugins/example.so",
         ] {
             assert_eq!(library_paths_for(name, true).unwrap(), expected, "{name}");
         }
+        let plain = PathBuf::from("plugins/example.dll");
+        let prefixed = PathBuf::from("plugins/libexample.dll");
+        assert_eq!(
+            library_paths_for("plugins/libexample.so", true).unwrap(),
+            [plain.clone(), prefixed.clone()]
+        );
+        assert_eq!(
+            library_paths_for("plugins/libexample", true).unwrap(),
+            [prefixed, plain]
+        );
+        assert_eq!(
+            library_paths_for("plugins/libexample.so", false).unwrap(),
+            [PathBuf::from("plugins/libexample.so")]
+        );
         assert!(library_paths_for("lib.so", true).is_none());
         assert!(library_paths_for("plugins/lib.so", true).is_none());
         assert!(library_paths_for("example.DLL", true).is_some());
@@ -1921,7 +1949,6 @@ mod tests {
         for name in [
             "plugins/example",
             "plugins/example.dll",
-            "plugins/libexample.so",
             "plugins/example.so",
         ] {
             assert_eq!(library_paths(name).unwrap(), expected);
@@ -1937,6 +1964,31 @@ mod tests {
         ] {
             assert!(library_paths(name).is_none(), "{name}");
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_lib_prefix_fallback_preserves_explicit_names_and_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let plugins = dir.path().join("plugins");
+        std::fs::create_dir(&plugins).unwrap();
+        let lookup = |name| resolve_library(dir.path(), &library_paths(name).unwrap()).unwrap();
+        let plain = plugins.join("example.dll");
+        let prefixed = plugins.join("libexample.dll");
+
+        std::fs::write(dir.path().join("example.dll"), []).unwrap();
+        assert_eq!(lookup("plugins/libexample"), None);
+        std::fs::write(&plain, []).unwrap();
+        let plain = plain.canonicalize().unwrap();
+        assert_eq!(lookup("plugins/libexample"), Some(plain.clone()));
+        assert_eq!(lookup("plugins/libexample.dll"), None);
+        std::fs::write(&prefixed, []).unwrap();
+        let prefixed = prefixed.canonicalize().unwrap();
+        assert_eq!(lookup("plugins/libexample"), Some(prefixed.clone()));
+        assert_eq!(lookup("plugins/libexample.so"), Some(plain.clone()));
+        std::fs::remove_file(plain).unwrap();
+        assert_eq!(lookup("plugins/libexample.so"), Some(prefixed));
+        assert_eq!(lookup("plugins/example.dll"), None);
     }
 
     #[cfg(windows)]
