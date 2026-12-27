@@ -863,6 +863,8 @@ impl Runtime {
         let (world, incoming) = mpsc::sync_channel(2);
         let files = vm.ctx.clone_file_list();
         let tree = vm.tree;
+        // Keep the baseline boot tree's AST bodies intact for subsequent structural diffs.
+        crate::compiled_cache::unregister_prunable_tree(tree);
         let fonts = skin
             .map(|s| s["fonts"].clone())
             .unwrap_or_else(|| json!([]));

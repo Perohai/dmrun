@@ -144,7 +144,7 @@ impl Cache {
         };
         let read = start.elapsed();
         // Compiled images are stored with unused doc/return_type/body_range metadata already stripped.
-        let mut tree = ObjectTree::from_compiled_image(&bytes)?;
+        let tree = ObjectTree::from_compiled_image(&bytes)?;
         // Release the serialized image buffer before validating history or
         // registering diagnostics so peak warm-boot RSS stays lower.
         drop(bytes);
@@ -162,7 +162,6 @@ impl Cache {
         // Install registry entries only after the entire image was accepted.
         for path in files { ctx.register_file(&path); }
         for error in diagnostics { ctx.register_error(error); }
-        register_prunable_tree(&mut tree);
         if trace {
             eprintln!("[cache-profile] manifest={validated:.2?} read_hash={hash_time:.2?} restore={:.2?} overlap={overlap} before_restore={read:.2?}",
                 start.elapsed() - read);
@@ -333,16 +332,22 @@ pub(crate) fn ast_pruning_enabled() -> bool {
     })
 }
 
-pub(crate) fn register_prunable_tree(tree: &mut ObjectTree) {
+/// Permanently leak a world `ObjectTree` and, when AST pruning is enabled,
+/// register its executable proc bodies in `PRUNABLE_PROCS`. Taking ownership
+/// of `Box<ObjectTree>` enforces at compile time that non-leaked/droppable
+/// trees (such as hot-reload full-diff trees or cache-read test trees) can
+/// never leave dangling pointers in `PRUNABLE_PROCS`.
+pub(crate) fn leak_and_register_prunable_tree(tree: Box<ObjectTree>) -> &'static ObjectTree {
+    let leaked: &'static mut ObjectTree = Box::leak(tree);
     if !ast_pruning_enabled() {
-        return;
+        return leaked;
     }
     use dm::ast::Statement;
     use dm::objtree::NodeIndex;
     let map = PRUNABLE_PROCS.get_or_init(|| std::sync::Mutex::new(crate::fast::HashMap::default()));
     let mut guard = map.lock().unwrap();
-    for i in 0..tree.type_count() {
-        let ty = &mut tree[NodeIndex::new(i)];
+    for i in 0..leaked.type_count() {
+        let ty = &mut leaked[NodeIndex::new(i)];
         for proc in ty.procs.values_mut() {
             for pv in &mut proc.value {
                 let has_non_setting = pv
@@ -353,6 +358,29 @@ pub(crate) fn register_prunable_tree(tree: &mut ObjectTree) {
                     let key = pv as *const dm::objtree::ProcValue as usize;
                     guard.insert(key, SendCodePtr(&mut pv.code as *mut Option<dm::ast::Block>));
                 }
+            }
+        }
+    }
+    leaked
+}
+
+/// Remove any remaining `PRUNABLE_PROCS` entries belonging to `tree` so hot-reload
+/// full-tree diffs always retain intact baseline AST bodies.
+pub(crate) fn unregister_prunable_tree(tree: &ObjectTree) {
+    let Some(map) = PRUNABLE_PROCS.get() else {
+        return;
+    };
+    use dm::objtree::NodeIndex;
+    let mut guard = map.lock().unwrap();
+    if guard.is_empty() {
+        return;
+    }
+    for i in 0..tree.type_count() {
+        let ty = &tree[NodeIndex::new(i)];
+        for proc in ty.procs.values() {
+            for pv in &proc.value {
+                let key = pv as *const dm::objtree::ProcValue as usize;
+                guard.remove(&key);
             }
         }
     }
@@ -468,7 +496,6 @@ pub(crate) fn pruning_stats() -> (usize, usize) {
 
 pub(crate) fn strip_unused_tree_metadata(tree: &mut ObjectTree) {
     tree.strip_unused_metadata();
-    register_prunable_tree(tree);
 }
 
 fn merkle_root(key: &[u8; 32], total_len: u64, leaves: &[[u8; 32]]) -> [u8; 32] {
@@ -707,6 +734,35 @@ mod tests {
         let msg = format!("{err:#}");
         assert!(msg.contains("inputs changed:"), "unexpected miss error: {msg}");
         assert!(msg.contains("body.dm"), "miss error should name changed file: {msg}");
+
+        // Owned, non-leaked trees from `strip_unused_tree_metadata`, `Cache::read`,
+        // and `parse_tree_for_hot_reload` must NEVER register dangling pointers in
+        // `PRUNABLE_PROCS`.
+        with_ast_pruning_override(false, || {
+            let mut parsed = crate::parse_tree_for_hot_reload(&dme, &[])
+                .unwrap()
+                .expect("hot-reload parse should succeed");
+            let map = PRUNABLE_PROCS.get();
+            for check_tree in [&tree, &hit.tree, &parsed.1] {
+                for i in 0..check_tree.type_count() {
+                    let ty = &check_tree[dm::objtree::NodeIndex::new(i)];
+                    for proc in ty.procs.values() {
+                        for pv in &proc.value {
+                            let key = pv as *const dm::objtree::ProcValue as usize;
+                            let registered = map
+                                .is_some_and(|m| m.lock().unwrap().contains_key(&key));
+                            assert!(
+                                !registered,
+                                "non-leaked ObjectTree proc {key:#x} must not be registered in PRUNABLE_PROCS"
+                            );
+                        }
+                    }
+                }
+            }
+            strip_unused_tree_metadata(&mut parsed.1);
+            let root_pv = &parsed.1[parsed.1.root().index()];
+            let _ = root_pv;
+        });
     }
 
     #[test]

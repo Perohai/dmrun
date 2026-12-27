@@ -825,7 +825,8 @@ fn load_with_history(
                 let errors = ctx.errors().iter().filter(|e| e.severity() == dm::Severity::Error).count();
                 if errors > 0 { eprintln!("[parse] {errors} errors (continuing with best-effort tree)"); }
                 eprintln!("[cache] hit");
-                return Ok((ctx, Box::leak(Box::new(hit.tree)), hit.outputs));
+                let leaked = compiled_cache::leak_and_register_prunable_tree(Box::new(hit.tree));
+                return Ok((ctx, leaked, hit.outputs));
             }
             Err(err) if cache.path().exists() => {
                 eprintln!("[cache] miss: {err:#}");
@@ -894,7 +895,8 @@ fn load_with_history(
         *history = cached_journal.or_else(|| journal.map(|j| compiled_cache::BootHistory::Ready(Arc::new(j))));
     }
     if let Some(resources) = resources { resources.extend(declared); }
-    Ok((ctx, Box::leak(Box::new(tree)), outputs))
+    let leaked = compiled_cache::leak_and_register_prunable_tree(Box::new(tree));
+    Ok((ctx, leaked, outputs))
 }
 
 pub(crate) fn parse_tree_for_hot_reload(
