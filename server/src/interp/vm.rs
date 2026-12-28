@@ -116,6 +116,7 @@ impl Vm {
             file_refs: std::cell::RefCell::default(),
             resource_refs: std::cell::RefCell::default(),
             proc_refs: std::cell::RefCell::default(),
+            list_template_refs: std::cell::RefCell::default(),
             list_refs: std::cell::RefCell::default(),
             list_refs_gc_at: std::cell::Cell::new(4096),
             var_inits: HashMap::default(),

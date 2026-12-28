@@ -218,6 +218,7 @@ enum SnapValue {
     EmptyListInitializer(u8),
     ProcRefAt { ty: Option<u32>, name: u32, global: bool, idx: u32 },
     GlobalInitializer(u32),
+    ListTemplate(crate::value::ListTemplate),
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -259,6 +260,7 @@ enum SnapAssocKey {
     RawDeletedSrc(u32),
     RawGlobal,
     RawGlobalInitializer(u32),
+    RawListTemplate(crate::value::ListTemplate),
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Hash)]
@@ -879,6 +881,7 @@ impl<'a> Serializer<'a> {
             Value::LazyEmptyList => SnapValue::LazyEmptyList,
             Value::EmptyListInitializer(init) => SnapValue::EmptyListInitializer(*init as u8),
             Value::GlobalInitializer(id) => SnapValue::GlobalInitializer(*id),
+            Value::ListTemplate(t) => SnapValue::ListTemplate((**t).clone()),
         }
     }
 
@@ -917,6 +920,7 @@ impl<'a> Serializer<'a> {
             Key::LazyEmptyList => SnapAssocKey::RawLazyEmptyList,
             Key::EmptyListInitializer(init) => SnapAssocKey::RawEmptyListInit(*init as u8),
             Key::GlobalInitializer(id) => SnapAssocKey::RawGlobalInitializer(*id),
+            Key::ListTemplate(t) => SnapAssocKey::RawListTemplate((**t).clone()),
             // Key::List / Key::External orphan keys (absent from items) have no recoverable identity.
             Key::List(_) | Key::External(_) => return None,
         })
@@ -1957,6 +1961,7 @@ impl Restorer {
                 _ => bail!("invalid EmptyListInitializer tag {b}"),
             }),
             SnapValue::GlobalInitializer(id) => Value::GlobalInitializer(*id),
+            SnapValue::ListTemplate(t) => Value::ListTemplate(Rc::new(t.clone())),
         })
     }
 
@@ -2281,6 +2286,7 @@ fn restore_heap_into_vm(
                     _ => bail!("invalid assoc EmptyListInitializer {b}"),
                 }),
                 SnapAssocKey::RawGlobalInitializer(id) => Key::GlobalInitializer(*id),
+                SnapAssocKey::RawListTemplate(t) => Key::ListTemplate(Rc::new(t.clone())),
             };
             assoc_pairs.push((key, val));
         }
@@ -3478,6 +3484,45 @@ mod tests {
         let b = restored.call_global_pub(&mut fb, "query_counts", Vec::new()).unwrap();
         assert_eq!(vm.flat(&a).as_ref(), "1:1:0");
         assert_eq!(restored.flat(&b).as_ref(), "1:1:0");
+    }
+
+    #[test]
+    fn list_initializers_survive_snapshots_as_values_and_keys() {
+        let fixture = SnapFixture::build(r#"
+/datum/holder
+    var/list/items = list("key" = list(1, 2))
+    var/list/other = list("key" = list(2, 1))
+var/saved
+var/list/lookup
+/world/New()
+    var/datum/holder/H = new
+    saved = initial(H.items)
+    lookup = list()
+    lookup[saved] = "ok"
+/proc/check()
+    var/datum/holder/H = new
+    return "[saved == initial(H.items)] [saved == initial(H.other)] [lookup[initial(H.items)]]"
+"#);
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("lists.dmsnap");
+        for bytecode in [false, true] {
+            let mut vm = fixture.fresh_vm();
+            vm.vm_enabled = bytecode;
+            vm.boot(&[]).unwrap();
+            save_snapshot(&mut vm, &path, "lists.dme", fixture.fingerprint, Vec::new()).unwrap();
+            let mut restored = fixture.fresh_vm();
+            restored.vm_enabled = bytecode;
+            load_and_restore(&mut restored, &path, &fixture.fingerprint, &[]).unwrap();
+            assert_eq!(
+                crate::replay::compute_world_state_hash(&vm),
+                crate::replay::compute_world_state_hash(&restored)
+            );
+            for world in [&mut vm, &mut restored] {
+                let mut frame = crate::interp::Frame::new(Value::Null, Value::Null);
+                let result = world.call_global_pub(&mut frame, "check", Vec::new()).unwrap();
+                assert_eq!(world.flat(&result).as_ref(), "1 0 ok");
+            }
+        }
     }
 
     #[test]
