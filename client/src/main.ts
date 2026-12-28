@@ -32,7 +32,7 @@ import { applyAppearanceColors, applyColorMatrices, applyColorMatrix, colorMatri
 import { compose, inversePoint, withTransform, type Transform } from './transform.js';
 import {
   RenderRevisions, RenderSurfaceCache, cacheKey, computeOverscanPlanes, drawOpKey, invalidateOpKey, sameDrawOp, sameItems,
-  selectActiveGameColorPlate, filterSources, isGameColorPlate, planeContents, spriteBatchKey, type RenderNode,
+  selectActiveGameColorPlate, filterSources, isGameColorPlate, pairedHudTarget, planeContents, spriteBatchKey, type RenderNode,
 } from './render-cache.js';
 import { drawMultiply } from './blend.js';
 import {
@@ -5012,13 +5012,13 @@ class Game extends InGameShellController {
     const activePlate = selectActiveGameColorPlate(targets, checks, this.masters);
     let found: DrawOp | undefined;
     for (const op of checks) {
-      if (!isGameColorPlate(op.source, targets) || (activePlate !== undefined && targets.get(op.source!) !== activePlate) ||
+      const hud = pairedHudTarget(op.source);
+      if (!hud || !targets.has(hud) || (activePlate !== undefined && targets.get(op.source!) !== activePlate) ||
           !op.abs || op.abs[0] || op.abs[1] || op.px || op.py ||
           op.transform || op.filters?.length || op.clip || op.grid || op.target || op.colors.length ||
           op.group !== undefined || op.blend > 1 || op.alpha !== 1) continue;
       const master = this.masters.get(op.plane);
       if (master?.rt || master?.tr || master?.filters?.length || master?.c || (master?.b ?? 0) > 1) continue;
-      const hud = op.source!.replace('*Game ', '*Non-Game ');
       if (planeOps.get(op.plane)?.some(peer => peer.source === hud)) { found = op; break; }
     }
     this.cachedPhysicalRelay = { scene, key, op: found };
