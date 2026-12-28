@@ -1102,8 +1102,11 @@ impl DmrunApp {
             cmd.arg("--lenient");
         }
         for d in defines {
-            // Keep each value attached to -D so it cannot become a separate server option.
-            cmd.arg(format!("-D{d}"));
+            let s = d.trim();
+            if !s.is_empty() {
+                // Keep each value attached to -D so it cannot become a separate server option.
+                cmd.arg(format!("-D{s}"));
+            }
         }
         cmd.stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
