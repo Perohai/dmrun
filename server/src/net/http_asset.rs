@@ -58,7 +58,7 @@ fn policy(path: &str, version: &str) -> &'static str {
         }
         return "private, no-cache";
     }
-    if path.starts_with("/dist/") || matches!(path, "/" | "/skin" | "/status" | "/meta-batch" | "/rsc-batch") { "no-cache" } else { "public, max-age=86400, stale-while-revalidate=604800" }
+    if path.starts_with("/dist/") || matches!(path, "/" | "/skin" | "/status" | "/meta-batch" | "/rsc-batch" | "/rsc-manifest") { "no-cache" } else { "public, max-age=86400, stale-while-revalidate=604800" }
 }
 
 pub(crate) struct AssetCdn(url::Url);

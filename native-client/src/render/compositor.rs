@@ -1655,6 +1655,7 @@ pub struct WgpuCompositor {
     scratch_checked_sheets: Vec<bool>,
     scratch_need_resolve_ops: Vec<usize>,
     last_assets_rev: u64,
+    last_assets_invalidation_gen: u64,
     last_atlas_evictions: u64,
 
     // Per-view_rev cached flattened static departing-edge atoms (avoids 60-240 Hz re-flattening!)
@@ -2523,6 +2524,11 @@ impl WgpuCompositor {
         //    - Incremental O(unresolved) resolution when `assets_rev` bumped during streaming HTTP downloads!
         if !need_rebuild_ops {
             self.touch_active_atlas_layers();
+        }
+        let assets_inv_gen = assets.invalidation_generation();
+        if assets_inv_gen != self.last_assets_invalidation_gen {
+            self.last_assets_invalidation_gen = assets_inv_gen;
+            self.invalidate_assets();
         }
         let assets_rev = assets.revision();
         let atlas_evictions_before = self.mega_atlas.evictions();
@@ -4246,10 +4252,22 @@ impl WgpuCompositor {
             if state.is_empty() {
                 meta.states.get("")?
             } else {
-                meta.states.get(state)?
+                match meta.states.get(state) {
+                    Some(st) => st,
+                    None => {
+                        assets.maybe_refresh_missing_state(icon, state);
+                        return None;
+                    }
+                }
             }
         } else {
-            lookup_state(meta, state, moving)?
+            match lookup_state(meta, state, moving) {
+                Some(st) => st,
+                None => {
+                    assets.maybe_refresh_missing_state(icon, state);
+                    return None;
+                }
+            }
         };
         let icon_w = meta.width.max(1);
         let icon_h = meta.height.max(1);
@@ -4841,6 +4859,13 @@ impl WgpuCompositor {
                     has_movement_state = entry.meta.states.contains_key(move_key_buf.as_str());
                 }
                 let Some(st) = lookup_state(&entry.meta, &op_state, false) else {
+                    // If this DMI came from persistent disk cache and lacks a non-empty state
+                    // requested by the server, trigger a one-time HTTP refresh before caching
+                    // an empty bake so stale pre-update `.dmi` files self-heal immediately.
+                    if assets.maybe_refresh_missing_state(&op_icon, &op_state) {
+                        let op_group = self.cached_static_ops[cached_op_idx].group;
+                        return (PreparedStaticKind::Empty { group: op_group }, false, None);
+                    }
                     // BYOND missing icon_state on a DMI with declared states draws nothing!
                     let empty_bake = CachedBakedSprite {
                         sheet_idx,

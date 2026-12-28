@@ -1,6 +1,7 @@
 use crate::protocol::{DecodedView, HttpClient, ServerEndpoint, SoundCue, SoundQueryState};
-use crate::scene::assets::DiskCache;
+use crate::scene::assets::{DiskCache, RscManifest, rsc_manifest_path_hash};
 use lru::LruCache;
+use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::f32::consts::PI;
@@ -1920,7 +1921,61 @@ impl CachedSoundEntry {
 
 struct FetchedSound {
     key: String,
+    from_disk: bool,
+    cached_ver: Option<u64>,
     payload: Result<CachedSoundEntry, String>,
+}
+
+/// Thread-safe handle allowing background `/rsc-manifest` sync tasks to publish validated
+/// server resource versions directly to `AudioHost`.
+#[derive(Clone, Default)]
+pub struct AudioManifestHandle {
+    state: Arc<RwLock<AudioManifestState>>,
+}
+
+#[derive(Default)]
+struct AudioManifestState {
+    base_url: Option<String>,
+    generation: u64,
+    manifest: Option<Arc<RscManifest>>,
+    invalidated_hashes: HashSet<u64>,
+}
+
+impl AudioManifestHandle {
+    pub fn apply(&self, base_url: &str, manifest: Arc<RscManifest>) {
+        let mut guard = self.state.write();
+        guard.base_url = Some(base_url.to_string());
+        guard.manifest = Some(manifest);
+        guard.invalidated_hashes.clear();
+        guard.generation = guard.generation.wrapping_add(1);
+    }
+
+    fn expected_ver(&self, base_url: &str, rel_path: &str) -> Option<u64> {
+        let guard = self.state.read();
+        if guard.base_url.as_deref() != Some(base_url) {
+            return None;
+        }
+        let ph = rsc_manifest_path_hash(rel_path);
+        if guard.invalidated_hashes.contains(&ph) {
+            return None;
+        }
+        guard.manifest.as_ref()?.version_for_hash(ph)
+    }
+
+    fn clear_all(&self) {
+        let mut guard = self.state.write();
+        guard.manifest = None;
+        guard.invalidated_hashes.clear();
+        guard.generation = guard.generation.wrapping_add(1);
+    }
+
+    fn invalidate_paths(&self, paths: &[String]) {
+        let mut guard = self.state.write();
+        for p in paths {
+            guard.invalidated_hashes.insert(rsc_manifest_path_hash(p));
+        }
+        guard.generation = guard.generation.wrapping_add(1);
+    }
 }
 
 #[cfg(feature = "audio")]
@@ -2026,7 +2081,10 @@ pub struct AudioHost {
     http: HttpClient,
     http_sem: Arc<Semaphore>,
     disk_cache: Option<Arc<DiskCache>>,
+    rsc_manifest: AudioManifestHandle,
+    last_manifest_gen: u64,
     sound_cache: LruCache<String, CachedSoundEntry>,
+    sound_cache_meta: HashMap<String, (bool, Option<u64>)>,
     sound_cache_bytes: usize,
     in_flight: HashSet<String>,
     failed_files: HashMap<String, Instant>,
@@ -2094,7 +2152,10 @@ impl AudioHost {
             http: HttpClient::new(),
             http_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_AUDIO_HTTP)),
             disk_cache,
+            rsc_manifest: AudioManifestHandle::default(),
+            last_manifest_gen: 0,
             sound_cache: LruCache::new(NonZeroUsize::new(MAX_SOUND_CACHE_ENTRIES).unwrap()),
+            sound_cache_meta: HashMap::new(),
             sound_cache_bytes: 0,
             in_flight: HashSet::new(),
             failed_files: HashMap::new(),
@@ -2120,6 +2181,107 @@ impl AudioHost {
         }
     }
 
+    pub fn manifest_handle(&self) -> AudioManifestHandle {
+        self.rsc_manifest.clone()
+    }
+
+    /// Invalidate specific sound paths (e.g. on `ServerPacket::ReloadAssets`).
+    /// When `paths` is empty, invalidates every cached sound for the active server.
+    pub fn invalidate_paths(&mut self, paths: &[String]) {
+        if paths.is_empty() {
+            self.invalidate_all();
+            return;
+        }
+        self.rsc_manifest.invalidate_paths(paths);
+        for raw in paths {
+            let key = normalize_sound_path(raw);
+            if let Some(prev) = self.sound_cache.pop(&key) {
+                self.sound_cache_bytes = self.sound_cache_bytes.saturating_sub(prev.byte_len());
+            }
+            self.sound_cache_meta.remove(&key);
+            self.failed_files.remove(&key);
+            self.known_durations.remove(&key);
+            if let (Some(dc), Some(base)) = (&self.disk_cache, self.last_http_base.as_deref()) {
+                dc.remove(base, "audio_rsc", &key);
+                dc.remove(base, "audio_cache", &key);
+            }
+        }
+    }
+
+    /// Invalidate all in-memory and active-server disk-cached audio files.
+    pub fn invalidate_all(&mut self) {
+        self.rsc_manifest.clear_all();
+        self.sound_cache.clear();
+        self.sound_cache_meta.clear();
+        self.sound_cache_bytes = 0;
+        self.failed_files.clear();
+        self.known_durations.clear();
+        if let (Some(dc), Some(base)) = (&self.disk_cache, self.last_http_base.as_deref()) {
+            dc.remove_server(base);
+        }
+    }
+
+    /// Clear all in-memory and persistent on-disk audio caches across all servers.
+    pub fn clear_all_caches(&mut self) {
+        self.rsc_manifest.clear_all();
+        self.sound_cache.clear();
+        self.sound_cache_meta.clear();
+        self.sound_cache_bytes = 0;
+        self.failed_files.clear();
+        self.known_durations.clear();
+        if let Some(dc) = &self.disk_cache {
+            dc.clear_all();
+        }
+    }
+
+    fn reconcile_manifest(&mut self) {
+        let (manifest_gen, base, manifest) = {
+            let guard = self.rsc_manifest.state.read();
+            if guard.generation == self.last_manifest_gen {
+                return;
+            }
+            (
+                guard.generation,
+                guard.base_url.clone(),
+                guard.manifest.clone(),
+            )
+        };
+        self.last_manifest_gen = manifest_gen;
+        let (Some(base), Some(manifest)) = (base, manifest) else {
+            return;
+        };
+        if self.last_http_base.as_deref() != Some(base.as_str()) {
+            return;
+        }
+        let mut stale = Vec::new();
+        for (key, (from_disk, cached_ver)) in &mut self.sound_cache_meta {
+            if key.starts_with("cache/") {
+                continue;
+            }
+            let Some(expected) = manifest.version_for(key) else {
+                continue;
+            };
+            if *cached_ver == Some(expected) {
+                continue;
+            }
+            if !*from_disk && cached_ver.is_none() {
+                *cached_ver = Some(expected);
+            } else {
+                stale.push(key.clone());
+            }
+        }
+        for key in stale {
+            if let Some(prev) = self.sound_cache.pop(&key) {
+                self.sound_cache_bytes = self.sound_cache_bytes.saturating_sub(prev.byte_len());
+            }
+            self.sound_cache_meta.remove(&key);
+            self.failed_files.remove(&key);
+            if let Some(dc) = &self.disk_cache {
+                dc.remove(&base, "audio_rsc", &key);
+            }
+        }
+    }
+
     /// Attach the connected DMRun server endpoint and Tokio runtime so incoming `SoundCue`
     /// packets automatically fetch `/rsc/<file>` asynchronously (checking persistent disk cache
     /// first) and play through `rodio`.
@@ -2130,8 +2292,10 @@ impl AudioHost {
             .is_some_and(|prev| prev != endpoint.http_base);
         if changed {
             self.sound_cache.clear();
+            self.sound_cache_meta.clear();
             self.sound_cache_bytes = 0;
             self.known_durations.clear();
+            self.rsc_manifest.clear_all();
         }
         if let Some(dc) = &self.disk_cache {
             dc.maybe_schedule_prune(rt, true);
@@ -2314,9 +2478,10 @@ impl AudioHost {
             self.sound_cache_bytes = self.sound_cache_bytes.saturating_sub(prev.byte_len());
         }
         while self.sound_cache_bytes.saturating_add(len) > MAX_SOUND_CACHE_BYTES {
-            let Some((_, evicted)) = self.sound_cache.pop_lru() else {
+            let Some((evicted_key, evicted)) = self.sound_cache.pop_lru() else {
                 break;
             };
+            self.sound_cache_meta.remove(&evicted_key);
             self.sound_cache_bytes = self.sound_cache_bytes.saturating_sub(evicted.byte_len());
         }
         if let Some((_, evicted)) = self.sound_cache.push(key, entry.clone()) {
@@ -2354,6 +2519,7 @@ impl AudioHost {
             let tx = self.fetch_tx.clone();
             let sem = Arc::clone(&self.http_sem);
             let disk = self.disk_cache.clone();
+            let manifest_handle = self.rsc_manifest.clone();
             let rt_handle = rt.clone();
             rt.spawn(async move {
                 let (is_cache_ep, cache_subpath) = match key.strip_prefix("cache/") {
@@ -2361,6 +2527,11 @@ impl AudioHost {
                     None => (false, key.clone()),
                 };
                 let disk_kind = if is_cache_ep { "audio_cache" } else { "audio_rsc" };
+                let expected_ver = if is_cache_ep {
+                    None
+                } else {
+                    manifest_handle.expected_ver(&ep.http_base, &cache_subpath)
+                };
 
                 // 1. Check persistent on-disk audio cache and decode short SFX off-thread before
                 //    acquiring an HTTP concurrency permit.
@@ -2368,13 +2539,18 @@ impl AudioHost {
                     let base = ep.http_base.clone();
                     let sub = cache_subpath.clone();
                     let key_disk = key.clone();
-                    if let Ok(Some(payload)) = tokio::task::spawn_blocking(move || {
-                        dc.get(&base, disk_kind, &sub, is_cache_ep)
-                            .map(|bytes| prepare_fetched_entry(&key_disk, bytes))
+                    if let Ok(Some((payload, cached_ver))) = tokio::task::spawn_blocking(move || {
+                        dc.get_with_version(&base, disk_kind, &sub, is_cache_ep, expected_ver)
+                            .map(|(bytes, ver)| (prepare_fetched_entry(&key_disk, bytes), ver))
                     })
                     .await
                     {
-                        let _ = tx.send(FetchedSound { key, payload });
+                        let _ = tx.send(FetchedSound {
+                            key,
+                            from_disk: true,
+                            cached_ver,
+                            payload,
+                        });
                         return;
                     }
                 }
@@ -2391,13 +2567,30 @@ impl AudioHost {
                     } else {
                         http.fetch_audio(&ep, &key)
                     };
+                    let write_ver = if is_cache_ep {
+                        None
+                    } else {
+                        manifest_handle.expected_ver(&ep.http_base, &cache_subpath)
+                    };
                     if let (Ok(raw), Some(dc)) = (bytes.as_ref(), disk.as_ref()) {
-                        if dc.put(&ep.http_base, disk_kind, &cache_subpath, is_cache_ep, raw) {
+                        if dc.put_with_version(
+                            &ep.http_base,
+                            disk_kind,
+                            &cache_subpath,
+                            is_cache_ep,
+                            write_ver,
+                            raw,
+                        ) {
                             dc.maybe_schedule_prune(&rt_handle, false);
                         }
                     }
                     let payload = bytes.and_then(|raw| prepare_fetched_entry(&key, raw));
-                    let _ = tx.send(FetchedSound { key, payload });
+                    let _ = tx.send(FetchedSound {
+                        key,
+                        from_disk: false,
+                        cached_ver: write_ver,
+                        payload,
+                    });
                 });
             });
         }
@@ -2483,6 +2676,7 @@ impl AudioHost {
     /// cache entries in our 48 MiB unified LRU cache, start playback for still-live pending cues,
     /// and advance finished channels into their queued `wait` successors.
     pub fn poll_playback(&mut self, mixer: &AudioMixerConfig) {
+        self.reconcile_manifest();
         self.step_focus_gain_ramp(mixer);
         #[cfg(feature = "audio")]
         self.poll_output(mixer, Instant::now());
@@ -2491,6 +2685,8 @@ impl AudioHost {
             let queued = self.pending_cues.remove(&fetched.key).unwrap_or_default();
             match fetched.payload {
                 Ok(entry) => {
+                    self.sound_cache_meta
+                        .insert(fetched.key.clone(), (fetched.from_disk, fetched.cached_ver));
                     let cached = self.insert_cache_entry(fetched.key.clone(), entry);
                     for pending in queued {
                         if self.channel_seq.get(&pending.chan_id) != Some(&pending.seq) {

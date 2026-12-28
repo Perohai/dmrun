@@ -716,6 +716,7 @@ struct BridgeShared {
     cache_dir: PathBuf,
     remote_server_url: RwLock<Option<String>>,
     cache_scope: RwLock<Option<String>>,
+    rsc_manifest: RwLock<Option<(String, Arc<crate::scene::RscManifest>)>>,
     studio_upstream: RwLock<Option<StudioUpstream>>,
     memory_assets: RwLock<MemoryAssetCache>,
     pending_disk_writes: RwLock<PendingDiskCache>,
@@ -1248,6 +1249,7 @@ impl UiBridgeServer {
             cache_dir,
             remote_server_url: RwLock::new(remote_norm),
             cache_scope: RwLock::new(None),
+            rsc_manifest: RwLock::new(None),
             studio_upstream: RwLock::new(None),
             memory_assets: RwLock::new(MemoryAssetCache::new(MAX_MEMORY_ASSETS_BYTES)),
             pending_disk_writes: RwLock::new(PendingDiskCache::default()),
@@ -1771,8 +1773,38 @@ impl UiBridgeHandle {
         self.shared.memory_assets.write().clear();
         self.shared.pending_disk_writes.write().clear();
         *self.shared.cache_scope.write() = None;
+        *self.shared.rsc_manifest.write() = None;
         *self.shared.remote_server_url.write() = norm.clone();
         self.shared.storage.write().switch_server(norm.as_deref());
+    }
+
+    /// Return a thread-safe handle for publishing validated `/rsc-manifest` tables to the
+    /// WebView asset proxy cache from background tasks.
+    pub fn manifest_handle(&self) -> UiBridgeManifestHandle {
+        UiBridgeManifestHandle {
+            shared: Arc::clone(&self.shared),
+        }
+    }
+
+    /// Clear all in-memory and persistent on-disk WebView proxy asset caches across all servers.
+    pub fn clear_all_disk_cache(&self) {
+        self.shared.memory_assets.write().clear();
+        self.shared.pending_disk_writes.write().clear();
+        *self.shared.rsc_manifest.write() = None;
+        self.shared.disk_write_gen.fetch_add(1, Ordering::AcqRel);
+        let _publish_guard = self.shared.disk_publish.write();
+        self.shared.disk_index.write().clear();
+        self.shared.created_cache_dirs.lock().clear();
+        if let Ok(entries) = std::fs::read_dir(&self.shared.cache_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    let _ = std::fs::remove_dir_all(&path);
+                } else {
+                    let _ = std::fs::remove_file(&path);
+                }
+            }
+        }
     }
 
     /// Register or clear the upstream DMRun Studio server proxied at `/studio-proxy/*` and
@@ -1807,6 +1839,9 @@ impl UiBridgeHandle {
     }
 
     pub fn invalidate_cached_assets(&self, paths: &[String]) {
+        if paths.is_empty() {
+            *self.shared.rsc_manifest.write() = None;
+        }
         self.shared.invalidate_paths(paths);
     }
 
@@ -2661,9 +2696,38 @@ async fn handle_proxy_request(
     };
 
     // Immutable assets (`/rsc/`, `/rgba/`, `/meta/`, `/font/`, and content-hashed `/cache/`)
-    // hit disk cache immediately with zero network round-trip. Unhashed `/cache/<scope>/...`
-    // assets (such as `loading_screen.gif`) revalidate via `If-None-Match` so title-screen
-    // updates across startup/rounds never stay stale while still avoiding large re-downloads.
+    // hit disk cache immediately with zero network round-trip — except `/rsc/`, `/meta/`, `/rgba/`,
+    // and `/font/` entries are verified against the active `/rsc-manifest` version tag so updated
+    // sprites/fonts automatically refresh across offline server updates. Unhashed `/cache/<scope>/...`
+    // assets (such as `loading_screen.gif`) revalidate via `If-None-Match`.
+    let rsc_manifest_tag: Option<String> = if !mutable_cache {
+        remote_base.as_deref().and_then(|base| {
+            let rel = extract_rsc_rel_path(&decoded_path)?;
+            let guard = shared.rsc_manifest.read();
+            let (m_base, manifest) = guard.as_ref()?;
+            if m_base != base {
+                return None;
+            }
+            manifest
+                .version_for(rel)
+                .map(|ver| format!("dmrm:{ver:016x}"))
+        })
+    } else {
+        None
+    };
+
+    let disk_entry = if let (Some(expected_tag), Some((_, stored_etag, _))) =
+        (rsc_manifest_tag.as_deref(), disk_entry.as_ref())
+    {
+        if stored_etag.as_deref() == Some(expected_tag) {
+            disk_entry
+        } else {
+            None
+        }
+    } else {
+        disk_entry
+    };
+
     if !mutable_cache {
         if let Some((content_type, _etag, bytes)) = disk_entry {
             let mime = refine_image_content_type(&content_type, &bytes);
@@ -2723,7 +2787,11 @@ async fn handle_proxy_request(
                 .then(|| infer_sec_fetch_dest(&decoded_path).map(str::to_owned))
                 .flatten()
         });
-    let if_none_match = disk_entry.as_ref().and_then(|(_, etag, _)| etag.clone());
+    let if_none_match = disk_entry.as_ref().and_then(|(_, etag, _)| {
+        etag.as_deref()
+            .filter(|e| !e.starts_with("dmrm:"))
+            .map(str::to_owned)
+    });
 
     // If an unscoped `/cache/<alias>` misses with 404 (e.g. `browse()` raced ahead of
     // `cache_scope` on the client), transparently retry `/cache/<scope>/<alias>` when
@@ -2835,7 +2903,7 @@ async fn handle_proxy_request(
             shared.schedule_async_disk_cache_write(
                 disk_cache_key,
                 mime.clone(),
-                fetched.etag,
+                rsc_manifest_tag.or(fetched.etag),
                 Arc::clone(&body_arc),
             );
         }
@@ -4164,6 +4232,38 @@ fn sniff_image_content_type(body: &[u8]) -> Option<&'static str> {
     }
     if body.len() >= 12 && body.starts_with(b"RIFF") && &body[8..12] == b"WEBP" {
         return Some("image/webp");
+    }
+    None
+}
+
+/// Thread-safe handle allowing background `/rsc-manifest` sync tasks to publish validated
+/// server resource versions directly to `UiBridgeServer`'s asset proxy cache.
+#[derive(Clone)]
+pub struct UiBridgeManifestHandle {
+    shared: Arc<BridgeShared>,
+}
+
+impl UiBridgeManifestHandle {
+    pub fn apply(&self, base_url: &str, manifest: Arc<crate::scene::RscManifest>) {
+        let Some(norm) = normalize_remote_base_url(base_url) else {
+            return;
+        };
+        if self.shared.remote_server_url.read().as_deref() != Some(norm.as_str()) {
+            return;
+        }
+        *self.shared.rsc_manifest.write() = Some((norm, manifest));
+    }
+}
+
+fn extract_rsc_rel_path(decoded_path: &str) -> Option<&str> {
+    let trimmed = decoded_path.split('?').next().unwrap_or(decoded_path);
+    for prefix in ["/rsc/", "/meta/", "/rgba/", "/font/"] {
+        if let Some(rest) = trimmed.strip_prefix(prefix) {
+            let rel = rest.trim_start_matches('/');
+            if !rel.is_empty() {
+                return Some(rel);
+            }
+        }
     }
     None
 }

@@ -14,6 +14,7 @@ pub struct SettingsDrawerOutcome {
     pub changed: bool,
     pub animating: bool,
     pub register_protocol: bool,
+    pub clear_asset_cache: bool,
 }
 
 /// Slide-over Glassmorphic Settings & Telemetry Drawer state.
@@ -115,11 +116,13 @@ impl SettingsDrawerState {
                 changed: false,
                 animating,
                 register_protocol: false,
+                clear_asset_cache: false,
             };
         }
 
         let mut changed = false;
         let mut register_protocol = false;
+        let mut clear_asset_cache = false;
         let cur_locale = *locale;
         let drawer_w = ctx.screen_rect().width().min(396.0);
         let screen = ctx.screen_rect();
@@ -253,6 +256,19 @@ impl SettingsDrawerState {
                                             .clicked()
                                         {
                                             register_protocol = true;
+                                        }
+                                        if ui
+                                            .button(locale.tr(
+                                                "清除本地资源缓存",
+                                                "Clear Resource Cache",
+                                            ))
+                                            .on_hover_text(locale.tr(
+                                                "清除本地磁盘缓存的贴图、字体与音频资源并重新从服务器拉取，可用于排查贴图异常或陈旧缓存。",
+                                                "Clear cached sprites, fonts, and audio on disk and re-fetch fresh assets from the server.",
+                                            ))
+                                            .clicked()
+                                        {
+                                            clear_asset_cache = true;
                                         }
                                         changed |= settings_checkbox(
                                             ui,
@@ -756,6 +772,7 @@ impl SettingsDrawerState {
             changed,
             animating,
             register_protocol,
+            clear_asset_cache,
         }
     }
 

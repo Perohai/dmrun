@@ -44,6 +44,8 @@ fn failed_fetch_skips_queued_duplicates_without_poisoning_the_session() {
     host.fetch_tx
         .send(FetchedSound {
             key: "first.wav".into(),
+            from_disk: false,
+            cached_ver: None,
             payload: Err("offline".into()),
         })
         .unwrap();
@@ -61,6 +63,8 @@ fn failed_fetch_skips_queued_duplicates_without_poisoning_the_session() {
         previous
             .send(FetchedSound {
                 key: "first.wav".into(),
+                from_disk: false,
+                cached_ver: None,
                 payload: Err("late".into())
             })
             .is_err()

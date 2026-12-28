@@ -117,6 +117,7 @@ export interface SettingsOverlayCallbacks {
   onUpdateSettings: (patch: Record<string, unknown>) => void;
   onSetTelemetryStream: (enabled: boolean) => void;
   onRegisterProtocol?: () => void;
+  onClearAssetCache?: () => void;
   onSaveSsoProviders: (providers: SsoProviderConfig[]) => void;
   onSaveDirectoryMirrors: (mirrors: string[], restoreDefaults?: boolean) => void;
   onCheckUpdate?: () => void;
@@ -178,6 +179,8 @@ const COPY = {
     systemGeneral: '系统与常规',
     registerProtocol: '注册 dmrun:// 协议',
     tipRegisterProtocol: '在操作系统中注册 dmrun:// 与 dmruns:// 深度链接，点击网页服务器链接可直接唤起桌面客户端。',
+    clearAssetCache: '清除本地资源缓存',
+    tipClearAssetCache: '清除本地磁盘缓存的贴图、字体与音频资源并重新从服务器拉取，可用于排查贴图隐身或陈旧缓存。',
     developerMode: '开发者模式',
     tipDeveloperMode: '开启后显示实时空间声学遥测、音频与 TGUI 后端信息、显卡与 Mega-Atlas 硬件性能诊断面板。',
     rendererQuality: '渲染与网络',
@@ -378,6 +381,8 @@ const COPY = {
     systemGeneral: 'System & General',
     registerProtocol: 'Register dmrun:// Protocol',
     tipRegisterProtocol: 'Register dmrun:// and dmruns:// OS URL handlers so web server links open directly in the desktop client.',
+    clearAssetCache: 'Clear Resource Cache',
+    tipClearAssetCache: 'Clear cached sprites, fonts, and audio on disk and re-fetch fresh assets from the server.',
     developerMode: 'Developer Mode',
     tipDeveloperMode: 'Show internal diagnostics including live spatial acoustics telemetry, audio/TGUI backend info, and GPU & Mega-Atlas metrics.',
     rendererQuality: 'Renderer & Network',
@@ -578,6 +583,8 @@ const COPY = {
     systemGeneral: '系統與一般',
     registerProtocol: '註冊 dmrun:// 協定',
     tipRegisterProtocol: '在作業系統中註冊 dmrun:// 與 dmruns:// 深度連結，點擊網頁伺服器連結即可直接喚起桌面用戶端。',
+    clearAssetCache: '清除本機資源快取',
+    tipClearAssetCache: '清除本機磁碟快取的貼圖、字型與音訊資源並重新從伺服器拉取，可用於排除貼圖異常或舊快取。',
     developerMode: '開發者模式',
     tipDeveloperMode: '開啟後顯示即時空間聲學遙測、音訊與 TGUI 後端資訊、顯示卡與 Mega-Atlas 硬體效能診斷面板。',
     rendererQuality: '算繪與網路',
@@ -778,6 +785,8 @@ const COPY = {
     systemGeneral: 'システムと一般',
     registerProtocol: 'dmrun:// プロトコル登録',
     tipRegisterProtocol: 'OS に dmrun:// と dmruns:// の URL ハンドラを登録し、Web のサーバーリンクから直接クライアントを起動できるようにします。',
+    clearAssetCache: 'ローカルリソースキャッシュを削除',
+    tipClearAssetCache: 'ディスクにキャッシュされたスプライト・フォント・音声を削除し、サーバーから再取得します。',
     developerMode: '開発者モード',
     tipDeveloperMode: 'リアルタイム空間音響テレメトリ、オーディオ／TGUI バックエンド情報、GPU と Mega-Atlas の診断パネルを表示します。',
     rendererQuality: 'レンダリングと通信',
@@ -978,6 +987,8 @@ const COPY = {
     systemGeneral: '시스템 및 일반',
     registerProtocol: 'dmrun:// 프로토콜 등록',
     tipRegisterProtocol: '운영체제에 dmrun:// 및 dmruns:// URL 핸들러를 등록해 웹 링크로 데스크톱 클라이언트를 바로 실행합니다.',
+    clearAssetCache: '로컬 리소스 캐시 지우기',
+    tipClearAssetCache: '디스크에 캐시된 스프라이트·글꼴·오디오를 삭제하고 서버에서 새로 불러옵니다.',
     developerMode: '개발자 모드',
     tipDeveloperMode: '실시간 공간 음향 텔레메트리, 오디오/TGUI 백엔드 정보, GPU 및 Mega-Atlas 성능 진단 패널을 표시합니다.',
     rendererQuality: '렌더링 및 네트워크',
@@ -1178,6 +1189,8 @@ const COPY = {
     systemGeneral: 'Система и общие',
     registerProtocol: 'Зарегистрировать dmrun://',
     tipRegisterProtocol: 'Зарегистрировать обработчики dmrun:// и dmruns:// в ОС, чтобы ссылки серверов открывались прямо в клиенте.',
+    clearAssetCache: 'Очистить кэш ресурсов',
+    tipClearAssetCache: 'Удалить локальный кэш спрайтов, шрифтов и аудио на диске и заново загрузить их с сервера.',
     developerMode: 'Режим разработчика',
     tipDeveloperMode: 'Показать диагностику: живую пространственную акустику, аудио/TGUI бэкенды, GPU и статистику Mega-Atlas.',
     rendererQuality: 'Рендер и сеть',
@@ -1378,6 +1391,8 @@ const COPY = {
     systemGeneral: 'Sistema y general',
     registerProtocol: 'Registrar protocolo dmrun://',
     tipRegisterProtocol: 'Registra dmrun:// y dmruns:// en el sistema para abrir enlaces de servidores directamente en el cliente de escritorio.',
+    clearAssetCache: 'Limpiar caché de recursos',
+    tipClearAssetCache: 'Elimina la caché local de sprites, fuentes y audio en disco y vuelve a descargarlos del servidor.',
     developerMode: 'Modo desarrollador',
     tipDeveloperMode: 'Muestra diagnósticos internos: telemetría acústica espacial, backends de audio/TGUI y métricas de GPU y Mega-Atlas.',
     rendererQuality: 'Renderizado y red',
@@ -2733,6 +2748,19 @@ export class SettingsOverlay {
       regBtn.addEventListener('click', () => this.callbacks.onRegisterProtocol?.());
       regRow.append(regBtn);
       card.append(regRow);
+    }
+
+    if (this.callbacks.onClearAssetCache) {
+      const cacheRow = this.el('div', 'dm-form-row');
+      const cacheBtn = this.attachTooltip(
+        this.el('button', 'dm-setting-btn', this.t('clearAssetCache')),
+        this.t('tipClearAssetCache'),
+      );
+      cacheBtn.id = 'dm-opt-clear-asset-cache';
+      cacheBtn.type = 'button';
+      cacheBtn.addEventListener('click', () => this.callbacks.onClearAssetCache?.());
+      cacheRow.append(cacheBtn);
+      card.append(cacheRow);
     }
 
     card.append(

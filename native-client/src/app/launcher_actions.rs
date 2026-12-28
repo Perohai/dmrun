@@ -1844,6 +1844,18 @@ impl DmrunApp {
                 }
                 true
             }
+            "clear_asset_cache" => {
+                self.clear_local_asset_caches();
+                self.emit_toast(
+                    locale.tr(
+                        "已清除本地资源缓存，正在重新加载最新资源。",
+                        "Cleared local resource cache; reloading fresh assets.",
+                    ),
+                    ToastSeverity::Success,
+                    4.5,
+                );
+                true
+            }
             _ => false,
         }
     }

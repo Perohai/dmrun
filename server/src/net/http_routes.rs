@@ -409,6 +409,10 @@ impl ClientAssets {
             respond_batch(req, rsc_root, url == "/meta-batch", tile_dir);
             return;
         }
+        if url == "/rsc-manifest" {
+            respond_rsc_manifest(req, rsc_root);
+            return;
+        }
         if let Some(rest) = url.strip_prefix("/rsc/") {
             let rel = path_decode(rest);
             let resource = game_resource(rsc_root, &rel);
@@ -1027,6 +1031,114 @@ mod tests {
             panic!("expected 404 when requesting non-media .txt over /rsc/");
         };
         crate::prompt_upload::unregister_token(txt_id, &txt_tok);
+
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn rsc_manifest_tracks_media_versions_supports_304_and_invalidates_on_reload() {
+        let dir = tempfile::tempdir().unwrap();
+        let client_dir = dir.path().join("client");
+        let rsc_root = dir.path().join("game");
+        std::fs::create_dir_all(&client_dir).unwrap();
+        std::fs::create_dir_all(rsc_root.join("icons/obj")).unwrap();
+        std::fs::create_dir_all(rsc_root.join("sound")).unwrap();
+        std::fs::create_dir_all(rsc_root.join("data/logs")).unwrap();
+
+        let stamp_path = rsc_root.join("icons/obj/bureaucracy.dmi");
+        let sound_path = rsc_root.join("sound/stamp.ogg");
+        let secret_path = rsc_root.join("config.txt");
+        let log_png = rsc_root.join("data/logs/ignored.png");
+        std::fs::write(&stamp_path, b"v1-dmi-bytes").unwrap();
+        std::fs::write(&sound_path, b"v1-ogg-bytes").unwrap();
+        std::fs::write(&secret_path, b"db_password=123").unwrap();
+        std::fs::write(&log_png, b"runtime-log-image").unwrap();
+
+        let assets = ClientAssets {
+            tile_dir: None,
+            client_dir,
+            skin: String::new(),
+            status: ServerStatus::default(),
+            cdn: None,
+            admin: None,
+            branding: ServerBranding::default(),
+        };
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let addr = server.server_addr().to_ip().unwrap();
+        let root_for_srv = rsc_root.clone();
+        let worker = thread::spawn(move || {
+            for _ in 0..4 {
+                let req = server.recv().unwrap();
+                let url = req.url().split('?').next().unwrap_or("").to_string();
+                assets.respond(req, &url, &root_for_srv);
+            }
+        });
+
+        let parse_manifest = |bytes: &[u8]| -> std::collections::HashMap<u64, u64> {
+            assert!(bytes.len() >= 12);
+            assert_eq!(&bytes[0..4], b"DMRM");
+            assert_eq!(u16::from_le_bytes(bytes[4..6].try_into().unwrap()), 1);
+            let count = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
+            assert_eq!(bytes.len(), 12 + count * 16);
+            let mut map = std::collections::HashMap::with_capacity(count);
+            for i in 0..count {
+                let off = 12 + i * 16;
+                let ph = u64::from_le_bytes(bytes[off..off + 8].try_into().unwrap());
+                let vh = u64::from_le_bytes(bytes[off + 8..off + 16].try_into().unwrap());
+                map.insert(ph, vh);
+            }
+            map
+        };
+
+        let base = format!("http://{addr}");
+        let agent = ureq::AgentBuilder::new().build();
+
+        // 1. Initial GET returns 200 with ETag, no-cache, and only media files outside data/.
+        let r1 = agent.get(&format!("{base}/rsc-manifest")).call().unwrap();
+        assert_eq!(r1.status(), 200);
+        assert_eq!(r1.header("Content-Type"), Some("application/vnd.dmrun.rsc-manifest"));
+        assert_eq!(r1.header("Cache-Control"), Some("no-cache"));
+        let etag1 = r1.header("ETag").expect("manifest ETag").to_string();
+        let mut body1 = Vec::new();
+        r1.into_reader().read_to_end(&mut body1).unwrap();
+        let map1 = parse_manifest(&body1);
+        let stamp_hash = rsc_manifest_path_hash("icons/obj/bureaucracy.dmi");
+        let sound_hash = rsc_manifest_path_hash("sound/stamp.ogg");
+        assert_eq!(map1.len(), 2);
+        assert!(map1.contains_key(&stamp_hash));
+        assert!(map1.contains_key(&sound_hash));
+        assert!(!map1.contains_key(&rsc_manifest_path_hash("config.txt")));
+        assert!(!map1.contains_key(&rsc_manifest_path_hash("data/logs/ignored.png")));
+
+        // 2. Conditional GET with matching ETag returns 304 Not Modified.
+        let r2 = agent
+            .get(&format!("{base}/rsc-manifest"))
+            .set("If-None-Match", &etag1)
+            .call()
+            .unwrap();
+        assert_eq!(r2.status(), 304);
+
+        // 3. Modifying the DMI + calling invalidate_assets() changes ONLY its version hash & ETag.
+        std::fs::write(&stamp_path, b"v2-updated-dmi-with-stamp-ntc").unwrap();
+        invalidate_assets();
+        let r3 = agent
+            .get(&format!("{base}/rsc-manifest"))
+            .set("If-None-Match", &etag1)
+            .call()
+            .unwrap();
+        assert_eq!(r3.status(), 200);
+        let etag3 = r3.header("ETag").expect("updated ETag").to_string();
+        assert_ne!(etag3, etag1);
+        let mut body3 = Vec::new();
+        r3.into_reader().read_to_end(&mut body3).unwrap();
+        let map3 = parse_manifest(&body3);
+        assert_ne!(map3[&stamp_hash], map1[&stamp_hash]);
+        assert_eq!(map3[&sound_hash], map1[&sound_hash]);
+
+        // 4. POST is rejected with 405 Method Not Allowed.
+        let Err(ureq::Error::Status(405, _)) = agent.post(&format!("{base}/rsc-manifest")).call() else {
+            panic!("expected 405 for POST /rsc-manifest");
+        };
 
         worker.join().unwrap();
     }

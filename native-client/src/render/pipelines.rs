@@ -1274,6 +1274,7 @@ impl WgpuCompositor {
             scratch_checked_sheets: Vec::with_capacity(512),
             scratch_need_resolve_ops: Vec::with_capacity(64),
             last_assets_rev: 0,
+            last_assets_invalidation_gen: 0,
             last_atlas_evictions: 0,
             cached_departing_key: None,
             cached_departing_assets_rev: 0,

@@ -720,6 +720,9 @@ export class NativeShell extends InGameShellController {
         onRegisterProtocol: () => {
           this.send({ t: 'native_action', action: 'register_protocol' });
         },
+        onClearAssetCache: () => {
+          this.send({ t: 'native_action', action: 'clear_asset_cache' });
+        },
         onSaveSsoProviders: (providers) => {
           this.launcher?.applySettingsState({ ssoProviders: providers });
           this.send({ t: 'native_action', action: 'save_sso_providers', payload: { providers } });

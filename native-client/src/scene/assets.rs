@@ -1,3 +1,4 @@
+use crate::protocol::http::RscManifestFetch;
 use crate::protocol::{HttpClient, ServerEndpoint};
 use crate::render::maptext::parse_skin_font_faces;
 use crate::scene::dmi::{DmiMetadata, parse_dmi_from_png};
@@ -5,6 +6,7 @@ use lru::LruCache;
 use parking_lot::{Mutex, RwLock};
 use ring::digest::{SHA256, digest};
 use serde_json::Value;
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::num::NonZeroUsize;
@@ -42,6 +44,105 @@ const DISK_PRUNE_WRITE_THRESHOLD_BYTES: u64 = 32 * 1024 * 1024;
 const STALE_TMP_MAX_AGE: Duration = Duration::from_secs(600);
 
 static TMP_WRITE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Magic header for version-tagged `/rsc/` entries stored inside `DiskCache`.
+/// Format: `[DISK_CACHE_VER_MAGIC: 8B][ver_hash_le: 8B][raw_payload...]`.
+/// Legacy untagged `.bin` files have `cached_ver = None` and auto-refresh once a server
+/// provides a matching `/rsc-manifest` version entry.
+const DISK_CACHE_VER_MAGIC: &[u8; 8] = b"DMRCV1\0\0";
+
+/// Binary `/rsc-manifest` header magic (`DMRM`) and wire version (`1`).
+pub const RSC_MANIFEST_MAGIC: &[u8; 4] = b"DMRM";
+pub const RSC_MANIFEST_VERSION: u16 = 1;
+
+/// Deterministic 64-bit resource path hash matching the DMRun server's `/rsc-manifest` table.
+pub fn rsc_manifest_path_hash(raw_path: &str) -> u64 {
+    let norm = normalize_cache_path(raw_path).to_ascii_lowercase();
+    let d = digest(&SHA256, norm.as_bytes());
+    u64::from_le_bytes(d.as_ref()[..8].try_into().unwrap())
+}
+
+/// Parsed server `/rsc-manifest` mapping `rsc_manifest_path_hash(rel_path) -> version_hash`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RscManifest {
+    versions: HashMap<u64, u64>,
+}
+
+impl RscManifest {
+    pub fn parse(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() < 12 || &bytes[0..4] != RSC_MANIFEST_MAGIC {
+            return None;
+        }
+        let version = u16::from_le_bytes(bytes[4..6].try_into().ok()?);
+        if version != RSC_MANIFEST_VERSION {
+            return None;
+        }
+        let count = u32::from_le_bytes(bytes[8..12].try_into().ok()?) as usize;
+        let expected_len = 12usize.checked_add(count.checked_mul(16)?)?;
+        if bytes.len() != expected_len {
+            return None;
+        }
+        let mut versions = HashMap::with_capacity(count);
+        for i in 0..count {
+            let off = 12 + i * 16;
+            let ph = u64::from_le_bytes(bytes[off..off + 8].try_into().ok()?);
+            let vh = u64::from_le_bytes(bytes[off + 8..off + 16].try_into().ok()?);
+            if vh != 0 {
+                versions.insert(ph, vh);
+            }
+        }
+        Some(Self { versions })
+    }
+
+    pub fn version_for(&self, raw_path: &str) -> Option<u64> {
+        self.versions.get(&rsc_manifest_path_hash(raw_path)).copied()
+    }
+
+    pub fn version_for_hash(&self, path_hash: u64) -> Option<u64> {
+        self.versions.get(&path_hash).copied()
+    }
+
+    pub fn len(&self) -> usize {
+        self.versions.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.versions.is_empty()
+    }
+
+    #[cfg(test)]
+    pub fn from_entries(entries: &[(&str, u64)]) -> Self {
+        let mut versions = HashMap::with_capacity(entries.len());
+        for &(path, ver) in entries {
+            if ver != 0 {
+                versions.insert(rsc_manifest_path_hash(path), ver);
+            }
+        }
+        Self { versions }
+    }
+}
+
+fn encode_disk_payload(ver: Option<u64>, bytes: &[u8]) -> Cow<'_, [u8]> {
+    let tag = ver.filter(|&v| v != 0);
+    if tag.is_none() && !bytes.starts_with(DISK_CACHE_VER_MAGIC) {
+        return Cow::Borrowed(bytes);
+    }
+    let mut out = Vec::with_capacity(16 + bytes.len());
+    out.extend_from_slice(DISK_CACHE_VER_MAGIC);
+    out.extend_from_slice(&tag.unwrap_or(0).to_le_bytes());
+    out.extend_from_slice(bytes);
+    Cow::Owned(out)
+}
+
+fn decode_disk_payload(mut raw: Vec<u8>) -> (Option<u64>, Vec<u8>) {
+    if raw.len() >= 16 && &raw[..8] == DISK_CACHE_VER_MAGIC {
+        let v = u64::from_le_bytes(raw[8..16].try_into().unwrap());
+        raw.drain(..16);
+        ((v != 0).then_some(v), raw)
+    } else {
+        (None, raw)
+    }
+}
 
 fn sha256_hex(data: &[u8]) -> String {
     let d = digest(&SHA256, data);
@@ -219,6 +320,7 @@ impl DiskCache {
         DISK_PRUNE_WRITE_THRESHOLD_BYTES.min((self.max_bytes / 4).max(4096))
     }
 
+    #[cfg(test)]
     pub(crate) fn get(
         &self,
         base_url: &str,
@@ -226,26 +328,72 @@ impl DiskCache {
         raw_path: &str,
         is_cache_endpoint: bool,
     ) -> Option<Vec<u8>> {
+        self.get_with_version(base_url, kind, raw_path, is_cache_endpoint, None)
+            .map(|(bytes, _)| bytes)
+    }
+
+    /// Read a cached payload and validate its embedded `/rsc-manifest` version tag when
+    /// `expected_ver` is known for a non-content-addressed `/rsc/` entry.
+    ///
+    /// Legacy untagged `.bin` files (`cached_ver == None`) are rejected as stale when
+    /// `expected_ver` is `Some(_)`, triggering a one-time refresh from the server while
+    /// remaining readable against legacy servers that do not expose `/rsc-manifest`.
+    pub(crate) fn get_with_version(
+        &self,
+        base_url: &str,
+        kind: &str,
+        raw_path: &str,
+        is_cache_endpoint: bool,
+        expected_ver: Option<u64>,
+    ) -> Option<(Vec<u8>, Option<u64>)> {
         if !Self::is_cacheable(is_cache_endpoint, raw_path) {
             return None;
         }
         let path = self.entry_path(base_url, kind, raw_path);
-        let bytes = fs::read(&path).ok()?;
-        if bytes.is_empty() {
+        let raw = fs::read(&path).ok()?;
+        if raw.is_empty() {
             let _ = fs::remove_file(&path);
             return None;
         }
-        Some(bytes)
+        let (cached_ver, payload) = decode_disk_payload(raw);
+        if payload.is_empty() {
+            let _ = fs::remove_file(&path);
+            return None;
+        }
+        if !is_cache_endpoint {
+            if let Some(exp) = expected_ver.filter(|&v| v != 0) {
+                if cached_ver != Some(exp) {
+                    let _ = fs::remove_file(&path);
+                    return None;
+                }
+            }
+        }
+        Some((payload, cached_ver))
     }
 
     /// Persist raw bytes atomically. Returns `true` when cumulative writes crossed the
     /// lazy-prune threshold and a background prune should be scheduled.
+    #[cfg(test)]
     pub(crate) fn put(
         &self,
         base_url: &str,
         kind: &str,
         raw_path: &str,
         is_cache_endpoint: bool,
+        bytes: &[u8],
+    ) -> bool {
+        self.put_with_version(base_url, kind, raw_path, is_cache_endpoint, None, bytes)
+    }
+
+    /// Persist raw bytes atomically, optionally embedding a `/rsc-manifest` version tag for
+    /// non-content-addressed `/rsc/` resources.
+    pub(crate) fn put_with_version(
+        &self,
+        base_url: &str,
+        kind: &str,
+        raw_path: &str,
+        is_cache_endpoint: bool,
+        ver: Option<u64>,
         bytes: &[u8],
     ) -> bool {
         if bytes.is_empty()
@@ -266,13 +414,15 @@ impl DiskCache {
             .and_then(|s| s.to_str())
             .unwrap_or("asset");
         let tmp_path = dir.join(format!("{file_name}.{pid}.{seq}.tmp"));
+        let stored_ver = if is_cache_endpoint { None } else { ver };
+        let encoded = encode_disk_payload(stored_ver, bytes);
 
-        let write_ok = match fs::write(&tmp_path, bytes) {
+        let write_ok = match fs::write(&tmp_path, encoded.as_ref()) {
             Ok(()) => true,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 // Directory was removed externally; refresh cache entry and retry once.
                 self.created_dirs.lock().remove(&dir);
-                self.ensure_dir(&dir).is_ok() && fs::write(&tmp_path, bytes).is_ok()
+                self.ensure_dir(&dir).is_ok() && fs::write(&tmp_path, encoded.as_ref()).is_ok()
             }
             Err(_) => false,
         };
@@ -286,9 +436,75 @@ impl DiskCache {
         }
         let written = self
             .written_since_prune
-            .fetch_add(bytes.len() as u64, Ordering::Relaxed)
-            .saturating_add(bytes.len() as u64);
+            .fetch_add(encoded.len() as u64, Ordering::Relaxed)
+            .saturating_add(encoded.len() as u64);
         written >= self.prune_trigger_bytes()
+    }
+
+    fn manifest_paths(&self, base_url: &str) -> (PathBuf, PathBuf) {
+        let dir = self.server_dir(base_url);
+        (dir.join("manifest.dmrm"), dir.join("manifest.etag"))
+    }
+
+    pub(crate) fn load_manifest(&self, base_url: &str) -> Option<(Vec<u8>, Option<String>)> {
+        let (body_path, etag_path) = self.manifest_paths(base_url);
+        let bytes = fs::read(&body_path).ok()?;
+        if bytes.is_empty() {
+            return None;
+        }
+        let etag = fs::read_to_string(&etag_path)
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        Some((bytes, etag))
+    }
+
+    pub(crate) fn save_manifest(&self, base_url: &str, bytes: &[u8], etag: Option<&str>) {
+        if bytes.is_empty() {
+            return;
+        }
+        let dir = self.server_dir(base_url);
+        if self.ensure_dir(&dir).is_err() {
+            return;
+        }
+        let (body_path, etag_path) = self.manifest_paths(base_url);
+        let seq = TMP_WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let body_tmp = dir.join(format!("manifest.dmrm.{pid}.{seq}.tmp"));
+        if fs::write(&body_tmp, bytes).is_ok() {
+            if rename_atomic_file(&body_tmp, &body_path).is_err() {
+                let _ = fs::remove_file(&body_tmp);
+            }
+        } else {
+            let _ = fs::remove_file(&body_tmp);
+        }
+        if let Some(tag) = etag.map(str::trim).filter(|s| !s.is_empty()) {
+            let etag_tmp = dir.join(format!("manifest.etag.{pid}.{seq}.tmp"));
+            if fs::write(&etag_tmp, tag.as_bytes()).is_ok() {
+                if rename_atomic_file(&etag_tmp, &etag_path).is_err() {
+                    let _ = fs::remove_file(&etag_tmp);
+                }
+            } else {
+                let _ = fs::remove_file(&etag_tmp);
+            }
+        } else {
+            let _ = fs::remove_file(&etag_path);
+        }
+    }
+
+    pub(crate) fn clear_all(&self) {
+        self.invalidation_epoch.fetch_add(1, Ordering::AcqRel);
+        self.created_dirs.lock().clear();
+        if let Ok(entries) = fs::read_dir(&self.root) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    let _ = fs::remove_dir_all(&path);
+                } else {
+                    let _ = fs::remove_file(&path);
+                }
+            }
+        }
     }
 
     pub(crate) fn remove(&self, base_url: &str, kind: &str, raw_path: &str) {
@@ -479,25 +695,50 @@ struct FontFetchJob {
     cache_scope: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+struct SheetCacheMeta {
+    loaded_from_disk: bool,
+    cached_ver: Option<u64>,
+}
+
+#[derive(Debug, Clone)]
+struct SpriteFetchReq {
+    path: String,
+    bypass_disk: bool,
+}
+
 struct AssetCacheInner {
     attached_http_base: Option<String>,
     // Mark hits without taking a write lock. Eviction promotes recently read
     // entries under the writer lock, in the order established by the LRU.
-    sheets: LruCache<String, (Arc<DecodedSpriteSheet>, AtomicBool)>,
+    sheets: LruCache<String, (Arc<DecodedSpriteSheet>, SheetCacheMeta, AtomicBool)>,
     sheets_bytes: usize,
     max_ram_bytes: usize,
     in_flight: HashSet<String>,
     failed: HashMap<String, FailedAsset>,
+    rsc_manifest: Option<Arc<RscManifest>>,
+    invalidated_manifest_hashes: HashSet<u64>,
+    refreshed_stale_paths: HashSet<String>,
     fonts_loaded: HashSet<String>,
+    fonts_cached_ver: HashMap<String, (bool, Option<u64>)>,
     fonts_in_flight: HashSet<String>,
     fonts_failed: HashMap<String, FailedAsset>,
     ready_fonts: Vec<LoadedFontResource>,
 }
 
 impl AssetCacheInner {
+    fn expected_ver_for(&self, raw_path: &str) -> Option<u64> {
+        let manifest = self.rsc_manifest.as_ref()?;
+        let ph = rsc_manifest_path_hash(raw_path);
+        if self.invalidated_manifest_hashes.contains(&ph) {
+            return None;
+        }
+        manifest.version_for_hash(ph)
+    }
+
     fn clear_sheets(&mut self) -> Vec<Arc<DecodedSpriteSheet>> {
         let mut removed = Vec::with_capacity(self.sheets.len());
-        while let Some((_, (sheet, _))) = self.sheets.pop_lru() {
+        while let Some((_, (sheet, _, _))) = self.sheets.pop_lru() {
             removed.push(sheet);
         }
         self.sheets_bytes = 0;
@@ -505,7 +746,7 @@ impl AssetCacheInner {
     }
 
     fn pop_sheet(&mut self, key: &str) -> Option<Arc<DecodedSpriteSheet>> {
-        if let Some((removed, _)) = self.sheets.pop(key) {
+        if let Some((removed, _, _)) = self.sheets.pop(key) {
             self.sheets_bytes = self.sheets_bytes.saturating_sub(removed.rgba.len());
             Some(removed)
         } else {
@@ -516,13 +757,20 @@ impl AssetCacheInner {
     #[cfg(test)]
     fn put_sheet(&mut self, key: String, sheet: Arc<DecodedSpriteSheet>, enforce_byte_budget: bool) {
         let mut evicted = Vec::new();
-        self.put_sheet_deferred(key, sheet, enforce_byte_budget, &mut evicted);
+        self.put_sheet_deferred(
+            key,
+            sheet,
+            SheetCacheMeta::default(),
+            enforce_byte_budget,
+            &mut evicted,
+        );
     }
 
     fn put_sheet_deferred(
         &mut self,
         key: String,
         sheet: Arc<DecodedSpriteSheet>,
+        meta: SheetCacheMeta,
         enforce_byte_budget: bool,
         evicted: &mut Vec<Arc<DecodedSpriteSheet>>,
     ) {
@@ -534,7 +782,7 @@ impl AssetCacheInner {
                 evicted.push(cold);
             }
         }
-        self.sheets.put(key, (sheet, AtomicBool::new(false)));
+        self.sheets.put(key, (sheet, meta, AtomicBool::new(false)));
         self.sheets_bytes = self.sheets_bytes.saturating_add(added);
         if enforce_byte_budget {
             self.evict_to_ram_budget(evicted);
@@ -542,13 +790,13 @@ impl AssetCacheInner {
     }
 
     fn evict_cold_sheet(&mut self) -> Option<Arc<DecodedSpriteSheet>> {
-        while let Some((key, (sheet, mut touched))) = self.sheets.pop_lru() {
+        while let Some((key, (sheet, meta, mut touched))) = self.sheets.pop_lru() {
             if !*touched.get_mut() {
                 self.sheets_bytes = self.sheets_bytes.saturating_sub(sheet.rgba.len());
                 return Some(sheet);
             }
             *touched.get_mut() = false;
-            self.sheets.put(key, (sheet, touched));
+            self.sheets.put(key, (sheet, meta, touched));
         }
         None
     }
@@ -578,6 +826,7 @@ enum DiskWriteMsg {
         kind: &'static str,
         raw_path: String,
         is_cache_endpoint: bool,
+        ver: Option<u64>,
         bytes: Vec<u8>,
         epoch: u64,
         rt: tokio::runtime::Handle,
@@ -618,6 +867,7 @@ impl DiskWriteQueue {
                             kind,
                             raw_path,
                             is_cache_endpoint,
+                            ver,
                             bytes,
                             epoch,
                             rt,
@@ -625,7 +875,14 @@ impl DiskWriteQueue {
                             if disk.invalidation_epoch.load(Ordering::Acquire) != epoch {
                                 continue;
                             }
-                            if disk.put(&base_url, kind, &raw_path, is_cache_endpoint, &bytes) {
+                            if disk.put_with_version(
+                                &base_url,
+                                kind,
+                                &raw_path,
+                                is_cache_endpoint,
+                                ver,
+                                &bytes,
+                            ) {
                                 disk.maybe_schedule_prune(&rt, false);
                             }
                         }
@@ -644,12 +901,13 @@ impl DiskWriteQueue {
         }
     }
 
-    fn enqueue(
+    fn enqueue_with_version(
         &self,
         base_url: String,
         kind: &'static str,
         raw_path: String,
         is_cache_endpoint: bool,
+        ver: Option<u64>,
         bytes: Vec<u8>,
         rt: tokio::runtime::Handle,
     ) {
@@ -666,6 +924,7 @@ impl DiskWriteQueue {
                 kind,
                 raw_path,
                 is_cache_endpoint,
+                ver,
                 bytes,
                 epoch,
                 rt,
@@ -689,8 +948,9 @@ impl DiskWriteQueue {
 pub struct AssetManager {
     inner: Arc<RwLock<AssetCacheInner>>,
     revision: Arc<AtomicU64>,
+    invalidation_generation: Arc<AtomicU64>,
     has_ready_fonts: Arc<AtomicBool>,
-    req_tx: Arc<Mutex<Option<mpsc::UnboundedSender<String>>>>,
+    req_tx: Arc<Mutex<Option<mpsc::UnboundedSender<SpriteFetchReq>>>>,
     font_req_tx: Arc<Mutex<Option<mpsc::UnboundedSender<FontFetchJob>>>>,
     http: HttpClient,
     http_sem: Arc<Semaphore>,
@@ -735,12 +995,17 @@ impl AssetManager {
                 max_ram_bytes: DEFAULT_ASSET_RAM_BYTES,
                 in_flight: HashSet::new(),
                 failed: HashMap::new(),
+                rsc_manifest: None,
+                invalidated_manifest_hashes: HashSet::new(),
+                refreshed_stale_paths: HashSet::new(),
                 fonts_loaded: HashSet::new(),
+                fonts_cached_ver: HashMap::new(),
                 fonts_in_flight: HashSet::new(),
                 fonts_failed: HashMap::new(),
                 ready_fonts: Vec::new(),
             })),
             revision: Arc::new(AtomicU64::new(1)),
+            invalidation_generation: Arc::new(AtomicU64::new(0)),
             has_ready_fonts: Arc::new(AtomicBool::new(false)),
             req_tx: Arc::new(Mutex::new(None)),
             font_req_tx: Arc::new(Mutex::new(None)),
@@ -772,15 +1037,20 @@ impl AssetManager {
                 .is_some_and(|prev| prev != endpoint.http_base);
             if switching_server {
                 cleared_sheets = guard.clear_sheets();
+                guard.rsc_manifest = None;
                 guard.fonts_loaded.clear();
+                guard.fonts_cached_ver.clear();
                 guard.ready_fonts.clear();
                 self.has_ready_fonts.store(false, Ordering::Release);
+                self.invalidation_generation.fetch_add(1, Ordering::AcqRel);
                 self.revision.fetch_add(1, Ordering::Relaxed);
             }
             // Drop stale in-flight & failure backoff markers from previous channels so any
             // interrupted downloads retry cleanly on the newly spawned workers.
             guard.in_flight.clear();
             guard.failed.clear();
+            guard.invalidated_manifest_hashes.clear();
+            guard.refreshed_stale_paths.clear();
             guard.fonts_in_flight.clear();
             guard.fonts_failed.clear();
             guard.attached_http_base = Some(endpoint.http_base.clone());
@@ -791,7 +1061,7 @@ impl AssetManager {
             dc.maybe_schedule_prune(rt, true);
         }
 
-        let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+        let (tx, mut rx) = mpsc::unbounded_channel::<SpriteFetchReq>();
         let (font_tx, mut font_rx) = mpsc::unbounded_channel::<FontFetchJob>();
         *self.req_tx.lock() = Some(tx);
         *self.font_req_tx.lock() = Some(font_tx);
@@ -816,13 +1086,31 @@ impl AssetManager {
                     }
                 }
 
+                let mut disk_candidates = Vec::with_capacity(batch.len());
+                let mut forced_http = Vec::new();
+                for req in batch {
+                    if req.bypass_disk {
+                        forced_http.push(req.path);
+                    } else {
+                        disk_candidates.push(req.path);
+                    }
+                }
+
                 // Serve persistent disk-cache hits first without consuming an HTTP permit.
-                let missed = if let Some(dc) = dc_sprites.clone() {
+                let mut missed = if let (Some(dc), false) =
+                    (dc_sprites.clone(), disk_candidates.is_empty())
+                {
                     let ep_disk = ep_sprites.clone();
                     let inner_disk = Arc::clone(&inner);
                     let rev_disk = Arc::clone(&revision);
                     match tokio::task::spawn_blocking(move || {
-                        load_batch_from_disk_blocking(&dc, &ep_disk, batch, &inner_disk, &rev_disk)
+                        load_batch_from_disk_blocking(
+                            &dc,
+                            &ep_disk,
+                            disk_candidates,
+                            &inner_disk,
+                            &rev_disk,
+                        )
                     })
                     .await
                     {
@@ -830,8 +1118,9 @@ impl AssetManager {
                         Err(_) => continue,
                     }
                 } else {
-                    batch
+                    disk_candidates
                 };
+                missed.extend(forced_http);
                 if missed.is_empty() {
                     continue;
                 }
@@ -938,10 +1227,13 @@ impl AssetManager {
             guard.in_flight.clear();
             guard.failed.clear();
             guard.fonts_loaded.clear();
+            guard.fonts_cached_ver.clear();
             guard.fonts_in_flight.clear();
             guard.fonts_failed.clear();
             guard.ready_fonts.clear();
+            guard.refreshed_stale_paths.clear();
             self.has_ready_fonts.store(false, Ordering::Release);
+            self.invalidation_generation.fetch_add(1, Ordering::AcqRel);
             self.revision.fetch_add(1, Ordering::Relaxed);
             cleared
         };
@@ -950,10 +1242,29 @@ impl AssetManager {
 
     /// Invalidate all cached and failed assets (for full `ReloadAssets` with empty path list).
     pub fn invalidate_all(&self) {
-        let base = self.inner.read().attached_http_base.clone();
+        let base = {
+            let mut guard = self.inner.write();
+            guard.rsc_manifest = None;
+            guard.invalidated_manifest_hashes.clear();
+            guard.attached_http_base.clone()
+        };
         self.clear();
         if let (Some(dc), Some(base)) = (&self.disk_cache, base) {
             dc.remove_server(&base);
+        }
+    }
+
+    /// Clear all in-memory and persistent on-disk sprite/font caches across all servers
+    /// (invoked by the user's "Clear local resource cache" action).
+    pub fn clear_all_caches(&self) {
+        {
+            let mut guard = self.inner.write();
+            guard.rsc_manifest = None;
+            guard.invalidated_manifest_hashes.clear();
+        }
+        self.clear();
+        if let Some(dc) = &self.disk_cache {
+            dc.clear_all();
         }
     }
 
@@ -970,6 +1281,11 @@ impl AssetManager {
             let mut changed = false;
             for raw in paths {
                 let norm = raw.replace('\\', "/");
+                guard
+                    .invalidated_manifest_hashes
+                    .insert(rsc_manifest_path_hash(raw));
+                guard.refreshed_stale_paths.remove(raw);
+                guard.refreshed_stale_paths.remove(&norm);
                 if let Some(s) = guard.pop_sheet(raw) {
                     dropped_sheets.push(s);
                     changed = true;
@@ -986,6 +1302,8 @@ impl AssetManager {
                 if guard.fonts_loaded.remove(raw) || guard.fonts_loaded.remove(&norm) {
                     changed = true;
                 }
+                guard.fonts_cached_ver.remove(raw);
+                guard.fonts_cached_ver.remove(&norm);
                 guard.fonts_in_flight.remove(raw);
                 guard.fonts_in_flight.remove(&norm);
                 if guard.fonts_failed.remove(raw).is_some()
@@ -995,6 +1313,7 @@ impl AssetManager {
                 }
             }
             if changed {
+                self.invalidation_generation.fetch_add(1, Ordering::AcqRel);
                 self.revision.fetch_add(1, Ordering::Relaxed);
             }
             guard.attached_http_base.clone()
@@ -1006,6 +1325,186 @@ impl AssetManager {
                 dc.remove(&base, "font_rsc", raw);
                 dc.remove(&base, "font_cache", raw);
             }
+        }
+    }
+
+    /// Monotonic counter incremented whenever previously loaded sheets are evicted or
+    /// invalidated (as opposed to newly streamed sheets), signaling `WgpuCompositor` to
+    /// rebuild its `resolved_sheets` / `baked_cell_cache` / `Mega-Atlas` entries.
+    pub fn invalidation_generation(&self) -> u64 {
+        self.invalidation_generation.load(Ordering::Acquire)
+    }
+
+    /// Apply a freshly validated `/rsc-manifest` for `base_url`.
+    ///
+    /// Evicts any already-loaded RAM sprite sheets (and cached disk entries) whose cached
+    /// version does not match the server's manifest, and immediately re-enqueues them for
+    /// HTTP-only fetch so stale sprites loaded before the manifest arrived self-correct.
+    pub fn apply_rsc_manifest(&self, base_url: &str, manifest: Arc<RscManifest>) -> usize {
+        let mut dropped_sheets = Vec::new();
+        let mut stale_paths: Vec<String> = Vec::new();
+        let mut stale_fonts: Vec<String> = Vec::new();
+
+        {
+            let mut guard = self.inner.write();
+            if guard.attached_http_base.as_deref() != Some(base_url) {
+                return 0;
+            }
+            guard.rsc_manifest = Some(Arc::clone(&manifest));
+            guard.invalidated_manifest_hashes.clear();
+
+            for (path, (_, meta, _)) in guard.sheets.iter_mut() {
+                let Some(expected) = manifest.version_for(path) else {
+                    continue;
+                };
+                if meta.cached_ver == Some(expected) {
+                    continue;
+                }
+                if !meta.loaded_from_disk && meta.cached_ver.is_none() {
+                    // Freshly fetched over HTTP during this session before the manifest arrived.
+                    meta.cached_ver = Some(expected);
+                } else {
+                    stale_paths.push(path.clone());
+                }
+            }
+
+            for path in &stale_paths {
+                if let Some(sheet) = guard.pop_sheet(path) {
+                    dropped_sheets.push(sheet);
+                }
+                guard.failed.remove(path);
+                guard.refreshed_stale_paths.remove(path);
+                guard.in_flight.insert(path.clone());
+            }
+
+            for (font_path, (from_disk, cached_ver)) in &mut guard.fonts_cached_ver {
+                let Some(expected) = manifest.version_for(font_path) else {
+                    continue;
+                };
+                if *cached_ver == Some(expected) {
+                    continue;
+                }
+                if !*from_disk && cached_ver.is_none() {
+                    *cached_ver = Some(expected);
+                } else {
+                    stale_fonts.push(font_path.clone());
+                }
+            }
+            for font_path in &stale_fonts {
+                guard.fonts_loaded.remove(font_path);
+                guard.fonts_cached_ver.remove(font_path);
+                guard.fonts_failed.remove(font_path);
+            }
+
+            if !stale_paths.is_empty() || !stale_fonts.is_empty() {
+                self.invalidation_generation.fetch_add(1, Ordering::AcqRel);
+                self.revision.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        drop(dropped_sheets);
+        if let Some(dc) = &self.disk_cache {
+            for path in &stale_paths {
+                dc.remove(base_url, "rsc", path);
+            }
+            for font_path in &stale_fonts {
+                dc.remove(base_url, "font_rsc", font_path);
+            }
+        }
+        if !stale_paths.is_empty() {
+            if let Some(tx) = self.req_tx.lock().as_ref() {
+                for path in &stale_paths {
+                    let _ = tx.send(SpriteFetchReq {
+                        path: path.clone(),
+                        bypass_disk: true,
+                    });
+                }
+            }
+        }
+        stale_paths.len()
+    }
+
+    /// Fallback self-heal when a renderer encounters a non-empty `icon_state` missing from a
+    /// DMI that was served directly from persistent local `DiskCache` (even when connected to
+    /// an older server that does not expose `/rsc-manifest`).
+    ///
+    /// Evicts the stale cached sheet at most once per path per session and re-fetches it
+    /// directly over HTTP. Returns `true` if a refresh was triggered.
+    pub fn maybe_refresh_missing_state(&self, path: &str, state: &str) -> bool {
+        if path.is_empty() || state.is_empty() {
+            return false;
+        }
+        {
+            let guard = self.inner.read();
+            let Some((sheet, meta, _)) = guard.sheets.peek(path) else {
+                return false;
+            };
+            if !meta.loaded_from_disk
+                || sheet.meta.states.is_empty()
+                || guard.refreshed_stale_paths.contains(path)
+            {
+                return false;
+            }
+        }
+
+        let (dropped, base) = {
+            let mut guard = self.inner.write();
+            let should_refresh = guard.sheets.peek(path).is_some_and(|(sheet, meta, _)| {
+                meta.loaded_from_disk
+                    && !sheet.meta.states.is_empty()
+                    && !guard.refreshed_stale_paths.contains(path)
+            });
+            if !should_refresh {
+                return false;
+            }
+            guard.refreshed_stale_paths.insert(path.to_string());
+            let dropped = guard.pop_sheet(path);
+            guard.failed.remove(path);
+            guard.in_flight.insert(path.to_string());
+            self.invalidation_generation.fetch_add(1, Ordering::AcqRel);
+            self.revision.fetch_add(1, Ordering::Relaxed);
+            (dropped, guard.attached_http_base.clone())
+        };
+        drop(dropped);
+        if let (Some(dc), Some(base)) = (&self.disk_cache, base) {
+            dc.remove(&base, "rsc", path);
+        }
+        if let Some(tx) = self.req_tx.lock().as_ref() {
+            let _ = tx.send(SpriteFetchReq {
+                path: path.to_string(),
+                bypass_disk: true,
+            });
+        }
+        true
+    }
+
+    /// Fetch (or revalidate via `If-None-Match`) `/rsc-manifest` for `endpoint`, persisting
+    /// updated manifests locally and returning the active `RscManifest` when supported.
+    pub fn fetch_or_revalidate_manifest(
+        &self,
+        endpoint: &ServerEndpoint,
+        bypass_etag: bool,
+    ) -> Option<Arc<RscManifest>> {
+        let cached = if bypass_etag {
+            None
+        } else {
+            self.disk_cache
+                .as_ref()
+                .and_then(|dc| dc.load_manifest(&endpoint.http_base))
+        };
+        let cached_etag = cached.as_ref().and_then(|(_, etag)| etag.as_deref());
+        match self.http.fetch_rsc_manifest(endpoint, cached_etag) {
+            Ok(RscManifestFetch::NotModified) => cached
+                .and_then(|(bytes, _)| RscManifest::parse(&bytes))
+                .map(Arc::new),
+            Ok(RscManifestFetch::Updated { bytes, etag }) => {
+                let parsed = RscManifest::parse(&bytes)?;
+                if let Some(dc) = &self.disk_cache {
+                    dc.save_manifest(&endpoint.http_base, &bytes, etag.as_deref());
+                }
+                Some(Arc::new(parsed))
+            }
+            Ok(RscManifestFetch::Unsupported) | Err(_) => None,
         }
     }
 
@@ -1038,7 +1537,7 @@ impl AssetManager {
         }
         {
             let guard = self.inner.read();
-            if let Some((sheet, touched)) = guard.sheets.peek(path) {
+            if let Some((sheet, _, touched)) = guard.sheets.peek(path) {
                 touched.store(true, Ordering::Relaxed);
                 return Some(Arc::clone(sheet));
             }
@@ -1048,7 +1547,7 @@ impl AssetManager {
         }
         // Recheck after upgrading to exclusive access; another requester may have won.
         let mut guard = self.inner.write();
-        if let Some((sheet, _)) = guard.sheets.get(path) {
+        if let Some((sheet, _, _)) = guard.sheets.get(path) {
             return Some(Arc::clone(sheet));
         }
         if guard.in_flight.contains(path) {
@@ -1062,7 +1561,10 @@ impl AssetManager {
         }
         guard.in_flight.insert(path.to_string());
         if let Some(tx) = self.req_tx.lock().as_ref() {
-            let _ = tx.send(path.to_string());
+            let _ = tx.send(SpriteFetchReq {
+                path: path.to_string(),
+                bypass_disk: false,
+            });
         }
         None
     }
@@ -1156,7 +1658,13 @@ impl AssetManager {
             let mut guard = self.inner.write();
             guard.in_flight.remove(&sheet.path);
             guard.failed.remove(&sheet.path);
-            guard.put_sheet_deferred(sheet.path.clone(), Arc::new(sheet), false, &mut evicted);
+            guard.put_sheet_deferred(
+                sheet.path.clone(),
+                Arc::new(sheet),
+                SheetCacheMeta::default(),
+                false,
+                &mut evicted,
+            );
             self.revision.fetch_add(1, Ordering::Relaxed);
         }
         drop(evicted);
@@ -1304,16 +1812,31 @@ fn try_load_font_from_disk_blocking(
     revision: &Arc<AtomicU64>,
     has_ready_fonts: &Arc<AtomicBool>,
 ) -> bool {
+    let expected_rsc_ver = inner.read().expected_ver_for(&job.path);
     let cached = if let Some(sc) = job.cache_scope.as_deref().filter(|s| !s.is_empty()) {
         let scoped = format!("{sc}/{}", job.path);
-        disk.get(&endpoint.http_base, "font_cache", &scoped, true)
-            .or_else(|| disk.get(&endpoint.http_base, "font_rsc", &job.path, false))
+        disk.get_with_version(&endpoint.http_base, "font_cache", &scoped, true, None)
+            .or_else(|| {
+                disk.get_with_version(
+                    &endpoint.http_base,
+                    "font_rsc",
+                    &job.path,
+                    false,
+                    expected_rsc_ver,
+                )
+            })
     } else {
-        disk.get(&endpoint.http_base, "font_rsc", &job.path, false)
-            .or_else(|| disk.get(&endpoint.http_base, "font_cache", &job.path, true))
+        disk.get_with_version(
+            &endpoint.http_base,
+            "font_rsc",
+            &job.path,
+            false,
+            expected_rsc_ver,
+        )
+        .or_else(|| disk.get_with_version(&endpoint.http_base, "font_cache", &job.path, true, None))
     };
 
-    let Some(bytes) = cached else {
+    let Some((bytes, cached_ver)) = cached else {
         return false;
     };
 
@@ -1324,6 +1847,9 @@ fn try_load_font_from_disk_blocking(
     guard.fonts_in_flight.remove(&job.path);
     guard.fonts_failed.remove(&job.path);
     guard.fonts_loaded.insert(job.path.clone());
+    guard
+        .fonts_cached_ver
+        .insert(job.path.clone(), (true, cached_ver));
     guard.ready_fonts.push(LoadedFontResource {
         path: job.path,
         name: job.name,
@@ -1374,14 +1900,20 @@ fn load_font_http_blocking(
         (bytes.clone(), *kind, cache_key.clone(), *is_cache_ep)
     });
 
-    {
+    let font_ver = {
         let mut guard = inner.write();
+        let ver = guard.expected_ver_for(&job.path);
         if guard.attached_http_base.as_deref() == Some(endpoint.http_base.as_str()) {
             guard.fonts_in_flight.remove(&job.path);
             match fetched {
-                Some((bytes, _, _, _)) => {
+                Some((bytes, _, _, is_cache_ep)) => {
                     guard.fonts_failed.remove(&job.path);
                     guard.fonts_loaded.insert(job.path.clone());
+                    if !is_cache_ep {
+                        guard
+                            .fonts_cached_ver
+                            .insert(job.path.clone(), (false, ver));
+                    }
                     guard.ready_fonts.push(LoadedFontResource {
                         path: job.path,
                         name: job.name,
@@ -1399,14 +1931,16 @@ fn load_font_http_blocking(
                 }
             }
         }
-    }
+        ver
+    };
 
     if let (Some((bytes, kind, cache_key, is_cache_ep)), Some(writer)) = (disk_job, disk_writer) {
-        writer.enqueue(
+        writer.enqueue_with_version(
             endpoint.http_base.clone(),
             kind,
             cache_key,
             is_cache_ep,
+            if is_cache_ep { None } else { font_ver },
             bytes,
             rt.clone(),
         );
@@ -1421,23 +1955,34 @@ fn load_batch_from_disk_blocking(
     revision: &Arc<AtomicU64>,
 ) -> Vec<String> {
     let mut missed = Vec::new();
-    let mut decoded_hits: Vec<(String, DecodedSpriteSheet)> = Vec::new();
+    let mut decoded_hits: Vec<(String, DecodedSpriteSheet, Option<u64>)> = Vec::new();
 
-    let decode = |path: &String| {
-        let raw = disk.get(&endpoint.http_base, "rsc", path, false)?;
+    let expected_vers: Vec<Option<u64>> = {
+        let guard = inner.read();
+        paths.iter().map(|p| guard.expected_ver_for(p)).collect()
+    };
+
+    let decode = |(path, expected_ver): (&String, &Option<u64>)| {
+        let (raw, cached_ver) =
+            disk.get_with_version(&endpoint.http_base, "rsc", path, false, *expected_ver)?;
         let sheet = decode_sprite_sheet(path, &raw);
         if sheet.is_none() {
             disk.remove(&endpoint.http_base, "rsc", path);
         }
-        sheet
+        sheet.map(|s| (s, cached_ver))
     };
-    let mut results: Vec<_> = paths.iter().map(|_| None).collect();
+    let mut results: Vec<Option<(DecodedSpriteSheet, Option<u64>)>> =
+        (0..paths.len()).map(|_| None).collect();
     let chunk = paths.len().div_ceil(4).max(8);
     std::thread::scope(|scope| {
-        for (paths, results) in paths.chunks(chunk).zip(results.chunks_mut(chunk)) {
+        for ((path_chunk, ver_chunk), res_chunk) in paths
+            .chunks(chunk)
+            .zip(expected_vers.chunks(chunk))
+            .zip(results.chunks_mut(chunk))
+        {
             let work = move || {
-                for (path, out) in paths.iter().zip(results) {
-                    *out = decode(path);
+                for (pair, out) in path_chunk.iter().zip(ver_chunk).zip(res_chunk) {
+                    *out = decode(pair);
                 }
             };
             if paths.len() < 8 {
@@ -1448,8 +1993,8 @@ fn load_batch_from_disk_blocking(
         }
     });
     for (path, result) in paths.into_iter().zip(results) {
-        if let Some(sheet) = result {
-            decoded_hits.push((path, sheet));
+        if let Some((sheet, cached_ver)) = result {
+            decoded_hits.push((path, sheet, cached_ver));
         } else {
             missed.push(path);
         }
@@ -1460,10 +2005,19 @@ fn load_batch_from_disk_blocking(
         {
             let mut guard = inner.write();
             if guard.attached_http_base.as_deref() == Some(endpoint.http_base.as_str()) {
-                for (path, sheet) in decoded_hits {
+                for (path, sheet, cached_ver) in decoded_hits {
                     guard.in_flight.remove(&path);
                     guard.failed.remove(&path);
-                    guard.put_sheet_deferred(path, Arc::new(sheet), false, &mut evicted);
+                    guard.put_sheet_deferred(
+                        path,
+                        Arc::new(sheet),
+                        SheetCacheMeta {
+                            loaded_from_disk: true,
+                            cached_ver,
+                        },
+                        false,
+                        &mut evicted,
+                    );
                 }
                 guard.evict_to_ram_budget(&mut evicted);
                 revision.fetch_add(1, Ordering::Relaxed);
@@ -1569,14 +2123,28 @@ fn load_batch_http_blocking(
     // 3. Acquire the write lock ONCE per batch, insert all decoded sheets, run LRU eviction once,
     //    and bump `revision` ONCE so GPU uploads start immediately without waiting on disk writes.
     let mut evicted = Vec::new();
+    let mut persist_vers: Vec<Option<u64>> = Vec::with_capacity(to_persist.len());
     {
         let mut guard = inner.write();
         if guard.attached_http_base.as_deref() == Some(endpoint.http_base.as_str()) {
             let any_loaded = !loaded.is_empty();
             for (path, sheet) in loaded {
+                let cached_ver = guard.expected_ver_for(&path);
                 guard.in_flight.remove(&path);
                 guard.failed.remove(&path);
-                guard.put_sheet_deferred(path, sheet, false, &mut evicted);
+                guard.put_sheet_deferred(
+                    path,
+                    sheet,
+                    SheetCacheMeta {
+                        loaded_from_disk: false,
+                        cached_ver,
+                    },
+                    false,
+                    &mut evicted,
+                );
+            }
+            for (path, _) in &to_persist {
+                persist_vers.push(guard.expected_ver_for(path));
             }
             if !failed.is_empty() {
                 let now = Instant::now();
@@ -1590,6 +2158,8 @@ fn load_batch_http_blocking(
                 guard.evict_to_ram_budget(&mut evicted);
                 revision.fetch_add(1, Ordering::Relaxed);
             }
+        } else {
+            to_persist.clear();
         }
     }
     // Drop evicted decoded RGBA buffers strictly outside the write lock.
@@ -1598,12 +2168,13 @@ fn load_batch_http_blocking(
     // 4. Offload persistent disk cache writes off the decode critical path onto the bounded
     //    background writer thread so 32 NTFS+Defender renames never delay GPU rendering.
     if let Some(writer) = disk_writer {
-        for (path, raw) in to_persist {
-            writer.enqueue(
+        for ((path, raw), ver) in to_persist.into_iter().zip(persist_vers) {
+            writer.enqueue_with_version(
                 endpoint.http_base.clone(),
                 "rsc",
                 path,
                 false,
+                ver,
                 raw,
                 rt.clone(),
             );
@@ -1748,7 +2319,7 @@ mod tests {
         out.into_inner()
     }
 
-    fn unique_temp_dir(label: &str) -> PathBuf {
+    pub(super) fn unique_temp_dir(label: &str) -> PathBuf {
         let seq = TMP_WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
         let dir =
             std::env::temp_dir().join(format!("dmrun_test_{label}_{}_{seq}", std::process::id()));
@@ -2140,9 +2711,230 @@ fn take_loaded_fonts_atomic_guard_and_deferred_eviction_buffers() {
     };
     let mut evicted = Vec::new();
     for i in 0..14 {
-        cache.put_sheet_deferred(format!("s{i}.dmi"), mk(&format!("s{i}.dmi")), true, &mut evicted);
+        cache.put_sheet_deferred(
+            format!("s{i}.dmi"),
+            mk(&format!("s{i}.dmi")),
+            SheetCacheMeta::default(),
+            true,
+            &mut evicted,
+        );
     }
     drop(cache);
     assert_eq!(evicted.len(), 4);
     drop(evicted);
+}
+
+#[test]
+fn disk_cache_versioned_entries_invalidate_legacy_and_mismatched_rsc_versions() {
+    let dir = tests::unique_temp_dir("disk_cache_ver");
+    let dc = DiskCache::new(dir.clone(), 8 * 1024 * 1024);
+    let base = "https://station.example.org";
+    let path = "modular_zzplurt/icons/obj/service/bureaucracy.dmi";
+
+    // Legacy untagged `.bin` (written by older clients before version headers existed).
+    dc.put(base, "rsc", path, false, b"old-dmi-v1");
+    // Older servers (no manifest => expected_ver = None) still get a disk hit.
+    assert_eq!(
+        dc.get_with_version(base, "rsc", path, false, None),
+        Some((b"old-dmi-v1".to_vec(), None))
+    );
+    // Once a server provides a manifest version, the untagged legacy entry is evicted as stale!
+    assert_eq!(dc.get_with_version(base, "rsc", path, false, Some(42)), None);
+
+    // Writing with version 42 hits for expected_ver = Some(42) and None, but misses for 99.
+    dc.put_with_version(base, "rsc", path, false, Some(42), b"new-dmi-v2");
+    assert_eq!(
+        dc.get_with_version(base, "rsc", path, false, Some(42)),
+        Some((b"new-dmi-v2".to_vec(), Some(42)))
+    );
+    assert_eq!(
+        dc.get_with_version(base, "rsc", path, false, None),
+        Some((b"new-dmi-v2".to_vec(), Some(42)))
+    );
+    assert_eq!(dc.get_with_version(base, "rsc", path, false, Some(99)), None);
+
+    // Manifest save/load roundtrip + clear_all removes everything cleanly.
+    dc.save_manifest(base, b"DMRM\x01\x00\x00\x00\x00\x00\x00\x00", Some("\"etag-1\""));
+    assert_eq!(
+        dc.load_manifest(base),
+        Some((
+            b"DMRM\x01\x00\x00\x00\x00\x00\x00\x00".to_vec(),
+            Some("\"etag-1\"".to_string())
+        ))
+    );
+    dc.clear_all();
+    assert!(dc.load_manifest(base).is_none());
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn stale_disk_dmi_self_heals_via_manifest_and_missing_state_refresh() {
+    use std::io::Write as _;
+
+    fn crc32(bytes: &[u8]) -> u32 {
+        let mut crc = 0xffff_ffffu32;
+        for &b in bytes {
+            crc ^= u32::from(b);
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+            }
+        }
+        !crc
+    }
+
+    fn make_dmi_png(states: &[&str]) -> Vec<u8> {
+        let mut img = image::RgbaImage::new(32 * states.len().max(1) as u32, 32);
+        for p in img.pixels_mut() {
+            *p = image::Rgba([40, 180, 160, 255]);
+        }
+        let mut png_bytes = Vec::new();
+        {
+            let enc = image::codecs::png::PngEncoder::new(&mut png_bytes);
+            image::ImageEncoder::write_image(
+                enc,
+                img.as_raw(),
+                img.width(),
+                img.height(),
+                image::ExtendedColorType::Rgba8,
+            )
+            .unwrap();
+        }
+        // Inject a standard `tEXt` DMI `Description` chunk right before `IEND` (last 12 bytes).
+        let mut desc = String::from("# BEGIN DMI\nversion = 4.0\n\twidth = 32\n\theight = 32\n");
+        for s in states {
+            desc.push_str(&format!("state = \"{s}\"\n\tdirs = 1\n\tframes = 1\n"));
+        }
+        desc.push_str("# END DMI\n");
+        let mut chunk_data = Vec::from(&b"Description\0"[..]);
+        chunk_data.extend_from_slice(desc.as_bytes());
+        let mut text_chunk = Vec::with_capacity(12 + chunk_data.len());
+        text_chunk.extend_from_slice(&(chunk_data.len() as u32).to_be_bytes());
+        let mut crc_input = Vec::with_capacity(4 + chunk_data.len());
+        crc_input.extend_from_slice(b"tEXt");
+        crc_input.extend_from_slice(&chunk_data);
+        text_chunk.extend_from_slice(&crc_input);
+        text_chunk.extend_from_slice(&crc32(&crc_input).to_be_bytes());
+
+        let split = png_bytes.len() - 12;
+        let mut out = Vec::with_capacity(png_bytes.len() + text_chunk.len());
+        out.extend_from_slice(&png_bytes[..split]);
+        out.extend_from_slice(&text_chunk);
+        out.extend_from_slice(&png_bytes[split..]);
+        out
+    }
+
+    let old_dmi = make_dmi_png(&["stamp-nanotrasen", "stamp-centcom"]);
+    let new_dmi = make_dmi_png(&["stamp-nanotrasen", "stamp-centcom", "stamp-ntc"]);
+
+    // Minimal HTTP server returning `new_dmi` for `/rsc/...` and counting requests.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let http_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let hits_srv = Arc::clone(&http_hits);
+    let body_srv = new_dmi.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let mut stream = stream;
+            let mut buf = [0u8; 2048];
+            let _ = std::io::Read::read(&mut stream, &mut buf);
+            hits_srv.fetch_add(1, Ordering::SeqCst);
+            let hdr = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body_srv.len()
+            );
+            let _ = stream.write_all(hdr.as_bytes());
+            let _ = stream.write_all(&body_srv);
+            let _ = stream.flush();
+        }
+    });
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let ep = ServerEndpoint {
+        http_base: format!("http://{addr}/"),
+        ws_base: format!("ws://{addr}/"),
+        ws_port_override: None,
+        display_host: format!("{addr}"),
+        secure: false,
+    };
+    let path = "modular_zzplurt/icons/obj/service/bureaucracy.dmi";
+
+    // Case 1: Missing-state self-heal against a legacy server (no `/rsc-manifest`).
+    let cache_dir1 = tests::unique_temp_dir("self_heal_legacy");
+    let seed_dc = DiskCache::new(cache_dir1.clone(), 8 * 1024 * 1024);
+    seed_dc.put(&ep.http_base, "rsc", path, false, &old_dmi);
+
+    let mgr1 = AssetManager::with_disk_cache_dir(32, Some(cache_dir1.clone()), 8 * 1024 * 1024);
+    mgr1.attach_endpoint(rt.handle(), ep.clone());
+    assert!(mgr1.get_or_request(path).is_none());
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let sheet_v1 = loop {
+        if let Some(s) = mgr1.get_or_request(path) {
+            break s;
+        }
+        assert!(Instant::now() < deadline, "timed out loading legacy disk DMI");
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert!(!sheet_v1.meta.states.contains_key("stamp-ntc"));
+    assert_eq!(http_hits.load(Ordering::SeqCst), 0);
+
+    let inv0 = mgr1.invalidation_generation();
+    assert!(mgr1.maybe_refresh_missing_state(path, "stamp-ntc"));
+    assert!(mgr1.invalidation_generation() > inv0);
+    // Repeated calls for a genuinely missing state must NOT trigger another refresh.
+    assert!(!mgr1.maybe_refresh_missing_state(path, "nonexistent-state"));
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let sheet_v2 = loop {
+        if let Some(s) = mgr1.get_or_request(path) {
+            if s.meta.states.contains_key("stamp-ntc") {
+                break s;
+            }
+        }
+        assert!(Instant::now() < deadline, "timed out self-healing updated DMI");
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert!(sheet_v2.meta.states.contains_key("stamp-ntc"));
+    assert_eq!(http_hits.load(Ordering::SeqCst), 1);
+
+    // Case 2: Applying `/rsc-manifest` evicts an already-loaded stale disk DMI immediately.
+    let cache_dir2 = tests::unique_temp_dir("self_heal_manifest");
+    let seed_dc2 = DiskCache::new(cache_dir2.clone(), 8 * 1024 * 1024);
+    seed_dc2.put_with_version(&ep.http_base, "rsc", path, false, Some(100), &old_dmi);
+
+    let mgr2 = AssetManager::with_disk_cache_dir(32, Some(cache_dir2.clone()), 8 * 1024 * 1024);
+    mgr2.attach_endpoint(rt.handle(), ep.clone());
+    let _ = mgr2.get_or_request(path);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        if mgr2.get_or_request(path).is_some() {
+            break;
+        }
+        assert!(Instant::now() < deadline, "timed out loading v100 disk DMI");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let inv_before = mgr2.invalidation_generation();
+    let manifest = Arc::new(RscManifest::from_entries(&[(path, 200)]));
+    let evicted = mgr2.apply_rsc_manifest(&ep.http_base, manifest);
+    assert_eq!(evicted, 1);
+    assert!(mgr2.invalidation_generation() > inv_before);
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let refreshed = loop {
+        if let Some(s) = mgr2.get_or_request(path) {
+            if s.meta.states.contains_key("stamp-ntc") {
+                break s;
+            }
+        }
+        assert!(Instant::now() < deadline, "timed out reloading manifest-invalidated DMI");
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert!(refreshed.meta.states.contains_key("stamp-ntc"));
+    assert_eq!(http_hits.load(Ordering::SeqCst), 2);
+    let _ = fs::remove_dir_all(cache_dir1);
+    let _ = fs::remove_dir_all(cache_dir2);
 }

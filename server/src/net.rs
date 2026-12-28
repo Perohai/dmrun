@@ -1052,8 +1052,17 @@ fn batch_atlas(root: &Path, name: &str) -> Option<(File, u64)> {
 static ATLAS_METADATA: std::sync::LazyLock<std::sync::Mutex<http_asset::ByteCache>> =
     std::sync::LazyLock::new(|| std::sync::Mutex::new(http_asset::ByteCache::new(4096, 16 * 1024 * 1024)));
 
+const RSC_MANIFEST_MAGIC: &[u8; 4] = b"DMRM";
+const RSC_MANIFEST_VERSION: u16 = 1;
+const RSC_MANIFEST_MIME: &str = "application/vnd.dmrun.rsc-manifest";
+const MAX_RSC_MANIFEST_ENTRIES: usize = 200_000;
+
+static RSC_MANIFEST: std::sync::LazyLock<std::sync::Mutex<Option<(PathBuf, Arc<[u8]>, String)>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(None));
+
 pub(crate) fn invalidate_assets() {
     ATLAS_METADATA.lock().unwrap().clear();
+    *RSC_MANIFEST.lock().unwrap() = None;
     http_asset::invalidate();
     media_opt::invalidate();
     tile_atlas::invalidate();
@@ -1161,6 +1170,165 @@ fn respond_batch(req: tiny_http::Request, root: &Path, metadata: bool, tile_dir:
     let body = tiny_http::Response::from_data(bytes)
         .with_header(http_asset::header("X-Content-Type-Options", "nosniff"));
     http_asset::respond(req, body.boxed(), mime, &version);
+}
+
+fn rsc_manifest_path_hash(rel_path: &str) -> u64 {
+    use sha2::Digest;
+    let norm = rel_path
+        .trim()
+        .replace('\\', "/")
+        .trim_start_matches('/')
+        .to_ascii_lowercase();
+    let digest = sha2::Sha256::digest(norm.as_bytes());
+    u64::from_le_bytes(digest[..8].try_into().unwrap())
+}
+
+fn rsc_manifest_version_hash(len: u64, modified: std::time::SystemTime) -> u64 {
+    use sha2::Digest;
+    let dur = modified
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    let mut h = sha2::Sha256::new();
+    h.update(len.to_le_bytes());
+    h.update(dur.as_secs().to_le_bytes());
+    h.update(dur.subsec_nanos().to_le_bytes());
+    let digest = h.finalize();
+    let v = u64::from_le_bytes(digest[..8].try_into().unwrap());
+    if v == 0 { 1 } else { v }
+}
+
+fn rsc_manifest_skip_dir(name: &str, depth: usize) -> bool {
+    if name.is_empty() || name.starts_with('.') {
+        return true;
+    }
+    if matches!(
+        name,
+        "node_modules" | "target" | "dmrun-cache" | "__pycache__"
+    ) {
+        return true;
+    }
+    depth == 0 && name.eq_ignore_ascii_case("data")
+}
+
+fn build_rsc_manifest(root: &Path) -> (Arc<[u8]>, String) {
+    let mut entries: std::collections::BTreeMap<u64, u64> = std::collections::BTreeMap::new();
+    let canon_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let mut stack: Vec<(PathBuf, String, usize)> = vec![(canon_root, String::new(), 0)];
+
+    while let Some((dir, prefix, depth)) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            if entries.len() >= MAX_RSC_MANIFEST_ENTRIES {
+                break;
+            }
+            let file_name = entry.file_name();
+            let Some(name) = file_name.to_str() else {
+                continue;
+            };
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            let rel = if prefix.is_empty() {
+                name.to_string()
+            } else {
+                format!("{prefix}/{name}")
+            };
+            let path = entry.path();
+            if ft.is_symlink() {
+                // Match `safe_join(..., allow_root_links = true)`: allow top-level linked
+                // resource directories, never follow nested symlinks.
+                if depth > 0 || rsc_manifest_skip_dir(name, depth) {
+                    continue;
+                }
+                let Ok(target) = path.canonicalize() else {
+                    continue;
+                };
+                if target.is_dir() {
+                    stack.push((target, rel, depth + 1));
+                } else if target.is_file() && is_media(&target) {
+                    if let Ok(meta) = target.metadata() {
+                        if let Ok(modified) = meta.modified() {
+                            insert_manifest_entry(&mut entries, &rel, meta.len(), modified);
+                        }
+                    }
+                }
+            } else if ft.is_dir() {
+                if !rsc_manifest_skip_dir(name, depth) {
+                    stack.push((path, rel, depth + 1));
+                }
+            } else if ft.is_file() && is_media(&path) {
+                if let Ok(meta) = entry.metadata() {
+                    if let Ok(modified) = meta.modified() {
+                        insert_manifest_entry(&mut entries, &rel, meta.len(), modified);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut out = Vec::with_capacity(12 + entries.len() * 16);
+    out.extend_from_slice(RSC_MANIFEST_MAGIC);
+    out.extend_from_slice(&RSC_MANIFEST_VERSION.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+    for (ph, vh) in entries {
+        out.extend_from_slice(&ph.to_le_bytes());
+        out.extend_from_slice(&vh.to_le_bytes());
+    }
+    let version = http_asset::digest(&out);
+    (Arc::from(out), version)
+}
+
+fn insert_manifest_entry(
+    entries: &mut std::collections::BTreeMap<u64, u64>,
+    rel: &str,
+    len: u64,
+    modified: std::time::SystemTime,
+) {
+    let ph = rsc_manifest_path_hash(rel);
+    let vh = rsc_manifest_version_hash(len, modified);
+    entries
+        .entry(ph)
+        .and_modify(|prev| {
+            use sha2::Digest;
+            let mut h = sha2::Sha256::new();
+            let (lo, hi) = if *prev <= vh { (*prev, vh) } else { (vh, *prev) };
+            h.update(lo.to_le_bytes());
+            h.update(hi.to_le_bytes());
+            let d = h.finalize();
+            let mixed = u64::from_le_bytes(d[..8].try_into().unwrap());
+            *prev = if mixed == 0 { 1 } else { mixed };
+        })
+        .or_insert(vh);
+}
+
+fn cached_rsc_manifest(root: &Path) -> (Arc<[u8]>, String) {
+    let key = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    {
+        let guard = RSC_MANIFEST.lock().unwrap();
+        if let Some((cached_root, bytes, version)) = guard.as_ref() {
+            if cached_root == &key {
+                return (Arc::clone(bytes), version.clone());
+            }
+        }
+    }
+    let (bytes, version) = build_rsc_manifest(&key);
+    let mut guard = RSC_MANIFEST.lock().unwrap();
+    *guard = Some((key, Arc::clone(&bytes), version.clone()));
+    (bytes, version)
+}
+
+fn respond_rsc_manifest(req: tiny_http::Request, root: &Path) {
+    if !matches!(req.method(), tiny_http::Method::Get | tiny_http::Method::Head) {
+        let _ = req.respond(empty_cors(405).with_header(http_asset::header("Allow", "GET, HEAD")));
+        return;
+    }
+    let (bytes, version) = cached_rsc_manifest(root);
+    let body = tiny_http::Response::from_data(bytes.as_ref().to_vec())
+        .with_header(http_asset::header("X-Content-Type-Options", "nosniff"));
+    http_asset::respond(req, body.boxed(), RSC_MANIFEST_MIME, &version);
 }
 
 fn content_type(name: &str) -> &'static str {

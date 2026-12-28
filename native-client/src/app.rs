@@ -4363,6 +4363,7 @@ impl DmrunApp {
             );
             bridge.send_mode(NativeMode::InGame);
         }
+        self.spawn_rsc_manifest_sync(endpoint.clone(), false);
         self.active_endpoint = Some(endpoint);
         self.ws = Some(handle);
         self.last_ws_viewport = None;
@@ -6170,8 +6171,12 @@ impl DmrunApp {
                     } else {
                         self.pending_invalidate_paths.extend(paths.clone());
                     }
+                    self.audio.invalidate_paths(&paths);
                     if let Some(bridge) = self.ui_bridge.as_ref() {
                         bridge.invalidate_cached_assets(&paths);
+                    }
+                    if let Some(ep) = self.active_endpoint.clone() {
+                        self.spawn_rsc_manifest_sync(ep, true);
                     }
                 }
                 SessionEvent::RawUiPacket(val) => {
@@ -6204,6 +6209,41 @@ impl DmrunApp {
                 | SessionEvent::PovKeyframe(_)
                 | SessionEvent::ViewEdge { .. } => {}
             }
+        }
+    }
+
+    pub(super) fn spawn_rsc_manifest_sync(&self, endpoint: ServerEndpoint, bypass_etag: bool) {
+        let assets = self.assets.clone();
+        let audio_manifest = self.audio.manifest_handle();
+        let ui_manifest = self.ui_bridge.as_ref().map(|b| b.manifest_handle());
+        let wake_cb = self.session_wake_cb.clone();
+        self.rt.spawn_blocking(move || {
+            if let Some(manifest) = assets.fetch_or_revalidate_manifest(&endpoint, bypass_etag) {
+                let evicted =
+                    assets.apply_rsc_manifest(&endpoint.http_base, Arc::clone(&manifest));
+                audio_manifest.apply(&endpoint.http_base, Arc::clone(&manifest));
+                if let Some(ui) = ui_manifest {
+                    ui.apply(&endpoint.http_base, manifest);
+                }
+                if evicted > 0 {
+                    if let Some(cb) = wake_cb {
+                        cb();
+                    }
+                }
+            }
+        });
+    }
+
+    pub(super) fn clear_local_asset_caches(&mut self) {
+        self.assets.clear_all_caches();
+        self.audio.clear_all_caches();
+        if let Some(bridge) = self.ui_bridge.as_ref() {
+            bridge.clear_all_disk_cache();
+        }
+        self.pending_invalidate_all = true;
+        self.pending_invalidate_paths.clear();
+        if let Some(ep) = self.active_endpoint.clone() {
+            self.spawn_rsc_manifest_sync(ep, true);
         }
     }
 
@@ -9053,6 +9093,9 @@ impl DmrunApp {
             if outcome.register_protocol {
                 launcher_actions.push(LauncherAction::RegisterOsProtocol);
             }
+            if outcome.clear_asset_cache {
+                launcher_actions.push(LauncherAction::ClearAssetCache);
+            }
             self.toasts.render_overlay(ctx);
         });
 
@@ -9273,6 +9316,18 @@ impl DmrunApp {
                             }
                         }
                     }
+                }
+                LauncherAction::ClearAssetCache => {
+                    self.clear_local_asset_caches();
+                    let locale = UiLocale::from_code(&self.config.locale);
+                    self.toasts.push(
+                        locale.tr(
+                            "已清除本地资源缓存，正在重新加载最新资源。",
+                            "Cleared local resource cache; reloading fresh assets.",
+                        ),
+                        ToastSeverity::Success,
+                        4.5,
+                    );
                 }
                 LauncherAction::ToggleSettingsDrawer => {
                     self.settings_drawer.toggle();
@@ -11678,6 +11733,9 @@ impl HeadlessAgentRuntime {
             if outcome.register_protocol {
                 launcher_actions.push(LauncherAction::RegisterOsProtocol);
             }
+            if outcome.clear_asset_cache {
+                launcher_actions.push(LauncherAction::ClearAssetCache);
+            }
             self.app.toasts.render_overlay(ctx);
         });
 
@@ -11800,6 +11858,9 @@ impl HeadlessAgentRuntime {
                 }
                 LauncherAction::Toast(msg, sev) => {
                     self.app.toasts.push(msg, sev, 4.0);
+                }
+                LauncherAction::ClearAssetCache => {
+                    self.app.clear_local_asset_caches();
                 }
                 LauncherAction::SaveConfig | LauncherAction::RegisterOsProtocol => {}
             }

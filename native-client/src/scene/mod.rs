@@ -15,7 +15,7 @@ pub use animate_state::{
     protocol_slice_to_core, protocol_tracks_to_core, sample_app_at, sample_core_tracks_for_app,
     sample_filter_at, sampled_color_to_wire,
 };
-pub use assets::{AssetManager, DecodedSpriteSheet};
+pub use assets::{AssetManager, DecodedSpriteSheet, RscManifest, rsc_manifest_path_hash};
 pub use camera::{
     CameraFollow, FOG_POLAR_BINS, FOG_POLAR_H, FOG_POLAR_W, FogGrid, HitResult, StepGlide,
     ViewportConfig, ZoomMode, build_fog_grid, build_fog_polar_map,

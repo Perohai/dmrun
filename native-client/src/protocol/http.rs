@@ -9,7 +9,22 @@ use std::time::{Duration, Instant};
 
 const MAX_BATCH_PAYLOAD: usize = 8 * 1024 * 1024;
 const MAX_SINGLE_ASSET: usize = 32 * 1024 * 1024;
+const MAX_RSC_MANIFEST_BYTES: u64 = 16 * 1024 * 1024;
 const CANONICAL_GLOBAL_HUB_ORIGIN: &str = "https://dmrun.org";
+
+/// Response from `GET /rsc-manifest` (server-wide resource path-hash -> version-hash table).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RscManifestFetch {
+    /// `304 Not Modified` — client's locally persisted manifest matches the server.
+    NotModified,
+    /// `200 OK` — updated `DMRM` binary manifest bytes and optional `ETag`.
+    Updated {
+        bytes: Vec<u8>,
+        etag: Option<String>,
+    },
+    /// Server does not implement `/rsc-manifest` (`404`/`405`).
+    Unsupported,
+}
 
 fn deserialize_opt_string_or_int<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
 where
@@ -1294,6 +1309,36 @@ impl HttpClient {
         let encoded = encode_path_segments(rel_path);
         let url = endpoint.api_url(&format!("/rsc/{encoded}"));
         self.fetch_bytes_with_accept(&url, Some("image/webp, image/png, */*;q=0.8"))
+    }
+
+    /// Fetch `GET /rsc-manifest` with optional `If-None-Match` ETag revalidation so clients
+    /// can validate persistent `/rsc/` disk caches against server-side resource updates.
+    pub fn fetch_rsc_manifest(
+        &self,
+        endpoint: &ServerEndpoint,
+        if_none_match: Option<&str>,
+    ) -> Result<RscManifestFetch, String> {
+        let url = endpoint.api_url("/rsc-manifest");
+        let mut req = self
+            .agent
+            .get(&url)
+            .set("Accept", "application/vnd.dmrun.rsc-manifest")
+            .set("Accept-Encoding", "br, gzip");
+        if let Some(etag) = if_none_match.map(str::trim).filter(|s| !s.is_empty()) {
+            req = req.set("If-None-Match", etag);
+        }
+        match req.call() {
+            Ok(resp) => {
+                if resp.status() == 304 {
+                    return Ok(RscManifestFetch::NotModified);
+                }
+                let etag = resp.header("etag").map(ToString::to_string);
+                let bytes = read_response_bytes(resp, MAX_RSC_MANIFEST_BYTES, "/rsc-manifest")?;
+                Ok(RscManifestFetch::Updated { bytes, etag })
+            }
+            Err(ureq::Error::Status(404 | 405, _)) => Ok(RscManifestFetch::Unsupported),
+            Err(e) => Err(format!("GET /rsc-manifest failed: {e}")),
+        }
     }
 
     /// Fetch a `/rsc/<sound>` audio file advertising compact Ogg Vorbis (fully

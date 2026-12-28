@@ -503,7 +503,8 @@ impl DmrunApp {
                     if let Ok(ParsedAddress::Dmrun(ep)) = parse_address(&base) {
                         remote_base = Some(ep.http_base.clone());
                         self.assets.attach_endpoint(self.rt.handle(), ep.clone());
-                        self.audio.attach_endpoint(self.rt.handle(), ep);
+                        self.audio.attach_endpoint(self.rt.handle(), ep.clone());
+                        self.spawn_rsc_manifest_sync(ep, false);
                     } else {
                         self.replay_reply(json!({"message": locale.tr(
                             "回放存档中未包含资源服务器地址，请附带原服务器地址重新打开以加载贴图与音频。",

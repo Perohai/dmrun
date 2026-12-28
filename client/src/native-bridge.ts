@@ -592,6 +592,7 @@ export type NativeActionKind =
   | 'update_settings'
   | 'set_telemetry_stream'
   | 'register_protocol'
+  | 'clear_asset_cache'
   | 'save_sso_providers'
   | 'save_directory_mirrors'
   | 'launcher_refresh_directory'
