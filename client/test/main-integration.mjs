@@ -1904,7 +1904,7 @@ test('game entry integrates the shell, iframe bridge and wire protocol', async t
       { ...hudBase, id: 204, mo: 2, screen: true, abs: [96, 0] },
     );
     game.mouseOps = game.orderOps(ops);
-    let now = performance.now() + 2000;
+    let now = Math.ceil(performance.now()) + 2000;
     st.mock.method(performance, 'now', () => now);
     const mouse = (target, type, x, y = 32) => event(target, type, { clientX: x, clientY: y, button: 0 });
     const ghost = () => document.body.querySelector('.drag-ghost');
@@ -3782,7 +3782,7 @@ test('game entry integrates the shell, iframe bridge and wire protocol', async t
     assert.deepEqual(hover(), [['mouse_entered', 91]]);
     assert.equal(game.shown(tooltip), true);
     ws.receive({ ...view, t: 'view_delta', atoms: [], atom_order: [91], screen: [[92, 'CENTER,CENTER', 'HUD action', { m: 2 }]], screen_order: [92] });
-    let dragNow = performance.now() + 1000;
+    let dragNow = Math.ceil(performance.now()) + 1000;
     st.mock.method(performance, 'now', () => dragNow);
     const pressPoint = { ...pointer, button: 0, pointerId: 1 };
     const dragDx = Math.max(12, Math.ceil(6 * rect.width / canvas.width));
