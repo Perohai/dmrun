@@ -775,7 +775,10 @@ fn sync_worktree_with_timeouts(
                     .with_context(|| format!("create parent dir {}", parent.display()))?;
             }
         }
-        let dir_str = worktree_dir.to_string_lossy().into_owned();
+        // Keep canonical paths for Studio's containment checks. Git for Windows
+        // cannot clone into a verbatim path or fetch from one as a local remote.
+        let dir_str = crate::strip_windows_verbatim_prefix(worktree_dir.to_owned())
+            .to_string_lossy().into_owned();
         let valid_seed = seed_worktree
             .filter(|seed| *seed != worktree_dir && is_valid_seed_repo(seed));
 
@@ -783,7 +786,8 @@ fn sync_worktree_with_timeouts(
             let mut seeded = false;
             if let Some(seed) = valid_seed {
                 let seed_canon = seed.canonicalize().unwrap_or_else(|_| seed.to_path_buf());
-                let seed_str = seed_canon.to_string_lossy().into_owned();
+                let seed_str = crate::strip_windows_verbatim_prefix(seed_canon)
+                    .to_string_lossy().into_owned();
                 // Copy objects locally with `--no-hardlinks --no-checkout` (zero
                 // alternates fragility, works with detached HEAD / any branch), then
                 // repoint `origin` and fetch only the tiny delta over the network.
@@ -1086,11 +1090,12 @@ pub(super) fn stage_rollback(live: &Path, dir: &Path, target: &str) -> anyhow::R
     let target = run_git_checked(Some(live), &["rev-parse", "--verify", &format!("{target}^{{commit}}")])?;
     let target = target.trim();
     validate_commit_sha(target)?;
-    let source = live.canonicalize()?;
+    let source = crate::strip_windows_verbatim_prefix(live.canonicalize()?);
     let source = source.to_str().context("invalid working directory")?;
     if !dir.join(".git").exists() {
         let existed = dir.exists();
         let empty = !existed || is_dir_empty(dir);
+        let destination = crate::strip_windows_verbatim_prefix(dir.to_owned());
         if let Err(err) = run_git_checked_with_timeout(
             None,
             &[
@@ -1098,7 +1103,7 @@ pub(super) fn stage_rollback(live: &Path, dir: &Path, target: &str) -> anyhow::R
                 "--no-hardlinks",
                 "--",
                 source,
-                dir.to_str().context("invalid candidate path")?,
+                destination.to_str().context("invalid candidate path")?,
             ],
             GIT_CLONE_TIMEOUT,
         ) {
@@ -1127,8 +1132,10 @@ pub(super) fn install_first(live: &Path, staged: &Path, target: &str, origin: &s
     validate_commit_sha(target)?;
     require_clean(staged, &Layout::default())?;
     anyhow::ensure!(rev_parse_head(staged).as_deref() == Some(target), "staged checkout changed");
-    let source = staged.to_str().context("invalid candidate path")?;
-    let dir = live.to_str().context("invalid live path")?;
+    let source = crate::strip_windows_verbatim_prefix(staged.to_owned());
+    let destination = crate::strip_windows_verbatim_prefix(live.to_owned());
+    let source = source.to_str().context("invalid candidate path")?;
+    let dir = destination.to_str().context("invalid live path")?;
     run_git_checked_with_timeout(
         None,
         &["clone", "--no-hardlinks", "--", source, dir],
@@ -1150,7 +1157,7 @@ pub(super) fn prepare_switch(live: &Path, staged: &Path, target: &str, layout: &
         bail!("staged checkout changed since sync");
     }
     if base != target {
-        let source = staged.canonicalize()?;
+        let source = crate::strip_windows_verbatim_prefix(staged.canonicalize()?);
         let source = source.to_str().context("invalid candidate path")?;
         run_git_checked_with_timeout(
             Some(live),
@@ -2027,6 +2034,34 @@ mod tests {
         for (i, rel) in generated.iter().enumerate() {
             assert_eq!(fs::read_to_string(repo.join(rel)).unwrap(), format!("orig-{i}\n"));
         }
+    }
+
+    #[test]
+    fn studio_candidate_can_clone_and_fetch_between_local_checkouts() {
+        use crate::operator::store::{CreateInstanceRequest, Store};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::open(tmp.path().join("studio data")).unwrap();
+        let cfg = store.create(CreateInstanceRequest {
+            id: Some("game".into()), name: "Game".into(), ..Default::default()
+        }).unwrap().config;
+        let live = store.resolve_worktree_dir(&cfg);
+        fs::create_dir_all(&live).unwrap();
+        git_in(&live, &["init"]);
+        git_in(&live, &["commit", "--allow-empty", "-m", "v1"]);
+        let v1 = git_in(&live, &["rev-parse", "HEAD"]);
+        git_in(&live, &["commit", "--allow-empty", "-m", "v2"]);
+        let v2 = git_in(&live, &["rev-parse", "HEAD"]);
+
+        // Use the same canonicalized directory as Studio, including on Windows.
+        let candidate = store.candidate_dir(&cfg).unwrap();
+        stage_rollback(&live, &candidate, &v1).unwrap();
+        assert_eq!(git_in(&candidate, &["rev-parse", "HEAD"]), v1);
+        git_in(&candidate, &["commit", "--allow-empty", "-m", "candidate"]);
+        let next = git_in(&candidate, &["rev-parse", "HEAD"]);
+        assert_eq!(prepare_switch(&live, &candidate, &next, &Layout::default()).unwrap(), v2);
+        assert_eq!(git_in(&live, &["rev-parse", "HEAD"]), v2);
+        assert_eq!(git_in(&live, &["rev-parse", "--verify", &format!("{next}^{{commit}}")]), next);
     }
 
     #[test]
