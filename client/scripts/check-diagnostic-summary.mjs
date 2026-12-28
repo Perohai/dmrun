@@ -73,11 +73,10 @@ async function check(browser, origin, host, [width, height, locale, theme]) {
     page.on('request', r => { if (r.method() !== 'GET' || /diagnostics/i.test(r.url())) uploads.push(r.method()); });
     const item = key => page.locator('#diagnostic-' + key);
     const help = page.locator('#controls-help');
-    const button = page.locator('#help-toggle');
     const writes = () => page.evaluate(() => window.writes);
     const focus = () => page.evaluate(() => document.activeElement.id);
     await checkBindings(page, native);
-    await button.click();
+    await openControlsHelp(page);
     await help.waitFor();
     const label = await item('open').innerText();
     assert.ok(label);
@@ -131,13 +130,23 @@ async function check(browser, origin, host, [width, height, locale, theme]) {
   }
 }
 
+async function openControlsHelp(page) {
+  const button = page.locator('#help-toggle');
+  if (await button.isVisible()) {
+    await button.click();
+  } else {
+    await page.locator('#side-tools-more').click();
+    await page.locator('#side-tools-menu [data-tool-id="help-toggle"]').click();
+  }
+}
+
 async function checkBindings(page, native) {
   await page.evaluate(native => {
     const { macros } = native ? window.dmrunNativeShell : window.dmrun;
     for (let i = 0; i < 60; i++) macros.set((i % 2 ? 'ALT+CTRL+SHIFT+NUMPAD' : 'SHIFT+F') + i, { control: '', command: 'action-' + i });
     macros.set('NORTHEAST+UP', { control: '', command: 'open-the-nearest-door-and-close-it-behind-you '.repeat(3) });
   }, native);
-  await page.locator('#help-toggle').click();
+  await openControlsHelp(page);
   const layout = await page.locator('#controls-help').evaluate(dialog => {
     const rows = [...dialog.querySelectorAll('.controls-row')].filter(row => !row.hidden);
     const boxes = rows.map(row => [...row.children].map(cell => cell.getBoundingClientRect()));
