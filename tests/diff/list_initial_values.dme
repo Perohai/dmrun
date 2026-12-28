@@ -1,0 +1,44 @@
+// Runtime type paths and initial() expose the initializer, not the list instance.
+/datum/fields
+    var/list/plain = list(1, 2)
+    var/list/folded = list(1+0, 4/2)
+    var/list/reordered = list(2, 1)
+    var/list/empty = list()
+    var/list/sized = new /list(2)
+    var/list/implied = new(2)
+    var/brackets[2]
+    var/list/negative_zero = list(-0)
+    var/list/positive_zero = list(0)
+    var/list/entries = list("foo" = list(/obj, "bar"), "baz" = null)
+    var/list/other = list("foo" = list(/obj, "bar"), "baz")
+    var/static/list/shared = list(1, 2)
+
+/datum/fields/child
+
+/datum/fields/override
+    plain = list(2, 1)
+
+/datum/fields/proc/current()
+    return initial(plain)
+
+/world/New()
+    var/datum/fields/A = new
+    var/datum/fields/B = new
+    var/datum/fields/child/C = new
+    var/datum/fields/override/D = new
+    var/datum/fields/T = A.type
+    var/template = initial(A.plain)
+    var/assoc = initial(A.entries)
+    var/list/store = list()
+    store[template] = "plain"
+    store[assoc] = "entries"
+    A.plain += 3
+    world.log << "value [islist(template)] [isnull(template)] [!!template] [length(template)] '[template]'"
+    world.log << "paths [template == T.plain] [template == initial(T.plain)] [template == A.current()] [template == initial(A.vars["plain"])]"
+    world.log << "identity [template == initial(B.plain)] [template == initial(C.plain)] [template == initial(D.plain)] [template == initial(A.folded)] [initial(D.plain) == initial(A.reordered)]"
+    world.log << "distinct [template != initial(A.empty)] [template != initial(A.sized)] [assoc != initial(A.other)] [initial(A.empty) == T.empty]"
+    world.log << "dimensions [initial(A.sized) == initial(A.implied)] [isnull(initial(A.brackets))] [isnull(T.brackets)] [length(A.brackets)]"
+    world.log << "zero [initial(A.negative_zero) == initial(A.positive_zero)]"
+    world.log << "keys [store[initial(B.plain)]] [store[initial(C.entries)]] [length(store)]"
+    world.log << "instances [A.plain.len] [B.plain.len] [islist(/datum/fields::plain)] [islist(initial(A.shared))] [A.shared == T.shared]"
+    del world

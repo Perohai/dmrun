@@ -237,6 +237,23 @@ pub enum EmptyListInitializer {
     Constructor,
 }
 
+/// A populated list initializer is an opaque, immutable value in DM. Its
+/// identity includes the order and structure of its folded arguments.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub struct ListTemplate(pub(crate) Vec<ListToken>);
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub(crate) enum ListToken {
+    List(usize),
+    Constructor(usize),
+    Association,
+    Null,
+    Number(u32),
+    Text(String),
+    Resource(String),
+    Path(Vec<String>),
+}
+
 #[derive(Clone, Debug)]
 pub enum Value {
     Null,
@@ -267,6 +284,7 @@ pub enum Value {
     LazyEmptyList,
     /// The compile-time value returned by initial() for an empty-list field.
     EmptyListInitializer(EmptyListInitializer),
+    ListTemplate(Rc<ListTemplate>),
     /// Opaque value visible while a global directly constructs an object.
     GlobalInitializer(u32),
 }
@@ -338,6 +356,7 @@ pub(crate) fn value_num_jit_layout() -> Option<(usize, u8, usize)> {
                 Value::LazyEmptyList,
                 Value::EmptyListInitializer(EmptyListInitializer::Literal),
                 Value::EmptyListInitializer(EmptyListInitializer::Constructor),
+                Value::ListTemplate(Rc::default()),
                 Value::GlobalInitializer(0),
             ]
         };
@@ -415,6 +434,7 @@ pub enum Key {
     Global,
     LazyEmptyList,
     EmptyListInitializer(EmptyListInitializer),
+    ListTemplate(Rc<ListTemplate>),
     GlobalInitializer(u32),
 }
 
@@ -439,6 +459,7 @@ pub(crate) enum KeyRef<'a> {
     Global,
     LazyEmptyList,
     EmptyListInitializer(EmptyListInitializer),
+    ListTemplate(&'a ListTemplate),
     GlobalInitializer(u32),
 }
 
@@ -449,6 +470,7 @@ impl<'a> KeyRef<'a> {
             Value::Null => Self::Null,
             Value::LazyEmptyList => Self::LazyEmptyList,
             Value::EmptyListInitializer(init) => Self::EmptyListInitializer(*init),
+            Value::ListTemplate(t) => Self::ListTemplate(t),
             Value::GlobalInitializer(id) => Self::GlobalInitializer(*id),
             Value::Num(n) => Self::Num(num_key_bits(*n)),
             Value::Text(t) => Self::Text(t),
@@ -486,6 +508,7 @@ impl Key {
             Key::Global => KeyRef::Global,
             Key::LazyEmptyList => KeyRef::LazyEmptyList,
             Key::EmptyListInitializer(init) => KeyRef::EmptyListInitializer(*init),
+            Key::ListTemplate(t) => KeyRef::ListTemplate(t),
             Key::GlobalInitializer(id) => KeyRef::GlobalInitializer(*id),
         }
     }
@@ -510,6 +533,7 @@ impl PartialEq for KeyRef<'_> {
             (Self::Res(a), Self::Res(b)) => a == b,
             (Self::Proc(a), Self::Proc(b)) => std::ptr::eq(a, b) || a == b,
             (Self::EmptyListInitializer(a), Self::EmptyListInitializer(b)) => a == b,
+            (Self::ListTemplate(a), Self::ListTemplate(b)) => a == b,
             (Self::GlobalInitializer(a), Self::GlobalInitializer(b)) => a == b,
             _ => false,
         }
@@ -574,6 +598,10 @@ impl std::hash::Hash for KeyRef<'_> {
                 state.write_u8(15);
                 id.hash(state);
             }
+            Self::ListTemplate(t) => {
+                state.write_u8(16);
+                t.hash(state);
+            }
         }
     }
 }
@@ -624,7 +652,7 @@ fn hash_key_ref(kr: KeyRef<'_>) -> u64 {
         KeyRef::LazyEmptyList => finalize_assoc_hash(0x1d),
         KeyRef::EmptyListInitializer(init) => finalize_assoc_hash(0x20 + init as u64),
         KeyRef::GlobalInitializer(id) => finalize_assoc_hash(0x22 + u64::from(id)),
-        KeyRef::Res(_) | KeyRef::Proc(_) => hash_key_ref_cold(kr),
+        KeyRef::Res(_) | KeyRef::Proc(_) | KeyRef::ListTemplate(_) => hash_key_ref_cold(kr),
     }
 }
 
@@ -1527,6 +1555,7 @@ impl Value {
             Value::Null => Key::Null,
             Value::LazyEmptyList => Key::LazyEmptyList,
             Value::EmptyListInitializer(init) => Key::EmptyListInitializer(*init),
+            Value::ListTemplate(t) => Key::ListTemplate(t.clone()),
             Value::GlobalInitializer(id) => Key::GlobalInitializer(*id),
             Value::Num(n) => Key::Num(num_key_bits(*n)),
             Value::Text(t) => Key::Text(TextKey(t.flattened())),
@@ -1595,6 +1624,7 @@ impl Value {
         match (self, o) {
             (Value::Null, Value::Null) => true,
             (Value::EmptyListInitializer(a), Value::EmptyListInitializer(b)) => a == b,
+            (Value::ListTemplate(a), Value::ListTemplate(b)) => a == b,
             (Value::GlobalInitializer(a), Value::GlobalInitializer(b)) => a == b,
             (Value::Num(a), Value::Num(b)) => a == b,
             (Value::Text(a), Value::Text(b)) => a.dm_eq(b),
@@ -1626,7 +1656,7 @@ impl Value {
         match self {
             Value::Null => "null",
             Value::LazyEmptyList => unreachable!("unmaterialized instance field"),
-            Value::EmptyListInitializer(_) | Value::GlobalInitializer(_) => "initializer",
+            Value::EmptyListInitializer(_) | Value::ListTemplate(_) | Value::GlobalInitializer(_) => "initializer",
             Value::Num(_) => "num",
             Value::Text(_) => "text",
             Value::Ref(_) => "ref",
@@ -2546,7 +2576,7 @@ impl DmList {
 /// Canonical float bits for list keys and multiset equality: `-0.0` and
 /// `+0.0` share `0`, while all other bit patterns (including `NaN`) stay intact.
 #[inline]
-fn num_key_bits(n: f32) -> u32 {
+pub(crate) fn num_key_bits(n: f32) -> u32 {
     if n == 0.0 { 0 } else { n.to_bits() }
 }
 

@@ -1657,23 +1657,69 @@ impl Vm {
         decl_ty: Option<NodeIndex>,
     ) -> Option<crate::value::EmptyListInitializer> {
         let list_ty = self.find_type("/list");
-        let builtin_list_new = list_ty.is_some_and(|lt| {
-            self.find_proc(lt, "New")
-                .and_then(|(owner, idx)| self.active_proc_at(owner, idx, "New"))
-                .is_none_or(|p| p.location.is_builtins())
-        });
         let initializer = empty_list_initializer(
             value,
             list_ty.is_some_and(|t| decl_ty == Some(t)),
-            builtin_list_new,
+            list_ty.is_some_and(|lt| self.builtin_list_new(lt)),
         )?;
-        if crate::vm_exec::is_special_field_sym(sym) {
+        self.is_user_list_field(ty, sym).then_some(initializer)
+    }
+
+    fn builtin_list_new(&self, list_ty: NodeIndex) -> bool {
+        self.find_proc(list_ty, "New")
+            .and_then(|(owner, idx)| self.active_proc_at(owner, idx, "New"))
+            .is_none_or(|p| p.location.is_builtins())
+    }
+
+    fn initial_list_field(
+        &mut self,
+        ty: NodeIndex,
+        sym: Sym,
+        value: &'static dm::objtree::VarValue,
+        decl_ty: Option<NodeIndex>,
+    ) -> Option<Value> {
+        if let Some(init) = self.empty_list_field_initializer(ty, sym, value, decl_ty) {
+            return Some(Value::EmptyListInitializer(init));
+        }
+        let mut expr = value.expression.as_ref()?;
+        while let Some(Term::Expr(inner)) = expr.as_term() {
+            expr = inner;
+        }
+        let (items, constructor) = match expr.as_term()? {
+            Term::List(items) => (items, false),
+            Term::NewImplicit { args: Some(args) } if decl_ty.is_some() && decl_ty == self.find_type("/list") => (args, true),
+            Term::NewPrefab { prefab, args: Some(args) } if prefab.vars.is_empty()
+                && matches!(&prefab.path[..], [(dm::ast::PathOp::Slash, name)] if name == "list") => (args, true),
+            _ => return None,
+        };
+        if items.is_empty() || !self.is_user_list_field(ty, sym) {
             return None;
+        }
+        if constructor {
+            // The parser lowers var/items[n] to a synthetic new /list(n).
+            // Only an explicit constructor has a non-null initial value.
+            if matches!(expr, Expression::Base { term, .. } if term.location.is_builtins()) {
+                return Some(Value::Null);
+            }
+            if !self.builtin_list_new(self.find_type("/list")?) {
+                return None;
+            }
+        }
+        // Like literal_lists, this cache uses the address of the immutable AST.
+        self.caches.list_templates.entry(expr as *const _ as usize)
+            .or_insert_with(|| crate::vm_comp::list_template(items, constructor).map(Rc::new))
+            .clone()
+            .map(Value::ListTemplate)
+    }
+
+    fn is_user_list_field(&self, ty: NodeIndex, sym: Sym) -> bool {
+        if crate::vm_exec::is_special_field_sym(sym) {
+            return false;
         }
         // Built-in fields can have attached list behavior or native readers.
         let name = self.sym_str(sym);
         let mut cur = Some(ty);
-        let user_non_static_decl = loop {
+        loop {
             let Some(t) = cur else { break false };
             if !self.hot_var_types.is_empty() && self.hot_var_types.contains(&t) {
                 if let Some(entry) = self.hot_var_decls.get(&(t, sym)) {
@@ -1706,8 +1752,7 @@ impl Vm {
                 break !d.location.is_builtins() && !d.var_type.flags.is_static();
             }
             cur = self.parent_type_of(t);
-        };
-        user_non_static_decl.then_some(initializer)
+        }
     }
 
     /// The caller's `try` does not catch errors in `body`, it only keeps them out of the log
@@ -2660,8 +2705,8 @@ impl Vm {
             if let Some(val) = var_val {
                 let decl_ty = self.declared_type_sym(ty, sym);
                 if initial {
-                    if let Some(init) = self.empty_list_field_initializer(ty, sym, val, decl_ty) {
-                        return Ok(Some(Value::EmptyListInitializer(init)));
+                    if let Some(init) = self.initial_list_field(ty, sym, val, decl_ty) {
+                        return Ok(Some(init));
                     }
                 }
                 let mut f = Frame::new(Value::Null, Value::Null);

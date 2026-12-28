@@ -3093,6 +3093,7 @@ pub struct Vm {
     file_refs: std::cell::RefCell<RefInterner<ResourceName>>,
     pub(crate) resource_refs: std::cell::RefCell<RefInterner<ResourceName>>,
     pub(crate) proc_refs: std::cell::RefCell<RefInterner<Rc<ProcRef>>>,
+    list_template_refs: std::cell::RefCell<RefInterner<Rc<ListTemplate>>>,
     pub(crate) list_refs: std::cell::RefCell<ListRefs>,
     pub(crate) list_refs_gc_at: std::cell::Cell<usize>,
     pub(crate) var_inits: HashMap<NodeIndex, Rc<Vec<VarInit>>>,
@@ -3340,6 +3341,7 @@ pub(crate) struct Caches {
     inherited_literals: HashMap<usize, Value>,
     // Only flat, immutable scalar literals qualify; the list identity is always fresh.
     literal_lists: HashMap<usize, Option<DmList>>,
+    list_templates: HashMap<usize, Option<Rc<ListTemplate>>>,
     /// "/obj/item" -> type.
     type_by_path: HashMap<&'static str, NodeIndex>,
     /// Dense active `parent_type` per `NodeIndex` (`NodeIndex::end()` = no parent).
@@ -3409,6 +3411,7 @@ impl Caches {
             + map_b(&self.default_maps) + default_maps_inner
             + map_b(&self.inherited_literals)
             + map_b(&self.literal_lists)
+            + map_b(&self.list_templates)
             + map_b(&self.type_by_path)
             + self.parent_types.capacity() * size_of::<NodeIndex>()
             + self.method_layout.capacity() * size_of::<NodeIndex>()
@@ -3773,8 +3776,12 @@ impl Vm {
         match v {
             Value::LazyEmptyList => unreachable!("unmaterialized instance field"),
             Value::EmptyListInitializer(init) => format!("[0x3e00000{}]", *init as u8),
-            // The first two initializer references are reserved for empty lists.
-            Value::GlobalInitializer(id) => format!("[0x3e{:06x}]", id.wrapping_add(2) & 0x00ff_ffff),
+            // Reserve 0 and 1 for empty lists and separate the other initializer kinds.
+            Value::GlobalInitializer(id) => format!("[0x3e{:06x}]", id.wrapping_add(2) & 0x007f_ffff),
+            Value::ListTemplate(t) => {
+                let id = self.list_template_refs.borrow_mut().intern(t);
+                format!("[0x3e{:06x}]", 0x0080_0000 | (id & 0x007f_ffff))
+            }
             Value::Null | Value::Pointer(_) | Value::External(_) | Value::WorldLog | Value::Global => REF_NULL.to_string(),
             Value::Num(n) => num_ref_string(*n),
             Value::Text(t) => text_ref_string(&t.flat()),

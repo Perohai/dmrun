@@ -231,6 +231,7 @@ fn value_num_null_jit_layout() -> Option<(usize, u8, usize, Option<u8>)> {
                     Value::LazyEmptyList,
                     Value::EmptyListInitializer(EmptyListInitializer::Literal),
                     Value::EmptyListInitializer(EmptyListInitializer::Constructor),
+                    Value::ListTemplate(Rc::default()),
                     Value::GlobalInitializer(0),
                 ]
             };

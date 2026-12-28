@@ -110,7 +110,7 @@ impl Vm {
     pub fn to_arg(&self, v: &Value) -> Arg {
         match v {
             Value::LazyEmptyList => unreachable!("unmaterialized instance field"),
-            Value::EmptyListInitializer(_) | Value::GlobalInitializer(_) => Arg::Datum("".into(), self.value_ref_string(v).into()),
+            Value::EmptyListInitializer(_) | Value::ListTemplate(_) | Value::GlobalInitializer(_) => Arg::Datum("".into(), self.value_ref_string(v).into()),
             Value::Pointer(_) => Arg::Datum("/pointer".into(), REF_NULL.into()),
             Value::Null => Arg::Null(REF_NULL.into()),
             Value::Num(n) => Arg::Num(*n),
@@ -165,7 +165,7 @@ impl Vm {
             Value::LazyEmptyList => unreachable!("unmaterialized instance field"),
             Value::Text(t) => t.clone(),
             Value::Num(n) => Text::plain(&text::fmt_num(*n)),
-            Value::Null | Value::DeletedSrc(_) | Value::WorldLog | Value::Global | Value::External(_) | Value::Pointer(_) | Value::EmptyListInitializer(_) | Value::GlobalInitializer(_) => Text::plain(""),
+            Value::Null | Value::DeletedSrc(_) | Value::WorldLog | Value::Global | Value::External(_) | Value::Pointer(_) | Value::EmptyListInitializer(_) | Value::ListTemplate(_) | Value::GlobalInitializer(_) => Text::plain(""),
             Value::Ref(id) => match self.obj(*id) {
                 Some(o) if o.kind.is_atom() => {
                     let Some(Value::Text(t)) = o.vars.get_sym(sym::NAME) else {

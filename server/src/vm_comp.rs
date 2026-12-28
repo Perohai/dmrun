@@ -4060,6 +4060,57 @@ fn unary_incr_delta(u: UnaryOp) -> Option<i8> {
     }
 }
 
+/// Describe a constant list without constructing it or evaluating user code.
+/// Prefix lengths keep nested lists and associations distinct. Unknown
+/// expressions stay on the existing runtime path.
+pub(crate) fn list_template(items: &[Expression], constructor: bool) -> Option<crate::value::ListTemplate> {
+    use crate::value::{ListTemplate, ListToken as Token};
+
+    fn append_value(expr: &Expression, out: &mut Vec<Token>) -> Option<()> {
+        match expr.as_term() {
+            Some(Term::Expr(inner)) => return append_value(inner, out),
+            Some(Term::List(items)) => {
+                out.push(Token::List(items.len()));
+                for item in items { append_list_item(item, out)?; }
+            }
+            Some(Term::Resource(path)) => out.push(Token::Resource(path.clone())),
+            Some(Term::Prefab(p)) if p.vars.is_empty() && p.path.iter().all(|(op, _)| *op == PathOp::Slash) => {
+                out.push(Token::Path(p.path.iter().map(|(_, name)| name.clone()).collect()));
+            }
+            _ => out.push(match try_fold_const(expr)? {
+                FoldVal::Null => Token::Null,
+                FoldVal::Num(n) => Token::Number(crate::value::num_key_bits(n)),
+                FoldVal::Str(s) => Token::Text(s),
+            }),
+        }
+        Some(())
+    }
+
+    fn append_list_item(expr: &Expression, out: &mut Vec<Token>) -> Option<()> {
+        if let Expression::AssignOp { op: AssignOp::Assign, lhs, rhs } = expr {
+            out.push(Token::Association);
+            match lhs.as_term() {
+                Some(Term::Ident(s)) => out.push(Token::Text(s.to_string())),
+                Some(Term::Null) => out.push(Token::Text("null".into())),
+                _ => append_value(lhs, out)?,
+            }
+            return append_value(rhs, out);
+        }
+        append_value(expr, out)
+    }
+
+    let mut tokens = Vec::with_capacity(items.len() + 1);
+    tokens.push(if constructor { Token::Constructor(items.len()) } else { Token::List(items.len()) });
+    for item in items {
+        if constructor {
+            append_value(item, &mut tokens)?;
+        } else {
+            append_list_item(item, &mut tokens)?;
+        }
+    }
+    Some(ListTemplate(tokens))
+}
+
 // Only immutable scalars go in the prototype. Every evaluation copies the
 // item vector and associations. Nested list expressions build their own lists.
 pub(crate) fn literal_list(items: &[Expression]) -> Option<DmList> {

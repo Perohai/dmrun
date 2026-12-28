@@ -1713,22 +1713,7 @@ impl Vm {
             // Reading a var through a type path gives the compile-time default.
             // A var read on a type path at run time (`path:var`) gives its
             // compile-time default, or null if the type has no such var.
-            Value::Path(t) => {
-                let t = *t;
-                let Some(val) = self.type_var_default_opt(t, sym)? else {
-                    return Ok(Value::Null);
-                };
-                if matches!(sym, sym::DIR | sym::TRANSFORM)
-                    && (self.kind_of_type(t).is_atom() || self.has_type_flag(t, tflags::IMAGE))
-                {
-                    return if sym == sym::DIR {
-                        Ok(compile_time_dir(&val))
-                    } else {
-                        self.transform_matrix_or_identity(val)
-                    };
-                }
-                return Ok(val);
-            }
+            Value::Path(t) => return Ok(self.initial_type_var_opt(*t, sym)?.unwrap_or(Value::Null)),
             Value::List(l) if sym == sym::LEN => {
                 self.prune_alist_dead_refs(l);
                 return Ok(Value::Num(self.list_len(l) as f32));

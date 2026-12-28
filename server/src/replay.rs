@@ -629,6 +629,10 @@ impl<'a> StateHasher<'a> {
                 self.u8(18);
                 self.u32(*id);
             }
+            Value::ListTemplate(t) => {
+                self.u8(19);
+                self.h.update(bincode::serialize(t.as_ref()).expect("serialize list template"));
+            }
             Value::List(list) => {
                 let ptr = Rc::as_ptr(list) as usize;
                 if let Some(&existing) = self.list_ids.get(&ptr) {
@@ -982,6 +986,7 @@ pub fn diff_world_states(a: &Vm, b: &Vm) -> String {
             Value::LazyEmptyList => "lazy_empty_list".into(),
             Value::EmptyListInitializer(i) => format!("empty_list_init({i:?})"),
             Value::GlobalInitializer(id) => format!("global_init({id})"),
+            Value::ListTemplate(t) => format!("list_init({t:?})"),
         }
     }
     if a.time.to_bits() != b.time.to_bits() || a.tick_count != b.tick_count {
