@@ -40,6 +40,7 @@ function instance(id: string, name: string): Instance {
     extra_args: [],
     extra_env: {},
     build_command: [],
+    build_triggers: [],
     test_merges: [],
     resolved_worktree_dir: "worktrees/" + id,
     webhook_path: "/api/v1/instances/" + id + "/webhook",

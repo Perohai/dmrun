@@ -58,6 +58,7 @@ export const SETTINGS: readonly Setting[] = [
   one("runtime", "defines", "tags"),
   one("runtime", "extra_args", "lines", { right: "owner" }),
   one("runtime", "build_command", "lines", { right: "owner" }),
+  one("runtime", "build_triggers", "lines", { right: "owner" }),
   one("runtime", "extra_env", "env", { right: "owner" }),
   one("community", "server_name", "text"),
   one("community", "server_desc", "text"),

@@ -236,6 +236,8 @@ export interface Runtime {
   deployment?: Deployment;
   crash_count: number;
   telemetry?: Telemetry;
+  build_stamp?: string | null;
+  build_commit?: string | null;
 }
 export interface Merge {
   pr_number: number;
@@ -253,7 +255,7 @@ export interface Instance {
   dme_path: string;
   worktree_dir?: string | null;
   auto_pull_interval_mins: number;
-  auto_deploy_mode: "manual" | "round_end" | "immediate";
+  auto_deploy_mode: "hot_reload" | "manual" | "round_end" | "immediate";
   webhook_secret: string;
   http_port: number;
   bind_addr: string;
@@ -291,6 +293,7 @@ export interface Instance {
   extra_args: string[];
   extra_env: Record<string, string>;
   build_command?: string[];
+  build_triggers?: string[];
   test_merges: Merge[];
   runtime: Runtime;
   resolved_worktree_dir: string;

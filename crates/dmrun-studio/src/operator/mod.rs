@@ -20,14 +20,16 @@ use crate::now_ms;
 
 use self::git::{GitRollbackResult, GitStatusInfo, GitSyncResult};
 use self::store::{InstanceView, Store};
-use self::supervisor::{ArmUpgradeResult, PrewarmResult, Supervisor};
+use self::supervisor::{ArmUpgradeResult, BuildOutcome, BuildResult, PrewarmResult, Supervisor};
 
-/// Combined result returned by `deploy_instance` (`sync -> prewarm -> arm/restart`).
+/// Combined result returned by `deploy_instance` (`sync -> build -> prewarm -> arm/restart`).
 #[derive(Clone, Debug, Serialize)]
 pub struct DeployResult {
     pub ok: bool,
     pub mode: String,
     pub sync: Option<GitSyncResult>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub build: Option<BuildResult>,
     pub prewarm: Option<PrewarmResult>,
     pub arm_upgrade: Option<ArmUpgradeResult>,
     pub restarted_pid: Option<u32>,
@@ -608,6 +610,82 @@ impl OperatorManager {
         Ok(status)
     }
 
+    fn trigger_live_hot_reload(&self, instance_id: &str, detail: &str) {
+        let body = serde_json::json!({});
+        let hr = self.proxy_round(instance_id, "POST", "/admin/hot-reload", Some(&body));
+        let raw_body = String::from_utf8_lossy(&hr.body);
+        let snippet: String = raw_body.trim().chars().take(240).collect();
+        if (200..300).contains(&hr.status) {
+            self.supervisor.push_studio_log(
+                instance_id,
+                format!(
+                    "live hot-reload triggered for {detail} (HTTP {}): {}",
+                    hr.status, snippet
+                ),
+            );
+        } else {
+            self.supervisor.push_studio_log(
+                instance_id,
+                format!(
+                    "live hot-reload trigger skipped/failed (non-fatal, HTTP {}): {}",
+                    hr.status, snippet
+                ),
+            );
+        }
+    }
+
+    /// Manually run the configured `build_command` in the instance's live checkout.
+    /// When `force` is true, bypasses `build_stamp` and `build_triggers`.
+    pub fn build_instance(&self, instance_id: &str, force: bool) -> anyhow::Result<BuildResult> {
+        let deployment = self.supervisor.deployment_lock(instance_id);
+        let _guard = deployment.lock().unwrap();
+        self.supervisor.require_mutable(instance_id)?;
+        let rec = self
+            .store
+            .get(instance_id)
+            .with_context(|| format!("instance '{instance_id}' not found"))?;
+        let live = self.store.resolve_worktree_dir(&rec.config);
+        if !live.exists() {
+            bail!(
+                "worktree directory does not exist: {} (sync git first or set worktree_dir)",
+                live.display()
+            );
+        }
+        let _checkout = if rec.config.external_managed {
+            lock_checkout(&live, false)?
+        } else {
+            self.supervisor.live_workspace(&rec.config)?
+        };
+        if live.join(".git").exists() {
+            git::prepare_layout(&live, &git::Layout::of(&rec.config), false)
+                .context("prepare checkout layout before build")?;
+        }
+        let result = self
+            .supervisor
+            .build_live_with_options(&rec.config, &live, force, None);
+        match result {
+            Ok(build_res) => {
+                if build_res.outcome == BuildOutcome::Ran
+                    && rec.config.hot_reload
+                    && (rec.config.external_managed || self.supervisor.is_running(instance_id))
+                {
+                    self.trigger_live_hot_reload(instance_id, "build outputs");
+                }
+                Ok(build_res)
+            }
+            Err(err) => {
+                self.supervisor
+                    .push_studio_log(instance_id, format!("live build failed: {err:#}"));
+                let _ = self.store.mutate_record(instance_id, true, |r| {
+                    if !has_pending_binary_only_deploy(&r.runtime) {
+                        r.runtime.deployment.transition("failed", Some("build_failed"));
+                    }
+                });
+                Err(err)
+            }
+        }
+    }
+
     /// Sync git branch & enabled PR test-merges, persisting updated commits & merge statuses.
     pub fn sync_git(&self, instance_id: &str) -> anyhow::Result<GitSyncResult> {
         let deployment = self.supervisor.deployment_lock(instance_id);
@@ -648,14 +726,31 @@ impl OperatorManager {
             } else {
                 self.supervisor.live_workspace(&rec.config)
             };
-            let sync = lock_res.and_then(|_checkout| {
-                git::fast_forward_live_worktree(
-                    &live,
-                    &rec.config.repo_url,
-                    &rec.config.branch,
-                    &git::Layout::of(&rec.config),
-                )
-            });
+            let checkout_guard = match lock_res {
+                Ok(g) => g,
+                Err(e) => {
+                    let now = now_ms();
+                    let failures = rec.runtime.pull_failures.saturating_add(1);
+                    let retry = retry_delay_ms(failures, rand::random());
+                    self.store.mutate_record(instance_id, true, |r| {
+                        r.runtime.pull_failures = failures;
+                        r.runtime.next_pull_at_ms = Some(now.saturating_add(retry));
+                        if !has_pending_binary_only_deploy(&r.runtime) {
+                            r.runtime.deployment.candidate_commit = None;
+                            r.runtime.deployment.candidate_sha256 = None;
+                            r.runtime.deployment.base_commit = None;
+                            r.runtime.deployment.transition("failed", Some("sync_failed"));
+                        }
+                    })?;
+                    return Err(e);
+                }
+            };
+            let sync = git::fast_forward_live_worktree(
+                &live,
+                &rec.config.repo_url,
+                &rec.config.branch,
+                &git::Layout::of(&rec.config),
+            );
             let now = now_ms();
             let res = match sync {
                 Ok(r) => r,
@@ -698,31 +793,53 @@ impl OperatorManager {
             self.supervisor
                 .push_studio_log(instance_id, res.message.clone());
 
-            if !res.changed_files.is_empty() && rec.config.hot_reload {
-                let body = serde_json::json!({});
-                let hr = self.proxy_round(instance_id, "POST", "/admin/hot-reload", Some(&body));
-                let raw_body = String::from_utf8_lossy(&hr.body);
-                let snippet: String = raw_body.trim().chars().take(240).collect();
-                if (200..300).contains(&hr.status) {
-                    self.supervisor.push_studio_log(
-                        instance_id,
-                        format!(
-                            "live hot-reload triggered for {} changed file(s) (HTTP {}): {}",
-                            res.changed_files.len(),
-                            hr.status,
-                            snippet
-                        ),
-                    );
-                } else {
-                    self.supervisor.push_studio_log(
-                        instance_id,
-                        format!(
-                            "live hot-reload trigger skipped/failed (non-fatal, HTTP {}): {}",
-                            hr.status,
-                            snippet
-                        ),
-                    );
+            let build_res = if !rec.config.build_command.is_empty() {
+                match self.supervisor.build_live_with_options(
+                    &rec.config,
+                    &live,
+                    false,
+                    Some(&res.changed_files),
+                ) {
+                    Ok(br) => Some(br),
+                    Err(build_err) => {
+                        drop(checkout_guard);
+                        self.supervisor
+                            .push_studio_log(instance_id, format!("live build failed: {build_err:#}"));
+                        let failures = rec.runtime.pull_failures.saturating_add(1);
+                        let retry = retry_delay_ms(failures, rand::random());
+                        let _ = self.store.mutate_record(instance_id, true, |r| {
+                            r.runtime.pull_failures = failures;
+                            r.runtime.next_pull_at_ms = Some(now_ms().saturating_add(retry));
+                            if !has_pending_binary_only_deploy(&r.runtime) {
+                                r.runtime.deployment.transition("failed", Some("build_failed"));
+                            }
+                        });
+                        if !res.changed_files.is_empty() && rec.config.hot_reload {
+                            self.trigger_live_hot_reload(
+                                instance_id,
+                                &format!("{} changed file(s)", res.changed_files.len()),
+                            );
+                        }
+                        return Err(build_err);
+                    }
                 }
+            } else {
+                None
+            };
+            drop(checkout_guard);
+
+            let build_ran = build_res
+                .as_ref()
+                .is_some_and(|b| b.outcome == BuildOutcome::Ran);
+            if (!res.changed_files.is_empty() || build_ran) && rec.config.hot_reload {
+                let detail = if !res.changed_files.is_empty() && build_ran {
+                    format!("{} changed file(s) and build outputs", res.changed_files.len())
+                } else if build_ran {
+                    "build outputs".to_string()
+                } else {
+                    format!("{} changed file(s)", res.changed_files.len())
+                };
+                self.trigger_live_hot_reload(instance_id, &detail);
             }
             return Ok(res);
         }
@@ -924,6 +1041,24 @@ impl OperatorManager {
         }
         if let Some(rec) = self.store.get(instance_id) {
             if self.can_live_hot_reload_sync_for_mode(&rec, mode) {
+                let mut build = None;
+                if sync_res.is_none() && !rec.config.build_command.is_empty() {
+                    let live = self.store.resolve_worktree_dir(&rec.config);
+                    if live.exists() {
+                        let _checkout = if rec.config.external_managed {
+                            lock_checkout(&live, false)?
+                        } else {
+                            self.supervisor.live_workspace(&rec.config)?
+                        };
+                        let br = self
+                            .supervisor
+                            .build_live_with_options(&rec.config, &live, false, None)?;
+                        if br.outcome == BuildOutcome::Ran && rec.config.hot_reload {
+                            self.trigger_live_hot_reload(instance_id, "build outputs");
+                        }
+                        build = Some(br);
+                    }
+                }
                 let prefix = if rec.config.external_managed {
                     "externally managed deploy complete"
                 } else {
@@ -939,6 +1074,10 @@ impl OperatorManager {
                         s.message
                     ),
                     (Some(s), _) => format!("{prefix}: {}", s.message),
+                    (None, _) if build.is_some() => format!(
+                        "{prefix}: {}",
+                        build.as_ref().unwrap().message
+                    ),
                     (None, _) => {
                         "instance has no repo_url configured".to_string()
                     }
@@ -947,6 +1086,7 @@ impl OperatorManager {
                     ok: true,
                     mode: mode.to_string(),
                     sync: sync_res,
+                    build,
                     prewarm: None,
                     arm_upgrade: None,
                     restarted_pid: None,
@@ -970,6 +1110,7 @@ impl OperatorManager {
                     ok: true,
                     mode: mode.to_string(),
                     sync: sync_res,
+                    build: None,
                     prewarm,
                     arm_upgrade: None,
                     restarted_pid: pid,
@@ -986,6 +1127,7 @@ impl OperatorManager {
                         ok: true,
                         mode: mode.to_string(),
                         sync: sync_res,
+                        build: None,
                         prewarm,
                         message: arm.message.clone(),
                         arm_upgrade: Some(arm),
@@ -996,6 +1138,7 @@ impl OperatorManager {
                         ok: true,
                         mode: mode.to_string(),
                         sync: sync_res,
+                        build: None,
                         prewarm,
                         arm_upgrade: None,
                         restarted_pid: None,
@@ -1007,6 +1150,7 @@ impl OperatorManager {
                 ok: true,
                 mode: mode.to_string(),
                 sync: sync_res,
+                build: None,
                 prewarm,
                 arm_upgrade: None,
                 restarted_pid: None,

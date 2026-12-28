@@ -16,7 +16,7 @@ const can = (role) => (permission) => !ROLES[role] || ROLES[role].includes(permi
 const server = (runtime = {}, more = {}) => ({
   id: "a", name: "A", repo_url: "https://example.org/a.git", worktree_dir: null, branch: "master", auto_pull_interval_mins: 15, auto_deploy_mode: "round_end",
   webhook_secret: "s", http_port: 8400, bind_addr: "127.0.0.1", dme_path: "a.dme", defines: ["X"], extra_args: [], extra_env: { A: "1" },
-  server_tags: [], replay_enabled: true, replay_max_disk_mib: 4096, replay_max_rounds: 50, hot_reload_watch: true, build_command: [],
+  server_tags: [], replay_enabled: true, replay_max_disk_mib: 4096, replay_max_rounds: 50, hot_reload_watch: true, build_command: [], build_triggers: [],
   test_merges: [{ pr_number: 5, title: "Five", enabled: true, last_status: "merged", last_message: "" }],
   runtime: { state: "running", telemetry: { online: true, ready: true, players: 1, sampled_at_ms: Date.now() }, last_pull_at_ms: 1, ...runtime }, ...more,
 });
@@ -125,6 +125,9 @@ test("only changed settings that the role may change are sent", () => {
   assert.equal(savePlan(server({ state: "stopped" }), edits, base, can("owner")).replay, undefined);
   const secret = SETTINGS.find(({ key }) => key === "webhook_secret");
   assert.equal(access(secret, instance, can("operator")), "hide");
+  const triggers = SETTINGS.find(({ key }) => key === "build_triggers");
+  assert.equal(access(triggers, instance, can("operator")), "hide");
+  assert.equal(access(triggers, instance, can("owner")), "edit");
   assert.deepEqual(Object.keys(ROLES).map((role) => hasDock(can(role))), [true, true, false, false]);
 });
 

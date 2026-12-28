@@ -1,11 +1,194 @@
 use super::*;
 use crate::operator::git;
+use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 
 const BUILD_LIMIT: Duration = Duration::from_secs(30 * 60);
 const OUTPUT_GRACE: Duration = Duration::from_secs(5);
 const MAX_BUILD_LINE_BYTES: usize = 16 * 1024;
+const MAX_CHANGED_FILES_ENV_BYTES: usize = 64 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BuildOutcome {
+    Disabled,
+    SkippedUpToDate,
+    SkippedNoTriggerMatch,
+    Ran,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct BuildResult {
+    pub ok: bool,
+    pub outcome: BuildOutcome,
+    pub commit: Option<String>,
+    pub build_stamp: Option<String>,
+    pub message: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct CandidateBuildStamp {
+    commit: String,
+    stamp: String,
+}
+
+fn candidate_stamp_path(store: &Store, id: &str) -> PathBuf {
+    store.data_dir().join("instances").join(id).join(".candidate-build-stamp.json")
+}
+
+fn read_candidate_stamp(store: &Store, id: &str) -> Option<CandidateBuildStamp> {
+    let raw = std::fs::read_to_string(candidate_stamp_path(store, id)).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+fn write_candidate_stamp(store: &Store, id: &str, value: Option<&CandidateBuildStamp>) {
+    let path = candidate_stamp_path(store, id);
+    match value {
+        None => {
+            let _ = std::fs::remove_file(&path);
+        }
+        Some(v) => {
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            if let Ok(bytes) = serde_json::to_vec(v) {
+                let _ = dmrun_core::persistence::replace(&path, &bytes);
+            }
+        }
+    }
+}
+
+fn format_changed_files_env(files: &[String]) -> Option<String> {
+    if files.is_empty() {
+        return None;
+    }
+    let mut out = String::new();
+    for path in files {
+        let extra = path.len() + usize::from(!out.is_empty());
+        if out.len() + extra > MAX_CHANGED_FILES_ENV_BYTES {
+            break;
+        }
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(path);
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+fn segment_glob_match(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut star_ti = 0usize;
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_pi = Some(pi);
+            pi += 1;
+            star_ti = ti;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+/// Match a checkout-relative changed path against a normalized `build_triggers` entry.
+/// Supports exact paths, directory prefixes (`tgui` / `tgui/`), and `*`/`**`/`?` globs.
+pub(crate) fn path_matches_trigger(changed_path: &str, trigger: &str) -> bool {
+    let path_norm = changed_path.replace('\\', "/");
+    let path = path_norm.trim_start_matches("./");
+    let trig_norm = trigger.trim().replace('\\', "/");
+    let trig = trig_norm.trim_start_matches("./");
+    if path.is_empty() || trig.is_empty() {
+        return false;
+    }
+    if !trig.contains('*') && !trig.contains('?') {
+        if let Some(prefix) = trig.strip_suffix('/') {
+            return path == prefix
+                || path
+                    .strip_prefix(prefix)
+                    .is_some_and(|rest| rest.starts_with('/'));
+        }
+        return path == trig
+            || path
+                .strip_prefix(trig)
+                .is_some_and(|rest| rest.starts_with('/'));
+    }
+    let p_segs: Vec<&str> = trig.trim_end_matches('/').split('/').filter(|s| !s.is_empty()).collect();
+    let t_segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    if p_segs.is_empty() || t_segs.is_empty() {
+        return false;
+    }
+    let n = t_segs.len();
+    let mut prev = vec![false; n + 1];
+    prev[0] = true;
+    for p_seg in &p_segs {
+        let mut curr = vec![false; n + 1];
+        if *p_seg == "**" {
+            curr[0] = prev[0];
+            for j in 1..=n {
+                curr[j] = prev[j] || curr[j - 1];
+            }
+        } else {
+            for j in 1..=n {
+                if prev[j - 1] && segment_glob_match(p_seg, t_segs[j - 1]) {
+                    curr[j] = true;
+                }
+            }
+        }
+        prev = curr;
+    }
+    if trig.ends_with('/') {
+        // Trailing slash on glob matches the directory or anything beneath it.
+        prev[n]
+            || (1..n).any(|k| {
+                // Prefix of path segments matched the glob directory.
+                let mut p_row = vec![false; k + 1];
+                p_row[0] = true;
+                for p_seg in &p_segs {
+                    let mut c_row = vec![false; k + 1];
+                    if *p_seg == "**" {
+                        c_row[0] = p_row[0];
+                        for j in 1..=k {
+                            c_row[j] = p_row[j] || c_row[j - 1];
+                        }
+                    } else {
+                        for j in 1..=k {
+                            if p_row[j - 1] && segment_glob_match(p_seg, t_segs[j - 1]) {
+                                c_row[j] = true;
+                            }
+                        }
+                    }
+                    p_row = c_row;
+                }
+                p_row[k]
+            })
+    } else {
+        prev[n]
+    }
+}
+
+pub(crate) fn any_path_matches_triggers(changed: &[String], triggers: &[String]) -> bool {
+    if triggers.is_empty() {
+        return true;
+    }
+    changed
+        .iter()
+        .any(|p| triggers.iter().any(|t| path_matches_trigger(p, t)))
+}
 
 impl Supervisor {
     /// Build a staged candidate before prewarm so a failing build never reaches a drain.
@@ -16,11 +199,68 @@ impl Supervisor {
         }
         let dir = self.store.candidate_dir(&rec.config)?;
         let _candidate = lock_checkout(&dir, false)?;
+        let layout = git::Layout::of(&rec.config);
+        let cur_commit = git::inspect_repo_status(&dir, &layout)
+            .commit
+            .or_else(|| rec.runtime.deployment.candidate_commit.clone());
+        let target_stamp = build_stamp(
+            cur_commit.as_deref(),
+            &rec.config.build_command,
+            &rec.config.build_triggers,
+        );
+        let prev_stamp = read_candidate_stamp(&self.store, &rec.config.id);
+        if !rec.config.build_triggers.is_empty() {
+            if let (Some(ref prev), Some(ref cur)) = (&prev_stamp, &cur_commit) {
+                if prev.commit != *cur {
+                    let expected_prev_stamp = build_stamp(
+                        Some(&prev.commit),
+                        &rec.config.build_command,
+                        &rec.config.build_triggers,
+                    );
+                    if prev.stamp == expected_prev_stamp {
+                        if let Ok(changed) =
+                            git::diff_name_only_checked(&dir, &prev.commit, cur, &layout)
+                        {
+                            if !any_path_matches_triggers(&changed, &rec.config.build_triggers) {
+                                self.push_studio_log(
+                                    &rec.config.id,
+                                    format!(
+                                        "candidate build skipped: no changed files match build_triggers ({} file(s) changed)",
+                                        changed.len()
+                                    ),
+                                );
+                                write_candidate_stamp(
+                                    &self.store,
+                                    &rec.config.id,
+                                    Some(&CandidateBuildStamp {
+                                        commit: cur.clone(),
+                                        stamp: target_stamp,
+                                    }),
+                                );
+                                return Ok(());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let prev_commit_for_env = prev_stamp.as_ref().map(|p| p.commit.as_str())
+            .or(rec.runtime.deployment.base_commit.as_deref());
+        let changed_for_env = match (prev_commit_for_env, cur_commit.as_deref()) {
+            (Some(prev), Some(cur)) => {
+                git::diff_name_only_checked(&dir, prev, cur, &layout).ok()
+            }
+            _ => None,
+        };
+        write_candidate_stamp(&self.store, &rec.config.id, None);
         let result = run_build(
             &self.log_hub(&rec.config.id),
             &rec.config,
             &dir,
             "candidate",
+            prev_commit_for_env,
+            changed_for_env.as_deref(),
             BUILD_LIMIT,
             &self.shutdown,
         );
@@ -29,48 +269,168 @@ impl Supervisor {
             self.store.mutate_record(&rec.config.id, true, |r| {
                 r.runtime.deployment.transition("failed", Some("build_failed"));
             })?;
+        } else if let Some(cur) = cur_commit {
+            write_candidate_stamp(
+                &self.store,
+                &rec.config.id,
+                Some(&CandidateBuildStamp {
+                    commit: cur,
+                    stamp: target_stamp,
+                }),
+            );
         }
         result.context("build failed after sync, activation cancelled")
     }
 
     /// Bring build outputs in the live checkout up to date with its revision before a launch.
     pub(super) fn build_live(&self, config: &InstanceConfig, worktree: &Path) -> anyhow::Result<()> {
+        self.build_live_with_options(config, worktree, false, None)
+            .context("build failed before startup")?;
+        Ok(())
+    }
+
+    /// Bring build outputs in the live checkout up to date, honoring `build_stamp` and
+    /// `build_triggers` unless `force` is true. Caller holds the deployment and checkout locks.
+    pub(crate) fn build_live_with_options(
+        &self,
+        config: &InstanceConfig,
+        worktree: &Path,
+        force: bool,
+        changed_hint: Option<&[String]>,
+    ) -> anyhow::Result<BuildResult> {
         if config.build_command.is_empty() {
-            return Ok(());
+            return Ok(BuildResult {
+                ok: true,
+                outcome: BuildOutcome::Disabled,
+                commit: None,
+                build_stamp: None,
+                message: "no build_command configured".to_string(),
+            });
         }
         let layout = git::Layout::of(config);
-        let stamp = build_stamp(
-            git::inspect_repo_status(worktree, &layout).commit.as_deref(),
+        let cur_commit = git::inspect_repo_status(worktree, &layout).commit;
+        let target_stamp = build_stamp(
+            cur_commit.as_deref(),
             &config.build_command,
+            &config.build_triggers,
         );
-        let current = self.store.get(&config.id).and_then(|r| r.runtime.build_stamp);
-        if current.as_deref() == Some(stamp.as_str()) {
-            return Ok(());
+        let (current_stamp, built_commit) = self
+            .store
+            .get(&config.id)
+            .map(|r| (r.runtime.build_stamp, r.runtime.build_commit))
+            .unwrap_or((None, None));
+
+        if !force && current_stamp.as_deref() == Some(target_stamp.as_str()) {
+            return Ok(BuildResult {
+                ok: true,
+                outcome: BuildOutcome::SkippedUpToDate,
+                commit: cur_commit,
+                build_stamp: Some(target_stamp),
+                message: "build already up to date".to_string(),
+            });
         }
-        // A partial build leaves outputs for no revision, so a rollback rebuilds too.
-        self.store.mutate_record(&config.id, true, |r| r.runtime.build_stamp = None)?;
+
+        if !force && !config.build_triggers.is_empty() {
+            if let (Some(prev), Some(cur)) = (built_commit.as_deref(), cur_commit.as_deref()) {
+                let expected_prev_stamp = build_stamp(
+                    Some(prev),
+                    &config.build_command,
+                    &config.build_triggers,
+                );
+                if current_stamp.as_deref() == Some(expected_prev_stamp.as_str()) {
+                    if let Ok(changed) =
+                        git::diff_name_only_checked(worktree, prev, cur, &layout)
+                    {
+                        if !any_path_matches_triggers(&changed, &config.build_triggers) {
+                            let msg = format!(
+                                "build skipped: no changed files match build_triggers ({} file(s) changed)",
+                                changed.len()
+                            );
+                            self.push_studio_log(&config.id, msg.clone());
+                            self.store.mutate_record(&config.id, true, |r| {
+                                r.runtime.build_stamp = Some(target_stamp.clone());
+                                r.runtime.build_commit = Some(cur.to_string());
+                            })?;
+                            return Ok(BuildResult {
+                                ok: true,
+                                outcome: BuildOutcome::SkippedNoTriggerMatch,
+                                commit: Some(cur.to_string()),
+                                build_stamp: Some(target_stamp),
+                                message: msg,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        let computed_changed = match (built_commit.as_deref(), cur_commit.as_deref()) {
+            (Some(prev), Some(cur)) => {
+                git::diff_name_only_checked(worktree, prev, cur, &layout).ok()
+            }
+            _ => None,
+        };
+        let changed_for_env = computed_changed.as_deref().or(changed_hint);
+
+        // A partial build leaves outputs for no revision, so a rollback or retry rebuilds cleanly.
+        self.store.mutate_record(&config.id, true, |r| {
+            r.runtime.build_stamp = None;
+            r.runtime.build_commit = None;
+        })?;
         run_build(
             &self.log_hub(&config.id),
             config,
             worktree,
             "live",
+            built_commit.as_deref(),
+            changed_for_env,
             BUILD_LIMIT,
             &self.shutdown,
-        )
-        .context("build failed before startup")?;
-        self.store.mutate_record(&config.id, true, |r| r.runtime.build_stamp = Some(stamp))?;
-        Ok(())
+        )?;
+        self.store.mutate_record(&config.id, true, |r| {
+            r.runtime.build_stamp = Some(target_stamp.clone());
+            r.runtime.build_commit.clone_from(&cur_commit);
+        })?;
+        Ok(BuildResult {
+            ok: true,
+            outcome: BuildOutcome::Ran,
+            commit: cur_commit,
+            build_stamp: Some(target_stamp),
+            message: "build succeeded".to_string(),
+        })
     }
 }
 
-fn build_stamp(commit: Option<&str>, argv: &[String]) -> String {
+fn build_stamp(commit: Option<&str>, argv: &[String], triggers: &[String]) -> String {
     let mut hash = Sha256::new();
     hash.update(commit.unwrap_or_default());
     for arg in argv {
         hash.update([0]);
         hash.update(arg);
     }
+    if !triggers.is_empty() {
+        hash.update([1]);
+        for trig in triggers {
+            hash.update([0]);
+            hash.update(trig);
+        }
+    }
     format!("{:x}", hash.finalize())
+}
+
+fn is_allowed_host_env(key: &str, value: &OsStr) -> bool {
+    if is_allowed_host_env_key(key) {
+        return true;
+    }
+    let upper = key.to_ascii_uppercase();
+    if matches!(upper.as_str(), "HTTP_PROXY" | "HTTPS_PROXY" | "ALL_PROXY") {
+        // Forward credential-free proxy URLs (e.g. local http://127.0.0.1:7890) so package
+        // managers work behind corporate/regional proxies without risking leaking embedded auth.
+        return value
+            .to_str()
+            .is_some_and(|v| !v.trim().is_empty() && !v.contains('@'));
+    }
+    false
 }
 
 fn is_allowed_host_env_key(key: &str) -> bool {
@@ -101,6 +461,12 @@ fn is_allowed_host_env_key(key: &str) -> bool {
             | "XDG_DATA_HOME"
             | "CARGO_HOME"
             | "RUSTUP_HOME"
+            | "BUN_INSTALL"
+            | "NPM_CONFIG_REGISTRY"
+            | "SSL_CERT_FILE"
+            | "SSL_CERT_DIR"
+            | "NODE_EXTRA_CA_CERTS"
+            | "NO_PROXY"
             | "TERM"
     ) {
         return true;
@@ -231,6 +597,8 @@ fn run_build(
     config: &InstanceConfig,
     dir: &Path,
     stage: &str,
+    previous_commit: Option<&str>,
+    changed_files: Option<&[String]>,
     limit: Duration,
     shutdown: &AtomicBool,
 ) -> anyhow::Result<()> {
@@ -253,6 +621,12 @@ fn run_build(
     ];
     if let Some(commit) = &status.commit {
         env.push(("DMRUN_STUDIO_COMMIT", commit.clone()));
+    }
+    if let Some(prev) = previous_commit.filter(|s| !s.is_empty()) {
+        env.push(("DMRUN_STUDIO_PREVIOUS_COMMIT", prev.to_string()));
+    }
+    if let Some(changed) = changed_files.and_then(format_changed_files_env) {
+        env.push(("DMRUN_STUDIO_CHANGED_FILES", changed));
     }
     let program_label = config.build_command.first().map(String::as_str).unwrap_or("");
     let arg_count = config.build_command.len().saturating_sub(1);
@@ -330,7 +704,10 @@ where
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     for (key, value) in host_env {
-        if key.to_str().is_some_and(is_allowed_host_env_key) {
+        if key
+            .to_str()
+            .is_some_and(|k| is_allowed_host_env(k, &value))
+        {
             cmd.env(key, value);
         }
     }
@@ -476,6 +853,8 @@ mod unit_tests {
         assert!(is_allowed_host_env_key("HOME"));
         assert!(is_allowed_host_env_key("LC_ALL"));
         assert!(is_allowed_host_env_key("CARGO_HOME"));
+        assert!(is_allowed_host_env_key("BUN_INSTALL"));
+        assert!(is_allowed_host_env_key("NO_PROXY"));
         assert!(!is_allowed_host_env_key("GITHUB_TOKEN"));
         assert!(!is_allowed_host_env_key("SSH_AUTH_SOCK"));
         assert!(!is_allowed_host_env_key("DMRUN_ADMIN_TOKEN"));
@@ -483,19 +862,45 @@ mod unit_tests {
         assert!(!is_allowed_host_env_key("DMRUN_ANYTHING"));
         assert!(!is_allowed_host_env_key("AWS_SECRET_ACCESS_KEY"));
         assert!(!is_allowed_host_env_key("LC_AUTH_TOKEN"));
+        assert!(is_allowed_host_env("HTTP_PROXY", OsStr::new("http://127.0.0.1:7890")));
+        assert!(is_allowed_host_env("https_proxy", OsStr::new("http://127.0.0.1:7890")));
+        assert!(!is_allowed_host_env("HTTP_PROXY", OsStr::new("http://user:pass@proxy:8080")));
+        assert!(!is_allowed_host_env("HTTPS_PROXY", OsStr::new("")));
     }
 
     #[test]
-    fn stamp_follows_revision_and_command() {
+    fn stamp_follows_revision_command_and_triggers() {
         let cmd = vec!["sh".into(), "-c".into(), "make".into()];
         let cmd2 = vec!["sh".into(), "-c".into(), "make all".into()];
-        assert_eq!(build_stamp(Some("a"), &cmd), build_stamp(Some("a"), &cmd));
-        assert_ne!(build_stamp(Some("a"), &cmd), build_stamp(Some("b"), &cmd));
-        assert_ne!(build_stamp(Some("a"), &cmd), build_stamp(Some("a"), &cmd2));
+        let tr1 = vec!["tgui/".into()];
+        let tr2 = vec!["tgui/".into(), "strings/i18n/*/tgui.json".into()];
+        assert_eq!(build_stamp(Some("a"), &cmd, &[]), build_stamp(Some("a"), &cmd, &[]));
+        assert_ne!(build_stamp(Some("a"), &cmd, &[]), build_stamp(Some("b"), &cmd, &[]));
+        assert_ne!(build_stamp(Some("a"), &cmd, &[]), build_stamp(Some("a"), &cmd2, &[]));
+        assert_ne!(build_stamp(Some("a"), &cmd, &[]), build_stamp(Some("a"), &cmd, &tr1));
+        assert_ne!(build_stamp(Some("a"), &cmd, &tr1), build_stamp(Some("a"), &cmd, &tr2));
         assert_ne!(
-            build_stamp(None, &["ab".into()]),
-            build_stamp(None, &["a".into(), "b".into()])
+            build_stamp(None, &["ab".into()], &[]),
+            build_stamp(None, &["a".into(), "b".into()], &[])
         );
+    }
+
+    #[test]
+    fn trigger_path_matching_handles_prefixes_and_globs() {
+        assert!(path_matches_trigger("tgui/packages/tgui/index.tsx", "tgui/"));
+        assert!(path_matches_trigger("tgui/packages/tgui/index.tsx", "tgui"));
+        assert!(!path_matches_trigger("tgui2/index.tsx", "tgui"));
+        assert!(!path_matches_trigger("tgui2/index.tsx", "tgui/"));
+        assert!(path_matches_trigger("strings/i18n/zh-Hans/tgui.json", "strings/i18n/*/tgui.json"));
+        assert!(!path_matches_trigger("strings/i18n/zh-Hans/sub/tgui.json", "strings/i18n/*/tgui.json"));
+        assert!(path_matches_trigger("tgui/a.ts", "tgui/**/*.ts"));
+        assert!(path_matches_trigger("tgui/packages/tgui/a.ts", "tgui/**/*.ts"));
+        assert!(!path_matches_trigger("tgui/packages/tgui/a.dm", "tgui/**/*.ts"));
+        assert!(path_matches_trigger("strings/i18n/policy.json", "strings/i18n/policy.json"));
+        assert!(!path_matches_trigger("code/modules/foo.dm", "tgui/"));
+        assert!(any_path_matches_triggers(&["code/a.dm".into(), "tgui/a.js".into()], &["tgui/".into()]));
+        assert!(!any_path_matches_triggers(&["code/a.dm".into()], &["tgui/".into()]));
+        assert!(any_path_matches_triggers(&["code/a.dm".into()], &[]));
     }
 }
 

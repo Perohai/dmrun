@@ -26,6 +26,7 @@ mod build;
 mod release;
 #[cfg(target_os = "linux")]
 mod prewarm;
+pub use build::{BuildOutcome, BuildResult};
 use release::{Binary, Plan};
 
 const MAX_LOG_LINES: usize = 2_000;
@@ -2230,6 +2231,7 @@ mod tests {
             extra_args: vec!["--behind-proxy".into()],
             extra_env: BTreeMap::from([("CUSTOM_VAR".into(), "42".into())]),
             build_command: Vec::new(),
+            build_triggers: Vec::new(),
             external_storage: BTreeMap::new(),
             runtime_generated: Vec::new(),
         };

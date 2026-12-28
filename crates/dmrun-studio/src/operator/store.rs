@@ -164,6 +164,10 @@ pub struct InstanceConfig {
     /// Argv run in a checkout after Git sync and before prewarm or launch, empty for none.
     #[serde(default)]
     pub build_command: Vec<String>,
+    /// Optional relative path prefixes or glob patterns (e.g. `tgui/`, `strings/i18n/*/tgui.json`)
+    /// that trigger re-running `build_command` when the revision advances. Empty means always build.
+    #[serde(default)]
+    pub build_triggers: Vec<String>,
     /// Checkout path -> outside directory it links to, kept out of Git and the storage guard.
     #[serde(default)]
     pub external_storage: BTreeMap<String, String>,
@@ -293,6 +297,9 @@ pub struct InstanceRuntime {
     /// Revision and command of the last successful build in the live checkout.
     #[serde(default)]
     pub build_stamp: Option<String>,
+    /// Git commit SHA associated with `build_stamp`, used to evaluate `build_triggers`.
+    #[serde(default)]
+    pub build_commit: Option<String>,
 }
 
 impl Default for InstanceRuntime {
@@ -313,6 +320,7 @@ impl Default for InstanceRuntime {
             crash_count: 0,
             telemetry: None,
             build_stamp: None,
+            build_commit: None,
         }
     }
 }
@@ -453,6 +461,8 @@ pub struct CreateInstanceRequest {
     #[serde(default)]
     pub build_command: Option<Vec<String>>,
     #[serde(default)]
+    pub build_triggers: Option<Vec<String>>,
+    #[serde(default)]
     pub external_storage: Option<BTreeMap<String, String>>,
     #[serde(default)]
     pub runtime_generated: Option<Vec<String>>,
@@ -507,6 +517,7 @@ pub struct UpdateInstanceRequest {
     pub extra_args: Option<Vec<String>>,
     pub extra_env: Option<BTreeMap<String, String>>,
     pub build_command: Option<Vec<String>>,
+    pub build_triggers: Option<Vec<String>>,
     pub external_storage: Option<BTreeMap<String, String>>,
     pub runtime_generated: Option<Vec<String>>,
 }
@@ -934,6 +945,7 @@ impl Store {
             extra_args: req.extra_args.unwrap_or_default(),
             extra_env: req.extra_env.unwrap_or_default(),
             build_command: validate_build_command(req.build_command.unwrap_or_default())?,
+            build_triggers: validate_build_triggers(req.build_triggers.unwrap_or_default())?,
             external_storage: validate_external_storage(req.external_storage.unwrap_or_default())?,
             runtime_generated: validate_runtime_generated(req.runtime_generated.unwrap_or_default())?,
         };
@@ -1014,6 +1026,7 @@ impl Store {
             if next != rec.config.worktree_dir {
                 rec.config.worktree_dir = next;
                 rec.runtime.build_stamp = None;
+                rec.runtime.build_commit = None;
             }
         }
         if let Some(mins) = patch.auto_pull_interval_mins {
@@ -1143,6 +1156,9 @@ impl Store {
         }
         if let Some(v) = patch.build_command {
             rec.config.build_command = validate_build_command(v)?;
+        }
+        if let Some(v) = patch.build_triggers {
+            rec.config.build_triggers = validate_build_triggers(v)?;
         }
         if let Some(v) = patch.external_storage {
             rec.config.external_storage = validate_external_storage(v)?;
@@ -1302,6 +1318,37 @@ pub fn validate_build_command(argv: Vec<String>) -> anyhow::Result<Vec<String>> 
         bail!("build_command must not contain NUL bytes");
     }
     Ok(argv)
+}
+
+/// Validate relative path prefixes or glob patterns used by `build_triggers`.
+pub fn validate_build_triggers(patterns: Vec<String>) -> anyhow::Result<Vec<String>> {
+    let mut out = Vec::new();
+    for raw in patterns {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.contains('\0') {
+            bail!("build_triggers must not contain NUL bytes");
+        }
+        let normalized = trimmed.replace('\\', "/");
+        let normalized = normalized.strip_prefix("./").unwrap_or(&normalized);
+        if normalized.is_empty() {
+            continue;
+        }
+        let starts_with_drive = normalized.as_bytes().get(1) == Some(&b':')
+            && normalized.as_bytes()[0].is_ascii_alphabetic();
+        if normalized.starts_with('/') || starts_with_drive {
+            bail!("build_triggers pattern '{trimmed}' must be relative to the checkout");
+        }
+        if normalized.split('/').any(|seg| seg == "..") {
+            bail!("build_triggers pattern '{trimmed}' must not contain '..'");
+        }
+        if !out.iter().any(|existing| existing == normalized) {
+            out.push(normalized.to_string());
+        }
+    }
+    Ok(out)
 }
 
 fn rel_paths_overlap(a: &str, b: &str) -> bool {
@@ -1638,7 +1685,10 @@ mod tests {
         assert_eq!(redacted.config.build_command, vec!["./build.sh", "<redacted>"]);
 
         store
-            .mutate_record("b", true, |r| r.runtime.build_stamp = Some("stamp1".into()))
+            .mutate_record("b", true, |r| {
+                r.runtime.build_stamp = Some("stamp1".into());
+                r.runtime.build_commit = Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into());
+            })
             .unwrap();
         store
             .update(
@@ -1649,7 +1699,24 @@ mod tests {
                 },
             )
             .unwrap();
-        assert_eq!(store.get("b").unwrap().runtime.build_stamp, None);
+        let after = store.get("b").unwrap();
+        assert_eq!(after.runtime.build_stamp, None);
+        assert_eq!(after.runtime.build_commit, None);
+
+        assert_eq!(
+            validate_build_triggers(vec![
+                " ./tgui/ ".into(),
+                r"strings\i18n\*\tgui.json".into(),
+                "".into(),
+                "tgui/".into(),
+            ])
+            .unwrap(),
+            vec!["tgui/".to_string(), "strings/i18n/*/tgui.json".to_string()]
+        );
+        assert!(validate_build_triggers(vec!["/etc/passwd".into()]).is_err());
+        assert!(validate_build_triggers(vec!["C:\\tgui".into()]).is_err());
+        assert!(validate_build_triggers(vec!["tgui/../secrets".into()]).is_err());
+        assert!(validate_build_triggers(vec!["tgui/\0bad".into()]).is_err());
     }
 
     #[test]

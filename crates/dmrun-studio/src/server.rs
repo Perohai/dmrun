@@ -1632,7 +1632,7 @@ fn dispatch_instance_api(
         (Method::Get, []) | (Method::Get, ["git"]) | (Method::Get, ["test-merges"]) | (Method::Get, ["logs"]) | (Method::Get, ["hot-reload", "status" | "config"]) | (Method::Get, ["standby", "status"]) => Some(Permission::ViewFleet),
         (Method::Put | Method::Patch, []) => Some(Permission::ManageGit),
         (Method::Delete, []) => Some(Permission::ManageInstances),
-        (Method::Post, ["start" | "stop" | "restart" | "prewarm" | "cancel-deploy" | "arm-upgrade" | "deploy" | "deploy-round-end" | "reboot" | "prewarm-next-round"])
+        (Method::Post, ["start" | "stop" | "restart" | "prewarm" | "build" | "cancel-deploy" | "arm-upgrade" | "deploy" | "deploy-round-end" | "reboot" | "prewarm-next-round"])
         | (Method::Post, ["standby", "arm" | "cancel" | "swap"])
         | (Method::Post, ["snapshot", "save" | "restore"]) => Some(Permission::OperateInstance),
         (Method::Post, ["git", "sync" | "rollback"] | ["sync"] | ["rollback"]) => Some(Permission::ManageGit),
@@ -1921,6 +1921,7 @@ fn dispatch_instance_api(
                 || patch.extra_env.is_some()
                 || patch.extra_args.is_some()
                 || patch.build_command.is_some()
+                || patch.build_triggers.is_some()
                 || patch.repo_url.is_some()
                 || (patch.branch.is_some() && has_build_command)
                 || patch.external_storage.is_some()
@@ -2005,6 +2006,20 @@ fn dispatch_instance_api(
             Ok(res) => StudioResponse::json(200, serde_json::to_value(res).unwrap_or(json!({}))),
             Err(e) => StudioResponse::error(400, format!("{e:#}")),
         },
+        (Method::Post, ["build"]) => {
+            #[derive(Default, Deserialize)]
+            struct BuildReq {
+                force: Option<bool>,
+            }
+            let body: BuildReq = match parse_optional_json_body(req, 65536) {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+            match state.operator.build_instance(id, body.force.unwrap_or(true)) {
+                Ok(res) => StudioResponse::json(200, serde_json::to_value(res).unwrap_or(json!({}))),
+                Err(e) => StudioResponse::error(400, format!("{e:#}")),
+            }
+        }
         (Method::Post, ["cancel-deploy"]) => match state.operator.supervisor.cancel_upgrade(id) {
             Ok(()) => StudioResponse::json(200, json!({"ok": true})),
             Err(e) => StudioResponse::error(409, format!("{e:#}")),

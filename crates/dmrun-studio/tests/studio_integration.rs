@@ -3039,3 +3039,173 @@ fn build_command_integrates_with_external_storage_runtime_generated_and_config_e
     assert_eq!(st, 200, "{deployed}");
     assert_eq!(deployed["prewarm"]["ok"], true, "{deployed}");
 }
+
+#[cfg(unix)]
+#[test]
+fn hot_reload_sync_runs_build_command_with_triggers_and_manual_build_api() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let bare = tmp.path().join("origin.git");
+    let seed = tmp.path().join("seed");
+    fs::create_dir_all(&bare).unwrap();
+    fs::create_dir_all(seed.join("tgui/src")).unwrap();
+    fs::create_dir_all(seed.join("strings/i18n/zh-Hans")).unwrap();
+    fs::create_dir_all(seed.join("code")).unwrap();
+
+    git_in(&bare, &["init", "--bare"]);
+    git_in(&seed, &["init"]);
+    fs::write(seed.join(".gitignore"), "tgui/public/tgui.bundle.js\n").unwrap();
+    fs::write(seed.join("tgstation.dme"), "/world/New()\n\t..()\n").unwrap();
+    fs::write(seed.join("code/game.dm"), "// v1\n").unwrap();
+    fs::write(seed.join("tgui/src/app.tsx"), "export const v = 1;\n").unwrap();
+    fs::write(seed.join("strings/i18n/zh-Hans/tgui.json"), "{\"ok\":\"好\"}\n").unwrap();
+    git_in(&seed, &["add", "."]);
+    git_in(&seed, &["commit", "-m", "v1"]);
+    let bare_url = format!("file://{}", bare.display());
+    git_in(&seed, &["remote", "add", "origin", &bare_url]);
+    git_in(&seed, &["push", "origin", "master"]);
+
+    let build_log = tmp.path().join("builds.log");
+    let build_script = tmp.path().join("build-tgui.sh");
+    fs::write(
+        &build_script,
+        format!(
+            "#!/bin/sh\n\
+             set -e\n\
+             mkdir -p tgui/public\n\
+             printf '%s' \"$DMRUN_STUDIO_COMMIT\" > tgui/public/tgui.bundle.js\n\
+             printf 'stage=%s commit=%s prev=%s changed=%s\\n' \
+               \"$DMRUN_STUDIO_BUILD_STAGE\" \"$DMRUN_STUDIO_COMMIT\" \"$DMRUN_STUDIO_PREVIOUS_COMMIT\" \
+               \"$(printf '%s' \"$DMRUN_STUDIO_CHANGED_FILES\" | tr '\\n' ',')\" >> '{log}'\n",
+            log = build_log.display(),
+        ),
+    )
+    .unwrap();
+    let mock_dmrun = tmp.path().join("mock-dmrun-hot.sh");
+    fs::write(
+        &mock_dmrun,
+        "#!/bin/sh\n\
+         if [ \"$1\" = deployment-protocol ]; then echo dmrun-deploy-v1; exit 0; fi\n\
+         [ \"$1\" = prewarm ] && exit 0\n\
+         exec sleep 30\n",
+    )
+    .unwrap();
+    for s in [&build_script, &mock_dmrun] {
+        fs::set_permissions(s, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let data = tmp.path().join("studio-hot-build");
+    let handle = spawn_for_test(StudioConfig {
+        http_port: 0,
+        data_dir: data.clone(),
+        workspace_root: workspace_root_dir(),
+        token: Some("hot-owner".into()),
+        dmrun_bin: Some(mock_dmrun),
+        ..Default::default()
+    })
+    .unwrap();
+    let api = format!("{}/api/v1", handle.base_url());
+    let owner = Some("hot-owner");
+
+    let (st, op_tok_res) = http_json(
+        "POST",
+        &format!("{api}/access/tokens"),
+        owner,
+        &[],
+        Some(&json!({"label": "Op", "role": "operator"})),
+    );
+    assert_eq!(st, 201, "{op_tok_res}");
+    let op_tok = op_tok_res["token"].as_str().unwrap().to_string();
+
+    // Create an instance in hot_reload mode with build_command + build_triggers.
+    let (st, created) = http_json(
+        "POST",
+        &format!("{api}/instances"),
+        owner,
+        &[],
+        Some(&json!({
+            "id": "hotb",
+            "name": "HotBuild",
+            "repo_url": bare_url,
+            "branch": "master",
+            "auto_deploy_mode": "hot_reload",
+            "hot_reload": true,
+            "http_port": 18397,
+            "build_command": [build_script.to_string_lossy()],
+            "build_triggers": ["tgui/", "strings/i18n/*/tgui.json"],
+            "extra_env": {"DMRUN_CACHE_DIR": tmp.path().join("mock-cache")},
+        })),
+    );
+    assert_eq!(st, 201, "{created}");
+    let instance = format!("{api}/instances/hotb");
+
+    // Non-owner cannot edit build_triggers.
+    let (st, denied) = http_json(
+        "PATCH",
+        &instance,
+        Some(&op_tok),
+        &[],
+        Some(&json!({"build_triggers": ["code/"]})),
+    );
+    assert_eq!(st, 403, "{denied}");
+
+    // Sync initial checkout and start the running instance (build_live runs on cold start).
+    assert_eq!(http_json("POST", &format!("{instance}/git/sync"), owner, &[], None).0, 200);
+    let (st, started) = http_json("POST", &format!("{instance}/start"), owner, &[], None);
+    assert_eq!(st, 200, "{started}");
+    let live = data.join("instances/hotb/repo");
+    let v1_sha = fs::read_to_string(live.join("tgui/public/tgui.bundle.js")).unwrap();
+    assert_eq!(v1_sha.len(), 40);
+    assert_eq!(fs::read_to_string(&build_log).unwrap().lines().count(), 1);
+
+    // Push a DM-only commit (does NOT match build_triggers): live hot_reload sync MUST skip build!
+    fs::write(seed.join("code/game.dm"), "// v2 dm only\n").unwrap();
+    git_in(&seed, &["add", "."]);
+    git_in(&seed, &["commit", "-m", "v2 dm only"]);
+    git_in(&seed, &["push", "origin", "master"]);
+    let (st, synced_dm) = http_json("POST", &format!("{instance}/deploy"), owner, &[], None);
+    assert_eq!(st, 200, "{synced_dm}");
+    assert_eq!(fs::read_to_string(&build_log).unwrap().lines().count(), 1, "DM-only commit should skip build");
+    let (st, view) = http_json("GET", &instance, owner, &[], None);
+    assert_eq!(st, 200, "{view}");
+    assert_eq!(view["instance"]["runtime"]["build_commit"], view["instance"]["runtime"]["git_commit"]);
+
+    // Push a TGUI i18n commit matching `strings/i18n/*/tgui.json`: live hot_reload sync MUST rebuild!
+    fs::write(seed.join("strings/i18n/zh-Hans/tgui.json"), "{\"ok\":\"很好\"}\n").unwrap();
+    git_in(&seed, &["add", "."]);
+    git_in(&seed, &["commit", "-m", "v3 tgui i18n"]);
+    git_in(&seed, &["push", "origin", "master"]);
+    let (st, synced_tgui) = http_json("POST", &format!("{instance}/deploy"), owner, &[], None);
+    assert_eq!(st, 200, "{synced_tgui}");
+    let log_after_v3 = fs::read_to_string(&build_log).unwrap();
+    assert_eq!(log_after_v3.lines().count(), 2, "TGUI i18n commit must trigger live build: {log_after_v3}");
+    assert!(log_after_v3.contains("strings/i18n/zh-Hans/tgui.json"), "{log_after_v3}");
+    let v3_sha = fs::read_to_string(live.join("tgui/public/tgui.bundle.js")).unwrap();
+    assert_ne!(v3_sha, v1_sha);
+
+    // Re-running non-forced /build is a no-op; forced /build runs on demand.
+    let (st, skipped) = http_json(
+        "POST",
+        &format!("{instance}/build"),
+        Some(&op_tok),
+        &[],
+        Some(&json!({"force": false})),
+    );
+    assert_eq!(st, 200, "{skipped}");
+    assert_eq!(skipped["outcome"], "skipped_up_to_date", "{skipped}");
+    assert_eq!(fs::read_to_string(&build_log).unwrap().lines().count(), 2);
+
+    let (st, forced) = http_json(
+        "POST",
+        &format!("{instance}/build"),
+        Some(&op_tok),
+        &[],
+        Some(&json!({"force": true})),
+    );
+    assert_eq!(st, 200, "{forced}");
+    assert_eq!(forced["outcome"], "ran", "{forced}");
+    assert_eq!(fs::read_to_string(&build_log).unwrap().lines().count(), 3);
+
+    let (st, _) = http_json("POST", &format!("{instance}/stop"), owner, &[], None);
+    assert_eq!(st, 200);
+}

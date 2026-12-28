@@ -343,6 +343,31 @@ pub(super) fn diff_name_only(worktree: &Path, from: &str, to: &str) -> Vec<Strin
         .unwrap_or_default()
 }
 
+/// Checked variant of `diff_name_only` that returns `Err` when git cannot resolve the
+/// range (e.g. shallow history or missing commit), preventing callers from misinterpreting
+/// a diff failure as "zero files changed".
+pub(super) fn diff_name_only_checked(
+    worktree: &Path,
+    from: &str,
+    to: &str,
+    layout: &Layout,
+) -> anyhow::Result<Vec<String>> {
+    if from == to {
+        return Ok(Vec::new());
+    }
+    validate_commit_sha(from)?;
+    validate_commit_sha(to)?;
+    let raw = run_git_checked(
+        Some(worktree),
+        &["diff", "--no-renames", "--name-only", "-z", from, to, "--"],
+    )?;
+    Ok(raw
+        .split('\0')
+        .filter(|s| !s.is_empty() && !layout.is_external(s))
+        .map(str::to_string)
+        .collect())
+}
+
 /// Inspect current commit, branch, and tracked dirty status for `worktree_dir`.
 pub fn inspect_repo_status(worktree_dir: &Path, layout: &Layout) -> GitStatusInfo {
     let initialized = worktree_dir.join(".git").exists();

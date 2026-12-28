@@ -115,6 +115,7 @@ srv_f_auth_mode|玩家认证|Player sign-in|玩家認證|プレイヤー認証|�
 srv_f_defines|编译宏（-D）|Defines (-D)|編譯巨集（-D）|定義（-D）|정의(-D)|Определения (-D)|Definiciones (-D)
 srv_f_extra_args|额外参数，每行一个|Extra arguments, one per line|額外參數，每行一個|追加の引数、1 行に 1 つ|추가 인수, 한 줄에 하나|Доп. аргументы, по одному на строку|Argumentos extra, uno por línea
 srv_f_build_command|构建命令，每行一个参数|Build command, one argument per line|建構命令，每行一個參數|ビルドコマンド、1 行に 1 引数|빌드 명령, 한 줄에 인수 하나|Команда сборки, по аргументу на строку|Comando de compilación, un argumento por línea
+srv_f_build_triggers|构建触发路径（每行一条，留空则每次变更均构建）|Build trigger paths (one per line, empty = always)|建構觸發路徑（每行一條，留空則每次變更皆建構）|ビルド対象パス（1 行に 1 件、空なら毎回実行）|빌드 트리거 경로 (한 줄에 하나, 비어 있으면 항상 실행)|Пути запуска сборки (по одному на строку, пусто — всегда)|Rutas de compilación (una por línea, vacío = siempre)
 srv_f_extra_env|环境变量|Environment variables|環境變數|環境変数|환경 변수|Переменные окружения|Variables de entorno
 srv_f_server_name|名称|Name|名稱|名前|이름|Название|Nombre
 srv_f_server_desc|简介|Description|簡介|説明|설명|Описание|Descripción

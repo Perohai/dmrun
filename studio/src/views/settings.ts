@@ -30,6 +30,7 @@ import { loadTools } from "../load-tools";
 import { hotInterval, joinDiskMib, splitDiskMib, whole } from "../setting-values.ts";
 
 addMessages(`build_command|构建命令（每行一个参数）|Build command (one argument per line)|構建命令（每行一個參數）|ビルドコマンド（1行に1引数）|빌드 명령 (한 줄에 인수 하나)|Команда сборки (по аргументу на строку)|Comando de compilación (un argumento por línea)
+build_triggers|构建触发路径（每行一条，留空则每次变更均构建）|Build trigger paths (one per line, empty = always)|建構觸發路徑（每行一條，留空則每次變更皆建構）|ビルド対象パス（1行に1件、空なら毎回実行）|빌드 트리거 경로 (한 줄에 하나, 비어 있으면 항상 실행)|Пути запуска сборки (по одному на строку, пусто — всегда)|Rutas de compilación (una por línea, vacío = siempre)
 build_failed|构建失败|Build failed|構建失敗|ビルド失敗|빌드 실패|Сборка не удалась|Error de compilación`);
 
 export function tags(values: string[], change: (values: string[]) => void) {
@@ -142,7 +143,8 @@ export function configuration(
     diskUnit = select([["GiB", "GiB"], ["MiB", "MiB"]], initUnit),
     maxRounds = numeric(i.replay_max_rounds ?? 50, 0),
     extra = area(i.extra_args.join("\n")),
-    build = area((i.build_command ?? []).join("\n"));
+    build = area((i.build_command ?? []).join("\n")),
+    buildTriggers = area((i.build_triggers ?? []).join("\n"));
   hotMs.step = "50";
   diskVal.step = "any";
   maxRounds.step = "1";
@@ -159,6 +161,7 @@ export function configuration(
     maxRounds.value = String(i.replay_max_rounds ?? 50);
     extra.value = i.extra_args.join("\n");
     build.value = (i.build_command ?? []).join("\n");
+    buildTriggers.value = (i.build_triggers ?? []).join("\n");
   });
 
   const env = stack();
@@ -249,6 +252,7 @@ export function configuration(
       ? [
         field("extra_args", extra),
         field("build_command", build),
+        field("build_triggers", buildTriggers),
         el("h4", "", t("extra_env")),
         env,
         btn("add", () => {
@@ -282,6 +286,7 @@ export function configuration(
     body.auth_mode = auth.value;
     body.extra_args = extra.value.split("\n").filter(Boolean);
     body.build_command = build.value.split("\n").filter((line) => line.trim());
+    body.build_triggers = buildTriggers.value.split("\n").map((line) => line.trim()).filter(Boolean);
     body.extra_env = Object.fromEntries(
       Array.from(env.children)
         .map((r) => Array.from(r.querySelectorAll("input"), (n) => n.value))
@@ -295,7 +300,7 @@ export function configuration(
   function diffBody() {
     const body = values();
     if (!ctx.can("manage_instances")) {
-      for (const s of ["admin_token", "webhook_secret", "extra_env", "extra_args", "build_command", "worktree_dir"]) {
+      for (const s of ["admin_token", "webhook_secret", "extra_env", "extra_args", "build_command", "build_triggers", "worktree_dir"]) {
         delete body[s];
       }
     }
