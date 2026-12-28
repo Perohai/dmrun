@@ -396,6 +396,7 @@ enum WebLauncherBgMsg {
         target: String,
         port: Option<u16>,
         lenient: bool,
+        defines: Vec<String>,
         result: Result<Option<PathBuf>, String>,
     },
     AuthDone {
@@ -15694,6 +15695,7 @@ mod tests {
                 target: "studio_workspace".into(),
                 port: None,
                 lenient: true,
+                defines: Vec::new(),
                 result: Ok(Some(tmp_ws.clone())),
             })
             .expect("send PathPicked");

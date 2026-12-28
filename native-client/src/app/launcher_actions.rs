@@ -1,5 +1,17 @@
 use super::*;
 
+fn local_dme_defines(payload: &serde_json::Value) -> Vec<String> {
+    payload
+        .get("defines")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|d| d.as_str().map(str::trim))
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
 impl DmrunApp {
     pub(super) fn handle_launcher_auth_action(&mut self, kind: &str, payload: &serde_json::Value) {
         let locale = UiLocale::from_code(&self.config.locale);
@@ -1092,7 +1104,8 @@ impl DmrunApp {
         for d in defines {
             let s = d.trim();
             if !s.is_empty() {
-                cmd.arg("-D").arg(s);
+                // Keep each value attached to -D so it cannot become a separate server option.
+                cmd.arg(format!("-D{s}"));
             }
         }
         cmd.stdin(std::process::Stdio::null())
@@ -1351,6 +1364,7 @@ impl DmrunApp {
                     .get("lenient")
                     .and_then(serde_json::Value::as_bool)
                     .unwrap_or(true);
+                let defines = local_dme_defines(payload);
                 let title = match target.as_str() {
                     "studio_workspace" => locale
                         .tr("选择工坊工作区文件夹", "Select Studio Workspace Folder")
@@ -1370,6 +1384,7 @@ impl DmrunApp {
                         target,
                         port,
                         lenient,
+                        defines,
                         result,
                     });
                 });
@@ -1586,17 +1601,7 @@ impl DmrunApp {
                     .get("lenient")
                     .and_then(serde_json::Value::as_bool)
                     .unwrap_or(true);
-                let defines: Vec<String> = payload
-                    .get("defines")
-                    .and_then(serde_json::Value::as_array)
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(|d| d.as_str().map(str::trim))
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_string)
-                            .collect()
-                    })
-                    .unwrap_or_default();
+                let defines = local_dme_defines(payload);
                 self.start_local_dme(dme_path, port, lenient, &defines);
                 true
             }
@@ -1841,5 +1846,19 @@ impl DmrunApp {
             }
             _ => false,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::local_dme_defines;
+    use serde_json::json;
+
+    #[test]
+    fn launcher_local_dme_defines_are_optional_and_keep_order() {
+        assert!(local_dme_defines(&json!({})).is_empty());
+        assert!(local_dme_defines(&json!({"defines": "INVALID"})).is_empty());
+        let payload = json!({"defines": [" A ", null, "  ", "B=2", "A=3"]});
+        assert_eq!(local_dme_defines(&payload), ["A", "B=2", "A=3"]);
     }
 }

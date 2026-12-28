@@ -128,12 +128,16 @@ export interface LauncherStateSnapshot extends LauncherStateMsg {
   ssoDomains?: SsoDomainSessionItem[];
 }
 
-export interface LauncherPickPathOpts {
+export type LocalDmeOptions = {
+  port?: number;
+  lenient?: boolean;
+  defines?: string[];
+};
+
+export interface LauncherPickPathOpts extends LocalDmeOptions {
   target: 'studio_workspace' | 'local_dir' | 'local_dme';
   kind: 'folder' | 'dme' | 'dmm' | 'file';
   initialDir?: string;
-  port?: number;
-  lenient?: boolean;
 }
 
 export interface LauncherHostAdapter {
@@ -158,7 +162,7 @@ export interface LauncherHostAdapter {
   submitAuth(payload: Record<string, unknown>): void;
   pickPath?(opts: LauncherPickPathOpts): void;
   scanLocal(opts: { dir?: string; parent?: boolean }): void;
-  runLocalDme(opts: { dmePath: string; port?: number; lenient?: boolean }): void;
+  runLocalDme(opts: LocalDmeOptions & { dmePath: string }): void;
   stopLocalDme(): void;
   openStudio(opts: { persona: StudioPersona; workspace?: string; remote?: boolean; remoteUrl?: string; remoteToken?: string }): void;
   openStudioProtocol?(persona: StudioPersona): void;

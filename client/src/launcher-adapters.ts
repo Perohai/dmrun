@@ -17,6 +17,7 @@ import { detectDocumentLocale, replayText } from './replay-i18n.js';
 import {
   type StudioPersona,
   type LauncherPickPathOpts,
+  type LocalDmeOptions,
   type LauncherPresetManifest,
   type HubAccountSummary,
   type HubExternalProviderItem,
@@ -117,6 +118,7 @@ export class NativeLauncherAdapter implements LauncherHostAdapter {
       ...(opts.initialDir ? { initialDir: opts.initialDir } : {}),
       ...(typeof opts.port === 'number' ? { port: opts.port } : {}),
       ...(typeof opts.lenient === 'boolean' ? { lenient: opts.lenient } : {}),
+      ...(opts.defines?.length ? { defines: opts.defines } : {}),
     });
   }
 
@@ -124,7 +126,7 @@ export class NativeLauncherAdapter implements LauncherHostAdapter {
     this.act('launcher_scan_local', opts);
   }
 
-  runLocalDme(opts: { dmePath: string; port?: number; lenient?: boolean }): void {
+  runLocalDme(opts: LocalDmeOptions & { dmePath: string }): void {
     this.act('launcher_run_local_dme', opts);
   }
 

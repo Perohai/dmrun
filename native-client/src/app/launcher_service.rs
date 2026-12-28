@@ -797,6 +797,7 @@ impl DmrunApp {
                     target,
                     port,
                     lenient,
+                    defines,
                     result,
                 } => match result {
                     Ok(None) => {}
@@ -831,7 +832,7 @@ impl DmrunApp {
                                 }
                                 self.web_launcher.last_picked_path =
                                     Some((target, picked_str.clone(), seq));
-                                self.start_local_dme(&picked_str, port, lenient, &[]);
+                                self.start_local_dme(&picked_str, port, lenient, &defines);
                                 self.push_launcher_state();
                             }
                             _ => {}
