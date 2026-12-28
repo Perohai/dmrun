@@ -2481,6 +2481,19 @@ fn parse_color_array(arr: &[Json]) -> Option<Vec<f32>> {
         return Some(m);
     }
     if (3..=5).contains(&arr.len()) && arr.iter().all(|item| item.is_null() || item.is_string()) {
+        let mut parsed: Vec<Option<([f32; 4], usize)>> = Vec::with_capacity(arr.len());
+        let mut has_alpha = false;
+        for entry in arr {
+            let Some(s) = entry.as_str() else {
+                parsed.push(None);
+                continue;
+            };
+            let (rgba, count) = parse_hex_color_channels(s)?;
+            if count == 4 {
+                has_alpha = true;
+            }
+            parsed.push(Some((rgba, count)));
+        }
         let mut m: [f32; 20] = [
             1.0, 0.0, 0.0, 0.0,
             0.0, 1.0, 0.0, 0.0,
@@ -2488,13 +2501,31 @@ fn parse_color_array(arr: &[Json]) -> Option<Vec<f32>> {
             0.0, 0.0, 0.0, 1.0,
             0.0, 0.0, 0.0, 0.0,
         ];
-        for (row, entry) in arr.iter().enumerate() {
-            let Some(s) = entry.as_str() else {
-                continue;
-            };
-            let (rgba, count) = parse_hex_color_channels(s)?;
-            for col in 0..4 {
-                m[row * 4 + col] = if col < count { rgba[col] } else { 0.0 };
+        if parsed.len() == 4 && !has_alpha {
+            // 4 RGB strings without alpha: 3x3 RGB matrix + constant RGB offset row.
+            // Row 3 (alpha) stays identity [0, 0, 0, 1].
+            for (row, entry) in parsed[..3].iter().enumerate() {
+                if let Some((rgba, _)) = entry {
+                    for col in 0..3 {
+                        m[row * 4 + col] = rgba[col];
+                    }
+                    m[row * 4 + 3] = 0.0;
+                }
+            }
+            if let Some((rgba, _)) = parsed[3] {
+                for col in 0..3 {
+                    m[16 + col] = rgba[col];
+                }
+                m[19] = 0.0;
+            }
+        } else {
+            for (row, entry) in parsed.iter().enumerate() {
+                let Some((rgba, count)) = entry else {
+                    continue;
+                };
+                for col in 0..4 {
+                    m[row * 4 + col] = if col < *count { rgba[col] } else { 0.0 };
+                }
             }
         }
         return Some(m.to_vec());
@@ -3888,6 +3919,53 @@ mod tests {
         assert!((m[15] - 0x80 as f32 / 255.0).abs() < 1e-6);
         // Row 4: #000 -> (0, 0, 0, 0)
         assert_eq!(&m[16..20], &[0.0, 0.0, 0.0, 0.0]);
+
+        // 1b. FB-321: 4 RGB hex strings without alpha channel must map entry 3 to the constant
+        //     offset row (m[16..19]) and leave the alpha row as identity [0, 0, 0, 1].
+        let freon_app = app_from_json(&json!({
+            "i": "mob.dmi",
+            "s": "human",
+            "c": ["#2E5E69", "#60A2A8", "#A1AFB1", "#000000"]
+        }))
+        .expect("4-RGB-string matrix must parse");
+        let Some(ColorSpec::Matrix(fm)) = &freon_app.color else {
+            panic!("expected ColorSpec::Matrix, got {:?}", freon_app.color);
+        };
+        assert_eq!(fm.len(), 20);
+        assert!((fm[0] - 0x2e as f32 / 255.0).abs() < 1e-6);
+        assert!((fm[1] - 0x5e as f32 / 255.0).abs() < 1e-6);
+        assert!((fm[2] - 0x69 as f32 / 255.0).abs() < 1e-6);
+        assert_eq!(fm[3], 0.0);
+        assert_eq!(&fm[12..16], &[0.0, 0.0, 0.0, 1.0]);
+        assert_eq!(&fm[16..20], &[0.0, 0.0, 0.0, 0.0]);
+
+        let offset_app = app_from_json(&json!({
+            "c": [null, null, null, "#102030"]
+        }))
+        .expect("4-entry null+RGB offset list must parse");
+        let Some(ColorSpec::Matrix(om)) = &offset_app.color else {
+            panic!("expected ColorSpec::Matrix, got {:?}", offset_app.color);
+        };
+        assert_eq!(&om[0..4], &[1.0, 0.0, 0.0, 0.0]);
+        assert_eq!(&om[4..8], &[0.0, 1.0, 0.0, 0.0]);
+        assert_eq!(&om[8..12], &[0.0, 0.0, 1.0, 0.0]);
+        assert_eq!(&om[12..16], &[0.0, 0.0, 0.0, 1.0]);
+        assert!((om[16] - 0x10 as f32 / 255.0).abs() < 1e-6);
+        assert!((om[17] - 0x20 as f32 / 255.0).abs() < 1e-6);
+        assert!((om[18] - 0x30 as f32 / 255.0).abs() < 1e-6);
+        assert_eq!(om[19], 0.0);
+
+        // 1c. 4 RGBA hex strings with explicit alpha still write row 3 (m[12..16]).
+        let rgba4_app = app_from_json(&json!({
+            "c": ["#ff0000ff", "#00ff0000", "#0000ff00", "#00000080"]
+        }))
+        .expect("4-RGBA-string matrix must parse");
+        let Some(ColorSpec::Matrix(rm)) = &rgba4_app.color else {
+            panic!("expected ColorSpec::Matrix, got {:?}", rgba4_app.color);
+        };
+        assert_eq!(rm[3], 1.0);
+        assert!((rm[15] - 0x80 as f32 / 255.0).abs() < 1e-6);
+        assert_eq!(&rm[16..20], &[0.0, 0.0, 0.0, 0.0]);
 
         // 2. Numeric matrix containing null cells maps null -> 0.0.
         let num_mat = app_from_json(&json!({

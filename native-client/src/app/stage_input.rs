@@ -19,6 +19,7 @@ pub(super) struct StageRectInfo {
 pub(super) struct ActiveStageButton {
     pub(super) button_num: i32,
     pub(super) button_name: &'static str,
+    pub(super) track_buttons: bool,
     pub(super) start_x: f64,
     pub(super) start_y: f64,
     pub(super) start_logical: [f32; 2],
@@ -166,10 +167,42 @@ impl StagePointerState {
         }
     }
 
+    /// DOM `MouseEvent.buttons` bitmask for a `MouseEvent.button` index
+    /// (`0` = left -> 1, `1` = middle -> 4, `2` = right -> 2).
+    #[inline]
+    pub(super) fn button_bitmask(button_num: i32) -> u32 {
+        match button_num {
+            0 => 1,
+            1 => 4,
+            2 => 2,
+            _ => 0,
+        }
+    }
+
+    /// Returns `true` when `buttons` proves `active` is no longer physically held.
+    /// Synthetic callers that omit `buttons` (`0`) without `track_buttons` return `false`
+    /// so chorded-press tests without `buttons` remain intact.
+    #[inline]
+    pub(super) fn is_button_released(active: &ActiveStageButton, buttons: u32) -> bool {
+        let mask = Self::button_bitmask(active.button_num);
+        mask != 0 && (buttons > 0 || active.track_buttons) && (buttons & mask) == 0
+    }
+
+    /// Returns `true` during pointer motion when an active press that observed real DOM
+    /// `buttons` bits is no longer reported as pressed (missed `pointerup`).
+    #[inline]
+    pub(super) fn is_active_button_stale(&self, buttons: u32) -> bool {
+        self.active_button.as_ref().is_some_and(|active| {
+            let mask = Self::button_bitmask(active.button_num);
+            active.track_buttons && mask != 0 && (buttons & mask) == 0
+        })
+    }
+
     /// Cancel any active pointer press (focus loss, Escape, `pointercancel`) by emitting a clean
     /// `MouseUp` without synthesizing `Click` or `MouseDrop`.
     pub(super) fn cancel_active_button(&mut self, actions: &mut Vec<WorkspaceAction>) {
         self.drag_ghost = None;
+        self.popup_press = false;
         if let Some(active) = self.active_button.take() {
             actions.push(WorkspaceAction::SendPacket(ClientPacket::MouseUp {
                 id: 0,
@@ -377,6 +410,21 @@ impl Default for StagePointerState {
 }
 
 impl DmrunApp {
+    /// Release all held keyboard keys, cached pointer button flags, and any active
+    /// stage pointer press when the native window loses focus so inputs never wedge.
+    pub(super) fn release_input_on_focus_loss(&mut self, actions: &mut Vec<WorkspaceAction>) {
+        self.pointer_mods.left_button = false;
+        self.pointer_mods.right_button = false;
+        self.pointer_mods.middle_button = false;
+        self.workspace.release_all_keys(actions);
+        let had_ghost = self.stage_pointer.drag_ghost.is_some();
+        self.stage_pointer.cancel_active_button(actions);
+        if had_ghost {
+            self.swapchain_dirty = true;
+        }
+        self.flush_workspace_macro_side_effects();
+    }
+
     pub(super) fn replay_camera_key(&self, key: &str) {
         let (dx, dy) = match key.to_ascii_uppercase().as_str() {
             "W" | "NORTH" => (0, 1),

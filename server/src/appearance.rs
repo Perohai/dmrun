@@ -113,23 +113,34 @@ pub fn normalize_color(value: &Value) -> (Value, Option<f32>) {
                     let [r, g, b] = [*r, *g, *b].map(|v| v.clamp(0.0, 255.0).round() as u8);
                     return (rgb_or_null(r, g, b), None);
                 }
-                if list.items.iter().all(|v| matches!(v, Value::Text(_))) {
+                if list.items.iter().all(|v| matches!(v, Value::Text(_) | Value::Null)) {
                     let mut rows = [[0u8; 3]; 3];
                     let mut ok = true;
                     for (i, cell) in list.items.iter().enumerate() {
-                        let Value::Text(t) = cell else { ok = false; break };
+                        let Value::Text(t) = cell else {
+                            rows[i][i] = 255;
+                            continue;
+                        };
                         let Some((rgb, None)) = parse_matrix_color_str(t.as_str()) else {
                             ok = false;
                             break;
                         };
                         rows[i] = rgb;
                     }
-                    if ok
-                        && rows[0][1] == 0 && rows[0][2] == 0
-                        && rows[1][0] == 0 && rows[1][2] == 0
-                        && rows[2][0] == 0 && rows[2][1] == 0
-                    {
-                        return (rgb_or_null(rows[0][0], rows[1][1], rows[2][2]), None);
+                    if ok {
+                        let diagonal = rows[0][1] == 0 && rows[0][2] == 0
+                            && rows[1][0] == 0 && rows[1][2] == 0
+                            && rows[2][0] == 0 && rows[2][1] == 0;
+                        if diagonal {
+                            return (rgb_or_null(rows[0][0], rows[1][1], rows[2][2]), None);
+                        }
+                        let mut expanded = Vec::with_capacity(9);
+                        for row in rows {
+                            for c in row {
+                                expanded.push(Value::Num(f32::from(c) / 255.0));
+                            }
+                        }
+                        return (Value::list(expanded), None);
                     }
                 }
             }
@@ -138,31 +149,56 @@ pub fn normalize_color(value: &Value) -> (Value, Option<f32>) {
                     let [r, g, b, a] = [*r, *g, *b, *a].map(|v| v.clamp(0.0, 255.0).round() as u8);
                     return (rgb_or_null(r, g, b), Some(f32::from(a)));
                 }
-                if list.items.iter().all(|v| matches!(v, Value::Text(_))) {
-                    let mut rows = [[0u8; 4]; 4];
+                if list.items.iter().all(|v| matches!(v, Value::Text(_) | Value::Null)) {
+                    let mut parsed: [Option<([u8; 3], Option<u8>)>; 4] = [None; 4];
                     let mut any_alpha = false;
                     let mut ok = true;
                     for (i, cell) in list.items.iter().enumerate() {
-                        let Value::Text(t) = cell else { ok = false; break };
-                        let Some(([r, g, b], a)) = parse_matrix_color_str(t.as_str()) else {
+                        let Value::Text(t) = cell else { continue };
+                        let Some((rgb, a)) = parse_matrix_color_str(t.as_str()) else {
                             ok = false;
                             break;
                         };
                         any_alpha |= a.is_some();
-                        rows[i] = [r, g, b, a.unwrap_or(0)];
+                        parsed[i] = Some((rgb, a));
                     }
                     if ok {
                         if !any_alpha {
-                            // 4 RGB strings: 3x3 matrix + constant RGB offset row.
-                            if rows[3][0] == 0 && rows[3][1] == 0 && rows[3][2] == 0
+                            // 4 RGB strings: 3x3 RGB matrix + constant RGB offset row.
+                            // Null keeps identity for rows 0..3 and zero for the constant row.
+                            let mut rows = [[0u8; 3]; 4];
+                            for (i, entry) in parsed.into_iter().enumerate() {
+                                if let Some((rgb, _)) = entry {
+                                    rows[i] = rgb;
+                                } else if i < 3 {
+                                    rows[i][i] = 255;
+                                }
+                            }
+                            if rows[3] == [0; 3]
                                 && rows[0][1] == 0 && rows[0][2] == 0
                                 && rows[1][0] == 0 && rows[1][2] == 0
                                 && rows[2][0] == 0 && rows[2][1] == 0
                             {
                                 return (rgb_or_null(rows[0][0], rows[1][1], rows[2][2]), None);
                             }
+                            let mut expanded = Vec::with_capacity(12);
+                            for row in rows {
+                                for c in row {
+                                    expanded.push(Value::Num(f32::from(c) / 255.0));
+                                }
+                            }
+                            return (Value::list(expanded), None);
                         } else {
                             // 4 RGBA hex strings: 16-element RGBA matrix.
+                            // Null keeps the corresponding identity row (including alpha row 3).
+                            let mut rows = [[0u8; 4]; 4];
+                            for (i, entry) in parsed.into_iter().enumerate() {
+                                if let Some(([r, g, b], a)) = entry {
+                                    rows[i] = [r, g, b, a.unwrap_or(0)];
+                                } else {
+                                    rows[i][i] = 255;
+                                }
+                            }
                             let diagonal = rows[0][1] == 0 && rows[0][2] == 0 && rows[0][3] == 0
                                 && rows[1][0] == 0 && rows[1][2] == 0 && rows[1][3] == 0
                                 && rows[2][0] == 0 && rows[2][1] == 0 && rows[2][3] == 0
@@ -2709,6 +2745,72 @@ mod tests {
         match expanded {
             Value::List(l) => assert_eq!(l.borrow().items.len(), 20),
             other => panic!("expected 20-element matrix, got {other:?}"),
+        }
+
+        // FB-321: 4 RGB strings without alpha (e.g. TianGuan13 freon_color_matrix) are a
+        // 3x3 RGB matrix + constant RGB offset row, leaving alpha untouched.
+        let freon = ["#2E5E69", "#60A2A8", "#A1AFB1", "#000000"].map(Value::str).to_vec();
+        let (expanded, alpha) = normalize_color(&Value::list(freon));
+        assert_eq!(alpha, None);
+        match expanded {
+            Value::List(l) => {
+                let items = &l.borrow().items;
+                assert_eq!(items.len(), 12);
+                assert!((items[0].as_num().unwrap() - 0x2e as f32 / 255.0).abs() < 1e-6);
+                assert!((items[1].as_num().unwrap() - 0x5e as f32 / 255.0).abs() < 1e-6);
+                assert!((items[2].as_num().unwrap() - 0x69 as f32 / 255.0).abs() < 1e-6);
+                assert!((items[3].as_num().unwrap() - 0x60 as f32 / 255.0).abs() < 1e-6);
+                assert!((items[8].as_num().unwrap() - 0xb1 as f32 / 255.0).abs() < 1e-6);
+                assert_eq!(items[9].as_num(), Some(0.0));
+                assert_eq!(items[10].as_num(), Some(0.0));
+                assert_eq!(items[11].as_num(), Some(0.0));
+            }
+            other => panic!("expected 12-element RGB+offset matrix, got {other:?}"),
+        }
+
+        // 4-element RGB list with null rows and non-zero constant offset.
+        let offset_only = vec![Value::Null, Value::Null, Value::Null, Value::str("#102030")];
+        let (expanded, alpha) = normalize_color(&Value::list(offset_only));
+        assert_eq!(alpha, None);
+        match expanded {
+            Value::List(l) => {
+                let items = &l.borrow().items;
+                assert_eq!(items.len(), 12);
+                assert_eq!(items[0].as_num(), Some(1.0));
+                assert_eq!(items[4].as_num(), Some(1.0));
+                assert_eq!(items[8].as_num(), Some(1.0));
+                assert!((items[9].as_num().unwrap() - 0x10 as f32 / 255.0).abs() < 1e-6);
+                assert!((items[10].as_num().unwrap() - 0x20 as f32 / 255.0).abs() < 1e-6);
+                assert!((items[11].as_num().unwrap() - 0x30 as f32 / 255.0).abs() < 1e-6);
+            }
+            other => panic!("expected 12-element matrix, got {other:?}"),
+        }
+
+        // 4-element RGBA list with null alpha row preserves alpha row identity (255).
+        let rgba_null_alpha = vec![
+            Value::str("#ff8000ff"),
+            Value::str("#00ff0000"),
+            Value::str("#0000ff00"),
+            Value::Null,
+        ];
+        let (expanded, alpha) = normalize_color(&Value::list(rgba_null_alpha));
+        assert_eq!(alpha, Some(255.0));
+        match expanded {
+            Value::List(l) => {
+                let items = &l.borrow().items;
+                assert_eq!(items.len(), 20);
+                assert_eq!(items[15].as_num(), Some(1.0));
+            }
+            other => panic!("expected 20-element matrix, got {other:?}"),
+        }
+
+        // Non-diagonal 3 RGB strings expand to a 9-element RGB matrix with alpha untouched.
+        let rgb3 = ["#2E5E69", "#60A2A8", "#A1AFB1"].map(Value::str).to_vec();
+        let (expanded, alpha) = normalize_color(&Value::list(rgb3));
+        assert_eq!(alpha, None);
+        match expanded {
+            Value::List(l) => assert_eq!(l.borrow().items.len(), 9),
+            other => panic!("expected 9-element matrix, got {other:?}"),
         }
     }
 

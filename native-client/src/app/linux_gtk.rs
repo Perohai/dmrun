@@ -740,10 +740,22 @@ impl DmrunApp {
                             fullscreen,
                             focused,
                         } => {
+                            let was_focused = app.window_focused;
                             app.window_maximized = maximized;
                             app.window_fullscreen = fullscreen;
                             app.window_focused = focused;
                             app.audio.set_window_focused(focused, &app.config.audio);
+                            if was_focused && !focused {
+                                let mut acts = Vec::new();
+                                app.release_input_on_focus_loss(&mut acts);
+                                for act in acts {
+                                    if let WorkspaceAction::SendPacket(pkt) = act {
+                                        if let Some(ws) = app.ws.as_ref() {
+                                            ws.send(pkt);
+                                        }
+                                    }
+                                }
+                            }
                             app.push_window_state();
                         }
                         NativeWebViewEvent::ProcessFailed { kind, recreated } => {

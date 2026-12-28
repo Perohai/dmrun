@@ -5992,7 +5992,7 @@ test('game entry integrates the shell, iframe bridge and wire protocol', async t
     assert.ok(renderedPlanes.length === 4);
   });
 
-  await t.test('FB #312: web drag parity — 0x0 rect guard, clamped sl, pointer capture, throttling, hover suppression, cancel drop', st => {
+  await t.test('FB #312: web drag parity — 0x0 rect guard, clamped sl, pointer capture, throttling, hover suppression, cancel drop', async st => {
     const view = get('view');
     const { width, height } = view;
     const oldView = game.view;
@@ -6112,6 +6112,56 @@ test('game entry integrates the shell, iframe bridge and wire protocol', async t
       { t: 'mouse_up', id: 0, button: 'left' },
     ]);
     assert.ok(released.includes(9));
+
+    // 8. FB-318: stale mousePress after missed RMB pointerup self-heals on next LMB pointerdown
+    //    when e.buttons no longer has the previous button's bit set, while genuine chorded press stays ignored.
+    const prevPopupMenus = game.popupMenusEnabled;
+    game.popupMenusEnabled = false;
+    try {
+      ws.sent.length = 0;
+      event(view, 'pointerdown', { clientX: 20, clientY: 32, button: 2, buttons: 2, pointerId: 10 });
+      assert.equal(game.mousePress?.button, 'right');
+      assert.equal(ws.sent.at(-1).t, 'mouse_down');
+      // Chorded LMB while RMB is still physically held (buttons = 1 | 2 = 3): must be ignored.
+      const beforeChord = ws.sent.length;
+      event(view, 'pointerdown', { clientX: 20, clientY: 32, button: 0, buttons: 3, pointerId: 10 });
+      assert.equal(ws.sent.length, beforeChord, 'chorded press while RMB held must be ignored');
+      assert.equal(game.mousePress?.button, 'right');
+      // RMB released outside window (missed pointerup); next LMB pointerdown has buttons=1 (bit 2 unset): must self-heal.
+      ws.sent.length = 0;
+      event(view, 'pointerdown', { clientX: 20, clientY: 32, button: 0, buttons: 1, pointerId: 10 });
+      assert.deepEqual(ws.sent.map(m => [m.t, m.button]), [['mouse_up', 'right'], ['mouse_down', 'left']]);
+      assert.equal(game.mousePress?.button, 'left');
+      event(win, 'pointerup', { clientX: 20, clientY: 32, button: 0, buttons: 0, pointerId: 10 });
+      event(view, 'click', { clientX: 20, clientY: 32, button: 0, buttons: 0 });
+      assert.equal(ws.sent.at(-1).t, 'click');
+      assert.equal(ws.sent.at(-1).button, 'left');
+    } finally {
+      game.popupMenusEnabled = prevPopupMenus;
+    }
+
+    // 9. FB-318: stale mousePress with real DOM buttons bitmask self-heals on next pointermove when buttons=0.
+    ws.sent.length = 0;
+    event(view, 'pointerdown', { clientX: 20, clientY: 32, button: 0, buttons: 1, pointerId: 11 });
+    assert.equal(game.mousePress?.button, 'left');
+    ws.sent.length = 0;
+    event(win, 'pointermove', { clientX: 40, clientY: 32, button: 0, buttons: 0, pointerId: 11 });
+    assert.equal(game.mousePress, null, 'pointermove with buttons=0 must clear stale mousePress');
+    assert.equal(game.suppressClick, false, 'stale pointermove heal must not leave suppressClick dangling');
+    assert.deepEqual(ws.sent, [{ t: 'mouse_up', id: 0, button: 'left' }]);
+
+    // 10. FB-318: window blur cancels active non-drag press without leaving suppressClick stuck true.
+    ws.sent.length = 0;
+    event(view, 'pointerdown', { clientX: 20, clientY: 32, button: 0, buttons: 1, pointerId: 12 });
+    assert.equal(game.mousePress?.button, 'left');
+    event(win, 'blur');
+    assert.equal(game.mousePress, null);
+    assert.equal(game.suppressClick, false, 'blur cancel must not swallow next click');
+    assert.equal(game.suppressDblClick, false, 'blur cancel must not swallow next dblclick');
+    ws.sent.length = 0;
+    event(view, 'click', { clientX: 20, clientY: 32, button: 0, buttons: 0 });
+    assert.equal(ws.sent.at(-1)?.t, 'click', 'click after blur cancel must not be swallowed');
+    await new Promise(r => setTimeout(r, 0));
   });
 });
 

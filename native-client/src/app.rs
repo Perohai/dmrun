@@ -6512,7 +6512,7 @@ impl DmrunApp {
                     x,
                     y,
                     button,
-                    buttons: _,
+                    buttons,
                     delta_x,
                     delta_y,
                     shift,
@@ -6527,6 +6527,7 @@ impl DmrunApp {
                             x,
                             y,
                             button,
+                            buttons,
                             delta_x,
                             delta_y,
                             shift,
@@ -6545,6 +6546,7 @@ impl DmrunApp {
                             x,
                             y,
                             button,
+                            buttons,
                             delta_x,
                             delta_y,
                             shift,
@@ -7098,6 +7100,7 @@ impl DmrunApp {
         x: f64,
         y: f64,
         button: i32,
+        buttons: u32,
         delta_x: f64,
         delta_y: f64,
         shift: bool,
@@ -7200,6 +7203,13 @@ impl DmrunApp {
                 }
             }
             "enter" | "move" => {
+                if self.stage_pointer.is_active_button_stale(buttons) {
+                    let had_ghost = self.stage_pointer.drag_ghost.is_some();
+                    self.stage_pointer.cancel_active_button(actions);
+                    if had_ghost {
+                        self.swapchain_dirty = true;
+                    }
+                }
                 let hit = cached_hit(
                     &mut self.hit_test_cache,
                     self.current_view.as_deref(),
@@ -7347,18 +7357,22 @@ impl DmrunApp {
                         .stage_pointer
                         .active_button
                         .as_ref()
-                        .is_some_and(|active| active.button_num == 0)
+                        .is_some_and(|active| {
+                            active.button_num == 0
+                                || StagePointerState::is_button_released(active, buttons)
+                        })
                     {
                         self.stage_pointer.cancel_active_button(actions);
                     }
-                } else if let Some(prev_btn) =
-                    self.stage_pointer.active_button.as_ref().map(|a| a.button_num)
-                {
-                    if prev_btn != button {
+                } else if let Some(prev) = self.stage_pointer.active_button.as_ref() {
+                    if prev.button_num != button
+                        && !StagePointerState::is_button_released(prev, buttons)
+                    {
                         return;
                     }
-                    // Same button pressed again after a missed OS release: cleanly close the
-                    // stale press before starting the new one so input never wedges.
+                    // Same button pressed again or DOM `buttons` bitmask proves the previous
+                    // button was already released: cleanly close the stale press so clicks
+                    // never wedge after a missed OS/webview pointerup.
                     self.stage_pointer.cancel_active_button(actions);
                 }
                 // Any fresh press (including right-click) cancels any prior drag ghost.
@@ -7455,6 +7469,7 @@ impl DmrunApp {
                 self.stage_pointer.active_button = Some(ActiveStageButton {
                     button_num: button,
                     button_name: bname,
+                    track_buttons: (buttons & StagePointerState::button_bitmask(button)) != 0,
                     start_x: x,
                     start_y: y,
                     start_logical: [point.x.get(), point.y.get()],
@@ -10317,8 +10332,7 @@ impl ApplicationHandler<AppWakeup> for DmrunApp {
                 self.push_window_state();
                 if !effective_focused {
                     let mut acts = Vec::new();
-                    self.workspace.release_all_keys(&mut acts);
-                    self.flush_workspace_macro_side_effects();
+                    self.release_input_on_focus_loss(&mut acts);
                     for act in acts {
                         if let WorkspaceAction::SendPacket(pkt) = act {
                             if let Some(ws) = self.ws.as_ref() {
@@ -15251,6 +15265,7 @@ mod tests {
             ptr.active_button = Some(ActiveStageButton {
                 button_num: 0,
                 button_name: "left",
+                track_buttons: false,
                 start_x: 100.0,
                 start_y: 100.0,
                 start_logical: [50.0, 50.0],
@@ -15318,6 +15333,7 @@ mod tests {
         let active = ActiveStageButton {
             button_num: 0,
             button_name: "left",
+            track_buttons: false,
             start_x: 100.0,
             start_y: 100.0,
             start_logical: [50.0, 50.0],
@@ -15460,6 +15476,7 @@ mod tests {
             ptr.active_button = Some(ActiveStageButton {
                 button_num: 0,
                 button_name: "left",
+                track_buttons: false,
                 start_x: 100.0,
                 start_y: 100.0,
                 start_logical: [50.0, 50.0],
@@ -16175,7 +16192,7 @@ mod tests {
 
         // 1. Hover btn101 (tile 1,1 -> CSS x=16, y=464) -> emits MouseEntered(101).
         app.handle_stage_pointer_with_anim(
-            vcfg, &anim, "move", 16.0, 464.0, 0, 0.0, 0.0, false, false, false, 100.0, 0.1, 1.0,
+            vcfg, &anim, "move", 16.0, 464.0, 0, 0, 0.0, 0.0, false, false, false, 100.0, 0.1, 1.0,
             &mut actions,
         );
         assert!(actions.iter().any(|a| matches!(
@@ -16186,12 +16203,12 @@ mod tests {
 
         // 2. Press down on btn101 and drag across to btn102 (tile 2,1 -> CSS x=48, y=464).
         app.handle_stage_pointer_with_anim(
-            vcfg, &anim, "down", 16.0, 464.0, 0, 0.0, 0.0, false, false, false, 120.0, 0.12, 1.2,
+            vcfg, &anim, "down", 16.0, 464.0, 0, 1, 0.0, 0.0, false, false, false, 120.0, 0.12, 1.2,
             &mut actions,
         );
         actions.clear();
         app.handle_stage_pointer_with_anim(
-            vcfg, &anim, "move", 48.0, 464.0, 0, 0.0, 0.0, false, false, false, 150.0, 0.15, 1.5,
+            vcfg, &anim, "move", 48.0, 464.0, 0, 1, 0.0, 0.0, false, false, false, 150.0, 0.15, 1.5,
             &mut actions,
         );
         assert!(
@@ -16212,6 +16229,182 @@ mod tests {
             )),
             "hover packets must be suppressed while actively dragging, got {actions:?}"
         );
+    }
+
+    #[test]
+    fn stage_pointer_focus_loss_and_stale_buttons_self_heal_without_wedging_clicks() {
+        let mut app = DmrunApp::new(LaunchOptions {
+            headless_gpu: true,
+            ..Default::default()
+        })
+        .expect("init app");
+        app.screen = AppScreen::Workspace;
+        app.stage_pointer.popup_menus_enabled = false;
+        app.stage_rect = Some(StageRectInfo {
+            x: 0.0,
+            y: 0.0,
+            w: 480.0,
+            h: 480.0,
+            dpr: 1.0,
+            vw: 480.0,
+            vh: 480.0,
+            phys_x: 0,
+            phys_y: 0,
+            phys_w: 480,
+            phys_h: 480,
+        });
+        let view = DecodedView {
+            is_delta: false,
+            mob_id: Some(1),
+            eye_id: Some(1),
+            eye_step: None,
+            eye_pixel: [0.0, 0.0],
+            client_anim: None,
+            eye_glide: None,
+            eye_mount: None,
+            sight_shade: None,
+            sight_opaque: None,
+            ack_seq: None,
+            eye_step_frac: None,
+            sight_solid_opaque: None,
+            visible_lights: None,
+            sight_turf_opaque: None,
+            sight_flags: 0,
+            cx: 8,
+            cy: 8,
+            cz: Some(1),
+            rx: 7,
+            ry: 7,
+            wt: Some(10.0),
+            tl: 1.0,
+            pipeline: true,
+            atoms: Vec::new(),
+            screen: vec![crate::protocol::ScreenObjRow {
+                id: 101,
+                screen_loc: "1,1".into(),
+                name: "btn101".into(),
+                app: Arc::new(App {
+                    m: Some(2),
+                    ..Default::default()
+                }),
+            }],
+        };
+        app.camera.on_view(&view, 0.0);
+        app.current_view = Some(Arc::new(view));
+        app.view_rev = 1;
+        let vcfg = ViewportConfig::default();
+        let anim = crate::scene::AnimationState::default();
+        let mut actions = Vec::new();
+
+        // 1. Focus loss cancels active button, clears drag_ghost/popup_press/pointer_mods,
+        //    emits MouseUp, and allows subsequent left-clicks.
+        app.handle_stage_pointer_with_anim(
+            vcfg, &anim, "down", 16.0, 464.0, 2, 2, 0.0, 0.0, false, false, false, 100.0, 0.1, 1.0,
+            &mut actions,
+        );
+        app.stage_pointer.popup_press = true;
+        app.pointer_mods.right_button = true;
+        assert!(app.stage_pointer.active_button.is_some());
+        actions.clear();
+
+        app.release_input_on_focus_loss(&mut actions);
+        assert!(app.stage_pointer.active_button.is_none());
+        assert!(app.stage_pointer.drag_ghost.is_none());
+        assert!(!app.stage_pointer.popup_press);
+        assert!(!app.pointer_mods.right_button);
+        assert!(matches!(
+            actions.as_slice(),
+            [WorkspaceAction::SendPacket(ClientPacket::MouseUp {
+                id: 0,
+                button: "right",
+                ..
+            })]
+        ));
+
+        // Subsequent left-click succeeds normally.
+        actions.clear();
+        app.handle_stage_pointer_with_anim(
+            vcfg, &anim, "down", 16.0, 464.0, 0, 1, 0.0, 0.0, false, false, false, 200.0, 0.2, 2.0,
+            &mut actions,
+        );
+        app.handle_stage_pointer_with_anim(
+            vcfg, &anim, "up", 16.0, 464.0, 0, 0, 0.0, 0.0, false, false, false, 220.0, 0.22, 2.2,
+            &mut actions,
+        );
+        assert!(actions.iter().any(|a| matches!(
+            a,
+            WorkspaceAction::SendPacket(ClientPacket::Click {
+                id: 101,
+                button: "left",
+                double: false,
+                ..
+            })
+        )));
+
+        // 2. Missed RMB release: next LMB "down" with buttons=1 (RMB bit 2 unset) self-heals
+        //    instead of swallowing clicks forever.
+        actions.clear();
+        app.handle_stage_pointer_with_anim(
+            vcfg, &anim, "down", 16.0, 464.0, 2, 2, 0.0, 0.0, false, false, false, 300.0, 0.3, 3.0,
+            &mut actions,
+        );
+        actions.clear();
+        // Genuine chorded press (RMB bit 2 still set in buttons=3) MUST stay ignored.
+        app.handle_stage_pointer_with_anim(
+            vcfg, &anim, "down", 16.0, 464.0, 0, 3, 0.0, 0.0, false, false, false, 320.0, 0.32, 3.2,
+            &mut actions,
+        );
+        assert!(actions.is_empty(), "chorded press while RMB held must be ignored");
+        assert_eq!(app.stage_pointer.active_button.as_ref().map(|a| a.button_num), Some(2));
+
+        // Now RMB was released outside view (buttons=1 only has LMB bit set): LMB must self-heal.
+        app.handle_stage_pointer_with_anim(
+            vcfg, &anim, "down", 16.0, 464.0, 0, 1, 0.0, 0.0, false, false, false, 350.0, 0.35, 3.5,
+            &mut actions,
+        );
+        assert!(matches!(
+            actions.as_slice(),
+            [
+                WorkspaceAction::SendPacket(ClientPacket::MouseUp { button: "right", .. }),
+                WorkspaceAction::SendPacket(ClientPacket::MouseDown { id: 101, button: "left", .. }),
+            ]
+        ));
+        actions.clear();
+        app.handle_stage_pointer_with_anim(
+            vcfg, &anim, "up", 16.0, 464.0, 0, 0, 0.0, 0.0, false, false, false, 370.0, 0.37, 3.7,
+            &mut actions,
+        );
+        assert!(actions.iter().any(|a| matches!(
+            a,
+            WorkspaceAction::SendPacket(ClientPacket::Click {
+                id: 101,
+                button: "left",
+                double: false,
+                ..
+            })
+        )));
+
+        // 3. Stale active_button with track_buttons=true self-heals on "move" when buttons=0.
+        actions.clear();
+        app.handle_stage_pointer_with_anim(
+            vcfg, &anim, "down", 16.0, 464.0, 1, 4, 0.0, 0.0, false, false, false, 500.0, 0.5, 5.0,
+            &mut actions,
+        );
+        assert_eq!(app.stage_pointer.active_button.as_ref().map(|a| a.button_num), Some(1));
+        actions.clear();
+        app.handle_stage_pointer_with_anim(
+            vcfg, &anim, "move", 20.0, 464.0, 0, 0, 0.0, 0.0, false, false, false, 550.0, 0.55, 5.5,
+            &mut actions,
+        );
+        assert!(app.stage_pointer.active_button.is_none());
+        assert!(actions.iter().any(|a| matches!(
+            a,
+            WorkspaceAction::SendPacket(ClientPacket::MouseUp {
+                id: 0,
+                button: "middle",
+                ..
+            })
+        )));
     }
 
     #[test]

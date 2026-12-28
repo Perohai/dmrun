@@ -44,16 +44,42 @@ export function colorMatrix(color: Color): Matrix | null {
       result = m;
     }
   } else if (color.length >= 3 && color.length <= 5) {
+    const parsed: (number[] | null)[] = [];
     let valid = true;
+    let hasAlpha = false;
     for (let row = 0; row < color.length; row++) {
       const v = color[row];
-      if (v === null) continue;
+      if (v === null) { parsed.push(null); continue; }
       if (typeof v !== 'string') { valid = false; break; }
       const rgba = parseHexColor(v);
       if (!rgba) { valid = false; break; }
-      for (let col = 0; col < 4; col++) m[row * 4 + col] = rgba[col] ?? 0;
+      if (rgba.length === 4) hasAlpha = true;
+      parsed.push(rgba);
     }
-    if (valid) result = m;
+    if (valid) {
+      if (parsed.length === 4 && !hasAlpha) {
+        // 4 RGB strings without alpha: 3x3 RGB matrix + constant RGB offset row;
+        // row 3 (alpha) remains identity [0, 0, 0, 1].
+        for (let row = 0; row < 3; row++) {
+          const rgba = parsed[row];
+          if (!rgba) continue;
+          for (let col = 0; col < 3; col++) m[row * 4 + col] = rgba[col];
+          m[row * 4 + 3] = 0;
+        }
+        const offset = parsed[3];
+        if (offset) {
+          for (let col = 0; col < 3; col++) m[16 + col] = offset[col];
+          m[19] = 0;
+        }
+      } else {
+        for (let row = 0; row < parsed.length; row++) {
+          const rgba = parsed[row];
+          if (!rgba) continue;
+          for (let col = 0; col < 4; col++) m[row * 4 + col] = rgba[col] ?? 0;
+        }
+      }
+      result = m;
+    }
   }
   arrayMatrixCache.set(color, result);
   return result;

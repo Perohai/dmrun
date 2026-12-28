@@ -732,7 +732,7 @@ class Game extends InGameShellController {
   private input!: GameInput;
   private pendingPings = new Map<number, number>();
   private lastPongAt: number | null = null;
-  mousePress: { button: 'left' | 'right' | 'middle'; x: number; y: number; lx: number; ly: number; downAt: number; dragging: boolean; previewReady: boolean; pointerId: number; lastDragId: number | undefined; lastDragAt: number; readonly source: ReturnType<Game['hit']> } | null = null;
+  mousePress: { button: 'left' | 'right' | 'middle'; trackButtons: boolean; x: number; y: number; lx: number; ly: number; downAt: number; dragging: boolean; previewReady: boolean; pointerId: number; lastDragId: number | undefined; lastDragAt: number; readonly source: ReturnType<Game['hit']> } | null = null;
   private dragPreview?: { ghost: HTMLCanvasElement; offsetX: number; offsetY: number };
   private hasCustomMapCursor = false;
   private dragGhostEnabled = true;
@@ -1012,7 +1012,9 @@ class Game extends InGameShellController {
         this.sounds.play({ file: '' });
         for (const w of this.windows.values()) w.frame.contentWindow?.postMessage({ dmrunMuted: true }, '*');
         this.devtools.setNetworkRtt(null);
-        this.cancelMousePress();
+        this.cancelMousePress(false);
+        this.suppressClick = false;
+        this.suppressDblClick = false;
         this.input.dispose();
         this.hasCustomMapCursor = false;
         void this.mapCursor.set(null);
@@ -1265,7 +1267,9 @@ class Game extends InGameShellController {
     this.sounds.setView(undefined);
     this.acousticHud.clear();
     this.input.resetRound();
-    this.cancelMousePress();
+    this.cancelMousePress(false);
+    this.suppressClick = false;
+    this.suppressDblClick = false;
     this.verbMenu.close();
     this.skinActionRowCtl?.close();
     this.hasCustomMapCursor = false;
@@ -3371,14 +3375,16 @@ class Game extends InGameShellController {
     if (!this.mousePress?.dragging) document.body.classList.remove('map-dragging');
   }
 
-  private cancelMousePress() {
+  private cancelMousePress(suppressClick = true) {
     const press = this.mousePress;
     if (!press) return;
     this.mousePress = null;
     try { this.canvas.releasePointerCapture(press.pointerId); } catch {}
     this.clearDragPreview();
-    this.suppressClick = true;
-    this.suppressDblClick = true;
+    if (suppressClick) {
+      this.suppressClick = true;
+      this.suppressDblClick = true;
+    }
     if (press.dragging) {
       this.send({ t: 'mouse_drop', id: 0, button: press.button });
       if (this.hoverPoint) this.hoverPending = true;
@@ -3456,10 +3462,17 @@ class Game extends InGameShellController {
         e.stopImmediatePropagation();
       }
     }, true);
+    const buttonBitmask = (button: 'left' | 'right' | 'middle') =>
+      button === 'left' ? 1 : button === 'right' ? 2 : 4;
     let popupPress = false;
     this.canvas.addEventListener('pointerdown', (e) => {
       popupPress = e.button === 2 && wantsMenu(e);
       if (popupPress) {
+        if (this.mousePress) {
+          const prevMask = buttonBitmask(this.mousePress.button);
+          const buttonsKnown = typeof e.buttons === 'number' && (e.buttons > 0 || this.mousePress.trackButtons);
+          if (buttonsKnown && (e.buttons & prevMask) === 0) this.cancelMousePress(false);
+        }
         e.preventDefault();
         requestMenu(e);
         return;
@@ -3472,8 +3485,15 @@ class Game extends InGameShellController {
         this.suppressDblClick = true;
         return;
       }
-      if (this.mousePress || e.button > 2) return;
+      if (e.button < 0 || e.button > 2) return;
       const button = mouseButton(e);
+      if (this.mousePress) {
+        const prevMask = buttonBitmask(this.mousePress.button);
+        const buttonsKnown = typeof e.buttons === 'number' && (e.buttons > 0 || this.mousePress.trackButtons);
+        const prevReleased = button === this.mousePress.button || (buttonsKnown && (e.buttons & prevMask) === 0);
+        if (!prevReleased) return;
+        this.cancelMousePress(false);
+      }
       this.suppressClick = false;
       this.suppressDblClick = false;
       let source = this.sendMouse(e, 'mouse_down', button);
@@ -3493,14 +3513,21 @@ class Game extends InGameShellController {
       const [lx, ly] = this.canvasPoint(e);
       try { this.canvas.setPointerCapture(e.pointerId); } catch {}
       this.mousePress = {
-        button, x: e.clientX, y: e.clientY, lx, ly, downAt: performance.now(),
+        button,
+        trackButtons: typeof e.buttons === 'number' && (e.buttons & buttonBitmask(button)) !== 0,
+        x: e.clientX, y: e.clientY, lx, ly, downAt: performance.now(),
         dragging: false, previewReady, pointerId: e.pointerId,
         lastDragId: undefined, lastDragAt: -Infinity, source,
       };
     });
     window.addEventListener('pointermove', (e) => {
       const press = this.mousePress;
-      if (!press?.source || e.pointerId !== press.pointerId) return;
+      if (!press || e.pointerId !== press.pointerId) return;
+      if (press.trackButtons && typeof e.buttons === 'number' && (e.buttons & buttonBitmask(press.button)) === 0) {
+        this.cancelMousePress(false);
+        return;
+      }
+      if (!press.source) return;
       const dist = Math.hypot(e.clientX - press.x, e.clientY - press.y);
       if (!press.dragging) {
         if (dist < (press.button === 'left' ? 6 : 3)) return;
@@ -3610,7 +3637,7 @@ class Game extends InGameShellController {
       this.send({ t: 'mouse_wheel', id: h?.id ?? 0, dx, dy, ix: (h?.ix ?? 15) + 1, iy: (h?.iy ?? 15) + 1, shift: e.shiftKey, ctrl: e.ctrlKey, alt: e.altKey, sl });
     }, { passive: false });
     window.addEventListener('blur', () => {
-      this.cancelMousePress();
+      this.cancelMousePress(false);
       // Focus can enter an iframe without bubbling focusin to the parent.
       setTimeout(() => {
         const frame = document.activeElement;
@@ -3623,7 +3650,7 @@ class Game extends InGameShellController {
       setPerformanceSample();
       if (!document.hidden) return;
       this.feedback.clearPulses();
-      this.cancelMousePress();
+      this.cancelMousePress(false);
     });
     window.addEventListener('message', (e) => {
       // Only our own browse() windows may send Topic() calls.

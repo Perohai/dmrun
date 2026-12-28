@@ -58,4 +58,48 @@ applyColorMatrix(boosted, boost);
 assert.deepEqual([...boosted], [0,0,0,0, 255,255,255,255, 255,255,255,255, 255,255,255,255]);
 const emissive = [0,0,0,1/3, 0,0,0,1/3, 0,0,0,1/3, 0,0,0,0, 1,1,1,0];
 assert.deepEqual(convert(emissive, [30, 60, 90, 0]), [255,255,255,60]);
+
+// FB-321: 4 RGB strings without alpha channel map entry 3 to constant offset (row 4)
+// and preserve alpha row identity [0, 0, 0, 1].
+const freon = colorMatrix(['#2E5E69', '#60A2A8', '#A1AFB1', '#000000']);
+assert.ok(freon);
+assert.deepEqual(freon.slice(12, 16), [0, 0, 0, 1]);
+assert.deepEqual(freon.slice(16, 20), [0, 0, 0, 0]);
+assert.equal(freon[3], 0);
+assert.equal(freon[7], 0);
+assert.equal(freon[11], 0);
+const freonPx = convert(['#2E5E69', '#60A2A8', '#A1AFB1', '#000000'], [255, 128, 64, 255]);
+assert.equal(freonPx[3], 255);
+
+// 4 RGB strings with non-zero constant offset.
+const freonOffset = colorMatrix(['#2E5E69', '#60A2A8', '#A1AFB1', '#102030']);
+assert.ok(freonOffset);
+assert.deepEqual(freonOffset.slice(12, 16), [0, 0, 0, 1]);
+assert.ok(Math.abs(freonOffset[16] - 0x10 / 255) < 1e-6);
+assert.ok(Math.abs(freonOffset[17] - 0x20 / 255) < 1e-6);
+assert.ok(Math.abs(freonOffset[18] - 0x30 / 255) < 1e-6);
+assert.equal(freonOffset[19], 0);
+
+// 4-entry list with null rows and RGB offset keeps rows 0..3 as identity.
+const nullOffset = colorMatrix([null, null, null, '#102030']);
+assert.ok(nullOffset);
+assert.deepEqual(nullOffset.slice(0, 16), [1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]);
+assert.deepEqual(convert([null, null, null, '#102030'], [0, 0, 0, 200]), [0x10, 0x20, 0x30, 200]);
+
+// 4 RGBA strings with explicit alpha still write row 3 (m[12..16]).
+const rgba4 = colorMatrix(['#ff0000ff', '#00ff0000', '#0000ff00', '#00000080']);
+assert.ok(rgba4);
+assert.equal(rgba4[3], 1);
+assert.ok(Math.abs(rgba4[15] - 0x80 / 255) < 1e-6);
+assert.deepEqual(rgba4.slice(16, 20), [0, 0, 0, 0]);
+
+// 3 RGB strings keep col 3 = 0, alpha row identity, and offset row zero.
+const rgb3 = colorMatrix(['#2E5E69', null, '#A1AFB1']);
+assert.ok(rgb3);
+assert.equal(rgb3[3], 0);
+assert.deepEqual(rgb3.slice(4, 8), [0, 1, 0, 0]);
+assert.equal(rgb3[11], 0);
+assert.deepEqual(rgb3.slice(12, 16), [0, 0, 0, 1]);
+assert.deepEqual(rgb3.slice(16, 20), [0, 0, 0, 0]);
+
 console.log('PASS color matrices');

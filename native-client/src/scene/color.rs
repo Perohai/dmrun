@@ -62,16 +62,45 @@ pub fn parse_color(color: &WireColor) -> Option<ColorMatrix> {
                     _ => None,
                 }
             } else if (3..=5).contains(&entries.len()) {
-                for (row, entry) in entries.iter().enumerate() {
+                let mut parsed: Vec<Option<Vec<f32>>> = Vec::with_capacity(entries.len());
+                let mut has_alpha = false;
+                for entry in entries {
                     match entry {
-                        WireColorEntry::Null => continue,
+                        WireColorEntry::Null => parsed.push(None),
                         WireColorEntry::Str(s) => {
                             let rgba = parse_hex_color(s)?;
+                            if rgba.len() == 4 {
+                                has_alpha = true;
+                            }
+                            parsed.push(Some(rgba));
+                        }
+                        WireColorEntry::Num(_) => return None,
+                    }
+                }
+                if parsed.len() == 4 && !has_alpha {
+                    // 4 RGB strings without alpha: 3x3 RGB matrix + constant RGB offset row;
+                    // row 3 (alpha) remains identity [0, 0, 0, 1].
+                    for (row, rgba) in parsed[..3].iter().enumerate() {
+                        if let Some(rgba) = rgba {
+                            for col in 0..3 {
+                                m[row * 4 + col] = rgba[col];
+                            }
+                            m[row * 4 + 3] = 0.0;
+                        }
+                    }
+                    if let Some(offset) = &parsed[3] {
+                        for col in 0..3 {
+                            m[16 + col] = offset[col];
+                        }
+                        m[19] = 0.0;
+                    }
+                } else {
+                    for (row, rgba) in parsed.iter().enumerate() {
+                        if let Some(rgba) = rgba {
                             for col in 0..4 {
                                 m[row * 4 + col] = rgba.get(col).copied().unwrap_or(0.0);
                             }
                         }
-                        WireColorEntry::Num(_) => return None,
                     }
                 }
                 Some(m)
@@ -129,4 +158,76 @@ fn cutoff_stages_cannot_be_folded() {
     let mut px = [0; 4];
     apply_color_chain_rgba(&mut px, &[low, high]);
     assert_eq!(px, [51, 0, 0, 0]);
+}
+
+#[test]
+fn four_rgb_string_matrix_preserves_alpha_and_maps_constant_offset() {
+    // FB-321: TianGuan13 freon_color_matrix = list("#2E5E69", "#60A2A8", "#A1AFB1", "#000000")
+    let freon = WireColor::Matrix(vec![
+        WireColorEntry::Str("#2E5E69".into()),
+        WireColorEntry::Str("#60A2A8".into()),
+        WireColorEntry::Str("#A1AFB1".into()),
+        WireColorEntry::Str("#000000".into()),
+    ]);
+    let m = parse_color(&freon).expect("freon matrix must parse");
+    assert_eq!(&m[12..16], &[0.0, 0.0, 0.0, 1.0]);
+    assert_eq!(&m[16..20], &[0.0, 0.0, 0.0, 0.0]);
+    assert_eq!(m[3], 0.0);
+    assert_eq!(m[7], 0.0);
+    assert_eq!(m[11], 0.0);
+    let mut px = [255, 128, 64, 255];
+    apply_color_matrix_rgba(&mut px, &m);
+    assert_eq!(px[3], 255);
+
+    // Non-zero constant offset in 4-RGB-string matrix writes m[16..19].
+    let with_offset = WireColor::Matrix(vec![
+        WireColorEntry::Str("#2E5E69".into()),
+        WireColorEntry::Str("#60A2A8".into()),
+        WireColorEntry::Str("#A1AFB1".into()),
+        WireColorEntry::Str("#102030".into()),
+    ]);
+    let m_off = parse_color(&with_offset).expect("offset matrix must parse");
+    assert_eq!(&m_off[12..16], &[0.0, 0.0, 0.0, 1.0]);
+    assert!((m_off[16] - 0x10 as f32 / 255.0).abs() < 1e-6);
+    assert!((m_off[17] - 0x20 as f32 / 255.0).abs() < 1e-6);
+    assert!((m_off[18] - 0x30 as f32 / 255.0).abs() < 1e-6);
+    assert_eq!(m_off[19], 0.0);
+
+    // Null rows in 4-entry RGB list keep rows 0..3 identity and set offset row.
+    let null_offset = WireColor::Matrix(vec![
+        WireColorEntry::Null,
+        WireColorEntry::Null,
+        WireColorEntry::Null,
+        WireColorEntry::Str("#102030".into()),
+    ]);
+    let m_null = parse_color(&null_offset).expect("null+offset matrix must parse");
+    assert_eq!(&m_null[0..16], &COLOR_IDENTITY[0..16]);
+    let mut px_null = [0, 0, 0, 200];
+    apply_color_matrix_rgba(&mut px_null, &m_null);
+    assert_eq!(px_null, [0x10, 0x20, 0x30, 200]);
+
+    // 4 RGBA strings with explicit alpha still write row 3 (m[12..16]).
+    let rgba4 = WireColor::Matrix(vec![
+        WireColorEntry::Str("#ff0000ff".into()),
+        WireColorEntry::Str("#00ff0000".into()),
+        WireColorEntry::Str("#0000ff00".into()),
+        WireColorEntry::Str("#00000080".into()),
+    ]);
+    let m_rgba = parse_color(&rgba4).expect("4-RGBA matrix must parse");
+    assert_eq!(m_rgba[3], 1.0);
+    assert!((m_rgba[15] - 0x80 as f32 / 255.0).abs() < 1e-6);
+    assert_eq!(&m_rgba[16..20], &[0.0, 0.0, 0.0, 0.0]);
+
+    // 3 RGB strings keep col 3 = 0, alpha row identity, and offset row zero.
+    let rgb3 = WireColor::Matrix(vec![
+        WireColorEntry::Str("#2E5E69".into()),
+        WireColorEntry::Null,
+        WireColorEntry::Str("#A1AFB1".into()),
+    ]);
+    let m_rgb3 = parse_color(&rgb3).expect("3-RGB matrix must parse");
+    assert_eq!(m_rgb3[3], 0.0);
+    assert_eq!(&m_rgb3[4..8], &[0.0, 1.0, 0.0, 0.0]);
+    assert_eq!(m_rgb3[11], 0.0);
+    assert_eq!(&m_rgb3[12..16], &[0.0, 0.0, 0.0, 1.0]);
+    assert_eq!(&m_rgb3[16..20], &[0.0, 0.0, 0.0, 0.0]);
 }

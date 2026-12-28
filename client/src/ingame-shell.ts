@@ -181,12 +181,17 @@ interface SubmapPressState {
   mapId: string;
   pointerId: number;
   button: 'left' | 'right' | 'middle';
+  trackButtons: boolean;
   startX: number;
   startY: number;
   dragging: boolean;
   lastDragMs: number;
   lastTargetId: number;
   downHit: SubmapHitResult | null;
+}
+
+function submapButtonBitmask(button: 'left' | 'right' | 'middle'): number {
+  return button === 'left' ? 1 : button === 'right' ? 2 : 4;
 }
 
 function submapMouseButton(button: number): 'left' | 'right' | 'middle' {
@@ -2042,6 +2047,10 @@ export abstract class InGameShellController {
     this.win.addEventListener('pointermove', (e) => {
       const press = this.submapPress;
       if (!press || e.pointerId !== press.pointerId) return;
+      if (press.trackButtons && typeof e.buttons === 'number' && (e.buttons & submapButtonBitmask(press.button)) === 0) {
+        this.cancelSubmapPress();
+        return;
+      }
       if (!press.dragging) {
         if (Math.hypot(e.clientX - press.startX, e.clientY - press.startY) < (press.button === 'left' ? 6 : 3)) return;
         press.dragging = true;
@@ -2171,14 +2180,21 @@ export abstract class InGameShellController {
         });
         return;
       }
-      if (this.submapPress) return;
       const button = submapMouseButton(e.button);
+      if (this.submapPress) {
+        const prevMask = submapButtonBitmask(this.submapPress.button);
+        const buttonsKnown = typeof e.buttons === 'number' && (e.buttons > 0 || this.submapPress.trackButtons);
+        const prevReleased = button === this.submapPress.button || (buttonsKnown && (e.buttons & prevMask) === 0);
+        if (!prevReleased) return;
+        this.cancelSubmapPress();
+      }
       const h = this.hitSubMap(mapId, e);
       const sl = h?.sl ?? this.submapScreenLoc(mapId, e);
       this.submapPress = {
         mapId,
         pointerId: e.pointerId,
         button,
+        trackButtons: typeof e.buttons === 'number' && (e.buttons & submapButtonBitmask(button)) !== 0,
         startX: e.clientX,
         startY: e.clientY,
         dragging: false,
