@@ -6,6 +6,8 @@ This guide covers running DMRun in production using Docker or `systemd`, configu
 
 Run `dmrun init` in your game directory to generate a declarative `dmrun.toml` (auto-detecting `.dme` files, ports, auth mode, and optional Hub publishing), or pass flags directly to `dmrun run`.
 
+For local testing in the desktop launcher's **Local Worlds** view, enter space-separated preprocessor definitions in the `-D` field before picking a file or running a listed world. For example, `CBT DEBUG=1` passes `-DCBT -DDEBUG=1` to the server. Leave the field blank to use the project's defaults. For persistent definitions or values containing spaces, set `defines` in the game's `dmrun.json`.
+
 ### Security Checklist Before Going Public
 
 1. **Audit `config/admins.txt`**: Remove upstream default administrator entries before opening a server to the public.

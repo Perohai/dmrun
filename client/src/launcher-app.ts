@@ -269,6 +269,7 @@ export class LauncherApp {
   private stationCache?: UnifiedStation[];
   private localPort = 8380;
   private localLenient = true;
+  private localDefines = '';
   private hostFleetRemote = false;
   private remoteStudioUrl = '';
   private remoteStudioToken = '';
@@ -4376,6 +4377,14 @@ export class LauncherApp {
           initialDir: dirInput.value.trim() || this.state.local.dir || undefined,
         });
       });
+      const localOptions = () => {
+        const defines = this.localDefines.split(/\s+/).filter(Boolean);
+        return {
+          port: this.localPort,
+          lenient: this.localLenient,
+          ...(defines.length ? { defines } : {}),
+        };
+      };
       const pickDmeBtn = this.doc.createElement('button');
       pickDmeBtn.id = 'dm-local-dme-pick';
       pickDmeBtn.type = 'button';
@@ -4391,8 +4400,7 @@ export class LauncherApp {
           target: 'local_dme',
           kind: 'dme',
           initialDir: dirInput.value.trim() || this.state.local.dir || undefined,
-          port: this.localPort,
-          lenient: this.localLenient,
+          ...localOptions(),
         });
       });
       const upBtn = this.doc.createElement('button');
@@ -4410,6 +4418,7 @@ export class LauncherApp {
 
       const optRow = this.doc.createElement('div');
       optRow.style.display = 'flex';
+      optRow.style.flexWrap = 'wrap';
       optRow.style.alignItems = 'center';
       optRow.style.gap = '10px';
       optRow.style.fontSize = '12px';
@@ -4439,7 +4448,23 @@ export class LauncherApp {
       lenChk.checked = this.localLenient;
       lenChk.addEventListener('change', () => { this.localLenient = lenChk.checked; });
       lenLbl.append(lenChk, this.t('lenientFlag'));
-      optRow.append(portLbl, lenLbl);
+      const definesLbl = this.doc.createElement('label');
+      definesLbl.style.display = 'inline-flex';
+      definesLbl.style.alignItems = 'center';
+      definesLbl.style.gap = '6px';
+      definesLbl.title = this.t('localDefinesHint');
+      const definesIn = this.doc.createElement('input');
+      definesIn.id = 'dm-local-defines';
+      definesIn.type = 'text';
+      definesIn.className = 'dm-input';
+      definesIn.style.width = '160px';
+      definesIn.style.height = '26px';
+      definesIn.spellcheck = false;
+      definesIn.placeholder = 'CBT DEBUG=1';
+      definesIn.value = this.localDefines;
+      definesIn.addEventListener('input', () => { this.localDefines = definesIn.value; });
+      definesLbl.append('-D', definesIn);
+      optRow.append(portLbl, lenLbl, definesLbl);
 
       localCard.append(dirRow, optRow);
 
@@ -4488,8 +4513,7 @@ export class LauncherApp {
             runB.textContent = this.t('runDme');
             runB.addEventListener('click', () => this.adapter.runLocalDme({
               dmePath: entry.path,
-              port: this.localPort,
-              lenient: this.localLenient,
+              ...localOptions(),
             }));
             row.append(nameWrap, runB);
           }

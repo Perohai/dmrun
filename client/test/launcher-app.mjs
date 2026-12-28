@@ -457,6 +457,26 @@ test('Native mode: 3-tab IA, frameless window buttons, Sites inline Direct Conne
   document.querySelector('[data-studio-open-card="local"]').click();
   assert.ok(document.getElementById('dm-host-local'));
   assert.match(document.getElementById('dm-host-local').textContent, /world\.dme/);
+  const definesIn = document.getElementById('dm-local-defines');
+  const pickDme = document.getElementById('dm-local-dme-pick');
+  const runDme = document.querySelector('#dm-host-local .dm-file-list .dm-btn-primary');
+  pickDme.click();
+  assert.equal(sent.at(-1).action, 'launcher_pick_path');
+  assert.equal(sent.at(-1).payload.defines, undefined);
+  definesIn.value = '  CBT   DEBUG=1  ';
+  definesIn.dispatchEvent(new window.Event('input'));
+  pickDme.click();
+  const localOpts = { port: 8380, lenient: true, defines: ['CBT', 'DEBUG=1'] };
+  assert.deepEqual(sent.at(-1).payload, {
+    target: 'local_dme', kind: 'dme', initialDir: '/games', ...localOpts,
+  });
+  runDme.click();
+  assert.equal(sent.at(-1).action, 'launcher_run_local_dme');
+  assert.deepEqual(sent.at(-1).payload, { dmePath: '/games/world.dme', ...localOpts });
+  definesIn.value = '   ';
+  definesIn.dispatchEvent(new window.Event('input'));
+  runDme.click();
+  assert.equal(sent.at(-1).payload.defines, undefined);
   document.getElementById('dm-studio-subview-back').click();
   assert.equal(app.getStudioSubView(), 'hub');
   assert.ok(document.querySelector('[data-studio-open-card="host"]'));
