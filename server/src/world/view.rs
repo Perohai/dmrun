@@ -818,6 +818,12 @@ impl VisualEntry {
         op
     }
 
+    // A turf wall and a closed door can have identical combined opacity
+    // but only the wall can complete an inside corner in a ray view.
+    fn matches_ray_grid(&self, clear: &[u8], turf_opaque: &[u8]) -> bool {
+        self.clear.as_ref() == clear && self.turf_opaque_raw.as_ref() == turf_opaque
+    }
+
     #[inline]
     fn sync_turf_opaque(&mut self, fresh: &[u8]) {
         if self.turf_opaque_raw.as_ref() != fresh {
@@ -2392,9 +2398,8 @@ impl Vm {
             }
             self.sample_clear_rect(cache, cx, cy, cz, rx, ry);
             if let Some(entry) = cache.ray_results.get_mut(&key) {
-                if entry.clear.as_ref() == cache.clear.as_slice() {
+                if entry.matches_ray_grid(&cache.clear, &cache.turf_opaque) {
                     entry.rev = rev;
-                    entry.sync_turf_opaque(&cache.turf_opaque);
                     let op = entry.ensure_opaque();
                     let top = entry.ensure_turf_opaque();
                     return (Rc::clone(&entry.seen), op, top);
@@ -2409,21 +2414,25 @@ impl Vm {
                 err,
                 eff_prev,
             );
+            let base_visibility = || -> Rc<[bool]> {
+                let mut seen = super::stock_visibility::ray_box_visibility_soft(&cache.clear, rx, ry, &[base_disk]);
+                super::stock_visibility::retain_wall_corners(&mut seen, &cache.clear, &cache.turf_opaque, rx, ry);
+                seen.into()
+            };
             // Compute or reuse the stationary base mask `(..., 0, 0)` so the
             // tick after a move gets a 100% cache hit and pixel steps within the
             // same quantized bucket share the single conservative polar map.
             let (base_seen, opaque, turf_opaque) = if key != base_key {
                 if let Some(entry) = cache.ray_results.get_mut(&base_key) {
-                    if entry.rev == rev || entry.clear.as_ref() == cache.clear.as_slice() {
+                    if entry.rev == rev || entry.matches_ray_grid(&cache.clear, &cache.turf_opaque) {
                         entry.rev = rev;
-                        entry.sync_turf_opaque(&cache.turf_opaque);
                         let op = entry.ensure_opaque();
                         let top = entry.ensure_turf_opaque();
                         (Rc::clone(&entry.seen), op, top)
                     } else {
                         let op: Rc<[bool]> = super::stock_visibility::clear_to_opaque(&cache.clear).into();
                         let top: Rc<[bool]> = cache.turf_opaque.iter().map(|&b| b != 0).collect::<Vec<bool>>().into();
-                        let seen: Rc<[bool]> = super::stock_visibility::ray_box_visibility_soft(&cache.clear, rx, ry, &[base_disk]).into();
+                        let seen = base_visibility();
                         *entry = VisualEntry {
                             rev,
                             clear: cache.clear.as_slice().into(),
@@ -2437,7 +2446,7 @@ impl Vm {
                 } else {
                     let op: Rc<[bool]> = super::stock_visibility::clear_to_opaque(&cache.clear).into();
                     let top: Rc<[bool]> = cache.turf_opaque.iter().map(|&b| b != 0).collect::<Vec<bool>>().into();
-                    let seen: Rc<[bool]> = super::stock_visibility::ray_box_visibility_soft(&cache.clear, rx, ry, &[base_disk]).into();
+                    let seen = base_visibility();
 
                     cache.ray_results.put(
                         base_key,
@@ -2455,7 +2464,7 @@ impl Vm {
             } else {
                 let op: Rc<[bool]> = super::stock_visibility::clear_to_opaque(&cache.clear).into();
                 let top: Rc<[bool]> = cache.turf_opaque.iter().map(|&b| b != 0).collect::<Vec<bool>>().into();
-                let seen: Rc<[bool]> = super::stock_visibility::ray_box_visibility_soft(&cache.clear, rx, ry, &[base_disk]).into();
+                let seen = base_visibility();
                 (seen, op, top)
             };
             let seen = if prev_disks.is_empty() {
@@ -2463,6 +2472,7 @@ impl Vm {
             } else {
                 let mut ext = base_seen.to_vec();
                 super::stock_visibility::ray_box_visibility_soft_extend(&mut ext, &cache.clear, rx, ry, &prev_disks);
+                super::stock_visibility::retain_wall_corners(&mut ext, &cache.clear, &cache.turf_opaque, rx, ry);
                 ext.into()
             };
 
@@ -2627,9 +2637,8 @@ impl Vm {
                     }
                     self.sample_clear_rect(cache, ox, oy, oz, los_rx, los_ry);
                     if let Some(entry) = cache.ray_results.get_mut(&key) {
-                        if entry.clear.as_ref() == cache.clear.as_slice() {
+                        if entry.matches_ray_grid(&cache.clear, &cache.turf_opaque) {
                             entry.rev = rev;
-                            entry.sync_turf_opaque(&cache.turf_opaque);
                             continue;
                         }
                     }
@@ -2644,9 +2653,8 @@ impl Vm {
                     );
                     let cached_base = if key != base_key {
                         cache.ray_results.get_mut(&base_key).and_then(|entry| {
-                            if entry.rev == rev || entry.clear.as_ref() == cache.clear.as_slice() {
+                            if entry.rev == rev || entry.matches_ray_grid(&cache.clear, &cache.turf_opaque) {
                                 entry.rev = rev;
-                                entry.sync_turf_opaque(&cache.turf_opaque);
                                 Some(entry.seen.to_vec())
                             } else {
                                 None

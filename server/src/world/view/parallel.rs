@@ -163,6 +163,15 @@ impl LosJob {
                         self.seen = extended;
                     }
                 }
+                let retain_corners = |seen: &mut [bool]| {
+                    crate::world::stock_visibility::retain_wall_corners(
+                        seen, &self.clear, &self.turf_opaque_raw, self.rx, self.ry,
+                    );
+                };
+                retain_corners(&mut self.seen);
+                if let Some(base) = &mut self.base_seen {
+                    retain_corners(base);
+                }
             }
         }
         if self.need_opaque {

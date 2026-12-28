@@ -1240,6 +1240,48 @@ pub(super) fn ray_box_visibility_soft(
     visible
 }
 
+/// The fog shaders sample a wall diagonally when neither near face is
+/// exposed. Retain an opaque inside corner between two visible wall tiles
+/// and a visible clear diagonal. Never extend sight into the room beyond
+/// the corner, or use a movable blocker (e.g. a door) as a wall.
+pub(super) fn retain_wall_corners(
+    visible: &mut [bool],
+    clear: &[u8],
+    turf_opaque: &[u8],
+    rx: i32,
+    ry: i32,
+) {
+    if all_true(visible) {
+        return;
+    }
+    let w = 2 * rx + 1;
+    for y in -ry..=ry {
+        if y == 0 {
+            continue;
+        }
+        let row = (y + ry) * w + rx;
+        let near_row = row - y.signum() * w;
+        for x in -rx..=rx {
+            let i = (row + x) as usize;
+            if visible[i] || turf_opaque[i] == 0 || x == 0 {
+                continue;
+            }
+            let near_x = x - x.signum();
+            let a = (row + near_x) as usize;
+            let b = (near_row + x) as usize;
+            let diagonal = (near_row + near_x) as usize;
+            // No cascading: the clear diagonal prevents either adjoining wall
+            // from being another corner filled by this pass.
+            if clear[diagonal] != 0 && visible[diagonal]
+                && turf_opaque[a] != 0 && visible[a]
+                && turf_opaque[b] != 0 && visible[b]
+            {
+                visible[i] = true;
+            }
+        }
+    }
+}
+
 /// Aperture radius (in tiles) matching the client's 0.05-tile angular PCF penumbra.
 pub(super) const RAY_APERTURE_R: f32 = 0.08;
 
@@ -1445,7 +1487,7 @@ mod tests {
 
     #[test]
     fn matches_native_packets_for_forty_eight_held_out_rectangles() {
-        let data = include_str!("../../../tests/native/stock-visibility/geometry-golden.txt");
+        let data = include_str!("../../../tests/native/stock-visibility/geometry-golden.txt").replace("\r\n", "\n");
         let blocks = data.split("\n\n").skip(1);
         let mut checked = 0;
         for block in blocks {
