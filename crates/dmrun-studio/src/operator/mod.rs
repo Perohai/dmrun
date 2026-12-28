@@ -97,6 +97,22 @@ fn automatic_runtime_sync_blocker(rt: &store::InstanceRuntime) -> Option<&'stati
     None
 }
 
+/// True when the instance has a queued engine-binary upgrade (`candidate_sha256`)
+/// with no staged git checkout (`candidate_commit.is_none()`). Live hot-reload
+/// sync only updates the running worktree and must preserve this upgrade state.
+fn has_pending_binary_only_deploy(rt: &store::InstanceRuntime) -> bool {
+    rt.pending_deploy
+        && rt.deployment.candidate_commit.is_none()
+        && rt.deployment.candidate_sha256.is_some()
+}
+
+/// True while a queued binary-only upgrade is still waiting for idle/round-end
+/// (not actively draining/switching), so live hot-reload auto-pull can keep
+/// syncing game code in the meantime.
+fn has_waiting_binary_only_deploy(rt: &store::InstanceRuntime) -> bool {
+    has_pending_binary_only_deploy(rt) && rt.deployment.phase == "waiting"
+}
+
 /// Send an HTTP request directly to a loopback DMRun listener, explicitly
 /// bypassing `HTTP_PROXY`/`HTTPS_PROXY` environment variables that may be
 /// configured on Studio for upstream Git remotes.
@@ -498,6 +514,25 @@ impl OperatorManager {
         }
     }
 
+    fn can_live_hot_reload_sync_for_mode(&self, rec: &store::InstanceRecord, mode: &str) -> bool {
+        rec.config.external_managed
+            || (mode == "hot_reload"
+                && rec.config.hot_reload
+                && self.supervisor.is_running(&rec.config.id)
+                && rec.test_merges.iter().all(|m| !m.enabled))
+    }
+
+    fn can_live_hot_reload_sync(&self, rec: &store::InstanceRecord) -> bool {
+        self.can_live_hot_reload_sync_for_mode(rec, &rec.config.auto_deploy_mode)
+    }
+
+    fn blocks_auto_pull(&self, rec: &store::InstanceRecord) -> bool {
+        automatic_runtime_sync_blocker(&rec.runtime).is_some()
+            || (rec.runtime.pending_deploy
+                && !(self.can_live_hot_reload_sync(rec)
+                    && has_waiting_binary_only_deploy(&rec.runtime)))
+    }
+
     fn run_due_auto_pulls(&self) {
         let now = now_ms();
         let records = self.store.list_records();
@@ -511,8 +546,7 @@ impl OperatorManager {
             let interval_ms = u64::from(rec.config.auto_pull_interval_mins) * 60_000;
             let last = rec.runtime.last_pull_at_ms.unwrap_or(0);
             if rec.runtime.next_pull_at_ms.map_or(now.saturating_sub(last) < interval_ms, |at| now < at)
-                || rec.runtime.pending_deploy
-                || automatic_runtime_sync_blocker(&rec.runtime).is_some()
+                || self.blocks_auto_pull(&rec)
             {
                 continue;
             }
@@ -524,8 +558,7 @@ impl OperatorManager {
             // A manual action since list_records() may have changed mode,
             // scheduled a deployment or pinned an offline candidate.
             let Some(latest) = self.store.get(&id) else { continue };
-            if latest.runtime.pending_deploy
-                || automatic_runtime_sync_blocker(&latest.runtime).is_some()
+            if self.blocks_auto_pull(&latest)
                 || latest.runtime.last_pull_at_ms != rec.runtime.last_pull_at_ms
                 || latest.runtime.next_pull_at_ms != rec.runtime.next_pull_at_ms
                 || latest.config.auto_pull_interval_mins != rec.config.auto_pull_interval_mins
@@ -541,8 +574,8 @@ impl OperatorManager {
                         .previous_commit
                         .as_deref()
                         .is_none_or(|prev| prev != sync_res.commit);
-                    if changed && rec.config.auto_deploy_mode != "manual" {
-                        if let Err(e) = self.deploy_after_sync(&id, &rec.config.auto_deploy_mode, Some(sync_res)) {
+                    if changed && latest.config.auto_deploy_mode != "manual" {
+                        if let Err(e) = self.deploy_after_sync(&id, &latest.config.auto_deploy_mode, Some(sync_res)) {
                             self.supervisor.push_studio_log(&id, format!("automatic deployment failed: {e:#}"));
                         }
                     }
@@ -595,11 +628,7 @@ impl OperatorManager {
             bail!("instance '{instance_id}' has no repo_url configured");
         }
         let live = self.store.resolve_worktree_dir(&rec.config);
-        let live_hot_reload_sync = rec.config.external_managed
-            || (rec.config.auto_deploy_mode == "hot_reload"
-                && rec.config.hot_reload
-                && self.supervisor.is_running(instance_id)
-                && rec.test_merges.iter().all(|m| !m.enabled));
+        let live_hot_reload_sync = self.can_live_hot_reload_sync(&rec);
         if live_hot_reload_sync {
             let kind = if rec.config.external_managed {
                 "externally managed"
@@ -636,10 +665,12 @@ impl OperatorManager {
                     self.store.mutate_record(instance_id, true, |r| {
                         r.runtime.pull_failures = failures;
                         r.runtime.next_pull_at_ms = Some(now.saturating_add(retry));
-                        r.runtime.deployment.candidate_commit = None;
-                        r.runtime.deployment.candidate_sha256 = None;
-                        r.runtime.deployment.base_commit = None;
-                        r.runtime.deployment.transition("failed", Some("sync_failed"));
+                        if !has_pending_binary_only_deploy(&r.runtime) {
+                            r.runtime.deployment.candidate_commit = None;
+                            r.runtime.deployment.candidate_sha256 = None;
+                            r.runtime.deployment.base_commit = None;
+                            r.runtime.deployment.transition("failed", Some("sync_failed"));
+                        }
                     })?;
                     return Err(e);
                 }
@@ -657,10 +688,12 @@ impl OperatorManager {
                 runtime.last_pull_at_ms = Some(now);
                 runtime.next_pull_at_ms = None;
                 runtime.pull_failures = 0;
-                runtime.deployment.candidate_commit = None;
-                runtime.deployment.base_commit = None;
-                runtime.deployment.candidate_sha256 = None;
-                runtime.deployment.transition("synced", None);
+                if !has_pending_binary_only_deploy(runtime) {
+                    runtime.deployment.candidate_commit = None;
+                    runtime.deployment.base_commit = None;
+                    runtime.deployment.candidate_sha256 = None;
+                    runtime.deployment.transition("synced", None);
+                }
             })?;
             self.supervisor
                 .push_studio_log(instance_id, res.message.clone());
@@ -863,8 +896,15 @@ impl OperatorManager {
         store::validate_deploy_mode(&mode)?;
 
         // A new explicit deployment supersedes the previous local plan even
-        // if it targets the same commit, or does not use Git at all.
-        self.supervisor.cancel_pending(instance_id)?;
+        // if it targets the same commit, or does not use Git at all—except when
+        // executing a pure live hot-reload sync alongside an armed engine-binary
+        // round-end upgrade, which should stay queued.
+        if !(self.can_live_hot_reload_sync(&rec)
+            && self.can_live_hot_reload_sync_for_mode(&rec, &mode)
+            && has_pending_binary_only_deploy(&rec.runtime))
+        {
+            self.supervisor.cancel_pending(instance_id)?;
+        }
         let sync_res = if !rec.config.repo_url.trim().is_empty() {
             Some(self.sync_git_locked(instance_id, SyncIntent::Deploy)?)
         } else {
@@ -883,12 +923,7 @@ impl OperatorManager {
             bail!("deployment cancelled because an enabled test merge failed");
         }
         if let Some(rec) = self.store.get(instance_id) {
-            if rec.config.external_managed
-                || (mode == "hot_reload"
-                    && rec.config.hot_reload
-                    && self.supervisor.is_running(instance_id)
-                    && rec.test_merges.iter().all(|m| !m.enabled))
-            {
+            if self.can_live_hot_reload_sync_for_mode(&rec, mode) {
                 let prefix = if rec.config.external_managed {
                     "externally managed deploy complete"
                 } else {
@@ -1145,7 +1180,11 @@ impl OperatorManager {
                 }
                 let sync = self.sync_git_locked(instance_id, SyncIntent::Automatic)?;
                 let current = self.store.get(instance_id).context("missing instance")?;
-                if sync.previous_commit.as_ref() == Some(&sync.commit) || current.runtime.pending_deploy {
+                if sync.previous_commit.as_ref() == Some(&sync.commit)
+                    || (current.runtime.pending_deploy
+                        && !(self.can_live_hot_reload_sync(&current)
+                            && has_pending_binary_only_deploy(&current.runtime)))
+                {
                     return Ok(serde_json::json!({
                         "ok": true, "event": "push", "instance_id": instance_id,
                         "action": "unchanged", "sync": sync,
@@ -1448,5 +1487,241 @@ mod tests {
             logs.iter().any(|l| l.text.contains("non-fatal")),
             "expected non-fatal hot-reload warning in studio logs: {logs:?}"
         );
+    }
+
+    #[test]
+    fn hot_reload_auto_pull_runs_and_preserves_waiting_binary_only_upgrade() {
+        use std::process::Command;
+        use std::sync::atomic::AtomicUsize;
+
+        fn git_in(dir: &Path, args: &[&str]) -> String {
+            let out = Command::new("git")
+                .args([
+                    "-c", "user.name=Test",
+                    "-c", "user.email=test@example.com",
+                    "-c", "commit.gpgSign=false",
+                    "-c", "init.defaultBranch=main",
+                ])
+                .args(args)
+                .current_dir(dir)
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let bare = dir.path().join("remote.git");
+        let seed = dir.path().join("seed");
+        let live = dir.path().join("live");
+        std::fs::create_dir_all(&bare).unwrap();
+        std::fs::create_dir_all(seed.join("config")).unwrap();
+        git_in(&bare, &["init", "--bare"]);
+        git_in(&seed, &["init"]);
+        std::fs::write(seed.join("config/config.txt"), "SERVERNAME Default\n").unwrap();
+        std::fs::write(seed.join("game.dm"), "// v1\n").unwrap();
+        git_in(&seed, &["add", "."]);
+        git_in(&seed, &["commit", "-m", "v1"]);
+        let c1 = git_in(&seed, &["rev-parse", "HEAD"]);
+        let bare_url = format!("file://{}", bare.display());
+        git_in(&seed, &["remote", "add", "origin", &bare_url]);
+        git_in(&seed, &["push", "origin", "main"]);
+        git_in(dir.path(), &["clone", &bare_url, live.to_str().unwrap()]);
+        std::fs::write(live.join("config/config.txt"), "SERVERNAME Prod\n").unwrap();
+
+        let mock = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let port = mock.server_addr().to_ip().unwrap().port();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_bg = Arc::clone(&hits);
+        let worker = thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
+                let Ok(Some(req)) = mock.recv_timeout(Duration::from_millis(50)) else {
+                    continue;
+                };
+                if req.method().as_str() == "POST" && req.url() == "/admin/hot-reload" {
+                    hits_bg.fetch_add(1, Ordering::SeqCst);
+                    let _ = req.respond(
+                        tiny_http::Response::from_string(r#"{"ok":true,"reloaded":1}"#)
+                            .with_status_code(200),
+                    );
+                } else {
+                    let _ = req.respond(tiny_http::Response::empty(404));
+                }
+            }
+        });
+
+        let mgr = OperatorManager::new(
+            dir.path().join("studio"),
+            None,
+            Arc::new(AtomicBool::new(false)),
+            false,
+        )
+        .unwrap();
+        let id = "managed-hr";
+        mgr.store
+            .create(
+                serde_json::from_value(json!({
+                    "id": id,
+                    "name": "Managed Hot Reload",
+                    "repo_url": bare_url,
+                    "branch": "main",
+                    "worktree_dir": live.to_string_lossy(),
+                    "http_port": port,
+                    "bind_addr": "127.0.0.1",
+                    "admin_token": "hr-adm",
+                    "external_managed": false,
+                    "hot_reload": true,
+                    "auto_pull_interval_mins": 1,
+                    "auto_deploy_mode": "hot_reload"
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        mgr.supervisor.register_test_running(id, &live);
+
+        // Arm a pure engine-binary upgrade waiting on live players.
+        let staged_sha = "d57d0de818f1520e81ddba19ba17dea46555575d7533cfb59e6676b77e7a08e2";
+        mgr.store
+            .mutate_record(id, false, |rec| {
+                rec.runtime.state = "running".into();
+                rec.runtime.pid = Some(4242);
+                rec.runtime.git_commit = Some(c1.clone());
+                rec.runtime.pending_deploy = true;
+                rec.runtime.deployment.plan = Some(77);
+                rec.runtime.deployment.candidate_commit = None;
+                rec.runtime.deployment.base_commit = None;
+                rec.runtime.deployment.candidate_sha256 = Some(staged_sha.into());
+                rec.runtime.deployment.transition("waiting", Some("players"));
+            })
+            .unwrap();
+
+        let assert_binary_upgrade_preserved = |label: &str| {
+            let rt = mgr.store.get(id).unwrap().runtime;
+            assert!(rt.pending_deploy, "{label}: pending_deploy cleared");
+            assert_eq!(rt.deployment.phase, "waiting", "{label}: phase clobbered");
+            assert_eq!(rt.deployment.blocked.as_deref(), Some("players"), "{label}: blocked clobbered");
+            assert_eq!(rt.deployment.plan, Some(77), "{label}: plan clobbered");
+            assert_eq!(rt.deployment.candidate_commit, None, "{label}: candidate_commit set");
+            assert_eq!(
+                rt.deployment.candidate_sha256.as_deref(),
+                Some(staged_sha),
+                "{label}: candidate_sha256 clobbered"
+            );
+        };
+
+        // 1. Scheduled auto-pull runs despite pending binary upgrade and triggers hot-reload.
+        std::fs::write(seed.join("game.dm"), "// v2\n").unwrap();
+        git_in(&seed, &["add", "."]);
+        git_in(&seed, &["commit", "-m", "v2"]);
+        let c2 = git_in(&seed, &["rev-parse", "HEAD"]);
+        git_in(&seed, &["push", "origin", "main"]);
+
+        mgr.run_due_auto_pulls();
+        assert_eq!(mgr.store.get(id).unwrap().runtime.git_commit.as_deref(), Some(c2.as_str()));
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert_binary_upgrade_preserved("after auto-pull");
+
+        // 2. Manual sync_git preserves the queued binary upgrade too.
+        std::fs::write(seed.join("game.dm"), "// v3\n").unwrap();
+        git_in(&seed, &["add", "."]);
+        git_in(&seed, &["commit", "-m", "v3"]);
+        let c3 = git_in(&seed, &["rev-parse", "HEAD"]);
+        git_in(&seed, &["push", "origin", "main"]);
+
+        let manual = mgr.sync_git(id).unwrap();
+        assert_eq!(manual.commit, c3);
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        assert_binary_upgrade_preserved("after manual sync_git");
+
+        // 3. A transient sync error records retry backoff without wiping the pending binary upgrade.
+        mgr.store
+            .mutate_record(id, false, |rec| {
+                rec.config.repo_url = dir.path().join("missing-remote.git").to_string_lossy().into();
+            })
+            .unwrap();
+        assert!(mgr.sync_git(id).is_err());
+        let failed_rt = mgr.store.get(id).unwrap().runtime;
+        assert_eq!(failed_rt.pull_failures, 1);
+        assert!(failed_rt.next_pull_at_ms.is_some());
+        assert_binary_upgrade_preserved("after failed sync_git");
+
+        // Restore remote URL and verify GitHub push webhook also hot-reloads without clobbering.
+        mgr.store
+            .mutate_record(id, false, |rec| {
+                rec.config.repo_url = bare_url.clone();
+                rec.runtime.pull_failures = 0;
+                rec.runtime.next_pull_at_ms = None;
+            })
+            .unwrap();
+        std::fs::write(seed.join("game.dm"), "// v4\n").unwrap();
+        git_in(&seed, &["add", "."]);
+        git_in(&seed, &["commit", "-m", "v4"]);
+        let c4 = git_in(&seed, &["rev-parse", "HEAD"]);
+        git_in(&seed, &["push", "origin", "main"]);
+
+        let wh = mgr
+            .handle_github_webhook_event(id, "push", &json!({"ref": "refs/heads/main"}))
+            .unwrap();
+        assert_eq!(wh["action"], "deployed");
+        assert_eq!(mgr.store.get(id).unwrap().runtime.git_commit.as_deref(), Some(c4.as_str()));
+        assert_eq!(hits.load(Ordering::SeqCst), 3);
+        assert_binary_upgrade_preserved("after push webhook");
+
+        // 4. Auto-pull must STILL stay paused while draining, when a git commit is staged,
+        //    or when auto_deploy_mode is not hot_reload.
+        std::fs::write(seed.join("game.dm"), "// v5\n").unwrap();
+        git_in(&seed, &["add", "."]);
+        git_in(&seed, &["commit", "-m", "v5"]);
+        git_in(&seed, &["push", "origin", "main"]);
+
+        for (label, mutate) in [
+            (
+                "draining binary upgrade",
+                Box::new(|rec: &mut store::InstanceRecord| {
+                    rec.config.auto_deploy_mode = "hot_reload".into();
+                    rec.runtime.last_pull_at_ms = None;
+                    rec.runtime.deployment.candidate_commit = None;
+                    rec.runtime.deployment.transition("draining", None);
+                }) as Box<dyn Fn(&mut store::InstanceRecord)>,
+            ),
+            (
+                "staged git commit deploy",
+                Box::new(|rec: &mut store::InstanceRecord| {
+                    rec.config.auto_deploy_mode = "hot_reload".into();
+                    rec.runtime.last_pull_at_ms = None;
+                    rec.runtime.deployment.candidate_commit = Some("deadbeef".into());
+                    rec.runtime.deployment.transition("waiting", Some("players"));
+                }),
+            ),
+            (
+                "round_end mode with binary upgrade",
+                Box::new(|rec: &mut store::InstanceRecord| {
+                    rec.config.auto_deploy_mode = "round_end".into();
+                    rec.runtime.last_pull_at_ms = None;
+                    rec.runtime.deployment.candidate_commit = None;
+                    rec.runtime.deployment.transition("waiting", Some("players"));
+                }),
+            ),
+        ] {
+            mgr.store.mutate_record(id, false, mutate).unwrap();
+            mgr.run_due_auto_pulls();
+            assert_eq!(
+                mgr.store.get(id).unwrap().runtime.git_commit.as_deref(),
+                Some(c4.as_str()),
+                "{label} must block auto-pull"
+            );
+            assert_eq!(hits.load(Ordering::SeqCst), 3, "{label} must not trigger hot-reload");
+        }
+
+        stop.store(true, Ordering::Relaxed);
+        worker.join().unwrap();
     }
 }

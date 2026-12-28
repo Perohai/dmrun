@@ -479,6 +479,30 @@ impl Supervisor {
         self.processes.lock().unwrap().contains_key(instance_id)
     }
 
+    #[cfg(test)]
+    pub(super) fn register_test_running(&self, id: &str, worktree: &Path) {
+        let workspace = lock_checkout(worktree, false).unwrap();
+        let managed = Arc::new(ManagedChild {
+            #[cfg(windows)]
+            job: Mutex::new(None),
+            generation: self.next_gen.fetch_add(1, Ordering::Relaxed),
+            pid: 4242,
+            stop_requested: Arc::new(AtomicBool::new(false)),
+            child: Arc::new(Mutex::new(None)),
+            binary: Binary {
+                path: PathBuf::from("test-dmrun"),
+                sha256: "active-engine-sha".to_string(),
+            },
+            workspace: Mutex::new(Some(workspace)),
+            plan: Mutex::default(),
+            polling: Mutex::default(),
+            accepted: AtomicBool::new(true),
+            ever_ready: AtomicBool::new(true),
+            lkg_recorded: AtomicBool::new(true),
+        });
+        self.processes.lock().unwrap().insert(id.to_string(), managed);
+    }
+
     /// Number of direct child game processes owned by this Studio process.
     /// External-managed instances (e.g. systemd services) are not counted here.
     pub fn managed_child_count(&self) -> usize {
