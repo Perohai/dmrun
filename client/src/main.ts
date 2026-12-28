@@ -6715,6 +6715,22 @@ class Game extends InGameShellController {
           const requireHud = needSplitHud && !!plane.gameRelay;
           if (this.gpuGraph!.hasCached(plane, this.presentationSize, requireHud) && !requireHud) {
             plane.operationsElided = true;
+            // Keep visible elided planes' GPU textures and dynamic atlas slots warm
+            // so active pages/entries are never evicted while the plane is cached.
+            const elidedCache = this.planeSpriteCache.get(id);
+            if (elidedCache && elidedCache.textures === textures) {
+              textures.touchPinTokens(elidedCache.pinTokens);
+              const segs = elidedCache.segments;
+              for (let s = 0; s < segs.length; s++) {
+                const seg = segs[s];
+                if (seg.kind !== 'static-batch') continue;
+                const dslots = seg.dynamicSlots;
+                for (let j = 0; j < dslots.length; j++) {
+                  const slot = dslots[j];
+                  if (slot.animated && slot.pinToken) textures.touchPinToken(slot.pinToken);
+                }
+              }
+            }
             continue;
           }
           const outOps = plane.operations as GPUPlaneOperation[];

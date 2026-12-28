@@ -2472,3 +2472,82 @@ test('hasCached verifies backing dimensions & hud split, and defensive guard pre
 
   graph.dispose();
 });
+
+test('GLTextures protects active dynamic atlas pages from same-working-set wipes and spills overflow cleanly (FB-325)', async t => {
+  const { rawPixelsRevision } = await import('../dist/sprites.js');
+  class Sheet { constructor(w, h) { this.naturalWidth = w; this.naturalHeight = h; } }
+  const previous = globalThis.HTMLImageElement;
+  const previousNow = performance.now;
+  globalThis.HTMLImageElement = Sheet;
+  performance.now = () => 1000;
+  t.after(() => { globalThis.HTMLImageElement = previous; performance.now = previousNow; });
+
+  // 16 MiB limit => maxAtlasPages = 1 (one 2048x2048 dynamic atlas page = 64 slots of 256x256).
+  const gpu = backend();
+  const textures = new GLTextures(gpu, 16 * 1024 * 1024);
+  const sheets = Array.from({ length: 64 }, () => new Sheet(256, 256));
+  const extra = new Sheet(128, 128);
+  const coldNew = new Sheet(128, 128);
+
+  // Frame 1-2 (burst): fill the single 2048x2048 dynamic atlas page with 64 live 256x256 whole DMIs.
+  textures.beginFrame(true);
+  const regs1 = sheets.slice(0, 32).map((img, i) => textures.frame(img, null, 0, 0, 32, 32, [], `sheet-${i}.dmi`));
+  textures.endFrame();
+  textures.beginFrame(true);
+  const regs2 = sheets.slice(32).map((img, i) => textures.frame(img, null, 0, 0, 32, 32, [], `sheet-${i + 32}.dmi`));
+  // Keep first half warm on frame 2 as well so all 64 live sheets share epoch 2.
+  for (let i = 0; i < 32; i++) textures.frame(sheets[i], null, 0, 0, 32, 32, [], `sheet-${i}.dmi`);
+  textures.endFrame();
+  const regs = [...regs1, ...regs2];
+  assert.ok(regs.every(Boolean), 'all 64 sheets fit on the dynamic atlas page');
+  const atlasPage = regs[0].image;
+  assert.ok(regs.every(r => r.image === atlasPage), 'all 64 sheets share the 2048x2048 dynamic atlas page');
+
+  // Frame 2: BEFORE the 64 live sheets from frame 1 are touched again in frame 2, an earlier plane
+  // requests a new 128x128 bucket that cannot fit on the full page.
+  // Regression FB-325: allocateAtlasSlot MUST NOT wipe the active page from frame 1; it must spill
+  // cleanly to a standalone texture so every sheet from frame 1 stays alive with zero re-uploads.
+  textures.beginFrame(false);
+  const spilled = textures.frame(extra, null, 0, 0, 32, 32, [], 'extra.dmi');
+  assert.ok(spilled, 'overflow allocation succeeds via standalone texture fallback');
+  assert.notEqual(spilled.image, atlasPage, 'overflow spills to standalone texture instead of wiping active page');
+  assert.equal(spilled.image.width, 128);
+  assert.equal(spilled.image.height, 128);
+  const uploadsBefore = gpu.calls.filter(([op]) => op === 'uploadImage').length;
+  for (let i = 0; i < sheets.length; i++) {
+    const r = textures.frame(sheets[i], null, 0, 0, 32, 32, [], `sheet-${i}.dmi`);
+    assert.ok(r, `live sheet ${i} must never be deferred/dropped`);
+    assert.equal(r.image, atlasPage, `live sheet ${i} must still reside on the intact atlas page`);
+  }
+  assert.equal(
+    gpu.calls.filter(([op]) => op === 'uploadImage').length,
+    uploadsBefore,
+    'zero re-uploads for live working-set sheets after overflow spill',
+  );
+  textures.endFrame();
+
+  // After 8 idle frames with no touches on atlasPage, the page is genuinely cold and recycles cleanly.
+  for (let f = 0; f < 8; f++) {
+    textures.beginFrame(false);
+    textures.endFrame();
+  }
+  textures.beginFrame(false);
+  const recycled = textures.frame(coldNew, null, 0, 0, 32, 32, [], 'cold-new.dmi');
+  assert.ok(recycled);
+  assert.equal(recycled.image, atlasPage, 'genuinely cold atlas page recycles after idle frames');
+  textures.endFrame();
+  textures.dispose();
+
+  // Verify rawPixels promotes read entries to MRU without bumping rawPixelsRevision() (FB-325).
+  const imgA = new Sheet(32, 32), imgB = new Sheet(32, 32);
+  const pxA = { width: 32, height: 32, data: new Uint8Array(32 * 32 * 4) };
+  const pxB = { width: 32, height: 32, data: new Uint8Array(32 * 32 * 4) };
+  t.after(() => { rawPixels.delete(imgA); rawPixels.delete(imgB); });
+  rawPixels.set(imgA, pxA);
+  rawPixels.set(imgB, pxB);
+  const revBefore = rawPixelsRevision();
+  assert.equal(rawPixels.get(imgA), pxA);
+  assert.equal(rawPixelsRevision(), revBefore, 'LRU read touch must not bump rawPixelsRevision');
+  const keys = [...rawPixels.keys()];
+  assert.ok(keys.indexOf(imgB) < keys.indexOf(imgA), 'reading imgA promotes it behind imgB in LRU order');
+});

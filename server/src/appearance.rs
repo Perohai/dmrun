@@ -429,6 +429,83 @@ impl Vm {
                 && !self.has_type_flag(ty, tflags::MUTABLE_APPEARANCE))
     }
 
+    /// Resolve the effective rendering layer of a `client.images` entry's `loc`,
+    /// accounting for `VIS_INHERIT_LAYER` and `FLOAT_LAYER` so images with
+    /// `layer = FLOAT_LAYER` inherit their anchor's layer (e.g. `CLOSED_DOOR_LAYER`
+    /// on closed airlocks) instead of defaulting to `OBJ_LAYER`.
+    pub(crate) fn effective_image_loc_layer(&self, loc: ObjId, vis_parent: Option<ObjId>) -> f32 {
+        let default_layer = |id: ObjId| match self.obj(id).map(|o| o.kind) {
+            Some(Kind::Area) => 1.0,
+            Some(Kind::Turf) => 2.0,
+            Some(Kind::Mob) => 4.0,
+            _ => 3.0,
+        };
+        let raw_layer = |id: ObjId| {
+            self.obj(id)
+                .and_then(|o| o.vars.get_sym(sym::LAYER))
+                .and_then(Value::as_num)
+        };
+        let abs_layer = |id: ObjId| raw_layer(id).filter(|&l| l >= 0.0);
+        if let Some(parent) = vis_parent {
+            let inherit = self.obj(loc)
+                .and_then(|o| o.vars.get_sym(sym::VIS_FLAGS))
+                .and_then(Value::as_num)
+                .is_some_and(|f| (f as i32) & VIS_INHERIT_LAYER != 0);
+            if inherit {
+                return abs_layer(parent).unwrap_or_else(|| {
+                    if raw_layer(parent).is_some_and(|l| l < 0.0)
+                        && self.obj(parent).is_some_and(|o| o.kind.is_movable())
+                    {
+                        0.0
+                    } else {
+                        default_layer(parent)
+                    }
+                });
+            }
+            return abs_layer(loc)
+                .or_else(|| abs_layer(parent))
+                .unwrap_or_else(|| default_layer(parent));
+        }
+        match raw_layer(loc) {
+            Some(l) if l >= 0.0 => l,
+            Some(_) if self.obj(loc).is_some_and(|o| o.kind.is_movable()) => 0.0,
+            _ => default_layer(loc),
+        }
+    }
+
+    /// Resolve the effective rendering layer along a `client.screen` anchor chain
+    /// `[host, ..., loc]`, respecting `VIS_INHERIT_LAYER` and `FLOAT_LAYER`.
+    pub(crate) fn effective_screen_chain_layer(&self, chain: &[ObjId]) -> f32 {
+        let Some(&host) = chain.first() else {
+            return 3.0;
+        };
+        let default_layer = |id: ObjId| match self.obj(id).map(|o| o.kind) {
+            Some(Kind::Area) => 1.0,
+            Some(Kind::Turf) => 2.0,
+            Some(Kind::Mob) => 4.0,
+            _ => 3.0,
+        };
+        let abs_layer = |id: ObjId| {
+            self.obj(id)
+                .and_then(|o| o.vars.get_sym(sym::LAYER))
+                .and_then(Value::as_num)
+                .filter(|&l| l >= 0.0)
+        };
+        let mut layer = abs_layer(host).unwrap_or_else(|| default_layer(host));
+        for &node in &chain[1..] {
+            let inherit = self.obj(node)
+                .and_then(|o| o.vars.get_sym(sym::VIS_FLAGS))
+                .and_then(Value::as_num)
+                .is_some_and(|f| (f as i32) & VIS_INHERIT_LAYER != 0);
+            if !inherit {
+                if let Some(l) = abs_layer(node) {
+                    layer = l;
+                }
+            }
+        }
+        layer
+    }
+
     /// Resolve the effective rendering plane of a `client.images` entry's `loc`,
     /// accounting for `VIS_INHERIT_PLANE` and `FLOAT_PLANE` so images with
     /// `plane = FLOAT_PLANE` inherit their anchor's plane on the browser client.
@@ -1107,6 +1184,9 @@ pub(crate) struct ImageAppearanceOverrides {
     /// Effective plane of the screen anchor chain (`host..=loc`), used when the
     /// root image's own `plane` is unset or `<= FLOAT_PLANE`.
     pub resolved_plane: Option<f32>,
+    /// Effective layer of the image's `loc` (or screen anchor chain), used when
+    /// the root image's own `layer` is unset or `< 0` (`FLOAT_LAYER`).
+    pub resolved_layer: Option<f32>,
     /// Override root `mouse_opacity` (e.g. `Some(0)` when `img.override == 0` so
     /// floating screen images never steal clicks from the underlying HUD item).
     pub force_mouse_opacity: Option<u8>,
@@ -1627,10 +1707,15 @@ impl Vm {
                     0 => num(sym::DIR),
                     _ => vis.and_then(|p| p.dir),
                 };
-                let layer = match flags & VIS_INHERIT_LAYER {
+                let mut layer = match flags & VIS_INHERIT_LAYER {
                     0 => num(sym::LAYER),
                     _ => vis.and_then(|p| p.layer),
                 };
+                if let Some(resolved) = root_overrides.and_then(|ov| ov.resolved_layer) {
+                    if layer.is_none_or(|l| l < 0.0) {
+                        layer = Some(resolved);
+                    }
+                }
                 let mut plane_var = match flags & VIS_INHERIT_PLANE {
                     0 => num(sym::PLANE),
                     _ => vis.map(|p| p.plane),

@@ -17,9 +17,14 @@ const UPLOAD_TIME_BUDGET_MS = 2.0;
 const BURST_TIME_BUDGET_MS = 5.0;
 const DYNAMIC_ATLAS_SIZE = 2048;
 const DYNAMIC_ATLAS_MAX_FRAME = 128;
-const DYNAMIC_ATLAS_MAX_WHOLE = 512;
-const DYNAMIC_ATLAS_MAX_WHOLE_PIXELS = 512 * 256;
+const DYNAMIC_ATLAS_MAX_WHOLE = 256;
+const DYNAMIC_ATLAS_MAX_WHOLE_PIXELS = 256 * 256;
 const DYNAMIC_ATLAS_BYTES = DYNAMIC_ATLAS_SIZE * DYNAMIC_ATLAS_SIZE * 4;
+// Protect recently-drawn dynamic atlas slots/pages so an earlier plane in frame E
+// never evicts or wipes a live working-set page still needed by later planes in
+// frame E (which would trigger cascading 32-upload-cap deferrals and flickering).
+const ATLAS_SLOT_COLD_FRAMES = 4;
+const ATLAS_PAGE_COLD_FRAMES = 8;
 const ATLAS_SLOT_SYM = Symbol('atlasSlot');
 type TaggedUv = readonly number[] & { [ATLAS_SLOT_SYM]?: AtlasSlot };
 
@@ -248,9 +253,9 @@ export class GLTextures {
       this.atlasPages.push(page);
       return { page, shelf, x: 0, y: 0 };
     }
-    // 3. Evict the oldest LRU slot of matching bucket not used/pinned this frame.
+    // 3. Evict the oldest cold LRU slot of matching bucket not used in recent frames.
     for (const slot of this.atlasSlots.values()) {
-      if (slot.epoch === this.epoch || slot.page.pinnedEpoch === this.epoch) continue;
+      if (this.epoch - slot.epoch < ATLAS_SLOT_COLD_FRAMES || slot.page.pinnedEpoch === this.epoch) continue;
       if (slot.page.binary !== binary || slot.shelf.cellW !== cellW || slot.shelf.cellH !== cellH) continue;
       this.releaseAtlasSlot(slot);
       return { page: slot.page, shelf: slot.shelf, x: slot.shelf.freeX.pop()!, y: slot.shelf.y };
@@ -258,7 +263,7 @@ export class GLTextures {
     // 4. Recycle an entire cold LRU page of matching binary kind without reallocating GPU memory.
     let oldestPage: AtlasPage | undefined;
     for (const page of this.atlasPages) {
-      if (page.binary !== binary || page.entry.epoch === this.epoch || page.pinnedEpoch === this.epoch) continue;
+      if (page.binary !== binary || this.epoch - page.entry.epoch < ATLAS_PAGE_COLD_FRAMES || page.pinnedEpoch === this.epoch) continue;
       if (!oldestPage || page.entry.epoch < oldestPage.entry.epoch) oldestPage = page;
     }
     if (oldestPage) {
@@ -447,7 +452,7 @@ export class GLTextures {
         this.decoded.set(image, decoded);
       }
       const hit = decoded.cells.get(cell);
-      if (hit) {
+      if (hit && (!hit.slot || hit.slot.alive) && (!hit.owner || hit.owner.alive)) {
         if (hit.slot) this.touchAtlasSlot(hit.slot);
         else if (hit.owner) this.touch(hit.owner);
         return hit.region;

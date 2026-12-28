@@ -37,6 +37,7 @@ pub(super) enum Placement {
         anchor: [f32; 2],
         mouse: u8,
         loc_plane: u32,
+        loc_layer: u32,
         loc_alpha: u32,
         force_reset_alpha: bool,
     },
@@ -46,6 +47,7 @@ pub(super) enum Placement {
         anchor_x: i32,
         anchor_y: i32,
         loc_plane: u32,
+        loc_layer: u32,
         loc_alpha: u32,
         non_override: bool,
     },
@@ -1575,13 +1577,25 @@ impl Builder {
         let same_app_overrides = |w: &Witness| -> bool {
             match (w.placement, placement) {
                 (
-                    Placement::Image { loc_alpha: old_a, force_reset_alpha: old_r, .. },
-                    Placement::Image { loc_alpha: new_a, force_reset_alpha: new_r, .. },
-                ) => old_a == new_a && old_r == new_r,
+                    Placement::Image { loc_layer: old_l, loc_alpha: old_a, force_reset_alpha: old_r, .. },
+                    Placement::Image { loc_layer: new_l, loc_alpha: new_a, force_reset_alpha: new_r, .. },
+                ) => old_l == new_l && old_a == new_a && old_r == new_r,
                 (
-                    Placement::ScreenImage { loc_plane: old_p, loc_alpha: old_a, non_override: old_no, .. },
-                    Placement::ScreenImage { loc_plane: new_p, loc_alpha: new_a, non_override: new_no, .. },
-                ) => old_p == new_p && old_a == new_a && old_no == new_no,
+                    Placement::ScreenImage {
+                        loc_plane: old_p,
+                        loc_layer: old_l,
+                        loc_alpha: old_a,
+                        non_override: old_no,
+                        ..
+                    },
+                    Placement::ScreenImage {
+                        loc_plane: new_p,
+                        loc_layer: new_l,
+                        loc_alpha: new_a,
+                        non_override: new_no,
+                        ..
+                    },
+                ) => old_p == new_p && old_l == new_l && old_a == new_a && old_no == new_no,
                 (Placement::Image { .. }, _)
                 | (_, Placement::Image { .. })
                 | (Placement::ScreenImage { .. }, _)
@@ -1855,15 +1869,14 @@ impl Builder {
             });
             let drew = match (placement, hidden_vis) {
                 (_, Some(excluded)) => vm.write_view_appearance_excluding(buf, id, excluded, &mut visibility),
-                (Placement::Image { loc_alpha, force_reset_alpha, .. }, None)
-                    if loc_alpha != 255.0_f32.to_bits() || force_reset_alpha =>
-                {
+                (Placement::Image { loc_layer, loc_alpha, force_reset_alpha, .. }, None) => {
                     let alpha = f32::from_bits(loc_alpha);
                     vm.write_view_appearance_image(
                         buf,
                         id,
                         crate::appearance::ImageAppearanceOverrides {
                             resolved_plane: None,
+                            resolved_layer: Some(f32::from_bits(loc_layer)),
                             force_mouse_opacity: None,
                             inherited_alpha: (alpha < 255.0).then_some(alpha),
                             force_reset_alpha,
@@ -1871,13 +1884,14 @@ impl Builder {
                         &mut visibility,
                     )
                 }
-                (Placement::ScreenImage { loc_plane, loc_alpha, non_override, .. }, None) => {
+                (Placement::ScreenImage { loc_plane, loc_layer, loc_alpha, non_override, .. }, None) => {
                     let alpha = f32::from_bits(loc_alpha);
                     vm.write_view_appearance_image(
                         buf,
                         id,
                         crate::appearance::ImageAppearanceOverrides {
                             resolved_plane: Some(f32::from_bits(loc_plane)),
+                            resolved_layer: Some(f32::from_bits(loc_layer)),
                             force_mouse_opacity: non_override.then_some(0),
                             inherited_alpha: (non_override && alpha < 255.0).then_some(alpha),
                             force_reset_alpha: false,

@@ -75,7 +75,23 @@ fn frame(vm: &mut Vm, client: ObjId) -> Frame {
             }
             let Some(loc) = vm.obj(img).unwrap().vars.get_sym(sym::LOC).and_then(Value::as_ref) else { continue };
             let Some((x, y, rank, glide)) = placements.get(&loc) else { continue };
-            let Some(app) = vm.serialize_appearance(&Value::Ref(img), None, 0, false, see) else { continue };
+            let loc_layer = vm.effective_image_loc_layer(loc, None);
+            let mut app = String::new();
+            let mut vis = crate::appearance::TurfVisibility::new(see);
+            if !vm.write_view_appearance_image(
+                &mut app,
+                img,
+                crate::appearance::ImageAppearanceOverrides {
+                    resolved_plane: None,
+                    resolved_layer: Some(loc_layer),
+                    force_mouse_opacity: None,
+                    inherited_alpha: None,
+                    force_reset_alpha: false,
+                },
+                &mut vis,
+            ) {
+                continue;
+            }
             if vm.obj(img).unwrap().vars.get_sym(sym::OVERRIDE).is_some_and(Value::truthy) {
                 hidden.insert(loc);
             }
@@ -820,12 +836,17 @@ fn ray_view_keeps_inside_wall_corners_without_seeing_past_them() {
         }
     }
 
-    // Replace a wall with an opaque movable. Combined opacity is unchanged,
-    // but the shader's diagonal wall sample must not extend past a door.
+    // Replace a wall with an opaque closed door. The adjacent inside wall corner
+    // (doorjamb `(5, 9)` that holds pixel-offset airlock buttons) MUST stay visible
+    // alongside the door, while tiles past the door (`(4, 9)`, `(4, 8)`) and clear
+    // non-wall corners stay hidden (FB-324).
     let door = vm.instantiate(vm.find_type("/obj/door").unwrap()).unwrap();
     vm.relocate(door, Some(tile(&vm, 5, 8)));
     opacity(&mut vm, 5, 8, 0.);
-    assert!(!mask(&vm)[idx(5, 9)]);
+    let with_door = mask(&vm);
+    assert!(with_door[idx(5, 9)], "doorjamb wall next to closed opaque door must remain visible");
+    assert!(!with_door[idx(4, 9)], "wall past closed door must stay hidden");
+    assert!(!with_door[idx(4, 8)], "floor past closed door must stay hidden");
     opacity(&mut vm, 5, 8, 1.);
     assert!(mask(&vm)[idx(5, 9)]);
     opacity(&mut vm, 5, 9, 0.);
@@ -5888,4 +5909,142 @@ fn mouse_drag_pointer_wire_view_and_runtime_mutation_delta() {
     let v1 = next_view(&mut vm);
     assert_eq!(find_atom(&v1, prop)[5]["dp"], 1, "runtime enable of mouse_drag_pointer must update wire view");
     assert!(find_atom(&v1, tool)[5].get("dp").is_none(), "runtime disable of mouse_drag_pointer must clear wire dp");
+}
+
+#[test]
+fn client_images_float_layer_inherits_loc_layer_and_updates_dynamically() {
+    let dir = tempfile::tempdir().unwrap();
+    let dme = dir.path().join("image_float_layer.dme");
+    std::fs::write(
+        &dme,
+        r#"
+/world
+    maxx = 5
+    maxy = 5
+    maxz = 1
+    view = 2
+/turf
+    icon = 'floor.dmi'
+    icon_state = "floor"
+/obj/airlock
+    icon = 'door.dmi'
+    icon_state = "closed"
+    layer = 3.1
+/obj/vis_host
+    icon = 'host.dmi'
+    icon_state = "host"
+    layer = 3.6
+/obj/vis_child
+    icon = 'child.dmi'
+    icon_state = "child"
+    layer = 2.5
+    vis_flags = 8
+/obj/hud_box
+    icon = 'hud.dmi'
+    icon_state = "slot"
+    screen_loc = "WEST+1,SOUTH+1"
+    plane = 40
+    layer = 20
+/mob/viewer
+    icon = 'human.dmi'
+    icon_state = "ai"
+/world/New()
+    ..()
+    var/obj/airlock/D = new(locate(3, 3, 1))
+    D.tag = "door"
+    var/obj/vis_host/VH = new(locate(4, 3, 1))
+    VH.tag = "vis_host"
+    var/obj/vis_child/VC = new()
+    VC.tag = "vis_child"
+    VH.vis_contents += VC
+/client/New()
+    mob = new /mob/viewer(locate(3, 3, 1))
+"#,
+    )
+    .unwrap();
+    let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+    let mut vm = Vm::new(ctx, tree, dir.path().into(), Default::default());
+    vm.boot(&[]).unwrap();
+
+    let door = vm.tags["door"];
+    let vis_child = vm.tags["vis_child"];
+    let peer = join(&mut vm, "StationAI", false);
+    let client = peer.id;
+    let img_ty = vm.find_type("/image").unwrap();
+    let hud_box = vm.instantiate(vm.find_type("/obj/hud_box").unwrap()).unwrap();
+    vm.set_var(&Value::Ref(client), "screen", Value::list(vec![Value::Ref(hud_box)])).unwrap();
+
+    // 1. Diagnostic airlock HUD image with default FLOAT_LAYER (-1) anchored to closed airlock (layer = 3.1).
+    let diag_img = vm.instantiate(img_ty).unwrap();
+    vm.set_var(&Value::Ref(diag_img), "icon", Value::cached_resource("hud.dmi")).unwrap();
+    vm.set_var(&Value::Ref(diag_img), "icon_state", Value::str("electrified")).unwrap();
+    vm.set_var(&Value::Ref(diag_img), "loc", Value::Ref(door)).unwrap();
+
+    // 2. Explicit positive layer image must preserve its own layer (5.2) instead of inheriting loc.layer.
+    let explicit_img = vm.instantiate(img_ty).unwrap();
+    vm.set_var(&Value::Ref(explicit_img), "icon", Value::cached_resource("hud.dmi")).unwrap();
+    vm.set_var(&Value::Ref(explicit_img), "icon_state", Value::str("bolt")).unwrap();
+    vm.set_var(&Value::Ref(explicit_img), "layer", Value::Num(5.2)).unwrap();
+    vm.set_var(&Value::Ref(explicit_img), "loc", Value::Ref(door)).unwrap();
+
+    // 3. FLOAT_LAYER image anchored to a vis_contents child with VIS_INHERIT_LAYER inherits vis_host's layer (3.6).
+    let vis_img = vm.instantiate(img_ty).unwrap();
+    vm.set_var(&Value::Ref(vis_img), "icon", Value::cached_resource("hud.dmi")).unwrap();
+    vm.set_var(&Value::Ref(vis_img), "icon_state", Value::str("vis_badge")).unwrap();
+    vm.set_var(&Value::Ref(vis_img), "loc", Value::Ref(vis_child)).unwrap();
+
+    // 4. FLOAT_LAYER screen image anchored to a HUD box (layer = 20) inherits layer = 20.
+    let screen_img = vm.instantiate(img_ty).unwrap();
+    vm.set_var(&Value::Ref(screen_img), "icon", Value::cached_resource("hud.dmi")).unwrap();
+    vm.set_var(&Value::Ref(screen_img), "icon_state", Value::str("hud_badge")).unwrap();
+    vm.set_var(&Value::Ref(screen_img), "loc", Value::Ref(hud_box)).unwrap();
+
+    vm.set_var(
+        &Value::Ref(client),
+        "images",
+        Value::list(vec![
+            Value::Ref(diag_img),
+            Value::Ref(explicit_img),
+            Value::Ref(vis_img),
+            Value::Ref(screen_img),
+        ]),
+    )
+    .unwrap();
+
+    let next_msg = |vm: &mut Vm| -> serde_json::Value {
+        vm.send_views();
+        let wire = peer.rx.try_iter().find(|w| w.starts_with("{\"t\":\"view")).unwrap();
+        serde_json::from_str(&wire).unwrap()
+    };
+    let find_row = |arr: &serde_json::Value, id: ObjId| {
+        arr.as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r[0].as_u64() == Some(u64::from(id.0)))
+            .cloned()
+    };
+
+    let v0 = next_msg(&mut vm);
+    let diag_l0 = find_row(&v0["atoms"], diag_img).unwrap()[5]["l"].as_f64().unwrap();
+    assert!((diag_l0 - 3.1).abs() < 1e-4, "closed airlock HUD image should inherit 3.1, got {diag_l0}");
+    let exp_l0 = find_row(&v0["atoms"], explicit_img).unwrap()[5]["l"].as_f64().unwrap();
+    assert!((exp_l0 - 5.2).abs() < 1e-4, "explicit positive layer should remain 5.2, got {exp_l0}");
+    let vis_l0 = find_row(&v0["atoms"], vis_img).unwrap()[5]["l"].as_f64().unwrap();
+    assert!((vis_l0 - 3.6).abs() < 1e-4, "vis_contents VIS_INHERIT_LAYER image should inherit 3.6, got {vis_l0}");
+    let scr_l0 = find_row(&v0["screen"], screen_img).unwrap()[3]["l"].as_f64().unwrap();
+    assert!((scr_l0 - 20.0).abs() < 1e-4, "screen image should inherit HUD box layer 20, got {scr_l0}");
+
+    // Opening the airlock lowers its layer from CLOSED_DOOR_LAYER (3.1) to OPEN_DOOR_LAYER (2.7):
+    // Placement::Image cache must invalidate and push updated layer 2.7 for the FLOAT_LAYER image.
+    vm.set_var(&Value::Ref(door), "layer", Value::Num(2.7)).unwrap();
+    let v1 = next_msg(&mut vm);
+    let diag_l1 = find_row(&v1["atoms"], diag_img)
+        .expect("opening airlock must resend FLOAT_LAYER image with updated loc_layer")[5]["l"]
+        .as_f64()
+        .unwrap();
+    assert!((diag_l1 - 2.7).abs() < 1e-4, "open airlock HUD image should update to 2.7, got {diag_l1}");
+    assert!(
+        find_row(&v1["atoms"], explicit_img).is_some(),
+        "explicit-layer image still tracks updated placement cleanly"
+    );
 }

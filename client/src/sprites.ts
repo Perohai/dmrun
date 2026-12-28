@@ -487,25 +487,41 @@ export type RawPixels = { width: number; height: number; data: Uint8Array };
 let rawPixelsRev = 0;
 export function rawPixelsRevision(): number { return rawPixelsRev; }
 class TrackedRawPixelsMap extends Map<HTMLImageElement, RawPixels | null> {
+  private tailKey: HTMLImageElement | undefined;
+  override get(key: HTMLImageElement): RawPixels | null | undefined {
+    const value = super.get(key);
+    if (value != null && key !== this.tailKey && this.size > 1) {
+      super.delete(key);
+      super.set(key, value);
+      this.tailKey = key;
+    }
+    return value;
+  }
   override set(key: HTMLImageElement, value: RawPixels | null): this {
-    if (this.get(key) !== value) rawPixelsRev++;
-    return super.set(key, value);
+    if (super.get(key) !== value) rawPixelsRev++;
+    if (super.has(key)) super.delete(key);
+    super.set(key, value);
+    this.tailKey = key;
+    return this;
   }
   override delete(key: HTMLImageElement): boolean {
     const deleted = super.delete(key);
-    if (deleted) rawPixelsRev++;
+    if (deleted) {
+      if (this.tailKey === key) this.tailKey = undefined;
+      rawPixelsRev++;
+    }
     return deleted;
   }
   override clear(): void {
     if (this.size) rawPixelsRev++;
+    this.tailKey = undefined;
     super.clear();
   }
 }
 export const rawPixels: Map<HTMLImageElement, RawPixels | null> = new TrackedRawPixelsMap();
-// A station view can use more than 64 MiB across its colored atlases. Keep
-// the whole working set so arrival of one atlas does not restart other
-// downloads and invalidate all the visible planes again.
-const RAW_PIXEL_LIMIT = 128 * 1024 * 1024;
+// A crowded station view can use >128 MiB across its colored atlases; keep true
+// LRU eviction and generous capacity so active atlases never thrash /rgba/ downloads.
+const RAW_PIXEL_LIMIT = 192 * 1024 * 1024;
 let rawBytes = 0;
 const atlasPaths = new WeakMap<HTMLImageElement, string>();
 export function requestRawPixels(img: HTMLImageElement) {
@@ -532,10 +548,18 @@ export function requestRawPixels(img: HTMLImageElement) {
     if (width !== img.naturalWidth || height !== img.naturalHeight || buffer.byteLength !== 8 + width * height * 4) return;
     const data = new Uint8Array(buffer, 8);
     while (rawBytes + data.byteLength > RAW_PIXEL_LIMIT) {
-      const oldest = [...rawPixels].find(([, value]) => value !== null);
-      if (!oldest) break;
-      rawBytes -= oldest[1]!.data.byteLength;
-      rawPixels.delete(oldest[0]);
+      let oldestKey: HTMLImageElement | undefined;
+      let oldestBytes = 0;
+      for (const [k, value] of rawPixels) {
+        if (value !== null) {
+          oldestKey = k;
+          oldestBytes = value.data.byteLength;
+          break;
+        }
+      }
+      if (!oldestKey) break;
+      rawBytes -= oldestBytes;
+      rawPixels.delete(oldestKey);
     }
     rawPixels.set(img, { width, height, data });
     rawBytes += data.byteLength;

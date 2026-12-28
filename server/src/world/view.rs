@@ -6544,6 +6544,7 @@ impl Vm {
             let mouse = parent.vars.get_sym(sym::MOUSE_OPACITY).and_then(Value::as_num).unwrap_or(1.0) as u8;
             let is_override = self.obj(img).and_then(|o| o.vars.get_sym(sym::OVERRIDE)).is_some_and(Value::truthy);
             let loc_plane = self.effective_image_loc_plane(loc, vis_parent);
+            let loc_layer = self.effective_image_loc_layer(loc, vis_parent);
             let (loc_alpha, force_reset_alpha) = self.effective_image_loc_alpha(loc, vis_parent, loc_in_incoming, is_override);
             let pos = Placement::Image {
                 x,
@@ -6555,6 +6556,7 @@ impl Vm {
                 anchor,
                 mouse,
                 loc_plane: loc_plane.to_bits(),
+                loc_layer: loc_layer.to_bits(),
                 loc_alpha: loc_alpha.to_bits(),
                 force_reset_alpha,
             };
@@ -6839,6 +6841,7 @@ impl Vm {
                             continue;
                         };
                         let loc_plane = self.effective_screen_chain_plane(&s.screen_chain);
+                        let loc_layer = self.effective_screen_chain_layer(&s.screen_chain);
                         let is_override = self
                             .obj(img)
                             .and_then(|o| o.vars.get_sym(sym::OVERRIDE))
@@ -6853,6 +6856,7 @@ impl Vm {
                             anchor_x,
                             anchor_y,
                             loc_plane: loc_plane.to_bits(),
+                            loc_layer: loc_layer.to_bits(),
                             loc_alpha: loc_alpha.to_bits(),
                             non_override: !is_override,
                         };

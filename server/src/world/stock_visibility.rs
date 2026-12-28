@@ -1241,9 +1241,10 @@ pub(super) fn ray_box_visibility_soft(
 }
 
 /// The fog shaders sample a wall diagonally when neither near face is
-/// exposed. Retain an opaque inside corner between two visible wall tiles
-/// and a visible clear diagonal. Never extend sight into the room beyond
-/// the corner, or use a movable blocker (e.g. a door) as a wall.
+/// exposed. Retain an opaque inside wall corner between two visible opaque
+/// tiles (walls or closed opaque doors/structures) and a visible clear
+/// diagonal. Only opaque wall turfs (`turf_opaque[i] != 0`) are retained,
+/// and the clear diagonal prevents cascading or revealing tiles past a door.
 pub(super) fn retain_wall_corners(
     visible: &mut [bool],
     clear: &[u8],
@@ -1270,11 +1271,14 @@ pub(super) fn retain_wall_corners(
             let a = (row + near_x) as usize;
             let b = (near_row + x) as usize;
             let diagonal = (near_row + near_x) as usize;
-            // No cascading: the clear diagonal prevents either adjoining wall
-            // from being another corner filled by this pass.
+            // No cascading: the clear diagonal prevents either adjoining blocker
+            // from being another corner filled by this pass, and `turf_opaque[i]`
+            // ensures only solid wall corners (such as doorjamb walls holding
+            // pixel-offset airlock buttons) are retained — never open floor or
+            // rooms past a closed door.
             if clear[diagonal] != 0 && visible[diagonal]
-                && turf_opaque[a] != 0 && visible[a]
-                && turf_opaque[b] != 0 && visible[b]
+                && clear[a] == 0 && visible[a]
+                && clear[b] == 0 && visible[b]
             {
                 visible[i] = true;
             }
