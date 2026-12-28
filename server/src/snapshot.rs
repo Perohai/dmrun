@@ -3526,6 +3526,32 @@ var/list/lookup
     }
 
     #[test]
+    fn list_template_skips_nested_assignment_expressions_and_constructor_assigns() {
+        let fixture = SnapFixture::build(r#"
+var/side_a = 0
+var/side_b = 0
+/datum/side_effects
+    var/list/nested_rhs = list("k" = (side_a = 7))
+    var/list/paren_item = list((side_b = 9))
+/proc/check()
+    var/datum/side_effects/H = new
+    side_a = 0
+    side_b = 0
+    var/v1 = initial(H.nested_rhs)
+    var/v2 = initial(H.paren_item)
+    return "[islist(v1)] [side_a] [islist(v2)] [side_b]"
+"#);
+        for bytecode in [false, true] {
+            let mut vm = fixture.fresh_vm();
+            vm.vm_enabled = bytecode;
+            vm.boot(&[]).unwrap();
+            let mut frame = crate::interp::Frame::new(Value::Null, Value::Null);
+            let result = vm.call_global_pub(&mut frame, "check", Vec::new()).unwrap();
+            assert_eq!(vm.flat(&result).as_ref(), "1 7 1 9");
+        }
+    }
+
+    #[test]
     fn snapshot_preserves_procref_slots_and_interned_refs() {
         let fixture = SnapFixture::build(r#"
 /datum/redef/proc/g()
