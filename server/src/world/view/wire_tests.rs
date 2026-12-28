@@ -784,6 +784,55 @@ fn flick_suppresses_missing_dmi_state_but_delivers_existing_state() {
 }
 
 #[test]
+fn ray_view_keeps_inside_wall_corners_without_seeing_past_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let dme = dir.path().join("corners.dme");
+    std::fs::write(&dme, r#"
+/world
+    maxx = 11
+    maxy = 11
+    maxz = 1
+/obj/door
+    opacity = 1
+"#).unwrap();
+    let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+    let mut vm = Vm::new(ctx, tree, dir.path().into(), Default::default());
+    vm.boot(&[]).unwrap();
+    let tile = |vm: &Vm, x, y| *vm.grid.get(&(x, y, 1)).unwrap();
+    let opacity = |vm: &mut Vm, x, y, value| {
+        vm.set_var(&Value::Ref(tile(vm, x, y)), "opacity", Value::Num(value)).unwrap();
+    };
+    // DreamSeeker 516.1694 displays all four corners of an enclosed room,
+    // including decals and objects on the wall tiles. Nothing beyond is visible.
+    for y in 3..=9 {
+        for x in 5..=8 {
+            if x == 5 || x == 8 || y == 3 || y == 9 {
+                opacity(&mut vm, x, y, 1.);
+            }
+        }
+    }
+    let idx = |x: usize, y: usize| (y - 1) * 11 + x - 1;
+    let mask = |vm: &Vm| vm.ray_line_of_sight(6, 6, 1, 5, 5, [0, 0], [0, 0]).0;
+    let room = mask(&vm);
+    for y in 1..=11 {
+        for x in 1..=11 {
+            assert_eq!(room[idx(x, y)], (5..=8).contains(&x) && (3..=9).contains(&y), "{x},{y}");
+        }
+    }
+
+    // Replace a wall with an opaque movable. Combined opacity is unchanged,
+    // but the shader's diagonal wall sample must not extend past a door.
+    let door = vm.instantiate(vm.find_type("/obj/door").unwrap()).unwrap();
+    vm.relocate(door, Some(tile(&vm, 5, 8)));
+    opacity(&mut vm, 5, 8, 0.);
+    assert!(!mask(&vm)[idx(5, 9)]);
+    opacity(&mut vm, 5, 8, 1.);
+    assert!(mask(&vm)[idx(5, 9)]);
+    opacity(&mut vm, 5, 9, 0.);
+    assert!(!mask(&vm)[idx(5, 9)], "a clear tile between touching walls stays hidden");
+}
+
+#[test]
 fn shadow_mask_tracks_authorized_los_without_hidden_rows_or_ghost_shading() {
     use crate::net::{self, NetEvent};
     use std::net::{TcpListener, TcpStream};
