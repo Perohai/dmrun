@@ -1290,7 +1290,11 @@ impl Vm {
             }
             Some("locale") => {
                 let loc = msg["locale"].as_str().unwrap_or("en");
-                if loc == "en" || self.catalogs.contains_key(loc) {
+                let hook_locale = self.has_localize_display_name_hook()
+                    && !loc.is_empty()
+                    && loc.len() <= 32
+                    && loc.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'));
+                if loc == "en" || self.catalogs.contains_key(loc) || hook_locale {
                     if let Some(c) = self.clients.get_mut(&client) {
                         c.locale = loc.to_string();
                         c.last_view.clear();

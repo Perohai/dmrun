@@ -8,6 +8,12 @@ use dm::ast::{Expression, Follow, InputType, Parameter, SettingMode, Term};
 use dm::objtree::NodeIndex;
 use serde_json::{json, Value as Json};
 
+/// Optional `/world/proc/<name>(atom/target, current_name, locale)` hook invoked
+/// on demand by right-click context menus when a target's display name is not
+/// satisfied by a static `i18n/<locale>.json` `names`/`text` entry (for example
+/// runtime-renamed or area-prefixed atoms where `name != initial(name)`).
+pub(crate) const LOCALIZE_DISPLAY_NAME_PROC: &str = "dmrun_localize_display_name";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum Scope {
     Client,
@@ -310,69 +316,169 @@ impl Vm {
         self.obj(client).and_then(|c| c.vars.get_sym(sym::SHOW_POPUP_MENUS)).is_none_or(Value::truthy)
     }
 
-    pub(super) fn send_context_menu(&self, client: ObjId, mob: ObjId, id: ObjId, request: &Json) {
-        let mut menu = Menu::new(self, client, mob);
-        let mut ids = Vec::new();
-        if self.popup_menus_enabled(client) && (id.0 == 0 || menu.visible(id)) {
-            if id.0 != 0 {
-                ids.push(id);
-            }
-            let turf = if let Some(xy) = request["tile"].as_array().filter(|p| p.len() == 2) {
-                let center = self
-                    .obj(client)
-                    .and_then(|o| o.vars.get_sym(sym::EYE))
-                    .and_then(Value::as_ref)
-                    .unwrap_or(mob);
-                xy[0]
-                    .as_i64()
-                    .and_then(|x| i32::try_from(x).ok())
-                    .zip(xy[1].as_i64().and_then(|y| i32::try_from(y).ok()))
-                    .zip(self.coords(center))
-                    .and_then(|((x, y), (_, _, z))| self.grid.get(&(x, y, z)).copied())
-            } else if menu.screen.contains(&id) {
-                None
-            } else {
-                self.turf_of(id)
+    pub(crate) fn has_localize_display_name_hook(&self) -> bool {
+        let Some(world_ty) = self.obj(self.world).map(|o| o.ty) else { return false };
+        self.find_proc(world_ty, LOCALIZE_DISPLAY_NAME_PROC).is_some_and(|(owner, idx)| {
+            self.active_proc_at(owner, idx, LOCALIZE_DISPLAY_NAME_PROC)
+                .is_some_and(|pv| pv.code.is_some() || !pv.location.is_builtins())
+        })
+    }
+
+    fn resolve_context_target_name(
+        &mut self,
+        target: ObjId,
+        client: ObjId,
+        locale: &str,
+        has_hook: bool,
+    ) -> String {
+        let (raw_val, static_hit) = {
+            let Some(obj) = self.obj(target) else { return String::new() };
+            let raw_val = obj.vars.get_sym(sym::NAME).cloned().unwrap_or(Value::Null);
+            let raw_str = match &raw_val {
+                Value::Text(text) => text.as_str(),
+                _ => "",
             };
-            if let Some(turf) = turf.filter(|t| menu.world.contains(t)) {
-                let mut stack: Vec<_> = self
-                    .obj(turf)
-                    .unwrap()
-                    .contents
-                    .iter()
-                    .chain(std::iter::once(turf))
-                    .filter(|&a| a != id && menu.visible(a))
-                    .collect();
-                let order = |id| {
-                    let obj = self.obj(id).unwrap();
-                    let number = |k| obj.vars.get_sym(k).and_then(Value::as_num).unwrap_or(0.0);
-                    let layer = number(sym::LAYER);
-                    (number(sym::PLANE), layer < 20000.0, layer)
-                };
-                stack.reverse();
-                stack.sort_by(|&a, &b| order(b).partial_cmp(&order(a)).unwrap_or(std::cmp::Ordering::Equal));
-                ids.extend(stack);
+            let is_initial = raw_str == obj.initial_name.as_str();
+            let static_hit = is_initial
+                && self
+                    .catalog_for(client)
+                    .is_some_and(|cat| cat.has_static_name(self.type_path(obj.ty), raw_str));
+            (raw_val, static_hit)
+        };
+        if static_hit || !has_hook || locale.is_empty() || locale == "en" {
+            return self.view_name(target, self.catalog_for(client)).into_owned();
+        }
+        let prev_budget = self.budget;
+        self.budget = 0;
+        let roots = crate::gc::TemporaryRoots::new(self);
+        let locale_val = Value::str(locale);
+        let run_res = self.run_task(move |vm| {
+            let world = Value::Ref(vm.world);
+            vm.call_proc(
+                world,
+                LOCALIZE_DISPLAY_NAME_PROC,
+                vec![
+                    (None, Value::Ref(target)),
+                    (None, raw_val),
+                    (None, locale_val),
+                ],
+                Value::Null,
+            )
+        });
+        drop(roots);
+        self.budget = prev_budget;
+        if let Some(Ok(Value::Text(text))) = run_res {
+            let stripped = crate::i18n::strip_display_markers(text.as_str());
+            if !stripped.is_empty() {
+                return stripped.into_owned();
             }
         }
-        let mut items = Vec::new();
-        for target in ids {
-            let verbs: Vec<_> = menu
-                .verbs(target)
-                .into_iter()
-                .map(|v| {
-                    json!({
-                        "holder":v.holder.0, "proc":v.name, "name":v.display, "cat":v.category
-                    })
-                })
-                .collect();
-            if verbs.is_empty() {
-                continue;
+        self.view_name(target, self.catalog_for(client)).into_owned()
+    }
+
+    pub(super) fn send_context_menu(&mut self, client: ObjId, mob: ObjId, id: ObjId, request: &Json) {
+        struct PendingItem {
+            target: ObjId,
+            icon: Option<std::rc::Rc<str>>,
+            state: Option<std::rc::Rc<str>>,
+            verbs: Vec<Json>,
+        }
+
+        let pending = {
+            let mut menu = Menu::new(self, client, mob);
+            let mut ids = Vec::new();
+            if self.popup_menus_enabled(client) && (id.0 == 0 || menu.visible(id)) {
+                if id.0 != 0 {
+                    ids.push(id);
+                }
+                let turf = if let Some(xy) = request["tile"].as_array().filter(|p| p.len() == 2) {
+                    let center = self
+                        .obj(client)
+                        .and_then(|o| o.vars.get_sym(sym::EYE))
+                        .and_then(Value::as_ref)
+                        .unwrap_or(mob);
+                    xy[0]
+                        .as_i64()
+                        .and_then(|x| i32::try_from(x).ok())
+                        .zip(xy[1].as_i64().and_then(|y| i32::try_from(y).ok()))
+                        .zip(self.coords(center))
+                        .and_then(|((x, y), (_, _, z))| self.grid.get(&(x, y, z)).copied())
+                } else if menu.screen.contains(&id) {
+                    None
+                } else {
+                    self.turf_of(id)
+                };
+                if let Some(turf) = turf.filter(|t| menu.world.contains(t)) {
+                    let mut stack: Vec<_> = self
+                        .obj(turf)
+                        .unwrap()
+                        .contents
+                        .iter()
+                        .chain(std::iter::once(turf))
+                        .filter(|&a| a != id && menu.visible(a))
+                        .collect();
+                    let order = |id| {
+                        let obj = self.obj(id).unwrap();
+                        let number = |k| obj.vars.get_sym(k).and_then(Value::as_num).unwrap_or(0.0);
+                        let layer = number(sym::LAYER);
+                        (number(sym::PLANE), layer < 20000.0, layer)
+                    };
+                    stack.reverse();
+                    stack.sort_by(|&a, &b| order(b).partial_cmp(&order(a)).unwrap_or(std::cmp::Ordering::Equal));
+                    ids.extend(stack);
+                }
             }
-            let vars = &self.obj(target).unwrap().vars;
-            let icon = vars.get_sym(sym::ICON).map(|v| self.flat(v));
-            let state = vars.get_sym(sym::ICON_STATE).map(|v| self.flat(v));
-            items.push(json!({"id":target.0, "name":self.view_name(target,self.catalog_for(client)),
-                "icon":icon.as_deref(), "state":state.as_deref(), "verbs":verbs}));
+            let catalog = self.catalog_for(client);
+            let mut pending = Vec::with_capacity(ids.len());
+            for target in ids {
+                let mut verbs: Vec<_> = menu
+                    .verbs(target)
+                    .into_iter()
+                    .map(|v| {
+                        let display = catalog
+                            .map(|cat| cat.verb(self.type_path(v.owner), &v.name, &v.display))
+                            .unwrap_or(v.display.as_str())
+                            .to_owned();
+                        let category = catalog
+                            .map(|cat| cat.category(&v.category).into_owned())
+                            .unwrap_or(v.category);
+                        (v.holder.0, v.name, display, category)
+                    })
+                    .collect();
+                if verbs.is_empty() {
+                    continue;
+                }
+                if catalog.is_some() {
+                    verbs.sort_by(|a, b| (&a.3, &a.2, a.0).cmp(&(&b.3, &b.2, b.0)));
+                }
+                let verbs = verbs
+                    .into_iter()
+                    .map(|(holder, proc_name, display, category)| {
+                        json!({
+                            "holder": holder, "proc": proc_name, "name": display, "cat": category
+                        })
+                    })
+                    .collect();
+                let vars = &self.obj(target).unwrap().vars;
+                let icon = vars.get_sym(sym::ICON).map(|v| self.flat(v));
+                let state = vars.get_sym(sym::ICON_STATE).map(|v| self.flat(v));
+                pending.push(PendingItem { target, icon, state, verbs });
+            }
+            pending
+        };
+
+        let locale = self.clients.get(&client).map(|c| c.locale.clone()).unwrap_or_default();
+        let has_hook = !locale.is_empty() && locale != "en" && self.has_localize_display_name_hook();
+        let mut items = Vec::with_capacity(pending.len());
+        for item in pending {
+            let name = self.resolve_context_target_name(item.target, client, &locale, has_hook);
+            items.push(json!({
+                "id": item.target.0,
+                "name": name,
+                "icon": item.icon.as_deref(),
+                "state": item.state.as_deref(),
+                "verbs": item.verbs
+            }));
         }
         self.send(
             client,
@@ -1110,5 +1216,189 @@ mod tests {
         let menu = Menu::new(&vm, client, mob);
         assert!(vm.clients[&client].view_contains(target), "ray-visible target should be in published view");
         assert!(menu.visible(target), "ray-visible target in published view must appear in context menu");
+    }
+
+    #[test]
+    fn context_menu_localizes_dynamic_names_via_world_hook_and_verbs_via_catalog() {
+        let dir = tempfile::tempdir().unwrap();
+        let i18n_dir = dir.path().join("i18n");
+        std::fs::create_dir_all(&i18n_dir).unwrap();
+        std::fs::write(
+            i18n_dir.join("zh-Hans.json"),
+            r#"{
+                "names": {
+                    "/obj/static_item": "静态工具箱"
+                },
+                "verbs": {
+                    "/obj/apc/verb/pull": "拖拽终端",
+                    "Examine": "检查",
+                    "Pull": "拖拽"
+                },
+                "categories": {
+                    "Object": "物体",
+                    "Admin": "管理",
+                    "Fun": "娱乐"
+                },
+                "text": {}
+            }"#,
+        )
+        .unwrap();
+        let dme = dir.path().join("ctx_i18n.dme");
+        std::fs::write(
+            &dme,
+            r#"
+/world
+    maxx = 5
+    maxy = 5
+    maxz = 1
+    view = 3
+    var/hook_calls = 0
+    var/invoked = ""
+/world/proc/dmrun_localize_display_name(atom/target, current_name, locale)
+    hook_calls++
+    if(locale != "zh-Hans")
+        return null
+    if(istype(target, /obj/apc))
+        return "\improper 舰桥 APC"
+    if(istype(target, /obj/unlisted))
+        return "未入表动态名"
+    if(istype(target, /obj/failing))
+        CRASH("boom")
+    if(istype(target, /obj/sleeping))
+        sleep(1)
+        return "too late"
+    return null
+/atom
+    icon = 'obj.dmi'
+/atom/verb/examine()
+    set name = "Examine"
+    set category = "Object"
+    set src in view(3)
+    world.invoked = "examine:[src.type]"
+/obj/static_item
+    name = "toolbox"
+/obj/apc
+    name = "area power controller"
+/obj/apc/verb/pull()
+    set name = "Pull"
+    set category = "Admin.Fun"
+    set src in view(3)
+    world.invoked = "pull:apc"
+/obj/unlisted
+    name = "unlisted crate"
+/obj/failing
+    name = "broken gizmo"
+/obj/sleeping
+    name = "sleepy gizmo"
+/world/New()
+    ..()
+    new /obj/static_item(locate(3, 3, 1))
+    var/obj/apc/A = new /obj/apc(locate(3, 3, 1))
+    A.name = "\improper Bridge APC"
+    new /obj/unlisted(locate(3, 3, 1))
+    var/obj/failing/F = new /obj/failing(locate(3, 3, 1))
+    F.name = "Broken Renamed"
+    var/obj/sleeping/S = new /obj/sleeping(locate(3, 3, 1))
+    S.name = "Sleepy Renamed"
+/mob/Login()
+    ..()
+    loc = locate(2, 3, 1)
+"#,
+        )
+        .unwrap();
+
+        let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+        let catalogs = crate::i18n::load_dir(&i18n_dir);
+        let mut vm = Vm::new(ctx, tree, dir.path().into(), catalogs);
+        vm.boot(&[]).unwrap();
+
+        let (tx_zh, rx_zh) = channel();
+        let zh_client = vm.connect(
+            &crate::net::Login {
+                key: "ZhUser".into(),
+                locale: "zh-Hans".into(),
+                address: "127.0.0.1".into(),
+                token: String::new(),
+                cid: String::new(),
+                view_delta: false,
+            },
+            crate::net::WsOut::from_channel(tx_zh),
+        );
+        let (tx_en, rx_en) = channel();
+        let en_client = vm.connect(
+            &crate::net::Login {
+                key: "EnUser".into(),
+                locale: "en".into(),
+                address: "127.0.0.1".into(),
+                token: String::new(),
+                cid: String::new(),
+                view_delta: false,
+            },
+            crate::net::WsOut::from_channel(tx_en),
+        );
+        vm.send_views();
+        while rx_zh.try_recv().is_ok() {}
+        while rx_en.try_recv().is_ok() {}
+
+        let turf = *vm.grid.get(&(3, 3, 1)).unwrap();
+        let find_obj = |vm: &Vm, path: &str| {
+            vm.obj(turf)
+                .unwrap()
+                .contents
+                .iter()
+                .find(|&id| vm.obj(id).is_some_and(|o| vm.type_path(o.ty) == path))
+                .unwrap()
+        };
+        let static_id = find_obj(&vm, "/obj/static_item");
+        let apc_id = find_obj(&vm, "/obj/apc");
+        let unlisted_id = find_obj(&vm, "/obj/unlisted");
+        let failing_id = find_obj(&vm, "/obj/failing");
+        let sleeping_id = find_obj(&vm, "/obj/sleeping");
+
+        // 1. English client: zero hook calls, original names/verbs/categories.
+        vm.handle_input(en_client, &json!({"t": "context_menu", "id": apc_id.0, "tile": [3, 3], "request": 1, "x": 10, "y": 20}).to_string());
+        let en_menu: Json = rx_en
+            .try_iter()
+            .filter_map(|s| serde_json::from_str(&s).ok())
+            .find(|m: &Json| m["t"] == "context_menu")
+            .expect("en context_menu");
+        assert_eq!(vm.obj(vm.world).unwrap().vars.get(&vm.syms, "hook_calls").and_then(Value::as_num), Some(0.0));
+        let en_items = en_menu["items"].as_array().unwrap();
+        let en_apc = en_items.iter().find(|it| it["id"] == apc_id.0).unwrap();
+        assert_eq!(en_apc["name"], "Bridge APC");
+        assert!(en_apc["verbs"].as_array().unwrap().iter().any(|v| v["proc"] == "pull" && v["name"] == "Pull" && v["cat"] == "Admin.Fun"));
+
+        // 2. zh-Hans client: static_item skips hook (0 calls for it); dynamic APC, unlisted, failing, sleeping hit hook safely.
+        vm.handle_input(zh_client, &json!({"t": "context_menu", "id": apc_id.0, "tile": [3, 3], "request": 2, "x": 10, "y": 20}).to_string());
+        let zh_menu: Json = rx_zh
+            .try_iter()
+            .filter_map(|s| serde_json::from_str(&s).ok())
+            .find(|m: &Json| m["t"] == "context_menu")
+            .expect("zh context_menu");
+        let zh_items = zh_menu["items"].as_array().unwrap();
+        let name_of = |id: ObjId| zh_items.iter().find(|it| it["id"] == id.0).unwrap()["name"].as_str().unwrap();
+        assert_eq!(name_of(static_id), "静态工具箱");
+        assert_eq!(name_of(apc_id), "舰桥 APC");
+        assert_eq!(name_of(unlisted_id), "未入表动态名");
+        assert_eq!(name_of(failing_id), "Broken Renamed");
+        assert_eq!(name_of(sleeping_id), "Sleepy Renamed");
+        // Static item must not invoke the DM hook (only apc, unlisted, failing, sleeping, and the unlisted floor turf = 5).
+        assert_eq!(vm.obj(vm.world).unwrap().vars.get(&vm.syms, "hook_calls").and_then(Value::as_num), Some(5.0));
+
+        // Verbs and categories are localized while `proc` remains raw English for invocation.
+        let zh_apc = zh_items.iter().find(|it| it["id"] == apc_id.0).unwrap();
+        let zh_verbs = zh_apc["verbs"].as_array().unwrap();
+        assert!(zh_verbs.iter().any(|v| v["proc"] == "pull" && v["name"] == "拖拽终端" && v["cat"] == "管理.娱乐"));
+        assert!(zh_verbs.iter().any(|v| v["proc"] == "examine" && v["name"] == "检查" && v["cat"] == "物体"));
+
+        // Clicking the localized verb still invokes the underlying English proc cleanly.
+        vm.handle_input(
+            zh_client,
+            &json!({"t": "invoke_obj_verb", "id": apc_id.0, "proc": "pull", "holder": apc_id.0}).to_string(),
+        );
+        assert_eq!(
+            vm.obj(vm.world).unwrap().vars.get(&vm.syms, "invoked").map(|v| vm.flat(v)).as_deref(),
+            Some("pull:apc")
+        );
     }
 }
