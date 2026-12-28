@@ -4763,21 +4763,33 @@ button.dm-cselect-option[aria-selected="true"] .dm-cselect-check {
 :root[data-style="flat"] .splitter::after { background: transparent; }
 :root[data-style="flat"] .splitter:is(:hover, :focus-visible, .dragging)::after { background: var(--accent); }
 :root[data-style="flat"] #side { border: 0; background: var(--bg); }
-:root[data-style="flat"] #side-head { flex-flow: row wrap; align-items: center; gap: 0 2px; min-height: 30px; padding: 0 4px 0 8px; border: 0; background: var(--panel); box-shadow: none; }
-:root[data-style="flat"] #side-head > * { flex: 0 0 100%; }
-:root[data-style="flat"] #side-primary { flex: 1 1 220px; gap: 0; min-height: 30px; }
-:root[data-style="flat"] #side-primary:has(#btn-telemetry:not([hidden])) { flex-basis: 280px; }
-:root[data-style="flat"] #side-head .utility-row { flex: 0 1 auto; flex-wrap: nowrap; gap: 0; min-height: 30px; }
-:root[data-style="flat"] #side-head .icon-btn { width: 24px; height: 24px; }
+:root[data-style="flat"] #side-head { flex-flow: column nowrap; align-items: stretch; gap: 2px; min-height: 30px; padding: 3px 6px 4px 8px; border: 0; background: var(--panel); box-shadow: none; }
+:root[data-style="flat"] #side-head > * { flex: none; }
+:root[data-style="flat"] #side-primary { flex: none; gap: 2px; min-height: 26px; }
+:root[data-style="flat"] #side-head .utility-row { flex: none; flex-wrap: nowrap; gap: 2px; min-height: 22px; }
+:root[data-style="flat"] #side-head .icon-btn { width: 24px; height: 24px; border: 0; border-radius: 4px; background: transparent; color: var(--muted); }
+:root[data-style="flat"] #side-head .icon-btn:is(:hover, :focus-visible) { background: var(--sel); color: var(--fg); border-color: transparent; }
+:root[data-style="flat"] #side-head .icon-btn:is(.on, [aria-pressed="true"], [aria-expanded="true"]) { background: var(--sel); color: var(--fg); border-color: transparent; }
+:root[data-style="flat"] #side-head #side-toggle[aria-expanded="true"] { background: transparent; color: var(--muted); }
+:root[data-style="flat"] #side-head #side-toggle[aria-expanded="true"]:is(:hover, :focus-visible) { background: var(--sel); color: var(--fg); }
 :root[data-style="flat"] #who { flex: 0 1 auto; font-size: 13px; font-weight: 500; }
 :root[data-style="flat"] :is(#conn-text, #player-metrics, #player-rtt, #input-mode) { font: 500 12px/1.4 var(--font); }
-:root[data-style="flat"] :is(#player-metrics, #player-rtt, #input-mode) { padding: 0 6px; border: 0; border-radius: 0; background: none; }
+:root[data-style="flat"] :is(#player-metrics, #player-rtt, #input-mode) { height: 22px; line-height: 22px; padding: 0 5px; border: 0; border-radius: 4px; background: none; }
 :root[data-style="flat"] #input-mode { color: var(--muted); text-align: center; }
 :root[data-style="flat"] #conn.ok ~ #conn-text { position: absolute; clip-path: inset(50%); }
-:root[data-style="flat"] #quick-mute[aria-pressed="true"] { background: transparent; color: var(--bad); }
-:root[data-style="flat"] #side-head :is(#walk-toggle, #auth-account, #player-settings summary) { min-width: 0; min-height: 24px; padding: 0 6px; background: transparent; color: var(--muted); font: 500 12px/1.4 var(--font); }
+:root[data-style="flat"] #side-head #quick-mute[aria-pressed="true"] { background: transparent; color: var(--bad); }
+:root[data-style="flat"] #side-head :is(#walk-toggle, #auth-account, #player-settings summary) { min-width: 0; min-height: 24px; height: 24px; padding: 0 6px; border: 0; border-radius: 4px; background: transparent; color: var(--muted); font: 500 12px/24px var(--font); }
+:root[data-style="flat"] #side-head #walk-toggle { min-height: 22px; height: 22px; line-height: 22px; }
 :root[data-style="flat"] #side-head :is(#walk-toggle, #auth-account, #player-settings summary):hover { background: var(--sel); color: var(--fg); }
 :root[data-style="flat"] #side-head #walk-toggle[aria-pressed="true"] { background: var(--accent-2); color: #fff; }
+:root[data-style="flat"] .side-tools-menu { gap: 0; padding: 4px; border-color: var(--win-edge); border-radius: 6px; background: var(--bg-2); }
+:root[data-style="flat"] .side-tools-item { min-height: 28px; border: 0; border-radius: 4px; font-size: 13px; font-weight: 500; }
+:root[data-style="flat"] .side-tools-item:is(:hover, :focus-visible) { background: var(--hover); }
+:root[data-style="flat"] .side-tools-item[aria-pressed="true"] { background: var(--sel); color: var(--fg); font-weight: 500; }
+:root[data-style="flat"] .side-tools-kbd { border: 0; background: var(--panel); }
+:root[data-style="flat"] .side-tools-lang-item { border: 0; border-radius: 4px; font-size: 12.5px; }
+:root[data-style="flat"] .side-tools-lang-item:is(:hover, :focus-visible) { background: var(--hover); }
+:root[data-style="flat"] .side-tools-lang-item[aria-checked="true"] { background: var(--accent-2); color: #fff; font-weight: 500; }
 :root[data-style="flat"] #skin-action-row { align-items: flex-start; gap: 0; }
 :root[data-style="flat"] #skin-actions { gap: 0; padding-bottom: 4px; margin-left: -4px; }
 :root[data-style="flat"] :is(#skin-actions, #skin-action-row) .skin-action-btn { min-height: 24px; padding: 0 8px; border: 0; border-radius: 4px; background: transparent; color: var(--muted); font-size: 13px; font-weight: 500; }
@@ -4822,7 +4834,7 @@ button.dm-cselect-option[aria-selected="true"] .dm-cselect-check {
   :root[data-style="flat"] #cmd-send { width: 42px; }
   :root[data-style="flat"] #verbs .verb-search { height: 38px; font-size: max(16px, 1em); }
   :root[data-style="flat"] #verbs button { height: 36px; }
-  :root[data-style="flat"] #side-head .icon-btn { width: 32px; height: 30px; }
+  :root[data-style="flat"] #side-head .icon-btn { width: 28px; height: 28px; }
 }
 @media (pointer: coarse) {
   :root[data-style="flat"] .dm-settings-search input { font-size: 16px; }

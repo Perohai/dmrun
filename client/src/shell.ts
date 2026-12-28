@@ -3,6 +3,7 @@ import { protectGameExit, reloadGamePage } from './exit-confirmation.js';
 import { bindDiagnosticSummary } from './diagnostic-summary.js';
 import { applyQualityPreset, namedPreset, overrideQuality, selectKeys, toggles, loadQuality, qualityPreset, saveQuality, type GraphicsQuality } from './graphics-quality.js';
 import { serverPath } from './server-path.js';
+import { sideHeaderOverflow, type SideHeaderOverflowHandle } from './side-header-overflow.js';
 // The page around the game: login screen, layout splitters, connection banner.
 // UI text follows the language picked at login (the game's own text comes
 // from the server in the player's locale).
@@ -267,6 +268,7 @@ const BASE_STRINGS = {
     ambienceVolume: "环境音",
     quickMute: "静音",
     moreButtons: "更多按钮",
+    moreTools: "更多工具",
     quickUnmute: "取消静音",
     exitFullscreen: "退出全屏",
     latencyGood: "延迟良好",
@@ -666,6 +668,7 @@ const BASE_STRINGS = {
     ambienceVolume: "Ambience",
     quickMute: "Mute",
     moreButtons: "More buttons",
+    moreTools: "More tools",
     quickUnmute: "Unmute",
     exitFullscreen: "Exit full screen",
     latencyGood: "Good latency",
@@ -1065,6 +1068,7 @@ const BASE_STRINGS = {
     ambienceVolume: '環境音',
     quickMute: '靜音',
     moreButtons: '更多按鈕',
+    moreTools: '更多工具',
     quickUnmute: '取消靜音',
     exitFullscreen: '退出全螢幕',
     latencyGood: '延遲良好',
@@ -1428,6 +1432,7 @@ const BASE_STRINGS = {
     ambienceVolume: '環境音',
     quickMute: 'ミュート',
     moreButtons: 'その他のボタン',
+    moreTools: 'その他のツール',
     quickUnmute: 'ミュート解除',
     exitFullscreen: '全画面終了',
     latencyGood: '遅延良好',
@@ -1791,6 +1796,7 @@ const BASE_STRINGS = {
     ambienceVolume: '환경음',
     quickMute: '음소거',
     moreButtons: '버튼 더 보기',
+    moreTools: '도구 더 보기',
     quickUnmute: '음소거 해제',
     exitFullscreen: '전체 화면 종료',
     latencyGood: '지연 양호',
@@ -2154,6 +2160,7 @@ const BASE_STRINGS = {
     ambienceVolume: 'Окружение',
     quickMute: 'Без звука',
     moreButtons: 'Другие кнопки',
+    moreTools: 'Другие инструменты',
     quickUnmute: 'Включить звук',
     exitFullscreen: 'Выйти из полного экрана',
     latencyGood: 'Хороший пинг',
@@ -2517,6 +2524,7 @@ const BASE_STRINGS = {
     ambienceVolume: 'Ambiente',
     quickMute: 'Silenciar',
     moreButtons: 'Más botones',
+    moreTools: 'Más herramientas',
     quickUnmute: 'Activar sonido',
     exitFullscreen: 'Salir de pantalla completa',
     latencyGood: 'Latencia buena',
@@ -3171,7 +3179,9 @@ export function showLastFrame(doc: Document, visible: boolean) {
 function renderConnection() {
   $('who').textContent = player;
   const bad = state === 'disconnected' || state === 'rejected' || state === 'replaced' || state === 'hub_certificate_failed';
-  $('conn').className = state === 'connected' || state === 'replay' ? 'dot ok' : bad ? 'dot bad' : 'dot';
+  const connDot = $('conn');
+  connDot.className = state === 'connected' || state === 'replay' ? 'dot ok' : bad ? 'dot bad' : 'dot';
+  connDot.title = text(state);
   const connectionLabel = $('conn-text');
   if (connectionLabel.textContent !== text(state)) connectionLabel.textContent = text(state);
   connectionLabel.title = text(state);
@@ -4581,6 +4591,7 @@ function renderSettings() {
   const btnInsp = document.getElementById('btn-inspector');
   if (btnInsp) btnInsp.hidden = !(devMode || btnInsp.getAttribute?.('aria-pressed') === 'true');
   renderPerformanceHud();
+  sideHeaderOverflowCtl?.fit();
 }
 
 function setupPlayerControls() {
@@ -4631,6 +4642,11 @@ function setupPlayerControls() {
   ensureStorageSyncListener();
   ensureLocaleSelectOptions(document.getElementById('live-locale') as HTMLSelectElement | null);
   mountHeaderLocalePicker();
+  sideHeaderOverflowCtl?.dispose();
+  const sidePrimary = document.getElementById('side-primary');
+  const sideToolsMore = document.getElementById('side-tools-more') as HTMLButtonElement | null;
+  sideHeaderOverflowCtl = sidePrimary && sideToolsMore ? sideHeaderOverflow(sidePrimary, sideToolsMore) : undefined;
+  onLocaleChange(() => sideHeaderOverflowCtl?.fit());
   const renderer = $<HTMLSelectElement>('renderer-pref');
   renderer.onchange = () => {
     const url = new URL(location.href);
@@ -4990,6 +5006,7 @@ let pickPanel: ((panel: string) => void) | undefined;
 let collapseSidebar: ((closed: boolean) => void) | undefined;
 let activateStatusPanel: (() => void) | undefined;
 let resizeSidebar: ((width: number) => void) | undefined;
+let sideHeaderOverflowCtl: SideHeaderOverflowHandle | undefined;
 
 export function showInitialStatusPanel() { activateStatusPanel?.(); }
 
@@ -5041,8 +5058,11 @@ function setupSidebar() {
     $('game').classList.toggle('side-collapsed', closed);
     for (const id of ['stat-pane', 'chat-pane', 'cmdbar']) $(id).inert = closed;
     if (closed) {
+      sideHeaderOverflowCtl?.close();
       $<HTMLDetailsElement>('player-settings').open = false;
       if (moveFocus) $('side-toggle').focus({ preventScroll: true });
+    } else {
+      sideHeaderOverflowCtl?.fit();
     }
     renderSidebarToggle();
   };

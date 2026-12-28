@@ -211,37 +211,91 @@ try {
   .splitter.h::after { top: 2px; height: 2px; left: 0; right: 0; }
 
   #side { flex: none; width: 460px; min-width: 160px; max-width: 75vw; min-height: 0; display: flex; flex-direction: column; background: var(--bg-2); }
-  #side-head { flex: none; min-width: 0; display: flex; flex-direction: column; gap: 7px; min-height: 42px; padding: 7px 10px;
+  #side-head { flex: none; min-width: 0; position: relative; container-type: inline-size; container-name: side-head;
+    display: flex; flex-direction: column; gap: 5px; min-height: 40px; padding: 6px 8px;
     border-bottom: 1px solid var(--line); background: var(--panel); }
-  .side-row { min-width: 0; display: flex; align-items: center; gap: 6px; }
-  #side-primary { flex-wrap: wrap; }
+  .side-row { min-width: 0; display: flex; align-items: center; gap: 4px; }
+  #side-primary { flex-wrap: nowrap; min-height: 26px; }
+  #side-primary > [data-side-overflow="true"] { display: none !important; }
+  #btn-center-windows:disabled { display: none; }
+  #side-head .icon-btn { width: 26px; height: 26px; border-radius: var(--radius-sm); border: 1px solid transparent; background: transparent; color: var(--muted); }
+  #side-head .icon-btn:hover, #side-head .icon-btn:focus-visible { color: var(--fg); background: rgb(var(--accent-rgb) / .12); border-color: rgb(var(--accent-rgb) / .28); }
+  #side-head .icon-btn:is(.on, [aria-pressed="true"], [aria-expanded="true"]) { color: var(--accent); background: rgb(var(--accent-rgb) / .16); border-color: rgb(var(--accent-rgb) / .38); }
+  #side-head #side-toggle[aria-expanded="true"] { color: var(--muted); background: transparent; border-color: transparent; }
+  #side-head #side-toggle[aria-expanded="true"]:is(:hover, :focus-visible) { color: var(--fg); background: rgb(var(--accent-rgb) / .12); border-color: rgb(var(--accent-rgb) / .28); }
+  #side-tools-more { position: relative; }
+  #side-tools-more[data-has-active="true"]::after { content: ""; position: absolute; top: 3px; right: 3px; width: 5px; height: 5px;
+    border-radius: 50%; background: var(--accent); pointer-events: none; }
   #who, #conn-text { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
-  #who { font-weight: 650; flex: 1; }
-  #conn-text { font-size: 11px; color: var(--muted); }
+  #who { font-size: 13px; font-weight: 650; flex: 0 1 auto; }
+  #conn-text { font-size: 11px; color: var(--muted); flex: 0 1 auto; }
+  #conn.ok ~ #conn-text { position: absolute; clip-path: inset(50%); }
+  #conn.bad ~ #conn-text { color: var(--bad); }
   #side-toggle { flex: none; }
   #side-toggle svg { transition: transform .15s; }
   #side.collapsed #side-toggle svg { transform: rotate(180deg); }
   #side.collapsed { width: 50px !important; min-width: 0; overflow: hidden; }
   #side.collapsed #side-primary { justify-content: center; }
   #side.collapsed #side-head { padding-inline: 0; z-index: 9999; }
-  .side-identity { min-width: 0; flex: 1; display: flex; align-items: center; gap: 7px; }
-  .utility-row { justify-content: space-between; flex-wrap: wrap; }
+  .side-identity { min-width: 0; flex: 1 1 0; display: flex; align-items: center; gap: 6px; position: relative; }
+  #side-head #auth-account, #side-head #player-settings summary { display: inline-flex; align-items: center; justify-content: center;
+    min-height: 26px; height: 26px; padding: 0 8px; border-radius: var(--radius-sm); font-size: 12px; font-weight: 500; line-height: 1; white-space: nowrap; }
+  #side-head #auth-account { flex: none; min-width: 0; max-width: 88px; overflow: hidden; text-overflow: ellipsis; }
+  #side-head #player-settings { flex: none; min-width: 0; }
+  #side-head #player-settings summary { user-select: none; list-style: none; }
+  #side-head #player-settings summary::-webkit-details-marker { display: none; }
+  .utility-row { justify-content: flex-start; flex-wrap: nowrap; gap: 5px; min-height: 22px; }
   #player-metrics, #input-mode, #player-rtt { font-size: 11px; color: var(--muted); white-space: nowrap; min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
   #player-metrics, #player-rtt { font-variant-numeric: tabular-nums; cursor: default; }
-  #player-rtt { flex: none; min-width: 6.8ch; text-align: center; padding: 1px 6px; border: 1px solid var(--line-2); border-radius: 999px; }
+  #player-metrics { flex: 0 1 auto; line-height: 22px; }
+  #player-rtt { flex: none; min-width: 6ch; height: 22px; line-height: 20px; text-align: center; padding: 0 6px; border: 1px solid var(--line-2); border-radius: 999px; }
   #player-rtt.good { color: var(--ok); }
   #player-rtt.warn { color: var(--warn); }
   #player-rtt.lag { color: var(--bad); }
-  #quick-mute[aria-pressed="true"] { color: var(--bad); border-color: var(--bad); }
-  #walk-toggle { min-width: 36px; font: 600 12px/1.15 var(--mono, monospace); }
-  #walk-toggle[aria-pressed="true"] { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); }
-  #input-mode { padding: 2px 7px; line-height: 1.3; border: 1px solid var(--line-2); border-radius: 999px; color: var(--accent); }
-  #auth-account { min-height: 24px; font-size: 12px; }
-  #auth-account:not([hidden]) { margin-inline-start: auto; }
-  #auth-account:not([hidden]) + #player-settings { margin-inline-start: 0; }
-  #player-settings { margin-inline-start: auto; }
-  #player-settings summary { display: flex; align-items: center; min-height: 24px; font-size: 12px; user-select: none; }
-  #side-head:has(#player-settings[open], #frameless-actions:not([hidden])) { z-index: 9999; }
+  #side-head #quick-mute[aria-pressed="true"] { color: var(--bad); border-color: var(--bad); background: rgb(255 146 160 / .14); }
+  #side-head #walk-toggle { flex: none; min-width: 34px; min-height: 22px; height: 22px; padding: 0 7px; border-radius: 999px; font: 600 11px/20px var(--mono, monospace); }
+  #side-head #walk-toggle[aria-pressed="true"] { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); }
+  #input-mode { margin-inline-start: auto; flex: 0 1 auto; height: 22px; line-height: 20px; padding: 0 7px; border: 1px solid var(--line-2); border-radius: 999px; color: var(--accent); }
+  #side-head:has(#player-settings[open], #frameless-actions:not([hidden]), #side-tools-more[aria-expanded="true"], #lang-btn[aria-expanded="true"]) { z-index: 9999; }
+  @container side-head (max-width: 235px) {
+    #side-primary { gap: 3px; }
+    #side-primary .icon-btn { width: 24px; height: 24px; }
+    #side-primary #auth-account, #side-primary #player-settings summary { height: 24px; min-height: 24px; padding: 0 6px; font-size: 11px; }
+    #side-primary #auth-account { flex: 0 1 auto; }
+    .utility-row { gap: 4px; }
+    #player-rtt { min-width: 5.2ch; padding: 0 5px; }
+    #input-mode { padding: 0 5px; }
+    .utility-row #walk-toggle { min-width: 30px; padding: 0 5px; }
+  }
+  @container side-head (max-width: 210px) {
+    #player-metrics { display: none; }
+  }
+  .side-tools-menu { position: fixed; z-index: 10000; box-sizing: border-box;
+    min-width: 196px; max-width: min(260px, calc(100vw - 16px)); max-height: min(70dvh, 420px);
+    overflow-y: auto; overflow-x: hidden; display: flex; flex-direction: column; gap: 2px; padding: 5px;
+    border-radius: var(--radius, 10px); border: 1px solid var(--line-2); background: var(--panel); color: var(--fg);
+    box-shadow: var(--shadow); font: 12.5px/1.35 var(--font); user-select: none; -webkit-user-select: none; }
+  .side-tools-item { display: flex; align-items: center; gap: 8px; width: 100%; min-height: 30px;
+    padding: 4px 8px; border: 1px solid transparent; border-radius: 7px; background: transparent; color: var(--fg);
+    font: inherit; font-weight: 500; text-align: start; cursor: pointer;
+    transition: background .1s ease, color .1s ease, border-color .1s ease; }
+  .side-tools-item:hover, .side-tools-item:focus-visible { background: var(--hover); color: var(--fg); }
+  .side-tools-item[aria-pressed="true"] { background: rgb(var(--accent-rgb) / .14); border-color: rgb(var(--accent-rgb) / .32); color: var(--accent); font-weight: 620; }
+  .side-tools-icon { flex: none; width: 16px; height: 16px; display: inline-grid; place-items: center; color: var(--muted); font-size: 12px; font-weight: 700; }
+  .side-tools-item:is(:hover, :focus-visible, [aria-pressed="true"]) .side-tools-icon { color: currentColor; }
+  .side-tools-label { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .side-tools-kbd { flex: none; padding: 1px 5px; border-radius: 4px; border: 1px solid var(--line-2); background: var(--bg-2); color: var(--muted); font: 600 10.5px/1.3 var(--mono); }
+  .side-tools-check { flex: none; font-size: 11px; color: var(--accent); }
+  .side-tools-caret { flex: none; font-size: 11px; color: var(--muted); transition: transform .12s ease; }
+  .side-tools-item[aria-expanded="true"] .side-tools-caret { transform: rotate(180deg); }
+  .side-tools-sep { height: 1px; margin: 3px 6px; background: var(--line); }
+  .side-tools-lang-list { display: flex; flex-direction: column; gap: 2px; padding: 2px 0 2px 22px; }
+  .side-tools-lang-list[hidden] { display: none; }
+  .side-tools-lang-item { display: flex; align-items: center; justify-content: space-between; gap: 8px; width: 100%; min-height: 26px;
+    padding: 3px 8px; border: 1px solid transparent; border-radius: 6px; background: transparent; color: var(--fg);
+    font: inherit; font-size: 12px; text-align: start; cursor: pointer; }
+  .side-tools-lang-item:hover, .side-tools-lang-item:focus-visible { background: var(--hover); }
+  .side-tools-lang-item[aria-checked="true"] { background: rgb(var(--accent-rgb) / .16); border-color: rgb(var(--accent-rgb) / .35); color: var(--accent); font-weight: 620; }
   #gpu-diagnostics { overflow-wrap: anywhere; }
   #gpu-diagnostics #active-gpu { font-weight: 650; }
   #gpu-diagnostics[data-tier="discrete"] #active-gpu { color: var(--ok); }
@@ -519,8 +573,8 @@ try {
     #side { order: -1; width: auto !important; min-width: 0; max-width: none; min-height: 0; }
     #side.collapsed { width: auto !important; flex: none; overflow: visible; }
     #side-toggle svg { rotate: -90deg; }
-    #side-head .utility-row { flex-wrap: nowrap; min-height: 28px; gap: 6px; }
-    #player-rtt { flex: none; min-width: 6.8ch; text-align: center; }
+    #side-head .utility-row { flex-wrap: nowrap; min-height: 24px; gap: 5px; }
+    #player-rtt { flex: none; min-width: 6ch; text-align: center; }
     #input-mode, #auth-account { flex: 0 1 auto; }
     #player-settings { flex: none; }
     #side-tabs { display: flex; flex-wrap: wrap; gap: 5px; padding: 5px 10px; border-bottom: 1px solid var(--line); }
@@ -540,16 +594,17 @@ try {
     #verbs button { height: 38px; }
   }
   @media (min-width: 580px) and (max-width: 900px) and (max-height: 540px) {
-    #side:not(.collapsed) #side-head { flex-flow: row wrap; align-items: center; gap: 5px 12px; padding-block: 5px; }
-    #side-primary { flex: 1 1 295px; }
+    #side:not(.collapsed) #side-head { flex-flow: row wrap; align-items: center; gap: 4px 10px; padding-block: 5px; }
+    #side-primary { flex: 1 1 280px; }
     #side-head .utility-row { max-width: 100%; }
+    #side-head #input-mode { margin-inline-start: 0; }
     #side-tabs { padding-block: 3px; }
     #side-tabs button { min-height: 30px; }
   }
   @media (max-width: 400px) {
     #side-head { padding-inline: 8px; }
     #side-head .utility-row { gap: 4px; }
-    #player-rtt { min-width: 6.2ch; padding: 1px 5px; }
+    #player-rtt { min-width: 5.5ch; padding: 0 5px; }
     .side-identity { flex-wrap: wrap; gap: 2px 5px; }
     #conn-text { flex-basis: 100%; }
   }
@@ -691,23 +746,14 @@ try {
         <button class="icon-btn" id="btn-center-windows" type="button" disabled data-i18n-title="centerWindows" data-i18n-label="centerWindows">
           <svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="4.5" width="6" height="5" rx="1"/><path d="M7 1.5v1.5M7 11v1.5M1.5 7H3M11 7h1.5"/></svg>
         </button>
-        <button class="icon-btn" id="quick-mute" type="button" aria-pressed="false">
-          <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 6h3l4-3v10l-4-3H2zM12 6a3 3 0 0 1 0 4"/></svg>
-        </button>
         <button class="icon-btn" id="help-toggle" type="button" aria-haspopup="dialog" aria-controls="controls-help"
           aria-expanded="false" aria-keyshortcuts="F1" data-i18n-title="controlsHelp" data-i18n-label="controlsHelp">?</button>
         <button class="icon-btn" id="fullscreen" type="button">
           <svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M1 5V1h4M9 1h4v4M13 9v4H9M5 13H1V9"/></svg>
         </button>
-        <button class="icon-btn" id="side-toggle" type="button" aria-controls="side">
-          <svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><path d="m5 3 4 4-4 4"/></svg>
+        <button class="icon-btn" id="quick-mute" type="button" aria-pressed="false">
+          <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 6h3l4-3v10l-4-3H2zM12 6a3 3 0 0 1 0 4"/></svg>
         </button>
-      </div>
-      <div class="side-row utility-row">
-        <span id="player-metrics" role="img" tabindex="0" hidden></span>
-        <span id="player-rtt" class="latency" aria-hidden="true"></span>
-        <span id="input-mode" role="status"></span>
-        <button type="button" class="shell-btn" id="walk-toggle" aria-pressed="false" data-i18n-label="holdWalk" data-i18n-title="holdWalk">Alt</button>
         <button type="button" class="shell-btn" id="auth-account" hidden></button>
         <details id="player-settings">
           <summary class="shell-btn" data-i18n="playerSettings"></summary>
@@ -844,6 +890,18 @@ try {
             </div>
           </div>
         </details>
+        <button class="icon-btn" id="side-tools-more" type="button" aria-haspopup="menu" aria-expanded="false" data-i18n-title="moreTools" data-i18n-label="moreTools" hidden>
+          <svg width="14" height="14" viewBox="0 0 14 14" fill="currentColor" aria-hidden="true"><circle cx="2.6" cy="7" r="1.25"/><circle cx="7" cy="7" r="1.25"/><circle cx="11.4" cy="7" r="1.25"/></svg>
+        </button>
+        <button class="icon-btn" id="side-toggle" type="button" aria-controls="side">
+          <svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><path d="m5 3 4 4-4 4"/></svg>
+        </button>
+      </div>
+      <div class="side-row utility-row">
+        <span id="player-metrics" role="img" tabindex="0" hidden></span>
+        <span id="player-rtt" class="latency" aria-hidden="true"></span>
+        <span id="input-mode" role="status"></span>
+        <button type="button" class="shell-btn" id="walk-toggle" aria-pressed="false" data-i18n-label="holdWalk" data-i18n-title="holdWalk">Alt</button>
       </div>
       <div id="skin-action-row">
         <div id="skin-actions" class="skin-actions" role="toolbar"></div>
