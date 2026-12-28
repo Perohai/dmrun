@@ -96,6 +96,16 @@ class Context {
   createPanner() { return new Panner(); }
   createBiquadFilter() { const node = new Lowpass(); this.filters.push(node); return node; }
   createBufferSource() { const source = new Source(); this.sources.push(source); return source; }
+  createBuffer(channels, length, sampleRate) {
+    const data = Array.from({ length: channels }, () => new Float32Array(length));
+    return {
+      numberOfChannels: channels,
+      length,
+      sampleRate,
+      duration: length / sampleRate,
+      getChannelData: (c) => data[c],
+    };
+  }
   async decodeAudioData() { return { duration: 10, sampleRate: 48000 }; }
 }
 
@@ -718,4 +728,54 @@ test('stalled currentTime watchdog recreates AudioContext and restores active vo
   // Stopping all voices clears the watchdog timer.
   player.play({ file: '', channel: 0 });
   assert.equal(intervals.size, 0);
+});
+
+test('Standard MIDI (.mid/.midi and MThd magic bytes) decodes into WebAudio buffers with full spatial and queue support', async t => {
+  let decodeAudioDataCalls = 0;
+  class MidiTrackingContext extends Context {
+    async decodeAudioData(data) {
+      decodeAudioDataCalls++;
+      return super.decodeAudioData(data);
+    }
+  }
+  fakeAudio(t, MidiTrackingContext);
+
+  // Format-1 Harmonica Db6 MIDI matching real SS13 instrument files (with 20s EOT tail)
+  const t0 = [0x00, 0xff, 0x51, 0x03, 0x07, 0xa1, 0x20, 0x00, 0xc0, 0x16, 0xbc, 0x00, 0xff, 0x2f, 0x00];
+  const t1 = [0x0b, 0x90, 0x55, 0x64, 0x81, 0x0e, 0x80, 0x55, 0x00, 0xba, 0x67, 0xff, 0x2f, 0x00];
+  const midiBytes = new Uint8Array([
+    0x4d, 0x54, 0x68, 0x64, 0, 0, 0, 6, 0, 1, 0, 2, 0, 0xc0,
+    0x4d, 0x54, 0x72, 0x6b, 0, 0, 0, t0.length, ...t0,
+    0x4d, 0x54, 0x72, 0x6b, 0, 0, 0, t1.length, ...t1,
+  ]);
+
+  fetch.mock.mockImplementation(async () => new Response(midiBytes));
+  const player = new SoundPlayer(f => f);
+  player.play({
+    file: 'sound/runtime/instruments/harmonica/Db6.mid',
+    channel: 12,
+    volume: 85,
+    x: 2,
+    frequency: 1.25,
+  });
+  // Extensionless cached blob with MThd magic bytes also decodes via MIDI synth!
+  player.play({
+    file: 'cache/opaque_midi_asset',
+    channel: 13,
+    volume: 70,
+  });
+  await until(() => player.query().length === 2);
+
+  assert.equal(decodeAudioDataCalls, 0, 'MIDI files must synthesize directly without browser decodeAudioData');
+  const ctx = Context.last;
+  assert.equal(ctx.sources.length, 2);
+  const q12 = player.query().find(s => s.channel === 12);
+  const q13 = player.query().find(s => s.channel === 13);
+  assert.ok(q12 && q12.len > 0.3 && q12.len < 1.0, `unexpected MIDI len ${q12?.len}`);
+  assert.ok(q13 && q13.len > 0.4 && q13.len < 1.2, `unexpected magic-MIDI len ${q13?.len}`);
+  assert.equal(ctx.sources[0].playbackRate.value, 1.25);
+  assert.equal(ctx.sources[0].buffer.numberOfChannels, 2);
+  let peak = 0;
+  for (const s of ctx.sources[0].buffer.getChannelData(0)) peak = Math.max(peak, Math.abs(s));
+  assert.ok(peak > 0.15 && peak <= 1.0, `expected audible MIDI buffer peak, got ${peak}`);
 });

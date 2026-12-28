@@ -30,9 +30,9 @@ const MAX_SOUND_CACHE_ENTRIES: usize = 512;
 #[cfg(feature = "audio")]
 const MAX_PCM_COMPRESSED_BYTES: usize = 256 * 1024;
 /// Maximum decoded `f32` PCM buffer size cached per short SFX clip (2 MiB = 524,288 samples).
-#[cfg(feature = "audio")]
+#[cfg_attr(not(feature = "audio"), allow(dead_code))]
 const MAX_PCM_DECODED_BYTES: usize = 2 * 1024 * 1024;
-#[cfg(feature = "audio")]
+#[cfg_attr(not(feature = "audio"), allow(dead_code))]
 const MAX_PCM_DECODED_SAMPLES: usize = MAX_PCM_DECODED_BYTES / std::mem::size_of::<f32>();
 /// Bounded persistent on-disk audio cache budget (`<cache_dir>/dmrun-audio/`, 256 MiB).
 const MAX_AUDIO_DISK_CACHE_BYTES: u64 = 256 * 1024 * 1024;
@@ -1127,6 +1127,31 @@ impl rodio::Source for PcmClipSource {
     }
 }
 
+#[inline]
+fn is_standard_midi(file_key: &str, bytes: &[u8]) -> bool {
+    dmrun_client_core::midi::is_midi_path(file_key)
+        || dmrun_client_core::midi::is_midi_bytes(bytes)
+}
+
+/// Decode a Standard MIDI File (`.mid`/`.midi`) into a [`DecodedPcmClip`] via the shared
+/// pure-Rust General MIDI synthesizer in `dmrun-client-core`.
+fn decode_midi_pcm_clip(bytes: &[u8]) -> Result<DecodedPcmClip, String> {
+    let pcm = dmrun_client_core::midi::decode_midi_pcm(
+        bytes,
+        dmrun_client_core::audio_math::DEFAULT_SAMPLE_RATE,
+    )?;
+    let channels = pcm.channels.max(1);
+    let sample_rate = pcm.sample_rate.max(8_000);
+    let frames = pcm.samples.len() / usize::from(channels);
+    let duration_secs = frames as f64 / f64::from(sample_rate);
+    Ok(DecodedPcmClip {
+        samples: Arc::from(pcm.samples),
+        channels,
+        sample_rate,
+        duration_secs,
+    })
+}
+
 #[cfg(feature = "audio")]
 #[inline]
 fn is_ogg_audio(file_key: &str, bytes: &[u8]) -> bool {
@@ -1155,6 +1180,13 @@ fn decode_pcm_clip_if_short<T: AsRef<[u8]> + Send + Sync + 'static>(
     use rodio::Source;
     let raw_len = bytes.as_ref().len();
     if raw_len == 0 || raw_len > MAX_PCM_COMPRESSED_BYTES {
+        return Ok(None);
+    }
+    if dmrun_client_core::midi::is_midi_bytes(bytes.as_ref()) {
+        let clip = decode_midi_pcm_clip(bytes.as_ref())?;
+        if clip.samples.len() <= MAX_PCM_DECODED_SAMPLES && !clip.samples.is_empty() {
+            return Ok(Some(clip));
+        }
         return Ok(None);
     }
     let decoder = decode_rodio_safe(bytes)?;
@@ -1992,6 +2024,7 @@ struct PreparedRodioStream {
 enum PreparedAudio {
     Stream(PreparedRodioStream),
     Tracker(Box<ProTrackerSource>, f64),
+    Pcm(Arc<DecodedPcmClip>),
 }
 #[cfg(feature = "audio")]
 struct DecodedStreamReady {
@@ -2005,6 +2038,16 @@ fn prepare_fetched_entry(key: &str, bytes: Vec<u8>) -> Result<CachedSoundEntry, 
         return Err("empty audio resource".to_string());
     }
     let arc: Arc<[u8]> = Arc::from(bytes);
+    #[cfg(feature = "audio")]
+    if is_standard_midi(key, arc.as_ref()) {
+        if arc.len() <= MAX_PCM_COMPRESSED_BYTES {
+            let clip = decode_midi_pcm_clip(arc.as_ref())?;
+            if clip.samples.len() <= MAX_PCM_DECODED_SAMPLES && !clip.samples.is_empty() {
+                return Ok(CachedSoundEntry::Pcm(Arc::new(clip)));
+            }
+        }
+        return Ok(CachedSoundEntry::Raw(arc));
+    }
     #[cfg(feature = "audio")]
     if !is_protracker_mod(key) && arc.len() <= MAX_PCM_COMPRESSED_BYTES {
         match decode_pcm_clip_if_short(Arc::clone(&arc)) {
@@ -2742,6 +2785,9 @@ impl AudioHost {
                             }
                             self.play_protracker_module(&pending, *source, offset, mixer);
                         }
+                        PreparedAudio::Pcm(clip) => {
+                            self.attach_pcm_clip(&pending, clip, mixer);
+                        }
                     }
                 }
                 Err(err) => {
@@ -2887,6 +2933,16 @@ impl AudioHost {
         mixer: &AudioMixerConfig,
     ) {
         self.fetched_cues_played = self.fetched_cues_played.saturating_add(1);
+        self.attach_pcm_clip(pending, clip, mixer);
+    }
+
+    #[cfg(feature = "audio")]
+    fn attach_pcm_clip(
+        &mut self,
+        pending: &PendingSoundCue,
+        clip: Arc<DecodedPcmClip>,
+        mixer: &AudioMixerConfig,
+    ) {
         let file_name = pending.cue.file.as_deref().unwrap_or("");
         let file_key = normalize_sound_path(file_name);
         if clip.duration_secs > 0.0 {
@@ -2972,7 +3028,8 @@ impl AudioHost {
         let file_name = pending.cue.file.as_deref().unwrap_or("");
         let file_key = normalize_sound_path(file_name);
 
-        // Pure-Rust ProTracker `.mod` path works unconditionally for duration probing & audio playback.
+        // Pure-Rust ProTracker `.mod` & Standard MIDI `.mid`/`.midi` paths work unconditionally
+        // for duration probing & audio playback.
         #[cfg(not(feature = "audio"))]
         if is_protracker_mod(&file_key) {
             match ProTrackerModule::parse(bytes.as_ref()) {
@@ -2985,6 +3042,21 @@ impl AudioHost {
                 }
                 Err(e) => {
                     tracing::warn!("Failed parsing ProTracker MOD '{file_name}': {e}");
+                    return;
+                }
+            }
+        }
+        #[cfg(not(feature = "audio"))]
+        if is_standard_midi(&file_key, bytes.as_ref()) {
+            match decode_midi_pcm_clip(bytes.as_ref()) {
+                Ok(clip) => {
+                    if clip.duration_secs > 0.0 {
+                        self.register_known_duration(&file_key, clip.duration_secs, clip.sample_rate);
+                    }
+                    return;
+                }
+                Err(e) => {
+                    tracing::warn!("Failed decoding MIDI '{file_name}': {e}");
                     return;
                 }
             }
@@ -3022,6 +3094,9 @@ impl AudioHost {
                         }
                         PreparedAudio::Tracker(Box::new(tracker), offset)
                     })
+                } else if is_standard_midi(&key_owned, bytes.as_ref()) {
+                    decode_midi_pcm_clip(bytes.as_ref())
+                        .map(|clip| PreparedAudio::Pcm(Arc::new(clip)))
                 } else {
                     decode_rodio_safe(bytes)
                         .map(|mut decoder| {
@@ -3600,6 +3675,21 @@ impl AudioHost {
                 dsp_control: control,
             };
             self.dispatch_raw_stream_playback(&pending, bytes.into(), mixer);
+            return Ok(acoustics);
+        }
+        if is_standard_midi(&file_key, &bytes) {
+            let clip = Arc::new(
+                decode_midi_pcm_clip(&bytes)
+                    .map_err(|e| format!("failed to decode MIDI bytes: {e}"))?,
+            );
+            let pending = PendingSoundCue {
+                chan_id,
+                seq: *self.channel_seq.get(&chan_id).unwrap_or(&0),
+                cue: cue.clone(),
+                bus: classify_sound_bus(cue),
+                dsp_control: control,
+            };
+            self.attach_pcm_clip(&pending, clip, mixer);
             return Ok(acoustics);
         }
 
@@ -4749,5 +4839,92 @@ mod tests {
         assert_eq!(host.acoustic_grid().unwrap().cx, 10);
         let _ = host.handle_spatial_cue(&spatial, &mixer);
         assert_eq!(host.acoustic_grid().unwrap().cx, 20);
+    }
+
+    fn build_minimal_harmonica_midi() -> Vec<u8> {
+        // Format-1 MIDI mirroring real SS13 instrument files:
+        // Track 0: tempo 120 BPM + GM Program 22 (Harmonica) + 20s trailing EOT
+        // Track 1: NoteOn Db6 (85) vel=100 -> NoteOff after 142 ticks (~0.37s)
+        let t0: [u8; 38] = [
+            0x00, 0xFF, 0x58, 0x04, 0x04, 0x02, 0x18, 0x08,
+            0x00, 0xFF, 0x51, 0x03, 0x07, 0xA1, 0x20,
+            0x00, 0xFF, 0x03, 0x0B, b'T', b'e', b'm', b'p', b'o', b' ', b'T', b'r', b'a', b'c', b'k',
+            0x00, 0xC0, 0x16,
+            0xBC, 0x00, 0xFF, 0x2F, 0x00,
+        ];
+        let t1: [u8; 32] = [
+            0x00, 0xFF, 0x03, 0x0E, b'N', b'e', b'w', b' ', b'I', b'n', b's', b't', b'r', b'u', b'm', b'e', b'n', b't',
+            0x0B, 0x90, 0x55, 0x64,
+            0x81, 0x0E, 0x80, 0x55, 0x00,
+            0xBA, 0x67, 0xFF, 0x2F, 0x00,
+        ];
+        let mut out = Vec::new();
+        out.extend_from_slice(b"MThd");
+        out.extend_from_slice(&6u32.to_be_bytes());
+        out.extend_from_slice(&1u16.to_be_bytes());
+        out.extend_from_slice(&2u16.to_be_bytes());
+        out.extend_from_slice(&192u16.to_be_bytes());
+        out.extend_from_slice(b"MTrk");
+        out.extend_from_slice(&(t0.len() as u32).to_be_bytes());
+        out.extend_from_slice(&t0);
+        out.extend_from_slice(b"MTrk");
+        out.extend_from_slice(&(t1.len() as u32).to_be_bytes());
+        out.extend_from_slice(&t1);
+        out
+    }
+
+    #[test]
+    fn standard_midi_decodes_to_pcm_clip_and_integrates_with_audio_host() {
+        let midi_bytes = build_minimal_harmonica_midi();
+        assert!(is_standard_midi("sound/runtime/instruments/harmonica/Db6.mid", &[]));
+        assert!(is_standard_midi("cache/opaque_blob", &midi_bytes));
+        assert!(!is_standard_midi("sound/effects/beep.ogg", b"OggS\x00\x02"));
+
+        let clip = Arc::new(decode_midi_pcm_clip(&midi_bytes).expect("MIDI decodes to PCM clip"));
+        assert_eq!(clip.channels, 2);
+        assert_eq!(clip.sample_rate, 44_100);
+        assert!(
+            clip.duration_secs > 0.45 && clip.duration_secs < 1.2,
+            "trimmed duration should be ~0.55s, got {}s",
+            clip.duration_secs
+        );
+        assert!(
+            clip.samples.len() <= MAX_PCM_DECODED_SAMPLES,
+            "short MIDI clip must fit eager PCM cache budget"
+        );
+        let peak = clip.samples.iter().fold(0.0f32, |m, &s| m.max(s.abs()));
+        assert!(peak > 0.15 && peak <= 1.0, "unexpected MIDI PCM peak={peak}");
+
+        // Zero-copy PcmClipSource streams the decoded MIDI buffer identically to WAV/OGG clips.
+        let src = PcmClipSource::new(Arc::clone(&clip));
+        assert_eq!(src.count(), clip.samples.len());
+
+        // End-to-end AudioHost fetch dispatch registers duration & caches cleanly.
+        let mut host = AudioHost::with_disk_cache_dir(None, 0);
+        let mixer = AudioMixerConfig::default();
+        let cue = SoundCue {
+            file: Some("sound/runtime/instruments/harmonica/Db6.mid".into()),
+            channel: 15,
+            volume: 90.0,
+            ..Default::default()
+        };
+        host.handle_cue(&cue, &mixer);
+        let entry = prepare_fetched_entry(
+            "sound/runtime/instruments/harmonica/Db6.mid",
+            midi_bytes,
+        )
+        .expect("MIDI entry prepares");
+        let pending = PendingSoundCue {
+            chan_id: 15,
+            seq: host.channel_seq[&15],
+            cue: cue.clone(),
+            bus: AudioBus::Sfx,
+            dsp_control: Arc::clone(&host.channels[&15].dsp_control),
+        };
+        host.dispatch_cached_entry(&pending, entry, &mixer);
+        let q = host.query_active_channels();
+        assert_eq!(q.len(), 1);
+        assert_eq!(q[0].file, "sound/runtime/instruments/harmonica/Db6.mid");
+        assert!(q[0].len > 0.45 && q[0].len < 1.2, "SoundQuery len={}", q[0].len);
     }
 }

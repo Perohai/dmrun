@@ -9,6 +9,7 @@ import type { ViewMsg } from './protocol.js';
 // channel 0. SOUND_UPDATE changes a playing sound instead of starting one.
 
 import type { TrackerVoice } from './tracker.js';
+import { decodeMidiToAudioBuffer, isMidiBytes, isMidiPath } from './midi.js';
 import { resourceKey } from './server-path.js';
 
 export interface SoundCue {
@@ -565,6 +566,12 @@ export class SoundPlayer {
 
   /** Optional local clip cache. Only retain already received resources. */
   onResource?: (file:string, bytes:ArrayBuffer)=>void;
+  private decodeBuffer(ctx: AudioContext, file: string, data: ArrayBuffer): Promise<AudioBuffer> {
+    if (isMidiBytes(data) || isMidiPath(file)) {
+      return Promise.resolve().then(() => decodeMidiToAudioBuffer(ctx, data));
+    }
+    return ctx.decodeAudioData(data);
+  }
   private buffer(file: string): Promise<AudioBuffer | null> {
     const retry = this.retryAt.get(file);
     if (retry !== undefined) {
@@ -579,7 +586,7 @@ export class SoundPlayer {
         .then((r) => (r.ok ? r.arrayBuffer() : Promise.reject(new Error(String(r.status)))))
         .then(data => {
           this.onResource?.(file,data);
-          return (this.ctx ?? ctx).decodeAudioData(data);
+          return this.decodeBuffer(this.ctx ?? ctx, file, data);
         })
         .catch((e) => {
           if (this.buffers.get(file) === b) {
@@ -641,7 +648,7 @@ export class SoundPlayer {
     if (!isTracker(file)) {
       const data = await this.fetchBytes(file);
       if (!data) return null;
-      const buffer = await ctx.decodeAudioData(data);
+      const buffer = await this.decodeBuffer(ctx, file, data);
       return { seconds: buffer.duration, sampleRate: buffer.sampleRate };
     }
     const { loadTrackerWorklet, openTracker } = await import('./tracker.js');

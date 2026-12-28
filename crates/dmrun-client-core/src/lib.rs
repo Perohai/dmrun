@@ -40,6 +40,7 @@ pub mod glide;
 pub mod graphics_quality;
 mod grid;
 pub mod macro_rules;
+pub mod midi;
 pub mod prediction;
 pub mod replay_player;
 pub mod scene_math;
@@ -77,6 +78,10 @@ pub use macro_rules::{
     byond_key_to_move_dir, direction_command, lookup_macro_command, macro_lookup_candidates,
     normalize_byond_key_name, parse_macro_name, split_macro_command_lines, substitute_macro_command,
     substitute_macro_key,
+};
+pub use midi::{
+    DecodedMidiPcm, MAX_MIDI_DURATION_SECS, MIDI_DEFAULT_SAMPLE_RATE, decode_midi_pcm,
+    is_midi_bytes, is_midi_path,
 };
 pub use screen_loc::{
     TILE_SIZE_PX, format_click_screen_loc, format_click_screen_loc_with_tile,
