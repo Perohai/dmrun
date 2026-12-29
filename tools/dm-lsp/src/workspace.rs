@@ -857,6 +857,24 @@ impl WorkspaceIndex {
                         return Some(loc);
                     }
                 }
+                // Fallback for `var/<name>` or `var/<type>/<name>` declarations where
+                // `analyze_cursor` stripped `var/` into `/<...>/<name>`.
+                if let Some(leaf) = prefix.rsplit('/').next().filter(|s| !s.is_empty()) {
+                    if let Some(pr) = enclosing_proc {
+                        if let Some(local) = pr.locals.iter().find(|l| l.name == leaf) {
+                            if !local.location.is_builtins() {
+                                return self.to_lsp_location(local.location, leaf.len());
+                            }
+                        }
+                    }
+                    if !current_type.is_empty() {
+                        if let Some(ty) = self.tree.find(&current_type) {
+                            if let Some(loc) = self.resolve_member_definition(ty, leaf) {
+                                return Some(loc);
+                            }
+                        }
+                    }
+                }
                 None
             }
             CursorTarget::Member { receiver, member } => {
@@ -1013,10 +1031,21 @@ impl WorkspaceIndex {
         let ctx = analyze_cursor(line_str, col0 as usize)?;
 
         let markdown = match ctx {
-            CursorTarget::Path { prefix, full } => {
-                self.hover_path(&prefix, &current_type, overlays)
-                    .or_else(|| self.hover_path(&full, &current_type, overlays))?
-            }
+            CursorTarget::Path { prefix, full } => self
+                .hover_path(&prefix, &current_type, overlays)
+                .or_else(|| self.hover_path(&full, &current_type, overlays))
+                .or_else(|| {
+                    let leaf = prefix.rsplit('/').next().filter(|s| !s.is_empty())?;
+                    if let Some(local) =
+                        enclosing_proc.and_then(|pr| pr.locals.iter().find(|l| l.name == leaf))
+                    {
+                        return Some(self.format_local_hover(local, enclosing_proc.unwrap()));
+                    }
+                    (!current_type.is_empty())
+                        .then(|| self.tree.find(&current_type))
+                        .flatten()
+                        .and_then(|ty| self.hover_member(ty, leaf, overlays))
+                })?,
             CursorTarget::Member { receiver, member } => {
                 if let Some(recv_ty) = self.resolve_receiver_type(&receiver, &current_type, enclosing_proc) {
                     self.hover_member(recv_ty, &member, overlays)?

@@ -566,14 +566,23 @@ impl EngineSourceIndex {
         })
     }
 
+    /// Re-extract a snippet for an existing hit with a custom `max_lines` limit.
+    pub fn snippet_for_hit(&self, hit: &EngineSourceHit, max_lines: usize) -> String {
+        let start0 = (hit.line as usize).saturating_sub(1);
+        self.extract_block_snippet(&hit.file, start0, max_lines.clamp(5, 200))
+    }
+
     fn materialize_arm(&self, arm: &MatchArmHit, label: &str) -> EngineSourceHit {
-        // Automatically unwrap single-line delegation like `"animate" => self.native_animate(f, args)`.
+        // Automatically unwrap single-line delegation like `"animate" => self.native_animate(f, args)`,
+        // but avoid jumping to generic argument-parsing helpers like `parse_spatial_args`.
         if let Some(ref fn_name) = arm.delegated_fn {
-            if let Some(fdef) = self.fn_defs.get(fn_name) {
-                return self.materialize_fn(fdef, label);
+            if !fn_name.starts_with("parse_") {
+                if let Some(fdef) = self.fn_defs.get(fn_name) {
+                    return self.materialize_fn(fdef, label);
+                }
             }
         }
-        let snippet = self.extract_block_snippet(&arm.file, arm.line0, 16);
+        let snippet = self.extract_block_snippet(&arm.file, arm.line0, 24);
         EngineSourceHit {
             file: arm.file.clone(),
             rel_path: arm.rel_path.clone(),
@@ -584,7 +593,7 @@ impl EngineSourceIndex {
     }
 
     fn materialize_fn(&self, fdef: &FnDef, label: &str) -> EngineSourceHit {
-        let snippet = self.extract_block_snippet(&fdef.file, fdef.doc_start0, 18);
+        let snippet = self.extract_block_snippet(&fdef.file, fdef.doc_start0, 24);
         EngineSourceHit {
             file: fdef.file.clone(),
             rel_path: fdef.rel_path.clone(),
@@ -604,8 +613,10 @@ impl EngineSourceIndex {
 
         let mut collected: Vec<&str> = Vec::new();
         let mut brace_depth = 0i32;
+        let mut paren_depth = 0i32;
         let mut saw_open_brace = false;
         let mut truncated = false;
+        let is_fn_like = lines[start0].contains("fn ") || lines[start0].contains("struct ");
 
         for (offset, line) in lines[start0..].iter().enumerate() {
             if offset >= max_lines {
@@ -614,18 +625,23 @@ impl EngineSourceIndex {
             }
             collected.push(line.as_str());
             for ch in line.chars() {
-                if ch == '{' {
-                    brace_depth += 1;
-                    saw_open_brace = true;
-                } else if ch == '}' {
-                    brace_depth -= 1;
+                match ch {
+                    '{' => {
+                        brace_depth += 1;
+                        saw_open_brace = true;
+                    }
+                    '}' => brace_depth -= 1,
+                    '(' => paren_depth += 1,
+                    ')' => paren_depth -= 1,
+                    _ => {}
                 }
             }
             // Stop cleanly once the top-level arm/function block finishes.
             if saw_open_brace && brace_depth <= 0 {
                 break;
             }
-            if !saw_open_brace && line.trim_end().ends_with(',') {
+            // Single-expression match arm ends with `,` only when outside parens and not inside a `fn` header.
+            if !saw_open_brace && !is_fn_like && paren_depth <= 0 && line.trim_end().ends_with(',') {
                 break;
             }
         }

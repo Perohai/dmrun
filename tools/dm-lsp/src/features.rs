@@ -1412,8 +1412,11 @@ impl WorkspaceIndex {
             }
         }
 
-        // Case 2: cursor inside `icon_state = "foo"`
+        // Case 2: cursor inside `icon_state = "foo"` (skip dynamic interpolated strings like "[base_state]_open")
         if let Some(state_name) = icon_state_string_at(line_str, byte_col) {
+            if state_name.contains('[') {
+                return None;
+            }
             let (current_type, _) = self.enclosing_type_at(path, line0 + 1, &text);
             if !current_type.is_empty() {
                 if let Some(ty) = self.tree.find(&current_type) {
@@ -2211,6 +2214,32 @@ fn scan_code_spans(line: &str, in_block_comment: &mut bool) -> Vec<(usize, usize
             while i < len {
                 if bytes[i] == b'\\' {
                     i += 2;
+                    continue;
+                }
+                // DM string interpolation: `"hello [var_name]"` contains live code inside `[...]`.
+                if quote == b'"' && bytes[i] == b'[' {
+                    let interp_start = i + 1;
+                    let mut depth = 1usize;
+                    i += 1;
+                    while i < len && depth > 0 {
+                        if bytes[i] == b'\\' {
+                            i += 2;
+                            continue;
+                        }
+                        if bytes[i] == b'[' {
+                            depth += 1;
+                        } else if bytes[i] == b']' {
+                            depth -= 1;
+                            if depth == 0 {
+                                if interp_start < i {
+                                    spans.push((interp_start, i));
+                                }
+                                i += 1;
+                                break;
+                            }
+                        }
+                        i += 1;
+                    }
                     continue;
                 }
                 if bytes[i] == quote {

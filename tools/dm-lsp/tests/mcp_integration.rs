@@ -592,3 +592,94 @@ fn mcp_live_world_dispatches_vv_and_profiler_endpoints() {
         50
     );
 }
+
+#[test]
+fn mcp_agent_friction_regressions_interpolation_symbol_hint_and_dm_literal_coercion() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().to_path_buf();
+    std::fs::write(ws.join("world.dme"), "#include \"door.dm\"\n").unwrap();
+    std::fs::write(
+        ws.join("door.dm"),
+        concat!(
+            "/obj/door\n",
+            "\tvar/base_state = \"airlock\"\n",
+            "\tproc/open_door()\n",
+            "\t\ticon_state = \"[base_state]_open\"\n",
+            "/obj/door/command\n",
+            "\tbase_state = \"cmd\"\n",
+        ),
+    )
+    .unwrap();
+
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .canonicalize()
+        .unwrap();
+
+    let responses = run_mcp_exchange(
+        McpConfig {
+            workspace_root: Some(ws.clone()),
+            engine_source_path: Some(repo_root),
+            ..Default::default()
+        },
+        &[
+            // 1. Inspect `/obj/door/command` passing column=1 (leading `/`) -> must auto-snap to `command`!
+            call_tool(1, "dm_inspect_position", json!({ "file": "door.dm", "line": 5, "column": 1 })),
+            // 2. Inspect `var/base_state` declaration using `symbol` (no column!) -> must resolve hover!
+            call_tool(2, "dm_inspect_position", json!({ "file": "door.dm", "line": 2, "symbol": "base_state" })),
+            // 3. References to `base_state` must include string interpolation `"[base_state]_open"` on line 4!
+            call_tool(3, "dm_references", json!({ "file": "door.dm", "line": 2, "symbol": "base_state" })),
+            // 4. Rename `base_state` -> `prefix_state` must also update line 4 interpolation!
+            call_tool(
+                4,
+                "dm_rename",
+                json!({ "file": "door.dm", "line": 2, "symbol": "base_state", "new_name": "prefix_state", "dry_run": false }),
+            ),
+            // 5. Engine source lookup for `view` must not truncate at 4 lines of `parse_spatial_args`!
+            call_tool(5, "dm_engine_source", json!({ "kind": "proc", "name": "view", "max_lines": 40 })),
+        ],
+    );
+
+    for (i, r) in responses.iter().enumerate() {
+        assert_eq!(r["result"]["isError"], false, "step {} failed: {}", i + 1, r);
+    }
+    assert!(
+        responses[0]["result"]["structuredContent"]["hover"]
+            .as_str()
+            .unwrap_or("")
+            .contains("/obj/door/command"),
+        "leading `/` did not snap to leaf type: {}",
+        responses[0]
+    );
+    assert!(
+        responses[1]["result"]["structuredContent"]["hover"]
+            .as_str()
+            .unwrap_or("")
+            .contains("base_state"),
+        "var/ declaration inspect failed: {}",
+        responses[1]
+    );
+    let ref_lines: Vec<u64> = responses[2]["result"]["structuredContent"]["references"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|r| r["line"].as_u64())
+        .collect();
+    assert!(
+        ref_lines.contains(&2) && ref_lines.contains(&4) && ref_lines.contains(&6),
+        "expected references on lines 2, 4 (interpolation), and 6; got {:?}",
+        ref_lines
+    );
+    let updated = std::fs::read_to_string(ws.join("door.dm")).unwrap();
+    assert!(
+        updated.contains("\"[prefix_state]_open\""),
+        "dm_rename missed string interpolation:\n{updated}"
+    );
+    let view_snippet = responses[4]["result"]["structuredContent"]["snippet"]
+        .as_str()
+        .unwrap_or("");
+    assert!(
+        view_snippet.lines().count() >= 6,
+        "engine_source snippet unexpectedly truncated:\n{view_snippet}"
+    );
+}
