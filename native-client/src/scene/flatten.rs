@@ -873,10 +873,18 @@ pub fn flatten_atom_with_side_map_glide_alpha(
                 !open_group && !locked_side_y && capp.y.unwrap_or(0.0).abs() >= 32.0;
             let child_locked_side_y =
                 !detached && !multi_tile_offset && (locked_side_y || keep_together);
+            // The server tags movables projected through a turf with gs.
+            // Their overlays move with them, not with the stationary turf.
+            // Screen submaps handle glide against their own anchors.
+            let child_id = if abs.is_none() && capp.gs.is_some() {
+                capp.vi.filter(|&vi| vi != 0).unwrap_or(id)
+            } else {
+                id
+            };
             walk(
                 capp,
                 atom_id,
-                id,
+                child_id,
                 tx,
                 ty,
                 base_layer,
