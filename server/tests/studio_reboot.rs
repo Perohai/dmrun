@@ -1,9 +1,26 @@
 //! Real Studio child on loopback. In particular Windows must not leave the
 //! second generation serving without a parent handle and control pipe.
 use dmrun_studio::operator::{store::CreateInstanceRequest, OperatorManager};
+use std::collections::HashSet;
 use std::net::TcpListener;
-use std::sync::{atomic::AtomicBool, Arc};
+use std::sync::{atomic::AtomicBool, Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
+
+fn alloc_unique_port() -> u16 {
+    static USED: OnceLock<Mutex<HashSet<u16>>> = OnceLock::new();
+    let used = USED.get_or_init(|| Mutex::new(HashSet::new()));
+    for _ in 0..64 {
+        let port = TcpListener::bind(("127.0.0.1", 0))
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        if used.lock().unwrap().insert(port) {
+            return port;
+        }
+    }
+    panic!("failed to allocate unique loopback test port");
+}
 
 struct Shutdown(Arc<OperatorManager>);
 
@@ -17,11 +34,7 @@ fn fixture(root: &std::path::Path, program: &str) -> Shutdown {
     let world = root.join("game");
     std::fs::create_dir(&world).unwrap();
     std::fs::write(world.join("round.dme"), program).unwrap();
-    let port = TcpListener::bind(("127.0.0.1", 0))
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+    let port = alloc_unique_port();
     let op = OperatorManager::new(
         root.join("studio"),
         Some(env!("CARGO_BIN_EXE_dmrun").into()),
@@ -414,11 +427,7 @@ fn arm_staged_engine_upgrades_refreshes_pending_plan_to_latest_staged_binary() {
         std::fs::rename(&tmp, &active_link).unwrap();
     };
 
-    let port = TcpListener::bind(("127.0.0.1", 0))
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+    let port = alloc_unique_port();
     let op = OperatorManager::new(
         root.path().join("studio"),
         Some(active_link.join("dmrun")),

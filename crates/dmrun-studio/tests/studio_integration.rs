@@ -936,9 +936,9 @@ fn developer_toolchain_repro_admin_proxy_atelier_hook_and_spa_hosting() {
     let (st, ctype, _) = http_raw("GET", &format!("{abase}/app.js"), &[], None);
     assert_eq!(st, 200);
     assert!(ctype.contains("javascript"));
-    let (st, ctype, _) = http_raw("GET", &format!("{abase}/assets/hero-orbital-blueprint.png"), &[], None);
+    let (st, ctype, _) = http_raw("GET", &format!("{abase}/assets/dmrun-studio-mark.svg"), &[], None);
     assert_eq!(st, 200);
-    assert!(ctype.contains("image/png"));
+    assert!(ctype.contains("image/svg+xml"));
 
     // Real DMI inspection over HTTP against repo's `tests/native/live_qa_world/sprites.dmi`.
     let (st, tree) = http_json(
