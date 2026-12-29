@@ -5,7 +5,7 @@
   "license": "MIT",
   "type": "module",
   "bin": {
-    "dmrun-mcp": "./bin/dmrun-mcp.mjs"
+    "dmrun-mcp": "bin/dmrun-mcp.mjs"
   },
   "files": [
     "bin/",
@@ -16,7 +16,7 @@
   },
   "repository": {
     "type": "git",
-    "url": "https://github.com/sernseek/dmrun.git",
+    "url": "git+https://github.com/sernseek/dmrun.git",
     "directory": "tools/dmrun-mcp"
   },
   "homepage": "https://dmrun.org",

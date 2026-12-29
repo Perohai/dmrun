@@ -20,6 +20,11 @@ on:
         required: false
         default: false
         type: boolean
+      publish_npm:
+        description: 'Publish @dmrun/mcp launcher to npm (requires NPM_TOKEN secret)'
+        required: false
+        default: false
+        type: boolean
       republish_tag:
         description: 'Skip building and republish existing VSIXs from a GitHub Release tag (e.g. vscode-v0.1.0)'
         required: false
@@ -401,7 +406,7 @@ jobs:
           done
 
       - name: Publish @dmrun/mcp to npm
-        if: github.event_name == 'push' || inputs.publish_marketplace == true
+        if: github.event_name == 'push' || inputs.publish_marketplace == true || inputs.publish_npm == true
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
@@ -428,5 +433,5 @@ jobs:
             exit 0
           fi
           printf '//registry.npmjs.org/:_authToken=%s\n' "${NODE_AUTH_TOKEN}" > "${RUNNER_TEMP}/.npmrc"
-          NPM_CONFIG_USERCONFIG="${RUNNER_TEMP}/.npmrc" npm publish ./tools/dmrun-mcp --access public
+          (cd tools/dmrun-mcp && NPM_CONFIG_USERCONFIG="${RUNNER_TEMP}/.npmrc" npm publish --access public)
           rm -f "${RUNNER_TEMP}/.npmrc"
