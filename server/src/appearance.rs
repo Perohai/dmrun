@@ -1629,10 +1629,12 @@ impl Vm {
                     Some(Value::Num(n)) => Some(*n),
                     _ => None,
                 };
-                let flags = match vis {
-                    Some(v) if !v.from_turf => num(sym::VIS_FLAGS).unwrap_or(0.0) as i32,
-                    _ => 0,
-                };
+                let flags = vis.map_or(0, |v| {
+                    let flags = num(sym::VIS_FLAGS).unwrap_or(0.0) as i32;
+                    // Movables on a projected turf can inherit the visual holder's
+                    // plane even when the turf itself uses a different plane.
+                    if v.from_turf { flags & VIS_INHERIT_PLANE } else { flags }
+                });
                 let mut plane = match flags & VIS_INHERIT_PLANE {
                     0 => num(sym::PLANE).unwrap_or(FLOAT_PLANE),
                     _ => vis.map_or(FLOAT_PLANE, |p| p.plane),
