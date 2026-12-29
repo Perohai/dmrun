@@ -146,12 +146,12 @@ use webkit2gtk::{
     HitTestResultExt, LoadEvent, NavigationPolicyDecision, NavigationPolicyDecisionExt,
     PolicyDecisionExt, PolicyDecisionType, ResponsePolicyDecision, ResponsePolicyDecisionExt,
     SettingsExt, URIRequestExt, URIResponseExt, WebContext, WebProcessTerminationReason, WebView,
-    WebViewExt, WebsiteDataManager,
+    WebViewExt, WebsiteDataManager, WindowPropertiesExt,
 };
 
 use super::{
     NativeWebViewConfig, NativeWebViewEvent, StageViewportRect, WindowResizeEdge,
-    default_user_data_dir,
+    default_user_data_dir, is_allowed_popout_uri,
 };
 
 /// GLib priority for `LinuxWakeSchedule::ImmediateIdle` (uncapped `vsync = false, max_fps = 0`).
@@ -601,6 +601,7 @@ struct LinuxGtkInner {
     canvas: gtk::DrawingArea,
     webview: WebView,
     allowed_origin: Option<String>,
+    popout_windows: Vec<gtk::glib::WeakRef<gtk::Window>>,
     frame: FrameSlot,
     wayland: Option<super::linux_wayland::WaylandSubsurfaceHost>,
     wayland_revealed: bool,
@@ -1219,11 +1220,17 @@ impl LinuxGtkHostHandle {
 
     /// Request graceful exit of the GTK main loop.
     pub fn request_quit(&self) {
-        let win = {
+        let (win, popouts) = {
             let mut inner = self.inner.borrow_mut();
             inner.quit_requested = true;
-            inner.window.clone()
+            let popouts = std::mem::take(&mut inner.popout_windows);
+            (inner.window.clone(), popouts)
         };
+        for weak in popouts {
+            if let Some(child_win) = weak.upgrade() {
+                child_win.close();
+            }
+        }
         win.hide();
         gtk::main_quit();
     }
@@ -1311,7 +1318,7 @@ impl LinuxGtkOverlayHost {
             }
         }
         apply_webkit_hw_accel_settings(&webview, config.transparent);
-        harden_webkit_webview(&webview, config.enable_devtools);
+        harden_webkit_webview_inner(&webview, config.enable_devtools, true);
 
         if config.transparent {
             overlay.add_overlay(&webview);
@@ -1331,6 +1338,7 @@ impl LinuxGtkOverlayHost {
             canvas: canvas.clone(),
             webview: webview.clone(),
             allowed_origin,
+            popout_windows: Vec::new(),
             frame: FrameSlot::default(),
             wayland: None,
             wayland_revealed: false,
@@ -1473,91 +1481,93 @@ impl LinuxGtkOverlayHost {
             gtk::glib::Propagation::Proceed
         });
 
-        // Block new-window popups, any non-loopback navigation (main frame or subframe), and any
-        // cross-port main-frame navigation while allowing cross-port loopback subframes such as
-        // World Studio's split-pane Live Mapping preview (`http://127.0.0.1:<live_port>`).
-        let inner_policy = Rc::clone(&inner);
-        webview.connect_decide_policy(move |_wv, decision, decision_type| match decision_type {
-            PolicyDecisionType::NewWindowAction => {
-                decision.ignore();
-                true
-            }
-            PolicyDecisionType::NavigationAction => {
-                if let Some(nav) = decision.dynamic_cast_ref::<NavigationPolicyDecision>() {
-                    if let Some(mut action) = nav.navigation_action() {
-                        let uri = action
-                            .request()
-                            .and_then(|req| req.uri())
-                            .map(|u| u.to_string());
-                        let frame_name = action.frame_name().map(|f| f.to_string());
-                        if let Some(uri) = uri {
-                            let allowed_origin = inner_policy.borrow().allowed_origin.clone();
-                            // If WebKit reports an explicit target frame name, apply the
-                            // frame-aware check directly. When `frame_name` is `None`, WebKitGTK
-                            // 4.1 cannot distinguish `<iframe src=...>` loads from main-frame
-                            // navigations at `NavigationAction` time (both have `frame_name ==
-                            // None`), so block all non-loopback URIs immediately here and enforce
-                            // exact main-frame origin matching in `PolicyDecisionType::Response`
-                            // via `is_main_frame_main_resource()`.
-                            let allowed = if frame_name.is_some() {
-                                is_allowed_navigation_uri_for_frame(
-                                    &uri,
-                                    allowed_origin.as_deref(),
-                                    frame_name.as_deref(),
-                                )
-                            } else {
-                                is_allowed_subframe_navigation_uri(&uri)
-                            };
-                            if !allowed {
-                                tracing::warn!("Blocked non-loopback WebKitGTK navigation: {uri}");
-                                decision.ignore();
-                                return true;
-                            }
-                        }
-                    }
-                }
-                false
-            }
-            PolicyDecisionType::Response => {
-                if let Some(resp) = decision.dynamic_cast_ref::<ResponsePolicyDecision>() {
-                    let is_main_frame = resp.is_main_frame_main_resource();
-                    let allowed_origin = inner_policy.borrow().allowed_origin.clone();
-                    let req_uri = resp
-                        .request()
-                        .and_then(|req| req.uri())
-                        .map(|u| u.to_string());
-                    let resp_uri = resp.response().and_then(|r| r.uri()).map(|u| u.to_string());
-                    for uri in req_uri.into_iter().chain(resp_uri) {
-                        if !is_allowed_response_uri(&uri, allowed_origin.as_deref(), is_main_frame)
-                        {
-                            tracing::warn!(
-                                "Blocked disallowed WebKitGTK {} response: {uri}",
-                                if is_main_frame {
-                                    "main-frame"
-                                } else {
-                                    "subframe"
-                                }
-                            );
-                            decision.ignore();
-                            return true;
-                        }
-                    }
-                }
-                false
-            }
-            _ => false,
-        });
+        // Allow gated same-origin / `about:blank` pop-outs for detaching TGUI/browse windows
+        // onto a second monitor, while blocking all external popups, any non-loopback navigation
+        // (main frame or subframe), and any cross-port main-frame navigation.
+        attach_webkit_origin_policy(&webview, &inner, true);
 
-        let inner_fail = Rc::clone(&inner);
-        webview.connect_load_failed(move |_wv, _ev, failing_uri, _err| {
-            let allowed_origin = inner_fail.borrow().allowed_origin.clone();
-            if !is_allowed_navigation_uri(failing_uri, allowed_origin.as_deref()) {
-                tracing::warn!(
-                    "Suppressed WebKitGTK error page for disallowed main-frame URI: {failing_uri}"
-                );
-                return true;
+        let inner_create = Rc::clone(&inner);
+        let child_enable_devtools = config.enable_devtools;
+        webview.connect_create(move |parent_wv, nav_action| {
+            let uri = nav_action
+                .request()
+                .and_then(|req| req.uri())
+                .map(|u| u.to_string())
+                .unwrap_or_default();
+            let allowed_origin = inner_create.borrow().allowed_origin.clone();
+            if !is_allowed_popout_uri(&uri, allowed_origin.as_deref()) {
+                tracing::warn!("Blocked disallowed WebKitGTK popup WebView creation: {uri}");
+                return None;
             }
-            false
+            tracing::info!("Creating native GTK pop-out window: {uri}");
+            let child_wv = WebView::with_related_view(parent_wv);
+            child_wv.set_hexpand(true);
+            child_wv.set_vexpand(true);
+            child_wv.set_background_color(&gtk::gdk::RGBA::new(0.063, 0.071, 0.098, 1.0));
+            if let Some(settings) = WebViewExt::settings(&child_wv) {
+                settings.set_enable_javascript(true);
+                settings.set_enable_javascript_markup(true);
+                settings.set_enable_developer_extras(child_enable_devtools);
+                settings.set_media_playback_requires_user_gesture(false);
+                settings.set_enable_back_forward_navigation_gestures(false);
+                if child_enable_devtools {
+                    settings.set_enable_write_console_messages_to_stdout(true);
+                }
+            }
+            apply_webkit_hw_accel_settings(&child_wv, false);
+            harden_webkit_webview(&child_wv, child_enable_devtools);
+            attach_webkit_origin_policy(&child_wv, &inner_create, false);
+
+            let child_win = gtk::Window::new(gtk::WindowType::Toplevel);
+            child_win.set_decorated(true);
+            child_win.set_resizable(true);
+            child_win.set_title("DMRun");
+            let (init_w, init_h) = clamp_popout_window_size(
+                child_wv
+                    .window_properties()
+                    .map(|props| {
+                        let g = props.geometry();
+                        (g.width(), g.height())
+                    })
+                    .unwrap_or((820, 620)),
+            );
+            child_win.set_default_size(init_w, init_h);
+            child_win.add(&child_wv);
+
+            let win_for_title = child_win.clone();
+            child_wv.connect_title_notify(move |wv| {
+                if let Some(title) = wv.title() {
+                    let trimmed = title.trim();
+                    if !trimmed.is_empty() {
+                        win_for_title.set_title(trimmed);
+                    }
+                }
+            });
+
+            let win_for_show = child_win.clone();
+            child_wv.connect_ready_to_show(move |wv| {
+                if let Some(props) = wv.window_properties() {
+                    let g = props.geometry();
+                    if g.width() > 0 && g.height() > 0 {
+                        let (w, h) = clamp_popout_window_size((g.width(), g.height()));
+                        win_for_show.resize(w, h);
+                    }
+                }
+                win_for_show.show_all();
+            });
+
+            let win_for_close = child_win.clone();
+            child_wv.connect_close(move |_| {
+                win_for_close.close();
+            });
+
+            {
+                let mut guard = inner_create.borrow_mut();
+                guard.popout_windows.retain(|w| w.upgrade().is_some());
+                guard.popout_windows.push(child_win.downgrade());
+            }
+
+            Some(child_wv.upcast::<gtk::Widget>())
         });
 
         // Auto-recover if WebKitWebProcess crashes (e.g. driver / GStreamer / OOM) so the
@@ -1701,6 +1711,20 @@ impl LinuxGtkOverlayHost {
         window.connect_delete_event(move |_, _| {
             inner_close.borrow_mut().close_requested = true;
             gtk::glib::Propagation::Stop
+        });
+
+        let inner_destroy = Rc::clone(&inner);
+        window.connect_destroy(move |_| {
+            let popouts = if let Ok(mut guard) = inner_destroy.try_borrow_mut() {
+                std::mem::take(&mut guard.popout_windows)
+            } else {
+                Vec::new()
+            };
+            for weak in popouts {
+                if let Some(child_win) = weak.upgrade() {
+                    child_win.close();
+                }
+            }
         });
 
         let inner_unmap = Rc::clone(&inner);
@@ -2083,12 +2107,131 @@ impl LinuxGtkOverlayHost {
     }
 }
 
+fn clamp_popout_window_size((w, h): (i32, i32)) -> (i32, i32) {
+    let width = if w > 0 { w.clamp(320, 1920) } else { 820 };
+    let height = if h > 0 { h.clamp(220, 1200) } else { 620 };
+    (width, height)
+}
+
+fn attach_webkit_origin_policy(
+    webview: &WebView,
+    inner: &Rc<RefCell<LinuxGtkInner>>,
+    allow_popouts: bool,
+) {
+    let inner_policy = Rc::clone(inner);
+    webview.connect_decide_policy(move |_wv, decision, decision_type| match decision_type {
+        PolicyDecisionType::NewWindowAction => {
+            if allow_popouts {
+                if let Some(nav) = decision.dynamic_cast_ref::<NavigationPolicyDecision>() {
+                    let uri = nav
+                        .navigation_action()
+                        .and_then(|action| action.request())
+                        .and_then(|req| req.uri())
+                        .map(|u| u.to_string())
+                        .unwrap_or_default();
+                    let allowed_origin = inner_policy.borrow().allowed_origin.clone();
+                    if is_allowed_popout_uri(&uri, allowed_origin.as_deref()) {
+                        decision.use_();
+                        return true;
+                    }
+                    tracing::warn!("Blocked disallowed WebKitGTK new-window popup: {uri}");
+                }
+            }
+            decision.ignore();
+            true
+        }
+        PolicyDecisionType::NavigationAction => {
+            if let Some(nav) = decision.dynamic_cast_ref::<NavigationPolicyDecision>() {
+                if let Some(mut action) = nav.navigation_action() {
+                    let uri = action
+                        .request()
+                        .and_then(|req| req.uri())
+                        .map(|u| u.to_string());
+                    let frame_name = action.frame_name().map(|f| f.to_string());
+                    if let Some(uri) = uri {
+                        let allowed_origin = inner_policy.borrow().allowed_origin.clone();
+                        // If WebKit reports an explicit target frame name, apply the
+                        // frame-aware check directly. When `frame_name` is `None`, WebKitGTK
+                        // 4.1 cannot distinguish `<iframe src=...>` loads from main-frame
+                        // navigations at `NavigationAction` time (both have `frame_name ==
+                        // None`), so block all non-loopback URIs immediately here and enforce
+                        // exact main-frame origin matching in `PolicyDecisionType::Response`
+                        // via `is_main_frame_main_resource()`.
+                        let allowed = if frame_name.is_some() {
+                            is_allowed_navigation_uri_for_frame(
+                                &uri,
+                                allowed_origin.as_deref(),
+                                frame_name.as_deref(),
+                            )
+                        } else {
+                            is_allowed_subframe_navigation_uri(&uri)
+                        };
+                        if !allowed {
+                            tracing::warn!("Blocked non-loopback WebKitGTK navigation: {uri}");
+                            decision.ignore();
+                            return true;
+                        }
+                    }
+                }
+            }
+            false
+        }
+        PolicyDecisionType::Response => {
+            if let Some(resp) = decision.dynamic_cast_ref::<ResponsePolicyDecision>() {
+                let is_main_frame = resp.is_main_frame_main_resource();
+                let allowed_origin = inner_policy.borrow().allowed_origin.clone();
+                let req_uri = resp
+                    .request()
+                    .and_then(|req| req.uri())
+                    .map(|u| u.to_string());
+                let resp_uri = resp.response().and_then(|r| r.uri()).map(|u| u.to_string());
+                for uri in req_uri.into_iter().chain(resp_uri) {
+                    if !is_allowed_response_uri(&uri, allowed_origin.as_deref(), is_main_frame) {
+                        tracing::warn!(
+                            "Blocked disallowed WebKitGTK {} response: {uri}",
+                            if is_main_frame {
+                                "main-frame"
+                            } else {
+                                "subframe"
+                            }
+                        );
+                        decision.ignore();
+                        return true;
+                    }
+                }
+            }
+            false
+        }
+        _ => false,
+    });
+
+    let inner_fail = Rc::clone(inner);
+    webview.connect_load_failed(move |_wv, _ev, failing_uri, _err| {
+        let allowed_origin = inner_fail.borrow().allowed_origin.clone();
+        if !is_allowed_navigation_uri(failing_uri, allowed_origin.as_deref()) {
+            tracing::warn!(
+                "Suppressed WebKitGTK error page for disallowed main-frame URI: {failing_uri}"
+            );
+            return true;
+        }
+        false
+    });
+}
+
 /// Apply standard native-game hardening guards to any WebKitGTK `WebView` (used by both the
 /// single-WebView `LinuxGtkOverlayHost` and `wry`-backed companion windows).
 pub fn harden_webkit_webview(webview: &WebView, enable_devtools: bool) {
+    harden_webkit_webview_inner(webview, enable_devtools, false);
+}
+
+fn harden_webkit_webview_inner(
+    webview: &WebView,
+    enable_devtools: bool,
+    allow_gated_popouts: bool,
+) {
     if let Some(settings) = WebViewExt::settings(webview) {
         settings.set_enable_caret_browsing(false);
-        settings.set_javascript_can_open_windows_automatically(false);
+        settings.set_javascript_can_open_windows_automatically(allow_gated_popouts);
         settings.set_enable_page_cache(false);
         settings.set_enable_hyperlink_auditing(false);
     }
@@ -2127,9 +2270,11 @@ pub fn harden_webkit_webview(webview: &WebView, enable_devtools: bool) {
         kept_count == 0
     });
 
-    // Block native print dialog and popup WebView creation.
+    // Block native print dialog (and popup WebView creation unless caller installs a gated handler).
     webview.connect_print(|_, _| true);
-    webview.connect_create(|_, _| None);
+    if !allow_gated_popouts {
+        webview.connect_create(|_, _| None);
+    }
 
     // Pin WebView zoom level to 1.0 (Ctrl+Wheel is allowed through to DOM so TGUI iframes
     // can run per-window CSS zoom while `native-shell.ts` prevents zoom on shell chrome).

@@ -1,0 +1,725 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import vm from 'node:vm';
+import { JSDOM, VirtualConsole } from 'jsdom';
+import { isDragZonePayload, prepareDocument } from '../dist/browse.js';
+import {
+  POPOUT_HEADER_HEIGHT,
+  WindowOutputReplayBuffer,
+  canPopOutWindow,
+  computePopOutGeometry,
+  formatPopOutFeatures,
+  safePopupWindowName,
+} from '../dist/window-popout.js';
+import { NativeShell } from '../dist/native-shell.js';
+import { InGameShellController, WebGameHostAdapter } from '../dist/ingame-shell.js';
+import { bindChatHistory } from '../dist/command-panel.js';
+import { setLocale, text } from '../dist/shell.js';
+
+function createMockPopupDom(opener, width = 640, height = 520) {
+  const popDom = new JSDOM('<!doctype html><html><head></head><body></body></html>', {
+    url: 'http://127.0.0.1:45123/about-blank',
+    virtualConsole: new VirtualConsole(),
+  });
+  const popWin = popDom.window;
+  let closed = false;
+  const postedToFrame = [];
+
+  Object.defineProperty(popWin, 'opener', { value: opener, configurable: true });
+  Object.defineProperty(popWin, 'closed', { get: () => closed, configurable: true });
+  Object.defineProperty(popWin, 'innerWidth', { value: width, writable: true, configurable: true });
+  Object.defineProperty(popWin, 'innerHeight', { value: height, writable: true, configurable: true });
+  Object.defineProperty(popWin, 'outerWidth', { value: width + 16, writable: true, configurable: true });
+  Object.defineProperty(popWin, 'outerHeight', { value: height + 38, writable: true, configurable: true });
+  Object.defineProperty(popWin, 'screenX', { value: 1960, writable: true, configurable: true });
+  Object.defineProperty(popWin, 'screenY', { value: 120, writable: true, configurable: true });
+
+  let focused = 0;
+  popWin.focus = () => { focused++; };
+  popWin.close = () => {
+    if (closed) return;
+    closed = true;
+    popWin.dispatchEvent(new popWin.Event('beforeunload'));
+    popDom.window.close();
+  };
+
+  // Capture messages sent to the popup's iframe (either directly or via relay).
+  const origCreateElement = popWin.document.createElement.bind(popWin.document);
+  popWin.document.createElement = (tag, opts) => {
+    const el = origCreateElement(tag, opts);
+    if (String(tag).toLowerCase() === 'iframe') {
+      const fakeContentWindow = {
+        postMessage: (msg) => postedToFrame.push({ frame: el, msg }),
+        focus: () => {},
+      };
+      Object.defineProperty(el, 'contentWindow', {
+        value: fakeContentWindow,
+        configurable: true,
+      });
+    }
+    return el;
+  };
+
+  return {
+    popDom,
+    popWin,
+    postedToFrame,
+    get focusedCount() { return focused; },
+    isClosed() { return closed; },
+    emitFromFrame(data) {
+      const frame = popWin.document.getElementById('dmrun-popout-frame');
+      const ev = new popWin.MessageEvent('message', {
+        data,
+        source: frame.contentWindow,
+      });
+      popWin.dispatchEvent(ev);
+    },
+    simulateUserOsClose() {
+      if (closed) return;
+      closed = true;
+      popWin.dispatchEvent(new popWin.Event('beforeunload'));
+      popDom.window.close();
+    },
+  };
+}
+
+function installNativeShellDom(t) {
+  const html = readFileSync(new URL('../src/native-shell.html', import.meta.url), 'utf8');
+  const dom = new JSDOM(html, {
+    url: 'http://127.0.0.1:45123/native-shell.html?token=test',
+    virtualConsole: new VirtualConsole(),
+  });
+  const { window } = dom;
+  const { document } = window;
+  globalThis.__DMRUN_NATIVE_SHELL_NO_AUTO_BOOT__ = true;
+  const prevGlobals = {
+    window: globalThis.window,
+    document: globalThis.document,
+    location: globalThis.location,
+    innerWidth: globalThis.innerWidth,
+    innerHeight: globalThis.innerHeight,
+    AbortController: globalThis.AbortController,
+    HTMLElement: globalThis.HTMLElement,
+    HTMLIFrameElement: globalThis.HTMLIFrameElement,
+    Element: globalThis.Element,
+    Node: globalThis.Node,
+    Event: globalThis.Event,
+    MessageEvent: globalThis.MessageEvent,
+    MutationObserver: globalThis.MutationObserver,
+    ResizeObserver: globalThis.ResizeObserver,
+    localStorage: globalThis.localStorage,
+    requestAnimationFrame: globalThis.requestAnimationFrame,
+    cancelAnimationFrame: globalThis.cancelAnimationFrame,
+  };
+  Object.assign(globalThis, {
+    window,
+    document,
+    location: window.location,
+    innerWidth: 1280,
+    innerHeight: 720,
+    AbortController: window.AbortController,
+    HTMLElement: window.HTMLElement,
+    HTMLIFrameElement: window.HTMLIFrameElement,
+    Element: window.Element,
+    Node: window.Node,
+    Event: window.Event,
+    MessageEvent: window.MessageEvent,
+    MutationObserver: window.MutationObserver,
+    ResizeObserver: class { observe() {} disconnect() {} },
+    localStorage: window.localStorage,
+    requestAnimationFrame: (fn) => setTimeout(fn, 0),
+    cancelAnimationFrame: (id) => clearTimeout(id),
+  });
+
+  // Track messages posted to in-page iframes.
+  const inPageMessages = new WeakMap();
+  const origCreate = document.createElement.bind(document);
+  document.createElement = (tag, opts) => {
+    const el = origCreate(tag, opts);
+    if (String(tag).toLowerCase() === 'iframe') {
+      const msgs = [];
+      inPageMessages.set(el, msgs);
+      Object.defineProperty(el, 'contentWindow', {
+        value: {
+          postMessage: (msg) => msgs.push(msg),
+          focus: () => {},
+        },
+        configurable: true,
+      });
+    }
+    return el;
+  };
+
+  const sent = [];
+  const bridge = {
+    connected: true,
+    connect: () => {},
+    send: (msg) => sent.push(msg),
+    dispose: () => {},
+  };
+
+  const shell = new NativeShell({ doc: document, win: window, bridge });
+  shell.handleHostMessage({ t: 'mode', mode: 'ingame' });
+  shell.handleHostMessage({ t: 'status', state: 'connected', serverName: 'Test Station' });
+
+  t.after(() => {
+    shell.dispose();
+    dom.window.close();
+    for (const [k, v] of Object.entries(prevGlobals)) {
+      if (v === undefined) delete globalThis[k];
+      else globalThis[k] = v;
+    }
+  });
+
+  return { dom, window, document, shell, sent, inPageMessages };
+}
+
+test('canPopOutWindow allows floating browse & TGUI windows and rejects docked/overlay/utility/tgui_say/map-only', () => {
+  assert.equal(canPopOutWindow({ id: 'tgui-window-1', hasHtml: true }), true);
+  assert.equal(canPopOutWindow({ id: 'SpaceHelmConsole', hasHtml: true }), true);
+  assert.equal(canPopOutWindow({ id: 'variables[42]', hasHtml: true }), true);
+  assert.equal(canPopOutWindow({ id: 'book_1', hasHtml: true }), true);
+
+  assert.equal(canPopOutWindow({ id: 'statbrowser', docked: 'stat', hasHtml: true }), false);
+  assert.equal(canPopOutWindow({ id: 'browseroutput', docked: 'chat', hasHtml: true }), false);
+  assert.equal(canPopOutWindow({ id: 'title_browser', overlay: { id: 'title_browser' }, hasHtml: true }), false);
+  assert.equal(canPopOutWindow({ id: 'escape_menu', overlay: { id: 'escape_menu' }, hasHtml: true }), false);
+  assert.equal(canPopOutWindow({ id: 'asset_cache_browser', hasHtml: true }), false);
+  assert.equal(canPopOutWindow({ id: 'hidden_util', utility: true, hasHtml: true }), false);
+  assert.equal(canPopOutWindow({ id: 'tooltip', hasHtml: true }), false);
+  assert.equal(canPopOutWindow({ id: 'tgui_say', hasHtml: true }), false);
+  assert.equal(canPopOutWindow({ id: 'TGUI_SAY', hasHtml: true }), false);
+  assert.equal(canPopOutWindow({ id: 'passive_tip', disabled: true, hasHtml: true }), false);
+  assert.equal(canPopOutWindow({ id: 'camera_popup', hasHtml: false }), false);
+});
+
+test('WindowOutputReplayBuffer preserves assets, latest update + post-update data, drops pings, clears on close, and stays bounded', () => {
+  const buf = new WindowOutputReplayBuffer(4, 4);
+  const enc = (obj) => encodeURIComponent(JSON.stringify(obj));
+
+  buf.record({ func: 'update', text: enc({ type: 'asset/stylesheet', payload: 'tgui.css' }) });
+  buf.record({ func: 'update', text: enc({ type: 'asset/stylesheet', payload: 'tgui.css' }) }); // duplicate
+  buf.record({ func: 'update', text: enc({ type: 'assets/mappings', payload: { a: 1 } }) });
+  buf.record({ func: 'update', text: enc({ type: 'ping' }) });
+  buf.record({ func: 'update', text: enc({ type: 'update', payload: { config: { title: 'Helm' }, data: { v: 1 } } }) });
+  buf.record({ func: 'update', text: enc({ type: 'data', payload: { v: 2 } }) });
+  buf.record({ func: 'update', text: enc({ type: 'data', payload: { v: 3 } }) }); // supersedes v:2
+
+  const snap1 = buf.snapshot();
+  assert.equal(buf.isTgui, true);
+  assert.equal(snap1.length, 4);
+  assert.match(decodeURIComponent(snap1[0].text), /asset\/stylesheet/);
+  assert.match(decodeURIComponent(snap1[1].text), /assets\/mappings/);
+  assert.match(decodeURIComponent(snap1[2].text), /"type":"update"/);
+  assert.match(decodeURIComponent(snap1[3].text), /"v":3/);
+
+  // New full `update` supersedes both earlier `update` and earlier `data`.
+  buf.record({ func: 'update', text: enc({ type: 'update', payload: { config: { title: 'Helm 2' }, data: { v: 4 } } }) });
+  const snap2 = buf.snapshot();
+  assert.equal(snap2.length, 3);
+  assert.match(decodeURIComponent(snap2[2].text), /"v":4/);
+
+  // Non-TGUI / custom outputs stay bounded without evicting the pinned `update` snapshot.
+  for (let i = 0; i < 10; i++) {
+    buf.record({ func: 'customFn', text: `arg=${i}` });
+  }
+  const snap3 = buf.snapshot();
+  assert.ok(snap3.some((m) => m.func === 'update' && decodeURIComponent(m.text).includes('"v":4')));
+  assert.equal(snap3.length, 2 + 4); // 2 assets + maxOutputs(4)
+
+  // `close` clears UI state while retaining loaded assets for pooled TGUI reuse.
+  buf.record({ func: 'update', text: enc({ type: 'close' }) });
+  const snap4 = buf.snapshot();
+  assert.equal(snap4.length, 2);
+  assert.match(decodeURIComponent(snap4[0].text), /asset\/stylesheet/);
+  assert.match(decodeURIComponent(snap4[1].text), /assets\/mappings/);
+});
+
+test('pop-out geometry, features string, and safe window name helpers', () => {
+  const geom = computePopOutGeometry(
+    { screenX: 100, screenY: 50, outerWidth: 1280, outerHeight: 800, innerWidth: 1280, innerHeight: 800 },
+    { width: 500, height: 400 },
+  );
+  assert.equal(geom.width, 500);
+  assert.equal(geom.height, 400 + POPOUT_HEADER_HEIGHT);
+  assert.equal(typeof geom.left, 'number');
+  assert.equal(typeof geom.top, 'number');
+
+  const clamped = computePopOutGeometry(
+    { screenX: NaN, screenY: NaN, outerWidth: 0, outerHeight: 0, innerWidth: 1280, innerHeight: 720 },
+    { width: 50, height: 9999 },
+  );
+  assert.equal(clamped.width, 340);
+  assert.equal(clamped.height, 1100 + POPOUT_HEADER_HEIGHT);
+
+  const features = formatPopOutFeatures(geom);
+  assert.match(features, /popup=yes/);
+  assert.match(features, /resizable=yes/);
+  assert.match(features, /width=500/);
+
+  assert.equal(safePopupWindowName('tgui-window-1'), 'dmrun_popout_tgui-window-1');
+  assert.equal(safePopupWindowName('variables[0x1234]'), 'dmrun_popout_variables_0x1234_');
+});
+
+test('TGUI window pop-out, zero-state-loss replay, live routing, locale sync, dock-back, and pooled close', (t) => {
+  const { window, document, shell, sent, inPageMessages } = installNativeShellDom(t);
+  setLocale('en');
+
+  const openedPopups = [];
+  window.open = (url, name, features) => {
+    assert.equal(url, 'about:blank');
+    assert.match(name, /^dmrun_popout_/);
+    assert.match(features, /resizable=yes/);
+    const mock = createMockPopupDom(window, 620, 480);
+    openedPopups.push(mock);
+    return mock.popWin;
+  };
+
+  // Open a pooled TGUI window and push assets + update + data.
+  shell.handleHostMessage({
+    t: 'browse',
+    options: 'window=tgui-window-1;file=tgui.html;titlebar=0;size=520x420',
+    html: '<html><head></head><body><div id="tgui-root"></div></body></html>',
+  });
+  shell.handleHostMessage({ t: 'winset', control: 'tgui-window-1', params: 'is-visible=true;title=Space Helm Console' });
+  const w = shell.windows.get('tgui-window-1');
+  assert.ok(w);
+  assert.ok(w.popOutPill, 'selfManaged TGUI window should mount floating .win-popout-pill');
+  assert.equal(w.popOutPill.hidden, false);
+
+  // Also check contextual #frameless-popout button is wired.
+  shell.floating.focus(w.id);
+  const framelessPop = document.getElementById('frameless-popout');
+  assert.ok(framelessPop);
+  assert.equal(framelessPop.hidden, false);
+
+  const enc = (obj) => encodeURIComponent(JSON.stringify(obj));
+  shell.handleHostMessage({ t: 'output', control: 'tgui-window-1:update', text: enc({ type: 'asset/stylesheet', payload: 'tgui.css' }) });
+  shell.handleHostMessage({ t: 'output', control: 'tgui-window-1:update', text: enc({ type: 'update', payload: { config: { title: 'Space Helm' }, data: { throttle: 50 } } }) });
+  shell.handleHostMessage({ t: 'output', control: 'tgui-window-1:update', text: enc({ type: 'data', payload: { throttle: 75 } }) });
+
+  // Pop out via the floating pill button!
+  w.popOutPill.click();
+  assert.equal(openedPopups.length, 1);
+  const pop = openedPopups[0];
+  assert.ok(w.popout && !w.popout.closed);
+  assert.equal(w.box.classList.contains('win-popped-out'), true);
+  assert.equal(w.box.inert, true);
+  assert.equal(shell.shown(w), true, 'popped-out window must remain logically visible');
+  assert.equal(pop.popWin.document.title, 'Space Helm Console');
+  assert.equal(pop.popWin.document.querySelector('.dmrun-popout-dock span').textContent, 'Dock back');
+
+  // Verify the popup iframe srcdoc carries __dmrunPopout=true.
+  const popFrame = pop.popWin.document.getElementById('dmrun-popout-frame');
+  assert.ok(popFrame);
+  assert.match(popFrame.srcdoc, /window\.__dmrunPopout=true/);
+
+  // Simulate popup iframe finishing load (gen 2).
+  pop.emitFromFrame({ dmrunDocumentLoaded: 2 });
+  // TGUI <Window> mounts with Byond.winset(windowId, { 'is-visible': false }) before
+  // recallWindowGeometry() calls 'is-visible': true. Must NOT close the fresh popup!
+  pop.emitFromFrame({ dmrunCall: 'byond://winset?id=tgui-window-1&is-visible=false', generation: 2 });
+  assert.equal(pop.isClosed(), false);
+  assert.ok(w.popout && !w.popout.closed);
+  pop.emitFromFrame({ dmrunCall: 'byond://winset?id=tgui-window-1&is-visible=true', generation: 2 });
+  assert.equal(pop.isClosed(), false);
+  const msgsAfterReady = pop.postedToFrame.map((m) => m.msg);
+  assert.ok(msgsAfterReady.some((m) => m.dmrunBox && m.dmrunBox.width === 620 && m.dmrunBox.height === 480 - POPOUT_HEADER_HEIGHT));
+  assert.ok(msgsAfterReady.some((m) => typeof m.dmrunMuted === 'boolean'));
+  const replayedOutputs = msgsAfterReady.filter((m) => m.dmrunOutput).map((m) => decodeURIComponent(m.dmrunOutput.text));
+  assert.equal(replayedOutputs.length, 3);
+  assert.match(replayedOutputs[0], /asset\/stylesheet/);
+  assert.match(replayedOutputs[1], /"throttle":50/);
+  assert.match(replayedOutputs[2], /"throttle":75/);
+
+  // Live updates while popped out route to popup iframe and update title/winget/locale.
+  pop.postedToFrame.length = 0;
+  shell.handleHostMessage({ t: 'output', control: 'tgui-window-1:update', text: enc({ type: 'data', payload: { throttle: 95 } }) });
+  assert.equal(pop.postedToFrame.length, 1);
+  assert.match(decodeURIComponent(pop.postedToFrame[0].msg.dmrunOutput.text), /"throttle":95/);
+
+  shell.handleHostMessage({ t: 'winset', control: 'tgui-window-1', params: 'title=Shuttle Helm Online' });
+  assert.equal(pop.popWin.document.title, 'Shuttle Helm Online');
+  assert.equal(pop.popWin.document.querySelector('.dmrun-popout-title').textContent, 'Shuttle Helm Online');
+
+  // winget returns accurate popup bounds and is-visible=true.
+  const wg = shell.winget('tgui-window-1', ['pos', 'size', 'inner-size', 'outer-size', 'is-visible']);
+  assert.equal(wg['is-visible'], true);
+  assert.deepEqual(wg.pos, { x: 1960, y: 120 });
+  assert.deepEqual(wg.size, { x: 620, y: 480 - POPOUT_HEADER_HEIGHT });
+  assert.deepEqual(wg['outer-size'], { x: 636, y: 518 });
+
+  // Popup -> host topic & storage reply work seamlessly.
+  pop.postedToFrame.length = 0;
+  pop.emitFromFrame({ dmrunTopic: '?tgui=1&action=burn', generation: 2 });
+  assert.ok(sent.some((m) => m.t === 'topic' && m.href === '?tgui=1&action=burn' && m.window === 'tgui-window-1'));
+  pop.emitFromFrame({ dmrunStorage: { id: 7, op: 'set', key: 'helm-zoom', value: '2' }, generation: 2 });
+  pop.emitFromFrame({ dmrunStorage: { id: 8, op: 'get', key: 'helm-zoom' }, generation: 2 });
+  assert.ok(pop.postedToFrame.some((m) => m.msg.dmrunStorageReply?.id === 8 && m.msg.dmrunStorageReply?.value === '2'));
+
+  // Popup resize pushes updated dmrunBox & dmrunBoxCommitted.
+  pop.postedToFrame.length = 0;
+  pop.popWin.innerWidth = 900;
+  pop.popWin.innerHeight = 700;
+  pop.popWin.dispatchEvent(new pop.popWin.Event('resize'));
+  assert.ok(pop.postedToFrame.some((m) => m.msg.dmrunBox?.width === 900 && m.msg.dmrunBox?.height === 700 - POPOUT_HEADER_HEIGHT));
+  assert.ok(pop.postedToFrame.some((m) => m.msg.dmrunBoxCommitted?.width === 900));
+
+  // Locale change updates dock-back button label live.
+  setLocale('zh-Hans');
+  assert.equal(pop.popWin.document.querySelector('.dmrun-popout-dock span').textContent, text('windowDockBack'));
+
+  // Dock back! Clicking dock button closes popup, restores in-page .win, and replays latest throttle:95!
+  pop.popWin.document.querySelector('.dmrun-popout-dock').click();
+  assert.equal(pop.isClosed(), true);
+  assert.equal(w.popout, undefined);
+  assert.equal(w.box.classList.contains('win-popped-out'), false);
+  assert.equal(w.box.inert, false);
+  assert.equal(shell.shown(w), true);
+
+  // Trigger in-page restored frame ready -> must receive replayed assets + update + throttle:95!
+  const restoredMsgs = inPageMessages.get(w.frame);
+  assert.ok(restoredMsgs);
+  window.dispatchEvent(new window.MessageEvent('message', {
+    data: { dmrunDocumentLoaded: 3 },
+    source: w.frame.contentWindow,
+  }));
+  const dockedReplays = restoredMsgs.filter((m) => m.dmrunOutput).map((m) => decodeURIComponent(m.dmrunOutput.text));
+  assert.ok(dockedReplays.some((s) => s.includes('asset/stylesheet')));
+  assert.ok(dockedReplays.some((s) => s.includes('"throttle":95')));
+
+  // Pop out a second time and simulate user closing OS popup window directly -> sends TGUI close topic & hides pooled slot!
+  sent.length = 0;
+  shell.popOutWindow('tgui-window-1');
+  assert.equal(openedPopups.length, 2);
+  openedPopups[1].simulateUserOsClose();
+  assert.equal(w.popout, undefined);
+  assert.equal(shell.shown(w), false);
+  assert.ok(sent.some((m) => m.t === 'topic' && m.href === '?tgui=1&window_id=tgui-window-1&type=close'));
+  assert.ok(shell.windows.has('tgui-window-1'), 'pooled TGUI window stays registered & warm for reuse');
+});
+
+test('framed browse() pop-out preserves .win-bar button order, closes on OS X, handles popup-blocked toast, and closes orphans on beforeunload', (t) => {
+  const { window, document, shell, sent } = installNativeShellDom(t);
+  setLocale('en');
+
+  // 1) Popup blocked -> emits friendly warning toast & keeps in-page window intact!
+  window.open = () => null;
+  shell.handleHostMessage({
+    t: 'browse',
+    options: 'window=crew_book;title=Crew Manual;size=460x360',
+    html: '<html><body><h1>Manual</h1></body></html>',
+  });
+  const book = shell.windows.get('crew_book');
+  assert.ok(book);
+  const bar = book.box.querySelector('.win-bar');
+  assert.ok(bar);
+  // children[0] = title span, children[1] = recenter (preserved!), children[2] = popOut!
+  assert.equal(bar.children[1].getAttribute('aria-label'), 'Center window');
+  assert.equal(bar.children[2], book.popOutButton);
+
+  assert.equal(shell.popOutWindow('crew_book'), false);
+  assert.equal(book.popout, undefined);
+  assert.equal(shell.shown(book), true);
+  assert.match(document.getElementById('toast-text').textContent, /Popup blocked/i);
+
+  // 2) Allow pop-out -> click titlebar pop-out button, then close OS window -> runs on-close & removes window!
+  const popups = [];
+  window.open = () => {
+    const m = createMockPopupDom(window, 500, 400);
+    popups.push(m);
+    return m.popWin;
+  };
+  shell.handleHostMessage({ t: 'winset', control: 'crew_book', params: 'on-close=.closed_book' });
+  book.popOutButton.click();
+  assert.equal(popups.length, 1);
+  assert.ok(book.popout);
+
+  // Reload HTML via browse() while popped out updates popup iframe in place.
+  shell.handleHostMessage({
+    t: 'browse',
+    options: 'window=crew_book;title=Crew Manual p2;size=460x360',
+    html: '<html><body><h1>Page 2</h1></body></html>',
+  });
+  assert.match(popups[0].popWin.document.getElementById('dmrun-popout-frame').srcdoc, /Page 2/);
+
+  popups[0].simulateUserOsClose();
+  assert.ok(sent.some((m) => m.t === 'command' && m.text === '.closed_book'));
+  assert.equal(shell.windows.has('crew_book'), false);
+
+  // 3) Main window beforeunload closes ALL open pop-out windows (no orphan OS windows!).
+  shell.handleHostMessage({
+    t: 'browse',
+    options: 'window=pda_notes;title=Notes;size=400x300',
+    html: '<html><body>Notes</body></html>',
+  });
+  shell.popOutWindow('pda_notes');
+  assert.equal(popups.length, 2);
+  assert.equal(popups[1].isClosed(), false);
+
+  window.dispatchEvent(new window.Event('beforeunload'));
+  assert.equal(popups[1].isClosed(), true);
+});
+
+test('WebGameHostAdapter popup-blocked notice renders ephemeral localized toast cleanly', (t) => {
+  const html = readFileSync(new URL('../index.html', import.meta.url), 'utf8');
+  const dom = new JSDOM(html, {
+    url: 'http://127.0.0.1:45123/',
+    virtualConsole: new VirtualConsole(),
+  });
+  const { window } = dom;
+  const { document } = window;
+  const prevGlobals = {
+    window: globalThis.window,
+    document: globalThis.document,
+    location: globalThis.location,
+    innerWidth: globalThis.innerWidth,
+    innerHeight: globalThis.innerHeight,
+    AbortController: globalThis.AbortController,
+    MutationObserver: globalThis.MutationObserver,
+  };
+  Object.assign(globalThis, {
+    window,
+    document,
+    location: window.location,
+    innerWidth: 1280,
+    innerHeight: 720,
+    AbortController: window.AbortController,
+    MutationObserver: window.MutationObserver,
+  });
+  window.open = () => null;
+
+  class TestWebShell extends InGameShellController {
+    connected = true;
+    fullscreen = false;
+    muted = false;
+    mode = 'ingame';
+    fontsReady = () => {};
+    appendChat = bindChatHistory(this.outEl);
+    send() {}
+    runCommand() {}
+    focusMap() {}
+    setSidebarWidth() {}
+    setSidebarCollapsed() {}
+    releaseFrameWalk() {}
+    refreshInputMode() {}
+    focusPanelControl() {}
+    canSendLine() { return true; }
+  }
+
+  setLocale('zh-Hans');
+  const host = new WebGameHostAdapter(document, () => {});
+  const ctrl = new TestWebShell(host);
+  t.after(() => {
+    ctrl.listeners.abort();
+    dom.window.close();
+    for (const [k, v] of Object.entries(prevGlobals)) {
+      if (v === undefined) delete globalThis[k];
+      else globalThis[k] = v;
+    }
+  });
+
+  ctrl.browse('window=notes;title=Notes;size=360x280', '<html><body>Hello</body></html>');
+  assert.equal(ctrl.popOutWindow('notes'), false);
+  const toast = document.querySelector('.dmrun-notice-toast');
+  assert.ok(toast, 'Web shell should show .dmrun-notice-toast when browser blocks popup');
+  assert.match(toast.textContent, /拦截了弹出窗口/);
+});
+
+test('isDragZonePayload accepts optional non-negative rightInset and rejects invalid values', () => {
+  assert.equal(isDragZonePayload(null), true);
+  assert.equal(isDragZonePayload({ x: 45, y: 0, width: 200, height: 32 }), true);
+  assert.equal(isDragZonePayload({ x: 45, y: 0, width: 200, height: 32, rightInset: 0 }), true);
+  assert.equal(isDragZonePayload({ x: 45, y: 0, width: 200, height: 32, rightInset: 36 }), true);
+  assert.equal(isDragZonePayload({ x: 45, y: 0, width: 200, height: 32, rightInset: 72 }), true);
+  assert.equal(isDragZonePayload({ x: 45, y: 0, width: 200, height: 32, rightInset: -1 }), false);
+  assert.equal(isDragZonePayload({ x: 45, y: 0, width: 200, height: 32, rightInset: Number.NaN }), false);
+  assert.equal(isDragZonePayload({ x: 45, y: 0, width: 200, height: 32, rightInset: '36' }), false);
+});
+
+test('dmrunDragZoneTracker measures TitleBar rightInset dynamically across close-only, minimize+close, and fallback layouts', () => {
+  const html = prepareDocument(
+    `<!doctype html><html><head></head><body>
+      <div class="TitleBar">
+        <div class="TitleBar__dragZone"></div>
+        <div class="TitleBar__statusIcon TitleBar__clickable"></div>
+        <div class="TitleBar__title">Engineering</div>
+        <div class="TitleBar__minimize" hidden>−</div>
+        <div class="TitleBar__close TitleBar__clickable">×</div>
+      </div>
+    </body></html>`,
+    { selfManaged: true, box: { getBoundingClientRect: () => ({ left: 0, top: 0, width: 400, height: 300 }) }, frame: { getBoundingClientRect: () => ({ width: 400, height: 300 }) } },
+    51,
+    '',
+    { x: 100, y: 80, width: 400, height: 300, vw: 1280, vh: 720, top: 0, requestedWidth: 400, requestedHeight: 300 },
+    ['tgui-window-inset'],
+  );
+  const dom = new JSDOM(html, {
+    url: 'http://127.0.0.1:45123/',
+    virtualConsole: new VirtualConsole(),
+  });
+  try {
+    const w = dom.window;
+    const d = w.document;
+    const titleBar = d.querySelector('.TitleBar');
+    const dragZone = d.querySelector('.TitleBar__dragZone');
+    const statusIcon = d.querySelector('.TitleBar__statusIcon');
+    const titleEl = d.querySelector('.TitleBar__title');
+    const minimizeEl = d.querySelector('.TitleBar__minimize');
+    const closeEl = d.querySelector('.TitleBar__close');
+
+    titleBar.getBoundingClientRect = () => ({ left: 0, top: 0, right: 400, bottom: 32, width: 400, height: 32 });
+    dragZone.getBoundingClientRect = () => ({ left: 0, top: 0, right: 364, bottom: 32, width: 364, height: 32 });
+    statusIcon.getBoundingClientRect = () => ({ left: 4, top: 4, right: 32, bottom: 28, width: 28, height: 24 });
+    titleEl.getBoundingClientRect = () => ({ left: 40, top: 6, right: 356, bottom: 26, width: 316, height: 20 });
+    minimizeEl.getBoundingClientRect = () => ({ left: 328, top: 0, right: 364, bottom: 32, width: 36, height: 32 });
+    closeEl.getBoundingClientRect = () => ({ left: 364, top: 0, right: 400, bottom: 32, width: 36, height: 32 });
+    d.elementFromPoint = () => dragZone;
+
+    const posted = [];
+    const parentBridge = { postMessage(data) { posted.push(data); } };
+    const winTarget = new EventTarget();
+    const sb = {
+      EventTarget: class extends EventTarget {},
+      URL,
+      URLSearchParams,
+      location: { href: 'about:srcdoc', assign() {}, replace() {} },
+      document: d,
+      Element: w.Element,
+      HTMLElement: w.HTMLElement,
+      getComputedStyle: w.getComputedStyle.bind(w),
+      screen: {},
+      console: { log() {}, warn() {}, error() {} },
+      parent: parentBridge,
+      frameElement: null,
+      innerWidth: 400,
+      innerHeight: 300,
+      XMLHttpRequest: function () {},
+      MouseEvent: w.MouseEvent,
+      SubmitEvent: class extends Event {},
+      HTMLFormElement: undefined,
+      MutationObserver: undefined,
+      setTimeout: (fn) => { fn(); return 1; },
+      clearTimeout() {},
+      requestAnimationFrame: (fn) => { fn(0); return 1; },
+      navigation: undefined,
+      addEventListener(type, fn, opts) { winTarget.addEventListener(type, fn, opts); },
+      removeEventListener(type, fn, opts) { winTarget.removeEventListener(type, fn, opts); },
+      dispatchWindowMessage(data) {
+        const ev = new Event('message');
+        ev.source = parentBridge;
+        ev.data = data;
+        winTarget.dispatchEvent(ev);
+      },
+    };
+    sb.XMLHttpRequest.prototype = {
+      open() {},
+      send() {},
+      setRequestHeader() {},
+      get status() { return 200; },
+      get statusText() { return 'OK'; },
+      get responseText() { return ''; },
+      get response() { return ''; },
+    };
+    sb.window = sb;
+    const ctx = vm.createContext(sb);
+    for (const s of d.querySelectorAll('script')) {
+      if (s.textContent) vm.runInContext(s.textContent, ctx);
+    }
+
+    // 1) Close-only TGUI TitleBar: hidden minimize + left-side statusIcon ignored -> rightInset === 36.
+    const first = posted.filter((m) => m && 'dmrunDragZone' in m).pop();
+    assert.deepEqual(JSON.parse(JSON.stringify(first.dmrunDragZone)), {
+      x: 40,
+      y: 0,
+      width: 316,
+      height: 32,
+      rightInset: 36,
+    });
+
+    // 2) Reveal minimize button -> key changes and rightInset updates to 72 (minimize 36 + close 36).
+    posted.length = 0;
+    minimizeEl.hidden = false;
+    sb.dispatchWindowMessage({ dmrunSyncSubmaps: true, generation: 51 });
+    const withMin = posted.filter((m) => m && 'dmrunDragZone' in m).pop();
+    assert.deepEqual(JSON.parse(JSON.stringify(withMin.dmrunDragZone)), {
+      x: 40,
+      y: 0,
+      width: 316,
+      height: 32,
+      rightInset: 72,
+    });
+
+    // 3) Hide all right-side buttons -> falls back to tbRect.right - dRect.right (400 - 364 = 36).
+    posted.length = 0;
+    minimizeEl.hidden = true;
+    closeEl.hidden = true;
+    dragZone.getBoundingClientRect = () => ({ left: 0, top: 0, right: 380, bottom: 32, width: 380, height: 32 });
+    sb.dispatchWindowMessage({ dmrunSyncSubmaps: true, generation: 51 });
+    const fallback = posted.filter((m) => m && 'dmrunDragZone' in m).pop();
+    assert.deepEqual(JSON.parse(JSON.stringify(fallback.dmrunDragZone)), {
+      x: 40,
+      y: 0,
+      width: 316,
+      height: 32,
+      rightInset: 20,
+    });
+  } finally {
+    dom.window.close();
+  }
+});
+
+test('.win-popout-pill positions dynamically from rightInset, clamps drag strip, and defaults to 42px in both shells', (t) => {
+  const nativeCss = readFileSync(new URL('../src/native-shell.css', import.meta.url), 'utf8');
+  const webHtml = readFileSync(new URL('../index.html', import.meta.url), 'utf8');
+  assert.match(nativeCss, /\.win-popout-pill\s*\{[^}]*\bright:\s*42px;/);
+  assert.match(webHtml, /\.win-popout-pill\s*\{[^}]*\bright:\s*42px;/);
+
+  const { window, shell } = installNativeShellDom(t);
+  shell.handleHostMessage({
+    t: 'browse',
+    options: 'window=tgui-window-pill;file=tgui.html;titlebar=0;size=400x300',
+    html: '<html><head></head><body><div id="tgui-root"></div></body></html>',
+  });
+  shell.handleHostMessage({ t: 'winset', control: 'tgui-window-pill', params: 'is-visible=true' });
+  const w = shell.windows.get('tgui-window-pill');
+  assert.ok(w && w.popOutPill);
+  assert.equal(w.popOutPill.style.right, '', 'before dmrunDragZone, CSS default (42px) applies');
+
+  const emitDragZone = (dmrunDragZone) => {
+    window.dispatchEvent(new window.MessageEvent('message', {
+      data: { dmrunDragZone, generation: 1 },
+      source: w.frame.contentWindow,
+    }));
+  };
+
+  // 1) Close-only (rightInset: 36) -> pill right: 42px; drag strip clamped so right edge <= 400 - 42 - 24 - 4 = 330.
+  emitDragZone({ x: 40, y: 0, width: 320, height: 32, rightInset: 36 });
+  assert.equal(w.popOutPill.style.right, '42px');
+  assert.ok(w.dragStrip);
+  assert.equal(w.dragStrip.style.display, '');
+  assert.equal(w.dragStrip.style.left, '40px');
+  assert.equal(w.dragStrip.style.width, '290px', 'strip right edge (40 + 290 = 330) must clear popout pill');
+
+  // 2) Minimize + close (rightInset: 72) -> pill right: 78px; drag strip clamped to 400 - 78 - 24 - 4 - 40 = 254.
+  emitDragZone({ x: 40, y: 0, width: 320, height: 32, rightInset: 72 });
+  assert.equal(w.popOutPill.style.right, '78px');
+  assert.equal(w.dragStrip.style.width, '254px', 'strip right edge (40 + 254 = 294) must clear shifted popout pill');
+
+  // 3) No right-side buttons (rightInset: 0) -> pill right clamped to minimum 8px.
+  emitDragZone({ x: 40, y: 0, width: 200, height: 32, rightInset: 0 });
+  assert.equal(w.popOutPill.style.right, '8px');
+  assert.equal(w.dragStrip.style.width, '200px', 'unobstructed zone keeps full width');
+
+  // 4) Very narrow window where drag zone starts past pill left edge -> strip hides, pill right still updates.
+  shell.resizeWindow(w, 120, 120);
+  emitDragZone({ x: 60, y: 0, width: 40, height: 32, rightInset: 72 });
+  assert.equal(w.popOutPill.style.right, '78px');
+  assert.equal(w.dragStrip.style.display, 'none', 'zero-width clamped drag strip must stay hidden');
+
+  // 5) dmrunDragZone: null removes inline right override so CSS default takes over and hides strip.
+  emitDragZone(null);
+  assert.equal(w.popOutPill.style.right, '');
+  assert.equal(w.dragStrip.style.display, 'none');
+});

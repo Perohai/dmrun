@@ -878,6 +878,7 @@ if (window.__dmrunTgui) (function () {
     }
   };
   document.addEventListener('pointerdown', function (e) {
+    if (window.__dmrunPopout) return;
     if (pointer !== null || dmrunParentDragging || e.button !== 0 || e.pointerType !== 'mouse') return;
     var target = e.target;
     var onResize = !!target.closest?.('[class*="Window__resizeHandle__"]');
@@ -1009,12 +1010,13 @@ if (window.__dmrunTgui) (function () {
 // Report the unobstructed TGUI titlebar text span to the parent host so it can
 // mount a parent-owned transparent drag strip for live, zero-feedback-loop dragging.
 var dmrunDragZoneTracker = (function () {
-  if (!window.__dmrunTgui || !window.__dmrunBrowserIds || typeof document.querySelector !== 'function') {
+  if (!window.__dmrunTgui || !window.__dmrunBrowserIds || window.__dmrunPopout || typeof document.querySelector !== 'function') {
     return { schedule: function () {}, sync: function () {} };
   }
   var lastKey = '__init__';
   var pending = false;
   var BLOCK_SELECTOR = 'button, input, a, select, textarea, [role="button"], .TitleBar__buttons, .TitleBar__close, .TitleBar__statusIcon, .Modal, .Dropdown__menu, [class*="Window__resizeHandle__"]';
+  var RIGHT_CTRL_SELECTOR = '.TitleBar__close, .TitleBar__buttons, .TitleBar__minimize, .TitleBar__KitchenSink, .TitleBar__clickable, [class*="TitleBar__"] button';
   function measure() {
     var titleEl = document.querySelector('.TitleBar__title');
     if (!titleEl || typeof titleEl.closest !== 'function' || typeof titleEl.getBoundingClientRect !== 'function') return null;
@@ -1056,7 +1058,38 @@ var dmrunDragZoneTracker = (function () {
         if (typeof hit.closest === 'function' && hit.closest(BLOCK_SELECTOR)) return null;
       }
     }
-    return { x: x, y: y, width: w, height: h };
+    var rightInset;
+    if (titleBar && typeof titleBar.getBoundingClientRect === 'function') {
+      var tbRect = titleBar.getBoundingClientRect();
+      if (Number.isFinite(tbRect.left) && Number.isFinite(tbRect.right) && tbRect.width > 0) {
+        var halfX = tbRect.left + tbRect.width * 0.5;
+        var minLeft = Infinity;
+        if (typeof titleBar.querySelectorAll === 'function') {
+          var ctrls = titleBar.querySelectorAll(RIGHT_CTRL_SELECTOR);
+          for (var c = 0; c < ctrls.length; c++) {
+            var ctrl = ctrls[c];
+            if (!ctrl || ctrl.hidden || ctrl === dragZone || ctrl === titleEl ||
+                (typeof ctrl.contains === 'function' && ctrl.contains(titleEl)) ||
+                typeof ctrl.getBoundingClientRect !== 'function') continue;
+            if (typeof getComputedStyle === 'function') {
+              var ccs = getComputedStyle(ctrl);
+              if (ccs && (ccs.display === 'none' || ccs.visibility === 'hidden')) continue;
+            }
+            var cr = ctrl.getBoundingClientRect();
+            if (!Number.isFinite(cr.left) || !Number.isFinite(cr.width) || cr.width <= 0 || cr.height <= 0) continue;
+            if (cr.left >= halfX && cr.left < minLeft) minLeft = cr.left;
+          }
+        }
+        if (Number.isFinite(minLeft)) {
+          rightInset = Math.max(0, Math.ceil(tbRect.right - minLeft));
+        } else {
+          rightInset = Math.max(0, Math.ceil(tbRect.right - dRect.right));
+        }
+      }
+    }
+    return rightInset !== undefined
+      ? { x: x, y: y, width: w, height: h, rightInset: rightInset }
+      : { x: x, y: y, width: w, height: h };
   }
   var observedTitleBar = null;
   var rootMo = null;
@@ -1106,7 +1139,9 @@ var dmrunDragZoneTracker = (function () {
       }
       zone = measure();
     } catch (_) { zone = null; }
-    var key = zone ? (zone.x + ',' + zone.y + ',' + zone.width + ',' + zone.height) : 'null';
+    var key = zone
+      ? (zone.x + ',' + zone.y + ',' + zone.width + ',' + zone.height + ',' + (zone.rightInset !== undefined ? zone.rightInset : ''))
+      : 'null';
     if (key === lastKey) return;
     lastKey = key;
     parent.postMessage({ dmrunDragZone: zone, generation: window.__dmrunDocument }, '*');
@@ -2120,6 +2155,7 @@ export interface DragZoneRect {
   y: number;
   width: number;
   height: number;
+  rightInset?: number;
 }
 
 export function isDragZonePayload(value: unknown): value is DragZoneRect | null {
@@ -2129,7 +2165,8 @@ export function isDragZonePayload(value: unknown): value is DragZoneRect | null 
   return typeof v.x === 'number' && Number.isFinite(v.x) &&
     typeof v.y === 'number' && Number.isFinite(v.y) &&
     typeof v.width === 'number' && Number.isFinite(v.width) && v.width >= 16 &&
-    typeof v.height === 'number' && Number.isFinite(v.height) && v.height >= 12;
+    typeof v.height === 'number' && Number.isFinite(v.height) && v.height >= 12 &&
+    (v.rightInset === undefined || (typeof v.rightInset === 'number' && Number.isFinite(v.rightInset) && v.rightInset >= 0));
 }
 
 export interface IframeMoveDragHandle {
@@ -2725,7 +2762,7 @@ export function extractExternalRedirect(html: string): { url: string; title?: st
 
 /** Make a browse() document load inside our sandboxed iframe. */
 export function prepareDocument(
-  html: string, w?: Win, generation = 0, cacheScope = '', geometry?: ReturnType<typeof windowBox>, browserIds?: string[], tooltipCss?: string,
+  html: string, w?: Win, generation = 0, cacheScope = '', geometry?: ReturnType<typeof windowBox>, browserIds?: string[], tooltipCss?: string, popout = false,
 ): string {
   html = stripLeadingMacroComment(html);
   // Relative URLs (browse_rsc'd assets) resolve against the server's cache.
@@ -2738,6 +2775,7 @@ window.__dmrunBox=${JSON.stringify(geometry ?? windowBox(w))};
 window.__dmrunTgui=${!!w.selfManaged};
 window.__dmrunOverlay=${!!w.overlay};
 window.__dmrunUtility=${!!w.utility};
+window.__dmrunPopout=${!!popout};
 window.__dmrunBrowserIds=${ids};
 window.__dmrunDockedChat=${w.docked === 'chat'};
 </script>` : '';

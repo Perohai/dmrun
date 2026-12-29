@@ -473,6 +473,46 @@ impl ProcessCrashRateLimiter {
     }
 }
 
+/// Extract canonical `http://127.0.0.1:<port>` origin from an initial loopback bridge URL.
+#[cfg_attr(not(feature = "webview"), allow(dead_code))]
+pub(crate) fn extract_loopback_origin(url: &str) -> Option<String> {
+    let parsed = url::Url::parse(url.trim()).ok()?;
+    if parsed.scheme() != "http"
+        || parsed.host_str() != Some("127.0.0.1")
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
+        return None;
+    }
+    let port = parsed.port()?;
+    Some(format!("http://127.0.0.1:{port}"))
+}
+
+/// Allow same-origin loopback or `about:blank` pop-out windows opened by the trusted DMRun shell
+/// (for detaching floating TGUI/browse windows onto a second monitor), while strictly blocking
+/// empty, external, cross-port, `file://`, `javascript:`, `data:`, and `about:srcdoc` popups.
+#[cfg_attr(not(feature = "webview"), allow(dead_code))]
+pub(crate) fn is_allowed_popout_uri(uri: &str, allowed_origin: Option<&str>) -> bool {
+    let trimmed = uri.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower == "about:blank"
+        || lower.starts_with("about:blank?")
+        || lower.starts_with("about:blank#")
+    {
+        return true;
+    }
+    let Some(expected) = allowed_origin.and_then(extract_loopback_origin) else {
+        return false;
+    };
+    let Some(origin) = extract_loopback_origin(trimmed) else {
+        return false;
+    };
+    origin == expected
+}
+
 /// Return whether DevTools should be enabled by default for this process.
 pub fn devtools_enabled_from_env() -> bool {
     if let Ok(v) = std::env::var("DMRUN_WEBVIEW_DEVTOOLS") {
@@ -1052,5 +1092,44 @@ mod tests {
             fallback_isolated_user_data_dir(&base, "!!!", 7),
             base.join("window-7")
         );
+    }
+
+    #[test]
+    fn popout_uri_allowlist_permits_only_about_blank_and_exact_loopback_origin() {
+        let origin = "http://127.0.0.1:45123";
+
+        // Allowed: about:blank (trimmed, case-insensitive) and exact same loopback origin.
+        assert!(is_allowed_popout_uri("about:blank", Some(origin)));
+        assert!(is_allowed_popout_uri("  ABOUT:BLANK  ", Some(origin)));
+        assert!(is_allowed_popout_uri("about:blank", None));
+        assert!(is_allowed_popout_uri("about:blank?popout=1", Some(origin)));
+        assert!(is_allowed_popout_uri("about:blank#tgui", Some(origin)));
+        assert!(is_allowed_popout_uri(
+            "http://127.0.0.1:45123/native-shell.html?popout=1",
+            Some(origin)
+        ));
+        assert!(is_allowed_popout_uri(
+            "http://127.0.0.1:45123/",
+            Some("http://127.0.0.1:45123/native-shell.html?token=abc")
+        ));
+
+        // Blocked: empty, cross-port, non-loopback host, https, credentials, external, dangerous schemes.
+        assert!(!is_allowed_popout_uri("", Some(origin)));
+        assert!(!is_allowed_popout_uri("   ", Some(origin)));
+        assert!(!is_allowed_popout_uri("http://127.0.0.1:45123/", None));
+        assert!(!is_allowed_popout_uri("http://127.0.0.1:9999/", Some(origin)));
+        assert!(!is_allowed_popout_uri("http://localhost:45123/", Some(origin)));
+        assert!(!is_allowed_popout_uri("http://[::1]:45123/", Some(origin)));
+        assert!(!is_allowed_popout_uri("https://127.0.0.1:45123/", Some(origin)));
+        assert!(!is_allowed_popout_uri("http://user:pass@127.0.0.1:45123/", Some(origin)));
+        assert!(!is_allowed_popout_uri("https://example.com/", Some(origin)));
+        assert!(!is_allowed_popout_uri("http://example.com/", Some(origin)));
+        assert!(!is_allowed_popout_uri("file:///etc/passwd", Some(origin)));
+        assert!(!is_allowed_popout_uri("file:///C:/Windows/win.ini", Some(origin)));
+        assert!(!is_allowed_popout_uri("javascript:alert(1)", Some(origin)));
+        assert!(!is_allowed_popout_uri("data:text/html,<script>alert(1)</script>", Some(origin)));
+        assert!(!is_allowed_popout_uri("about:srcdoc", Some(origin)));
+        assert!(!is_allowed_popout_uri("about:blankx", Some(origin)));
+        assert!(!is_allowed_popout_uri("blob:http://127.0.0.1:45123/uuid", Some(origin)));
     }
 }

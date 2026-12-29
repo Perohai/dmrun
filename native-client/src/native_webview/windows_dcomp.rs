@@ -2004,9 +2004,31 @@ fn finish_composition_setup(
         }
     }
 
-    // 3. Block popup / new-window requests (`window.open`, `target="_blank"`).
+    // 3. Allow ONLY user-initiated same-origin loopback or `about:blank` pop-out windows
+    //    (used to detach floating TGUI/browse windows onto a second monitor); block all
+    //    external, cross-port, or script-initiated popup requests.
+    let state_new_win = Rc::clone(state);
     let new_win_handler = NewWindowRequestedEventHandler::create(Box::new(move |_, args| {
-        if let Some(a) = args {
+        let Some(a) = args else {
+            return Ok(());
+        };
+        let mut raw_uri = PWSTR::null();
+        let uri = if unsafe { a.Uri(&mut raw_uri) }.is_ok() {
+            take_pwstr(raw_uri)
+        } else {
+            String::new()
+        };
+        let mut raw_user_initiated = BOOL(0);
+        let user_initiated = unsafe { a.IsUserInitiated(&mut raw_user_initiated) }.is_ok()
+            && raw_user_initiated.as_bool();
+        let allowed_origin = state_new_win.borrow().allowed_origin.clone();
+        if user_initiated && super::is_allowed_popout_uri(&uri, allowed_origin.as_deref()) {
+            tracing::info!("Allowed native WebView2 pop-out window: {uri}");
+            let _ = unsafe { a.SetHandled(false) };
+        } else {
+            tracing::warn!(
+                "Blocked external WebView2 popup (user_initiated={user_initiated}): {uri}"
+            );
             let _ = unsafe { a.SetHandled(true) };
         }
         Ok(())

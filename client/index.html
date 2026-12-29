@@ -421,7 +421,8 @@ try {
   .win-bar { height: 36px; display: flex; align-items: center; gap: 4px; padding: 0 6px 0 10px; cursor: move;
     color: var(--fg); font-weight: 600; font-size: 13px; user-select: none; background: var(--panel-2); border-bottom: 1px solid var(--line); }
   .win-bar span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .win-bar button { width: 26px; height: 26px; flex: none; border: 0; border-radius: 6px; background: transparent; color: var(--muted); cursor: pointer; font-size: 18px; line-height: 1; }
+  .win-bar button { width: 26px; height: 26px; flex: none; display: inline-flex; align-items: center; justify-content: center; border: 0; border-radius: 6px; background: transparent; color: var(--muted); cursor: pointer; font-size: 18px; line-height: 1; }
+  .win-bar button[hidden] { display: none; }
   .win-bar button:hover { background: var(--line-2); color: var(--fg); }
   .win-hidden iframe { pointer-events: none; }
   .win iframe { display: block; border: 0; background: #fff; color-scheme: light; user-select: none; -webkit-user-select: none; }
@@ -434,8 +435,25 @@ try {
   .win[data-map-only="1"] [data-resize-edge="se"]:hover { opacity: 1; }
   .win-hidden { opacity: 0; pointer-events: none; }
   .win-utility { display: none; }
+  .win.win-popped-out { display: none !important; pointer-events: none !important; }
   .win.dmrun-drag-source { opacity: .45; transition: opacity 80ms ease; }
   .tgui-drag-strip { position: absolute; z-index: 2; cursor: move; background: transparent; touch-action: none; user-select: none; -webkit-user-select: none; }
+  .win-popout-pill { position: absolute; top: 4px; right: 42px; z-index: 4; width: 24px; height: 24px; padding: 0;
+    display: inline-flex; align-items: center; justify-content: center; border-radius: 6px;
+    border: 1px solid rgb(255 255 255 / .16); background: rgb(16 20 28 / .72); color: #dce4ee; cursor: pointer;
+    opacity: .38; backdrop-filter: blur(4px); transition: opacity 120ms ease, background 120ms ease, border-color 120ms ease, color 120ms ease; }
+  .win-popout-pill[hidden] { display: none !important; }
+  .win:hover .win-popout-pill, .win:focus-within .win-popout-pill { opacity: .84; }
+  .win-popout-pill:hover, .win-popout-pill:focus-visible { opacity: 1; background: rgb(28 38 56 / .94); border-color: var(--accent); color: #fff; }
+  .win-popout-pill:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+  .dmrun-notice-toast { position: fixed; inset: 14px 12px auto; margin: auto; width: fit-content; max-width: min(560px, calc(100% - 24px));
+    z-index: 10002; display: flex; align-items: center; gap: 10px; padding: 9px 12px; border-radius: 10px;
+    border: 1px solid var(--line-2); border-left: 3px solid var(--warn, #e3a008); background: var(--panel); color: var(--fg);
+    box-shadow: var(--shadow); font-size: 13px; }
+  .dmrun-notice-toast-text { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; }
+  .dmrun-notice-toast-close { flex: none; width: 24px; height: 24px; display: inline-flex; align-items: center; justify-content: center;
+    border-radius: 6px; border: 0; background: transparent; color: var(--muted); cursor: pointer; font-size: 16px; line-height: 1; }
+  .dmrun-notice-toast-close:hover { background: var(--line-2); color: var(--fg); }
   :is(.modal, .modal-closing) { position: fixed; inset: 0; background: rgb(5 7 11 / .78); display: flex; align-items: center; justify-content: center; z-index: 10000; padding: 16px; }
   .modal-closing { pointer-events: none; }
   .modal-box { background: var(--panel); border: 1px solid var(--line-2); border-radius: 12px; padding: 20px; min-width: min(340px, 100%); max-width: 520px;
@@ -911,6 +929,9 @@ try {
         <span id="frameless-title"></span>
         <button id="frameless-center" type="button" class="icon-btn" data-i18n-title="windowRecenter" data-i18n-label="windowRecenter">
           <svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="4.5" width="6" height="5" rx="1"/><path d="M7 1.5v1.5M7 11v1.5M1.5 7H3M11 7h1.5"/></svg>
+        </button>
+        <button id="frameless-popout" type="button" class="icon-btn" data-i18n-title="windowPopOut" data-i18n-label="windowPopOut">
+          <svg width="13" height="13" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5.5 2.5H3a1 1 0 0 0-1 1v7.5a1 1 0 0 0 1 1h7.5a1 1 0 0 0 1-1V8.5"/><path d="M8 2.5h3.5V6"/><path d="M6.5 7.5 11.5 2.5"/></svg>
         </button>
         <button id="frameless-minimize" type="button" class="icon-btn" data-i18n-title="windowMinimize" data-i18n-label="windowMinimize">−</button>
         <button id="frameless-close" type="button" class="icon-btn" data-i18n-title="windowClose" data-i18n-label="windowClose">×</button>

@@ -19,7 +19,7 @@ import { buildPromptList } from './prompt-list.js';
 import type { App, Atom, ServerMsg } from './protocol.js';
 import { safeStyle, sanitize } from './sanitize.js';
 import { serverPath } from './server-path.js';
-import { labelControl, renderControls, text, translatedText, showInitialStatusPanel, revealDockedPanel } from './shell.js';
+import { labelControl, onLocaleChange, renderControls, text, translatedText, showInitialStatusPanel, revealDockedPanel } from './shell.js';
 import {
   activeSkinMacros, controlBox, dockedBrowserPanel, editSkinMacros, isDetachedParent, isMacroMainControl,
   isSkinActionPropertyUpdate, loadSkinMacros, mapOverlayControls, mapPaneShown, parseParams, runtimeMapControl,
@@ -35,8 +35,12 @@ import {
 import { drawSubmapFrame, submapClip, withSurfaceClip } from './submap-renderer.js';
 import { inversePoint, withTransform } from './transform.js';
 import { glideAt, subMapFitBox } from './view.js';
-import { nameRestoreButton, windowButton, windowRestoreButton } from './window-chrome.js';
+import { nameRestoreButton, POPOUT_ICON_SVG, windowButton, windowRestoreButton } from './window-chrome.js';
 import { FloatingWindowManager, type WindowBounds } from './window-manager.js';
+import {
+  canPopOutWindow, openPopOutWindow, WindowOutputReplayBuffer,
+  type PopOutLabels, type PopOutSession,
+} from './window-popout.js';
 
 import { DevTools } from './devtools.js';
 
@@ -51,6 +55,13 @@ export interface GameWindow extends Win {
   restoreButton?: HTMLButtonElement;
   minimizeButton?: HTMLButtonElement;
   closeButton?: HTMLButtonElement;
+  popOutButton?: HTMLButtonElement;
+  popOutPill?: HTMLButtonElement;
+  lastDragZone?: DragZoneRect | null;
+  popout?: PopOutSession;
+  lastHtml?: string;
+  externalUrl?: string;
+  replayBuffer?: WindowOutputReplayBuffer;
   canClose?: boolean;
   disabled?: boolean;
   providesInput?: boolean;
@@ -61,6 +72,7 @@ type FrameState = {
   gen: number;
   ready: boolean;
   dockReady: boolean;
+  popoutVisibleSeen?: boolean;
   queue: FrameOutput[];
   geometrySequence: number;
   geometryRevision: number;
@@ -257,6 +269,8 @@ export abstract class InGameShellController {
   protected submapPopupPress = false;
   protected readonly frameOutput = new WeakMap<HTMLIFrameElement, FrameState>();
   protected activeIframeDrag?: IframeMoveDragHandle;
+  private noticeToast?: HTMLElement;
+  private noticeToastTimer?: ReturnType<typeof setTimeout>;
   protected readonly subFrames = new WeakMap<SubMap, { ops?: DrawOp[]; assets: number; width: number; height: number; bg: string; indices?: number[] }>();
   protected readonly subOrders = new WeakMap<DrawOp[], { ops: DrawOp[]; subAnchors: Map<number, DrawOp> }>();
   private submapScratchCanvas?: HTMLCanvasElement;
@@ -336,6 +350,20 @@ export abstract class InGameShellController {
     this.verbMenu = new ContextMenu(this.viewEl,(id,proc,holder) => host.selectVerb(id,proc,holder));
     this.mapCursor = new MapCursor(css => { this.viewEl.style.cursor = css; });
     this.bindGlobalSubmapPointer(signal);
+    const closePopOuts = () => this.closeAllPopOuts();
+    this.win.addEventListener('beforeunload', closePopOuts, { signal });
+    this.win.addEventListener('pagehide', closePopOuts, { signal });
+    const unsubLocale = onLocaleChange(() => this.refreshPopOutLabels());
+    const themeObs = typeof MutationObserver === 'function'
+      ? new MutationObserver(() => this.syncPopOutThemes())
+      : undefined;
+    themeObs?.observe(this.doc.documentElement, { attributes: true, attributeFilter: ['data-theme'] });
+    signal.addEventListener('abort', () => {
+      unsubLocale();
+      themeObs?.disconnect();
+      this.dismissNoticeToast();
+      this.closeAllPopOuts();
+    }, { once: true });
   }
 
   protected installInspector(source: ConstructorParameters<typeof DevTools>[1], quic?: ConstructorParameters<typeof DevTools>[2]) {
@@ -772,6 +800,7 @@ export abstract class InGameShellController {
       w.box.classList.remove('framed');
       w.minimizeButton = undefined;
       w.closeButton = undefined;
+      w.popOutButton = undefined;
       w.selfManaged = true;
       w.frame.allow = 'focus-without-user-activation *';
       this.registerWindow(w, props);
@@ -796,8 +825,459 @@ export abstract class InGameShellController {
     }
   }
 
+  protected activeFrame(w: GameWindow): HTMLIFrameElement {
+    return w.popout && !w.popout.closed ? w.popout.frame : w.frame;
+  }
+
+  protected activeFrameState(w: GameWindow): FrameState | undefined {
+    return this.frameOutput.get(this.activeFrame(w));
+  }
+
+  protected postToWindowFrame(w: GameWindow, msg: unknown): void {
+    if (w.popout && !w.popout.closed) {
+      w.popout.postToFrame(msg);
+    } else {
+      w.frame.contentWindow?.postMessage(msg, '*');
+    }
+  }
+
+  protected findWindowBySource(source: MessageEventSource | null): GameWindow | undefined {
+    if (!source) return undefined;
+    for (const w of this.windows.values()) {
+      if (w.frame.contentWindow === source || w.popout?.frame.contentWindow === source) return w;
+    }
+    return undefined;
+  }
+
+  protected onPopoutFrameMessage(_from: GameWindow, _data: unknown): void {}
+
+  protected popOutLabels(): PopOutLabels {
+    return {
+      dockBack: text('windowDockBack'),
+      contentLabel: (title: string) => title ? text('windowContentNamed', { name: title }) : text('windowContent'),
+    };
+  }
+
+  protected refreshPopOutLabels(): void {
+    const labels = this.popOutLabels();
+    for (const w of this.windows.values()) {
+      w.popout?.setLabels(labels);
+    }
+  }
+
+  protected syncPopOutThemes(): void {
+    const theme = this.doc.documentElement.dataset.theme;
+    for (const w of this.windows.values()) {
+      w.popout?.setTheme(theme);
+    }
+  }
+
+  protected dismissNoticeToast(): void {
+    if (this.noticeToastTimer !== undefined) {
+      clearTimeout(this.noticeToastTimer);
+      this.noticeToastTimer = undefined;
+    }
+    this.noticeToast?.remove();
+    this.noticeToast = undefined;
+  }
+
+  protected notifyPopupBlocked(): void {
+    this.dismissNoticeToast();
+    const toast = this.doc.createElement('div');
+    toast.className = 'dmrun-notice-toast';
+    toast.setAttribute('role', 'status');
+    toast.setAttribute('aria-live', 'polite');
+    const msg = this.doc.createElement('span');
+    msg.className = 'dmrun-notice-toast-text';
+    msg.textContent = text('windowPopOutBlocked');
+    const close = this.doc.createElement('button');
+    close.type = 'button';
+    close.className = 'dmrun-notice-toast-close';
+    close.textContent = '×';
+    close.setAttribute('aria-label', text('windowClose'));
+    close.onclick = () => this.dismissNoticeToast();
+    toast.append(msg, close);
+    (this.doc.body || this.doc.documentElement).append(toast);
+    this.noticeToast = toast;
+    this.noticeToastTimer = setTimeout(() => this.dismissNoticeToast(), 5000);
+  }
+
+  canPopOut(w: GameWindow): boolean {
+    const active = this.activeFrame(w);
+    return canPopOutWindow({
+      id: w.id,
+      docked: w.docked,
+      overlay: w.overlay,
+      utility: w.utility,
+      disabled: w.disabled,
+      hasHtml: !this.isMapOnlyWindow(w) && (w.lastHtml !== undefined || w.externalUrl !== undefined || this.frameOutput.has(active)),
+    });
+  }
+
+  protected syncPopOutControls(w: GameWindow): void {
+    const eligible = this.canPopOut(w);
+    if (w.popOutButton) w.popOutButton.hidden = !eligible;
+    const wantsPill = !!w.selfManaged && !w.box.querySelector('.win-bar') && eligible;
+    const wasVisible = !!w.popOutPill && !w.popOutPill.hidden;
+    if (wantsPill) {
+      if (!w.popOutPill) {
+        const pill = this.doc.createElement('button');
+        pill.type = 'button';
+        pill.className = 'win-popout-pill';
+        pill.innerHTML = POPOUT_ICON_SVG;
+        labelControl(pill, 'windowPopOut');
+        pill.addEventListener('pointerdown', (e) => { e.stopPropagation(); });
+        pill.onclick = (e) => {
+          e.stopPropagation();
+          this.popOutWindow(w.id);
+        };
+        w.box.append(pill);
+        w.popOutPill = pill;
+      }
+      w.popOutPill.hidden = false;
+      const rightInset = w.lastDragZone?.rightInset;
+      if (typeof rightInset === 'number' && Number.isFinite(rightInset) && rightInset >= 0) {
+        w.popOutPill.style.right = `${Math.max(8, Math.round(rightInset) + 6)}px`;
+      } else {
+        w.popOutPill.style.right = '';
+      }
+    } else if (w.popOutPill) {
+      w.popOutPill.hidden = true;
+      w.popOutPill.style.right = '';
+    }
+    const nowVisible = !!w.popOutPill && !w.popOutPill.hidden;
+    if (wasVisible !== nowVisible && w.lastDragZone) {
+      this.updateWindowDragStrip(w, w.lastDragZone);
+    }
+  }
+
+  protected buildWindowSrcdoc(w: GameWindow, html: string, gen: number, popout: boolean): string {
+    const geometry = this.browserBox(w);
+    const audio = `<script>(${installFrameMute.toString()})(${this.muted})</script>`;
+    const ids = w.selfManaged
+      ? [w.id, `${w.id}.browser`, ...[...this.browserControlAliases].filter(([, id]) => id === w.id).map(([alias]) => alias)]
+      : undefined;
+    const tooltipCss = w.id === 'tooltip' ? this.tooltipFontCss() : undefined;
+    return prepareDocument(html + audio, w, gen, this.cacheScope, geometry, ids, tooltipCss, popout);
+  }
+
+  protected externalIframeSandbox(url: string): string {
+    const crossOrigin = typeof location === 'undefined' || new URL(url).origin !== location.origin;
+    return crossOrigin
+      ? 'allow-scripts allow-same-origin allow-forms allow-popups allow-popups-to-escape-sandbox'
+      : 'allow-scripts allow-forms allow-popups';
+  }
+
+  popOutWindow(id: string): boolean {
+    const w = this.windows.get(id);
+    if (!w || !this.canPopOut(w)) return false;
+    if (w.popout && !w.popout.closed) {
+      w.popout.focus();
+      return true;
+    }
+    if (this.activeIframeDrag?.windowId === w.id) this.activeIframeDrag.stop(false);
+    if (this.floating.isMinimized(w.id)) this.floating.restore(w.id);
+
+    const prevBox = this.browserBox(w);
+    let sessionRef: PopOutSession | null = null;
+    const session = openPopOutWindow({
+      hostWin: this.win,
+      id: w.id,
+      title: w.title || w.id,
+      preferredSize: { width: prevBox.width, height: prevBox.height },
+      theme: this.doc.documentElement.dataset.theme ?? null,
+      labels: this.popOutLabels(),
+      onFrameMessage: (data) => {
+        if (this.listeners.signal.aborted || this.windows.get(w.id) !== w || !w.popout) return;
+        this.onPopoutFrameMessage(w, data);
+      },
+      onResize: () => {
+        if (this.listeners.signal.aborted || this.windows.get(w.id) !== w || !w.popout) return;
+        this.postBox(w);
+        const st = this.activeFrameState(w);
+        if (st && w.selfManaged) {
+          this.postToWindowFrame(w, {
+            dmrunBoxCommitted: this.browserBox(w),
+            generation: st.gen,
+            geometrySequence: st.geometrySequence,
+            geometryRevision: st.geometryRevision,
+          });
+        }
+      },
+      onDockBack: () => {
+        if (sessionRef) this.finishDockBack(w, sessionRef.frame);
+      },
+      onUserClosed: () => {
+        if (sessionRef) this.handlePopOutUserClosed(w, sessionRef.frame);
+      },
+    });
+    if (!session) {
+      this.notifyPopupBlocked();
+      return false;
+    }
+    sessionRef = session;
+
+    // Tear down the hidden in-page iframe so only one live document runs while popped out.
+    const oldFrame = w.frame;
+    const prevState = this.frameOutput.get(oldFrame);
+    if (prevState?.commitRaf !== undefined && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(prevState.commitRaf);
+    }
+    this.panelKeys.release(prevState);
+    this.releaseFrameWalk(oldFrame);
+    this.frameOutput.delete(oldFrame);
+    const placeholder = createReplacementFrame(
+      this.doc,
+      oldFrame,
+      () => { if (!w.box.inert) this.floating.focus(w.id); },
+    );
+    placeholder.setAttribute('sandbox', 'allow-scripts allow-modals');
+    this.guardFrameHostSelection(placeholder);
+    if (oldFrame.parentNode) oldFrame.replaceWith(placeholder);
+    else w.box.append(placeholder);
+    w.frame = placeholder;
+
+    w.popout = session;
+    w.box.classList.add('win-popped-out');
+    w.box.inert = true;
+    w.frame.inert = true;
+    w.lastDragZone = undefined;
+    if (w.dragStrip) w.dragStrip.style.display = 'none';
+    if (w.popOutPill) w.popOutPill.style.right = '';
+    this.floating.setVisible(w.id, false);
+
+    const gen = (prevState?.gen ?? 0) + 1;
+    const replayQueue = w.replayBuffer ? w.replayBuffer.snapshot() : [];
+    const popState: FrameState = {
+      gen,
+      ready: false,
+      dockReady: false,
+      queue: replayQueue,
+      geometrySequence: 0,
+      geometryRevision: 0,
+    };
+
+    if (w.externalUrl) {
+      const frame = session.loadDocument({
+        externalUrl: w.externalUrl,
+        sandbox: this.externalIframeSandbox(w.externalUrl),
+        framed: !w.selfManaged,
+      });
+      this.frameOutput.set(frame, popState);
+    } else if (w.lastHtml !== undefined) {
+      const srcdoc = this.buildWindowSrcdoc(w, w.lastHtml, gen, true);
+      const frame = session.loadDocument({
+        srcdoc,
+        sandbox: 'allow-scripts allow-modals',
+        allow: w.selfManaged ? 'focus-without-user-activation *' : undefined,
+        framed: !w.selfManaged,
+      });
+      this.frameOutput.set(frame, popState);
+    }
+
+    this.updateCenterWindowsButton();
+    this.updateFramelessActions();
+    session.focus();
+    return true;
+  }
+
+  dockBackWindow(id: string): boolean {
+    const w = this.windows.get(id);
+    if (!w?.popout) return false;
+    w.popout.dockBack();
+    return true;
+  }
+
+  private reloadInPageFrameFromCache(w: GameWindow, prevGen: number, replayQueue: FrameOutput[]): void {
+    const oldFrame = w.frame;
+    const prev = this.frameOutput.get(oldFrame);
+    if (prev?.commitRaf !== undefined && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(prev.commitRaf);
+    }
+    this.panelKeys.release(prev);
+    this.releaseFrameWalk(oldFrame);
+    this.frameOutput.delete(oldFrame);
+
+    const gen = Math.max(prev?.gen ?? 0, prevGen) + 1;
+    const state: FrameState = {
+      gen,
+      ready: false,
+      dockReady: false,
+      queue: [...replayQueue],
+      geometrySequence: 0,
+      geometryRevision: 0,
+    };
+    const frame = createReplacementFrame(
+      this.doc,
+      oldFrame,
+      !w.docked && !w.overlay
+        ? () => { if (!w.box.inert) this.floating.focus(w.id); }
+        : undefined,
+    );
+    if (w.title) labelControl(frame, 'windowContentNamed', { name: w.title });
+    else labelControl(frame, 'windowContent');
+    w.frame = frame;
+    this.guardFrameHostSelection(frame);
+    w.lastDragZone = undefined;
+    if (w.dragStrip) w.dragStrip.style.display = 'none';
+    if (w.popOutPill) w.popOutPill.style.right = '';
+    this.frameOutput.set(frame, state);
+    if (w.selfManaged) frame.addEventListener('click', event => {
+      this.clearFrameHostSelection(frame);
+      if (event.isTrusted && this.doc.hasFocus() && this.doc.activeElement === frame &&
+          w.frame === frame && this.shown(w) && !w.box.inert && !frame.inert) {
+        frame.contentWindow?.focus();
+      }
+    });
+    if (oldFrame.parentNode) oldFrame.replaceWith(frame);
+    else w.box.append(frame);
+
+    if (w.externalUrl) {
+      frame.setAttribute('sandbox', this.externalIframeSandbox(w.externalUrl));
+      frame.src = w.externalUrl;
+    } else if (w.lastHtml !== undefined) {
+      frame.setAttribute('sandbox', 'allow-scripts allow-modals');
+      frame.srcdoc = this.buildWindowSrcdoc(w, w.lastHtml, gen, false);
+    }
+  }
+
+  private finishDockBack(w: GameWindow, popoutFrame: HTMLIFrameElement): void {
+    if (this.windows.get(w.id) !== w) return;
+    const prevState = this.frameOutput.get(popoutFrame);
+    if (prevState?.commitRaf !== undefined && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(prevState.commitRaf);
+    }
+    this.panelKeys.release(prevState);
+    this.releaseFrameWalk(popoutFrame);
+    this.frameOutput.delete(popoutFrame);
+    w.popout = undefined;
+    w.box.classList.remove('win-popped-out', 'win-hidden');
+    w.box.style.display = '';
+    this.floating.setVisible(w.id, true);
+    if (!w.placed) {
+      this.centerWindow(w);
+    } else {
+      const pref = this.floating.getPreferredBounds(w.id);
+      if (pref) this.floating.setBounds(w.id, pref);
+    }
+    const replayQueue = w.replayBuffer ? w.replayBuffer.snapshot() : [];
+    if (w.lastHtml !== undefined || w.externalUrl !== undefined) {
+      this.reloadInPageFrameFromCache(w, prevState?.gen ?? 0, replayQueue);
+    }
+    this.updateWindowInput(w, true);
+    this.syncPopOutControls(w);
+    this.floating.focus(w.id);
+    w.wantFocus = true;
+    this.focusWindowIfRequested(w);
+    this.updateCenterWindowsButton();
+    this.updateFramelessActions();
+  }
+
+  private handlePopOutUserClosed(w: GameWindow, popoutFrame: HTMLIFrameElement): void {
+    if (this.windows.get(w.id) !== w) return;
+    const prevState = this.frameOutput.get(popoutFrame);
+    if (prevState?.commitRaf !== undefined && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(prevState.commitRaf);
+    }
+    this.panelKeys.release(prevState);
+    this.releaseFrameWalk(popoutFrame);
+    this.frameOutput.delete(popoutFrame);
+    w.popout = undefined;
+    w.box.classList.remove('win-popped-out');
+
+    if (w.selfManaged || w.keep) {
+      if (w.onClose) this.send({ t: 'command', text: w.onClose });
+      if (w.id.startsWith('tgui-window-') || w.replayBuffer?.isTgui) {
+        this.send({
+          t: 'topic',
+          href: `?tgui=1&window_id=${encodeURIComponent(w.id)}&type=close`,
+          ...(this.host.native && { window: w.id }),
+        });
+      }
+      // Keep pooled TGUI window warm in-page (hidden) with loaded assets ready for reuse.
+      if (w.replayBuffer) {
+        w.replayBuffer.record({ func: 'update', text: '{"type":"close"}', single: true });
+      }
+      if (w.lastHtml !== undefined) {
+        const assetReplay = w.replayBuffer ? w.replayBuffer.snapshot() : [];
+        this.reloadInPageFrameFromCache(w, prevState?.gen ?? 0, assetReplay);
+      }
+      this.winset(w.id, { 'is-visible': 'false' }, true);
+    } else {
+      this.closeWindow(w.id, true);
+    }
+    this.updateCenterWindowsButton();
+    this.updateFramelessActions();
+  }
+
+  closeAllPopOuts(): void {
+    for (const w of this.windows.values()) {
+      if (w.popout) {
+        const popout = w.popout;
+        w.popout = undefined;
+        const st = this.frameOutput.get(popout.frame);
+        if (st?.commitRaf !== undefined && typeof cancelAnimationFrame === 'function') {
+          cancelAnimationFrame(st.commitRaf);
+        }
+        this.panelKeys.release(st);
+        this.releaseFrameWalk(popout.frame);
+        this.frameOutput.delete(popout.frame);
+        popout.closeFromHost();
+        w.box.classList.remove('win-popped-out');
+      }
+    }
+  }
+
   protected setWindowHtml(w: GameWindow, html: string): void {
     if (this.activeIframeDrag?.windowId === w.id) this.activeIframeDrag.stop(false);
+    w.lastHtml = html;
+    w.replayBuffer?.clear();
+    const ext = !w.selfManaged && !w.docked && !w.overlay
+      ? extractExternalIframe(html, this.win.location?.protocol === 'https:')
+      : null;
+    w.externalUrl = ext?.url;
+
+    // If this window is currently popped out, load the updated document directly inside the popup.
+    if (w.popout && !w.popout.closed) {
+      const oldPopFrame = w.popout.frame;
+      const prev = this.frameOutput.get(oldPopFrame);
+      if (prev?.commitRaf !== undefined && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(prev.commitRaf);
+      }
+      this.panelKeys.release(prev);
+      this.releaseFrameWalk(oldPopFrame);
+      this.frameOutput.delete(oldPopFrame);
+      const gen = (prev?.gen ?? 0) + 1;
+      const state: FrameState = {
+        gen,
+        ready: false,
+        dockReady: false,
+        queue: [],
+        geometrySequence: 0,
+        geometryRevision: 0,
+      };
+      if (ext) {
+        if (ext.title) this.titleWindow(w, ext.title);
+        const frame = w.popout.loadDocument({
+          externalUrl: ext.url,
+          sandbox: this.externalIframeSandbox(ext.url),
+          framed: !w.selfManaged,
+        });
+        this.frameOutput.set(frame, state);
+      } else {
+        const srcdoc = this.buildWindowSrcdoc(w, html, gen, true);
+        const frame = w.popout.loadDocument({
+          srcdoc,
+          sandbox: 'allow-scripts allow-modals',
+          allow: w.selfManaged ? 'focus-without-user-activation *' : undefined,
+          framed: !w.selfManaged,
+        });
+        this.frameOutput.set(frame, state);
+      }
+      this.syncPopOutControls(w);
+      return;
+    }
+
     const oldFrame = w.frame;
     this.panelKeys.release(this.frameOutput.get(oldFrame));
     this.releaseFrameWalk(oldFrame);
@@ -806,7 +1286,6 @@ export abstract class InGameShellController {
       cancelAnimationFrame(prev.commitRaf);
     }
     const hadFocus = this.doc.activeElement === oldFrame;
-    const geometry = this.browserBox(w);
     const gen = (prev?.gen ?? 0) + 1;
     const state: FrameState = {
       gen,
@@ -839,7 +1318,9 @@ export abstract class InGameShellController {
       this.frameOutput.delete(oldFrame);
       w.frame = frame;
       this.guardFrameHostSelection(frame);
+      w.lastDragZone = undefined;
       if (w.dragStrip) w.dragStrip.style.display = 'none';
+      if (w.popOutPill) w.popOutPill.style.right = '';
       if (hadFocus) w.wantFocus = true;
       for (const [mapId, m] of this.subMaps) {
         if (m.parent === w.id) {
@@ -850,6 +1331,7 @@ export abstract class InGameShellController {
     }
     this.frameOutput.set(frame, state);
     this.updateWindowInput(w, this.shown(w));
+    this.syncPopOutControls(w);
     // During a Chromium surface swap a trusted click can land on the iframe
     // border, focusing the element without routing keys to the new document.
     if (w.selfManaged) frame.addEventListener('click', event => {
@@ -866,17 +1348,11 @@ export abstract class InGameShellController {
       else w.box.append(frame);
     };
 
-    const ext = !w.selfManaged && !w.docked && !w.overlay
-      ? extractExternalIframe(html, this.win.location?.protocol === 'https:')
-      : null;
     const bar = w.box.querySelector('.win-bar');
     bar?.querySelector('.dmrun-ext-link')?.remove();
     if (ext) {
       if (ext.title) this.titleWindow(w, ext.title);
-      const crossOrigin = typeof location === 'undefined' || new URL(ext.url).origin !== location.origin;
-      const sandbox = crossOrigin
-        ? 'allow-scripts allow-same-origin allow-forms allow-popups allow-popups-to-escape-sandbox'
-        : 'allow-scripts allow-forms allow-popups';
+      const sandbox = this.externalIframeSandbox(ext.url);
       if (frame.getAttribute('sandbox') !== sandbox) frame.setAttribute('sandbox', sandbox);
       if (frame.hasAttribute('srcdoc')) frame.removeAttribute('srcdoc');
       mountReplacement();
@@ -897,15 +1373,10 @@ export abstract class InGameShellController {
     const sandbox = 'allow-scripts allow-modals';
     if (frame.getAttribute('sandbox') !== sandbox) frame.setAttribute('sandbox', sandbox);
     if (frame.hasAttribute('src')) frame.removeAttribute('src');
-    const audio = `<script>(${installFrameMute.toString()})(${this.muted})</script>`;
-    const ids = w.selfManaged
-      ? [w.id, `${w.id}.browser`, ...[...this.browserControlAliases].filter(([, id]) => id === w.id).map(([alias]) => alias)]
-      : undefined;
-    const tooltipCss = w.id === 'tooltip' ? this.tooltipFontCss() : undefined;
     // Attach the replacement iframe to the live DOM before assigning `srcdoc`
     // so Chromium/WebView2/WebKit never aborts or stalls a detached `about:srcdoc` load.
     mountReplacement();
-    frame.srcdoc = prepareDocument(html + audio, w, gen, this.cacheScope, geometry, ids, tooltipCss);
+    frame.srcdoc = this.buildWindowSrcdoc(w, html, gen, false);
   }
 
   output(control: string, content: string, single?: true): void {
@@ -914,12 +1385,13 @@ export abstract class InGameShellController {
     if (func) {
       if (!w) return;
       const item: FrameOutput = { func, text: content, ...(single && { single }) };
-      const state = this.frameOutput.get(w.frame);
+      (w.replayBuffer ??= new WindowOutputReplayBuffer()).record(item);
+      const state = this.activeFrameState(w);
       if (state && !state.ready) {
         state.queue.push(item);
         return;
       }
-      w.frame.contentWindow?.postMessage({ dmrunOutput: item, generation: state?.gen }, '*');
+      this.postToWindowFrame(w, { dmrunOutput: item, generation: state?.gen });
     } else if (!w) {
       this.print(content);
     }
@@ -950,6 +1422,7 @@ export abstract class InGameShellController {
     }
     const bar = this.doc.getElementById('frameless-actions');
     const center = this.doc.getElementById('frameless-center') as HTMLButtonElement | null;
+    const popout = this.doc.getElementById('frameless-popout') as HTMLButtonElement | null;
     const minimize = this.doc.getElementById('frameless-minimize') as HTMLButtonElement | null;
     const close = this.doc.getElementById('frameless-close') as HTMLButtonElement | null;
     if (!bar || !center || !minimize || !close) return;
@@ -957,11 +1430,18 @@ export abstract class InGameShellController {
     bar.hidden = !w || !!w.minimizeButton;
     if (bar.hidden || !w) {
       center.onclick = minimize.onclick = close.onclick = null;
+      if (popout) popout.onclick = null;
       return;
     }
     const titleEl = this.doc.getElementById('frameless-title');
     if (titleEl) titleEl.textContent = w.title || w.id;
     center.onclick = () => this.centerWindow(w!);
+    if (popout) {
+      labelControl(popout, 'windowPopOut');
+      const canPop = this.canPopOut(w);
+      popout.hidden = !canPop;
+      popout.onclick = canPop ? () => this.popOutWindow(w!.id) : null;
+    }
     minimize.hidden = !this.floating.canMinimize(w.id, true);
     minimize.onclick = () => {
       const hadFocus = this.doc.activeElement === minimize;
@@ -982,6 +1462,7 @@ export abstract class InGameShellController {
     if (label) label.textContent = title;
     if (title) labelControl(w.frame, 'windowContentNamed', { name: title });
     else labelControl(w.frame, 'windowContent');
+    w.popout?.setTitle(title || w.id);
     if (w.restoreButton) nameRestoreButton(w.restoreButton, title || w.id);
     if (this.floating.activeId === w.id) this.updateFramelessActions(w.id);
   }
@@ -993,15 +1474,19 @@ export abstract class InGameShellController {
     const label = this.doc.createElement('span');
     label.textContent = w.title || w.id;
     bar.append(label);
+    const recenter = windowButton('+', 'windowRecenter', () => this.centerWindow(w));
+    w.popOutButton = windowButton('↗', 'windowPopOut', () => this.popOutWindow(w.id));
+    w.popOutButton.hidden = !this.canPopOut(w);
     w.minimizeButton = windowButton('−', 'windowMinimize', () => this.floating.minimize(w.id));
     w.closeButton = windowButton('×', 'windowClose', () => this.closeWindow(w.id, true));
     w.minimizeButton.hidden = !options.canMinimize;
     w.closeButton.hidden = !options.canClose;
-    bar.append(windowButton('+', 'windowRecenter', () => this.centerWindow(w)), w.minimizeButton, w.closeButton);
+    bar.append(recenter, w.popOutButton, w.minimizeButton, w.closeButton);
     if (w.frame.parentElement === w.box && typeof w.box.prepend === 'function') w.box.prepend(bar);
     else if (w.frame.parentElement === w.box && typeof w.frame.before === 'function') w.frame.before(bar);
     else w.box.append(bar);
     w.box.classList.add('framed');
+    this.syncPopOutControls(w);
   }
 
   protected setWindowTitlebar(w: GameWindow, titlebar: boolean, props: Record<string, string>): void {
@@ -1015,7 +1500,9 @@ export abstract class InGameShellController {
       w.box.classList.remove('framed');
       w.minimizeButton = undefined;
       w.closeButton = undefined;
+      w.popOutButton = undefined;
     }
+    this.syncPopOutControls(w);
     this.registerWindow(w, props);
   }
 
@@ -1148,7 +1635,27 @@ export abstract class InGameShellController {
   }
 
   protected updateWindowDragStrip(w: GameWindow, zone: DragZoneRect | null): void {
+    w.lastDragZone = zone;
     if (!zone || !w.selfManaged || w.docked || w.overlay || w.utility) {
+      if (w.dragStrip) w.dragStrip.style.display = 'none';
+      if (w.popOutPill) w.popOutPill.style.right = '';
+      return;
+    }
+    const hasRightInset = typeof zone.rightInset === 'number' && Number.isFinite(zone.rightInset) && zone.rightInset >= 0;
+    const pillRight = hasRightInset ? Math.max(8, Math.round(zone.rightInset!) + 6) : 42;
+    if (w.popOutPill) {
+      w.popOutPill.style.right = hasRightInset ? `${pillRight}px` : '';
+    }
+    const frameLeft = w.frame.offsetLeft || 0;
+    let stripW = Math.round(zone.width);
+    if (w.popOutPill && !w.popOutPill.hidden) {
+      const boxWidth = w.box.offsetWidth || this.floating.getBounds(w.id)?.width || this.browserBox(w).width;
+      if (Number.isFinite(boxWidth) && boxWidth > 0) {
+        const pillLeft = boxWidth - pillRight - 24 - 4;
+        stripW = Math.min(stripW, Math.max(0, Math.round(pillLeft - (frameLeft + zone.x))));
+      }
+    }
+    if (stripW <= 0) {
       if (w.dragStrip) w.dragStrip.style.display = 'none';
       return;
     }
@@ -1215,9 +1722,9 @@ export abstract class InGameShellController {
       w.dragStrip = strip;
     }
     strip.style.display = '';
-    strip.style.left = `${Math.round(w.frame.offsetLeft + zone.x)}px`;
+    strip.style.left = `${Math.round(frameLeft + zone.x)}px`;
     strip.style.top = `${Math.round(w.frame.offsetTop + zone.y)}px`;
-    strip.style.width = `${Math.round(zone.width)}px`;
+    strip.style.width = `${stripW}px`;
     strip.style.height = `${Math.round(zone.height)}px`;
   }
 
@@ -1246,9 +1753,39 @@ export abstract class InGameShellController {
 
   show(w: GameWindow, visible: boolean): void {
     visible &&= !w.utility && !(w.overlay?.host && this.skin && !mapPaneShown(this.skin, w.overlay.host, this.controlOverrides));
+    if (w.popout && !w.popout.closed) {
+      if (visible) {
+        w.box.classList.add('win-popped-out');
+        w.box.inert = true;
+        w.frame.inert = true;
+        this.floating.setVisible(w.id, false);
+        if (w.wantFocus) this.focusWindowIfRequested(w);
+        this.updateCenterWindowsButton();
+        return;
+      }
+      const popout = w.popout;
+      const prevState = this.frameOutput.get(popout.frame);
+      if (prevState?.commitRaf !== undefined && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(prevState.commitRaf);
+      }
+      this.panelKeys.release(prevState);
+      this.releaseFrameWalk(popout.frame);
+      this.frameOutput.delete(popout.frame);
+      w.popout = undefined;
+      popout.closeFromHost();
+      w.box.classList.remove('win-popped-out');
+      if (w.keep && w.lastHtml !== undefined) {
+        if (w.replayBuffer) {
+          w.replayBuffer.record({ func: 'update', text: '{"type":"close"}', single: true });
+        }
+        const assetReplay = w.replayBuffer ? w.replayBuffer.snapshot() : [];
+        this.reloadInPageFrameFromCache(w, prevState?.gen ?? 0, assetReplay);
+      }
+    }
     if (!visible && this.activeIframeDrag?.windowId === w.id) this.activeIframeDrag.stop(true);
     w.box.classList.toggle('win-utility', !!w.utility);
     this.updateWindowInput(w, visible);
+    this.syncPopOutControls(w);
     this.floating.setVisible(w.id, visible);
     if (w.restoreButton) w.restoreButton.hidden = !visible;
     if (w.docked) {
@@ -1337,12 +1874,21 @@ export abstract class InGameShellController {
   }
 
   protected focusWindowIfRequested(w: GameWindow): void {
-    const state = this.frameOutput.get(w.frame);
+    const state = this.activeFrameState(w);
     // Never auto-focus empty `about:blank` map-only iframes (`!state`).
     if (!state || !w.wantFocus || !this.shown(w) || (!state.ready && !state.dockReady)) return;
     w.wantFocus = false;
     setTimeout(() => {
-      if (this.listeners.signal.aborted || this.windows.get(w.id) !== w || !this.shown(w) || w.box.inert || this.isMapOnlyWindow(w)) return;
+      if (this.listeners.signal.aborted || this.windows.get(w.id) !== w || !this.shown(w) || this.isMapOnlyWindow(w)) return;
+      if (w.popout && !w.popout.closed) {
+        w.popout.focus();
+        const cur = this.activeFrameState(w);
+        if (cur && (cur.ready || cur.dockReady)) {
+          this.postToWindowFrame(w, { dmrunRestoreFocus: true, generation: cur.gen });
+        }
+        return;
+      }
+      if (w.box.inert) return;
       if (w.docked) this.host.native ? this.setSidebarCollapsed(false) : revealDockedPanel(w.docked);
       this.clearFrameHostSelection(w.frame);
       this.floating.focus(w.id);
@@ -1355,6 +1901,7 @@ export abstract class InGameShellController {
   }
 
   shown(w: GameWindow): boolean {
+    if (w.popout && !w.popout.closed) return !w.utility;
     return !w.utility && !this.floating.isMinimized(w.id) &&
       w.box.style.display !== 'none' && !w.box.classList.contains('win-hidden');
   }
@@ -1369,17 +1916,31 @@ export abstract class InGameShellController {
   }
 
   protected postBox(w: GameWindow): void {
-    const state = this.frameOutput.get(w.frame);
+    const state = this.activeFrameState(w);
     if (!state) return;
-    w.frame.contentWindow?.postMessage({
+    this.postToWindowFrame(w, {
       dmrunBox: this.browserBox(w),
       generation: state.gen,
       geometrySequence: state.geometrySequence,
       geometryRevision: ++state.geometryRevision,
-    }, '*');
+    });
   }
 
   protected browserBox(w: GameWindow) {
+    if (w.popout && !w.popout.closed) {
+      const b = w.popout.getBounds();
+      return {
+        x: 0,
+        y: 0,
+        width: b.width,
+        height: b.height,
+        vw: b.width,
+        vh: b.height,
+        top: 0,
+        requestedWidth: b.width,
+        requestedHeight: b.height,
+      };
+    }
     return windowBox(w, this.floating.getBounds(w.id), this.floating.getPreferredBounds(w.id), this.floating.viewportTop);
   }
 
@@ -1549,6 +2110,7 @@ export abstract class InGameShellController {
     if (p['is-disabled'] !== undefined) {
       w.disabled = skinFlag(p['is-disabled'], false);
       this.updateWindowInput(w, this.shown(w));
+      this.syncPopOutControls(w);
       if (this.floating.activeId === w.id) this.updateFramelessActions();
     }
     if (p.title !== undefined) this.titleWindow(w, p.title);
@@ -1556,7 +2118,9 @@ export abstract class InGameShellController {
     if (p['on-close'] !== undefined) w.onClose = p['on-close'];
     if (p.size || p.pos) {
       if (w.overlay) this.layoutOverlays();
-      else if (!w.docked && (!w.utility || w.selfManaged)) this.setBrowserBounds(w, p, props.parent);
+      else if (w.popout && !w.popout.closed) {
+        // Keep pop-out OS window geometry owned by the OS window manager.
+      } else if (!w.docked && (!w.utility || w.selfManaged)) this.setBrowserBounds(w, p, props.parent);
     }
     if (p.focus !== undefined) w.wantFocus = !w.utility && skinFlag(p.focus, false);
     if (w.docked) {
@@ -1711,6 +2275,10 @@ export abstract class InGameShellController {
       case 'inner-size':
       case 'outer-size': {
         if (leaf === 'mainwindow') return size(this.doc.documentElement);
+        if (w?.popout && !w.popout.closed) {
+          const b = w.popout.getBounds();
+          return prop === 'outer-size' ? `${b.outerWidth}x${b.outerHeight}` : `${b.width}x${b.height}`;
+        }
         const box = w && this.browserBox(w);
         const outer = w && prop === 'outer-size' && this.floating.getBounds(w.id);
         return outer ? `${Math.round(outer.width)}x${Math.round(outer.height)}` : box ? `${box.width}x${box.height}` : '';
@@ -1718,6 +2286,10 @@ export abstract class InGameShellController {
       case 'size':
       case 'pos': {
         if (!w) return prop === 'size' ? size(el) : pos(el);
+        if (w.popout && !w.popout.closed) {
+          const b = w.popout.getBounds();
+          return prop === 'size' ? `${b.width}x${b.height}` : `${b.x},${b.y}`;
+        }
         const box = this.browserBox(w);
         return prop === 'size' ? `${box.width}x${box.height}` : `${box.x},${box.y}`;
       }
@@ -1725,12 +2297,14 @@ export abstract class InGameShellController {
         return String(w ? this.shown(w) : this.visibleControl(id) ?? this.mapControls.get(id)?.visible ??
           (leaf === 'input' ? !this.cmdBarEl.hidden : !!el));
       case 'is-maximized': return 'true';
-      case 'is-minimized': return String(this.floating.isMinimized(this.findWindow(control)?.id ?? control));
+      case 'is-minimized': return String(w?.popout && !w.popout.closed ? false : this.floating.isMinimized(this.findWindow(control)?.id ?? control));
       case 'is-fullscreen': return this.fullscreen ? 'true' : 'false';
       case 'zoom': return '0';
       case 'icon-size': return '0';
       case 'zoom-mode': return 'normal';
-      case 'focus': return String(this.doc.activeElement === (w?.frame ?? el));
+      case 'focus': return String(w?.popout && !w.popout.closed
+        ? !!w.popout.popup.document?.hasFocus?.()
+        : this.doc.activeElement === (w?.frame ?? el));
       case 'text':
         return leaf === 'input' ? this.cmdEl.value : (this.controlProps(lower)?.text ?? this.controlProps(leaf)?.text ?? '');
       case 'command':
@@ -1813,10 +2387,11 @@ export abstract class InGameShellController {
         continue;
       }
       if (w) {
-        if (prop === 'is-minimized') { out[prop] = this.floating.isMinimized(w.id); continue; }
-        if (prop === 'focus') { out[prop] = this.doc.activeElement === w.frame; continue; }
-        if (prop === 'pos' && box) { out.pos = { x: box.x, y: box.y }; continue; }
-        if (prop === 'size' && box) { out.size = { x: box.width, y: box.height }; continue; }
+        const popBounds = w.popout && !w.popout.closed ? w.popout.getBounds() : undefined;
+        if (prop === 'is-minimized') { out[prop] = popBounds ? false : this.floating.isMinimized(w.id); continue; }
+        if (prop === 'focus') { out[prop] = popBounds ? !!w.popout!.popup.document?.hasFocus?.() : this.doc.activeElement === w.frame; continue; }
+        if (prop === 'pos' && (popBounds || box)) { out.pos = popBounds ? { x: popBounds.x, y: popBounds.y } : { x: box!.x, y: box!.y }; continue; }
+        if (prop === 'size' && (popBounds || box)) { out.size = popBounds ? { x: popBounds.width, y: popBounds.height } : { x: box!.width, y: box!.height }; continue; }
       }
       const fallback = this.controlProps(this.browserControlId(control))?.[prop] ?? this.controlProps(leaf)?.[prop];
       if (fallback !== undefined) {
@@ -1841,14 +2416,30 @@ export abstract class InGameShellController {
     if (path === 'winset') {
       if (p.id === undefined && p.command === undefined) return;
       const { id = '', ...props } = p;
-      const state = this.frameOutput.get(from.frame);
+      const state = this.activeFrameState(from);
+      const frameFocused = from.popout && !from.popout.closed
+        ? true
+        : (this.doc.hasFocus() && this.doc.activeElement === from.frame && !from.frame.inert && !from.box.inert);
       if (state && from.selfManaged && !id && props.command && Object.keys(props).length === 1 &&
           !this.panelKeys.accept(state, props.command,
-            this.canSendLine() && this.doc.hasFocus() && this.doc.activeElement === from.frame &&
-            !from.frame.inert && !from.box.inert && this.shown(from))) return;
-      if (this.activeIframeDrag?.windowId === from.id && this.findWindow(id) === from && props.pos !== undefined) {
+            this.canSendLine() && frameFocused && this.shown(from))) return;
+      if ((this.activeIframeDrag?.windowId === from.id || (from.popout && !from.popout.closed)) &&
+          this.findWindow(id) === from && props.pos !== undefined) {
         delete props.pos;
         if (!Object.keys(props).length) return;
+      }
+      if (from.popout && !from.popout.closed && from.selfManaged && state &&
+          this.findWindow(id) === from && props['is-visible'] !== undefined) {
+        const wantVisible = skinFlag(props['is-visible'], true);
+        if (!wantVisible && !state.popoutVisibleSeen) {
+          // TGUI <Window> calls Byond.winset(windowId, { 'is-visible': false }) in its
+          // initial mount useLayoutEffect before recallWindowGeometry() shows the window.
+          // Do not tear down the freshly opened OS pop-out window on that pre-layout hide.
+          delete props['is-visible'];
+          if (!Object.keys(props).length) return;
+        } else if (wantVisible) {
+          state.popoutVisibleSeen = true;
+        }
       }
       if (state && from.selfManaged && this.findWindow(id) === from && typeof geometrySequence === 'number' &&
           Number.isSafeInteger(geometrySequence) && (props.pos || props.size)) {
@@ -1858,14 +2449,15 @@ export abstract class InGameShellController {
       this.winset(id, props, true);
     } else if (path === 'winget' && p.callback) {
       const control = p.id ?? '', props = (p.property ?? '').split(',');
-      const state = this.frameOutput.get(from.frame);
+      const activeFrame = this.activeFrame(from);
+      const state = this.frameOutput.get(activeFrame);
       const generation = state?.gen;
       this.whenWingetReady([control], props, () => {
-        if (this.frameOutput.get(from.frame)?.gen !== generation) return;
+        if (this.frameOutput.get(activeFrame)?.gen !== generation) return;
         const value = this.winget(control, props);
         const geometrySequence = from.selfManaged && this.findWindow(control) === from ? state?.geometrySequence : undefined;
-        from.frame.contentWindow?.postMessage({ dmrunCallback: { name: p.callback, value }, generation,
-          ...(geometrySequence !== undefined && { geometrySequence }) }, '*');
+        this.postToWindowFrame(from, { dmrunCallback: { name: p.callback, value }, generation,
+          ...(geometrySequence !== undefined && { geometrySequence }) });
       });
     }
   }
@@ -1874,6 +2466,19 @@ export abstract class InGameShellController {
     if (this.activeIframeDrag?.windowId === id) this.activeIframeDrag.stop(false);
     const w = this.windows.get(id);
     if (w) {
+      if (w.popout) {
+        const popout = w.popout;
+        w.popout = undefined;
+        const popState = this.frameOutput.get(popout.frame);
+        if (popState?.commitRaf !== undefined && typeof cancelAnimationFrame === 'function') {
+          cancelAnimationFrame(popState.commitRaf);
+        }
+        this.panelKeys.release(popState);
+        this.releaseFrameWalk(popout.frame);
+        this.frameOutput.delete(popout.frame);
+        popout.closeFromHost();
+        w.box.classList.remove('win-popped-out');
+      }
       this.panelKeys.release(this.frameOutput.get(w.frame));
       this.releaseFrameWalk(w.frame);
       this.blurWindowFrame(w);
@@ -3084,6 +3689,19 @@ export abstract class InGameShellController {
   }
 
   protected upgradeWindowToOverlay(w: GameWindow, control: MapControl): void {
+    if (w.popout) {
+      const popout = w.popout;
+      w.popout = undefined;
+      this.panelKeys.release(this.frameOutput.get(popout.frame));
+      this.releaseFrameWalk(popout.frame);
+      this.frameOutput.delete(popout.frame);
+      popout.closeFromHost();
+      w.box.classList.remove('win-popped-out');
+    }
+    w.popOutPill?.remove();
+    w.popOutPill = undefined;
+    w.popOutButton = undefined;
+    w.lastDragZone = undefined;
     this.panelKeys.release(this.frameOutput.get(w.frame));
     this.releaseFrameWalk(w.frame);
     this.floating.unregister(w.id);

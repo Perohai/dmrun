@@ -44,7 +44,7 @@ import { invalidateSprites, TILE } from './sprites.js';
 export { NativeBridge, bridgeWsUrl, readBridgeToken } from './native-bridge.js';
 export type { HostToShellMsg, ShellToHostMsg, StageRectMsg, SubmapBatch } from './native-bridge.js';
 
-import { InGameShellController, NativeGameHostAdapter } from './ingame-shell.js';
+import { InGameShellController, NativeGameHostAdapter, type GameWindow } from './ingame-shell.js';
 
 type NativeTextKey =
   | 'launcher'
@@ -1975,7 +1975,19 @@ export class NativeShell extends InGameShellController {
     this.muted = muted;
     this.renderQuickMuteButton();
     for (const w of this.windows.values()) {
-      w.frame.contentWindow?.postMessage({ dmrunMuted: this.muted }, '*');
+      this.postToWindowFrame(w, { dmrunMuted: this.muted });
+    }
+  }
+
+  protected override notifyPopupBlocked(): void {
+    if (!this.recoveryToast) {
+      this.showToast(text('windowPopOutBlocked'), {
+        severity: 'warning',
+        dismissible: true,
+        autoDismissMs: 5000,
+      });
+    } else {
+      super.notifyPopupBlocked();
     }
   }
 
@@ -3266,164 +3278,177 @@ export class NativeShell extends InGameShellController {
 
   private setupIframeBridge(): void {
     this.win.addEventListener('message', (e) => {
-      const from = [...this.windows.values()].find((w) => w.frame.contentWindow === e.source);
-      if (!from || !e.data || typeof e.data !== 'object') return;
-      const state = this.frameOutput.get(from.frame);
+      const from = this.findWindowBySource(e.source);
+      if (!from) return;
+      this.handleWindowMessage(from, e.data, from.popout?.frame.contentWindow === e.source);
+    }, { signal: this.listeners.signal });
+  }
 
-      if ('dmrunReleaseDirections' in e.data) {
-        if (e.source && from.selfManaged && state && state.gen === e.data.generation &&
-            e.data.dmrunReleaseDirections === true && Object.keys(e.data).length === 2) this.panelKeys.release(state);
+  protected override onPopoutFrameMessage(from: GameWindow, data: unknown): void {
+    this.handleWindowMessage(from, data, true);
+  }
+
+  private handleWindowMessage(from: GameWindow, rawData: unknown, fromPopout: boolean): void {
+    if (!rawData || typeof rawData !== 'object') return;
+    const data = rawData as Record<string, any>;
+    const activeFrame = fromPopout && from.popout ? from.popout.frame : from.frame;
+    const state = this.frameOutput.get(activeFrame);
+
+    if ('dmrunReleaseDirections' in data) {
+      if (from.selfManaged && state && state.gen === data.generation &&
+          data.dmrunReleaseDirections === true && Object.keys(data).length === 2) this.panelKeys.release(state);
+      return;
+    }
+    if ('dmrunWalk' in data) {
+      if (!from.selfManaged || !isIframeWalkMessage(data, state?.gen)) return;
+      if (!data.dmrunWalk) {
+        this.releaseFrameWalk(activeFrame);
         return;
       }
-      if ('dmrunWalk' in e.data) {
-        if (!e.source || !from.selfManaged || !isIframeWalkMessage(e.data, state?.gen)) return;
-        if (!e.data.dmrunWalk) {
-          this.releaseFrameWalk(from.frame);
-          return;
-        }
-        // The sandboxed bridge checks its own editable fields and IME. TGUI
-        // sends directions via winset; only supply its missing Alt to Rust.
-        if (this.walkFrame === from.frame || !this.canSendLine() || this.composing ||
-            this.doc.hidden || !this.doc.hasFocus() || this.doc.activeElement !== from.frame ||
-            !this.shown(from) || from.frame.inert || from.box.inert || this.doc.querySelector(BLOCKING_SELECTOR)) return;
-        // Rust releases held keys on stage_focus(false), so finish that handoff first.
-        if (this.stageFocused) this.setStageFocus(false);
-        else this.releaseFrameWalk();
-        this.walkFrame = from.frame;
-        this.send({ t: 'map_key', kind: 'down', code: 'AltLeft', key: 'Alt', shift: false, ctrl: false, alt: true, repeat: false });
-        return;
+      // The sandboxed bridge checks its own editable fields and IME. TGUI
+      // sends directions via winset; only supply its missing Alt to Rust.
+      const frameActive = fromPopout
+        ? !from.popout?.closed
+        : (!this.doc.hidden && this.doc.hasFocus() && this.doc.activeElement === from.frame && !from.frame.inert && !from.box.inert);
+      if (this.walkFrame === activeFrame || !this.canSendLine() || this.composing ||
+          !frameActive || !this.shown(from) || this.doc.querySelector(BLOCKING_SELECTOR)) return;
+      // Rust releases held keys on stage_focus(false), so finish that handoff first.
+      if (this.stageFocused) this.setStageFocus(false);
+      else this.releaseFrameWalk();
+      this.walkFrame = activeFrame;
+      this.send({ t: 'map_key', kind: 'down', code: 'AltLeft', key: 'Alt', shift: false, ctrl: false, alt: true, repeat: false });
+      return;
+    }
+
+    if (state && data.dmrunDocumentLoaded === state.gen) {
+      state.ready = true;
+      if (from.id === 'tooltip') this.syncTooltipFonts(from);
+      this.postBox(from);
+      this.postToWindowFrame(from, { dmrunMuted: this.muted });
+      for (const item of state.queue.splice(0)) {
+        this.postToWindowFrame(from, { dmrunOutput: item, generation: state.gen });
       }
-
-      if (state && e.data.dmrunDocumentLoaded === state.gen) {
-        state.ready = true;
-        if (from.id === 'tooltip') this.syncTooltipFonts(from);
-        this.postBox(from);
-        from.frame.contentWindow?.postMessage({ dmrunMuted: this.muted }, '*');
-        for (const item of state.queue.splice(0)) {
-          from.frame.contentWindow?.postMessage({ dmrunOutput: item, generation: state.gen }, '*');
-        }
-        if (from.docked === 'stat') {
-          state.dockReady = true;
-          this.showDocked(from);
-        }
-        this.focusWindowIfRequested(from);
-        return;
-      }
-
-      if (e.data.generation !== undefined && e.data.generation !== state?.gen) return;
-
-      if (e.data.dmrunEscape === true && state && e.data.generation === state.gen && from.overlay && this.shown(from) &&
-          !this.doc.querySelector(BLOCKING_SELECTOR)) {
-        const macro = this.macros.get('ESCAPE');
-        if (macro) {
-          this.runCommand(macro.command, 'Escape');
-        } else {
-          this.send({ t: 'map_key', kind: 'down', code: 'Escape', key: 'Escape', shift: false, ctrl: false, alt: false, repeat: false });
-          this.send({ t: 'map_key', kind: 'up', code: 'Escape', key: 'Escape', shift: false, ctrl: false, alt: false, repeat: false });
-        }
-      }
-
-      if (isIframeHotkeyPayload(e.data.dmrunHotkey) && state && e.data.generation === state.gen &&
-          this.mode !== 'launcher' && !this.composing && !this.doc.hidden &&
-          !this.doc.querySelector(BLOCKING_SELECTOR)) {
-        const hk = e.data.dmrunHotkey;
-        if (hk.code === 'F11' && !hk.ctrl && !hk.alt && !hk.shift && !this.macros.has('F11')) {
-          if (hk.kind === 'down' && !hk.repeat) this.toggleFullscreen();
-        } else if (hk.code === 'F4' && !hk.ctrl && this.developerMode &&
-            (hk.shift ? !hk.alt : hk.alt ? !this.macros.has('ALT+F4') : !this.macros.has('F4') && !this.macros.has('ANY'))) {
-          if (hk.kind === 'down' && !hk.repeat) this.toggleInspector();
-        } else if ((hk.code === 'F3' || hk.key === 'F3') && !hk.ctrl && !hk.shift && this.developerMode &&
-            ((!hk.alt && !this.macros.has('F3') && !this.macros.has('ANY')) ||
-             (hk.alt && !this.macros.has('ALT+F3')))) {
-          if (hk.kind === 'down' && !hk.repeat) this.toggleF3Hud();
-        } else {
-          if (hk.kind === 'down') this.heldMapKeys.set(hk.code, hk.key);
-          else this.heldMapKeys.delete(hk.code);
-          this.send({
-            t: 'map_key',
-            kind: hk.kind,
-            code: hk.code,
-            key: hk.key,
-            shift: !!hk.shift,
-            ctrl: !!hk.ctrl,
-            alt: !!hk.alt,
-            repeat: !!hk.repeat,
-          });
-        }
-      }
-
-      if (e.data.dmrunFocus === true && state && e.data.generation === state.gen && !from.box.inert) {
-        this.clearFrameHostSelection(from.frame);
-        this.floating.focus(from.id);
-      }
-
-      if ('dmrunDragZone' in e.data && isDragZonePayload(e.data.dmrunDragZone) && state && e.data.generation === state.gen &&
-          from.selfManaged && !from.docked && !from.overlay && !from.utility) {
-        this.updateWindowDragStrip(from, e.data.dmrunDragZone);
-      }
-
-      if (isIframeDragStartPayload(e.data.dmrunDragStart) && state && e.data.generation === state.gen &&
-          from.selfManaged && !from.docked && !from.overlay && !from.utility && !from.box.inert && this.shown(from)) {
-        this.startIframeDrag(from, state, e.data.dmrunDragStart);
-      }
-
-      if (isIframeDragMovePayload(e.data.dmrunDragMove) && state && e.data.generation === state.gen &&
-          this.activeIframeDrag?.windowId === from.id) {
-        const move = e.data.dmrunDragMove;
-        if (typeof move.dx === 'number' && typeof move.dy === 'number') {
-          this.activeIframeDrag.moveByDelta(move.dx, move.dy);
-        } else if (typeof move.clientX === 'number' && typeof move.clientY === 'number') {
-          this.activeIframeDrag.moveByIframeClient(move.clientX, move.clientY, move.seq);
-        }
-      }
-
-      if (e.data.dmrunDragCancel && state && e.data.generation === state.gen && this.activeIframeDrag?.windowId === from.id) {
-        const cancel = typeof e.data.dmrunDragCancel === 'object' ? e.data.dmrunDragCancel : null;
-        const notify = !!cancel?.notify;
-        if (notify && typeof cancel?.dx === 'number' && Number.isFinite(cancel.dx) &&
-            typeof cancel?.dy === 'number' && Number.isFinite(cancel.dy)) {
-          this.activeIframeDrag.moveByDelta(cancel.dx, cancel.dy);
-        }
-        this.activeIframeDrag.stop(notify);
-      }
-
-      if (from.docked === 'chat' && state && e.data.generation === state.gen && typeof e.data.dmrunCommandInput === 'boolean') {
-        from.providesInput = e.data.dmrunCommandInput;
-        this.updateCommandBar();
-      }
-
-      if (from.docked && state && e.data.generation === state.gen && isDockedBrowserReadyMessage(e.data)) {
+      if (from.docked === 'stat') {
         state.dockReady = true;
         this.showDocked(from);
       }
+      this.focusWindowIfRequested(from);
+      return;
+    }
 
-      const href = e.data.dmrunTopic;
-      if (typeof href === 'string') {
-        this.send({ t: 'topic', href, window: from.id });
-      }
+    if (data.generation !== undefined && data.generation !== state?.gen) return;
 
-      const call = e.data.dmrunCall;
-      if (typeof call === 'string' && e.data.generation === state?.gen) {
-        this.windowCall(from, call, e.data.geometrySequence);
+    if (data.dmrunEscape === true && state && data.generation === state.gen && from.overlay && this.shown(from) &&
+        !this.doc.querySelector(BLOCKING_SELECTOR)) {
+      const macro = this.macros.get('ESCAPE');
+      if (macro) {
+        this.runCommand(macro.command, 'Escape');
+      } else {
+        this.send({ t: 'map_key', kind: 'down', code: 'Escape', key: 'Escape', shift: false, ctrl: false, alt: false, repeat: false });
+        this.send({ t: 'map_key', kind: 'up', code: 'Escape', key: 'Escape', shift: false, ctrl: false, alt: false, repeat: false });
       }
+    }
 
-      if (isSubMapSyncPayload(e.data.dmrunSubmap) && e.data.generation === state?.gen) {
-        this.applySubMapSync(from, e.data.dmrunSubmap);
+    if (isIframeHotkeyPayload(data.dmrunHotkey) && state && data.generation === state.gen &&
+        this.mode !== 'launcher' && !this.composing && !this.doc.hidden &&
+        !this.doc.querySelector(BLOCKING_SELECTOR)) {
+      const hk = data.dmrunHotkey;
+      if (hk.code === 'F11' && !hk.ctrl && !hk.alt && !hk.shift && !this.macros.has('F11')) {
+        if (hk.kind === 'down' && !hk.repeat) this.toggleFullscreen();
+      } else if (hk.code === 'F4' && !hk.ctrl && this.developerMode &&
+          (hk.shift ? !hk.alt : hk.alt ? !this.macros.has('ALT+F4') : !this.macros.has('F4') && !this.macros.has('ANY'))) {
+        if (hk.kind === 'down' && !hk.repeat) this.toggleInspector();
+      } else if ((hk.code === 'F3' || hk.key === 'F3') && !hk.ctrl && !hk.shift && this.developerMode &&
+          ((!hk.alt && !this.macros.has('F3') && !this.macros.has('ANY')) ||
+           (hk.alt && !this.macros.has('ALT+F3')))) {
+        if (hk.kind === 'down' && !hk.repeat) this.toggleF3Hud();
+      } else {
+        if (hk.kind === 'down') this.heldMapKeys.set(hk.code, hk.key);
+        else this.heldMapKeys.delete(hk.code);
+        this.send({
+          t: 'map_key',
+          kind: hk.kind,
+          code: hk.code,
+          key: hk.key,
+          shift: !!hk.shift,
+          ctrl: !!hk.ctrl,
+          alt: !!hk.alt,
+          repeat: !!hk.repeat,
+        });
       }
+    }
 
-      const lg = e.data.dmrunLog;
-      if (lg && typeof lg.text === 'string') {
-        (lg.level === 'error' ? console.error : lg.level === 'warn' ? console.warn : console.log)(`[${from.id}] ${lg.text}`);
-      }
+    if (!fromPopout && data.dmrunFocus === true && state && data.generation === state.gen && !from.box.inert) {
+      this.clearFrameHostSelection(from.frame);
+      this.floating.focus(from.id);
+    }
 
-      const st = e.data.dmrunStorage;
-      if (st && typeof st.id === 'number') {
-        from.frame.contentWindow?.postMessage(
-          { dmrunStorageReply: { id: st.id, value: this.handleStorage(st) }, generation: state?.gen },
-          '*',
-        );
+    if (!fromPopout && !from.popout && 'dmrunDragZone' in data && isDragZonePayload(data.dmrunDragZone) && state && data.generation === state.gen &&
+        from.selfManaged && !from.docked && !from.overlay && !from.utility) {
+      this.updateWindowDragStrip(from, data.dmrunDragZone);
+    }
+
+    if (!fromPopout && !from.popout && isIframeDragStartPayload(data.dmrunDragStart) && state && data.generation === state.gen &&
+        from.selfManaged && !from.docked && !from.overlay && !from.utility && !from.box.inert && this.shown(from)) {
+      this.startIframeDrag(from, state, data.dmrunDragStart);
+    }
+
+    if (!fromPopout && isIframeDragMovePayload(data.dmrunDragMove) && state && data.generation === state.gen &&
+        this.activeIframeDrag?.windowId === from.id) {
+      const move = data.dmrunDragMove;
+      if (typeof move.dx === 'number' && typeof move.dy === 'number') {
+        this.activeIframeDrag.moveByDelta(move.dx, move.dy);
+      } else if (typeof move.clientX === 'number' && typeof move.clientY === 'number') {
+        this.activeIframeDrag.moveByIframeClient(move.clientX, move.clientY, move.seq);
       }
-    }, { signal: this.listeners.signal });
+    }
+
+    if (!fromPopout && data.dmrunDragCancel && state && data.generation === state.gen && this.activeIframeDrag?.windowId === from.id) {
+      const cancel = typeof data.dmrunDragCancel === 'object' ? data.dmrunDragCancel : null;
+      const notify = !!cancel?.notify;
+      if (notify && typeof cancel?.dx === 'number' && Number.isFinite(cancel.dx) &&
+          typeof cancel?.dy === 'number' && Number.isFinite(cancel.dy)) {
+        this.activeIframeDrag.moveByDelta(cancel.dx, cancel.dy);
+      }
+      this.activeIframeDrag.stop(notify);
+    }
+
+    if (from.docked === 'chat' && state && data.generation === state.gen && typeof data.dmrunCommandInput === 'boolean') {
+      from.providesInput = data.dmrunCommandInput;
+      this.updateCommandBar();
+    }
+
+    if (from.docked && state && data.generation === state.gen && isDockedBrowserReadyMessage(data)) {
+      state.dockReady = true;
+      this.showDocked(from);
+    }
+
+    const href = data.dmrunTopic;
+    if (typeof href === 'string') {
+      this.send({ t: 'topic', href, window: from.id });
+    }
+
+    const call = data.dmrunCall;
+    if (typeof call === 'string' && data.generation === state?.gen) {
+      this.windowCall(from, call, data.geometrySequence);
+    }
+
+    if (isSubMapSyncPayload(data.dmrunSubmap) && data.generation === state?.gen) {
+      this.applySubMapSync(from, data.dmrunSubmap);
+    }
+
+    const lg = data.dmrunLog;
+    if (lg && typeof lg.text === 'string') {
+      (lg.level === 'error' ? console.error : lg.level === 'warn' ? console.warn : console.log)(`[${from.id}] ${lg.text}`);
+    }
+
+    const st = data.dmrunStorage;
+    if (st && typeof st.id === 'number') {
+      this.postToWindowFrame(from, {
+        dmrunStorageReply: { id: st.id, value: this.handleStorage(st) },
+        generation: state?.gen,
+      });
+    }
   }
 
   // ---------- Skin & fonts ----------

@@ -229,7 +229,7 @@ type CachedDrawOp = DrawOp & {
 const OVERSCAN_TILES = 2;
 const OVERSCAN = OVERSCAN_TILES * TILE;
 
-import { InGameShellController, WebGameHostAdapter } from './ingame-shell.js';
+import { InGameShellController, WebGameHostAdapter, type GameWindow } from './ingame-shell.js';
 
 type SurfaceScale = readonly [number, number];
 const UNIT_SCALE: SurfaceScale = [1, 1];
@@ -1010,7 +1010,7 @@ class Game extends InGameShellController {
         this.pendingPings.clear();
         this.pending = null;
         this.sounds.play({ file: '' });
-        for (const w of this.windows.values()) w.frame.contentWindow?.postMessage({ dmrunMuted: true }, '*');
+        for (const w of this.windows.values()) this.postToWindowFrame(w, { dmrunMuted: true });
         this.devtools.setNetworkRtt(null);
         this.cancelMousePress(false);
         this.suppressClick = false;
@@ -1101,7 +1101,7 @@ class Game extends InGameShellController {
       this.startWebGPU();
     }
     if (this.settings.audio.muted !== settings.audio.muted) {
-      for (const w of this.windows.values()) w.frame.contentWindow?.postMessage({ dmrunMuted: settings.audio.muted }, '*');
+      for (const w of this.windows.values()) this.postToWindowFrame(w, { dmrunMuted: settings.audio.muted });
     }
     if (settings.display.performanceHud !== this.settings.display.performanceHud) {
       this.performanceMeter.reset();
@@ -3654,129 +3654,140 @@ class Game extends InGameShellController {
     });
     window.addEventListener('message', (e) => {
       // Only our own browse() windows may send Topic() calls.
-      const from = [...this.windows.values()].find((w) => w.frame.contentWindow === e.source);
-      if (!from || !e.data || typeof e.data !== 'object') return;
-      const state = this.frameOutput.get(from.frame);
-      if ('dmrunReleaseDirections' in e.data) {
-        if (e.source && from.selfManaged && state && state.gen === e.data.generation &&
-            e.data.dmrunReleaseDirections === true && Object.keys(e.data).length === 2) this.panelKeys.release(state);
-        return;
-      }
-      if ('dmrunWalk' in e.data) {
-        if (!e.source || !from.selfManaged || !isIframeWalkMessage(e.data, state?.gen)) return;
-        if (!e.data.dmrunWalk || (this.shown(from) && !from.frame.inert && !from.box.inert)) {
-          this.input.setFrameWalk(from.frame, e.data.dmrunWalk);
-        }
-        return;
-      }
-      if (state && e.data?.dmrunDocumentLoaded === state.gen) {
-        state.ready = true;
-        if (from.id === 'tooltip') this.syncTooltipFonts(from);
-        this.postBox(from);
-        from.frame.contentWindow?.postMessage({ dmrunMuted: this.settings.audio.muted }, '*');
-        for (const item of state.queue.splice(0)) {
-          from.frame.contentWindow?.postMessage({ dmrunOutput: item, generation: state.gen }, '*');
-        }
-        if (from.docked === 'stat') {
-          state.dockReady = true;
-          this.showDocked(from);
-        }
-        this.focusWindowIfRequested(from);
-        return;
-      }
-      if (e.data?.generation !== undefined && e.data.generation !== state?.gen) return;
-      if (e.data.dmrunEscape === true && state && e.data.generation === state.gen && from.overlay && this.shown(from) &&
-          !document.querySelector('.modal, dialog[open], #player-settings[open], #dm-settings-overlay.open:not(.dm-settings-floating), #dm-settings-overlay.open.dm-settings-focused')) {
-        const macro = this.macros.get('ESCAPE');
-        if (macro) {
-          this.cancelMousePress();
-          this.runCommand(macro.command, 'Escape');
-        }
-      }
-      if (isIframeHotkeyPayload(e.data.dmrunHotkey) && state && e.data.generation === state.gen &&
-          !document.hidden && !document.querySelector('.modal, dialog[open], #player-settings[open], #dm-settings-overlay.open:not(.dm-settings-floating), #dm-settings-overlay.open.dm-settings-focused')) {
-        const hk = e.data.dmrunHotkey;
-        const synth = {
-          code: hk.code,
-          key: hk.key,
-          shiftKey: !!hk.shift,
-          ctrlKey: !!hk.ctrl,
-          altKey: !!hk.alt,
-          metaKey: false,
-          repeat: !!hk.repeat,
-          isComposing: false,
-          keyCode: 0,
-        } as KeyboardEvent;
-        if (hk.kind === 'down') {
-          if (!hk.repeat) {
-            const match = macroCommand(this.macros, synth, false, true);
-            if (match) this.runCommand(...match);
-          }
-        } else {
-          const match = macroCommand(this.macros, synth, true, true);
-          if (match) this.runCommand(...match);
-        }
-      }
-      if (e.data.dmrunFocus === true && state && e.data.generation === state.gen && !from.box.inert) {
-        this.clearFrameHostSelection(from.frame);
-        this.floating.focus(from.id);
-      }
-      if ('dmrunDragZone' in e.data && isDragZonePayload(e.data.dmrunDragZone) && state && e.data.generation === state.gen &&
-          from.selfManaged && !from.docked && !from.overlay && !from.utility) {
-        this.updateWindowDragStrip(from, e.data.dmrunDragZone);
-      }
-      if (isIframeDragStartPayload(e.data.dmrunDragStart) && state && e.data.generation === state.gen &&
-          from.selfManaged && !from.docked && !from.overlay && !from.utility && !from.box.inert && this.shown(from)) {
-        this.startIframeDrag(from, state, e.data.dmrunDragStart);
-      }
-      if (isIframeDragMovePayload(e.data.dmrunDragMove) && state && e.data.generation === state.gen &&
-          this.activeIframeDrag?.windowId === from.id) {
-        const move = e.data.dmrunDragMove;
-        if (typeof move.dx === 'number' && typeof move.dy === 'number') {
-          this.activeIframeDrag.moveByDelta(move.dx, move.dy);
-        } else if (typeof move.clientX === 'number' && typeof move.clientY === 'number') {
-          this.activeIframeDrag.moveByIframeClient(move.clientX, move.clientY, move.seq);
-        }
-      }
-      if (e.data.dmrunDragCancel && state && e.data.generation === state.gen && this.activeIframeDrag?.windowId === from.id) {
-        const cancel = typeof e.data.dmrunDragCancel === 'object' ? e.data.dmrunDragCancel : null;
-        const notify = !!cancel?.notify;
-        if (notify && typeof cancel?.dx === 'number' && Number.isFinite(cancel.dx) &&
-            typeof cancel?.dy === 'number' && Number.isFinite(cancel.dy)) {
-          this.activeIframeDrag.moveByDelta(cancel.dx, cancel.dy);
-        }
-        this.activeIframeDrag.stop(notify);
-      }
-      if (from.docked === 'chat' && state && e.data.generation === state.gen && typeof e.data.dmrunCommandInput === 'boolean') {
-        from.providesInput = e.data.dmrunCommandInput;
-        this.updateCommandBar();
-      }
-      if (from.docked && state && e.data.generation === state.gen && isDockedBrowserReadyMessage(e.data)) {
-        state.dockReady = true;
-        this.showDocked(from);
-      }
-      const href = e.data?.dmrunTopic;
-      if (typeof href === 'string') this.send({ t: 'topic', href });
-      const call = e.data?.dmrunCall;
-      if (typeof call === 'string' && e.data.generation === state?.gen) this.windowCall(from, call, e.data.geometrySequence);
-      if (isSubMapSyncPayload(e.data?.dmrunSubmap) && e.data.generation === state?.gen) {
-        this.applySubMapSync(from, e.data.dmrunSubmap);
-      }
-      const lg = e.data?.dmrunLog;
-      if (lg && typeof lg.text === 'string') {
-        const id = [...this.windows].find(([, w]) => w === from)?.[0];
-        (lg.level === 'error' ? console.error : lg.level === 'warn' ? console.warn : console.log)(`[${id}] ${lg.text}`);
-      }
-      const st = e.data?.dmrunStorage;
-      if (st && typeof st.id === 'number') {
-        from.frame.contentWindow?.postMessage({ dmrunStorageReply: { id: st.id, value: this.storage(st) }, generation: state?.gen }, '*');
-      }
+      const from = this.findWindowBySource(e.source);
+      if (!from) return;
+      this.handleWindowMessage(from, e.data, from.popout?.frame.contentWindow === e.source);
     });
     $<HTMLSelectElement>('live-locale').addEventListener('change', (e) => {
       const locale = (e.target as HTMLSelectElement).value as Locale;
       setLocale(locale);
       this.send({ t: 'locale', locale });
     });
+  }
+
+  protected override onPopoutFrameMessage(from: GameWindow, data: unknown): void {
+    this.handleWindowMessage(from, data, true);
+  }
+
+  private handleWindowMessage(from: GameWindow, rawData: unknown, fromPopout: boolean): void {
+    if (!rawData || typeof rawData !== 'object') return;
+    const data = rawData as Record<string, any>;
+    const activeFrame = fromPopout && from.popout ? from.popout.frame : from.frame;
+    const state = this.frameOutput.get(activeFrame);
+    if ('dmrunReleaseDirections' in data) {
+      if (from.selfManaged && state && state.gen === data.generation &&
+          data.dmrunReleaseDirections === true && Object.keys(data).length === 2) this.panelKeys.release(state);
+      return;
+    }
+    if ('dmrunWalk' in data) {
+      if (!from.selfManaged || !isIframeWalkMessage(data, state?.gen)) return;
+      if (!data.dmrunWalk || (this.shown(from) && (fromPopout ? !from.popout?.closed : (!from.frame.inert && !from.box.inert)))) {
+        this.input.setFrameWalk(activeFrame, data.dmrunWalk);
+      }
+      return;
+    }
+    if (state && data.dmrunDocumentLoaded === state.gen) {
+      state.ready = true;
+      if (from.id === 'tooltip') this.syncTooltipFonts(from);
+      this.postBox(from);
+      this.postToWindowFrame(from, { dmrunMuted: this.settings.audio.muted });
+      for (const item of state.queue.splice(0)) {
+        this.postToWindowFrame(from, { dmrunOutput: item, generation: state.gen });
+      }
+      if (from.docked === 'stat') {
+        state.dockReady = true;
+        this.showDocked(from);
+      }
+      this.focusWindowIfRequested(from);
+      return;
+    }
+    if (data.generation !== undefined && data.generation !== state?.gen) return;
+    if (data.dmrunEscape === true && state && data.generation === state.gen && from.overlay && this.shown(from) &&
+        !document.querySelector('.modal, dialog[open], #player-settings[open], #dm-settings-overlay.open:not(.dm-settings-floating), #dm-settings-overlay.open.dm-settings-focused')) {
+      const macro = this.macros.get('ESCAPE');
+      if (macro) {
+        this.cancelMousePress();
+        this.runCommand(macro.command, 'Escape');
+      }
+    }
+    if (isIframeHotkeyPayload(data.dmrunHotkey) && state && data.generation === state.gen &&
+        !document.hidden && !document.querySelector('.modal, dialog[open], #player-settings[open], #dm-settings-overlay.open:not(.dm-settings-floating), #dm-settings-overlay.open.dm-settings-focused')) {
+      const hk = data.dmrunHotkey;
+      const synth = {
+        code: hk.code,
+        key: hk.key,
+        shiftKey: !!hk.shift,
+        ctrlKey: !!hk.ctrl,
+        altKey: !!hk.alt,
+        metaKey: false,
+        repeat: !!hk.repeat,
+        isComposing: false,
+        keyCode: 0,
+      } as KeyboardEvent;
+      if (hk.kind === 'down') {
+        if (!hk.repeat) {
+          const match = macroCommand(this.macros, synth, false, true);
+          if (match) this.runCommand(...match);
+        }
+      } else {
+        const match = macroCommand(this.macros, synth, true, true);
+        if (match) this.runCommand(...match);
+      }
+    }
+    if (!fromPopout && data.dmrunFocus === true && state && data.generation === state.gen && !from.box.inert) {
+      this.clearFrameHostSelection(from.frame);
+      this.floating.focus(from.id);
+    }
+    if (!fromPopout && !from.popout && 'dmrunDragZone' in data && isDragZonePayload(data.dmrunDragZone) && state && data.generation === state.gen &&
+        from.selfManaged && !from.docked && !from.overlay && !from.utility) {
+      this.updateWindowDragStrip(from, data.dmrunDragZone);
+    }
+    if (!fromPopout && !from.popout && isIframeDragStartPayload(data.dmrunDragStart) && state && data.generation === state.gen &&
+        from.selfManaged && !from.docked && !from.overlay && !from.utility && !from.box.inert && this.shown(from)) {
+      this.startIframeDrag(from, state, data.dmrunDragStart);
+    }
+    if (!fromPopout && isIframeDragMovePayload(data.dmrunDragMove) && state && data.generation === state.gen &&
+        this.activeIframeDrag?.windowId === from.id) {
+      const move = data.dmrunDragMove;
+      if (typeof move.dx === 'number' && typeof move.dy === 'number') {
+        this.activeIframeDrag.moveByDelta(move.dx, move.dy);
+      } else if (typeof move.clientX === 'number' && typeof move.clientY === 'number') {
+        this.activeIframeDrag.moveByIframeClient(move.clientX, move.clientY, move.seq);
+      }
+    }
+    if (!fromPopout && data.dmrunDragCancel && state && data.generation === state.gen && this.activeIframeDrag?.windowId === from.id) {
+      const cancel = typeof data.dmrunDragCancel === 'object' ? data.dmrunDragCancel : null;
+      const notify = !!cancel?.notify;
+      if (notify && typeof cancel?.dx === 'number' && Number.isFinite(cancel.dx) &&
+          typeof cancel?.dy === 'number' && Number.isFinite(cancel.dy)) {
+        this.activeIframeDrag.moveByDelta(cancel.dx, cancel.dy);
+      }
+      this.activeIframeDrag.stop(notify);
+    }
+    if (from.docked === 'chat' && state && data.generation === state.gen && typeof data.dmrunCommandInput === 'boolean') {
+      from.providesInput = data.dmrunCommandInput;
+      this.updateCommandBar();
+    }
+    if (from.docked && state && data.generation === state.gen && isDockedBrowserReadyMessage(data)) {
+      state.dockReady = true;
+      this.showDocked(from);
+    }
+    const href = data.dmrunTopic;
+    if (typeof href === 'string') this.send({ t: 'topic', href });
+    const call = data.dmrunCall;
+    if (typeof call === 'string' && data.generation === state?.gen) this.windowCall(from, call, data.geometrySequence);
+    if (isSubMapSyncPayload(data.dmrunSubmap) && data.generation === state?.gen) {
+      this.applySubMapSync(from, data.dmrunSubmap);
+    }
+    const lg = data.dmrunLog;
+    if (lg && typeof lg.text === 'string') {
+      const id = [...this.windows].find(([, w]) => w === from)?.[0];
+      (lg.level === 'error' ? console.error : lg.level === 'warn' ? console.warn : console.log)(`[${id}] ${lg.text}`);
+    }
+    const st = data.dmrunStorage;
+    if (st && typeof st.id === 'number') {
+      this.postToWindowFrame(from, { dmrunStorageReply: { id: st.id, value: this.storage(st) }, generation: state?.gen });
+    }
   }
 
   private leafIcon(op: DrawOp, load: boolean) {
