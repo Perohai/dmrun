@@ -39,7 +39,7 @@ try {
   const act = (k) => page.locator('.wb [data-action="' + k + '"]').first();
   const click = (k) => act(k).click();
 
-  const worldUrl = studio.origin + '/?token=' + studio.token + '&lang=zh-Hans&tool=world#atelier';
+  const worldUrl = studio.origin + '/?token=' + studio.token + '&lang=zh-Hans&style=default&tool=world#atelier';
   await page.goto(worldUrl);
   await canvas.waitFor();
   await delay(150);

@@ -161,7 +161,7 @@ const app: DeskApp = {
     navigate(next, id);
   },
 };
-function styleField() {
+function styleSelect() {
   const look = select([["flat", t("styleFlat")], ["default", t("styleDefault")]], desk ? "flat" : "default");
   look.onchange = () => run(async () => {
     const next = look.value === "flat";
@@ -173,7 +173,10 @@ function styleField() {
       if (current) look.value = desk ? "flat" : "default";
     }
   });
-  return field("look", look);
+  return look;
+}
+function styleField() {
+  return field("look", styleSelect());
 }
 let wantFlat = false, flatSeq = 0;
 async function setFlat(on: boolean): Promise<boolean> {
@@ -227,6 +230,11 @@ function shell() {
       if (v === view) tab.setAttribute("aria-current", "page");
       nav.append(tab);
     }
+    const styleSel = styleSelect();
+    styleSel.className = "utility";
+    styleSel.style.cssText = "width:auto;padding:3px 6px";
+    styleSel.title = t("look");
+    styleSel.setAttribute("aria-label", t("look"));
     const langSel = select(LOCALES.map((c) => [c, LOCALE_NAMES[c]] as const), language);
     langSel.className = "utility";
     langSel.style.cssText = "width:auto;padding:3px 6px";
@@ -253,6 +261,7 @@ function shell() {
         badge(t(status), status === "online" ? "ok" : "amber"),
         roleChip,
         lock,
+        styleSel,
         langSel,
         theme,
       ),

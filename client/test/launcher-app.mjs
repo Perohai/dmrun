@@ -342,6 +342,18 @@ test('Native mode: 3-tab IA, frameless window buttons, Sites inline Direct Conne
   document.querySelector('#dm-theme-menu [data-theme-option="dark"]').click();
   assert.equal(document.documentElement.dataset.theme, 'dark');
 
+  // Theme popover also exposes interface style switcher (Flat / Classic).
+  document.getElementById('dm-lbar-theme').click();
+  assert.deepEqual(
+    [...document.querySelectorAll('#dm-theme-menu [data-style-option]')].map((el) => el.dataset.styleOption),
+    ['flat', 'default'],
+  );
+  document.querySelector('#dm-theme-menu [data-style-option="default"]').click();
+  assert.equal(document.documentElement.dataset.style, undefined);
+  document.getElementById('dm-lbar-theme').click();
+  document.querySelector('#dm-theme-menu [data-style-option="flat"]').click();
+  assert.equal(document.documentElement.dataset.style, 'flat');
+
   // Feed launcher_state + custom SSO provider.
   app.applySettingsState({
     themeMode: 'dark',
@@ -3163,7 +3175,7 @@ test('keyboard navigation restores focus, keeps web browser commands, and never 
   assert.ok(press('ArrowDown'));
   assert.equal(document.activeElement.getAttribute('role'), 'menuitemradio');
   press('End');
-  assert.equal(document.activeElement.dataset.themeOption, 'dark');
+  assert.equal(document.activeElement.dataset.styleOption, 'default');
   press('Escape');
   assert.equal(document.activeElement.id, 'dm-lbar-theme');
   focus('dm-tab-home');

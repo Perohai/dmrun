@@ -15,6 +15,7 @@ import {
   type SsoProviderConfig,
   type StudioEmbedOpenMsg,
   type ThemeMode,
+  type ThemeStyle,
   type ToastSeverity,
   type UpdaterStateMsg,
   type UpdaterStatus,
@@ -22,7 +23,9 @@ import {
 } from './native-bridge.js';
 import {
   applyThemeMode,
+  applyThemeStyle,
   formatByteSize,
+  normalizeThemeStyle,
   normalizeUpdaterState,
   resolveEffectiveTheme,
   SettingsOverlay,
@@ -355,10 +358,13 @@ export class LauncherApp {
     this.doc.documentElement.lang = this.locale;
     applyThemeMode(this.doc, this.themeMode);
 
-    // Sync embedded Studio iframe whenever themeStyle (`data-style`) toggles.
+    // Sync titlebar menu and embedded Studio iframe whenever themeStyle (`data-style`) toggles.
     const MutationObs = (this.win as unknown as { MutationObserver?: typeof MutationObserver }).MutationObserver;
     if (typeof MutationObs === 'function') {
-      const styleObs = new MutationObs(() => this.syncEmbeddedStudioContext());
+      const styleObs = new MutationObs(() => {
+        this.renderTitlebar();
+        this.syncEmbeddedStudioContext();
+      });
       styleObs.observe(this.doc.documentElement, { attributes: true, attributeFilter: ['data-style'] });
       this.listeners.signal.addEventListener('abort', () => styleObs.disconnect(), { once: true });
     }
@@ -2270,9 +2276,21 @@ export class LauncherApp {
     target?.focus();
   }
 
+  private getThemeStyle(): ThemeStyle {
+    return this.doc.documentElement.dataset.style === 'flat' ? 'flat' : 'default';
+  }
+
+  setThemeStyle(style: ThemeStyle): void {
+    const normalized = applyThemeStyle(this.doc, normalizeThemeStyle(style));
+    this.settingsOverlay?.applySettingsState({ themeStyle: normalized });
+    this.renderTitlebar();
+    this.syncEmbeddedStudioContext();
+  }
+
   private renderTitlebar(): void {
+    const currentStyle = this.getThemeStyle();
     const snapshot = JSON.stringify([this.state.presetBrand?.name, this.state.version, this.releases.version,
-      this.locale, this.themeMode, resolveEffectiveTheme(this.themeMode, this.win), this.tab, this.openMenu,
+      this.locale, this.themeMode, resolveEffectiveTheme(this.themeMode, this.win), currentStyle, this.tab, this.openMenu,
       this.windowMaximized, this.hasAnySession(), this.state.hubAccount, this.state.ssoDomains, this.playerName]);
     if (snapshot === this.titlebarSnapshot) return;
     this.titlebarSnapshot = snapshot;
@@ -2532,6 +2550,53 @@ export class LauncherApp {
           this.setThemeMode(opt.mode);
           this.adapter.updateSettings?.({ themeMode: opt.mode });
           this.options.onThemeChange?.(opt.mode);
+          this.doc.getElementById('dm-lbar-theme')?.focus();
+        });
+        menu.append(item);
+      }
+
+      const sep = this.doc.createElement('div');
+      sep.className = 'dm-popover-sep';
+      sep.setAttribute('role', 'separator');
+      const styleHeading = this.doc.createElement('div');
+      styleHeading.className = 'dm-popover-label';
+      styleHeading.textContent = this.t('themeStyleHeading');
+      menu.append(sep, styleHeading);
+
+      const styleOpts: Array<{ style: ThemeStyle; label: CopyKey; icon: string }> = [
+        { style: 'flat', label: 'styleFlat', icon: ICONS.styleFlat },
+        { style: 'default', label: 'styleDefault', icon: ICONS.styleClassic },
+      ];
+      for (const opt of styleOpts) {
+        const active = opt.style === currentStyle;
+        const item = this.doc.createElement('button');
+        item.type = 'button';
+        item.className = 'dm-popover-item';
+        item.setAttribute('role', 'menuitemradio');
+        item.setAttribute('aria-checked', String(active));
+        item.dataset.styleOption = opt.style;
+
+        const main = this.doc.createElement('span');
+        main.className = 'dm-popover-item-main';
+        const ico = this.doc.createElement('span');
+        ico.className = 'dm-popover-ico';
+        this.setIcon(ico, opt.icon);
+        const lbl = this.doc.createElement('span');
+        lbl.textContent = this.t(opt.label);
+        main.append(ico, lbl);
+        item.append(main);
+
+        if (active) {
+          const chk = this.doc.createElement('span');
+          chk.className = 'dm-popover-check';
+          this.setIcon(chk, ICONS.check);
+          item.append(chk);
+        }
+        item.addEventListener('click', (e) => {
+          e.stopPropagation();
+          this.openMenu = null;
+          this.setThemeStyle(opt.style);
+          this.adapter.updateSettings?.({ themeStyle: opt.style });
           this.doc.getElementById('dm-lbar-theme')?.focus();
         });
         menu.append(item);
@@ -3493,9 +3558,9 @@ export class LauncherApp {
     wrap.append(head);
 
     const highlights: Array<{ title: CopyKey; desc: CopyKey; icon: string }> = [
-      { title: 'hlGpuTitle', desc: 'hlGpuDesc', icon: ICONS.orbit },
+      { title: 'hlGpuTitle', desc: 'hlGpuDesc', icon: ICONS.gpu },
       { title: 'hlTguiTitle', desc: 'hlTguiDesc', icon: ICONS.desktop },
-      { title: 'hlAudioTitle', desc: 'hlAudioDesc', icon: ICONS.sites },
+      { title: 'hlAudioTitle', desc: 'hlAudioDesc', icon: ICONS.audio },
       { title: 'hlStudioTitle', desc: 'hlStudioDesc', icon: ICONS.studio },
     ];
     const grid = this.doc.createElement('div');
@@ -3672,9 +3737,9 @@ export class LauncherApp {
 
     const ateliers: Array<{ persona: StudioPersona; title: CopyKey; desc: CopyKey; icon: string }> = [
       { persona: 'world', title: 'toolWorldTitle', desc: 'toolWorldDesc', icon: ICONS.world },
-      { persona: 'dmi', title: 'toolDmiTitle', desc: 'toolDmiDesc', icon: ICONS.orbit },
+      { persona: 'dmi', title: 'toolDmiTitle', desc: 'toolDmiDesc', icon: ICONS.sprite },
       { persona: 'gags', title: 'toolGagsTitle', desc: 'toolGagsDesc', icon: ICONS.palette },
-      { persona: 'dmm', title: 'toolDmmTitle', desc: 'toolDmmDesc', icon: ICONS.sites },
+      { persona: 'dmm', title: 'toolDmmTitle', desc: 'toolDmmDesc', icon: ICONS.map },
       { persona: 'developer', title: 'toolDevTitle', desc: 'toolDevDesc', icon: ICONS.studio },
     ];
     for (const item of ateliers) {
@@ -5170,9 +5235,9 @@ export class LauncherApp {
     // Built-in Studio Ateliers & Developer Workbench
     const ateliers: Array<{ persona: StudioPersona; title: CopyKey; desc: CopyKey; icon: string; pill?: HTMLElement | null }> = [
       { persona: 'world', title: 'toolWorldTitle', desc: 'toolWorldDesc', icon: ICONS.world },
-      { persona: 'dmi', title: 'toolDmiTitle', desc: 'toolDmiDesc', icon: ICONS.orbit, pill: counts ? this.makePill(`.dmi ${counts.dmi}${plus}`, 'mono') : null },
+      { persona: 'dmi', title: 'toolDmiTitle', desc: 'toolDmiDesc', icon: ICONS.sprite, pill: counts ? this.makePill(`.dmi ${counts.dmi}${plus}`, 'mono') : null },
       { persona: 'gags', title: 'toolGagsTitle', desc: 'toolGagsDesc', icon: ICONS.palette, pill: counts ? this.makePill(`GAGS ${counts.gags}${plus}`, 'mono') : null },
-      { persona: 'dmm', title: 'toolDmmTitle', desc: 'toolDmmDesc', icon: ICONS.sites, pill: counts ? this.makePill(`.dmm ${counts.dmm}${plus}`, 'mono') : null },
+      { persona: 'dmm', title: 'toolDmmTitle', desc: 'toolDmmDesc', icon: ICONS.map, pill: counts ? this.makePill(`.dmm ${counts.dmm}${plus}`, 'mono') : null },
       { persona: 'developer', title: 'toolDevTitle', desc: 'toolDevDesc', icon: ICONS.studio },
     ];
     for (const item of ateliers) {

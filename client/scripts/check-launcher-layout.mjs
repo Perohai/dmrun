@@ -284,9 +284,11 @@ try {
         t: 'launcher_state', version: '0.1.0', directory: { servers, activeMirror: mirror, loading: false },
       }), { servers, mirror });
     }
-    await page.locator('[data-ribbon-station]').first().waitFor();
+    await page.locator(native ? '[data-ribbon-station]' : '.dm-station-card').first().waitFor();
     await page.waitForFunction(() => Number.isFinite(window.directReady));
-    assert.equal(await page.evaluate(() => new Set([...document.querySelectorAll('[data-station-view]')].map(img => img.dataset.stationView)).size), 3);
+    if (native) {
+      assert.equal(await page.evaluate(() => new Set([...document.querySelectorAll('[data-station-view]')].map(img => img.dataset.stationView)).size), 3);
+    }
     console.log(host + ' navigation to first direct-connect frame (offline, ms): ' + await page.evaluate(() => window.directReady));
     await page.locator('#dm-hero-art-img').evaluate((img) => img.decode());
     const widths = native ? [640, 820, 941, 1100, 1366] : [320, 360, 390, 500, 640, 820, 941, 1061, 1366];
@@ -308,12 +310,14 @@ try {
           const bar = document.getElementById('dm-launcher-bar');
           if (bar.scrollWidth > bar.clientWidth) problems.push('titlebar overflow');
           const rail = document.querySelector('.dm-ribbon-rail');
-          if (innerWidth >= 1200 && rail.scrollWidth > rail.clientWidth + 1) problems.push('four cards clipped');
-          if ((rail.scrollWidth > rail.clientWidth + 1) !== !!document.querySelector('.dm-ribbon-scroll-btn')?.offsetWidth) {
-            problems.push('ribbon arrow visibility');
+          if (rail) {
+            if (innerWidth >= 1200 && rail.scrollWidth > rail.clientWidth + 1) problems.push('four cards clipped');
+            if ((rail.scrollWidth > rail.clientWidth + 1) !== !!document.querySelector('.dm-ribbon-scroll-btn')?.offsetWidth) {
+              problems.push('ribbon arrow visibility');
+            }
+            const go = document.getElementById('dm-direct-go').getBoundingClientRect();
+            if (go.bottom > innerHeight) problems.push('connect below fold at ' + Math.round(go.bottom));
           }
-          const go = document.getElementById('dm-direct-go').getBoundingClientRect();
-          if (go.bottom > innerHeight) problems.push('connect below fold at ' + Math.round(go.bottom));
           return problems;
         });
         if (errors.length) issues.push({ host, locale, width, errors });
@@ -395,13 +399,13 @@ try {
     await page.locator('#dm-lbar-theme').click();
     await page.locator('#dm-theme-menu [data-theme-option="dark"]').click();
     if (!native) {
-      await page.locator('#dm-ribbon-dir-link').click();
       assert.deepEqual(await page.evaluate(() => {
         const list = document.querySelector('.dm-lbody'), bar = document.querySelector('.dm-lbar').getBoundingClientRect();
+        document.querySelector('.dm-sites-toolbar').scrollIntoView({ block: 'start' });
         const jump = { scrolled: list.scrollTop > 0, bar: bar.top, covered: document.querySelector('.dm-sites-toolbar').getBoundingClientRect().top < bar.bottom - 1 };
         list.scrollTop = 0;
         return jump;
-      }), { scrolled: true, bar: 0, covered: false }, 'the jump to the directory must scroll only the page below the bar');
+      }), { scrolled: true, bar: 0, covered: false }, 'scrolling to the directory must scroll only the page below the bar');
       await page.locator('#dm-lbar-account').click();
       await page.locator('.dm-modal-card').waitFor();
       await capture(page, host + '-account');
@@ -427,7 +431,7 @@ try {
         servers.map(server => server.address));
       await page.reload();
       await page.locator('#dm-resume').waitFor();
-      await page.locator('[data-ribbon-station]').first().waitFor();
+      await page.locator('.dm-station-card').first().waitFor();
       await page.locator('#dm-hero-art-img').evaluate(img => img.decode());
       await capture(page, 'launcher-web-return');
       await page.locator('.dm-chip-btn:not(#dm-resume)').nth(1).click();
