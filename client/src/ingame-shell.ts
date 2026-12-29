@@ -914,6 +914,23 @@ export abstract class InGameShellController {
     });
   }
 
+  private applyPopOutPillPosition(w: GameWindow, zone: DragZoneRect | null | undefined): void {
+    if (!w.popOutPill) return;
+    if (!zone) {
+      w.popOutPill.style.right = '';
+      w.popOutPill.style.top = '';
+      return;
+    }
+    const rightInset = zone.rightInset;
+    w.popOutPill.style.right = typeof rightInset === 'number' && Number.isFinite(rightInset) && rightInset >= 0
+      ? `${Math.max(8, Math.round(rightInset) + 6)}px`
+      : '';
+    const pillTop = zone.pillTop;
+    w.popOutPill.style.top = typeof pillTop === 'number' && Number.isFinite(pillTop) && pillTop >= 0
+      ? `${Math.max(1, Math.round((w.frame.offsetTop || 0) + pillTop))}px`
+      : '';
+  }
+
   protected syncPopOutControls(w: GameWindow): void {
     const eligible = this.canPopOut(w);
     if (w.popOutButton) w.popOutButton.hidden = !eligible;
@@ -935,15 +952,10 @@ export abstract class InGameShellController {
         w.popOutPill = pill;
       }
       w.popOutPill.hidden = false;
-      const rightInset = w.lastDragZone?.rightInset;
-      if (typeof rightInset === 'number' && Number.isFinite(rightInset) && rightInset >= 0) {
-        w.popOutPill.style.right = `${Math.max(8, Math.round(rightInset) + 6)}px`;
-      } else {
-        w.popOutPill.style.right = '';
-      }
+      this.applyPopOutPillPosition(w, w.lastDragZone);
     } else if (w.popOutPill) {
       w.popOutPill.hidden = true;
-      w.popOutPill.style.right = '';
+      this.applyPopOutPillPosition(w, null);
     }
     const nowVisible = !!w.popOutPill && !w.popOutPill.hidden;
     if (wasVisible !== nowVisible && w.lastDragZone) {
@@ -1043,7 +1055,7 @@ export abstract class InGameShellController {
     w.frame.inert = true;
     w.lastDragZone = undefined;
     if (w.dragStrip) w.dragStrip.style.display = 'none';
-    if (w.popOutPill) w.popOutPill.style.right = '';
+    this.applyPopOutPillPosition(w, null);
     this.floating.setVisible(w.id, false);
 
     const gen = (prevState?.gen ?? 0) + 1;
@@ -1120,7 +1132,7 @@ export abstract class InGameShellController {
     this.guardFrameHostSelection(frame);
     w.lastDragZone = undefined;
     if (w.dragStrip) w.dragStrip.style.display = 'none';
-    if (w.popOutPill) w.popOutPill.style.right = '';
+    this.applyPopOutPillPosition(w, null);
     this.frameOutput.set(frame, state);
     if (w.selfManaged) frame.addEventListener('click', event => {
       this.clearFrameHostSelection(frame);
@@ -1320,7 +1332,7 @@ export abstract class InGameShellController {
       this.guardFrameHostSelection(frame);
       w.lastDragZone = undefined;
       if (w.dragStrip) w.dragStrip.style.display = 'none';
-      if (w.popOutPill) w.popOutPill.style.right = '';
+      this.applyPopOutPillPosition(w, null);
       if (hadFocus) w.wantFocus = true;
       for (const [mapId, m] of this.subMaps) {
         if (m.parent === w.id) {
@@ -1638,14 +1650,12 @@ export abstract class InGameShellController {
     w.lastDragZone = zone;
     if (!zone || !w.selfManaged || w.docked || w.overlay || w.utility) {
       if (w.dragStrip) w.dragStrip.style.display = 'none';
-      if (w.popOutPill) w.popOutPill.style.right = '';
+      this.applyPopOutPillPosition(w, null);
       return;
     }
     const hasRightInset = typeof zone.rightInset === 'number' && Number.isFinite(zone.rightInset) && zone.rightInset >= 0;
     const pillRight = hasRightInset ? Math.max(8, Math.round(zone.rightInset!) + 6) : 42;
-    if (w.popOutPill) {
-      w.popOutPill.style.right = hasRightInset ? `${pillRight}px` : '';
-    }
+    this.applyPopOutPillPosition(w, zone);
     const frameLeft = w.frame.offsetLeft || 0;
     let stripW = Math.round(zone.width);
     if (w.popOutPill && !w.popOutPill.hidden) {

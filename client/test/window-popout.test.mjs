@@ -527,18 +527,23 @@ test('WebGameHostAdapter popup-blocked notice renders ephemeral localized toast 
   assert.match(toast.textContent, /拦截了弹出窗口/);
 });
 
-test('isDragZonePayload accepts optional non-negative rightInset and rejects invalid values', () => {
+test('isDragZonePayload accepts optional non-negative rightInset and pillTop and rejects invalid values', () => {
   assert.equal(isDragZonePayload(null), true);
   assert.equal(isDragZonePayload({ x: 45, y: 0, width: 200, height: 32 }), true);
   assert.equal(isDragZonePayload({ x: 45, y: 0, width: 200, height: 32, rightInset: 0 }), true);
   assert.equal(isDragZonePayload({ x: 45, y: 0, width: 200, height: 32, rightInset: 36 }), true);
-  assert.equal(isDragZonePayload({ x: 45, y: 0, width: 200, height: 32, rightInset: 72 }), true);
+  assert.equal(isDragZonePayload({ x: 45, y: 0, width: 200, height: 32, rightInset: 72, pillTop: 4 }), true);
+  assert.equal(isDragZonePayload({ x: 45, y: 0, width: 200, height: 32, rightInset: 253, pillTop: 1 }), true);
+  assert.equal(isDragZonePayload({ x: 45, y: 0, width: 200, height: 32, pillTop: 0 }), true);
   assert.equal(isDragZonePayload({ x: 45, y: 0, width: 200, height: 32, rightInset: -1 }), false);
   assert.equal(isDragZonePayload({ x: 45, y: 0, width: 200, height: 32, rightInset: Number.NaN }), false);
   assert.equal(isDragZonePayload({ x: 45, y: 0, width: 200, height: 32, rightInset: '36' }), false);
+  assert.equal(isDragZonePayload({ x: 45, y: 0, width: 200, height: 32, pillTop: -1 }), false);
+  assert.equal(isDragZonePayload({ x: 45, y: 0, width: 200, height: 32, pillTop: Number.NaN }), false);
+  assert.equal(isDragZonePayload({ x: 45, y: 0, width: 200, height: 32, pillTop: '4' }), false);
 });
 
-test('dmrunDragZoneTracker measures TitleBar rightInset dynamically across close-only, minimize+close, and fallback layouts', () => {
+test('dmrunDragZoneTracker measures TitleBar rightInset and pillTop dynamically at 100% DPI and 125% DPI zoomed TGUI', () => {
   const html = prepareDocument(
     `<!doctype html><html><head></head><body>
       <div class="TitleBar">
@@ -628,7 +633,7 @@ test('dmrunDragZoneTracker measures TitleBar rightInset dynamically across close
       if (s.textContent) vm.runInContext(s.textContent, ctx);
     }
 
-    // 1) Close-only TGUI TitleBar: hidden minimize + left-side statusIcon ignored -> rightInset === 36.
+    // 1) 100% DPI close-only TGUI TitleBar: hidden minimize + left-side statusIcon ignored -> rightInset === 36, pillTop === 4.
     const first = posted.filter((m) => m && 'dmrunDragZone' in m).pop();
     assert.deepEqual(JSON.parse(JSON.stringify(first.dmrunDragZone)), {
       x: 40,
@@ -636,9 +641,10 @@ test('dmrunDragZoneTracker measures TitleBar rightInset dynamically across close
       width: 316,
       height: 32,
       rightInset: 36,
+      pillTop: 4,
     });
 
-    // 2) Reveal minimize button -> key changes and rightInset updates to 72 (minimize 36 + close 36).
+    // 2) 100% DPI reveal minimize button -> key changes and rightInset updates to 72 (minimize 36 + close 36).
     posted.length = 0;
     minimizeEl.hidden = false;
     sb.dispatchWindowMessage({ dmrunSyncSubmaps: true, generation: 51 });
@@ -649,9 +655,10 @@ test('dmrunDragZoneTracker measures TitleBar rightInset dynamically across close
       width: 316,
       height: 32,
       rightInset: 72,
+      pillTop: 4,
     });
 
-    // 3) Hide all right-side buttons -> falls back to tbRect.right - dRect.right (400 - 364 = 36).
+    // 3) 100% DPI hide all right-side buttons -> falls back to hostRight - dRect.right (400 - 380 = 20).
     posted.length = 0;
     minimizeEl.hidden = true;
     closeEl.hidden = true;
@@ -664,13 +671,54 @@ test('dmrunDragZoneTracker measures TitleBar rightInset dynamically across close
       width: 316,
       height: 32,
       rightInset: 20,
+      pillTop: 4,
+    });
+
+    // 4) 125% DPI zoomed TGUI (document.body.style.zoom = "80%" inside 1040px iframe):
+    // .TitleBar spans 0..832px, .TitleBar__close starts at 787px -> rightInset = 1040 - 787 = 253, pillTop = 1.
+    posted.length = 0;
+    closeEl.hidden = false;
+    titleBar.getBoundingClientRect = () => ({ left: 0, top: 0, right: 832, bottom: 25.6, width: 832, height: 25.6 });
+    dragZone.getBoundingClientRect = () => ({ left: 0, top: 0, right: 787, bottom: 25.6, width: 787, height: 25.6 });
+    statusIcon.getBoundingClientRect = () => ({ left: 3, top: 3, right: 26, bottom: 22, width: 23, height: 19 });
+    titleEl.getBoundingClientRect = () => ({ left: 32, top: 5, right: 780, bottom: 21, width: 748, height: 16 });
+    closeEl.getBoundingClientRect = () => ({ left: 787, top: 0, right: 832, bottom: 25.6, width: 45, height: 25.6 });
+    sb.dispatchWindowMessage({
+      dmrunBox: { x: 100, y: 80, width: 1040, height: 760, vw: 1920, vh: 1080, top: 0, requestedWidth: 1040, requestedHeight: 760 },
+      generation: 51,
+      geometrySequence: 1,
+      geometryRevision: 1,
+    });
+    const zoomed125 = posted.filter((m) => m && 'dmrunDragZone' in m).pop();
+    assert.deepEqual(JSON.parse(JSON.stringify(zoomed125.dmrunDragZone)), {
+      x: 32,
+      y: 0,
+      width: 748,
+      height: 25,
+      rightInset: 253,
+      pillTop: 1,
+    });
+
+    // 5) 125% DPI zoomed TGUI fallback without visible right-side controls uses hostRight - dRect.right (1040 - 800 = 240).
+    posted.length = 0;
+    closeEl.hidden = true;
+    dragZone.getBoundingClientRect = () => ({ left: 0, top: 0, right: 800, bottom: 25.6, width: 800, height: 25.6 });
+    sb.dispatchWindowMessage({ dmrunSyncSubmaps: true, generation: 51 });
+    const zoomedFallback = posted.filter((m) => m && 'dmrunDragZone' in m).pop();
+    assert.deepEqual(JSON.parse(JSON.stringify(zoomedFallback.dmrunDragZone)), {
+      x: 32,
+      y: 0,
+      width: 748,
+      height: 25,
+      rightInset: 240,
+      pillTop: 1,
     });
   } finally {
     dom.window.close();
   }
 });
 
-test('.win-popout-pill positions dynamically from rightInset, clamps drag strip, and defaults to 42px in both shells', (t) => {
+test('.win-popout-pill positions dynamically from rightInset and pillTop across 100% and 125% DPI, clamps drag strip, and defaults to 42px in both shells', (t) => {
   const nativeCss = readFileSync(new URL('../src/native-shell.css', import.meta.url), 'utf8');
   const webHtml = readFileSync(new URL('../index.html', import.meta.url), 'utf8');
   assert.match(nativeCss, /\.win-popout-pill\s*\{[^}]*\bright:\s*42px;/);
@@ -686,6 +734,7 @@ test('.win-popout-pill positions dynamically from rightInset, clamps drag strip,
   const w = shell.windows.get('tgui-window-pill');
   assert.ok(w && w.popOutPill);
   assert.equal(w.popOutPill.style.right, '', 'before dmrunDragZone, CSS default (42px) applies');
+  assert.equal(w.popOutPill.style.top, '', 'before dmrunDragZone, CSS default (4px) applies');
 
   const emitDragZone = (dmrunDragZone) => {
     window.dispatchEvent(new window.MessageEvent('message', {
@@ -694,32 +743,49 @@ test('.win-popout-pill positions dynamically from rightInset, clamps drag strip,
     }));
   };
 
-  // 1) Close-only (rightInset: 36) -> pill right: 42px; drag strip clamped so right edge <= 400 - 42 - 24 - 4 = 330.
-  emitDragZone({ x: 40, y: 0, width: 320, height: 32, rightInset: 36 });
+  // 1) 100% DPI close-only (rightInset: 36, pillTop: 4) -> pill right: 42px, top: 4px; drag strip clamped so right edge <= 400 - 42 - 24 - 4 = 330.
+  emitDragZone({ x: 40, y: 0, width: 320, height: 32, rightInset: 36, pillTop: 4 });
   assert.equal(w.popOutPill.style.right, '42px');
+  assert.equal(w.popOutPill.style.top, '4px');
   assert.ok(w.dragStrip);
   assert.equal(w.dragStrip.style.display, '');
   assert.equal(w.dragStrip.style.left, '40px');
   assert.equal(w.dragStrip.style.width, '290px', 'strip right edge (40 + 290 = 330) must clear popout pill');
 
-  // 2) Minimize + close (rightInset: 72) -> pill right: 78px; drag strip clamped to 400 - 78 - 24 - 4 - 40 = 254.
-  emitDragZone({ x: 40, y: 0, width: 320, height: 32, rightInset: 72 });
+  // 2) 100% DPI minimize + close (rightInset: 72, pillTop: 4) -> pill right: 78px; drag strip clamped to 400 - 78 - 24 - 4 - 40 = 254.
+  emitDragZone({ x: 40, y: 0, width: 320, height: 32, rightInset: 72, pillTop: 4 });
   assert.equal(w.popOutPill.style.right, '78px');
+  assert.equal(w.popOutPill.style.top, '4px');
   assert.equal(w.dragStrip.style.width, '254px', 'strip right edge (40 + 254 = 294) must clear shifted popout pill');
 
-  // 3) No right-side buttons (rightInset: 0) -> pill right clamped to minimum 8px.
+  // 3) 125% DPI zoomed TGUI (1040px window, tbRect.right = 832, close.left = 787 -> rightInset: 253, pillTop: 1):
+  // pill right: 259px (right edge at 1040 - 259 = 781px, 6px left of close at 787px), top: 1px;
+  // drag strip right edge clamped to 1040 - 259 - 24 - 4 = 753px -> width = 753 - 32 = 721px.
+  shell.floating.setViewport({ width: 1280, height: 800, top: 0 });
+  shell.resizeWindow(w, 1040, 760);
+  emitDragZone({ x: 32, y: 0, width: 748, height: 25, rightInset: 253, pillTop: 1 });
+  assert.equal(w.popOutPill.style.right, '259px');
+  assert.equal(w.popOutPill.style.top, '1px');
+  assert.equal(w.dragStrip.style.left, '32px');
+  assert.equal(w.dragStrip.style.width, '721px', 'strip right edge (32 + 721 = 753) must clear zoomed popout pill');
+
+  // 4) No right-side buttons (rightInset: 0, no pillTop) -> pill right clamped to minimum 8px, top cleared to CSS default.
+  shell.resizeWindow(w, 400, 300);
   emitDragZone({ x: 40, y: 0, width: 200, height: 32, rightInset: 0 });
   assert.equal(w.popOutPill.style.right, '8px');
+  assert.equal(w.popOutPill.style.top, '');
   assert.equal(w.dragStrip.style.width, '200px', 'unobstructed zone keeps full width');
 
-  // 4) Very narrow window where drag zone starts past pill left edge -> strip hides, pill right still updates.
+  // 5) Very narrow window where drag zone starts past pill left edge -> strip hides, pill right still updates.
   shell.resizeWindow(w, 120, 120);
-  emitDragZone({ x: 60, y: 0, width: 40, height: 32, rightInset: 72 });
+  emitDragZone({ x: 60, y: 0, width: 40, height: 32, rightInset: 72, pillTop: 2 });
   assert.equal(w.popOutPill.style.right, '78px');
+  assert.equal(w.popOutPill.style.top, '2px');
   assert.equal(w.dragStrip.style.display, 'none', 'zero-width clamped drag strip must stay hidden');
 
-  // 5) dmrunDragZone: null removes inline right override so CSS default takes over and hides strip.
+  // 6) dmrunDragZone: null removes inline right & top overrides so CSS defaults take over and hides strip.
   emitDragZone(null);
   assert.equal(w.popOutPill.style.right, '');
+  assert.equal(w.popOutPill.style.top, '');
   assert.equal(w.dragStrip.style.display, 'none');
 });

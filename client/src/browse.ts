@@ -1059,9 +1059,14 @@ var dmrunDragZoneTracker = (function () {
       }
     }
     var rightInset;
+    var pillTop;
     if (titleBar && typeof titleBar.getBoundingClientRect === 'function') {
       var tbRect = titleBar.getBoundingClientRect();
       if (Number.isFinite(tbRect.left) && Number.isFinite(tbRect.right) && tbRect.width > 0) {
+        // When TGUI applies CSS zoom on document.body (e.g. zoom: 80% at 125% DPI),
+        // tbRect.right is narrower than the unzoomed iframe viewport (maxW), while
+        // the parent .win-popout-pill positions from the right edge of .win (maxW).
+        var hostRight = (Number.isFinite(maxW) && maxW > 0 && maxW >= tbRect.right) ? maxW : tbRect.right;
         var halfX = tbRect.left + tbRect.width * 0.5;
         var minLeft = Infinity;
         if (typeof titleBar.querySelectorAll === 'function') {
@@ -1081,15 +1086,19 @@ var dmrunDragZoneTracker = (function () {
           }
         }
         if (Number.isFinite(minLeft)) {
-          rightInset = Math.max(0, Math.ceil(tbRect.right - minLeft));
+          rightInset = Math.max(0, Math.ceil(hostRight - minLeft));
         } else {
-          rightInset = Math.max(0, Math.ceil(tbRect.right - dRect.right));
+          rightInset = Math.max(0, Math.ceil(hostRight - dRect.right));
+        }
+        if (Number.isFinite(tbRect.top) && Number.isFinite(tbRect.height) && tbRect.height > 0) {
+          pillTop = Math.max(1, Math.round(tbRect.top + (tbRect.height - 24) * 0.5));
         }
       }
     }
-    return rightInset !== undefined
-      ? { x: x, y: y, width: w, height: h, rightInset: rightInset }
-      : { x: x, y: y, width: w, height: h };
+    var result = { x: x, y: y, width: w, height: h };
+    if (rightInset !== undefined) result.rightInset = rightInset;
+    if (pillTop !== undefined) result.pillTop = pillTop;
+    return result;
   }
   var observedTitleBar = null;
   var rootMo = null;
@@ -1117,8 +1126,8 @@ var dmrunDragZoneTracker = (function () {
       try {
         if (!titleMo) titleMo = new MutationObserver(schedule);
         titleMo.observe(titleBar, { childList: true, subtree: true, attributes: true, attributeFilter: ['class', 'style', 'hidden'] });
-        if (titleBar.parentElement) titleMo.observe(titleBar.parentElement, { childList: true });
-        if (document.body && document.body !== titleBar.parentElement) titleMo.observe(document.body, { childList: true });
+        if (titleBar.parentElement && titleBar.parentElement !== document.body) titleMo.observe(titleBar.parentElement, { childList: true });
+        if (document.body) titleMo.observe(document.body, { childList: true, attributes: true, attributeFilter: ['style'] });
       } catch (_) {}
     }
     if (typeof ResizeObserver === 'function') {
@@ -1140,7 +1149,9 @@ var dmrunDragZoneTracker = (function () {
       zone = measure();
     } catch (_) { zone = null; }
     var key = zone
-      ? (zone.x + ',' + zone.y + ',' + zone.width + ',' + zone.height + ',' + (zone.rightInset !== undefined ? zone.rightInset : ''))
+      ? (zone.x + ',' + zone.y + ',' + zone.width + ',' + zone.height + ',' +
+        (zone.rightInset !== undefined ? zone.rightInset : '') + ',' +
+        (zone.pillTop !== undefined ? zone.pillTop : ''))
       : 'null';
     if (key === lastKey) return;
     lastKey = key;
@@ -2156,6 +2167,7 @@ export interface DragZoneRect {
   width: number;
   height: number;
   rightInset?: number;
+  pillTop?: number;
 }
 
 export function isDragZonePayload(value: unknown): value is DragZoneRect | null {
@@ -2166,7 +2178,8 @@ export function isDragZonePayload(value: unknown): value is DragZoneRect | null 
     typeof v.y === 'number' && Number.isFinite(v.y) &&
     typeof v.width === 'number' && Number.isFinite(v.width) && v.width >= 16 &&
     typeof v.height === 'number' && Number.isFinite(v.height) && v.height >= 12 &&
-    (v.rightInset === undefined || (typeof v.rightInset === 'number' && Number.isFinite(v.rightInset) && v.rightInset >= 0));
+    (v.rightInset === undefined || (typeof v.rightInset === 'number' && Number.isFinite(v.rightInset) && v.rightInset >= 0)) &&
+    (v.pillTop === undefined || (typeof v.pillTop === 'number' && Number.isFinite(v.pillTop) && v.pillTop >= 0));
 }
 
 export interface IframeMoveDragHandle {
