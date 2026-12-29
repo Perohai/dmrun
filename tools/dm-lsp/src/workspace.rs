@@ -411,7 +411,7 @@ impl WorkspaceIndex {
         let mut diagnostics: HashMap<PathBuf, Vec<DiagnosticEntry>> = HashMap::new();
         let mut error_count = 0usize;
         let mut warning_count = 0usize;
-        let total_diagnostics = raw_errors.len();
+        let mut total_diagnostics = raw_errors.len();
         for err in raw_errors {
             match err.severity() {
                 Severity::Error => error_count += 1,
@@ -573,6 +573,7 @@ impl WorkspaceIndex {
                     .as_deref()
                     .or_else(|| ty.get_proc_declaration(proc_name));
                 let kind = decl.map(|d| d.kind).unwrap_or(ProcDeclKind::Proc);
+                let mut first_def_by_file: HashMap<PathBuf, u32> = HashMap::new();
                 for (val_idx, proc_val) in type_proc.value.iter().enumerate() {
                     procs_count += 1;
                     if proc_val.location.is_builtins() {
@@ -581,6 +582,36 @@ impl WorkspaceIndex {
                     let Some(p) = file_paths.get(&proc_val.location.file) else {
                         continue;
                     };
+                    // Flag same-file duplicate proc definitions (common SS13 merge/copy-paste bug)
+                    // while permitting intentional cross-file modular overrides.
+                    if let Some(&first_line1) = first_def_by_file.get(p) {
+                        if first_line1 != proc_val.location.line {
+                            warning_count += 1;
+                            total_diagnostics += 1;
+                            let qualified = if ty.is_root() {
+                                format!("/proc/{proc_name}")
+                            } else {
+                                format!("{}/{proc_name}", ty.path)
+                            };
+                            diagnostics.entry(p.clone()).or_default().push(DiagnosticEntry {
+                                path: p.clone(),
+                                line: proc_val.location.line.saturating_sub(1),
+                                column: proc_val.location.column.saturating_sub(1) as u32,
+                                severity: Severity::Warning,
+                                message: format!(
+                                    "duplicate proc definition '{qualified}' in same file (first defined on line {first_line1})"
+                                ),
+                                notes: vec![DiagnosticNoteEntry {
+                                    path: Some(p.clone()),
+                                    line: first_line1.saturating_sub(1),
+                                    column: 0,
+                                    message: format!("first definition of '{qualified}'"),
+                                }],
+                            });
+                        }
+                    } else {
+                        first_def_by_file.insert(p.clone(), proc_val.location.line);
+                    }
                     let mut end_line = proc_val.location.line;
                     let mut locals = Vec::new();
                     for param in proc_val.parameters.iter() {

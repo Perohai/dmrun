@@ -72,6 +72,38 @@ struct LintRequest {
     dme: Option<String>,
     #[serde(default)]
     max_issues: Option<usize>,
+    #[serde(default)]
+    codes: Option<Vec<String>>,
+    #[serde(default)]
+    exclude_codes: Option<Vec<String>>,
+    #[serde(default)]
+    severity: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct LintFilter {
+    pub include_codes: Option<HashSet<String>>,
+    pub exclude_codes: HashSet<String>,
+    pub severity: Option<String>,
+}
+
+impl LintFilter {
+    fn accepts(&self, code: &str, severity: &str) -> bool {
+        if let Some(ref sev) = self.severity {
+            if !sev.eq_ignore_ascii_case("all") && !sev.eq_ignore_ascii_case(severity) {
+                return false;
+            }
+        }
+        if let Some(ref inc) = self.include_codes {
+            if !inc.contains(code) {
+                return false;
+            }
+        }
+        if self.exclude_codes.contains(code) {
+            return false;
+        }
+        true
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -97,8 +129,12 @@ pub struct LintSummary {
 pub struct LintResponse {
     pub path: String,
     pub z: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dme_used: Option<String>,
     pub issues: Vec<LintIssue>,
     pub summary: LintSummary,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub counts_by_code: BTreeMap<String, usize>,
 }
 
 /// Dispatch `POST /api/v1/atelier/dmm/lint`.
@@ -136,9 +172,31 @@ fn run_lint_request(req: LintRequest, workspace_root: &Path) -> Result<AtelierHt
         .unwrap_or(DEFAULT_MAX_ISSUES)
         .clamp(1, HARD_MAX_ISSUES);
 
+    let filter = LintFilter {
+        include_codes: req.codes.and_then(|list| {
+            let set: HashSet<String> = list
+                .into_iter()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+                .collect();
+            (!set.is_empty()).then_some(set)
+        }),
+        exclude_codes: req
+            .exclude_codes
+            .unwrap_or_default()
+            .into_iter()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect(),
+        severity: req
+            .severity
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty() && s != "all"),
+    };
+
     let dmm = parse_dmm_file(&full)?;
     let index = crate::project_index::lookup_type_defaults(workspace_root, req.dme.as_deref());
-    let response = lint_parsed_dmm(&dmm, &req.path, z, index.as_deref(), max_issues)?;
+    let response = lint_parsed_dmm_filtered(&dmm, &req.path, z, index.as_deref(), max_issues, &filter)?;
     Ok(json_ok(&response))
 }
 
@@ -154,8 +212,9 @@ struct KeyFacts<'a> {
     area_path: Option<&'a str>,
     is_space_turf: bool,
     is_open_passable_floor: bool,
+    is_pressurized_floor: bool,
     is_solid_wall_turf: bool,
-    is_indoor_area: bool,
+    is_pressurized_indoor_area: bool,
     has_airtight_barrier: bool,
     has_apc: bool,
     has_atmos_connector: bool,
@@ -217,17 +276,84 @@ fn is_open_passable_floor(turf: &str) -> bool {
         || t.contains("grille"))
 }
 
+fn is_airless_or_exterior_turf(turf: &str, index: Option<&ProjectIndexSnapshot>) -> bool {
+    let t = turf.to_ascii_lowercase();
+    if t.contains("/airless")
+        || t.contains("_airless")
+        || t.contains("unsimulated")
+        || t.contains("asteroid")
+        || t.contains("lava")
+        || t.contains("chasm")
+        || t.contains("openspace")
+        || t.contains("/water")
+        || t.contains("/pit")
+        || t.contains("basalt")
+        || t.contains("snow")
+    {
+        return true;
+    }
+    if let Some(idx) = index {
+        if let Some(snap) = idx.types.get(turf) {
+            if let Some(mix) = snap.defaults.get("initial_gas_mix") {
+                let m = mix.trim().trim_matches('"').to_ascii_lowercase();
+                if m.is_empty()
+                    || m.contains("airless")
+                    || m.contains("temp=2.7")
+                    || m == "tcmb"
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 fn is_indoor_area(area: &str) -> bool {
     let a = area.to_ascii_lowercase();
     !(path_is_or_under(&a, "/area/space")
         || path_is_or_under(&a, "/area/shuttle")
         || path_is_or_under(&a, "/area/template_noop")
-        || path_is_or_under(&a, "/area/ruin/space"))
+        || path_is_or_under(&a, "/area/ruin")
+        || path_is_or_under(&a, "/area/mine")
+        || path_is_or_under(&a, "/area/lavaland")
+        || path_is_or_under(&a, "/area/icemoon")
+        || a.contains("/solars")
+        || a.contains("/asteroid")
+        || a.contains("/external")
+        || a.contains("airless"))
 }
 
-fn is_powered_indoor_area(area: &str) -> bool {
+fn is_pressurized_indoor_area(area: &str, index: Option<&ProjectIndexSnapshot>) -> bool {
     if !is_indoor_area(area) {
         return false;
+    }
+    if let Some(idx) = index {
+        if let Some(snap) = idx.types.get(area) {
+            if let Some(outdoors) = snap.defaults.get("outdoors") {
+                let v = outdoors.trim();
+                if v == "1" || v.eq_ignore_ascii_case("true") {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+fn is_powered_indoor_area(area: &str, index: Option<&ProjectIndexSnapshot>) -> bool {
+    if !is_pressurized_indoor_area(area, index) {
+        return false;
+    }
+    if let Some(idx) = index {
+        if let Some(snap) = idx.types.get(area) {
+            if let Some(req) = snap.defaults.get("requires_power") {
+                let v = req.trim();
+                if v == "0" || v.eq_ignore_ascii_case("false") {
+                    return false;
+                }
+            }
+        }
     }
     let a = area.to_ascii_lowercase();
     !(a == "/area"
@@ -253,6 +379,8 @@ fn is_airtight_barrier_obj(path: &str) -> bool {
         || p.contains("wall")
         || p.contains("mineral_door")
         || p.contains("forcefield")
+        || p.contains("holosign")
+        || p.contains("holobarrier")
 }
 
 fn is_apc_obj(path: &str) -> bool {
@@ -461,12 +589,17 @@ fn analyze_key<'a>(
         });
     }
 
+    let open_floor = turf_path.is_some_and(is_open_passable_floor);
+    let pressurized_floor =
+        open_floor && turf_path.is_some_and(|t| !is_airless_or_exterior_turf(t, index));
+
     KeyFacts {
         area_path,
         is_space_turf: turf_path.is_some_and(is_space_turf),
-        is_open_passable_floor: turf_path.is_some_and(is_open_passable_floor),
+        is_open_passable_floor: open_floor,
+        is_pressurized_floor: pressurized_floor,
         is_solid_wall_turf: turf_path.is_some_and(is_solid_wall_turf),
-        is_indoor_area: area_path.is_some_and(is_indoor_area),
+        is_pressurized_indoor_area: area_path.is_some_and(|a| is_pressurized_indoor_area(a, index)),
         has_airtight_barrier,
         has_apc,
         has_atmos_connector,
@@ -478,6 +611,7 @@ fn analyze_key<'a>(
 }
 
 /// Run all SS13 engineering lint checks on `dmm` for `requested_z`.
+#[cfg(test)]
 pub(crate) fn lint_parsed_dmm(
     dmm: &ParsedDmm,
     rel_path: &str,
@@ -485,6 +619,26 @@ pub(crate) fn lint_parsed_dmm(
     index: Option<&ProjectIndexSnapshot>,
     max_issues: usize,
 ) -> Result<LintResponse> {
+    lint_parsed_dmm_filtered(
+        dmm,
+        rel_path,
+        requested_z,
+        index,
+        max_issues,
+        &LintFilter::default(),
+    )
+}
+
+/// Run SS13 engineering lint checks on `dmm` for `requested_z` with optional code/severity filters.
+pub(crate) fn lint_parsed_dmm_filtered(
+    dmm: &ParsedDmm,
+    rel_path: &str,
+    requested_z: u32,
+    index: Option<&ProjectIndexSnapshot>,
+    max_issues: usize,
+    filter: &LintFilter,
+) -> Result<LintResponse> {
+    let dme_used = index.map(|idx| idx.dme.clone());
     let keylen = dmm.keylen.max(1);
     let target_z = requested_z as i32;
 
@@ -513,12 +667,14 @@ pub(crate) fn lint_parsed_dmm(
         return Ok(LintResponse {
             path: rel_path.to_owned(),
             z: requested_z,
+            dme_used,
             issues: Vec::new(),
             summary: LintSummary {
                 errors: 0,
                 warnings: 0,
                 infos: 0,
             },
+            counts_by_code: BTreeMap::new(),
         });
     }
 
@@ -533,6 +689,26 @@ pub(crate) fn lint_parsed_dmm(
     let mut facts: HashMap<&str, KeyFacts<'_>> = HashMap::with_capacity(dmm.dict.len());
     for (k, stack) in &dmm.dict {
         facts.insert(k.as_str(), analyze_key(stack, index));
+    }
+
+    // Collect areas that have an APC on ANY Z-level of this map so multi-Z singleton areas
+    // powered on another Z-level are not falsely flagged as unpowered on `target_z`.
+    let mut areas_with_apc_any_z: HashSet<&str> = HashSet::new();
+    for &((_, _, _), ref rows) in &dmm.blocks {
+        for row in rows {
+            let cols = row.len() / keylen;
+            for c in 0..cols {
+                if let Some(key) = row.get(c * keylen..(c + 1) * keylen) {
+                    if let Some(kf) = facts.get(key) {
+                        if kf.has_apc {
+                            if let Some(area) = kf.area_path {
+                                areas_with_apc_any_z.insert(area);
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     // Build flat grid (bottom-to-top, left-to-right) for target_z.
@@ -603,6 +779,9 @@ pub(crate) fn lint_parsed_dmm(
             // Static per-key errors (Checks #1 and #4)
             if errors.len() < max_issues {
                 for tmpl in &kf.static_errors {
+                    if !filter.accepts(tmpl.code, tmpl.severity) {
+                        continue;
+                    }
                     if errors.len() >= max_issues {
                         break;
                     }
@@ -621,6 +800,9 @@ pub(crate) fn lint_parsed_dmm(
             // Static per-key warnings (Checks #2 and #5)
             if warnings.len() < max_issues {
                 for tmpl in &kf.static_warnings {
+                    if !filter.accepts(tmpl.code, tmpl.severity) {
+                        continue;
+                    }
                     if warnings.len() >= max_issues {
                         break;
                     }
@@ -636,10 +818,11 @@ pub(crate) fn lint_parsed_dmm(
                 }
             }
 
-            // Check #6: hull_breach (warning)
+            // Check #6: hull_breach (warning) — skips airless/exterior turfs, exterior areas, and atmos barriers
             if warnings.len() < max_issues
-                && kf.is_indoor_area
-                && kf.is_open_passable_floor
+                && filter.accepts("hull_breach", "warning")
+                && kf.is_pressurized_indoor_area
+                && kf.is_pressurized_floor
                 && !kf.has_airtight_barrier
             {
                 let mut breached_dirs = Vec::new();
@@ -675,6 +858,7 @@ pub(crate) fn lint_parsed_dmm(
             // Check #8: dangling_pipe (info, capped cleanly)
             if dangling_pipe_count < MAX_DANGLING_PIPE_ISSUES
                 && high_infos.len() < max_issues
+                && filter.accepts("dangling_pipe", "info")
                 && !kf.straight_pipes.is_empty()
             {
                 for &(pipe_path, dir) in &kf.straight_pipes {
@@ -708,6 +892,9 @@ pub(crate) fn lint_parsed_dmm(
             // Static per-key infos (Check #3: redundant_default_var)
             if redundant_infos.len() < max_issues {
                 for tmpl in &kf.static_infos {
+                    if !filter.accepts(tmpl.code, tmpl.severity) {
+                        continue;
+                    }
                     if redundant_infos.len() >= max_issues {
                         break;
                     }
@@ -725,26 +912,32 @@ pub(crate) fn lint_parsed_dmm(
         }
     }
 
-    // Check #7: area_missing_apc (info) — prepend ahead of dangling_pipe/redundant_default_var
+    // Check #7: area_missing_apc (info) — respects .dme `requires_power = 0` and cross-Z APCs
     let mut apc_infos: Vec<LintIssue> = Vec::new();
-    for (area_path, stats) in area_stats {
-        if apc_infos.len() >= max_issues {
-            break;
-        }
-        if is_powered_indoor_area(area_path) && stats.floor_count >= 6 && !stats.has_apc {
-            if let Some((fx, fy)) = stats.first_floor {
-                apc_infos.push(LintIssue {
-                    code: "area_missing_apc".to_owned(),
-                    severity: "info".to_owned(),
-                    message: format!(
-                        "Indoor powered area '{area_path}' ({} floor tiles) has no APC on Z={requested_z}",
-                        stats.floor_count
-                    ),
-                    x: fx,
-                    y: fy,
-                    z: requested_z,
-                    path: Some(area_path.to_owned()),
-                });
+    if filter.accepts("area_missing_apc", "info") {
+        for (area_path, stats) in area_stats {
+            if apc_infos.len() >= max_issues {
+                break;
+            }
+            if is_powered_indoor_area(area_path, index)
+                && stats.floor_count >= 6
+                && !stats.has_apc
+                && !areas_with_apc_any_z.contains(area_path)
+            {
+                if let Some((fx, fy)) = stats.first_floor {
+                    apc_infos.push(LintIssue {
+                        code: "area_missing_apc".to_owned(),
+                        severity: "info".to_owned(),
+                        message: format!(
+                            "Indoor powered area '{area_path}' ({} floor tiles) has no APC on Z={requested_z}",
+                            stats.floor_count
+                        ),
+                        x: fx,
+                        y: fy,
+                        z: requested_z,
+                        path: Some(area_path.to_owned()),
+                    });
+                }
             }
         }
     }
@@ -767,7 +960,9 @@ pub(crate) fn lint_parsed_dmm(
         warnings: 0,
         infos: 0,
     };
+    let mut counts_by_code: BTreeMap<String, usize> = BTreeMap::new();
     for issue in &issues {
+        *counts_by_code.entry(issue.code.clone()).or_insert(0) += 1;
         match issue.severity.as_str() {
             "error" => summary.errors += 1,
             "warning" => summary.warnings += 1,
@@ -778,8 +973,10 @@ pub(crate) fn lint_parsed_dmm(
     Ok(LintResponse {
         path: rel_path.to_owned(),
         z: requested_z,
+        dme_used,
         issues,
         summary,
+        counts_by_code,
     })
 }
 
@@ -1022,5 +1219,89 @@ a
         assert!(parsed.issues.iter().any(|i| i.code == "unknown_type"));
         assert!(parsed.issues.iter().any(|i| i.code == "unknown_var"));
         assert!(parsed.issues.iter().any(|i| i.code == "redundant_default_var"));
+        assert_eq!(parsed.dme_used.as_deref(), Some("mini.dme"));
+        assert_eq!(parsed.counts_by_code.get("unknown_type"), Some(&1));
+    }
+
+    #[test]
+    fn lint_suppresses_airless_holosign_requires_power_zero_and_cross_z_apc() {
+        let src = r#"
+"S" = (/turf/open/space, /area/space)
+"W" = (/turf/closed/wall, /area/station/medbay)
+"A" = (/turf/open/floor/plating/airless, /area/station/solars/north)
+"H" = (/obj/structure/holosign/barrier/atmos, /turf/open/floor/plasteel, /area/station/bridge)
+"M" = (/turf/open/floor/plasteel, /area/station/medbay)
+"P" = (/obj/machinery/power/apc, /turf/open/floor/plasteel, /area/station/medbay)
+"U" = (/turf/open/floor/plasteel, /area/station/unwired_custom)
+
+(1,1,1) = {"
+SAH
+WPP
+MMM
+UUU
+UUU
+"}
+
+(1,1,2) = {"
+MMM
+MMM
+UUU
+UUU
+"}
+"#;
+        let mut types = HashMap::new();
+        let mut unwired = HashMap::new();
+        unwired.insert("requires_power".to_owned(), "0".to_owned());
+        types.insert(
+            "/area/station/unwired_custom".to_owned(),
+            TypeVarSnapshot {
+                kind: "area".to_owned(),
+                parent: Some("/area/station".to_owned()),
+                defaults: unwired,
+            },
+        );
+        let idx = ProjectIndexSnapshot {
+            dme: "station.dme".to_owned(),
+            types,
+        };
+
+        let dmm = parse_dmm_str(src).unwrap();
+        // Z=1: airless solar turf & holosign barrier must NOT trigger hull_breach;
+        // requires_power=0 custom area must NOT trigger area_missing_apc.
+        let r1 = lint_parsed_dmm(&dmm, "multi.dmm", 1, Some(&idx), 500).unwrap();
+        assert!(
+            !r1.issues.iter().any(|i| i.code == "hull_breach"),
+            "unexpected hull_breach on airless/holosign: {:?}",
+            r1.issues
+        );
+        assert!(
+            !r1.issues.iter().any(|i| i.code == "area_missing_apc"),
+            "unexpected area_missing_apc on requires_power=0 / solars: {:?}",
+            r1.issues
+        );
+
+        // Z=2: /area/station/medbay has 6 floors on Z=2 and no APC on Z=2,
+        // BUT has an APC on Z=1 -> must NOT be falsely flagged on Z=2!
+        let r2 = lint_parsed_dmm(&dmm, "multi.dmm", 2, Some(&idx), 500).unwrap();
+        assert!(
+            !r2.issues.iter().any(|i| i.code == "area_missing_apc"),
+            "multi-Z area powered on Z=1 was falsely flagged on Z=2: {:?}",
+            r2.issues
+        );
+
+        // Code filtering test
+        let filtered = lint_parsed_dmm_filtered(
+            &dmm,
+            "multi.dmm",
+            1,
+            Some(&idx),
+            500,
+            &LintFilter {
+                include_codes: Some(["invalid_dir".to_owned()].into_iter().collect()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(filtered.issues.is_empty());
     }
 }

@@ -683,3 +683,72 @@ fn mcp_agent_friction_regressions_interpolation_symbol_hint_and_dm_literal_coerc
         "engine_source snippet unexpectedly truncated:\n{view_snippet}"
     );
 }
+
+#[test]
+fn mcp_detects_same_file_duplicate_proc_and_scopes_implementations_to_subtree() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().to_path_buf();
+    std::fs::write(ws.join("world.dme"), "#include \"doors.dm\"\n").unwrap();
+    std::fs::write(
+        ws.join("doors.dm"),
+        concat!(
+            "/atom/proc/Initialize(mapload)\n",
+            "\treturn 1\n",
+            "/obj/screen/Initialize(mapload)\n",
+            "\treturn 1\n",
+            "/obj/door/tram/Initialize(mapload)\n",
+            "\treturn 1\n",
+            "/obj/door/tram/Initialize(mapload, extra)\n",
+            "\treturn 2\n",
+            "/obj/door/tram/sub/Initialize(mapload)\n",
+            "\treturn 3\n",
+        ),
+    )
+    .unwrap();
+
+    let responses = run_mcp_exchange(
+        McpConfig {
+            workspace_root: Some(ws.clone()),
+            ..Default::default()
+        },
+        &[
+            call_tool(1, "dm_diagnostics", json!({ "source": "dmrun-lang" })),
+            call_tool(
+                2,
+                "dm_inspect_position",
+                json!({ "file": "doors.dm", "line": 5, "symbol": "Initialize" }),
+            ),
+        ],
+    );
+
+    // 1. Same-file duplicate `/obj/door/tram/Initialize` must be flagged as a compiler warning!
+    let diags = responses[0]["result"]["structuredContent"]["diagnostics"]
+        .as_array()
+        .unwrap();
+    assert!(
+        diags.iter().any(|d| d["severity"] == "warning"
+            && d["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("duplicate proc definition '/obj/door/tram/Initialize'")),
+        "expected same-file duplicate proc warning, got: {:?}",
+        diags
+    );
+
+    // 2. Implementations on `/obj/door/tram/Initialize` must stay scoped to `/obj/door/tram` subtree
+    // and NOT include unrelated `/obj/screen/Initialize`!
+    let impls = responses[1]["result"]["structuredContent"]["implementations"]
+        .as_array()
+        .unwrap();
+    let impl_lines: Vec<u64> = impls.iter().filter_map(|i| i["line"].as_u64()).collect();
+    assert!(
+        impl_lines.contains(&5) && impl_lines.contains(&7) && impl_lines.contains(&9),
+        "expected tram subtree implementations on lines 5, 7, 9; got {:?}",
+        impl_lines
+    );
+    assert!(
+        !impl_lines.contains(&3),
+        "unrelated /obj/screen/Initialize leaked into tram implementations: {:?}",
+        impl_lines
+    );
+}

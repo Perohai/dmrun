@@ -748,8 +748,8 @@ impl McpServer {
                             items.push(json!({
                                 "source": "dmrun-lang",
                                 "file": rel,
-                                "line": entry.line,
-                                "column": entry.column,
+                                "line": entry.line + 1,
+                                "column": entry.column + 1,
                                 "severity": sev,
                                 "message": entry.message,
                             }));
@@ -1223,10 +1223,15 @@ impl McpServer {
             20,
             &mut line_cache,
         );
+        let impl_limit = args
+            .get("limit")
+            .and_then(Value::as_u64)
+            .unwrap_or(30)
+            .clamp(1, 200) as usize;
         let implementations = normalize_lsp_locations(
             index,
             &index.implementation(&full_path, line0, col0, &overlays),
-            100,
+            impl_limit,
             &mut line_cache,
         );
         let engine_hit = engine_src.and_then(|es| {
@@ -1516,6 +1521,15 @@ impl McpServer {
         }
         if let Some(max_issues) = args.get("max_issues").and_then(Value::as_u64) {
             body["max_issues"] = json!(max_issues);
+        }
+        if let Some(codes) = args.get("codes").and_then(Value::as_array) {
+            body["codes"] = json!(codes);
+        }
+        if let Some(exclude_codes) = args.get("exclude_codes").and_then(Value::as_array) {
+            body["exclude_codes"] = json!(exclude_codes);
+        }
+        if let Some(severity) = args.get("severity").and_then(Value::as_str) {
+            body["severity"] = json!(severity);
         }
         self.call_atelier(args, "POST", "/api/v1/atelier/dmm/lint", "", body)
     }
@@ -3387,6 +3401,7 @@ pub fn tool_definitions() -> Value {
                     "line": { "type": "integer", "description": "1-based line number." },
                     "column": { "type": "integer", "description": "Optional 1-based column number (omit or pass 'symbol' to auto-locate on the line)." },
                     "symbol": { "type": "string", "description": "Optional identifier name on 'line' to locate automatically without counting columns." },
+                    "limit": { "type": "integer", "default": 30, "description": "Maximum number of implementations/overrides to return (1..200)." },
                     "refresh": { "type": "boolean", "default": false },
                     "workspace": { "type": "string" },
                     "dme": { "type": "string" }
@@ -3458,7 +3473,10 @@ pub fn tool_definitions() -> Value {
                 "properties": {
                     "path": { "type": "string", "description": "Workspace-relative path to the .dmm map." },
                     "z": { "type": "integer", "default": 1 },
-                    "dme": { "type": "string", "description": "Optional workspace-relative .dme path for type/var cross-checking." },
+                    "dme": { "type": "string", "description": "Optional workspace-relative .dme path for type/var cross-checking (also honors requires_power=0 and initial_gas_mix)." },
+                    "severity": { "type": "string", "enum": ["all", "error", "warning", "info"], "default": "all", "description": "Optional severity filter." },
+                    "codes": { "type": "array", "items": { "type": "string" }, "description": "Optional allowlist of lint codes (e.g. ['unknown_type', 'invalid_dir', 'area_missing_apc'])." },
+                    "exclude_codes": { "type": "array", "items": { "type": "string" }, "description": "Optional denylist of lint codes (e.g. ['redundant_default_var'])." },
                     "max_issues": { "type": "integer", "default": 200 },
                     "workspace": { "type": "string" }
                 }

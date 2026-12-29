@@ -2,6 +2,17 @@
 
 All notable changes to the DMRun VS Code extension will be documented in this file.
 
+## [0.2.1] - 2026-12-30
+
+### Added
+- **Production SS13 Map Linter Accuracy (`dm_dmm_lint`)**: excludes airless/exterior turfs, `holosign`/`holobarrier` atmos barriers, `.dme` `requires_power = 0` areas, and multi-Z areas powered on another Z-level; adds `codes`, `exclude_codes`, `severity` filters plus `dme_used` and `counts_by_code` summary.
+- **Same-File Duplicate Proc Warning**: `dmrun-lsp` diagnostics now flag duplicate definitions of the same proc within the same `.dm` file (catching merge/copy-paste mistakes while preserving cross-file modular overrides).
+- **Zero-Friction Agent UX**: `dm_live_world` auto-coerces JSON values to DM literals for `vv_set`/`vv_spawn` and waits synchronously on `step`; `dm_debug_session` resolves workspace-relative breakpoint paths; position tools support `symbol` lookup and auto-snap past whitespace and leading `/`; `dm_dmm_inspect` auto-upscales small minimaps and supports `unique_only: true` search.
+
+### Fixed
+- **DM String Interpolation References & Rename**: `dm_references`, `dm_rename`, and LSP Find References/Rename now traverse `[expr]` string interpolations (e.g. `"[base_state]_open"`), and hover skips false-positive `icon_state` warnings on interpolated strings.
+- **Subtree-Scoped Implementations & Clean Hover**: `textDocument/implementation` and `dm_inspect_position` now scope proc overrides to the target type's subtree instead of walking up to `/atom`; stripped inline base64 data-URIs from MCP hover text; fixed `dm_engine_source` multi-line `fn` snippet truncation and `parse_*` helper redirection.
+
 ## [0.2.0] - 2026-12-30
 
 ### Added

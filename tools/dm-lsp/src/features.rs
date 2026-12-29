@@ -520,24 +520,16 @@ impl WorkspaceIndex {
     }
 
     fn collect_proc_overrides(&self, base: TypeRef<'_>, proc_name: &str, out: &mut Vec<Value>) {
-        // Walk up to the declaring ancestor if possible, so all siblings/overrides show up.
-        let root_owner = base
-            .get_proc(proc_name)
-            .map(|p| {
-                let mut cur = p;
-                while let Some(parent) = cur.parent_proc() {
-                    cur = parent;
-                }
-                cur.ty()
-            })
-            .unwrap_or(base);
-        let prefix = if root_owner.is_root() {
+        // Scope implementations strictly to `base` and its descendant subtypes so inspecting
+        // e.g. `/obj/machinery/door/airlock/tram/Initialize` does not explode into every
+        // unrelated `/atom/Initialize` override in an SS13 codebase.
+        let prefix = if base.is_root() {
             "/".to_owned()
         } else {
-            format!("{}/", root_owner.path)
+            format!("{}/", base.path)
         };
         for ty in self.tree.iter_types() {
-            let matches_tree = ty.path == root_owner.path || ty.path.starts_with(&prefix);
+            let matches_tree = ty.path == base.path || ty.path.starts_with(&prefix);
             if !matches_tree {
                 continue;
             }
