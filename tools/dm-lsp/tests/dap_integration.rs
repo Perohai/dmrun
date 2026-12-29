@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
 use dmrun_lsp::rpc::{read_message, write_message};
+use dmrun_lsp::workspace::normalize_path;
 use serde_json::{json, Value};
 
 struct DapClient {
@@ -92,6 +93,12 @@ impl DapClient {
             if predicate(&msg) {
                 return msg;
             }
+            if msg.get("event").and_then(Value::as_str) == Some("terminated") {
+                panic!(
+                    "debuggee terminated before matching event; collected events: {:#?}",
+                    self.events
+                );
+            }
             self.events.push(msg);
         }
     }
@@ -105,17 +112,14 @@ impl DapClient {
 }
 
 fn repo_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .canonicalize()
-        .unwrap()
+    normalize_path(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))
 }
 
 fn find_dmrun_bin() -> PathBuf {
     if let Some(path) = std::env::var_os("DMRUN_BIN") {
         let path = PathBuf::from(path);
         assert!(path.is_file(), "invalid DMRUN_BIN: {}", path.display());
-        return path.canonicalize().unwrap();
+        return normalize_path(&path);
     }
     // Cargo puts the workspace binaries next to each other, including with a
     // custom profile, target triple, or CARGO_TARGET_DIR.

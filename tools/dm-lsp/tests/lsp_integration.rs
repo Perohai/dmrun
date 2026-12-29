@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
 use dmrun_lsp::rpc::{read_message, write_message};
-use dmrun_lsp::workspace::{path_to_uri, uri_to_path};
+use dmrun_lsp::workspace::{normalize_path, path_to_uri, uri_to_path};
 use serde_json::{json, Value};
 
 struct LspClient {
@@ -75,7 +75,7 @@ impl LspClient {
     }
 
     fn wait_for_diagnostics_for(&mut self, target_path: &Path) -> Vec<Value> {
-        let target = target_path.canonicalize().unwrap_or_else(|_| target_path.to_path_buf());
+        let target = normalize_path(target_path);
         if let Some(pos) = self.notifications.iter().position(|n| {
             n.get("method").and_then(Value::as_str) == Some("textDocument/publishDiagnostics")
                 && n.pointer("/params/uri")
@@ -121,10 +121,7 @@ impl LspClient {
 }
 
 fn repo_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .canonicalize()
-        .unwrap()
+    normalize_path(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))
 }
 
 #[test]
@@ -179,7 +176,7 @@ fn hello_world_lsp_end_to_end() {
         }),
     );
     let def_player_path = uri_to_path(def_player["uri"].as_str().unwrap()).unwrap();
-    assert_eq!(def_player_path, mobs_dm.canonicalize().unwrap());
+    assert_eq!(def_player_path, normalize_path(&mobs_dm));
     assert_eq!(def_player.pointer("/range/start/line"), Some(&json!(4)));
 
     // 4. Goto-definition: `/obj/toy` in world.dm line 8 (0-based line 7)
@@ -194,7 +191,7 @@ fn hello_world_lsp_end_to_end() {
     );
     assert_eq!(
         uri_to_path(def_toy["uri"].as_str().unwrap()).unwrap(),
-        objs_dm.canonicalize().unwrap()
+        normalize_path(&objs_dm)
     );
     assert_eq!(def_toy.pointer("/range/start/line"), Some(&json!(0)));
 
@@ -221,7 +218,7 @@ fn hello_world_lsp_end_to_end() {
     );
     assert_eq!(
         uri_to_path(def_helper["uri"].as_str().unwrap()).unwrap(),
-        helpers_dm.canonicalize().unwrap()
+        normalize_path(&helpers_dm)
     );
     assert_eq!(def_helper.pointer("/range/start/line"), Some(&json!(2)));
 
@@ -236,7 +233,7 @@ fn hello_world_lsp_end_to_end() {
     );
     assert_eq!(
         uri_to_path(def_inc["uri"].as_str().unwrap()).unwrap(),
-        mobs_dm.canonicalize().unwrap()
+        normalize_path(&mobs_dm)
     );
 
     // 7. Hover on `/obj/toy` -> type path & parent hierarchy
@@ -498,7 +495,7 @@ fn multi_file_fixture_macros_vars_and_live_diagnostics() {
     );
     assert_eq!(
         uri_to_path(def_macro["uri"].as_str().unwrap()).unwrap(),
-        macros_dm.canonicalize().unwrap()
+        normalize_path(&macros_dm)
     );
     assert_eq!(def_macro.pointer("/range/start/line"), Some(&json!(1)));
 
@@ -526,7 +523,7 @@ fn multi_file_fixture_macros_vars_and_live_diagnostics() {
     );
     assert_eq!(
         uri_to_path(def_drain["uri"].as_str().unwrap()).unwrap(),
-        items_dm.canonicalize().unwrap()
+        normalize_path(&items_dm)
     );
 
     // Hover on `cell.drain` shows override chain (`/obj/device/proc/drain`)
