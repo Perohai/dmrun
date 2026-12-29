@@ -5491,6 +5491,52 @@ fn nested_carrier_eye_inherits_turf_carrier_step_and_step_frac() {
 }
 
 #[test]
+fn projected_turf_movables_inherit_the_visual_holders_plane_when_requested() {
+    let dir = tempfile::tempdir().unwrap();
+    let dme = dir.path().join("vis_turf_plane.dme");
+    std::fs::write(&dme, r#"
+/world
+    maxx = 2
+    maxy = 1
+    maxz = 2
+/obj/marker
+    icon = 'item.dmi'
+    plane = 3
+/world/New()
+    ..()
+    for(var/x in 1 to 2)
+        var/turf/top = locate(x, 1, 2)
+        top.plane = 1
+        var/turf/below = locate(x, 1, 1)
+        below.plane = 4
+        if(x == 2)
+            below.vis_flags = VIS_INHERIT_PLANE
+        top.vis_contents += below
+        var/obj/marker/normal = new(below)
+        normal.icon_state = "normal"
+        var/obj/marker/projected = new(below)
+        projected.icon_state = "projected"
+        projected.vis_flags = VIS_INHERIT_PLANE
+        var/obj/marker/nested = new
+        nested.icon_state = "nested"
+        nested.vis_flags = VIS_INHERIT_PLANE
+        projected.vis_contents += nested
+"#).unwrap();
+    let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+    let mut vm = Vm::new(ctx, tree, dir.path().into(), Default::default());
+    vm.boot(&[]).unwrap();
+    for x in 1..=2 {
+        let top = *vm.grid.get(&(x, 1, 2)).unwrap();
+        let app = vm.appearance_json(&Value::Ref(top), None, 0).unwrap();
+        let children = app["o"].as_array().unwrap();
+        let marker = |name: &str| children.iter().find(|a| a["s"] == name).unwrap();
+        assert_eq!(marker("normal")["p"], 3.0);
+        assert_eq!(marker("projected")["p"], 1.0);
+        assert_eq!(marker("projected")["o"][0]["p"], 1.0);
+    }
+}
+
+#[test]
 fn vis_contents_turf_respects_each_viewers_see_invisible() {
     let dir = tempfile::tempdir().unwrap();
     let dme = dir.path().join("vis_turf.dme");
