@@ -3747,6 +3747,45 @@ describe("11. Recent-5 Release History Archive & Version-Scoped Downloads", () =
     assert.equal(await mDl.text(), "EXE-PAYLOAD-V019");
   });
 
+  it("ignores non-client GitHub latest releases (e.g. vscode-v*) and falls back to newest vX.Y.Z desktop release", async () => {
+    const vscodeRel = {
+      tag_name: "vscode-v0.1.0",
+      published_at: "2026-12-29T10:50:00Z",
+      body: "VS Code extension release",
+      draft: false,
+      prerelease: false,
+      assets: [
+        { name: "DMRun.vscode-dmrun-0.1.0-linux-x64.vsix", size: 25000000, browser_download_url: "https://example.invalid/ext.vsix" },
+      ],
+    };
+    const clientRel = {
+      tag_name: "v0.1.71",
+      published_at: "2026-12-28T10:00:00Z",
+      body: "Desktop client v0.1.71",
+      draft: false,
+      prerelease: false,
+      assets: [
+        { name: "DMRun-Client-Setup-x86_64.exe", size: 32000000, browser_download_url: "https://example.invalid/setup.exe" },
+      ],
+    };
+    const h = await createTestHarness({
+      HUB_ISSUER: "https://dmrun.org",
+      HUB_KEY_ID: "dmrun-hub-1",
+      GITHUB_RELEASES_REPO: "sernseek/dmrun",
+      fetchReleaseUpstream: async (u) => {
+        const url = String(u);
+        if (url.endsWith("/releases/latest")) return new Response(JSON.stringify(vscodeRel), { status: 200 });
+        if (url.includes("/releases?per_page=")) return new Response(JSON.stringify([vscodeRel, clientRel]), { status: 200 });
+        return new Response("not found", { status: 404 });
+      },
+    });
+    const res = await h.req("GET", "/api/v1/releases");
+    assert.equal(res.status, 200);
+    assert.equal(res.json.tag, "v0.1.71");
+    assert.equal(res.json.version, "0.1.71");
+    assert.equal(res.json.artifacts[0].filename, "DMRun-Client-Setup-x86_64.exe");
+  });
+
   it("strips trailing PGP signature blocks from signed tag release notes", () => {
     const raw = [
       "DMRun v0.1.18",

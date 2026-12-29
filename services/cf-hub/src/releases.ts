@@ -1068,7 +1068,18 @@ async function fetchGitHubRelease(
     return { ok: false, status: 502 };
   }
 
-  const release = await parseGitHubReleaseObject(data as Record<string, unknown>, env, tag, true);
+  let release = await parseGitHubReleaseObject(data as Record<string, unknown>, env, tag, true);
+
+  // Defense-in-depth: if a non-client release (e.g. `vscode-v*` or `engine-v*`)
+  // ever gets promoted to GitHub `/releases/latest`, fall back to the newest
+  // real desktop client release (`vX.Y.Z`) so player downloads never break.
+  if (tag === "latest" && (!isValidReleaseTag(release.tag_name) || !release.assets.some((a) => !isAuxiliaryReleaseAsset(a.name)))) {
+    const recent = await fetchGitHubRecentReleases(env, ctx, 1, bypassCache);
+    const newestClient = recent.ok ? recent.releases[0] : undefined;
+    if (newestClient) {
+      release = newestClient;
+    }
+  }
 
   if (edgeCache) {
     const cacheResp = new Response(JSON.stringify(release), {
