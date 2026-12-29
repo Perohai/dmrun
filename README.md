@@ -11,7 +11,10 @@
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="License: MIT" /></a>
   <a href="https://dmrun.org"><img src="https://img.shields.io/badge/website-dmrun.org-f59e0b.svg" alt="Website: dmrun.org" /></a>
-  <a href="https://marketplace.visualstudio.com/items?itemName=DMRun.vscode-dmrun"><img src="https://img.shields.io/visual-studio-marketplace/v/DMRun.vscode-dmrun?label=VS%20Code&amp;color=2b67d5" alt="VS Code Marketplace" /></a>
+  <a href="https://marketplace.visualstudio.com/items?itemName=DMRun.vscode-dmrun"><img src="https://vsmarketplacebadges.dev/version-short/DMRun.vscode-dmrun.svg?color=2b67d5&amp;label=VS%20Code" alt="VS Code Marketplace" /></a>
+</p>
+
+<p align="center">
   <a href="README_zh.md">简体中文</a> ·
   <a href="https://dmrun.org">Download &amp; Hub</a> ·
   <a href="https://marketplace.visualstudio.com/items?itemName=DMRun.vscode-dmrun">VS Code Extension</a> ·
