@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
@@ -17,7 +19,7 @@ test("platform target and executable helpers map OS/arch accurately", () => {
   assert.equal(exeName("dmrun-lsp", "linux"), "dmrun-lsp");
 });
 
-test("resolveLocalBinary finds compiled dmrun-lsp and --print-bin reports it", () => {
+test("resolveLocalBinary finds compiled dmrun-lsp and --print-bin reports it (including via symlink like npx)", () => {
   const found = resolveLocalBinary("dmrun-lsp", { cwd: repoRoot });
   assert.ok(found, "expected local dmrun-lsp binary to be discoverable");
   const printed = execFileSync(process.execPath, [binScript, "--print-bin"], {
@@ -25,6 +27,19 @@ test("resolveLocalBinary finds compiled dmrun-lsp and --print-bin reports it", (
     encoding: "utf8"
   }).trim();
   assert.equal(printed, found);
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "dmrun-mcp-symlink-"));
+  const linkPath = path.join(tmpDir, "dmrun-mcp");
+  try {
+    fs.symlinkSync(binScript, linkPath);
+    const viaSymlink = execFileSync(process.execPath, [linkPath, "--print-bin"], {
+      cwd: repoRoot,
+      encoding: "utf8"
+    }).trim();
+    assert.equal(viaSymlink, found);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });
 
 test("dmrun-mcp launcher completes live MCP initialize + tools/list stdio handshake", async () => {

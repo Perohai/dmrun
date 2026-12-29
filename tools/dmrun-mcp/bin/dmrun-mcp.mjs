@@ -295,7 +295,16 @@ async function main() {
   });
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+function isDirectEntrypoint() {
+  if (!process.argv[1]) return false;
+  try {
+    return fs.realpathSync(process.argv[1]) === fs.realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+  }
+}
+
+if (isDirectEntrypoint()) {
   main().catch((err) => {
     process.stderr.write(`[dmrun-mcp] ${err instanceof Error ? err.message : String(err)}\n`);
     process.exit(1);

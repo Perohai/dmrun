@@ -415,7 +415,10 @@ jobs:
             echo "Skipping @dmrun/mcp npm publish (NPM_TOKEN secret not configured)."
             exit 0
           fi
-          VERSION="${{ steps.meta.outputs.version }}"
+          VERSION="${{ inputs.version }}"
+          if [[ -z "${VERSION}" ]]; then
+            VERSION="${{ steps.meta.outputs.version }}"
+          fi
           if [[ -z "${VERSION}" && -n "${{ inputs.republish_tag }}" ]]; then
             VERSION="${{ inputs.republish_tag }}"
             VERSION="${VERSION#vscode-v}"
