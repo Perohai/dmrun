@@ -10282,7 +10282,7 @@ fn compute_group_logical_aabb(
             }
             "drop_shadow" => {
                 let dilate = f.offset.unwrap_or(0.0).max(0.0).round().min(12.0);
-                let blur = compute_gaussian_kernel(f.size.unwrap_or(1.0)).radius as f32;
+                let blur = compute_gaussian_kernel(f.size.unwrap_or(1.0).abs()).radius as f32;
                 let pad = dilate + blur;
                 let ox = f.x.unwrap_or(0.0);
                 let oy = f.y.unwrap_or(0.0);
@@ -10293,7 +10293,7 @@ fn compute_group_logical_aabb(
             }
             "bloom" => {
                 let ext = f.offset.unwrap_or(1.0).max(0.0).round().min(12.0);
-                let blur = compute_gaussian_kernel(f.size.unwrap_or(1.0)).radius as f32;
+                let blur = compute_gaussian_kernel(f.size.unwrap_or(1.0) * 0.5).radius as f32;
                 let pad = ext + blur + 2.0;
                 post_box[0] -= pad;
                 post_box[1] -= pad;

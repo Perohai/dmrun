@@ -15,9 +15,9 @@ pub struct GaussianKernelParams {
     pub total_weight: f32,
 }
 
-/// Compute separable Gaussian kernel constants matching `client/src/gpu-types.ts::blurKernel`.
-pub fn compute_gaussian_kernel(size_px: f32) -> GaussianKernelParams {
-    let s = size_px.max(0.0);
+/// Separable Gaussian parameters in texels of the texture being sampled.
+pub fn compute_gaussian_kernel(sigma_px: f32) -> GaussianKernelParams {
+    let s = sigma_px.max(0.0);
     if s < 0.05 {
         return GaussianKernelParams {
             radius: 0,
@@ -25,8 +25,8 @@ pub fn compute_gaussian_kernel(size_px: f32) -> GaussianKernelParams {
             total_weight: 1.0,
         };
     }
-    // BYOND Gaussian blur `size` ≈ 2 * sigma; cover ~2.5 sigma clamped to shader loop bound (32).
-    let sigma = (s * 0.5).max(0.35);
+    // BYOND blur size is sigma in logical pixels. The caller scales to the render target.
+    let sigma = s.max(0.35);
     let radius = ((sigma * 2.5).ceil() as u32).clamp(1, 32);
     let ratio = (-1.0 / (2.0 * sigma * sigma)).exp();
     let step_ratio = ratio * ratio;
@@ -142,7 +142,10 @@ pub fn build_drop_shadow_uniform(
     mode: u8,
     radius_override: Option<u32>,
 ) -> PostUniformRaw {
-    let color = parse_filter_rgba(f.color.as_ref(), [0.0, 0.0, 0.0, 0.5]);
+    // An opaque color may arrive as #RRGGBB with a separate alpha. For
+    // #RRGGBBAA the two fields encode the same opacity, so don't multiply.
+    let alpha = f.alpha.map_or(0.5, |a| (a / 255.0).clamp(0.0, 1.0));
+    let color = parse_filter_rgba(f.color.as_ref(), [0.0, 0.0, 0.0, alpha]);
     let flags = f.flags.unwrap_or(0);
     let shadow_only = (flags & 1) != 0;
     PostUniformRaw {
@@ -154,7 +157,8 @@ pub fn build_drop_shadow_uniform(
             kernel.total_weight,
             f32::from(mode),
         ],
-        p1: [if shadow_only { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0],
+        // y and z are reserved for the downsampling pass.
+        p1: [f32::from(shadow_only), 0.0, 0.0, f32::from(f.size.is_some_and(|s| s < 0.0))],
         color,
     }
 }
@@ -432,6 +436,10 @@ pub fn build_transformed_relay_uniform_aa(
 ) -> PostUniformRaw {
     let tr = transform.unwrap_or([1.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
     let inv = invert_linear_2x2(tr);
+    // An affine map that collapses a quad to a line or a point covers no
+    // pixels. The inverse helper's identity fallback would draw it full size.
+    let det = tr[0] * tr[4] - tr[1] * tr[3];
+    let alpha = if det == 0.0 { 0.0 } else { alpha };
     PostUniformRaw {
         logical_size,
         offset_xy: [offset_xy[0] + tr[2], offset_xy[1] + tr[5]],
@@ -449,6 +457,49 @@ pub fn build_transformed_relay_uniform_aa(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn collapsed_relay_is_transparent_even_with_an_offset() {
+        let alpha = |tr| {
+            build_transformed_relay_uniform([480.0; 2], [0.0; 2], [240.0; 2], Some(tr), 0.8).p1[2]
+        };
+        assert_eq!(alpha([0., 0., -112., 0., 0., -112.]), 0.0);
+        assert_eq!(alpha([1., 2., 0., 2., 4., 0.]), 0.0);
+        assert_eq!(alpha([-1., 0., 0., 0., 1., 0.]), 0.8);
+        assert_eq!(alpha([0., -1., 0., 1., 0., 0.]), 0.8);
+    }
+
+    #[test]
+    fn fractional_blur_matches_byond_edge() {
+        // 516.1689: the first white pixel against #707070 is 221 after blur(0.75).
+        let kernel = compute_gaussian_kernel(0.75);
+        let coverage = 0.5 + 0.5 / kernel.total_weight;
+        // The intermediate RGBA8 target quantizes alpha before compositing.
+        let alpha = (255.0 * coverage).round() / 255.0;
+        assert_eq!((112.0 + 143.0 * alpha).round(), 221.0);
+    }
+
+    #[test]
+    fn shadow_sign_and_opacity_survive_both_composite_paths() {
+        let kernel = compute_gaussian_kernel(10.0);
+        for size in [-10.0, 10.0] {
+            let mut filter = AppearanceFilter {
+                size: Some(size),
+                color: Some(WireColor::Hex("#000000".into())),
+                alpha: Some(255.0),
+                ..Default::default()
+            };
+            for mode in [2, 4] {
+                let u = build_drop_shadow_uniform([480.0; 2], &filter, kernel, mode, None);
+                assert_eq!(u.p1[3] != 0.0, size < 0.0);
+                assert_eq!(u.color[3], 1.0);
+            }
+            filter.color = Some(WireColor::Hex("#04080faa".into()));
+            filter.alpha = Some(170.0);
+            let u = build_drop_shadow_uniform([480.0; 2], &filter, kernel, 4, None);
+            assert_eq!(u.color[3], 170.0 / 255.0);
+        }
+    }
 
     #[test]
     fn gaussian_kernel_weights_normalize_and_scale() {
