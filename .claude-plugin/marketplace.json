@@ -5,15 +5,15 @@
     "url": "https://dmrun.org"
   },
   "metadata": {
-    "description": "Official DMRun DreamMaker & SS13 AI agent plugins (LSP, DAP, Atelier DMM/DMI/GAGS, headless runner, and live hot-reload).",
-    "version": "0.1.0"
+    "description": "Official DMRun DreamMaker & SS13 AI agent plugins (LSP, DAP, live world VV & profiler, visual Atelier DMM/DMI/GAGS, headless runner, and live hot-reload).",
+    "version": "0.2.0"
   },
   "plugins": [
     {
       "name": "dmrun",
       "source": "./tools/dmrun-agent-plugin",
-      "description": "DreamMaker & SS13 AI agent toolkit powered by DMRun (16 MCP tools + LSP + DAP + DMM linter/patcher + skills + reviewer agent).",
-      "version": "0.1.0",
+      "description": "DreamMaker & SS13 AI agent toolkit powered by DMRun (18 annotated MCP tools + 4 prompts + LSP + DAP + live world VV/profiler + visual DMM/DMI/GAGS + skills + reviewer agent).",
+      "version": "0.2.0",
       "category": "development"
     }
   ]

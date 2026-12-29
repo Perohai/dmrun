@@ -1,8 +1,8 @@
 {
   "name": "dmrun",
   "displayName": "DMRun",
-  "version": "0.1.0",
-  "description": "DreamMaker & SS13 AI agent toolkit powered by DMRun: semantic DM code analysis, live DAP breakpoint debugging, SS13 DMM map linting & atomic patching, DMI/GAGS asset inspection, headless world verification, and live hot-reload.",
+  "version": "0.2.0",
+  "description": "DreamMaker & SS13 AI agent toolkit powered by DMRun: auto-refreshing semantic DM analysis & rename, live game-engine bridge (View-Variables, tick step, snapshots, CPU profiler, lag incidents, hot-reload), live DAP debugging, SS13 DMM map linting & atomic patching, and visual DMI/GAGS PNG inspection.",
   "logo": "assets/logo.svg",
   "author": {
     "name": "DMRun Contributors",
@@ -12,7 +12,8 @@
   "repository": "https://github.com/sernseek/dmrun",
   "suggestedPrompts": [
     "Check this DM workspace for compile errors and missing DMI icon_states",
-    "Lint our station .dmm map for unknown types, atmos breaches, and APC coverage",
+    "Lint our station .dmm map with a minimap preview for atmos breaches and missing APCs",
+    "Profile the running DMRun server and inspect live View-Variables on a tile",
     "Run the world headlessly and use the DAP debugger to trace a runtime error"
   ]
 }

@@ -1,8 +1,8 @@
 {
   "mcpServers": {
     "dmrun": {
-      "command": "dmrun-lsp",
-      "args": ["--mcp"]
+      "command": "npx",
+      "args": ["-y", "@dmrun/mcp"]
     }
   }
 }

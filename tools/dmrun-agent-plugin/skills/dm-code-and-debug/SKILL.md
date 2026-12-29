@@ -5,18 +5,19 @@ description: Analyze, edit, refactor, and live-debug DreamMaker (.dm/.dme) codeb
 
 # DreamMaker Code Analysis & Live Debugging
 
-## 1. Orient in the DM Codebase (Fast, Zero Guesswork)
+## 1. Orient & Refactor in the DM Codebase (Fast, Zero Guesswork)
+All semantic tools automatically re-index when tracked `.dm`/`.dme` files change on disk and return consistent 1-based `file:line` locations with source line previews.
 1. Call `dm_workspace_info` to discover the active `.dme`, active preprocessor defines (including auto-detected SS13 `-D CBT`), and parse stats.
-2. Use `dm_type_info(type_path, include_inherited)` to inspect any `/datum`, `/atom`, `/obj`, `/mob`, `/turf`, or `/area` hierarchy — parents, subtypes, vars with default values, procs/verbs with signatures & source files, and resolved DMI icon/icon_state.
-3. Use `dm_symbol_search(query, kind)` to locate types, procs, vars, or `#define` macros across the whole environment.
-4. Use `dm_inspect_position(file, line, column)` (1-based) to get hover documentation, definitions, type definition, implementations/overrides, and DMRun engine source peek in one call.
-5. Use `dm_references(file, line, column)` before renaming or changing proc signatures or var semantics.
+2. Use `dm_type_info(type_path, include_inherited, filter?, proc_overrides?)` to inspect any `/datum`, `/atom`, `/obj`, `/mob`, `/turf`, or `/area` hierarchy — parents, subtypes, vars with defaults, procs/verbs with signatures & locations, resolved DMI icon/icon_state, and all descendant overrides of a proc via `proc_overrides`.
+3. Use `dm_symbol_search(query, kind, type_prefix?)` to locate types, procs, vars, or `#define` macros across the whole environment or inside a specific type subtree.
+4. Use `dm_inspect_position(file, line, column)` (1-based) to get hover documentation, 1-based definitions/implementations with previews, and DMRun engine source peek in one call.
+5. Use `dm_references(file, line, column)` before changing signatures, and use `dm_rename(file, line, column, new_name, dry_run: true|false)` for safe semantic renames across the workspace.
 
 ## 2. Check Built-in & Engine Behavior
 - When a question involves a DM built-in proc (`animate`, `view`, `json_encode`, ...), type method (`icon.Blend`, `world.Export`, ...), built-in var (`overlays`, `transform`, ...), or `rust_g` function, call `dm_engine_source(kind, name, owner_type?)` to inspect DMRun's exact Rust implementation.
 
 ## 3. Verify Every `.dm` Change
-1. After editing `.dm` files, call `dm_diagnostics(refresh: true)` (with `include_dmi_validation: true`) and fix all errors and broken `icon_state` references.
+1. After editing `.dm` files, call `dm_diagnostics(include_dmi_validation: true)` and fix all errors and broken `icon_state` references.
 2. For behavioral verification, run `dm_run_headless(ticks: 20)` to confirm clean compilation and zero runtime errors during world init and ticks.
 
 ## 4. Debug Runtime Bugs with DAP (`dm_debug_session`)

@@ -1,7 +1,7 @@
 {
   "name": "dmrun",
-  "version": "0.1.0",
-  "description": "DreamMaker & SS13 AI agent plugin powered by DMRun (LSP, DAP, DMM/DMI/GAGS Atelier, headless runner, and live hot-reload).",
+  "version": "0.2.0",
+  "description": "DreamMaker & SS13 AI agent plugin powered by DMRun (18 annotated MCP tools: LSP/rename, live world VV & CPU profiler, DAP, visual DMM/DMI/GAGS Atelier, headless runner, and live hot-reload).",
   "author": {
     "name": "DMRun Contributors",
     "url": "https://dmrun.org"

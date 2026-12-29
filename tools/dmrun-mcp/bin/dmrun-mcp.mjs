@@ -258,8 +258,8 @@ async function main() {
   const userArgs = process.argv.slice(2);
   if (userArgs.includes("-h") || userArgs.includes("--help")) {
     process.stderr.write(
-      "Usage: dmrun-mcp [--workspace <dir>] [--dme <world.dme>] [-D NAME[=VAL]]... [--print-bin]\n" +
-        "Launches DMRun's unified MCP server (`dmrun-lsp --mcp`) over stdio.\n"
+      "Usage: dmrun-mcp [--lsp] [--workspace <dir>] [--dme <world.dme>] [-D NAME[=VAL]]... [--print-bin]\n" +
+        "Launches DMRun's unified MCP server (`dmrun-lsp --mcp`) over stdio, or LSP server with `--lsp`.\n"
     );
     process.exit(0);
   }
@@ -274,7 +274,12 @@ async function main() {
     process.exit(0);
   }
 
-  const child = spawn(bin, ["--mcp", ...userArgs], {
+  const lspMode = userArgs.includes("--lsp");
+  const forwardArgs = lspMode
+    ? userArgs.filter((a) => a !== "--lsp")
+    : ["--mcp", ...userArgs];
+
+  const child = spawn(bin, forwardArgs, {
     stdio: "inherit",
     windowsHide: true
   });

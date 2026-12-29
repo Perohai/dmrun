@@ -83,7 +83,7 @@ fn mcp_initialize_list_and_semantic_atelier_engine_tools_work_end_to_end() {
 
     // 2. tools/list
     let tools = responses[1]["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 16);
+    assert_eq!(tools.len(), 18);
     for expected in [
         "dm_workspace_info",
         "dm_diagnostics",
@@ -91,6 +91,7 @@ fn mcp_initialize_list_and_semantic_atelier_engine_tools_work_end_to_end() {
         "dm_symbol_search",
         "dm_inspect_position",
         "dm_references",
+        "dm_rename",
         "dm_engine_source",
         "dm_dmm_lint",
         "dm_dmm_inspect",
@@ -99,12 +100,17 @@ fn mcp_initialize_list_and_semantic_atelier_engine_tools_work_end_to_end() {
         "dm_gags_inspect",
         "dm_run_headless",
         "dm_hot_reload",
+        "dm_live_world",
         "dm_inspect_artifact",
         "dm_debug_session",
     ] {
+        let tool = tools
+            .iter()
+            .find(|t| t["name"] == expected)
+            .unwrap_or_else(|| panic!("missing tool {expected}"));
         assert!(
-            tools.iter().any(|t| t["name"] == expected),
-            "missing tool {expected}"
+            tool["annotations"].is_object(),
+            "tool {expected} missing MCP annotations"
         );
     }
 
@@ -304,5 +310,285 @@ fn mcp_hot_reload_posts_to_admin_endpoint_with_optional_token_and_path() {
     assert_eq!(
         responses[0]["result"]["structuredContent"]["report"]["procs_reloaded"],
         2
+    );
+}
+
+#[test]
+fn mcp_prompts_auto_refresh_normalized_refs_overrides_rename_and_visual_pngs() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().to_path_buf();
+    std::fs::write(
+        ws.join("world.dme"),
+        "#include \"code.dm\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        ws.join("code.dm"),
+        concat!(
+            "/area/test\n",
+            "/turf/floor\n",
+            "/obj/machine\n",
+            "\tvar/power_level = 10\n",
+            "\tproc/pulse()\n",
+            "\t\tpower_level += 1\n",
+            "/obj/machine/generator\n",
+            "\tpulse()\n",
+            "\t\t..()\n",
+            "\t\tpower_level += 5\n",
+        ),
+    )
+    .unwrap();
+
+    // 1. Test prompts/list, prompts/get, proc_overrides, normalized 1-based refs, visual DMI & DMM minimap, and dm_rename.
+    let responses = run_mcp_exchange(
+        McpConfig {
+            workspace_root: Some(ws.clone()),
+            ..Default::default()
+        },
+        &[
+            json!({ "jsonrpc": "2.0", "id": 1, "method": "prompts/list", "params": {} }),
+            json!({ "jsonrpc": "2.0", "id": 2, "method": "prompts/get", "params": { "name": "dm_lint_map", "arguments": { "path": "maps/demo.dmm", "z": "1" } } }),
+            call_tool(
+                3,
+                "dm_type_info",
+                json!({
+                    "type_path": "/obj/machine",
+                    "proc_overrides": "pulse",
+                    "filter": "power"
+                }),
+            ),
+            call_tool(
+                4,
+                "dm_references",
+                json!({
+                    "file": "code.dm",
+                    "line": 4,
+                    "column": 8
+                }),
+            ),
+            call_tool(
+                5,
+                "dm_dmi_inspect",
+                json!({
+                    "action": "create",
+                    "path": "icons/gen.dmi",
+                    "width": 32,
+                    "height": 32,
+                    "initial_state": "on",
+                    "dirs": 1,
+                    "frames": 1
+                }),
+            ),
+            call_tool(
+                6,
+                "dm_dmi_inspect",
+                json!({
+                    "action": "render",
+                    "path": "icons/gen.dmi",
+                    "state": "on",
+                    "scale": 4
+                }),
+            ),
+            call_tool(
+                7,
+                "dm_dmm_patch",
+                json!({
+                    "action": "create",
+                    "path": "maps/demo.dmm",
+                    "width": 4,
+                    "height": 4,
+                    "turf": "/turf/floor",
+                    "area": "/area/test"
+                }),
+            ),
+            call_tool(
+                8,
+                "dm_dmm_inspect",
+                json!({
+                    "action": "summary",
+                    "path": "maps/demo.dmm",
+                    "z": 1
+                }),
+            ),
+            call_tool(
+                9,
+                "dm_rename",
+                json!({
+                    "file": "code.dm",
+                    "line": 4,
+                    "column": 8,
+                    "new_name": "charge_level",
+                    "dry_run": false
+                }),
+            ),
+        ],
+    );
+
+    // Prompts
+    let prompts = responses[0]["result"]["prompts"].as_array().unwrap();
+    assert_eq!(prompts.len(), 4);
+    assert!(responses[1]["result"]["messages"][0]["content"]["text"]
+        .as_str()
+        .unwrap()
+        .contains("maps/demo.dmm"));
+
+    // proc_overrides & filter
+    let ti = &responses[2]["result"]["structuredContent"];
+    assert_eq!(ti["vars_count"], 1);
+    assert_eq!(ti["proc_overrides_count"], 2);
+
+    // 1-based normalized references with source preview
+    let refs = responses[3]["result"]["structuredContent"]["references"]
+        .as_array()
+        .unwrap();
+    assert!(
+        refs.len() >= 2,
+        "expected >=2 references, got response: {}",
+        responses[3]
+    );
+    assert_eq!(refs[0]["file"], "code.dm");
+    assert_eq!(refs[0]["line"], 4);
+    assert!(refs[0]["preview"].as_str().unwrap().contains("power_level"));
+
+    // DMI render returns native MCP image/png content block (upscaled 32x4 = 128)
+    assert_eq!(responses[5]["result"]["isError"], false);
+    let dmi_content = responses[5]["result"]["content"].as_array().unwrap();
+    assert_eq!(dmi_content.len(), 2);
+    assert_eq!(dmi_content[1]["type"], "image");
+    assert_eq!(dmi_content[1]["mimeType"], "image/png");
+    assert_eq!(responses[5]["result"]["structuredContent"]["output_width"], 128);
+
+    // DMM summary strips base64 from text JSON and attaches native MCP image/png block
+    assert_eq!(responses[7]["result"]["isError"], false);
+    let dmm_content = responses[7]["result"]["content"].as_array().unwrap();
+    assert_eq!(dmm_content.len(), 2);
+    assert_eq!(dmm_content[1]["type"], "image");
+    assert_eq!(dmm_content[1]["mimeType"], "image/png");
+    assert!(responses[7]["result"]["structuredContent"].get("minimap_png_base64").is_none());
+    assert_eq!(responses[7]["result"]["structuredContent"]["minimap_image_attached"], true);
+
+    // dm_rename actually updated code.dm on disk
+    assert_eq!(responses[8]["result"]["isError"], false);
+    assert_eq!(responses[8]["result"]["structuredContent"]["applied"], true);
+    let updated = std::fs::read_to_string(ws.join("code.dm")).unwrap();
+    assert!(updated.contains("var/charge_level = 10"));
+    assert!(updated.contains("charge_level += 5"));
+    assert!(!updated.contains("power_level"));
+
+    // 2. Test automatic file-mtime cache invalidation on a single persistent McpServer!
+    let mut server = McpServer::new(McpConfig {
+        workspace_root: Some(ws.clone()),
+        ..Default::default()
+    });
+    let call_once = |srv: &mut McpServer, req: Value| -> Value {
+        let mut inp = Cursor::new(format!("{req}\n").into_bytes());
+        let mut out = Vec::new();
+        srv.run(&mut inp, &mut out).unwrap();
+        serde_json::from_slice(&out).unwrap()
+    };
+
+    let clean = call_once(&mut server, call_tool(10, "dm_diagnostics", json!({})));
+    assert_eq!(clean["result"]["structuredContent"]["total_errors"], 0);
+
+    // Edit file on disk (change length so stamp changes even within same filesystem tick)
+    std::fs::write(ws.join("code.dm"), "/obj/broken\n\tproc/bad(\n\t\t\n").unwrap();
+    // Call dm_diagnostics WITHOUT refresh=true -> must auto-detect disk edit!
+    let dirty = call_once(&mut server, call_tool(11, "dm_diagnostics", json!({})));
+    assert!(
+        dirty["result"]["structuredContent"]["total_errors"]
+            .as_u64()
+            .unwrap()
+            > 0,
+        "expected auto-refresh to detect syntax error without explicit refresh=true"
+    );
+}
+
+#[test]
+fn mcp_live_world_dispatches_vv_and_profiler_endpoints() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::thread;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server_thread = thread::spawn(move || {
+        let mut seen = Vec::new();
+        for _ in 0..3 {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+            let first_line = req.lines().next().unwrap_or("").to_owned();
+            seen.push(first_line.clone());
+            let body = if first_line.starts_with("GET /admin/vv/tile?x=10&y=20&z=1") {
+                r#"{"ok":true,"turf":{"id":9,"type":"/turf/open"}}"#
+            } else if first_line.starts_with("POST /admin/vv/set") {
+                r#"{"ok":true,"updated":true}"#
+            } else if first_line.starts_with("POST /admin/profile/stop?format=json") {
+                r#"{"ok":true,"ticks":{"count":50,"mean_ms":1.8}}"#
+            } else {
+                r#"{"ok":false}"#
+            };
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(resp.as_bytes()).unwrap();
+        }
+        seen
+    });
+
+    let responses = run_mcp_exchange(
+        McpConfig::default(),
+        &[
+            call_tool(
+                1,
+                "dm_live_world",
+                json!({
+                    "action": "vv_tile",
+                    "url": format!("http://{addr}"),
+                    "x": 10,
+                    "y": 20,
+                    "z": 1
+                }),
+            ),
+            call_tool(
+                2,
+                "dm_live_world",
+                json!({
+                    "action": "vv_set",
+                    "url": format!("http://{addr}"),
+                    "id": 9,
+                    "key": "health",
+                    "value": "100"
+                }),
+            ),
+            call_tool(
+                3,
+                "dm_live_world",
+                json!({
+                    "action": "profile_stop",
+                    "url": format!("http://{addr}"),
+                    "format": "json"
+                }),
+            ),
+        ],
+    );
+
+    let seen = server_thread.join().unwrap();
+    assert_eq!(seen.len(), 3);
+    for (i, r) in responses.iter().enumerate() {
+        assert_eq!(r["result"]["isError"], false, "call {i} failed: {r}");
+        assert_eq!(r["result"]["structuredContent"]["status"], 200);
+    }
+    assert_eq!(
+        responses[0]["result"]["structuredContent"]["result"]["turf"]["type"],
+        "/turf/open"
+    );
+    assert_eq!(
+        responses[2]["result"]["structuredContent"]["result"]["ticks"]["count"],
+        50
     );
 }

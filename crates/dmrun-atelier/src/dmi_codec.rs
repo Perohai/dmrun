@@ -92,6 +92,118 @@ pub struct DmiSaveResult {
     pub state_count: usize,
 }
 
+/// Result returned after rendering a `.dmi` state frame or full sprite sheet as PNG.
+#[derive(Debug, Clone)]
+pub struct DmiRenderResult {
+    pub path: String,
+    pub state: Option<String>,
+    pub dir: i32,
+    pub frame: u32,
+    pub cell_width: u32,
+    pub cell_height: u32,
+    pub output_width: u32,
+    pub output_height: u32,
+    pub scale: u32,
+    pub png_bytes: Vec<u8>,
+}
+
+/// Nearest-neighbor pixel-art upscale for crisp multimodal inspection.
+pub fn upscale_rgba_nearest(pixels: &[RGBA], width: u32, height: u32, scale: u32) -> (u32, u32, Vec<RGBA>) {
+    let s = scale.clamp(1, 16);
+    if s == 1 || width == 0 || height == 0 {
+        return (width, height, pixels.to_vec());
+    }
+    let out_w = width * s;
+    let out_h = height * s;
+    let mut out = vec![RGBA::new(0, 0, 0, 0); (out_w as usize) * (out_h as usize)];
+    for y in 0..height {
+        for x in 0..width {
+            let px = pixels[(y as usize) * (width as usize) + (x as usize)];
+            for dy in 0..s {
+                let row = ((y * s + dy) as usize) * (out_w as usize) + ((x * s) as usize);
+                for dx in 0..s {
+                    out[row + (dx as usize)] = px;
+                }
+            }
+        }
+    }
+    (out_w, out_h, out)
+}
+
+/// Nearest-neighbor upscale an existing PNG image (used for crisp GAGS sprite previews).
+pub fn upscale_png_nearest(png_bytes: &[u8], requested_scale: u32) -> Result<(u32, u32, Vec<u8>)> {
+    let bitmap = lodepng::decode32(png_bytes).map_err(|e| anyhow!("invalid PNG data: {e}"))?;
+    let w = u32::try_from(bitmap.width).context("PNG width overflow")?;
+    let h = u32::try_from(bitmap.height).context("PNG height overflow")?;
+    let max_dim = w.max(h).max(1);
+    let max_safe_scale = (1024 / max_dim).max(1);
+    let scale = requested_scale.clamp(1, 16).min(max_safe_scale);
+    if scale == 1 {
+        return Ok((w, h, png_bytes.to_vec()));
+    }
+    let (out_w, out_h, scaled) = upscale_rgba_nearest(&bitmap.buffer, w, h, scale);
+    let encoded = encode_rgba_png(&scaled, out_w, out_h)?;
+    Ok((out_w, out_h, encoded))
+}
+
+/// Render either a specific `(state, dir, frame)` or the whole `.dmi` sheet as a crisp PNG.
+pub fn render_dmi_preview(
+    workspace_root: &Path,
+    rel_path: &str,
+    state: Option<&str>,
+    dir: i32,
+    frame: u32,
+    requested_scale: u32,
+) -> Result<DmiRenderResult> {
+    let full = crate::resolve_sandboxed_path(workspace_root, rel_path)?;
+    let bytes = dm::dmi::read_png(&full)
+        .with_context(|| format!("failed to read DMI file '{}'", full.display()))?;
+    let (bitmap, meta) = Metadata::from_bytes(&bytes)
+        .map_err(|e| anyhow!("invalid DMI/PNG data in '{rel_path}': {e}"))?;
+    let cell_w = meta.width.max(1);
+    let cell_h = meta.height.max(1);
+
+    let (src_w, src_h, src_pixels, resolved_state) = match state {
+        Some(st_name) => {
+            let dmi_dir = dm::dmi::Dir::from_int(dir).unwrap_or(dm::dmi::Dir::South);
+            let Some(pixels) = extract_sprite_frame(&bitmap, &meta, st_name, dmi_dir, frame) else {
+                let sample: Vec<&str> = meta.states.iter().take(20).map(|s| s.name.as_str()).collect();
+                anyhow::bail!(
+                    "icon_state '{}' not found in '{}' (available sample: {:?})",
+                    st_name,
+                    rel_path,
+                    sample
+                );
+            };
+            (cell_w, cell_h, pixels, Some(st_name.to_owned()))
+        }
+        None => {
+            let sw = u32::try_from(bitmap.width).context("sheet width overflow")?;
+            let sh = u32::try_from(bitmap.height).context("sheet height overflow")?;
+            (sw, sh, bitmap.buffer, None)
+        }
+    };
+
+    let max_dim = src_w.max(src_h).max(1);
+    let max_safe_scale = (1024 / max_dim).max(1);
+    let scale = requested_scale.clamp(1, 16).min(max_safe_scale);
+    let (out_w, out_h, out_pixels) = upscale_rgba_nearest(&src_pixels, src_w, src_h, scale);
+    let png_bytes = encode_rgba_png(&out_pixels, out_w, out_h)?;
+
+    Ok(DmiRenderResult {
+        path: rel_path.to_owned(),
+        state: resolved_state,
+        dir,
+        frame,
+        cell_width: cell_w,
+        cell_height: cell_h,
+        output_width: out_w,
+        output_height: out_h,
+        scale,
+        png_bytes,
+    })
+}
+
 /// Inspect a `.dmi` (or plain `.png`) file on disk and return its structured metadata.
 pub fn inspect_dmi(path: &Path, rel_path: &str) -> Result<DmiMetaResponse> {
     let bytes = dm::dmi::read_png(path)

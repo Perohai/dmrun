@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{anyhow, bail, Context, Result};
 use dm::ast::ProcDeclKind;
@@ -26,7 +26,7 @@ use crate::engine_source::{discover_engine_source_root, EngineSourceIndex};
 use crate::rpc::{read_message, write_message};
 use crate::workspace::{
     detects_ss13_cbt, discover_dme, format_constant, format_proc_signature, format_var_detail,
-    load_dmrun_defines, normalize_path, parse_define_arg, SymbolKind, WorkspaceIndex,
+    load_dmrun_defines, normalize_path, parse_define_arg, uri_to_path, SymbolKind, WorkspaceIndex,
 };
 
 const MCP_DEFAULT_PROTOCOL_VERSION: &str = "2025-03-26";
@@ -46,6 +46,36 @@ struct CachedWorkspace {
     dme_path: PathBuf,
     defines: Vec<(String, String)>,
     index: WorkspaceIndex,
+    file_stamps: Vec<(PathBuf, Option<(u64, SystemTime)>)>,
+}
+
+struct ToolImage {
+    mime_type: &'static str,
+    data_base64: String,
+}
+
+struct ToolOutput {
+    data: Value,
+    images: Vec<ToolImage>,
+}
+
+impl ToolOutput {
+    fn json(data: Value) -> Self {
+        Self {
+            data,
+            images: Vec::new(),
+        }
+    }
+
+    fn with_png(data: Value, png_base64: String) -> Self {
+        Self {
+            data,
+            images: vec![ToolImage {
+                mime_type: "image/png",
+                data_base64: png_base64,
+            }],
+        }
+    }
 }
 
 struct DapSharedState {
@@ -262,7 +292,8 @@ impl McpServer {
                 "tools/list" => Ok(json!({ "tools": tool_definitions() })),
                 "tools/call" => Ok(self.handle_tool_call(&params)),
                 "resources/list" => Ok(json!({ "resources": [] })),
-                "prompts/list" => Ok(json!({ "prompts": [] })),
+                "prompts/list" => Ok(json!({ "prompts": prompt_definitions() })),
+                "prompts/get" => self.handle_prompt_get(&params),
                 _ => Err((-32601, format!("Method not found: {method}"))),
             };
 
@@ -303,13 +334,99 @@ impl McpServer {
         Ok(json!({
             "protocolVersion": protocol_version,
             "capabilities": {
-                "tools": {}
+                "tools": {},
+                "prompts": {}
             },
             "serverInfo": {
                 "name": "dmrun-mcp",
                 "version": env!("CARGO_PKG_VERSION")
             },
-            "instructions": "Unified DMRun toolchain server for DreamMaker / SS13 codebases. Use dm_workspace_info, dm_diagnostics, dm_type_info, dm_symbol_search, dm_inspect_position, and dm_references for semantic DM analysis; dm_engine_source to inspect DMRun Rust engine implementations; dm_dmm_lint, dm_dmm_inspect, dm_dmm_patch, dm_dmi_inspect, and dm_gags_inspect for lossless map/sprite operations; dm_run_headless, dm_hot_reload, dm_inspect_artifact, and dm_debug_session for headless testing, live reload, and interactive DAP debugging."
+            "instructions": "Unified DMRun toolchain server for DreamMaker / SS13 codebases. Semantic tools auto-refresh on file edits and return 1-based file:line locations with source previews: dm_workspace_info, dm_diagnostics, dm_type_info (supports filter & proc_overrides), dm_symbol_search, dm_inspect_position, dm_references, dm_rename, and dm_engine_source. Asset tools support lossless edits and multimodal PNG previews: dm_dmm_lint, dm_dmm_inspect (returns minimap PNG), dm_dmm_patch, dm_dmi_inspect (supports action='render' PNG), and dm_gags_inspect (supports action='render' PNG). Runtime & live game-engine tools: dm_run_headless, dm_hot_reload, dm_live_world (live VV/spawn/pause/step/snapshot/CPU profiler/lag incidents), dm_inspect_artifact, and dm_debug_session (DAP)."
+        }))
+    }
+
+    fn handle_prompt_get(&self, params: &Value) -> std::result::Result<Value, (i32, String)> {
+        let name = params
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let args = params
+            .get("arguments")
+            .and_then(Value::as_object);
+        let arg = |k: &str| {
+            args.and_then(|m| m.get(k))
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+        };
+        let (description, prompt_text) = match name {
+            "dm_audit_workspace" => {
+                let target = arg("file").unwrap_or("the full workspace");
+                (
+                    "Audit a DreamMaker workspace for compile errors, DMI icon_state mismatches, and boot failures.",
+                    format!(
+                        "Audit {target} using DMRun MCP tools:\n\
+                         1. Call dm_workspace_info to confirm the active .dme and preprocessor defines.\n\
+                         2. Call dm_diagnostics(include_dmi_validation: true{}) to list all compile and DMI icon_state issues.\n\
+                         3. For any broken types or proc overrides, inspect them with dm_type_info and dm_inspect_position.\n\
+                         4. Optionally verify clean startup with dm_run_headless(ticks: 20).\n\
+                         Summarize findings ordered by severity with exact file:line locations.",
+                        arg("file").map(|f| format!(", file: \"{f}\"")).unwrap_or_default()
+                    ),
+                )
+            }
+            "dm_lint_map" => {
+                let path = arg("path").unwrap_or("<target .dmm path>");
+                let z = arg("z").unwrap_or("1");
+                (
+                    "Inspect and lint an SS13 .dmm map with minimap preview and engineering checks.",
+                    format!(
+                        "Audit the .dmm map '{path}' (z={z}):\n\
+                         1. Call dm_dmm_inspect(action: \"summary\", path: \"{path}\", z: {z}) to inspect dimensions, counts, and the rendered minimap.\n\
+                         2. Call dm_dmm_lint(path: \"{path}\", z: {z}) to find unknown types/vars, stack violations, hull/atmos breaches, missing APCs, and dangling pipes/cables.\n\
+                         3. For critical issues, call dm_dmm_inspect(action: \"tile\", path: \"{path}\", x, y, z: {z}) to inspect the exact prefab stack.\n\
+                         4. If edits are requested, always use dm_dmm_patch (read_region -> save with sha256) and re-run dm_dmm_lint."
+                    ),
+                )
+            }
+            "dm_debug_runtime" => {
+                let symptom = arg("symptom").unwrap_or("the reported runtime error");
+                (
+                    "Reproduce and interactively debug a DreamMaker runtime error with DAP.",
+                    format!(
+                        "Diagnose {symptom}:\n\
+                         1. Reproduce with dm_run_headless(ticks: 30) to capture exact runtime errors and stack output.\n\
+                         2. Locate the involved proc/type via dm_symbol_search / dm_type_info (and dm_engine_source if built-in behavior is suspected).\n\
+                         3. Launch dm_debug_session(action: \"start\", breakpoints or function_breakpoints, headless: true).\n\
+                         4. When stopped, inspect dm_debug_session(action: \"stack_trace\"), dm_debug_session(action: \"variables\"), and dm_debug_session(action: \"evaluate\") to verify root cause.\n\
+                         5. Always call dm_debug_session(action: \"stop\") when finished."
+                    ),
+                )
+            }
+            "dm_profile_live_server" => {
+                let url = arg("url").unwrap_or("http://127.0.0.1:8380");
+                (
+                    "Profile CPU hotspots and inspect lag incidents on a running DMRun server.",
+                    format!(
+                        "Investigate live server performance at {url}:\n\
+                         1. Call dm_live_world(action: \"status\", url: \"{url}\") and dm_live_world(action: \"incidents\", url: \"{url}\") to check world health and recorded lag spikes.\n\
+                         2. Run dm_live_world(action: \"profile_start\", url: \"{url}\", max_ticks: 50, max_seconds: 10).\n\
+                         3. After capture completes, call dm_live_world(action: \"profile_stop\", url: \"{url}\", format: \"json\") to identify the top CPU-consuming procs.\n\
+                         4. Inspect those procs with dm_symbol_search / dm_type_info / dm_inspect_position and propose concrete optimizations."
+                    ),
+                )
+            }
+            _ => return Err((-32602, format!("Unknown prompt: '{name}'"))),
+        };
+
+        Ok(json!({
+            "description": description,
+            "messages": [{
+                "role": "user",
+                "content": {
+                    "type": "text",
+                    "text": prompt_text
+                }
+            }]
         }))
     }
 
@@ -320,32 +437,42 @@ impl McpServer {
             .cloned()
             .unwrap_or_else(|| json!({}));
 
-        let outcome = match name {
-            "dm_workspace_info" => self.tool_workspace_info(&args),
-            "dm_diagnostics" => self.tool_diagnostics(&args),
-            "dm_type_info" => self.tool_type_info(&args),
-            "dm_symbol_search" => self.tool_symbol_search(&args),
-            "dm_inspect_position" => self.tool_inspect_position(&args),
-            "dm_references" => self.tool_references(&args),
-            "dm_engine_source" => self.tool_engine_source(&args),
-            "dm_dmm_lint" => self.tool_dmm_lint(&args),
+        let outcome: Result<ToolOutput> = match name {
+            "dm_workspace_info" => self.tool_workspace_info(&args).map(ToolOutput::json),
+            "dm_diagnostics" => self.tool_diagnostics(&args).map(ToolOutput::json),
+            "dm_type_info" => self.tool_type_info(&args).map(ToolOutput::json),
+            "dm_symbol_search" => self.tool_symbol_search(&args).map(ToolOutput::json),
+            "dm_inspect_position" => self.tool_inspect_position(&args).map(ToolOutput::json),
+            "dm_references" => self.tool_references(&args).map(ToolOutput::json),
+            "dm_rename" => self.tool_rename(&args).map(ToolOutput::json),
+            "dm_engine_source" => self.tool_engine_source(&args).map(ToolOutput::json),
+            "dm_dmm_lint" => self.tool_dmm_lint(&args).map(ToolOutput::json),
             "dm_dmm_inspect" => self.tool_dmm_inspect(&args),
-            "dm_dmm_patch" => self.tool_dmm_patch(&args),
+            "dm_dmm_patch" => self.tool_dmm_patch(&args).map(ToolOutput::json),
             "dm_dmi_inspect" => self.tool_dmi_inspect(&args),
             "dm_gags_inspect" => self.tool_gags_inspect(&args),
-            "dm_run_headless" => self.tool_run_headless(&args),
-            "dm_hot_reload" => self.tool_hot_reload(&args),
-            "dm_inspect_artifact" => self.tool_inspect_artifact(&args),
-            "dm_debug_session" => self.tool_debug_session(&args),
+            "dm_run_headless" => self.tool_run_headless(&args).map(ToolOutput::json),
+            "dm_hot_reload" => self.tool_hot_reload(&args).map(ToolOutput::json),
+            "dm_live_world" => self.tool_live_world(&args).map(ToolOutput::json),
+            "dm_inspect_artifact" => self.tool_inspect_artifact(&args).map(ToolOutput::json),
+            "dm_debug_session" => self.tool_debug_session(&args).map(ToolOutput::json),
             _ => Err(anyhow!("unknown tool '{name}'")),
         };
 
         match outcome {
-            Ok(data) => {
-                let text = serde_json::to_string_pretty(&data).unwrap_or_else(|_| data.to_string());
+            Ok(out) => {
+                let text = serde_json::to_string(&out.data).unwrap_or_else(|_| out.data.to_string());
+                let mut content = vec![json!({ "type": "text", "text": text })];
+                for img in out.images {
+                    content.push(json!({
+                        "type": "image",
+                        "data": img.data_base64,
+                        "mimeType": img.mime_type
+                    }));
+                }
                 json!({
-                    "content": [{ "type": "text", "text": text }],
-                    "structuredContent": data,
+                    "content": content,
+                    "structuredContent": out.data,
                     "isError": false
                 })
             }
@@ -448,17 +575,37 @@ impl McpServer {
 
     fn ensure_index(&mut self, args: &Value, force_refresh: bool) -> Result<&WorkspaceIndex> {
         let (dme_path, defines) = self.resolve_dme_and_defines(args)?;
+        let arg_refresh = args
+            .get("refresh")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let extra_file = args
+            .get("file")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .map(|raw| {
+                let p = PathBuf::from(raw);
+                if p.is_absolute() {
+                    normalize_path(&p)
+                } else {
+                    normalize_path(&dme_path.parent().unwrap_or_else(|| Path::new(".")).join(p))
+                }
+            });
         let hit = !force_refresh
-            && self
-                .workspace_cache
-                .as_ref()
-                .is_some_and(|c| c.dme_path == dme_path && c.defines == defines);
+            && !arg_refresh
+            && self.workspace_cache.as_ref().is_some_and(|c| {
+                c.dme_path == dme_path
+                    && c.defines == defines
+                    && !workspace_stamps_stale(&c.file_stamps, extra_file.as_deref())
+            });
         if !hit {
             let index = WorkspaceIndex::build(&dme_path, &defines, &HashMap::new())?;
+            let file_stamps = collect_workspace_stamps(&dme_path, &index.included_files);
             self.workspace_cache = Some(CachedWorkspace {
                 dme_path,
                 defines,
                 index,
+                file_stamps,
             });
         }
         Ok(&self.workspace_cache.as_ref().unwrap().index)
@@ -653,6 +800,17 @@ impl McpServer {
             .get("include_inherited")
             .and_then(Value::as_bool)
             .unwrap_or(false);
+        let filter = args
+            .get("filter")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+        let proc_overrides_target = args
+            .get("proc_overrides")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
         let limit = args
             .get("limit")
             .and_then(Value::as_u64)
@@ -677,7 +835,15 @@ impl McpServer {
             cur = p.parent_type_without_root();
         }
 
-        let mut subtypes: Vec<String> = ty.children().map(|c| c.path.clone()).collect();
+        let mut subtypes: Vec<String> = ty
+            .children()
+            .map(|c| c.path.clone())
+            .filter(|p| {
+                filter
+                    .as_ref()
+                    .is_none_or(|f| p.to_ascii_lowercase().contains(f))
+            })
+            .collect();
         subtypes.sort();
         let total_subtypes = subtypes.len();
         subtypes.truncate(limit);
@@ -699,6 +865,11 @@ impl McpServer {
             for (vname, tvar) in &node.vars {
                 if vars.contains_key(vname) {
                     continue;
+                }
+                if let Some(ref f) = filter {
+                    if !vname.to_ascii_lowercase().contains(f) {
+                        continue;
+                    }
                 }
                 let val = tvar
                     .value
@@ -730,6 +901,11 @@ impl McpServer {
             for (pname, tproc) in &node.procs {
                 if procs.contains_key(pname) {
                     continue;
+                }
+                if let Some(ref f) = filter {
+                    if !pname.to_ascii_lowercase().contains(f) {
+                        continue;
+                    }
                 }
                 let kind = tproc.declaration.as_ref().map(|d| match d.kind {
                     ProcDeclKind::Proc => "proc",
@@ -766,6 +942,43 @@ impl McpServer {
             }
         }
 
+        // Optional: find all overrides of a specific proc across the entire descendant subtree.
+        let proc_overrides: Option<Vec<Value>> = proc_overrides_target.as_deref().map(|target| {
+            let mut found = Vec::new();
+            let mut stack = vec![ty];
+            while let Some(node) = stack.pop() {
+                if let Some(tproc) = node.procs.get(target) {
+                    for pv in &tproc.value {
+                        let loc = index.location_path(pv.location).map(|p| {
+                            format!(
+                                "{}:{}",
+                                p.strip_prefix(&index.env_dir)
+                                    .unwrap_or(p)
+                                    .to_string_lossy()
+                                    .replace('\\', "/"),
+                                pv.location.line
+                            )
+                        });
+                        found.push(json!({
+                            "type": node.path,
+                            "signature": format_proc_signature(&node.path, target, tproc.declaration.as_deref(), pv),
+                            "location": loc,
+                        }));
+                        if found.len() >= limit {
+                            break;
+                        }
+                    }
+                    if found.len() >= limit {
+                        break;
+                    }
+                }
+                let mut children: Vec<_> = node.children().collect();
+                children.sort_by(|a, b| b.path.cmp(&a.path));
+                stack.extend(children);
+            }
+            found
+        });
+
         let location = index.location_path(ty.location).map(|p| {
             format!(
                 "{}:{}",
@@ -784,21 +997,31 @@ impl McpServer {
             })
         });
 
+        let total_vars = vars.len();
+        let total_procs = procs.len();
         let vars_vec: Vec<Value> = vars.into_values().take(limit).collect();
         let procs_vec: Vec<Value> = procs.into_values().take(limit).collect();
 
-        Ok(json!({
+        let mut resp = json!({
             "type_path": ty.path,
             "location": location,
             "parents": parents,
             "icon": icon_info,
             "total_subtypes": total_subtypes,
             "subtypes": subtypes,
+            "total_vars": total_vars,
             "vars_count": vars_vec.len(),
             "vars": vars_vec,
+            "total_procs": total_procs,
             "procs_count": procs_vec.len(),
             "procs": procs_vec,
-        }))
+        });
+        if let Some(overrides) = proc_overrides {
+            resp["proc_overrides_query"] = json!(proc_overrides_target);
+            resp["proc_overrides_count"] = json!(overrides.len());
+            resp["proc_overrides"] = json!(overrides);
+        }
+        Ok(resp)
     }
 
     fn tool_symbol_search(&mut self, args: &Value) -> Result<Value> {
@@ -813,6 +1036,18 @@ impl McpServer {
             .and_then(Value::as_str)
             .unwrap_or("all")
             .to_ascii_lowercase();
+        let type_prefix = args
+            .get("type_prefix")
+            .and_then(Value::as_str)
+            .map(|s| {
+                let t = s.trim();
+                if t.starts_with('/') {
+                    t.to_ascii_lowercase()
+                } else {
+                    format!("/{}", t.to_ascii_lowercase())
+                }
+            })
+            .filter(|s| s.len() > 1);
         let limit = args
             .get("limit")
             .and_then(Value::as_u64)
@@ -831,6 +1066,13 @@ impl McpServer {
             };
             if kind_filter != "all" && kind_str != kind_filter {
                 continue;
+            }
+            if let Some(ref prefix) = type_prefix {
+                let cont_low = sym.container.to_ascii_lowercase();
+                let name_low = sym.name.to_ascii_lowercase();
+                if !cont_low.starts_with(prefix) && !name_low.starts_with(prefix) {
+                    continue;
+                }
             }
             if !query.is_empty()
                 && !sym.name.to_ascii_lowercase().contains(&query)
@@ -861,6 +1103,7 @@ impl McpServer {
         Ok(json!({
             "query": query,
             "kind": kind_filter,
+            "type_prefix": type_prefix,
             "count": results.len(),
             "symbols": results,
         }))
@@ -890,11 +1133,31 @@ impl McpServer {
 
         let full_path = resolve_input_file_for_index(index, raw_file);
         let overlays = HashMap::new();
+        let mut line_cache: HashMap<PathBuf, Vec<String>> = HashMap::new();
 
         let hover = index.hover(&full_path, line0, col0, &overlays);
-        let definitions = index.goto_definition(&full_path, line0, col0, &overlays);
-        let type_def = index.type_definition(&full_path, line0, col0, &overlays);
-        let implementations = index.implementation(&full_path, line0, col0, &overlays);
+        let definitions = normalize_lsp_locations(
+            index,
+            &index
+                .goto_definition(&full_path, line0, col0, &overlays)
+                .unwrap_or(Value::Null),
+            50,
+            &mut line_cache,
+        );
+        let type_def = normalize_lsp_locations(
+            index,
+            &index
+                .type_definition(&full_path, line0, col0, &overlays)
+                .unwrap_or(Value::Null),
+            20,
+            &mut line_cache,
+        );
+        let implementations = normalize_lsp_locations(
+            index,
+            &index.implementation(&full_path, line0, col0, &overlays),
+            100,
+            &mut line_cache,
+        );
         let engine_hit = engine_src.and_then(|es| {
             index
                 .engine_source_hit_at(es, &full_path, line0, col0, &overlays)
@@ -952,16 +1215,135 @@ impl McpServer {
             include_decl,
             &HashMap::new(),
         );
-        let mut refs: Vec<Value> = refs_val
-            .as_array()
-            .cloned()
-            .unwrap_or_default();
-        let total = refs.len();
-        refs.truncate(limit);
+        let total = refs_val.as_array().map(|a| a.len()).unwrap_or(0);
+        let mut line_cache: HashMap<PathBuf, Vec<String>> = HashMap::new();
+        let refs = normalize_lsp_locations(index, &refs_val, limit, &mut line_cache);
         Ok(json!({
             "total": total,
             "returned": refs.len(),
             "references": refs,
+        }))
+    }
+
+    fn tool_rename(&mut self, args: &Value) -> Result<Value> {
+        let raw_file = args
+            .get("file")
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow!("missing required 'file'"))?;
+        let line1 = args
+            .get("line")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| anyhow!("missing required 1-based 'line'"))?;
+        let col1 = args
+            .get("column")
+            .and_then(Value::as_u64)
+            .unwrap_or(1);
+        let new_name = args
+            .get("new_name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| anyhow!("missing required 'new_name'"))?;
+        let dry_run = args
+            .get("dry_run")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+
+        let line0 = line1.saturating_sub(1) as u32;
+        let col0 = col1.saturating_sub(1) as u32;
+        let overlays = HashMap::new();
+
+        let (env_dir, old_name, edit_plan) = {
+            let index = self.ensure_index(args, false)?;
+            let full_path = resolve_input_file_for_index(index, raw_file);
+            let prep = index.prepare_rename(&full_path, line0, col0, &overlays);
+            if prep.is_null() {
+                bail!("symbol at {raw_file}:{line1}:{col1} cannot be renamed (built-in, keyword, or unresolved)");
+            }
+            let old_name = prep
+                .get("placeholder")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let ws_edit = index.rename(&full_path, line0, col0, new_name, &overlays);
+            let Some(changes) = ws_edit.get("changes").and_then(Value::as_object) else {
+                bail!("rename produced no workspace edits (verify '{new_name}' is a valid DM identifier)");
+            };
+            let mut plan: Vec<(PathBuf, Vec<PendingTextEdit>)> = Vec::new();
+            for (uri, edits_val) in changes {
+                let Some(path) = uri_to_path(uri) else {
+                    continue;
+                };
+                let mut file_edits = Vec::new();
+                if let Some(arr) = edits_val.as_array() {
+                    for ed in arr {
+                        let sl = ed.pointer("/range/start/line").and_then(Value::as_u64).unwrap_or(0) as usize;
+                        let sc = ed.pointer("/range/start/character").and_then(Value::as_u64).unwrap_or(0) as usize;
+                        let el = ed.pointer("/range/end/line").and_then(Value::as_u64).unwrap_or(0) as usize;
+                        let ec = ed.pointer("/range/end/character").and_then(Value::as_u64).unwrap_or(0) as usize;
+                        let nt = ed.get("newText").and_then(Value::as_str).unwrap_or(new_name).to_owned();
+                        file_edits.push(PendingTextEdit {
+                            start_line0: sl,
+                            start_col0: sc,
+                            end_line0: el,
+                            end_col0: ec,
+                            new_text: nt,
+                        });
+                    }
+                }
+                if !file_edits.is_empty() {
+                    plan.push((path, file_edits));
+                }
+            }
+            (index.env_dir.clone(), old_name, plan)
+        };
+
+        let mut summary_edits = Vec::new();
+        let mut total_edits = 0usize;
+        let files_affected = edit_plan.len();
+
+        for (path, edits) in &edit_plan {
+            let rel = path
+                .strip_prefix(&env_dir)
+                .unwrap_or(path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            let text = std::fs::read_to_string(path).unwrap_or_default();
+            let lines: Vec<&str> = text.lines().collect();
+            for ed in edits {
+                total_edits += 1;
+                if summary_edits.len() < 150 {
+                    let preview = lines
+                        .get(ed.start_line0)
+                        .map(|l| l.trim().to_owned())
+                        .unwrap_or_default();
+                    summary_edits.push(json!({
+                        "file": rel,
+                        "line": ed.start_line0 + 1,
+                        "column": ed.start_col0 + 1,
+                        "new_text": ed.new_text,
+                        "preview": preview,
+                    }));
+                }
+            }
+        }
+
+        if !dry_run {
+            for (path, edits) in &edit_plan {
+                apply_text_edits_to_file(path, edits)?;
+            }
+            // Invalidate workspace cache so the next semantic call sees updated symbols immediately.
+            self.workspace_cache = None;
+        }
+
+        Ok(json!({
+            "old_name": old_name,
+            "new_name": new_name,
+            "dry_run": dry_run,
+            "applied": !dry_run,
+            "files_affected": files_affected,
+            "total_edits": total_edits,
+            "edits": summary_edits,
         }))
     }
 
@@ -1059,7 +1441,7 @@ impl McpServer {
         self.call_atelier(args, "POST", "/api/v1/atelier/dmm/lint", "", body)
     }
 
-    fn tool_dmm_inspect(&self, args: &Value) -> Result<Value> {
+    fn tool_dmm_inspect(&self, args: &Value) -> Result<ToolOutput> {
         let action = args
             .get("action")
             .and_then(Value::as_str)
@@ -1069,19 +1451,58 @@ impl McpServer {
                 let q = args.get("query").and_then(Value::as_str).unwrap_or("");
                 let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(200);
                 let qs = format!("q={}&limit={}", url_encode(q), limit);
-                self.call_atelier(args, "GET", "/api/v1/atelier/dmm/list", &qs, Value::Null)
+                Ok(ToolOutput::json(self.call_atelier(
+                    args,
+                    "GET",
+                    "/api/v1/atelier/dmm/list",
+                    &qs,
+                    Value::Null,
+                )?))
             }
-            "stations" => {
-                self.call_atelier(args, "GET", "/api/v1/atelier/dmm/stations", "", Value::Null)
-            }
+            "stations" => Ok(ToolOutput::json(self.call_atelier(
+                args,
+                "GET",
+                "/api/v1/atelier/dmm/stations",
+                "",
+                Value::Null,
+            )?)),
             "summary" => {
                 let path = args
                     .get("path")
                     .and_then(Value::as_str)
                     .ok_or_else(|| anyhow!("missing required 'path'"))?;
                 let z = args.get("z").and_then(Value::as_i64).unwrap_or(1);
+                let include_image = args
+                    .get("include_image")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
                 let qs = format!("path={}&z={}", url_encode(path), z);
-                self.call_atelier(args, "GET", "/api/v1/atelier/dmm/summary", &qs, Value::Null)
+                let mut data = self.call_atelier(
+                    args,
+                    "GET",
+                    "/api/v1/atelier/dmm/summary",
+                    &qs,
+                    Value::Null,
+                )?;
+                let mut minimap_b64 = None;
+                if let Some(map) = data.as_object_mut() {
+                    if let Some(raw) = map.remove("minimap_png_base64") {
+                        if let Some(s) = raw.as_str().filter(|s| !s.is_empty()) {
+                            let stripped = s.strip_prefix("data:image/png;base64,").unwrap_or(s);
+                            minimap_b64 = Some(stripped.to_owned());
+                        }
+                    }
+                    map.insert(
+                        "minimap_image_attached".to_owned(),
+                        json!(include_image && minimap_b64.is_some()),
+                    );
+                }
+                if include_image {
+                    if let Some(b64) = minimap_b64 {
+                        return Ok(ToolOutput::with_png(data, b64));
+                    }
+                }
+                Ok(ToolOutput::json(data))
             }
             "tile" => {
                 let path = args
@@ -1098,7 +1519,13 @@ impl McpServer {
                     .ok_or_else(|| anyhow!("missing required 'y'"))?;
                 let z = args.get("z").and_then(Value::as_i64).unwrap_or(1);
                 let qs = format!("path={}&x={}&y={}&z={}", url_encode(path), x, y, z);
-                self.call_atelier(args, "GET", "/api/v1/atelier/dmm/tile", &qs, Value::Null)
+                Ok(ToolOutput::json(self.call_atelier(
+                    args,
+                    "GET",
+                    "/api/v1/atelier/dmm/tile",
+                    &qs,
+                    Value::Null,
+                )?))
             }
             "search" => {
                 let path = args
@@ -1116,7 +1543,13 @@ impl McpServer {
                     url_encode(query),
                     limit
                 );
-                self.call_atelier(args, "GET", "/api/v1/atelier/dmm/search", &qs, Value::Null)
+                Ok(ToolOutput::json(self.call_atelier(
+                    args,
+                    "GET",
+                    "/api/v1/atelier/dmm/search",
+                    &qs,
+                    Value::Null,
+                )?))
             }
             other => bail!("unsupported dm_dmm_inspect action '{other}' (expected list, stations, summary, tile, search)"),
         }
@@ -1141,7 +1574,7 @@ impl McpServer {
         self.call_atelier(args, "POST", route, "", payload)
     }
 
-    fn tool_dmi_inspect(&self, args: &Value) -> Result<Value> {
+    fn tool_dmi_inspect(&self, args: &Value) -> Result<ToolOutput> {
         let action = args
             .get("action")
             .and_then(Value::as_str)
@@ -1151,7 +1584,13 @@ impl McpServer {
                 let q = args.get("query").and_then(Value::as_str).unwrap_or("");
                 let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(200);
                 let qs = format!("q={}&limit={}", url_encode(q), limit);
-                self.call_atelier(args, "GET", "/api/v1/atelier/dmi/tree", &qs, Value::Null)
+                Ok(ToolOutput::json(self.call_atelier(
+                    args,
+                    "GET",
+                    "/api/v1/atelier/dmi/tree",
+                    &qs,
+                    Value::Null,
+                )?))
             }
             "inspect" => {
                 let path = args
@@ -1159,7 +1598,44 @@ impl McpServer {
                     .and_then(Value::as_str)
                     .ok_or_else(|| anyhow!("missing required 'path'"))?;
                 let qs = format!("path={}", url_encode(path));
-                self.call_atelier(args, "GET", "/api/v1/atelier/dmi/meta", &qs, Value::Null)
+                Ok(ToolOutput::json(self.call_atelier(
+                    args,
+                    "GET",
+                    "/api/v1/atelier/dmi/meta",
+                    &qs,
+                    Value::Null,
+                )?))
+            }
+            "render" => {
+                let path = args
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| anyhow!("missing required 'path'"))?;
+                let state = args.get("state").and_then(Value::as_str);
+                let dir = args.get("dir").and_then(Value::as_i64).unwrap_or(2) as i32;
+                let frame = args.get("frame").and_then(Value::as_u64).unwrap_or(0) as u32;
+                let default_scale = if state.is_some() { 4 } else { 1 };
+                let scale = args
+                    .get("scale")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(default_scale) as u32;
+                let ws = self.resolve_workspace_root(args)?;
+                let rendered =
+                    dmrun_atelier::render_dmi_preview(&ws, path, state, dir, frame, scale)?;
+                let png_b64 = dmrun_atelier::base64::encode(&rendered.png_bytes);
+                let meta = json!({
+                    "path": rendered.path,
+                    "state": rendered.state,
+                    "dir": rendered.dir,
+                    "frame": rendered.frame,
+                    "cell_width": rendered.cell_width,
+                    "cell_height": rendered.cell_height,
+                    "output_width": rendered.output_width,
+                    "output_height": rendered.output_height,
+                    "scale": rendered.scale,
+                    "image_attached": true,
+                });
+                Ok(ToolOutput::with_png(meta, png_b64))
             }
             "create" => {
                 let path = args
@@ -1174,13 +1650,19 @@ impl McpServer {
                     "dirs": args.get("dirs").and_then(Value::as_u64).unwrap_or(1),
                     "frames": args.get("frames").and_then(Value::as_u64).unwrap_or(1),
                 });
-                self.call_atelier(args, "POST", "/api/v1/atelier/dmi/create", "", body)
+                Ok(ToolOutput::json(self.call_atelier(
+                    args,
+                    "POST",
+                    "/api/v1/atelier/dmi/create",
+                    "",
+                    body,
+                )?))
             }
-            other => bail!("unsupported dm_dmi_inspect action '{other}' (expected list, inspect, create)"),
+            other => bail!("unsupported dm_dmi_inspect action '{other}' (expected list, inspect, render, create)"),
         }
     }
 
-    fn tool_gags_inspect(&self, args: &Value) -> Result<Value> {
+    fn tool_gags_inspect(&self, args: &Value) -> Result<ToolOutput> {
         let action = args
             .get("action")
             .and_then(Value::as_str)
@@ -1190,7 +1672,13 @@ impl McpServer {
                 let q = args.get("query").and_then(Value::as_str).unwrap_or("");
                 let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(200);
                 let qs = format!("q={}&limit={}", url_encode(q), limit);
-                self.call_atelier(args, "GET", "/api/v1/atelier/gags/list", &qs, Value::Null)
+                Ok(ToolOutput::json(self.call_atelier(
+                    args,
+                    "GET",
+                    "/api/v1/atelier/gags/list",
+                    &qs,
+                    Value::Null,
+                )?))
             }
             "inspect" => {
                 let path = args
@@ -1198,9 +1686,79 @@ impl McpServer {
                     .and_then(Value::as_str)
                     .ok_or_else(|| anyhow!("missing required 'path'"))?;
                 let qs = format!("path={}", url_encode(path));
-                self.call_atelier(args, "GET", "/api/v1/atelier/gags/config", &qs, Value::Null)
+                Ok(ToolOutput::json(self.call_atelier(
+                    args,
+                    "GET",
+                    "/api/v1/atelier/gags/config",
+                    &qs,
+                    Value::Null,
+                )?))
             }
-            other => bail!("unsupported dm_gags_inspect action '{other}' (expected list, inspect)"),
+            "render" => {
+                let path = args
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| anyhow!("missing required 'path'"))?;
+                let colors: Vec<String> = args
+                    .get("colors")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| v.as_str().map(str::to_owned))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let mut body = json!({
+                    "config_path": path,
+                    "colors": colors,
+                    "dir": args.get("dir").and_then(Value::as_i64).unwrap_or(2),
+                    "frame": args.get("frame").and_then(Value::as_u64).unwrap_or(0),
+                });
+                if let Some(st) = args.get("icon_state").and_then(Value::as_str) {
+                    body["icon_state"] = json!(st);
+                }
+                if let Some(ic) = args.get("icon_path").and_then(Value::as_str) {
+                    body["icon_path"] = json!(ic);
+                }
+                let mut data = self.call_atelier(
+                    args,
+                    "POST",
+                    "/api/v1/atelier/gags/render",
+                    "",
+                    body,
+                )?;
+                let scale = args.get("scale").and_then(Value::as_u64).unwrap_or(4) as u32;
+                let mut final_b64 = None;
+                if let Some(map) = data.as_object_mut() {
+                    if let Some(raw) = map.remove("png_base64") {
+                        if let Some(s) = raw.as_str().filter(|s| !s.is_empty()) {
+                            let stripped = s.strip_prefix("data:image/png;base64,").unwrap_or(s);
+                            if scale > 1 {
+                                if let Ok(decoded) = dmrun_atelier::base64::decode(stripped) {
+                                    if let Ok((ow, oh, scaled_png)) =
+                                        dmrun_atelier::upscale_png_nearest(&decoded, scale)
+                                    {
+                                        map.insert("output_width".to_owned(), json!(ow));
+                                        map.insert("output_height".to_owned(), json!(oh));
+                                        map.insert("scale".to_owned(), json!(scale));
+                                        final_b64 = Some(dmrun_atelier::base64::encode(&scaled_png));
+                                    }
+                                }
+                            }
+                            if final_b64.is_none() {
+                                final_b64 = Some(stripped.to_owned());
+                            }
+                        }
+                    }
+                    map.insert("image_attached".to_owned(), json!(final_b64.is_some()));
+                }
+                if let Some(b64) = final_b64 {
+                    Ok(ToolOutput::with_png(data, b64))
+                } else {
+                    Ok(ToolOutput::json(data))
+                }
+            }
+            other => bail!("unsupported dm_gags_inspect action '{other}' (expected list, inspect, render)"),
         }
     }
 
@@ -1387,7 +1945,11 @@ impl McpServer {
             .and_then(Value::as_str)
             .unwrap_or("http://127.0.0.1:8380")
             .trim_end_matches('/');
-        let token = args.get("token").and_then(Value::as_str);
+        let env_token = std::env::var("DMRUN_ADMIN_TOKEN").ok();
+        let token = args
+            .get("token")
+            .and_then(Value::as_str)
+            .or(env_token.as_deref());
         let target_path = args.get("path").and_then(Value::as_str);
 
         let full_url = match target_path {
@@ -1396,13 +1958,172 @@ impl McpServer {
             }
             _ => format!("{base_url}/admin/reload"),
         };
-        let (status, body) = http_post_json(&full_url, token, Duration::from_secs(15))?;
+        let (status, body) = http_request("POST", &full_url, token, None, Duration::from_secs(15))?;
         let parsed: Value = serde_json::from_str(&body)
             .unwrap_or_else(|_| json!({ "raw": body }));
         Ok(json!({
             "status": status,
             "endpoint": full_url,
             "report": parsed,
+        }))
+    }
+
+    fn tool_live_world(&self, args: &Value) -> Result<Value> {
+        let action = args
+            .get("action")
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow!("missing required 'action'"))?;
+        let base_url = args
+            .get("url")
+            .and_then(Value::as_str)
+            .unwrap_or("http://127.0.0.1:8380")
+            .trim_end_matches('/');
+        let env_token = std::env::var("DMRUN_ADMIN_TOKEN").ok();
+        let token = args
+            .get("token")
+            .and_then(Value::as_str)
+            .or(env_token.as_deref());
+
+        let (method, path, body, timeout) = match action {
+            "status" => ("GET", "/admin/map/status".to_owned(), None, Duration::from_secs(15)),
+            "clients" => ("GET", "/admin/map/clients".to_owned(), None, Duration::from_secs(15)),
+            "areas" => {
+                let z = args.get("z").and_then(Value::as_i64).unwrap_or(1);
+                ("GET", format!("/admin/map/areas?z={z}"), None, Duration::from_secs(15))
+            }
+            "hot_reload_status" => ("GET", "/admin/hot-reload/status".to_owned(), None, Duration::from_secs(10)),
+            "pause" => ("POST", "/admin/map/pause".to_owned(), None, Duration::from_secs(15)),
+            "resume" => ("POST", "/admin/map/resume".to_owned(), None, Duration::from_secs(15)),
+            "step" => {
+                let ticks = args.get("ticks").and_then(Value::as_u64).unwrap_or(1);
+                ("POST", "/admin/map/step".to_owned(), Some(json!({ "ticks": ticks })), Duration::from_secs(20))
+            }
+            "vv_tile" => {
+                let x = args.get("x").and_then(Value::as_i64).ok_or_else(|| anyhow!("vv_tile requires 'x'"))?;
+                let y = args.get("y").and_then(Value::as_i64).ok_or_else(|| anyhow!("vv_tile requires 'y'"))?;
+                let z = args.get("z").and_then(Value::as_i64).unwrap_or(1);
+                ("GET", format!("/admin/vv/tile?x={x}&y={y}&z={z}"), None, Duration::from_secs(15))
+            }
+            "vv_obj" => {
+                let id = args.get("id").and_then(Value::as_u64).ok_or_else(|| anyhow!("vv_obj requires 'id'"))?;
+                ("GET", format!("/admin/vv/obj?id={id}"), None, Duration::from_secs(15))
+            }
+            "vv_set" => {
+                let id = args.get("id").and_then(Value::as_u64).ok_or_else(|| anyhow!("vv_set requires 'id'"))?;
+                let key = args.get("key").and_then(Value::as_str).ok_or_else(|| anyhow!("vv_set requires 'key'"))?;
+                let value = args
+                    .get("value")
+                    .map(|v| match v {
+                        Value::String(s) => s.clone(),
+                        other => other.to_string(),
+                    })
+                    .ok_or_else(|| anyhow!("vv_set requires 'value'"))?;
+                ("POST", "/admin/vv/set".to_owned(), Some(json!({ "id": id, "key": key, "value": value })), Duration::from_secs(15))
+            }
+            "vv_spawn" => {
+                let type_path = args
+                    .get("path")
+                    .or_else(|| args.get("type_path"))
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| anyhow!("vv_spawn requires 'path' (DM type path, e.g. '/obj/item/crowbar')"))?;
+                let x = args.get("x").and_then(Value::as_i64).ok_or_else(|| anyhow!("vv_spawn requires 'x'"))?;
+                let y = args.get("y").and_then(Value::as_i64).ok_or_else(|| anyhow!("vv_spawn requires 'y'"))?;
+                let z = args.get("z").and_then(Value::as_i64).unwrap_or(1);
+                let mut payload = json!({ "path": type_path, "x": x, "y": y, "z": z });
+                if let Some(vars) = args.get("vars") {
+                    payload["vars"] = vars.clone();
+                }
+                if let Some(skip) = args.get("skip_new").and_then(Value::as_bool) {
+                    payload["skip_new"] = json!(skip);
+                }
+                ("POST", "/admin/vv/spawn".to_owned(), Some(payload), Duration::from_secs(15))
+            }
+            "vv_delete" => {
+                let id = args.get("id").and_then(Value::as_u64).ok_or_else(|| anyhow!("vv_delete requires 'id'"))?;
+                ("POST", "/admin/vv/delete".to_owned(), Some(json!({ "id": id })), Duration::from_secs(15))
+            }
+            "patch_tiles" => {
+                let edits = args
+                    .get("edits")
+                    .cloned()
+                    .ok_or_else(|| anyhow!("patch_tiles requires 'edits' array"))?;
+                ("POST", "/admin/map/patch".to_owned(), Some(json!({ "edits": edits })), Duration::from_secs(20))
+            }
+            "capture_tiles" => {
+                let x = args.get("x").and_then(Value::as_i64).ok_or_else(|| anyhow!("capture_tiles requires 'x'"))?;
+                let y = args.get("y").and_then(Value::as_i64).ok_or_else(|| anyhow!("capture_tiles requires 'y'"))?;
+                let z = args.get("z").and_then(Value::as_i64).unwrap_or(1);
+                let width = args.get("width").and_then(Value::as_i64).unwrap_or(1);
+                let height = args.get("height").and_then(Value::as_i64).unwrap_or(1);
+                let strip = args.get("strip_runtime_noise").and_then(Value::as_bool).unwrap_or(true);
+                (
+                    "POST",
+                    "/admin/map/capture".to_owned(),
+                    Some(json!({ "x": x, "y": y, "z": z, "width": width, "height": height, "strip_runtime_noise": strip })),
+                    Duration::from_secs(20),
+                )
+            }
+            "map_control" => {
+                let control_action = args
+                    .get("control_action")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| anyhow!("map_control requires 'control_action'"))?;
+                let mut payload = json!({ "action": control_action });
+                for k in ["ckey", "x", "y", "z", "relative_z", "type_path", "mob_id", "resume"] {
+                    if let Some(v) = args.get(k) {
+                        payload[k] = v.clone();
+                    }
+                }
+                ("POST", "/admin/map/control".to_owned(), Some(payload), Duration::from_secs(15))
+            }
+            "snapshot_save" => {
+                let name = args.get("name").and_then(Value::as_str).unwrap_or("mcp_checkpoint");
+                ("POST", "/admin/map/snapshot/save".to_owned(), Some(json!({ "name": name })), Duration::from_secs(60))
+            }
+            "snapshot_restore" => {
+                let name = args.get("name").and_then(Value::as_str).unwrap_or("mcp_checkpoint");
+                ("POST", "/admin/map/snapshot/restore".to_owned(), Some(json!({ "name": name })), Duration::from_secs(60))
+            }
+            "profile_start" => {
+                let mut payload = json!({});
+                if let Some(t) = args.get("max_ticks").and_then(Value::as_u64) {
+                    payload["max_ticks"] = json!(t);
+                }
+                if let Some(s) = args.get("max_seconds").and_then(Value::as_f64) {
+                    payload["max_seconds"] = json!(s);
+                }
+                ("POST", "/admin/profile/start".to_owned(), Some(payload), Duration::from_secs(10))
+            }
+            "profile_status" => ("GET", "/admin/profile/status".to_owned(), None, Duration::from_secs(10)),
+            "profile_stop" => {
+                let fmt = args.get("format").and_then(Value::as_str).unwrap_or("json");
+                ("POST", format!("/admin/profile/stop?format={}", url_encode(fmt)), None, Duration::from_secs(20))
+            }
+            "incidents" => ("GET", "/admin/incidents".to_owned(), None, Duration::from_secs(10)),
+            "incident_detail" => {
+                let id = args
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| anyhow!("incident_detail requires string 'id'"))?;
+                ("GET", format!("/admin/incidents/{}", url_encode(id)), None, Duration::from_secs(10))
+            }
+            "incident_capture" => ("POST", "/admin/incidents/capture".to_owned(), None, Duration::from_secs(10)),
+            "reboot" => ("POST", "/admin/reboot".to_owned(), None, Duration::from_secs(15)),
+            other => bail!("unsupported dm_live_world action '{other}'"),
+        };
+
+        let full_url = format!("{base_url}{path}");
+        let (status, resp_body) = http_request(method, &full_url, token, body.as_ref(), timeout)?;
+        let parsed: Value = serde_json::from_str(&resp_body)
+            .unwrap_or_else(|_| json!({ "raw": tail_chars(&resp_body, 12_000) }));
+        if status >= 400 {
+            bail!("DMRun server HTTP {status} on {method} {path}: {parsed}");
+        }
+        Ok(json!({
+            "action": action,
+            "status": status,
+            "endpoint": full_url,
+            "result": parsed,
         }))
     }
 
@@ -1726,8 +2447,208 @@ impl McpServer {
 }
 
 // ---------------------------------------------------------------------------
-// Minimal Stdlib HTTP/1.1 POST Helper & URL Encoding
+// Workspace Mtime Stamps, Location Normalization, Safe Rename & HTTP Helpers
 // ---------------------------------------------------------------------------
+
+fn file_stamp(path: &Path) -> Option<(u64, SystemTime)> {
+    let meta = std::fs::metadata(path).ok()?;
+    let mtime = meta.modified().ok()?;
+    Some((meta.len(), mtime))
+}
+
+fn collect_workspace_stamps(
+    dme_path: &Path,
+    included_files: &[PathBuf],
+) -> Vec<(PathBuf, Option<(u64, SystemTime)>)> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::with_capacity(included_files.len() + 2);
+    let mut push = |p: PathBuf| {
+        if seen.insert(p.clone()) {
+            let st = file_stamp(&p);
+            out.push((p, st));
+        }
+    };
+    push(dme_path.to_path_buf());
+    if let Some(dir) = dme_path.parent() {
+        push(dir.join("dmrun.json"));
+    }
+    for f in included_files {
+        push(f.clone());
+    }
+    out
+}
+
+fn workspace_stamps_stale(
+    stamps: &[(PathBuf, Option<(u64, SystemTime)>)],
+    extra_file: Option<&Path>,
+) -> bool {
+    for (path, prev) in stamps {
+        if &file_stamp(path) != prev {
+            return true;
+        }
+    }
+    if let Some(ef) = extra_file {
+        if ef.is_file() && !stamps.iter().any(|(p, _)| p == ef) {
+            return true;
+        }
+    }
+    false
+}
+
+fn read_cached_lines<'a>(
+    path: &Path,
+    cache: &'a mut HashMap<PathBuf, Vec<String>>,
+) -> &'a [String] {
+    if !cache.contains_key(path) {
+        let lines = std::fs::read_to_string(path)
+            .map(|s| s.lines().map(str::to_owned).collect())
+            .unwrap_or_default();
+        cache.insert(path.to_path_buf(), lines);
+    }
+    cache.get(path).map(Vec::as_slice).unwrap_or(&[])
+}
+
+fn normalize_single_lsp_location(
+    index: &WorkspaceIndex,
+    loc: &Value,
+    line_cache: &mut HashMap<PathBuf, Vec<String>>,
+) -> Option<Value> {
+    let uri = loc.get("uri").and_then(Value::as_str)?;
+    let start_line0 = loc.pointer("/range/start/line").and_then(Value::as_u64)?;
+    let start_col0 = loc
+        .pointer("/range/start/character")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let end_line0 = loc
+        .pointer("/range/end/line")
+        .and_then(Value::as_u64)
+        .unwrap_or(start_line0);
+    let end_col0 = loc
+        .pointer("/range/end/character")
+        .and_then(Value::as_u64)
+        .unwrap_or(start_col0);
+
+    let path = uri_to_path(uri);
+    let (file_str, preview) = match path {
+        Some(ref p) => {
+            let rel = p
+                .strip_prefix(&index.env_dir)
+                .unwrap_or(p)
+                .to_string_lossy()
+                .replace('\\', "/");
+            let lines = read_cached_lines(p, line_cache);
+            let prev = lines
+                .get(start_line0 as usize)
+                .map(|l| l.trim().to_owned())
+                .unwrap_or_default();
+            (rel, prev)
+        }
+        None => (uri.to_owned(), String::new()),
+    };
+
+    Some(json!({
+        "file": file_str,
+        "line": start_line0 + 1,
+        "column": start_col0 + 1,
+        "end_line": end_line0 + 1,
+        "end_column": end_col0 + 1,
+        "preview": preview,
+    }))
+}
+
+fn normalize_lsp_locations(
+    index: &WorkspaceIndex,
+    val: &Value,
+    limit: usize,
+    line_cache: &mut HashMap<PathBuf, Vec<String>>,
+) -> Vec<Value> {
+    let mut out = Vec::new();
+    match val {
+        Value::Array(arr) => {
+            for item in arr {
+                if out.len() >= limit {
+                    break;
+                }
+                if let Some(norm) = normalize_single_lsp_location(index, item, line_cache) {
+                    out.push(norm);
+                }
+            }
+        }
+        Value::Object(_) => {
+            if let Some(norm) = normalize_single_lsp_location(index, val, line_cache) {
+                out.push(norm);
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+#[derive(Debug, Clone)]
+struct PendingTextEdit {
+    start_line0: usize,
+    start_col0: usize,
+    end_line0: usize,
+    end_col0: usize,
+    new_text: String,
+}
+
+fn line_col_to_byte(text: &str, line_starts: &[usize], line0: usize, col0: usize) -> Option<usize> {
+    let start = *line_starts.get(line0)?;
+    let line_end = line_starts
+        .get(line0 + 1)
+        .copied()
+        .unwrap_or(text.len());
+    let slice = &text[start..line_end];
+    let mut char_idx = 0usize;
+    for (byte_off, ch) in slice.char_indices() {
+        if char_idx == col0 {
+            return Some(start + byte_off);
+        }
+        if ch == '\n' || ch == '\r' {
+            return Some(start + byte_off);
+        }
+        char_idx += 1;
+    }
+    Some(line_end)
+}
+
+fn apply_text_edits_to_file(path: &Path, edits: &[PendingTextEdit]) -> Result<()> {
+    let mut text = std::fs::read_to_string(path)
+        .with_context(|| format!("failed to read {}", path.display()))?;
+    let mut line_starts = vec![0usize];
+    for (idx, b) in text.bytes().enumerate() {
+        if b == b'\n' {
+            line_starts.push(idx + 1);
+        }
+    }
+
+    let mut byte_edits: Vec<(usize, usize, &str)> = Vec::with_capacity(edits.len());
+    for ed in edits {
+        let s = line_col_to_byte(&text, &line_starts, ed.start_line0, ed.start_col0)
+            .ok_or_else(|| anyhow!("edit start out of range in {}", path.display()))?;
+        let e = line_col_to_byte(&text, &line_starts, ed.end_line0, ed.end_col0)
+            .ok_or_else(|| anyhow!("edit end out of range in {}", path.display()))?;
+        if s > e {
+            bail!("invalid edit range ({s}..{e}) in {}", path.display());
+        }
+        byte_edits.push((s, e, ed.new_text.as_str()));
+    }
+    // Sort descending by start byte so earlier offsets stay valid; skip exact duplicates.
+    byte_edits.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    let mut prev_start = usize::MAX;
+    for (s, e, repl) in byte_edits {
+        if e > prev_start {
+            continue;
+        }
+        text.replace_range(s..e, repl);
+        prev_start = s;
+    }
+
+    std::fs::write(path, text)
+        .with_context(|| format!("failed to write {}", path.display()))?;
+    Ok(())
+}
 
 fn resolve_input_file_for_index(index: &WorkspaceIndex, raw: &str) -> PathBuf {
     let p = PathBuf::from(raw);
@@ -1738,10 +2659,47 @@ fn resolve_input_file_for_index(index: &WorkspaceIndex, raw: &str) -> PathBuf {
     }
 }
 
-fn http_post_json(url: &str, token: Option<&str>, timeout: Duration) -> Result<(u16, String)> {
+fn decode_chunked_body(raw: &str) -> String {
+    let mut out = String::new();
+    let mut rest = raw;
+    loop {
+        let Some((size_line, after_line)) = rest
+            .split_once("\r\n")
+            .or_else(|| rest.split_once('\n'))
+        else {
+            break;
+        };
+        let hex = size_line.split(';').next().unwrap_or("").trim();
+        let Ok(len) = usize::from_str_radix(hex, 16) else {
+            return raw.to_owned();
+        };
+        if len == 0 {
+            break;
+        }
+        if after_line.len() < len {
+            out.push_str(after_line);
+            break;
+        }
+        out.push_str(&after_line[..len]);
+        rest = &after_line[len..];
+        rest = rest
+            .strip_prefix("\r\n")
+            .or_else(|| rest.strip_prefix('\n'))
+            .unwrap_or(rest);
+    }
+    out
+}
+
+fn http_request(
+    method: &str,
+    url: &str,
+    token: Option<&str>,
+    json_body: Option<&Value>,
+    timeout: Duration,
+) -> Result<(u16, String)> {
     let rest = url
         .strip_prefix("http://")
-        .ok_or_else(|| anyhow!("dm_hot_reload only supports http:// URLs (got '{url}')"))?;
+        .ok_or_else(|| anyhow!("only http:// URLs are supported (got '{url}')"))?;
     let (host_port, path) = match rest.find('/') {
         Some(idx) => (&rest[..idx], &rest[idx..]),
         None => (rest, "/"),
@@ -1757,16 +2715,28 @@ fn http_post_json(url: &str, token: Option<&str>, timeout: Duration) -> Result<(
     stream.set_read_timeout(Some(timeout))?;
     stream.set_write_timeout(Some(timeout))?;
 
-    let mut req = format!(
-        "POST {path} HTTP/1.1\r\nHost: {host_port}\r\nConnection: close\r\nContent-Length: 0\r\n"
+    let body_bytes = match json_body {
+        Some(v) => serde_json::to_vec(v)?,
+        None => Vec::new(),
+    };
+    let mut req_buf = Vec::with_capacity(256 + body_bytes.len());
+    req_buf.extend_from_slice(
+        format!("{method} {path} HTTP/1.1\r\nHost: {host_port}\r\nConnection: close\r\n").as_bytes(),
     );
+    if !body_bytes.is_empty() {
+        req_buf.extend_from_slice(b"Content-Type: application/json\r\n");
+    }
+    if method != "GET" || !body_bytes.is_empty() {
+        req_buf.extend_from_slice(format!("Content-Length: {}\r\n", body_bytes.len()).as_bytes());
+    }
     if let Some(tok) = token {
         if !tok.trim().is_empty() {
-            req.push_str(&format!("Authorization: Bearer {}\r\n", tok.trim()));
+            req_buf.extend_from_slice(format!("Authorization: Bearer {}\r\n", tok.trim()).as_bytes());
         }
     }
-    req.push_str("\r\n");
-    stream.write_all(req.as_bytes())?;
+    req_buf.extend_from_slice(b"\r\n");
+    req_buf.extend_from_slice(&body_bytes);
+    stream.write_all(&req_buf)?;
     stream.flush()?;
 
     let mut raw = String::new();
@@ -1781,7 +2751,16 @@ fn http_post_json(url: &str, token: Option<&str>, timeout: Duration) -> Result<(
         .and_then(|l| l.split_whitespace().nth(1))
         .and_then(|s| s.parse::<u16>().ok())
         .unwrap_or(0);
-    Ok((status, body.trim().to_owned()))
+    let is_chunked = head.lines().any(|l| {
+        let low = l.to_ascii_lowercase();
+        low.starts_with("transfer-encoding:") && low.contains("chunked")
+    });
+    let final_body = if is_chunked {
+        decode_chunked_body(body)
+    } else {
+        body.to_owned()
+    };
+    Ok((status, final_body.trim().to_owned()))
 }
 
 fn url_encode(raw: &str) -> String {
@@ -1809,14 +2788,53 @@ fn tail_chars(s: &str, max_bytes: usize) -> String {
 }
 
 // ---------------------------------------------------------------------------
-// MCP Tool Schemas (`tools/list`)
+// MCP Prompts (`prompts/list`) & Tool Schemas (`tools/list`)
 // ---------------------------------------------------------------------------
 
-pub fn tool_definitions() -> Value {
+pub fn prompt_definitions() -> Value {
     json!([
         {
+            "name": "dm_audit_workspace",
+            "description": "Audit a DreamMaker workspace for compile errors, DMI icon_state mismatches, and startup failures.",
+            "arguments": [
+                { "name": "file", "description": "Optional relative file filter to focus the audit.", "required": false }
+            ]
+        },
+        {
+            "name": "dm_lint_map",
+            "description": "Inspect a .dmm map (including minimap image) and run DMRun's SS13 engineering linter.",
+            "arguments": [
+                { "name": "path", "description": "Workspace-relative path to the .dmm map.", "required": true },
+                { "name": "z", "description": "1-based Z-level (default 1).", "required": false }
+            ]
+        },
+        {
+            "name": "dm_debug_runtime",
+            "description": "Reproduce a DM runtime error headlessly and inspect live stack frames and variables with DAP.",
+            "arguments": [
+                { "name": "symptom", "description": "Description of the runtime error or proc to trace.", "required": false }
+            ]
+        },
+        {
+            "name": "dm_profile_live_server",
+            "description": "Capture a live CPU profile and lag-spike incident report from a running DMRun server.",
+            "arguments": [
+                { "name": "url", "description": "Base URL of running DMRun server (default http://127.0.0.1:8380).", "required": false }
+            ]
+        }
+    ])
+}
+
+pub fn tool_definitions() -> Value {
+    let ro = || json!({ "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false });
+    let write_local = || json!({ "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": false });
+    let runtime_local = || json!({ "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": true });
+
+    Value::Array(vec![
+        json!({
             "name": "dm_workspace_info",
-            "description": "Discover the active DreamMaker (.dme) project, preprocessor defines (including auto-detected SS13 CBT), and index statistics (files, types, procs, vars, macros, diagnostics). Pass refresh=true after editing .dm files.",
+            "description": "Discover the active DreamMaker (.dme) project, preprocessor defines (including auto-detected SS13 CBT), and index statistics. Automatically re-indexes when tracked files change on disk.",
+            "annotations": ro(),
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1826,10 +2844,11 @@ pub fn tool_definitions() -> Value {
                     "refresh": { "type": "boolean", "description": "Force re-parsing the .dme workspace from disk." }
                 }
             }
-        },
-        {
+        }),
+        json!({
             "name": "dm_diagnostics",
-            "description": "Get DM compile/parse errors, warnings, and DMI icon_state cross-validation issues across the workspace or a specific file.",
+            "description": "Get DM compile/parse errors, warnings, and DMI icon_state cross-validation issues across the workspace or a specific file (auto-refreshes when files change on disk).",
+            "annotations": ro(),
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1842,39 +2861,47 @@ pub fn tool_definitions() -> Value {
                     "limit": { "type": "integer", "default": 100 }
                 }
             }
-        },
-        {
+        }),
+        json!({
             "name": "dm_type_info",
-            "description": "Inspect a DreamMaker type path (e.g. '/obj/machinery/door/airlock'): parent chain, direct subtypes, declared/inherited vars with defaults, procs/verbs with signatures & source locations, and resolved DMI icon/icon_state.",
+            "description": "Inspect a DreamMaker type path (e.g. '/obj/machinery/door/airlock'): parent chain, direct subtypes, declared/inherited vars with defaults, procs/verbs with signatures & source locations, resolved DMI icon/icon_state, and optional subtree proc_overrides lookup.",
+            "annotations": ro(),
             "inputSchema": {
                 "type": "object",
                 "required": ["type_path"],
                 "properties": {
                     "type_path": { "type": "string", "description": "DM type path, e.g. '/mob/living/carbon/human'." },
                     "include_inherited": { "type": "boolean", "default": false, "description": "Include inherited vars and procs from parent types." },
+                    "filter": { "type": "string", "description": "Optional case-insensitive substring filter on var/proc/subtype names." },
+                    "proc_overrides": { "type": "string", "description": "Optional proc name (e.g. 'Initialize', 'attackby') to list all descendant types overriding it." },
                     "limit": { "type": "integer", "default": 100 },
+                    "refresh": { "type": "boolean", "default": false },
                     "workspace": { "type": "string" },
                     "dme": { "type": "string" }
                 }
             }
-        },
-        {
+        }),
+        json!({
             "name": "dm_symbol_search",
-            "description": "Search DreamMaker types, procs/verbs, vars, and #define macros across the entire indexed workspace.",
+            "description": "Search DreamMaker types, procs/verbs, vars, and #define macros across the entire indexed workspace with optional kind and type_prefix filters.",
+            "annotations": ro(),
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "query": { "type": "string", "description": "Case-insensitive substring query." },
                     "kind": { "type": "string", "enum": ["all", "type", "proc", "var", "macro"], "default": "all" },
+                    "type_prefix": { "type": "string", "description": "Optional DM type subtree prefix filter (e.g. '/obj/machinery')." },
                     "limit": { "type": "integer", "default": 60 },
+                    "refresh": { "type": "boolean", "default": false },
                     "workspace": { "type": "string" },
                     "dme": { "type": "string" }
                 }
             }
-        },
-        {
+        }),
+        json!({
             "name": "dm_inspect_position",
-            "description": "Inspect the symbol at a 1-based (file, line, column) position: returns hover docs, definitions, type definition, implementations/overrides, and DMRun Rust engine source peek if built-in.",
+            "description": "Inspect the symbol at a 1-based (file, line, column) position: returns hover docs, 1-based definitions/type_definition/implementations with source previews, and DMRun Rust engine source peek if built-in.",
+            "annotations": ro(),
             "inputSchema": {
                 "type": "object",
                 "required": ["file", "line"],
@@ -1882,14 +2909,16 @@ pub fn tool_definitions() -> Value {
                     "file": { "type": "string", "description": "File path (workspace-relative or absolute)." },
                     "line": { "type": "integer", "description": "1-based line number." },
                     "column": { "type": "integer", "default": 1, "description": "1-based column number." },
+                    "refresh": { "type": "boolean", "default": false },
                     "workspace": { "type": "string" },
                     "dme": { "type": "string" }
                 }
             }
-        },
-        {
+        }),
+        json!({
             "name": "dm_references",
-            "description": "Find all references across the workspace to the DM symbol at a 1-based (file, line, column) position.",
+            "description": "Find all references across the workspace to the DM symbol at a 1-based (file, line, column) position, returning 1-based file:line locations with source line previews.",
+            "annotations": ro(),
             "inputSchema": {
                 "type": "object",
                 "required": ["file", "line"],
@@ -1899,14 +2928,34 @@ pub fn tool_definitions() -> Value {
                     "column": { "type": "integer", "default": 1 },
                     "include_declaration": { "type": "boolean", "default": true },
                     "limit": { "type": "integer", "default": 100 },
+                    "refresh": { "type": "boolean", "default": false },
                     "workspace": { "type": "string" },
                     "dme": { "type": "string" }
                 }
             }
-        },
-        {
+        }),
+        json!({
+            "name": "dm_rename",
+            "description": "Semantically rename a DreamMaker proc, var, macro, or type leaf across the workspace. Defaults to dry_run=true to preview affected files and lines; pass dry_run=false to apply atomically.",
+            "annotations": write_local(),
+            "inputSchema": {
+                "type": "object",
+                "required": ["file", "line", "new_name"],
+                "properties": {
+                    "file": { "type": "string", "description": "Workspace-relative or absolute .dm file path." },
+                    "line": { "type": "integer", "description": "1-based line number of the symbol." },
+                    "column": { "type": "integer", "default": 1, "description": "1-based column number of the symbol." },
+                    "new_name": { "type": "string", "description": "New valid DM identifier." },
+                    "dry_run": { "type": "boolean", "default": true, "description": "Preview edits without modifying files (default true)." },
+                    "workspace": { "type": "string" },
+                    "dme": { "type": "string" }
+                }
+            }
+        }),
+        json!({
             "name": "dm_engine_source",
             "description": "Look up DMRun's actual Rust engine source implementation for any DM built-in proc, type method, built-in var, built-in type, or rust_g function.",
+            "annotations": ro(),
             "inputSchema": {
                 "type": "object",
                 "required": ["name"],
@@ -1917,10 +2966,11 @@ pub fn tool_definitions() -> Value {
                     "engine_source_path": { "type": "string", "description": "Optional path to local dmrun source checkout." }
                 }
             }
-        },
-        {
+        }),
+        json!({
             "name": "dm_dmm_lint",
             "description": "Run DMRun's SS13 engineering map linter on a .dmm map: cross-checks prefab types & vars against .dme, stack integrity, hull/atmos breaches, APC coverage, and pipe/cable connectivity.",
+            "annotations": ro(),
             "inputSchema": {
                 "type": "object",
                 "required": ["path"],
@@ -1932,10 +2982,11 @@ pub fn tool_definitions() -> Value {
                     "workspace": { "type": "string" }
                 }
             }
-        },
-        {
+        }),
+        json!({
             "name": "dm_dmm_inspect",
-            "description": "Inspect .dmm maps safely without reading raw map text: list maps/stations, get dimensions & minimap summary, inspect exact (x, y, z) tile prefab stacks & var overrides, or search prefabs across a map.",
+            "description": "Inspect .dmm maps safely without reading raw map text: list maps/stations, get dimensions & visual minimap PNG (as an MCP image block), inspect exact (x, y, z) tile prefab stacks & var overrides, or search prefabs across a map.",
+            "annotations": ro(),
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1944,15 +2995,17 @@ pub fn tool_definitions() -> Value {
                     "x": { "type": "integer", "description": "1-based X coordinate (for action='tile')." },
                     "y": { "type": "integer", "description": "1-based Y coordinate (for action='tile')." },
                     "z": { "type": "integer", "default": 1 },
+                    "include_image": { "type": "boolean", "default": true, "description": "Attach color-coded minimap PNG as a visual image block for action='summary'." },
                     "query": { "type": "string", "description": "Search query (for action='list' or 'search')." },
                     "limit": { "type": "integer", "default": 100 },
                     "workspace": { "type": "string" }
                 }
             }
-        },
-        {
+        }),
+        json!({
             "name": "dm_dmm_patch",
             "description": "Losslessly read, create, or atomically edit .dmm/TGM maps using DMRun Atelier's validated editor (prevents key/dictionary corruption). Call action='read_region' first to get sha256, then action='save' with validated edits.",
+            "annotations": write_local(),
             "inputSchema": {
                 "type": "object",
                 "required": ["action", "path"],
@@ -1970,15 +3023,20 @@ pub fn tool_definitions() -> Value {
                     "workspace": { "type": "string" }
                 }
             }
-        },
-        {
+        }),
+        json!({
             "name": "dm_dmi_inspect",
-            "description": "List .dmi sprite sheets, inspect exact DMI metadata (dimensions, states, dirs, frames, delays, rewind, movement), or create a blank valid .dmi file.",
+            "description": "List .dmi sprite sheets, inspect exact DMI metadata (dimensions, states, dirs, frames, delays, rewind, movement), render a crisp PNG image of a sprite state or whole sheet (action='render'), or create a blank valid .dmi file.",
+            "annotations": write_local(),
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "action": { "type": "string", "enum": ["list", "inspect", "create"], "default": "inspect" },
-                    "path": { "type": "string", "description": "Workspace-relative .dmi path (for inspect/create)." },
+                    "action": { "type": "string", "enum": ["list", "inspect", "render", "create"], "default": "inspect" },
+                    "path": { "type": "string", "description": "Workspace-relative .dmi path (for inspect/render/create)." },
+                    "state": { "type": "string", "description": "Optional icon_state name to extract for action='render' (omit to render full sheet)." },
+                    "dir": { "type": "integer", "default": 2, "description": "BYOND direction bitmask for action='render' (1=N, 2=S, 4=E, 8=W)." },
+                    "frame": { "type": "integer", "default": 0, "description": "0-based frame index for action='render'." },
+                    "scale": { "type": "integer", "description": "Nearest-neighbor pixel upscale factor (1..16; defaults to 4 for single state, 1 for sheet)." },
                     "query": { "type": "string", "description": "Filename filter (for list)." },
                     "width": { "type": "integer", "default": 32 },
                     "height": { "type": "integer", "default": 32 },
@@ -1989,24 +3047,32 @@ pub fn tool_definitions() -> Value {
                     "workspace": { "type": "string" }
                 }
             }
-        },
-        {
+        }),
+        json!({
             "name": "dm_gags_inspect",
-            "description": "List or inspect GAGS (Greyscale-As-A-Service) sprite coloring JSON configs in the workspace.",
+            "description": "List, inspect, or visually render (action='render' -> PNG image block + layer trace) GAGS (Greyscale-As-A-Service) sprite coloring JSON configs.",
+            "annotations": ro(),
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "action": { "type": "string", "enum": ["list", "inspect"], "default": "list" },
-                    "path": { "type": "string", "description": "Workspace-relative GAGS JSON path (for inspect)." },
+                    "action": { "type": "string", "enum": ["list", "inspect", "render"], "default": "list" },
+                    "path": { "type": "string", "description": "Workspace-relative GAGS JSON path (for inspect/render)." },
+                    "icon_state": { "type": "string", "description": "Optional icon_state to render (for action='render')." },
+                    "icon_path": { "type": "string", "description": "Optional explicit .dmi icon path override (for action='render')." },
+                    "colors": { "type": "array", "items": { "type": "string" }, "description": "Hex palette colors for action='render', e.g. ['#cc2222', '#222222']." },
+                    "dir": { "type": "integer", "default": 2 },
+                    "frame": { "type": "integer", "default": 0 },
+                    "scale": { "type": "integer", "default": 4 },
                     "query": { "type": "string" },
                     "limit": { "type": "integer", "default": 200 },
                     "workspace": { "type": "string" }
                 }
             }
-        },
-        {
+        }),
+        json!({
             "name": "dm_run_headless",
             "description": "Compile and boot a DM world headlessly with `dmrun run --headless --ticks N` to verify initialization, run ticks, and capture runtime errors or stdout/stderr.",
+            "annotations": runtime_local(),
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -2019,22 +3085,74 @@ pub fn tool_definitions() -> Value {
                     "extra_args": { "type": "array", "items": { "type": "string" } }
                 }
             }
-        },
-        {
+        }),
+        json!({
             "name": "dm_hot_reload",
             "description": "Trigger live hot-reload (`POST /admin/reload`) on a running DMRun server and return recompiled procs, reloaded assets, errors, warnings, and needs_reboot items.",
+            "annotations": runtime_local(),
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "url": { "type": "string", "default": "http://127.0.0.1:8380", "description": "Running DMRun server base URL." },
-                    "token": { "type": "string", "description": "Optional admin bearer token." },
+                    "token": { "type": "string", "description": "Optional admin bearer token (defaults to DMRUN_ADMIN_TOKEN env var)." },
                     "path": { "type": "string", "description": "Optional game-relative file path for targeted reload." }
                 }
             }
-        },
-        {
+        }),
+        json!({
+            "name": "dm_live_world",
+            "description": "Live game-engine runtime bridge to a running DMRun server (/admin/*): inspect live world/clients/areas, pause/resume/step ticks, View-Variables (vv_tile, vv_obj, vv_set, vv_spawn, vv_delete), live tile patch/capture, save/restore checkpoints, profile real CPU hotspots (profile_start/status/stop), and inspect flight-recorder lag incidents.",
+            "annotations": runtime_local(),
+            "inputSchema": {
+                "type": "object",
+                "required": ["action"],
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": [
+                            "status", "clients", "areas", "hot_reload_status",
+                            "pause", "resume", "step",
+                            "vv_tile", "vv_obj", "vv_set", "vv_spawn", "vv_delete",
+                            "patch_tiles", "capture_tiles", "map_control",
+                            "snapshot_save", "snapshot_restore",
+                            "profile_start", "profile_status", "profile_stop",
+                            "incidents", "incident_detail", "incident_capture",
+                            "reboot"
+                        ]
+                    },
+                    "url": { "type": "string", "default": "http://127.0.0.1:8380" },
+                    "token": { "type": "string", "description": "Optional admin bearer token (falls back to DMRUN_ADMIN_TOKEN)." },
+                    "x": { "type": "integer" },
+                    "y": { "type": "integer" },
+                    "z": { "type": "integer", "default": 1 },
+                    "width": { "type": "integer" },
+                    "height": { "type": "integer" },
+                    "id": { "description": "Numeric entity ID (vv_obj/vv_set/vv_delete) or string incident ID (incident_detail)." },
+                    "key": { "type": "string", "description": "Variable name for vv_set." },
+                    "value": { "description": "Variable value for vv_set." },
+                    "path": { "type": "string", "description": "DM type path for vv_spawn (e.g. '/obj/item/crowbar')." },
+                    "vars": { "description": "Optional initial vars map/pairs for vv_spawn." },
+                    "skip_new": { "type": "boolean" },
+                    "ticks": { "type": "integer", "default": 1, "description": "Ticks to step for action='step'." },
+                    "edits": { "type": "array", "description": "Live tile edits for patch_tiles." },
+                    "strip_runtime_noise": { "type": "boolean", "default": true },
+                    "name": { "type": "string", "description": "Checkpoint name for snapshot_save/snapshot_restore." },
+                    "control_action": { "type": "string", "description": "Sub-action for map_control (e.g. teleport, ghost, possess)." },
+                    "ckey": { "type": "string" },
+                    "type_path": { "type": "string" },
+                    "mob_id": { "type": "integer" },
+                    "relative_z": { "type": "boolean" },
+                    "resume": { "type": "boolean" },
+                    "max_ticks": { "type": "integer", "description": "Profiler cap in ticks for profile_start." },
+                    "max_seconds": { "type": "number", "description": "Profiler cap in seconds for profile_start." },
+                    "format": { "type": "string", "enum": ["json", "folded", "chrome"], "default": "json", "description": "Export format for profile_stop." }
+                }
+            }
+        }),
+        json!({
             "name": "dm_inspect_artifact",
             "description": "Inspect a DMRun `.dmreplay` replay archive or `.dmsnap` world snapshot as structured JSON.",
+            "annotations": ro(),
             "inputSchema": {
                 "type": "object",
                 "required": ["kind", "path"],
@@ -2043,10 +3161,11 @@ pub fn tool_definitions() -> Value {
                     "path": { "type": "string", "description": "Path to .dmreplay or .dmsnap file." }
                 }
             }
-        },
-        {
+        }),
+        json!({
             "name": "dm_debug_session",
             "description": "Interactive live DM debugger backed by `dmrun-dap`: start a debug session with source or function breakpoints, pause/continue/step, read call stack & `src`/`usr`/local variables, evaluate live DM expressions, and stop.",
+            "annotations": runtime_local(),
             "inputSchema": {
                 "type": "object",
                 "required": ["action"],
@@ -2072,6 +3191,6 @@ pub fn tool_definitions() -> Value {
                     "wait_ms": { "type": "integer", "default": 2000 }
                 }
             }
-        }
+        }),
     ])
 }

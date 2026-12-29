@@ -20,9 +20,9 @@ use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
 pub use dmi_codec::{
-    create_blank_dmi, format_dmi_description, inspect_dmi, inspect_dmi_bytes,
-    save_dmi_from_png_base64, write_dmi_bytes, DmiCreateRequest, DmiMetaResponse, DmiSaveRequest,
-    DmiSaveResult, DmiStateDto,
+    create_blank_dmi, format_dmi_description, inspect_dmi, inspect_dmi_bytes, render_dmi_preview,
+    save_dmi_from_png_base64, upscale_png_nearest, write_dmi_bytes, DmiCreateRequest,
+    DmiMetaResponse, DmiRenderResult, DmiSaveRequest, DmiSaveResult, DmiStateDto,
 };
 pub use dmm_inspector::{
     inspect_dmm_tile, list_dmm_files, list_dmm_stations, parse_dmm_file, parse_dmm_str, search_dmm,

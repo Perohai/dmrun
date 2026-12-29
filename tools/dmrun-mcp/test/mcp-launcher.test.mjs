@@ -85,7 +85,9 @@ test("dmrun-mcp launcher completes live MCP initialize + tools/list stdio handsh
   await new Promise((resolve) => child.on("exit", resolve));
 
   assert.equal(lines[0].result.serverInfo.name, "dmrun-mcp");
-  assert.ok(lines[1].result.tools.length >= 16);
+  assert.ok(lines[1].result.tools.length >= 18);
+  assert.ok(lines[1].result.tools.some((t) => t.name === "dm_live_world"));
+  assert.ok(lines[1].result.tools.some((t) => t.name === "dm_rename"));
   assert.ok(lines[1].result.tools.some((t) => t.name === "dm_debug_session"));
   assert.ok(lines[1].result.tools.some((t) => t.name === "dm_dmm_lint"));
 });

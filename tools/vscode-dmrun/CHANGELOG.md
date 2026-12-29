@@ -2,6 +2,18 @@
 
 All notable changes to the DMRun VS Code extension will be documented in this file.
 
+## [0.2.0] - 2026-12-30
+
+### Added
+- **Live Game-Engine MCP Bridge (`dm_live_world`)**: inspect live world status/clients/areas, pause/resume/step ticks, inspect and mutate live View-Variables (`vv_tile`, `vv_obj`, `vv_set`, `vv_spawn`, `vv_delete`), live tile patch/capture, save/restore checkpoints, capture real CPU profiles (`profile_start`/`profile_status`/`profile_stop`), and inspect lag-spike flight recorder incidents.
+- **Multimodal Visual PNG Feedback**: `dm_dmm_inspect(action: "summary")` attaches a color-coded minimap PNG as a native MCP image block (stripping raw base64 bloat from text JSON); `dm_dmi_inspect(action: "render")` and `dm_gags_inspect(action: "render")` render crisp nearest-neighbor pixel-art PNG previews.
+- **Semantic Refactoring & Subtree Analysis**: added `dm_rename` (safe dry-run / atomic cross-workspace apply), `dm_type_info` `filter` & subtree `proc_overrides`, `dm_symbol_search` `type_prefix`, MCP tool annotations (`readOnlyHint`, etc.), and 4 built-in MCP workflow prompts.
+- **Zero-Config Agent Plugin & `--lsp` Launcher**: `tools/dmrun-agent-plugin` now launches via `npx -y @dmrun/mcp`, and `@dmrun/mcp` supports `--lsp` forwarding.
+
+### Fixed
+- **DM LSP References & Rename on `var/` Declarations**: fixed `resolve_symbol_at` failing on `var/<name>` and `var/<type>/<name>` member declarations after `var/` stripping.
+- **Zero Stale MCP Reads**: automatic file-mtime/size invalidation refreshes the DM workspace index whenever tracked `.dm`/`.dme` files change on disk; all definition/implementation/reference locations now return consistent 1-based `file:line` coordinates with source line previews.
+
 ## [0.1.1] - 2026-12-29
 
 ### Added

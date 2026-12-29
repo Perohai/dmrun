@@ -143,6 +143,37 @@ impl WorkspaceIndex {
                         }
                     }
                 }
+                // Fallback for `var/<type>/<name>` or `var/<name>` declarations where
+                // `analyze_cursor` stripped `var/` into `/<...>/<name>`.
+                if let Some(leaf) = prefix.rsplit('/').next().filter(|s| !s.is_empty()) {
+                    if let Some(pr) = enclosing_proc {
+                        if pr.locals.iter().any(|l| l.name == leaf) {
+                            return Some(ResolvedSymbol::Local {
+                                file: normalize_path(path),
+                                start_line: pr.start_line.saturating_sub(1),
+                                end_line: pr.end_line.saturating_sub(1),
+                                name: leaf.to_owned(),
+                            });
+                        }
+                    }
+                    if !current_type.is_empty() {
+                        if let Some(ty) = self.tree.find(&current_type) {
+                            if ty.get_var_declaration(leaf).is_some() || ty.get_value(leaf).is_some()
+                            {
+                                return Some(ResolvedSymbol::Member {
+                                    name: leaf.to_owned(),
+                                    is_proc: false,
+                                });
+                            }
+                            if ty.get_proc(leaf).is_some() {
+                                return Some(ResolvedSymbol::Member {
+                                    name: leaf.to_owned(),
+                                    is_proc: true,
+                                });
+                            }
+                        }
+                    }
+                }
                 None
             }
             CursorTarget::Member { receiver, member } => {
