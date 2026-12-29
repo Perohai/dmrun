@@ -284,11 +284,9 @@ try {
         t: 'launcher_state', version: '0.1.0', directory: { servers, activeMirror: mirror, loading: false },
       }), { servers, mirror });
     }
-    await page.locator(native ? '[data-ribbon-station]' : '.dm-station-card').first().waitFor();
+    await page.locator('.dm-station-card').first().waitFor();
     await page.waitForFunction(() => Number.isFinite(window.directReady));
-    if (native) {
-      assert.equal(await page.evaluate(() => new Set([...document.querySelectorAll('[data-station-view]')].map(img => img.dataset.stationView)).size), 3);
-    }
+    assert.equal(await page.locator('#dm-station-ribbon').count(), 0);
     console.log(host + ' navigation to first direct-connect frame (offline, ms): ' + await page.evaluate(() => window.directReady));
     await page.locator('#dm-hero-art-img').evaluate((img) => img.decode());
     const widths = native ? [640, 820, 941, 1100, 1366] : [320, 360, 390, 500, 640, 820, 941, 1061, 1366];
@@ -309,12 +307,8 @@ try {
           }
           const bar = document.getElementById('dm-launcher-bar');
           if (bar.scrollWidth > bar.clientWidth) problems.push('titlebar overflow');
-          const rail = document.querySelector('.dm-ribbon-rail');
-          if (rail) {
-            if (innerWidth >= 1200 && rail.scrollWidth > rail.clientWidth + 1) problems.push('four cards clipped');
-            if ((rail.scrollWidth > rail.clientWidth + 1) !== !!document.querySelector('.dm-ribbon-scroll-btn')?.offsetWidth) {
-              problems.push('ribbon arrow visibility');
-            }
+          if (document.getElementById('dm-station-ribbon')) problems.push('unexpected station ribbon');
+          if (innerWidth >= 1200 && innerHeight >= 768) {
             const go = document.getElementById('dm-direct-go').getBoundingClientRect();
             if (go.bottom > innerHeight) problems.push('connect below fold at ' + Math.round(go.bottom));
           }
@@ -415,7 +409,7 @@ try {
       await page.locator('#dm-dir-refresh').click();
       await page.locator('.dm-directory-notice[data-state=stale]').waitFor();
       assert.equal(await page.locator('.dm-station-card').count(), servers.length);
-      assert.equal(await page.locator('.dm-ribbon-count').count(), 0);
+      assert.equal(await page.locator('#dm-station-ribbon').count(), 0);
       assert.equal(await page.locator('.dm-station-card .online').count(), 0);
       await capture(page, 'launcher-web-stale');
       await page.reload();

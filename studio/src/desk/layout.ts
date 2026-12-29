@@ -31,18 +31,19 @@ export const LIMITS = {
   overview: [90, 360],
 } as const;
 export const GAME_WIDTH = 300;
+export const NARROW_RIGHT_FOLD = 768;
 const STACK_BELOW = 620;
 // The smallest map and game view in pixels
 const MIN_SPLIT = { columns: [300, 290], rows: [170, 130] } as const;
 const MIN_MAP = { width: 420, height: 200 };
 
-export const defaultLayout = (): Layout => ({
+export const defaultLayout = (viewportWidth?: number): Layout => ({
   left: 240,
   right: 318,
   bottom: 220,
   overview: 174,
   leftOpen: true,
-  rightOpen: true,
+  rightOpen: viewportWidth === undefined ? true : viewportWidth >= NARROW_RIGHT_FOLD,
   overviewOpen: true,
   list: null,
   leftTab: "types",
@@ -55,8 +56,8 @@ export const defaultLayout = (): Layout => ({
   sections: {},
 });
 
-export function parseLayout(raw: string | null | undefined): Layout {
-  const layout = defaultLayout();
+export function parseLayout(raw: string | null | undefined, viewportWidth?: number): Layout {
+  const layout = defaultLayout(viewportWidth);
   let saved: Record<string, unknown>;
   try {
     saved = JSON.parse(raw ?? "");

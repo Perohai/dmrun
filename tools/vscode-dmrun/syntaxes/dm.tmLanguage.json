@@ -46,6 +46,21 @@
     "preprocessor": {
       "patterns": [
         {
+          "name": "meta.preprocessor.diagnostic.dm",
+          "begin": "^(\\s*#\\s*(?:warn|error))\\b",
+          "end": "(?<!\\\\)$",
+          "beginCaptures": {
+            "1": { "name": "keyword.control.directive.diagnostic.dm" }
+          },
+          "contentName": "string.unquoted.preprocessor.message.dm",
+          "patterns": [
+            {
+              "name": "constant.character.escape.line-continuation.dm",
+              "match": "\\\\$"
+            }
+          ]
+        },
+        {
           "name": "meta.preprocessor.include.dm",
           "match": "^(\\s*#\\s*(?:include))\\s+([\"<][^\"<>]+[\">])",
           "captures": {
@@ -62,8 +77,49 @@
           }
         },
         {
+          "name": "meta.preprocessor.conditional.dm",
+          "match": "^(\\s*#\\s*(?:ifdef|ifndef))\\s+([A-Za-z_][A-Za-z0-9_]*)",
+          "captures": {
+            "1": { "name": "keyword.control.directive.dm" },
+            "2": { "name": "entity.name.constant.preprocessor.dm" }
+          }
+        },
+        {
+          "name": "meta.preprocessor.conditional.expr.dm",
+          "begin": "^(\\s*#\\s*(?:if|elif))\\b",
+          "end": "(?<!\\\\)(?=//|/\\*|$)",
+          "beginCaptures": {
+            "1": { "name": "keyword.control.directive.dm" }
+          },
+          "patterns": [
+            {
+              "name": "constant.character.escape.line-continuation.dm",
+              "match": "\\\\$"
+            },
+            {
+              "name": "keyword.operator.defined.dm",
+              "match": "\\bdefined\\b"
+            },
+            { "include": "#constants" },
+            { "include": "#numbers" },
+            { "include": "#operators" },
+            {
+              "name": "entity.name.constant.preprocessor.dm",
+              "match": "\\b[A-Za-z_][A-Za-z0-9_]*\\b"
+            }
+          ]
+        },
+        {
+          "name": "meta.preprocessor.pragma.dm",
+          "match": "^(\\s*#\\s*pragma)\\b([^\\r\\n]*)$",
+          "captures": {
+            "1": { "name": "keyword.control.directive.pragma.dm" },
+            "2": { "name": "entity.other.attribute-name.pragma.dm" }
+          }
+        },
+        {
           "name": "keyword.control.directive.dm",
-          "match": "^\\s*#\\s*(?:if|ifdef|ifndef|elif|else|endif|warn|error|pragma)\\b"
+          "match": "^\\s*#\\s*(?:else|endif)\\b"
         },
         {
           "name": "constant.other.preprocessor.dm",

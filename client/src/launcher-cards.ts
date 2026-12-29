@@ -1,4 +1,4 @@
-import { type LauncherHostAdapter, displayHostWithPort, isLocalHostAddress, safeImageUrl, defaultHeroStationArtUrl } from './launcher-core.js';
+import { type LauncherHostAdapter } from './launcher-core.js';
 import { type UnifiedStation } from './launcher-stations.js';
 import { type CopyKey } from './launcher-copy.js';
 import { ICONS } from './launcher-icons.js';
@@ -18,10 +18,10 @@ export interface CardContext {
 
 const rendered = new WeakMap<HTMLElement, string>();
 
-// Keep buttons and art attached on unrelated probes. Move cards only if the
-// sort order changed. The trailing add button is outside the keyed collection.
+// Keep buttons attached on unrelated probes. Move cards only if the
+// sort order changed.
 export function syncStationCards(
-  parent: HTMLElement, stations: readonly UnifiedStation[], selected: string, view: CardContext, ribbon = false,
+  parent: HTMLElement, stations: readonly UnifiedStation[], selected: string, view: CardContext,
 ): void {
   const existing = new Map(Array.from(parent.children, el => el as HTMLElement)
     .filter(el => el.dataset.stationKey).map(el => [el.dataset.stationKey!, el]));
@@ -32,13 +32,13 @@ export function syncStationCards(
     const key = st.httpBase || st.address;
     const old = existing.get(key);
     existing.delete(key);
-    const signature = JSON.stringify(ribbon
-      ? [st.name, st.address, st.webUrl, st.bannerUrl, st.online, st.closedEndpoint, st.closedLabel, st.players]
-      : [st.name, st.address, st.webUrl, st.description, st.isFavorite, st.online, st.closedEndpoint, st.closedLabel, st.players, st.maxPlayers,
-         st.rttMs, st.codebase, st.language, st.signedIn, st.ssoLabel, st.pubkeyAuth, st.hasOwnAuth, st.tags]);
+    const signature = JSON.stringify([
+      st.name, st.address, st.webUrl, st.description, st.isFavorite, st.online, st.closedEndpoint, st.closedLabel,
+      st.players, st.maxPlayers, st.rttMs, st.codebase, st.language, st.signedIn, st.ssoLabel, st.pubkeyAuth, st.hasOwnAuth, st.tags,
+    ]);
     let card = old;
     if (!card || rendered.get(card) !== signature) {
-      card = ribbon ? buildRibbonCard(view, st) : buildStationCard(view, st);
+      card = buildStationCard(view, st);
       card.dataset.stationKey = key;
       rendered.set(card, signature);
       if (old === cursor) cursor = old.nextElementSibling;
@@ -52,7 +52,7 @@ export function syncStationCards(
     card.classList.toggle('selected', current);
     if (current) card.setAttribute('aria-current', 'true');
     else card.removeAttribute('aria-current');
-    if (!ribbon && view.adapter.mode === 'native') {
+    if (view.adapter.mode === 'native') {
       const playBtn = card.querySelector<HTMLButtonElement>('[data-station-action="play-native"]');
       if (playBtn && !st.closedEndpoint) {
         const launching = view.isLaunching?.(st) ?? false;
@@ -70,115 +70,16 @@ export function syncStationCards(
   if (restore && restore !== view.doc.activeElement) restore.focus({ preventScroll: true });
 }
 
-function buildRibbonCard(view: CardContext, st: UnifiedStation): HTMLElement {
-  const defaultArt = defaultHeroStationArtUrl(view.adapter.mode);
-  const card = view.doc.createElement('div');
-  card.className = 'dm-ribbon-card';
-  card.setAttribute('role', 'button');
-  card.tabIndex = 0;
-  card.dataset.ribbonStation = st.httpBase || st.address;
-  card.title = st.name;
-
-  const thumb = view.doc.createElement('div');
-  thumb.className = 'dm-ribbon-thumb';
-  const customBanner = safeImageUrl(st.bannerUrl);
-  const isLocal = isLocalHostAddress(st.address);
-  // Different details of the bundled station identify unbranded entries, even
-  // after reordering. Never crop or recolor a server's own banner.
-  const showStationArt = (img: HTMLImageElement) => {
-    const key = st.httpBase || st.address;
-    let hash = 0;
-    for (let i = 0; i < key.length; i++) hash = (Math.imul(hash, 31) + key.charCodeAt(i)) >>> 0;
-    img.dataset.stationView = String(hash % 5);
-    img.dataset.thumbKind = 'station-art';
-    img.src = defaultArt;
-  };
-  if (customBanner) {
-    const img = view.doc.createElement('img');
-    img.className = 'dm-ribbon-thumb-img';
-    img.src = customBanner;
-    img.alt = '';
-    img.loading = 'lazy';
-    img.dataset.thumbKind = 'banner';
-    img.addEventListener('error', () => {
-      if (isLocal) {
-        const svgWrap = view.doc.createElement('div');
-        svgWrap.className = 'dm-ribbon-thumb-svg';
-        svgWrap.dataset.thumbKind = 'orbital-local';
-        view.setIcon(svgWrap, ICONS.orbitalGlobeThumb);
-        img.replaceWith(svgWrap);
-      } else if (img.dataset.fallbackApplied !== 'true') {
-        img.dataset.fallbackApplied = 'true';
-        showStationArt(img);
-      }
-    });
-    thumb.append(img);
-  } else if (isLocal) {
-    const svgWrap = view.doc.createElement('div');
-    svgWrap.className = 'dm-ribbon-thumb-svg';
-    svgWrap.dataset.thumbKind = 'orbital-local';
-    view.setIcon(svgWrap, ICONS.orbitalGlobeThumb);
-    thumb.append(svgWrap);
-  } else {
-    const img = view.doc.createElement('img');
-    img.className = 'dm-ribbon-thumb-img';
-    img.alt = '';
-    img.loading = 'lazy';
-    showStationArt(img);
-    thumb.append(img);
-  }
-
-  const info = view.doc.createElement('div');
-  info.className = 'dm-ribbon-info';
-  const infoTop = view.doc.createElement('div');
-  infoTop.className = 'dm-ribbon-info-top';
-  const nm = view.doc.createElement('span');
-  nm.className = 'dm-ribbon-name';
-  nm.textContent = st.name;
-  const dot = view.doc.createElement('span');
-  dot.className = `dm-status-dot dm-ribbon-dot ${st.online === true ? 'online' : st.online === false ? 'offline' : ''}`;
-  dot.setAttribute('aria-hidden', 'true');
-  infoTop.append(nm, dot);
-
-  const hostEl = view.doc.createElement('div');
-  hostEl.className = 'dm-ribbon-host';
-  hostEl.textContent = (st.closedLabel ? view.t(st.closedLabel) + ' · ' : '') + displayHostWithPort(st.address);
-  if (st.closedLabel) card.title = [st.name, view.t(st.closedLabel), st.address].join(' · ');
-  info.append(infoTop, hostEl);
-  if (st.players !== null) {
-    const count = view.doc.createElement('span');
-    count.className = 'dm-ribbon-count';
-    view.setIcon(count, ICONS.account);
-    count.append(String(st.players));
-    count.title = view.formatPlayersCount(st.players);
-    count.setAttribute('aria-label', count.title);
-    thumb.append(count);
-  }
-  const status = view.t(st.closedLabel ?? (st.online === true ? 'online' : st.online === false ? 'offline' : 'unknownStatus'));
-  card.setAttribute('aria-label', [st.name, status, st.players !== null ? view.formatPlayersCount(st.players) : ''].filter(Boolean).join(' · '));
-
-  card.append(thumb, info);
-
-  const selectStation = () => {
-    view.select(st, true);
-  };
-  card.addEventListener('click', selectStation);
-  card.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter' || e.key === ' ') {
-      e.preventDefault();
-      selectStation();
-    }
-  });
-  card.addEventListener('dblclick', () => {
-    view.select(st, false);
-    view.launch({ address: st.address, webUrl: st.webUrl, title: st.name }, st.closedEndpoint);
-  });
-  return card;
-}
-
 export function buildStationCard(view: CardContext, st: UnifiedStation): HTMLElement {
   const card = view.doc.createElement('article');
   card.className = 'dm-station-card';
+  card.addEventListener('click', (e) => {
+    const target = e.target as Element | null;
+    if (target?.closest('button, a, input, select, textarea')) return;
+    const sel = view.doc.defaultView?.getSelection?.();
+    if (sel && !sel.isCollapsed) return;
+    view.select(st, true);
+  });
 
   const head = view.doc.createElement('div');
   head.className = 'dm-station-head';

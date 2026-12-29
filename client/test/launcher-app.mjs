@@ -304,9 +304,9 @@ test('Native mode: 3-tab IA, frameless window buttons, Sites inline Direct Conne
     settings.dispose();
   });
 
-  // Four nav tabs: home, sites, studio, replays (Local Worlds & Operator Console live inside Workshop).
+  // Three nav tabs in desktop mode: unified home (directory), studio, replays (Local Worlds & Operator Console live inside Workshop).
   const navTabs = [...document.querySelectorAll('[data-launcher-tab]')].map((b) => b.dataset.launcherTab);
-  assert.deepEqual(navTabs, ['home', 'sites', 'studio', 'replays']);
+  assert.deepEqual(navTabs, ['home', 'studio', 'replays']);
 
   // Native mode exposes frameless window buttons + drag strip.
   sent.length = 0;
@@ -422,8 +422,10 @@ test('Native mode: 3-tab IA, frameless window buttons, Sites inline Direct Conne
     },
   });
 
-  // Sites tab: inline Direct Connect bar + station grid.
+  // Unified Home (and legacy 'sites' alias): inline Direct Connect bar + station grid on Home.
   app.selectTab('sites');
+  assert.equal(app.getTab(), 'home');
+  assert.equal(document.getElementById('dm-station-ribbon'), null);
   const directIn = document.getElementById('dm-direct-input');
   assert.ok(directIn);
   directIn.value = 'https://custom.example';
@@ -1307,45 +1309,35 @@ test('Hero Station UI, banner resolution + fallback, Station Ribbon, Dossier mod
   assert.equal(document.getElementById('dm-hero-auth'), null, 'Hero must hide per-server auth when station did not declare its own account system');
   app.closeModals();
 
-  // Bottom Station Line Ribbon checks: local orbital SVG thumb, remote default station art, selection + dblclick + Add Station modal.
-  const ribbon = document.getElementById('dm-station-ribbon');
-  assert.ok(ribbon);
-  const custom = ribbon.querySelector('img[data-thumb-kind="banner"]');
-  assert.equal(custom.dataset.stationView, undefined);
-  assert.equal(custom.getAttribute('src'), 'https://cdn.example/prime-banner.webp');
-  custom.dispatchEvent(new window.Event('error'));
-  assert.equal(custom.getAttribute('src'), './hero-station.webp');
-  assert.ok(custom.dataset.stationView);
-  const localCard = ribbon.querySelector('[data-ribbon-station="http://127.0.0.1:8380"]');
+  // Unified Home directory (same structure on Desktop & Web): no duplicate station ribbon; cards select Hero, launch, and Add Station saves favorite.
+  assert.equal(document.getElementById('dm-station-ribbon'), null);
+  const localCard = document.querySelector('.dm-station-card[data-station-key="http://127.0.0.1:8380"]');
   assert.ok(localCard);
-  assert.ok(localCard.querySelector('[data-thumb-kind="orbital-local"] svg'), '127.0.0.1 station card must show orbital wireframe globe SVG');
   assert.match(localCard.textContent, /127\.0\.0\.1:8380/);
-  const remoteCard = ribbon.querySelector('[data-ribbon-station="https://frontier.example"]');
+  const remoteCard = document.querySelector('.dm-station-card[data-station-key="https://frontier.example"]');
   assert.ok(remoteCard);
-  assert.equal(remoteCard.querySelector('img')?.getAttribute('src'), './hero-station.webp');
 
   // Selecting remoteCard updates Hero Stage to Frontier Outpost and switches eyebrow to 当前空间站.
   remoteCard.click();
   assert.match(document.getElementById('dm-home-hero').textContent, /当前空间站/);
   assert.match(document.getElementById('dm-home-hero').textContent, /Frontier Outpost/);
   sent.length = 0;
-  document.querySelector('[data-ribbon-station="https://frontier.example"]').dispatchEvent(new window.MouseEvent('dblclick', { bubbles: true }));
+  document.querySelector('.dm-station-card[data-station-key="https://frontier.example"] [data-station-action="play-native"]').click();
   assert.equal(sent.find((m) => m.action === 'launcher_launch_game')?.payload?.address, 'https://frontier.example');
 
-  // Trailing "+ Add station" card opens quick Add Station modal and submits favorite.
-  document.getElementById('dm-ribbon-add').click();
-  assert.ok(document.getElementById('dm-add-station-modal'));
-  document.getElementById('dm-add-station-name').value = 'New Outpost';
-  document.getElementById('dm-add-station-addr').value = 'https://new.outpost.example';
+  // Inline "+ Add station" toggle in directory toolbar opens form and submits favorite.
+  document.getElementById('dm-add-station-toggle').click();
+  assert.ok(document.getElementById('dm-add-name'));
+  document.getElementById('dm-add-name').value = 'New Outpost';
+  document.getElementById('dm-add-address').value = 'https://new.outpost.example';
   sent.length = 0;
-  document.getElementById('dm-add-station-form').dispatchEvent(new window.Event('submit', { bubbles: true, cancelable: true }));
+  document.querySelector('.dm-add-form').dispatchEvent(new window.Event('submit', { bubbles: true, cancelable: true }));
   assert.equal(sent.find((m) => m.action === 'launcher_save_favorite')?.payload?.address, 'https://new.outpost.example');
-  assert.equal(document.getElementById('dm-add-station-modal'), null);
+  assert.equal(document.querySelector('.dm-add-form'), null);
 
-  // Community Directory link on ribbon switches to sites tab.
-  document.getElementById('dm-ribbon-dir-link').click();
-  assert.equal(app.getTab(), 'sites');
-  app.selectTab('home');
+  // Legacy selectTab('sites') aliases cleanly onto unified Home.
+  app.selectTab('sites');
+  assert.equal(app.getTab(), 'home');
 
   // Classic 文/A icon + 7-language dropdown picker updates UI & syncs embedded Studio lang!
   const localeBtn = document.getElementById('dm-lbar-locale');
@@ -1360,7 +1352,7 @@ test('Hero Station UI, banner resolution + fallback, Station Ribbon, Dossier mod
   assert.equal(app.getLocale(), 'ja');
   assert.equal(document.documentElement.lang, 'ja');
   assert.equal(sent.find((m) => m.action === 'update_settings')?.payload?.locale, 'ja');
-  assert.match(document.getElementById('dm-station-ribbon').textContent, /ステーション航路/);
+  assert.match(document.getElementById('dm-tab-home').textContent, /コミュニティ一覧/);
 
   // Embedded Studio URL picks up the active 7-language locale (`ja`).
   app.openEmbeddedStudio({
@@ -1707,7 +1699,7 @@ test('WebLauncherAdapter defaults to empty favorites and prunes legacy cached Lo
   });
   t.after(() => freshApp.dispose());
   await new Promise((r) => setTimeout(r, 25));
-  assert.equal(document.querySelectorAll('#dm-station-ribbon [data-ribbon-station]').length, 0);
+  assert.equal(document.querySelectorAll('.dm-station-card').length, 0);
   assert.doesNotMatch(document.getElementById('mount').textContent, /Local DMRun Server/);
 
   // 2. Legacy cached localStorage entries are pruned on construction while preserving custom user favorites.
@@ -1783,7 +1775,7 @@ test('WebLauncherAdapter defaults to empty favorites and prunes legacy cached Lo
   });
   assert.doesNotMatch(mount3.textContent, /Local DMRun Server/);
   assert.match(mount3.textContent, /Discovered Station/);
-  assert.equal(mount3.querySelectorAll('#dm-station-ribbon [data-ribbon-station]').length, 1);
+  assert.equal(mount3.querySelectorAll('.dm-station-card').length, 1);
 });
 
 test('Home Hero auto-rotation advances across stations, renders carousel controls, pauses on hover/modal/ribbon-pin, and cleans up on dispose', async (t) => {
@@ -1881,12 +1873,12 @@ test('Home Hero auto-rotation advances across stations, renders carousel control
   document.querySelectorAll('.dm-hero-dot')[0].click();
   assert.match(document.getElementById('dm-home-hero').textContent, /Alpha Deck/);
 
-  // Clicking a ribbon card pins the selection and pauses auto-rotation.
-  document.querySelector('#dm-station-ribbon [data-ribbon-station="https://beta.example"]').click();
+  // Clicking a directory station card pins the selection and pauses auto-rotation.
+  document.querySelector('.dm-station-card[data-station-key="https://beta.example"]').click();
   assert.match(document.getElementById('dm-home-hero').textContent, /当前空间站/);
   assert.match(document.getElementById('dm-home-hero').textContent, /Beta Outpost/);
   await new Promise((r) => setTimeout(r, 110));
-  assert.match(document.getElementById('dm-home-hero').textContent, /Beta Outpost/, 'ribbon selection must stay pinned');
+  assert.match(document.getElementById('dm-home-hero').textContent, /Beta Outpost/, 'directory card selection must stay pinned');
 
   // Resuming via carousel toggle re-enables auto-rotation.
   document.getElementById('dm-hero-rotate-toggle').click();
@@ -1910,7 +1902,7 @@ test('Home Hero auto-rotation advances across stations, renders carousel control
   );
 
   // Switching away from Home tab and disposing must cleanly stop the rotation timer (zero leaked ticks).
-  app.selectTab('sites');
+  app.selectTab('studio');
   app.dispose();
   let ticksAfterDispose = 0;
   const origRender = app.renderBody.bind(app);
@@ -3214,14 +3206,14 @@ test('paused desktop stations stay inspectable and refresh never queues a login'
     app.setLocale(code);
     const label = LAUNCHER_COPY[code].admissionClosed;
     assert.ok(label && el('.dm-hero-meta').textContent.includes(label), code);
-    assert.ok(el('.dm-ribbon-card').getAttribute('aria-label').includes(label), code);
+    assert.equal(el('.dm-station-card .dm-status-dot').getAttribute('aria-label'), label, code);
     assert.equal(el('#dm-hero-play').textContent, LAUNCHER_COPY[code].refresh);
     assert.equal(el('.dm-status-dot.online, .dm-status-dot.offline'), null);
   }
   app.setLocale('zh-Hans');
   sent.length = 0;
   el('#dm-hero-play').click();
-  el('.dm-ribbon-card').dispatchEvent(new window.MouseEvent('dblclick', { bubbles: true }));
+  el('.dm-station-card [data-station-action="play-native"]').click();
   el('#dm-hero-dossier').click();
   assert.match(el('#dm-dossier-modal').textContent, /暂未开放/);
   assert.match(el('#dm-dossier-modal').textContent, /port\.test/);
@@ -3418,8 +3410,8 @@ test('desktop cards localize only the phase from the endpoint pausing entry', t 
     for (const [phase, key] of phases) {
       update(paused(phase));
       assert.ok(copy[key] && el('.dm-hero-meta').textContent.includes(copy[key]), code);
-      assert.ok(el('.dm-ribbon-card').getAttribute('aria-label').includes(copy[key]), code);
-      assert.ok(el('.dm-ribbon-host').textContent.startsWith(copy[key]), code);
+      assert.equal(el('.dm-station-card .dm-status-dot').getAttribute('aria-label'), copy[key], code);
+      assert.ok(el('.dm-station-stats').textContent.startsWith(copy[key]), code);
       assert.equal(el('#dm-hero-play').textContent, copy.refresh);
     }
   }

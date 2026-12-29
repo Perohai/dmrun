@@ -73,7 +73,7 @@ export const desk = { open };
 
 function open(app: DeskApp): DeskShell {
   const life = new AbortController(), { signal } = life;
-  let layout = parseLayout(app.preference("desk_layout"));
+  let layout = parseLayout(app.preference("desk_layout"), innerWidth);
   let keys = parseKeys(app.preference("desk_keys"));
   const tabs = TabList.parse(app.preference("desk_tabs"));
   let side: MapSide | undefined, sprite: SpriteSide | undefined, createSprite = false;
@@ -430,7 +430,7 @@ function open(app: DeskApp): DeskShell {
   }
 
   function resetLayout() {
-    layout = { ...defaultLayout(), list: layout.list };
+    layout = { ...defaultLayout(innerWidth), list: layout.list };
     saveLayout({});
     window.dispatchEvent(new CustomEvent("dmrun-desk-layout"));
   }

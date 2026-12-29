@@ -262,7 +262,6 @@ export class LauncherApp {
   private stationDraft = { name: '', address: '', description: '' };
   private composingInput: Element | null = null;
   private pendingBodyRender = false;
-  private directorySyncedAt: Date | null = null;
   private directProbePending = '';
   private landingLayout = '';
   private heroSnapshot = '';
@@ -816,7 +815,7 @@ export class LauncherApp {
     const isHostAlias = tab === 'host';
     const resolved: LauncherTab = tab === 'replays' ? tab : this.adapter.mode === 'web'
       ? (tab === 'download' ? 'download' : (tab === 'features' || tab === 'studio' || isHostAlias) ? 'features' : 'home')
-      : (tab === 'download' ? 'home' : (tab === 'features' || tab === 'studio' || isHostAlias) ? 'studio' : tab);
+      : ((tab === 'features' || tab === 'studio' || isHostAlias) ? 'studio' : 'home');
     const nextSubView: 'hub' | 'local' | 'host' = isHostAlias
       ? 'host'
       : (resolved === 'studio' || resolved === 'features')
@@ -828,6 +827,9 @@ export class LauncherApp {
       const subChanged = this.studioSubView !== nextSubView;
       if (!tabChanged && !subChanged) {
         if (hadEmbed) this.render();
+        if (tab === 'sites' && resolved === 'home') {
+          this.bodyEl.querySelector('.dm-sites-toolbar')?.scrollIntoView?.({ block: 'start' });
+        }
         return;
       }
       this.tab = resolved;
@@ -839,6 +841,9 @@ export class LauncherApp {
         }
       }
       this.render();
+      if (tab === 'sites' && resolved === 'home') {
+        this.bodyEl.querySelector('.dm-sites-toolbar')?.scrollIntoView?.({ block: 'start' });
+      }
     };
     if (hadEmbed) {
       this.requestConfirmCloseEmbeddedStudio(apply);
@@ -1318,9 +1323,6 @@ export class LauncherApp {
     const previous = this.state.directory;
     const prevWorkspace = this.state.studio.workspace;
     const loaded = next.directory && !next.directory.loading && !next.directory.error;
-    if (loaded && (previous.loading || (!this.directorySyncedAt && next.directory.servers?.length))) {
-      this.directorySyncedAt = new Date();
-    }
     const rawNext = next as LauncherStateSnapshot & {
       hub_account?: unknown;
       hub_setup_pending?: unknown;
@@ -1385,7 +1387,7 @@ export class LauncherApp {
         this.tab = this.adapter.mode === 'web' ? 'features' : 'studio';
         this.studioSubView = 'hub';
       } else if (initTab === 'home' || initTab === 'sites') {
-        this.tab = this.adapter.mode === 'web' ? 'home' : initTab;
+        this.tab = 'home';
       }
     }
     if (next.pickedPath && typeof next.pickedPath.seq === 'number' && next.pickedPath.seq > this.lastPickedSeq) {
@@ -2498,8 +2500,7 @@ export class LauncherApp {
           { id: 'features', label: 'webTabFeatures', icon: ICONS.studio },
         ]
       : [
-          { id: 'home', label: 'tabHome', icon: ICONS.home },
-          { id: 'sites', label: 'tabSites', icon: ICONS.sites },
+          { id: 'home', label: 'webTabDirectory', icon: ICONS.sites },
           { id: 'studio', label: 'tabStudio', icon: ICONS.studio },
         ];
     tabs.push({id:'replays',label:'tabReplays',icon:ICONS.play});
@@ -2825,8 +2826,7 @@ export class LauncherApp {
     const focused = active && active.id && this.bodyEl.contains(active) ? active : null;
     const field = focused?.tagName === 'INPUT' ? focused as HTMLInputElement : null;
     const previousTab = this.bodyEl.dataset.tab;
-    const railOffset = this.bodyEl.querySelector('.dm-ribbon-rail')?.scrollLeft;
-    const isLanding = this.isHomeTab() || (this.tab === 'sites' && !this.embeddedStudio);
+    const isLanding = this.isHomeTab();
     const layout = isLanding ? JSON.stringify([this.tab, this.locale, this.addingStation,
       this.directoryMirrors, this.state.directory.discoveredMirrors?.map(m => m.url),
       this.state.directory.activeMirror]) : '';
@@ -2835,7 +2835,6 @@ export class LauncherApp {
       const home = this.bodyEl.querySelector<HTMLElement>('.dm-home-stage-shell');
       if (home) {
         this.syncHero(home, stations);
-        this.syncRibbon(home, stations);
       }
       const direct = this.bodyEl.querySelector<HTMLElement>('#dm-direct-connect');
       if (direct) this.syncDirectStatus(direct, stations);
@@ -2851,8 +2850,6 @@ export class LauncherApp {
       this.renderPage();
     }
     if (previousTab !== this.bodyEl.dataset.tab) return;
-    const rail = this.bodyEl.querySelector('.dm-ribbon-rail');
-    if (rail && railOffset) rail.scrollLeft = railOffset;
     if (!focused) return;
     const replacement = this.doc.getElementById(focused.id);
     if (!replacement || !this.bodyEl.contains(replacement)) return;
@@ -2889,37 +2886,27 @@ export class LauncherApp {
       if (this.tab === 'download') this.renderWebDownloadTab(wrap);
       else this.renderWebFeaturesTab(wrap);
     } else {
-      if (this.tab === 'sites') this.renderSitesTab(wrap);
-      else this.renderStudioTab(wrap);
+      this.renderStudioTab(wrap);
     }
     this.bodyEl.append(wrap);
   }
 
-  /* ==================== TAB 1: HOME (Full-Bleed Editorial Hero Stage + Directory/Ribbon) ==================== */
+  /* ==================== TAB 1: HOME (Full-Bleed Editorial Hero Stage + Unified Directory) ==================== */
   private renderHomeTab(shell: HTMLElement): void {
     const stations = this.buildUnifiedStations();
     this.syncHero(shell, stations);
 
-    if (this.adapter.mode === 'web') {
-      const below = this.doc.createElement('div');
-      below.className = 'dm-home-web-below';
-      const webWrap = this.doc.createElement('div');
-      webWrap.className = 'dm-lwrap';
-      const connect = this.doc.createElement('div');
-      connect.className = 'dm-home-connect';
-      this.appendDirectConnectBar(connect);
-      webWrap.append(connect);
-      this.appendSitesDirectorySection(webWrap);
-      below.append(webWrap);
-      shell.append(below);
-      return;
-    }
-
+    const below = this.doc.createElement('div');
+    below.className = 'dm-home-below';
+    const homeWrap = this.doc.createElement('div');
+    homeWrap.className = 'dm-lwrap';
     const connect = this.doc.createElement('div');
     connect.className = 'dm-home-connect';
     this.appendDirectConnectBar(connect);
-    shell.append(connect);
-    this.syncRibbon(shell, stations);
+    homeWrap.append(connect);
+    this.appendSitesDirectorySection(homeWrap);
+    below.append(homeWrap);
+    shell.append(below);
   }
 
   private readCachedWebHeroBanner(): string {
@@ -3261,8 +3248,8 @@ export class LauncherApp {
       const more = this.doc.createElement('button');
       more.type = 'button';
       more.className = 'dm-btn dm-hero-btn-outline';
-      more.textContent = this.t(this.adapter.mode === 'web' ? 'featuresDownloadCta' : 'goToSites');
-      more.addEventListener('click', () => this.selectTab(this.adapter.mode === 'web' ? 'download' : 'sites'));
+      more.textContent = this.t(this.adapter.mode === 'web' ? 'featuresDownloadCta' : 'tabStudio');
+      more.addEventListener('click', () => this.selectTab(this.adapter.mode === 'web' ? 'download' : 'studio'));
       actions.append(browseBtn, more);
       content.append(eyebrow, headline, subtitle, actions);
     }
@@ -3379,117 +3366,6 @@ export class LauncherApp {
     const current = shell.querySelector('#dm-home-hero');
     if (current) current.replaceWith(hero);
     else shell.prepend(hero);
-  }
-
-  private syncRibbon(shell: HTMLElement, stations: UnifiedStation[]): void {
-    const existing = shell.querySelector<HTMLElement>('#dm-station-ribbon');
-    if (this.adapter.mode === 'web') {
-      existing?.remove();
-      return;
-    }
-    if (existing && Boolean(existing.querySelector('.dm-ribbon-scroll-btn')) === Boolean(stations.length)) {
-      syncStationCards(existing.querySelector('.dm-ribbon-rail')!, stations, this.selectedAddress, this.cardContext(), true);
-      this.updateSyncTime(existing);
-      return;
-    }
-    existing?.remove();
-    const ribbon = this.doc.createElement('section');
-    ribbon.id = 'dm-station-ribbon';
-    ribbon.className = 'dm-ribbon';
-
-    const ribbonHead = this.doc.createElement('div');
-    ribbonHead.className = 'dm-ribbon-head';
-    const ribbonTitle = this.doc.createElement('h2');
-    ribbonTitle.className = 'dm-ribbon-title';
-    ribbonTitle.textContent = this.t('stationLine');
-
-    const ribbonRight = this.doc.createElement('div');
-    ribbonRight.className = 'dm-ribbon-head-right';
-
-    const rail = this.doc.createElement('div');
-    rail.className = 'dm-ribbon-rail';
-
-    if (stations.length > 0) {
-      const scrollCard = (direction: number) => {
-        const first = rail.children[0] as HTMLElement | undefined;
-        const second = rail.children[1] as HTMLElement | undefined;
-        const step = first && second ? second.offsetLeft - first.offsetLeft : 0;
-        const reduce = this.win.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
-        rail.scrollBy?.({ left: direction * (step || 320), behavior: reduce ? 'instant' : 'smooth' });
-      };
-      const prevBtn = this.doc.createElement('button');
-      prevBtn.type = 'button';
-      prevBtn.className = 'dm-ribbon-scroll-btn';
-      prevBtn.title = this.t('scrollPrev');
-      prevBtn.setAttribute('aria-label', this.t('scrollPrev'));
-      this.setIcon(prevBtn, ICONS.chevLeft);
-      prevBtn.addEventListener('click', () => scrollCard(-1));
-
-      const nextBtn = this.doc.createElement('button');
-      nextBtn.type = 'button';
-      nextBtn.className = 'dm-ribbon-scroll-btn';
-      nextBtn.title = this.t('scrollNext');
-      nextBtn.setAttribute('aria-label', this.t('scrollNext'));
-      this.setIcon(nextBtn, ICONS.chevRight);
-      nextBtn.addEventListener('click', () => scrollCard(1));
-      ribbonRight.append(prevBtn, nextBtn);
-    }
-
-    const dirLink = this.doc.createElement('button');
-    dirLink.id = 'dm-ribbon-dir-link';
-    dirLink.type = 'button';
-    dirLink.className = 'dm-ribbon-dir-link';
-    const dirTxt = this.doc.createElement('span');
-    dirTxt.textContent = this.t('communityDirectory');
-    const dirIco = this.doc.createElement('span');
-    dirIco.style.display = 'inline-flex';
-    this.setIcon(dirIco, ICONS.arrowUpRight);
-    dirLink.append(dirTxt, dirIco);
-    dirLink.addEventListener('click', () => {
-      if (this.adapter.mode === 'web') {
-        const target = this.bodyEl.querySelector('.dm-sites-toolbar');
-        target?.scrollIntoView?.({ block: 'start' });
-        this.doc.getElementById('dm-sites-search')?.focus({ preventScroll: true });
-      } else {
-        this.selectTab('sites');
-      }
-    });
-    ribbonRight.append(dirLink);
-    ribbonHead.append(ribbonTitle, ribbonRight);
-
-    // Trailing "+ Add station" card
-    const addCard = this.doc.createElement('button');
-    addCard.id = 'dm-ribbon-add';
-    addCard.type = 'button';
-    addCard.className = 'dm-ribbon-card dm-ribbon-add';
-    const addCircle = this.doc.createElement('span');
-    addCircle.className = 'dm-ribbon-add-circle';
-    this.setIcon(addCircle, ICONS.plus);
-    const addLabel = this.doc.createElement('span');
-    addLabel.className = 'dm-ribbon-add-label';
-    addLabel.textContent = this.t('addStationCard');
-    addCard.append(addCircle, addLabel);
-    addCard.addEventListener('click', () => this.openAddStationModal());
-    rail.append(addCard);
-    syncStationCards(rail, stations, this.selectedAddress, this.cardContext(), true);
-
-    ribbon.append(ribbonHead, rail);
-    this.updateSyncTime(ribbon);
-    shell.querySelector('.dm-home-connect')!.after(ribbon);
-  }
-
-  private updateSyncTime(ribbon: HTMLElement): void {
-    let time = ribbon.querySelector('time');
-    if (!this.directorySyncedAt) return;
-    if (!time) {
-      time = this.doc.createElement('time');
-      ribbon.querySelector('.dm-ribbon-title')!.after(time);
-    }
-    time.dateTime = this.directorySyncedAt.toISOString();
-    time.title = this.directorySyncedAt.toLocaleString(this.locale);
-    time.textContent = this.t('dirUpdated').replace('{time}', this.directorySyncedAt.toLocaleTimeString(this.locale, {
-      hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false,
-    }));
   }
 
   private detectedOsLabel(os: DetectedOs): string {
@@ -4180,12 +4056,7 @@ export class LauncherApp {
     return notice;
   }
 
-  /* ==================== TAB 2: SITES (Direct Connect + Directory) ==================== */
-  private renderSitesTab(wrap: HTMLElement): void {
-    this.appendDirectConnectBar(wrap);
-    this.appendSitesDirectorySection(wrap);
-  }
-
+  /* ==================== DIRECT CONNECT & COMMUNITY DIRECTORY ==================== */
   private appendDirectConnectBar(wrap: HTMLElement): void {
     // 1. Integrated Direct Connect Bar at top (NO modal popup!)
     const directCard = this.doc.createElement('section');

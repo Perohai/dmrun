@@ -832,13 +832,55 @@ impl WorkspaceIndex {
 
         let mut raw_tokens: Vec<(u32, u32, u32, u32, u32)> = Vec::new();
         let mut in_block_comment = false;
+        let mut skip_pp_continuation = false;
 
         for (line_idx, line) in text.lines().enumerate() {
             let line0 = line_idx as u32;
+            if skip_pp_continuation {
+                skip_pp_continuation = line.trim_end_matches('\r').ends_with('\\');
+                continue;
+            }
+            let was_in_block_comment = in_block_comment;
             let code_spans = scan_code_spans(line, &mut in_block_comment);
             if code_spans.is_empty() {
                 continue;
             }
+
+            // Detect preprocessor directives at the start of the line so `#warn` / `#error` /
+            // `#include` / `#pragma` message text is never painted as code symbols, and
+            // `#if defined(...)` never paints `defined` as a method call.
+            let mut min_code_byte = 0usize;
+            let mut pp_macro_only = false;
+            if !was_in_block_comment {
+                let bytes = line.as_bytes();
+                let mut p = 0usize;
+                while p < bytes.len() && bytes[p].is_ascii_whitespace() {
+                    p += 1;
+                }
+                if p < bytes.len() && bytes[p] == b'#' {
+                    p += 1;
+                    while p < bytes.len() && bytes[p].is_ascii_whitespace() {
+                        p += 1;
+                    }
+                    let dir_start = p;
+                    while p < bytes.len() && bytes[p].is_ascii_alphabetic() {
+                        p += 1;
+                    }
+                    let directive = &line[dir_start..p];
+                    min_code_byte = p;
+                    if matches!(directive, "warn" | "error" | "include" | "pragma") {
+                        skip_pp_continuation = line.trim_end_matches('\r').ends_with('\\');
+                        continue;
+                    }
+                    if matches!(directive, "else" | "endif") {
+                        continue;
+                    }
+                    if matches!(directive, "if" | "elif" | "ifdef" | "ifndef" | "undef") {
+                        pp_macro_only = true;
+                    }
+                }
+            }
+
             let (current_type, enclosing_proc) = self.enclosing_type_at(path, line0 + 1, &text);
             let local_names: HashMap<&str, bool> = enclosing_proc
                 .map(|pr| {
@@ -851,7 +893,7 @@ impl WorkspaceIndex {
 
             let bytes = line.as_bytes();
             for (span_start, span_end) in code_spans {
-                let mut i = span_start;
+                let mut i = span_start.max(min_code_byte);
                 while i < span_end {
                     let b = bytes[i];
                     if b.is_ascii_alphabetic() || b == b'_' {
@@ -875,13 +917,22 @@ impl WorkspaceIndex {
                                 | "to" | "as" | "src" | "usr" | "args" | "world" | "null" | "try"
                                 | "catch" | "throw" | "break" | "continue" | "goto" | "set"
                                 | "tmp" | "const" | "static" | "global" | "final" | "step"
+                                | "defined"
                         ) {
                             continue;
                         }
 
                         let mut tok: Option<(u32, u32)> = None;
 
-                        if let Some(m) = self.macros.get(ident) {
+                        if pp_macro_only {
+                            if let Some(m) = self.macros.get(ident) {
+                                let mut mods = MOD_READONLY;
+                                if m.is_builtin {
+                                    mods |= MOD_DEFAULT_LIB;
+                                }
+                                tok = Some((TOK_MACRO, mods));
+                            }
+                        } else if let Some(m) = self.macros.get(ident) {
                             let mut mods = MOD_READONLY;
                             if m.is_builtin {
                                 mods |= MOD_DEFAULT_LIB;
@@ -2338,5 +2389,72 @@ fn icon_state_string_at(line: &str, byte_col: usize) -> Option<String> {
         Some(val)
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod semantic_token_tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn semantic_tokens_skip_warn_error_messages_and_defined_operator() {
+        let dir = std::env::temp_dir().join(format!(
+            "dmrun-lsp-semtok-pp-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let dme = dir.join("test.dme");
+        let source = concat!(
+            "#define OPENDREAM 1\n",
+            "#if defined(OPENDREAM)\n",
+            "    #warn Remember to build TGUI.cmd with OPENDREAM \\\n",
+            "        and do run tgui-build.cmd in bin directory.\n",
+            "    #error OPENDREAM error in build.cmd\n",
+            "#endif // defined(OPENDREAM)\n",
+            "/world/proc/demo()\n",
+            "    var/x = OPENDREAM\n",
+        );
+        fs::write(&dme, source).unwrap();
+
+        let index = WorkspaceIndex::build(&dme, &[], &HashMap::new()).unwrap();
+        let res = index.semantic_tokens_full(&dme, &HashMap::new());
+        let data: Vec<u32> = res["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_u64().unwrap() as u32)
+            .collect();
+
+        // Decode delta-encoded LSP semantic tokens into (line, col, len, token_type).
+        let mut decoded = Vec::new();
+        let (mut line, mut col) = (0u32, 0u32);
+        for chunk in data.chunks_exact(5) {
+            line += chunk[0];
+            col = if chunk[0] == 0 { col + chunk[1] } else { chunk[1] };
+            decoded.push((line, col, chunk[2], chunk[3]));
+        }
+
+        // Lines 2, 3 (#warn + continuation), 4 (#error), and 5 (#endif) must emit ZERO tokens.
+        for &(tok_line, tok_col, tok_len, tok_type) in &decoded {
+            assert!(
+                !(2..=5).contains(&tok_line),
+                "unexpected semantic token on preprocessor line {tok_line} col {tok_col} len {tok_len} type {tok_type}"
+            );
+        }
+
+        // Line 1 (`#if defined(OPENDREAM)`): must highlight OPENDREAM as TOK_MACRO, never `defined` as TOK_METHOD.
+        let line1_tokens: Vec<_> = decoded.iter().copied().filter(|t| t.0 == 1).collect();
+        assert_eq!(line1_tokens.len(), 1, "expected only OPENDREAM on line 1: {line1_tokens:?}");
+        assert_eq!(line1_tokens[0].3, TOK_MACRO);
+
+        // Line 7 (`    var/x = OPENDREAM`): normal DM code still emits semantic tokens.
+        assert!(
+            decoded.iter().any(|t| t.0 == 7 && t.3 == TOK_MACRO),
+            "expected OPENDREAM macro token in normal DM code: {decoded:?}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

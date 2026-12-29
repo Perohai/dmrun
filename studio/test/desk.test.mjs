@@ -4,7 +4,7 @@ import { readFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 import { keyLabel, KEY_PRESETS, parseKeys, strongCommand } from "../src/desk/keys.ts";
-import { clampSize, defaultLayout, fitLayout, LIMITS, parseLayout } from "../src/desk/layout.ts";
+import { clampSize, defaultLayout, fitLayout, LIMITS, NARROW_RIGHT_FOLD, parseLayout } from "../src/desk/layout.ts";
 import { deskMessages } from "../src/desk/messages.ts";
 import { serverMessages } from "../src/desk/server-messages.ts";
 import { TabList, tabView, viewTab } from "../src/desk/tabs.ts";
@@ -45,6 +45,14 @@ test("a saved layout comes back and damaged values fall back to the default", ()
   assert.equal(odd.list, null);
   assert.equal(odd.leftTab, "types");
   assert.deepEqual(odd.sections, { b: true });
+
+  // Narrow viewports (< 768px) fold the right inspector dock by default unless explicitly saved open.
+  assert.equal(defaultLayout(NARROW_RIGHT_FOLD - 1).rightOpen, false);
+  assert.equal(defaultLayout(NARROW_RIGHT_FOLD).rightOpen, true);
+  assert.equal(parseLayout(null, 640).rightOpen, false);
+  assert.equal(parseLayout("", 768).rightOpen, true);
+  assert.equal(parseLayout('{"rightOpen":true}', 640).rightOpen, true);
+  assert.equal(parseLayout('{"rightOpen":false}', 1440).rightOpen, false);
 });
 
 test("docks shrink in a small window and keep their saved size", () => {

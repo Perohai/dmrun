@@ -303,6 +303,27 @@ await test("syntaxes/dm.tmLanguage.json compiles every regex and matches DM cons
   const macroRe = new RegExp(grammar.repository["string-macros"].patterns[0].match);
   assert.ok(macroRe.test("\\the "));
   assert.ok(macroRe.test("\\improper"));
+
+  // Preprocessor diagnostic messages (#warn / #error) capture the whole message so
+  // English words like `to`, `do`, `in` are never highlighted as DM control keywords.
+  const ppDiag = grammar.repository.preprocessor.patterns.find(
+    (p) => p.name === "meta.preprocessor.diagnostic.dm"
+  );
+  assert.ok(ppDiag, "grammar must isolate #warn/#error messages");
+  assert.equal(ppDiag.contentName, "string.unquoted.preprocessor.message.dm");
+  assert.ok(new RegExp(ppDiag.begin).test("\t#warn Remember to build TGUI in order."));
+  assert.ok(new RegExp(ppDiag.begin).test("#error Do not build in Dream Maker."));
+  assert.equal(new RegExp(ppDiag.end).test("plain message"), true);
+  assert.equal(new RegExp(ppDiag.end).test("continued line \\"), false);
+
+  const ppCondExpr = grammar.repository.preprocessor.patterns.find(
+    (p) => p.name === "meta.preprocessor.conditional.expr.dm"
+  );
+  assert.ok(ppCondExpr, "grammar must isolate #if/#elif conditional expressions");
+  assert.ok(
+    ppCondExpr.patterns.some((p) => p.name === "keyword.operator.defined.dm"),
+    "defined() inside #if/#elif must be highlighted as preprocessor operator"
+  );
   assert.ok(!macroRe.test("\\thefoo"));
 
   const includeRe = new RegExp(grammar.repository.preprocessor.patterns[0].match);
