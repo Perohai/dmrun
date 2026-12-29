@@ -885,7 +885,7 @@ impl OpacityGrid {
         }
         for c in t.contents.iter() {
             if let Some(o) = vm.obj(c) {
-                if self.obj_opaque(o) {
+                if o.loc == Some(turf) && self.obj_opaque(o) {
                     return super::grid::OPACITY_MOVABLE_BIT;
                 }
             }
@@ -1557,7 +1557,7 @@ fn sync_grid_opacity_rect_raw(
         };
         for cid in t.contents.iter() {
             if let Some(o) = objs.get(cid.0 as usize) {
-                if eval_obj_bool_var(o, sym::OPACITY, ty_cache) {
+                if o.loc == Some(tid) && eval_obj_bool_var(o, sym::OPACITY, ty_cache) {
                     bits |= super::grid::OPACITY_MOVABLE_BIT;
                     break;
                 }
@@ -2237,7 +2237,9 @@ impl Vm {
     }
 
     /// Separate turf opacity bitmask: `OPACITY_TURF_BIT` if the turf itself is opaque,
-    /// else `OPACITY_MOVABLE_BIT` if any movable in its contents is opaque, else `0`.
+    /// else `OPACITY_MOVABLE_BIT` if an opaque movable is anchored here, else `0`.
+    /// BYOND adds a multi-tile movable to every covered turf's contents for
+    /// collisions and range queries, but only its loc contributes opacity.
     #[inline]
     fn turf_opacity_bits(&self, turf: ObjId) -> u8 {
         let Some(t) = self.obj(turf) else { return 0 };
@@ -2245,7 +2247,7 @@ impl Vm {
             return super::grid::OPACITY_TURF_BIT;
         }
         if t.contents.iter().any(|c| {
-            self.obj(c).and_then(|o| o.vars.get_sym(sym::OPACITY)).is_some_and(Value::truthy)
+            self.obj(c).is_some_and(|o| o.loc == Some(turf) && o.vars.get_sym(sym::OPACITY).is_some_and(Value::truthy))
         }) {
             super::grid::OPACITY_MOVABLE_BIT
         } else {
@@ -8103,6 +8105,7 @@ mod view_delta_tests {
 /obj/door
     opacity = 1
     density = 1
+    bound_height = 64
 /world/New()
     ..()
     new /turf/wall(locate(3, 4, 1))
@@ -8126,6 +8129,16 @@ mod view_delta_tests {
         // Floor with closed door at (18, 4) -> bit 1 (movable), clear turf bit 0.
         assert_eq!(vm.grid.opacity_at((18, 4, 1)), super::super::grid::OPACITY_MOVABLE_BIT);
         assert_eq!(vm.grid.density_at((18, 4, 1)), super::super::grid::DENSITY_MOVABLE_BIT);
+        // The second tile participates in collisions but must not block the
+        // view of the door itself when approached from the north.
+        let extra = *vm.grid.get(&(18, 5, 1)).unwrap();
+        let mut occlusion = super::OpacityGrid::default();
+        assert!(vm.opaque_turf(door_turf));
+        assert!(!vm.opaque_turf(extra));
+        assert_ne!(occlusion.turf_opacity_bits(&vm, door_turf), 0);
+        assert_eq!(occlusion.turf_opacity_bits(&vm, extra), 0);
+        assert_eq!(vm.grid.opacity_at((18, 5, 1)), 0);
+        assert_eq!(vm.grid.density_at((18, 5, 1)), super::super::grid::DENSITY_MOVABLE_BIT);
         // Open floor at (5, 4) -> 0.
         assert_eq!(vm.grid.opacity_at((5, 4, 1)), 0);
         assert!(vm.grid.any_opaque_in_row(1, 4, 1..21));
