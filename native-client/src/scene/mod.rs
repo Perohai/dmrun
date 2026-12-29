@@ -15,12 +15,15 @@ pub use animate_state::{
     protocol_slice_to_core, protocol_tracks_to_core, sample_app_at, sample_core_tracks_for_app,
     sample_filter_at, sampled_color_to_wire,
 };
-pub use assets::{AssetManager, DecodedSpriteSheet, RscManifest, rsc_manifest_path_hash};
+pub use assets::{
+    AssetManager, DecodedSpriteSheet, HitTestSheet, HitTestSpriteSheet, RscManifest, SpriteHitMask,
+    rsc_manifest_path_hash,
+};
 pub use camera::{
     CameraFollow, FOG_POLAR_BINS, FOG_POLAR_H, FOG_POLAR_W, FogGrid, HitResult, StepGlide,
     ViewportConfig, ZoomMode, build_fog_grid, build_fog_polar_map,
     build_hit_test_ops, build_hit_test_ops_animated, build_hit_test_ops_with_anim,
-    compute_stage_present_rect, departing_view_edge, hit_test,
+    compute_stage_present_rect, departing_view_edge, hit_test, hit_test_with_sheet,
 };
 pub use color::{
     COLOR_IDENTITY, ColorMatrix, apply_color_chain_rgba, apply_color_matrix_rgba,

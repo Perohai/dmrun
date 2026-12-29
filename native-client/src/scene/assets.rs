@@ -36,6 +36,10 @@ const MAX_ASSET_DISK_CACHE_BYTES: u64 = 512 * 1024 * 1024;
 pub const DEFAULT_ASSET_RAM_BYTES: usize = 128 * 1024 * 1024;
 /// Tighter decoded-RGBA RAM budget for `GpuMemoryTier::Low` devices (`64 MiB`).
 pub const LOW_VRAM_ASSET_RAM_BYTES: usize = 64 * 1024 * 1024;
+/// Default RAM budget for compact 1-bit alpha hit-test masks retained after RGBA eviction (`16 MiB`).
+pub const DEFAULT_HIT_MASK_RAM_BYTES: usize = 16 * 1024 * 1024;
+/// Tighter 1-bit hit-test mask RAM budget for `GpuMemoryTier::Low` devices (`8 MiB`).
+pub const LOW_VRAM_HIT_MASK_RAM_BYTES: usize = 8 * 1024 * 1024;
 /// Upper bound on any single file stored in disk cache (64 MiB).
 const MAX_SINGLE_DISK_CACHE_FILE_BYTES: usize = 64 * 1024 * 1024;
 /// Cumulative newly written bytes before triggering another background prune pass.
@@ -671,6 +675,196 @@ pub struct DecodedSpriteSheet {
     pub meta: DmiMetadata,
 }
 
+/// Compact 1-bit alpha hit-test mask + DMI metadata retained after a decoded RGBA8 sprite sheet
+/// (e.g. a 4800×4320 fullscreen HUD sheet = 79 MiB RGBA8 -> ~2.47 MiB mask) is evicted from CPU
+/// RAM under budget pressure while remaining resident in the GPU Mega-Atlas.
+#[derive(Debug, Clone)]
+pub struct SpriteHitMask {
+    pub path: String,
+    pub width: u32,
+    pub height: u32,
+    pub meta: DmiMetadata,
+    alpha_bits: Vec<u64>,
+}
+
+impl SpriteHitMask {
+    pub fn from_sheet(sheet: &DecodedSpriteSheet) -> Self {
+        let pixel_count = (sheet.width as usize).saturating_mul(sheet.height as usize);
+        let avail_pixels = sheet.rgba.len() / 4;
+        let n = pixel_count.min(avail_pixels);
+        let words = n.div_ceil(64);
+        let mut alpha_bits = vec![0u64; words];
+        let mut i = 0usize;
+        while i < n {
+            let word_idx = i >> 6;
+            let end = (i + 64).min(n);
+            let mut word = 0u64;
+            let mut bit = 0u32;
+            while i < end {
+                if sheet.rgba[i * 4 + 3] > 0 {
+                    word |= 1u64 << bit;
+                }
+                bit += 1;
+                i += 1;
+            }
+            alpha_bits[word_idx] = word;
+        }
+        Self {
+            path: sheet.path.clone(),
+            width: sheet.width,
+            height: sheet.height,
+            meta: sheet.meta.clone(),
+            alpha_bits,
+        }
+    }
+
+    #[inline]
+    pub fn byte_len(&self) -> usize {
+        self.alpha_bits
+            .len()
+            .saturating_mul(std::mem::size_of::<u64>())
+    }
+
+    #[inline]
+    pub fn pixel_opaque(&self, x: u32, y: u32) -> bool {
+        if x >= self.width || y >= self.height {
+            return false;
+        }
+        let idx = (y as usize)
+            .saturating_mul(self.width as usize)
+            .saturating_add(x as usize);
+        let word_idx = idx >> 6;
+        let bit = idx & 63;
+        self.alpha_bits
+            .get(word_idx)
+            .is_some_and(|w| (w & (1u64 << bit)) != 0)
+    }
+}
+
+/// Sheet interface consumed by `hit_test` / `HitTestCache::hit_test` so hit-testing can sample
+/// either a full decoded RGBA8 sheet or an eviction-retained 1-bit `SpriteHitMask`.
+pub trait HitTestSpriteSheet {
+    fn meta(&self) -> &DmiMetadata;
+    fn sheet_width(&self) -> u32;
+    fn sheet_height(&self) -> u32;
+    fn sample_rgba(&self, x: u32, y: u32) -> Option<[u8; 4]>;
+}
+
+impl HitTestSpriteSheet for DecodedSpriteSheet {
+    #[inline]
+    fn meta(&self) -> &DmiMetadata {
+        &self.meta
+    }
+    #[inline]
+    fn sheet_width(&self) -> u32 {
+        self.width
+    }
+    #[inline]
+    fn sheet_height(&self) -> u32 {
+        self.height
+    }
+    #[inline]
+    fn sample_rgba(&self, x: u32, y: u32) -> Option<[u8; 4]> {
+        if x >= self.width || y >= self.height {
+            return None;
+        }
+        let idx = ((y as usize) * (self.width as usize) + (x as usize)) * 4;
+        if idx + 3 < self.rgba.len() {
+            Some([
+                self.rgba[idx],
+                self.rgba[idx + 1],
+                self.rgba[idx + 2],
+                self.rgba[idx + 3],
+            ])
+        } else {
+            None
+        }
+    }
+}
+
+impl HitTestSpriteSheet for SpriteHitMask {
+    #[inline]
+    fn meta(&self) -> &DmiMetadata {
+        &self.meta
+    }
+    #[inline]
+    fn sheet_width(&self) -> u32 {
+        self.width
+    }
+    #[inline]
+    fn sheet_height(&self) -> u32 {
+        self.height
+    }
+    #[inline]
+    fn sample_rgba(&self, x: u32, y: u32) -> Option<[u8; 4]> {
+        if x >= self.width || y >= self.height {
+            return None;
+        }
+        Some(if self.pixel_opaque(x, y) {
+            [255, 255, 255, 255]
+        } else {
+            [0, 0, 0, 0]
+        })
+    }
+}
+
+impl<T: HitTestSpriteSheet> HitTestSpriteSheet for Arc<T> {
+    #[inline]
+    fn meta(&self) -> &DmiMetadata {
+        (**self).meta()
+    }
+    #[inline]
+    fn sheet_width(&self) -> u32 {
+        (**self).sheet_width()
+    }
+    #[inline]
+    fn sheet_height(&self) -> u32 {
+        (**self).sheet_height()
+    }
+    #[inline]
+    fn sample_rgba(&self, x: u32, y: u32) -> Option<[u8; 4]> {
+        (**self).sample_rgba(x, y)
+    }
+}
+
+/// Handle returned by `AssetManager::get_hit_sheet_or_request`.
+#[derive(Debug, Clone)]
+pub enum HitTestSheet {
+    Full(Arc<DecodedSpriteSheet>),
+    Mask(Arc<SpriteHitMask>),
+}
+
+impl HitTestSpriteSheet for HitTestSheet {
+    #[inline]
+    fn meta(&self) -> &DmiMetadata {
+        match self {
+            Self::Full(s) => s.meta(),
+            Self::Mask(m) => m.meta(),
+        }
+    }
+    #[inline]
+    fn sheet_width(&self) -> u32 {
+        match self {
+            Self::Full(s) => s.sheet_width(),
+            Self::Mask(m) => m.sheet_width(),
+        }
+    }
+    #[inline]
+    fn sheet_height(&self) -> u32 {
+        match self {
+            Self::Full(s) => s.sheet_height(),
+            Self::Mask(m) => m.sheet_height(),
+        }
+    }
+    #[inline]
+    fn sample_rgba(&self, x: u32, y: u32) -> Option<[u8; 4]> {
+        match self {
+            Self::Full(s) => s.sample_rgba(x, y),
+            Self::Mask(m) => m.sample_rgba(x, y),
+        }
+    }
+}
+
 /// Game font resource discovered from `/skin` (`skin.fonts` + `@font-face` rules).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FontFetchSpec {
@@ -714,6 +908,10 @@ struct AssetCacheInner {
     sheets: LruCache<String, (Arc<DecodedSpriteSheet>, SheetCacheMeta, AtomicBool)>,
     sheets_bytes: usize,
     max_ram_bytes: usize,
+    hit_masks: LruCache<String, (Arc<SpriteHitMask>, AtomicBool)>,
+    hit_masks_bytes: usize,
+    max_hit_mask_bytes: usize,
+    cache_epoch: u64,
     in_flight: HashSet<String>,
     failed: HashMap<String, FailedAsset>,
     rsc_manifest: Option<Arc<RscManifest>>,
@@ -742,10 +940,60 @@ impl AssetCacheInner {
             removed.push(sheet);
         }
         self.sheets_bytes = 0;
+        self.hit_masks.clear();
+        self.hit_masks_bytes = 0;
+        self.cache_epoch = self.cache_epoch.wrapping_add(1);
         removed
     }
 
+    fn pop_hit_mask(&mut self, key: &str) -> bool {
+        if let Some((removed, _)) = self.hit_masks.pop(key) {
+            self.hit_masks_bytes = self.hit_masks_bytes.saturating_sub(removed.byte_len());
+            true
+        } else {
+            false
+        }
+    }
+
+    fn put_hit_mask(&mut self, key: String, mask: Arc<SpriteHitMask>) {
+        if self.sheets.contains(&key) || self.in_flight.contains(&key) {
+            return;
+        }
+        let added = mask.byte_len();
+        if added > self.max_hit_mask_bytes {
+            return;
+        }
+        self.pop_hit_mask(&key);
+        if self.hit_masks.len() == self.hit_masks.cap().get() {
+            self.evict_cold_hit_mask();
+        }
+        self.hit_masks.put(key, (mask, AtomicBool::new(false)));
+        self.hit_masks_bytes = self.hit_masks_bytes.saturating_add(added);
+        self.evict_hit_masks_to_budget();
+    }
+
+    fn evict_cold_hit_mask(&mut self) -> bool {
+        while let Some((key, (mask, mut touched))) = self.hit_masks.pop_lru() {
+            if !*touched.get_mut() {
+                self.hit_masks_bytes = self.hit_masks_bytes.saturating_sub(mask.byte_len());
+                return true;
+            }
+            *touched.get_mut() = false;
+            self.hit_masks.put(key, (mask, touched));
+        }
+        false
+    }
+
+    fn evict_hit_masks_to_budget(&mut self) {
+        while self.hit_masks_bytes > self.max_hit_mask_bytes && self.hit_masks.len() > 1 {
+            if !self.evict_cold_hit_mask() {
+                break;
+            }
+        }
+    }
+
     fn pop_sheet(&mut self, key: &str) -> Option<Arc<DecodedSpriteSheet>> {
+        self.pop_hit_mask(key);
         if let Some((removed, _, _)) = self.sheets.pop(key) {
             self.sheets_bytes = self.sheets_bytes.saturating_sub(removed.rgba.len());
             Some(removed)
@@ -809,6 +1057,33 @@ impl AssetCacheInner {
                 break;
             }
         }
+    }
+}
+
+/// Build compact 1-bit `SpriteHitMask`s strictly outside `AssetCacheInner`'s write lock and
+/// stash them back into `hit_masks` if no invalidation/reload occurred in the meantime.
+fn stash_evicted_hit_masks(
+    inner: &Arc<RwLock<AssetCacheInner>>,
+    expected_epoch: u64,
+    evicted: &[Arc<DecodedSpriteSheet>],
+) {
+    if evicted.is_empty() {
+        return;
+    }
+    let masks: Vec<(String, Arc<SpriteHitMask>)> = evicted
+        .iter()
+        .filter(|s| !s.path.is_empty() && s.width > 0 && s.height > 0 && !s.rgba.is_empty())
+        .map(|s| (s.path.clone(), Arc::new(SpriteHitMask::from_sheet(s))))
+        .collect();
+    if masks.is_empty() {
+        return;
+    }
+    let mut guard = inner.write();
+    if guard.cache_epoch != expected_epoch {
+        return;
+    }
+    for (key, mask) in masks {
+        guard.put_hit_mask(key, mask);
     }
 }
 
@@ -993,6 +1268,10 @@ impl AssetManager {
                 sheets: LruCache::new(cap),
                 sheets_bytes: 0,
                 max_ram_bytes: DEFAULT_ASSET_RAM_BYTES,
+                hit_masks: LruCache::new(NonZeroUsize::new(2048).expect("non-zero hit mask cap")),
+                hit_masks_bytes: 0,
+                max_hit_mask_bytes: DEFAULT_HIT_MASK_RAM_BYTES,
+                cache_epoch: 0,
                 in_flight: HashSet::new(),
                 failed: HashMap::new(),
                 rsc_manifest: None,
@@ -1289,9 +1568,13 @@ impl AssetManager {
                 if let Some(s) = guard.pop_sheet(raw) {
                     dropped_sheets.push(s);
                     changed = true;
+                } else if guard.pop_hit_mask(raw) {
+                    changed = true;
                 }
                 if let Some(s) = guard.pop_sheet(&norm) {
                     dropped_sheets.push(s);
+                    changed = true;
+                } else if guard.pop_hit_mask(&norm) {
                     changed = true;
                 }
                 guard.in_flight.remove(raw);
@@ -1313,6 +1596,7 @@ impl AssetManager {
                 }
             }
             if changed {
+                guard.cache_epoch = guard.cache_epoch.wrapping_add(1);
                 self.invalidation_generation.fetch_add(1, Ordering::AcqRel);
                 self.revision.fetch_add(1, Ordering::Relaxed);
             }
@@ -1397,6 +1681,7 @@ impl AssetManager {
             }
 
             if !stale_paths.is_empty() || !stale_fonts.is_empty() {
+                guard.cache_epoch = guard.cache_epoch.wrapping_add(1);
                 self.invalidation_generation.fetch_add(1, Ordering::AcqRel);
                 self.revision.fetch_add(1, Ordering::Relaxed);
             }
@@ -1461,6 +1746,7 @@ impl AssetManager {
             let dropped = guard.pop_sheet(path);
             guard.failed.remove(path);
             guard.in_flight.insert(path.to_string());
+            guard.cache_epoch = guard.cache_epoch.wrapping_add(1);
             self.invalidation_generation.fetch_add(1, Ordering::AcqRel);
             self.revision.fetch_add(1, Ordering::Relaxed);
             (dropped, guard.attached_http_base.clone())
@@ -1509,14 +1795,22 @@ impl AssetManager {
     }
 
     /// Configure the decoded-RGBA sprite sheet RAM budget in bytes (immediately trimming LRU
-    /// entries if current residency exceeds the new cap).
+    /// entries if current residency exceeds the new cap, while preserving compact 1-bit hit masks).
     pub fn set_ram_budget_bytes(&self, max_bytes: usize) {
         let mut evicted = Vec::new();
-        {
+        let epoch = {
             let mut guard = self.inner.write();
             guard.max_ram_bytes = max_bytes.max(4 * 1024 * 1024);
+            guard.max_hit_mask_bytes = if guard.max_ram_bytes <= LOW_VRAM_ASSET_RAM_BYTES {
+                LOW_VRAM_HIT_MASK_RAM_BYTES
+            } else {
+                DEFAULT_HIT_MASK_RAM_BYTES
+            };
+            guard.evict_hit_masks_to_budget();
             guard.evict_to_ram_budget(&mut evicted);
-        }
+            guard.cache_epoch
+        };
+        stash_evicted_hit_masks(&self.inner, epoch, &evicted);
         drop(evicted);
     }
 
@@ -1527,6 +1821,33 @@ impl AssetManager {
 
     pub fn revision(&self) -> u64 {
         self.revision.load(Ordering::Relaxed)
+    }
+
+    /// Look up a sprite sheet or compact 1-bit hit-test mask for pointer hit-testing.
+    ///
+    /// Returns `HitTestSheet::Full` when the RGBA8 sheet is resident in CPU RAM, falls back to
+    /// `HitTestSheet::Mask` when the RGBA8 buffer was evicted under RAM pressure (avoiding 79 MiB
+    /// disk-reload thrashing and click-through on fullscreen HUD sheets), and only triggers an
+    /// asynchronous fetch when neither representation is cached.
+    pub fn get_hit_sheet_or_request(&self, path: &str) -> Option<HitTestSheet> {
+        if path.is_empty() {
+            return None;
+        }
+        {
+            let guard = self.inner.read();
+            if let Some((sheet, _, touched)) = guard.sheets.peek(path) {
+                touched.store(true, Ordering::Relaxed);
+                return Some(HitTestSheet::Full(Arc::clone(sheet)));
+            }
+            if let Some((mask, touched)) = guard.hit_masks.peek(path) {
+                touched.store(true, Ordering::Relaxed);
+                return Some(HitTestSheet::Mask(Arc::clone(mask)));
+            }
+            if guard.in_flight.contains(path) {
+                return None;
+            }
+        }
+        self.get_or_request(path).map(HitTestSheet::Full)
     }
 
     /// Look up a decoded sprite sheet immediately; if absent, enqueue an async fetch
@@ -1654,7 +1975,7 @@ impl AssetManager {
     /// Directly insert a pre-decoded sheet (for embedded icons or unit tests).
     pub fn insert_sheet(&self, sheet: DecodedSpriteSheet) {
         let mut evicted = Vec::new();
-        {
+        let epoch = {
             let mut guard = self.inner.write();
             guard.in_flight.remove(&sheet.path);
             guard.failed.remove(&sheet.path);
@@ -1666,7 +1987,9 @@ impl AssetManager {
                 &mut evicted,
             );
             self.revision.fetch_add(1, Ordering::Relaxed);
-        }
+            guard.cache_epoch
+        };
+        stash_evicted_hit_masks(&self.inner, epoch, &evicted);
         drop(evicted);
     }
 
@@ -2002,7 +2325,7 @@ fn load_batch_from_disk_blocking(
 
     if !decoded_hits.is_empty() {
         let mut evicted = Vec::new();
-        {
+        let epoch = {
             let mut guard = inner.write();
             if guard.attached_http_base.as_deref() == Some(endpoint.http_base.as_str()) {
                 for (path, sheet, cached_ver) in decoded_hits {
@@ -2022,8 +2345,11 @@ fn load_batch_from_disk_blocking(
                 guard.evict_to_ram_budget(&mut evicted);
                 revision.fetch_add(1, Ordering::Relaxed);
             }
-        }
-        // Drop evicted RGBA buffers outside the write lock so render-thread readers never stall.
+            guard.cache_epoch
+        };
+        // Compress evicted RGBA sheets into 1-bit hit masks and drop RGBA buffers strictly
+        // outside the write lock so render-thread readers never stall.
+        stash_evicted_hit_masks(inner, epoch, &evicted);
         drop(evicted);
     }
 
@@ -2124,7 +2450,7 @@ fn load_batch_http_blocking(
     //    and bump `revision` ONCE so GPU uploads start immediately without waiting on disk writes.
     let mut evicted = Vec::new();
     let mut persist_vers: Vec<Option<u64>> = Vec::with_capacity(to_persist.len());
-    {
+    let epoch = {
         let mut guard = inner.write();
         if guard.attached_http_base.as_deref() == Some(endpoint.http_base.as_str()) {
             let any_loaded = !loaded.is_empty();
@@ -2161,8 +2487,10 @@ fn load_batch_http_blocking(
         } else {
             to_persist.clear();
         }
-    }
-    // Drop evicted decoded RGBA buffers strictly outside the write lock.
+        guard.cache_epoch
+    };
+    // Preserve compact 1-bit hit masks and drop evicted RGBA buffers strictly outside the lock.
+    stash_evicted_hit_masks(inner, epoch, &evicted);
     drop(evicted);
 
     // 4. Offload persistent disk cache writes off the decode critical path onto the bounded
@@ -2937,4 +3265,79 @@ fn stale_disk_dmi_self_heals_via_manifest_and_missing_state_refresh() {
     assert_eq!(http_hits.load(Ordering::SeqCst), 2);
     let _ = fs::remove_dir_all(cache_dir1);
     let _ = fs::remove_dir_all(cache_dir2);
+}
+
+#[test]
+fn evicted_sheet_retains_compact_hit_mask_until_invalidated() {
+    let mgr = AssetManager::with_disk_cache_dir(32, None, 0);
+    // Insert a 480x480 HUD sheet (~900 KiB) plus 10 filler sheets (~512 KiB each = 5.1 MiB)
+    // so reducing the RAM budget to 4 MiB evicts the oldest HUD sheet from CPU RGBA RAM.
+    let mut hud_rgba = vec![0u8; 480 * 480 * 4];
+    for y in 0..480usize {
+        for x in 0..480usize {
+            // Leave a transparent notch at top-left (0, 0) and make the rest opaque.
+            let alpha = if x == 0 && y == 0 { 0 } else { 1 };
+            let idx = (y * 480 + x) * 4;
+            hud_rgba[idx + 3] = alpha;
+        }
+    }
+    let hud_path = "icons/hud/screen_full.dmi";
+    mgr.insert_sheet(DecodedSpriteSheet {
+        path: hud_path.into(),
+        width: 480,
+        height: 480,
+        rgba: hud_rgba,
+        meta: DmiMetadata {
+            version: "4.0".into(),
+            width: 480,
+            height: 480,
+            states: Default::default(),
+            total_frames: 1,
+        },
+    });
+    for i in 0..10 {
+        mgr.insert_sheet(DecodedSpriteSheet {
+            path: format!("icons/filler_{i}.dmi"),
+            width: 384,
+            height: 384,
+            rgba: vec![255u8; 384 * 384 * 4],
+            meta: DmiMetadata {
+                version: "4.0".into(),
+                width: 32,
+                height: 32,
+                states: Default::default(),
+                total_frames: 1,
+            },
+        });
+    }
+
+    // Trigger RAM budget eviction (minimum clamp is 4 MiB).
+    mgr.set_ram_budget_bytes(4 * 1024 * 1024);
+
+    // Full RGBA sheet is evicted from `sheets`, yet `get_hit_sheet_or_request` still serves
+    // the compact 1-bit `SpriteHitMask` without triggering a re-fetch!
+    assert!(
+        mgr.inner.read().sheets.peek(hud_path).is_none(),
+        "HUD RGBA sheet should have been evicted from CPU RAM"
+    );
+    let hit = mgr
+        .get_hit_sheet_or_request(hud_path)
+        .expect("evicted HUD sheet must stay hit-testable via SpriteHitMask");
+    match &hit {
+        HitTestSheet::Mask(mask) => {
+            assert_eq!((mask.meta.width, mask.meta.height), (480, 480));
+            assert!(!mask.pixel_opaque(0, 0));
+            assert!(mask.pixel_opaque(240, 240));
+            assert!(mask.byte_len() < 32 * 1024, "1-bit mask should be ~28.8 KiB");
+        }
+        HitTestSheet::Full(_) => panic!("expected compact Mask fallback after RGBA eviction"),
+    }
+    assert!(
+        !mgr.inner.read().in_flight.contains(hud_path),
+        "hit mask fallback must not trigger redundant re-fetch thrashing"
+    );
+
+    // Explicit invalidation clears the retained hit mask cleanly.
+    mgr.invalidate_paths(&[hud_path.to_string()]);
+    assert!(mgr.inner.read().hit_masks.peek(hud_path).is_none());
 }

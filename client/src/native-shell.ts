@@ -460,22 +460,43 @@ export function defaultSplurtChatState(): string {
   });
 }
 
-/** Sanitize stored TGUI window geometry so corrupt storage never traps windows offscreen. */
-export function sanitizeTguiStorageValue(raw: string, vw = Math.max(320, globalThis.innerWidth || 1280), vh = Math.max(240, globalThis.innerHeight || 720)): string {
+/** Compute the top inset reserved for the visible `#game-titlebar` in native desktop mode. */
+export function computeTitlebarTopInset(
+  fullscreen: boolean,
+  frameless: boolean,
+  measuredHeight: number,
+  viewportHeight: number,
+  fallbackHeight = 30,
+): number {
+  if (fullscreen || !frameless) return 0;
+  const raw = Number.isFinite(measuredHeight) && measuredHeight > 0 ? measuredHeight : fallbackHeight;
+  const maxTop = Math.max(0, (Number.isFinite(viewportHeight) && viewportHeight > 0 ? viewportHeight : 720) - 40);
+  return Math.ceil(Math.min(Math.max(0, raw), maxTop));
+}
+
+/** Sanitize stored TGUI window geometry so corrupt storage never traps windows offscreen or behind the titlebar. */
+export function sanitizeTguiStorageValue(
+  raw: string,
+  vw = Math.max(320, globalThis.innerWidth || 1280),
+  vh = Math.max(240, globalThis.innerHeight || 720),
+  top = 0,
+): string {
   try {
     const parsed = JSON.parse(raw);
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return raw;
     const obj = parsed as { pos?: unknown; size?: unknown };
     if (!Array.isArray(obj.pos) && !Array.isArray(obj.size)) return raw;
+    const safeTop = Math.max(0, Math.min(Math.max(0, vh - 80), Number.isFinite(top) ? Math.ceil(top) : 0));
+    const availH = Math.max(80, vh - safeTop);
     let changed = false;
     let sw = 400;
     let sh = 400;
     if (Array.isArray(obj.size) && obj.size.length >= 2) {
       const w = Number(obj.size[0]);
       const h = Number(obj.size[1]);
-      if (!Number.isFinite(w) || !Number.isFinite(h) || w < 120 || h < 80 || w > vw || h > vh) {
+      if (!Number.isFinite(w) || !Number.isFinite(h) || w < 120 || h < 80 || w > vw || h > availH) {
         sw = Math.min(vw, Math.max(150, Number.isFinite(w) ? w : 400));
-        sh = Math.min(vh, Math.max(100, Number.isFinite(h) ? h : 400));
+        sh = Math.min(availH, Math.max(100, Number.isFinite(h) ? h : 400));
         obj.size = [Math.round(sw), Math.round(sh)];
         changed = true;
       } else {
@@ -487,11 +508,14 @@ export function sanitizeTguiStorageValue(raw: string, vw = Math.max(320, globalT
       const x = Number(obj.pos[0]);
       const y = Number(obj.pos[1]);
       if (!Number.isFinite(x) || !Number.isFinite(y) || Math.abs(x) > 10000 || Math.abs(y) > 10000) {
-        obj.pos = [Math.round(Math.max(0, (vw - sw) / 2)), Math.round(Math.max(0, (vh - sh) / 2))];
+        obj.pos = [
+          Math.round(Math.max(0, (vw - sw) / 2)),
+          Math.round(safeTop + Math.max(0, (availH - sh) / 2)),
+        ];
         changed = true;
       } else {
         const cx = Math.max(0, Math.min(Math.max(0, vw - sw), x));
-        const cy = Math.max(0, Math.min(Math.max(0, vh - sh), y));
+        const cy = Math.max(safeTop, Math.min(Math.max(safeTop, vh - sh), y));
         if (cx !== x || cy !== y) {
           obj.pos = [Math.round(cx), Math.round(cy)];
           changed = true;
@@ -797,6 +821,7 @@ export class NativeShell extends InGameShellController {
     this.setupStageInput();
     this.setupIframeBridge();
     this.setupResizeObservers();
+    this.fitWindows();
     this.refreshInputMode();
 
     if (this.bridge && options.autoConnect !== false) {
@@ -2471,6 +2496,7 @@ export class NativeShell extends InGameShellController {
     this.renderFullscreenButton();
     this.send({ t: 'native_action', action: 'fullscreen' });
     this.reportStageRect(true);
+    if (this.mode === 'ingame') this.fitWindows();
   }
 
   private setupHeaderControls(): void {
@@ -3423,11 +3449,22 @@ export class NativeShell extends InGameShellController {
 
   // ---------- Browser windows, overlays, docked panels ----------
 
+  private titlebarTopInset(viewportHeight = this.win.innerHeight || 720): number {
+    const titlebar = this.maybeEl('game-titlebar');
+    if (!titlebar) return 0;
+    const measured = typeof titlebar.getBoundingClientRect === 'function'
+      ? titlebar.getBoundingClientRect().height
+      : 0;
+    return computeTitlebarTopInset(this.fullscreen, this.windowFrameless, measured, viewportHeight);
+  }
+
   private fitWindows(): void {
+    const width = this.win.innerWidth || 1280;
+    const height = this.win.innerHeight || 720;
     this.floating.setViewport({
-      width: this.win.innerWidth || 1280,
-      height: this.win.innerHeight || 720,
-      top: 0,
+      width,
+      height,
+      top: this.titlebarTopInset(height),
     });
   }
 
@@ -3459,6 +3496,7 @@ export class NativeShell extends InGameShellController {
     const rawKey = String(st.key ?? '');
     const vw = Math.max(320, this.win.innerWidth || 1280);
     const vh = Math.max(240, this.win.innerHeight || 720);
+    const top = this.titlebarTopInset(vh);
     if (st.op === 'get') {
       let v: string | null = this.hubStore.get(rawKey) ?? null;
       if (v !== null && isCorruptedTguiGeometry(v)) {
@@ -3469,10 +3507,10 @@ export class NativeShell extends InGameShellController {
       if (v === null && rawKey.endsWith('chat-state')) {
         return defaultSplurtChatState();
       }
-      return v === null ? null : sanitizeTguiStorageValue(v, vw, vh);
+      return v === null ? null : sanitizeTguiStorageValue(v, vw, vh, top);
     }
     if (st.op === 'set') {
-      const sanitized = sanitizeTguiStorageValue(String(st.value ?? ''), vw, vh);
+      const sanitized = sanitizeTguiStorageValue(String(st.value ?? ''), vw, vh, top);
       this.hubStore.set(rawKey, sanitized);
       this.send({ t: 'storage_set', key: rawKey, value: sanitized });
       return null;

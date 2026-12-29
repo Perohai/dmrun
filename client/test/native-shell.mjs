@@ -7,6 +7,7 @@ import { JSDOM } from 'jsdom';
 import { NativeBridge, bridgeWsUrl, readBridgeToken } from '../dist/native-bridge.js';
 import {
   NativeShell,
+  computeTitlebarTopInset,
   defaultSplurtChatState,
   isCorruptedTguiGeometry,
   sanitizeTguiStorageValue,
@@ -2934,4 +2935,40 @@ test('stage_focus sends restoreIme:true for #cmd, TGUI/tgui_say iframes, and tex
   );
   // Clean up modal
   document.querySelector('.modal')?.remove();
+});
+
+test('fb-332: native frameless titlebar inset prevents tall TGUI windows from hiding under #game-titlebar', (t) => {
+  assert.equal(computeTitlebarTopInset(false, true, 30, 900), 30);
+  assert.equal(computeTitlebarTopInset(false, true, 0, 900), 30);
+  assert.equal(computeTitlebarTopInset(true, true, 30, 900), 0);
+  assert.equal(computeTitlebarTopInset(false, false, 30, 900), 0);
+
+  // Stored geometry with y=0 and height=860 on an 840px viewport clamps below the 30px titlebar.
+  const sanitized = JSON.parse(
+    sanitizeTguiStorageValue('{"pos":[100,0],"size":[650,860]}', 1280, 840, 30),
+  );
+  assert.deepEqual(sanitized, { pos: [100, 30], size: [650, 810] });
+
+  const { shell, frameMessages } = createHarness(t);
+  shell.handleHostMessage({ t: 'native_mode', mode: 'ingame' });
+  shell.handleHostMessage({ t: 'window_state', maximized: false, fullscreen: false, frameless: true });
+  shell.handleHostMessage({ t: 'skin', skin: NOVA_SKIN });
+  shell.handleHostMessage({ t: 'winclone', src: 'tgui_window', id: 'tgui-opfor' });
+  shell.handleHostMessage({ t: 'browse', options: 'window=tgui-opfor;file=tgui.html', html: '<html><body>OPFOR</body></html>' });
+  shell.handleHostMessage({ t: 'winset', control: 'tgui-opfor', params: 'is-visible=true;pos=100,0;size=650x860' });
+
+  const win = shell.windows.get('tgui-opfor');
+  assert.ok(win);
+  const bounds = shell.floating.getBounds('tgui-opfor');
+  assert.ok(bounds);
+  assert.equal(bounds.y, 30, 'tall window must start at y=30 below #game-titlebar in windowed frameless mode');
+  assert.equal(bounds.height, 720 - 30, 'tall window height must fit within viewport minus #game-titlebar');
+
+  // Entering fullscreen hides #game-titlebar and reclaims y=0..720.
+  shell.handleHostMessage({ t: 'window_state', maximized: false, fullscreen: true, frameless: true });
+  const fsBounds = shell.floating.getBounds('tgui-opfor');
+  assert.ok(fsBounds);
+  assert.equal(fsBounds.y, 0);
+  assert.equal(fsBounds.height, 720);
+  assert.ok(frameMessages.get(win.frame)?.some((m) => m.dmrunBox && m.dmrunBox.top === 30));
 });

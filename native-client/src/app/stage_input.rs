@@ -32,10 +32,18 @@ pub(super) struct ActiveStageButton {
 }
 
 #[derive(Debug, Clone)]
+pub(super) struct PendingMouseMove {
+    pub(super) dedup_pos: (u64, i32, i32),
+    pub(super) is_hud: bool,
+    pub(super) packet: ClientPacket,
+}
+
+#[derive(Debug, Clone)]
 pub(super) struct StagePointerState {
     pub(super) hover_id: u64,
     pub(super) last_move_send_ms: f64,
     pub(super) last_move_sent: Option<(u64, i32, i32)>,
+    pub(super) pending_move: Option<PendingMouseMove>,
     pub(super) active_button: Option<ActiveStageButton>,
     pub(super) drag_ghost: Option<crate::scene::flatten::DragGhostState>,
     pub(super) popup_press: bool,
@@ -74,6 +82,69 @@ impl StagePointerState {
         }
         self.last_move_send_ms = now_ms;
         self.last_move_sent = Some(pos);
+        true
+    }
+
+    /// Emit `ClientPacket::MouseMove` immediately when outside the pacing window, or record the
+    /// latest cursor position so `flush_pending_mouse_move` delivers the final resting sample
+    /// once the 50 ms (HUD) / 100 ms (world) interval elapses.
+    pub(super) fn queue_or_send_mouse_move(
+        &mut self,
+        id: u64,
+        key_x: i32,
+        key_y: i32,
+        is_hud: bool,
+        now_ms: f64,
+        packet: ClientPacket,
+        actions: &mut Vec<WorkspaceAction>,
+    ) {
+        if id == 0 {
+            self.pending_move = None;
+            return;
+        }
+        let pos = (id, key_x, key_y);
+        if self.last_move_sent == Some(pos) {
+            self.pending_move = None;
+            return;
+        }
+        if self.should_send_mouse_move(id, key_x, key_y, is_hud, now_ms) {
+            self.pending_move = None;
+            actions.push(WorkspaceAction::SendPacket(packet));
+        } else {
+            self.pending_move = Some(PendingMouseMove {
+                dedup_pos: pos,
+                is_hud,
+                packet,
+            });
+        }
+    }
+
+    /// Deliver any deferred trailing-edge `ClientPacket::MouseMove` once its pacing interval has
+    /// elapsed (matching the Web client's trailing throttle so scope panning never stops short).
+    pub(super) fn flush_pending_mouse_move(
+        &mut self,
+        now_ms: f64,
+        actions: &mut Vec<WorkspaceAction>,
+    ) -> bool {
+        if self.active_button.is_some() {
+            self.pending_move = None;
+            return false;
+        }
+        let Some(pending) = self.pending_move.as_ref() else {
+            return false;
+        };
+        if pending.dedup_pos.0 == 0 || self.last_move_sent == Some(pending.dedup_pos) {
+            self.pending_move = None;
+            return false;
+        }
+        let min_interval_ms = if pending.is_hud { 50.0 } else { 100.0 };
+        if now_ms - self.last_move_send_ms < min_interval_ms {
+            return false;
+        }
+        let pending = self.pending_move.take().expect("checked pending_move");
+        self.last_move_send_ms = now_ms;
+        self.last_move_sent = Some(pending.dedup_pos);
+        actions.push(WorkspaceAction::SendPacket(pending.packet));
         true
     }
 
@@ -203,6 +274,7 @@ impl StagePointerState {
     pub(super) fn cancel_active_button(&mut self, actions: &mut Vec<WorkspaceAction>) {
         self.drag_ghost = None;
         self.popup_press = false;
+        self.pending_move = None;
         if let Some(active) = self.active_button.take() {
             actions.push(WorkspaceAction::SendPacket(ClientPacket::MouseUp {
                 id: 0,
@@ -396,6 +468,7 @@ impl Default for StagePointerState {
             hover_id: 0,
             last_move_send_ms: f64::NEG_INFINITY,
             last_move_sent: None,
+            pending_move: None,
             active_button: None,
             drag_ghost: None,
             popup_press: false,

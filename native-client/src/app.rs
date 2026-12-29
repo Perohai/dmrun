@@ -978,11 +978,13 @@ fn compute_hidpi_output_dims(
 
 /// Compute optimal offscreen `output_target` / `plane_targets` dimensions for a live viewport:
 /// - Renders at `1.0×` native logical resolution (`608×480` on 19×15) by default for
-///   `GraphicsPreset::Performance`, `GraphicsPreset::Original`, and `GpuMemoryTier::Low`
-///   when `resolution_scale <= 1.0`, letting `fs_present_stage` upscale ONCE to the physical
-///   swapchain with crisp Nearest / Sharp-Bilinear / Edge-Directed Pixel-Art AA.
-/// - Caps `Balanced` at `<= 1.5×` logical (`<= 960px` on 19×15) and `Ultra` at `<= 2.0×` logical
-///   (and never supersamples above the stage presentation size), preserving exact aspect ratio.
+///   `GraphicsPreset::Performance` and `GpuMemoryTier::Low` when `resolution_scale <= 1.0`,
+///   letting `fs_present_stage` upscale ONCE to the physical swapchain.
+/// - Renders `GraphicsPreset::Original` and `GraphicsPreset::Ultra` at `<= 2.0×` logical on
+///   Standard/High GPUs (matching the Web client's `Original` `motionDensity` so fractional
+///   sprite transforms such as character `body_size` keep uniform pixel steps under nearest
+///   sampling), and caps `Balanced`/`High` at `<= 1.5×` logical (`<= 960px` on 19×15), never
+///   supersampling above the stage presentation size.
 /// - Raising `resolution_scale > 1.0` scales uniformly up to the tier cap (`1920` Low / `4096` Standard+).
 pub fn compute_optimal_output_dims(
     stage_bounds: Option<[u32; 4]>,
@@ -1015,11 +1017,9 @@ pub fn compute_optimal_output_dims(
     };
 
     let base_mult = match (preset, memory_tier) {
-        (GraphicsPreset::Performance | GraphicsPreset::Original, _) | (_, GpuMemoryTier::Low) => {
-            1.0
-        }
+        (GraphicsPreset::Performance, _) | (_, GpuMemoryTier::Low) => 1.0,
         (GraphicsPreset::High | GraphicsPreset::Custom, _) => 1.5_f32.min(stage_mult),
-        (GraphicsPreset::Ultra, _) => 2.0_f32.min(stage_mult),
+        (GraphicsPreset::Original | GraphicsPreset::Ultra, _) => 2.0_f32.min(stage_mult),
     };
 
     let eff_mult = if scale < 1.0 {
@@ -7069,6 +7069,10 @@ impl DmrunApp {
         // Advance continuous held movement (for servers without `.dmf` `Any` macros).
         self.workspace.tick_held_movement(now_ms, &mut ws_actions);
 
+        // Flush any throttled trailing-edge MouseMove once its pacing window elapses.
+        self.stage_pointer
+            .flush_pending_mouse_move(now_ms, &mut ws_actions);
+
         // Forward any `.winset` and `.output` mutations emitted by local `.dmf` key macros.
         self.flush_workspace_macro_side_effects();
 
@@ -7199,7 +7203,7 @@ impl DmrunApp {
                 return None;
             }
             let view = view_opt?;
-            cache.hit_test(
+            cache.hit_test_with_sheet(
                 view,
                 view_rev,
                 anim,
@@ -7209,7 +7213,7 @@ impl DmrunApp {
                 point,
                 now_ms,
                 time_ds,
-                |p| assets.get_or_request(p),
+                |p| assets.get_hit_sheet_or_request(p),
             )
         };
 
@@ -7224,6 +7228,7 @@ impl DmrunApp {
         match kind {
             "leave" => {
                 self.stage_pointer.last_move_sent = None;
+                self.stage_pointer.pending_move = None;
                 if self.stage_pointer.hover_id != 0 {
                     let prev = self.stage_pointer.hover_id;
                     self.stage_pointer.hover_id = 0;
@@ -7326,6 +7331,7 @@ impl DmrunApp {
                         let prev = self.stage_pointer.hover_id;
                         self.stage_pointer.hover_id = id;
                         self.stage_pointer.last_move_sent = None;
+                        self.stage_pointer.pending_move = None;
                         if prev != 0 {
                             actions.push(WorkspaceAction::SendPacket(ClientPacket::MouseExited {
                                 id: prev,
@@ -7357,32 +7363,33 @@ impl DmrunApp {
                             }));
                         }
                     }
-                    if self.stage_pointer.active_button.is_none()
-                        && self.stage_pointer.should_send_mouse_move(
+                    if self.stage_pointer.active_button.is_none() {
+                        self.stage_pointer.queue_or_send_mouse_move(
                             id,
                             vx.unwrap_or(ix),
                             vy.unwrap_or(iy),
                             is_hud,
                             now_ms,
-                        )
-                    {
-                        actions.push(WorkspaceAction::SendPacket(ClientPacket::MouseMove {
-                            id,
-                            ix,
-                            iy,
-                            vx,
-                            vy,
-                            button: "left",
-                            shift,
-                            ctrl,
-                            alt,
-                            sl,
-                            control: None,
-                        }));
+                            ClientPacket::MouseMove {
+                                id,
+                                ix,
+                                iy,
+                                vx,
+                                vy,
+                                button: "left",
+                                shift,
+                                ctrl,
+                                alt,
+                                sl,
+                                control: None,
+                            },
+                            actions,
+                        );
                     }
                 }
             }
             "down" => {
+                self.stage_pointer.pending_move = None;
                 if !(0..=2).contains(&button) {
                     return;
                 }
@@ -14014,8 +14021,8 @@ mod tests {
         let bg20 = compute_target_frame_interval(20, false, false, false).unwrap();
         assert!(bg20 >= Duration::from_millis(49));
 
-        // Native 1x logical compositing on Performance / CrispPixel / Low-VRAM,
-        // <=1.5x on Balanced (<=960px on 19x15), <=2.0x on Ultra.
+        // Native 1x logical compositing on Performance / Low-VRAM,
+        // <=1.5x on Balanced (<=960px on 19x15), <=2.0x on Original & Ultra (matching Web).
         let cfg = ViewportConfig::default();
         let (w_perf, h_perf) = compute_optimal_output_dims(
             Some([0, 0, 2100, 1560]),
@@ -14034,7 +14041,16 @@ mod tests {
             GraphicsPreset::Original,
             GpuMemoryTier::High,
         );
-        assert_eq!((w_crisp, h_crisp), (608, 480));
+        assert_eq!((w_crisp, h_crisp), (1216, 960));
+        let (w_crisp_low, h_crisp_low) = compute_optimal_output_dims(
+            Some([0, 0, 2100, 1560]),
+            [608.0, 480.0],
+            &cfg,
+            1.0,
+            GraphicsPreset::Original,
+            GpuMemoryTier::Low,
+        );
+        assert_eq!((w_crisp_low, h_crisp_low), (608, 480));
         let (w_low_vram, h_low_vram) = compute_optimal_output_dims(
             Some([0, 0, 2100, 1560]),
             [608.0, 480.0],
@@ -15273,6 +15289,53 @@ mod tests {
         assert!(!ptr.should_send_mouse_move(99, 4, 4, true, 400.0));
         // Zero ID never sends MouseMove.
         assert!(!ptr.should_send_mouse_move(0, 16, 16, false, 1000.0));
+    }
+
+    #[test]
+    fn stage_pointer_flushes_trailing_mouse_move_after_hud_throttle_window() {
+        let mut ptr = StagePointerState::default();
+        let mut actions = Vec::new();
+        let mk = |id, ix, iy| ClientPacket::MouseMove {
+            id,
+            ix,
+            iy,
+            vx: Some(ix),
+            vy: Some(iy),
+            button: "left",
+            shift: false,
+            ctrl: false,
+            alt: false,
+            sl: "1:1,1:1".into(),
+            control: None,
+        };
+
+        // Leading edge emits immediately at t=100ms.
+        ptr.queue_or_send_mouse_move(99, 100, 100, true, 100.0, mk(99, 100, 100), &mut actions);
+        assert_eq!(actions.len(), 1);
+        actions.clear();
+
+        // Rapid cursor motion inside the 50ms HUD throttle window queues only the latest position.
+        ptr.queue_or_send_mouse_move(99, 120, 140, true, 115.0, mk(99, 120, 140), &mut actions);
+        ptr.queue_or_send_mouse_move(99, 160, 210, true, 130.0, mk(99, 160, 210), &mut actions);
+        assert!(actions.is_empty());
+
+        // Still inside 50ms window -> no flush yet.
+        assert!(!ptr.flush_pending_mouse_move(149.0, &mut actions));
+        assert!(actions.is_empty());
+
+        // At t=150ms -> trailing edge flushes the exact final cursor coordinate (160, 210).
+        assert!(ptr.flush_pending_mouse_move(150.0, &mut actions));
+        assert_eq!(actions.len(), 1);
+        match &actions[0] {
+            WorkspaceAction::SendPacket(ClientPacket::MouseMove { id, ix, iy, .. }) => {
+                assert_eq!((*id, *ix, *iy), (99, 160, 210));
+            }
+            other => panic!("expected trailing MouseMove, got {other:?}"),
+        }
+        actions.clear();
+        // Subsequent tick without movement emits nothing.
+        assert!(!ptr.flush_pending_mouse_move(250.0, &mut actions));
+        assert!(actions.is_empty());
     }
 
     #[test]

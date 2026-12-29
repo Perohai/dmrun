@@ -3,7 +3,7 @@ use crate::render::{GpuBackendInfo, RenderTelemetry};
 use crate::scene::{
     AssetManager, CameraFollow, LogicalVec2,
     camera::{build_hit_test_ops, format_click_screen_loc},
-    hit_test,
+    hit_test_with_sheet,
 };
 use crate::ui::chat_html::{
     ChatEntry, ChatSegment, parse_chat_html, parse_chat_segments, parse_css_color,
@@ -3940,13 +3940,13 @@ impl WorkspaceState {
             let y = (rect.bottom() - pos.y) / rect.height();
             let point = LogicalVec2::new(x * size.x.get(), y * size.y.get());
             let hit = if inside(pos) {
-                hit_test(
+                hit_test_with_sheet(
                     ops.get_or_init(|| view.map(build_hit_test_ops).unwrap_or_default()),
                     camera,
                     point,
                     now_ms,
                     time_ds,
-                    |p| assets.get_or_request(p),
+                    |p| assets.get_hit_sheet_or_request(p),
                 )
             } else {
                 None

@@ -1272,9 +1272,10 @@ var dmrunGeometryReply = function (data) { return data.dmrunCallback.value; };
     getter(window, 'innerHeight', function () { return Math.round(box.height); });
   }
   getter(window, 'devicePixelRatio', function () { return 1; });
+  getter(screen, 'availTop', function () { return box.top || 0; });
   getter(screen, 'availWidth', function () { return box.vw; });
   getter(screen, 'width', function () { return box.vw; });
-  getter(screen, 'availHeight', function () { return box.vh; });
+  getter(screen, 'availHeight', function () { return Math.max(0, box.vh - (box.top || 0)); });
   getter(screen, 'height', function () { return box.vh; });
 })();
 // Window console output and errors show up in the page's console (debugging).

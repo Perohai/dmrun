@@ -2,7 +2,7 @@ use crate::protocol::{App, AtomRow, DecodedView};
 use crate::scene::animate_state::{
     AnimationState, app_has_any_tracks, protocol_tracks_to_core, sample_core_tracks_for_app,
 };
-use crate::scene::assets::DecodedSpriteSheet;
+use crate::scene::assets::{DecodedSpriteSheet, HitTestSpriteSheet};
 use crate::scene::color::{apply_color_matrix_rgba, parse_color};
 use crate::scene::dmi::{dir_to_slot, lookup_state, select_frame_index_with_loop};
 use crate::scene::flatten::{
@@ -1719,10 +1719,42 @@ impl HitTestCache {
         cursor_logical: LogicalVec2,
         now_ms: f64,
         time_ds: f64,
-        mut sheet_lookup: F,
+        sheet_lookup: F,
     ) -> Option<HitResult>
     where
         F: FnMut(&str) -> Option<Arc<DecodedSpriteSheet>>,
+    {
+        self.hit_test_with_sheet(
+            view,
+            view_rev,
+            anim,
+            world_time,
+            now_sec,
+            camera,
+            cursor_logical,
+            now_ms,
+            time_ds,
+            sheet_lookup,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn hit_test_with_sheet<S, F>(
+        &mut self,
+        view: &DecodedView,
+        view_rev: u64,
+        anim: &AnimationState,
+        world_time: f64,
+        now_sec: f64,
+        camera: &CameraFollow,
+        cursor_logical: LogicalVec2,
+        now_ms: f64,
+        time_ds: f64,
+        mut sheet_lookup: F,
+    ) -> Option<HitResult>
+    where
+        S: HitTestSpriteSheet,
+        F: FnMut(&str) -> Option<S>,
     {
         self.ensure_spatial_index(view, view_rev, anim);
 
@@ -1736,13 +1768,14 @@ impl HitTestCache {
 
         let mut observed_reach_x = self.extra_neg_reach_x;
         let mut observed_reach_y = self.extra_neg_reach_y;
-        let mut tracked_lookup = |path: &str| -> Option<Arc<DecodedSpriteSheet>> {
+        let mut tracked_lookup = |path: &str| -> Option<S> {
             let sheet = sheet_lookup(path);
             if let Some(ref s) = sheet {
-                let extra_x = ((s.meta.width.saturating_add(31) / 32) as i32)
+                let meta = s.meta();
+                let extra_x = ((meta.width.saturating_add(31) / 32) as i32)
                     .saturating_sub(4)
                     .max(0);
-                let extra_y = ((s.meta.height.saturating_add(31) / 32) as i32)
+                let extra_y = ((meta.height.saturating_add(31) / 32) as i32)
                     .saturating_sub(4)
                     .max(0);
                 observed_reach_x = observed_reach_x.max(extra_x);
@@ -1752,7 +1785,7 @@ impl HitTestCache {
         };
 
         let result = if self.local_dynamic_entries.is_empty() && !self.dynamic_plane_modes {
-            let mut sheet_cache: HashMap<&str, Option<Arc<DecodedSpriteSheet>>> = HashMap::new();
+            let mut sheet_cache: HashMap<&str, Option<S>> = HashMap::new();
             hit_test_slice_with_rank(
                 &self.local_static_ops,
                 None,
@@ -1774,7 +1807,7 @@ impl HitTestCache {
                 .dynamic_plane_modes
                 .then_some(&self.cached_dynamic_plane_modes);
 
-            let mut sheet_cache: HashMap<&str, Option<Arc<DecodedSpriteSheet>>> = HashMap::new();
+            let mut sheet_cache: HashMap<&str, Option<S>> = HashMap::new();
             let dyn_hit = if !self.local_ordered_dynamic_ops.is_empty() {
                 hit_test_slice_with_rank(
                     &self.local_ordered_dynamic_ops,
@@ -1961,12 +1994,29 @@ pub fn hit_test<F>(
     cursor_logical: LogicalVec2,
     now_ms: f64,
     time_ds: f64,
-    mut sheet_lookup: F,
+    sheet_lookup: F,
 ) -> Option<HitResult>
 where
     F: FnMut(&str) -> Option<Arc<DecodedSpriteSheet>>,
 {
-    let mut sheet_cache: HashMap<&str, Option<Arc<DecodedSpriteSheet>>> = HashMap::new();
+    hit_test_with_sheet(ops, camera, cursor_logical, now_ms, time_ds, sheet_lookup)
+}
+
+/// Variant of `hit_test` accepting any `HitTestSpriteSheet` (full RGBA8 sheet or compact
+/// eviction-retained 1-bit `SpriteHitMask`).
+pub fn hit_test_with_sheet<S, F>(
+    ops: &[DrawOp],
+    camera: &CameraFollow,
+    cursor_logical: LogicalVec2,
+    now_ms: f64,
+    time_ds: f64,
+    mut sheet_lookup: F,
+) -> Option<HitResult>
+where
+    S: HitTestSpriteSheet,
+    F: FnMut(&str) -> Option<S>,
+{
+    let mut sheet_cache: HashMap<&str, Option<S>> = HashMap::new();
     hit_test_slice_with_rank(
         ops,
         None,
@@ -1985,7 +2035,7 @@ where
 }
 
 #[allow(clippy::too_many_arguments)]
-fn hit_test_slice_with_rank<'a, F>(
+fn hit_test_slice_with_rank<'a, S, F>(
     ops: &'a [DrawOp],
     root_indices: Option<&[usize]>,
     precomputed_anchors: Option<&HashMap<u64, usize>>,
@@ -1996,11 +2046,12 @@ fn hit_test_slice_with_rank<'a, F>(
     cursor_logical: LogicalVec2,
     now_ms: f64,
     time_ds: f64,
-    sheet_cache: &mut HashMap<&'a str, Option<Arc<DecodedSpriteSheet>>>,
+    sheet_cache: &mut HashMap<&'a str, Option<S>>,
     sheet_lookup: &mut F,
 ) -> Option<(HitResult, usize)>
 where
-    F: FnMut(&str) -> Option<Arc<DecodedSpriteSheet>>,
+    S: HitTestSpriteSheet,
+    F: FnMut(&str) -> Option<S>,
 {
     let cx = cursor_logical.x.get();
     let cy = cursor_logical.y.get();
@@ -2076,7 +2127,10 @@ where
                                 .entry(anchor.icon.as_str())
                                 .or_insert_with(|| sheet_lookup(anchor.icon.as_str()))
                                 .as_ref()
-                                .map_or((32.0, 32.0), |s| (s.meta.width as f32, s.meta.height as f32))
+                                .map_or((32.0, 32.0), |s| {
+                                    let m = s.meta();
+                                    (m.width as f32, m.height as f32)
+                                })
                         } else {
                             (32.0, 32.0)
                         };
@@ -2112,8 +2166,10 @@ where
         } else {
             None
         };
-        let (icon_w, icon_h) =
-            sheet.map_or((32.0, 32.0), |s| (s.meta.width as f32, s.meta.height as f32));
+        let (icon_w, icon_h) = sheet.map_or((32.0, 32.0), |s| {
+            let m = s.meta();
+            (m.width as f32, m.height as f32)
+        });
 
         // Transform cursor into icon-local space (+Y up, origin at bottom-left of sprite).
         let (local_x, local_y, vx, vy) = if let Some(tr) = op.transform {
@@ -2161,11 +2217,14 @@ where
         // pending or evicted secondary atlas must not turn a wall fixture
         // into a 32x32 mouse target while its visible base is still resident.
         if let Some(sheet) = sheet {
+            let meta = sheet.meta();
+            let sheet_w = sheet.sheet_width();
+            let sheet_h = sheet.sheet_height();
             let moving = !op.screen && camera.is_atom_moving(op.id, now_ms);
-            let frame_slot = if sheet.meta.states.is_empty() {
+            let frame_slot = if meta.states.is_empty() {
                 0
             } else {
-                let Some(st) = lookup_state(&sheet.meta, &op.state, moving) else {
+                let Some(st) = lookup_state(meta, &op.state, moving) else {
                     continue;
                 };
                 let dir_slot = dir_to_slot(op.dir, st.dirs);
@@ -2173,21 +2232,14 @@ where
                 st.first_frame + fidx * usize::from(st.dirs.max(1)) + dir_slot
             };
 
-            let cols = (sheet.width / sheet.meta.width.max(1)).max(1) as usize;
-            let cell_x = (frame_slot % cols) as u32 * sheet.meta.width;
-            let cell_y = (frame_slot / cols) as u32 * sheet.meta.height;
+            let cols = (sheet_w / meta.width.max(1)).max(1) as usize;
+            let cell_x = (frame_slot % cols) as u32 * meta.width;
+            let cell_y = (frame_slot / cols) as u32 * meta.height;
             // PNG rows are top-down while BYOND `iy` is bottom-up.
             let px_x = cell_x + ix as u32;
-            let px_y = cell_y + (sheet.meta.height.saturating_sub(1)).saturating_sub(iy as u32);
-            if px_x < sheet.width && px_y < sheet.height {
-                let idx = ((px_y * sheet.width + px_x) * 4) as usize;
-                if idx + 3 < sheet.rgba.len() {
-                    let mut pixel = [
-                        sheet.rgba[idx],
-                        sheet.rgba[idx + 1],
-                        sheet.rgba[idx + 2],
-                        sheet.rgba[idx + 3],
-                    ];
+            let px_y = cell_y + (meta.height.saturating_sub(1)).saturating_sub(iy as u32);
+            if px_x < sheet_w && px_y < sheet_h {
+                if let Some(mut pixel) = sheet.sample_rgba(px_x, px_y) {
                     for color in &op.colors {
                         if let Some(mat) = parse_color(color) {
                             apply_color_matrix_rgba(&mut pixel, &mat);
@@ -4702,5 +4754,64 @@ mod tests {
             hit_test(&ops_clear, &cam, LogicalVec2::new(38.0, 38.0), 0.0, 0.0, lookup).map(|h| h.id),
             Some(100)
         );
+    }
+
+    #[test]
+    fn evicted_fullscreen_scope_hit_mask_hits_transformed_viewport() {
+        use crate::scene::assets::SpriteHitMask;
+        use crate::scene::dmi::DmiMetadata;
+
+        // 480x480 fullscreen scope sprite with alpha=1 across the entire viewport (like screen_full.dmi).
+        let mut rgba = vec![0u8; 480 * 480 * 4];
+        for px in rgba.chunks_exact_mut(4) {
+            px[3] = 1;
+        }
+        let full = DecodedSpriteSheet {
+            path: "icons/hud/screen_full.dmi".into(),
+            width: 480,
+            height: 480,
+            rgba,
+            meta: DmiMetadata {
+                version: "4.0".into(),
+                width: 480,
+                height: 480,
+                states: Default::default(),
+                total_frames: 1,
+            },
+        };
+        let mask = Arc::new(SpriteHitMask::from_sheet(&full));
+
+        let mut view = empty_view(10, 10, 9, 7);
+        view.screen.push(ScreenObjRow {
+            id: 9001,
+            screen_loc: "CENTER-7,CENTER-7".into(),
+            name: "scope".into(),
+            app: Arc::new(App {
+                i: Some("icons/hud/screen_full.dmi".into()),
+                p: Some(20),
+                l: Some(1.0),
+                m: Some(1), // MOUSE_OPACITY_ICON
+                tr: Some([1.4, 0.0, 0.0, 0.0, 1.0, 0.0]), // Widescreen 19x15 scale
+                ..Default::default()
+            }),
+        });
+        let mut cam = CameraFollow::default();
+        cam.on_view(&view, 0.0);
+        let ops = build_hit_test_ops(&view);
+
+        // Probe near the upper-right of the 19x15 (608x480) logical viewport; previously an
+        // evicted sheet fell back to 32x32 and clicked straight through to the world!
+        let hit = hit_test_with_sheet(
+            &ops,
+            &cam,
+            LogicalVec2::new(560.0, 420.0),
+            0.0,
+            0.0,
+            |p| (p == "icons/hud/screen_full.dmi").then(|| Arc::clone(&mask)),
+        )
+        .expect("transformed fullscreen scope must hit via retained SpriteHitMask");
+        assert_eq!(hit.id, 9001);
+        assert!(hit.screen);
+        assert!(hit.vy.is_some_and(|vy| vy >= 400 && vy < 480));
     }
 }

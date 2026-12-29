@@ -284,7 +284,15 @@ export class FloatingWindowManager {
     }
   }
 
-  recenter(id: string, area = { x: 0, y: 0, ...this.viewport }): void {
+  recenter(
+    id: string,
+    area = {
+      x: 0,
+      y: this.viewport.top ?? 0,
+      width: this.viewport.width,
+      height: Math.max(0, this.viewport.height - (this.viewport.top ?? 0)),
+    },
+  ): void {
     const entry = this.windows.get(id);
     if (!entry) return;
     const { width, height } = entry.bounds;
