@@ -459,7 +459,11 @@ pub fn build_transformed_relay_uniform_aa(
     // An affine map that collapses a quad to a line or a point covers no
     // pixels. The inverse helper's identity fallback would draw it full size.
     let det = tr[0] * tr[4] - tr[1] * tr[3];
-    let alpha = if det == 0.0 { 0.0 } else { alpha };
+    let alpha = if det.abs() < 1e-6 || !det.is_finite() {
+        0.0
+    } else {
+        alpha
+    };
     PostUniformRaw {
         logical_size,
         offset_xy: [offset_xy[0] + tr[2], offset_xy[1] + tr[5]],
@@ -485,6 +489,8 @@ mod tests {
         };
         assert_eq!(alpha([0., 0., -112., 0., 0., -112.]), 0.0);
         assert_eq!(alpha([1., 2., 0., 2., 4., 0.]), 0.0);
+        assert_eq!(alpha([1e-4, 0., 0., 0., 1e-4, 0.]), 0.0);
+        assert_eq!(alpha([f32::NAN, 0., 0., 0., 1., 0.]), 0.0);
         assert_eq!(alpha([-1., 0., 0., 0., 1., 0.]), 0.8);
         assert_eq!(alpha([0., -1., 0., 1., 0., 0.]), 0.8);
     }
