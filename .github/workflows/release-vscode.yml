@@ -33,7 +33,7 @@ env:
 
 jobs:
   build-toolchains:
-    name: Build dmrun-lsp & dmrun-dap (${{ matrix.vsix_target }})
+    name: Build dmrun-lsp, dmrun-dap & dmrun (${{ matrix.vsix_target }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -42,33 +42,33 @@ jobs:
           - vsix_target: linux-x64
             os: ubuntu-24.04
             rust_target: x86_64-unknown-linux-gnu
-            archive_ext: tar.gz
             exe_ext: ''
+            build_runtime: true
           - vsix_target: linux-arm64
             os: ubuntu-24.04-arm
             rust_target: aarch64-unknown-linux-gnu
-            archive_ext: tar.gz
             exe_ext: ''
+            build_runtime: true
           - vsix_target: win32-x64
             os: windows-latest
             rust_target: x86_64-pc-windows-msvc
-            archive_ext: zip
             exe_ext: '.exe'
+            build_runtime: true
           - vsix_target: win32-arm64
             os: windows-11-arm
             rust_target: aarch64-pc-windows-msvc
-            archive_ext: zip
             exe_ext: '.exe'
+            build_runtime: false
           - vsix_target: darwin-x64
             os: macos-15-intel
             rust_target: x86_64-apple-darwin
-            archive_ext: tar.gz
             exe_ext: ''
+            build_runtime: true
           - vsix_target: darwin-arm64
             os: macos-15
             rust_target: aarch64-apple-darwin
-            archive_ext: tar.gz
             exe_ext: ''
+            build_runtime: true
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -90,66 +90,35 @@ jobs:
           CARGO_PROFILE_RELEASE_STRIP: 'symbols'
         run: |
           cargo build --release --locked -p dmrun-lsp --target "${{ matrix.rust_target }}" --bins
-          DMRUN_FEATURES="jit"
-          if [[ "${{ matrix.vsix_target }}" == linux-* ]]; then
-            DMRUN_FEATURES="jemalloc,jit"
+          if [[ "${{ matrix.build_runtime }}" == "true" ]]; then
+            DMRUN_FEATURES="jit"
+            if [[ "${{ matrix.vsix_target }}" == linux-* ]]; then
+              DMRUN_FEATURES="jemalloc,jit"
+            fi
+            cargo build --release --locked -p dmrun --bin dmrun --target "${{ matrix.rust_target }}" --features "${DMRUN_FEATURES}"
           fi
-          cargo build --release --locked -p dmrun --bin dmrun --target "${{ matrix.rust_target }}" --features "${DMRUN_FEATURES}"
 
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: '24'
-
-      - name: Build Web Client & Studio UI assets (for standalone runtime bundle)
-        shell: bash
-        run: |
-          npm ci --prefix client
-          npm --prefix client run build
-          node studio/build.mjs
-
-      - name: Run dmrun-lsp test suite (native hosts)
+      - name: Run dmrun-lsp & dmrun-dap test suite (native hosts)
         if: matrix.vsix_target == 'linux-x64' || matrix.vsix_target == 'win32-x64' || matrix.vsix_target == 'darwin-arm64'
         shell: bash
         run: |
-          cargo test -p dmrun-lsp --target "${{ matrix.rust_target }}"
+          ROOT_NATIVE="$(pwd -W 2>/dev/null || pwd)"
+          DMRUN_BIN="${ROOT_NATIVE}/target/${{ matrix.rust_target }}/release/dmrun${{ matrix.exe_ext }}" \
+            cargo test -p dmrun-lsp --target "${{ matrix.rust_target }}"
 
-      - name: Stage binaries, LSP archive & standalone runtime archive
+      - name: Stage platform binaries
         shell: bash
         run: |
           set -euo pipefail
-          STAGE="${RUNNER_TEMP}/stage-${{ matrix.vsix_target }}"
-          RUNTIME_STAGE="${RUNNER_TEMP}/runtime-${{ matrix.vsix_target }}"
           OUT="${RUNNER_TEMP}/artifacts-${{ matrix.vsix_target }}"
-          mkdir -p "${STAGE}" "${RUNTIME_STAGE}/client" "${RUNTIME_STAGE}/web" "${OUT}"
-          BIN_DIR="target/${{ matrix.rust_target }}/release"
-          cp "${BIN_DIR}/dmrun-lsp${{ matrix.exe_ext }}" "${STAGE}/"
-          cp "${BIN_DIR}/dmrun-dap${{ matrix.exe_ext }}" "${STAGE}/"
-          cp LICENSE "${STAGE}/LICENSE"
-
-          cp "${BIN_DIR}/dmrun${{ matrix.exe_ext }}" "${RUNTIME_STAGE}/"
-          cp client/index.html "${RUNTIME_STAGE}/client/"
-          cp -r client/dist "${RUNTIME_STAGE}/client/"
-          rm -rf "${RUNTIME_STAGE}/client/dist/native-shell" "${RUNTIME_STAGE}/client/dist/launcher-web"
-          cp -r studio/dist/. "${RUNTIME_STAGE}/web/"
-          cp LICENSE "${RUNTIME_STAGE}/LICENSE"
-
-          if [[ "${{ matrix.archive_ext }}" == "zip" ]]; then
-            (cd "${STAGE}" && 7z a -tzip -mx=9 "${OUT}/dmrun-lsp-${{ matrix.vsix_target }}.zip" .)
-            (cd "${RUNTIME_STAGE}" && 7z a -tzip -mx=9 "${OUT}/dmrun-runtime-${{ matrix.vsix_target }}.zip" .)
-          else
-            chmod 0755 "${STAGE}/dmrun-lsp" "${STAGE}/dmrun-dap" "${RUNTIME_STAGE}/dmrun"
-            GZIP=-9 tar -czf "${OUT}/dmrun-lsp-${{ matrix.vsix_target }}.tar.gz" -C "${STAGE}" .
-            GZIP=-9 tar -czf "${OUT}/dmrun-runtime-${{ matrix.vsix_target }}.tar.gz" -C "${RUNTIME_STAGE}" .
-          fi
-
-          # Also upload full stripped bin/ (dmrun-lsp, dmrun-dap, dmrun, client/, web/) for all-in-one platform VSIX bundling (~20 MB).
           mkdir -p "${OUT}/bin"
-          cp "${STAGE}/dmrun-lsp${{ matrix.exe_ext }}" "${OUT}/bin/"
-          cp "${STAGE}/dmrun-dap${{ matrix.exe_ext }}" "${OUT}/bin/"
-          cp "${RUNTIME_STAGE}/dmrun${{ matrix.exe_ext }}" "${OUT}/bin/"
-          cp -r "${RUNTIME_STAGE}/client" "${OUT}/bin/client"
-          cp -r "${RUNTIME_STAGE}/web" "${OUT}/bin/web"
+          BIN_DIR="target/${{ matrix.rust_target }}/release"
+          cp "${BIN_DIR}/dmrun-lsp${{ matrix.exe_ext }}" "${OUT}/bin/"
+          cp "${BIN_DIR}/dmrun-dap${{ matrix.exe_ext }}" "${OUT}/bin/"
+          if [[ "${{ matrix.build_runtime }}" == "true" ]]; then
+            cp "${BIN_DIR}/dmrun${{ matrix.exe_ext }}" "${OUT}/bin/"
+          fi
+          ls -lh "${OUT}/bin"
 
       - name: Upload platform toolchain artifact
         uses: actions/upload-artifact@v4
@@ -170,9 +139,12 @@ jobs:
         with:
           node-version: '24'
 
-      - name: Install client esbuild & test extension
+      - name: Build Web Client, Studio UI & VS Code extension + run tests
         run: |
+          set -euo pipefail
           npm ci --prefix client
+          npm --prefix client run build
+          node studio/build.mjs
           node tools/vscode-dmrun/build.mjs
           node tools/vscode-dmrun/test/extension.test.mjs
 
@@ -186,7 +158,6 @@ jobs:
         id: meta
         run: |
           set -euo pipefail
-          EXT_DIR="tools/vscode-dmrun"
           PKG_VER="$(node -e 'console.log(require("./tools/vscode-dmrun/package.json").version)')"
           if [[ -n "${{ inputs.version }}" ]]; then
             VERSION="${{ inputs.version }}"
@@ -206,24 +177,81 @@ jobs:
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
 
-      - name: Package platform-specific and universal VSIX files
+      - name: Package standalone archives and platform/universal VSIX files
         run: |
           set -euo pipefail
           OUT="${RUNNER_TEMP}/release-assets"
-          mkdir -p "${OUT}"
+          WEB_ASSETS="${RUNNER_TEMP}/shared-web-assets"
+          mkdir -p "${OUT}" "${WEB_ASSETS}/client" "${WEB_ASSETS}/web"
+
+          cp client/index.html "${WEB_ASSETS}/client/"
+          cp -r client/brand "${WEB_ASSETS}/client/brand"
+          cp -r client/dist "${WEB_ASSETS}/client/"
+          rm -rf "${WEB_ASSETS}/client/dist/native-shell" "${WEB_ASSETS}/client/dist/launcher-web"
+          cp -r studio/dist/. "${WEB_ASSETS}/web/"
+
+          zip_dir() {
+            python3 - "$1" "$2" <<'PY'
+          import os, sys, zipfile
+          src, dst = sys.argv[1], sys.argv[2]
+          with zipfile.ZipFile(dst, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+              for root, _, files in os.walk(src):
+                  for fn in sorted(files):
+                      full = os.path.join(root, fn)
+                      zf.write(full, os.path.relpath(full, src))
+          PY
+          }
 
           TARGETS=(linux-x64 linux-arm64 win32-x64 win32-arm64 darwin-x64 darwin-arm64)
           for target in "${TARGETS[@]}"; do
-            ART_DIR="${RUNNER_TEMP}/toolchains/toolchain-${target}"
-            # Copy standalone LSP & runtime archives for auto-downloader / external editors
-            cp "${ART_DIR}"/dmrun-lsp-${target}.* "${OUT}/"
-            cp "${ART_DIR}"/dmrun-runtime-${target}.* "${OUT}/"
+            ART_DIR="${RUNNER_TEMP}/toolchains/toolchain-${target}/bin"
+            EXE_EXT=""
+            IS_WIN="false"
+            if [[ "${target}" == win32-* ]]; then
+              EXE_EXT=".exe"
+              IS_WIN="true"
+            fi
 
-            # Bundle stripped platform binaries + web/studio assets into tools/vscode-dmrun/bin/ for all-in-one VSIX
+            # 1. Standalone LSP/DAP archive (`dmrun-lsp-<target>.tar.gz|.zip`) for Zed / Neovim / Helix / CI
+            LSP_STAGE="${RUNNER_TEMP}/lsp-stage-${target}"
+            rm -rf "${LSP_STAGE}"
+            mkdir -p "${LSP_STAGE}"
+            cp "${ART_DIR}/dmrun-lsp${EXE_EXT}" "${LSP_STAGE}/"
+            cp "${ART_DIR}/dmrun-dap${EXE_EXT}" "${LSP_STAGE}/"
+            cp LICENSE "${LSP_STAGE}/LICENSE"
+
+            # 2. Standalone Runtime archive (`dmrun-runtime-<target>.tar.gz|.zip`)
+            RT_STAGE="${RUNNER_TEMP}/rt-stage-${target}"
+            rm -rf "${RT_STAGE}"
+            mkdir -p "${RT_STAGE}"
+            DM_BIN="${ART_DIR}/dmrun${EXE_EXT}"
+            # On win32-arm64 (corosensei lacks aarch64-pc-windows-msvc), reuse win32-x64 dmrun.exe (runs natively via Windows 11 Prism).
+            if [[ "${target}" == "win32-arm64" && ! -f "${DM_BIN}" ]]; then
+              DM_BIN="${RUNNER_TEMP}/toolchains/toolchain-win32-x64/bin/dmrun.exe"
+            fi
+            cp "${DM_BIN}" "${RT_STAGE}/dmrun${EXE_EXT}"
+            cp -r "${WEB_ASSETS}/client" "${RT_STAGE}/client"
+            cp -r "${WEB_ASSETS}/web" "${RT_STAGE}/web"
+            cp LICENSE "${RT_STAGE}/LICENSE"
+
+            if [[ "${IS_WIN}" == "true" ]]; then
+              zip_dir "${LSP_STAGE}" "${OUT}/dmrun-lsp-${target}.zip"
+              zip_dir "${RT_STAGE}" "${OUT}/dmrun-runtime-${target}.zip"
+            else
+              chmod 0755 "${LSP_STAGE}/dmrun-lsp" "${LSP_STAGE}/dmrun-dap" "${RT_STAGE}/dmrun"
+              GZIP=-9 tar -czf "${OUT}/dmrun-lsp-${target}.tar.gz" -C "${LSP_STAGE}" .
+              GZIP=-9 tar -czf "${OUT}/dmrun-runtime-${target}.tar.gz" -C "${RT_STAGE}" .
+            fi
+
+            # 3. All-in-one platform VSIX (native LSP + DAP + Cranelift JIT runtime + Web Client + Studio)
             rm -rf tools/vscode-dmrun/bin
             mkdir -p tools/vscode-dmrun/bin
-            cp -r "${ART_DIR}/bin/"* tools/vscode-dmrun/bin/
-            if [[ "${target}" != win32-* ]]; then
+            cp "${LSP_STAGE}/dmrun-lsp${EXE_EXT}" tools/vscode-dmrun/bin/
+            cp "${LSP_STAGE}/dmrun-dap${EXE_EXT}" tools/vscode-dmrun/bin/
+            cp "${RT_STAGE}/dmrun${EXE_EXT}" tools/vscode-dmrun/bin/
+            cp -r "${WEB_ASSETS}/client" tools/vscode-dmrun/bin/client
+            cp -r "${WEB_ASSETS}/web" tools/vscode-dmrun/bin/web
+            if [[ "${IS_WIN}" != "true" ]]; then
               chmod 0755 tools/vscode-dmrun/bin/dmrun-lsp tools/vscode-dmrun/bin/dmrun-dap tools/vscode-dmrun/bin/dmrun
             fi
 
@@ -236,7 +264,7 @@ jobs:
             )
           done
 
-          # Also build universal fallback VSIX (downloads toolchain on demand)
+          # 4. Universal fallback VSIX (downloads toolchain on demand)
           rm -rf tools/vscode-dmrun/bin
           (
             cd tools/vscode-dmrun

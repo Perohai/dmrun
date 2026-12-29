@@ -122,11 +122,20 @@ fn find_dmrun_bin() -> PathBuf {
     let name = format!("dmrun{}", std::env::consts::EXE_SUFFIX);
     let dap = Path::new(env!("CARGO_BIN_EXE_dmrun-dap"));
     let root = repo_root();
-    for path in [
-        dap.with_file_name(&name),
+    let mut candidates = vec![dap.with_file_name(&name)];
+    if let Some(target_profile_dir) = dap.parent() {
+        if let Some(target_triple_dir) = target_profile_dir.parent() {
+            candidates.push(target_triple_dir.join("release").join(&name));
+            candidates.push(target_triple_dir.join("fast-release").join(&name));
+        }
+    }
+    candidates.extend([
+        root.join("target/release").join(&name),
+        root.join("target/fast-release").join(&name),
         root.join("server/target/fast-release").join(&name),
         root.join("server/target/release").join(&name),
-    ] {
+    ]);
+    for path in candidates {
         if path.is_file() {
             return path;
         }
