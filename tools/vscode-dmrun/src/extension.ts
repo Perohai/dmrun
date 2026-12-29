@@ -54,7 +54,7 @@ const SEMANTIC_TOKEN_TYPES = [
   "macro",
   "keyword"
 ];
-const SEMANTIC_TOKEN_MODIFIERS = ["declaration", "readonly", "defaultLibrary"];
+const SEMANTIC_TOKEN_MODIFIERS = ["declaration", "readonly", "defaultLibrary", "static"];
 
 interface HotReloadReport {
   ok?: boolean;
@@ -78,6 +78,20 @@ interface HttpResponse {
 }
 
 let activeClient: DmrunLspClient | null = null;
+let semanticTokensChangedEmitter: vscode.EventEmitter<void> | null = null;
+let codeLensChangedEmitter: vscode.EventEmitter<void> | null = null;
+let refreshDecorationsTimer: NodeJS.Timeout | null = null;
+
+function scheduleEditorDecorationRefresh(delayMs = 80): void {
+  if (refreshDecorationsTimer) {
+    clearTimeout(refreshDecorationsTimer);
+  }
+  refreshDecorationsTimer = setTimeout(() => {
+    refreshDecorationsTimer = null;
+    semanticTokensChangedEmitter?.fire();
+    codeLensChangedEmitter?.fire();
+  }, delayMs);
+}
 let outputChannel: vscode.OutputChannel | null = null;
 let diagnosticsCollection: vscode.DiagnosticCollection | null = null;
 let statusBarItem: vscode.StatusBarItem | null = null;
@@ -421,16 +435,22 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 
   if (typeof vscode.languages.registerDocumentSemanticTokensProvider === "function") {
     const legend = new vscode.SemanticTokensLegend(SEMANTIC_TOKEN_TYPES, SEMANTIC_TOKEN_MODIFIERS);
+    semanticTokensChangedEmitter = new vscode.EventEmitter<void>();
+    context.subscriptions.push(semanticTokensChangedEmitter);
     context.subscriptions.push(
       vscode.languages.registerDocumentSemanticTokensProvider(
         DM_SELECTOR,
         {
+          onDidChangeSemanticTokens: semanticTokensChangedEmitter.event,
           async provideDocumentSemanticTokens(document, token) {
             if (!activeClient?.isRunning || !getConfig().get<boolean>("enableSemanticTokens", true)) {
               return undefined;
             }
             try {
               const data = await activeClient.semanticTokensFull(document.uri.toString(), token);
+              if (data.length === 0) {
+                return undefined;
+              }
               return new vscode.SemanticTokens(new Uint32Array(data));
             } catch (err) {
               logError("semanticTokens", err);
@@ -444,8 +464,11 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   }
 
   if (typeof vscode.languages.registerCodeLensProvider === "function") {
+    codeLensChangedEmitter = new vscode.EventEmitter<void>();
+    context.subscriptions.push(codeLensChangedEmitter);
     context.subscriptions.push(
       vscode.languages.registerCodeLensProvider(DM_SELECTOR, {
+        onDidChangeCodeLenses: codeLensChangedEmitter.event,
         async provideCodeLenses(document, token) {
           if (!activeClient?.isRunning || !getConfig().get<boolean>("enableCodeLens", true)) {
             return [];
@@ -917,13 +940,17 @@ async function startLanguageServer(interactive: boolean): Promise<void> {
     locale,
     traceLevel,
     onLog: (line) => log(line),
-    onDiagnostics: (params) => applyDiagnostics(params),
+    onDiagnostics: (params) => {
+      applyDiagnostics(params);
+      scheduleEditorDecorationRefresh(120);
+    },
     onStateChange: (state, detail) => {
       updateStatusBar(state, detail);
       controlCenterProvider?.refresh();
       if (state === "running") {
         objectTreeProvider?.refresh();
         assetsTreeProvider?.refresh();
+        scheduleEditorDecorationRefresh(50);
       }
     }
   });
@@ -938,6 +965,7 @@ async function startLanguageServer(interactive: boolean): Promise<void> {
         client.didOpen(doc.uri.toString(), doc.languageId, doc.version, doc.getText());
       }
     }
+    scheduleEditorDecorationRefresh(50);
     if (interactive) {
       void vscode.window.showInformationMessage(
         t("lsp.started", {

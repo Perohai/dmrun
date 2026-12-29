@@ -7,6 +7,7 @@ use dmrun_lsp::atelier_rpc::{
     inspect_dmi_full, load_dmi_bundles_batch, resolve_gags_sprites_batch, save_dmi_file,
 };
 use dmrun_lsp::lsp::{LspConfig, LspServer};
+use dmrun_lsp::mcp::{McpConfig, McpServer};
 use dmrun_lsp::workspace::{parse_define_arg, WorkspaceIndex};
 
 fn main() {
@@ -14,9 +15,35 @@ fn main() {
     let mut config = LspConfig::default();
     let mut benchmark_dme: Option<PathBuf> = None;
     let mut json_output = false;
+    let mut mcp_mode = false;
+    let mut mcp_workspace: Option<PathBuf> = None;
+    let mut mcp_dmrun_bin: Option<PathBuf> = None;
+    let mut mcp_dap_bin: Option<PathBuf> = None;
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
+            "--mcp" => mcp_mode = true,
+            "--workspace" => {
+                let Some(val) = args.next() else {
+                    eprintln!("dmrun-lsp: --workspace requires a directory path");
+                    std::process::exit(2);
+                };
+                mcp_workspace = Some(PathBuf::from(val));
+            }
+            "--dmrun-bin" => {
+                let Some(val) = args.next() else {
+                    eprintln!("dmrun-lsp: --dmrun-bin requires a path");
+                    std::process::exit(2);
+                };
+                mcp_dmrun_bin = Some(PathBuf::from(val));
+            }
+            "--dap-bin" => {
+                let Some(val) = args.next() else {
+                    eprintln!("dmrun-lsp: --dap-bin requires a path");
+                    std::process::exit(2);
+                };
+                mcp_dap_bin = Some(PathBuf::from(val));
+            }
             "--dme" => {
                 let Some(val) = args.next() else {
                     eprintln!("dmrun-lsp: --dme requires a path");
@@ -295,7 +322,7 @@ fn main() {
             "--json" => json_output = true,
             "-h" | "--help" => {
                 eprintln!(
-                    "Usage: dmrun-lsp [--dme <world.dme>] [-D NAME[=VAL]]... [--benchmark <world.dme> [--json]] [--dmi-inspect <file.dmi>] [--dmi-save <file.dmi>] [--dmi-create <file.dmi>] [--dmm-summary <file.dmm> [z]] [--dmm-tile <file.dmm> <x> <y> [z]] [--dmm-search <file.dmm> <query>]"
+                    "Usage: dmrun-lsp [--mcp [--workspace <dir>] [--dmrun-bin <path>] [--dap-bin <path>]] [--dme <world.dme>] [-D NAME[=VAL]]... [--benchmark <world.dme> [--json]] [--dmi-inspect <file.dmi>] [--dmi-save <file.dmi>] [--dmi-create <file.dmi>] [--dmm-summary <file.dmm> [z]] [--dmm-tile <file.dmm> <x> <y> [z]] [--dmm-search <file.dmm> <query>]"
                 );
                 std::process::exit(0);
             }
@@ -342,6 +369,26 @@ fn main() {
                 std::process::exit(1);
             }
         }
+    }
+
+    if mcp_mode {
+        let stdin = io::stdin();
+        let stdout = io::stdout();
+        let mut reader = BufReader::new(stdin.lock());
+        let mut writer = BufWriter::new(stdout);
+        let mut server = McpServer::new(McpConfig {
+            workspace_root: mcp_workspace,
+            dme_path: config.dme_path,
+            defines: config.defines,
+            dmrun_bin: mcp_dmrun_bin,
+            dap_bin: mcp_dap_bin,
+            engine_source_path: config.engine_source_path,
+        });
+        if let Err(err) = server.run(&mut reader, &mut writer) {
+            eprintln!("dmrun-lsp --mcp error: {err:#}");
+            std::process::exit(1);
+        }
+        std::process::exit(0);
     }
 
     let stdin = io::stdin();

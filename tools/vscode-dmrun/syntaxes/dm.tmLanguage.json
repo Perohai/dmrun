@@ -11,8 +11,10 @@
     { "include": "#proc-and-verb-declarations" },
     { "include": "#var-declarations" },
     { "include": "#type-paths" },
+    { "include": "#builtin-calls" },
     { "include": "#keywords" },
     { "include": "#constants" },
+    { "include": "#macros" },
     { "include": "#numbers" },
     { "include": "#proc-calls" },
     { "include": "#operators" }
@@ -188,8 +190,10 @@
             { "include": "#strings" },
             { "include": "#resource-literals" },
             { "include": "#type-paths" },
+            { "include": "#builtin-calls" },
             { "include": "#keywords" },
             { "include": "#constants" },
+            { "include": "#macros" },
             { "include": "#numbers" },
             { "include": "#proc-calls" },
             { "include": "#operators" }
@@ -209,42 +213,180 @@
       "patterns": [
         {
           "name": "meta.function.declaration.dm",
-          "match": "(/(?:[A-Za-z_][A-Za-z0-9_]*/)*)(proc|verb)(/)([A-Za-z_][A-Za-z0-9_]*)\\s*(?=\\()",
-          "captures": {
-            "1": { "name": "entity.name.type.path.dm" },
-            "2": { "name": "storage.type.function.dm" },
-            "3": { "name": "punctuation.separator.path.dm" },
-            "4": { "name": "entity.name.function.dm" }
-          }
+          "begin": "((?:/[A-Za-z_][A-Za-z0-9_]*)*)(/)(proc|verb)(/)([A-Za-z_][A-Za-z0-9_]*)\\s*(\\()",
+          "end": "\\)",
+          "beginCaptures": {
+            "1": { "patterns": [{ "include": "#path-segments" }] },
+            "2": { "name": "punctuation.separator.path.dm" },
+            "3": { "name": "storage.type.function.dm" },
+            "4": { "name": "punctuation.separator.path.dm" },
+            "5": { "name": "entity.name.function.dm" },
+            "6": { "name": "punctuation.definition.parameters.begin.dm" }
+          },
+          "endCaptures": {
+            "0": { "name": "punctuation.definition.parameters.end.dm" }
+          },
+          "patterns": [{ "include": "#proc-parameters" }]
         },
         {
           "name": "meta.function.declaration.relative.dm",
-          "match": "^\\s*(proc|verb)(/)([A-Za-z_][A-Za-z0-9_]*)\\s*(?=\\()",
-          "captures": {
+          "begin": "^\\s*(proc|verb)(/)([A-Za-z_][A-Za-z0-9_]*)\\s*(\\()",
+          "end": "\\)",
+          "beginCaptures": {
             "1": { "name": "storage.type.function.dm" },
             "2": { "name": "punctuation.separator.path.dm" },
-            "3": { "name": "entity.name.function.dm" }
-          }
+            "3": { "name": "entity.name.function.dm" },
+            "4": { "name": "punctuation.definition.parameters.begin.dm" }
+          },
+          "endCaptures": {
+            "0": { "name": "punctuation.definition.parameters.end.dm" }
+          },
+          "patterns": [{ "include": "#proc-parameters" }]
         },
         {
           "name": "meta.function.override.dm",
-          "match": "^\\s*((?:/[A-Za-z_][A-Za-z0-9_]*)+)/([A-Za-z_][A-Za-z0-9_]*)\\s*(?=\\()",
+          "begin": "^\\s*((?:/[A-Za-z_][A-Za-z0-9_]*)+)(/)([A-Za-z_][A-Za-z0-9_]*)\\s*(\\()",
+          "end": "\\)",
+          "beginCaptures": {
+            "1": { "patterns": [{ "include": "#path-segments" }] },
+            "2": { "name": "punctuation.separator.path.dm" },
+            "3": { "name": "entity.name.function.dm" },
+            "4": { "name": "punctuation.definition.parameters.begin.dm" }
+          },
+          "endCaptures": {
+            "0": { "name": "punctuation.definition.parameters.end.dm" }
+          },
+          "patterns": [{ "include": "#proc-parameters" }]
+        }
+      ]
+    },
+    "proc-parameters": {
+      "patterns": [
+        { "include": "#comments" },
+        {
+          "name": "meta.parameter.default.dm",
+          "begin": "=",
+          "end": "(?=,|\\)|$)",
+          "beginCaptures": {
+            "0": { "name": "keyword.operator.assignment.dm" }
+          },
+          "patterns": [
+            { "include": "#param-paren-group" },
+            { "include": "#strings" },
+            { "include": "#resource-literals" },
+            { "include": "#type-paths" },
+            { "include": "#builtin-calls" },
+            { "include": "#keywords" },
+            { "include": "#constants" },
+            { "include": "#macros" },
+            { "include": "#numbers" },
+            { "include": "#proc-calls" },
+            { "include": "#operators" }
+          ]
+        },
+        {
+          "name": "keyword.control.dm",
+          "match": "\\b(?:as|in)\\b"
+        },
+        {
+          "name": "meta.parameter.typed.dm",
+          "match": "\\b(?:(var)(/))?((?:(?:const|static|global|tmp|final|protected|private)/)*)((?:[A-Za-z_][A-Za-z0-9_]*/)+)([A-Za-z_][A-Za-z0-9_]*)\\b",
           "captures": {
-            "1": { "name": "entity.name.type.path.dm" },
-            "2": { "name": "entity.name.function.dm" }
+            "1": { "name": "storage.type.var.dm" },
+            "2": { "name": "punctuation.separator.path.dm" },
+            "3": { "patterns": [{ "include": "#var-modifiers" }] },
+            "4": { "patterns": [{ "include": "#path-segments" }] },
+            "5": { "name": "variable.parameter.dm" }
           }
+        },
+        {
+          "name": "variable.parameter.dm",
+          "match": "\\b[A-Za-z_][A-Za-z0-9_]*\\b"
+        },
+        {
+          "name": "punctuation.separator.parameter.dm",
+          "match": ","
+        }
+      ]
+    },
+    "param-paren-group": {
+      "patterns": [
+        {
+          "begin": "\\(",
+          "end": "\\)",
+          "patterns": [
+            { "include": "#param-paren-group" },
+            { "include": "#strings" },
+            { "include": "#resource-literals" },
+            { "include": "#type-paths" },
+            { "include": "#builtin-calls" },
+            { "include": "#keywords" },
+            { "include": "#constants" },
+            { "include": "#macros" },
+            { "include": "#numbers" },
+            { "include": "#proc-calls" },
+            { "include": "#operators" }
+          ]
+        }
+      ]
+    },
+    "var-modifiers": {
+      "patterns": [
+        {
+          "name": "punctuation.separator.path.dm",
+          "match": "/"
+        },
+        {
+          "name": "storage.modifier.dm",
+          "match": "\\b(?:const|static|global|tmp|final|protected|private)\\b"
+        }
+      ]
+    },
+    "path-segments": {
+      "patterns": [
+        {
+          "name": "punctuation.separator.path.dm",
+          "match": "/"
+        },
+        {
+          "name": "storage.type.function.dm",
+          "match": "\\b(?:proc|verb)\\b"
+        },
+        {
+          "name": "storage.type.var.dm",
+          "match": "\\bvar\\b"
+        },
+        {
+          "name": "storage.modifier.dm",
+          "match": "\\b(?:const|static|global|tmp|final|protected|private)\\b"
+        },
+        {
+          "name": "entity.name.type.dm",
+          "match": "[A-Za-z_][A-Za-z0-9_]*"
         }
       ]
     },
     "var-declarations": {
       "patterns": [
         {
-          "name": "meta.var.declaration.dm",
-          "match": "\\b(var)(/(?:(?:const|static|global|tmp|final|protected|private)/)*)([A-Za-z_][A-Za-z0-9_/]*)?",
+          "name": "meta.var.declaration.typed.dm",
+          "match": "\\b(var)((?:/(?:const|static|global|tmp|final|protected|private))*)((?:/[A-Za-z_][A-Za-z0-9_]*)+)(/)([A-Za-z_][A-Za-z0-9_]*)\\b",
           "captures": {
             "1": { "name": "storage.type.var.dm" },
-            "2": { "name": "storage.modifier.dm" },
-            "3": { "name": "entity.name.type.dm" }
+            "2": { "patterns": [{ "include": "#var-modifiers" }] },
+            "3": { "patterns": [{ "include": "#path-segments" }] },
+            "4": { "name": "punctuation.separator.path.dm" },
+            "5": { "name": "variable.other.declaration.dm" }
+          }
+        },
+        {
+          "name": "meta.var.declaration.simple.dm",
+          "match": "\\b(var)((?:/(?:const|static|global|tmp|final|protected|private))*)(/)([A-Za-z_][A-Za-z0-9_]*)\\b",
+          "captures": {
+            "1": { "name": "storage.type.var.dm" },
+            "2": { "patterns": [{ "include": "#var-modifiers" }] },
+            "3": { "name": "punctuation.separator.path.dm" },
+            "4": { "name": "variable.other.declaration.dm" }
           }
         }
       ]
@@ -252,8 +394,23 @@
     "type-paths": {
       "patterns": [
         {
-          "name": "entity.name.type.path.dm",
-          "match": "(?<![A-Za-z0-9_)\\]])/(?:(?:datum|atom|area|turf|obj|mob|world|client|list|icon|image|sound|matrix|regex|savefile|database|exception|mutable_appearance|particles|generator|proc|verb|var)(?:/[A-Za-z_][A-Za-z0-9_]*)*|(?:[A-Za-z_][A-Za-z0-9_]*(?:/[A-Za-z_][A-Za-z0-9_]*)+))"
+          "name": "meta.type.path.dm",
+          "match": "(?<![A-Za-z0-9_)\\]])/(?:(?:datum|atom|area|turf|obj|mob|world|client|list|icon|image|sound|matrix|regex|savefile|database|exception|mutable_appearance|particles|generator|proc|verb|var)(?:/[A-Za-z_][A-Za-z0-9_]*)*|(?:[A-Za-z_][A-Za-z0-9_]*(?:/[A-Za-z_][A-Za-z0-9_]*)+))",
+          "captures": {
+            "0": { "patterns": [{ "include": "#path-segments" }] }
+          }
+        }
+      ]
+    },
+    "builtin-calls": {
+      "patterns": [
+        {
+          "name": "support.function.super.dm",
+          "match": "\\.\\.(?=\\s*\\()"
+        },
+        {
+          "name": "support.function.builtin.dm",
+          "match": "\\b(?:list|newlist|alist|icon|image|sound|matrix|regex|filter|file|savefile|database|mutable_appearance|particles|generator|istype|isnull|isnum|istext|islist|ispath|isloc|ismob|isobj|isturf|isarea|isicon|isfile|isinf|isnan|locate|get_step|get_dir|get_dist|range|orange|oview|view|hearers|ohearers|viewers|oviewers|block|bounds|obounds|step|walk|walk_to|flick|animate|browse|browse_rsc|ftp|winset|winget|winshow|winclone|winexists|stat|statpanel|alert|input|output|link|log|abs|min|max|round|floor|ceil|clamp|sin|cos|tan|arcsin|arccos|arctan|sqrt|rand|prob|pick|shuffle|turn|findtext|findtextEx|findlasttext|findlasttextEx|replacetext|replacetextEx|copytext|lentext|lowertext|uppertext|splittext|jointext|text2num|num2text|text2path|text2ascii|ascii2text|html_encode|html_decode|url_encode|url_decode|json_encode|json_decode|md5|sha1|fexists|fdel|fcopy|flist|file2text|text2file|params2list|list2params|typesof|call|call_ext|hascall|ref|refcount|rgb|rgba|hsv|ckey|ckeyEx|cmptext|sorttext|time2text|sleep|shutdown|CRASH|EXCEPTION|ASSERT|stack_trace)\\s*(?=\\()"
         }
       ]
     },
@@ -264,20 +421,28 @@
           "match": "\\b(?:if|else|for|while|do|switch|break|continue|return|goto|spawn|sleep|try|catch|throw|del|new|in|as|to|step|set)\\b"
         },
         {
-          "name": "storage.type.dm",
-          "match": "\\b(?:var|proc|verb|datum|atom|area|turf|obj|mob|list|icon|image|sound|matrix|regex|savefile|database|mutable_appearance|particles|generator|client|world)\\b"
+          "name": "variable.language.dm",
+          "match": "\\b(?:src|usr|args|world|global|vars|callee)\\b"
+        },
+        {
+          "name": "variable.language.return.dm",
+          "match": "(?<![A-Za-z0-9_.])\\.(?=\\s*(?:=|\\+=|-=|\\*=|/=|\\|=|&=|\\|\\|=|&&=|$|;|\\)))"
+        },
+        {
+          "name": "storage.type.var.dm",
+          "match": "\\bvar\\b"
+        },
+        {
+          "name": "storage.type.function.dm",
+          "match": "\\b(?:proc|verb)\\b"
         },
         {
           "name": "storage.modifier.dm",
-          "match": "\\b(?:const|static|global|tmp|final|operator|arglist)\\b"
+          "match": "\\b(?:const|static|global|tmp|final|protected|private|operator|arglist)\\b"
         },
         {
-          "name": "variable.language.dm",
-          "match": "\\b(?:src|usr|args|world|global|vars)\\b"
-        },
-        {
-          "name": "support.function.builtin.dm",
-          "match": "\\b(?:istype|isnull|isnum|istext|islist|ispath|isloc|ismob|isobj|isturf|isarea|isicon|isfile|isinf|isnan|locate|get_step|get_dir|get_dist|range|orange|oview|view|hearers|ohearers|viewers|oviewers|block|bounds|obounds|step|walk|walk_to|flick|animate|browse|browse_rsc|ftp|winset|winget|winshow|winclone|winexists|stat|statpanel|alert|input|output|link|log|abs|min|max|round|floor|ceil|clamp|sin|cos|tan|arcsin|arccos|arctan|sqrt|rand|prob|pick|shuffle|turn|matrix|filter|icon|image|sound|regex|findtext|findtextEx|findlasttext|findlasttextEx|replacetext|replacetextEx|copytext|lentext|lowertext|uppertext|splittext|jointext|text2num|num2text|text2path|text2ascii|ascii2text|html_encode|html_decode|url_encode|url_decode|json_encode|json_decode|md5|sha1|file|fexists|fdel|fcopy|flist|file2text|text2file|params2list|list2params|typesof|call|call_ext|hascall|ref|refcount|rgb|rgba|hsv|ckey|ckeyEx|cmptext|sorttext|time2text|sleep|shutdown|CRASH)\\b"
+          "name": "support.type.builtin.dm",
+          "match": "\\b(?:datum|atom|area|turf|obj|mob|list|icon|image|sound|matrix|regex|savefile|database|mutable_appearance|particles|generator|client|exception)\\b"
         }
       ]
     },
@@ -286,6 +451,18 @@
         {
           "name": "constant.language.dm",
           "match": "\\b(?:null|TRUE|FALSE|NORTH|SOUTH|EAST|WEST|NORTHEAST|NORTHWEST|SOUTHEAST|SOUTHWEST|UP|DOWN|INFINITY)\\b"
+        }
+      ]
+    },
+    "macros": {
+      "patterns": [
+        {
+          "name": "entity.name.function.preprocessor.dm",
+          "match": "\\b(?:[A-Z]{2,}_[A-Z0-9_]+|[A-Z]{3,}[A-Z0-9_]*)\\s*(?=\\()"
+        },
+        {
+          "name": "constant.other.caps.dm",
+          "match": "\\b(?:[A-Z]{2,}_[A-Z0-9_]+|[A-Z]{3,}[A-Z0-9_]*)\\b"
         }
       ]
     },

@@ -11,8 +11,10 @@
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="License: MIT" /></a>
   <a href="https://dmrun.org"><img src="https://img.shields.io/badge/website-dmrun.org-f59e0b.svg" alt="Website: dmrun.org" /></a>
+  <a href="https://marketplace.visualstudio.com/items?itemName=DMRun.vscode-dmrun"><img src="https://img.shields.io/visual-studio-marketplace/v/DMRun.vscode-dmrun?label=VS%20Code&amp;color=2b67d5" alt="VS Code Marketplace" /></a>
   <a href="README_zh.md">简体中文</a> ·
   <a href="https://dmrun.org">Download &amp; Hub</a> ·
+  <a href="https://marketplace.visualstudio.com/items?itemName=DMRun.vscode-dmrun">VS Code Extension</a> ·
   <a href="docs/architecture.md">Architecture</a> ·
   <a href="docs/extensions.md">Extensions</a> ·
   <a href="docs/deployment.md">Deployment</a> ·
@@ -42,7 +44,7 @@ DMRun runs unmodified DreamMaker (`.dme`) projects — including full-size Space
 
 ### For Mappers & Developers
 - **Edit live server maps in real time** — Open maps in DMRun Studio's World Builder, pull live regions (including random Lavaland/space ruins) straight from a running server, tweak tiles and push changes live with zero restart, inspect runtime variables with **Live VV**, and preview changes side-by-side in a live WebGPU viewport — with built-in read-only disk protection for production servers.
-- **All-in-one creator suite** — Built-in `.dmi` sprite editor, GAGS palette previewer, `.dmm` map inspector, plus a VS Code extension with Language Server (`dmrun-lsp`) and debugger (`dmrun-dap`).
+- **All-in-one creator suite & IDE extensions** — Built-in `.dmi` sprite editor, GAGS palette previewer, `.dmm` map inspector & engineering linter, plus the official [**DMRun VS Code Extension**](https://marketplace.visualstudio.com/items?itemName=DMRun.vscode-dmrun) (with bundled `dmrun`, `dmrun-lsp`, `dmrun-dap`, full icon-rendered DMM viewer, DMI studio, and 8-language UI), Zed extension, and a unified **MCP server & AI Agent plugin** (`dmrun-lsp --mcp`).
 
 ## Showcase
 
@@ -63,6 +65,16 @@ Open a link and play right away with WebGPU/WebGL2 rendering, soft shadows, full
 Browse community servers, launch desktop or browser sessions in one click, and open the Operator Console or creator tools directly inside the app:
 
 ![DMRun Unified Launcher and DMRun Studio](docs/showcase-ecosystem.png)
+
+## IDE Extensions & AI Agent Toolchain
+
+DMRun ships first-class developer tooling powered by the same Rust engine (`dmrun-lang`, `dmrun-atelier`, `dmrun-lsp`, `dmrun-dap`):
+
+- **VS Code / Cursor / Windsurf / VSCodium**: Install [**DMRun (`DMRun.vscode-dmrun`)**](https://marketplace.visualstudio.com/items?itemName=DMRun.vscode-dmrun) from the Visual Studio Marketplace (bundles `dmrun`, `dmrun-lsp`, `dmrun-dap`, full icon-rendered `.dmm` viewer, lossless `.dmi` pixel studio, Control Center with one-click Launch/Studio/Hot Reload, auto SS13 `-D CBT` detection, Rust engine source peek, and 8-language UI). See [`tools/vscode-dmrun/README.md`](tools/vscode-dmrun/README.md).
+- **Zed**: Native DM language extension (`tools/zed-dmrun`) backed by `dmrun-lsp` and Tree-sitter.
+- **AI Coding Agents (Antigravity, Claude Code, Cursor, Codex, OpenCode)**:
+  - **Unified MCP Server (`dmrun-lsp --mcp` / `@dmrun/mcp`)**: Exposes 16 tools across LSP semantics & diagnostics, DMRun Rust engine source peek, SS13 DMM engineering linter & atomic lossless map patcher, DMI/GAGS inspection, headless world verification, live `/admin/reload`, and interactive `dmrun-dap` breakpoint/variable/eval debugging.
+  - **Agent Plugin Bundle ([`tools/dmrun-agent-plugin/`](tools/dmrun-agent-plugin/README.md))**: Includes `plugin.json` + `mcp_config.json` (Antigravity), `.claude-plugin/` + `.lsp.json` (Claude Code: `/plugin marketplace add sernseek/dmrun`), progressive `SKILL.md` playbooks, guardrail rules, and a read-only `dm-reviewer` subagent.
 
 ## Performance vs. BYOND 516
 
@@ -131,7 +143,7 @@ CARGO_PROFILE_RELEASE_LTO=thin cargo build --locked --release --features jemallo
 
 ## Documentation & Project Map
 
-- **Key folders**: `server/` (64-bit DM server & compiler), `client/` (Web client & shared UI shell), `native-client/` (Windows/Linux desktop app), `studio/` & `crates/dmrun-studio/` (DMRun Studio & World Builder), `tools/` (VS Code extension, LSP/DAP, packager, installers), `ops/` (Docker, systemd, Nginx, Prometheus).
+- **Key folders**: `server/` (64-bit DM server & compiler), `client/` (Web client & unified Flat UI shell), `native-client/` (Windows/Linux desktop app), `studio/` & `crates/dmrun-studio/` (DMRun Studio & World Builder), `tools/` (VS Code extension, Zed extension, `dmrun-lsp` / `dmrun-dap` / `--mcp`, `@dmrun/mcp` launcher, `dmrun-agent-plugin`, packager, installers), `ops/` (Docker, systemd, Nginx, Prometheus).
 - **Guides**:
   - [Architecture](docs/architecture.md) · [Extension & Interface Contract](docs/extensions.md) · [BYOND 516 Interop](docs/byond-compat.md) · [Opt-In Pixel Movement](docs/pixel-movement.md)
   - [Production Deployment](docs/deployment.md) · [Packaging & Installers](docs/packaging.md)
@@ -145,6 +157,8 @@ cargo test --workspace --locked
 cargo test --locked --manifest-path native-client/Cargo.toml --no-default-features --lib
 (cd client && npm run typecheck && npm test)
 node --test studio/test/*.test.mjs
+node tools/vscode-dmrun/test/extension.test.mjs
+node --test tools/dmrun-mcp/test/mcp-launcher.test.mjs
 ```
 
 ## Contributing, Security & License

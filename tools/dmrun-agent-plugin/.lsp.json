@@ -1,0 +1,12 @@
+{
+  "dm": {
+    "command": "dmrun-lsp",
+    "args": [],
+    "extensionToLanguage": {
+      ".dm": "dm",
+      ".dme": "dm",
+      ".dmf": "dm",
+      ".dms": "dm"
+    }
+  }
+}

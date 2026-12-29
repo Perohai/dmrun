@@ -99,6 +99,23 @@
         "path": "./syntaxes/dm.tmLanguage.json"
       }
     ],
+    "semanticTokenScopes": [
+      {
+        "language": "dm",
+        "scopes": {
+          "type": ["entity.name.type.dm", "support.class.dm"],
+          "function": ["entity.name.function.dm"],
+          "function.defaultLibrary": ["support.function.builtin.dm"],
+          "method": ["entity.name.function.member.dm", "entity.name.function.dm"],
+          "property": ["variable.other.property.dm"],
+          "variable": ["variable.other.readwrite.dm"],
+          "variable.static": ["variable.other.constant.dm", "support.variable.dm"],
+          "parameter": ["variable.parameter.dm"],
+          "macro": ["entity.name.function.preprocessor.dm", "constant.other.caps.dm"],
+          "macro.readonly": ["constant.other.caps.dm", "constant.other.dm"]
+        }
+      }
+    ],
     "customEditors": [
       {
         "viewType": "dmrun.dmiEditor",

@@ -295,10 +295,41 @@ await test("syntaxes/dm.tmLanguage.json compiles every regex and matches DM cons
   assert.ok(typePathRe.test("/datum/component/smoke"));
 
   const procDeclRe = new RegExp(
-    grammar.repository["proc-and-verb-declarations"].patterns[0].match
+    grammar.repository["proc-and-verb-declarations"].patterns[0].begin
   );
   assert.ok(procDeclRe.test("/mob/living/proc/greet(name)"));
   assert.ok(procDeclRe.test("/mob/verb/say_hi()"));
+
+  // Typed parameters, var/static/list/name, builtin list(), and ALL_CAPS macros.
+  const typedParamRe = new RegExp(
+    grammar.repository["proc-parameters"].patterns.find(
+      (p) => p.name === "meta.parameter.typed.dm"
+    ).match
+  );
+  assert.ok(typedParamRe.test("obj/structure/table_frame/frame_used"));
+  assert.ok(typedParamRe.test("datum/source"));
+  assert.ok(typedParamRe.test("atom/movable/AM"));
+
+  const typedVarRe = new RegExp(
+    grammar.repository["var-declarations"].patterns[0].match
+  );
+  const varMatch = "var/static/list/loc_connections".match(typedVarRe);
+  assert.ok(varMatch, "var/static/list/loc_connections must match typed var decl");
+  assert.equal(varMatch[1], "var");
+  assert.equal(varMatch[2], "/static");
+  assert.equal(varMatch[3], "/list");
+  assert.equal(varMatch[5], "loc_connections");
+
+  const builtinCallRe = new RegExp(
+    grammar.repository["builtin-calls"].patterns[1].match
+  );
+  assert.ok(builtinCallRe.test("list("));
+  assert.ok(!builtinCallRe.test("list/loc_connections"));
+
+  const capsMacroRe = new RegExp(grammar.repository.macros.patterns[1].match);
+  assert.ok(capsMacroRe.test("COMSIG_ATOM_ENTERED"));
+  assert.ok(capsMacroRe.test("SIGNAL_HANDLER"));
+  assert.ok(!capsMacroRe.test("AM"), "2-letter parameter names like AM must not be classified as ALL_CAPS macros");
 
   const macroRe = new RegExp(grammar.repository["string-macros"].patterns[0].match);
   assert.ok(macroRe.test("\\the "));
@@ -326,8 +357,11 @@ await test("syntaxes/dm.tmLanguage.json compiles every regex and matches DM cons
   );
   assert.ok(!macroRe.test("\\thefoo"));
 
-  const includeRe = new RegExp(grammar.repository.preprocessor.patterns[0].match);
-  assert.ok(includeRe.test('#include "code/world.dm"'));
+  const includeRule = grammar.repository.preprocessor.patterns.find(
+    (p) => p.name === "meta.preprocessor.include.dm"
+  );
+  assert.ok(includeRule, "grammar must have meta.preprocessor.include.dm");
+  assert.ok(new RegExp(includeRule.match).test('#include "code/world.dm"'));
 });
 
 // ---------------------------------------------------------------------------

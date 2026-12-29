@@ -43,6 +43,7 @@ pub const SEMANTIC_TOKEN_MODIFIERS: &[&str] = &[
     "declaration",    // bit 0
     "readonly",       // bit 1 (const / macro)
     "defaultLibrary", // bit 2 (built-in)
+    "static",         // bit 3 (global / static vars)
 ];
 
 const TOK_TYPE: u32 = 0;
@@ -56,6 +57,7 @@ const TOK_MACRO: u32 = 6;
 const MOD_DECLARATION: u32 = 1 << 0;
 const MOD_READONLY: u32 = 1 << 1;
 const MOD_DEFAULT_LIB: u32 = 1 << 2;
+const MOD_STATIC: u32 = 1 << 3;
 
 #[derive(Debug, Clone)]
 enum ResolvedSymbol {
@@ -916,8 +918,8 @@ impl WorkspaceIndex {
                                 | "switch" | "return" | "spawn" | "sleep" | "new" | "del" | "in"
                                 | "to" | "as" | "src" | "usr" | "args" | "world" | "null" | "try"
                                 | "catch" | "throw" | "break" | "continue" | "goto" | "set"
-                                | "tmp" | "const" | "static" | "global" | "final" | "step"
-                                | "defined"
+                                | "tmp" | "const" | "static" | "global" | "final" | "protected"
+                                | "private" | "step" | "defined"
                         ) {
                             continue;
                         }
@@ -933,29 +935,67 @@ impl WorkspaceIndex {
                                 tok = Some((TOK_MACRO, mods));
                             }
                         } else if let Some(m) = self.macros.get(ident) {
-                            let mut mods = MOD_READONLY;
+                            let mut mods = if m.is_function { 0 } else { MOD_READONLY };
                             if m.is_builtin {
                                 mods |= MOD_DEFAULT_LIB;
                             }
                             tok = Some((TOK_MACRO, mods));
-                        } else if prev_byte == Some(b'/') {
-                            // Segment of a DM path
-                            if next_byte == Some(b'(') {
+                        } else if prev_byte == Some(b'/') || next_byte == Some(b'/') {
+                            // Segment of an absolute or relative DM path (type path, proc decl,
+                            // typed parameter `datum/source`, `atom/movable/AM`, or `var/static/list/x`).
+                            if prev_byte == Some(b'/') && next_byte == Some(b'(') {
                                 tok = Some((TOK_METHOD, MOD_DECLARATION));
                             } else {
-                                // Check full path up to `i`
                                 let mut ps = start;
                                 while ps > span_start && is_path_byte(bytes[ps - 1]) {
                                     ps -= 1;
                                 }
                                 let raw = &line[ps..i];
-                                let cleaned = raw.strip_prefix("var/").map(|r| format!("/{r}")).unwrap_or_else(|| raw.to_owned());
-                                if self.tree.find(&cleaned).is_some() {
+                                let (stripped, is_var_decl, is_static_decl) =
+                                    strip_dm_var_and_modifiers(raw);
+                                let candidate = if stripped.is_empty() {
+                                    String::new()
+                                } else if stripped.starts_with('/') {
+                                    stripped.to_owned()
+                                } else {
+                                    format!("/{stripped}")
+                                };
+                                let is_known_type = !candidate.is_empty()
+                                    && (self.tree.find(&candidate).is_some()
+                                        || is_builtin_dm_type_path(&candidate));
+                                let followed_by_slash = next_byte == Some(b'/');
+
+                                if is_known_type && (followed_by_slash || !is_var_decl) {
                                     tok = Some((TOK_TYPE, 0));
-                                } else if raw.contains("/proc/") || raw.contains("/verb/") {
+                                } else if !followed_by_slash
+                                    && (raw.contains("/proc/")
+                                        || raw.contains("/verb/")
+                                        || raw.starts_with("proc/")
+                                        || raw.starts_with("verb/"))
+                                {
                                     tok = Some((TOK_METHOD, MOD_DECLARATION));
-                                } else if raw.contains("/var/") || raw.starts_with("var/") {
-                                    tok = Some((TOK_PROPERTY, MOD_DECLARATION));
+                                } else if !followed_by_slash {
+                                    if let Some(&is_param) = local_names.get(ident) {
+                                        let mut mods = if is_var_decl { MOD_DECLARATION } else { 0 };
+                                        if is_static_decl {
+                                            mods |= MOD_STATIC;
+                                        }
+                                        tok = Some((
+                                            if is_param { TOK_PARAMETER } else { TOK_VARIABLE },
+                                            mods,
+                                        ));
+                                    } else if is_var_decl {
+                                        let mut mods = MOD_DECLARATION;
+                                        if is_static_decl {
+                                            mods |= MOD_STATIC;
+                                        }
+                                        let kind = if enclosing_proc.is_some() {
+                                            TOK_VARIABLE
+                                        } else {
+                                            TOK_PROPERTY
+                                        };
+                                        tok = Some((kind, mods));
+                                    }
                                 }
                             }
                         } else if let Some(&is_param) = local_names.get(ident) {
@@ -966,6 +1006,8 @@ impl WorkspaceIndex {
                         } else if next_byte == Some(b'(') {
                             if prev_byte == Some(b'.') || prev_byte == Some(b':') {
                                 tok = Some((TOK_METHOD, 0));
+                            } else if is_builtin_dm_constructor(ident) {
+                                tok = Some((TOK_FUNCTION, MOD_DEFAULT_LIB));
                             } else if let Some(p) = self.tree.root().get_proc(ident) {
                                 let mods = if p.is_builtin() { MOD_DEFAULT_LIB } else { 0 };
                                 tok = Some((TOK_FUNCTION, mods));
@@ -982,11 +1024,21 @@ impl WorkspaceIndex {
                                     tok = Some((TOK_PROPERTY, 0));
                                 }
                             }
+                            if tok.is_none()
+                                && (self.tree.root().get_var_declaration(ident).is_some()
+                                    || self.tree.root().get_value(ident).is_some())
+                            {
+                                tok = Some((TOK_VARIABLE, MOD_STATIC));
+                            }
+                        } else if self.tree.root().get_var_declaration(ident).is_some()
+                            || self.tree.root().get_value(ident).is_some()
+                        {
+                            tok = Some((TOK_VARIABLE, MOD_STATIC));
                         }
 
                         if let Some((tt, mods)) = tok {
                             let col = byte_to_utf16_col(line, start);
-                            let len = (i - start) as u32;
+                            let len = ident.encode_utf16().count() as u32;
                             raw_tokens.push((line0, col, len, tt, mods));
                         }
                     } else {
@@ -2392,6 +2444,87 @@ fn icon_state_string_at(line: &str, byte_col: usize) -> Option<String> {
     }
 }
 
+fn strip_dm_var_and_modifiers(raw: &str) -> (&str, bool, bool) {
+    let mut s = raw;
+    let mut is_var_decl = false;
+    let mut is_static = false;
+    if let Some(rest) = s.strip_prefix("var/") {
+        s = rest;
+        is_var_decl = true;
+    } else if let Some(idx) = s.find("/var/") {
+        s = &s[idx + 5..];
+        is_var_decl = true;
+    }
+    loop {
+        if let Some(rest) = s.strip_prefix("static/") {
+            s = rest;
+            is_static = true;
+        } else if let Some(rest) = s.strip_prefix("global/") {
+            s = rest;
+            is_static = true;
+        } else if let Some(rest) = s
+            .strip_prefix("const/")
+            .or_else(|| s.strip_prefix("tmp/"))
+            .or_else(|| s.strip_prefix("final/"))
+            .or_else(|| s.strip_prefix("protected/"))
+            .or_else(|| s.strip_prefix("private/"))
+        {
+            s = rest;
+        } else {
+            break;
+        }
+    }
+    (s, is_var_decl, is_static)
+}
+
+fn is_builtin_dm_type_path(path: &str) -> bool {
+    matches!(
+        path,
+        "/datum"
+            | "/atom"
+            | "/atom/movable"
+            | "/area"
+            | "/turf"
+            | "/obj"
+            | "/mob"
+            | "/world"
+            | "/client"
+            | "/list"
+            | "/icon"
+            | "/image"
+            | "/sound"
+            | "/matrix"
+            | "/regex"
+            | "/savefile"
+            | "/database"
+            | "/exception"
+            | "/mutable_appearance"
+            | "/particles"
+            | "/generator"
+    )
+}
+
+fn is_builtin_dm_constructor(ident: &str) -> bool {
+    matches!(
+        ident,
+        "list"
+            | "newlist"
+            | "alist"
+            | "icon"
+            | "image"
+            | "sound"
+            | "matrix"
+            | "regex"
+            | "filter"
+            | "file"
+            | "savefile"
+            | "database"
+            | "mutable_appearance"
+            | "particles"
+            | "generator"
+    )
+}
+
 #[cfg(test)]
 mod semantic_token_tests {
     use super::*;
@@ -2454,6 +2587,98 @@ mod semantic_token_tests {
             decoded.iter().any(|t| t.0 == 7 && t.3 == TOK_MACRO),
             "expected OPENDREAM macro token in normal DM code: {decoded:?}"
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn semantic_tokens_cover_typed_params_var_modifiers_macros_and_globals() {
+        let dir = std::env::temp_dir().join(format!(
+            "dmrun-lsp-semtok-full-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let dme = dir.join("test.dme");
+        let source = concat!(
+            "#define COMSIG_ATOM_ENTERED \"entered\"\n",
+            "#define PROC_REF(X) .proc/X\n",
+            "#define SIGNAL_HANDLER\n",
+            "var/global/SSobj = null\n",
+            "/datum/element/connect_loc\n",
+            "/obj/structure/table_frame\n",
+            "/obj/structure/table/optable/abductor/proc/Initialize(mapload, obj/structure/table_frame/frame_used)\n",
+            "    var/static/list/loc_connections = list(\n",
+            "        COMSIG_ATOM_ENTERED = PROC_REF(on_entered),\n",
+            "    )\n",
+            "    AddElement(/datum/element/connect_loc, loc_connections)\n",
+            "/obj/structure/table/optable/abductor/proc/on_entered(datum/source, atom/movable/AM)\n",
+            "    SIGNAL_HANDLER\n",
+            "    var/x = SSobj\n",
+        );
+        fs::write(&dme, source).unwrap();
+
+        let index = WorkspaceIndex::build(&dme, &[], &HashMap::new()).unwrap();
+        let res = index.semantic_tokens_full(&dme, &HashMap::new());
+        let data: Vec<u32> = res["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_u64().unwrap() as u32)
+            .collect();
+
+        let lines: Vec<&str> = source.lines().collect();
+        let mut decoded: Vec<(u32, String, u32, u32)> = Vec::new();
+        let (mut line, mut col) = (0u32, 0u32);
+        for chunk in data.chunks_exact(5) {
+            line += chunk[0];
+            col = if chunk[0] == 0 { col + chunk[1] } else { chunk[1] };
+            let text = &lines[line as usize][col as usize..(col + chunk[2]) as usize];
+            decoded.push((line, text.to_owned(), chunk[3], chunk[4]));
+        }
+
+        let find_tok = |l: u32, name: &str| {
+            decoded
+                .iter()
+                .find(|(tl, tn, _, _)| *tl == l && tn == name)
+                .map(|(_, _, tt, mods)| (*tt, *mods))
+        };
+
+        // Line 6: typed parameter `obj/structure/table_frame/frame_used` + `mapload`
+        assert_eq!(find_tok(6, "obj"), Some((TOK_TYPE, 0)), "decoded: {decoded:?}");
+        assert_eq!(find_tok(6, "table_frame"), Some((TOK_TYPE, 0)));
+        assert_eq!(find_tok(6, "frame_used"), Some((TOK_PARAMETER, 0)));
+        assert_eq!(find_tok(6, "mapload"), Some((TOK_PARAMETER, 0)));
+
+        // Line 7: `var/static/list/loc_connections = list(`
+        assert_eq!(find_tok(7, "list"), Some((TOK_TYPE, 0)));
+        assert_eq!(
+            find_tok(7, "loc_connections"),
+            Some((TOK_VARIABLE, MOD_DECLARATION | MOD_STATIC))
+        );
+        // Second `list` on line 7 is constructor call `list(`
+        let list_calls: Vec<_> = decoded
+            .iter()
+            .filter(|(tl, tn, _, _)| *tl == 7 && tn == "list")
+            .collect();
+        assert_eq!(list_calls.len(), 2, "expected type list + call list(): {list_calls:?}");
+        assert_eq!(list_calls[1].2, TOK_FUNCTION);
+        assert_eq!(list_calls[1].3, MOD_DEFAULT_LIB);
+
+        // Line 8: object-like macro `COMSIG_ATOM_ENTERED` + function-like macro `PROC_REF`
+        assert_eq!(find_tok(8, "COMSIG_ATOM_ENTERED"), Some((TOK_MACRO, MOD_READONLY)));
+        assert_eq!(find_tok(8, "PROC_REF"), Some((TOK_MACRO, 0)));
+
+        // Line 11: `datum/source`, `atom/movable/AM`
+        assert_eq!(find_tok(11, "datum"), Some((TOK_TYPE, 0)));
+        assert_eq!(find_tok(11, "source"), Some((TOK_PARAMETER, 0)));
+        assert_eq!(find_tok(11, "atom"), Some((TOK_TYPE, 0)));
+        assert_eq!(find_tok(11, "movable"), Some((TOK_TYPE, 0)));
+        assert_eq!(find_tok(11, "AM"), Some((TOK_PARAMETER, 0)));
+
+        // Line 12 & 13: `SIGNAL_HANDLER` macro + `SSobj` global var
+        assert_eq!(find_tok(12, "SIGNAL_HANDLER"), Some((TOK_MACRO, MOD_READONLY)));
+        assert_eq!(find_tok(13, "SSobj"), Some((TOK_VARIABLE, MOD_STATIC)));
 
         let _ = fs::remove_dir_all(&dir);
     }

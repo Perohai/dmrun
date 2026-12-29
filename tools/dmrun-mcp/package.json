@@ -1,0 +1,36 @@
+{
+  "name": "@dmrun/mcp",
+  "version": "0.1.0",
+  "description": "Zero-config MCP launcher for DMRun (LSP semantic intelligence, DAP live debugging, DMM/DMI/GAGS Atelier tools, headless runner, and live hot-reload)",
+  "license": "MIT",
+  "type": "module",
+  "bin": {
+    "dmrun-mcp": "./bin/dmrun-mcp.mjs"
+  },
+  "files": [
+    "bin/",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/sernseek/dmrun.git",
+    "directory": "tools/dmrun-mcp"
+  },
+  "homepage": "https://dmrun.org",
+  "keywords": [
+    "dmrun",
+    "dreammaker",
+    "ss13",
+    "byond",
+    "mcp",
+    "lsp",
+    "dap",
+    "ai-agent"
+  ],
+  "scripts": {
+    "test": "node --test test/mcp-launcher.test.mjs"
+  }
+}

@@ -11,8 +11,10 @@
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="License: MIT" /></a>
   <a href="https://dmrun.org"><img src="https://img.shields.io/badge/官网-dmrun.org-f59e0b.svg" alt="官网: dmrun.org" /></a>
+  <a href="https://marketplace.visualstudio.com/items?itemName=DMRun.vscode-dmrun"><img src="https://img.shields.io/visual-studio-marketplace/v/DMRun.vscode-dmrun?label=VS%20Code&amp;color=2b67d5" alt="VS Code 插件商店" /></a>
   <a href="README.md">English</a> ·
   <a href="https://dmrun.org">下载与大厅</a> ·
+  <a href="https://marketplace.visualstudio.com/items?itemName=DMRun.vscode-dmrun">VS Code 插件</a> ·
   <a href="docs/architecture.md">架构说明</a> ·
   <a href="docs/deployment.md">生产部署</a> ·
   <a href="docs/byond-compat.md">BYOND 互通</a>
@@ -41,7 +43,7 @@ DMRun 可以直接运行**未经修改的 DreamMaker（`.dme`）项目**（如 `
 
 ### 给地图师与开发者
 - **实时更改运行中的服务器地图** — 在 DMRun Studio 世界建造器里打开地图，或者直接从运行中的服务器拉回任意区域（包括随机生成的拉瓦兰/太空遗迹），修改后**不停服、不踢人一键推送到实机**；支持 **Live VV** 实时改变量、快照回退与分屏 WebGPU 实时预览，生产服自带只读保护，不会误污染服务器磁盘原图。
-- **一站式创作工具** — 内置 `.dmi` 精灵编辑器、GAGS 配色预览、`.dmm` 地图检视器，以及支持代码补全与断点调试的 VS Code 插件。
+- **一站式创作工具与 IDE / AI 扩展** — 内置 `.dmi` 精灵编辑器、GAGS 配色预览、`.dmm` 地图检视与工程检查器，并提供已上架官方商店的 [**DMRun VS Code 插件**](https://marketplace.visualstudio.com/items?itemName=DMRun.vscode-dmrun)（内置 `dmrun`、`dmrun-lsp`、`dmrun-dap`、全图标渲染 DMM 地图预览、DMI 像素工坊与 8 语言界面）、Zed 扩展以及统一的 **AI Agent 插件与 MCP 服务（`dmrun-lsp --mcp`）**。
 
 ## 实机画面
 
@@ -62,6 +64,16 @@ DMRun 可以直接运行**未经修改的 DreamMaker（`.dme`）项目**（如 `
 一站式浏览社区服务器、一键启动桌面端或网页端，并在应用内直接打开服主台与创作工坊：
 
 ![DMRun 统一启动器与 DMRun Studio](docs/showcase-ecosystem.png)
+
+## IDE 扩展与 AI Agent 工具链
+
+基于同一套 Rust 引擎内核（`dmrun-lang`、`dmrun-atelier`、`dmrun-lsp`、`dmrun-dap`），DMRun 为人类开发者与 AI 编程助手提供开箱即用的工具链：
+
+- **VS Code / Cursor / Windsurf / VSCodium**：在 Visual Studio Marketplace 一键安装 [**DMRun（`DMRun.vscode-dmrun`）**](https://marketplace.visualstudio.com/items?itemName=DMRun.vscode-dmrun)——自带跨平台 `dmrun` / `dmrun-lsp` / `dmrun-dap`、完整图标渲染 `.dmm` 地图预览、无损 `.dmi` 精灵编辑器、一键启动世界/热重载/打开 Studio 侧边栏、SS13 `-D CBT` 自动探测、引擎 Rust 源码悬停速查以及 8 语言本地化。详见 [`tools/vscode-dmrun/README.md`](tools/vscode-dmrun/README.md)。
+- **Zed 编辑器**：原生 DM 扩展（`tools/zed-dmrun`），集成 Tree-sitter 与 `dmrun-lsp`。
+- **AI Agent（Antigravity / Claude Code / Cursor / Codex / OpenCode）**：
+  - **统一 MCP 服务（`dmrun-lsp --mcp` / `@dmrun/mcp`）**：一次暴露 16 个工具，覆盖 DM 语义查询与编译/`icon_state` 诊断、DMRun 引擎源码速查、SS13 `.dmm` 工程检查器与原子无损地图修补、`.dmi`/GAGS 资产检查、无头跑服验错、实机热重载以及交互式 `dmrun-dap` 断点/变量/表达式求值调试。
+  - **标准 Agent 插件包（[`tools/dmrun-agent-plugin/`](tools/dmrun-agent-plugin/README.md)）**：同时提供 Antigravity（`plugin.json` + `mcp_config.json`）与 Claude Code（`.claude-plugin/` + `.lsp.json`，支持 `/plugin marketplace add sernseek/dmrun`）规范，内置 3 个按需技能手册、护栏规则与只读审查子代理 `dm-reviewer`。
 
 ## 性能对比（vs. BYOND 516）
 
@@ -130,7 +142,7 @@ CARGO_PROFILE_RELEASE_LTO=thin cargo build --locked --release --features jemallo
 
 ## 仓库结构与文档
 
-- **主要目录**：`server/`（64 位服务端与 DM 编译器）、`client/`（网页客户端与共享外壳）、`native-client/`（Windows/Linux 原生客户端）、`studio/` 与 `crates/dmrun-studio/`（Studio 控制台与世界建造器）、`tools/`（VS Code 插件、LSP/DAP、打包与安装包）、`ops/`（Docker、systemd、Nginx、Prometheus）。
+- **主要目录**：`server/`（64 位服务端与 DM 编译器）、`client/`（网页客户端与统一扁平化外壳）、`native-client/`（Windows/Linux 原生客户端）、`studio/` 与 `crates/dmrun-studio/`（Studio 控制台与世界建造器）、`tools/`（VS Code 插件、Zed 扩展、`dmrun-lsp`/`dmrun-dap`/`--mcp`、`@dmrun/mcp` 启动器、`dmrun-agent-plugin`、打包与安装包）、`ops/`（Docker、systemd、Nginx、Prometheus）。
 - **详细文档**（英文为主）：
   - [系统架构](docs/architecture.md) · [BYOND 516 互通](docs/byond-compat.md) · [可选像素移动集成指南](docs/pixel-movement.md)
   - [生产部署指南](docs/deployment.md) · [客户端与服务端打包](docs/packaging.md)
@@ -144,6 +156,8 @@ cargo test --workspace --locked
 cargo test --locked --manifest-path native-client/Cargo.toml --no-default-features --lib
 (cd client && npm run typecheck && npm test)
 node --test studio/test/*.test.mjs
+node tools/vscode-dmrun/test/extension.test.mjs
+node --test tools/dmrun-mcp/test/mcp-launcher.test.mjs
 ```
 
 ## 参与贡献、安全与协议

@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "dmrun": {
+      "command": "dmrun-lsp",
+      "args": ["--mcp"]
+    }
+  }
+}
