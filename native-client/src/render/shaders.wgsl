@@ -596,6 +596,10 @@ fn fs_blur_separable(in: QuadOut) -> @location(0) vec4<f32> {
     let ratio_init = post.p0.y;
     let total_weight = max(post.p0.z, 1e-6);
     let axis = select(vec2<i32>(1, 0), vec2<i32>(0, 1), post.p0.w > 0.5);
+    // At high DPI, sample once per logical pixel, as if the filter ran
+    // before magnification. Reduced-resolution intermediates use unit steps.
+    let scale = vec2<f32>(dims) / max(post.logical_size, vec2<f32>(1.0));
+    let stride = max(1.0, select(scale.x, scale.y, post.p0.w > 0.5));
 
     var acc = load_premul_clamped(src_tex, pos, dims);
     var ratio = ratio_init;
@@ -604,7 +608,7 @@ fn fs_blur_separable(in: QuadOut) -> @location(0) vec4<f32> {
     for (var i: i32 = 1; i <= radius; i = i + 1) {
         weight = weight * ratio;
         ratio = ratio * step_ratio;
-        let delta = axis * i;
+        let delta = axis * i32(round(f32(i) * stride));
         acc = acc + weight * (
             load_premul_clamped(src_tex, pos + delta, dims)
             + load_premul_clamped(src_tex, pos - delta, dims)
@@ -623,6 +627,18 @@ fn sample_shadow_alpha_linear(u: f32, v: f32, dv: f32) -> f32 {
         return 0.5 * (a0 + a1);
     }
     return textureSampleLevel(src_tex, post_samp, vec2<f32>(u, v), 0.0).a;
+}
+
+fn composite_shadow(dst: vec4<f32>, blurred: f32) -> vec4<f32> {
+    let shadow_only = post.p1.x > 0.5;
+    if (post.p1.w > 0.5) {
+        // Negative size casts the inverted mask inside the original silhouette.
+        let strength = (1.0 - blurred) * post.color.a;
+        let inner = vec4<f32>(post.color.rgb, 1.0) * (dst.a * strength);
+        return select(dst * (1.0 - strength) + inner, inner, shadow_only);
+    }
+    let shadow = vec4<f32>(post.color.rgb, 1.0) * (blurred * post.color.a);
+    return select(dst + shadow * (1.0 - dst.a), shadow, shadow_only);
 }
 
 @fragment
@@ -689,18 +705,9 @@ fn fs_drop_shadow(in: QuadOut) -> @location(0) vec4<f32> {
             textureSampleLevel(src_tex, post_samp, clamp(shadow_uv, vec2<f32>(0.0), vec2<f32>(1.0)), 0.0).a,
             in_bounds,
         );
-        let shadow_a = blurred * post.color.a;
-        let shadow_premul = vec4<f32>(post.color.rgb * shadow_a, shadow_a);
-        let shadow_only = post.p1.x > 0.5;
-        if (shadow_only) {
-            return shadow_premul;
-        }
         let aux_dims = vec2<i32>(textureDimensions(aux_tex, 0));
         let dst_p = load_premul_clamped(aux_tex, pos, aux_dims);
-        return vec4<f32>(
-            dst_p.rgb + shadow_premul.rgb * (1.0 - dst_p.a),
-            dst_p.a + shadow_premul.a * (1.0 - dst_p.a),
-        );
+        return composite_shadow(dst_p, blurred);
     }
 
     // Offset is in BYOND logical px (+Y up); framebuffer Y points down, so negate Y.
@@ -715,6 +722,8 @@ fn fs_drop_shadow(in: QuadOut) -> @location(0) vec4<f32> {
     );
     let base_p = pos - shift_px;
     let axis = select(vec2<i32>(1, 0), vec2<i32>(0, 1), mode == 2);
+    let axis_scale = select(px_per_logical.x, px_per_logical.y, mode == 2);
+    let stride = max(1.0, axis_scale);
 
     var sum = load_alpha_clamped(src_tex, base_p, dims);
     var ratio = ratio_init;
@@ -723,7 +732,7 @@ fn fs_drop_shadow(in: QuadOut) -> @location(0) vec4<f32> {
     for (var i: i32 = 1; i <= radius; i = i + 1) {
         weight = weight * ratio;
         ratio = ratio * step_ratio;
-        let delta = axis * i;
+        let delta = axis * i32(round(f32(i) * stride));
         sum = sum + weight * (
             load_alpha_clamped(src_tex, base_p + delta, dims)
             + load_alpha_clamped(src_tex, base_p - delta, dims)
@@ -734,17 +743,8 @@ fn fs_drop_shadow(in: QuadOut) -> @location(0) vec4<f32> {
         return vec4<f32>(0.0, 0.0, 0.0, blurred);
     }
 
-    let shadow_a = blurred * post.color.a;
-    let shadow_premul = vec4<f32>(post.color.rgb * shadow_a, shadow_a);
-    let shadow_only = post.p1.x > 0.5;
-    if (shadow_only) {
-        return shadow_premul;
-    }
     let dst_p = load_premul_clamped(aux_tex, pos, dims);
-    return vec4<f32>(
-        dst_p.rgb + shadow_premul.rgb * (1.0 - dst_p.a),
-        dst_p.a + shadow_premul.a * (1.0 - dst_p.a),
-    );
+    return composite_shadow(dst_p, blurred);
 }
 
 @fragment

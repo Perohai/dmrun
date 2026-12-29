@@ -3693,6 +3693,8 @@ impl WgpuCompositor {
         let s3 = filter_scratch_base + 1;
         let next_alt = |c: usize| -> usize { if c == s0 { s1 } else { s0 } };
         let origin_shift = filter_origin_shift(logical_size, filter_origin);
+        let texels_per_pixel = (out_w as f32 / logical_size[0].max(1.0))
+            .min(out_h as f32 / logical_size[1].max(1.0));
 
         // Look ahead to the next effective pass. Skipped cosmetic passes and
         // malformed colors must not discard a straight-RGBA intermediate.
@@ -3905,7 +3907,8 @@ impl WgpuCompositor {
                     cur = alt;
                 }
                 "blur" => {
-                    let kernel = compute_gaussian_kernel(f.size.unwrap_or(1.0));
+                    let kernel =
+                        compute_gaussian_kernel(f.size.unwrap_or(1.0) * texels_per_pixel.min(1.0));
                     if kernel.radius == 0 {
                         continue;
                     }
@@ -4018,12 +4021,12 @@ impl WgpuCompositor {
                     // (and large scissored dilated targets): runs dilation & separable Gaussian blur
                     // on `filter_half_targets`, cutting shadow texel fetches by 16x-64x and preventing
                     // Windows 2s GPU TDR timeouts while matching logical-pixel radius across HiDPI!
-                    if should_use_half_res_drop_shadow(scissor, out_w, out_h, size, dilate_r) {
+                    if should_use_half_res_drop_shadow(scissor, out_w, out_h, size.abs(), dilate_r) {
                         let (hw, hh) = self.ensure_filter_half_targets(device, logical_size);
                         let down_ratio = (hw as f32 / logical_size[0].max(1.0))
                             .min(hh as f32 / logical_size[1].max(1.0))
                             .clamp(0.15, 1.0);
-                        let half_kernel = compute_gaussian_kernel(size * down_ratio);
+                        let half_kernel = drop_shadow_kernel(size, down_ratio);
                         let half0_key = BgTexKey::FilterHalf(0);
                         let half1_key = BgTexKey::FilterHalf(1);
                         let blur_out_key = if dilate_r > 0 {
@@ -4388,7 +4391,7 @@ impl WgpuCompositor {
                         continue;
                     }
 
-                    let kernel = compute_gaussian_kernel(size);
+                    let kernel = drop_shadow_kernel(size, texels_per_pixel);
                     // Clamp full-res dilation radius strictly to <= 6 px (matching WGSL `mode == 0`)
                     // so worst-case dilation never exceeds Windows' 2s GPU TDR timeout.
                     let full_dilate_r = dilate_r.min(FULL_RES_MAX_DROP_SHADOW_DILATE_R);
@@ -4618,7 +4621,7 @@ impl WgpuCompositor {
                         .min(hh as f32 / logical_size[1].max(1.0))
                         .clamp(0.15, 1.0);
                     let extract_r = f.offset.unwrap_or(0.0).max(0.).round().min(12.0);
-                    let kernel = compute_gaussian_kernel(f.size.unwrap_or(1.0) * down_ratio);
+                    let kernel = compute_gaussian_kernel(f.size.unwrap_or(1.0) * 0.5 * down_ratio);
                     let glow_alpha = (f.alpha.unwrap_or(255.0) / 255.0).clamp(0.0, 1.0);
                     let glow_only = (f.flags.unwrap_or(0) & 1) != 0;
                     let src_key = BgTexKey::PlaneTarget(cur);
