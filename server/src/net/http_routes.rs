@@ -497,7 +497,7 @@ impl ClientAssets {
             return;
         }
         if url == "/" {
-            match http_asset::load_rendered_index(client_dir, cdn.is_some()) {
+            match http_asset::load_rendered_index(client_dir, cdn.is_some(), branding.active_banner_url()) {
                 Some(entry) => http_asset::respond_static(req, &entry, "text/html; charset=utf-8"),
                 None => { let _ = req.respond(tiny_http::Response::from_string("not found").with_status_code(404)); }
             }
@@ -806,6 +806,42 @@ mod tests {
         assert_eq!(env_empty.banner_url.as_deref(), Some("https://cdn.example/a.webp"));
         assert_eq!(env_empty.banner_urls, multi.banner_urls);
         assert_eq!(env_empty.banner_rotate_secs, Some(300));
+
+        // Server-rendered index.html preloads and unhides #server-banner-wrap so /play/ never flashes default art.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("index.html"),
+            "<!doctype html><html><head><title>DMRun</title></head><body>\
+             <div id=\"server-banner-wrap\" class=\"server-banner\" hidden>\
+             <img id=\"server-banner\" alt=\"\" decoding=\"async\" referrerpolicy=\"no-referrer\">\
+             </div></body></html>",
+        )
+        .unwrap();
+        let plain = http_asset::load_rendered_index(dir.path(), false, None).unwrap();
+        let plain_html = std::str::from_utf8(&plain.raw).unwrap();
+        assert!(plain_html.contains("class=\"server-banner\" hidden>"));
+
+        let ssr = http_asset::load_rendered_index(
+            dir.path(),
+            false,
+            Some("https://cdn.example/cover.webp"),
+        )
+        .unwrap();
+        let ssr_html = std::str::from_utf8(&ssr.raw).unwrap();
+        assert!(ssr_html.contains("<link rel=\"preload\" as=\"image\" href=\"https://cdn.example/cover.webp\" referrerpolicy=\"no-referrer\">"));
+        assert!(ssr_html.contains("<div id=\"server-banner-wrap\" class=\"server-banner\">"));
+        assert!(ssr_html.contains("src=\"https://cdn.example/cover.webp\" data-banner-src=\"https://cdn.example/cover.webp\""));
+
+        // Unsafe URL schemes must never be injected into index.html.
+        let unsafe_ssr = http_asset::load_rendered_index(
+            dir.path(),
+            false,
+            Some("javascript:alert(1)"),
+        )
+        .unwrap();
+        let unsafe_html = std::str::from_utf8(&unsafe_ssr.raw).unwrap();
+        assert!(unsafe_html.contains("class=\"server-banner\" hidden>"));
+        assert!(!unsafe_html.contains("javascript:"));
     }
 
     #[test]

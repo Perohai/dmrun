@@ -345,6 +345,7 @@ export class WebLauncherAdapter implements LauncherHostAdapter {
     }
     this.state.recentAddresses = this.loadJson<string[]>('recents', []);
     this.state.studio.remoteUrl = this.loadJson<string>('remoteStudioUrl', '');
+    this.state.directory.loading = true;
     this.state.directory.activeMirror = this.mirrors[0] ?? DEFAULT_MIRRORS[0];
     this.restoreHubPassport();
   }

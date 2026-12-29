@@ -470,6 +470,33 @@ struct RenderedIndexKey {
     has_cdn: bool,
     entry_v: Option<String>,
     hero_v: Option<String>,
+    banner_url: Option<String>,
+}
+
+fn safe_banner_html_attr(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let allowed = lower.starts_with("https://")
+        || lower.starts_with("http://")
+        || (trimmed.starts_with('/') && !trimmed.starts_with("//"));
+    if !allowed {
+        return None;
+    }
+    let mut escaped = String::with_capacity(trimmed.len());
+    for ch in trimmed.chars() {
+        match ch {
+            '&' => escaped.push_str("&amp;"),
+            '"' => escaped.push_str("&quot;"),
+            '\'' => escaped.push_str("&#39;"),
+            '<' => escaped.push_str("&lt;"),
+            '>' => escaped.push_str("&gt;"),
+            _ => escaped.push(ch),
+        }
+    }
+    Some(escaped)
 }
 
 static STATIC_FILES: LazyLock<Mutex<StaticFileCache>> =
@@ -519,38 +546,59 @@ pub(super) fn load_static_file(path: &Path) -> Option<Arc<CachedStaticFile>> {
     })
 }
 
-pub(super) fn load_rendered_index(client_dir: &Path, has_cdn: bool) -> Option<Arc<CachedStaticFile>> {
+pub(super) fn load_rendered_index(
+    client_dir: &Path,
+    has_cdn: bool,
+    banner_url: Option<&str>,
+) -> Option<Arc<CachedStaticFile>> {
     let index_path = client_dir.join("index.html");
     let index = load_static_file(&index_path)?;
     let entry_v = load_static_file(&client_dir.join("dist").join("entry.js"))
         .map(|entry| entry.version_prefix(8).to_owned());
     let hero_v = load_static_file(&client_dir.join("dist").join("hero-station.webp"))
         .map(|hero| hero.version_prefix(8).to_owned());
+    let safe_banner = banner_url.and_then(safe_banner_html_attr);
     let key = RenderedIndexKey {
         path: index_path,
         index_sha: index.sha256.clone(),
         has_cdn,
         entry_v: entry_v.clone(),
         hero_v: hero_v.clone(),
+        banner_url: safe_banner.clone(),
     };
     if let Some(hit) = RENDERED_INDEX.lock().unwrap().get(&key).cloned() {
         return Some(hit);
     }
     let rendered = match std::str::from_utf8(&index.raw) {
         Ok(text) => {
-            let mut html = if has_cdn {
-                if let Some(pos) = text.find("<head>") {
-                    let mut out = String::with_capacity(text.len() + 64);
-                    out.push_str(&text[..pos + 6]);
-                    out.push_str("<meta name=dmrun-asset-cdn>");
-                    out.push_str(&text[pos + 6..]);
-                    out
-                } else {
-                    text.to_owned()
+            let mut html = text.to_owned();
+            if has_cdn || safe_banner.is_some() {
+                if let Some(pos) = html.find("<head>") {
+                    let mut head_inject = String::new();
+                    if has_cdn {
+                        head_inject.push_str("<meta name=dmrun-asset-cdn>");
+                    }
+                    if let Some(escaped) = safe_banner.as_deref() {
+                        head_inject.push_str(&format!(
+                            "<link rel=\"preload\" as=\"image\" href=\"{escaped}\" referrerpolicy=\"no-referrer\">"
+                        ));
+                    }
+                    html.insert_str(pos + 6, &head_inject);
                 }
-            } else {
-                text.to_owned()
-            };
+            }
+            if let Some(escaped) = safe_banner.as_deref() {
+                html = html
+                    .replace(
+                        "<div id=\"server-banner-wrap\" class=\"server-banner\" hidden>",
+                        "<div id=\"server-banner-wrap\" class=\"server-banner\">",
+                    )
+                    .replace(
+                        "<img id=\"server-banner\" alt=\"\" decoding=\"async\" referrerpolicy=\"no-referrer\">",
+                        &format!(
+                            "<img id=\"server-banner\" src=\"{escaped}\" data-banner-src=\"{escaped}\" alt=\"\" decoding=\"async\" referrerpolicy=\"no-referrer\" onerror=\"this.parentElement.hidden=true\">"
+                        ),
+                    );
+            }
             if let Some(v) = entry_v.as_deref() {
                 html = html
                     .replace("./dist/entry.js\"", &format!("./dist/entry.js?v={v}\""))

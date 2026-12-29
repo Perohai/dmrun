@@ -3821,6 +3821,23 @@ function nextUsableLoginBannerIndex(startIdx: number): number {
   return -1;
 }
 
+function loginBannerStorageKey(): string {
+  try {
+    const base = (location.pathname.replace(/\/[^/]*$/, '/') || '/');
+    return `dmrun-banner:${base}`;
+  } catch {
+    return 'dmrun-banner:/';
+  }
+}
+
+function persistLoginBannerCache(url: string | null) {
+  try {
+    const key = loginBannerStorageKey();
+    if (url) localStorage.setItem(key, url);
+    else localStorage.removeItem(key);
+  } catch { /* ignore storage errors */ }
+}
+
 function showLoginBannerAt(bannerWrap: HTMLElement, bannerImg: HTMLImageElement, idx: number) {
   const usableIdx = nextUsableLoginBannerIndex(idx);
   if (usableIdx < 0) {
@@ -3830,28 +3847,32 @@ function showLoginBannerAt(bannerWrap: HTMLElement, bannerImg: HTMLImageElement,
   }
   loginBannerIndex = usableIdx;
   const nextBanner = loginBannerUrls[usableIdx];
+  bannerImg.onerror = () => {
+    loginBannerFailed.add(nextBanner);
+    bannerImg.dataset.bannerFailed = nextBanner;
+    const fallbackIdx = nextUsableLoginBannerIndex((usableIdx + 1) % loginBannerUrls.length);
+    if (fallbackIdx >= 0 && fallbackIdx !== usableIdx) {
+      showLoginBannerAt(bannerWrap, bannerImg, fallbackIdx);
+    } else {
+      stopLoginBannerRotation();
+      bannerWrap.hidden = true;
+    }
+  };
+  bannerImg.onload = () => {
+    if (bannerImg.dataset.bannerSrc === nextBanner) bannerWrap.hidden = false;
+  };
   if (bannerImg.dataset.bannerSrc !== nextBanner) {
     bannerImg.dataset.bannerSrc = nextBanner;
-    bannerImg.onerror = () => {
-      loginBannerFailed.add(nextBanner);
-      bannerImg.dataset.bannerFailed = nextBanner;
-      const fallbackIdx = nextUsableLoginBannerIndex((usableIdx + 1) % loginBannerUrls.length);
-      if (fallbackIdx >= 0 && fallbackIdx !== usableIdx) {
-        showLoginBannerAt(bannerWrap, bannerImg, fallbackIdx);
-      } else {
-        stopLoginBannerRotation();
-        bannerWrap.hidden = true;
-      }
-    };
-    bannerImg.onload = () => {
-      if (bannerImg.dataset.bannerSrc === nextBanner) bannerWrap.hidden = false;
-    };
     bannerImg.src = nextBanner;
   }
   bannerWrap.hidden = false;
 }
 
 function syncLoginBanner(bannerWrap: HTMLElement, bannerImg: HTMLImageElement) {
+  // Keep any SSR-injected or locally cached banner visible while the initial /status probe is in flight.
+  if (loginStatus === undefined) {
+    return;
+  }
   const nextUrls = loginStatus?.bannerUrls?.length
     ? loginStatus.bannerUrls
     : (loginStatus?.bannerUrl ? [loginStatus.bannerUrl] : []);
@@ -3864,6 +3885,7 @@ function syncLoginBanner(bannerWrap: HTMLElement, bannerImg: HTMLImageElement) {
     loginBannerFailed.clear();
   }
   if (loginBannerUrls.length === 0) {
+    if (loginStatus !== null) persistLoginBannerCache(null);
     stopLoginBannerRotation();
     delete bannerImg.dataset.bannerSrc;
     delete bannerImg.dataset.bannerFailed;
@@ -3872,6 +3894,7 @@ function syncLoginBanner(bannerWrap: HTMLElement, bannerImg: HTMLImageElement) {
     bannerWrap.hidden = true;
     return;
   }
+  persistLoginBannerCache(loginBannerUrls[0]);
   showLoginBannerAt(bannerWrap, bannerImg, loginBannerIndex);
   const usableCount = loginBannerUrls.filter((u) => !loginBannerFailed.has(u)).length;
   const reducedMotion = document.defaultView?.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches ?? false;

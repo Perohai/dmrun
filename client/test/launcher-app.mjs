@@ -4526,3 +4526,89 @@ test('Hero Stage cycles multi-banner cover URLs smoothly with indicators and err
   });
   assert.equal(document.getElementById('dm-hero-art-img').getAttribute('src'), 'https://cdn.example/2.webp');
 });
+
+test('Web Launcher suppresses default hero art flash during initial load and reuses cached hero banner on reload', async (t) => {
+  const css = readFileSync(new URL('../src/launcher-app.css', import.meta.url), 'utf8');
+  assert.match(
+    css,
+    /\.dm-lbar-brand\s*>\s*span:nth-child\(2\)\s*\{[^}]*max-width:\s*clamp\(/,
+    'titlebar brand name must allow long localized mirror names like "DMRun 中国镜像站" without 14ch truncation',
+  );
+
+  // 1. Cold visit: while Web directory is still loading, do not flash built-in default artwork.
+  const { window, document } = setupDom(t);
+  let resolveDir;
+  const dirPromise = new Promise((r) => { resolveDir = r; });
+  const adapter = new WebLauncherAdapter({
+    storage: window.localStorage,
+    fetchImpl: async (url) => {
+      const s = String(url);
+      if (s.includes('/launcher-presets.json')) {
+        return new Response(JSON.stringify({ brand: { name: 'DMRun 中国镜像站' } }), { status: 200 });
+      }
+      if (s.includes('/api/v1/servers')) {
+        await dirPromise;
+        return new Response(JSON.stringify({
+          servers: [{
+            id: 'station-1',
+            name: 'TianGuan13',
+            address: 'https://spacestation14cn.com/play/',
+            banner_url: 'https://spacestation14cn.com/banners/hole.webp',
+            banner_urls: [
+              'https://spacestation14cn.com/banners/hole.webp',
+              'https://spacestation14cn.com/banners/honk.webp',
+            ],
+            players: 37,
+            online: true,
+          }],
+        }), { status: 200 });
+      }
+      return new Response('{}', { status: 404 });
+    },
+  });
+  const app = new LauncherApp({
+    doc: document,
+    mount: document.getElementById('mount'),
+    adapter,
+    locale: 'zh-Hans',
+    heroRotateIntervalMs: 0,
+    heroBannerRotateIntervalMs: 0,
+  });
+  t.after(() => app.dispose());
+
+  // Immediately after boot (before directory responds), default hero-station.webp must NOT be shown.
+  const initialImg = document.getElementById('dm-hero-art-img');
+  assert.equal(initialImg.hidden, true);
+  assert.equal(initialImg.getAttribute('src'), null);
+
+  // Once directory resolves, declared banner paints and gets cached in localStorage.
+  resolveDir();
+  for (let i = 0; i < 12; i++) await new Promise((r) => setTimeout(r, 5));
+  const loadedImg = document.getElementById('dm-hero-art-img');
+  assert.equal(loadedImg.hidden, false);
+  assert.equal(loadedImg.getAttribute('src'), 'https://spacestation14cn.com/banners/hole.webp');
+  assert.equal(
+    window.localStorage.getItem('dmrun-web-launcher:lastHeroBanner'),
+    'https://spacestation14cn.com/banners/hole.webp',
+  );
+
+  // 2. Simulated reload: second LauncherApp instance paints cached declared banner at 0ms before fetch resolves.
+  const mount2 = document.createElement('div');
+  document.body.append(mount2);
+  const neverAdapter = new WebLauncherAdapter({
+    storage: window.localStorage,
+    fetchImpl: () => new Promise(() => {}),
+  });
+  const app2 = new LauncherApp({
+    doc: document,
+    mount: mount2,
+    adapter: neverAdapter,
+    locale: 'zh-Hans',
+    heroRotateIntervalMs: 0,
+    heroBannerRotateIntervalMs: 0,
+  });
+  t.after(() => { app2.dispose(); mount2.remove(); });
+  const reloadImg = mount2.querySelector('#dm-hero-art-img');
+  assert.equal(reloadImg.hidden, false);
+  assert.equal(reloadImg.getAttribute('src'), 'https://spacestation14cn.com/banners/hole.webp');
+});

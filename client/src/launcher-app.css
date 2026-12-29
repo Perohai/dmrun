@@ -102,7 +102,11 @@ body[data-launcher-mode="web"] .dm-launcher-root {
   color: var(--fg);
   white-space: nowrap;
 }
-.dm-lbar-brand > span:nth-child(2),
+.dm-lbar-brand > span:nth-child(2) {
+  max-width: clamp(16ch, 24vw, 32ch);
+  text-overflow: ellipsis;
+  overflow: hidden;
+}
 .dm-lbar-ver {
   max-width: 14ch;
   text-overflow: ellipsis;

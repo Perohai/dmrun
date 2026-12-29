@@ -1723,6 +1723,10 @@ impl ServerBranding {
         self.banner_url.as_deref()
     }
 
+    pub(crate) fn active_banner_url(&self) -> Option<&str> {
+        self.active_banner_url_at(current_unix_secs())
+    }
+
     pub(crate) fn apply(&self, data: &mut serde_json::Value) {
         self.apply_at(data, current_unix_secs());
     }

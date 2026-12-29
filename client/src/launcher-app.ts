@@ -62,8 +62,10 @@ import {
   HERO_ROTATE_INTERVAL_MS,
   HERO_BANNER_ROTATE_INTERVAL_MS,
   defaultHeroStationArtUrl,
+  normalizeBannerUrls,
   resolveHeroArtUrl,
   resolveHeroArtUrls,
+  safeImageUrl,
   normalizeHubAccount,
   normalizeHubByondPending,
   normalizeHubExternalProviders,
@@ -301,6 +303,7 @@ export class LauncherApp {
   private heroBannerImgEl: HTMLImageElement | null = null;
   private heroBannerOverlayEl: HTMLImageElement | null = null;
   private heroBannerDotsEl: HTMLElement | null = null;
+  private hasAppliedLauncherState = false;
   private disposed = false;
 
   // Titlebar dropdown popovers & Modals
@@ -1326,6 +1329,7 @@ export class LauncherApp {
   }
 
   applyLauncherState(next: LauncherStateSnapshot): void {
+    this.hasAppliedLauncherState = true;
     const previous = this.state.directory;
     const prevWorkspace = this.state.studio.workspace;
     const loaded = next.directory && !next.directory.loading && !next.directory.error;
@@ -2495,6 +2499,7 @@ export class LauncherApp {
     this.setIcon(logoWrap, ICONS.orbit);
     const brandName = this.doc.createElement('span');
     brandName.textContent = this.state.presetBrand?.name || 'DMRun';
+    brandName.title = brandName.textContent;
     brand.append(logoWrap, brandName);
     const displayVersion = this.state.version
       || (this.adapter.mode === 'web' && this.releases.version && this.releases.version !== 'latest' ? this.releases.version : '');
@@ -2991,6 +2996,28 @@ export class LauncherApp {
     this.syncRibbon(shell, stations);
   }
 
+  private readCachedWebHeroBanner(): string {
+    if (this.adapter.mode !== 'web') return '';
+    try {
+      const raw = this.win.localStorage?.getItem('dmrun-web-launcher:lastHeroBanner');
+      return safeImageUrl(raw);
+    } catch {
+      return '';
+    }
+  }
+
+  private writeCachedWebHeroBanner(url: string | null): void {
+    if (this.adapter.mode !== 'web') return;
+    try {
+      const store = this.win.localStorage;
+      if (!store) return;
+      if (url) store.setItem('dmrun-web-launcher:lastHeroBanner', url);
+      else store.removeItem('dmrun-web-launcher:lastHeroBanner');
+    } catch {
+      /* ignore storage restrictions */
+    }
+  }
+
   private syncHero(shell: HTMLElement, stations: UnifiedStation[]): void {
     const rotationList = this.getHeroRotationStations(stations);
     this.syncHeroRotation(rotationList.length > 1);
@@ -2998,17 +3025,33 @@ export class LauncherApp {
       ?? stations[0]
       ?? null;
 
+    const presetBanner = safeImageUrl(this.state.presetBrand?.heroBanner);
+    const heroPending = !heroStation && !presetBanner && (
+      this.state.directory.loading ||
+      (this.adapter.mode === 'web' && !this.hasAppliedLauncherState)
+    );
     const snapshot = JSON.stringify([heroStation, this.heroUserPinned, this.state.presetBrand,
-      rotationList.map(st => [st.httpBase, st.name]), this.state.directory.error]);
+      rotationList.map(st => [st.httpBase, st.name]), this.state.directory.error, heroPending]);
     if (snapshot === this.heroSnapshot) return;
     this.heroSnapshot = snapshot;
     const defaultArt = defaultHeroStationArtUrl(this.adapter.mode);
-    const artUrls = resolveHeroArtUrls({
-      bannerUrl: heroStation?.bannerUrl,
-      bannerUrls: heroStation?.bannerUrls,
-      presetBanner: this.state.presetBrand?.heroBanner,
-      mode: this.adapter.mode,
-    });
+    const cachedBanner = heroPending ? this.readCachedWebHeroBanner() : '';
+    const artUrls = heroPending
+      ? (cachedBanner ? [cachedBanner] : [])
+      : resolveHeroArtUrls({
+          bannerUrl: heroStation?.bannerUrl,
+          bannerUrls: heroStation?.bannerUrls,
+          presetBanner: this.state.presetBrand?.heroBanner,
+          mode: this.adapter.mode,
+        });
+    if (!heroPending && this.adapter.mode === 'web') {
+      const serverBanners = heroStation ? normalizeBannerUrls(heroStation.bannerUrl, heroStation.bannerUrls) : [];
+      if (serverBanners.length > 0) {
+        this.writeCachedWebHeroBanner(serverBanners[0]);
+      } else if (!this.state.directory.loading && !this.state.directory.error) {
+        this.writeCachedWebHeroBanner(null);
+      }
+    }
     const stationKey = heroStation ? (heroStation.httpBase || heroStation.address) : '';
     const urlsChanged =
       stationKey !== this.heroBannerStationKey ||
@@ -3027,7 +3070,9 @@ export class LauncherApp {
     this.heroBannerFadeGen += 1;
 
     const initialIdx = this.findNextUsableHeroBannerIndex(this.heroBannerIndex);
-    const artUrl = initialIdx >= 0 ? this.heroBannerUrls[initialIdx] : defaultArt;
+    const artUrl = heroPending
+      ? (initialIdx >= 0 ? this.heroBannerUrls[initialIdx] : '')
+      : (initialIdx >= 0 ? this.heroBannerUrls[initialIdx] : defaultArt);
     if (initialIdx >= 0) {
       this.heroBannerIndex = initialIdx;
     }
@@ -3055,11 +3100,23 @@ export class LauncherApp {
     overlayImg.alt = '';
     overlayImg.setAttribute('aria-hidden', 'true');
     const showArt = (url: string): void => {
+      if (!url) {
+        artImg.hidden = true;
+        if (typeof artImg.removeAttribute === 'function') artImg.removeAttribute('src');
+        this.root.style.removeProperty('--hero-art');
+        return;
+      }
+      artImg.hidden = false;
       artImg.src = url;
       this.root.style.setProperty('--hero-art', `url(${JSON.stringify(artImg.src)})`);
     };
     showArt(artUrl);
     artImg.addEventListener('error', () => {
+      if (heroPending) {
+        this.writeCachedWebHeroBanner(null);
+        showArt('');
+        return;
+      }
       if (this.heroBannerUrls.length > 1) {
         const failedUrl = this.heroBannerUrls[this.heroBannerIndex];
         if (failedUrl) this.heroBannerFailed.add(failedUrl);

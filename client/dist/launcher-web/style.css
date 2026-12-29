@@ -237,7 +237,11 @@ body[data-launcher-mode="web"] .dm-launcher-root {
   color: var(--fg);
   white-space: nowrap;
 }
-.dm-lbar-brand > span:nth-child(2),
+.dm-lbar-brand > span:nth-child(2) {
+  max-width: clamp(16ch, 24vw, 32ch);
+  text-overflow: ellipsis;
+  overflow: hidden;
+}
 .dm-lbar-ver {
   max-width: 14ch;
   text-overflow: ellipsis;
@@ -4774,6 +4778,7 @@ button.dm-cselect-option[aria-selected="true"] .dm-cselect-check {
 :root[data-style="flat"] .brand-panel::after { content: none; }
 :root[data-style="flat"] :is(.brand-art, .server-banner) { position: absolute; inset: 0 var(--login-form) 0 0; }
 :root[data-style="flat"] .server-banner { z-index: -1; max-height: none; margin: 0; border: 0; border-radius: 0; aspect-ratio: auto; }
+:root[data-style="flat"] .login-layout:has(#server-banner-wrap:not([hidden])) .brand-art { visibility: hidden; }
 :root[data-style="flat"] .login-actions { position: absolute; top: 24px; right: 32px; width: calc(var(--login-form) - 64px); }
 :root[data-style="flat"] .wordmark { gap: 8px; font-size: 15px; font-weight: 600; letter-spacing: 0; }
 :root[data-style="flat"] .wordmark img { width: 24px; height: 24px; border-radius: 4px; }
