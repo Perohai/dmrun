@@ -29,6 +29,7 @@ import {
   orderReleaseArtifacts,
   resolveHeroArtUrl,
   resolveHeroArtUrls,
+  resolveHeroImageFit,
   resolveServerWebUrl,
   safeImageUrl,
   usableStationAddress,
@@ -4592,4 +4593,60 @@ test('Web Launcher suppresses default hero art flash during initial load and reu
   const reloadImg = mount2.querySelector('#dm-hero-art-img');
   assert.equal(reloadImg.hidden, false);
   assert.equal(reloadImg.getAttribute('src'), 'https://spacestation14cn.com/banners/hole.webp');
+});
+
+test('adaptive hero image fit switches tall/4:3/7:5 custom art to contain while keeping widescreen & default cover', async (t) => {
+  // 7:5 SS13 cover art in 1920x580 and 1366x533 hero stages would lose ~45-58% vertically under cover -> contain.
+  assert.equal(resolveHeroImageFit({ naturalWidth: 2688, naturalHeight: 1920, boxWidth: 1920, boxHeight: 580 }), 'contain');
+  assert.equal(resolveHeroImageFit({ naturalWidth: 2688, naturalHeight: 1920, boxWidth: 1366, boxHeight: 533 }), 'contain');
+  // 16:9 art in a well-matched 1061x530 stage stays full-bleed cover; in an ultrawide 2560x580 stage switches to contain.
+  assert.equal(resolveHeroImageFit({ naturalWidth: 1920, naturalHeight: 1080, boxWidth: 1061, boxHeight: 530 }), 'cover');
+  assert.equal(resolveHeroImageFit({ naturalWidth: 1920, naturalHeight: 1080, boxWidth: 2560, boxHeight: 580 }), 'contain');
+  // Built-in default station artwork stays cover regardless of aspect ratio.
+  assert.equal(resolveHeroImageFit({ naturalWidth: 1920, naturalHeight: 1080, boxWidth: 2560, boxHeight: 580, isDefaultArt: true }), 'cover');
+  // Missing/zero dimensions default safely to cover.
+  assert.equal(resolveHeroImageFit({ naturalWidth: 0, naturalHeight: 0, boxWidth: 1920, boxHeight: 580 }), 'cover');
+
+  const { document, window } = setupDom(t);
+  const adapter = new WebLauncherAdapter({
+    storage: window.localStorage,
+    fetchImpl: async (url) => {
+      const s = String(url);
+      if (s.includes('/api/v1/servers')) {
+        return new Response(JSON.stringify({
+          servers: [{
+            id: 'tg',
+            name: 'TianGuan13',
+            address: 'https://spacestation14cn.com/play/',
+            online: true,
+            players: 26,
+            banner_url: 'https://spacestation14cn.com/banners/uar2_wumu.webp',
+            banner_urls: [
+              'https://spacestation14cn.com/banners/uar2_wumu.webp',
+              'https://spacestation14cn.com/banners/shocked_warden_lanhongqiu.webp',
+            ],
+          }],
+        }), { status: 200 });
+      }
+      return new Response('{}', { status: 404 });
+    },
+  });
+  const app = new LauncherApp({
+    doc: document,
+    mount: document.getElementById('mount'),
+    adapter,
+    locale: 'zh-Hans',
+    heroRotateIntervalMs: 0,
+    heroBannerRotateIntervalMs: 0,
+  });
+  t.after(() => app.dispose());
+  for (let i = 0; i < 12; i++) await new Promise((r) => setTimeout(r, 5));
+  const media = document.querySelector('.dm-hero-stage-media');
+  const img = document.getElementById('dm-hero-art-img');
+  media.getBoundingClientRect = () => ({ width: 1920, height: 580, left: 0, top: 0, right: 1920, bottom: 580 });
+  Object.defineProperty(img, 'naturalWidth', { configurable: true, value: 2688 });
+  Object.defineProperty(img, 'naturalHeight', { configurable: true, value: 1920 });
+  img.dispatchEvent(new window.Event('load'));
+  assert.equal(media.dataset.fit, 'contain');
+  assert.equal(img.dataset.fit, 'contain');
 });

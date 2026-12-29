@@ -3816,12 +3816,44 @@ function persistLoginBannerCache(url: string | null) {
   } catch { /* ignore storage errors */ }
 }
 
+let loginBannerResizeWired = false;
+
+function syncLoginBannerFit(bannerWrap: HTMLElement, bannerImg: HTMLImageElement) {
+  const nw = bannerImg.naturalWidth || 0;
+  const nh = bannerImg.naturalHeight || 0;
+  const rect = typeof bannerWrap.getBoundingClientRect === 'function'
+    ? bannerWrap.getBoundingClientRect()
+    : { width: 0, height: 0 };
+  const bw = rect.width || 0;
+  const bh = rect.height || 0;
+  let fit: 'contain' | 'cover' = 'cover';
+  if (nw > 0 && nh > 0 && bw > 0 && bh > 0) {
+    const imgRatio = nw / nh;
+    const boxRatio = bw / bh;
+    if (boxRatio / imgRatio > 1.28 || imgRatio / boxRatio > 1.6) {
+      fit = 'contain';
+    }
+  }
+  bannerWrap.dataset.fit = fit;
+  if (bannerImg.src) {
+    bannerWrap.style.setProperty('--login-banner-art', `url(${JSON.stringify(bannerImg.src)})`);
+  }
+}
+
 function showLoginBannerAt(bannerWrap: HTMLElement, bannerImg: HTMLImageElement, idx: number) {
   const usableIdx = nextUsableLoginBannerIndex(idx);
   if (usableIdx < 0) {
     stopLoginBannerRotation();
     bannerWrap.hidden = true;
     return;
+  }
+  if (!loginBannerResizeWired && typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+    loginBannerResizeWired = true;
+    window.addEventListener('resize', () => {
+      const wrap = document.getElementById('server-banner-wrap');
+      const img = document.getElementById('server-banner') as HTMLImageElement | null;
+      if (wrap && img && !wrap.hidden) syncLoginBannerFit(wrap, img);
+    });
   }
   loginBannerIndex = usableIdx;
   const nextBanner = loginBannerUrls[usableIdx];
@@ -3837,13 +3869,17 @@ function showLoginBannerAt(bannerWrap: HTMLElement, bannerImg: HTMLImageElement,
     }
   };
   bannerImg.onload = () => {
-    if (bannerImg.dataset.bannerSrc === nextBanner) bannerWrap.hidden = false;
+    if (bannerImg.dataset.bannerSrc === nextBanner) {
+      bannerWrap.hidden = false;
+      syncLoginBannerFit(bannerWrap, bannerImg);
+    }
   };
   if (bannerImg.dataset.bannerSrc !== nextBanner) {
     bannerImg.dataset.bannerSrc = nextBanner;
     bannerImg.src = nextBanner;
   }
   bannerWrap.hidden = false;
+  syncLoginBannerFit(bannerWrap, bannerImg);
 }
 
 function syncLoginBanner(bannerWrap: HTMLElement, bannerImg: HTMLImageElement) {

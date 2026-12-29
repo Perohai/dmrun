@@ -51,9 +51,16 @@
   .brand-description { margin: 0; color: #bbd0df; font-size: 13px; }
   .card { justify-content: center; display: flex; flex-direction: column; min-width: 0; padding: clamp(28px, 4vw, 54px);
     background: linear-gradient(145deg, rgb(var(--accent-rgb) / .035), transparent 44%), var(--panel); }
-  .server-banner { margin: -8px 0 16px; border-radius: 12px; overflow: hidden; border: 1px solid var(--line);
+  .server-banner { position: relative; margin: -8px 0 16px; border-radius: 12px; overflow: hidden; border: 1px solid var(--line);
     background: var(--bg-2); aspect-ratio: 16 / 6; max-height: 132px; }
-  .server-banner img { width: 100%; height: 100%; object-fit: cover; display: block; }
+  .server-banner[data-fit="contain"]::before { content: ""; position: absolute; inset: -24px;
+    background: var(--login-banner-art, none) center / cover no-repeat;
+    filter: blur(22px) saturate(1.12) brightness(0.56); transform: scale(1.06); pointer-events: none; z-index: 0; }
+  :root[data-theme="light"] .server-banner[data-fit="contain"]::before { filter: blur(22px) saturate(1.06) brightness(0.92); opacity: 0.58; }
+  .server-banner img { position: relative; z-index: 1; width: 100%; height: 100%; object-fit: cover; display: block; }
+  .server-banner[data-fit="contain"] img { width: auto; max-width: 100%; margin-inline: auto; object-fit: contain;
+    mask-image: linear-gradient(90deg, transparent 0%, #000 6%, #000 94%, transparent 100%);
+    -webkit-mask-image: linear-gradient(90deg, transparent 0%, #000 6%, #000 94%, transparent 100%); }
   :root[data-style="flat"] .login-layout:has(#server-banner-wrap:not([hidden])) .brand-art { visibility: hidden; }
   #server-name { margin: 0 0 11px; font-size: clamp(26px, 3.1vw, 36px); line-height: 1.12; font-weight: 730;
     letter-spacing: -.035em; overflow-wrap: anywhere; }

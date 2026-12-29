@@ -199,6 +199,7 @@
 :root[data-style="flat"] .brand-panel::after { content: none; }
 :root[data-style="flat"] :is(.brand-art, .server-banner) { position: absolute; inset: 0 var(--login-form) 0 0; }
 :root[data-style="flat"] .server-banner { z-index: -1; max-height: none; margin: 0; border: 0; border-radius: 0; aspect-ratio: auto; }
+:root[data-style="flat"] .server-banner[data-fit="contain"]::before { inset: -32px; filter: blur(28px) saturate(1.12) brightness(0.56); }
 :root[data-style="flat"] .login-layout:has(#server-banner-wrap:not([hidden])) .brand-art { visibility: hidden; }
 :root[data-style="flat"] .login-actions { position: absolute; top: 24px; right: 32px; width: calc(var(--login-form) - 64px); }
 :root[data-style="flat"] .wordmark { gap: 8px; font-size: 15px; font-weight: 600; letter-spacing: 0; }
@@ -580,8 +581,10 @@
 :root[data-style="flat"] .dm-hero-stage { min-height: clamp(410px, calc(100dvh - 235px), 580px); }
 :root[data-style="flat"] :is(.dm-hero-viewfinder, .dm-hero-eyebrow-bar) { display: none; }
 :root[data-style="flat"] .dm-hero-stage-media { left: 0; mask-image: linear-gradient(#000 60%, transparent); -webkit-mask-image: linear-gradient(#000 60%, transparent); }
+:root[data-style="flat"] .dm-hero-stage-media[data-fit="contain"] { mask-image: linear-gradient(#000 84%, transparent); -webkit-mask-image: linear-gradient(#000 84%, transparent); }
 :root[data-style="flat"] .dm-hero-stage-img { filter: none; }
 :root[data-style="flat"] .dm-hero-stage-scrim { background: linear-gradient(90deg, rgb(var(--hero-bg-rgb) / .92), rgb(var(--hero-bg-rgb) / .84) 34%, rgb(var(--hero-bg-rgb) / 0) 74%); }
+:root[data-style="flat"] .dm-hero-stage-media[data-fit="contain"] .dm-hero-stage-scrim { background: linear-gradient(90deg, rgb(var(--hero-bg-rgb) / .94) 0%, rgb(var(--hero-bg-rgb) / .84) 30%, rgb(var(--hero-bg-rgb) / .24) 44%, rgb(var(--hero-bg-rgb) / 0) 56%); }
 :root[data-style="flat"] .dm-hero-content { width: min(46%, 660px); }
 :root[data-style="flat"] .dm-hero-eyebrow-text { color: var(--ink-2); font-weight: 500; letter-spacing: 0; }
 :root[data-style="flat"] .dm-hero-endpoint { color: var(--ink-2); font-family: var(--font); }

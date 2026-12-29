@@ -62,6 +62,7 @@ import {
   normalizeBannerUrls,
   resolveHeroArtUrl,
   resolveHeroArtUrls,
+  resolveHeroImageFit,
   safeImageUrl,
   normalizeHubAccount,
   normalizeHubByondPending,
@@ -296,9 +297,11 @@ export class LauncherApp {
   private heroBannerIndex = 0;
   private heroBannerFailed = new Set<string>();
   private heroBannerFadeGen = 0;
+  private heroBannerMediaEl: HTMLElement | null = null;
   private heroBannerImgEl: HTMLImageElement | null = null;
   private heroBannerOverlayEl: HTMLImageElement | null = null;
   private heroBannerDotsEl: HTMLElement | null = null;
+  private heroBannerIsDefault = false;
   private hasAppliedLauncherState = false;
   private disposed = false;
 
@@ -411,6 +414,9 @@ export class LauncherApp {
     this.root = this.doc.createElement('div');
     this.root.className = 'dm-launcher-root';
     this.root.dataset.launcherHost = this.adapter.mode;
+    if (typeof this.win.addEventListener === 'function') {
+      this.win.addEventListener('resize', () => this.syncActiveHeroFit(), { signal: this.listeners.signal });
+    }
 
     this.barEl = this.doc.createElement('header');
     this.barEl.id = 'dm-launcher-bar';
@@ -2102,13 +2108,47 @@ export class LauncherApp {
     });
   }
 
+  private syncHeroImageFit(img: HTMLImageElement | null, isDefault = false): 'contain' | 'cover' {
+    const media = this.heroBannerMediaEl;
+    if (!img || !media) return 'cover';
+    const rect = typeof media.getBoundingClientRect === 'function'
+      ? media.getBoundingClientRect()
+      : { width: 0, height: 0 };
+    const fit = resolveHeroImageFit({
+      naturalWidth: img.naturalWidth || 0,
+      naturalHeight: img.naturalHeight || 0,
+      boxWidth: rect.width || 0,
+      boxHeight: rect.height || 0,
+      isDefaultArt: isDefault,
+    });
+    img.dataset.fit = fit;
+    return fit;
+  }
+
+  private syncActiveHeroFit(): void {
+    const media = this.heroBannerMediaEl;
+    const artImg = this.heroBannerImgEl;
+    const overlayImg = this.heroBannerOverlayEl;
+    if (!media || !artImg) return;
+    const baseFit = this.syncHeroImageFit(artImg, this.heroBannerIsDefault);
+    if (overlayImg && overlayImg.classList.contains('is-visible')) {
+      const overlayFit = this.syncHeroImageFit(overlayImg, false);
+      media.dataset.fit = overlayFit;
+    } else {
+      media.dataset.fit = baseFit;
+    }
+  }
+
   private applyHeroBannerFallback(artImg: HTMLImageElement): void {
     const defaultArt = defaultHeroStationArtUrl(this.adapter.mode);
     this.stopHeroBannerRotation();
     this.heroBannerOverlayEl?.classList.remove('is-visible');
+    artImg.classList.remove('is-fading-out');
     artImg.dataset.fallbackApplied = 'true';
+    this.heroBannerIsDefault = true;
     artImg.src = defaultArt;
     this.root.style.setProperty('--hero-art', `url(${JSON.stringify(artImg.src)})`);
+    this.syncActiveHeroFit();
     this.syncHeroBannerDots();
   }
 
@@ -2120,7 +2160,9 @@ export class LauncherApp {
       this.applyHeroBannerFallback(artImg);
       return;
     }
+    const defaultArt = defaultHeroStationArtUrl(this.adapter.mode);
     const nextUrl = this.heroBannerUrls[resolvedIdx];
+    const nextIsDefault = nextUrl === defaultArt;
     this.heroBannerIndex = resolvedIdx;
     this.syncHeroBannerDots();
 
@@ -2132,8 +2174,11 @@ export class LauncherApp {
         this.heroBannerTransitionTimer = null;
       }
       overlayImg?.classList.remove('is-visible');
+      artImg.classList.remove('is-fading-out');
+      this.heroBannerIsDefault = nextIsDefault;
       artImg.src = nextUrl;
       this.root.style.setProperty('--hero-art', `url(${JSON.stringify(artImg.src)})`);
+      this.syncActiveHeroFit();
       return;
     }
 
@@ -2143,18 +2188,37 @@ export class LauncherApp {
       this.heroBannerTransitionTimer = null;
     }
     overlayImg.classList.remove('is-visible');
+    artImg.classList.remove('is-fading-out');
 
     let committed = false;
     const commitFade = (): void => {
       if (committed || gen !== this.heroBannerFadeGen || this.disposed) return;
       committed = true;
+      const nextFit = this.syncHeroImageFit(overlayImg, nextIsDefault);
+      const artRatio = artImg.naturalWidth > 0 && artImg.naturalHeight > 0
+        ? artImg.naturalWidth / artImg.naturalHeight
+        : 0;
+      const nextRatio = overlayImg.naturalWidth > 0 && overlayImg.naturalHeight > 0
+        ? overlayImg.naturalWidth / overlayImg.naturalHeight
+        : 0;
+      const geometryDiffers = artImg.dataset.fit !== nextFit || (artRatio > 0 && nextRatio > 0 && Math.abs(artRatio - nextRatio) > 0.05);
+      if (geometryDiffers) {
+        artImg.classList.add('is-fading-out');
+      }
+      if (this.heroBannerMediaEl) {
+        this.heroBannerMediaEl.dataset.fit = nextFit;
+      }
       overlayImg.classList.add('is-visible');
       this.root.style.setProperty('--hero-art', `url(${JSON.stringify(overlayImg.src)})`);
       this.heroBannerTransitionTimer = setTimeout(() => {
         if (gen !== this.heroBannerFadeGen || this.disposed) return;
         this.heroBannerTransitionTimer = null;
+        this.heroBannerIsDefault = nextIsDefault;
         artImg.src = nextUrl;
+        artImg.dataset.fit = nextFit;
+        artImg.classList.remove('is-fading-out');
         overlayImg.classList.remove('is-visible');
+        this.syncActiveHeroFit();
       }, 760);
     };
 
@@ -3012,17 +3076,28 @@ export class LauncherApp {
     overlayImg.className = 'dm-hero-stage-img dm-hero-stage-img-next';
     overlayImg.alt = '';
     overlayImg.setAttribute('aria-hidden', 'true');
+    this.heroBannerMediaEl = media;
+    this.heroBannerImgEl = artImg;
+    this.heroBannerOverlayEl = overlayImg;
     const showArt = (url: string): void => {
       if (!url) {
+        this.heroBannerIsDefault = false;
         artImg.hidden = true;
+        artImg.dataset.fit = 'cover';
+        media.dataset.fit = 'cover';
         if (typeof artImg.removeAttribute === 'function') artImg.removeAttribute('src');
         this.root.style.removeProperty('--hero-art');
         return;
       }
+      this.heroBannerIsDefault = url === defaultArt || artImg.dataset.fallbackApplied === 'true';
       artImg.hidden = false;
       artImg.src = url;
       this.root.style.setProperty('--hero-art', `url(${JSON.stringify(artImg.src)})`);
+      this.syncActiveHeroFit();
     };
+    artImg.addEventListener('load', () => {
+      this.syncActiveHeroFit();
+    });
     showArt(artUrl);
     artImg.addEventListener('error', () => {
       if (heroPending) {
@@ -3054,8 +3129,6 @@ export class LauncherApp {
     scrim.className = 'dm-hero-stage-scrim';
     scrim.setAttribute('aria-hidden', 'true');
     media.append(artImg, overlayImg, scrim);
-    this.heroBannerImgEl = artImg;
-    this.heroBannerOverlayEl = overlayImg;
 
     const viewfinder = this.doc.createElement('div');
     viewfinder.className = 'dm-hero-viewfinder';

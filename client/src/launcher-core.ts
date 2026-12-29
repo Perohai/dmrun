@@ -262,6 +262,37 @@ export function resolveHeroArtUrl(opts: {
   return resolveHeroArtUrls(opts)[0];
 }
 
+/**
+ * Choose whether a hero/login artwork should render full-frame (`contain` over an ambient
+ * blurred backdrop) or full-bleed (`cover`). Built-in scenic default artwork stays `cover`;
+ * custom banners whose aspect ratio differs enough from the media box that `cover` would
+ * slice off >~22% of the frame switch to `contain` so subjects and captions remain intact
+ * across ultrawide, desktop, and mobile viewports.
+ */
+export function resolveHeroImageFit(opts: {
+  naturalWidth: number;
+  naturalHeight: number;
+  boxWidth: number;
+  boxHeight: number;
+  isDefaultArt?: boolean;
+}): 'contain' | 'cover' {
+  if (opts.isDefaultArt) return 'cover';
+  const { naturalWidth, naturalHeight, boxWidth, boxHeight } = opts;
+  if (
+    !Number.isFinite(naturalWidth) || !Number.isFinite(naturalHeight) ||
+    !Number.isFinite(boxWidth) || !Number.isFinite(boxHeight) ||
+    naturalWidth <= 0 || naturalHeight <= 0 || boxWidth <= 0 || boxHeight <= 0
+  ) {
+    return 'cover';
+  }
+  const imgRatio = naturalWidth / naturalHeight;
+  const boxRatio = boxWidth / boxHeight;
+  if (boxRatio / imgRatio > 1.28 || imgRatio / boxRatio > 1.6) {
+    return 'contain';
+  }
+  return 'cover';
+}
+
 /** Detect loopback/local host addresses (used to display the orbital wireframe globe thumbnail in Station Line). */
 export function isLocalHostAddress(address: string): boolean {
   const host = hostOf(address);
