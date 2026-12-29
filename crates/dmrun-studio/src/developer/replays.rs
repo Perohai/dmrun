@@ -260,12 +260,15 @@ fn run_verifier(bin: &Path, root: &Path, path: &Path) -> std::io::Result<super::
 fn recorded_world(root: &Path, report: &str) -> Option<PathBuf> {
     let summary: Value = serde_json::from_str(report).ok()?;
     let source = Path::new(summary["dme_path"].as_str()?);
+    // Recordings can use the canonical Windows spelling even for a plain workspace path.
+    let canonical_root = root.canonicalize().ok()?;
     let relative = source
         .strip_prefix(root)
+        .or_else(|_| source.strip_prefix(&canonical_root))
         .or_else(|_| source.strip_prefix("."))
         .unwrap_or(source);
     let local = resolve(root, &relative.to_string_lossy().replace('\\', "/")).ok()?;
-    let relative = local.strip_prefix(root.canonicalize().ok()?).ok()?;
+    let relative = local.strip_prefix(&canonical_root).ok()?;
     if local.extension()? != "dme" || relative.to_str()?.starts_with('-') {
         return None;
     }
@@ -329,6 +332,11 @@ mod tests {
         }
         let report = json!({"dme_path":root.join("world.dme")}).to_string();
         assert_eq!(recorded_world(&root, &report), Some("world.dme".into()));
+        let canonical = root.canonicalize().unwrap();
+        let report = json!({"dme_path":canonical.join("world.dme")}).to_string();
+        assert_eq!(recorded_world(&root, &report), Some("world.dme".into()));
+        let outside = json!({"dme_path":tmp.path().join("outside.dme").canonicalize().unwrap()}).to_string();
+        assert_eq!(recorded_world(&root, &outside), None);
     }
 
     #[test]
