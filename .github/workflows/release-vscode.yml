@@ -20,6 +20,10 @@ on:
         required: false
         default: false
         type: boolean
+      republish_tag:
+        description: 'Skip building and republish existing VSIXs from a GitHub Release tag (e.g. vscode-v0.1.0)'
+        required: false
+        default: ''
 
 permissions:
   contents: write
@@ -34,6 +38,7 @@ env:
 jobs:
   build-toolchains:
     name: Build dmrun-lsp, dmrun-dap & dmrun (${{ matrix.vsix_target }})
+    if: ${{ inputs.republish_tag == '' }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -165,6 +170,7 @@ jobs:
   package-and-publish:
     name: Package Platform VSIXs & Publish
     needs: [build-toolchains]
+    if: ${{ always() && (inputs.republish_tag != '' || needs.build-toolchains.result == 'success') }}
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
@@ -175,7 +181,19 @@ jobs:
         with:
           node-version: '24'
 
+      - name: Download existing VSIXs from GitHub Release
+        if: ${{ inputs.republish_tag != '' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          OUT="${RUNNER_TEMP}/release-assets"
+          mkdir -p "${OUT}"
+          gh release download "${{ inputs.republish_tag }}" --pattern '*.vsix' --dir "${OUT}"
+          ls -lh "${OUT}"
+
       - name: Build Web Client, Studio UI & VS Code extension + run tests
+        if: ${{ inputs.republish_tag == '' }}
         run: |
           set -euo pipefail
           npm ci --prefix client
@@ -185,12 +203,14 @@ jobs:
           node tools/vscode-dmrun/test/extension.test.mjs
 
       - name: Download all platform toolchain artifacts
+        if: ${{ inputs.republish_tag == '' }}
         uses: actions/download-artifact@v4
         with:
           pattern: toolchain-*
           path: ${{ runner.temp }}/toolchains
 
       - name: Resolve release version & tag
+        if: ${{ inputs.republish_tag == '' }}
         id: meta
         run: |
           set -euo pipefail
@@ -214,6 +234,7 @@ jobs:
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
 
       - name: Package standalone archives and platform/universal VSIX files
+        if: ${{ inputs.republish_tag == '' }}
         run: |
           set -euo pipefail
           OUT="${RUNNER_TEMP}/release-assets"
@@ -313,6 +334,7 @@ jobs:
           ls -lh "${OUT}"
 
       - name: Publish GitHub Release
+        if: ${{ inputs.republish_tag == '' }}
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -338,10 +360,9 @@ jobs:
             exit 0
           fi
           OUT="${RUNNER_TEMP}/release-assets"
-          for vsix in "${OUT}"/DMRun.vscode-dmrun-*-{linux-x64,linux-arm64,win32-x64,win32-arm64,darwin-x64,darwin-arm64}.vsix; do
-            echo "Publishing $(basename "$vsix") to Visual Studio Code Marketplace..."
-            npx --yes @vscode/vsce publish --packagePath "$vsix" --pat "$VSCE_PAT"
-          done
+          VSIXS=("${OUT}"/DMRun.vscode-dmrun-*-{linux-x64,linux-arm64,win32-x64,win32-arm64,darwin-x64,darwin-arm64}.vsix)
+          echo "Publishing ${#VSIXS[@]} platform VSIXs to Visual Studio Code Marketplace..."
+          npx --yes @vscode/vsce publish --packagePath "${VSIXS[@]}" --skip-duplicate --pat "$VSCE_PAT"
 
       - name: Publish to Open VSX Registry (Cursor / VSCodium / Windsurf)
         if: github.event_name == 'push' || inputs.publish_openvsx == true
