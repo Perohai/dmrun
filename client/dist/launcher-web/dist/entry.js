@@ -157,6 +157,12 @@ var t1=Object.defineProperty;var Pg=(i,e,t)=>()=>{if(t)throw t[0];try{return i&&
   opacity: 1;
   visibility: visible;
   pointer-events: auto;
+  background: transparent;
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
+
+body:is([data-native-mode="launcher"], [data-launcher-mode="web"]) .dm-settings-backdrop.open {
   background: rgb(11 14 20 / .78);
 }
 
@@ -1468,7 +1474,9 @@ button.dm-cselect-option[aria-selected="true"] .dm-cselect-check {
 :root[data-style="flat"] .dm-cselect-group-label { font-size: 12px; font-weight: 500; letter-spacing: 0; text-transform: none; }
 
 /* ---------- Settings ---------- */
-:root[data-style="flat"] .dm-settings-backdrop.open:not(.dm-settings-floating) { background: rgb(0 0 0 / .5); }
+:root[data-style="flat"] .dm-settings-backdrop.open:not(.dm-settings-floating) { background: transparent; backdrop-filter: none; -webkit-backdrop-filter: none; }
+:root[data-style="flat"] .dm-settings-backdrop.open:not(.dm-settings-floating) .dm-settings-drawer { box-shadow: -8px 0 28px rgb(0 0 0 / .36); }
+:root[data-style="flat"] body:is([data-native-mode="launcher"], [data-launcher-mode="web"]) .dm-settings-backdrop.open:not(.dm-settings-floating) { background: rgb(0 0 0 / .5); }
 :root[data-style="flat"] .dm-settings-drawer { border-color: var(--win-edge); background: var(--panel); font-size: 13px; }
 :root[data-style="flat"] .dm-settings-head { height: 34px; gap: 4px; padding: 0 4px; border: 0; background: var(--win-bar); }
 :root[data-style="flat"] .dm-settings-title-wrap { flex: 1; }

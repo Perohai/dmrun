@@ -2,6 +2,15 @@
 
 All notable changes to the DMRun VS Code extension will be documented in this file.
 
+## [0.1.1] - 2026-12-29
+
+### Added
+- **Unified AI Agent MCP Server (`dmrun-lsp --mcp` & `npx -y @dmrun/mcp`)**: 16 built-in MCP tools covering DM semantic navigation, compile & DMI `icon_state` diagnostics, DMRun Rust engine source peek, lossless DMM/DMI/GAGS Atelier tools, headless world runner, live hot-reload, `.dmreplay`/`.dmsnap` inspection, and managed `dmrun-dap` live debugging.
+
+### Fixed
+- **DM Syntax & Semantic Highlighting**: fixed `#warn`/`#error`/`#if defined(...)` preprocessor highlighting, bare proc/macro call highlighting, `contributes.semanticTokenScopes` theme bindings, and automatic semantic-token / CodeLens refresh on workspace re-index.
+- **In-Game Docked Settings Backdrop**: removed the full-screen dim scrim when docking Settings in-game so Web & Desktop viewports stay full-brightness and crisp while adjusting display options.
+
 ## [0.1.0] - 2026-12-29
 
 ### Added
