@@ -1,6 +1,6 @@
 //! Pure math & GPU uniform builders for all 14 BYOND plane/sprite appearance filters.
 //!
-//! Matches `client/src/gpu-types.ts` & `client/src/gl-compositor.ts` formulas 1:1.
+//! Filter sizes use BYOND logical pixels, independent of the display scale.
 
 use crate::protocol::{AppearanceFilter, ThresholdValue, WireColor};
 use crate::render::pipeline::{ColorFilterUniformRaw, PostUniformRaw};
@@ -15,8 +15,24 @@ pub struct GaussianKernelParams {
     pub total_weight: f32,
 }
 
-/// Separable Gaussian parameters in texels of the texture being sampled.
+/// Separable Gaussian parameters in sampling steps.
 pub fn compute_gaussian_kernel(sigma_px: f32) -> GaussianKernelParams {
+    gaussian_kernel(sigma_px, (sigma_px * 2.5).ceil())
+}
+
+/// A negative drop_shadow casts an inner shadow. In BYOND 516.1689 its
+/// falloff stops 18 logical pixels from the edge even for larger sigmas.
+/// Downsampled planes use fewer taps. Magnified sprites use logical steps.
+pub fn drop_shadow_kernel(size: f32, texels_per_pixel: f32) -> GaussianKernelParams {
+    let density = texels_per_pixel.min(1.0);
+    if size >= 0.0 {
+        return compute_gaussian_kernel(size * density);
+    }
+    let sigma = -size * density;
+    gaussian_kernel(sigma, (sigma * 3.0).ceil().min((18.0 * density).round()))
+}
+
+fn gaussian_kernel(sigma_px: f32, radius: f32) -> GaussianKernelParams {
     let s = sigma_px.max(0.0);
     if s < 0.05 {
         return GaussianKernelParams {
@@ -25,9 +41,8 @@ pub fn compute_gaussian_kernel(sigma_px: f32) -> GaussianKernelParams {
             total_weight: 1.0,
         };
     }
-    // BYOND blur size is sigma in logical pixels. The caller scales to the render target.
     let sigma = s.max(0.35);
-    let radius = ((sigma * 2.5).ceil() as u32).clamp(1, 32);
+    let radius = (radius as u32).clamp(1, 32);
     let ratio = (-1.0 / (2.0 * sigma * sigma)).exp();
     let step_ratio = ratio * ratio;
     let mut r = ratio;
@@ -158,7 +173,12 @@ pub fn build_drop_shadow_uniform(
             f32::from(mode),
         ],
         // y and z are reserved for the downsampling pass.
-        p1: [f32::from(shadow_only), 0.0, 0.0, f32::from(f.size.is_some_and(|s| s < 0.0))],
+        p1: [
+            f32::from(shadow_only),
+            0.0,
+            0.0,
+            f32::from(f.size.is_some_and(|s| s < 0.0)),
+        ],
         color,
     }
 }
@@ -477,6 +497,21 @@ mod tests {
         // The intermediate RGBA8 target quantizes alpha before compositing.
         let alpha = (255.0 * coverage).round() / 255.0;
         assert_eq!((112.0 + 143.0 * alpha).round(), 221.0);
+    }
+
+    #[test]
+    fn inner_shadow_falloff_is_bounded_in_logical_pixels() {
+        // An opaque 128 px square with a centered black inner shadow of
+        // size -10 has intensity 133 at the edge and 255 at pixel 18.
+        for scale in [1.0, 2.0, 3.0] {
+            let k = drop_shadow_kernel(-10.0, scale);
+            assert_eq!(k.radius, 18);
+            let edge = 0.5 + 0.5 / k.total_weight;
+            assert_eq!((edge * 255.0).round(), 133.0);
+            assert_eq!(drop_shadow_kernel(10.0, scale).radius, 25);
+        }
+        assert_eq!(drop_shadow_kernel(-20.0, 0.5).radius, 9);
+        assert_eq!(drop_shadow_kernel(-1.0, 1.0).radius, 3);
     }
 
     #[test]

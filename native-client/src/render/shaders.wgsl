@@ -596,6 +596,10 @@ fn fs_blur_separable(in: QuadOut) -> @location(0) vec4<f32> {
     let ratio_init = post.p0.y;
     let total_weight = max(post.p0.z, 1e-6);
     let axis = select(vec2<i32>(1, 0), vec2<i32>(0, 1), post.p0.w > 0.5);
+    // At high DPI, sample once per logical pixel, as if the filter ran
+    // before magnification. Reduced-resolution intermediates use unit steps.
+    let scale = vec2<f32>(dims) / max(post.logical_size, vec2<f32>(1.0));
+    let stride = max(1.0, select(scale.x, scale.y, post.p0.w > 0.5));
 
     var acc = load_premul_clamped(src_tex, pos, dims);
     var ratio = ratio_init;
@@ -604,7 +608,7 @@ fn fs_blur_separable(in: QuadOut) -> @location(0) vec4<f32> {
     for (var i: i32 = 1; i <= radius; i = i + 1) {
         weight = weight * ratio;
         ratio = ratio * step_ratio;
-        let delta = axis * i;
+        let delta = axis * i32(round(f32(i) * stride));
         acc = acc + weight * (
             load_premul_clamped(src_tex, pos + delta, dims)
             + load_premul_clamped(src_tex, pos - delta, dims)
@@ -718,6 +722,8 @@ fn fs_drop_shadow(in: QuadOut) -> @location(0) vec4<f32> {
     );
     let base_p = pos - shift_px;
     let axis = select(vec2<i32>(1, 0), vec2<i32>(0, 1), mode == 2);
+    let axis_scale = select(px_per_logical.x, px_per_logical.y, mode == 2);
+    let stride = max(1.0, axis_scale);
 
     var sum = load_alpha_clamped(src_tex, base_p, dims);
     var ratio = ratio_init;
@@ -726,7 +732,7 @@ fn fs_drop_shadow(in: QuadOut) -> @location(0) vec4<f32> {
     for (var i: i32 = 1; i <= radius; i = i + 1) {
         weight = weight * ratio;
         ratio = ratio * step_ratio;
-        let delta = axis * i;
+        let delta = axis * i32(round(f32(i) * stride));
         sum = sum + weight * (
             load_alpha_clamped(src_tex, base_p + delta, dims)
             + load_alpha_clamped(src_tex, base_p - delta, dims)

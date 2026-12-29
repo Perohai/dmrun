@@ -12,7 +12,7 @@ use crate::render::filters::{
     build_directional_blur_uniform, build_displace_uniform, build_drop_shadow_uniform,
     build_layer_filter_uniform, build_outline_uniform, build_rays_uniform, build_ripple_uniform,
     build_transformed_relay_uniform_aa, build_wave_uniform, compute_gaussian_kernel,
-    filter_origin_shift, parse_bloom_threshold, sprite_source_filter_shift,
+    drop_shadow_kernel, filter_origin_shift, parse_bloom_threshold, sprite_source_filter_shift,
     sprite_source_layer_shift,
 };
 use crate::render::maptext::{
@@ -10282,7 +10282,7 @@ fn compute_group_logical_aabb(
             }
             "drop_shadow" => {
                 let dilate = f.offset.unwrap_or(0.0).max(0.0).round().min(12.0);
-                let blur = compute_gaussian_kernel(f.size.unwrap_or(1.0).abs()).radius as f32;
+                let blur = drop_shadow_kernel(f.size.unwrap_or(1.0), 1.0).radius as f32;
                 let pad = dilate + blur;
                 let ox = f.x.unwrap_or(0.0);
                 let oy = f.y.unwrap_or(0.0);
