@@ -168,6 +168,7 @@ export interface DirectoryServerItem {
   webUrl?: string | null;
   tagline?: string | null;
   bannerUrl?: string | null;
+  bannerUrls?: string[];
   codebase?: string | null;
   language?: string | null;
   tags?: string[];
@@ -263,6 +264,7 @@ export interface ServerProbeItem {
   players?: number | null;
   tagline?: string | null;
   bannerUrl?: string | null;
+  bannerUrls?: string[];
   codebase?: string | null;
   language?: string | null;
   tags?: string[];

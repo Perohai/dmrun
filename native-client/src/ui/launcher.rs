@@ -949,7 +949,8 @@ impl LauncherState {
                 .chain(&entry.tags)
                 .cloned()
                 .collect();
-            station.banner.clone_from(&entry.banner_url);
+            station.banners = entry.resolved_banner_urls();
+            station.banner = station.banners.first().cloned();
         }
         for station in &mut stations {
             if station.name.trim().is_empty() {
@@ -960,8 +961,10 @@ impl LauncherState {
                 station.latency = p.rtt_ms;
                 station.players = p.status.as_ref().map(|s| s.players);
                 if let Some(s) = &p.status {
-                    if let Some(url) = &s.banner_url {
-                        station.banner = Some(url.clone());
+                    let probe_banners = s.resolved_banner_urls();
+                    if !probe_banners.is_empty() {
+                        station.banners = probe_banners;
+                        station.banner = station.banners.first().cloned();
                     }
                     if let Some(tagline) = &s.tagline {
                         station.description.clone_from(tagline);
@@ -1016,11 +1019,20 @@ impl LauncherState {
         {
             self.quick_connect_open = !self.quick_connect_open;
         }
-        if let Some(url) = station
-            .and_then(|s| s.banner.as_deref())
-            .filter(|_| !self.offline_preview)
-        {
-            self.ensure_banner_texture(rt, url);
+        if !self.offline_preview {
+            if let Some(st) = station {
+                if st.banners.len() > 1 {
+                    let active_idx = Self::banner_slot(now_s, st.banners.len());
+                    let next_idx = (active_idx + 1) % st.banners.len();
+                    self.ensure_banner_texture(rt, &st.banners[active_idx]);
+                    self.ensure_banner_texture(rt, &st.banners[next_idx]);
+                    let elapsed = now_s.max(0.0) % HERO_BANNER_ROTATE_SECS;
+                    let remaining = (HERO_BANNER_ROTATE_SECS - elapsed).clamp(0.25, HERO_BANNER_ROTATE_SECS);
+                    ctx.request_repaint_after(Duration::from_secs_f64(remaining));
+                } else if let Some(url) = st.banner.as_deref() {
+                    self.ensure_banner_texture(rt, url);
+                }
+            }
         }
         let scrim_top = egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(colors.bg_canvas))
@@ -1037,7 +1049,7 @@ impl LauncherState {
                 );
                 let header = Rect::from_min_max(bounds.min, stage.right_top());
                 self.header(ui, header, inset, config, locale, &mut actions);
-                self.stage(ui, stage, inset, station, rt, config, locale, &mut actions);
+                self.stage(ui, stage, inset, station, now_s, rt, config, locale, &mut actions);
                 let ribbon = Rect::from_min_max(
                     stage.left_bottom(),
                     bounds.right_bottom() - egui::vec2(0., footer_h),
@@ -1356,7 +1368,31 @@ impl LauncherState {
         }
     }
 
-    fn art(&self, station: &Station) -> Option<&egui::TextureHandle> {
+    fn banner_slot(now_s: f64, count: usize) -> usize {
+        if count <= 1 {
+            return 0;
+        }
+        ((now_s.max(0.0) / HERO_BANNER_ROTATE_SECS).floor() as usize) % count
+    }
+
+    fn art(&self, station: &Station, now_s: Option<f64>) -> Option<&egui::TextureHandle> {
+        if let Some(now_s) = now_s
+            && station.banners.len() > 1
+        {
+            let active = Self::banner_slot(now_s, station.banners.len());
+            if let Some(tex) = self
+                .banner_textures
+                .get(station.banners[active].trim())
+                .and_then(Option::as_ref)
+            {
+                return Some(tex);
+            }
+            for url in &station.banners {
+                if let Some(tex) = self.banner_textures.get(url.trim()).and_then(Option::as_ref) {
+                    return Some(tex);
+                }
+            }
+        }
         station
             .banner
             .as_ref()
@@ -1370,12 +1406,14 @@ impl LauncherState {
             })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn stage(
         &mut self,
         ui: &mut egui::Ui,
         rect: Rect,
         inset: f32,
         station: Option<&Station>,
+        now_s: f64,
         rt: &tokio::runtime::Handle,
         config: &mut AppConfig,
         l: UiLocale,
@@ -1403,7 +1441,7 @@ impl LauncherState {
             )
         };
         let art = station
-            .and_then(|s| self.art(s))
+            .and_then(|s| self.art(s, Some(now_s)))
             .map(|tex| (tex.id(), tex.size_vec2()));
         let seed = station.map_or(0, |s| art_seed(&s.address));
         let next = Backdrop { art, seed };
@@ -1756,7 +1794,7 @@ impl LauncherState {
                         &p,
                         thumb,
                         Backdrop {
-                            art: self.art(s).map(|t| (t.id(), t.size_vec2())),
+                            art: self.art(s, None).map(|t| (t.id(), t.size_vec2())),
                             seed: art_seed(&s.address),
                         },
                         1.,
@@ -3990,6 +4028,8 @@ impl LauncherState {
 
 // ── UI Helpers & Custom Vector Components ────────────────────────────────────
 
+const HERO_BANNER_ROTATE_SECS: f64 = 8.0;
+
 #[derive(Default)]
 struct Station {
     name: String,
@@ -4003,6 +4043,7 @@ struct Station {
     latency: Option<f32>,
     tags: Vec<String>,
     banner: Option<String>,
+    banners: Vec<String>,
 }
 
 impl Station {

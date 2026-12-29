@@ -50,6 +50,8 @@ pub struct DirectoryServerEntry {
     pub tagline: Option<String>,
     #[serde(default)]
     pub banner_url: Option<String>,
+    #[serde(default, alias = "bannerUrls", skip_serializing_if = "Vec::is_empty")]
+    pub banner_urls: Vec<String>,
     #[serde(default)]
     pub codebase: Option<String>,
     #[serde(default)]
@@ -99,6 +101,21 @@ impl DirectoryServerEntry {
             None
         }
     }
+
+    /// Collect deduplicated non-empty banner URLs with `banner_url` first (capped at 12).
+    pub fn resolved_banner_urls(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for raw in self.banner_url.iter().chain(&self.banner_urls) {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || out.len() >= 12 {
+                continue;
+            }
+            if !out.iter().any(|u| u == trimmed) {
+                out.push(trimmed.to_owned());
+            }
+        }
+        out
+    }
 }
 
 impl Default for DirectoryServerEntry {
@@ -110,6 +127,7 @@ impl Default for DirectoryServerEntry {
             web_url: None,
             tagline: None,
             banner_url: None,
+            banner_urls: Vec::new(),
             codebase: None,
             language: None,
             tags: Vec::new(),
@@ -317,7 +335,9 @@ fn server_metadata_score(entry: &DirectoryServerEntry) -> u8 {
     if entry.web_url.as_deref().is_some_and(|s| !s.trim().is_empty()) {
         score += 1;
     }
-    if entry.banner_url.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+    if entry.banner_url.as_deref().is_some_and(|s| !s.trim().is_empty())
+        || !entry.banner_urls.is_empty()
+    {
         score += 1;
     }
     if entry.tagline.as_deref().is_some_and(|s| !s.trim().is_empty()) {
@@ -375,6 +395,12 @@ fn merge_server_entries(
     }
     if winner.banner_url.as_deref().map(str::trim).unwrap_or("").is_empty() {
         winner.banner_url = other.banner_url;
+    }
+    if winner.banner_urls.is_empty() && !other.banner_urls.is_empty() {
+        winner.banner_urls = other.banner_urls;
+    }
+    if winner.banner_url.as_deref().map(str::trim).unwrap_or("").is_empty() {
+        winner.banner_url = winner.banner_urls.first().cloned();
     }
     if winner.codebase.as_deref().map(str::trim).unwrap_or("").is_empty()
         || winner.codebase.as_deref() == Some("unknown")
@@ -1067,6 +1093,74 @@ mod tests {
         assert_eq!(
             parsed.servers[0].resolved_web_url(),
             Some("https://station.example.org/play/")
+        );
+    }
+
+    #[test]
+    fn directory_entry_banner_urls_deserialize_dedup_and_merge() {
+        let parsed: DirectoryServerEntry = serde_json::from_value(serde_json::json!({
+            "id": "multi-cover",
+            "name": "Multi Cover Station",
+            "address": "https://multi.example.org/play/",
+            "banner_url": "https://cdn.example.org/a.webp",
+            "banner_urls": [
+                "https://cdn.example.org/a.webp",
+                "https://cdn.example.org/b.webp",
+                "https://cdn.example.org/c.webp"
+            ],
+            "online": true
+        }))
+        .unwrap();
+        assert_eq!(
+            parsed.resolved_banner_urls(),
+            vec![
+                "https://cdn.example.org/a.webp",
+                "https://cdn.example.org/b.webp",
+                "https://cdn.example.org/c.webp",
+            ]
+        );
+
+        let older = DirectoryResponse {
+            servers: vec![DirectoryServerEntry {
+                id: "multi-cover".into(),
+                name: "Multi Cover Station".into(),
+                address: "https://multi.example.org/play/".into(),
+                banner_url: Some("https://cdn.example.org/a.webp".into()),
+                banner_urls: vec![
+                    "https://cdn.example.org/a.webp".into(),
+                    "https://cdn.example.org/b.webp".into(),
+                ],
+                players: 10,
+                online: true,
+                last_seen_ms: 1000,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let newer_without_list = DirectoryResponse {
+            servers: vec![DirectoryServerEntry {
+                id: "multi-cover".into(),
+                name: "Multi Cover Station".into(),
+                address: "https://multi.example.org/play/".into(),
+                banner_url: Some("https://cdn.example.org/a.webp".into()),
+                players: 22,
+                online: true,
+                last_seen_ms: 2000,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let merged = merge_federated_directories(&[
+            ("https://hub-a.example/api/v1/servers".into(), older),
+            ("https://hub-b.example/api/v1/servers".into(), newer_without_list),
+        ]);
+        assert_eq!(merged.servers[0].players, 22);
+        assert_eq!(
+            merged.servers[0].resolved_banner_urls(),
+            vec![
+                "https://cdn.example.org/a.webp",
+                "https://cdn.example.org/b.webp",
+            ]
         );
     }
 }

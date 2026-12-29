@@ -881,6 +881,15 @@ export class WebLauncherAdapter implements LauncherHostAdapter {
         if (this.probeRequests.get(base) !== request) return;
         if (request.signal.aborted) throw new Error('Probe timeout');
         const phase = st.admission_open === false ? admissionPhase(st.admission_phase) : undefined;
+        const rawBannerList = Array.isArray(st.banner_urls)
+          ? st.banner_urls
+          : (Array.isArray(st.bannerUrls) ? st.bannerUrls : null);
+        const bannerUrls = rawBannerList
+          ? rawBannerList.filter((u): u is string => typeof u === 'string' && u.trim().length > 0).map((u) => u.trim())
+          : [];
+        const primaryBanner = typeof st.banner_url === 'string'
+          ? st.banner_url
+          : (typeof st.bannerUrl === 'string' ? st.bannerUrl : (bannerUrls[0] ?? null));
         this.state.probes[base] = {
           online: true,
           ...(typeof st.admission_open === 'boolean' ? { admissionOpen: st.admission_open } : {}),
@@ -889,7 +898,8 @@ export class WebLauncherAdapter implements LauncherHostAdapter {
           name: typeof st.name === 'string' ? st.name : null,
           players: typeof st.players === 'number' ? st.players : null,
           tagline: typeof st.tagline === 'string' ? st.tagline : null,
-          bannerUrl: typeof st.banner_url === 'string' ? st.banner_url : (typeof st.bannerUrl === 'string' ? st.bannerUrl : null),
+          bannerUrl: primaryBanner,
+          ...(bannerUrls.length > 0 ? { bannerUrls } : {}),
           codebase: typeof st.codebase === 'string' ? st.codebase : null,
           language: typeof st.language === 'string' ? st.language : null,
           tags: Array.isArray(st.tags) ? st.tags.map(String) : [],
@@ -955,15 +965,26 @@ export class WebLauncherAdapter implements LauncherHostAdapter {
           if (!Array.isArray(json?.servers)) throw new Error('Invalid directory response');
           const rawServers = json.servers;
           const optionalString = (value: unknown) => typeof value === 'string' ? value : undefined;
+          const optionalStringList = (value: unknown) => {
+            if (!Array.isArray(value)) return undefined;
+            const list = value
+              .filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
+              .map((v) => v.trim());
+            return list.length > 0 ? list : undefined;
+          };
           const servers: DirectoryServerItem[] = rawServers
             .filter((s): s is Record<string, unknown> => !!s && typeof s === 'object')
-            .map((s) => ({
+            .map((s) => {
+              const bannerUrls = optionalStringList(s.banner_urls ?? s.bannerUrls);
+              const bannerUrl = optionalString(s.banner_url ?? s.bannerUrl) ?? bannerUrls?.[0];
+              return {
               id: String(s.id ?? s.address ?? ''),
               name: String(s.name ?? s.address ?? 'DMRun Server'),
               address: typeof s.address === 'string' ? s.address.trim() : '',
               webUrl: optionalString(s.web_url ?? s.webUrl),
               tagline: optionalString(s.tagline),
-              bannerUrl: optionalString(s.banner_url ?? s.bannerUrl),
+              bannerUrl,
+              ...(bannerUrls ? { bannerUrls } : {}),
               codebase: optionalString(s.codebase),
               language: optionalString(s.language),
               tags: Array.isArray(s.tags) ? s.tags.map(String) : [],
@@ -974,7 +995,8 @@ export class WebLauncherAdapter implements LauncherHostAdapter {
               ssoLabel: optionalString(s.sso_label ?? s.ssoLabel),
               online: s.online !== false,
               lastSeenMs: Number(s.last_seen_ms ?? s.lastSeenMs ?? 0) || undefined,
-            }))
+              };
+            })
             .filter((s) => usableStationAddress(s.address));
           if (rawServers.length && !servers.length) throw new Error('Directory has no usable addresses');
           const rawMirrors = Array.isArray(json.mirrors) ? json.mirrors : [];

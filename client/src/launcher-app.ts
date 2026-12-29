@@ -60,8 +60,10 @@ import {
   type LauncherAppOptions,
   DEFAULT_MIRRORS,
   HERO_ROTATE_INTERVAL_MS,
+  HERO_BANNER_ROTATE_INTERVAL_MS,
   defaultHeroStationArtUrl,
   resolveHeroArtUrl,
+  resolveHeroArtUrls,
   normalizeHubAccount,
   normalizeHubByondPending,
   normalizeHubExternalProviders,
@@ -281,10 +283,24 @@ export class LauncherApp {
   private lastPickedSeq = 0;
 
   // Home Hero carousel auto-rotation state
+  private readonly reducedMotion: boolean;
   private readonly heroRotateIntervalMs: number;
   private heroRotateTimer: ReturnType<typeof setInterval> | null = null;
   private heroRotationPaused = false;
   private heroUserPinned = false;
+
+  // Per-station Hero multi-banner cross-fade carousel state
+  private readonly heroBannerRotateIntervalMs: number;
+  private heroBannerTimer: ReturnType<typeof setInterval> | null = null;
+  private heroBannerTransitionTimer: ReturnType<typeof setTimeout> | null = null;
+  private heroBannerStationKey = '';
+  private heroBannerUrls: string[] = [];
+  private heroBannerIndex = 0;
+  private heroBannerFailed = new Set<string>();
+  private heroBannerFadeGen = 0;
+  private heroBannerImgEl: HTMLImageElement | null = null;
+  private heroBannerOverlayEl: HTMLImageElement | null = null;
+  private heroBannerDotsEl: HTMLElement | null = null;
   private disposed = false;
 
   // Titlebar dropdown popovers & Modals
@@ -342,7 +358,8 @@ export class LauncherApp {
     this.settingsOverlay = options.settingsOverlay;
     this.locale = normalizeLocale(options.locale, 'zh-Hans');
     this.themeMode = options.themeMode ?? 'dark';
-    this.heroUserPinned = this.win.matchMedia?.('(prefers-reduced-motion: reduce)').matches ?? false;
+    this.reducedMotion = this.win.matchMedia?.('(prefers-reduced-motion: reduce)').matches ?? false;
+    this.heroUserPinned = this.reducedMotion;
     this.detectedOs = options.detectedOs ?? detectUserOs();
     this.heroRotateIntervalMs =
       typeof options.heroRotateIntervalMs === 'number' &&
@@ -350,6 +367,12 @@ export class LauncherApp {
       options.heroRotateIntervalMs >= 0
         ? options.heroRotateIntervalMs
         : HERO_ROTATE_INTERVAL_MS;
+    this.heroBannerRotateIntervalMs =
+      typeof options.heroBannerRotateIntervalMs === 'number' &&
+      Number.isFinite(options.heroBannerRotateIntervalMs) &&
+      options.heroBannerRotateIntervalMs >= 0
+        ? options.heroBannerRotateIntervalMs
+        : HERO_BANNER_ROTATE_INTERVAL_MS;
     this.cachedBridgeToken = this.extractBridgeTokenFromWindow();
     this.releases = defaultReleasesState(this.locale);
     const AbortCtor = (this.win as unknown as { AbortController?: typeof AbortController }).AbortController ?? AbortController;
@@ -2021,6 +2044,175 @@ export class LauncherApp {
     }
   }
 
+  private stopHeroBannerInterval(): void {
+    if (this.heroBannerTimer !== null) {
+      clearInterval(this.heroBannerTimer);
+      this.heroBannerTimer = null;
+    }
+  }
+
+  private syncHeroBannerRotation(shouldRun: boolean): void {
+    if (
+      this.disposed ||
+      !shouldRun ||
+      !this.isHomeTab() ||
+      this.heroBannerRotateIntervalMs <= 0 ||
+      this.reducedMotion
+    ) {
+      this.stopHeroBannerInterval();
+      return;
+    }
+    if (this.heroBannerTimer !== null) return;
+    this.heroBannerTimer = setInterval(() => this.onHeroBannerRotateTick(), this.heroBannerRotateIntervalMs);
+  }
+
+  private stopHeroBannerRotation(): void {
+    this.stopHeroBannerInterval();
+    if (this.heroBannerTransitionTimer !== null) {
+      clearTimeout(this.heroBannerTransitionTimer);
+      this.heroBannerTransitionTimer = null;
+    }
+    this.heroBannerFadeGen += 1;
+  }
+
+  private resetHeroBannerRotationTimer(): void {
+    this.stopHeroBannerInterval();
+    const usableCount = this.heroBannerUrls.filter((u) => !this.heroBannerFailed.has(u)).length;
+    this.syncHeroBannerRotation(usableCount > 1);
+  }
+
+  private findNextUsableHeroBannerIndex(startIdx: number): number {
+    const total = this.heroBannerUrls.length;
+    if (total === 0) return -1;
+    const base = ((startIdx % total) + total) % total;
+    for (let offset = 0; offset < total; offset++) {
+      const idx = (base + offset) % total;
+      if (!this.heroBannerFailed.has(this.heroBannerUrls[idx])) {
+        return idx;
+      }
+    }
+    return -1;
+  }
+
+  private syncHeroBannerDots(): void {
+    const dotsEl = this.heroBannerDotsEl;
+    if (!dotsEl) return;
+    const usableCount = this.heroBannerUrls.filter((u) => !this.heroBannerFailed.has(u)).length;
+    dotsEl.hidden = usableCount <= 1;
+    const buttons = dotsEl.querySelectorAll<HTMLButtonElement>('.dm-hero-banner-dot');
+    buttons.forEach((btn) => {
+      const idx = Number(btn.dataset.bannerIndex ?? '-1');
+      const failed = idx >= 0 && idx < this.heroBannerUrls.length && this.heroBannerFailed.has(this.heroBannerUrls[idx]);
+      btn.hidden = failed;
+      const active = idx === this.heroBannerIndex && !failed;
+      btn.classList.toggle('active', active);
+      if (active) btn.setAttribute('aria-current', 'true');
+      else btn.removeAttribute('aria-current');
+    });
+  }
+
+  private applyHeroBannerFallback(artImg: HTMLImageElement): void {
+    const defaultArt = defaultHeroStationArtUrl(this.adapter.mode);
+    this.stopHeroBannerRotation();
+    this.heroBannerOverlayEl?.classList.remove('is-visible');
+    artImg.dataset.fallbackApplied = 'true';
+    artImg.src = defaultArt;
+    this.root.style.setProperty('--hero-art', `url(${JSON.stringify(artImg.src)})`);
+    this.syncHeroBannerDots();
+  }
+
+  private transitionHeroBanner(targetIdx: number, immediate: boolean): void {
+    const artImg = this.heroBannerImgEl;
+    if (!artImg || this.disposed) return;
+    const resolvedIdx = this.findNextUsableHeroBannerIndex(targetIdx);
+    if (resolvedIdx < 0) {
+      this.applyHeroBannerFallback(artImg);
+      return;
+    }
+    const nextUrl = this.heroBannerUrls[resolvedIdx];
+    this.heroBannerIndex = resolvedIdx;
+    this.syncHeroBannerDots();
+
+    const overlayImg = this.heroBannerOverlayEl;
+    if (immediate || this.reducedMotion || !overlayImg) {
+      this.heroBannerFadeGen += 1;
+      if (this.heroBannerTransitionTimer !== null) {
+        clearTimeout(this.heroBannerTransitionTimer);
+        this.heroBannerTransitionTimer = null;
+      }
+      overlayImg?.classList.remove('is-visible');
+      artImg.src = nextUrl;
+      this.root.style.setProperty('--hero-art', `url(${JSON.stringify(artImg.src)})`);
+      return;
+    }
+
+    const gen = ++this.heroBannerFadeGen;
+    if (this.heroBannerTransitionTimer !== null) {
+      clearTimeout(this.heroBannerTransitionTimer);
+      this.heroBannerTransitionTimer = null;
+    }
+    overlayImg.classList.remove('is-visible');
+
+    let committed = false;
+    const commitFade = (): void => {
+      if (committed || gen !== this.heroBannerFadeGen || this.disposed) return;
+      committed = true;
+      overlayImg.classList.add('is-visible');
+      this.root.style.setProperty('--hero-art', `url(${JSON.stringify(overlayImg.src)})`);
+      this.heroBannerTransitionTimer = setTimeout(() => {
+        if (gen !== this.heroBannerFadeGen || this.disposed) return;
+        this.heroBannerTransitionTimer = null;
+        artImg.src = nextUrl;
+        overlayImg.classList.remove('is-visible');
+      }, 760);
+    };
+
+    const onError = (): void => {
+      if (gen !== this.heroBannerFadeGen || this.disposed) return;
+      this.heroBannerFailed.add(nextUrl);
+      this.syncHeroBannerDots();
+      const nextFallback = this.findNextUsableHeroBannerIndex((resolvedIdx + 1) % this.heroBannerUrls.length);
+      if (nextFallback < 0) {
+        this.applyHeroBannerFallback(artImg);
+        return;
+      }
+      const usableCount = this.heroBannerUrls.filter((u) => !this.heroBannerFailed.has(u)).length;
+      if (usableCount <= 1) this.stopHeroBannerRotation();
+      this.transitionHeroBanner(nextFallback, false);
+    };
+
+    overlayImg.addEventListener('load', commitFade, { once: true });
+    overlayImg.addEventListener('error', onError, { once: true });
+    overlayImg.src = nextUrl;
+    if (overlayImg.complete && overlayImg.naturalWidth > 0) {
+      commitFade();
+    }
+  }
+
+  private onHeroBannerRotateTick(): void {
+    if (this.disposed) {
+      this.stopHeroBannerRotation();
+      return;
+    }
+    if (
+      !this.isHomeTab() ||
+      this.heroRotationPaused ||
+      this.hasOpenModal() ||
+      this.doc.hidden ||
+      this.doc.body.dataset.nativeMode === 'game' ||
+      this.addingStation ||
+      this.reducedMotion
+    ) {
+      return;
+    }
+    const usableCount = this.heroBannerUrls.filter((u) => !this.heroBannerFailed.has(u)).length;
+    if (usableCount <= 1) {
+      this.stopHeroBannerRotation();
+      return;
+    }
+    this.transitionHeroBanner((this.heroBannerIndex + 1) % this.heroBannerUrls.length, false);
+  }
+
   private resetHeroRotationTimer(): void {
     this.stopHeroRotation();
     const rotationList = this.getHeroRotationStations(this.buildUnifiedStations());
@@ -2756,6 +2948,7 @@ export class LauncherApp {
     }
 
     this.stopHeroRotation();
+    this.stopHeroBannerRotation();
     this.heroRotationPaused = false;
 
     const wrap = this.doc.createElement('div');
@@ -2810,11 +3003,34 @@ export class LauncherApp {
     if (snapshot === this.heroSnapshot) return;
     this.heroSnapshot = snapshot;
     const defaultArt = defaultHeroStationArtUrl(this.adapter.mode);
-    const artUrl = resolveHeroArtUrl({
+    const artUrls = resolveHeroArtUrls({
       bannerUrl: heroStation?.bannerUrl,
+      bannerUrls: heroStation?.bannerUrls,
       presetBanner: this.state.presetBrand?.heroBanner,
       mode: this.adapter.mode,
     });
+    const stationKey = heroStation ? (heroStation.httpBase || heroStation.address) : '';
+    const urlsChanged =
+      stationKey !== this.heroBannerStationKey ||
+      artUrls.length !== this.heroBannerUrls.length ||
+      artUrls.some((u, idx) => u !== this.heroBannerUrls[idx]);
+    if (urlsChanged) {
+      this.heroBannerStationKey = stationKey;
+      this.heroBannerUrls = artUrls;
+      this.heroBannerIndex = 0;
+      this.heroBannerFailed.clear();
+    }
+    if (this.heroBannerTransitionTimer !== null) {
+      clearTimeout(this.heroBannerTransitionTimer);
+      this.heroBannerTransitionTimer = null;
+    }
+    this.heroBannerFadeGen += 1;
+
+    const initialIdx = this.findNextUsableHeroBannerIndex(this.heroBannerIndex);
+    const artUrl = initialIdx >= 0 ? this.heroBannerUrls[initialIdx] : defaultArt;
+    if (initialIdx >= 0) {
+      this.heroBannerIndex = initialIdx;
+    }
 
     // 1. Full-Bleed Edge-to-Edge Hero Stage
     const hero = this.doc.createElement('section');
@@ -2834,12 +3050,32 @@ export class LauncherApp {
     artImg.id = 'dm-hero-art-img';
     artImg.className = 'dm-hero-stage-img';
     artImg.alt = '';
+    const overlayImg = this.doc.createElement('img');
+    overlayImg.className = 'dm-hero-stage-img dm-hero-stage-img-next';
+    overlayImg.alt = '';
+    overlayImg.setAttribute('aria-hidden', 'true');
     const showArt = (url: string): void => {
       artImg.src = url;
       this.root.style.setProperty('--hero-art', `url(${JSON.stringify(artImg.src)})`);
     };
     showArt(artUrl);
     artImg.addEventListener('error', () => {
+      if (this.heroBannerUrls.length > 1) {
+        const failedUrl = this.heroBannerUrls[this.heroBannerIndex];
+        if (failedUrl) this.heroBannerFailed.add(failedUrl);
+        this.syncHeroBannerDots();
+        const nextIdx = this.findNextUsableHeroBannerIndex((this.heroBannerIndex + 1) % this.heroBannerUrls.length);
+        if (nextIdx >= 0) {
+          this.heroBannerIndex = nextIdx;
+          this.syncHeroBannerDots();
+          showArt(this.heroBannerUrls[nextIdx]);
+          const usableCount = this.heroBannerUrls.filter((u) => !this.heroBannerFailed.has(u)).length;
+          if (usableCount <= 1) this.stopHeroBannerRotation();
+          return;
+        }
+        this.applyHeroBannerFallback(artImg);
+        return;
+      }
       if (artImg.dataset.fallbackApplied === 'true') return;
       artImg.dataset.fallbackApplied = 'true';
       showArt(defaultArt);
@@ -2847,7 +3083,9 @@ export class LauncherApp {
     const scrim = this.doc.createElement('div');
     scrim.className = 'dm-hero-stage-scrim';
     scrim.setAttribute('aria-hidden', 'true');
-    media.append(artImg, scrim);
+    media.append(artImg, overlayImg, scrim);
+    this.heroBannerImgEl = artImg;
+    this.heroBannerOverlayEl = overlayImg;
 
     const viewfinder = this.doc.createElement('div');
     viewfinder.className = 'dm-hero-viewfinder';
@@ -3047,6 +3285,36 @@ export class LauncherApp {
     }
 
     hero.append(media, viewfinder, content);
+
+    if (this.heroBannerUrls.length > 1) {
+      const bannerDots = this.doc.createElement('div');
+      bannerDots.id = 'dm-hero-banner-dots';
+      bannerDots.className = 'dm-hero-banner-dots';
+      bannerDots.setAttribute('role', 'group');
+      bannerDots.setAttribute('aria-label', `${heroStation?.name ?? 'Station'} banners`);
+      for (let i = 0; i < this.heroBannerUrls.length; i++) {
+        const pip = this.doc.createElement('button');
+        pip.type = 'button';
+        pip.className = i === this.heroBannerIndex ? 'dm-hero-banner-dot active' : 'dm-hero-banner-dot';
+        pip.dataset.bannerIndex = String(i);
+        pip.setAttribute('aria-label', `${i + 1} / ${this.heroBannerUrls.length}`);
+        pip.title = `${i + 1} / ${this.heroBannerUrls.length}`;
+        if (i === this.heroBannerIndex) pip.setAttribute('aria-current', 'true');
+        pip.addEventListener('click', () => {
+          this.transitionHeroBanner(i, false);
+          this.resetHeroBannerRotationTimer();
+        });
+        bannerDots.append(pip);
+      }
+      hero.append(bannerDots);
+      this.heroBannerDotsEl = bannerDots;
+      this.syncHeroBannerDots();
+      const usableCount = this.heroBannerUrls.filter((u) => !this.heroBannerFailed.has(u)).length;
+      this.syncHeroBannerRotation(usableCount > 1);
+    } else {
+      this.heroBannerDotsEl = null;
+      this.stopHeroBannerRotation();
+    }
 
     if (rotationList.length > 1) {
       const activeIdx = heroStation
@@ -7336,6 +7604,7 @@ export class LauncherApp {
     this.disposed = true;
     this.trackStudioDraft();
     this.stopHeroRotation();
+    this.stopHeroBannerRotation();
     this.adapter.dispose?.();
     clearTimeout(this.toastTimer);
     clearTimeout(this.launchingResetTimer);

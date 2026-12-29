@@ -24,9 +24,11 @@ import {
   isLocalHostAddress,
   linkLook,
   matchSsoProviders,
+  normalizeBannerUrls,
   normalizeHttpBase,
   orderReleaseArtifacts,
   resolveHeroArtUrl,
+  resolveHeroArtUrls,
   resolveServerWebUrl,
   safeImageUrl,
   usableStationAddress,
@@ -4387,4 +4389,140 @@ test('dmrun.org web launcher and changelog markdown allow text selection and nes
     { text: 'FB-287', href: 'https://spacestation14cn.com/feedback/post/287' },
     { text: '@YesImMorty', href: 'https://github.com/YesImMorty' },
   ]);
+});
+
+test('Hero Stage cycles multi-banner cover URLs smoothly with indicators and error fallback', async (t) => {
+  assert.deepEqual(
+    normalizeBannerUrls('https://cdn.example/a.webp', [
+      'https://cdn.example/b.webp',
+      'https://cdn.example/a.webp',
+      'javascript:alert(1)',
+      'https://cdn.example/c.webp',
+    ]),
+    ['https://cdn.example/a.webp', 'https://cdn.example/b.webp', 'https://cdn.example/c.webp'],
+  );
+  assert.deepEqual(
+    resolveHeroArtUrls({
+      bannerUrl: 'https://cdn.example/a.webp',
+      bannerUrls: ['https://cdn.example/a.webp', 'https://cdn.example/b.webp'],
+      presetBanner: 'https://cdn.example/preset.webp',
+      mode: 'web',
+    }),
+    ['https://cdn.example/a.webp', 'https://cdn.example/b.webp'],
+  );
+
+  const { window, document } = setupDom(t);
+  const sent = [];
+  const adapter = new NativeLauncherAdapter((msg) => sent.push(msg));
+  document.body.dataset.nativeMode = 'launcher';
+  const app = new LauncherApp({
+    doc: document,
+    mount: document.getElementById('mount'),
+    adapter,
+    locale: 'zh-Hans',
+    heroRotateIntervalMs: 0,
+    heroBannerRotateIntervalMs: 0,
+  });
+  t.after(() => app.dispose());
+
+  app.applyLauncherState({
+    t: 'launcher_state',
+    version: '1.2.0',
+    favorites: [],
+    recentAddresses: [],
+    directory: {
+      loading: false,
+      activeMirror: 'https://dmrun.org/api/v1/servers',
+      error: null,
+      servers: [
+        {
+          id: 'multi-cover',
+          name: 'Multi Cover Station',
+          address: 'https://multi.example/play/',
+          bannerUrl: 'https://cdn.example/1.webp',
+          bannerUrls: [
+            'https://cdn.example/1.webp',
+            'https://cdn.example/2.webp',
+            'https://cdn.example/3.webp',
+          ],
+          players: 28,
+          maxPlayers: 200,
+          online: true,
+        },
+      ],
+      discoveredMirrors: [],
+    },
+    probes: {},
+    sessions: {},
+    local: { dir: '', entries: [], error: null, runningDme: null },
+    studio: {
+      workspace: '', remoteUrl: '', remoteTokenSet: false, detectedWorkspaces: [], assetCounts: null,
+      engineAvailable: false, enginePath: null, studioDistAvailable: false, vscodeExtPath: null,
+      fleet: { remote: false, loading: false, error: null, instances: [] },
+    },
+  });
+
+  const heroImg = document.getElementById('dm-hero-art-img');
+  const overlayImg = document.querySelector('.dm-hero-stage-img-next');
+  const dotsWrap = document.getElementById('dm-hero-banner-dots');
+  assert.ok(heroImg && overlayImg && dotsWrap);
+  assert.equal(heroImg.getAttribute('src'), 'https://cdn.example/1.webp');
+  const dots = [...dotsWrap.querySelectorAll('.dm-hero-banner-dot')];
+  assert.equal(dots.length, 3);
+  assert.ok(dots[0].classList.contains('active'));
+
+  // Clicking the second indicator preloads into overlay and fades it in on load.
+  dots[1].click();
+  assert.equal(overlayImg.getAttribute('src'), 'https://cdn.example/2.webp');
+  assert.ok(dots[1].classList.contains('active'));
+  overlayImg.dispatchEvent(new window.Event('load'));
+  assert.ok(overlayImg.classList.contains('is-visible'));
+
+  // An error on the third cover marks it failed and skips cleanly to a usable cover.
+  dots[2].click();
+  assert.equal(overlayImg.getAttribute('src'), 'https://cdn.example/3.webp');
+  overlayImg.dispatchEvent(new window.Event('error'));
+  assert.equal(dots[2].hidden, true);
+  assert.equal(overlayImg.getAttribute('src'), 'https://cdn.example/1.webp');
+
+  // Player count updates preserve current cover index instead of snapping back to slide 0.
+  dots[1].click();
+  overlayImg.dispatchEvent(new window.Event('load'));
+  app.applyLauncherState({
+    t: 'launcher_state',
+    version: '1.2.0',
+    favorites: [],
+    recentAddresses: [],
+    directory: {
+      loading: false,
+      activeMirror: 'https://dmrun.org/api/v1/servers',
+      error: null,
+      servers: [
+        {
+          id: 'multi-cover',
+          name: 'Multi Cover Station',
+          address: 'https://multi.example/play/',
+          bannerUrl: 'https://cdn.example/1.webp',
+          bannerUrls: [
+            'https://cdn.example/1.webp',
+            'https://cdn.example/2.webp',
+            'https://cdn.example/3.webp',
+          ],
+          players: 29,
+          maxPlayers: 200,
+          online: true,
+        },
+      ],
+      discoveredMirrors: [],
+    },
+    probes: {},
+    sessions: {},
+    local: { dir: '', entries: [], error: null, runningDme: null },
+    studio: {
+      workspace: '', remoteUrl: '', remoteTokenSet: false, detectedWorkspaces: [], assetCounts: null,
+      engineAvailable: false, enginePath: null, studioDistAvailable: false, vscodeExtPath: null,
+      fleet: { remote: false, loading: false, error: null, instances: [] },
+    },
+  });
+  assert.equal(document.getElementById('dm-hero-art-img').getAttribute('src'), 'https://cdn.example/2.webp');
 });

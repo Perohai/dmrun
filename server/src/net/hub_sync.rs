@@ -27,6 +27,8 @@ pub struct HubHeartbeatConfig {
     pub web_url: Option<String>,
     pub tagline: String,
     pub banner_url: Option<String>,
+    pub banner_urls: Vec<String>,
+    pub banner_rotate_secs: Option<u64>,
     pub codebase: String,
     pub language: String,
     pub tags: Vec<String>,
@@ -513,12 +515,37 @@ impl HubHeartbeatConfig {
         let tagline = non_empty(lookup("DMRUN_SERVER_TAGLINE"))
             .or_else(|| non_empty(toml_cfg.server.tagline.clone()))
             .unwrap_or_default();
-        let banner_url = match non_empty(lookup("DMRUN_SERVER_BANNER_URL"))
-            .or_else(|| non_empty(toml_cfg.server.banner_url.clone()))
-        {
+        let env_banner_url = non_empty(lookup("DMRUN_SERVER_BANNER_URL"));
+        let env_banner_urls = non_empty(lookup("DMRUN_SERVER_BANNER_URLS"))
+            .map(|raw| parse_banner_url_list(&raw))
+            .unwrap_or_default();
+        let (raw_banner_url, raw_banner_urls) =
+            if env_banner_url.is_some() || !env_banner_urls.is_empty() {
+                (env_banner_url, env_banner_urls)
+            } else {
+                (
+                    non_empty(toml_cfg.server.banner_url.clone()),
+                    toml_cfg.server.banner_urls.clone(),
+                )
+            };
+        let validated_banner_url = match raw_banner_url {
             Some(u) => Some(validate_public_http_url(&u, "banner_url")?),
             None => None,
         };
+        let mut validated_banner_urls = Vec::with_capacity(raw_banner_urls.len());
+        for u in raw_banner_urls {
+            let trimmed = u.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            validated_banner_urls.push(validate_public_http_url(trimmed, "banner_urls")?);
+        }
+        let (banner_url, banner_urls) =
+            normalize_banner_urls(validated_banner_url, validated_banner_urls);
+        let banner_rotate_secs = non_empty(lookup("DMRUN_SERVER_BANNER_ROTATE_SECS"))
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|&n| n > 0)
+            .or_else(|| toml_cfg.server.banner_rotate_secs.filter(|&n| n > 0));
         let codebase = non_empty(lookup("DMRUN_SERVER_CODEBASE"))
             .or_else(|| non_empty(toml_cfg.server.codebase.clone()))
             .unwrap_or_else(|| "unknown".into());
@@ -600,6 +627,8 @@ impl HubHeartbeatConfig {
                 web_url: web_url.clone(),
                 tagline: tagline.clone(),
                 banner_url: banner_url.clone(),
+                banner_urls: banner_urls.clone(),
+                banner_rotate_secs,
                 codebase: codebase.clone(),
                 language: language.clone(),
                 tags: tags.clone(),
@@ -630,19 +659,33 @@ impl HubHeartbeatConfig {
         None
     }
 
+    pub(crate) fn active_banner_url_at(&self, unix_secs: u64) -> Option<&str> {
+        if self.banner_urls.len() > 1 {
+            if let Some(rotate) = self.banner_rotate_secs.filter(|&n| n > 0) {
+                let idx = ((unix_secs / rotate) as usize) % self.banner_urls.len();
+                return Some(self.banner_urls[idx].as_str());
+            }
+        }
+        self.banner_url.as_deref()
+    }
+
+    pub(crate) fn active_banner_url(&self) -> Option<&str> {
+        self.active_banner_url_at(current_unix_secs())
+    }
+
     pub(crate) fn build_claim_payload(&self, live_name: Option<&str>, players: u64) -> serde_json::Value {
         let resolved_name = self
             .server_name
             .as_deref()
             .or_else(|| live_name.map(str::trim).filter(|s| !s.is_empty()))
             .unwrap_or(self.server_id.as_str());
-        serde_json::json!({
+        let mut payload = serde_json::json!({
             "id": self.server_id,
             "name": resolved_name,
             "address": self.public_url,
             "web_url": self.effective_web_url(),
             "tagline": self.tagline,
-            "banner_url": self.banner_url,
+            "banner_url": self.active_banner_url(),
             "codebase": self.codebase,
             "language": self.language,
             "tags": self.tags,
@@ -651,7 +694,13 @@ impl HubHeartbeatConfig {
             "auth_mode": self.auth_mode,
             "pubkey_auth": self.pubkey_auth,
             "sso_label": self.sso_label,
-        })
+        });
+        if !self.banner_urls.is_empty() {
+            if let Some(obj) = payload.as_object_mut() {
+                obj.insert("banner_urls".into(), serde_json::json!(self.banner_urls));
+            }
+        }
+        payload
     }
 
     pub(crate) fn build_payload(&self, live_name: Option<&str>, players: u64, online: bool) -> serde_json::Value {
@@ -660,13 +709,13 @@ impl HubHeartbeatConfig {
             .as_deref()
             .or_else(|| live_name.map(str::trim).filter(|s| !s.is_empty()))
             .unwrap_or(self.server_id.as_str());
-        serde_json::json!({
+        let mut payload = serde_json::json!({
             "id": self.server_id,
             "name": resolved_name,
             "address": self.public_url,
             "web_url": self.effective_web_url(),
             "tagline": self.tagline,
-            "banner_url": self.banner_url,
+            "banner_url": self.active_banner_url(),
             "codebase": self.codebase,
             "language": self.language,
             "tags": self.tags,
@@ -677,7 +726,13 @@ impl HubHeartbeatConfig {
             "sso_label": self.sso_label,
             "online": online,
             "ttl_ms": self.ttl_ms,
-        })
+        });
+        if !self.banner_urls.is_empty() {
+            if let Some(obj) = payload.as_object_mut() {
+                obj.insert("banner_urls".into(), serde_json::json!(self.banner_urls));
+            }
+        }
+        payload
     }
 }
 

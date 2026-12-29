@@ -26,6 +26,7 @@ export interface DirectoryServer {
   web_url: string | null;
   tagline: string;
   banner_url: string | null;
+  banner_urls?: string[];
   codebase: string;
   language: string;
   tags: string[];
@@ -54,6 +55,7 @@ interface ServerDbRow {
   web_url?: string | null;
   tagline: string;
   banner_url: string | null;
+  banner_urls_json?: string | null;
   codebase: string;
   language: string;
   tags_json: string;
@@ -194,19 +196,100 @@ export function resolveWebUrl(
   return null;
 }
 
-function isMissingWebUrlColumnError(error: unknown): boolean {
+function isMissingOptionalServerColumnError(error: unknown): boolean {
   const msg = error instanceof Error ? error.message : String(error);
-  return /no such column:\s*web_url|has no column named\s+web_url/i.test(msg);
+  return /no such column:\s*(web_url|banner_urls_json)|has no column named\s+(web_url|banner_urls_json)/i.test(
+    msg,
+  );
 }
 
-async function tryMigrateWebUrlColumn(db: D1DatabaseLike): Promise<boolean> {
-  try {
-    await db.prepare("ALTER TABLE servers ADD COLUMN web_url TEXT").run();
-    return true;
-  } catch (error) {
-    const msg = error instanceof Error ? error.message : String(error);
-    return /duplicate column name:\s*web_url/i.test(msg);
+async function tryMigrateOptionalServerColumns(db: D1DatabaseLike): Promise<{
+  webUrl: boolean;
+  bannerUrls: boolean;
+}> {
+  const migrate = async (column: string, ddl: string): Promise<boolean> => {
+    try {
+      await db.prepare(ddl).run();
+      return true;
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      return new RegExp(`duplicate column name:\\s*${column}`, "i").test(msg);
+    }
+  };
+  const webUrl = await migrate("web_url", "ALTER TABLE servers ADD COLUMN web_url TEXT");
+  const bannerUrls = await migrate(
+    "banner_urls_json",
+    "ALTER TABLE servers ADD COLUMN banner_urls_json TEXT NOT NULL DEFAULT '[]'",
+  );
+  return { webUrl, bannerUrls };
+}
+
+function parseBannerConfig(
+  rawBannerUrl: unknown,
+  rawBannerUrls: unknown,
+): { ok: true; bannerUrl: string | null; bannerUrls: string[] } | { ok: false; error: string } {
+  let primary: string | null = null;
+  if (rawBannerUrl !== undefined && rawBannerUrl !== null && rawBannerUrl !== "") {
+    const validBanner = validateHttpUrl(rawBannerUrl);
+    if (!validBanner) {
+      return { ok: false, error: "invalid_banner_url" };
+    }
+    primary = validBanner;
   }
+
+  const list: string[] = [];
+  const pushUnique = (u: string) => {
+    if (list.length >= 12) return;
+    if (!list.includes(u)) list.push(u);
+  };
+  if (primary) pushUnique(primary);
+
+  if (rawBannerUrls !== undefined && rawBannerUrls !== null) {
+    if (!Array.isArray(rawBannerUrls)) {
+      return { ok: false, error: "invalid_banner_urls" };
+    }
+    for (const item of rawBannerUrls) {
+      if (typeof item !== "string") {
+        return { ok: false, error: "invalid_banner_urls" };
+      }
+      if (!item.trim()) continue;
+      const valid = validateHttpUrl(item);
+      if (!valid) {
+        return { ok: false, error: "invalid_banner_urls" };
+      }
+      pushUnique(valid);
+    }
+  }
+
+  return {
+    ok: true,
+    bannerUrl: list[0] ?? null,
+    bannerUrls: list.length > 1 ? list : [],
+  };
+}
+
+function parseBannerUrlsJson(
+  primary: string | null,
+  bannerUrlsJson?: string | null,
+): string[] {
+  const out: string[] = [];
+  const pushUnique = (raw: unknown) => {
+    if (typeof raw !== "string" || out.length >= 12) return;
+    const valid = validateHttpUrl(raw);
+    if (valid && !out.includes(valid)) out.push(valid);
+  };
+  if (primary) pushUnique(primary);
+  if (bannerUrlsJson) {
+    try {
+      const parsed: unknown = JSON.parse(bannerUrlsJson);
+      if (Array.isArray(parsed)) {
+        for (const item of parsed) pushUnique(item);
+      }
+    } catch {
+      /* ignore malformed legacy column */
+    }
+  }
+  return out.length > 1 ? out : [];
 }
 
 function parseTags(raw: unknown): string[] | null {
@@ -248,13 +331,15 @@ function parseNonNegInt(raw: unknown, fallback: number, max: number): number | n
 }
 
 function rowToDirectoryServer(row: ServerDbRow): DirectoryServer {
+  const bannerUrls = parseBannerUrlsJson(row.banner_url ?? null, row.banner_urls_json);
   return {
     id: row.id,
     name: row.name,
     address: row.address,
     web_url: resolveWebUrl(row.address, row.web_url),
     tagline: row.tagline,
-    banner_url: row.banner_url ?? null,
+    banner_url: row.banner_url ?? bannerUrls[0] ?? null,
+    ...(bannerUrls.length > 1 ? { banner_urls: bannerUrls } : {}),
     codebase: row.codebase,
     language: row.language,
     tags: parseTagsJson(row.tags_json),
@@ -348,7 +433,7 @@ async function queryLiveServers(
   try {
     return await db
       .prepare(
-        `SELECT id, name, address, web_url, tagline, banner_url, codebase, language, tags_json,
+        `SELECT id, name, address, web_url, tagline, banner_url, banner_urls_json, codebase, language, tags_json,
                 players, max_players, auth_mode, pubkey_auth, sso_label, online, last_seen_ms
          FROM servers
          WHERE online = 1 AND expires_at_ms > ?1 AND last_seen_ms >= ?2
@@ -357,19 +442,35 @@ async function queryLiveServers(
       .bind(nowMs, minLastSeenMs)
       .all<ServerDbRow>();
   } catch (error) {
-    if (!isMissingWebUrlColumnError(error)) {
+    if (!isMissingOptionalServerColumnError(error)) {
       throw error;
     }
-    return db
-      .prepare(
-        `SELECT id, name, address, tagline, banner_url, codebase, language, tags_json,
-                players, max_players, auth_mode, pubkey_auth, sso_label, online, last_seen_ms
-         FROM servers
-         WHERE online = 1 AND expires_at_ms > ?1 AND last_seen_ms >= ?2
-         ORDER BY players DESC, name ASC, id ASC`,
-      )
-      .bind(nowMs, minLastSeenMs)
-      .all<ServerDbRow>();
+    try {
+      return await db
+        .prepare(
+          `SELECT id, name, address, web_url, tagline, banner_url, codebase, language, tags_json,
+                  players, max_players, auth_mode, pubkey_auth, sso_label, online, last_seen_ms
+           FROM servers
+           WHERE online = 1 AND expires_at_ms > ?1 AND last_seen_ms >= ?2
+           ORDER BY players DESC, name ASC, id ASC`,
+        )
+        .bind(nowMs, minLastSeenMs)
+        .all<ServerDbRow>();
+    } catch (innerError) {
+      if (!isMissingOptionalServerColumnError(innerError)) {
+        throw innerError;
+      }
+      return db
+        .prepare(
+          `SELECT id, name, address, tagline, banner_url, codebase, language, tags_json,
+                  players, max_players, auth_mode, pubkey_auth, sso_label, online, last_seen_ms
+           FROM servers
+           WHERE online = 1 AND expires_at_ms > ?1 AND last_seen_ms >= ?2
+           ORDER BY players DESC, name ASC, id ASC`,
+        )
+        .bind(nowMs, minLastSeenMs)
+        .all<ServerDbRow>();
+    }
   }
 }
 
@@ -479,14 +580,11 @@ export async function handleHeartbeat(
   }
   const webUrl = parsedWebUrl.value;
 
-  let bannerUrl: string | null = null;
-  if (payload["banner_url"] !== undefined && payload["banner_url"] !== null && payload["banner_url"] !== "") {
-    const validBanner = validateHttpUrl(payload["banner_url"]);
-    if (!validBanner) {
-      return jsonResponse({ error: "invalid_banner_url" }, 400, "no-store");
-    }
-    bannerUrl = validBanner;
+  const parsedBanners = parseBannerConfig(payload["banner_url"], payload["banner_urls"]);
+  if (!parsedBanners.ok) {
+    return jsonResponse({ error: parsedBanners.error }, 400, "no-store");
   }
+  const { bannerUrl, bannerUrls } = parsedBanners;
 
   const tagline = typeof payload["tagline"] === "string" ? payload["tagline"].trim().slice(0, 240) : "";
   const codebase =
@@ -533,7 +631,56 @@ export async function handleHeartbeat(
   const nowMs = getNowMs(env);
   const expiresAtMs = nowMs + effectiveTtlMs;
 
-  const runHeartbeatUpsert = async (withWebUrl: boolean): Promise<void> => {
+  const runHeartbeatUpsert = async (withWebUrl: boolean, withBannerUrls: boolean): Promise<void> => {
+    if (withWebUrl && withBannerUrls) {
+      await env.DB.prepare(
+        `INSERT INTO servers (
+           id, name, address, web_url, tagline, banner_url, banner_urls_json, codebase, language, tags_json,
+           players, max_players, auth_mode, pubkey_auth, sso_label, online,
+           last_seen_ms, expires_at_ms
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
+         ON CONFLICT(id) DO UPDATE SET
+           name = excluded.name,
+           address = excluded.address,
+           web_url = excluded.web_url,
+           tagline = excluded.tagline,
+           banner_url = excluded.banner_url,
+           banner_urls_json = excluded.banner_urls_json,
+           codebase = excluded.codebase,
+           language = excluded.language,
+           tags_json = excluded.tags_json,
+           players = excluded.players,
+           max_players = excluded.max_players,
+           auth_mode = excluded.auth_mode,
+           pubkey_auth = excluded.pubkey_auth,
+           sso_label = excluded.sso_label,
+           online = excluded.online,
+           last_seen_ms = excluded.last_seen_ms,
+           expires_at_ms = excluded.expires_at_ms`,
+      )
+        .bind(
+          id,
+          name,
+          address,
+          webUrl,
+          tagline,
+          bannerUrl,
+          JSON.stringify(bannerUrls),
+          codebase,
+          language,
+          JSON.stringify(tags),
+          players,
+          maxPlayers,
+          authMode,
+          pubkeyAuth ? 1 : 0,
+          ssoLabel,
+          online ? 1 : 0,
+          nowMs,
+          expiresAtMs,
+        )
+        .run();
+      return;
+    }
     if (withWebUrl) {
       await env.DB.prepare(
         `INSERT INTO servers (
@@ -626,13 +773,13 @@ export async function handleHeartbeat(
   };
 
   try {
-    await runHeartbeatUpsert(true);
+    await runHeartbeatUpsert(true, true);
   } catch (error) {
-    if (!isMissingWebUrlColumnError(error)) {
+    if (!isMissingOptionalServerColumnError(error)) {
       throw error;
     }
-    const migrated = await tryMigrateWebUrlColumn(env.DB);
-    await runHeartbeatUpsert(migrated);
+    const migrated = await tryMigrateOptionalServerColumns(env.DB);
+    await runHeartbeatUpsert(migrated.webUrl, migrated.bannerUrls);
   }
 
   ctx.waitUntil(pruneExpiredDynamicServers(env.DB, nowMs));
@@ -644,6 +791,7 @@ export async function handleHeartbeat(
     web_url: resolveWebUrl(address, webUrl),
     tagline,
     banner_url: bannerUrl,
+    ...(bannerUrls.length > 1 ? { banner_urls: bannerUrls } : {}),
     codebase,
     language,
     tags,
@@ -987,18 +1135,11 @@ export async function handleClaimServer(
   }
   const webUrl = parsedWebUrl.value;
 
-  let bannerUrl: string | null = null;
-  if (
-    payload["banner_url"] !== undefined &&
-    payload["banner_url"] !== null &&
-    payload["banner_url"] !== ""
-  ) {
-    const validBanner = validateHttpUrl(payload["banner_url"]);
-    if (!validBanner) {
-      return jsonResponse({ error: "invalid_banner_url" }, 400, "no-store");
-    }
-    bannerUrl = validBanner;
+  const parsedBanners = parseBannerConfig(payload["banner_url"], payload["banner_urls"]);
+  if (!parsedBanners.ok) {
+    return jsonResponse({ error: parsedBanners.error }, 400, "no-store");
   }
+  const { bannerUrl, bannerUrls } = parsedBanners;
 
   const tagline =
     typeof payload["tagline"] === "string" ? payload["tagline"].trim().slice(0, 240) : "";
@@ -1073,7 +1214,57 @@ export async function handleClaimServer(
   const ttlMs = parsePositiveInt(env.SERVER_STALE_TTL_MS, DEFAULT_STALE_TTL_MS);
   const expiresAtMs = nowMs + ttlMs;
 
-  const runClaimUpsert = async (withWebUrl: boolean) => {
+  const runClaimUpsert = async (withWebUrl: boolean, withBannerUrls: boolean) => {
+    if (withWebUrl && withBannerUrls) {
+      return env.DB.prepare(
+        `INSERT INTO servers (
+           id, name, address, web_url, tagline, banner_url, banner_urls_json, codebase, language, tags_json,
+           players, max_players, auth_mode, pubkey_auth, sso_label, online,
+           last_seen_ms, expires_at_ms, token_hash
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, 1, ?16, ?17, ?18)
+         ON CONFLICT(id) DO UPDATE SET
+           name = excluded.name,
+           address = excluded.address,
+           web_url = excluded.web_url,
+           tagline = excluded.tagline,
+           banner_url = excluded.banner_url,
+           banner_urls_json = excluded.banner_urls_json,
+           codebase = excluded.codebase,
+           language = excluded.language,
+           tags_json = excluded.tags_json,
+           players = excluded.players,
+           max_players = excluded.max_players,
+           auth_mode = excluded.auth_mode,
+           pubkey_auth = excluded.pubkey_auth,
+           sso_label = excluded.sso_label,
+           online = 1,
+           last_seen_ms = excluded.last_seen_ms,
+           expires_at_ms = excluded.expires_at_ms,
+           token_hash = excluded.token_hash
+         WHERE servers.token_hash IS NULL AND servers.expires_at_ms <= ?16`,
+      )
+        .bind(
+          id,
+          name,
+          address,
+          webUrl,
+          tagline,
+          bannerUrl,
+          JSON.stringify(bannerUrls),
+          codebase,
+          language,
+          JSON.stringify(tags),
+          players,
+          maxPlayers,
+          authMode,
+          pubkeyAuth ? 1 : 0,
+          ssoLabel,
+          nowMs,
+          expiresAtMs,
+          tokenHash,
+        )
+        .run();
+    }
     if (withWebUrl) {
       return env.DB.prepare(
         `INSERT INTO servers (
@@ -1170,13 +1361,13 @@ export async function handleClaimServer(
 
   let result;
   try {
-    result = await runClaimUpsert(true);
+    result = await runClaimUpsert(true, true);
   } catch (error) {
-    if (!isMissingWebUrlColumnError(error)) {
+    if (!isMissingOptionalServerColumnError(error)) {
       throw error;
     }
-    const migrated = await tryMigrateWebUrlColumn(env.DB);
-    result = await runClaimUpsert(migrated);
+    const migrated = await tryMigrateOptionalServerColumns(env.DB);
+    result = await runClaimUpsert(migrated.webUrl, migrated.bannerUrls);
   }
 
   if (result.meta?.changes === 0) {

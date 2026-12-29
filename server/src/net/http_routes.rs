@@ -736,10 +736,76 @@ mod tests {
         assert_eq!(branded_resp["boot"], 999);
         assert_eq!(branded_resp["tagline"], "Heavy RP Space Station");
         assert_eq!(branded_resp["banner_url"], "https://cdn.example/banner.png");
+        assert!(branded_resp.get("banner_urls").is_none());
         assert_eq!(branded_resp["codebase"], "tg");
         assert_eq!(branded_resp["language"], "zh-Hans");
         assert_eq!(branded_resp["tags"], serde_json::json!(["HRP", "zh", "tgstation"]));
         worker.join().unwrap();
+    }
+
+    #[test]
+    fn server_branding_multi_banner_normalization_fallback_and_rotation() {
+        // Multi-banner list populates banner_url from first entry and deduplicates in order.
+        let multi = ServerBranding::from_lookup(|name| match name {
+            "DMRUN_SERVER_BANNER_URLS" => Some(
+                " https://cdn.example/a.webp , https://cdn.example/b.webp , https://cdn.example/a.webp , https://cdn.example/c.webp "
+                    .into(),
+            ),
+            "DMRUN_SERVER_BANNER_ROTATE_SECS" => Some("300".into()),
+            _ => None,
+        });
+        assert_eq!(multi.banner_url.as_deref(), Some("https://cdn.example/a.webp"));
+        assert_eq!(
+            multi.banner_urls,
+            vec![
+                "https://cdn.example/a.webp",
+                "https://cdn.example/b.webp",
+                "https://cdn.example/c.webp",
+            ]
+        );
+        assert_eq!(multi.banner_rotate_secs, Some(300));
+
+        // Server-side banner_url rotates deterministically across slots while preserving full banner_urls.
+        let mut s0 = serde_json::json!({"name": "Orbit", "players": 5, "boot": 1});
+        multi.apply_at(&mut s0, 0);
+        assert_eq!(s0["banner_url"], "https://cdn.example/a.webp");
+        assert_eq!(s0["banner_urls"], serde_json::json!(multi.banner_urls));
+
+        let mut s1 = serde_json::json!({"name": "Orbit", "players": 5, "boot": 1});
+        multi.apply_at(&mut s1, 300);
+        assert_eq!(s1["banner_url"], "https://cdn.example/b.webp");
+
+        let mut s2 = serde_json::json!({"name": "Orbit", "players": 5, "boot": 1});
+        multi.apply_at(&mut s2, 600);
+        assert_eq!(s2["banner_url"], "https://cdn.example/c.webp");
+
+        // Primary banner_url merges ahead of banner_urls without duplicates.
+        let merged = ServerBranding::from_lookup(|name| match name {
+            "DMRUN_SERVER_BANNER_URL" => Some("https://cdn.example/lead.webp".into()),
+            "DMRUN_SERVER_BANNER_URLS" => Some("https://cdn.example/b.webp,https://cdn.example/lead.webp".into()),
+            _ => None,
+        });
+        assert_eq!(merged.banner_url.as_deref(), Some("https://cdn.example/lead.webp"));
+        assert_eq!(
+            merged.banner_urls,
+            vec!["https://cdn.example/lead.webp", "https://cdn.example/b.webp"]
+        );
+
+        // Env single-banner overrides TOML multi-banner cleanly instead of mixing stale TOML entries.
+        let mut env_single = ServerBranding::from_lookup(|name| match name {
+            "DMRUN_SERVER_BANNER_URL" => Some("https://cdn.example/override.webp".into()),
+            _ => None,
+        });
+        env_single.merge_fallback(&multi);
+        assert_eq!(env_single.banner_url.as_deref(), Some("https://cdn.example/override.webp"));
+        assert!(env_single.banner_urls.is_empty());
+
+        // Empty env inherits TOML multi-banner and rotate interval cleanly.
+        let mut env_empty = ServerBranding::from_lookup(|_| None);
+        env_empty.merge_fallback(&multi);
+        assert_eq!(env_empty.banner_url.as_deref(), Some("https://cdn.example/a.webp"));
+        assert_eq!(env_empty.banner_urls, multi.banner_urls);
+        assert_eq!(env_empty.banner_rotate_secs, Some(300));
     }
 
     #[test]

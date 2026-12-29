@@ -60,6 +60,19 @@ test('status preserves a real zero, missing bridge counts, and validated boot id
   assert.deepEqual(parseStatus({ players: -1, boot: '17', name: ' ' }), { name: null, players: null, boot: null });
   assert.deepEqual(parseStatus({ name: 'Station', players: 5, boot: 9, banner_url: 'https://cdn.example/banner.webp' }),
     { name: 'Station', players: 5, boot: 9, bannerUrl: 'https://cdn.example/banner.webp' });
+  assert.deepEqual(parseStatus({
+    name: 'Station',
+    players: 5,
+    boot: 9,
+    banner_url: 'https://cdn.example/1.webp',
+    banner_urls: ['https://cdn.example/1.webp', 'https://cdn.example/2.webp', 'javascript:alert(1)'],
+  }), {
+    name: 'Station',
+    players: 5,
+    boot: 9,
+    bannerUrl: 'https://cdn.example/1.webp',
+    bannerUrls: ['https://cdn.example/1.webp', 'https://cdn.example/2.webp'],
+  });
   assert.deepEqual(parseStatus({ name: 'Station', players: 5, boot: 9, banner_url: 'javascript:alert(1)' }),
     { name: 'Station', players: 5, boot: 9 });
   assert.equal(parseStatus({ admission_open: false }).admissionOpen, false);

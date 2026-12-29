@@ -4525,4 +4525,80 @@ describe("14. Passwordless Email OTP Login+Register, Deferred Username & Optiona
     assert.equal(login.status, 200);
     assert.equal(login.json.user.ckey, "orbitcmd");
   });
+
+  it("persists and returns multi-banner banner_urls on heartbeat and claim while omitting it for single-banner servers", async () => {
+    const h = await createTestHarness();
+
+    // Invalid banner_urls entry -> 400
+    const bad = await h.req(
+      "POST",
+      "/api/v1/servers/heartbeat",
+      {
+        id: "multi-banner-bad",
+        name: "Bad Banner",
+        address: "https://bad.example.org/play/",
+        banner_urls: ["https://cdn.example.org/ok.webp", "javascript:alert(1)"],
+      },
+      { Authorization: `Bearer ${h.env.HEARTBEAT_SECRET}` },
+    );
+    assert.equal(bad.status, 400);
+    assert.equal(bad.json.error, "invalid_banner_urls");
+
+    // Multi-banner heartbeat deduplicates, fills banner_url from first entry, and serves banner_urls
+    const hbMulti = await h.req(
+      "POST",
+      "/api/v1/servers/heartbeat",
+      {
+        id: "multi-banner-srv",
+        name: "Multi Banner Station",
+        address: "https://multi.example.org/play/",
+        banner_urls: [
+          "https://cdn.example.org/cover-1.webp",
+          "https://cdn.example.org/cover-2.webp",
+          "https://cdn.example.org/cover-1.webp",
+          "https://cdn.example.org/cover-3.webp",
+        ],
+        players: 30,
+      },
+      { Authorization: `Bearer ${h.env.HEARTBEAT_SECRET}` },
+    );
+    assert.equal(hbMulti.status, 200);
+    assert.equal(hbMulti.json.server.banner_url, "https://cdn.example.org/cover-1.webp");
+    assert.deepEqual(hbMulti.json.server.banner_urls, [
+      "https://cdn.example.org/cover-1.webp",
+      "https://cdn.example.org/cover-2.webp",
+      "https://cdn.example.org/cover-3.webp",
+    ]);
+
+    // Single-banner server omits banner_urls for wire compatibility
+    const hbSingle = await h.req(
+      "POST",
+      "/api/v1/servers/heartbeat",
+      {
+        id: "single-banner-srv",
+        name: "Single Banner Station",
+        address: "https://single.example.org/play/",
+        banner_url: "https://cdn.example.org/only.webp",
+        players: 10,
+      },
+      { Authorization: `Bearer ${h.env.HEARTBEAT_SECRET}` },
+    );
+    assert.equal(hbSingle.status, 200);
+    assert.equal(hbSingle.json.server.banner_url, "https://cdn.example.org/only.webp");
+    assert.equal("banner_urls" in hbSingle.json.server, false);
+
+    // Directory listing preserves multi-banner list and omits it on single-banner server
+    const list = await h.req("GET", "/api/v1/servers");
+    assert.equal(list.status, 200);
+    const multiRow = list.json.servers.find((s) => s.id === "multi-banner-srv");
+    const singleRow = list.json.servers.find((s) => s.id === "single-banner-srv");
+    assert.equal(multiRow.banner_url, "https://cdn.example.org/cover-1.webp");
+    assert.deepEqual(multiRow.banner_urls, [
+      "https://cdn.example.org/cover-1.webp",
+      "https://cdn.example.org/cover-2.webp",
+      "https://cdn.example.org/cover-3.webp",
+    ]);
+    assert.equal(singleRow.banner_url, "https://cdn.example.org/only.webp");
+    assert.equal("banner_urls" in singleRow, false);
+  });
 });

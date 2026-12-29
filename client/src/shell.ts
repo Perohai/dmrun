@@ -2921,6 +2921,7 @@ export interface ServerStatus {
   players: number | null;
   boot: number | null;
   bannerUrl?: string;
+  bannerUrls?: string[];
 }
 
 export function safeStatusBannerUrl(raw: unknown): string | undefined {
@@ -2937,14 +2938,31 @@ export function safeStatusBannerUrl(raw: unknown): string | undefined {
 
 export function parseStatus(value: unknown): ServerStatus {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid /status response');
-  const raw = value as Partial<ServerStatus> & { banner_url?: unknown; bannerUrl?: unknown };
+  const raw = value as Partial<ServerStatus> & {
+    banner_url?: unknown;
+    bannerUrl?: unknown;
+    banner_urls?: unknown;
+    bannerUrls?: unknown;
+  };
   const notice = admissionNotice(raw);
-  const bannerUrl = safeStatusBannerUrl(raw.banner_url ?? raw.bannerUrl);
+  const banners: string[] = [];
+  const pushBanner = (candidate: unknown) => {
+    if (banners.length >= 12) return;
+    const safe = safeStatusBannerUrl(candidate);
+    if (safe && !banners.includes(safe)) banners.push(safe);
+  };
+  pushBanner(raw.banner_url ?? raw.bannerUrl);
+  const rawList = raw.banner_urls ?? raw.bannerUrls;
+  if (Array.isArray(rawList)) {
+    for (const item of rawList) pushBanner(item);
+  }
+  const bannerUrl = banners[0];
   return {
     name: typeof raw.name === 'string' && raw.name.trim() ? raw.name : null,
     players: typeof raw.players === 'number' && Number.isSafeInteger(raw.players) && raw.players >= 0 ? raw.players : null,
     boot: typeof raw.boot === 'number' && Number.isSafeInteger(raw.boot) && raw.boot > 0 ? raw.boot : null,
     ...(bannerUrl ? { bannerUrl } : {}),
+    ...(banners.length > 1 ? { bannerUrls: banners } : {}),
     ...(notice ? { admissionOpen: false as const, admissionNotice: notice } : {}),
   };
 }
@@ -3779,6 +3797,111 @@ let loginClosed = false;
 let autoEntry: { enter: () => void; toggle?: HTMLInputElement } | undefined;
 let loginNameError: TextKey | undefined;
 let backdropPage: Document | undefined;
+let loginBannerTimer: number | undefined;
+let loginBannerUrls: string[] = [];
+let loginBannerIndex = 0;
+const loginBannerFailed = new Set<string>();
+
+function stopLoginBannerRotation() {
+  if (loginBannerTimer !== undefined) {
+    const clock = document.defaultView?.clearInterval ? document.defaultView : globalThis;
+    clock.clearInterval(loginBannerTimer);
+    loginBannerTimer = undefined;
+  }
+}
+
+function nextUsableLoginBannerIndex(startIdx: number): number {
+  const total = loginBannerUrls.length;
+  if (total === 0) return -1;
+  const base = ((startIdx % total) + total) % total;
+  for (let i = 0; i < total; i++) {
+    const idx = (base + i) % total;
+    if (!loginBannerFailed.has(loginBannerUrls[idx])) return idx;
+  }
+  return -1;
+}
+
+function showLoginBannerAt(bannerWrap: HTMLElement, bannerImg: HTMLImageElement, idx: number) {
+  const usableIdx = nextUsableLoginBannerIndex(idx);
+  if (usableIdx < 0) {
+    stopLoginBannerRotation();
+    bannerWrap.hidden = true;
+    return;
+  }
+  loginBannerIndex = usableIdx;
+  const nextBanner = loginBannerUrls[usableIdx];
+  if (bannerImg.dataset.bannerSrc !== nextBanner) {
+    bannerImg.dataset.bannerSrc = nextBanner;
+    bannerImg.onerror = () => {
+      loginBannerFailed.add(nextBanner);
+      bannerImg.dataset.bannerFailed = nextBanner;
+      const fallbackIdx = nextUsableLoginBannerIndex((usableIdx + 1) % loginBannerUrls.length);
+      if (fallbackIdx >= 0 && fallbackIdx !== usableIdx) {
+        showLoginBannerAt(bannerWrap, bannerImg, fallbackIdx);
+      } else {
+        stopLoginBannerRotation();
+        bannerWrap.hidden = true;
+      }
+    };
+    bannerImg.onload = () => {
+      if (bannerImg.dataset.bannerSrc === nextBanner) bannerWrap.hidden = false;
+    };
+    bannerImg.src = nextBanner;
+  }
+  bannerWrap.hidden = false;
+}
+
+function syncLoginBanner(bannerWrap: HTMLElement, bannerImg: HTMLImageElement) {
+  const nextUrls = loginStatus?.bannerUrls?.length
+    ? loginStatus.bannerUrls
+    : (loginStatus?.bannerUrl ? [loginStatus.bannerUrl] : []);
+  const changed =
+    nextUrls.length !== loginBannerUrls.length ||
+    nextUrls.some((u, i) => u !== loginBannerUrls[i]);
+  if (changed) {
+    loginBannerUrls = [...nextUrls];
+    loginBannerIndex = 0;
+    loginBannerFailed.clear();
+  }
+  if (loginBannerUrls.length === 0) {
+    stopLoginBannerRotation();
+    delete bannerImg.dataset.bannerSrc;
+    delete bannerImg.dataset.bannerFailed;
+    if (typeof bannerImg.removeAttribute === 'function') bannerImg.removeAttribute('src');
+    else bannerImg.src = '';
+    bannerWrap.hidden = true;
+    return;
+  }
+  showLoginBannerAt(bannerWrap, bannerImg, loginBannerIndex);
+  const usableCount = loginBannerUrls.filter((u) => !loginBannerFailed.has(u)).length;
+  const reducedMotion = document.defaultView?.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches ?? false;
+  if (usableCount > 1 && !reducedMotion && loginBannerTimer === undefined) {
+    const clock = document.defaultView?.setInterval ? document.defaultView : globalThis;
+    loginBannerTimer = clock.setInterval(() => {
+      if (document.hidden || loginPoll?.signal.aborted) return;
+      const loginEl = document.getElementById('login');
+      if (loginEl?.hidden) {
+        stopLoginBannerRotation();
+        return;
+      }
+      const wrap = document.getElementById('server-banner-wrap');
+      const img = document.getElementById('server-banner') as HTMLImageElement | null;
+      if (!wrap || !img) {
+        stopLoginBannerRotation();
+        return;
+      }
+      const nextIdx = nextUsableLoginBannerIndex((loginBannerIndex + 1) % loginBannerUrls.length);
+      if (nextIdx >= 0 && nextIdx !== loginBannerIndex) {
+        showLoginBannerAt(wrap, img, nextIdx);
+      } else if (nextIdx < 0) {
+        stopLoginBannerRotation();
+        wrap.hidden = true;
+      }
+    }, 8000);
+  } else if (usableCount <= 1 || reducedMotion) {
+    stopLoginBannerRotation();
+  }
+}
 
 function updateLoginStatus() {
   const dot = $('server-dot'), label = $('server-state');
@@ -3805,29 +3928,7 @@ function updateLoginStatus() {
   const bannerWrap = document.getElementById('server-banner-wrap');
   const bannerImg = document.getElementById('server-banner') as HTMLImageElement | null;
   if (bannerWrap && bannerImg) {
-    const nextBanner = loginStatus?.bannerUrl;
-    if (nextBanner && bannerImg.dataset.bannerFailed !== nextBanner) {
-      if (bannerImg.dataset.bannerSrc !== nextBanner) {
-        bannerImg.dataset.bannerSrc = nextBanner;
-        bannerImg.onerror = () => {
-          bannerImg.dataset.bannerFailed = nextBanner;
-          bannerWrap.hidden = true;
-        };
-        bannerImg.onload = () => {
-          if (bannerImg.dataset.bannerSrc === nextBanner) bannerWrap.hidden = false;
-        };
-        bannerImg.src = nextBanner;
-      }
-      bannerWrap.hidden = false;
-    } else {
-      if (!nextBanner) {
-        delete bannerImg.dataset.bannerSrc;
-        delete bannerImg.dataset.bannerFailed;
-        if (typeof bannerImg.removeAttribute === 'function') bannerImg.removeAttribute('src');
-        else bannerImg.src = '';
-      }
-      bannerWrap.hidden = true;
-    }
+    syncLoginBanner(bannerWrap, bannerImg);
   }
 }
 
@@ -3896,7 +3997,10 @@ function renderWaitingEntry() {
 function pollLoginStatus(controller: AbortController) {
   const clock = document.defaultView?.setTimeout ? document.defaultView : globalThis;
   let timer: number | undefined;
-  controller.signal.addEventListener('abort', () => clock.clearTimeout(timer), { once: true });
+  controller.signal.addEventListener('abort', () => {
+    clock.clearTimeout(timer);
+    stopLoginBannerRotation();
+  }, { once: true });
   const update = async () => {
     try {
       const result = await probeStatus({ signal: controller.signal });

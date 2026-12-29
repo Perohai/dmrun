@@ -882,3 +882,116 @@ fn hub_heartbeat_sends_connection_close_drains_body_and_retries_once_on_transpor
         );
     }
 }
+
+#[test]
+fn hub_banner_urls_precedence_validation_and_rotation() {
+    let auth_cfg = serde_json::json!({ "mode": "legacy", "pubkey_auth": false });
+    let toml_cfg: crate::DmrunTomlConfig = toml::from_str(
+        r#"
+[server]
+id = "banner-station"
+name = "Banner Station"
+public_url = "https://banner.example.org/play/"
+banner_urls = [
+  "https://cdn.example.org/toml-1.webp",
+  "https://cdn.example.org/toml-2.webp"
+]
+banner_rotate_secs = 120
+
+[hub]
+enabled = true
+url = "https://dmrun.org"
+"#,
+    )
+    .unwrap();
+
+    // 1. TOML banner_urls and banner_rotate_secs populate claim/heartbeat payloads.
+    let from_toml = HubHeartbeatConfig::from_sources_with_toml(
+        &["dmrun".into(), "run".into()],
+        |_| None,
+        8380,
+        Path::new("."),
+        "world",
+        &auth_cfg,
+        &toml_cfg,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(from_toml.banner_url.as_deref(), Some("https://cdn.example.org/toml-1.webp"));
+    assert_eq!(
+        from_toml.banner_urls,
+        vec![
+            "https://cdn.example.org/toml-1.webp",
+            "https://cdn.example.org/toml-2.webp",
+        ]
+    );
+    assert_eq!(from_toml.active_banner_url_at(0), Some("https://cdn.example.org/toml-1.webp"));
+    assert_eq!(from_toml.active_banner_url_at(120), Some("https://cdn.example.org/toml-2.webp"));
+    assert_eq!(
+        from_toml.build_claim_payload(None, 2)["banner_urls"],
+        serde_json::json!(from_toml.banner_urls)
+    );
+    assert_eq!(
+        from_toml.build_payload(None, 2, true)["banner_urls"],
+        serde_json::json!(from_toml.banner_urls)
+    );
+
+    // 2. Env DMRUN_SERVER_BANNER_URLS overrides TOML and deduplicates cleanly.
+    let from_env = HubHeartbeatConfig::from_sources_with_toml(
+        &["dmrun".into(), "run".into()],
+        |k| match k {
+            "DMRUN_SERVER_BANNER_URL" => Some("https://cdn.example.org/env-a.webp".into()),
+            "DMRUN_SERVER_BANNER_URLS" => Some(
+                "https://cdn.example.org/env-b.webp,https://cdn.example.org/env-a.webp,https://cdn.example.org/env-c.webp"
+                    .into(),
+            ),
+            _ => None,
+        },
+        8380,
+        Path::new("."),
+        "world",
+        &auth_cfg,
+        &toml_cfg,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        from_env.banner_urls,
+        vec![
+            "https://cdn.example.org/env-a.webp",
+            "https://cdn.example.org/env-b.webp",
+            "https://cdn.example.org/env-c.webp",
+        ]
+    );
+
+    // 3. Single env banner overrides TOML multi-banner and omits banner_urls from payload.
+    let single_env = HubHeartbeatConfig::from_sources_with_toml(
+        &["dmrun".into(), "run".into()],
+        |k| (k == "DMRUN_SERVER_BANNER_URL").then(|| "https://cdn.example.org/single.webp".into()),
+        8380,
+        Path::new("."),
+        "world",
+        &auth_cfg,
+        &toml_cfg,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(single_env.banner_url.as_deref(), Some("https://cdn.example.org/single.webp"));
+    assert!(single_env.banner_urls.is_empty());
+    assert!(single_env.build_payload(None, 1, true).get("banner_urls").is_none());
+
+    // 4. Invalid URL inside DMRUN_SERVER_BANNER_URLS is rejected.
+    let bad = HubHeartbeatConfig::from_sources_with_toml(
+        &["dmrun".into(), "run".into()],
+        |k| {
+            (k == "DMRUN_SERVER_BANNER_URLS")
+                .then(|| "https://cdn.example.org/ok.webp,ftp://bad.example.org/x.webp".into())
+        },
+        8380,
+        Path::new("."),
+        "world",
+        &auth_cfg,
+        &toml_cfg,
+    );
+    assert!(bad.is_err());
+}

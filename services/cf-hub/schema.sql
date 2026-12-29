@@ -5,6 +5,8 @@
 -- Safe migration notes for existing production D1 databases:
 --   - Before `web_url` was added:
 --     wrangler d1 execute dmrun-hub --remote --command "ALTER TABLE servers ADD COLUMN web_url TEXT;"
+--   - Before `banner_urls_json` was added:
+--     wrangler d1 execute dmrun-hub --remote --command "ALTER TABLE servers ADD COLUMN banner_urls_json TEXT NOT NULL DEFAULT '[]';"
 --   - Before BYOND One-Click Login / account binding was added:
 --     Recreate `users` with nullable email/ckey/password_hash + byond_* columns,
 --     recreate `email_codes` with CHECK (purpose IN ('register', 'reset', 'bind')),
@@ -17,6 +19,7 @@ CREATE TABLE IF NOT EXISTS servers (
     web_url TEXT,
     tagline TEXT NOT NULL DEFAULT '',
     banner_url TEXT,
+    banner_urls_json TEXT NOT NULL DEFAULT '[]',
     codebase TEXT NOT NULL DEFAULT 'unknown',
     language TEXT NOT NULL DEFAULT 'en',
     tags_json TEXT NOT NULL DEFAULT '[]',

@@ -1051,6 +1051,8 @@ pub struct ServerTomlSection {
     pub web_url: Option<String>,
     pub tagline: Option<String>,
     pub banner_url: Option<String>,
+    pub banner_urls: Vec<String>,
+    pub banner_rotate_secs: Option<u64>,
     pub codebase: Option<String>,
     pub language: Option<String>,
     pub tags: Vec<String>,
@@ -1561,10 +1563,14 @@ fn toml_server_branding(server: &ServerTomlSection) -> net::ServerBranding {
             .filter(|s| !s.is_empty())
             .map(str::to_owned)
     };
+    let (banner_url, banner_urls) =
+        net::normalize_banner_urls(non_empty(&server.banner_url), server.banner_urls.clone());
     net::ServerBranding {
         name: non_empty(&server.name),
         tagline: non_empty(&server.tagline),
-        banner_url: non_empty(&server.banner_url),
+        banner_url,
+        banner_urls,
+        banner_rotate_secs: server.banner_rotate_secs.filter(|&n| n > 0),
         codebase: non_empty(&server.codebase),
         language: non_empty(&server.language),
         tags: server
@@ -1683,6 +1689,10 @@ name = "My DMRun Station"
 # web_url = "https://play.example.com/"
 tagline = "Powered by DMRun"
 # banner_url = "https://play.example.com/banner.png"
+# Optional rotating cover banners (up to 12 public http(s):// image URLs):
+# banner_urls = ["https://play.example.com/banner-1.webp", "https://play.example.com/banner-2.webp"]
+# Optional server-side rotation interval (seconds) for legacy single-banner clients:
+# banner_rotate_secs = 300
 codebase = "{codebase_toml}"
 language = "en"
 tags = ["DMRun"]

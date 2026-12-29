@@ -143,10 +143,14 @@ impl WebServerProbe {
                     }
                 }
             }
+            let banners = st.resolved_banner_urls();
             obj["name"] = serde_json::json!(st.name);
             obj["players"] = serde_json::json!(st.players);
             obj["tagline"] = serde_json::json!(st.tagline);
-            obj["bannerUrl"] = serde_json::json!(st.banner_url);
+            obj["bannerUrl"] = serde_json::json!(banners.first().or(st.banner_url.as_ref()));
+            if banners.len() > 1 {
+                obj["bannerUrls"] = serde_json::json!(banners);
+            }
             obj["codebase"] = serde_json::json!(st.codebase);
             obj["language"] = serde_json::json!(st.language);
             obj["tags"] = serde_json::json!(st.tags);
@@ -656,13 +660,14 @@ impl WebLauncherState {
         self.directory_servers
             .iter()
             .map(|s| {
-                serde_json::json!({
+                let banners = s.resolved_banner_urls();
+                let mut obj = serde_json::json!({
                     "id": s.id,
                     "name": s.name,
                     "address": s.address,
                     "webUrl": s.web_url,
                     "tagline": s.tagline,
-                    "bannerUrl": s.banner_url,
+                    "bannerUrl": banners.first().or(s.banner_url.as_ref()),
                     "codebase": s.codebase,
                     "language": s.language,
                     "tags": s.tags,
@@ -673,7 +678,11 @@ impl WebLauncherState {
                     "ssoLabel": s.sso_label,
                     "online": s.online,
                     "lastSeenMs": s.last_seen_ms,
-                })
+                });
+                if banners.len() > 1 {
+                    obj["bannerUrls"] = serde_json::json!(banners);
+                }
+                obj
             })
             .collect()
     }

@@ -97,12 +97,31 @@ pub struct ServerStatus {
     pub tagline: Option<String>,
     #[serde(default)]
     pub banner_url: Option<String>,
+    #[serde(default, alias = "bannerUrls", skip_serializing_if = "Vec::is_empty")]
+    pub banner_urls: Vec<String>,
     #[serde(default)]
     pub codebase: Option<String>,
     #[serde(default)]
     pub language: Option<String>,
     #[serde(default)]
     pub tags: Vec<String>,
+}
+
+impl ServerStatus {
+    /// Collect deduplicated non-empty banner URLs with `banner_url` first (capped at 12).
+    pub fn resolved_banner_urls(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for raw in self.banner_url.iter().chain(&self.banner_urls) {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || out.len() >= 12 {
+                continue;
+            }
+            if !out.iter().any(|u| u == trimmed) {
+                out.push(trimmed.to_owned());
+            }
+        }
+        out
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

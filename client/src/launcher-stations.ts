@@ -3,6 +3,7 @@ import {
   type SitesFilter,
   type LauncherStateSnapshot,
   isLegacyDefaultLocalFavorite,
+  normalizeBannerUrls,
   normalizeHttpBase,
   resolveServerWebUrl,
   stationDeclaresOwnAuth,
@@ -32,6 +33,7 @@ export interface UnifiedStation {
   httpBase: string;
   description: string;
   bannerUrl?: string | null;
+  bannerUrls: string[];
   codebase?: string | null;
   language?: string | null;
   tags: string[];
@@ -65,6 +67,7 @@ export function buildStations(state: LauncherStateSnapshot): UnifiedStation[] {
     const base = normalizeHttpBase(fav.address) || fav.address;
     const probe = probes.get(base);
     const probePubkey = probe?.authConfig?.pubkeyAuth ?? probe?.authConfig?.pubkey_auth;
+    const probeBanners = normalizeBannerUrls(probe?.bannerUrl, probe?.bannerUrls);
     map.set(base, {
       id: base,
       name: fav.name || probe?.name || fav.address,
@@ -75,7 +78,8 @@ export function buildStations(state: LauncherStateSnapshot): UnifiedStation[] {
       webUrl: resolveServerWebUrl('', fav.webUrl),
       httpBase: base,
       description: fav.description || probe?.tagline || '',
-      bannerUrl: probe?.bannerUrl ?? null,
+      bannerUrl: probeBanners[0] ?? null,
+      bannerUrls: probeBanners,
       codebase: probe?.codebase ?? null,
       language: probe?.language ?? null,
       tags: probe?.tags ?? [],
@@ -103,12 +107,23 @@ export function buildStations(state: LauncherStateSnapshot): UnifiedStation[] {
     const probe = probes.get(base);
     const probePubkey = probe?.authConfig?.pubkeyAuth ?? probe?.authConfig?.pubkey_auth;
     const existing = map.get(base);
+    const dirBanners = normalizeBannerUrls(dir.bannerUrl, dir.bannerUrls);
     if (existing) {
       existing.inDirectory = true;
       existing.liveName = existing.liveName || probe?.name || null;
       existing.webUrl ??= resolveServerWebUrl(existing.address, dir.webUrl);
       existing.description = existing.description || dir.tagline || '';
-      existing.bannerUrl = existing.bannerUrl || dir.bannerUrl || null;
+      if (existing.bannerUrls.length === 0 && dirBanners.length > 0) {
+        existing.bannerUrls = dirBanners;
+        existing.bannerUrl = dirBanners[0];
+      } else if (
+        existing.bannerUrls.length === 1 &&
+        dirBanners.length > 1 &&
+        dirBanners.includes(existing.bannerUrls[0])
+      ) {
+        existing.bannerUrls = normalizeBannerUrls(existing.bannerUrls[0], dirBanners);
+        existing.bannerUrl = existing.bannerUrls[0] ?? null;
+      }
       existing.codebase = existing.codebase || dir.codebase || null;
       existing.language = existing.language || dir.language || null;
       if (existing.tags.length === 0 && dir.tags) existing.tags = dir.tags;
@@ -126,6 +141,12 @@ export function buildStations(state: LauncherStateSnapshot): UnifiedStation[] {
     } else {
       const ssoLabel = probe?.authConfig?.sso?.enabled ? probe.authConfig.sso.label : (dir.ssoLabel ?? null);
       const pubkeyAuth = typeof probePubkey === 'boolean' ? probePubkey : dir.pubkeyAuth === true;
+      const probeBanners = normalizeBannerUrls(probe?.bannerUrl, probe?.bannerUrls);
+      const mergedBanners = probeBanners.length > 1
+        ? probeBanners
+        : (probeBanners.length === 1 && dirBanners.length > 1 && dirBanners.includes(probeBanners[0]))
+          ? normalizeBannerUrls(probeBanners[0], dirBanners)
+          : (probeBanners.length > 0 ? probeBanners : dirBanners);
       map.set(base, {
         id: dir.id || base,
         name: dir.name || dir.address,
@@ -134,7 +155,8 @@ export function buildStations(state: LauncherStateSnapshot): UnifiedStation[] {
         webUrl: resolveServerWebUrl(dir.address, dir.webUrl),
         httpBase: base,
         description: dir.tagline || '',
-        bannerUrl: dir.bannerUrl ?? null,
+        bannerUrl: mergedBanners[0] ?? null,
+        bannerUrls: mergedBanners,
         codebase: dir.codebase ?? null,
         language: dir.language ?? null,
         tags: dir.tags ?? [],

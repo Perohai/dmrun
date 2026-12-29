@@ -1564,6 +1564,56 @@ fn respond_cache_error(req: tiny_http::Request, status: u16, trace: bool) {
 /// refreshed by the tick loop.
 pub type ServerStatus = std::sync::Arc<std::sync::Mutex<String>>;
 
+/// Maximum number of rotating server hero banners accepted per server.
+pub(crate) const MAX_SERVER_BANNERS: usize = 12;
+
+/// Split a comma/newline-separated list of banner URLs into trimmed non-empty strings.
+pub(crate) fn parse_banner_url_list(raw: &str) -> Vec<String> {
+    raw.split([',', '\n', '\r'])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Deduplicate and normalize optional primary `banner_url` + optional `banner_urls` list.
+///
+/// Preserves order with `primary` first, caps at [`MAX_SERVER_BANNERS`], and populates
+/// `banner_url` from the first entry when only `banner_urls` is supplied. Returns an empty
+/// `banner_urls` vector when zero or one unique URL is configured so single-banner servers
+/// keep identical wire payloads.
+pub(crate) fn normalize_banner_urls(
+    primary: Option<String>,
+    urls: Vec<String>,
+) -> (Option<String>, Vec<String>) {
+    let mut combined: Vec<String> = Vec::new();
+    let mut push_unique = |raw: String| {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || combined.len() >= MAX_SERVER_BANNERS {
+            return;
+        }
+        if !combined.iter().any(|existing| existing == trimmed) {
+            combined.push(trimmed.to_owned());
+        }
+    };
+    if let Some(first) = primary {
+        push_unique(first);
+    }
+    for url in urls {
+        push_unique(url);
+    }
+    let first = combined.first().cloned();
+    let list = if combined.len() > 1 { combined } else { Vec::new() };
+    (first, list)
+}
+
+fn current_unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
 /// Optional self-describing community branding fields merged into `GET /status`
 /// when configured via `DMRUN_SERVER_*` environment variables.
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
@@ -1574,6 +1624,10 @@ pub(crate) struct ServerBranding {
     pub tagline: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub banner_url: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub banner_urls: Vec<String>,
+    #[serde(skip)]
+    pub banner_rotate_secs: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub codebase: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1598,8 +1652,12 @@ impl ServerBranding {
         if self.tagline.is_none() {
             self.tagline = fallback.tagline.clone();
         }
-        if self.banner_url.is_none() {
+        if self.banner_url.is_none() && self.banner_urls.is_empty() {
             self.banner_url = fallback.banner_url.clone();
+            self.banner_urls = fallback.banner_urls.clone();
+        }
+        if self.banner_rotate_secs.is_none() {
+            self.banner_rotate_secs = fallback.banner_rotate_secs;
         }
         if self.codebase.is_none() {
             self.codebase = fallback.codebase.clone();
@@ -1625,10 +1683,20 @@ impl ServerBranding {
                     .collect()
             })
             .unwrap_or_default();
+        let raw_banner_urls = lookup("DMRUN_SERVER_BANNER_URLS")
+            .map(|raw| parse_banner_url_list(&raw))
+            .unwrap_or_default();
+        let (banner_url, banner_urls) =
+            normalize_banner_urls(non_empty(lookup("DMRUN_SERVER_BANNER_URL")), raw_banner_urls);
+        let banner_rotate_secs = non_empty(lookup("DMRUN_SERVER_BANNER_ROTATE_SECS"))
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|&n| n > 0);
         Self {
             name: non_empty(lookup("DMRUN_SERVER_NAME")),
             tagline: non_empty(lookup("DMRUN_SERVER_TAGLINE")),
-            banner_url: non_empty(lookup("DMRUN_SERVER_BANNER_URL")),
+            banner_url,
+            banner_urls,
+            banner_rotate_secs,
             codebase: non_empty(lookup("DMRUN_SERVER_CODEBASE")),
             language: non_empty(lookup("DMRUN_SERVER_LANGUAGE")),
             tags,
@@ -1639,12 +1707,27 @@ impl ServerBranding {
         self.name.is_none()
             && self.tagline.is_none()
             && self.banner_url.is_none()
+            && self.banner_urls.is_empty()
             && self.codebase.is_none()
             && self.language.is_none()
             && self.tags.is_empty()
     }
 
+    pub(crate) fn active_banner_url_at(&self, unix_secs: u64) -> Option<&str> {
+        if self.banner_urls.len() > 1 {
+            if let Some(rotate) = self.banner_rotate_secs.filter(|&n| n > 0) {
+                let idx = ((unix_secs / rotate) as usize) % self.banner_urls.len();
+                return Some(self.banner_urls[idx].as_str());
+            }
+        }
+        self.banner_url.as_deref()
+    }
+
     pub(crate) fn apply(&self, data: &mut serde_json::Value) {
+        self.apply_at(data, current_unix_secs());
+    }
+
+    pub(crate) fn apply_at(&self, data: &mut serde_json::Value, unix_secs: u64) {
         if self.is_empty() {
             return;
         }
@@ -1653,6 +1736,9 @@ impl ServerBranding {
         {
             for (k, v) in fields {
                 dst.insert(k, v);
+            }
+            if let Some(active) = self.active_banner_url_at(unix_secs) {
+                dst.insert("banner_url".into(), serde_json::Value::String(active.to_owned()));
             }
         }
     }

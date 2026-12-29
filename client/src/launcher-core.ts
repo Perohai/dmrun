@@ -190,6 +190,7 @@ export interface LauncherAppOptions {
   themeMode?: ThemeMode;
   detectedOs?: DetectedOs;
   heroRotateIntervalMs?: number;
+  heroBannerRotateIntervalMs?: number;
   onOpenSettings?: (section?: SettingsSectionFilter) => void;
   onLocaleChange?: (locale: Locale) => void;
   onThemeChange?: (mode: ThemeMode) => void;
@@ -197,6 +198,7 @@ export interface LauncherAppOptions {
 
 export const DEFAULT_MIRRORS: string[] = [...DEFAULT_DIRECTORY_MIRRORS];
 export const HERO_ROTATE_INTERVAL_MS = 9000;
+export const HERO_BANNER_ROTATE_INTERVAL_MS = 7000;
 export const CANONICAL_RELEASES_URL = 'https://dmrun.org/api/v1/releases';
 const MIRROR_HOST_TO_RELEASE_ORIGIN: Record<string, string> = {
   'hub.dmrun.org': 'https://dmrun.org',
@@ -220,15 +222,44 @@ export function defaultHeroStationArtUrl(mode: 'native' | 'web'): string {
   return mode === 'web' ? './brand/hero-station.webp' : './hero-station.webp';
 }
 
+/** Collect deduplicated safe banner URLs with `bannerUrl` first (capped at 12). */
+export function normalizeBannerUrls(
+  bannerUrl?: string | null,
+  bannerUrls?: readonly unknown[] | null,
+): string[] {
+  const out: string[] = [];
+  const pushUnique = (raw: unknown): void => {
+    if (typeof raw !== 'string' || out.length >= 12) return;
+    const safe = safeImageUrl(raw);
+    if (safe && !out.includes(safe)) out.push(safe);
+  };
+  pushUnique(bannerUrl);
+  if (Array.isArray(bannerUrls)) {
+    for (const item of bannerUrls) pushUnique(item);
+  }
+  return out;
+}
+
+/** Resolve ordered Hero Stage artwork URLs with priority: server banners -> presetBrand.heroBanner -> built-in station art. */
+export function resolveHeroArtUrls(opts: {
+  bannerUrl?: string | null;
+  bannerUrls?: readonly string[] | null;
+  presetBanner?: string | null;
+  mode: 'native' | 'web';
+}): string[] {
+  const serverBanners = normalizeBannerUrls(opts.bannerUrl, opts.bannerUrls);
+  if (serverBanners.length > 0) return serverBanners;
+  return [safeImageUrl(opts.presetBanner) || defaultHeroStationArtUrl(opts.mode)];
+}
+
 /** Resolve Hero Stage artwork URL with priority: server bannerUrl -> presetBrand.heroBanner -> built-in station art. */
 export function resolveHeroArtUrl(opts: {
   bannerUrl?: string | null;
+  bannerUrls?: readonly string[] | null;
   presetBanner?: string | null;
   mode: 'native' | 'web';
 }): string {
-  return safeImageUrl(opts.bannerUrl)
-    || safeImageUrl(opts.presetBanner)
-    || defaultHeroStationArtUrl(opts.mode);
+  return resolveHeroArtUrls(opts)[0];
 }
 
 /** Detect loopback/local host addresses (used to display the orbital wireframe globe thumbnail in Station Line). */

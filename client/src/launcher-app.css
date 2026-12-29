@@ -721,6 +721,24 @@ body[data-launcher-mode="web"] .dm-launcher-root {
   -webkit-user-drag: none;
 }
 
+.dm-hero-stage-img-next {
+  position: absolute;
+  inset: 0;
+  opacity: 0;
+  transition: opacity 0.72s ease;
+  pointer-events: none;
+}
+
+.dm-hero-stage-img-next.is-visible {
+  opacity: 1;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .dm-hero-stage-img-next {
+    transition: none;
+  }
+}
+
 /* The low-contrast orbital chart stays beneath the type, on the empty
    side of the station artwork. No extra bitmap or network request. */
 .dm-hero-stage::before {
@@ -935,6 +953,56 @@ body[data-launcher-mode="web"] .dm-launcher-root {
   border-color: rgb(104 219 163 / .42);
   background: rgb(104 219 163 / .1);
   color: var(--ok);
+}
+
+/* Subtle per-station multi-banner cover slide indicators (top-right inside viewfinder) */
+.dm-hero-banner-dots {
+  position: absolute;
+  top: clamp(26px, 3.4vw, 42px);
+  right: clamp(28px, 4vw, 52px);
+  z-index: 4;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 8px;
+  border-radius: 999px;
+  border: 1px solid rgb(255 255 255 / .14);
+  background: rgb(8 20 33 / .62);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+}
+.dm-hero-banner-dots[hidden] {
+  display: none;
+}
+:root[data-theme="light"] .dm-hero-banner-dots {
+  border-color: var(--line-2);
+  background: rgb(248 252 255 / .82);
+}
+.dm-hero-banner-dot {
+  width: 16px;
+  height: 4px;
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+  background: rgb(255 255 255 / .34);
+  cursor: pointer;
+  transition: width 0.24s ease, background-color 0.24s ease;
+}
+:root[data-theme="light"] .dm-hero-banner-dot {
+  background: rgb(39 40 32 / .24);
+}
+.dm-hero-banner-dot:hover {
+  background: rgb(255 255 255 / .68);
+}
+:root[data-theme="light"] .dm-hero-banner-dot:hover {
+  background: rgb(39 40 32 / .52);
+}
+.dm-hero-banner-dot.active {
+  width: 26px;
+  background: var(--accent);
+}
+.dm-hero-banner-dot[hidden] {
+  display: none;
 }
 
 /* Editorial Hero Carousel Controls (bottom-right of Hero Stage) */
