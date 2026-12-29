@@ -49,9 +49,9 @@
 
   .check { padding: 3px 4px; border-radius: 4px; font-size: 12.5px; color: var(--label); }
   .check:hover { background: transparent; color: var(--fg); }
-  .check input[type=checkbox] { width: 18px; height: 18px; border: 0; border-radius: 4px; background: var(--inset); display: grid; place-items: center; transition: none; }
+  .check input[type=checkbox] { width: 18px; height: 18px; border: 1px solid color-mix(in srgb, var(--faint) 48%, transparent); border-radius: 4px; background: var(--inset); display: grid; place-items: center; transition: none; }
   .check input[type=checkbox]::after { position: static; width: 9px; height: 5px; margin-top: -3px; border-radius: 0; background: none; transform: rotate(-45deg); transition: none; }
-  .check input[type=checkbox]:checked { background: var(--accent); }
+  .check input[type=checkbox]:checked { border-color: var(--accent); background: var(--accent); }
   .check input[type=checkbox]:checked::after { border: solid #fff; border-width: 0 0 2px 2px; background: none; transform: rotate(-45deg); }
 
   :is(.panel, .overview-panel, .rail, .disclosure, .release, .metric, .persona, .template, .fleet-card, .pu-item, .revisions, .window, .storage-tile, .toolchain-bar, .stat) {

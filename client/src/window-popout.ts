@@ -240,7 +240,6 @@ export interface PopOutSession {
   setTitle(title: string): void;
   setLabels(labels: PopOutLabels): void;
   setTheme(theme: string | null | undefined): void;
-  setStyle(style: string | null | undefined): void;
   postToFrame(msg: unknown): void;
   loadDocument(opts: PopOutLoadOptions): HTMLIFrameElement;
   getBounds(): PopOutBounds;
@@ -255,7 +254,6 @@ export interface OpenPopOutOptions {
   title: string;
   preferredSize?: { width?: number; height?: number };
   theme?: string | null;
-  style?: string | null;
   labels: PopOutLabels;
   onFrameMessage: (data: unknown) => void;
   onResize: (bounds: PopOutBounds) => void;
@@ -273,28 +271,6 @@ const POPOUT_DOCK_SVG =
 const POPOUT_STYLE = `
 :root {
   color-scheme: dark;
-  --pop-bg: #101219;
-  --pop-bar: #151a24;
-  --pop-btn: #1f2634;
-  --pop-btn-hover: #283244;
-  --pop-fg: #e6edf3;
-  --pop-muted: #9aa7b8;
-  --pop-line: #273042;
-  --pop-accent: #58a6ff;
-}
-:root[data-theme="light"] {
-  color-scheme: light;
-  --pop-bg: #f3f5f8;
-  --pop-bar: #e8ecf2;
-  --pop-btn: #ffffff;
-  --pop-btn-hover: #dce3ee;
-  --pop-fg: #18202c;
-  --pop-muted: #526074;
-  --pop-line: #cdd6e3;
-  --pop-accent: #175bb4;
-}
-:root[data-style="flat"] {
-  color-scheme: dark;
   --pop-bg: #181818;
   --pop-bar: #181818;
   --pop-btn: #4c4c4c;
@@ -304,7 +280,7 @@ const POPOUT_STYLE = `
   --pop-line: #3e3e3e;
   --pop-accent: #6fa0ff;
 }
-:root[data-style="flat"][data-theme="light"] {
+:root[data-theme="light"] {
   color-scheme: light;
   --pop-bg: #dedede;
   --pop-bar: #cbcbcb;
@@ -315,21 +291,6 @@ const POPOUT_STYLE = `
   --pop-line: #b5b5b5;
   --pop-accent: #2459bd;
 }
-:root[data-style="flat"] html,
-:root[data-style="flat"] body {
-  font-family: "Inter", system-ui, "Noto Sans SC", "PingFang SC", "Microsoft YaHei", sans-serif;
-}
-:root[data-style="flat"] .dmrun-popout-title {
-  font-weight: 500;
-}
-:root[data-style="flat"] .dmrun-popout-dock {
-  border: 0;
-  border-radius: 4px;
-  font-family: inherit;
-}
-:root[data-style="flat"] .dmrun-popout-dock:hover {
-  border-color: transparent;
-}
 *, *::before, *::after { box-sizing: border-box; }
 html, body {
   margin: 0;
@@ -339,7 +300,7 @@ html, body {
   overflow: hidden;
   background: var(--pop-bg);
   color: var(--pop-fg);
-  font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  font-family: "Inter", system-ui, "Noto Sans SC", "PingFang SC", "Microsoft YaHei", sans-serif;
   display: flex;
   flex-direction: column;
 }
@@ -359,7 +320,7 @@ html, body {
   flex: 1 1 auto;
   min-width: 0;
   font-size: 12px;
-  font-weight: 600;
+  font-weight: 500;
   line-height: 1.2;
   color: var(--pop-fg);
   overflow: hidden;
@@ -373,17 +334,16 @@ html, body {
   gap: 5px;
   height: 22px;
   padding: 0 8px;
-  border-radius: 5px;
-  border: 1px solid var(--pop-line);
+  border-radius: 4px;
+  border: 0;
   background: var(--pop-btn);
   color: var(--pop-fg);
-  font: 500 11.5px/1 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  font: 500 11.5px/1 inherit;
   cursor: pointer;
-  transition: background 120ms ease, border-color 120ms ease, color 120ms ease;
+  transition: background 120ms ease, color 120ms ease;
 }
 .dmrun-popout-dock:hover {
   background: var(--pop-btn-hover);
-  border-color: var(--pop-accent);
   color: var(--pop-fg);
 }
 .dmrun-popout-dock:focus-visible {
@@ -470,15 +430,8 @@ export function openPopOutWindow(options: OpenPopOutOptions): PopOutSession | nu
       delete doc.documentElement.dataset.theme;
     }
   };
-  const applyStyle = (nextStyle: string | null | undefined) => {
-    if (nextStyle === 'flat') {
-      doc.documentElement.dataset.style = 'flat';
-    } else {
-      delete doc.documentElement.dataset.style;
-    }
-  };
+  doc.documentElement.dataset.style = 'flat';
   applyTheme(options.theme);
-  applyStyle(options.style);
   doc.title = currentTitle;
 
   const bar = doc.createElement('div');
@@ -617,10 +570,6 @@ export function openPopOutWindow(options: OpenPopOutOptions): PopOutSession | nu
     setTheme(theme: string | null | undefined) {
       if (settled || popup!.closed) return;
       try { applyTheme(theme); } catch { /* ignore */ }
-    },
-    setStyle(nextStyle: string | null | undefined) {
-      if (settled || popup!.closed) return;
-      try { applyStyle(nextStyle); } catch { /* ignore */ }
     },
     postToFrame(msg: unknown) {
       if (settled || popup!.closed) return;

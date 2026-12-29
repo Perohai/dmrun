@@ -2,7 +2,6 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { JSDOM } from 'jsdom';
-import { SUPPORTED_LOCALES } from '../dist/i18n-locales.js';
 import { AcousticHud } from '../dist/acoustic-hud.js';
 import { replayHUD } from '../dist/replay-ui.js';
 import { SettingsOverlay } from '../dist/settings-overlay.js';
@@ -66,78 +65,44 @@ for (const theme of ['dark', 'light']) for (const art of ['#000000', '#ffffff'])
   });
 }
 
-test('the pages put on the stored style before their first paint (flat by default)', () => {
+test('all HTML entry pages statically set data-style="flat" regardless of legacy storage or query params', () => {
   const web = style => ({ 'dmrun-themeStyle': style });
   const launcher = style => ({ 'dmrun-web-launcher:themeStyle': style });
-  for (const [page, stored, search, expected] of [
-    ['../index.html', web('flat'), '', 'flat'],
-    ['../index.html', web('default'), '', undefined],
-    ['../index.html', web('neon'), '', 'flat'],
-    ['../index.html', {}, '', 'flat'],
-    ['../index.html', web('flat'), '?replay=1', 'flat'],
-    ['../index.html', {}, '?replay=1', 'flat'],
-    ['../src/launcher-web.html', launcher('"flat"'), '', 'flat'],
-    ['../src/launcher-web.html', launcher('"default"'), '', undefined],
-    ['../src/launcher-web.html', launcher('"neon"'), '', 'flat'],
-    ['../src/launcher-web.html', {}, '', 'flat'],
-    ['../src/launcher-web.html', {}, '?style=flat', 'flat'],
-    ['../src/launcher-web.html', {}, '?style=default', undefined],
-    ['../src/launcher-web.html', {}, '?theme=flat', 'flat'],
-    ['../src/launcher-web.html', launcher('"flat"'), '?style=default', undefined],
-    ['../src/launcher-web.html', launcher('"flat"'), '?theme=light', 'flat'],
+  for (const [page, stored, search] of [
+    ['../index.html', web('flat'), ''],
+    ['../index.html', web('default'), ''],
+    ['../index.html', {}, ''],
+    ['../index.html', {}, '?replay=1'],
+    ['../src/launcher-web.html', launcher('"default"'), ''],
+    ['../src/launcher-web.html', {}, '?style=default'],
+    ['../src/launcher-web.html', {}, '?theme=light'],
+    ['../src/native-shell.html', {}, ''],
   ]) {
     const { window } = new JSDOM(read(page), {
       url: 'https://game.example/' + search,
       runScripts: 'dangerously',
       beforeParse: win => { for (const [key, value] of Object.entries(stored)) win.localStorage.setItem(key, value); },
     });
-    assert.equal(window.document.documentElement.dataset.style, expected, `${page} ${JSON.stringify(stored)} ${search}`);
+    assert.equal(window.document.documentElement.dataset.style, 'flat', `${page} ${JSON.stringify(stored)} ${search}`);
     window.close();
   }
 });
 
-test('the style setting sits under the theme, applies at once and falls back to the default', t => {
+test('SettingsOverlay locks onto flat style with no legacy style switcher', t => {
   const { window } = new JSDOM('<!doctype html><html data-theme="dark"><body></body></html>', { url: 'https://game.example/' });
   const { document } = window;
-  const patches = [];
   const overlay = new SettingsOverlay({ doc: document, mount: document.body, isNative: true, locale: 'en', callbacks: {
-    onUpdateSettings: patch => patches.push(patch), onSetTelemetryStream() {}, onSaveSsoProviders() {}, onSaveDirectoryMirrors() {},
+    onUpdateSettings() {}, onSetTelemetryStream() {}, onSaveSsoProviders() {}, onSaveDirectoryMirrors() {},
   } });
   t.after(() => { overlay.dispose(); window.close(); });
   overlay.open('general');
-  const select = () => document.getElementById('dm-opt-theme-style');
-  assert.ok(select().closest('label').previousElementSibling.classList.contains('dm-seg-group'));
-  assert.deepEqual([...select().options].map(option => [option.value, option.textContent]), [['flat', 'Flat'], ['default', 'Default']]);
-  assert.equal(select().value, 'flat');
+  assert.equal(document.getElementById('dm-opt-theme-style'), null);
+  assert.equal(document.documentElement.dataset.style, 'flat');
 
-  select().value = 'default';
-  select().dispatchEvent(new window.Event('change', { bubbles: true }));
-  assert.deepEqual(patches.at(-1), { themeStyle: 'default' });
-  assert.equal(document.documentElement.dataset.style, undefined);
-
-  for (const [state, style, attribute] of [
-    [{ themeStyle: 'default' }, 'default', undefined], [{ theme_style: 'flat' }, 'flat', 'flat'], [{ themeMode: 'light' }, 'flat', 'flat'], [{ themeStyle: 'neon' }, 'flat', 'flat'],
-  ]) {
+  for (const state of [{ themeStyle: 'default' }, { theme_style: 'default' }, { themeMode: 'light' }]) {
     overlay.applySettingsState(state);
-    assert.equal(overlay.getState().themeStyle, style);
-    assert.equal(document.documentElement.dataset.style, attribute);
+    assert.equal(document.documentElement.dataset.style, 'flat');
   }
-});
-
-test('the style setting has its own texts in every language', t => {
-  const { window } = new JSDOM('<!doctype html><html><body></body></html>', { url: 'https://game.example/' });
-  t.after(() => window.close());
-  const texts = SUPPORTED_LOCALES.map(({ code }) => {
-    const overlay = new SettingsOverlay({ doc: window.document, mount: window.document.body, isNative: true, locale: code, callbacks: { onSetTelemetryStream() {} } });
-    overlay.open('general');
-    const row = window.document.getElementById('dm-opt-theme-style').closest('label');
-    const text = [row.querySelector('span').textContent, ...[...row.querySelectorAll('option')].map(option => option.textContent)];
-    overlay.dispose();
-    return text;
-  });
-  assert.equal(texts.length, 7);
-  assert.ok(texts.flat().every(Boolean));
-  assert.equal(new Set(texts.map(text => text.join())).size, 7);
 });
 
 test('flat theme covers replay HUD, pop-out OS windows, pop-out pill, and acoustic HUD', t => {
@@ -173,7 +138,7 @@ test('flat theme covers replay HUD, pop-out OS windows, pop-out pill, and acoust
   assert.equal(arc.style.filter, 'none');
   acoustic.clear();
 
-  // 3. Pop-out OS window receives data-style="flat" on open and updates live via setStyle()
+  // 3. Pop-out OS window is unconditionally styled flat on open
   const popupDom = new JSDOM('<!doctype html><html><head></head><body></body></html>', { url: 'about:blank' });
   t.after(() => popupDom.window.close());
   const fakePopup = popupDom.window;
@@ -187,7 +152,6 @@ test('flat theme covers replay HUD, pop-out OS windows, pop-out pill, and acoust
     id: 'test-pop',
     title: 'Test Window',
     theme: 'dark',
-    style: 'flat',
     labels: { dockBack: 'Dock Back', contentLabel: name => name },
     onFrameMessage() {},
     onResize() {},
@@ -196,11 +160,7 @@ test('flat theme covers replay HUD, pop-out OS windows, pop-out pill, and acoust
   });
   assert.ok(session, 'pop-out session should open');
   assert.equal(fakePopup.document.documentElement.dataset.style, 'flat');
-  assert.match(fakePopup.document.head.querySelector('style')?.textContent ?? '', /:root\[data-style="flat"\]/);
-  session.setStyle('default');
-  assert.equal(fakePopup.document.documentElement.dataset.style, undefined);
-  session.setStyle('flat');
-  assert.equal(fakePopup.document.documentElement.dataset.style, 'flat');
+  assert.match(fakePopup.document.head.querySelector('style')?.textContent ?? '', /--pop-accent:\s*#6fa0ff/);
   session.closeFromHost();
 });
 

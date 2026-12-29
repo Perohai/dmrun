@@ -52,10 +52,16 @@
   .dk-long { display: grid; grid-template-columns: minmax(0, 1fr) 22px; align-items: center; margin-bottom: 4px; }
   .dk-long > .dk-ib { width: 22px; min-width: 22px; }
   .dk-long textarea { grid-column: 1 / -1; width: 100%; min-height: 0; resize: vertical; font: 500 12.5px/18px var(--sans); }
-  input[type=checkbox].dk-check { appearance: none; -webkit-appearance: none; display: grid; place-items: center; width: 20px; height: 20px; margin: 0; border: 0; border-radius: 4px; background: var(--inset); cursor: pointer; }
-  input[type=checkbox].dk-check:checked { background: var(--accent); }
+  input[type=checkbox].dk-check { appearance: none; -webkit-appearance: none; display: grid; place-items: center; width: 20px; height: 20px; margin: 0; border: 1px solid color-mix(in srgb, var(--faint) 48%, transparent); border-radius: 4px; background: var(--inset); cursor: pointer; }
+  input[type=checkbox].dk-check:hover { border-color: var(--faint); }
+  input[type=checkbox].dk-check:checked { border-color: var(--accent); background: var(--accent); }
   .dk-check:checked::after { content: ""; width: 10px; height: 5px; margin-top: -3px; border: solid #fff; border-width: 0 0 2px 2px; transform: rotate(-45deg); }
   input[type=color].dk-swatch { flex: none; width: 22px; height: 20px; min-height: 0; padding: 0; border: 0; border-radius: 3px; background: none; overflow: hidden; cursor: pointer; }
   .dk-swatch::-webkit-color-swatch-wrapper { padding: 0; }
   .dk-swatch::-webkit-color-swatch { border: 0; border-radius: 3px; }
+  @container (max-width: 215px) {
+    .dk-fl { grid-template-columns: 62px minmax(0, 1fr) auto; gap: 0 4px; }
+    .dk-two { grid-template-columns: 1fr; gap: 3px; }
+    .dk-tray > button { padding: 0 2px; font-size: 11px; }
+  }
 }

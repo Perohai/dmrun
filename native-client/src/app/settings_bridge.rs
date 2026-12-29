@@ -42,7 +42,6 @@ impl DmrunApp {
         let payload = serde_json::json!({
             "t": "native_settings_state",
             "themeMode": self.config.theme_mode.as_str(),
-            "themeStyle": self.config.theme_style.as_str(),
             "systemTheme": system_theme,
             "uiScale": self.config.ui_scale,
             "locale": self.config.locale,
@@ -98,7 +97,6 @@ impl DmrunApp {
             },
         });
         bridge.set_acoustic_hud(self.config.audio.acoustic_hud);
-        bridge.set_theme_style(self.config.theme_style);
         bridge.send_settings_state(&payload);
     }
 
@@ -131,9 +129,6 @@ impl DmrunApp {
             if let Some(mode) = ThemeMode::parse_str(theme_str) {
                 self.config.theme_mode = mode;
             }
-        }
-        if let Some(style) = payload.get("themeStyle").or_else(|| payload.get("theme_style")) {
-            self.config.theme_style = crate::config::ThemeStyle::from_value(style);
         }
         if let Some(scale) = payload
             .get("uiScale")

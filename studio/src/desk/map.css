@@ -89,7 +89,7 @@
   .dk-top .wb2-tool-btn { width: 26px; min-width: 26px; height: 26px; min-height: 26px; padding: 0; border: 0; border-radius: 4px; background: transparent; color: var(--label); }
   .dk-top .wb2-tool-btn:hover:enabled { background: var(--hover); color: var(--fg); }
   .dk-top .wb2-tool-btn:disabled { color: var(--off); }
-  .dk-top .wb2-cmd { height: 26px; min-height: 26px; padding: 0 12px; border: 0; border-radius: 4px; background: var(--btn); color: var(--fg); font-size: 12.5px; font-weight: 500; }
+  .dk-top .wb2-cmd { flex: none; white-space: nowrap; height: 26px; min-height: 26px; padding: 0 12px; border: 0; border-radius: 4px; background: var(--btn); color: var(--fg); font-size: 12.5px; font-weight: 500; }
   .dk-top .wb2-cmd.primary { background: var(--accent); color: #fff; font-weight: 600; }
   .dk-top .wb2-cmd.primary:hover:enabled { background: var(--accent-h); }
   .dk-save { gap: 1px; }
@@ -128,8 +128,8 @@
     background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='14' height='14' viewBox='0 0 24 24' fill='none' stroke='%23909090' stroke-width='2' stroke-linecap='round'%3E%3Cpath d='M17 10.500a6.500 6.500 0 1 1-13 0a6.500 6.500 0 0 1 13 0M15.500 15.500L21 21'/%3E%3C/svg%3E");
   }
   .dk-dock .wb-tree-count { display: none; }
-  .dk-dock .wb-tree-pills { flex-wrap: nowrap; gap: 0; height: 26px; margin: 0 8px 6px; padding: 0; border: 0; border-radius: 4px; background: var(--inset); }
-  .dk-dock .wb-pill { flex: 1 1 auto; min-width: 0; min-height: 26px; padding: 0 4px; overflow: hidden; border: 0; background: transparent; color: var(--label); font-size: 12.5px; }
+  .dk-dock .wb-tree-pills { flex-wrap: nowrap; gap: 1px; height: 26px; margin: 0 8px 6px; padding: 0; overflow-x: auto; scrollbar-width: none; border: 0; border-radius: 4px; background: var(--inset); }
+  .dk-dock .wb-pill { flex: 1 0 auto; min-width: 0; min-height: 26px; padding: 0 6px; white-space: nowrap; overflow: visible; border: 0; background: transparent; color: var(--label); font-size: 12.5px; }
   .dk-dock .wb-pill:hover { background: var(--hover); color: var(--fg); }
   .dk-dock .wb-pill[aria-pressed="true"]:enabled { background: var(--accent); color: #fff; }
   .dk-dock .wb-tree-viewport { background: var(--inset); outline-offset: -1px; }

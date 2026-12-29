@@ -19,7 +19,7 @@ async function editor(t) {
     const { origin, pathname } = new URL(route.request().url());
     if (origin !== 'https://studio.test') return route.abort();
     const name = pathname === '/' ? 'index.html' : pathname.slice(1);
-    if (!/^(index\.html|app\.css|(app|tools|world)\.js|assets\/[\w.-]+)$/.test(name)) return route.abort();
+    if (!/^(index\.html|(app|desk)\.css|(app|desk|tools|world)\.js|assets\/[\w.-]+)$/.test(name)) return route.abort();
     return route.fulfill({ path: fileURLToPath(new URL('../../studio/dist/' + name, import.meta.url)) });
   });
   await page.addInitScript(() => {
@@ -94,9 +94,13 @@ async function editor(t) {
   const canvas = page.locator('.wb-map');
   await canvas.waitFor();
   await canvas.evaluate((c) => { window.qa.firstCanvas = c; });
-  const click = (name) => page.locator('.wb [data-action="' + name + '"]').first().click();
+  const click = (name) => page.locator('[data-action="' + name + '"]').first().click();
+  const openMap = async () => {
+    await page.locator('.dk-top > button.dk-ib').first().click();
+    await page.locator('.dk-menu button', { hasText: /打开地图|Open map/ }).click();
+  };
   const unlock = async (value) => {
-    await page.locator('.utilities button.utility:not(.dm-cselect-trigger)').click();
+    await page.locator('.dk-top > button.dk-ib').last().click();
     await page.locator('dialog input[type=password]').fill(value);
     await page.locator('dialog button[type=submit]').click();
   };
@@ -106,18 +110,18 @@ async function editor(t) {
       await new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done)));
     });
   };
-  return { page, click, canvas, unlock, release };
+  return { page, click, openMap, canvas, unlock, release };
 }
 
 test('closing a pending credential check preserves later edits and the active token', async (t) => {
-  const { page, canvas, click, unlock, release } = await editor(t);
+  const { page, canvas, openMap, unlock, release } = await editor(t);
   await unlock('hold');
   await page.waitForFunction(() => !!window.qa.release);
   await page.keyboard.press('Escape');
   await page.locator('.wb [data-tool="brush"]').click();
   await canvas.click();
   await page.locator('.wb[data-dirty=true]').waitFor();
-  await click('openMap');
+  await openMap();
   await page.locator('.wb2-open-dialog .wb2-open-minimap').waitFor();
   await page.keyboard.press('Escape');
   await release();
@@ -172,9 +176,9 @@ test('declining to discard a draft after validation leaves credentials and undo 
 });
 
 test('open map dialog filters maps, selects Z-level, and loads full map into World Studio 2.0', async (t) => {
-  const { page, click } = await editor(t);
+  const { page, openMap } = await editor(t);
   await page.evaluate(() => { window.qa.multiLevel = true; });
-  await click('openMap');
+  await openMap();
   const dialog = page.locator('.wb2-open-dialog');
   await dialog.locator('.wb2-open-minimap').waitFor();
   const q = dialog.locator('input[type=search]');
@@ -185,7 +189,7 @@ test('open map dialog filters maps, selects Z-level, and loads full map into Wor
   await dialog.locator('.dm-cselect-trigger').click();
   await dialog.locator('.dm-cselect-menu [role="option"][data-value="2"]').click();
   await dialog.locator('button.primary').click();
-  await page.locator('.wb-title').getByText('b.dmm').waitFor();
+  await page.locator('.dk-tabs .dk-tab.on').getByText('b.dmm').waitFor();
   assert.deepEqual(await page.evaluate(() => window.qa.lastMap), { path: 'b.dmm', z: 2 });
   assert.equal(await page.locator('.wb').getAttribute('data-dirty'), 'false');
 });

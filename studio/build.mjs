@@ -1,4 +1,4 @@
-import { access, cp, mkdir, readdir, readFile, writeFile } from "node:fs/promises";
+import { access, cp, mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { constants } from "node:fs";
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
@@ -69,8 +69,10 @@ const cssHash = await shortHash("dist/app.css");
 const rawHtml = await readFile("index.html", "utf8");
 const stampedHtml = rawHtml
   .replace('href="./app.css"', `href="./app.css?v=${cssHash}"`)
+  .replace('href="./desk.css"', `href="./desk.css?v=${deskCssHash}"`)
   .replace('src="./app.js"', `src="./app.js?v=${appHash}"`);
 await writeFile("dist/index.html", stampedHtml, "utf8");
+await rm("dist/assets", { recursive: true, force: true });
 await cp("assets", "dist/assets", { recursive: true });
 console.log("Artifact                             Raw bytes   Gzip bytes");
 for (

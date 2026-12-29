@@ -91,7 +91,14 @@ export function replayBrowser(root:HTMLElement, adapter:LauncherHostAdapter, exp
   title.textContent=tr('browserTitle');
   file.type='file';file.accept='.dmrec';file.hidden=true;
   drop.className='dm-replay-drop';
-  drop.textContent=tr('dropHint');
+  const dropIco=doc.createElement('span');
+  dropIco.className='dm-replay-drop-ico';
+  dropIco.setAttribute('aria-hidden','true');
+  dropIco.innerHTML='<svg viewBox="0 0 24 24" width="28" height="28" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 4v16M17 4v16M3 8h4M3 12h4M3 16h4M17 8h4M17 12h4M17 16h4"/><path d="m10.5 9.5 4.2 2.5-4.2 2.5v-5z" fill="currentColor" stroke="none"/></svg>';
+  const dropLabel=doc.createElement('span');
+  dropLabel.className='dm-replay-drop-text';
+  dropLabel.textContent=tr('dropHint');
+  drop.append(dropIco,dropLabel);
   const address=doc.createElement('input');
   address.placeholder=tr('addressPlaceholder');
   address.setAttribute('aria-label',address.placeholder);
@@ -133,7 +140,7 @@ export function replayBrowser(root:HTMLElement, adapter:LauncherHostAdapter, exp
       if (matches.length===1) matches[0].click();
       else {
         address.value=f.name;address.select();
-        drop.textContent=tr('enterFullPathHint',{name:f.name});
+        dropLabel.textContent=tr('enterFullPathHint',{name:f.name});
       }
     } else adapter.openReplay?.(f,assets.value.trim());
     file.value='';
@@ -145,16 +152,20 @@ export function replayBrowser(root:HTMLElement, adapter:LauncherHostAdapter, exp
   reload.type='button';
   reload.className='dm-replay-refresh';
   reload.textContent=tr('refreshArchives');
-  root.append(title,file,drop);
+  const head=doc.createElement('div');
+  head.className='dm-replay-head';
+  head.append(title);
   const actions=doc.createElement('div');
   actions.className='dm-replay-actions';
   if (adapter.mode==='native') {
-    root.append(address,assets);
     actions.append(open);
     if (adapter.openReplayDir) actions.append(openDir);
+    actions.append(reload);
+    root.append(head,file,drop,address,assets,actions,list);
+  } else {
+    head.append(reload);
+    root.append(head,file,drop,list);
   }
-  actions.append(reload);
-  root.append(actions,list);
   const load=async ()=>{
     list.textContent=tr('loadingRecordings');
     try {

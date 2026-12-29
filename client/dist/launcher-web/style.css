@@ -1,6 +1,6 @@
-/* DMRun Unified Design System Tokens
- * Orbital navy and teal (dark) and mist blue (light)
- * palette from native-client/src/ui/theme.rs, shared across:
+/* DMRun Unified Flat Design System Tokens
+ * Neutral graphite (dark) and clean studio light palette from
+ * native-client/src/ui/theme.rs, shared across:
  *   1. Native Launcher & In-Game WebView Shell (`client/dist/native-shell/`)
  *   2. Standalone Web Launcher (`client/dist/launcher-web/`, dmrun.org)
  *   3. Web Game Client (`client/index.html`, bundled into entry.js)
@@ -8,73 +8,89 @@
 
 :root,
 :root[data-theme="dark"] {
-  --bg: #081421;
-  --bg-2: #0d1e30;
-  --panel: #102437;
-  --panel-2: #18334a;
-  --card: #102437;
-  --panel-glass: rgb(13 30 48 / .95);
-  --hover: #1b394f;
-  --line: #264257;
-  --line-2: #385970;
-  --fg: #edf7fc;
-  --ink: #edf7fc;
-  --ink-2: #cfe0ec;
-  --muted: #acc2d2;
-  --faint: #8ba5b9;
-  --accent: #66e6dc;
-  --accent-rgb: 102 230 220;
-  --accent-2: #007674;
-  --accent-hover: #006364;
-  --accent-strong: #006364;
-  --accent-warm: #ffc485;
-  --accent-warm-rgb: 255 196 133;
-  --accent-ink: #06282e;
-  --cyan: #66e6dc;
-  --ok: #64dcab;
-  --warn: #ffc485;
-  --bad: #ff9aab;
-  --radius-sm: 6px;
-  --radius: 10px;
-  --radius-lg: 14px;
-  --shadow: 0 18px 48px rgb(0 0 0 / .55), 0 2px 8px rgb(0 0 0 / .4);
-  --shadow-sm: 0 6px 20px rgb(0 0 0 / .36);
-  --titlebar-h: 38px;
-  --game-titlebar-h: 30px;
-  --font: "Inter", "Noto Sans SC", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+  --bg: #2a2a2a;
+  --bg-2: #181818;
+  --panel: #343434;
+  --panel-2: #3e3e3e;
+  --card: #343434;
+  --panel-glass: #2a2a2a;
+  --hover: #434343;
+  --sel: #4c4c4c;
+  --sel-hover: #585858;
+  --line: #3e3e3e;
+  --line-2: #4c4c4c;
+  --edge: #808080;
+  --fg: #ffffff;
+  --ink: #ffffff;
+  --ink-2: #c2c2c2;
+  --muted: #c2c2c2;
+  --faint: #9e9e9e;
+  --accent: #6fa0ff;
+  --accent-rgb: 43 103 213;
+  --accent-2: #2b67d5;
+  --accent-hover: #2e70ea;
+  --accent-strong: #2e70ea;
+  --accent-warm: #f0b24a;
+  --accent-warm-rgb: 240 178 74;
+  --accent-ink: #10192b;
+  --cyan: #6fa0ff;
+  --ok: #92c34a;
+  --warn: #f0b24a;
+  --bad: #ff8a80;
+  --radius-sm: 4px;
+  --radius: 4px;
+  --radius-lg: 4px;
+  --shadow: 0 8px 24px rgb(0 0 0 / .45);
+  --shadow-sm: 0 4px 12px rgb(0 0 0 / .4);
+  --win-bar: #181818;
+  --win-strip: #2a2a2a;
+  --win-list: #181818;
+  --win-selected: #1f3257;
+  --win-edge: #0c0c0c;
+  --titlebar-h: 34px;
+  --game-titlebar-h: 34px;
+  --font: "Inter", system-ui, "Noto Sans SC", "PingFang SC", "Microsoft YaHei", sans-serif;
   --mono: "JetBrains Mono", "Fira Code", ui-monospace, SFMono-Regular, Menlo, monospace;
   color-scheme: dark;
 }
 
 :root[data-theme="light"] {
-  --bg: #eef5f8;
-  --bg-2: #f8fcff;
-  --panel: #ffffff;
-  --panel-2: #e4eef4;
-  --card: #ffffff;
-  --panel-glass: rgb(248 252 255 / .97);
-  --hover: #d9eaf0;
-  --line: #c5d7e1;
-  --line-2: #9ebac8;
-  --fg: #10283b;
-  --ink: #10283b;
-  --ink-2: #29465d;
-  --muted: #436276;
-  --faint: #526e80;
-  --accent: #006c70;
-  --accent-rgb: 0 108 112;
-  --accent-2: #007674;
-  --accent-hover: #00555e;
-  --accent-strong: #00555e;
-  --accent-warm: #954607;
-  --accent-warm-rgb: 149 70 7;
+  --bg: #dedede;
+  --bg-2: #ffffff;
+  --panel: #f1f1f1;
+  --panel-2: #e2e2e2;
+  --card: #f1f1f1;
+  --panel-glass: #dedede;
+  --hover: #e2e2e2;
+  --sel: #cdcdcd;
+  --sel-hover: #bdbdbd;
+  --line: #d2d2d2;
+  --line-2: #b5b5b5;
+  --edge: #7a7a7a;
+  --fg: #141414;
+  --ink: #141414;
+  --ink-2: #3a3a3a;
+  --muted: #3a3a3a;
+  --faint: #565656;
+  --accent: #2459bd;
+  --accent-rgb: 36 89 189;
+  --accent-2: #2459bd;
+  --accent-hover: #1d4ca5;
+  --accent-strong: #1d4ca5;
+  --accent-warm: #754b00;
+  --accent-warm-rgb: 117 75 0;
   --accent-ink: #ffffff;
-  --cyan: #006c70;
-  --ok: #087046;
-  --warn: #855000;
-  --bad: #b72849;
-  --shadow: 0 16px 40px rgb(39 40 32 / .14), 0 2px 6px rgb(39 40 32 / .08);
-  --shadow-sm: 0 4px 14px rgb(39 40 32 / .09);
+  --cyan: #2459bd;
+  --ok: #2f660d;
+  --warn: #754b00;
+  --bad: #b3261e;
+  --shadow: 0 8px 24px rgb(0 0 0 / .22);
+  --shadow-sm: 0 4px 12px rgb(0 0 0 / .18);
+  --win-bar: #cbcbcb;
+  --win-strip: #dedede;
+  --win-list: #e4e4e4;
+  --win-selected: #c3d4f5;
+  --win-edge: #8a8a8a;
   color-scheme: light;
 }
 
@@ -439,18 +455,6 @@ body[data-launcher-mode="web"] .dm-launcher-root {
 .dm-popover-check svg {
   width: 13px;
   height: 13px;
-}
-.dm-popover-sep {
-  height: 1px;
-  margin: 4px 6px;
-  background: var(--line);
-}
-.dm-popover-label {
-  padding: 2px 9px 3px;
-  font-size: 11px;
-  font-weight: 600;
-  color: var(--faint);
-  letter-spacing: .02em;
 }
 
 .dm-lbar-account {
@@ -4781,7 +4785,7 @@ button.dm-cselect-option[aria-selected="true"] .dm-cselect-check {
 :root[data-style="flat"] .login-layout:has(#server-banner-wrap:not([hidden])) .brand-art { visibility: hidden; }
 :root[data-style="flat"] .login-actions { position: absolute; top: 24px; right: 32px; width: calc(var(--login-form) - 64px); }
 :root[data-style="flat"] .wordmark { gap: 8px; font-size: 15px; font-weight: 600; letter-spacing: 0; }
-:root[data-style="flat"] .wordmark img { width: 24px; height: 24px; border-radius: 4px; }
+:root[data-style="flat"] .wordmark :is(img, svg) { width: 24px; height: 24px; border-radius: 4px; flex: none; }
 :root[data-style="flat"] #login-theme, :root[data-style="flat"] button.dm-cselect-trigger[data-select-id="login-theme"] { min-height: 30px; padding-block: 0; border: 1px solid transparent; border-radius: 4px; background: var(--bg-2); color: var(--fg); color-scheme: inherit; }
 :root[data-style="flat"] button.dm-cselect-trigger[data-select-id="login-theme"]:is(:hover, :focus-visible, [aria-expanded="true"]):not(:disabled) { border-color: var(--accent); background: var(--bg-2); color: var(--fg); box-shadow: none; }
 :root[data-style="flat"] button.dm-cselect-trigger[data-select-id="login-theme"] .dm-cselect-caret { color: var(--muted); }
@@ -5127,8 +5131,6 @@ button.dm-cselect-option[aria-selected="true"] .dm-cselect-check {
 :root[data-style="flat"] .dm-popover-item { height: 28px; border: 0; border-radius: 3px; font-size: 13px; font-weight: 500; }
 :root[data-style="flat"] .dm-popover-item[aria-checked="true"] { background: var(--accent-2); color: #fff; font-weight: 500; }
 :root[data-style="flat"] .dm-popover-check { color: inherit; }
-:root[data-style="flat"] .dm-popover-sep { margin: 4px; background: var(--line); }
-:root[data-style="flat"] .dm-popover-label { padding: 2px 8px; font-size: 11.5px; font-weight: 500; letter-spacing: 0; }
 :root[data-style="flat"] .dm-update-banner { border: 0; background: var(--win-selected); font-size: 13px; }
 :root[data-style="flat"] .dm-update-banner-icon { border: 0; background: transparent; color: var(--fg); }
 :root[data-style="flat"] .dm-update-banner-text { font-weight: 500; }
@@ -5158,6 +5160,7 @@ button.dm-cselect-option[aria-selected="true"] .dm-cselect-check {
 :root[data-style="flat"] .dm-sec-title { font-size: 15px; font-weight: 600; letter-spacing: 0; }
 
 :root[data-style="flat"] .dm-hero-stage::before, :root[data-style="flat"] .dm-hero-stage-media::after { content: none; }
+:root[data-style="flat"] .dm-launcher-root[data-launcher-host="web"] .dm-hero-stage { min-height: clamp(410px, calc(100dvh - 235px), 580px); }
 :root[data-style="flat"] :is(.dm-hero-viewfinder, .dm-hero-eyebrow-bar) { display: none; }
 :root[data-style="flat"] .dm-hero-stage-media { left: 0; mask-image: linear-gradient(#000 60%, transparent); -webkit-mask-image: linear-gradient(#000 60%, transparent); }
 :root[data-style="flat"] .dm-hero-stage-img { filter: none; }
@@ -5212,8 +5215,8 @@ button.dm-cselect-option[aria-selected="true"] .dm-cselect-check {
 
 :root[data-style="flat"] .dm-card { padding: 0; border: 0; border-radius: 0; background: none; box-shadow: none; }
 :root[data-style="flat"] .dm-download-card { padding: 0; border: 0; border-radius: 0; background: none; box-shadow: none; }
-:root[data-style="flat"] .dm-download-links { gap: 4px; }
-:root[data-style="flat"] .dm-download-btn { min-height: 40px; }
+:root[data-style="flat"] .dm-download-links { gap: 6px; }
+:root[data-style="flat"] .dm-download-btn { min-height: 44px; }
 :root[data-style="flat"] .dm-download-os-ico { border: 0; background: transparent; color: inherit; }
 :root[data-style="flat"] .dm-download-btn-label { font-size: 13px; font-weight: 500; }
 :root[data-style="flat"] .dm-download-rec-tag { padding: 0; border: 0; border-radius: 0; background: none; font-size: 12px; font-weight: 500; letter-spacing: 0; }
@@ -5301,7 +5304,11 @@ button.dm-cselect-option[aria-selected="true"] .dm-cselect-check {
 :root[data-style="flat"] .dm-history-notes { padding: 0; border: 0; border-radius: 0; background: none; }
 :root[data-style="flat"] :is(.dm-replay-drop, .dm-replay-row, .dm-replay-refresh, .dm-replay-del) { border: 0; border-radius: 4px; font-weight: 500; }
 :root[data-style="flat"] .dm-replay-row { padding: 10px 14px; }
-:root[data-style="flat"] .dm-replay-drop { border: 1px dashed var(--edge); background: transparent; color: var(--fg); }
+:root[data-style="flat"] .dm-replay-drop { flex-direction: column; gap: 8px; min-height: 140px; border: 1px dashed var(--edge); background: rgb(var(--hero-bg-rgb) / .24); color: var(--fg); }
+:root[data-style="flat"] .dm-replay-drop-ico { width: 28px; height: 28px; color: var(--accent); opacity: .9; }
+:root[data-style="flat"] .dm-replay-drop-text { font-size: 13.5px; font-weight: 500; }
+:root[data-style="flat"] .dm-replay-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin-bottom: 10px; }
+:root[data-style="flat"] .dm-replay-head h2 { margin: 0; }
 :root[data-style="flat"] .dm-replay-refresh { padding: 4px 14px; background: var(--sel); }
 :root[data-style="flat"] :is(.dm-replay-drop, .dm-replay-row):hover { background: var(--hover); }
 :root[data-style="flat"] .dm-replay-refresh:hover { background: var(--sel-hover); }
@@ -5312,6 +5319,9 @@ button.dm-cselect-option[aria-selected="true"] .dm-cselect-check {
 :root[data-style="flat"] .dmrun-notice-toast { border: 1px solid var(--win-edge); border-left: 3px solid var(--warn); border-radius: 4px; background: var(--bg-2); box-shadow: var(--shadow-sm); }
 :root[data-style="flat"] .dmrun-notice-toast-close { border: 0; border-radius: 4px; }
 
+@media (min-width: 960px) {
+  :root[data-style="flat"] .dm-download-links { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+}
 @media (max-width: 940px) {
   :root[data-style="flat"] .dm-lbar-nav { grid-template-columns: none; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); }
 }

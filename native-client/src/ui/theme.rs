@@ -1,30 +1,26 @@
-use crate::config::ThemeStyle;
 use egui::{Color32, CornerRadius, FontData, FontDefinitions, FontFamily, Stroke, Style, Visuals};
 use std::path::Path;
 
-const FLAT_DARK_CANVAS: Color32 = Color32::from_rgb(0x18, 0x18, 0x18);
-const FLAT_LIGHT_CANVAS: Color32 = Color32::from_rgb(0xDE, 0xDE, 0xDE);
-
-/// Dark defaults for standalone widgets. Preserve the existing public names
+/// Dark flat defaults for standalone widgets. Preserve the existing public names
 /// so embedders can adopt the same palette without a source change.
 pub struct Palette;
 
 impl Palette {
-    pub const BG_CANVAS: Color32 = Color32::from_rgb(0x08, 0x14, 0x21);
-    pub const BG_ELEVATED: Color32 = Color32::from_rgb(0x0D, 0x1E, 0x30);
-    pub const BG_CARD: Color32 = Color32::from_rgb(0x10, 0x24, 0x37);
-    pub const BG_HOVER: Color32 = Color32::from_rgb(0x1B, 0x39, 0x4F);
-    pub const ACCENT_LAVENDER: Color32 = Color32::from_rgb(0x66, 0xE6, 0xDC);
-    pub const ACCENT_VIOLET: Color32 = Color32::from_rgb(0x00, 0x6E, 0x70);
-    pub const ACCENT_CYAN: Color32 = Color32::from_rgb(0x66, 0xE6, 0xDC);
-    pub const STATUS_ONLINE: Color32 = Color32::from_rgb(0x68, 0xDB, 0xA3);
-    pub const STATUS_AMBER: Color32 = Color32::from_rgb(0xFF, 0xC4, 0x85);
-    pub const STATUS_CORAL: Color32 = Color32::from_rgb(0xFF, 0x92, 0xA0);
-    pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(0xED, 0xF7, 0xFC);
-    pub const TEXT_SECONDARY: Color32 = Color32::from_rgb(0xCF, 0xE0, 0xEC);
-    pub const TEXT_MUTED: Color32 = Color32::from_rgb(0xAC, 0xC2, 0xD2);
-    pub const BORDER_SUBTLE: Color32 = Color32::from_rgb(0x26, 0x42, 0x57);
-    pub const BORDER_ACCENT: Color32 = Color32::from_rgb(0x38, 0x59, 0x70);
+    pub const BG_CANVAS: Color32 = Color32::from_rgb(0x18, 0x18, 0x18);
+    pub const BG_ELEVATED: Color32 = Color32::from_rgb(0x24, 0x24, 0x24);
+    pub const BG_CARD: Color32 = Color32::from_rgb(0x2A, 0x2A, 0x2A);
+    pub const BG_HOVER: Color32 = Color32::from_rgb(0x3E, 0x3E, 0x3E);
+    pub const ACCENT_LAVENDER: Color32 = Color32::from_rgb(0x6F, 0xA0, 0xFF);
+    pub const ACCENT_VIOLET: Color32 = Color32::from_rgb(0x2B, 0x67, 0xD5);
+    pub const ACCENT_CYAN: Color32 = Color32::from_rgb(0x7A, 0xB0, 0xFF);
+    pub const STATUS_ONLINE: Color32 = Color32::from_rgb(0x92, 0xC3, 0x4A);
+    pub const STATUS_AMBER: Color32 = Color32::from_rgb(0xF0, 0xB2, 0x4A);
+    pub const STATUS_CORAL: Color32 = Color32::from_rgb(0xFF, 0x8A, 0x80);
+    pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(0xFF, 0xFF, 0xFF);
+    pub const TEXT_SECONDARY: Color32 = Color32::from_rgb(0xD4, 0xD4, 0xD4);
+    pub const TEXT_MUTED: Color32 = Color32::from_rgb(0xA8, 0xA8, 0xA8);
+    pub const BORDER_SUBTLE: Color32 = Color32::from_rgb(0x3E, 0x3E, 0x3E);
+    pub const BORDER_ACCENT: Color32 = Color32::from_rgb(0x4C, 0x4C, 0x4C);
 
     pub fn border_subtle_stroke() -> Stroke {
         Stroke::new(1.0_f32, Self::BORDER_SUBTLE)
@@ -33,7 +29,7 @@ impl Palette {
     pub fn border_accent_stroke(alpha: u8) -> Stroke {
         Stroke::new(
             1.0_f32,
-            Color32::from_rgba_unmultiplied(0x66, 0xE6, 0xDC, alpha),
+            Color32::from_rgba_unmultiplied(0x6F, 0xA0, 0xFF, alpha),
         )
     }
 }
@@ -59,56 +55,32 @@ pub struct ThemeColors {
 
 impl ThemeColors {
     pub fn for_mode(is_dark: bool) -> Self {
-        Self::for_mode_and_style(is_dark, ThemeStyle::Default)
-    }
-
-    pub fn for_mode_and_style(is_dark: bool, style: ThemeStyle) -> Self {
         let color = |dark: u32, light: u32| {
             let [_, r, g, b] = (if is_dark { dark } else { light }).to_be_bytes();
             Color32::from_rgb(r, g, b)
         };
-        if style == ThemeStyle::Flat {
-            return Self {
-                bg_canvas: color(0x181818, 0xDEDEDE),
-                bg_elevated: color(0x242424, 0xF1F1F1),
-                bg_card: color(0x2A2A2A, 0xFFFFFF),
-                bg_hover: color(0x3E3E3E, 0xCDCDCD),
-                accent_lavender: color(0x6FA0FF, 0x2459BD),
-                // The egui shell draws white text over filled controls in both modes.
-                accent_violet: color(0x2B67D5, 0x2459BD),
-                accent_hover: color(0x2459BD, 0x1D4CA5),
-                accent_cyan: color(0x7AB0FF, 0x1D4CA5),
-                status_online: color(0x92C34A, 0x245D0A),
-                status_amber: color(0xF0B24A, 0x754B00),
-                status_coral: color(0xFF8A80, 0xB3261E),
-                text_primary: color(0xFFFFFF, 0x141414),
-                text_secondary: color(0xD4D4D4, 0x333333),
-                text_muted: color(0xA8A8A8, 0x4E4E4E),
-                border_subtle: color(0x3E3E3E, 0xB5B5B5),
-            };
-        }
         Self {
-            bg_canvas: color(0x081421, 0xEEF5F8),
-            bg_elevated: color(0x0D1E30, 0xF8FCFF),
-            bg_card: color(0x102437, 0xFFFFFF),
-            bg_hover: color(0x1B394F, 0xD9EAF0),
-            accent_lavender: color(0x66E6DC, 0x006C70),
+            bg_canvas: color(0x181818, 0xDEDEDE),
+            bg_elevated: color(0x242424, 0xF1F1F1),
+            bg_card: color(0x2A2A2A, 0xFFFFFF),
+            bg_hover: color(0x3E3E3E, 0xCDCDCD),
+            accent_lavender: color(0x6FA0FF, 0x2459BD),
             // The egui shell draws white text over filled controls in both modes.
-            accent_violet: color(0x006E70, 0x00666B),
-            accent_hover: color(0x007674, 0x005C66),
-            accent_cyan: color(0x78DBFA, 0x075F88),
-            status_online: color(0x68DBA3, 0x12683F),
-            status_amber: color(0xFFC485, 0x855000),
-            status_coral: color(0xFF92A0, 0xA22540),
-            text_primary: color(0xEDF7FC, 0x10283B),
-            text_secondary: color(0xCFE0EC, 0x29465D),
-            text_muted: color(0xACC2D2, 0x436276),
-            border_subtle: color(0x264257, 0xC5D7E1),
+            accent_violet: color(0x2B67D5, 0x2459BD),
+            accent_hover: color(0x2459BD, 0x1D4CA5),
+            accent_cyan: color(0x7AB0FF, 0x1D4CA5),
+            status_online: color(0x92C34A, 0x245D0A),
+            status_amber: color(0xF0B24A, 0x754B00),
+            status_coral: color(0xFF8A80, 0xB3261E),
+            text_primary: color(0xFFFFFF, 0x141414),
+            text_secondary: color(0xD4D4D4, 0x333333),
+            text_muted: color(0xA8A8A8, 0x4E4E4E),
+            border_subtle: color(0x3E3E3E, 0xB5B5B5),
         }
     }
 
     pub fn from_visuals(visuals: &Visuals) -> Self {
-        Self::for_mode_and_style(visuals.dark_mode, style_from_visuals(visuals))
+        Self::for_mode(visuals.dark_mode)
     }
 
     pub fn for_ctx(ctx: &egui::Context) -> Self {
@@ -308,34 +280,14 @@ pub fn apply_obsidian_violet_theme(ctx: &egui::Context) {
     apply_theme(ctx, true);
 }
 
-pub fn style_from_visuals(visuals: &Visuals) -> ThemeStyle {
-    if visuals.panel_fill == FLAT_DARK_CANVAS || visuals.panel_fill == FLAT_LIGHT_CANVAS {
-        ThemeStyle::Flat
-    } else {
-        ThemeStyle::Default
-    }
-}
-
-pub fn style_of(ctx: &egui::Context) -> ThemeStyle {
-    style_from_visuals(&ctx.style().visuals)
-}
-
 pub fn apply_theme(ctx: &egui::Context, is_dark: bool) {
-    apply_theme_with_style(ctx, is_dark, ThemeStyle::Default);
-}
-
-pub fn apply_theme_with_style(ctx: &egui::Context, is_dark: bool, theme_style: ThemeStyle) {
     ctx.set_theme(if is_dark {
         egui::Theme::Dark
     } else {
         egui::Theme::Light
     });
     let mut style = Style::default();
-    style.visuals = themed_visuals(
-        is_dark,
-        ThemeColors::for_mode_and_style(is_dark, theme_style),
-        theme_style,
-    );
+    style.visuals = themed_visuals(is_dark, ThemeColors::for_mode(is_dark));
     style.spacing.item_spacing = egui::vec2(8.0, 8.0);
     style.spacing.button_padding = egui::vec2(12.0, 6.0);
     style.spacing.window_margin = egui::Margin::same(14);
@@ -344,13 +296,11 @@ pub fn apply_theme_with_style(ctx: &egui::Context, is_dark: bool, theme_style: T
 
 pub(crate) fn apply_launcher_visuals(ui: &mut egui::Ui) {
     let dark = ui.visuals().dark_mode;
-    let theme_style = style_from_visuals(ui.visuals());
-    let colors = ThemeColors::for_mode_and_style(dark, theme_style);
-    *ui.visuals_mut() = themed_visuals(dark, colors, theme_style);
+    let colors = ThemeColors::for_mode(dark);
+    *ui.visuals_mut() = themed_visuals(dark, colors);
 }
 
-fn themed_visuals(is_dark: bool, colors: ThemeColors, theme_style: ThemeStyle) -> Visuals {
-    let flat = theme_style == ThemeStyle::Flat;
+fn themed_visuals(is_dark: bool, colors: ThemeColors) -> Visuals {
     let mut visuals = if is_dark {
         Visuals::dark()
     } else {
@@ -365,11 +315,11 @@ fn themed_visuals(is_dark: bool, colors: ThemeColors, theme_style: ThemeStyle) -
     visuals.hyperlink_color = colors.accent_cyan;
     visuals.warn_fg_color = colors.status_amber;
     visuals.error_fg_color = colors.status_coral;
-    visuals.window_corner_radius = CornerRadius::same(if flat { 6 } else { 12 });
-    visuals.menu_corner_radius = CornerRadius::same(if flat { 4 } else { 10 });
+    visuals.window_corner_radius = CornerRadius::same(6);
+    visuals.menu_corner_radius = CornerRadius::same(4);
     visuals.window_stroke = colors.border_subtle_stroke();
 
-    let widget_radius = CornerRadius::same(if flat { 4 } else { 8 });
+    let widget_radius = CornerRadius::same(4);
     visuals.slider_trailing_fill = true;
     visuals.selection.bg_fill = colors.accent_violet;
     visuals.selection.stroke = Stroke::new(1.0_f32, Color32::WHITE);
@@ -388,11 +338,7 @@ fn themed_visuals(is_dark: bool, colors: ThemeColors, theme_style: ThemeStyle) -
 
     visuals.widgets.hovered.bg_fill = colors.bg_hover;
     visuals.widgets.hovered.weak_bg_fill = colors.bg_hover;
-    visuals.widgets.hovered.bg_stroke = if flat {
-        colors.border_subtle_stroke()
-    } else {
-        colors.border_accent_stroke(110)
-    };
+    visuals.widgets.hovered.bg_stroke = colors.border_subtle_stroke();
     visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, colors.text_primary);
     visuals.widgets.hovered.corner_radius = widget_radius;
 
@@ -403,26 +349,15 @@ fn themed_visuals(is_dark: bool, colors: ThemeColors, theme_style: ThemeStyle) -
     visuals.widgets.active.corner_radius = widget_radius;
 
     visuals.widgets.open.bg_fill = colors.bg_hover;
-    visuals.widgets.open.bg_stroke = if flat {
-        colors.border_subtle_stroke()
-    } else {
-        colors.border_accent_stroke(140)
-    };
+    visuals.widgets.open.bg_stroke = colors.border_subtle_stroke();
     visuals.widgets.open.corner_radius = widget_radius;
 
     // Give slider tracks and unchecked controls a visible boundary on cards.
     if !is_dark {
-        if flat {
-            visuals.widgets.inactive.bg_fill = Color32::from_rgb(0xD0, 0xD0, 0xD0);
-            visuals.widgets.inactive.weak_bg_fill = Color32::from_rgb(0xE2, 0xE2, 0xE2);
-            visuals.widgets.inactive.bg_stroke =
-                Stroke::new(1.0_f32, Color32::from_rgb(0x8A, 0x8A, 0x8A));
-        } else {
-            visuals.widgets.inactive.bg_fill = Color32::from_rgb(0xCC, 0xDE, 0xE9);
-            visuals.widgets.inactive.weak_bg_fill = Color32::from_rgb(0xE4, 0xEF, 0xF5);
-            visuals.widgets.inactive.bg_stroke =
-                Stroke::new(1.0_f32, Color32::from_rgb(0x7A, 0x94, 0xA7));
-        }
+        visuals.widgets.inactive.bg_fill = Color32::from_rgb(0xD0, 0xD0, 0xD0);
+        visuals.widgets.inactive.weak_bg_fill = Color32::from_rgb(0xE2, 0xE2, 0xE2);
+        visuals.widgets.inactive.bg_stroke =
+            Stroke::new(1.0_f32, Color32::from_rgb(0x8A, 0x8A, 0x8A));
     }
     visuals
 }
@@ -462,20 +397,26 @@ mod tests {
             let (a, b) = (luminance(fg), luminance(bg));
             assert!((a.max(b) + 0.05) / (a.min(b) + 0.05) >= 4.5, "{fg:?} on {bg:?}");
         };
-        for theme_style in [ThemeStyle::Default, ThemeStyle::Flat] {
-            for dark in [true, false] {
-                let c = ThemeColors::for_mode_and_style(dark, theme_style);
-                for bg in [c.bg_canvas, c.bg_elevated, c.bg_card] {
-                    for fg in [c.text_primary, c.text_secondary, c.text_muted, c.accent_lavender,
-                               c.accent_cyan, c.status_amber, c.status_coral, c.status_online] {
-                        check(fg, bg);
-                    }
+        for dark in [true, false] {
+            let c = ThemeColors::for_mode(dark);
+            for bg in [c.bg_canvas, c.bg_elevated, c.bg_card] {
+                for fg in [
+                    c.text_primary,
+                    c.text_secondary,
+                    c.text_muted,
+                    c.accent_lavender,
+                    c.accent_cyan,
+                    c.status_amber,
+                    c.status_coral,
+                    c.status_online,
+                ] {
+                    check(fg, bg);
                 }
-                let v = themed_visuals(dark, c, theme_style);
-                check(v.selection.stroke.color, v.selection.bg_fill);
-                check(v.widgets.active.fg_stroke.color, v.widgets.active.bg_fill);
-                check(Color32::WHITE, c.accent_hover);
             }
+            let v = themed_visuals(dark, c);
+            check(v.selection.stroke.color, v.selection.bg_fill);
+            check(v.widgets.active.fg_stroke.color, v.widgets.active.bg_fill);
+            check(Color32::WHITE, c.accent_hover);
         }
     }
 
@@ -483,16 +424,14 @@ mod tests {
     fn flat_theme_roundtrips_through_context_and_launcher_visuals() {
         for dark in [true, false] {
             let ctx = egui::Context::default();
-            apply_theme_with_style(&ctx, dark, ThemeStyle::Flat);
-            assert_eq!(style_of(&ctx), ThemeStyle::Flat);
-            let expected = ThemeColors::for_mode_and_style(dark, ThemeStyle::Flat);
+            apply_theme(&ctx, dark);
+            let expected = ThemeColors::for_mode(dark);
             assert_eq!(ThemeColors::for_ctx(&ctx).bg_canvas, expected.bg_canvas);
             assert_eq!(ThemeColors::for_ctx(&ctx).accent_violet, expected.accent_violet);
             assert_eq!(ctx.style().visuals.window_corner_radius, CornerRadius::same(6));
             let _ = ctx.run(Default::default(), |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
                     apply_launcher_visuals(ui);
-                    assert_eq!(style_from_visuals(ui.visuals()), ThemeStyle::Flat);
                     assert_eq!(ui.visuals().widgets.inactive.corner_radius, CornerRadius::same(4));
                 });
             });
@@ -505,17 +444,17 @@ mod tests {
             assert!(v.slider_trailing_fill);
             assert_eq!(
                 v.widgets.inactive.bg_fill,
-                Color32::from_rgb(0xCC, 0xDE, 0xE9)
+                Color32::from_rgb(0xD0, 0xD0, 0xD0)
             );
             assert_eq!(
                 v.widgets.inactive.weak_bg_fill,
-                Color32::from_rgb(0xE4, 0xEF, 0xF5)
+                Color32::from_rgb(0xE2, 0xE2, 0xE2)
             );
             assert_eq!(
                 v.widgets.inactive.bg_stroke,
-                Stroke::new(1.0_f32, Color32::from_rgb(0x7A, 0x94, 0xA7))
+                Stroke::new(1.0_f32, Color32::from_rgb(0x8A, 0x8A, 0x8A))
             );
-            assert_eq!(v.selection.bg_fill, Color32::from_rgb(0x00, 0x66, 0x6B));
+            assert_eq!(v.selection.bg_fill, Color32::from_rgb(0x24, 0x59, 0xBD));
             assert_eq!(v.selection.stroke, Stroke::new(1.0_f32, Color32::WHITE));
         }
         let ctx = egui::Context::default();

@@ -8,7 +8,7 @@ import { hotProcedures, replayBadge } from "../src/replays.ts";
 const require = createRequire(new URL("../../client/package.json", import.meta.url));
 const { JSDOM } = require("jsdom");
 const read = name => readFile(new URL("../dist/" + name, import.meta.url), "utf8");
-const [app, tools] = await Promise.all([read("app.js"), read("tools.js")]);
+const [app, desk, tools] = await Promise.all([read("app.js"), read("desk.js"), read("tools.js")]);
 const settle = () => new Promise(resolve => setImmediate(resolve));
 
 async function studio(ctx, view, respond) {
@@ -17,14 +17,16 @@ async function studio(ctx, view, respond) {
   });
   ctx.after(() => window.close());
   const { document } = window;
-  // Execute both built bundles in the same realm, including the classic script's services.
+  window.HTMLElement.prototype.scrollIntoView = () => {};
+  // Execute built bundles in the same realm, including classic script services.
   const append = document.head.append.bind(document.head);
   document.head.append = node => {
     append(node);
     if (node.tagName === "SCRIPT") {
-      assert.match(node.src, /^http:\/\/localhost\/tools\.js(\?v=[0-9a-f]+)?$/);
+      const m = /^http:\/\/localhost\/(desk|tools)\.js(\?v=[0-9a-f]+)?$/.exec(node.src);
+      assert.ok(m, `unexpected script ${node.src}`);
       Object.defineProperty(document, "currentScript", { configurable: true, value: node });
-      window.eval(tools);
+      window.eval(m[1] === "desk" ? desk : tools);
       delete document.currentScript;
       node.onload();
     }
@@ -40,7 +42,10 @@ async function studio(ctx, view, respond) {
   };
   window.eval(app);
   await settle();
-  const button = text => [...document.querySelectorAll("button")].find(b => b.textContent === text);
+  await settle();
+  const button = text => [...document.querySelectorAll("button")].find(
+    b => b.textContent === text || b.querySelector("span")?.textContent === text,
+  );
   return { document, calls, button };
 }
 
@@ -74,7 +79,7 @@ test("Operator timeline loads trigger tick, lets users scrub history and request
         top_types: [["/turf", 90]] },
     });
   });
-  button("Next-Round Standby & Replay").click();
+  button("Incidents").click();
   await settle();
   const entry = document.querySelector(".incident");
   assert.ok(entry, document.body.textContent);

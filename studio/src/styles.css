@@ -1,43 +1,43 @@
 :root {
   color-scheme: dark;
-  --bg: #08101a;
-  --sf: #0f1b29;
-  --s2: #142334;
-  --sh: #1b2f45;
-  --bd: #1f344a;
-  --bs: #2f4a65;
-  --text: #edf5fb;
-  --tm: #9fb7cb;
-  --td: #7b96ad;
-  --ac: #ffb969;
-  --as: #ffb96920;
-  --tl: #56e3d5;
-  --ts: #56e3d51a;
-  --green: #4ade80;
-  --red: #fb7185;
-  --rs: #fb71851a;
-  --sans: "Noto Sans SC","Source Han Sans SC","Inter",system-ui,-apple-system,sans-serif;
-  --mn: "JetBrains Mono","Fira Code",ui-monospace,SFMono-Regular,monospace;
+  --bg: #181818;
+  --sf: #343434;
+  --s2: #2a2a2a;
+  --sh: #434343;
+  --bd: #3e3e3e;
+  --bs: #4c4c4c;
+  --text: #ffffff;
+  --tm: #c2c2c2;
+  --td: #9e9e9e;
+  --ac: #f0b24a;
+  --as: color-mix(in srgb, #f0b24a 14%, transparent);
+  --tl: #5c94ff;
+  --ts: color-mix(in srgb, #5c94ff 14%, transparent);
+  --green: #92c34a;
+  --red: #ff8a80;
+  --rs: color-mix(in srgb, #ff8a80 14%, transparent);
+  --sans: Inter, system-ui, -apple-system, "Segoe UI", "Noto Sans SC", "Source Han Sans SC", sans-serif;
+  --mn: "JetBrains Mono", "Fira Code", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   --gutter: clamp(14px,3vw,44px);
 }
 :root[data-theme=light] {
   color-scheme: light;
-  --bg: #f2f6f9;
-  --sf: #ffffff;
-  --s2: #e9f1f6;
-  --sh: #dde9f1;
-  --bd: #d0dfe9;
-  --bs: #b2cad8;
-  --text: #0f2436;
-  --tm: #476277;
-  --td: #607b90;
-  --ac: #9a4e00;
-  --as: #9a4e001a;
-  --tl: #006f74;
-  --ts: #006f7417;
-  --green: #0a7a4f;
-  --red: #be2248;
-  --rs: #be224814;
+  --bg: #ffffff;
+  --sf: #f1f1f1;
+  --s2: #dedede;
+  --sh: #e2e2e2;
+  --bd: #d2d2d2;
+  --bs: #cdcdcd;
+  --text: #141414;
+  --tm: #3a3a3a;
+  --td: #565656;
+  --ac: #754b00;
+  --as: color-mix(in srgb, #754b00 14%, transparent);
+  --tl: #2459bd;
+  --ts: color-mix(in srgb, #2459bd 14%, transparent);
+  --green: #2f660d;
+  --red: #b3261e;
+  --rs: color-mix(in srgb, #b3261e 14%, transparent);
 }
 * { box-sizing: border-box; }
 [hidden] { display: none !important; }
@@ -262,54 +262,8 @@ pre { white-space: pre-wrap; font-size: 12px; }
 .save-bar-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--ac); }
 .ext-flag-wrap { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 
-/* Topbar */
-.topbar {
-  height: 50px;
-  position: sticky;
-  z-index: 10;
-  top: 0;
-  display: flex;
-  align-items: center;
-  gap: clamp(10px,2.5vw,32px);
-  padding: 0 var(--gutter);
-  background: color-mix(in srgb, var(--s2) 92%, transparent);
-  backdrop-filter: blur(10px);
-  border-bottom: 1px solid var(--bd);
-}
-.brand, .brand:hover, .tabs button, .utility, .icon, .text-btn { border: 0; background: transparent; }
-.brand {
-  padding: 0;
-  gap: 8px;
-  font-size: 15.5px;
-  letter-spacing: -.03em;
-  font-weight: 740;
-  white-space: nowrap;
-}
-.brand img { width: 26px; height: 26px; }
-.tabs { display: flex; align-self: stretch; gap: 2px; }
-.tabs button {
-  position: relative;
-  border-radius: 0;
-  font-size: 13px;
-  font-weight: 540;
-  padding: 0 12px;
-  white-space: nowrap;
-  color: var(--tm);
-}
-.tabs button:hover { color: var(--text); background: var(--ts); }
-.tabs button.active { color: var(--tl); font-weight: 640; }
-.tabs button.active::after {
-  content: "";
-  position: absolute;
-  left: 10px;
-  right: 10px;
-  bottom: 0;
-  height: 2px;
-  border-radius: 2px 2px 0 0;
-  background: var(--tl);
-}
-.utilities { margin-left: auto; display: flex; align-items: center; gap: 5px; white-space: nowrap; }
-.utility, .icon { color: var(--tm); font-size: 12px; padding: 4px 7px; border-radius: 6px; }
+.brand, .brand:hover, .utility, .icon, .text-btn { border: 0; background: transparent; }
+.utility, .icon { color: var(--tm); font-size: 12px; padding: 4px 7px; border-radius: 4px; }
 .utility:hover, .icon:hover { background: var(--sh); color: var(--text); }
 .icon { min-width: 28px; font-size: 15px; }
 
@@ -368,84 +322,29 @@ pre { white-space: pre-wrap; font-size: 12px; }
 
 .main { max-width: 1620px; margin: auto; padding: 18px var(--gutter) 44px; }
 
-/* Compact Ops Hero */
+/* Compact Status / Offline Hero Card */
 .hero {
   position: relative;
-  isolation: isolate;
-  overflow: hidden;
   display: flex;
   align-items: center;
-  min-height: 118px;
-  border: 1px solid var(--bd);
-  border-radius: 12px;
-  color: #edf5fb;
-  background: #0a1420 url("./assets/hero-orbital-blueprint.png") right center/cover no-repeat;
-}
-.hero::before {
-  content: "";
-  position: absolute;
-  inset: 0;
-  z-index: -1;
-  background: linear-gradient(95deg, #07101bf2 0%, #0a1624e0 54%, #0b18287a 100%);
+  border: 0;
+  border-radius: 4px;
+  color: var(--tm);
+  background: var(--sf);
 }
 .hero-content {
   width: 100%;
-  padding: 18px 22px;
+  padding: 16px 18px;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 16px;
   flex-wrap: wrap;
 }
-.hero-copy { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
-.hero h1 { font-size: clamp(20px,2.2vw,26px); line-height: 1.2; font-weight: 740; letter-spacing: -.025em; }
-.hero p { color: #b4c6d9; font-size: 13px; max-width: 44em; }
-.hero-right { display: flex; align-items: center; gap: 16px; flex-wrap: wrap; }
-.hero-stats { display: flex; gap: 12px; }
-.hero-stat {
-  display: flex;
-  flex-direction: column;
-  padding: 7px 12px;
-  border-radius: 8px;
-  background: #08121db3;
-  border: 1px solid #2b455f88;
-  min-width: 82px;
-}
-.hero-stat b { font: 700 18px/1.15 var(--mn); color: #f2f8fd; }
-.hero-stat span { font-size: 11px; color: #9eb5ca; margin-top: 2px; }
-.hero .primary, :root[data-theme=light] .hero .primary { background: #56e3d5; color: #041e22; min-height: 34px; padding-inline: 14px; }
-.hero .badge.amber { color: #ffc485; background: #332516; border-color: #724721; }
-.hero .badge.ok { color: #70dac9; background: #0e2726; border-color: #21504c; }
-
-/* Compact Workspace Launcher Strip */
-.persona-grid { display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); gap: 12px; }
-.persona {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  padding: 11px 14px;
-  text-align: left;
-  background: var(--sf);
-  border: 1px solid var(--bd);
-  border-radius: 10px;
-  min-height: 0;
-}
-.persona:hover { background: var(--s2); border-color: var(--bs); }
-.persona img {
-  width: 52px;
-  height: 38px;
-  flex: none;
-  border-radius: 6px;
-  object-fit: cover;
-  background: var(--s2);
-  border: 1px solid var(--bd);
-}
-.persona-copy { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
-.persona-copy .row { justify-content: space-between; gap: 6px; }
-.persona-copy h3 { font-size: 14px; font-weight: 680; }
-.persona-copy .muted { font-weight: 420; font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.hero h1 { font-size: 16px; line-height: 1.3; font-weight: 600; color: var(--text); }
+.hero p { color: var(--tm); font-size: 12.5px; max-width: 44em; }
 .arrow { font: 15px var(--mn); color: var(--td); flex: none; }
-.persona:hover .arrow, .template:hover .arrow { color: var(--tl); }
+.template:hover .arrow { color: var(--tl); }
 
 /* Overview Dashboard Grid */
 .overview-bottom { display: grid; grid-template-columns: minmax(0,1.05fr) minmax(0,1fr); gap: 14px; align-items: start; }
@@ -714,23 +613,16 @@ canvas { image-rendering: pixelated; }
 }
 .toast.bad { border-left-color: var(--red); }
 
-[data-embed="1"] .topbar { display: none !important; }
 [data-embed="1"] .main { max-width: none; padding: 12px 16px 24px; }
 [data-embed="1"] .view { gap: 12px; }
 
 /* Responsive */
 @media (max-width:1060px) {
-  .topbar { padding: 0 14px; gap: 10px; }
-  .tabs button { padding: 0 9px; }
   .work-layout { grid-template-columns: 180px minmax(0,1fr); gap: 12px; }
   .round-windows { grid-template-columns: repeat(2,minmax(0,1fr)); }
 }
 @media (max-width:820px) {
-  .topbar { height: auto; min-height: 48px; flex-wrap: wrap; gap: 4px 0; padding-top: 6px; }
-  .utilities { flex-wrap: wrap; max-width: 100%; justify-content: flex-end; }
-  .tabs { order: 3; width: 100%; height: 36px; overflow-x: auto; }
-  .tabs button { flex: 1; }
-  .persona-grid, .overview-bottom, .work-layout { grid-template-columns: 1fr; }
+  .overview-bottom, .work-layout { grid-template-columns: 1fr; }
   .rail { position: static; }
   .rail > .stack { max-height: 150px; }
 }

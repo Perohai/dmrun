@@ -18,11 +18,12 @@ const file = (path) => readFile(new URL(path, import.meta.url), "utf8");
 const press = (code, key, mods = {}) =>
   strongCommand({ code, key, ctrlKey: false, metaKey: false, shiftKey: false, altKey: false, ...mods });
 
-test("the flat style is on by default unless classic default is asked for", async () => {
+test("Studio is unified on the flat desk shell with no legacy style switcher", async () => {
   const [html, main, css] = await Promise.all([file("../dist/index.html"), file("../src/main.ts"), file("../dist/desk.css")]);
-  assert.doesNotMatch(html, /desk\.(?:js|css)|data-style/);
-  assert.match(main, /const initialStyle = embedded \? q\.get\("style"\) : \(q\.get\("style"\) \|\| preference\("style"\)\);\s*if \(initialStyle !== "default"\) await setFlat\(true\)/);
-  // The connect dialog must not need another file, an older server may not have it
+  assert.match(html, /data-style="flat"/);
+  assert.match(html, /href="\.\/desk\.css(\?v=[0-9a-f]+)?"/);
+  assert.match(main, /desk = \(await loadDesk\(\)\)\.open\(app\)/);
+  assert.doesNotMatch(main, /styleSelect|styleField|setFlat|styleDefault/);
   assert.equal(main.match(/loadDesk\(\)/g).length, 1);
   const plain = css.replace(/\/\*[\s\S]*?\*\//g, "").replace(/@container[^{]*\{/g, "").replace(/"[^"]*"/g, '""');
   const selectors = [...plain.matchAll(/([^{}]+)\{[^{}]*\}/g)].map((match) => match[1].trim()).filter(Boolean);
@@ -268,7 +269,6 @@ test("console drawer aborts on lock/sign-out/session switch and recovers from lo
       preference: (k, v) => (v === undefined ? prefs.get(k) ?? null : (prefs.set(k, v), v)),
       chooseLanguage: () => {},
       chooseTheme: () => {},
-      styleField: () => services.el("div"),
     });
     const lists = dom.window.document.querySelector(".dk-lists");
     const flush = () => new Promise((r) => setTimeout(r, 0));
@@ -407,7 +407,6 @@ test("locked screen clears stale server list and tabs, and sign-out/token-switch
       preference: (k, v) => (v === undefined ? prefs.get(k) ?? null : (prefs.set(k, v), v)),
       chooseLanguage: () => {},
       chooseTheme: () => {},
-      styleField: () => services.el("div"),
       create: () => {},
     });
 
@@ -953,7 +952,6 @@ test("sign-out, token switch, and demo/live mode switch clear SpriteFiles, befor
       preference: (k, v) => (v === undefined ? prefs.get(k) ?? null : (prefs.set(k, v), v)),
       chooseLanguage: () => {},
       chooseTheme: () => {},
-      styleField: () => services.el("div"),
       create: () => {},
     });
 

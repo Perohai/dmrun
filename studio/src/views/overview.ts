@@ -19,34 +19,8 @@ import {
   toast,
   toggle,
 } from "../ui";
-import type { Instance, PlatformUpdateInfo } from "../types";
-import { api, withBridgeToken } from "../api";
-import { live, needsReview } from "../server-state";
-
-export const personas = ["operator", "developer", "atelier"] as const;
-
-export function fleetCard(i: Instance, open: () => void) {
-  const b = action("", open, "fleet-card");
-  const tele = live(i.runtime);
-  const metaParts = [
-    i.branch,
-    i.runtime.git_commit?.slice(0, 7) ?? "—",
-    ":" + i.http_port,
-    tele && Number.isFinite(tele.tick_lag_ms) ? tele.tick_lag_ms.toFixed(0) + "ms" : "",
-  ].filter(Boolean);
-  b.append(
-    el("span", "dot " + (i.runtime.state === "running" && tele?.ready !== false && tele ? "live" : "")),
-    stack(
-      row(
-        el("strong", "", i.name),
-        needsReview(i.runtime) && badge(t("interrupted"), "amber"),
-      ),
-      mono(metaParts.join(" · ")),
-    ),
-    el("span", "fleet-count", mono(tele?.players ?? "—"), muted(t("players"))),
-  );
-  return b;
-}
+import type { PlatformUpdateInfo } from "../types";
+import { api } from "../api";
 
 export function imports(ctx: Context) {
   return stack(
@@ -65,119 +39,6 @@ export function imports(ctx: Context) {
       );
       return b;
     }),
-  );
-}
-
-export function overview(ctx: Context) {
-  const counts = [mono(""), mono("")];
-  function totals(fleet: Instance[]) {
-    const running = fleet.filter((i) => i.runtime.state === "running");
-    const unknown = fleet.some((i) => needsReview(i.runtime) || i.runtime.state === "deploying");
-    counts[0].textContent = unknown ? "—" : String(running.length).padStart(2, "0");
-    counts[1].textContent = unknown || running.some((i) => !live(i.runtime))
-      ? "—"
-      : String(running.reduce((n, i) => n + live(i.runtime)!.players, 0)).padStart(2, "0");
-  }
-  totals(ctx.instances);
-
-  const health = badge(t(api.demo ? "demo" : "health"), api.demo ? "amber" : "ok");
-  health.title = [t(api.demo ? "demo" : "health"), ctx.info.version, ctx.info.workspace_root]
-    .filter(Boolean).join(" · ");
-
-  const hero = el(
-    "section",
-    "hero",
-    el(
-      "div",
-      "hero-content",
-      el(
-        "div",
-        "hero-copy",
-        row(health),
-        el("h1", "", t("hero")),
-        el("p", "", t("deck")),
-      ),
-      el(
-        "div",
-        "hero-right",
-        el(
-          "div",
-          "hero-stats",
-          ...["runningCount", "players"].map((key, i) =>
-            el("div", "hero-stat", el("b", "", counts[i]), el("span", "", t(key)))
-          ),
-        ),
-        ctx.can("manage_instances") && action("＋ " + t("newServer"), () => ctx.create(), "primary"),
-      ),
-    ),
-  );
-
-  const allowedPersonas = personas.filter((k) =>
-    k === "developer" ? ctx.can("use_developer") : k === "atelier" ? ctx.can("use_atelier") : true
-  );
-  const cards = el(
-    "div",
-    "persona-grid",
-    ...allowedPersonas.map((key) => {
-      const b = action("", () => ctx.navigate(key), "persona");
-      const img = el("img");
-      img.src = withBridgeToken("./assets/persona-" + key + ".svg");
-      img.alt = "";
-      b.append(
-        img,
-        el(
-          "div",
-          "persona-copy",
-          row(el("h3", "", t(key)), el("span", "arrow", "↗")),
-          muted(t(key + "Desc")),
-        ),
-      );
-      return b;
-    }),
-  );
-
-  const records = stack();
-  const fleet = el(
-    "section",
-    "overview-panel stack",
-    row(el("h2", "", t("fleet")), btn("openFleet", () => ctx.navigate("operator"), "text-btn")),
-    records,
-  );
-
-  function update(items: Instance[]) {
-    totals(items);
-    records.replaceChildren(
-      ...items.map((i) => fleetCard(i, () => ctx.navigate("operator", i.id))),
-    );
-    if (!items.length) {
-      records.append(muted(t("emptyFleet")));
-      if (ctx.can("manage_instances")) records.append(imports(ctx));
-    }
-  }
-  update(ctx.instances);
-  poll(ctx.signal, 5000, async () => {
-    const items = await ctx.sampleFleet();
-    if (!items) return;
-    if (!records.contains(document.activeElement)) update(items);
-    else totals(items);
-  });
-
-  const hasPlatformUpdate = !api.demo && Boolean(ctx.info.platform_update?.configured);
-  const rightCol = hasPlatformUpdate
-    ? platformUpdatePanel(ctx)
-    : ctx.can("manage_instances") && ctx.instances.length > 0
-    ? el("section", "overview-panel stack", el("h2", "", t("templates")), imports(ctx))
-    : false;
-
-  ctx.root.append(
-    hero,
-    cards,
-    el(
-      "div",
-      rightCol ? "overview-bottom" : "overview-bottom single-col",
-      fleet,
-      rightCol,
-    ),
   );
 }
 

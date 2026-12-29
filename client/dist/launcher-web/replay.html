@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="zh-Hans" data-theme="dark">
+<html lang="zh-Hans" data-style="flat" data-theme="dark">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -9,13 +9,6 @@
 <link rel="alternate icon" type="image/png" sizes="64x64" href="./brand/dmrun-icon.png">
 <title>DMRun</title>
 <link rel="modulepreload" href="./dist/entry.js">
-<script>
-try {
-  if (localStorage.getItem('dmrun-themeStyle') !== 'default') document.documentElement.dataset.style = 'flat';
-} catch (_) {
-  document.documentElement.dataset.style = 'flat';
-}
-</script>
 <style>
   * { box-sizing: border-box; scrollbar-width: thin; scrollbar-color: var(--line-2) transparent; }
   *::-webkit-scrollbar { width: 7px; height: 7px; }
@@ -137,7 +130,7 @@ try {
     .brand-panel { min-height: 137px; gap: 12px; padding: 17px 22px; border-right: 0; border-bottom: 1px solid var(--line); }
     .brand-art img {object-position: 80% 47%}
     .wordmark {font-size: 19px}
-    .wordmark img {width:32px;height:32px}
+    .wordmark :is(img, svg) {width:32px;height:32px}
     .login-network {gap:2px}
     .login-network strong,.brand-description {display:none}
     .card { padding: 26px 24px; }
@@ -149,7 +142,7 @@ try {
     .brand-panel { min-height: 0; padding: 16px 20px; }
     .login-network {gap:3px}
     #login-theme {min-height:32px}
-    .wordmark img {width:30px;height:30px}
+    .wordmark :is(img, svg) {width:30px;height:30px}
     #server-name { margin-bottom: 6px; font-size: 24px; }
     .server-meta, .field { margin-bottom: 10px; }
     .field > label, .field > span { margin-bottom: 4px; }
@@ -684,7 +677,7 @@ try {
   <main class="login-layout">
     <div class="brand-panel">
       <div class="login-actions">
-        <div class="wordmark"><img src="./brand/dmrun-icon.png" width="38" height="38" alt="">DMRun</div>
+        <div class="wordmark"><svg width="38" height="38" viewBox="0 0 24 24" fill="none" aria-hidden="true"><rect x="1.5" y="1.5" width="21" height="21" rx="5" fill="#181818" stroke="#343434" stroke-width="0.75"/><path d="M7.2 6.4h4.7a5.6 5.6 0 0 1 0 11.2H7.2V6.4z" stroke="#2b67d5" stroke-width="2.1" stroke-linejoin="round"/><path d="M10.4 9.5 14.8 12l-4.4 2.5V9.5z" fill="#ffffff"/></svg>DMRun</div>
         <select id="login-theme" data-i18n-label="theme" data-i18n-title="theme">
           <option value="dark" data-i18n="themeDark">深色</option>
           <option value="light" data-i18n="themeLight">浅色</option>
@@ -818,10 +811,6 @@ try {
                 <option value="dark" data-i18n="themeDark"></option>
                 <option value="light" data-i18n="themeLight"></option>
                 <option value="system" data-i18n="themeSystem"></option>
-              </select></label>
-              <label><span data-i18n="themeStyle"></span><select id="live-style" class="select">
-                <option value="flat" data-i18n="styleFlat"></option>
-                <option value="default" data-i18n="styleDefault"></option>
               </select></label>
               <label data-i18n-title="tipUiScale"><span data-i18n="uiScale"></span><select id="ui-scale" class="select">
                 <option value="90">90%</option>

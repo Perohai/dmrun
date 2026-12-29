@@ -28,7 +28,6 @@ export interface DeskApp {
   preference(key: string, value?: string): string | null;
   chooseLanguage(next: Locale): void;
   chooseTheme(next: ThemeMode): void;
-  styleField(): HTMLElement;
   create(preset?: string): void;
 }
 
@@ -36,8 +35,6 @@ export interface DeskShell {
   readonly onMap: boolean;
   sync(): void;
   page(): { host: HTMLElement; ctx: Partial<Context>; view?: (ctx: Context) => void } | null;
-  /** False when the user wants to keep unsaved settings */
-  leave(): Promise<boolean>;
   forget(): void;
   close(): void;
 }

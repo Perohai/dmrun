@@ -240,8 +240,8 @@ test("embedded UI bridge token propagates via X-DMRun-Token header and dmrun_tok
     "/api/v1/atelier/dmi/image?path=icons%2Fmob.dmi&dmrun_tok=bridge-tok-42",
   );
   assert.equal(
-    withBridgeToken("./assets/persona-atelier.svg"),
-    "./assets/persona-atelier.svg?dmrun_tok=bridge-tok-42",
+    withBridgeToken("./assets/dmrun-studio-mark.svg"),
+    "./assets/dmrun-studio-mark.svg?dmrun_tok=bridge-tok-42",
   );
   t.mock.method(globalThis, "fetch", async (_url, init) => {
     assert.equal(init.headers.Authorization, "Bearer studio-upstream-tok");
@@ -251,14 +251,16 @@ test("embedded UI bridge token propagates via X-DMRun-Token header and dmrun_tok
   });
   assert.deepEqual(await api.request("studio/info"), { mode: "embed" });
 });
-test("distribution is self-contained, preserves artwork, and meets the 124 KiB application budget", async () => {
+test("distribution is self-contained, preserves flat brand mark, and meets the 124 KiB application budget", async () => {
   const read = (path) => readFile(new URL("../" + path, import.meta.url));
   const [html, js, css] = await Promise.all(
     ["index.html", "app.js", "app.css"].map((p) => read("dist/" + p)),
   );
+  assert.match(html.toString(), /data-style="flat"/);
   assert.match(html.toString(), /src="\.\/app\.js(\?v=[0-9a-f]+)?"/);
   assert.match(html.toString(), /href="\.\/app\.css(\?v=[0-9a-f]+)?"/);
-  assert.match(css.toString(), /url\(\.\/assets\/hero-orbital-blueprint\.png\)/);
+  assert.match(html.toString(), /href="\.\/desk\.css(\?v=[0-9a-f]+)?"/);
+  assert.doesNotMatch(css.toString(), /hero-orbital-blueprint\.png/);
   assert.ok(js.length && css.length);
   assert.ok(js.length + css.length <= 124 * 1024);
   const tools = (await read("dist/tools.js")).toString();
@@ -266,19 +268,9 @@ test("distribution is self-contained, preserves artwork, and meets the 124 KiB a
     assert.ok(!css.includes(selector) && tools.includes(selector), `load ${selector} with workbench`);
   }
   assert.ok(gzipSync(js).length + gzipSync(css).length < 46 * 1024);
-  for (
-    const f of [
-      "dmrun-studio-mark.svg",
-      "hero-orbital-blueprint.png",
-      "persona-operator.svg",
-      "persona-developer.svg",
-      "persona-atelier.svg",
-    ]
-  ) {
-    const bytes = await read("dist/assets/" + f);
-    assert.ok(bytes.length);
-    assert.deepEqual(bytes, await read("assets/" + f));
-  }
+  const bytes = await read("dist/assets/dmrun-studio-mark.svg");
+  assert.ok(bytes.length);
+  assert.deepEqual(bytes, await read("assets/dmrun-studio-mark.svg"));
 });
 
 test("offline operator actions retain independent instance settings, PRs, revisions and config files", async () => {

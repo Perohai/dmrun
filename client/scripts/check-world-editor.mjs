@@ -36,10 +36,15 @@ try {
   };
   const canvas = page.locator('.wb-map');
   const frame = page.locator('.wb');
-  const act = (k) => page.locator('.wb [data-action="' + k + '"]').first();
+  const act = (k) => page.locator('[data-action="' + k + '"]').first();
   const click = (k) => act(k).click();
+  const openMap = async () => {
+    await page.locator('.dk-top > button.dk-ib').first().click();
+    await page.locator('.dk-menu button', { hasText: /打开地图|Open map/ }).click();
+  };
+  const openExport = () => page.locator('.dk-save button.dk-ib').click();
 
-  const worldUrl = studio.origin + '/?token=' + studio.token + '&lang=zh-Hans&style=default&tool=world#atelier';
+  const worldUrl = studio.origin + '/?token=' + studio.token + '&lang=zh-Hans&tool=world#atelier';
   await page.goto(worldUrl);
   await canvas.waitFor();
   await delay(150);
@@ -61,33 +66,34 @@ try {
   assert.equal(await frame.getAttribute('data-dirty'), 'false');
   console.log('PASS starter station brush paint, dirty tracking, undo and redo');
 
-  // 2) Smart Connect sub-bar, Linter, Expand Focus, Fit Camera, Live Mapping bar
+  // 2) Smart Connect sub-bar, Linter drawer, Focus mode, Fit Camera, Live Mapping menu
   await page.locator('.wb [data-tool="connect"]').click();
   await page.locator('.wb2-connect-bar').waitFor({ state: 'visible' });
   await page.locator('.wb [data-tool="brush"]').click();
   await page.locator('.wb2-connect-bar').waitFor({ state: 'hidden' });
 
-  await click('lint');
-  await page.locator('.wb2-lint-pane').waitFor({ state: 'visible' });
+  await page.locator('.dk-status-lists button').first().click();
+  await page.locator('.dk-lists').waitFor({ state: 'visible' });
+  await page.locator('.dk-status-lists button').first().click();
 
-  await click('expand');
-  assert.ok(await frame.evaluate((el) => el.classList.contains('wb-focus')));
-  await click('expand');
-  assert.ok(await frame.evaluate((el) => !el.classList.contains('wb-focus')));
-  await click('fit');
+  await page.locator('.dk-status-map button.dk-ib').last().click();
+  assert.equal(await page.locator('.dk-dock').first().evaluate((el) => el.classList.contains('dk-folded')), true);
+  await page.locator('.dk-status-map button.dk-ib').last().click();
+  assert.equal(await page.locator('.dk-dock').first().evaluate((el) => el.classList.contains('dk-folded')), false);
+  await page.locator('.dk-status-map button.dk-ib').nth(-2).click();
 
-  await click('live');
-  await page.locator('.wb-live-bar').waitFor({ state: 'visible' });
-  await click('live');
-  console.log('PASS smart connect bar, linter, focus toggle, fit camera and live mapping bar');
+  await page.locator('.dk-live-go').click();
+  await page.locator('.dk-menu').waitFor({ state: 'visible' });
+  await page.keyboard.press('Escape');
+  console.log('PASS smart connect bar, linter, focus toggle, fit camera and live mapping menu');
 
   // 3) Open real multi-Z workspace map (test.dmm), switch Z levels, edit, export full DMM & save in-place
-  await click('openMap');
+  await openMap();
   const openDialog = page.locator('.wb2-open-dialog');
   await openDialog.locator('.file-choice', { hasText: 'test.dmm' }).waitFor();
   await openDialog.locator('.wb2-open-minimap').waitFor();
   await openDialog.locator('button.primary').click();
-  await page.locator('.wb-title').getByText('test.dmm').waitFor();
+  await page.locator('.dk-tabs .dk-tab.on').getByText('test.dmm').waitFor();
   assert.equal(await frame.getAttribute('data-dirty'), 'false');
 
   // Switch Z1 -> Z2 -> Z1 via themed custom Z-level dropdown
@@ -108,7 +114,7 @@ try {
   await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2 + 64);
   await page.locator('.wb[data-dirty=true]').waitFor();
 
-  await click('export');
+  await openExport();
   const [dmmDownload] = await Promise.all([
     page.waitForEvent('download'),
     page.locator('.wb-dialog').getByRole('button', { name: /DMM/ }).click(),
@@ -118,7 +124,7 @@ try {
   assert.ok(exportedDmm.includes('/turf/closed/wall'), 'exported DMM should include painted wall');
   assert.ok(exportedDmm.includes('/area/research'), 'exported DMM should preserve map area');
 
-  await click('export');
+  await openExport();
   const [draftDownload] = await Promise.all([
     page.waitForEvent('download'),
     page.locator('.wb-dialog').getByRole('button', { name: /草稿|Draft/i }).click(),
@@ -162,10 +168,10 @@ try {
   // 5) Offline file:// standalone preview + local TGM DMM export
   await page.setViewportSize({ width: 1280, height: 800 });
   await page.goto(
-    pathToFileURL(resolve(client, '../studio/dist/index.html')).href + '?style=default&tool=world&lang=zh-Hans#atelier',
+    pathToFileURL(resolve(client, '../studio/dist/index.html')).href + '?tool=world&lang=zh-Hans#atelier',
   );
   await canvas.waitFor();
-  await click('export');
+  await openExport();
   const [offlineDmm] = await Promise.all([
     page.waitForEvent('download'),
     page.locator('.wb-dialog').getByRole('button', { name: /DMM/ }).click(),

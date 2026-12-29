@@ -108,7 +108,7 @@ test('Web, launcher and native shell share legible light and dark theme tokens',
     });
     return r * .2126 + g * .7152 + b * .0722;
   };
-  for (const [theme, bg, accent] of [['dark', '#081421', '#66e6dc'], ['light', '#eef5f8', '#006c70']]) {
+  for (const [theme, bg, accent] of [['dark', '#2a2a2a', '#6fa0ff'], ['light', '#dedede', '#2459bd']]) {
     const tokens = palette(tokensCss, theme);
     const styles = readFileSync(resolve(clientDir, 'src/game-styles.ts'), 'utf8');
     assert.match(styles, /import tokens from '.\/theme-tokens.css'/);
@@ -344,17 +344,11 @@ test('Native mode: 3-tab IA, frameless window buttons, Sites inline Direct Conne
   document.querySelector('#dm-theme-menu [data-theme-option="dark"]').click();
   assert.equal(document.documentElement.dataset.theme, 'dark');
 
-  // Theme popover also exposes interface style switcher (Flat / Classic).
+  // Theme popover stays focused on light/dark/system mode; interface is unified on Flat.
   document.getElementById('dm-lbar-theme').click();
-  assert.deepEqual(
-    [...document.querySelectorAll('#dm-theme-menu [data-style-option]')].map((el) => el.dataset.styleOption),
-    ['flat', 'default'],
-  );
-  document.querySelector('#dm-theme-menu [data-style-option="default"]').click();
-  assert.equal(document.documentElement.dataset.style, undefined);
-  document.getElementById('dm-lbar-theme').click();
-  document.querySelector('#dm-theme-menu [data-style-option="flat"]').click();
+  assert.equal(document.querySelectorAll('#dm-theme-menu [data-style-option]').length, 0);
   assert.equal(document.documentElement.dataset.style, 'flat');
+  document.getElementById('dm-lbar-theme').click();
 
   // Feed launcher_state + custom SSO provider.
   app.applySettingsState({
@@ -869,8 +863,6 @@ test('WebLauncherAdapter: sharpened 3-tab portal, dual server buttons, OS-aware 
   // WebLauncherAdapter persists developerMode across reloads.
   adapter.updateSettings({ developerMode: true });
   assert.equal(document.defaultView.localStorage.getItem('dmrun-web-launcher:developerMode'), 'true');
-  adapter.updateSettings({ themeStyle: 'flat' });
-  assert.equal(document.defaultView.localStorage.getItem('dmrun-web-launcher:themeStyle'), '"flat"');
   const settings2 = new SettingsOverlay({
     doc: document,
     mount: document.getElementById('settings'),
@@ -899,32 +891,29 @@ test('WebLauncherAdapter: sharpened 3-tab portal, dual server buttons, OS-aware 
   t.after(() => { app2.dispose(); settings2.dispose(); mount2.remove(); });
   await new Promise((r) => setTimeout(r, 40));
   assert.equal(settings2.getState().developerMode, true);
-  assert.equal(settings2.getState().themeStyle, 'flat');
   assert.equal(document.documentElement.dataset.style, 'flat');
 });
 
 test('a shared link sets the look for the visit and a choice on the page replaces it', async (t) => {
-  assert.deepEqual(linkLook('?style=flat'), { themeStyle: 'flat' });
-  assert.deepEqual(linkLook('?style=flat&theme=light&lang=ru-RU'), { themeMode: 'light', themeStyle: 'flat', locale: 'ru' });
+  assert.deepEqual(linkLook('?style=default'), {});
+  assert.deepEqual(linkLook('?style=flat&theme=light&lang=ru-RU'), { themeMode: 'light', locale: 'ru' });
   assert.deepEqual(linkLook('?theme=flat&style=1&lang=xx'), {});
 
   const { document } = setupDom(t);
   t.mock.method(globalThis, 'fetch', async () => new Response('', { status: 404 }));
   const { location, localStorage } = document.defaultView;
   localStorage.setItem('dmrun-web-launcher:themeMode', '"dark"');
-  document.defaultView.history.replaceState(null, '', '/?style=flat&theme=dark&lang=ru&keep=1');
+  document.defaultView.history.replaceState(null, '', '/?theme=dark&lang=ru&keep=1');
   const { app, settings, adapter } = bootWebLauncher(document);
   t.after(() => { app.dispose(); settings.dispose(); });
   await new Promise((r) => setTimeout(r, 40));
   assert.equal(document.documentElement.dataset.style, 'flat');
   assert.equal(document.documentElement.dataset.theme, 'dark');
   assert.equal(app.getLocale(), 'ru');
-  assert.equal(localStorage.getItem('dmrun-web-launcher:themeStyle'), null);
   assert.equal(localStorage.getItem('dmrun-web-launcher:locale'), null);
 
   adapter.updateSettings({ themeMode: 'light' });
-  assert.equal(location.search, '?style=flat&lang=ru&keep=1');
-  adapter.updateSettings({ themeStyle: 'default' });
+  assert.equal(location.search, '?lang=ru&keep=1');
   adapter.updateSettings({ locale: 'en' });
   assert.equal(location.search, '?keep=1');
 });
@@ -1300,7 +1289,7 @@ test('Hero Station UI, banner resolution + fallback, Station Ribbon, Dossier mod
   heroImg.dispatchEvent(new window.Event('error'));
   assert.equal(heroImg.getAttribute('src'), './hero-station.webp', 'Hero art error must fall back to built-in station artwork');
   assert.equal(heroArt(), `url("${heroImg.src}")`, 'the page backdrop must follow the fallback');
-  assert.match(hero.textContent, /精选空间站/);
+  assert.match(hero.textContent, /精选世界/);
   assert.match(hero.textContent, /Orbital Prime/);
   assert.match(hero.textContent, /1 名玩家/);
   assert.match(hero.textContent, /34 ms/);
@@ -1860,7 +1849,7 @@ test('Home Hero auto-rotation advances across stations, renders carousel control
   assert.ok(document.getElementById('dm-hero-next'));
   assert.equal(controls.querySelectorAll('.dm-hero-dot').length, 2, 'must rotate only online stations when >= 2 are online');
   assert.equal(controls.querySelector('.dm-hero-carousel-count').textContent, '1 / 2');
-  assert.match(document.getElementById('dm-home-hero').textContent, /精选空间站/);
+  assert.match(document.getElementById('dm-home-hero').textContent, /精选世界/);
   assert.match(document.getElementById('dm-home-hero').textContent, /Alpha Deck/);
 
   // Auto-rotation tick advances Alpha Deck -> Beta Outpost.
@@ -1901,7 +1890,7 @@ test('Home Hero auto-rotation advances across stations, renders carousel control
 
   // Resuming via carousel toggle re-enables auto-rotation.
   document.getElementById('dm-hero-rotate-toggle').click();
-  assert.match(document.getElementById('dm-home-hero').textContent, /精选空间站/);
+  assert.match(document.getElementById('dm-home-hero').textContent, /精选世界/);
   assert.equal(
     await waitForCondition(() => /Alpha Deck/.test(document.getElementById('dm-home-hero')?.textContent ?? '')),
     true,
@@ -2889,9 +2878,9 @@ test('built native-shell and launcher-web bundles exist when built', () => {
   const webIndex = resolve(clientDir, 'dist/launcher-web/index.html');
   if (existsSync(nativeStyle)) {
     const css = readFileSync(nativeStyle, 'utf8');
-    assert.match(css, /--bg:\s*#081421/);
-    assert.match(css, /--accent:\s*#66e6dc/);
-    assert.match(css, /--accent:\s*#006c70/);
+    assert.match(css, /--bg:\s*#2a2a2a/);
+    assert.match(css, /--accent:\s*#6fa0ff/);
+    assert.match(css, /--accent:\s*#2459bd/);
     assert.doesNotMatch(css, /#b9a6ff|#674bc4|#8e75f5/i);
     assert.match(css, /\.dm-launcher-root/);
     assert.match(css, /\.dm-hero-stage/);
@@ -2902,8 +2891,8 @@ test('built native-shell and launcher-web bundles exist when built', () => {
   if (existsSync(webIndex)) {
     assert.ok(existsSync(resolve(clientDir, 'dist/launcher-web/app.js')));
     const css = readFileSync(resolve(clientDir, 'dist/launcher-web/style.css'), 'utf8');
-    assert.match(css, /--bg:\s*#081421/);
-    assert.match(css, /--accent:\s*#66e6dc/);
+    assert.match(css, /--bg:\s*#2a2a2a/);
+    assert.match(css, /--accent:\s*#6fa0ff/);
     assert.ok(existsSync(resolve(clientDir, 'dist/launcher-web/brand/dmrun-icon.png')));
     assert.ok(existsSync(resolve(clientDir, 'dist/launcher-web/brand/hero-station.webp')));
   }
@@ -3177,7 +3166,7 @@ test('keyboard navigation restores focus, keeps web browser commands, and never 
   assert.ok(press('ArrowDown'));
   assert.equal(document.activeElement.getAttribute('role'), 'menuitemradio');
   press('End');
-  assert.equal(document.activeElement.dataset.styleOption, 'default');
+  assert.equal(document.activeElement.dataset.themeOption, 'dark');
   press('Escape');
   assert.equal(document.activeElement.id, 'dm-lbar-theme');
   focus('dm-tab-home');
@@ -4329,7 +4318,7 @@ test('native play button shows instant launching feedback and resets on completi
 
   const heroBtn = document.getElementById('dm-hero-play');
   assert.ok(heroBtn);
-  assert.equal(heroBtn.textContent, '进入空间站');
+  assert.equal(heroBtn.textContent, '进入世界');
   assert.equal(heroBtn.dataset.launching, 'false');
 
   heroBtn.click();
@@ -4346,7 +4335,7 @@ test('native play button shows instant launching feedback and resets on completi
 
   // Completion toast resets the button cleanly.
   app.showToast('已启动独立游戏窗口：TG Station CN', 'success', 3500);
-  assert.equal(heroBtn.textContent, '进入空间站');
+  assert.equal(heroBtn.textContent, '进入世界');
   assert.equal(heroBtn.dataset.launching, 'false');
   assert.equal(heroBtn.getAttribute('aria-busy'), null);
 
@@ -4354,7 +4343,7 @@ test('native play button shows instant launching feedback and resets on completi
   heroBtn.click();
   assert.equal(heroBtn.textContent, '正在启动…');
   app.applyAuthFeedback({ address: 'https://tg.example.org', message: '请先登录', isError: false, openModal: true });
-  assert.equal(heroBtn.textContent, '进入空间站');
+  assert.equal(heroBtn.textContent, '进入世界');
   assert.equal(heroBtn.dataset.launching, 'false');
 });
 

@@ -16,7 +16,6 @@ export interface SubmapBatch {
 }
 
 export type ThemeMode = 'dark' | 'light' | 'system';
-export type ThemeStyle = 'default' | 'flat';
 import type { GraphicsQuality, QualityPreset } from './graphics-quality.js';
 export type GraphicsPresetId = QualityPreset;
 export type GpuPreference = 'auto' | 'low_power' | 'high_performance';
@@ -99,7 +98,6 @@ export interface WindowStateMsg {
 export interface NativeSettingsStateMsg {
   t: 'native_settings_state';
   themeMode: ThemeMode;
-  themeStyle?: ThemeStyle;
   uiScale: number;
   locale: 'zh-Hans' | 'en' | string;
   playerName: string;

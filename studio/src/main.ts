@@ -1,8 +1,8 @@
 import { studioPath } from "./paths.ts";
-import { api, HttpError, withBridgeToken } from "./api";
+import { api, HttpError } from "./api";
 import type { Info, Instance } from "./types";
 import { type AtelierTool, type Context, presets, type View } from "./context";
-import { browserLanguage, LOCALE_NAMES, LOCALES, language, matchLanguage, setLanguage, t, type Locale } from "./i18n";
+import { browserLanguage, language, matchLanguage, setLanguage, t, type Locale } from "./i18n";
 import {
   action,
   badge,
@@ -11,7 +11,6 @@ import {
   field,
   form,
   grid,
-  iconButton,
   input,
   installCustomSelectObserver,
   modal,
@@ -21,11 +20,8 @@ import {
   run,
   scoped,
   select,
-  svg,
   toast,
 } from "./ui";
-import { overview } from "./views/overview";
-import { operator } from "./views/operator";
 import { recentSync } from "./views/server-actions";
 import { loadTools, toolView } from "./load-tools";
 import { loadDesk } from "./load-desk";
@@ -48,9 +44,9 @@ api.bridgeToken =
   q.get("dmrun_tok")?.trim() ||
   decodeURIComponent((location.port && readCookie("dmrun_tok_" + location.port)) || readCookie("dmrun_tok") || "");
 api.token = q.get("token") ?? preference("token") ?? "";
-const views = {
-  overview,
-  operator,
+const views: Record<View, (ctx: Context) => void | Promise<void>> = {
+  overview: () => {},
+  operator: () => {},
   developer: toolView("developer"),
   atelier: toolView("atelier"),
   access: toolView("access"),
@@ -134,13 +130,13 @@ function notifyParentViewChanged() {
   }
 }
 let status = "connecting", authDialog: HTMLDialogElement | undefined;
-const header = el("header", "topbar"),
-  banner = el("aside", "demo-banner"),
+const banner = el("aside", "demo-banner"),
   main = el("main", "main"),
   toasts = el("div", "toasts");
 toasts.id = "toasts";
 toasts.setAttribute("aria-live", "polite");
-document.querySelector("#studio")!.append(header, banner, main, toasts);
+rootEl.dataset.style = "flat";
+document.querySelector("#studio")!.append(banner, main, toasts);
 installCustomSelectObserver(document);
 const can = (perm: string) =>
   !info.principal || info.principal.permissions.includes(perm);
@@ -154,47 +150,15 @@ const canView = (v: View) =>
     : true;
 let desk: DeskShell | undefined;
 const app: DeskApp = {
-  banner, main, canView, unlock, preference, chooseLanguage, chooseTheme, styleField, create,
+  banner, main, canView, unlock, preference, chooseLanguage, chooseTheme, create,
   state: () => ({ view, tool: activeAtelierTool, status, info, instances, selected, themeMode }),
   open(next, tool, id) {
     activeAtelierTool = tool ?? activeAtelierTool;
     navigate(next, id);
   },
 };
-function styleSelect() {
-  const look = select([["flat", t("styleFlat")], ["default", t("styleDefault")]], desk ? "flat" : "default");
-  look.onchange = () => run(async () => {
-    const next = look.value === "flat";
-    let current = true;
-    try {
-      current = await setFlat(next);
-      if (current) choose("style", desk ? "flat" : "default");
-    } finally {
-      if (current) look.value = desk ? "flat" : "default";
-    }
-  });
-  return look;
-}
-function styleField() {
-  return field("look", styleSelect());
-}
-let wantFlat = false, flatSeq = 0;
-async function setFlat(on: boolean): Promise<boolean> {
-  const seq = ++flatSeq;
-  wantFlat = on;
-  const kit = on ? await loadDesk() : undefined;
-  if (seq !== flatSeq || wantFlat !== on) return false;
-  if (on !== !!desk) {
-    if ((await desk?.leave()) === false) return true;
-    if (seq !== flatSeq) return false;
-    desk?.close();
-    desk = kit?.open(app);
-    render();
-  }
-  return true;
-}
 // A choice made here wins over the one of a shared link, also after a reload
-function choose(key: "style" | "lang" | "theme", value: string) {
+function choose(key: "lang" | "theme", value: string) {
   preference(key, value);
   q.delete(key);
   url.hash = location.hash;
@@ -216,58 +180,7 @@ function chooseTheme(next: ThemeMode) {
 function shell() {
   rootEl.lang = language;
   desk?.sync();
-  header.hidden = embedded;
-  if (!embedded) {
-    const mark = el("img");
-    mark.src = withBridgeToken("./assets/dmrun-studio-mark.svg");
-    mark.alt = "";
-    const brand = action("", () => navigate("overview"), "brand");
-    brand.append(mark, t("brand"));
-    const nav = el("nav", "tabs");
-    nav.setAttribute("aria-label", t("nav"));
-    for (const v of (Object.keys(views) as View[]).filter(canView)) {
-      const tab = btn(v, () => navigate(v), v === view ? "active" : "");
-      if (v === view) tab.setAttribute("aria-current", "page");
-      nav.append(tab);
-    }
-    const styleSel = styleSelect();
-    styleSel.className = "utility";
-    styleSel.style.cssText = "width:auto;padding:3px 6px";
-    styleSel.title = t("look");
-    styleSel.setAttribute("aria-label", t("look"));
-    const langSel = select(LOCALES.map((c) => [c, LOCALE_NAMES[c]] as const), language);
-    langSel.className = "utility";
-    langSel.style.cssText = "width:auto;padding:3px 6px";
-    langSel.title = t("language");
-    langSel.setAttribute("aria-label", langSel.title);
-    langSel.setAttribute("aria-label", t("language"));
-    langSel.onchange = () => chooseLanguage(langSel.value as Locale);
-    const theme = iconButton(
-      themeMode === "system" ? "◐" : rootEl.dataset.theme === "dark" ? "☀" : "☾",
-      "theme",
-      () => chooseTheme(themeMode === "dark" ? "light" : themeMode === "light" ? "system" : "dark"),
-    );
-    const lock = btn(api.token ? "unlocked" : "lock", unlock, "utility");
-    lock.prepend(lockIcon());
-    const roleChip = info.principal
-      ? badge(t("role_" + info.principal.role), info.principal.role === "owner" || info.principal.role === "operator" ? "ok" : "amber")
-      : "";
-    header.replaceChildren(
-      brand,
-      nav,
-      el(
-        "div",
-        "utilities",
-        badge(t(status), status === "online" ? "ok" : "amber"),
-        roleChip,
-        lock,
-        styleSel,
-        langSel,
-        theme,
-      ),
-    );
-  }
-  // Embedded Studio has no header, so keep the sample-data warning visible; otherwise show staged Studio update notice.
+  // Show sample-data warning in demo mode or staged Studio / platform update notice when online.
   const su = !api.demo ? info.self_update : undefined;
   const pu = !api.demo ? info.platform_update : undefined;
   if (api.demo) {
@@ -311,11 +224,6 @@ function shell() {
     banner.hidden = true;
     banner.replaceChildren();
   }
-}
-function lockIcon() {
-  return svg("svg", { viewBox: "0 0 16 16", width: "14", "aria-hidden": "true" },
-    svg("path", { d: "M4.5 7V5a3.5 3.5 0 017 0v2M3 7h10v7H3z", fill: "none", stroke: "currentColor" }),
-  );
 }
 let listVersion = 0;
 async function list(parent?: AbortSignal) {
@@ -382,12 +290,6 @@ if (embedded) {
       themeMode = ntTheme;
       applyTheme();
     }
-    if (m.style === "flat" || m.style === "default") {
-      const nextFlat = m.style === "flat";
-      if (nextFlat !== wantFlat) {
-        void setFlat(nextFlat).catch((e) => toast(String((e as Error)?.message ?? e), true));
-      }
-    }
     const nl = parseLang(m.lang), nt = parseTool(m.tool), nv = parseView(m.view);
     const instHint = typeof m.instance === "string" ? m.instance.trim() : "";
     if (nl && nl !== language) { setLanguage(nl); langChanged = true; }
@@ -417,7 +319,7 @@ if (embedded) {
 function handleLanguageChanged() {
   // Preserve mounted World Builder state (loaded map, WebGL textures, camera, Live Mode)
   // when changing UI language instead of tearing down and reloading the map.
-  if (desk ? desk.onMap : view === "atelier" && status !== "connecting" && status !== "locked" && status !== "offline" && main.querySelector(".wb2")) {
+  if (desk?.onMap) {
     shell();
     window.dispatchEvent(new CustomEvent("dmrun-studio-lang-changed", { detail: { language } }));
     return;
@@ -557,7 +459,6 @@ function unlock() {
     "unlockTitle",
     muted(t("tokenHint")),
     api.worldDraft?.recovery(),
-    embedded ? undefined : styleField(),
     form("lock", [field("token", token), error], async () => {
       const next = token.value.trim();
       const session = api.session;
@@ -678,7 +579,10 @@ async function boot(demo = location.protocol === "file:") {
   }
 }
 run(async () => {
-  const initialStyle = embedded ? q.get("style") : (q.get("style") || preference("style"));
-  if (initialStyle !== "default") await setFlat(true).catch((e) => toast(e.message, true));
+  try {
+    desk = (await loadDesk()).open(app);
+  } catch (e) {
+    toast(String((e as Error)?.message ?? e), true);
+  }
   await boot();
 });

@@ -194,9 +194,6 @@ function open(app: DeskApp): DeskShell {
       mapSession = api.session;
       return { host: mapHost, ctx: { signal: mapLife.signal, initialTool: "world", desk: page } satisfies Partial<Context> };
     },
-    leave() {
-      return maySkip(servers.filter(({ id }) => unsaved(id)));
-    },
     forget() {
       edits.clear();
       clearLastSync();
@@ -214,7 +211,6 @@ function open(app: DeskApp): DeskShell {
       life.abort();
       dropConsole();
       api.desk = undefined;
-      delete document.documentElement.dataset.style;
       document.documentElement.style.removeProperty("--dk-right");
       app.main.hidden = false;
       root.before(app.banner, app.main);
@@ -673,7 +669,7 @@ function open(app: DeskApp): DeskShell {
       box.append(field("dk_keys", preset), reset);
     } else {
       box.append(
-        field("dk_language", languages), field("dk_theme", theme), field("dk_keys", preset), app.styleField(), reset,
+        field("dk_language", languages), field("dk_theme", theme), field("dk_keys", preset), reset,
       );
     }
     const close = openPanel(settings, box);

@@ -729,7 +729,6 @@ struct BridgeShared {
     storage: RwLock<StorageState>,
     outbound: RwLock<OutboundState>,
     acoustic_hud: RwLock<crate::audio::AcousticHud>,
-    theme_style: RwLock<crate::config::ThemeStyle>,
     shell_ready_flag: AtomicBool,
     event_tx: mpsc::UnboundedSender<UiBridgeEvent>,
     wake_cb: RwLock<Option<Arc<dyn Fn() + Send + Sync>>>,
@@ -1261,7 +1260,6 @@ impl UiBridgeServer {
             storage: RwLock::new(storage),
             outbound: RwLock::new(OutboundState::new()),
             acoustic_hud: Default::default(),
-            theme_style: Default::default(),
             shell_ready_flag: AtomicBool::new(false),
             event_tx,
             wake_cb: RwLock::new(None),
@@ -1386,11 +1384,6 @@ impl UiBridgeHandle {
 
     pub fn set_acoustic_hud(&self, mode: crate::audio::AcousticHud) {
         *self.shared.acoustic_hud.write() = mode;
-    }
-
-    /// Stamped into the served page, so the first paint already has the chosen look.
-    pub fn set_theme_style(&self, style: crate::config::ThemeStyle) {
-        *self.shared.theme_style.write() = style;
     }
 
     pub fn send_acoustic_pulse(&self, pulse: crate::audio::AcousticPulseMsg) {
@@ -2215,13 +2208,6 @@ async fn dispatch_http_request(
                             .replacen("data-native-mode=\"ingame\"", "data-native-mode=\"launcher\"", 1)
                             .into_bytes();
                     }
-                }
-            }
-            if *shared.theme_style.read() == crate::config::ThemeStyle::Flat {
-                if let Ok(html) = std::str::from_utf8(&bytes) {
-                    bytes = html
-                        .replacen(" data-theme=", " data-style=\"flat\" data-theme=", 1)
-                        .into_bytes();
                 }
             }
             let (port_cookie, compat_cookie) = shared.auth_set_cookie_headers();
@@ -6035,7 +6021,7 @@ mod tests {
         std::fs::create_dir_all(&shell_dir).unwrap();
         std::fs::write(
             shell_dir.join("index.html"),
-            r#"<!doctype html><html data-theme="dark"><body data-native-mode="ingame"></body></html>"#,
+            r#"<!doctype html><html data-theme="dark" data-style="flat"><body data-native-mode="ingame"></body></html>"#,
         )
         .unwrap();
 
@@ -6075,20 +6061,8 @@ mod tests {
             "expected ingame mode preserved in HTML, got: {ingame_html}"
         );
         assert!(
-            ingame_html.contains(r#"<html data-style="flat" data-theme="dark">"#),
-            "expected flat style stamped by default in HTML, got: {ingame_html}"
-        );
-
-        bridge.set_theme_style(crate::config::ThemeStyle::Default);
-        let classic_html = agent
-            .get(&bridge.url_for_mode(NativeMode::InGame))
-            .call()
-            .unwrap()
-            .into_string()
-            .unwrap();
-        assert!(
-            !classic_html.contains("data-style"),
-            "expected classic default style without data-style attribute, got: {classic_html}"
+            ingame_html.contains(r#"data-style="flat""#),
+            "expected flat style preserved in HTML, got: {ingame_html}"
         );
 
         bridge.shutdown();

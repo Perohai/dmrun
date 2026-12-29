@@ -357,7 +357,7 @@ export abstract class InGameShellController {
     const themeObs = typeof MutationObserver === 'function'
       ? new MutationObserver(() => this.syncPopOutThemes())
       : undefined;
-    themeObs?.observe(this.doc.documentElement, { attributes: true, attributeFilter: ['data-theme', 'data-style'] });
+    themeObs?.observe(this.doc.documentElement, { attributes: true, attributeFilter: ['data-theme'] });
     signal.addEventListener('abort', () => {
       unsubLocale();
       themeObs?.disconnect();
@@ -867,10 +867,8 @@ export abstract class InGameShellController {
 
   protected syncPopOutThemes(): void {
     const theme = this.doc.documentElement.dataset.theme;
-    const style = this.doc.documentElement.dataset.style;
     for (const w of this.windows.values()) {
       w.popout?.setTheme(theme);
-      w.popout?.setStyle(style);
     }
   }
 
@@ -1000,7 +998,6 @@ export abstract class InGameShellController {
       title: w.title || w.id,
       preferredSize: { width: prevBox.width, height: prevBox.height },
       theme: this.doc.documentElement.dataset.theme ?? null,
-      style: this.doc.documentElement.dataset.style ?? null,
       labels: this.popOutLabels(),
       onFrameMessage: (data) => {
         if (this.listeners.signal.aborted || this.windows.get(w.id) !== w || !w.popout) return;
