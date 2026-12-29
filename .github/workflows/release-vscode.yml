@@ -224,10 +224,11 @@ jobs:
           fi
           node -e '
             const fs = require("fs");
-            const p = "./tools/vscode-dmrun/package.json";
-            const pkg = JSON.parse(fs.readFileSync(p, "utf8"));
-            pkg.version = process.argv[1];
-            fs.writeFileSync(p, JSON.stringify(pkg, null, 2) + "\n");
+            for (const p of ["./tools/vscode-dmrun/package.json", "./tools/dmrun-mcp/package.json"]) {
+              const pkg = JSON.parse(fs.readFileSync(p, "utf8"));
+              pkg.version = process.argv[1];
+              fs.writeFileSync(p, JSON.stringify(pkg, null, 2) + "\n");
+            }
           ' "${VERSION}"
           TAG="vscode-v${VERSION}"
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
@@ -398,3 +399,34 @@ jobs:
             echo "Publishing $(basename "$OVSX_VSIX") to Open VSX Registry..."
             npx --yes ovsx publish "$OVSX_VSIX" -p "$OVSX_PAT"
           done
+
+      - name: Publish @dmrun/mcp to npm
+        if: github.event_name == 'push' || inputs.publish_marketplace == true
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${NODE_AUTH_TOKEN}" ]]; then
+            echo "Skipping @dmrun/mcp npm publish (NPM_TOKEN secret not configured)."
+            exit 0
+          fi
+          VERSION="${{ steps.meta.outputs.version }}"
+          if [[ -z "${VERSION}" && -n "${{ inputs.republish_tag }}" ]]; then
+            VERSION="${{ inputs.republish_tag }}"
+            VERSION="${VERSION#vscode-v}"
+          fi
+          node -e '
+            const fs = require("fs");
+            const p = "./tools/dmrun-mcp/package.json";
+            const pkg = JSON.parse(fs.readFileSync(p, "utf8"));
+            if (process.argv[1]) pkg.version = process.argv[1];
+            fs.writeFileSync(p, JSON.stringify(pkg, null, 2) + "\n");
+          ' "${VERSION}"
+          PKG_VER="$(node -e 'console.log(require("./tools/dmrun-mcp/package.json").version)')"
+          if npm view "@dmrun/mcp@${PKG_VER}" version >/dev/null 2>&1; then
+            echo "@dmrun/mcp@${PKG_VER} is already published on npm; skipping."
+            exit 0
+          fi
+          printf '//registry.npmjs.org/:_authToken=%s\n' "${NODE_AUTH_TOKEN}" > "${RUNNER_TEMP}/.npmrc"
+          NPM_CONFIG_USERCONFIG="${RUNNER_TEMP}/.npmrc" npm publish ./tools/dmrun-mcp --access public
+          rm -f "${RUNNER_TEMP}/.npmrc"
