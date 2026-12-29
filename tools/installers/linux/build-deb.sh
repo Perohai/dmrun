@@ -237,7 +237,7 @@ if (( ! FORCE_AR )); then
     DPKG_DEB=$(find_tool_or_nix dpkg-deb '/nix/store/*-dpkg-*/bin/dpkg-deb' || true)
 fi
 if [[ -n "$DPKG_DEB" ]]; then
-    "$DPKG_DEB" --build --root-owner-group -Zgzip "$PKG_ROOT" "$TMP_DEB" >/dev/null
+    "$DPKG_DEB" --build --root-owner-group -Zgzip -z9 "$PKG_ROOT" "$TMP_DEB" >/dev/null
     BUILDER="dpkg-deb"
 else
     # Pure POSIX ar + tar + gzip fallback (zero Debian dependencies).
@@ -248,10 +248,10 @@ else
     if tar --version 2>/dev/null | grep -qi 'GNU tar'; then
         TAR_FLAGS+=(--sort=name --owner=0 --group=0 --numeric-owner)
     fi
-    (cd -- "$PKG_ROOT/DEBIAN" && tar "${TAR_FLAGS[@]}" -czf "$AR_DIR/control.tar.gz" .)
+    (cd -- "$PKG_ROOT/DEBIAN" && GZIP=-9 tar "${TAR_FLAGS[@]}" -czf "$AR_DIR/control.tar.gz" .)
     (
         cd -- "$PKG_ROOT"
-        tar "${TAR_FLAGS[@]}" --exclude='./DEBIAN' -czf "$AR_DIR/data.tar.gz" .
+        GZIP=-9 tar "${TAR_FLAGS[@]}" --exclude='./DEBIAN' -czf "$AR_DIR/data.tar.gz" .
     )
     rm -f -- "$TMP_DEB"
     (cd -- "$AR_DIR" && ar rcs "$TMP_DEB" debian-binary control.tar.gz data.tar.gz)

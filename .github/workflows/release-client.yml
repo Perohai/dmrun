@@ -143,8 +143,9 @@ jobs:
     if: "!cancelled() && needs.prepare.result == 'success'"
     runs-on: windows-latest
     env:
-      # Avoid generating multi-hundred-MB MSVC PDBs for bundled dmrun.exe during release CI builds.
+      # Strip debug info/symbols for bundled dmrun.exe & avoid multi-hundred-MB MSVC PDBs in CI.
       CARGO_PROFILE_RELEASE_DEBUG: '0'
+      CARGO_PROFILE_RELEASE_STRIP: 'symbols'
     steps:
       - name: Exclude build directories from Windows Defender real-time scanning
         shell: pwsh
@@ -357,6 +358,9 @@ jobs:
       - name: Build Linux portable bundle & installers (.tar.gz, .run, .deb, .rpm)
         env:
           RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
+          CARGO_PROFILE_RELEASE_DEBUG: '0'
+          CARGO_PROFILE_RELEASE_STRIP: 'symbols'
+          GZIP: '-9'
         run: |
           set -euo pipefail
           bash tools/package-client-linux.sh \

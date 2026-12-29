@@ -4,7 +4,7 @@
 //! `DMRUN_TRACE` / `DMRUN_TRACE_FILE` breakpoint tracing, and `DMRUN_EVAL_FILE`
 //! live expression evaluation.
 
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
@@ -86,6 +86,9 @@ struct BoundBreakpoint {
     trace_pattern: String,
     qualified_name: String,
     hits: u64,
+    condition: Option<String>,
+    hit_condition: Option<String>,
+    log_message: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -113,6 +116,10 @@ struct LaunchConfig {
     http_port: Option<u16>,
     stop_on_entry: bool,
     extra_trace: Vec<String>,
+    jit: Option<bool>,
+    jit_threshold: Option<u32>,
+    extra_args: Vec<String>,
+    extra_env: BTreeMap<String, String>,
 }
 
 struct SharedDebugState {
@@ -276,8 +283,9 @@ impl<W: Write + Send + 'static> DapServer<W> {
                 "supportsFunctionBreakpoints": true,
                 "supportsEvaluateForHovers": true,
                 "supportsTerminateRequest": true,
-                "supportsConditionalBreakpoints": false,
-                "supportsHitConditionalBreakpoints": false,
+                "supportsConditionalBreakpoints": true,
+                "supportsHitConditionalBreakpoints": true,
+                "supportsLogPoints": true,
                 "supportsSetVariable": false,
             })),
         )?;
@@ -368,6 +376,44 @@ impl<W: Write + Send + 'static> DapServer<W> {
                     .collect()
             })
             .unwrap_or_default();
+        let jit = match args.get("jit") {
+            Some(Value::Bool(b)) => Some(*b),
+            Some(Value::String(s)) => match s.trim().to_ascii_lowercase().as_str() {
+                "on" | "true" | "1" => Some(true),
+                "off" | "false" | "0" => Some(false),
+                _ => None,
+            },
+            _ => None,
+        };
+        let jit_threshold = args
+            .get("jitThreshold")
+            .and_then(Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok())
+            .filter(|&v| v >= 1);
+        let extra_args: Vec<String> = args
+            .get("extraArgs")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let extra_env: BTreeMap<String, String> = args
+            .get("env")
+            .and_then(Value::as_object)
+            .map(|obj| {
+                obj.iter()
+                    .filter_map(|(k, v)| match v {
+                        Value::String(s) => Some((k.clone(), s.clone())),
+                        Value::Number(n) => Some((k.clone(), n.to_string())),
+                        Value::Bool(b) => Some((k.clone(), b.to_string())),
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
 
         {
             let mut st = self.state.lock().unwrap();
@@ -389,6 +435,10 @@ impl<W: Write + Send + 'static> DapServer<W> {
             http_port,
             stop_on_entry,
             extra_trace,
+            jit,
+            jit_threshold,
+            extra_args,
+            extra_env,
         });
         self.started = false;
 
@@ -401,18 +451,46 @@ impl<W: Write + Send + 'static> DapServer<W> {
             .pointer("/source/path")
             .and_then(Value::as_str)
             .map(|p| normalize_path(Path::new(p)));
-        let requested_lines: Vec<u32> = args
+        struct RequestedBp {
+            line: u32,
+            condition: Option<String>,
+            hit_condition: Option<String>,
+            log_message: Option<String>,
+        }
+        let requested_bps: Vec<RequestedBp> = args
             .get("breakpoints")
             .and_then(Value::as_array)
             .map(|arr| {
                 arr.iter()
-                    .filter_map(|bp| bp.get("line").and_then(Value::as_u64).map(|l| l as u32))
+                    .filter_map(|bp| {
+                        let line = bp.get("line").and_then(Value::as_u64)? as u32;
+                        let opt_str = |key: &str| {
+                            bp.get(key)
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_owned)
+                        };
+                        Some(RequestedBp {
+                            line,
+                            condition: opt_str("condition"),
+                            hit_condition: opt_str("hitCondition"),
+                            log_message: opt_str("logMessage"),
+                        })
+                    })
                     .collect()
             })
             .or_else(|| {
                 args.get("lines").and_then(Value::as_array).map(|arr| {
                     arr.iter()
-                        .filter_map(|l| l.as_u64().map(|n| n as u32))
+                        .filter_map(|l| {
+                            Some(RequestedBp {
+                                line: l.as_u64()? as u32,
+                                condition: None,
+                                hit_condition: None,
+                                log_message: None,
+                            })
+                        })
                         .collect()
                 })
             })
@@ -431,13 +509,21 @@ impl<W: Write + Send + 'static> DapServer<W> {
         }
 
         let index = st.index.clone();
-        for line in requested_lines {
+        for req_bp in requested_bps {
+            let line = req_bp.line;
             let bp_id = self.next_bp_id;
             self.next_bp_id += 1;
             if let (Some(sp), Some(idx)) = (&source_path, &index) {
                 if let Some(proc_range) = idx.proc_at(sp, line) {
                     let trace_pattern = proc_range.trace_pattern();
                     let qualified_name = proc_range.qualified_name();
+                    let kind_label = if req_bp.log_message.is_some() {
+                        "Logpoint bound to"
+                    } else if req_bp.condition.is_some() || req_bp.hit_condition.is_some() {
+                        "Conditional breakpoint bound to"
+                    } else {
+                        "Bound to"
+                    };
                     st.breakpoints.push(BoundBreakpoint {
                         id: bp_id,
                         source_path: sp.clone(),
@@ -445,6 +531,9 @@ impl<W: Write + Send + 'static> DapServer<W> {
                         trace_pattern,
                         qualified_name: qualified_name.clone(),
                         hits: 0,
+                        condition: req_bp.condition,
+                        hit_condition: req_bp.hit_condition,
+                        log_message: req_bp.log_message,
                     });
                     response_bps.push(json!({
                         "id": bp_id,
@@ -454,7 +543,7 @@ impl<W: Write + Send + 'static> DapServer<W> {
                             "name": sp.file_name().and_then(|s| s.to_str()).unwrap_or(""),
                             "path": sp.display().to_string()
                         },
-                        "message": format!("Bound to {qualified_name}")
+                        "message": format!("{kind_label} {qualified_name}")
                     }));
                     continue;
                 }
@@ -592,6 +681,18 @@ impl<W: Write + Send + 'static> DapServer<W> {
             )?;
         }
 
+        for extra in &cfg.extra_args {
+            cmd.arg(extra);
+        }
+        if let Some(jit_on) = cfg.jit {
+            cmd.env("DMRUN_JIT", if jit_on { "1" } else { "0" });
+        }
+        if let Some(thresh) = cfg.jit_threshold {
+            cmd.env("DMRUN_JIT_THRESHOLD", thresh.to_string());
+        }
+        for (k, v) in &cfg.extra_env {
+            cmd.env(k, v);
+        }
         if !initial_patterns.is_empty() {
             cmd.env("DMRUN_TRACE", initial_patterns.join(","));
         }
@@ -1243,15 +1344,31 @@ fn process_dmrun_stderr_line<W: Write + Send + 'static>(
                     depth: parsed.depth,
                     last_return: None,
                 };
+                let frame_snapshot = frame.clone();
                 st.live_stack.push(frame);
 
-                // Match against active breakpoints.
+                // Match against active breakpoints (supporting hitCondition, condition, and logMessage).
                 let mut matched_ids = Vec::new();
+                let mut log_outputs: Vec<String> = Vec::new();
                 for bp in &mut st.breakpoints {
                     if parsed.full_proc == bp.trace_pattern
                         || parsed.full_proc.contains(&bp.trace_pattern)
                     {
                         bp.hits += 1;
+                        if let Some(ref hc) = bp.hit_condition {
+                            if !eval_hit_condition(hc, bp.hits) {
+                                continue;
+                            }
+                        }
+                        if let Some(ref cond) = bp.condition {
+                            if !eval_bp_condition(cond, &frame_snapshot, bp.hits) {
+                                continue;
+                            }
+                        }
+                        if let Some(ref log_tpl) = bp.log_message {
+                            log_outputs.push(format_logpoint(log_tpl, &frame_snapshot, bp.hits));
+                            continue;
+                        }
                         matched_ids.push(bp.id);
                     }
                 }
@@ -1268,6 +1385,20 @@ fn process_dmrun_stderr_line<W: Write + Send + 'static>(
                         "allThreadsStopped": true,
                         "hitBreakpointIds": matched_ids
                     }));
+                }
+                if !log_outputs.is_empty() {
+                    drop(st);
+                    let mut guard = out.lock().unwrap();
+                    for msg in log_outputs {
+                        let _ = guard.send_event(
+                            "output",
+                            Some(json!({
+                                "category": "console",
+                                "output": format!("[logpoint] {msg}\n")
+                            })),
+                        );
+                    }
+                    drop(guard);
                 }
             }
             if let Some(body) = hit_event {
@@ -1391,4 +1522,115 @@ fn discover_dmrun_binary(explicit: Option<&Path>, dme_path: &Path) -> PathBuf {
         }
     }
     PathBuf::from(bin_name)
+}
+
+fn eval_hit_condition(spec: &str, hits: u64) -> bool {
+    let s = spec.trim();
+    if let Some(rest) = s.strip_prefix(">=") {
+        return rest.trim().parse::<u64>().map_or(true, |n| hits >= n);
+    }
+    if let Some(rest) = s.strip_prefix('>') {
+        return rest.trim().parse::<u64>().map_or(true, |n| hits > n);
+    }
+    if let Some(rest) = s.strip_prefix("==") {
+        return rest.trim().parse::<u64>().map_or(true, |n| hits == n);
+    }
+    if let Some(rest) = s.strip_prefix('%') {
+        return rest.trim().parse::<u64>().map_or(true, |n| n > 0 && hits % n == 0);
+    }
+    if let Ok(n) = s.parse::<u64>() {
+        return hits == n;
+    }
+    true
+}
+
+fn resolve_frame_var(name: &str, frame: &TraceFrame, hits: u64) -> Option<String> {
+    match name {
+        "src" => Some(frame.src_val.clone()),
+        "usr" => Some(frame.usr_val.clone()),
+        "proc" => Some(frame.name.clone()),
+        "depth" => Some(frame.depth.to_string()),
+        "hits" => Some(hits.to_string()),
+        other => frame
+            .args
+            .iter()
+            .find(|(k, _)| k == other)
+            .map(|(_, v)| v.clone()),
+    }
+}
+
+fn eval_bp_condition(cond: &str, frame: &TraceFrame, hits: u64) -> bool {
+    let c = cond.trim();
+    if c.is_empty() {
+        return true;
+    }
+    for op in ["==", "!=", ">=", "<=", ">", "<", "~="] {
+        if let Some((lhs_raw, rhs_raw)) = c.split_once(op) {
+            let lhs = lhs_raw.trim();
+            let rhs = rhs_raw.trim().trim_matches('"').trim_matches('\'');
+            let val = resolve_frame_var(lhs, frame, hits).unwrap_or_else(|| lhs.to_owned());
+            let clean_val = val.trim().trim_matches('"').trim_matches('\'');
+            return match op {
+                "==" => clean_val == rhs,
+                "!=" => clean_val != rhs,
+                "~=" => clean_val.contains(rhs),
+                ">=" | "<=" | ">" | "<" => {
+                    if let (Ok(a), Ok(b)) = (clean_val.parse::<f64>(), rhs.parse::<f64>()) {
+                        match op {
+                            ">=" => a >= b,
+                            "<=" => a <= b,
+                            ">" => a > b,
+                            "<" => a < b,
+                            _ => true,
+                        }
+                    } else {
+                        false
+                    }
+                }
+                _ => true,
+            };
+        }
+    }
+    // Single variable truthiness or substring match against proc/src/args
+    if let Some(val) = resolve_frame_var(c, frame, hits) {
+        let low = val.trim().to_ascii_lowercase();
+        return !low.is_empty() && low != "null" && low != "0" && low != "false";
+    }
+    frame.src_val.contains(c)
+        || frame.usr_val.contains(c)
+        || frame.args.iter().any(|(_, v)| v.contains(c))
+}
+
+fn format_logpoint(template: &str, frame: &TraceFrame, hits: u64) -> String {
+    let mut out = String::with_capacity(template.len() + 32);
+    let mut chars = template.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '{' {
+            let mut expr = String::new();
+            let mut closed = false;
+            for c in chars.by_ref() {
+                if c == '}' {
+                    closed = true;
+                    break;
+                }
+                expr.push(c);
+            }
+            if closed {
+                let key = expr.trim();
+                if let Some(val) = resolve_frame_var(key, frame, hits) {
+                    out.push_str(&val);
+                } else {
+                    out.push('{');
+                    out.push_str(&expr);
+                    out.push('}');
+                }
+            } else {
+                out.push('{');
+                out.push_str(&expr);
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
 }

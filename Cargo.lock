@@ -1029,7 +1029,9 @@ name = "dmrun-lsp"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "dmrun-atelier",
  "dmrun-lang",
+ "lodepng",
  "serde",
  "serde_json",
  "tempfile",

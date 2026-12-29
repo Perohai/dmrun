@@ -143,9 +143,9 @@ test('Web, launcher and native shell share legible light and dark theme tokens',
   assert.match(launcherCss, /\.dm-download-links\s*\{[^}]*display:\s*grid;[^}]*minmax\(220px,\s*1fr\)/);
   assert.match(indexHtml, /:root\[data-theme="light"\]/);
   assert.doesNotMatch(indexHtml, /<link\s+rel="stylesheet"/i, 'index.html must stay self-contained single-file HTML');
-  // Both index.html and launcher-web.html ship the warm amber/copper inline SVG orbital favicon (zero purple!).
-  assert.match(indexHtml, /<link\s+rel="icon"\s+type="image\/svg\+xml"\s+href="data:image\/svg\+xml,[^"]*%23ffc58a[^"]*"/);
-  assert.match(webHtml, /<link\s+rel="icon"\s+type="image\/svg\+xml"\s+href="data:image\/svg\+xml,[^"]*%23ffc58a[^"]*"/);
+  // Both index.html and launcher-web.html ship the flat cobalt D + Play inline SVG favicon (zero purple!).
+  assert.match(indexHtml, /<link\s+rel="icon"\s+type="image\/svg\+xml"\s+href="data:image\/svg\+xml,[^"]*%232b67d5[^"]*"/);
+  assert.match(webHtml, /<link\s+rel="icon"\s+type="image\/svg\+xml"\s+href="data:image\/svg\+xml,[^"]*%232b67d5[^"]*"/);
 });
 
 test('zero hardcoded community SSO branding in core launcher, settings, shell, and auth modules', () => {
@@ -3118,8 +3118,9 @@ test('station updates preserve DOM identity and remove stale status without disa
   });
   apply(10);
   const el = selector => document.querySelector(selector);
-  const keep = ['#dm-direct-input', '#dm-sites-search', '#dm-home-hero', '.dm-ribbon-rail',
-    '.dm-ribbon-card', '.dm-station-card', '#dm-lbar-account', '#dm-resume'].map(selector => [selector, el(selector)]);
+  assert.equal(el('#dm-station-ribbon'), null, 'Web mode should not duplicate the station directory with a station ribbon');
+  const keep = ['#dm-direct-input', '#dm-sites-search', '#dm-home-hero',
+    '.dm-station-card', '#dm-lbar-account', '#dm-resume'].map(selector => [selector, el(selector)]);
   const input = el('#dm-direct-input');
   input.focus();
   input.value = 'https://cursor.test';
@@ -3133,21 +3134,13 @@ test('station updates preserve DOM identity and remove stale status without disa
   assert.equal(document.activeElement, input);
   assert.equal(input.selectionStart, 3);
   assert.match(document.querySelectorAll('.dm-station-card')[1].textContent, /11/);
-  const beta = document.querySelectorAll('[data-ribbon-station]')[1];
-  beta.focus();
-  beta.click();
-  assert.equal(document.activeElement, beta);
-  assert.equal(beta.getAttribute('aria-current'), 'true');
   apply(11, 'unavailable');
   assert.ok(el('.dm-directory-notice[data-state=stale]'));
-  assert.ok(el('.dm-ribbon-head time').dateTime);
-  assert.equal(el('.dm-ribbon-count'), null);
   assert.equal(el('.dm-status-dot.online'), null);
   assert.doesNotMatch(el('.dm-hero-meta').textContent, /11/);
   el('#dm-resume').click();
   assert.deepEqual(launched.at(-1), { address: first.address, title: first.name, webUrl: first.webUrl });
   apply(27);
-  assert.ok(el('.dm-ribbon-count'));
   assert.equal(el('.dm-directory-notice'), null);
   assert.equal(el('.dm-station-card .dm-station-name').textContent, 'Beta');
 });

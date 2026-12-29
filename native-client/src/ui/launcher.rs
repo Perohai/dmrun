@@ -1002,7 +1002,7 @@ impl LauncherState {
         self.poll_probes(config, &mut actions);
         self.flush_pending_banners(ctx);
         let locale = UiLocale::from_code(&config.locale);
-        let colors = ThemeColors::launcher(ctx.style().visuals.dark_mode);
+        let colors = ThemeColors::for_ctx(ctx);
         let stations = self.stations(config);
         let selected = self
             .selected_station_addr
@@ -1207,7 +1207,7 @@ impl LauncherState {
         l: UiLocale,
         actions: &mut Vec<LauncherAction>,
     ) {
-        let c = ThemeColors::launcher(ui.visuals().dark_mode);
+        let c = ThemeColors::from_visuals(ui.visuals());
         let compact = rect.width() < 780.;
         let p = ui.painter().clone();
         let x = rect.left() + inset;
@@ -1382,7 +1382,7 @@ impl LauncherState {
         actions: &mut Vec<LauncherAction>,
     ) {
         let dark = ui.visuals().dark_mode;
-        let c = ThemeColors::launcher(dark);
+        let c = ThemeColors::from_visuals(ui.visuals());
         let p = ui.painter().with_clip_rect(rect);
         let portrait = rect.height() > rect.width() * 0.70;
         let tightly = rect.height() < 400.;
@@ -1647,7 +1647,7 @@ impl LauncherState {
         selected: usize,
         l: UiLocale,
     ) {
-        let c = ThemeColors::launcher(ui.visuals().dark_mode);
+        let c = ThemeColors::from_visuals(ui.visuals());
         let p = ui.painter().clone();
         p.rect_filled(rect, 0., c.bg_canvas);
         p.hline(rect.x_range(), rect.top(), c.border_subtle_stroke());
@@ -1834,7 +1834,7 @@ impl LauncherState {
         now: f64,
         actions: &mut Vec<LauncherAction>,
     ) {
-        let c = ThemeColors::launcher(ui.visuals().dark_mode);
+        let c = ThemeColors::from_visuals(ui.visuals());
         ui.horizontal_wrapped(|ui| {
             ui.selectable_value(&mut self.directory_only, false, l.tr("我的收藏", "Saved"));
             ui.selectable_value(
@@ -1966,7 +1966,7 @@ impl LauncherState {
             l.tr("社区镜像", "Hub mirrors"),
             600.,
             |ui| {
-                let c = ThemeColors::launcher(ui.visuals().dark_mode);
+                let c = ThemeColors::from_visuals(ui.visuals());
                 ui.label(l.tr("镜像按以下顺序查询。", "Mirrors are queried in this order."));
                 let mut remove = None;
                 for (i, url) in config.directory_mirrors.iter().enumerate() {
@@ -2217,7 +2217,7 @@ impl LauncherState {
         now_s: f64,
         actions: &mut Vec<LauncherAction>,
     ) {
-        let c = ThemeColors::launcher(ui.visuals().dark_mode);
+        let c = ThemeColors::from_visuals(ui.visuals());
         let projects = self
             .detected_workspaces
             .get_or_insert_with(detect_local_workspaces);
@@ -2457,7 +2457,7 @@ impl LauncherState {
         now_s: f64,
         actions: &mut Vec<LauncherAction>,
     ) {
-        let c = ThemeColors::launcher(ui.visuals().dark_mode);
+        let c = ThemeColors::from_visuals(ui.visuals());
         ui.add_space(4.);
         if ui.button(l.tr("← 返回工坊", "← Back to Workshop")).clicked() {
             self.active_nav = NavSection::Atelier;
@@ -2740,7 +2740,7 @@ impl LauncherState {
         locale: UiLocale,
         actions: &mut Vec<LauncherAction>,
     ) {
-        let colors = crate::ui::theme::ThemeColors::launcher(ctx.style().visuals.dark_mode);
+        let colors = crate::ui::theme::ThemeColors::for_ctx(ctx);
         let closed = sheet(
             ctx,
             scrim_top,
@@ -2836,7 +2836,7 @@ impl LauncherState {
         locale: UiLocale,
         actions: &mut Vec<LauncherAction>,
     ) {
-        let colors = crate::ui::theme::ThemeColors::launcher(ctx.style().visuals.dark_mode);
+        let colors = crate::ui::theme::ThemeColors::for_ctx(ctx);
         let mut open = self.auth_modal_open;
         let is_legacy_server = self
             .auth_config
@@ -4234,7 +4234,7 @@ fn sheet(
     max_width: f32,
     body: impl FnOnce(&mut egui::Ui),
 ) -> bool {
-    let c = ThemeColors::launcher(ctx.style().visuals.dark_mode);
+    let c = ThemeColors::for_ctx(ctx);
     let screen = ctx.screen_rect();
     let bg_rect = Rect::from_min_max(Pos2::new(screen.left(), scrim_top), screen.max);
     let any_popup_open = ctx.memory(|m| m.any_popup_open());
@@ -4426,7 +4426,7 @@ fn icon_only_button(
     color: Color32,
     tooltip: &str,
 ) -> egui::Response {
-    let colors = crate::ui::theme::ThemeColors::launcher(ui.visuals().dark_mode);
+    let colors = crate::ui::theme::ThemeColors::from_visuals(ui.visuals());
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), egui::Sense::click());
     let bg = if resp.hovered() {
         colors.bg_hover
@@ -4524,7 +4524,7 @@ fn secondary_button(
     min_w: f32,
     height: f32,
 ) -> egui::Response {
-    let colors = crate::ui::theme::ThemeColors::launcher(ui.visuals().dark_mode);
+    let colors = crate::ui::theme::ThemeColors::from_visuals(ui.visuals());
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(min_w, height), egui::Sense::click());
     let fill = if resp.hovered() {
         colors.bg_hover

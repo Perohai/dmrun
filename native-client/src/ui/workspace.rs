@@ -969,7 +969,7 @@ impl WorkspaceState {
         now_ms: f64,
         time_ds: f64,
     ) -> (Vec<WorkspaceAction>, bool) {
-        let colors = ThemeColors::launcher(ctx.style().visuals.dark_mode);
+        let colors = ThemeColors::for_ctx(ctx);
         let mut actions = Vec::new();
         let mut animating = false;
 
@@ -1426,7 +1426,7 @@ impl WorkspaceState {
         webview: &WebViewHost,
         actions: &mut Vec<WorkspaceAction>,
     ) -> bool {
-        let colors = ThemeColors::launcher(ui.visuals().dark_mode);
+        let colors = ThemeColors::from_visuals(ui.visuals());
         let mut animating = false;
 
         // Spring-animated segmented tab pill header
@@ -1597,7 +1597,7 @@ impl WorkspaceState {
     }
 
     fn show_composer(&mut self, ui: &mut egui::Ui, actions: &mut Vec<WorkspaceAction>) {
-        let colors = ThemeColors::launcher(ui.visuals().dark_mode);
+        let colors = ThemeColors::from_visuals(ui.visuals());
         ui.separator();
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 4.;
@@ -1683,7 +1683,7 @@ impl WorkspaceState {
     }
 
     fn show_status_tab(&mut self, ui: &mut egui::Ui, actions: &mut Vec<WorkspaceAction>) {
-        let colors = ThemeColors::launcher(ui.visuals().dark_mode);
+        let colors = ThemeColors::from_visuals(ui.visuals());
         if self.stat_panels.is_empty() {
             ui.label(
                 egui::RichText::new(self.locale.tr(
@@ -1750,7 +1750,7 @@ impl WorkspaceState {
     }
 
     fn show_verbs_tab(&mut self, ui: &mut egui::Ui, actions: &mut Vec<WorkspaceAction>) {
-        let colors = ThemeColors::launcher(ui.visuals().dark_mode);
+        let colors = ThemeColors::from_visuals(ui.visuals());
         ui.horizontal(|ui| {
             super::draw_icon(ui, 16., VectorIcon::Search, colors.text_muted);
             ui.add(
@@ -1849,7 +1849,7 @@ impl WorkspaceState {
         gpu_info: &GpuBackendInfo,
         telemetry: &RenderTelemetry,
     ) {
-        let colors = ThemeColors::launcher(ui.visuals().dark_mode);
+        let colors = ThemeColors::from_visuals(ui.visuals());
         let ratio = if self.total_wire_bytes > 0 {
             self.total_inflated_bytes as f64 / self.total_wire_bytes as f64
         } else {
@@ -1943,7 +1943,7 @@ impl WorkspaceState {
         assets: &AssetManager,
         actions: &mut Vec<WorkspaceAction>,
     ) {
-        let colors = ThemeColors::launcher(ctx.style().visuals.dark_mode);
+        let colors = ThemeColors::for_ctx(ctx);
         let screen_rect = ctx.screen_rect();
         let (stage_rect, has_stage) = self.modal_stage_rect(ctx);
         let outer_cap = if has_stage {
@@ -2136,7 +2136,7 @@ impl WorkspaceState {
             return;
         };
         let mut finished = false;
-        let colors = ThemeColors::launcher(ctx.style().visuals.dark_mode);
+        let colors = ThemeColors::for_ctx(ctx);
         let (stage_rect, _) = self.modal_stage_rect(ctx);
         let prompt_w = 400.0_f32.min((stage_rect.width() - 24.0).max(200.0));
         let anchor_offset = stage_rect.center() - ctx.screen_rect().center();
@@ -2440,7 +2440,7 @@ fn draw_tgui_fallback(
             .and_then(|d| d.get("spawners"))
             .and_then(Value::as_array)
         {
-            let colors = ThemeColors::launcher(ui.visuals().dark_mode);
+            let colors = ThemeColors::from_visuals(ui.visuals());
             if spawners.is_empty() {
                 ui.label(
                     egui::RichText::new(locale.tr("当前暂无可用幽灵重生点", "No ghost spawners available."))
@@ -2653,7 +2653,7 @@ fn draw_tgui_summary_capped(
     value: &serde_json::Value,
     max_nodes: usize,
 ) -> TguiSummaryStats {
-    let colors = ThemeColors::launcher(ui.visuals().dark_mode);
+    let colors = ThemeColors::from_visuals(ui.visuals());
     let mut rendered = 0usize;
     let mut truncated = false;
     draw_tgui_summary_node(
@@ -2838,7 +2838,7 @@ fn draw_tgui_summary_node(
 
 fn draw_paper_sheet_fallback(ui: &mut egui::Ui, locale: UiLocale, data: &serde_json::Value) {
     use serde_json::Value;
-    let colors = ThemeColors::launcher(ui.visuals().dark_mode);
+    let colors = ThemeColors::from_visuals(ui.visuals());
     let mut rendered_any = false;
 
     if let Some(entries) = data.get("raw_text_input").and_then(Value::as_array) {
@@ -2963,7 +2963,7 @@ fn draw_basic_html_text(
     default_color: Option<Color32>,
 ) {
     let dark = ui.visuals().dark_mode;
-    let colors = ThemeColors::launcher(dark);
+    let colors = ThemeColors::from_visuals(ui.visuals());
     let segments = parse_chat_segments(html);
     let max_w = ui.available_width().max(80.0);
 
@@ -3054,7 +3054,7 @@ pub fn format_rtt_ms(rtt_ms: Option<f32>) -> String {
 }
 
 fn telemetry_pill(ui: &mut egui::Ui, label: &str, accent: Color32) {
-    let colors = ThemeColors::launcher(ui.visuals().dark_mode);
+    let colors = ThemeColors::from_visuals(ui.visuals());
     egui::Frame::NONE
         .fill(colors.bg_card)
         .stroke(Stroke::new(
@@ -4134,7 +4134,7 @@ impl ActiveDrag {
             self.preview = ghost_texture(ui.ctx(), &self.layers, assets, time_ds);
             self.asset_revision = Some(revision);
         }
-        let colors = ThemeColors::launcher(ui.visuals().dark_mode);
+        let colors = ThemeColors::from_visuals(ui.visuals());
         let painter = ui.ctx().layer_painter(egui::LayerId::new(
             egui::Order::Foreground,
             "station-drag-preview".into(),
@@ -4277,7 +4277,7 @@ pub(super) fn icon_chip(
     label: &str,
     active: bool,
 ) -> egui::Response {
-    let c = ThemeColors::launcher(ui.visuals().dark_mode);
+    let c = ThemeColors::from_visuals(ui.visuals());
     let (rect, r) = ui.allocate_exact_size(chip_size(ui, label), egui::Sense::click());
     let fill = if active {
         c.accent_violet
@@ -4350,7 +4350,7 @@ fn window_chip(ui: &mut egui::Ui, webview: &mut WebViewHost, id: &str, locale: U
     ui.painter().circle_filled(
         chip.rect.left_top() + egui::vec2(6., 6.),
         2.5,
-        ThemeColors::launcher(ui.visuals().dark_mode).status_online,
+        ThemeColors::from_visuals(ui.visuals()).status_online,
     );
     if chip.clicked() {
         webview.focus_window(id);
@@ -4789,7 +4789,7 @@ fn draw_segments(
     locale: UiLocale,
     actions: &mut Vec<WorkspaceAction>,
 ) {
-    let c = ThemeColors::launcher(ui.visuals().dark_mode);
+    let c = ThemeColors::from_visuals(ui.visuals());
     for line in segments.split_inclusive(|s| matches!(s, ChatSegment::Break | ChatSegment::Divider))
     {
         let structural = matches!(line.last(), Some(ChatSegment::Break | ChatSegment::Divider));
@@ -4938,7 +4938,7 @@ fn draw_inline(
         ChatSegment::Text(run) => {
             let size = run.size.unwrap_or(13) as f32;
             let mut rt = egui::RichText::new(&run.text).size(size).color(if cta {
-                ThemeColors::launcher(dark).text_primary
+                ThemeColors::from_visuals(ui.visuals()).text_primary
             } else {
                 run.resolve_color(dark)
             });
@@ -5004,7 +5004,7 @@ fn draw_inline(
                     ui.painter(),
                     rect.shrink(3.),
                     VectorIcon::OrbitMark,
-                    ThemeColors::launcher(dark).text_muted,
+                    ThemeColors::from_visuals(ui.visuals()).text_muted,
                 );
             }
             if !img.alt.is_empty() {

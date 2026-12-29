@@ -162,7 +162,7 @@ const app: DeskApp = {
   },
 };
 function styleField() {
-  const look = select([["default", t("styleDefault")], ["flat", t("styleFlat")]], desk ? "flat" : "default");
+  const look = select([["flat", t("styleFlat")], ["default", t("styleDefault")]], desk ? "flat" : "default");
   look.onchange = () => run(async () => {
     const next = look.value === "flat";
     let current = true;
@@ -372,6 +372,12 @@ if (embedded) {
     if (ntTheme) {
       themeMode = ntTheme;
       applyTheme();
+    }
+    if (m.style === "flat" || m.style === "default") {
+      const nextFlat = m.style === "flat";
+      if (nextFlat !== wantFlat) {
+        void setFlat(nextFlat).catch((e) => toast(String((e as Error)?.message ?? e), true));
+      }
     }
     const nl = parseLang(m.lang), nt = parseTool(m.tool), nv = parseView(m.view);
     const instHint = typeof m.instance === "string" ? m.instance.trim() : "";
@@ -663,6 +669,7 @@ async function boot(demo = location.protocol === "file:") {
   }
 }
 run(async () => {
-  if (!embedded && (q.get("style") || preference("style")) === "flat") await setFlat(true).catch((e) => toast(e.message, true));
+  const initialStyle = embedded ? q.get("style") : (q.get("style") || preference("style"));
+  if (initialStyle !== "default") await setFlat(true).catch((e) => toast(e.message, true));
   await boot();
 });

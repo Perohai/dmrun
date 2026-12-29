@@ -1038,7 +1038,7 @@ test('Web parity settings: UI scale, Fog of War, binary view, performance preset
   assert.equal(root.dataset.style, 'flat');
   assert.equal(window.localStorage.getItem('dmrun-themeStyle'), 'flat');
   assert.equal(window.localStorage.getItem('dmrun-web-launcher:themeStyle'), '"flat"');
-  for (const [key, value, style] of [['dmrun-themeStyle', 'neon', undefined], ['dmrun-web-launcher:themeStyle', '"flat"', 'flat'], ['dmrun-themeStyle', null, undefined]]) {
+  for (const [key, value, style] of [['dmrun-themeStyle', 'default', undefined], ['dmrun-web-launcher:themeStyle', '"flat"', 'flat'], ['dmrun-themeStyle', 'neon', 'flat'], ['dmrun-themeStyle', null, 'flat']]) {
     if (value === null) window.localStorage.removeItem(key);
     else window.localStorage.setItem(key, value);
     window.dispatchEvent(new window.StorageEvent('storage', { key, newValue: value }));

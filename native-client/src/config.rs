@@ -92,8 +92,8 @@ impl ThemeMode {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ThemeStyle {
-    #[default]
     Default,
+    #[default]
     Flat,
 }
 
@@ -107,8 +107,8 @@ impl ThemeStyle {
 
     pub fn from_value(value: &serde_json::Value) -> Self {
         match value.as_str() {
-            Some("flat") => Self::Flat,
-            _ => Self::Default,
+            Some("default") => Self::Default,
+            _ => Self::Flat,
         }
     }
 }
@@ -1356,11 +1356,11 @@ mod tests {
     #[test]
     fn theme_style_survives_old_and_unknown_config_values() {
         let old: AppConfig = serde_json::from_str(r#"{"theme_mode":"light"}"#).unwrap();
-        assert_eq!(old.theme_style, ThemeStyle::Default);
+        assert_eq!(old.theme_style, ThemeStyle::Flat);
         for raw in [serde_json::json!("glossy"), serde_json::json!(7), serde_json::json!(null)] {
             let cfg: AppConfig =
                 serde_json::from_value(serde_json::json!({"theme_style": raw, "player_name": "Ada"})).unwrap();
-            assert_eq!(cfg.theme_style, ThemeStyle::Default);
+            assert_eq!(cfg.theme_style, ThemeStyle::Flat);
             assert_eq!(cfg.player_name, "Ada");
         }
         for style in [ThemeStyle::Default, ThemeStyle::Flat] {

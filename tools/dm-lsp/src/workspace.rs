@@ -18,18 +18,46 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use url::Url;
 
-/// Canonicalize a path if it exists on disk, otherwise return an absolute path.
-pub fn normalize_path(path: &Path) -> PathBuf {
-    if let Ok(canon) = path.canonicalize() {
-        return canon;
+/// Strip Windows extended-length verbatim prefixes (`\\?\C:\...` -> `C:\...`,
+/// `\\?\UNC\server\share` -> `\\server\share`) and uppercase ASCII drive letters
+/// so paths from `fs::canonicalize` always match VS Code `file://` URIs.
+pub fn strip_windows_verbatim(raw: &str) -> String {
+    let stripped = if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        rest.to_owned()
+    } else {
+        raw.to_owned()
+    };
+    let bytes = stripped.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_lowercase() && bytes[1] == b':' {
+        let mut chars = stripped.chars();
+        if let Some(drive) = chars.next() {
+            return format!("{}{}", drive.to_ascii_uppercase(), chars.as_str());
+        }
     }
-    if path.is_absolute() {
+    stripped
+}
+
+/// Canonicalize a path if it exists on disk, otherwise return an absolute path.
+/// On Windows, strips `\\?\` verbatim prefixes and normalizes drive letter case.
+pub fn normalize_path(path: &Path) -> PathBuf {
+    let base = if let Ok(canon) = path.canonicalize() {
+        canon
+    } else if path.is_absolute() {
         path.to_path_buf()
     } else if let Ok(cwd) = std::env::current_dir() {
         cwd.join(path)
     } else {
         path.to_path_buf()
+    };
+    if let Some(s) = base.to_str() {
+        let clean = strip_windows_verbatim(s);
+        if clean != s {
+            return PathBuf::from(clean);
+        }
     }
+    base
 }
 
 /// Convert a filesystem path to a `file://` URI string.
@@ -108,6 +136,51 @@ pub fn discover_dme(root: &Path) -> Option<PathBuf> {
         }
     }
     None
+}
+
+/// Detect whether a `.dme` project is a TGStation / SS13-derived codebase that
+/// expects `-D CBT` ("Compile By Tool") during parsing and execution.
+pub fn detects_ss13_cbt(dme_path: &Path) -> bool {
+    const KNOWN_CBT_DMES: &[&str] = &[
+        "tgstation.dme",
+        "novasector.dme",
+        "monkestation.dme",
+        "beestation.dme",
+        "yogstation.dme",
+        "fulpstation.dme",
+        "skyrat.dme",
+        "shiptest.dme",
+        "tianguan13.dme",
+        "tg13.dme",
+    ];
+    if let Some(name) = dme_path.file_name().and_then(|s| s.to_str()) {
+        if KNOWN_CBT_DMES.iter().any(|k| name.eq_ignore_ascii_case(k)) {
+            return true;
+        }
+    }
+    let Some(dir) = dme_path.parent() else {
+        return false;
+    };
+    let probes = [
+        dme_path.to_path_buf(),
+        dir.join("code/_compile_options.dm"),
+        dir.join("code/__DEFINES/_compile_options.dm"),
+        dir.join("code/__DEFINES/compile_options.dm"),
+    ];
+    for probe in probes {
+        let Ok(bytes) = fs::read(&probe) else {
+            continue;
+        };
+        let slice = &bytes[..bytes.len().min(65_536)];
+        let text = String::from_utf8_lossy(slice);
+        if text.contains("defined(CBT)")
+            || text.contains("#ifndef CBT")
+            || text.contains("#ifdef CBT")
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// Read `"defines"` from `dmrun.json` alongside the `.dme` if present.
@@ -306,6 +379,10 @@ impl WorkspaceIndex {
             if seen_defs.insert(name.clone()) {
                 pp.define(&name, &val);
             }
+        }
+        if !seen_defs.contains("CBT") && detects_ss13_cbt(&dme_path) {
+            seen_defs.insert("CBT".to_owned());
+            pp.define("CBT", "");
         }
 
         let tree = dm::parser::parse(&ctx, dm::indents::IndentProcessor::new(&ctx, pp.by_ref()));
@@ -921,6 +998,15 @@ impl WorkspaceIndex {
         col0: u32,
         overlays: &HashMap<PathBuf, String>,
     ) -> Option<Value> {
+        // Check DMI resource literal (`'icons/foo.dmi'`) or `icon_state = "bar"` first.
+        if let Some(icon_md) = self.hover_icon_literal(path, line0, col0, overlays) {
+            return Some(json!({
+                "contents": {
+                    "kind": "markdown",
+                    "value": icon_md
+                }
+            }));
+        }
         let text = self.read_text(path, overlays)?;
         let line_str = text.lines().nth(line0 as usize)?;
         let (current_type, enclosing_proc) = self.enclosing_type_at(path, line0 + 1, &text);
@@ -1090,6 +1176,9 @@ impl WorkspaceIndex {
             ty.procs.len(),
             subtypes
         ));
+        if let Some(icon_md) = self.format_type_icon_markdown(ty) {
+            lines.push(icon_md);
+        }
         if let Some(doc) = self.doc_for_location(ty.location, overlays) {
             lines.push(doc);
         }
@@ -1169,6 +1258,14 @@ impl WorkspaceIndex {
         lines.join("\n\n")
     }
 
+    pub(crate) fn doc_for_location_pub(
+        &self,
+        loc: Location,
+        overlays: &HashMap<PathBuf, String>,
+    ) -> Option<String> {
+        self.doc_for_location(loc, overlays)
+    }
+
     fn doc_for_location(
         &self,
         loc: Location,
@@ -1193,6 +1290,9 @@ impl WorkspaceIndex {
         col0: u32,
         overlays: &HashMap<PathBuf, String>,
     ) -> Value {
+        if let Some(icon_items) = self.complete_icon_or_state(path, line0, col0, overlays) {
+            return icon_items;
+        }
         let Some(text) = self.read_text(path, overlays) else {
             return json!([]);
         };
@@ -1433,7 +1533,7 @@ impl WorkspaceIndex {
 
     /// Resolve the DM `TypeRef` of a receiver expression like `world`, `src`,
     /// `usr`, `C`, or `old.loc`.
-    fn resolve_receiver_type<'a>(
+    pub(crate) fn resolve_receiver_type<'a>(
         &'a self,
         receiver: &str,
         current_type: &str,
@@ -1453,7 +1553,7 @@ impl WorkspaceIndex {
         Some(cur)
     }
 
-    fn resolve_ident_type<'a>(
+    pub(crate) fn resolve_ident_type<'a>(
         &'a self,
         ident: &str,
         current_type: &str,
@@ -1793,21 +1893,21 @@ fn inspect_block(
 }
 
 #[derive(Debug, PartialEq, Eq)]
-enum CursorTarget {
+pub(crate) enum CursorTarget {
     Path { prefix: String, full: String },
     Member { receiver: String, member: String },
     Ident(String),
 }
 
-fn is_ident_byte(b: u8) -> bool {
+pub(crate) fn is_ident_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
 
-fn is_path_byte(b: u8) -> bool {
+pub(crate) fn is_path_byte(b: u8) -> bool {
     is_ident_byte(b) || b == b'/'
 }
 
-fn char_col_to_byte(line: &str, col_utf16_or_char: usize) -> usize {
+pub(crate) fn char_col_to_byte(line: &str, col_utf16_or_char: usize) -> usize {
     let mut cur = 0usize;
     for (byte_idx, ch) in line.char_indices() {
         if cur >= col_utf16_or_char {
@@ -1818,7 +1918,7 @@ fn char_col_to_byte(line: &str, col_utf16_or_char: usize) -> usize {
     line.len()
 }
 
-fn analyze_cursor(line: &str, col: usize) -> Option<CursorTarget> {
+pub(crate) fn analyze_cursor(line: &str, col: usize) -> Option<CursorTarget> {
     let bytes = line.as_bytes();
     if bytes.is_empty() {
         return None;
@@ -2021,7 +2121,7 @@ fn extract_preceding_comment(text: &str, line_1based: u32) -> Option<String> {
     }
 }
 
-fn normalize_dm_path(raw: &str, current_type: &str) -> String {
+pub(crate) fn normalize_dm_path(raw: &str, current_type: &str) -> String {
     let cleaned = raw.trim().trim_end_matches('/');
     if cleaned.starts_with('/') {
         cleaned.to_owned()
@@ -2032,7 +2132,7 @@ fn normalize_dm_path(raw: &str, current_type: &str) -> String {
     }
 }
 
-fn split_member_path(path: &str) -> Option<(&str, &str, &str)> {
+pub(crate) fn split_member_path(path: &str) -> Option<(&str, &str, &str)> {
     for marker in ["/proc/", "/verb/", "/var/"] {
         if let Some((owner, rest)) = path.rsplit_once(marker) {
             let name = rest.rsplit('/').next().unwrap_or(rest);
@@ -2053,7 +2153,7 @@ fn split_trailing_marker(base: &str) -> Option<(&str, &str)> {
     None
 }
 
-fn matches_prefix(name: &str, prefix_lc: &str) -> bool {
+pub(crate) fn matches_prefix(name: &str, prefix_lc: &str) -> bool {
     prefix_lc.is_empty() || name.to_ascii_lowercase().starts_with(prefix_lc)
 }
 
@@ -2270,5 +2370,63 @@ mod tests {
         assert!(names.contains(&"k"), "locals: {names:?}");
         assert!(!names.contains(&dm::ast::LOOP_VALUE), "leaked LOOP_VALUE: {names:?}");
         assert!(!names.contains(&dm::ast::LOOP_KEY), "leaked LOOP_KEY: {names:?}");
+    }
+
+    #[test]
+    fn strip_windows_verbatim_handles_drive_and_unc_paths() {
+        assert_eq!(
+            strip_windows_verbatim(r"\\?\C:\Users\dev\tgstation\world.dme"),
+            r"C:\Users\dev\tgstation\world.dme"
+        );
+        assert_eq!(
+            strip_windows_verbatim(r"\\?\c:\Users\dev\world.dme"),
+            r"C:\Users\dev\world.dme"
+        );
+        assert_eq!(
+            strip_windows_verbatim(r"c:\proj\hello.dm"),
+            r"C:\proj\hello.dm"
+        );
+        assert_eq!(
+            strip_windows_verbatim(r"\\?\UNC\server\share\code.dm"),
+            r"\\server\share\code.dm"
+        );
+        assert_eq!(
+            strip_windows_verbatim("/home/dev/ss13/world.dme"),
+            "/home/dev/ss13/world.dme"
+        );
+    }
+
+    #[test]
+    fn detects_ss13_cbt_for_tg_and_custom_guards() {
+        let base = std::env::temp_dir().join(format!(
+            "dmrun_cbt_detect_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let plain_dir = base.join("plain");
+        let tg_dir = base.join("tg");
+        let custom_dir = base.join("custom");
+        std::fs::create_dir_all(&plain_dir).unwrap();
+        std::fs::create_dir_all(&tg_dir).unwrap();
+        std::fs::create_dir_all(custom_dir.join("code")).unwrap();
+
+        let plain_dme = plain_dir.join("hello.dme");
+        std::fs::write(&plain_dme, "#include \"world.dm\"\n").unwrap();
+        assert!(!detects_ss13_cbt(&plain_dme));
+
+        let tg_dme = tg_dir.join("tgstation.dme");
+        std::fs::write(&tg_dme, "// tg\n").unwrap();
+        assert!(detects_ss13_cbt(&tg_dme));
+
+        let custom_dme = custom_dir.join("my_server.dme");
+        std::fs::write(&custom_dme, "// custom\n").unwrap();
+        std::fs::write(
+            custom_dir.join("code").join("_compile_options.dm"),
+            "#ifndef CBT\n#error Compile with tools/build\n#endif\n",
+        )
+        .unwrap();
+        assert!(detects_ss13_cbt(&custom_dme));
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

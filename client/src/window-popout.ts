@@ -240,6 +240,7 @@ export interface PopOutSession {
   setTitle(title: string): void;
   setLabels(labels: PopOutLabels): void;
   setTheme(theme: string | null | undefined): void;
+  setStyle(style: string | null | undefined): void;
   postToFrame(msg: unknown): void;
   loadDocument(opts: PopOutLoadOptions): HTMLIFrameElement;
   getBounds(): PopOutBounds;
@@ -254,6 +255,7 @@ export interface OpenPopOutOptions {
   title: string;
   preferredSize?: { width?: number; height?: number };
   theme?: string | null;
+  style?: string | null;
   labels: PopOutLabels;
   onFrameMessage: (data: unknown) => void;
   onResize: (bounds: PopOutBounds) => void;
@@ -290,6 +292,43 @@ const POPOUT_STYLE = `
   --pop-muted: #526074;
   --pop-line: #cdd6e3;
   --pop-accent: #175bb4;
+}
+:root[data-style="flat"] {
+  color-scheme: dark;
+  --pop-bg: #181818;
+  --pop-bar: #181818;
+  --pop-btn: #4c4c4c;
+  --pop-btn-hover: #585858;
+  --pop-fg: #ffffff;
+  --pop-muted: #c2c2c2;
+  --pop-line: #3e3e3e;
+  --pop-accent: #6fa0ff;
+}
+:root[data-style="flat"][data-theme="light"] {
+  color-scheme: light;
+  --pop-bg: #dedede;
+  --pop-bar: #cbcbcb;
+  --pop-btn: #cdcdcd;
+  --pop-btn-hover: #bdbdbd;
+  --pop-fg: #141414;
+  --pop-muted: #3a3a3a;
+  --pop-line: #b5b5b5;
+  --pop-accent: #2459bd;
+}
+:root[data-style="flat"] html,
+:root[data-style="flat"] body {
+  font-family: "Inter", system-ui, "Noto Sans SC", "PingFang SC", "Microsoft YaHei", sans-serif;
+}
+:root[data-style="flat"] .dmrun-popout-title {
+  font-weight: 500;
+}
+:root[data-style="flat"] .dmrun-popout-dock {
+  border: 0;
+  border-radius: 4px;
+  font-family: inherit;
+}
+:root[data-style="flat"] .dmrun-popout-dock:hover {
+  border-color: transparent;
 }
 *, *::before, *::after { box-sizing: border-box; }
 html, body {
@@ -431,7 +470,15 @@ export function openPopOutWindow(options: OpenPopOutOptions): PopOutSession | nu
       delete doc.documentElement.dataset.theme;
     }
   };
+  const applyStyle = (nextStyle: string | null | undefined) => {
+    if (nextStyle === 'flat') {
+      doc.documentElement.dataset.style = 'flat';
+    } else {
+      delete doc.documentElement.dataset.style;
+    }
+  };
   applyTheme(options.theme);
+  applyStyle(options.style);
   doc.title = currentTitle;
 
   const bar = doc.createElement('div');
@@ -570,6 +617,10 @@ export function openPopOutWindow(options: OpenPopOutOptions): PopOutSession | nu
     setTheme(theme: string | null | undefined) {
       if (settled || popup!.closed) return;
       try { applyTheme(theme); } catch { /* ignore */ }
+    },
+    setStyle(nextStyle: string | null | undefined) {
+      if (settled || popup!.closed) return;
+      try { applyStyle(nextStyle); } catch { /* ignore */ }
     },
     postToFrame(msg: unknown) {
       if (settled || popup!.closed) return;

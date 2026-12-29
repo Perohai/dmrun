@@ -39,17 +39,23 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: VectorIcon, color: Color3
 
     match icon {
         VectorIcon::OrbitMark => {
-            // Two offset orbital trails around a compact central body.
-            let rotate = egui::emath::Rot2::from_angle(-0.53);
-            painter.circle_filled(c, s * 0.4, color);
-            let points = (0..=64)
-                .map(|i| {
-                    let a = i as f32 * std::f32::consts::TAU / 64.;
-                    c + rotate * Vec2::new(a.cos(), a.sin() * 0.36) * s
-                })
-                .collect();
-            painter.add(egui::Shape::line(points, stroke));
-            painter.circle_filled(c + rotate * Vec2::new(0.68, -0.55) * s, s * 0.105, color);
+            // Flat geometric D + Play brand mark matching DMRun's canonical icon.
+            let mut d_pts = Vec::with_capacity(28);
+            d_pts.push(c + Vec2::new(-0.72, -0.78) * s);
+            d_pts.push(c + Vec2::new(-0.04, -0.78) * s);
+            for i in 0..=24 {
+                let a = -std::f32::consts::FRAC_PI_2
+                    + (i as f32 / 24.0) * std::f32::consts::PI;
+                d_pts.push(c + Vec2::new(-0.04 + a.cos() * 0.78, a.sin() * 0.78) * s);
+            }
+            d_pts.push(c + Vec2::new(-0.72, 0.78) * s);
+            painter.add(egui::Shape::closed_line(d_pts, stroke));
+            let play = vec![
+                c + Vec2::new(-0.24, -0.36) * s,
+                c + Vec2::new(0.36, 0.0) * s,
+                c + Vec2::new(-0.24, 0.36) * s,
+            ];
+            painter.add(egui::Shape::convex_polygon(play, color, Stroke::NONE));
         }
         VectorIcon::Sun => {
             painter.circle_stroke(c, s * 0.44, stroke);

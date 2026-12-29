@@ -606,3 +606,539 @@ fn multi_file_fixture_macros_vars_and_live_diagnostics() {
 
     client.shutdown_and_exit();
 }
+
+#[test]
+fn advanced_lsp_dmi_object_tree_and_dmm_end_to_end() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+
+    // 1. Create a real BYOND DMI file with 2 states ("wrench" and "crowbar") using dmrun-atelier.
+    let icons_dir = root.join("icons");
+    fs::create_dir_all(&icons_dir).unwrap();
+    let tools_dmi = icons_dir.join("tools.dmi");
+    let states = vec![
+        dmrun_atelier::DmiStateDto {
+            name: "wrench".to_owned(),
+            dirs: 1,
+            frames: 1,
+            delays: vec![1.0],
+            rewind: false,
+            loop_count: 0,
+            movement: false,
+            hotspot: None,
+            first_slot: 0,
+        },
+        dmrun_atelier::DmiStateDto {
+            name: "crowbar".to_owned(),
+            dirs: 4,
+            frames: 1,
+            delays: vec![1.0],
+            rewind: false,
+            loop_count: 0,
+            movement: false,
+            hotspot: None,
+            first_slot: 1,
+        },
+    ];
+    // 5 slots -> 3x2 sheet of 16x16 = 48x32 RGBA
+    let mut rgba = vec![0u8; 48 * 32 * 4];
+    for px in rgba.chunks_exact_mut(4) {
+        px.copy_from_slice(&[245, 158, 11, 255]);
+    }
+    let dmi_bytes = dmrun_atelier::write_dmi_bytes(16, 16, &states, &rgba, 48, 32).unwrap();
+    fs::write(&tools_dmi, dmi_bytes).unwrap();
+
+    // 2. Create a minimal TGM `.dmm` map.
+    let map_dmm = root.join("station.dmm");
+    fs::write(
+        &map_dmm,
+        r#""a" = (
+/obj/tool/wrench{name = "Golden Wrench"},
+/turf/simulated/floor,
+/area/station)
+(1,1,1) = {"
+aa
+aa
+"}
+"#,
+    )
+    .unwrap();
+
+    // 3. Create DM files exercising inheritance, overrides, signatures, DMI hover/validation, rename.
+    let dme = root.join("test.dme");
+    let main_dm = root.join("main.dm");
+    fs::write(&dme, "#include \"main.dm\"\n").unwrap();
+    let dm_src = r#"#define BONUS_DMG(x, y) ((x) + (y))
+
+/obj/tool
+	icon = 'icons/tools.dmi'
+	icon_state = "wrench"
+	var/power = 10
+	proc/strike(target, amount = 5)
+		return amount + power
+
+/obj/tool/wrench
+	icon_state = "wrench"
+	strike(target, amount = 5)
+		var/obj/tool/T = src
+		return ..() + BONUS_DMG(T.power, amount)
+
+/obj/tool/broken_sprite
+	icon_state = "missing_state"
+
+/proc/use_tool(var/obj/tool/W)
+	return W.strike(null, 42)
+"#;
+    fs::write(&main_dm, dm_src).unwrap();
+
+    let mut client = LspClient::spawn();
+    let init = client.request(
+        "initialize",
+        json!({
+            "processId": std::process::id(),
+            "rootUri": path_to_uri(root).unwrap(),
+            "capabilities": {}
+        }),
+    );
+    assert_eq!(init.pointer("/capabilities/referencesProvider"), Some(&json!(true)));
+    assert_eq!(init.pointer("/capabilities/implementationProvider"), Some(&json!(true)));
+    assert_eq!(init.pointer("/capabilities/typeDefinitionProvider"), Some(&json!(true)));
+    assert!(init.pointer("/capabilities/signatureHelpProvider").is_some());
+    assert!(init.pointer("/capabilities/renameProvider").is_some());
+    assert!(init.pointer("/capabilities/semanticTokensProvider").is_some());
+    assert!(init.pointer("/capabilities/codeLensProvider").is_some());
+    assert!(init.pointer("/capabilities/documentLinkProvider").is_some());
+    client.notify("initialized", json!({}));
+
+    let main_uri = path_to_uri(&main_dm).unwrap();
+    client.notify(
+        "textDocument/didOpen",
+        json!({
+            "textDocument": {
+                "uri": main_uri,
+                "languageId": "dm",
+                "version": 1,
+                "text": dm_src
+            }
+        }),
+    );
+
+    // DMI icon_state validation warning should catch `icon_state = "missing_state"`!
+    let diags = client.wait_for_diagnostics_for(&main_dm);
+    assert!(
+        diags.iter().any(|d| {
+            d["source"] == json!("dmrun-dmi")
+                && d["message"]
+                    .as_str()
+                    .is_some_and(|m| m.contains("missing_state"))
+        }),
+        "expected dmrun-dmi warning for unknown icon_state, got {diags:?}"
+    );
+
+    // References on `strike`
+    let refs = client.request(
+        "textDocument/references",
+        json!({
+            "textDocument": { "uri": main_uri },
+            "position": { "line": 6, "character": 8 },
+            "context": { "includeDeclaration": true }
+        }),
+    );
+    assert!(
+        refs.as_array().unwrap().len() >= 3,
+        "expected >= 3 references to strike, got {refs}"
+    );
+
+    // Implementations (subtypes of `/obj/tool` and overrides of `strike`)
+    let impl_types = client.request(
+        "textDocument/implementation",
+        json!({
+            "textDocument": { "uri": main_uri },
+            "position": { "line": 2, "character": 6 }
+        }),
+    );
+    assert!(
+        impl_types.as_array().unwrap().len() >= 2,
+        "expected >= 2 subtypes of /obj/tool, got {impl_types}"
+    );
+
+    // Signature help inside `W.strike(null, 42)` (at arg index 1)
+    let call_line = dm_src.lines().position(|l| l.contains("W.strike(null, 42)")).unwrap();
+    let call_col = dm_src.lines().nth(call_line).unwrap().find("42").unwrap();
+    let sig = client.request(
+        "textDocument/signatureHelp",
+        json!({
+            "textDocument": { "uri": main_uri },
+            "position": { "line": call_line, "character": call_col }
+        }),
+    );
+    assert_eq!(sig["activeParameter"], json!(1), "expected activeParameter=1: {sig}");
+    assert!(
+        sig["signatures"][0]["label"]
+            .as_str()
+            .unwrap()
+            .contains("strike"),
+        "expected strike signature: {sig}"
+    );
+
+    // Hover on `/obj/tool/wrench` should embed base64 PNG preview!
+    let wrench_line = dm_src.lines().position(|l| l == "/obj/tool/wrench").unwrap();
+    let hover = client.request(
+        "textDocument/hover",
+        json!({
+            "textDocument": { "uri": main_uri },
+            "position": { "line": wrench_line, "character": 12 }
+        }),
+    );
+    let hover_md = hover.pointer("/contents/value").and_then(Value::as_str).unwrap();
+    assert!(
+        hover_md.contains("data:image/png;base64,"),
+        "expected inline DMI preview in hover markdown: {hover_md}"
+    );
+
+    // Completion inside `icon_state = "wr|` should suggest `wrench`!
+    let icon_state_line = dm_src
+        .lines()
+        .position(|l| l.trim() == r#"icon_state = "wrench""#)
+        .unwrap();
+    let icon_state_col = dm_src.lines().nth(icon_state_line).unwrap().find("wrench").unwrap() + 2;
+    let comp = client.request(
+        "textDocument/completion",
+        json!({
+            "textDocument": { "uri": main_uri },
+            "position": { "line": icon_state_line, "character": icon_state_col }
+        }),
+    );
+    assert!(
+        comp.as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["label"] == json!("wrench")),
+        "expected icon_state completion 'wrench', got {comp}"
+    );
+
+    // Semantic tokens, CodeLens, DocumentLinks
+    let sem = client.request(
+        "textDocument/semanticTokens/full",
+        json!({ "textDocument": { "uri": main_uri } }),
+    );
+    assert!(sem["data"].as_array().unwrap().len() >= 15);
+
+    let lenses = client.request(
+        "textDocument/codeLens",
+        json!({ "textDocument": { "uri": main_uri } }),
+    );
+    assert!(
+        lenses
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|l| l.pointer("/command/title").and_then(Value::as_str).is_some_and(|t| t.contains("subtype"))),
+        "expected subtype CodeLens, got {lenses}"
+    );
+
+    let links = client.request(
+        "textDocument/documentLink",
+        json!({ "textDocument": { "uri": main_uri } }),
+    );
+    assert!(
+        links
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|l| l["target"].as_str().is_some_and(|u| u.ends_with("tools.dmi"))),
+        "expected documentLink to tools.dmi, got {links}"
+    );
+
+    // Rename `BONUS_DMG` -> `EXTRA_DMG`
+    let rename_edit = client.request(
+        "textDocument/rename",
+        json!({
+            "textDocument": { "uri": main_uri },
+            "position": { "line": 0, "character": 10 },
+            "newName": "EXTRA_DMG"
+        }),
+    );
+    let edits = rename_edit["changes"][&main_uri].as_array().unwrap();
+    assert_eq!(edits.len(), 2, "expected 2 rename edits for BONUS_DMG: {rename_edit}");
+
+    // Object Tree RPC
+    let tree_root = client.request(
+        "dmrun/objectTree",
+        json!({ "path": "", "includeBuiltins": false }),
+    );
+    assert!(
+        tree_root
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|n| n["label"] == json!("obj") || n["label"] == json!("Macros (#define)")),
+        "expected object tree root nodes, got {tree_root}"
+    );
+    let tool_children = client.request(
+        "dmrun/objectTree",
+        json!({ "path": "/obj/tool", "includeBuiltins": false }),
+    );
+    assert!(
+        tool_children
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|n| n["label"] == json!("wrench") && n["kind"] == json!("type")),
+        "expected /obj/tool/wrench in objectTree children, got {tool_children}"
+    );
+
+    // DMI inspect + create + save RPC
+    let inspected = client.request(
+        "dmrun/dmi/inspect",
+        json!({ "path": tools_dmi.display().to_string() }),
+    );
+    assert_eq!(inspected["meta"]["width"], json!(16));
+    assert_eq!(inspected["meta"]["states"].as_array().unwrap().len(), 2);
+    assert!(!inspected["png_base64"].as_str().unwrap().is_empty());
+
+    let new_dmi = icons_dir.join("created.dmi");
+    let created = client.request(
+        "dmrun/dmi/create",
+        json!({
+            "path": new_dmi.display().to_string(),
+            "width": 32,
+            "height": 32,
+            "initial_state": "default",
+            "dirs": 4,
+            "frames": 2
+        }),
+    );
+    assert_eq!(created["width"], json!(32));
+    assert!(new_dmi.is_file());
+
+    // DMM summary, tile, and search RPC
+    let summary = client.request(
+        "dmrun/dmm/summary",
+        json!({ "path": map_dmm.display().to_string(), "z": 1 }),
+    );
+    assert_eq!(summary["width"], json!(2));
+    assert_eq!(summary["height"], json!(2));
+    assert!(!summary["minimap_png_base64"].as_str().unwrap().is_empty());
+
+    let tile = client.request(
+        "dmrun/dmm/tile",
+        json!({ "path": map_dmm.display().to_string(), "x": 1, "y": 1, "z": 1 }),
+    );
+    assert!(tile["prefabs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|p| p["path"] == json!("/obj/tool/wrench")));
+
+    let search = client.request(
+        "dmrun/dmm/search",
+        json!({ "path": map_dmm.display().to_string(), "query": "wrench" }),
+    );
+    assert_eq!(search["total_matches"], json!(4));
+
+    client.shutdown_and_exit();
+}
+
+#[test]
+fn engine_source_peek_hover_and_goto_definition() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let dme = root.join("peek.dme");
+    let main_dm = root.join("main.dm");
+    fs::write(&dme, "#include \"main.dm\"\n").unwrap();
+    let dm_src = r##"/proc/demo(var/atom/A, var/icon/I)
+	animate(A, alpha = 128, time = 5)
+	var/j = json_encode(list("a" = 1))
+	var/v = view(7, A)
+	I.Blend("#ff0000", ICON_ADD)
+	world.Export("byond://127.0.0.1:1337")
+	var/x = A.overlays
+	call_ext("rust_g", "http_request_fire_and_forget")("GET", "https://example.com")
+	var/matrix/M = matrix()
+	return M
+"##;
+    fs::write(&main_dm, dm_src).unwrap();
+
+    let mut client = LspClient::spawn();
+    client.request(
+        "initialize",
+        json!({
+            "processId": std::process::id(),
+            "rootUri": path_to_uri(root).unwrap(),
+            "initializationOptions": {
+                "engineSourcePeek": "hoverAndGoto",
+                "locale": "zh-cn"
+            },
+            "capabilities": {}
+        }),
+    );
+    client.notify("initialized", json!({}));
+
+    let uri = path_to_uri(&main_dm).unwrap();
+    client.notify(
+        "textDocument/didOpen",
+        json!({
+            "textDocument": {
+                "uri": uri,
+                "languageId": "dm",
+                "version": 1,
+                "text": dm_src
+            }
+        }),
+    );
+    let _ = client.wait_for_diagnostics_for(&main_dm);
+
+    // 1. Hover & F12 on `animate` -> should unwrap dispatch to `fn native_animate` in `appearance.rs`!
+    let hover_anim = client.request(
+        "textDocument/hover",
+        json!({ "textDocument": { "uri": uri }, "position": { "line": 1, "character": 3 } }),
+    );
+    let anim_md = hover_anim.pointer("/contents/value").and_then(Value::as_str).unwrap();
+    assert!(
+        anim_md.contains("DMRun 引擎源码实现") && anim_md.contains("```rust") && anim_md.contains("native_animate"),
+        "expected Rust native_animate preview in hover: {anim_md}"
+    );
+    let def_anim = client.request(
+        "textDocument/definition",
+        json!({ "textDocument": { "uri": uri }, "position": { "line": 1, "character": 3 } }),
+    );
+    assert!(
+        def_anim["uri"].as_str().unwrap().ends_with("appearance.rs"),
+        "expected F12 on animate to jump to appearance.rs, got {def_anim}"
+    );
+
+    // 2. Hover & F12 on `json_encode`
+    let hover_json = client.request(
+        "textDocument/hover",
+        json!({ "textDocument": { "uri": uri }, "position": { "line": 2, "character": 12 } }),
+    );
+    let json_md = hover_json.pointer("/contents/value").and_then(Value::as_str).unwrap();
+    assert!(
+        json_md.contains("```rust") && json_md.contains("encoding.rs"),
+        "expected Rust encoding.rs preview for json_encode: {json_md}"
+    );
+
+    // 3. Hover on `view` -> movement.rs
+    let hover_view = client.request(
+        "textDocument/hover",
+        json!({ "textDocument": { "uri": uri }, "position": { "line": 3, "character": 11 } }),
+    );
+    let view_md = hover_view.pointer("/contents/value").and_then(Value::as_str).unwrap();
+    assert!(
+        view_md.contains("```rust") && view_md.contains("movement.rs"),
+        "expected Rust movement.rs preview for view: {view_md}"
+    );
+
+    // 4. Hover on `world.Export` -> Rust world_export implementation!
+    let hover_export = client.request(
+        "textDocument/hover",
+        json!({ "textDocument": { "uri": uri }, "position": { "line": 5, "character": 9 } }),
+    );
+    let export_md = hover_export.pointer("/contents/value").and_then(Value::as_str).unwrap();
+    assert!(
+        export_md.contains("```rust"),
+        "expected Rust preview for world.Export: {export_md}"
+    );
+
+    // 5. Hover on `A.overlays` -> appearance.rs / objects.rs handler
+    let hover_ov = client.request(
+        "textDocument/hover",
+        json!({ "textDocument": { "uri": uri }, "position": { "line": 6, "character": 13 } }),
+    );
+    let ov_md = hover_ov.pointer("/contents/value").and_then(Value::as_str).unwrap();
+    assert!(
+        ov_md.contains("```rust"),
+        "expected Rust preview for A.overlays: {ov_md}"
+    );
+
+    // 6. Hover & F12 on `"http_request_fire_and_forget"` (rust_g!)
+    let rustg_col = dm_src.lines().nth(7).unwrap().find("http_request_fire_and_forget").unwrap() + 4;
+    let hover_rustg = client.request(
+        "textDocument/hover",
+        json!({ "textDocument": { "uri": uri }, "position": { "line": 7, "character": rustg_col } }),
+    );
+    let rustg_md = hover_rustg.pointer("/contents/value").and_then(Value::as_str).unwrap();
+    assert!(
+        rustg_md.contains("rust_g::http_request_fire_and_forget") && rustg_md.contains("```rust"),
+        "expected rust_g preview for http_request_fire_and_forget: {rustg_md}"
+    );
+    let def_rustg = client.request(
+        "textDocument/definition",
+        json!({ "textDocument": { "uri": uri }, "position": { "line": 7, "character": rustg_col } }),
+    );
+    assert!(
+        def_rustg["uri"].as_str().unwrap().contains("rust"),
+        "expected F12 on http_request_fire_and_forget to jump to rust_g source, got {def_rustg}"
+    );
+
+    client.shutdown_and_exit();
+}
+
+#[test]
+fn dmm_full_icon_scene_and_dmi_bundles_end_to_end() {
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let hello_dir = repo_root.join("examples/hello");
+    let dmm_path = hello_dir.join("maps/hello.dmm");
+    assert!(dmm_path.is_file(), "missing {}", dmm_path.display());
+
+    let mut client = LspClient::spawn();
+    let root_uri = path_to_uri(&hello_dir).unwrap();
+    let _init = client.request(
+        "initialize",
+        json!({
+            "processId": null,
+            "rootUri": root_uri,
+            "capabilities": {}
+        }),
+    );
+    client.notify("initialized", json!({}));
+
+    let scene = client.request(
+        "dmrun/dmm/scene",
+        json!({ "path": dmm_path.to_string_lossy(), "z": 1 }),
+    );
+    let width = scene["width"].as_u64().unwrap();
+    let height = scene["height"].as_u64().unwrap();
+    assert!(width >= 1 && height >= 1, "invalid scene dims: {scene}");
+    assert_eq!(
+        scene["grid"].as_array().unwrap().len(),
+        (width * height) as usize,
+        "grid length must equal width * height"
+    );
+    let keys = scene["keys"].as_array().unwrap();
+    assert!(!keys.is_empty(), "expected non-empty scene keys");
+    let dmi_paths: Vec<String> = scene["dmi_paths"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str().map(str::to_owned))
+        .collect();
+    assert!(
+        !dmi_paths.is_empty(),
+        "expected resolved .dmi sprite paths from hello.dme ObjectTree, got: {scene}"
+    );
+    assert!(
+        scene["resolved_types"].as_u64().unwrap() > 0,
+        "expected resolved_types > 0, got: {scene}"
+    );
+
+    // Fetch DMI bundles via dmrun/dmi/bundles and verify PNG + metadata decoded cleanly.
+    let bundles_res = client.request(
+        "dmrun/dmi/bundles",
+        json!({
+            "assetRoot": scene["asset_root"].as_str().unwrap(),
+            "paths": dmi_paths
+        }),
+    );
+    let bundles = bundles_res["bundles"].as_array().unwrap();
+    assert_eq!(bundles.len(), dmi_paths.len());
+    assert!(
+        bundles.iter().all(|b| b["ok"] == json!(true)
+            && b["png_base64"].as_str().is_some_and(|s| s.len() > 20)
+            && b["meta"]["states"].as_array().is_some_and(|st| !st.is_empty())),
+        "expected all DMI bundles to load cleanly: {bundles_res}"
+    );
+
+    client.shutdown_and_exit();
+}

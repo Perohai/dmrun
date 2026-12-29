@@ -1,9 +1,24 @@
 {
   "name": "vscode-dmrun",
-  "displayName": "DMRun — DreamMaker (DM) Language, Debugger & Studio",
-  "description": "Zero-bloat DreamMaker (DM/BYOND) IDE support powered by dmrun-lsp, dmrun-dap, hot reload, BYOND 516 diff lab, and DMRun Studio.",
+  "displayName": "%ext.displayName%",
+  "description": "%ext.description%",
   "version": "0.1.0",
-  "publisher": "dmrun",
+  "publisher": "DMRun",
+  "icon": "media/dmrun-icon.png",
+  "galleryBanner": {
+    "color": "#181818",
+    "theme": "dark"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/sernseek/dmrun.git",
+    "directory": "tools/vscode-dmrun"
+  },
+  "homepage": "https://github.com/sernseek/dmrun#readme",
+  "bugs": {
+    "url": "https://github.com/sernseek/dmrun/issues"
+  },
+  "qna": "marketplace",
   "license": "MIT",
   "engines": {
     "vscode": "^1.85.0"
@@ -20,6 +35,8 @@
     "ss13",
     "dreammaker",
     "dmrun",
+    "dmi",
+    "dmm",
     "lsp",
     "dap"
   ],
@@ -27,18 +44,34 @@
     "onLanguage:dm",
     "onDebugResolve:dmrun",
     "onDebugInitialConfigurations",
+    "onCustomEditor:dmrun.dmiEditor",
+    "onCustomEditor:dmrun.dmmViewer",
+    "onView:dmrun.controlCenter",
+    "onView:dmrun.objectTree",
+    "onView:dmrun.assets",
     "workspaceContains:**/*.dme",
     "workspaceContains:**/*.dm",
+    "workspaceContains:**/*.dmi",
+    "workspaceContains:**/*.dmm",
     "onCommand:dmrun.openStudio",
     "onCommand:dmrun.hotReload",
-    "onCommand:dmrun.diffSelectionVsByond",
     "onCommand:dmrun.runWorld",
-    "onCommand:dmrun.restartLsp"
+    "onCommand:dmrun.debugWorld",
+    "onCommand:dmrun.selectDme",
+    "onCommand:dmrun.openSettings",
+    "onCommand:dmrun.restartLsp",
+    "onCommand:dmrun.createDmi",
+    "onCommand:dmrun.previewDmm",
+    "onCommand:dmrun.downloadToolchain"
   ],
   "main": "./dist/extension.js",
   "scripts": {
     "build": "node build.mjs",
-    "test": "node test/extension.test.mjs"
+    "typecheck": "npx --no-install tsc -p tsconfig.json --noEmit",
+    "test": "node test/extension.test.mjs",
+    "package": "node package-vsix.mjs",
+    "install:local": "node install-local.mjs",
+    "vscode:prepublish": "node build.mjs"
   },
   "contributes": {
     "languages": [
@@ -66,10 +99,63 @@
         "path": "./syntaxes/dm.tmLanguage.json"
       }
     ],
+    "customEditors": [
+      {
+        "viewType": "dmrun.dmiEditor",
+        "displayName": "%customEditor.dmi.displayName%",
+        "selector": [
+          {
+            "filenamePattern": "*.dmi"
+          },
+          {
+            "filenamePattern": "*.DMI"
+          }
+        ],
+        "priority": "default"
+      },
+      {
+        "viewType": "dmrun.dmmViewer",
+        "displayName": "%customEditor.dmm.displayName%",
+        "selector": [
+          {
+            "filenamePattern": "*.dmm"
+          },
+          {
+            "filenamePattern": "*.DMM"
+          }
+        ],
+        "priority": "option"
+      }
+    ],
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "dmrun",
+          "title": "%viewsContainer.dmrun.title%",
+          "icon": "media/dmrun-activity.svg"
+        }
+      ]
+    },
+    "views": {
+      "dmrun": [
+        {
+          "id": "dmrun.controlCenter",
+          "name": "%view.controlCenter.name%"
+        },
+        {
+          "id": "dmrun.objectTree",
+          "name": "%view.objectTree.name%"
+        },
+        {
+          "id": "dmrun.assets",
+          "name": "%view.assets.name%"
+        }
+      ]
+    },
     "debuggers": [
       {
         "type": "dmrun",
-        "label": "DMRun Debugger (dmrun-dap)",
+        "label": "%debugger.dmrun.label%",
         "languages": [
           "dm"
         ],
@@ -81,51 +167,51 @@
             "properties": {
               "program": {
                 "type": "string",
-                "description": "Path to the world .dme entry file.",
+                "description": "%debugger.launch.program%",
                 "default": "${workspaceFolder}/world.dme"
               },
               "dmrunBin": {
                 "type": "string",
-                "description": "Optional explicit path to the dmrun runtime executable (auto-detected if omitted)."
+                "description": "%debugger.launch.dmrunBin%"
               },
               "defines": {
                 "type": "array",
                 "items": {
                   "type": "string"
                 },
-                "description": "Preprocessor defines passed as -D NAME[=VALUE] (e.g. [\"CBT\"] for tgstation).",
+                "description": "%debugger.launch.defines%",
                 "default": []
               },
               "lenient": {
                 "type": "boolean",
-                "description": "Allow parse errors (--lenient) for large legacy codebases such as tgstation.",
+                "description": "%debugger.launch.lenient%",
                 "default": false
               },
               "headless": {
                 "type": "boolean",
-                "description": "Run in headless mode without HTTP/WebSocket listener (--headless).",
+                "description": "%debugger.launch.headless%",
                 "default": false
               },
               "fast": {
                 "type": "boolean",
-                "description": "Run ticks back-to-back without sleeping (--fast). Defaults to the value of headless.",
+                "description": "%debugger.launch.fast%",
                 "default": false
               },
               "ticks": {
                 "type": "integer",
                 "minimum": 1,
-                "description": "Optional tick limit for headless runs (--ticks N)."
+                "description": "%debugger.launch.ticks%"
               },
               "httpPort": {
                 "type": "integer",
                 "minimum": 1,
                 "maximum": 65535,
-                "description": "HTTP/WebSocket server port when headless is false (--http PORT).",
-                "default": 8390
+                "description": "%debugger.launch.httpPort%",
+                "default": 8380
               },
               "stopOnEntry": {
                 "type": "boolean",
-                "description": "Stop when the initial traced entry proc fires.",
+                "description": "%debugger.launch.stopOnEntry%",
                 "default": false
               },
               "trace": {
@@ -133,8 +219,35 @@
                 "items": {
                   "type": "string"
                 },
-                "description": "Additional DMRUN_TRACE proc patterns to trace alongside editor breakpoints.",
+                "description": "%debugger.launch.trace%",
                 "default": []
+              },
+              "jit": {
+                "type": "boolean",
+                "description": "%debugger.launch.jit%",
+                "default": true
+              },
+              "jitThreshold": {
+                "type": "integer",
+                "minimum": 1,
+                "description": "%debugger.launch.jitThreshold%",
+                "default": 64
+              },
+              "extraArgs": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "%debugger.launch.extraArgs%",
+                "default": []
+              },
+              "env": {
+                "type": "object",
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "description": "%debugger.launch.env%",
+                "default": {}
               }
             }
           }
@@ -148,14 +261,14 @@
             "defines": [],
             "lenient": false,
             "headless": false,
-            "httpPort": 8390,
+            "httpPort": 8380,
             "stopOnEntry": false
           }
         ],
         "configurationSnippets": [
           {
-            "label": "DMRun: Launch World (Interactive)",
-            "description": "Launch a .dme world with dmrun-dap and serve browser/WebSocket clients.",
+            "label": "%debugger.snippet.interactive.label%",
+            "description": "%debugger.snippet.interactive.description%",
             "body": {
               "type": "dmrun",
               "request": "launch",
@@ -164,13 +277,13 @@
               "defines": [],
               "lenient": false,
               "headless": false,
-              "httpPort": 8390,
+              "httpPort": 8380,
               "stopOnEntry": false
             }
           },
           {
-            "label": "DMRun: Launch tgstation / NovaSector (-D CBT)",
-            "description": "Launch a tgstation-derived codebase with CBT define and lenient mode.",
+            "label": "%debugger.snippet.tgstation.label%",
+            "description": "%debugger.snippet.tgstation.description%",
             "body": {
               "type": "dmrun",
               "request": "launch",
@@ -181,13 +294,13 @@
               ],
               "lenient": true,
               "headless": false,
-              "httpPort": 8390,
+              "httpPort": 8380,
               "stopOnEntry": false
             }
           },
           {
-            "label": "DMRun: Headless Fast Tick Debug",
-            "description": "Run a .dme world headlessly with fast ticks for quick deterministic debugging.",
+            "label": "%debugger.snippet.headless.label%",
+            "description": "%debugger.snippet.headless.description%",
             "body": {
               "type": "dmrun",
               "request": "launch",
@@ -210,28 +323,137 @@
     "commands": [
       {
         "command": "dmrun.openStudio",
-        "title": "Open DMRun Studio",
+        "title": "%cmd.openStudio%",
         "category": "DMRun"
+      },
+      {
+        "command": "dmrun.openWebClient",
+        "title": "%cmd.openWebClient%",
+        "category": "DMRun",
+        "icon": "$(browser)"
+      },
+      {
+        "command": "dmrun.setWorldPort",
+        "title": "%cmd.setWorldPort%",
+        "category": "DMRun",
+        "icon": "$(plug)"
+      },
+      {
+        "command": "dmrun.setStudioPort",
+        "title": "%cmd.setStudioPort%",
+        "category": "DMRun",
+        "icon": "$(plug)"
+      },
+      {
+        "command": "dmrun.downloadRuntime",
+        "title": "%cmd.downloadRuntime%",
+        "category": "DMRun",
+        "icon": "$(server-environment)"
       },
       {
         "command": "dmrun.hotReload",
-        "title": "Hot Reload Active File / Server",
-        "category": "DMRun"
-      },
-      {
-        "command": "dmrun.diffSelectionVsByond",
-        "title": "Diff Selection or File vs BYOND 516",
+        "title": "%cmd.hotReload%",
         "category": "DMRun"
       },
       {
         "command": "dmrun.runWorld",
-        "title": "Run World (.dme) with Hot Reload",
-        "category": "DMRun"
+        "title": "%cmd.runWorld%",
+        "category": "DMRun",
+        "icon": "$(play)"
+      },
+      {
+        "command": "dmrun.debugWorld",
+        "title": "%cmd.debugWorld%",
+        "category": "DMRun",
+        "icon": "$(debug-alt)"
+      },
+      {
+        "command": "dmrun.selectDme",
+        "title": "%cmd.selectDme%",
+        "category": "DMRun",
+        "icon": "$(file-code)"
+      },
+      {
+        "command": "dmrun.openSettings",
+        "title": "%cmd.openSettings%",
+        "category": "DMRun",
+        "icon": "$(gear)"
+      },
+      {
+        "command": "dmrun.controlCenter.refresh",
+        "title": "%cmd.controlCenter.refresh%",
+        "category": "DMRun",
+        "icon": "$(refresh)"
       },
       {
         "command": "dmrun.restartLsp",
-        "title": "Restart DM Language Server (dmrun-lsp)",
+        "title": "%cmd.restartLsp%",
         "category": "DMRun"
+      },
+      {
+        "command": "dmrun.createDmi",
+        "title": "%cmd.createDmi%",
+        "category": "DMRun",
+        "icon": "$(new-file)"
+      },
+      {
+        "command": "dmrun.previewDmm",
+        "title": "%cmd.previewDmm%",
+        "category": "DMRun",
+        "icon": "$(map)"
+      },
+      {
+        "command": "dmrun.downloadToolchain",
+        "title": "%cmd.downloadToolchain%",
+        "category": "DMRun",
+        "icon": "$(cloud-download)"
+      },
+      {
+        "command": "dmrun.objectTree.refresh",
+        "title": "%cmd.objectTree.refresh%",
+        "category": "DMRun",
+        "icon": "$(refresh)"
+      },
+      {
+        "command": "dmrun.objectTree.filter",
+        "title": "%cmd.objectTree.filter%",
+        "category": "DMRun",
+        "icon": "$(search)"
+      },
+      {
+        "command": "dmrun.objectTree.toggleBuiltins",
+        "title": "%cmd.objectTree.toggleBuiltins%",
+        "category": "DMRun",
+        "icon": "$(library)"
+      },
+      {
+        "command": "dmrun.objectTree.toggleInherited",
+        "title": "%cmd.objectTree.toggleInherited%",
+        "category": "DMRun",
+        "icon": "$(type-hierarchy)"
+      },
+      {
+        "command": "dmrun.objectTree.revealCurrent",
+        "title": "%cmd.objectTree.revealCurrent%",
+        "category": "DMRun"
+      },
+      {
+        "command": "dmrun.objectTree.openIcon",
+        "title": "%cmd.objectTree.openIcon%",
+        "category": "DMRun",
+        "icon": "$(file-media)"
+      },
+      {
+        "command": "dmrun.assets.refresh",
+        "title": "%cmd.assets.refresh%",
+        "category": "DMRun",
+        "icon": "$(refresh)"
+      },
+      {
+        "command": "dmrun.assets.filter",
+        "title": "%cmd.assets.filter%",
+        "category": "DMRun",
+        "icon": "$(search)"
       }
     ],
     "keybindings": [
@@ -239,12 +461,6 @@
         "command": "dmrun.hotReload",
         "key": "ctrl+alt+r",
         "mac": "cmd+alt+r",
-        "when": "editorLangId == dm"
-      },
-      {
-        "command": "dmrun.diffSelectionVsByond",
-        "key": "ctrl+alt+b",
-        "mac": "cmd+alt+b",
         "when": "editorLangId == dm"
       },
       {
@@ -261,14 +477,91 @@
           "group": "dmrun@1"
         },
         {
-          "command": "dmrun.diffSelectionVsByond",
+          "command": "dmrun.runWorld",
           "when": "editorLangId == dm",
           "group": "dmrun@2"
         },
         {
-          "command": "dmrun.runWorld",
+          "command": "dmrun.objectTree.revealCurrent",
           "when": "editorLangId == dm",
           "group": "dmrun@3"
+        }
+      ],
+      "editor/title": [
+        {
+          "command": "dmrun.previewDmm",
+          "when": "resourceExtname == .dmm || resourceExtname == .DMM",
+          "group": "navigation"
+        }
+      ],
+      "explorer/context": [
+        {
+          "command": "dmrun.createDmi",
+          "group": "dmrun@1"
+        },
+        {
+          "command": "dmrun.previewDmm",
+          "when": "resourceExtname == .dmm || resourceExtname == .DMM",
+          "group": "dmrun@2"
+        }
+      ],
+      "view/title": [
+        {
+          "command": "dmrun.runWorld",
+          "when": "view == dmrun.controlCenter",
+          "group": "navigation@1"
+        },
+        {
+          "command": "dmrun.openWebClient",
+          "when": "view == dmrun.controlCenter",
+          "group": "navigation@2"
+        },
+        {
+          "command": "dmrun.debugWorld",
+          "when": "view == dmrun.controlCenter",
+          "group": "navigation@3"
+        },
+        {
+          "command": "dmrun.controlCenter.refresh",
+          "when": "view == dmrun.controlCenter",
+          "group": "navigation@4"
+        },
+        {
+          "command": "dmrun.objectTree.filter",
+          "when": "view == dmrun.objectTree",
+          "group": "navigation@1"
+        },
+        {
+          "command": "dmrun.objectTree.toggleInherited",
+          "when": "view == dmrun.objectTree",
+          "group": "navigation@2"
+        },
+        {
+          "command": "dmrun.objectTree.toggleBuiltins",
+          "when": "view == dmrun.objectTree",
+          "group": "navigation@3"
+        },
+        {
+          "command": "dmrun.objectTree.refresh",
+          "when": "view == dmrun.objectTree",
+          "group": "navigation@4"
+        },
+        {
+          "command": "dmrun.assets.filter",
+          "when": "view == dmrun.assets",
+          "group": "navigation@1"
+        },
+        {
+          "command": "dmrun.assets.refresh",
+          "when": "view == dmrun.assets",
+          "group": "navigation@2"
+        }
+      ],
+      "view/item/context": [
+        {
+          "command": "dmrun.objectTree.openIcon",
+          "when": "view == dmrun.objectTree && viewItem == type:hasIcon",
+          "group": "inline"
         }
       ],
       "commandPalette": [
@@ -276,41 +569,87 @@
           "command": "dmrun.openStudio"
         },
         {
-          "command": "dmrun.hotReload"
+          "command": "dmrun.openWebClient"
         },
         {
-          "command": "dmrun.diffSelectionVsByond"
+          "command": "dmrun.setWorldPort"
+        },
+        {
+          "command": "dmrun.setStudioPort"
+        },
+        {
+          "command": "dmrun.downloadRuntime"
+        },
+        {
+          "command": "dmrun.hotReload"
         },
         {
           "command": "dmrun.runWorld"
         },
         {
+          "command": "dmrun.debugWorld"
+        },
+        {
+          "command": "dmrun.selectDme"
+        },
+        {
+          "command": "dmrun.openSettings"
+        },
+        {
           "command": "dmrun.restartLsp"
+        },
+        {
+          "command": "dmrun.createDmi"
+        },
+        {
+          "command": "dmrun.previewDmm"
+        },
+        {
+          "command": "dmrun.downloadToolchain"
+        },
+        {
+          "command": "dmrun.objectTree.revealCurrent"
         }
       ]
     },
     "configuration": {
-      "title": "DMRun",
+      "title": "%cfg.title%",
       "properties": {
+        "dmrun.language": {
+          "type": "string",
+          "enum": [
+            "auto",
+            "en",
+            "zh-cn",
+            "zh-tw",
+            "ja",
+            "ko",
+            "ru",
+            "es",
+            "pt-br"
+          ],
+          "default": "auto",
+          "description": "%cfg.language%"
+        },
         "dmrun.lspPath": {
           "type": "string",
-          "default": "",
-          "description": "Path to the dmrun-lsp executable. Leave empty to auto-detect from workspace target/ or PATH."
+          "default": "builtin",
+          "description": "%cfg.lspPath%"
         },
         "dmrun.dapPath": {
           "type": "string",
-          "default": "",
-          "description": "Path to the dmrun-dap executable. Leave empty to auto-detect from workspace target/ or PATH."
+          "default": "builtin",
+          "description": "%cfg.dapPath%"
         },
         "dmrun.binPath": {
           "type": "string",
-          "default": "",
-          "description": "Path to the dmrun runtime executable. Leave empty to auto-detect from workspace target/ or PATH."
+          "default": "builtin",
+          "description": "%cfg.binPath%"
         },
         "dmrun.dmePath": {
           "type": "string",
           "default": "",
-          "description": "Optional explicit .dme entry path passed to dmrun-lsp initializationOptions. Leave empty for automatic workspace discovery."
+          "description": "%cfg.dmePath%"
         },
         "dmrun.defines": {
           "type": "array",
@@ -318,27 +657,118 @@
             "type": "string"
           },
           "default": [],
-          "description": "Optional preprocessor defines passed to dmrun-lsp (e.g. [\"CBT\"])."
+          "description": "%cfg.defines%"
+        },
+        "dmrun.autoDetectDefines": {
+          "type": "boolean",
+          "default": true,
+          "description": "%cfg.autoDetectDefines%"
+        },
+        "dmrun.jit": {
+          "type": "string",
+          "enum": [
+            "on",
+            "off",
+            "auto"
+          ],
+          "default": "on",
+          "description": "%cfg.jit%"
+        },
+        "dmrun.jitThreshold": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 64,
+          "description": "%cfg.jitThreshold%"
+        },
+        "dmrun.extraRunArgs": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "description": "%cfg.extraRunArgs%"
+        },
+        "dmrun.runEnv": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {},
+          "description": "%cfg.runEnv%"
         },
         "dmrun.studioUrl": {
           "type": "string",
           "default": "http://127.0.0.1:8400",
-          "description": "Base URL of the DMRun Studio web console."
+          "description": "%cfg.studioUrl%"
         },
         "dmrun.serverAdminUrl": {
           "type": "string",
           "default": "http://127.0.0.1:8380",
-          "description": "Base URL of the running DMRun game server admin endpoint (/admin/reload)."
+          "description": "%cfg.serverAdminUrl%"
+        },
+        "dmrun.webClientTarget": {
+          "type": "string",
+          "enum": [
+            "external",
+            "simpleBrowser",
+            "off"
+          ],
+          "default": "external",
+          "description": "%cfg.webClientTarget%"
         },
         "dmrun.adminToken": {
           "type": "string",
           "default": "",
-          "description": "Optional Bearer token (DMRUN_ADMIN_TOKEN) sent in Authorization header for /admin/reload requests."
+          "description": "%cfg.adminToken%"
         },
         "dmrun.enableInlayHints": {
           "type": "boolean",
           "default": true,
-          "description": "Enable lightweight inline hints for DM preprocessor defines and proc paths."
+          "description": "%cfg.enableInlayHints%"
+        },
+        "dmrun.enableSemanticTokens": {
+          "type": "boolean",
+          "default": true,
+          "description": "%cfg.enableSemanticTokens%"
+        },
+        "dmrun.enableCodeLens": {
+          "type": "boolean",
+          "default": true,
+          "description": "%cfg.enableCodeLens%"
+        },
+        "dmrun.validateIconStates": {
+          "type": "boolean",
+          "default": true,
+          "description": "%cfg.validateIconStates%"
+        },
+        "dmrun.reparseMode": {
+          "type": "string",
+          "enum": [
+            "onType",
+            "onSave"
+          ],
+          "default": "onType",
+          "description": "%cfg.reparseMode%"
+        },
+        "dmrun.engineSourcePeek": {
+          "type": "string",
+          "enum": [
+            "hoverAndGoto",
+            "gotoOnly",
+            "off"
+          ],
+          "default": "hoverAndGoto",
+          "description": "%cfg.engineSourcePeek%"
+        },
+        "dmrun.engineSourcePath": {
+          "type": "string",
+          "default": "",
+          "description": "%cfg.engineSourcePath%"
+        },
+        "dmrun.toolchainRepo": {
+          "type": "string",
+          "default": "sernseek/dmrun",
+          "description": "%cfg.toolchainRepo%"
         },
         "dmrun.trace.server": {
           "type": "string",
@@ -348,7 +778,7 @@
             "verbose"
           ],
           "default": "off",
-          "description": "Traces JSON-RPC communication between VS Code and dmrun-lsp."
+          "description": "%cfg.traceServer%"
         }
       }
     }

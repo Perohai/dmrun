@@ -1,0 +1,313 @@
+name: Release VS Code Extension & DMRun LSP
+
+on:
+  push:
+    tags:
+      - 'vscode-v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Optional extension version override (e.g. 0.1.0); defaults to package.json version'
+        required: false
+        default: ''
+      publish_marketplace:
+        description: 'Publish platform VSIXs to Visual Studio Code Marketplace (requires VSCE_PAT secret)'
+        required: false
+        default: false
+        type: boolean
+      publish_openvsx:
+        description: 'Publish platform VSIXs to Open VSX Registry (requires OVSX_PAT secret)'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-vscode-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-toolchains:
+    name: Build dmrun-lsp & dmrun-dap (${{ matrix.vsix_target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - vsix_target: linux-x64
+            os: ubuntu-24.04
+            rust_target: x86_64-unknown-linux-gnu
+            archive_ext: tar.gz
+            exe_ext: ''
+          - vsix_target: linux-arm64
+            os: ubuntu-24.04-arm
+            rust_target: aarch64-unknown-linux-gnu
+            archive_ext: tar.gz
+            exe_ext: ''
+          - vsix_target: win32-x64
+            os: windows-latest
+            rust_target: x86_64-pc-windows-msvc
+            archive_ext: zip
+            exe_ext: '.exe'
+          - vsix_target: win32-arm64
+            os: windows-11-arm
+            rust_target: aarch64-pc-windows-msvc
+            archive_ext: zip
+            exe_ext: '.exe'
+          - vsix_target: darwin-x64
+            os: macos-15-intel
+            rust_target: x86_64-apple-darwin
+            archive_ext: tar.gz
+            exe_ext: ''
+          - vsix_target: darwin-arm64
+            os: macos-15
+            rust_target: aarch64-apple-darwin
+            archive_ext: tar.gz
+            exe_ext: ''
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_target }}
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: dmrun-lsp-${{ matrix.vsix_target }}
+
+      - name: Build dmrun-lsp, dmrun-dap & dmrun runtime (stripped release + Cranelift JIT)
+        shell: bash
+        env:
+          CARGO_PROFILE_RELEASE_DEBUG: '0'
+          CARGO_PROFILE_RELEASE_STRIP: 'symbols'
+        run: |
+          cargo build --release --locked -p dmrun-lsp --target "${{ matrix.rust_target }}" --bins
+          DMRUN_FEATURES="jit"
+          if [[ "${{ matrix.vsix_target }}" == linux-* ]]; then
+            DMRUN_FEATURES="jemalloc,jit"
+          fi
+          cargo build --release --locked -p dmrun --bin dmrun --target "${{ matrix.rust_target }}" --features "${DMRUN_FEATURES}"
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Build Web Client & Studio UI assets (for standalone runtime bundle)
+        shell: bash
+        run: |
+          npm ci --prefix client
+          npm --prefix client run build
+          node studio/build.mjs
+
+      - name: Run dmrun-lsp test suite (native hosts)
+        if: matrix.vsix_target == 'linux-x64' || matrix.vsix_target == 'win32-x64' || matrix.vsix_target == 'darwin-arm64'
+        shell: bash
+        run: |
+          cargo test -p dmrun-lsp --target "${{ matrix.rust_target }}"
+
+      - name: Stage binaries, LSP archive & standalone runtime archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          STAGE="${RUNNER_TEMP}/stage-${{ matrix.vsix_target }}"
+          RUNTIME_STAGE="${RUNNER_TEMP}/runtime-${{ matrix.vsix_target }}"
+          OUT="${RUNNER_TEMP}/artifacts-${{ matrix.vsix_target }}"
+          mkdir -p "${STAGE}" "${RUNTIME_STAGE}/client" "${RUNTIME_STAGE}/web" "${OUT}"
+          BIN_DIR="target/${{ matrix.rust_target }}/release"
+          cp "${BIN_DIR}/dmrun-lsp${{ matrix.exe_ext }}" "${STAGE}/"
+          cp "${BIN_DIR}/dmrun-dap${{ matrix.exe_ext }}" "${STAGE}/"
+          cp LICENSE "${STAGE}/LICENSE"
+
+          cp "${BIN_DIR}/dmrun${{ matrix.exe_ext }}" "${RUNTIME_STAGE}/"
+          cp client/index.html "${RUNTIME_STAGE}/client/"
+          cp -r client/dist "${RUNTIME_STAGE}/client/"
+          rm -rf "${RUNTIME_STAGE}/client/dist/native-shell" "${RUNTIME_STAGE}/client/dist/launcher-web"
+          cp -r studio/dist/. "${RUNTIME_STAGE}/web/"
+          cp LICENSE "${RUNTIME_STAGE}/LICENSE"
+
+          if [[ "${{ matrix.archive_ext }}" == "zip" ]]; then
+            (cd "${STAGE}" && 7z a -tzip -mx=9 "${OUT}/dmrun-lsp-${{ matrix.vsix_target }}.zip" .)
+            (cd "${RUNTIME_STAGE}" && 7z a -tzip -mx=9 "${OUT}/dmrun-runtime-${{ matrix.vsix_target }}.zip" .)
+          else
+            chmod 0755 "${STAGE}/dmrun-lsp" "${STAGE}/dmrun-dap" "${RUNTIME_STAGE}/dmrun"
+            GZIP=-9 tar -czf "${OUT}/dmrun-lsp-${{ matrix.vsix_target }}.tar.gz" -C "${STAGE}" .
+            GZIP=-9 tar -czf "${OUT}/dmrun-runtime-${{ matrix.vsix_target }}.tar.gz" -C "${RUNTIME_STAGE}" .
+          fi
+
+          # Also upload full stripped bin/ (dmrun-lsp, dmrun-dap, dmrun, client/, web/) for all-in-one platform VSIX bundling (~20 MB).
+          mkdir -p "${OUT}/bin"
+          cp "${STAGE}/dmrun-lsp${{ matrix.exe_ext }}" "${OUT}/bin/"
+          cp "${STAGE}/dmrun-dap${{ matrix.exe_ext }}" "${OUT}/bin/"
+          cp "${RUNTIME_STAGE}/dmrun${{ matrix.exe_ext }}" "${OUT}/bin/"
+          cp -r "${RUNTIME_STAGE}/client" "${OUT}/bin/client"
+          cp -r "${RUNTIME_STAGE}/web" "${OUT}/bin/web"
+
+      - name: Upload platform toolchain artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: toolchain-${{ matrix.vsix_target }}
+          path: ${{ runner.temp }}/artifacts-${{ matrix.vsix_target }}
+
+  package-and-publish:
+    name: Package Platform VSIXs & Publish
+    needs: [build-toolchains]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Install client esbuild & test extension
+        run: |
+          npm ci --prefix client
+          node tools/vscode-dmrun/build.mjs
+          node tools/vscode-dmrun/test/extension.test.mjs
+
+      - name: Download all platform toolchain artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: toolchain-*
+          path: ${{ runner.temp }}/toolchains
+
+      - name: Resolve release version & tag
+        id: meta
+        run: |
+          set -euo pipefail
+          EXT_DIR="tools/vscode-dmrun"
+          PKG_VER="$(node -e 'console.log(require("./tools/vscode-dmrun/package.json").version)')"
+          if [[ -n "${{ inputs.version }}" ]]; then
+            VERSION="${{ inputs.version }}"
+          elif [[ "${GITHUB_REF_NAME}" == vscode-v* ]]; then
+            VERSION="${GITHUB_REF_NAME#vscode-v}"
+          else
+            VERSION="${PKG_VER}"
+          fi
+          node -e '
+            const fs = require("fs");
+            const p = "./tools/vscode-dmrun/package.json";
+            const pkg = JSON.parse(fs.readFileSync(p, "utf8"));
+            pkg.version = process.argv[1];
+            fs.writeFileSync(p, JSON.stringify(pkg, null, 2) + "\n");
+          ' "${VERSION}"
+          TAG="vscode-v${VERSION}"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Package platform-specific and universal VSIX files
+        run: |
+          set -euo pipefail
+          OUT="${RUNNER_TEMP}/release-assets"
+          mkdir -p "${OUT}"
+
+          TARGETS=(linux-x64 linux-arm64 win32-x64 win32-arm64 darwin-x64 darwin-arm64)
+          for target in "${TARGETS[@]}"; do
+            ART_DIR="${RUNNER_TEMP}/toolchains/toolchain-${target}"
+            # Copy standalone LSP & runtime archives for auto-downloader / external editors
+            cp "${ART_DIR}"/dmrun-lsp-${target}.* "${OUT}/"
+            cp "${ART_DIR}"/dmrun-runtime-${target}.* "${OUT}/"
+
+            # Bundle stripped platform binaries + web/studio assets into tools/vscode-dmrun/bin/ for all-in-one VSIX
+            rm -rf tools/vscode-dmrun/bin
+            mkdir -p tools/vscode-dmrun/bin
+            cp -r "${ART_DIR}/bin/"* tools/vscode-dmrun/bin/
+            if [[ "${target}" != win32-* ]]; then
+              chmod 0755 tools/vscode-dmrun/bin/dmrun-lsp tools/vscode-dmrun/bin/dmrun-dap tools/vscode-dmrun/bin/dmrun
+            fi
+
+            (
+              cd tools/vscode-dmrun
+              npx --yes @vscode/vsce package \
+                --no-dependencies \
+                --target "${target}" \
+                --out "${OUT}/DMRun.vscode-dmrun-${{ steps.meta.outputs.version }}-${target}.vsix"
+            )
+          done
+
+          # Also build universal fallback VSIX (downloads toolchain on demand)
+          rm -rf tools/vscode-dmrun/bin
+          (
+            cd tools/vscode-dmrun
+            npx --yes @vscode/vsce package \
+              --no-dependencies \
+              --out "${OUT}/DMRun.vscode-dmrun-${{ steps.meta.outputs.version }}-universal.vsix"
+          )
+
+          (cd "${OUT}" && sha256sum dmrun-lsp-* dmrun-runtime-* *.vsix > SHA256SUMS.txt)
+          ls -lh "${OUT}"
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="${{ steps.meta.outputs.tag }}"
+          OUT="${RUNNER_TEMP}/release-assets"
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" "${OUT}"/* --clobber
+          else
+            gh release create "${TAG}" "${OUT}"/* \
+              --title "DMRun VS Code Extension & LSP v${{ steps.meta.outputs.version }}" \
+              --notes-file tools/vscode-dmrun/CHANGELOG.md
+          fi
+
+      - name: Publish to Visual Studio Code Marketplace
+        if: github.event_name == 'push' || inputs.publish_marketplace == true
+        env:
+          VSCE_PAT: ${{ secrets.VSCE_PAT }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${VSCE_PAT}" ]]; then
+            echo "Skipping Visual Studio Code Marketplace publish (VSCE_PAT secret not configured)."
+            exit 0
+          fi
+          OUT="${RUNNER_TEMP}/release-assets"
+          for vsix in "${OUT}"/DMRun.vscode-dmrun-*-{linux-x64,linux-arm64,win32-x64,win32-arm64,darwin-x64,darwin-arm64}.vsix; do
+            echo "Publishing $(basename "$vsix") to Visual Studio Code Marketplace..."
+            npx --yes @vscode/vsce publish --packagePath "$vsix" --pat "$VSCE_PAT"
+          done
+
+      - name: Publish to Open VSX Registry (Cursor / VSCodium / Windsurf)
+        if: github.event_name == 'push' || inputs.publish_openvsx == true
+        env:
+          OVSX_PAT: ${{ secrets.OVSX_PAT }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${OVSX_PAT}" ]]; then
+            echo "Skipping Open VSX Registry publish (OVSX_PAT secret not configured)."
+            exit 0
+          fi
+          OUT="${RUNNER_TEMP}/release-assets"
+          OVSX_TMP="${RUNNER_TEMP}/ovsx-vsix"
+          mkdir -p "${OVSX_TMP}"
+          for vsix in "${OUT}"/DMRun.vscode-dmrun-*-{linux-x64,linux-arm64,win32-x64,win32-arm64,darwin-x64,darwin-arm64}.vsix; do
+            OVSX_VSIX="${OVSX_TMP}/$(basename "$vsix" | sed 's/^DMRun\./dmrun./')"
+            python3 - "$vsix" "$OVSX_VSIX" <<'PY'
+          import json, sys, zipfile
+          src, dst = sys.argv[1], sys.argv[2]
+          with zipfile.ZipFile(src, "r") as zin, zipfile.ZipFile(dst, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zout:
+              for info in zin.infolist():
+                  data = zin.read(info.filename)
+                  if info.filename == "extension/package.json":
+                      pkg = json.loads(data.decode("utf-8"))
+                      pkg["publisher"] = "dmrun"
+                      data = (json.dumps(pkg, indent=2) + "\n").encode("utf-8")
+                  elif info.filename == "extension.vsixmanifest":
+                      data = data.decode("utf-8").replace('Publisher="DMRun"', 'Publisher="dmrun"').encode("utf-8")
+                  zout.writestr(info, data)
+          PY
+            echo "Publishing $(basename "$OVSX_VSIX") to Open VSX Registry..."
+            npx --yes ovsx publish "$OVSX_VSIX" -p "$OVSX_PAT"
+          done

@@ -60,10 +60,19 @@ export class AcousticHud {
     path.setAttribute('d',`M ${-x} ${y} A 92 92 0 0 1 ${x} ${y}`);
     path.setAttribute('transform',`rotate(${45*p.sector})`);
     const bold = this.mode === 'accessibility';
-    path.setAttribute('stroke', bold && p.category === 'alarm' ? '#ffb654' : '#8beaff');
-    path.setAttribute('stroke-width',String((bold ? 3 : 1.5) + diffusion));
-    path.setAttribute('stroke-dasharray',diffusion >= .5 ? '4 3' : 'none');
-    path.style.filter = diffusion >= .5 ? 'blur(0.7px)' : 'none';
+    const flat = doc.documentElement?.dataset?.style === 'flat';
+    const light = doc.documentElement?.dataset?.theme === 'light';
+    const stroke = flat
+      ? bold && p.category === 'alarm'
+        ? (light ? '#754b00' : '#f0b24a')
+        : (light ? '#2459bd' : '#6fa0ff')
+      : bold && p.category === 'alarm'
+        ? '#ffb654'
+        : '#8beaff';
+    path.setAttribute('stroke', stroke);
+    path.setAttribute('stroke-width', String((bold ? 3 : 1.5) + diffusion));
+    path.setAttribute('stroke-dasharray', diffusion >= .5 ? '4 3' : 'none');
+    path.style.filter = !flat && diffusion >= .5 ? 'blur(0.7px)' : 'none';
     if (!prev) this.ring.append(path);
     const duration = Math.min(900, Math.max(350, Number.isFinite(p.duration_ms) ? p.duration_ms : 600));
     this.arcs.set(p.sector,{path, intensity, diffusion, start:merge ? prev.start : now,

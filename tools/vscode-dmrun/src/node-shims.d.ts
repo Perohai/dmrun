@@ -3,6 +3,8 @@
 
 declare namespace NodeJS {
   export interface Timeout {}
+  export type Platform = string;
+  export type ProcessEnv = Record<string, string | undefined>;
 }
 
 declare function setTimeout(callback: (...args: unknown[]) => void, ms?: number): NodeJS.Timeout;
@@ -32,8 +34,9 @@ declare class Buffer extends Uint8Array {
 
 declare const process: {
   readonly pid: number;
-  readonly platform: string;
-  readonly env: Record<string, string | undefined>;
+  readonly platform: NodeJS.Platform;
+  readonly arch: string;
+  readonly env: NodeJS.ProcessEnv;
 };
 
 declare module "url" {
@@ -42,11 +45,15 @@ declare module "url" {
 
 declare module "os" {
   export function homedir(): string;
+  export function tmpdir(): string;
 }
 
 declare module "path" {
   export const sep: string;
   export const delimiter: string;
+  export const win32: {
+    isAbsolute(p: string): boolean;
+  };
   export function join(...paths: string[]): string;
   export function resolve(...paths: string[]): string;
   export function dirname(p: string): string;
@@ -56,19 +63,45 @@ declare module "path" {
   export function isAbsolute(p: string): boolean;
 }
 
+declare module "crypto" {
+  export interface Hash {
+    update(data: Buffer | string): this;
+    digest(encoding: "hex"): string;
+  }
+  export function randomBytes(size: number): Buffer;
+  export function createHash(algorithm: string): Hash;
+}
+
 declare module "fs" {
   export const constants: { readonly X_OK: number };
   export interface Stats {
+    readonly size: number;
     isFile(): boolean;
+    isDirectory(): boolean;
   }
   export interface Dirent {
     readonly name: string;
     isFile(): boolean;
+    isDirectory(): boolean;
+  }
+  export interface WriteStream {
+    on(event: "finish", listener: () => void): this;
+    on(event: "error", listener: (err: Error) => void): this;
+    close(cb?: () => void): void;
   }
   export function existsSync(p: string): boolean;
   export function statSync(p: string): Stats;
   export function accessSync(p: string, mode?: number): void;
+  export function chmodSync(p: string, mode: number): void;
+  export function mkdirSync(p: string, options?: { recursive?: boolean }): void;
+  export function mkdtempSync(prefix: string): string;
+  export function copyFileSync(src: string, dest: string): void;
+  export function rmSync(p: string, options?: { recursive?: boolean; force?: boolean }): void;
+  export function createWriteStream(p: string): WriteStream;
+  export function readFileSync(p: string): Buffer;
   export function readFileSync(p: string, encoding: "utf8"): string;
+  export function writeFileSync(p: string, data: Buffer | string): void;
+  export function unlinkSync(p: string): void;
   export function readdirSync(p: string): string[];
   export function readdirSync(p: string, options: { withFileTypes: true }): Dirent[];
 }
@@ -91,6 +124,8 @@ declare module "child_process" {
     kill(signal?: string): boolean;
     once(event: "error", listener: (err: Error) => void): this;
     once(event: "exit", listener: (code: number | null, signal: string | null) => void): this;
+    on(event: "error", listener: (err: Error) => void): this;
+    on(event: "close", listener: (code: number | null, signal: string | null) => void): this;
   }
   export function spawn(
     command: string,
@@ -100,7 +135,7 @@ declare module "child_process" {
   export function execFile(
     file: string,
     args: readonly string[],
-    options: { cwd?: string; timeout?: number; maxBuffer?: number },
+    options: { cwd?: string; timeout?: number; maxBuffer?: number; windowsHide?: boolean },
     callback: (error: Error | null, stdout: string, stderr: string) => void
   ): void;
 }
@@ -108,6 +143,9 @@ declare module "child_process" {
 declare module "http" {
   export interface IncomingMessage {
     readonly statusCode?: number;
+    readonly headers: Record<string, string | undefined>;
+    resume(): void;
+    pipe<T>(dest: T): T;
     on(event: "data", listener: (chunk: Buffer) => void): this;
     on(event: "end", listener: () => void): this;
   }
@@ -136,6 +174,11 @@ declare module "http" {
 declare module "https" {
   import type { ClientRequest, IncomingMessage, RequestOptions } from "http";
   export function request(
+    options: RequestOptions,
+    callback: (res: IncomingMessage) => void
+  ): ClientRequest;
+  export function get(
+    url: string,
     options: RequestOptions,
     callback: (res: IncomingMessage) => void
   ): ClientRequest;

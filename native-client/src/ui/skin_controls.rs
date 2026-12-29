@@ -1625,7 +1625,7 @@ impl ClientSkinTree {
     /// Render all visible floating & docked `.dmf` skin windows natively in `egui`
     /// with DMRun launcher styling.
     pub fn render_egui(&mut self, ctx: &egui::Context) -> Vec<SkinControlAction> {
-        let colors = crate::ui::theme::ThemeColors::launcher(ctx.style().visuals.dark_mode);
+        let colors = crate::ui::theme::ThemeColors::for_ctx(ctx);
         let mut actions = Vec::new();
         let visible_wins = self.visible_renderable_windows();
 
@@ -1760,7 +1760,7 @@ impl ClientSkinTree {
         child_keys: &[String],
         actions: &mut Vec<SkinControlAction>,
     ) {
-        let colors = crate::ui::theme::ThemeColors::launcher(ui.visuals().dark_mode);
+        let colors = crate::ui::theme::ThemeColors::from_visuals(ui.visuals());
         for child_key in child_keys {
             let Some(ctrl_snap) = self.controls.get(child_key).cloned() else {
                 continue;

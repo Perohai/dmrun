@@ -290,7 +290,7 @@ impl ToastStack {
             return;
         }
         let screen = ctx.screen_rect();
-        let colors = ThemeColors::launcher(ctx.style().visuals.dark_mode);
+        let colors = ThemeColors::for_ctx(ctx);
         egui::Area::new(egui::Id::new("dmrun_toast_stack"))
             .fixed_pos(egui::pos2(screen.center().x, screen.top() + 56.0))
             .pivot(egui::Align2::CENTER_TOP)

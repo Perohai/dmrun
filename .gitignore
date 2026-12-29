@@ -38,6 +38,7 @@ client/dist/*
 server/lang/target/
 tools/dm-lsp/target/
 tools/dm-pack/target/
+tools/zed-dmrun/target/
 native-client/target/
 client/.tsbuildinfo
 .dmrun-cache/
@@ -55,4 +56,6 @@ client/.tsbuildinfo
 *.AppImage
 *.tar.gz
 *.zip
+*.vsix
 *.log
+tools/vscode-dmrun/bin/

@@ -1,27 +1,26 @@
 #!/usr/bin/env python3
-"""Deterministic DMRun warm amber/copper orbital brand icon generator.
+"""Deterministic DMRun flat geometric D + Play brand icon generator.
 
-Generates the canonical vector SVG and anti-aliased raster PNG assets matching
-the DMRun Launcher's warm amber/copper orbital logo style (ZERO purple):
-  - Dark charcoal squircle (#101219) with subtle warm amber/copper bevel rim
-  - Soft warm copper (#965021) & amber (#ffc58a) ambient core glow
-  - Tilted solid bright amber orbital ring (#ffc58a, -20 deg)
-  - Tilted dashed warm amber orbital ring (#ffb578, +24 deg)
-  - Central dark slate core housing (#222630) with bold amber rim (#ffc58a)
-    and luminous warm copper inner reactor core (#965021)
-  - Three luminous orbital nodes: warm amber (#ffb578), emerald (#68dba3),
-    and warm gold (#ffcc80)
+Generates the canonical vector SVGs and anti-aliased raster PNG assets matching
+DMRun's flat UI theme palette (#181818 / #343434 / #2b67d5 / #6fa0ff / #ffffff):
+  - Dark flat rounded tile (#181818) with architectural hairline rim (#343434)
+  - Bold optically centered geometric 'D' in DMRun signature cobalt (#2b67d5)
+    with a crisp top-right quarter-arc highlight slice (#6fa0ff)
+  - Pure-white Play/Run triangle (#ffffff) optically centered inside the 'D'
+  - Matching 24x24 currentColor monochrome icon for VS Code Activity Bar
 
-Uses a zero-dependency pure-Python analytical-SDF + supersampled anti-aliased
-rasterizer so output is bit-for-bit deterministic across Linux, Windows, macOS,
-and minimal CI/Nix environments.
+Uses a zero-dependency pure-Python analytical-SDF rasterizer so output is
+bit-for-bit deterministic across Linux, Windows, macOS, and minimal CI/Nix hosts.
 
 Outputs (relative to repo root by default):
   - client/src/brand/dmrun-icon.svg                 (vector master, 1024x1024)
+  - studio/assets/dmrun-studio-mark.svg             (studio vector mark, 1024x1024)
   - native-client/assets/app-icon.png               (1024x1024 RGBA PNG)
+  - client/brand/dmrun-mark.png                     (512x512 RGBA PNG)
   - client/brand/dmrun-icon.png                     (256x256 RGBA PNG)
   - client/dist/launcher-web/brand/dmrun-icon.png   (256x256 RGBA PNG)
-  - client/brand/dmrun-mark.png                     (512x512 RGBA PNG)
+  - tools/vscode-dmrun/media/dmrun-icon.png         (256x256 RGBA PNG)
+  - tools/vscode-dmrun/media/dmrun-activity.svg     (24x24 monochrome SVG)
 """
 
 from __future__ import annotations
@@ -31,32 +30,23 @@ import hashlib
 import math
 import os
 import struct
+import subprocess
 import sys
 import time
 import zlib
-from array import array
 from pathlib import Path
 from typing import List, Tuple
 
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 
 # ---------------------------------------------------------------------------
-# Canonical Brand Palette (DMRun dark warm amber/copper — ZERO purple)
+# Canonical DMRun Flat Theme Palette (exact CSS tokens from flat-theme.css)
 # ---------------------------------------------------------------------------
-BG_CHARCOAL = (16 / 255.0, 18 / 255.0, 25 / 255.0)        # #101219
-BG_TOP = (24 / 255.0, 27 / 255.0, 36 / 255.0)             # #181b24
-BG_BOTTOM = (12 / 255.0, 14 / 255.0, 20 / 255.0)          # #0c0e14
-PANEL_DARK = (28 / 255.0, 32 / 255.0, 42 / 255.0)         # #1c202a
-PANEL_MID = (36 / 255.0, 40 / 255.0, 52 / 255.0)          # #242834
-COPPER_CORE = (150 / 255.0, 80 / 255.0, 33 / 255.0)       # #965021
-COPPER_LIGHT = (212 / 255.0, 122 / 255.0, 54 / 255.0)     # #d47a36
-COPPER_DEEP = (106 / 255.0, 52 / 255.0, 18 / 255.0)       # #6a3412
-AMBER_BRIGHT = (255 / 255.0, 197 / 255.0, 138 / 255.0)    # #ffc58a
-AMBER_HOT = (255 / 255.0, 228 / 255.0, 194 / 255.0)       # #ffe4c2
-AMBER_WARM = (255 / 255.0, 181 / 255.0, 120 / 255.0)      # #ffb578
-GOLD_WARN = (255 / 255.0, 204 / 255.0, 128 / 255.0)       # #ffcc80
-EMERALD_OK = (104 / 255.0, 219 / 255.0, 163 / 255.0)      # #68dba3
-EMERALD_HOT = (196 / 255.0, 248 / 255.0, 222 / 255.0)     # #c4f8de
+BG_DARK = (0x18 / 255.0, 0x18 / 255.0, 0x18 / 255.0)        # #181818
+RIM_GRAY = (0x34 / 255.0, 0x34 / 255.0, 0x34 / 255.0)       # #343434
+COBALT = (0x2B / 255.0, 0x67 / 255.0, 0xD5 / 255.0)         # #2b67d5
+COBALT_HI = (0x6F / 255.0, 0xA0 / 255.0, 0xFF / 255.0)      # #6fa0ff
+WHITE = (1.0, 1.0, 1.0)                                      # #ffffff
 
 # ---------------------------------------------------------------------------
 # Canonical Geometry (in 1024x1024 master coordinates)
@@ -65,51 +55,29 @@ SIZE = 1024
 CX = 512.0
 CY = 512.0
 
-# Rounded squircle badge
-SQUIRCLE_INSET = 42.0
-SQUIRCLE_HALF = 512.0 - SQUIRCLE_INSET  # 470.0 -> 940x940 badge
-SQUIRCLE_RADIUS = 216.0
+TILE_INSET = 64.0
+TILE_HALF = 512.0 - TILE_INSET  # 448.0 -> 896x896 tile
+TILE_RADIUS = 208.0
+RIM_WIDTH = 12.0
 
-# Primary solid orbit (-25 deg, bright amber #ffc58a)
-ORBIT1_RX = 398.0
-ORBIT1_RY = 178.0
-ORBIT1_DEG = -25.0
-ORBIT1_STROKE = 24.0
+# Optically centered architectural 'D' (uniform 116px stroke)
+D_LEFT = 222.0
+D_TOP = 216.0
+D_BOTTOM = 808.0
+D_CORNER_R = 28.0
+D_STROKE = 116.0
+D_ARC_CX = 518.0
+D_ARC_CY = 512.0
+D_OUTER_R = 296.0
+D_INNER_R = D_OUTER_R - D_STROKE  # 180.0
+D_INNER_LEFT = D_LEFT + D_STROKE  # 338.0
+D_INNER_TOP = D_TOP + D_STROKE    # 332.0
+D_INNER_BOTTOM = D_BOTTOM - D_STROKE  # 692.0
 
-# Secondary dashed orbit (+27 deg, warm amber #ffb578)
-ORBIT2_RX = 342.0
-ORBIT2_RY = 140.0
-ORBIT2_DEG = 27.0
-ORBIT2_STROKE = 15.0
-ORBIT2_DASHES = 18
-ORBIT2_DUTY = 0.54
-
-# Central station core (dark slate housing + bright amber rim + warm copper core)
-CORE_HOUSING_R = 138.0
-CORE_RIM_STROKE = 22.0
-CORE_INNER_R = 82.0
-
-
-def _ellipse_point(
-    cx: float, cy: float, rx: float, ry: float, deg: float, t_deg: float
-) -> Tuple[float, float]:
-    th = math.radians(deg)
-    t = math.radians(t_deg)
-    lx = rx * math.cos(t)
-    ly = ry * math.sin(t)
-    ct, st = math.cos(th), math.sin(th)
-    return (cx + lx * ct - ly * st, cy + lx * st + ly * ct)
-
-
-# Three orbital nodes locked onto the orbital tracks (matching Launcher hero art)
-NODE_AMBER_POS = _ellipse_point(CX, CY, ORBIT1_RX, ORBIT1_RY, ORBIT1_DEG, -14.0)
-NODE_AMBER_R = 40.0
-
-NODE_EMERALD_POS = _ellipse_point(CX, CY, ORBIT1_RX, ORBIT1_RY, ORBIT1_DEG, 164.0)
-NODE_EMERALD_R = 33.0
-
-NODE_GOLD_POS = _ellipse_point(CX, CY, ORBIT2_RX, ORBIT2_RY, ORBIT2_DEG, 38.0)
-NODE_GOLD_R = 24.0
+# Pure-white Run/Play triangle optically centered inside the 'D' counter
+TRI_A = (426.0, 374.0)
+TRI_B = (646.0, 512.0)
+TRI_C = (426.0, 650.0)
 
 
 def _clamp01(v: float) -> float:
@@ -120,626 +88,204 @@ def _clamp01(v: float) -> float:
     return v
 
 
-def _smoothstep(edge0: float, edge1: float, x: float) -> float:
-    if x <= edge0:
-        return 0.0
-    if x >= edge1:
-        return 1.0
-    t = (x - edge0) / (edge1 - edge0)
-    return t * t * (3.0 - 2.0 * t)
-
-
-def _rounded_rect_sdf(dx: float, dy: float, half: float, radius: float) -> float:
-    """Exact Euclidean signed distance to an axis-aligned rounded square."""
-    bx = half - radius
-    qx = abs(dx) - bx
-    qy = abs(dy) - bx
+def _rounded_rect_sdf(dx: float, dy: float, hx: float, hy: float, r: float) -> float:
+    """Exact Euclidean signed distance to an axis-aligned rounded rectangle."""
+    qx = abs(dx) - (hx - r)
+    qy = abs(dy) - (hy - r)
     ox = qx if qx > 0.0 else 0.0
     oy = qy if qy > 0.0 else 0.0
     outside = math.hypot(ox, oy)
     inside = qx if qx > qy else qy
     if inside > 0.0:
         inside = 0.0
-    return outside + inside - radius
+    return outside + inside - r
 
 
-def _build_ellipse_arc_lut(a: float, b: float, steps: int = 2048) -> Tuple[List[float], float]:
-    """Precompute cumulative arc length s(t) for t in [0, 2*pi]."""
-    lut = [0.0] * (steps + 1)
-    dt = math.tau / steps
-    acc = 0.0
-    for i in range(steps):
-        t_mid = (i + 0.5) * dt
-        ds = math.hypot(-a * math.sin(t_mid), b * math.cos(t_mid)) * dt
-        acc += ds
-        lut[i + 1] = acc
-    return lut, acc
+def _rect_sdf(px: float, py: float, x0: float, y0: float, x1: float, y1: float) -> float:
+    """Exact signed distance to an axis-aligned sharp rectangle."""
+    cx = (x0 + x1) * 0.5
+    cy = (y0 + y1) * 0.5
+    hx = (x1 - x0) * 0.5
+    hy = (y1 - y0) * 0.5
+    dx = abs(px - cx) - hx
+    dy = abs(py - cy) - hy
+    ox = dx if dx > 0.0 else 0.0
+    oy = dy if dy > 0.0 else 0.0
+    inside = dx if dx > dy else dy
+    if inside > 0.0:
+        inside = 0.0
+    return math.hypot(ox, oy) + inside
 
 
-def _ellipse_closest_dist_and_angle(
-    u: float, v: float, a: float, b: float
-) -> Tuple[float, float]:
-    """Sub-pixel accurate Euclidean distance and parameter angle t to an ellipse.
-
-    Uses circle-mapped initial angle followed by 3 damped Newton iterations on
-    the orthogonality condition <(a cos t - u, b sin t - v), (-a sin t, b cos t)> = 0.
-    """
-    t = math.atan2(v * a, u * b)
-    a2_minus_b2 = a * a - b * b
-    for _ in range(3):
-        ct = math.cos(t)
-        st = math.sin(t)
-        # f(t) = (a^2 - b^2) sin t cos t - a u sin t + b v cos t
-        f = a2_minus_b2 * st * ct - a * u * st + b * v * ct
-        df = a2_minus_b2 * (ct * ct - st * st) - a * u * ct - b * v * st
-        if abs(df) < 1e-6:
-            break
-        step = f / df
-        if step > 0.5:
-            step = 0.5
-        elif step < -0.5:
-            step = -0.5
-        t -= step
-        if abs(step) < 1e-5:
-            break
-    ex = a * math.cos(t)
-    ey = b * math.sin(t)
-    return math.hypot(u - ex, v - ey), t
+def _outer_d_sdf(px: float, py: float) -> float:
+    """Exact signed distance to the outer 'D' silhouette."""
+    if px >= D_ARC_CX:
+        return math.hypot(px - D_ARC_CX, py - D_ARC_CY) - D_OUTER_R
+    # Left half: rounded on left edge (x = D_LEFT), flat join at x = D_ARC_CX.
+    # Extend the rounded rect right past D_ARC_CX by D_CORNER_R so only the left corners round.
+    rx_mid = (D_LEFT + (D_ARC_CX + D_CORNER_R)) * 0.5
+    rx_half = ((D_ARC_CX + D_CORNER_R) - D_LEFT) * 0.5
+    ry_mid = D_ARC_CY
+    ry_half = D_OUTER_R
+    d_left = _rounded_rect_sdf(px - rx_mid, py - ry_mid, rx_half, ry_half, D_CORNER_R)
+    d_circle = math.hypot(px - D_ARC_CX, py - D_ARC_CY) - D_OUTER_R
+    return d_left if d_left < d_circle else d_circle
 
 
-def _paint_disc(
-    r_buf: array,
-    g_buf: array,
-    b_buf: array,
-    a_buf: array,
-    mask_buf: array,
-    size: int,
-    cx: float,
-    cy: float,
-    radius: float,
-    color_center: Tuple[float, float, float],
-    color_edge: Tuple[float, float, float],
-    alpha: float = 1.0,
-    highlight_offset: Tuple[float, float] = (0.0, 0.0),
-    highlight_color: Tuple[float, float, float] | None = None,
-    highlight_strength: float = 0.0,
-    clipped: bool = True,
-) -> None:
-    """Paint an analytically anti-aliased shaded circle onto premultiplied float buffers."""
-    pad = 2.0
-    x0 = max(0, int(math.floor(cx - radius - pad)))
-    x1 = min(size, int(math.ceil(cx + radius + pad)))
-    y0 = max(0, int(math.floor(cy - radius - pad)))
-    y1 = min(size, int(math.ceil(cy + radius + pad)))
-
-    c0r, c0g, c0b = color_center
-    c1r, c1g, c1b = color_edge
-    dr_c = c1r - c0r
-    dg_c = c1g - c0g
-    db_c = c1b - c0b
-    inv_r = 1.0 / max(radius, 1e-6)
-    hx = cx + highlight_offset[0] * radius
-    hy = cy + highlight_offset[1] * radius
-    inv_hr = 1.0 / max(radius * 0.78, 1e-6)
-    has_hl = highlight_color is not None and highlight_strength > 0.0
-    hr, hg, hb = highlight_color if highlight_color is not None else (0.0, 0.0, 0.0)
-
-    for y in range(y0, y1):
-        py = y + 0.5
-        dy = py - cy
-        dy2 = dy * dy
-        row = y * size
-        hdy = py - hy
-        hdy2 = hdy * hdy
-        for x in range(x0, x1):
-            idx = row + x
-            m = mask_buf[idx] if clipped else 1.0
-            if m <= 0.0:
-                continue
-            px = x + 0.5
-            dx = px - cx
-            dist = math.sqrt(dx * dx + dy2)
-            cov = 0.5 + radius - dist
-            if cov <= 0.0:
-                continue
-            if cov > 1.0:
-                cov = 1.0
-            sa = cov * alpha * m
-            t = dist * inv_r
-            if t > 1.0:
-                t = 1.0
-            # Smooth radial shade curve
-            ts = t * t
-            sr = c0r + dr_c * ts
-            sg = c0g + dg_c * ts
-            sb = c0b + db_c * ts
-            if has_hl:
-                hdx = px - hx
-                ht = math.sqrt(hdx * hdx + hdy2) * inv_hr
-                if ht < 1.0:
-                    w = (1.0 - ht * ht)
-                    w = w * w * highlight_strength
-                    sr += (hr - sr) * w
-                    sg += (hg - sg) * w
-                    sb += (hb - sb) * w
-            inv = 1.0 - sa
-            r_buf[idx] = sr * sa + r_buf[idx] * inv
-            g_buf[idx] = sg * sa + g_buf[idx] * inv
-            b_buf[idx] = sb * sa + b_buf[idx] * inv
-            a_buf[idx] = sa + a_buf[idx] * inv
+def _inner_d_sdf(px: float, py: float) -> float:
+    """Exact signed distance to the inner 'D' counter hole."""
+    if px >= D_ARC_CX:
+        return math.hypot(px - D_ARC_CX, py - D_ARC_CY) - D_INNER_R
+    d_rect = _rect_sdf(px, py, D_INNER_LEFT, D_INNER_TOP, D_ARC_CX + D_INNER_R, D_INNER_BOTTOM)
+    d_circle = math.hypot(px - D_ARC_CX, py - D_ARC_CY) - D_INNER_R
+    return d_rect if d_rect < d_circle else d_circle
 
 
-def _paint_soft_glow(
-    r_buf: array,
-    g_buf: array,
-    b_buf: array,
-    a_buf: array,
-    mask_buf: array,
-    size: int,
-    cx: float,
-    cy: float,
-    radius: float,
-    color: Tuple[float, float, float],
-    peak_alpha: float,
-    falloff: float = 3.2,
-    clipped: bool = True,
-) -> None:
-    """Paint a smooth radial glow onto premultiplied float buffers."""
-    x0 = max(0, int(math.floor(cx - radius)))
-    x1 = min(size, int(math.ceil(cx + radius)))
-    y0 = max(0, int(math.floor(cy - radius)))
-    y1 = min(size, int(math.ceil(cy + radius)))
-
-    # Precompute 1D falloff LUT for speed
-    lut_n = 1024
-    lut = [0.0] * (lut_n + 1)
-    for i in range(lut_n + 1):
-        u = i / lut_n  # r^2 / R^2
-        # Smoothly tapered Gaussian that hits exact 0 at u = 1
-        taper = (1.0 - u)
-        lut[i] = math.exp(-falloff * u) * taper * taper
-
-    inv_r2 = 1.0 / max(radius * radius, 1e-6)
-    cr, cg, cb = color
-
-    for y in range(y0, y1):
-        dy = (y + 0.5) - cy
-        dy2 = dy * dy
-        row = y * size
-        for x in range(x0, x1):
-            idx = row + x
-            m = mask_buf[idx] if clipped else 1.0
-            if m <= 0.0:
-                continue
-            dx = (x + 0.5) - cx
-            u = (dx * dx + dy2) * inv_r2
-            if u >= 1.0:
-                continue
-            sa = lut[int(u * lut_n)] * peak_alpha * m
-            if sa <= 1e-4:
-                continue
-            inv = 1.0 - sa
-            r_buf[idx] = cr * sa + r_buf[idx] * inv
-            g_buf[idx] = cg * sa + g_buf[idx] * inv
-            b_buf[idx] = cb * sa + b_buf[idx] * inv
-            a_buf[idx] = sa + a_buf[idx] * inv
+def _d_ring_sdf(px: float, py: float) -> float:
+    """Exact signed distance to the hollow 'D' shape (outer minus inner)."""
+    d_out = _outer_d_sdf(px, py)
+    d_in = _inner_d_sdf(px, py)
+    neg_in = -d_in
+    return d_out if d_out > neg_in else neg_in
 
 
-def _paint_ring(
-    r_buf: array,
-    g_buf: array,
-    b_buf: array,
-    a_buf: array,
-    mask_buf: array,
-    size: int,
-    cx: float,
-    cy: float,
-    radius: float,
-    stroke_width: float,
-    color_hi: Tuple[float, float, float],
-    color_lo: Tuple[float, float, float],
-    alpha: float = 1.0,
-) -> None:
-    """Paint an analytically anti-aliased shaded circular ring."""
-    hw = stroke_width * 0.5
-    outer = radius + hw + 2.0
-    inner_sq = max(0.0, radius - hw - 2.0) ** 2
-    outer_sq = outer * outer
-
-    x0 = max(0, int(math.floor(cx - outer)))
-    x1 = min(size, int(math.ceil(cx + outer)))
-    y0 = max(0, int(math.floor(cy - outer)))
-    y1 = min(size, int(math.ceil(cy + outer)))
-
-    r0, g0, b0 = color_hi
-    r1, g1, b1 = color_lo
-    dr = r1 - r0
-    dg = g1 - g0
-    db = b1 - b0
-    inv_span = 1.0 / max(2.0 * outer, 1e-6)
-
-    for y in range(y0, y1):
-        dy = (y + 0.5) - cy
-        dy2 = dy * dy
-        row = y * size
-        for x in range(x0, x1):
-            dx = (x + 0.5) - cx
-            d2 = dx * dx + dy2
-            if d2 < inner_sq or d2 > outer_sq:
-                continue
-            idx = row + x
-            m = mask_buf[idx]
-            if m <= 0.0:
-                continue
-            dist = abs(math.sqrt(d2) - radius)
-            cov = 0.5 + hw - dist
-            if cov <= 0.0:
-                continue
-            if cov > 1.0:
-                cov = 1.0
-            # Subtle directional lighting from top-left (-0.7, -0.7) to bottom-right
-            lt = _clamp01(0.5 + (dx * 0.65 + dy * 0.76) * inv_span)
-            sr = r0 + dr * lt
-            sg = g0 + dg * lt
-            sb = b0 + db * lt
-            sa = cov * alpha * m
-            inv = 1.0 - sa
-            r_buf[idx] = sr * sa + r_buf[idx] * inv
-            g_buf[idx] = sg * sa + g_buf[idx] * inv
-            b_buf[idx] = sb * sa + b_buf[idx] * inv
-            a_buf[idx] = sa + a_buf[idx] * inv
+def _prepare_triangle_edges(
+    a: Tuple[float, float], b: Tuple[float, float], c: Tuple[float, float]
+) -> Tuple[Tuple[float, float, float, float, float, float], ...]:
+    """Precompute segment endpoints & outward unit normals for CCW/CW triangle SDF."""
+    pts = (a, b, c)
+    # Signed area * 2 (in y-down SVG coords, positive area => clockwise on screen)
+    area2 = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+    sign = 1.0 if area2 > 0.0 else -1.0
+    edges = []
+    for i in range(3):
+        x0, y0 = pts[i]
+        x1, y1 = pts[(i + 1) % 3]
+        ex, ey = x1 - x0, y1 - y0
+        elen = math.hypot(ex, ey)
+        # Outward unit normal in y-down coords
+        nx = (ey / elen) * sign
+        ny = (-ex / elen) * sign
+        edges.append((x0, y0, ex, ey, nx, ny))
+    return tuple(edges)
 
 
-def _paint_ellipse_orbit(
-    r_buf: array,
-    g_buf: array,
-    b_buf: array,
-    a_buf: array,
-    mask_buf: array,
-    size: int,
-    cx: float,
-    cy: float,
-    rx: float,
-    ry: float,
-    deg: float,
-    stroke_width: float,
-    color: Tuple[float, float, float],
-    alpha: float,
-    glow_width: float = 0.0,
-    glow_alpha: float = 0.0,
-    dashes: int = 0,
-    duty: float = 0.54,
-    depth_fade: bool = False,
-) -> None:
-    """Paint a rotated solid or uniform-arc-length dashed ellipse with exact SDF AA."""
-    th = math.radians(deg)
-    ct = math.cos(th)
-    st = math.sin(th)
-    hw = stroke_width * 0.5
-    max_reach = max(hw + 2.0, glow_width + 2.0)
+_TRI_EDGES = _prepare_triangle_edges(TRI_A, TRI_B, TRI_C)
 
-    # Tight axis-aligned bounding box of rotated ellipse + reach
-    half_w = math.hypot(rx * ct, ry * st) + max_reach
-    half_h = math.hypot(rx * st, ry * ct) + max_reach
-    x0 = max(0, int(math.floor(cx - half_w)))
-    x1 = min(size, int(math.ceil(cx + half_w)))
-    y0 = max(0, int(math.floor(cy - half_h)))
-    y1 = min(size, int(math.ceil(cy + half_h)))
 
-    # Conservative quadratic ring reject bounds
-    inv_a = 1.0 / rx
-    inv_b = 1.0 / ry
-    q_min = max(0.0, 1.0 - max_reach / min(rx, ry)) ** 2
-    q_max = (1.0 + max_reach / min(rx, ry)) ** 2
-
-    arc_lut: List[float] = []
-    period = 1.0
-    dash_len = 1.0
-    lut_steps = 2048
-    if dashes > 0:
-        arc_lut, total_len = _build_ellipse_arc_lut(rx, ry, lut_steps)
-        period = total_len / dashes
-        dash_len = period * duty
-    inv_tau = lut_steps / math.tau
-
-    cr, cg, cb = color
-    inv_gw2 = 1.0 / max(glow_width * glow_width * 0.28, 1e-6) if glow_width > 0.0 else 0.0
-
-    for y in range(y0, y1):
-        dy = (y + 0.5) - cy
-        row = y * size
-        for x in range(x0, x1):
-            idx = row + x
-            m = mask_buf[idx]
-            if m <= 0.0:
-                continue
-            dx = (x + 0.5) - cx
-            # Rotate into ellipse local coordinates (inverse rotation by -th)
-            u = dx * ct + dy * st
-            v = -dx * st + dy * ct
-            ua = u * inv_a
-            vb = v * inv_b
-            q = ua * ua + vb * vb
-            if q < q_min or q > q_max:
-                continue
-
-            d_perp, t = _ellipse_closest_dist_and_angle(u, v, rx, ry)
-            if d_perp > max_reach:
-                continue
-
-            # Optional subtle 3D depth shading along the ellipse (front arc brighter)
-            depth_mult = 1.0
-            if depth_fade:
-                # Front/lower arc (sin(t) > 0) crisp bright; back/upper arc gently softer
-                depth_mult = 0.80 + 0.20 * (0.5 + 0.5 * math.sin(t))
-
-            # Optional outer glow halo
-            if glow_alpha > 0.0 and d_perp < glow_width:
-                taper = 1.0 - d_perp / glow_width
-                ga = math.exp(-d_perp * d_perp * inv_gw2) * taper * glow_alpha * depth_mult * m
-                if ga > 1e-4:
-                    inv_g = 1.0 - ga
-                    r_buf[idx] = cr * ga + r_buf[idx] * inv_g
-                    g_buf[idx] = cg * ga + g_buf[idx] * inv_g
-                    b_buf[idx] = cb * ga + b_buf[idx] * inv_g
-                    a_buf[idx] = ga + a_buf[idx] * inv_g
-
-            if d_perp > hw + 1.5:
-                continue
-
-            if dashes > 0:
-                # Uniform arc-length dashing with true Euclidean rounded caps
-                t_pos = t % math.tau
-                f_idx = t_pos * inv_tau
-                i0 = int(f_idx)
-                frac = f_idx - i0
-                s = arc_lut[i0] + (arc_lut[i0 + 1] - arc_lut[i0]) * frac
-                phase = s % period
-                if phase <= dash_len:
-                    d_along = 0.0
-                else:
-                    d_along = min(phase - dash_len, period - phase)
-                eff_dist = math.hypot(d_perp, d_along) if d_along > 0.0 else d_perp
-            else:
-                eff_dist = d_perp
-
-            cov = 0.5 + hw - eff_dist
-            if cov <= 0.0:
-                continue
-            if cov > 1.0:
-                cov = 1.0
-
-            sa = cov * alpha * depth_mult * m
-            inv = 1.0 - sa
-            r_buf[idx] = cr * sa + r_buf[idx] * inv
-            g_buf[idx] = cg * sa + g_buf[idx] * inv
-            b_buf[idx] = cb * sa + b_buf[idx] * inv
-            a_buf[idx] = sa + a_buf[idx] * inv
+def _triangle_sdf(px: float, py: float) -> float:
+    """Exact Euclidean signed distance to the Play triangle."""
+    min_d2 = 1e18
+    max_signed = -1e18
+    for x0, y0, ex, ey, nx, ny in _TRI_EDGES:
+        vx, vy = px - x0, py - y0
+        s = vx * nx + vy * ny
+        if s > max_signed:
+            max_signed = s
+        e2 = ex * ex + ey * ey
+        t = (vx * ex + vy * ey) / e2
+        if t < 0.0:
+            t = 0.0
+        elif t > 1.0:
+            t = 1.0
+        dx = vx - ex * t
+        dy = vy - ey * t
+        d2 = dx * dx + dy * dy
+        if d2 < min_d2:
+            min_d2 = d2
+    dist = math.sqrt(min_d2)
+    return dist if max_signed > 0.0 else -dist
 
 
 def render_master_rgba(size: int = SIZE) -> bytearray:
-    """Render the canonical DMRun orbital app icon at `size x size` RGBA."""
-    n = size * size
-    r_buf = array("f", [0.0]) * n
-    g_buf = array("f", [0.0]) * n
-    b_buf = array("f", [0.0]) * n
-    a_buf = array("f", [0.0]) * n
-    mask_buf = array("f", [0.0]) * n
+    """Render the canonical flat D + Play DMRun app icon at `size x size` RGBA."""
+    out = bytearray(size * size * 4)
+    scale = SIZE / float(size)
+    inv_scale = float(size) / SIZE  # pixels per master unit
 
-    scale = size / float(SIZE)
-    cx = CX * scale
-    cy = CY * scale
-    half = SQUIRCLE_HALF * scale
-    rad = SQUIRCLE_RADIUS * scale
-    flat_half = half - rad
-    rim_w = 7.5 * scale
+    bg_r, bg_g, bg_b = BG_DARK
+    rim_r, rim_g, rim_b = RIM_GRAY
+    cb_r, cb_g, cb_b = COBALT
+    hi_r, hi_g, hi_b = COBALT_HI
 
-    # 1. Squircle mask + rich charcoal base gradient + subtle warm amber/copper rim bevel
-    bg_tr, bg_tg, bg_tb = BG_TOP
-    bg_br, bg_bg, bg_bb = BG_BOTTOM
-    ar, ag, ab = AMBER_BRIGHT
-    cr, cg, cb = COPPER_CORE
-    inv_span = 1.0 / max(2.0 * half, 1e-6)
+    d_xmin = D_LEFT - 4.0
+    d_xmax = D_ARC_CX + D_OUTER_R + 4.0
+    d_ymin = D_TOP - 4.0
+    d_ymax = D_BOTTOM + 4.0
 
-    y_min = max(0, int(math.floor(cy - half - 2.0)))
-    y_max = min(size, int(math.ceil(cy + half + 2.0)))
-    x_min = max(0, int(math.floor(cx - half - 2.0)))
-    x_max = min(size, int(math.ceil(cx + half + 2.0)))
+    tri_xmin = TRI_A[0] - 4.0
+    tri_xmax = TRI_B[0] + 4.0
+    tri_ymin = TRI_A[1] - 4.0
+    tri_ymax = TRI_C[1] + 4.0
 
-    for y in range(y_min, y_max):
-        dy = (y + 0.5) - cy
+    tile_flat_half = TILE_HALF - TILE_RADIUS - RIM_WIDTH - 4.0
+
+    for y in range(size):
+        py = (y + 0.5) * scale
+        dy = py - CY
         ady = abs(dy)
-        row = y * size
-        vy = _clamp01((dy + half) * inv_span)
-        base_r = bg_tr + (bg_br - bg_tr) * vy
-        base_g = bg_tg + (bg_bg - bg_tg) * vy
-        base_b = bg_tb + (bg_bb - bg_tb) * vy
+        in_d_y = d_ymin <= py <= d_ymax
+        in_tri_y = tri_ymin <= py <= tri_ymax
+        row_off = y * size * 4
 
-        for x in range(x_min, x_max):
-            dx = (x + 0.5) - cx
+        for x in range(size):
+            px = (x + 0.5) * scale
+            dx = px - CX
             adx = abs(dx)
-            if adx <= flat_half and ady <= flat_half:
-                # Strictly inside interior, far from rim and corners
-                idx = row + x
-                mask_buf[idx] = 1.0
-                r_buf[idx] = base_r
-                g_buf[idx] = base_g
-                b_buf[idx] = base_b
-                a_buf[idx] = 1.0
-                continue
 
-            sd = _rounded_rect_sdf(dx, dy, half, rad)
-            if sd >= 1.0:
-                continue
-            cov = 1.0 if sd <= -0.5 else _clamp01(0.5 - sd)
-            idx = row + x
-            mask_buf[idx] = cov
+            # 1. Outer rounded tile + subtle #343434 architectural rim
+            if adx <= tile_flat_half and ady <= tile_flat_half:
+                tile_cov = 1.0
+                r, g, b = bg_r, bg_g, bg_b
+            else:
+                sd_tile = _rounded_rect_sdf(dx, dy, TILE_HALF, TILE_HALF, TILE_RADIUS)
+                sd_px = sd_tile * inv_scale
+                if sd_px >= 0.5:
+                    continue
+                tile_cov = 1.0 if sd_px <= -0.5 else _clamp01(0.5 - sd_px)
+                # Rim covers sd_tile in [-RIM_WIDTH, 0]
+                rim_inner_px = (sd_tile + RIM_WIDTH) * inv_scale
+                if rim_inner_px <= -0.5:
+                    r, g, b = bg_r, bg_g, bg_b
+                else:
+                    rim_t = 1.0 if rim_inner_px >= 0.5 else _clamp01(0.5 + rim_inner_px)
+                    r = bg_r + (rim_r - bg_r) * rim_t
+                    g = bg_g + (rim_g - bg_g) * rim_t
+                    b = bg_b + (rim_b - bg_b) * rim_t
 
-            sr, sg, sb = base_r, base_g, base_b
-            # Subtle inner rim bevel (inset slightly inside outer AA edge for clean silhouette)
-            if -rim_w - 2.0 < sd < -0.5:
-                rim_in = _smoothstep(-rim_w - 2.0, -rim_w * 0.45, sd)
-                rim_out = 1.0 - _smoothstep(-2.2 * scale, -0.5 * scale, sd)
-                rim_cov = rim_in * rim_out
-                lt = _clamp01(0.5 + (dx * 0.55 + dy * 0.84) * inv_span)
-                rr = ar + (cr - ar) * lt
-                rg = ag + (cg - ag) * lt
-                rb = ab + (cb - ab) * lt
-                ra = (0.34 - 0.16 * lt) * rim_cov
-                inv_r = 1.0 - ra
-                sr = rr * ra + sr * inv_r
-                sg = rg * ra + sg * inv_r
-                sb = rb * ra + sb * inv_r
+            # 2. Geometric 'D' frame (#2b67d5 with #6fa0ff top-right quarter-arc)
+            if in_d_y and d_xmin <= px <= d_xmax:
+                sd_d = _d_ring_sdf(px, py) * inv_scale
+                if sd_d < 0.5:
+                    d_cov = 1.0 if sd_d <= -0.5 else _clamp01(0.5 - sd_d)
+                    # Crisp anti-aliased quarter-arc split at x = D_ARC_CX, y = D_ARC_CY
+                    hi_x = _clamp01(0.5 + (px - D_ARC_CX) * inv_scale)
+                    hi_y = _clamp01(0.5 + (D_ARC_CY - py) * inv_scale)
+                    hi_t = hi_x * hi_y
+                    dr = cb_r + (hi_r - cb_r) * hi_t
+                    dg = cb_g + (hi_g - cb_g) * hi_t
+                    db = cb_b + (hi_b - cb_b) * hi_t
+                    inv_d = 1.0 - d_cov
+                    r = dr * d_cov + r * inv_d
+                    g = dg * d_cov + g * inv_d
+                    b = db * d_cov + b * inv_d
 
-            r_buf[idx] = sr * cov
-            g_buf[idx] = sg * cov
-            b_buf[idx] = sb * cov
-            a_buf[idx] = cov
+            # 3. Pure-white Play/Run triangle
+            if in_tri_y and tri_xmin <= px <= tri_xmax:
+                sd_tri = _triangle_sdf(px, py) * inv_scale
+                if sd_tri < 0.5:
+                    t_cov = 1.0 if sd_tri <= -0.5 else _clamp01(0.5 - sd_tri)
+                    inv_t = 1.0 - t_cov
+                    r = t_cov + r * inv_t
+                    g = t_cov + g * inv_t
+                    b = t_cov + b * inv_t
 
-    # 2. Warm copper & bright amber ambient glows inside the squircle
-    _paint_soft_glow(
-        r_buf, g_buf, b_buf, a_buf, mask_buf, size,
-        cx, cy - 10.0 * scale, 485.0 * scale,
-        COPPER_CORE, peak_alpha=0.48, falloff=2.0,
-    )
-    _paint_soft_glow(
-        r_buf, g_buf, b_buf, a_buf, mask_buf, size,
-        cx, cy, 360.0 * scale,
-        AMBER_BRIGHT, peak_alpha=0.32, falloff=2.6,
-    )
-    # Subtle warm upper-left sheen for tactile squircle depth
-    _paint_soft_glow(
-        r_buf, g_buf, b_buf, a_buf, mask_buf, size,
-        cx - 140.0 * scale, cy - 290.0 * scale, 360.0 * scale,
-        AMBER_BRIGHT, peak_alpha=0.075, falloff=2.8,
-    )
+            off = row_off + x * 4
+            out[off] = 255 if r >= 1.0 else (0 if r <= 0.0 else int(r * 255.0 + 0.5))
+            out[off + 1] = 255 if g >= 1.0 else (0 if g <= 0.0 else int(g * 255.0 + 0.5))
+            out[off + 2] = 255 if b >= 1.0 else (0 if b <= 0.0 else int(b * 255.0 + 0.5))
+            out[off + 3] = int(tile_cov * 255.0 + 0.5)
 
-    # 3. Secondary dashed warm amber orbit (+24 deg)
-    _paint_ellipse_orbit(
-        r_buf, g_buf, b_buf, a_buf, mask_buf, size,
-        cx, cy,
-        ORBIT2_RX * scale, ORBIT2_RY * scale, ORBIT2_DEG,
-        ORBIT2_STROKE * scale,
-        AMBER_WARM, alpha=0.66,
-        glow_width=24.0 * scale, glow_alpha=0.10,
-        dashes=ORBIT2_DASHES, duty=ORBIT2_DUTY,
-        depth_fade=False,
-    )
-
-    # 4. Primary solid bright amber orbit (-20 deg)
-    _paint_ellipse_orbit(
-        r_buf, g_buf, b_buf, a_buf, mask_buf, size,
-        cx, cy,
-        ORBIT1_RX * scale, ORBIT1_RY * scale, ORBIT1_DEG,
-        ORBIT1_STROKE * scale,
-        AMBER_BRIGHT, alpha=0.92,
-        glow_width=40.0 * scale, glow_alpha=0.22,
-        dashes=0,
-        depth_fade=True,
-    )
-
-    # 5. Central station core (soft separation shadow + dark slate disc + amber rim + copper core)
-    _paint_soft_glow(
-        r_buf, g_buf, b_buf, a_buf, mask_buf, size,
-        cx, cy + 6.0 * scale, (CORE_HOUSING_R + 54.0) * scale,
-        (7 / 255.0, 9 / 255.0, 14 / 255.0), peak_alpha=0.58, falloff=3.6,
-    )
-    _paint_disc(
-        r_buf, g_buf, b_buf, a_buf, mask_buf, size,
-        cx, cy, CORE_HOUSING_R * scale,
-        PANEL_MID, PANEL_DARK, alpha=1.0,
-        highlight_offset=(-0.28, -0.32),
-        highlight_color=(52 / 255.0, 58 / 255.0, 72 / 255.0),
-        highlight_strength=0.35,
-    )
-    # Warm inner glow inside the dark slate housing around the copper core
-    _paint_soft_glow(
-        r_buf, g_buf, b_buf, a_buf, mask_buf, size,
-        cx, cy, (CORE_HOUSING_R - 8.0) * scale,
-        COPPER_CORE, peak_alpha=0.32, falloff=3.0,
-    )
-    # Bold luminous bright amber outer rim
-    _paint_ring(
-        r_buf, g_buf, b_buf, a_buf, mask_buf, size,
-        cx, cy, CORE_HOUSING_R * scale, CORE_RIM_STROKE * scale,
-        AMBER_HOT, AMBER_WARM, alpha=0.98,
-    )
-    # Luminous warm copper inner reactor core (#965021)
-    _paint_disc(
-        r_buf, g_buf, b_buf, a_buf, mask_buf, size,
-        cx, cy, CORE_INNER_R * scale,
-        COPPER_CORE, COPPER_DEEP, alpha=1.0,
-        highlight_offset=(-0.28, -0.30),
-        highlight_color=COPPER_LIGHT,
-        highlight_strength=0.72,
-    )
-
-    # 6. Three luminous orbital nodes (with soft colored glows + specular core highlights)
-    # 6a. Upper-right warm amber node (#ffb578)
-    nx1, ny1 = NODE_AMBER_POS[0] * scale, NODE_AMBER_POS[1] * scale
-    _paint_soft_glow(
-        r_buf, g_buf, b_buf, a_buf, mask_buf, size,
-        nx1, ny1, NODE_AMBER_R * 2.55 * scale,
-        AMBER_WARM, peak_alpha=0.38, falloff=3.2,
-    )
-    _paint_disc(
-        r_buf, g_buf, b_buf, a_buf, mask_buf, size,
-        nx1, ny1, NODE_AMBER_R * scale,
-        AMBER_WARM, (226 / 255.0, 140 / 255.0, 74 / 255.0), alpha=1.0,
-        highlight_offset=(-0.28, -0.28),
-        highlight_color=AMBER_HOT,
-        highlight_strength=0.75,
-    )
-
-    # 6b. Lower-left emerald satellite node (#68dba3)
-    nx2, ny2 = NODE_EMERALD_POS[0] * scale, NODE_EMERALD_POS[1] * scale
-    _paint_soft_glow(
-        r_buf, g_buf, b_buf, a_buf, mask_buf, size,
-        nx2, ny2, NODE_EMERALD_R * 2.65 * scale,
-        EMERALD_OK, peak_alpha=0.36, falloff=3.2,
-    )
-    _paint_disc(
-        r_buf, g_buf, b_buf, a_buf, mask_buf, size,
-        nx2, ny2, NODE_EMERALD_R * scale,
-        EMERALD_OK, (62 / 255.0, 178 / 255.0, 126 / 255.0), alpha=1.0,
-        highlight_offset=(-0.28, -0.28),
-        highlight_color=EMERALD_HOT,
-        highlight_strength=0.72,
-    )
-
-    # 6c. Lower-right warm gold satellite node (#ffcc80)
-    nx3, ny3 = NODE_GOLD_POS[0] * scale, NODE_GOLD_POS[1] * scale
-    _paint_soft_glow(
-        r_buf, g_buf, b_buf, a_buf, mask_buf, size,
-        nx3, ny3, NODE_GOLD_R * 2.55 * scale,
-        GOLD_WARN, peak_alpha=0.34, falloff=3.3,
-    )
-    _paint_disc(
-        r_buf, g_buf, b_buf, a_buf, mask_buf, size,
-        nx3, ny3, NODE_GOLD_R * scale,
-        GOLD_WARN, (228 / 255.0, 162 / 255.0, 78 / 255.0), alpha=1.0,
-        highlight_offset=(-0.28, -0.28),
-        highlight_color=AMBER_HOT,
-        highlight_strength=0.68,
-    )
-
-    # Un-premultiply and quantize to 8-bit RGBA
-    out = bytearray(n * 4)
-    for i in range(n):
-        a = a_buf[i]
-        if a <= 0.0:
-            continue
-        if a > 1.0:
-            a = 1.0
-        inv_a = 1.0 / a
-        r = r_buf[i] * inv_a
-        g = g_buf[i] * inv_a
-        b = b_buf[i] * inv_a
-        off = i * 4
-        out[off] = 255 if r >= 1.0 else (0 if r <= 0.0 else int(r * 255.0 + 0.5))
-        out[off + 1] = 255 if g >= 1.0 else (0 if g <= 0.0 else int(g * 255.0 + 0.5))
-        out[off + 2] = 255 if b >= 1.0 else (0 if b <= 0.0 else int(b * 255.0 + 0.5))
-        out[off + 3] = int(a * 255.0 + 0.5)
     return out
 
 
@@ -802,7 +348,7 @@ def encode_png_rgba(width: int, height: int, rgba: bytes | bytearray) -> bytes:
     for y in range(height):
         src_off = y * stride
         dst_off = y * (1 + stride)
-        # Filter type 1 (Sub) compresses smooth gradients and flat dark interiors tightly
+        # Filter type 1 (Sub) compresses flat solid interiors tightly
         raw[dst_off] = 1
         row = mv[src_off : src_off + stride]
         out_base = dst_off + 1
@@ -818,124 +364,23 @@ def encode_png_rgba(width: int, height: int, rgba: bytes | bytearray) -> bytes:
     )
 
 
-def build_svg_markup() -> str:
-    """Build the matching crisp vector SVG logo for web/favicon/docs usage."""
-    x_box = int(SQUIRCLE_INSET)
-    w_box = int(SIZE - 2 * SQUIRCLE_INSET)
-    rx_box = int(SQUIRCLE_RADIUS)
-    nx1, ny1 = NODE_AMBER_POS
-    nx2, ny2 = NODE_EMERALD_POS
-    nx3, ny3 = NODE_GOLD_POS
+def build_svg_markup(title: str = "DMRun") -> str:
+    """Build the canonical flat geometric D + Play vector SVG logo."""
+    return f"""<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024" role="img" aria-label="{title}">
+  <title>{title}</title>
+  <rect x="64" y="64" width="896" height="896" rx="208" fill="#181818"/>
+  <rect x="70" y="70" width="884" height="884" rx="202" fill="none" stroke="#343434" stroke-width="12"/>
+  <path fill="#2b67d5" fill-rule="evenodd" d="M 250 216 H 518 A 296 296 0 0 1 518 808 H 250 A 28 28 0 0 1 222 780 V 244 A 28 28 0 0 1 250 216 Z M 338 332 V 692 H 518 A 180 180 0 0 0 518 332 Z"/>
+  <path fill="#6fa0ff" d="M 518 216 A 296 296 0 0 1 814 512 H 698 A 180 180 0 0 0 518 332 Z"/>
+  <path fill="#ffffff" d="M 426 374 L 646 512 L 426 650 Z"/>
+</svg>
+"""
 
-    # Compute exact SVG stroke-dasharray for the secondary ellipse
-    _, perim2 = _build_ellipse_arc_lut(ORBIT2_RX, ORBIT2_RY, 2048)
-    period2 = perim2 / ORBIT2_DASHES
-    dash2 = period2 * ORBIT2_DUTY
-    gap2 = period2 - dash2
 
-    return f"""<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024" fill="none" role="img" aria-label="DMRun">
-  <defs>
-    <clipPath id="dm-squircle-clip">
-      <rect x="{x_box}" y="{x_box}" width="{w_box}" height="{w_box}" rx="{rx_box}"/>
-    </clipPath>
-    <linearGradient id="dm-bg-grad" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0%" stop-color="#181b24"/>
-      <stop offset="55%" stop-color="#101219"/>
-      <stop offset="100%" stop-color="#0c0e14"/>
-    </linearGradient>
-    <linearGradient id="dm-rim-grad" x1="0.1" y1="0" x2="0.9" y2="1">
-      <stop offset="0%" stop-color="#ffc58a" stop-opacity="0.34"/>
-      <stop offset="100%" stop-color="#965021" stop-opacity="0.20"/>
-    </linearGradient>
-    <radialGradient id="dm-copper-glow" cx="50%" cy="50%" r="50%">
-      <stop offset="0%" stop-color="#965021" stop-opacity="0.48"/>
-      <stop offset="55%" stop-color="#965021" stop-opacity="0.18"/>
-      <stop offset="100%" stop-color="#965021" stop-opacity="0"/>
-    </radialGradient>
-    <radialGradient id="dm-amber-glow" cx="50%" cy="50%" r="50%">
-      <stop offset="0%" stop-color="#ffc58a" stop-opacity="0.32"/>
-      <stop offset="52%" stop-color="#ffc58a" stop-opacity="0.11"/>
-      <stop offset="100%" stop-color="#ffc58a" stop-opacity="0"/>
-    </radialGradient>
-    <radialGradient id="dm-core-shadow" cx="50%" cy="51%" r="50%">
-      <stop offset="0%" stop-color="#07090e" stop-opacity="0.60"/>
-      <stop offset="68%" stop-color="#07090e" stop-opacity="0.25"/>
-      <stop offset="100%" stop-color="#07090e" stop-opacity="0"/>
-    </radialGradient>
-    <radialGradient id="dm-housing-grad" cx="38%" cy="35%" r="65%">
-      <stop offset="0%" stop-color="#2c3140"/>
-      <stop offset="60%" stop-color="#222630"/>
-      <stop offset="100%" stop-color="#181b24"/>
-    </radialGradient>
-    <linearGradient id="dm-core-rim-grad" x1="0.15" y1="0.1" x2="0.85" y2="0.9">
-      <stop offset="0%" stop-color="#ffe4c2"/>
-      <stop offset="50%" stop-color="#ffc58a"/>
-      <stop offset="100%" stop-color="#ffb578"/>
-    </linearGradient>
-    <radialGradient id="dm-copper-core" cx="36%" cy="35%" r="68%">
-      <stop offset="0%" stop-color="#d47a36"/>
-      <stop offset="48%" stop-color="#965021"/>
-      <stop offset="100%" stop-color="#6a3412"/>
-    </radialGradient>
-    <radialGradient id="dm-node-amber" cx="36%" cy="35%" r="68%">
-      <stop offset="0%" stop-color="#ffe4c2"/>
-      <stop offset="45%" stop-color="#ffb578"/>
-      <stop offset="100%" stop-color="#e28c4a"/>
-    </radialGradient>
-    <radialGradient id="dm-node-emerald" cx="36%" cy="35%" r="68%">
-      <stop offset="0%" stop-color="#c4f8de"/>
-      <stop offset="45%" stop-color="#68dba3"/>
-      <stop offset="100%" stop-color="#3eb27e"/>
-    </radialGradient>
-    <radialGradient id="dm-node-gold" cx="36%" cy="35%" r="68%">
-      <stop offset="0%" stop-color="#ffe4c2"/>
-      <stop offset="48%" stop-color="#ffcc80"/>
-      <stop offset="100%" stop-color="#e4a24e"/>
-    </radialGradient>
-    <radialGradient id="dm-node-amber-glow" cx="50%" cy="50%" r="50%">
-      <stop offset="0%" stop-color="#ffb578" stop-opacity="0.38"/>
-      <stop offset="100%" stop-color="#ffb578" stop-opacity="0"/>
-    </radialGradient>
-    <radialGradient id="dm-node-emerald-glow" cx="50%" cy="50%" r="50%">
-      <stop offset="0%" stop-color="#68dba3" stop-opacity="0.36"/>
-      <stop offset="100%" stop-color="#68dba3" stop-opacity="0"/>
-    </radialGradient>
-    <radialGradient id="dm-node-gold-glow" cx="50%" cy="50%" r="50%">
-      <stop offset="0%" stop-color="#ffcc80" stop-opacity="0.34"/>
-      <stop offset="100%" stop-color="#ffcc80" stop-opacity="0"/>
-    </radialGradient>
-  </defs>
-
-  <g clip-path="url(#dm-squircle-clip)">
-    <rect x="{x_box}" y="{x_box}" width="{w_box}" height="{w_box}" rx="{rx_box}" fill="url(#dm-bg-grad)"/>
-    <circle cx="512" cy="502" r="485" fill="url(#dm-copper-glow)"/>
-    <circle cx="512" cy="512" r="360" fill="url(#dm-amber-glow)"/>
-
-    <!-- Secondary dashed warm amber orbit (+27 deg) -->
-    <ellipse cx="512" cy="512" rx="{ORBIT2_RX:.0f}" ry="{ORBIT2_RY:.0f}" transform="rotate({ORBIT2_DEG:.0f} 512 512)" stroke="#ffb578" stroke-opacity="0.66" stroke-width="{ORBIT2_STROKE:.1f}" stroke-linecap="round" stroke-dasharray="{dash2:.1f} {gap2:.1f}"/>
-
-    <!-- Primary solid bright amber orbit (-25 deg) with subtle halo -->
-    <ellipse cx="512" cy="512" rx="{ORBIT1_RX:.0f}" ry="{ORBIT1_RY:.0f}" transform="rotate({ORBIT1_DEG:.0f} 512 512)" stroke="#ffc58a" stroke-opacity="0.22" stroke-width="50"/>
-    <ellipse cx="512" cy="512" rx="{ORBIT1_RX:.0f}" ry="{ORBIT1_RY:.0f}" transform="rotate({ORBIT1_DEG:.0f} 512 512)" stroke="#ffc58a" stroke-opacity="0.92" stroke-width="{ORBIT1_STROKE:.0f}"/>
-
-    <!-- Central station housing & warm copper reactor core -->
-    <circle cx="512" cy="518" r="192" fill="url(#dm-core-shadow)"/>
-    <circle cx="512" cy="512" r="{CORE_HOUSING_R:.0f}" fill="url(#dm-housing-grad)" stroke="url(#dm-core-rim-grad)" stroke-width="{CORE_RIM_STROKE:.0f}"/>
-    <circle cx="512" cy="512" r="{CORE_INNER_R:.0f}" fill="url(#dm-copper-core)"/>
-
-    <!-- Orbital nodes: warm amber, emerald, and warm gold -->
-    <circle cx="{nx1:.1f}" cy="{ny1:.1f}" r="{NODE_AMBER_R * 2.4:.1f}" fill="url(#dm-node-amber-glow)"/>
-    <circle cx="{nx1:.1f}" cy="{ny1:.1f}" r="{NODE_AMBER_R:.0f}" fill="url(#dm-node-amber)"/>
-
-    <circle cx="{nx2:.1f}" cy="{ny2:.1f}" r="{NODE_EMERALD_R * 2.5:.1f}" fill="url(#dm-node-emerald-glow)"/>
-    <circle cx="{nx2:.1f}" cy="{ny2:.1f}" r="{NODE_EMERALD_R:.0f}" fill="url(#dm-node-emerald)"/>
-
-    <circle cx="{nx3:.1f}" cy="{ny3:.1f}" r="{NODE_GOLD_R * 2.4:.1f}" fill="url(#dm-node-gold-glow)"/>
-    <circle cx="{nx3:.1f}" cy="{ny3:.1f}" r="{NODE_GOLD_R:.0f}" fill="url(#dm-node-gold)"/>
-  </g>
-
-  <!-- Crisp warm amber/copper hairline squircle rim -->
-  <rect x="{x_box + 4}" y="{x_box + 4}" width="{w_box - 8}" height="{w_box - 8}" rx="{rx_box - 4}" stroke="url(#dm-rim-grad)" stroke-width="8"/>
+def build_activity_mono_svg() -> str:
+    """Build the matching 24x24 currentColor monochrome icon for VS Code Activity Bar."""
+    return """<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24">
+  <path fill="currentColor" fill-rule="evenodd" d="M 3 3 H 11.5 A 9 9 0 0 1 11.5 21 H 3 Z M 6 6 V 18 H 11.5 A 6 6 0 0 0 11.5 6 Z M 8.8 8.3 L 15.2 12 L 8.8 15.7 Z"/>
 </svg>
 """
 
@@ -954,7 +399,7 @@ def _write_atomic(path: Path, data: bytes) -> None:
 def main(argv: List[str] | None = None) -> int:
     repo_root = Path(__file__).resolve().parents[2]
     parser = argparse.ArgumentParser(
-        description="Generate deterministic warm amber/copper orbital DMRun brand icons."
+        description="Generate deterministic flat geometric D + Play DMRun brand icons."
     )
     parser.add_argument(
         "--repo-root",
@@ -985,16 +430,21 @@ def main(argv: List[str] | None = None) -> int:
     png_512 = encode_png_rgba(w512, h512, rgba_512)
 
     w256, h256, rgba_256 = halve_rgba_premul(w512, h512, rgba_512)
+    png_256 = encode_png_rgba(w256, h256, rgba_256)
     if args.web_icon_size == 128:
         w_web, h_web, rgba_web = halve_rgba_premul(w256, h256, rgba_256)
+        png_web = encode_png_rgba(w_web, h_web, rgba_web)
     else:
-        w_web, h_web, rgba_web = w256, h256, rgba_256
-    png_web = encode_png_rgba(w_web, h_web, rgba_web)
+        w_web, h_web = w256, h256
+        png_web = png_256
 
-    svg_bytes = build_svg_markup().encode("utf-8")
+    svg_bytes = build_svg_markup("DMRun").encode("utf-8")
+    studio_svg_bytes = build_svg_markup("DMRun Studio").encode("utf-8")
+    activity_svg_bytes = build_activity_mono_svg().encode("utf-8")
 
     outputs = [
         (root / "client/src/brand/dmrun-icon.svg", svg_bytes, "SVG 1024x1024"),
+        (root / "studio/assets/dmrun-studio-mark.svg", studio_svg_bytes, "SVG 1024x1024"),
         (root / "native-client/assets/app-icon.png", png_1024, "PNG 1024x1024"),
         (root / "client/brand/dmrun-mark.png", png_512, f"PNG {w512}x{h512}"),
         (root / "client/brand/dmrun-icon.png", png_web, f"PNG {w_web}x{h_web}"),
@@ -1002,6 +452,16 @@ def main(argv: List[str] | None = None) -> int:
             root / "client/dist/launcher-web/brand/dmrun-icon.png",
             png_web,
             f"PNG {w_web}x{h_web}",
+        ),
+        (
+            root / "tools/vscode-dmrun/media/dmrun-icon.png",
+            png_256,
+            f"PNG {w256}x{h256}",
+        ),
+        (
+            root / "tools/vscode-dmrun/media/dmrun-activity.svg",
+            activity_svg_bytes,
+            "SVG 24x24 mono",
         ),
     ]
 
@@ -1014,10 +474,13 @@ def main(argv: List[str] | None = None) -> int:
     if args.with_ico:
         make_ico = root / "tools/installers/windows/make_ico.py"
         dst_ico = root / "tools/installers/windows/dmrun-client.ico"
-        import subprocess
-
         res = subprocess.run(
-            [sys.executable, str(make_ico), str(root / "native-client/assets/app-icon.png"), str(dst_ico)],
+            [
+                sys.executable,
+                str(make_ico),
+                str(root / "native-client/assets/app-icon.png"),
+                str(dst_ico),
+            ],
             check=False,
         )
         if res.returncode != 0:

@@ -742,7 +742,7 @@ export class WebLauncherAdapter implements LauncherHostAdapter {
 
     const link = linkLook();
     const savedTheme = link.themeMode ?? this.loadJson<ThemeMode>('themeMode', 'dark');
-    const savedStyle = link.themeStyle ?? normalizeThemeStyle(this.loadJson<string>('themeStyle', 'default'));
+    const savedStyle = link.themeStyle ?? normalizeThemeStyle(this.loadJson<string>('themeStyle', 'flat'));
     const savedLocale = link.locale ?? normalizeLocale(this.loadJson<string>('locale', app.getLocale()), app.getLocale());
     const savedDevMode = this.loadJson<boolean>('developerMode', false);
     app.applySettingsState({

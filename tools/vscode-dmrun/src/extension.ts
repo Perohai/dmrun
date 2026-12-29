@@ -4,7 +4,6 @@ import * as http from "http";
 import * as https from "https";
 import * as os from "os";
 import * as path from "path";
-import { execFile } from "child_process";
 import {
   ClientState,
   DmrunLspClient,
@@ -16,9 +15,46 @@ import {
   PublishDiagnosticsParams,
   TraceLevel
 } from "./lspClient";
+import { AtelierBridge } from "./dmiBridge";
+import { DmiEditorProvider } from "./dmiEditor";
+import { DmmReadonlyEditorProvider, openDmmPreviewPanel } from "./dmmPreview";
+import {
+  DmAssetsTreeProvider,
+  DmObjectTreeProvider,
+  ObjectTreeItemNode,
+  openLspLocation
+} from "./objectTree";
+import {
+  DmControlCenterProvider,
+  WebClientTarget,
+  detectsSs13Cbt,
+  resolveEffectiveDefines
+} from "./controlCenter";
+import { getActiveLocale, t } from "./i18n";
+import {
+  downloadRuntimeFromGithub,
+  downloadToolchainFromGithub,
+  expandUserPath,
+  formatTerminalCommand,
+  formatTerminalCommandWithEnv,
+  getVscodePlatformTarget,
+  parsePortOrUrlInput,
+  resolveBinaryCrossPlatform
+} from "./platform";
 
 const DM_SELECTOR: vscode.DocumentFilter = { scheme: "file", language: "dm" };
 const DM_EXTENSIONS = new Set([".dm", ".dme", ".dmf", ".dms"]);
+const SEMANTIC_TOKEN_TYPES = [
+  "type",
+  "function",
+  "method",
+  "property",
+  "variable",
+  "parameter",
+  "macro",
+  "keyword"
+];
+const SEMANTIC_TOKEN_MODIFIERS = ["declaration", "readonly", "defaultLibrary"];
 
 interface HotReloadReport {
   ok?: boolean;
@@ -36,24 +72,6 @@ interface HotReloadReport {
   diagnostics?: Array<{ file?: string; line?: number; column?: number; message?: string }>;
 }
 
-interface ReproEngineRun {
-  engine: string;
-  exit_code: number;
-  timed_out?: boolean;
-  elapsed_ms?: number;
-  output?: string;
-  stderr?: string;
-}
-
-interface ReproReport {
-  source_kind?: string;
-  match?: boolean;
-  elapsed_ms?: number;
-  runs?: ReproEngineRun[];
-  diff?: string | null;
-  error?: string;
-}
-
 interface HttpResponse {
   statusCode: number;
   body: string;
@@ -61,15 +79,21 @@ interface HttpResponse {
 
 let activeClient: DmrunLspClient | null = null;
 let outputChannel: vscode.OutputChannel | null = null;
-let diffChannel: vscode.OutputChannel | null = null;
 let diagnosticsCollection: vscode.DiagnosticCollection | null = null;
 let statusBarItem: vscode.StatusBarItem | null = null;
 let lastLspState: ClientState = "stopped";
 let lastLspDetail = "";
+let controlCenterProvider: DmControlCenterProvider | null = null;
+let objectTreeProvider: DmObjectTreeProvider | null = null;
+let assetsTreeProvider: DmAssetsTreeProvider | null = null;
+let atelierBridge: AtelierBridge | null = null;
+let activeExtensionPath: string | undefined;
+let activeGlobalStoragePath: string | undefined;
 
 export async function activate(context: vscode.ExtensionContext): Promise<void> {
+  activeExtensionPath = context.extensionPath;
+  activeGlobalStoragePath = context.globalStorageUri?.fsPath;
   outputChannel = vscode.window.createOutputChannel("DMRun");
-  diffChannel = vscode.window.createOutputChannel("DMRun Diff Lab");
   diagnosticsCollection = vscode.languages.createDiagnosticCollection("dmrun");
 
   statusBarItem = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 100);
@@ -77,7 +101,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   updateStatusBar("stopped");
   statusBarItem.show();
 
-  context.subscriptions.push(outputChannel, diffChannel, diagnosticsCollection, statusBarItem);
+  context.subscriptions.push(outputChannel, diagnosticsCollection, statusBarItem);
 
   // Register Language Feature Providers backed by dmrun-lsp.
   context.subscriptions.push(
@@ -105,7 +129,9 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       },
       "/",
       ".",
-      ":"
+      ":",
+      '"',
+      "'"
     ),
 
     vscode.languages.registerDefinitionProvider(DM_SELECTOR, {
@@ -152,6 +178,8 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
             return undefined;
           }
           const md = new vscode.MarkdownString(markdownText);
+          md.isTrusted = true;
+          md.supportHtml = true;
           return new vscode.Hover(md, res.range ? toVsCodeRange(res.range) : undefined);
         } catch (err) {
           logError("hover", err);
@@ -209,6 +237,319 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     })
   );
 
+  // Extended LSP feature providers: References, Implementation, TypeDefinition, SignatureHelp, Rename, SemanticTokens, CodeLens, DocumentLink.
+  if (typeof vscode.languages.registerReferenceProvider === "function") {
+    context.subscriptions.push(
+      vscode.languages.registerReferenceProvider(DM_SELECTOR, {
+        async provideReferences(document, position, ctx, token) {
+          if (!activeClient?.isRunning) {
+            return undefined;
+          }
+          try {
+            const locs = await activeClient.references(
+              document.uri.toString(),
+              position.line,
+              position.character,
+              ctx.includeDeclaration,
+              token
+            );
+            return locs.map(toVsCodeLocation);
+          } catch (err) {
+            logError("references", err);
+            return undefined;
+          }
+        }
+      })
+    );
+  }
+
+  if (typeof vscode.languages.registerImplementationProvider === "function") {
+    context.subscriptions.push(
+      vscode.languages.registerImplementationProvider(DM_SELECTOR, {
+        async provideImplementation(document, position, token) {
+          if (!activeClient?.isRunning) {
+            return undefined;
+          }
+          try {
+            const locs = await activeClient.implementation(
+              document.uri.toString(),
+              position.line,
+              position.character,
+              token
+            );
+            return locs.map(toVsCodeLocation);
+          } catch (err) {
+            logError("implementation", err);
+            return undefined;
+          }
+        }
+      })
+    );
+  }
+
+  if (typeof vscode.languages.registerTypeDefinitionProvider === "function") {
+    context.subscriptions.push(
+      vscode.languages.registerTypeDefinitionProvider(DM_SELECTOR, {
+        async provideTypeDefinition(document, position, token) {
+          if (!activeClient?.isRunning) {
+            return undefined;
+          }
+          try {
+            const res = await activeClient.typeDefinition(
+              document.uri.toString(),
+              position.line,
+              position.character,
+              token
+            );
+            if (!res) {
+              return undefined;
+            }
+            return Array.isArray(res) ? res.map(toVsCodeLocation) : toVsCodeLocation(res);
+          } catch (err) {
+            logError("typeDefinition", err);
+            return undefined;
+          }
+        }
+      })
+    );
+  }
+
+  if (typeof vscode.languages.registerSignatureHelpProvider === "function") {
+    context.subscriptions.push(
+      vscode.languages.registerSignatureHelpProvider(
+        DM_SELECTOR,
+        {
+          async provideSignatureHelp(document, position, token) {
+            if (!activeClient?.isRunning) {
+              return undefined;
+            }
+            try {
+              const res = await activeClient.signatureHelp(
+                document.uri.toString(),
+                position.line,
+                position.character,
+                token
+              );
+              if (!res || !Array.isArray(res.signatures) || res.signatures.length === 0) {
+                return undefined;
+              }
+              const help = new vscode.SignatureHelp();
+              help.activeSignature = res.activeSignature ?? 0;
+              help.activeParameter = res.activeParameter ?? 0;
+              help.signatures = res.signatures.map((s) => {
+                const doc =
+                  typeof s.documentation === "string"
+                    ? s.documentation
+                    : s.documentation?.value
+                      ? new vscode.MarkdownString(s.documentation.value)
+                      : undefined;
+                const info = new vscode.SignatureInformation(s.label, doc);
+                info.parameters = (s.parameters ?? []).map(
+                  (p) =>
+                    new vscode.ParameterInformation(
+                      p.label,
+                      typeof p.documentation === "string" ? p.documentation : p.documentation?.value
+                    )
+                );
+                return info;
+              });
+              return help;
+            } catch (err) {
+              logError("signatureHelp", err);
+              return undefined;
+            }
+          }
+        },
+        "(",
+        ","
+      )
+    );
+  }
+
+  if (typeof vscode.languages.registerRenameProvider === "function") {
+    context.subscriptions.push(
+      vscode.languages.registerRenameProvider(DM_SELECTOR, {
+        async prepareRename(document, position, token) {
+          if (!activeClient?.isRunning) {
+            return undefined;
+          }
+          const res = await activeClient.prepareRename(
+            document.uri.toString(),
+            position.line,
+            position.character,
+            token
+          );
+          if (!res?.range) {
+            return undefined;
+          }
+          return {
+            range: toVsCodeRange(res.range),
+            placeholder: res.placeholder ?? ""
+          };
+        },
+        async provideRenameEdits(document, position, newName, token) {
+          if (!activeClient?.isRunning) {
+            return undefined;
+          }
+          try {
+            const res = await activeClient.rename(
+              document.uri.toString(),
+              position.line,
+              position.character,
+              newName,
+              token
+            );
+            if (!res?.changes) {
+              return undefined;
+            }
+            const edit = new vscode.WorkspaceEdit();
+            for (const [uriStr, edits] of Object.entries(res.changes)) {
+              const uri = vscode.Uri.parse(uriStr);
+              for (const te of edits) {
+                edit.replace(uri, toVsCodeRange(te.range), te.newText);
+              }
+            }
+            return edit;
+          } catch (err) {
+            logError("rename", err);
+            return undefined;
+          }
+        }
+      })
+    );
+  }
+
+  if (typeof vscode.languages.registerDocumentSemanticTokensProvider === "function") {
+    const legend = new vscode.SemanticTokensLegend(SEMANTIC_TOKEN_TYPES, SEMANTIC_TOKEN_MODIFIERS);
+    context.subscriptions.push(
+      vscode.languages.registerDocumentSemanticTokensProvider(
+        DM_SELECTOR,
+        {
+          async provideDocumentSemanticTokens(document, token) {
+            if (!activeClient?.isRunning || !getConfig().get<boolean>("enableSemanticTokens", true)) {
+              return undefined;
+            }
+            try {
+              const data = await activeClient.semanticTokensFull(document.uri.toString(), token);
+              return new vscode.SemanticTokens(new Uint32Array(data));
+            } catch (err) {
+              logError("semanticTokens", err);
+              return undefined;
+            }
+          }
+        },
+        legend
+      )
+    );
+  }
+
+  if (typeof vscode.languages.registerCodeLensProvider === "function") {
+    context.subscriptions.push(
+      vscode.languages.registerCodeLensProvider(DM_SELECTOR, {
+        async provideCodeLenses(document, token) {
+          if (!activeClient?.isRunning || !getConfig().get<boolean>("enableCodeLens", true)) {
+            return [];
+          }
+          try {
+            const lenses = await activeClient.codeLens(document.uri.toString(), token);
+            return lenses.map(
+              (l) =>
+                new vscode.CodeLens(
+                  toVsCodeRange(l.range),
+                  l.command
+                    ? {
+                        title: l.command.title,
+                        command: l.command.command,
+                        arguments: l.command.arguments
+                      }
+                    : undefined
+                )
+            );
+          } catch (err) {
+            logError("codeLens", err);
+            return [];
+          }
+        }
+      })
+    );
+  }
+
+  if (typeof vscode.languages.registerDocumentLinkProvider === "function") {
+    context.subscriptions.push(
+      vscode.languages.registerDocumentLinkProvider(DM_SELECTOR, {
+        async provideDocumentLinks(document, token) {
+          if (!activeClient?.isRunning) {
+            return [];
+          }
+          try {
+            const links = await activeClient.documentLink(document.uri.toString(), token);
+            return links.map((l) => {
+              const dl = new vscode.DocumentLink(
+                toVsCodeRange(l.range),
+                l.target ? vscode.Uri.parse(l.target) : undefined
+              );
+              if (l.tooltip) {
+                dl.tooltip = l.tooltip;
+              }
+              return dl;
+            });
+          } catch (err) {
+            logError("documentLink", err);
+            return [];
+          }
+        }
+      })
+    );
+  }
+
+  // Atelier Bridge (DMI / DMM via live dmrun-lsp or standalone CLI fallback)
+  atelierBridge = new AtelierBridge({
+    getClient: () => activeClient,
+    resolveLspBin: () => resolveBinary(getConfig().get<string>("lspPath", ""), "dmrun-lsp")
+  });
+
+  // Register Native DMI Custom Editor (`*.dmi`) & optional DMM Map Viewer (`*.dmm`)
+  if (typeof vscode.window.registerCustomEditorProvider === "function") {
+    const dmiProvider = new DmiEditorProvider({
+      bridge: atelierBridge,
+      getWorkspaceRoots,
+      onHotReloadRequested: async (filePath) => {
+        await handleHotReload(filePath);
+      }
+    });
+    const dmmViewer = new DmmReadonlyEditorProvider(createDmmPreviewHost(atelierBridge));
+    context.subscriptions.push(
+      vscode.window.registerCustomEditorProvider(DmiEditorProvider.viewType, dmiProvider, {
+        webviewOptions: { retainContextWhenHidden: true },
+        supportsMultipleEditorsPerDocument: false
+      }),
+      vscode.window.registerCustomEditorProvider(DmmReadonlyEditorProvider.viewType, dmmViewer, {
+        webviewOptions: { retainContextWhenHidden: true },
+        supportsMultipleEditorsPerDocument: true
+      })
+    );
+  }
+
+  // Register DMRun Control Center, DM Object Tree & Workspace Assets sidebar views
+  if (typeof vscode.window.createTreeView === "function") {
+    controlCenterProvider = new DmControlCenterProvider(() => buildControlCenterSnapshot());
+    objectTreeProvider = new DmObjectTreeProvider(() => activeClient);
+    assetsTreeProvider = new DmAssetsTreeProvider(atelierBridge, getWorkspaceRoots);
+    const controlView = vscode.window.createTreeView("dmrun.controlCenter", {
+      treeDataProvider: controlCenterProvider,
+      showCollapseAll: false
+    });
+    const objView = vscode.window.createTreeView("dmrun.objectTree", {
+      treeDataProvider: objectTreeProvider,
+      showCollapseAll: true
+    });
+    const assetsView = vscode.window.createTreeView("dmrun.assets", {
+      treeDataProvider: assetsTreeProvider,
+      showCollapseAll: true
+    });
+    context.subscriptions.push(controlView, objView, assetsView);
+  }
+
   // Document synchronization hooks.
   context.subscriptions.push(
     vscode.workspace.onDidOpenTextDocument((doc) => {
@@ -228,6 +569,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     vscode.workspace.onDidSaveTextDocument((doc) => {
       if (isDmDocument(doc)) {
         activeClient?.didSave(doc.uri.toString(), doc.getText());
+        objectTreeProvider?.refresh();
       }
     }),
     vscode.workspace.onDidCloseTextDocument((doc) => {
@@ -240,14 +582,29 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         event.affectsConfiguration("dmrun.lspPath") ||
         event.affectsConfiguration("dmrun.dmePath") ||
         event.affectsConfiguration("dmrun.defines") ||
+        event.affectsConfiguration("dmrun.autoDetectDefines") ||
+        event.affectsConfiguration("dmrun.reparseMode") ||
+        event.affectsConfiguration("dmrun.validateIconStates") ||
+        event.affectsConfiguration("dmrun.engineSourcePeek") ||
+        event.affectsConfiguration("dmrun.engineSourcePath") ||
         event.affectsConfiguration("dmrun.trace.server")
       ) {
+        controlCenterProvider?.refresh();
         void restartLanguageServer(false);
       } else if (
         event.affectsConfiguration("dmrun.studioUrl") ||
-        event.affectsConfiguration("dmrun.serverAdminUrl")
+        event.affectsConfiguration("dmrun.serverAdminUrl") ||
+        event.affectsConfiguration("dmrun.webClientTarget") ||
+        event.affectsConfiguration("dmrun.binPath") ||
+        event.affectsConfiguration("dmrun.language")
       ) {
         updateStatusBar(lastLspState, lastLspDetail);
+        controlCenterProvider?.refresh();
+        objectTreeProvider?.refresh();
+        assetsTreeProvider?.refresh();
+        if (event.affectsConfiguration("dmrun.language")) {
+          void restartLanguageServer(false);
+        }
       }
     })
   );
@@ -258,9 +615,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       createDebugAdapterDescriptor(_session) {
         const dapPath = resolveBinary(getConfig().get<string>("dapPath", ""), "dmrun-dap");
         if (!dapPath) {
-          void vscode.window.showErrorMessage(
-            "DMRun: Could not locate 'dmrun-dap'. Build with `cargo build --profile fast-release --manifest-path tools/dm-lsp/Cargo.toml` or set `dmrun.dapPath`."
-          );
+          void vscode.window.showErrorMessage(t("dap.notFound"));
           return undefined;
         }
         log(`[dap] launching adapter: ${dapPath}`);
@@ -270,19 +625,25 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 
     vscode.debug.registerDebugConfigurationProvider("dmrun", {
       provideDebugConfigurations(folder) {
-        const dmes = discoverWorkspaceDmes(folder ? [folder.uri.fsPath] : getWorkspaceRoots());
-        const dme = dmes[0];
-        const isTg = dme ? path.basename(dme).toLowerCase() === "tgstation.dme" : false;
+        const roots = folder ? [folder.uri.fsPath] : getWorkspaceRoots();
+        const dme = resolvePrimaryDme(roots);
+        const autoDetect = getConfig().get<boolean>("autoDetectDefines", true);
+        const definesInfo = resolveEffectiveDefines(
+          dme,
+          getConfig().get<string[]>("defines", []) ?? [],
+          autoDetect
+        );
+        const isCbt = detectsSs13Cbt(dme);
         return [
           {
             type: "dmrun",
             request: "launch",
             name: "DMRun: Launch World",
             program: dme ?? "${workspaceFolder}/hello.dme",
-            defines: isTg ? ["CBT"] : [],
-            lenient: isTg,
+            defines: definesInfo.effective,
+            lenient: isCbt,
             headless: false,
-            httpPort: 8390,
+            httpPort: 8380,
             stopOnEntry: false
           }
         ];
@@ -290,24 +651,63 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 
       resolveDebugConfiguration(folder, config) {
         const roots = folder ? [folder.uri.fsPath] : getWorkspaceRoots();
+        const autoDetect = getConfig().get<boolean>("autoDetectDefines", true);
         if (!config.type && !config.request && !config.name) {
-          const dmes = discoverWorkspaceDmes(roots);
-          const primary = dmes[0];
-          const isTg = primary ? path.basename(primary).toLowerCase() === "tgstation.dme" : false;
+          const primary = resolvePrimaryDme(roots);
+          const definesInfo = resolveEffectiveDefines(
+            primary,
+            getConfig().get<string[]>("defines", []) ?? [],
+            autoDetect
+          );
+          const isCbt = detectsSs13Cbt(primary);
           config.type = "dmrun";
           config.request = "launch";
           config.name = "DMRun: Launch World";
           config.program = primary ?? "${workspaceFolder}/hello.dme";
-          config.defines = isTg ? ["CBT"] : [];
-          config.lenient = isTg;
+          config.defines = definesInfo.effective;
+          config.lenient = isCbt;
           config.headless = false;
-          config.httpPort = 8390;
+          config.httpPort = 8380;
+        } else if (autoDetect && typeof config.program === "string") {
+          const resolvedProg = expandPathVars(config.program, roots[0]);
+          const existing = Array.isArray(config.defines)
+            ? config.defines.filter((d): d is string => typeof d === "string")
+            : [];
+          const merged = resolveEffectiveDefines(resolvedProg, existing, true);
+          config.defines = merged.effective;
+          if (config.lenient === undefined && detectsSs13Cbt(resolvedProg)) {
+            config.lenient = true;
+          }
         }
         if (!config.dmrunBin) {
           const bin = resolveBinary(getConfig().get<string>("binPath", ""), "dmrun");
           if (bin) {
             config.dmrunBin = bin;
           }
+        }
+        const cfg = getConfig();
+        if (config.jit === undefined) {
+          const jitMode = cfg.get<string>("jit", "on");
+          if (jitMode === "on") config.jit = true;
+          else if (jitMode === "off") config.jit = false;
+        }
+        if (config.jitThreshold === undefined) {
+          const thresh = cfg.get<number>("jitThreshold", 64);
+          if (typeof thresh === "number" && Number.isInteger(thresh) && thresh >= 1 && thresh !== 64) {
+            config.jitThreshold = thresh;
+          }
+        }
+        const configuredExtraArgs = cfg.get<string[]>("extraRunArgs", []) ?? [];
+        if (config.extraArgs === undefined && configuredExtraArgs.length > 0) {
+          config.extraArgs = configuredExtraArgs;
+        }
+        const configuredRunEnv = collectRunEnv(cfg, false);
+        if (Object.keys(configuredRunEnv).length > 0) {
+          const existingEnv =
+            config.env && typeof config.env === "object"
+              ? (config.env as Record<string, string>)
+              : {};
+          config.env = { ...configuredRunEnv, ...existingEnv };
         }
         return config;
       }
@@ -317,12 +717,130 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   // Register Commands.
   context.subscriptions.push(
     vscode.commands.registerCommand("dmrun.openStudio", () => handleOpenStudio()),
-    vscode.commands.registerCommand("dmrun.hotReload", () => handleHotReload()),
-    vscode.commands.registerCommand("dmrun.diffSelectionVsByond", () =>
-      handleDiffSelectionVsByond()
+    vscode.commands.registerCommand("dmrun.openWebClient", () => handleOpenWebClient()),
+    vscode.commands.registerCommand("dmrun.setWorldPort", () =>
+      handleSetPort("serverAdminUrl", "http://127.0.0.1:8380", t("port.worldTitle"))
     ),
+    vscode.commands.registerCommand("dmrun.setStudioPort", () =>
+      handleSetPort("studioUrl", "http://127.0.0.1:8400", t("port.studioTitle"))
+    ),
+    vscode.commands.registerCommand("dmrun.downloadRuntime", () => handleDownloadRuntime()),
+    vscode.commands.registerCommand("dmrun.hotReload", () => handleHotReload()),
     vscode.commands.registerCommand("dmrun.runWorld", () => handleRunWorld()),
-    vscode.commands.registerCommand("dmrun.restartLsp", () => restartLanguageServer(true))
+    vscode.commands.registerCommand("dmrun.debugWorld", () => handleDebugWorld()),
+    vscode.commands.registerCommand("dmrun.selectDme", () => handleSelectDme()),
+    vscode.commands.registerCommand("dmrun.openSettings", () =>
+      vscode.commands.executeCommand("workbench.action.openSettings", "dmrun.")
+    ),
+    vscode.commands.registerCommand("dmrun.controlCenter.refresh", () => {
+      controlCenterProvider?.refresh();
+    }),
+    vscode.commands.registerCommand("dmrun.restartLsp", () => restartLanguageServer(true)),
+    vscode.commands.registerCommand("dmrun.gotoLocation", async (loc: unknown) => {
+      if (loc && typeof loc === "object" && "uri" in loc && "range" in loc) {
+        await openLspLocation(loc as LspLocation);
+      }
+    }),
+    vscode.commands.registerCommand(
+      "dmrun.peekImplementations",
+      async (uriStr: unknown, line: unknown, col: unknown) => {
+        if (!activeClient?.isRunning || typeof uriStr !== "string") {
+          return;
+        }
+        const lineNum = Number(line) || 0;
+        const colNum = Number(col) || 0;
+        const locs = await activeClient.implementation(uriStr, lineNum, colNum);
+        const vsLocs = locs.map(toVsCodeLocation);
+        if (vsLocs.length === 1) {
+          await vscode.window.showTextDocument(vsLocs[0].uri, {
+            selection: vsLocs[0].range,
+            preview: false
+          });
+        } else if (vsLocs.length > 1) {
+          await vscode.commands.executeCommand(
+            "editor.action.showReferences",
+            vscode.Uri.parse(uriStr),
+            new vscode.Position(lineNum, colNum),
+            vsLocs
+          );
+        }
+      }
+    ),
+    vscode.commands.registerCommand("dmrun.objectTree.refresh", () => {
+      objectTreeProvider?.refresh();
+    }),
+    vscode.commands.registerCommand("dmrun.objectTree.toggleBuiltins", () => {
+      if (!objectTreeProvider) return;
+      const shown = objectTreeProvider.toggleBuiltins();
+      void vscode.window.showInformationMessage(
+        t("tree.builtinsMsg", { state: t(shown ? "tree.shown" : "tree.hidden") })
+      );
+    }),
+    vscode.commands.registerCommand("dmrun.objectTree.toggleInherited", () => {
+      if (!objectTreeProvider) return;
+      const shown = objectTreeProvider.toggleInherited();
+      void vscode.window.showInformationMessage(
+        t("tree.inheritedMsg", { state: t(shown ? "tree.shown" : "tree.hidden") })
+      );
+    }),
+    vscode.commands.registerCommand("dmrun.objectTree.filter", async () => {
+      if (!objectTreeProvider) return;
+      const val = await vscode.window.showInputBox({
+        title: t("tree.filterTitle"),
+        prompt: t("tree.filterPrompt"),
+        value: objectTreeProvider.currentFilter
+      });
+      if (val !== undefined) {
+        objectTreeProvider.setFilter(val);
+      }
+    }),
+    vscode.commands.registerCommand("dmrun.objectTree.openIcon", async (node: unknown) => {
+      const item = node as ObjectTreeItemNode | undefined;
+      const iconPath = item?.dto?.iconInfo?.path;
+      if (iconPath && fs.existsSync(iconPath)) {
+        await vscode.commands.executeCommand(
+          "vscode.openWith",
+          vscode.Uri.file(iconPath),
+          DmiEditorProvider.viewType
+        );
+      }
+    }),
+    vscode.commands.registerCommand("dmrun.objectTree.revealCurrent", async () => {
+      const editor = vscode.window.activeTextEditor;
+      if (!editor || !activeClient?.isRunning || !objectTreeProvider) {
+        return;
+      }
+      const info = await activeClient.typeAtPosition(
+        editor.document.uri.toString(),
+        editor.selection.active.line
+      );
+      if (info?.typePath) {
+        objectTreeProvider.setFilter(info.typePath);
+      } else {
+        void vscode.window.showInformationMessage(t("tree.notInType"));
+      }
+    }),
+    vscode.commands.registerCommand("dmrun.assets.refresh", () => {
+      assetsTreeProvider?.refresh();
+    }),
+    vscode.commands.registerCommand("dmrun.assets.filter", async () => {
+      if (!assetsTreeProvider) return;
+      const val = await vscode.window.showInputBox({
+        title: t("tree.assetsFilterTitle"),
+        prompt: t("tree.assetsFilterPrompt"),
+        value: assetsTreeProvider.currentFilter
+      });
+      if (val !== undefined) {
+        assetsTreeProvider.setFilter(val);
+      }
+    }),
+    vscode.commands.registerCommand("dmrun.createDmi", (folderUri?: unknown) =>
+      handleCreateDmi(folderUri)
+    ),
+    vscode.commands.registerCommand("dmrun.previewDmm", (uriArg?: unknown) =>
+      handlePreviewDmm(uriArg)
+    ),
+    vscode.commands.registerCommand("dmrun.downloadToolchain", () => handleDownloadToolchain())
   );
 
   // Start dmrun-lsp automatically on activation.
@@ -345,12 +863,18 @@ async function startLanguageServer(interactive: boolean): Promise<void> {
   const cfg = getConfig();
   const lspPath = resolveBinary(cfg.get<string>("lspPath", ""), "dmrun-lsp");
   if (!lspPath) {
-    updateStatusBar("stopped", "dmrun-lsp not found");
-    const msg =
-      "DMRun: Could not locate 'dmrun-lsp'. Build it (`cargo build --profile fast-release -p dmrun-lsp`) or set `dmrun.lspPath`.";
+    updateStatusBar("stopped", t("lsp.notFoundShort"));
+    const msg = t("lsp.notFound");
     log(`[lsp] ${msg}`);
     if (interactive) {
-      void vscode.window.showWarningMessage(msg);
+      const downloadBtn = t("toolchain.downloadBtn");
+      const locateBtn = t("toolchain.selectBtn");
+      const pick = await vscode.window.showWarningMessage(msg, downloadBtn, locateBtn);
+      if (pick === downloadBtn) {
+        await handleDownloadToolchain();
+      } else if (pick === locateBtn) {
+        await handleLocateLspBinary();
+      }
     }
     return;
   }
@@ -358,7 +882,21 @@ async function startLanguageServer(interactive: boolean): Promise<void> {
   const roots = getWorkspaceRoots();
   const primaryRoot = roots[0];
   const configuredDme = expandPathVars(cfg.get<string>("dmePath", ""), primaryRoot);
-  const configuredDefines = cfg.get<string[]>("defines", []) ?? [];
+  const effectiveDme = configuredDme || resolvePrimaryDme(roots);
+  const autoDetectDefines = cfg.get<boolean>("autoDetectDefines", true);
+  const definesInfo = resolveEffectiveDefines(
+    effectiveDme,
+    cfg.get<string[]>("defines", []) ?? [],
+    autoDetectDefines
+  );
+  const configuredDefines = definesInfo.effective;
+  const reparseMode = cfg.get<"onType" | "onSave">("reparseMode", "onType") ?? "onType";
+  const validateIconStates = cfg.get<boolean>("validateIconStates", true);
+  const engineSourcePeek =
+    cfg.get<"hoverAndGoto" | "gotoOnly" | "off">("engineSourcePeek", "hoverAndGoto") ??
+    "hoverAndGoto";
+  const engineSourcePath = expandPathVars(cfg.get<string>("engineSourcePath", ""), primaryRoot);
+  const locale = getActiveLocale();
   const traceLevel = cfg.get<TraceLevel>("trace.server", "off") ?? "off";
 
   const workspaceFolders = (vscode.workspace.workspaceFolders ?? []).map((f) => ({
@@ -372,10 +910,22 @@ async function startLanguageServer(interactive: boolean): Promise<void> {
     workspaceFolders,
     dmePath: configuredDme || undefined,
     defines: configuredDefines,
+    reparseMode,
+    validateIconStates,
+    engineSourcePeek,
+    engineSourcePath: engineSourcePath || undefined,
+    locale,
     traceLevel,
     onLog: (line) => log(line),
     onDiagnostics: (params) => applyDiagnostics(params),
-    onStateChange: (state, detail) => updateStatusBar(state, detail)
+    onStateChange: (state, detail) => {
+      updateStatusBar(state, detail);
+      controlCenterProvider?.refresh();
+      if (state === "running") {
+        objectTreeProvider?.refresh();
+        assetsTreeProvider?.refresh();
+      }
+    }
   });
 
   activeClient = client;
@@ -390,7 +940,10 @@ async function startLanguageServer(interactive: boolean): Promise<void> {
     }
     if (interactive) {
       void vscode.window.showInformationMessage(
-        `DMRun: Language server started (${client.info?.name ?? "dmrun-lsp"} ${client.info?.version ?? ""}).`.trim()
+        t("lsp.started", {
+          name: client.info?.name ?? "dmrun-lsp",
+          version: client.info?.version ?? ""
+        }).trim()
       );
     }
   } catch (err) {
@@ -398,7 +951,7 @@ async function startLanguageServer(interactive: boolean): Promise<void> {
     log(`[lsp] failed to start: ${msg}`);
     updateStatusBar("error", msg);
     if (interactive) {
-      void vscode.window.showErrorMessage(`DMRun: Failed to start dmrun-lsp: ${msg}`);
+      void vscode.window.showErrorMessage(t("lsp.startFailed", { error: msg }));
     }
   }
 }
@@ -425,31 +978,38 @@ async function handleOpenStudio(): Promise<void> {
     return;
   }
 
+  const launchBtn = t("studio.launchBtn");
+  const openAnywayBtn = t("studio.openAnywayBtn");
   const choice = await vscode.window.showInformationMessage(
-    `DMRun Studio is not responding at ${studioUrl}.`,
-    "Launch dmrun studio in Terminal",
-    "Open URL Anyway"
+    t("studio.notResponding", { url: studioUrl }),
+    launchBtn,
+    openAnywayBtn
   );
 
-  if (choice === "Open URL Anyway") {
+  if (choice === openAnywayBtn) {
     await vscode.env.openExternal(vscode.Uri.parse(studioUrl));
     return;
   }
 
-  if (choice === "Launch dmrun studio in Terminal") {
-    const dmrunBin = resolveBinary(getConfig().get<string>("binPath", ""), "dmrun") ?? "dmrun";
+  if (choice === launchBtn) {
+    const dmrunBin = await ensureDmrunBinary();
+    if (!dmrunBin) {
+      return;
+    }
     const parsed = safeParseUrl(studioUrl);
-    const portArg = parsed?.port ? ` --http ${parsed.port}` : "";
+    const args = parsed?.port ? ["studio", "--http", parsed.port] : ["studio"];
+    const bundledWeb = path.join(path.dirname(dmrunBin), "web");
+    if (fs.existsSync(path.join(bundledWeb, "index.html"))) {
+      args.push("--web", bundledWeb);
+    }
     const term = getOrCreateTerminal("DMRun Studio", getWorkspaceRoots()[0]);
     term.show(false);
-    term.sendText(`${shellQuote(dmrunBin)} studio${portArg}`, true);
-    void vscode.window.showInformationMessage(
-      `DMRun Studio starting in terminal — open ${studioUrl} once ready.`
-    );
+    term.sendText(formatTerminalCommand(dmrunBin, args, process.platform, vscode.env?.shell), true);
+    void waitForServerAndOpenBrowser(studioUrl, "DMRun Studio", "external");
   }
 }
 
-async function handleHotReload(): Promise<void> {
+async function handleHotReload(explicitFsPath?: string): Promise<void> {
   const cfg = getConfig();
   const baseUrl = normalizeBaseUrl(
     cfg.get<string>("serverAdminUrl", "http://127.0.0.1:8380")
@@ -458,7 +1018,9 @@ async function handleHotReload(): Promise<void> {
   const editor = vscode.window.activeTextEditor;
 
   let relTarget: string | null = null;
-  if (editor && editor.document.uri.scheme === "file") {
+  if (explicitFsPath) {
+    relTarget = computeGameRelativePath(explicitFsPath);
+  } else if (editor && editor.document.uri.scheme === "file") {
     const fsPath = editor.document.fileName;
     if (editor.document.isDirty) {
       await editor.document.save();
@@ -502,22 +1064,18 @@ async function handleHotReload(): Promise<void> {
     }
 
     if (resp.statusCode === 403) {
-      void vscode.window.showErrorMessage(
-        "DMRun Hot Reload forbidden (HTTP 403). Check `dmrun.adminToken` (DMRUN_ADMIN_TOKEN)."
-      );
+      void vscode.window.showErrorMessage(t("reload.forbidden"));
       return;
     }
 
     if (resp.statusCode === 404) {
-      void vscode.window.showWarningMessage(
-        "DMRun Hot Reload unavailable (HTTP 404). Start the server with `--hot-reload`."
-      );
+      void vscode.window.showWarningMessage(t("reload.unavailable"));
       return;
     }
 
     if (!report) {
       void vscode.window.showErrorMessage(
-        `DMRun Hot Reload failed (HTTP ${resp.statusCode}): ${resp.body.slice(0, 200)}`
+        t("reload.httpFailed", { status: resp.statusCode, body: resp.body.slice(0, 200) })
       );
       return;
     }
@@ -549,219 +1107,619 @@ async function handleHotReload(): Promise<void> {
     if (report.ok === false || errors.length > 0) {
       outputChannel?.show(true);
       void vscode.window.showErrorMessage(
-        `DMRun Hot Reload failed (${ms}): ${errors[0] ?? report.error ?? "see DMRun output"}`
+        t("reload.failed", { ms, error: errors[0] ?? report.error ?? "DMRun" })
       );
       return;
     }
 
-    const parts = [`${procs} proc${procs === 1 ? "" : "s"}`];
+    const parts = [t("reload.procs", { count: procs })];
     if (assets > 0) {
-      parts.push(`${assets} asset${assets === 1 ? "" : "s"}`);
+      parts.push(t("reload.assets", { count: assets }));
     }
     if (report.skin_reloaded) {
-      parts.push("skin");
+      parts.push(t("reload.skin"));
     }
-    const suffix = needsReboot.length > 0 ? ` (${needsReboot.length} structural change requires reboot)` : "";
+    const suffix =
+      needsReboot.length > 0 ? t("reload.rebootSuffix", { count: needsReboot.length }) : "";
     void vscode.window.showInformationMessage(
-      `DMRun Hot Reload: ${parts.join(", ")} in ${ms}${suffix}`
+      t("reload.success", { summary: parts.join(", "), ms, suffix })
     );
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     log(`[hot-reload] request error: ${msg}`);
-    void vscode.window.showErrorMessage(
-      `DMRun Hot Reload could not reach ${endpoint}: ${msg}`
-    );
-  }
-}
-
-async function handleDiffSelectionVsByond(): Promise<void> {
-  const editor = vscode.window.activeTextEditor;
-  if (!editor) {
-    void vscode.window.showWarningMessage("DMRun Diff Lab: Open a DM file or select a DM snippet first.");
-    return;
-  }
-
-  const selectionText = editor.selection.isEmpty ? "" : editor.document.getText(editor.selection).trim();
-  const isSnippet = selectionText.length > 0;
-  const targetInput = isSnippet ? selectionText : editor.document.fileName;
-
-  if (!isSnippet && editor.document.isDirty) {
-    await editor.document.save();
-  }
-
-  diffChannel?.clear();
-  diffChannel?.show(true);
-  diffChannel?.appendLine("=== DMRun vs BYOND 516 Diff Lab ===");
-  diffChannel?.appendLine(
-    isSnippet ? `Source: selection (${selectionText.length} chars)` : `Source: ${targetInput}`
-  );
-
-  const dmCli = findDmDevCli();
-  if (dmCli) {
-    diffChannel?.appendLine(`Runner: ${dmCli} repro <target> --vs-byond --json`);
-    diffChannel?.appendLine("Running DMRun and BYOND 516...");
-    try {
-      const args = ["repro", targetInput, "--vs-byond", "--json"];
-      const dmrunBin = resolveBinary(getConfig().get<string>("binPath", ""), "dmrun");
-      if (dmrunBin) {
-        args.push("--bin", dmrunBin);
-      }
-      const stdout = await execFileAsync(dmCli, args, path.dirname(dmCli), 45_000);
-      const report = tryParseJson<ReproReport>(stdout);
-      if (report) {
-        renderReproReport(report);
-        return;
-      }
-      diffChannel?.appendLine(stdout);
-      return;
-    } catch (err) {
-      const execErr = err as Error & { stdout?: string; stderr?: string };
-      // Custom `dm repro --vs-byond --json` CLI helper exits non-zero on semantic diff while still writing valid JSON to stdout.
-      if (execErr.stdout) {
-        const report = tryParseJson<ReproReport>(execErr.stdout);
-        if (report) {
-          renderReproReport(report);
-          return;
-        }
-      }
-      diffChannel?.appendLine(`CLI error: ${execErr.message}`);
-      if (execErr.stderr) {
-        diffChannel?.appendLine(execErr.stderr);
-      }
-    }
-  }
-
-  // Fallback: Studio `/api/v1/dev/repro` endpoint.
-  const studioUrl = normalizeBaseUrl(getConfig().get<string>("studioUrl", "http://127.0.0.1:8400"));
-  const endpoint = `${studioUrl}/api/v1/dev/repro`;
-  diffChannel?.appendLine(`Runner: POST ${endpoint}`);
-  const code = isSnippet ? selectionText : editor.document.getText();
-  const headers: Record<string, string> = {};
-  const token = (getConfig().get<string>("adminToken", "") ?? "").trim();
-  if (token) {
-    headers["Authorization"] = `Bearer ${token}`;
-  }
-
-  try {
-    const resp = await httpRequest(
-      "POST",
-      endpoint,
-      JSON.stringify({ code, vs_byond: true }),
-      headers,
-      45_000
-    );
-    const report = tryParseJson<ReproReport>(resp.body);
-    if (report) {
-      renderReproReport(report);
-      return;
-    }
-    diffChannel?.appendLine(`HTTP ${resp.statusCode}: ${resp.body}`);
-    void vscode.window.showErrorMessage(
-      `DMRun Diff Lab failed (HTTP ${resp.statusCode}). Check DMRun Diff Lab output.`
-    );
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    diffChannel?.appendLine(`Error: ${msg}`);
-    void vscode.window.showErrorMessage(
-      `DMRun Diff Lab: DMRun Studio (${studioUrl}) is not reachable. Start 'dmrun studio' and retry.`
-    );
-  }
-}
-
-function renderReproReport(report: ReproReport): void {
-  if (!diffChannel) {
-    return;
-  }
-  const matched = Boolean(report.match);
-  const totalMs = typeof report.elapsed_ms === "number" ? `${report.elapsed_ms} ms` : "n/a";
-  diffChannel.appendLine("");
-  diffChannel.appendLine(`Result: ${matched ? "MATCH (100% identical world.log)" : "DIFF DETECTED"} (${totalMs})`);
-  diffChannel.appendLine("");
-
-  for (const run of report.runs ?? []) {
-    const status = run.timed_out ? "TIMEOUT" : `exit ${run.exit_code}`;
-    const elapsed = typeof run.elapsed_ms === "number" ? `${run.elapsed_ms} ms` : "n/a";
-    diffChannel.appendLine(`--- ${run.engine} (${status}, ${elapsed}) ---`);
-    diffChannel.appendLine(run.output ? run.output : "(empty world.log)");
-    if (run.stderr) {
-      diffChannel.appendLine(`[stderr] ${run.stderr}`);
-    }
-    diffChannel.appendLine("");
-  }
-
-  if (report.diff) {
-    diffChannel.appendLine("--- Unified Diff (BYOND vs DMRun) ---");
-    diffChannel.appendLine(report.diff);
-  } else if (report.error) {
-    diffChannel.appendLine(`Error: ${report.error}`);
-  }
-
-  if (matched) {
-    void vscode.window.showInformationMessage(`DMRun vs BYOND 516: MATCH (${totalMs})`);
-  } else {
-    void vscode.window.showWarningMessage(
-      `DMRun vs BYOND 516: DIFF DETECTED (${totalMs}) — see 'DMRun Diff Lab' output.`
-    );
+    void vscode.window.showErrorMessage(t("reload.unreachable", { endpoint, error: msg }));
   }
 }
 
 async function handleRunWorld(): Promise<void> {
-  const roots = getWorkspaceRoots();
-  const dmes = discoverWorkspaceDmes(roots);
-  let targetDme: string | undefined;
-
-  if (dmes.length === 0) {
-    void vscode.window.showWarningMessage("DMRun: No .dme file found in the current workspace.");
-    return;
-  } else if (dmes.length === 1) {
-    targetDme = dmes[0];
-  } else {
-    const picked = await vscode.window.showQuickPick(
-      dmes.map((p) => ({
-        label: path.basename(p),
-        description: path.dirname(p),
-        detail: p
-      })),
-      { placeHolder: "Select a .dme world to launch with DMRun (--lenient --hot-reload)" }
-    );
-    targetDme = picked?.detail;
-  }
-
+  const targetDme = await pickTargetDme(t("run.pickDme"));
   if (!targetDme) {
     return;
   }
 
-  const dmrunBin = resolveBinary(getConfig().get<string>("binPath", ""), "dmrun");
+  const dmrunBin = await ensureDmrunBinary();
   if (!dmrunBin) {
-    void vscode.window.showErrorMessage(
-      "DMRun: Could not locate 'dmrun' binary. Build with `cargo build --profile fast-release -p dmrun` or set `dmrun.binPath`."
-    );
     return;
   }
 
   const extraArgs: string[] = ["run", targetDme, "--lenient", "--hot-reload"];
-  const configuredDefines = new Set<string>(getConfig().get<string[]>("defines", []) ?? []);
-  const dmrunJsonDefines = readDmrunJsonDefines(path.dirname(targetDme));
-  const isTg = path.basename(targetDme).toLowerCase() === "tgstation.dme";
-  if (isTg && !configuredDefines.has("CBT") && !dmrunJsonDefines.has("CBT")) {
-    configuredDefines.add("CBT");
-  }
-  for (const def of configuredDefines) {
-    const trimmed = def.trim();
-    if (trimmed) {
-      extraArgs.push("-D", trimmed);
-    }
+  const cfg = getConfig();
+  const definesInfo = resolveEffectiveDefines(
+    targetDme,
+    cfg.get<string[]>("defines", []) ?? [],
+    cfg.get<boolean>("autoDetectDefines", true)
+  );
+  for (const def of definesInfo.effective) {
+    extraArgs.push("-D", def);
   }
 
-  const adminUrl = safeParseUrl(getConfig().get<string>("serverAdminUrl", "http://127.0.0.1:8380"));
+  const worldUrl = normalizeBaseUrl(cfg.get<string>("serverAdminUrl", "http://127.0.0.1:8380"));
+  const adminUrl = safeParseUrl(worldUrl);
   if (adminUrl?.port) {
     extraArgs.push("--http", adminUrl.port);
   }
+  const userExtraArgs = cfg.get<string[]>("extraRunArgs", []) ?? [];
+  for (const arg of userExtraArgs) {
+    if (typeof arg === "string" && arg.trim()) {
+      extraArgs.push(arg);
+    }
+  }
+  const runEnv = collectRunEnv(cfg, true);
 
   const term = getOrCreateTerminal("DMRun Server", path.dirname(targetDme));
   term.show(false);
-  const cmdLine = [dmrunBin, ...extraArgs].map(shellQuote).join(" ");
+  const cmdLine = formatTerminalCommandWithEnv(
+    dmrunBin,
+    extraArgs,
+    runEnv,
+    process.platform,
+    vscode.env?.shell
+  );
   term.sendText(cmdLine, true);
+
+  const browserTarget = getWebClientTarget();
+  if (browserTarget !== "off") {
+    void waitForServerAndOpenBrowser(worldUrl, path.basename(targetDme), browserTarget);
+  }
+}
+
+function getWebClientTarget(): WebClientTarget {
+  const raw = getConfig().get<string>("webClientTarget", "external");
+  if (raw === "simpleBrowser" || raw === "off" || raw === "external") {
+    return raw;
+  }
+  return "external";
+}
+
+async function handleOpenWebClient(): Promise<void> {
+  const worldUrl = normalizeBaseUrl(
+    getConfig().get<string>("serverAdminUrl", "http://127.0.0.1:8380")
+  );
+  const target = getWebClientTarget() === "simpleBrowser" ? "simpleBrowser" : "external";
+  const reachable = await probeUrl(worldUrl, 1000);
+  if (reachable) {
+    await openUrlInBrowser(worldUrl, target);
+    return;
+  }
+
+  const launchBtn = t("webClient.launchBtn");
+  const openAnywayBtn = t("webClient.openAnywayBtn");
+  const choice = await vscode.window.showInformationMessage(
+    t("webClient.notResponding", { url: worldUrl }),
+    launchBtn,
+    openAnywayBtn
+  );
+  if (choice === launchBtn) {
+    await handleRunWorld();
+  } else if (choice === openAnywayBtn) {
+    await openUrlInBrowser(worldUrl, target);
+  }
+}
+
+async function openUrlInBrowser(
+  url: string,
+  target: "external" | "simpleBrowser"
+): Promise<void> {
+  if (target === "simpleBrowser") {
+    try {
+      await vscode.commands.executeCommand("simpleBrowser.show", url);
+      return;
+    } catch {
+      // fall back to external browser if simpleBrowser is unavailable
+    }
+  }
+  await vscode.env.openExternal(vscode.Uri.parse(url));
+}
+
+async function waitForServerAndOpenBrowser(
+  url: string,
+  label: string,
+  target: "external" | "simpleBrowser"
+): Promise<void> {
+  const poll = async (token?: { isCancellationRequested?: boolean }): Promise<boolean> => {
+    const deadline = Date.now() + 90_000;
+    while (Date.now() < deadline) {
+      if (token?.isCancellationRequested) {
+        return false;
+      }
+      if (await probeUrl(url, 800)) {
+        return true;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 500));
+    }
+    return false;
+  };
+
+  const ready =
+    typeof vscode.window.withProgress === "function"
+      ? await vscode.window.withProgress(
+          {
+            location: vscode.ProgressLocation?.Notification ?? 15,
+            title: t("webClient.waiting", { label, url }),
+            cancellable: true
+          },
+          (_progress, token) => poll(token)
+        )
+      : await poll();
+
+  if (ready) {
+    await openUrlInBrowser(url, target);
+  }
+}
+
+async function handleSetPort(
+  settingKey: "serverAdminUrl" | "studioUrl",
+  defaultUrl: string,
+  title: string
+): Promise<void> {
+  const cfg = getConfig();
+  const currentUrl = normalizeBaseUrl(cfg.get<string>(settingKey, defaultUrl));
+  const parsed = safeParseUrl(currentUrl);
+  const initialValue = parsed?.port || currentUrl;
+
+  const raw = await vscode.window.showInputBox({
+    title,
+    prompt: t("port.prompt", { current: currentUrl }),
+    value: initialValue
+  });
+  if (raw === undefined) {
+    return;
+  }
+  const nextUrl = parsePortOrUrlInput(raw, currentUrl);
+  if (!nextUrl) {
+    void vscode.window.showErrorMessage(t("port.invalid"));
+    return;
+  }
+  if (typeof cfg.update === "function") {
+    const hasWorkspace = (vscode.workspace.workspaceFolders?.length ?? 0) > 0;
+    await cfg.update(
+      settingKey,
+      nextUrl,
+      hasWorkspace
+        ? (vscode.ConfigurationTarget?.Workspace ?? false)
+        : (vscode.ConfigurationTarget?.Global ?? true)
+    );
+  }
+  updateStatusBar(lastLspState, lastLspDetail);
+  controlCenterProvider?.refresh();
+  void vscode.window.showInformationMessage(t("port.updated", { url: nextUrl }));
+}
+
+async function ensureDmrunBinary(): Promise<string | null> {
+  const existing = resolveBinary(getConfig().get<string>("binPath", ""), "dmrun");
+  if (existing) {
+    return existing;
+  }
+  const downloadBtn = t("runtime.downloadBtn");
+  const locateBtn = t("toolchain.selectBtn");
+  const pick = await vscode.window.showWarningMessage(t("bin.notFound"), downloadBtn, locateBtn);
+  if (pick === downloadBtn) {
+    return await handleDownloadRuntime();
+  }
+  if (pick === locateBtn) {
+    return await handleLocateDmrunBinary();
+  }
+  return null;
+}
+
+async function handleDownloadRuntime(): Promise<string | null> {
+  const target = getVscodePlatformTarget();
+  if (!target) {
+    void vscode.window.showWarningMessage(
+      t("runtime.unsupported", { platform: `${process.platform}-${process.arch}` })
+    );
+    return null;
+  }
+  const storageDir =
+    activeGlobalStoragePath ?? path.join(os.homedir(), ".dmrun", "vscode-toolchain");
+  const repo = getConfig().get<string>("toolchainRepo", "sernseek/dmrun") || "sernseek/dmrun";
+
+  const runDownload = async (report?: (msg: string) => void) =>
+    downloadRuntimeFromGithub({
+      storageDir,
+      repo,
+      onProgress: (m) => {
+        log(`[runtime] ${m}`);
+        report?.(m);
+      }
+    });
+
+  try {
+    const res =
+      typeof vscode.window.withProgress === "function"
+        ? await vscode.window.withProgress(
+            {
+              location: vscode.ProgressLocation?.Notification ?? 15,
+              title: t("runtime.downloading", { platform: target }),
+              cancellable: false
+            },
+            (progress) => runDownload((message) => progress.report({ message }))
+          )
+        : await runDownload();
+
+    log(`[runtime] installed ${res.binPath} (${res.tag})`);
+    controlCenterProvider?.refresh();
+    void vscode.window.showInformationMessage(t("runtime.downloaded", { file: res.binPath }));
+    return res.binPath;
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    log(`[runtime] download failed: ${msg}`);
+    void vscode.window.showErrorMessage(t("runtime.downloadFailed", { error: msg }));
+    return null;
+  }
+}
+
+async function handleLocateDmrunBinary(): Promise<string | null> {
+  const filters: Record<string, string[]> | undefined =
+    process.platform === "win32" ? { Executable: ["exe"] } : undefined;
+  const picked = await vscode.window.showOpenDialog({
+    canSelectMany: false,
+    filters,
+    openLabel: "dmrun"
+  });
+  const selected = picked?.[0]?.fsPath;
+  if (!selected) {
+    return null;
+  }
+  const cfg = getConfig();
+  if (typeof cfg.update === "function") {
+    await cfg.update("binPath", selected, vscode.ConfigurationTarget?.Global ?? true);
+  }
+  controlCenterProvider?.refresh();
+  return selected;
+}
+
+async function handleDebugWorld(): Promise<void> {
+  const targetDme = await pickTargetDme(t("run.pickDme"));
+  if (!targetDme) {
+    return;
+  }
+  const cfg = getConfig();
+  const definesInfo = resolveEffectiveDefines(
+    targetDme,
+    cfg.get<string[]>("defines", []) ?? [],
+    cfg.get<boolean>("autoDetectDefines", true)
+  );
+  const folder = vscode.workspace.workspaceFolders?.[0];
+  const adminUrl = safeParseUrl(cfg.get<string>("serverAdminUrl", "http://127.0.0.1:8380"));
+  const httpPort = adminUrl?.port ? Number(adminUrl.port) || 8380 : 8380;
+
+  if (typeof vscode.debug.startDebugging === "function") {
+    await vscode.debug.startDebugging(folder, {
+      type: "dmrun",
+      request: "launch",
+      name: `DMRun: Debug ${path.basename(targetDme)}`,
+      program: targetDme,
+      defines: definesInfo.effective,
+      lenient: true,
+      headless: false,
+      httpPort,
+      stopOnEntry: false
+    });
+  }
+}
+
+async function handleSelectDme(): Promise<void> {
+  const roots = getWorkspaceRoots();
+  const dmes = discoverWorkspaceDmes(roots);
+  if (dmes.length === 0) {
+    void vscode.window.showWarningMessage(t("run.noDme"));
+    return;
+  }
+  const picked = await vscode.window.showQuickPick(
+    dmes.map((p) => ({
+      label: path.basename(p),
+      description: path.dirname(p),
+      detail: p
+    })),
+    { placeHolder: t("dme.selectPlaceholder") }
+  );
+  if (!picked?.detail) {
+    return;
+  }
+  const cfg = getConfig();
+  if (typeof cfg.update === "function") {
+    const rel = roots[0] ? path.relative(roots[0], picked.detail) : picked.detail;
+    const value =
+      rel && !rel.startsWith("..") && !path.isAbsolute(rel)
+        ? `\${workspaceFolder}/${rel.split(path.sep).join("/")}`
+        : picked.detail;
+    await cfg.update("dmePath", value, vscode.ConfigurationTarget?.Workspace ?? false);
+  }
+  controlCenterProvider?.refresh();
+  await restartLanguageServer(true);
+}
+
+async function pickTargetDme(placeHolder: string): Promise<string | undefined> {
+  const roots = getWorkspaceRoots();
+  const configured = expandPathVars(getConfig().get<string>("dmePath", ""), roots[0]);
+  if (configured && fs.existsSync(configured)) {
+    return configured;
+  }
+  const dmes = discoverWorkspaceDmes(roots);
+  if (dmes.length === 0) {
+    void vscode.window.showWarningMessage(t("run.noDme"));
+    return undefined;
+  }
+  if (dmes.length === 1) {
+    return dmes[0];
+  }
+  const picked = await vscode.window.showQuickPick(
+    dmes.map((p) => ({
+      label: path.basename(p),
+      description: path.dirname(p),
+      detail: p
+    })),
+    { placeHolder }
+  );
+  return picked?.detail;
+}
+
+function resolvePrimaryDme(roots: string[]): string | undefined {
+  const configured = expandPathVars(getConfig().get<string>("dmePath", ""), roots[0]);
+  if (configured && fs.existsSync(configured)) {
+    return configured;
+  }
+  return discoverWorkspaceDmes(roots)[0];
+}
+
+function buildControlCenterSnapshot() {
+  const cfg = getConfig();
+  const roots = getWorkspaceRoots();
+  const allDmes = discoverWorkspaceDmes(roots);
+  const primaryDme = resolvePrimaryDme(roots);
+  const defines = resolveEffectiveDefines(
+    primaryDme,
+    cfg.get<string[]>("defines", []) ?? [],
+    cfg.get<boolean>("autoDetectDefines", true)
+  );
+  const lspFound = Boolean(resolveBinary(cfg.get<string>("lspPath", ""), "dmrun-lsp"));
+  const dmrunFound = Boolean(resolveBinary(cfg.get<string>("binPath", ""), "dmrun"));
+  return {
+    primaryDme,
+    allDmes,
+    defines,
+    lspState: lastLspState,
+    lspDetail: lastLspDetail,
+    lspFound,
+    dmrunFound,
+    studioUrl: normalizeBaseUrl(cfg.get<string>("studioUrl", "http://127.0.0.1:8400")),
+    serverAdminUrl: normalizeBaseUrl(cfg.get<string>("serverAdminUrl", "http://127.0.0.1:8380")),
+    webClientTarget: getWebClientTarget()
+  };
+}
+
+async function handleCreateDmi(folderUri?: unknown): Promise<void> {
+  if (!atelierBridge) {
+    return;
+  }
+  const roots = getWorkspaceRoots();
+  let baseDir = roots[0] ?? os.homedir();
+  if (folderUri && typeof folderUri === "object" && "fsPath" in folderUri) {
+    const p = String((folderUri as { fsPath: string }).fsPath);
+    if (fs.existsSync(p)) {
+      baseDir = fs.statSync(p).isDirectory() ? p : path.dirname(p);
+    }
+  }
+
+  const dest = await vscode.window.showSaveDialog({
+    defaultUri: vscode.Uri.file(path.join(baseDir, "new_icon.dmi")),
+    filters: { "BYOND DMI": ["dmi"] },
+    saveLabel: t("dmi.createLabel")
+  });
+  if (!dest) {
+    return;
+  }
+
+  const customLabel = t("dmi.dimCustomLabel");
+  const dimPick = await vscode.window.showQuickPick(
+    [
+      { label: "32×32", description: t("dmi.dim32Desc") },
+      { label: "64×64", description: t("dmi.dim64Desc") },
+      { label: "16×16", description: t("dmi.dim16Desc") },
+      { label: "48×48", description: t("dmi.dim48Desc") },
+      { label: customLabel, description: t("dmi.dimCustomDesc") }
+    ],
+    { placeHolder: t("dmi.pickDims") }
+  );
+  if (!dimPick) {
+    return;
+  }
+
+  let width = 32;
+  let height = 32;
+  if (dimPick.label === customLabel) {
+    const raw = await vscode.window.showInputBox({
+      title: t("dmi.dimCustomTitle"),
+      prompt: t("dmi.dimCustomPrompt"),
+      value: "32x32"
+    });
+    if (!raw) {
+      return;
+    }
+    const m = /^(\d+)\s*[x×,]\s*(\d+)$/i.exec(raw.trim());
+    if (!m) {
+      void vscode.window.showErrorMessage(t("dmi.dimInvalid"));
+      return;
+    }
+    width = Math.max(1, Math.min(512, Number(m[1])));
+    height = Math.max(1, Math.min(512, Number(m[2])));
+  } else {
+    const [w, h] = dimPick.label.split("×").map(Number);
+    width = w || 32;
+    height = h || 32;
+  }
+
+  const initialState =
+    (await vscode.window.showInputBox({
+      title: t("dmi.stateTitle"),
+      prompt: t("dmi.statePrompt"),
+      value: "idle"
+    })) ?? "idle";
+
+  const dirsPick = await vscode.window.showQuickPick(
+    [
+      { label: "1", description: t("dmi.dir1Desc") },
+      { label: "4", description: t("dmi.dir4Desc") },
+      { label: "8", description: t("dmi.dir8Desc") }
+    ],
+    { placeHolder: t("dmi.pickDirs") }
+  );
+  const dirs = Number(dirsPick?.label ?? "1") || 1;
+
+  try {
+    await atelierBridge.createDmi(dest.fsPath, {
+      width,
+      height,
+      initial_state: initialState,
+      dirs,
+      frames: 1
+    });
+    assetsTreeProvider?.refresh();
+    await vscode.commands.executeCommand("vscode.openWith", dest, DmiEditorProvider.viewType);
+  } catch (err) {
+    void vscode.window.showErrorMessage(
+      t("dmi.createFailed", { error: err instanceof Error ? err.message : String(err) })
+    );
+  }
+}
+
+function createDmmPreviewHost(bridge: AtelierBridge) {
+  return {
+    bridge,
+    onGotoTypePath: async (typePath: string) => {
+      if (!activeClient?.isRunning) {
+        return;
+      }
+      const syms = await activeClient.workspaceSymbol(typePath);
+      const exact = syms.find((s) => s.name === typePath) ?? syms[0];
+      if (exact?.location) {
+        await openLspLocation(exact.location);
+      } else {
+        void vscode.window.showInformationMessage(t("dmm.noDef", { path: typePath }));
+      }
+    },
+    onOpenDmiFile: async (assetRoot: string, relIconPath: string) => {
+      const fullPath = path.isAbsolute(relIconPath)
+        ? relIconPath
+        : path.join(assetRoot, relIconPath);
+      if (fs.existsSync(fullPath)) {
+        await vscode.commands.executeCommand(
+          "vscode.openWith",
+          vscode.Uri.file(fullPath),
+          DmiEditorProvider.viewType
+        );
+      }
+    }
+  };
+}
+
+async function handlePreviewDmm(uriArg?: unknown): Promise<void> {
+  if (!atelierBridge) {
+    return;
+  }
+  let targetUri: vscode.Uri | undefined;
+  if (uriArg && typeof uriArg === "object" && "fsPath" in uriArg) {
+    targetUri = uriArg as vscode.Uri;
+  } else if (vscode.window.activeTextEditor?.document.fileName.toLowerCase().endsWith(".dmm")) {
+    targetUri = vscode.window.activeTextEditor.document.uri;
+  } else {
+    const picked = await vscode.window.showOpenDialog({
+      canSelectMany: false,
+      filters: { "BYOND DMM": ["dmm"] },
+      openLabel: t("dmm.openLabel")
+    });
+    targetUri = picked?.[0];
+  }
+  if (!targetUri) {
+    return;
+  }
+
+  await openDmmPreviewPanel(targetUri, createDmmPreviewHost(atelierBridge));
+}
+
+async function handleDownloadToolchain(): Promise<void> {
+  const target = getVscodePlatformTarget();
+  if (!target) {
+    void vscode.window.showWarningMessage(
+      t("toolchain.unsupported", { platform: `${process.platform}-${process.arch}` })
+    );
+    return;
+  }
+  const storageDir =
+    activeGlobalStoragePath ?? path.join(os.homedir(), ".dmrun", "vscode-toolchain");
+  const repo = getConfig().get<string>("toolchainRepo", "sernseek/dmrun") || "sernseek/dmrun";
+
+  const runDownload = async (report?: (msg: string) => void) =>
+    downloadToolchainFromGithub({
+      storageDir,
+      repo,
+      onProgress: (m) => {
+        log(`[toolchain] ${m}`);
+        report?.(m);
+      }
+    });
+
+  try {
+    const res =
+      typeof vscode.window.withProgress === "function"
+        ? await vscode.window.withProgress(
+            {
+              location: vscode.ProgressLocation?.Notification ?? 15,
+              title: t("toolchain.downloading", { platform: target }),
+              cancellable: false
+            },
+            (progress) => runDownload((message) => progress.report({ message }))
+          )
+        : await runDownload();
+
+    log(`[toolchain] installed ${res.files.join(", ")} (${res.tag})`);
+    void vscode.window.showInformationMessage(t("toolchain.downloaded", { dir: res.binDir }));
+    await restartLanguageServer(true);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    log(`[toolchain] download failed: ${msg}`);
+    void vscode.window.showErrorMessage(t("toolchain.downloadFailed", { error: msg }));
+  }
+}
+
+async function handleLocateLspBinary(): Promise<void> {
+  const filters: Record<string, string[]> | undefined =
+    process.platform === "win32" ? { Executable: ["exe"] } : undefined;
+  const picked = await vscode.window.showOpenDialog({
+    canSelectMany: false,
+    filters,
+    openLabel: "dmrun-lsp"
+  });
+  const selected = picked?.[0]?.fsPath;
+  if (!selected) {
+    return;
+  }
+  const cfg = getConfig();
+  if (typeof cfg.update === "function") {
+    await cfg.update("lspPath", selected, vscode.ConfigurationTarget?.Global ?? true);
+  }
+  await restartLanguageServer(true);
 }
 
 // ---------------------------------------------------------------------------
@@ -919,116 +1877,17 @@ function isDmDocument(doc: vscode.TextDocument): boolean {
 }
 
 function expandPathVars(raw: string, workspaceRoot?: string): string {
-  const trimmed = raw.trim();
-  if (!trimmed) {
-    return "";
-  }
-  let expanded = trimmed;
-  if (workspaceRoot) {
-    expanded = expanded.replace(/\$\{workspaceFolder\}/g, workspaceRoot);
-  }
-  if (expanded.startsWith("~/") || expanded === "~") {
-    expanded = path.join(os.homedir(), expanded.slice(1));
-  }
-  return expanded;
-}
-
-function isExecutableFile(filePath: string): boolean {
-  try {
-    const stat = fs.statSync(filePath);
-    if (!stat.isFile()) {
-      return false;
-    }
-    if (process.platform === "win32") {
-      return true;
-    }
-    fs.accessSync(filePath, fs.constants.X_OK);
-    return true;
-  } catch {
-    return false;
-  }
+  return expandUserPath(raw, workspaceRoot);
 }
 
 export function resolveBinary(configuredPath: string, binName: string): string | null {
-  const roots = getWorkspaceRoots();
-  const exeName = process.platform === "win32" && !binName.endsWith(".exe") ? `${binName}.exe` : binName;
-
-  // 1. Explicit configuration path.
-  const expanded = expandPathVars(configuredPath, roots[0]);
-  if (expanded) {
-    if (isExecutableFile(expanded)) {
-      return expanded;
-    }
-    if (path.isAbsolute(expanded)) {
-      return null;
-    }
-  }
-
-  // 2. Auto-detect inside workspace roots (and sibling dmrun repo if opening an external DM game codebase).
-  const candidateBases = new Set<string>();
-  for (const root of roots) {
-    candidateBases.add(root);
-    const parent = path.dirname(root);
-    candidateBases.add(parent);
-    const siblingDmrun = path.join(parent, "dmrun");
-    if (fs.existsSync(siblingDmrun)) {
-      candidateBases.add(siblingDmrun);
-    }
-  }
-
-  const relativeTargets = [
-    path.join("target", "release", exeName),
-    path.join("target", "fast-release", exeName),
-    path.join("target", "dev-fast", exeName),
-    path.join("target", "debug", exeName),
-    path.join("server", "target", "release", exeName),
-    path.join("server", "target", "fast-release", exeName),
-    path.join("server", "target", "dev-fast", exeName),
-    path.join("server", "target", "debug", exeName),
-    path.join("tools", "dm-lsp", "target", "release", exeName),
-    path.join("tools", "dm-lsp", "target", "fast-release", exeName),
-    path.join("tools", "dm-lsp", "target", "dev-fast", exeName),
-    path.join("tools", "dm-lsp", "target", "debug", exeName)
-  ];
-
-  for (const base of candidateBases) {
-    for (const rel of relativeTargets) {
-      const full = path.join(base, rel);
-      if (isExecutableFile(full)) {
-        return full;
-      }
-    }
-  }
-
-  // 3. Search $PATH.
-  const envPath = process.env.PATH ?? "";
-  for (const dir of envPath.split(path.delimiter)) {
-    if (!dir) {
-      continue;
-    }
-    const full = path.join(dir, exeName);
-    if (isExecutableFile(full)) {
-      return full;
-    }
-  }
-
-  return null;
-}
-
-function findDmDevCli(): string | null {
-  const roots = getWorkspaceRoots();
-  for (const root of roots) {
-    const candidates = [
-      path.join(root, "dm"),
-      path.join(path.dirname(root), "dmrun", "dm")
-    ];
-    for (const c of candidates) {
-      if (isExecutableFile(c)) {
-        return c;
-      }
-    }
-  }
-  return null;
+  return resolveBinaryCrossPlatform({
+    configuredPath,
+    binName,
+    workspaceRoots: getWorkspaceRoots(),
+    extensionPath: activeExtensionPath,
+    globalStoragePath: activeGlobalStoragePath
+  });
 }
 
 function discoverWorkspaceDmes(roots: string[]): string[] {
@@ -1101,24 +1960,6 @@ function computeGameRelativePath(filePath: string): string | null {
   return null;
 }
 
-function readDmrunJsonDefines(dir: string): Set<string> {
-  const out = new Set<string>();
-  const cfgPath = path.join(dir, "dmrun.json");
-  try {
-    const parsed = JSON.parse(fs.readFileSync(cfgPath, "utf8")) as { defines?: unknown };
-    if (Array.isArray(parsed.defines)) {
-      for (const item of parsed.defines) {
-        if (typeof item === "string") {
-          out.add(item.split("=")[0].trim());
-        }
-      }
-    }
-  } catch {
-    // optional file
-  }
-  return out;
-}
-
 function updateStatusBar(state: ClientState, detail?: string): void {
   lastLspState = state;
   lastLspDetail = detail ?? "";
@@ -1137,9 +1978,42 @@ function updateStatusBar(state: ClientState, detail?: string): void {
         : state === "error"
           ? "$(warning)"
           : "$(rocket)";
-  statusBarItem.text = `${icon} DMRun Studio`;
+  statusBarItem.text = `${icon} ${t("status.title")}`;
   const lspSummary = detail ? `${state} (${detail})` : state;
-  statusBarItem.tooltip = `Click to open DMRun Studio (${studioUrl})\nLSP: ${lspSummary}\nAdmin Reload: ${adminUrl}/admin/reload`;
+  statusBarItem.tooltip = t("status.tooltip", { studioUrl, lspSummary, adminUrl });
+}
+
+function collectRunEnv(
+  cfg: vscode.WorkspaceConfiguration,
+  includeJitDefaults: boolean
+): Record<string, string> {
+  const env: Record<string, string> = {};
+  if (includeJitDefaults) {
+    const jitMode = cfg.get<string>("jit", "on");
+    if (jitMode === "on") {
+      env.DMRUN_JIT = "1";
+    } else if (jitMode === "off") {
+      env.DMRUN_JIT = "0";
+    }
+    const jitThreshold = cfg.get<number>("jitThreshold", 64);
+    if (
+      typeof jitThreshold === "number" &&
+      Number.isInteger(jitThreshold) &&
+      jitThreshold >= 1 &&
+      jitThreshold !== 64
+    ) {
+      env.DMRUN_JIT_THRESHOLD = String(jitThreshold);
+    }
+  }
+  const rawEnv = cfg.get<Record<string, unknown>>("runEnv", {});
+  if (rawEnv && typeof rawEnv === "object") {
+    for (const [k, v] of Object.entries(rawEnv)) {
+      if (typeof v === "string" || typeof v === "number" || typeof v === "boolean") {
+        env[k] = String(v);
+      }
+    }
+  }
+  return env;
 }
 
 function getOrCreateTerminal(name: string, cwd?: string): vscode.Terminal {
@@ -1160,13 +2034,6 @@ function safeParseUrl(raw: string): URL | null {
   } catch {
     return null;
   }
-}
-
-function shellQuote(arg: string): string {
-  if (/^[A-Za-z0-9_./:=+-]+$/.test(arg)) {
-    return arg;
-  }
-  return `'${arg.replace(/'/g, "'\\''")}'`;
 }
 
 function tryParseJson<T>(raw: string): T | null {
@@ -1234,31 +2101,6 @@ function httpRequest(
       req.write(bodyBuf);
     }
     req.end();
-  });
-}
-
-function execFileAsync(
-  file: string,
-  args: string[],
-  cwd: string,
-  timeoutMs: number
-): Promise<string> {
-  return new Promise<string>((resolve, reject) => {
-    execFile(
-      file,
-      args,
-      { cwd, timeout: timeoutMs, maxBuffer: 8 * 1024 * 1024 },
-      (err, stdout, stderr) => {
-        if (err) {
-          const enriched = err as Error & { stdout?: string; stderr?: string };
-          enriched.stdout = stdout;
-          enriched.stderr = stderr;
-          reject(enriched);
-          return;
-        }
-        resolve(stdout);
-      }
-    );
   });
 }
 

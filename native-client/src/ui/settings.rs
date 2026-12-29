@@ -103,13 +103,15 @@ impl SettingsDrawerState {
         prefer_binary_view: &mut bool,
         developer_mode: &mut bool,
         theme_mode: &mut crate::config::ThemeMode,
+        theme_style: &mut crate::config::ThemeStyle,
         ui_scale: &mut f32,
         gpu_info: &GpuBackendInfo,
         telemetry: &RenderTelemetry,
         audio_backend: &str,
         webview_backend: &str,
     ) -> SettingsDrawerOutcome {
-        let colors = crate::ui::theme::ThemeColors::launcher(ctx.style().visuals.dark_mode);
+        let colors = crate::ui::theme::ThemeColors::for_ctx(ctx);
+        let flat = crate::ui::theme::style_of(ctx) == crate::config::ThemeStyle::Flat;
         let (t, animating) = self.drawer.step(dt);
         if t <= 0.01 {
             return SettingsDrawerOutcome {
@@ -140,8 +142,12 @@ impl SettingsDrawerState {
                 let bg = colors.bg_elevated;
                 egui::Frame::NONE
                     .fill(bg)
-                    .stroke(colors.border_accent_stroke((t * 90.0) as u8))
-                    .corner_radius(CornerRadius::same(14))
+                    .stroke(if flat {
+                        colors.border_subtle_stroke()
+                    } else {
+                        colors.border_accent_stroke((t * 90.0) as u8)
+                    })
+                    .corner_radius(CornerRadius::same(if flat { 6 } else { 14 }))
                     .inner_margin(egui::Margin::same(14))
                     .show(ui, |ui| {
                         ui.set_width(drawer_w - 30.0);
@@ -200,6 +206,28 @@ impl SettingsDrawerState {
                                         ] {
                                             changed |= ui
                                                 .selectable_value(theme_mode, mode, label)
+                                                .on_hover_text(cur_locale.tr(tip_zh, tip_en))
+                                                .changed();
+                                        }
+                                    });
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label(cur_locale.tr("界面风格", "Style"));
+                                        for (style, label, tip_zh, tip_en) in [
+                                            (
+                                                crate::config::ThemeStyle::Flat,
+                                                cur_locale.tr("扁平", "Flat"),
+                                                "使用现代扁平化桌面界面风格（默认）。",
+                                                "Use the modern flat desktop style (default).",
+                                            ),
+                                            (
+                                                crate::config::ThemeStyle::Default,
+                                                cur_locale.tr("经典", "Classic"),
+                                                "使用经典界面风格。",
+                                                "Use the classic theme style.",
+                                            ),
+                                        ] {
+                                            changed |= ui
+                                                .selectable_value(theme_style, style, label)
                                                 .on_hover_text(cur_locale.tr(tip_zh, tip_en))
                                                 .changed();
                                         }
@@ -777,7 +805,7 @@ impl SettingsDrawerState {
     }
 
     fn draw_sparkline(&self, ui: &mut egui::Ui, size: Vec2) {
-        let colors = crate::ui::theme::ThemeColors::launcher(ui.visuals().dark_mode);
+        let colors = crate::ui::theme::ThemeColors::from_visuals(ui.visuals());
         let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, 6.0, colors.bg_canvas);
@@ -818,7 +846,7 @@ impl SettingsDrawerState {
     }
 
     fn draw_acoustic_indicator(&self, ui: &mut egui::Ui, locale: UiLocale) {
-        let colors = crate::ui::theme::ThemeColors::launcher(ui.visuals().dark_mode);
+        let colors = crate::ui::theme::ThemeColors::from_visuals(ui.visuals());
         let p = self.acoustic_telemetry.last_params;
         let (status_text, accent) = if p.in_vacuum || self.acoustic_telemetry.listener_in_vacuum {
             (
@@ -918,8 +946,11 @@ impl SettingsDrawerState {
 fn settings_checkbox(ui: &mut egui::Ui, checked: &mut bool, label: &str, tooltip: &str) -> bool {
     ui.scope(|ui| {
         let dark = ui.visuals().dark_mode;
-        let colors = super::theme::ThemeColors::launcher(dark);
-        let border = if dark {
+        let flat = super::theme::style_from_visuals(ui.visuals()) == crate::config::ThemeStyle::Flat;
+        let colors = super::theme::ThemeColors::from_visuals(ui.visuals());
+        let border = if flat {
+            colors.border_subtle
+        } else if dark {
             Color32::from_white_alpha(95)
         } else {
             Color32::from_rgb(0x56, 0x78, 0x8A)
@@ -948,11 +979,12 @@ fn settings_checkbox(ui: &mut egui::Ui, checked: &mut bool, label: &str, tooltip
 }
 
 fn section_card(ui: &mut egui::Ui, title: &str, body: impl FnOnce(&mut egui::Ui)) {
-    let colors = super::theme::ThemeColors::launcher(ui.visuals().dark_mode);
+    let flat = super::theme::style_from_visuals(ui.visuals()) == crate::config::ThemeStyle::Flat;
+    let colors = super::theme::ThemeColors::from_visuals(ui.visuals());
     egui::Frame::NONE
         .fill(colors.bg_card)
         .stroke(colors.border_subtle_stroke())
-        .corner_radius(10)
+        .corner_radius(if flat { 4 } else { 10 })
         .inner_margin(12)
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -1023,6 +1055,7 @@ mod tests {
         let mut binary = true;
         let mut dev_mode = false;
         let mut theme = crate::config::ThemeMode::Dark;
+        let mut theme_style = crate::config::ThemeStyle::Default;
         let mut scale = 1.0;
         let mut locale = UiLocale::ZhHans;
 
@@ -1046,6 +1079,7 @@ mod tests {
                         &mut binary,
                         &mut dev_mode,
                         &mut theme,
+                        &mut theme_style,
                         &mut scale,
                         &Default::default(),
                         &Default::default(),
@@ -1087,6 +1121,7 @@ mod tests {
         let mut binary = true;
         let mut dev_mode = true;
         let mut theme = crate::config::ThemeMode::Light;
+        let mut theme_style = crate::config::ThemeStyle::Default;
         let mut scale = 1.;
         let mut locale = UiLocale::ZhHans;
         let mut frame = |events| {
@@ -1109,6 +1144,7 @@ mod tests {
                         &mut binary,
                         &mut dev_mode,
                         &mut theme,
+                        &mut theme_style,
                         &mut scale,
                         &Default::default(),
                         &Default::default(),

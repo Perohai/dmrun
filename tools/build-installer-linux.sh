@@ -410,7 +410,7 @@ if (( WANT_TAR || WANT_ARCH )); then
     if tar --version 2>/dev/null | grep -qi 'GNU tar'; then
         TAR_FLAGS+=(--sort=name --owner=0 --group=0 --numeric-owner)
     fi
-    tar -C "$TAR_STAGE" "${TAR_FLAGS[@]}" -czf "$TMP_TAR" .
+    GZIP=-9 tar -C "$TAR_STAGE" "${TAR_FLAGS[@]}" -czf "$TMP_TAR" .
     chmod 0644 -- "$TMP_TAR"
     mv -f -- "$TMP_TAR" "$OUT_TAR"
     TAR_BYTES=$(stat -c %s -- "$OUT_TAR")

@@ -3,7 +3,10 @@ import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { JSDOM } from 'jsdom';
 import { SUPPORTED_LOCALES } from '../dist/i18n-locales.js';
+import { AcousticHud } from '../dist/acoustic-hud.js';
+import { replayHUD } from '../dist/replay-ui.js';
 import { SettingsOverlay } from '../dist/settings-overlay.js';
+import { openPopOutWindow } from '../dist/window-popout.js';
 
 const read = path => readFileSync(new URL(path, import.meta.url), 'utf8');
 const css = read('../src/flat-theme.css').replace(/\/\*[\s\S]*?\*\//g, '').replace(/url\("[^"]*"\)/g, '');
@@ -63,20 +66,23 @@ for (const theme of ['dark', 'light']) for (const art of ['#000000', '#ffffff'])
   });
 }
 
-test('the pages put on the stored style before their first paint', () => {
+test('the pages put on the stored style before their first paint (flat by default)', () => {
   const web = style => ({ 'dmrun-themeStyle': style });
   const launcher = style => ({ 'dmrun-web-launcher:themeStyle': style });
   for (const [page, stored, search, expected] of [
     ['../index.html', web('flat'), '', 'flat'],
     ['../index.html', web('default'), '', undefined],
-    ['../index.html', web('neon'), '', undefined],
-    ['../index.html', {}, '', undefined],
-    ['../index.html', web('flat'), '?replay=1', undefined],
+    ['../index.html', web('neon'), '', 'flat'],
+    ['../index.html', {}, '', 'flat'],
+    ['../index.html', web('flat'), '?replay=1', 'flat'],
+    ['../index.html', {}, '?replay=1', 'flat'],
     ['../src/launcher-web.html', launcher('"flat"'), '', 'flat'],
-    ['../src/launcher-web.html', launcher('"neon"'), '', undefined],
-    ['../src/launcher-web.html', {}, '', undefined],
+    ['../src/launcher-web.html', launcher('"default"'), '', undefined],
+    ['../src/launcher-web.html', launcher('"neon"'), '', 'flat'],
+    ['../src/launcher-web.html', {}, '', 'flat'],
     ['../src/launcher-web.html', {}, '?style=flat', 'flat'],
-    ['../src/launcher-web.html', {}, '?theme=flat', undefined],
+    ['../src/launcher-web.html', {}, '?style=default', undefined],
+    ['../src/launcher-web.html', {}, '?theme=flat', 'flat'],
     ['../src/launcher-web.html', launcher('"flat"'), '?style=default', undefined],
     ['../src/launcher-web.html', launcher('"flat"'), '?theme=light', 'flat'],
   ]) {
@@ -101,16 +107,16 @@ test('the style setting sits under the theme, applies at once and falls back to 
   overlay.open('general');
   const select = () => document.getElementById('dm-opt-theme-style');
   assert.ok(select().closest('label').previousElementSibling.classList.contains('dm-seg-group'));
-  assert.deepEqual([...select().options].map(option => [option.value, option.textContent]), [['default', 'Default'], ['flat', 'Flat']]);
-  assert.equal(select().value, 'default');
+  assert.deepEqual([...select().options].map(option => [option.value, option.textContent]), [['flat', 'Flat'], ['default', 'Default']]);
+  assert.equal(select().value, 'flat');
 
-  select().value = 'flat';
+  select().value = 'default';
   select().dispatchEvent(new window.Event('change', { bubbles: true }));
-  assert.deepEqual(patches.at(-1), { themeStyle: 'flat' });
-  assert.equal(document.documentElement.dataset.style, 'flat');
+  assert.deepEqual(patches.at(-1), { themeStyle: 'default' });
+  assert.equal(document.documentElement.dataset.style, undefined);
 
   for (const [state, style, attribute] of [
-    [{ themeStyle: 'default' }, 'default', undefined], [{ theme_style: 'flat' }, 'flat', 'flat'], [{ themeMode: 'light' }, 'flat', 'flat'], [{ themeStyle: 'neon' }, 'default', undefined],
+    [{ themeStyle: 'default' }, 'default', undefined], [{ theme_style: 'flat' }, 'flat', 'flat'], [{ themeMode: 'light' }, 'flat', 'flat'], [{ themeStyle: 'neon' }, 'flat', 'flat'],
   ]) {
     overlay.applySettingsState(state);
     assert.equal(overlay.getState().themeStyle, style);
@@ -132,6 +138,70 @@ test('the style setting has its own texts in every language', t => {
   assert.equal(texts.length, 7);
   assert.ok(texts.flat().every(Boolean));
   assert.equal(new Set(texts.map(text => text.join())).size, 7);
+});
+
+test('flat theme covers replay HUD, pop-out OS windows, pop-out pill, and acoustic HUD', t => {
+  assert.match(css, /:root\[data-style="flat"\]\s+\.win-popout-pill\b/);
+
+  const { window } = new JSDOM('<!doctype html><html data-theme="dark" data-style="flat"><body><div id="stage"></div></body></html>', {
+    pretendToBeVisual: true,
+    url: 'https://game.example/',
+  });
+  const savedAbort = Object.getOwnPropertyDescriptor(globalThis, 'AbortController');
+  Object.defineProperty(globalThis, 'AbortController', { configurable: true, writable: true, value: window.AbortController });
+  t.after(() => {
+    if (savedAbort) Object.defineProperty(globalThis, 'AbortController', savedAbort);
+    else delete globalThis.AbortController;
+    window.close();
+  });
+
+  // 1. Replay HUD injects flat-mode rules for both dark and light themes
+  const hud = replayHUD(window.document, () => {}, 'en');
+  t.after(() => hud.dispose());
+  const replayStyle = window.document.querySelector('#replay-hud style')?.textContent ?? '';
+  assert.match(replayStyle, /:root\[data-style="flat"\]\s+#replay-hud\{/);
+  assert.match(replayStyle, /:root\[data-style="flat"\]\[data-theme="light"\]\s+#replay-hud/);
+
+  // 2. Acoustic HUD uses flat accent palette with zero blur when data-style="flat"
+  const stage = window.document.getElementById('stage');
+  const acoustic = new AcousticHud(stage);
+  acoustic.setMode('accessibility');
+  acoustic.pulse({ sector: 2, intensity: 0.9, diffusion: 0.7, category: 'sfx', duration_ms: 500 });
+  const arc = stage.querySelector('svg path');
+  assert.ok(arc, 'acoustic HUD should render an arc path');
+  assert.equal(arc.getAttribute('stroke'), '#6fa0ff');
+  assert.equal(arc.style.filter, 'none');
+  acoustic.clear();
+
+  // 3. Pop-out OS window receives data-style="flat" on open and updates live via setStyle()
+  const popupDom = new JSDOM('<!doctype html><html><head></head><body></body></html>', { url: 'about:blank' });
+  t.after(() => popupDom.window.close());
+  const fakePopup = popupDom.window;
+  fakePopup.focus = () => {};
+  fakePopup.close = () => { fakePopup._closed = true; };
+  Object.defineProperty(fakePopup, 'closed', { get: () => !!fakePopup._closed });
+  window.open = () => fakePopup;
+
+  const session = openPopOutWindow({
+    hostWin: window,
+    id: 'test-pop',
+    title: 'Test Window',
+    theme: 'dark',
+    style: 'flat',
+    labels: { dockBack: 'Dock Back', contentLabel: name => name },
+    onFrameMessage() {},
+    onResize() {},
+    onDockBack() {},
+    onUserClosed() {},
+  });
+  assert.ok(session, 'pop-out session should open');
+  assert.equal(fakePopup.document.documentElement.dataset.style, 'flat');
+  assert.match(fakePopup.document.head.querySelector('style')?.textContent ?? '', /:root\[data-style="flat"\]/);
+  session.setStyle('default');
+  assert.equal(fakePopup.document.documentElement.dataset.style, undefined);
+  session.setStyle('flat');
+  assert.equal(fakePopup.document.documentElement.dataset.style, 'flat');
+  session.closeFromHost();
 });
 
 function splitSelectors(head) {

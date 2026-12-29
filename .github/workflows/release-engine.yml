@@ -204,7 +204,7 @@ jobs:
 
           FILENAME="dmrun-web-client-${{ steps.plan.outputs.short_sha }}.tar.gz"
           OUT="${{ steps.plan.outputs.stage }}/${FILENAME}"
-          tar --exclude='*.log' --exclude='native-shell' --exclude='launcher-web' \
+          GZIP=-9 tar --exclude='*.log' --exclude='native-shell' --exclude='launcher-web' \
             -czf "$OUT" -C client index.html dist
 
           SHA="$(sha256sum "$OUT" | awk '{print $1}')"
@@ -234,6 +234,9 @@ jobs:
       - name: Build & package Linux x86_64 DMRun Engine + Studio Web UI
         id: engine
         if: steps.plan.outputs.build_engine == 'true'
+        env:
+          CARGO_PROFILE_RELEASE_DEBUG: '0'
+          CARGO_PROFILE_RELEASE_STRIP: 'symbols'
         run: |
           set -euo pipefail
           node studio/build.mjs
@@ -254,7 +257,7 @@ jobs:
 
           FILENAME="dmrun-engine-linux-x86_64-${{ steps.plan.outputs.short_sha }}.tar.gz"
           OUT="${{ steps.plan.outputs.stage }}/${FILENAME}"
-          tar -czf "$OUT" -C "$PKG_ROOT" dmrun web
+          GZIP=-9 tar -czf "$OUT" -C "$PKG_ROOT" dmrun web
 
           SHA="$(sha256sum "$OUT" | awk '{print $1}')"
           SIZE="$(stat -c%s "$OUT")"

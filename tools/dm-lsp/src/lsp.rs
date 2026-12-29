@@ -7,15 +7,43 @@ use std::path::{Path, PathBuf};
 use anyhow::Result;
 use serde_json::{json, Value};
 
+use crate::atelier_rpc::{
+    create_dmi_file, dmm_scene_file, dmm_search_file, dmm_summary_file, dmm_tile_file,
+    inspect_dmi_full, list_dmi_files, list_dmm_files, load_dmi_bundles_batch,
+    render_dmi_state_preview, resolve_gags_sprites_batch, save_dmi_file,
+};
+use crate::engine_source::{
+    discover_engine_source_root, EngineSourceIndex, EngineSourcePeekMode,
+};
+use crate::features::{SEMANTIC_TOKEN_MODIFIERS, SEMANTIC_TOKEN_TYPES};
 use crate::rpc::{read_message, write_message};
 use crate::workspace::{
     discover_dme, normalize_path, parse_define_arg, path_to_uri, uri_to_path, WorkspaceIndex,
 };
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct LspConfig {
     pub dme_path: Option<PathBuf>,
     pub defines: Vec<(String, String)>,
+    pub reparse_on_change: bool,
+    pub validate_icon_states: bool,
+    pub engine_source_peek: EngineSourcePeekMode,
+    pub engine_source_path: Option<PathBuf>,
+    pub locale: String,
+}
+
+impl Default for LspConfig {
+    fn default() -> Self {
+        Self {
+            dme_path: None,
+            defines: Vec::new(),
+            reparse_on_change: true,
+            validate_icon_states: true,
+            engine_source_peek: EngineSourcePeekMode::HoverAndGoto,
+            engine_source_path: None,
+            locale: "en".to_owned(),
+        }
+    }
 }
 
 pub struct LspServer {
@@ -23,6 +51,13 @@ pub struct LspServer {
     workspace_root: Option<PathBuf>,
     dme_path: Option<PathBuf>,
     defines: Vec<(String, String)>,
+    reparse_on_change: bool,
+    validate_icon_states: bool,
+    engine_source_peek: EngineSourcePeekMode,
+    engine_source_path: Option<PathBuf>,
+    locale: String,
+    engine_source: Option<EngineSourceIndex>,
+    engine_source_checked: bool,
     overlays: HashMap<PathBuf, String>,
     index: Option<WorkspaceIndex>,
     published_diag_paths: HashSet<PathBuf>,
@@ -33,11 +68,23 @@ impl LspServer {
     pub fn new(config: LspConfig) -> Self {
         let dme_path = config.dme_path.as_deref().map(normalize_path);
         let defines = config.defines.clone();
+        let reparse_on_change = config.reparse_on_change;
+        let validate_icon_states = config.validate_icon_states;
+        let engine_source_peek = config.engine_source_peek;
+        let engine_source_path = config.engine_source_path.clone();
+        let locale = config.locale.clone();
         Self {
             config,
             workspace_root: None,
             dme_path,
             defines,
+            reparse_on_change,
+            validate_icon_states,
+            engine_source_peek,
+            engine_source_path,
+            locale,
+            engine_source: None,
+            engine_source_checked: false,
             overlays: HashMap::new(),
             index: None,
             published_diag_paths: HashSet::new(),
@@ -83,12 +130,48 @@ impl LspServer {
                     let result = self.handle_definition(&params);
                     self.send_result(writer, id, result)?;
                 }
+                (Some("textDocument/typeDefinition"), Some(id)) => {
+                    let result = self.handle_type_definition(&params);
+                    self.send_result(writer, id, result)?;
+                }
+                (Some("textDocument/implementation"), Some(id)) => {
+                    let result = self.handle_implementation(&params);
+                    self.send_result(writer, id, result)?;
+                }
+                (Some("textDocument/references"), Some(id)) => {
+                    let result = self.handle_references(&params);
+                    self.send_result(writer, id, result)?;
+                }
                 (Some("textDocument/hover"), Some(id)) => {
                     let result = self.handle_hover(&params);
                     self.send_result(writer, id, result)?;
                 }
+                (Some("textDocument/signatureHelp"), Some(id)) => {
+                    let result = self.handle_signature_help(&params);
+                    self.send_result(writer, id, result)?;
+                }
                 (Some("textDocument/completion"), Some(id)) => {
                     let result = self.handle_completion(&params);
+                    self.send_result(writer, id, result)?;
+                }
+                (Some("textDocument/prepareRename"), Some(id)) => {
+                    let result = self.handle_prepare_rename(&params);
+                    self.send_result(writer, id, result)?;
+                }
+                (Some("textDocument/rename"), Some(id)) => {
+                    let result = self.handle_rename(&params);
+                    self.send_result(writer, id, result)?;
+                }
+                (Some("textDocument/semanticTokens/full"), Some(id)) => {
+                    let result = self.handle_semantic_tokens(&params);
+                    self.send_result(writer, id, result)?;
+                }
+                (Some("textDocument/codeLens"), Some(id)) => {
+                    let result = self.handle_code_lens(&params);
+                    self.send_result(writer, id, result)?;
+                }
+                (Some("textDocument/documentLink"), Some(id)) => {
+                    let result = self.handle_document_link(&params);
                     self.send_result(writer, id, result)?;
                 }
                 (Some("textDocument/documentSymbol"), Some(id)) => {
@@ -98,6 +181,92 @@ impl LspServer {
                 (Some("workspace/symbol"), Some(id)) => {
                     let result = self.handle_workspace_symbol(&params);
                     self.send_result(writer, id, result)?;
+                }
+                // Custom DMRun IDE requests
+                (Some("dmrun/objectTree"), Some(id)) => {
+                    let result = self.handle_object_tree(&params);
+                    self.send_result(writer, id, result)?;
+                }
+                (Some("dmrun/typeAtPosition"), Some(id)) => {
+                    let result = self.handle_type_at_position(&params);
+                    self.send_result(writer, id, result)?;
+                }
+                (Some("dmrun/stats"), Some(id)) => {
+                    self.ensure_indexed();
+                    let result = self
+                        .index
+                        .as_ref()
+                        .and_then(|idx| serde_json::to_value(&idx.stats).ok())
+                        .unwrap_or(Value::Null);
+                    self.send_result(writer, id, result)?;
+                }
+                (Some("dmrun/dmi/inspect"), Some(id)) => {
+                    match self.handle_dmi_inspect(&params) {
+                        Ok(val) => self.send_result(writer, id, val)?,
+                        Err(err) => self.send_error(writer, id, -32000, &err.to_string())?,
+                    }
+                }
+                (Some("dmrun/dmi/save"), Some(id)) => {
+                    match self.handle_dmi_save(&params) {
+                        Ok(val) => self.send_result(writer, id, val)?,
+                        Err(err) => self.send_error(writer, id, -32000, &err.to_string())?,
+                    }
+                }
+                (Some("dmrun/dmi/create"), Some(id)) => {
+                    match self.handle_dmi_create(&params) {
+                        Ok(val) => self.send_result(writer, id, val)?,
+                        Err(err) => self.send_error(writer, id, -32000, &err.to_string())?,
+                    }
+                }
+                (Some("dmrun/dmi/renderState"), Some(id)) => {
+                    match self.handle_dmi_render_state(&params) {
+                        Ok(val) => self.send_result(writer, id, val)?,
+                        Err(err) => self.send_error(writer, id, -32000, &err.to_string())?,
+                    }
+                }
+                (Some("dmrun/dmi/list"), Some(id)) => {
+                    let result = self.handle_dmi_list(&params);
+                    self.send_result(writer, id, result)?;
+                }
+                (Some("dmrun/dmm/summary"), Some(id)) => {
+                    match self.handle_dmm_summary(&params) {
+                        Ok(val) => self.send_result(writer, id, val)?,
+                        Err(err) => self.send_error(writer, id, -32000, &err.to_string())?,
+                    }
+                }
+                (Some("dmrun/dmm/tile"), Some(id)) => {
+                    match self.handle_dmm_tile(&params) {
+                        Ok(val) => self.send_result(writer, id, val)?,
+                        Err(err) => self.send_error(writer, id, -32000, &err.to_string())?,
+                    }
+                }
+                (Some("dmrun/dmm/search"), Some(id)) => {
+                    match self.handle_dmm_search(&params) {
+                        Ok(val) => self.send_result(writer, id, val)?,
+                        Err(err) => self.send_error(writer, id, -32000, &err.to_string())?,
+                    }
+                }
+                (Some("dmrun/dmm/list"), Some(id)) => {
+                    let result = self.handle_dmm_list(&params);
+                    self.send_result(writer, id, result)?;
+                }
+                (Some("dmrun/dmm/scene"), Some(id)) => {
+                    match self.handle_dmm_scene(&params) {
+                        Ok(val) => self.send_result(writer, id, val)?,
+                        Err(err) => self.send_error(writer, id, -32000, &err.to_string())?,
+                    }
+                }
+                (Some("dmrun/dmi/bundles"), Some(id)) => {
+                    match self.handle_dmi_bundles(&params) {
+                        Ok(val) => self.send_result(writer, id, val)?,
+                        Err(err) => self.send_error(writer, id, -32000, &err.to_string())?,
+                    }
+                }
+                (Some("dmrun/sprite/resolve"), Some(id)) => {
+                    match self.handle_sprite_resolve(&params) {
+                        Ok(val) => self.send_result(writer, id, val)?,
+                        Err(err) => self.send_error(writer, id, -32000, &err.to_string())?,
+                    }
                 }
                 (Some("$/cancelRequest"), _) | (Some("$/setTrace"), _) => {}
                 (Some(other), Some(id)) => {
@@ -160,6 +329,24 @@ impl LspServer {
                     }
                 }
             }
+            if let Some(mode) = opts.get("reparseMode").and_then(Value::as_str) {
+                self.reparse_on_change = mode != "onSave";
+            }
+            if let Some(v) = opts.get("validateIconStates").and_then(Value::as_bool) {
+                self.validate_icon_states = v;
+            }
+            if let Some(mode) = opts.get("engineSourcePeek").and_then(Value::as_str) {
+                self.engine_source_peek = EngineSourcePeekMode::parse(mode);
+            }
+            if let Some(sp) = opts.get("engineSourcePath").and_then(Value::as_str) {
+                let trimmed = sp.trim();
+                if !trimmed.is_empty() {
+                    self.engine_source_path = Some(PathBuf::from(trimmed));
+                }
+            }
+            if let Some(loc) = opts.get("locale").and_then(Value::as_str) {
+                self.locale = loc.to_ascii_lowercase();
+            }
         }
 
         if self.dme_path.is_none() {
@@ -176,9 +363,31 @@ impl LspServer {
                     "save": { "includeText": true }
                 },
                 "definitionProvider": true,
+                "typeDefinitionProvider": true,
+                "implementationProvider": true,
+                "referencesProvider": true,
                 "hoverProvider": true,
+                "signatureHelpProvider": {
+                    "triggerCharacters": ["(", ","]
+                },
                 "completionProvider": {
-                    "triggerCharacters": ["/", ".", ":"]
+                    "triggerCharacters": ["/", ".", ":", "\"", "'"]
+                },
+                "renameProvider": {
+                    "prepareProvider": true
+                },
+                "semanticTokensProvider": {
+                    "legend": {
+                        "tokenTypes": SEMANTIC_TOKEN_TYPES,
+                        "tokenModifiers": SEMANTIC_TOKEN_MODIFIERS
+                    },
+                    "full": true
+                },
+                "codeLensProvider": {
+                    "resolveProvider": false
+                },
+                "documentLinkProvider": {
+                    "resolveProvider": false
                 },
                 "documentSymbolProvider": true,
                 "workspaceSymbolProvider": true
@@ -254,7 +463,10 @@ impl LspServer {
             }
         }
         self.overlays.insert(path.clone(), text);
-        self.reindex(writer, Some(&path))
+        if self.reparse_on_change {
+            self.reindex(writer, Some(&path))?;
+        }
+        Ok(())
     }
 
     fn handle_did_save<W: Write>(&mut self, params: &Value, writer: &mut W) -> Result<()> {
@@ -346,7 +558,12 @@ impl LspServer {
         let Some(index) = &self.index else {
             return Ok(());
         };
-        let current_map = index.lsp_diagnostics_map();
+        let mut current_map = index.lsp_diagnostics_map();
+        if self.validate_icon_states {
+            for (dmi_path, dmi_diags) in index.dmi_diagnostics_map() {
+                current_map.entry(dmi_path).or_default().extend(dmi_diags);
+            }
+        }
         let mut next_published = HashSet::new();
 
         // Clear previously errored files that now have 0 diagnostics.
@@ -419,15 +636,42 @@ impl LspServer {
         Ok(())
     }
 
+    fn ensure_engine_source(&mut self) {
+        if self.engine_source_checked || self.engine_source_peek == EngineSourcePeekMode::Off {
+            return;
+        }
+        self.engine_source_checked = true;
+        if let Some(root) = discover_engine_source_root(
+            self.engine_source_path.as_deref(),
+            self.workspace_root.as_deref(),
+        ) {
+            self.engine_source = Some(EngineSourceIndex::build(&root));
+        }
+    }
+
     fn handle_definition(&mut self, params: &Value) -> Value {
         self.ensure_indexed();
         let Some((path, line, col)) = extract_text_doc_pos(params) else {
             return Value::Null;
         };
-        self.index
+        if let Some(loc) = self
+            .index
             .as_ref()
             .and_then(|idx| idx.goto_definition(&path, line, col, &self.overlays))
-            .unwrap_or(Value::Null)
+        {
+            return loc;
+        }
+        if self.engine_source_peek.allow_goto() {
+            self.ensure_engine_source();
+            if let (Some(idx), Some(engine)) = (&self.index, &self.engine_source) {
+                if let Some(hit) = idx.engine_source_hit_at(engine, &path, line, col, &self.overlays) {
+                    if let Some(loc) = hit.to_lsp_location() {
+                        return loc;
+                    }
+                }
+            }
+        }
+        Value::Null
     }
 
     fn handle_hover(&mut self, params: &Value) -> Value {
@@ -435,10 +679,41 @@ impl LspServer {
         let Some((path, line, col)) = extract_text_doc_pos(params) else {
             return Value::Null;
         };
-        self.index
+        let mut base_hover = self
+            .index
             .as_ref()
-            .and_then(|idx| idx.hover(&path, line, col, &self.overlays))
-            .unwrap_or(Value::Null)
+            .and_then(|idx| idx.hover(&path, line, col, &self.overlays));
+
+        if self.engine_source_peek.allow_hover() {
+            self.ensure_engine_source();
+            if let (Some(idx), Some(engine)) = (&self.index, &self.engine_source) {
+                if let Some(hit) = idx.engine_source_hit_at(engine, &path, line, col, &self.overlays) {
+                    let snippet_md = hit.to_hover_markdown(&self.locale);
+                    match base_hover.as_mut() {
+                        Some(val) => {
+                            if let Some(existing) = val
+                                .pointer("/contents/value")
+                                .and_then(Value::as_str)
+                                .map(str::to_owned)
+                            {
+                                val["contents"]["value"] =
+                                    Value::String(format!("{existing}\n\n{snippet_md}"));
+                            }
+                        }
+                        None => {
+                            base_hover = Some(json!({
+                                "contents": {
+                                    "kind": "markdown",
+                                    "value": snippet_md
+                                }
+                            }));
+                        }
+                    }
+                }
+            }
+        }
+
+        base_hover.unwrap_or(Value::Null)
     }
 
     fn handle_completion(&mut self, params: &Value) -> Value {
@@ -477,6 +752,358 @@ impl LspServer {
             .as_ref()
             .map(|idx| idx.workspace_symbols(query))
             .unwrap_or_else(|| json!([]))
+    }
+
+    fn handle_type_definition(&mut self, params: &Value) -> Value {
+        self.ensure_indexed();
+        let Some((path, line, col)) = extract_text_doc_pos(params) else {
+            return Value::Null;
+        };
+        self.index
+            .as_ref()
+            .and_then(|idx| idx.type_definition(&path, line, col, &self.overlays))
+            .unwrap_or(Value::Null)
+    }
+
+    fn handle_implementation(&mut self, params: &Value) -> Value {
+        self.ensure_indexed();
+        let Some((path, line, col)) = extract_text_doc_pos(params) else {
+            return json!([]);
+        };
+        self.index
+            .as_ref()
+            .map(|idx| idx.implementation(&path, line, col, &self.overlays))
+            .unwrap_or_else(|| json!([]))
+    }
+
+    fn handle_references(&mut self, params: &Value) -> Value {
+        self.ensure_indexed();
+        let Some((path, line, col)) = extract_text_doc_pos(params) else {
+            return json!([]);
+        };
+        let include_decl = params
+            .pointer("/context/includeDeclaration")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        self.index
+            .as_ref()
+            .map(|idx| idx.references(&path, line, col, include_decl, &self.overlays))
+            .unwrap_or_else(|| json!([]))
+    }
+
+    fn handle_signature_help(&mut self, params: &Value) -> Value {
+        self.ensure_indexed();
+        let Some((path, line, col)) = extract_text_doc_pos(params) else {
+            return Value::Null;
+        };
+        self.index
+            .as_ref()
+            .map(|idx| idx.signature_help(&path, line, col, &self.overlays))
+            .unwrap_or(Value::Null)
+    }
+
+    fn handle_prepare_rename(&mut self, params: &Value) -> Value {
+        self.ensure_indexed();
+        let Some((path, line, col)) = extract_text_doc_pos(params) else {
+            return Value::Null;
+        };
+        self.index
+            .as_ref()
+            .map(|idx| idx.prepare_rename(&path, line, col, &self.overlays))
+            .unwrap_or(Value::Null)
+    }
+
+    fn handle_rename(&mut self, params: &Value) -> Value {
+        self.ensure_indexed();
+        let Some((path, line, col)) = extract_text_doc_pos(params) else {
+            return Value::Null;
+        };
+        let Some(new_name) = params.get("newName").and_then(Value::as_str) else {
+            return Value::Null;
+        };
+        self.index
+            .as_ref()
+            .map(|idx| idx.rename(&path, line, col, new_name, &self.overlays))
+            .unwrap_or(Value::Null)
+    }
+
+    fn handle_semantic_tokens(&mut self, params: &Value) -> Value {
+        self.ensure_indexed();
+        let Some(uri) = params
+            .pointer("/textDocument/uri")
+            .and_then(Value::as_str)
+        else {
+            return json!({ "data": [] });
+        };
+        let Some(path) = uri_to_path(uri) else {
+            return json!({ "data": [] });
+        };
+        self.index
+            .as_ref()
+            .map(|idx| idx.semantic_tokens_full(&path, &self.overlays))
+            .unwrap_or_else(|| json!({ "data": [] }))
+    }
+
+    fn handle_code_lens(&mut self, params: &Value) -> Value {
+        self.ensure_indexed();
+        let Some(uri) = params
+            .pointer("/textDocument/uri")
+            .and_then(Value::as_str)
+        else {
+            return json!([]);
+        };
+        let Some(path) = uri_to_path(uri) else {
+            return json!([]);
+        };
+        self.index
+            .as_ref()
+            .map(|idx| idx.code_lens(&path))
+            .unwrap_or_else(|| json!([]))
+    }
+
+    fn handle_document_link(&mut self, params: &Value) -> Value {
+        self.ensure_indexed();
+        let Some(uri) = params
+            .pointer("/textDocument/uri")
+            .and_then(Value::as_str)
+        else {
+            return json!([]);
+        };
+        let Some(path) = uri_to_path(uri) else {
+            return json!([]);
+        };
+        self.index
+            .as_ref()
+            .map(|idx| idx.document_links(&path, &self.overlays))
+            .unwrap_or_else(|| json!([]))
+    }
+
+    fn handle_object_tree(&mut self, params: &Value) -> Value {
+        self.ensure_indexed();
+        let parent_path = params.get("path").and_then(Value::as_str).unwrap_or("");
+        let include_builtins = params
+            .get("includeBuiltins")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let include_inherited = params
+            .get("includeInherited")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let filter = params.get("filter").and_then(Value::as_str);
+        self.index
+            .as_ref()
+            .map(|idx| idx.object_tree_children(parent_path, include_builtins, include_inherited, filter))
+            .unwrap_or_else(|| json!([]))
+    }
+
+    fn handle_type_at_position(&mut self, params: &Value) -> Value {
+        self.ensure_indexed();
+        let Some(uri) = params.get("uri").and_then(Value::as_str) else {
+            return Value::Null;
+        };
+        let Some(path) = uri_to_path(uri) else {
+            return Value::Null;
+        };
+        let line0 = params.get("line").and_then(Value::as_u64).unwrap_or(0) as u32;
+        self.index
+            .as_ref()
+            .map(|idx| idx.type_at_position(&path, line0, &self.overlays))
+            .unwrap_or(Value::Null)
+    }
+
+    fn resolve_rpc_path(&self, params: &Value) -> Result<PathBuf> {
+        if let Some(uri) = params.get("uri").and_then(Value::as_str) {
+            if let Some(p) = uri_to_path(uri) {
+                return Ok(p);
+            }
+        }
+        let raw = params
+            .get("path")
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow::anyhow!("missing required `path` or `uri` parameter"))?;
+        let p = PathBuf::from(raw);
+        if p.is_absolute() {
+            Ok(normalize_path(&p))
+        } else if let Some(root) = self
+            .index
+            .as_ref()
+            .map(|i| &i.env_dir)
+            .or(self.workspace_root.as_ref())
+        {
+            Ok(normalize_path(&root.join(p)))
+        } else {
+            Ok(normalize_path(&p))
+        }
+    }
+
+    fn handle_dmi_inspect(&self, params: &Value) -> Result<Value> {
+        let path = self.resolve_rpc_path(params)?;
+        inspect_dmi_full(&path)
+    }
+
+    fn handle_dmi_save(&self, params: &Value) -> Result<Value> {
+        let path = self.resolve_rpc_path(params)?;
+        let width = params
+            .get("width")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| anyhow::anyhow!("missing `width`"))? as u32;
+        let height = params
+            .get("height")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| anyhow::anyhow!("missing `height`"))? as u32;
+        let states: Vec<dmrun_atelier::DmiStateDto> = serde_json::from_value(
+            params
+                .get("states")
+                .cloned()
+                .ok_or_else(|| anyhow::anyhow!("missing `states`"))?,
+        )?;
+        let png_base64 = params
+            .get("png_base64")
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow::anyhow!("missing `png_base64`"))?;
+        let res = save_dmi_file(&path, width, height, &states, png_base64)?;
+        Ok(serde_json::to_value(res)?)
+    }
+
+    fn handle_dmi_create(&self, params: &Value) -> Result<Value> {
+        let path = self.resolve_rpc_path(params)?;
+        let width = params.get("width").and_then(Value::as_u64).unwrap_or(32) as u32;
+        let height = params.get("height").and_then(Value::as_u64).unwrap_or(32) as u32;
+        let initial_state = params
+            .get("initial_state")
+            .and_then(Value::as_str)
+            .unwrap_or("idle");
+        let dirs = params.get("dirs").and_then(Value::as_u64).unwrap_or(1) as u32;
+        let frames = params.get("frames").and_then(Value::as_u64).unwrap_or(1) as u32;
+        let res = create_dmi_file(&path, width, height, initial_state, dirs, frames)?;
+        Ok(serde_json::to_value(res)?)
+    }
+
+    fn handle_dmi_render_state(&self, params: &Value) -> Result<Value> {
+        let path = self.resolve_rpc_path(params)?;
+        let state = params.get("state").and_then(Value::as_str);
+        let dir = params.get("dir").and_then(Value::as_u64).unwrap_or(0) as u32;
+        let frame = params.get("frame").and_then(Value::as_u64).unwrap_or(0) as u32;
+        let scale = params.get("scale").and_then(Value::as_u64).map(|s| s as u32);
+        let preview = render_dmi_state_preview(&path, state, dir, frame, scale)?;
+        Ok(serde_json::to_value(preview)?)
+    }
+
+    fn handle_dmi_list(&self, params: &Value) -> Value {
+        let root = self
+            .index
+            .as_ref()
+            .map(|i| i.env_dir.clone())
+            .or_else(|| self.workspace_root.clone());
+        let Some(root) = root else {
+            return json!([]);
+        };
+        let query = params.get("query").and_then(Value::as_str);
+        let limit = params.get("limit").and_then(Value::as_u64).unwrap_or(500) as usize;
+        serde_json::to_value(list_dmi_files(&root, query, limit)).unwrap_or_else(|_| json!([]))
+    }
+
+    fn handle_dmm_summary(&self, params: &Value) -> Result<Value> {
+        let path = self.resolve_rpc_path(params)?;
+        let z = params.get("z").and_then(Value::as_i64).unwrap_or(1) as i32;
+        let res = dmm_summary_file(&path, z)?;
+        Ok(serde_json::to_value(res)?)
+    }
+
+    fn handle_dmm_tile(&self, params: &Value) -> Result<Value> {
+        let path = self.resolve_rpc_path(params)?;
+        let x = params
+            .get("x")
+            .and_then(Value::as_i64)
+            .ok_or_else(|| anyhow::anyhow!("missing `x`"))? as i32;
+        let y = params
+            .get("y")
+            .and_then(Value::as_i64)
+            .ok_or_else(|| anyhow::anyhow!("missing `y`"))? as i32;
+        let z = params.get("z").and_then(Value::as_i64).unwrap_or(1) as i32;
+        let res = dmm_tile_file(&path, x, y, z)?;
+        Ok(serde_json::to_value(res)?)
+    }
+
+    fn handle_dmm_search(&self, params: &Value) -> Result<Value> {
+        let path = self.resolve_rpc_path(params)?;
+        let query = params
+            .get("query")
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow::anyhow!("missing `query`"))?;
+        let limit = params.get("limit").and_then(Value::as_u64).unwrap_or(200) as usize;
+        let res = dmm_search_file(&path, query, limit)?;
+        Ok(serde_json::to_value(res)?)
+    }
+
+    fn handle_dmm_list(&self, params: &Value) -> Value {
+        let root = self
+            .index
+            .as_ref()
+            .map(|i| i.env_dir.clone())
+            .or_else(|| self.workspace_root.clone());
+        let Some(root) = root else {
+            return json!([]);
+        };
+        let query = params.get("query").and_then(Value::as_str);
+        let limit = params.get("limit").and_then(Value::as_u64).unwrap_or(500) as usize;
+        serde_json::to_value(list_dmm_files(&root, query, limit)).unwrap_or_else(|_| json!([]))
+    }
+
+    fn handle_dmm_scene(&mut self, params: &Value) -> Result<Value> {
+        self.ensure_indexed();
+        let path = self.resolve_rpc_path(params)?;
+        let z = params.get("z").and_then(Value::as_i64).unwrap_or(1) as i32;
+        let res = dmm_scene_file(
+            &path,
+            z,
+            self.index.as_ref(),
+            self.workspace_root.as_deref(),
+        )?;
+        Ok(serde_json::to_value(res)?)
+    }
+
+    fn handle_dmi_bundles(&mut self, params: &Value) -> Result<Value> {
+        self.ensure_indexed();
+        let root = params
+            .get("assetRoot")
+            .and_then(Value::as_str)
+            .map(PathBuf::from)
+            .or_else(|| self.index.as_ref().map(|i| i.env_dir.clone()))
+            .or_else(|| self.workspace_root.clone())
+            .ok_or_else(|| anyhow::anyhow!("no asset root available for dmrun/dmi/bundles"))?;
+        let paths: Vec<String> = params
+            .get("paths")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let res = load_dmi_bundles_batch(&root, &paths)?;
+        Ok(serde_json::to_value(res)?)
+    }
+
+    fn handle_sprite_resolve(&mut self, params: &Value) -> Result<Value> {
+        self.ensure_indexed();
+        let root = params
+            .get("assetRoot")
+            .and_then(Value::as_str)
+            .map(PathBuf::from)
+            .or_else(|| self.index.as_ref().map(|i| i.env_dir.clone()))
+            .or_else(|| self.workspace_root.clone())
+            .ok_or_else(|| anyhow::anyhow!("no asset root available for dmrun/sprite/resolve"))?;
+        let items: Vec<dmrun_atelier::sprite_batch::SpriteResolveItemRequest> =
+            serde_json::from_value(
+                params
+                    .get("items")
+                    .cloned()
+                    .unwrap_or_else(|| Value::Array(Vec::new())),
+            )?;
+        let res = resolve_gags_sprites_batch(&root, &items)?;
+        Ok(serde_json::to_value(res)?)
     }
 
     fn send_result<W: Write>(&self, writer: &mut W, id: Value, result: Value) -> Result<()> {

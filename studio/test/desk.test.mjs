@@ -18,10 +18,10 @@ const file = (path) => readFile(new URL(path, import.meta.url), "utf8");
 const press = (code, key, mods = {}) =>
   strongCommand({ code, key, ctrlKey: false, metaKey: false, shiftKey: false, altKey: false, ...mods });
 
-test("the flat style is off unless it is asked for", async () => {
+test("the flat style is on by default unless classic default is asked for", async () => {
   const [html, main, css] = await Promise.all([file("../dist/index.html"), file("../src/main.ts"), file("../dist/desk.css")]);
   assert.doesNotMatch(html, /desk\.(?:js|css)|data-style/);
-  assert.match(main, /if \(!embedded && \(q\.get\("style"\) \|\| preference\("style"\)\) === "flat"\) await setFlat\(true\)/);
+  assert.match(main, /const initialStyle = embedded \? q\.get\("style"\) : \(q\.get\("style"\) \|\| preference\("style"\)\);\s*if \(initialStyle !== "default"\) await setFlat\(true\)/);
   // The connect dialog must not need another file, an older server may not have it
   assert.equal(main.match(/loadDesk\(\)/g).length, 1);
   const plain = css.replace(/\/\*[\s\S]*?\*\//g, "").replace(/@container[^{]*\{/g, "").replace(/"[^"]*"/g, '""');

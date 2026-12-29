@@ -669,9 +669,13 @@ function open(app: DeskApp): DeskShell {
       close();
       resetLayout();
     };
-    box.append(
-      field("dk_language", languages), field("dk_theme", theme), field("dk_keys", preset), app.styleField(), reset,
-    );
+    if (document.documentElement.dataset.embed === "1") {
+      box.append(field("dk_keys", preset), reset);
+    } else {
+      box.append(
+        field("dk_language", languages), field("dk_theme", theme), field("dk_keys", preset), app.styleField(), reset,
+      );
+    }
     const close = openPanel(settings, box);
   }
 

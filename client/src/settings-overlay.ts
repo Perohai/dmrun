@@ -1565,7 +1565,7 @@ type CopyKey = keyof typeof COPY.en;
 export function defaultSettingsState(locale: Locale = 'zh-Hans'): SettingsOverlayState {
   return {
     themeMode: 'dark',
-    themeStyle: 'default',
+    themeStyle: 'flat',
     uiScale: 1.0,
     locale,
     playerName: 'Spaceman',
@@ -1630,14 +1630,13 @@ export function applyThemeMode(doc: Document, mode: ThemeMode): 'dark' | 'light'
 
 export function applyThemeStyle(doc: Document, raw: unknown): ThemeStyle {
   const style = normalizeThemeStyle(raw);
-  // The replay page is built from the game page and keeps its own look
-  if (style === 'flat' && !/[?&]replay=/.test(doc.location?.search ?? '')) doc.documentElement.dataset.style = style;
+  if (style === 'flat') doc.documentElement.dataset.style = style;
   else delete doc.documentElement.dataset.style;
   return style;
 }
 
 export function normalizeThemeStyle(raw: unknown): ThemeStyle {
-  return raw === 'flat' ? 'flat' : 'default';
+  return raw === 'default' ? 'default' : 'flat';
 }
 
 /**
@@ -2667,7 +2666,7 @@ export class SettingsOverlay {
     styleRow.append(this.el('span', '', this.t('themeStyle')));
     const styleSel = this.el('select', 'dm-setting-select');
     styleSel.id = 'dm-opt-theme-style';
-    for (const [style, key] of [['default', 'styleDefault'], ['flat', 'styleFlat']] as const) {
+    for (const [style, key] of [['flat', 'styleFlat'], ['default', 'styleDefault']] as const) {
       const opt = this.doc.createElement('option');
       opt.value = style;
       opt.textContent = this.t(key);

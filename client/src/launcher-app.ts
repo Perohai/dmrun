@@ -355,6 +355,14 @@ export class LauncherApp {
     this.doc.documentElement.lang = this.locale;
     applyThemeMode(this.doc, this.themeMode);
 
+    // Sync embedded Studio iframe whenever themeStyle (`data-style`) toggles.
+    const MutationObs = (this.win as unknown as { MutationObserver?: typeof MutationObserver }).MutationObserver;
+    if (typeof MutationObs === 'function') {
+      const styleObs = new MutationObs(() => this.syncEmbeddedStudioContext());
+      styleObs.observe(this.doc.documentElement, { attributes: true, attributeFilter: ['data-style'] });
+      this.listeners.signal.addEventListener('abort', () => styleObs.disconnect(), { once: true });
+    }
+
     // Real-time OS color-scheme sync when following system theme.
     try {
       const mql = this.win.matchMedia?.('(prefers-color-scheme: light)');
@@ -627,6 +635,7 @@ export class LauncherApp {
       }
       parsed.searchParams.set('embed', '1');
       parsed.searchParams.set('theme', resolveEffectiveTheme(this.themeMode, this.win));
+      parsed.searchParams.set('style', this.doc.documentElement.dataset.style === 'flat' ? 'flat' : 'default');
       parsed.searchParams.set('lang', this.locale);
       if (opts?.view) {
         parsed.hash = `#${opts.view}`;
@@ -666,6 +675,7 @@ export class LauncherApp {
       const msg: Record<string, unknown> = {
         type: 'dmrun-studio-sync',
         theme: resolveEffectiveTheme(this.themeMode, this.win),
+        style: this.doc.documentElement.dataset.style === 'flat' ? 'flat' : 'default',
         lang: this.locale,
       };
       if (opts?.view) msg.view = opts.view;
@@ -2696,25 +2706,31 @@ export class LauncherApp {
     this.bodyEl.append(wrap);
   }
 
-  /* ==================== TAB 1: HOME (Full-Bleed Editorial Hero Stage + Station Ribbon) ==================== */
+  /* ==================== TAB 1: HOME (Full-Bleed Editorial Hero Stage + Directory/Ribbon) ==================== */
   private renderHomeTab(shell: HTMLElement): void {
     const stations = this.buildUnifiedStations();
     this.syncHero(shell, stations);
-    const connect = this.doc.createElement('div');
-    connect.className = 'dm-home-connect';
-    this.appendDirectConnectBar(connect);
-    shell.append(connect);
-    this.syncRibbon(shell, stations);
 
     if (this.adapter.mode === 'web') {
       const below = this.doc.createElement('div');
       below.className = 'dm-home-web-below';
       const webWrap = this.doc.createElement('div');
       webWrap.className = 'dm-lwrap';
+      const connect = this.doc.createElement('div');
+      connect.className = 'dm-home-connect';
+      this.appendDirectConnectBar(connect);
+      webWrap.append(connect);
       this.appendSitesDirectorySection(webWrap);
       below.append(webWrap);
       shell.append(below);
+      return;
     }
+
+    const connect = this.doc.createElement('div');
+    connect.className = 'dm-home-connect';
+    this.appendDirectConnectBar(connect);
+    shell.append(connect);
+    this.syncRibbon(shell, stations);
   }
 
   private syncHero(shell: HTMLElement, stations: UnifiedStation[]): void {
@@ -3051,7 +3067,7 @@ export class LauncherApp {
 
   private syncRibbon(shell: HTMLElement, stations: UnifiedStation[]): void {
     const existing = shell.querySelector<HTMLElement>('#dm-station-ribbon');
-    if (this.adapter.mode === 'web' && stations.length === 0) {
+    if (this.adapter.mode === 'web') {
       existing?.remove();
       return;
     }

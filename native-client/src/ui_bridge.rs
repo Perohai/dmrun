@@ -6074,18 +6074,21 @@ mod tests {
             ingame_html.contains(r#"data-native-mode="ingame""#),
             "expected ingame mode preserved in HTML, got: {ingame_html}"
         );
-        assert!(!ingame_html.contains("data-style"));
+        assert!(
+            ingame_html.contains(r#"<html data-style="flat" data-theme="dark">"#),
+            "expected flat style stamped by default in HTML, got: {ingame_html}"
+        );
 
-        bridge.set_theme_style(crate::config::ThemeStyle::Flat);
-        let flat_html = agent
+        bridge.set_theme_style(crate::config::ThemeStyle::Default);
+        let classic_html = agent
             .get(&bridge.url_for_mode(NativeMode::InGame))
             .call()
             .unwrap()
             .into_string()
             .unwrap();
         assert!(
-            flat_html.contains(r#"<html data-style="flat" data-theme="dark">"#),
-            "expected flat style stamped in HTML, got: {flat_html}"
+            !classic_html.contains("data-style"),
+            "expected classic default style without data-style attribute, got: {classic_html}"
         );
 
         bridge.shutdown();

@@ -61,7 +61,7 @@ use crate::updater::{
 use crate::webview::{WebViewAction, WebViewHost, WebViewViewport};
 use crate::{
     config::ThemeMode,
-    ui::theme::{apply_theme, install_fonts},
+    ui::theme::{apply_theme_with_style, install_fonts, style_of},
 };
 use dmrun_client_core::macro_rules::normalize_byond_key_name;
 use dmrun_client_core::screen_loc::format_click_screen_loc;
@@ -1619,11 +1619,12 @@ impl EguiFallbackState {
         gpu: &GpuContext,
         format: wgpu::TextureFormat,
         dark: bool,
+        theme_style: crate::config::ThemeStyle,
         ui_scale: f32,
     ) -> Self {
         let ctx = egui::Context::default();
         install_fonts(&ctx);
-        apply_theme(&ctx, dark);
+        apply_theme_with_style(&ctx, dark, theme_style);
         ctx.set_zoom_factor(ui_scale.clamp(0.85, 1.60));
         let winit = egui_winit::State::new(
             ctx.clone(),
@@ -3006,12 +3007,13 @@ impl DmrunApp {
 
         let egui_ctx = egui::Context::default();
         install_fonts(&egui_ctx);
-        apply_theme(
+        apply_theme_with_style(
             &egui_ctx,
             launch_opts
                 .theme
                 .unwrap_or(app.config.theme_mode)
                 .is_dark(true),
+            app.config.theme_style,
         );
         egui_ctx.set_zoom_factor(app.config.ui_scale);
         let mut egui_renderer = egui_wgpu::Renderer::new(&gpu.device, format, None, 1, false);
@@ -3289,7 +3291,7 @@ impl DmrunApp {
             .theme
             .unwrap_or(app.config.theme_mode)
             .is_dark(true);
-        apply_theme(&egui_ctx, dark);
+        apply_theme_with_style(&egui_ctx, dark, app.config.theme_style);
         egui_ctx.set_zoom_factor(app.config.ui_scale);
         let mut egui_renderer = egui_wgpu::Renderer::new(&gpu.device, format, None, 1, false);
         let mut compositor = WgpuCompositor::new_for_gpu(&gpu, 960, 720);
@@ -8152,8 +8154,10 @@ impl DmrunApp {
                     != Some(winit::window::Theme::Light),
             );
         if let Some(egui) = state.egui.as_ref() {
-            if egui.ctx.style().visuals.dark_mode != dark {
-                apply_theme(&egui.ctx, dark);
+            if egui.ctx.style().visuals.dark_mode != dark
+                || style_of(&egui.ctx) != self.config.theme_style
+            {
+                apply_theme_with_style(&egui.ctx, dark, self.config.theme_style);
             }
             egui.ctx
                 .set_zoom_factor(self.config.ui_scale.clamp(0.85, 1.60));
@@ -8879,11 +8883,14 @@ impl DmrunApp {
                 &state.gpu,
                 state.surface_config.format,
                 dark,
+                self.config.theme_style,
                 self.config.ui_scale,
             )
         });
-        if egui_state.ctx.style().visuals.dark_mode != dark {
-            apply_theme(&egui_state.ctx, dark);
+        if egui_state.ctx.style().visuals.dark_mode != dark
+            || style_of(&egui_state.ctx) != self.config.theme_style
+        {
+            apply_theme_with_style(&egui_state.ctx, dark, self.config.theme_style);
         }
         egui_state
             .ctx
@@ -9083,6 +9090,7 @@ impl DmrunApp {
                 &mut self.config.prefer_binary_view,
                 &mut self.config.developer_mode,
                 &mut self.config.theme_mode,
+                &mut self.config.theme_style,
                 &mut self.config.ui_scale,
                 &gpu_info,
                 &telemetry,
@@ -10094,6 +10102,7 @@ impl ApplicationHandler<AppWakeup> for DmrunApp {
                 &gpu,
                 format,
                 dark,
+                self.config.theme_style,
                 self.config.ui_scale,
             ))
         };
@@ -10510,8 +10519,10 @@ impl ApplicationHandler<AppWakeup> for DmrunApp {
                 let dark = effective_mode.is_dark(theme != winit::window::Theme::Light);
                 if let Some(state) = &self.gpu_state {
                     if let Some(egui) = state.egui.as_ref() {
-                        if egui.ctx.style().visuals.dark_mode != dark {
-                            apply_theme(&egui.ctx, dark);
+                        if egui.ctx.style().visuals.dark_mode != dark
+                            || style_of(&egui.ctx) != self.config.theme_style
+                        {
+                            apply_theme_with_style(&egui.ctx, dark, self.config.theme_style);
                         }
                     }
                     state.window.request_redraw();
@@ -11341,7 +11352,7 @@ impl HeadlessAgentRuntime {
             .theme
             .unwrap_or(app.config.theme_mode)
             .is_dark(true);
-        apply_theme(&egui_ctx, dark);
+        apply_theme_with_style(&egui_ctx, dark, app.config.theme_style);
         egui_ctx.set_zoom_factor(app.config.ui_scale.clamp(0.85, 1.60));
 
         let egui_renderer =
@@ -11572,8 +11583,10 @@ impl HeadlessAgentRuntime {
         self.app.sync_recent_toasts();
 
         let dark = self.effective_dark();
-        if self.egui_ctx.style().visuals.dark_mode != dark {
-            apply_theme(&self.egui_ctx, dark);
+        if self.egui_ctx.style().visuals.dark_mode != dark
+            || style_of(&self.egui_ctx) != self.app.config.theme_style
+        {
+            apply_theme_with_style(&self.egui_ctx, dark, self.app.config.theme_style);
         }
         let ui_scale = self.app.config.ui_scale.clamp(0.85, 1.60);
         self.egui_ctx.set_zoom_factor(ui_scale);
@@ -11723,6 +11736,7 @@ impl HeadlessAgentRuntime {
                 &mut self.app.config.prefer_binary_view,
                 &mut self.app.config.developer_mode,
                 &mut self.app.config.theme_mode,
+                &mut self.app.config.theme_style,
                 &mut self.app.config.ui_scale,
                 &gpu_info,
                 &telemetry,

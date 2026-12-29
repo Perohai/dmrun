@@ -237,6 +237,66 @@ body[data-replay-mode="true"] #chat-pane > :not(.replay-dock-chat){display:none!
 #replay-hud .picker-pane{border-right:none;border-bottom:1px solid #ffffff16;max-height:220px}
 #replay-hud .minimap-canvas{width:min(260px,80vw);height:min(260px,80vw)}
 }
+:root[data-style="flat"] #replay-hud{border:1px solid var(--win-edge,#0c0c0c);border-radius:6px;background:var(--bg,#2a2a2a);color:var(--fg,#ffffff);color-scheme:dark;font:13px/1.45 var(--font,"Inter",system-ui,sans-serif);box-shadow:var(--shadow,0 8px 24px rgb(0 0 0 / .45))}
+:root[data-style="flat"][data-theme="light"] #replay-hud{color-scheme:light}
+:root[data-style="flat"] #replay-hud.collapsed{border-radius:4px;background:var(--bg,#2a2a2a);opacity:.92}
+:root[data-style="flat"] #replay-hud :is(button,select){color:var(--fg,#ffffff);background-color:var(--sel,#4c4c4c);border:0;border-radius:4px;font-weight:500}
+:root[data-style="flat"] #replay-hud select{color-scheme:inherit;background-color:var(--bg-2,#181818);border:1px solid var(--line-2,#4c4c4c)}
+:root[data-style="flat"][data-theme="light"] #replay-hud select{background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6' viewBox='0 0 10 6'%3E%3Cpath fill='%233a3a3a' d='M1 1l4 4 4-4'/%3E%3C/svg%3E")}
+:root[data-style="flat"] #replay-hud select:hover,:root[data-style="flat"] #replay-hud select:focus-visible{border-color:var(--accent,#6fa0ff);background-color:var(--bg-2,#181818)}
+:root[data-style="flat"] #replay-hud select option{background-color:var(--bg-2,#181818);color:var(--fg,#ffffff)}
+:root[data-style="flat"] #replay-hud button:hover{background:var(--sel-hover,#585858);color:var(--fg,#ffffff)}
+:root[data-style="flat"] #replay-hud button[aria-pressed=true]{background:var(--accent-2,#2b67d5);color:#fff}
+:root[data-style="flat"] #replay-hud button.lighting-btn[data-lighting=nightvision]{background:var(--win-selected,#1f3257);color:var(--accent,#6fa0ff)}
+:root[data-style="flat"] #replay-hud button.lighting-btn[data-lighting=nightvision]:hover{background:var(--accent-2,#2b67d5);color:#fff}
+:root[data-style="flat"] #replay-hud button.lighting-btn[data-lighting=fullbright]{background:var(--panel-2,#3e3e3e);color:var(--warn,#f0b24a)}
+:root[data-style="flat"] #replay-hud button.lighting-btn[data-lighting=fullbright]:hover{background:var(--warn,#f0b24a);color:var(--bg-2,#181818)}
+:root[data-style="flat"] #replay-hud .grip{background:transparent;color:var(--muted,#c2c2c2)}
+:root[data-style="flat"] #replay-hud .grip:hover{background:var(--hover,#434343);color:var(--fg,#ffffff)}
+:root[data-style="flat"] #replay-hud .coords{border-radius:4px;background:var(--bg-2,#181818);border:1px solid var(--line,#3e3e3e);color:var(--muted,#c2c2c2);opacity:1}
+:root[data-style="flat"] #replay-hud .coords:hover{border-color:var(--accent,#6fa0ff);color:var(--fg,#ffffff)}
+:root[data-style="flat"] #replay-hud input[type=range]{accent-color:var(--accent-2,#2b67d5)}
+:root[data-style="flat"] #replay-hud input[type=search]{color:var(--fg,#ffffff);background:var(--bg-2,#181818);border:1px solid var(--line-2,#4c4c4c);border-radius:4px}
+:root[data-style="flat"] #replay-hud input[type=search]:focus{border-color:var(--accent,#6fa0ff);box-shadow:none}
+:root[data-style="flat"] #replay-hud .clip-track{border-radius:2px;background:var(--line,#3e3e3e)}
+:root[data-style="flat"] #replay-hud .clip-fill{background:var(--accent-2,#2b67d5);border-radius:2px}
+:root[data-style="flat"] #replay-hud .export-head{color:var(--fg,#ffffff)}
+:root[data-style="flat"] #replay-hud .export-range-info{background:var(--bg-2,#181818);border:1px solid var(--line,#3e3e3e);border-radius:4px}
+:root[data-style="flat"] #replay-hud .export-field,:root[data-style="flat"] #replay-hud .export-check,:root[data-style="flat"] #replay-hud .export-status{color:var(--muted,#c2c2c2)}
+:root[data-style="flat"] #replay-hud .export-btn-row button,:root[data-style="flat"] #replay-hud .export-field select,:root[data-style="flat"] #replay-hud .export-actions button{border-radius:4px}
+:root[data-style="flat"] #replay-hud .export-actions button.primary{background:var(--accent-2,#2b67d5);color:#fff;border:0}
+:root[data-style="flat"] #replay-hud .export-actions button.primary:hover{background:var(--accent-hover,#2e70ea);color:#fff}
+:root[data-style="flat"] #replay-hud .export-actions button.danger{background:var(--bad,#ff8a80);color:var(--bg-2,#181818);border:0}
+:root[data-style="flat"] #replay-hud .export-actions button.danger:hover{filter:brightness(1.06)}
+:root[data-style="flat"] #replay-hud .export-bar-bg{border-radius:2px;background:var(--line,#3e3e3e)}
+:root[data-style="flat"] #replay-hud .export-bar-fill{background:var(--accent-2,#2b67d5)}
+:root[data-style="flat"] #replay-hud .export-status.ok{color:var(--ok,#92c34a)}
+:root[data-style="flat"] #replay-hud .export-status.err{color:var(--bad,#ff8a80)}
+:root[data-style="flat"] #replay-hud .drawer{background:var(--bg,#2a2a2a);border:1px solid var(--win-edge,#0c0c0c);border-radius:6px;box-shadow:var(--shadow,0 8px 24px rgb(0 0 0 / .45))}
+:root[data-style="flat"] #replay-hud .drawer-head{border-bottom:1px solid var(--line,#3e3e3e);background:var(--panel,#343434)}
+:root[data-style="flat"] #replay-hud .picker-pane{border-right-color:var(--line,#3e3e3e)}
+:root[data-style="flat"] #replay-hud .minimap-pane{background:var(--bg-2,#181818)}
+:root[data-style="flat"] #replay-hud .minimap-head select,:root[data-style="flat"] #replay-hud .minimap-head button{border-radius:4px}
+:root[data-style="flat"] #replay-hud .minimap-meta,:root[data-style="flat"] #replay-hud .minimap-caption{color:var(--muted,#c2c2c2)}
+:root[data-style="flat"] #replay-hud .minimap-badge{border-radius:4px;background:var(--panel,#343434);color:var(--muted,#c2c2c2);border:0}
+:root[data-style="flat"] #replay-hud .minimap-badge.recorded{background:var(--panel,#343434);color:var(--ok,#92c34a);border:0}
+:root[data-style="flat"] #replay-hud .minimap-canvas{border-radius:4px;border:1px solid var(--line,#3e3e3e);background:var(--bg-2,#181818)}
+:root[data-style="flat"] #replay-hud .picker-tabs button,:root[data-style="flat"] #replay-hud .chat-filters button{border-radius:4px}
+:root[data-style="flat"] #replay-hud .picker-tabs .picker-free{background:var(--sel,#4c4c4c);color:var(--fg,#ffffff)}
+:root[data-style="flat"] #replay-hud .picker-tabs .picker-free:hover{background:var(--accent-2,#2b67d5);color:#fff}
+:root[data-style="flat"] #replay-hud .picker-item:hover,:root[data-style="flat"] #replay-hud .log-item:hover{background:var(--hover,#434343);color:var(--fg,#ffffff)}
+:root[data-style="flat"] #replay-hud .picker-item.active{background:var(--win-selected,#1f3257);color:var(--fg,#ffffff)}
+:root[data-style="flat"] #replay-hud .picker-item .p-coord,:root[data-style="flat"] #replay-hud .log-item .log-cat{border-radius:4px;background:var(--panel-2,#3e3e3e);color:var(--muted,#c2c2c2)}
+:root[data-style="flat"] #replay-hud .picker-item.jump-coord{background:var(--win-selected,#1f3257);border-bottom:1px solid var(--line,#3e3e3e);color:var(--fg,#ffffff)}
+:root[data-style="flat"] #replay-hud .picker-item.jump-coord:hover{background:var(--accent-2,#2b67d5);color:#fff}
+:root[data-style="flat"] #replay-hud .picker-btn.following{background:var(--win-selected,#1f3257);color:var(--fg,#ffffff)}
+:root[data-style="flat"] #replay-hud .log-item .coord-pill{border-radius:4px;background:var(--win-selected,#1f3257);color:var(--accent,#6fa0ff)}
+:root[data-style="flat"] #replay-hud .log-item:hover .coord-pill{background:var(--accent-2,#2b67d5);color:#fff}
+:root[data-style="flat"] #replay-hud .stat-row{border-bottom-color:var(--line,#3e3e3e)}
+:root[data-style="flat"] .replay-dock-stat .stat-tabs button,:root[data-style="flat"] .replay-dock-chat .chat-filters button{border:0;border-radius:4px;background:var(--sel,#4c4c4c);color:var(--fg,#ffffff)}
+:root[data-style="flat"] .replay-dock-stat .stat-tabs button[aria-pressed=true],:root[data-style="flat"] .replay-dock-chat .chat-filters button[aria-pressed=true]{background:var(--accent-2,#2b67d5);color:#fff}
+:root[data-style="flat"] .replay-dock-chat input[type=search]{border-radius:4px;border-color:var(--line-2,#4c4c4c)}
+:root[data-style="flat"] .replay-dock-chat .log-item .log-cat,:root[data-style="flat"] .replay-dock-chat .log-item .coord-pill{border-radius:4px}
 `;
   root.append(style);
   const el = <K extends keyof HTMLElementTagNameMap>(tag:K, parent:HTMLElement=root)=>{

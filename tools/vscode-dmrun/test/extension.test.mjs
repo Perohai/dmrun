@@ -70,7 +70,7 @@ await test("package.json schema, contributions, settings, commands & DAP attribu
   const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf8"));
 
   assert.equal(pkg.name, "vscode-dmrun");
-  assert.equal(pkg.publisher, "dmrun");
+  assert.equal(pkg.publisher, "DMRun");
   assert.equal(pkg.main, "./dist/extension.js");
   assert.ok(pkg.engines?.vscode, "engines.vscode must be set");
 
@@ -109,20 +109,71 @@ await test("package.json schema, contributions, settings, commands & DAP attribu
   assert.ok(dbg.initialConfigurations.length >= 1);
   assert.ok(dbg.configurationSnippets.length >= 2);
 
+  // Marketplace metadata & required files
+  assert.equal(pkg.icon, "media/dmrun-icon.png");
+  assert.ok(fs.existsSync(path.join(extDir, pkg.icon)), "PNG Marketplace icon must exist");
+  assert.ok(pkg.repository?.url, "repository.url must be set for Marketplace");
+  assert.ok(pkg.galleryBanner?.color, "galleryBanner must be set");
+  assert.ok(fs.existsSync(path.join(extDir, ".vscodeignore")), ".vscodeignore must exist");
+  assert.ok(fs.existsSync(path.join(extDir, "CHANGELOG.md")), "CHANGELOG.md must exist");
+  assert.ok(fs.existsSync(path.join(extDir, "LICENSE")), "LICENSE must exist");
+
+  // Custom Editors & Sidebar Views
+  const dmiEditor = pkg.contributes.customEditors?.find((e) => e.viewType === "dmrun.dmiEditor");
+  assert.ok(dmiEditor, "must contribute dmrun.dmiEditor custom editor");
+  assert.ok(
+    dmiEditor.selector.some((s) => s.filenamePattern === "*.dmi"),
+    "dmrun.dmiEditor must match *.dmi"
+  );
+  const dmmViewer = pkg.contributes.customEditors?.find((e) => e.viewType === "dmrun.dmmViewer");
+  assert.ok(dmmViewer, "must contribute dmrun.dmmViewer optional custom editor");
+  assert.equal(dmmViewer.priority, "option");
+  assert.ok(
+    dmmViewer.selector.some((s) => s.filenamePattern === "*.dmm"),
+    "dmrun.dmmViewer must match *.dmm"
+  );
+  assert.ok(
+    pkg.contributes.viewsContainers?.activitybar?.some((v) => v.id === "dmrun"),
+    "must contribute dmrun activitybar container"
+  );
+  assert.ok(
+    pkg.contributes.views?.dmrun?.some((v) => v.id === "dmrun.controlCenter"),
+    "must contribute dmrun.controlCenter view"
+  );
+  assert.ok(
+    pkg.contributes.views?.dmrun?.some((v) => v.id === "dmrun.objectTree"),
+    "must contribute dmrun.objectTree view"
+  );
+  assert.ok(
+    pkg.contributes.views?.dmrun?.some((v) => v.id === "dmrun.assets"),
+    "must contribute dmrun.assets view"
+  );
+
   // Settings
   const props = pkg.contributes.configuration.properties;
   for (const setting of [
+    "dmrun.language",
     "dmrun.lspPath",
     "dmrun.dapPath",
     "dmrun.binPath",
+    "dmrun.autoDetectDefines",
     "dmrun.studioUrl",
     "dmrun.serverAdminUrl",
+    "dmrun.webClientTarget",
     "dmrun.adminToken",
+    "dmrun.reparseMode",
+    "dmrun.validateIconStates",
+    "dmrun.enableSemanticTokens",
+    "dmrun.enableCodeLens",
+    "dmrun.engineSourcePeek",
+    "dmrun.engineSourcePath",
+    "dmrun.toolchainRepo",
     "dmrun.enableInlayHints",
     "dmrun.trace.server"
   ]) {
     assert.ok(setting in props, `configuration must declare '${setting}'`);
   }
+  assert.equal(props["dmrun.autoDetectDefines"].default, true);
   assert.equal(props["dmrun.studioUrl"].default, "http://127.0.0.1:8400");
   assert.equal(props["dmrun.serverAdminUrl"].default, "http://127.0.0.1:8380");
 
@@ -130,13 +181,24 @@ await test("package.json schema, contributions, settings, commands & DAP attribu
   const cmdIds = new Set(pkg.contributes.commands.map((c) => c.command));
   for (const expectedCmd of [
     "dmrun.openStudio",
+    "dmrun.openWebClient",
+    "dmrun.setWorldPort",
+    "dmrun.setStudioPort",
+    "dmrun.downloadRuntime",
     "dmrun.hotReload",
-    "dmrun.diffSelectionVsByond",
     "dmrun.runWorld",
-    "dmrun.restartLsp"
+    "dmrun.debugWorld",
+    "dmrun.selectDme",
+    "dmrun.openSettings",
+    "dmrun.controlCenter.refresh",
+    "dmrun.restartLsp",
+    "dmrun.createDmi",
+    "dmrun.previewDmm",
+    "dmrun.downloadToolchain"
   ]) {
     assert.ok(cmdIds.has(expectedCmd), `must declare command '${expectedCmd}'`);
   }
+  assert.ok(!cmdIds.has("dmrun.diffSelectionVsByond"), "diffSelectionVsByond should be removed");
   for (const kb of pkg.contributes.keybindings) {
     assert.ok(cmdIds.has(kb.command), `keybinding references undeclared command '${kb.command}'`);
   }
@@ -145,6 +207,41 @@ await test("package.json schema, contributions, settings, commands & DAP attribu
       assert.ok(cmdIds.has(item.command), `menu references undeclared command '${item.command}'`);
     }
   }
+
+  // i18n manifest completeness across all 8 locales
+  const nlsFiles = [
+    "package.nls.json",
+    "package.nls.zh-cn.json",
+    "package.nls.zh-tw.json",
+    "package.nls.ja.json",
+    "package.nls.ko.json",
+    "package.nls.ru.json",
+    "package.nls.es.json",
+    "package.nls.pt-br.json"
+  ];
+  const nlsTables = nlsFiles.map((f) => [f, JSON.parse(fs.readFileSync(path.join(extDir, f), "utf8"))]);
+  const rawPkgText = fs.readFileSync(pkgPath, "utf8");
+  const placeholderMatches = [...rawPkgText.matchAll(/%([A-Za-z0-9_.-]+)%/g)].map((m) => m[1]);
+  assert.ok(placeholderMatches.length >= 20, "package.json should use %key% i18n placeholders");
+  for (const [fileName, table] of nlsTables) {
+    for (const key of placeholderMatches) {
+      assert.ok(
+        typeof table[key] === "string" && table[key].length > 0,
+        `missing nls key '${key}' in ${fileName}`
+      );
+    }
+  }
+  assert.deepEqual(props["dmrun.language"].enum, [
+    "auto",
+    "en",
+    "zh-cn",
+    "zh-tw",
+    "ja",
+    "ko",
+    "ru",
+    "es",
+    "pt-br"
+  ]);
 });
 
 await test("language-configuration.json parses cleanly and regex rules compile", () => {
@@ -224,7 +321,7 @@ await test("build.mjs produces compact dist/extension.js with zero runtime bloat
   const distFile = path.join(extDir, "dist", "extension.js");
   assert.ok(fs.existsSync(distFile), "dist/extension.js must exist after build");
   const stat = fs.statSync(distFile);
-  assert.ok(stat.size > 1000 && stat.size < 64 * 1024, `unexpected bundle size: ${stat.size} bytes`);
+  assert.ok(stat.size > 1000 && stat.size < 512 * 1024, `unexpected bundle size: ${stat.size} bytes`);
 });
 
 await test("dist/extension.js activates cleanly, registers all providers/commands/DAP, and hot-reloads", async () => {
@@ -258,12 +355,74 @@ await test("dist/extension.js activates cleanly, registers all providers/command
 
   const registeredCommands = new Map();
   const providers = [];
+  const customEditors = [];
+  const treeViews = [];
   const debugFactories = [];
   const debugConfigProviders = [];
   const infoMessages = [];
   const statusItems = [];
 
   const mockVscode = {
+    EventEmitter: class EventEmitter {
+      constructor() {
+        this.event = () => ({ dispose() {} });
+      }
+      fire() {}
+      dispose() {}
+    },
+    ThemeIcon: class ThemeIcon {
+      constructor(id) {
+        this.id = id;
+      }
+    },
+    TreeItemCollapsibleState: { None: 0, Collapsed: 1, Expanded: 2 },
+    TreeItem: class TreeItem {
+      constructor(label, collapsibleState) {
+        this.label = label;
+        this.collapsibleState = collapsibleState;
+      }
+    },
+    SemanticTokensLegend: class SemanticTokensLegend {
+      constructor(tokenTypes, tokenModifiers) {
+        this.tokenTypes = tokenTypes;
+        this.tokenModifiers = tokenModifiers;
+      }
+    },
+    SemanticTokens: class SemanticTokens {
+      constructor(data) {
+        this.data = data;
+      }
+    },
+    SignatureHelp: class SignatureHelp {},
+    SignatureInformation: class SignatureInformation {
+      constructor(label, documentation) {
+        this.label = label;
+        this.documentation = documentation;
+        this.parameters = [];
+      }
+    },
+    ParameterInformation: class ParameterInformation {
+      constructor(label, documentation) {
+        this.label = label;
+        this.documentation = documentation;
+      }
+    },
+    WorkspaceEdit: class WorkspaceEdit {
+      replace() {}
+    },
+    CodeLens: class CodeLens {
+      constructor(range, command) {
+        this.range = range;
+        this.command = command;
+      }
+    },
+    DocumentLink: class DocumentLink {
+      constructor(range, target) {
+        this.range = range;
+        this.target = target;
+      }
+    },
+    ViewColumn: { Active: -1, Beside: -2, One: 1 },
     Uri: {
       file: (p) => ({ scheme: "file", fsPath: p, toString: () => pathToFileURL(p).href }),
       parse: (s) => ({ scheme: s.split(":")[0], fsPath: s, toString: () => s })
@@ -390,6 +549,14 @@ await test("dist/extension.js activates cleanly, registers all providers/command
         return item;
       },
       createTerminal: () => ({ sendText() {}, show() {}, dispose() {} }),
+      createTreeView: (viewId, opts) => {
+        treeViews.push({ viewId, opts });
+        return { dispose() {} };
+      },
+      registerCustomEditorProvider: (viewType, provider) => {
+        customEditors.push({ viewType, provider });
+        return { dispose() {} };
+      },
       showInformationMessage: async (msg) => {
         infoMessages.push(msg);
         return undefined;
@@ -435,6 +602,38 @@ await test("dist/extension.js activates cleanly, registers all providers/command
       registerInlayHintsProvider: (sel) => {
         providers.push({ type: "inlayHints", sel });
         return { dispose() {} };
+      },
+      registerReferenceProvider: (sel) => {
+        providers.push({ type: "references", sel });
+        return { dispose() {} };
+      },
+      registerImplementationProvider: (sel) => {
+        providers.push({ type: "implementation", sel });
+        return { dispose() {} };
+      },
+      registerTypeDefinitionProvider: (sel) => {
+        providers.push({ type: "typeDefinition", sel });
+        return { dispose() {} };
+      },
+      registerSignatureHelpProvider: (sel, p, ...chars) => {
+        providers.push({ type: "signatureHelp", sel, chars });
+        return { dispose() {} };
+      },
+      registerRenameProvider: (sel) => {
+        providers.push({ type: "rename", sel });
+        return { dispose() {} };
+      },
+      registerDocumentSemanticTokensProvider: (sel) => {
+        providers.push({ type: "semanticTokens", sel });
+        return { dispose() {} };
+      },
+      registerCodeLensProvider: (sel) => {
+        providers.push({ type: "codeLens", sel });
+        return { dispose() {} };
+      },
+      registerDocumentLinkProvider: (sel) => {
+        providers.push({ type: "documentLink", sel });
+        return { dispose() {} };
       }
     },
     debug: {
@@ -448,6 +647,7 @@ await test("dist/extension.js activates cleanly, registers all providers/command
       }
     },
     env: {
+      language: "en",
       openExternal: async () => true
     }
   };
@@ -469,8 +669,15 @@ await test("dist/extension.js activates cleanly, registers all providers/command
     const ctx = { subscriptions: [], extensionPath: extDir };
     await extModule.activate(ctx);
 
-    assert.equal(registeredCommands.size, 5, "should register 5 commands");
-    assert.equal(providers.length, 6, "should register 6 language providers");
+    assert.ok(registeredCommands.size >= 19, `expected >= 19 commands, got ${registeredCommands.size}`);
+    assert.equal(providers.length, 14, "should register 14 language providers");
+    assert.equal(customEditors.length, 2, "should register dmrun.dmiEditor and dmrun.dmmViewer custom editors");
+    assert.equal(customEditors[0].viewType, "dmrun.dmiEditor");
+    assert.equal(customEditors[1].viewType, "dmrun.dmmViewer");
+    assert.equal(treeViews.length, 3, "should register Control Center, Object Tree and Assets views");
+    assert.equal(treeViews[0].viewId, "dmrun.controlCenter");
+    assert.equal(treeViews[1].viewId, "dmrun.objectTree");
+    assert.equal(treeViews[2].viewId, "dmrun.assets");
     assert.equal(debugFactories.length, 1);
     assert.equal(debugFactories[0].type, "dmrun");
     assert.equal(debugConfigProviders.length, 1);
@@ -478,13 +685,46 @@ await test("dist/extension.js activates cleanly, registers all providers/command
     assert.ok(statusItems[0].text.includes("DMRun Studio"));
     assert.equal(statusItems[0].command, "dmrun.openStudio");
 
-    // Trigger dmrun.hotReload against mock HTTP server.
+    // Trigger dmrun.hotReload against mock HTTP server (English).
     await registeredCommands.get("dmrun.hotReload")();
     assert.equal(capturedPath, "/admin/reload");
     assert.equal(capturedAuth, "Bearer unit-test-secret");
     assert.ok(
-      infoMessages.some((m) => m.includes("3 procs") && m.includes("4.2 ms")),
+      infoMessages.some((m) => m.includes("3 proc") && m.includes("4.2 ms")),
       `expected reload summary notification, got: ${JSON.stringify(infoMessages)}`
+    );
+
+    // Switch locale across zh-cn, ru, ja, zh-tw and verify runtime i18n!
+    mockVscode.env.language = "zh-cn";
+    infoMessages.length = 0;
+    await registeredCommands.get("dmrun.hotReload")();
+    assert.ok(
+      infoMessages.some((m) => m.includes("热重载完成") && m.includes("3 个 proc")),
+      `expected zh-cn reload summary notification, got: ${JSON.stringify(infoMessages)}`
+    );
+
+    mockVscode.env.language = "ru";
+    infoMessages.length = 0;
+    await registeredCommands.get("dmrun.hotReload")();
+    assert.ok(
+      infoMessages.some((m) => m.includes("Горячая перезагрузка") && m.includes("proc: 3")),
+      `expected ru reload summary notification, got: ${JSON.stringify(infoMessages)}`
+    );
+
+    mockVscode.env.language = "ja";
+    infoMessages.length = 0;
+    await registeredCommands.get("dmrun.hotReload")();
+    assert.ok(
+      infoMessages.some((m) => m.includes("ホットリロード完了") && m.includes("3 個の proc")),
+      `expected ja reload summary notification, got: ${JSON.stringify(infoMessages)}`
+    );
+
+    mockVscode.env.language = "zh-tw";
+    infoMessages.length = 0;
+    await registeredCommands.get("dmrun.hotReload")();
+    assert.ok(
+      infoMessages.some((m) => m.includes("熱重載完成") && m.includes("3 個 proc")),
+      `expected zh-tw reload summary notification, got: ${JSON.stringify(infoMessages)}`
     );
 
     await extModule.deactivate();
@@ -720,8 +960,513 @@ await test("DmrunLspClient real live stdio handshake against compiled dmrun-lsp 
   const completions = await client.completion(sampleUri, 0, 1, "/");
   assert.ok(Array.isArray(completions), "completion should return an array");
 
+  // Full-icon DMM scene + DMI bundles round-trip against examples/hello/maps/hello.dmm
+  const dmmPath = path.join(helloDir, "maps", "hello.dmm");
+  const scene = await client.customRequest("dmrun/dmm/scene", { path: dmmPath, z: 1 });
+  assert.ok(scene.width >= 1 && scene.height >= 1, "dmm/scene must return dimensions");
+  assert.equal(scene.grid.length, scene.width * scene.height, "grid length must equal width*height");
+  assert.ok(scene.dmi_paths.length > 0, "dmm/scene must resolve .dmi paths from hello.dme");
+  const bundleRes = await client.customRequest("dmrun/dmi/bundles", {
+    assetRoot: scene.asset_root,
+    paths: scene.dmi_paths
+  });
+  assert.equal(bundleRes.bundles.length, scene.dmi_paths.length);
+  assert.ok(
+    bundleRes.bundles.every((b) => b.ok && typeof b.png_base64 === "string" && b.png_base64.length > 20),
+    "every resolved DMI bundle must load cleanly"
+  );
+
   await client.stop();
   assert.equal(client.currentState, "stopped");
+});
+
+await test("cross-platform platform.ts helpers (targets, binary resolution, quoting, checksums)", () => {
+  const platBundle = path.join(tmpDir, "platform.cjs");
+  execFileSync(
+    esbuild,
+    [
+      path.join(extDir, "src", "platform.ts"),
+      "--bundle",
+      "--platform=node",
+      "--format=cjs",
+      `--outfile=${platBundle}`
+    ],
+    { stdio: "pipe" }
+  );
+  const plat = req(platBundle);
+
+  assert.equal(plat.getVscodePlatformTarget("win32", "x64"), "win32-x64");
+  assert.equal(plat.getVscodePlatformTarget("win32", "arm64"), "win32-arm64");
+  assert.equal(plat.getVscodePlatformTarget("darwin", "arm64"), "darwin-arm64");
+  assert.equal(plat.getVscodePlatformTarget("darwin", "x64"), "darwin-x64");
+  assert.equal(plat.getVscodePlatformTarget("linux", "x64"), "linux-x64");
+  assert.equal(plat.getVscodePlatformTarget("linux", "arm64"), "linux-arm64");
+  assert.equal(plat.getVscodePlatformTarget("freebsd", "x64"), null);
+
+  assert.equal(plat.executableName("dmrun-lsp", "win32"), "dmrun-lsp.exe");
+  assert.equal(plat.executableName("dmrun-lsp", "linux"), "dmrun-lsp");
+
+  // Shell quoting across Windows PowerShell, cmd.exe, and POSIX bash/zsh
+  assert.equal(
+    plat.formatTerminalCommand("C:\\Program Files\\DMRun\\dmrun.exe", ["run", "my world.dme"], "win32", "pwsh.exe"),
+    '& "C:\\Program Files\\DMRun\\dmrun.exe" run "my world.dme"'
+  );
+  assert.equal(
+    plat.formatTerminalCommand("C:\\Program Files\\DMRun\\dmrun.exe", ["run", "my world.dme"], "win32", "cmd.exe"),
+    '"C:\\Program Files\\DMRun\\dmrun.exe" run "my world.dme"'
+  );
+  assert.equal(
+    plat.formatTerminalCommand("/opt/dm run/dmrun", ["run", "a'b.dme"], "linux"),
+    "'/opt/dm run/dmrun' run 'a'\\''b.dme'"
+  );
+  assert.equal(
+    plat.formatTerminalCommandWithEnv(
+      "/usr/bin/dmrun",
+      ["run", "world.dme", "--hot-reload"],
+      { DMRUN_JIT: "1", DMRUN_JIT_THRESHOLD: "32" },
+      "linux"
+    ),
+    "DMRUN_JIT=1 DMRUN_JIT_THRESHOLD=32 /usr/bin/dmrun run world.dme --hot-reload"
+  );
+  assert.equal(
+    plat.formatTerminalCommandWithEnv(
+      "C:\\Program Files\\DMRun\\dmrun.exe",
+      ["run", "world.dme"],
+      { DMRUN_JIT: "0" },
+      "win32",
+      "pwsh.exe"
+    ),
+    "$env:DMRUN_JIT='0'; & \"C:\\Program Files\\DMRun\\dmrun.exe\" run world.dme"
+  );
+
+  // Bundled platform binary resolution priority (extensionPath/bin/<target> > extensionPath/bin > globalStorage/bin)
+  const fakeExt = path.join(tmpDir, "fake-ext");
+  const fakeStorage = path.join(tmpDir, "fake-storage");
+  fs.mkdirSync(path.join(fakeExt, "bin", "linux-x64"), { recursive: true });
+  fs.mkdirSync(path.join(fakeStorage, "bin"), { recursive: true });
+  const bundledBin = path.join(fakeExt, "bin", "linux-x64", "dmrun-lsp");
+  const storageBin = path.join(fakeStorage, "bin", "dmrun-lsp");
+  fs.writeFileSync(bundledBin, "#!/bin/sh\n", { mode: 0o644 }); // non-exec initially -> auto chmod 0755!
+  fs.writeFileSync(storageBin, "#!/bin/sh\n", { mode: 0o755 });
+
+  const pickedBundled = plat.resolveBinaryCrossPlatform({
+    configuredPath: "builtin",
+    binName: "dmrun-lsp",
+    workspaceRoots: [],
+    extensionPath: fakeExt,
+    globalStoragePath: fakeStorage,
+    platform: "linux",
+    arch: "x64",
+    env: { PATH: "" }
+  });
+  assert.equal(pickedBundled, bundledBin);
+
+  // Explicit custom path overrides builtin; nonexistent custom absolute path returns null
+  const customBin = path.join(tmpDir, "custom-dmrun-lsp");
+  fs.writeFileSync(customBin, "#!/bin/sh\n", { mode: 0o755 });
+  assert.equal(
+    plat.resolveBinaryCrossPlatform({
+      configuredPath: customBin,
+      binName: "dmrun-lsp",
+      workspaceRoots: [],
+      extensionPath: fakeExt,
+      globalStoragePath: fakeStorage,
+      platform: "linux",
+      arch: "x64",
+      env: { PATH: "" }
+    }),
+    customBin
+  );
+  assert.equal(
+    plat.resolveBinaryCrossPlatform({
+      configuredPath: path.join(tmpDir, "missing-custom-bin"),
+      binName: "dmrun-lsp",
+      workspaceRoots: [],
+      extensionPath: fakeExt,
+      globalStoragePath: fakeStorage,
+      platform: "linux",
+      arch: "x64",
+      env: { PATH: "" }
+    }),
+    null
+  );
+
+  // Simulated Windows .exe discovery in globalStorage
+  const winStorageExe = path.join(fakeStorage, "bin", "dmrun-lsp.exe");
+  fs.writeFileSync(winStorageExe, "MZ");
+  const pickedWin = plat.resolveBinaryCrossPlatform({
+    configuredPath: "",
+    binName: "dmrun-lsp",
+    workspaceRoots: [],
+    extensionPath: path.join(tmpDir, "empty-ext"),
+    globalStoragePath: fakeStorage,
+    platform: "win32",
+    arch: "x64",
+    env: { PATH: "" }
+  });
+  assert.equal(pickedWin, winStorageExe);
+
+  // SHA256SUMS parsing
+  const sha = "a".repeat(64);
+  assert.equal(
+    plat.parseChecksumForFile(`${sha}  dmrun-lsp-linux-x64.tar.gz\n`, "dmrun-lsp-linux-x64.tar.gz"),
+    sha
+  );
+  assert.equal(
+    plat.parseChecksumForFile(`${sha} *dist/dmrun-lsp-win32-x64.zip\n`, "dmrun-lsp-win32-x64.zip"),
+    sha
+  );
+
+  // Port / URL customization parser
+  assert.equal(
+    plat.parsePortOrUrlInput("8888", "http://127.0.0.1:8380"),
+    "http://127.0.0.1:8888"
+  );
+  assert.equal(
+    plat.parsePortOrUrlInput("9000", "https://dev.local:8400"),
+    "https://dev.local:9000"
+  );
+  assert.equal(
+    plat.parsePortOrUrlInput("http://192.168.1.5:7777/", "http://127.0.0.1:8380"),
+    "http://192.168.1.5:7777"
+  );
+  assert.equal(plat.parsePortOrUrlInput("0", "http://127.0.0.1:8380"), null);
+  assert.equal(plat.parsePortOrUrlInput("70000", "http://127.0.0.1:8380"), null);
+});
+
+await test("runtime i18n completeness across all 8 locales (en, zh-cn, zh-tw, ja, ko, ru, es, pt-br)", () => {
+  const i18nBundle = path.join(tmpDir, "i18n.cjs");
+  execFileSync(
+    esbuild,
+    [
+      path.join(extDir, "src", "i18n.ts"),
+      "--bundle",
+      "--platform=node",
+      "--format=cjs",
+      "--external:vscode",
+      `--outfile=${i18nBundle}`
+    ],
+    { stdio: "pipe" }
+  );
+
+  const origLoad = Module._load;
+  Module._load = function (request, parent, isMain) {
+    if (request === "vscode") {
+      return { env: { language: "en" }, workspace: { getConfiguration: () => ({ get: () => "auto" }) } };
+    }
+    return origLoad.call(this, request, parent, isMain);
+  };
+  try {
+    const i18n = req(i18nBundle);
+    assert.deepEqual(i18n.SUPPORTED_LOCALES, [
+      "en",
+      "zh-cn",
+      "zh-tw",
+      "ja",
+      "ko",
+      "ru",
+      "es",
+      "pt-br"
+    ]);
+    assert.equal(i18n.resolveLocale("auto", "zh-TW"), "zh-tw");
+    assert.equal(i18n.resolveLocale("auto", "zh-HK"), "zh-tw");
+    assert.equal(i18n.resolveLocale("auto", "zh-CN"), "zh-cn");
+    assert.equal(i18n.resolveLocale("auto", "ja-JP"), "ja");
+    assert.equal(i18n.resolveLocale("auto", "ko-KR"), "ko");
+    assert.equal(i18n.resolveLocale("auto", "ru-RU"), "ru");
+    assert.equal(i18n.resolveLocale("auto", "es-MX"), "es");
+    assert.equal(i18n.resolveLocale("auto", "pt-BR"), "pt-br");
+    assert.equal(i18n.resolveLocale("auto", "pt-PT"), "pt-br");
+    assert.equal(i18n.resolveLocale("ru", "en-US"), "ru");
+    assert.equal(i18n.resolveLocale("auto", "fr-FR"), "en");
+
+    const enKeys = Object.keys(i18n.MESSAGES_EN);
+    const placeholderSet = (str) =>
+      [...str.matchAll(/\{([a-zA-Z0-9_]+)\}/g)].map((m) => m[1]).sort().join(",");
+
+    for (const loc of i18n.SUPPORTED_LOCALES) {
+      for (const key of enKeys) {
+        const val = i18n.t(key, undefined, loc);
+        assert.ok(typeof val === "string" && val.length > 0, `empty i18n value for ${loc}:${key}`);
+        assert.equal(
+          placeholderSet(val),
+          placeholderSet(i18n.MESSAGES_EN[key]),
+          `placeholder mismatch in ${loc}:${key} -> ${val}`
+        );
+      }
+      const dmiMsgs = i18n.getWebviewMessages("web.dmi.", loc);
+      const dmmMsgs = i18n.getWebviewMessages("web.dmm.", loc);
+      assert.ok(Object.keys(dmiMsgs).length >= 40, `expected web.dmi messages for ${loc}`);
+      assert.ok(Object.keys(dmmMsgs).length >= 20, `expected web.dmm messages for ${loc}`);
+    }
+  } finally {
+    Module._load = origLoad;
+  }
+});
+
+await test("controlCenter.ts auto-detects SS13 CBT defines and renders Control Center actions", () => {
+  const ccBundle = path.join(tmpDir, "controlCenter.cjs");
+  execFileSync(
+    esbuild,
+    [
+      path.join(extDir, "src", "controlCenter.ts"),
+      "--bundle",
+      "--platform=node",
+      "--format=cjs",
+      "--external:vscode",
+      `--outfile=${ccBundle}`
+    ],
+    { stdio: "pipe" }
+  );
+
+  const origLoad = Module._load;
+  Module._load = function (request, parent, isMain) {
+    if (request === "vscode") {
+      return {
+        env: { language: "en" },
+        workspace: { getConfiguration: () => ({ get: () => "auto" }) },
+        EventEmitter: class {
+          event = () => ({ dispose() {} });
+          fire() {}
+        },
+        ThemeIcon: class {
+          constructor(id) {
+            this.id = id;
+          }
+        },
+        TreeItemCollapsibleState: { None: 0, Collapsed: 1, Expanded: 2 },
+        TreeItem: class {
+          constructor(label, collapsibleState) {
+            this.label = label;
+            this.collapsibleState = collapsibleState;
+          }
+        }
+      };
+    }
+    return origLoad.call(this, request, parent, isMain);
+  };
+
+  try {
+    const cc = req(ccBundle);
+
+    // 1. Plain DM project (examples/hello) should NOT trigger CBT.
+    const helloDme = path.join(repoRoot, "examples", "hello", "hello.dme");
+    assert.equal(cc.detectsSs13Cbt(helloDme), false);
+    assert.deepEqual(cc.resolveEffectiveDefines(helloDme, ["DEBUG"], true).effective, ["DEBUG"]);
+
+    // 2. Named SS13 / TGStation .dme should auto-inject CBT.
+    const ss13Dir = path.join(tmpDir, "fake-tg");
+    fs.mkdirSync(path.join(ss13Dir, "code"), { recursive: true });
+    const tgDme = path.join(ss13Dir, "tgstation.dme");
+    fs.writeFileSync(tgDme, "#include \"code/_compile_options.dm\"\n");
+    fs.writeFileSync(path.join(ss13Dir, "dmrun.json"), JSON.stringify({ defines: ["UNIT_TESTS"] }));
+    assert.equal(cc.detectsSs13Cbt(tgDme), true);
+
+    const eff = cc.resolveEffectiveDefines(tgDme, ["CUSTOM=1"], true);
+    assert.deepEqual(eff.effective, ["CUSTOM=1", "UNIT_TESTS", "CBT"]);
+    assert.deepEqual(eff.autoDetected, ["CBT"]);
+
+    // 3. Respect explicit CBT (no duplicate) and autoDetectDefines=false.
+    const noDup = cc.resolveEffectiveDefines(tgDme, ["CBT=2"], true);
+    assert.deepEqual(noDup.effective, ["CBT=2", "UNIT_TESTS"]);
+    assert.deepEqual(noDup.autoDetected, []);
+    const disabled = cc.resolveEffectiveDefines(tgDme, [], false);
+    assert.deepEqual(disabled.effective, ["UNIT_TESTS"]);
+
+    // 4. Custom-named SS13 codebase with #ifndef CBT guard in code/_compile_options.dm
+    const customDir = path.join(tmpDir, "custom-station");
+    fs.mkdirSync(path.join(customDir, "code"), { recursive: true });
+    const customDme = path.join(customDir, "my_station.dme");
+    fs.writeFileSync(customDme, "// custom station\n");
+    fs.writeFileSync(
+      path.join(customDir, "code", "_compile_options.dm"),
+      "#ifndef CBT\n#error Use tools/build to compile\n#endif\n"
+    );
+    assert.equal(cc.detectsSs13Cbt(customDme), true);
+
+    // 5. DmControlCenterProvider sections & actions
+    const provider = new cc.DmControlCenterProvider(() => ({
+      primaryDme: tgDme,
+      allDmes: [tgDme],
+      defines: eff,
+      lspState: "running",
+      lspDetail: "0.1.0",
+      lspFound: true,
+      dmrunFound: true,
+      studioUrl: "http://127.0.0.1:8400",
+      serverAdminUrl: "http://127.0.0.1:8380",
+      webClientTarget: "external"
+    }));
+    const sections = provider.getChildren();
+    assert.equal(sections.length, 2);
+    const actions = provider.getChildren(sections[0]);
+    assert.ok(actions.some((a) => a.command === "dmrun.runWorld"));
+    assert.ok(actions.some((a) => a.command === "dmrun.openWebClient"));
+    assert.ok(actions.some((a) => a.command === "dmrun.debugWorld"));
+    assert.ok(actions.some((a) => a.command === "dmrun.hotReload"));
+    assert.ok(actions.some((a) => a.command === "dmrun.openStudio"));
+    assert.ok(!actions.some((a) => a.command === "dmrun.previewDmm"), "Preview DMM should not clutter Quick Actions");
+    assert.ok(!actions.some((a) => a.command === "dmrun.createDmi"), "Create DMI should not clutter Quick Actions");
+    const envNodes = provider.getChildren(sections[1]);
+    const definesNode = envNodes.find((n) => n.id === "env:defines");
+    assert.ok(definesNode?.description?.includes("CBT (auto)"));
+    assert.ok(envNodes.some((n) => n.id === "env:worldPort" && n.command === "dmrun.setWorldPort"));
+    assert.ok(envNodes.some((n) => n.id === "env:studioPort" && n.command === "dmrun.setStudioPort"));
+    assert.ok(!envNodes.some((n) => n.id === "env:runtime"), "Sidebar should not show runtime download status");
+    assert.ok(!envNodes.some((n) => n.id === "act:downloadToolchain"), "Sidebar should not clutter with toolchain downloader");
+    assert.ok(!envNodes.some((n) => n.id === "act:downloadRuntime"), "Sidebar should not clutter with runtime downloader");
+  } finally {
+    Module._load = origLoad;
+  }
+});
+
+await test("objectTree.ts buildAssetFolderTree folds nested directories with compact chains and counts", () => {
+  const otBundle = path.join(tmpDir, "objectTree.cjs");
+  execFileSync(
+    esbuild,
+    [
+      path.join(extDir, "src", "objectTree.ts"),
+      "--bundle",
+      "--platform=node",
+      "--format=cjs",
+      "--external:vscode",
+      `--outfile=${otBundle}`
+    ],
+    { stdio: "pipe" }
+  );
+
+  const origLoad = Module._load;
+  Module._load = function (request, parent, isMain) {
+    if (request === "vscode") {
+      return {
+        env: { language: "en" },
+        workspace: { getConfiguration: () => ({ get: () => "auto" }) },
+        EventEmitter: class {
+          event = () => ({ dispose() {} });
+          fire() {}
+        },
+        ThemeIcon: class {
+          constructor(id) {
+            this.id = id;
+          }
+        },
+        TreeItemCollapsibleState: { None: 0, Collapsed: 1, Expanded: 2 },
+        TreeItem: class {
+          constructor(label, collapsibleState) {
+            this.label = label;
+            this.collapsibleState = collapsibleState;
+          }
+        }
+      };
+    }
+    return origLoad.call(this, request, parent, isMain);
+  };
+
+  try {
+    const ot = req(otBundle);
+    const tree = ot.buildAssetFolderTree(
+      [
+        { path: "root.dmi", name: "root.dmi", size: 1024 },
+        { path: "icons/mob/clothing/hat.dmi", name: "hat.dmi", size: 2048 },
+        { path: "icons/mob/clothing/suit.dmi", name: "suit.dmi", size: 3072 },
+        { path: "icons/obj/door.dmi", name: "door.dmi", size: 4096 },
+        { path: "_maps/map_files/box/box.dmm", name: "box.dmm", size: 5120 }
+      ],
+      "/repo",
+      "dmi",
+      false
+    );
+
+    // Folders come before root-level files.
+    assert.equal(tree[0].kind, "folder");
+    assert.equal(tree[0].label, "_maps/map_files/box"); // compact single-child folder chain!
+    assert.equal(tree[0].fileCount, 1);
+    assert.equal(tree[0].children.length, 1);
+    assert.equal(tree[0].children[0].label, "box.dmm");
+
+    assert.equal(tree[1].kind, "folder");
+    assert.equal(tree[1].label, "icons");
+    assert.equal(tree[1].fileCount, 3);
+    assert.equal(tree[1].children[0].label, "mob/clothing"); // compact chain under icons
+    assert.equal(tree[1].children[0].fileCount, 2);
+    assert.equal(tree[1].children[1].label, "obj");
+    assert.equal(tree[1].children[1].fileCount, 1);
+
+    assert.equal(tree[2].kind, "dmi");
+    assert.equal(tree[2].label, "root.dmi");
+  } finally {
+    Module._load = origLoad;
+  }
+});
+
+await test("package-vsix.mjs produces valid universal and platform-specific .vsix archives", () => {
+  const fakeBins = path.join(tmpDir, "fake-bins");
+  fs.mkdirSync(fakeBins, { recursive: true });
+  fs.writeFileSync(path.join(fakeBins, "dmrun-lsp"), "#!/bin/sh\necho ok\n");
+  fs.writeFileSync(path.join(fakeBins, "dmrun-dap"), "#!/bin/sh\necho ok\n");
+  fs.writeFileSync(path.join(fakeBins, "dmrun"), "#!/bin/sh\necho ok\n");
+  fs.mkdirSync(path.join(fakeBins, "client"), { recursive: true });
+  fs.writeFileSync(path.join(fakeBins, "client", "index.html"), "<!doctype html>");
+  fs.writeFileSync(path.join(fakeBins, "dmrun-lsp.exe"), "MZ");
+  fs.writeFileSync(path.join(fakeBins, "dmrun-dap.exe"), "MZ");
+  fs.writeFileSync(path.join(fakeBins, "dmrun.exe"), "MZ");
+
+  const linuxVsix = path.join(tmpDir, "test-linux-x64.vsix");
+  const winVsix = path.join(tmpDir, "test-win32-x64.vsix");
+  execFileSync(
+    process.execPath,
+    [path.join(extDir, "package-vsix.mjs"), "--no-build", "--target", "linux-x64", "--bin-dir", fakeBins, "--out", linuxVsix],
+    { cwd: extDir, stdio: "pipe" }
+  );
+  execFileSync(
+    process.execPath,
+    [path.join(extDir, "package-vsix.mjs"), "--no-build", "--target", "win32-x64", "--bin-dir", fakeBins, "--out", winVsix],
+    { cwd: extDir, stdio: "pipe" }
+  );
+
+  assert.ok(fs.existsSync(linuxVsix) && fs.statSync(linuxVsix).size > 20_000);
+  assert.ok(fs.existsSync(winVsix) && fs.statSync(winVsix).size > 20_000);
+
+  // Verify ZIP integrity, TargetPlatform XML attribute, bundled binaries, and Unix +x mode bits.
+  const verifyScript = `
+import sys, zipfile
+for path, target, bin_entry, expect_exec in [
+    (sys.argv[1], "linux-x64", "extension/bin/dmrun-lsp", True),
+    (sys.argv[2], "win32-x64", "extension/bin/dmrun-lsp.exe", False),
+]:
+    with zipfile.ZipFile(path, "r") as zf:
+        assert zf.testzip() is None, f"corrupt zip: {path}"
+        names = set(zf.namelist())
+        assert "[Content_Types].xml" in names
+        assert "extension.vsixmanifest" in names
+        assert "extension/package.json" in names
+        for nls in [
+            "package.nls.json",
+            "package.nls.zh-cn.json",
+            "package.nls.zh-tw.json",
+            "package.nls.ja.json",
+            "package.nls.ko.json",
+            "package.nls.ru.json",
+            "package.nls.es.json",
+            "package.nls.pt-br.json",
+        ]:
+            assert f"extension/{nls}" in names, f"missing {nls} in {path}"
+        assert "extension/dist/extension.js" in names
+        assert "extension/media/dmrun-icon.png" in names
+        assert "extension/LICENSE" in names
+        assert "extension/CHANGELOG.md" in names
+        assert bin_entry in names, f"missing {bin_entry} in {names}"
+        assert "extension/bin/client/index.html" in names, "missing bundled client/index.html"
+        dmrun_entry = "extension/bin/dmrun.exe" if target.startswith("win32") else "extension/bin/dmrun"
+        assert dmrun_entry in names, f"missing {dmrun_entry} in {names}"
+        manifest = zf.read("extension.vsixmanifest").decode("utf-8")
+        assert f'TargetPlatform="{target}"' in manifest
+        info = zf.getinfo(bin_entry)
+        mode = (info.external_attr >> 16) & 0o777
+        if expect_exec:
+            assert (mode & 0o111) != 0, f"expected +x mode on {bin_entry}, got {oct(mode)}"
+`;
+  execFileSync("python3", ["-c", verifyScript, linuxVsix, winVsix], { stdio: "pipe" });
 });
 
 fs.rmSync(tmpDir, { recursive: true, force: true });

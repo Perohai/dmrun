@@ -294,6 +294,7 @@ if ($wantEngine) {
             '--manifest-path', $serverToml,
             '--profile', $Profile,
             '--bin', 'dmrun',
+            '--features', 'jit',
             '--message-format=json-render-diagnostics'
         )
         if ($Target) {
@@ -657,11 +658,15 @@ try {
     # Atomically create ZIP archive with POSIX forward-slash entry names.
     Add-Type -AssemblyName System.IO.Compression
     Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $zipLevel = [IO.Compression.CompressionLevel]::Optimal
+    if ([Enum]::IsDefined([IO.Compression.CompressionLevel], 'SmallestSize')) {
+        $zipLevel = [IO.Compression.CompressionLevel]::SmallestSize
+    }
     $archive = [IO.Compression.ZipFile]::Open($pendingZip, [IO.Compression.ZipArchiveMode]::Create)
     try {
         foreach ($file in (Get-ChildItem -LiteralPath $stage -Recurse -File -Force | Sort-Object FullName)) {
             $entryName = $file.FullName.Substring($stage.Length + 1).Replace('\', '/')
-            [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive, $file.FullName, $entryName)
+            [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive, $file.FullName, $entryName, $zipLevel)
         }
     } finally { $archive.Dispose() }
 

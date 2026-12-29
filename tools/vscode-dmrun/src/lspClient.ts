@@ -70,6 +70,66 @@ export interface LspSymbolInformation {
   location: LspLocation;
 }
 
+export interface LspParameterInfo {
+  label: string | [number, number];
+  documentation?: string | { kind: string; value: string };
+}
+
+export interface LspSignatureInfo {
+  label: string;
+  documentation?: string | { kind: string; value: string };
+  parameters?: LspParameterInfo[];
+}
+
+export interface LspSignatureHelp {
+  signatures: LspSignatureInfo[];
+  activeSignature?: number;
+  activeParameter?: number;
+}
+
+export interface LspTextEdit {
+  range: LspRange;
+  newText: string;
+}
+
+export interface LspWorkspaceEdit {
+  changes?: Record<string, LspTextEdit[]>;
+}
+
+export interface LspPrepareRename {
+  range: LspRange;
+  placeholder?: string;
+}
+
+export interface LspCodeLens {
+  range: LspRange;
+  command?: {
+    title: string;
+    command: string;
+    arguments?: unknown[];
+  };
+}
+
+export interface LspDocumentLink {
+  range: LspRange;
+  target?: string;
+  tooltip?: string;
+}
+
+export interface ObjectTreeNodeDto {
+  kind: "group" | "type" | "var" | "proc" | "verb" | "macro";
+  id: string;
+  path?: string;
+  label: string;
+  detail?: string;
+  isBuiltin?: boolean;
+  isInherited?: boolean;
+  isOverride?: boolean;
+  hasChildren?: boolean;
+  location?: LspLocation | null;
+  iconInfo?: { path: string; state?: string | null } | null;
+}
+
 export interface DmrunLspClientOptions {
   command: string;
   args?: string[];
@@ -78,6 +138,11 @@ export interface DmrunLspClientOptions {
   workspaceFolders?: Array<{ uri: string; name: string }>;
   dmePath?: string;
   defines?: string[];
+  reparseMode?: "onType" | "onSave";
+  validateIconStates?: boolean;
+  engineSourcePeek?: "hoverAndGoto" | "gotoOnly" | "off";
+  engineSourcePath?: string;
+  locale?: string;
   traceLevel?: TraceLevel;
   changeDebounceMs?: number;
   requestTimeoutMs?: number;
@@ -213,6 +278,21 @@ export class DmrunLspClient {
     }
     if (this.opts.defines && this.opts.defines.length > 0) {
       initOptions.defines = this.opts.defines;
+    }
+    if (this.opts.reparseMode) {
+      initOptions.reparseMode = this.opts.reparseMode;
+    }
+    if (typeof this.opts.validateIconStates === "boolean") {
+      initOptions.validateIconStates = this.opts.validateIconStates;
+    }
+    if (this.opts.engineSourcePeek) {
+      initOptions.engineSourcePeek = this.opts.engineSourcePeek;
+    }
+    if (this.opts.engineSourcePath) {
+      initOptions.engineSourcePath = this.opts.engineSourcePath;
+    }
+    if (this.opts.locale) {
+      initOptions.locale = this.opts.locale;
     }
 
     const initParams: Record<string, unknown> = {
@@ -503,6 +583,199 @@ export class DmrunLspClient {
     }
     const res = await this.sendRequest("workspace/symbol", { query }, token);
     return Array.isArray(res) ? (res as LspSymbolInformation[]) : [];
+  }
+
+  async references(
+    uri: string,
+    line: number,
+    character: number,
+    includeDeclaration = true,
+    token?: SimpleCancelToken
+  ): Promise<LspLocation[]> {
+    if (!this.isRunning) {
+      return [];
+    }
+    this.flushPendingChanges(uri);
+    const res = await this.sendRequest(
+      "textDocument/references",
+      {
+        textDocument: { uri },
+        position: { line, character },
+        context: { includeDeclaration }
+      },
+      token
+    );
+    return Array.isArray(res) ? (res as LspLocation[]) : [];
+  }
+
+  async implementation(
+    uri: string,
+    line: number,
+    character: number,
+    token?: SimpleCancelToken
+  ): Promise<LspLocation[]> {
+    if (!this.isRunning) {
+      return [];
+    }
+    this.flushPendingChanges(uri);
+    const res = await this.sendRequest(
+      "textDocument/implementation",
+      { textDocument: { uri }, position: { line, character } },
+      token
+    );
+    return Array.isArray(res) ? (res as LspLocation[]) : [];
+  }
+
+  async typeDefinition(
+    uri: string,
+    line: number,
+    character: number,
+    token?: SimpleCancelToken
+  ): Promise<LspLocation | LspLocation[] | null> {
+    if (!this.isRunning) {
+      return null;
+    }
+    this.flushPendingChanges(uri);
+    const res = await this.sendRequest(
+      "textDocument/typeDefinition",
+      { textDocument: { uri }, position: { line, character } },
+      token
+    );
+    return (res as LspLocation | LspLocation[] | null) ?? null;
+  }
+
+  async signatureHelp(
+    uri: string,
+    line: number,
+    character: number,
+    token?: SimpleCancelToken
+  ): Promise<LspSignatureHelp | null> {
+    if (!this.isRunning) {
+      return null;
+    }
+    this.flushPendingChanges(uri);
+    const res = await this.sendRequest(
+      "textDocument/signatureHelp",
+      { textDocument: { uri }, position: { line, character } },
+      token
+    );
+    return (res as LspSignatureHelp | null) ?? null;
+  }
+
+  async prepareRename(
+    uri: string,
+    line: number,
+    character: number,
+    token?: SimpleCancelToken
+  ): Promise<LspPrepareRename | null> {
+    if (!this.isRunning) {
+      return null;
+    }
+    this.flushPendingChanges(uri);
+    const res = await this.sendRequest(
+      "textDocument/prepareRename",
+      { textDocument: { uri }, position: { line, character } },
+      token
+    );
+    return (res as LspPrepareRename | null) ?? null;
+  }
+
+  async rename(
+    uri: string,
+    line: number,
+    character: number,
+    newName: string,
+    token?: SimpleCancelToken
+  ): Promise<LspWorkspaceEdit | null> {
+    if (!this.isRunning) {
+      return null;
+    }
+    this.flushPendingChanges(uri);
+    const res = await this.sendRequest(
+      "textDocument/rename",
+      { textDocument: { uri }, position: { line, character }, newName },
+      token
+    );
+    return (res as LspWorkspaceEdit | null) ?? null;
+  }
+
+  async semanticTokensFull(
+    uri: string,
+    token?: SimpleCancelToken
+  ): Promise<number[]> {
+    if (!this.isRunning) {
+      return [];
+    }
+    this.flushPendingChanges(uri);
+    const res = (await this.sendRequest(
+      "textDocument/semanticTokens/full",
+      { textDocument: { uri } },
+      token
+    )) as { data?: number[] } | null;
+    return Array.isArray(res?.data) ? res.data : [];
+  }
+
+  async codeLens(uri: string, token?: SimpleCancelToken): Promise<LspCodeLens[]> {
+    if (!this.isRunning) {
+      return [];
+    }
+    this.flushPendingChanges(uri);
+    const res = await this.sendRequest(
+      "textDocument/codeLens",
+      { textDocument: { uri } },
+      token
+    );
+    return Array.isArray(res) ? (res as LspCodeLens[]) : [];
+  }
+
+  async documentLink(uri: string, token?: SimpleCancelToken): Promise<LspDocumentLink[]> {
+    if (!this.isRunning) {
+      return [];
+    }
+    this.flushPendingChanges(uri);
+    const res = await this.sendRequest(
+      "textDocument/documentLink",
+      { textDocument: { uri } },
+      token
+    );
+    return Array.isArray(res) ? (res as LspDocumentLink[]) : [];
+  }
+
+  async objectTree(
+    params: {
+      path?: string;
+      includeBuiltins?: boolean;
+      includeInherited?: boolean;
+      filter?: string;
+    },
+    token?: SimpleCancelToken
+  ): Promise<ObjectTreeNodeDto[]> {
+    if (!this.isRunning) {
+      return [];
+    }
+    const res = await this.sendRequest("dmrun/objectTree", params, token);
+    return Array.isArray(res) ? (res as ObjectTreeNodeDto[]) : [];
+  }
+
+  async typeAtPosition(
+    uri: string,
+    line: number,
+    token?: SimpleCancelToken
+  ): Promise<{ typePath: string; procName?: string | null; ancestors: string[] } | null> {
+    if (!this.isRunning) {
+      return null;
+    }
+    const res = await this.sendRequest("dmrun/typeAtPosition", { uri, line }, token);
+    return (res as { typePath: string; procName?: string | null; ancestors: string[] } | null) ?? null;
+  }
+
+  async customRequest<T = unknown>(
+    method: string,
+    params?: unknown,
+    token?: SimpleCancelToken,
+    timeoutMs?: number
+  ): Promise<T> {
+    return (await this.sendRequest(method, params, token, timeoutMs)) as T;
   }
 
   sendRequest(

@@ -80,7 +80,7 @@ TAR_FLAGS=()
 if tar --version 2>/dev/null | grep -qi 'GNU tar'; then
     TAR_FLAGS+=(--sort=name --owner=0 --group=0 --numeric-owner)
 fi
-tar -C "$STAGE" "${TAR_FLAGS[@]}" -czf "$PAYLOAD_TAR" .
+GZIP=-9 tar -C "$STAGE" "${TAR_FLAGS[@]}" -czf "$PAYLOAD_TAR" .
 
 PAYLOAD_BYTES=$(stat -c %s -- "$PAYLOAD_TAR")
 PAYLOAD_SHA256=$(sha256sum -- "$PAYLOAD_TAR" | awk '{print $1}')

@@ -1,0 +1,14 @@
+.git/**
+.gitignore
+src/**
+test/**
+build.mjs
+package-vsix.mjs
+install-local.mjs
+install-local.sh
+tsconfig.json
+**/*.map
+**/*.vsix
+node_modules/**
+!dist/extension.js
+!bin/**

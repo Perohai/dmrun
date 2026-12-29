@@ -684,7 +684,7 @@ body[data-launcher-mode="web"] .dm-launcher-root {
 }
 .dm-launcher-root[data-launcher-host="web"] .dm-hero-stage {
   flex: 0 0 auto;
-  min-height: clamp(288px, 42vh, 435px);
+  min-height: clamp(460px, calc(100dvh - 56px), 740px);
 }
 
 .dm-hero-stage-media {
@@ -1496,6 +1496,12 @@ body[data-launcher-mode="web"] .dm-launcher-root {
   padding: 0;
   background: transparent;
   border: none;
+}
+.dm-home-web-below .dm-home-connect {
+  padding: 14px 16px;
+  margin-bottom: 18px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
 }
 .dm-home-connect + .dm-ribbon { border-top: none; }
 .dm-direct-label svg {
