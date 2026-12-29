@@ -7,6 +7,10 @@
   .dk-dock { display: flex; flex-direction: column; flex: none; min-width: 0; min-height: 0; overflow: hidden; background: var(--panel); }
   .dk-dock-left { width: var(--dk-left); }
   .dk-dock-right { width: var(--dk-right); }
+  @media (max-width: 720px) {
+    .dk-dock-left:not(.dk-folded) { width: min(var(--dk-left), 160px); }
+    .dk-dock-right:not(.dk-folded) { width: min(var(--dk-right), 190px); }
+  }
   .dk-dock.dk-folded { width: 34px; }
   .dk-folded .dk-dock-tabs, .dk-dock:not(.dk-folded) .dk-rail { display: none; }
   .dk-rail { display: flex; flex-direction: column; gap: 2px; padding: 4px; }

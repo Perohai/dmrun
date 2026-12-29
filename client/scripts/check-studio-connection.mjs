@@ -94,7 +94,7 @@ try {
     return route.fulfill({ json: path.endsWith('/instances') ? { instances } : { mode: 'test' } });
   });
   const banner = page.locator('.demo-banner');
-  await page.goto(origin);
+  await page.goto(origin + '/?style=default');
   await page.getByRole('heading', { name: '连接中断' }).waitFor();
   assert.equal(await banner.isVisible(), false);
   assert.equal(await page.locator('.fleet-card').count(), 0);
@@ -110,7 +110,7 @@ try {
   assert.equal(await banner.isVisible(), false);
   assert.equal(await page.locator('.fleet-card').count(), 0);
   state = 'unavailable';
-  await page.goto(origin + '/?embed=1');
+  await page.goto(origin + '/?embed=1&style=default');
   await page.getByRole('heading', { name: '连接中断' }).waitFor();
   state = 'online';
   await page.getByRole('button', { name: '刷新' }).click();
@@ -132,7 +132,7 @@ try {
   state = 'online';
   loads = 0;
   await page.setViewportSize({ width: 1366, height: 874 });
-  await page.goto(origin + '/?lang=zh-Hans#operator');
+  await page.goto(origin + '/?lang=zh-Hans&style=default#operator');
   await page.locator('.window').first().waitFor();
   assert.equal(loads, 0);
   assert.equal(await page.locator('.window').count(), 4);
@@ -174,14 +174,14 @@ try {
     ], ['en', 1366]]
   ) {
     await page.setViewportSize({ width, height: 844 });
-    await page.goto(origin + '/?theme=light&lang=' + lang + '#operator');
+    await page.goto(origin + '/?theme=light&lang=' + lang + '&style=default#operator');
     await page.locator('.window').first().waitFor();
     const sizes = await page.evaluate(() => ({ innerWidth, end: document.documentElement.scrollWidth }));
     assert.ok(sizes.end <= width + 1, lang + ' overflow ' + JSON.stringify(sizes));
     if (lang === 'en') await save('studio-release-light');
   }
   await page.setViewportSize({ width: 1366, height: 874 });
-  await page.goto(origin + '/?lang=zh-Hans');
+  await page.goto(origin + '/?lang=zh-Hans&style=default');
   await page.locator('.fleet-card').waitFor();
   await save('studio-overview');
   recovered = {
@@ -192,7 +192,7 @@ try {
   await page.reload();
   await page.locator('.fleet-card').waitFor();
   assert.deepEqual(await page.locator('.hero-stats b').allTextContents(), ['—', '—']);
-  await page.goto(origin + '/?lang=zh-Hans#operator');
+  await page.goto(origin + '/?lang=zh-Hans&style=default#operator');
   await page.locator('.release-guidance').getByText(/仍可能有玩家在线/).waitFor();
   assert.equal(await page.locator('.release .window').count(), 0);
   assert.deepEqual(await page.locator('.instance-actions button:visible').allTextContents(), ['核查后启动']);
@@ -236,11 +236,11 @@ try {
   await page.evaluate(() => scrollTo(0, document.body.scrollHeight));
   await page.locator('option[value="config/config.txt"]').waitFor({ state: 'attached' });
   assert.equal(loads, 1);
-  await page.goto(origin + '/?lang=zh-Hans#developer');
+  await page.goto(origin + '/?lang=zh-Hans&style=default#developer');
   await page.locator('.view.developer .panel').first().waitFor();
   assert.equal(loads, 1);
   await page.unrouteAll({ behavior: 'ignoreErrors' });
-  await page.goto(pathToFileURL(resolve(root, 'index.html')).href + '?tool=dmi#atelier');
+  await page.goto(pathToFileURL(resolve(root, 'index.html')).href + '?style=default&tool=dmi#atelier');
   await page.locator('.atelier-layout .pixel-layout').first().waitFor();
   await page.locator('.demo-banner').waitFor();
   await save('studio-file-workbench');

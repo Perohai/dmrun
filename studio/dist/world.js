@@ -2739,8 +2739,9 @@ body:has(.wb-focus) {
 /* --- Non-Blocking No-.dme Workspace Info Banner --- */
 .wb-nodme-banner {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 8px;
+  gap: 6px 8px;
   padding: 5px 10px;
   background: color-mix(in srgb, var(--ac) 11%, var(--s2));
   border-bottom: 1px solid color-mix(in srgb, var(--ac) 38%, var(--bd));
@@ -2757,6 +2758,9 @@ body:has(.wb-focus) {
 
 .wb-nodme-pill {
   flex: none;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
   padding: 1px 6px;
   border-radius: 99px;
   font-size: 10.5px;
@@ -2768,7 +2772,7 @@ body:has(.wb-focus) {
 }
 
 .wb-nodme-msg {
-  flex: 1;
+  flex: 1 1 200px;
   min-width: 0;
   color: var(--tm);
 }

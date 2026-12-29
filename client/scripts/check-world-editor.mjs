@@ -162,7 +162,7 @@ try {
   // 5) Offline file:// standalone preview + local TGM DMM export
   await page.setViewportSize({ width: 1280, height: 800 });
   await page.goto(
-    pathToFileURL(resolve(client, '../studio/dist/index.html')).href + '?tool=world&lang=zh-Hans#atelier',
+    pathToFileURL(resolve(client, '../studio/dist/index.html')).href + '?style=default&tool=world&lang=zh-Hans#atelier',
   );
   await canvas.waitFor();
   await click('export');
