@@ -389,6 +389,31 @@ impl CameraFollow {
             && view.eye_id != view.mob_id
             && new_eye_step == [0.0, 0.0]
             && self.eye_step == [0.0, 0.0];
+        // A separate eye may follow its mob on another z level. The mob is
+        // then a movable projected through the center turf, not an atom row.
+        // Keep its stride instead of applying the free camera speed floor.
+        let projected_mob = view.mob_id.filter(|&id| {
+            is_remote_tile_eye
+                && view.atoms.iter().any(|row| {
+                    row.loc.is_none() && row.x == view.cx && row.y == view.cy
+                        && row.app.o.iter().chain(&row.app.u).flatten().any(|a| {
+                            a.vi == Some(id) && a.gs.is_some_and(|g| g > 0.0)
+                                && a.x.unwrap_or(0.0) == 0.0 && a.y.unwrap_or(0.0) == 0.0
+                        })
+                })
+                && !view.atoms.iter().any(|row| row.loc.is_none() && row.id == id)
+        });
+        let camera_stride = |stride: f32| {
+            if !is_remote_tile_eye {
+                stride
+            } else if stride <= 0.0 {
+                -1.0
+            } else if projected_mob.is_some() {
+                stride
+            } else {
+                stride.max(16.0)
+            }
+        };
         let max_smooth_step = if is_remote_tile_eye {
             1
         } else if same_eye_same_z {
@@ -465,15 +490,7 @@ impl CameraFollow {
                 let raw_glide = atom.glide
                     .or(if is_eye { view.eye_glide } else { None })
                     .unwrap_or(0.0);
-                let glide_size = if is_eye && is_remote_tile_eye {
-                    if raw_glide <= 0.0 {
-                        -1.0
-                    } else {
-                        raw_glide.max(16.0)
-                    }
-                } else {
-                    raw_glide
-                };
+                let glide_size = if is_eye { camera_stride(raw_glide) } else { raw_glide };
                 if glide_size < 0.0 {
                     // BYOND NO_STEPS (-1): snap immediately (ghosts, projectiles, etc.).
                     self.atom_glides.remove(&atom.id);
@@ -571,20 +588,12 @@ impl CameraFollow {
                 let dx = (prev_cx - view.cx) as f32 + (prev_eye_step[0] - new_eye_step[0]) / tile;
                 let dy = (prev_cy - view.cy) as f32 + (prev_eye_step[1] - new_eye_step[1]) / tile;
                 if dx.abs() > 1e-4 || dy.abs() > 1e-4 {
-                    let raw_glide = view.eye_glide.unwrap_or(0.0);
-                    if is_remote_tile_eye && raw_glide <= 0.0 {
+                    let glide_size = camera_stride(view.eye_glide.unwrap_or(0.0));
+                    if glide_size < 0.0 {
                         // Remote tile-stepped camera eyes with unset/zero glide snap immediately
                         // rather than lagging ~450 ms on a fallback 4 px/tick synthetic glide.
                         self.eye_glide = None;
                     } else {
-                        // When a slow pixel-movement stride (e.g. 3..8 px/tick) is mirrored onto
-                        // a whole-tile remote camera eye, enforce a responsive floor (>= 16 px/tick)
-                        // so 1-tile AI follow steps track crisply instead of lagging 0.5-1.0 s.
-                        let glide_size = if is_remote_tile_eye && raw_glide > 0.0 && raw_glide < 16.0 {
-                            16.0
-                        } else {
-                            raw_glide
-                        };
                         self.eye_glide = compute_step_glide_with_authority(
                             self.eye_glide,
                             dx,
@@ -603,9 +612,9 @@ impl CameraFollow {
                 }
             }
 
-            // Bind after resolving the camera so a visible vehicle keeps
-            // moving with its rider even while the eye row is omitted.
-            if let Some(mid) = mount_id.filter(|id| next_positions.contains_key(id)) {
+            // Both a mount and a centered projection must follow the resolved
+            // camera glide, even when the server omits the eye row.
+            if let Some(mid) = mount_id.filter(|id| next_positions.contains_key(id)).or(projected_mob) {
                 if let Some(g) = self.eye_glide.filter(|g| g.is_active(now_ms)) {
                     self.atom_glides.insert(mid, g);
                 } else {
@@ -669,7 +678,8 @@ impl CameraFollow {
         // expired glides cleanly.
         let cadence_keep_ms = dmrun_client_core::glide::MAX_STEP_INTERVAL_MS;
         self.atom_glides.retain(|id, g| {
-            self.atom_positions.contains_key(id) && now_ms - g.t0_ms <= g.duration_ms + cadence_keep_ms
+            (self.atom_positions.contains_key(id) || Some(*id) == projected_mob)
+                && now_ms - g.t0_ms <= g.duration_ms + cadence_keep_ms
         });
         self.single_glide = if self.atom_glides.len() == 1 {
             self.atom_glides.iter().next().map(|(&id, &g)| (id, g))
@@ -4427,6 +4437,56 @@ mod tests {
             !cache.wide_atom_indices.is_empty(),
             "far pixel_x offset atom must be indexed in wide_atom_indices"
         );
+    }
+
+    #[test]
+    fn remote_eye_and_projected_mob_share_glide_but_not_with_the_turf() {
+        for visible_eye in [false, true] {
+            let view = |cx: i32| {
+                let mut v = empty_view(cx, 10, 7, 7);
+                v.cz = Some(2);
+                v.tl = 0.5;
+                v.mob_id = Some(100);
+                v.eye_id = Some(200);
+                v.eye_glide = Some(8.0);
+                let turf = AtomRow {
+                    id: cx as u64,
+                    x: cx, y: 10, rank: 1, name: "opening".into(),
+                    app: Arc::new(App {
+                        i: Some("floor.dmi".into()),
+                        o: Some(vec![App {
+                            vi: Some(100), gs: Some(8.0),
+                            o: Some(vec![App { i: Some("suit.dmi".into()), ..Default::default() }]),
+                            ..Default::default()
+                        }]),
+                        ..Default::default()
+                    }),
+                    glide: None, loc: None, anchor_x: None, anchor_y: None,
+                    loc_mouse: None, loc_plane: None,
+                };
+                if visible_eye {
+                    v.atoms.push(AtomRow {
+                        id: 200, app: Arc::new(App::default()), glide: Some(8.0),
+                        ..turf.clone()
+                    });
+                }
+                v.atoms.push(turf);
+                v
+            };
+            let mut cam = CameraFollow::new(true);
+            cam.on_view(&view(10), 0.0);
+            let next = view(11);
+            cam.on_view(&next, 400.0);
+            let ops = build_hit_test_ops(&next);
+            let suit = ops.iter().find(|op| op.icon == "suit.dmi").unwrap();
+            let floor = ops.iter().find(|op| op.icon == "floor.dmi").unwrap();
+            assert!(cam.camera_offset(550.0).x.get() < 0.0);
+            for t in [400.0, 450.0, 550.0, 650.0] {
+                assert_eq!(cam.sprite_logical_pos(suit, t), [224.0, 224.0]);
+            }
+            assert!(cam.sprite_logical_pos(floor, 450.0)[0] > 224.0);
+            assert_eq!(cam.sprite_logical_pos(floor, 650.0)[0], 224.0);
+        }
     }
 
     #[test]
