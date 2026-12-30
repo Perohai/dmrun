@@ -448,12 +448,16 @@ impl HttpClient {
             .timeout_connect(connect)
             .timeout_read(read)
             .timeout_write(write)
+            .max_idle_connections(32)
+            .max_idle_connections_per_host(8)
             .user_agent("DMRun-NativeClient/0.1")
             .build();
         let loopback_agent = ureq::AgentBuilder::new()
             .timeout_connect(connect)
             .timeout_read(read)
             .timeout_write(write)
+            .max_idle_connections(32)
+            .max_idle_connections_per_host(8)
             .user_agent("DMRun-NativeClient/0.1")
             .try_proxy_from_env(false)
             .build();

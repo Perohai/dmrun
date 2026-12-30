@@ -42,6 +42,18 @@ const MAX_MEMORY_ASSETS_BYTES: usize = 32 * 1024 * 1024;
 const MAX_CONCURRENT_DISK_CACHE_WRITES: usize = 8;
 /// Upper bound on total bytes held in the in-flight write-through pending disk cache map.
 const MAX_PENDING_DISK_WRITE_BYTES: usize = 64 * 1024 * 1024;
+/// Bounded on-disk byte budget for the UiBridge asset proxy disk cache (`512 MiB`).
+const MAX_UI_DISK_CACHE_BYTES: u64 = 512 * 1024 * 1024;
+/// Cumulative disk write threshold before triggering asynchronous LRU pruning (`32 MiB`).
+const UI_DISK_PRUNE_WRITE_THRESHOLD_BYTES: u64 = 32 * 1024 * 1024;
+/// Stale temporary files older than 5 minutes are cleaned up during disk-cache pruning.
+const UI_DISK_STALE_TMP_MAX_AGE: Duration = Duration::from_secs(300);
+/// Cap on in-memory LRU access sequence map so long sessions stay memory-bounded.
+const MAX_DISK_ACCESS_TRACKED: usize = 32_768;
+/// Coalescing debounce window for background `hubStorage` persistence.
+const STORAGE_PERSIST_DEBOUNCE: Duration = Duration::from_millis(300);
+/// Maximum queued outbound WebSocket frames fed into a single `ws_sink.flush().await`.
+const MAX_WS_FLUSH_BATCH: usize = 64;
 const MAX_PRE_READY_BUFFER: usize = 4096;
 /// Hard bound on queued active WebSocket outbound messages so a stalled WebView2 process
 /// can never grow the bridge channel unboundedly into an OOM.
@@ -513,6 +525,9 @@ struct StorageState {
     dir: PathBuf,
     server_hash: String,
     values: HashMap<String, String>,
+    dir_created: bool,
+    dirty: bool,
+    dirty_gen: u64,
 }
 
 impl StorageState {
@@ -522,6 +537,9 @@ impl StorageState {
             dir,
             server_hash,
             values: HashMap::new(),
+            dir_created: false,
+            dirty: false,
+            dirty_gen: 0,
         };
         state.load_from_disk();
         state.ensure_splurt_chat_seed();
@@ -535,6 +553,8 @@ impl StorageState {
         }
         self.server_hash = next_hash;
         self.values.clear();
+        self.dirty = false;
+        self.dirty_gen = self.dirty_gen.wrapping_add(1);
         self.load_from_disk();
         self.ensure_splurt_chat_seed();
     }
@@ -548,6 +568,7 @@ impl StorageState {
         let Ok(raw) = std::fs::read_to_string(&path) else {
             return;
         };
+        self.dir_created = true;
         let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&raw) else {
             return;
         };
@@ -570,24 +591,53 @@ impl StorageState {
         }
     }
 
-    fn set(&mut self, key: String, value: String) -> io::Result<()> {
+    fn set(&mut self, key: String, value: String) {
         if is_corrupted_tgui_geometry(&value) {
             self.values.remove(&key);
         } else {
             self.values.insert(key, value);
         }
-        self.save_atomic()
+        self.dirty = true;
+        self.dirty_gen = self.dirty_gen.wrapping_add(1);
     }
 
-    fn remove(&mut self, key: &str) -> io::Result<()> {
+    fn remove(&mut self, key: &str) {
         self.values.remove(key);
-        self.save_atomic()
+        self.dirty = true;
+        self.dirty_gen = self.dirty_gen.wrapping_add(1);
     }
 
-    fn clear(&mut self) -> io::Result<()> {
+    fn clear(&mut self) {
         self.values.clear();
         self.ensure_splurt_chat_seed();
-        self.save_atomic()
+        self.dirty = true;
+        self.dirty_gen = self.dirty_gen.wrapping_add(1);
+    }
+
+    fn merge_object(&mut self, obj: &Map<String, Value>) {
+        for (k, v) in obj {
+            if let Some(s) = value_to_storage_string(v.clone()) {
+                if !is_corrupted_tgui_geometry(&s) {
+                    self.values.insert(k.clone(), s);
+                }
+            }
+        }
+        self.ensure_splurt_chat_seed();
+        self.dirty = true;
+        self.dirty_gen = self.dirty_gen.wrapping_add(1);
+    }
+
+    fn snapshot_if_dirty(&self) -> Option<(PathBuf, String, bool, u64, HashMap<String, String>)> {
+        if !self.dirty {
+            return None;
+        }
+        Some((
+            self.dir.clone(),
+            self.server_hash.clone(),
+            self.dir_created,
+            self.dirty_gen,
+            self.values.clone(),
+        ))
     }
 
     fn snapshot_json_map(&self) -> Map<String, Value> {
@@ -597,29 +647,39 @@ impl StorageState {
         }
         out
     }
+}
 
-    fn save_atomic(&self) -> io::Result<()> {
-        std::fs::create_dir_all(&self.dir)?;
-        let path = self.file_path();
-        let seq = ATOMIC_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let tmp = self.dir.join(format!(
-            ".{}.tmp.{}.{seq}",
-            self.server_hash,
-            std::process::id()
-        ));
-        let json = serde_json::to_string_pretty(&self.values)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        std::fs::write(&tmp, json.as_bytes())?;
-        // On Windows, rename fails if target exists; remove first when needed.
-        if let Err(err) = std::fs::rename(&tmp, &path) {
-            let _ = std::fs::remove_file(&path);
-            if let Err(err2) = std::fs::rename(&tmp, &path) {
-                let _ = std::fs::remove_file(&tmp);
-                return Err(err2.kind().eq(&io::ErrorKind::NotFound).then_some(err).unwrap_or(err2));
-            }
-        }
-        Ok(())
+fn write_storage_snapshot_atomic(
+    dir: &Path,
+    server_hash: &str,
+    need_create_dir: bool,
+    values: &HashMap<String, String>,
+) -> io::Result<()> {
+    if need_create_dir {
+        std::fs::create_dir_all(dir)?;
     }
+    let path = dir.join(format!("{server_hash}.json"));
+    let seq = ATOMIC_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp = dir.join(format!(".{server_hash}.tmp.{}.{seq}", std::process::id()));
+    let json = serde_json::to_string(values)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    if let Err(err) = std::fs::write(&tmp, json.as_bytes()) {
+        if err.kind() == io::ErrorKind::NotFound {
+            std::fs::create_dir_all(dir)?;
+            std::fs::write(&tmp, json.as_bytes())?;
+        } else {
+            return Err(err);
+        }
+    }
+    // On Windows, rename fails if target exists; remove first when needed.
+    if let Err(err) = std::fs::rename(&tmp, &path) {
+        let _ = std::fs::remove_file(&path);
+        if let Err(err2) = std::fs::rename(&tmp, &path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(err2.kind().eq(&io::ErrorKind::NotFound).then_some(err).unwrap_or(err2));
+        }
+    }
+    Ok(())
 }
 
 static ATOMIC_TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -726,7 +786,14 @@ struct BridgeShared {
     disk_publish: RwLock<()>,
     created_cache_dirs: Mutex<HashSet<PathBuf>>,
     disk_index: RwLock<HashMap<String, PathBuf>>,
+    max_disk_cache_bytes: AtomicU64,
+    disk_written_since_prune: AtomicU64,
+    disk_pruning: AtomicBool,
+    disk_access_seq: AtomicU64,
+    disk_last_access: Mutex<HashMap<PathBuf, u64>>,
     storage: RwLock<StorageState>,
+    storage_dirty_notify: Arc<Notify>,
+    storage_io_lock: Mutex<()>,
     outbound: RwLock<OutboundState>,
     acoustic_hud: RwLock<crate::audio::AcousticHud>,
     shell_ready_flag: AtomicBool,
@@ -906,7 +973,183 @@ impl BridgeShared {
     fn read_disk_cache_with_etag(&self, req_path: &str) -> Option<(String, Option<String>, Vec<u8>)> {
         let path = self.disk_cache_path(req_path);
         let raw = std::fs::read(&path).ok()?;
-        decode_disk_cache_entry_with_etag(&raw)
+        let decoded = decode_disk_cache_entry_with_etag(&raw)?;
+        self.touch_disk_path(&path);
+        Some(decoded)
+    }
+
+    fn touch_disk_path(&self, path: &Path) {
+        let seq = self.disk_access_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        let mut acc = self.disk_last_access.lock();
+        if acc.len() >= MAX_DISK_ACCESS_TRACKED && !acc.contains_key(path) {
+            // Keep memory bounded by dropping the oldest half of tracked access stamps.
+            let mut stamps: Vec<u64> = acc.values().copied().collect();
+            let mid = stamps.len() / 2;
+            let (_, cutoff, _) = stamps.select_nth_unstable(mid);
+            let cutoff = *cutoff;
+            acc.retain(|_, v| *v > cutoff);
+        }
+        acc.insert(path.to_path_buf(), seq);
+    }
+
+    fn disk_prune_trigger_bytes(&self) -> u64 {
+        let max_bytes = self.max_disk_cache_bytes.load(Ordering::Relaxed).max(1024);
+        UI_DISK_PRUNE_WRITE_THRESHOLD_BYTES.min((max_bytes / 4).max(4096))
+    }
+
+    fn maybe_schedule_disk_prune(self: &Arc<Self>) {
+        if self.disk_written_since_prune.load(Ordering::Relaxed) < self.disk_prune_trigger_bytes() {
+            return;
+        }
+        if self.disk_pruning.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let bridge = Arc::clone(self);
+        tokio::task::spawn_blocking(move || {
+            bridge.prune_disk_cache_now();
+        });
+    }
+
+    /// Sweep stale `.tmp.*` files and evict least-recently-used `.bin` entries whenever
+    /// the UiBridge disk cache exceeds `max_disk_cache_bytes` (pruning down to 80% of budget)
+    /// while removing evicted paths from `disk_index`.
+    fn prune_disk_cache_now(&self) {
+        struct ResetGuard<'a>(&'a AtomicBool);
+        impl Drop for ResetGuard<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+        let _guard = ResetGuard(&self.disk_pruning);
+        self.disk_written_since_prune.store(0, Ordering::Relaxed);
+
+        let max_bytes = self.max_disk_cache_bytes.load(Ordering::Relaxed).max(1024);
+        let now = SystemTime::now();
+        let mut files: Vec<(PathBuf, u64, SystemTime)> = Vec::new();
+        let mut total_bytes: u64 = 0;
+
+        fn scan_dir(
+            dir: &Path,
+            depth: usize,
+            now: SystemTime,
+            files: &mut Vec<(PathBuf, u64, SystemTime)>,
+            total_bytes: &mut u64,
+        ) {
+            if depth > 4 {
+                return;
+            }
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                return;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let Ok(meta) = entry.metadata() else {
+                    continue;
+                };
+                if meta.is_dir() {
+                    scan_dir(&path, depth + 1, now, files, total_bytes);
+                    continue;
+                }
+                if !meta.is_file() {
+                    continue;
+                }
+                let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+                if name.contains(".tmp.") {
+                    if now.duration_since(mtime).unwrap_or_default() >= UI_DISK_STALE_TMP_MAX_AGE {
+                        let _ = std::fs::remove_file(&path);
+                    }
+                    continue;
+                }
+                if name.ends_with(".bin") {
+                    let len = meta.len();
+                    *total_bytes = total_bytes.saturating_add(len);
+                    files.push((path, len, mtime));
+                }
+            }
+        }
+
+        scan_dir(&self.cache_dir, 0, now, &mut files, &mut total_bytes);
+        if total_bytes <= max_bytes {
+            return;
+        }
+
+        let access_snapshot = self.disk_last_access.lock().clone();
+        files.sort_unstable_by(|a, b| {
+            let sa = access_snapshot.get(&a.0).copied().unwrap_or(0);
+            let sb = access_snapshot.get(&b.0).copied().unwrap_or(0);
+            sa.cmp(&sb).then_with(|| a.2.cmp(&b.2))
+        });
+
+        let target = (max_bytes.saturating_mul(8)) / 10;
+        let mut evicted: HashSet<PathBuf> = HashSet::new();
+        for (path, len, _) in files {
+            if total_bytes <= target {
+                break;
+            }
+            if std::fs::remove_file(&path).is_ok() {
+                total_bytes = total_bytes.saturating_sub(len);
+                evicted.insert(path);
+            }
+        }
+
+        if !evicted.is_empty() {
+            self.disk_index.write().retain(|_, p| !evicted.contains(p));
+            let mut acc = self.disk_last_access.lock();
+            for p in &evicted {
+                acc.remove(p);
+            }
+        }
+    }
+
+    fn flush_storage_sync(&self) {
+        let _io_guard = self.storage_io_lock.lock();
+        let snapshot = {
+            let storage = self.storage.read();
+            storage.snapshot_if_dirty()
+        };
+        let Some((dir, server_hash, dir_created, dirty_gen, values)) = snapshot else {
+            return;
+        };
+        match write_storage_snapshot_atomic(&dir, &server_hash, !dir_created, &values) {
+            Ok(()) => {
+                let mut storage = self.storage.write();
+                storage.dir_created = true;
+                if storage.server_hash == server_hash && storage.dirty_gen == dirty_gen {
+                    storage.dirty = false;
+                }
+            }
+            Err(e) => {
+                tracing::warn!("hubStorage save failed: {e}");
+            }
+        }
+    }
+
+    fn switch_storage_server(&self, remote_server_url: Option<&str>) {
+        let _io_guard = self.storage_io_lock.lock();
+        let next_hash = hash_server_key(remote_server_url.unwrap_or("default"));
+        let snapshot = {
+            let storage = self.storage.read();
+            if storage.server_hash == next_hash {
+                return;
+            }
+            storage.snapshot_if_dirty()
+        };
+        if let Some((dir, server_hash, dir_created, dirty_gen, values)) = snapshot {
+            match write_storage_snapshot_atomic(&dir, &server_hash, !dir_created, &values) {
+                Ok(()) => {
+                    let mut storage = self.storage.write();
+                    storage.dir_created = true;
+                    if storage.server_hash == server_hash && storage.dirty_gen == dirty_gen {
+                        storage.dirty = false;
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!("hubStorage pre-switch flush failed: {e}");
+                }
+            }
+        }
+        self.storage.write().switch_server(remote_server_url);
     }
 
     fn lookup_pending_disk_write(
@@ -943,15 +1186,19 @@ impl BridgeShared {
         }
         let bridge = Arc::clone(self);
         tokio::spawn(async move {
-            let Ok(_permit) = Arc::clone(&bridge.disk_write_sem).acquire_owned().await else {
-                bridge
-                    .pending_disk_writes
-                    .write()
-                    .finish_if_current(&disk_cache_key, generation);
-                return;
+            let permit = match Arc::clone(&bridge.disk_write_sem).acquire_owned().await {
+                Ok(p) => p,
+                Err(_) => {
+                    bridge
+                        .pending_disk_writes
+                        .write()
+                        .finish_if_current(&disk_cache_key, generation);
+                    return;
+                }
             };
             let bridge_blk = Arc::clone(&bridge);
             let _ = tokio::task::spawn_blocking(move || {
+                let _permit = permit;
                 if !bridge_blk
                     .pending_disk_writes
                     .read()
@@ -992,6 +1239,7 @@ impl BridgeShared {
                     .finish_if_current(&disk_cache_key, generation);
             })
             .await;
+            bridge.maybe_schedule_disk_prune();
         });
     }
 
@@ -1019,6 +1267,10 @@ impl BridgeShared {
             }
         }
         let encoded = encode_disk_cache_entry_with_etag(content_type, etag, body);
+        let max_bytes = self.max_disk_cache_bytes.load(Ordering::Relaxed).max(1024);
+        if encoded.len() as u64 > max_bytes {
+            return false;
+        }
         let seq = ATOMIC_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
         let tmp = path.with_extension(format!("tmp.{}.{seq}", std::process::id()));
         let write_ok = match std::fs::write(&tmp, &encoded) {
@@ -1084,9 +1336,12 @@ impl BridgeShared {
             let _ = std::fs::remove_file(&tmp);
             return false;
         }
+        self.touch_disk_path(&path);
         self.disk_index
             .write()
             .insert(req_path.trim_start_matches('/').to_ascii_lowercase(), path);
+        self.disk_written_since_prune
+            .fetch_add(encoded.len() as u64, Ordering::Relaxed);
         true
     }
 
@@ -1103,12 +1358,15 @@ impl BridgeShared {
         self.pending_disk_writes.write().invalidate_matching(&needles);
         let mut idx = self.disk_index.write();
         let mut to_remove = Vec::new();
+        let mut acc = self.disk_last_access.lock();
         for (k, file) in idx.iter() {
             if needles.iter().any(|n| k == n || k.ends_with(&format!("/{n}"))) {
                 let _ = std::fs::remove_file(file);
+                acc.remove(file);
                 to_remove.push(k.clone());
             }
         }
+        drop(acc);
         for k in to_remove {
             idx.remove(&k);
         }
@@ -1232,11 +1490,15 @@ impl UiBridgeServer {
             .timeout_connect(Duration::from_secs(5))
             .timeout_read(Duration::from_secs(30))
             .timeout_write(Duration::from_secs(15))
+            .max_idle_connections(32)
+            .max_idle_connections_per_host(8)
             .user_agent("DMRun-NativeClient-UiBridge/1.0")
             .build();
         let studio_sse_agent = ureq::AgentBuilder::new()
             .timeout_connect(Duration::from_secs(5))
             .timeout_write(Duration::from_secs(10))
+            .max_idle_connections(32)
+            .max_idle_connections_per_host(8)
             .user_agent("DMRun-NativeClient-UiBridge/1.0")
             .build();
 
@@ -1257,7 +1519,14 @@ impl UiBridgeServer {
             disk_publish: RwLock::new(()),
             created_cache_dirs: Mutex::new(HashSet::new()),
             disk_index: RwLock::new(HashMap::new()),
+            max_disk_cache_bytes: AtomicU64::new(MAX_UI_DISK_CACHE_BYTES),
+            disk_written_since_prune: AtomicU64::new(0),
+            disk_pruning: AtomicBool::new(false),
+            disk_access_seq: AtomicU64::new(0),
+            disk_last_access: Mutex::new(HashMap::new()),
             storage: RwLock::new(storage),
+            storage_dirty_notify: Arc::new(Notify::new()),
+            storage_io_lock: Mutex::new(()),
             outbound: RwLock::new(OutboundState::new()),
             acoustic_hud: Default::default(),
             shell_ready_flag: AtomicBool::new(false),
@@ -1273,6 +1542,30 @@ impl UiBridgeServer {
             test_active_disk_writes: AtomicU64::new(0),
             #[cfg(test)]
             test_max_concurrent_disk_writes: AtomicU64::new(0),
+        });
+
+        let storage_shared = Arc::clone(&shared);
+        rt.spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = storage_shared.shutdown_notify.notified() => {
+                        break;
+                    }
+                    _ = storage_shared.storage_dirty_notify.notified() => {
+                        tokio::select! {
+                            _ = tokio::time::sleep(STORAGE_PERSIST_DEBOUNCE) => {}
+                            _ = storage_shared.shutdown_notify.notified() => {
+                                break;
+                            }
+                        }
+                        let flush_shared = Arc::clone(&storage_shared);
+                        let _ = tokio::task::spawn_blocking(move || {
+                            flush_shared.flush_storage_sync();
+                        })
+                        .await;
+                    }
+                }
+            }
         });
 
         let accept_shared = Arc::clone(&shared);
@@ -1777,7 +2070,7 @@ impl UiBridgeHandle {
         *self.shared.cache_scope.write() = None;
         *self.shared.rsc_manifest.write() = None;
         *self.shared.remote_server_url.write() = norm.clone();
-        self.shared.storage.write().switch_server(norm.as_deref());
+        self.shared.switch_storage_server(norm.as_deref());
     }
 
     /// Return a thread-safe handle for publishing validated `/rsc-manifest` tables to the
@@ -1796,6 +2089,7 @@ impl UiBridgeHandle {
         self.shared.disk_write_gen.fetch_add(1, Ordering::AcqRel);
         let _publish_guard = self.shared.disk_publish.write();
         self.shared.disk_index.write().clear();
+        self.shared.disk_last_access.lock().clear();
         self.shared.created_cache_dirs.lock().clear();
         if let Ok(entries) = std::fs::read_dir(&self.shared.cache_dir) {
             for entry in entries.flatten() {
@@ -1861,10 +2155,11 @@ impl UiBridgeHandle {
         out
     }
 
-    /// Shut down the background loopback listener task.
+    /// Shut down the background loopback listener task and flush any pending `hubStorage` writes.
     pub fn shutdown(&self) {
         self.shared.shutdown_flag.store(true, Ordering::Relaxed);
         self.shared.shutdown_notify.notify_waiters();
+        self.shared.flush_storage_sync();
     }
 }
 
@@ -2516,16 +2811,13 @@ async fn handle_storage_api(
             .is_ok();
         };
 
-        let bridge = Arc::clone(shared);
-        let res = tokio::task::spawn_blocking(move || {
-            let mut st = bridge.storage.write();
+        let snapshot = {
+            let mut st = shared.storage.write();
             if let Some(op) = payload.get("op").and_then(Value::as_str) {
                 match op {
                     "remove" => {
                         if let Some(k) = payload.get("key").and_then(Value::as_str) {
-                            st.remove(k)
-                        } else {
-                            Ok(())
+                            st.remove(k);
                         }
                     }
                     "clear" => st.clear(),
@@ -2536,9 +2828,7 @@ async fn handle_storage_api(
                                 .cloned()
                                 .and_then(value_to_storage_string)
                                 .unwrap_or_default();
-                            st.set(k.to_string(), val)
-                        } else {
-                            Ok(())
+                            st.set(k.to_string(), val);
                         }
                     }
                 }
@@ -2546,40 +2836,14 @@ async fn handle_storage_api(
                 payload.get("key").and_then(Value::as_str),
                 payload.get("value").cloned().and_then(value_to_storage_string),
             ) {
-                st.set(k.to_string(), v)
+                st.set(k.to_string(), v);
             } else if let Some(obj) = payload.as_object() {
-                for (k, v) in obj {
-                    if let Some(s) = value_to_storage_string(v.clone()) {
-                        if !is_corrupted_tgui_geometry(&s) {
-                            st.values.insert(k.clone(), s);
-                        }
-                    }
-                }
-                st.ensure_splurt_chat_seed();
-                st.save_atomic()
-            } else {
-                Ok(())
+                st.merge_object(obj);
             }
-        })
-        .await
-        .unwrap_or_else(|e| Err(io::Error::other(e)));
+            st.snapshot_json_map()
+        };
+        shared.storage_dirty_notify.notify_one();
 
-        if let Err(e) = res {
-            tracing::warn!("Failed persisting hubStorage: {e}");
-            return write_http_response(
-                stream,
-                500,
-                "Internal Server Error",
-                "application/json; charset=utf-8",
-                &[("Cache-Control", "no-store")],
-                br#"{"error":"storage_write_failed"}"#,
-                keep_alive,
-            )
-            .await
-            .is_ok();
-        }
-
-        let snapshot = shared.storage.read().snapshot_json_map();
         let body = serde_json::to_vec(&snapshot).unwrap_or_else(|_| b"{}".to_vec());
         return write_http_response(
             stream,
@@ -3436,8 +3700,23 @@ async fn handle_ws_upgrade(stream: PrefixedStream, shared: Arc<BridgeShared>) {
     }
 
     let send_task = tokio::spawn(async move {
-        while let Some(text) = out_rx.recv().await {
-            if ws_sink.send(Message::Text(text.into())).await.is_err() {
+        while let Some(first) = out_rx.recv().await {
+            if ws_sink.feed(Message::Text(first.into())).await.is_err() {
+                break;
+            }
+            let mut fed = 1usize;
+            while fed < MAX_WS_FLUSH_BATCH {
+                match out_rx.try_recv() {
+                    Ok(next) => {
+                        if ws_sink.feed(Message::Text(next.into())).await.is_err() {
+                            return;
+                        }
+                        fed += 1;
+                    }
+                    Err(_) => break,
+                }
+            }
+            if ws_sink.flush().await.is_err() {
                 break;
             }
         }
@@ -3486,9 +3765,10 @@ async fn handle_shell_ws_message(text: &str, shared: &Arc<BridgeShared>) {
             }
         }
         "storage_set" | "storage_remove" | "storage_clear" => {
-            // Preserve websocket ordering without blocking the runtime on fsync.
-            let shared = Arc::clone(shared);
-            let result = tokio::task::spawn_blocking(move || {
+            // Update in-memory storage under a short write lock and signal the coalesced
+            // background flusher so inbound input events (`map_key`, `map_pointer`, etc.)
+            // are NEVER stalled behind disk I/O.
+            {
                 let mut storage = shared.storage.write();
                 match (val["t"].as_str(), val["key"].as_str()) {
                     (Some("storage_set"), Some(key)) => storage.set(
@@ -3497,15 +3777,10 @@ async fn handle_shell_ws_message(text: &str, shared: &Arc<BridgeShared>) {
                     ),
                     (Some("storage_remove"), Some(key)) => storage.remove(key),
                     (Some("storage_clear"), _) => storage.clear(),
-                    _ => Ok(()),
+                    _ => {}
                 }
-            })
-            .await;
-            match result {
-                Err(e) => tracing::warn!("hubStorage worker failed: {e}"),
-                Ok(Err(e)) => tracing::warn!("hubStorage save failed: {e}"),
-                Ok(Ok(())) => {}
             }
+            shared.storage_dirty_notify.notify_one();
         }
         _ => {
             if let Some(ev) = parse_shell_event(tag, &val) {
@@ -6621,6 +6896,127 @@ mod tests {
             }
             other => panic!("expected Prompt packet, got {other:?}"),
         }
+
+        bridge.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn storage_flushes_synchronously_on_server_switch_and_shutdown_as_compact_json() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let root = temp_test_dir("storage-flush");
+        let storage_dir = root.join("storage");
+        let server_a = "http://127.0.0.1:8391".to_string();
+        let server_b = "http://127.0.0.1:8392".to_string();
+
+        let bridge = UiBridgeServer::start(
+            rt.handle(),
+            UiBridgeConfig {
+                shell_bundle_dir: None,
+                cache_dir: Some(root.join("cache")),
+                storage_dir: Some(storage_dir.clone()),
+                remote_server_url: Some(server_a.clone()),
+            },
+        )
+        .unwrap();
+
+        {
+            let mut st = bridge.shared.storage.write();
+            st.set("theme".into(), "dark".into());
+            st.set("volume".into(), "80".into());
+        }
+        bridge.shared.storage_dirty_notify.notify_one();
+
+        // Switching servers immediately (well before 300 ms debounce) must flush server A synchronously.
+        bridge.set_remote_server(Some(server_b.clone()));
+        let hash_a = hash_server_key(&server_a);
+        let file_a = storage_dir.join(format!("{hash_a}.json"));
+        let raw_a = std::fs::read_to_string(&file_a).expect("server A flushed on switch");
+        assert!(
+            !raw_a.contains('\n'),
+            "persisted hubStorage JSON must be compact (no pretty-print newlines)"
+        );
+        let parsed_a: Value = serde_json::from_str(&raw_a).unwrap();
+        assert_eq!(parsed_a["theme"], "dark");
+        assert_eq!(parsed_a["volume"], "80");
+
+        // Write on server B and immediately shutdown -> must flush synchronously before exit.
+        {
+            let mut st = bridge.shared.storage.write();
+            st.set("layout".into(), "wide".into());
+        }
+        bridge.shutdown();
+        let hash_b = hash_server_key(&server_b);
+        let file_b = storage_dir.join(format!("{hash_b}.json"));
+        let raw_b = std::fs::read_to_string(&file_b).expect("server B flushed on shutdown");
+        let parsed_b: Value = serde_json::from_str(&raw_b).unwrap();
+        assert_eq!(parsed_b["layout"], "wide");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn disk_cache_enforces_bounded_budget_lru_pruning_and_cleans_disk_index() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let root = temp_test_dir("disk-lru-prune");
+        let bridge = UiBridgeServer::start(
+            rt.handle(),
+            UiBridgeConfig {
+                shell_bundle_dir: None,
+                cache_dir: Some(root.join("cache")),
+                storage_dir: Some(root.join("storage")),
+                remote_server_url: Some("http://127.0.0.1:8399".to_string()),
+            },
+        )
+        .unwrap();
+
+        // Cap disk cache budget at 16 KiB for deterministic test.
+        bridge
+            .shared
+            .max_disk_cache_bytes
+            .store(16 * 1024, Ordering::Relaxed);
+
+        let payload = vec![0xABu8; 4 * 1024];
+        for i in 0..6 {
+            let key = format!("rsc/item_{i}.bin");
+            let write_gen = bridge.shared.disk_write_gen.fetch_add(1, Ordering::AcqRel) + 1;
+            bridge.shared.pending_disk_writes.write().insert(
+                key.clone(),
+                PendingDiskEntry {
+                    generation: write_gen,
+                    content_type: "application/octet-stream".into(),
+                    etag: None,
+                    body: Arc::from(payload.as_slice()),
+                },
+            );
+            assert!(bridge.shared.write_disk_cache_with_etag(
+                &key,
+                write_gen,
+                "application/octet-stream",
+                None,
+                &payload,
+            ));
+            bridge
+                .shared
+                .pending_disk_writes
+                .write()
+                .finish_if_current(&key, write_gen);
+        }
+
+        // Touch item_0 via read so it becomes most-recently-used and survives LRU pruning!
+        assert!(bridge.shared.read_disk_cache_with_etag("rsc/item_0.bin").is_some());
+
+        bridge.shared.prune_disk_cache_now();
+
+        // item_0 (recently read) and item_5 (most recently written) survive; oldest unread items pruned.
+        assert!(bridge.shared.read_disk_cache_with_etag("rsc/item_0.bin").is_some());
+        assert!(bridge.shared.read_disk_cache_with_etag("rsc/item_5.bin").is_some());
+        assert!(bridge.shared.read_disk_cache_with_etag("rsc/item_1.bin").is_none());
+        assert!(
+            bridge.shared.disk_index.read().len() <= 3,
+            "evicted disk cache paths must be pruned from disk_index, got {}",
+            bridge.shared.disk_index.read().len()
+        );
 
         bridge.shutdown();
         let _ = std::fs::remove_dir_all(&root);

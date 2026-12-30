@@ -18,6 +18,7 @@ struct AsyncReadbackSlot {
     width: u32,
     height: u32,
     padded_bpr: u32,
+    buf_size: u64,
     state: AsyncReadbackSlotState,
     ready: Arc<AtomicBool>,
     failed: Arc<AtomicBool>,
@@ -57,7 +58,7 @@ impl AsyncReadbackRing {
         let unpadded_bpr = w.saturating_mul(4);
         let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
         let padded_bpr = unpadded_bpr.div_ceil(align) * align;
-        let buf_size = u64::from(padded_bpr) * u64::from(h);
+        let buf_size = (u64::from(padded_bpr) * u64::from(h)).max(256);
 
         if let Some(idx) = self
             .slots
@@ -65,24 +66,25 @@ impl AsyncReadbackRing {
             .position(|s| s.state == AsyncReadbackSlotState::Idle)
         {
             let slot = &mut self.slots[idx];
-            if slot.width != w || slot.height != h || slot.padded_bpr != padded_bpr {
+            if slot.buffer.size() < buf_size {
                 slot.buffer = device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some("dmrun_async_readback_staging"),
-                    size: buf_size.max(256),
+                    size: buf_size,
                     usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
                     mapped_at_creation: false,
                 });
-                slot.width = w;
-                slot.height = h;
-                slot.padded_bpr = padded_bpr;
             }
+            slot.width = w;
+            slot.height = h;
+            slot.padded_bpr = padded_bpr;
+            slot.buf_size = buf_size;
             return Some(idx);
         }
 
         if self.slots.len() < ASYNC_READBACK_SLOTS {
             let buffer = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("dmrun_async_readback_staging"),
-                size: buf_size.max(256),
+                size: buf_size,
                 usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
                 mapped_at_creation: false,
             });
@@ -91,6 +93,7 @@ impl AsyncReadbackRing {
                 width: w,
                 height: h,
                 padded_bpr,
+                buf_size,
                 state: AsyncReadbackSlotState::Idle,
                 ready: Arc::new(AtomicBool::new(false)),
                 failed: Arc::new(AtomicBool::new(false)),
@@ -308,7 +311,7 @@ impl WgpuCompositor {
         let ready = Arc::clone(&slot.ready);
         let failed = Arc::clone(&slot.failed);
         slot.buffer
-            .slice(..)
+            .slice(..slot.buf_size)
             .map_async(wgpu::MapMode::Read, move |res| {
                 if res.is_err() {
                     failed.store(true, AtomicOrdering::Release);
@@ -361,7 +364,7 @@ impl WgpuCompositor {
                     continue;
                 }
                 if newest_idx == Some(i) {
-                    let mapped = slot.buffer.slice(..).get_mapped_range();
+                    let mapped = slot.buffer.slice(..slot.buf_size).get_mapped_range();
                     on_frame(slot.width, slot.height, slot.padded_bpr, &mapped);
                     drop(mapped);
                     ring.last_delivered_seq = slot.seq;
@@ -393,5 +396,38 @@ impl WgpuCompositor {
         img.save_with_format(path, image::ImageFormat::Png)
             .map_err(|e| format!("failed to save screenshot PNG {}: {e}", path.display()))?;
         Ok((w, h))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn async_readback_ring_reuses_staging_buffer_when_resizing_smaller_or_equal() {
+        let Ok(gpu) = crate::render::GpuContext::initialize_headless() else {
+            return;
+        };
+        let mut ring = AsyncReadbackRing::new();
+        let idx0 = ring.acquire_idle_slot(&gpu.device, 320, 240).unwrap();
+        let initial_cap = ring.slots[idx0].buffer.size();
+        let initial_buf = ring.slots[idx0].buffer.clone();
+
+        // Shrinking or changing dimensions within existing capacity must reuse the same buffer.
+        let idx1 = ring.acquire_idle_slot(&gpu.device, 200, 180).unwrap();
+        assert_eq!(idx1, idx0);
+        assert_eq!(ring.slots[idx1].buffer, initial_buf);
+        assert_eq!(ring.slots[idx1].buffer.size(), initial_cap);
+        assert_eq!(ring.slots[idx1].width, 200);
+        assert_eq!(ring.slots[idx1].height, 180);
+        assert!(ring.slots[idx1].buf_size < initial_cap);
+
+        // Growing beyond existing capacity reallocates to fit the new frame size.
+        let idx2 = ring.acquire_idle_slot(&gpu.device, 640, 480).unwrap();
+        assert_eq!(idx2, idx0);
+        assert_ne!(ring.slots[idx2].buffer, initial_buf);
+        assert!(ring.slots[idx2].buffer.size() > initial_cap);
+        assert_eq!(ring.slots[idx2].width, 640);
+        assert_eq!(ring.slots[idx2].height, 480);
     }
 }

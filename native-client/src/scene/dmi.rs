@@ -388,12 +388,31 @@ impl DmiTimelineTracker {
         self.seen_this_frame.clear();
     }
 
-    /// Return elapsed deciseconds since `(atom_id, icon, state)` first began playing.
-    pub fn elapsed_ds(&mut self, atom_id: u64, icon: &str, state: &str, now_ds: f64) -> f64 {
+    fn timeline_key(atom_id: u64, icon: &str, state: &str) -> (u64, u64) {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
         (icon, state).hash(&mut h);
-        let key = (atom_id, h.finish());
+        (atom_id, h.finish())
+    }
+
+    /// Read-only lookup of elapsed deciseconds since `(atom_id, icon, state)` first began playing.
+    /// Returns `None` if this finite-loop timeline has not yet been initialized by a rendered frame.
+    pub fn peek_elapsed_ds(
+        &self,
+        atom_id: u64,
+        icon: &str,
+        state: &str,
+        now_ds: f64,
+    ) -> Option<f64> {
+        let key = Self::timeline_key(atom_id, icon, state);
+        self.started_ds
+            .get(&key)
+            .map(|&start| (now_ds - start).max(0.0))
+    }
+
+    /// Return elapsed deciseconds since `(atom_id, icon, state)` first began playing.
+    pub fn elapsed_ds(&mut self, atom_id: u64, icon: &str, state: &str, now_ds: f64) -> f64 {
+        let key = Self::timeline_key(atom_id, icon, state);
         self.seen_this_frame.insert(key);
         let start = *self.started_ds.entry(key).or_insert(now_ds);
         (now_ds - start).max(0.0)
@@ -539,15 +558,25 @@ state = \"explode\"
         assert_eq!(select_frame_index_with_loop(exp, 0.0, Some(15.0)), 2);
 
         let mut tracker = DmiTimelineTracker::new();
+        assert_eq!(tracker.peek_elapsed_ds(1, "fx.dmi", "explode", 10.0), None);
         tracker.begin_frame();
         assert_eq!(tracker.elapsed_ds(1, "fx.dmi", "explode", 10.0), 0.0);
+        assert_eq!(
+            tracker.peek_elapsed_ds(1, "fx.dmi", "explode", 12.5),
+            Some(2.5)
+        );
         tracker.end_frame_prune();
         tracker.begin_frame();
         assert_eq!(tracker.elapsed_ds(1, "fx.dmi", "explode", 14.5), 4.5);
+        assert_eq!(
+            tracker.peek_elapsed_ds(1, "fx.dmi", "explode", 25.0),
+            Some(15.0)
+        );
         tracker.end_frame_prune();
         // Skip atom 1 for a frame -> pruned -> restarts at 0.0 on re-entry!
         tracker.begin_frame();
         tracker.end_frame_prune();
+        assert_eq!(tracker.peek_elapsed_ds(1, "fx.dmi", "explode", 20.0), None);
         tracker.begin_frame();
         assert_eq!(tracker.elapsed_ds(1, "fx.dmi", "explode", 20.0), 0.0);
     }

@@ -9,6 +9,7 @@ use serde_json::Value;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::io::Read as _;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -136,16 +137,6 @@ fn encode_disk_payload(ver: Option<u64>, bytes: &[u8]) -> Cow<'_, [u8]> {
     out.extend_from_slice(&tag.unwrap_or(0).to_le_bytes());
     out.extend_from_slice(bytes);
     Cow::Owned(out)
-}
-
-fn decode_disk_payload(mut raw: Vec<u8>) -> (Option<u64>, Vec<u8>) {
-    if raw.len() >= 16 && &raw[..8] == DISK_CACHE_VER_MAGIC {
-        let v = u64::from_le_bytes(raw[8..16].try_into().unwrap());
-        raw.drain(..16);
-        ((v != 0).then_some(v), raw)
-    } else {
-        (None, raw)
-    }
 }
 
 fn sha256_hex(data: &[u8]) -> String {
@@ -354,25 +345,65 @@ impl DiskCache {
             return None;
         }
         let path = self.entry_path(base_url, kind, raw_path);
-        let raw = fs::read(&path).ok()?;
-        if raw.is_empty() {
+        let mut file = fs::File::open(&path).ok()?;
+        let file_len = file.metadata().ok().map(|m| m.len() as usize);
+        let mut header = [0u8; 16];
+        let mut hdr_len = 0usize;
+        while hdr_len < header.len() {
+            match file.read(&mut header[hdr_len..]) {
+                Ok(0) => break,
+                Ok(n) => hdr_len += n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => return None,
+            }
+        }
+        if hdr_len == 0 {
+            drop(file);
             let _ = fs::remove_file(&path);
             return None;
         }
-        let (cached_ver, payload) = decode_disk_payload(raw);
-        if payload.is_empty() {
-            let _ = fs::remove_file(&path);
-            return None;
-        }
-        if !is_cache_endpoint {
-            if let Some(exp) = expected_ver.filter(|&v| v != 0) {
+        let expected_nonzero = if is_cache_endpoint {
+            None
+        } else {
+            expected_ver.filter(|&v| v != 0)
+        };
+        if hdr_len == 16 && &header[..8] == DISK_CACHE_VER_MAGIC {
+            let v = u64::from_le_bytes(header[8..16].try_into().unwrap());
+            let cached_ver = (v != 0).then_some(v);
+            if let Some(exp) = expected_nonzero {
                 if cached_ver != Some(exp) {
+                    drop(file);
                     let _ = fs::remove_file(&path);
                     return None;
                 }
             }
+            let cap = file_len.map_or(0, |l| l.saturating_sub(16));
+            let mut payload = Vec::with_capacity(cap);
+            if file.read_to_end(&mut payload).is_err() || payload.is_empty() {
+                drop(file);
+                let _ = fs::remove_file(&path);
+                return None;
+            }
+            Some((payload, cached_ver))
+        } else {
+            if expected_nonzero.is_some() {
+                drop(file);
+                let _ = fs::remove_file(&path);
+                return None;
+            }
+            let cap = file_len.unwrap_or(hdr_len).max(hdr_len);
+            let mut payload = Vec::with_capacity(cap);
+            payload.extend_from_slice(&header[..hdr_len]);
+            if hdr_len == header.len() && file.read_to_end(&mut payload).is_err() {
+                return None;
+            }
+            if payload.is_empty() {
+                drop(file);
+                let _ = fs::remove_file(&path);
+                return None;
+            }
+            Some((payload, None))
         }
-        Some((payload, cached_ver))
     }
 
     /// Persist raw bytes atomically. Returns `true` when cumulative writes crossed the
@@ -2512,7 +2543,7 @@ fn load_batch_http_blocking(
 
 /// Decode raw PNG/DMI/WebP/GIF bytes into RGBA8 pixels + parsed BYOND DMI metadata.
 pub fn decode_sprite_sheet(path: &str, raw: &[u8]) -> Option<DecodedSpriteSheet> {
-    let img = image::load_from_memory(raw).ok()?.to_rgba8();
+    let img = image::load_from_memory(raw).ok()?.into_rgba8();
     let (width, height) = img.dimensions();
     let meta = parse_dmi_from_png(raw).unwrap_or_else(|| DmiMetadata {
         version: "4.0".to_string(),

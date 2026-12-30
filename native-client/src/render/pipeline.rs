@@ -141,13 +141,18 @@ pub fn write_pipeline_cache_atomic(path: &Path, data: &[u8]) -> Result<(), Strin
     Ok(())
 }
 
+/// Debounce window for coalescing burst startup pipeline compilations into a single
+/// background `[pipeline-cache]` snapshot & atomic disk write.
+const PIPELINE_CACHE_SAVE_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(500);
+
 /// Disk-persisted `wgpu::PipelineCache` wrapper with zero-overhead background atomic saves.
 pub struct DiskPipelineCache {
     cache: wgpu::PipelineCache,
     path: Option<PathBuf>,
     loaded_hit: bool,
     loaded_bytes: usize,
-    last_saved_hash: parking_lot::Mutex<Option<[u8; 32]>>,
+    last_saved_hash: Arc<parking_lot::Mutex<Option<[u8; 32]>>>,
+    save_dirty: Arc<AtomicBool>,
     save_in_flight: Arc<AtomicBool>,
 }
 
@@ -203,7 +208,8 @@ impl DiskPipelineCache {
             path,
             loaded_hit,
             loaded_bytes,
-            last_saved_hash: parking_lot::Mutex::new(initial_hash),
+            last_saved_hash: Arc::new(parking_lot::Mutex::new(initial_hash)),
+            save_dirty: Arc::new(AtomicBool::new(false)),
             save_in_flight: Arc::new(AtomicBool::new(false)),
         })
     }
@@ -228,54 +234,67 @@ impl DiskPipelineCache {
         self.path.as_deref()
     }
 
-    /// Snapshot `wgpu::PipelineCache::get_data()` and, if non-empty and changed since load/save,
-    /// atomically persist it on a background thread so saving adds 0 ms to startup.
+    /// Schedule a debounced background snapshot & atomic save of `wgpu::PipelineCache::get_data()`.
+    ///
+    /// Both `cache.get_data()` (which copies driver binary blobs) and SHA-256 / atomic disk I/O
+    /// run strictly off the main render thread, coalescing rapid startup pipeline compilations into
+    /// a single background write so saving adds 0 ms to startup and gameplay frames.
     pub fn persist_async(&self) {
         let Some(path) = self.path.as_ref() else {
             return;
         };
-        let Some(data) = self.cache.get_data() else {
-            return;
-        };
-        if data.is_empty() || data.len() > MAX_PIPELINE_CACHE_BYTES {
-            return;
-        }
-        let digest = sha256_bytes(&data);
+        self.save_dirty.store(true, Ordering::Release);
+        if self
+            .save_in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
         {
-            let mut last = self.last_saved_hash.lock();
-            if *last == Some(digest) {
-                return;
-            }
-            if self
-                .save_in_flight
-                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                .is_err()
-            {
-                return;
-            }
-            *last = Some(digest);
+            return;
         }
+        let cache = self.cache.clone();
         let target_path = path.clone();
+        let last_hash = Arc::clone(&self.last_saved_hash);
+        let dirty = Arc::clone(&self.save_dirty);
         let in_flight = Arc::clone(&self.save_in_flight);
         let spawn_res = std::thread::Builder::new()
             .name("dmrun-pipeline-cache-save".into())
-            .spawn(move || {
-                let res = write_pipeline_cache_atomic(&target_path, &data);
-                in_flight.store(false, Ordering::Release);
-                match res {
-                    Ok(()) => {
-                        tracing::info!(
-                            "[pipeline-cache] saved {} bytes to {}",
-                            data.len(),
-                            target_path.display()
-                        );
+            .spawn(move || loop {
+                std::thread::sleep(PIPELINE_CACHE_SAVE_DEBOUNCE);
+                dirty.store(false, Ordering::Release);
+                if let Some(data) = cache.get_data() {
+                    if !data.is_empty() && data.len() <= MAX_PIPELINE_CACHE_BYTES {
+                        let digest = sha256_bytes(&data);
+                        let unchanged = *last_hash.lock() == Some(digest);
+                        if !unchanged {
+                            match write_pipeline_cache_atomic(&target_path, &data) {
+                                Ok(()) => {
+                                    *last_hash.lock() = Some(digest);
+                                    tracing::info!(
+                                        "[pipeline-cache] saved {} bytes to {}",
+                                        data.len(),
+                                        target_path.display()
+                                    );
+                                }
+                                Err(err) => {
+                                    tracing::warn!(
+                                        "[pipeline-cache] failed to persist {}: {err}",
+                                        target_path.display()
+                                    );
+                                }
+                            }
+                        }
                     }
-                    Err(err) => {
-                        tracing::warn!(
-                            "[pipeline-cache] failed to persist {}: {err}",
-                            target_path.display()
-                        );
+                }
+                if !dirty.load(Ordering::Acquire) {
+                    in_flight.store(false, Ordering::Release);
+                    if dirty.load(Ordering::Acquire)
+                        && in_flight
+                            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                            .is_ok()
+                    {
+                        continue;
                     }
+                    break;
                 }
             });
         if spawn_res.is_err() {
@@ -1985,7 +2004,8 @@ impl GpuContext {
                     hal_dev.and_then(|dev| {
                         // SAFETY: `dev.raw_device()` is a live `ID3D12Device` held under wgpu's
                         // HAL read lock for the duration of this closure.
-                        unsafe { dev.raw_device().GetDeviceRemovedReason() }
+                        dev.raw_device()
+                            .GetDeviceRemovedReason()
                             .err()
                             .map(|e| e.to_string())
                     })

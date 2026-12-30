@@ -27,7 +27,7 @@ pub use dmrun_client_core::audio_math::{
 const MAX_SOUND_CACHE_BYTES: usize = 48 * 1024 * 1024;
 const MAX_SOUND_CACHE_ENTRIES: usize = 512;
 /// Maximum compressed file size eligible for off-thread eager PCM decoding (256 KiB).
-#[cfg(feature = "audio")]
+#[cfg_attr(not(feature = "audio"), allow(dead_code))]
 const MAX_PCM_COMPRESSED_BYTES: usize = 256 * 1024;
 /// Maximum decoded `f32` PCM buffer size cached per short SFX clip (2 MiB = 524,288 samples).
 #[cfg_attr(not(feature = "audio"), allow(dead_code))]
@@ -876,19 +876,20 @@ pub struct SpatialDspProcessor {
     params: SpatialAcousticParams,
     lpf_l: BiquadLowPass,
     lpf_r: BiquadLowPass,
-    reverb: Option<HallwayReverb>,
+    reverb: HallwayReverb,
     pan: [f32; 2],
 }
 
 impl SpatialDspProcessor {
     pub fn new(sample_rate: u32, params: SpatialAcousticParams) -> Self {
-        let sr_f = sample_rate.max(8_000) as f32;
+        let sr = sample_rate.max(8_000);
+        let sr_f = sr as f32;
         Self {
-            sample_rate: sample_rate.max(8_000),
+            sample_rate: sr,
             params,
             lpf_l: BiquadLowPass::new(sr_f, params.lowpass_cutoff_hz),
             lpf_r: BiquadLowPass::new(sr_f, params.lowpass_cutoff_hz),
-            reverb: (params.reverb_mix > 0.001).then(|| HallwayReverb::new(sample_rate)),
+            reverb: HallwayReverb::new(sr),
             pan: Self::pan_gains(params.pan),
         }
     }
@@ -896,9 +897,6 @@ impl SpatialDspProcessor {
     pub fn set_params(&mut self, params: SpatialAcousticParams) {
         self.params = params;
         self.pan = Self::pan_gains(params.pan);
-        if params.reverb_mix > 0.001 && self.reverb.is_none() {
-            self.reverb = Some(HallwayReverb::new(self.sample_rate));
-        }
         let sr_f = self.sample_rate as f32;
         self.lpf_l.set_cutoff(sr_f, params.lowpass_cutoff_hz);
         self.lpf_r.set_cutoff(sr_f, params.lowpass_cutoff_hz);
@@ -931,11 +929,10 @@ impl SpatialDspProcessor {
         } else {
             (self.lpf_l.process(left), self.lpf_r.process(right))
         };
-        let (rl, rr) = match &mut self.reverb {
-            Some(r) if self.params.reverb_mix > 0.001 => {
-                r.process_stereo(fl, fr, self.params.reverb_mix)
-            }
-            _ => (fl, fr),
+        let (rl, rr) = if self.params.reverb_mix > 0.001 {
+            self.reverb.process_stereo(fl, fr, self.params.reverb_mix)
+        } else {
+            (fl, fr)
         };
         let [pan_l, pan_r] = self.pan;
         let g = if self.params.gain.is_finite() {
@@ -1152,6 +1149,30 @@ fn decode_midi_pcm_clip(bytes: &[u8]) -> Result<DecodedPcmClip, String> {
     })
 }
 
+/// Decode a Standard MIDI File (`.mid`/`.midi`) into a [`DecodedPcmClip`] only when its
+/// fast header/event duration estimate fits within the eager PCM cache budget (`<= 2 MiB`
+/// stereo `f32` PCM, ~5.94 s @ 44.1 kHz). Longer MIDI tracks return `Ok(None)` in < 1 ms
+/// without running full polyphonic synthesis.
+#[cfg_attr(not(any(feature = "audio", test)), allow(dead_code))]
+fn decode_short_midi_pcm_clip(bytes: &[u8]) -> Result<Option<DecodedPcmClip>, String> {
+    if bytes.is_empty() || bytes.len() > MAX_PCM_COMPRESSED_BYTES {
+        return Ok(None);
+    }
+    let max_short_secs = (MAX_PCM_DECODED_SAMPLES as f32)
+        / (2.0 * dmrun_client_core::audio_math::DEFAULT_SAMPLE_RATE as f32);
+    if dmrun_client_core::midi::estimate_midi_duration_secs(bytes)
+        .is_some_and(|secs| secs > max_short_secs)
+    {
+        return Ok(None);
+    }
+    let clip = decode_midi_pcm_clip(bytes)?;
+    if clip.samples.len() <= MAX_PCM_DECODED_SAMPLES && !clip.samples.is_empty() {
+        Ok(Some(clip))
+    } else {
+        Ok(None)
+    }
+}
+
 #[cfg(feature = "audio")]
 #[inline]
 fn is_ogg_audio(file_key: &str, bytes: &[u8]) -> bool {
@@ -1183,11 +1204,7 @@ fn decode_pcm_clip_if_short<T: AsRef<[u8]> + Send + Sync + 'static>(
         return Ok(None);
     }
     if dmrun_client_core::midi::is_midi_bytes(bytes.as_ref()) {
-        let clip = decode_midi_pcm_clip(bytes.as_ref())?;
-        if clip.samples.len() <= MAX_PCM_DECODED_SAMPLES && !clip.samples.is_empty() {
-            return Ok(Some(clip));
-        }
-        return Ok(None);
+        return decode_short_midi_pcm_clip(bytes.as_ref());
     }
     let decoder = decode_rodio_safe(bytes)?;
     let channels = decoder.channels().max(1);
@@ -2040,11 +2057,8 @@ fn prepare_fetched_entry(key: &str, bytes: Vec<u8>) -> Result<CachedSoundEntry, 
     let arc: Arc<[u8]> = Arc::from(bytes);
     #[cfg(feature = "audio")]
     if is_standard_midi(key, arc.as_ref()) {
-        if arc.len() <= MAX_PCM_COMPRESSED_BYTES {
-            let clip = decode_midi_pcm_clip(arc.as_ref())?;
-            if clip.samples.len() <= MAX_PCM_DECODED_SAMPLES && !clip.samples.is_empty() {
-                return Ok(CachedSoundEntry::Pcm(Arc::new(clip)));
-            }
+        if let Some(clip) = decode_short_midi_pcm_clip(arc.as_ref())? {
+            return Ok(CachedSoundEntry::Pcm(Arc::new(clip)));
         }
         return Ok(CachedSoundEntry::Raw(arc));
     }
@@ -2604,12 +2618,14 @@ impl AudioHost {
                     return;
                 };
                 tokio::task::spawn_blocking(move || {
-                    let _permit = permit;
                     let bytes = if is_cache_ep {
                         http.fetch_cache(&ep, &cache_subpath)
                     } else {
                         http.fetch_audio(&ep, &key)
                     };
+                    // Release the HTTP concurrency slot immediately after the network read so
+                    // disk cache writes and audio/MIDI decoding never starve pending downloads.
+                    drop(permit);
                     let write_ver = if is_cache_ep {
                         None
                     } else {
@@ -4926,5 +4942,37 @@ mod tests {
         assert_eq!(q.len(), 1);
         assert_eq!(q[0].file, "sound/runtime/instruments/harmonica/Db6.mid");
         assert!(q[0].len > 0.45 && q[0].len < 1.2, "SoundQuery len={}", q[0].len);
+
+        // Short MIDI decodes via `decode_short_midi_pcm_clip`, while long MIDI (> 5.94 s)
+        // short-circuits via `estimate_midi_duration_secs` and returns `Ok(None)` without synthesis.
+        let short_opt = decode_short_midi_pcm_clip(&build_minimal_harmonica_midi())
+            .expect("short MIDI decodes");
+        assert!(short_opt.is_some(), "short MIDI should decode to PCM clip");
+
+        let mut long_trk = Vec::new();
+        long_trk.extend_from_slice(&[0x00, 0x90, 60, 100]);
+        // 4608 ticks @ 192 TPQN, 120 BPM = 12.0 seconds (VLQ: 0xA4, 0x00).
+        long_trk.extend_from_slice(&[0xA4, 0x00, 0x80, 60, 0, 0x00, 0xFF, 0x2F, 0x00]);
+        let mut long_mid = Vec::new();
+        long_mid.extend_from_slice(b"MThd");
+        long_mid.extend_from_slice(&6u32.to_be_bytes());
+        long_mid.extend_from_slice(&0u16.to_be_bytes());
+        long_mid.extend_from_slice(&1u16.to_be_bytes());
+        long_mid.extend_from_slice(&192u16.to_be_bytes());
+        long_mid.extend_from_slice(b"MTrk");
+        long_mid.extend_from_slice(&(long_trk.len() as u32).to_be_bytes());
+        long_mid.extend_from_slice(&long_trk);
+        assert!(
+            decode_short_midi_pcm_clip(&long_mid)
+                .expect("long MIDI fast-rejects without error")
+                .is_none(),
+            "long MIDI (> 5.94 s) must return Ok(None) without synthesizing PCM"
+        );
+        let long_entry = prepare_fetched_entry("sound/music/long_bgm.mid", long_mid)
+            .expect("long MIDI prepares without synthesis");
+        assert!(
+            matches!(long_entry, CachedSoundEntry::Raw(_)),
+            "long MIDI (> 5.94 s) must stay Raw without synthesizing PCM"
+        );
     }
 }

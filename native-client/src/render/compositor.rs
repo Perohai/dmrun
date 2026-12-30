@@ -172,7 +172,7 @@ pub fn max_plane_targets_for_tier(tier: GpuMemoryTier) -> usize {
 }
 
 /// Decide whether a `drop_shadow` filter should run on compact `filter_half_targets`
-/// (cutting texel fetches by 16×–64× and preventing Windows GPU TDR on dilated full-plane shadows).
+/// (cutting texel fetches by 16×–64× and preventing Windows GPU TDR on dilated or large soft shadows).
 #[inline]
 pub fn should_use_half_res_drop_shadow(
     scissor: Option<[u32; 4]>,
@@ -184,12 +184,18 @@ pub fn should_use_half_res_drop_shadow(
     match scissor {
         None => dilate_r > 0 || size >= 2.0,
         Some([_, _, sw, sh]) => {
-            dilate_r > 0
+            (dilate_r > 0 || size >= 4.0)
                 && u64::from(sw).saturating_mul(u64::from(sh))
                     >= HALF_RES_DILATE_SCISSOR_AREA_THRESHOLD
                 && (out_w >= 512 || out_h >= 512)
         }
     }
+}
+
+/// Decide whether a `blur` filter should run on compact `filter_half_targets`.
+#[inline]
+pub fn should_use_half_res_blur(scissor: Option<[u32; 4]>, size: f32) -> bool {
+    scissor.is_none() && size >= 2.0
 }
 
 /// Compute safe slot budget for multi-plane `plane_targets`:
@@ -2347,7 +2353,7 @@ impl WgpuCompositor {
             &self.cached_dynamic_atoms,
             &self.icon_to_sheet,
             &self.resolved_sheets,
-            None,
+            Some(DmiTimelineAccess::ReadOnly(&self.dmi_timelines)),
             camera,
             now_ms,
             time_ds,
@@ -2370,7 +2376,7 @@ impl WgpuCompositor {
             &self.cached_dynamic_atoms,
             &self.icon_to_sheet,
             &self.resolved_sheets,
-            Some(&mut self.dmi_timelines),
+            Some(DmiTimelineAccess::Mutable(&mut self.dmi_timelines)),
             camera,
             now_ms,
             time_ds,
@@ -2433,6 +2439,7 @@ impl WgpuCompositor {
             &self.prepared_static_ops,
             &self.icon_to_sheet,
             &self.resolved_sheets,
+            &self.dmi_timelines,
             camera,
             now_ms,
             time_ds,
@@ -2561,9 +2568,6 @@ impl WgpuCompositor {
                 || !ex.extra_occluders.is_empty()
                 || !ex.extra_overlay_ops.is_empty()
         });
-        let dynamic_anim_hash = self.compute_dynamic_anim_hash(camera, now_ms, time_ds, world_time);
-        let dmi_frame_hash = self.compute_dmi_frame_hash(camera, now_ms, time_ds);
-
         let cur_frame_sig = self.frame_signature(
             camera,
             cam_off,
@@ -2573,16 +2577,27 @@ impl WgpuCompositor {
             dpi_scale,
         );
 
-        let static_frame = self.incoming_view_rev != 0
+        let can_be_static = self.incoming_view_rev != 0
             && !self.prepared_static_dirty
-            && dynamic_anim_hash.is_some()
-            && self.last_dynamic_anim_hash == dynamic_anim_hash
             && !self.sprite_particles.needs_step_or_live(now_ms)
             && !extras_has_work
             && !camera.has_active_glides(now_ms)
-            && !camera.has_active_client_anim(world_time)
+            && !camera.has_active_client_anim(world_time);
+        let (dynamic_anim_hash, dmi_frame_hash) =
+            if can_be_static && self.last_frame_sig.as_ref() == Some(&cur_frame_sig) {
+                (
+                    self.compute_dynamic_anim_hash(camera, now_ms, time_ds, world_time),
+                    Some(self.compute_dmi_frame_hash(camera, now_ms, time_ds)),
+                )
+            } else {
+                (None, None)
+            };
+
+        let static_frame = can_be_static
+            && dynamic_anim_hash.is_some()
+            && self.last_dynamic_anim_hash == dynamic_anim_hash
             && self.last_frame_sig.as_ref() == Some(&cur_frame_sig)
-            && self.last_dmi_frame_hash == dmi_frame_hash;
+            && dmi_frame_hash == Some(self.last_dmi_frame_hash);
         self.animate_dust = settings.radiance_cascades
             && settings.volumetric_beams
             && settings.dust_density > 0.
@@ -3424,29 +3439,31 @@ impl WgpuCompositor {
         self.flush_uniform_slots(queue, post_slot_cursor, color_slot_cursor);
 
         // 14. Update static-frame skip cache signature & telemetry!
-        // Re-evaluate `dynamic_anim_hash` if step 7 just uploaded a dynamic atom's icon sheet
-        // for the first time so the very next stationary frame hits the skip cache immediately.
-        let final_dynamic_anim_hash = if dynamic_anim_hash.is_some() {
-            dynamic_anim_hash
-        } else if self.incoming_view_rev != 0 && !frame_evicted && !self.prepared_static_dirty {
-            self.compute_dynamic_anim_hash(camera, now_ms, time_ds, world_time)
-        } else {
-            None
-        };
-        if self.incoming_view_rev != 0
+        // Re-evaluate `dynamic_anim_hash` / `dmi_frame_hash` when skipped in step 4 or if step 7
+        // just uploaded a dynamic atom's icon sheet for the first time so the very next stationary
+        // frame hits the skip cache immediately.
+        let can_cache_static = self.incoming_view_rev != 0
             && !frame_evicted
             && !self.prepared_static_dirty
-            && final_dynamic_anim_hash.is_some()
             && !self.sprite_particles.needs_step_or_live(now_ms)
             && !extras_has_work
             && !camera.has_active_glides(now_ms)
-            && !camera.has_active_client_anim(world_time)
-        {
+            && !camera.has_active_client_anim(world_time);
+        let final_dynamic_anim_hash = if !can_cache_static {
+            None
+        } else if dynamic_anim_hash.is_some() {
+            dynamic_anim_hash
+        } else {
+            self.compute_dynamic_anim_hash(camera, now_ms, time_ds, world_time)
+        };
+        if can_cache_static && final_dynamic_anim_hash.is_some() {
+            let final_dmi_frame_hash = dmi_frame_hash
+                .unwrap_or_else(|| self.compute_dmi_frame_hash(camera, now_ms, time_ds));
             let mut updated_sig = cur_frame_sig;
             updated_sig.atlas_rev = self.mega_atlas.revision();
             updated_sig.maptext_rev = rendered_maptext_rev;
             self.last_frame_sig = Some(updated_sig);
-            self.last_dmi_frame_hash = dmi_frame_hash;
+            self.last_dmi_frame_hash = final_dmi_frame_hash;
             self.last_dynamic_anim_hash = final_dynamic_anim_hash;
         } else {
             self.last_frame_sig = None;
@@ -10789,6 +10806,29 @@ fn anim_mix_filter(h: &mut u64, f: &AppearanceFilter, world_time: f64) {
     anim_mix_transform(h, sf.transform);
 }
 
+enum DmiTimelineAccess<'a> {
+    ReadOnly(&'a DmiTimelineTracker),
+    Mutable(&'a mut DmiTimelineTracker),
+}
+
+impl DmiTimelineAccess<'_> {
+    #[inline]
+    fn reborrow(&mut self) -> DmiTimelineAccess<'_> {
+        match self {
+            DmiTimelineAccess::ReadOnly(t) => DmiTimelineAccess::ReadOnly(t),
+            DmiTimelineAccess::Mutable(t) => DmiTimelineAccess::Mutable(t),
+        }
+    }
+
+    #[inline]
+    fn elapsed_ds(&mut self, atom_id: u64, icon: &str, state: &str, now_ds: f64) -> Option<f64> {
+        match self {
+            DmiTimelineAccess::ReadOnly(t) => t.peek_elapsed_ds(atom_id, icon, state, now_ds),
+            DmiTimelineAccess::Mutable(t) => Some(t.elapsed_ds(atom_id, icon, state, now_ds)),
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn hash_dynamic_app_tree(
     h: &mut u64,
@@ -10799,7 +10839,7 @@ fn hash_dynamic_app_tree(
     anim: &AnimationState,
     icon_to_sheet: &HashMap<String, usize>,
     resolved_sheets: &[ResolvedSheet],
-    mut dmi_timelines: Option<&mut DmiTimelineTracker>,
+    mut dmi_timelines: Option<DmiTimelineAccess<'_>>,
     camera: &CameraFollow,
     now_ms: f64,
     time_ds: f64,
@@ -10843,8 +10883,8 @@ fn hash_dynamic_app_tree(
             let moving = entry.has_movement_states && is_world && camera.is_atom_moving(atom_id, now_ms);
             if let Some(st) = lookup_state(&entry.meta, eff_state, moving) {
                 if st.loop_count > 0 {
-                    let timelines = dmi_timelines.as_deref_mut()?;
-                    let elapsed = timelines.elapsed_ds(atom_id, eff_icon, eff_state, time_ds);
+                    let timelines = dmi_timelines.as_mut()?;
+                    let elapsed = timelines.elapsed_ds(atom_id, eff_icon, eff_state, time_ds)?;
                     let fi = select_frame_index_with_loop(st, time_ds, Some(elapsed)) as u64;
                     anim_mix_u64(h, (st.first_frame as u64).rotate_left(20) ^ fi);
                 } else if st.frames > 1 || entry.has_movement_states {
@@ -10869,7 +10909,7 @@ fn hash_dynamic_app_tree(
                 anim,
                 icon_to_sheet,
                 resolved_sheets,
-                dmi_timelines.as_deref_mut(),
+                dmi_timelines.as_mut().map(DmiTimelineAccess::reborrow),
                 camera,
                 now_ms,
                 time_ds,
@@ -10889,7 +10929,7 @@ fn hash_dynamic_app_tree(
                 anim,
                 icon_to_sheet,
                 resolved_sheets,
-                dmi_timelines.as_deref_mut(),
+                dmi_timelines.as_mut().map(DmiTimelineAccess::reborrow),
                 camera,
                 now_ms,
                 time_ds,
@@ -10908,7 +10948,7 @@ fn hash_dynamic_anim_state_impl(
     dynamic_atoms: &[DynamicAtomEntry],
     icon_to_sheet: &HashMap<String, usize>,
     resolved_sheets: &[ResolvedSheet],
-    mut dmi_timelines: Option<&mut DmiTimelineTracker>,
+    mut dmi_timelines: Option<DmiTimelineAccess<'_>>,
     camera: &CameraFollow,
     now_ms: f64,
     time_ds: f64,
@@ -10991,7 +11031,7 @@ fn hash_dynamic_anim_state_impl(
             anim,
             icon_to_sheet,
             resolved_sheets,
-            dmi_timelines.as_deref_mut(),
+            dmi_timelines.as_mut().map(DmiTimelineAccess::reborrow),
             camera,
             now_ms,
             time_ds,
@@ -11001,14 +11041,17 @@ fn hash_dynamic_anim_state_impl(
     Some(h)
 }
 
-/// Side-effect-free DMI frame hash matching [`hash_prepared_dmi_frames`] bit-for-bit when no
-/// finite-loop (`loop > 0`) DMI sprites are present. Returns `None` if any sprite requires
-/// advancing a finite-loop timeline in `DmiTimelineTracker`.
+/// Side-effect-free DMI frame hash matching [`hash_prepared_dmi_frames`] bit-for-bit.
+/// Uses [`DmiTimelineTracker::peek_elapsed_ds`] for finite-loop (`loop > 0`) DMI sprites,
+/// returning `None` only before a finite-loop sprite's start time has been recorded so
+/// stationary rooms with completed finite-loop sprites still hit `can_skip_present()`.
+#[allow(clippy::too_many_arguments)]
 fn try_hash_prepared_dmi_frames_readonly(
     prepared_dmi_anim_indices: &[usize],
     prepared_static_ops: &[PreparedStaticOp],
     icon_to_sheet: &HashMap<String, usize>,
     resolved_sheets: &[ResolvedSheet],
+    dmi_timelines: &DmiTimelineTracker,
     camera: &CameraFollow,
     now_ms: f64,
     time_ds: f64,
@@ -11032,22 +11075,24 @@ fn try_hash_prepared_dmi_frames_readonly(
         else {
             continue;
         };
-        if *has_finite_loop {
-            return None;
-        }
+        let elapsed = if *has_finite_loop {
+            Some(dmi_timelines.peek_elapsed_ds(*id, icon, state, time_ds)?)
+        } else {
+            None
+        };
         let moving = *has_movement_state && abs.is_none() && camera.is_atom_moving(*id, now_ms);
         let (state_slot_tag, frame_i) = if !*oversized_sheet && !moving {
             if let Some(anim) = dmi_anim {
                 (
                     anim.first_frame as u64,
-                    anim.frame_index(time_ds, None) as u64,
+                    anim.frame_index(time_ds, elapsed) as u64,
                 )
-            } else if *has_movement_state {
+            } else if *has_movement_state || *has_finite_loop {
                 if let Some(&sheet_idx) = icon_to_sheet.get(icon.as_ref()) {
                     if let Some(st) = lookup_state(&resolved_sheets[sheet_idx].meta, state, false) {
                         (
                             st.first_frame as u64,
-                            select_frame_index_with_loop(st, time_ds, None) as u64,
+                            select_frame_index_with_loop(st, time_ds, elapsed) as u64,
                         )
                     } else {
                         (u64::MAX, 0)
@@ -11065,7 +11110,7 @@ fn try_hash_prepared_dmi_frames_readonly(
             } else if let Some(st) = lookup_state(meta, state, moving) {
                 (
                     st.first_frame as u64,
-                    select_frame_index_with_loop(st, time_ds, None) as u64,
+                    select_frame_index_with_loop(st, time_ds, elapsed) as u64,
                 )
             } else {
                 (u64::MAX, 0)
@@ -13681,6 +13726,251 @@ mod tests {
     }
 
     #[test]
+    fn can_skip_present_succeeds_on_finished_finite_loop_dmi_and_readonly_hash() {
+        // 1. Pure CPU unit test verifying read-only hashing works for a started/finished `loop = 1` DMI
+        //    even on headless CI machines without a GPU adapter.
+        let mut states = HashMap::new();
+        states.insert(
+            "door_open".to_string(),
+            crate::scene::DmiState {
+                name: "door_open".to_string(),
+                dirs: 1,
+                frames: 2,
+                delays: vec![3.0, 3.0],
+                loop_count: 1,
+                rewind: false,
+                movement: false,
+                first_frame: 0,
+            },
+        );
+        let meta = crate::scene::DmiMetadata {
+            version: "4.0".to_string(),
+            width: 32,
+            height: 32,
+            states,
+            total_frames: 2,
+        };
+        let dummy_region = AtlasRegion {
+            layer: 0,
+            x: 0,
+            y: 0,
+            width: 64,
+            height: 32,
+            u0: 0.0,
+            v0: 0.0,
+            u1: 1.0,
+            v1: 1.0,
+        };
+        let mut icon_to_sheet = HashMap::new();
+        icon_to_sheet.insert("icons/obj/door.dmi".to_string(), 0);
+        let resolved_sheets = vec![ResolvedSheet {
+            serial: 1,
+            width: 64,
+            height: 32,
+            meta: meta.clone(),
+            region: dummy_region,
+            region_gen: 1,
+            sliced: false,
+            has_movement_states: false,
+        }];
+        let prepared_ops = vec![PreparedStaticOp {
+            plane: 0,
+            sort_key: OpSortKey {
+                plane: 0,
+                layer: 2.0,
+                stack_seq: 1,
+                sub: 0.0,
+                screen: false,
+                side_y: None,
+                side_row: None,
+                seq: 1,
+            },
+            overlap_key: SideMapOverlapKey {
+                plane: 0,
+                layer: 2.0,
+                screen: false,
+                side_y: None,
+                side_phys_y: None,
+                vis_x: 320.0,
+                vis_y: 320.0,
+            },
+            kind: PreparedStaticKind::Sprite {
+                cached_op_idx: 0,
+                id: 42,
+                icon: Arc::from("icons/obj/door.dmi"),
+                state: Arc::from("door_open"),
+                dir: 2,
+                tx: 10,
+                ty: 10,
+                px: 0.0,
+                py: 0.0,
+                abs: None,
+                affine_abcd: [1.0, 0.0, 0.0, 1.0],
+                affine_cf: [0.0, 0.0],
+                tint_rgba: 0xFFFF_FFFF,
+                color_matrix: None,
+                atlas_layer: 0,
+                atlas_gen: 1,
+                static_uv: [0.0, 0.0, 0.5, 1.0],
+                size: [32.0, 32.0],
+                alpha_bits: 1.0f32.to_bits(),
+                blend_bucket: 0,
+                group: None,
+                target: None,
+                dmi_anim: None,
+                has_movement_state: false,
+                has_finite_loop: true,
+                oversized_sheet: false,
+            },
+        }];
+        let indices = [0usize];
+        let mut cam = CameraFollow::new(false);
+        let mut timelines = DmiTimelineTracker::new();
+
+        // Before first frame initializes timeline: read-only returns None.
+        assert_eq!(
+            try_hash_prepared_dmi_frames_readonly(
+                &indices,
+                &prepared_ops,
+                &icon_to_sheet,
+                &resolved_sheets,
+                &timelines,
+                &cam,
+                100.0,
+                1.0,
+            ),
+            None
+        );
+
+        // First render records start at time_ds = 1.0 (frame 0).
+        timelines.begin_frame();
+        let h_start = hash_prepared_dmi_frames(
+            &indices,
+            &prepared_ops,
+            &icon_to_sheet,
+            &resolved_sheets,
+            &mut timelines,
+            &cam,
+            100.0,
+            1.0,
+        );
+        timelines.end_frame_prune();
+
+        // Still frame 0 at time_ds = 2.5 -> read-only matches h_start!
+        assert_eq!(
+            try_hash_prepared_dmi_frames_readonly(
+                &indices,
+                &prepared_ops,
+                &icon_to_sheet,
+                &resolved_sheets,
+                &timelines,
+                &cam,
+                250.0,
+                2.5,
+            ),
+            Some(h_start)
+        );
+        // After finite loop completes (elapsed >= 6.0 -> permanently frame 1):
+        let h_done = hash_prepared_dmi_frames(
+            &indices,
+            &prepared_ops,
+            &icon_to_sheet,
+            &resolved_sheets,
+            &mut timelines,
+            &cam,
+            1000.0,
+            10.0,
+        );
+        assert_ne!(h_done, h_start);
+        assert_eq!(
+            try_hash_prepared_dmi_frames_readonly(
+                &indices,
+                &prepared_ops,
+                &icon_to_sheet,
+                &resolved_sheets,
+                &timelines,
+                &cam,
+                5000.0,
+                50.0,
+            ),
+            Some(h_done),
+            "finished loop=1 DMI must hash stably read-only so can_skip_present() succeeds"
+        );
+
+        // 2. End-to-end GPU compositor check when a headless GPU adapter is available.
+        let Ok(gpu) = crate::render::GpuContext::initialize_headless() else {
+            return;
+        };
+        let mut comp = WgpuCompositor::new(&gpu.device, &gpu.queue, 160, 160);
+        let assets = AssetManager::new(16);
+        let mut rgba = vec![0u8; 64 * 32 * 4];
+        for y in 0..32usize {
+            for x in 0..32usize {
+                let off0 = (y * 64 + x) * 4;
+                rgba[off0..off0 + 4].copy_from_slice(&[200, 50, 50, 255]);
+                let off1 = (y * 64 + (x + 32)) * 4;
+                rgba[off1..off1 + 4].copy_from_slice(&[50, 200, 50, 255]);
+            }
+        }
+        assets.insert_sheet(crate::scene::DecodedSpriteSheet {
+            path: "icons/obj/door.dmi".to_string(),
+            width: 64,
+            height: 32,
+            rgba,
+            meta,
+        });
+        let view = make_test_view(
+            10,
+            10,
+            vec![AtomRow {
+                id: 42,
+                x: 10,
+                y: 10,
+                rank: 0,
+                name: "door".into(),
+                app: Arc::new(App {
+                    i: Some("icons/obj/door.dmi".into()),
+                    s: Some("door_open".into()),
+                    p: Some(0),
+                    l: Some(2.0),
+                    ..Default::default()
+                }),
+                glide: None,
+                loc: None,
+                anchor_x: None,
+                anchor_y: None,
+                loc_mouse: None,
+                loc_plane: None,
+            }],
+            Vec::new(),
+        );
+        let mut settings = RenderSettings::default();
+        settings.fog_of_war = false;
+        settings.radiance_cascades = false;
+        settings.smooth_camera = false;
+        let extras = SceneExtras::default();
+        let dpi = DpiScale::new(1.0);
+
+        // Initial render at t=1.0 ds (frame 0).
+        let _ = render_and_readback_rgba(&gpu, &mut comp, &view, 1, &mut cam, &assets, &settings, 100.0, 1.0);
+        assert!(
+            comp.can_skip_present(&cam, &assets, &settings, &extras, 250.0, 2.5, dpi),
+            "started loop=1 DMI should skip redundant presents within frame 0"
+        );
+        // Frame 1 starts at elapsed=3.0 (time_ds=4.0): must wake!
+        assert!(
+            !comp.can_skip_present(&cam, &assets, &settings, &extras, 450.0, 4.5, dpi),
+            "loop=1 DMI must wake when advancing to frame 1"
+        );
+        // Render final frame at time_ds=10.0 (elapsed=9.0 >= total 6.0 -> completed!).
+        let _ = render_and_readback_rgba(&gpu, &mut comp, &view, 1, &mut cam, &assets, &settings, 1000.0, 10.0);
+        assert!(
+            comp.can_skip_present(&cam, &assets, &settings, &extras, 5000.0, 50.0, dpi),
+            "finished loop=1 DMI must allow can_skip_present() on stationary rooms"
+        );
+    }
+
+    #[test]
     fn can_skip_present_engages_after_finite_animate_track_settles() {
         let Ok(gpu) = crate::render::GpuContext::initialize_headless() else {
             return;
@@ -14442,13 +14732,28 @@ mod tests {
         assert!(should_use_half_res_drop_shadow(None, 1920, 1080, 4.0, 0));
         assert!(!should_use_half_res_drop_shadow(None, 1920, 1080, 1.0, 0));
 
-        // Large scissored dilated targets route to half-res; small sprite groups stay crisp full-res.
+        // Large scissored dilated or soft (`size >= 4.0`) targets route to half-res;
+        // small sprite groups stay crisp full-res.
         assert!(should_use_half_res_drop_shadow(
             Some([0, 0, 800, 600]),
             1920,
             1080,
             1.0,
             8
+        ));
+        assert!(should_use_half_res_drop_shadow(
+            Some([0, 0, 640, 512]),
+            1920,
+            1080,
+            4.0,
+            0
+        ));
+        assert!(!should_use_half_res_drop_shadow(
+            Some([0, 0, 640, 512]),
+            1920,
+            1080,
+            3.0,
+            0
         ));
         assert!(!should_use_half_res_drop_shadow(
             Some([100, 100, 64, 64]),
@@ -14457,6 +14762,12 @@ mod tests {
             2.0,
             4
         ));
+
+        // Full-plane blur (`scissor.is_none() && size >= 2.0`) routes to half-res.
+        assert!(should_use_half_res_blur(None, 2.0));
+        assert!(should_use_half_res_blur(None, 6.0));
+        assert!(!should_use_half_res_blur(None, 1.5));
+        assert!(!should_use_half_res_blur(Some([0, 0, 800, 600]), 4.0));
     }
 
     #[test]

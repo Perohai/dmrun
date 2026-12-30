@@ -402,6 +402,226 @@ fn parse_smf(bytes: &[u8]) -> Result<ParsedMidi, String> {
     })
 }
 
+/// Fast header + event scan that estimates the musical duration (in seconds) of a Standard
+/// MIDI File without synthesizing any audio samples (< 1 ms, negligible allocation).
+///
+/// Applies the same `MAX_PRESERVED_EOT_TAIL_SECS` trimming and `MAX_MIDI_DURATION_SECS` cap
+/// as [`decode_midi_pcm`], returning `None` for invalid, truncated, or noteless files.
+pub fn estimate_midi_duration_secs(bytes: &[u8]) -> Option<f32> {
+    let data = unwrap_midi_slice(bytes)?;
+    let header_len = u32::from_be_bytes([data[4], data[5], data[6], data[7]]) as usize;
+    let format = u16::from_be_bytes([data[8], data[9]]);
+    if format > 2 {
+        return None;
+    }
+    let declared_tracks = u16::from_be_bytes([data[10], data[11]]) as usize;
+    if declared_tracks == 0 {
+        return None;
+    }
+    let raw_div = u16::from_be_bytes([data[12], data[13]]);
+    let division = if (raw_div & 0x8000) == 0 {
+        if raw_div == 0 {
+            return None;
+        }
+        TimeDivision::TicksPerQuarter(f64::from(raw_div))
+    } else {
+        let neg_fps = (raw_div >> 8) as i8;
+        let fps = match -i32::from(neg_fps) {
+            29 => 29.97,
+            n if n > 0 => f64::from(n),
+            _ => 25.0,
+        };
+        let tpf = f64::from((raw_div & 0x00FF).max(1));
+        TimeDivision::SmpteTicksPerSec(fps * tpf)
+    };
+
+    let mut cursor = 8usize + header_len;
+    let mut parsed_tracks = 0usize;
+    let mut event_count = 0usize;
+    let mut tempos: Vec<(u64, u32, u32)> = Vec::new();
+    let mut has_any_note = false;
+    let mut last_musical_tick: u64 = 0;
+    let mut eot_tick: u64 = 0;
+    let mut seq_base_tick: u64 = 0;
+
+    while cursor + 8 <= data.len() && parsed_tracks < MAX_MIDI_TRACKS {
+        let chunk_id = &data[cursor..cursor + 4];
+        let chunk_len = u32::from_be_bytes([
+            data[cursor + 4],
+            data[cursor + 5],
+            data[cursor + 6],
+            data[cursor + 7],
+        ]) as usize;
+        let chunk_start = cursor + 8;
+        let chunk_end = chunk_start.checked_add(chunk_len)?;
+        if chunk_end > data.len() {
+            return None;
+        }
+        cursor = chunk_end;
+
+        if chunk_id != b"MTrk" {
+            continue;
+        }
+        parsed_tracks += 1;
+
+        let mut pos = chunk_start;
+        let mut tick = if format == 2 { seq_base_tick } else { 0 };
+        let mut running_status: u8 = 0;
+
+        while pos < chunk_end {
+            let delta = read_vlq(data, &mut pos, chunk_end).ok()?;
+            tick = tick.saturating_add(u64::from(delta));
+            if pos >= chunk_end {
+                return None;
+            }
+            let first = data[pos];
+            let status = if first >= 0x80 {
+                pos += 1;
+                if first < 0xF0 {
+                    running_status = first;
+                } else if first < 0xF8 {
+                    running_status = 0;
+                }
+                first
+            } else {
+                if running_status == 0 {
+                    return None;
+                }
+                running_status
+            };
+
+            if status == 0xFF {
+                if pos >= chunk_end {
+                    return None;
+                }
+                let meta_type = data[pos];
+                pos += 1;
+                let meta_len = read_vlq(data, &mut pos, chunk_end).ok()? as usize;
+                let meta_end = pos.checked_add(meta_len).filter(|&e| e <= chunk_end)?;
+                if meta_type == 0x51 && meta_len == 3 {
+                    let us = (u32::from(data[pos]) << 16)
+                        | (u32::from(data[pos + 1]) << 8)
+                        | u32::from(data[pos + 2]);
+                    if us > 0 && event_count < MAX_MIDI_EVENTS {
+                        tempos.push((tick, event_count as u32, us.clamp(10_000, 10_000_000)));
+                        event_count += 1;
+                    }
+                } else if meta_type == 0x2F {
+                    eot_tick = eot_tick.max(tick);
+                    break;
+                }
+                pos = meta_end;
+                continue;
+            }
+
+            if status == 0xF0 || status == 0xF7 {
+                let sysex_len = read_vlq(data, &mut pos, chunk_end).ok()? as usize;
+                pos = pos.checked_add(sysex_len).filter(|&e| e <= chunk_end)?;
+                continue;
+            }
+
+            if status >= 0xF0 {
+                let skip = match status {
+                    0xF1 | 0xF3 => 1usize,
+                    0xF2 => 2usize,
+                    _ => 0usize,
+                };
+                if pos + skip > chunk_end {
+                    return None;
+                }
+                pos += skip;
+                continue;
+            }
+
+            let hi = status & 0xF0;
+            let data_bytes = if matches!(hi, 0xC0 | 0xD0) { 1usize } else { 2usize };
+            if pos + data_bytes > chunk_end {
+                return None;
+            }
+            let d1 = data[pos] & 0x7F;
+            let d2 = if data_bytes == 2 {
+                data[pos + 1] & 0x7F
+            } else {
+                0
+            };
+            pos += data_bytes;
+
+            if event_count < MAX_MIDI_EVENTS {
+                match hi {
+                    0x80 => {
+                        last_musical_tick = last_musical_tick.max(tick);
+                        event_count += 1;
+                    }
+                    0x90 => {
+                        if d2 > 0 {
+                            has_any_note = true;
+                        }
+                        last_musical_tick = last_musical_tick.max(tick);
+                        event_count += 1;
+                    }
+                    0xB0 => {
+                        if matches!(d1, 64 | 120 | 123) {
+                            last_musical_tick = last_musical_tick.max(tick);
+                        }
+                        event_count += 1;
+                    }
+                    0xC0 | 0xE0 => {
+                        event_count += 1;
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        eot_tick = eot_tick.max(tick);
+        if format == 2 {
+            seq_base_tick = tick;
+        }
+    }
+
+    if parsed_tracks == 0 || !has_any_note {
+        return None;
+    }
+
+    tempos.sort_unstable_by_key(|&(t, ord, _)| (t, ord));
+    let ticks_to_secs = |dt: u64, tempo_us: f64| -> f64 {
+        match division {
+            TimeDivision::TicksPerQuarter(tpqn) => (dt as f64) * tempo_us / (1_000_000.0 * tpqn),
+            TimeDivision::SmpteTicksPerSec(tps) => (dt as f64) / tps,
+        }
+    };
+
+    let tick_to_secs = |target_tick: u64| -> f64 {
+        let mut cur_tick = 0u64;
+        let mut cur_tempo_us = 500_000.0_f64;
+        let mut secs = 0.0_f64;
+        for &(t, _, us) in &tempos {
+            if t >= target_tick {
+                break;
+            }
+            secs += ticks_to_secs(t.saturating_sub(cur_tick), cur_tempo_us);
+            cur_tick = t;
+            cur_tempo_us = f64::from(us);
+            if secs >= MAX_MIDI_DURATION_SECS {
+                return MAX_MIDI_DURATION_SECS;
+            }
+        }
+        secs += ticks_to_secs(target_tick.saturating_sub(cur_tick), cur_tempo_us);
+        secs.min(MAX_MIDI_DURATION_SECS)
+    };
+
+    let last_musical_secs = tick_to_secs(last_musical_tick);
+    let eot_secs = tick_to_secs(eot_tick);
+    let end_secs = if eot_secs > last_musical_secs
+        && eot_secs - last_musical_secs <= MAX_PRESERVED_EOT_TAIL_SECS
+    {
+        eot_secs
+    } else {
+        last_musical_secs
+    };
+    Some(end_secs.clamp(0.0, MAX_MIDI_DURATION_SECS) as f32)
+}
+
 // ── General MIDI Timbre Bank ─────────────────────────────────────────────────
 
 #[derive(Debug, Clone, Copy)]
@@ -1020,11 +1240,14 @@ struct ChannelState {
     bend_range: f32, // semitones
     rpn_msb: u8,
     rpn_lsb: u8,
+    /// Precomputed `gain() * cos(pan_angle)` and `gain() * sin(pan_angle)`.
+    gain_l: f32,
+    gain_r: f32,
 }
 
 impl Default for ChannelState {
     fn default() -> Self {
-        Self {
+        let mut s = Self {
             program: 0,
             volume: 100,
             expression: 127,
@@ -1035,26 +1258,27 @@ impl Default for ChannelState {
             bend_range: 2.0,
             rpn_msb: 127,
             rpn_lsb: 127,
-        }
+            gain_l: 0.0,
+            gain_r: 0.0,
+        };
+        s.recompute_gains();
+        s
     }
 }
 
 impl ChannelState {
     #[inline]
-    fn gain(&self) -> f32 {
-        (f32::from(self.volume) / 127.0) * (f32::from(self.expression) / 127.0)
-    }
-
-    #[inline]
-    fn pan_gains(&self) -> (f32, f32) {
+    fn recompute_gains(&mut self) {
+        let gain = (f32::from(self.volume) / 127.0) * (f32::from(self.expression) / 127.0);
         let norm = if self.pan <= 64 {
             f32::from(self.pan) / 128.0
         } else {
             0.5 + f32::from(self.pan - 64) / 126.0
         }
         .clamp(0.0, 1.0);
-        let angle = norm * FRAC_PI_2;
-        (angle.cos(), angle.sin())
+        let (pr, pl) = (norm * FRAC_PI_2).sin_cos();
+        self.gain_l = gain * pl;
+        self.gain_r = gain * pr;
     }
 }
 
@@ -1110,13 +1334,28 @@ struct Voice {
     stage: EnvStage,
     sustained: bool,
     env: f32,
+    attack_step: f32,
+    decay_step: f32,
     release_mul: f32,
     hold_decay_mul: f32,
+    bright_decay_val: f32,
+    bright_decay_mul: f32,
+    noise_env: f32,
+    noise_decay_mul: f32,
+    drum_pitch_env: f32,
+    drum_pitch_mul: f32,
+    drum_body_env: f32,
+    drum_body_mul: f32,
     age_secs: f32,
 
     phase: f32,
     phase2: f32,
     inharmonic_phases: [f32; 4],
+    base_freq_hz: f32,
+    base_phase_inc: f32,
+    base_phase2_inc: f32,
+    detune_ratio: f32,
+    pitch_modulated: bool,
     freq_hz: f32,
     phase_inc: f32,
     phase2_inc: f32,
@@ -1128,12 +1367,26 @@ struct Voice {
 
 impl Voice {
     fn new_melodic(ch: u8, note: u8, velocity: u8, patch: GmPatch, sr: f32) -> Self {
-        let freq_hz = 440.0 * 2.0_f32.powf((f32::from(note) - 69.0) / 12.0);
+        let base_freq_hz = (440.0 * 2.0_f32.powf((f32::from(note) - 69.0) / 12.0))
+            .clamp(16.0, sr * 0.46);
         let vel_gain = (f32::from(velocity) / 127.0).powf(1.25);
+        let dt = 1.0 / sr;
+        let attack_step = dt / patch.attack.max(0.002);
+        let decay_step = (1.0 - patch.sustain) * (dt / patch.decay.max(0.005));
         let release_samples = (patch.release * sr).max(1.0);
         let release_mul = SILENCE_THRESHOLD.powf(1.0 / release_samples);
         let hold_decay_mul = if patch.hold_decay > 0.0 {
             (-patch.hold_decay / sr).exp()
+        } else {
+            1.0
+        };
+        let bright_decay_mul = if patch.bright_decay > 0.0 {
+            (-patch.bright_decay / sr).exp()
+        } else {
+            1.0
+        };
+        let noise_decay_mul = if patch.noise_decay > 0.0 {
+            (-1.0 / (patch.noise_decay * sr)).exp()
         } else {
             1.0
         };
@@ -1143,6 +1396,8 @@ impl Voice {
         } else {
             1.0
         };
+        let base_phase_inc = TAU * base_freq_hz / sr;
+        let base_phase2_inc = TAU * (base_freq_hz * detune_ratio).min(sr * 0.46) / sr;
         Self {
             ch,
             note,
@@ -1153,15 +1408,30 @@ impl Voice {
             stage: EnvStage::Attack,
             sustained: false,
             env: 0.0,
+            attack_step,
+            decay_step,
             release_mul,
             hold_decay_mul,
+            bright_decay_val: 1.0,
+            bright_decay_mul,
+            noise_env: 1.0,
+            noise_decay_mul,
+            drum_pitch_env: 1.0,
+            drum_pitch_mul: 1.0,
+            drum_body_env: 1.0,
+            drum_body_mul: 1.0,
             age_secs: 0.0,
             phase: 0.0,
             phase2: 0.0,
             inharmonic_phases: [0.0; 4],
-            freq_hz,
-            phase_inc: TAU * freq_hz / sr,
-            phase2_inc: TAU * freq_hz * detune_ratio / sr,
+            base_freq_hz,
+            base_phase_inc,
+            base_phase2_inc,
+            detune_ratio,
+            pitch_modulated: false,
+            freq_hz: base_freq_hz,
+            phase_inc: base_phase_inc,
+            phase2_inc: base_phase2_inc,
             noise_lp: 0.0,
             noise_hp_prev: 0.0,
             alive: true,
@@ -1179,6 +1449,12 @@ impl Voice {
             DrumKind::Tom(_) => 0.22,
             DrumKind::Ping(_) => 0.16,
         };
+        let (drum_pitch_mul, drum_body_mul) = match kind {
+            DrumKind::Kick => ((-28.0 / sr).exp(), 1.0),
+            DrumKind::Snare => ((-40.0 / sr).exp(), (-22.0 / sr).exp()),
+            DrumKind::Tom(_) => ((-18.0 / sr).exp(), 1.0),
+            _ => (1.0, 1.0),
+        };
         let vel_gain = (f32::from(velocity) / 127.0).powf(1.2);
         let release_mul = SILENCE_THRESHOLD.powf(1.0 / (dur * sr).max(1.0));
         Self {
@@ -1191,12 +1467,27 @@ impl Voice {
             stage: EnvStage::Release,
             sustained: false,
             env: 1.0,
+            attack_step: 0.0,
+            decay_step: 0.0,
             release_mul,
             hold_decay_mul: 1.0,
+            bright_decay_val: 1.0,
+            bright_decay_mul: 1.0,
+            noise_env: 1.0,
+            noise_decay_mul: 1.0,
+            drum_pitch_env: 1.0,
+            drum_pitch_mul,
+            drum_body_env: 1.0,
+            drum_body_mul,
             age_secs: 0.0,
             phase: 0.0,
             phase2: 0.0,
             inharmonic_phases: [0.0; 4],
+            base_freq_hz: 150.0,
+            base_phase_inc: 0.0,
+            base_phase2_inc: 0.0,
+            detune_ratio: 1.0,
+            pitch_modulated: false,
             freq_hz: 150.0,
             phase_inc: 0.0,
             phase2_inc: 0.0,
@@ -1235,13 +1526,27 @@ impl Voice {
         } else {
             0.0
         };
+        if bend_st == 0.0 && vib_cents == 0.0 {
+            if self.pitch_modulated {
+                self.freq_hz = self.base_freq_hz;
+                self.phase_inc = self.base_phase_inc;
+                self.phase2_inc = self.base_phase2_inc;
+                self.pitch_modulated = false;
+            }
+            return;
+        }
         let semitones = (f32::from(self.note) - 69.0) + bend_st + vib_cents / 100.0;
         self.freq_hz = (440.0 * 2.0_f32.powf(semitones / 12.0)).clamp(16.0, sr * 0.46);
         self.phase_inc = TAU * self.freq_hz / sr;
         if self.patch.detune_mix > 0.0 {
-            let detune_ratio = 2.0_f32.powf(self.patch.detune_cents / 1200.0);
-            self.phase2_inc = TAU * (self.freq_hz * detune_ratio).min(sr * 0.46) / sr;
+            self.phase2_inc = TAU * (self.freq_hz * self.detune_ratio).min(sr * 0.46) / sr;
         }
+        self.pitch_modulated = true;
+    }
+
+    #[inline]
+    fn wrap_phase(p: f32) -> f32 {
+        if p >= TAU { p - TAU } else { p }
     }
 
     #[inline]
@@ -1260,39 +1565,44 @@ impl Voice {
         // High-pass noise for metallic hats/snare sizzle
         let hp_noise = noise - self.noise_hp_prev;
         self.noise_hp_prev = noise * 0.85;
+        let tau_over_sr = TAU / sr;
 
         let raw = match kind {
             DrumKind::Kick => {
-                let f = 48.0 + 120.0 * (-t * 28.0).exp();
-                self.phase = (self.phase + TAU * f / sr) % TAU;
+                let f = 48.0 + 120.0 * self.drum_pitch_env;
+                self.drum_pitch_env *= self.drum_pitch_mul;
+                self.phase = Self::wrap_phase(self.phase + f * tau_over_sr);
                 let click = if t < 0.006 { noise * 0.25 } else { 0.0 };
                 (self.phase.sin() * 1.15 + click) * self.env
             }
             DrumKind::Snare => {
-                let f = 185.0 + 45.0 * (-t * 40.0).exp();
-                self.phase = (self.phase + TAU * f / sr) % TAU;
-                let body = self.phase.sin() * (-t * 22.0).exp() * 0.65;
+                let f = 185.0 + 45.0 * self.drum_pitch_env;
+                self.drum_pitch_env *= self.drum_pitch_mul;
+                self.phase = Self::wrap_phase(self.phase + f * tau_over_sr);
+                let body = self.phase.sin() * self.drum_body_env * 0.65;
+                self.drum_body_env *= self.drum_body_mul;
                 let wires = hp_noise * 0.55 * self.env;
                 body + wires
             }
             DrumKind::ClosedHat => hp_noise * 0.45 * self.env,
             DrumKind::OpenHat => {
-                self.phase = (self.phase + TAU * 6_100.0 / sr) % TAU;
+                self.phase = Self::wrap_phase(self.phase + 6_100.0 * tau_over_sr);
                 (hp_noise * 0.38 + self.phase.sin() * 0.10) * self.env
             }
             DrumKind::Cymbal => {
-                self.phase = (self.phase + TAU * 5_200.0 / sr) % TAU;
-                self.phase2 = (self.phase2 + TAU * 7_830.0 / sr) % TAU;
+                self.phase = Self::wrap_phase(self.phase + 5_200.0 * tau_over_sr);
+                self.phase2 = Self::wrap_phase(self.phase2 + 7_830.0 * tau_over_sr);
                 (hp_noise * 0.34 + (self.phase.sin() + self.phase2.sin()) * 0.08) * self.env
             }
             DrumKind::Tom(base_hz) => {
-                let f = base_hz * (0.78 + 0.52 * (-t * 18.0).exp());
-                self.phase = (self.phase + TAU * f / sr) % TAU;
+                let f = base_hz * (0.78 + 0.52 * self.drum_pitch_env);
+                self.drum_pitch_env *= self.drum_pitch_mul;
+                self.phase = Self::wrap_phase(self.phase + f * tau_over_sr);
                 self.phase.sin() * self.env
             }
             DrumKind::Ping(hz) => {
-                self.phase = (self.phase + TAU * hz / sr) % TAU;
-                self.phase2 = (self.phase2 + TAU * (hz * 1.503).min(sr * 0.45) / sr) % TAU;
+                self.phase = Self::wrap_phase(self.phase + hz * tau_over_sr);
+                self.phase2 = Self::wrap_phase(self.phase2 + (hz * 1.503).min(sr * 0.45) * tau_over_sr);
                 (self.phase.sin() * 0.7 + self.phase2.sin() * 0.3) * self.env
             }
         };
@@ -1302,18 +1612,16 @@ impl Voice {
     #[inline]
     fn sample_melodic(&mut self, dt: f32, sr: f32, nyquist_limit: f32, noise: f32) -> f32 {
         // Advance ADSR envelope
-        let attack_step = dt / self.patch.attack.max(0.002);
-        let decay_step = dt / self.patch.decay.max(0.005);
         match self.stage {
             EnvStage::Attack => {
-                self.env += attack_step;
+                self.env += self.attack_step;
                 if self.env >= 1.0 {
                     self.env = 1.0;
                     self.stage = EnvStage::Decay;
                 }
             }
             EnvStage::Decay => {
-                self.env -= (1.0 - self.patch.sustain) * decay_step;
+                self.env -= self.decay_step;
                 if self.env <= self.patch.sustain {
                     self.env = self.patch.sustain;
                     self.stage = EnvStage::Sustain;
@@ -1345,22 +1653,19 @@ impl Voice {
         } else {
             1.0
         };
-        let bright_decay_step = if self.patch.bright_decay > 0.0 {
-            (-self.patch.bright_decay * t).exp()
-        } else {
-            1.0
-        };
+        let bright_decay_step = self.bright_decay_val;
+        self.bright_decay_val *= self.bright_decay_mul;
 
         // Synthesize band-limited additive waveform
         let mut sig = 0.0f32;
         if self.patch.inharmonic_count > 0 {
+            let tau_over_sr = TAU / sr;
             let mut b_pow = 1.0f32;
             for i in 0..self.patch.inharmonic_count {
                 let (ratio, amp) = self.patch.inharmonic[i];
                 let pf = self.freq_hz * ratio;
                 if pf < nyquist_limit {
-                    let inc = TAU * pf / sr;
-                    let p = (self.inharmonic_phases[i] + inc) % TAU;
+                    let p = Self::wrap_phase(self.inharmonic_phases[i] + pf * tau_over_sr);
                     self.inharmonic_phases[i] = p;
                     let aa = ((nyquist_limit - pf) / (nyquist_limit * 0.12)).clamp(0.0, 1.0);
                     sig += p.sin() * amp * b_pow * aa;
@@ -1368,10 +1673,7 @@ impl Voice {
                 b_pow *= bright_decay_step;
             }
         } else {
-            self.phase += self.phase_inc;
-            if self.phase >= TAU {
-                self.phase -= TAU;
-            }
+            self.phase = Self::wrap_phase(self.phase + self.phase_inc);
             // Exact Chebyshev recurrence: s_k = 2 * cos(p) * s_{k-1} - s_{k-2}
             let (s1, c1) = self.phase.sin_cos();
             let two_c1 = 2.0 * c1;
@@ -1409,10 +1711,7 @@ impl Voice {
 
             // Optional detuned second voice (musette accordion, string ensemble, synth pad)
             if self.patch.detune_mix > 0.0 {
-                self.phase2 += self.phase2_inc;
-                if self.phase2 >= TAU {
-                    self.phase2 -= TAU;
-                }
+                self.phase2 = Self::wrap_phase(self.phase2 + self.phase2_inc);
                 let (d1, dc1) = self.phase2.sin_cos();
                 let d2 = 2.0 * dc1 * d1;
                 let d3 = 2.0 * dc1 * d2 - d1;
@@ -1431,11 +1730,8 @@ impl Voice {
 
         // Subtle acoustic noise transient (breath chiff / bow rosin / wooden mallet strike)
         if self.patch.noise_level > 0.0 {
-            let n_env = if self.patch.noise_decay > 0.0 {
-                (-t / self.patch.noise_decay).exp()
-            } else {
-                1.0
-            };
+            let n_env = self.noise_env;
+            self.noise_env *= self.noise_decay_mul;
             if n_env > 0.01 {
                 // Soft 1-pole low-pass so breath/bow stays airy rather than harsh hiss
                 self.noise_lp += 0.22 * (noise - self.noise_lp);
@@ -1596,9 +1892,18 @@ pub fn decode_midi_pcm(bytes: &[u8], sample_rate: u32) -> Result<DecodedMidiPcm,
                                 c.bend_range = f32::from(value.clamp(1, 24));
                             }
                         }
-                        7 => c.volume = value,
-                        10 => c.pan = value,
-                        11 => c.expression = value,
+                        7 => {
+                            c.volume = value;
+                            c.recompute_gains();
+                        }
+                        10 => {
+                            c.pan = value;
+                            c.recompute_gains();
+                        }
+                        11 => {
+                            c.expression = value;
+                            c.recompute_gains();
+                        }
                         64 => {
                             let down = value >= 64;
                             let was_down = c.sustain;
@@ -1626,6 +1931,7 @@ pub fn decode_midi_pcm(bytes: &[u8], sample_rate: u32) -> Result<DecodedMidiPcm,
                             c.expression = 127;
                             c.modulation = 0;
                             c.pitch_bend = 0.0;
+                            c.recompute_gains();
                             if c.sustain {
                                 c.sustain = false;
                                 for v in &mut voices {
@@ -1756,10 +2062,9 @@ pub fn decode_midi_pcm(bytes: &[u8], sample_rate: u32) -> Result<DecodedMidiPcm,
                     continue;
                 }
                 let ch_state = &channels[usize::from(v.ch)];
-                let g = s * ch_state.gain() * base_gain;
-                let (pl, pr) = ch_state.pan_gains();
-                sum_l += g * pl;
-                sum_r += g * pr;
+                let scaled = s * base_gain;
+                sum_l += scaled * ch_state.gain_l;
+                sum_r += scaled * ch_state.gain_r;
             }
             samples.push(soft_limit(sum_l));
             samples.push(soft_limit(sum_r));
@@ -2121,5 +2426,43 @@ mod tests {
         });
         assert!(peak > 0.5 && peak <= 1.0, "dense chord peak={peak}");
         assert!(pcm.duration_secs < 0.75, "CC 123 must release chord promptly");
+    }
+
+    #[test]
+    fn estimate_midi_duration_matches_short_trimmed_and_long_songs() {
+        // 1. Short trimmed note with 20s bogus EOT (Format 1, cross-track tempo).
+        let mut t0 = Vec::new();
+        t0.extend_from_slice(&[0x00, 0xFF, 0x51, 0x03, 0x07, 0xA1, 0x20]); // 120 BPM
+        push_vlq(&mut t0, 7680); // 20s bogus EOT
+        t0.extend_from_slice(&[0xFF, 0x2F, 0x00]);
+        let mut t1 = Vec::new();
+        t1.extend_from_slice(&[0x00, 0x90, 69, 100]);
+        push_vlq(&mut t1, 192); // 0.5s note
+        t1.extend_from_slice(&[0x80, 69, 0]);
+        push_vlq(&mut t1, 7488);
+        t1.extend_from_slice(&[0xFF, 0x2F, 0x00]);
+        let short_smf = build_smf(1, 192, &[t0, t1]);
+        let est_short = estimate_midi_duration_secs(&short_smf).expect("valid short MIDI");
+        assert!(
+            (est_short - 0.5).abs() < 0.02,
+            "expected ~0.5s trimmed duration, got {est_short}s"
+        );
+
+        // 2. Long BGM song (12 seconds @ 120 BPM = 4608 ticks @ 192 TPQN).
+        let mut long_trk = Vec::new();
+        long_trk.extend_from_slice(&[0x00, 0x90, 60, 100]);
+        push_vlq(&mut long_trk, 4608);
+        long_trk.extend_from_slice(&[0x80, 60, 0, 0x00, 0xFF, 0x2F, 0x00]);
+        let long_smf = build_smf(0, 192, &[long_trk]);
+        let est_long = estimate_midi_duration_secs(&long_smf).expect("valid long MIDI");
+        assert!(
+            (est_long - 12.0).abs() < 0.05,
+            "expected ~12.0s song duration, got {est_long}s"
+        );
+
+        // 3. Invalid / noteless MIDI returns None.
+        assert!(estimate_midi_duration_secs(b"not midi").is_none());
+        let empty_trk = vec![0x00, 0xFF, 0x2F, 0x00];
+        assert!(estimate_midi_duration_secs(&build_smf(0, 192, &[empty_trk])).is_none());
     }
 }

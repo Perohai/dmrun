@@ -3126,6 +3126,19 @@ impl WgpuCompositor {
         if group.alpha <= 0.0 {
             return;
         }
+        // Cull degenerate zero-area/singular transforms when the group does not produce
+        // a named render_target and carries no generative (`rays` / `layer`) filter.
+        if group.target.is_none() {
+            if let Some(tr) = group.transform {
+                let det = tr[0] * tr[4] - tr[1] * tr[3];
+                let has_generative_filter = group.filters.iter().any(|f| {
+                    matches!(f.filter_type.as_deref(), Some("rays") | Some("layer"))
+                });
+                if (!det.is_finite() || det.abs() < 1e-6) && !has_generative_filter {
+                    return;
+                }
+            }
+        }
         // Compute tight padded physical scissor rect for this `KEEP_TOGETHER` / filtered group:
         // cuts per-sprite filtered group GPU fragment work by 50x-200x and culls offscreen groups!
         let out_w = self.output_target.width.max(1);
@@ -3907,8 +3920,207 @@ impl WgpuCompositor {
                     cur = alt;
                 }
                 "blur" => {
+                    let blur_size = f.size.unwrap_or(1.0);
+                    if should_use_half_res_blur(scissor, blur_size) {
+                        let (hw, hh) = self.ensure_filter_half_targets(device, logical_size);
+                        let down_ratio = (hw as f32 / logical_size[0].max(1.0))
+                            .min(hh as f32 / logical_size[1].max(1.0))
+                            .clamp(0.15, 1.0);
+                        let half_kernel = compute_gaussian_kernel(blur_size * down_ratio);
+                        let src_key = BgTexKey::PlaneTarget(cur);
+                        let half0_key = BgTexKey::FilterHalf(0);
+                        let half1_key = BgTexKey::FilterHalf(1);
+
+                        // Pass 0: Bilinear downsample full-res `cur` -> `half[0]`
+                        let off_down = self.stage_post_slot(
+                            device,
+                            queue,
+                            post_slot_cursor,
+                            PostUniformRaw {
+                                logical_size,
+                                offset_xy: [0.0, 0.0],
+                                p0: [-1.0, 1.0, 0.0, 0.0],
+                                p1: [0.0; 4],
+                                color: [1.0; 4],
+                            },
+                        );
+                        self.ensure_post_bg_linear(device, src_key, src_key);
+                        let bg_down = &self.cached_post_linear_bgs[&(src_key, src_key)];
+                        {
+                            let half0_view = &self
+                                .filter_half_targets
+                                .as_ref()
+                                .expect("filter_half_targets ensured")[0]
+                                .view;
+                            let mut rpass =
+                                encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                                    label: Some("dmrun_filter_blur_half_down"),
+                                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                                        view: half0_view,
+                                        resolve_target: None,
+                                        ops: wgpu::Operations {
+                                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                                            store: wgpu::StoreOp::Store,
+                                        },
+                                    })],
+                                    depth_stencil_attachment: None,
+                                    timestamp_writes: None,
+                                    occlusion_query_set: None,
+                                });
+                            rpass.set_pipeline(&self.composite_pipeline);
+                            rpass.set_bind_group(0, bg_down, &[off_down]);
+                            rpass.draw(0..4, 0..1);
+                            *draw_calls += 1;
+                        }
+                        self.record_render_pass();
+
+                        // Pass 1 & 2: Separable H/V Gaussian blur on compact half targets (`half[0]` -> `half[1]` -> `half[0]`)
+                        if half_kernel.radius > 0 {
+                            self.ensure_blur_pipeline(device);
+                            let off_h = self.stage_post_slot(
+                                device,
+                                queue,
+                                post_slot_cursor,
+                                build_blur_uniform([hw as f32, hh as f32], half_kernel, 0),
+                            );
+                            self.ensure_post_bg(device, half0_key, half0_key);
+                            let bg_h = &self.cached_post_bgs[&(half0_key, half0_key)];
+                            {
+                                let half1_view = &self
+                                    .filter_half_targets
+                                    .as_ref()
+                                    .expect("filter_half_targets ensured")[1]
+                                    .view;
+                                let mut rpass =
+                                    encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                                        label: Some("dmrun_filter_blur_half_h"),
+                                        color_attachments: &[Some(
+                                            wgpu::RenderPassColorAttachment {
+                                                view: half1_view,
+                                                resolve_target: None,
+                                                ops: wgpu::Operations {
+                                                    load: wgpu::LoadOp::Clear(
+                                                        wgpu::Color::TRANSPARENT,
+                                                    ),
+                                                    store: wgpu::StoreOp::Store,
+                                                },
+                                            },
+                                        )],
+                                        depth_stencil_attachment: None,
+                                        timestamp_writes: None,
+                                        occlusion_query_set: None,
+                                    });
+                                rpass.set_pipeline(
+                                    self.blur_pipeline
+                                        .as_ref()
+                                        .expect("blur_pipeline ensured"),
+                                );
+                                rpass.set_bind_group(0, bg_h, &[off_h]);
+                                rpass.draw(0..4, 0..1);
+                                *draw_calls += 1;
+                            }
+                            self.record_render_pass();
+
+                            let off_v = self.stage_post_slot(
+                                device,
+                                queue,
+                                post_slot_cursor,
+                                build_blur_uniform([hw as f32, hh as f32], half_kernel, 1),
+                            );
+                            self.ensure_post_bg(device, half1_key, half1_key);
+                            let bg_v = &self.cached_post_bgs[&(half1_key, half1_key)];
+                            {
+                                let half0_view = &self
+                                    .filter_half_targets
+                                    .as_ref()
+                                    .expect("filter_half_targets ensured")[0]
+                                    .view;
+                                let mut rpass =
+                                    encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                                        label: Some("dmrun_filter_blur_half_v"),
+                                        color_attachments: &[Some(
+                                            wgpu::RenderPassColorAttachment {
+                                                view: half0_view,
+                                                resolve_target: None,
+                                                ops: wgpu::Operations {
+                                                    load: wgpu::LoadOp::Clear(
+                                                        wgpu::Color::TRANSPARENT,
+                                                    ),
+                                                    store: wgpu::StoreOp::Store,
+                                                },
+                                            },
+                                        )],
+                                        depth_stencil_attachment: None,
+                                        timestamp_writes: None,
+                                        occlusion_query_set: None,
+                                    });
+                                rpass.set_pipeline(
+                                    self.blur_pipeline
+                                        .as_ref()
+                                        .expect("blur_pipeline ensured"),
+                                );
+                                rpass.set_bind_group(0, bg_v, &[off_v]);
+                                rpass.draw(0..4, 0..1);
+                                *draw_calls += 1;
+                            }
+                            self.record_render_pass();
+                        }
+
+                        // Pass 3: Bilinear upsample `half[0]` -> full-res `alt`
+                        let off_up = self.stage_post_slot(
+                            device,
+                            queue,
+                            post_slot_cursor,
+                            PostUniformRaw {
+                                logical_size,
+                                offset_xy: [0.0, 0.0],
+                                p0: [-1.0, 1.0, 0.0, 0.0],
+                                p1: [0.0; 4],
+                                color: [1.0; 4],
+                            },
+                        );
+                        self.ensure_post_bg_linear(device, half0_key, half0_key);
+                        let (load_op_u, clear_rect_u) =
+                            prepare_slot_clear(&mut mp.slot_dirty_rect, alt, None, out_w, out_h);
+                        let clear_pipe_u = clear_rect_u
+                            .is_some()
+                            .then(|| self.ensure_clear_transparent_pipeline(device));
+                        let bg_up = &self.cached_post_linear_bgs[&(half0_key, half0_key)];
+                        {
+                            let mut rpass =
+                                encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                                    label: Some("dmrun_filter_blur_half_up"),
+                                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                                        view: &self.plane_targets[alt].view,
+                                        resolve_target: None,
+                                        ops: wgpu::Operations {
+                                            load: load_op_u,
+                                            store: wgpu::StoreOp::Store,
+                                        },
+                                    })],
+                                    depth_stencil_attachment: None,
+                                    timestamp_writes: None,
+                                    occlusion_query_set: None,
+                                });
+                            if let (Some([cx, cy, cw, ch]), Some(pipe)) =
+                                (clear_rect_u, clear_pipe_u.as_ref())
+                            {
+                                rpass.set_scissor_rect(cx, cy, cw, ch);
+                                rpass.set_pipeline(pipe);
+                                rpass.draw(0..4, 0..1);
+                                rpass.set_scissor_rect(0, 0, out_w, out_h);
+                            }
+                            rpass.set_pipeline(&self.composite_pipeline);
+                            rpass.set_bind_group(0, bg_up, &[off_up]);
+                            rpass.draw(0..4, 0..1);
+                            *draw_calls += 1;
+                        }
+                        self.record_render_pass();
+                        cur = alt;
+                        continue;
+                    }
                     let kernel =
-                        compute_gaussian_kernel(f.size.unwrap_or(1.0) * texels_per_pixel.min(1.0));
+                        compute_gaussian_kernel(blur_size * texels_per_pixel.min(1.0));
                     if kernel.radius == 0 {
                         continue;
                     }

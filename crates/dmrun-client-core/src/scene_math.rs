@@ -204,54 +204,121 @@ pub fn resolve_side_map_overlaps<T>(items: &mut [T], key_fn: impl Fn(&T) -> Side
                 }
             }
             if has_multi_layer && has_fractional {
-                let mut cols: HashMap<i32, Vec<usize>> = HashMap::new();
+                // Build a 2D tile-cell CSR grid `(col, row)` so each item only checks its
+                // 3×3 spatial neighborhood (`|vis_x_i - vis_x_j| < TILE_SIZE_PX` and
+                // `|vis_y_i - vis_y_j| < TILE_SIZE_PX`) with zero per-cell Vec allocations.
+                let mut cell_coords: Vec<(i32, i32)> = Vec::with_capacity(m);
+                let mut cell_spans: HashMap<(i32, i32), (usize, usize)> =
+                    HashMap::with_capacity(m.min(512));
                 for k in 0..m {
-                    let col = (keys[start + k].vis_x / TILE_SIZE_PX).floor() as i32;
-                    cols.entry(col).or_default().push(k);
+                    let key = keys[start + k];
+                    let cell = (
+                        (key.vis_x / TILE_SIZE_PX).floor() as i32,
+                        (key.vis_y / TILE_SIZE_PX).floor() as i32,
+                    );
+                    cell_coords.push(cell);
+                    cell_spans.entry(cell).or_insert((0, 0)).1 += 1;
+                }
+                let mut cursor = 0usize;
+                for span in cell_spans.values_mut() {
+                    let count = span.1;
+                    span.0 = cursor;
+                    span.1 = cursor;
+                    cursor += count;
+                }
+                let mut cell_members = vec![0usize; m];
+                for (k, &cell) in cell_coords.iter().enumerate() {
+                    let span = cell_spans.get_mut(&cell).unwrap();
+                    cell_members[span.1] = k;
+                    span.1 += 1;
+                }
+
+                let is_i_before_j = |i: usize, j: usize| -> bool {
+                    let ki = keys[start + i];
+                    let kj = keys[start + j];
+                    let pi = phys_y[i];
+                    let pj = phys_y[j];
+                    let dp = pi - pj;
+                    if dp.abs() >= TILE_SIZE_PX {
+                        dp > 0.0
+                    } else if ki.layer != kj.layer {
+                        ki.layer < kj.layer
+                    } else if pi != pj {
+                        pi > pj
+                    } else {
+                        let syi = ki.side_y.unwrap_or(0.0);
+                        let syj = kj.side_y.unwrap_or(0.0);
+                        if syi != syj {
+                            syi > syj
+                        } else {
+                            true
+                        }
+                    }
+                };
+
+                // Fast-path check: when every overlapping pair already satisfies `i < j`
+                // (`i_before_j == true`, zero backward edges), the graph is a monotone DAG
+                // whose Tarjan SCC + min-index Kahn toposort is mathematically guaranteed
+                // to be the identity permutation `[0..m]`. Skip all graph allocations!
+                let mut has_backward_edge = false;
+                'detect_backward: for i in 0..m {
+                    let ki = keys[start + i];
+                    let (col, row) = cell_coords[i];
+                    for dc in -1..=1 {
+                        for dr in -1..=1 {
+                            let Some(&(b_start, b_end)) = cell_spans.get(&(col + dc, row + dr))
+                            else {
+                                continue;
+                            };
+                            for &j in &cell_members[b_start..b_end] {
+                                if j <= i {
+                                    continue;
+                                }
+                                let kj = keys[start + j];
+                                if (ki.vis_x - kj.vis_x).abs() >= TILE_SIZE_PX
+                                    || (ki.vis_y - kj.vis_y).abs() >= TILE_SIZE_PX
+                                {
+                                    continue;
+                                }
+                                if !is_i_before_j(i, j) {
+                                    has_backward_edge = true;
+                                    break 'detect_backward;
+                                }
+                            }
+                        }
+                    }
+                }
+                if !has_backward_edge {
+                    start = end;
+                    continue;
                 }
 
                 let mut adj: Vec<Vec<usize>> = vec![Vec::new(); m];
 
                 for i in 0..m {
                     let ki = keys[start + i];
-                    let pi = phys_y[i];
-                    let col = (ki.vis_x / TILE_SIZE_PX).floor() as i32;
+                    let (col, row) = cell_coords[i];
                     for dc in -1..=1 {
-                        let Some(bucket) = cols.get(&(col + dc)) else {
-                            continue;
-                        };
-                        for &j in bucket {
-                            if j <= i {
+                        for dr in -1..=1 {
+                            let Some(&(b_start, b_end)) = cell_spans.get(&(col + dc, row + dr))
+                            else {
                                 continue;
-                            }
-                            let kj = keys[start + j];
-                            if (ki.vis_x - kj.vis_x).abs() >= TILE_SIZE_PX {
-                                continue;
-                            }
-                            if (ki.vis_y - kj.vis_y).abs() >= TILE_SIZE_PX {
-                                continue;
-                            }
-                            let pj = phys_y[j];
-                            let dp = pi - pj;
-                            let i_before_j = if dp.abs() >= TILE_SIZE_PX {
-                                dp > 0.0
-                            } else if ki.layer != kj.layer {
-                                ki.layer < kj.layer
-                            } else if pi != pj {
-                                pi > pj
-                            } else {
-                                let syi = ki.side_y.unwrap_or(0.0);
-                                let syj = kj.side_y.unwrap_or(0.0);
-                                if syi != syj {
-                                    syi > syj
-                                } else {
-                                    true
-                                }
                             };
-                            if i_before_j {
-                                adj[i].push(j);
-                            } else {
-                                adj[j].push(i);
+                            for &j in &cell_members[b_start..b_end] {
+                                if j <= i {
+                                    continue;
+                                }
+                                let kj = keys[start + j];
+                                if (ki.vis_x - kj.vis_x).abs() >= TILE_SIZE_PX
+                                    || (ki.vis_y - kj.vis_y).abs() >= TILE_SIZE_PX
+                                {
+                                    continue;
+                                }
+                                if is_i_before_j(i, j) {
+                                    adj[i].push(j);
+                                } else {
+                                    adj[j].push(i);
+                                }
                             }
                         }
                     }
@@ -1113,6 +1180,301 @@ mod tests {
             tnames,
             vec!["mob_64", "table_s", "cup_s", "door_s"],
             "64x64 pixel_z=-16 mob must stay behind southern table, cup, and door"
+        );
+    }
+
+    #[test]
+    fn resolve_side_map_overlaps_matches_bruteforce_on_zero_contradiction_and_cyclic_cases() {
+        #[derive(Clone, Debug)]
+        struct Entry {
+            id: usize,
+            depth: Depth,
+            key: SideMapOverlapKey,
+        }
+
+        // Brute-force O(m^2) reference implementation without 2D bucketing or zero-backward fast-return.
+        fn reference_resolve(items: &mut [Entry]) {
+            let m = items.len();
+            let keys: Vec<SideMapOverlapKey> = items.iter().map(|e| e.key).collect();
+            let phys_y: Vec<f32> = keys
+                .iter()
+                .map(|k| k.side_phys_y.or(k.side_y).unwrap_or(0.0))
+                .collect();
+            let mut adj: Vec<Vec<usize>> = vec![Vec::new(); m];
+            for i in 0..m {
+                let ki = keys[i];
+                let pi = phys_y[i];
+                for j in (i + 1)..m {
+                    let kj = keys[j];
+                    if (ki.vis_x - kj.vis_x).abs() >= TILE_SIZE_PX
+                        || (ki.vis_y - kj.vis_y).abs() >= TILE_SIZE_PX
+                    {
+                        continue;
+                    }
+                    let pj = phys_y[j];
+                    let dp = pi - pj;
+                    let i_before_j = if dp.abs() >= TILE_SIZE_PX {
+                        dp > 0.0
+                    } else if ki.layer != kj.layer {
+                        ki.layer < kj.layer
+                    } else if pi != pj {
+                        pi > pj
+                    } else {
+                        let syi = ki.side_y.unwrap_or(0.0);
+                        let syj = kj.side_y.unwrap_or(0.0);
+                        if syi != syj {
+                            syi > syj
+                        } else {
+                            true
+                        }
+                    };
+                    if i_before_j {
+                        adj[i].push(j);
+                    } else {
+                        adj[j].push(i);
+                    }
+                }
+            }
+            // Tarjan SCC + Kahn identical to production condensation.
+            let mut index_counter = 0u32;
+            let mut indices = vec![u32::MAX; m];
+            let mut lowlink = vec![0u32; m];
+            let mut on_stack = vec![false; m];
+            let mut tarjan_stack = Vec::new();
+            let mut call_stack: Vec<(usize, usize)> = Vec::new();
+            let mut comp_of = vec![usize::MAX; m];
+            let mut sccs: Vec<Vec<usize>> = Vec::new();
+            let mut scc_min: Vec<usize> = Vec::new();
+            for sv in 0..m {
+                if indices[sv] != u32::MAX {
+                    continue;
+                }
+                indices[sv] = index_counter;
+                lowlink[sv] = index_counter;
+                index_counter += 1;
+                on_stack[sv] = true;
+                tarjan_stack.push(sv);
+                call_stack.push((sv, 0));
+                while let Some((u, ei)) = call_stack.last_mut() {
+                    let u = *u;
+                    let e = *ei;
+                    if e < adj[u].len() {
+                        *ei = e + 1;
+                        let v = adj[u][e];
+                        if indices[v] == u32::MAX {
+                            indices[v] = index_counter;
+                            lowlink[v] = index_counter;
+                            index_counter += 1;
+                            on_stack[v] = true;
+                            tarjan_stack.push(v);
+                            call_stack.push((v, 0));
+                        } else if on_stack[v] {
+                            lowlink[u] = lowlink[u].min(indices[v]);
+                        }
+                    } else {
+                        call_stack.pop();
+                        if let Some(&(parent, _)) = call_stack.last() {
+                            lowlink[parent] = lowlink[parent].min(lowlink[u]);
+                        }
+                        if lowlink[u] == indices[u] {
+                            let cid = sccs.len();
+                            let mut members = Vec::new();
+                            loop {
+                                let w = tarjan_stack.pop().unwrap();
+                                on_stack[w] = false;
+                                comp_of[w] = cid;
+                                members.push(w);
+                                if w == u {
+                                    break;
+                                }
+                            }
+                            let min_base = if members.len() > 1 {
+                                members.sort_unstable();
+                                let min_idx = members[0];
+                                let k = members.len();
+                                let mut local_in_deg = vec![0u32; k];
+                                let mut local_adj: Vec<Vec<usize>> = vec![Vec::new(); k];
+                                for (li, &node) in members.iter().enumerate() {
+                                    for &nbr in &adj[node] {
+                                        if comp_of[nbr] == cid {
+                                            if let Ok(lj) = members.binary_search(&nbr) {
+                                                local_adj[li].push(lj);
+                                                local_in_deg[lj] += 1;
+                                            }
+                                        }
+                                    }
+                                }
+                                let mut emitted = vec![false; k];
+                                let mut ordered = Vec::with_capacity(k);
+                                for _ in 0..k {
+                                    let chosen = (0..k)
+                                        .find(|&li| !emitted[li] && local_in_deg[li] == 0)
+                                        .unwrap_or_else(|| {
+                                            let mut best = 0usize;
+                                            let mut found = false;
+                                            for li in 0..k {
+                                                if emitted[li] {
+                                                    continue;
+                                                }
+                                                if !found {
+                                                    best = li;
+                                                    found = true;
+                                                    continue;
+                                                }
+                                                let nu = members[li];
+                                                let nb = members[best];
+                                                let ku = keys[nu];
+                                                let kb = keys[nb];
+                                                let pu = phys_y[nu];
+                                                let pb = phys_y[nb];
+                                                let syu = ku.side_y.unwrap_or(0.0);
+                                                let syb = kb.side_y.unwrap_or(0.0);
+                                                let better = if ku.layer != kb.layer {
+                                                    ku.layer < kb.layer
+                                                } else if pu != pb {
+                                                    pu > pb
+                                                } else if syu != syb {
+                                                    syu > syb
+                                                } else {
+                                                    nu < nb
+                                                };
+                                                if better {
+                                                    best = li;
+                                                }
+                                            }
+                                            best
+                                        });
+                                    emitted[chosen] = true;
+                                    ordered.push(members[chosen]);
+                                    for &next_lj in &local_adj[chosen] {
+                                        if !emitted[next_lj] {
+                                            local_in_deg[next_lj] -= 1;
+                                        }
+                                    }
+                                }
+                                members = ordered;
+                                min_idx
+                            } else {
+                                members[0]
+                            };
+                            sccs.push(members);
+                            scc_min.push(min_base);
+                        }
+                    }
+                }
+            }
+            let num_sccs = sccs.len();
+            let mut scc_adj: Vec<Vec<usize>> = vec![Vec::new(); num_sccs];
+            let mut scc_in_deg = vec![0u32; num_sccs];
+            for u in 0..m {
+                let cu = comp_of[u];
+                for &v in &adj[u] {
+                    let cv = comp_of[v];
+                    if cu != cv {
+                        scc_adj[cu].push(cv);
+                        scc_in_deg[cv] += 1;
+                    }
+                }
+            }
+            let mut heap: BinaryHeap<Reverse<(usize, usize)>> = BinaryHeap::new();
+            for (cid, &deg) in scc_in_deg.iter().enumerate() {
+                if deg == 0 {
+                    heap.push(Reverse((scc_min[cid], cid)));
+                }
+            }
+            let mut order = Vec::with_capacity(m);
+            while let Some(Reverse((_, cid))) = heap.pop() {
+                order.extend_from_slice(&sccs[cid]);
+                for &next_cid in &scc_adj[cid] {
+                    scc_in_deg[next_cid] -= 1;
+                    if scc_in_deg[next_cid] == 0 {
+                        heap.push(Reverse((scc_min[next_cid], next_cid)));
+                    }
+                }
+            }
+            let orig = items.to_vec();
+            for (dest, &src) in order.iter().enumerate() {
+                items[dest] = orig[src].clone();
+            }
+        }
+
+        let mk = |id: usize, tx: i32, ty: i32, px: f32, py: f32, pz: f32, layer: f32| {
+            let side_y = (ty as f32) * TILE_SIZE_PX + py;
+            let side_row = side_map_offset_row(ty, py);
+            Entry {
+                id,
+                depth: Depth {
+                    plane: -4,
+                    layer,
+                    stack_seq: id as u64,
+                    sub: 0.0,
+                    screen: false,
+                    side_y: Some(side_y),
+                    side_row: Some(side_row),
+                    seq: id as u64,
+                },
+                key: SideMapOverlapKey {
+                    plane: -4,
+                    layer,
+                    screen: false,
+                    side_y: Some(side_y),
+                    side_phys_y: Some(side_y),
+                    vis_x: (tx as f32) * TILE_SIZE_PX + px,
+                    vis_y: (ty as f32) * TILE_SIZE_PX + py + pz,
+                },
+            }
+        };
+
+        // Case A: Zero-contradiction multi-layer fractional scene (hits fast-return path).
+        let mut zero_fast = Vec::new();
+        let mut id = 1usize;
+        for row in 0..8 {
+            for col in 0..8 {
+                zero_fast.push(mk(id, col, row, 0.0, 0.0, 0.0, 2.0));
+                id += 1;
+                zero_fast.push(mk(id, col, row, 2.0, 3.0, 0.0, 3.0));
+                id += 1;
+                zero_fast.push(mk(id, col, row, -2.0, 6.0, 0.0, 4.0));
+                id += 1;
+            }
+        }
+        zero_fast.sort_by(|a, b| compare_depth(&a.depth, &b.depth, false));
+        let mut zero_ref = zero_fast.clone();
+        resolve_side_map_overlaps(&mut zero_fast, |e| e.key);
+        reference_resolve(&mut zero_ref);
+        assert_eq!(
+            zero_fast.iter().map(|e| e.id).collect::<Vec<_>>(),
+            zero_ref.iter().map(|e| e.id).collect::<Vec<_>>(),
+            "zero-contradiction fast path must match brute-force reference bit-for-bit"
+        );
+
+        // Case B: Dense deterministic pseudo-random overlapping & cyclic multi-column scene.
+        let mut rng: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut next_u32 = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            (rng >> 32) as u32
+        };
+        let layers = [2.0f32, 2.8, 3.0, 3.5, 4.0, 4.2];
+        let mut dense_fast = Vec::new();
+        for idx in 1..=96 {
+            let tx = (next_u32() % 4) as i32;
+            let ty = (next_u32() % 6) as i32;
+            let px = ((next_u32() % 29) as f32) - 14.0;
+            let py = ((next_u32() % 31) as f32) - 15.0;
+            let pz = ((next_u32() % 17) as f32) - 8.0;
+            let layer = layers[(next_u32() as usize) % layers.len()];
+            dense_fast.push(mk(idx, tx, ty, px, py, pz, layer));
+        }
+        dense_fast.sort_by(|a, b| compare_depth(&a.depth, &b.depth, false));
+        let mut dense_ref = dense_fast.clone();
+        resolve_side_map_overlaps(&mut dense_fast, |e| e.key);
+        reference_resolve(&mut dense_ref);
+        assert_eq!(
+            dense_fast.iter().map(|e| e.id).collect::<Vec<_>>(),
+            dense_ref.iter().map(|e| e.id).collect::<Vec<_>>(),
+            "dense overlapping/cyclic scene must match brute-force reference bit-for-bit"
         );
     }
 

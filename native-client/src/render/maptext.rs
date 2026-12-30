@@ -199,7 +199,7 @@ struct CacheKey {
     w_px: u32,
     h_px: u32,
     font_rev: u64,
-    scale_milli: u16,
+    dpr_ceil: u8,
     pixel_scale: u8,
 }
 
@@ -706,16 +706,17 @@ impl MaptextEngine {
         let lh = logical_h.clamp(1.0, MAX_MAPTEXT_DIM as f32);
         let html_hash = hash_str64(html);
 
-        // font_rev also advances on CSS or default style changes. Preserve fractional
-        // layout sizes and the exact DPR rounding boundary for outline/pixel fonts.
+        // font_rev also advances on CSS or default style changes. Key on the exact snapped
+        // integer scales `(dpr_ceil, pixel_scale)` that `rasterize` consumes so continuous
+        // DPR changes during window resize never thrash the maptext cache.
         let key = CacheKey {
             html_hash,
             html_len: html.len(),
             w_px: lw.to_bits(),
             h_px: lh.to_bits(),
             font_rev: self.font_rev,
-            scale_milli: (dpr.clamp(1., 4.) * 1000.).ceil() as u16,
-            pixel_scale: dpr.round().clamp(1., 4.) as u8,
+            dpr_ceil: dpr.clamp(1.0, 4.0).ceil() as u8,
+            pixel_scale: dpr.round().clamp(1.0, 4.0) as u8,
         };
         if let Some(hit) = self.cache.get(&key) {
             if hit.html == html {
@@ -3498,8 +3499,12 @@ mod tests {
     fn lru_skips_parse_and_keeps_multiple_atlases() {
         let mut e = MaptextEngine::new();
         let first = e.rasterize("abc", 100., 32., 1.).unwrap();
-        e.rasterize("abc", 100., 32., 2.).unwrap();
+        let scaled_a = e.rasterize("abc", 100., 32., 1.55).unwrap();
+        let scaled_b = e.rasterize("abc", 100., 32., 1.95).unwrap();
+        let scaled_c = e.rasterize("abc", 100., 32., 2.0).unwrap();
         assert_eq!(e.fonts.len(), 2);
+        assert!(Arc::ptr_eq(&scaled_a, &scaled_b));
+        assert!(Arc::ptr_eq(&scaled_a, &scaled_c));
         assert!(Arc::ptr_eq(
             &first,
             &e.rasterize("abc", 100., 32., 1.).unwrap()
