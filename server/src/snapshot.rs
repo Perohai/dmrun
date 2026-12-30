@@ -51,10 +51,15 @@ const COMPRESSION_ZLIB: u8 = 1;
 // Original v1 readers stop at that member. They can still load the heap and
 // reproduce their seed-based behavior. Never change the v1 bincode layout.
 const FLAG_RNG_CURSOR: u8 = 1;
+const FLAG_GAGS_CONFIGS: u8 = 2;
+const KNOWN_FLAGS: u8 = FLAG_RNG_CURSOR | FLAG_GAGS_CONFIGS;
 const RNG_TRAILER: &[u8; 4] = b"RNG1";
 const RNG_TRAILER_LEN: usize = RNG_TRAILER.len() + 8;
+const GAGS_TRAILER: &[u8; 4] = b"GAG1";
+const GAGS_TRAILER_OVERHEAD: usize = GAGS_TRAILER.len() + 8 + GAGS_TRAILER.len();
 const MAX_HEADER_BYTES: u64 = 16 << 20;
 const MAX_PAYLOAD_BYTES: u64 = 1024 << 20;
+const MAX_GAGS_TRAILER_BYTES: u64 = 256 << 20;
 
 // ---------------------------------------------------------------------------
 // Public error & summary types
@@ -120,6 +125,9 @@ pub struct SnapshotHeader {
     /// Populated from the optional checksummed payload trailer.
     #[serde(skip)]
     pub rng_cursor: Option<std::num::NonZeroU64>,
+    /// Populated from the optional checksummed GAGS payload trailer.
+    #[serde(skip)]
+    pub gags_configs_saved: bool,
     pub maxx: i32,
     pub maxy: i32,
     pub maxz: i32,
@@ -1545,6 +1553,9 @@ pub fn save_snapshot(
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0);
 
+    let gags_snap = vm.ext.gags.capture_snapshot();
+    let gags_configs_saved = !gags_snap.is_empty();
+
     let header = SnapshotHeader {
         version: SNAPSHOT_VERSION,
         compiler_schema: dm::COMPILER_SCHEMA.to_owned(),
@@ -1555,6 +1566,7 @@ pub fn save_snapshot(
         rng_seed,
         explicit_rng_seed,
         rng_cursor: Some(cursor),
+        gags_configs_saved,
         maxx: vm.maxx,
         maxy: vm.maxy,
         maxz: vm.maxz,
@@ -1583,17 +1595,45 @@ pub fn save_snapshot(
     enc.write_all(&payload_raw).context("compress snapshot heap")?;
     let payload_compressed = enc.finish().context("finish snapshot compression")?;
 
-    let payload_len = payload_compressed.len() + RNG_TRAILER_LEN;
+    let gags_compressed = if gags_configs_saved {
+        let gags_raw = bincode_opts
+            .with_limit(MAX_GAGS_TRAILER_BYTES)
+            .serialize(&gags_snap)
+            .context("serialize snapshot GAGS configs")?;
+        let mut gags_enc = ZlibEncoder::new(
+            Vec::with_capacity(gags_raw.len() / 2 + 64),
+            Compression::fast(),
+        );
+        gags_enc
+            .write_all(&gags_raw)
+            .context("compress snapshot GAGS configs")?;
+        Some(gags_enc.finish().context("finish snapshot GAGS compression")?)
+    } else {
+        None
+    };
+
+    let mut flags = FLAG_RNG_CURSOR;
+    let mut payload_len = payload_compressed.len() + RNG_TRAILER_LEN;
+    if let Some(ref gags_bytes) = gags_compressed {
+        flags |= FLAG_GAGS_CONFIGS;
+        payload_len += GAGS_TRAILER_OVERHEAD + gags_bytes.len();
+    }
     let total_len = 16 + 4 + header_bytes.len() + 8 + payload_len + 32;
     let mut out = Vec::with_capacity(total_len);
     out.extend_from_slice(SNAPSHOT_MAGIC);
     out.extend_from_slice(&SNAPSHOT_VERSION.to_le_bytes());
     out.push(COMPRESSION_ZLIB);
-    out.extend_from_slice(&[FLAG_RNG_CURSOR, 0, 0]);
+    out.extend_from_slice(&[flags, 0, 0]);
     out.extend_from_slice(&(header_bytes.len() as u32).to_le_bytes());
     out.extend_from_slice(&header_bytes);
     out.extend_from_slice(&(payload_len as u64).to_le_bytes());
     out.extend_from_slice(&payload_compressed);
+    if let Some(ref gags_bytes) = gags_compressed {
+        out.extend_from_slice(GAGS_TRAILER);
+        out.extend_from_slice(gags_bytes);
+        out.extend_from_slice(&(gags_bytes.len() as u64).to_le_bytes());
+        out.extend_from_slice(GAGS_TRAILER);
+    }
     out.extend_from_slice(RNG_TRAILER);
     out.extend_from_slice(&cursor.get().to_le_bytes());
     let digest: [u8; 32] = Sha256::digest(&out).into();
@@ -1641,13 +1681,13 @@ pub fn read_header(path: &Path) -> std::result::Result<(SnapshotHeader, usize), 
             ));
         }
     };
-    let (header, _, _) = parse_and_verify_bytes(&bytes)?;
+    let (header, _, _, _) = parse_and_verify_bytes(&bytes)?;
     Ok((header, bytes.len()))
 }
 
 fn parse_and_verify_bytes(
     bytes: &[u8],
-) -> std::result::Result<(SnapshotHeader, u8, &[u8]), SnapshotLoadError> {
+) -> std::result::Result<(SnapshotHeader, u8, &[u8], Option<&[u8]>), SnapshotLoadError> {
     let invalid = |msg: String| SnapshotLoadError::Invalid(anyhow::anyhow!(msg));
     if bytes.len() < 16 + 4 + 8 + 32 {
         return Err(invalid(format!("truncated snapshot ({} bytes)", bytes.len())));
@@ -1687,7 +1727,7 @@ fn parse_and_verify_bytes(
         return Err(invalid("inconsistent snapshot header version".into()));
     }
     let flags = bytes[13];
-    if flags & !FLAG_RNG_CURSOR != 0 || bytes[14..16] != [0, 0] {
+    if flags & !KNOWN_FLAGS != 0 || bytes[14..16] != [0, 0] {
         return Err(invalid("unsupported snapshot extension flags".into()));
     }
     let payload_len = usize::try_from(u64::from_le_bytes(bytes[header_end..header_end + 8].try_into().unwrap()))
@@ -1713,7 +1753,37 @@ fn parse_and_verify_bytes(
             .ok_or_else(|| invalid("invalid zero snapshot RNG cursor".into()))?);
         payload = compressed;
     }
-    Ok((header, compression, payload))
+    let mut gags_payload = None;
+    if flags & FLAG_GAGS_CONFIGS != 0 {
+        if compression != COMPRESSION_ZLIB || payload.len() <= GAGS_TRAILER_OVERHEAD {
+            return Err(invalid("invalid snapshot GAGS extension".into()));
+        }
+        let tail_start = payload.len() - (8 + GAGS_TRAILER.len());
+        let tail = &payload[tail_start..];
+        if &tail[8..] != GAGS_TRAILER {
+            return Err(invalid("missing snapshot GAGS trailer footer".into()));
+        }
+        let body_len_u64 = u64::from_le_bytes(tail[..8].try_into().unwrap());
+        if body_len_u64 > MAX_GAGS_TRAILER_BYTES {
+            return Err(invalid("snapshot GAGS trailer exceeds limit".into()));
+        }
+        let body_len = usize::try_from(body_len_u64)
+            .map_err(|_| invalid("snapshot GAGS trailer length overflow".into()))?;
+        let trailer_len = GAGS_TRAILER_OVERHEAD
+            .checked_add(body_len)
+            .ok_or_else(|| invalid("snapshot GAGS trailer size overflow".into()))?;
+        if trailer_len >= payload.len() {
+            return Err(invalid("truncated snapshot GAGS trailer".into()));
+        }
+        let (compressed, trailer) = payload.split_at(payload.len() - trailer_len);
+        if !trailer.starts_with(GAGS_TRAILER) {
+            return Err(invalid("missing snapshot GAGS trailer header".into()));
+        }
+        gags_payload = Some(&trailer[GAGS_TRAILER.len()..GAGS_TRAILER.len() + body_len]);
+        header.gags_configs_saved = true;
+        payload = compressed;
+    }
+    Ok((header, compression, payload, gags_payload))
 }
 
 /// Inspect a `.dmsnap` file and return a JSON summary string.
@@ -1730,6 +1800,7 @@ pub fn inspect_file_json(path: &Path) -> Result<String> {
         "rng_seed": h.rng_seed,
         "explicit_rng_seed": h.explicit_rng_seed,
         "rng_cursor_saved": h.rng_cursor.is_some(),
+        "gags_configs_saved": h.gags_configs_saved,
         "dimensions": [h.maxx, h.maxy, h.maxz],
         "world_time": h.world_time,
         "tick_count": h.tick_count,
@@ -2016,7 +2087,7 @@ pub fn load_and_restore(
         }
     };
     let file_bytes = bytes.len();
-    let (header, compression, payload_slice) = parse_and_verify_bytes(&bytes)?;
+    let (header, compression, payload_slice, gags_slice) = parse_and_verify_bytes(&bytes)?;
 
     if header.compiler_schema != dm::COMPILER_SCHEMA {
         return Err(SnapshotLoadError::Stale {
@@ -2059,6 +2130,32 @@ pub fn load_and_restore(
         _ => unreachable!(),
     };
 
+    let gags_snap: Option<crate::gags::GagsSnapshot> = match gags_slice {
+        Some(slice) => {
+            let mut dec = ZlibDecoder::new(slice).take(MAX_GAGS_TRAILER_BYTES + 1);
+            let mut out = Vec::new();
+            dec.read_to_end(&mut out)
+                .map_err(|e| SnapshotLoadError::Invalid(anyhow::Error::new(e).context("decompress snapshot GAGS trailer")))?;
+            if (out.len() as u64) > MAX_GAGS_TRAILER_BYTES {
+                return Err(SnapshotLoadError::Invalid(anyhow::anyhow!(
+                    "decompressed snapshot GAGS trailer exceeds limit"
+                )));
+            }
+            if dec.into_inner().total_in() != slice.len() as u64 {
+                return Err(SnapshotLoadError::Invalid(anyhow::anyhow!(
+                    "unexpected bytes after compressed snapshot GAGS trailer"
+                )));
+            }
+            let snap = bincode::DefaultOptions::new()
+                .with_varint_encoding()
+                .with_limit(MAX_GAGS_TRAILER_BYTES)
+                .deserialize(&out)
+                .map_err(|e| SnapshotLoadError::Invalid(anyhow::Error::new(e).context("deserialize snapshot GAGS configs")))?;
+            Some(snap)
+        }
+        None => None,
+    };
+
     let heap: SnapshotHeapV1 = bincode::DefaultOptions::new()
         .with_varint_encoding()
         .with_limit(MAX_PAYLOAD_BYTES)
@@ -2081,6 +2178,13 @@ pub fn load_and_restore(
             crate::replay::hex32(&header.state_hash),
             crate::replay::hex32(&actual_hash),
         )));
+    }
+
+    if let Some(gags) = gags_snap {
+        vm.ext
+            .gags
+            .restore_snapshot(&gags)
+            .map_err(|e| SnapshotLoadError::Invalid(anyhow::anyhow!("restore snapshot GAGS configs: {e}")))?;
     }
 
     if header.rng_cursor.is_none() {
@@ -2106,11 +2210,13 @@ pub(crate) struct Golden {
     appearances: u32,
     pub(crate) seed: Option<u64>,
     cursor: Option<std::num::NonZeroU64>,
+    gags: crate::gags::GagsSnapshot,
 }
 
 pub(crate) fn capture_in_memory(vm: &Vm) -> Result<Golden> {
     validate_quiescent(vm)?;
     let (heap, _, appearances) = Serializer::new(vm, HashSet::default()).capture()?;
+    let gags = vm.ext.gags.capture_snapshot();
     let mut z = ZlibEncoder::new(Vec::new(), Compression::fast());
     bincode::DefaultOptions::new()
         .with_varint_encoding()
@@ -2130,6 +2236,7 @@ pub(crate) fn capture_in_memory(vm: &Vm) -> Result<Golden> {
         appearances,
         seed: crate::replay::active_rng_seed(),
         cursor: std::num::NonZeroU64::new(crate::natives::rng_cursor()),
+        gags,
     })
 }
 pub(crate) fn restore_in_memory(
@@ -2145,6 +2252,10 @@ pub(crate) fn restore_in_memory(
         .deserialize_from(&mut z)?;
     vm.compiled_resources = shared_resources;
     restore_heap_into_vm(vm, snap.appearances, heap, None)?;
+    vm.ext
+        .gags
+        .restore_snapshot(&snap.gags)
+        .map_err(|e| anyhow::anyhow!("restore in-memory snapshot GAGS configs: {e}"))?;
     if fresh_rng {
         crate::replay::seed_rng(crate::replay::generate_seed());
     } else {
@@ -3637,5 +3748,95 @@ var/global/ref_g_ov
             restored.flat(&b).as_ref(),
             "/datum/redef/proc/g|/datum/redef/g|0|r1|r2(r1) || /datum/a/b2/f|/datum/a/b2/f|0|b1:1|b2(b1:1) || /proc/gp|/gp|0|gp1|gp2 || decl|ov|first|last|gdecl|gov || 1|1|1|0"
         );
+    }
+
+    #[test]
+    fn snapshot_round_trip_restores_gags_configs_and_renders_uncached_colors() {
+        use crate::gags::{Gags, TEST_CONFIG};
+        use crate::icons::{self, Blend};
+
+        let fixture = SnapFixture::build(r#"
+/world
+    maxx = 4
+    maxy = 4
+    maxz = 1
+/var/global/ready = 0
+/world/New()
+    ..()
+    ready = 1
+"#);
+        let tmp = tempfile::tempdir().unwrap();
+        let snap_path = tmp.path().join("gags_world.dmsnap");
+        let cache_dir = tmp.path().join("gags-cache");
+        let src_icon = tmp.path().join("base.dmi");
+        crate::gags::write_test_icon(&src_icon);
+        let base_loaded = icons::load(src_icon.to_str().unwrap()).unwrap();
+
+        let child_cfg = format!("{}/child_cfg", tmp.path().display());
+        let parent_cfg = format!("{}/parent_cfg", tmp.path().display());
+        let parent_json = serde_json::json!({
+            "ref_painted": [{
+                "type": "reference",
+                "reference_type": child_cfg,
+                "icon_state": "painted",
+                "blend_mode": "overlay",
+            }]
+        })
+        .to_string();
+
+        // 1. Cold boot VM, register child + parent GAGS configs, and save `.dmsnap`.
+        let mut vm = fixture.fresh_vm();
+        vm.ext.gags.cache_dir = Some(cache_dir.clone().into());
+        vm.boot(&[]).unwrap();
+        assert_eq!(
+            vm.ext.gags.load_config(&child_cfg, TEST_CONFIG, src_icon.to_str().unwrap()),
+            "OK"
+        );
+        assert_eq!(
+            vm.ext.gags.load_config(&parent_cfg, &parent_json, src_icon.to_str().unwrap()),
+            "OK"
+        );
+        let pre_out = tmp.path().join("pre.dmi");
+        assert_eq!(
+            vm.ext.gags.render_to_dmi(&parent_cfg, "#6080a0", pre_out.to_str().unwrap()),
+            "OK"
+        );
+
+        save_snapshot(&mut vm, &snap_path, "gags.dme", fixture.fingerprint, Vec::new()).unwrap();
+        let inspected: serde_json::Value =
+            serde_json::from_str(&inspect_file_json(&snap_path).unwrap()).unwrap();
+        assert_eq!(inspected["gags_configs_saved"], true);
+
+        // 2. Evict from iconforge cache, forget from CONFIGS, AND delete the original source DMI!
+        vm.ext.gags.evict_and_forget_for_test(&child_cfg);
+        vm.ext.gags.evict_and_forget_for_test(&parent_cfg);
+        std::fs::remove_file(&src_icon).unwrap();
+        assert_eq!(Gags::recipe_resident_for_test(&child_cfg), None);
+        assert_eq!(Gags::recipe_resident_for_test(&parent_cfg), None);
+
+        // 3. Restore `.dmsnap` into a fresh VM; configs must come back parked (`accessed == None`).
+        let mut restored = fixture.fresh_vm();
+        restored.ext.gags.cache_dir = Some(cache_dir.into());
+        let summary = load_and_restore(&mut restored, &snap_path, &fixture.fingerprint, &[]).unwrap();
+        assert!(summary.gc_verified);
+        assert_eq!(Gags::recipe_resident_for_test(&child_cfg), Some(false));
+        assert_eq!(Gags::recipe_resident_for_test(&parent_cfg), Some(false));
+
+        // 4. Render a BRAND-NEW uncached color pair -> must activate on demand & produce valid DMI!
+        let uncached_out = tmp.path().join("post_uncached.dmi");
+        assert_eq!(
+            restored
+                .ext
+                .gags
+                .render_to_dmi(&parent_cfg, "#30b050", uncached_out.to_str().unwrap()),
+            "OK"
+        );
+        let rendered = icons::load(uncached_out.to_str().unwrap()).unwrap();
+        let expected = icons::blend_color(
+            base_loaded.state("white").unwrap().at(0, 0)[0],
+            icons::parse_color("#30b050").unwrap(),
+            Blend::from_name("multiply").unwrap(),
+        );
+        assert_eq!(rendered.state("ref_painted").unwrap().at(0, 0)[0], expected);
     }
 }

@@ -282,6 +282,53 @@ pub trait RoundSwapHandoffHook: Send + Sync {
     fn trigger_handoff(&self, exiting_id: &str);
 }
 
+/// Create a durable per-instance temporary directory `<instance_dir>/tmp`
+/// outside `/tmp` and prune stale files from prior runs on fresh spawn.
+/// Never called during live child re-adoption.
+pub(super) fn prepare_child_tmpdir(instance_dir: &Path) -> anyhow::Result<PathBuf> {
+    let child_tmp = instance_dir.join("tmp");
+    if let Ok(meta) = child_tmp.symlink_metadata() {
+        anyhow::ensure!(
+            meta.file_type().is_dir() && !meta.file_type().is_symlink(),
+            "redirected or non-directory Studio child tmpdir {}",
+            child_tmp.display()
+        );
+    } else {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&child_tmp)
+                .with_context(|| format!("create child tmpdir {}", child_tmp.display()))?;
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::create_dir(&child_tmp)
+                .with_context(|| format!("create child tmpdir {}", child_tmp.display()))?;
+        }
+    }
+    let canonical = child_tmp
+        .canonicalize()
+        .with_context(|| format!("canonicalize child tmpdir {}", child_tmp.display()))?;
+    anyhow::ensure!(
+        canonical.is_dir() && canonical == child_tmp,
+        "redirected Studio child tmpdir {}",
+        child_tmp.display()
+    );
+    if let Ok(entries) = std::fs::read_dir(&child_tmp) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                let _ = std::fs::remove_dir_all(&path);
+            } else {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+    }
+    Ok(child_tmp)
+}
+
 /// Manages live child processes, log buffers, telemetry polling, and lifecycle actions.
 pub struct Supervisor {
     store: Arc<Store>,
@@ -886,10 +933,36 @@ impl Supervisor {
             .env_remove("DMRUN_DEPLOY_HOLD");
         if let Some(plan) = hold { cmd.env("DMRUN_DEPLOY_HOLD", plan.to_string()); }
 
+        // Isolate managed game child temporary files in Studio's durable per-instance
+        // state directory (`<instance_dir>/tmp`) so children never inherit Studio's
+        // systemd `PrivateTmp` mount and survive zero-downtime Studio restarts.
+        let inst_dir = self.store.instance_dir(instance_id).ok();
+        let child_tmp = inst_dir
+            .as_deref()
+            .and_then(|dir| match prepare_child_tmpdir(dir) {
+                Ok(tmp) => Some(tmp),
+                Err(err) => {
+                    eprintln!(
+                        "[studio] failed to prepare isolated tmpdir for '{instance_id}': {err:#}"
+                    );
+                    None
+                }
+            });
+        if let Some(ref tmp) = child_tmp {
+            #[cfg(unix)]
+            cmd.env("TMPDIR", tmp);
+            #[cfg(windows)]
+            cmd.env("TEMP", tmp).env("TMP", tmp);
+        }
+        #[cfg(unix)]
+        let isolated_tmpdir = child_tmp
+            .as_deref()
+            .is_some_and(handoff::is_isolated_tmpdir_path);
+
         #[cfg(unix)]
         let unix_handoff_setup = (|| -> Option<(PathBuf, PathBuf, PathBuf)> {
-            let inst_dir = self.store.instance_dir(instance_id).ok()?;
-            let sock_path = handoff::socket_path_for_ticket(&inst_dir, &ticket)?;
+            let inst_dir = inst_dir.as_deref()?;
+            let sock_path = handoff::socket_path_for_ticket(inst_dir, &ticket)?;
             let stdout_log = inst_dir.join("console-stdout.log");
             let stderr_log = inst_dir.join("console-stderr.log");
             let out_file = handoff::open_console_log(&stdout_log).ok()?;
@@ -953,6 +1026,8 @@ impl Supervisor {
                     stderr_log: stderr_log.clone(),
                     stderr_offset: Arc::clone(&err_off),
                     control_socket_ready: AtomicBool::new(false),
+                    isolated_tmpdir,
+                    private_tmp_warned: AtomicBool::new(false),
                 };
                 (Some(rt), Some((stdout_log, out_off, stderr_log, err_off)))
             }

@@ -52,6 +52,8 @@ pub(super) struct HandoffManifest {
     pub(super) stderr_offset: u64,
     #[serde(default)]
     pub(super) pending_plan: Option<HandoffPlan>,
+    #[serde(default)]
+    pub(super) isolated_tmpdir: bool,
 }
 
 #[cfg(unix)]
@@ -64,6 +66,59 @@ pub(super) struct HandoffRuntime {
     pub(super) stderr_log: PathBuf,
     pub(super) stderr_offset: Arc<AtomicU64>,
     pub(super) control_socket_ready: AtomicBool,
+    pub(super) isolated_tmpdir: bool,
+    pub(super) private_tmp_warned: AtomicBool,
+}
+
+/// True when `path` is an absolute path with no `..` traversal that resides
+/// outside systemd `PrivateTmp`-mounted directories (`/tmp` and `/var/tmp`).
+#[cfg(unix)]
+pub(crate) fn is_isolated_tmpdir_path(path: &Path) -> bool {
+    if !path.is_absolute() {
+        return false;
+    }
+    if path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return false;
+    }
+    !path.starts_with("/tmp") && !path.starts_with("/var/tmp")
+}
+
+/// Inspect a Linux `/proc/<pid>/environ` NUL-delimited byte buffer and return
+/// `true` iff `TMPDIR` is explicitly set to an isolated path outside `/tmp` and `/var/tmp`.
+#[cfg(unix)]
+pub(crate) fn parse_proc_environ_isolated_tmpdir(environ_bytes: &[u8]) -> bool {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    for entry in environ_bytes.split(|&b| b == 0) {
+        if let Some(val) = entry.strip_prefix(b"TMPDIR=") {
+            if val.is_empty() {
+                return false;
+            }
+            return is_isolated_tmpdir_path(Path::new(OsStr::from_bytes(val)));
+        }
+    }
+    false
+}
+
+#[cfg(target_os = "linux")]
+fn linux_pid_has_isolated_tmpdir(pid: u32) -> Option<bool> {
+    let bytes = std::fs::read(format!("/proc/{pid}/environ")).ok()?;
+    Some(parse_proc_environ_isolated_tmpdir(&bytes))
+}
+
+#[cfg(unix)]
+fn child_has_isolated_tmpdir(pid: u32, recorded: bool) -> bool {
+    if recorded {
+        return true;
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(actual) = linux_pid_has_isolated_tmpdir(pid) {
+        return actual;
+    }
+    false
 }
 
 #[cfg(unix)]
@@ -467,10 +522,18 @@ fn spawn_adopted_monitor(
 impl Supervisor {
     /// True when every currently running managed child supports zero-downtime
     /// Unix socket handoff across Studio self-replacement (accepted, not in a
-    /// pending deploy, and verified `control_socket: true`).
+    /// pending deploy, verified `control_socket: true`, and isolated `TMPDIR`
+    /// whenever Studio runs under systemd `PrivateTmp=true`).
     pub fn all_managed_children_handoff_ready(&self) -> bool {
+        self.all_managed_children_handoff_ready_for_private_tmp(
+            crate::self_update::running_under_systemd_private_tmp(),
+        )
+    }
+
+    pub fn all_managed_children_handoff_ready_for_private_tmp(&self, private_tmp: bool) -> bool {
         #[cfg(not(unix))]
         {
+            let _ = private_tmp;
             return false;
         }
         #[cfg(unix)]
@@ -511,9 +574,26 @@ impl Supervisor {
                     }
                 }
                 drop(plan_guard);
+                let mut warn_msg = None;
                 let ready = managed.handoff.lock().unwrap().as_ref().is_some_and(|rt| {
-                    rt.control_socket_ready.load(Ordering::Acquire) && rt.socket_path.exists()
+                    if !rt.control_socket_ready.load(Ordering::Acquire) || !rt.socket_path.exists() {
+                        return false;
+                    }
+                    if private_tmp && !child_has_isolated_tmpdir(managed.pid, rt.isolated_tmpdir) {
+                        if !rt.private_tmp_warned.swap(true, Ordering::AcqRel) {
+                            warn_msg = Some(format!(
+                                "deferring zero-downtime Studio handoff for '{id}' (pid={}): Studio is running under systemd PrivateTmp=true while this child was started without an isolated TMPDIR outside /tmp; waiting for round end so child /tmp is not stranded",
+                                managed.pid
+                            ));
+                        }
+                        return false;
+                    }
+                    true
                 });
+                if let Some(msg) = warn_msg {
+                    eprintln!("[studio] {msg}");
+                    self.push_studio_log(&id, msg);
+                }
                 if !ready {
                     return false;
                 }
@@ -594,6 +674,16 @@ impl Supervisor {
             if !rt.control_socket_ready.load(Ordering::Acquire) || !rt.socket_path.exists() {
                 return false;
             }
+            let isolated_tmpdir = child_has_isolated_tmpdir(managed.pid, rt.isolated_tmpdir);
+            if crate::self_update::running_under_systemd_private_tmp() && !isolated_tmpdir {
+                let msg = format!(
+                    "skipping zero-downtime live handoff for '{id}' (pid={}) under systemd PrivateTmp=true because child lacks an isolated TMPDIR outside /tmp; falling back to graceful stop",
+                    managed.pid
+                );
+                eprintln!("[studio] {msg}");
+                self.push_studio_log(id, msg);
+                return false;
+            }
             if let Err(err) = ping_control_socket(&rt.socket_path, &rt.ticket) {
                 self.push_studio_log(
                     id,
@@ -615,6 +705,7 @@ impl Supervisor {
                 stderr_log: rt.stderr_log.clone(),
                 stderr_offset: rt.stderr_offset.load(Ordering::Acquire),
                 pending_plan,
+                isolated_tmpdir,
             }
         };
         let Ok(handoff_path) = self.store.handoff_path(id) else {
@@ -834,6 +925,8 @@ impl Supervisor {
                 stderr_log: manifest.stderr_log.clone(),
                 stderr_offset: Arc::clone(&stderr_offset),
                 control_socket_ready: AtomicBool::new(true),
+                isolated_tmpdir: child_has_isolated_tmpdir(manifest.pid, manifest.isolated_tmpdir),
+                private_tmp_warned: AtomicBool::new(false),
             })),
             control_sock: Mutex::new(Some(stream)),
         });
@@ -1259,5 +1352,212 @@ sys.exit(exit_code[0])
         op2.store.reserve_world(&rec2.config, None).unwrap();
         let _fresh_ws = dmrun_core::deployment::lock_workspace(&worktree).unwrap();
         op2.shutdown_and_join();
+    }
+
+    #[test]
+    fn child_receives_durable_instance_tmpdir_and_private_tmp_guards_legacy_children() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("studio-data");
+        let worktree = dir.path().join("world");
+        let simulated_studio_tmp = dir.path().join("studio-private-tmp");
+        std::fs::create_dir_all(&worktree).unwrap();
+        std::fs::create_dir_all(&simulated_studio_tmp).unwrap();
+        std::fs::write(worktree.join("game.dme"), "// mock").unwrap();
+        let mock_bin = dir.path().join("mock-dmrun");
+        write_mock_handoff_world_script(&mock_bin);
+
+        let probe_sock = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = probe_sock.local_addr().unwrap().port();
+        drop(probe_sock);
+
+        let shutdown1 = Arc::new(AtomicBool::new(false));
+        let op1 = OperatorManager::new(
+            data_dir.clone(),
+            Some(mock_bin.clone()),
+            Arc::clone(&shutdown1),
+            false,
+        )
+        .unwrap();
+        op1.store
+            .create(CreateInstanceRequest {
+                id: Some("live".into()),
+                name: "Live Game".into(),
+                worktree_dir: Some(worktree.display().to_string()),
+                dme_path: Some("game.dme".into()),
+                http_port: Some(port),
+                bind_addr: Some("127.0.0.1".into()),
+                auto_start: Some(true),
+                auto_restart: Some(true),
+                ..Default::default()
+            })
+            .unwrap();
+
+        // Pre-populate a stale file in `<instance_dir>/tmp` -> fresh spawn must prune it.
+        let inst_dir = op1.store.instance_dir("live").unwrap();
+        let expected_child_tmp = inst_dir.join("tmp");
+        std::fs::create_dir_all(&expected_child_tmp).unwrap();
+        let stale_file = expected_child_tmp.join("stale-from-old-round.tmp");
+        std::fs::write(&stale_file, b"stale").unwrap();
+
+        let pid = op1.supervisor.start("live").unwrap();
+        assert!(
+            !stale_file.exists(),
+            "fresh instance spawn must prune stale files in <instance_dir>/tmp"
+        );
+        assert!(expected_child_tmp.is_dir());
+
+        // On Linux, verify child's live `/proc/<pid>/environ` received exact `<instance_dir>/tmp`.
+        #[cfg(target_os = "linux")]
+        {
+            let environ = std::fs::read(format!("/proc/{pid}/environ")).unwrap();
+            let expected_entry = format!("TMPDIR={}", expected_child_tmp.display());
+            assert!(
+                environ
+                    .split(|&b| b == 0)
+                    .any(|e| e == expected_entry.as_bytes()),
+                "child TMPDIR must be set to {}",
+                expected_child_tmp.display()
+            );
+        }
+
+        // Wait for child to become ready & handoff-capable.
+        let deadline = Instant::now() + Duration::from_secs(6);
+        while Instant::now() < deadline {
+            op1.supervisor.poll_telemetry_tick();
+            if op1.all_managed_children_handoff_ready() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(80));
+        }
+        assert!(op1.all_managed_children_handoff_ready());
+
+        // Deleting Studio's own temp directory must leave `<instance_dir>/tmp` intact & writable.
+        std::fs::remove_dir_all(&simulated_studio_tmp).unwrap();
+        assert!(!simulated_studio_tmp.exists());
+        let live_child_file = expected_child_tmp.join("active-round.dmi");
+        std::fs::write(&live_child_file, b"live-data").unwrap();
+        assert_eq!(std::fs::read(&live_child_file).unwrap(), b"live-data");
+
+        // Verify PrivateTmp guard:
+        // 1. A child without isolated TMPDIR (here `data_dir` is under `/tmp`, mimicking a
+        //    legacy child whose TMPDIR is unset or under `/tmp`) must block mid-round handoff
+        //    when `private_tmp == true` and emit a clear warning!
+        let live_mapping = LiveMappingManager::new();
+        let worlds = Worlds::default();
+        let su_preserve = SelfUpdater::with_target_and_fp(
+            SelfUpdateConfig {
+                reboot_exit_code: Some(75),
+                preserve_children_on_restart: Some(true),
+                ..Default::default()
+            },
+            None,
+            None,
+        );
+        assert!(
+            !su_preserve.can_preserve_children_with_private_tmp(&op1, true),
+            "PrivateTmp=true must refuse mid-round handoff for child with TMPDIR under /tmp"
+        );
+        let busy_legacy = su_preserve.busy_reasons_with_private_tmp(
+            &op1,
+            &live_mapping,
+            &worlds,
+            false,
+            true,
+        );
+        assert!(
+            busy_legacy.contains(&"managed_players_online"),
+            "unsafe PrivateTmp handoff must defer like active players: {busy_legacy:?}"
+        );
+        let studio_logs = op1.supervisor.log_hub("live").snapshot(50, 0);
+        assert!(
+            studio_logs
+                .iter()
+                .any(|l| l.stream == "studio" && l.text.contains("PrivateTmp=true")),
+            "expected PrivateTmp deferral warning in studio logs"
+        );
+
+        // 2. Once child has an isolated TMPDIR outside `/tmp` (production `/var/lib/dmrun/...`),
+        //    PrivateTmp=true permits zero-downtime handoff cleanly!
+        {
+            let managed = op1.supervisor.processes.lock().unwrap().get("live").cloned().unwrap();
+            let mut guard = managed.handoff.lock().unwrap();
+            guard.as_mut().unwrap().isolated_tmpdir = true;
+        }
+        assert!(su_preserve.can_preserve_children_with_private_tmp(&op1, true));
+        assert!(su_preserve
+            .busy_reasons_with_private_tmp(&op1, &live_mapping, &worlds, false, true)
+            .is_empty());
+
+        // 3. Re-adoption across handoff must NOT prune active files in `<instance_dir>/tmp`!
+        let handed_off = op1.handoff_and_join();
+        assert_eq!(handed_off, 1);
+        drop(op1);
+
+        // Wait briefly for op1's detached `studio-watch-live` thread (75ms poll) to drop
+        // its `Arc<Supervisor>` and release `.studio.lock` in this single-process test.
+        let shutdown2 = Arc::new(AtomicBool::new(false));
+        let open_deadline = Instant::now() + Duration::from_secs(2);
+        let op2 = loop {
+            match OperatorManager::new(
+                data_dir.clone(),
+                Some(mock_bin.clone()),
+                Arc::clone(&shutdown2),
+                false,
+            ) {
+                Ok(op) => break op,
+                Err(_) if Instant::now() < open_deadline => {
+                    thread::sleep(Duration::from_millis(25));
+                }
+                Err(err) => panic!("failed to open Studio #2 after handoff: {err:#}"),
+            }
+        };
+        assert_eq!(op2.supervisor.adopt_handed_off_children(), 1);
+        assert!(
+            live_child_file.exists(),
+            "re-adoption must NOT prune files inside <instance_dir>/tmp"
+        );
+        assert!(op2.supervisor.stop("live").unwrap());
+        assert!(try_reap_pid(pid).is_some());
+        op2.shutdown_and_join();
+    }
+
+    #[test]
+    fn isolated_tmpdir_path_and_proc_environ_helpers_classify_correctly() {
+        assert!(is_isolated_tmpdir_path(Path::new(
+            "/var/lib/dmrun/studio/instances/live/tmp"
+        )));
+        assert!(!is_isolated_tmpdir_path(Path::new("/tmp")));
+        assert!(!is_isolated_tmpdir_path(Path::new("/tmp/foo")));
+        assert!(!is_isolated_tmpdir_path(Path::new("/var/tmp")));
+        assert!(!is_isolated_tmpdir_path(Path::new("/var/tmp/bar")));
+        assert!(!is_isolated_tmpdir_path(Path::new("relative/tmp")));
+        assert!(!is_isolated_tmpdir_path(Path::new("/var/lib/../tmp/foo")));
+
+        assert!(!parse_proc_environ_isolated_tmpdir(b"PATH=/usr/bin\0HOME=/root\0"));
+        assert!(!parse_proc_environ_isolated_tmpdir(b"TMPDIR=\0PATH=/usr/bin\0"));
+        assert!(!parse_proc_environ_isolated_tmpdir(b"TMPDIR=/tmp\0PATH=/usr/bin\0"));
+        assert!(!parse_proc_environ_isolated_tmpdir(b"TMPDIR=/tmp/sub\0"));
+        assert!(!parse_proc_environ_isolated_tmpdir(b"TMPDIR=/var/tmp/sub\0"));
+        assert!(parse_proc_environ_isolated_tmpdir(
+            b"PATH=/usr/bin\0TMPDIR=/var/lib/dmrun/studio/instances/live/tmp\0"
+        ));
+
+        // Legacy v1 HandoffManifest JSON without `isolated_tmpdir` defaults to false.
+        let legacy_json = r#"{
+            "version": 1,
+            "instance_id": "live",
+            "pid": 1234,
+            "ticket": "abcd",
+            "socket_path": "/var/lib/dmrun/studio/instances/live/ctl-abcd.sock",
+            "binary_path": "/opt/dmrun/dmrun",
+            "binary_sha256": "deadbeef",
+            "started_at_ms": 1,
+            "stdout_log": "/var/lib/dmrun/studio/instances/live/console-stdout.log",
+            "stdout_offset": 0,
+            "stderr_log": "/var/lib/dmrun/studio/instances/live/console-stderr.log",
+            "stderr_offset": 0
+        }"#;
+        let parsed: HandoffManifest = serde_json::from_str(legacy_json).unwrap();
+        assert!(!parsed.isolated_tmpdir);
     }
 }

@@ -23,6 +23,49 @@ use crate::live_mapping::LiveMappingManager;
 use crate::operator::OperatorManager;
 use crate::preview::Worlds;
 
+/// Parse `/proc/self/mountinfo` and return `true` when the active `/tmp` mount
+/// originates from a systemd `PrivateTmp=true` directory (`systemd-private-...`).
+pub(crate) fn parse_mountinfo_has_systemd_private_tmp(mountinfo: &str) -> bool {
+    let mut active_tmp_private = false;
+    for line in mountinfo.lines() {
+        // Format: mount_id parent_id major:minor root mount_point options [optional...] - fs_type source super_options
+        let Some((before_sep, after_sep)) = line.split_once(" - ") else {
+            continue;
+        };
+        let mut pre = before_sep.split_ascii_whitespace();
+        let (Some(_mount_id), Some(_parent_id), Some(_dev), Some(root), Some(mount_point)) =
+            (pre.next(), pre.next(), pre.next(), pre.next(), pre.next())
+        else {
+            continue;
+        };
+        if mount_point != "/tmp" {
+            continue;
+        }
+        let mut post = after_sep.split_ascii_whitespace();
+        let _fs_type = post.next();
+        let source = post.next().unwrap_or("");
+        active_tmp_private =
+            root.contains("systemd-private-") || source.contains("systemd-private-");
+    }
+    active_tmp_private
+}
+
+/// True on Linux when Studio is running inside a systemd `PrivateTmp=true` mount
+/// namespace (so restarting Studio's systemd unit would tear down `/tmp` for any
+/// surviving child that inherited `/tmp`).
+pub(crate) fn running_under_systemd_private_tmp() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::read_to_string("/proc/self/mountinfo")
+            .ok()
+            .is_some_and(|text| parse_mountinfo_has_systemd_private_tmp(&text))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
 /// Configuration for Studio self-replacement.
 #[derive(Clone, Debug, Default)]
 pub struct SelfUpdateConfig {
@@ -233,7 +276,16 @@ impl SelfUpdater {
     }
 
     pub(crate) fn can_preserve_children_now(&self, operator: &OperatorManager) -> bool {
-        self.preserve_children_enabled() && operator.all_managed_children_handoff_ready()
+        self.can_preserve_children_with_private_tmp(operator, running_under_systemd_private_tmp())
+    }
+
+    pub(crate) fn can_preserve_children_with_private_tmp(
+        &self,
+        operator: &OperatorManager,
+        private_tmp: bool,
+    ) -> bool {
+        self.preserve_children_enabled()
+            && operator.all_managed_children_handoff_ready_for_private_tmp(private_tmp)
     }
 
     fn compute_staged_pending(&self) -> bool {
@@ -309,8 +361,25 @@ impl SelfUpdater {
         worlds: &Worlds,
         platform_update_busy: bool,
     ) -> Vec<&'static str> {
+        self.busy_reasons_with_private_tmp(
+            operator,
+            live_mapping,
+            worlds,
+            platform_update_busy,
+            running_under_systemd_private_tmp(),
+        )
+    }
+
+    pub(crate) fn busy_reasons_with_private_tmp(
+        &self,
+        operator: &OperatorManager,
+        live_mapping: &LiveMappingManager,
+        worlds: &Worlds,
+        platform_update_busy: bool,
+        private_tmp: bool,
+    ) -> Vec<&'static str> {
         let mut reasons = Vec::new();
-        if !self.can_preserve_children_now(operator) {
+        if !self.can_preserve_children_with_private_tmp(operator, private_tmp) {
             if operator.managed_children_busy() {
                 reasons.push("managed_players_online");
             } else if operator.managed_child_count() > 0 {
@@ -878,5 +947,41 @@ mod tests {
         updater.trigger_round_swap_handoff();
         assert!(updater.restart_requested());
         assert_eq!(updater.restart_reason().as_deref(), Some("round_swap_handoff"));
+    }
+
+    #[test]
+    fn mountinfo_parser_detects_systemd_private_tmp_accurately() {
+        let normal_tmpfs = "\
+44 1 0:37 /root / rw,noatime shared:1 - btrfs /dev/mapper/crypted rw\n\
+68 44 0:57 / /tmp rw,nosuid,nodev shared:101 - tmpfs tmpfs rw\n\
+69 44 0:58 / /var/tmp rw,nosuid,nodev shared:102 - ext4 /dev/vda1 rw\n";
+        assert!(!parse_mountinfo_has_systemd_private_tmp(normal_tmpfs));
+
+        // Real systemd PrivateTmp=true bind-mount on a root ext4 filesystem.
+        let private_ext4 = "\
+44 1 252:1 / / rw,relatime - ext4 /dev/vda1 rw\n\
+842 820 252:1 /tmp/systemd-private-a1b2c3d4e5f6-dmrun-studio.service-XyZ123/tmp /tmp rw,relatime - ext4 /dev/vda1 rw\n";
+        assert!(parse_mountinfo_has_systemd_private_tmp(private_ext4));
+
+        // Real systemd PrivateTmp=true bind-mount on a tmpfs /tmp (stacked over host /tmp).
+        let private_tmpfs_stacked = "\
+68 44 0:57 / /tmp rw,nosuid,nodev - tmpfs tmpfs rw\n\
+843 820 0:57 /systemd-private-a1b2c3d4e5f6-dmrun-studio.service-AbCdEf/tmp /tmp rw,nosuid,nodev - tmpfs tmpfs rw\n";
+        assert!(parse_mountinfo_has_systemd_private_tmp(private_tmpfs_stacked));
+
+        // Systemd PrivateTmp directory already unlinked (`//deleted`) or source column match.
+        let private_deleted = "\
+844 820 0:57 /systemd-private-deadbeef-dmrun-studio.service-999999/tmp//deleted /tmp rw,nosuid,nodev - tmpfs tmpfs rw\n";
+        assert!(parse_mountinfo_has_systemd_private_tmp(private_deleted));
+
+        let private_source_col = "\
+845 820 0:57 / /tmp rw,nosuid,nodev - tmpfs /tmp/systemd-private-abc-dmrun-studio.service-123/tmp rw\n";
+        assert!(parse_mountinfo_has_systemd_private_tmp(private_source_col));
+
+        // Unrelated mount containing systemd-private- (NOT mounted on /tmp) must not match.
+        let unrelated_mount = "\
+68 44 0:57 / /tmp rw,nosuid,nodev - tmpfs tmpfs rw\n\
+846 820 0:57 /systemd-private-abc-other.service-123/tmp /mnt/other rw - tmpfs tmpfs rw\n";
+        assert!(!parse_mountinfo_has_systemd_private_tmp(unrelated_mount));
     }
 }

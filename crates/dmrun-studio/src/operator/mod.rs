@@ -469,6 +469,11 @@ impl OperatorManager {
         self.supervisor.all_managed_children_handoff_ready()
     }
 
+    pub fn all_managed_children_handoff_ready_for_private_tmp(&self, private_tmp: bool) -> bool {
+        self.supervisor
+            .all_managed_children_handoff_ready_for_private_tmp(private_tmp)
+    }
+
     pub fn set_handoff_hook(&self, hook: Arc<dyn supervisor::RoundSwapHandoffHook>) {
         self.supervisor.set_handoff_hook(hook);
     }
