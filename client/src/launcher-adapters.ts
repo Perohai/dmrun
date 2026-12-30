@@ -243,36 +243,130 @@ export function normalizePassportReturnUrl(raw: string | null | undefined): stri
   }
 }
 
+export type ReplayFetchErrorCode =
+  | 'hub_no_local_replays'
+  | 'server_replays_disabled'
+  | 'cors_or_network'
+  | 'http_error'
+  | 'invalid_response'
+  | 'network';
+
+export interface ReplayFetchError extends Error {
+  code?: ReplayFetchErrorCode;
+  status?: number;
+}
+
+/** Normalize a user-supplied or directory server URL into a replay API base (no trailing slash or `/api/replays`). */
+export function resolveReplayApiBase(raw?: string | null): string {
+  const trimmed = (raw ?? '').trim();
+  if (!trimmed) return '';
+  const base = normalizeHttpBase(trimmed);
+  if (!base || !/^https?:\/\//i.test(base)) return '';
+  try {
+    const parsed = new URL(base);
+    if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || parsed.username || parsed.password) return '';
+    let cleanPath = parsed.pathname.replace(/\/+$/, '');
+    cleanPath = cleanPath.replace(/\/api\/replays(?:\/.*)?$/i, '');
+    return `${parsed.origin}${cleanPath}`;
+  } catch {
+    return '';
+  }
+}
+
 export class WebLauncherAdapter implements LauncherHostAdapter {
   readonly mode = 'web' as const;
-  async listReplays() {
+  async listReplays(address = '') {
     const locale = this.app?.getLocale() ?? detectDocumentLocale(typeof document !== 'undefined' ? document : null);
-    const res = await this.fetchImpl('/api/replays',{cache:'no-store'});
-    if (!res.ok) throw Error(replayText(locale, 'listingUnavailable'));
-    const items = await res.json();
-    const list = Array.isArray(items) ? items : items.replays ?? items.items ?? [];
-    return list.map((row:import('./replay-browser.js').ReplayListing & {header?:object})=>({...row.header,...row}));
+    const trimmed = address.trim();
+    const base = resolveReplayApiBase(trimmed);
+    if (trimmed && !base) {
+      const err = new Error(replayText(locale, 'serverReplaysCorsError')) as ReplayFetchError;
+      err.code = 'cors_or_network';
+      throw err;
+    }
+    const url = base ? `${base}/api/replays` : '/api/replays';
+    let res: Response;
+    try {
+      res = await this.fetchImpl(url, { cache: 'no-store' });
+    } catch {
+      const err = new Error(replayText(locale, base ? 'serverReplaysCorsError' : 'listingUnavailable')) as ReplayFetchError;
+      err.code = base ? 'cors_or_network' : 'network';
+      throw err;
+    }
+    const ctype = (res.headers?.get?.('content-type') ?? '').toLowerCase();
+    if (!res.ok) {
+      const isHub404 = !base && res.status === 404;
+      const isServerDisabled = Boolean(base) && res.status === 404;
+      const err = new Error(
+        replayText(
+          locale,
+          isHub404 ? 'hubSelectServerHint' : isServerDisabled ? 'serverReplaysDisabled' : 'listingUnavailable',
+        ),
+      ) as ReplayFetchError;
+      err.code = isHub404 ? 'hub_no_local_replays' : isServerDisabled ? 'server_replays_disabled' : 'http_error';
+      err.status = res.status;
+      throw err;
+    }
+    // Static hub/mirror sites (e.g. dmrun.org, dmrun.spacestation14cn.com) commonly
+    // return index.html (text/html) as SPA fallback for /api/replays.
+    if (ctype && !ctype.includes('json')) {
+      const err = new Error(replayText(locale, !base ? 'hubSelectServerHint' : 'serverReplaysDisabled')) as ReplayFetchError;
+      err.code = !base ? 'hub_no_local_replays' : 'server_replays_disabled';
+      throw err;
+    }
+    let items: unknown;
+    try {
+      items = await res.json();
+    } catch {
+      const err = new Error(replayText(locale, !base ? 'hubSelectServerHint' : 'listingUnavailable')) as ReplayFetchError;
+      err.code = !base ? 'hub_no_local_replays' : 'invalid_response';
+      throw err;
+    }
+    const list = Array.isArray(items)
+      ? items
+      : (items && typeof items === 'object'
+        ? ((items as { replays?: unknown; items?: unknown }).replays ?? (items as { items?: unknown }).items ?? [])
+        : []);
+    if (!Array.isArray(list)) return [];
+    return list.map((row: import('./replay-browser.js').ReplayListing & { header?: object }) => {
+      const merged: import('./replay-browser.js').ReplayListing = { ...row.header, ...row };
+      const id = String(merged.id ?? merged.round_id ?? '');
+      if (base && id) {
+        merged.path = `${base}/api/replays/${encodeURIComponent(id)}/file`;
+        merged.asset_base = base;
+        merged.source_base = base;
+      }
+      return merged;
+    });
   }
-  async replayDetails(id:string) {
+  async replayDetails(id: string, address = '') {
     const locale = this.app?.getLocale() ?? detectDocumentLocale(typeof document !== 'undefined' ? document : null);
-    const res=await this.fetchImpl('/api/replays/'+encodeURIComponent(id)+'/index');
+    const base = resolveReplayApiBase(address);
+    const url = `${base}/api/replays/${encodeURIComponent(id)}/index`;
+    const res = await this.fetchImpl(url);
     if (!res.ok) throw Error(replayText(locale, 'indexUnavailable'));
-    const {index}=await res.json();
-    return {markers:index.markers?.length, mobs:index.mobs?.length, player_count:index.player_count};
+    const { index } = await res.json();
+    return { markers: index.markers?.length, mobs: index.mobs?.length, player_count: index.player_count };
   }
-  openReplay(source?:File|string, _assetBase?:string, openExport=false) {
+  openReplay(source?: File | string, assetBase?: string, openExport = false) {
     if (!source) return;
     const locale = this.app?.getLocale() ?? detectDocumentLocale(typeof document !== 'undefined' ? document : null);
-    const frame=document.createElement('iframe');
-    frame.title=replayText(locale, 'replayTitle');
-    frame.style.cssText='position:fixed;inset:0;width:100%;height:100%;border:none;z-index:2147483600;background:#101219';
-    const onMessage=(e:MessageEvent)=>{
-      if (e.origin!==location.origin || e.source!==frame.contentWindow) return;
-      if (e.data==='replay-ready') frame.contentWindow?.postMessage({source, locale, export: openExport},location.origin);
-      if (e.data==='replay-close') {frame.remove();window.removeEventListener('message',onMessage);}
+    const cleanAssetBase = resolveReplayApiBase(assetBase) || undefined;
+    const frame = document.createElement('iframe');
+    frame.title = replayText(locale, 'replayTitle');
+    frame.style.cssText = 'position:fixed;inset:0;width:100%;height:100%;border:none;z-index:2147483600;background:#101219';
+    const onMessage = (e: MessageEvent) => {
+      if (e.origin !== location.origin || e.source !== frame.contentWindow) return;
+      if (e.data === 'replay-ready') {
+        frame.contentWindow?.postMessage(
+          { source, ...(cleanAssetBase ? { assetBase: cleanAssetBase } : {}), locale, export: openExport },
+          location.origin,
+        );
+      }
+      if (e.data === 'replay-close') { frame.remove(); window.removeEventListener('message', onMessage); }
     };
-    window.addEventListener('message',onMessage);
-    frame.src=`./replay.html?replay=1&locale=${encodeURIComponent(locale)}${openExport ? '&export=1' : ''}`;
+    window.addEventListener('message', onMessage);
+    frame.src = `./replay.html?replay=1&locale=${encodeURIComponent(locale)}${openExport ? '&export=1' : ''}`;
     document.body.append(frame);
   }
   private app: LauncherApp | null = null;

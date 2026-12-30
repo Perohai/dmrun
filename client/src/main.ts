@@ -21,7 +21,7 @@ import {
   backingSize, resolutionFactor, worldBackingSize, worldEffects, protectPresentation, hasNativeWorldSurfaces, reconstructsWorldPixels,
   type MapSize,
 } from './graphics-quality.js';
-import { serverPath } from './server-path.js';
+import { serverPath, setServerBase } from './server-path.js';
 import { binaryFallback, inflateFrame, rawInflater, socketUrl, SocketDecoder } from './socket.js';
 import { ViewRescue, type RescueWire } from './view-rescue.js';
 import { ViewQuicSocket, viewQuicOffer } from './view-quic.js';
@@ -8036,9 +8036,59 @@ let autoCmdSent = false;
 
 installCustomSelectObserver(document);
 
-async function openPlayback(source:File|string, explicitLocale?:string | null, initialExportOpen=false) {
+function isSafeReplayId(id: string): boolean {
+  return id.length > 0 && id.length <= 128 && !id.startsWith('.') && !id.includes('..') && /^[A-Za-z0-9._-]+$/.test(id);
+}
+
+function isValidReplaySourceUrl(raw: string): boolean {
+  const rel = /^\/(?:[A-Za-z0-9._-]+\/)*api\/replays\/([A-Za-z0-9._-]+)\/file$/.exec(raw);
+  if (rel) return isSafeReplayId(rel[1]);
+  try {
+    const parsed = new URL(raw);
+    if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || parsed.username || parsed.password || parsed.search || parsed.hash) {
+      return false;
+    }
+    const m = /^(?:\/[A-Za-z0-9._-]+)*\/api\/replays\/([A-Za-z0-9._-]+)\/file$/.exec(parsed.pathname);
+    return Boolean(m && isSafeReplayId(m[1]));
+  } catch {
+    return false;
+  }
+}
+
+function deriveReplayAssetBase(source: File | string, explicitAssetBase?: string | null): string {
+  const explicit = (explicitAssetBase ?? '').trim();
+  if (explicit) {
+    try {
+      const parsed = new URL(explicit);
+      if ((parsed.protocol === 'http:' || parsed.protocol === 'https:') && !parsed.username && !parsed.password) {
+        const cleanPath = parsed.pathname === '/' ? '' : parsed.pathname.replace(/\/+$/, '');
+        return `${parsed.origin}${cleanPath}`;
+      }
+    } catch {
+      /* fall through */
+    }
+  }
+  if (typeof source === 'string' && /^https?:\/\//i.test(source)) {
+    try {
+      const parsed = new URL(source);
+      if ((parsed.protocol === 'http:' || parsed.protocol === 'https:') && !parsed.username && !parsed.password) {
+        const stripped = parsed.pathname.replace(/\/api\/replays\/[A-Za-z0-9._-]+\/file$/, '');
+        const cleanPath = stripped === '/' ? '' : stripped.replace(/\/+$/, '');
+        return `${parsed.origin}${cleanPath}`;
+      }
+    } catch {
+      /* ignore */
+    }
+  }
+  return '';
+}
+
+async function openPlayback(source:File|string, explicitLocale?:string | null, initialExportOpen=false, explicitAssetBase?:string | null) {
   const locale = normalizeLocale(explicitLocale || qs.get('locale') || document.documentElement.lang || navigator.language, 'zh-Hans');
+  const resolvedAssetBase = deriveReplayAssetBase(source, explicitAssetBase);
+  setServerBase(resolvedAssetBase || null);
   const close=()=>{
+    setServerBase(null);
     if (window.parent !== window) window.parent.postMessage('replay-close',location.origin);
     else location.href = location.pathname;
   };
@@ -8134,20 +8184,18 @@ async function openPlayback(source:File|string, explicitLocale?:string | null, i
   } catch (error) { fail(error); }
 }
 
-const isSafeReplayId = (id: string) =>
-  id.length > 0 && id.length <= 128 && !id.startsWith('.') && !id.includes('..') && /^[A-Za-z0-9._-]+$/.test(id);
 const replayParam = qs.get('replay');
 if (replayParam==='1' && window.parent!==window) {
   const receive=(e:MessageEvent)=>{
     if (e.origin!==location.origin || e.source!==window.parent) return;
     const source=e.data?.source;
-    const validPath = typeof source==='string' && /^\/api\/replays\/([A-Za-z0-9._-]+)\/file$/.exec(source);
-    if (!(source instanceof File) && !(validPath && isSafeReplayId(validPath[1]))) return;
+    if (!(source instanceof File) && !(typeof source==='string' && isValidReplaySourceUrl(source))) return;
     window.removeEventListener('message',receive);
     void openPlayback(
       source,
       typeof e.data?.locale === 'string' ? e.data.locale : undefined,
       e.data?.export === true,
+      typeof e.data?.assetBase === 'string' ? e.data.assetBase : undefined,
     );
   };
   window.addEventListener('message',receive);

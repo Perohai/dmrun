@@ -1,4 +1,4 @@
-import { replayBrowser } from './replay-browser.js';
+import { replayBrowser, type ReplayBrowserHandle, type ReplaySourceOption } from './replay-browser.js';
 // Unified DMRun Launcher UI — powers BOTH:
 //   1. Native Desktop Launcher inside native-client's transparent WebView (via NativeLauncherAdapter)
 //   2. Standalone Web Launcher deployed to Cloudflare Workers on dmrun.org
@@ -74,6 +74,7 @@ import {
   canonicalSsoDomainKey,
   displayHostWithPort,
   normalizeHttpBase,
+  resolveServerWebUrl,
   buildDmrunStudioProtocolUrl,
   buildStudioRemoteUrl,
   detectUserOs,
@@ -268,6 +269,8 @@ export class LauncherApp {
   private heroSnapshot = '';
   private titlebarSnapshot = '';
   private directSnapshot = '';
+  private replayBrowserHandle: ReplayBrowserHandle | null = null;
+  private replayBrowserLocale: Locale | null = null;
   private modalReturnFocus: HTMLElement | null = null;
   private authViewSnapshot = '';
   private stationCache?: UnifiedStation[];
@@ -2907,6 +2910,13 @@ export class LauncherApp {
       for (const filter of this.bodyEl.querySelectorAll<HTMLElement>('[data-sites-filter]')) {
         filter.setAttribute('aria-pressed', String(this.sitesFilter === filter.dataset.sitesFilter));
       }
+    } else if (
+      this.tab === 'replays' &&
+      previousTab === 'replays' &&
+      this.replayBrowserHandle &&
+      this.replayBrowserLocale === this.locale
+    ) {
+      this.replayBrowserHandle.updateSources(this.buildReplaySources());
     } else {
       this.landingLayout = layout;
       this.heroSnapshot = '';
@@ -2926,7 +2936,30 @@ export class LauncherApp {
     }
   }
 
+  private buildReplaySources(): ReplaySourceOption[] {
+    const seen = new Set<string>();
+    const out: ReplaySourceOption[] = [];
+    for (const st of this.buildUnifiedStations()) {
+      const rawUrl = st.webUrl || resolveServerWebUrl(st.address, st.webUrl);
+      if (!rawUrl) continue;
+      const base = normalizeHttpBase(rawUrl);
+      if (!base || !/^https?:\/\//i.test(base) || seen.has(base)) continue;
+      seen.add(base);
+      const label = st.liveName || st.name || base.replace(/^https?:\/\//i, '');
+      out.push({
+        id: base,
+        label,
+        url: base,
+        online: st.online === true,
+      });
+    }
+    out.sort((a, b) => Number(Boolean(b.online)) - Number(Boolean(a.online)));
+    return out;
+  }
+
   private renderPage(): void {
+    this.replayBrowserHandle = null;
+    this.replayBrowserLocale = null;
     this.bodyEl.replaceChildren();
     const isHome = this.isHomeTab();
     this.bodyEl.dataset.tab = isHome ? 'home' : this.tab;
@@ -2945,7 +2978,10 @@ export class LauncherApp {
 
     const wrap = this.doc.createElement('div');
     wrap.className = 'dm-lwrap';
-    if (this.tab === 'replays') replayBrowser(wrap, this.adapter, this.locale);
+    if (this.tab === 'replays') {
+      this.replayBrowserLocale = this.locale;
+      this.replayBrowserHandle = replayBrowser(wrap, this.adapter, this.locale, this.buildReplaySources());
+    }
     else if (this.adapter.mode === 'web') {
       if (this.tab === 'download') this.renderWebDownloadTab(wrap);
       else this.renderWebFeaturesTab(wrap);

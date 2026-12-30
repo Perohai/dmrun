@@ -310,6 +310,100 @@ test('replayBrowser opens file picker on empty path, opens replay dir, and confi
   assert.deepEqual(deleted, ['/home/u/.local/share/dmrun/replays/session-1.dmrec']);
 });
 
+test('web replayBrowser shows hub guidance with quick-pick servers on HTML fallback and loads cross-origin replays with asset_base', async (t) => {
+  const { replayBrowser } = await import('../dist/replay-browser.js');
+  const { WebLauncherAdapter, resolveReplayApiBase } = await import('../dist/launcher-adapters.js');
+  const { REPLAY_COPY } = await import('../dist/replay-i18n.js');
+  const { serverPath, setServerBase } = await import('../dist/server-path.js');
+
+  // Every locale in REPLAY_COPY must define the same keys as en
+  const enKeys = Object.keys(REPLAY_COPY.en).sort();
+  for (const [loc, dict] of Object.entries(REPLAY_COPY)) {
+    assert.deepEqual(Object.keys(dict).sort(), enKeys, `REPLAY_COPY.${loc} key mismatch`);
+  }
+
+  // resolveReplayApiBase normalizes server URLs and strips /api/replays suffixes
+  assert.equal(resolveReplayApiBase('https://spacestation14cn.com/play/'), 'https://spacestation14cn.com/play');
+  assert.equal(resolveReplayApiBase('https://spacestation14cn.com/play/api/replays'), 'https://spacestation14cn.com/play');
+  assert.equal(resolveReplayApiBase('spacestation14cn.com/play'), 'https://spacestation14cn.com/play');
+  assert.equal(resolveReplayApiBase('javascript:alert(1)'), '');
+
+  // setServerBase routes serverPath() cross-origin and resets cleanly
+  setServerBase('https://spacestation14cn.com/play/');
+  assert.equal(serverPath('/rsc/icons/turf.dmi'), 'https://spacestation14cn.com/play/rsc/icons/turf.dmi');
+  assert.equal(serverPath('/meta/icons/turf.dmi'), 'https://spacestation14cn.com/play/meta/icons/turf.dmi');
+  setServerBase(null);
+  assert.equal(serverPath('/rsc/icons/turf.dmi'), '/rsc/icons/turf.dmi');
+
+  const dom = new JSDOM('<!doctype html><html lang="zh-Hans"><body><div id="root"></div></body></html>', {
+    url: 'https://dmrun.spacestation14cn.com/',
+  });
+  t.after(() => dom.window.close());
+  const { document } = dom.window;
+
+  const fetched = [];
+  const adapter = new WebLauncherAdapter({
+    storage: dom.window.localStorage,
+    fetchImpl: async (url) => {
+      fetched.push(String(url));
+      if (String(url) === '/api/replays') {
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers({ 'content-type': 'text/html; charset=utf-8' }),
+          async json() { throw new SyntaxError('Unexpected token <'); },
+        };
+      }
+      if (String(url) === 'https://spacestation14cn.com/play/api/replays') {
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers({ 'content-type': 'application/json' }),
+          async json() {
+            return [{
+              id: 'round-42',
+              header: { round_id: 42, world_name: '天关空间站', map_name: 'Box Station' },
+              byte_len: 1024 * 1024,
+              duration_ms: 90_000,
+            }];
+          },
+        };
+      }
+      return { ok: false, status: 404, headers: new Headers({ 'content-type': 'application/json' }), async json() { return {}; } };
+    },
+  });
+  const opened = [];
+  adapter.openReplay = (source, assetBase) => opened.push({ source, assetBase });
+
+  const handle = replayBrowser(document.getElementById('root'), adapter, 'zh-Hans', []);
+  await new Promise((r) => setTimeout(r, 15));
+
+  // Hub HTML fallback renders friendly guidance instead of "服务器回放存档暂不可用"
+  const hint = document.querySelector('.dm-replay-hub-hint');
+  assert.ok(hint, 'should render friendly hub guidance');
+  assert.equal(hint.textContent.includes('暂不可用'), false);
+
+  // When directory loads asynchronously, updateSources populates quick-pick buttons in place
+  handle.updateSources([
+    { id: 'https://spacestation14cn.com/play', label: '天关空间站', url: 'https://spacestation14cn.com/play', online: true },
+  ]);
+  const quickBtn = document.querySelector('button.dm-replay-quick-btn[data-replay-source="https://spacestation14cn.com/play"]');
+  assert.ok(quickBtn, 'should render server quick-pick button');
+  quickBtn.click();
+  await new Promise((r) => setTimeout(r, 15));
+
+  assert.equal(dom.window.localStorage.getItem('dmrun_replay_source_v1'), 'https://spacestation14cn.com/play');
+  assert.ok(fetched.includes('https://spacestation14cn.com/play/api/replays'));
+
+  const row = document.querySelector('button.dm-replay-row');
+  assert.ok(row && row.textContent.includes('天关空间站'));
+  row.click();
+  assert.deepEqual(opened, [{
+    source: 'https://spacestation14cn.com/play/api/replays/round-42/file',
+    assetBase: 'https://spacestation14cn.com/play',
+  }]);
+});
+
 test('replay picker classifies players/mobs/locations, parses coords, and chat drawer filters and jumps to location', (t) => {
   // Pure helper checks: coords + old-archive heuristic + area centroids.
   assert.deepEqual(parseReplayCoordQuery('182,124', 4, 255, 255, 8), { x: 182, y: 124, z: 4 });

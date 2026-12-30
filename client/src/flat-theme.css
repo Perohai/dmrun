@@ -714,6 +714,13 @@
 :root[data-style="flat"] :is(.dm-replay-drop, .dm-replay-row):hover { background: var(--hover); }
 :root[data-style="flat"] .dm-replay-refresh:hover { background: var(--sel-hover); }
 :root[data-style="flat"] :is(.dm-replay-del.confirming, .dm-replay-del:hover) { background: var(--bad); color: var(--bg-2); font-weight: 500; }
+:root[data-style="flat"] .dm-replay-source-bar,
+:root[data-style="flat"] .dm-replay-hub-hint { border: 0; border-radius: 4px; background: var(--panel); }
+:root[data-style="flat"] .dm-replay-source-select,
+:root[data-style="flat"] .dm-replay-source-input { border: 1px solid var(--edge); border-radius: 4px; background: var(--bg-2); }
+:root[data-style="flat"] .dm-replay-quick-btn { border: 0; border-radius: 4px; background: var(--sel); color: var(--fg); font-weight: 500; }
+:root[data-style="flat"] .dm-replay-quick-btn:hover { background: var(--sel-hover); }
+:root[data-style="flat"] .dm-replay-quick-custom { background: var(--bg-2); border: 1px dashed var(--edge); color: var(--muted); }
 :root[data-style="flat"] .win-popout-pill { border: 1px solid var(--win-edge); border-radius: 4px; background: var(--bg-2); color: var(--fg); backdrop-filter: none; opacity: .72; }
 :root[data-style="flat"] .win-popout-pill:hover,
 :root[data-style="flat"] .win-popout-pill:focus-visible { opacity: 1; background: var(--accent-2); border-color: var(--accent-2); color: #fff; }

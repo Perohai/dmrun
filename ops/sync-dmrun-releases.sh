@@ -1318,13 +1318,19 @@ sync_web_launcher() {
     "brand/dmrun-icon.svg"
     "brand/hero-station.webp"
   )
+  local -a replay_files=(
+    "replay.html"
+    "dist/entry.js"
+    "dist/atlas-inflate.js"
+    "dist/hero-station.webp"
+  )
 
   if [[ "$DRY_RUN" == "1" ]]; then
-    log "[dry-run] would sync ${#web_files[@]} Web Launcher assets from ${UPSTREAM_HUB_ORIGIN} -> ${web_dir} (preserving launcher-presets.json)"
+    log "[dry-run] would sync $((${#web_files[@]} + ${#replay_files[@]})) Web Launcher & replay assets from ${UPSTREAM_HUB_ORIGIN} -> ${web_dir} (preserving launcher-presets.json)"
     return 0
   fi
 
-  mkdir -p "${stage_dir}/brand" "${web_dir}/brand"
+  mkdir -p "${stage_dir}/brand" "${web_dir}/brand" "${stage_dir}/dist" "${web_dir}/dist"
   local rel url dst
   for rel in "${web_files[@]}"; do
     url="${UPSTREAM_HUB_ORIGIN}/${rel}"
@@ -1375,8 +1381,49 @@ PY
     return 0
   fi
 
+  local -a sync_files=("${web_files[@]}")
+  local replay_ok=1
+  for rel in "${replay_files[@]}"; do
+    url="${UPSTREAM_HUB_ORIGIN}/${rel}"
+    dst="${stage_dir}/${rel}"
+    if ! curl --fail --silent --show-error --location \
+      --retry 3 --retry-delay 2 \
+      --connect-timeout "$CURL_CONNECT_TIMEOUT" \
+      --max-time 60 \
+      -H "Cache-Control: no-cache" \
+      -H "User-Agent: dmrun-cn-mirror-sync/1.0" \
+      -o "$dst" \
+      "$url" || [[ ! -s "$dst" ]]; then
+      replay_ok=0
+      break
+    fi
+  done
+  if [[ "$replay_ok" == "1" ]] && python3 - "$stage_dir" <<'PY'
+import os, sys
+root = sys.argv[1]
+def read_bytes(rel):
+    with open(os.path.join(root, rel), "rb") as f:
+        return f.read()
+
+rhtml = read_bytes("replay.html").lstrip().lower()
+if not (rhtml.startswith(b"<!doctype html") or rhtml.startswith(b"<html")):
+    raise SystemExit("replay.html is not HTML")
+for asset in ("dist/entry.js", "dist/atlas-inflate.js"):
+    head = read_bytes(asset)[:256].lstrip().lower()
+    if head.startswith(b"<!doctype html") or head.startswith(b"<html"):
+        raise SystemExit(f"{asset} looks like an HTML error page")
+webp = read_bytes("dist/hero-station.webp")
+if not (len(webp) >= 12 and webp[:4] == b"RIFF" and webp[8:12] == b"WEBP"):
+    raise SystemExit("dist/hero-station.webp is not WebP")
+PY
+  then
+    sync_files+=("${replay_files[@]}")
+  else
+    log "WARN: replay player assets unavailable or invalid from ${UPSTREAM_HUB_ORIGIN}; skipping replay bundle sync"
+  fi
+
   local updated=0
-  for rel in "${web_files[@]}"; do
+  for rel in "${sync_files[@]}"; do
     local src="${stage_dir}/${rel}"
     local target="${web_dir}/${rel}"
     local new_sha old_sha=""
@@ -1392,7 +1439,7 @@ PY
       updated=$((updated + 1))
     fi
   done
-  log "web launcher sync complete: ${updated} updated, $((${#web_files[@]} - updated)) unchanged in ${web_dir}"
+  log "web launcher sync complete: ${updated} updated, $((${#sync_files[@]} - updated)) unchanged in ${web_dir}"
 }
 
 if [[ "$SYNC_WEB" == "1" ]]; then

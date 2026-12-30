@@ -143,7 +143,7 @@ export interface LauncherPickPathOpts extends LocalDmeOptions {
 export interface LauncherHostAdapter {
   readonly mode: 'native' | 'web';
   listReplays?(address?:string): Promise<import('./replay-browser.js').ReplayListing[] | void>;
-  replayDetails?(id:string): Promise<import('./replay-browser.js').ReplayListing>;
+  replayDetails?(id:string, address?:string): Promise<import('./replay-browser.js').ReplayListing>;
   openReplay?(source?:File | string, assetBase?:string, openExport?:boolean): void;
   deleteReplay?(path:string): void;
   openReplayDir?(): void;
