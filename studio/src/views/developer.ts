@@ -2,7 +2,6 @@ import {
   api,
   badge,
   btn,
-  copy,
   el,
   field,
   imports,
@@ -52,49 +51,6 @@ export function profileReport(p: Profile) {
   }
   return report;
 }
-
-export async function loadToolchain(signal: AbortSignal) {
-  const tools = await api.request<
-    Record<string, { available?: boolean; path?: string; version?: string } | string[]>
-  >("dev/toolchain", { signal, wrap: "toolchain" });
-  return [
-    ["dmrun-lsp", "dmrun_lsp"],
-    ["dmrun-dap", "dmrun_dap"],
-    ["dmrun-pack", "dmrun_pack"],
-    ["./dm", "dm_cli"],
-  ].map(([label, key]) => {
-    const data = tools[key] ?? tools[label];
-    return {
-      label,
-      ok: !!(Array.isArray(data) ? data.length > 0 : data?.available),
-      detail: Array.isArray(data) ? data.join("\n") : data?.path ?? data?.version ?? "",
-    };
-  });
-}
-
-async function toolchain(root: HTMLElement, signal: AbortSignal) {
-  const tools = await loadToolchain(signal);
-  root.replaceChildren(...tools.map(({ label, ok, detail }) => {
-    const b = badge(`${label} · ${t(ok ? "detected" : "missing")}`, ok ? "ok" : "");
-    b.title = detail;
-    return b;
-  }));
-}
-
-export const copyEditorSettings = () =>
-  copy(
-    JSON.stringify(
-      {
-        "dmrun.studioUrl": location.protocol === "file:"
-          ? "http://127.0.0.1:8400"
-          : location.origin,
-        "dmrun.lspPath": "dmrun-lsp",
-        "dmrun.defines": ["CBT"],
-      },
-      null,
-      2,
-    ),
-  );
 
 function replayPanel(signal: AbortSignal, path: string, target?: string) {
   const { refresh, recovery, report, list } = replaysPart(signal, path, target);
@@ -383,15 +339,4 @@ export function developer(ctx: Context) {
     columns.append(bb);
   }
   columns.append(replayPanel(signal, path, running?.name));
-
-  const pills = el("div", "toolchain-pills", muted(t("loading")));
-  ctx.root.append(
-    el(
-      "div",
-      "toolchain-bar",
-      row(el("strong", "", t("tools")), pills),
-      btn("vscode", copyEditorSettings),
-    ),
-  );
-  run(() => toolchain(pills, signal));
 }

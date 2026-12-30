@@ -719,18 +719,15 @@ test("Access page refuses invalid custom expiry and whitespace-only names, and w
     assert.equal(posts.length, 2);
     assert.equal(posts[1].expires_in_hours, null);
 
-    // 6. Developer page copyEditorSettings button also wraps rejections via run()
+    // 6. Developer page omits obsolete local toolchain & VS Code settings bar
     const devRoot = el("div"), devLife = new dom.window.AbortController();
     dom.window.document.body.replaceChildren(devRoot);
     developerPage({
       root: devRoot, signal: devLife.signal, info: {}, instances: [], selected: "",
       can: () => true, navigate: () => {}, sampleFleet: async () => [],
     });
-    const vscodeBtn = [...devRoot.querySelectorAll("button")].find((b) => b.textContent.includes("pg_vscode"));
-    assert.ok(vscodeBtn);
-    vscodeBtn.click();
-    await new Promise((r) => setTimeout(r, 0));
-    assert.deepEqual(runErrors, ["clipboard denied", "clipboard denied"]);
+    assert.equal(devRoot.querySelector(".dk-dev-bar"), null);
+    assert.equal([...devRoot.querySelectorAll("button")].some((b) => b.textContent.includes("pg_vscode")), false);
 
     life.abort();
     devLife.abort();

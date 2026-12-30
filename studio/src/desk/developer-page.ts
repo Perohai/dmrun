@@ -2,23 +2,21 @@ import type { Context } from "../context";
 import { action, badge, el, poll, run, scoped, select, t } from "../tools-host";
 import type { Hot, Instance } from "../types";
 import { incidentsPart } from "../views/blackbox";
-import { copyEditorSettings, loadToolchain, profileReport, replaysPart, roundTools } from "../views/developer";
-import { deskButton, deskIcon } from "./buttons";
+import { profileReport, replaysPart, roundTools } from "../views/developer";
+import { deskIcon } from "./buttons";
 import { bar } from "./page-frame";
 
 export function developerPage(ctx: Context) {
   const { signal, root } = ctx, path = "instances/" + encodeURIComponent(ctx.selected);
-  const lamp = el("span", "dk-lamp"), line = el("p", "dk-srv-line"), tools = el("p", "dk-dev-tools");
+  const lamp = el("span", "dk-lamp"), line = el("p", "dk-srv-line");
   const parts = el("div", "dk-dev-parts");
   let shown: boolean | undefined, life = scoped(signal);
 
   root.classList.add("dk-srv");
   root.append(el("div", "dk-srv-main",
     el("header", "dk-srv-head", lamp, el("h1", "dk-cut", t("dk_developer")), servers(), line),
-    el("div", "dk-srv-bar dk-dev-bar", el("b", "", t("pg_tools")), tools, deskButton("copy", t("pg_vscode"), () => run(copyEditorSettings))),
     parts));
   draw(ctx.instances.find((item) => item.id === ctx.selected));
-  run(listTools);
   poll(signal, 5000, async () => {
     const items = await ctx.sampleFleet();
     if (items) draw(items.find((item) => item.id === ctx.selected));
@@ -78,14 +76,6 @@ export function developerPage(ctx: Context) {
   function recordings(name: string | undefined, life: AbortSignal) {
     const { refresh, recovery, report, list } = replaysPart(life, path, name);
     return el("section", "dk-srv-col", bar(t("srv_tab_recordings"), again(refresh)), el("div", "dk-dev-body", recovery, report, list));
-  }
-
-  async function listTools() {
-    tools.replaceChildren(...(await loadToolchain(signal)).map(({ label, ok, detail }) => {
-      const item = el("span", ok ? "" : "dk-note", el("i", "dk-lamp " + (ok ? "ok" : "off")), label, !ok && " " + t("pg_notFound"));
-      item.title = detail;
-      return item;
-    }));
   }
 }
 
