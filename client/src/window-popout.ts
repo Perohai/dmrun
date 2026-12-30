@@ -317,12 +317,13 @@ export function computeStandalonePopOutGeometry(
 export function buildManagedPopOutUrl(
   slotId: string,
   token: string,
-  opts?: { hidden?: boolean; width?: number; height?: number; x?: number; y?: number },
+  opts?: { hidden?: boolean; prewarm?: boolean; width?: number; height?: number; x?: number; y?: number },
 ): string {
   const params = new URLSearchParams();
   params.set('dmrun_slot', slotId);
   params.set('token', token);
   if (opts?.hidden) params.set('hidden', '1');
+  if (opts?.prewarm === true) params.set('prewarm', '1');
   if (typeof opts?.width === 'number' && Number.isFinite(opts.width) && opts.width > 0) {
     params.set('w', String(Math.round(clamp(opts.width, MIN_STANDALONE_WIDTH, MAX_STANDALONE_WIDTH))));
   }
@@ -980,11 +981,13 @@ export class NativePopoutPool {
     hostWin: Window,
     bridge: NativePopoutBridge,
     geom: PopOutGeometry,
+    prewarm = false,
   ): ManagedSlotDom | null {
     if (!bridge.token) return null;
     const slotId = `slot_${this.nextSlotNum++}`;
     const url = buildManagedPopOutUrl(slotId, bridge.token, {
       hidden: true,
+      prewarm,
       width: geom.width,
       height: geom.height,
       x: geom.left,
@@ -1210,7 +1213,12 @@ export class NativePopoutPool {
     if (!bridge.token || this.idle.length >= 1 || this.active.size + this.idle.length >= this.maxIdle) {
       return false;
     }
-    const slot = this.createSlot(hostWin, bridge, { width: DEFAULT_POPOUT_WIDTH, height: DEFAULT_POPOUT_HEIGHT });
+    const slot = this.createSlot(
+      hostWin,
+      bridge,
+      { width: DEFAULT_POPOUT_WIDTH, height: DEFAULT_POPOUT_HEIGHT },
+      true,
+    );
     if (!slot) return false;
     this.idle.push(slot);
     return true;
@@ -1259,7 +1267,7 @@ export class NativePopoutPool {
     );
     const slotGeom: PopOutGeometry = omitAutoPos ? { width: geom.width, height: geom.height } : geom;
 
-    const slot = this.idle.pop() ?? this.createSlot(hostWin, bridge, slotGeom);
+    const slot = this.idle.pop() ?? this.createSlot(hostWin, bridge, slotGeom, false);
     if (!slot || slot.popup.closed) return null;
 
     this.active.set(slot.slotId, slot);

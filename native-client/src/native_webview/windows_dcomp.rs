@@ -1859,6 +1859,16 @@ impl WindowsDCompHost {
                             .MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
                     }
                 }
+                let need_prewarm = {
+                    let st = self.state.borrow();
+                    st.prewarmed_popouts.is_empty()
+                        && st.prewarm_in_flight == 0
+                        && st.is_game_overlay
+                        && st.standalone_game_windows
+                };
+                if need_prewarm {
+                    ensure_prewarmed_popout(&self.state);
+                }
             }
             PopoutWindowCommand::Hide { slot_id } => {
                 let target = {
@@ -3835,9 +3845,10 @@ fn handle_managed_new_window_request(
     let prewarmed = state.borrow_mut().prewarmed_popouts.pop_front();
     if let Some(hot) = prewarmed {
         tracing::info!(
-            "Bound pre-warmed owned WebView2 window for slot={} (hidden={})",
+            "Bound pre-warmed owned WebView2 window for slot={} (hidden={}, prewarm={})",
             spec.slot_id,
-            spec.hidden
+            spec.hidden,
+            spec.prewarm
         );
         attach_managed_popout_window(
             state,
@@ -3848,9 +3859,10 @@ fn handle_managed_new_window_request(
             hot.last_bounds,
             args,
         );
-        // Only replenish a background pre-warm controller for visible windows so a hidden JS
-        // pre-warm slot never triggers a redundant 2nd Rust pre-warm controller.
-        if should_replenish_prewarm_after_bind(spec.hidden) {
+        // Replenish a background pre-warm controller for live acquire slots (even when initially
+        // `hidden=1` prior to `popout_window_show`), while skipping explicit JS `prewarm=1` slots
+        // so they never trigger a redundant 2nd Rust pre-warm controller.
+        if should_replenish_prewarm_after_bind(spec.prewarm) {
             ensure_prewarmed_popout(state);
         }
         return;
@@ -3946,7 +3958,7 @@ fn handle_managed_new_window_request(
                 enable_devtools,
                 dark_now,
             );
-            let replenish = should_replenish_prewarm_after_bind(spec.hidden);
+            let replenish = should_replenish_prewarm_after_bind(spec.prewarm);
             attach_managed_popout_window(
                 &state_cb,
                 &spec,

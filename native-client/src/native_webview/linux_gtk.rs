@@ -145,8 +145,8 @@ use webkit2gtk::{
     ContextMenuAction, ContextMenuExt, ContextMenuItemExt, HardwareAccelerationPolicy,
     HitTestResultExt, LoadEvent, NavigationPolicyDecision, NavigationPolicyDecisionExt,
     PolicyDecisionExt, PolicyDecisionType, ResponsePolicyDecision, ResponsePolicyDecisionExt,
-    SettingsExt, URIRequestExt, URIResponseExt, WebContext, WebProcessTerminationReason, WebView,
-    WebViewExt, WebsiteDataManager, WindowPropertiesExt,
+    Settings, SettingsExt, URIRequestExt, URIResponseExt, WebContext, WebProcessTerminationReason,
+    WebView, WebViewExt, WebsiteDataManager, WindowPropertiesExt,
 };
 
 use super::{
@@ -1817,6 +1817,12 @@ impl LinuxGtkOverlayHost {
                 return None;
             }
             let child_wv = WebView::with_related_view(parent_wv);
+            // `webkit_web_view_new_with_related_view` shares `parent_wv`'s `WebKitSettings`
+            // GObject by default. Detach immediately with an independent `Settings` so child
+            // `apply_webkit_hw_accel_settings(..., false)` and `harden_webkit_webview`
+            // (`set_javascript_can_open_windows_automatically(false)`) cannot clobber `parent_wv`
+            // and silently break all 2nd+ concurrent `window.open()` pop-outs.
+            WebViewExt::set_settings(&child_wv, &Settings::new());
             child_wv.set_hexpand(true);
             child_wv.set_vexpand(true);
             let (bg_r, bg_g, bg_b) = gtk_canvas_bg_rgb(dark_theme);
@@ -1842,9 +1848,10 @@ impl LinuxGtkOverlayHost {
 
             if let Some(spec) = managed_spec {
                 tracing::info!(
-                    "Creating managed owned GTK pop-out window slot={} (hidden={})",
+                    "Creating managed owned GTK pop-out window slot={} (hidden={}, prewarm={})",
                     spec.slot_id,
-                    spec.hidden
+                    spec.hidden,
+                    spec.prewarm
                 );
                 child_win.set_decorated(false);
                 child_win.set_skip_taskbar_hint(true);

@@ -882,6 +882,7 @@ export abstract class InGameShellController {
     } else if (!w.placed && visible && !utility) {
       this.centerWindow(w);
     }
+    let standalonePopoutFailed = false;
     if (visible && this.useStandaloneGameWindows() && !w.popout &&
         canPopOutWindow({
           id: w.id,
@@ -920,9 +921,10 @@ export abstract class InGameShellController {
         }
         return;
       }
+      standalonePopoutFailed = true;
     }
     this.setWindowHtml(w, html);
-    this.show(w, visible);
+    this.show(w, visible, standalonePopoutFailed ? { skipStandalonePopout: true } : undefined);
     if (!wasShown && visible && !w.docked && !w.overlay && !w.utility && !w.box.inert && props.focus === undefined) {
       w.wantFocus = true;
       this.focusWindowIfRequested(w);
@@ -2111,7 +2113,7 @@ export abstract class InGameShellController {
     if (Number.isFinite(x) && Number.isFinite(y)) this.resizeWindow(w, x, y);
   }
 
-  show(w: GameWindow, visible: boolean): void {
+  show(w: GameWindow, visible: boolean, opts?: { skipStandalonePopout?: boolean }): void {
     visible &&= !w.utility && !(w.overlay?.host && this.skin && !mapPaneShown(this.skin, w.overlay.host, this.controlOverrides));
     if (w.popout && !w.popout.closed) {
       if (visible) {
@@ -2161,7 +2163,7 @@ export abstract class InGameShellController {
         const assetReplay = w.replayBuffer ? w.replayBuffer.snapshot() : [];
         this.reloadInPageFrameFromCache(w, prevState?.gen ?? 0, assetReplay);
       }
-    } else if (visible && this.useStandaloneGameWindows() && this.canPopOut(w)) {
+    } else if (visible && !opts?.skipStandalonePopout && this.useStandaloneGameWindows() && this.canPopOut(w)) {
       if (this.popOutWindow(w.id, { standalone: true })) {
         return;
       }

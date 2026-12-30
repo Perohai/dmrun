@@ -10,6 +10,7 @@ import {
   NativePopoutPool,
   POPOUT_HEADER_HEIGHT,
   WindowOutputReplayBuffer,
+  buildManagedPopOutUrl,
   canPopOutWindow,
   computePopOutGeometry,
   formatPopOutFeatures,
@@ -2234,4 +2235,117 @@ test('P1-F3: browse.ts avoids MutationObserver storms in __dmrunDockedChat, dmru
   } finally {
     sayDom.window.close();
   }
+});
+
+test('multi-popout prewarm vs live acquire URLs, concurrent standalone windows, and browse() single-attempt fallback', (t) => {
+  // 1) buildManagedPopOutUrl emits `prewarm=1` ONLY when opts.prewarm === true, keeping `hidden=1`.
+  const liveUrl = buildManagedPopOutUrl('slot_1', 'tok_abc', { hidden: true, width: 640, height: 520 });
+  assert.match(liveUrl, /^about:blank\?/);
+  const liveParams = new URLSearchParams(liveUrl.slice('about:blank?'.length));
+  assert.equal(liveParams.get('dmrun_slot'), 'slot_1');
+  assert.equal(liveParams.get('token'), 'tok_abc');
+  assert.equal(liveParams.get('hidden'), '1');
+  assert.equal(liveParams.get('prewarm'), null, 'live acquire URL must omit prewarm param');
+
+  const liveFalseUrl = buildManagedPopOutUrl('slot_2', 'tok_abc', { hidden: true, prewarm: false });
+  const liveFalseParams = new URLSearchParams(liveFalseUrl.slice('about:blank?'.length));
+  assert.equal(liveFalseParams.get('hidden'), '1');
+  assert.equal(liveFalseParams.get('prewarm'), null, 'prewarm: false must omit prewarm param');
+
+  const prewarmUrl = buildManagedPopOutUrl('slot_3', 'tok_abc', { hidden: true, prewarm: true, width: 640, height: 520 });
+  const prewarmParams = new URLSearchParams(prewarmUrl.slice('about:blank?'.length));
+  assert.equal(prewarmParams.get('hidden'), '1');
+  assert.equal(prewarmParams.get('prewarm'), '1', 'prewarm: true must emit prewarm=1');
+
+  // 2) NativePopoutPool: prewarm() emits hidden=1&prewarm=1; 1st acquire() reuses it;
+  //    2nd & 3rd concurrent acquire() spawn live slots with hidden=1 and NO prewarm=1!
+  const { window, shell } = installNativeShellDom(t);
+  const openedUrls = [];
+  window.open = (url) => {
+    openedUrls.push(String(url));
+    return createMockPopupDom(window, 600, 480).popWin;
+  };
+
+  const pool = new NativePopoutPool();
+  const actions = [];
+  const bridge = { token: 'tok_multi', sendAction: (action, payload) => actions.push({ action, payload }) };
+  assert.equal(pool.prewarm(window, bridge), true);
+  assert.equal(openedUrls.length, 1);
+  const warmQuery = new URLSearchParams(openedUrls[0].slice('about:blank?'.length));
+  assert.equal(warmQuery.get('hidden'), '1');
+  assert.equal(warmQuery.get('prewarm'), '1');
+
+  const acquireOpts = (id, cascadeIndex) => ({
+    hostWin: window,
+    id,
+    title: id,
+    bridge,
+    frameless: true,
+    cascadeIndex,
+    labels: { dockBack: 'Dock', contentLabel: (x) => x },
+    onFrameMessage() {},
+    onResize() {},
+    onDockBack() {},
+    onUserClosed() {},
+  });
+
+  const s1 = pool.acquire(acquireOpts('tgui-1', 0));
+  assert.ok(s1 && s1.visible);
+  assert.equal(openedUrls.length, 1, '1st acquire reuses prewarmed idle slot without window.open()');
+
+  const s2 = pool.acquire(acquireOpts('tgui-2', 1));
+  const s3 = pool.acquire(acquireOpts('tgui-3', 2));
+  assert.ok(s2 && s2.visible && s3 && s3.visible);
+  assert.equal(pool.activeCount, 3, 'all 3 concurrent standalone windows must remain active');
+  assert.equal(openedUrls.length, 3, '2nd and 3rd concurrent acquires each open a fresh managed slot');
+  for (const idx of [1, 2]) {
+    const q = new URLSearchParams(openedUrls[idx].slice('about:blank?'.length));
+    assert.equal(q.get('hidden'), '1', `live acquire #${idx + 1} keeps hidden=1 to prevent white flash`);
+    assert.equal(q.get('prewarm'), null, `live acquire #${idx + 1} must NOT set prewarm=1 so Windows replenishes hot spare`);
+  }
+  pool.destroyAll(bridge);
+
+  // 3) Full NativeShell concurrent multi-TGUI standalone flow (Linux prewarm + 3 simultaneous TGUI popouts).
+  openedUrls.length = 0;
+  shell.handleHostMessage({ t: 'window_state', maximized: false, fullscreen: false, frameless: true, platform: 'linux' });
+  shell.handleHostMessage({ t: 'native_settings_state', standaloneGameWindows: true });
+  shell.popOutAllVisibleStandalone();
+  assert.equal(openedUrls.length, 1);
+  assert.match(openedUrls[0], /hidden=1&prewarm=1/);
+
+  for (const idx of [1, 2, 3]) {
+    const id = `tgui-multi-${idx}`;
+    shell.handleHostMessage({
+      t: 'browse',
+      options: `window=${id};file=tgui.html;titlebar=0;display=0;size=520x420`,
+      html: `<html><body>Concurrent TGUI ${idx}</body></html>`,
+    });
+    shell.handleHostMessage({ t: 'winset', control: id, params: `is-visible=true;title=Panel ${idx}` });
+  }
+  assert.equal(openedUrls.length, 3);
+  assert.doesNotMatch(openedUrls[1], /\bprewarm=/);
+  assert.doesNotMatch(openedUrls[2], /\bprewarm=/);
+  for (const idx of [1, 2, 3]) {
+    const w = shell.windows.get(`tgui-multi-${idx}`);
+    assert.ok(w && w.popout && w.popout.isNativeManaged && w.popout.visible, `tgui-multi-${idx} must float concurrently`);
+  }
+
+  // 4) When browse() standalone popOutWindow fails (window.open returns null), it must NOT retry
+  //    window.open() a second time inside this.show(w, visible)!
+  let failedOpenAttempts = 0;
+  window.open = () => {
+    failedOpenAttempts++;
+    return null;
+  };
+  shell.handleHostMessage({
+    t: 'browse',
+    options: 'window=blocked_standalone;title=Blocked Book;size=440x320',
+    html: '<html><body><p>Fallback in-page</p></body></html>',
+  });
+  assert.equal(failedOpenAttempts, 1, 'browse() must attempt window.open() only once on standalone popout failure');
+  const blockedWin = shell.windows.get('blocked_standalone');
+  assert.ok(blockedWin);
+  assert.equal(blockedWin.popout, undefined);
+  assert.equal(shell.shown(blockedWin), true, 'failed standalone browse() falls back cleanly to visible in-page window');
+  assert.match(blockedWin.frame.srcdoc, /Fallback in-page/);
 });

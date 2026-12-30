@@ -384,6 +384,7 @@ pub fn clamp_managed_popout_dimensions(width: u32, height: u32) -> (u32, u32) {
 pub struct ManagedPopoutSpec {
     pub slot_id: String,
     pub hidden: bool,
+    pub prewarm: bool,
     pub width: u32,
     pub height: u32,
     pub x: Option<i32>,
@@ -420,11 +421,12 @@ pub const fn should_accept_prewarm_completion(
         && standalone_game_windows
 }
 
-/// Pure guard preventing double pre-warming: hidden JS pre-warm slots must NOT trigger a
-/// redundant second Rust background pre-warm controller.
+/// Pure guard preventing double pre-warming: explicit JS `prewarm=1` slots must NOT trigger a
+/// redundant second Rust background pre-warm controller, while live `acquire()` slots (which
+/// still pass `hidden=1` until DOM injection + `popout_window_show`) DO replenish the hot spare.
 #[inline]
-pub const fn should_replenish_prewarm_after_bind(hidden: bool) -> bool {
-    !hidden
+pub const fn should_replenish_prewarm_after_bind(prewarm: bool) -> bool {
+    !prewarm
 }
 
 /// Compute the centered + cascaded physical screen position `(x, y)` for a managed standalone
@@ -893,7 +895,7 @@ pub(crate) fn extract_loopback_bridge_token(url: &str) -> Option<String> {
 }
 
 /// Authenticate and parse a shell-initiated managed standalone popout URI:
-/// `about:blank?dmrun_slot=<slot_id>&token=<bridge_token>[&hidden=1][&w=640&h=520&x=100&y=100]`.
+/// `about:blank?dmrun_slot=<slot_id>&token=<bridge_token>[&hidden=1][&prewarm=1][&w=640&h=520&x=100&y=100]`.
 ///
 /// Only the trusted loopback shell knows `expected_token`, so sandboxed game iframes cannot
 /// trigger script-initiated popup windows even when programmatic popouts are enabled.
@@ -913,6 +915,7 @@ pub(crate) fn parse_managed_popout_slot(
     let mut slot_id: Option<String> = None;
     let mut token: Option<String> = None;
     let mut hidden = false;
+    let mut prewarm = false;
     let mut width: u32 = 640;
     let mut height: u32 = 520;
     let mut x: Option<i32> = None;
@@ -930,6 +933,9 @@ pub(crate) fn parse_managed_popout_slot(
             }
             "hidden" => {
                 hidden = v == "1" || v.eq_ignore_ascii_case("true");
+            }
+            "prewarm" => {
+                prewarm = v == "1" || v.eq_ignore_ascii_case("true");
             }
             "w" => {
                 if let Ok(n) = v.trim().parse::<u32>() {
@@ -972,6 +978,7 @@ pub(crate) fn parse_managed_popout_slot(
     Some(ManagedPopoutSpec {
         slot_id: slot_id?,
         hidden,
+        prewarm,
         width,
         height,
         x,
@@ -1725,8 +1732,34 @@ mod tests {
         .unwrap();
         assert_eq!(spec.slot_id, "slot_1");
         assert!(spec.hidden);
+        assert!(!spec.prewarm);
         assert_eq!((spec.width, spec.height), (500, 420));
         assert_eq!((spec.x, spec.y), (Some(120), Some(-40)));
+
+        let prewarm_spec = parse_managed_popout_slot(
+            "about:blank?dmrun_slot=slot_2&token=sec_tok_99&hidden=1&prewarm=1&w=640&h=520",
+            Some(&token),
+        )
+        .unwrap();
+        assert_eq!(prewarm_spec.slot_id, "slot_2");
+        assert!(prewarm_spec.hidden);
+        assert!(prewarm_spec.prewarm);
+
+        let prewarm_true = parse_managed_popout_slot(
+            "about:blank?dmrun_slot=slot_3&token=sec_tok_99&hidden=true&prewarm=TRUE",
+            Some(&token),
+        )
+        .unwrap();
+        assert!(prewarm_true.hidden);
+        assert!(prewarm_true.prewarm);
+
+        let prewarm_false = parse_managed_popout_slot(
+            "about:blank?dmrun_slot=slot_4&token=sec_tok_99&hidden=1&prewarm=0",
+            Some(&token),
+        )
+        .unwrap();
+        assert!(prewarm_false.hidden);
+        assert!(!prewarm_false.prewarm);
 
         // Wrong token, missing token, bad slot id, or wrong scheme are strictly rejected.
         assert!(parse_managed_popout_slot(
@@ -1898,9 +1931,26 @@ mod tests {
         assert!(!should_accept_prewarm_completion(true, true, true, true, false));
         assert!(!should_accept_prewarm_completion(true, true, true, false, true));
 
-        // Hidden JS prewarm slot does NOT replenish a redundant 2nd Rust prewarm controller.
+        // Explicit JS `prewarm=1` slot does NOT replenish a redundant 2nd Rust prewarm controller,
+        // whereas a live `acquire()` slot (`hidden=1`, `prewarm=false`) DOES replenish the hot spare!
         assert!(!should_replenish_prewarm_after_bind(true));
         assert!(should_replenish_prewarm_after_bind(false));
+        let live_spec = parse_managed_popout_slot(
+            "about:blank?dmrun_slot=slot_live&token=tok1&hidden=1&w=640&h=520",
+            Some("tok1"),
+        )
+        .unwrap();
+        assert!(live_spec.hidden);
+        assert!(!live_spec.prewarm);
+        assert!(should_replenish_prewarm_after_bind(live_spec.prewarm));
+        let js_prewarm_spec = parse_managed_popout_slot(
+            "about:blank?dmrun_slot=slot_warm&token=tok1&hidden=1&prewarm=1&w=640&h=520",
+            Some("tok1"),
+        )
+        .unwrap();
+        assert!(js_prewarm_spec.hidden);
+        assert!(js_prewarm_spec.prewarm);
+        assert!(!should_replenish_prewarm_after_bind(js_prewarm_spec.prewarm));
 
         // Stub host tracks standalone_game_windows & dark_theme runtime toggles cleanly.
         let mut host = NativeWebViewHost::new_stub(NativeWebViewConfig {
