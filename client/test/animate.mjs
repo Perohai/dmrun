@@ -341,3 +341,100 @@ for (const time of [1, 4, 9, 10, 15]) {
   assert.ok(d2.has(5) && d2.has(-46), 'crossing an integer pixel boundary marks both planes dirty');
   console.log('PASS sub-pixel no-op animation dirty suppression');
 }
+
+// Root-only numeric fast path: transform + pixel_y + static color (e.g. spinning item),
+// transform + alpha + static drop_shadow filter (!KEEP_TOGETHER explosion),
+// offsets + alpha + color + maptext + static locApp alpha inheritance.
+{
+  const snapRow = (row, time, locApp) => {
+    const ops = [], hits = [], texts = [];
+    flattenState.maptext = texts;
+    flattenState.animTime = time;
+    try {
+      const inheritedAlpha = locApp ? (Math.max(0, Math.min(255, locApp.a ?? 255)) / 255) : 1;
+      flatten(row, ops, { n: 5 }, undefined, hits, false, false, 0, inheritedAlpha);
+    } finally {
+      flattenState.maptext = flattenState.animTime = null;
+    }
+    return { ops, hits, texts };
+  };
+
+  // 1. Spinning item with static color: must match flatten() identically and preserve op.colors ref!
+  const spinRow = [101, 4, 4, 2, 'item', {
+    i: 'chaos.dmi', s: 'item', c: '#ff8844', y: 2,
+    an: [{ s: 0, l: -1, st: [
+      { t: 4, e: 0, v: [['tr', identity, halfTurn], ['y', 2, 18]] },
+      { t: 4, e: 0, v: [['tr', halfTurn, identity], ['y', 18, 2]] },
+    ] }],
+  }];
+  const spinInit = snapRow(spinRow, 0);
+  const origColorsRef = spinInit.ops[0].colors;
+  const spinBind = bindAnimation(spinRow, Infinity, 0, 5, undefined, spinInit.ops, spinInit.hits, spinInit.texts);
+  assert.ok(spinBind);
+  for (const t of [0.5, 2, 4, 6, 8, 9.5]) {
+    const dirty = new Set();
+    spinBind.update(t, dirty);
+    assert.deepEqual(spinInit, snapRow(spinRow, t), `spin item parity at t=${t}`);
+    assert.equal(spinInit.ops[0].colors, origColorsRef, 'static op.colors array reference must stay intact');
+    assert.ok(dirty.has(0));
+  }
+
+  // 2. Explosion with static drop_shadow filter (!KEEP_TOGETHER) + animated transform & alpha.
+  const boomColor = [1.4, 0.2, 0, 0, 0.2, 1.1, 0, 0, 0, 0, 0.6, 0, 0, 0, 0, 1];
+  const boomRow = [102, 5, 5, 2, 'boom', {
+    i: 'chaos.dmi', s: 'explosion', a: 40, c: boomColor,
+    tr: [1.6, 0, 0, 0, 1.6, 0],
+    filters: [{ type: 'drop_shadow', x: 0, y: 0, size: 3, color: '#ff6600aa' }],
+    an: [{ s: 0, l: 1, st: [
+      { t: 6, e: 0, v: [['tr', identity, [1.6, 0, 0, 0, 1.6, 0]], ['a', 255, 40]] },
+    ] }],
+  }];
+  const boomInit = snapRow(boomRow, 0);
+  assert.equal(boomInit.ops.length, 2, 'filtered !KEEP_TOGETHER atom emits groupAnchor + leaf member');
+  assert.equal(boomInit.ops[0].groupAnchor, true);
+  const boomColorsRef = boomInit.ops[1].colors;
+  const boomBind = bindAnimation(boomRow, 6, 0, 5, undefined, boomInit.ops, boomInit.hits, boomInit.texts);
+  assert.ok(boomBind);
+  for (const t of [1, 3, 6, 10]) {
+    const dirty = new Set();
+    boomBind.update(t, dirty);
+    assert.deepEqual(boomInit, snapRow(boomRow, t), `boom parity at t=${t}`);
+    assert.equal(boomInit.ops[0].alpha, 1, 'non-KEEP_TOGETHER groupAnchor alpha stays 1');
+    assert.equal(boomInit.ops[0].transform, undefined, 'non-KEEP_TOGETHER groupAnchor transform stays undefined');
+    assert.equal(boomInit.ops[1].colors, boomColorsRef, 'static color matrix array reference preserved');
+  }
+
+  // 3. Animated offsets + alpha + color + maptext + static locApp alpha inheritance.
+  const locApp = { a: 128 };
+  const smokeRow = [103, 6, 6, 2, 'smoke', {
+    i: 'chaos.dmi', s: 'smoke', x: 10, y: -8, a: 0, c: '#00ff00', mt: 'puff',
+    an: [{ s: 0, l: 1, st: [
+      { t: 10, e: 0, v: [['x', 0, 10], ['y', 0, -8], ['a', 255, 0], ['c', '#ff0000', '#00ff00']] },
+    ] }],
+  }, 0, 999];
+  const smokeInit = snapRow(smokeRow, 0, locApp);
+  const smokeBind = bindAnimation(smokeRow, 10, 0, 5, undefined, smokeInit.ops, smokeInit.hits, smokeInit.texts, false, locApp);
+  assert.ok(smokeBind);
+  for (const t of [2, 5, 10, 15]) {
+    const dirty = new Set();
+    smokeBind.update(t, dirty);
+    assert.deepEqual(smokeInit, snapRow(smokeRow, t, locApp), `smoke+maptext+locApp parity at t=${t}`);
+  }
+
+  // 4. Sub-byte alpha & sub-pixel offset suppression when no transform/color/maptext detail exists.
+  const fadeRow = [104, 3, 3, 2, 'fade', {
+    i: 'chaos.dmi', s: 'smoke', p: 7, a: 254,
+    an: [{ s: 0, l: 1, st: [{ t: 10, e: 0, v: [['a', 255, 254]] }] }],
+  }];
+  const fadeInit = snapRow(fadeRow, 0);
+  const fadeBind = bindAnimation(fadeRow, 10, 0, 5, undefined, fadeInit.ops, fadeInit.hits, fadeInit.texts);
+  assert.ok(fadeBind);
+  const dSub = new Set();
+  fadeBind.update(1, dSub, [1, 1]); // alpha = 254.9 -> rounds to 255 (same byte as initial 255)
+  assert.equal(dSub.size, 0, 'sub-byte alpha delta must not dirty plane');
+  const dByte = new Set();
+  fadeBind.update(6, dByte, [1, 1]); // alpha = 254.4 -> rounds to 254
+  assert.ok(dByte.has(7), 'crossing alpha byte boundary dirties plane');
+
+  console.log('PASS root-only numeric fast path parity (transform, alpha, color, filter, maptext, locApp)');
+}

@@ -779,3 +779,84 @@ test('Standard MIDI (.mid/.midi and MThd magic bytes) decodes into WebAudio buff
   for (const s of ctx.sources[0].buffer.getChannelData(0)) peak = Math.max(peak, Math.abs(s));
   assert.ok(peak > 0.15 && peak <= 1.0, `expected audible MIDI buffer peak, got ${peak}`);
 });
+
+test('channel-0 SFX burst coalescing (35ms) and 28-voice polyphony cap protect named channels', async t => {
+  fakeAudio(t);
+  let now = 1000;
+  mockGlobal(t, 'performance', { now: () => now });
+  const player = new SoundPlayer(f => f);
+
+  // Explicit named music channel must never be coalesced or stolen.
+  player.play({ file: 'music.ogg', channel: 1, volume: 50, repeat: 1 });
+  await until(() => player.query().length === 1);
+
+  // Burst of same channel-0 file within 35ms in same spatial bucket coalesces into 1 voice
+  // and bumps volume when a louder duplicate arrives.
+  player.play({ file: 'shot.wav', volume: 20, x: 0, z: 0 });
+  player.play({ file: 'shot.wav', volume: 15, x: 0.4, z: 0 });
+  player.play({ file: 'shot.wav', volume: 65, x: 0, z: 0.4 });
+  // Farther spatial bucket is NOT coalesced.
+  player.play({ file: 'shot.wav', volume: 30, x: 8, z: 0 });
+  await until(() => player.query().length === 3);
+  const ctx = Context.last;
+  const nearVoice = ctx.sources.find(s => s.output.gain.value === 0.65);
+  assert.ok(nearVoice, 'coalesced burst voice should bump gain to louder incoming cue (65)');
+
+  // After 35ms passes, a new shot in the same bucket spawns normally.
+  now += 40;
+  player.play({ file: 'shot.wav', volume: 25, x: 0, z: 0 });
+  await until(() => player.query().length === 4);
+
+  // Flood 35 distinct channel-0 sounds: ephemeral voices stay capped at 28,
+  // quietest/oldest are stolen first, and named channel 1 remains intact.
+  for (let i = 0; i < 35; i++) {
+    player.play({ file: `fx_${i}.wav`, volume: i === 0 ? 5 : 40 });
+  }
+  await until(() => player.query().length === 29); // 1 named + 28 ephemeral
+  const active = player.query();
+  assert.ok(active.some(s => s.channel === 1 && s.file === 'music.ogg'), 'named channel 1 must never be stolen');
+  assert.equal(active.filter(s => s.channel !== 1).length, 28, 'ephemeral channel-0 voices capped at 28');
+  assert.ok(!active.some(s => s.file === 'fx_0.wav'), 'quietest ephemeral voice should be stolen first');
+});
+
+test('setView skips view.atoms scans when vacuum is supplied or no positional voices exist and throttles horizontal movement', async t => {
+  fakeAudio(t);
+  let now = 5000;
+  mockGlobal(t, 'performance', { now: () => now });
+  const player = new SoundPlayer(f => f);
+
+  let atomScans = 0;
+  const trackedAtoms = new Proxy([], {
+    get(target, prop) {
+      if (prop === 'length') atomScans++;
+      return Reflect.get(target, prop);
+    },
+  });
+
+  // 1. No positional voices: setView must NOT scan view.atoms at all.
+  player.setView({ cx: 10, cy: 10, rx: 2, ry: 2, atoms: trackedAtoms });
+  assert.equal(atomScans, 0, 'no atom scan when no positional voices are active');
+
+  // 2. Positional voice active: routeVoice lazily scans legacy view (vacuum omitted) once,
+  //    then subsequent views with view.vacuum explicitly provided (even empty string) do ZERO scans.
+  player.play({ file: 'beep.wav', channel: 5, x: 2 });
+  await until(() => player.query().length === 1);
+  assert.equal(atomScans, 1, 'lazy space-turf scan runs once when positional voice routes on legacy view');
+  atomScans = 0;
+  player.setView({ cx: 10, cy: 10, rx: 2, ry: 2, atoms: trackedAtoms, vacuum: '', sightTurfOpaque: '0000000' });
+  assert.equal(atomScans, 0, 'no atom scan when view.vacuum is explicitly provided');
+
+  // 3. Same tile (0-tile delta) and unchanged acoustics: skips re-routing completely.
+  const voiceGain = Context.last.sources[0].output.gain;
+  const eventsBefore = voiceGain.events.length;
+  player.setView({ cx: 10, cy: 10, rx: 2, ry: 2, atoms: trackedAtoms, vacuum: '', sightTurfOpaque: '0000000' });
+  assert.equal(voiceGain.events.length, eventsBefore, '0-tile move with identical acoustics skips re-routing');
+
+  // 4. Rapid horizontal movement within 100ms throttles re-routing; after 100ms re-routes normally.
+  now += 50;
+  player.setView({ cx: 11, cy: 10, rx: 2, ry: 2, atoms: trackedAtoms, vacuum: '', sightTurfOpaque: '0000000' });
+  assert.equal(voiceGain.events.length, eventsBefore, 'pure horizontal sprint re-route throttled within 100ms');
+  now += 100;
+  player.setView({ cx: 12, cy: 10, rx: 2, ry: 2, atoms: trackedAtoms, vacuum: '', sightTurfOpaque: '0000000' });
+  assert.ok(voiceGain.events.length > eventsBefore, 're-routes after 100ms throttle window elapses');
+});

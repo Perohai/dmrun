@@ -293,6 +293,10 @@ function scaleFilter(filter: GPUPlaneFilter, sx: number, sy: number): GPUPlaneFi
  * next render or disposal. */
 const REGION_CACHE_LIMIT = 128 * 1024 * 1024;
 const REGION_IDLE_FRAMES = 60;
+const GROUP_CACHE_IDLE_FRAMES = 30;
+const GROUP_CACHE_QUIET_IDLE_FRAMES = 60;
+const GROUP_CACHE_SOFT_ENTRIES = 180;
+const GROUP_CACHE_MAX_ENTRIES = 256;
 
 
 export class GLPlaneGraph {
@@ -413,6 +417,7 @@ export class GLPlaneGraph {
   private cacheBytes = 0;
   private groupCache = new Map<string, { epoch: number; surface: GPUSurface; bytes: number }>();
   private groupCacheBytes = 0;
+  private directSpriteScratch: GPUSprite[] = [];
   private epoch = 0;
   private highlights = new Map<string, { half: GPUSurface; blur: GPUSurface }>();
   private readonly ultra: UltraWorld;
@@ -662,14 +667,34 @@ export class GLPlaneGraph {
       if (!oldest) break;
       this.uncache(oldest[0]);
     }
-    while (this.groupCacheBytes > this.groupLimit) {
+    const maxPool = Math.min(40, Math.floor(64 * 1024 * 1024 / (this.width * this.height * 4)));
+    while (this.groupCache.size > 0) {
       const oldest = this.groupCache.entries().next().value;
       if (!oldest) break;
-      this.groupCache.delete(oldest[0]);
-      this.groupCacheBytes -= oldest[1].bytes;
-      this.gpu.destroy(oldest[1].surface);
+      const [key, entry] = oldest;
+      const overBytes = this.groupCacheBytes > this.groupLimit;
+      const idleLimit = this.groupCache.size > GROUP_CACHE_SOFT_ENTRIES
+        ? GROUP_CACHE_IDLE_FRAMES : GROUP_CACHE_QUIET_IDLE_FRAMES;
+      const stale = entry.epoch < this.epoch - idleLimit;
+      const overCount = this.groupCache.size > GROUP_CACHE_MAX_ENTRIES && entry.epoch < this.epoch;
+      if (!overBytes && !stale && !overCount) break;
+      this.groupCache.delete(key);
+      this.groupCacheBytes -= entry.bytes;
+      if (!overBytes && entry.surface.width === this.width && entry.surface.height === this.height
+          && this.pool.length < maxPool) {
+        this.pool.push(entry.surface);
+      } else if (!overBytes && this.sizedPoolBytes + entry.bytes <= poolLimit) {
+        const sizeKey = `${entry.surface.width}x${entry.surface.height}`;
+        const bucket = this.sizedPool.get(sizeKey);
+        if ((!bucket && this.sizedPool.size < 32) || (bucket && bucket.length < 4)) {
+          this.releaseSizedForce(entry.surface);
+        } else {
+          this.gpu.destroy(entry.surface);
+        }
+      } else {
+        this.gpu.destroy(entry.surface);
+      }
     }
-    const maxPool = Math.min(40, Math.floor(64 * 1024 * 1024 / (this.width * this.height * 4)));
     while (this.pool.length > maxPool) this.gpu.destroy(this.pool.pop()!);
     if (this.sizedPoolBytes > poolLimit) {
       for (const [key, bucket] of this.sizedPool) {
@@ -1161,9 +1186,11 @@ export class GLPlaneGraph {
     }
 
     const sprites: GPUSprite[] = [], temporary: GPUSurface[] = [];
-    for (const operation of operations) {
+    for (let oi = 0; oi < operations.length; oi++) {
+      const operation = operations[oi];
       if (operation.type === 'sprites') {
-        for (const sprite of operation.sprites) sprites.push(sprite);
+        const list = operation.sprites;
+        for (let si = 0; si < list.length; si++) sprites.push(list[si]);
         continue;
       }
       if (operation.type === 'group') {
@@ -1175,9 +1202,11 @@ export class GLPlaneGraph {
         if (groupKey) {
           const hit = this.groupCache.get(groupKey);
           if (hit) {
-            hit.epoch = this.epoch;
-            this.groupCache.delete(groupKey);
-            this.groupCache.set(groupKey, hit);
+            if (hit.epoch !== this.epoch) {
+              hit.epoch = this.epoch;
+              this.groupCache.delete(groupKey);
+              this.groupCache.set(groupKey, hit);
+            }
             groupSurf = hit.surface;
           }
         }
@@ -1377,9 +1406,18 @@ export class GLPlaneGraph {
     if (plane.target || plane.hiDpi || plane.filters?.length || plane.transform || plane.color ||
         (plane.alpha ?? 1) !== 1 || (plane.blend ?? 0) > 1 || this.cache.has(plane.id) ||
         output.width !== backing.width || output.height !== backing.height) return false;
-    for (const op of plane.operations) {
+    let nonEmptyOps = 0;
+    let singleSprites: readonly GPUSprite[] | null = null;
+    for (let i = 0; i < plane.operations.length; i++) {
+      const op = plane.operations[i];
       if (op.type !== 'sprites') return false;
-      for (const sprite of op.sprites) {
+      const list = op.sprites;
+      if (list.length) {
+        nonEmptyOps++;
+        singleSprites = list;
+      }
+      for (let j = 0; j < list.length; j++) {
+        const sprite = list[j];
         if (sprite.blend > 1) return false;
         const m = sprite.matrix;
         if (!black && (sprite.alpha !== 1 || sprite.image.smooth ||
@@ -1387,10 +1425,26 @@ export class GLPlaneGraph {
             !sprite.image.binaryAlpha)) return false;
       }
     }
+    if (nonEmptyOps === 0) return true;
     const sx = output.width / logical.width, sy = output.height / logical.height;
     output.premultiplied = true;
-    for (const op of plane.operations) {
-      if (op.type === 'sprites' && op.sprites.length) this.gpu.sprites(output, op.sprites, false, sx, sy);
+    if (nonEmptyOps === 1) {
+      this.gpu.sprites(output, singleSprites!, false, sx, sy);
+    } else {
+      const scratch = this.directSpriteScratch;
+      scratch.length = 0;
+      for (let i = 0; i < plane.operations.length; i++) {
+        const op = plane.operations[i];
+        if (op.type === 'sprites') {
+          const list = op.sprites;
+          for (let j = 0; j < list.length; j++) scratch.push(list[j]);
+        }
+      }
+      try {
+        this.gpu.sprites(output, scratch, false, sx, sy);
+      } finally {
+        scratch.length = 0;
+      }
     }
     output.premultiplied = false; // Opaque before and after every source-over draw.
     return true;

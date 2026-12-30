@@ -2574,3 +2574,59 @@ test('GLTextures protects active dynamic atlas pages from same-working-set wipes
   const keys = [...rawPixels.keys()];
   assert.ok(keys.indexOf(imgB) < keys.indexOf(imgA), 'reading imgA promotes it behind imgB in LRU order');
 });
+
+test('GLPlaneGraph.directSprites coalesces multi-segment sprite planes into one gpu.sprites draw call', () => {
+  const gpu = backend();
+  const submitted = [];
+  gpu.sprites = (target, sprites) => {
+    target.premultiplied = true;
+    submitted.push(sprites.map(s => s.x));
+  };
+  const graph = new GLPlaneGraph(gpu, 64, 64);
+  const tex = { ...surface(32, 32), binaryAlpha: true };
+  const makeSp = x => ({ image: tex, x, y: 0, width: 8, height: 8, alpha: 1, blend: 0 });
+  const p = {
+    id: 0,
+    operations: [
+      { type: 'sprites', sprites: [makeSp(1), makeSp(2)] },
+      { type: 'sprites', sprites: [] },
+      { type: 'sprites', sprites: [makeSp(3)] },
+      { type: 'sprites', sprites: [makeSp(4), makeSp(5)] },
+    ],
+  };
+  const res = graph.tryRender([p]);
+  assert.ok(res.ok);
+  assert.equal(submitted.length, 1, 'all sprite segments coalesce into one gpu.sprites call');
+  assert.deepEqual(submitted[0], [1, 2, 3, 4, 5], 'exact sprite draw order is preserved');
+  graph.dispose();
+});
+
+test('GLPlaneGraph.groupCache bounds total entries and evicts stale idle group textures under continuous animation', () => {
+  const gpu = backend();
+  const graph = new GLPlaneGraph(gpu, 128, 128);
+  const tex = surface(16, 16);
+  const sp = { image: tex, x: 0, y: 0, width: 16, height: 16, alpha: 1, blend: 0 };
+  const makeGroup = key => ({
+    type: 'group',
+    x: 0, y: 0, width: 24, height: 24,
+    cacheKey: key,
+    operations: [{ type: 'sprites', sprites: [sp] }],
+  });
+
+  // Render 300 distinct animated group keys across 30 frames (10/frame) plus 1 persistent bullet key.
+  for (let frame = 0; frame < 30; frame++) {
+    const ops = [makeGroup('persistent-bullet')];
+    for (let i = 0; i < 10; i++) ops.push(makeGroup(`boom-${frame}-${i}`));
+    assert.ok(graph.tryRender([{ id: 0, operations: ops }]).ok);
+  }
+  assert.ok(graph.groupCache.size <= 256, `expected groupCache <= 256, got ${graph.groupCache.size}`);
+  assert.ok(graph.groupCache.has('persistent-bullet|24x24|false'), 'active bullet key remains cached');
+
+  // After 65 idle frames without boom keys, stale entries are evicted cleanly.
+  for (let frame = 0; frame < 65; frame++) {
+    assert.ok(graph.tryRender([{ id: 0, operations: [makeGroup('persistent-bullet')] }]).ok);
+  }
+  assert.equal(graph.groupCache.size, 1, 'stale idle group entries evicted leaving only active bullet');
+  assert.ok(graph.groupCache.has('persistent-bullet|24x24|false'));
+  graph.dispose();
+});

@@ -61,15 +61,27 @@ const interpolate = (a: number, b: number, f: number) => a + (b - a) * f;
 function transformLerp(a: Transform, b: Transform, f: number): Transform {
   // Polar rotation for nonsingular, orientation-preserving matrices. Strip
   // each rotation, interpolate the remaining linear map, and put the rotation back.
-  const angle = (m: Transform) => Math.atan2(m[3] - m[1], m[0] + m[4]);
-  const rotation = (x: number): Transform => [Math.cos(x), -Math.sin(x), 0, Math.sin(x), Math.cos(x), 0];
-  const aa = angle(a), ba = angle(b);
+  const aa = Math.atan2(a[3] - a[1], a[0] + a[4]);
+  const ba = Math.atan2(b[3] - b[1], b[0] + b[4]);
   const diff = Math.atan2(Math.sin(ba - aa), Math.cos(ba - aa));
-  const aa0 = compose(a, rotation(-aa)), ba0 = compose(b, rotation(-ba));
-  const result = compose(aa0.map((v, i) => interpolate(v, ba0[i], f)) as Transform, rotation(aa + diff * f));
-  result[2] = interpolate(a[2], b[2], f);
-  result[5] = interpolate(a[5], b[5], f);
-  return result;
+  const ca = Math.cos(aa), sa = Math.sin(aa);
+  const cb = Math.cos(ba), sb = Math.sin(ba);
+  const aa0 = ca * a[0] + sa * a[3], aa1 = ca * a[1] + sa * a[4];
+  const aa3 = -sa * a[0] + ca * a[3], aa4 = -sa * a[1] + ca * a[4];
+  const ba0 = cb * b[0] + sb * b[3], ba1 = cb * b[1] + sb * b[4];
+  const ba3 = -sb * b[0] + cb * b[3], ba4 = -sb * b[1] + cb * b[4];
+  const l0 = aa0 + (ba0 - aa0) * f, l1 = aa1 + (ba1 - aa1) * f;
+  const l3 = aa3 + (ba3 - aa3) * f, l4 = aa4 + (ba4 - aa4) * f;
+  const r = aa + diff * f;
+  const cr = Math.cos(r), sr = Math.sin(r);
+  return [
+    cr * l0 - sr * l3,
+    cr * l1 - sr * l4,
+    a[2] + (b[2] - a[2]) * f,
+    sr * l0 + cr * l3,
+    sr * l1 + cr * l4,
+    a[5] + (b[5] - a[5]) * f,
+  ];
 }
 
 function lerp(key: string, from: unknown, to: unknown, f: number, flags = 2): unknown {
@@ -177,8 +189,10 @@ export function sample(tracks: AnimTrack[], wt: number, slice?: AnimSlice, app?:
   const additive = app && tracks.some(track => track.parallel);
   const remaining = additive ? new Map<string, number>() : undefined;
   const parallelKeys = additive ? new Set<'x' | 'y' | 'w' | 'z'>() : undefined;
-  for (const tr of tracks) {
-    const total = tr.st.reduce((n, s) => n + s.t, 0);
+  for (let ti = 0; ti < tracks.length; ti++) {
+    const tr = tracks[ti];
+    let total = 0;
+    for (let si = 0; si < tr.st.length; si++) total += tr.st[si].t;
     const rawEl = wt - tr.s;
     let el = rawEl;
     const loops = loopCount(tr.l);
@@ -189,9 +203,12 @@ export function sample(tracks: AnimTrack[], wt: number, slice?: AnimSlice, app?:
     if (el >= total && total > 0) el %= total;
     const values: Record<string, unknown> = {};
     let at = 0;
-    for (const st of tr.st) {
+    for (let si = 0; si < tr.st.length; si++) {
+      const st = tr.st[si];
       const f = beforeStart ? 0 : (st.t > 0 ? (el - at) / st.t : (el >= at ? 1 : 0));
-      for (const [k, from, to] of st.v) {
+      const vars = st.v;
+      for (let vi = 0; vi < vars.length; vi++) {
+        const [k, from, to] = vars[vi];
         if (f >= 1) values[k] = to;
         else if (f > 0) values[k] = lerp(k, from, to, easing(f, st.e), st.f ?? 0);
         else if (!(k in values)) values[k] = from;
@@ -200,10 +217,14 @@ export function sample(tracks: AnimTrack[], wt: number, slice?: AnimSlice, app?:
     }
     if (remaining && parallelKeys) {
       const ends = new Map<string, number>();
-      for (const step of tr.st) for (const [key, , end] of step.v) {
-        if ((key === 'x' || key === 'y' || key === 'w' || key === 'z') && typeof end === 'number') {
-          ends.set(key, end);
-          if (tr.parallel) parallelKeys.add(key);
+      for (let si = 0; si < tr.st.length; si++) {
+        const vars = tr.st[si].v;
+        for (let vi = 0; vi < vars.length; vi++) {
+          const [key, , end] = vars[vi];
+          if ((key === 'x' || key === 'y' || key === 'w' || key === 'z') && typeof end === 'number') {
+            ends.set(key, end);
+            if (tr.parallel) parallelKeys.add(key);
+          }
         }
       }
       if (finished) continue;
@@ -212,12 +233,14 @@ export function sample(tracks: AnimTrack[], wt: number, slice?: AnimSlice, app?:
         if (typeof current === 'number') remaining.set(key, (remaining.get(key) ?? 0) + current - end);
       }
     }
-    if (beforeStart && out) {
-      for (const [k, v] of Object.entries(values)) {
-        if (!(k in out)) out[k] = v;
+    if (!out) {
+      out = values;
+    } else if (beforeStart) {
+      for (const k in values) {
+        if (!(k in out)) out[k] = values[k];
       }
     } else {
-      out = { ...(out ?? {}), ...values };
+      for (const k in values) out[k] = values[k];
     }
   }
   if (out && app && remaining && parallelKeys) for (const key of parallelKeys) out[key] = (app[key] ?? 0) + (remaining.get(key) ?? 0);

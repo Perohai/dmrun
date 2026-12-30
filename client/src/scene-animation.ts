@@ -2,9 +2,11 @@
 // Static atoms and the plane/layer sort are independent of timeline sampling.
 import { invalidateOpKey } from './render-cache.js';
 import { appAlphaAnimationEnd, appEffectiveAlpha, appearanceEnd, animatesOnly, sample } from './animate.js';
+import type { Color } from './color.js';
 import { sideMapOffsetRow } from './layer.js';
 import type { App, Atom } from './protocol.js';
 import { FLOAT_PLANE, flatten, flattenState, TILE, type DrawOp, type MaptextOp } from './sprites.js';
+import type { Transform } from './transform.js';
 
 export interface AnimationBinding {
   end: number;
@@ -208,6 +210,142 @@ export function bindAnimation(row: Atom, end: number, time: number | null, seque
         dirty.add(slot.op.plane);
       }
     } };
+  }
+
+  // Root-only numeric animations touching offsets, alpha (`a`), transform (`tr`),
+  // and/or color (`c`) without overlays, underlays, animated filters, KEEP_TOGETHER,
+  // or animated loc alpha. Updates flattened slots in-place with a single `sample()`
+  // call per frame and preserves `op.colors` array identity whenever `c` is static
+  // or unchanged so downstream `leafColors` WeakMaps stay 100% warm.
+  const onlyRootNumeric = !locAlphaAnimated && !!app.an && animatesOnly(app.an, numericKeys)
+    && !(app.filters?.some(f => f.an?.length))
+    && !(app.o?.length) && !(app.u?.length)
+    && ((app.f ?? 0) & 32) === 0;
+  if (onlyRootNumeric) {
+    let animXY = false, animA = false, animTr = false, animC = false;
+    for (let ti = 0; ti < app.an!.length; ti++) {
+      const steps = app.an![ti].st;
+      for (let si = 0; si < steps.length; si++) {
+        const vars = steps[si].v;
+        for (let vi = 0; vi < vars.length; vi++) {
+          const k = vars[vi][0];
+          if (k === 'x' || k === 'w' || k === 'y' || k === 'z') animXY = true;
+          else if (k === 'a') animA = true;
+          else if (k === 'tr') animTr = true;
+          else if (k === 'c') animC = true;
+        }
+      }
+    }
+    const rootAlphaScale = ((app.f ?? 0) & 4) !== 0
+      ? 1 : (locApp ? appEffectiveAlpha(locApp, null) : 1);
+    const readSample = (wt: number | null) => {
+      const v = wt === null ? null : sample(app.an!, wt, app.as, app) as Partial<App> | null;
+      const dx = ((v && 'x' in v ? (v.x as number | undefined) : app.x) ?? 0)
+        + ((v && 'w' in v ? (v.w as number | undefined) : app.w) ?? 0);
+      const dy = ((v && 'y' in v ? (v.y as number | undefined) : app.y) ?? 0)
+        + ((v && 'z' in v ? (v.z as number | undefined) : app.z) ?? 0);
+      const rawA = (v && 'a' in v ? (v.a as number | undefined) : app.a) ?? 255;
+      const alpha = rootAlphaScale * (rawA / 255);
+      const tr = (v && 'tr' in v ? v.tr : app.tr) as Transform | undefined;
+      const c = (v && 'c' in v ? v.c : app.c) as Color | undefined;
+      return { dx, dy, alpha, tr, c };
+    };
+    const init = readSample(time);
+    const slots = [...sprites, ...(hits ?? []), ...texts].map(op => {
+      const isAnchor = 'groupAnchor' in op && !!op.groupAnchor;
+      return {
+        op,
+        isAnchor,
+        baseX: op.px - init.dx,
+        baseY: op.py - init.dy,
+        hasVisualDetail: 'html' in op || !!('filters' in op && op.filters?.length),
+        lastQx: Math.round(op.px),
+        lastQy: Math.round(op.py),
+        lastQa: Math.round(op.alpha * 255),
+        lastSx: 1,
+        lastSy: 1,
+      };
+    });
+    let lastX = init.dx, lastY = init.dy, lastA = init.alpha;
+    let lastTr: Transform | undefined = init.tr;
+    let lastC: Color | undefined = init.c;
+    return {
+      end,
+      update(wt, dirty, scale) {
+        const v = sample(app.an!, wt, app.as, app) as Partial<App> | null;
+        const dx = animXY
+          ? (((v && 'x' in v ? (v.x as number | undefined) : app.x) ?? 0)
+            + ((v && 'w' in v ? (v.w as number | undefined) : app.w) ?? 0))
+          : lastX;
+        const dy = animXY
+          ? (((v && 'y' in v ? (v.y as number | undefined) : app.y) ?? 0)
+            + ((v && 'z' in v ? (v.z as number | undefined) : app.z) ?? 0))
+          : lastY;
+        const na = animA
+          ? rootAlphaScale * (((v && 'a' in v ? (v.a as number | undefined) : app.a) ?? 255) / 255)
+          : lastA;
+        const ntr = animTr
+          ? ((v && 'tr' in v ? v.tr : app.tr) as Transform | undefined)
+          : lastTr;
+        const nc = animC
+          ? ((v && 'c' in v ? v.c : app.c) as Color | undefined)
+          : lastC;
+
+        const xyChanged = animXY && (dx !== lastX || dy !== lastY);
+        const aChanged = animA && na !== lastA;
+        const trChanged = animTr && !sameValue(lastTr, ntr);
+        const cChanged = animC && !sameValue(lastC, nc);
+        if (!xyChanged && !aChanged && !trChanged && !cChanged) return;
+
+        lastX = dx;
+        lastY = dy;
+        lastA = na;
+        lastTr = ntr;
+        lastC = nc;
+        const nextColors: Color[] | undefined = cChanged ? (nc ? [nc] : []) : undefined;
+        const sx = scale ? scale[0] : 0, sy = scale ? scale[1] : 0;
+
+        for (let i = 0; i < slots.length; i++) {
+          const slot = slots[i];
+          const op = slot.op;
+          if (slot.isAnchor) {
+            // For !KEEP_TOGETHER filtered groups, groupAnchor holds only position
+            // (alpha=1, colors=[], transform=undefined stay invariant).
+            if (!xyChanged) continue;
+            op.px = slot.baseX + dx;
+            op.py = slot.baseY + dy;
+            invalidateOpKey(op);
+            dirty.add(op.plane);
+            continue;
+          }
+          const prevHadTr = !!op.transform;
+          if (xyChanged) {
+            op.px = slot.baseX + dx;
+            op.py = slot.baseY + dy;
+          }
+          if (aChanged) op.alpha = na;
+          if (trChanged) op.transform = ntr;
+          if (cChanged) op.colors = nextColors!;
+
+          if (scale && !slot.hasVisualDetail && !prevHadTr && !op.transform && !cChanged && !trChanged) {
+            const qx = Math.round(op.px * sx);
+            const qy = Math.round(op.py * sy);
+            const qa = Math.round(op.alpha * 255);
+            if (qx === slot.lastQx && qy === slot.lastQy && qa === slot.lastQa
+                && sx === slot.lastSx && sy === slot.lastSy) {
+              continue;
+            }
+            slot.lastQx = qx;
+            slot.lastQy = qy;
+            slot.lastQa = qa;
+            slot.lastSx = sx;
+            slot.lastSy = sy;
+          }
+          invalidateOpKey(op);
+          dirty.add(op.plane);
+        }
+      },
+    };
   }
 
   // Re-evaluate inherited appearance values for this tree only. Sequence numbers

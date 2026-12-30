@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict';
-import { computeOverscanPlanes, drawOpKey, RenderRevisions, RenderSurfaceCache, selectActiveGameColorPlate, spriteBatchKey } from '../dist/render-cache.js';
+import {
+  colorListKey, computeOverscanPlanes, drawOpKey, gpuFilterListKey, maptextsHash, opSeqsHash,
+  RenderRevisions, RenderSurfaceCache, selectActiveGameColorPlate, spriteBatchKey, transformKey,
+} from '../dist/render-cache.js';
 
 const cache = new RenderRevisions();
 const graph = new Map([
@@ -134,5 +137,53 @@ assert.notEqual(spriteBatchKey(view, 4, [ops[0], { ...ops[1], alpha: 1 }], [null
   };
   const shifted = { ...base, seq: 99, stackSeq: 99 };
   assert.equal(drawOpKey(base), drawOpKey(shifted));
+}
+
+// Fast direct key helpers for group filters, color arrays, transforms, maptextsHash, and opSeqsHash.
+{
+  assert.equal(transformKey(undefined), '');
+  assert.equal(transformKey([1, 0, 2, 0, 1, 3]), '1,0,2,0,1,3');
+
+  const c1 = ['#ff0000'];
+  const c2 = [['#ff0000']];
+  const c3 = [[1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]];
+  const c4 = [['#ff0000', null]];
+  const c5 = [['#ff0000', '']];
+  assert.equal(colorListKey([]), '');
+  assert.equal(colorListKey(c1), colorListKey(c1));
+  assert.notEqual(colorListKey(c1), colorListKey(c2));
+  assert.notEqual(colorListKey(c4), colorListKey(c5));
+  assert.notEqual(colorListKey(c1), colorListKey(c3));
+
+  const sh1 = [{ type: 'shadow', blur: 3, x: 0, y: 0, offset: 0, color: [1, 0.4, 0, 0.67] }];
+  const sh2 = [{ type: 'shadow', blur: 4, x: 0, y: 0, offset: 0, color: [1, 0.4, 0, 0.67] }];
+  assert.equal(gpuFilterListKey(sh1), gpuFilterListKey(sh1));
+  assert.notEqual(gpuFilterListKey(sh1), gpuFilterListKey(sh2));
+
+  let dispRev = 1;
+  const disp = [{ type: 'displace', icon: 'wave.dmi', x: 1, y: 2, size: 16, flags: 0 }];
+  const kRev1 = gpuFilterListKey(disp, () => dispRev);
+  dispRev = 2;
+  const kRev2 = gpuFilterListKey(disp, () => dispRev);
+  assert.notEqual(kRev1, kRev2, 'gpuFilterListKey must reflect live displace icon revisions');
+
+  const mtBase = {
+    id: 1, tx: 5, ty: 6, px: 0, py: 0, plane: 0, layer: 4, stackSeq: 10, sub: 0,
+    screen: false, alpha: 1, html: '<span>*</span>', w: 32, h: 32, mx: 0, my: 0,
+  };
+  assert.equal(maptextsHash([]), '');
+  const hBase = maptextsHash([mtBase]);
+  assert.equal(maptextsHash([{ ...mtBase, stackSeq: 999 }]), hBase, 'maptextsHash ignores stackSeq');
+  assert.notEqual(maptextsHash([{ ...mtBase, px: 0.25 }]), hBase);
+  assert.notEqual(maptextsHash([{ ...mtBase, alpha: 0.99 }]), hBase);
+  assert.notEqual(maptextsHash([{ ...mtBase, html: '<span>!</span>' }]), hBase);
+  assert.notEqual(maptextsHash([{ ...mtBase, colors: ['#ff0000'] }]), hBase);
+  assert.notEqual(maptextsHash([{ ...mtBase, transform: [1, 0, 0, 0, 1, 0] }]), hBase);
+  assert.notEqual(maptextsHash([{ ...mtBase, afterSeq: 42 }]), hBase);
+
+  const opsA = [{ seq: 1 }, { seq: 2 }, { seq: 3 }];
+  const opsB = [{ seq: 1 }, { seq: 2 }, { seq: 4 }];
+  assert.deepEqual(opSeqsHash(opsA, o => o.seq), opSeqsHash(opsA, o => o.seq));
+  assert.notDeepEqual(opSeqsHash(opsA, o => o.seq), opSeqsHash(opsB, o => o.seq));
 }
 console.log('PASS render dependency revisions');

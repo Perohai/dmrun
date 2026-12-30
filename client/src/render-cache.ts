@@ -1,4 +1,7 @@
+import type { Color } from './color.js';
+import type { GPUPlaneFilter } from './gpu-types.js';
 import type { AppearanceFilter } from './protocol.js';
+import type { DrawOp, MaptextOp } from './sprites.js';
 
 /** Record the effective input of each filter. Named render sources take
  * precedence over icon files. A decoder revision covers both metadata/image
@@ -195,6 +198,239 @@ export function cacheKey(value: unknown): string {
   const out: string[] = [];
   appendKey(value, out);
   return out.join('');
+}
+
+const HASH_F64 = new Float64Array(1);
+const HASH_U32 = new Uint32Array(HASH_F64.buffer);
+
+/** Direct 6-element affine transform key without intermediate arrays. */
+export function transformKey(tr: readonly number[] | undefined): string {
+  if (!tr) return '';
+  return `${tr[0]},${tr[1]},${tr[2]},${tr[3]},${tr[4]},${tr[5]}`;
+}
+
+const colorListKeyCache = new WeakMap<readonly Color[], string>();
+
+function serializeColor(c: Color): string {
+  if (typeof c === 'string') return `s:${c}`;
+  let s = 'a:';
+  for (let i = 0; i < c.length; i++) {
+    if (i > 0) s += ',';
+    const v = c[i];
+    if (v === null) s += '!';
+    else if (typeof v === 'string') s += `"${v}"`;
+    else s += v;
+  }
+  return s;
+}
+
+/** Fast WeakMap-cached key for an appearance's `colors` array (strings or 16/20-float matrices). */
+export function colorListKey(colors: readonly Color[]): string {
+  const len = colors.length;
+  if (len === 0) return '';
+  const hit = colorListKeyCache.get(colors);
+  if (hit !== undefined) return hit;
+  let key: string;
+  if (len === 1) {
+    key = serializeColor(colors[0]);
+  } else {
+    let s = '';
+    for (let i = 0; i < len; i++) {
+      if (i > 0) s += ';';
+      s += serializeColor(colors[i]);
+    }
+    key = s;
+  }
+  colorListKeyCache.set(colors, key);
+  return key;
+}
+
+const singleFilterKeyCache = new WeakMap<GPUPlaneFilter, string>();
+const filterListKeyCache = new WeakMap<readonly GPUPlaneFilter[], { key: string; displaceIcons: readonly string[] | null }>();
+
+function serializeSingleGPUFilter(f: GPUPlaneFilter): string {
+  const hit = singleFilterKeyCache.get(f);
+  if (hit !== undefined) return hit;
+  let s: string;
+  switch (f.type) {
+    case 'shadow':
+      s = `sh:${f.blur},${f.x},${f.y},${f.offset ?? 0},${f.color[0]},${f.color[1]},${f.color[2]},${f.color[3]}`;
+      break;
+    case 'outline':
+      s = `ol:${f.radius},${f.square ? 1 : 0},${f.sharp ? 1 : 0},${f.color[0]},${f.color[1]},${f.color[2]},${f.color[3]}`;
+      break;
+    case 'color':
+      s = `co:${f.space ?? 0}:${f.matrix.join(',')}`;
+      break;
+    case 'blur':
+      s = `bl:${f.size}`;
+      break;
+    case 'bloom':
+      s = `bm:${f.size},${f.offset},${f.alpha},${f.threshold[0]},${f.threshold[1]},${f.threshold[2]}`;
+      break;
+    case 'wave':
+      s = `wv:${f.x},${f.y},${f.flags},${f.size},${f.offset}`;
+      break;
+    case 'ripple':
+      s = `rp:${f.x},${f.y},${f.flags},${f.size},${f.repeat},${f.radius},${f.falloff}`;
+      break;
+    case 'rays':
+      s = `ry:${f.x},${f.y},${f.flags},${f.size},${f.offset},${f.density},${f.threshold},${f.factor},${f.color[0]},${f.color[1]},${f.color[2]},${f.color[3]}`;
+      break;
+    case 'angular_blur':
+      s = `ab:${f.x},${f.y},${f.size}`;
+      break;
+    case 'radial_blur':
+      s = `rb:${f.x},${f.y},${f.size}`;
+      break;
+    case 'motion_blur':
+      s = `mb:${f.x},${f.y}`;
+      break;
+    case 'displace':
+      s = `dp:${f.icon ?? ''},${'source' in f ? f.source : ''},${f.x},${f.y},${f.flags},${f.size}`;
+      break;
+    case 'mask':
+      s = `mk:${f.source},${f.x ?? 0},${f.y ?? 0},${f.inverse ? 1 : 0},${f.swap ? 1 : 0}`;
+      break;
+    case 'layer':
+      s = `ly:${f.source},${f.x},${f.y},${f.underlay ? 1 : 0},${f.blend},${f.matrix ? f.matrix.join(',') : ''},${transformKey(f.transform)}`;
+      break;
+  }
+  singleFilterKeyCache.set(f, s);
+  return s;
+}
+
+/** Fast WeakMap-cached key for compiled `GPUPlaneFilter[]`, incorporating live
+ * displacement icon revisions without generic object serialization. */
+export function gpuFilterListKey(
+  filters: readonly GPUPlaneFilter[],
+  assetRev?: (path: string) => number,
+): string {
+  const len = filters.length;
+  if (len === 0) return '';
+  let entry = filterListKeyCache.get(filters);
+  if (!entry) {
+    let key = '';
+    let displaceIcons: string[] | null = null;
+    for (let i = 0; i < len; i++) {
+      const f = filters[i];
+      if (i > 0) key += '|';
+      key += serializeSingleGPUFilter(f);
+      if (f.type === 'displace' && f.icon) {
+        (displaceIcons ??= []).push(f.icon);
+      }
+    }
+    entry = { key, displaceIcons };
+    filterListKeyCache.set(filters, entry);
+  }
+  if (!entry.displaceIcons || !assetRev) return entry.key;
+  let out = entry.key;
+  for (let i = 0; i < entry.displaceIcons.length; i++) {
+    out += `\x1d${assetRev(entry.displaceIcons[i])}`;
+  }
+  return out;
+}
+
+/** Incremental dual-32-bit hash over `MaptextOp[]` (all visual fields, ignoring
+ * `stackSeq` just like `cacheKey`) with zero temporary string/array allocations. */
+export function maptextsHash(texts: readonly MaptextOp[]): string {
+  const len = texts.length;
+  if (len === 0) return '';
+  let h1 = (2166136261 ^ len) >>> 0;
+  let h2 = (0x9e3779b9 ^ Math.imul(len, 2246822519)) >>> 0;
+  const mixInt = (n: number) => {
+    const v = n | 0;
+    h1 = Math.imul(h1 ^ v, 16777619) >>> 0;
+    h2 = Math.imul(h2 ^ ((v << 13) | (v >>> 19)), 2246822519) >>> 0;
+  };
+  const mixNum = (n: number | undefined) => {
+    if (n === undefined) { mixInt(0x7f4a7c15); return; }
+    if (!Number.isFinite(n)) { mixInt(0x517cc1b7); return; }
+    if ((n | 0) === n && n !== 0) { mixInt(n); return; }
+    HASH_F64[0] = n === 0 ? 0 : n;
+    mixInt(HASH_U32[0]);
+    mixInt(HASH_U32[1]);
+  };
+  const mixStr = (s: string | undefined) => {
+    if (s === undefined) { mixInt(0x27d4eb2d); return; }
+    const sl = s.length;
+    mixInt(sl);
+    for (let i = 0; i < sl; i++) {
+      const ch = s.charCodeAt(i);
+      h1 = Math.imul(h1 ^ ch, 16777619) >>> 0;
+      h2 = Math.imul(h2 ^ (ch + i * 17), 2246822519) >>> 0;
+    }
+  };
+  for (let i = 0; i < len; i++) {
+    const m = texts[i];
+    mixInt(m.id);
+    mixNum(m.tx);
+    mixNum(m.ty);
+    mixNum(m.px);
+    mixNum(m.py);
+    mixNum(m.sideY);
+    mixNum(m.sideRow);
+    mixInt(m.plane);
+    mixNum(m.layer);
+    mixNum(m.sub);
+    mixInt(m.screen ? 1 : 0);
+    mixNum(m.alpha);
+    mixNum(m.w);
+    mixNum(m.h);
+    mixNum(m.mx);
+    mixNum(m.my);
+    mixNum(m.group);
+    mixNum(m.afterSeq);
+    mixNum(m.beforeSeq);
+    mixStr(m.html);
+    mixStr(m.icon);
+    if (m.abs) {
+      mixInt(1);
+      mixNum(m.abs[0]);
+      mixNum(m.abs[1]);
+    } else {
+      mixInt(0);
+    }
+    if (m.transform) {
+      mixInt(1);
+      for (let k = 0; k < m.transform.length; k++) mixNum(m.transform[k]);
+    } else {
+      mixInt(0);
+    }
+    if (m.colors) {
+      mixInt(m.colors.length + 1);
+      for (let k = 0; k < m.colors.length; k++) {
+        const c = m.colors[k];
+        if (typeof c === 'string') {
+          mixInt(1);
+          mixStr(c);
+        } else {
+          mixInt(c.length + 2);
+          for (let j = 0; j < c.length; j++) {
+            const el = c[j];
+            if (el === null) mixInt(0x165667b1);
+            else if (typeof el === 'string') { mixInt(2); mixStr(el); }
+            else { mixInt(3); mixNum(el); }
+          }
+        }
+      }
+    } else {
+      mixInt(0);
+    }
+  }
+  return `${len}:${h1.toString(36)}:${h2.toString(36)}`;
+}
+
+/** Zero-allocation dual-32-bit hash over per-op draw sequence numbers. */
+export function opSeqsHash(ops: readonly DrawOp[], seqOf: (op: DrawOp) => number): [number, number] {
+  let h1 = (2166136261 ^ ops.length) >>> 0;
+  let h2 = (0x9e3779b9 ^ ops.length) >>> 0;
+  for (let i = 0; i < ops.length; i++) {
+    const seq = seqOf(ops[i]) | 0;
+    h1 = Math.imul(h1 ^ seq, 16777619) >>> 0;
+    h2 = Math.imul(h2 ^ ((seq + i * 31) | 0), 2246822519) >>> 0;
+  }
+  return [h1, h2];
 }
 
 /** A sprite batch is positioned in view coordinates and depends on its

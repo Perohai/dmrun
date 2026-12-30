@@ -654,4 +654,80 @@ test('lazy mouseOps on SIDE_MAP avoids duplicate orderOps when unused and matche
   game.gpuTextures.dispose();
   game.draw(t0 + 200);
   assert.equal(game.planeSpriteCacheBuilds, buildsAfterGlideStart + 5, 'evicted texture tokens invalidate plane sprite cache');
+
+  // --- Non-overscanned plane camera-glide cache hit + abs protection + transformed boundAnim + maptextSlots memo ---
+  game.maptextLayer.raster = () => null;
+  const spinAnim = [{ s: 0, l: -1, st: [
+    { t: 4, e: 0, v: [['tr', [1, 0, 0, 0, 1, 0], [-1, 0, 0, 0, -1, 0]]] },
+    { t: 4, e: 0, v: [['tr', [-1, 0, 0, 0, -1, 0], [1, 0, 0, 0, 1, 0]]] },
+  ] }];
+  const makeClassicView = (cx, mobTx) => ({
+    t: 'view', cx, cy: 5, rx: 2, ry: 2, tl: 0.5, pipeline: true, mf: 0,
+    mobId: 20, eyeId: 20, wt: 0,
+    atoms: [
+      [1, cx - 1, 5, 0, 'floorA', { i: sheetPath, s: 'floor', p: 0, l: 2, m: 0 }],
+      [2, cx, 5, 0, 'floorB', { i: sheetPath, s: 'floor', p: 0, l: 2, m: 0, mt: '*' }],
+      [20, mobTx, 5, 2, 'mob', { i: sheetPath, s: 'mob', p: 0, l: 4, m: 1 }, 8],
+      // Transformed spinning item via root-only animate() -> must stay in static-batch and update in place!
+      [31, cx + 1, 5, 1, 'spinner', { i: sheetPath, s: 'mob', p: 0, l: 4, m: 0, an: spinAnim }],
+    ],
+    screen: [
+      // Screen-anchored abs sprite on plane 0 -> must NEVER shift with camera glide!
+      [910, '1,1', 'hud-icon', { i: sheetPath, s: 'floor', p: 0, l: 20 }],
+    ],
+  });
+
+  ws.receive({ t: 'clock', wt: 0 });
+  ws.receive(makeClassicView(5, 5));
+  game.draw(t0 + 250);
+  ws.receive(makeClassicView(6, 6));
+  const classicGlide = game.glides.get(20);
+  assert.ok(classicGlide);
+  classicGlide.t0 = t0 + 260;
+  classicGlide.ms = 400;
+  game.clock = { wt: 0, at: t0 + 260 };
+
+  let mtSlotsCalls = 0;
+  const origMaptextSlots = game.maptextSlots.bind(game);
+  game.maptextSlots = (...args) => { mtSlotsCalls++; return origMaptextSlots(...args); };
+
+  game.planeSpriteCacheBuilds = 0;
+  game.planeSpriteCacheHits = 0;
+  gpu.spriteCalls.length = 0;
+  game.draw(t0 + 280);
+  assert.equal(game.planeSpriteCacheBuilds, 1, 'classic plane 0 builds cache once');
+  assert.equal(mtSlotsCalls, 1, 'maptextSlots computed once on cache build');
+  const classicCache = game.planeSpriteCache.get(0);
+  assert.ok(classicCache && classicCache.os === false, 'classic world plane 0 is non-overscanned');
+  const staticBatchCount = classicCache.segments.filter(s => s.kind === 'static-batch').length;
+  assert.ok(staticBatchCount >= 2, 'world sprites and abs screen sprites are separated into distinct static-batches');
+  const worldSegs = classicCache.segments.filter(s => s.kind === 'static-batch' && !s.isAbs);
+  const worldSeg = worldSegs[0];
+  const absSeg = classicCache.segments.find(s => s.kind === 'static-batch' && s.isAbs);
+  assert.ok(worldSeg && absSeg);
+  const spinnerSlot = worldSegs.flatMap(s => s.dynamicSlots).find(slot => slot.op.id === 31 && slot.boundAnim);
+  assert.ok(spinnerSlot, 'transformed boundAnim item stays inside static-batch dynamicSlots');
+
+  const floorX1 = worldSeg.batch.sprites[0].x;
+  const absX1 = absSeg.batch.sprites[0].x;
+  const absY1 = absSeg.batch.sprites[0].y;
+  const spinTr1 = spinnerSlot.sprite.transform?.slice();
+  const snapCamX1 = classicCache.snapCamX;
+
+  // Advance mid-glide by 100ms: camera offset shifts AND spinner rotates, while scene stays identical.
+  game.draw(t0 + 380);
+  assert.equal(game.planeSpriteCacheBuilds, 1, 'non-overscanned camera glide MUST NOT rebuild planeSpriteCache');
+  assert.equal(game.planeSpriteCacheHits, 1, 'non-overscanned camera glide MUST hit planeSpriteCache');
+  assert.equal(mtSlotsCalls, 1, 'maptextSlots memoized across frames within same scene');
+  const dSnapCamX = classicCache.snapCamX - snapCamX1;
+  assert.notEqual(dSnapCamX, 0, 'camera offset actually glided between frames');
+  assert.equal(worldSeg.batch.sprites[0].x, floorX1 + dSnapCamX, 'world sprite shifts by exact camera delta');
+  assert.equal(absSeg.batch.sprites[0].x, absX1, 'abs HUD sprite X must NOT shift on camera glide');
+  assert.equal(absSeg.batch.sprites[0].y, absY1, 'abs HUD sprite Y must NOT shift on camera glide');
+  assert.notDeepEqual(spinnerSlot.sprite.transform, spinTr1, 'transformed boundAnim sprite.transform updates in-place');
+
+  // Even if planeSpriteCache is cleared mid-scene, cachedMaptextSlots still avoids recomputing maptextSlots!
+  game.planeSpriteCache.clear();
+  game.draw(t0 + 400);
+  assert.equal(mtSlotsCalls, 1, 'cachedMaptextSlots reuses memoized slots even after planeSpriteCache rebuild');
 });

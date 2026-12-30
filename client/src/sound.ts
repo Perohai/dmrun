@@ -57,6 +57,9 @@ const GAIN_FADE = .015;
 const STALL_POLL_MS = 1000;
 const STALL_THRESHOLD_MS = 2000;
 const STALL_RECOVER_COOLDOWN_MS = 5000;
+const MAX_EPHEMERAL_VOICES = 28;
+const BURST_COALESCE_MS = 35;
+const POSITIONAL_ROUTE_THROTTLE_MS = 100;
 
 function unit(value: number | undefined): number {
   return typeof value === 'number' && Number.isFinite(value) ? Math.max(0, Math.min(1, value)) : 1;
@@ -170,6 +173,8 @@ interface Playing {
   rate: number;
   /** Start token that made this entry; queued successors reuse it. */
   id: number;
+  /** True when spawned via BYOND channel 0 (ephemeral auto-allocated channel). */
+  ephemeral?: boolean;
 }
 
 /** A start whose file/worklet is still loading; it can accept wait cues. */
@@ -177,6 +182,7 @@ interface PendingStart {
   id: number;
   cue: SoundCue;
   queue: SoundCue[];
+  ephemeral?: boolean;
 }
 
 /** Known length of a media file at rate 1, and the rate its frequency uses. */
@@ -232,18 +238,73 @@ export class SoundPlayer {
   private view?: ViewMsg;
   private strength = 1;
   private listenerInSpace = false;
+  private listenerInSpaceView?: ViewMsg;
+  private lastPositionalRouteAt = -Infinity;
+
+  /** Compute whether the listener is standing on a legacy space turf only on demand
+   * when `view.vacuum` is omitted and positional voices need spatial routing. */
+  private resolveListenerInSpace(view: ViewMsg | undefined): boolean {
+    if (!view || view.vacuum !== undefined) {
+      this.listenerInSpaceView = view;
+      return this.listenerInSpace = false;
+    }
+    if (this.listenerInSpaceView === view) return this.listenerInSpace;
+    const prev = this.listenerInSpaceView;
+    if (prev && prev.atoms === view.atoms && prev.cx === view.cx && prev.cy === view.cy) {
+      this.listenerInSpaceView = view;
+      return this.listenerInSpace;
+    }
+    let inSpace = false;
+    const atoms = view.atoms;
+    const cx = view.cx, cy = view.cy;
+    for (let i = 0; i < atoms.length; i++) {
+      const a = atoms[i];
+      if (!a[3] && a[1] === cx && a[2] === cy) {
+        inSpace = /^space$/i.test(a[4]) || /\/space\.dmi$/i.test(a[5].i ?? '');
+        break;
+      }
+    }
+    this.listenerInSpaceView = view;
+    return this.listenerInSpace = inSpace;
+  }
+
   setView(view: ViewMsg | undefined, strength = 1) {
     const old = this.view;
-    // Older servers only identify open space at the listener via the turf row.
-    const vacuum = !!view && !view.vacuum && (old?.atoms === view.atoms && old.cx === view.cx && old.cy === view.cy
-      ? this.listenerInSpace : view.atoms.some(a => !a[3] && a[1] === view.cx && a[2] === view.cy &&
-          (/^space$/i.test(a[4]) || /\/space\.dmi$/i.test(a[5].i ?? ''))));
+    const oldStrength = this.strength;
     this.view = view;
-    if (this.strength === strength && this.listenerInSpace === vacuum && old?.vacuum === view?.vacuum &&
-        old?.cx === view?.cx && old?.cy === view?.cy && old?.rx === view?.rx && old?.ry === view?.ry &&
-        old?.sightSolidOpaque === view?.sightSolidOpaque && old?.sightTurfOpaque === view?.sightTurfOpaque && old?.sightOpaque === view?.sightOpaque) return;
     this.strength = strength;
-    this.listenerInSpace = vacuum;
+    let hasPositional = false;
+    for (const p of this.channels.values()) {
+      if (p.cue.x || p.cue.z) { hasPositional = true; break; }
+    }
+    if (!hasPositional) return;
+
+    const oldInSpace = this.listenerInSpace;
+    const inSpace = this.resolveListenerInSpace(view);
+    const oldZ = (old as { cz?: number } | undefined)?.cz;
+    const newZ = (view as { cz?: number } | undefined)?.cz;
+    const movedTiles = Math.abs((view?.cx ?? 0) - (old?.cx ?? 0))
+      + Math.abs((view?.cy ?? 0) - (old?.cy ?? 0))
+      + (newZ !== oldZ ? 1 : 0);
+    const sightChanged = old?.sightSolidOpaque !== view?.sightSolidOpaque
+      || old?.sightTurfOpaque !== view?.sightTurfOpaque
+      || old?.sightOpaque !== view?.sightOpaque;
+    const coreChanged = !old !== !view
+      || oldStrength !== strength
+      || oldInSpace !== inSpace
+      || old?.vacuum !== view?.vacuum
+      || old?.rx !== view?.rx
+      || old?.ry !== view?.ry
+      || newZ !== oldZ;
+    if (!coreChanged && !sightChanged && movedTiles === 0) return;
+
+    // Throttle pure horizontal movement re-routing to <= 10 Hz when core
+    // acoustic flags are unchanged, while keeping stationary door/wall changes immediate.
+    const now = performance.now();
+    if (!coreChanged && movedTiles > 0 && now - this.lastPositionalRouteAt < POSITIONAL_ROUTE_THROTTLE_MS) {
+      return;
+    }
+    this.lastPositionalRouteAt = now;
     for (const p of this.channels.values()) if (p.cue.x || p.cue.z) this.routeVoice(p);
   }
 
@@ -269,6 +330,8 @@ export class SoundPlayer {
   private starts = new Map<number, number>();
   /** Starts waiting on fetch/decode, so wait cues can attach before playback begins. */
   private pending = new Map<number, PendingStart>();
+  /** Recent channel-0 one-shot bursts by file + spatial bucket for 35 ms coalescing. */
+  private recentBursts = new Map<string, { at: number; channel: number; volume: number }>();
   /** Durations learned from playback or background probes. */
   private durations = new Map<string, KnownDuration>();
   private probeQueue: string[] = [];
@@ -364,7 +427,7 @@ export class SoundPlayer {
       ? airAbsorptionCutoff(p.cue, ctx.sampleRate) : null;
     const cue = p.cue;
     const spatial = this.view && bus !== 'music' && !p.tracker && (cue.x || cue.z)
-      ? spatialAcoustics(this.view, cue.x ?? 0, cue.z ?? 0, cue.falloff, this.strength, .35, this.listenerInSpace)
+      ? spatialAcoustics(this.view, cue.x ?? 0, cue.z ?? 0, cue.falloff, this.strength, .35, this.resolveListenerInSpace(this.view))
       : undefined;
     p.spatial = spatial;
     // The core gain already includes distance. Avoid attenuating twice in Web Audio.
@@ -556,11 +619,11 @@ export class SoundPlayer {
         this.starts.delete(channel);
         continue;
       }
-      this.pending.set(channel, { id: p.id, cue, queue: p.queue });
+      this.pending.set(channel, { id: p.id, cue, queue: p.queue, ephemeral: p.ephemeral });
     }
     for (const [channel, pending] of this.pending) {
       pending.id = this.begin(channel);
-      void this.start(channel, pending.cue, pending.queue, pending.id);
+      void this.start(channel, pending.cue, pending.queue, pending.id, pending.ephemeral);
     }
   }
 
@@ -694,6 +757,50 @@ export class SoundPlayer {
     return total;
   }
 
+  private burstBucketKey(cue: SoundCue): string {
+    const bx = Math.round((cue.x ?? 0) / 2);
+    const by = Math.round((cue.y ?? 0) / 2);
+    const bz = Math.round((cue.z ?? 0) / 2);
+    return `${cue.file}\x1f${bx},${by},${bz}`;
+  }
+
+  /** Cap simultaneous ephemeral channel-0 SFX voices by stealing the quietest / oldest. */
+  private enforceEphemeralCap(reserve: number) {
+    let ephemeralCount = 0;
+    for (const p of this.channels.values()) if (p.ephemeral) ephemeralCount++;
+    for (const [ch, pend] of this.pending) {
+      if (pend.ephemeral && !this.channels.has(ch)) ephemeralCount++;
+    }
+    while (ephemeralCount + reserve > MAX_EPHEMERAL_VOICES) {
+      let victimChannel: number | undefined;
+      let victimTier = Infinity;
+      let victimId = Infinity;
+      const consider = (ch: number, gain: number, id: number) => {
+        const tier = gain <= 0 ? 0 : Math.min(4, Math.ceil(gain * 4));
+        if (tier < victimTier || (tier === victimTier && id < victimId)) {
+          victimChannel = ch;
+          victimTier = tier;
+          victimId = id;
+        }
+      };
+      for (const [ch, p] of this.channels) {
+        if (!p.ephemeral) continue;
+        const silent = p.paused || ((p.cue.status ?? 0) & SOUND_MUTE);
+        const gain = silent ? 0 : Math.max(0, Math.min(100, p.cue.volume ?? 100)) / 100 * (p.spatial?.gain ?? 1);
+        consider(ch, gain, p.id);
+      }
+      for (const [ch, pend] of this.pending) {
+        if (!pend.ephemeral || this.channels.has(ch)) continue;
+        const silent = ((pend.cue.status ?? 0) & (SOUND_MUTE | SOUND_PAUSED)) !== 0;
+        const gain = silent ? 0 : Math.max(0, Math.min(100, pend.cue.volume ?? 100)) / 100;
+        consider(ch, gain, pend.id);
+      }
+      if (victimChannel === undefined) break;
+      this.stop(victimChannel);
+      ephemeralCount--;
+    }
+  }
+
   play(cue: SoundCue) {
     const channel = cue.channel ?? 0;
     const status = cue.status ?? 0;
@@ -714,12 +821,45 @@ export class SoundPlayer {
     if (!cue.file) {
       if (channel) this.stop(channel);
       else {
+        this.recentBursts.clear();
         for (const c of [...this.channels.keys()]) this.stop(c);
         // Starts still waiting on a fetch/decode are not in `channels` yet.
         for (const c of [...this.starts.keys()]) this.stop(c);
       }
       return;
     }
+    const ephemeral = channel === 0;
+    let burstKey: string | undefined;
+    let now = 0;
+    let incomingVol = 0;
+    if (ephemeral && !cue.repeat && !(status & (SOUND_MUTE | SOUND_PAUSED)) && !isTracker(cue.file)) {
+      now = performance.now();
+      incomingVol = Math.max(0, Math.min(100, cue.volume ?? 100));
+      burstKey = this.burstBucketKey(cue);
+      const recent = this.recentBursts.get(burstKey);
+      if (recent && now - recent.at < BURST_COALESCE_MS) {
+        const active = this.channels.get(recent.channel);
+        const pending = !active ? this.pending.get(recent.channel) : undefined;
+        if (active || pending) {
+          if (incomingVol > recent.volume) {
+            recent.volume = incomingVol;
+            if (active) {
+              active.cue = { ...active.cue, volume: incomingVol };
+              this.routeVoice(active);
+            } else if (pending) {
+              pending.cue = { ...pending.cue, volume: incomingVol };
+            }
+          }
+          return;
+        }
+      }
+      if (this.recentBursts.size > 64) {
+        for (const [k, v] of this.recentBursts) {
+          if (now - v.at >= BURST_COALESCE_MS) this.recentBursts.delete(k);
+        }
+      }
+    }
+    if (ephemeral) this.enforceEphemeralCap(1);
     const target = channel || this.nextFree--;
     const playing = this.channels.get(target);
     if (cue.wait && channel) {
@@ -739,9 +879,10 @@ export class SoundPlayer {
     // already waiting there, exactly like a replacement of a playing sound.
     const prior = playing?.queue ?? this.pending.get(target)?.queue ?? [];
     const id = this.begin(target);
-    this.pending.set(target, { id, cue, queue: prior });
+    this.pending.set(target, { id, cue, queue: prior, ephemeral });
+    if (burstKey) this.recentBursts.set(burstKey, { at: now, channel: target, volume: incomingVol });
     for (const queued of prior) this.probeDuration(queued.file);
-    void this.start(target, cue, prior, id);
+    void this.start(target, cue, prior, id, ephemeral);
   }
 
   /** A new start on this channel wins over every older in-flight start. */
@@ -774,9 +915,9 @@ export class SoundPlayer {
       this.starts.delete(channel);
       return;
     }
-    this.pending.set(channel, { id, cue: next, queue: pending.queue });
+    this.pending.set(channel, { id, cue: next, queue: pending.queue, ephemeral: pending.ephemeral });
     for (const queued of pending.queue) this.probeDuration(queued.file);
-    void Promise.resolve().then(() => this.start(channel, { ...next, wait: 0 }, pending.queue, id));
+    void Promise.resolve().then(() => this.start(channel, { ...next, wait: 0 }, pending.queue, id, pending.ephemeral));
   }
 
   private stopBufferSource(p: Playing) {
@@ -893,9 +1034,9 @@ export class SoundPlayer {
     this.syncWatchdog();
   }
 
-  private async start(channel: number, cue: SoundCue, queued: SoundCue[], id: number) {
+  private async start(channel: number, cue: SoundCue, queued: SoundCue[], id: number, ephemeral = false) {
     if (this.starts.get(channel) !== id) return;
-    if (isTracker(cue.file)) return this.startTracker(channel, cue, queued, id);
+    if (isTracker(cue.file)) return this.startTracker(channel, cue, queued, id, ephemeral);
     const ctx = this.context();
     if (this.starts.get(channel) !== id) return;
     if (!ctx) {
@@ -923,7 +1064,7 @@ export class SoundPlayer {
     const entry: Playing = {
       channel, buffer, source: null, tracker: null, gain, panner, cue, queue,
       position: from, mark: ctx.currentTime, paused: false,
-      duration, sampleRate: buffer.sampleRate, rate: 1, id,
+      duration, sampleRate: buffer.sampleRate, rate: 1, id, ephemeral,
     };
     this.channels.set(channel, entry);
     if (this.pending.get(channel)?.id === id) this.pending.delete(channel);
@@ -932,7 +1073,7 @@ export class SoundPlayer {
   }
 
   /** Tracker modules stream from an AudioWorklet; libopenmpt owns song position. */
-  private async startTracker(channel: number, cue: SoundCue, queued: SoundCue[], id: number) {
+  private async startTracker(channel: number, cue: SoundCue, queued: SoundCue[], id: number, ephemeral = false) {
     const ctx = this.context();
     if (this.starts.get(channel) !== id) return;
     if (!ctx) {
@@ -973,7 +1114,7 @@ export class SoundPlayer {
     const entry: Playing = {
       channel, buffer: null, source: null, tracker: voice, gain, panner, cue, queue,
       position: from, mark: ctx.currentTime, paused: false,
-      duration, sampleRate: ctx.sampleRate, rate: 1, id,
+      duration, sampleRate: ctx.sampleRate, rate: 1, id, ephemeral,
     };
     this.channels.set(channel, entry);
     if (this.pending.get(channel)?.id === id) this.pending.delete(channel);
@@ -1011,9 +1152,9 @@ export class SoundPlayer {
       this.syncWatchdog();
       return;
     }
-    this.pending.set(channel, { id: entry.id, cue: next, queue: entry.queue });
+    this.pending.set(channel, { id: entry.id, cue: next, queue: entry.queue, ephemeral: entry.ephemeral });
     for (const queued of entry.queue) this.probeDuration(queued.file);
-    void this.start(channel, { ...next, wait: 0 }, entry.queue, entry.id);
+    void this.start(channel, { ...next, wait: 0 }, entry.queue, entry.id, entry.ephemeral);
   }
 
   private panner(ctx: AudioContext, cue: SoundCue): PannerNode | StereoPannerNode {
