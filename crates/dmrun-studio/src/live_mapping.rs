@@ -40,6 +40,12 @@ const DEFAULT_PROXY_TIMEOUT: Duration = Duration::from_secs(10);
 const PATCH_CAPTURE_TIMEOUT: Duration = Duration::from_secs(15);
 const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_PROXY_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+/// Auto-detach idle `attached` sessions after 30 minutes of zero API activity so a forgotten
+/// browser tab can never pin Studio's `live_mapping_active` state indefinitely.
+const ATTACHED_IDLE_REAP_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+/// Only consider an `attached` session actively blocking Studio self-update while it has seen
+/// live mapping traffic within the last 5 minutes.
+const ATTACHED_SELF_UPDATE_ACTIVE_WINDOW: Duration = Duration::from_secs(5 * 60);
 pub(crate) const MAX_PATCH_BODY: usize = 4 << 20;
 
 #[derive(Clone, Debug)]
@@ -197,6 +203,8 @@ struct LiveSession {
     boot_logs: Arc<BootLogs>,
     /// Timestamp when this session started.
     started_at: Instant,
+    /// Last timestamp this session received any live-mapping API activity.
+    last_activity: Instant,
 }
 
 fn studio_targets_json(targets: &[StudioLiveTarget]) -> Value {
@@ -256,7 +264,53 @@ impl LiveMappingManager {
     }
 
     pub fn is_active(&self) -> bool {
+        self.reap_idle_attached();
         self.0.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+    }
+
+    /// Reap an abandoned `attached` session whose browser client stopped polling or sending
+    /// commands for longer than `ATTACHED_IDLE_REAP_TIMEOUT`. Never stops a `managed` child.
+    pub fn reap_idle_attached(&self) -> bool {
+        let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let stale = guard.as_ref().is_some_and(|s| {
+            s.mode == LiveMode::Attached && s.last_activity.elapsed() >= ATTACHED_IDLE_REAP_TIMEOUT
+        });
+        if stale {
+            let removed = guard.take();
+            drop(guard);
+            if let Some(s) = removed {
+                eprintln!(
+                    "[studio][live-mapping] auto-detached idle attached session {} (idle={}s)",
+                    s.session_id,
+                    s.last_activity.elapsed().as_secs()
+                );
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    /// True if an active live-mapping session should defer Studio self-replacement.
+    /// - `Managed` sessions block while their spawned sandbox process is still alive.
+    /// - `Attached` sessions only block while they have had API activity within the last
+    ///   `ATTACHED_SELF_UPDATE_ACTIVE_WINDOW` (5 minutes), and are auto-reaped after 30 minutes
+    ///   of inactivity so closing a tab without clicking Disconnect never blocks Studio updates.
+    pub fn is_blocking_self_update(&self) -> bool {
+        self.reap_idle_attached();
+        let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(session) = guard.as_mut() else {
+            return false;
+        };
+        match session.mode {
+            LiveMode::Managed => session
+                .child
+                .as_mut()
+                .is_none_or(|c| c.poll_exit().is_none()),
+            LiveMode::Attached => {
+                session.last_activity.elapsed() < ATTACHED_SELF_UPDATE_ACTIVE_WINDOW
+            }
+        }
     }
 
     /// Return the currently attached Operator instance ID (or base URL) for audit logging.
@@ -479,6 +533,7 @@ impl LiveMappingManager {
                 child: None,
                 boot_logs: Arc::new(BootLogs::new()),
                 started_at: Instant::now(),
+                last_activity: Instant::now(),
             };
             let old = {
                 let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -556,6 +611,7 @@ impl LiveMappingManager {
                 child: None,
                 boot_logs: Arc::new(BootLogs::new()),
                 started_at: Instant::now(),
+                last_activity: Instant::now(),
             };
 
             // Swap session and cleanly stop any displaced previous managed session outside the lock.
@@ -653,6 +709,7 @@ impl LiveMappingManager {
             child: Some(managed_child),
             boot_logs,
             started_at: Instant::now(),
+            last_activity: Instant::now(),
         };
 
         // Store session; drop any concurrently installed session outside the lock.
@@ -713,6 +770,7 @@ impl LiveMappingManager {
                     }),
                 );
             };
+            session.last_activity = Instant::now();
             let exited = session.child.as_mut().and_then(ManagedChild::poll_exit);
             StatusSnapshot {
                 session_id: session.session_id.clone(),
@@ -930,6 +988,7 @@ impl LiveMappingManager {
             let Some(session) = guard.as_mut() else {
                 return StudioResponse::error(409, "live_mapping_not_active");
             };
+            session.last_activity = Instant::now();
             if let Some(child) = session.child.as_mut() {
                 if child.poll_exit().is_some() {
                     return StudioResponse::error(409, "live_mapping_not_active");
@@ -2993,5 +3052,49 @@ mod tests {
         assert_eq!(patch_json["applied"], 1);
 
         let _ = srv.join();
+    }
+
+    #[test]
+    fn idle_attached_session_stops_blocking_self_update_and_auto_reaps() {
+        let mgr = LiveMappingManager::new();
+        {
+            let mut guard = mgr.0.lock().unwrap();
+            *guard = Some(LiveSession {
+                session_id: "idle-test".into(),
+                mode: LiveMode::Attached,
+                dme: None,
+                map_path: None,
+                instance_id: Some("prod".into()),
+                instance_name: Some("Prod".into()),
+                base_url: "http://127.0.0.1:8380".into(),
+                http_url: "http://127.0.0.1:8380/".into(),
+                public_url: None,
+                admin_token: None,
+                child: None,
+                boot_logs: Arc::new(BootLogs::new()),
+                started_at: Instant::now(),
+                last_activity: Instant::now(),
+            });
+        }
+        assert!(mgr.is_active());
+        assert!(mgr.is_blocking_self_update());
+
+        // After 6 minutes idle, attached session stays inspectable but stops blocking self-update.
+        {
+            let mut guard = mgr.0.lock().unwrap();
+            guard.as_mut().unwrap().last_activity =
+                Instant::now() - (ATTACHED_SELF_UPDATE_ACTIVE_WINDOW + Duration::from_secs(60));
+        }
+        assert!(mgr.is_active());
+        assert!(!mgr.is_blocking_self_update());
+
+        // After 31 minutes idle, attached session is auto-reaped completely.
+        {
+            let mut guard = mgr.0.lock().unwrap();
+            guard.as_mut().unwrap().last_activity =
+                Instant::now() - (ATTACHED_IDLE_REAP_TIMEOUT + Duration::from_secs(60));
+        }
+        assert!(!mgr.is_blocking_self_update());
+        assert!(!mgr.is_active());
     }
 }

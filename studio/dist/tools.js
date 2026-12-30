@@ -605,8 +605,15 @@ role_operator|运维|Operator||||Оператор
 role_moderator|管理|Moderator||||Модератор
 role_developer|开发|Developer||||Разработчик
 role_viewer|只读|Viewer||||Наблюдатель
-studioUpdateReady|检测到新版 Studio 已就绪（空闲/换局后自动切换）|New Studio binary ready (auto-replaces on idle / round swap)|偵測到新版 Studio 已就緒（空閒/換局後自動切換）|||Новая версия Studio готова (заменится при простое или смене раунда)
-studioRestartNow|立即重启 Studio|Restart Studio now|立即重啟 Studio|||Перезапустить Studio
+studioUpdateReady|检测到新版 Studio 已就绪（空闲/换局后自动平滑更新）|New Studio binary ready (auto-replaces on idle / round swap)|偵測到新版 Studio 已就緒（空閒/換局後自動平滑更新）|||Новая версия Studio готова (заменится при простое или смене раунда)
+studioUpdateViewStatus|查看更新状态|View update status|查看更新狀態|||Статус обновления
+studioProcessTitle|Studio 控制面进程|Studio control plane|Studio 控制面進程|||Процесс Studio
+studioWaitingRoundEnd|等待本局结束后自动更新|Waiting for round end|等待本局結束後自動更新|||Ожидание конца раунда
+studioWaitingIdle|等待任务空闲后自动更新|Waiting until idle|等待任務空閒後自動更新|||Ожидание простоя
+studioCanRestartSafe|可无感重启|Safe to restart|可無感重啟|||Можно перезапустить
+studioRestartBlockedLiveWorld|当前有直接托管的游戏正在运行；强制重启 Studio 会中断该回合，将在空服或本局结束后自动平滑更新。|A Studio-managed game is currently running; restarting Studio now would interrupt the round, so it will auto-update cleanly at round end.|目前有直接託管的遊戲正在運行；強制重啟 Studio 會中斷該回合，將在空服或本局結束後自動平滑更新。|||Сейчас запущен управляемый игровой мир; перезапуск Studio прервёт раунд, обновление применится автоматически в конце раунда.
+studioRestartConfirmSafe|当前无直接托管的运行中游戏。确定现在重启 Studio 以切换到新版本吗？|No directly managed game is running. Restart Studio now to switch to the new binary?|目前無直接託管的運行中遊戲。確定現在重啟 Studio 以切換到新版本嗎？|||Управляемых игровых процессов нет. Перезапустить Studio сейчас?
+studioRestartNow|重启 Studio|Restart Studio|重啟 Studio|||Перезапустить Studio
 studioRestarting|正在重启 Studio，稍后自动重连…|Restarting Studio, reconnecting shortly…|正在重啟 Studio，稍後自動重連…|||Studio перезапускается, скоро переподключимся…
 platformUpdateTitle|平台自更新 · Web 客户端 & DMRun 引擎|Platform Auto-Update · Web Client & Engine|平台自更新 · Web 客戶端 & DMRun 引擎|||Автообновление платформы · веб-клиент и движок
 platformUpdateBanner|检测到新版 Web 客户端或 DMRun 引擎可更新|Update available for Web client or DMRun engine|偵測到新版 Web 客戶端或 DMRun 引擎可更新|||Есть обновление веб-клиента или движка DMRun

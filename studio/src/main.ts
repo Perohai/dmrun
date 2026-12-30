@@ -188,19 +188,14 @@ function shell() {
     banner.replaceChildren(t("banner"), location.protocol !== "file:" ? action(t("refresh") + " API", boot) : "");
   } else if (su?.staged_binary_pending) {
     banner.hidden = false;
-    const triggerRestart = async () => {
-      try {
-        await api.request("studio/restart", { method: "POST", body: {} });
-        toast(t("studioRestarting"), false);
-        setTimeout(() => void boot(), 2200);
-      } catch (e) {
-        toast(String((e as Error)?.message ?? e), true);
-      }
-    };
-    const isOwner = !info.principal || info.principal.permissions.includes("manage_access");
     banner.replaceChildren(
       t("studioUpdateReady"),
-      isOwner ? action(t("studioRestartNow"), () => void triggerRestart()) : "",
+      view !== "overview"
+        ? action(t("studioUpdateViewStatus"), () => {
+          view = "overview";
+          render();
+        })
+        : "",
     );
   } else if (pu?.configured && pu.update_available) {
     banner.hidden = false;

@@ -300,7 +300,7 @@ impl SelfUpdater {
         if self.has_unverified_staged_engine(operator) {
             reasons.push("staged_engine_unverified");
         }
-        if live_mapping.is_active() {
+        if live_mapping.is_blocking_self_update() {
             reasons.push("live_mapping_active");
         }
         if worlds.active_count() > 0 {
@@ -341,7 +341,7 @@ impl SelfUpdater {
         if self.has_unverified_staged_engine(operator) {
             return false;
         }
-        if live_mapping.is_active()
+        if live_mapping.is_blocking_self_update()
             || worlds.active_count() > 0
             || platform_update_busy
             || self.active_interactive_reqs.load(Ordering::Acquire) > 0

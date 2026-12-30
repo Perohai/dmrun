@@ -76,19 +76,32 @@ function fmtTs(ms?: number | null) {
 export function platformUpdatePanel(ctx: Context) {
   const section = el("section", "overview-panel stack");
   const isOwner = ctx.can("manage_access");
-  let current: PlatformUpdateInfo = ctx.info.platform_update!;
+  let current: PlatformUpdateInfo | undefined = ctx.info.platform_update;
+  let selfUpdate = ctx.info.self_update;
   const body = stack();
   section.append(body);
 
   async function refreshStatus() {
-    const res = await api.request<{ platform_update?: PlatformUpdateInfo }>("studio/platform-update", {
+    const infoRes = await api.request<{ info?: { platform_update?: PlatformUpdateInfo; self_update?: Context["info"]["self_update"] } }>("studio/info", {
       signal: ctx.signal,
     });
-    if (res?.platform_update) {
-      current = res.platform_update;
-      ctx.info.platform_update = current;
+    if (infoRes?.info) {
+      if (infoRes.info.platform_update) {
+        current = infoRes.info.platform_update;
+        ctx.info.platform_update = current;
+      }
+      if (infoRes.info.self_update) {
+        selfUpdate = infoRes.info.self_update;
+        ctx.info.self_update = selfUpdate;
+      }
       draw();
     }
+  }
+
+  async function triggerStudioRestart() {
+    await api.request("studio/restart", { method: "POST", body: {} });
+    toast(t("studioRestarting"), false);
+    setTimeout(() => location.reload(), 2400);
   }
 
   async function savePolicy(patch: Record<string, unknown>) {
@@ -119,97 +132,138 @@ export function platformUpdatePanel(ctx: Context) {
 
   function draw() {
     const pu = current;
-    const web = pu.targets.web_client;
-    const eng = pu.targets.engine;
+    const su = selfUpdate;
+    const web = pu?.targets.web_client;
+    const eng = pu?.targets.engine;
 
-    const statusBadge = pu.busy
+    const statusBadge = pu?.busy
       ? badge(`${t("platformUpdating")} (${pu.phase})`, "amber")
-      : pu.last_error
+      : pu?.last_error
       ? badge(t("error"), "bad")
-      : pu.update_available
+      : pu?.update_available || su?.staged_binary_pending
       ? badge(t("platformHasUpdate"), "amber")
       : badge(t("platformUpToDate"), "ok");
 
     const head = row(
       el("h2", "", t("platformUpdateTitle")),
       statusBadge,
-      muted(t("platformLastCheck", { time: fmtTs(pu.last_check_ms) })),
+      pu ? muted(t("platformLastCheck", { time: fmtTs(pu.last_check_ms) })) : "",
     );
 
     const items = stack();
 
-    const webStatus = !web.configured
-      ? badge(t("platformNotConfigured"), "")
-      : web.update_available
-      ? badge(t("platformHasUpdate"), "amber")
-      : badge(t("platformUpToDate"), "ok");
-    items.append(
-      el(
-        "div",
-        "pu-item",
-        row(
-          el("strong", "", t("platformWebClient")),
-          webStatus,
-          mono(`${fmtShortVer(web.installed)} → ${fmtShortVer(web.available)}`),
-        ),
-        row(
-          isOwner && web.configured && !pu.busy && action(
-            t("platformApplyWeb"),
-            () => trigger("studio/platform-update/apply", { target: "web_client", async: true }),
-            web.update_available ? "primary" : "",
+    if (su?.staged_binary_pending) {
+      const busyReasons = su.busy_reasons ?? [];
+      const liveWorldBlocking = busyReasons.some(
+        (r) => r === "managed_players_online" || r === "managed_world_running",
+      );
+      const canRestartNow = isOwner && !su.restart_requested && busyReasons.length === 0;
+      const suBadge = su.restart_requested
+        ? badge(t("studioRestarting"), "amber")
+        : liveWorldBlocking
+        ? badge(t("studioWaitingRoundEnd"), "amber")
+        : busyReasons.length > 0
+        ? badge(t("studioWaitingIdle"), "amber")
+        : badge(t("studioCanRestartSafe"), "ok");
+      items.append(
+        el(
+          "div",
+          "pu-item",
+          row(
+            el("strong", "", t("studioProcessTitle")),
+            suBadge,
+            busyReasons.length > 0 ? mono(busyReasons.join(", ")) : "",
           ),
-          isOwner && web.can_rollback && !pu.busy && action(
-            t("platformRollback"),
-            () => confirmAction(
-              "platformRollback",
-              t("platformRollbackWebConfirm"),
-              () => trigger("studio/platform-update/rollback", { target: "web_client" }),
+          liveWorldBlocking ? muted(t("studioRestartBlockedLiveWorld")) : "",
+          row(
+            canRestartNow && action(
+              t("studioRestartNow"),
+              () => confirmAction(
+                "studioRestartNow",
+                t("studioRestartConfirmSafe"),
+                () => triggerStudioRestart(),
+              ),
+              "primary",
             ),
-            "text-btn",
           ),
         ),
-      ),
-    );
+      );
+    }
 
-    const engStatus = !eng.configured
-      ? badge(t("platformNotConfigured"), "")
-      : eng.update_available
-      ? badge(t("platformHasUpdate"), "amber")
-      : badge(t("platformUpToDate"), "ok");
-    const activeBase = eng.game_active_target?.split(/[\\/]/).pop() ?? "";
-    items.append(
-      el(
-        "div",
-        "pu-item",
-        row(
-          el("strong", "", t("platformEngine")),
-          engStatus,
-          mono(
-            `${fmtShortVer(eng.installed) !== "—" ? fmtShortVer(eng.installed) : (activeBase || "—")} → ${fmtShortVer(eng.available)}`,
+    if (pu && web && eng) {
+      const webStatus = !web.configured
+        ? badge(t("platformNotConfigured"), "")
+        : web.update_available
+        ? badge(t("platformHasUpdate"), "amber")
+        : badge(t("platformUpToDate"), "ok");
+      items.append(
+        el(
+          "div",
+          "pu-item",
+          row(
+            el("strong", "", t("platformWebClient")),
+            webStatus,
+            mono(`${fmtShortVer(web.installed)} → ${fmtShortVer(web.available)}`),
           ),
-        ),
-        row(
-          isOwner && eng.configured && !pu.busy && action(
-            t("platformApplyEngine"),
-            () => trigger("studio/platform-update/apply", { target: "engine", async: true }),
-            eng.update_available ? "primary" : "",
-          ),
-          isOwner && eng.can_rollback && !pu.busy && action(
-            t("platformRollback"),
-            () => confirmAction(
-              "platformRollback",
-              t("platformRollbackEngineConfirm"),
-              () => trigger("studio/platform-update/rollback", { target: "engine" }),
+          row(
+            isOwner && web.configured && !pu.busy && action(
+              t("platformApplyWeb"),
+              () => trigger("studio/platform-update/apply", { target: "web_client", async: true }),
+              web.update_available ? "primary" : "",
             ),
-            "text-btn",
+            isOwner && web.can_rollback && !pu.busy && action(
+              t("platformRollback"),
+              () => confirmAction(
+                "platformRollback",
+                t("platformRollbackWebConfirm"),
+                () => trigger("studio/platform-update/rollback", { target: "web_client" }),
+              ),
+              "text-btn",
+            ),
           ),
         ),
-      ),
-    );
-    if (eng.configured) items.append(muted(t("platformEngineNote")));
+      );
+
+      const engStatus = !eng.configured
+        ? badge(t("platformNotConfigured"), "")
+        : eng.update_available
+        ? badge(t("platformHasUpdate"), "amber")
+        : badge(t("platformUpToDate"), "ok");
+      const activeBase = eng.game_active_target?.split(/[\\/]/).pop() ?? "";
+      items.append(
+        el(
+          "div",
+          "pu-item",
+          row(
+            el("strong", "", t("platformEngine")),
+            engStatus,
+            mono(
+              `${fmtShortVer(eng.installed) !== "—" ? fmtShortVer(eng.installed) : (activeBase || "—")} → ${fmtShortVer(eng.available)}`,
+            ),
+          ),
+          row(
+            isOwner && eng.configured && !pu.busy && action(
+              t("platformApplyEngine"),
+              () => trigger("studio/platform-update/apply", { target: "engine", async: true }),
+              eng.update_available ? "primary" : "",
+            ),
+            isOwner && eng.can_rollback && !pu.busy && action(
+              t("platformRollback"),
+              () => confirmAction(
+                "platformRollback",
+                t("platformRollbackEngineConfirm"),
+                () => trigger("studio/platform-update/rollback", { target: "engine" }),
+              ),
+              "text-btn",
+            ),
+          ),
+        ),
+      );
+      if (eng.configured) items.append(muted(t("platformEngineNote")));
+    }
 
     const controls: (Node | string | false)[] = [];
-    if (isOwner) {
+    if (isOwner && pu && web && eng) {
       const chSel = select(
         [
           ["off", t("platformChannelOff")],
@@ -259,10 +313,10 @@ export function platformUpdatePanel(ctx: Context) {
       );
     }
 
-    const errLine = pu.last_error ? badge(pu.last_error, "bad") : false;
-    const detailLine = pu.busy && pu.detail ? muted(pu.detail) : false;
+    const errLine = pu?.last_error ? badge(pu.last_error, "bad") : false;
+    const detailLine = pu?.busy && pu.detail ? muted(pu.detail) : false;
 
-    const historyBox = pu.history?.length
+    const historyBox = pu?.history?.length
       ? disclosure(
         `${t("platformHistory")} (${pu.history.length})`,
         false,
@@ -287,7 +341,7 @@ export function platformUpdatePanel(ctx: Context) {
 
   draw();
   poll(ctx.signal, 3000, async () => {
-    if (!section.contains(document.activeElement) || current.busy) {
+    if (!section.contains(document.activeElement) || current?.busy) {
       try {
         await refreshStatus();
       } catch {

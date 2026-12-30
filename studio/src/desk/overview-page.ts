@@ -11,7 +11,7 @@ export function overviewPage(ctx: Context) {
   const { can, root, signal } = ctx, { imports, createWithBrowse, platformUpdatePanel } = host.services;
   const list = el("div", "dk-acc-rows"), totals = el("p", "dk-srv-line"), create = (preset?: string) => createWithBrowse(ctx, preset);
   const add = can("manage_instances") && deskButton("plus", t("srv_new"), () => create(), "dk-btn primary");
-  const update = !api.demo && ctx.info.platform_update?.configured && platformUpdatePanel(ctx);
+  const update = !api.demo && (ctx.info.platform_update?.configured || ctx.info.self_update?.staged_binary_pending) && platformUpdatePanel(ctx);
   root.classList.add("dk-srv");
   root.append(el("div", "dk-srv-main", el("header", "dk-srv-head", icon("home", 16), el("h1", "", t("dk_overviewPage")), totals, add),
     el("div", "dk-home",
