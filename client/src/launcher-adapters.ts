@@ -345,8 +345,27 @@ export class WebLauncherAdapter implements LauncherHostAdapter {
     const url = `${base}/api/replays/${encodeURIComponent(id)}/index`;
     const res = await this.fetchImpl(url);
     if (!res.ok) throw Error(replayText(locale, 'indexUnavailable'));
-    const { index } = await res.json();
-    return { markers: index.markers?.length, mobs: index.mobs?.length, player_count: index.player_count };
+    const { header, index } = await res.json();
+    const markersArr = Array.isArray(index?.markers) ? index.markers : [];
+    let death_count = 0;
+    let join_count = 0;
+    for (const m of markersArr) {
+      if (m?.kind === 'death') death_count++;
+      else if (m?.kind === 'join') join_count++;
+    }
+    const roundMeta = index?.round_meta && typeof index.round_meta === 'object' ? index.round_meta : {};
+    return {
+      ...header,
+      ...roundMeta,
+      markers_count: markersArr.length,
+      markers: markersArr.length,
+      mobs_count: Array.isArray(index?.mobs) ? index.mobs.length : undefined,
+      mobs: Array.isArray(index?.mobs) ? index.mobs.length : undefined,
+      death_count,
+      join_count,
+      z_levels_count: Array.isArray(index?.z_levels) ? index.z_levels.length : undefined,
+      player_count: roundMeta.player_count ?? index?.player_count,
+    };
   }
   openReplay(source?: File | string, assetBase?: string, openExport = false) {
     if (!source) return;

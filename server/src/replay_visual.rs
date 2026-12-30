@@ -388,6 +388,110 @@ pub fn valid_archive_id(id: &str) -> bool {
         && !id.ends_with('.')
 }
 
+/// Slim, enriched listing summary for a finalized `.dmrec` archive shared by
+/// both public `/api/replays` and admin replay listings. Strips bloated
+/// `header.z_levels` area polygons while surfacing marker/mob/death/join counts
+/// and finalized `round_meta` fields directly so the browser never needs hover fetches.
+pub(crate) fn archive_summary_json(id: &str, r: &ReplayArchiveReader<File>) -> Json {
+    let mut header = r.header.clone();
+    let header_z_count = header
+        .as_object_mut()
+        .and_then(|o| o.remove("z_levels"))
+        .and_then(|v| v.as_array().map(|a| a.len()))
+        .unwrap_or(0);
+    let round_meta = r.index.get("round_meta").and_then(Json::as_object);
+    if let (Some(hdr_obj), Some(meta)) = (header.as_object_mut(), round_meta) {
+        for key in [
+            "world_name",
+            "map_name",
+            "game_round_id",
+            "station_name",
+            "game_mode",
+            "mode_result",
+            "end_state",
+            "player_count",
+            "peak_players",
+            "chat_count",
+        ] {
+            if let Some(v) = meta.get(key) {
+                let non_empty = match v {
+                    Json::Null => false,
+                    Json::String(s) => !s.trim().is_empty(),
+                    _ => true,
+                };
+                if non_empty {
+                    hdr_obj.insert(key.to_string(), v.clone());
+                }
+            }
+        }
+    }
+
+    let markers = r.index["markers"].as_array();
+    let markers_count = markers.map(|a| a.len()).unwrap_or(0);
+    let mut death_count = 0usize;
+    let mut join_count = 0usize;
+    if let Some(arr) = markers {
+        for m in arr {
+            match m.get("kind").and_then(Json::as_str) {
+                Some("death") => death_count += 1,
+                Some("join") => join_count += 1,
+                _ => {}
+            }
+        }
+    }
+    let mobs_count = r.index["mobs"].as_array().map(|a| a.len()).unwrap_or(0);
+    let z_levels_count = r
+        .index
+        .get("z_levels")
+        .and_then(Json::as_array)
+        .map(|a| a.len())
+        .filter(|&n| n > 0)
+        .unwrap_or(header_z_count);
+
+    let mut summary = json!({
+        "id": id,
+        "header": header,
+        "byte_len": r.size,
+        "size_bytes": r.size,
+        "duration_ms": r.index["duration_ms"],
+        "total_ticks": r.index["total_ticks"],
+        "started_unix_ms": r.header["started_unix_ms"],
+        "ended_unix_ms": r.header["ended_unix_ms"],
+        "markers_count": markers_count,
+        "mobs_count": mobs_count,
+        "death_count": death_count,
+        "join_count": join_count,
+        "z_levels_count": z_levels_count,
+    });
+    if let Some(obj) = summary.as_object_mut() {
+        for key in [
+            "game_round_id",
+            "station_name",
+            "game_mode",
+            "mode_result",
+            "end_state",
+            "player_count",
+            "peak_players",
+            "chat_count",
+        ] {
+            let val = round_meta
+                .and_then(|m| m.get(key))
+                .or_else(|| r.header.get(key));
+            if let Some(v) = val {
+                let non_empty = match v {
+                    Json::Null => false,
+                    Json::String(s) => !s.trim().is_empty(),
+                    _ => true,
+                };
+                if non_empty {
+                    obj.insert(key.to_string(), v.clone());
+                }
+            }
+        }
+    }
+    summary
+}
+
 pub fn list_archives(include_admin: bool) -> Vec<Json> {
     let Some(cfg) = current_config() else {
         return Vec::new();
@@ -424,20 +528,17 @@ pub fn list_archives(include_admin: bool) -> Vec<Json> {
             if r.header["ended_unix_ms"].as_u64().unwrap_or(0) == 0 {
                 continue;
             }
-            out.push(json!({
-                "id": id,
-                "filename": name_str,
-                "admin_track": is_admin,
-                "recovered": recovered_flag,
-                "published": cfg.publish_after_round_end && !is_admin && !recovered_flag,
-                "header": r.header,
-                "byte_len": r.size,
-                "size_bytes": r.size,
-                "duration_ms": r.index["duration_ms"],
-                "total_ticks": r.index["total_ticks"],
-                "markers_count": r.index["markers"].as_array().map(|a| a.len()).unwrap_or(0),
-                "mobs_count": r.index["mobs"].as_array().map(|a| a.len()).unwrap_or(0),
-            }));
+            let mut entry = archive_summary_json(id, &r);
+            if let Some(obj) = entry.as_object_mut() {
+                obj.insert("filename".to_string(), json!(name_str));
+                obj.insert("admin_track".to_string(), json!(is_admin));
+                obj.insert("recovered".to_string(), json!(recovered_flag));
+                obj.insert(
+                    "published".to_string(),
+                    json!(cfg.publish_after_round_end && !is_admin && !recovered_flag),
+                );
+            }
+            out.push(entry);
         }
     };
     push_dir(&cfg.dir, ".dmrec", false, &mut list);
@@ -840,6 +941,134 @@ impl MobTelemetrySyms {
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct RoundMeta {
+    world_name: Option<String>,
+    map_name: Option<String>,
+    game_round_id: Option<String>,
+    station_name: Option<String>,
+    game_mode: Option<String>,
+    mode_result: Option<String>,
+    end_state: Option<String>,
+    player_count: Option<u32>,
+    peak_players: Option<u32>,
+}
+
+impl RoundMeta {
+    fn to_json(&self, chat_count: u64) -> Json {
+        let mut map = serde_json::Map::new();
+        if let Some(v) = self.world_name.as_deref().filter(|s| !s.is_empty()) {
+            map.insert("world_name".to_string(), json!(v));
+        }
+        if let Some(v) = self.map_name.as_deref().filter(|s| !s.is_empty()) {
+            map.insert("map_name".to_string(), json!(v));
+        }
+        if let Some(v) = self.game_round_id.as_deref().filter(|s| !s.is_empty()) {
+            map.insert("game_round_id".to_string(), json!(v));
+        }
+        if let Some(v) = self.station_name.as_deref().filter(|s| !s.is_empty()) {
+            map.insert("station_name".to_string(), json!(v));
+        }
+        if let Some(v) = self.game_mode.as_deref().filter(|s| !s.is_empty()) {
+            map.insert("game_mode".to_string(), json!(v));
+        }
+        if let Some(v) = self.mode_result.as_deref().filter(|s| !s.is_empty()) {
+            map.insert("mode_result".to_string(), json!(v));
+        }
+        if let Some(v) = self.end_state.as_deref().filter(|s| !s.is_empty()) {
+            map.insert("end_state".to_string(), json!(v));
+        }
+        if let Some(v) = self.player_count.filter(|&n| n > 0) {
+            map.insert("player_count".to_string(), json!(v));
+        }
+        if let Some(v) = self.peak_players.filter(|&n| n > 0) {
+            map.insert("peak_players".to_string(), json!(v));
+        }
+        if chat_count > 0 {
+            map.insert("chat_count".to_string(), json!(chat_count));
+        }
+        Json::Object(map)
+    }
+}
+
+fn clean_round_id_val(val: &Value) -> Option<String> {
+    match val {
+        Value::Num(n) if n.is_finite() && *n > 0.0 => Some(format!("{}", *n as u64)),
+        _ => crate::world::mapping_mode::value_as_clean_string(val).filter(|s| {
+            let lower = s.to_ascii_lowercase();
+            !matches!(lower.as_str(), "" | "0" | "null" | "none" | "undefined" | "n/a")
+        }),
+    }
+}
+
+fn clean_outcome_val(val: &Value) -> Option<String> {
+    crate::world::mapping_mode::value_as_clean_string(val).filter(|s| {
+        let lower = s.to_ascii_lowercase();
+        !matches!(lower.as_str(), "" | "null" | "none" | "undefined" | "n/a")
+    })
+}
+
+fn collect_round_meta(vm: &Vm, file_map: &str, peak_players: u32, unique_players: u32) -> RoundMeta {
+    use crate::world::mapping_mode::{read_live_map_name, read_obj_var_readonly, value_as_clean_string};
+
+    let world_name = read_obj_var_readonly(vm, vm.world, "name").and_then(value_as_clean_string);
+    let map_name = read_live_map_name(vm)
+        .or_else(|| read_obj_var_readonly(vm, vm.world, "map_name").and_then(value_as_clean_string))
+        .or_else(|| (!file_map.trim().is_empty()).then(|| file_map.trim().to_owned()));
+
+    let glob_id = vm
+        .sym_opt("GLOB")
+        .and_then(|s| vm.globals.get(&s).and_then(Value::as_ref));
+    let game_round_id = glob_id
+        .and_then(|gid| read_obj_var_readonly(vm, gid, "round_id"))
+        .and_then(clean_round_id_val);
+    let station_name = glob_id
+        .and_then(|gid| read_obj_var_readonly(vm, gid, "station_name"))
+        .and_then(clean_outcome_val);
+
+    let ticker_id = vm
+        .sym_opt("SSticker")
+        .and_then(|s| vm.globals.get(&s).and_then(Value::as_ref));
+    let gamemode_id = vm
+        .sym_opt("SSgamemode")
+        .and_then(|s| vm.globals.get(&s).and_then(Value::as_ref));
+
+    let game_mode = ticker_id
+        .and_then(|tid| read_obj_var_readonly(vm, tid, "mode").and_then(Value::as_ref))
+        .and_then(|mid| read_obj_var_readonly(vm, mid, "name"))
+        .and_then(clean_outcome_val)
+        .or_else(|| {
+            gamemode_id
+                .and_then(|gid| read_obj_var_readonly(vm, gid, "storyteller").and_then(Value::as_ref))
+                .and_then(|sid| read_obj_var_readonly(vm, sid, "name"))
+                .and_then(clean_outcome_val)
+        })
+        .or_else(|| {
+            glob_id
+                .and_then(|gid| read_obj_var_readonly(vm, gid, "master_mode"))
+                .and_then(clean_outcome_val)
+        });
+
+    let mode_result = ticker_id
+        .and_then(|tid| read_obj_var_readonly(vm, tid, "mode_result"))
+        .and_then(clean_outcome_val);
+    let end_state = ticker_id
+        .and_then(|tid| read_obj_var_readonly(vm, tid, "end_state"))
+        .and_then(clean_outcome_val);
+
+    RoundMeta {
+        world_name,
+        map_name,
+        game_round_id,
+        station_name,
+        game_mode,
+        mode_result,
+        end_state,
+        player_count: (unique_players > 0).then_some(unique_players),
+        peak_players: (peak_players > 0).then_some(peak_players),
+    }
+}
+
 struct Sample {
     key: bool,
     prune_empty: bool,
@@ -853,10 +1082,12 @@ struct Sample {
     inputs: Vec<Json>,
     statpanels: Option<Arc<str>>,
     z_levels: Option<Vec<ReplayZLevelMeta>>,
+    round_meta: Option<RoundMeta>,
 }
 
 struct Capture {
     name: String,
+    file_map: String,
     sealed: Arc<AtomicU64>,
     queued: Arc<AtomicU64>,
     tx: SyncSender<Sample>,
@@ -898,6 +1129,9 @@ struct Capture {
     z_levels_captured: bool,
     z_levels_maxz: i32,
     station_z_seeded: bool,
+    peak_players: u32,
+    seen_players: FastHashSet<String>,
+    last_round_meta: Option<RoundMeta>,
 }
 
 const MAX_INPUTS_PER_SAMPLE: usize = 512;
@@ -2140,9 +2374,10 @@ fn start(vm: &mut Vm) -> Result<()> {
     LAST.store(ms, Relaxed);
     let name = stamped(ms);
     let (file_map, cdn) = SOURCE.get().cloned().unwrap_or_default();
-    let mut map = vm.world_string_var("map_name");
+    let mut map = crate::world::mapping_mode::read_live_map_name(vm)
+        .unwrap_or_else(|| vm.world_string_var("map_name"));
     if map.is_empty() {
-        map = file_map;
+        map = file_map.clone();
     }
     let hash = vm
         .compiled_resources
@@ -2420,6 +2655,8 @@ fn start(vm: &mut Vm) -> Result<()> {
                 let mut baseline: BTreeMap<(i32, i32, i32), RowMap> = BTreeMap::new();
                 let mut latest: BTreeMap<(i32, i32, i32), RowMap> = BTreeMap::new();
                 let mut latest_z_levels: Vec<ReplayZLevelMeta> = initial_z_levels;
+                let mut latest_round_meta: Option<RoundMeta> = None;
+                let mut track_chat_counts: Vec<u64> = vec![0; tracks.len()];
                 let mut batches: Vec<DeltaBatch> = (0..tracks.len()).map(|_| DeltaBatch::new()).collect();
                 let mut worker_mobs: BTreeMap<u32, SampleMob> = BTreeMap::new();
                 let mut mobs_gen: u64 = 0;
@@ -2440,6 +2677,17 @@ fn start(vm: &mut Vm) -> Result<()> {
                     if let Some(zl) = sample.z_levels {
                         if !zl.is_empty() {
                             latest_z_levels = zl;
+                        }
+                    }
+                    if let Some(rm) = sample.round_meta {
+                        latest_round_meta = Some(rm);
+                    }
+                    for (k, v) in &sample.events {
+                        if *k == "chat" {
+                            let track_idx = usize::from(v["vis"] == "admin");
+                            if let Some(cnt) = track_chat_counts.get_mut(track_idx) {
+                                *cnt = cnt.saturating_add(1);
+                            }
                         }
                     }
                     let mut delta_ops: Vec<((i32, i32, i32), bool, Option<RowMap>)> =
@@ -2838,9 +3086,15 @@ fn start(vm: &mut Vm) -> Result<()> {
                     }
                 }
                 let mut pending_files = Vec::with_capacity(tracks.len());
-                for (pending, mut writer) in tracks {
+                for (n, (pending, mut writer)) in tracks.into_iter().enumerate() {
                     if !latest_z_levels.is_empty() {
                         writer.set_z_levels(&latest_z_levels);
+                    }
+                    let chat_cnt = track_chat_counts.get(n).copied().unwrap_or(0);
+                    if let Some(rm) = &latest_round_meta {
+                        writer.set_round_meta(rm.to_json(chat_cnt));
+                    } else if chat_cnt > 0 {
+                        writer.set_round_meta(json!({ "chat_count": chat_cnt }));
                     }
                     writer.finish(now())?.sync_all()?;
                     pending_files.push(pending);
@@ -2868,6 +3122,7 @@ fn start(vm: &mut Vm) -> Result<()> {
     let telemetry_syms = MobTelemetrySyms::from_vm(vm);
     CAP.set(Some(Capture {
         name: round,
+        file_map,
         sealed,
         queued,
         tx,
@@ -2909,6 +3164,9 @@ fn start(vm: &mut Vm) -> Result<()> {
         z_levels_captured: z_levels_captured_at_start,
         z_levels_maxz: z_levels_maxz_at_start,
         station_z_seeded: false,
+        peak_players: vm.clients.len() as u32,
+        seen_players: FastHashSet::default(),
+        last_round_meta: None,
     }));
     ACTIVE.store(true, Release);
     marker("round_start", "Round start");
@@ -3144,7 +3402,8 @@ pub fn tick(vm: &mut Vm) {
 }
 
 fn fallback_status_panel(vm: &mut Vm, mob_count: usize) -> Arc<str> {
-    let mut map = vm.world_string_var("map_name");
+    let mut map = crate::world::mapping_mode::read_live_map_name(vm)
+        .unwrap_or_else(|| vm.world_string_var("map_name"));
     if map.is_empty() {
         if let Some((file_map, _)) = SOURCE.get() {
             map = file_map.clone();
@@ -4377,6 +4636,35 @@ fn sample(vm: &mut Vm, finishing: bool) {
         } else {
             None
         };
+        c.peak_players = c.peak_players.max(vm.clients.len() as u32);
+        if c.seen_players.len() < 4096 {
+            for &client_id in vm.clients.keys() {
+                if let Some(obj) = vm.obj(client_id) {
+                    if let Some(ckey_val) = obj.vars.get_sym(sym::CKEY) {
+                        let raw = vm.flat(ckey_val);
+                        if !raw.is_empty() && !c.seen_players.contains(raw.as_ref()) {
+                            c.seen_players.insert(raw.as_ref().to_owned());
+                        }
+                    }
+                }
+            }
+        }
+        let need_round_meta = finishing
+            || ((key || c.last_round_meta.is_none())
+                && !crate::world::mapping_mode::world_subsystems_initializing(vm));
+        let sampled_round_meta = if need_round_meta {
+            let meta = collect_round_meta(
+                vm,
+                &c.file_map,
+                c.peak_players,
+                c.seen_players.len() as u32,
+            );
+            (c.last_round_meta.as_ref() != Some(&meta)).then_some(meta)
+        } else {
+            None
+        };
+        let captured_round_meta_now = sampled_round_meta.clone();
+
         let captured_z_levels_now = sampled_z_levels.is_some();
         CHAT_DEDUP.with_borrow_mut(|s| s.clear());
         let inputs = if cfg.include_inputs {
@@ -4401,6 +4689,7 @@ fn sample(vm: &mut Vm, finishing: bool) {
             inputs,
             statpanels,
             z_levels: sampled_z_levels,
+            round_meta: sampled_round_meta,
         };
         c.queued.fetch_add(1, Relaxed);
         let dest = if finishing { &c.terminal } else { &c.tx };
@@ -4470,6 +4759,9 @@ fn sample(vm: &mut Vm, finishing: bool) {
                 if captured_z_levels_now {
                     c.z_levels_captured = true;
                     c.z_levels_maxz = vm.maxz;
+                }
+                if let Some(rm) = captured_round_meta_now {
+                    c.last_round_meta = Some(rm);
                 }
                 if key {
                     c.key = vm.time + 10. * cfg.keyframe_secs as f32;

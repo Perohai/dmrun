@@ -584,11 +584,55 @@ impl Runtime {
                         "path": url,
                         "name": world_name.unwrap_or(&id),
                     });
+                    if let Some(w) = world_name.filter(|s| !s.is_empty()) {
+                        entry["world_name"] = json!(w);
+                    }
                     if let Some(m) = map_name.filter(|s| !s.is_empty()) {
                         entry["map_name"] = json!(m);
                     }
-                    if let Some(d) = r.get("duration_ms").and_then(Value::as_u64) {
-                        entry["duration_ms"] = json!(d);
+                    for key in [
+                        "duration_ms",
+                        "total_ticks",
+                        "started_unix_ms",
+                        "ended_unix_ms",
+                        "markers_count",
+                        "mobs_count",
+                        "death_count",
+                        "join_count",
+                        "player_count",
+                        "peak_players",
+                        "chat_count",
+                        "z_levels_count",
+                    ] {
+                        let v = r
+                            .get(key)
+                            .or_else(|| header.and_then(|h| h.get(key)))
+                            .and_then(Value::as_u64);
+                        if let Some(n) = v {
+                            entry[key] = json!(n);
+                        }
+                    }
+                    if let Some(gid) = r
+                        .get("game_round_id")
+                        .or_else(|| header.and_then(|h| h.get("game_round_id")))
+                        .and_then(|v| {
+                            v.as_str()
+                                .map(str::to_owned)
+                                .or_else(|| v.as_u64().map(|n| n.to_string()))
+                        })
+                        .filter(|s| !s.is_empty())
+                    {
+                        entry["game_round_id"] = json!(gid);
+                    }
+                    for key in ["station_name", "game_mode", "mode_result", "end_state"] {
+                        let v = r
+                            .get(key)
+                            .or_else(|| header.and_then(|h| h.get(key)))
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty());
+                        if let Some(s) = v {
+                            entry[key] = json!(s);
+                        }
                     }
                     if let Some(b) = r
                         .get("byte_len")

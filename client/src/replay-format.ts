@@ -31,8 +31,16 @@ export interface ReplayMinimapData {
 }
 export interface ReplayArchiveHeader {
   round_id: string | number;
+  game_round_id?: string | number;
   world_name: string;
   map_name: string;
+  station_name?: string;
+  game_mode?: string;
+  mode_result?: string;
+  end_state?: string;
+  player_count?: number;
+  peak_players?: number;
+  chat_count?: number;
   max_x: number;
   max_y: number;
   max_z: number;

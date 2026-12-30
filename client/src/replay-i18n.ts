@@ -27,8 +27,15 @@ export const REPLAY_COPY = {
     browserTitle: '回合回放',
     noRecordings: '暂无可用回放记录。',
     roundFallback: '第 {id} 回合',
+    roundBadge: '第 {id} 回合',
     seconds: '{n} 秒',
+    durationHoursMins: '{h}小时{m}分',
     players: '{n} 名玩家',
+    peakPlayers: '峰值 {n} 人',
+    joins: '{n} 次加入',
+    deaths: '{n} 次死亡',
+    chats: '{n} 条聊天',
+    zLevels: '{n} 层',
     mobs: '{n} 个角色',
     markers: '{n} 个标记',
     openArrow: '打开 ↗',
@@ -152,8 +159,15 @@ export const REPLAY_COPY = {
     browserTitle: '回合重播',
     noRecordings: '暫無可用重播記錄。',
     roundFallback: '第 {id} 回合',
+    roundBadge: '第 {id} 回合',
     seconds: '{n} 秒',
+    durationHoursMins: '{h}小時{m}分',
     players: '{n} 名玩家',
+    peakPlayers: '峰值 {n} 人',
+    joins: '{n} 次加入',
+    deaths: '{n} 次死亡',
+    chats: '{n} 則聊天',
+    zLevels: '{n} 層',
     mobs: '{n} 個角色',
     markers: '{n} 個標記',
     openArrow: '開啟 ↗',
@@ -277,8 +291,15 @@ export const REPLAY_COPY = {
     browserTitle: 'Round replays',
     noRecordings: 'No recordings available.',
     roundFallback: 'Round {id}',
+    roundBadge: 'Round #{id}',
     seconds: '{n} s',
+    durationHoursMins: '{h}h {m}m',
     players: '{n} players',
+    peakPlayers: 'peak {n}',
+    joins: '{n} joins',
+    deaths: '{n} deaths',
+    chats: '{n} chats',
+    zLevels: '{n} Z-levels',
     mobs: '{n} mobs',
     markers: '{n} markers',
     openArrow: 'Open ↗',
@@ -402,8 +423,15 @@ export const REPLAY_COPY = {
     browserTitle: 'ラウンドリプレイ',
     noRecordings: '利用可能なリプレイはありません。',
     roundFallback: 'ラウンド {id}',
+    roundBadge: 'ラウンド #{id}',
     seconds: '{n} 秒',
+    durationHoursMins: '{h}時間{m}分',
     players: '{n} 人のプレイヤー',
+    peakPlayers: '最大 {n} 人',
+    joins: '{n} 回参加',
+    deaths: '{n} 件の死亡',
+    chats: '{n} 件のチャット',
+    zLevels: '{n} 階層',
     mobs: '{n} 体のモブ',
     markers: '{n} 件のマーカー',
     openArrow: '開く ↗',
@@ -527,8 +555,15 @@ export const REPLAY_COPY = {
     browserTitle: '라운드 리플레이',
     noRecordings: '사용 가능한 리플레이가 없습니다.',
     roundFallback: '라운드 {id}',
+    roundBadge: '라운드 #{id}',
     seconds: '{n}초',
+    durationHoursMins: '{h}시간 {m}분',
     players: '플레이어 {n}명',
+    peakPlayers: '최대 {n}명',
+    joins: '입장 {n}회',
+    deaths: '사망 {n}건',
+    chats: '채팅 {n}건',
+    zLevels: '{n}층',
     mobs: '캐릭터 {n}명',
     markers: '마커 {n}개',
     openArrow: '열기 ↗',
@@ -652,8 +687,15 @@ export const REPLAY_COPY = {
     browserTitle: 'Повторы раундов',
     noRecordings: 'Доступных записей нет.',
     roundFallback: 'Раунд {id}',
+    roundBadge: 'Раунд #{id}',
     seconds: '{n} с',
+    durationHoursMins: '{h} ч {m} мин',
     players: 'Игроков: {n}',
+    peakPlayers: 'пик {n}',
+    joins: 'Входов: {n}',
+    deaths: 'Смертей: {n}',
+    chats: 'Чатов: {n}',
+    zLevels: 'Уровней Z: {n}',
     mobs: 'Существ: {n}',
     markers: 'Меток: {n}',
     openArrow: 'Открыть ↗',
@@ -777,8 +819,15 @@ export const REPLAY_COPY = {
     browserTitle: 'Repeticiones de ronda',
     noRecordings: 'No hay grabaciones disponibles.',
     roundFallback: 'Ronda {id}',
+    roundBadge: 'Ronda #{id}',
     seconds: '{n} s',
+    durationHoursMins: '{h} h {m} min',
     players: '{n} jugadores',
+    peakPlayers: 'máx. {n}',
+    joins: '{n} entradas',
+    deaths: '{n} muertes',
+    chats: '{n} chats',
+    zLevels: '{n} niveles Z',
     mobs: '{n} personajes',
     markers: '{n} marcadores',
     openArrow: 'Abrir ↗',
@@ -904,9 +953,39 @@ export function formatReplayDuration(ms: number | undefined, locale: Locale): st
   if (ms == null || !Number.isFinite(ms) || ms < 0) return '';
   const totalSec = Math.round(ms / 1000);
   if (totalSec < 60) return replayText(locale, 'seconds', { n: totalSec });
-  const mins = Math.floor(totalSec / 60);
+  const totalMins = Math.floor(totalSec / 60);
+  if (totalMins >= 60) {
+    const h = Math.floor(totalMins / 60);
+    const m = totalMins % 60;
+    return replayText(locale, 'durationHoursMins', { h, m });
+  }
   const secs = totalSec % 60;
-  return `${mins}:${String(secs).padStart(2, '0')}`;
+  return `${totalMins}:${String(secs).padStart(2, '0')}`;
+}
+
+export function formatReplayTimeRange(startedMs?: number, endedMs?: number): string {
+  if (startedMs == null || !Number.isFinite(startedMs) || startedMs <= 0) return '';
+  const start = new Date(startedMs);
+  if (Number.isNaN(start.getTime())) return '';
+  const p2 = (n: number) => String(n).padStart(2, '0');
+  const nowYear = new Date().getFullYear();
+  const fmtDate = (d: Date, includeYear: boolean) =>
+    includeYear
+      ? `${d.getFullYear()}-${p2(d.getMonth() + 1)}-${p2(d.getDate())}`
+      : `${p2(d.getMonth() + 1)}-${p2(d.getDate())}`;
+  const fmtClock = (d: Date) => `${p2(d.getHours())}:${p2(d.getMinutes())}`;
+  const showYear = start.getFullYear() !== nowYear;
+  const startText = `${fmtDate(start, showYear)} ${fmtClock(start)}`;
+  if (endedMs == null || !Number.isFinite(endedMs) || endedMs <= startedMs) return startText;
+  const end = new Date(endedMs);
+  if (Number.isNaN(end.getTime())) return startText;
+  const sameDay =
+    start.getFullYear() === end.getFullYear()
+    && start.getMonth() === end.getMonth()
+    && start.getDate() === end.getDate();
+  return sameDay
+    ? `${startText} – ${fmtClock(end)}`
+    : `${startText} – ${fmtDate(end, end.getFullYear() !== start.getFullYear() || showYear)} ${fmtClock(end)}`;
 }
 
 export function formatReplayBytes(bytes: number | undefined): string {

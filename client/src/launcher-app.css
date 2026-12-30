@@ -3008,6 +3008,44 @@ button.dm-lbar-ver:hover {
   width:100%; padding:18px; margin:8px 0; border:1px solid var(--line-2); color:var(--fg);
   border-radius:12px; background:var(--panel); cursor:pointer; font:inherit;
 }
+button.dm-replay-row {
+  flex-direction:column; align-items:stretch; justify-content:flex-start; gap:8px;
+  padding:14px 16px; text-align:left;
+}
+.dm-replay-top {
+  display:flex; justify-content:space-between; align-items:center; gap:10px; flex-wrap:wrap;
+}
+.dm-replay-title-wrap {
+  display:flex; align-items:center; gap:8px; flex-wrap:wrap; min-width:0;
+}
+.dm-replay-title {
+  color:var(--fg); font-size:14.5px; font-weight:600; word-break:break-word;
+}
+.dm-replay-station {
+  color:var(--muted); font-size:12.5px;
+}
+.dm-replay-badge {
+  display:inline-flex; align-items:center; padding:2px 8px; border-radius:999px;
+  font-size:12px; font-weight:600; line-height:1.4; white-space:nowrap;
+}
+.dm-replay-round {
+  background:rgb(var(--accent-rgb, 88 166 255) / .16); color:var(--accent);
+}
+.dm-replay-mode {
+  background:rgb(148 163 184 / .14); color:var(--fg); font-weight:500;
+}
+.dm-replay-time {
+  color:var(--muted); font-size:12.5px; font-variant-numeric:tabular-nums; white-space:nowrap;
+}
+.dm-replay-meta {
+  display:flex; flex-wrap:wrap; align-items:center; gap:6px 10px;
+}
+.dm-replay-chip {
+  color:var(--muted); font-size:12.5px; font-variant-numeric:tabular-nums; white-space:nowrap;
+}
+.dm-replay-chip + .dm-replay-chip::before {
+  content:'·'; margin-right:10px; opacity:.5;
+}
 .dm-replay-drop {justify-content:center; min-height:132px; border-style:dashed; color:var(--accent)}
 .dm-replay-actions {display:flex; flex-wrap:wrap; align-items:center; gap:10px; margin:14px 0 18px}
 .dm-replay-refresh {width:auto; margin:0; padding:9px 14px}

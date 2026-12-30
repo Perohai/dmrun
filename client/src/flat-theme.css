@@ -705,6 +705,8 @@
 :root[data-style="flat"] .dm-history-notes { padding: 0; border: 0; border-radius: 0; background: none; }
 :root[data-style="flat"] :is(.dm-replay-drop, .dm-replay-row, .dm-replay-refresh, .dm-replay-del) { border: 0; border-radius: 4px; font-weight: 500; }
 :root[data-style="flat"] .dm-replay-row { padding: 10px 14px; }
+:root[data-style="flat"] button.dm-replay-row { padding: 12px 14px; }
+:root[data-style="flat"] .dm-replay-badge { border-radius: 4px; }
 :root[data-style="flat"] .dm-replay-drop { flex-direction: column; gap: 8px; min-height: 140px; border: 1px dashed var(--edge); background: rgb(var(--hero-bg-rgb) / .24); color: var(--fg); }
 :root[data-style="flat"] .dm-replay-drop-ico { width: 28px; height: 28px; color: var(--accent); opacity: .9; }
 :root[data-style="flat"] .dm-replay-drop-text { font-size: 13.5px; font-weight: 500; }

@@ -385,11 +385,13 @@ pub struct ReplayArchiveWriter<W> {
     markers: Vec<Value>,
     mobs: std::collections::BTreeMap<u64, Value>,
     z_levels: Vec<Value>,
+    round_meta: Option<Value>,
     last: u32,
 }
 impl<W: Read + Write + Seek> ReplayArchiveWriter<W> {
     /// Supply an empty, readable and writable file or Cursor. Space padding
-    /// allows finalizing the end time without moving any segments.
+    /// allows finalizing the end time and finalized round metadata without
+    /// moving any segments.
     pub fn new(mut out: W, flags: u32, header: ReplayArchiveHeader) -> Result<Self> {
         ensure!(out.seek(SeekFrom::End(0))? == 0, "archive must be empty");
         ensure!(header.is_object() && flags & !7 == 0, "bad header");
@@ -399,7 +401,12 @@ impl<W: Read + Write + Seek> ReplayArchiveWriter<W> {
             .cloned()
             .unwrap_or_default();
         let mut bytes = serde_json::to_vec(&header)?;
-        let header_len = bytes.len() + 32;
+        let pad = if bytes.len() + 1024 <= MAX_HEADER {
+            1024
+        } else {
+            32
+        };
+        let header_len = bytes.len() + pad;
         ensure!(header_len <= MAX_HEADER, "header too large");
         bytes.resize(header_len, b' ');
         out.write_all(MAGIC)?;
@@ -415,6 +422,7 @@ impl<W: Read + Write + Seek> ReplayArchiveWriter<W> {
             markers: vec![],
             mobs: Default::default(),
             z_levels,
+            round_meta: None,
             last: 0,
         })
     }
@@ -425,6 +433,15 @@ impl<W: Read + Write + Seek> ReplayArchiveWriter<W> {
 
     pub fn set_z_levels_json(&mut self, levels: Vec<Value>) {
         self.z_levels = levels;
+    }
+
+    /// Attach finalized round metadata (e.g. post-init `world_name`, `map_name`,
+    /// `game_round_id`, `station_name`, `game_mode`, player/chat counts). Written
+    /// into `index["round_meta"]` and merged into the padded file header when it fits.
+    pub fn set_round_meta(&mut self, meta: Value) {
+        if meta.as_object().is_some_and(|m| !m.is_empty()) {
+            self.round_meta = Some(meta);
+        }
     }
     pub fn write_segment(&mut self, body: &ReplaySegmentBody) -> Result<()> {
         let (start, end) = self.validate(body)?;
@@ -584,6 +601,37 @@ impl<W: Read + Write + Seek> ReplayArchiveWriter<W> {
         ensure!(!self.segments.is_empty(), "no segments");
         let duration_ms = ended_unix_ms.saturating_sub(number(&self.header, "started_unix_ms")?);
         self.header["ended_unix_ms"] = ended_unix_ms.into();
+        if let Some(meta) = self.round_meta.as_ref().and_then(Value::as_object) {
+            let mut candidate = self.header.clone();
+            if let Some(hdr_obj) = candidate.as_object_mut() {
+                for key in [
+                    "world_name",
+                    "map_name",
+                    "game_round_id",
+                    "station_name",
+                    "game_mode",
+                    "mode_result",
+                    "end_state",
+                    "player_count",
+                    "peak_players",
+                    "chat_count",
+                ] {
+                    if let Some(v) = meta.get(key) {
+                        let non_empty = match v {
+                            Value::Null => false,
+                            Value::String(s) => !s.trim().is_empty(),
+                            _ => true,
+                        };
+                        if non_empty {
+                            hdr_obj.insert(key.to_string(), v.clone());
+                        }
+                    }
+                }
+            }
+            if serde_json::to_vec(&candidate).is_ok_and(|b| b.len() <= self.header_len) {
+                self.header = candidate;
+            }
+        }
         let mut header = serde_json::to_vec(&self.header)?;
         ensure!(header.len() <= self.header_len, "header grew");
         header.resize(self.header_len, b' ');
@@ -594,6 +642,9 @@ impl<W: Read + Write + Seek> ReplayArchiveWriter<W> {
         let mut index = json!({"segments":self.segments,"markers":self.markers,"mobs":self.mobs.into_values().collect::<Vec<_>>(),"total_ticks":self.last,"duration_ms":duration_ms});
         if !self.z_levels.is_empty() {
             index["z_levels"] = Value::Array(self.z_levels);
+        }
+        if let Some(meta) = self.round_meta {
+            index["round_meta"] = meta;
         }
         let bytes = serde_json::to_vec(&index)?;
         ensure!(bytes.len() <= MAX_INDEX, "index too large");
@@ -1156,5 +1207,46 @@ mod tests {
         let lseg = lr.read_segment(0).unwrap();
         assert!(mob_states_from_json(&lseg["ticks"][0]["mob_states"]).is_empty());
         assert!(player_hud_from_json(&lseg["ticks"][0]["player_hud"]).is_empty());
+    }
+
+    #[test]
+    fn round_meta_updates_header_and_index_on_finish() {
+        let mut w = ReplayArchiveWriter::new(
+            Cursor::new(vec![]),
+            FLAG_FULL_WORLD,
+            json!({
+                "round_id": "1798594542549-test",
+                "world_name": "/tg/ Station 13",
+                "map_name": "CentCom_splurt.dmm",
+                "started_unix_ms": 1000,
+                "ended_unix_ms": 0
+            }),
+        )
+        .unwrap();
+        w.write_segment(&json!({
+            "keyframe": true,
+            "world_time_start": 0.0,
+            "ticks": [{"tick": 1, "wt": 0.0}]
+        }))
+        .unwrap();
+        w.set_round_meta(json!({
+            "world_name": "[CN][MRP] TianGuan13",
+            "map_name": "Cardinal Station",
+            "game_round_id": "1248",
+            "station_name": "NSS TianGuan",
+            "game_mode": "Dynamic",
+            "player_count": 32,
+            "peak_players": 24,
+            "chat_count": 512
+        }));
+        let bytes = w.finish(9000).unwrap().into_inner();
+        let mut r = ReplayArchiveReader::new(Cursor::new(&bytes)).unwrap();
+        r.verify().unwrap();
+        assert_eq!(r.header["world_name"], "[CN][MRP] TianGuan13");
+        assert_eq!(r.header["map_name"], "Cardinal Station");
+        assert_eq!(r.header["game_round_id"], "1248");
+        assert_eq!(r.header["player_count"], 32);
+        assert_eq!(r.index["round_meta"]["station_name"], "NSS TianGuan");
+        assert_eq!(r.index["round_meta"]["chat_count"], 512);
     }
 }

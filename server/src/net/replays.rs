@@ -191,7 +191,7 @@ pub(super) fn serve(req: Request) {
                 continue;
             };
             if let Some(r) = open(&cfg.dir, id) {
-                list.push(json!({"id":id,"header":r.header,"byte_len":r.size,"duration_ms":r.index["duration_ms"]}));
+                list.push(crate::replay_visual::archive_summary_json(id, &r));
             }
         }
         list.sort_by_key(|v| std::cmp::Reverse(v["header"]["started_unix_ms"].as_u64()));
@@ -336,6 +336,83 @@ mod cors_tests {
         assert_eq!(b_admin.len(), 4);
 
         worker.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn archive_summary_strips_z_levels_and_exposes_counts_and_round_meta() {
+        let dir = std::env::temp_dir().join(format!("dmrun-replay-summary-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("round-meta.dmrec");
+        {
+            let file = std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .read(true)
+                .write(true)
+                .open(&path)
+                .unwrap();
+            let mut w = ReplayArchiveWriter::new(
+                file,
+                0,
+                json!({
+                    "round_id": "1798594542549-test",
+                    "world_name": "/tg/ Station 13",
+                    "map_name": "CentCom_splurt.dmm",
+                    "started_unix_ms": 1798594588689u64,
+                    "ended_unix_ms": 0,
+                    "z_levels": [{"z": 1, "name": "CentCom", "areas": [{"name": "Big"}]}]
+                }),
+            )
+            .unwrap();
+            w.write_segment_raw_json(
+                true,
+                true,
+                1,
+                100,
+                0.0,
+                50.0,
+                &[
+                    json!({"kind": "round_start", "label": "Round start"}),
+                    json!({"kind": "join", "label": "Join"}),
+                    json!({"kind": "join", "label": "Join"}),
+                    json!({"kind": "death", "label": "Bob"}),
+                ],
+                &[
+                    json!({"id": 1, "name": "Alice"}),
+                    json!({"id": 2, "name": "Bob"}),
+                ],
+                b"{}",
+            )
+            .unwrap();
+            w.set_round_meta(json!({
+                "world_name": "[CN][MRP] TianGuan13",
+                "map_name": "Cardinal Station",
+                "game_round_id": "2048",
+                "station_name": "NSS TianGuan",
+                "game_mode": "Dynamic",
+                "player_count": 19,
+                "peak_players": 14,
+                "chat_count": 320
+            }));
+            w.finish(1798607485615u64).unwrap();
+        }
+        let reader = ReplayArchiveReader::new(File::open(&path).unwrap()).unwrap();
+        let summary = crate::replay_visual::archive_summary_json("round-meta", &reader);
+        assert!(summary["header"].get("z_levels").is_none(), "z_levels must be stripped from list header");
+        assert_eq!(summary["z_levels_count"], 1);
+        assert_eq!(summary["markers_count"], 4);
+        assert_eq!(summary["mobs_count"], 2);
+        assert_eq!(summary["join_count"], 2);
+        assert_eq!(summary["death_count"], 1);
+        assert_eq!(summary["header"]["world_name"], "[CN][MRP] TianGuan13");
+        assert_eq!(summary["header"]["map_name"], "Cardinal Station");
+        assert_eq!(summary["game_round_id"], "2048");
+        assert_eq!(summary["station_name"], "NSS TianGuan");
+        assert_eq!(summary["game_mode"], "Dynamic");
+        assert_eq!(summary["player_count"], 19);
+        assert_eq!(summary["peak_players"], 14);
+        assert_eq!(summary["chat_count"], 320);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

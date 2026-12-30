@@ -8122,7 +8122,7 @@ async function openPlayback(source:File|string, explicitLocale?:string | null, i
       rate: (archive.flags & FLAG_POV_SINGLE_VIEW)
         ? archive.header.record_hz
         : Math.min(1000, 10 / archive.header.tick_lag),
-      roundId: archive.header.round_id,
+      roundId: archive.header.game_round_id ?? archive.header.round_id,
       formats: videoFormats.map(f => ({ id: f.id, label: f.label, ext: f.ext })),
       videoFormatLabel: videoFormats[0]?.label ?? null,
       initialOpen: initialExportOpen || qs.get('export') === '1',
@@ -8136,7 +8136,7 @@ async function openPlayback(source:File|string, explicitLocale?:string | null, i
             forceRedraw: () => game.forceRedraw(),
             options: opts,
           });
-          const filename = formatClipFilename(archive.header.round_id, opts.startTick, opts.endTick, result.ext);
+          const filename = formatClipFilename(archive.header.game_round_id ?? archive.header.round_id, opts.startTick, opts.endTick, result.ext);
           triggerBlobDownload(result.blob, filename);
           return { filename, size: result.blob.size };
         } finally {
@@ -8148,7 +8148,7 @@ async function openPlayback(source:File|string, explicitLocale?:string | null, i
         try {
           const bytes = await exportReplayClipDmrec(archive, opts);
           const blob = new Blob([bytes as Uint8Array<ArrayBuffer>], { type: 'application/octet-stream' });
-          const filename = formatClipFilename(archive.header.round_id, opts.startTick, opts.endTick, 'dmrec');
+          const filename = formatClipFilename(archive.header.game_round_id ?? archive.header.round_id, opts.startTick, opts.endTick, 'dmrec');
           triggerBlobDownload(blob, filename);
           return { filename, size: blob.size };
         } finally {

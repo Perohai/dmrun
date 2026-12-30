@@ -362,9 +362,25 @@ test('web replayBrowser shows hub guidance with quick-pick servers on HTML fallb
           async json() {
             return [{
               id: 'round-42',
-              header: { round_id: 42, world_name: '天关空间站', map_name: 'Box Station' },
+              header: {
+                round_id: '1798594542549-test',
+                world_name: '天关空间站',
+                map_name: 'Cardinal Station',
+                started_unix_ms: 1798594588689,
+                ended_unix_ms: 1798607485615,
+              },
+              game_round_id: '2048',
+              game_mode: 'Dynamic',
+              player_count: 19,
+              peak_players: 14,
+              markers_count: 269,
+              mobs_count: 843,
+              death_count: 212,
+              join_count: 55,
+              chat_count: 320,
+              z_levels_count: 14,
               byte_len: 1024 * 1024,
-              duration_ms: 90_000,
+              duration_ms: 12_896_926,
             }];
           },
         };
@@ -397,6 +413,16 @@ test('web replayBrowser shows hub guidance with quick-pick servers on HTML fallb
 
   const row = document.querySelector('button.dm-replay-row');
   assert.ok(row && row.textContent.includes('天关空间站'));
+  // Rich metadata renders immediately without requiring pointerenter/focus hover!
+  assert.ok(row.textContent.includes('第 2048 回合'), 'round badge should render immediately');
+  assert.ok(row.textContent.includes('Cardinal Station'), 'map name should render immediately');
+  assert.ok(row.textContent.includes('Dynamic'), 'game mode should render immediately');
+  assert.ok(row.textContent.includes('843 个角色'), 'mob count should render without hover');
+  assert.ok(row.textContent.includes('269 个标记'), 'marker count should render without hover');
+  assert.ok(row.textContent.includes('212 次死亡'), 'death count should render without hover');
+  assert.ok(row.textContent.includes('19 名玩家'), 'player count should render without hover');
+  assert.ok(row.textContent.includes('3小时34分'), 'multi-hour duration should format as hours + mins');
+  assert.equal(fetched.some((u) => u.endsWith('/index')), false, 'must not fetch /index when listing already includes counts');
   row.click();
   assert.deepEqual(opened, [{
     source: 'https://spacestation14cn.com/play/api/replays/round-42/file',

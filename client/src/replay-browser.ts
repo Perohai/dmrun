@@ -1,13 +1,24 @@
 import type { LauncherHostAdapter } from './launcher-core.js';
 import type { Locale } from './i18n-locales.js';
-import { detectDocumentLocale, formatReplayBytes, formatReplayDuration, replayText } from './replay-i18n.js';
+import {
+  detectDocumentLocale,
+  formatReplayBytes,
+  formatReplayDuration,
+  formatReplayTimeRange,
+  replayText,
+} from './replay-i18n.js';
 
 export interface ReplayListing {
-  id?:string; round_id?:string | number; path?:string; asset_base?:string; source_base?:string;
-  name?:string; map_name?:string;
-  world_name?:string; duration_ms?:number; byte_len?:number; size_bytes?:number;
-  mobs?:number; players?:number; player_count?:number;
-  markers?:unknown[] | number; marker_count?:number;
+  id?:string; round_id?:string | number; game_round_id?:string | number;
+  path?:string; asset_base?:string; source_base?:string;
+  name?:string; map_name?:string; world_name?:string; station_name?:string;
+  game_mode?:string; mode_result?:string; end_state?:string;
+  started_unix_ms?:number; ended_unix_ms?:number;
+  duration_ms?:number; total_ticks?:number; byte_len?:number; size_bytes?:number;
+  mobs?:number; mobs_count?:number;
+  players?:number; player_count?:number; peak_players?:number;
+  markers?:unknown[] | number; marker_count?:number; markers_count?:number;
+  death_count?:number; join_count?:number; chat_count?:number; z_levels_count?:number;
 }
 
 export interface ReplaySourceOption {
@@ -48,6 +59,17 @@ function hostDisplay(url: string): string {
   return url.replace(/^https?:\/\//i, '').replace(/\/+$/, '');
 }
 
+function extractRoundNumber(r: ReplayListing): string {
+  const explicit = r.game_round_id != null ? String(r.game_round_id).trim() : '';
+  if (explicit && explicit !== '0' && explicit.toLowerCase() !== 'null') return explicit;
+  if (r.round_id != null) {
+    const raw = String(r.round_id).trim();
+    // Accept concise numeric round IDs (e.g. 42, 1248), ignoring millisecond archive timestamps.
+    if (/^\d{1,9}$/.test(raw) && raw !== '0') return raw;
+  }
+  return '';
+}
+
 export function showArchiveList(root:HTMLElement, adapter:LauncherHostAdapter, records:ReplayListing[], explicitLocale?:Locale) {
   const doc=root.ownerDocument;
   const locale=detectDocumentLocale(doc, explicitLocale);
@@ -62,25 +84,100 @@ export function showArchiveList(root:HTMLElement, adapter:LauncherHostAdapter, r
   }
   for (const r of records) {
     const b=doc.createElement('button');
+    b.type='button';
     b.className='dm-replay-row';
     if (r.path) b.dataset.path=r.path;
     const id=String(r.id ?? r.round_id ?? '');
-    const title=doc.createElement('strong'), meta=doc.createElement('span');
-    title.textContent=[r.name || r.world_name || tr('roundFallback',{id}),r.map_name].filter(Boolean).join(' · ');
+
+    const top=doc.createElement('div');
+    top.className='dm-replay-top';
+    const titleWrap=doc.createElement('div');
+    titleWrap.className='dm-replay-title-wrap';
+    const title=doc.createElement('strong');
+    title.className='dm-replay-title';
+    const timeEl=doc.createElement('span');
+    timeEl.className='dm-replay-time';
+    top.append(titleWrap, timeEl);
+
+    const meta=doc.createElement('div');
+    meta.className='dm-replay-meta';
+
     const describe=()=>{
-      const players=r.player_count ?? r.players;
-      const markers=Array.isArray(r.markers)?r.markers.length:r.marker_count ?? r.markers;
-      const bytes=r.size_bytes ?? r.byte_len;
-      meta.textContent=[
-        r.duration_ms!=null && formatReplayDuration(r.duration_ms, locale),
-        bytes!=null && formatReplayBytes(bytes),
-        players!=null ? tr('players',{n:players}) : r.mobs!=null && tr('mobs',{n:r.mobs}),
-        markers!=null && tr('markers',{n:markers}),
-      ].filter(Boolean).join('   ·   ') || tr('openArrow');
+      titleWrap.replaceChildren();
+      const roundNum = extractRoundNumber(r);
+      if (roundNum) {
+        const roundPill = doc.createElement('span');
+        roundPill.className = 'dm-replay-badge dm-replay-round';
+        roundPill.textContent = tr('roundBadge', { id: roundNum });
+        titleWrap.append(roundPill);
+      }
+      const primary = r.name || r.world_name || tr('roundFallback', { id });
+      const titleParts = [primary, r.map_name].filter((s): s is string => Boolean(s && s.trim()));
+      title.textContent = titleParts.join(' · ');
+      titleWrap.append(title);
+
+      if (r.station_name && r.station_name.trim() && r.station_name !== r.world_name && r.station_name !== r.map_name) {
+        const stEl = doc.createElement('span');
+        stEl.className = 'dm-replay-station';
+        stEl.textContent = r.station_name.trim();
+        titleWrap.append(stEl);
+      }
+      if (r.game_mode && r.game_mode.trim()) {
+        const modeEl = doc.createElement('span');
+        modeEl.className = 'dm-replay-badge dm-replay-mode';
+        modeEl.textContent = r.game_mode.trim();
+        titleWrap.append(modeEl);
+      }
+
+      const timeRange = formatReplayTimeRange(r.started_unix_ms, r.ended_unix_ms);
+      timeEl.textContent = timeRange;
+      timeEl.hidden = !timeRange;
+
+      const players = r.player_count ?? r.players;
+      const mobs = r.mobs_count ?? r.mobs;
+      const markers = Array.isArray(r.markers) ? r.markers.length : (r.markers_count ?? r.marker_count ?? r.markers);
+      const bytes = r.size_bytes ?? r.byte_len;
+      const chips: string[] = [];
+      const dur = formatReplayDuration(r.duration_ms, locale);
+      if (dur) chips.push(dur);
+      if (players != null && players > 0) {
+        chips.push(
+          r.peak_players != null && r.peak_players > 0
+            ? `${tr('players', { n: players })} (${tr('peakPlayers', { n: r.peak_players })})`
+            : tr('players', { n: players }),
+        );
+      } else if (r.join_count != null && r.join_count > 0) {
+        chips.push(tr('joins', { n: r.join_count }));
+      }
+      if (mobs != null) chips.push(tr('mobs', { n: mobs }));
+      if (r.death_count != null && r.death_count > 0) chips.push(tr('deaths', { n: r.death_count }));
+      if (markers != null) chips.push(tr('markers', { n: markers }));
+      if (r.chat_count != null && r.chat_count > 0) chips.push(tr('chats', { n: r.chat_count }));
+      if (r.z_levels_count != null && r.z_levels_count > 1) chips.push(tr('zLevels', { n: r.z_levels_count }));
+      if (r.mode_result && r.mode_result.trim()) chips.push(r.mode_result.trim());
+      const sizeStr = formatReplayBytes(bytes);
+      if (sizeStr) chips.push(sizeStr);
+
+      meta.replaceChildren();
+      if (chips.length) {
+        for (const text of chips) {
+          const chip = doc.createElement('span');
+          chip.className = 'dm-replay-chip';
+          chip.textContent = text;
+          meta.append(chip);
+        }
+      } else {
+        const openChip = doc.createElement('span');
+        openChip.className = 'dm-replay-chip';
+        openChip.textContent = tr('openArrow');
+        meta.append(openChip);
+      }
     };
     describe();
-    // The index can be large. Load it only for the focused recording.
-    if (adapter.replayDetails && id && r.markers==null && r.marker_count==null) {
+    // Legacy compatibility: older game servers omitted counts from /api/replays;
+    // only fetch /index lazily when counts were not already included.
+    const hasCounts = r.markers_count != null || r.marker_count != null || r.markers != null || r.mobs_count != null || r.mobs != null;
+    if (adapter.replayDetails && id && !hasCounts) {
       let loading=false;
       b.onfocus=b.onpointerenter=async ()=>{
         if (loading) return;
@@ -89,7 +186,7 @@ export function showArchiveList(root:HTMLElement, adapter:LauncherHostAdapter, r
         catch { loading=false; }
       };
     }
-    b.append(title,meta);
+    b.append(top,meta);
     b.onclick=()=>{
       const assetsInput = doc.querySelector<HTMLInputElement>('#dm-replay-assets')?.value.trim();
       adapter.openReplay?.(r.path || '/api/replays/'+encodeURIComponent(id)+'/file', assetsInput || r.asset_base);

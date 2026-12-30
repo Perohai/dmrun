@@ -377,7 +377,7 @@ fn list_snapshot_names(mapping: &MappingState, dme_dir: &Path) -> Vec<String> {
     names.into_iter().collect()
 }
 
-fn read_obj_var_readonly<'a>(vm: &'a Vm, id: ObjId, field: &str) -> Option<&'a Value> {
+pub(crate) fn read_obj_var_readonly<'a>(vm: &'a Vm, id: ObjId, field: &str) -> Option<&'a Value> {
     let sym = vm.sym_opt(field)?;
     let obj = vm.obj(id)?;
     match vm.static_owner_sym(obj.ty, sym) {
@@ -482,7 +482,7 @@ fn resolve_control_z(vm: &Vm, z: Option<i32>, relative_z: bool) -> Option<i32> {
     Some(station_zs[idx])
 }
 
-fn value_as_clean_string(val: &Value) -> Option<String> {
+pub(crate) fn value_as_clean_string(val: &Value) -> Option<String> {
     match val {
         Value::Text(t) => {
             let flat = crate::text::strip_markers(&t.flat());
@@ -539,6 +539,17 @@ fn resolve_live_map_rel_path(dme_dir: &Path, map_path: Option<&str>, file_entry:
     } else {
         joined
     }
+}
+
+/// Purely read-only lookup of the active station map's display name from
+/// `SSmapping.current_map` (`map_name` or `name`), without touching disk or invoking DM procs.
+pub(crate) fn read_live_map_name(vm: &Vm) -> Option<String> {
+    let ss_sym = vm.sym_opt("SSmapping")?;
+    let ss_id = vm.globals.get(&ss_sym).and_then(Value::as_ref)?;
+    let cm_id = read_obj_var_readonly(vm, ss_id, "current_map").and_then(Value::as_ref)?;
+    read_obj_var_readonly(vm, cm_id, "map_name")
+        .and_then(value_as_clean_string)
+        .or_else(|| read_obj_var_readonly(vm, cm_id, "name").and_then(value_as_clean_string))
 }
 
 /// Purely read-only inspection of the currently loaded map metadata from
