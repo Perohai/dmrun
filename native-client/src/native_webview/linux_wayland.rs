@@ -448,6 +448,12 @@ impl WaylandRenderClock {
                 disconnected: false,
             };
         }
+        if timeout == Some(Duration::ZERO) {
+            return WaylandPollResult {
+                frame_done: false,
+                disconnected: false,
+            };
+        }
 
         if self.is_unmapped() {
             // Do not touch the Wayland socket while unmapped; wait only on `wake_fd`.

@@ -4,7 +4,7 @@ use super::linux_wayland_render::{
 use super::*;
 use crate::native_webview::StageViewportRect;
 use crate::native_webview::linux_gtk::{
-    LinuxFrameTiming, LinuxGtkHostHandle, LinuxGtkOverlayHost, LinuxTickControl,
+    LinuxFrameTiming, LinuxGtkHostHandle, LinuxGtkOverlayHost, LinuxTickControl, fallback_due,
 };
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -303,6 +303,10 @@ enum LinuxPresenter {
         gpu_and_comp: (GpuContext, WgpuCompositor),
         bgra: bool,
         presented_size: Option<(u32, u32)>,
+        current_output_size: (u32, u32),
+        last_logical_grid: Option<[u32; 2]>,
+        resize_debouncer: SwapchainResizeDebouncer,
+        present_resize_debouncer: SwapchainResizeDebouncer,
         stage_changed_since_present: bool,
     },
 }
@@ -482,9 +486,13 @@ impl DmrunApp {
                                 .handle()
                                 .sync_wayland_geometry()
                                 .unwrap_or((init_w.max(1), init_h.max(1)));
+                            let init_eff_max_fps = effective_max_fps(
+                                app.config.render.max_fps,
+                                gpu.info.is_software(),
+                            );
                             let init_effective_vsync = effective_swapchain_vsync(
                                 app.config.render.vsync,
-                                app.config.render.max_fps,
+                                init_eff_max_fps,
                             );
                             let init_latency = desired_wayland_frame_latency(
                                 gpu.info.is_software(),
@@ -513,10 +521,12 @@ impl DmrunApp {
                                 gtk_scale: gtk_scale_int as f64,
                                 stage_rect: app.stage_rect,
                                 drag_ghost_ops: None,
+                                drag_ghost_ops_dirty: true,
                                 bench_extras: app
                                     .bench
                                     .as_ref()
                                     .and_then(|b| b.synthetic_extras.clone()),
+                                bench_extras_dirty: true,
                                 server_wt_anchor: app.server_wt_anchor,
                                 replay_time_ds: None,
                                 telemetry_stream_enabled: app.telemetry_stream_enabled
@@ -654,6 +664,10 @@ impl DmrunApp {
                     gpu_and_comp: (gpu, comp),
                     bgra,
                     presented_size: None,
+                    current_output_size: (480, 480),
+                    last_logical_grid: None,
+                    resize_debouncer: SwapchainResizeDebouncer::new(),
+                    present_resize_debouncer: SwapchainResizeDebouncer::new(),
                     stage_changed_since_present: true,
                 });
             }
@@ -684,6 +698,8 @@ impl DmrunApp {
         let mut last_stage: Option<StageViewportRect> = None;
         let mut last_sent_replay_time_ds: Option<f64> = None;
         let mut saw_vsync = false;
+        let mut last_vsync: Option<Instant> = None;
+        let mut last_sample: Option<Instant> = None;
         let mut last_render = Instant::now() - Duration::from_millis(20);
         let mut last_fps_sample = Instant::now();
         let mut next_present_at: Option<Instant> = None;
@@ -727,31 +743,36 @@ impl DmrunApp {
         > = Rc::new(RefCell::new(Box::new(
             move |gtk_handle: &LinuxGtkHostHandle, timing: Option<LinuxFrameTiming>| {
                 let from_vsync = timing.is_some();
+                let now = Instant::now();
                 if from_vsync {
                     saw_vsync = true;
+                    last_vsync = Some(now);
                 }
-                let now = Instant::now();
+                let cairo_vsync_ok = !saw_vsync || from_vsync || fallback_due(last_vsync, now);
                 let dt = (now - app.last_frame).as_secs_f32().clamp(0.0005, 0.1);
                 app.last_frame = now;
                 let now_s = (now - app.start_instant).as_secs_f64();
                 let now_ms = now_s * 1000.0;
                 let time_ds = app.current_time_ds(now_ms, now_s);
 
-                // Pump async readback (Cairo fallback path only; Wayland Vulkan runs on its own thread).
+                // Pump async readback (Cairo fallback path only; Wayland Vulkan runs on its own thread),
+                // gated to VSync/fallback ticks so `gtk_wake_cb` input bursts never spin readbacks.
                 let mut presented_async = false;
-                if let Some(LinuxPresenter::CairoReadback {
-                    gpu_and_comp: (gpu, compositor),
-                    bgra,
-                    ..
-                }) = session.presenter.as_mut()
-                {
-                    let is_bgra = *bgra;
-                    presented_async = compositor.poll_async_readback_with(
-                        &gpu.device,
-                        |w, h, padded_bpr, rgba| {
-                            gtk_handle.present_mapped(w, h, padded_bpr, rgba, is_bgra);
-                        },
-                    );
+                if cairo_vsync_ok {
+                    if let Some(LinuxPresenter::CairoReadback {
+                        gpu_and_comp: (gpu, compositor),
+                        bgra,
+                        ..
+                    }) = session.presenter.as_mut()
+                    {
+                        let is_bgra = *bgra;
+                        presented_async = compositor.poll_async_readback_with(
+                            &gpu.device,
+                            |w, h, padded_bpr, rgba| {
+                                gtk_handle.present_mapped(w, h, padded_bpr, rgba, is_bgra);
+                            },
+                        );
+                    }
                 }
                 if presented_async {
                     let sample_ms = (now - last_fps_sample).as_secs_f32() * 1000.0;
@@ -971,15 +992,15 @@ impl DmrunApp {
                             *revealed = true;
                             gtk_handle.set_wayland_revealed(true);
                         }
-                        if fb_cutout.is_some() && last_stage != fb_cutout {
-                            last_stage = fb_cutout;
-                            gtk_handle.set_stage_rect(fb_cutout);
-                        }
 
                         // 2. Keep parent `wl_subsurface.set_position(sx, sy)` and GTK cutout synced.
                         let effective_scale = gtk_handle.wayland_effective_scale();
                         let has_viewport = gtk_handle.has_wayland_viewport();
                         let pref_scale_120 = gtk_handle.wayland_preferred_scale_120();
+                        if !has_viewport && fb_cutout.is_some() && last_stage != fb_cutout {
+                            last_stage = fb_cutout;
+                            gtk_handle.set_stage_rect(fb_cutout);
+                        }
                         let logical = app.camera.logical_view_size();
                         let vcfg = app.effective_viewport_config();
                         if has_viewport {
@@ -1081,10 +1102,9 @@ impl DmrunApp {
                             *last_sent_map_format = app.map_format;
                             cmds.push(WaylandCompositorCmd::SetMapFormat(app.map_format));
                         }
-                        if app.pending_invalidate_all {
-                            app.pending_invalidate_all = false;
+                        if app.pending_compositor_invalidate_assets {
+                            app.pending_compositor_invalidate_assets = false;
                             app.pending_invalidate_paths.clear();
-                            app.assets.invalidate_all();
                             cmds.push(WaylandCompositorCmd::InvalidateAssets);
                         } else if !app.pending_invalidate_paths.is_empty() {
                             let paths = std::mem::take(&mut app.pending_invalidate_paths);
@@ -1166,6 +1186,8 @@ impl DmrunApp {
                             || swap_dirty
                             || !cmds.is_empty();
 
+                        let drag_changed = *last_sent_drag_active != drag_active || drag_active;
+                        let bench_changed = *last_sent_bench_some != bench_some || bench_some;
                         if state_changed || replay_time_ds.is_some() {
                             *last_sent_render = app.config.render.clone();
                             *last_sent_focused = app.window_focused;
@@ -1183,8 +1205,14 @@ impl DmrunApp {
                                 m.alloc_h = alloc_h;
                                 m.gtk_scale = gtk_scale;
                                 m.stage_rect = app.stage_rect;
-                                m.drag_ghost_ops = drag_ops;
-                                m.bench_extras = bench_extras;
+                                if drag_changed {
+                                    m.drag_ghost_ops = drag_ops;
+                                    m.drag_ghost_ops_dirty = true;
+                                }
+                                if bench_changed {
+                                    m.bench_extras = bench_extras;
+                                    m.bench_extras_dirty = true;
+                                }
                                 m.server_wt_anchor = wt_anchor;
                                 m.replay_time_ds = replay_time_ds;
                                 m.telemetry_stream_enabled = want_tel;
@@ -1206,6 +1234,10 @@ impl DmrunApp {
                         gpu_and_comp: (gpu, compositor),
                         bgra,
                         presented_size,
+                        current_output_size,
+                        last_logical_grid,
+                        resize_debouncer,
+                        present_resize_debouncer,
                         stage_changed_since_present,
                     }) => {
                         app.push_status_telemetry(&gpu_info, dt);
@@ -1236,12 +1268,15 @@ impl DmrunApp {
                         // Phase-locked pacing aligned to Wayland/X11 VSync frame clock + user `max_fps`.
                         let memory_tier = gpu.info.memory_tier();
                         let is_low_vram = gpu.info.is_low_vram();
+                        let is_software = gpu.info.is_software();
+                        let eff_max_fps =
+                            effective_max_fps(app.config.render.max_fps, is_software);
                         let effective_vsync = effective_swapchain_vsync(
                             app.config.render.vsync,
-                            app.config.render.max_fps,
+                            eff_max_fps,
                         );
                         let target_interval = compute_target_frame_interval(
-                            app.config.render.max_fps,
+                            eff_max_fps,
                             effective_vsync,
                             is_low_vram,
                             app.window_focused,
@@ -1252,7 +1287,8 @@ impl DmrunApp {
                             app.window_focused,
                         );
                         let edge = timing.map_or(now, |tick| tick.edge);
-                        let should_draw = !skip_occluded
+                        let should_draw = cairo_vsync_ok
+                            && !skip_occluded
                             && app.current_view.is_some()
                             && compositor.has_idle_readback_slot()
                             && should_render_linux_gtk_frame(
@@ -1265,7 +1301,9 @@ impl DmrunApp {
                             );
 
                         if should_draw {
-                            let sample = timing.map_or(now, |tick| tick.edge + tick.refresh);
+                            let raw_sample = timing.map_or(now, |tick| tick.edge + tick.refresh);
+                            let sample = last_sample.map_or(raw_sample, |prev| raw_sample.max(prev));
+                            last_sample = Some(sample);
                             let sample_s = sample
                                 .saturating_duration_since(app.start_instant)
                                 .as_secs_f64();
@@ -1277,6 +1315,11 @@ impl DmrunApp {
                                 .min(0.1);
                             last_render = edge;
                             let logical = app.camera.logical_view_size();
+                            let logical_grid = [
+                                logical.x.get().round().max(1.0) as u32,
+                                logical.y.get().round().max(1.0) as u32,
+                            ];
+                            let logical_grid_changed = *last_logical_grid != Some(logical_grid);
                             let stage_bounds = app.stage_rect.map(|sr| {
                                 [
                                     sr.phys_x.max(0) as u32,
@@ -1294,8 +1337,28 @@ impl DmrunApp {
                                 app.config.render.preset,
                                 memory_tier,
                             );
-                            let resized =
-                                compositor.resize_output(&gpu.device, target_w, target_h);
+                            let resized = if presented_size.is_none() || logical_grid_changed {
+                                *last_logical_grid = Some(logical_grid);
+                                resize_debouncer.clear();
+                                let did = compositor.resize_output(&gpu.device, target_w, target_h);
+                                *current_output_size = (target_w.max(1), target_h.max(1));
+                                did
+                            } else {
+                                resize_debouncer.request(
+                                    *current_output_size,
+                                    (target_w, target_h),
+                                    now,
+                                );
+                                if let Some((rw, rh)) =
+                                    resize_debouncer.take_ready(*current_output_size, now)
+                                {
+                                    let did = compositor.resize_output(&gpu.device, rw, rh);
+                                    *current_output_size = (rw, rh);
+                                    did
+                                } else {
+                                    false
+                                }
+                            };
 
                             let mut live_extras = app
                                 .bench
@@ -1320,12 +1383,32 @@ impl DmrunApp {
                                 live_extras.extra_overlay_ops = ghost.build_draw_ops(use_group);
                             }
 
-                            let present_size = compute_linux_gtk_present_size(
+                            let desired_present_size = compute_linux_gtk_present_size(
                                 last_stage.map(|s| [s.phys_w, s.phys_h]),
-                                [target_w, target_h],
+                                [current_output_size.0, current_output_size.1],
                                 &app.config.render,
                                 cfg.zoom_mode,
                             );
+                            let present_size = match *presented_size {
+                                Some(cur_pres) if !logical_grid_changed => {
+                                    present_resize_debouncer.request(
+                                        cur_pres,
+                                        (desired_present_size[0], desired_present_size[1]),
+                                        now,
+                                    );
+                                    if let Some((pw, ph)) =
+                                        present_resize_debouncer.take_ready(cur_pres, now)
+                                    {
+                                        [pw, ph]
+                                    } else {
+                                        [cur_pres.0, cur_pres.1]
+                                    }
+                                }
+                                _ => {
+                                    present_resize_debouncer.clear();
+                                    desired_present_size
+                                }
+                            };
                             compositor.notify_view_revision(app.view_rev);
                             let size_and_stage_unchanged = !resized
                                 && *presented_size == Some((present_size[0], present_size[1]))

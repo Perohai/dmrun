@@ -40,11 +40,11 @@ use crate::scene::{
     TILE_LOGICAL, ViewportConfig, compute_stage_present_rect,
 };
 use crate::studio_bridge::{
-    DetectedWorkspace, StudioBridge, StudioInstanceSummary, WorkspaceAssetCounts,
-    build_studio_view_url, default_studio_workspace_dir, detect_local_workspaces,
-    discover_dmrun_binary, discover_starter_workspace, discover_vscode_extension_path,
-    normalize_studio_url_and_token, pick_native_path, probe_studio_availability,
-    probe_studio_instances, scan_workspace_assets, studio_window_title,
+    DetectedWorkspace, StudioAvailability, StudioBridge, StudioInstanceSummary,
+    WorkspaceAssetCounts, build_studio_view_url, default_studio_workspace_dir,
+    detect_local_workspaces, discover_dmrun_binary, discover_starter_workspace,
+    discover_vscode_extension_path, normalize_studio_url_and_token, pick_native_path,
+    probe_studio_availability, probe_studio_instances, scan_workspace_assets, studio_window_title,
 };
 use crate::ui::launcher::NavSection;
 use crate::ui::{
@@ -69,7 +69,7 @@ use dmrun_client_core::macro_rules::normalize_byond_key_name;
 use dmrun_client_core::screen_loc::format_click_screen_loc;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
@@ -464,6 +464,15 @@ enum WebLauncherBgMsg {
         result: Result<(String, String), String>,
     },
     WorkspaceAssets(WorkspaceAssetCounts),
+    StudioEnvProbed {
+        availability: StudioAvailability,
+        vscode_ext_path: Option<String>,
+    },
+    LocalDirScanned {
+        seq: u64,
+        dir: PathBuf,
+        result: Result<Vec<(String, String, bool)>, String>,
+    },
     StudioInstances {
         remote: bool,
         result: Result<Vec<StudioInstanceSummary>, String>,
@@ -485,6 +494,7 @@ enum WebLauncherBgMsg {
 struct ProbeSlot {
     request: u64,
     last_address: Option<String>,
+    in_flight: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -514,15 +524,19 @@ impl LauncherBgSender {
         *self.wake_cb.write() = cb;
     }
 
+    fn wake(&self) {
+        if let Some(cb) = self.wake_cb.read().as_ref() {
+            cb();
+        }
+    }
+
     fn send(
         &self,
         msg: WebLauncherBgMsg,
     ) -> Result<(), std::sync::mpsc::SendError<WebLauncherBgMsg>> {
         let res = self.tx.send(msg);
         if res.is_ok() {
-            if let Some(cb) = self.wake_cb.read().as_ref() {
-                cb();
-            }
+            self.wake();
         }
         res
     }
@@ -546,11 +560,15 @@ struct WebLauncherState {
     hub_external_starting_cancel: Option<Arc<AtomicBool>>,
     local_identity: Option<Arc<LocalIdentity>>,
     local_dir: PathBuf,
+    local_dir_scan_seq: u64,
     local_entries: Vec<(String, String, bool)>,
     local_error: Option<String>,
     running_dme: Option<RunningLocalDme>,
     detected_workspaces: Vec<DetectedWorkspace>,
     workspace_assets: WorkspaceAssetCounts,
+    studio_availability: Option<StudioAvailability>,
+    vscode_ext_path: Option<Option<String>>,
+    studio_env_probe_in_flight: bool,
     studio_remote_mode: bool,
     studio_fleet_loading: bool,
     studio_fleet_error: Option<String>,
@@ -559,6 +577,8 @@ struct WebLauncherState {
     picked_path_seq: u64,
     bg_tx: LauncherBgSender,
     bg_rx: std::sync::mpsc::Receiver<WebLauncherBgMsg>,
+    last_state_push_at: Option<Instant>,
+    pending_probe_flush_at: Option<Instant>,
     dirty: bool,
     initialized: bool,
 }
@@ -589,6 +609,7 @@ impl WebLauncherState {
             .entry(Self::probe_key(address))
             .or_default();
         slot.request = slot.request.wrapping_add(1);
+        slot.in_flight = true;
         slot.request
     }
 
@@ -599,11 +620,16 @@ impl WebLauncherState {
         if slot.request != request {
             return;
         }
+        slot.in_flight = false;
         if let Some(previous) = slot.last_address.replace(address.clone()) {
             self.probes.remove(&previous);
         }
         self.probes.insert(address, probe);
         self.dirty = true;
+    }
+
+    fn has_in_flight_probes(&self) -> bool {
+        self.probe_slots.values().any(|s| s.in_flight)
     }
 
     fn begin_directory_refresh(
@@ -711,11 +737,15 @@ impl WebLauncherState {
             hub_external_starting_cancel: None,
             local_identity: None,
             local_dir,
+            local_dir_scan_seq: 0,
             local_entries: Vec::new(),
             local_error: None,
             running_dme: None,
             detected_workspaces: Vec::new(),
             workspace_assets: WorkspaceAssetCounts::default(),
+            studio_availability: None,
+            vscode_ext_path: None,
+            studio_env_probe_in_flight: false,
             studio_remote_mode: false,
             studio_fleet_loading: false,
             studio_fleet_error: None,
@@ -724,6 +754,8 @@ impl WebLauncherState {
             picked_path_seq: 0,
             bg_tx,
             bg_rx,
+            last_state_push_at: None,
+            pending_probe_flush_at: None,
             dirty: true,
             initialized: false,
         }
@@ -756,35 +788,16 @@ impl WebLauncherState {
     }
 
     fn scan_dir(&mut self, dir: PathBuf) {
+        self.local_dir_scan_seq = self.local_dir_scan_seq.wrapping_add(1);
         self.local_dir = dir.clone();
-        match std::fs::read_dir(&dir) {
-            Ok(entries) => {
-                let mut rows: Vec<(String, String, bool)> = entries
-                    .flatten()
-                    .filter_map(|entry| {
-                        let path = entry.path();
-                        let is_dir = path.is_dir();
-                        let is_dme = !is_dir
-                            && path
-                                .extension()
-                                .is_some_and(|e| e.eq_ignore_ascii_case("dme"));
-                        if !is_dir && !is_dme {
-                            return None;
-                        }
-                        let name = path
-                            .file_name()
-                            .map(|n| n.to_string_lossy().into_owned())
-                            .unwrap_or_default();
-                        Some((name, path.display().to_string(), is_dir))
-                    })
-                    .collect();
-                rows.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.to_lowercase().cmp(&b.0.to_lowercase())));
+        match scan_dir_entries(&dir) {
+            Ok(rows) => {
                 self.local_entries = rows;
                 self.local_error = None;
             }
             Err(e) => {
                 self.local_entries.clear();
-                self.local_error = Some(e.to_string());
+                self.local_error = Some(e);
             }
         }
         self.dirty = true;
@@ -813,6 +826,286 @@ impl WebLauncherState {
             }
         }
     }
+}
+
+/// Directory listing helper shared by synchronous `WebLauncherState::scan_dir` and
+/// non-blocking `DmrunApp::scan_local_dir_async`.
+pub(super) fn scan_dir_entries(dir: &Path) -> Result<Vec<(String, String, bool)>, String> {
+    let entries = std::fs::read_dir(dir).map_err(|e| e.to_string())?;
+    let mut rows: Vec<(String, String, bool)> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.path();
+            let is_dir = path.is_dir();
+            let is_dme = !is_dir
+                && path
+                    .extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("dme"));
+            if !is_dir && !is_dme {
+                return None;
+            }
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            Some((name, path.display().to_string(), is_dir))
+        })
+        .collect();
+    rows.sort_by(|a, b| {
+        b.2.cmp(&a.2)
+            .then_with(|| a.0.to_lowercase().cmp(&b.0.to_lowercase()))
+    });
+    Ok(rows)
+}
+
+/// Coalesce bursty `ServerProbe` UI pushes while probes stream in (~100 ms), while flushing
+/// immediately on user-initiated actions or as soon as all in-flight probes finish.
+pub(super) const LAUNCHER_PROBE_PUSH_DEBOUNCE: Duration = Duration::from_millis(100);
+
+/// Minimum interval between `about_to_wait` WebView2 `SendMouseInput(Move)` flushes (250 Hz),
+/// preventing 1 kHz gaming mice from flooding synchronous COM IPC while clicks/wheel/leave
+/// still flush immediately.
+const WEBVIEW_MOVE_FLUSH_INTERVAL: Duration = Duration::from_millis(4);
+
+static CACHE_DELETE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn stage_dir_for_async_delete(dir: &Path) -> Option<PathBuf> {
+    if !dir.exists() {
+        return None;
+    }
+    let parent = dir.parent()?;
+    let name = dir.file_name()?.to_string_lossy();
+    let seq = CACHE_DELETE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let staged = parent.join(format!("{name}.deleting.{pid}.{seq}"));
+    if std::fs::rename(dir, &staged).is_ok() {
+        Some(staged)
+    } else {
+        None
+    }
+}
+
+fn disk_cache_base_dir() -> Option<PathBuf> {
+    dirs::cache_dir()
+        .or_else(|| std::env::var_os("LOCALAPPDATA").map(PathBuf::from))
+        .or_else(|| std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from))
+}
+
+fn sanitize_disk_cache_base_url(base_url: &str) -> String {
+    if let Ok(mut u) = url::Url::parse(base_url.trim()) {
+        let _ = u.set_username("");
+        let _ = u.set_password(None);
+        u.set_query(None);
+        u.set_fragment(None);
+        return u.to_string();
+    }
+    base_url
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(base_url)
+        .trim()
+        .to_ascii_lowercase()
+}
+
+fn disk_cache_server_dir_key(base_url: &str) -> String {
+    let clean = sanitize_disk_cache_base_url(base_url);
+    let digest = ring::digest::digest(&ring::digest::SHA256, clean.as_bytes());
+    let mut hex = String::with_capacity(16);
+    for b in &digest.as_ref()[..8] {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    hex
+}
+
+fn local_asset_cache_root_dirs() -> Vec<PathBuf> {
+    let mut dirs_out = Vec::with_capacity(3);
+    if let Some(base) = disk_cache_base_dir() {
+        dirs_out.push(base.join("dmrun-assets"));
+        dirs_out.push(base.join("dmrun-audio"));
+    }
+    let ui_base = dirs::cache_dir().unwrap_or_else(std::env::temp_dir);
+    dirs_out.push(ui_base.join("dmrun-client").join("asset_cache"));
+    dirs_out
+}
+
+fn local_server_cache_subdirs(base_url: &str) -> Vec<PathBuf> {
+    let Some(base) = disk_cache_base_dir() else {
+        return Vec::new();
+    };
+    let key = disk_cache_server_dir_key(base_url);
+    vec![
+        base.join("dmrun-assets").join(&key),
+        base.join("dmrun-audio").join(&key),
+    ]
+}
+
+fn app_contains_vis_id(app: &App, hit_id: u64, depth: u8) -> bool {
+    if app.vi == Some(hit_id) {
+        return true;
+    }
+    if depth >= 8 {
+        return false;
+    }
+    app.o
+        .as_deref()
+        .is_some_and(|list| list.iter().any(|c| app_contains_vis_id(c, hit_id, depth + 1)))
+        || app
+            .u
+            .as_deref()
+            .is_some_and(|list| list.iter().any(|c| app_contains_vis_id(c, hit_id, depth + 1)))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_drag_ghost_ops_for_hit(
+    view: &DecodedView,
+    map_format: Option<i32>,
+    camera: &CameraFollow,
+    anim: &crate::scene::AnimationState,
+    anim_wt: f64,
+    now_s: f64,
+    now_ms: f64,
+    hit_id: u64,
+    hit_screen: bool,
+) -> Vec<crate::scene::DrawOp> {
+    use crate::scene::flatten::{
+        FlattenAnimCtx, PLANE_MASTER, PlaneHitMode, compute_plane_hit_modes,
+        flatten_atom_animated, flatten_atom_with_side_map_glide, is_secondary_map_screen_loc,
+        parse_screen_positions,
+    };
+    use crate::scene::layer::{SIDE_MAP, infer_side_map, order_grouped_ops};
+
+    let anim_ctx = FlattenAnimCtx {
+        world_time: anim_wt,
+        now_sec: now_s,
+        anim,
+    };
+    let mut ops = Vec::with_capacity(16);
+    let mut maptext = Vec::new();
+    let mut seq: u64 = 1;
+
+    if hit_screen {
+        let cols = 2 * view.rx.max(1) + 1;
+        let rows = 2 * view.ry.max(1) + 1;
+        for scr in &view.screen {
+            if is_secondary_map_screen_loc(&scr.screen_loc) {
+                continue;
+            }
+            if (scr.app.f.unwrap_or(0) & PLANE_MASTER) != 0 {
+                continue;
+            }
+            if scr.id != hit_id && !app_contains_vis_id(&scr.app, hit_id, 0) {
+                continue;
+            }
+            let positions = parse_screen_positions(&scr.screen_loc, cols, rows);
+            for abs in positions {
+                let fake_atom = AtomRow {
+                    id: scr.id,
+                    x: 0,
+                    y: 0,
+                    rank: 2,
+                    name: scr.name.clone(),
+                    app: Arc::clone(&scr.app),
+                    glide: None,
+                    loc: None,
+                    anchor_x: None,
+                    anchor_y: None,
+                    loc_mouse: None,
+                    loc_plane: None,
+                };
+                flatten_atom_animated(
+                    &fake_atom,
+                    &mut ops,
+                    &mut maptext,
+                    &mut seq,
+                    Some(abs),
+                    Some(anim_ctx),
+                );
+            }
+        }
+    } else {
+        let side_map = map_format.map_or_else(|| infer_side_map(view), |mf| mf == SIDE_MAP);
+        let has_glides = side_map && camera.has_active_glides(now_ms);
+        for atom in &view.atoms {
+            if atom.id != hit_id
+                && atom.loc != Some(hit_id)
+                && !app_contains_vis_id(&atom.app, hit_id, 0)
+            {
+                continue;
+            }
+            let glide_y = if has_glides {
+                camera.atom_offset(atom.id, now_ms)[1]
+            } else {
+                0.0
+            };
+            flatten_atom_with_side_map_glide(
+                atom,
+                &mut ops,
+                &mut maptext,
+                &mut seq,
+                None,
+                Some(anim_ctx),
+                side_map,
+                glide_y,
+            );
+        }
+    }
+
+    if ops.is_empty() {
+        return ops;
+    }
+    let plane_modes = compute_plane_hit_modes(view, Some(anim_ctx));
+    if !plane_modes.is_empty() {
+        for op in &mut ops {
+            if let Some(&mode) = plane_modes.get(&op.plane) {
+                match mode {
+                    PlaneHitMode::Transparent => op.mouse_opacity = 0,
+                    PlaneHitMode::OpaqueBoxOnly => {
+                        if op.mouse_opacity == 1 {
+                            op.mouse_opacity = 0;
+                        }
+                    }
+                    PlaneHitMode::Clickable => {}
+                }
+            }
+        }
+    }
+    order_grouped_ops(ops)
+}
+
+fn app_has_animated_dmi(app: &App, assets: &AssetManager, depth: u8) -> bool {
+    if let Some(icon) = app.i.as_deref().filter(|s| !s.is_empty()) {
+        if let Some(sheet) = assets.get_or_request(icon) {
+            let state_name = app.s.as_deref().unwrap_or("");
+            if crate::scene::dmi::lookup_state(&sheet.meta, state_name, false)
+                .is_some_and(|st| st.frames > 1)
+            {
+                return true;
+            }
+        }
+    }
+    if depth >= 8 {
+        return false;
+    }
+    app.o
+        .as_deref()
+        .is_some_and(|list| list.iter().any(|c| app_has_animated_dmi(c, assets, depth + 1)))
+        || app
+            .u
+            .as_deref()
+            .is_some_and(|list| list.iter().any(|c| app_has_animated_dmi(c, assets, depth + 1)))
+}
+
+/// Returns `true` if any sprite in `view` references a loaded multi-frame DMI icon state.
+/// Callers cache this per `(view_rev, assets.revision())` so static-skip pacing stays O(1).
+pub(crate) fn view_has_animated_dmi_sprites(view: &DecodedView, assets: &AssetManager) -> bool {
+    view.atoms
+        .iter()
+        .any(|a| app_has_animated_dmi(&a.app, assets, 0))
+        || view
+            .screen
+            .iter()
+            .any(|s| app_has_animated_dmi(&s.app, assets, 0))
 }
 
 mod cli;
@@ -1931,7 +2224,7 @@ pub struct DmrunApp {
     map_format: Option<i32>,
     pending_font_tx: std::sync::mpsc::Sender<(String, Vec<u8>)>,
     pending_font_rx: std::sync::mpsc::Receiver<(String, Vec<u8>)>,
-    pending_invalidate_all: bool,
+    pending_compositor_invalidate_assets: bool,
     pending_invalidate_paths: Vec<String>,
     pending_skin_maptext_style: Option<String>,
     pending_viewport_config: Option<ViewportConfig>,
@@ -1939,7 +2232,9 @@ pub struct DmrunApp {
     pointer_mods: WebViewModifierKeys,
     key_mods_alt: bool,
     pending_webview_move: Option<(f32, f32, WebViewModifierKeys)>,
+    last_webview_move_flushed_at: Option<Instant>,
     pending_webview_focus: bool,
+    cached_view_animated_dmi: Option<(u64, u64, bool)>,
     pending_ime_action: Option<PendingImeAction>,
     pending_surface_resize: Option<(u32, u32)>,
     live_window_phys_size: Option<(u32, u32)>,
@@ -2247,7 +2542,7 @@ impl DmrunApp {
             map_format: None,
             pending_font_tx,
             pending_font_rx,
-            pending_invalidate_all: false,
+            pending_compositor_invalidate_assets: false,
             pending_invalidate_paths: Vec::new(),
             pending_skin_maptext_style: None,
             pending_viewport_config: None,
@@ -2255,7 +2550,9 @@ impl DmrunApp {
             pointer_mods: WebViewModifierKeys::default(),
             key_mods_alt: false,
             pending_webview_move: None,
+            last_webview_move_flushed_at: None,
             pending_webview_focus: false,
+            cached_view_animated_dmi: None,
             pending_ime_action: None,
             pending_surface_resize: None,
             live_window_phys_size: None,
@@ -2421,8 +2718,11 @@ impl DmrunApp {
     pub fn run(launch_opts: LaunchOptions) -> Result<(), String> {
         // Prepare discrete Vulkan ICD visibility on Linux hybrid-GPU hosts BEFORE spawning
         // any background threads or loading libvulkan.
-        let initial_gpu_pref = AppConfig::load_default().render.gpu_preference;
-        GpuContext::ensure_linux_discrete_vulkan_icd(gpu_name(initial_gpu_pref));
+        #[cfg(target_os = "linux")]
+        {
+            let initial_gpu_pref = AppConfig::load_default().render.gpu_preference;
+            GpuContext::ensure_linux_discrete_vulkan_icd(gpu_name(initial_gpu_pref));
+        }
         #[cfg(all(target_os = "linux", feature = "webview"))]
         {
             let interactive_linux_game_window = launch_opts.is_game_window_mode()
@@ -5231,11 +5531,20 @@ impl DmrunApp {
                 }
             }
             if let Some(host) = state.native_webview.as_mut() {
-                host.set_map_scale(1.0, 1.0);
-                let _ = host.resize(w, h, self.cached_scale_factor);
-                // `host.resize()` already commits DirectComposition once controller is ready.
-                if size_changed && !host.is_ready() {
-                    self.safe_dcomp_commit(host);
+                if let Err(err) = host.resize_with_map_scale(
+                    w,
+                    h,
+                    self.cached_scale_factor,
+                    1.0,
+                    1.0,
+                    size_changed,
+                ) {
+                    if host.take_dcomp_commit_failed() {
+                        tracing::error!(
+                            "DirectComposition Commit failed during bounds sync (scheduling recovery): {err}"
+                        );
+                        self.gpu_recovery.request_recovery(true);
+                    }
                 }
             }
         }
@@ -5243,6 +5552,7 @@ impl DmrunApp {
 
     fn flush_pending_webview_move(&mut self) {
         if let Some((x, y, mods)) = self.pending_webview_move.take() {
+            self.last_webview_move_flushed_at = Some(Instant::now());
             if let Some(host) = self
                 .gpu_state
                 .as_mut()
@@ -5255,8 +5565,24 @@ impl DmrunApp {
         }
     }
 
+    /// Rate-limit `about_to_wait` WebView2 `Move` forwarding to 250 Hz (4 ms) so 1 kHz gaming
+    /// mice do not saturate synchronous COM IPC; returns the next trailing-edge flush deadline
+    /// when a move is deferred so the final cursor position is never dropped.
+    fn flush_pending_webview_move_throttled(&mut self, now: Instant) -> Option<Instant> {
+        self.pending_webview_move?;
+        if let Some(last) = self.last_webview_move_flushed_at {
+            let next_due = last + WEBVIEW_MOVE_FLUSH_INTERVAL;
+            if now < next_due {
+                return Some(next_due);
+            }
+        }
+        self.flush_pending_webview_move();
+        None
+    }
+
     fn flush_pending_webview_move_with_state(&mut self, state: &mut GpuSurfaceState) {
         if let Some((x, y, mods)) = self.pending_webview_move.take() {
+            self.last_webview_move_flushed_at = Some(Instant::now());
             if let Some(host) = state.native_webview.as_mut() {
                 if host.is_visible() {
                     let _ = host.forward_mouse_input(WebViewMouseEventKind::Move, x, y, mods);
@@ -5849,12 +6175,13 @@ impl DmrunApp {
                             bridge.send_server_packet(&serde_json::json!({"t":"chat","text":text}));
                         }
                     }
-                    let dispatched_to_webview = self.ui_bridge.is_none()
-                        && control
+                    if self.ui_bridge.is_none() {
+                        let dispatched_to_webview = control
                             .as_deref()
                             .is_some_and(|ctrl| self.webview.dispatch_window_js(ctrl, &text));
-                    if !dispatched_to_webview {
-                        self.workspace.handle_chat_output(control.as_deref(), &text);
+                        if !dispatched_to_webview {
+                            self.workspace.handle_chat_output(control.as_deref(), &text);
+                        }
                     }
                 }
                 SessionEvent::Browse { options, html } => {
@@ -5932,15 +6259,19 @@ impl DmrunApp {
                     }
                 }
                 SessionEvent::Verbs(list) => {
-                    self.workspace.verbs = list;
+                    if self.ui_bridge.is_none() {
+                        self.workspace.verbs = list;
+                    }
                 }
                 SessionEvent::StatPanels { active, panels } => {
-                    if let Some(act) = active {
-                        if let Some(idx) = panels.iter().position(|p| p.name == act) {
-                            self.workspace.active_stat_panel = idx;
+                    if self.ui_bridge.is_none() {
+                        if let Some(act) = active {
+                            if let Some(idx) = panels.iter().position(|p| p.name == act) {
+                                self.workspace.active_stat_panel = idx;
+                            }
                         }
+                        self.workspace.stat_panels = panels;
                     }
-                    self.workspace.stat_panels = panels;
                 }
                 SessionEvent::Sound(cue) => {
                     self.audio.handle_cue(&cue, &self.config.audio);
@@ -6185,7 +6516,16 @@ impl DmrunApp {
                 }
                 SessionEvent::ReloadAssets { paths, .. } => {
                     if paths.is_empty() {
-                        self.pending_invalidate_all = true;
+                        if let Some(ep) = self.active_endpoint.as_ref() {
+                            let staged: Vec<PathBuf> = local_server_cache_subdirs(&ep.http_base)
+                                .into_iter()
+                                .filter_map(|dir| stage_dir_for_async_delete(&dir))
+                                .collect();
+                            self.spawn_async_delete_dirs(staged);
+                        }
+                        self.assets.invalidate_all();
+                        self.pending_compositor_invalidate_assets = true;
+                        self.pending_invalidate_paths.clear();
                     } else {
                         self.pending_invalidate_paths.extend(paths.clone());
                     }
@@ -6252,13 +6592,34 @@ impl DmrunApp {
         });
     }
 
+    fn spawn_async_delete_dirs(&self, dirs: Vec<PathBuf>) {
+        if dirs.is_empty() {
+            return;
+        }
+        self.rt.spawn_blocking(move || {
+            for dir in dirs {
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+        });
+    }
+
     pub(super) fn clear_local_asset_caches(&mut self) {
+        // O(1) rename cache roots aside on the main thread before clearing in-memory caches,
+        // then delete the renamed `*.deleting.*` trees asynchronously off the UI thread.
+        let mut staged = Vec::new();
+        for dir in local_asset_cache_root_dirs() {
+            if let Some(renamed) = stage_dir_for_async_delete(&dir) {
+                let _ = std::fs::create_dir_all(&dir);
+                staged.push(renamed);
+            }
+        }
         self.assets.clear_all_caches();
         self.audio.clear_all_caches();
         if let Some(bridge) = self.ui_bridge.as_ref() {
             bridge.clear_all_disk_cache();
         }
-        self.pending_invalidate_all = true;
+        self.spawn_async_delete_dirs(staged);
+        self.pending_compositor_invalidate_assets = true;
         self.pending_invalidate_paths.clear();
         if let Some(ep) = self.active_endpoint.clone() {
             self.spawn_rsc_manifest_sync(ep, true);
@@ -6348,10 +6709,9 @@ impl DmrunApp {
             compositor.set_viewport_config(cfg);
         }
         compositor.set_map_format(self.map_format);
-        if self.pending_invalidate_all {
-            self.pending_invalidate_all = false;
+        if self.pending_compositor_invalidate_assets {
+            self.pending_compositor_invalidate_assets = false;
             self.pending_invalidate_paths.clear();
-            self.assets.invalidate_all();
             compositor.invalidate_assets();
         } else if !self.pending_invalidate_paths.is_empty() {
             let paths = std::mem::take(&mut self.pending_invalidate_paths);
@@ -6427,8 +6787,8 @@ impl DmrunApp {
         now_ms: f64,
         now_s: f64,
         time_ds: f64,
-    ) {
-        self.drain_ui_bridge_events_inner(compositor, None, None, now_ms, now_s, time_ds);
+    ) -> bool {
+        self.drain_ui_bridge_events_inner(compositor, None, None, now_ms, now_s, time_ds)
     }
 
     #[cfg(all(target_os = "linux", feature = "webview"))]
@@ -6439,7 +6799,7 @@ impl DmrunApp {
         now_ms: f64,
         now_s: f64,
         time_ds: f64,
-    ) {
+    ) -> bool {
         self.drain_ui_bridge_events_inner(
             None,
             Some(viewport_cfg),
@@ -6447,7 +6807,7 @@ impl DmrunApp {
             now_ms,
             now_s,
             time_ds,
-        );
+        )
     }
 
     fn drain_ui_bridge_events_inner(
@@ -6458,15 +6818,17 @@ impl DmrunApp {
         now_ms: f64,
         now_s: f64,
         time_ds: f64,
-    ) {
+    ) -> bool {
         let events = match self.ui_bridge.as_mut() {
             Some(b) => coalesce_ui_bridge_events(b.poll_events()),
-            None => return,
+            None => return false,
         };
+        let mut visual_dirty = false;
         let mut ws_actions: Vec<WorkspaceAction> = Vec::new();
         for ev in events {
             match ev {
                 UiBridgeEvent::ShellReady => {
+                    visual_dirty = true;
                     let is_reload = self.shell_ready_count > 0 || self.shell_rehydrate_needed;
                     self.shell_ready_count = self.shell_ready_count.saturating_add(1);
                     self.shell_rehydrate_needed = false;
@@ -6574,6 +6936,7 @@ impl DmrunApp {
                     phys_w,
                     phys_h,
                 } => {
+                    visual_dirty = true;
                     self.stage_rect = Some(StageRectInfo {
                         x,
                         y,
@@ -6615,6 +6978,11 @@ impl DmrunApp {
                     focused,
                     restore_ime,
                 } => {
+                    let had_active_ghost = self
+                        .stage_pointer
+                        .drag_ghost
+                        .as_ref()
+                        .is_some_and(|g| g.is_active());
                     if focused {
                         self.pending_ime_action = Some(PendingImeAction::SwitchAlphanumeric);
                     } else {
@@ -6627,6 +6995,15 @@ impl DmrunApp {
                         }
                         self.workspace.release_all_keys(&mut ws_actions);
                         self.stage_pointer.cancel_active_button(&mut ws_actions);
+                    }
+                    if had_active_ghost
+                        && !self
+                            .stage_pointer
+                            .drag_ghost
+                            .as_ref()
+                            .is_some_and(|g| g.is_active())
+                    {
+                        visual_dirty = true;
                     }
                 }
                 UiBridgeEvent::MapPointer {
@@ -6641,6 +7018,12 @@ impl DmrunApp {
                     ctrl,
                     alt,
                 } => {
+                    let had_active_ghost = self
+                        .stage_pointer
+                        .drag_ghost
+                        .as_ref()
+                        .is_some_and(|g| g.is_active());
+                    let prev_swapchain_dirty = self.swapchain_dirty;
                     if let Some(comp) = compositor.as_deref() {
                         self.handle_stage_pointer_with_anim(
                             comp.viewport_config(),
@@ -6679,6 +7062,17 @@ impl DmrunApp {
                             time_ds,
                             &mut ws_actions,
                         );
+                    }
+                    let now_active_ghost = self
+                        .stage_pointer
+                        .drag_ghost
+                        .as_ref()
+                        .is_some_and(|g| g.is_active());
+                    if had_active_ghost
+                        || now_active_ghost
+                        || (!prev_swapchain_dirty && self.swapchain_dirty)
+                    {
+                        visual_dirty = true;
                     }
                 }
                 UiBridgeEvent::SubmapMouse {
@@ -6871,6 +7265,7 @@ impl DmrunApp {
                     if !self.replay.status.is_null() {
                         if kind == "down" {
                             self.replay_camera_key(&byond_key);
+                            visual_dirty = true;
                         }
                         continue;
                     }
@@ -6879,7 +7274,15 @@ impl DmrunApp {
                             && (byond_key.eq_ignore_ascii_case("Escape")
                                 || byond_key.eq_ignore_ascii_case("Esc"))
                         {
+                            let had_active_ghost = self
+                                .stage_pointer
+                                .drag_ghost
+                                .as_ref()
+                                .is_some_and(|g| g.is_active());
                             self.stage_pointer.cancel_active_button(&mut ws_actions);
+                            if had_active_ghost {
+                                visual_dirty = true;
+                            }
                         }
                         if !repeat {
                             match should_intercept_app_hotkey(
@@ -6891,6 +7294,7 @@ impl DmrunApp {
                             ) {
                                 Some("fullscreen") => {
                                     self.pending_fullscreen_toggle = true;
+                                    visual_dirty = true;
                                     continue;
                                 }
                                 Some("toggle_gi") => {
@@ -6899,6 +7303,7 @@ impl DmrunApp {
                                         cfg.render.radiance_cascades = next_gi;
                                     });
                                     self.push_settings_state();
+                                    visual_dirty = true;
                                     continue;
                                 }
                                 _ => {}
@@ -6923,6 +7328,7 @@ impl DmrunApp {
                     ws_actions.push(WorkspaceAction::SendPacket(ClientPacket::command(text)));
                 }
                 UiBridgeEvent::WinsetSync { control, params } => {
+                    visual_dirty = true;
                     self.workspace.handle_winset(&control, &params);
                     self.pending_viewport_config = Some(self.effective_viewport_config());
                     if let Some(css) = self.workspace.map_text_style() {
@@ -6986,7 +7392,23 @@ impl DmrunApp {
                         Self::open_url_in_os_browser(trimmed);
                     }
                 }
-                UiBridgeEvent::NativeAction { action, payload } => match action.as_str() {
+                UiBridgeEvent::NativeAction { action, payload } => {
+                    if !matches!(
+                        action.as_str(),
+                        "studio_draft_dirty"
+                            | "popout_window_show"
+                            | "popout_window_hide"
+                            | "popout_window_bounds"
+                            | "popout_window_title"
+                            | "popout_window_focus"
+                            | "popout_window_drag"
+                            | "popout_window_resize"
+                            | "popout_window_close"
+                            | "popout_window_close_all"
+                    ) {
+                        visual_dirty = true;
+                    }
+                    match action.as_str() {
                     "list_local_replays"
                     | "open_replay_file"
                     | "open_replays_dir"
@@ -7161,7 +7583,8 @@ impl DmrunApp {
                     other => {
                         let _ = self.handle_launcher_native_action(other, &payload);
                     }
-                },
+                }
+                }
             }
         }
 
@@ -7192,10 +7615,12 @@ impl DmrunApp {
 
         if self.pending_reconnect {
             self.pending_reconnect = false;
+            visual_dirty = true;
             if let Some((ep, player, token, title)) = self.last_connect_params.clone() {
                 self.connect(ep, player, token, title);
             }
         }
+        visual_dirty
     }
 
     /// Forward any `.winset` and `.output` mutations emitted by local `.dmf` key macros
@@ -7555,45 +7980,54 @@ impl DmrunApp {
                 }
                 if button == 0 && self.config.render.drag_ghost && !self.has_custom_map_cursor {
                     if let (Some(h), Some(view)) = (hit.as_ref(), self.current_view.as_ref()) {
-                        let ops = self.hit_test_cache.get_ops(
-                            view,
-                            self.view_rev,
-                            anim,
-                            anim_wt,
-                            now_s,
-                        );
-                        let tile = TILE_LOGICAL.get();
-                        let cam_off = self.camera.camera_offset(now_ms);
-                        let cam_x = cam_off.x.get();
-                        let cam_y = cam_off.y.get();
-                        let origin_x = self.camera.cx - self.camera.rx;
-                        let origin_y = self.camera.cy - self.camera.ry;
-                        let has_atom_glides = self.camera.has_active_glides(now_ms);
-                        self.stage_pointer.drag_ghost =
-                            crate::scene::flatten::DragGhostState::capture_from_ops(
+                        // Gate on `can_preview_drag` FIRST (O(1) exit on turfs / non-draggable
+                        // hits) and flatten ONLY the matched atom/screen row instead of calling
+                        // `hit_test_cache.get_ops(...)` across all 1,000-3,000+ viewport atoms!
+                        if crate::scene::flatten::can_preview_drag(view, h.id, h.screen, 1) {
+                            let ops = build_drag_ghost_ops_for_hit(
                                 view,
-                                ops,
+                                self.map_format,
+                                &self.camera,
+                                anim,
+                                anim_wt,
+                                now_s,
+                                now_ms,
                                 h.id,
                                 h.screen,
-                                h.plane,
-                                h.layer,
-                                [point.x.get(), point.y.get()],
-                                |op| {
-                                    if let Some([ax, ay]) = op.abs {
-                                        [ax + op.px, ay + op.py]
-                                    } else {
-                                        let [gx, gy] = if has_atom_glides {
-                                            self.camera.atom_offset(op.id, now_ms)
-                                        } else {
-                                            [0.0, 0.0]
-                                        };
-                                        [
-                                            ((op.tx - origin_x) as f32) * tile + op.px + gx - cam_x,
-                                            ((op.ty - origin_y) as f32) * tile + op.py + gy - cam_y,
-                                        ]
-                                    }
-                                },
                             );
+                            let tile = TILE_LOGICAL.get();
+                            let cam_off = self.camera.camera_offset(now_ms);
+                            let cam_x = cam_off.x.get();
+                            let cam_y = cam_off.y.get();
+                            let origin_x = self.camera.cx - self.camera.rx;
+                            let origin_y = self.camera.cy - self.camera.ry;
+                            let has_atom_glides = self.camera.has_active_glides(now_ms);
+                            self.stage_pointer.drag_ghost =
+                                crate::scene::flatten::DragGhostState::capture_from_ops(
+                                    view,
+                                    &ops,
+                                    h.id,
+                                    h.screen,
+                                    h.plane,
+                                    h.layer,
+                                    [point.x.get(), point.y.get()],
+                                    |op| {
+                                        if let Some([ax, ay]) = op.abs {
+                                            [ax + op.px, ay + op.py]
+                                        } else {
+                                            let [gx, gy] = if has_atom_glides {
+                                                self.camera.atom_offset(op.id, now_ms)
+                                            } else {
+                                                [0.0, 0.0]
+                                            };
+                                            [
+                                                ((op.tx - origin_x) as f32) * tile + op.px + gx - cam_x,
+                                                ((op.ty - origin_y) as f32) * tile + op.py + gy - cam_y,
+                                            ]
+                                        }
+                                    },
+                                );
+                        }
                     }
                 }
                 let down_hit_is_actor = hit.as_ref().is_some_and(|h| {
@@ -8117,10 +8551,21 @@ impl DmrunApp {
                         }
                     }
                     if let Some(host) = state.native_webview.as_mut() {
-                        host.set_map_scale(1.0, 1.0);
-                        let _ = host.resize(w, h, self.cached_scale_factor);
-                        if size_changed && !host.is_ready() && !self.safe_dcomp_commit(host) {
-                            return;
+                        if let Err(err) = host.resize_with_map_scale(
+                            w,
+                            h,
+                            self.cached_scale_factor,
+                            1.0,
+                            1.0,
+                            size_changed,
+                        ) {
+                            if host.take_dcomp_commit_failed() {
+                                tracing::error!(
+                                    "DirectComposition Commit failed (scheduling recovery): {err}"
+                                );
+                                self.gpu_recovery.request_recovery(true);
+                                return;
+                            }
                         }
                     }
                 }
@@ -8141,8 +8586,14 @@ impl DmrunApp {
                     if let Some(host) = state.native_webview.as_mut() {
                         let sx = (w as f32) / (cur_surf.0.max(1) as f32);
                         let sy = (h as f32) / (cur_surf.1.max(1) as f32);
-                        host.set_map_scale(sx, sy);
-                        let _ = host.resize(w, h, self.cached_scale_factor);
+                        let _ = host.resize_with_map_scale(
+                            w,
+                            h,
+                            self.cached_scale_factor,
+                            sx,
+                            sy,
+                            false,
+                        );
                     }
                     self.swapchain_dirty = true;
                     self.static_present_count = 0;
@@ -8159,10 +8610,21 @@ impl DmrunApp {
                         self.static_present_count = 0;
                     }
                     if let Some(host) = state.native_webview.as_mut() {
-                        host.set_map_scale(1.0, 1.0);
-                        let _ = host.resize(w, h, self.cached_scale_factor);
-                        if size_changed && !host.is_ready() && !self.safe_dcomp_commit(host) {
-                            return;
+                        if let Err(err) = host.resize_with_map_scale(
+                            w,
+                            h,
+                            self.cached_scale_factor,
+                            1.0,
+                            1.0,
+                            size_changed,
+                        ) {
+                            if host.take_dcomp_commit_failed() {
+                                tracing::error!(
+                                    "DirectComposition Commit failed (scheduling recovery): {err}"
+                                );
+                                self.gpu_recovery.request_recovery(true);
+                                return;
+                            }
                         }
                     }
                 }
@@ -8178,7 +8640,7 @@ impl DmrunApp {
                 return;
             }
             if let Some(host) = state.native_webview.as_ref() {
-                host.set_map_scale(1.0, 1.0);
+                host.set_map_scale_without_commit(1.0, 1.0);
                 if !self.safe_dcomp_commit(host) {
                     return;
                 }
@@ -8756,6 +9218,33 @@ impl DmrunApp {
                 && !self.swapchain_dirty
                 && self.static_present_count >= 2
             {
+                let has_time_driven_anim = self.assets.in_flight_count() > 0
+                    || self.current_view.as_deref().is_some_and(|view| {
+                        let wt = comp.anim().world_time_at(now_ms, time_ds);
+                        comp.anim().has_active_animations_at(view, wt, Some(now_s))
+                            || {
+                                let ar = self.assets.revision();
+                                if let Some((vr, cached_ar, has_anim)) =
+                                    self.cached_view_animated_dmi
+                                {
+                                    if vr == self.view_rev && cached_ar == ar {
+                                        has_anim
+                                    } else {
+                                        let has_anim =
+                                            view_has_animated_dmi_sprites(view, &self.assets);
+                                        self.cached_view_animated_dmi =
+                                            Some((self.view_rev, ar, has_anim));
+                                        has_anim
+                                    }
+                                } else {
+                                    let has_anim =
+                                        view_has_animated_dmi_sprites(view, &self.assets);
+                                    self.cached_view_animated_dmi =
+                                        Some((self.view_rev, ar, has_anim));
+                                    has_anim
+                                }
+                            }
+                    });
                 self.maybe_reveal_initial_window(state);
 
                 if state.pending_gpu_frames.load(Ordering::Acquire) > 0
@@ -8764,21 +9253,23 @@ impl DmrunApp {
                     state.gpu.device.poll(wgpu::Maintain::Poll);
                 }
                 self.last_rendered_at = Some(frame_start);
-                // Keep static-skip wakeup aligned to `frame_start` (and target FPS interval)
-                // instead of `Instant::now() + 16ms`, avoiding Win32 timer drift to ~47 FPS.
-                // On software/WARP adapters, stay at >= 33 ms (~30 Hz) so idle/lobby static
-                // scenes do not spin multi-core software threads.
-                let static_interval = if is_software_gpu {
-                    target_frame_interval
-                        .unwrap_or(Duration::from_millis(33))
-                        .max(Duration::from_millis(33))
+                // Enforce >= 16 ms static-skip sleep even when `max_fps` is 144/240 (and >= 50 ms
+                // when the scene has zero animated DMIs, animate tracks, or in-flight fetches),
+                // avoiding 144-240 Hz idle spin while waking immediately on new views or edits.
+                let static_floor = if !has_time_driven_anim {
+                    Duration::from_millis(50)
+                } else if is_software_gpu {
+                    Duration::from_millis(33)
                 } else {
-                    target_frame_interval
-                        .unwrap_or(Duration::from_millis(16))
-                        .min(Duration::from_millis(16))
+                    Duration::from_millis(16)
                 };
+                let static_interval = target_frame_interval
+                    .unwrap_or(static_floor)
+                    .max(static_floor);
                 let next_due = scheduled_next_deadline
-                    .unwrap_or(frame_start + static_interval)
+                    .map_or(frame_start + static_interval, |d| {
+                        d.max(frame_start + static_interval)
+                    })
                     .max(Instant::now() + Duration::from_millis(4));
                 self.next_redraw_at = Some(next_due);
                 return;
@@ -8805,7 +9296,7 @@ impl DmrunApp {
                     }
                     if self.safe_configure_surface(state) {
                         if let Some(host) = state.native_webview.as_ref() {
-                            host.set_map_scale(1.0, 1.0);
+                            host.set_map_scale_without_commit(1.0, 1.0);
                             self.safe_dcomp_commit(host);
                         }
                     }
@@ -9829,10 +10320,9 @@ impl ApplicationHandler<AppWakeup> for DmrunApp {
                 let now_s = (now - self.start_instant).as_secs_f64();
                 let now_ms = now_s * 1000.0;
                 let time_ds = self.current_time_ds(now_ms, now_s);
-                let mut should_wake_render =
-                    self.next_redraw_at.is_none() || self.static_present_count > 0;
+                let mut should_wake_render = self.next_redraw_at.is_none();
                 if let Some(mut state) = self.gpu_state.take() {
-                    self.drain_ui_bridge_events(
+                    let ui_visual_dirty = self.drain_ui_bridge_events(
                         state.compositor.as_mut(),
                         now_ms,
                         now_s,
@@ -9855,12 +10345,19 @@ impl ApplicationHandler<AppWakeup> for DmrunApp {
                     // and miss the live LMB hold.
                     self.execute_pending_window_drag(&mut state);
                     self.flush_pending_popout_commands(&mut state);
-                    if self.pending_window_drag
+                    if ui_visual_dirty
+                        || self.swapchain_dirty
+                        || self.pending_window_drag
                         || self.pending_window_resize.is_some()
                         || !self.pending_popout_commands.is_empty()
                         || self.pending_window_minimize
                         || self.pending_window_toggle_maximize
                         || self.pending_fullscreen_toggle
+                        || self.pending_quit
+                        || self.pending_open_launcher
+                        || self.pending_vsync_reconfigure
+                        || self.pending_surface_resize.is_some()
+                        || self.pending_initial_reveal.is_some()
                     {
                         should_wake_render = true;
                     }
@@ -9869,12 +10366,16 @@ impl ApplicationHandler<AppWakeup> for DmrunApp {
                     }
                     self.gpu_state = Some(state);
                 } else {
-                    self.drain_ui_bridge_events(None, now_ms, now_s, time_ds);
-                    if self.pending_window_drag
+                    let ui_visual_dirty = self.drain_ui_bridge_events(None, now_ms, now_s, time_ds);
+                    if ui_visual_dirty
+                        || self.swapchain_dirty
+                        || self.pending_window_drag
                         || self.pending_window_resize.is_some()
                         || self.pending_window_minimize
                         || self.pending_window_toggle_maximize
                         || self.pending_fullscreen_toggle
+                        || self.pending_quit
+                        || self.pending_open_launcher
                     {
                         should_wake_render = true;
                     }
@@ -10723,7 +11224,8 @@ impl ApplicationHandler<AppWakeup> for DmrunApp {
         if self.quitting {
             return;
         }
-        self.flush_pending_webview_move();
+        let now = Instant::now();
+        let pending_move_due = self.flush_pending_webview_move_throttled(now);
         self.flush_pending_webview_focus();
         if self.launch_opts.benchmark_frames.is_some() {
             event_loop.set_control_flow(ControlFlow::Poll);
@@ -10738,13 +11240,14 @@ impl ApplicationHandler<AppWakeup> for DmrunApp {
         if self.pending_initial_reveal.is_some() {
             self.render_frame(event_loop);
             if !self.quitting {
-                event_loop.set_control_flow(ControlFlow::WaitUntil(
-                    Instant::now() + Duration::from_millis(16),
-                ));
+                let mut wait_until = Instant::now() + Duration::from_millis(16);
+                if let Some(move_due) = pending_move_due {
+                    wait_until = wait_until.min(move_due);
+                }
+                event_loop.set_control_flow(ControlFlow::WaitUntil(wait_until));
             }
             return;
         }
-        let now = Instant::now();
         let mut due = self.next_redraw_at.unwrap_or(now);
         if let Some(rem) = self.swapchain_resize_debouncer.remaining(now) {
             let settle_due = now + rem;
@@ -10784,9 +11287,17 @@ impl ApplicationHandler<AppWakeup> for DmrunApp {
             } else {
                 Duration::from_millis(8)
             };
-            event_loop.set_control_flow(ControlFlow::WaitUntil(now + wakeup));
+            let mut wait_until = now + wakeup;
+            if let Some(move_due) = pending_move_due {
+                wait_until = wait_until.min(move_due);
+            }
+            event_loop.set_control_flow(ControlFlow::WaitUntil(wait_until));
         } else {
-            event_loop.set_control_flow(ControlFlow::WaitUntil(due));
+            let mut wait_until = due;
+            if let Some(move_due) = pending_move_due {
+                wait_until = wait_until.min(move_due);
+            }
+            event_loop.set_control_flow(ControlFlow::WaitUntil(wait_until));
         }
     }
 }
@@ -17105,5 +17616,238 @@ mod tests {
         if let Some(bridge) = app.ui_bridge.take() {
             bridge.shutdown();
         }
+    }
+
+    #[test]
+    fn single_target_drag_ghost_flattens_only_matched_atom_and_skips_turfs() {
+        let mut view = DecodedView {
+            is_delta: false,
+            ack_seq: None,
+            sight_solid_opaque: None,
+            visible_lights: None,
+            eye_step_frac: None,
+            mob_id: Some(42),
+            eye_id: Some(42),
+            eye_step: None,
+            eye_pixel: [0.0, 0.0],
+            client_anim: None,
+            eye_glide: None,
+            eye_mount: None,
+            sight_shade: None,
+            sight_opaque: None,
+            sight_turf_opaque: None,
+            sight_flags: 0,
+            cx: 10,
+            cy: 10,
+            cz: Some(1),
+            rx: 7,
+            ry: 7,
+            wt: Some(0.0),
+            tl: 0.5,
+            pipeline: true,
+            atoms: Vec::new(),
+            screen: Vec::new(),
+        };
+        for i in 0..50u64 {
+            view.atoms.push(AtomRow {
+                id: 100 + i,
+                x: 10 + (i as i32 % 5) - 2,
+                y: 10 + (i as i32 / 5) - 2,
+                rank: 0, // turf
+                name: Arc::from("floor"),
+                app: Arc::new(App {
+                    i: Some("icons/turf/floors.dmi".into()),
+                    s: Some("floor".into()),
+                    m: Some(1),
+                    dp: Some(0),
+                    ..Default::default()
+                }),
+                glide: None,
+                loc: None,
+                anchor_x: None,
+                anchor_y: None,
+                loc_mouse: None,
+                loc_plane: None,
+            });
+        }
+        view.atoms.push(AtomRow {
+            id: 42,
+            x: 10,
+            y: 10,
+            rank: 2,
+            name: Arc::from("mob"),
+            app: Arc::new(App {
+                i: Some("icons/mob/human.dmi".into()),
+                s: Some("human".into()),
+                m: Some(1),
+                dp: Some(1),
+                ..Default::default()
+            }),
+            glide: None,
+            loc: None,
+            anchor_x: None,
+            anchor_y: None,
+            loc_mouse: None,
+            loc_plane: None,
+        });
+
+        let cam = CameraFollow::new(true);
+        let anim = crate::scene::AnimationState::default();
+        // Turf is rejected upfront by `can_preview_drag`.
+        assert!(!crate::scene::flatten::can_preview_drag(&view, 100, false, 1));
+        // Draggable mob flattens ONLY its own ops, never the 50 background turfs.
+        assert!(crate::scene::flatten::can_preview_drag(&view, 42, false, 1));
+        let ops = build_drag_ghost_ops_for_hit(&view, None, &cam, &anim, 0.0, 0.0, 0.0, 42, false);
+        assert_eq!(ops.len(), 1);
+        assert_eq!(ops[0].id, 42);
+        let ghost = crate::scene::flatten::DragGhostState::capture_from_ops(
+            &view,
+            &ops,
+            42,
+            false,
+            0,
+            4.0,
+            [240.0, 240.0],
+            |_| [224.0, 224.0],
+        );
+        assert!(ghost.is_some());
+    }
+
+    #[test]
+    fn ui_bridge_bare_map_pointer_move_does_not_dirty_visual_state_without_drag_ghost() {
+        use futures_util::SinkExt;
+        use tokio_tungstenite::tungstenite::Message;
+
+        let mut app = DmrunApp::new(LaunchOptions {
+            headless_gpu: true,
+            ..Default::default()
+        })
+        .expect("init app");
+        app.screen = AppScreen::Workspace;
+        let ws_url = app.start_ui_bridge_if_needed().expect("bridge").ws_url();
+
+        let rt = app.rt.handle().clone();
+        rt.block_on(async {
+            let (mut ws, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
+            ws.send(Message::Text(
+                r#"{"t":"map_pointer","kind":"move","x":120,"y":120,"button":0,"buttons":0,"deltaX":0,"deltaY":0,"shift":false,"ctrl":false,"alt":false}"#
+                    .into(),
+            ))
+            .await
+            .unwrap();
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            let dirty_move = app.drain_ui_bridge_events(None, 25.0, 0.025, 0.25);
+            assert!(
+                !dirty_move,
+                "bare map_pointer move over static scene without drag ghost must not wake GPU rendering"
+            );
+
+            ws.send(Message::Text(
+                r#"{"t":"stage_rect","x":0,"y":36,"w":800,"h":600,"dpr":1,"vw":1280,"vh":720,"physX":0,"physY":36,"physW":800,"physH":600}"#
+                    .into(),
+            ))
+            .await
+            .unwrap();
+            let mut dirty_stage = false;
+            for _ in 0..30 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                if app.drain_ui_bridge_events(None, 35.0, 0.035, 0.35) {
+                    dirty_stage = true;
+                    break;
+                }
+            }
+            assert!(dirty_stage, "stage_rect update must dirty visual state");
+
+            let _ = ws.close(None).await;
+        });
+        if let Some(bridge) = app.ui_bridge.take() {
+            bridge.shutdown();
+        }
+    }
+
+    #[test]
+    fn webview_move_flush_throttles_to_4ms_and_delivers_trailing_edge() {
+        let mut app = DmrunApp::new(LaunchOptions {
+            headless_gpu: true,
+            ..Default::default()
+        })
+        .expect("init app");
+        let t0 = Instant::now();
+        app.pending_webview_move = Some((10.0, 20.0, WebViewModifierKeys::default()));
+        assert_eq!(app.flush_pending_webview_move_throttled(t0), None);
+        assert!(app.pending_webview_move.is_none());
+
+        // Second move 1 ms later is deferred until `last + 4 ms` so 1 kHz mice coalesce.
+        let last = app.last_webview_move_flushed_at.expect("recorded flush");
+        app.pending_webview_move = Some((12.0, 22.0, WebViewModifierKeys::default()));
+        let due = app.flush_pending_webview_move_throttled(last + Duration::from_millis(1));
+        assert!(due.is_some());
+        assert!(app.pending_webview_move.is_some());
+
+        // Once 4 ms elapses, the trailing move flushes cleanly.
+        assert_eq!(
+            app.flush_pending_webview_move_throttled(last + WEBVIEW_MOVE_FLUSH_INTERVAL),
+            None
+        );
+        assert!(app.pending_webview_move.is_none());
+    }
+
+    #[test]
+    fn stage_dir_for_async_delete_renames_directory_and_tracks_probe_in_flight() {
+        let tmp_base = std::env::temp_dir().join(format!(
+            "dmrun_async_del_test_{}_{}",
+            std::process::id(),
+            CACHE_DELETE_SEQ.load(Ordering::Relaxed)
+        ));
+        let target = tmp_base.join("cache_root");
+        std::fs::create_dir_all(&target).expect("create temp dir");
+        std::fs::write(target.join("sample.bin"), b"abc").expect("write sample");
+
+        let staged = stage_dir_for_async_delete(&target).expect("staged rename");
+        assert!(!target.exists());
+        assert!(staged.join("sample.bin").is_file());
+        assert!(
+            staged
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("cache_root.deleting.")
+        );
+        assert!(stage_dir_for_async_delete(&target).is_none());
+        let _ = std::fs::remove_dir_all(&tmp_base);
+
+        // Launcher probe slot in-flight tracking ignores stale request completions.
+        let mut st = WebLauncherState::new();
+        assert!(!st.has_in_flight_probes());
+        let req1 = st.begin_probe("https://example.test");
+        assert!(st.has_in_flight_probes());
+        let req2 = st.begin_probe("https://example.test");
+        assert_ne!(req1, req2);
+        st.finish_probe(
+            "https://example.test".into(),
+            req1,
+            WebServerProbe {
+                online: false,
+                rtt_ms: None,
+                error: Some("stale".into()),
+                status: None,
+                auth_config: None,
+                byond: None,
+            },
+        );
+        assert!(st.has_in_flight_probes(), "stale req1 must not clear req2");
+        st.finish_probe(
+            "https://example.test".into(),
+            req2,
+            WebServerProbe {
+                online: true,
+                rtt_ms: Some(12.0),
+                error: None,
+                status: None,
+                auth_config: None,
+                byond: None,
+            },
+        );
+        assert!(!st.has_in_flight_probes());
     }
 }

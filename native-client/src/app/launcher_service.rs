@@ -10,7 +10,8 @@ impl DmrunApp {
             .web_launcher
             .ensure_local_identity(self.is_automated_run());
         let dir = self.web_launcher.local_dir.clone();
-        self.web_launcher.scan_dir(dir);
+        self.scan_local_dir_async(dir);
+        self.probe_studio_env_async(false);
         if !self.is_automated_run() {
             self.refresh_directory_async(None);
             self.refresh_hub_auth_config_async();
@@ -20,6 +21,41 @@ impl DmrunApp {
             }
         }
         self.web_launcher.dirty = true;
+    }
+
+    pub(super) fn probe_studio_env_async(&mut self, force: bool) {
+        if self.web_launcher.studio_env_probe_in_flight {
+            return;
+        }
+        if !force
+            && self.web_launcher.studio_availability.is_some()
+            && self.web_launcher.vscode_ext_path.is_some()
+        {
+            return;
+        }
+        self.web_launcher.studio_env_probe_in_flight = true;
+        let tx = self.web_launcher.bg_tx.clone();
+        self.rt.spawn_blocking(move || {
+            let availability = probe_studio_availability();
+            let vscode_ext_path =
+                discover_vscode_extension_path().map(|p| p.display().to_string());
+            let _ = tx.send(WebLauncherBgMsg::StudioEnvProbed {
+                availability,
+                vscode_ext_path,
+            });
+        });
+    }
+
+    pub(super) fn scan_local_dir_async(&mut self, dir: PathBuf) {
+        self.web_launcher.local_dir_scan_seq =
+            self.web_launcher.local_dir_scan_seq.wrapping_add(1);
+        let seq = self.web_launcher.local_dir_scan_seq;
+        self.web_launcher.local_dir = dir.clone();
+        let tx = self.web_launcher.bg_tx.clone();
+        self.rt.spawn_blocking(move || {
+            let result = scan_dir_entries(&dir);
+            let _ = tx.send(WebLauncherBgMsg::LocalDirScanned { seq, dir, result });
+        });
     }
 
     pub(super) fn refresh_hub_auth_config_async(&mut self) {
@@ -136,6 +172,7 @@ impl DmrunApp {
     }
 
     pub(super) fn refresh_studio_async(&mut self, remote: bool) {
+        self.probe_studio_env_async(false);
         self.web_launcher.detected_workspaces = detect_local_workspaces();
         if self.config.studio_workspace.trim().is_empty() {
             if let Some(first) = self.web_launcher.detected_workspaces.first() {
@@ -181,6 +218,11 @@ impl DmrunApp {
     }
 
     pub(super) fn push_launcher_state(&mut self) {
+        if self.web_launcher.studio_availability.is_none()
+            || self.web_launcher.vscode_ext_path.is_none()
+        {
+            self.probe_studio_env_async(false);
+        }
         let Some(bridge) = self.ui_bridge.as_ref() else {
             return;
         };
@@ -383,7 +425,16 @@ impl DmrunApp {
             })
         });
 
-        let studio_avail = probe_studio_availability();
+        let studio_avail = self
+            .web_launcher
+            .studio_availability
+            .clone()
+            .unwrap_or_default();
+        let vscode_ext_path = self
+            .web_launcher
+            .vscode_ext_path
+            .as_ref()
+            .and_then(|opt| opt.clone());
         let detected_ws: Vec<serde_json::Value> = self
             .web_launcher
             .detected_workspaces
@@ -468,7 +519,7 @@ impl DmrunApp {
                 "studioDistAvailable": studio_avail.web_ready,
                 "webDir": studio_avail.web_dir,
                 "availabilityMessage": studio_avail.friendly_error(is_zh),
-                "vscodeExtPath": discover_vscode_extension_path().map(|p| p.display().to_string()),
+                "vscodeExtPath": vscode_ext_path,
                 "fleet": {
                     "remote": self.web_launcher.studio_remote_mode,
                     "loading": self.web_launcher.studio_fleet_loading,
@@ -499,10 +550,14 @@ impl DmrunApp {
         }
         bridge.send_launcher_state(&payload);
         self.web_launcher.dirty = false;
+        self.web_launcher.last_state_push_at = Some(Instant::now());
+        self.web_launcher.pending_probe_flush_at = None;
     }
 
     pub(super) fn poll_web_launcher_bg(&mut self) {
+        let was_dirty_before = self.web_launcher.dirty;
         self.web_launcher.poll_running_dme();
+        let mut saw_immediate_dirty = !was_dirty_before && self.web_launcher.dirty;
 
         if let Some(quit_at) = self.updater_quit_at {
             if Instant::now() >= quit_at {
@@ -728,6 +783,7 @@ impl DmrunApp {
                 }
             }
             self.web_launcher.dirty = true;
+            saw_immediate_dirty = true;
         }
 
         while let Ok(msg) = self.web_launcher.bg_rx.try_recv() {
@@ -735,6 +791,7 @@ impl DmrunApp {
             match msg {
                 WebLauncherBgMsg::Directory { request, result } => {
                     self.web_launcher.finish_directory_refresh(request, result);
+                    saw_immediate_dirty = true;
                 }
                 WebLauncherBgMsg::ServerProbe {
                     request,
@@ -1014,6 +1071,7 @@ impl DmrunApp {
                         if self.web_launcher.hub_external_providers != cfg.external_providers {
                             self.web_launcher.hub_external_providers = cfg.external_providers;
                             self.web_launcher.dirty = true;
+                            saw_immediate_dirty = true;
                         }
                     }
                 }
@@ -1618,6 +1676,34 @@ impl DmrunApp {
                 WebLauncherBgMsg::WorkspaceAssets(counts) => {
                     self.web_launcher.workspace_assets = counts;
                     self.web_launcher.dirty = true;
+                    saw_immediate_dirty = true;
+                }
+                WebLauncherBgMsg::StudioEnvProbed {
+                    availability,
+                    vscode_ext_path,
+                } => {
+                    self.web_launcher.studio_env_probe_in_flight = false;
+                    self.web_launcher.studio_availability = Some(availability);
+                    self.web_launcher.vscode_ext_path = Some(vscode_ext_path);
+                    self.web_launcher.dirty = true;
+                    saw_immediate_dirty = true;
+                }
+                WebLauncherBgMsg::LocalDirScanned { seq, dir, result } => {
+                    if seq == self.web_launcher.local_dir_scan_seq {
+                        self.web_launcher.local_dir = dir;
+                        match result {
+                            Ok(rows) => {
+                                self.web_launcher.local_entries = rows;
+                                self.web_launcher.local_error = None;
+                            }
+                            Err(err) => {
+                                self.web_launcher.local_entries.clear();
+                                self.web_launcher.local_error = Some(err);
+                            }
+                        }
+                        self.web_launcher.dirty = true;
+                        saw_immediate_dirty = true;
+                    }
                 }
                 WebLauncherBgMsg::StudioInstances { remote, result } => {
                     self.web_launcher.studio_remote_mode = remote;
@@ -1632,6 +1718,7 @@ impl DmrunApp {
                         }
                     }
                     self.web_launcher.dirty = true;
+                    saw_immediate_dirty = true;
                 }
                 WebLauncherBgMsg::StudioOpenReady {
                     persona,
@@ -1737,7 +1824,29 @@ impl DmrunApp {
         }
 
         if self.web_launcher.dirty && self.ui_bridge.is_some() {
-            self.push_launcher_state();
+            let now = Instant::now();
+            let flush_now = saw_immediate_dirty
+                || !self.web_launcher.has_in_flight_probes()
+                || self
+                    .web_launcher
+                    .pending_probe_flush_at
+                    .is_some_and(|due| now >= due)
+                || self.web_launcher.last_state_push_at.is_none_or(|last| {
+                    now.saturating_duration_since(last) >= LAUNCHER_PROBE_PUSH_DEBOUNCE
+                });
+            if flush_now {
+                self.push_launcher_state();
+            } else if self.web_launcher.pending_probe_flush_at.is_none() {
+                let base = self.web_launcher.last_state_push_at.unwrap_or(now);
+                let due = (base + LAUNCHER_PROBE_PUSH_DEBOUNCE).max(now);
+                self.web_launcher.pending_probe_flush_at = Some(due);
+                let bg_tx = self.web_launcher.bg_tx.clone();
+                let wait = due.saturating_duration_since(now);
+                self.rt.handle().spawn(async move {
+                    tokio::time::sleep(wait).await;
+                    bg_tx.wake();
+                });
+            }
         }
     }
 }

@@ -1253,6 +1253,20 @@ impl NativeWebViewHost {
         }
     }
 
+    /// Update the underlying DirectComposition map visual scale transform without committing,
+    /// allowing the caller to coalesce with an immediately following `commit()`.
+    pub fn set_map_scale_without_commit(&self, sx: f32, sy: f32) {
+        match &self.inner {
+            #[cfg(all(target_os = "windows", feature = "webview"))]
+            NativeWebViewInner::Windows(w) => {
+                let _ = w.set_map_scale_without_commit(sx, sy);
+            }
+            NativeWebViewInner::Stub(_) => {
+                let _ = (sx, sy);
+            }
+        }
+    }
+
     /// Navigate the WebView to a URL (e.g. `http://127.0.0.1:<port>/native-shell.html?token=<tok>`).
     /// Safe to call before [`NativeWebViewEvent::Ready`] — queued and applied automatically once ready.
     pub fn navigate(&mut self, url: &str) -> Result<(), String> {
@@ -1388,6 +1402,29 @@ impl NativeWebViewHost {
             #[cfg(all(target_os = "windows", feature = "webview"))]
             NativeWebViewInner::Windows(w) => w.resize(phys_w, phys_h, scale_factor),
             NativeWebViewInner::Stub(s) => s.resize(phys_w, phys_h, scale_factor),
+        }
+    }
+
+    /// Update both the map visual scale transform and WebView overlay bounds in a single
+    /// coalesced DirectComposition `Commit()` (falls back to `resize()` on stub backends).
+    pub fn resize_with_map_scale(
+        &mut self,
+        phys_w: u32,
+        phys_h: u32,
+        scale_factor: f64,
+        sx: f32,
+        sy: f32,
+        force_commit: bool,
+    ) -> Result<(), String> {
+        match &mut self.inner {
+            #[cfg(all(target_os = "windows", feature = "webview"))]
+            NativeWebViewInner::Windows(w) => {
+                w.resize_with_map_scale(phys_w, phys_h, scale_factor, sx, sy, force_commit)
+            }
+            NativeWebViewInner::Stub(s) => {
+                let _ = (sx, sy, force_commit);
+                s.resize(phys_w, phys_h, scale_factor)
+            }
         }
     }
 

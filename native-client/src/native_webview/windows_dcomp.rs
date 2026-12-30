@@ -75,8 +75,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     RegisterClassExW, SC_MOVE, SC_SIZE, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_SWAPBUTTON,
     SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SMTO_ABORTIFHUNG, SMTO_NORMAL, SW_HIDE, SW_RESTORE,
     SW_SHOW, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageTimeoutW, SetForegroundWindow, SetWindowLongPtrW,
-    SetWindowLongW, SetWindowPos, SetWindowTextW, ShowWindow, WINDOW_EX_STYLE, WM_CLOSE,
+    SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageTimeoutW, SendNotifyMessageW, SetForegroundWindow,
+    SetWindowLongPtrW, SetWindowLongW, SetWindowPos, SetWindowTextW, ShowWindow, WINDOW_EX_STYLE,
+    WM_CLOSE,
     WM_DPICHANGED, WM_GETMINMAXINFO, WM_IME_CONTROL, WM_MOVE, WM_NCCALCSIZE, WM_NCDESTROY,
     WM_SIZE, WM_SYSCOMMAND, WNDCLASSEXW, WS_CLIPCHILDREN, WS_MAXIMIZE, WS_POPUP, WS_SYSMENU,
     WS_THICKFRAME,
@@ -422,7 +423,7 @@ const XBUTTON2_DATA: u32 = 2;
 // `IMC_SETCONVERSIONMODE = 0x0002` and `IMC_SETOPENSTATUS = 0x0006` come from `Win32::UI::Input::Ime`).
 const IMC_GETCONVERSIONMODE: usize = 0x0001;
 const IMC_GETOPENSTATUS: usize = 0x0005;
-const IME_SEND_TIMEOUT_MS: u32 = 50;
+const IME_SEND_TIMEOUT_MS: u32 = 15;
 
 const PROCESS_FAILED_WINDOW: Duration = Duration::from_secs(60);
 const PROCESS_FAILED_MAX_RECOVERIES: usize = 6;
@@ -446,6 +447,7 @@ struct PrewarmedPopout {
     hwnd: HWND,
     controller: ICoreWebView2Controller,
     webview: ICoreWebView2,
+    last_bounds: (i32, i32),
 }
 
 struct ManagedPopoutWindow {
@@ -455,6 +457,7 @@ struct ManagedPopoutWindow {
     controller: ICoreWebView2Controller,
     #[allow(dead_code)]
     webview: ICoreWebView2,
+    last_bounds: (i32, i32),
     destroying: bool,
 }
 
@@ -491,6 +494,7 @@ struct AsyncWebViewState {
     width: u32,
     height: u32,
     scale_factor: f64,
+    applied_bounds_and_scale: Option<(u32, u32, u64)>,
     enable_devtools: bool,
     ready: bool,
     recovering: bool,
@@ -666,6 +670,7 @@ impl WindowsDCompHost {
             width: init_w.max(1),
             height: init_h.max(1),
             scale_factor: config.scale_factor.max(0.5),
+            applied_bounds_and_scale: None,
             enable_devtools: config.enable_devtools,
             ready: false,
             recovering: false,
@@ -836,12 +841,7 @@ impl WindowsDCompHost {
         Ok(())
     }
 
-    /// Apply a hardware DirectComposition scale transform to the bottom `wgpu` swapchain visual.
-    ///
-    /// Used during live drag-resize so DWM stretches the existing swapchain smoothly to the live
-    /// client rect at full FPS with ZERO `IDXGISwapChain3::ResizeBuffers()` / `wait_for_idle`
-    /// stalls, then resets cleanly back to `(1.0, 1.0)` once resize settles.
-    pub fn set_map_scale(&self, sx: f32, sy: f32) {
+    fn set_map_scale_inner(&self, sx: f32, sy: f32) -> bool {
         let sx = if sx.is_finite() && sx > 0.01 { sx } else { 1.0 };
         let sy = if sy.is_finite() && sy > 0.01 { sy } else { 1.0 };
         let is_identity = (sx - 1.0).abs() < 1e-4 && (sy - 1.0).abs() < 1e-4;
@@ -851,7 +851,7 @@ impl WindowsDCompHost {
             (sx.to_bits(), sy.to_bits())
         };
         if self.last_map_scale.get() == key {
-            return;
+            return false;
         }
         if is_identity {
             unsafe {
@@ -860,10 +860,7 @@ impl WindowsDCompHost {
                     .SetTransform(None::<&IDCompositionTransform>);
             }
             self.last_map_scale.set(key);
-            if let Err(err) = self.commit() {
-                tracing::warn!("{err}");
-            }
-            return;
+            return true;
         }
         if let Some(ref tx) = self.map_scale_transform {
             unsafe {
@@ -874,10 +871,28 @@ impl WindowsDCompHost {
                 let _ = self.map_visual.SetTransform(tx);
             }
             self.last_map_scale.set(key);
+            return true;
+        }
+        false
+    }
+
+    /// Apply a hardware DirectComposition scale transform to the bottom `wgpu` swapchain visual.
+    ///
+    /// Used during live drag-resize so DWM stretches the existing swapchain smoothly to the live
+    /// client rect at full FPS with ZERO `IDXGISwapChain3::ResizeBuffers()` / `wait_for_idle`
+    /// stalls, then resets cleanly back to `(1.0, 1.0)` once resize settles.
+    pub fn set_map_scale(&self, sx: f32, sy: f32) {
+        if self.set_map_scale_inner(sx, sy) {
             if let Err(err) = self.commit() {
                 tracing::warn!("{err}");
             }
         }
+    }
+
+    /// Update the bottom `wgpu` swapchain visual's scale transform without committing DComp,
+    /// allowing the caller to coalesce with a subsequent `commit()` / `resize()`.
+    pub fn set_map_scale_without_commit(&self, sx: f32, sy: f32) -> bool {
+        self.set_map_scale_inner(sx, sy)
     }
 
     /// Commit pending DirectComposition visual tree changes (call immediately after `surface.configure`).
@@ -908,6 +923,7 @@ impl WindowsDCompHost {
             st.prewarm_generation = st.prewarm_generation.wrapping_add(1);
             st.suspend_requested = false;
             st.webview_has_focus = false;
+            st.applied_bounds_and_scale = None;
             st.input_suppressed_until = None;
             let dir = fallback_isolated_user_data_dir(
                 &st.user_data_dir,
@@ -1025,7 +1041,7 @@ impl WindowsDCompHost {
     }
 
     pub fn set_visible(&mut self, visible: bool) -> Result<(), String> {
-        let (controller, webview, was_suspended, w, h, scale) = {
+        let (controller, webview, was_suspended, w, h, scale, last_applied) = {
             let mut st = self.state.borrow_mut();
             st.visible = visible;
             let was_suspended = visible && st.suspend_requested;
@@ -1039,6 +1055,7 @@ impl WindowsDCompHost {
                 st.width,
                 st.height,
                 st.scale_factor,
+                st.applied_bounds_and_scale,
             )
         };
         if was_suspended {
@@ -1050,12 +1067,15 @@ impl WindowsDCompHost {
         }
         if let Some(ctrl) = controller {
             if visible {
-                if let Ok((applied_w, applied_h)) =
-                    apply_bounds_and_scale(self.hwnd, &ctrl, w, h, scale)
+                if let Ok(((applied_w, applied_h), changed)) =
+                    apply_bounds_and_scale(self.hwnd, &ctrl, w, h, scale, last_applied)
                 {
-                    let mut st = self.state.borrow_mut();
-                    st.width = applied_w;
-                    st.height = applied_h;
+                    if changed {
+                        let mut st = self.state.borrow_mut();
+                        st.width = applied_w;
+                        st.height = applied_h;
+                        st.applied_bounds_and_scale = Some((applied_w, applied_h, scale.to_bits()));
+                    }
                 }
             }
             unsafe {
@@ -1125,7 +1145,7 @@ impl WindowsDCompHost {
 
     /// Resume a previously suspended WebView2 renderer and restore its visual bounds/visibility.
     pub fn resume(&mut self) {
-        let (controller, webview, visible, w, h, scale) = {
+        let (controller, webview, visible, w, h, scale, last_applied) = {
             let mut st = self.state.borrow_mut();
             if !st.suspend_requested {
                 return;
@@ -1138,6 +1158,7 @@ impl WindowsDCompHost {
                 st.width,
                 st.height,
                 st.scale_factor,
+                st.applied_bounds_and_scale,
             )
         };
         if let Some(wv) = webview {
@@ -1149,12 +1170,15 @@ impl WindowsDCompHost {
         }
         if let Some(ctrl) = controller {
             if visible {
-                if let Ok((applied_w, applied_h)) =
-                    apply_bounds_and_scale(self.hwnd, &ctrl, w, h, scale)
+                if let Ok(((applied_w, applied_h), changed)) =
+                    apply_bounds_and_scale(self.hwnd, &ctrl, w, h, scale, last_applied)
                 {
-                    let mut st = self.state.borrow_mut();
-                    st.width = applied_w;
-                    st.height = applied_h;
+                    if changed {
+                        let mut st = self.state.borrow_mut();
+                        st.width = applied_w;
+                        st.height = applied_h;
+                        st.applied_bounds_and_scale = Some((applied_w, applied_h, scale.to_bits()));
+                    }
                 }
                 unsafe {
                     let _ = ctrl.SetIsVisible(true);
@@ -1177,23 +1201,72 @@ impl WindowsDCompHost {
         let w = phys_w.max(1);
         let h = phys_h.max(1);
         let scale = scale_factor.max(0.5);
-        let controller = {
+        let (controller, last_applied) = {
             let mut st = self.state.borrow_mut();
             st.width = w;
             st.height = h;
             st.scale_factor = scale;
-            st.controller.clone()
+            (st.controller.clone(), st.applied_bounds_and_scale)
         };
         if let Some(ctrl) = controller {
-            let (applied_w, applied_h) = apply_bounds_and_scale(self.hwnd, &ctrl, w, h, scale)?;
-            {
-                let mut st = self.state.borrow_mut();
-                st.width = applied_w;
-                st.height = applied_h;
+            let ((applied_w, applied_h), changed) =
+                apply_bounds_and_scale(self.hwnd, &ctrl, w, h, scale, last_applied)?;
+            if changed {
+                {
+                    let mut st = self.state.borrow_mut();
+                    st.width = applied_w;
+                    st.height = applied_h;
+                    st.applied_bounds_and_scale = Some((applied_w, applied_h, scale.to_bits()));
+                }
+                unsafe {
+                    let _ = ctrl.NotifyParentWindowPositionChanged();
+                }
+                self.commit()?;
             }
-            unsafe {
-                let _ = ctrl.NotifyParentWindowPositionChanged();
+        }
+        Ok(())
+    }
+
+    /// Update the bottom map visual scale transform AND WebView2 bounds/scale, issuing at most
+    /// ONE DirectComposition `Commit()` instead of two back-to-back commits.
+    pub fn resize_with_map_scale(
+        &mut self,
+        phys_w: u32,
+        phys_h: u32,
+        scale_factor: f64,
+        sx: f32,
+        sy: f32,
+        force_commit: bool,
+    ) -> Result<(), String> {
+        let map_scale_changed = self.set_map_scale_inner(sx, sy);
+        let w = phys_w.max(1);
+        let h = phys_h.max(1);
+        let scale = scale_factor.max(0.5);
+        let (controller, last_applied) = {
+            let mut st = self.state.borrow_mut();
+            st.width = w;
+            st.height = h;
+            st.scale_factor = scale;
+            (st.controller.clone(), st.applied_bounds_and_scale)
+        };
+        let mut bounds_changed = false;
+        if let Some(ctrl) = controller {
+            let ((applied_w, applied_h), changed) =
+                apply_bounds_and_scale(self.hwnd, &ctrl, w, h, scale, last_applied)?;
+            if changed {
+                bounds_changed = true;
+                {
+                    let mut st = self.state.borrow_mut();
+                    st.width = applied_w;
+                    st.height = applied_h;
+                    st.applied_bounds_and_scale = Some((applied_w, applied_h, scale.to_bits()));
+                }
+                unsafe {
+                    let _ = ctrl.NotifyParentWindowPositionChanged();
+                }
             }
+        }
+        if map_scale_changed || bounds_changed || force_commit {
             self.commit()?;
         }
         Ok(())
@@ -1421,9 +1494,10 @@ impl WindowsDCompHost {
     }
 
     /// Switch active Windows IME(s) on this window and its WebView2 child HWNDs back to
-    /// alphanumeric / English mode using non-blocking `SendMessageTimeoutW(WM_IME_CONTROL, ...)`,
-    /// saving any non-alphanumeric IME state so [`Self::restore_ime_state`] can restore it when
-    /// the player next focuses an editable text control or TGUI iframe.
+    /// alphanumeric / English mode using bounded `SendMessageTimeoutW` queries (`15 ms`) and
+    /// asynchronous `SendNotifyMessageW(WM_IME_CONTROL, ...)` mutations, saving any
+    /// non-alphanumeric IME state so [`Self::restore_ime_state`] can restore it when the player
+    /// next focuses an editable text control or TGUI iframe.
     ///
     /// Called when DOM keyboard focus returns to the non-editable SS13 map stage (`StageFocus(true)`),
     /// preventing Microsoft Pinyin / CJK IMEs from staying stuck in Chinese composition mode after
@@ -1478,26 +1552,20 @@ impl WindowsDCompHost {
 
                 if needs_clear_conv {
                     let next_mode = conv_mode & !clear_mask;
-                    let _ = SendMessageTimeoutW(
+                    let _ = SendNotifyMessageW(
                         ime_wnd,
                         WM_IME_CONTROL,
                         WPARAM(IMC_SETCONVERSIONMODE as usize),
                         LPARAM(next_mode as isize),
-                        flags,
-                        IME_SEND_TIMEOUT_MS,
-                        None,
                     );
                 }
 
                 if needs_clear_open {
-                    let _ = SendMessageTimeoutW(
+                    let _ = SendNotifyMessageW(
                         ime_wnd,
                         WM_IME_CONTROL,
                         WPARAM(IMC_SETOPENSTATUS as usize),
                         LPARAM(0),
-                        flags,
-                        IME_SEND_TIMEOUT_MS,
-                        None,
                     );
                 }
             }
@@ -1529,30 +1597,23 @@ impl WindowsDCompHost {
         }
 
         let current_ime_wnds = self.collect_ime_windows();
-        let flags = SMTO_ABORTIFHUNG | SMTO_NORMAL;
         let restore_one = |ime_wnd: HWND, state: SavedImeState| unsafe {
             if let Some(open_status) = state.open_status {
                 if open_status != 0 {
-                    let _ = SendMessageTimeoutW(
+                    let _ = SendNotifyMessageW(
                         ime_wnd,
                         WM_IME_CONTROL,
                         WPARAM(IMC_SETOPENSTATUS as usize),
                         LPARAM(open_status as isize),
-                        flags,
-                        IME_SEND_TIMEOUT_MS,
-                        None,
                     );
                 }
             }
             if let Some(conv_mode) = state.conv_mode {
-                let _ = SendMessageTimeoutW(
+                let _ = SendNotifyMessageW(
                     ime_wnd,
                     WM_IME_CONTROL,
                     WPARAM(IMC_SETCONVERSIONMODE as usize),
                     LPARAM(conv_mode as isize),
-                    flags,
-                    IME_SEND_TIMEOUT_MS,
-                    None,
                 );
             }
         };
@@ -1790,12 +1851,7 @@ impl WindowsDCompHost {
                     }
                     let _ = controller.SetIsVisible(true);
                     let (rw, rh) = client_rect_physical_size(child_hwnd).unwrap_or((pw, ph));
-                    let _ = controller.SetBounds(RECT {
-                        left: 0,
-                        top: 0,
-                        right: rw.max(1),
-                        bottom: rh.max(1),
-                    });
+                    apply_popout_bounds_if_changed(&self.state, &slot_id, &controller, rw, rh);
                     let _ = controller.NotifyParentWindowPositionChanged();
                     if focus {
                         let _ = SetForegroundWindow(child_hwnd);
@@ -1910,12 +1966,7 @@ impl WindowsDCompHost {
                     }
                     if has_size || has_move {
                         let (rw, rh) = client_rect_physical_size(child_hwnd).unwrap_or((pw, ph));
-                        let _ = controller.SetBounds(RECT {
-                            left: 0,
-                            top: 0,
-                            right: rw.max(1),
-                            bottom: rh.max(1),
-                        });
+                        apply_popout_bounds_if_changed(&self.state, &slot_id, &controller, rw, rh);
                     }
                     let _ = controller.NotifyParentWindowPositionChanged();
                 }
@@ -2080,28 +2131,70 @@ fn apply_bounds_and_scale(
     fallback_w: u32,
     fallback_h: u32,
     scale_factor: f64,
-) -> Result<(u32, u32), String> {
+    last_applied: Option<(u32, u32, u64)>,
+) -> Result<((u32, u32), bool), String> {
     // Always prefer the real Win32 GetClientRect physical pixel dimensions when non-empty so
     // WebView2's composition visual covers 100% of the client area with zero right/bottom margin.
     let (w, h) = client_rect_physical_size(hwnd)
         .map(|(cw, ch)| (cw.max(1) as u32, ch.max(1) as u32))
         .unwrap_or((fallback_w.max(1), fallback_h.max(1)));
+    let scale_bits = scale_factor.to_bits();
+    if last_applied == Some((w, h, scale_bits)) {
+        return Ok(((w, h), false));
+    }
+    let scale_changed = last_applied.is_none_or(|(_, _, prev_scale)| prev_scale != scale_bits);
+    let size_changed = last_applied.is_none_or(|(lw, lh, _)| lw != w || lh != h);
     unsafe {
-        if let Ok(ctrl3) = controller.cast::<ICoreWebView2Controller3>() {
-            let _ = ctrl3.SetShouldDetectMonitorScaleChanges(false);
-            let _ = ctrl3.SetBoundsMode(COREWEBVIEW2_BOUNDS_MODE_USE_RAW_PIXELS);
-            let _ = ctrl3.SetRasterizationScale(scale_factor);
+        if scale_changed {
+            if let Ok(ctrl3) = controller.cast::<ICoreWebView2Controller3>() {
+                let _ = ctrl3.SetRasterizationScale(scale_factor);
+            }
         }
-        controller
-            .SetBounds(RECT {
+        if size_changed {
+            controller
+                .SetBounds(RECT {
+                    left: 0,
+                    top: 0,
+                    right: w as i32,
+                    bottom: h as i32,
+                })
+                .map_err(|e| format!("ICoreWebView2Controller::SetBounds failed: {e}"))?;
+        }
+    }
+    Ok(((w, h), true))
+}
+
+fn apply_popout_bounds_if_changed(
+    state: &Rc<RefCell<AsyncWebViewState>>,
+    slot_id: &str,
+    controller: &ICoreWebView2Controller,
+    w: i32,
+    h: i32,
+) {
+    let target = (w.max(1), h.max(1));
+    let should_apply = {
+        let mut st = state.borrow_mut();
+        if let Some(entry) = st.managed_popouts.get_mut(slot_id) {
+            if entry.last_bounds == target {
+                false
+            } else {
+                entry.last_bounds = target;
+                true
+            }
+        } else {
+            true
+        }
+    };
+    if should_apply {
+        unsafe {
+            let _ = controller.SetBounds(RECT {
                 left: 0,
                 top: 0,
-                right: w as i32,
-                bottom: h as i32,
-            })
-            .map_err(|e| format!("ICoreWebView2Controller::SetBounds failed: {e}"))?;
+                right: target.0,
+                bottom: target.1,
+            });
+        }
     }
-    Ok((w, h))
 }
 
 fn start_webview2_environment_creation(
@@ -2373,9 +2466,15 @@ fn finish_composition_setup(
                 })
                 .map_err(|e| format!("SetDefaultBackgroundColor failed: {e}"))?;
         }
+
+        if let Ok(ctrl3) = controller.cast::<ICoreWebView2Controller3>() {
+            let _ = ctrl3.SetShouldDetectMonitorScaleChanges(false);
+            let _ = ctrl3.SetBoundsMode(COREWEBVIEW2_BOUNDS_MODE_USE_RAW_PIXELS);
+        }
     }
 
-    let (applied_w, applied_h) = apply_bounds_and_scale(hwnd, &controller, w, h, scale)?;
+    let ((applied_w, applied_h), _) =
+        apply_bounds_and_scale(hwnd, &controller, w, h, scale, None)?;
 
     let webview = unsafe {
         controller
@@ -2565,11 +2664,18 @@ fn finish_composition_setup(
                 unsafe { a.IsSuccess(&mut success) }.ok().map(|_| success.as_bool())
             })
             .unwrap_or(true);
-        let (dcomp_nav, cur_w, cur_h, cur_scale) = {
+        let (dcomp_nav, cur_w, cur_h, cur_scale, last_applied) = {
             let st = state_nav.borrow();
-            (st.dcomp_device.clone(), st.width, st.height, st.scale_factor)
+            (
+                st.dcomp_device.clone(),
+                st.width,
+                st.height,
+                st.scale_factor,
+                st.applied_bounds_and_scale,
+            )
         };
-        let synced = apply_bounds_and_scale(hwnd, &ctrl_nav, cur_w, cur_h, cur_scale).ok();
+        let synced =
+            apply_bounds_and_scale(hwnd, &ctrl_nav, cur_w, cur_h, cur_scale, last_applied).ok();
         let commit_err = unsafe {
             let _ = ctrl_nav.NotifyParentWindowPositionChanged();
             dcomp_nav.Commit().err()
@@ -2581,9 +2687,12 @@ fn finish_composition_setup(
             st.dcomp_commit_failed.store(true, Ordering::Release);
             st.gpu_health_check_needed.store(true, Ordering::Release);
         }
-        if let Some((nw, nh)) = synced {
-            st.width = nw;
-            st.height = nh;
+        if let Some(((nw, nh), changed)) = synced {
+            if changed {
+                st.width = nw;
+                st.height = nh;
+                st.applied_bounds_and_scale = Some((nw, nh, cur_scale.to_bits()));
+            }
         }
         st.events
             .push_back(NativeWebViewEvent::NavigationCompleted { ok });
@@ -2743,7 +2852,7 @@ fn finish_composition_setup(
                     });
                 if reloaded {
                     if let Some(ctrl) = ctrl_opt {
-                        let synced = apply_bounds_and_scale(hwnd, &ctrl, w, h, scale).ok();
+                        let synced = apply_bounds_and_scale(hwnd, &ctrl, w, h, scale, None).ok();
                         unsafe {
                             if let Ok(ctrl2) = ctrl.cast::<ICoreWebView2Controller2>() {
                                 let _ = ctrl2.SetDefaultBackgroundColor(COREWEBVIEW2_COLOR {
@@ -2755,10 +2864,11 @@ fn finish_composition_setup(
                             }
                             let _ = ctrl.NotifyParentWindowPositionChanged();
                         }
-                        if let Some((nw, nh)) = synced {
+                        if let Some(((nw, nh), _)) = synced {
                             let mut st = state_pf.borrow_mut();
                             st.width = nw;
                             st.height = nh;
+                            st.applied_bounds_and_scale = Some((nw, nh, scale.to_bits()));
                         }
                     }
                     if let Err(err) = unsafe { dcomp_pf.Commit() } {
@@ -2786,6 +2896,7 @@ fn finish_composition_setup(
                 st.ready = false;
                 st.suspend_requested = false;
                 st.webview_has_focus = false;
+                st.applied_bounds_and_scale = None;
                 st.recovering = true;
                 st.input_suppressed_until = Some(Instant::now() + PROCESS_RECOVERY_INPUT_SUPPRESS);
                 if st.pending_content.is_none() {
@@ -2900,6 +3011,7 @@ fn finish_composition_setup(
         let mut st = state.borrow_mut();
         st.width = applied_w;
         st.height = applied_h;
+        st.applied_bounds_and_scale = Some((applied_w, applied_h, scale.to_bits()));
         st.comp_controller = Some(comp);
         st.controller = Some(controller);
         st.webview = Some(webview);
@@ -3050,20 +3162,24 @@ unsafe extern "system" fn owned_popout_wnd_proc(
             if !ptr.is_null() {
                 let data = unsafe { &*ptr };
                 if let Some(state_rc) = data.state.upgrade() {
-                    let ctrl = state_rc.try_borrow().ok().and_then(|st| {
-                        st.hwnd_to_slot
-                            .get(&data.hwnd_key)
-                            .and_then(|slot| st.managed_popouts.get(slot))
-                            .map(|p| p.controller.clone())
-                    });
-                    if let Some(ctrl) = ctrl {
-                        if let Some((w, h)) = client_rect_physical_size(hwnd) {
+                    if let Some((w, h)) = client_rect_physical_size(hwnd) {
+                        let target = (w.max(1), h.max(1));
+                        let ctrl = state_rc.try_borrow_mut().ok().and_then(|mut st| {
+                            let slot = st.hwnd_to_slot.get(&data.hwnd_key)?.clone();
+                            let entry = st.managed_popouts.get_mut(&slot)?;
+                            if entry.last_bounds == target {
+                                return None;
+                            }
+                            entry.last_bounds = target;
+                            Some(entry.controller.clone())
+                        });
+                        if let Some(ctrl) = ctrl {
                             unsafe {
                                 let _ = ctrl.SetBounds(RECT {
                                     left: 0,
                                     top: 0,
-                                    right: w.max(1),
-                                    bottom: h.max(1),
+                                    right: target.0,
+                                    bottom: target.1,
                                 });
                             }
                         }
@@ -3576,21 +3692,25 @@ fn ensure_prewarmed_popout(state: &Rc<RefCell<AsyncWebViewState>>) {
                 enable_devtools,
                 dark_now,
             );
+            let mut initial_bounds = (0, 0);
             unsafe {
                 let _ = controller.SetIsVisible(false);
                 if let Some((cw, ch)) = client_rect_physical_size(child_hwnd) {
+                    let target = (cw.max(1), ch.max(1));
                     let _ = controller.SetBounds(RECT {
                         left: 0,
                         top: 0,
-                        right: cw.max(1),
-                        bottom: ch.max(1),
+                        right: target.0,
+                        bottom: target.1,
                     });
+                    initial_bounds = target;
                 }
             }
             state_cb.borrow_mut().prewarmed_popouts.push_back(PrewarmedPopout {
                 hwnd: child_hwnd,
                 controller,
                 webview,
+                last_bounds: initial_bounds,
             });
             tracing::debug!("Pre-warmed owned WebView2 popout controller ready");
             Ok(())
@@ -3609,6 +3729,7 @@ fn attach_managed_popout_window(
     child_hwnd: HWND,
     controller: ICoreWebView2Controller,
     webview: ICoreWebView2,
+    initial_bounds: (i32, i32),
     args: &ICoreWebView2NewWindowRequestedEventArgs,
 ) {
     let (owner_hwnd, fallback_scale, dark_theme) = {
@@ -3653,6 +3774,7 @@ fn attach_managed_popout_window(
                 hwnd: child_hwnd,
                 controller: controller.clone(),
                 webview: webview.clone(),
+                last_bounds: initial_bounds,
                 destroying: false,
             },
         );
@@ -3694,12 +3816,7 @@ fn attach_managed_popout_window(
             }
         }
         let (rw, rh) = client_rect_physical_size(child_hwnd).unwrap_or((pw, ph));
-        let _ = controller.SetBounds(RECT {
-            left: 0,
-            top: 0,
-            right: rw.max(1),
-            bottom: rh.max(1),
-        });
+        apply_popout_bounds_if_changed(state, &spec.slot_id, &controller, rw, rh);
         let _ = controller.SetIsVisible(!spec.hidden);
         if !spec.hidden {
             let _ = ShowWindow(child_hwnd, SW_SHOWNOACTIVATE);
@@ -3722,7 +3839,15 @@ fn handle_managed_new_window_request(
             spec.slot_id,
             spec.hidden
         );
-        attach_managed_popout_window(state, &spec, hot.hwnd, hot.controller, hot.webview, args);
+        attach_managed_popout_window(
+            state,
+            &spec,
+            hot.hwnd,
+            hot.controller,
+            hot.webview,
+            hot.last_bounds,
+            args,
+        );
         // Only replenish a background pre-warm controller for visible windows so a hidden JS
         // pre-warm slot never triggers a redundant 2nd Rust pre-warm controller.
         if should_replenish_prewarm_after_bind(spec.hidden) {
@@ -3778,6 +3903,7 @@ fn handle_managed_new_window_request(
         }
     };
     let args_cloned = args.clone();
+    let deferral_cb = deferral.clone();
     let state_cb = Rc::clone(state);
     let handler = CreateCoreWebView2ControllerCompletedHandler::create(Box::new(
         move |hr, ctrl_opt| {
@@ -3789,7 +3915,7 @@ fn handle_managed_new_window_request(
                 destroy_owned_popout_window(child_hwnd, ctrl_opt);
                 unsafe {
                     let _ = args_cloned.SetHandled(true);
-                    let _ = deferral.Complete();
+                    let _ = deferral_cb.Complete();
                 }
                 return Ok(());
             }
@@ -3797,7 +3923,7 @@ fn handle_managed_new_window_request(
                 destroy_owned_popout_window(child_hwnd, None);
                 unsafe {
                     let _ = args_cloned.SetHandled(true);
-                    let _ = deferral.Complete();
+                    let _ = deferral_cb.Complete();
                 }
                 return Ok(());
             };
@@ -3807,7 +3933,7 @@ fn handle_managed_new_window_request(
                     destroy_owned_popout_window(child_hwnd, Some(controller));
                     unsafe {
                         let _ = args_cloned.SetHandled(true);
-                        let _ = deferral.Complete();
+                        let _ = deferral_cb.Complete();
                     }
                     return Ok(());
                 }
@@ -3827,10 +3953,11 @@ fn handle_managed_new_window_request(
                 child_hwnd,
                 controller,
                 webview,
+                (0, 0),
                 &args_cloned,
             );
             unsafe {
-                let _ = deferral.Complete();
+                let _ = deferral_cb.Complete();
             }
             if replenish {
                 ensure_prewarmed_popout(&state_cb);

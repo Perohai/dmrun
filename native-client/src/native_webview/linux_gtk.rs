@@ -227,7 +227,7 @@ impl LinuxFrameTiming {
 
 // A 16 ms timer can fire just before a healthy 60 Hz tick. Wait for a
 // missing clock, then service the window until the first returning tick.
-fn fallback_due(last_vsync: Option<Instant>, now: Instant) -> bool {
+pub(crate) fn fallback_due(last_vsync: Option<Instant>, now: Instant) -> bool {
     last_vsync.is_none_or(|last| now.saturating_duration_since(last) >= Duration::from_millis(50))
 }
 
@@ -376,8 +376,11 @@ pub(crate) fn has_gstreamer_audio_sink_in_dirs(dirs: &[std::path::PathBuf]) -> b
 /// paths. Disabling WebKit's native `<audio>`/`<video>` backend when those plugins are absent
 /// prevents the entire `WebKitWebProcess` from crashing on TGUI click sounds (e.g. `escape_menu`).
 pub(crate) fn has_gstreamer_audio_sink() -> bool {
-    let dirs = gstreamer_plugin_search_dirs(|key| std::env::var_os(key));
-    has_gstreamer_audio_sink_in_dirs(&dirs)
+    static HAS_SINK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *HAS_SINK.get_or_init(|| {
+        let dirs = gstreamer_plugin_search_dirs(|key| std::env::var_os(key));
+        has_gstreamer_audio_sink_in_dirs(&dirs)
+    })
 }
 
 /// Resolve whether WebKitGTK `HTMLMediaElement` (`<audio>` / `<video>`) should remain enabled,
@@ -658,6 +661,7 @@ struct LinuxGtkInner {
     frame: FrameSlot,
     wayland: Option<super::linux_wayland::WaylandSubsurfaceHost>,
     wayland_revealed: bool,
+    opaque_region_cleared: bool,
     pending_wayland_wake: LinuxWakeSchedule,
     events: VecDeque<NativeWebViewEvent>,
     visible: bool,
@@ -667,6 +671,7 @@ struct LinuxGtkInner {
     fullscreen: bool,
     maximized: bool,
     focused: bool,
+    focus_loss_pending: bool,
     last_pointer_root: (i32, i32),
     last_input_time: u32,
 }
@@ -932,9 +937,6 @@ impl LinuxGtkHostHandle {
     pub(crate) fn sync_wayland_subsurface_position(&self, sub_x: i32, sub_y: i32) {
         let (pos_changed, canvas) = {
             let mut inner = self.inner.borrow_mut();
-            if let Some(gdk_win) = inner.window.window() {
-                gdk_win.set_opaque_region(None);
-            }
             let Some(wl) = inner.wayland.as_mut() else {
                 return;
             };
@@ -942,6 +944,12 @@ impl LinuxGtkHostHandle {
                 return;
             }
             let pos_changed = wl.sync_subsurface_position_only(sub_x, sub_y);
+            if pos_changed || !inner.opaque_region_cleared {
+                if let Some(gdk_win) = inner.window.window() {
+                    gdk_win.set_opaque_region(None);
+                    inner.opaque_region_cleared = true;
+                }
+            }
             (pos_changed, inner.canvas.clone())
         };
         if pos_changed {
@@ -964,14 +972,17 @@ impl LinuxGtkHostHandle {
         let (buf, pos_changed, canvas) = {
             let mut inner = self.inner.borrow_mut();
             let gtk_scale = inner.window.scale_factor().max(1);
-            if let Some(gdk_win) = inner.window.window() {
-                gdk_win.set_opaque_region(None);
-            }
             let wl = inner.wayland.as_mut()?;
             if wl.is_unmapped() {
                 return None;
             }
             let (buf, pos_changed) = wl.sync_subsurface_rect(sub_x, sub_y, sub_w, sub_h, gtk_scale);
+            if pos_changed || !inner.opaque_region_cleared {
+                if let Some(gdk_win) = inner.window.window() {
+                    gdk_win.set_opaque_region(None);
+                    inner.opaque_region_cleared = true;
+                }
+            }
             (buf, pos_changed, inner.canvas.clone())
         };
         if pos_changed {
@@ -992,6 +1003,7 @@ impl LinuxGtkHostHandle {
         let gtk_scale = inner.window.scale_factor().max(1);
         if let Some(gdk_win) = inner.window.window() {
             gdk_win.set_opaque_region(None);
+            inner.opaque_region_cleared = true;
         }
         let wl = inner.wayland.as_mut()?;
         if wl.is_unmapped() {
@@ -1330,6 +1342,7 @@ impl LinuxGtkHostHandle {
                         inner.managed_popouts.get(&slot_id).map(|p| {
                             (
                                 p.window.clone(),
+                                p.webview.clone(),
                                 Rc::clone(&p.want_visible),
                                 Rc::clone(&p.want_focus),
                             )
@@ -1337,10 +1350,11 @@ impl LinuxGtkHostHandle {
                         inner.window.clone(),
                     )
                 };
-                if let Some((win, want_visible, want_focus)) = target {
+                if let Some((win, wv, want_visible, want_focus)) = target {
                     want_visible.set(false);
                     want_focus.set(false);
                     let was_active = win.is_active();
+                    wv.hide();
                     win.hide();
                     if was_active {
                         parent_win.present();
@@ -1627,6 +1641,7 @@ impl LinuxGtkOverlayHost {
             frame: FrameSlot::default(),
             wayland: None,
             wayland_revealed: false,
+            opaque_region_cleared: false,
             pending_wayland_wake: LinuxWakeSchedule::VsyncOrFallback,
             events: VecDeque::from([NativeWebViewEvent::Ready]),
             visible: config.initial_visible,
@@ -1636,6 +1651,7 @@ impl LinuxGtkOverlayHost {
             fullscreen: false,
             maximized: false,
             focused: false,
+            focus_loss_pending: false,
             last_pointer_root: (0, 0),
             last_input_time: 0,
         }));
@@ -1887,8 +1903,8 @@ impl LinuxGtkOverlayHost {
                 let init_pos = (spec.x, spec.y);
                 child_wv.connect_ready_to_show(move |_| {
                     ready_cb.set(true);
-                    wv_for_show.show();
                     if want_vis_cb.get() {
+                        wv_for_show.show();
                         if !pos_by_cmd_cb.get() {
                             if let (Some(lx), Some(ly)) = init_pos {
                                 win_for_show.move_(lx, ly);
@@ -1907,6 +1923,7 @@ impl LinuxGtkOverlayHost {
                 let want_vis_del = Rc::clone(&want_visible);
                 let want_foc_del = Rc::clone(&want_focus);
                 let parent_for_del = parent_win.clone();
+                let wv_for_del = child_wv.clone();
                 child_win.connect_delete_event(move |win, _| {
                     if destroying_del.get() {
                         return gtk::glib::Propagation::Proceed;
@@ -1914,6 +1931,7 @@ impl LinuxGtkOverlayHost {
                     want_vis_del.set(false);
                     want_foc_del.set(false);
                     let was_active = win.is_active();
+                    wv_for_del.hide();
                     win.hide();
                     if was_active {
                         parent_for_del.present();
@@ -2116,41 +2134,34 @@ impl LinuxGtkOverlayHost {
 
         let inner_fi = Rc::clone(&inner);
         window.connect_focus_in_event(move |_win, _| {
-            let mut guard = inner_fi.borrow_mut();
-            if !guard.focused {
-                guard.focused = true;
-                let (maximized, fullscreen) = (guard.maximized, guard.fullscreen);
-                guard
-                    .events
-                    .push_back(NativeWebViewEvent::WindowStateChanged {
-                        maximized,
-                        fullscreen,
-                        focused: true,
-                    });
-            }
+            sync_linux_app_focus_state(&inner_fi);
             gtk::glib::Propagation::Proceed
         });
 
         let inner_fo = Rc::clone(&inner);
         window.connect_focus_out_event(move |_win, _| {
-            let mut guard = inner_fo.borrow_mut();
-            if guard.focused {
-                guard.focused = false;
-                let (maximized, fullscreen) = (guard.maximized, guard.fullscreen);
-                guard
-                    .events
-                    .push_back(NativeWebViewEvent::WindowStateChanged {
-                        maximized,
-                        fullscreen,
-                        focused: false,
-                    });
-            }
+            sync_linux_app_focus_state(&inner_fo);
             gtk::glib::Propagation::Proceed
         });
 
         let inner_active = Rc::clone(&inner);
         window.connect_is_active_notify(move |_| {
             sync_linux_app_focus_state(&inner_active);
+        });
+
+        let inner_cfg = Rc::clone(&inner);
+        window.connect_configure_event(move |win, _| {
+            if let Ok(mut guard) = inner_cfg.try_borrow_mut() {
+                if guard.wayland.is_some() {
+                    if let Some(gdk_win) = win.window() {
+                        gdk_win.set_opaque_region(None);
+                        guard.opaque_region_cleared = true;
+                    } else {
+                        guard.opaque_region_cleared = false;
+                    }
+                }
+            }
+            false
         });
 
         let inner_close = Rc::clone(&inner);
@@ -2183,6 +2194,7 @@ impl LinuxGtkOverlayHost {
         let inner_unmap = Rc::clone(&inner);
         window.connect_unmap(move |_| {
             if let Ok(mut guard) = inner_unmap.try_borrow_mut() {
+                guard.opaque_region_cleared = false;
                 if let Some(wl) = guard.wayland.as_mut() {
                     wl.on_parent_unmap();
                 }
@@ -2597,24 +2609,65 @@ fn resolve_gdk_pointer_root_and_time(last_pos: (i32, i32), last_time: u32) -> (i
     (last_pos.0, last_pos.1, time)
 }
 
+fn compute_linux_app_active(guard: &LinuxGtkInner) -> bool {
+    guard.window.is_active()
+        || guard
+            .managed_popouts
+            .values()
+            .any(|p| p.window.is_visible() && p.window.is_active())
+}
+
 fn sync_linux_app_focus_state(inner: &Rc<RefCell<LinuxGtkInner>>) {
-    if let Ok(mut guard) = inner.try_borrow_mut() {
-        let active = guard.window.is_active()
-            || guard
-                .managed_popouts
-                .values()
-                .any(|p| p.window.is_visible() && p.window.is_active());
-        if guard.focused != active {
-            guard.focused = active;
-            let (maximized, fullscreen) = (guard.maximized, guard.fullscreen);
-            guard
-                .events
-                .push_back(NativeWebViewEvent::WindowStateChanged {
-                    maximized,
-                    fullscreen,
-                    focused: active,
-                });
+    let should_defer_loss = if let Ok(mut guard) = inner.try_borrow_mut() {
+        let active = compute_linux_app_active(&guard);
+        if active {
+            guard.focus_loss_pending = false;
+            if !guard.focused {
+                guard.focused = true;
+                let (maximized, fullscreen) = (guard.maximized, guard.fullscreen);
+                guard
+                    .events
+                    .push_back(NativeWebViewEvent::WindowStateChanged {
+                        maximized,
+                        fullscreen,
+                        focused: true,
+                    });
+            }
+            false
+        } else if guard.focused && !guard.focus_loss_pending {
+            guard.focus_loss_pending = true;
+            true
+        } else {
+            false
         }
+    } else {
+        false
+    };
+
+    if should_defer_loss {
+        // Defer focus loss by one GLib idle turn so WM focus handoff between the main window
+        // and a standalone TGUI popout window never briefly throttles the map to 30 FPS or
+        // ducks in-game audio.
+        let inner_idle = Rc::clone(inner);
+        gtk::glib::idle_add_local_once(move || {
+            if let Ok(mut guard) = inner_idle.try_borrow_mut() {
+                if !guard.focus_loss_pending {
+                    return;
+                }
+                guard.focus_loss_pending = false;
+                if !compute_linux_app_active(&guard) && guard.focused {
+                    guard.focused = false;
+                    let (maximized, fullscreen) = (guard.maximized, guard.fullscreen);
+                    guard
+                        .events
+                        .push_back(NativeWebViewEvent::WindowStateChanged {
+                            maximized,
+                            fullscreen,
+                            focused: false,
+                        });
+                }
+            }
+        });
     }
 }
 
@@ -2749,7 +2802,6 @@ fn harden_webkit_webview_inner(
         settings.set_enable_page_cache(false);
         settings.set_enable_hyperlink_auditing(false);
     }
-    apply_webkit_safe_media_settings(webview);
 
     // Allowlist editing context menu items only on editable fields or active text selections
     // (plus InspectElement when DevTools is enabled); suppress everywhere else.

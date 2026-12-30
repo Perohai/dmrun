@@ -71,20 +71,20 @@ pub(crate) fn compute_wayland_render_poll_timeout(
     if acquire_retry_needed {
         return Duration::from_millis(2);
     }
-    if let Some(interval) = target_interval {
-        let mut wait = next_present_at
-            .map_or(interval, |due| due.saturating_duration_since(now))
-            .min(Duration::from_millis(50));
+    if static_skip_hit {
+        // Static frame skip: sleep cleanly (50 ms when idle/uncapped, >= 16 ms when pacing
+        // animated DMIs/tracks) and wake immediately via `wake_fd` on any new view/camera/UI
+        // mail instead of spinning at 144-240 Hz or flooding compositor frame callbacks.
+        let mut wait = Duration::from_millis(50);
         if let Some(deb) = debouncer_remaining {
             wait = wait.min(deb);
         }
         return wait;
     }
-    if static_skip_hit {
-        // Static frame skip: 0% GPU/CPU sleep woken immediately by `wake_fd` on new view/camera/UI
-        // mail or by `wl_callback.done` on the next VBlank (50 ms fallback avoids beating against
-        // 60 Hz / 16.67 ms VSync callbacks).
-        let mut wait = Duration::from_millis(50);
+    if let Some(interval) = target_interval {
+        let mut wait = next_present_at
+            .map_or(interval, |due| due.saturating_duration_since(now))
+            .min(Duration::from_millis(50));
         if let Some(deb) = debouncer_remaining {
             wait = wait.min(deb);
         }
@@ -151,7 +151,9 @@ pub(crate) struct WaylandRenderMail {
     pub gtk_scale: f64,
     pub stage_rect: Option<StageRectInfo>,
     pub drag_ghost_ops: Option<Vec<DrawOp>>,
+    pub drag_ghost_ops_dirty: bool,
     pub bench_extras: Option<SceneExtras>,
+    pub bench_extras_dirty: bool,
     pub server_wt_anchor: Option<(f64, f64)>,
     pub replay_time_ds: Option<f64>,
     pub telemetry_stream_enabled: bool,
@@ -264,7 +266,7 @@ impl WaylandRenderHandle {
         } else {
             None
         };
-        (fb.revealed, telemetry, fb.last_cutout)
+        (fb.revealed, telemetry, fb.last_cutout.take())
     }
 
     /// Deterministically stop and join the render thread so `wgpu::Surface<'static>`,
@@ -338,6 +340,9 @@ fn wayland_render_thread_main(
     let mut perf_gaps_ms: Vec<f32> = Vec::with_capacity(256);
 
     let mut local_cmds: Vec<WaylandCompositorCmd> = Vec::with_capacity(16);
+    let mut cached_drag_ghost_ops: Option<Vec<DrawOp>> = None;
+    let mut cached_bench_extras: Option<SceneExtras> = None;
+    let mut cached_view_animated_dmi: Option<(u64, u64, bool)> = None;
     let mut next_poll_timeout = Duration::ZERO;
 
     let memory_tier = gpu.info.memory_tier();
@@ -382,8 +387,6 @@ fn wayland_render_thread_main(
             alloc_h,
             gtk_scale,
             stage_rect,
-            drag_ghost_ops,
-            bench_extras,
             server_wt_anchor,
             replay_time_ds,
             telemetry_stream_enabled,
@@ -397,6 +400,14 @@ fn wayland_render_thread_main(
                 m.swapchain_dirty = false;
                 surface_dirty = true;
             }
+            if m.drag_ghost_ops_dirty {
+                m.drag_ghost_ops_dirty = false;
+                cached_drag_ghost_ops = m.drag_ghost_ops.take();
+            }
+            if m.bench_extras_dirty {
+                m.bench_extras_dirty = false;
+                cached_bench_extras = m.bench_extras.take();
+            }
             local_cmds.append(&mut m.cmds);
             (
                 m.render_settings.clone(),
@@ -405,8 +416,6 @@ fn wayland_render_thread_main(
                 m.alloc_h,
                 m.gtk_scale,
                 m.stage_rect,
-                m.drag_ghost_ops.clone(),
-                m.bench_extras.clone(),
                 m.server_wt_anchor,
                 m.replay_time_ds,
                 m.telemetry_stream_enabled,
@@ -505,8 +514,8 @@ fn wayland_render_thread_main(
         let logical_grid_changed = last_logical_grid != Some(logical_grid);
         let cfg = compositor.viewport_config();
 
-        let effective_vsync =
-            effective_swapchain_vsync(render_settings.vsync, render_settings.max_fps);
+        let eff_max_fps = effective_max_fps(render_settings.max_fps, is_software);
+        let effective_vsync = effective_swapchain_vsync(render_settings.vsync, eff_max_fps);
         let target_mode = select_wayland_present_mode(&present_modes);
         let target_latency = desired_wayland_frame_latency(is_software, effective_vsync);
 
@@ -670,7 +679,7 @@ fn wayland_render_thread_main(
 
         // 3. Pacing, occlusion skip, and GPU backpressure gate.
         let target_interval = compute_target_frame_interval(
-            render_settings.max_fps,
+            eff_max_fps,
             effective_vsync,
             is_low_vram,
             window_focused,
@@ -721,6 +730,7 @@ fn wayland_render_thread_main(
 
         let mut acquire_retry_needed = false;
         let mut static_skip_hit = false;
+        let mut static_skip_has_anim = false;
 
         if should_draw {
             let render_dt = now
@@ -744,7 +754,7 @@ fn wayland_render_thread_main(
                 }
             }
 
-            let mut live_extras = bench_extras
+            let mut live_extras = cached_bench_extras
                 .clone()
                 .map(|mut ex| {
                     ex.dt = render_dt;
@@ -754,7 +764,7 @@ fn wayland_render_thread_main(
                     dt: render_dt,
                     ..SceneExtras::default()
                 });
-            if let Some(ops) = drag_ghost_ops.as_ref() {
+            if let Some(ops) = cached_drag_ghost_ops.as_ref() {
                 live_extras.extra_overlay_ops = ops.clone();
             }
 
@@ -780,9 +790,35 @@ fn wayland_render_thread_main(
                     DpiScale::new(effective_scale as f32),
                 )
             {
-                // Strictly idempotent bare frame callback (never floods Wayland socket!).
-                clock.commit_bare_frame_callback();
+                let has_time_driven_anim = assets.in_flight_count() > 0
+                    || current_view.as_deref().is_some_and(|view| {
+                        let wt = compositor.anim().world_time_at(now_ms, preflight_ds);
+                        compositor.anim().has_active_animations_at(view, wt, Some(now_s))
+                            || {
+                                let ar = assets.revision();
+                                match cached_view_animated_dmi {
+                                    Some((vr, cached_ar, cached))
+                                        if vr == view_rev && cached_ar == ar =>
+                                    {
+                                        cached
+                                    }
+                                    _ => {
+                                        let has_anim =
+                                            view_has_animated_dmi_sprites(view, &assets);
+                                        cached_view_animated_dmi = Some((view_rev, ar, has_anim));
+                                        has_anim
+                                    }
+                                }
+                            }
+                    });
+                // Only request a bare Wayland frame callback when animated DMIs/tracks or
+                // streaming assets actually need VBlank-paced checks; completely static scenes
+                // sleep in `ppoll` and wake instantaneously via `wake_fd` on new view/UI mail.
+                if has_time_driven_anim && effective_vsync {
+                    clock.commit_bare_frame_callback();
+                }
                 static_skip_hit = true;
+                static_skip_has_anim = has_time_driven_anim;
                 let sample_ms = (now - last_fps_sample).as_secs_f32() * 1000.0;
                 last_fps_sample = now;
                 skip_count = skip_count.saturating_add(1);
@@ -946,8 +982,12 @@ fn wayland_render_thread_main(
             fb.telemetry_dirty = true;
         }
 
-        if effective_vsync && target_interval.is_none() && !skip_occluded && current_view.is_some()
+        if effective_vsync
+            && target_interval.is_none()
+            && !skip_occluded
+            && current_view.is_some()
             && !clock.is_frame_callback_pending()
+            && (!static_skip_hit || static_skip_has_anim)
         {
             clock.commit_bare_frame_callback();
         }
@@ -1032,6 +1072,17 @@ fn wayland_render_thread_main(
             resize_debouncer.remaining(now_after),
             now_after,
         );
+        if static_skip_hit && static_skip_has_anim && !effective_vsync {
+            let anim_poll = if is_software || !window_focused {
+                Duration::from_millis(33)
+            } else {
+                Duration::from_millis(16)
+            };
+            next_poll_timeout = next_poll_timeout.min(anim_poll);
+            if let Some(deb) = resize_debouncer.remaining(now_after) {
+                next_poll_timeout = next_poll_timeout.min(deb);
+            }
+        }
     }
 
     // Strict teardown order: drop Vulkan surface FIRST, then compositor, then GPU device, then Wayland clock.
@@ -1075,6 +1126,26 @@ mod tests {
         assert_eq!(
             compute_wayland_render_poll_timeout(
                 true, false, false, false, false, true, false, true, false, None, None, None, now
+            ),
+            Duration::from_millis(50)
+        );
+        // Capped 240 FPS static frame ALSO sleeps cleanly (`50 ms`, clamped by debouncer) instead
+        // of spinning at 4.16 ms intervals!
+        assert_eq!(
+            compute_wayland_render_poll_timeout(
+                true,
+                false,
+                false,
+                false,
+                false,
+                true,
+                false,
+                true,
+                false,
+                Some(Duration::from_micros(4_167)),
+                Some(now + Duration::from_micros(4_167)),
+                None,
+                now
             ),
             Duration::from_millis(50)
         );
