@@ -1,6 +1,7 @@
 use crate::protocol::{App, AppearanceFilter, AtomRow, DecodedView, ScreenObjRow, WireColor};
 use crate::scene::animate_state::{
-    AnimationState, sample_app_at, sample_core_tracks_for_app, sampled_color_to_wire,
+    AnimationState, sample_app_at, sample_app_at_with_base, sample_core_tracks_for_app,
+    sample_core_tracks_for_app_with_base, sampled_color_to_wire,
 };
 use crate::scene::layer::{
     order_grouped_ops, side_map_glide_row_delta, side_map_offset_row, side_map_step_row,
@@ -242,7 +243,7 @@ pub struct DrawOp {
     pub glide: Option<f32>,
     pub glide_anchor: Option<[f32; 2]>,
     pub screen: bool,
-    pub filters: Option<Vec<AppearanceFilter>>,
+    pub filters: Option<Arc<[AppearanceFilter]>>,
     pub group: Option<u64>,
     pub parent_group: Option<u64>,
     pub group_anchor: bool,
@@ -461,6 +462,7 @@ pub fn flatten_atom_with_side_map_glide_alpha(
     #[allow(clippy::too_many_arguments)]
     fn walk(
         app: &App,
+        root_pose: Option<crate::protocol::PoseOverride>,
         atom_id: u64,
         id: u64,
         tx: i32,
@@ -508,15 +510,62 @@ pub fn flatten_atom_with_side_map_glide_alpha(
             }
         }
 
+        let app_d = if top {
+            match root_pose {
+                Some(p) => p.dir,
+                None => app.d,
+            }
+        } else {
+            app.d
+        };
+        let app_x = if top {
+            match root_pose {
+                Some(p) => p.pixel_x,
+                None => app.x,
+            }
+        } else {
+            app.x
+        };
+        let app_y = if top {
+            match root_pose {
+                Some(p) => p.pixel_y,
+                None => app.y,
+            }
+        } else {
+            app.y
+        };
+        let app_step = if top {
+            match root_pose {
+                Some(p) => p.step,
+                None => app.step,
+            }
+        } else {
+            app.step
+        };
+
         // Sample `app.an` (and standalone animate overrides on root) at `world_time`.
         let sampled: Option<SampledAnim> = anim_ctx.and_then(|ac| {
-            let from_app = sample_app_at(app, ac.world_time);
+            let from_app = sample_app_at_with_base(
+                app,
+                ac.world_time,
+                app_x.unwrap_or(0.0),
+                app_y.unwrap_or(0.0),
+            );
             if from_app.is_some() {
                 from_app
             } else if top {
                 ac.anim
                     .standalone_tracks(atom_id)
-                    .and_then(|tracks| sample_core_tracks_for_app(tracks, None, app, ac.world_time))
+                    .and_then(|tracks| {
+                        sample_core_tracks_for_app_with_base(
+                            tracks,
+                            None,
+                            app,
+                            ac.world_time,
+                            app_x.unwrap_or(0.0),
+                            app_y.unwrap_or(0.0),
+                        )
+                    })
             } else {
                 None
             }
@@ -551,7 +600,7 @@ pub fn flatten_atom_with_side_map_glide_alpha(
         let d = sampled
             .as_ref()
             .and_then(|s| s.dir)
-            .or(app.d)
+            .or(app_d)
             .unwrap_or(dir);
         let eff_layer = sampled.as_ref().and_then(|s| s.layer).or(app.l);
 
@@ -591,7 +640,7 @@ pub fn flatten_atom_with_side_map_glide_alpha(
         let eff_x = sampled
             .as_ref()
             .and_then(|s| s.pixel_x)
-            .or(app.x)
+            .or(app_x)
             .unwrap_or(0.0);
         let eff_w = sampled
             .as_ref()
@@ -601,7 +650,7 @@ pub fn flatten_atom_with_side_map_glide_alpha(
         let eff_y = sampled
             .as_ref()
             .and_then(|s| s.pixel_y)
-            .or(app.y)
+            .or(app_y)
             .unwrap_or(0.0);
         let eff_z = sampled
             .as_ref()
@@ -616,14 +665,14 @@ pub fn flatten_atom_with_side_map_glide_alpha(
         let (node_ax, node_ay) = match app.va {
             Some([vx, vy]) => (anchor_px + vx, anchor_py + vy),
             None => (
-                anchor_px + app.x.unwrap_or(0.0),
-                anchor_py + app.y.unwrap_or(0.0),
+                anchor_px + app_x.unwrap_or(0.0),
+                anchor_py + app_y.unwrap_or(0.0),
             ),
         };
         let (sy, sr, sp, next_base_step_row, next_step_row_raw, next_pixel_accum) =
             if let Some(base) = side_y {
                 if top {
-                    let step_y = app.step.map_or(0.0, |s| s[1]);
+                    let step_y = app_step.map_or(0.0, |s| s[1]);
                     let pixel_y = eff_y - step_y;
                     let srr = side_map_step_row(ty, step_y);
                     let bsr = srr + (base_step_row - ty);
@@ -696,7 +745,7 @@ pub fn flatten_atom_with_side_map_glide_alpha(
             (None, None) => None,
         };
 
-        let filters: Option<Vec<AppearanceFilter>> = app
+        let filters: Option<Arc<[AppearanceFilter]>> = app
             .filters
             .as_ref()
             .filter(|f| !f.is_empty())
@@ -718,7 +767,7 @@ pub fn flatten_atom_with_side_map_glide_alpha(
                         }
                         nf
                     })
-                    .collect()
+                    .collect::<Arc<[_]>>()
             });
 
         let keep_together = (flags & KEEP_TOGETHER) != 0;
@@ -922,6 +971,7 @@ pub fn flatten_atom_with_side_map_glide_alpha(
             };
             walk(
                 capp,
+                None,
                 atom_id,
                 child_id,
                 tx,
@@ -1173,6 +1223,7 @@ pub fn flatten_atom_with_side_map_glide_alpha(
     let mut root_stack_sub = 0u64;
     walk(
         &atom.app,
+        atom.pose,
         atom_id,
         id,
         tx,
@@ -1376,7 +1427,7 @@ impl From<&DrawOp> for SubmapDrawOp {
             glide: op.glide,
             glide_anchor: op.glide_anchor,
             screen: op.screen,
-            filters: op.filters.clone(),
+            filters: op.filters.as_deref().map(|f| f.to_vec()),
             group: op.group,
             parent_group: op.parent_group,
             group_anchor: op.group_anchor,
@@ -1508,6 +1559,7 @@ pub fn extract_submap_batches(
                     anchor_y: None,
                     loc_mouse: None,
                     loc_plane: None,
+                    pose: None,
                 };
                 flatten_atom_animated(
                     &fake_atom,
@@ -2430,6 +2482,7 @@ mod tests {
             anchor_y: None,
             loc_mouse: None,
             loc_plane: None,
+            pose: None,
         };
         let mut ops = Vec::new();
         let mut mt = Vec::new();
@@ -2463,6 +2516,7 @@ mod tests {
             anchor_y: None,
             loc_mouse: None,
             loc_plane: None,
+            pose: None,
         };
         ops.clear();
         flatten_atom(&parallax_atom, &mut ops, &mut mt, &mut seq, Some([0.0, 0.0]));
@@ -2490,6 +2544,7 @@ mod tests {
             anchor_y: None,
             loc_mouse: None,
             loc_plane: None,
+            pose: None,
         };
         let lying_mob = AtomRow {
             id: 42,
@@ -2530,6 +2585,7 @@ mod tests {
             anchor_y: None,
             loc_mouse: None,
             loc_plane: None,
+            pose: None,
         };
         let view = DecodedView {
             is_delta: false,
@@ -2687,6 +2743,7 @@ mod tests {
             anchor_y: None,
             loc_mouse: None,
             loc_plane: None,
+            pose: None,
         };
 
         let mut ops = Vec::new();
@@ -2748,6 +2805,7 @@ mod tests {
             anchor_y: None,
             loc_mouse: None,
             loc_plane: None,
+            pose: None,
         };
 
         let mut ops = Vec::new();
@@ -2827,6 +2885,7 @@ mod tests {
             anchor_y: None,
             loc_mouse: None,
             loc_plane: None,
+            pose: None,
         };
 
         let view = DecodedView {
@@ -2942,6 +3001,7 @@ mod tests {
             anchor_y: None,
             loc_mouse: None,
             loc_plane: None,
+            pose: None,
         };
 
         // 1) Multi-tile KEEP_TOGETHER tram subfloor (f = PIXEL_SCALE | KEEP_TOGETHER = 544)
@@ -3134,6 +3194,7 @@ mod tests {
             anchor_y: None,
             loc_mouse: None,
             loc_plane: None,
+            pose: None,
         };
         let floor = row(1, 0, App { i: Some("floor.dmi".into()), ..Default::default() });
         let item = row(2, 1, child.clone());
@@ -3247,6 +3308,7 @@ mod tests {
             anchor_y: None,
             loc_mouse: None,
             loc_plane: None,
+            pose: None,
         };
         let mut ops = Vec::new();
         let mut mt = Vec::new();
@@ -3333,6 +3395,7 @@ mod tests {
             anchor_y: None,
             loc_mouse: None,
             loc_plane: None,
+            pose: None,
         };
         let mut ops = Vec::new();
         let mut mt = Vec::new();
@@ -3396,6 +3459,7 @@ mod tests {
             anchor_y: Some(0.0),
             loc_mouse: Some(1),
             loc_plane: Some(0),
+            pose: None,
         };
         let reset_row = AtomRow {
             id: 202,
@@ -3485,6 +3549,7 @@ mod tests {
                 anchor_y: None,
                 loc_mouse: None,
                 loc_plane: None,
+                pose: None,
             }
         };
         let mk_screen = |id: u64, dp: Option<u8>| ScreenObjRow {

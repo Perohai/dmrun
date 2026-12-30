@@ -35,7 +35,6 @@ use crate::render::sprite_particles::{
     EmittedParticleQuad, FALLBACK_PARTICLE_DOT_KEY, SpriteParticleManager,
     generate_fallback_particle_dot_rgba,
 };
-use crate::scene::animate_state::sample_core_tracks_for_app;
 use crate::scene::camera::{SEE_TURFS, is_full_xray};
 use crate::scene::dmi::{
     DmiTimelineTracker, MOVEMENT_STATE_PREFIX, dir_to_slot, lookup_state,
@@ -51,7 +50,8 @@ use crate::scene::{
     compute_stage_present_rect, extract_submap_batches_from_view, flatten_atom_with_side_map,
     flatten_atom_with_side_map_glide_alpha, infer_side_map,
     is_game_color_plate, is_secondary_map_screen_loc, order_grouped_ops, parse_color,
-    parse_screen_positions, sample_app_at, sample_filter_at, sample_loc_effective_alpha,
+    parse_screen_positions, sample_app_at, sample_app_at_with_base,
+    sample_core_tracks_for_app_with_base, sample_filter_at, sample_loc_effective_alpha,
     sampled_color_to_wire, select_active_game_color_plate, side_map_offset_row, side_map_step_row,
 };
 use serde::{Deserialize, Serialize};
@@ -447,10 +447,17 @@ struct PlaneGroupItem {
     composed_cm: Option<ColorRun>,
     transform: Option<Affine2D>,
     pivot: [f32; 2],
-    filters: Vec<AppearanceFilter>,
+    filters: Option<Arc<[AppearanceFilter]>>,
     target: Option<String>,
     origin_xy: [f32; 2],
     items: Vec<PlaneDrawItem>,
+}
+
+impl PlaneGroupItem {
+    #[inline]
+    fn filters_slice(&self) -> &[AppearanceFilter] {
+        self.filters.as_deref().unwrap_or(&[])
+    }
 }
 
 #[derive(Clone)]
@@ -653,7 +660,7 @@ enum PreparedStaticKind {
         blend: u8,
         composed_cm: Option<ColorRun>,
         transform: Option<Affine2D>,
-        filters: Vec<AppearanceFilter>,
+        filters: Option<Arc<[AppearanceFilter]>>,
         target: Option<Arc<str>>,
         icon_size: Option<[f32; 2]>,
     },
@@ -822,7 +829,7 @@ impl StaticOpEntry {
         let state = interner.intern(&op.state);
         let source = interner.intern_opt(op.source.as_deref());
         let target = interner.intern_opt(op.target.as_deref());
-        let filters = op.filters.map(Arc::<[AppearanceFilter]>::from);
+        let filters = op.filters;
         Self {
             id: op.id,
             icon,
@@ -878,38 +885,50 @@ impl StaticOpEntry {
 struct StaticAtomCacheKey {
     id: u64,
     app_ptr: usize,
-    x: i32,
-    y: i32,
+    effective_dir: Option<u8>,
     rank: u8,
     loc: Option<u64>,
-    anchor_x_bits: Option<u32>,
-    anchor_y_bits: Option<u32>,
-    glide_bits: Option<u32>,
     loc_mouse: Option<u8>,
     loc_plane: Option<i32>,
     inherited_alpha_bits: u32,
     side_map: bool,
+    /// Under BYOND `SIDE_MAP`, vertical pixel/step offsets cross non-linear half-tile
+    /// row thresholds, so include `(anchor_y + eff_py, step_y)` in the key only when `side_map`.
+    /// Under `TOPDOWN_MAP`, `(x, y, px, py)` changes hit the cache and translate linearly!
+    side_map_py_step_bits: Option<(u32, u32)>,
 }
 
 impl StaticAtomCacheKey {
     #[inline]
     fn from_atom(atom: &AtomRow, side_map: bool, inherited_alpha: f32) -> Self {
+        let side_map_py_step_bits = side_map.then(|| {
+            let py = atom.anchor_y.unwrap_or(0.0) + atom.effective_py().unwrap_or(0.0);
+            let sy = atom.effective_step_y();
+            (py.to_bits(), sy.to_bits())
+        });
         Self {
             id: atom.id,
             app_ptr: Arc::as_ptr(&atom.app) as usize,
-            x: atom.x,
-            y: atom.y,
+            effective_dir: atom.effective_dir(),
             rank: atom.rank,
             loc: atom.loc,
-            anchor_x_bits: atom.anchor_x.map(f32::to_bits),
-            anchor_y_bits: atom.anchor_y.map(f32::to_bits),
-            glide_bits: atom.glide.map(f32::to_bits),
             loc_mouse: atom.loc_mouse,
             loc_plane: atom.loc_plane,
             inherited_alpha_bits: inherited_alpha.to_bits(),
             side_map,
+            side_map_py_step_bits,
         }
     }
+}
+
+#[inline]
+fn atom_cache_base_coords(atom: &AtomRow) -> (i32, i32, f32, f32) {
+    (
+        atom.x,
+        atom.y,
+        atom.anchor_x.unwrap_or(0.0) + atom.effective_px().unwrap_or(0.0),
+        atom.anchor_y.unwrap_or(0.0) + atom.effective_py().unwrap_or(0.0),
+    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -952,6 +971,12 @@ struct CachedStaticAtomEntry {
     /// equality implies exact appearance identity.
     _pin_app: Arc<App>,
     _pin_screen_loc: Option<Arc<str>>,
+    /// Base `(tx, ty, anchor_x + eff_px, anchor_y + eff_py)` captured when flattened so
+    /// moving atoms without appearance changes translate linearly on cache hit!
+    base_tx: i32,
+    base_ty: i32,
+    base_px: f32,
+    base_py: f32,
     ops: Vec<StaticOpEntry>,
     maptext: Vec<MaptextOp>,
     particles: Vec<ParticleAnchorEntry>,
@@ -1032,15 +1057,22 @@ impl StaticAtomCache {
     }
 
     #[inline]
-    fn emit_entry(
+    #[allow(clippy::too_many_arguments)]
+    fn emit_entry_translated(
         entry: &CachedStaticAtomEntry,
         cache_slot: u32,
+        dtx: i32,
+        dty: i32,
+        dpx: f32,
+        dpy: f32,
         seq: &mut u64,
         out_ops: &mut Vec<StaticOpEntry>,
         out_mt: &mut Vec<MaptextOp>,
         out_pa: &mut Vec<ParticleAnchorEntry>,
     ) -> bool {
         let base_seq = *seq;
+        let has_shift = dtx != 0 || dty != 0 || dpx != 0.0 || dpy != 0.0;
+        let dty_px = (dty as f32) * 32.0;
         for (op_idx, tmpl) in entry.ops.iter().enumerate() {
             let mut op = tmpl.clone();
             op.seq += base_seq;
@@ -1049,6 +1081,23 @@ impl StaticAtomCache {
             op.parent_group = op.parent_group.map(|g| g + base_seq);
             op.cache_slot = cache_slot;
             op.cache_op_idx = op_idx.min(usize::from(u16::MAX)) as u16;
+            if has_shift {
+                op.tx = op.tx.wrapping_add(dtx);
+                op.ty = op.ty.wrapping_add(dty);
+                op.px += dpx;
+                op.py += dpy;
+                if dty != 0 {
+                    if let Some(sy) = op.side_y.as_mut() {
+                        *sy += dty_px;
+                    }
+                    if let Some(sp) = op.side_phys_y.as_mut() {
+                        *sp += dty_px;
+                    }
+                    if let Some(sr) = op.side_row.as_mut() {
+                        *sr = sr.wrapping_add(dty);
+                    }
+                }
+            }
             out_ops.push(op);
         }
         if !entry.maptext.is_empty() {
@@ -1058,6 +1107,20 @@ impl StaticAtomCache {
                 mt.group = mt.group.map(|g| g + base_seq);
                 mt.after_seq = mt.after_seq.map(|s| s + base_seq);
                 mt.before_seq += base_seq;
+                if has_shift {
+                    mt.tx = mt.tx.wrapping_add(dtx);
+                    mt.ty = mt.ty.wrapping_add(dty);
+                    mt.px += dpx;
+                    mt.py += dpy;
+                    if dty != 0 {
+                        if let Some(sy) = mt.side_y.as_mut() {
+                            *sy += dty_px;
+                        }
+                        if let Some(sr) = mt.side_row.as_mut() {
+                            *sr = sr.wrapping_add(dty);
+                        }
+                    }
+                }
                 out_mt.push(mt);
             }
         }
@@ -1067,6 +1130,20 @@ impl StaticAtomCache {
                 let mut pa = tmpl.clone();
                 pa.seq += base_seq;
                 pa.group = pa.group.map(|g| g + base_seq);
+                if has_shift {
+                    pa.tx = pa.tx.wrapping_add(dtx);
+                    pa.ty = pa.ty.wrapping_add(dty);
+                    pa.px += dpx;
+                    pa.py += dpy;
+                    if dty != 0 {
+                        if let Some(sy) = pa.side_y.as_mut() {
+                            *sy += dty_px;
+                        }
+                        if let Some(sr) = pa.side_row.as_mut() {
+                            *sr = sr.wrapping_add(dty);
+                        }
+                    }
+                }
                 out_pa.push(pa);
             }
         }
@@ -1074,10 +1151,24 @@ impl StaticAtomCache {
         had_pa
     }
 
-    /// Try to emit a cached static world atom directly from `prev_entries`.
+    #[inline]
+    fn emit_entry(
+        entry: &CachedStaticAtomEntry,
+        cache_slot: u32,
+        seq: &mut u64,
+        out_ops: &mut Vec<StaticOpEntry>,
+        out_mt: &mut Vec<MaptextOp>,
+        out_pa: &mut Vec<ParticleAnchorEntry>,
+    ) -> bool {
+        Self::emit_entry_translated(entry, cache_slot, 0, 0, 0.0, 0.0, seq, out_ops, out_mt, out_pa)
+    }
+
+    /// Try to emit a cached static world atom directly from `prev_entries`, translating
+    /// output coordinates linearly if the atom moved `(tx, ty, px, py)` with the same appearance.
     /// Returns `Some(had_particles)` on cache hit, or `None` on cache miss.
     fn try_reuse_atom(
         &mut self,
+        atom: &AtomRow,
         key: StaticAtomCacheKey,
         seq: &mut u64,
         out_ops: &mut Vec<StaticOpEntry>,
@@ -1087,7 +1178,14 @@ impl StaticAtomCache {
         let &old_slot = self.prev_atom_map.get(&key)?;
         let entry = self.prev_entries.get_mut(old_slot as usize)?.take()?;
         let new_slot = self.entries.len() as u32;
-        let had_pa = Self::emit_entry(&entry, new_slot, seq, out_ops, out_mt, out_pa);
+        let (cur_tx, cur_ty, cur_px, cur_py) = atom_cache_base_coords(atom);
+        let dtx = cur_tx.wrapping_sub(entry.base_tx);
+        let dty = cur_ty.wrapping_sub(entry.base_ty);
+        let dpx = cur_px - entry.base_px;
+        let dpy = cur_py - entry.base_py;
+        let had_pa = Self::emit_entry_translated(
+            &entry, new_slot, dtx, dty, dpx, dpy, seq, out_ops, out_mt, out_pa,
+        );
         self.entries.push(Some(entry));
         self.atom_map.insert(key, new_slot);
         self.atom_hits = self.atom_hits.wrapping_add(1);
@@ -1146,9 +1244,14 @@ impl StaticAtomCache {
         for op in self.tmp_ops.drain(..) {
             ops.push(StaticOpEntry::from_draw_op(op, &mut self.interner));
         }
+        let (base_tx, base_ty, base_px, base_py) = atom_cache_base_coords(atom);
         let entry = CachedStaticAtomEntry {
             _pin_app: Arc::clone(&atom.app),
             _pin_screen_loc: None,
+            base_tx,
+            base_ty,
+            base_px,
+            base_py,
             ops,
             maptext: std::mem::take(&mut self.tmp_mt),
             particles: std::mem::take(&mut self.tmp_pa),
@@ -1215,6 +1318,7 @@ impl StaticAtomCache {
                 anchor_y: None,
                 loc_mouse: None,
                 loc_plane,
+                pose: None,
             };
             let before_pa = self.tmp_pa.len();
             if let Some(p) = &effective_app.particles {
@@ -1257,6 +1361,10 @@ impl StaticAtomCache {
         let entry = CachedStaticAtomEntry {
             _pin_app: Arc::clone(&scr.app),
             _pin_screen_loc: Some(Arc::clone(&scr.screen_loc)),
+            base_tx: 0,
+            base_ty: 0,
+            base_px: 0.0,
+            base_py: 0.0,
             ops,
             maptext: std::mem::take(&mut self.tmp_mt),
             particles: std::mem::take(&mut self.tmp_pa),
@@ -1299,6 +1407,7 @@ struct StaticUnitSpan {
 enum MergeUnitSource {
     Static(usize, usize),
     Dynamic(usize, usize),
+    Departing(usize, usize),
 }
 
 #[derive(Clone, Copy)]
@@ -1403,8 +1512,9 @@ struct MultiPlaneScratch {
     /// Precomputed `resolve_side_map_overlaps` permutation of `prepared_static_units` indices
     /// for the zero-allocation static-only `SIDE_MAP` path.
     prepared_static_unit_order: Vec<usize>,
-    /// Reusable scratch buffers for unified static+dynamic `SIDE_MAP` overlap resolution.
+    /// Reusable scratch buffers for unified static+dynamic+departing `SIDE_MAP` overlap resolution.
     scratch_dyn_units: Vec<StaticUnitSpan>,
+    scratch_dep_units: Vec<StaticUnitSpan>,
     scratch_merged_units: Vec<MergedUnit>,
     /// When `false` (default), skip unused `RenderGraphBuilder` compilation on multi-plane frames.
     render_graph_telemetry_enabled: bool,
@@ -1414,11 +1524,8 @@ struct MultiPlaneScratch {
     sliced_cell_cache: HashMap<(usize, usize), (AtlasRegion, u64)>,
     /// Reusable per-emitter scratch quad vector for BYOND sprite particles.
     scratch_emitted_particles: Vec<EmittedParticleQuad>,
-    /// Per-slot dirty scissor region for the current frame:
-    /// - `None`: untouched this frame (requires `LoadOp::Clear`)
-    /// - `Some(None)`: written unscissored / full-viewport dirty (requires `LoadOp::Clear`)
-    /// - `Some(Some(rect))`: guaranteed transparent outside `rect` (can clear `rect` in-pass)
-    slot_dirty_rect: Vec<Option<Option<[u32; 4]>>>,
+    /// Per-slot dirty scissor region for the current frame (supports single-rect & multi-rect batches).
+    slot_dirty_rect: Vec<planes::SlotDirty>,
     /// Batched visible plane composites targeting `scene_target_key` (`(src_slot, pipe_idx, uniform_off)`).
     pending_scene_composites: Vec<(usize, usize, u32)>,
     /// Reusable scratch maps/sets for zero-copy `inline_simple_sprite_targets`.
@@ -2844,49 +2951,13 @@ impl WgpuCompositor {
                     self.resolve_sheet_index(device, queue, assets, &op.icon);
                 }
             }
-            if use_cached_departing && !self.cached_static_departing_ops.is_empty() {
-                // Merge two pre-sorted streams (dynamic ops + cached static departing ops) in O(D + S_dep)
-                // without re-flattening or re-sorting static departing atoms!
-                let mut dyn_keys = Vec::with_capacity(ordered_dyn.len());
-                compute_root_sort_keys(&ordered_dyn, &mut dyn_keys);
-                let total = ordered_dyn.len() + self.cached_static_departing_ops.len();
-                let mut merged_ops = Vec::with_capacity(total);
-                let mut merged_keys = Vec::with_capacity(total);
-                let mut di = 0usize;
-                let mut si = 0usize;
-                let s_ops = &self.cached_static_departing_ops;
-                let s_keys = &self.cached_static_departing_keys;
-                let mut dyn_iter = ordered_dyn.into_iter();
-                let mut cur_d = dyn_iter.next();
-                while cur_d.is_some() || si < s_ops.len() {
-                    let take_dyn = match (&cur_d, si < s_ops.len()) {
-                        (Some(_), false) => true,
-                        (None, true) => false,
-                        (Some(_), true) => {
-                            dyn_keys[di].cmp_depth(&s_keys[si]) != Ordering::Greater
-                        }
-                        (None, false) => break,
-                    };
-                    if take_dyn {
-                        merged_ops.push(cur_d.take().unwrap());
-                        merged_keys.push(dyn_keys[di]);
-                        di += 1;
-                        cur_d = dyn_iter.next();
-                    } else {
-                        merged_ops.push(s_ops[si].clone());
-                        merged_keys.push(s_keys[si]);
-                        si += 1;
-                    }
-                }
-                self.scratch_dynamic_ops = merged_ops;
-                self.scratch_dynamic_keys = merged_keys;
-            } else {
-                compute_root_sort_keys(&ordered_dyn, &mut self.scratch_dynamic_keys);
-                self.scratch_dynamic_ops = ordered_dyn;
-            }
+            // Keep `cached_static_departing_ops` completely separate and merge it directly by
+            // index inside `pack_frame_sprites` as a read-only 4th stream (zero `DrawOp::clone`!).
+            compute_root_sort_keys(&ordered_dyn, &mut self.scratch_dynamic_keys);
+            self.scratch_dynamic_ops = ordered_dyn;
         }
-        let use_direct_cached_departing =
-            !has_live_dyn && use_cached_departing && !self.cached_static_departing_ops.is_empty();
+        let has_cached_departing_stream =
+            use_cached_departing && !self.cached_static_departing_ops.is_empty();
 
         // 7b. Rasterize active `maptext` ops (runechat, screentips, HUD counters) into Mega-Atlas
         //     at actual `output_target` texel density (capped <= 3x so HiDPI stays sharp without bloat).
@@ -2921,17 +2992,15 @@ impl WgpuCompositor {
         // 9. Decide whether this frame needs real multi-plane SS13 composition or 1-Draw-Call fast path
         //    BEFORE syncing `transient_pool`: multi-plane SS13 renders via `plane_targets`, so
         //    allocating `transient_pool` in multi-plane mode would waste 10–20 full-screen textures!
-        let active_dyn_slice = if use_direct_cached_departing {
-            self.cached_static_departing_ops.as_slice()
-        } else {
-            self.scratch_dynamic_ops.as_slice()
-        };
-        let has_dynamic_groups_or_targets = active_dyn_slice.iter().any(|op| {
+        let op_needs_plane = |op: &DrawOp| {
             op.group_anchor
                 || op.source.is_some()
                 || op.target.is_some()
                 || op.filters.as_ref().is_some_and(|f| !f.is_empty())
-        });
+        };
+        let has_dynamic_groups_or_targets = self.scratch_dynamic_ops.iter().any(op_needs_plane)
+            || (has_cached_departing_stream
+                && self.cached_static_departing_ops.iter().any(op_needs_plane));
         let needs_plane_pipeline = self.cached_view_pipeline
             && (self.cached_plane_masters.values().any(|pm| {
                 pm.blend_mode >= 2
@@ -2968,13 +3037,11 @@ impl WgpuCompositor {
 
         if need_compile_graph {
             let mut plane_specs = self.cached_plane_specs.clone();
-            let active_dyn_for_graph = if use_direct_cached_departing {
-                self.cached_static_departing_ops.as_slice()
-            } else {
-                self.scratch_dynamic_ops.as_slice()
-            };
-            if !active_dyn_for_graph.is_empty() {
-                augment_plane_specs(&mut plane_specs, active_dyn_for_graph);
+            if !self.scratch_dynamic_ops.is_empty() {
+                augment_plane_specs(&mut plane_specs, &self.scratch_dynamic_ops);
+            }
+            if has_cached_departing_stream {
+                augment_plane_specs(&mut plane_specs, &self.cached_static_departing_ops);
             }
             if let Some(ex) = extras {
                 if !ex.extra_planes.is_empty() {
@@ -3037,7 +3104,7 @@ impl WgpuCompositor {
             time_ds,
             needs_plane_pipeline,
             split_world_hud,
-            use_direct_cached_departing,
+            has_cached_departing_stream,
         );
 
         // 11b. Mid-frame Mega-Atlas eviction consistency guard:
@@ -3077,7 +3144,7 @@ impl WgpuCompositor {
                     time_ds,
                     needs_plane_pipeline,
                     split_world_hud,
-                    use_direct_cached_departing,
+                    has_cached_departing_stream,
                 );
                 // Hard safety net: if a single pathological frame's working set exceeded `max_layers`
                 // even after retry, neutralize any evicted instance to the transparent fallback tile
@@ -3567,6 +3634,7 @@ impl WgpuCompositor {
                 if !is_glide_dynamic && !has_override && !loc_alpha_dynamic {
                     let key = StaticAtomCacheKey::from_atom(atom, side_map, static_inherited_alpha);
                     if let Some(had_pa) = self.static_atom_cache.try_reuse_atom(
+                        atom,
                         key,
                         &mut seq,
                         &mut static_ops,
@@ -3733,6 +3801,7 @@ impl WgpuCompositor {
                                     anchor_y: None,
                                     loc_mouse: None,
                                     loc_plane: Some(plane_id),
+                                    pose: None,
                                 };
                                 let before_pa = particle_anchors.len();
                                 if let Some(p) = &carrier_app.particles {
@@ -3830,6 +3899,7 @@ impl WgpuCompositor {
                             anchor_y: None,
                             loc_mouse: None,
                             loc_plane: None,
+                            pose: None,
                         };
                         let before_pa = particle_anchors.len();
                         if let Some(p) = &screen_app.particles {
@@ -5486,11 +5556,7 @@ impl WgpuCompositor {
                             blend: op.blend,
                             composed_cm: op.group_or_relay_cm.clone(),
                             transform: op.transform,
-                            filters: op
-                                .filters
-                                .as_deref()
-                                .map(<[AppearanceFilter]>::to_vec)
-                                .unwrap_or_default(),
+                            filters: op.filters.clone(),
                             target: op.target.clone(),
                             icon_size,
                         },
@@ -5765,7 +5831,7 @@ impl WgpuCompositor {
         time_ds: f64,
         needs_plane_pipeline: bool,
         split_world_hud: bool,
-        use_direct_cached_departing: bool,
+        use_cached_departing: bool,
     ) {
         self.scratch_instances.clear();
         self.scratch_instance_gens.clear();
@@ -5813,21 +5879,22 @@ impl WgpuCompositor {
         }
         ungrouped_extras.sort_by(|a, b| a.sort_key().cmp_depth(&b.sort_key()));
 
-        // Departing smooth-camera edge atoms were already cached per `view_rev` (zero re-flatten!)
-        // and either read directly from `cached_static_departing_ops` or merged with dynamic ops.
-        let (dyn_ops_vec, dyn_keys_vec) = if use_direct_cached_departing {
+        // Departing smooth-camera edge atoms are cached per `view_rev` and read directly as a
+        // separate read-only 4th stream alongside `scratch_dynamic_ops` (zero `DrawOp::clone`!).
+        let dyn_ops_vec = std::mem::take(&mut self.scratch_dynamic_ops);
+        let dyn_keys_vec = std::mem::take(&mut self.scratch_dynamic_keys);
+        let (dep_ops_vec, dep_keys_vec) = if use_cached_departing {
             (
                 std::mem::take(&mut self.cached_static_departing_ops),
                 std::mem::take(&mut self.cached_static_departing_keys),
             )
         } else {
-            (
-                std::mem::take(&mut self.scratch_dynamic_ops),
-                std::mem::take(&mut self.scratch_dynamic_keys),
-            )
+            (Vec::new(), Vec::new())
         };
         let dyn_ops_slice: &[DrawOp] = &dyn_ops_vec;
         let dyn_keys_slice: &[OpSortKey] = &dyn_keys_vec;
+        let dep_ops_slice: &[DrawOp] = &dep_ops_vec;
+        let dep_keys_slice: &[OpSortKey] = &dep_keys_vec;
 
         // Active nested `KEEP_TOGETHER` / filtered group stack.
         let mut group_stack = std::mem::take(&mut self.group_stack);
@@ -5945,7 +6012,7 @@ impl WgpuCompositor {
                         push_sprite_item(&mut frame.group.items, pt.blend_bucket, idx);
                     }
                 }
-                if frame.group.items.is_empty() && frame.group.filters.is_empty() {
+                if frame.group.items.is_empty() && frame.group.filters_slice().is_empty() {
                     continue;
                 }
                 // Fast-path inline flattening for trivial / pure-RGB-tint `KEEP_TOGETHER` groups
@@ -5954,6 +6021,13 @@ impl WgpuCompositor {
                 // alpha == 1.0: drawing children directly into the parent/plane instanced batch
                 // is mathematically bit-identical and avoids 2 full-viewport offscreen passes per atom!
                 let inlined = try_inline_trivial_group(&mut frame.group, instances, cms);
+                if !inlined {
+                    // For filtered groups with leaf sprites only, fold pre-filter `composed_cm`,
+                    // `alpha`, and `transform` directly into each child `SpriteInstanceCompact`
+                    // (eliminating `dmrun_group_color_matrix` + `dmrun_group_pre_filter_transform`
+                    // passes AND normalizing identical-filter groups for multi-scissor batching!).
+                    fold_filtered_group_pre_passes(&mut frame.group, instances, cms);
+                }
                 let is_star_group = frame
                     .group
                     .target
@@ -6029,7 +6103,7 @@ impl WgpuCompositor {
                                 $origin[0] + wrap_size[0] * 0.5,
                                 $origin[1] + wrap_size[1] * 0.5,
                             ],
-                            filters: Vec::new(),
+                            filters: None,
                             target: Some(rt_name),
                             origin_xy: $origin,
                             items: vec![PlaneDrawItem::Sprites {
@@ -6453,9 +6527,9 @@ impl WgpuCompositor {
         }
 
         macro_rules! emit_dynamic_op {
-            ($di:expr) => {{
+            ($ops:expr, $di:expr) => {{
                 let di: usize = $di;
-                let op = &dyn_ops_slice[di];
+                let op = &$ops[di];
                     if op.group_anchor {
                         if needs_plane_pipeline {
                             if let Some(gid) = op.group {
@@ -6518,7 +6592,7 @@ impl WgpuCompositor {
                                             origin_xy[0] + half[0],
                                             origin_xy[1] + half[1],
                                         ],
-                                        filters: op.filters.clone().unwrap_or_default(),
+                                        filters: op.filters.clone(),
                                         target: op.target.clone(),
                                         origin_xy,
                                         items: Vec::new(),
@@ -6758,21 +6832,24 @@ impl WgpuCompositor {
                 }};
         }
 
-        // 3-way depth-ordered merge: static prepared ops + dynamic ops + ungrouped maptext/particles!
-        // Note: We clone nothing in any path by indexing `self.prepared_static_ops` / `dyn_ops_slice` directly.
+        // 4-way depth-ordered merge: static prepared ops + dynamic ops + cached departing ops + ungrouped maptext/particles!
+        // Note: We clone nothing in any path by indexing each pre-sorted slice directly.
         let s_len = self.prepared_static_ops.len();
         let d_len = dyn_ops_slice.len();
+        let p_len = dep_ops_slice.len();
         let e_len = ungrouped_extras.len();
 
         if !self.cached_side_map {
             let mut cur_si = 0usize;
             let mut cur_di = 0usize;
+            let mut cur_pi = 0usize;
             let mut cur_ei = 0usize;
-            while cur_si < s_len || cur_di < d_len || cur_ei < e_len {
-                // Choose smallest sort_key among the 3 streams (static <= dynamic <= extra).
+            while cur_si < s_len || cur_di < d_len || cur_pi < p_len || cur_ei < e_len {
+                // Choose smallest sort_key among the 4 streams (static <= dynamic <= departing <= extra).
                 let pick: u8 = {
                     let sk = (cur_si < s_len).then(|| self.prepared_static_ops[cur_si].sort_key);
                     let dk = (cur_di < d_len).then(|| dyn_keys_slice[cur_di]);
+                    let pk = (cur_pi < p_len).then(|| dep_keys_slice[cur_pi]);
                     let ek = (cur_ei < e_len).then(|| ungrouped_extras[cur_ei].sort_key());
                     let mut best_kind = 0u8;
                     let mut best_key: Option<OpSortKey> = None;
@@ -6786,9 +6863,15 @@ impl WgpuCompositor {
                             best_kind = 1;
                         }
                     }
+                    if let Some(k) = pk {
+                        if best_key.map_or(true, |bk| k.cmp_depth(&bk) == Ordering::Less) {
+                            best_key = Some(k);
+                            best_kind = 2;
+                        }
+                    }
                     if let Some(k) = ek {
                         if best_key.map_or(true, |bk| k.cmp_depth(&bk) == Ordering::Less) {
-                            best_kind = 2;
+                            best_kind = 3;
                         }
                     }
                     best_kind
@@ -6799,8 +6882,12 @@ impl WgpuCompositor {
                         cur_si += 1;
                     }
                     1 => {
-                        emit_dynamic_op!(cur_di);
+                        emit_dynamic_op!(dyn_ops_slice, cur_di);
                         cur_di += 1;
+                    }
+                    2 => {
+                        emit_dynamic_op!(dep_ops_slice, cur_pi);
+                        cur_pi += 1;
                     }
                     _ => {
                         emit_extra_op!(cur_ei);
@@ -6808,7 +6895,7 @@ impl WgpuCompositor {
                     }
                 }
             }
-        } else if d_len == 0 {
+        } else if d_len == 0 && p_len == 0 {
             // Static-only SIDE_MAP fast path: reuse precomputed overlap-resolved unit order
             // with zero per-frame allocations or overlap graph rebuilds.
             let static_units = std::mem::take(&mut self.mp_scratch.prepared_static_units);
@@ -6837,10 +6924,11 @@ impl WgpuCompositor {
             self.mp_scratch.prepared_static_units = static_units;
             self.mp_scratch.prepared_static_unit_order = static_unit_order;
         } else {
-            // Unified SIDE_MAP merge: monotonically merge static + dynamic root units in baseline
-            // depth order, resolve physical-Y overlaps across the unified stream, then emit each
-            // top-level unit atomically so KEEP_TOGETHER / filtered groups stay contiguous.
+            // Unified SIDE_MAP merge: monotonically merge static + dynamic + departing root units
+            // in baseline depth order, resolve physical-Y overlaps across the unified stream, then
+            // emit each top-level unit atomically so KEEP_TOGETHER / filtered groups stay contiguous.
             let mut dyn_units = std::mem::take(&mut self.mp_scratch.scratch_dyn_units);
+            let mut dep_units = std::mem::take(&mut self.mp_scratch.scratch_dep_units);
             let mut merged_units = std::mem::take(&mut self.mp_scratch.scratch_merged_units);
             extract_dyn_units(
                 dyn_ops_slice,
@@ -6849,9 +6937,17 @@ impl WgpuCompositor {
                 now_ms,
                 &mut dyn_units,
             );
+            extract_dyn_units(
+                dep_ops_slice,
+                dep_keys_slice,
+                camera,
+                now_ms,
+                &mut dep_units,
+            );
             merge_side_map_units(
                 &self.mp_scratch.prepared_static_units,
                 &dyn_units,
+                &dep_units,
                 &mut merged_units,
             );
             let mut cur_ei = 0usize;
@@ -6873,7 +6969,12 @@ impl WgpuCompositor {
                     }
                     MergeUnitSource::Dynamic(start, end) => {
                         for cur_di in start..end {
-                            emit_dynamic_op!(cur_di);
+                            emit_dynamic_op!(dyn_ops_slice, cur_di);
+                        }
+                    }
+                    MergeUnitSource::Departing(start, end) => {
+                        for cur_pi in start..end {
+                            emit_dynamic_op!(dep_ops_slice, cur_pi);
                         }
                     }
                 }
@@ -6883,6 +6984,7 @@ impl WgpuCompositor {
                 cur_ei += 1;
             }
             self.mp_scratch.scratch_dyn_units = dyn_units;
+            self.mp_scratch.scratch_dep_units = dep_units;
             self.mp_scratch.scratch_merged_units = merged_units;
         }
 
@@ -6971,12 +7073,11 @@ impl WgpuCompositor {
         self.group_stack = group_stack;
         let _ = fallback_region;
         self.last_frame_used_layers_mask = frame_layers_mask;
-        if use_direct_cached_departing {
-            self.cached_static_departing_ops = dyn_ops_vec;
-            self.cached_static_departing_keys = dyn_keys_vec;
-        } else {
-            self.scratch_dynamic_ops = dyn_ops_vec;
-            self.scratch_dynamic_keys = dyn_keys_vec;
+        self.scratch_dynamic_ops = dyn_ops_vec;
+        self.scratch_dynamic_keys = dyn_keys_vec;
+        if use_cached_departing {
+            self.cached_static_departing_ops = dep_ops_vec;
+            self.cached_static_departing_keys = dep_keys_vec;
         }
         self.dmi_timelines.end_frame_prune();
     }
@@ -8902,57 +9003,68 @@ fn extract_dyn_units(
     }
 }
 
-/// Merge monotonic baseline-ordered static and dynamic root units and resolve BYOND 516
-/// `SIDE_MAP` physical-Y overlaps across the unified stream without cloning any `DrawOp`.
+/// Merge monotonic baseline-ordered static, dynamic, and cached departing root units and
+/// resolve BYOND 516 `SIDE_MAP` physical-Y overlaps across the unified stream without cloning.
 fn merge_side_map_units(
     static_units: &[StaticUnitSpan],
     dyn_units: &[StaticUnitSpan],
+    dep_units: &[StaticUnitSpan],
     out: &mut Vec<MergedUnit>,
 ) {
     out.clear();
-    out.reserve(static_units.len() + dyn_units.len());
+    out.reserve(static_units.len() + dyn_units.len() + dep_units.len());
     let mut su = 0usize;
     let mut du = 0usize;
-    while su < static_units.len() && du < dyn_units.len() {
-        if dyn_units[du]
-            .sort_key
-            .cmp_depth(&static_units[su].sort_key)
-            == Ordering::Less
-        {
-            let u = dyn_units[du];
-            out.push(MergedUnit {
-                source: MergeUnitSource::Dynamic(u.start, u.end),
-                sort_key: u.sort_key,
-                overlap_key: u.overlap_key,
-            });
-            du += 1;
-        } else {
-            let u = static_units[su];
-            out.push(MergedUnit {
-                source: MergeUnitSource::Static(u.start, u.end),
-                sort_key: u.sort_key,
-                overlap_key: u.overlap_key,
-            });
-            su += 1;
+    let mut pu = 0usize;
+    while su < static_units.len() || du < dyn_units.len() || pu < dep_units.len() {
+        let mut best_kind = 0u8;
+        let mut best_key: Option<OpSortKey> = None;
+        if su < static_units.len() {
+            best_key = Some(static_units[su].sort_key);
+            best_kind = 0;
         }
-    }
-    while su < static_units.len() {
-        let u = static_units[su];
-        out.push(MergedUnit {
-            source: MergeUnitSource::Static(u.start, u.end),
-            sort_key: u.sort_key,
-            overlap_key: u.overlap_key,
-        });
-        su += 1;
-    }
-    while du < dyn_units.len() {
-        let u = dyn_units[du];
-        out.push(MergedUnit {
-            source: MergeUnitSource::Dynamic(u.start, u.end),
-            sort_key: u.sort_key,
-            overlap_key: u.overlap_key,
-        });
-        du += 1;
+        if du < dyn_units.len() {
+            let k = dyn_units[du].sort_key;
+            if best_key.map_or(true, |bk| k.cmp_depth(&bk) == Ordering::Less) {
+                best_key = Some(k);
+                best_kind = 1;
+            }
+        }
+        if pu < dep_units.len() {
+            let k = dep_units[pu].sort_key;
+            if best_key.map_or(true, |bk| k.cmp_depth(&bk) == Ordering::Less) {
+                best_kind = 2;
+            }
+        }
+        match best_kind {
+            0 => {
+                let u = static_units[su];
+                out.push(MergedUnit {
+                    source: MergeUnitSource::Static(u.start, u.end),
+                    sort_key: u.sort_key,
+                    overlap_key: u.overlap_key,
+                });
+                su += 1;
+            }
+            1 => {
+                let u = dyn_units[du];
+                out.push(MergedUnit {
+                    source: MergeUnitSource::Dynamic(u.start, u.end),
+                    sort_key: u.sort_key,
+                    overlap_key: u.overlap_key,
+                });
+                du += 1;
+            }
+            _ => {
+                let u = dep_units[pu];
+                out.push(MergedUnit {
+                    source: MergeUnitSource::Departing(u.start, u.end),
+                    sort_key: u.sort_key,
+                    overlap_key: u.overlap_key,
+                });
+                pu += 1;
+            }
+        }
     }
     resolve_side_map_overlaps(out, |u| u.overlap_key);
 }
@@ -8967,15 +9079,15 @@ fn collect_particle_anchors(
     out: &mut Vec<ParticleAnchorEntry>,
 ) {
     let px = atom.anchor_x.unwrap_or(0.0)
-        + atom.app.x.unwrap_or(0.0)
+        + atom.effective_px().unwrap_or(0.0)
         + atom.app.w.unwrap_or(0.0);
     let py = atom.anchor_y.unwrap_or(0.0)
-        + atom.app.y.unwrap_or(0.0)
+        + atom.effective_py().unwrap_or(0.0)
         + atom.app.z.unwrap_or(0.0);
     let anchor_y = atom.anchor_y.unwrap_or(0.0);
-    let eff_y = atom.app.y.unwrap_or(0.0);
+    let eff_y = atom.effective_py().unwrap_or(0.0);
     let (side_y, side_row) = if side_map && abs.is_none() {
-        let step_y = atom.app.step.map_or(0.0, |s| s[1]);
+        let step_y = atom.effective_step_y();
         let bsr = side_map_step_row(atom.y, step_y);
         let acc = anchor_y + (eff_y - step_y);
         (
@@ -9129,12 +9241,12 @@ fn collect_nested_particle_anchors(
         }
     }
     let anchor_y = atom.anchor_y.unwrap_or(0.0);
-    let eff_y = atom.app.y.unwrap_or(0.0);
+    let eff_y = atom.effective_py().unwrap_or(0.0);
     let px = atom.anchor_x.unwrap_or(0.0)
-        + atom.app.x.unwrap_or(0.0)
+        + atom.effective_px().unwrap_or(0.0)
         + atom.app.w.unwrap_or(0.0);
     let py = anchor_y + eff_y + atom.app.z.unwrap_or(0.0);
-    let step_y = atom.app.step.map_or(0.0, |s| s[1]);
+    let step_y = atom.effective_step_y();
     let base_step_row = side_map_step_row(atom.y, step_y);
     let pixel_accum = anchor_y + (eff_y - step_y);
     let (side_y, side_row) = if side_map && abs.is_none() {
@@ -9309,6 +9421,91 @@ fn tint_rgba_to_cm(tint_rgba: u32) -> ColorMatrixGpu {
     }
 }
 
+#[inline]
+fn is_std_src_over_bucket(b: u8) -> bool {
+    b == 0 || b == BLEND_BUCKET_FORCE_NEAREST
+}
+
+#[inline]
+fn is_pure_translation_affine([ga, gb, _, gd, ge, _]: [f32; 6]) -> bool {
+    (ga - 1.0).abs() <= 1e-5
+        && gb.abs() <= 1e-5
+        && gd.abs() <= 1e-5
+        && (ge - 1.0).abs() <= 1e-5
+}
+
+#[inline]
+fn apply_group_transform_to_inst(inst: &mut SpriteInstanceCompact, pivot: [f32; 2], tr: [f32; 6]) {
+    let [ga, gb, gc, gd, ge, gf] = tr;
+    if is_pure_translation_affine(tr) {
+        inst.pos_size[0] += gc;
+        inst.pos_size[1] += gf;
+        if inst.clip_rect[2] > inst.clip_rect[0] && inst.clip_rect[3] > inst.clip_rect[1] {
+            inst.clip_rect[0] += gc;
+            inst.clip_rect[1] += gf;
+            inst.clip_rect[2] += gc;
+            inst.clip_rect[3] += gf;
+        }
+        return;
+    }
+    let [sa, sb, sd, se] = inst.affine_abcd;
+    let [x, y, w, h] = inst.pos_size;
+    let cx = x + w * 0.5;
+    let cy = y + h * 0.5;
+    let dx = cx - pivot[0];
+    let dy = cy - pivot[1];
+    let new_cx = pivot[0] + (ga * dx + gb * dy) + gc;
+    let new_cy = pivot[1] + (gd * dx + ge * dy) + gf;
+    inst.pos_size[0] = new_cx - w * 0.5;
+    inst.pos_size[1] = new_cy - h * 0.5;
+    inst.affine_abcd = [
+        ga * sa + gb * sd,
+        ga * sb + gb * se,
+        gd * sa + ge * sd,
+        gd * sb + ge * se,
+    ];
+}
+
+#[inline]
+fn inst_cm_stage_count(inst: &SpriteInstanceCompact) -> usize {
+    if inst.cm_index > 0 {
+        ((inst.cm_index >> 20) as usize) + 1
+    } else if inst.tint_rgba != 0xFFFF_FFFF {
+        1
+    } else {
+        0
+    }
+}
+
+fn append_cm_run_to_inst(
+    inst: &mut SpriteInstanceCompact,
+    run: &[ColorMatrixGpu],
+    cms: &mut Vec<ColorMatrixGpu>,
+) {
+    let start = (cms.len() as u32) + 1;
+    let mut count = 0u32;
+    if inst.cm_index > 0 {
+        let src_start = ((inst.cm_index & 0xFFFFF) - 1) as usize;
+        let src_len = ((inst.cm_index >> 20) as usize) + 1;
+        for k in 0..src_len {
+            let existing = cms[src_start + k];
+            cms.push(existing);
+            count += 1;
+        }
+    } else if inst.tint_rgba != 0xFFFF_FFFF {
+        cms.push(tint_rgba_to_cm(inst.tint_rgba));
+        count += 1;
+    }
+    for &cm in run {
+        cms.push(cm);
+        count += 1;
+    }
+    if count > 0 {
+        inst.tint_rgba = 0xFFFF_FFFF;
+        inst.cm_index = start | ((count - 1) << 20);
+    }
+}
+
 /// Check if a `PlaneGroupItem` can be inlined directly into its parent/plane draw list without an
 /// offscreen render target:
 /// - 0-sprite groups with no target/filters are discarded immediately.
@@ -9322,7 +9519,7 @@ fn try_inline_trivial_group(
     instances: &mut [SpriteInstanceCompact],
     cms: &mut Vec<ColorMatrixGpu>,
 ) -> bool {
-    if group.target.is_some() || !group.filters.is_empty() {
+    if group.target.is_some() || !group.filters_slice().is_empty() {
         return false;
     }
     // Discard 0-sprite groups and fully transparent groups outright.
@@ -9331,78 +9528,9 @@ fn try_inline_trivial_group(
         return true;
     }
 
-    let is_std_src_over = |b: u8| b == 0 || b == BLEND_BUCKET_FORCE_NEAREST;
-    let is_pure_translation = |[ga, gb, _, gd, ge, _]: [f32; 6]| -> bool {
-        (ga - 1.0).abs() <= 1e-5
-            && gb.abs() <= 1e-5
-            && gd.abs() <= 1e-5
-            && (ge - 1.0).abs() <= 1e-5
-    };
-    let apply_group_transform_to_inst =
-        |inst: &mut SpriteInstanceCompact, pivot: [f32; 2], tr: [f32; 6]| {
-            let [ga, gb, gc, gd, ge, gf] = tr;
-            if is_pure_translation(tr) {
-                inst.pos_size[0] += gc;
-                inst.pos_size[1] += gf;
-                if inst.clip_rect[2] > inst.clip_rect[0] && inst.clip_rect[3] > inst.clip_rect[1] {
-                    inst.clip_rect[0] += gc;
-                    inst.clip_rect[1] += gf;
-                    inst.clip_rect[2] += gc;
-                    inst.clip_rect[3] += gf;
-                }
-                return;
-            }
-            let [sa, sb, sd, se] = inst.affine_abcd;
-            let [x, y, w, h] = inst.pos_size;
-            let cx = x + w * 0.5;
-            let cy = y + h * 0.5;
-            let dx = cx - pivot[0];
-            let dy = cy - pivot[1];
-            let new_cx = pivot[0] + (ga * dx + gb * dy) + gc;
-            let new_cy = pivot[1] + (gd * dx + ge * dy) + gf;
-            inst.pos_size[0] = new_cx - w * 0.5;
-            inst.pos_size[1] = new_cy - h * 0.5;
-            inst.affine_abcd = [
-                ga * sa + gb * sd,
-                ga * sb + gb * se,
-                gd * sa + ge * sd,
-                gd * sb + ge * se,
-            ];
-        };
-    let inst_cm_stages = |inst: &SpriteInstanceCompact| -> usize {
-        if inst.cm_index > 0 {
-            ((inst.cm_index >> 20) as usize) + 1
-        } else if inst.tint_rgba != 0xFFFF_FFFF {
-            1
-        } else {
-            0
-        }
-    };
-    let append_cm_run_to_inst =
-        |inst: &mut SpriteInstanceCompact, run: &[ColorMatrixGpu], cms: &mut Vec<ColorMatrixGpu>| {
-            let start = (cms.len() as u32) + 1;
-            let mut count = 0u32;
-            if inst.cm_index > 0 {
-                let src_start = ((inst.cm_index & 0xFFFFF) - 1) as usize;
-                let src_len = ((inst.cm_index >> 20) as usize) + 1;
-                for k in 0..src_len {
-                    let existing = cms[src_start + k];
-                    cms.push(existing);
-                    count += 1;
-                }
-            } else if inst.tint_rgba != 0xFFFF_FFFF {
-                cms.push(tint_rgba_to_cm(inst.tint_rgba));
-                count += 1;
-            }
-            for &cm in run {
-                cms.push(cm);
-                count += 1;
-            }
-            if count > 0 {
-                inst.tint_rgba = 0xFFFF_FFFF;
-                inst.cm_index = start | ((count - 1) << 20);
-            }
-        };
+    let is_std_src_over = is_std_src_over_bucket;
+    let is_pure_translation = is_pure_translation_affine;
+    let inst_cm_stages = inst_cm_stage_count;
 
     // 1-sprite group fast path: no child-to-child overlap exists, so `alpha`, `transform`,
     // `blend`, and `composed_cm` (`ColorRun::One` or `ColorRun::Many`) fold directly into
@@ -9577,6 +9705,205 @@ fn try_inline_trivial_group(
     }
 }
 
+/// P0.1 Part A: For filtered `PlaneGroupItem`s that have `target.is_none()` and contain ONLY
+/// leaf `PlaneDrawItem::Sprites` (no nested `Group`/`Relay`), fold pre-filter `composed_cm`,
+/// `alpha`, and `transform` directly into each child `SpriteInstanceCompact` (preserving exact
+/// BYOND pre-filter order `color -> alpha -> transform -> filter` and shifting `group.pivot`
+/// by `(tr[2], tr[5])`).
+///
+/// Eliminates `dmrun_group_color_matrix` and `dmrun_group_pre_filter_transform` offscreen passes
+/// (saving 2 full RenderPasses per filtered bullet/explosion!) and normalizes outer group state
+/// (`composed_cm: None`, `transform: None`, `alpha: 1.0`) so identical-filter groups batch cleanly!
+fn fold_filtered_group_pre_passes(
+    group: &mut PlaneGroupItem,
+    instances: &mut [SpriteInstanceCompact],
+    cms: &mut Vec<ColorMatrixGpu>,
+) -> bool {
+    if group.target.is_some()
+        || group.filters_slice().is_empty()
+        || group.items.is_empty()
+        || group.alpha <= 0.0
+    {
+        return false;
+    }
+    if group.composed_cm.is_none()
+        && group.transform.is_none()
+        && (group.alpha - 1.0).abs() <= 1e-4
+    {
+        return false;
+    }
+
+    // Must contain ONLY leaf `PlaneDrawItem::Sprites` (no nested `Group` or `Relay`).
+    let mut total_sprites = 0usize;
+    for item in &group.items {
+        match item {
+            PlaneDrawItem::Sprites { range, .. } => {
+                let start = range.start as usize;
+                let end = range.end as usize;
+                if end > instances.len() || end < start {
+                    return false;
+                }
+                total_sprites += end - start;
+            }
+            PlaneDrawItem::Group(_) | PlaneDrawItem::Relay { .. } => return false,
+        }
+    }
+    if total_sprites == 0 {
+        return false;
+    }
+
+    let mut folded_any = false;
+
+    // Case 1: Single-sprite filtered group (covers bullets, plasma bolts, explosion tiles,
+    // glowing effects): no sibling overlap exists, so `composed_cm`, `alpha`, and `transform`
+    // fold bit-exactly into the single `SpriteInstanceCompact`!
+    if total_sprites == 1 && group.items.len() == 1 {
+        let PlaneDrawItem::Sprites {
+            blend_bucket,
+            range,
+        } = &mut group.items[0]
+        else {
+            return false;
+        };
+        let base_blend = *blend_bucket & !BLEND_BUCKET_FORCE_NEAREST;
+        if base_blend > 1 {
+            return false;
+        }
+        let idx = range.start as usize;
+        // Inside a fresh transparent target (`dst == 0`), BLEND_ADD (1) and BLEND_NORMAL (0)
+        // write identical premultiplied pixels; normalize to 0 so batched sprites share 1 pipeline!
+        if base_blend == 1 {
+            *blend_bucket &= BLEND_BUCKET_FORCE_NEAREST;
+        }
+
+        // Step 1: Fold `composed_cm` ahead of `alpha` and `transform`.
+        if let Some(run) = &group.composed_cm {
+            let slice = run.as_slice();
+            let inst = &instances[idx];
+            let child_alpha = f32::from_bits(inst.alpha_bits);
+            let color_ok = inst_cm_stage_count(inst) + slice.len() <= 4096
+                && slice.iter().all(|cm| {
+                    cm.cm_offset[3].abs() <= 1e-5
+                        && (slice.len() == 1 || cm_commutes_with_alpha(cm))
+                        && (child_alpha >= 0.999 || cm_commutes_with_alpha(cm))
+                });
+            if color_ok {
+                append_cm_run_to_inst(&mut instances[idx], slice, cms);
+                group.composed_cm = None;
+                folded_any = true;
+            }
+        }
+
+        // Step 2: Fold `alpha` once `composed_cm` is cleared (exact `color -> alpha` order).
+        if group.composed_cm.is_none() && group.alpha < 0.999 {
+            let inst = &mut instances[idx];
+            let combined_alpha =
+                (f32::from_bits(inst.alpha_bits) * group.alpha.clamp(0.0, 1.0)).clamp(0.0, 1.0);
+            inst.alpha_bits = combined_alpha.to_bits();
+            group.alpha = 1.0;
+            folded_any = true;
+        }
+
+        // Step 3: Fold `transform` around `group.pivot` once `composed_cm` is cleared,
+        // shifting `group.pivot` by `[tr[2], tr[5]]` so spatial filters keep exact origin!
+        if group.composed_cm.is_none() {
+            if let Some(tr) = group.transform {
+                let det = tr[0] * tr[4] - tr[1] * tr[3];
+                let inst = &instances[idx];
+                let has_clip = inst.clip_rect[2] > inst.clip_rect[0]
+                    && inst.clip_rect[3] > inst.clip_rect[1];
+                if det.is_finite() && det.abs() >= 1e-6 && (!has_clip || is_pure_translation_affine(tr)) {
+                    apply_group_transform_to_inst(&mut instances[idx], group.pivot, tr);
+                    group.pivot = [group.pivot[0] + tr[2], group.pivot[1] + tr[5]];
+                    group.transform = None;
+                    folded_any = true;
+                }
+            }
+        }
+        return folded_any;
+    }
+
+    // Case 2: Multi-sprite filtered group (leaf sprites only):
+    // - Pure linear RGB tint `ColorRun::One` distributes across std src-over children by linearity.
+    // - `transform` folds directly into all leaf sprites (when no child has `clip_rect`, or pure translation).
+    // - `alpha < 0.999` stays at group level to preserve flat `KEEP_TOGETHER` opacity across overlaps!
+    if let Some(ColorRun::One(cm)) = &group.composed_cm {
+        if is_pure_linear_rgb_tint_cm(cm) {
+            let can_distribute = group.items.iter().all(|it| match it {
+                PlaneDrawItem::Sprites {
+                    blend_bucket,
+                    range,
+                } => {
+                    is_std_src_over_bucket(*blend_bucket)
+                        && range
+                            .clone()
+                            .all(|idx| inst_cm_stage_count(&instances[idx as usize]) + 1 <= 4096)
+                }
+                _ => false,
+            });
+            if can_distribute {
+                let cm_val = *cm;
+                let mut shared_cm_idx: Option<u32> = None;
+                for it in &group.items {
+                    if let PlaneDrawItem::Sprites { range, .. } = it {
+                        for idx in range.clone() {
+                            let inst = &mut instances[idx as usize];
+                            if inst.cm_index == 0 && inst.tint_rgba == 0xFFFF_FFFF {
+                                let cm_idx = *shared_cm_idx.get_or_insert_with(|| {
+                                    let slot = (cms.len() as u32) + 1;
+                                    cms.push(cm_val);
+                                    slot
+                                });
+                                inst.cm_index = cm_idx;
+                            } else {
+                                append_cm_run_to_inst(inst, &[cm_val], cms);
+                            }
+                        }
+                    }
+                }
+                group.composed_cm = None;
+                folded_any = true;
+            }
+        }
+    }
+
+    if group.composed_cm.is_none() {
+        if let Some(tr) = group.transform {
+            let det = tr[0] * tr[4] - tr[1] * tr[3];
+            let pure_tr = is_pure_translation_affine(tr);
+            let can_transform_all = det.is_finite()
+                && det.abs() >= 1e-6
+                && group.items.iter().all(|it| match it {
+                    PlaneDrawItem::Sprites { range, .. } => range.clone().all(|idx| {
+                        let s = &instances[idx as usize];
+                        pure_tr
+                            || !(s.clip_rect[2] > s.clip_rect[0]
+                                && s.clip_rect[3] > s.clip_rect[1])
+                    }),
+                    _ => false,
+                });
+            if can_transform_all {
+                for it in &group.items {
+                    if let PlaneDrawItem::Sprites { range, .. } = it {
+                        for idx in range.clone() {
+                            apply_group_transform_to_inst(
+                                &mut instances[idx as usize],
+                                group.pivot,
+                                tr,
+                            );
+                        }
+                    }
+                }
+                group.pivot = [group.pivot[0] + tr[2], group.pivot[1] + tr[5]];
+                group.transform = None;
+                folded_any = true;
+            }
+        }
+    }
+
+    folded_any
+}
+
 /// A single translation grid for the world, actors, text, particles and fog.
 /// Snap in output texels (including supersampled targets), never logical tiles.
 /// Dyadic logical offsets keep adjacent tile edges bit-identical in f32.
@@ -9661,7 +9988,7 @@ fn collect_item_source_deps(
                 }
             }
             PlaneDrawItem::Group(g) => {
-                for f in &g.filters {
+                for f in g.filters_slice() {
                     if let Some(rs) = &f.render_source {
                         if let Some(&src_pid) = target_to_plane.get(rs) {
                             if src_pid != pid && !deps.contains(&src_pid) {
@@ -9689,7 +10016,7 @@ fn collect_referenced_source_names_in_items(
                 }
             }
             PlaneDrawItem::Group(g) => {
-                for f in &g.filters {
+                for f in g.filters_slice() {
                     if let Some(rs) = f.render_source.as_deref().filter(|s| !s.is_empty()) {
                         out.insert(rs.to_string());
                     }
@@ -10250,7 +10577,7 @@ fn compute_group_logical_aabb(
     let raw_box = match raw {
         Some(b) => b,
         None => {
-            return if group.filters.is_empty() {
+            return if group.filters_slice().is_empty() {
                 Some([0.0, 0.0, 0.0, 0.0])
             } else {
                 None
@@ -10274,7 +10601,7 @@ fn compute_group_logical_aabb(
         raw_box
     };
 
-    for f in &group.filters {
+    for f in group.filters_slice() {
         let Some(kind) = f.filter_type.as_deref() else {
             continue;
         };
@@ -10284,7 +10611,7 @@ fn compute_group_logical_aabb(
                 if f.size.is_some_and(|s| !s.is_finite() || s <= 0.0) {
                     continue;
                 }
-                let pad = f.size.unwrap_or(1.0).abs().clamp(1.0, 16.0);
+                let pad = f.size.unwrap_or(1.0).round().clamp(1.0, 16.0);
                 post_box[0] -= pad;
                 post_box[1] -= pad;
                 post_box[2] += pad;
@@ -10833,6 +11160,7 @@ impl DmiTimelineAccess<'_> {
 fn hash_dynamic_app_tree(
     h: &mut u64,
     app: &App,
+    root_pose: Option<crate::protocol::PoseOverride>,
     atom_id: u64,
     is_root: bool,
     is_world: bool,
@@ -10845,10 +11173,29 @@ fn hash_dynamic_app_tree(
     time_ds: f64,
     world_time: f64,
 ) -> Option<()> {
-    let sampled = sample_app_at(app, world_time).or_else(|| {
+    let base_x = if is_root {
+        match root_pose {
+            Some(p) => p.pixel_x,
+            None => app.x,
+        }
+    } else {
+        app.x
+    }
+    .unwrap_or(0.0);
+    let base_y = if is_root {
+        match root_pose {
+            Some(p) => p.pixel_y,
+            None => app.y,
+        }
+    } else {
+        app.y
+    }
+    .unwrap_or(0.0);
+    let sampled = sample_app_at_with_base(app, world_time, base_x, base_y).or_else(|| {
         if is_root {
-            anim.standalone_tracks(atom_id)
-                .and_then(|tracks| sample_core_tracks_for_app(tracks, None, app, world_time))
+            anim.standalone_tracks(atom_id).and_then(|tracks| {
+                sample_core_tracks_for_app_with_base(tracks, None, app, world_time, base_x, base_y)
+            })
         } else {
             None
         }
@@ -10903,6 +11250,7 @@ fn hash_dynamic_app_tree(
             hash_dynamic_app_tree(
                 h,
                 child,
+                None,
                 atom_id,
                 false,
                 is_world,
@@ -10923,6 +11271,7 @@ fn hash_dynamic_app_tree(
             hash_dynamic_app_tree(
                 h,
                 child,
+                None,
                 atom_id,
                 false,
                 is_world,
@@ -11025,6 +11374,7 @@ fn hash_dynamic_anim_state_impl(
         hash_dynamic_app_tree(
             &mut h,
             &entry.atom.app,
+            entry.atom.pose,
             entry.atom.id,
             true,
             entry.abs.is_none(),
@@ -11348,6 +11698,7 @@ mod tests {
             anchor_y: None,
             loc_mouse: None,
             loc_plane: None,
+            pose: None,
         };
         let view1 = make_test_view(10, 10, vec![player.clone()], Vec::new());
         cam.on_view(&view1, 0.0);
@@ -11396,6 +11747,7 @@ mod tests {
                     anchor_y: None,
                     loc_mouse: None,
                     loc_plane: None,
+                    pose: None,
                 },
                 AtomRow {
                     id: 2,
@@ -11413,6 +11765,7 @@ mod tests {
                     anchor_y: None,
                     loc_mouse: None,
                     loc_plane: None,
+                    pose: None,
                 },
             ],
             vec![crate::protocol::ScreenObjRow {
@@ -11562,11 +11915,11 @@ mod tests {
             composed_cm: None,
             transform: None,
             pivot: [16.0, 16.0],
-            filters: vec![AppearanceFilter {
+            filters: Some(Arc::from([AppearanceFilter {
                 filter_type: Some("alpha".into()),
                 render_source: Some("*mask".into()),
                 ..Default::default()
-            }],
+            }])),
             target: Some("*old_space_parallax".into()),
             origin_xy: [0.0, 0.0],
             items: vec![PlaneDrawItem::Group(Box::new(PlaneGroupItem {
@@ -11575,7 +11928,7 @@ mod tests {
                 composed_cm: None,
                 transform: None,
                 pivot: [16.0, 16.0],
-                filters: Vec::new(),
+                filters: None,
                 target: None,
                 origin_xy: [0.0, 0.0],
                 items: vec![scaled_relay],
@@ -11639,6 +11992,7 @@ mod tests {
             anchor_y: None,
             loc_mouse: None,
             loc_plane: None,
+            pose: None,
         };
         let mut anchors = Vec::new();
         collect_particle_anchors(
@@ -11724,11 +12078,11 @@ mod tests {
                 transform: None,
                 pivot: [0.0, 0.0],
                 origin_xy: [0.0, 0.0],
-                filters: vec![AppearanceFilter {
+                filters: Some(Arc::from([AppearanceFilter {
                     filter_type: Some("alpha".into()),
                     render_source: Some("*used_mask".into()),
                     ..Default::default()
-                }],
+                }])),
                 target: Some("*unused_dead_target".into()),
                 items: Vec::new(),
             })),
@@ -11802,7 +12156,7 @@ mod tests {
             transform: None,
             pivot: [16.0, 16.0],
             origin_xy: [0.0, 0.0],
-            filters: Vec::new(),
+            filters: None,
             target: None,
             items: vec![PlaneDrawItem::Sprites {
                 blend_bucket: 0,
@@ -11822,7 +12176,7 @@ mod tests {
             transform: None,
             pivot: [16.0, 16.0],
             origin_xy: [0.0, 0.0],
-            filters: Vec::new(),
+            filters: None,
             target: None,
             items: vec![PlaneDrawItem::Sprites {
                 blend_bucket: 0,
@@ -11854,7 +12208,7 @@ mod tests {
             transform: Some([0.0, -1.0, 4.0, 1.0, 0.0, 2.0]),
             pivot: [16.0, 16.0],
             origin_xy: [0.0, 0.0],
-            filters: Vec::new(),
+            filters: None,
             target: None,
             items: Vec::new(),
         };
@@ -11879,7 +12233,7 @@ mod tests {
             transform: Some([0.0, -1.0, 10.0, 1.0, 0.0, -4.0]),
             pivot: [16.0, 16.0],
             origin_xy: [0.0, 0.0],
-            filters: Vec::new(),
+            filters: None,
             target: None,
             items: vec![PlaneDrawItem::Sprites {
                 blend_bucket: 0,
@@ -11992,7 +12346,7 @@ mod tests {
             transform: None,
             pivot: [116.0, 216.0],
             origin_xy: [100.0, 200.0],
-            filters: vec![shadow_filter],
+            filters: Some(Arc::from([shadow_filter])),
             target: None,
             items: vec![PlaneDrawItem::Sprites {
                 blend_bucket: 0,
@@ -12010,7 +12364,7 @@ mod tests {
                 blend_bucket: 0,
                 range: 1..2,
             }],
-            filters: Vec::new(),
+            filters: None,
             ..group
         };
         let off_aabb = compute_group_logical_aabb(&offscreen_group, &instances).expect("offscreen aabb");
@@ -12255,6 +12609,7 @@ mod tests {
             anchor_y: None,
             loc_mouse: None,
             loc_plane: None,
+            pose: None,
         };
         let v1 = make_test_view(10, 10, vec![mover.clone()], Vec::new());
         cam.on_view(&v1, 0.0);
@@ -12594,6 +12949,7 @@ mod tests {
             anchor_y: None,
             loc_mouse: None,
             loc_plane: None,
+            pose: None,
         }
     }
 
@@ -12618,6 +12974,7 @@ mod tests {
             anchor_y: None,
             loc_mouse: None,
             loc_plane: None,
+            pose: None,
         }
     }
 
@@ -13278,6 +13635,7 @@ mod tests {
             anchor_y: None,
             loc_mouse: None,
             loc_plane: None,
+            pose: None,
         };
 
         let drop_track = || {
@@ -13375,7 +13733,7 @@ mod tests {
                         blend: op.blend,
                         composed_cm: None,
                         transform: op.transform,
-                        filters: Vec::new(),
+                        filters: None,
                         target: None,
                         icon_size: None,
                     }
@@ -13439,11 +13797,12 @@ mod tests {
         let mut merged = Vec::new();
         extract_prepared_static_units(&prepared, &mut static_units);
         extract_dyn_units(&ordered_dyn, &dyn_keys, &cam, 0.0, &mut dyn_units);
-        merge_side_map_units(&static_units, &dyn_units, &mut merged);
+        merge_side_map_units(&static_units, &dyn_units, &[], &mut merged);
 
         let mut expanded: Vec<String> = Vec::new();
         for unit in &merged {
             match unit.source {
+                MergeUnitSource::Departing(_, _) => {}
                 MergeUnitSource::Static(s, e) => {
                     for op in &prepared[s..e] {
                         match &op.kind {
@@ -13546,6 +13905,7 @@ mod tests {
             anchor_y: None,
             loc_mouse: None,
             loc_plane: None,
+            pose: None,
         };
         let drop_track = || {
             Some(vec![AnimTrack {
@@ -13686,6 +14046,7 @@ mod tests {
                 anchor_y: None,
                 loc_mouse: None,
                 loc_plane: None,
+                pose: None,
             }],
             Vec::new(),
         );
@@ -13941,6 +14302,7 @@ mod tests {
                 anchor_y: None,
                 loc_mouse: None,
                 loc_plane: None,
+                pose: None,
             }],
             Vec::new(),
         );
@@ -14013,6 +14375,7 @@ mod tests {
                 anchor_y: None,
                 loc_mouse: None,
                 loc_plane: None,
+                pose: None,
             }],
             Vec::new(),
         );
@@ -14506,6 +14869,7 @@ mod tests {
                     anchor_y: None,
                     loc_mouse: None,
                     loc_plane: None,
+                    pose: None,
                 });
                 next_id += 1;
             }
@@ -14555,6 +14919,7 @@ mod tests {
                 anchor_y: None,
                 loc_mouse: None,
                 loc_plane: None,
+                pose: None,
             });
             next_id += 1;
         }
@@ -14651,6 +15016,7 @@ mod tests {
             anchor_y: None,
             loc_mouse: None,
             loc_plane: None,
+            pose: None,
         });
 
         let mut view = make_test_view(10, 10, atoms, screen);
@@ -14877,7 +15243,7 @@ mod tests {
             transform: Some([1.0, 0.0, 5.0, 0.0, 1.0, -3.0]),
             pivot: [16.0, 16.0],
             origin_xy: [0.0, 0.0],
-            filters: Vec::new(),
+            filters: None,
             target: None,
             items: vec![PlaneDrawItem::Sprites {
                 blend_bucket: 0,
@@ -14926,7 +15292,7 @@ mod tests {
             transform: Some([0.0, -1.0, 4.0, 1.0, 0.0, -2.0]),
             pivot: [16.0, 16.0],
             origin_xy: [0.0, 0.0],
-            filters: Vec::new(),
+            filters: None,
             target: None,
             items: vec![PlaneDrawItem::Sprites {
                 blend_bucket: 0,
@@ -14939,6 +15305,114 @@ mod tests {
         assert_eq!(m_instances[1].affine_abcd, [0.0, -1.0, 1.0, 0.0]);
         assert_eq!(m_instances[0].cm_index, 1);
         assert_eq!(m_instances[1].cm_index, 1);
+    }
+
+    #[test]
+    fn fold_filtered_group_pre_passes_folds_single_and_preserves_multi_sprite_alpha() {
+        let shadow = Arc::<[AppearanceFilter]>::from([AppearanceFilter {
+            filter_type: Some("drop_shadow".into()),
+            size: Some(3.0),
+            x: Some(2.0),
+            y: Some(-2.0),
+            ..Default::default()
+        }]);
+        let tint_red = ColorMatrixGpu::from_byond_matrix(&[
+            1.0, 0.0, 0.0, 0.0,
+            0.0, 0.4, 0.0, 0.0,
+            0.0, 0.0, 0.2, 0.0,
+            0.0, 0.0, 0.0, 1.0,
+            0.0, 0.0, 0.0, 0.0,
+        ]);
+
+        // 1. Single-sprite filtered bullet with color + alpha + rotate/translate folds ALL 3
+        //    directly into SpriteInstanceCompact, clearing composed_cm/transform/alpha and
+        //    shifting pivot by (tr[2], tr[5])!
+        let mut s_instances = vec![SpriteInstanceCompact {
+            pos_size: [32.0, 0.0, 32.0, 32.0],
+            uv_rect: [0.0, 0.0, 1.0, 1.0],
+            affine_abcd: [1.0, 0.0, 0.0, 1.0],
+            clip_rect: [0.0; 4],
+            tint_rgba: 0xFFFF_FFFF,
+            atlas_layer: 0,
+            cm_index: 0,
+            alpha_bits: 0.8f32.to_bits(),
+        }];
+        let mut s_cms = Vec::new();
+        let mut bullet = PlaneGroupItem {
+            alpha: 0.5,
+            blend: 0,
+            composed_cm: Some(ColorRun::One(tint_red)),
+            transform: Some([0.0, -1.0, 10.0, 1.0, 0.0, -4.0]),
+            pivot: [16.0, 16.0],
+            origin_xy: [0.0, 0.0],
+            filters: Some(Arc::clone(&shadow)),
+            target: None,
+            items: vec![PlaneDrawItem::Sprites {
+                blend_bucket: 1, // BLEND_ADD inside fresh transparent target normalizes to 0!
+                range: 0..1,
+            }],
+        };
+        assert!(fold_filtered_group_pre_passes(&mut bullet, &mut s_instances, &mut s_cms));
+        assert!(bullet.composed_cm.is_none());
+        assert!(bullet.transform.is_none());
+        assert_eq!(bullet.alpha, 1.0);
+        assert_eq!(bullet.pivot, [26.0, 12.0]);
+        assert_eq!(s_cms.len(), 1);
+        assert_eq!(s_instances[0].cm_index, 1);
+        assert!((f32::from_bits(s_instances[0].alpha_bits) - 0.4).abs() < 1e-5);
+        assert!((s_instances[0].pos_size[0] - 10.0).abs() < 1e-4);
+        assert!((s_instances[0].pos_size[1] - 28.0).abs() < 1e-4);
+        assert_eq!(s_instances[0].affine_abcd, [0.0, -1.0, 1.0, 0.0]);
+        assert!(matches!(bullet.items[0], PlaneDrawItem::Sprites { blend_bucket: 0, .. }));
+
+        // 2. Multi-sprite filtered KEEP_TOGETHER mob folds pure linear RGB tint + transform,
+        //    but keeps group alpha < 1.0 on the group to prevent double-blending overlapping parts!
+        let mut m_instances = vec![
+            SpriteInstanceCompact {
+                pos_size: [32.0, 0.0, 32.0, 32.0],
+                uv_rect: [0.0, 0.0, 1.0, 1.0],
+                affine_abcd: [1.0, 0.0, 0.0, 1.0],
+                clip_rect: [0.0; 4],
+                tint_rgba: 0xFFFF_FFFF,
+                atlas_layer: 0,
+                cm_index: 0,
+                alpha_bits: 1.0f32.to_bits(),
+            },
+            SpriteInstanceCompact {
+                pos_size: [32.0, 0.0, 32.0, 32.0],
+                uv_rect: [0.0, 0.0, 1.0, 1.0],
+                affine_abcd: [1.0, 0.0, 0.0, 1.0],
+                clip_rect: [0.0; 4],
+                tint_rgba: 0xFFFF_FFFF,
+                atlas_layer: 0,
+                cm_index: 0,
+                alpha_bits: 1.0f32.to_bits(),
+            },
+        ];
+        let mut m_cms = Vec::new();
+        let mut mob = PlaneGroupItem {
+            alpha: 0.5,
+            blend: 0,
+            composed_cm: Some(ColorRun::One(tint_red)),
+            transform: Some([0.0, -1.0, 0.0, 1.0, 0.0, 0.0]),
+            pivot: [16.0, 16.0],
+            origin_xy: [0.0, 0.0],
+            filters: Some(shadow),
+            target: None,
+            items: vec![PlaneDrawItem::Sprites {
+                blend_bucket: 0,
+                range: 0..2,
+            }],
+        };
+        assert!(fold_filtered_group_pre_passes(&mut mob, &mut m_instances, &mut m_cms));
+        assert!(mob.composed_cm.is_none());
+        assert!(mob.transform.is_none());
+        assert_eq!(mob.alpha, 0.5, "multi-sprite group alpha must stay on group");
+        assert_eq!(m_instances[0].alpha_bits, 1.0f32.to_bits());
+        assert_eq!(m_instances[1].alpha_bits, 1.0f32.to_bits());
+        assert_eq!(m_instances[0].cm_index, 1);
+        assert_eq!(m_instances[1].cm_index, 1);
+        assert_eq!(m_instances[0].affine_abcd, [0.0, -1.0, 1.0, 0.0]);
     }
 
     #[test]
@@ -14976,7 +15450,7 @@ mod tests {
                 transform: None,
                 pivot: [16.0, 16.0],
                 origin_xy: [0.0, 0.0],
-                filters: Vec::new(),
+                filters: None,
                 target: Some("*simple_star".into()),
                 items: vec![PlaneDrawItem::Sprites {
                     blend_bucket: 0,
@@ -15076,6 +15550,7 @@ mod tests {
                     anchor_y: None,
                     loc_mouse: None,
                     loc_plane: None,
+                    pose: None,
                 },
                 AtomRow {
                     id: 2,
@@ -15095,6 +15570,7 @@ mod tests {
                     anchor_y: None,
                     loc_mouse: None,
                     loc_plane: None,
+                    pose: None,
                 },
             ],
             Vec::new(),
@@ -15299,6 +15775,7 @@ mod tests {
             anchor_y: None,
             loc_mouse: None,
             loc_plane: None,
+            pose: None,
         };
         let mut floor = make_tile_atom(1, 1, 1, "floor.dmi", None);
         Arc::make_mut(&mut floor.app).p = Some(-4);
@@ -16225,6 +16702,7 @@ mod tests {
             anchor_y: None,
             loc_mouse: None,
             loc_plane: None,
+            pose: None,
         });
         // Plane 0: green floor at center (1, 1) + 600 sprites with chained `color -> color`
         // (straight-alpha intermediate) and 4 `outline` filters to exceed BOTH
@@ -16297,6 +16775,7 @@ mod tests {
                 anchor_y: None,
                 loc_mouse: None,
                 loc_plane: None,
+                pose: None,
             });
         }
         // Plane 5 (`*backdrop_star`): star-target plane consumed via render_source relay on plane 10.
@@ -16318,6 +16797,7 @@ mod tests {
             anchor_y: None,
             loc_mouse: None,
             loc_plane: None,
+            pose: None,
         });
         // Plane 10: relays both `early_target` (shifted) and `*backdrop_star` + hosts a `*` sprite
         // target producer/consumer pair.
@@ -16342,6 +16822,7 @@ mod tests {
             anchor_y: None,
             loc_mouse: None,
             loc_plane: None,
+            pose: None,
         });
         atoms.push(AtomRow {
             id: 911,
@@ -16362,6 +16843,7 @@ mod tests {
             anchor_y: None,
             loc_mouse: None,
             loc_plane: None,
+            pose: None,
         });
         atoms.push(AtomRow {
             id: 912,
@@ -16382,6 +16864,7 @@ mod tests {
             anchor_y: None,
             loc_mouse: None,
             loc_plane: None,
+            pose: None,
         });
         atoms.push(AtomRow {
             id: 913,
@@ -16406,6 +16889,7 @@ mod tests {
             anchor_y: None,
             loc_mouse: None,
             loc_plane: None,
+            pose: None,
         });
         // Plane 15 (lighting, BLEND_MULTIPLY) & Plane 16 (`*emissive_mask`).
         atoms.push(AtomRow {
@@ -16426,6 +16910,7 @@ mod tests {
             anchor_y: None,
             loc_mouse: None,
             loc_plane: None,
+            pose: None,
         });
         atoms.push(AtomRow {
             id: 921,
@@ -16445,6 +16930,7 @@ mod tests {
             anchor_y: None,
             loc_mouse: None,
             loc_plane: None,
+            pose: None,
         });
 
         let mut view = make_3x3_view(atoms);
@@ -16820,6 +17306,7 @@ mod tests {
                 anchor_y: None,
                 loc_mouse: None,
                 loc_plane: None,
+                pose: None,
             })
             .collect();
         let mut empty_view = make_3x3_view(empty_group_atoms);
@@ -16878,6 +17365,7 @@ mod tests {
                 anchor_y: None,
                 loc_mouse: None,
                 loc_plane: None,
+                pose: None,
             })
             .collect();
         let mut coalesced_view = make_3x3_view(coalesced_atoms);
@@ -16988,6 +17476,7 @@ mod tests {
                 anchor_y: None,
                 loc_mouse: None,
                 loc_plane: None,
+                pose: None,
             });
         }
         // Bright white lighting tile covering center tile (1, 1) on lighting plane 15.
@@ -17009,6 +17498,7 @@ mod tests {
             anchor_y: None,
             loc_mouse: None,
             loc_plane: None,
+            pose: None,
         });
         // Emissive mask sprite on tile (2, 2) so `*emissive_mask` is non-empty and alpha mask runs.
         atoms.push(AtomRow {
@@ -17029,6 +17519,7 @@ mod tests {
             anchor_y: None,
             loc_mouse: None,
             loc_plane: None,
+            pose: None,
         });
 
         let mut view = make_3x3_view(atoms);
@@ -17143,6 +17634,7 @@ mod tests {
             anchor_y: None,
             loc_mouse: None,
             loc_plane: None,
+            pose: None,
         };
         let make_scr = |id: u64, loc: &str, app: &Arc<App>| crate::protocol::ScreenObjRow {
             id,
@@ -17173,7 +17665,7 @@ mod tests {
             for atom in atoms {
                 let key = StaticAtomCacheKey::from_atom(atom, false, 1.0);
                 if cache
-                    .try_reuse_atom(key, &mut seq, &mut ops, &mut mt, &mut pa)
+                    .try_reuse_atom(atom, key, &mut seq, &mut ops, &mut mt, &mut pa)
                     .is_none()
                 {
                     cache.flatten_and_cache_atom(atom, key, false, 1.0, &mut seq, &mut ops, &mut mt, &mut pa);
@@ -17227,18 +17719,29 @@ mod tests {
         };
         let op_atom2 = ops1.iter().find(|o| o.id == 2).unwrap();
         let op_atom9 = ops1.iter().find(|o| o.id == 9).unwrap();
+        let op_atom10 = ops1.iter().find(|o| o.id == 10).unwrap();
         cache.store_bake(op_atom2.cache_slot, op_atom2.cache_op_idx, synthetic_bake.clone());
-        cache.store_bake(op_atom9.cache_slot, op_atom9.cache_op_idx, synthetic_bake);
+        cache.store_bake(op_atom9.cache_slot, op_atom9.cache_op_idx, synthetic_bake.clone());
+        cache.store_bake(op_atom10.cache_slot, op_atom10.cache_op_idx, synthetic_bake);
 
-        // Frame 2 (1-tile step):
+        // Frame 2 (1-tile step + pose movement):
         // - atom 1 departs; atoms 2..=8 stay identical (7 hits)
         // - atom 9 changes `app` pointer -> miss
-        // - atom 10 moves position `(10, 5) -> (10, 6)` -> miss
+        // - atom 10 moves position `(10, 5) -> (10, 6)` + PoseOverride `(px=+4, py=-3)` -> HIT with translation!
         // - atom 11 enters -> miss
         // - scr 101 stays identical -> hit; scr 102 changes `app` -> miss
         atoms1.remove(0);
         atoms1.iter_mut().find(|a| a.id == 9).unwrap().app = Arc::clone(&alt_app);
-        atoms1.iter_mut().find(|a| a.id == 10).unwrap().y = 6;
+        {
+            let a10 = atoms1.iter_mut().find(|a| a.id == 10).unwrap();
+            a10.y = 6;
+            a10.pose = Some(crate::protocol::PoseOverride {
+                dir: a10.effective_dir(),
+                pixel_x: Some(4.0),
+                pixel_y: Some(-3.0),
+                step: Some([4.0, -3.0]),
+            });
+        }
         atoms1.push(make_atom(11, 11, 5, &floor_app));
         let scr2 = vec![
             scr1[0].clone(),
@@ -17246,8 +17749,8 @@ mod tests {
         ];
 
         let ops2 = run_rebuild(&mut cache, &atoms1, &scr2);
-        assert_eq!(cache.atom_hits, 7, "7 unchanged atoms must hit StaticAtomCache");
-        assert_eq!(cache.atom_misses, 10 + 3, "changed app, moved pos, and new atom must miss");
+        assert_eq!(cache.atom_hits, 8, "7 unchanged + 1 moved atom must hit StaticAtomCache");
+        assert_eq!(cache.atom_misses, 10 + 2, "only changed app and new atom must miss");
         assert_eq!(cache.screen_hits, 1, "unchanged HUD object must hit StaticAtomCache");
         assert_eq!(cache.screen_misses, 2 + 1, "changed HUD object must miss");
 
@@ -17257,13 +17760,13 @@ mod tests {
         assert_eq!(reused_op2.cached_bake.as_ref().unwrap().sheet_serial, 77);
         assert_eq!(reused_op2.state.as_ref(), "plating");
 
-        // Changed-app atom #9 and moved atom #10 invalidated and rebuilt cleanly.
+        // Changed-app atom #9 invalidated and rebuilt cleanly; moved atom #10 HIT & translated!
         let rebuilt_op9 = ops2.iter().find(|o| o.id == 9).unwrap();
         assert!(rebuilt_op9.cached_bake.is_none());
         assert_eq!(rebuilt_op9.state.as_ref(), "tile_alt");
-        let rebuilt_op10 = ops2.iter().find(|o| o.id == 10).unwrap();
-        assert!(rebuilt_op10.cached_bake.is_none());
-        assert_eq!(rebuilt_op10.ty, 6);
+        let moved_op10 = ops2.iter().find(|o| o.id == 10).unwrap();
+        assert!(moved_op10.cached_bake.is_some(), "moved atom must retain cached_bake on hit");
+        assert_eq!((moved_op10.tx, moved_op10.ty, moved_op10.px, moved_op10.py), (10, 6, 4.0, -3.0));
 
         // Verify exact ordering & field parity against uncached flatten_atom_with_side_map + order_grouped_ops.
         let mut raw_ops = Vec::new();
@@ -17287,6 +17790,7 @@ mod tests {
                     anchor_y: None,
                     loc_mouse: None,
                     loc_plane: None,
+                    pose: None,
                 };
                 flatten_atom_with_side_map(&fake, &mut raw_ops, &mut raw_mt, &mut raw_seq, Some(abs), None, false);
             }
@@ -17340,6 +17844,7 @@ mod tests {
             anchor_y: None,
             loc_mouse: None,
             loc_plane: None,
+            pose: None,
         };
 
         let mut atoms: Vec<AtomRow> = (0..9)
@@ -17365,11 +17870,170 @@ mod tests {
         let view2 = make_test_view(11, 10, atoms, Vec::new());
 
         let _ = render_and_readback_rgba(&gpu, &mut comp, &view2, 2, &mut cam, &assets, &settings, 50.0, 0.5);
-        assert_eq!(comp.static_atom_cache.atom_hits, 7, "7 unchanged tiles must hit atom cache");
-        assert_eq!(comp.static_atom_cache.atom_misses, 9 + 3, "mutated, moved, and new tiles must miss");
         assert_eq!(
-            comp.static_atom_cache.bake_hits, 7,
-            "all 7 unchanged tiles must skip sheet/state baking via O(1) CachedBakedSprite"
+            comp.static_atom_cache.atom_hits, 8,
+            "7 unchanged tiles + 1 translated moving tile must hit atom cache"
+        );
+        assert_eq!(
+            comp.static_atom_cache.atom_misses,
+            9 + 2,
+            "only mutated and newly added tiles must miss"
+        );
+        assert_eq!(
+            comp.static_atom_cache.bake_hits, 8,
+            "all 8 cached tiles (including translated tile #9) must skip sheet/state baking via O(1) CachedBakedSprite"
+        );
+    }
+
+    #[test]
+    fn p0_1_filtered_group_fold_and_batch_matches_unbatched_pixels_and_collapses_passes() {
+        let Ok(gpu) = crate::render::GpuContext::initialize_headless() else {
+            return;
+        };
+        let assets = AssetManager::new(16);
+        assets.insert_sheet(make_solid_sheet(
+            "icons/bullet.dmi",
+            16,
+            16,
+            [255, 255, 255, 255],
+        ));
+        let shadow = AppearanceFilter {
+            filter_type: Some("drop_shadow".into()),
+            size: Some(2.0),
+            x: Some(2.0),
+            y: Some(-2.0),
+            color: Some(crate::protocol::WireColor::Hex("#ff2200".into())),
+            ..Default::default()
+        };
+        let make_bullet = |id: u64, tx: i32, ty: i32, blend: u8, rt: Option<String>| AtomRow {
+            id,
+            x: tx,
+            y: ty,
+            rank: 1,
+            name: format!("bullet_{id}").into(),
+            app: Arc::new(App {
+                i: Some("icons/bullet.dmi".into()),
+                p: Some(0),
+                l: Some(4.0),
+                c: Some(crate::protocol::WireColor::Hex("#ff8833".into())),
+                a: Some(217.0),
+                b: Some(blend),
+                tr: Some([0.0, -1.0, 2.0, 1.0, 0.0, -1.0]), // 90 deg rotation + shift
+                filters: Some(vec![shadow.clone()]),
+                rt,
+                ..Default::default()
+            }),
+            glide: None,
+            loc: None,
+            anchor_x: None,
+            anchor_y: None,
+            loc_mouse: None,
+            loc_plane: None,
+            pose: None,
+        };
+
+        let mut settings = RenderSettings::default();
+        settings.fog_of_war = false;
+        settings.radiance_cascades = false;
+        settings.smooth_camera = false;
+
+        // 1) Pixel-exact equivalence: 8 scattered bullets (color + alpha + transform + drop_shadow)
+        //    rendered via P0.1 Part A + Part B vs legacy unbatched multi-pass path (`rt: Some(...)`).
+        let mut opt_atoms = Vec::new();
+        let mut ref_atoms = Vec::new();
+        for i in 0..8u64 {
+            let tx = 4 + (i as i32 % 4) * 3;
+            let ty = 6 + (i as i32 / 4) * 4;
+            opt_atoms.push(make_bullet(100 + i, tx, ty, 0, None));
+            ref_atoms.push(make_bullet(100 + i, tx, ty, 0, Some(format!("ref_{i}"))));
+        }
+        let view_opt = make_test_view(8, 8, opt_atoms, Vec::new());
+        let view_ref = make_test_view(8, 8, ref_atoms, Vec::new());
+
+        let mut comp_opt = WgpuCompositor::new_for_gpu(&gpu, 512, 320);
+        let mut cam_opt = CameraFollow::new(false);
+        let px_opt = render_and_readback_rgba(
+            &gpu,
+            &mut comp_opt,
+            &view_opt,
+            1,
+            &mut cam_opt,
+            &assets,
+            &settings,
+            0.0,
+            0.0,
+        );
+        let passes_opt = comp_opt.unsubmitted_passes + comp_opt.submitted_passes;
+
+        let mut comp_ref = WgpuCompositor::new_for_gpu(&gpu, 512, 320);
+        let mut cam_ref = CameraFollow::new(false);
+        let px_ref = render_and_readback_rgba(
+            &gpu,
+            &mut comp_ref,
+            &view_ref,
+            1,
+            &mut cam_ref,
+            &assets,
+            &settings,
+            0.0,
+            0.0,
+        );
+        let passes_ref = comp_ref.unsubmitted_passes + comp_ref.submitted_passes;
+
+        let mut max_diff = 0u8;
+        let mut lit_pixels = 0usize;
+        for (a, b) in px_opt.2.chunks_exact(4).zip(px_ref.2.chunks_exact(4)) {
+            if a[0] > 10 || a[1] > 10 || a[2] > 10 {
+                lit_pixels += 1;
+            }
+            for c in 0..4 {
+                max_diff = max_diff.max(a[c].abs_diff(b[c]));
+            }
+        }
+        assert!(lit_pixels > 1500, "bullets & drop shadows must render visibly (lit={lit_pixels})");
+        assert!(
+            max_diff <= 1,
+            "P0.1 folded+batched output must match unbatched multi-pass output pixel-for-pixel (max_diff={max_diff})"
+        );
+        assert!(
+            passes_opt * 4 <= passes_ref,
+            "8 filtered bullets should cut render passes by >= 4x (opt={passes_opt}, ref={passes_ref})"
+        );
+
+        // 2) Combat chaos stress: 40 scattered glowing bullets + 25 adjacent BLEND_ADD explosion tiles
+        //    (65 filtered groups that previously needed ~390 render passes -> now <= 25 passes!).
+        let mut chaos_atoms = Vec::new();
+        let mut next_id = 1000u64;
+        for gy in 0..5 {
+            for gx in 0..8 {
+                chaos_atoms.push(make_bullet(next_id, 2 + gx * 3, 2 + gy * 3, 0, None));
+                next_id += 1;
+            }
+        }
+        for ty in 0..5 {
+            for tx in 0..5 {
+                chaos_atoms.push(make_bullet(next_id, 10 + tx, 6 + ty, 2, None));
+                next_id += 1;
+            }
+        }
+        let view_chaos = make_test_view(12, 8, chaos_atoms, Vec::new());
+        let mut comp_chaos = WgpuCompositor::new_for_gpu(&gpu, 1024, 640);
+        let mut cam_chaos = CameraFollow::new(false);
+        let _ = render_and_readback_rgba(
+            &gpu,
+            &mut comp_chaos,
+            &view_chaos,
+            1,
+            &mut cam_chaos,
+            &assets,
+            &settings,
+            0.0,
+            0.0,
+        );
+        let passes_chaos = comp_chaos.unsubmitted_passes + comp_chaos.submitted_passes;
+        assert!(
+            passes_chaos <= 25,
+            "65 filtered combat bullets + explosion tiles must collapse to <= 25 render passes, got {passes_chaos}"
         );
     }
 
@@ -17645,6 +18309,7 @@ mod tests {
             anchor_y: None,
             loc_mouse: None,
             loc_plane: None,
+            pose: None,
         };
         let hidden_pm_app = Arc::new(App {
             p: Some(22),
@@ -17983,6 +18648,7 @@ mod tests {
                 anchor_y: None,
                 loc_mouse: None,
                 loc_plane: None,
+                pose: None,
             }],
             Vec::new(),
         );
@@ -18022,6 +18688,7 @@ mod tests {
                 anchor_y: None,
                 loc_mouse: None,
                 loc_plane: None,
+                pose: None,
             }],
             Vec::new(),
         );
@@ -18162,6 +18829,7 @@ mod tests {
             anchor_y: Some(0.0),
             loc_mouse: Some(1),
             loc_plane: Some(0),
+            pose: None,
         };
         let mut cache = StaticAtomCache::new();
         let run_static = |cache: &mut StaticAtomCache, inherited_alpha: f32| -> (f32, u64) {
@@ -18172,7 +18840,7 @@ mod tests {
             let mut seq = 1u64;
             let key = StaticAtomCacheKey::from_atom(&sechud_row, false, inherited_alpha);
             if cache
-                .try_reuse_atom(key, &mut seq, &mut ops, &mut mt, &mut pa)
+                .try_reuse_atom(&sechud_row, key, &mut seq, &mut ops, &mut mt, &mut pa)
                 .is_none()
             {
                 cache.flatten_and_cache_atom(

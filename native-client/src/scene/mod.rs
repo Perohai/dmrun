@@ -12,8 +12,9 @@ pub mod units;
 pub use animate_state::{
     ActiveFlick, AnimationState, DEFAULT_FLICK_DURATION_SEC, app_has_active_animation,
     app_has_any_tracks, app_has_root_alpha_tracks, dmi_state_duration_sec,
-    protocol_slice_to_core, protocol_tracks_to_core, sample_app_at, sample_core_tracks_for_app,
-    sample_filter_at, sampled_color_to_wire,
+    protocol_slice_to_core, protocol_tracks_to_core, sample_app_at, sample_app_at_with_base,
+    sample_core_tracks_for_app, sample_core_tracks_for_app_with_base, sample_filter_at,
+    sampled_color_to_wire,
 };
 pub use assets::{
     AssetManager, DecodedSpriteSheet, HitTestSheet, HitTestSpriteSheet, RscManifest, SpriteHitMask,

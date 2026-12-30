@@ -151,10 +151,10 @@ fn view_appearances_decodes_slots_layers_order_runs_poses_and_loc_plane() {
     // PoseDelta preserved base pixel_x (4 - 4 = 0) + new sx (2) = 2, and base pixel_y (2 - 0 = 2) + new sy (-3) = -1
     let mob = &v1.atoms[1];
     assert_eq!(mob.x, 51);
-    assert_eq!(mob.app.d, Some(4));
-    assert_eq!(mob.app.step, Some([2.0, -3.0]));
-    assert_eq!(mob.app.x, Some(2.0));
-    assert_eq!(mob.app.y, Some(-1.0));
+    assert_eq!(mob.effective_dir(), Some(4));
+    assert_eq!(mob.effective_step(), Some([2.0, -3.0]));
+    assert_eq!(mob.effective_px(), Some(2.0));
+    assert_eq!(mob.effective_py(), Some(-1.0));
     assert_eq!(mob.glide, Some(8.0));
 }
 
@@ -266,6 +266,7 @@ fn layer_ordering_handles_background_layer_and_keep_together_depth_sorting() {
         anchor_y: None,
         loc_mouse: None,
         loc_plane: None,
+        pose: None,
     };
 
     let mut ops = Vec::new();
@@ -545,6 +546,7 @@ fn logical_physical_units_fog_grid_screen_loc_and_hit_testing() {
         anchor_y: None,
         loc_mouse: None,
         loc_plane: None,
+        pose: None,
     };
     let mut ops = Vec::new();
     let mut mt = Vec::new();
@@ -676,6 +678,7 @@ fn rays_filter_defaults_flags_to_3_in_flatten() {
         anchor_y: None,
         loc_mouse: None,
         loc_plane: None,
+        pose: None,
     };
     let mut ops = Vec::new();
     let mut mt = Vec::new();

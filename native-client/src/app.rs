@@ -1012,6 +1012,7 @@ fn build_drag_ghost_ops_for_hit(
                     anchor_y: None,
                     loc_mouse: None,
                     loc_plane: None,
+                    pose: None,
                 };
                 flatten_atom_animated(
                     &fake_atom,
@@ -11530,6 +11531,7 @@ pub fn build_synthetic_station_scene(
                 anchor_y: None,
                 loc_mouse: None,
                 loc_plane: None,
+                pose: None,
             });
             next_id += 1;
         }
@@ -11592,6 +11594,7 @@ pub fn build_synthetic_station_scene(
             anchor_y: None,
             loc_mouse: None,
             loc_plane: None,
+            pose: None,
         });
         next_id += 1;
     }
@@ -14495,6 +14498,7 @@ mod tests {
             anchor_y: None,
             loc_mouse: None,
             loc_plane: None,
+            pose: None,
         };
         let view = DecodedView {
             is_delta: false,
@@ -16201,6 +16205,7 @@ mod tests {
             anchor_y: None,
             loc_mouse: None,
             loc_plane: None,
+            pose: None,
         };
         let view = DecodedView {
             is_delta: false,
@@ -17668,6 +17673,7 @@ mod tests {
                 anchor_y: None,
                 loc_mouse: None,
                 loc_plane: None,
+                pose: None,
             });
         }
         view.atoms.push(AtomRow {
@@ -17689,6 +17695,7 @@ mod tests {
             anchor_y: None,
             loc_mouse: None,
             loc_plane: None,
+            pose: None,
         });
 
         let cam = CameraFollow::new(true);

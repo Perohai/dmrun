@@ -876,7 +876,9 @@ pub struct SpatialDspProcessor {
     params: SpatialAcousticParams,
     lpf_l: BiquadLowPass,
     lpf_r: BiquadLowPass,
-    reverb: HallwayReverb,
+    /// Lazily allocated ONLY when `reverb_mix > 0.001` so dry cues avoid the ~9.5 KiB
+    /// delay-line heap allocation per voice.
+    reverb: Option<HallwayReverb>,
     pan: [f32; 2],
 }
 
@@ -884,12 +886,14 @@ impl SpatialDspProcessor {
     pub fn new(sample_rate: u32, params: SpatialAcousticParams) -> Self {
         let sr = sample_rate.max(8_000);
         let sr_f = sr as f32;
+        let reverb = (params.reverb_mix.is_finite() && params.reverb_mix > 0.001)
+            .then(|| HallwayReverb::new(sr));
         Self {
             sample_rate: sr,
             params,
             lpf_l: BiquadLowPass::new(sr_f, params.lowpass_cutoff_hz),
             lpf_r: BiquadLowPass::new(sr_f, params.lowpass_cutoff_hz),
-            reverb: HallwayReverb::new(sr),
+            reverb,
             pan: Self::pan_gains(params.pan),
         }
     }
@@ -900,6 +904,9 @@ impl SpatialDspProcessor {
         let sr_f = self.sample_rate as f32;
         self.lpf_l.set_cutoff(sr_f, params.lowpass_cutoff_hz);
         self.lpf_r.set_cutoff(sr_f, params.lowpass_cutoff_hz);
+        if params.reverb_mix.is_finite() && params.reverb_mix > 0.001 && self.reverb.is_none() {
+            self.reverb = Some(HallwayReverb::new(self.sample_rate));
+        }
     }
 
     fn pan_gains(pan: f32) -> [f32; 2] {
@@ -929,8 +936,11 @@ impl SpatialDspProcessor {
         } else {
             (self.lpf_l.process(left), self.lpf_r.process(right))
         };
-        let (rl, rr) = if self.params.reverb_mix > 0.001 {
-            self.reverb.process_stereo(fl, fr, self.params.reverb_mix)
+        let (rl, rr) = if self.params.reverb_mix.is_finite() && self.params.reverb_mix > 0.001 {
+            let sr = self.sample_rate;
+            self.reverb
+                .get_or_insert_with(|| HallwayReverb::new(sr))
+                .process_stereo(fl, fr, self.params.reverb_mix)
         } else {
             (fl, fr)
         };
@@ -2117,6 +2127,25 @@ pub trait AudioEngine: Send {
 /// with async `/rsc/<file>` fetching, 48 MiB unified bounded RAM cache (off-thread decoded PCM
 /// clips + streaming tracks), 4-bus mixing, live `SOUND_UPDATE` spatial DSP updates,
 /// `offset`/`wait` queueing, `SoundQuery`, pure-Rust ProTracker `.mod` playback, and 3A voxel
+const EPHEMERAL_CHANNEL_BASE: i32 = 10_000;
+const MAX_EPHEMERAL_VOICES: usize = 28;
+const EPHEMERAL_COALESCE_WINDOW: Duration = Duration::from_millis(35);
+
+/// Returns `true` when an ephemeral channel-0 cue is completely dry, centered, unoccluded,
+/// non-positional, and unity-gain, allowing direct `rodio` playback without wrapping in
+/// `SpatialRodioSource` (explicit non-zero BYOND channels stay wrapped for live `SOUND_UPDATE`).
+#[cfg(any(feature = "audio", test))]
+#[inline]
+fn can_bypass_spatial_dsp(cue: &SoundCue, params: SpatialAcousticParams) -> bool {
+    let is_spatial = cue.x != 0.0 || cue.y != 0.0 || cue.z != 0.0;
+    cue.channel == 0
+        && !is_spatial
+        && params.pan.abs() < 1e-3
+        && params.lowpass_cutoff_hz >= CLEAR_LOWPASS_HZ
+        && params.reverb_mix <= 0.001
+        && (params.gain - 1.0).abs() < 1e-4
+}
+
 /// wall-occlusion spatial acoustics.
 pub struct AudioHost {
     pulses: AcousticPulses,
@@ -2125,6 +2154,7 @@ pub struct AudioHost {
     known_durations: HashMap<String, (f64, u32)>,
     logged_unsupported_trackers: HashSet<String>,
     next_ephemeral_channel: i32,
+    recent_ephemeral_plays: HashMap<(String, i32, i32, i32), Instant>,
     acoustic_grid: Option<AcousticGrid>,
     last_acoustic_grid_sig: Option<AcousticGridSignature>,
     pending_acoustic_view: Option<Arc<DecodedView>>,
@@ -2197,7 +2227,8 @@ impl AudioHost {
             channel_queues: HashMap::new(),
             known_durations: HashMap::new(),
             logged_unsupported_trackers: HashSet::new(),
-            next_ephemeral_channel: 10_000,
+            next_ephemeral_channel: EPHEMERAL_CHANNEL_BASE,
+            recent_ephemeral_plays: HashMap::new(),
             acoustic_grid: None,
             last_acoustic_grid_sig: None,
             pending_acoustic_view: None,
@@ -2365,6 +2396,7 @@ impl AudioHost {
         self.logged_unsupported_trackers.clear();
         self.pending_cues.clear();
         self.channel_seq.clear();
+        self.recent_ephemeral_plays.clear();
         // Late HTTP completions belong to the old endpoint, even for matching file keys.
         (self.fetch_tx, self.fetch_rx) = mpsc::channel();
         #[cfg(feature = "audio")]
@@ -2385,6 +2417,7 @@ impl AudioHost {
         self.logged_unsupported_trackers.clear();
         self.pending_cues.clear();
         self.channel_seq.clear();
+        self.recent_ephemeral_plays.clear();
         // Late HTTP completions belong to the old endpoint, even for matching file keys.
         (self.fetch_tx, self.fetch_rx) = mpsc::channel();
         #[cfg(feature = "audio")]
@@ -3005,12 +3038,16 @@ impl AudioHost {
             effective_offset,
             pending.cue.repeat != 0,
         );
-        let spatial = SpatialRodioSource::with_control_seekable(
-            pcm_source,
-            Arc::clone(&pending.dsp_control),
-            true,
-        );
-        sink.append(spatial);
+        if can_bypass_spatial_dsp(&pending.cue, pending.dsp_control.params()) {
+            sink.append(pcm_source);
+        } else {
+            let spatial = SpatialRodioSource::with_control_seekable(
+                pcm_source,
+                Arc::clone(&pending.dsp_control),
+                true,
+            );
+            sink.append(spatial);
+        }
         if paused {
             sink.pause();
         }
@@ -3211,27 +3248,41 @@ impl AudioHost {
             sink.set_speed(speed);
         }
 
+        let bypass = can_bypass_spatial_dsp(&pending.cue, pending.dsp_control.params());
         let control = Arc::clone(&pending.dsp_control);
         if !seek_done && effective_offset > 0.001 {
             let skipped = decoder
                 .convert_samples::<f32>()
                 .skip_duration(Duration::from_secs_f64(effective_offset));
-            let spatial = SpatialRodioSource::with_control_seekable(skipped, control, !is_ogg);
-            if pending.cue.repeat != 0 {
-                sink.append(spatial.repeat_infinite());
+            if bypass {
+                if pending.cue.repeat != 0 {
+                    sink.append(skipped.repeat_infinite());
+                } else {
+                    sink.append(skipped);
+                }
             } else {
-                sink.append(spatial);
+                let spatial = SpatialRodioSource::with_control_seekable(skipped, control, !is_ogg);
+                if pending.cue.repeat != 0 {
+                    sink.append(spatial.repeat_infinite());
+                } else {
+                    sink.append(spatial);
+                }
             }
         } else {
-            let spatial = SpatialRodioSource::with_control_seekable(
-                decoder.convert_samples::<f32>(),
-                control,
-                !is_ogg,
-            );
-            if pending.cue.repeat != 0 {
-                sink.append(spatial.repeat_infinite());
+            let converted = decoder.convert_samples::<f32>();
+            if bypass {
+                if pending.cue.repeat != 0 {
+                    sink.append(converted.repeat_infinite());
+                } else {
+                    sink.append(converted);
+                }
             } else {
-                sink.append(spatial);
+                let spatial = SpatialRodioSource::with_control_seekable(converted, control, !is_ogg);
+                if pending.cue.repeat != 0 {
+                    sink.append(spatial.repeat_infinite());
+                } else {
+                    sink.append(spatial);
+                }
             }
         }
 
@@ -3270,7 +3321,7 @@ impl AudioHost {
             return;
         }
         let dur = tracker.total_duration_secs();
-        let spatial = SpatialRodioSource::with_control(tracker, Arc::clone(&pending.dsp_control));
+        let bypass = can_bypass_spatial_dsp(&pending.cue, pending.dsp_control.params());
         let Some(sink) = self.output.sink() else {
             return;
         };
@@ -3286,7 +3337,13 @@ impl AudioHost {
         if (speed - 1.0).abs() > 1e-3 {
             sink.set_speed(speed);
         }
-        sink.append(spatial);
+        if bypass {
+            sink.append(tracker);
+        } else {
+            let spatial =
+                SpatialRodioSource::with_control(tracker, Arc::clone(&pending.dsp_control));
+            sink.append(spatial);
+        }
         if paused {
             sink.pause();
         }
@@ -3415,6 +3472,7 @@ impl AudioHost {
                 self.channel_queues.clear();
                 self.channel_seq.clear();
                 self.pending_cues.clear();
+                self.recent_ephemeral_plays.clear();
                 #[cfg(feature = "audio")]
                 self.sinks.clear();
             } else {
@@ -3550,6 +3608,61 @@ impl AudioHost {
         mixer: &AudioMixerConfig,
         acoustics: SpatialAcousticParams,
     ) -> SpatialAcousticParams {
+        let raw_file = cue.file.clone().unwrap_or_default();
+        let file_key = normalize_sound_path(&raw_file);
+
+        // Ephemeral channel-0 burst coalescing (35 ms window at identical quantized position)
+        // + 28-voice polyphony cap (stealing quietest/oldest ephemeral voice).
+        // Explicit BYOND channels (`channel != 0`) are never coalesced or stolen.
+        if cue.channel == 0 && !file_key.is_empty() {
+            let now = Instant::now();
+            let coalesce_key = (
+                file_key.clone(),
+                cue.x.round() as i32,
+                cue.y.round() as i32,
+                cue.z.round() as i32,
+            );
+            let recently_played = self
+                .recent_ephemeral_plays
+                .get(&coalesce_key)
+                .is_some_and(|t| now.saturating_duration_since(*t) < EPHEMERAL_COALESCE_WINDOW);
+            if recently_played
+                && self.channels.iter().any(|(&k, ch)| {
+                    k >= EPHEMERAL_CHANNEL_BASE && normalize_sound_path(&ch.file) == file_key
+                })
+            {
+                return acoustics;
+            }
+            if self.recent_ephemeral_plays.len() > 64 {
+                self.recent_ephemeral_plays
+                    .retain(|_, t| now.saturating_duration_since(*t) < EPHEMERAL_COALESCE_WINDOW);
+            }
+            self.recent_ephemeral_plays.insert(coalesce_key, now);
+
+            while self
+                .channels
+                .keys()
+                .filter(|&&k| k >= EPHEMERAL_CHANNEL_BASE)
+                .count()
+                >= MAX_EPHEMERAL_VOICES
+            {
+                let Some(&victim) = self
+                    .channels
+                    .iter()
+                    .filter(|&(&k, _)| k >= EPHEMERAL_CHANNEL_BASE)
+                    .min_by_key(|&(&k, ch)| ((ch.effective_gain * 20.0).round() as i32, k))
+                    .map(|(k, _)| k)
+                else {
+                    break;
+                };
+                self.channels.remove(&victim);
+                self.channel_seq.remove(&victim);
+                self.channel_queues.remove(&victim);
+                #[cfg(feature = "audio")]
+                self.sinks.remove(&victim);
+            }
+        }
+
         let bus = classify_sound_bus(cue);
         let chan_id = if cue.channel != 0 {
             cue.channel
@@ -3567,8 +3680,6 @@ impl AudioHost {
             self.effective_channel_gain(mixer, bus, cue.volume)
         };
         let effective_gain = (bus_gain * acoustics.gain).clamp(0.0, 1.0);
-        let raw_file = cue.file.clone().unwrap_or_default();
-        let file_key = normalize_sound_path(&raw_file);
         let (known_dur, known_sr) = self
             .known_durations
             .get(&file_key)
@@ -3643,9 +3754,14 @@ impl AudioHost {
             }
         }
 
-        // Keep ephemeral sound history bounded.
+        // Keep ephemeral sound history bounded even for empty-file cues.
         if self.channels.len() > 128 {
-            if let Some(&oldest_ephemeral) = self.channels.keys().filter(|&&k| k >= 10_000).min() {
+            if let Some(&oldest_ephemeral) = self
+                .channels
+                .keys()
+                .filter(|&&k| k >= EPHEMERAL_CHANNEL_BASE)
+                .min()
+            {
                 self.channels.remove(&oldest_ephemeral);
                 self.channel_seq.remove(&oldest_ephemeral);
                 self.channel_queues.remove(&oldest_ephemeral);
@@ -3666,7 +3782,11 @@ impl AudioHost {
         mixer: &AudioMixerConfig,
     ) -> Result<SpatialAcousticParams, String> {
         use rodio::Source;
+        let prev_ephemeral = self.next_ephemeral_channel;
         let acoustics = self.handle_spatial_cue(cue, mixer);
+        if cue.channel == 0 && self.next_ephemeral_channel == prev_ephemeral {
+            return Ok(acoustics);
+        }
         if !self.output.ready() {
             return Ok(acoustics);
         }
@@ -3737,26 +3857,40 @@ impl AudioHost {
         if (speed - 1.0).abs() > 1e-3 {
             sink.set_speed(speed);
         }
+        let bypass = can_bypass_spatial_dsp(cue, acoustics);
         if !seek_ok && offset > 0.001 {
             let skipped = decoder
                 .convert_samples::<f32>()
                 .skip_duration(Duration::from_secs_f64(offset));
-            let spatial = SpatialRodioSource::with_control_seekable(skipped, control, !is_ogg);
-            if cue.repeat != 0 {
-                sink.append(spatial.repeat_infinite());
+            if bypass {
+                if cue.repeat != 0 {
+                    sink.append(skipped.repeat_infinite());
+                } else {
+                    sink.append(skipped);
+                }
             } else {
-                sink.append(spatial);
+                let spatial = SpatialRodioSource::with_control_seekable(skipped, control, !is_ogg);
+                if cue.repeat != 0 {
+                    sink.append(spatial.repeat_infinite());
+                } else {
+                    sink.append(spatial);
+                }
             }
         } else {
-            let spatial = SpatialRodioSource::with_control_seekable(
-                decoder.convert_samples::<f32>(),
-                control,
-                !is_ogg,
-            );
-            if cue.repeat != 0 {
-                sink.append(spatial.repeat_infinite());
+            let converted = decoder.convert_samples::<f32>();
+            if bypass {
+                if cue.repeat != 0 {
+                    sink.append(converted.repeat_infinite());
+                } else {
+                    sink.append(converted);
+                }
             } else {
-                sink.append(spatial);
+                let spatial = SpatialRodioSource::with_control_seekable(converted, control, !is_ogg);
+                if cue.repeat != 0 {
+                    sink.append(spatial.repeat_infinite());
+                } else {
+                    sink.append(spatial);
+                }
             }
         }
         if paused {
@@ -3835,6 +3969,7 @@ impl AudioEngine for AudioHost {
         self.channel_queues.clear();
         self.channel_seq.clear();
         self.pending_cues.clear();
+        self.recent_ephemeral_plays.clear();
         #[cfg(feature = "audio")]
         self.sinks.clear();
     }
@@ -4583,6 +4718,7 @@ mod tests {
             anchor_y: None,
             loc_mouse: None,
             loc_plane: None,
+            pose: None,
         };
         let make_view = |wall_name: &str| DecodedView {
             is_delta: false,
@@ -4973,6 +5109,152 @@ mod tests {
         assert!(
             matches!(long_entry, CachedSoundEntry::Raw(_)),
             "long MIDI (> 5.94 s) must stay Raw without synthesizing PCM"
+        );
+    }
+
+    #[test]
+    fn spatial_dsp_processor_allocates_reverb_lazily_and_bypasses_dry_cues() {
+        let dry = SpatialAcousticParams::clear();
+        let mut dsp = SpatialDspProcessor::new(44_100, dry);
+        assert!(
+            dsp.reverb.is_none(),
+            "dry SpatialDspProcessor must not eagerly allocate HallwayReverb"
+        );
+        let (l, r) = dsp.process_stereo(0.5, -0.25);
+        assert!((l - 0.5).abs() < 1e-5 && (r + 0.25).abs() < 1e-5);
+        assert!(
+            dsp.reverb.is_none(),
+            "processing dry samples must keep reverb unallocated"
+        );
+
+        // Switching to wet reverb lazily allocates HallwayReverb and colors output.
+        let mut wet = dry;
+        wet.reverb_mix = 0.25;
+        dsp.set_params(wet);
+        assert!(
+            dsp.reverb.is_some(),
+            "enabling reverb_mix > 0.001 must lazily allocate HallwayReverb"
+        );
+
+        let dry_cue = SoundCue {
+            file: Some("sound/weapons/shot.wav".into()),
+            channel: 0,
+            volume: 100.0,
+            ..Default::default()
+        };
+        assert!(can_bypass_spatial_dsp(&dry_cue, dry));
+
+        // Explicit non-zero channels never bypass so live SOUND_UPDATE still reaches DSP.
+        let mut explicit_cue = dry_cue.clone();
+        explicit_cue.channel = 5;
+        assert!(!can_bypass_spatial_dsp(&explicit_cue, dry));
+
+        // Positional, panned, muffled, attenuated, or wet cues must NOT bypass.
+        let mut spatial_cue = dry_cue.clone();
+        spatial_cue.x = 3.0;
+        assert!(!can_bypass_spatial_dsp(&spatial_cue, dry));
+        assert!(!can_bypass_spatial_dsp(&dry_cue, wet));
+
+        let mut panned = dry;
+        panned.pan = 0.4;
+        assert!(!can_bypass_spatial_dsp(&dry_cue, panned));
+
+        let mut muffled = dry;
+        muffled.lowpass_cutoff_hz = SINGLE_WALL_LOWPASS_HZ;
+        assert!(!can_bypass_spatial_dsp(&dry_cue, muffled));
+
+        let mut quiet = dry;
+        quiet.gain = 0.5;
+        assert!(!can_bypass_spatial_dsp(&dry_cue, quiet));
+    }
+
+    #[test]
+    fn ephemeral_voice_cap_and_burst_coalescing_preserve_explicit_channels() {
+        let mut host = AudioHost::with_disk_cache_dir(None, 0);
+        let mixer = AudioMixerConfig::default();
+
+        // 1) Explicit BYOND channels (1..=4) must NEVER be stolen or coalesced.
+        for ch in 1..=4 {
+            host.handle_cue(
+                &SoundCue {
+                    file: Some(format!("sound/ambience/loop_{ch}.ogg")),
+                    channel: ch,
+                    volume: 10.0, // very quiet explicit channel — still must never be stolen!
+                    ..Default::default()
+                },
+                &mixer,
+            );
+        }
+        assert_eq!(host.active_channels(), 4);
+
+        // 2) Duplicate channel-0 cue at the exact same position within 35 ms coalesces to 1 voice!
+        let shot = SoundCue {
+            file: Some("sound/weapons/shot.wav".into()),
+            channel: 0,
+            volume: 80.0,
+            x: 2.0,
+            y: 1.0,
+            ..Default::default()
+        };
+        host.handle_cue(&shot, &mixer);
+        let count_after_first = host.active_channels();
+        assert_eq!(count_after_first, 5);
+        host.handle_cue(&shot, &mixer);
+        assert_eq!(
+            host.active_channels(),
+            5,
+            "identical channel-0 cue at same position within 35 ms must coalesce"
+        );
+
+        // Same file at a DIFFERENT position must NOT coalesce!
+        let mut shot_far = shot.clone();
+        shot_far.x = -5.0;
+        host.handle_cue(&shot_far, &mixer);
+        assert_eq!(host.active_channels(), 6);
+
+        // 3) Flood 40 distinct ephemeral SFX cues: ephemeral voices cap cleanly at 28,
+        //    quietest ephemeral voice gets stolen first, and ALL 4 explicit channels survive!
+        host.handle_cue(
+            &SoundCue {
+                file: Some("sound/sfx/whisper_victim.wav".into()),
+                channel: 0,
+                volume: 5.0,
+                ..Default::default()
+            },
+            &mixer,
+        );
+        for i in 0..40 {
+            host.handle_cue(
+                &SoundCue {
+                    file: Some(format!("sound/sfx/boom_{i}.wav")),
+                    channel: 0,
+                    volume: 90.0,
+                    ..Default::default()
+                },
+                &mixer,
+            );
+        }
+        let ephemeral_count = host
+            .channels
+            .keys()
+            .filter(|&&k| k >= EPHEMERAL_CHANNEL_BASE)
+            .count();
+        assert_eq!(
+            ephemeral_count, MAX_EPHEMERAL_VOICES,
+            "ephemeral channel-0 voices must cap at {MAX_EPHEMERAL_VOICES}"
+        );
+        for ch in 1..=4 {
+            assert!(
+                host.channels.contains_key(&ch),
+                "explicit channel {ch} must never be evicted by ephemeral cap"
+            );
+        }
+        assert!(
+            !host
+                .channels
+                .values()
+                .any(|c| c.file == "sound/sfx/whisper_victim.wav"),
+            "quietest ephemeral voice should be stolen first"
         );
     }
 }

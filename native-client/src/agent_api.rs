@@ -1389,8 +1389,8 @@ pub fn find_clickable_target_screen_pos(
     if let Some(atom) = view.atoms.iter().find(|a| a.id == target_id) {
         let cam = camera.camera_offset(now_ms);
         let [gx, gy] = camera.atom_offset(atom.id, now_ms);
-        let px = atom.app.x.unwrap_or(0.0) + atom.app.w.unwrap_or(0.0);
-        let py = atom.app.y.unwrap_or(0.0) + atom.app.z.unwrap_or(0.0);
+        let px = atom.effective_px().unwrap_or(0.0) + atom.app.w.unwrap_or(0.0);
+        let py = atom.effective_py().unwrap_or(0.0) + atom.app.z.unwrap_or(0.0);
         let (half_w, half_h) = atom
             .app
             .i
@@ -2169,8 +2169,8 @@ pub fn build_state_snapshot_with_assets(
 
         visible_atoms.reserve(selected.len());
         for (_, atom) in selected {
-            let px = atom.app.x.unwrap_or(0.0) + atom.app.w.unwrap_or(0.0);
-            let py = atom.app.y.unwrap_or(0.0) + atom.app.z.unwrap_or(0.0);
+            let px = atom.effective_px().unwrap_or(0.0) + atom.app.w.unwrap_or(0.0);
+            let py = atom.effective_py().unwrap_or(0.0) + atom.app.z.unwrap_or(0.0);
             let [sx, sy] = world_to_map_screen(
                 map_rect,
                 camera,
@@ -2191,7 +2191,7 @@ pub fn build_state_snapshot_with_assets(
                 screen_y: sy,
                 icon: atom.app.i.clone().unwrap_or_default(),
                 state: atom.app.s.clone().unwrap_or_default(),
-                dir: atom.app.d.unwrap_or(2),
+                dir: atom.effective_dir().unwrap_or(2),
                 has_anim: atom.app.an.as_ref().is_some_and(|tracks| !tracks.is_empty()),
                 mouse_opacity: atom.loc_mouse.or(atom.app.m).unwrap_or(1),
             });
@@ -2462,8 +2462,8 @@ pub fn build_compact_player_info(
     let (x, y) = player_atom.map_or((eye_x, eye_y), |a| (a.x, a.y));
     let (pixel_x, pixel_y) = if let Some(atom) = player_atom {
         (
-            atom.app.x.unwrap_or(0.0) + atom.app.w.unwrap_or(0.0),
-            atom.app.y.unwrap_or(0.0) + atom.app.z.unwrap_or(0.0),
+            atom.effective_px().unwrap_or(0.0) + atom.app.w.unwrap_or(0.0),
+            atom.effective_py().unwrap_or(0.0) + atom.app.z.unwrap_or(0.0),
         )
     } else if let Some(step) = view.and_then(|v| v.eye_step_frac.or(v.eye_step)) {
         (step[0], step[1])
@@ -2473,7 +2473,7 @@ pub fn build_compact_player_info(
     let glide_size = player_atom
         .and_then(|a| a.glide)
         .or_else(|| view.and_then(|v| v.eye_glide));
-    let dir = player_atom.and_then(|a| a.app.d).unwrap_or(2);
+    let dir = player_atom.and_then(|a| a.effective_dir()).unwrap_or(2);
     let rx = view.map_or(camera.rx, |v| v.rx).max(1);
     let ry = view.map_or(camera.ry, |v| v.ry).max(1);
 
@@ -2710,8 +2710,8 @@ pub fn build_compact_state_snapshot(
 
         visible_atoms.reserve(selected.len());
         for (_, atom) in selected {
-            let px = atom.app.x.unwrap_or(0.0) + atom.app.w.unwrap_or(0.0);
-            let py = atom.app.y.unwrap_or(0.0) + atom.app.z.unwrap_or(0.0);
+            let px = atom.effective_px().unwrap_or(0.0) + atom.app.w.unwrap_or(0.0);
+            let py = atom.effective_py().unwrap_or(0.0) + atom.app.z.unwrap_or(0.0);
             visible_atoms.push(AgentCompactAtomInfo {
                 id: atom.id,
                 name: atom.name.to_string(),
@@ -2720,7 +2720,7 @@ pub fn build_compact_state_snapshot(
                 y: atom.y,
                 px,
                 py,
-                dir: atom.app.d.unwrap_or(2),
+                dir: atom.effective_dir().unwrap_or(2),
                 density: atom.app.density,
                 opacity: atom.app.opacity,
                 icon: atom.app.i.clone().unwrap_or_default(),
@@ -3155,6 +3155,7 @@ mod tests {
                     anchor_y: None,
                     loc_mouse: None,
                     loc_plane: None,
+                    pose: None,
                 },
                 AtomRow {
                     id: 200,
@@ -3175,6 +3176,7 @@ mod tests {
                     anchor_y: None,
                     loc_mouse: None,
                     loc_plane: None,
+                    pose: None,
                 },
             ],
             screen: vec![ScreenObjRow {
@@ -3351,6 +3353,7 @@ mod tests {
                     anchor_y: None,
                     loc_mouse: None,
                     loc_plane: None,
+                    pose: None,
                 });
                 turf_id += 1;
             }
@@ -3721,6 +3724,7 @@ mod tests {
                     anchor_y: None,
                     loc_mouse: None,
                     loc_plane: None,
+                    pose: None,
                 },
                 // Internal `*` render_target atom must be filtered out.
                 AtomRow {
@@ -3739,6 +3743,7 @@ mod tests {
                     anchor_y: None,
                     loc_mouse: None,
                     loc_plane: None,
+                    pose: None,
                 },
                 // Internal unnamed click-through atom must be filtered out.
                 AtomRow {
@@ -3757,6 +3762,7 @@ mod tests {
                     anchor_y: None,
                     loc_mouse: None,
                     loc_plane: None,
+                    pose: None,
                 },
             ],
             screen: vec![

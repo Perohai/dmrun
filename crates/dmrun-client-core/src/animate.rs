@@ -62,6 +62,10 @@ pub enum AnimValue {
     Num(f32),
     Str(String),
     Vec(Vec<f32>),
+    /// Inline 2D BYOND affine transform `[a, b, c, d, e, f]` (zero heap allocation).
+    Affine([f32; 6]),
+    /// Inline pre-parsed straight `[r, g, b, a]` color (zero heap allocation).
+    Rgba([u8; 4]),
 }
 
 /// Single step in an `animate()` track (`t` deciseconds, `e` easing, optional `f` flags, `v` changes).
@@ -382,6 +386,15 @@ pub fn lerp_hex_color(from: &str, to: &str, f: f32) -> Option<String> {
 fn value_as_hex_rgba(v: &AnimValue) -> Option<[u8; 4]> {
     match v {
         AnimValue::Null => Some([255, 255, 255, 255]),
+        AnimValue::Rgba(c) => Some(*c),
+        AnimValue::Str(s) => parse_hex_color(s),
+        _ => None,
+    }
+}
+
+fn value_as_explicit_rgba(v: &AnimValue) -> Option<[u8; 4]> {
+    match v {
+        AnimValue::Rgba(c) => Some(*c),
         AnimValue::Str(s) => parse_hex_color(s),
         _ => None,
     }
@@ -395,17 +408,101 @@ fn vec_as_affine(v: &[f32]) -> Option<[f32; 6]> {
     }
 }
 
+#[inline]
+fn value_as_affine(v: &AnimValue) -> Option<[f32; 6]> {
+    match v {
+        AnimValue::Affine(m) => Some(*m),
+        AnimValue::Vec(v) => vec_as_affine(v),
+        _ => None,
+    }
+}
+
+#[inline]
+fn lerp_affine(ma: [f32; 6], mb: [f32; 6], f: f32, flags: u32) -> [f32; 6] {
+    if (flags & ANIMATION_LINEAR_TRANSFORM) == 0 {
+        let det_a = f64::from(ma[0]) * f64::from(ma[4]) - f64::from(ma[1]) * f64::from(ma[3]);
+        let det_b = f64::from(mb[0]) * f64::from(mb[4]) - f64::from(mb[1]) * f64::from(mb[3]);
+        if det_a > 1e-10 && det_b > 1e-10 {
+            return transform_lerp(ma, mb, f);
+        }
+    }
+    [
+        ma[0] + (mb[0] - ma[0]) * f,
+        ma[1] + (mb[1] - ma[1]) * f,
+        ma[2] + (mb[2] - ma[2]) * f,
+        ma[3] + (mb[3] - ma[3]) * f,
+        ma[4] + (mb[4] - ma[4]) * f,
+        ma[5] + (mb[5] - ma[5]) * f,
+    ]
+}
+
+#[inline]
+fn compose_relative_affine(bm: [f32; 6], fm: [f32; 6], tm: [f32; 6]) -> [f32; 6] {
+    let [a, b, c, d, e, f] = fm.map(f64::from);
+    let det = a * e - b * d;
+    if det.abs() > 1e-10 {
+        let inv = [
+            e / det,
+            -b / det,
+            (b * f - e * c) / det,
+            -d / det,
+            a / det,
+            (d * c - a * f) / det,
+        ];
+        compose_affine64(bm.map(f64::from), compose_affine64(inv, tm.map(f64::from)))
+            .map(|v| v as f32)
+    } else {
+        tm
+    }
+}
+
+#[inline]
+fn lerp_rgba(a: [u8; 4], b: [u8; 4], f: f32) -> [u8; 4] {
+    let t = f64::from(f);
+    let mut out = [0u8; 4];
+    for i in 0..4 {
+        let v = f64::from(a[i]) + (f64::from(b[i]) - f64::from(a[i])) * t;
+        out[i] = v.round().clamp(0.0, 255.0) as u8;
+    }
+    out
+}
+
+#[inline]
+fn compose_relative_rgba(c: [u8; 4], a: [u8; 4], b: [u8; 4]) -> [u8; 4] {
+    let mut out = [0u8; 4];
+    out[3] = 255;
+    for i in 0..3 {
+        let v = if a[i] != 0 {
+            (f64::from(c[i]) * f64::from(b[i]) / f64::from(a[i])).round()
+        } else {
+            f64::from(c[i]) + f64::from(b[i])
+        };
+        out[i] = v.clamp(0.0, 255.0) as u8;
+    }
+    out
+}
+
 fn lerp_value(key: &str, from: &AnimValue, to: &AnimValue, f: f32, flags: u32) -> AnimValue {
     match (from, to) {
         (AnimValue::Num(a), AnimValue::Num(b)) => AnimValue::Num(a + (b - a) * f),
+        (AnimValue::Affine(ma), AnimValue::Affine(mb)) => {
+            if key == "tr" {
+                AnimValue::Affine(lerp_affine(*ma, *mb, f, flags))
+            } else {
+                AnimValue::Affine([
+                    ma[0] + (mb[0] - ma[0]) * f,
+                    ma[1] + (mb[1] - ma[1]) * f,
+                    ma[2] + (mb[2] - ma[2]) * f,
+                    ma[3] + (mb[3] - ma[3]) * f,
+                    ma[4] + (mb[4] - ma[4]) * f,
+                    ma[5] + (mb[5] - ma[5]) * f,
+                ])
+            }
+        }
         (AnimValue::Vec(a), AnimValue::Vec(b)) if a.len() == b.len() => {
-            if key == "tr" && (flags & ANIMATION_LINEAR_TRANSFORM) == 0 {
+            if key == "tr" {
                 if let (Some(ma), Some(mb)) = (vec_as_affine(a), vec_as_affine(b)) {
-                    let det_a = f64::from(ma[0]) * f64::from(ma[4]) - f64::from(ma[1]) * f64::from(ma[3]);
-                    let det_b = f64::from(mb[0]) * f64::from(mb[4]) - f64::from(mb[1]) * f64::from(mb[3]);
-                    if det_a > 1e-10 && det_b > 1e-10 {
-                        return AnimValue::Vec(transform_lerp(ma, mb, f).to_vec());
-                    }
+                    return AnimValue::Vec(lerp_affine(ma, mb, f, flags).to_vec());
                 }
             }
             let out: Vec<f32> = a
@@ -415,13 +512,21 @@ fn lerp_value(key: &str, from: &AnimValue, to: &AnimValue, f: f32, flags: u32) -
                 .collect();
             AnimValue::Vec(out)
         }
+        _ if key == "tr" => {
+            if let (Some(ma), Some(mb)) = (value_as_affine(from), value_as_affine(to)) {
+                return AnimValue::Affine(lerp_affine(ma, mb, f, flags));
+            }
+            if f < 1.0 {
+                from.clone()
+            } else {
+                to.clone()
+            }
+        }
         _ if key == "c" => {
             if let (Some(a), Some(b)) = (value_as_hex_rgba(from), value_as_hex_rgba(to)) {
-                let t = f64::from(f);
-                let mut out = [0u8; 4];
-                for i in 0..4 {
-                    let v = f64::from(a[i]) + (f64::from(b[i]) - f64::from(a[i])) * t;
-                    out[i] = v.round().clamp(0.0, 255.0) as u8;
+                let out = lerp_rgba(a, b, f);
+                if matches!(from, AnimValue::Rgba(_)) || matches!(to, AnimValue::Rgba(_)) {
+                    return AnimValue::Rgba(out);
                 }
                 return AnimValue::Str(format_hex_rgba(out));
             }
@@ -452,47 +557,35 @@ pub fn compose_relative_value(
         return AnimValue::Num(b + (t - f));
     }
     if key == "tr" {
-        if let (AnimValue::Vec(bv), AnimValue::Vec(fv), AnimValue::Vec(tv)) = (base, from, to) {
-            if let (Some(bm), Some(fm), Some(tm)) =
-                (vec_as_affine(bv), vec_as_affine(fv), vec_as_affine(tv))
+        if let (Some(bm), Some(fm), Some(tm)) = (
+            value_as_affine(base),
+            value_as_affine(from),
+            value_as_affine(to),
+        ) {
+            let rel = compose_relative_affine(bm, fm, tm);
+            if matches!(base, AnimValue::Vec(_))
+                && matches!(from, AnimValue::Vec(_))
+                && matches!(to, AnimValue::Vec(_))
             {
-                let [a, b, c, d, e, f] = fm.map(f64::from);
-                let det = a * e - b * d;
-                if det.abs() > 1e-10 {
-                    let inv = [
-                        e / det,
-                        -b / det,
-                        (b * f - e * c) / det,
-                        -d / det,
-                        a / det,
-                        (d * c - a * f) / det,
-                    ];
-                    let rel = compose_affine64(
-                        bm.map(f64::from),
-                        compose_affine64(inv, tm.map(f64::from)),
-                    );
-                    return AnimValue::Vec(rel.map(|v| v as f32).to_vec());
-                }
+                return AnimValue::Vec(rel.to_vec());
             }
+            return AnimValue::Affine(rel);
         }
     }
     if key == "c" {
-        if let (AnimValue::Str(bs), AnimValue::Str(fs), AnimValue::Str(ts)) = (base, from, to) {
-            if let (Some(c), Some(a), Some(b)) =
-                (parse_hex_color(bs), parse_hex_color(fs), parse_hex_color(ts))
+        if let (Some(c), Some(a), Some(b)) = (
+            value_as_explicit_rgba(base),
+            value_as_explicit_rgba(from),
+            value_as_explicit_rgba(to),
+        ) {
+            let out = compose_relative_rgba(c, a, b);
+            if matches!(base, AnimValue::Rgba(_))
+                || matches!(from, AnimValue::Rgba(_))
+                || matches!(to, AnimValue::Rgba(_))
             {
-                let mut out = [0u8; 4];
-                out[3] = 255;
-                for i in 0..3 {
-                    let v = if a[i] != 0 {
-                        (f64::from(c[i]) * f64::from(b[i]) / f64::from(a[i])).round()
-                    } else {
-                        f64::from(c[i]) + f64::from(b[i])
-                    };
-                    out[i] = v.clamp(0.0, 255.0) as u8;
-                }
-                return AnimValue::Str(format_hex_rgba(out));
+                return AnimValue::Rgba(out);
             }
+            return AnimValue::Str(format_hex_rgba(out));
         }
     }
     to.clone()
@@ -589,6 +682,7 @@ fn sample_native(tracks: &[CoreAnimTrack], wt: f64) -> HashMap<String, AnimValue
     through(tracks, wt, tracks.len(), &mut replaced)
 }
 
+#[cfg(test)]
 fn map_to_sampled(raw: HashMap<String, AnimValue>) -> Option<SampledAnim> {
     if raw.is_empty() {
         return None;
@@ -610,11 +704,13 @@ fn map_to_sampled(raw: HashMap<String, AnimValue>) -> Option<SampledAnim> {
             ("mh", AnimValue::Num(n)) => out.maptext_height = Some(n),
             ("mx", AnimValue::Num(n)) => out.maptext_x = Some(n),
             ("my", AnimValue::Num(n)) => out.maptext_y = Some(n),
+            ("tr", AnimValue::Affine(m)) => out.transform = Some(m),
             ("tr", AnimValue::Vec(v)) => {
                 if let Some(m) = vec_as_affine(&v) {
                     out.transform = Some(m);
                 }
             }
+            ("c", AnimValue::Rgba(rgba)) => out.color = Some(AnimColor::Hex(format_hex_rgba(rgba))),
             ("c", AnimValue::Str(s)) => out.color = Some(AnimColor::Hex(s)),
             ("c", AnimValue::Vec(v)) => out.color = Some(AnimColor::Matrix(v)),
             _ => {}
@@ -755,15 +851,827 @@ pub fn sample_tracks_raw(
     if out.is_empty() { None } else { Some(out) }
 }
 
+/// Compact typed key for appearance properties supported by [`SampledAnim`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+enum AnimKey {
+    X = 0,
+    Y = 1,
+    W = 2,
+    Z = 3,
+    Alpha = 4,
+    Color = 5,
+    Transform = 6,
+    Dir = 7,
+    Icon = 8,
+    IconState = 9,
+    Layer = 10,
+    Maptext = 11,
+    MaptextW = 12,
+    MaptextH = 13,
+    MaptextX = 14,
+    MaptextY = 15,
+}
+
+impl AnimKey {
+    #[inline]
+    fn parse(k: &str) -> Option<Self> {
+        match k.as_bytes() {
+            b"x" => Some(Self::X),
+            b"y" => Some(Self::Y),
+            b"w" => Some(Self::W),
+            b"z" => Some(Self::Z),
+            b"a" => Some(Self::Alpha),
+            b"c" => Some(Self::Color),
+            b"tr" => Some(Self::Transform),
+            b"d" => Some(Self::Dir),
+            b"i" => Some(Self::Icon),
+            b"s" => Some(Self::IconState),
+            b"l" => Some(Self::Layer),
+            b"mt" => Some(Self::Maptext),
+            b"mw" => Some(Self::MaptextW),
+            b"mh" => Some(Self::MaptextH),
+            b"mx" => Some(Self::MaptextX),
+            b"my" => Some(Self::MaptextY),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    const fn bit(self) -> u16 {
+        1u16 << (self as u8)
+    }
+
+    #[inline]
+    const fn is_discrete(self) -> bool {
+        matches!(self, Self::Dir | Self::Icon | Self::IconState | Self::Maptext)
+    }
+}
+
+#[derive(Clone, Default)]
+enum StackColor<'a> {
+    #[default]
+    None,
+    Null,
+    Rgba([u8; 4]),
+    Str(&'a str),
+    MatrixRef(&'a [f32]),
+    MatrixOwned(Vec<f32>),
+}
+
+impl<'a> StackColor<'a> {
+    #[inline]
+    fn from_value(v: &'a AnimValue) -> Self {
+        match v {
+            AnimValue::Null => Self::Null,
+            AnimValue::Rgba(c) => Self::Rgba(*c),
+            AnimValue::Str(s) => Self::Str(s.as_str()),
+            AnimValue::Vec(v) => Self::MatrixRef(v.as_slice()),
+            _ => Self::None,
+        }
+    }
+
+    #[inline]
+    fn as_hex_rgba(&self) -> Option<[u8; 4]> {
+        match self {
+            Self::Null => Some([255, 255, 255, 255]),
+            Self::Rgba(c) => Some(*c),
+            Self::Str(s) => parse_hex_color(s),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn as_explicit_rgba(&self) -> Option<[u8; 4]> {
+        match self {
+            Self::Rgba(c) => Some(*c),
+            Self::Str(s) => parse_hex_color(s),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn as_matrix(&self) -> Option<&[f32]> {
+        match self {
+            Self::MatrixRef(s) => Some(s),
+            Self::MatrixOwned(v) => Some(v.as_slice()),
+            _ => None,
+        }
+    }
+
+    fn lerp(from: &Self, to: &Self, f: f32) -> Self {
+        if let (Some(ma), Some(mb)) = (from.as_matrix(), to.as_matrix()) {
+            if ma.len() == mb.len() {
+                let out: Vec<f32> = ma
+                    .iter()
+                    .zip(mb.iter())
+                    .map(|(&va, &vb)| va + (vb - va) * f)
+                    .collect();
+                return Self::MatrixOwned(out);
+            }
+        }
+        if let (Some(a), Some(b)) = (from.as_hex_rgba(), to.as_hex_rgba()) {
+            return Self::Rgba(lerp_rgba(a, b, f));
+        }
+        if f < 1.0 {
+            from.clone()
+        } else {
+            to.clone()
+        }
+    }
+
+    fn compose_relative(base: &Self, first: &Self, val: &Self) -> Self {
+        if let (Some(c), Some(a), Some(b)) = (
+            base.as_explicit_rgba(),
+            first.as_explicit_rgba(),
+            val.as_explicit_rgba(),
+        ) {
+            return Self::Rgba(compose_relative_rgba(c, a, b));
+        }
+        val.clone()
+    }
+
+    fn into_anim_color(self) -> Option<AnimColor> {
+        match self {
+            Self::Rgba(c) => Some(AnimColor::Hex(format_hex_rgba(c))),
+            Self::Str(s) => Some(AnimColor::Hex(s.to_string())),
+            Self::MatrixRef(s) => Some(AnimColor::Matrix(s.to_vec())),
+            Self::MatrixOwned(v) => Some(AnimColor::Matrix(v)),
+            Self::None | Self::Null => None,
+        }
+    }
+}
+
+/// Zero-allocation stack accumulator for [`sample_tracks`].
+/// Tracks all 16 appearance properties using two `u16` bitmasks (`seen_mask`, `valid_mask`)
+/// instead of `HashMap<String, AnimValue>` / `HashSet<&str>` / `Vec<f32>`.
+#[derive(Clone)]
+struct StackAnimState<'a> {
+    seen_mask: u16,
+    valid_mask: u16,
+    any_seen: bool,
+    nums: [f32; 16],
+    transform: [f32; 6],
+    color: StackColor<'a>,
+    icon: &'a str,
+    icon_state: &'a str,
+    maptext: &'a str,
+}
+
+impl Default for StackAnimState<'_> {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            seen_mask: 0,
+            valid_mask: 0,
+            any_seen: false,
+            nums: [0.0; 16],
+            transform: AFFINE_IDENTITY,
+            color: StackColor::None,
+            icon: "",
+            icon_state: "",
+            maptext: "",
+        }
+    }
+}
+
+impl<'a> StackAnimState<'a> {
+    #[inline]
+    fn set_from_value(&mut self, key: AnimKey, v: &'a AnimValue) {
+        let bit = key.bit();
+        self.seen_mask |= bit;
+        self.any_seen = true;
+        match key {
+            AnimKey::X
+            | AnimKey::Y
+            | AnimKey::W
+            | AnimKey::Z
+            | AnimKey::Alpha
+            | AnimKey::Dir
+            | AnimKey::Layer
+            | AnimKey::MaptextW
+            | AnimKey::MaptextH
+            | AnimKey::MaptextX
+            | AnimKey::MaptextY => {
+                if let AnimValue::Num(n) = *v {
+                    self.nums[key as usize] = n;
+                    self.valid_mask |= bit;
+                } else {
+                    self.valid_mask &= !bit;
+                }
+            }
+            AnimKey::Transform => {
+                if let Some(m) = value_as_affine(v) {
+                    self.transform = m;
+                    self.valid_mask |= bit;
+                } else {
+                    self.valid_mask &= !bit;
+                }
+            }
+            AnimKey::Color => {
+                self.color = StackColor::from_value(v);
+                if matches!(
+                    self.color,
+                    StackColor::Rgba(_)
+                        | StackColor::Str(_)
+                        | StackColor::MatrixRef(_)
+                        | StackColor::MatrixOwned(_)
+                ) {
+                    self.valid_mask |= bit;
+                } else {
+                    self.valid_mask &= !bit;
+                }
+            }
+            AnimKey::Icon => {
+                if let AnimValue::Str(s) = v {
+                    self.icon = s.as_str();
+                    self.valid_mask |= bit;
+                } else {
+                    self.valid_mask &= !bit;
+                }
+            }
+            AnimKey::IconState => {
+                if let AnimValue::Str(s) = v {
+                    self.icon_state = s.as_str();
+                    self.valid_mask |= bit;
+                } else {
+                    self.valid_mask &= !bit;
+                }
+            }
+            AnimKey::Maptext => {
+                if let AnimValue::Str(s) = v {
+                    self.maptext = s.as_str();
+                    self.valid_mask |= bit;
+                } else {
+                    self.valid_mask &= !bit;
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn set_lerped(&mut self, key: AnimKey, from: &'a AnimValue, to: &'a AnimValue, f: f32, flags: u32) {
+        let bit = key.bit();
+        self.seen_mask |= bit;
+        self.any_seen = true;
+        match key {
+            AnimKey::X
+            | AnimKey::Y
+            | AnimKey::W
+            | AnimKey::Z
+            | AnimKey::Alpha
+            | AnimKey::Dir
+            | AnimKey::Layer
+            | AnimKey::MaptextW
+            | AnimKey::MaptextH
+            | AnimKey::MaptextX
+            | AnimKey::MaptextY => match (from, to) {
+                (AnimValue::Num(a), AnimValue::Num(b)) => {
+                    self.nums[key as usize] = a + (b - a) * f;
+                    self.valid_mask |= bit;
+                }
+                _ => {
+                    let chosen = if f < 1.0 { from } else { to };
+                    self.set_from_value(key, chosen);
+                }
+            },
+            AnimKey::Transform => match (value_as_affine(from), value_as_affine(to)) {
+                (Some(ma), Some(mb)) => {
+                    self.transform = lerp_affine(ma, mb, f, flags);
+                    self.valid_mask |= bit;
+                }
+                _ => {
+                    let chosen = if f < 1.0 { from } else { to };
+                    self.set_from_value(key, chosen);
+                }
+            },
+            AnimKey::Color => {
+                let fc = StackColor::from_value(from);
+                let tc = StackColor::from_value(to);
+                let lerped = StackColor::lerp(&fc, &tc, f);
+                if matches!(
+                    lerped,
+                    StackColor::Rgba(_)
+                        | StackColor::Str(_)
+                        | StackColor::MatrixRef(_)
+                        | StackColor::MatrixOwned(_)
+                ) {
+                    self.valid_mask |= bit;
+                } else {
+                    self.valid_mask &= !bit;
+                }
+                self.color = lerped;
+            }
+            AnimKey::Icon | AnimKey::IconState | AnimKey::Maptext => {
+                let chosen = if f < 1.0 { from } else { to };
+                self.set_from_value(key, chosen);
+            }
+        }
+    }
+
+    #[inline]
+    fn copy_key_from(&mut self, key: AnimKey, src: &Self) {
+        let bit = key.bit();
+        self.seen_mask |= bit;
+        self.any_seen = true;
+        if (src.valid_mask & bit) == 0 {
+            self.valid_mask &= !bit;
+            if key == AnimKey::Color {
+                self.color = src.color.clone();
+            }
+            return;
+        }
+        self.valid_mask |= bit;
+        match key {
+            AnimKey::X
+            | AnimKey::Y
+            | AnimKey::W
+            | AnimKey::Z
+            | AnimKey::Alpha
+            | AnimKey::Dir
+            | AnimKey::Layer
+            | AnimKey::MaptextW
+            | AnimKey::MaptextH
+            | AnimKey::MaptextX
+            | AnimKey::MaptextY => {
+                self.nums[key as usize] = src.nums[key as usize];
+            }
+            AnimKey::Transform => {
+                self.transform = src.transform;
+            }
+            AnimKey::Color => {
+                self.color = src.color.clone();
+            }
+            AnimKey::Icon => self.icon = src.icon,
+            AnimKey::IconState => self.icon_state = src.icon_state,
+            AnimKey::Maptext => self.maptext = src.maptext,
+        }
+    }
+
+    #[inline]
+    fn lerp_from_state_to_val(
+        &mut self,
+        key: AnimKey,
+        from_state: &Self,
+        to: &'a AnimValue,
+        f: f32,
+        flags: u32,
+    ) {
+        let bit = key.bit();
+        self.seen_mask |= bit;
+        self.any_seen = true;
+        match key {
+            AnimKey::X
+            | AnimKey::Y
+            | AnimKey::W
+            | AnimKey::Z
+            | AnimKey::Alpha
+            | AnimKey::Dir
+            | AnimKey::Layer
+            | AnimKey::MaptextW
+            | AnimKey::MaptextH
+            | AnimKey::MaptextX
+            | AnimKey::MaptextY => {
+                if (from_state.valid_mask & bit) != 0 {
+                    if let AnimValue::Num(b) = *to {
+                        let a = from_state.nums[key as usize];
+                        self.nums[key as usize] = a + (b - a) * f;
+                        self.valid_mask |= bit;
+                        return;
+                    }
+                }
+                if f < 1.0 {
+                    self.copy_key_from(key, from_state);
+                } else {
+                    self.set_from_value(key, to);
+                }
+            }
+            AnimKey::Transform => {
+                if (from_state.valid_mask & bit) != 0 {
+                    if let Some(mb) = value_as_affine(to) {
+                        self.transform = lerp_affine(from_state.transform, mb, f, flags);
+                        self.valid_mask |= bit;
+                        return;
+                    }
+                }
+                if f < 1.0 {
+                    self.copy_key_from(key, from_state);
+                } else {
+                    self.set_from_value(key, to);
+                }
+            }
+            AnimKey::Color => {
+                let tc = StackColor::from_value(to);
+                let lerped = StackColor::lerp(&from_state.color, &tc, f);
+                if matches!(
+                    lerped,
+                    StackColor::Rgba(_)
+                        | StackColor::Str(_)
+                        | StackColor::MatrixRef(_)
+                        | StackColor::MatrixOwned(_)
+                ) {
+                    self.valid_mask |= bit;
+                } else {
+                    self.valid_mask &= !bit;
+                }
+                self.color = lerped;
+            }
+            AnimKey::Icon | AnimKey::IconState | AnimKey::Maptext => {
+                if f < 1.0 {
+                    self.copy_key_from(key, from_state);
+                } else {
+                    self.set_from_value(key, to);
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn apply_parallel_key(&mut self, key: AnimKey, first: &Self, val: &Self) {
+        let bit = key.bit();
+        let has_base = (self.seen_mask & bit) != 0;
+        let base_valid = if has_base {
+            (self.valid_mask & bit) != 0
+        } else {
+            (first.valid_mask & bit) != 0
+        };
+        let first_valid = (first.valid_mask & bit) != 0;
+        let val_valid = (val.valid_mask & bit) != 0;
+
+        self.seen_mask |= bit;
+        self.any_seen = true;
+        match key {
+            AnimKey::X
+            | AnimKey::Y
+            | AnimKey::W
+            | AnimKey::Z
+            | AnimKey::Alpha
+            | AnimKey::Dir
+            | AnimKey::Layer
+            | AnimKey::MaptextW
+            | AnimKey::MaptextH
+            | AnimKey::MaptextX
+            | AnimKey::MaptextY => {
+                if base_valid && first_valid && val_valid {
+                    let b = if has_base {
+                        self.nums[key as usize]
+                    } else {
+                        first.nums[key as usize]
+                    };
+                    self.nums[key as usize] =
+                        b + (val.nums[key as usize] - first.nums[key as usize]);
+                    self.valid_mask |= bit;
+                } else {
+                    self.copy_key_from(key, val);
+                }
+            }
+            AnimKey::Transform => {
+                if base_valid && first_valid && val_valid {
+                    let bm = if has_base {
+                        self.transform
+                    } else {
+                        first.transform
+                    };
+                    self.transform =
+                        compose_relative_affine(bm, first.transform, val.transform);
+                    self.valid_mask |= bit;
+                } else {
+                    self.copy_key_from(key, val);
+                }
+            }
+            AnimKey::Color => {
+                let base_c = if has_base { &self.color } else { &first.color };
+                let res = StackColor::compose_relative(base_c, &first.color, &val.color);
+                if matches!(
+                    res,
+                    StackColor::Rgba(_)
+                        | StackColor::Str(_)
+                        | StackColor::MatrixRef(_)
+                        | StackColor::MatrixOwned(_)
+                ) {
+                    self.valid_mask |= bit;
+                } else {
+                    self.valid_mask &= !bit;
+                }
+                self.color = res;
+            }
+            AnimKey::Icon | AnimKey::IconState | AnimKey::Maptext => {
+                self.copy_key_from(key, val);
+            }
+        }
+    }
+
+    fn into_sampled(self) -> Option<SampledAnim> {
+        let vm = self.valid_mask;
+        if vm == 0 {
+            return None;
+        }
+        let has = |k: AnimKey| (vm & k.bit()) != 0;
+        let out = SampledAnim {
+            pixel_x: has(AnimKey::X).then_some(self.nums[AnimKey::X as usize]),
+            pixel_y: has(AnimKey::Y).then_some(self.nums[AnimKey::Y as usize]),
+            pixel_w: has(AnimKey::W).then_some(self.nums[AnimKey::W as usize]),
+            pixel_z: has(AnimKey::Z).then_some(self.nums[AnimKey::Z as usize]),
+            alpha: has(AnimKey::Alpha).then_some(self.nums[AnimKey::Alpha as usize]),
+            color: if has(AnimKey::Color) {
+                self.color.into_anim_color()
+            } else {
+                None
+            },
+            transform: has(AnimKey::Transform).then_some(self.transform),
+            dir: has(AnimKey::Dir)
+                .then_some(self.nums[AnimKey::Dir as usize].round().clamp(0.0, 255.0) as u8),
+            icon: has(AnimKey::Icon).then(|| self.icon.to_string()),
+            icon_state: has(AnimKey::IconState).then(|| self.icon_state.to_string()),
+            layer: has(AnimKey::Layer).then_some(self.nums[AnimKey::Layer as usize]),
+            maptext: has(AnimKey::Maptext).then(|| self.maptext.to_string()),
+            maptext_width: has(AnimKey::MaptextW).then_some(self.nums[AnimKey::MaptextW as usize]),
+            maptext_height: has(AnimKey::MaptextH).then_some(self.nums[AnimKey::MaptextH as usize]),
+            maptext_x: has(AnimKey::MaptextX).then_some(self.nums[AnimKey::MaptextX as usize]),
+            maptext_y: has(AnimKey::MaptextY).then_some(self.nums[AnimKey::MaptextY as usize]),
+        };
+        if out.is_empty() { None } else { Some(out) }
+    }
+}
+
+#[inline]
+const fn anim_key_from_index(idx: u32) -> AnimKey {
+    match idx {
+        0 => AnimKey::X,
+        1 => AnimKey::Y,
+        2 => AnimKey::W,
+        3 => AnimKey::Z,
+        4 => AnimKey::Alpha,
+        5 => AnimKey::Color,
+        6 => AnimKey::Transform,
+        7 => AnimKey::Dir,
+        8 => AnimKey::Icon,
+        9 => AnimKey::IconState,
+        10 => AnimKey::Layer,
+        11 => AnimKey::Maptext,
+        12 => AnimKey::MaptextW,
+        13 => AnimKey::MaptextH,
+        14 => AnimKey::MaptextX,
+        _ => AnimKey::MaptextY,
+    }
+}
+
+fn sample_native_stack<'a>(tracks: &'a [CoreAnimTrack], wt: f64) -> StackAnimState<'a> {
+    let has_replace = tracks
+        .iter()
+        .any(|t| t.mode == Some(AnimTrackMode::Replace));
+    let mut replaced: Vec<Option<StackAnimState<'a>>> = if has_replace {
+        vec![None; tracks.len()]
+    } else {
+        Vec::new()
+    };
+
+    fn through<'a>(
+        tracks: &'a [CoreAnimTrack],
+        time: f64,
+        count: usize,
+        replaced: &mut Vec<Option<StackAnimState<'a>>>,
+    ) -> StackAnimState<'a> {
+        let mut out = StackAnimState::default();
+        for (n, track) in tracks.iter().enumerate().take(count) {
+            let mode = track.mode.unwrap_or(AnimTrackMode::Base);
+            if mode != AnimTrackMode::Base && time < track.s {
+                continue;
+            }
+            if mode == AnimTrackMode::Replace {
+                let at_start = if let Some(cached) = replaced[n].as_ref() {
+                    cached.clone()
+                } else {
+                    let computed = through(tracks, track.s, n, replaced);
+                    replaced[n] = Some(computed.clone());
+                    computed
+                };
+                out = at_start;
+            }
+            let duration: f64 = track.st.iter().map(|step| f64::from(step.t)).sum();
+            let elapsed = time - track.s;
+            let loops = loop_count(track.l);
+            let end = loops > 0 && elapsed >= f64::from(loops) * duration;
+            let at = if end {
+                duration
+            } else if elapsed >= duration && duration > 0.0 {
+                elapsed % duration
+            } else {
+                elapsed
+            };
+
+            let mut first = StackAnimState::default();
+            let mut values = StackAnimState::default();
+            let mut start = 0.0f64;
+            for step in &track.st {
+                let started = at >= start;
+                let step_t = f64::from(step.t);
+                let f = if step.t == 0.0 {
+                    1.0f32
+                } else {
+                    easing(((at - start) / step_t) as f32, step.e)
+                };
+                let step_flags = step.f.unwrap_or(0);
+                for (key, original, to) in &step.v {
+                    let Some(ak) = AnimKey::parse(key.as_str()) else {
+                        continue;
+                    };
+                    let bit = ak.bit();
+                    let unseen = (first.seen_mask & bit) == 0;
+                    let use_out_from =
+                        unseen && mode == AnimTrackMode::Replace && (out.seen_mask & bit) != 0;
+                    if unseen {
+                        if use_out_from {
+                            first.copy_key_from(ak, &out);
+                        } else {
+                            first.set_from_value(ak, original);
+                        }
+                    }
+                    if started {
+                        if ak.is_discrete() || at >= start + step_t {
+                            values.set_from_value(ak, to);
+                        } else if use_out_from {
+                            values.lerp_from_state_to_val(ak, &out, to, f, step_flags);
+                        } else {
+                            values.set_lerped(ak, original, to, f, step_flags);
+                        }
+                    } else if unseen {
+                        if use_out_from {
+                            values.copy_key_from(ak, &out);
+                        } else {
+                            values.set_from_value(ak, original);
+                        }
+                    }
+                }
+                start += step_t;
+            }
+
+            let mut pending = values.seen_mask;
+            while pending != 0 {
+                let idx = pending.trailing_zeros();
+                pending &= pending - 1;
+                let ak = anim_key_from_index(idx);
+                if mode == AnimTrackMode::Parallel && !ak.is_discrete() {
+                    out.apply_parallel_key(ak, &first, &values);
+                } else {
+                    out.copy_key_from(ak, &values);
+                }
+            }
+        }
+        out
+    }
+
+    through(tracks, wt, tracks.len(), &mut replaced)
+}
+
 /// Sample all running animation tracks at `world_time` (in deciseconds), returning
 /// animated overrides or `None` when nothing is running.
+///
+/// Stack-allocated fast path: performs zero `HashMap`, `HashSet`, `String`, or `Vec<f32>`
+/// heap allocations per call for numeric, transform (`tr`), and parallel/looping tracks.
 pub fn sample_tracks(
     tracks: &[CoreAnimTrack],
     world_time: f64,
     slice: Option<CoreAnimSlice>,
     base_offsets: Option<AnimBaseOffsets>,
 ) -> Option<SampledAnim> {
-    sample_tracks_raw(tracks, world_time, slice, base_offsets).and_then(map_to_sampled)
+    if tracks.is_empty() {
+        return None;
+    }
+
+    if tracks[0].mode.is_some() {
+        let mut wt = world_time;
+        if let Some(sl) = slice {
+            if sl.duration > 0.0 {
+                let elapsed = (wt - sl.start).max(0.0);
+                let loops = loop_count(sl.loops);
+                let phase = if loops > 0 && elapsed >= sl.duration * f64::from(loops) {
+                    sl.duration
+                } else {
+                    elapsed % sl.duration
+                };
+                wt = sl.phase + phase;
+            }
+        }
+        return sample_native_stack(tracks, wt).into_sampled();
+    }
+
+    let mut out = StackAnimState::default();
+    let additive = base_offsets.is_some() && tracks.iter().any(|t| t.parallel);
+    let mut remaining = [0.0f32; 4];
+    let mut parallel_mask: u8 = 0;
+
+    for tr in tracks {
+        let total: f64 = tr.st.iter().map(|s| f64::from(s.t)).sum();
+        let raw_el = world_time - tr.s;
+        let mut el = raw_el;
+        let loops = loop_count(tr.l);
+        let finished = loops > 0 && el >= total * f64::from(loops);
+        if finished && !(additive && tr.parallel) {
+            continue;
+        }
+        let before_start = raw_el < 0.0;
+        if el < 0.0 {
+            el = 0.0;
+        }
+        if el >= total && total > 0.0 {
+            el %= total;
+        }
+
+        let mut values = StackAnimState::default();
+        let mut at = 0.0f64;
+        for st in &tr.st {
+            let st_t = f64::from(st.t);
+            let f = if before_start {
+                0.0
+            } else if st.t > 0.0 {
+                (el - at) / st_t
+            } else if el >= at {
+                1.0
+            } else {
+                0.0
+            };
+            let step_flags = st.f.unwrap_or(0);
+            for (k, from, to) in &st.v {
+                let Some(ak) = AnimKey::parse(k.as_str()) else {
+                    values.any_seen = true;
+                    continue;
+                };
+                let bit = ak.bit();
+                if f >= 1.0 {
+                    values.set_from_value(ak, to);
+                } else if f > 0.0 {
+                    let eased = easing(f as f32, st.e);
+                    values.set_lerped(ak, from, to, eased, step_flags);
+                } else if (values.seen_mask & bit) == 0 {
+                    values.set_from_value(ak, from);
+                }
+            }
+            at += st_t;
+        }
+
+        if additive {
+            let mut ends = [0.0f32; 4];
+            let mut ends_mask: u8 = 0;
+            for step in &tr.st {
+                for (key, _, end) in &step.v {
+                    if let AnimValue::Num(end_n) = *end {
+                        let idx = match key.as_bytes() {
+                            b"x" => 0,
+                            b"y" => 1,
+                            b"w" => 2,
+                            b"z" => 3,
+                            _ => continue,
+                        };
+                        ends[idx] = end_n;
+                        ends_mask |= 1u8 << idx;
+                        if tr.parallel {
+                            parallel_mask |= 1u8 << idx;
+                        }
+                    }
+                }
+            }
+            if finished {
+                continue;
+            }
+            for idx in 0..4 {
+                let bit = 1u8 << idx;
+                if (ends_mask & bit) != 0 && (values.valid_mask & (1u16 << idx)) != 0 {
+                    remaining[idx] += values.nums[idx] - ends[idx];
+                }
+            }
+        }
+
+        if values.any_seen {
+            out.any_seen = true;
+        }
+        let mut pending = values.seen_mask;
+        while pending != 0 {
+            let idx = pending.trailing_zeros();
+            pending &= pending - 1;
+            let ak = anim_key_from_index(idx);
+            if before_start && (out.seen_mask & ak.bit()) != 0 {
+                continue;
+            }
+            out.copy_key_from(ak, &values);
+        }
+    }
+
+    if out.any_seen && additive {
+        if let Some(base) = base_offsets {
+            let bases = [base.x, base.y, base.w, base.z];
+            for idx in 0..4 {
+                if (parallel_mask & (1u8 << idx)) != 0 {
+                    let bit = 1u16 << idx;
+                    out.seen_mask |= bit;
+                    out.valid_mask |= bit;
+                    out.nums[idx] = bases[idx] + remaining[idx];
+                }
+            }
+        }
+    }
+
+    out.into_sampled()
 }
 
 /// World time (deciseconds) when the last track finishes, or `f64::INFINITY` if any active
@@ -1181,6 +2089,135 @@ mod tests {
             assert!(approx(f_at(120.0), 480.0, 1e-3), "exact wrap must jump cleanly to +480");
             assert!(approx(f_at(120.001), 479.976, 0.05), "just after wrap continues from +480");
             assert!(approx(f_at(140.0), 480.0, 1e-3), "second wrap must jump cleanly to +480");
+        }
+    }
+
+    #[test]
+    fn stack_sample_tracks_matches_sample_tracks_raw_across_all_modes_and_inline_variants() {
+        let m0 = turn_matrix(0.0);
+        let m90 = turn_matrix(90.0);
+        let m180 = turn_matrix(180.0);
+
+        // 1. DMRun mode with inline Affine + Rgba + parallel additive offsets + chained tracks + color matrix.
+        let dmrun_tracks = vec![
+            CoreAnimTrack {
+                s: 10.0,
+                l: -1,
+                parallel: false,
+                mode: None,
+                st: vec![
+                    CoreAnimStep {
+                        t: 10.0,
+                        e: SINE_EASING,
+                        f: None,
+                        v: vec![
+                            ("tr".into(), AnimValue::Affine(m0), AnimValue::Affine(m90)),
+                            ("c".into(), AnimValue::Rgba([255, 0, 0, 255]), AnimValue::Rgba([0, 128, 255, 128])),
+                            ("x".into(), AnimValue::Num(0.0), AnimValue::Num(16.0)),
+                            ("a".into(), AnimValue::Num(255.0), AnimValue::Num(64.0)),
+                            ("d".into(), AnimValue::Num(2.0), AnimValue::Num(4.0)),
+                            ("i".into(), AnimValue::Str("a.dmi".into()), AnimValue::Str("b.dmi".into())),
+                        ],
+                    },
+                    CoreAnimStep {
+                        t: 10.0,
+                        e: LINEAR_EASING,
+                        f: Some(ANIMATION_LINEAR_TRANSFORM),
+                        v: vec![
+                            ("tr".into(), AnimValue::Affine(m90), AnimValue::Affine(m180)),
+                            ("x".into(), AnimValue::Num(16.0), AnimValue::Num(32.0)),
+                        ],
+                    },
+                ],
+            },
+            CoreAnimTrack {
+                s: 12.0,
+                l: 1,
+                parallel: true,
+                mode: None,
+                st: vec![CoreAnimStep {
+                    t: 8.0,
+                    e: QUAD_EASING | EASE_OUT,
+                    f: None,
+                    v: vec![
+                        ("x".into(), AnimValue::Num(-8.0), AnimValue::Num(0.0)),
+                        ("y".into(), AnimValue::Num(4.0), AnimValue::Num(-4.0)),
+                        ("w".into(), AnimValue::Num(1.0), AnimValue::Num(5.0)),
+                        ("z".into(), AnimValue::Num(-2.0), AnimValue::Num(2.0)),
+                    ],
+                }],
+            },
+        ];
+        let base = AnimBaseOffsets { x: 12.0, y: -3.0, w: 2.0, z: 7.0 };
+        for wt in [5.0, 10.0, 12.0, 15.0, 19.5, 20.0, 25.0, 35.0, 55.0] {
+            let fast = sample_tracks(&dmrun_tracks, wt, None, Some(base));
+            let reference = sample_tracks_raw(&dmrun_tracks, wt, None, Some(base)).and_then(map_to_sampled);
+            assert_eq!(fast, reference, "DMRun mismatch at wt={wt}");
+        }
+
+        // 2. Native Base + Parallel + Replace + CoreAnimSlice with Affine & Rgba variants.
+        let native_tracks = vec![
+            CoreAnimTrack {
+                s: 10.0,
+                l: 2,
+                parallel: false,
+                mode: Some(AnimTrackMode::Base),
+                st: vec![CoreAnimStep {
+                    t: 10.0,
+                    e: LINEAR_EASING,
+                    f: Some(0),
+                    v: vec![
+                        ("x".into(), AnimValue::Num(0.0), AnimValue::Num(20.0)),
+                        ("tr".into(), AnimValue::Affine(m0), AnimValue::Affine(m90)),
+                        ("c".into(), AnimValue::Rgba([100, 100, 100, 255]), AnimValue::Rgba([200, 50, 150, 255])),
+                        ("s".into(), AnimValue::Str("idle".into()), AnimValue::Str("walk".into())),
+                    ],
+                }],
+            },
+            CoreAnimTrack {
+                s: 12.0,
+                l: 1,
+                parallel: true,
+                mode: Some(AnimTrackMode::Parallel),
+                st: vec![CoreAnimStep {
+                    t: 8.0,
+                    e: LINEAR_EASING,
+                    f: Some(0),
+                    v: vec![
+                        ("x".into(), AnimValue::Num(0.0), AnimValue::Num(10.0)),
+                        ("tr".into(), AnimValue::Affine(AFFINE_IDENTITY), AnimValue::Affine([1.0, 0.0, 6.0, 0.0, 1.0, -4.0])),
+                        ("c".into(), AnimValue::Rgba([100, 100, 100, 255]), AnimValue::Rgba([150, 200, 50, 255])),
+                    ],
+                }],
+            },
+            CoreAnimTrack {
+                s: 16.0,
+                l: 1,
+                parallel: false,
+                mode: Some(AnimTrackMode::Replace),
+                st: vec![CoreAnimStep {
+                    t: 8.0,
+                    e: CUBIC_EASING,
+                    f: Some(0),
+                    v: vec![
+                        ("x".into(), AnimValue::Num(0.0), AnimValue::Num(40.0)),
+                        ("c".into(), AnimValue::Null, AnimValue::Rgba([255, 255, 0, 255])),
+                    ],
+                }],
+            },
+        ];
+        let slice = Some(CoreAnimSlice {
+            start: 10.0,
+            phase: 10.0,
+            duration: 15.0,
+            loops: 2,
+        });
+        for wt in [9.0, 10.0, 13.0, 15.0, 16.0, 20.0, 24.0, 30.0, 45.0] {
+            for sl in [None, slice] {
+                let fast = sample_tracks(&native_tracks, wt, sl, None);
+                let reference = sample_tracks_raw(&native_tracks, wt, sl, None).and_then(map_to_sampled);
+                assert_eq!(fast, reference, "Native mismatch at wt={wt} sl={sl:?}");
+            }
         }
     }
 }

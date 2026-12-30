@@ -207,9 +207,9 @@ impl SceneGridScratch {
                         continue;
                     }
                     let step = if eye_id == Some(atom.id) {
-                        v.eye_step_frac.or(atom.app.step)
+                        v.eye_step_frac.or_else(|| atom.effective_step())
                     } else {
-                        atom.app.step
+                        atom.effective_step()
                     }
                     .unwrap_or([0.0, 0.0]);
                     active_movers.push((

@@ -420,6 +420,7 @@ fn gpu_particle_emitter_extraction_and_slot_packing() {
             anchor_y: None,
             loc_mouse: None,
             loc_plane: None,
+            pose: None,
         }],
         screen: vec![],
     };
@@ -492,6 +493,7 @@ fn radiance_cascades_intervals_and_scene_grid_extraction() {
                 anchor_y: None,
                 loc_mouse: None,
                 loc_plane: None,
+                pose: None,
             },
             AtomRow {
                 id: 2,
@@ -510,6 +512,7 @@ fn radiance_cascades_intervals_and_scene_grid_extraction() {
                 anchor_y: None,
                 loc_mouse: None,
                 loc_plane: None,
+                pose: None,
             },
         ],
         screen: vec![],
@@ -767,6 +770,7 @@ fn ss13_dmi_missing_state_and_screen_loc_ranges_swapped_axes_and_submaps() {
                 anchor_y: None,
                 loc_mouse: None,
                 loc_plane: None,
+                pose: None,
             },
             AtomRow {
                 id: 11,
@@ -785,6 +789,7 @@ fn ss13_dmi_missing_state_and_screen_loc_ranges_swapped_axes_and_submaps() {
                 anchor_y: None,
                 loc_mouse: None,
                 loc_plane: None,
+                pose: None,
             },
         ],
         screen: vec![],
@@ -918,6 +923,7 @@ fn bug1_and_bug5_srgb_egui_view_ss13_lighting_contrast_and_vsync_present_mode() 
                 anchor_y: None,
                 loc_mouse: None,
                 loc_plane: None,
+                pose: None,
             });
             next_id += 1;
             // Lighting tile on plane 10 (LIGHTING_PLANE > FLOOR_PLANE=0): bright at center (1,1), dark (#181818) elsewhere
@@ -945,6 +951,7 @@ fn bug1_and_bug5_srgb_egui_view_ss13_lighting_contrast_and_vsync_present_mode() 
                 anchor_y: None,
                 loc_mouse: None,
                 loc_plane: None,
+                pose: None,
             });
             next_id += 1;
         }
@@ -1326,6 +1333,7 @@ fn cafeteria_stress_307_textures_82_planes_3915_sprites_rtx4070() {
             anchor_y: None,
             loc_mouse: None,
             loc_plane: None,
+            pose: None,
         });
         atom_id += 1;
     }
@@ -1687,6 +1695,7 @@ fn ghost_orbit_polar_rotation_animate_gpu_verification() {
             anchor_y: None,
             loc_mouse: None,
             loc_plane: None,
+            pose: None,
         }],
         screen: vec![],
     };
@@ -2008,6 +2017,7 @@ fn flick_temporary_state_override_and_restore_gpu_verification() {
             anchor_y: None,
             loc_mouse: None,
             loc_plane: None,
+            pose: None,
         }],
         screen: vec![],
     };
@@ -2164,6 +2174,7 @@ fn bug4_offcenter_sprite_rays_anchor_on_group_pivot_not_viewport_center() {
                 anchor_y: None,
                 loc_mouse: None,
                 loc_plane: None,
+                pose: None,
             },
             AtomRow {
                 id: 2,
@@ -2182,6 +2193,7 @@ fn bug4_offcenter_sprite_rays_anchor_on_group_pivot_not_viewport_center() {
                 anchor_y: None,
                 loc_mouse: None,
                 loc_plane: None,
+                pose: None,
             },
         ],
         screen: vec![],
@@ -2316,6 +2328,7 @@ fn bug7_offcenter_canister_alpha_mask_and_inset_overlay_do_not_bleed() {
                 anchor_y: None,
                 loc_mouse: None,
                 loc_plane: None,
+                pose: None,
             });
             id_counter += 1;
         }
@@ -2347,6 +2360,7 @@ fn bug7_offcenter_canister_alpha_mask_and_inset_overlay_do_not_bleed() {
         anchor_y: None,
         loc_mouse: None,
         loc_plane: None,
+        pose: None,
     });
     // 2. Off-center KEEP_TOGETHER atom at tile (12, 10) with BLEND_INSET_OVERLAY (b=5) blood overlay.
     atoms.push(AtomRow {
@@ -2373,6 +2387,7 @@ fn bug7_offcenter_canister_alpha_mask_and_inset_overlay_do_not_bleed() {
         anchor_y: None,
         loc_mouse: None,
         loc_plane: None,
+        pose: None,
     });
 
     let view = DecodedView {
@@ -2660,6 +2675,7 @@ fn bug3_unloaded_fetching_sprite_emits_zero_opaque_black_pixels() {
                     anchor_y: None,
                     loc_mouse: None,
                     loc_plane: None,
+                    pose: None,
                 },
                 AtomRow {
                     id: 2,
@@ -2679,6 +2695,7 @@ fn bug3_unloaded_fetching_sprite_emits_zero_opaque_black_pixels() {
                     anchor_y: None,
                     loc_mouse: None,
                     loc_plane: None,
+                    pose: None,
                 },
             ],
             screen: vec![],
@@ -2831,6 +2848,7 @@ fn bug5_same_plane_star_target_prerendered_before_world_relay() {
                 anchor_y: None,
                 loc_mouse: None,
                 loc_plane: None,
+                pose: None,
             }],
             screen,
         };
@@ -3097,6 +3115,7 @@ fn two_pass_fog_of_war_hi_dpi_performance_and_visibility_rtx4070() {
                 anchor_y: None,
                 loc_mouse: None,
                 loc_plane: None,
+                pose: None,
             });
             next_id += 1;
         }
@@ -3324,6 +3343,7 @@ fn async_readback_ring_matches_sync_readback_handles_resize_and_backpressure() {
             anchor_y: None,
             loc_mouse: None,
             loc_plane: None,
+            pose: None,
         }],
         screen: Vec::new(),
     };
@@ -3555,6 +3575,7 @@ mod lighting_readback {
                         anchor_y: None,
                         loc_mouse: None,
                         loc_plane: None,
+                        pose: None,
                     })
                 };
                 tile(0, floor[x]);

@@ -78,6 +78,7 @@ fn make_atom(id: u64, x: i32, y: i32, rank: u8, name: &str, icon: &str, state: &
         anchor_y: None,
         loc_mouse: None,
         loc_plane: None,
+        pose: None,
     }
 }
 
@@ -434,9 +435,9 @@ fn dmrb_v1_binary_protocol_full_delta_deflate_and_varint_roundtrip() {
     assert_eq!(ids, vec![101, 102, 104]);
     assert_eq!(decoded_delta.atoms[2].app.i.as_deref(), Some("icons/turf/floors.dmi"));
     assert_eq!(decoded_delta.atoms[1].x, 51);
-    assert_eq!(decoded_delta.atoms[1].app.d, Some(4));
-    assert_eq!(decoded_delta.atoms[1].app.x, Some(2.0));
-    assert_eq!(decoded_delta.atoms[1].app.y, Some(-1.0));
+    assert_eq!(decoded_delta.atoms[1].effective_dir(), Some(4));
+    assert_eq!(decoded_delta.atoms[1].effective_px(), Some(2.0));
+    assert_eq!(decoded_delta.atoms[1].effective_py(), Some(-1.0));
     assert_eq!(decoded_delta.screen.len(), 1);
 
     // 4. Reject bad headers, truncated frames, trailing garbage, and conflicting flags cleanly
@@ -1516,6 +1517,7 @@ fn bug2_camera_glide_zero_backwards_sliding_and_no_steps_ghost() {
                     anchor_y: None,
                     loc_mouse: None,
                     loc_plane: None,
+                    pose: None,
                 },
                 // Player / ghost eye atom at (cx, cy)
                 AtomRow {
@@ -1534,6 +1536,7 @@ fn bug2_camera_glide_zero_backwards_sliding_and_no_steps_ghost() {
                     anchor_y: None,
                     loc_mouse: None,
                     loc_plane: None,
+                    pose: None,
                 },
             ],
             screen: vec![],
@@ -1800,6 +1803,7 @@ fn bug3_hud_screen_click_hit_testing() {
                 anchor_y: None,
                 loc_mouse: None,
                 loc_plane: None,
+                pose: None,
             },
             // World turf at viewport center (tx=10, ty=10 -> pixel 224,224)
             AtomRow {
@@ -1820,6 +1824,7 @@ fn bug3_hud_screen_click_hit_testing() {
                 anchor_y: None,
                 loc_mouse: None,
                 loc_plane: None,
+                pose: None,
             },
         ],
         screen: vec![
@@ -2378,11 +2383,15 @@ fn fractional_eye_keeps_authored_pixel_offsets_and_dictionary_intact() {
             ], "screen":[]
         }))
         .unwrap();
-    let sprite = &v.atoms[0].app;
-    assert_eq!(sprite.step, Some([3.4375, -0.8125]));
-    assert_eq!(sprite.x, Some(8.4375));
-    assert_eq!(sprite.y, Some(-4.8125));
-    assert_eq!(apps.current_atoms()[0].app.step, Some([3., -1.]));
+    let row = &v.atoms[0];
+    assert_eq!(row.effective_step(), Some([3.4375, -0.8125]));
+    assert_eq!(row.effective_px(), Some(8.4375));
+    assert_eq!(row.effective_py(), Some(-4.8125));
+    assert_eq!(apps.current_atoms()[0].effective_step(), Some([3., -1.]));
+    assert!(
+        std::sync::Arc::ptr_eq(&row.app, &apps.current_atoms()[0].app),
+        "fractional eye patching must not clone Arc<App>"
+    );
 }
 
 #[test]

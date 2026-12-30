@@ -1,15 +1,93 @@
 use dmrun_client_core::animate::{CoreAnimSlice, CoreAnimTrack};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
+
+#[inline]
+fn fp_mix(h: &mut u64, v: u64) {
+    *h ^= v;
+    *h = h.wrapping_mul(0x0000_0100_0000_01B3);
+}
+
+#[inline]
+fn fp_mix_bytes(h: &mut u64, bytes: &[u8]) {
+    fp_mix(h, bytes.len() as u64);
+    for &b in bytes {
+        fp_mix(h, u64::from(b));
+    }
+}
+
+fn fp_mix_json(h: &mut u64, v: &Value) {
+    match v {
+        Value::Null => fp_mix(h, 0),
+        Value::Bool(b) => fp_mix(h, 1 + u64::from(*b)),
+        Value::Number(n) => {
+            fp_mix(h, 3);
+            if let Some(f) = n.as_f64() {
+                fp_mix(h, f.to_bits());
+            } else {
+                fp_mix_bytes(h, n.to_string().as_bytes());
+            }
+        }
+        Value::String(s) => {
+            fp_mix(h, 4);
+            fp_mix_bytes(h, s.as_bytes());
+        }
+        Value::Array(arr) => {
+            fp_mix(h, 5);
+            fp_mix(h, arr.len() as u64);
+            for item in arr {
+                fp_mix_json(h, item);
+            }
+        }
+        Value::Object(map) => {
+            fp_mix(h, 6);
+            fp_mix(h, map.len() as u64);
+            for (k, val) in map {
+                fp_mix_bytes(h, k.as_bytes());
+                fp_mix_json(h, val);
+            }
+        }
+    }
+}
+
+fn anim_tracks_fingerprint(raw: &[AnimTrack]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    fp_mix(&mut h, raw.len() as u64);
+    for tr in raw {
+        fp_mix(&mut h, tr.s.to_bits());
+        fp_mix(&mut h, tr.l.map_or(u64::MAX, |v| v as u32 as u64));
+        fp_mix(&mut h, tr.parallel.map_or(2, u64::from));
+        if let Some(ref m) = tr.mode {
+            fp_mix(&mut h, 1);
+            fp_mix_bytes(&mut h, m.as_bytes());
+        } else {
+            fp_mix(&mut h, 0);
+        }
+        fp_mix(&mut h, tr.st.len() as u64);
+        for st in &tr.st {
+            fp_mix(&mut h, u64::from(st.t.to_bits()));
+            fp_mix(&mut h, u64::from(st.e));
+            fp_mix(&mut h, st.f.map_or(u64::MAX, u64::from));
+            fp_mix(&mut h, st.v.len() as u64);
+            for item in &st.v {
+                fp_mix_json(&mut h, item);
+            }
+        }
+    }
+    h
+}
 
 /// Lazily pre-parsed `CoreAnimTrack` cache attached to `App` and `AppearanceFilter`.
 ///
 /// Transparent to `PartialEq` / `Debug` / `serde` so `sample_app_at` and `sample_filter_at`
 /// parse JSON `AnimTrack`s at most once per appearance instead of allocating at 60–240 Hz.
+/// Preserves the already-parsed `Arc<[CoreAnimTrack]>` across `Clone` while still detecting
+/// struct-update replacement (`App { an: Some(new), ..old }`) via a lightweight content fingerprint.
 #[doc(hidden)]
 #[derive(Default)]
-pub struct CachedCoreTracks(OnceLock<(usize, usize, Arc<[CoreAnimTrack]>)>);
+pub struct CachedCoreTracks(OnceLock<(AtomicUsize, usize, u64, Arc<[CoreAnimTrack]>)>);
 
 impl CachedCoreTracks {
     #[inline]
@@ -19,14 +97,25 @@ impl CachedCoreTracks {
     {
         let key_ptr = raw.as_ptr() as usize;
         let key_len = raw.len();
-        if let Some((cached_ptr, cached_len, tracks)) = self.0.get() {
-            if *cached_ptr == key_ptr && *cached_len == key_len {
+        if let Some((cached_ptr, cached_len, cached_fp, tracks)) = self.0.get() {
+            if cached_ptr.load(Ordering::Relaxed) == key_ptr && *cached_len == key_len {
+                return std::borrow::Cow::Borrowed(tracks.as_ref());
+            }
+            if *cached_len == key_len && anim_tracks_fingerprint(raw) == *cached_fp {
+                cached_ptr.store(key_ptr, Ordering::Relaxed);
                 return std::borrow::Cow::Borrowed(tracks.as_ref());
             }
             // Fallback only if a caller replaced `an` via struct-update (`..other`) or mutation after sampling.
             return std::borrow::Cow::Owned(f().to_vec());
         }
-        let (_, _, tracks) = self.0.get_or_init(|| (key_ptr, key_len, f()));
+        let (_, _, _, tracks) = self.0.get_or_init(|| {
+            (
+                AtomicUsize::new(key_ptr),
+                key_len,
+                anim_tracks_fingerprint(raw),
+                f(),
+            )
+        });
         std::borrow::Cow::Borrowed(tracks.as_ref())
     }
 }
@@ -34,7 +123,11 @@ impl CachedCoreTracks {
 impl Clone for CachedCoreTracks {
     #[inline]
     fn clone(&self) -> Self {
-        Self::default()
+        let lock = OnceLock::new();
+        if let Some((_, len, fp, tracks)) = self.0.get() {
+            let _ = lock.set((AtomicUsize::new(0), *len, *fp, Arc::clone(tracks)));
+        }
+        Self(lock)
     }
 }
 
@@ -69,7 +162,11 @@ impl CachedCoreSlice {
 impl Clone for CachedCoreSlice {
     #[inline]
     fn clone(&self) -> Self {
-        Self::default()
+        let lock = OnceLock::new();
+        if let Some(&val) = self.0.get() {
+            let _ = lock.set(val);
+        }
+        Self(lock)
     }
 }
 
@@ -710,6 +807,16 @@ pub struct App {
     pub cached_slice: CachedCoreSlice,
 }
 
+/// Per-atom mutable pose override updated by compact `PoseDelta` packets and fractional
+/// eye-step patching without calling `Arc::make_mut(&mut row.app)` on shared appearance slots.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct PoseOverride {
+    pub dir: Option<u8>,
+    pub pixel_x: Option<f32>,
+    pub pixel_y: Option<f32>,
+    pub step: Option<[f32; 2]>,
+}
+
 /// Decoded world atom row from `view.atoms` / `view_delta.atoms`.
 ///
 /// Preserves all 12 positional fields including `loc_plane` at index 11 (Bug 8:
@@ -732,6 +839,52 @@ pub struct AtomRow {
     pub loc_mouse: Option<u8>,
     /// Index 11: effective plane of `loc` for `FLOAT_PLANE` images.
     pub loc_plane: Option<i32>,
+    /// Mutable per-atom pose override (`PoseDelta` / fractional eye step) kept off `Arc<App>`.
+    pub pose: Option<PoseOverride>,
+}
+
+impl AtomRow {
+    #[inline]
+    pub fn effective_dir(&self) -> Option<u8> {
+        match self.pose {
+            Some(p) => p.dir,
+            None => self.app.d,
+        }
+    }
+
+    #[inline]
+    pub fn effective_px(&self) -> Option<f32> {
+        match self.pose {
+            Some(p) => p.pixel_x,
+            None => self.app.x,
+        }
+    }
+
+    #[inline]
+    pub fn effective_py(&self) -> Option<f32> {
+        match self.pose {
+            Some(p) => p.pixel_y,
+            None => self.app.y,
+        }
+    }
+
+    #[inline]
+    pub fn effective_step(&self) -> Option<[f32; 2]> {
+        match self.pose {
+            Some(p) => p.step,
+            None => self.app.step,
+        }
+    }
+
+    #[inline]
+    pub fn effective_step_x(&self) -> f32 {
+        self.effective_step().map_or(0.0, |s| s[0])
+    }
+
+    #[inline]
+    pub fn effective_step_y(&self) -> f32 {
+        self.effective_step().map_or(0.0, |s| s[1])
+    }
 }
 
 pub use dmrun_client_core::view_delta::PoseDelta;

@@ -2233,6 +2233,7 @@ fn decode_dmrb_frame_inner(
             anchor_y,
             loc_mouse,
             loc_plane,
+            pose: None,
         });
     }
 
@@ -2835,7 +2836,7 @@ mod tests {
         assert!(v2.is_delta);
         assert_eq!(v2.atoms.len(), 2);
         assert_eq!(v2.atoms[0].x, 101);
-        assert_eq!(v2.atoms[0].app.d, Some(4));
+        assert_eq!(v2.atoms[0].effective_dir(), Some(4));
         assert_eq!(v2.atoms[0].glide, Some(8.0));
         assert_eq!(v2.screen.len(), 1);
     }

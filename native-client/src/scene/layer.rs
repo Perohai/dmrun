@@ -274,6 +274,7 @@ mod tests {
             anchor_y: None,
             loc_mouse: None,
             loc_plane: None,
+            pose: None,
         }
     }
 

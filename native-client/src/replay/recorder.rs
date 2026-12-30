@@ -80,8 +80,9 @@ fn snapshot(v: &DecodedView) -> Value {
         "sightOpaque":v.sight_opaque,"sightTurfOpaque":v.sight_turf_opaque,"sightSolidOpaque":v.sight_solid_opaque,
         "sightShade":v.sight_shade,"lights":v.visible_lights});
     let mut apps = std::collections::HashMap::new();
-    let mut compact = |app: &Arc<crate::protocol::App>| {
-        apps.entry(Arc::as_ptr(app))
+    let mut compact = |app: &Arc<crate::protocol::App>, pose: Option<crate::protocol::PoseOverride>| {
+        let mut out = apps
+            .entry(Arc::as_ptr(app))
             .or_insert_with(|| {
                 let mut a = json!(app.as_ref());
                 if let Some(map) = a.as_object_mut() {
@@ -89,7 +90,42 @@ fn snapshot(v: &DecodedView) -> Value {
                 }
                 a
             })
-            .clone()
+            .clone();
+        if let (Some(p), Some(map)) = (pose, out.as_object_mut()) {
+            match p.dir {
+                Some(d) => {
+                    map.insert("d".into(), json!(d));
+                }
+                None => {
+                    map.remove("d");
+                }
+            }
+            match p.pixel_x {
+                Some(x) => {
+                    map.insert("x".into(), json!(x));
+                }
+                None => {
+                    map.remove("x");
+                }
+            }
+            match p.pixel_y {
+                Some(y) => {
+                    map.insert("y".into(), json!(y));
+                }
+                None => {
+                    map.remove("y");
+                }
+            }
+            match p.step {
+                Some(step) => {
+                    map.insert("step".into(), json!(step));
+                }
+                None => {
+                    map.remove("step");
+                }
+            }
+        }
+        out
     };
     value["atoms"] = Value::Array(
         v.atoms
@@ -101,7 +137,7 @@ fn snapshot(v: &DecodedView) -> Value {
                     a.y,
                     a.rank,
                     a.name.as_ref(),
-                    compact(&a.app),
+                    compact(&a.app, a.pose),
                     a.glide,
                     a.loc,
                     a.anchor_x,
@@ -120,7 +156,7 @@ fn snapshot(v: &DecodedView) -> Value {
                     a.id,
                     a.screen_loc.as_ref(),
                     a.name.as_ref(),
-                    compact(&a.app)
+                    compact(&a.app, None)
                 ])
             })
             .collect(),

@@ -83,8 +83,9 @@ fn hash_plane_items_dag_sig(items: &[PlaneDrawItem], h: &mut u64) {
                 } else {
                     dag_mix_u64(h, 0);
                 }
-                dag_mix_u64(h, g.filters.len() as u64);
-                for f in &g.filters {
+                let g_filters = g.filters_slice();
+                dag_mix_u64(h, g_filters.len() as u64);
+                for f in g_filters {
                     if let Some(rs) = f.render_source.as_deref() {
                         dag_mix_u64(h, 1);
                         dag_mix_str(h, rs);
@@ -584,6 +585,63 @@ pub(super) fn compile_or_reuse_plane_dag(
     (plan, false)
 }
 
+/// Per-slot dirty region tracker for the current frame, supporting both single scissor
+/// rects and scattered multi-rect filtered group batches.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum SlotDirty {
+    Uninitialized,
+    Full,
+    Rect([u32; 4]),
+    Multi(Vec<[u32; 4]>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ClearPlan {
+    HardwareClear,
+    NoOp,
+    SingleRect([u32; 4]),
+    MultiRects(Vec<[u32; 4]>),
+}
+
+impl ClearPlan {
+    #[inline]
+    fn needs_pipe(&self) -> bool {
+        matches!(self, Self::SingleRect(_) | Self::MultiRects(_))
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ScissorMode<'a> {
+    Full,
+    Single([u32; 4]),
+    Batch {
+        union: [u32; 4],
+        rects: &'a [[u32; 4]],
+        use_union_draw: bool,
+        sum_area: u64,
+        max_rect_area: u64,
+    },
+}
+
+impl<'a> ScissorMode<'a> {
+    #[inline]
+    fn from_opt(scissor: Option<[u32; 4]>) -> Self {
+        match scissor {
+            Some(r) => Self::Single(r),
+            None => Self::Full,
+        }
+    }
+
+    #[inline]
+    fn single_opt(self) -> Option<[u32; 4]> {
+        match self {
+            Self::Full => None,
+            Self::Single(r) => Some(r),
+            Self::Batch { union, .. } => Some(union),
+        }
+    }
+}
+
 #[inline]
 fn union_scissor(a: [u32; 4], b: [u32; 4]) -> [u32; 4] {
     if a[2] == 0 || a[3] == 0 {
@@ -600,6 +658,40 @@ fn union_scissor(a: [u32; 4], b: [u32; 4]) -> [u32; 4] {
 }
 
 #[inline]
+fn intersect_scissor(a: [u32; 4], b: [u32; 4]) -> [u32; 4] {
+    let x0 = a[0].max(b[0]);
+    let y0 = a[1].max(b[1]);
+    let x1 = a[0].saturating_add(a[2]).min(b[0].saturating_add(b[2]));
+    let y1 = a[1].saturating_add(a[3]).min(b[1].saturating_add(b[3]));
+    if x1 <= x0 || y1 <= y0 {
+        [0, 0, 0, 0]
+    } else {
+        [x0, y0, x1 - x0, y1 - y0]
+    }
+}
+
+#[inline]
+fn rects_intersect(a: [u32; 4], b: [u32; 4]) -> bool {
+    let ax1 = a[0].saturating_add(a[2]);
+    let ay1 = a[1].saturating_add(a[3]);
+    let bx1 = b[0].saturating_add(b[2]);
+    let by1 = b[1].saturating_add(b[3]);
+    a[0] < bx1 && b[0] < ax1 && a[1] < by1 && b[1] < ay1
+}
+
+#[inline]
+fn inflate_rect(r: [u32; 4], pad: u32, out_w: u32, out_h: u32) -> [u32; 4] {
+    if pad == 0 || r[2] == 0 || r[3] == 0 {
+        return r;
+    }
+    let x0 = r[0].saturating_sub(pad);
+    let y0 = r[1].saturating_sub(pad);
+    let x1 = r[0].saturating_add(r[2]).saturating_add(pad).min(out_w);
+    let y1 = r[1].saturating_add(r[3]).saturating_add(pad).min(out_h);
+    [x0, y0, x1.saturating_sub(x0), y1.saturating_sub(y0)]
+}
+
+#[inline]
 fn clamp_scissor_rect(rect: [u32; 4], full_w: u32, full_h: u32) -> Option<[u32; 4]> {
     let x = rect[0].min(full_w);
     let y = rect[1].min(full_h);
@@ -608,64 +700,406 @@ fn clamp_scissor_rect(rect: [u32; 4], full_w: u32, full_h: u32) -> Option<[u32; 
     (w > 0 && h > 0).then_some([x, y, w, h])
 }
 
+#[inline]
+fn prepare_slot_clear_mode(
+    slot_dirty: &mut Vec<SlotDirty>,
+    slot: usize,
+    mode: ScissorMode<'_>,
+    full_w: u32,
+    full_h: u32,
+) -> (wgpu::LoadOp<wgpu::Color>, ClearPlan) {
+    if slot >= slot_dirty.len() {
+        slot_dirty.resize(slot + 1, SlotDirty::Uninitialized);
+    }
+    let full_area = u64::from(full_w.max(1)).saturating_mul(u64::from(full_h.max(1)));
+    let next_dirty = match mode {
+        ScissorMode::Full => SlotDirty::Full,
+        ScissorMode::Single(r) => SlotDirty::Rect(r),
+        ScissorMode::Batch {
+            union,
+            rects,
+            use_union_draw,
+            sum_area,
+            ..
+        } => {
+            if use_union_draw {
+                SlotDirty::Rect(union)
+            } else if sum_area.saturating_mul(4) <= full_area {
+                SlotDirty::Multi(rects.to_vec())
+            } else {
+                SlotDirty::Full
+            }
+        }
+    };
+    let prev = std::mem::replace(&mut slot_dirty[slot], next_dirty);
+    if matches!(mode, ScissorMode::Full) {
+        return (
+            wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+            ClearPlan::HardwareClear,
+        );
+    }
+    match prev {
+        SlotDirty::Uninitialized | SlotDirty::Full => (
+            wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+            ClearPlan::HardwareClear,
+        ),
+        SlotDirty::Rect(prev_rect) => {
+            let Some(clamped) = clamp_scissor_rect(prev_rect, full_w, full_h) else {
+                return (wgpu::LoadOp::Load, ClearPlan::NoOp);
+            };
+            let prev_area = u64::from(clamped[2]).saturating_mul(u64::from(clamped[3]));
+            if prev_area.saturating_mul(4) <= full_area {
+                (wgpu::LoadOp::Load, ClearPlan::SingleRect(clamped))
+            } else {
+                (
+                    wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                    ClearPlan::HardwareClear,
+                )
+            }
+        }
+        SlotDirty::Multi(prev_rects) => {
+            let mut clamped_rects = Vec::with_capacity(prev_rects.len());
+            let mut total_area = 0u64;
+            for r in prev_rects {
+                if let Some(c) = clamp_scissor_rect(r, full_w, full_h) {
+                    total_area = total_area
+                        .saturating_add(u64::from(c[2]).saturating_mul(u64::from(c[3])));
+                    clamped_rects.push(c);
+                }
+            }
+            if clamped_rects.is_empty() {
+                (wgpu::LoadOp::Load, ClearPlan::NoOp)
+            } else if total_area.saturating_mul(4) <= full_area {
+                (wgpu::LoadOp::Load, ClearPlan::MultiRects(clamped_rects))
+            } else {
+                (
+                    wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                    ClearPlan::HardwareClear,
+                )
+            }
+        }
+    }
+}
+
 /// Decide whether writing `slot` with `scissor` can skip a full-viewport `LoadOp::Clear` by
-/// wiping only the previous dirty scissor rect with `fs_clear_transparent` (`BlendState::REPLACE`).
+/// wiping only the previous dirty scissor rect(s) with `fs_clear_transparent` (`BlendState::REPLACE`).
 /// Always falls back to `LoadOp::Clear(TRANSPARENT)` on first use each frame or after an unscissored write.
 #[inline]
 fn prepare_slot_clear(
-    slot_dirty: &mut Vec<Option<Option<[u32; 4]>>>,
+    slot_dirty: &mut Vec<SlotDirty>,
     slot: usize,
     scissor: Option<[u32; 4]>,
     full_w: u32,
     full_h: u32,
-) -> (wgpu::LoadOp<wgpu::Color>, Option<[u32; 4]>) {
-    if slot >= slot_dirty.len() {
-        slot_dirty.resize(slot + 1, None);
+) -> (wgpu::LoadOp<wgpu::Color>, ClearPlan) {
+    prepare_slot_clear_mode(slot_dirty, slot, ScissorMode::from_opt(scissor), full_w, full_h)
+}
+
+#[inline]
+fn apply_clear_plan(
+    plan: &ClearPlan,
+    clear_pipe: Option<&wgpu::RenderPipeline>,
+    rpass: &mut wgpu::RenderPass<'_>,
+) -> bool {
+    let Some(pipe) = clear_pipe else {
+        return false;
+    };
+    match plan {
+        ClearPlan::SingleRect([cx, cy, cw, ch]) => {
+            rpass.set_scissor_rect(*cx, *cy, *cw, *ch);
+            rpass.set_pipeline(pipe);
+            rpass.draw(0..4, 0..1);
+            true
+        }
+        ClearPlan::MultiRects(rects) => {
+            rpass.set_pipeline(pipe);
+            for &[cx, cy, cw, ch] in rects {
+                rpass.set_scissor_rect(cx, cy, cw, ch);
+                rpass.draw(0..4, 0..1);
+            }
+            true
+        }
+        ClearPlan::HardwareClear | ClearPlan::NoOp => false,
     }
-    let prev = slot_dirty[slot];
-    slot_dirty[slot] = Some(scissor);
-    if let (Some(_cur), Some(Some(prev_rect))) = (scissor, prev) {
-        let Some(clamped) = clamp_scissor_rect(prev_rect, full_w, full_h) else {
-            return (wgpu::LoadOp::Load, None);
-        };
-        let prev_area = u64::from(clamped[2]) * u64::from(clamped[3]);
-        let full_area = u64::from(full_w.max(1)) * u64::from(full_h.max(1));
-        if prev_area * 4 <= full_area {
-            return (wgpu::LoadOp::Load, Some(clamped));
+}
+
+#[inline]
+fn draw_quad_scissored(
+    rpass: &mut wgpu::RenderPass<'_>,
+    mode: ScissorMode<'_>,
+    had_in_pass_clear: bool,
+    out_w: u32,
+    out_h: u32,
+    draw_calls: &mut usize,
+) {
+    match mode {
+        ScissorMode::Full => {
+            if had_in_pass_clear {
+                rpass.set_scissor_rect(0, 0, out_w, out_h);
+            }
+            rpass.draw(0..4, 0..1);
+            *draw_calls += 1;
+        }
+        ScissorMode::Single([sx, sy, sw, sh]) => {
+            rpass.set_scissor_rect(sx, sy, sw, sh);
+            rpass.draw(0..4, 0..1);
+            *draw_calls += 1;
+        }
+        ScissorMode::Batch {
+            union,
+            rects,
+            use_union_draw,
+            ..
+        } => {
+            if use_union_draw {
+                rpass.set_scissor_rect(union[0], union[1], union[2], union[3]);
+                rpass.draw(0..4, 0..1);
+                *draw_calls += 1;
+            } else {
+                for &[sx, sy, sw, sh] in rects {
+                    rpass.set_scissor_rect(sx, sy, sw, sh);
+                    rpass.draw(0..4, 0..1);
+                    *draw_calls += 1;
+                }
+            }
         }
     }
-    (wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), None)
 }
 
 #[inline]
-fn expand_slot_dirty(
-    slot_dirty: &mut Vec<Option<Option<[u32; 4]>>>,
-    slot: usize,
-    scissor: Option<[u32; 4]>,
-) {
+fn expand_slot_dirty_mode(slot_dirty: &mut Vec<SlotDirty>, slot: usize, mode: ScissorMode<'_>) {
     if slot >= slot_dirty.len() {
-        slot_dirty.resize(slot + 1, None);
+        slot_dirty.resize(slot + 1, SlotDirty::Uninitialized);
     }
-    slot_dirty[slot] = match (slot_dirty[slot], scissor) {
-        (Some(Some(prev)), Some(cur)) => Some(Some(union_scissor(prev, cur))),
-        _ => Some(None),
+    let next = match (std::mem::replace(&mut slot_dirty[slot], SlotDirty::Full), mode) {
+        (SlotDirty::Rect(prev), ScissorMode::Single(cur)) => {
+            SlotDirty::Rect(union_scissor(prev, cur))
+        }
+        (SlotDirty::Rect(prev), ScissorMode::Batch { union, .. }) => {
+            SlotDirty::Rect(union_scissor(prev, union))
+        }
+        (SlotDirty::Multi(mut prev), ScissorMode::Single(cur)) => {
+            if prev.len() < 64 {
+                prev.push(cur);
+                SlotDirty::Multi(prev)
+            } else {
+                let mut u = cur;
+                for r in prev {
+                    u = union_scissor(u, r);
+                }
+                SlotDirty::Rect(u)
+            }
+        }
+        (SlotDirty::Multi(mut prev), ScissorMode::Batch { union, rects, use_union_draw, .. }) => {
+            if !use_union_draw && prev.len() + rects.len() <= 64 {
+                prev.extend_from_slice(rects);
+                SlotDirty::Multi(prev)
+            } else {
+                let mut u = union;
+                for r in prev {
+                    u = union_scissor(u, r);
+                }
+                SlotDirty::Rect(u)
+            }
+        }
+        _ => SlotDirty::Full,
     };
+    slot_dirty[slot] = next;
 }
 
 #[inline]
-fn mark_slot_full_dirty(slot_dirty: &mut Vec<Option<Option<[u32; 4]>>>, slot: usize) {
-    if slot >= slot_dirty.len() {
-        slot_dirty.resize(slot + 1, None);
-    }
-    slot_dirty[slot] = Some(None);
+fn expand_slot_dirty(slot_dirty: &mut Vec<SlotDirty>, slot: usize, scissor: Option<[u32; 4]>) {
+    expand_slot_dirty_mode(slot_dirty, slot, ScissorMode::from_opt(scissor));
 }
 
 #[inline]
-fn mark_slot_clean(slot_dirty: &mut Vec<Option<Option<[u32; 4]>>>, slot: usize) {
+fn mark_slot_full_dirty(slot_dirty: &mut Vec<SlotDirty>, slot: usize) {
     if slot >= slot_dirty.len() {
-        slot_dirty.resize(slot + 1, None);
+        slot_dirty.resize(slot + 1, SlotDirty::Uninitialized);
     }
-    slot_dirty[slot] = Some(Some([0, 0, 0, 0]));
+    slot_dirty[slot] = SlotDirty::Full;
+}
+
+#[inline]
+fn mark_slot_clean(slot_dirty: &mut Vec<SlotDirty>, slot: usize) {
+    if slot >= slot_dirty.len() {
+        slot_dirty.resize(slot + 1, SlotDirty::Uninitialized);
+    }
+    slot_dirty[slot] = SlotDirty::Rect([0, 0, 0, 0]);
+}
+
+/// Returns `true` iff every filter in `filters` is strictly translation-invariant and local
+/// (`drop_shadow`, `blur`, `outline`, `bloom`, `color` with zero alpha offset, or no-op `alpha`
+/// without `icon`/`render_source`). NEVER accepts `rays`, `wave`, `ripple`, `angular_blur`,
+/// `radial_blur`, `motion_blur`, `displace`, `layer`, or any filter with `icon`/`render_source`.
+fn filters_are_translation_invariant(filters: &[AppearanceFilter]) -> bool {
+    if filters.is_empty() {
+        return false;
+    }
+    for f in filters {
+        if f.icon.as_deref().is_some_and(|s| !s.is_empty())
+            || f.render_source.as_deref().is_some_and(|s| !s.is_empty())
+        {
+            return false;
+        }
+        match f.filter_type.as_deref() {
+            Some("drop_shadow" | "blur" | "outline" | "bloom" | "alpha") => {}
+            Some("color") => {
+                if let Some(u) = build_color_filter_uniform(f) {
+                    if u.cm_offset[3].abs() > 1e-5 {
+                        return false;
+                    }
+                }
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// Returns `true` if `group` is eligible for non-overlapping identical-filter batching.
+fn group_is_batchable_filtered(group: &PlaneGroupItem) -> bool {
+    if group.target.is_some()
+        || group.blend > 2
+        || group.composed_cm.is_some()
+        || group.transform.is_some()
+        || (group.alpha - 1.0).abs() >= 1e-4
+        || group.items.is_empty()
+    {
+        return false;
+    }
+    if !filters_are_translation_invariant(group.filters_slice()) {
+        return false;
+    }
+    group
+        .items
+        .iter()
+        .all(|it| matches!(it, PlaneDrawItem::Sprites { .. }))
+}
+
+struct FilteredGroupBatch {
+    /// Absolute indices into the plane's `items` slice belonging to this batch.
+    item_indices: Vec<usize>,
+    /// Disjoint physical scissor rectangles matching `item_indices` 1:1.
+    draw_rects: Vec<[u32; 4]>,
+    /// Conservative collision rects (`+4` px pad for half-res `bloom`; equal to `draw_rects` otherwise).
+    collision_rects: Vec<[u32; 4]>,
+    union_rect: [u32; 4],
+    sum_area: u64,
+    max_rect_area: u64,
+    blend_pipe: u8,
+    filters: Arc<[AppearanceFilter]>,
+}
+
+/// Greedily partition a contiguous run `items[run_start..run_end]` of batchable filtered
+/// `PlaneDrawItem::Group`s into strictly non-overlapping identical-filter batches while
+/// preserving exact Painter's Algorithm Z-order across overlapping groups of any filter type.
+fn partition_filtered_group_batches(
+    items: &[PlaneDrawItem],
+    run_start: usize,
+    run_end: usize,
+    instances: &[SpriteInstanceCompact],
+    logical_size: [f32; 2],
+    out_w: u32,
+    out_h: u32,
+    parent_scissor: Option<[u32; 4]>,
+) -> Vec<FilteredGroupBatch> {
+    let mut batches: Vec<FilteredGroupBatch> = Vec::new();
+    for idx in run_start..run_end {
+        let PlaneDrawItem::Group(group) = &items[idx] else {
+            continue;
+        };
+        let Some(aabb) = compute_group_logical_aabb(group, instances) else {
+            continue;
+        };
+        let mut draw_rect = logical_aabb_to_scissor_rect(aabb, logical_size, out_w, out_h);
+        if let Some(ps) = parent_scissor {
+            draw_rect = intersect_scissor(draw_rect, ps);
+        }
+        // Cull completely offscreen filtered groups immediately!
+        if draw_rect[2] == 0 || draw_rect[3] == 0 {
+            continue;
+        }
+        let Some(filters_arc) = group.filters.as_ref() else {
+            continue;
+        };
+        let has_bloom = filters_arc
+            .iter()
+            .any(|f| f.filter_type.as_deref() == Some("bloom"));
+        let collision_rect = if has_bloom {
+            inflate_rect(draw_rect, 4, out_w, out_h)
+        } else {
+            draw_rect
+        };
+        let blend_pipe = blend_mode_pipeline_index(group.blend);
+        let area = u64::from(draw_rect[2]).saturating_mul(u64::from(draw_rect[3]));
+
+        // Backward scan over existing batches in O(B):
+        // - Find the earliest compatible batch `b_idx` that has matching `blend_pipe` & `filters`,
+        //   disjoint `collision_rects`, AND is not Z-ordered behind any overlapping later batch.
+        // - For `BLEND_ADD` (`blend_pipe == 1`), saturating RGBA8 addition is strictly commutative
+        //   and associative (`(dst + a) + b == (dst + b) + a`), so an additive group may safely
+        //   cross later `BLEND_ADD` batches while still stopping at any overlapping non-additive
+        //   (`src-over`) barrier!
+        let mut best_b: Option<usize> = None;
+        for b_idx in (0..batches.len()).rev() {
+            let candidate = &batches[b_idx];
+            let both_additive = blend_pipe == 1 && candidate.blend_pipe == 1;
+            let same_family = candidate.blend_pipe == blend_pipe
+                && (Arc::ptr_eq(&candidate.filters, filters_arc)
+                    || candidate.filters.as_ref() == filters_arc.as_ref());
+
+            if both_additive {
+                if same_family
+                    && !candidate
+                        .collision_rects
+                        .iter()
+                        .any(|&r| rects_intersect(r, collision_rect))
+                {
+                    best_b = Some(b_idx);
+                }
+            } else {
+                // Non-additive Painter's Z-order invariant: if `idx`'s draw box intersects ANY
+                // group in `candidate`, `idx` cannot join `candidate` AND cannot jump before it.
+                if candidate
+                    .draw_rects
+                    .iter()
+                    .any(|&r| rects_intersect(r, draw_rect))
+                {
+                    break;
+                }
+                if same_family
+                    && !candidate
+                        .collision_rects
+                        .iter()
+                        .any(|&r| rects_intersect(r, collision_rect))
+                {
+                    best_b = Some(b_idx);
+                }
+            }
+        }
+        if let Some(b_idx) = best_b {
+            let b = &mut batches[b_idx];
+            b.item_indices.push(idx);
+            b.draw_rects.push(draw_rect);
+            b.collision_rects.push(collision_rect);
+            b.union_rect = union_scissor(b.union_rect, draw_rect);
+            b.sum_area = b.sum_area.saturating_add(area);
+            b.max_rect_area = b.max_rect_area.max(area);
+        } else {
+            batches.push(FilteredGroupBatch {
+                item_indices: vec![idx],
+                draw_rects: vec![draw_rect],
+                collision_rects: vec![collision_rect],
+                union_rect: draw_rect,
+                sum_area: area,
+                max_rect_area: area,
+                blend_pipe,
+                filters: Arc::clone(filters_arc),
+            });
+        }
+    }
+    batches
 }
 
 /// Topological sort (Kahn) over `mp.live` with dependency-freeing tie-breaking.
@@ -905,7 +1339,7 @@ pub(super) struct InlineTargetScratch {
 fn collect_filter_source_names_in_items(items: &[PlaneDrawItem], out: &mut HashSet<String>) {
     for item in items {
         if let PlaneDrawItem::Group(g) = item {
-            for f in &g.filters {
+            for f in g.filters_slice() {
                 if let Some(rs) = f.render_source.as_deref().filter(|s| !s.is_empty()) {
                     if !out.contains(rs) {
                         out.insert(rs.to_string());
@@ -1237,7 +1671,7 @@ pub(super) fn inline_simple_sprite_targets_impl(
             // pipeline bucket 1) produces identical pixels to src-over (`src + 0 == src`)!
             let max_group_blend = if is_star { 2 } else { 1 };
             let max_base_bucket = if is_star { 1 } else { 0 };
-            if !g.filters.is_empty()
+            if !g.filters_slice().is_empty()
                 || g.composed_cm.is_some()
                 || g.transform.is_some()
                 || g.alpha < 0.999
@@ -2288,7 +2722,7 @@ impl WgpuCompositor {
                             true,
                             reduce_plane_filters,
                             None,
-                            None,
+                            ScissorMode::Full,
                             logical_size,
                             mp,
                             post_slot_cursor,
@@ -2777,9 +3211,9 @@ impl WgpuCompositor {
                     } else {
                         None
                     };
-                    let (load_op, clear_rect) = if dst_cleared {
+                    let (load_op, clear_plan) = if dst_cleared {
                         expand_slot_dirty(&mut mp.slot_dirty_rect, dst_slot, eff_scissor);
-                        (wgpu::LoadOp::Load, None)
+                        (wgpu::LoadOp::Load, ClearPlan::NoOp)
                     } else {
                         dst_cleared = true;
                         prepare_slot_clear(
@@ -2790,8 +3224,8 @@ impl WgpuCompositor {
                             out_h,
                         )
                     };
-                    let clear_pipe = clear_rect
-                        .is_some()
+                    let clear_pipe = clear_plan
+                        .needs_pipe()
                         .then(|| self.ensure_clear_transparent_pipeline(device));
 
                     let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -2808,14 +3242,10 @@ impl WgpuCompositor {
                         timestamp_writes: None,
                         occlusion_query_set: None,
                     });
-                    if let (Some([cx, cy, cw, ch]), Some(pipe)) = (clear_rect, clear_pipe.as_ref()) {
-                        rpass.set_scissor_rect(cx, cy, cw, ch);
-                        rpass.set_pipeline(pipe);
-                        rpass.draw(0..4, 0..1);
-                    }
+                    let did_clear = apply_clear_plan(&clear_plan, clear_pipe.as_ref(), &mut rpass);
                     if let Some([sx, sy, sw, sh]) = eff_scissor {
                         rpass.set_scissor_rect(sx, sy, sw, sh);
-                    } else if clear_rect.is_some() {
+                    } else if did_clear {
                         rpass.set_scissor_rect(0, 0, out_w, out_h);
                     }
 
@@ -3071,6 +3501,108 @@ impl WgpuCompositor {
                     }
                 }
                 PlaneDrawItem::Group(group) => {
+                    if group_is_batchable_filtered(group) {
+                        let run_start = i;
+                        i += 1;
+                        while i < item_count {
+                            if let PlaneDrawItem::Group(next_g) = &items[i] {
+                                if group_is_batchable_filtered(next_g) {
+                                    i += 1;
+                                    continue;
+                                }
+                            }
+                            break;
+                        }
+                        if i - run_start >= 2 {
+                            let batches = partition_filtered_group_batches(
+                                items,
+                                run_start,
+                                i,
+                                &self.scratch_instances,
+                                logical_size,
+                                out_w,
+                                out_h,
+                                scissor,
+                            );
+                            for batch in batches {
+                                self.submit_long_frame(
+                                    device,
+                                    queue,
+                                    encoder,
+                                    *post_slot_cursor,
+                                    *color_slot_cursor,
+                                );
+                                if batch.item_indices.len() == 1 {
+                                    if let PlaneDrawItem::Group(solo) =
+                                        &items[batch.item_indices[0]]
+                                    {
+                                        self.execute_group_item(
+                                            device,
+                                            queue,
+                                            encoder,
+                                            assets,
+                                            solo,
+                                            dst_slot,
+                                            &mut dst_cleared,
+                                            depth,
+                                            scratch_base,
+                                            depth_cap,
+                                            logical_size,
+                                            use_linear,
+                                            mp,
+                                            post_slot_cursor,
+                                            color_slot_cursor,
+                                            draw_calls,
+                                            sprite_draw_calls,
+                                        );
+                                    }
+                                } else {
+                                    self.execute_filtered_group_batch(
+                                        device,
+                                        queue,
+                                        encoder,
+                                        assets,
+                                        items,
+                                        &batch,
+                                        dst_slot,
+                                        &mut dst_cleared,
+                                        depth,
+                                        scratch_base,
+                                        depth_cap,
+                                        logical_size,
+                                        use_linear,
+                                        mp,
+                                        post_slot_cursor,
+                                        color_slot_cursor,
+                                        draw_calls,
+                                        sprite_draw_calls,
+                                    );
+                                }
+                            }
+                            continue;
+                        }
+                        // Single batchable group (run length == 1): run standard path.
+                        self.execute_group_item(
+                            device,
+                            queue,
+                            encoder,
+                            assets,
+                            group,
+                            dst_slot,
+                            &mut dst_cleared,
+                            depth,
+                            scratch_base,
+                            depth_cap,
+                            logical_size,
+                            use_linear,
+                            mp,
+                            post_slot_cursor,
+                            color_slot_cursor,
+                            draw_calls,
+                            sprite_draw_calls,
+                        );
+                        continue;
+                    }
                     i += 1;
                     if group.target.as_deref().is_some_and(|t| {
                         t.starts_with('*') && mp.rendered_sprite_targets.contains(t)
@@ -3102,6 +3634,270 @@ impl WgpuCompositor {
         *dst_cleared_in = dst_cleared;
     }
 
+    /// Execute a strictly non-overlapping batch of identical translation-invariant filtered
+    /// leaf-sprite groups in ONE shared pass sequence:
+    /// 1. Render ALL sprites of ALL groups in the batch into `child_base` in 1 RenderPass
+    ///    (coalescing adjacent contiguous sprite ranges into single instanced draw calls!).
+    /// 2. Run `execute_filter_chain` ONCE for the entire batch using `ScissorMode::Batch`
+    ///    (1 union draw if tightly clustered, or per-rect scissor draws inside 1 RenderPass
+    ///    if scattered so software rasterizers like WARP shade zero empty screen!).
+    /// 3. Composite the finished filtered batch into `dst_slot` in 1 RenderPass!
+    #[allow(clippy::too_many_arguments)]
+    fn execute_filtered_group_batch(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        assets: &AssetManager,
+        items: &[PlaneDrawItem],
+        batch: &FilteredGroupBatch,
+        dst_slot: usize,
+        dst_cleared: &mut bool,
+        depth: usize,
+        scratch_base: usize,
+        depth_cap: usize,
+        logical_size: [f32; 2],
+        use_linear: bool,
+        mp: &mut MultiPlaneScratch,
+        post_slot_cursor: &mut usize,
+        color_slot_cursor: &mut usize,
+        draw_calls: &mut usize,
+        sprite_draw_calls: &mut usize,
+    ) {
+        let out_w = self.output_target.width.max(1);
+        let out_h = self.output_target.height.max(1);
+        let depth_base = scratch_base + 2;
+        let child_depth = depth + 1;
+        let child_base = depth_base + child_depth * 3;
+        if child_depth > depth_cap || child_base + 2 >= self.plane_targets.len() {
+            for &idx in &batch.item_indices {
+                if let PlaneDrawItem::Group(g) = &items[idx] {
+                    self.execute_group_item(
+                        device,
+                        queue,
+                        encoder,
+                        assets,
+                        g,
+                        dst_slot,
+                        dst_cleared,
+                        depth,
+                        scratch_base,
+                        depth_cap,
+                        logical_size,
+                        use_linear,
+                        mp,
+                        post_slot_cursor,
+                        color_slot_cursor,
+                        draw_calls,
+                        sprite_draw_calls,
+                    );
+                }
+            }
+            return;
+        }
+
+        let union_area =
+            u64::from(batch.union_rect[2]).saturating_mul(u64::from(batch.union_rect[3]));
+        let use_union_draw = union_area <= batch.sum_area.saturating_mul(2);
+        let scissor_mode = ScissorMode::Batch {
+            union: batch.union_rect,
+            rects: &batch.draw_rects,
+            use_union_draw,
+            sum_area: batch.sum_area,
+            max_rect_area: batch.max_rect_area,
+        };
+
+        // Stage 1: Render ALL leaf sprites of all groups in this batch into `child_base` in 1 pass!
+        let (load_op, clear_plan) = prepare_slot_clear_mode(
+            &mut mp.slot_dirty_rect,
+            child_base,
+            scissor_mode,
+            out_w,
+            out_h,
+        );
+        let clear_pipe = clear_plan
+            .needs_pipe()
+            .then(|| self.ensure_clear_transparent_pipeline(device));
+        {
+            let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("dmrun_ss13_batch_group_sprites"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &self.plane_targets[child_base].view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: load_op,
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            let _ = apply_clear_plan(&clear_plan, clear_pipe.as_ref(), &mut rpass);
+            rpass.set_scissor_rect(
+                batch.union_rect[0],
+                batch.union_rect[1],
+                batch.union_rect[2],
+                batch.union_rect[3],
+            );
+            rpass.set_bind_group(0, &self.atlas_scene_bg, &[]);
+            let mut cur_linear: Option<bool> = None;
+            let mut cur_pipe: Option<usize> = None;
+            let mut pending_draw: Option<(u8, Range<u32>)> = None;
+
+            let flush_sprite = |rpass: &mut wgpu::RenderPass<'_>,
+                                cur_linear: &mut Option<bool>,
+                                cur_pipe: &mut Option<usize>,
+                                draw_calls: &mut usize,
+                                sprite_draw_calls: &mut usize,
+                                blend_bucket: u8,
+                                range: Range<u32>,
+                                mega_atlas: &GpuMegaAtlas,
+                                atlas_pipelines: &[wgpu::RenderPipeline; 5]| {
+                let force_nearest = (blend_bucket & BLEND_BUCKET_FORCE_NEAREST) != 0;
+                let pipe_idx = (blend_bucket & !BLEND_BUCKET_FORCE_NEAREST) as usize;
+                let want_linear = use_linear && !force_nearest;
+                if *cur_linear != Some(want_linear) {
+                    rpass.set_bind_group(1, mega_atlas.bind_group(want_linear), &[]);
+                    *cur_linear = Some(want_linear);
+                }
+                if *cur_pipe != Some(pipe_idx) {
+                    rpass.set_pipeline(&atlas_pipelines[pipe_idx]);
+                    *cur_pipe = Some(pipe_idx);
+                }
+                rpass.draw(0..6, range);
+                *draw_calls += 1;
+                *sprite_draw_calls += 1;
+            };
+
+            for &idx in &batch.item_indices {
+                let PlaneDrawItem::Group(group) = &items[idx] else {
+                    continue;
+                };
+                for item in &group.items {
+                    if let PlaneDrawItem::Sprites {
+                        blend_bucket,
+                        range,
+                    } = item
+                    {
+                        if let Some((pb, ref mut pr)) = pending_draw {
+                            if pb == *blend_bucket && pr.end == range.start {
+                                pr.end = range.end;
+                                continue;
+                            }
+                            let (fb, fr) = pending_draw.take().unwrap();
+                            flush_sprite(
+                                &mut rpass,
+                                &mut cur_linear,
+                                &mut cur_pipe,
+                                draw_calls,
+                                sprite_draw_calls,
+                                fb,
+                                fr,
+                                &self.mega_atlas,
+                                &self.atlas_pipelines,
+                            );
+                        }
+                        pending_draw = Some((*blend_bucket, range.clone()));
+                    }
+                }
+            }
+            if let Some((fb, fr)) = pending_draw {
+                flush_sprite(
+                    &mut rpass,
+                    &mut cur_linear,
+                    &mut cur_pipe,
+                    draw_calls,
+                    sprite_draw_calls,
+                    fb,
+                    fr,
+                    &self.mega_atlas,
+                    &self.atlas_pipelines,
+                );
+            }
+        }
+        self.record_render_pass();
+
+        // Stage 2: Execute the shared translation-invariant filter chain ONCE for the entire batch!
+        let Some(filtered_slot) = self.execute_filter_chain(
+            device,
+            queue,
+            encoder,
+            assets,
+            child_base,
+            child_base,
+            scratch_base,
+            &batch.filters,
+            None,
+            false,
+            false,
+            None,
+            scissor_mode,
+            logical_size,
+            mp,
+            post_slot_cursor,
+            color_slot_cursor,
+            draw_calls,
+        ) else {
+            return;
+        };
+
+        // Stage 3: Composite the finished filtered batch into `dst_slot` in 1 RenderPass!
+        let src_key = BgTexKey::PlaneTarget(filtered_slot);
+        let pipe_idx = batch.blend_pipe as usize;
+        let (comp_load_op, comp_clear_plan) = if *dst_cleared {
+            expand_slot_dirty_mode(&mut mp.slot_dirty_rect, dst_slot, scissor_mode);
+            (wgpu::LoadOp::Load, ClearPlan::NoOp)
+        } else {
+            *dst_cleared = true;
+            prepare_slot_clear_mode(
+                &mut mp.slot_dirty_rect,
+                dst_slot,
+                scissor_mode,
+                out_w,
+                out_h,
+            )
+        };
+        let comp_clear_pipe = comp_clear_plan
+            .needs_pipe()
+            .then(|| self.ensure_clear_transparent_pipeline(device));
+        let offset = self.stage_post_slot(
+            device,
+            queue,
+            post_slot_cursor,
+            PostUniformRaw {
+                logical_size,
+                offset_xy: [0.0, 0.0],
+                p0: [COMPOSITE_MODE_DIRECT_COPY, 1.0, 0.0, 0.0],
+                p1: [0.0; 4],
+                color: [1.0; 4],
+            },
+        );
+        self.ensure_post_bg(device, src_key, src_key);
+        let bg = &self.cached_post_bgs[&(src_key, src_key)];
+        {
+            let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("dmrun_ss13_batch_group_hw_composite"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &self.plane_targets[dst_slot].view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: comp_load_op,
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            let had_clear = apply_clear_plan(&comp_clear_plan, comp_clear_pipe.as_ref(), &mut rpass);
+            rpass.set_pipeline(&self.plane_composite_pipelines[pipe_idx]);
+            rpass.set_bind_group(0, bg, &[offset]);
+            draw_quad_scissored(&mut rpass, scissor_mode, had_clear, out_w, out_h, draw_calls);
+        }
+        self.record_render_pass();
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn execute_group_item(
         &mut self,
@@ -3131,7 +3927,7 @@ impl WgpuCompositor {
         if group.target.is_none() {
             if let Some(tr) = group.transform {
                 let det = tr[0] * tr[4] - tr[1] * tr[3];
-                let has_generative_filter = group.filters.iter().any(|f| {
+                let has_generative_filter = group.filters_slice().iter().any(|f| {
                     matches!(f.filter_type.as_deref(), Some("rays") | Some("layer"))
                 });
                 if (!det.is_finite() || det.abs() < 1e-6) && !has_generative_filter {
@@ -3202,7 +3998,7 @@ impl WgpuCompositor {
             draw_calls,
             sprite_draw_calls,
         );
-        if !rendered && group.filters.is_empty() {
+        if !rendered && group.filters_slice().is_empty() {
             return;
         }
         // If a filter like `rays` / `layer` operates on an empty group, ensure cleared.
@@ -3259,15 +4055,15 @@ impl WgpuCompositor {
                 );
                 let src_key = BgTexKey::PlaneTarget(grp_cur);
                 self.ensure_plane_color_bg(device, src_key);
-                let (load_op, clear_rect) = prepare_slot_clear(
+                let (load_op, clear_plan) = prepare_slot_clear(
                     &mut mp.slot_dirty_rect,
                     alt,
                     active_scissor,
                     out_w,
                     out_h,
                 );
-                let clear_pipe = clear_rect
-                    .is_some()
+                let clear_pipe = clear_plan
+                    .needs_pipe()
                     .then(|| self.ensure_clear_transparent_pipeline(device));
                 let bg = &self.cached_plane_color_bgs[&src_key];
                 let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -3284,11 +4080,7 @@ impl WgpuCompositor {
                     timestamp_writes: None,
                     occlusion_query_set: None,
                 });
-                if let (Some([cx, cy, cw, ch]), Some(pipe)) = (clear_rect, clear_pipe.as_ref()) {
-                    rpass.set_scissor_rect(cx, cy, cw, ch);
-                    rpass.set_pipeline(pipe);
-                    rpass.draw(0..4, 0..1);
-                }
+                let _ = apply_clear_plan(&clear_plan, clear_pipe.as_ref(), &mut rpass);
                 rpass.set_pipeline(&self.plane_color_pipeline);
                 if let Some([sx, sy, sw, sh]) = active_scissor {
                     rpass.set_scissor_rect(sx, sy, sw, sh);
@@ -3302,7 +4094,7 @@ impl WgpuCompositor {
             }
         }
 
-        if !group.filters.is_empty() {
+        if !group.filters_slice().is_empty() {
             if group.transform.is_some() || group.alpha < 0.999 {
                 let alt = next_grp_alt(grp_cur);
                 let src_key = BgTexKey::PlaneTarget(grp_cur);
@@ -3338,15 +4130,15 @@ impl WgpuCompositor {
                 if use_tr {
                     self.ensure_transformed_relay_pipeline(device, 0);
                 }
-                let (load_op, clear_rect) = prepare_slot_clear(
+                let (load_op, clear_plan) = prepare_slot_clear(
                     &mut mp.slot_dirty_rect,
                     alt,
                     active_scissor,
                     out_w,
                     out_h,
                 );
-                let clear_pipe = clear_rect
-                    .is_some()
+                let clear_pipe = clear_plan
+                    .needs_pipe()
                     .then(|| self.ensure_clear_transparent_pipeline(device));
                 let bg = if use_tr && use_linear {
                     self.ensure_post_bg_linear(device, src_key, src_key);
@@ -3369,11 +4161,7 @@ impl WgpuCompositor {
                     timestamp_writes: None,
                     occlusion_query_set: None,
                 });
-                if let (Some([cx, cy, cw, ch]), Some(pipe)) = (clear_rect, clear_pipe.as_ref()) {
-                    rpass.set_scissor_rect(cx, cy, cw, ch);
-                    rpass.set_pipeline(pipe);
-                    rpass.draw(0..4, 0..1);
-                }
+                let _ = apply_clear_plan(&clear_plan, clear_pipe.as_ref(), &mut rpass);
                 if use_tr {
                     rpass.set_pipeline(
                         self.transformed_relay_pipelines[0]
@@ -3410,12 +4198,12 @@ impl WgpuCompositor {
                 grp_cur,
                 child_base,
                 scratch_base,
-                &group.filters,
+                group.filters_slice(),
                 None,
                 false,
                 false,
                 Some(filter_origin),
-                active_scissor,
+                ScissorMode::from_opt(active_scissor),
                 logical_size,
                 mp,
                 post_slot_cursor,
@@ -3476,15 +4264,15 @@ impl WgpuCompositor {
                 if use_tr {
                     self.ensure_transformed_relay_pipeline(device, 0);
                 }
-                let (load_op_t, clear_rect_t) = prepare_slot_clear(
+                let (load_op_t, clear_plan_t) = prepare_slot_clear(
                     &mut mp.slot_dirty_rect,
                     tslot,
                     active_scissor,
                     out_w,
                     out_h,
                 );
-                let clear_pipe_t = clear_rect_t
-                    .is_some()
+                let clear_pipe_t = clear_plan_t
+                    .needs_pipe()
                     .then(|| self.ensure_clear_transparent_pipeline(device));
                 let bg = if use_tr && use_linear {
                     self.ensure_post_bg_linear(device, src_key, src_key);
@@ -3507,12 +4295,7 @@ impl WgpuCompositor {
                     timestamp_writes: None,
                     occlusion_query_set: None,
                 });
-                if let (Some([cx, cy, cw, ch]), Some(pipe)) = (clear_rect_t, clear_pipe_t.as_ref())
-                {
-                    rpass.set_scissor_rect(cx, cy, cw, ch);
-                    rpass.set_pipeline(pipe);
-                    rpass.draw(0..4, 0..1);
-                }
+                let _ = apply_clear_plan(&clear_plan_t, clear_pipe_t.as_ref(), &mut rpass);
                 if use_tr {
                     rpass.set_pipeline(
                         self.transformed_relay_pipelines[0]
@@ -3552,9 +4335,9 @@ impl WgpuCompositor {
         // Composite the finished `KEEP_TOGETHER` / filtered group into `dst_slot`!
         let src_key = BgTexKey::PlaneTarget(grp_cur);
         let pipe_idx = blend_mode_pipeline_index(group.blend) as usize;
-        let (load_op, clear_rect) = if *dst_cleared {
+        let (load_op, clear_plan) = if *dst_cleared {
             expand_slot_dirty(&mut mp.slot_dirty_rect, dst_slot, active_scissor);
-            (wgpu::LoadOp::Load, None)
+            (wgpu::LoadOp::Load, ClearPlan::NoOp)
         } else {
             *dst_cleared = true;
             prepare_slot_clear(
@@ -3565,8 +4348,8 @@ impl WgpuCompositor {
                 out_h,
             )
         };
-        let clear_pipe = clear_rect
-            .is_some()
+        let clear_pipe = clear_plan
+            .needs_pipe()
             .then(|| self.ensure_clear_transparent_pipeline(device));
 
         if final_transform.is_some() {
@@ -3605,11 +4388,7 @@ impl WgpuCompositor {
                 timestamp_writes: None,
                 occlusion_query_set: None,
             });
-            if let (Some([cx, cy, cw, ch]), Some(pipe)) = (clear_rect, clear_pipe.as_ref()) {
-                rpass.set_scissor_rect(cx, cy, cw, ch);
-                rpass.set_pipeline(pipe);
-                rpass.draw(0..4, 0..1);
-            }
+            let _ = apply_clear_plan(&clear_plan, clear_pipe.as_ref(), &mut rpass);
             rpass.set_pipeline(
                 self.transformed_relay_pipelines[pipe_idx]
                     .as_ref()
@@ -3652,11 +4431,7 @@ impl WgpuCompositor {
                 timestamp_writes: None,
                 occlusion_query_set: None,
             });
-            if let (Some([cx, cy, cw, ch]), Some(pipe)) = (clear_rect, clear_pipe.as_ref()) {
-                rpass.set_scissor_rect(cx, cy, cw, ch);
-                rpass.set_pipeline(pipe);
-                rpass.draw(0..4, 0..1);
-            }
+            let _ = apply_clear_plan(&clear_plan, clear_pipe.as_ref(), &mut rpass);
             rpass.set_pipeline(&self.plane_composite_pipelines[pipe_idx]);
             if let Some([sx, sy, sw, sh]) = active_scissor {
                 rpass.set_scissor_rect(sx, sy, sw, sh);
@@ -3690,7 +4465,7 @@ impl WgpuCompositor {
         is_plane: bool,
         reduce_plane_filters: bool,
         filter_origin: Option<[f32; 2]>,
-        scissor: Option<[u32; 4]>,
+        scissor: ScissorMode<'_>,
         logical_size: [f32; 2],
         mp: &mut MultiPlaneScratch,
         post_slot_cursor: &mut usize,
@@ -3738,10 +4513,10 @@ impl WgpuCompositor {
             );
             let src_key = BgTexKey::PlaneTarget(cur);
             self.ensure_plane_color_bg(device, src_key);
-            let (load_op, clear_rect) =
-                prepare_slot_clear(&mut mp.slot_dirty_rect, alt, scissor, out_w, out_h);
-            let clear_pipe = clear_rect
-                .is_some()
+            let (load_op, clear_plan) =
+                prepare_slot_clear_mode(&mut mp.slot_dirty_rect, alt, scissor, out_w, out_h);
+            let clear_pipe = clear_plan
+                .needs_pipe()
                 .then(|| self.ensure_clear_transparent_pipeline(device));
             let bg = &self.cached_plane_color_bgs[&src_key];
             let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -3758,19 +4533,11 @@ impl WgpuCompositor {
                 timestamp_writes: None,
                 occlusion_query_set: None,
             });
-            if let (Some([cx, cy, cw, ch]), Some(pipe)) = (clear_rect, clear_pipe.as_ref()) {
-                rpass.set_scissor_rect(cx, cy, cw, ch);
-                rpass.set_pipeline(pipe);
-                rpass.draw(0..4, 0..1);
-            }
+            let had_clear = apply_clear_plan(&clear_plan, clear_pipe.as_ref(), &mut rpass);
             rpass.set_pipeline(&self.plane_color_pipeline);
-            if let Some([sx, sy, sw, sh]) = scissor {
-                rpass.set_scissor_rect(sx, sy, sw, sh);
-            }
             rpass.set_bind_group(0, bg, &[offset]);
-            rpass.draw(0..4, 0..1);
+            draw_quad_scissored(&mut rpass, scissor, had_clear, out_w, out_h, draw_calls);
             drop(rpass);
-            *draw_calls += 1;
             self.record_render_pass();
             cur = alt;
         }
@@ -3831,10 +4598,15 @@ impl WgpuCompositor {
                     );
                     let src_key = BgTexKey::PlaneTarget(cur);
                     self.ensure_post_bg(device, src_key, mask_key);
-                    let (load_op, clear_rect) =
-                        prepare_slot_clear(&mut mp.slot_dirty_rect, alt, scissor, out_w, out_h);
-                    let clear_pipe = clear_rect
-                        .is_some()
+                    let (load_op, clear_plan) = prepare_slot_clear_mode(
+                        &mut mp.slot_dirty_rect,
+                        alt,
+                        scissor,
+                        out_w,
+                        out_h,
+                    );
+                    let clear_pipe = clear_plan
+                        .needs_pipe()
                         .then(|| self.ensure_clear_transparent_pipeline(device));
                     let bg = &self.cached_post_bgs[&(src_key, mask_key)];
                     let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -3851,19 +4623,11 @@ impl WgpuCompositor {
                         timestamp_writes: None,
                         occlusion_query_set: None,
                     });
-                    if let (Some([cx, cy, cw, ch]), Some(pipe)) = (clear_rect, clear_pipe.as_ref()) {
-                        rpass.set_scissor_rect(cx, cy, cw, ch);
-                        rpass.set_pipeline(pipe);
-                        rpass.draw(0..4, 0..1);
-                    }
+                    let had_clear = apply_clear_plan(&clear_plan, clear_pipe.as_ref(), &mut rpass);
                     rpass.set_pipeline(&self.alpha_mask_pipeline);
-                    if let Some([sx, sy, sw, sh]) = scissor {
-                        rpass.set_scissor_rect(sx, sy, sw, sh);
-                    }
                     rpass.set_bind_group(0, bg, &[offset]);
-                    rpass.draw(0..4, 0..1);
+                    draw_quad_scissored(&mut rpass, scissor, had_clear, out_w, out_h, draw_calls);
                     drop(rpass);
-                    *draw_calls += 1;
                     self.record_render_pass();
                     cur = alt;
                 }
@@ -3879,10 +4643,15 @@ impl WgpuCompositor {
                     let src_key = BgTexKey::PlaneTarget(cur);
                     self.ensure_color_filter_pipeline(device);
                     self.ensure_color_filter_bg(device, src_key);
-                    let (load_op, clear_rect) =
-                        prepare_slot_clear(&mut mp.slot_dirty_rect, alt, scissor, out_w, out_h);
-                    let clear_pipe = clear_rect
-                        .is_some()
+                    let (load_op, clear_plan) = prepare_slot_clear_mode(
+                        &mut mp.slot_dirty_rect,
+                        alt,
+                        scissor,
+                        out_w,
+                        out_h,
+                    );
+                    let clear_pipe = clear_plan
+                        .needs_pipe()
                         .then(|| self.ensure_clear_transparent_pipeline(device));
                     let bg = &self.cached_color_filter_bgs[&src_key];
                     let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -3899,29 +4668,21 @@ impl WgpuCompositor {
                         timestamp_writes: None,
                         occlusion_query_set: None,
                     });
-                    if let (Some([cx, cy, cw, ch]), Some(pipe)) = (clear_rect, clear_pipe.as_ref()) {
-                        rpass.set_scissor_rect(cx, cy, cw, ch);
-                        rpass.set_pipeline(pipe);
-                        rpass.draw(0..4, 0..1);
-                    }
+                    let had_clear = apply_clear_plan(&clear_plan, clear_pipe.as_ref(), &mut rpass);
                     rpass.set_pipeline(
                         self.color_filter_pipeline
                             .as_ref()
                             .expect("color_filter_pipeline ensured"),
                     );
-                    if let Some([sx, sy, sw, sh]) = scissor {
-                        rpass.set_scissor_rect(sx, sy, sw, sh);
-                    }
                     rpass.set_bind_group(0, bg, &[offset]);
-                    rpass.draw(0..4, 0..1);
+                    draw_quad_scissored(&mut rpass, scissor, had_clear, out_w, out_h, draw_calls);
                     drop(rpass);
-                    *draw_calls += 1;
                     self.record_render_pass();
                     cur = alt;
                 }
                 "blur" => {
                     let blur_size = f.size.unwrap_or(1.0);
-                    if should_use_half_res_blur(scissor, blur_size) {
+                    if should_use_half_res_blur(scissor.single_opt(), blur_size) {
                         let (hw, hh) = self.ensure_filter_half_targets(device, logical_size);
                         let down_ratio = (hw as f32 / logical_size[0].max(1.0))
                             .min(hh as f32 / logical_size[1].max(1.0))
@@ -4080,10 +4841,15 @@ impl WgpuCompositor {
                             },
                         );
                         self.ensure_post_bg_linear(device, half0_key, half0_key);
-                        let (load_op_u, clear_rect_u) =
-                            prepare_slot_clear(&mut mp.slot_dirty_rect, alt, None, out_w, out_h);
-                        let clear_pipe_u = clear_rect_u
-                            .is_some()
+                        let (load_op_u, clear_plan_u) = prepare_slot_clear_mode(
+                            &mut mp.slot_dirty_rect,
+                            alt,
+                            ScissorMode::Full,
+                            out_w,
+                            out_h,
+                        );
+                        let clear_pipe_u = clear_plan_u
+                            .needs_pipe()
                             .then(|| self.ensure_clear_transparent_pipeline(device));
                         let bg_up = &self.cached_post_linear_bgs[&(half0_key, half0_key)];
                         {
@@ -4102,18 +4868,18 @@ impl WgpuCompositor {
                                     timestamp_writes: None,
                                     occlusion_query_set: None,
                                 });
-                            if let (Some([cx, cy, cw, ch]), Some(pipe)) =
-                                (clear_rect_u, clear_pipe_u.as_ref())
-                            {
-                                rpass.set_scissor_rect(cx, cy, cw, ch);
-                                rpass.set_pipeline(pipe);
-                                rpass.draw(0..4, 0..1);
-                                rpass.set_scissor_rect(0, 0, out_w, out_h);
-                            }
+                            let had_clear_u =
+                                apply_clear_plan(&clear_plan_u, clear_pipe_u.as_ref(), &mut rpass);
                             rpass.set_pipeline(&self.composite_pipeline);
                             rpass.set_bind_group(0, bg_up, &[off_up]);
-                            rpass.draw(0..4, 0..1);
-                            *draw_calls += 1;
+                            draw_quad_scissored(
+                                &mut rpass,
+                                ScissorMode::Full,
+                                had_clear_u,
+                                out_w,
+                                out_h,
+                                draw_calls,
+                            );
                         }
                         self.record_render_pass();
                         cur = alt;
@@ -4134,10 +4900,15 @@ impl WgpuCompositor {
                     );
                     let src_key = BgTexKey::PlaneTarget(cur);
                     self.ensure_post_bg(device, src_key, src_key);
-                    let (load_op_h, clear_rect_h) =
-                        prepare_slot_clear(&mut mp.slot_dirty_rect, s2, scissor, out_w, out_h);
-                    let clear_pipe_h = clear_rect_h
-                        .is_some()
+                    let (load_op_h, clear_plan_h) = prepare_slot_clear_mode(
+                        &mut mp.slot_dirty_rect,
+                        s2,
+                        scissor,
+                        out_w,
+                        out_h,
+                    );
+                    let clear_pipe_h = clear_plan_h
+                        .needs_pipe()
                         .then(|| self.ensure_clear_transparent_pipeline(device));
                     let bg_h = &self.cached_post_bgs[&(src_key, src_key)];
                     {
@@ -4155,22 +4926,20 @@ impl WgpuCompositor {
                             timestamp_writes: None,
                             occlusion_query_set: None,
                         });
-                        if let (Some([cx, cy, cw, ch]), Some(pipe)) =
-                            (clear_rect_h, clear_pipe_h.as_ref())
-                        {
-                            rpass.set_scissor_rect(cx, cy, cw, ch);
-                            rpass.set_pipeline(pipe);
-                            rpass.draw(0..4, 0..1);
-                        }
+                        let had_clear_h =
+                            apply_clear_plan(&clear_plan_h, clear_pipe_h.as_ref(), &mut rpass);
                         rpass.set_pipeline(
                             self.blur_pipeline.as_ref().expect("blur_pipeline ensured"),
                         );
-                        if let Some([sx, sy, sw, sh]) = scissor {
-                            rpass.set_scissor_rect(sx, sy, sw, sh);
-                        }
                         rpass.set_bind_group(0, bg_h, &[off_h]);
-                        rpass.draw(0..4, 0..1);
-                        *draw_calls += 1;
+                        draw_quad_scissored(
+                            &mut rpass,
+                            scissor,
+                            had_clear_h,
+                            out_w,
+                            out_h,
+                            draw_calls,
+                        );
                     }
                     self.record_render_pass();
                     // Pass 2: Vertical (`s2` -> `alt`)
@@ -4182,10 +4951,15 @@ impl WgpuCompositor {
                     );
                     let s2_key = BgTexKey::PlaneTarget(s2);
                     self.ensure_post_bg(device, s2_key, s2_key);
-                    let (load_op_v, clear_rect_v) =
-                        prepare_slot_clear(&mut mp.slot_dirty_rect, alt, scissor, out_w, out_h);
-                    let clear_pipe_v = clear_rect_v
-                        .is_some()
+                    let (load_op_v, clear_plan_v) = prepare_slot_clear_mode(
+                        &mut mp.slot_dirty_rect,
+                        alt,
+                        scissor,
+                        out_w,
+                        out_h,
+                    );
+                    let clear_pipe_v = clear_plan_v
+                        .needs_pipe()
                         .then(|| self.ensure_clear_transparent_pipeline(device));
                     let bg_v = &self.cached_post_bgs[&(s2_key, s2_key)];
                     {
@@ -4203,22 +4977,20 @@ impl WgpuCompositor {
                             timestamp_writes: None,
                             occlusion_query_set: None,
                         });
-                        if let (Some([cx, cy, cw, ch]), Some(pipe)) =
-                            (clear_rect_v, clear_pipe_v.as_ref())
-                        {
-                            rpass.set_scissor_rect(cx, cy, cw, ch);
-                            rpass.set_pipeline(pipe);
-                            rpass.draw(0..4, 0..1);
-                        }
+                        let had_clear_v =
+                            apply_clear_plan(&clear_plan_v, clear_pipe_v.as_ref(), &mut rpass);
                         rpass.set_pipeline(
                             self.blur_pipeline.as_ref().expect("blur_pipeline ensured"),
                         );
-                        if let Some([sx, sy, sw, sh]) = scissor {
-                            rpass.set_scissor_rect(sx, sy, sw, sh);
-                        }
                         rpass.set_bind_group(0, bg_v, &[off_v]);
-                        rpass.draw(0..4, 0..1);
-                        *draw_calls += 1;
+                        draw_quad_scissored(
+                            &mut rpass,
+                            scissor,
+                            had_clear_v,
+                            out_w,
+                            out_h,
+                            draw_calls,
+                        );
                     }
                     self.record_render_pass();
                     cur = alt;
@@ -4233,7 +5005,21 @@ impl WgpuCompositor {
                     // (and large scissored dilated targets): runs dilation & separable Gaussian blur
                     // on `filter_half_targets`, cutting shadow texel fetches by 16x-64x and preventing
                     // Windows 2s GPU TDR timeouts while matching logical-pixel radius across HiDPI!
-                    if should_use_half_res_drop_shadow(scissor, out_w, out_h, size.abs(), dilate_r) {
+                    let half_res_check = match scissor {
+                        ScissorMode::Full => None,
+                        ScissorMode::Single(r) => Some(r),
+                        ScissorMode::Batch { max_rect_area, .. } => {
+                            let side = (max_rect_area as f64).sqrt().ceil().max(1.0) as u32;
+                            Some([0, 0, side, side])
+                        }
+                    };
+                    if should_use_half_res_drop_shadow(
+                        half_res_check,
+                        out_w,
+                        out_h,
+                        size.abs(),
+                        dilate_r,
+                    ) {
                         let (hw, hh) = self.ensure_filter_half_targets(device, logical_size);
                         let down_ratio = (hw as f32 / logical_size[0].max(1.0))
                             .min(hh as f32 / logical_size[1].max(1.0))
@@ -4555,10 +5341,15 @@ impl WgpuCompositor {
                             build_drop_shadow_uniform(logical_size, f, half_kernel, 4, None),
                         );
                         self.ensure_post_bg_linear(device, blur_out_key, src_key);
-                        let (load_op_c, clear_rect_c) =
-                            prepare_slot_clear(&mut mp.slot_dirty_rect, alt, scissor, out_w, out_h);
-                        let clear_pipe_c = clear_rect_c
-                            .is_some()
+                        let (load_op_c, clear_plan_c) = prepare_slot_clear_mode(
+                            &mut mp.slot_dirty_rect,
+                            alt,
+                            scissor,
+                            out_w,
+                            out_h,
+                        );
+                        let clear_pipe_c = clear_plan_c
+                            .needs_pipe()
                             .then(|| self.ensure_clear_transparent_pipeline(device));
                         let bg_c = &self.cached_post_linear_bgs[&(blur_out_key, src_key)];
                         {
@@ -4577,26 +5368,22 @@ impl WgpuCompositor {
                                     timestamp_writes: None,
                                     occlusion_query_set: None,
                                 });
-                            if let (Some([cx, cy, cw, ch]), Some(pipe)) =
-                                (clear_rect_c, clear_pipe_c.as_ref())
-                            {
-                                rpass.set_scissor_rect(cx, cy, cw, ch);
-                                rpass.set_pipeline(pipe);
-                                rpass.draw(0..4, 0..1);
-                            }
+                            let had_clear_c =
+                                apply_clear_plan(&clear_plan_c, clear_pipe_c.as_ref(), &mut rpass);
                             rpass.set_pipeline(
                                 self.drop_shadow_pipeline
                                     .as_ref()
                                     .expect("drop_shadow_pipeline ensured"),
                             );
-                            if let Some([sx, sy, sw, sh]) = scissor {
-                                rpass.set_scissor_rect(sx, sy, sw, sh);
-                            } else if clear_rect_c.is_some() {
-                                rpass.set_scissor_rect(0, 0, out_w, out_h);
-                            }
                             rpass.set_bind_group(0, bg_c, &[off_comp]);
-                            rpass.draw(0..4, 0..1);
-                            *draw_calls += 1;
+                            draw_quad_scissored(
+                                &mut rpass,
+                                scissor,
+                                had_clear_c,
+                                out_w,
+                                out_h,
+                                draw_calls,
+                            );
                         }
                         self.record_render_pass();
                         cur = alt;
@@ -4623,10 +5410,15 @@ impl WgpuCompositor {
                             ),
                         );
                         self.ensure_post_bg(device, src_key, src_key);
-                        let (load_op_d, clear_rect_d) =
-                            prepare_slot_clear(&mut mp.slot_dirty_rect, s2, scissor, out_w, out_h);
-                        let clear_pipe_d = clear_rect_d
-                            .is_some()
+                        let (load_op_d, clear_plan_d) = prepare_slot_clear_mode(
+                            &mut mp.slot_dirty_rect,
+                            s2,
+                            scissor,
+                            out_w,
+                            out_h,
+                        );
+                        let clear_pipe_d = clear_plan_d
+                            .needs_pipe()
                             .then(|| self.ensure_clear_transparent_pipeline(device));
                         let bg_d = &self.cached_post_bgs[&(src_key, src_key)];
                         let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -4643,25 +5435,23 @@ impl WgpuCompositor {
                             timestamp_writes: None,
                             occlusion_query_set: None,
                         });
-                        if let (Some([cx, cy, cw, ch]), Some(pipe)) =
-                            (clear_rect_d, clear_pipe_d.as_ref())
-                        {
-                            rpass.set_scissor_rect(cx, cy, cw, ch);
-                            rpass.set_pipeline(pipe);
-                            rpass.draw(0..4, 0..1);
-                        }
+                        let had_clear_d =
+                            apply_clear_plan(&clear_plan_d, clear_pipe_d.as_ref(), &mut rpass);
                         rpass.set_pipeline(
                             self.drop_shadow_pipeline
                                 .as_ref()
                                 .expect("drop_shadow_pipeline ensured"),
                         );
-                        if let Some([sx, sy, sw, sh]) = scissor {
-                            rpass.set_scissor_rect(sx, sy, sw, sh);
-                        }
                         rpass.set_bind_group(0, bg_d, &[off_d]);
-                        rpass.draw(0..4, 0..1);
+                        draw_quad_scissored(
+                            &mut rpass,
+                            scissor,
+                            had_clear_d,
+                            out_w,
+                            out_h,
+                            draw_calls,
+                        );
                         drop(rpass);
-                        *draw_calls += 1;
                         self.record_render_pass();
                         BgTexKey::PlaneTarget(s2)
                     } else {
@@ -4676,10 +5466,15 @@ impl WgpuCompositor {
                         build_drop_shadow_uniform(logical_size, f, kernel, 1, None),
                     );
                     self.ensure_post_bg(device, blur_in, src_key);
-                    let (load_op_h, clear_rect_h) =
-                        prepare_slot_clear(&mut mp.slot_dirty_rect, s3, scissor, out_w, out_h);
-                    let clear_pipe_h = clear_rect_h
-                        .is_some()
+                    let (load_op_h, clear_plan_h) = prepare_slot_clear_mode(
+                        &mut mp.slot_dirty_rect,
+                        s3,
+                        scissor,
+                        out_w,
+                        out_h,
+                    );
+                    let clear_pipe_h = clear_plan_h
+                        .needs_pipe()
                         .then(|| self.ensure_clear_transparent_pipeline(device));
                     let bg_h = &self.cached_post_bgs[&(blur_in, src_key)];
                     {
@@ -4697,24 +5492,22 @@ impl WgpuCompositor {
                             timestamp_writes: None,
                             occlusion_query_set: None,
                         });
-                        if let (Some([cx, cy, cw, ch]), Some(pipe)) =
-                            (clear_rect_h, clear_pipe_h.as_ref())
-                        {
-                            rpass.set_scissor_rect(cx, cy, cw, ch);
-                            rpass.set_pipeline(pipe);
-                            rpass.draw(0..4, 0..1);
-                        }
+                        let had_clear_h =
+                            apply_clear_plan(&clear_plan_h, clear_pipe_h.as_ref(), &mut rpass);
                         rpass.set_pipeline(
                             self.drop_shadow_pipeline
                                 .as_ref()
                                 .expect("drop_shadow_pipeline ensured"),
                         );
-                        if let Some([sx, sy, sw, sh]) = scissor {
-                            rpass.set_scissor_rect(sx, sy, sw, sh);
-                        }
                         rpass.set_bind_group(0, bg_h, &[off_h]);
-                        rpass.draw(0..4, 0..1);
-                        *draw_calls += 1;
+                        draw_quad_scissored(
+                            &mut rpass,
+                            scissor,
+                            had_clear_h,
+                            out_w,
+                            out_h,
+                            draw_calls,
+                        );
                     }
                     self.record_render_pass();
 
@@ -4727,10 +5520,15 @@ impl WgpuCompositor {
                     );
                     let s3_key = BgTexKey::PlaneTarget(s3);
                     self.ensure_post_bg(device, s3_key, src_key);
-                    let (load_op_v, clear_rect_v) =
-                        prepare_slot_clear(&mut mp.slot_dirty_rect, alt, scissor, out_w, out_h);
-                    let clear_pipe_v = clear_rect_v
-                        .is_some()
+                    let (load_op_v, clear_plan_v) = prepare_slot_clear_mode(
+                        &mut mp.slot_dirty_rect,
+                        alt,
+                        scissor,
+                        out_w,
+                        out_h,
+                    );
+                    let clear_pipe_v = clear_plan_v
+                        .needs_pipe()
                         .then(|| self.ensure_clear_transparent_pipeline(device));
                     let bg_v = &self.cached_post_bgs[&(s3_key, src_key)];
                     {
@@ -4748,24 +5546,22 @@ impl WgpuCompositor {
                             timestamp_writes: None,
                             occlusion_query_set: None,
                         });
-                        if let (Some([cx, cy, cw, ch]), Some(pipe)) =
-                            (clear_rect_v, clear_pipe_v.as_ref())
-                        {
-                            rpass.set_scissor_rect(cx, cy, cw, ch);
-                            rpass.set_pipeline(pipe);
-                            rpass.draw(0..4, 0..1);
-                        }
+                        let had_clear_v =
+                            apply_clear_plan(&clear_plan_v, clear_pipe_v.as_ref(), &mut rpass);
                         rpass.set_pipeline(
                             self.drop_shadow_pipeline
                                 .as_ref()
                                 .expect("drop_shadow_pipeline ensured"),
                         );
-                        if let Some([sx, sy, sw, sh]) = scissor {
-                            rpass.set_scissor_rect(sx, sy, sw, sh);
-                        }
                         rpass.set_bind_group(0, bg_v, &[off_v]);
-                        rpass.draw(0..4, 0..1);
-                        *draw_calls += 1;
+                        draw_quad_scissored(
+                            &mut rpass,
+                            scissor,
+                            had_clear_v,
+                            out_w,
+                            out_h,
+                            draw_calls,
+                        );
                     }
                     self.record_render_pass();
                     cur = alt;
@@ -4783,10 +5579,15 @@ impl WgpuCompositor {
                     let src_key = BgTexKey::PlaneTarget(cur);
                     self.ensure_outline_pipeline(device);
                     self.ensure_post_bg(device, src_key, src_key);
-                    let (load_op, clear_rect) =
-                        prepare_slot_clear(&mut mp.slot_dirty_rect, alt, scissor, out_w, out_h);
-                    let clear_pipe = clear_rect
-                        .is_some()
+                    let (load_op, clear_plan) = prepare_slot_clear_mode(
+                        &mut mp.slot_dirty_rect,
+                        alt,
+                        scissor,
+                        out_w,
+                        out_h,
+                    );
+                    let clear_pipe = clear_plan
+                        .needs_pipe()
                         .then(|| self.ensure_clear_transparent_pipeline(device));
                     let bg = &self.cached_post_bgs[&(src_key, src_key)];
                     let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -4803,23 +5604,15 @@ impl WgpuCompositor {
                         timestamp_writes: None,
                         occlusion_query_set: None,
                     });
-                    if let (Some([cx, cy, cw, ch]), Some(pipe)) = (clear_rect, clear_pipe.as_ref()) {
-                        rpass.set_scissor_rect(cx, cy, cw, ch);
-                        rpass.set_pipeline(pipe);
-                        rpass.draw(0..4, 0..1);
-                    }
+                    let had_clear = apply_clear_plan(&clear_plan, clear_pipe.as_ref(), &mut rpass);
                     rpass.set_pipeline(
                         self.outline_pipeline
                             .as_ref()
                             .expect("outline_pipeline ensured"),
                     );
-                    if let Some([sx, sy, sw, sh]) = scissor {
-                        rpass.set_scissor_rect(sx, sy, sw, sh);
-                    }
                     rpass.set_bind_group(0, bg, &[offset]);
-                    rpass.draw(0..4, 0..1);
+                    draw_quad_scissored(&mut rpass, scissor, had_clear, out_w, out_h, draw_calls);
                     drop(rpass);
-                    *draw_calls += 1;
                     self.record_render_pass();
                     cur = alt;
                 }
@@ -4839,7 +5632,7 @@ impl WgpuCompositor {
                     let src_key = BgTexKey::PlaneTarget(cur);
                     let half0_key = BgTexKey::FilterHalf(0);
                     let half1_key = BgTexKey::FilterHalf(1);
-                    let half_scissor = scissor.and_then(|[sx, sy, sw, sh]| {
+                    let scale_rect_to_half = |[sx, sy, sw, sh]: [u32; 4]| -> Option<[u32; 4]> {
                         let rx = hw as f32 / out_w as f32;
                         let ry = hh as f32 / out_h as f32;
                         let hx0 = ((sx as f32) * rx).floor().max(0.0) as u32;
@@ -4855,7 +5648,42 @@ impl WgpuCompositor {
                         let hsw = hx1.saturating_sub(hx0);
                         let hsh = hy1.saturating_sub(hy0);
                         (hsw > 0 && hsh > 0).then_some([hx0, hy0, hsw, hsh])
-                    });
+                    };
+                    let mut half_rects_storage: Vec<[u32; 4]> = Vec::new();
+                    let half_mode = match scissor {
+                        ScissorMode::Full => ScissorMode::Full,
+                        ScissorMode::Single(r) => ScissorMode::from_opt(scale_rect_to_half(r)),
+                        ScissorMode::Batch {
+                            rects,
+                            use_union_draw,
+                            ..
+                        } => {
+                            half_rects_storage.reserve(rects.len());
+                            let mut h_union = [0u32; 4];
+                            let mut h_sum = 0u64;
+                            let mut h_max = 0u64;
+                            for &r in rects {
+                                if let Some(hr) = scale_rect_to_half(r) {
+                                    let area = u64::from(hr[2]).saturating_mul(u64::from(hr[3]));
+                                    h_union = union_scissor(h_union, hr);
+                                    h_sum = h_sum.saturating_add(area);
+                                    h_max = h_max.max(area);
+                                    half_rects_storage.push(hr);
+                                }
+                            }
+                            if half_rects_storage.is_empty() {
+                                ScissorMode::Full
+                            } else {
+                                ScissorMode::Batch {
+                                    union: h_union,
+                                    rects: &half_rects_storage,
+                                    use_union_draw,
+                                    sum_area: h_sum,
+                                    max_rect_area: h_max,
+                                }
+                            }
+                        }
+                    };
                     self.ensure_bloom_extract_pipeline(device);
                     self.ensure_bloom_composite_pipeline(device);
                     if kernel.radius > 0 {
@@ -4902,12 +5730,8 @@ impl WgpuCompositor {
                                 .as_ref()
                                 .expect("bloom_extract_pipeline ensured"),
                         );
-                        if let Some([hx, hy, hsw, hsh]) = half_scissor {
-                            rpass.set_scissor_rect(hx, hy, hsw, hsh);
-                        }
                         rpass.set_bind_group(0, bg_ext, &[off_ext]);
-                        rpass.draw(0..4, 0..1);
-                        *draw_calls += 1;
+                        draw_quad_scissored(&mut rpass, half_mode, false, hw, hh, draw_calls);
                     }
                     self.record_render_pass();
 
@@ -4945,12 +5769,8 @@ impl WgpuCompositor {
                             rpass.set_pipeline(
                                 self.blur_pipeline.as_ref().expect("blur_pipeline ensured"),
                             );
-                            if let Some([hx, hy, hsw, hsh]) = half_scissor {
-                                rpass.set_scissor_rect(hx, hy, hsw, hsh);
-                            }
                             rpass.set_bind_group(0, bg_h, &[off_h]);
-                            rpass.draw(0..4, 0..1);
-                            *draw_calls += 1;
+                            draw_quad_scissored(&mut rpass, half_mode, false, hw, hh, draw_calls);
                         }
                         self.record_render_pass();
                         let off_v = self.stage_post_slot(
@@ -4985,12 +5805,8 @@ impl WgpuCompositor {
                             rpass.set_pipeline(
                                 self.blur_pipeline.as_ref().expect("blur_pipeline ensured"),
                             );
-                            if let Some([hx, hy, hsw, hsh]) = half_scissor {
-                                rpass.set_scissor_rect(hx, hy, hsw, hsh);
-                            }
                             rpass.set_bind_group(0, bg_v, &[off_v]);
-                            rpass.draw(0..4, 0..1);
-                            *draw_calls += 1;
+                            draw_quad_scissored(&mut rpass, half_mode, false, hw, hh, draw_calls);
                         }
                         self.record_render_pass();
                     }
@@ -5009,10 +5825,15 @@ impl WgpuCompositor {
                         },
                     );
                     self.ensure_post_bg_linear(device, half0_key, src_key);
-                    let (load_op, clear_rect) =
-                        prepare_slot_clear(&mut mp.slot_dirty_rect, alt, scissor, out_w, out_h);
-                    let clear_pipe = clear_rect
-                        .is_some()
+                    let (load_op, clear_plan) = prepare_slot_clear_mode(
+                        &mut mp.slot_dirty_rect,
+                        alt,
+                        scissor,
+                        out_w,
+                        out_h,
+                    );
+                    let clear_pipe = clear_plan
+                        .needs_pipe()
                         .then(|| self.ensure_clear_transparent_pipeline(device));
                     let bg_c = &self.cached_post_linear_bgs[&(half0_key, src_key)];
                     {
@@ -5030,24 +5851,22 @@ impl WgpuCompositor {
                             timestamp_writes: None,
                             occlusion_query_set: None,
                         });
-                        if let (Some([cx, cy, cw, ch]), Some(pipe)) =
-                            (clear_rect, clear_pipe.as_ref())
-                        {
-                            rpass.set_scissor_rect(cx, cy, cw, ch);
-                            rpass.set_pipeline(pipe);
-                            rpass.draw(0..4, 0..1);
-                        }
+                        let had_clear =
+                            apply_clear_plan(&clear_plan, clear_pipe.as_ref(), &mut rpass);
                         rpass.set_pipeline(
                             self.bloom_composite_pipeline
                                 .as_ref()
                                 .expect("bloom_composite_pipeline ensured"),
                         );
-                        if let Some([sx, sy, sw, sh]) = scissor {
-                            rpass.set_scissor_rect(sx, sy, sw, sh);
-                        }
                         rpass.set_bind_group(0, bg_c, &[off_comp]);
-                        rpass.draw(0..4, 0..1);
-                        *draw_calls += 1;
+                        draw_quad_scissored(
+                            &mut rpass,
+                            scissor,
+                            had_clear,
+                            out_w,
+                            out_h,
+                            draw_calls,
+                        );
                     }
                     self.record_render_pass();
                     cur = alt;
@@ -5091,10 +5910,15 @@ impl WgpuCompositor {
                     let src_key = BgTexKey::PlaneTarget(cur);
                     self.ensure_displace_pipeline(device);
                     self.ensure_post_bg_linear(device, src_key, mask_key);
-                    let (load_op, clear_rect) =
-                        prepare_slot_clear(&mut mp.slot_dirty_rect, alt, scissor, out_w, out_h);
-                    let clear_pipe = clear_rect
-                        .is_some()
+                    let (load_op, clear_plan) = prepare_slot_clear_mode(
+                        &mut mp.slot_dirty_rect,
+                        alt,
+                        scissor,
+                        out_w,
+                        out_h,
+                    );
+                    let clear_pipe = clear_plan
+                        .needs_pipe()
                         .then(|| self.ensure_clear_transparent_pipeline(device));
                     let bg = &self.cached_post_linear_bgs[&(src_key, mask_key)];
                     let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -5111,23 +5935,15 @@ impl WgpuCompositor {
                         timestamp_writes: None,
                         occlusion_query_set: None,
                     });
-                    if let (Some([cx, cy, cw, ch]), Some(pipe)) = (clear_rect, clear_pipe.as_ref()) {
-                        rpass.set_scissor_rect(cx, cy, cw, ch);
-                        rpass.set_pipeline(pipe);
-                        rpass.draw(0..4, 0..1);
-                    }
+                    let had_clear = apply_clear_plan(&clear_plan, clear_pipe.as_ref(), &mut rpass);
                     rpass.set_pipeline(
                         self.displace_pipeline
                             .as_ref()
                             .expect("displace_pipeline ensured"),
                     );
-                    if let Some([sx, sy, sw, sh]) = scissor {
-                        rpass.set_scissor_rect(sx, sy, sw, sh);
-                    }
                     rpass.set_bind_group(0, bg, &[offset]);
-                    rpass.draw(0..4, 0..1);
+                    draw_quad_scissored(&mut rpass, scissor, had_clear, out_w, out_h, draw_calls);
                     drop(rpass);
-                    *draw_calls += 1;
                     self.record_render_pass();
                     cur = alt;
                 }
@@ -5141,10 +5957,15 @@ impl WgpuCompositor {
                     let src_key = BgTexKey::PlaneTarget(cur);
                     self.ensure_wave_pipeline(device);
                     self.ensure_post_bg_linear(device, src_key, src_key);
-                    let (load_op, clear_rect) =
-                        prepare_slot_clear(&mut mp.slot_dirty_rect, alt, scissor, out_w, out_h);
-                    let clear_pipe = clear_rect
-                        .is_some()
+                    let (load_op, clear_plan) = prepare_slot_clear_mode(
+                        &mut mp.slot_dirty_rect,
+                        alt,
+                        scissor,
+                        out_w,
+                        out_h,
+                    );
+                    let clear_pipe = clear_plan
+                        .needs_pipe()
                         .then(|| self.ensure_clear_transparent_pipeline(device));
                     let bg = &self.cached_post_linear_bgs[&(src_key, src_key)];
                     let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -5161,19 +5982,11 @@ impl WgpuCompositor {
                         timestamp_writes: None,
                         occlusion_query_set: None,
                     });
-                    if let (Some([cx, cy, cw, ch]), Some(pipe)) = (clear_rect, clear_pipe.as_ref()) {
-                        rpass.set_scissor_rect(cx, cy, cw, ch);
-                        rpass.set_pipeline(pipe);
-                        rpass.draw(0..4, 0..1);
-                    }
+                    let had_clear = apply_clear_plan(&clear_plan, clear_pipe.as_ref(), &mut rpass);
                     rpass.set_pipeline(self.wave_pipeline.as_ref().expect("wave_pipeline ensured"));
-                    if let Some([sx, sy, sw, sh]) = scissor {
-                        rpass.set_scissor_rect(sx, sy, sw, sh);
-                    }
                     rpass.set_bind_group(0, bg, &[offset]);
-                    rpass.draw(0..4, 0..1);
+                    draw_quad_scissored(&mut rpass, scissor, had_clear, out_w, out_h, draw_calls);
                     drop(rpass);
-                    *draw_calls += 1;
                     self.record_render_pass();
                     cur = alt;
                 }
@@ -5187,10 +6000,15 @@ impl WgpuCompositor {
                     let src_key = BgTexKey::PlaneTarget(cur);
                     self.ensure_ripple_pipeline(device);
                     self.ensure_post_bg_linear(device, src_key, src_key);
-                    let (load_op, clear_rect) =
-                        prepare_slot_clear(&mut mp.slot_dirty_rect, alt, scissor, out_w, out_h);
-                    let clear_pipe = clear_rect
-                        .is_some()
+                    let (load_op, clear_plan) = prepare_slot_clear_mode(
+                        &mut mp.slot_dirty_rect,
+                        alt,
+                        scissor,
+                        out_w,
+                        out_h,
+                    );
+                    let clear_pipe = clear_plan
+                        .needs_pipe()
                         .then(|| self.ensure_clear_transparent_pipeline(device));
                     let bg = &self.cached_post_linear_bgs[&(src_key, src_key)];
                     let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -5207,23 +6025,15 @@ impl WgpuCompositor {
                         timestamp_writes: None,
                         occlusion_query_set: None,
                     });
-                    if let (Some([cx, cy, cw, ch]), Some(pipe)) = (clear_rect, clear_pipe.as_ref()) {
-                        rpass.set_scissor_rect(cx, cy, cw, ch);
-                        rpass.set_pipeline(pipe);
-                        rpass.draw(0..4, 0..1);
-                    }
+                    let had_clear = apply_clear_plan(&clear_plan, clear_pipe.as_ref(), &mut rpass);
                     rpass.set_pipeline(
                         self.ripple_pipeline
                             .as_ref()
                             .expect("ripple_pipeline ensured"),
                     );
-                    if let Some([sx, sy, sw, sh]) = scissor {
-                        rpass.set_scissor_rect(sx, sy, sw, sh);
-                    }
                     rpass.set_bind_group(0, bg, &[offset]);
-                    rpass.draw(0..4, 0..1);
+                    draw_quad_scissored(&mut rpass, scissor, had_clear, out_w, out_h, draw_calls);
                     drop(rpass);
-                    *draw_calls += 1;
                     self.record_render_pass();
                     cur = alt;
                 }
@@ -5237,10 +6047,15 @@ impl WgpuCompositor {
                     let src_key = BgTexKey::PlaneTarget(cur);
                     self.ensure_rays_pipeline(device);
                     self.ensure_post_bg(device, src_key, src_key);
-                    let (load_op, clear_rect) =
-                        prepare_slot_clear(&mut mp.slot_dirty_rect, alt, scissor, out_w, out_h);
-                    let clear_pipe = clear_rect
-                        .is_some()
+                    let (load_op, clear_plan) = prepare_slot_clear_mode(
+                        &mut mp.slot_dirty_rect,
+                        alt,
+                        scissor,
+                        out_w,
+                        out_h,
+                    );
+                    let clear_pipe = clear_plan
+                        .needs_pipe()
                         .then(|| self.ensure_clear_transparent_pipeline(device));
                     let bg = &self.cached_post_bgs[&(src_key, src_key)];
                     let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -5257,19 +6072,11 @@ impl WgpuCompositor {
                         timestamp_writes: None,
                         occlusion_query_set: None,
                     });
-                    if let (Some([cx, cy, cw, ch]), Some(pipe)) = (clear_rect, clear_pipe.as_ref()) {
-                        rpass.set_scissor_rect(cx, cy, cw, ch);
-                        rpass.set_pipeline(pipe);
-                        rpass.draw(0..4, 0..1);
-                    }
+                    let had_clear = apply_clear_plan(&clear_plan, clear_pipe.as_ref(), &mut rpass);
                     rpass.set_pipeline(self.rays_pipeline.as_ref().expect("rays_pipeline ensured"));
-                    if let Some([sx, sy, sw, sh]) = scissor {
-                        rpass.set_scissor_rect(sx, sy, sw, sh);
-                    }
                     rpass.set_bind_group(0, bg, &[offset]);
-                    rpass.draw(0..4, 0..1);
+                    draw_quad_scissored(&mut rpass, scissor, had_clear, out_w, out_h, draw_calls);
                     drop(rpass);
-                    *draw_calls += 1;
                     self.record_render_pass();
                     cur = alt;
                 }
@@ -5313,10 +6120,15 @@ impl WgpuCompositor {
                     let src_key = BgTexKey::PlaneTarget(cur);
                     self.ensure_layer_filter_pipeline(device);
                     self.ensure_post_bg_linear(device, src_key, layer_key);
-                    let (load_op, clear_rect) =
-                        prepare_slot_clear(&mut mp.slot_dirty_rect, alt, scissor, out_w, out_h);
-                    let clear_pipe = clear_rect
-                        .is_some()
+                    let (load_op, clear_plan) = prepare_slot_clear_mode(
+                        &mut mp.slot_dirty_rect,
+                        alt,
+                        scissor,
+                        out_w,
+                        out_h,
+                    );
+                    let clear_pipe = clear_plan
+                        .needs_pipe()
                         .then(|| self.ensure_clear_transparent_pipeline(device));
                     let bg = &self.cached_post_linear_bgs[&(src_key, layer_key)];
                     let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -5333,23 +6145,15 @@ impl WgpuCompositor {
                         timestamp_writes: None,
                         occlusion_query_set: None,
                     });
-                    if let (Some([cx, cy, cw, ch]), Some(pipe)) = (clear_rect, clear_pipe.as_ref()) {
-                        rpass.set_scissor_rect(cx, cy, cw, ch);
-                        rpass.set_pipeline(pipe);
-                        rpass.draw(0..4, 0..1);
-                    }
+                    let had_clear = apply_clear_plan(&clear_plan, clear_pipe.as_ref(), &mut rpass);
                     rpass.set_pipeline(
                         self.layer_filter_pipeline
                             .as_ref()
                             .expect("layer_filter_pipeline ensured"),
                     );
-                    if let Some([sx, sy, sw, sh]) = scissor {
-                        rpass.set_scissor_rect(sx, sy, sw, sh);
-                    }
                     rpass.set_bind_group(0, bg, &[offset]);
-                    rpass.draw(0..4, 0..1);
+                    draw_quad_scissored(&mut rpass, scissor, had_clear, out_w, out_h, draw_calls);
                     drop(rpass);
-                    *draw_calls += 1;
                     self.record_render_pass();
                     cur = alt;
                 }
@@ -5368,10 +6172,15 @@ impl WgpuCompositor {
                     let src_key = BgTexKey::PlaneTarget(cur);
                     self.ensure_directional_blur_pipeline(device);
                     self.ensure_post_bg_linear(device, src_key, src_key);
-                    let (load_op, clear_rect) =
-                        prepare_slot_clear(&mut mp.slot_dirty_rect, alt, scissor, out_w, out_h);
-                    let clear_pipe = clear_rect
-                        .is_some()
+                    let (load_op, clear_plan) = prepare_slot_clear_mode(
+                        &mut mp.slot_dirty_rect,
+                        alt,
+                        scissor,
+                        out_w,
+                        out_h,
+                    );
+                    let clear_pipe = clear_plan
+                        .needs_pipe()
                         .then(|| self.ensure_clear_transparent_pipeline(device));
                     let bg = &self.cached_post_linear_bgs[&(src_key, src_key)];
                     let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -5388,23 +6197,15 @@ impl WgpuCompositor {
                         timestamp_writes: None,
                         occlusion_query_set: None,
                     });
-                    if let (Some([cx, cy, cw, ch]), Some(pipe)) = (clear_rect, clear_pipe.as_ref()) {
-                        rpass.set_scissor_rect(cx, cy, cw, ch);
-                        rpass.set_pipeline(pipe);
-                        rpass.draw(0..4, 0..1);
-                    }
+                    let had_clear = apply_clear_plan(&clear_plan, clear_pipe.as_ref(), &mut rpass);
                     rpass.set_pipeline(
                         self.directional_blur_pipeline
                             .as_ref()
                             .expect("directional_blur_pipeline ensured"),
                     );
-                    if let Some([sx, sy, sw, sh]) = scissor {
-                        rpass.set_scissor_rect(sx, sy, sw, sh);
-                    }
                     rpass.set_bind_group(0, bg, &[offset]);
-                    rpass.draw(0..4, 0..1);
+                    draw_quad_scissored(&mut rpass, scissor, had_clear, out_w, out_h, draw_calls);
                     drop(rpass);
-                    *draw_calls += 1;
                     self.record_render_pass();
                     cur = alt;
                 }
@@ -5422,36 +6223,84 @@ mod tests {
 
     #[test]
     fn prepare_slot_clear_reuses_small_dirty_rect_and_falls_back_on_first_or_large_use() {
-        let mut dirty: Vec<Option<Option<[u32; 4]>>> = Vec::new();
+        let mut dirty: Vec<SlotDirty> = Vec::new();
         let (w, h) = (1000, 1000);
 
         // First use of slot 2 in a frame must perform a full LoadOp::Clear.
-        let (op1, rect1) = prepare_slot_clear(&mut dirty, 2, Some([10, 20, 64, 64]), w, h);
+        let (op1, plan1) = prepare_slot_clear(&mut dirty, 2, Some([10, 20, 64, 64]), w, h);
         assert!(matches!(op1, wgpu::LoadOp::Clear(_)));
-        assert_eq!(rect1, None);
+        assert_eq!(plan1, ClearPlan::HardwareClear);
 
         // Second small scissored use clears ONLY the previous 64x64 dirty rect in-pass.
-        let (op2, rect2) = prepare_slot_clear(&mut dirty, 2, Some([300, 400, 80, 80]), w, h);
+        let (op2, plan2) = prepare_slot_clear(&mut dirty, 2, Some([300, 400, 80, 80]), w, h);
         assert!(matches!(op2, wgpu::LoadOp::Load));
-        assert_eq!(rect2, Some([10, 20, 64, 64]));
+        assert_eq!(plan2, ClearPlan::SingleRect([10, 20, 64, 64]));
 
         // Expanding dirty rect with a second draw widens what the next reuse clears.
         expand_slot_dirty(&mut dirty, 2, Some([350, 450, 50, 50]));
-        let (op3, rect3) = prepare_slot_clear(&mut dirty, 2, Some([100, 100, 32, 32]), w, h);
+        let (op3, plan3) = prepare_slot_clear(&mut dirty, 2, Some([100, 100, 32, 32]), w, h);
         assert!(matches!(op3, wgpu::LoadOp::Load));
-        assert_eq!(rect3, Some([300, 400, 100, 100]));
+        assert_eq!(plan3, ClearPlan::SingleRect([300, 400, 100, 100]));
 
         // Large dirty rect (>25% of viewport) falls back to hardware LoadOp::Clear.
         mark_slot_full_dirty(&mut dirty, 2);
-        let (op4, rect4) = prepare_slot_clear(&mut dirty, 2, Some([10, 10, 32, 32]), w, h);
+        let (op4, plan4) = prepare_slot_clear(&mut dirty, 2, Some([10, 10, 32, 32]), w, h);
         assert!(matches!(op4, wgpu::LoadOp::Clear(_)));
-        assert_eq!(rect4, None);
+        assert_eq!(plan4, ClearPlan::HardwareClear);
 
         // Unscissored draw always does LoadOp::Clear and marks the full texture dirty.
-        let (op5, rect5) = prepare_slot_clear(&mut dirty, 2, None, w, h);
+        let (op5, plan5) = prepare_slot_clear(&mut dirty, 2, None, w, h);
         assert!(matches!(op5, wgpu::LoadOp::Clear(_)));
-        assert_eq!(rect5, None);
-        assert_eq!(dirty[2], Some(None));
+        assert_eq!(plan5, ClearPlan::HardwareClear);
+        assert_eq!(dirty[2], SlotDirty::Full);
+    }
+
+    #[test]
+    fn prepare_slot_clear_mode_tracks_multi_rect_batches() {
+        let mut dirty: Vec<SlotDirty> = Vec::new();
+        let (w, h) = (1000, 1000);
+        let small_rects = [[10, 10, 48, 48], [500, 500, 48, 48], [900, 100, 48, 48]];
+        let small_sum: u64 = small_rects
+            .iter()
+            .map(|r| u64::from(r[2]) * u64::from(r[3]))
+            .sum();
+        let batch_small = ScissorMode::Batch {
+            union: [10, 10, 938, 538],
+            rects: &small_rects,
+            use_union_draw: false,
+            sum_area: small_sum,
+            max_rect_area: 48 * 48,
+        };
+        // First use clears full target, records Multi dirty list.
+        let (op1, plan1) = prepare_slot_clear_mode(&mut dirty, 0, batch_small, w, h);
+        assert!(matches!(op1, wgpu::LoadOp::Clear(_)));
+        assert_eq!(plan1, ClearPlan::HardwareClear);
+        assert!(matches!(dirty[0], SlotDirty::Multi(ref v) if v.len() == 3));
+
+        // Next scissored use clears ONLY those 3 tiny rects in-pass (LoadOp::Load).
+        let (op2, plan2) = prepare_slot_clear(&mut dirty, 0, Some([200, 200, 32, 32]), w, h);
+        assert!(matches!(op2, wgpu::LoadOp::Load));
+        assert_eq!(plan2, ClearPlan::MultiRects(small_rects.to_vec()));
+
+        // A multi-rect batch whose total area exceeds 25% of viewport marks SlotDirty::Full
+        // and falls back to hardware LoadOp::Clear on the next write.
+        let huge_rects = [[0, 0, 600, 500], [600, 500, 400, 500]];
+        let huge_sum: u64 = huge_rects
+            .iter()
+            .map(|r| u64::from(r[2]) * u64::from(r[3]))
+            .sum();
+        let batch_huge = ScissorMode::Batch {
+            union: [0, 0, 1000, 1000],
+            rects: &huge_rects,
+            use_union_draw: false,
+            sum_area: huge_sum,
+            max_rect_area: 600 * 500,
+        };
+        let _ = prepare_slot_clear_mode(&mut dirty, 0, batch_huge, w, h);
+        assert_eq!(dirty[0], SlotDirty::Full);
+        let (op3, plan3) = prepare_slot_clear(&mut dirty, 0, Some([10, 10, 32, 32]), w, h);
+        assert!(matches!(op3, wgpu::LoadOp::Clear(_)));
+        assert_eq!(plan3, ClearPlan::HardwareClear);
     }
 
     fn dummy_sprite(x: f32, y: f32) -> SpriteInstanceCompact {
@@ -5497,7 +6346,7 @@ mod tests {
                     composed_cm: None,
                     transform: None,
                     pivot: [80.0, 80.0],
-                    filters: Vec::new(),
+                    filters: None,
                     target: Some("[0x42]".into()),
                     origin_xy: [64.0, 64.0],
                     items: vec![PlaneDrawItem::Sprites { blend_bucket: 0, range: 1..2 }],
@@ -5527,7 +6376,7 @@ mod tests {
                     composed_cm: None,
                     transform: None,
                     pivot: [16.0, 16.0],
-                    filters: Vec::new(),
+                    filters: None,
                     target: Some("*space_overlay_target0".into()),
                     origin_xy: [0.0, 0.0],
                     items: vec![PlaneDrawItem::Sprites { blend_bucket: 1, range: 3..4 }],
@@ -5615,7 +6464,7 @@ mod tests {
                 composed_cm: None,
                 transform: None,
                 pivot: [16.0, 16.0],
-                filters: Vec::new(),
+                filters: None,
                 target: Some("*mask_target".into()),
                 origin_xy: [0.0, 0.0],
                 items: vec![PlaneDrawItem::Sprites { blend_bucket: 0, range: 0..1 }],
@@ -5699,11 +6548,11 @@ mod tests {
             composed_cm: None,
             transform: None,
             pivot: [256.0, 196.0],
-            filters: vec![AppearanceFilter {
+            filters: Some(Arc::from([AppearanceFilter {
                 filter_type: Some("alpha".into()),
                 render_source: Some("*HoloScanline 0".into()),
                 ..Default::default()
-            }],
+            }])),
             target: Some("HOLOGRAM 0".into()),
             origin_xy: [240.0, 180.0],
             items: vec![
@@ -5717,7 +6566,7 @@ mod tests {
                     composed_cm: None,
                     transform: None,
                     pivot: [16.0, 16.0],
-                    filters: Vec::new(),
+                    filters: None,
                     target: Some("*HoloScanline 0".into()),
                     origin_xy: [0.0, 0.0],
                     items: vec![PlaneDrawItem::Sprites {
@@ -5732,6 +6581,348 @@ mod tests {
         assert_eq!(
             compute_group_logical_aabb(&holo_group, &instances),
             Some([238.0, 178.0, 274.0, 214.0])
+        );
+    }
+
+    fn make_filtered_group_blend(
+        sprite_idx: u32,
+        x: f32,
+        y: f32,
+        blend: u8,
+        filters: Arc<[AppearanceFilter]>,
+    ) -> PlaneDrawItem {
+        PlaneDrawItem::Group(Box::new(PlaneGroupItem {
+            alpha: 1.0,
+            blend,
+            composed_cm: None,
+            transform: None,
+            pivot: [x + 16.0, y + 16.0],
+            filters: Some(filters),
+            target: None,
+            origin_xy: [x, y],
+            items: vec![PlaneDrawItem::Sprites {
+                blend_bucket: 0,
+                range: sprite_idx..(sprite_idx + 1),
+            }],
+        }))
+    }
+
+    fn make_filtered_group(
+        sprite_idx: u32,
+        x: f32,
+        y: f32,
+        filters: Arc<[AppearanceFilter]>,
+    ) -> PlaneDrawItem {
+        make_filtered_group_blend(sprite_idx, x, y, 0, filters)
+    }
+
+    #[test]
+    fn filters_are_translation_invariant_rejects_position_dependent_and_mask_filters() {
+        let shadow = AppearanceFilter {
+            filter_type: Some("drop_shadow".into()),
+            size: Some(2.0),
+            color: Some(crate::protocol::WireColor::Hex("#ff4400".into())),
+            ..Default::default()
+        };
+        let blur = AppearanceFilter {
+            filter_type: Some("blur".into()),
+            size: Some(1.5),
+            ..Default::default()
+        };
+        let outline = AppearanceFilter {
+            filter_type: Some("outline".into()),
+            size: Some(1.0),
+            color: Some(crate::protocol::WireColor::Hex("#ffffff".into())),
+            ..Default::default()
+        };
+        let bloom = AppearanceFilter {
+            filter_type: Some("bloom".into()),
+            size: Some(2.0),
+            ..Default::default()
+        };
+        let alpha_plain = AppearanceFilter {
+            filter_type: Some("alpha".into()),
+            ..Default::default()
+        };
+        let color_tint = AppearanceFilter {
+            filter_type: Some("color".into()),
+            color: Some(crate::protocol::WireColor::Hex("#ff8800".into())),
+            ..Default::default()
+        };
+        assert!(filters_are_translation_invariant(&[shadow]));
+        assert!(filters_are_translation_invariant(&[blur, outline, bloom]));
+        assert!(filters_are_translation_invariant(&[alpha_plain, color_tint]));
+        assert!(!filters_are_translation_invariant(&[]));
+
+        // Position-dependent filters must NEVER be batched.
+        for bad_kind in [
+            "rays",
+            "wave",
+            "ripple",
+            "angular_blur",
+            "radial_blur",
+            "motion_blur",
+            "displace",
+            "layer",
+        ] {
+            let f = AppearanceFilter {
+                filter_type: Some(bad_kind.into()),
+                ..Default::default()
+            };
+            assert!(
+                !filters_are_translation_invariant(&[f]),
+                "{bad_kind} must NOT be classified as translation-invariant"
+            );
+        }
+
+        // Alpha filter referencing an icon or render_source is position-dependent!
+        assert!(!filters_are_translation_invariant(&[AppearanceFilter {
+            filter_type: Some("alpha".into()),
+            icon: Some("icons/mask.dmi".into()),
+            ..Default::default()
+        }]));
+        assert!(!filters_are_translation_invariant(&[AppearanceFilter {
+            filter_type: Some("alpha".into()),
+            render_source: Some("*HoloScanline 0".into()),
+            ..Default::default()
+        }]));
+
+        // Color matrix with non-zero alpha offset turns transparent gaps opaque — never batch!
+        let mut opaque_offset = vec![crate::protocol::WireColorEntry::Num(0.0); 20];
+        opaque_offset[0] = crate::protocol::WireColorEntry::Num(1.0);
+        opaque_offset[5] = crate::protocol::WireColorEntry::Num(1.0);
+        opaque_offset[10] = crate::protocol::WireColorEntry::Num(1.0);
+        opaque_offset[15] = crate::protocol::WireColorEntry::Num(1.0);
+        opaque_offset[19] = crate::protocol::WireColorEntry::Num(0.5);
+        assert!(!filters_are_translation_invariant(&[AppearanceFilter {
+            filter_type: Some("color".into()),
+            color: Some(crate::protocol::WireColor::Matrix(opaque_offset)),
+            ..Default::default()
+        }]));
+    }
+
+    #[test]
+    fn partition_filtered_group_batches_coalesces_disjoint_and_splits_overlapping() {
+        let red_glow: Arc<[AppearanceFilter]> = Arc::from([AppearanceFilter {
+            filter_type: Some("drop_shadow".into()),
+            size: Some(2.0),
+            color: Some(crate::protocol::WireColor::Hex("#ff2200".into())),
+            ..Default::default()
+        }]);
+        let blue_glow: Arc<[AppearanceFilter]> = Arc::from([AppearanceFilter {
+            filter_type: Some("drop_shadow".into()),
+            size: Some(2.0),
+            color: Some(crate::protocol::WireColor::Hex("#0066ff".into())),
+            ..Default::default()
+        }]);
+
+        // 1) 40 scattered identical-filter bullets on 1280x800 + 1 offscreen bullet -> 1 batch of 40!
+        let mut instances = Vec::new();
+        let mut items = Vec::new();
+        for gy in 0..5 {
+            for gx in 0..8 {
+                let x = 20.0 + (gx as f32) * 150.0;
+                let y = 20.0 + (gy as f32) * 150.0;
+                let idx = instances.len() as u32;
+                instances.push(dummy_sprite(x, y));
+                items.push(make_filtered_group(idx, x, y, Arc::clone(&red_glow)));
+            }
+        }
+        // Offscreen bullet should be culled completely.
+        let off_idx = instances.len() as u32;
+        instances.push(dummy_sprite(2000.0, 2000.0));
+        items.push(make_filtered_group(
+            off_idx,
+            2000.0,
+            2000.0,
+            Arc::clone(&red_glow),
+        ));
+
+        let batches = partition_filtered_group_batches(
+            &items,
+            0,
+            items.len(),
+            &instances,
+            [1280.0, 800.0],
+            1280,
+            800,
+            None,
+        );
+        assert_eq!(batches.len(), 1, "40 disjoint bullets must pack into 1 batch");
+        assert_eq!(batches[0].item_indices.len(), 40, "offscreen bullet culled");
+
+        // 2) Two overlapping bullets must split into 2 separate batches!
+        let ov_instances = vec![dummy_sprite(100.0, 100.0), dummy_sprite(112.0, 108.0)];
+        let ov_items = vec![
+            make_filtered_group(0, 100.0, 100.0, Arc::clone(&red_glow)),
+            make_filtered_group(1, 112.0, 108.0, Arc::clone(&red_glow)),
+        ];
+        let ov_batches = partition_filtered_group_batches(
+            &ov_items,
+            0,
+            ov_items.len(),
+            &ov_instances,
+            [1280.0, 800.0],
+            1280,
+            800,
+            None,
+        );
+        assert_eq!(ov_batches.len(), 2, "overlapping groups must split");
+
+        // 3) 7x7 grid of adjacent 32x32 BLEND_ADD explosion tiles with drop_shadow(size=3):
+        //    expanded box is ~56x56 (padding ~12px each side), so stride-2 tiling fits in <= 4
+        //    batches with 100% bit-exact additive commutativity!
+        let exp_filter: Arc<[AppearanceFilter]> = Arc::from([AppearanceFilter {
+            filter_type: Some("drop_shadow".into()),
+            size: Some(3.0),
+            color: Some(crate::protocol::WireColor::Hex("#ff8800".into())),
+            ..Default::default()
+        }]);
+        let mut exp_instances = Vec::new();
+        let mut exp_add_items = Vec::new();
+        let mut exp_default_items = Vec::new();
+        for ty in 0..7 {
+            for tx in 0..7 {
+                let x = 200.0 + (tx as f32) * 32.0;
+                let y = 200.0 + (ty as f32) * 32.0;
+                let idx = exp_instances.len() as u32;
+                exp_instances.push(dummy_sprite(x, y));
+                exp_add_items.push(make_filtered_group_blend(
+                    idx,
+                    x,
+                    y,
+                    2, // BLEND_ADD
+                    Arc::clone(&exp_filter),
+                ));
+                exp_default_items.push(make_filtered_group(idx, x, y, Arc::clone(&exp_filter)));
+            }
+        }
+        let exp_add_batches = partition_filtered_group_batches(
+            &exp_add_items,
+            0,
+            exp_add_items.len(),
+            &exp_instances,
+            [1280.0, 800.0],
+            1280,
+            800,
+            None,
+        );
+        assert!(
+            exp_add_batches.len() <= 4,
+            "7x7 adjacent BLEND_ADD explosion tiles must pack into <= 4 batches, got {}",
+            exp_add_batches.len()
+        );
+        // Verify zero pairwise overlap within every batch!
+        for b in &exp_add_batches {
+            for i in 0..b.collision_rects.len() {
+                for j in (i + 1)..b.collision_rects.len() {
+                    assert!(
+                        !rects_intersect(b.collision_rects[i], b.collision_rects[j]),
+                        "rects in same batch must be strictly disjoint"
+                    );
+                }
+            }
+        }
+        // Under BLEND_DEFAULT (non-commutative src-over), strict Painter's Z-order must still
+        // reduce 49 tiles to the Mirsky optimal DAG height (19) with zero overlap in any batch!
+        let exp_def_batches = partition_filtered_group_batches(
+            &exp_default_items,
+            0,
+            exp_default_items.len(),
+            &exp_instances,
+            [1280.0, 800.0],
+            1280,
+            800,
+            None,
+        );
+        assert_eq!(
+            exp_def_batches.len(),
+            19,
+            "7x7 row-major BLEND_DEFAULT tiles must preserve exact src-over DAG order (height 19)"
+        );
+
+        // 3b) BLEND_ADD must NEVER jump across an overlapping BLEND_DEFAULT barrier!
+        let barrier_instances = vec![
+            dummy_sprite(100.0, 100.0),
+            dummy_sprite(400.0, 100.0),
+            dummy_sprite(405.0, 100.0),
+        ];
+        let barrier_items = vec![
+            make_filtered_group_blend(0, 100.0, 100.0, 2, Arc::clone(&red_glow)),
+            make_filtered_group_blend(1, 400.0, 100.0, 0, Arc::clone(&blue_glow)),
+            make_filtered_group_blend(2, 405.0, 100.0, 2, Arc::clone(&red_glow)),
+        ];
+        let barrier_batches = partition_filtered_group_batches(
+            &barrier_items,
+            0,
+            barrier_items.len(),
+            &barrier_instances,
+            [1280.0, 800.0],
+            1280,
+            800,
+            None,
+        );
+        assert_eq!(
+            barrier_batches.len(),
+            3,
+            "BLEND_ADD must not jump ahead of an overlapping BLEND_DEFAULT barrier"
+        );
+
+        // 4) Painter's Z-order invariant for interleaved filter families:
+        //    (red at 100, blue at 400, red at 405): second red overlaps later blue, so it MUST NOT
+        //    jump ahead of blue into batch 0 (must produce 3 batches preserving draw order)!
+        let z_instances = vec![
+            dummy_sprite(100.0, 100.0),
+            dummy_sprite(400.0, 100.0),
+            dummy_sprite(405.0, 100.0),
+        ];
+        let z_items = vec![
+            make_filtered_group(0, 100.0, 100.0, Arc::clone(&red_glow)),
+            make_filtered_group(1, 400.0, 100.0, Arc::clone(&blue_glow)),
+            make_filtered_group(2, 405.0, 100.0, Arc::clone(&red_glow)),
+        ];
+        let z_batches = partition_filtered_group_batches(
+            &z_items,
+            0,
+            z_items.len(),
+            &z_instances,
+            [1280.0, 800.0],
+            1280,
+            800,
+            None,
+        );
+        assert_eq!(
+            z_batches.len(),
+            3,
+            "second red overlapping intermediate blue must stay after blue"
+        );
+
+        //    Conversely, when all 3 are disjoint (red at 100, blue at 400, red at 700),
+        //    the two reds safely coalesce into 2 total batches!
+        let d_instances = vec![
+            dummy_sprite(100.0, 100.0),
+            dummy_sprite(400.0, 100.0),
+            dummy_sprite(700.0, 100.0),
+        ];
+        let d_items = vec![
+            make_filtered_group(0, 100.0, 100.0, Arc::clone(&red_glow)),
+            make_filtered_group(1, 400.0, 100.0, Arc::clone(&blue_glow)),
+            make_filtered_group(2, 700.0, 100.0, Arc::clone(&red_glow)),
+        ];
+        let d_batches = partition_filtered_group_batches(
+            &d_items,
+            0,
+            d_items.len(),
+            &d_instances,
+            [1280.0, 800.0],
+            1280,
+            800,
+            None,
+        );
+        assert_eq!(
+            d_batches.len(),
+            2,
+            "disjoint interleaved reds coalesce into 2 batches"
         );
     }
 }

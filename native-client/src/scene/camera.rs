@@ -473,17 +473,17 @@ impl CameraFollow {
                 eye_atom_present = true;
             }
             let step = if Some(atom.id) == target_eye_id {
-                view.eye_step_frac.or(atom.app.step)
+                view.eye_step_frac.or_else(|| atom.effective_step())
             } else {
-                atom.app.step
+                atom.effective_step()
             }
             .unwrap_or_default();
             if step != [0.0; 2] {
                 self.atom_steps.insert(atom.id, step);
             }
             // `app.x` / `app.y` already include `step`; subtract `step` to isolate pure visual pixel offset.
-            let vis_px = atom.app.x.unwrap_or(0.0) + atom.app.w.unwrap_or(0.0) - step[0];
-            let vis_py = atom.app.y.unwrap_or(0.0) + atom.app.z.unwrap_or(0.0) - step[1];
+            let vis_px = atom.effective_px().unwrap_or(0.0) + atom.app.w.unwrap_or(0.0) - step[0];
+            let vis_py = atom.effective_py().unwrap_or(0.0) + atom.app.z.unwrap_or(0.0) - step[1];
             let has_anim = atom.app.an.as_ref().is_some_and(|tracks| !tracks.is_empty());
             let is_eye = target_eye_id == Some(atom.id);
             if !snap && mount_id != Some(atom.id) {
@@ -928,7 +928,7 @@ impl CameraFollow {
             if let Some(eid) = v.eye_id.or(v.mob_id) {
                 if let Some(atom) = v.atoms.iter().find(|a| a.id == eid && a.loc.is_none()) {
                     let [gx, gy] = self.atom_offset(atom.id, now_ms);
-                    let step = atom.app.step.unwrap_or([0.0, 0.0]);
+                    let step = atom.effective_step().unwrap_or([0.0, 0.0]);
                     let px = ((atom.x - (self.cx - self.rx)) as f32) * tile
                         + step[0]
                         + gx
@@ -1053,6 +1053,7 @@ pub fn build_hit_test_ops_animated(
                 anchor_y: None,
                 loc_mouse: None,
                 loc_plane: None,
+                pose: None,
             };
             flatten_atom_animated(&fake_atom, &mut ops, &mut maptext, &mut seq, Some(abs), anim_ctx);
         }
@@ -1210,22 +1211,35 @@ fn compare_hit_root_ops(a: &DrawOp, b: &DrawOp, side_map: bool) -> Ordering {
 /// Returns `true` when an appearance (or any nested overlay/underlay) has a transform,
 /// animation tracks, or pixel offset exceeding ±1 tile (`> 32px`), so it must be placed
 /// in `HitTestCache::wide_atom_indices` rather than a fixed local tile bucket.
-fn app_needs_wide_hit_bucket(app: &App, acc_px: f32, acc_py: f32) -> bool {
+fn app_needs_wide_hit_bucket(
+    app: &App,
+    acc_px: f32,
+    acc_py: f32,
+    pose: Option<crate::protocol::PoseOverride>,
+) -> bool {
     if app.tr.is_some() || app.an.as_ref().is_some_and(|t| !t.is_empty()) {
         return true;
     }
-    let px = acc_px + app.x.unwrap_or(0.0) + app.w.unwrap_or(0.0);
-    let py = acc_py + app.y.unwrap_or(0.0) + app.z.unwrap_or(0.0);
+    let own_x = match pose {
+        Some(p) => p.pixel_x,
+        None => app.x,
+    };
+    let own_y = match pose {
+        Some(p) => p.pixel_y,
+        None => app.y,
+    };
+    let px = acc_px + own_x.unwrap_or(0.0) + app.w.unwrap_or(0.0);
+    let py = acc_py + own_y.unwrap_or(0.0) + app.z.unwrap_or(0.0);
     if px.abs() > 32.0 || py.abs() > 32.0 {
         return true;
     }
     if let Some(o) = &app.o {
-        if o.iter().any(|c| app_needs_wide_hit_bucket(c, px, py)) {
+        if o.iter().any(|c| app_needs_wide_hit_bucket(c, px, py, None)) {
             return true;
         }
     }
     if let Some(u) = &app.u {
-        if u.iter().any(|c| app_needs_wide_hit_bucket(c, px, py)) {
+        if u.iter().any(|c| app_needs_wide_hit_bucket(c, px, py, None)) {
             return true;
         }
     }
@@ -1389,6 +1403,7 @@ impl HitTestCache {
                     &atom.app,
                     atom.anchor_x.unwrap_or(0.0),
                     atom.anchor_y.unwrap_or(0.0),
+                    atom.pose,
                 );
             if !needs_wide {
                 let gx = atom.x - self.grid_min_x;
@@ -1453,6 +1468,7 @@ impl HitTestCache {
                     anchor_y: None,
                     loc_mouse: None,
                     loc_plane: None,
+                    pose: None,
                 };
                 if is_dynamic {
                     self.screen_dynamic_entries.push(DynamicHitEntry {
@@ -2414,6 +2430,7 @@ mod tests {
             anchor_y: None,
             loc_mouse: None,
             loc_plane: None,
+            pose: None,
         };
         let mut view = empty_view(10, 10, 2, 2);
         view.atoms.push(atom);
@@ -2518,6 +2535,7 @@ mod tests {
             anchor_y: None,
             loc_mouse: None,
             loc_plane: None,
+            pose: None,
         };
         // Previous view centered at (10,10) rx=2 ry=2 -> x=[8..12].
         // Camera moves east to (11,10) -> x=[9..13], gliding from ox=-32 (Wait: ox=+32 means old_left = left - 1 = 8).
@@ -2571,6 +2589,7 @@ mod tests {
                         anchor_y: None,
                         loc_mouse: None,
                         loc_plane: None,
+                        pose: None,
                     });
                 }
             }
@@ -2631,6 +2650,7 @@ mod tests {
                 anchor_y: None,
                 loc_mouse: None,
                 loc_plane: None,
+                pose: None,
             });
             v.atoms.push(AtomRow {
                 id: 99,
@@ -2649,6 +2669,7 @@ mod tests {
                 anchor_y: None,
                 loc_mouse: None,
                 loc_plane: None,
+                pose: None,
             });
             v
         };
@@ -2707,6 +2728,7 @@ mod tests {
                 anchor_y: None,
                 loc_mouse: None,
                 loc_plane: None,
+                pose: None,
             });
             v.atoms.push(AtomRow {
                 id: 42,
@@ -2721,6 +2743,7 @@ mod tests {
                 anchor_y: None,
                 loc_mouse: None,
                 loc_plane: None,
+                pose: None,
             });
             v
         };
@@ -2760,6 +2783,7 @@ mod tests {
                 anchor_y: None,
                 loc_mouse: None,
                 loc_plane: None,
+                pose: None,
             });
             v.atoms.push(AtomRow {
                 id: 777,
@@ -2789,6 +2813,7 @@ mod tests {
                 anchor_y: None,
                 loc_mouse: None,
                 loc_plane: None,
+                pose: None,
             });
             v
         };
@@ -2831,6 +2856,7 @@ mod tests {
             anchor_y: None,
             loc_mouse: None,
             loc_plane: None,
+            pose: None,
         };
         // Next view centered at (143, 83) rx=5 ry=5 -> x=[138..148], y=[78..88].
         // Chamber tiles (143, 86) and (144, 86) are strictly interior; departing edge is x=137.
@@ -2854,6 +2880,7 @@ mod tests {
         let row = |id, y, app| AtomRow {
             id, x: 5, y, rank: 1, name: "fixture".into(), app: Arc::new(app),
             glide: None, loc: None, anchor_x: None, anchor_y: None, loc_mouse: None, loc_plane: None,
+            pose: None,
         };
         let item = App { p: Some(-4), m: Some(2), ..Default::default() };
         view.atoms.push(row(601, 5, item.clone()));
@@ -2986,6 +3013,7 @@ mod tests {
                     anchor_y: None,
                     loc_mouse: None,
                     loc_plane: None,
+                    pose: None,
                 });
             }
         }
@@ -3033,6 +3061,7 @@ mod tests {
             anchor_y: None,
             loc_mouse: None,
             loc_plane: None,
+            pose: None,
         });
 
         // Adjacent enemy mob at (11, 10) on GAME_PLANE (-4) (inside the 256×256 light radius!).
@@ -3054,6 +3083,7 @@ mod tests {
             anchor_y: None,
             loc_mouse: None,
             loc_plane: None,
+            pose: None,
         });
 
         // Dropped floor item 2 tiles away at (8, 10) on GAME_PLANE (-4) (also inside light radius!).
@@ -3075,6 +3105,7 @@ mod tests {
             anchor_y: None,
             loc_mouse: None,
             loc_plane: None,
+            pose: None,
         });
 
         // TG/Nova plane master graph + HUD button at top-left (1,1) on HUD_PLANE (40).
@@ -3208,6 +3239,7 @@ mod tests {
                 anchor_y: None,
                 loc_mouse: None,
                 loc_plane: None,
+                pose: None,
             });
             v.atoms.push(AtomRow {
                 id: 42,
@@ -3222,6 +3254,7 @@ mod tests {
                 anchor_y: None,
                 loc_mouse: None,
                 loc_plane: None,
+                pose: None,
             });
             v
         };
@@ -3296,6 +3329,7 @@ mod tests {
             anchor_y: None,
             loc_mouse: None,
             loc_plane: None,
+            pose: None,
         });
         // HUD button at bottom-left "1,1" -> logical (0..32, 0..32), must stay 100% pinned!
         view.screen.push(ScreenObjRow {
@@ -3392,6 +3426,7 @@ mod tests {
             anchor_y: None,
             loc_mouse: None,
             loc_plane: None,
+            pose: None,
         });
 
         // Target mob on GAME_PLANE (-4).
@@ -3414,6 +3449,7 @@ mod tests {
             anchor_y: None,
             loc_mouse: None,
             loc_plane: None,
+            pose: None,
         });
 
         // Lavaland `/area` carrying ash-storm & emberfall overlays with `m: Some(0)` on higher
@@ -3462,6 +3498,7 @@ mod tests {
             anchor_y: None,
             loc_mouse: None,
             loc_plane: None,
+            pose: None,
         });
 
         let mut cam = CameraFollow::default();
@@ -3551,6 +3588,7 @@ mod tests {
             anchor_y: None,
             loc_mouse: None,
             loc_plane: None,
+            pose: None,
         });
         view.atoms.push(AtomRow {
             id: 20,
@@ -3582,6 +3620,7 @@ mod tests {
             anchor_y: None,
             loc_mouse: None,
             loc_plane: None,
+            pose: None,
         });
         view.screen.push(ScreenObjRow {
             id: 30,
@@ -3670,6 +3709,7 @@ mod tests {
                 anchor_y: None,
                 loc_mouse: None,
                 loc_plane: None,
+                pose: None,
             });
             v
         };
@@ -3749,6 +3789,7 @@ mod tests {
             anchor_y: None,
             loc_mouse: None,
             loc_plane: None,
+            pose: None,
         };
         v.atoms.push(row(2));
         let mut camera = CameraFollow::new(true);
@@ -3794,6 +3835,7 @@ mod tests {
                 anchor_y: None,
                 loc_mouse: None,
                 loc_plane: None,
+                pose: None,
             });
             v
         };
@@ -3847,6 +3889,7 @@ mod tests {
             anchor_y: None,
             loc_mouse: None,
             loc_plane: None,
+            pose: None,
         });
         // Southern closed airlock at (10, 10), CLOSED_DOOR_LAYER=3.1.
         view.atoms.push(AtomRow {
@@ -3867,6 +3910,7 @@ mod tests {
             anchor_y: None,
             loc_mouse: None,
             loc_plane: None,
+            pose: None,
         });
 
         let mut cam = CameraFollow::default();
@@ -3934,6 +3978,7 @@ mod tests {
             anchor_y: None,
             loc_mouse: None,
             loc_plane: None,
+            pose: None,
         });
         stepped_view.atoms.push(view.atoms[1].clone());
         cache.set_map_format(Some(crate::scene::SIDE_MAP));
@@ -3970,6 +4015,7 @@ mod tests {
                 anchor_y: None,
                 loc_mouse: None,
                 loc_plane: None,
+                pose: None,
             });
             v.atoms.push(AtomRow {
                 id: 50,
@@ -3988,6 +4034,7 @@ mod tests {
                 anchor_y: None,
                 loc_mouse: None,
                 loc_plane: None,
+                pose: None,
             });
             v.atoms.push(AtomRow {
                 id: 60,
@@ -4002,6 +4049,7 @@ mod tests {
                 anchor_y: None,
                 loc_mouse: None,
                 loc_plane: None,
+                pose: None,
             });
             v
         };
@@ -4065,6 +4113,7 @@ mod tests {
             anchor_y: None,
             loc_mouse: None,
             loc_plane: None,
+            pose: None,
         });
         view.atoms.push(AtomRow {
             id: 802,
@@ -4085,6 +4134,7 @@ mod tests {
             anchor_y: None,
             loc_mouse: None,
             loc_plane: None,
+            pose: None,
         });
         // Tile (12, 10) vs (12, 11): static southern wall/door (rank=0 -> static_ops, layer=3.1)
         // must beat northern stepped mob (rank=2 -> dynamic_entries, layer=4.0, step_y=-16).
@@ -4106,6 +4156,7 @@ mod tests {
             anchor_y: None,
             loc_mouse: None,
             loc_plane: None,
+            pose: None,
         });
         view.atoms.push(AtomRow {
             id: 804,
@@ -4127,6 +4178,7 @@ mod tests {
             anchor_y: None,
             loc_mouse: None,
             loc_plane: None,
+            pose: None,
         });
 
         let mut cam = CameraFollow::new(false);
@@ -4201,6 +4253,7 @@ mod tests {
             anchor_y: None,
             loc_mouse: None,
             loc_plane: None,
+            pose: None,
         };
         let mut v1 = empty_view(10, 10, 1, 1);
         v1.atoms = vec![
@@ -4220,6 +4273,7 @@ mod tests {
                 anchor_y: None,
                 loc_mouse: None,
                 loc_plane: None,
+                pose: None,
             },
         ];
         v1.eye_id = Some(100);
@@ -4243,6 +4297,7 @@ mod tests {
                 anchor_y: None,
                 loc_mouse: None,
                 loc_plane: None,
+                pose: None,
             },
         ];
         v2.eye_id = Some(100);
@@ -4301,6 +4356,7 @@ mod tests {
             anchor_y: None,
             loc_mouse: None,
             loc_plane: None,
+            pose: None,
         });
 
         let mut cam = CameraFollow::new(false);
@@ -4392,6 +4448,7 @@ mod tests {
                     anchor_y: None,
                     loc_mouse: None,
                     loc_plane: None,
+                    pose: None,
                 });
                 next_id += 1;
             }
@@ -4415,6 +4472,7 @@ mod tests {
             anchor_y: None,
             loc_mouse: None,
             loc_plane: None,
+            pose: None,
         });
         // Far-shifted pixel_x atom (wide bucket) anchored at (48, 50) shifted +128px onto (52, 50).
         view.atoms.push(AtomRow {
@@ -4436,6 +4494,7 @@ mod tests {
             anchor_y: None,
             loc_mouse: None,
             loc_plane: None,
+            pose: None,
         });
         // HUD screen element at bottom-left tile (1, 1).
         view.screen.push(ScreenObjRow {
@@ -4538,6 +4597,7 @@ mod tests {
                     }),
                     glide: None, loc: None, anchor_x: None, anchor_y: None,
                     loc_mouse: None, loc_plane: None,
+                    pose: None,
                 };
                 if visible_eye {
                     v.atoms.push(AtomRow {
@@ -4588,6 +4648,7 @@ mod tests {
                 anchor_y: None,
                 loc_mouse: None,
                 loc_plane: None,
+                pose: None,
             });
             v
         };
@@ -4651,6 +4712,7 @@ mod tests {
             anchor_y: None,
             loc_mouse: None,
             loc_plane: None,
+            pose: None,
         });
         view.atoms.push(AtomRow {
             id: 200,
@@ -4684,6 +4746,7 @@ mod tests {
             anchor_y: None,
             loc_mouse: None,
             loc_plane: None,
+            pose: None,
         });
         view.atoms.push(AtomRow {
             id: 300,
@@ -4705,6 +4768,7 @@ mod tests {
             anchor_y: None,
             loc_mouse: None,
             loc_plane: None,
+            pose: None,
         });
 
         let floor_sheet = Arc::new(DecodedSpriteSheet {

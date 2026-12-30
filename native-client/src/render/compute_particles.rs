@@ -177,11 +177,11 @@ pub fn extract_emitters_from_view(
         };
         let [gx, gy] = camera.atom_offset(atom.id, now_ms);
         let base_x = ((atom.x - (camera.cx - camera.rx)) as f32 + 0.5) * tile
-            + atom.app.x.unwrap_or(0.0)
+            + atom.effective_px().unwrap_or(0.0)
             + gx
             - cam.x.get();
         let base_y = ((atom.y - (camera.cy - camera.ry)) as f32 + 0.5) * tile
-            + atom.app.y.unwrap_or(0.0)
+            + atom.effective_py().unwrap_or(0.0)
             + gy
             - cam.y.get();
 

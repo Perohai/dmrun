@@ -482,12 +482,29 @@ pub fn dmi_state_duration_sec(sheet: &DecodedSpriteSheet, state_name: &str) -> O
     Some((total_ds * 0.1).max(0.05))
 }
 
-fn json_to_anim_value(v: &Value) -> AnimValue {
+fn json_to_anim_value_for_key(key: &str, v: &Value) -> AnimValue {
     match v {
         Value::Null => AnimValue::Null,
         Value::Number(n) => AnimValue::Num(n.as_f64().unwrap_or(0.0) as f32),
-        Value::String(s) => AnimValue::Str(s.clone()),
+        Value::String(s) => {
+            if key == "c" {
+                if let Some(rgba) = parse_hex_color(s) {
+                    return AnimValue::Rgba(rgba);
+                }
+            }
+            AnimValue::Str(s.clone())
+        }
         Value::Array(arr) => {
+            if key == "tr" && arr.len() == 6 {
+                return AnimValue::Affine([
+                    arr[0].as_f64().unwrap_or(0.0) as f32,
+                    arr[1].as_f64().unwrap_or(0.0) as f32,
+                    arr[2].as_f64().unwrap_or(0.0) as f32,
+                    arr[3].as_f64().unwrap_or(0.0) as f32,
+                    arr[4].as_f64().unwrap_or(0.0) as f32,
+                    arr[5].as_f64().unwrap_or(0.0) as f32,
+                ]);
+            }
             let mut out = Vec::with_capacity(arr.len());
             for item in arr {
                 out.push(item.as_f64().unwrap_or(0.0) as f32);
@@ -512,8 +529,8 @@ pub fn protocol_tracks_to_core(tracks: &[AnimTrack]) -> Vec<CoreAnimTrack> {
                         if let Some(key) = arr[0].as_str() {
                             changes.push((
                                 key.to_string(),
-                                json_to_anim_value(&arr[1]),
-                                json_to_anim_value(&arr[2]),
+                                json_to_anim_value_for_key(key, &arr[1]),
+                                json_to_anim_value_for_key(key, &arr[2]),
                             ));
                         }
                     }
@@ -595,11 +612,22 @@ fn cached_filter_core_tracks(filter: &AppearanceFilter) -> Option<std::borrow::C
 /// Pre-parses `CoreAnimTrack`s once into `app.cached_an` (`OnceLock<Arc<[CoreAnimTrack]>>`)
 /// so steady-state 60–240 Hz frames do zero `serde_json::Value` parsing or `Vec` allocations.
 pub fn sample_app_at(app: &App, world_time: f64) -> Option<SampledAnim> {
+    sample_app_at_with_base(app, world_time, app.x.unwrap_or(0.0), app.y.unwrap_or(0.0))
+}
+
+/// Sample an `App`'s `an` (and optional `as` slice) at `world_time` using explicit `(base_x, base_y)`
+/// pixel offsets (from `AtomRow::effective_px`/`effective_py` when a `PoseOverride` is present).
+pub fn sample_app_at_with_base(
+    app: &App,
+    world_time: f64,
+    base_x: f32,
+    base_y: f32,
+) -> Option<SampledAnim> {
     let core_tracks = cached_app_core_tracks(app)?;
     let slice = cached_app_core_slice(app);
     let base_offsets = AnimBaseOffsets {
-        x: app.x.unwrap_or(0.0),
-        y: app.y.unwrap_or(0.0),
+        x: base_x,
+        y: base_y,
         w: app.w.unwrap_or(0.0),
         z: app.z.unwrap_or(0.0),
     };
@@ -613,9 +641,28 @@ pub fn sample_core_tracks_for_app(
     app: &App,
     world_time: f64,
 ) -> Option<SampledAnim> {
+    sample_core_tracks_for_app_with_base(
+        tracks,
+        slice,
+        app,
+        world_time,
+        app.x.unwrap_or(0.0),
+        app.y.unwrap_or(0.0),
+    )
+}
+
+/// Sample pre-converted `CoreAnimTrack`s with explicit `(base_x, base_y)` baseline pixel offsets.
+pub fn sample_core_tracks_for_app_with_base(
+    tracks: &[CoreAnimTrack],
+    slice: Option<CoreAnimSlice>,
+    app: &App,
+    world_time: f64,
+    base_x: f32,
+    base_y: f32,
+) -> Option<SampledAnim> {
     let base_offsets = AnimBaseOffsets {
-        x: app.x.unwrap_or(0.0),
-        y: app.y.unwrap_or(0.0),
+        x: base_x,
+        y: base_y,
         w: app.w.unwrap_or(0.0),
         z: app.z.unwrap_or(0.0),
     };
@@ -674,6 +721,14 @@ pub fn sample_filter_at(filter: &AppearanceFilter, world_time: f64) -> Appearanc
         _ => {}
     }
     match raw.get("c") {
+        Some(AnimValue::Rgba(c)) => {
+            let hex = if c[3] < 255 {
+                format!("#{:02x}{:02x}{:02x}{:02x}", c[0], c[1], c[2], c[3])
+            } else {
+                format!("#{:02x}{:02x}{:02x}", c[0], c[1], c[2])
+            };
+            out.color = Some(WireColor::Hex(hex));
+        }
         Some(AnimValue::Str(s)) => out.color = Some(WireColor::Hex(s.clone())),
         Some(AnimValue::Vec(vals)) => {
             out.color = Some(WireColor::Matrix(
@@ -682,10 +737,14 @@ pub fn sample_filter_at(filter: &AppearanceFilter, world_time: f64) -> Appearanc
         }
         _ => {}
     }
-    if let Some(AnimValue::Vec(vals)) = raw.get("tr") {
-        if vals.len() == 6 {
+    match raw.get("tr") {
+        Some(AnimValue::Affine(m)) => {
+            out.transform = Some(*m);
+        }
+        Some(AnimValue::Vec(vals)) if vals.len() == 6 => {
             out.transform = Some([vals[0], vals[1], vals[2], vals[3], vals[4], vals[5]]);
         }
+        _ => {}
     }
     if let Some(AnimValue::Num(a)) = raw.get("a") {
         let a_byte = a.round().clamp(0.0, 255.0) as u8;
@@ -1086,6 +1145,14 @@ mod tests {
         let ptr1 = cached_app_core_tracks(&app).unwrap().as_ptr();
         let ptr2 = cached_app_core_tracks(&app).unwrap().as_ptr();
         assert_eq!(ptr1, ptr2, "repeated sampling must reuse cached CoreAnimTrack slice");
+
+        // Cloning an already-sampled App must preserve the parsed Arc<[CoreAnimTrack]> (zero re-parse!).
+        let sampled_clone = app.clone();
+        let ptr_cloned = cached_app_core_tracks(&sampled_clone).unwrap().as_ptr();
+        assert_eq!(
+            ptr1, ptr_cloned,
+            "cloning an App must preserve CachedCoreTracks Arc without resetting OnceLock"
+        );
 
         // Replacing `an` via struct-update (`..app`) after sampling must NOT serve stale tracks!
         let replaced = App {

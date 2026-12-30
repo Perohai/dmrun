@@ -1,5 +1,6 @@
 use crate::protocol::types::{
-    AnimTrack, App, AtomRow, OrderRun, PoseDelta, ScreenObjRow, json_as_i64, json_as_u64,
+    AnimTrack, App, AtomRow, OrderRun, PoseDelta, PoseOverride, ScreenObjRow, json_as_i64,
+    json_as_u64,
 };
 use serde_json::Value;
 use std::collections::HashMap;
@@ -96,13 +97,17 @@ impl DecodedView {
         let mut unpatched = None;
         if let (Some(id), Some(step)) = (self.eye_id.or(self.mob_id), self.eye_step_frac) {
             if let Some((idx, row)) = self.atoms.iter_mut().enumerate().find(|(_, a)| a.id == id) {
-                let old = row.app.step.unwrap_or_default();
+                let old = row.effective_step().unwrap_or_default();
                 if old != step {
                     unpatched = Some((idx, row.clone()));
-                    let app = Arc::make_mut(&mut row.app);
-                    app.x = Some(app.x.unwrap_or_default() + (step[0] - old[0]));
-                    app.y = Some(app.y.unwrap_or_default() + (step[1] - old[1]));
-                    app.step = Some(step);
+                    let next_x = row.effective_px().unwrap_or_default() + (step[0] - old[0]);
+                    let next_y = row.effective_py().unwrap_or_default() + (step[1] - old[1]);
+                    row.pose = Some(PoseOverride {
+                        dir: row.effective_dir(),
+                        pixel_x: Some(next_x),
+                        pixel_y: Some(next_y),
+                        step: Some(step),
+                    });
                 }
             }
         }
@@ -737,6 +742,7 @@ impl ViewAppearances {
             anchor_y,
             loc_mouse,
             loc_plane,
+            pose: None,
         })
     }
 
@@ -1294,18 +1300,19 @@ fn apply_poses_in_place(
     let apply_one = |row: &mut AtomRow, p: PoseDelta| {
         let pose = dmrun_client_core::view_delta::apply_pose_delta(
             dmrun_client_core::Pose {
-                pixel_x: row.app.x,
-                pixel_y: row.app.y,
-                step: row.app.step,
+                pixel_x: row.effective_px(),
+                pixel_y: row.effective_py(),
+                step: row.effective_step(),
                 ..Default::default()
             },
             p,
         );
-        let app = Arc::make_mut(&mut row.app);
-        app.d = Some(pose.dir);
-        app.step = pose.step;
-        app.x = pose.pixel_x;
-        app.y = pose.pixel_y;
+        row.pose = Some(PoseOverride {
+            dir: Some(pose.dir),
+            pixel_x: pose.pixel_x,
+            pixel_y: pose.pixel_y,
+            step: pose.step,
+        });
         row.x = pose.x;
         row.y = pose.y;
         row.glide = pose.glide;
@@ -1529,6 +1536,7 @@ mod tests {
             anchor_y: None,
             loc_mouse: None,
             loc_plane: None,
+            pose: None,
         };
         let initial = vec![
             mk_atom(1, 1, 1, "a"),
@@ -1575,10 +1583,15 @@ mod tests {
                 sy: -2.0,
             },
         ];
+        let app_before = Arc::clone(&fast[2].app);
         let posed = apply_poses(fast, &poses);
-        assert_eq!((posed[2].x, posed[2].y, posed[2].app.d), (7, 8, Some(4)));
+        assert!(
+            Arc::ptr_eq(&app_before, &posed[2].app),
+            "apply_poses must not clone shared Arc<App>"
+        );
+        assert_eq!((posed[2].x, posed[2].y, posed[2].effective_dir()), (7, 8, Some(4)));
         assert_eq!(posed[2].glide, Some(12.0));
-        assert_eq!(posed[2].app.step, Some([4.0, -2.0]));
+        assert_eq!(posed[2].effective_step(), Some([4.0, -2.0]));
     }
 
     #[test]
@@ -1612,7 +1625,7 @@ mod tests {
         let v2 = state.decode_view_json(&d1).expect("delta 1");
         let ids2: Vec<u64> = v2.atoms.iter().map(|a| a.id).collect();
         assert_eq!(ids2, vec![2, 3, 4]);
-        assert_eq!((v2.atoms[1].x, v2.atoms[1].app.d), (13, Some(4)));
+        assert_eq!((v2.atoms[1].x, v2.atoms[1].effective_dir()), (13, Some(4)));
         assert!(state.scratch_indices.capacity() > 0);
         assert!(state.scratch_atom_pool.capacity() > 0);
         let idx_cap = state.scratch_indices.capacity();
@@ -1631,7 +1644,7 @@ mod tests {
         let ids3: Vec<u64> = v3.atoms.iter().map(|a| a.id).collect();
         assert_eq!(ids3, vec![4, 2, 3]);
         assert_eq!(v3.atoms[2].x, 14);
-        assert_eq!(v3.atoms[2].app.step, Some([2.0, -1.0]));
+        assert_eq!(v3.atoms[2].effective_step(), Some([2.0, -1.0]));
         assert_eq!(state.scratch_indices.capacity(), idx_cap);
     }
 
