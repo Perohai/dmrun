@@ -61,7 +61,19 @@ pub struct LspServer {
     overlays: HashMap<PathBuf, String>,
     index: Option<WorkspaceIndex>,
     published_diag_paths: HashSet<PathBuf>,
+    last_published_diags: HashMap<PathBuf, Value>,
+    last_saved_hashes: HashMap<PathBuf, u64>,
+    bg_reindex_rx: Option<std::sync::mpsc::Receiver<(WorkspaceIndex, Option<PathBuf>)>>,
     shutdown_requested: bool,
+}
+
+fn hash_text_fnv(text: &str) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in text.as_bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
 }
 
 impl LspServer {
@@ -88,13 +100,44 @@ impl LspServer {
             overlays: HashMap::new(),
             index: None,
             published_diag_paths: HashSet::new(),
+            last_published_diags: HashMap::new(),
+            last_saved_hashes: HashMap::new(),
+            bg_reindex_rx: None,
             shutdown_requested: false,
         }
+    }
+
+    fn poll_bg_reindex<W: Write>(&mut self, writer: &mut W) -> Result<()> {
+        let mut latest: Option<(WorkspaceIndex, Option<PathBuf>)> = None;
+        let mut disconnected = false;
+        if let Some(rx) = &self.bg_reindex_rx {
+            loop {
+                match rx.try_recv() {
+                    Ok(item) => latest = Some(item),
+                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if disconnected || latest.is_some() {
+            if disconnected {
+                self.bg_reindex_rx = None;
+            }
+            if let Some((idx, focus)) = latest {
+                self.index = Some(idx);
+                self.publish_diagnostics(writer, focus.as_deref())?;
+            }
+        }
+        Ok(())
     }
 
     /// Run the LSP message loop until `exit` or EOF. Returns the process exit code.
     pub fn run<R: BufRead, W: Write>(&mut self, reader: &mut R, writer: &mut W) -> Result<i32> {
         while let Some(msg) = read_message(reader)? {
+            self.poll_bg_reindex(writer)?;
             let method = msg.get("method").and_then(Value::as_str);
             let id = msg.get("id").cloned();
             let params = msg.get("params").cloned().unwrap_or(Value::Null);
@@ -419,6 +462,9 @@ impl LspServer {
         }
 
         let disk_matches = std::fs::read_to_string(&path).ok().as_deref() == Some(text);
+        self.last_saved_hashes
+            .entry(path.clone())
+            .or_insert_with(|| hash_text_fnv(text));
         self.overlays.insert(path.clone(), text.to_owned());
 
         let small_ws = self.index.as_ref().is_none_or(|i| i.stats.files <= 200);
@@ -468,6 +514,7 @@ impl LspServer {
             }
         }
         self.overlays.insert(path.clone(), text);
+        self.last_saved_hashes.remove(&path);
         // On small workspaces (<200 files), reindex immediately for live diagnostics;
         // on large SS13 codebases (10k+ files), serve completion/signatureHelp/hover/tokens
         // directly from `self.overlays` in <5ms and defer full workspace re-parse to `didSave`.
@@ -489,10 +536,44 @@ impl LspServer {
         let Some(path) = uri_to_path(uri) else {
             return Ok(());
         };
-        if let Some(text) = params.get("text").and_then(Value::as_str) {
+        let saved_text = if let Some(text) = params.get("text").and_then(Value::as_str) {
             self.overlays.insert(path.clone(), text.to_owned());
+            Some(text.to_owned())
         } else {
             self.overlays.remove(&path);
+            std::fs::read_to_string(&path).ok()
+        };
+        let new_hash = saved_text.as_deref().map(hash_text_fnv);
+        if self.index.is_some()
+            && new_hash.is_some()
+            && self.last_saved_hashes.get(&path) == new_hash.as_ref()
+        {
+            // Content is byte-for-byte identical to the last indexed version:
+            // skip full workspace re-parse and publish only this file's cached diagnostics (~0.1ms)!
+            self.publish_for_file(writer, &path)?;
+            return Ok(());
+        }
+        if let Some(h) = new_hash {
+            self.last_saved_hashes.insert(path.clone(), h);
+        }
+        let large_ws = self.index.as_ref().is_some_and(|i| i.stats.files > 200);
+        if large_ws {
+            // Never freeze the single-threaded LSP stdio loop for 7s on large SS13 saves:
+            // rebuild the WorkspaceIndex asynchronously on a background worker thread while
+            // hover/completion/signatureHelp/definition continue serving from overlays in <5ms!
+            if let Some(dme) = self.dme_path.clone() {
+                let defines = self.defines.clone();
+                let overlays = self.overlays.clone();
+                let focus = Some(path);
+                let (tx, rx) = std::sync::mpsc::channel();
+                self.bg_reindex_rx = Some(rx);
+                std::thread::spawn(move || {
+                    if let Ok(idx) = WorkspaceIndex::build(&dme, &defines, &overlays) {
+                        let _ = tx.send((idx, focus));
+                    }
+                });
+            }
+            return Ok(());
         }
         self.reindex(writer, Some(&path))
     }
@@ -591,7 +672,10 @@ impl LspServer {
         }
         if self.validate_icon_states {
             for (dmi_path, dmi_diags) in index.dmi_diagnostics_map() {
-                current_map.entry(dmi_path).or_default().extend(dmi_diags);
+                current_map
+                    .entry(dmi_path.clone())
+                    .or_default()
+                    .extend(dmi_diags.iter().cloned());
             }
         }
         let mut next_published = HashSet::new();
@@ -605,6 +689,7 @@ impl LspServer {
             .collect();
         cleared.sort();
         for path in cleared {
+            self.last_published_diags.remove(&path);
             if let Some(uri) = path_to_uri(&path) {
                 self.send_notification(
                     writer,
@@ -614,20 +699,26 @@ impl LspServer {
             }
         }
 
-        // Publish current diagnostics.
+        // Publish only changed URIs (delta diff) to avoid re-broadcasting 60+ unchanged files on every save.
         let mut focus_published = false;
         let focus_norm = focus_file.map(normalize_path);
         for (path, diags) in &current_map {
-            if focus_norm.as_deref() == Some(path.as_path()) {
+            let is_focus = focus_norm.as_deref() == Some(path.as_path());
+            if is_focus {
                 focus_published = true;
             }
             next_published.insert(path.clone());
-            if let Some(uri) = path_to_uri(path) {
-                self.send_notification(
-                    writer,
-                    "textDocument/publishDiagnostics",
-                    json!({ "uri": uri, "diagnostics": diags }),
-                )?;
+            let val = Value::Array(diags.clone());
+            let unchanged = !is_focus && self.last_published_diags.get(path) == Some(&val);
+            if !unchanged {
+                self.last_published_diags.insert(path.clone(), val);
+                if let Some(uri) = path_to_uri(path) {
+                    self.send_notification(
+                        writer,
+                        "textDocument/publishDiagnostics",
+                        json!({ "uri": uri, "diagnostics": diags }),
+                    )?;
+                }
             }
         }
 

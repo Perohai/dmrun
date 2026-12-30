@@ -1147,6 +1147,7 @@ fn is_run_value_flag(flag: &str) -> bool {
     matches!(
         flag,
         "--config"
+            | "--admin-token"
             | "--bind"
             | "--http"
             | "--ws"
@@ -1185,6 +1186,69 @@ fn is_run_value_flag(flag: &str) -> bool {
             | "--max-runtime-errors"
             | "--map"
     )
+}
+
+fn validate_run_cli_flags(args: &[String]) -> anyhow::Result<()> {
+    let mut i = 2;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "-D" {
+            i += 2;
+            continue;
+        }
+        if arg.starts_with("-D") {
+            i += 1;
+            continue;
+        }
+        if arg.starts_with("--") {
+            let (name, has_eq) = match arg.split_once('=') {
+                Some((k, _)) => (k, true),
+                None => (arg, false),
+            };
+            if is_run_value_flag(name) {
+                i += if has_eq { 1 } else { 2 };
+                continue;
+            }
+            let is_known_bool = matches!(
+                name,
+                "--headless"
+                    | "--fast"
+                    | "--fast-init"
+                    | "--no-fast-init"
+                    | "--lenient"
+                    | "--no-lenient"
+                    | "--hot-reload"
+                    | "--no-hot-reload"
+                    | "--hot-reload-reboot-on-new-vars"
+                    | "--no-hot-reload-reboot-on-new-vars"
+                    | "--allow-parse-errors"
+                    | "--allow-snapshot-fallback"
+                    | "--behind-proxy"
+                    | "--no-localhost-trust"
+                    | "--no-cache"
+                    | "--no-hub"
+                    | "--hub"
+                    | "--trusted"
+                    | "--start-paused"
+                    | "--watch"
+                    | "--vm"
+                    | "--gc-verify"
+                    | "--dump-tasks"
+                    | "--quiet"
+                    | "--json"
+                    | "--exact"
+                    | "--replay-verify"
+                    | "--help"
+                    | "--version"
+            );
+            anyhow::ensure!(
+                is_known_bool,
+                "unrecognized flag '{name}' for `dmrun run` (run `dmrun run --help` for supported options)"
+            );
+        }
+        i += 1;
+    }
+    Ok(())
 }
 
 fn parse_cli_flag_list(args: &[String], flag: &str) -> anyhow::Result<Vec<String>> {
@@ -2373,6 +2437,10 @@ pub fn cli_main() -> anyhow::Result<()> {
         println!("{}", usage(Some(&args[1])));
         return Ok(());
     }
+    if args.get(1).is_some_and(|arg| arg == "--version" || arg == "-V") {
+        println!("dmrun {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
     let flag = |name: &str, default: u16| -> u16 {
         args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).and_then(|v| v.parse().ok()).unwrap_or(default)
     };
@@ -2417,6 +2485,10 @@ pub fn cli_main() -> anyhow::Result<()> {
             Ok(())
         }
         (Some("run"), _) => {
+            validate_run_cli_flags(&args)?;
+            if let Some(admin_tok) = parse_cli_flag_str(&args, "--admin-token")? {
+                std::env::set_var("DMRUN_ADMIN_TOKEN", admin_tok);
+            }
             if let Some(inspect_path) = parse_cli_flag_str(&args, "--replay-inspect")? {
                 println!("{}", replay::inspect_file_json(Path::new(&inspect_path))?);
                 return Ok(());

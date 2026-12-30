@@ -127,14 +127,17 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
             return undefined;
           }
           try {
-            const items = await activeClient.completion(
+            const list = await activeClient.completionList(
               document.uri.toString(),
               position.line,
               position.character,
               contextArg.triggerCharacter,
               token
             );
-            return items.map(toVsCodeCompletionItem);
+            const mapped = list.items.map(toVsCodeCompletionItem);
+            return typeof vscode.CompletionList === "function"
+              ? new vscode.CompletionList(mapped, list.isIncomplete)
+              : mapped;
           } catch (err) {
             logError("completion", err);
             return undefined;

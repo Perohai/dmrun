@@ -415,7 +415,9 @@ fn is_powered_indoor_area(area: &str, index: Option<&ProjectIndexSnapshot>) -> b
         || a.contains("holodeck")
         || a.contains("space")
         || a.contains("unpowered")
-        || a.contains("ruin"))
+        || a.contains("ruin")
+        || path_is_or_under(&a, "/area/station/engineering/supermatter/engine")
+        || path_is_or_under(&a, "/area/station/science/ordnance"))
 }
 
 fn is_airtight_barrier_obj(path: &str) -> bool {

@@ -246,6 +246,7 @@ impl Drop for ManagedDapSession {
 pub struct McpServer {
     config: McpConfig,
     workspace_cache: Option<CachedWorkspace>,
+    last_active_defines: Option<(PathBuf, Vec<(String, String)>)>,
     engine_source: Option<EngineSourceIndex>,
     engine_source_checked: bool,
     dap: Option<ManagedDapSession>,
@@ -256,6 +257,7 @@ impl McpServer {
         Self {
             config,
             workspace_cache: None,
+            last_active_defines: None,
             engine_source: None,
             engine_source_checked: false,
             dap: None,
@@ -560,12 +562,17 @@ impl McpServer {
 
         let explicit_defines = args.get("defines").and_then(Value::as_array);
         // When a caller omits `defines` on a follow-up semantic query for the same `.dme`
-        // (e.g. after calling `dm_workspace_info(defines: ["UNIT_TESTS"])`), preserve the
-        // active cached defines instead of silently dropping back to defaults!
+        // (e.g. after calling `dm_workspace_info(defines: ["UNIT_TESTS"])` or `dm_rename(dry_run=false)`),
+        // preserve the active defines instead of silently dropping back to defaults!
         if explicit_defines.is_none() && args.get("auto_detect_defines").is_none() {
             if let Some(ref cached) = self.workspace_cache {
                 if cached.dme_path == dme_path {
                     return Ok((dme_path, cached.defines.clone()));
+                }
+            }
+            if let Some((ref last_dme, ref last_defs)) = self.last_active_defines {
+                if *last_dme == dme_path {
+                    return Ok((dme_path, last_defs.clone()));
                 }
             }
         }
@@ -627,6 +634,7 @@ impl McpServer {
         if !hit {
             let index = WorkspaceIndex::build(&dme_path, &defines, &HashMap::new())?;
             let file_stamps = collect_workspace_stamps(&dme_path, &index.included_files);
+            self.last_active_defines = Some((dme_path.clone(), defines.clone()));
             self.workspace_cache = Some(CachedWorkspace {
                 dme_path,
                 defines,
@@ -853,6 +861,7 @@ impl McpServer {
                             + 1;
                         items.push(json!({
                             "source": "dmrun-dmi",
+                            "code": d.get("code").and_then(Value::as_str).unwrap_or("unknown-icon-state"),
                             "file": rel,
                             "line": line,
                             "column": col,
@@ -2437,9 +2446,9 @@ impl McpServer {
         let stdout = out_handle.join().unwrap_or_default();
         let stderr = err_handle.join().unwrap_or_default();
         let mut seen_errs = std::collections::HashSet::new();
-        let runtime_errors: Vec<String> = stdout
+        let runtime_errors: Vec<String> = stderr
             .lines()
-            .chain(stderr.lines())
+            .chain(stdout.lines())
             .filter_map(|l| {
                 let trimmed = l.trim();
                 let low = trimmed.to_ascii_lowercase();
@@ -2451,13 +2460,22 @@ impl McpServer {
                 if !is_err {
                     return None;
                 }
-                // Deduplicate identical messages echoed to both `[world.log]` stdout and stderr.
+                // Deduplicate identical messages echoed to both `[world.log]` stdout and stderr
+                // (e.g. `runtime error: X` vs `runtime error at file.dm:56: X`), preferring the
+                // location-annotated line when both appear.
                 let canonical = trimmed
                     .strip_prefix("[world.log]")
                     .unwrap_or(trimmed)
                     .trim()
                     .to_owned();
-                if seen_errs.insert(canonical.clone()) {
+                let dedup_key = if let Some(rest) = canonical.strip_prefix("runtime error at ") {
+                    rest.split_once(": ")
+                        .map(|(_, msg)| format!("runtime error: {msg}"))
+                        .unwrap_or_else(|| canonical.clone())
+                } else {
+                    canonical.clone()
+                };
+                if seen_errs.insert(dedup_key) {
                     Some(canonical)
                 } else {
                     None
@@ -3923,7 +3941,10 @@ pub fn tool_definitions() -> Value {
                     "tgm": { "type": "boolean", "description": "Write TGM format (default true) for action='create'." },
                     "overwrite": { "type": "boolean", "description": "Overwrite existing map for action='create'." },
                     "sha256": { "type": "string", "description": "Map sha256 from read_region (required for action='save')." },
-                    "edits": { "type": "array", "description": "Array of tile edit objects ({x, y, z, turf?, area?, stack?, objects?, key?}) for action='save'." },
+                    "edits": {
+                        "type": "array",
+                        "description": "Array of tile edit objects ({x, y, z, turf?, area?, objects?: [{path?, dir?, source_index?}], stack?: [{path, kind?, vars?: [[key, value]]}], key?}) for action='save'. Use `stack` when setting custom vars on placed objects."
+                    },
                     "prune_unused_keys": { "type": "boolean" },
                     "workspace": { "type": "string" }
                 }
@@ -3963,7 +3984,7 @@ pub fn tool_definitions() -> Value {
                     "action": { "type": "string", "enum": ["list", "inspect", "render"], "default": "list" },
                     "path": { "type": "string", "description": "Workspace-relative GAGS JSON path (for inspect/render)." },
                     "type_path": { "type": "string", "description": "Optional DM type path (either /datum/greyscale_config/... or an item type with greyscale_config / greyscale_config_worn) to auto-resolve JSON, inherited icon_file, and default colors." },
-                    "slot": { "type": "string", "enum": ["default", "worn", "inhand_left", "inhand_right", "belt"], "description": "Optional GAGS config slot when resolving an item type_path (auto-falls back across slots if omitted)." },
+                    "slot": { "type": "string", "description": "Optional GAGS config slot when resolving an item type_path (e.g. 'default', 'worn', 'inhand_left', 'inhand_right', 'belt', 'worn_digi', 'worn_muzzled'; auto-falls back across standard slots if omitted)." },
                     "icon_state": { "type": "string", "description": "Optional icon_state to render (for action='render')." },
                     "icon_path": { "type": "string", "description": "Optional explicit .dmi icon path override (for action='render')." },
                     "colors": { "type": "array", "items": { "type": "string" }, "description": "Hex palette colors for action='render', e.g. ['#cc2222', '#222222']." },
@@ -4042,7 +4063,10 @@ pub fn tool_definitions() -> Value {
                     "skip_new": { "type": "boolean" },
                     "ticks": { "type": "integer", "default": 1, "description": "Ticks to step for action='step'." },
                     "wait": { "type": "boolean", "description": "For action='step': wait until step_budget reaches 0 before returning post-step tick_count (defaults to true when ticks <= 100)." },
-                    "edits": { "type": "array", "description": "Live tile edits for patch_tiles." },
+                    "edits": {
+                        "type": "array",
+                        "description": "Live tile patch entries for action='patch_tiles': each item MUST be {x, y, z, stack: [{kind: 'obj'|'mob'|'turf'|'area', path: '/...', vars?: [[k, v]]}]} (exact format returned by capture_tiles)."
+                    },
                     "strip_runtime_noise": { "type": "boolean", "default": true },
                     "name": { "type": "string", "description": "Checkpoint name for snapshot_save/snapshot_restore." },
                     "control_action": { "type": "string", "description": "Sub-action for map_control (e.g. teleport, ghost, possess)." },

@@ -75,6 +75,7 @@ pub(crate) struct LiveVar {
 
 /// Ordered prefab entry inside a live tile patch or capture stack.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct LivePrefab {
     #[serde(default)]
     pub kind: String,
@@ -85,11 +86,11 @@ pub(crate) struct LivePrefab {
 
 /// Complete tile stack (`[...objs/mobs, turf, area]`) for two-way live map sync.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct LiveTilePatch {
     pub x: i32,
     pub y: i32,
     pub z: i32,
-    #[serde(default)]
     pub stack: Vec<LivePrefab>,
 }
 

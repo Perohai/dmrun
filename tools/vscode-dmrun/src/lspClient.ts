@@ -530,15 +530,15 @@ export class DmrunLspClient {
     return (res as LspHover | null) ?? null;
   }
 
-  async completion(
+  async completionList(
     uri: string,
     line: number,
     character: number,
     triggerCharacter?: string,
     token?: SimpleCancelToken
-  ): Promise<LspCompletionItem[]> {
+  ): Promise<{ isIncomplete: boolean; items: LspCompletionItem[] }> {
     if (!this.isRunning) {
-      return [];
+      return { isIncomplete: false, items: [] };
     }
     this.flushPendingChanges(uri);
     const params: Record<string, unknown> = {
@@ -550,12 +550,24 @@ export class DmrunLspClient {
     }
     const res = await this.sendRequest("textDocument/completion", params, token);
     if (Array.isArray(res)) {
-      return res as LspCompletionItem[];
+      return { isIncomplete: false, items: res as LspCompletionItem[] };
     }
     if (res && typeof res === "object" && Array.isArray((res as { items?: unknown }).items)) {
-      return (res as { items: LspCompletionItem[] }).items;
+      const obj = res as { isIncomplete?: unknown; items: LspCompletionItem[] };
+      return { isIncomplete: obj.isIncomplete === true, items: obj.items };
     }
-    return [];
+    return { isIncomplete: false, items: [] };
+  }
+
+  async completion(
+    uri: string,
+    line: number,
+    character: number,
+    triggerCharacter?: string,
+    token?: SimpleCancelToken
+  ): Promise<LspCompletionItem[]> {
+    const list = await this.completionList(uri, line, character, triggerCharacter, token);
+    return list.items;
   }
 
   async documentSymbol(

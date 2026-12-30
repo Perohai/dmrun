@@ -342,6 +342,8 @@ pub struct WorkspaceIndex {
     pub proc_ranges_by_file: HashMap<PathBuf, Vec<ProcRange>>,
     pub included_files: Vec<PathBuf>,
     pub stats: IndexStats,
+    pub(crate) semantic_cache: std::sync::OnceLock<crate::checker::SemanticPrecompute>,
+    pub(crate) dmi_diag_cache: std::sync::OnceLock<BTreeMap<PathBuf, Vec<Value>>>,
 }
 
 impl WorkspaceIndex {
@@ -860,6 +862,8 @@ impl WorkspaceIndex {
             proc_ranges_by_file,
             included_files,
             stats,
+            semantic_cache: std::sync::OnceLock::new(),
+            dmi_diag_cache: std::sync::OnceLock::new(),
         })
     }
 
@@ -1082,20 +1086,21 @@ impl WorkspaceIndex {
             extract_macro_receiver_field(&all_lines, line0 as usize, byte_col)
         {
             if let Some(recv_ty) = self.resolve_receiver_type(&recv_expr, &current_type, enclosing_proc) {
-                if let Some(loc) = self.resolve_member_definition(recv_ty, &field_name) {
+                if let Some(loc) = self.resolve_member_definition(recv_ty, &field_name, false) {
                     return Some(loc);
                 }
             }
         }
 
         let ctx = analyze_cursor(line_str, col0 as usize)?;
+        let prefer_proc = cursor_ident_followed_by_open_paren(line_str, col0 as usize);
 
         match ctx {
             CursorTarget::Path { prefix, full } => {
                 // Try prefix first (if user clicked on `/obj/toy` inside `/obj/toy/mech`),
                 // then full path.
                 for candidate in [&prefix, &full] {
-                    if let Some(loc) = self.resolve_path_definition(candidate, &current_type) {
+                    if let Some(loc) = self.resolve_path_definition(candidate, &current_type, prefer_proc) {
                         return Some(loc);
                     }
                 }
@@ -1111,7 +1116,7 @@ impl WorkspaceIndex {
                     }
                     if !current_type.is_empty() {
                         if let Some(ty) = self.tree.find(&current_type) {
-                            if let Some(loc) = self.resolve_member_definition(ty, leaf) {
+                            if let Some(loc) = self.resolve_member_definition(ty, leaf, prefer_proc) {
                                 return Some(loc);
                             }
                         }
@@ -1120,8 +1125,11 @@ impl WorkspaceIndex {
                 None
             }
             CursorTarget::Member { receiver, member } => {
-                if let Some(recv_ty) = self.resolve_receiver_type(&receiver, &current_type, enclosing_proc) {
-                    if let Some(loc) = self.resolve_member_definition(recv_ty, &member) {
+                let recv_ty = self
+                    .resolve_receiver_type(&receiver, &current_type, enclosing_proc)
+                    .or_else(|| self.resolve_overlay_local_type(&text, line0 as usize, &receiver));
+                if let Some(recv_ty) = recv_ty {
+                    if let Some(loc) = self.resolve_member_definition(recv_ty, &member, prefer_proc) {
                         return Some(loc);
                     }
                 }
@@ -1151,13 +1159,13 @@ impl WorkspaceIndex {
                 // 3. Member proc or var on enclosing type
                 if !current_type.is_empty() {
                     if let Some(ty) = self.tree.find(&current_type) {
-                        if let Some(loc) = self.resolve_member_definition(ty, &ident) {
+                        if let Some(loc) = self.resolve_member_definition(ty, &ident, prefer_proc) {
                             return Some(loc);
                         }
                     }
                 }
                 // 4. Global proc or var on root
-                if let Some(loc) = self.resolve_member_definition(self.tree.root(), &ident) {
+                if let Some(loc) = self.resolve_member_definition(self.tree.root(), &ident, prefer_proc) {
                     return Some(loc);
                 }
                 // 5. Top-level type name (e.g. `mob`, `turf`)
@@ -1173,7 +1181,12 @@ impl WorkspaceIndex {
         }
     }
 
-    fn resolve_path_definition(&self, raw_path: &str, current_type: &str) -> Option<Value> {
+    fn resolve_path_definition(
+        &self,
+        raw_path: &str,
+        current_type: &str,
+        prefer_proc: bool,
+    ) -> Option<Value> {
         let norm = normalize_dm_path(raw_path, current_type);
         // Check explicit `/type/proc/name`, `/type/verb/name`, `/type/var/name`
         if let Some((owner, marker, name)) = split_member_path(&norm) {
@@ -1218,30 +1231,39 @@ impl WorkspaceIndex {
             } else {
                 self.tree.find(owner)?
             };
-            if let Some(loc) = self.resolve_member_definition(ty, name) {
+            if let Some(loc) = self.resolve_member_definition(ty, name, prefer_proc) {
                 return Some(loc);
             }
         }
         None
     }
 
-    fn resolve_member_definition(&self, ty: TypeRef<'_>, name: &str) -> Option<Value> {
-        if let Some(proc_ref) = ty.get_proc(name) {
-            if !proc_ref.location.is_builtins() {
-                return self.to_lsp_location(proc_ref.location, name.len());
-            }
+    fn resolve_member_definition(
+        &self,
+        ty: TypeRef<'_>,
+        name: &str,
+        prefer_proc: bool,
+    ) -> Option<Value> {
+        let lookup_proc = || {
+            ty.get_proc(name)
+                .filter(|p| !p.location.is_builtins())
+                .and_then(|p| self.to_lsp_location(p.location, name.len()))
+        };
+        let lookup_var = || {
+            ty.get_var_declaration(name)
+                .filter(|d| !d.location.is_builtins())
+                .and_then(|d| self.to_lsp_location(d.location, name.len()))
+                .or_else(|| {
+                    ty.get_value(name)
+                        .filter(|v| !v.location.is_builtins())
+                        .and_then(|v| self.to_lsp_location(v.location, name.len()))
+                })
+        };
+        if prefer_proc {
+            lookup_proc().or_else(lookup_var)
+        } else {
+            lookup_var().or_else(lookup_proc)
         }
-        if let Some(decl) = ty.get_var_declaration(name) {
-            if !decl.location.is_builtins() {
-                return self.to_lsp_location(decl.location, name.len());
-            }
-        }
-        if let Some(val) = ty.get_value(name) {
-            if !val.location.is_builtins() {
-                return self.to_lsp_location(val.location, name.len());
-            }
-        }
-        None
     }
 
     fn fallback_symbol_definition(&self, ident: &str) -> Option<Value> {
@@ -1344,7 +1366,7 @@ impl WorkspaceIndex {
             extract_macro_receiver_field(&all_lines, line0 as usize, byte_col)
         {
             if let Some(recv_ty) = self.resolve_receiver_type(&recv_expr, &current_type, enclosing_proc) {
-                if let Some(md) = self.hover_member(recv_ty, &field_name, overlays) {
+                if let Some(md) = self.hover_member(recv_ty, &field_name, false, overlays) {
                     return Some(json!({
                         "contents": { "kind": "markdown", "value": md }
                     }));
@@ -1353,11 +1375,12 @@ impl WorkspaceIndex {
         }
 
         let ctx = analyze_cursor(line_str, col0 as usize)?;
+        let prefer_proc = cursor_ident_followed_by_open_paren(line_str, col0 as usize);
 
         let markdown = match ctx {
             CursorTarget::Path { prefix, full } => self
-                .hover_path(&prefix, &current_type, overlays)
-                .or_else(|| self.hover_path(&full, &current_type, overlays))
+                .hover_path(&prefix, &current_type, prefer_proc, overlays)
+                .or_else(|| self.hover_path(&full, &current_type, prefer_proc, overlays))
                 .or_else(|| {
                     let leaf = prefix.rsplit('/').next().filter(|s| !s.is_empty())?;
                     if let Some(local) =
@@ -1368,11 +1391,14 @@ impl WorkspaceIndex {
                     (!current_type.is_empty())
                         .then(|| self.tree.find(&current_type))
                         .flatten()
-                        .and_then(|ty| self.hover_member(ty, leaf, overlays))
+                        .and_then(|ty| self.hover_member(ty, leaf, prefer_proc, overlays))
                 })?,
             CursorTarget::Member { receiver, member } => {
-                if let Some(recv_ty) = self.resolve_receiver_type(&receiver, &current_type, enclosing_proc) {
-                    if let Some(md) = self.hover_member(recv_ty, &member, overlays) {
+                let recv_ty = self
+                    .resolve_receiver_type(&receiver, &current_type, enclosing_proc)
+                    .or_else(|| self.resolve_overlay_local_type(&text, line0 as usize, &receiver));
+                if let Some(recv_ty) = recv_ty {
+                    if let Some(md) = self.hover_member(recv_ty, &member, prefer_proc, overlays) {
                         md
                     } else if let Some(m) = self.macros.get(&member) {
                         self.format_macro_hover_at(m, line_str, byte_col, overlays)
@@ -1393,10 +1419,10 @@ impl WorkspaceIndex {
                 } else if let Some(md) = (!current_type.is_empty())
                     .then(|| self.tree.find(&current_type))
                     .flatten()
-                    .and_then(|ty| self.hover_member(ty, &ident, overlays))
+                    .and_then(|ty| self.hover_member(ty, &ident, prefer_proc, overlays))
                 {
                     md
-                } else if let Some(md) = self.hover_member(self.tree.root(), &ident, overlays) {
+                } else if let Some(md) = self.hover_member(self.tree.root(), &ident, prefer_proc, overlays) {
                     md
                 } else if let Some(ty) = self.tree.find(&format!("/{ident}")) {
                     self.format_type_hover(ty, overlays)
@@ -1418,6 +1444,7 @@ impl WorkspaceIndex {
         &self,
         raw_path: &str,
         current_type: &str,
+        prefer_proc: bool,
         overlays: &HashMap<PathBuf, String>,
     ) -> Option<String> {
         let norm = normalize_dm_path(raw_path, current_type);
@@ -1442,7 +1469,7 @@ impl WorkspaceIndex {
             } else {
                 self.tree.find(owner)?
             };
-            return self.hover_member(ty, name, overlays);
+            return self.hover_member(ty, name, prefer_proc, overlays);
         }
         None
     }
@@ -1451,12 +1478,20 @@ impl WorkspaceIndex {
         &self,
         ty: TypeRef<'_>,
         name: &str,
+        prefer_proc: bool,
         overlays: &HashMap<PathBuf, String>,
     ) -> Option<String> {
-        if let Some(proc_ref) = ty.get_proc(name) {
-            return Some(self.format_proc_hover(proc_ref, overlays));
+        if prefer_proc {
+            if let Some(proc_ref) = ty.get_proc(name) {
+                return Some(self.format_proc_hover(proc_ref, overlays));
+            }
+            self.hover_var(ty, name, overlays)
+        } else {
+            if let Some(v) = self.hover_var(ty, name, overlays) {
+                return Some(v);
+            }
+            ty.get_proc(name).map(|p| self.format_proc_hover(p, overlays))
         }
-        self.hover_var(ty, name, overlays)
     }
 
     fn hover_var(
@@ -2763,6 +2798,18 @@ pub(crate) fn is_ident_byte(b: u8) -> bool {
 
 pub(crate) fn is_path_byte(b: u8) -> bool {
     is_ident_byte(b) || b == b'/'
+}
+
+pub(crate) fn cursor_ident_followed_by_open_paren(line: &str, col_utf16_or_char: usize) -> bool {
+    let bytes = line.as_bytes();
+    let mut pos = char_col_to_byte(line, col_utf16_or_char).min(bytes.len());
+    while pos < bytes.len() && is_ident_byte(bytes[pos]) {
+        pos += 1;
+    }
+    while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+        pos += 1;
+    }
+    pos < bytes.len() && bytes[pos] == b'('
 }
 
 pub(crate) fn char_col_to_byte(line: &str, col_utf16_or_char: usize) -> usize {

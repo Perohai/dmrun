@@ -476,7 +476,7 @@ fn eval_layer_group(
                         .map(str::to_owned)
                         .or_else(|| ref_type.map(str::to_owned)),
                     blend_mode: blend_str.to_owned(),
-                    applied_color: sub_colors.first().cloned(),
+                    applied_color: (!sub_colors.is_empty()).then(|| sub_colors.join(", ")),
                     found,
                 });
                 if let Some(pixels) = rendered_ref {

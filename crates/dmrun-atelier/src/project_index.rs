@@ -354,28 +354,37 @@ pub fn resolve_gags_for_typepath_slot(
         return Some((norm, json_rel, icon_rel, Vec::new(), None));
     }
 
-    // Resolve `greyscale_config` (or requested/fallback slot such as `greyscale_config_worn`).
-    let candidate_vars: &[&str] = match slot.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
-        Some("worn") => &["greyscale_config_worn"],
-        Some("inhand_left") => &["greyscale_config_inhand_left"],
-        Some("inhand_right") => &["greyscale_config_inhand_right"],
-        Some("belt") => &["greyscale_config_belt"],
-        Some("default") => &["greyscale_config"],
-        _ => &[
-            "greyscale_config",
-            "greyscale_config_worn",
-            "greyscale_config_inhand_left",
-            "greyscale_config_inhand_right",
-            "greyscale_config_belt",
+    // Resolve `greyscale_config` (or requested/fallback slot such as `greyscale_config_worn`
+    // or modular slots like `worn_digi`, `worn_muzzled`).
+    let slot_norm = slot
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    let candidate_vars: Vec<String> = match slot_norm.as_deref() {
+        Some("default") => vec!["greyscale_config".to_owned()],
+        Some(custom) => {
+            let var_name = if custom.starts_with("greyscale_config_") {
+                custom.to_owned()
+            } else {
+                format!("greyscale_config_{custom}")
+            };
+            vec![var_name]
+        }
+        None => vec![
+            "greyscale_config".to_owned(),
+            "greyscale_config_worn".to_owned(),
+            "greyscale_config_inhand_left".to_owned(),
+            "greyscale_config_inhand_right".to_owned(),
+            "greyscale_config_belt".to_owned(),
         ],
     };
-    let cfg_type = candidate_vars.iter().find_map(|var_name| {
+    let (matched_var, cfg_type) = candidate_vars.iter().find_map(|var_name| {
         let v = ty.get_value(var_name)?;
-        match v.constant.as_ref()? {
+        let cfg = match v.constant.as_ref()? {
             dm::constants::Constant::Prefab(pop) => Some(format!("/{}", pop.path.join("/"))),
             dm::constants::Constant::String(s) if s.starts_with('/') => Some(s.as_str().to_owned()),
             _ => None,
-        }
+        }?;
+        Some((var_name.as_str(), cfg))
     })?;
     let (json_rel, icon_rel) = resolve_gags_config_typepath(workspace_root, &cfg_type)?;
     let default_colors = ty
@@ -406,8 +415,17 @@ pub fn resolve_gags_for_typepath_slot(
             _ => None,
         })
     };
-    let default_icon_state = extract_state("post_init_icon_state")
-        .or_else(|| extract_state("icon_state"));
+    let default_icon_state = if matched_var.contains("worn") {
+        extract_state("worn_icon_state")
+            .or_else(|| extract_state("post_init_icon_state"))
+            .or_else(|| extract_state("icon_state"))
+    } else if matched_var.contains("inhand") {
+        extract_state("inhand_icon_state")
+            .or_else(|| extract_state("post_init_icon_state"))
+            .or_else(|| extract_state("icon_state"))
+    } else {
+        extract_state("post_init_icon_state").or_else(|| extract_state("icon_state"))
+    };
     let fallback_icon = icon_rel.or_else(|| {
         ty.get_value("icon").and_then(|v| {
             extract_resource_or_string(

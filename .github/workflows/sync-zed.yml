@@ -1,0 +1,130 @@
+name: Sync Zed Extension Repository
+
+on:
+  workflow_run:
+    workflows: ['Release VS Code Extension & DMRun LSP']
+    types: [completed]
+  push:
+    branches: ['main']
+    paths:
+      - 'tools/zed-dmrun/**'
+  workflow_dispatch:
+    inputs:
+      update_extensions_pr:
+        description: 'Also update sernseek/extensions fork branch (add-dmrun-extension or bump PR)'
+        required: false
+        default: true
+        type: boolean
+      extensions_branch:
+        description: 'Target branch in sernseek/extensions fork to update (default: add-dmrun-extension)'
+        required: false
+        default: 'add-dmrun-extension'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sync-zed-dmrun
+  cancel-in-progress: false
+
+jobs:
+  sync-zed:
+    name: Mirror tools/zed-dmrun to sernseek/zed-dmrun
+    if: ${{ github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success' }}
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout dmrun
+        uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - name: Check ZED_SYNC_TOKEN secret
+        id: token_check
+        env:
+          ZED_SYNC_TOKEN: ${{ secrets.ZED_SYNC_TOKEN }}
+        run: |
+          if [[ -z "${ZED_SYNC_TOKEN}" ]]; then
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::ZED_SYNC_TOKEN secret is not configured; skipping automated mirror push to sernseek/zed-dmrun. Add a fine-grained PAT with Contents (Read & Write) on sernseek/zed-dmrun (and optionally sernseek/extensions) as ZED_SYNC_TOKEN to enable automatic sync."
+          else
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Validate tools/zed-dmrun manifest & Cargo check
+        run: |
+          set -euo pipefail
+          ZED_VER="$(python3 -c 'import tomllib; print(tomllib.load(open("tools/zed-dmrun/extension.toml","rb"))["version"])')"
+          CARGO_VER="$(python3 -c 'import tomllib; print(tomllib.load(open("tools/zed-dmrun/Cargo.toml","rb"))["package"]["version"])')"
+          if [[ "${ZED_VER}" != "${CARGO_VER}" ]]; then
+            echo "::error::Version mismatch: extension.toml=${ZED_VER} vs Cargo.toml=${CARGO_VER}"
+            exit 1
+          fi
+          echo "Validated zed-dmrun version: ${ZED_VER}"
+          echo "version=${ZED_VER}" >> "$GITHUB_ENV"
+
+      - name: Mirror tools/zed-dmrun to sernseek/zed-dmrun
+        id: mirror
+        if: steps.token_check.outputs.configured == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.ZED_SYNC_TOKEN }}
+        run: |
+          set -euo pipefail
+          STAGE="${RUNNER_TEMP}/zed-dmrun"
+          rm -rf "${STAGE}"
+          git clone "https://x-access-token:${GH_TOKEN}@github.com/sernseek/zed-dmrun.git" "${STAGE}"
+          rsync -a --delete --exclude='.git' --exclude='target' tools/zed-dmrun/ "${STAGE}/"
+          cd "${STAGE}"
+          git config user.name "dmrun-bot"
+          git config user.email "bot@dmrun.org"
+          if [[ -n "$(git status --porcelain)" ]]; then
+            git add -A
+            git commit -m "chore: sync zed-dmrun v${version} from sernseek/dmrun@${GITHUB_SHA::7}"
+            git push origin main
+            echo "pushed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "sernseek/zed-dmrun is already up to date at v${version}."
+            echo "pushed=false" >> "$GITHUB_OUTPUT"
+          fi
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Update sernseek/extensions submodule pointer (optional)
+        if: steps.token_check.outputs.configured == 'true' && (github.event_name != 'workflow_dispatch' || inputs.update_extensions_pr == true)
+        env:
+          GH_TOKEN: ${{ secrets.ZED_SYNC_TOKEN }}
+          TARGET_SHA: ${{ steps.mirror.outputs.sha }}
+          EXT_BRANCH: ${{ inputs.extensions_branch || 'add-dmrun-extension' }}
+        run: |
+          set -euo pipefail
+          EXT_STAGE="${RUNNER_TEMP}/extensions"
+          rm -rf "${EXT_STAGE}"
+          if ! git clone --branch "${EXT_BRANCH}" --single-branch "https://x-access-token:${GH_TOKEN}@github.com/sernseek/extensions.git" "${EXT_STAGE}" 2>/dev/null; then
+            echo "::notice::Branch '${EXT_BRANCH}' not found on sernseek/extensions (or token lacks access); skipping extensions fork update."
+            exit 0
+          fi
+          cd "${EXT_STAGE}"
+          git config user.name "dmrun-bot"
+          git config user.email "bot@dmrun.org"
+          CUR_SHA="$(git ls-tree HEAD extensions/dmrun | awk '{print $3}')"
+          python3 - "${version}" <<'PY'
+          import re, sys
+          ver = sys.argv[1]
+          p = "extensions.toml"
+          txt = open(p, "r", encoding="utf-8").read()
+          updated, n = re.subn(
+              r'(\[dmrun\]\nsubmodule = "extensions/dmrun"\nversion = ")[^"]+(")',
+              rf'\g<1>{ver}\g<2>',
+              txt,
+              count=1,
+          )
+          if n == 1:
+              open(p, "w", encoding="utf-8").write(updated)
+          PY
+          git update-index --cacheinfo "160000,${TARGET_SHA},extensions/dmrun"
+          git add extensions.toml
+          if [[ "${CUR_SHA}" != "${TARGET_SHA}" ]] || ! git diff --cached --quiet; then
+            git commit -m "Update dmrun extension to ${version}"
+            git push origin "${EXT_BRANCH}"
+            echo "Updated sernseek/extensions (${EXT_BRANCH}) to dmrun v${version} (${TARGET_SHA})."
+          else
+            echo "sernseek/extensions (${EXT_BRANCH}) already points to v${version} (${TARGET_SHA})."
+          fi

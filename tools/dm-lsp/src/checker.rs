@@ -58,7 +58,7 @@ pub struct CheckDiagnostic {
 }
 
 #[derive(Debug, Default, Clone, Copy)]
-struct ProcContracts {
+pub(crate) struct ProcContracts {
     should_not_sleep: bool,
     should_call_parent: bool,
     allow_no_parent: bool,
@@ -67,14 +67,16 @@ struct ProcContracts {
     no_wait: bool,
 }
 
-impl WorkspaceIndex {
-    /// Run static proc-body and SpacemanDMM DreamChecker checks across all user procs
-    /// (optionally narrowed by a relative `file_filter` substring).
-    pub fn semantic_diagnostics(&self, file_filter: Option<&str>) -> Vec<CheckDiagnostic> {
-        let filter_lc = file_filter
-            .map(|s| s.trim().replace('\\', "/").to_ascii_lowercase())
-            .filter(|s| !s.is_empty());
+/// Cached workspace-wide contract, sleeping-proc, and parameter-arity tables computed once per
+/// `WorkspaceIndex` so single-file `dm_diagnostics(file=...)` and `didSave` checks run in <20ms.
+pub(crate) struct SemanticPrecompute {
+    contracts: HashMap<(FileId, u32), ProcContracts>,
+    sleeping_procs: HashMap<(String, String), String>,
+    proc_family_max: HashMap<(String, String), Option<usize>>,
+}
 
+impl WorkspaceIndex {
+    fn compute_semantic_precompute(&self) -> SemanticPrecompute {
         let contracts = self.collect_proc_contracts();
         let sleeping_procs = self.compute_sleeping_procs(&contracts);
         // O(P) precomputation: for every `(type_path, proc_name)`, compute `Option<usize>`:
@@ -109,8 +111,6 @@ impl WorkspaceIndex {
                         }
                     }
                 };
-                // Merge into self and propagate up to every ancestor that also mentions `pname`
-                // (so a base-type call respects wider overrides AND child overrides respect parent params!).
                 merge(&mut proc_family_max, (ty.path.clone(), pname.clone()), local_val);
                 if !ty.is_root() {
                     let mut cur = ty.parent_type_without_root();
@@ -123,8 +123,6 @@ impl WorkspaceIndex {
                 }
             }
         }
-        // Second quick O(P) pass: propagate ancestor max/variadic info down to child overrides
-        // (e.g. `early_process()` overriding `early_process(seconds_per_tick)` or `/atom/Click`).
         let snapshot = proc_family_max.clone();
         for ty in self.tree.iter_types() {
             if ty.is_root() {
@@ -154,6 +152,26 @@ impl WorkspaceIndex {
                 );
             }
         }
+        SemanticPrecompute {
+            contracts,
+            sleeping_procs,
+            proc_family_max,
+        }
+    }
+
+    /// Run static proc-body and SpacemanDMM DreamChecker checks across all user procs
+    /// (optionally narrowed by a relative `file_filter` substring).
+    pub fn semantic_diagnostics(&self, file_filter: Option<&str>) -> Vec<CheckDiagnostic> {
+        let filter_lc = file_filter
+            .map(|s| s.trim().replace('\\', "/").to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+
+        let pre = self
+            .semantic_cache
+            .get_or_init(|| self.compute_semantic_precompute());
+        let contracts = &pre.contracts;
+        let sleeping_procs = &pre.sleeping_procs;
+        let proc_family_max = &pre.proc_family_max;
 
         // Propagate `SHOULD_CALL_PARENT(TRUE)` and `SHOULD_NOT_OVERRIDE(TRUE)` down inheritance chains.
         let mut out: Vec<CheckDiagnostic> = Vec::new();
@@ -210,7 +228,7 @@ impl WorkspaceIndex {
                         let is_override = tp.declaration.is_none() || val_idx > 0;
                         if is_override {
                             if let Some((anc_path, anc_contract, anc_final)) =
-                                self.find_ancestor_proc_contract(ty, pname, &contracts)
+                                self.find_ancestor_proc_contract(ty, pname, contracts)
                             {
                                 if (anc_final || anc_contract.should_not_override)
                                     && !own_contract.allow_override
@@ -272,7 +290,7 @@ impl WorkspaceIndex {
                                 );
                             }
                         } else if let Some((call_loc, callee_desc)) =
-                            self.find_indirect_blocking_call(ty, pname, block, &sleeping_procs)
+                            self.find_indirect_blocking_call(ty, pname, block, sleeping_procs)
                         {
                             let loc = if call_loc.is_builtins() {
                                 pv.location
@@ -299,7 +317,7 @@ impl WorkspaceIndex {
                         proc_val: pv,
                         file_path,
                         scopes: vec![HashMap::new()],
-                        proc_family_max: &proc_family_max,
+                        proc_family_max,
                         diags: Vec::new(),
                     };
                     for param in pv.parameters.iter() {
