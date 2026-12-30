@@ -80,10 +80,12 @@ test('GPU tiers prioritize software and fallback adapters over hardware names', 
     'Microsoft Basic Render Driver', 'WARP', 'Software Renderer', 'Canvas']) {
     assert.equal(classifyGpuTier(renderer), 'software', renderer);
   }
-  for (const renderer of ['NVIDIA GeForce RTX 4070', 'Radeon RX 7800 XT', 'Intel Arc A770 Graphics', 'Intel Arc B580 Graphics']) {
+  for (const renderer of ['NVIDIA GeForce RTX 4070', 'Radeon RX 7800 XT', 'Intel Arc A770 Graphics', 'Intel Arc B580 Graphics',
+    'intel xe-hpg', 'intel xe2-hpg']) {
     assert.equal(classifyGpuTier(renderer), 'discrete', renderer);
   }
-  for (const renderer of ['ANGLE (Intel UHD Graphics 770)', 'Mesa Intel(R) Graphics', 'AMD Radeon(TM) Graphics', 'Apple M4']) {
+  for (const renderer of ['ANGLE (Intel UHD Graphics 770)', 'Mesa Intel(R) Graphics', 'AMD Radeon(TM) Graphics', 'Apple M4',
+    'intel gen-12lp', 'intel gen-11', 'intel gen-9', 'intel xe-lpg', 'intel xe2-lpg']) {
     assert.equal(classifyGpuTier(renderer), 'integrated', renderer);
   }
   assert.equal(classifyGpuTier('NVIDIA GeForce', true), 'software');
@@ -2237,6 +2239,27 @@ test('WebGPUCompositor.ensureRecordCapacity flushes staged records into retiring
   ]);
   assert.deepEqual(events[1].floats, [...m0, ...m1, ...m2]);
   assert.equal(oldBuf.destroyed, true);
+
+  // Subsequent flush reusing the same persistent color matrices skips recordBuffer upload completely,
+  // and adding a new matrix uploads only the new delta slice at the tail offset.
+  events.length = 0;
+  comp.encoder = { finish: () => ({}) };
+  assert.equal(comp.matrixRecord(m0), 0);
+  assert.equal(comp.matrixRecord(m1), 1);
+  assert.equal(comp.matrixRecord(m2), 2);
+  comp.flush();
+  assert.deepEqual(events.map(e => e.type), ['submit'], 'reused persistent color matrices must not re-upload recordBuffer');
+
+  events.length = 0;
+  comp.encoder = { finish: () => ({}) };
+  const m3 = Array.from({ length: 20 }, (_, i) => i + 301);
+  assert.equal(comp.matrixRecord(m3), 3);
+  comp.flush();
+  assert.equal(events.length, 2);
+  assert.equal(events[0].type, 'write');
+  assert.equal(events[0].offset, 60 * 4);
+  assert.deepEqual(events[0].floats, m3);
+  assert.equal(events[1].type, 'submit');
 });
 
 test('GLPlaneGraph culls alpha=0 planes, empty planes, and non-inverse empty-mask planes while preserving MASK_INVERSE and direct root fast paths (#298)', async () => {

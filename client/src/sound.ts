@@ -9,7 +9,7 @@ import type { ViewMsg } from './protocol.js';
 // channel 0. SOUND_UPDATE changes a playing sound instead of starting one.
 
 import type { TrackerVoice } from './tracker.js';
-import { decodeMidiToAudioBuffer, isMidiBytes, isMidiPath } from './midi.js';
+import { decodeMidiToAudioBuffer, isMidiBytes, isMidiPath, MIDI_DEFAULT_SAMPLE_RATE, probeMidiDuration } from './midi.js';
 import { resourceKey } from './server-path.js';
 
 export interface SoundCue {
@@ -566,9 +566,11 @@ export class SoundPlayer {
 
   /** Optional local clip cache. Only retain already received resources. */
   onResource?: (file:string, bytes:ArrayBuffer)=>void;
-  private decodeBuffer(ctx: AudioContext, file: string, data: ArrayBuffer): Promise<AudioBuffer> {
+  private async decodeBuffer(ctx: AudioContext, file: string, data: ArrayBuffer): Promise<AudioBuffer> {
     if (isMidiBytes(data) || isMidiPath(file)) {
-      return Promise.resolve().then(() => decodeMidiToAudioBuffer(ctx, data));
+      const buffer = await decodeMidiToAudioBuffer(ctx, data);
+      if (!buffer) throw new Error('Invalid or empty MIDI audio');
+      return buffer;
     }
     return ctx.decodeAudioData(data);
   }
@@ -648,6 +650,10 @@ export class SoundPlayer {
     if (!isTracker(file)) {
       const data = await this.fetchBytes(file);
       if (!data) return null;
+      if (isMidiBytes(data) || isMidiPath(file)) {
+        const seconds = probeMidiDuration(new Uint8Array(data));
+        return seconds && seconds > 0 ? { seconds, sampleRate: ctx.sampleRate || MIDI_DEFAULT_SAMPLE_RATE } : null;
+      }
       const buffer = await this.decodeBuffer(ctx, file, data);
       return { seconds: buffer.duration, sampleRate: buffer.sampleRate };
     }

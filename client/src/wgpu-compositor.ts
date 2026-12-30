@@ -124,10 +124,14 @@ export class WebGPUCompositor implements GPUBackend {
   private computeBgl: GPUBindGroupLayout;
   private spriteGroups: SpriteBindings[] = [{}, {}];
   private readonly slots: GPUTextureView[] = [];
+  private static readonly MAX_PERSISTENT_MATRIX_FLOATS = 4096 * 20;
   private recordBuffer: GPUBuffer;
   private records = new Float32Array(8192 * 40);
   private recordFloats = 0;
+  private persistentRecordFloats = 0;
+  private uploadedRecordFloats = 0;
   private matrixIds = new Map<readonly number[], number>();
+  private transientMatrixIds?: Map<readonly number[], number>;
   private compBgCache = new WeakMap<GPUTextureView, WeakMap<GPUTextureView, GPUBindGroup>>();
   private computeBgCache = new WeakMap<GPUTextureView, WeakMap<GPUTextureView, WeakMap<GPUTextureView, GPUBindGroup>>>();
   private encoderSurfaces = new Set<WGPUSurface>();
@@ -153,6 +157,7 @@ export class WebGPUCompositor implements GPUBackend {
 
   private scratchPool: WGPUSurface[] = [];
   private outlineScratchPool: WGPUSurface[] = [];
+  private uploadCanvases = new Map<string, { canvas: HTMLCanvasElement; ctx: CanvasRenderingContext2D }>();
   private uploadCanvas: HTMLCanvasElement | null = null;
   private uploadCtx: CanvasRenderingContext2D | null = null;
   private timestampQuery: GPUQuerySet | null = null;
@@ -402,10 +407,17 @@ export class WebGPUCompositor implements GPUBackend {
   private flush(): void {
     if (!this.encoder) return;
     this.endComputeBatchPass();
-    if (this.recordFloats) {
-      this.device.queue.writeBuffer(this.recordBuffer, 0, this.records, 0, this.recordFloats);
-      this.recordFloats = 0;
-      this.matrixIds.clear();
+    const uploaded = this.uploadedRecordFloats ?? 0;
+    const persistent = this.persistentRecordFloats ?? 0;
+    if (this.recordFloats > uploaded) {
+      this.device.queue.writeBuffer(
+        this.recordBuffer,
+        uploaded * 4,
+        this.records,
+        uploaded,
+        this.recordFloats - uploaded,
+      );
+      this.uploadedRecordFloats = persistent;
     }
     if (this.vertexBytes > 0) {
       this.device.queue.writeBuffer(this.vertexBuffer, 0, this.vertexStaging, 0, this.vertexBytes >> 2);
@@ -419,6 +431,15 @@ export class WebGPUCompositor implements GPUBackend {
     this.vertexBytes = 0;
     this.uniformOffset = 0;
     this.encoderSurfaces.clear();
+    this.transientMatrixIds?.clear();
+    if (persistent >= WebGPUCompositor.MAX_PERSISTENT_MATRIX_FLOATS) {
+      this.matrixIds.clear();
+      this.persistentRecordFloats = 0;
+      this.uploadedRecordFloats = 0;
+      this.recordFloats = 0;
+    } else {
+      this.recordFloats = persistent;
+    }
     while (this.pendingDestroy.length) {
       this.pendingDestroy.pop()!.destroy();
     }
@@ -453,10 +474,11 @@ export class WebGPUCompositor implements GPUBackend {
     this.records = grown;
     if (this.recordBuffer && this.records.byteLength > this.recordBuffer.size) {
       const oldBuf = this.recordBuffer;
+      const uploaded = this.uploadedRecordFloats ?? 0;
       if (this.encoder) {
         const stagedFloats = Math.min(this.recordFloats, oldBuf.size >> 2);
-        if (stagedFloats > 0) {
-          this.device.queue.writeBuffer(oldBuf, 0, this.records, 0, stagedFloats);
+        if (stagedFloats > uploaded) {
+          this.device.queue.writeBuffer(oldBuf, uploaded * 4, this.records, uploaded, stagedFloats - uploaded);
         }
         this.pendingDestroy.push(oldBuf);
       } else {
@@ -466,18 +488,29 @@ export class WebGPUCompositor implements GPUBackend {
         size: this.records.byteLength,
         usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
       });
+      this.uploadedRecordFloats = 0;
       this.spriteGroups = [{}, {}];
     }
   }
 
   private matrixRecord(matrix: readonly number[]): number {
     let index = this.matrixIds.get(matrix);
-    if (index === undefined) {
-      this.ensureRecordCapacity(20);
-      index = this.recordFloats / 20;
-      this.records.set(matrix, this.recordFloats);
-      this.recordFloats += 20;
+    if (index !== undefined) return index;
+    const transient = this.transientMatrixIds;
+    if (transient) {
+      index = transient.get(matrix);
+      if (index !== undefined) return index;
+    }
+    this.ensureRecordCapacity(20);
+    index = this.recordFloats / 20;
+    this.records.set(matrix, this.recordFloats);
+    this.recordFloats += 20;
+    const persistent = this.persistentRecordFloats ?? 0;
+    if (this.recordFloats - 20 === persistent && this.recordFloats <= WebGPUCompositor.MAX_PERSISTENT_MATRIX_FLOATS) {
+      this.persistentRecordFloats = this.recordFloats;
       this.matrixIds.set(matrix, index);
+    } else {
+      (this.transientMatrixIds ??= new Map()).set(matrix, index);
     }
     return index;
   }
@@ -635,6 +668,33 @@ export class WebGPUCompositor implements GPUBackend {
     ws.opaque = false;
   }
 
+  private getUploadCanvas(width: number, height: number): { canvas: HTMLCanvasElement; ctx: CanvasRenderingContext2D } {
+    if (width <= 256 && height <= 256) {
+      const pool = (this.uploadCanvases ??= new Map());
+      const key = `${width}x${height}`;
+      const hit = pool.get(key);
+      if (hit) return hit;
+      if (pool.size < 8) {
+        const canvas = document.createElement('canvas');
+        canvas.width = width;
+        canvas.height = height;
+        const ctx = canvas.getContext('2d', { willReadFrequently: true });
+        if (!ctx) throw new Error('2D canvas unavailable for WebGPU upload');
+        const entry = { canvas, ctx };
+        pool.set(key, entry);
+        return entry;
+      }
+    }
+    if (!this.uploadCanvas || !this.uploadCtx) {
+      this.uploadCanvas = document.createElement('canvas');
+      this.uploadCtx = this.uploadCanvas.getContext('2d', { willReadFrequently: true });
+    }
+    if (!this.uploadCtx) throw new Error('2D canvas unavailable for WebGPU upload');
+    if (this.uploadCanvas.width !== width) this.uploadCanvas.width = width;
+    if (this.uploadCanvas.height !== height) this.uploadCanvas.height = height;
+    return { canvas: this.uploadCanvas, ctx: this.uploadCtx };
+  }
+
   uploadImage(surface: GPUSurface, image: HTMLCanvasElement | HTMLImageElement, premultiply = false, origin?: readonly [number, number]): void {
     const width = image instanceof HTMLImageElement ? image.naturalWidth : image.width;
     const height = image instanceof HTMLImageElement ? image.naturalHeight : image.height;
@@ -657,19 +717,13 @@ export class WebGPUCompositor implements GPUBackend {
       ws.opaque = false;
       return;
     } catch {}
-    if (!this.uploadCanvas || !this.uploadCtx) {
-      this.uploadCanvas = document.createElement('canvas');
-      this.uploadCtx = this.uploadCanvas.getContext('2d', { willReadFrequently: true });
-    }
-    if (!this.uploadCtx) throw new Error('2D canvas unavailable for WebGPU upload');
-    if (this.uploadCanvas.width !== width) this.uploadCanvas.width = width;
-    if (this.uploadCanvas.height !== height) this.uploadCanvas.height = height;
-    this.uploadCtx.globalCompositeOperation = 'copy';
-    this.uploadCtx.drawImage(image, 0, 0);
-    this.uploadCtx.globalCompositeOperation = 'source-over';
+    const uploadTarget = this.getUploadCanvas(width, height);
+    uploadTarget.ctx.globalCompositeOperation = 'copy';
+    uploadTarget.ctx.drawImage(image, 0, 0);
+    uploadTarget.ctx.globalCompositeOperation = 'source-over';
     try {
       this.device.queue.copyExternalImageToTexture(
-        { source: this.uploadCanvas, flipY: true },
+        { source: uploadTarget.canvas, flipY: true },
         destOrigin ? { texture: ws.tex, origin: destOrigin, premultipliedAlpha: premultiply } : { texture: ws.tex, premultipliedAlpha: premultiply },
         [width, height, 1],
       );
@@ -677,7 +731,7 @@ export class WebGPUCompositor implements GPUBackend {
       ws.opaque = false;
       return;
     } catch {}
-    const rgba = this.uploadCtx.getImageData(0, 0, width, height).data;
+    const rgba = uploadTarget.ctx.getImageData(0, 0, width, height).data;
     const flipped = new Uint8Array(width * height * 4);
     const row = width * 4;
     for (let ry = 0; ry < height; ry++) {
@@ -733,19 +787,13 @@ export class WebGPUCompositor implements GPUBackend {
         return;
       } catch {}
     }
-    if (!this.uploadCanvas || !this.uploadCtx) {
-      this.uploadCanvas = document.createElement('canvas');
-      this.uploadCtx = this.uploadCanvas.getContext('2d', { willReadFrequently: true });
-    }
-    if (!this.uploadCtx) throw new Error('2D canvas unavailable for WebGPU upload');
-    if (this.uploadCanvas.width !== width) this.uploadCanvas.width = width;
-    if (this.uploadCanvas.height !== height) this.uploadCanvas.height = height;
-    this.uploadCtx.globalCompositeOperation = 'copy';
-    this.uploadCtx.drawImage(image, sx, sy, width, height, 0, 0, width, height);
-    this.uploadCtx.globalCompositeOperation = 'source-over';
+    const uploadTarget = this.getUploadCanvas(width, height);
+    uploadTarget.ctx.globalCompositeOperation = 'copy';
+    uploadTarget.ctx.drawImage(image, sx, sy, width, height, 0, 0, width, height);
+    uploadTarget.ctx.globalCompositeOperation = 'source-over';
     try {
       this.device.queue.copyExternalImageToTexture(
-        { source: this.uploadCanvas, flipY: true },
+        { source: uploadTarget.canvas, flipY: true },
         destOrigin ? { texture: ws.tex, origin: destOrigin, premultipliedAlpha: premultiply } : { texture: ws.tex, premultipliedAlpha: premultiply },
         [width, height, 1],
       );
@@ -753,7 +801,7 @@ export class WebGPUCompositor implements GPUBackend {
       ws.opaque = false;
       return;
     } catch {}
-    const rgba = this.uploadCtx.getImageData(0, 0, width, height).data;
+    const rgba = uploadTarget.ctx.getImageData(0, 0, width, height).data;
     const flipped = new Uint8Array(width * height * 4);
     const row = width * 4;
     for (let ry = 0; ry < height; ry++) {
@@ -803,9 +851,13 @@ export class WebGPUCompositor implements GPUBackend {
         });
         this.vertexStaging = new Float32Array(newBytes >> 2);
         if ((newBytes >> 1) > this.records.length) {
-          this.records = new Float32Array(newBytes >> 1);
+          const grown = new Float32Array(newBytes >> 1);
+          const persistent = this.persistentRecordFloats ?? 0;
+          if (persistent > 0) grown.set(this.records.subarray(0, persistent));
+          this.records = grown;
           this.recordBuffer.destroy();
           this.recordBuffer = this.device.createBuffer({size:this.records.byteLength, usage:GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST});
+          this.uploadedRecordFloats = 0;
         }
         this.spriteGroups = [{}, {}];
       } else {
@@ -1893,6 +1945,7 @@ export class WebGPUCompositor implements GPUBackend {
       this.fogPolarSurface = undefined;
       this.fogPolarKey = '';
     }
+    this.uploadCanvases?.clear();
     this.dummyTex.destroy();
     this.vertexBuffer.destroy();
     this.recordBuffer.destroy();

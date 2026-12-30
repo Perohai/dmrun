@@ -15,6 +15,8 @@ await build({
   loader: { '.css': 'text' },
   format: 'esm',
   target: 'es2022',
+  minify: true,
+  legalComments: 'none',
   outdir,
   tsconfig: resolve(clientDir, 'tsconfig.json'),
 });

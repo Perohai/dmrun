@@ -406,3 +406,28 @@ test('an arbitrary skin TTF invalidates fallback rasters on arrival and uses int
   assert.match(tooltipFontFaces('https://example.test'),
     /font-family:"Fixture Bitmap Mono";src:url\("https:\/\/example\.test\/play\/rsc\/fonts\/dot\.ttf"\)/);
 });
+
+test('MaptextLayer stationary frame budget defers overflow boxes and exposes hasPendingWork', t => {
+  const { layer } = fixture(t);
+  const before = maptextRevision();
+  layer.beginFrame(true, 1000, 4);
+  const results = [];
+  for (let i = 0; i < 7; i++) {
+    results.push(layer.raster({ html: `<span>Box ${i}</span>`, w: 48, h: 16 }));
+  }
+  assert.equal(results.filter(Boolean).length, 4, 'frame budget caps synchronous rasterizations to maxCount');
+  assert.equal(layer.hasPendingWork(), true, 'pending work reported while deferred boxes remain');
+  assert.equal(layer.endFrame(), true, 'endFrame returns true when boxes were deferred');
+  assert.equal(layer.hasPendingWork(), true, 'hasPendingWork stays true after endFrame until next frame drains');
+  assert.equal(maptextRevision(), before + 1, 'endFrame bumps maptext revision to trigger follow-up frame');
+
+  // Next frame finishes the remaining 3 boxes and clears hasPendingWork.
+  layer.beginFrame(true, 1000, 4);
+  const results2 = [];
+  for (let i = 0; i < 7; i++) {
+    results2.push(layer.raster({ html: `<span>Box ${i}</span>`, w: 48, h: 16 }));
+  }
+  assert.equal(results2.filter(Boolean).length, 7, 'follow-up frame finishes remaining deferred boxes');
+  assert.equal(layer.endFrame(), false);
+  assert.equal(layer.hasPendingWork(), false, 'hasPendingWork clears once all boxes are cached');
+});

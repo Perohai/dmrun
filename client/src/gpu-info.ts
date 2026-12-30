@@ -10,8 +10,8 @@ export interface GpuInfo {
 
 export function classifyGpuTier(renderer: string, fallback = false): GpuTier {
   if (fallback || /swiftshader|llvm.?pipe|softpipe|lavapipe|basic render|\bwarp\b|software|canvas|swrast|openswr|gdi generic/i.test(renderer)) return 'software';
-  if (/nvidia|geforce|\brtx|\bgtx|quadro|radeon rx|radeon pro|arc(?:\(tm\))? [ab]\d/i.test(renderer)) return 'discrete';
-  if (/intel.*(uhd|iris|hd graphics|graphics)|mesa intel|radeon\(tm\) graphics|vega \d|apple/i.test(renderer)) return 'integrated';
+  if (/nvidia|geforce|\brtx|\bgtx|quadro|radeon rx|radeon pro|arc(?:\(tm\))? [ab]\d|\bxe\d*-?hpg\b/i.test(renderer)) return 'discrete';
+  if (/intel.*(uhd|iris|hd graphics|graphics|\bgen-?(?:[789]|1[01]|12lp)\b|\bxe\d*-?lpg?\b)|mesa intel|radeon\(tm\) graphics|vega \d|apple/i.test(renderer)) return 'integrated';
   return 'unknown';
 }
 

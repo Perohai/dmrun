@@ -167,6 +167,7 @@ type CachedStableSprite = {
   cachePlane?: number;
 };
 interface PlaneDynamicSpriteSlot {
+  opIndex: number;
   op: DrawOp;
   sprite: GPUSprite;
   animated: boolean;
@@ -197,6 +198,11 @@ type PlaneCacheSegment =
 interface CachedPlaneSprites {
   scene: ReturnType<Game['indexScene']>;
   view: ViewMsg | null;
+  layoutRev: number;
+  ops: readonly DrawOp[];
+  cameraDependent: boolean;
+  canvasW: number;
+  canvasH: number;
   textures: GLTextures;
   opsLen: number;
   os: boolean;
@@ -390,6 +396,7 @@ class Game extends InGameShellController {
           this.clock = { wt, at: refNow };
         }
       }
+      this.requestDraw();
     }
   }
   private peekAnimClock(now: number): number {
@@ -639,6 +646,10 @@ class Game extends InGameShellController {
   private lastAutoHoverAt = -Infinity;
   private performanceMeterActive = false;
   private lastDustTick = -1;
+  private rafPending = false;
+  private idleWakeTimer?: ReturnType<typeof setTimeout>;
+  private pulseActiveUntil = -Infinity;
+  private sceneHasLoadingIcons = false;
   private gpuSlowStreak = 0;
   private gpuFastStreak = 0;
   private gpuAdaptiveFast = false;
@@ -1085,7 +1096,7 @@ class Game extends InGameShellController {
     const observeToolbar = new ResizeObserver(() => this.fitWindows());
     observeToolbar.observe($('side-head'));
     observeToolbar.observe($('side-tabs'));
-    requestAnimationFrame(this.draw);
+    this.requestDraw();
   }
 
   private applySettings(settings: PlayerSettings) {
@@ -1136,12 +1147,14 @@ class Game extends InGameShellController {
     this.setDragGhostEnabled(settings.display.dragGhost !== false);
     this.updateListener(this.view ?? undefined, performance.now());
     if (rescale) this.fitCanvas();
+    this.requestDraw();
   }
 
   protected fontsReady = () => {
     // The maptext revision redraws the scene even when there is no new view.
     this.hoverGeometryChanged = true;
     this.syncTooltipFonts();
+    this.requestDraw();
   };
 
   async loadSkin(rev = 0) {
@@ -1297,6 +1310,11 @@ class Game extends InGameShellController {
     this.followCameraOffset = [0,0];
     this.phaseRelay = undefined;
     this.feedback.clearPulses();
+    this.pulseActiveUntil = -Infinity;
+    if (this.idleWakeTimer !== undefined) {
+      clearTimeout(this.idleWakeTimer);
+      this.idleWakeTimer = undefined;
+    }
     this.clock = this.lastAnimationSample = null;
     this.animEnd = this.structuralAnimationEnd = -Infinity;
     this.mapFormat = this.presentedSurfaces = this.gpuLayout = undefined;
@@ -1430,6 +1448,7 @@ class Game extends InGameShellController {
               m.sightTurfOpaque !== previous.sightTurfOpaque || m.sightFlags !== previous.sightFlags) this.lastPipelineOps = null;
           this.view = m;
           this.noteAppliedMovement(previous, m, delta);
+          this.requestDraw();
           break;
         }
         const step = previous ? Math.max(Math.abs(m.cx - previous.cx), Math.abs(m.cy - previous.cy)) : 0;
@@ -1466,6 +1485,7 @@ class Game extends InGameShellController {
         }
         if (m.clientAnim?.length) this.animEnd = Math.max(this.animEnd, appearanceEnd({ an: m.clientAnim }));
         this.layoutDirty = true;
+        this.requestDraw();
         break;
       }
       case 'msg':
@@ -1475,6 +1495,7 @@ class Game extends InGameShellController {
         invalidateSprites(m.paths, m.rev);
         this.sounds.invalidate(m.paths);
         this.nextDmiFrameAt = -Infinity;
+        this.requestDraw();
         // Atlas identity and per-resource revisions invalidate the affected
         // frame, plane and mask entries. Unrelated loads keep the current layout.
         break;
@@ -1517,6 +1538,7 @@ class Game extends InGameShellController {
           this.replayAnimWtSync = m.wt * 100;
           this.nextDmiFrameAt = -Infinity;
         }
+        this.requestDraw();
         break;
       case 'map_format': {
         const changed = this.mapFormat !== m.format;
@@ -1524,6 +1546,7 @@ class Game extends InGameShellController {
         if (changed && this.view) {
           this.layoutDirty = true;
           this.lastPipelineOps = null;
+          this.requestDraw();
         }
         break;
       }
@@ -1536,6 +1559,7 @@ class Game extends InGameShellController {
         this.updateFlicks(now, this.peekAnimClock(now));
         this.nextDmiFrameAt = -Infinity;
         if (this.view) this.layoutDirty = true;
+        this.requestDraw();
         break;
       }
       case 'measure':
@@ -1543,6 +1567,7 @@ class Game extends InGameShellController {
         break;
       case 'skin':
         this.installSkin(m.skin);
+        this.requestDraw();
         break;
       case 'world_cache_scope':
       case 'cache_scope':
@@ -1551,6 +1576,7 @@ class Game extends InGameShellController {
             this.surfaceMemory.clear();
             this.presentedSurfaces = undefined;
             this.lastPipelineOps = null;
+            this.requestDraw();
           }
           this.cacheScope = m.id;
         }
@@ -1618,6 +1644,7 @@ class Game extends InGameShellController {
         break;
       case 'winset': {
         this.winset(m.control, parseWinsetParams(m.params));
+        this.requestDraw();
         break;
       }
       case 'winclone':
@@ -1715,6 +1742,7 @@ class Game extends InGameShellController {
           if (changed) {
             if (needsSubMapLayout && this.view) this.layout(this.view, burstNow);
             else this.lastPipelineOps = null;
+            this.requestDraw();
           }
         }
       } else if (/^\.reconnect(?:\s|$)/i.test(line)) {
@@ -1931,6 +1959,7 @@ class Game extends InGameShellController {
     this.layoutOverlays();
     this.canvasRect = null;
     this.hoverGeometryChanged = true;
+    this.requestDraw();
   }
 
   private getCanvasRect(): DOMRect {
@@ -3221,10 +3250,13 @@ class Game extends InGameShellController {
     const sl = screenLoc(mx, my);
     if (!double && this.settings.display.clickRipples && this.ws?.readyState === WebSocket.OPEN) {
       const [wx, wy] = this.viewOrigin();
-      this.feedback.pulse(performance.now(), () => {
+      const pulseNow = performance.now();
+      this.pulseActiveUntil = Math.max(this.pulseActiveUntil, pulseNow + 250);
+      this.feedback.pulse(pulseNow, () => {
         const [x, y] = this.viewOrigin();
         return this.feedbackPosition(h.op.screen ? mx : mx + wx - x, h.op.screen ? my : my + wy - y);
       });
+      this.requestDraw();
     }
     const vis = h.vx !== undefined && h.vy !== undefined ? { vx: h.vx + 1, vy: h.vy + 1 } : {};
     this.send({ t: 'click', id: h.id, ix: h.ix + 1, iy: h.iy + 1, ...vis, button, shift: ev.shiftKey, ctrl: ev.ctrlKey, alt: ev.altKey, sl, double });
@@ -3409,7 +3441,10 @@ class Game extends InGameShellController {
     this.input = new GameInput({
       onWalk: active => walk.setAttribute('aria-pressed', String(active)),
       stage: $('stage'), macros: this.macros,
-      move: dir => this.send({ t: 'move', dir, seq: this.nextMoveSeq() }), tickLag: () => this.view?.tl,
+      move: dir => {
+        this.requestDraw();
+        this.send({ t: 'move', dir, seq: this.nextMoveSeq() });
+      }, tickLag: () => this.view?.tl,
       tickPhase: () => this.clock?.at,
       runMacro: (command, key) => {
         if (key === 'Escape' && this.macros.has('ESCAPE') && $('game').dataset.panel !== 'map' && innerWidth <= 900) {
@@ -3423,6 +3458,7 @@ class Game extends InGameShellController {
         if (!e.altKey && !e.shiftKey && (this.macros.has(e.code) || this.macros.has('ANY'))) return false;
         if (e.code === 'F3') this.devtools.toggleTelemetry();
         else this.toggleInspector();
+        this.requestDraw();
         return true;
       },
     });
@@ -3616,6 +3652,7 @@ class Game extends InGameShellController {
       this.hoverPoint = e;
       if (previous?.clientX === e.clientX && previous.clientY === e.clientY) return;
       this.hoverPending = true;
+      this.requestDraw();
     });
     this.canvas.addEventListener('mouseleave', () => {
       if (this.hovered) this.send({ t: 'mouse_exited', id: this.hovered, ix: 16, iy: 16 });
@@ -3648,10 +3685,22 @@ class Game extends InGameShellController {
       this.performanceMeter.reset();
       this.devtools.movement?.hold(performance.now(), 0);
       setPerformanceSample();
-      if (!document.hidden) return;
+      if (!document.hidden) {
+        this.requestDraw();
+        return;
+      }
       this.feedback.clearPulses();
       this.cancelMousePress(false);
     });
+    window.addEventListener('focus', () => {
+      if (!this.rafPending && this.view) this.requestDraw();
+    });
+    window.addEventListener('keydown', () => {
+      if (!this.rafPending && this.view) this.requestDraw();
+    }, { passive: true });
+    document.addEventListener('pointerdown', () => {
+      if (!this.rafPending && this.view) this.requestDraw();
+    }, { passive: true });
     window.addEventListener('message', (e) => {
       // Only our own browse() windows may send Topic() calls.
       const from = this.findWindowBySource(e.source);
@@ -3844,14 +3893,34 @@ class Game extends InGameShellController {
     if (this.sceneOps !== this.ops || generation !== this.sceneGeneration) {
       this.sceneOps = this.ops;
       this.sceneGeneration = generation;
-      this.sceneRevision = this.spriteRevision(this.ops);
-      const filters = (app: { filters?: AppearanceFilter[] }) => {
-        for (const filter of app.filters ?? []) {
-          if (filter.icon) this.sceneRevision = Math.max(this.sceneRevision, assetRevision(filter.icon));
+      let revision = 0;
+      let loading = false;
+      for (let i = 0; i < this.ops.length; i++) {
+        const op = this.ops[i];
+        const rev = assetRevision(op.icon);
+        if (rev > revision) revision = rev;
+        if (!loading && op.icon && !icons.has(op.icon) && !failedIcon(op.icon)) loading = true;
+        const flt = op.filters;
+        if (flt) {
+          for (let j = 0; j < flt.length; j++) {
+            const fIcon = flt[j].icon;
+            if (!fIcon) continue;
+            const frev = assetRevision(fIcon);
+            if (frev > revision) revision = frev;
+            if (!loading && !icons.has(fIcon) && !failedIcon(fIcon)) loading = true;
+          }
         }
-      };
-      this.ops.forEach(filters);
-      this.masters.forEach(filters);
+      }
+      this.masters.forEach((app) => {
+        for (const filter of app.filters ?? []) {
+          if (!filter.icon) continue;
+          const frev = assetRevision(filter.icon);
+          if (frev > revision) revision = frev;
+          if (!loading && !icons.has(filter.icon) && !failedIcon(filter.icon)) loading = true;
+        }
+      });
+      this.sceneRevision = revision;
+      this.sceneHasLoadingIcons = loading;
     }
     return this.sceneRevision;
   }
@@ -3968,8 +4037,48 @@ class Game extends InGameShellController {
     setPlayerMetrics({ gpuInfo, backend: gpuInfo?.backend });
   }
 
-  draw = (stamp: number) => {
+  requestDraw = () => {
+    if (this.idleWakeTimer !== undefined) {
+      clearTimeout(this.idleWakeTimer);
+      this.idleWakeTimer = undefined;
+    }
+    if (this.rafPending) return;
+    this.rafPending = true;
     requestAnimationFrame(this.draw);
+  };
+
+  private scheduleIdleWake(delayMs: number) {
+    if (this.rafPending) return;
+    if (this.idleWakeTimer !== undefined) {
+      clearTimeout(this.idleWakeTimer);
+      this.idleWakeTimer = undefined;
+    }
+    const ms = Math.max(1, Math.ceil(delayMs));
+    const timer = setTimeout(() => {
+      if (this.idleWakeTimer !== timer) return;
+      this.idleWakeTimer = undefined;
+      this.requestDraw();
+    }, ms);
+    (timer as unknown as { unref?: () => void }).unref?.();
+    this.idleWakeTimer = timer;
+  }
+
+  draw = (stamp: number) => {
+    this.rafPending = false;
+    if (this.idleWakeTimer !== undefined) {
+      clearTimeout(this.idleWakeTimer);
+      this.idleWakeTimer = undefined;
+    }
+    let wakeDelayMs: number | undefined;
+    try {
+      wakeDelayMs = this.drawFrame(stamp);
+    } finally {
+      if (wakeDelayMs === undefined || wakeDelayMs <= 16) this.requestDraw();
+      else if (Number.isFinite(wakeDelayMs)) this.scheduleIdleWake(wakeDelayMs);
+    }
+  };
+
+  private drawFrame(stamp: number): number | undefined {
     const now = this.frameClock.at(stamp);
     if (this.view && this.viewRescue?.capable) this.viewRescue.poll(performance.now());
     const allowed = this.framePacer.allows(now, this.settings.quality.fpsLimit);
@@ -3986,7 +4095,14 @@ class Game extends InGameShellController {
     this.frameDecision = 'initializing';
     const drawStart = performance.now();
     const v = this.view;
-    if (!v) return;
+    const wantMeter = (this.settings.display.performanceHud || gameSettingsOpen()) && !document.hidden;
+    if (!v) {
+      if (!movement && !this.devtools.isTelemetryOpen && !wantMeter
+          && this.webgpuGrace === undefined && !this.pendingWebGPU) {
+        return Infinity;
+      }
+      return;
+    }
     // The selected adapter may still be initializing when the first view arrives.
     if (v.pipeline && this.webgpuGrace !== undefined && !this.gpu) return;
     if (this.presentationDpr !== (window.devicePixelRatio || 1)) this.fitCanvas();
@@ -4193,9 +4309,53 @@ class Game extends InGameShellController {
     const driftingDust = !!(hasDustBeams && !this.gpuAdaptiveFast
       && (spritesChanged || maptextChanged || dustTick !== this.lastDustTick));
     if (!this.gpu?.deviceLost && !spritesChanged && !maptextChanged && !driftingDust) {
-      this.frameDecision = this.gliding(now) ? 'between-pixels' :
+      const isGliding = this.gliding(now);
+      this.frameDecision = isGliding ? 'between-pixels' :
         this.input?.directionHeld ? 'awaiting-step' : 'stationary';
       this.recordFrame(now, activeBackend);
+      if (this.frameDecision === 'stationary') {
+        const canSleep =
+          !this.layoutDirty &&
+          !isGliding &&
+          !this.departingAtoms.length &&
+          !this.emitters.size &&
+          !this.flicks.size &&
+          !this.subMaps.size &&
+          !animationChanged &&
+          !(wt !== null && wt < this.animEnd) &&
+          !this.input?.directionHeld &&
+          !(this.input?.movementDirection) &&
+          !this.hoverPending &&
+          !this.hoverGeometryChanged &&
+          !this.pendingMovePayload &&
+          performance.now() >= this.pulseActiveUntil &&
+          !this.maptextLayer.hasPendingWork() &&
+          !this.atlasPrefetch.hasPending() &&
+          !this.sceneHasLoadingIcons &&
+          !this.pendingWebGPU &&
+          this.webgpuGrace === undefined &&
+          !this.gpu?.deviceLost &&
+          !movement &&
+          !this.devtools.isTelemetryOpen &&
+          !wantMeter &&
+          !(this.replayMode && this._replayRate !== 0) &&
+          this.nextDmiFrameAt !== -Infinity;
+        if (canSleep) {
+          let nextDelay = Infinity;
+          if (!replayPaused) {
+            if (Number.isFinite(this.nextDmiFrameAt)) {
+              nextDelay = Math.min(nextDelay, Math.max(0, this.nextDmiFrameAt - animNow));
+            }
+            if (hasDustBeams && !this.gpuAdaptiveFast) {
+              nextDelay = Math.min(nextDelay, Math.max(0, (dustTick + 1) * 66 - animNow));
+            }
+          }
+          if (this.viewRescue?.capable && this.viewRescue.proactive) {
+            nextDelay = Math.min(nextDelay, 4000);
+          }
+          if (nextDelay > 16) return nextDelay;
+        }
+      }
       return;
     }
     if (driftingDust) this.lastDustTick = dustTick;
@@ -4206,7 +4366,7 @@ class Game extends InGameShellController {
     this.lastDeferredRevision = deferredAssets;
     this.lastMaptextRevision = maptextRevision();
     if (v.pipeline) {
-      this.maptextLayer.beginFrame(walking);
+      this.maptextLayer.beginFrame(true, walking ? 3 : 6, walking ? 6 : 12);
       let inGpu = false;
       try {
         if (timing) stageAt = performance.now();
@@ -4318,7 +4478,7 @@ class Game extends InGameShellController {
       movement?.slowFrame(done, 'canvas', done - drawStart, done - cameraAt, timing);
     }
     this.recordFrame(now, 'canvas', done - drawStart);
-  };
+  }
 
   protected whenWingetReady(controls: string[], props: string[], reply: () => void): void {
     if (!this.webgpuStartup || this.webgpuGrace === undefined || this.gpu || !controls.includes('') || !props.includes('hwmode')) {
@@ -4397,7 +4557,10 @@ class Game extends InGameShellController {
     const allowSoftware = this.gpuMode === 'webgpu' && this.search.get('webgpu-software') === '1';
     // Give the preferred device a head start. A slow adapter request must not
     // block the map or hwmode indefinitely; WebGL may present in the meantime.
-    this.webgpuGrace = setTimeout(() => { this.webgpuGrace = undefined; }, WEBGPU_STARTUP_GRACE_MS);
+    this.webgpuGrace = setTimeout(() => {
+      this.webgpuGrace = undefined;
+      this.requestDraw();
+    }, WEBGPU_STARTUP_GRACE_MS);
     const isCurrent = () => this.webgpuStartup === startup;
     const startup: Promise<void> = WebGPUCompositor.create(allowSoftware, isCurrent).then(gpu => {
       if (!isCurrent()) gpu.dispose();
@@ -4421,6 +4584,7 @@ class Game extends InGameShellController {
         clearTimeout(this.webgpuGrace);
         this.webgpuGrace = undefined;
         this.lastPipelineOps = null;
+        this.requestDraw();
       }
     });
     this.webgpuStartup = startup;
@@ -4511,6 +4675,7 @@ class Game extends InGameShellController {
     });
     this.canvas.after(canvas);
     if (backend.gpuInfo?.tier === 'integrated' && this.canvas.parentElement) this.fitCanvas();
+    this.requestDraw();
   }
 
   private transformedBoundsYUp(transform: Transform | undefined, x: number, y: number, w: number, h: number, pad: number, originX?: number, originY?: number): [number, number, number, number] {
@@ -5791,21 +5956,23 @@ class Game extends InGameShellController {
           );
           if (pinned) {
             let sprite: GPUSprite;
-            const canMutate = old.os === os && old.frame !== stableFrame
-              && (cachePlane === undefined || old.cachePlane === undefined || old.cachePlane === cachePlane);
+            const canMutate = old.frame !== stableFrame
+              && (old.cachePlane === undefined || old.cachePlane === cachePlane);
             if (canMutate) {
               sprite = old.sprite;
-              sprite.x = x;
-              sprite.y = y;
-              sprite.alpha = op.alpha;
+              if (sprite.x !== x) sprite.x = x;
+              if (sprite.y !== y) sprite.y = y;
+              if (sprite.alpha !== op.alpha) sprite.alpha = op.alpha;
+              old.os = os;
               old.frame = stableFrame;
               if (cachePlane !== undefined) old.cachePlane = cachePlane;
-            } else if (old.frame !== stableFrame) {
+            } else if (cachePlane === undefined && old.sprite.x === x && old.sprite.y === y && old.sprite.alpha === op.alpha) {
+              // Exact coordinate & alpha match on a non-cached read: reuse without cloning.
+              sprite = old.sprite;
+            } else if (old.frame !== stableFrame && cachePlane !== undefined) {
               sprite = { ...old.sprite, x, y, alpha: op.alpha };
               const nextOld: CachedStableSprite = { ...old, os, frame: stableFrame, cachePlane, sprite };
-              Object.defineProperty(holder, STABLE_SPRITE_SYM, {
-                value: nextOld, configurable: true, writable: true, enumerable: false,
-              });
+              holder[STABLE_SPRITE_SYM] = nextOld;
               return { sprite, old: nextOld };
             } else {
               // Never mutate a GPUSprite already queued on another plane in this frame.
@@ -5822,15 +5989,16 @@ class Game extends InGameShellController {
           );
           if (!region) return { deferred: true };
           const pinToken = textures.getPinToken(region.image, region.uv);
-          const canMutate = old.os === os && old.frame !== stableFrame
-            && (cachePlane === undefined || old.cachePlane === undefined || old.cachePlane === cachePlane);
+          const canMutate = old.frame !== stableFrame
+            && (old.cachePlane === undefined || old.cachePlane === cachePlane);
           if (canMutate) {
             const sprite = old.sprite;
             sprite.image = region.image;
             sprite.uv = region.uv;
-            sprite.x = x;
-            sprite.y = y;
-            sprite.alpha = op.alpha;
+            if (sprite.x !== x) sprite.x = x;
+            if (sprite.y !== y) sprite.y = y;
+            if (sprite.alpha !== op.alpha) sprite.alpha = op.alpha;
+            old.os = os;
             old.spriteFrame = animFrame;
             old.frame = stableFrame;
             old.pinToken = pinToken;
@@ -5838,11 +6006,9 @@ class Game extends InGameShellController {
             return { sprite, old };
           }
           const sprite: GPUSprite = { ...old.sprite, image: region.image, uv: region.uv, x, y, alpha: op.alpha };
-          if (old.frame !== stableFrame) {
+          if (old.frame !== stableFrame && cachePlane !== undefined) {
             const nextOld: CachedStableSprite = { ...old, spriteFrame: animFrame, os, frame: stableFrame, pinToken, cachePlane, sprite };
-            Object.defineProperty(holder, STABLE_SPRITE_SYM, {
-              value: nextOld, configurable: true, writable: true, enumerable: false,
-            });
+            holder[STABLE_SPRITE_SYM] = nextOld;
             return { sprite, old: nextOld };
           }
           return { sprite, old };
@@ -6747,22 +6913,27 @@ class Game extends InGameShellController {
           const outOps = plane.operations as GPUPlaneOperation[];
           outOps.length = 0;
           const planeAnimRev = this.animationRevisions.get(id) ?? 0;
+          const planeLayoutRev = this.gpuLayout?.planes.get(id)?.revision ?? -1;
           const allowPlaneCache = this.stableSpriteCommands && shade?.id !== id && !(xrayRootOps.length && !os);
           let reusedPlane = false;
           if (allowPlaneCache) {
             const cached = this.planeSpriteCache.get(id);
-            if (cached && cached.scene === scene && cached.view === curView && cached.textures === textures
-                && cached.opsLen === ops.length && cached.os === os
+            const commonMatch = !!cached && cached.textures === textures
+              && cached.opsLen === ops.length && cached.os === os
+              && cached.assets === assets && cached.deferredRev === deferred && cached.rawRev === rawRev
+              && (!this.particlePlanes.has(id) || cached.animationRev === planeAnimRev);
+            const geomMatch = commonMatch && (cached.cameraDependent
+              ? cached.scene === scene && cached.view === curView
                 && (os || (cached.camX === camX && cached.camY === camY && cached.scaleX === rScaleX && cached.scaleY === rScaleY))
-                && cached.assets === assets && cached.deferredRev === deferred && cached.rawRev === rawRev
                 && cached.glideIdsVersion === this.glideIdsVersion
-                && (!this.particlePlanes.has(id) || cached.animationRev === planeAnimRev)
-                && textures.touchPinTokens(cached.pinTokens)) {
+              : cached.layoutRev === planeLayoutRev && cached.canvasW === w && cached.canvasH === h);
+            if (geomMatch && textures.touchPinTokens(cached.pinTokens)) {
               if (cached.pendingRawImages && !walking && !this.atlasPrefetch.hasPending()) {
                 for (let ri = 0; ri < cached.pendingRawImages.length; ri++) requestRawPixels(cached.pendingRawImages[ri]);
                 cached.pendingRawImages = null;
               }
-              const animChanged = cached.animationRev !== planeAnimRev;
+              const opsChanged = cached.ops !== ops;
+              const animChanged = cached.animationRev !== planeAnimRev || opsChanged;
               const { before, after, tail } = cached.maptextSlots;
               let ok = true;
               const segs = cached.segments;
@@ -6773,6 +6944,14 @@ class Game extends InGameShellController {
                   const dslots = seg.dynamicSlots;
                   for (let j = 0; j < dslots.length; j++) {
                     const slot = dslots[j];
+                    if (opsChanged) {
+                      const nextOp = ops[slot.opIndex];
+                      if (!nextOp || slot.boundAnim !== this.boundAnimOps.has(nextOp)) {
+                        ok = false;
+                        break;
+                      }
+                      slot.op = nextOp;
+                    }
                     const op = slot.op;
                     const sprite = slot.sprite;
                     if (animChanged && slot.boundAnim) {
@@ -6839,6 +7018,9 @@ class Game extends InGameShellController {
                   emitMtsInto(tailOut, tail, os);
                   for (let t = 0; t < tailOut.length; t++) outOps.push(tailOut[t]);
                 }
+                cached.scene = scene;
+                cached.view = curView;
+                cached.ops = ops;
                 cached.animationRev = planeAnimRev;
                 this.planeSpriteCacheHits++;
                 reusedPlane = true;
@@ -6861,6 +7043,7 @@ class Game extends InGameShellController {
             let dynOut: GPUPlaneOperation[] | null = null;
             let canSaveCache = true;
             let hasStaticSeg = false;
+            let cameraDependent = before.size > 0 || after.size > 0 || tail.length > 0;
             const flushStaticSeg = () => {
               if (!currentStaticSeg) return;
               segments.push(currentStaticSeg);
@@ -6891,10 +7074,11 @@ class Game extends InGameShellController {
             };
             for (let opIndex = 0; opIndex < ops.length;) {
               const op = ops[opIndex];
+              if (!op.abs) cameraDependent = true;
               const hasBeforeMt = before.size > 0 && before.has(op);
               const hasAfterMt = after.size > 0 && after.has(op);
               if (!hasBeforeMt && !hasAfterMt && !op.groupAnchor && !op.target?.startsWith('*')
-                  && !op.abs && !op.screen && !op.source && !op.filters?.length && !op.grid
+                  && (!os || !op.abs) && !op.source && !op.filters?.length && !op.grid
                   && !op.transform && op.group === undefined && !op.clip && !op.pCorners && op.colors.length <= 1) {
                 fillOpBox(op, os, boxScratch);
                 const rx = boxScratch[0], ry = boxScratch[1];
@@ -6919,12 +7103,12 @@ class Game extends InGameShellController {
                       }
                     }
                     const isAnimated = old.state.f > 1;
-                    const isGliding = (hasGlides && this.glides.has(op.id)) || op.id === vEyeId || op.id === vEyeMount
-                      || (hasSteps && stepMap!.has(op.id));
+                    const isGliding = !op.abs && ((hasGlides && this.glides.has(op.id)) || op.id === vEyeId || op.id === vEyeMount
+                      || (hasSteps && stepMap!.has(op.id)));
                     const isBoundAnim = this.boundAnimOps.has(op);
                     if (isAnimated || isGliding || isBoundAnim) {
                       currentStaticSeg.dynamicSlots.push({
-                        op, sprite, animated: isAnimated, gliding: isGliding, boundAnim: isBoundAnim,
+                        opIndex, op, sprite, animated: isAnimated, gliding: isGliding, boundAnim: isBoundAnim,
                         image: old.image, state: old.state, cols: old.cols,
                         width: sprite.width, height: sprite.height,
                         spriteFrame: old.spriteFrame, colors: op.colors,
@@ -6958,6 +7142,7 @@ class Game extends InGameShellController {
                 opIndex++;
                 continue;
               }
+              cameraDependent = true;
               flushStaticSeg();
               if (!currentDynRange) {
                 currentDynRange = { kind: 'dynamic-range', startOpIndex: opIndex, endOpIndex: opIndex };
@@ -6992,7 +7177,8 @@ class Game extends InGameShellController {
             }
             if (canSaveCache && hasStaticSeg) {
               this.planeSpriteCache.set(id, {
-                scene, view: curView, textures, opsLen: ops.length, os,
+                scene, view: curView, layoutRev: planeLayoutRev, ops, cameraDependent,
+                canvasW: w, canvasH: h, textures, opsLen: ops.length, os,
                 camX, camY, scaleX: rScaleX, scaleY: rScaleY,
                 assets, deferredRev: deferred, rawRev,
                 glideIdsVersion: this.glideIdsVersion, animationRev: planeAnimRev,

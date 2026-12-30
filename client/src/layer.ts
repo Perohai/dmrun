@@ -160,28 +160,28 @@ export function resolveSideMapOverlaps<T extends DepthSortable & { tx?: number; 
   if (n <= 1) return ops;
 
   const isSideEligible = (op: T) =>
-    !op.screen && op.layer < BACKGROUND_LAYER && Math.floor(op.layer / EFFECTS_LAYER) <= 0 && op.sideY !== undefined;
+    !op.screen && op.layer < EFFECTS_LAYER && op.sideY !== undefined;
 
   let start = 0;
   while (start < n) {
-    if (!isSideEligible(ops[start])) {
+    const first = ops[start];
+    if (!isSideEligible(first)) {
       start++;
       continue;
     }
-    const runPlane = ops[start].plane;
-    const runBand = Math.floor(ops[start].layer / EFFECTS_LAYER);
+    const runPlane = first.plane;
+    const runBand = first.layer >= 0 ? 0 : Math.floor(first.layer / EFFECTS_LAYER);
     let end = start + 1;
-    while (
-      end < n &&
-      isSideEligible(ops[end]) &&
-      ops[end].plane === runPlane &&
-      Math.floor(ops[end].layer / EFFECTS_LAYER) === runBand
-    ) {
+    while (end < n) {
+      const next = ops[end];
+      if (!isSideEligible(next) || next.plane !== runPlane) break;
+      const nextBand = next.layer >= 0 ? 0 : Math.floor(next.layer / EFFECTS_LAYER);
+      if (nextBand !== runBand) break;
       end++;
     }
     const m = end - start;
     if (m > 1) {
-      const firstLayer = ops[start].layer;
+      const firstLayer = first.layer;
       let hasMultiLayer = false;
       scratchPhysY = ensureF64(scratchPhysY, m);
       scratchIsShifted = ensureU8(scratchIsShifted, m);
@@ -204,7 +204,7 @@ export function resolveSideMapOverlaps<T extends DepthSortable & { tx?: number; 
         }
       }
       if (hasMultiLayer && shiftedCount > 0) {
-        const hasCoords = ops[start].tx !== undefined && ops[start].ty !== undefined;
+        const hasCoords = first.tx !== undefined && first.ty !== undefined;
         let visX: Float64Array | null = null;
         let visY: Float64Array | null = null;
         let colOf: Int32Array | null = null;
@@ -212,7 +212,10 @@ export function resolveSideMapOverlaps<T extends DepthSortable & { tx?: number; 
         let minCol = 0, numCols = 0, minRow = 0, numRows = 0;
         let cellHead: Int32Array | null = null;
         let cellNext: Int32Array | null = null;
-        let colMap: Map<number, number[]> | null = null;
+        let sparseGrid: Map<number, number[]> | null = null;
+        let sparseRowStride = 0;
+        let sparseMinCol = 0;
+        let sparseMinRow = 0;
         if (hasCoords) {
           scratchVisX = ensureF64(scratchVisX, m);
           scratchVisY = ensureF64(scratchVisY, m);
@@ -257,13 +260,17 @@ export function resolveSideMapOverlaps<T extends DepthSortable & { tx?: number; 
               cellHead[cell] = k;
             }
           } else {
-            colMap = new Map<number, number[]>();
+            // Wide-span 2D sparse cell map: still checks only 3x3 neighbor cells instead of full columns.
+            sparseGrid = new Map<number, number[]>();
+            sparseMinCol = loC;
+            sparseMinRow = loR;
+            sparseRowStride = spanC + 2;
             for (let k = 0; k < m; k++) {
-              const col = colOf[k];
-              let bucket = colMap.get(col);
+              const key = (rowOf[k] - sparseMinRow + 1) * sparseRowStride + (colOf[k] - sparseMinCol + 1);
+              let bucket = sparseGrid.get(key);
               if (!bucket) {
                 bucket = [];
-                colMap.set(col, bucket);
+                sparseGrid.set(key, bucket);
               }
               bucket.push(k);
             }
@@ -283,16 +290,20 @@ export function resolveSideMapOverlaps<T extends DepthSortable & { tx?: number; 
           return false;
         };
 
-        // Pass 1: detect backward edges (j -> i with j > i) without allocating graph structures.
-        // Two row-aligned sprites (physY === sideRow * 32) in baseline order can never form a
-        // backward edge, so only test neighbor pairs where at least one endpoint is shifted.
-        scratchInA = ensureU8(scratchInA, m);
-        const inA = scratchInA;
-        inA.fill(0, 0, m);
-        const seeds: number[] = [];
+        // Pass 1: detect backward edges (j -> i with j > i) with zero allocations in the
+        // common case. Two row-aligned sprites in baseline order can never form a backward
+        // edge, so only test 3x3 neighbor cells around shifted sprites.
+        let inABuf: Uint8Array | null = null;
+        let seedList: number[] | null = null;
         const markSeed = (i: number, j: number) => {
-          if (!inA[i]) { inA[i] = 1; seeds.push(i); }
-          if (!inA[j]) { inA[j] = 1; seeds.push(j); }
+          if (!seedList) {
+            scratchInA = ensureU8(scratchInA, m);
+            inABuf = scratchInA;
+            inABuf.fill(0, 0, m);
+            seedList = [];
+          }
+          if (!inABuf![i]) { inABuf![i] = 1; seedList.push(i); }
+          if (!inABuf![j]) { inABuf![j] = 1; seedList.push(j); }
         };
 
         if (hasCoords && visX && visY && colOf && rowOf) {
@@ -322,24 +333,28 @@ export function resolveSideMapOverlaps<T extends DepthSortable & { tx?: number; 
                 }
               }
             }
-          } else if (colMap) {
+          } else if (sparseGrid) {
             for (let si = 0; si < shiftedCount; si++) {
               const u = shiftedIdx[si];
               const vxu = visX[u];
               const vyu = visY[u];
-              const col = colOf[u];
-              for (let dc = -1; dc <= 1; dc++) {
-                const bucket = colMap.get(col + dc);
-                if (!bucket) continue;
-                for (let bi = 0; bi < bucket.length; bi++) {
-                  const v = bucket[bi];
-                  if (v === u) continue;
-                  if (v < u && isShifted[v]) continue;
-                  if (Math.abs(vxu - visX[v]) >= 32) continue;
-                  if (Math.abs(vyu - visY[v]) >= 32) continue;
-                  const i = u < v ? u : v;
-                  const j = u < v ? v : u;
-                  if (isBackward(i, j)) markSeed(i, j);
+              const ci0 = colOf[u] - sparseMinCol + 1;
+              const ri0 = rowOf[u] - sparseMinRow + 1;
+              for (let dr = -1; dr <= 1; dr++) {
+                const rowBase = (ri0 + dr) * sparseRowStride + ci0;
+                for (let dc = -1; dc <= 1; dc++) {
+                  const bucket = sparseGrid.get(rowBase + dc);
+                  if (!bucket) continue;
+                  for (let bi = 0; bi < bucket.length; bi++) {
+                    const v = bucket[bi];
+                    if (v === u) continue;
+                    if (v < u && isShifted[v]) continue;
+                    if (Math.abs(vxu - visX[v]) >= 32) continue;
+                    if (Math.abs(vyu - visY[v]) >= 32) continue;
+                    const i = u < v ? u : v;
+                    const j = u < v ? v : u;
+                    if (isBackward(i, j)) markSeed(i, j);
+                  }
                 }
               }
             }
@@ -360,7 +375,9 @@ export function resolveSideMapOverlaps<T extends DepthSortable & { tx?: number; 
         }
 
         // No backward edge in this run means baseline order is already the exact topological order.
-        if (seeds.length === 0) {
+        const seeds = seedList as number[] | null;
+        const inA = inABuf as Uint8Array | null;
+        if (!seeds || !inA) {
           start = end;
           continue;
         }
@@ -392,18 +409,22 @@ export function resolveSideMapOverlaps<T extends DepthSortable & { tx?: number; 
                   }
                 }
               }
-            } else if (colMap) {
-              const col = colOf[u];
-              for (let dc = -1; dc <= 1; dc++) {
-                const bucket = colMap.get(col + dc);
-                if (!bucket) continue;
-                for (let bi = 0; bi < bucket.length; bi++) {
-                  const v = bucket[bi];
-                  if (inA[v] || v === u) continue;
-                  if (Math.abs(vxu - visX[v]) >= 32) continue;
-                  if (Math.abs(vyu - visY[v]) >= 32) continue;
-                  inA[v] = 1;
-                  seeds.push(v);
+            } else if (sparseGrid) {
+              const ci0 = colOf[u] - sparseMinCol + 1;
+              const ri0 = rowOf[u] - sparseMinRow + 1;
+              for (let dr = -1; dr <= 1; dr++) {
+                const rowBase = (ri0 + dr) * sparseRowStride + ci0;
+                for (let dc = -1; dc <= 1; dc++) {
+                  const bucket = sparseGrid.get(rowBase + dc);
+                  if (!bucket) continue;
+                  for (let bi = 0; bi < bucket.length; bi++) {
+                    const v = bucket[bi];
+                    if (inA[v] || v === u) continue;
+                    if (Math.abs(vxu - visX[v]) >= 32) continue;
+                    if (Math.abs(vyu - visY[v]) >= 32) continue;
+                    inA[v] = 1;
+                    seeds.push(v);
+                  }
                 }
               }
             }
@@ -427,8 +448,8 @@ export function resolveSideMapOverlaps<T extends DepthSortable & { tx?: number; 
 
         const adj: number[][] = Array.from({ length: aCount }, () => []);
         const addLocalEdge = (li: number, lj: number) => {
-          const gi = seeds[li];
-          const gj = seeds[lj];
+          const gi = seeds![li];
+          const gj = seeds![lj];
           if (isBackward(gi, gj)) adj[lj].push(li);
           else adj[li].push(lj);
         };
@@ -459,23 +480,27 @@ export function resolveSideMapOverlaps<T extends DepthSortable & { tx?: number; 
                 }
               }
             }
-          } else if (colMap) {
+          } else if (sparseGrid) {
             for (let li = 0; li < aCount; li++) {
               const i = seeds[li];
               const vxi = visX[i];
               const vyi = visY[i];
-              const col = colOf[i];
-              for (let dc = -1; dc <= 1; dc++) {
-                const bucket = colMap.get(col + dc);
-                if (!bucket) continue;
-                for (let bi = 0; bi < bucket.length; bi++) {
-                  const j = bucket[bi];
-                  if (j <= i) continue;
-                  const lj = localOf[j];
-                  if (lj < 0) continue;
-                  if (Math.abs(vxi - visX[j]) >= 32) continue;
-                  if (Math.abs(vyi - visY[j]) >= 32) continue;
-                  addLocalEdge(li, lj);
+              const ci0 = colOf[i] - sparseMinCol + 1;
+              const ri0 = rowOf[i] - sparseMinRow + 1;
+              for (let dr = -1; dr <= 1; dr++) {
+                const rowBase = (ri0 + dr) * sparseRowStride + ci0;
+                for (let dc = -1; dc <= 1; dc++) {
+                  const bucket = sparseGrid.get(rowBase + dc);
+                  if (!bucket) continue;
+                  for (let bi = 0; bi < bucket.length; bi++) {
+                    const j = bucket[bi];
+                    if (j <= i) continue;
+                    const lj = localOf[j];
+                    if (lj < 0) continue;
+                    if (Math.abs(vxi - visX[j]) >= 32) continue;
+                    if (Math.abs(vyi - visY[j]) >= 32) continue;
+                    addLocalEdge(li, lj);
+                  }
                 }
               }
             }
@@ -733,7 +758,7 @@ export function sortDrawOps(ops: DrawOp[], sequence = ownSequence): DrawOp[] {
   for (let i = 0; i < ops.length; i++) {
     const op = ops[i];
     if (op.sideY !== undefined) hasSide = true;
-    else if (!op.screen && op.layer < BACKGROUND_LAYER && Math.floor(op.layer / EFFECTS_LAYER) <= 0) mixedSide = true;
+    else if (!op.screen && op.layer < EFFECTS_LAYER) mixedSide = true;
   }
   if (ops.length < 256 || (hasSide && mixedSide)) {
     ops.sort((a, b) => compareDrawOps(a, b, sequence));
@@ -757,7 +782,7 @@ export function sortDrawOps(ops: DrawOp[], sequence = ownSequence): DrawOp[] {
     }
     const effSeq = sequence(op);
     const opStack = op.stackSeq === undefined ? 0 : op.stackSeq + (effSeq - op.seq);
-    const isSide = hasSide && !op.screen && op.layer < BACKGROUND_LAYER && Math.floor(op.layer / EFFECTS_LAYER) <= 0 && op.sideY !== undefined;
+    const isSide = hasSide && !op.screen && op.layer < EFFECTS_LAYER && op.sideY !== undefined;
     if (isSide) {
       const sideY = op.sideY!;
       const row = op.sideRow ?? sideMapRow(sideY);

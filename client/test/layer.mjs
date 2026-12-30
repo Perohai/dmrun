@@ -6,6 +6,7 @@ import {
   compareDrawOps,
   compareLayers,
   orderGroupedDrawOps,
+  resolveSideMapOverlaps,
   sideMapGlideRowDelta,
   sideMapOffsetRow,
   sideMapRow,
@@ -730,6 +731,32 @@ assert.equal(sideMapRow(10 * 32 - 32), 9);
   assert.equal(rootLayer(0), 2);
   assert.equal(rootLayer(1, [0, 0]), 3);
   assert.equal(rootLayer(1, undefined, 3), 3);
+}
+
+// Wide-span 2D sparse grid fallback (>16384 cells) and zero-backward-edge early exit
+// preserve exact SIDE_MAP overlap resolution without 1D column bucket scans.
+{
+  const ops = [
+    // Far-away anchor to force spanC * spanR > 16384 (200 x 200 = 40,000 cells)
+    { plane: 0, layer: 2.0, sub: 0, screen: false, tx: 0, ty: 200, px: 0, py: 0, sideY: 200 * 32, sideRow: 200, sidePhysY: 200 * 32, tag: 'far_nw' },
+    { plane: 0, layer: 2.0, sub: 0, screen: false, tx: 200, ty: 0, px: 0, py: 0, sideY: 0, sideRow: 0, sidePhysY: 0, tag: 'far_se' },
+    // Local overlapping pair on row 10/11: shifted bottle (l=3, py=-14) should draw above southern table (l=2.8)
+    { plane: 0, layer: 2.8, sub: 0, screen: false, tx: 100, ty: 11, px: 0, py: 0, sideY: 11 * 32, sideRow: 11, sidePhysY: 11 * 32, tag: 'table_n' },
+    { plane: 0, layer: 3.0, sub: 0, screen: false, tx: 100, ty: 11, px: 0, py: -14, sideY: 11 * 32 - 14, sideRow: 11, sidePhysY: 11 * 32 - 14, tag: 'bottle' },
+    { plane: 0, layer: 2.8, sub: 0, screen: false, tx: 100, ty: 10, px: 0, py: 0, sideY: 10 * 32, sideRow: 10, sidePhysY: 10 * 32, tag: 'table_s' },
+  ];
+  ops.sort((a, b) => compareDepth(a, b));
+  resolveSideMapOverlaps(ops);
+  const localTags = ops.filter(o => o.tag === 'table_n' || o.tag === 'table_s' || o.tag === 'bottle').map(o => o.tag);
+  assert.deepEqual(localTags, ['table_n', 'table_s', 'bottle'], 'wide-span 2D sparse grid resolves shifted overlap accurately');
+
+  // Zero-backward-edge early exit keeps exact baseline order untouched.
+  const noBack = [
+    { plane: 0, layer: 2.0, sub: 0, screen: false, tx: 5, ty: 10, px: 0, py: -8, sideY: 10 * 32 - 8, sideRow: 10, sidePhysY: 10 * 32 - 8, tag: 'a' },
+    { plane: 0, layer: 3.0, sub: 0, screen: false, tx: 5, ty: 10, px: 0, py: 0, sideY: 10 * 32, sideRow: 10, sidePhysY: 10 * 32, tag: 'b' },
+  ];
+  resolveSideMapOverlaps(noBack);
+  assert.deepEqual(noBack.map(o => o.tag), ['a', 'b']);
 }
 
 console.log('PASS background layer & SIDE_MAP ordering');

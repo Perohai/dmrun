@@ -538,12 +538,16 @@ export function expandInlineFontShorthand(html: string): string {
 
 // BYOND uses inline alignment for the whole maptext box. Text normally
 // grows upward from maptext_y, including HUD screentips and Runechat.
-function readAlignment(el: HTMLElement): { align: string; vertical: string } {
+function readAlignment(
+  el: HTMLElement,
+  styleCache?: WeakMap<Element, CSSStyleDeclaration>,
+): { align: string; vertical: string } {
+  if (el.childElementCount === 0) return { align: '', vertical: 'end' };
   let align = '', vertical = '';
   for (const child of el.querySelectorAll('*')) {
     // Align inline images within their line without moving the maptext box.
     if (child.localName === 'img') continue;
-    const style = getComputedStyle(child);
+    const style = styleCache?.get(child) ?? getComputedStyle(child);
     if (!align) {
       const htmlAlign = child.getAttribute?.('align')?.toLowerCase();
       if (htmlAlign && ['center', 'right', 'end'].includes(htmlAlign)) align = htmlAlign;
@@ -562,10 +566,10 @@ function readAlignment(el: HTMLElement): { align: string; vertical: string } {
   return { align, vertical: vertical || 'end' };
 }
 
-export function maptextAlignment(el: HTMLElement) {
-  const { align, vertical } = readAlignment(el);
-  el.style.textAlign = align;
-  el.style.alignContent = vertical;
+export function maptextAlignment(el: HTMLElement, styleCache?: WeakMap<Element, CSSStyleDeclaration>) {
+  const { align, vertical } = readAlignment(el, styleCache);
+  if (el.style.textAlign !== align) el.style.textAlign = align;
+  if (el.style.alignContent !== vertical) el.style.alignContent = vertical;
   return { align, vertical };
 }
 
@@ -767,6 +771,7 @@ export class MaptextLayer {
   private frameBudgetStart = 0;
   private frameRasterCount = 0;
   private deferredRaster = false;
+  private pendingDeferred = false;
 
   setDisplayScale(displayScale: number): void {
     this.displayScale = displayScale;
@@ -789,8 +794,14 @@ export class MaptextLayer {
     this.frameBudgetActive = false;
     const hadDeferred = this.deferredRaster;
     this.deferredRaster = false;
+    this.pendingDeferred = hadDeferred;
     if (hadDeferred) revision++;
     return hadDeferred;
+  }
+
+  /** True when budgeted rasters were deferred or async SVG/image builds are still in flight. */
+  hasPendingWork(): boolean {
+    return this.pendingDeferred || this.deferredRaster || this.pending.size > 0;
   }
 
   hasDomItems(): boolean {
@@ -979,6 +990,7 @@ export class MaptextLayer {
     const probe = document.createElement('div');
     probe.className = 'mt';
     probe.style.cssText = `position:absolute;left:-100000px;top:0;width:${w}px;height:${h}px;overflow:visible;pointer-events:none;contain:layout style;`;
+    probe.style.alignContent = 'end';
     probe.replaceChildren(this.sanitize(expandInlineFontShorthand(html)));
     this.root.append(probe);
     return probe;
@@ -1031,7 +1043,7 @@ export class MaptextLayer {
           if (!checkStyle(el, false)) return null;
         }
       }
-      maptextAlignment(probe);
+      maptextAlignment(probe, styleCache);
       const width = Math.min(2048, Math.max(w, probe.scrollWidth));
       const height = Math.min(2048, Math.max(h, probe.scrollHeight));
       pad = Math.min(32, pad);

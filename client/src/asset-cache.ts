@@ -18,9 +18,75 @@ interface CacheState {
   keys: Set<string>;
 }
 
+interface PendingPut {
+  state: CacheState;
+  key: string;
+  response: Response;
+}
+
+type IdleDeadlineLike = { timeRemaining(): number; didTimeout: boolean };
+type IdleCallbackFn = (cb: (deadline: IdleDeadlineLike) => void, opts?: { timeout: number }) => number;
+type CancelIdleFn = (handle: number) => void;
+
 let statePromise: Promise<CacheState | null> | null = null;
 let resolvedState: CacheState | null | undefined;
 let prunePending = false;
+const pendingPuts = new Map<string, PendingPut>();
+let putFlushScheduled = false;
+let putFlushIdleId: number | undefined;
+let putFlushTimerId: ReturnType<typeof setTimeout> | undefined;
+
+function cancelScheduledPutFlush(): void {
+  if (putFlushIdleId !== undefined) {
+    const cancel = (globalThis as { cancelIdleCallback?: CancelIdleFn }).cancelIdleCallback;
+    cancel?.(putFlushIdleId);
+    putFlushIdleId = undefined;
+  }
+  if (putFlushTimerId !== undefined) {
+    clearTimeout(putFlushTimerId);
+    putFlushTimerId = undefined;
+  }
+  putFlushScheduled = false;
+}
+
+function flushPendingPuts(deadline?: IdleDeadlineLike): void {
+  putFlushScheduled = false;
+  putFlushIdleId = undefined;
+  putFlushTimerId = undefined;
+  if (!pendingPuts.size) return;
+  let processed = 0;
+  for (const [key, item] of pendingPuts) {
+    if (processed > 0 && deadline && !deadline.didTimeout && deadline.timeRemaining() <= 1) {
+      schedulePutFlush();
+      return;
+    }
+    pendingPuts.delete(key);
+    processed++;
+    schedulePrune(item.state);
+    void item.state.cache.put(item.key, item.response).catch(() => {
+      item.state.keys.delete(item.key);
+    });
+  }
+}
+
+function schedulePutFlush(): void {
+  if (putFlushScheduled || !pendingPuts.size) return;
+  putFlushScheduled = true;
+  const ric = (globalThis as { requestIdleCallback?: IdleCallbackFn }).requestIdleCallback;
+  if (typeof ric === 'function') {
+    putFlushIdleId = ric(deadline => flushPendingPuts(deadline), { timeout: 500 });
+    return;
+  }
+  const delayMs = typeof globalThis.window !== 'undefined' ? 50 : 0;
+  putFlushTimerId = setTimeout(() => flushPendingPuts(), delayMs);
+  (putFlushTimerId as unknown as { unref?: () => void }).unref?.();
+}
+
+function enqueueCachePut(state: CacheState, key: string, response: Response): void {
+  state.keys.add(key);
+  pendingPuts.set(key, { state, key, response });
+  schedulePutFlush();
+}
 
 function hasCacheApi(): boolean {
   return typeof globalThis.caches !== 'undefined'
@@ -79,6 +145,8 @@ export function ensurePersistentCache(): Promise<CacheState | null> | null {
 
 /** Reset module state (for unit tests with mocked `caches`). */
 export function resetPersistentCacheForTest(): void {
+  cancelScheduledPutFlush();
+  pendingPuts.clear();
   statePromise = null;
   resolvedState = undefined;
   prunePending = false;
@@ -124,7 +192,8 @@ export async function readCachedMeta<T>(path: string, enc: string): Promise<T | 
   const key = cacheUrl(META_PREFIX, enc);
   if (!resolvedState.keys.has(key)) return undefined;
   try {
-    const res = await resolvedState.cache.match(key);
+    const queued = pendingPuts.get(key);
+    const res = queued ? queued.response.clone() : await resolvedState.cache.match(key);
     if (!res) {
       resolvedState.keys.delete(key);
       return undefined;
@@ -153,11 +222,7 @@ export function writeCachedMeta(path: string, enc: string, meta: unknown): void 
         [CACHED_AT_HEADER]: String(Date.now()),
       },
     });
-    state.keys.add(key);
-    schedulePrune(state);
-    void state.cache.put(key, response).catch(() => {
-      state.keys.delete(key);
-    });
+    enqueueCachePut(state, key, response);
   };
   if (resolvedState !== undefined) {
     put(resolvedState);
@@ -177,7 +242,8 @@ export async function readCachedAtlas(path: string, enc: string): Promise<Cached
   const key = cacheUrl(RSC_PREFIX, enc);
   if (!resolvedState.keys.has(key)) return undefined;
   try {
-    const res = await resolvedState.cache.match(key);
+    const queued = pendingPuts.get(key);
+    const res = queued ? queued.response.clone() : await resolvedState.cache.match(key);
     if (!res) {
       resolvedState.keys.delete(key);
       return undefined;
@@ -221,11 +287,7 @@ export function writeCachedAtlas(path: string, enc: string, entry: CachedAtlasEn
       headers['Content-Type'] = entry.blob.type || 'image/png';
       response = new Response(entry.blob, { headers });
     }
-    state.keys.add(key);
-    schedulePrune(state);
-    void state.cache.put(key, response).catch(() => {
-      state.keys.delete(key);
-    });
+    enqueueCachePut(state, key, response);
   };
   if (resolvedState !== undefined) {
     put(resolvedState);
@@ -245,6 +307,7 @@ export function evictCachedAssets(encodedPaths: readonly string[]): void {
       for (const key of [...state.keys]) {
         if (key === metaPrefix || key.startsWith(`${metaPrefix}?`) ||
             key === rscPrefix || key.startsWith(`${rscPrefix}?`)) {
+          pendingPuts.delete(key);
           state.keys.delete(key);
           void state.cache.delete(key).catch(() => {});
         }
