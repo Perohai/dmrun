@@ -227,6 +227,7 @@ jobs:
         run: |
           cargo build --locked --profile dev-fast -p dmrun --bin dmrun
           cargo test --locked --profile dev-fast --manifest-path native-client/Cargo.toml --no-default-features --lib --test protocol_prediction_suite
+          cargo check --locked --profile dev-fast --manifest-path native-client/Cargo.toml --features webview,audio --bin dmrun-client --bin dmrun-webview-host
       - name: Validate native WGSL and round-trip both delta codecs
         env:
           DMRUN_TEST_DELTA: ${{ github.workspace }}/native-client/target/dev-fast/dmrun-delta.exe
