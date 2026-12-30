@@ -4,9 +4,21 @@ use dmrun_lsp::dap::DapServer;
 
 fn main() {
     for arg in std::env::args().skip(1) {
-        if matches!(arg.as_str(), "-h" | "--help") {
-            eprintln!("Usage: dmrun-dap\nSpeaks Debug Adapter Protocol (DAP) over Content-Length framed stdio.");
-            std::process::exit(0);
+        match arg.as_str() {
+            "-h" | "--help" => {
+                eprintln!(
+                    "Usage: dmrun-dap [--version]\nSpeaks Debug Adapter Protocol (DAP) over Content-Length framed stdio."
+                );
+                std::process::exit(0);
+            }
+            "-V" | "--version" => {
+                println!("dmrun-dap {}", env!("CARGO_PKG_VERSION"));
+                std::process::exit(0);
+            }
+            other => {
+                eprintln!("dmrun-dap: unexpected argument {other:?} (try --help)");
+                std::process::exit(2);
+            }
         }
     }
 

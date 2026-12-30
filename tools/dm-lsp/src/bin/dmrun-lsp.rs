@@ -320,9 +320,13 @@ fn main() {
                 }
             }
             "--json" => json_output = true,
+            "-V" | "--version" => {
+                println!("dmrun-lsp {}", env!("CARGO_PKG_VERSION"));
+                std::process::exit(0);
+            }
             "-h" | "--help" => {
                 eprintln!(
-                    "Usage: dmrun-lsp [--mcp [--workspace <dir>] [--dmrun-bin <path>] [--dap-bin <path>]] [--dme <world.dme>] [-D NAME[=VAL]]... [--benchmark <world.dme> [--json]] [--dmi-inspect <file.dmi>] [--dmi-save <file.dmi>] [--dmi-create <file.dmi>] [--dmm-summary <file.dmm> [z]] [--dmm-tile <file.dmm> <x> <y> [z]] [--dmm-search <file.dmm> <query>]"
+                    "Usage: dmrun-lsp [--version] [--mcp [--workspace <dir>] [--dmrun-bin <path>] [--dap-bin <path>]] [--dme <world.dme>] [-D NAME[=VAL]]... [--benchmark <world.dme> [--json]] [--dmi-inspect <file.dmi>] [--dmi-save <file.dmi>] [--dmi-create <file.dmi>] [--dmm-summary <file.dmm> [z]] [--dmm-tile <file.dmm> <x> <y> [z]] [--dmm-search <file.dmm> <query>]"
                 );
                 std::process::exit(0);
             }

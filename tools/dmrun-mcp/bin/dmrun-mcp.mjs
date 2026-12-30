@@ -99,8 +99,8 @@ export function resolveLocalBinary(name = "dmrun-lsp", opts = {}) {
   const cwd = opts.cwd ?? process.cwd();
   const scriptDir = path.dirname(fileURLToPath(import.meta.url));
   const repoRoot = path.resolve(scriptDir, "..", "..", "..");
-  const candidateRoots = [cwd, repoRoot, path.resolve(cwd, "..", "dmrun")];
-  for (const root of candidateRoots) {
+  // Check current workspace & package repo release builds first (never let stale sibling debug builds shadow ~/.local/bin).
+  for (const root of [cwd, repoRoot]) {
     for (const rel of [path.join("target", "release", binFile), path.join("target", "debug", binFile)]) {
       const p = path.join(root, rel);
       if (isExecutableFile(p)) return p;
@@ -133,6 +133,9 @@ export function resolveLocalBinary(name = "dmrun-lsp", opts = {}) {
     const p = path.join(dir, binFile);
     if (isExecutableFile(p)) return p;
   }
+
+  const siblingRelease = path.join(path.resolve(cwd, "..", "dmrun"), "target", "release", binFile);
+  if (isExecutableFile(siblingRelease)) return siblingRelease;
 
   const pathEnv = (opts.env ?? process.env).PATH || "";
   for (const dir of pathEnv.split(path.delimiter).filter(Boolean)) {
@@ -256,9 +259,29 @@ async function downloadPrebuiltToolchain(target) {
 
 async function main() {
   const userArgs = process.argv.slice(2);
+  if (userArgs.includes("-V") || userArgs.includes("--version")) {
+    const pkgPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "package.json");
+    let pkgVer = "unknown";
+    try {
+      pkgVer = JSON.parse(fs.readFileSync(pkgPath, "utf8")).version || "unknown";
+    } catch {
+      // ignore
+    }
+    const localBin = resolveLocalBinary("dmrun-lsp");
+    let lspVer = "";
+    if (localBin) {
+      try {
+        lspVer = ` (${execFileSync(localBin, ["--version"], { encoding: "utf8", timeout: 3000 }).trim()})`;
+      } catch {
+        // ignore older binaries without --version
+      }
+    }
+    process.stdout.write(`@dmrun/mcp ${pkgVer}${lspVer}\n`);
+    process.exit(0);
+  }
   if (userArgs.includes("-h") || userArgs.includes("--help")) {
     process.stderr.write(
-      "Usage: dmrun-mcp [--lsp] [--workspace <dir>] [--dme <world.dme>] [-D NAME[=VAL]]... [--print-bin]\n" +
+      "Usage: dmrun-mcp [--version] [--lsp] [--workspace <dir>] [--dme <world.dme>] [-D NAME[=VAL]]... [--print-bin]\n" +
         "Launches DMRun's unified MCP server (`dmrun-lsp --mcp`) over stdio, or LSP server with `--lsp`.\n"
     );
     process.exit(0);

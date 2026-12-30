@@ -213,12 +213,17 @@ fn format_impl(
 
         if is_pp_line {
             let trimmed_end = raw_line.trim_end_matches([' ', '\t']);
-            state.in_pp_continuation = trimmed_end.ends_with('\\');
+            let is_define_line = started_in_pp || is_define_directive(raw_line);
+            if is_define_line {
+                scan_define_line_state(raw_line, &mut state);
+            }
+            state.in_pp_continuation =
+                !state.in_string() && state.block_comment_depth == 0 && trimmed_end.ends_with('\\');
             consecutive_blanks = 0;
 
             if !in_range || state.fmt_disabled {
                 outcomes.push(LineOutcome::Keep(raw_line.to_owned()));
-            } else if opts.trim_trailing_whitespace {
+            } else if opts.trim_trailing_whitespace && !state.in_string() {
                 outcomes.push(LineOutcome::Keep(trimmed_end.to_owned()));
             } else {
                 outcomes.push(LineOutcome::Keep(raw_line.to_owned()));
@@ -516,6 +521,127 @@ fn is_preprocessor_line(line: &str) -> bool {
             | "error"
             | "pragma"
     )
+}
+
+fn is_define_directive(line: &str) -> bool {
+    let trimmed = line.trim_start_matches([' ', '\t']);
+    let Some(after_hash) = trimmed.strip_prefix('#') else {
+        return false;
+    };
+    let after_ws = after_hash.trim_start_matches([' ', '\t']);
+    let word_len = after_ws
+        .bytes()
+        .take_while(|b| b.is_ascii_alphabetic())
+        .count();
+    &after_ws[..word_len] == "define"
+}
+
+/// Scan a `#define` line (or its `\`-continuation) strictly for cross-line string/comment openers
+/// (`{"`, `@{"`, `@(TERM)`, or unclosed `/*`) so subsequent lines inside `#define NAME {" ... "}`
+/// are treated as multiline string contents rather than DM code.
+fn scan_define_line_state(line: &str, state: &mut LexState) {
+    let bytes = line.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    while i < len {
+        let b = bytes[i];
+        if i + 1 < len && b == b'/' && bytes[i + 1] == b'/' {
+            break;
+        }
+        if i + 1 < len && b == b'/' && bytes[i + 1] == b'*' {
+            state.block_comment_depth += 1;
+            i += 2;
+            while i < len && state.block_comment_depth > 0 {
+                if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                    state.block_comment_depth += 1;
+                    i += 2;
+                } else if i + 1 < len && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    state.block_comment_depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        // Raw multiline strings `@{"..."}` or `@(TERM)...TERM`
+        if b == b'@' && i + 1 < len {
+            if i + 2 < len && bytes[i + 1] == b'{' && bytes[i + 2] == b'"' {
+                i += 3;
+                if let Some(rel) = find_subslice(&bytes[i..], b"\"}") {
+                    i += rel + 2;
+                } else {
+                    state.multiline_string = Some(Some(b"\"}".to_vec()));
+                    return;
+                }
+                continue;
+            }
+            if bytes[i + 1] == b'(' {
+                if let Some(close_rel) = bytes[i + 2..].iter().position(|&c| c == b')') {
+                    let term = bytes[i + 2..i + 2 + close_rel].to_vec();
+                    i = i + 2 + close_rel + 1;
+                    if !term.is_empty() {
+                        if let Some(rel) = find_subslice(&bytes[i..], &term) {
+                            i += rel + term.len();
+                        } else {
+                            state.multiline_string = Some(Some(term));
+                            return;
+                        }
+                    }
+                    continue;
+                }
+            }
+            i += 1;
+            continue;
+        }
+        // Cooked multiline string `{"..."}`
+        if i + 1 < len && b == b'{' && bytes[i + 1] == b'"' {
+            i += 2;
+            let mut closed = false;
+            while i < len {
+                if bytes[i] == b'\\' {
+                    i = (i + 2).min(len);
+                    continue;
+                }
+                if i + 1 < len && bytes[i] == b'"' && bytes[i + 1] == b'}' {
+                    i += 2;
+                    closed = true;
+                    break;
+                }
+                i += 1;
+            }
+            if !closed {
+                state.multiline_string = Some(None);
+                return;
+            }
+            continue;
+        }
+        // Ordinary `"..."` or `'...'` literals on the `#define` line
+        if b == b'"' || b == b'\'' {
+            let q = b;
+            i += 1;
+            while i < len {
+                if bytes[i] == b'\\' {
+                    i = (i + 2).min(len);
+                    continue;
+                }
+                if bytes[i] == q {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        i += 1;
+    }
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return None;
+    }
+    haystack.windows(needle.len()).position(|w| w == needle)
 }
 
 fn split_leading_ws(line: &str) -> (&str, &str) {
@@ -1448,5 +1574,43 @@ mod tests {
             "/datum/raw\n\tvar/s = @(END)\n    a=b,c   \n\n\n\nEND\n\tvar/y = 2\n"
         );
         assert!(format_document(&formatted2, opts).is_empty());
+    }
+
+    #[test]
+    fn preserves_define_multiline_js_html_and_css_strings_verbatim() {
+        let src = concat!(
+            "#define js_byjax {\"\n",
+            "function fn(){\n",
+            "    if(typeof(parent) !== 'undefined' && parent != null){\n",
+            "        return <html><head></head></html>;\n",
+            "    }\n",
+            "}\n",
+            "\"}\n",
+            "#define DEFAULT_CSS @{\"\n",
+            "@font-face { font-family: 'foo'; }\n",
+            "\"}\n",
+            "/datum/after\n",
+            "    var/x=1\n",
+        );
+        let opts = FormatOptions::default();
+        let edits = format_document(src, opts);
+        let formatted = apply_text_edits(src, &edits);
+        assert!(
+            formatted.contains("if(typeof(parent) !== 'undefined' && parent != null){"),
+            "JS inside #define multiline string must stay verbatim:\n{formatted}"
+        );
+        assert!(
+            formatted.contains("<html><head></head></html>"),
+            "HTML inside #define multiline string must stay verbatim:\n{formatted}"
+        );
+        assert!(
+            formatted.contains("@font-face { font-family: 'foo'; }"),
+            "CSS inside #define raw string must stay verbatim:\n{formatted}"
+        );
+        assert!(
+            formatted.ends_with("/datum/after\n\tvar/x = 1\n"),
+            "normal DM after #define multiline string should still format:\n{formatted}"
+        );
+        assert!(format_document(&formatted, opts).is_empty());
     }
 }

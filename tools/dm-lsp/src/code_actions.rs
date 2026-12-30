@@ -49,6 +49,7 @@ pub fn quick_overlay_diagnostics(text: &str) -> Vec<Value> {
     // Active `\`-continued `"..."` string: `(open_line0, open_col0)`.
     let mut continued_string: Option<(u32, u32)> = None;
     let mut in_pp_continuation = false;
+    let mut in_define_continuation = false;
 
     let mut delim_stack: Vec<OpenDelim> = Vec::new();
     let mut pp_if_stack: Vec<PpIfFrame> = Vec::new();
@@ -61,7 +62,23 @@ pub fn quick_overlay_diagnostics(text: &str) -> Vec<Value> {
 
         // Handle `\`-continued `#define` / `#warn` / `#error` / etc.
         if in_pp_continuation {
-            in_pp_continuation = line.trim_end_matches([' ', '\t']).ends_with('\\');
+            if in_define_continuation {
+                scan_define_multiline_openers(
+                    line,
+                    line0,
+                    &mut block_comment_stack,
+                    &mut multiline_string,
+                );
+            }
+            if multiline_string.is_some() || !block_comment_stack.is_empty() {
+                in_pp_continuation = false;
+                in_define_continuation = false;
+            } else {
+                in_pp_continuation = line.trim_end_matches([' ', '\t']).ends_with('\\');
+                if !in_pp_continuation {
+                    in_define_continuation = false;
+                }
+            }
             continue;
         }
 
@@ -124,9 +141,22 @@ pub fn quick_overlay_diagnostics(text: &str) -> Vec<Value> {
                             ));
                         }
                     }
+                    "define" => {
+                        scan_define_multiline_openers(
+                            line,
+                            line0,
+                            &mut block_comment_stack,
+                            &mut multiline_string,
+                        );
+                        if multiline_string.is_none() && block_comment_stack.is_empty() {
+                            in_pp_continuation = line.trim_end_matches([' ', '\t']).ends_with('\\');
+                            in_define_continuation = in_pp_continuation;
+                        }
+                    }
                     _ => {
-                        // `#define`, `#warn`, `#error`, `#include`, `#undef`, `#pragma`, etc.
+                        // `#warn`, `#error`, `#include`, `#undef`, `#pragma`, etc.
                         in_pp_continuation = line.trim_end_matches([' ', '\t']).ends_with('\\');
+                        in_define_continuation = false;
                     }
                 }
                 continue;
@@ -682,10 +712,14 @@ impl WorkspaceIndex {
                 continue;
             }
 
-            // 4. Typo Fix for `undefined-var` / `undefined-method` / `undefined-proc` / `undefined-ident`
+            // 4. Typo Fix for `undefined-var` / `undefined-method` / `undefined-proc` / `undefined-ident` / `undefined-type`
             if matches!(
                 code,
-                "undefined-var" | "undefined-method" | "undefined-proc" | "undefined-ident"
+                "undefined-var"
+                    | "undefined-method"
+                    | "undefined-proc"
+                    | "undefined-ident"
+                    | "undefined-type"
             ) {
                 self.push_undefined_symbol_typo_fixes(
                     path,
@@ -848,16 +882,16 @@ impl WorkspaceIndex {
         if stmt.is_empty() {
             return;
         }
-        // Do not wrap a proc header line itself (fallback location if sleep loc was builtin).
-        if stmt.starts_with('/') && stmt.contains('(') && !stmt.contains('=') {
+        // Do not wrap a proc header line itself (fallback location if sleep loc was builtin),
+        // or standalone `/proc/...(...)` only if it's a proc header at col 0.
+        if indent.is_empty() && stmt.starts_with('/') && stmt.contains('(') && !stmt.contains('=') {
             return;
         }
 
         let line_end_col = utf16_len(line);
-        let spawn_replacement = format!("{indent}spawn(0){eol}{indent}\t{stmt}");
         let has_invoke_async = self.macros.contains_key("INVOKE_ASYNC");
 
-        // If `INVOKE_ASYNC` macro exists and the line is a direct user proc call, offer it too.
+        // If `INVOKE_ASYNC` macro exists and the line is a direct standalone user proc call, offer it too.
         let mut invoke_action: Option<Value> = None;
         if has_invoke_async {
             if let Some((recv, callee, args_str, trailing_comment)) = parse_simple_call_stmt(stmt)
@@ -868,16 +902,21 @@ impl WorkspaceIndex {
                     callee,
                     "sleep" | "input" | "alert" | "winget" | "shell" | "Export"
                 );
-                if !is_builtin_blocking && (recv.is_none() || recv == Some("src")) {
+                if !is_builtin_blocking {
                     let (current_type, _) =
                         self.enclosing_type_at(path, diag_line0 as u32 + 1, text);
+                    let is_explicit_global = recv == Some("/proc");
                     let on_self = recv == Some("src")
-                        || (!current_type.is_empty()
+                        || (recv.is_none()
+                            && !current_type.is_empty()
                             && self
                                 .tree
                                 .find(&current_type)
                                 .is_some_and(|ty| ty.get_proc(callee).is_some()));
-                    let is_global_only = !on_self && self.tree.root().get_proc(callee).is_some();
+                    let is_global_only = is_explicit_global
+                        || (recv.is_none()
+                            && !on_self
+                            && self.tree.root().get_proc(callee).is_some());
 
                     let (target_arg, proc_ref) = if is_global_only {
                         let global_target = if self.macros.contains_key("GLOBAL_PROC") {
@@ -891,6 +930,9 @@ impl WorkspaceIndex {
                             format!("/proc/{callee}")
                         };
                         (global_target, pref)
+                    } else if let Some(other_recv) = recv.filter(|&r| r != "src") {
+                        let pref = format!(".proc/{callee}");
+                        (other_recv, pref)
                     } else {
                         let pref = if self.macros.contains_key("PROC_REF") {
                             format!("PROC_REF({callee})")
@@ -907,7 +949,7 @@ impl WorkspaceIndex {
                     };
                     let replacement = format!("{indent}{call_expr}{trailing_comment}");
                     invoke_action = Some(json!({
-                        "title": "Wrap call with INVOKE_ASYNC(src, ...)",
+                        "title": format!("Wrap call with INVOKE_ASYNC({target_arg}, ...)"),
                         "kind": "quickfix",
                         "isPreferred": true,
                         "diagnostics": [diag],
@@ -927,23 +969,44 @@ impl WorkspaceIndex {
             }
         }
 
-        out.push(json!({
-            "title": "Wrap blocking call in spawn(0)",
-            "kind": "quickfix",
-            "isPreferred": invoke_action.is_none(),
-            "diagnostics": [diag],
-            "edit": {
-                "changes": {
-                    uri: [{
-                        "range": {
-                            "start": { "line": diag_line0 as u32, "character": 0 },
-                            "end": { "line": diag_line0 as u32, "character": line_end_col }
-                        },
-                        "newText": spawn_replacement
-                    }]
+        // Check if wrapping in `spawn(0)` would break a `var/x = ...` declaration referenced later in the proc.
+        let unsafe_var_decl = extract_declared_local_var(stmt).is_some_and(|var_name| {
+            local_var_used_after_line(lines, diag_line0, indent.len(), var_name)
+        });
+
+        if !unsafe_var_decl {
+            // If this statement opens an indented child block (e.g. `if(do_after(...))`),
+            // include and re-indent the entire child block so control flow stays intact!
+            let block_end = find_indented_block_end(lines, diag_line0, indent);
+            let mut spawn_replacement = format!("{indent}spawn(0){eol}{indent}\t{stmt}");
+            for &child in &lines[diag_line0 + 1..=block_end] {
+                spawn_replacement.push_str(eol);
+                if child.trim().is_empty() {
+                    spawn_replacement.push_str(child);
+                } else {
+                    spawn_replacement.push('\t');
+                    spawn_replacement.push_str(child);
                 }
             }
-        }));
+            let end_col = utf16_len(lines[block_end]);
+            out.push(json!({
+                "title": "Wrap blocking call in spawn(0)",
+                "kind": "quickfix",
+                "isPreferred": invoke_action.is_none(),
+                "diagnostics": [diag],
+                "edit": {
+                    "changes": {
+                        uri: [{
+                            "range": {
+                                "start": { "line": diag_line0 as u32, "character": 0 },
+                                "end": { "line": block_end as u32, "character": end_col }
+                            },
+                            "newText": spawn_replacement
+                        }]
+                    }
+                }
+            }));
+        }
 
         if let Some(action) = invoke_action {
             out.push(action);
@@ -1142,6 +1205,80 @@ impl WorkspaceIndex {
                 }
                 collect_root_vars(self.tree.root(), &mut candidates);
             }
+            "undefined-type" => {
+                let norm_bad = if bad_name.starts_with('/') {
+                    bad_name.to_owned()
+                } else {
+                    format!("/{bad_name}")
+                };
+                let (parent_prefix, bad_leaf) = match norm_bad.rsplit_once('/') {
+                    Some((p, l)) => (p, l),
+                    None => ("", norm_bad.as_str()),
+                };
+                let bad_leaf_lc = bad_leaf.to_ascii_lowercase();
+                let mut ranked: Vec<(usize, usize, usize, String)> = Vec::new();
+                if let Some(parent_ty) = if parent_prefix.is_empty() {
+                    Some(self.tree.root())
+                } else {
+                    self.tree.find(parent_prefix)
+                } {
+                    for child in parent_ty.children() {
+                        let leaf = child.name();
+                        let dist = levenshtein(bad_leaf, leaf);
+                        if dist <= 3 {
+                            let ci = levenshtein(&bad_leaf_lc, &leaf.to_ascii_lowercase());
+                            ranked.push((dist, ci, child.path.len(), child.path.clone()));
+                        }
+                    }
+                }
+                if ranked.is_empty() && !parent_prefix.is_empty() {
+                    for ty in self.tree.iter_types() {
+                        if ty.is_root() || !ty.path.starts_with(parent_prefix) {
+                            continue;
+                        }
+                        let dist = levenshtein(&norm_bad, &ty.path);
+                        if dist <= 3 {
+                            let ci = levenshtein(&norm_bad.to_ascii_lowercase(), &ty.path.to_ascii_lowercase());
+                            ranked.push((dist, ci, ty.path.len(), ty.path.clone()));
+                        }
+                    }
+                }
+                ranked.sort();
+                ranked.truncate(3);
+
+                let diag_byte = char_col_to_byte(line, diag_col0);
+                let Some((s_byte, e_byte)) = find_literal_span_near(line, bad_name, diag_byte)
+                else {
+                    return;
+                };
+                let start_col = byte_to_utf16_col(line, s_byte);
+                let end_col = byte_to_utf16_col(line, e_byte);
+                for (idx, (dist, _, _, cand)) in ranked.into_iter().enumerate() {
+                    let replacement = if bad_name.starts_with('/') {
+                        cand.clone()
+                    } else {
+                        cand.trim_start_matches('/').to_owned()
+                    };
+                    out.push(json!({
+                        "title": format!("Replace '{bad_name}' with '{cand}'"),
+                        "kind": "quickfix",
+                        "isPreferred": idx == 0 && dist <= 2,
+                        "diagnostics": [diag],
+                        "edit": {
+                            "changes": {
+                                uri: [{
+                                    "range": {
+                                        "start": { "line": diag_line0 as u32, "character": start_col },
+                                        "end": { "line": diag_line0 as u32, "character": end_col }
+                                    },
+                                    "newText": replacement
+                                }]
+                            }
+                        }
+                    }));
+                }
+                return;
+            }
             _ => return,
         }
 
@@ -1260,6 +1397,32 @@ impl WorkspaceIndex {
             return;
         }
 
+        // Context safety guards: never allow extracting a standalone whole statement (e.g. `sleep(10)`),
+        // a proc callee name before `(` (e.g. `src.foo()`), a member access RHS after `.` / `:` / `?.`,
+        // a type path inside `var/<type>/<name>`, or an assignment LHS before `=`.
+        let before = &line[..expr_start];
+        let after = &line[expr_end..];
+        let before_trimmed = before.trim_end();
+        let after_trimmed = after.trim_start();
+        if before_trimmed.is_empty() && (after_trimmed.is_empty() || after_trimmed.starts_with("//"))
+        {
+            return;
+        }
+        if before_trimmed.ends_with('.')
+            || before_trimmed.ends_with(':')
+            || before.ends_with("var")
+            || before_trimmed.ends_with("var/")
+        {
+            return;
+        }
+        if after_trimmed.starts_with('(')
+            || after_trimmed.starts_with('/')
+            || (after_trimmed.starts_with('=') && !after_trimmed.starts_with("=="))
+        {
+            return;
+        }
+
+        let var_name = choose_fresh_extracted_name(lines, line_idx);
         let indent = leading_ws(line);
         let replace_start_col = byte_to_utf16_col(line, expr_start);
         let replace_end_col = byte_to_utf16_col(line, expr_end);
@@ -1270,7 +1433,7 @@ impl WorkspaceIndex {
                     "start": { "line": start_line as u32, "character": 0 },
                     "end": { "line": start_line as u32, "character": replace_end_col }
                 },
-                "newText": format!("{indent}var/extracted = {selected}{eol}extracted")
+                "newText": format!("{indent}var/{var_name} = {selected}{eol}{var_name}")
             })]
         } else {
             vec![
@@ -1279,14 +1442,14 @@ impl WorkspaceIndex {
                         "start": { "line": start_line as u32, "character": 0 },
                         "end": { "line": start_line as u32, "character": 0 }
                     },
-                    "newText": format!("{indent}var/extracted = {selected}{eol}")
+                    "newText": format!("{indent}var/{var_name} = {selected}{eol}")
                 }),
                 json!({
                     "range": {
                         "start": { "line": start_line as u32, "character": replace_start_col },
                         "end": { "line": start_line as u32, "character": replace_end_col }
                     },
-                    "newText": "extracted"
+                    "newText": var_name
                 }),
             ]
         };
@@ -1438,19 +1601,258 @@ fn parse_simple_call_stmt(stmt: &str) -> Option<(Option<&str>, &str, &str, &str)
         return None;
     }
 
+    if let Some(after_global) = head.strip_prefix("/proc/") {
+        if is_valid_ident(after_global) && !is_dm_control_keyword(after_global) {
+            return Some((Some("/proc"), after_global, args, trailing_comment));
+        }
+        return None;
+    }
+
     if let Some((recv, member)) = head.rsplit_once('.') {
         let recv = recv.trim_end_matches('?').trim();
         let member = member.trim();
-        if !recv.is_empty() && is_valid_ident(member) {
+        if !recv.is_empty()
+            && !recv.contains(' ')
+            && is_valid_ident(member)
+            && !is_dm_control_keyword(member)
+        {
             return Some((Some(recv), member, args, trailing_comment));
         }
         return None;
     }
 
-    if is_valid_ident(head) {
+    if is_valid_ident(head) && !is_dm_control_keyword(head) {
         return Some((None, head, args, trailing_comment));
     }
     None
+}
+
+fn is_dm_control_keyword(s: &str) -> bool {
+    matches!(
+        s,
+        "if" | "else"
+            | "for"
+            | "while"
+            | "do"
+            | "switch"
+            | "return"
+            | "spawn"
+            | "del"
+            | "throw"
+            | "try"
+            | "catch"
+            | "var"
+            | "set"
+            | "new"
+            | "list"
+            | "alist"
+    )
+}
+
+fn extract_declared_local_var(stmt: &str) -> Option<&str> {
+    let rest = stmt.strip_prefix("var/")?;
+    let lhs = rest.split('=').next()?.trim();
+    let name = lhs.rsplit('/').next()?.trim();
+    is_valid_ident(name).then_some(name)
+}
+
+fn local_var_used_after_line(
+    lines: &[&str],
+    decl_line0: usize,
+    base_indent_len: usize,
+    var_name: &str,
+) -> bool {
+    for &l in lines.iter().skip(decl_line0 + 1) {
+        let trimmed = l.trim();
+        if trimmed.is_empty() || trimmed.starts_with("//") {
+            continue;
+        }
+        let ws_len = leading_ws(l).len();
+        if ws_len < base_indent_len {
+            break;
+        }
+        if contains_ident_word(l, var_name) {
+            return true;
+        }
+    }
+    false
+}
+
+fn contains_ident_word(haystack: &str, ident: &str) -> bool {
+    let bytes = haystack.as_bytes();
+    let mut search = 0usize;
+    while let Some(rel) = haystack[search..].find(ident) {
+        let s = search + rel;
+        let e = s + ident.len();
+        let left_ok = s == 0 || !is_ident_byte(bytes[s - 1]);
+        let right_ok = e == bytes.len() || !is_ident_byte(bytes[e]);
+        if left_ok && right_ok {
+            return true;
+        }
+        search = s + 1;
+    }
+    false
+}
+
+fn find_indented_block_end(lines: &[&str], start_line0: usize, base_indent: &str) -> usize {
+    let base_len = base_indent.len();
+    let mut end = start_line0;
+    let mut idx = start_line0 + 1;
+    while idx < lines.len() {
+        let l = lines[idx];
+        if l.trim().is_empty() {
+            idx += 1;
+            continue;
+        }
+        let ws = leading_ws(l);
+        if ws.len() > base_len && ws.starts_with(base_indent) {
+            end = idx;
+            idx += 1;
+        } else {
+            break;
+        }
+    }
+    end
+}
+
+fn choose_fresh_extracted_name(lines: &[&str], line_idx: usize) -> String {
+    // Find enclosing proc header upwards and proc end downwards to scan used identifiers.
+    let mut start = line_idx;
+    while start > 0 {
+        let l = lines[start];
+        if !l.is_empty() && !l.starts_with([' ', '\t']) && !l.trim_start().starts_with("//") {
+            break;
+        }
+        start -= 1;
+    }
+    let mut end = line_idx + 1;
+    while end < lines.len() {
+        let l = lines[end];
+        if !l.is_empty()
+            && !l.starts_with([' ', '\t'])
+            && !l.trim_start().starts_with("//")
+            && !l.trim_start().starts_with('#')
+        {
+            break;
+        }
+        end += 1;
+    }
+    let scope_lines = &lines[start..end];
+    if !scope_lines
+        .iter()
+        .any(|l| contains_ident_word(l, "extracted"))
+    {
+        return "extracted".to_owned();
+    }
+    for n in 2..=99 {
+        let cand = format!("extracted_{n}");
+        if !scope_lines.iter().any(|l| contains_ident_word(l, &cand)) {
+            return cand;
+        }
+    }
+    "extracted_val".to_owned()
+}
+
+fn scan_define_multiline_openers(
+    line: &str,
+    line0: u32,
+    block_comment_stack: &mut Vec<(u32, u32)>,
+    multiline_string: &mut Option<(u32, u32, Option<Vec<u8>>)>,
+) {
+    let bytes = line.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    while i < len {
+        let b = bytes[i];
+        if i + 1 < len && b == b'/' && bytes[i + 1] == b'/' {
+            break;
+        }
+        if i + 1 < len && b == b'/' && bytes[i + 1] == b'*' {
+            block_comment_stack.push((line0, byte_to_utf16_col(line, i)));
+            i += 2;
+            while i < len && !block_comment_stack.is_empty() {
+                if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                    block_comment_stack.push((line0, byte_to_utf16_col(line, i)));
+                    i += 2;
+                } else if i + 1 < len && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    block_comment_stack.pop();
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        if b == b'@' && i + 1 < len {
+            let open_col0 = byte_to_utf16_col(line, i);
+            if i + 2 < len && bytes[i + 1] == b'{' && bytes[i + 2] == b'"' {
+                i += 3;
+                if let Some(pos) = find_bytes(&bytes[i..], b"\"}") {
+                    i += pos + 2;
+                } else {
+                    *multiline_string = Some((line0, open_col0, Some(b"\"}".to_vec())));
+                    return;
+                }
+                continue;
+            }
+            if bytes[i + 1] == b'(' {
+                if let Some(close_rel) = bytes[i + 2..].iter().position(|&c| c == b')') {
+                    let term = bytes[i + 2..i + 2 + close_rel].to_vec();
+                    i = i + 2 + close_rel + 1;
+                    if !term.is_empty() {
+                        if let Some(pos) = find_bytes(&bytes[i..], &term) {
+                            i += pos + term.len();
+                        } else {
+                            *multiline_string = Some((line0, open_col0, Some(term)));
+                            return;
+                        }
+                    }
+                    continue;
+                }
+            }
+            i += 1;
+            continue;
+        }
+        if i + 1 < len && b == b'{' && bytes[i + 1] == b'"' {
+            let open_col0 = byte_to_utf16_col(line, i);
+            i += 2;
+            let mut closed = false;
+            while i < len {
+                if bytes[i] == b'\\' {
+                    i = advance_escaped(bytes, i);
+                    continue;
+                }
+                if i + 1 < len && bytes[i] == b'"' && bytes[i + 1] == b'}' {
+                    i += 2;
+                    closed = true;
+                    break;
+                }
+                i += 1;
+            }
+            if !closed {
+                *multiline_string = Some((line0, open_col0, None));
+                return;
+            }
+            continue;
+        }
+        if b == b'"' || b == b'\'' {
+            let q = b;
+            i += 1;
+            while i < len {
+                if bytes[i] == b'\\' {
+                    i = advance_escaped(bytes, i);
+                    continue;
+                }
+                if bytes[i] == q {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        i += 1;
+    }
 }
 
 fn is_valid_ident(s: &str) -> bool {
@@ -2233,6 +2635,186 @@ mod tests {
         assert!(
             u_patched.contains("\tvar/extracted = \"世界\"\n\tvar/msg = \"你好\" + extracted\n"),
             "unexpected Unicode extract result:\n{u_patched}"
+        );
+    }
+
+    #[test]
+    fn field_test_regressions_define_strings_sleep_blocks_extract_guards_and_undefined_type() {
+        // 1. `#define NAME {" ... @font-face { ... "}` must yield ZERO overlay syntax diagnostics!
+        let js_html_dm = concat!(
+            "#define js_byjax {\"\n",
+            "function fn(){\n",
+            "    if(typeof(parent) !== 'undefined'){\n",
+            "        @font-face { src: url('x'); }\n",
+            "    }\n",
+            "}\n",
+            "\"}\n",
+            "/datum/ok\n",
+            "\tvar/x = 1\n",
+        );
+        let diags = quick_overlay_diagnostics(js_html_dm);
+        assert!(
+            diags.is_empty(),
+            "expected 0 overlay diagnostics on #define multiline string, got: {diags:#?}"
+        );
+
+        // 2. `should-not-sleep` on `if(do_after(...))` block, `var/res = ...`, and `/proc/global_sleepy(...)`
+        let dir = tempfile::tempdir().unwrap();
+        let dme = dir.path().join("reg.dme");
+        let src = concat!(
+            "#define INVOKE_ASYNC(T, P, A...) spawn(0) call(T, P)(##A)\n",
+            "#define GLOBAL_PROC \"global\"\n",
+            "#define GLOBAL_PROC_REF(X) /proc/##X\n",
+            "/proc/global_sleepy(a, b)\n",
+            "\tsleep(1)\n",
+            "/obj/machinery/power/apc\n",
+            "\tvar/x = 1\n",
+            "/datum/worker/proc/run(mob/user)\n",
+            "\tif(global_sleepy(1, 2))\n",
+            "\t\treturn TRUE\n",
+            "\tvar/res = global_sleepy(1, 2)\n",
+            "\treturn res\n",
+            "/datum/worker/proc/run2()\n",
+            "\t/proc/global_sleepy(1, 2)\n",
+            "\tvar/extracted = 1\n",
+            "\tvar/y = (1 + 2) + extracted\n",
+            "\tsrc.run2()\n",
+            "\tvar/obj/machinery/power/apcc/A\n",
+        );
+        fs::write(&dme, src).unwrap();
+        let idx = WorkspaceIndex::build(&dme, &[], &HashMap::new()).unwrap();
+        let uri = path_to_uri(&dme).unwrap();
+
+        // 2a. `if(global_sleepy(1, 2))\n\t\treturn TRUE` -> NO `PROC_REF(if)`, and `spawn(0)` indents child line!
+        let if_diag = json!({
+            "range": { "start": { "line": 8, "character": 1 }, "end": { "line": 8, "character": 20 } },
+            "severity": 1,
+            "source": "dmrun-check",
+            "code": "should-not-sleep",
+            "message": "blocking call in SHOULD_NOT_SLEEP proc"
+        });
+        let if_actions = idx.code_actions(
+            &dme,
+            &if_diag["range"],
+            std::slice::from_ref(&if_diag),
+            &HashMap::new(),
+        );
+        assert!(
+            !if_actions
+                .iter()
+                .any(|a| a["title"].as_str().unwrap_or("").contains("INVOKE_ASYNC")),
+            "must NOT offer INVOKE_ASYNC on `if(...)`: {if_actions:#?}"
+        );
+        assert_eq!(if_actions.len(), 1);
+        let if_patched = apply_workspace_edit(src, &if_actions[0], &uri);
+        assert!(
+            if_patched.contains("\tspawn(0)\n\t\tif(global_sleepy(1, 2))\n\t\t\treturn TRUE\n"),
+            "spawn(0) must re-indent child block of `if`: \n{if_patched}"
+        );
+
+        // 2b. `var/res = global_sleepy(1, 2)` used on next line -> skip unsafe spawn(0)
+        let var_diag = json!({
+            "range": { "start": { "line": 10, "character": 1 }, "end": { "line": 10, "character": 25 } },
+            "severity": 1,
+            "source": "dmrun-check",
+            "code": "should-not-sleep",
+            "message": "blocking call"
+        });
+        let var_actions = idx.code_actions(
+            &dme,
+            &var_diag["range"],
+            std::slice::from_ref(&var_diag),
+            &HashMap::new(),
+        );
+        assert!(
+            var_actions.is_empty(),
+            "must NOT wrap used `var/res = ...` inside spawn(0): {var_actions:#?}"
+        );
+
+        // 2c. `/proc/global_sleepy(1, 2)` -> offers INVOKE_ASYNC(GLOBAL_PROC, GLOBAL_PROC_REF(global_sleepy), 1, 2)
+        let glob_diag = json!({
+            "range": { "start": { "line": 13, "character": 1 }, "end": { "line": 13, "character": 25 } },
+            "severity": 1,
+            "source": "dmrun-check",
+            "code": "should-not-sleep",
+            "message": "blocking call"
+        });
+        let glob_actions = idx.code_actions(
+            &dme,
+            &glob_diag["range"],
+            std::slice::from_ref(&glob_diag),
+            &HashMap::new(),
+        );
+        let inv = glob_actions
+            .iter()
+            .find(|a| a["title"].as_str().unwrap_or("").contains("INVOKE_ASYNC(GLOBAL_PROC"))
+            .expect("expected INVOKE_ASYNC(GLOBAL_PROC, ...) on /proc/global_sleepy");
+        let glob_patched = apply_workspace_edit(src, inv, &uri);
+        assert!(
+            glob_patched.contains("INVOKE_ASYNC(GLOBAL_PROC, GLOBAL_PROC_REF(global_sleepy), 1, 2)"),
+            "unexpected /proc/ INVOKE_ASYNC patch:\n{glob_patched}"
+        );
+
+        // 3. `refactor.extract`: picks `extracted_2` when `var/extracted` exists, rejects callee/type/standalone stmt!
+        let col_extract = idx.code_actions(
+            &dme,
+            &json!({ "start": { "line": 15, "character": 9 }, "end": { "line": 15, "character": 16 } }),
+            &[],
+            &HashMap::new(),
+        );
+        assert_eq!(col_extract.len(), 1);
+        let col_patched = apply_workspace_edit(src, &col_extract[0], &uri);
+        assert!(
+            col_patched.contains("\tvar/extracted_2 = (1 + 2)\n\tvar/y = extracted_2 + extracted\n"),
+            "expected collision-free extracted_2:\n{col_patched}"
+        );
+        // Reject `run2` in `\tsrc.run2()`
+        assert!(idx
+            .code_actions(
+                &dme,
+                &json!({ "start": { "line": 16, "character": 5 }, "end": { "line": 16, "character": 9 } }),
+                &[],
+                &HashMap::new(),
+            )
+            .is_empty());
+        // Reject whole standalone statement `\tsrc.run2()`
+        assert!(idx
+            .code_actions(
+                &dme,
+                &json!({ "start": { "line": 16, "character": 1 }, "end": { "line": 16, "character": 11 } }),
+                &[],
+                &HashMap::new(),
+            )
+            .is_empty());
+        // Reject type path inside `var/obj/machinery/power/apcc/A`
+        assert!(idx
+            .code_actions(
+                &dme,
+                &json!({ "start": { "line": 17, "character": 4 }, "end": { "line": 17, "character": 29 } }),
+                &[],
+                &HashMap::new(),
+            )
+            .is_empty());
+
+        // 4. `undefined-type` typo quick fix
+        let type_diag = json!({
+            "range": { "start": { "line": 17, "character": 4 }, "end": { "line": 17, "character": 29 } },
+            "severity": 1,
+            "source": "dmrun-check",
+            "code": "undefined-type",
+            "message": "undefined type '/obj/machinery/power/apcc'"
+        });
+        let type_actions = idx.code_actions(
+            &dme,
+            &type_diag["range"],
+            std::slice::from_ref(&type_diag),
+            &HashMap::new(),
+        );
+        assert!(
+            type_actions
+                .iter()
+                .any(|a| a["title"].as_str().unwrap_or("").contains("/obj/machinery/power/apc")),
+            "expected undefined-type Quick Fix suggesting /obj/machinery/power/apc: {type_actions:#?}"
         );
     }
 }

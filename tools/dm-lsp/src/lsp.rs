@@ -3,6 +3,8 @@
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 use anyhow::Result;
 use serde_json::{json, Value};
@@ -65,7 +67,8 @@ pub struct LspServer {
     published_diag_paths: HashSet<PathBuf>,
     last_published_diags: HashMap<PathBuf, Value>,
     last_saved_hashes: HashMap<PathBuf, u64>,
-    bg_reindex_rx: Option<std::sync::mpsc::Receiver<(WorkspaceIndex, Option<PathBuf>)>>,
+    bg_reindex_rx: Option<std::sync::mpsc::Receiver<(u64, WorkspaceIndex, Option<PathBuf>)>>,
+    bg_reindex_gen: Arc<AtomicU64>,
     shutdown_requested: bool,
 }
 
@@ -105,12 +108,13 @@ impl LspServer {
             last_published_diags: HashMap::new(),
             last_saved_hashes: HashMap::new(),
             bg_reindex_rx: None,
+            bg_reindex_gen: Arc::new(AtomicU64::new(0)),
             shutdown_requested: false,
         }
     }
 
     fn poll_bg_reindex<W: Write>(&mut self, writer: &mut W) -> Result<()> {
-        let mut latest: Option<(WorkspaceIndex, Option<PathBuf>)> = None;
+        let mut latest: Option<(u64, WorkspaceIndex, Option<PathBuf>)> = None;
         let mut disconnected = false;
         if let Some(rx) = &self.bg_reindex_rx {
             loop {
@@ -128,12 +132,36 @@ impl LspServer {
             if disconnected {
                 self.bg_reindex_rx = None;
             }
-            if let Some((idx, focus)) = latest {
-                self.index = Some(idx);
-                self.publish_diagnostics(writer, focus.as_deref())?;
+            if let Some((gen, idx, focus)) = latest {
+                if gen == self.bg_reindex_gen.load(Ordering::Relaxed) {
+                    self.index = Some(idx);
+                    self.publish_diagnostics(writer, focus.as_deref())?;
+                }
             }
         }
         Ok(())
+    }
+
+    fn spawn_bg_reindex(&mut self, focus: Option<PathBuf>) {
+        if let Some(dme) = self.dme_path.clone() {
+            let gen = self.bg_reindex_gen.fetch_add(1, Ordering::Relaxed) + 1;
+            let gen_ref = Arc::clone(&self.bg_reindex_gen);
+            let defines = self.defines.clone();
+            let overlays = self.overlays.clone();
+            let (tx, rx) = std::sync::mpsc::channel();
+            self.bg_reindex_rx = Some(rx);
+            std::thread::spawn(move || {
+                // Skip superseded rebuild if another save/close arrived before we even start.
+                if gen_ref.load(Ordering::Relaxed) != gen {
+                    return;
+                }
+                if let Ok(idx) = WorkspaceIndex::build(&dme, &defines, &overlays) {
+                    if gen_ref.load(Ordering::Relaxed) == gen {
+                        let _ = tx.send((gen, idx, focus));
+                    }
+                }
+            });
+        }
     }
 
     /// Run the LSP message loop until `exit` or EOF. Returns the process exit code.
@@ -619,19 +647,8 @@ impl LspServer {
         if large_ws {
             // Never freeze the single-threaded LSP stdio loop for 7s on large SS13 saves:
             // rebuild the WorkspaceIndex asynchronously on a background worker thread while
-            // hover/completion/signatureHelp/definition continue serving from overlays in <5ms!
-            if let Some(dme) = self.dme_path.clone() {
-                let defines = self.defines.clone();
-                let overlays = self.overlays.clone();
-                let focus = Some(path);
-                let (tx, rx) = std::sync::mpsc::channel();
-                self.bg_reindex_rx = Some(rx);
-                std::thread::spawn(move || {
-                    if let Ok(idx) = WorkspaceIndex::build(&dme, &defines, &overlays) {
-                        let _ = tx.send((idx, focus));
-                    }
-                });
-            }
+            // hover/completion/formatting/codeAction continue serving from overlays in <5ms!
+            self.spawn_bg_reindex(Some(path));
             return Ok(());
         }
         self.reindex(writer, Some(&path))
@@ -651,7 +668,15 @@ impl LspServer {
         let prev = self.overlays.remove(&path);
         let disk = std::fs::read_to_string(&path).ok();
         if prev != disk {
-            self.reindex(writer, Some(&path))?;
+            let large_ws = self.index.as_ref().is_some_and(|i| i.stats.files > 200);
+            if large_ws {
+                // Re-publish disk diagnostics for this closed file immediately and avoid
+                // blocking unrelated buffer-local requests with a 7s synchronous reparse!
+                self.publish_for_file(writer, &path)?;
+                self.spawn_bg_reindex(Some(path));
+            } else {
+                self.reindex(writer, Some(&path))?;
+            }
         }
         Ok(())
     }

@@ -356,7 +356,7 @@ impl McpServer {
                 "name": "dmrun-mcp",
                 "version": env!("CARGO_PKG_VERSION")
             },
-            "instructions": "Unified DMRun toolchain server for DreamMaker / SS13 codebases. Semantic tools auto-refresh on file edits, preserve active preprocessor defines (e.g. UNIT_TESTS) across calls, and return 1-based file:line locations with source previews: dm_workspace_info, dm_diagnostics (compile, semantic body checks, DreamChecker contracts, and DMI validation), dm_type_info (filter, file_prefix, proc_overrides), dm_symbol_search (exact/prefix-ranked), dm_inspect_position (with TYPE_PROC_REF, ..(), AddComponent named args, dotted macros, and call-site macro expansion), dm_references (type-scoped), dm_rename (type-scoped dry-run/apply), dm_signal_graph (DCS signal emitters/listeners, Component/Element attachments, and TGUI DM<->TSX mapping), and dm_engine_source. Asset tools support lossless edits and multimodal PNG previews: dm_dmm_lint, dm_dmm_inspect (minimap PNG), dm_dmm_patch, dm_dmi_inspect (render PNG), and dm_gags_inspect (supports type_path, reference layers, and render PNG). Runtime & live debugging tools: dm_run_headless (strict lenient=false by default), dm_hot_reload, dm_live_world, dm_inspect_artifact, and dm_debug_session (real VM pause, line breakpoints, stepping, multi-frame stack, expandable variables, and live frame evaluation)."
+            "instructions": "Unified DMRun toolchain server for DreamMaker / SS13 codebases. Semantic tools auto-refresh on file edits, preserve active preprocessor defines (e.g. UNIT_TESTS) across calls, and return 1-based file:line locations with source previews: dm_workspace_info (with filtered/paginated unit_tests discovery), dm_diagnostics (compile, semantic body checks, DreamChecker contracts, and DMI validation), dm_type_info (location, filter, file_prefix, proc_overrides), dm_symbol_search (exact/prefix-ranked), dm_inspect_position (with TYPE_PROC_REF, ..(), AddComponent named args, dotted macros, and call-site macro expansion), dm_references (type-scoped), dm_rename (type-scoped dry-run/apply), dm_signal_graph (DCS signal emitters/listeners, Component/Element attachments, TGUI DM<->TSX mapping, and proc/signal/component call_graph), and dm_engine_source. Asset tools support lossless edits and multimodal PNG previews: dm_dmm_lint, dm_dmm_inspect (minimap PNG, tile/search, and workspace-wide type placements), dm_dmm_patch, dm_dmi_inspect (render PNG), and dm_gags_inspect (supports type_path, reference layers, and render PNG). Runtime & live debugging tools: dm_run_headless (strict lenient=false by default), dm_hot_reload, dm_live_world, dm_inspect_artifact, and dm_debug_session (real VM pause, line breakpoints, stepping, multi-frame stack, expandable variables, and live frame evaluation)."
         }))
     }
 
@@ -704,7 +704,76 @@ impl McpServer {
             "included_files_count": index.included_files.len(),
         });
         if include_unit_tests {
-            out["unit_tests"] = index.discover_unit_tests();
+            let raw_ut = index.discover_unit_tests();
+            let filter_lc = args
+                .get("unit_test_filter")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty());
+            let ut_limit = args
+                .get("unit_test_limit")
+                .and_then(Value::as_u64)
+                .unwrap_or(50)
+                .clamp(1, 500) as usize;
+            let requires_define = raw_ut
+                .get("requires_unit_tests_define")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let total = raw_ut.get("total").and_then(Value::as_u64).unwrap_or(0) as usize;
+            let all_tests = raw_ut
+                .get("tests")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+
+            let mut matched: Vec<Value> = Vec::new();
+            let mut group_counts: BTreeMap<String, usize> = BTreeMap::new();
+            for item in all_tests {
+                let name = item.get("name").and_then(Value::as_str).unwrap_or("");
+                let tp = item.get("type_path").and_then(Value::as_str).unwrap_or("");
+                let file = item.get("file").and_then(Value::as_str).unwrap_or("");
+                let grp = item.get("group").and_then(Value::as_str).unwrap_or("");
+                if let Some(ref f) = filter_lc {
+                    if !name.to_ascii_lowercase().contains(f)
+                        && !tp.to_ascii_lowercase().contains(f)
+                        && !file.to_ascii_lowercase().contains(f)
+                        && !grp.to_ascii_lowercase().contains(f)
+                    {
+                        continue;
+                    }
+                }
+                *group_counts.entry(grp.to_owned()).or_insert(0) += 1;
+                matched.push(json!({
+                    "type_path": tp,
+                    "name": name,
+                    "file": file,
+                    "line": item.get("line").cloned().unwrap_or(json!(1)),
+                    "run_line": item.get("run_line").cloned().unwrap_or(Value::Null),
+                    "group": grp,
+                }));
+            }
+            let matched_count = matched.len();
+            let truncated = matched_count > ut_limit;
+            matched.truncate(ut_limit);
+
+            let mut top_groups: Vec<(String, usize)> = group_counts.into_iter().collect();
+            top_groups.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            top_groups.truncate(20);
+            let groups_map: serde_json::Map<String, Value> = top_groups
+                .into_iter()
+                .map(|(k, v)| (k, json!(v)))
+                .collect();
+
+            out["unit_tests"] = json!({
+                "discovery_mode": if requires_define { "filesystem_fallback" } else { "indexed_object_tree" },
+                "requires_unit_tests_define": requires_define,
+                "total": total,
+                "matched": matched_count,
+                "returned": matched.len(),
+                "truncated": truncated,
+                "groups": groups_map,
+                "tests": matched,
+            });
         }
         Ok(out)
     }
@@ -1536,32 +1605,100 @@ impl McpServer {
                 Ok(index.tgui_map(q, limit))
             }
             "call_graph" => {
-                let raw_file = args
-                    .get("file")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.trim().is_empty())
-                    .ok_or_else(|| anyhow!("action='call_graph' requires 'file' and 1-based 'line'"))?;
-                let line1 = args
-                    .get("line")
-                    .and_then(Value::as_u64)
-                    .ok_or_else(|| anyhow!("action='call_graph' requires 1-based 'line'"))?;
-                let col1 = args.get("column").and_then(Value::as_u64).unwrap_or(1);
                 let depth = args.get("depth").and_then(Value::as_u64).unwrap_or(1) as usize;
-                let file_path = {
-                    let p = PathBuf::from(raw_file);
-                    if p.is_absolute() {
-                        normalize_path(&p)
+                let max_nodes = args
+                    .get("limit")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(60)
+                    .clamp(1, 200) as usize;
+                let overlays = HashMap::new();
+                let mut graph = if let Some(proc_name) = args
+                    .get("proc_name")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let tp = args
+                        .get("type_path")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    index.call_graph_for_proc_name(
+                        tp,
+                        proc_name,
+                        depth,
+                        max_nodes,
+                        file_prefix,
+                        &overlays,
+                    )
+                } else {
+                    let raw_file = args
+                        .get("file")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                        .ok_or_else(|| {
+                            anyhow!(
+                                "action='call_graph' requires ('file' + 1-based 'line') or ('type_path' + 'proc_name')"
+                            )
+                        })?;
+                    let line1 = args
+                        .get("line")
+                        .and_then(Value::as_u64)
+                        .ok_or_else(|| anyhow!("action='call_graph' requires 1-based 'line'"))?;
+                    let file_path = {
+                        let p = PathBuf::from(raw_file);
+                        if p.is_absolute() {
+                            normalize_path(&p)
+                        } else {
+                            normalize_path(&index.env_dir.join(p))
+                        }
+                    };
+                    let line0 = line1.saturating_sub(1) as u32;
+                    let col0 = if let Some(sym) = args
+                        .get("symbol")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        std::fs::read_to_string(&file_path)
+                            .ok()
+                            .and_then(|txt| {
+                                txt.lines()
+                                    .nth(line0 as usize)
+                                    .and_then(|l| l.find(sym))
+                                    .map(|idx| l_utf16_prefix(&txt, line0 as usize, idx))
+                            })
+                            .unwrap_or(0)
                     } else {
-                        normalize_path(&index.env_dir.join(p))
-                    }
+                        args.get("column")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(1)
+                            .saturating_sub(1) as u32
+                    };
+                    index.call_graph_json_with_options(
+                        &file_path,
+                        line0,
+                        col0,
+                        depth,
+                        max_nodes,
+                        file_prefix,
+                        &overlays,
+                    )
                 };
-                Ok(index.call_graph_json(
-                    &file_path,
-                    line1.saturating_sub(1) as u32,
-                    col1.saturating_sub(1) as u32,
-                    depth,
-                    &HashMap::new(),
-                ))
+
+                // Strip redundant `abs_path` from MCP nodes to keep context compact.
+                if let Some(nodes) = graph.get_mut("nodes").and_then(Value::as_array_mut) {
+                    for node in nodes.iter_mut() {
+                        if let Some(obj) = node.as_object_mut() {
+                            obj.remove("abs_path");
+                        }
+                    }
+                    if nodes.is_empty() {
+                        graph["hint"] = json!(
+                            "No enclosing proc found at the requested location; pass a proc declaration/body line or 'type_path' + 'proc_name'."
+                        );
+                    }
+                }
+                Ok(graph)
             }
             other => bail!("unsupported dm_signal_graph action '{other}' (expected signal, type, tgui, or call_graph)"),
         }
@@ -1784,7 +1921,7 @@ impl McpServer {
                 .get("error")
                 .and_then(Value::as_str)
                 .unwrap_or("atelier error");
-            bail!("atelier HTTP {}: {msg}", resp.status);
+            bail!("{msg}");
         }
         Ok(parsed)
     }
@@ -2017,11 +2154,82 @@ impl McpServer {
                     .get("include_subtypes")
                     .and_then(Value::as_bool)
                     .unwrap_or(true);
-                let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(200) as usize;
+                let group_by_map = args
+                    .get("group_by_map")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let limit = args
+                    .get("limit")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(50)
+                    .clamp(1, 500) as usize;
                 let index = self.ensure_index(args, false)?;
-                Ok(ToolOutput::json(
-                    index.find_dmm_placements(tp, include_subtypes, limit),
-                ))
+                let fetch_limit = if group_by_map { 5000 } else { limit };
+                let mut res = index.find_dmm_placements(tp, include_subtypes, fetch_limit);
+
+                if group_by_map {
+                    let mut by_map: BTreeMap<String, (usize, Value)> = BTreeMap::new();
+                    if let Some(arr) = res.get("placements").and_then(Value::as_array) {
+                        for item in arr {
+                            let mp = item
+                                .get("map_path")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_owned();
+                            let count_in_map = item
+                                .get("count_in_map")
+                                .and_then(Value::as_u64)
+                                .unwrap_or(1) as usize;
+                            by_map.entry(mp).or_insert_with(|| {
+                                (
+                                    count_in_map,
+                                    json!({
+                                        "x": item.get("x").cloned().unwrap_or(Value::Null),
+                                        "y": item.get("y").cloned().unwrap_or(Value::Null),
+                                        "z": item.get("z").cloned().unwrap_or(Value::Null),
+                                        "exact_path": item.get("exact_path").cloned().unwrap_or(Value::Null),
+                                    }),
+                                )
+                            });
+                        }
+                    }
+                    let mut maps: Vec<Value> = by_map
+                        .into_iter()
+                        .map(|(mp, (count, sample))| {
+                            json!({ "path": mp, "count": count, "sample": sample })
+                        })
+                        .collect();
+                    maps.sort_by(|a, b| {
+                        b["count"]
+                            .as_u64()
+                            .unwrap_or(0)
+                            .cmp(&a["count"].as_u64().unwrap_or(0))
+                    });
+                    let truncated = maps.len() > limit;
+                    maps.truncate(limit);
+                    return Ok(ToolOutput::json(json!({
+                        "type_path": res.get("type_path").cloned().unwrap_or(json!(tp)),
+                        "group_by_map": true,
+                        "total_maps_matched": res.get("total_maps_matched").cloned().unwrap_or(json!(0)),
+                        "total_placements": res.get("total_placements").cloned().unwrap_or(json!(0)),
+                        "returned_maps": maps.len(),
+                        "truncated": truncated,
+                        "maps": maps,
+                    })));
+                }
+
+                // Compact MCP placement entries: add canonical `path` alias and drop redundant `abs_path`.
+                if let Some(arr) = res.get_mut("placements").and_then(Value::as_array_mut) {
+                    for item in arr.iter_mut() {
+                        if let Some(obj) = item.as_object_mut() {
+                            obj.remove("abs_path");
+                            if let Some(mp) = obj.get("map_path").cloned() {
+                                obj.insert("path".to_owned(), mp);
+                            }
+                        }
+                    }
+                }
+                Ok(ToolOutput::json(res))
             }
             other => bail!("unsupported dm_dmm_inspect action '{other}' (expected list, stations, summary, tile, search, or placements)"),
         }
@@ -2894,18 +3102,11 @@ impl McpServer {
                             let resolved_file = session.resolve_source_path(file);
                             let lines: Vec<Value> = entry
                                 .get("lines")
+                                .or_else(|| entry.get("breakpoints"))
                                 .and_then(Value::as_array)
                                 .map(|arr| {
                                     arr.iter()
-                                        .filter_map(|v| {
-                                            if let Some(l) = v.as_u64() {
-                                                Some(json!({ "line": l }))
-                                            } else if v.is_object() {
-                                                Some(v.clone())
-                                            } else {
-                                                None
-                                            }
-                                        })
+                                        .filter_map(normalize_dap_breakpoint_spec)
                                         .collect()
                                 })
                                 .unwrap_or_default();
@@ -2969,18 +3170,11 @@ impl McpServer {
                 let resolved_file = session.resolve_source_path(file);
                 let lines: Vec<Value> = args
                     .get("lines")
+                    .or_else(|| args.get("breakpoints"))
                     .and_then(Value::as_array)
                     .map(|arr| {
                         arr.iter()
-                            .filter_map(|v| {
-                                if let Some(l) = v.as_u64() {
-                                    Some(json!({ "line": l }))
-                                } else if v.is_object() {
-                                    Some(v.clone())
-                                } else {
-                                    None
-                                }
-                            })
+                            .filter_map(normalize_dap_breakpoint_spec)
                             .collect()
                     })
                     .unwrap_or_default();
@@ -3020,7 +3214,12 @@ impl McpServer {
                 let cmd = match action {
                     "continue" => "continue",
                     "pause" => "pause",
-                    "step" => match args.get("mode").and_then(Value::as_str).unwrap_or("next") {
+                    "step" => match args
+                        .get("mode")
+                        .or_else(|| args.get("step_kind"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("next")
+                    {
                         "in" | "stepIn" => "stepIn",
                         "out" | "stepOut" => "stepOut",
                         _ => "next",
@@ -3767,7 +3966,9 @@ pub fn tool_definitions() -> Value {
                     "workspace": { "type": "string", "description": "Workspace directory or .dme file path (defaults to cwd)." },
                     "dme": { "type": "string", "description": "Explicit .dme file path." },
                     "defines": { "type": "array", "items": { "type": "string" }, "description": "Extra preprocessor defines like ['CBT', 'UNIT_TESTS=1']." },
-                    "include_unit_tests": { "type": "boolean", "default": false, "description": "Include discovered /datum/unit_test/* suites in the workspace." },
+                    "include_unit_tests": { "type": "boolean", "default": false, "description": "Include discovered /datum/unit_test/* suites in the workspace (paginated by unit_test_limit)." },
+                    "unit_test_filter": { "type": "string", "description": "Optional case-insensitive substring filter for discovered unit tests (matches name, type_path, file, or group)." },
+                    "unit_test_limit": { "type": "integer", "default": 50, "description": "Maximum unit tests to return when include_unit_tests=true (1..500, default 50)." },
                     "refresh": { "type": "boolean", "description": "Force re-parsing the .dme workspace from disk." }
                 }
             }
@@ -3910,9 +4111,11 @@ pub fn tool_definitions() -> Value {
                     "signal": { "type": "string", "description": "For action='signal': COMSIG_* macro name (e.g. 'COMSIG_ATOM_EXAMINE')." },
                     "type_path": { "type": "string", "description": "For action='type' or 'tgui': DM type path (e.g. '/datum/component/radioactive_emitter', '/obj/machinery/power/apc')." },
                     "interface": { "type": "string", "description": "For action='tgui': TGUI interface name (e.g. 'Apc')." },
-                    "file": { "type": "string", "description": "For action='call_graph': DM source file path." },
-                    "line": { "type": "integer", "description": "For action='call_graph': 1-based line number." },
-                    "column": { "type": "integer", "default": 1, "description": "For action='call_graph': 1-based column." },
+                    "file": { "type": "string", "description": "For action='call_graph': DM source file path (optional when type_path + proc_name are passed)." },
+                    "line": { "type": "integer", "description": "For action='call_graph': 1-based line number (optional when type_path + proc_name are passed)." },
+                    "column": { "type": "integer", "default": 1, "description": "For action='call_graph': 1-based column (defaults to 1, resolving enclosing proc automatically)." },
+                    "symbol": { "type": "string", "description": "For action='call_graph': optional callee/proc identifier on 'line' to target without counting columns." },
+                    "proc_name": { "type": "string", "description": "For action='call_graph': direct proc name on 'type_path' (e.g. 'close') without needing file:line." },
                     "depth": { "type": "integer", "default": 1, "description": "For action='call_graph': traversal depth (1..3)." },
                     "file_prefix": { "type": "string", "description": "Optional file filter." },
                     "limit": { "type": "integer", "default": 60 },
@@ -3968,6 +4171,7 @@ pub fn tool_definitions() -> Value {
                     "path": { "type": "string", "description": "Workspace-relative .dmm path (required for summary, tile, search)." },
                     "type_path": { "type": "string", "description": "For action='placements': DM type path to locate across all workspace .dmm maps (e.g. '/obj/machinery/power/apc')." },
                     "include_subtypes": { "type": "boolean", "default": true, "description": "For action='placements': include subtype placements." },
+                    "group_by_map": { "type": "boolean", "default": false, "description": "For action='placements': return per-map counts and sample coordinates instead of listing individual tiles." },
                     "x": { "type": "integer", "description": "1-based X coordinate (for action='tile')." },
                     "y": { "type": "integer", "description": "1-based Y coordinate (for action='tile')." },
                     "z": { "type": "integer", "default": 1 },
@@ -3975,7 +4179,7 @@ pub fn tool_definitions() -> Value {
                     "scale": { "type": "integer", "description": "Optional nearest-neighbor upscale multiplier for action='summary' minimap (auto-upscaled on small maps)." },
                     "unique_only": { "type": "boolean", "default": false, "description": "For action='search': group matches by distinct prefab path with tile counts instead of listing every tile." },
                     "query": { "type": "string", "description": "Search query (for action='list' or 'search')." },
-                    "limit": { "type": "integer", "default": 100 },
+                    "limit": { "type": "integer", "default": 50, "description": "Maximum results to return (default 50 for placements, 100 for search, 200 for list)." },
                     "workspace": { "type": "string" }
                 }
             }
@@ -4188,4 +4392,30 @@ pub fn tool_definitions() -> Value {
             }
         }),
     ])
+}
+
+fn normalize_dap_breakpoint_spec(v: &Value) -> Option<Value> {
+    if let Some(l) = v.as_u64() {
+        return Some(json!({ "line": l }));
+    }
+    let obj = v.as_object()?;
+    let mut out = obj.clone();
+    if !out.contains_key("hitCondition") {
+        if let Some(hc) = out.remove("hit_condition") {
+            out.insert("hitCondition".to_owned(), hc);
+        }
+    }
+    if !out.contains_key("logMessage") {
+        if let Some(lm) = out.remove("log_message") {
+            out.insert("logMessage".to_owned(), lm);
+        }
+    }
+    Some(Value::Object(out))
+}
+
+fn l_utf16_prefix(text: &str, line0: usize, byte_idx: usize) -> u32 {
+    text.lines()
+        .nth(line0)
+        .map(|l| l[..byte_idx.min(l.len())].encode_utf16().count() as u32)
+        .unwrap_or(0)
 }

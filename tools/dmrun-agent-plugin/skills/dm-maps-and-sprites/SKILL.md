@@ -15,7 +15,7 @@ Never edit `.dmm` coordinate grids or dictionary keys with raw text search/repla
    - Invalid tile stack integrity (missing turf/area, duplicate base layers)
    - Hull / atmospheric breach heuristics
    - Unpowered rooms (missing APC coverage) and dangling pipe/cable connections
-4. Inspect specific map coordinates with `dm_dmm_inspect(action: "tile", path, x, y, z)` or find prefabs across the map with `dm_dmm_inspect(action: "search", path, query)`.
+4. Inspect specific map coordinates with `dm_dmm_inspect(action: "tile", path, x, y, z)`, search prefabs inside one map with `dm_dmm_inspect(action: "search", path, query, unique_only?)`, or locate every `.dmm` placement of a DM type across the entire workspace with `dm_dmm_inspect(action: "placements", type_path, include_subtypes?, group_by_map?, limit?)`.
 
 ## 2. Lossless Atomic `.dmm` Patching
 1. Call `dm_dmm_patch(action: "read_region", path, x, y, z, width, height)` to obtain the current `sha256`, tile `keys`, and `dictionary`.

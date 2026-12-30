@@ -296,7 +296,63 @@ impl WorkspaceIndex {
         depth: usize,
         overlays: &HashMap<PathBuf, String>,
     ) -> Value {
-        let max_depth = depth.clamp(1, 3);
+        self.call_graph_json_with_options(
+            path,
+            line0,
+            col0,
+            depth,
+            CALL_GRAPH_MAX_NODES,
+            None,
+            overlays,
+        )
+    }
+
+    /// Resolve a proc directly by DM `type_path` (e.g. `"/obj/machinery/door/airlock"` or `""`)
+    /// and `proc_name` (e.g. `"close"`), then build its call & signal graph.
+    pub fn call_graph_for_proc_name(
+        &self,
+        type_path: &str,
+        proc_name: &str,
+        depth: usize,
+        max_nodes: usize,
+        file_prefix: Option<&str>,
+        overlays: &HashMap<PathBuf, String>,
+    ) -> Value {
+        let norm_tp = type_path.trim().trim_end_matches('/');
+        let ty = if norm_tp.is_empty() || norm_tp == "/" {
+            Some(self.tree.root())
+        } else if norm_tp.starts_with('/') {
+            self.tree.find(norm_tp)
+        } else {
+            self.tree.find(&format!("/{norm_tp}"))
+        };
+        let root_target = ty
+            .and_then(|t| t.get_proc(proc_name.trim()))
+            .and_then(|pr| self.proc_target_from_ref(pr, None));
+        let Some(root) = root_target else {
+            return json!({
+                "root": "",
+                "root_label": "",
+                "nodes": [],
+                "edges": [],
+                "truncated": false
+            });
+        };
+        self.build_call_graph_from_root(root, depth, max_nodes, file_prefix, overlays)
+    }
+
+    /// Configurable version of [`Self::call_graph_json`] honoring `max_nodes` and optional `file_prefix`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn call_graph_json_with_options(
+        &self,
+        path: &Path,
+        line0: u32,
+        col0: u32,
+        depth: usize,
+        max_nodes: usize,
+        file_prefix: Option<&str>,
+        overlays: &HashMap<PathBuf, String>,
+    ) -> Value {
         let root_target = self
             .resolve_proc_target_at(path, line0, col0, overlays)
             .or_else(|| self.enclosing_proc_target(path, line0 + 1));
@@ -310,15 +366,22 @@ impl WorkspaceIndex {
                 "truncated": false
             });
         };
+        self.build_call_graph_from_root(root, depth, max_nodes, file_prefix, overlays)
+    }
 
-        let root_id = root.graph_id();
-        let root_label = root.qualified_label();
-
-        let mut nodes_by_id: HashMap<String, Value> = HashMap::new();
-        let mut node_order: Vec<String> = Vec::new();
-        let mut edges_seen: HashSet<(String, String, String, String)> = HashSet::new();
-        let mut edges: Vec<Value> = Vec::new();
-        let mut truncated = false;
+    fn build_call_graph_from_root(
+        &self,
+        root: ProcTarget,
+        depth: usize,
+        max_nodes: usize,
+        file_prefix: Option<&str>,
+        overlays: &HashMap<PathBuf, String>,
+    ) -> Value {
+        let max_depth = depth.clamp(1, 3);
+        let max_nodes = max_nodes.clamp(1, 200);
+        let prefix_lc = file_prefix
+            .map(|p| p.trim().replace('\\', "/").to_ascii_lowercase())
+            .filter(|p| !p.is_empty());
 
         let rel_path = |p: &Path| -> String {
             p.strip_prefix(&self.env_dir)
@@ -327,22 +390,68 @@ impl WorkspaceIndex {
                 .replace('\\', "/")
         };
 
+        // Disambiguate modular same-type proc overrides (`tp.value.len() > 1`) so an override
+        // calling `..()` into its base definition on the same type gets two distinct nodes
+        // instead of collapsing into a self-loop!
+        let node_id_for = |target: &ProcTarget| -> String {
+            let owner = if target.type_path.is_empty() {
+                Some(self.tree.root())
+            } else {
+                self.tree.find(&target.type_path)
+            };
+            let multi = owner.is_some_and(|t| {
+                t.procs
+                    .get(&target.proc_name)
+                    .is_some_and(|tp| tp.value.len() > 1)
+            });
+            if multi {
+                let fname = target
+                    .file
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("dm");
+                format!("{}@{}:{}", target.graph_id(), fname, target.start_line1)
+            } else {
+                target.graph_id()
+            }
+        };
+
+        let root_id = node_id_for(&root);
+        let root_label = root.qualified_label();
+
+        let mut nodes_by_id: HashMap<String, Value> = HashMap::new();
+        let mut node_order: Vec<String> = Vec::new();
+        let mut edges_seen: HashSet<(String, String, String, String)> = HashSet::new();
+        let mut edges: Vec<Value> = Vec::new();
+        let mut truncated = false;
+
+        let matches_prefix = |rel: &str| -> bool {
+            match &prefix_lc {
+                None => true,
+                Some(pf) => rel.to_ascii_lowercase().contains(pf),
+            }
+        };
+
         let insert_proc_node = |target: &ProcTarget,
                                 kind: &str,
                                 direction: &str,
+                                budget_cap: usize,
                                 nodes_by_id: &mut HashMap<String, Value>,
                                 node_order: &mut Vec<String>,
                                 truncated: &mut bool|
-         -> bool {
-            let id = target.graph_id();
+         -> Option<String> {
+            let id = node_id_for(target);
             if nodes_by_id.contains_key(&id) {
-                return true;
-            }
-            if nodes_by_id.len() >= CALL_GRAPH_MAX_NODES {
-                *truncated = true;
-                return false;
+                return Some(id);
             }
             let rel = rel_path(&target.file);
+            if direction != "root" && !matches_prefix(&rel) {
+                return None;
+            }
+            if nodes_by_id.len() >= budget_cap {
+                *truncated = true;
+                return None;
+            }
             nodes_by_id.insert(
                 id.clone(),
                 json!({
@@ -358,12 +467,13 @@ impl WorkspaceIndex {
                     "direction": direction
                 }),
             );
-            node_order.push(id);
-            true
+            node_order.push(id.clone());
+            Some(id)
         };
 
         let insert_signal_node = |sig_name: &str,
                                   direction: &str,
+                                  budget_cap: usize,
                                   nodes_by_id: &mut HashMap<String, Value>,
                                   node_order: &mut Vec<String>,
                                   truncated: &mut bool|
@@ -372,7 +482,7 @@ impl WorkspaceIndex {
             if nodes_by_id.contains_key(&id) {
                 return Some(id);
             }
-            if nodes_by_id.len() >= CALL_GRAPH_MAX_NODES {
+            if nodes_by_id.len() >= budget_cap {
                 *truncated = true;
                 return None;
             }
@@ -434,62 +544,102 @@ impl WorkspaceIndex {
             &root,
             root_node_kind,
             "root",
+            max_nodes,
             &mut nodes_by_id,
             &mut node_order,
             &mut truncated,
         );
 
-        // 1. Incoming BFS (depth 1..=max_depth)
+        // Interleave BFS depth-by-depth (`d = 0..max_depth`) so depth=2 is ALWAYS a strict
+        // superset of depth=1 and incoming fan-in NEVER starves outgoing callees or signals!
         let mut inc_visited: HashSet<String> = HashSet::new();
         inc_visited.insert(root_id.clone());
-        let mut inc_queue: VecDeque<(ProcTarget, usize)> = VecDeque::new();
-        inc_queue.push_back((root.clone(), 0));
+        let mut inc_frontier: Vec<ProcTarget> = vec![root.clone()];
 
-        while let Some((cur, d)) = inc_queue.pop_front() {
-            if d >= max_depth || truncated {
-                continue;
+        let mut out_visited: HashSet<String> = HashSet::new();
+        out_visited.insert(root_id.clone());
+        let mut out_frontier: Vec<ProcTarget> = vec![root];
+
+        for d in 0..max_depth {
+            if nodes_by_id.len() >= max_nodes {
+                if !inc_frontier.is_empty() || !out_frontier.is_empty() {
+                    truncated = true;
+                }
+                break;
             }
-            let cur_id = cur.graph_id();
-            let callers =
-                self.collect_incoming_call_groups(&cur, overlays, CALL_GRAPH_BRANCH_LIMIT);
-            if callers.len() >= CALL_GRAPH_BRANCH_LIMIT {
-                truncated = true;
-            }
-            for group in callers {
-                let caller_kind =
-                    if is_component_entry(&group.caller.type_path, &group.caller.proc_name) {
-                        "component"
-                    } else {
-                        "proc"
-                    };
-                if !insert_proc_node(
-                    &group.caller,
-                    caller_kind,
-                    "incoming",
-                    &mut nodes_by_id,
-                    &mut node_order,
-                    &mut truncated,
-                ) {
+            // Reserve half the remaining node budget at each depth layer for outgoing when both frontiers are active.
+            let rem = max_nodes.saturating_sub(nodes_by_id.len());
+            let inc_cap = if !out_frontier.is_empty() && rem >= 4 {
+                nodes_by_id.len() + rem.div_ceil(2)
+            } else {
+                max_nodes
+            };
+
+            let mut next_inc: Vec<ProcTarget> = Vec::new();
+            for cur in inc_frontier {
+                if nodes_by_id.len() >= inc_cap {
+                    truncated = true;
                     break;
                 }
-                let caller_id = group.caller.graph_id();
-                if !group.signals.is_empty() {
-                    for sig in &group.signals {
-                        if let Some(sig_id) = insert_signal_node(
-                            sig,
-                            "incoming",
-                            &mut nodes_by_id,
-                            &mut node_order,
-                            &mut truncated,
-                        ) {
-                            push_edge(&caller_id, &sig_id, "signal", "SEND_SIGNAL");
-                            push_edge(&sig_id, &cur_id, "signal", "RegisterSignal");
+                let cur_id = node_id_for(&cur);
+                let callers =
+                    self.collect_incoming_call_groups(&cur, overlays, CALL_GRAPH_BRANCH_LIMIT);
+                if callers.len() >= CALL_GRAPH_BRANCH_LIMIT {
+                    truncated = true;
+                }
+                for group in callers {
+                    let caller_kind =
+                        if is_component_entry(&group.caller.type_path, &group.caller.proc_name) {
+                            "component"
                         } else {
-                            push_edge(&caller_id, &cur_id, "signal", sig);
+                            "proc"
+                        };
+                    let Some(caller_id) = insert_proc_node(
+                        &group.caller,
+                        caller_kind,
+                        "incoming",
+                        inc_cap,
+                        &mut nodes_by_id,
+                        &mut node_order,
+                        &mut truncated,
+                    ) else {
+                        if nodes_by_id.len() >= inc_cap {
+                            break;
                         }
-                    }
-                    // If the same caller also directly calls or PROC_REFs `cur`, preserve that edge too.
-                    if group.edge_kind != EdgeKind::Signal {
+                        continue;
+                    };
+                    if !group.signals.is_empty() {
+                        for sig in &group.signals {
+                            if let Some(sig_id) = insert_signal_node(
+                                sig,
+                                "incoming",
+                                inc_cap,
+                                &mut nodes_by_id,
+                                &mut node_order,
+                                &mut truncated,
+                            ) {
+                                push_edge(&caller_id, &sig_id, "signal", "SEND_SIGNAL");
+                                push_edge(&sig_id, &cur_id, "signal", "RegisterSignal");
+                            } else {
+                                push_edge(&caller_id, &cur_id, "signal", sig);
+                            }
+                        }
+                        if group.edge_kind != EdgeKind::Signal {
+                            push_edge(
+                                &caller_id,
+                                &cur_id,
+                                group.edge_kind.as_str(),
+                                group.edge_kind.default_label(),
+                            );
+                        }
+                    } else if group.is_component_attach {
+                        let lbl = if cur.type_path.starts_with("/datum/element") {
+                            "AddElement"
+                        } else {
+                            "AddComponent"
+                        };
+                        push_edge(&caller_id, &cur_id, "component", lbl);
+                    } else {
                         push_edge(
                             &caller_id,
                             &cur_id,
@@ -497,79 +647,73 @@ impl WorkspaceIndex {
                             group.edge_kind.default_label(),
                         );
                     }
-                } else if group.is_component_attach {
-                    let lbl = if cur.type_path.starts_with("/datum/element") {
-                        "AddElement"
-                    } else {
-                        "AddComponent"
-                    };
-                    push_edge(&caller_id, &cur_id, "component", lbl);
-                } else {
-                    push_edge(
-                        &caller_id,
-                        &cur_id,
-                        group.edge_kind.as_str(),
-                        group.edge_kind.default_label(),
-                    );
-                }
 
-                if d + 1 < max_depth && inc_visited.insert(caller_id) {
-                    inc_queue.push_back((group.caller, d + 1));
+                    if d + 1 < max_depth && inc_visited.insert(caller_id) {
+                        next_inc.push(group.caller);
+                    }
                 }
             }
-        }
+            inc_frontier = next_inc;
 
-        // 2. Outgoing BFS (depth 1..=max_depth)
-        let mut out_visited: HashSet<String> = HashSet::new();
-        out_visited.insert(root_id.clone());
-        let mut out_queue: VecDeque<(ProcTarget, usize)> = VecDeque::new();
-        out_queue.push_back((root, 0));
-
-        while let Some((cur, d)) = out_queue.pop_front() {
-            if d >= max_depth || truncated {
-                continue;
-            }
-            let cur_id = cur.graph_id();
-            let callees =
-                self.collect_outgoing_call_groups(&cur, overlays, CALL_GRAPH_BRANCH_LIMIT);
-            if callees.len() >= CALL_GRAPH_BRANCH_LIMIT {
-                truncated = true;
-            }
-            for group in callees {
-                let target_kind = if group.edge_kind == EdgeKind::Component
-                    || is_component_entry(&group.target.type_path, &group.target.proc_name)
-                {
-                    "component"
-                } else {
-                    "proc"
-                };
-                if !insert_proc_node(
-                    &group.target,
-                    target_kind,
-                    "outgoing",
-                    &mut nodes_by_id,
-                    &mut node_order,
-                    &mut truncated,
-                ) {
+            let mut next_out: Vec<ProcTarget> = Vec::new();
+            for cur in out_frontier {
+                if nodes_by_id.len() >= max_nodes {
+                    truncated = true;
                     break;
                 }
-                let target_id = group.target.graph_id();
-                if !group.signals.is_empty() {
-                    for sig in &group.signals {
-                        if let Some(sig_id) = insert_signal_node(
-                            sig,
-                            "outgoing",
-                            &mut nodes_by_id,
-                            &mut node_order,
-                            &mut truncated,
-                        ) {
-                            push_edge(&cur_id, &sig_id, "signal", "SEND_SIGNAL");
-                            push_edge(&sig_id, &target_id, "signal", "RegisterSignal");
-                        } else {
-                            push_edge(&cur_id, &target_id, "signal", sig);
+                let cur_id = node_id_for(&cur);
+                let callees =
+                    self.collect_outgoing_call_groups(&cur, overlays, CALL_GRAPH_BRANCH_LIMIT);
+                if callees.len() >= CALL_GRAPH_BRANCH_LIMIT {
+                    truncated = true;
+                }
+                for group in callees {
+                    let target_kind = if group.edge_kind == EdgeKind::Component
+                        || is_component_entry(&group.target.type_path, &group.target.proc_name)
+                    {
+                        "component"
+                    } else {
+                        "proc"
+                    };
+                    let Some(target_id) = insert_proc_node(
+                        &group.target,
+                        target_kind,
+                        "outgoing",
+                        max_nodes,
+                        &mut nodes_by_id,
+                        &mut node_order,
+                        &mut truncated,
+                    ) else {
+                        if nodes_by_id.len() >= max_nodes {
+                            break;
                         }
-                    }
-                    if group.edge_kind != EdgeKind::Signal {
+                        continue;
+                    };
+                    if !group.signals.is_empty() {
+                        for sig in &group.signals {
+                            if let Some(sig_id) = insert_signal_node(
+                                sig,
+                                "outgoing",
+                                max_nodes,
+                                &mut nodes_by_id,
+                                &mut node_order,
+                                &mut truncated,
+                            ) {
+                                push_edge(&cur_id, &sig_id, "signal", "SEND_SIGNAL");
+                                push_edge(&sig_id, &target_id, "signal", "RegisterSignal");
+                            } else {
+                                push_edge(&cur_id, &target_id, "signal", sig);
+                            }
+                        }
+                        if group.edge_kind != EdgeKind::Signal {
+                            push_edge(
+                                &cur_id,
+                                &target_id,
+                                group.edge_kind.as_str(),
+                                &group.edge_label,
+                            );
+                        }
+                    } else {
                         push_edge(
                             &cur_id,
                             &target_id,
@@ -577,19 +721,13 @@ impl WorkspaceIndex {
                             &group.edge_label,
                         );
                     }
-                } else {
-                    push_edge(
-                        &cur_id,
-                        &target_id,
-                        group.edge_kind.as_str(),
-                        &group.edge_label,
-                    );
-                }
 
-                if d + 1 < max_depth && out_visited.insert(target_id) {
-                    out_queue.push_back((group.target, d + 1));
+                    if d + 1 < max_depth && out_visited.insert(target_id) {
+                        next_out.push(group.target);
+                    }
                 }
             }
+            out_frontier = next_out;
         }
 
         let nodes: Vec<Value> = node_order
@@ -1000,14 +1138,27 @@ impl WorkspaceIndex {
     ) -> Option<Value> {
         let uri = path_to_uri(&target.file)?;
         let start_line0 = target.start_line1.saturating_sub(1);
-        let start_col0 = target.start_col1.saturating_sub(1);
         let end_line0 = target.end_line1.saturating_sub(1).max(start_line0);
-        let sel_end_col = start_col0 + target.proc_name.encode_utf16().count() as u32;
-        let range_end_col = if end_line0 == start_line0 {
-            sel_end_col
-        } else {
-            0
-        };
+        let mut sel_start_col = target.start_col1.saturating_sub(1);
+        let mut range_end_col: u32 = 0;
+
+        if let Ok(src) = fs::read_to_string(&target.file) {
+            if let Some(header_line) = src.lines().nth(start_line0 as usize) {
+                let code_part = strip_line_comment(header_line);
+                let before_paren = code_part.find('(').map_or(code_part, |i| &code_part[..i]);
+                if let Some(pos) = before_paren.rfind(&target.proc_name) {
+                    sel_start_col = header_line[..pos].encode_utf16().count() as u32;
+                }
+            }
+            if let Some(end_line) = src.lines().nth(end_line0 as usize) {
+                range_end_col = end_line.trim_end_matches('\r').encode_utf16().count() as u32;
+            }
+        }
+
+        let sel_end_col = sel_start_col + target.proc_name.encode_utf16().count() as u32;
+        if end_line0 == start_line0 && range_end_col < sel_end_col {
+            range_end_col = sel_end_col;
+        }
         let kind = if target.type_path.is_empty() {
             SymbolKind::Function as u32
         } else {
@@ -1030,11 +1181,11 @@ impl WorkspaceIndex {
             "detail": detail,
             "uri": uri,
             "range": {
-                "start": { "line": start_line0, "character": start_col0 },
+                "start": { "line": start_line0, "character": 0 },
                 "end": { "line": end_line0, "character": range_end_col }
             },
             "selectionRange": {
-                "start": { "line": start_line0, "character": start_col0 },
+                "start": { "line": start_line0, "character": sel_start_col },
                 "end": { "line": start_line0, "character": sel_end_col }
             },
             "data": {
@@ -3323,8 +3474,11 @@ impl<'a> OutgoingAstWalker<'a> {
                     .proc_target_from_value(self.owner, self.proc_name, kind, prev_pv);
             }
         }
-        let proc_ref = self.owner.get_proc(self.proc_name)?;
-        let parent = proc_ref.parent_proc()?;
+        // When `self.val_idx == 0` (base definition on `self.owner`), walk strictly to ancestor
+        // types rather than calling `self.owner.get_proc()?.parent_proc()`, which would return
+        // `tp.value[0]` itself whenever a modular same-type override exists!
+        let parent_ty = self.owner.parent_type()?;
+        let parent = parent_ty.get_proc(self.proc_name)?;
         self.index.proc_target_from_ref(parent, None)
     }
 
@@ -4686,6 +4840,80 @@ aa
                 .iter()
                 .any(|n| n["kind"] == "component" && n["proc_name"] == "Attach"),
             "expected component node for sticky/Attach: {graph_fallback:#?}"
+        );
+    }
+
+    #[test]
+    fn modular_same_type_override_resolves_parent_without_self_loop_and_depth2_keeps_outgoing() {
+        let dir = tempfile::tempdir().unwrap();
+        let dme = dir.path().join("mod.dme");
+        let base_dm = dir.path().join("base.dm");
+        let mod_dm = dir.path().join("modular.dm");
+        fs::write(&dme, "#include \"base.dm\"\n#include \"modular.dm\"\n").unwrap();
+
+        // Build > 25 incoming callers to trigger CALL_GRAPH_BRANCH_LIMIT on incoming!
+        let mut base_src = String::from(concat!(
+            "/obj/door/proc/Initialize()\n",
+            "\treturn 1\n",
+            "/obj/door/airlock/proc/callee_helper()\n",
+            "\treturn 2\n",
+            "/obj/door/airlock/Initialize()\n",
+            "\t. = ..()\n",
+            "\tcallee_helper()\n",
+        ));
+        for i in 0..28 {
+            base_src.push_str(&format!(
+                "/obj/caller/c{i}/proc/kick(obj/door/airlock/A)\n\tA.Initialize()\n"
+            ));
+        }
+        fs::write(&base_dm, &base_src).unwrap();
+        // Modular same-type override of `/obj/door/airlock/Initialize()`!
+        fs::write(
+            &mod_dm,
+            "/obj/door/airlock/Initialize()\n\t. = ..()\n\tcallee_helper()\n",
+        )
+        .unwrap();
+
+        let idx = WorkspaceIndex::build(&dme, &[], &HashMap::new()).unwrap();
+        let overlays = HashMap::new();
+
+        // 1. Base `airlock/Initialize` (base.dm line 5 -> 0-based line 4):
+        //    - selectionRange must point to `Initialize`, NOT col 0!
+        //    - `..()` must resolve to `/obj/door/proc/Initialize`, NOT self!
+        let prep = idx.prepare_call_hierarchy(&base_dm, 4, 20, &overlays);
+        let item = prep.as_array().unwrap()[0].clone();
+        assert_eq!(
+            item["selectionRange"]["start"]["character"],
+            json!(18),
+            "expected selectionRange to start at `Initialize` col 18: {item:#?}"
+        );
+        let out = idx.call_hierarchy_outgoing(&item, &overlays);
+        let out_arr = out.as_array().unwrap();
+        assert!(
+            out_arr
+                .iter()
+                .any(|c| c["to"]["detail"] == json!("/obj/door") && c["to"]["name"] == json!("Initialize")),
+            "expected ..() on base airlock/Initialize to resolve to /obj/door/Initialize (not self): {out_arr:#?}"
+        );
+        assert!(
+            !out_arr
+                .iter()
+                .any(|c| c["to"]["detail"] == json!("/obj/door/airlock") && c["to"]["name"] == json!("Initialize")),
+            "must NOT emit self-loop on base airlock/Initialize: {out_arr:#?}"
+        );
+
+        // 2. Call graph at depth=2 when incoming hits 25-branch cap MUST still preserve outgoing `callee_helper` & `/obj/door/Initialize`!
+        let g2 = idx.call_graph_json_with_options(&base_dm, 4, 20, 2, 40, None, &overlays);
+        let g2_nodes = g2["nodes"].as_array().unwrap();
+        let g2_edges = g2["edges"].as_array().unwrap();
+        assert!(g2_nodes.len() <= 40, "must honor max_nodes=40, got {}", g2_nodes.len());
+        assert!(
+            g2_nodes.iter().any(|n| n["direction"] == json!("outgoing") && n["proc_name"] == json!("callee_helper")),
+            "depth=2 must NEVER starve outgoing callees when incoming hits branch limit: {g2:#?}"
+        );
+        assert!(
+            !g2_edges.iter().any(|e| e["from"] == e["to"]),
+            "callGraph must have ZERO self-loop edges: {g2_edges:#?}"
         );
     }
 }
