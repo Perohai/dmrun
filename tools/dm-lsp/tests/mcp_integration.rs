@@ -753,3 +753,67 @@ fn mcp_detects_same_file_duplicate_proc_and_scopes_implementations_to_subtree() 
         impl_lines
     );
 }
+
+#[test]
+fn mcp_call_graph_dmm_placements_and_unit_tests_discovery() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().to_path_buf();
+    std::fs::create_dir_all(ws.join("maps")).unwrap();
+    std::fs::write(ws.join("world.dme"), "#include \"gen.dm\"\n").unwrap();
+    std::fs::write(
+        ws.join("gen.dm"),
+        concat!(
+            "/obj/machinery/generator/proc/boot()\n",
+            "\treturn 1\n",
+            "/obj/machinery/generator/proc/pulse()\n",
+            "\treturn boot()\n",
+            "/datum/unit_test/proc/Run()\n",
+            "\treturn\n",
+            "/datum/unit_test/gen_check/Run()\n",
+            "\treturn\n",
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        ws.join("maps/deck.dmm"),
+        concat!(
+            "\"aa\" = (\n/obj/machinery/generator,\n/turf/space,\n/area/space)\n",
+            "\n(1,1,1) = {\"\naa\n\"}\n",
+        ),
+    )
+    .unwrap();
+
+    let responses = run_mcp_exchange(
+        McpConfig {
+            workspace_root: Some(ws.clone()),
+            ..Default::default()
+        },
+        &[
+            call_tool(1, "dm_workspace_info", json!({ "include_unit_tests": true })),
+            call_tool(
+                2,
+                "dm_signal_graph",
+                json!({ "action": "call_graph", "file": "gen.dm", "line": 1, "column": 31, "depth": 2 }),
+            ),
+            call_tool(
+                3,
+                "dm_dmm_inspect",
+                json!({ "action": "placements", "type_path": "/obj/machinery/generator" }),
+            ),
+        ],
+    );
+
+    let ut = &responses[0]["result"]["structuredContent"]["unit_tests"];
+    assert_eq!(ut["total"], json!(1), "expected 1 discovered unit test: {ut}");
+    assert_eq!(ut["tests"][0]["type_path"], json!("/datum/unit_test/gen_check"));
+
+    let cg = &responses[1]["result"]["structuredContent"];
+    assert!(
+        cg["nodes"].as_array().unwrap().len() >= 2 && !cg["edges"].as_array().unwrap().is_empty(),
+        "expected populated MCP call_graph: {cg}"
+    );
+
+    let pl = &responses[2]["result"]["structuredContent"];
+    assert_eq!(pl["total_maps_matched"], json!(1), "expected 1 matched map: {pl}");
+    assert_eq!(pl["total_placements"], json!(1));
+}

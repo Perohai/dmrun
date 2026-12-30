@@ -1844,27 +1844,57 @@ impl WorkspaceIndex {
         let mut lenses: Vec<Value> = Vec::new();
 
         for ty in self.tree.iter_types() {
-            if !ty.is_root() && ty.location.file == file_id && !ty.location.is_builtins() {
-                let subtypes = ty.children().count();
-                if subtypes > 0 {
-                    let line0 = ty.location.line.saturating_sub(1);
-                    let col0 = ty.location.column.saturating_sub(1) as u32;
-                    let label = if subtypes == 1 {
-                        "1 subtype".to_owned()
-                    } else {
-                        format!("{subtypes} subtypes")
-                    };
-                    lenses.push(json!({
-                        "range": {
-                            "start": { "line": line0, "character": col0 },
-                            "end": { "line": line0, "character": col0 + ty.name().len() as u32 }
-                        },
-                        "command": {
-                            "title": label,
-                            "command": "dmrun.peekImplementations",
-                            "arguments": [uri, line0, col0]
-                        }
+            let candidate_in_file = !ty.is_root()
+                && !ty.location.is_builtins()
+                && (ty.location.file == file_id
+                    || ty.vars.values().any(|tv| {
+                        tv.declaration
+                            .as_ref()
+                            .map_or(tv.value.location.file, |d| d.location.file)
+                            == file_id
                     }));
+            if candidate_in_file {
+                let type_loc = self.canonical_type_location(ty);
+                if type_loc.file == file_id && !type_loc.is_builtins() {
+                    let line0 = type_loc.line.saturating_sub(1);
+                    let col0 = type_loc.column.saturating_sub(1) as u32;
+                    let subtypes = ty.children().count();
+                    if subtypes > 0 {
+                        let label = if subtypes == 1 {
+                            "1 subtype".to_owned()
+                        } else {
+                            format!("{subtypes} subtypes")
+                        };
+                        lenses.push(json!({
+                            "range": {
+                                "start": { "line": line0, "character": col0 },
+                                "end": { "line": line0, "character": col0 + ty.name().len() as u32 }
+                            },
+                            "command": {
+                                "title": label,
+                                "command": "dmrun.peekImplementations",
+                                "arguments": [uri, line0, col0]
+                            }
+                        }));
+                    }
+
+                    if ty.path.starts_with("/obj/")
+                        || ty.path.starts_with("/turf/")
+                        || ty.path.starts_with("/area/")
+                        || ty.path.starts_with("/mob/")
+                    {
+                        lenses.push(json!({
+                            "range": {
+                                "start": { "line": line0, "character": col0 },
+                                "end": { "line": line0, "character": col0 + ty.name().len() as u32 }
+                            },
+                            "command": {
+                                "title": "Find in .dmm",
+                                "command": "dmrun.findDmmPlacements",
+                                "arguments": [ty.path]
+                            }
+                        }));
+                    }
                 }
             }
 

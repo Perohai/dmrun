@@ -10,15 +10,19 @@ Supports **Windows (`x64`/`arm64`)**, **macOS (`x64`/`arm64`)**, and **Linux (`x
 ## Features
 
 - **Full DM Language Intelligence (`dmrun-lsp`)**:
-  - Real-time diagnostics + **DMI `icon_state` validation** (warns on nonexistent icon states!).
-  - Go to Definition, **Go to Type Definition**, **Go to Implementations (Subtypes & Proc Overrides)**, and **Find All References**.
-  - **Signature Help** (`(`, `,`), **Workspace Rename (`F2`)**, **Semantic Syntax Highlighting**, **Inline CodeLens** (`N subtypes`, `Overrides ...`, `N overrides`), and **Clickable Document Links** (`#include "..."`, `'icons/foo.dmi'`).
+  - Real-time diagnostics + **instant (<1ms) single-file live syntax diagnostics** on giant 10k+ file SS13 repos + **DMI `icon_state` validation** (warns on nonexistent icon states!).
+  - **Automatic DM Code Formatting** (`Format Document` / `Format Selection`, SS13-safe tab convention with `// dmrun-fmt: off`/`on` guards) and **Quick-Fix & Refactor Code Actions** (one-click `..()` parent call insertion, `spawn(0)`/`INVOKE_ASYNC` sleep fixes, DMI `icon_state` & symbol typo suggestions, and `Extract to local var`).
+  - Go to Definition, **Go to Type Definition**, **Go to Implementations (Subtypes & Proc Overrides)**, **Find All References**, and **LSP Call Hierarchy + Interactive Visual Call & Signal Graph** (`DMRun: Show Call & Signal Graph` — visualizes callers, callees, `..()` overrides, `PROC_REF`, DCS `COMSIG_*` signals, and `AddComponent`/`AddElement` edges as a zoomable SVG DAG).
+  - **Signature Help** (`(`, `,`), **Workspace Rename (`F2`)**, **Semantic Syntax Highlighting**, **Inline CodeLens** (`N subtypes`, `Overrides ...`, `N overrides`, and **`Find in .dmm`**), and **Clickable Document Links** (`#include "..."`, `'icons/foo.dmi'`).
+  - **Native VS Code Unit Test Explorer**: automatically discovers `/datum/unit_test/*` suites (even behind `#ifdef UNIT_TESTS`), with gutter Run (`dmrun run -D UNIT_TESTS`) and Debug (`dmrun-dap`) profiles and clickable `file:line` failure diagnostics.
   - **DMRun Rust Engine Source Peek**: Hover or press `F12` on any DM built-in proc (`animate`, `view`, `json_encode`, ...), built-in type method (`icon.Blend`, `world.Export`, ...), built-in var (`overlays`, `transform`, ...), built-in type, or `rust_g` function to preview and jump straight into DMRun's actual Rust engine implementation!
   - **Inline DMI Sprite Previews on Hover**: Hover over DM types (`/obj/item/...`), `'icons/...dmi'`, or `icon_state = "..."` to see crisp rendered PNG sprites directly inside VS Code!
   - **Smart Completion** for type paths (`/`), members (`.`, `:`), **`icon_state` names (`"`)**, and **`.dmi` paths (`'`)**.
   - Configurable `dmrun.reparseMode` (`onType` | `onSave`) for zero-lag editing on huge codebases like tgstation.
-- **Full Icon-Rendered DMM World Map Viewer (`*.dmm`)**:
+- **Bidirectional DMM World Map Viewer & Lossless Tile Editor (`*.dmm`)**:
   - Resolves every tile's placed prefabs against your `.dme` `ObjectTree` and streams `.dmi` sprite sheets progressively into an interactive pan/zoom canvas (just like DMRun World Studio!).
+  - **Code ↔ Map Bidirectional Linking**: click **`Find in .dmm`** CodeLens (or `DMRun: Find Type Placements in .dmm Maps`) on any `/obj`, `/turf`, `/mob`, or `/area` type to jump straight to its exact `(x, y, z)` tile in the DMM viewer with an animated focus reticle, or click any prefab in the map to jump back to its DM definition.
+  - **Lossless Inline Tile Editing**: edit tile prefab stacks (remove/reorder, change `dir`/vars, add `/obj`, replace `/turf`) with SHA-256 optimistic locking via `dmrun-atelier`, save losslessly back to `.dmm`/TGM, and trigger Hot Reload in one click.
   - Accurate BYOND plane/layer sorting, 1/4/8 directions, color tinting, alpha, `pixel_x`/`pixel_y` offsets, oversized sprite anchoring, and GAGS multi-layer coloring.
   - Layer toggles (`Areas`, `Turfs`, `Objs`, `Mobs`, `Helpers`, `Grid`), collapsible live minimap navigator, prefab search with map pins, rendered sprite thumbnails in the tile inspector, click-to-jump to DM definition, and one-click **Edit DMI**.
   - Available both via side preview (`DMRun: Preview DMM Map`) and **Reopen With → DMRun DMM World Map Viewer**.

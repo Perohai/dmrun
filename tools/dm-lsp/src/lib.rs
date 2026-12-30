@@ -3,9 +3,12 @@
 
 pub mod atelier_rpc;
 pub mod checker;
+pub mod code_actions;
 pub mod dap;
 pub mod engine_source;
 pub mod features;
+pub mod formatter;
+pub mod hierarchy;
 pub mod lsp;
 pub mod mcp;
 pub mod rpc;

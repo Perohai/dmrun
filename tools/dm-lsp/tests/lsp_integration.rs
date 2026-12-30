@@ -1131,3 +1131,341 @@ fn dmm_full_icon_scene_and_dmi_bundles_end_to_end() {
 
     client.shutdown_and_exit();
 }
+
+#[test]
+fn ide_formatting_code_actions_call_hierarchy_tests_and_dmm_placements_end_to_end() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path();
+    std::fs::create_dir_all(ws.join("icons")).unwrap();
+    std::fs::create_dir_all(ws.join("maps")).unwrap();
+    std::fs::create_dir_all(ws.join("code/modules/unit_tests")).unwrap();
+
+    // Real DMI with state "active"
+    let png = dmrun_atelier::create_blank_dmi(
+        ws,
+        &dmrun_atelier::DmiCreateRequest {
+            path: "icons/items.dmi".to_owned(),
+            width: 32,
+            height: 32,
+            initial_state: "active".to_owned(),
+            dirs: 1,
+            frames: 1,
+        },
+    )
+    .unwrap();
+    assert!(png.bytes_written > 0);
+
+    // Real DMM with /obj/machinery/generator placed at two coordinates: (2, 2, 1) and (2, 1, 1)
+    let dmm_path = ws.join("maps/station.dmm");
+    std::fs::write(
+        &dmm_path,
+        concat!(
+            "\"aa\" = (\n",
+            "/turf/space,\n",
+            "/area/space)\n",
+            "\"ab\" = (\n",
+            "/obj/machinery/generator,\n",
+            "/turf/space,\n",
+            "/area/space)\n",
+            "\n",
+            "(1,1,1) = {\"\n",
+            "aaabaa\n",
+            "aaabaa\n",
+            "\"}\n",
+        ),
+    )
+    .unwrap();
+
+    std::fs::write(
+        ws.join("world.dme"),
+        "#include \"main.dm\"\n#include \"code/modules/unit_tests/gen_test.dm\"\n",
+    )
+    .unwrap();
+
+    let main_dm = ws.join("main.dm");
+    let main_src = concat!(
+        "#define SHOULD_CALL_PARENT(X) set __dm_should_call_parent = X\n",
+        "/obj/machinery/generator\n",
+        "    icon = 'icons/items.dmi'\n",
+        "    icon_state = \"actve\"\n",
+        "\n",
+        "/obj/machinery/generator/proc/boot()\n",
+        "    SHOULD_CALL_PARENT(TRUE)\n",
+        "    var/x=1+2\n",
+        "    return x\n",
+        "\n",
+        "/obj/machinery/generator/proc/pulse()\n",
+        "    return boot()\n",
+        "\n",
+        "/obj/machinery/generator/sub/boot()\n",
+        "    return 42\n",
+    );
+    std::fs::write(&main_dm, main_src).unwrap();
+
+    let test_dm = ws.join("code/modules/unit_tests/gen_test.dm");
+    std::fs::write(
+        &test_dm,
+        concat!(
+            "/datum/unit_test\n",
+            "\tproc/Run()\n",
+            "\t\treturn\n",
+            "\n",
+            "/datum/unit_test/generator_boot/Run()\n",
+            "\tvar/obj/machinery/generator/G = new()\n",
+            "\tG.pulse()\n",
+        ),
+    )
+    .unwrap();
+
+    let mut client = LspClient::spawn();
+    let root_uri = path_to_uri(ws).unwrap();
+    let main_uri = path_to_uri(&main_dm).unwrap();
+
+    let init = client.request(
+        "initialize",
+        json!({
+            "processId": null,
+            "rootUri": root_uri,
+            "capabilities": {}
+        }),
+    );
+    assert_eq!(init["capabilities"]["documentFormattingProvider"], json!(true));
+    assert_eq!(init["capabilities"]["documentRangeFormattingProvider"], json!(true));
+    assert_eq!(init["capabilities"]["callHierarchyProvider"], json!(true));
+    assert!(init["capabilities"]["codeActionProvider"].is_object());
+
+    client.notify("initialized", json!({}));
+    client.notify(
+        "textDocument/didOpen",
+        json!({
+            "textDocument": {
+                "uri": main_uri,
+                "languageId": "dm",
+                "version": 1,
+                "text": main_src
+            }
+        }),
+    );
+
+    // 1. Formatting & Range Formatting
+    let fmt_edits = client.request(
+        "textDocument/formatting",
+        json!({
+            "textDocument": { "uri": main_uri },
+            "options": { "tabSize": 4, "insertSpaces": false }
+        }),
+    );
+    assert!(
+        !fmt_edits.as_array().unwrap().is_empty(),
+        "expected formatting edits on spaces/unspaced ops: {fmt_edits}"
+    );
+
+    let range_edits = client.request(
+        "textDocument/rangeFormatting",
+        json!({
+            "textDocument": { "uri": main_uri },
+            "range": {
+                "start": { "line": 7, "character": 0 },
+                "end": { "line": 7, "character": 16 }
+            },
+            "options": { "tabSize": 4, "insertSpaces": false }
+        }),
+    );
+    assert!(
+        range_edits
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["newText"].as_str().unwrap_or("").starts_with("\tvar/x = ")),
+        "expected rangeFormatting to normalize indent & `=` spacing on `var/x=1+2`, got: {range_edits}"
+    );
+
+    // 2. Code Actions: unknown-icon-state ("actve" -> "active"), missing-parent-call, refactor.extract
+    let icon_actions = client.request(
+        "textDocument/codeAction",
+        json!({
+            "textDocument": { "uri": main_uri },
+            "range": { "start": { "line": 3, "character": 18 }, "end": { "line": 3, "character": 24 } },
+            "context": {
+                "diagnostics": [{
+                    "range": { "start": { "line": 3, "character": 18 }, "end": { "line": 3, "character": 24 } },
+                    "severity": 2,
+                    "source": "dmrun-dmi",
+                    "code": "unknown-icon-state",
+                    "message": "icon_state 'actve' not found in 'icons/items.dmi'"
+                }]
+            }
+        }),
+    );
+    assert!(
+        icon_actions
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["title"].as_str().unwrap_or("").contains("active")),
+        "expected Quick Fix suggesting 'active', got: {icon_actions}"
+    );
+
+    let parent_actions = client.request(
+        "textDocument/codeAction",
+        json!({
+            "textDocument": { "uri": main_uri },
+            "range": { "start": { "line": 13, "character": 0 }, "end": { "line": 13, "character": 35 } },
+            "context": {
+                "diagnostics": [{
+                    "range": { "start": { "line": 13, "character": 0 }, "end": { "line": 13, "character": 35 } },
+                    "severity": 2,
+                    "source": "dmrun-check",
+                    "code": "missing-parent-call",
+                    "message": "override of /obj/machinery/generator/proc/boot does not call ..()"
+                }]
+            }
+        }),
+    );
+    assert!(
+        parent_actions
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["title"].as_str().unwrap_or("").contains("..()")),
+        "expected Quick Fix inserting ..(), got: {parent_actions}"
+    );
+
+    let extract_actions = client.request(
+        "textDocument/codeAction",
+        json!({
+            "textDocument": { "uri": main_uri },
+            "range": { "start": { "line": 7, "character": 10 }, "end": { "line": 7, "character": 13 } },
+            "context": { "diagnostics": [] }
+        }),
+    );
+    assert!(
+        extract_actions
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["kind"] == json!("refactor.extract")),
+        "expected refactor.extract action for `1+2`, got: {extract_actions}"
+    );
+
+    // 3. Call Hierarchy + dmrun/callGraph
+    let boot_col = main_src.lines().nth(5).unwrap().find("boot").unwrap();
+    let prepared = client.request(
+        "textDocument/prepareCallHierarchy",
+        json!({
+            "textDocument": { "uri": main_uri },
+            "position": { "line": 5, "character": boot_col }
+        }),
+    );
+    let item = prepared.as_array().unwrap().first().unwrap().clone();
+    assert_eq!(item["name"], json!("boot"));
+
+    let incoming = client.request("callHierarchy/incomingCalls", json!({ "item": item }));
+    assert!(
+        incoming
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["from"]["name"] == json!("pulse")),
+        "expected `pulse` in incomingCalls for `boot`, got: {incoming}"
+    );
+
+    let pulse_col = main_src.lines().nth(10).unwrap().find("pulse").unwrap();
+    let prepared_pulse = client.request(
+        "textDocument/prepareCallHierarchy",
+        json!({
+            "textDocument": { "uri": main_uri },
+            "position": { "line": 10, "character": pulse_col }
+        }),
+    );
+    let pulse_item = prepared_pulse.as_array().unwrap().first().unwrap().clone();
+    let outgoing = client.request("callHierarchy/outgoingCalls", json!({ "item": pulse_item }));
+    assert!(
+        outgoing
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["to"]["name"] == json!("boot")),
+        "expected `boot` in outgoingCalls for `pulse`, got: {outgoing}"
+    );
+
+    let graph = client.request(
+        "dmrun/callGraph",
+        json!({
+            "textDocument": { "uri": main_uri },
+            "position": { "line": 5, "character": boot_col },
+            "depth": 2
+        }),
+    );
+    assert!(
+        graph["nodes"].as_array().unwrap().len() >= 2
+            && !graph["edges"].as_array().unwrap().is_empty(),
+        "expected populated callGraph, got: {graph}"
+    );
+
+    // 4. Unit Test Discovery (`dmrun/unitTests`)
+    let tests = client.request("dmrun/unitTests", json!({}));
+    assert_eq!(tests["total"], json!(1), "expected 1 unit test: {tests}");
+    assert_eq!(
+        tests["tests"][0]["type_path"],
+        json!("/datum/unit_test/generator_boot")
+    );
+
+    // 5. CodeLens `"Find in .dmm"` + `dmrun/dmm/findPlacements` + `dmrun/dmm/region` + `dmrun/dmm/save`
+    let lenses = client.request(
+        "textDocument/codeLens",
+        json!({ "textDocument": { "uri": main_uri } }),
+    );
+    assert!(
+        lenses.as_array().unwrap().iter().any(|l| {
+            l.pointer("/command/command") == Some(&json!("dmrun.findDmmPlacements"))
+                && l.pointer("/command/arguments/0") == Some(&json!("/obj/machinery/generator"))
+        }),
+        "expected 'Find in .dmm' CodeLens for /obj/machinery/generator, got: {lenses}"
+    );
+
+    let placements = client.request(
+        "dmrun/dmm/findPlacements",
+        json!({ "typePath": "/obj/machinery/generator", "includeSubtypes": true, "limit": 50 }),
+    );
+    assert_eq!(placements["total_maps_matched"], json!(1));
+    assert_eq!(placements["total_placements"], json!(2));
+
+    let region = client.request(
+        "dmrun/dmm/region",
+        json!({
+            "path": dmm_path.to_string_lossy(),
+            "x": 2,
+            "y": 1,
+            "z": 1,
+            "width": 1,
+            "height": 1
+        }),
+    );
+    let sha = region["sha256"].as_str().unwrap().to_owned();
+    assert!(!sha.is_empty(), "expected sha256 from dmrun/dmm/region: {region}");
+
+    let saved = client.request(
+        "dmrun/dmm/save",
+        json!({
+            "path": dmm_path.to_string_lossy(),
+            "sha256": sha,
+            "prune_unused_keys": false,
+            "edits": [{
+                "x": 2,
+                "y": 1,
+                "z": 1,
+                "stack": [
+                    { "path": "/obj/machinery/generator/sub", "vars": [] },
+                    { "path": "/turf/space", "vars": [] },
+                    { "path": "/area/space", "vars": [] }
+                ]
+            }]
+        }),
+    );
+    assert_eq!(saved["ok"], json!(true), "expected dmrun/dmm/save ok: {saved}");
+    assert_eq!(saved["edited_tiles"], json!(1));
+    assert_ne!(saved["sha256"].as_str().unwrap(), sha);
+
+    client.shutdown_and_exit();
+}

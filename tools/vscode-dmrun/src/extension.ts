@@ -6,7 +6,10 @@ import * as os from "os";
 import * as path from "path";
 import {
   ClientState,
+  DmmFindPlacementsResponse,
   DmrunLspClient,
+  LspCallHierarchyItem,
+  LspCodeAction,
   LspCompletionItem,
   LspDiagnostic,
   LspDocumentSymbol,
@@ -17,7 +20,15 @@ import {
 } from "./lspClient";
 import { AtelierBridge } from "./dmiBridge";
 import { DmiEditorProvider } from "./dmiEditor";
-import { DmmReadonlyEditorProvider, openDmmPreviewPanel } from "./dmmPreview";
+import {
+  DmmPreviewHost,
+  DmmRegionResponse,
+  DmmSaveTilesResponse,
+  DmmReadonlyEditorProvider,
+  openDmmPreviewPanel
+} from "./dmmPreview";
+import { CallGraphResponse, openCallGraphPanel } from "./callGraphPanel";
+import { DmUnitTestController, DmUnitTestsResponse } from "./testController";
 import {
   DmAssetsTreeProvider,
   DmObjectTreeProvider,
@@ -100,9 +111,127 @@ let lastLspDetail = "";
 let controlCenterProvider: DmControlCenterProvider | null = null;
 let objectTreeProvider: DmObjectTreeProvider | null = null;
 let assetsTreeProvider: DmAssetsTreeProvider | null = null;
+let unitTestController: DmUnitTestController | null = null;
 let atelierBridge: AtelierBridge | null = null;
 let activeExtensionPath: string | undefined;
 let activeGlobalStoragePath: string | undefined;
+const callHierarchyWeakMap = new WeakMap<vscode.CallHierarchyItem, LspCallHierarchyItem>();
+const callHierarchyByKey = new Map<string, LspCallHierarchyItem>();
+
+function callHierarchyKey(uri: string, name: string, line: number, character: number): string {
+  return `${uri}|${name}|${line}:${character}`;
+}
+
+function toVsCodeCallHierarchyItem(raw: LspCallHierarchyItem): vscode.CallHierarchyItem {
+  const item = new vscode.CallHierarchyItem(
+    toVsCodeSymbolKind(raw.kind),
+    raw.name,
+    raw.detail ?? "",
+    vscode.Uri.parse(raw.uri),
+    toVsCodeRange(raw.range),
+    toVsCodeRange(raw.selectionRange)
+  );
+  item.data = raw.data;
+  callHierarchyWeakMap.set(item, raw);
+  if (callHierarchyByKey.size > 4000) {
+    callHierarchyByKey.clear();
+  }
+  callHierarchyByKey.set(
+    callHierarchyKey(
+      raw.uri,
+      raw.name,
+      raw.selectionRange.start.line,
+      raw.selectionRange.start.character
+    ),
+    raw
+  );
+  return item;
+}
+
+function toLspCallHierarchyItem(item: vscode.CallHierarchyItem): LspCallHierarchyItem {
+  const exact = callHierarchyWeakMap.get(item);
+  if (exact) {
+    return exact;
+  }
+  const key = callHierarchyKey(
+    item.uri.toString(),
+    item.name,
+    item.selectionRange.start.line,
+    item.selectionRange.start.character
+  );
+  const cached = callHierarchyByKey.get(key);
+  if (cached) {
+    return cached;
+  }
+  return {
+    name: item.name,
+    kind: Number(item.kind) + 1,
+    detail: item.detail,
+    uri: item.uri.toString(),
+    range: fromVsCodeRange(item.range),
+    selectionRange: fromVsCodeRange(item.selectionRange),
+    data: item.data
+  };
+}
+
+function fromVsCodeRange(range: vscode.Range): LspRange {
+  return {
+    start: { line: range.start.line, character: range.start.character },
+    end: { line: range.end.line, character: range.end.character }
+  };
+}
+
+function fromVsCodeDiagnostic(d: vscode.Diagnostic): LspDiagnostic {
+  const code =
+    typeof d.code === "object" && d.code !== null && "value" in d.code
+      ? (d.code as { value: string | number }).value
+      : d.code;
+  return {
+    range: fromVsCodeRange(d.range),
+    severity: typeof d.severity === "number" ? Number(d.severity) + 1 : 1,
+    source: d.source,
+    code,
+    message: d.message
+  };
+}
+
+function toVsCodeCodeAction(raw: LspCodeAction): vscode.CodeAction {
+  let kind: vscode.CodeActionKind | undefined;
+  if (raw.kind && typeof vscode.CodeActionKind === "function") {
+    if (raw.kind === "quickfix" && vscode.CodeActionKind.QuickFix) {
+      kind = vscode.CodeActionKind.QuickFix;
+    } else if (raw.kind === "refactor.extract" && vscode.CodeActionKind.RefactorExtract) {
+      kind = vscode.CodeActionKind.RefactorExtract;
+    } else {
+      kind = new vscode.CodeActionKind(raw.kind);
+    }
+  }
+  const action = new vscode.CodeAction(raw.title, kind);
+  if (raw.isPreferred) {
+    action.isPreferred = true;
+  }
+  if (raw.edit?.changes) {
+    const wsEdit = new vscode.WorkspaceEdit();
+    for (const [uriStr, edits] of Object.entries(raw.edit.changes)) {
+      const uri = vscode.Uri.parse(uriStr);
+      for (const te of edits) {
+        wsEdit.replace(uri, toVsCodeRange(te.range), te.newText);
+      }
+    }
+    action.edit = wsEdit;
+  }
+  if (raw.command) {
+    action.command = {
+      title: raw.command.title,
+      command: raw.command.command,
+      arguments: raw.command.arguments
+    };
+  }
+  if (Array.isArray(raw.diagnostics) && raw.diagnostics.length > 0) {
+    action.diagnostics = raw.diagnostics.map(toVsCodeDiagnostic);
+  }
+  return action;
+}
 
 export async function activate(context: vscode.ExtensionContext): Promise<void> {
   activeExtensionPath = context.extensionPath;
@@ -528,6 +657,217 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     );
   }
 
+  if (typeof vscode.languages.registerDocumentFormattingEditProvider === "function") {
+    context.subscriptions.push(
+      vscode.languages.registerDocumentFormattingEditProvider(DM_SELECTOR, {
+        async provideDocumentFormattingEdits(document, options, token) {
+          if (!activeClient?.isRunning) {
+            return [];
+          }
+          try {
+            const edits = await activeClient.formatDocument(
+              document.uri.toString(),
+              {
+                tabSize: options.tabSize,
+                insertSpaces: options.insertSpaces
+              },
+              token
+            );
+            return edits.map((te) => vscode.TextEdit.replace(toVsCodeRange(te.range), te.newText));
+          } catch (err) {
+            logError("formatting", err);
+            return [];
+          }
+        }
+      })
+    );
+  }
+
+  if (typeof vscode.languages.registerDocumentRangeFormattingEditProvider === "function") {
+    context.subscriptions.push(
+      vscode.languages.registerDocumentRangeFormattingEditProvider(DM_SELECTOR, {
+        async provideDocumentRangeFormattingEdits(document, range, options, token) {
+          if (!activeClient?.isRunning) {
+            return [];
+          }
+          try {
+            const edits = await activeClient.formatRange(
+              document.uri.toString(),
+              fromVsCodeRange(range),
+              {
+                tabSize: options.tabSize,
+                insertSpaces: options.insertSpaces
+              },
+              token
+            );
+            return edits.map((te) => vscode.TextEdit.replace(toVsCodeRange(te.range), te.newText));
+          } catch (err) {
+            logError("rangeFormatting", err);
+            return [];
+          }
+        }
+      })
+    );
+  }
+
+  if (typeof vscode.languages.registerCodeActionsProvider === "function") {
+    const providedKinds =
+      typeof vscode.CodeActionKind === "function"
+        ? [vscode.CodeActionKind.QuickFix, vscode.CodeActionKind.RefactorExtract].filter(Boolean)
+        : undefined;
+    context.subscriptions.push(
+      vscode.languages.registerCodeActionsProvider(
+        DM_SELECTOR,
+        {
+          async provideCodeActions(document, range, ctx, token) {
+            if (!activeClient?.isRunning) {
+              return [];
+            }
+            try {
+              const lspDiags = (ctx.diagnostics ?? []).map(fromVsCodeDiagnostic);
+              const actions = await activeClient.codeAction(
+                document.uri.toString(),
+                fromVsCodeRange(range),
+                lspDiags,
+                token
+              );
+              return actions.map(toVsCodeCodeAction);
+            } catch (err) {
+              logError("codeAction", err);
+              return [];
+            }
+          }
+        },
+        providedKinds && providedKinds.length > 0 ? { providedCodeActionKinds: providedKinds } : undefined
+      )
+    );
+  }
+
+  if (typeof vscode.languages.registerCallHierarchyProvider === "function") {
+    context.subscriptions.push(
+      vscode.languages.registerCallHierarchyProvider(DM_SELECTOR, {
+        async prepareCallHierarchy(document, position, token) {
+          if (!activeClient?.isRunning) {
+            return undefined;
+          }
+          try {
+            const items = await activeClient.prepareCallHierarchy(
+              document.uri.toString(),
+              position.line,
+              position.character,
+              token
+            );
+            if (!items || items.length === 0) {
+              return undefined;
+            }
+            return items.map(toVsCodeCallHierarchyItem);
+          } catch (err) {
+            logError("prepareCallHierarchy", err);
+            return undefined;
+          }
+        },
+        async provideCallHierarchyIncomingCalls(item, token) {
+          if (!activeClient?.isRunning) {
+            return [];
+          }
+          try {
+            const calls = await activeClient.incomingCalls(toLspCallHierarchyItem(item), token);
+            return calls.map(
+              (c) =>
+                new vscode.CallHierarchyIncomingCall(
+                  toVsCodeCallHierarchyItem(c.from),
+                  c.fromRanges.map(toVsCodeRange)
+                )
+            );
+          } catch (err) {
+            logError("incomingCalls", err);
+            return [];
+          }
+        },
+        async provideCallHierarchyOutgoingCalls(item, token) {
+          if (!activeClient?.isRunning) {
+            return [];
+          }
+          try {
+            const calls = await activeClient.outgoingCalls(toLspCallHierarchyItem(item), token);
+            return calls.map(
+              (c) =>
+                new vscode.CallHierarchyOutgoingCall(
+                  toVsCodeCallHierarchyItem(c.to),
+                  c.fromRanges.map(toVsCodeRange)
+                )
+            );
+          } catch (err) {
+            logError("outgoingCalls", err);
+            return [];
+          }
+        }
+      })
+    );
+  }
+
+  // Native VS Code Unit Test Explorer Controller (`dmrun/unitTests`)
+  unitTestController = new DmUnitTestController({
+    discoverUnitTests: async () => {
+      if (!activeClient?.isRunning) {
+        return null;
+      }
+      return await activeClient.unitTests<DmUnitTestsResponse>();
+    },
+    resolveRunConfig: async () => {
+      const roots = getWorkspaceRoots();
+      const dmePath = resolvePrimaryDme(roots);
+      if (!dmePath) {
+        return null;
+      }
+      const dmrunBin = await ensureDmrunBinary();
+      if (!dmrunBin) {
+        return null;
+      }
+      const cfg = getConfig();
+      const definesInfo = resolveEffectiveDefines(
+        dmePath,
+        cfg.get<string[]>("defines", []) ?? [],
+        cfg.get<boolean>("autoDetectDefines", true)
+      );
+      return {
+        dmrunBin,
+        dmePath,
+        defines: definesInfo.effective,
+        cwd: path.dirname(dmePath)
+      };
+    },
+    startDebugTest: async (testInfo) => {
+      const roots = getWorkspaceRoots();
+      const dmePath = resolvePrimaryDme(roots);
+      if (!dmePath || typeof vscode.debug?.startDebugging !== "function") {
+        return;
+      }
+      const cfg = getConfig();
+      const definesInfo = resolveEffectiveDefines(
+        dmePath,
+        cfg.get<string[]>("defines", []) ?? [],
+        cfg.get<boolean>("autoDetectDefines", true)
+      );
+      const defs = Array.from(new Set([...definesInfo.effective, "UNIT_TESTS"]));
+      const folder = vscode.workspace.workspaceFolders?.[0];
+      await vscode.debug.startDebugging(folder, {
+        type: "dmrun",
+        request: "launch",
+        name: `DMRun Test: ${testInfo.name}`,
+        program: dmePath,
+        defines: defs,
+        lenient: detectsSs13Cbt(dmePath),
+        headless: true,
+        fast: true,
+        stopOnEntry: true,
+        trace: [`${testInfo.type_path}/Run`]
+      });
+    },
+    log: (msg) => log(msg)
+  });
+  context.subscriptions.push(unitTestController);
+
   // Atelier Bridge (DMI / DMM via live dmrun-lsp or standalone CLI fallback)
   atelierBridge = new AtelierBridge({
     getClient: () => activeClient,
@@ -596,6 +936,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       if (isDmDocument(doc)) {
         activeClient?.didSave(doc.uri.toString(), doc.getText());
         objectTreeProvider?.refresh();
+        void unitTestController?.refresh();
       }
     }),
     vscode.workspace.onDidCloseTextDocument((doc) => {
@@ -866,6 +1207,13 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     vscode.commands.registerCommand("dmrun.previewDmm", (uriArg?: unknown) =>
       handlePreviewDmm(uriArg)
     ),
+    vscode.commands.registerCommand("dmrun.showCallGraph", () => handleShowCallGraph()),
+    vscode.commands.registerCommand("dmrun.findDmmPlacements", (typePathArg?: unknown) =>
+      handleFindDmmPlacements(typePathArg)
+    ),
+    vscode.commands.registerCommand("dmrun.unitTests.refresh", () => {
+      void unitTestController?.refresh();
+    }),
     vscode.commands.registerCommand("dmrun.downloadToolchain", () => handleDownloadToolchain())
   );
 
@@ -953,6 +1301,7 @@ async function startLanguageServer(interactive: boolean): Promise<void> {
       if (state === "running") {
         objectTreeProvider?.refresh();
         assetsTreeProvider?.refresh();
+        void unitTestController?.refresh();
         scheduleEditorDecorationRefresh(50);
       }
     }
@@ -1635,9 +1984,30 @@ async function handleCreateDmi(folderUri?: unknown): Promise<void> {
   }
 }
 
-function createDmmPreviewHost(bridge: AtelierBridge) {
+function createDmmPreviewHost(bridge: AtelierBridge): DmmPreviewHost {
   return {
     bridge,
+    getLspClient: () => activeClient,
+    readRegion: async (filePath, x, y, z, width = 1, height = 1) => {
+      if (!activeClient?.isRunning) {
+        throw new Error("dmrun-lsp is not running");
+      }
+      return await activeClient.dmmRegion<DmmRegionResponse>(filePath, x, y, z, width, height);
+    },
+    saveTileEdits: async (filePath, sha256, edits, pruneUnusedKeys = true) => {
+      if (!activeClient?.isRunning) {
+        throw new Error("dmrun-lsp is not running");
+      }
+      return await activeClient.dmmSave<DmmSaveTilesResponse>(
+        filePath,
+        sha256,
+        edits,
+        pruneUnusedKeys
+      );
+    },
+    onHotReload: async () => {
+      await handleHotReload();
+    },
     onGotoTypePath: async (typePath: string) => {
       if (!activeClient?.isRunning) {
         return;
@@ -1663,6 +2033,130 @@ function createDmmPreviewHost(bridge: AtelierBridge) {
       }
     }
   };
+}
+
+async function handleShowCallGraph(): Promise<void> {
+  if (!activeClient?.isRunning) {
+    void vscode.window.showWarningMessage(t("lsp.notFound"));
+    return;
+  }
+  const editor = vscode.window.activeTextEditor;
+  if (!editor || !isDmDocument(editor.document)) {
+    void vscode.window.showInformationMessage(
+      "DMRun: Open a .dm file and place the cursor on a proc to view its Call & Signal Graph."
+    );
+    return;
+  }
+  const uri = editor.document.uri.toString();
+  const line = editor.selection.active.line;
+  const character = editor.selection.active.character;
+  const roots = getWorkspaceRoots();
+  const primaryDme = resolvePrimaryDme(roots);
+  const baseDir = primaryDme ? path.dirname(primaryDme) : roots[0] ?? path.dirname(editor.document.fileName);
+
+  await openCallGraphPanel(
+    async (depth) => {
+      if (!activeClient?.isRunning) {
+        return null;
+      }
+      const graph = await activeClient.callGraph<CallGraphResponse>(uri, line, character, depth);
+      return graph && graph.nodes && graph.nodes.length > 0 ? graph : null;
+    },
+    async (file, line1, col1) => {
+      const absPath = path.isAbsolute(file) ? file : path.join(baseDir, file);
+      const targetUri = vscode.Uri.file(absPath);
+      const ln0 = Math.max(0, (line1 || 1) - 1);
+      const col0 = Math.max(0, (col1 || 1) - 1);
+      const pos = new vscode.Position(ln0, col0);
+      await vscode.window.showTextDocument(targetUri, {
+        selection: new vscode.Range(pos, pos),
+        preview: false
+      });
+    }
+  );
+}
+
+async function handleFindDmmPlacements(typePathArg?: unknown): Promise<void> {
+  if (!activeClient?.isRunning || !atelierBridge) {
+    void vscode.window.showWarningMessage(t("lsp.notFound"));
+    return;
+  }
+
+  let typePath = typeof typePathArg === "string" ? typePathArg.trim() : "";
+  if (!typePath) {
+    const editor = vscode.window.activeTextEditor;
+    if (editor && isDmDocument(editor.document)) {
+      const info = await activeClient.typeAtPosition(
+        editor.document.uri.toString(),
+        editor.selection.active.line
+      );
+      if (info?.typePath) {
+        typePath = info.typePath;
+      }
+    }
+  }
+  if (!typePath) {
+    const entered = await vscode.window.showInputBox({
+      title: "Find in .dmm Maps",
+      prompt: "Enter a DM atom type path (e.g. /obj/machinery/power/apc)",
+      value: "/obj/"
+    });
+    if (!entered?.trim()) {
+      return;
+    }
+    typePath = entered.trim();
+  }
+
+  const res: DmmFindPlacementsResponse | null =
+    typeof vscode.window.withProgress === "function"
+      ? await vscode.window.withProgress(
+          {
+            location: vscode.ProgressLocation?.Notification ?? 15,
+            title: `Scanning .dmm maps for ${typePath}...`,
+            cancellable: false
+          },
+          () => activeClient!.findDmmPlacements(typePath, true, 200)
+        )
+      : await activeClient.findDmmPlacements(typePath, true, 200);
+
+  if (!res || res.placements.length === 0) {
+    void vscode.window.showInformationMessage(
+      `DMRun: No .dmm map placements found for ${typePath}.`
+    );
+    return;
+  }
+
+  let chosen = res.placements[0];
+  if (res.placements.length > 1) {
+    const picked = await vscode.window.showQuickPick(
+      res.placements.map((p) => ({
+        label: `$(map) ${p.map_path}`,
+        description: `(${p.x}, ${p.y}, z=${p.z}) — ${p.count_in_map} in map`,
+        detail: p.exact_path,
+        placement: p
+      })),
+      {
+        placeHolder: `${res.total_placements} placement(s) across ${res.total_maps_matched} map(s) for ${res.type_path}${res.truncated ? " (showing first 200)" : ""}`
+      }
+    );
+    if (!picked) {
+      return;
+    }
+    chosen = picked.placement;
+  }
+
+  await openDmmPreviewPanel(
+    vscode.Uri.file(chosen.abs_path),
+    createDmmPreviewHost(atelierBridge),
+    {
+      focusTarget: {
+        x: chosen.x,
+        y: chosen.y,
+        z: chosen.z,
+        label: chosen.exact_path
+      }
+    }
+  );
 }
 
 async function handlePreviewDmm(uriArg?: unknown): Promise<void> {

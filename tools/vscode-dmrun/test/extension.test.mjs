@@ -194,6 +194,9 @@ await test("package.json schema, contributions, settings, commands & DAP attribu
     "dmrun.restartLsp",
     "dmrun.createDmi",
     "dmrun.previewDmm",
+    "dmrun.showCallGraph",
+    "dmrun.findDmmPlacements",
+    "dmrun.unitTests.refresh",
     "dmrun.downloadToolchain"
   ]) {
     assert.ok(cmdIds.has(expectedCmd), `must declare command '${expectedCmd}'`);
@@ -1522,6 +1525,104 @@ for path, target, bin_entry, expect_exec in [
             assert (mode & 0o111) != 0, f"expected +x mode on {bin_entry}, got {oct(mode)}"
 `;
   execFileSync("python3", ["-c", verifyScript, linuxVsix, winVsix], { stdio: "pipe" });
+});
+
+await test("parseDmTestOutput parses SS13 pass/fail/skip/file:line logs & live LSP v0.3 RPCs", async () => {
+  // 1. Unit test output parser
+  const tcBundle = path.join(tmpDir, "testController.cjs");
+  execFileSync(
+    findEsbuild(),
+    [
+      path.join(extDir, "src", "testController.ts"),
+      "--bundle",
+      "--platform=node",
+      "--format=cjs",
+      "--external:vscode",
+      `--outfile=${tcBundle}`
+    ],
+    { cwd: extDir, stdio: "pipe" }
+  );
+  const origLoad = Module._load;
+  Module._load = function (request, parent, isMain) {
+    if (request === "vscode") {
+      return {};
+    }
+    return origLoad.apply(this, arguments);
+  };
+  try {
+    const req = Module.createRequire(import.meta.url);
+    const { parseDmTestOutput } = req(tcBundle);
+    const parsed = parseDmTestOutput(
+      [
+        "Running /datum/unit_test/apc_power",
+        "[PASS] /datum/unit_test/apc_power (14 ms)",
+        "Running /datum/unit_test/door_bolt",
+        "TEST_ASSERT failed at code/modules/unit_tests/door_bolt.dm:42",
+        "[FAIL] /datum/unit_test/door_bolt (33 ms)",
+        "[SKIP] /datum/unit_test/slow_atmos"
+      ].join("\n"),
+      ["/datum/unit_test/apc_power", "/datum/unit_test/door_bolt", "/datum/unit_test/slow_atmos"]
+    );
+    assert.equal(parsed.passedCount, 1);
+    assert.equal(parsed.failedCount, 1);
+    assert.equal(parsed.skippedCount, 1);
+    assert.equal(parsed.results["/datum/unit_test/apc_power"].status, "passed");
+    assert.equal(parsed.results["/datum/unit_test/door_bolt"].status, "failed");
+    assert.equal(parsed.results["/datum/unit_test/door_bolt"].location?.line, 42);
+    assert.equal(parsed.results["/datum/unit_test/slow_atmos"].status, "skipped");
+  } finally {
+    Module._load = origLoad;
+  }
+
+  // 2. Live dmrun-lsp handshake verifying new v0.3 capabilities & RPCs
+  const liveLsp = findLiveDmrunLsp();
+  if (!liveLsp) {
+    console.log("        (skipped live v0.3 LSP RPC check: compiled dmrun-lsp binary not present)");
+    return;
+  }
+  const clientBundle = path.join(tmpDir, "lspClient_v03.cjs");
+  execFileSync(
+    findEsbuild(),
+    [
+      path.join(extDir, "src", "lspClient.ts"),
+      "--bundle",
+      "--platform=node",
+      "--format=cjs",
+      `--outfile=${clientBundle}`
+    ],
+    { cwd: extDir, stdio: "pipe" }
+  );
+  const req = Module.createRequire(import.meta.url);
+  const { DmrunLspClient } = req(clientBundle);
+  const helloDir = path.join(repoRoot, "examples", "hello");
+  const helloDm = path.join(helloDir, "code", "world.dm");
+  const helloUri = pathToFileURL(helloDm).href;
+  const client = new DmrunLspClient({
+    command: liveLsp,
+    workspaceRoot: helloDir,
+    dmePath: path.join(helloDir, "hello.dme")
+  });
+  try {
+    const initRes = await client.start();
+    assert.equal(initRes.capabilities?.documentFormattingProvider, true);
+    assert.equal(initRes.capabilities?.documentRangeFormattingProvider, true);
+    assert.equal(initRes.capabilities?.callHierarchyProvider, true);
+    assert.ok(initRes.capabilities?.codeActionProvider);
+
+    const text = fs.readFileSync(helloDm, "utf8");
+    client.didOpen(helloUri, "dm", 1, text);
+    const edits = await client.formatDocument(helloUri, { tabSize: 4, insertSpaces: false });
+    assert.ok(Array.isArray(edits));
+    const ut = await client.unitTests();
+    assert.ok(ut && typeof ut.total === "number");
+    const placements = await client.findDmmPlacements("/turf", true, 20);
+    assert.ok(placements && placements.total_placements >= 1, "expected /turf placements in hello.dmm");
+    const helloDmm = path.join(helloDir, "maps", "hello.dmm");
+    const reg = await client.dmmRegion(helloDmm, 1, 1, 1, 1, 1);
+    assert.ok(typeof reg.sha256 === "string" && reg.sha256.length >= 16);
+  } finally {
+    await client.stop();
+  }
 });
 
 fs.rmSync(tmpDir, { recursive: true, force: true });

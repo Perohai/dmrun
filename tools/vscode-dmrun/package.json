@@ -62,6 +62,9 @@
     "onCommand:dmrun.restartLsp",
     "onCommand:dmrun.createDmi",
     "onCommand:dmrun.previewDmm",
+    "onCommand:dmrun.showCallGraph",
+    "onCommand:dmrun.findDmmPlacements",
+    "onCommand:dmrun.unitTests.refresh",
     "onCommand:dmrun.downloadToolchain"
   ],
   "main": "./dist/extension.js",
@@ -420,6 +423,24 @@
         "icon": "$(map)"
       },
       {
+        "command": "dmrun.showCallGraph",
+        "title": "%cmd.showCallGraph%",
+        "category": "DMRun",
+        "icon": "$(type-hierarchy-sub)"
+      },
+      {
+        "command": "dmrun.findDmmPlacements",
+        "title": "%cmd.findDmmPlacements%",
+        "category": "DMRun",
+        "icon": "$(compass)"
+      },
+      {
+        "command": "dmrun.unitTests.refresh",
+        "title": "%cmd.unitTests.refresh%",
+        "category": "DMRun",
+        "icon": "$(beaker)"
+      },
+      {
         "command": "dmrun.downloadToolchain",
         "title": "%cmd.downloadToolchain%",
         "category": "DMRun",
@@ -502,6 +523,16 @@
           "command": "dmrun.objectTree.revealCurrent",
           "when": "editorLangId == dm",
           "group": "dmrun@3"
+        },
+        {
+          "command": "dmrun.showCallGraph",
+          "when": "editorLangId == dm",
+          "group": "dmrun@4"
+        },
+        {
+          "command": "dmrun.findDmmPlacements",
+          "when": "editorLangId == dm",
+          "group": "dmrun@5"
         }
       ],
       "editor/title": [
@@ -620,6 +651,15 @@
         },
         {
           "command": "dmrun.previewDmm"
+        },
+        {
+          "command": "dmrun.showCallGraph"
+        },
+        {
+          "command": "dmrun.findDmmPlacements"
+        },
+        {
+          "command": "dmrun.unitTests.refresh"
         },
         {
           "command": "dmrun.downloadToolchain"

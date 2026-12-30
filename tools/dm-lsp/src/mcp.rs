@@ -692,13 +692,21 @@ impl McpServer {
                 }
             })
             .collect();
-        Ok(json!({
+        let include_unit_tests = args
+            .get("include_unit_tests")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let mut out = json!({
             "dme_path": index.dme_path.display().to_string(),
             "env_dir": index.env_dir.display().to_string(),
             "defines": defines_list,
             "stats": index.stats,
             "included_files_count": index.included_files.len(),
-        }))
+        });
+        if include_unit_tests {
+            out["unit_tests"] = index.discover_unit_tests();
+        }
+        Ok(out)
     }
 
     fn tool_diagnostics(&mut self, args: &Value) -> Result<Value> {
@@ -1527,7 +1535,35 @@ impl McpServer {
                     .ok_or_else(|| anyhow!("action='tgui' requires 'type_path' or 'interface' (e.g. '/obj/machinery/power/apc' or 'Apc')"))?;
                 Ok(index.tgui_map(q, limit))
             }
-            other => bail!("unsupported dm_signal_graph action '{other}' (expected signal, type, or tgui)"),
+            "call_graph" => {
+                let raw_file = args
+                    .get("file")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| anyhow!("action='call_graph' requires 'file' and 1-based 'line'"))?;
+                let line1 = args
+                    .get("line")
+                    .and_then(Value::as_u64)
+                    .ok_or_else(|| anyhow!("action='call_graph' requires 1-based 'line'"))?;
+                let col1 = args.get("column").and_then(Value::as_u64).unwrap_or(1);
+                let depth = args.get("depth").and_then(Value::as_u64).unwrap_or(1) as usize;
+                let file_path = {
+                    let p = PathBuf::from(raw_file);
+                    if p.is_absolute() {
+                        normalize_path(&p)
+                    } else {
+                        normalize_path(&index.env_dir.join(p))
+                    }
+                };
+                Ok(index.call_graph_json(
+                    &file_path,
+                    line1.saturating_sub(1) as u32,
+                    col1.saturating_sub(1) as u32,
+                    depth,
+                    &HashMap::new(),
+                ))
+            }
+            other => bail!("unsupported dm_signal_graph action '{other}' (expected signal, type, tgui, or call_graph)"),
         }
     }
 
@@ -1780,7 +1816,7 @@ impl McpServer {
         self.call_atelier(args, "POST", "/api/v1/atelier/dmm/lint", "", body)
     }
 
-    fn tool_dmm_inspect(&self, args: &Value) -> Result<ToolOutput> {
+    fn tool_dmm_inspect(&mut self, args: &Value) -> Result<ToolOutput> {
         let action = args
             .get("action")
             .and_then(Value::as_str)
@@ -1970,7 +2006,24 @@ impl McpServer {
                     "unique_prefabs": items,
                 })))
             }
-            other => bail!("unsupported dm_dmm_inspect action '{other}' (expected list, stations, summary, tile, search)"),
+            "placements" => {
+                let tp = args
+                    .get("type_path")
+                    .or_else(|| args.get("query"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| anyhow!("action='placements' requires 'type_path' (e.g. '/obj/machinery/power/apc')"))?;
+                let include_subtypes = args
+                    .get("include_subtypes")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(200) as usize;
+                let index = self.ensure_index(args, false)?;
+                Ok(ToolOutput::json(
+                    index.find_dmm_placements(tp, include_subtypes, limit),
+                ))
+            }
+            other => bail!("unsupported dm_dmm_inspect action '{other}' (expected list, stations, summary, tile, search, or placements)"),
         }
     }
 
@@ -3714,6 +3767,7 @@ pub fn tool_definitions() -> Value {
                     "workspace": { "type": "string", "description": "Workspace directory or .dme file path (defaults to cwd)." },
                     "dme": { "type": "string", "description": "Explicit .dme file path." },
                     "defines": { "type": "array", "items": { "type": "string" }, "description": "Extra preprocessor defines like ['CBT', 'UNIT_TESTS=1']." },
+                    "include_unit_tests": { "type": "boolean", "default": false, "description": "Include discovered /datum/unit_test/* suites in the workspace." },
                     "refresh": { "type": "boolean", "description": "Force re-parsing the .dme workspace from disk." }
                 }
             }
@@ -3847,15 +3901,19 @@ pub fn tool_definitions() -> Value {
         }),
         json!({
             "name": "dm_signal_graph",
-            "description": "SS13 architecture navigator: (1) action='signal' splits a COMSIG_* signal into SEND_SIGNAL emitters (with args), RegisterSignal/connect_loc listeners (with resolved handler signatures), and UnregisterSignal calls; (2) action='type' maps AddComponent/AddElement attachments and validates named kwargs against Initialize/Attach; (3) action='tgui' maps DM ui_interact/ui_data/ui_act bidirectionally to tgui/packages/tgui/interfaces/*.tsx and cross-checks act() names.",
+            "description": "SS13 architecture navigator: (1) action='signal' splits a COMSIG_* signal into SEND_SIGNAL emitters (with args), RegisterSignal/connect_loc listeners (with resolved handler signatures), and UnregisterSignal calls; (2) action='type' maps AddComponent/AddElement attachments and validates named kwargs against Initialize/Attach; (3) action='tgui' maps DM ui_interact/ui_data/ui_act bidirectionally to tgui/packages/tgui/interfaces/*.tsx and cross-checks act() names; (4) action='call_graph' returns an incoming+outgoing proc/signal/component call graph around a proc at file:line.",
             "annotations": ro(),
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "action": { "type": "string", "enum": ["signal", "type", "tgui"], "default": "signal" },
+                    "action": { "type": "string", "enum": ["signal", "type", "tgui", "call_graph"], "default": "signal" },
                     "signal": { "type": "string", "description": "For action='signal': COMSIG_* macro name (e.g. 'COMSIG_ATOM_EXAMINE')." },
                     "type_path": { "type": "string", "description": "For action='type' or 'tgui': DM type path (e.g. '/datum/component/radioactive_emitter', '/obj/machinery/power/apc')." },
                     "interface": { "type": "string", "description": "For action='tgui': TGUI interface name (e.g. 'Apc')." },
+                    "file": { "type": "string", "description": "For action='call_graph': DM source file path." },
+                    "line": { "type": "integer", "description": "For action='call_graph': 1-based line number." },
+                    "column": { "type": "integer", "default": 1, "description": "For action='call_graph': 1-based column." },
+                    "depth": { "type": "integer", "default": 1, "description": "For action='call_graph': traversal depth (1..3)." },
                     "file_prefix": { "type": "string", "description": "Optional file filter." },
                     "limit": { "type": "integer", "default": 60 },
                     "defines": { "type": "array", "items": { "type": "string" } },
@@ -3901,13 +3959,15 @@ pub fn tool_definitions() -> Value {
         }),
         json!({
             "name": "dm_dmm_inspect",
-            "description": "Inspect .dmm maps safely without reading raw map text: list maps/stations, get dimensions & crisp minimap PNG (auto-upscaled on small maps), inspect exact (x, y, z) tile prefab stacks, or search prefabs across a map (pass unique_only=true to group/count distinct prefabs or areas).",
+            "description": "Inspect .dmm maps safely without reading raw map text: list maps/stations, get dimensions & crisp minimap PNG (auto-upscaled on small maps), inspect exact (x, y, z) tile prefab stacks, search prefabs across a map (pass unique_only=true to group/count distinct prefabs or areas), or find all workspace .dmm placements of a DM type path (action='placements').",
             "annotations": ro(),
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "action": { "type": "string", "enum": ["list", "stations", "summary", "tile", "search"], "default": "summary" },
+                    "action": { "type": "string", "enum": ["list", "stations", "summary", "tile", "search", "placements"], "default": "summary" },
                     "path": { "type": "string", "description": "Workspace-relative .dmm path (required for summary, tile, search)." },
+                    "type_path": { "type": "string", "description": "For action='placements': DM type path to locate across all workspace .dmm maps (e.g. '/obj/machinery/power/apc')." },
+                    "include_subtypes": { "type": "boolean", "default": true, "description": "For action='placements': include subtype placements." },
                     "x": { "type": "integer", "description": "1-based X coordinate (for action='tile')." },
                     "y": { "type": "integer", "description": "1-based Y coordinate (for action='tile')." },
                     "z": { "type": "integer", "default": 1 },

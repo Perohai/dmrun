@@ -116,6 +116,64 @@ export interface LspDocumentLink {
   tooltip?: string;
 }
 
+export interface LspFormattingOptions {
+  tabSize: number;
+  insertSpaces: boolean;
+  trimTrailingWhitespace?: boolean;
+  insertFinalNewline?: boolean;
+}
+
+export interface LspCodeAction {
+  title: string;
+  kind?: string;
+  isPreferred?: boolean;
+  diagnostics?: LspDiagnostic[];
+  edit?: LspWorkspaceEdit;
+  command?: {
+    title: string;
+    command: string;
+    arguments?: unknown[];
+  };
+}
+
+export interface LspCallHierarchyItem {
+  name: string;
+  kind: number;
+  detail?: string;
+  uri: string;
+  range: LspRange;
+  selectionRange: LspRange;
+  data?: unknown;
+}
+
+export interface LspCallHierarchyIncomingCall {
+  from: LspCallHierarchyItem;
+  fromRanges: LspRange[];
+}
+
+export interface LspCallHierarchyOutgoingCall {
+  to: LspCallHierarchyItem;
+  fromRanges: LspRange[];
+}
+
+export interface DmmPlacementItem {
+  map_path: string;
+  abs_path: string;
+  x: number;
+  y: number;
+  z: number;
+  exact_path: string;
+  count_in_map: number;
+}
+
+export interface DmmFindPlacementsResponse {
+  type_path: string;
+  total_maps_matched: number;
+  total_placements: number;
+  truncated: boolean;
+  placements: DmmPlacementItem[];
+}
+
 export interface ObjectTreeNodeDto {
   kind: "group" | "type" | "var" | "proc" | "verb" | "macro";
   id: string;
@@ -779,6 +837,173 @@ export class DmrunLspClient {
     }
     const res = await this.sendRequest("dmrun/typeAtPosition", { uri, line }, token);
     return (res as { typePath: string; procName?: string | null; ancestors: string[] } | null) ?? null;
+  }
+
+  async formatDocument(
+    uri: string,
+    options: LspFormattingOptions,
+    token?: SimpleCancelToken
+  ): Promise<LspTextEdit[]> {
+    if (!this.isRunning) {
+      return [];
+    }
+    this.flushPendingChanges(uri);
+    const res = await this.sendRequest(
+      "textDocument/formatting",
+      { textDocument: { uri }, options },
+      token
+    );
+    return Array.isArray(res) ? (res as LspTextEdit[]) : [];
+  }
+
+  async formatRange(
+    uri: string,
+    range: LspRange,
+    options: LspFormattingOptions,
+    token?: SimpleCancelToken
+  ): Promise<LspTextEdit[]> {
+    if (!this.isRunning) {
+      return [];
+    }
+    this.flushPendingChanges(uri);
+    const res = await this.sendRequest(
+      "textDocument/rangeFormatting",
+      { textDocument: { uri }, range, options },
+      token
+    );
+    return Array.isArray(res) ? (res as LspTextEdit[]) : [];
+  }
+
+  async codeAction(
+    uri: string,
+    range: LspRange,
+    diagnostics: LspDiagnostic[],
+    token?: SimpleCancelToken
+  ): Promise<LspCodeAction[]> {
+    if (!this.isRunning) {
+      return [];
+    }
+    this.flushPendingChanges(uri);
+    const res = await this.sendRequest(
+      "textDocument/codeAction",
+      { textDocument: { uri }, range, context: { diagnostics } },
+      token
+    );
+    return Array.isArray(res) ? (res as LspCodeAction[]) : [];
+  }
+
+  async prepareCallHierarchy(
+    uri: string,
+    line: number,
+    character: number,
+    token?: SimpleCancelToken
+  ): Promise<LspCallHierarchyItem[] | null> {
+    if (!this.isRunning) {
+      return null;
+    }
+    this.flushPendingChanges(uri);
+    const res = await this.sendRequest(
+      "textDocument/prepareCallHierarchy",
+      { textDocument: { uri }, position: { line, character } },
+      token
+    );
+    return Array.isArray(res) ? (res as LspCallHierarchyItem[]) : null;
+  }
+
+  async incomingCalls(
+    item: LspCallHierarchyItem,
+    token?: SimpleCancelToken
+  ): Promise<LspCallHierarchyIncomingCall[]> {
+    if (!this.isRunning) {
+      return [];
+    }
+    const res = await this.sendRequest("callHierarchy/incomingCalls", { item }, token);
+    return Array.isArray(res) ? (res as LspCallHierarchyIncomingCall[]) : [];
+  }
+
+  async outgoingCalls(
+    item: LspCallHierarchyItem,
+    token?: SimpleCancelToken
+  ): Promise<LspCallHierarchyOutgoingCall[]> {
+    if (!this.isRunning) {
+      return [];
+    }
+    const res = await this.sendRequest("callHierarchy/outgoingCalls", { item }, token);
+    return Array.isArray(res) ? (res as LspCallHierarchyOutgoingCall[]) : [];
+  }
+
+  async callGraph<T = unknown>(
+    uri: string,
+    line: number,
+    character: number,
+    depth = 1,
+    token?: SimpleCancelToken
+  ): Promise<T | null> {
+    if (!this.isRunning) {
+      return null;
+    }
+    this.flushPendingChanges(uri);
+    const res = await this.sendRequest(
+      "dmrun/callGraph",
+      { textDocument: { uri }, position: { line, character }, depth },
+      token
+    );
+    return (res as T | null) ?? null;
+  }
+
+  async unitTests<T = unknown>(token?: SimpleCancelToken): Promise<T | null> {
+    if (!this.isRunning) {
+      return null;
+    }
+    const res = await this.sendRequest("dmrun/unitTests", {}, token);
+    return (res as T | null) ?? null;
+  }
+
+  async findDmmPlacements(
+    typePath: string,
+    includeSubtypes = true,
+    limit = 200,
+    token?: SimpleCancelToken
+  ): Promise<DmmFindPlacementsResponse | null> {
+    if (!this.isRunning) {
+      return null;
+    }
+    const res = await this.sendRequest(
+      "dmrun/dmm/findPlacements",
+      { typePath, includeSubtypes, limit },
+      token
+    );
+    return (res as DmmFindPlacementsResponse | null) ?? null;
+  }
+
+  async dmmRegion<T = unknown>(
+    filePath: string,
+    x: number,
+    y: number,
+    z: number,
+    width = 1,
+    height = 1,
+    token?: SimpleCancelToken
+  ): Promise<T> {
+    return await this.customRequest<T>(
+      "dmrun/dmm/region",
+      { path: filePath, x, y, z, width, height },
+      token
+    );
+  }
+
+  async dmmSave<T = unknown>(
+    filePath: string,
+    sha256: string,
+    edits: unknown[],
+    pruneUnusedKeys = true,
+    token?: SimpleCancelToken
+  ): Promise<T> {
+    return await this.customRequest<T>(
+      "dmrun/dmm/save",
+      { path: filePath, sha256, edits, prune_unused_keys: pruneUnusedKeys },
+      token
+    );
   }
 
   async customRequest<T = unknown>(

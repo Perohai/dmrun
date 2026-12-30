@@ -1,31 +1,140 @@
 import * as vscode from "vscode";
 import * as crypto from "crypto";
+import * as http from "http";
+import * as https from "https";
 import * as path from "path";
 import type {
   AtelierBridge,
+  DmmPrefabDto,
   DmmSceneResponse,
+  DmmVarDto,
   SpriteResolveItemRequest
 } from "./dmiBridge";
 import { getWebviewMessages, t } from "./i18n";
+
+export interface DmmFocusTarget {
+  x: number;
+  y: number;
+  z?: number;
+  label?: string;
+}
+
+export interface DmmRegionResponse {
+  path: string;
+  x: number;
+  y: number;
+  z: number;
+  width: number;
+  height: number;
+  sha256: string;
+  keys: Array<string | null>;
+  dictionary: Record<string, DmmPrefabDto[]>;
+}
+
+export interface DmmTileStackEdit {
+  x: number;
+  y: number;
+  z: number;
+  stack: Array<{
+    path: string;
+    kind?: string;
+    vars: DmmVarDto[];
+  }>;
+}
+
+export interface DmmSaveTilesResponse {
+  ok: boolean;
+  path: string;
+  sha256: string;
+  bytes: number;
+  edited_tiles: number;
+  new_keys: number;
+  pruned_keys: number;
+}
+
+export interface DmmCustomRpcClient {
+  readonly isRunning?: boolean;
+  customRequest?<T = unknown>(
+    method: string,
+    params?: unknown,
+    token?: unknown,
+    timeoutMs?: number
+  ): Promise<T>;
+  sendCustomRequest?<T = unknown>(method: string, params?: unknown): Promise<T>;
+}
+
+export interface DmmPreviewOptions {
+  focusTarget?: DmmFocusTarget;
+  readRegion?: (
+    filePath: string,
+    x: number,
+    y: number,
+    z: number,
+    width?: number,
+    height?: number
+  ) => Promise<DmmRegionResponse>;
+  saveTileEdits?: (
+    filePath: string,
+    sha256: string,
+    edits: DmmTileStackEdit[],
+    pruneUnusedKeys?: boolean
+  ) => Promise<DmmSaveTilesResponse>;
+  onHotReload?: () => Promise<void>;
+  lspClient?: DmmCustomRpcClient | null;
+}
 
 export interface DmmPreviewHost {
   bridge: AtelierBridge;
   onGotoTypePath: (typePath: string) => Promise<void>;
   onOpenDmiFile?: (assetRoot: string, relIconPath: string) => Promise<void>;
+  readRegion?: DmmPreviewOptions["readRegion"];
+  saveTileEdits?: DmmPreviewOptions["saveTileEdits"];
+  onHotReload?: DmmPreviewOptions["onHotReload"];
+  getLspClient?: () => DmmCustomRpcClient | null;
 }
 
-const openDmmPanels = new Map<string, vscode.WebviewPanel>();
+interface BridgeWithEditMethods {
+  dmmRegion?: (
+    filePath: string,
+    x: number,
+    y: number,
+    z: number,
+    width?: number,
+    height?: number
+  ) => Promise<DmmRegionResponse>;
+  dmmSave?: (
+    filePath: string,
+    sha256: string,
+    edits: DmmTileStackEdit[],
+    pruneUnusedKeys?: boolean
+  ) => Promise<DmmSaveTilesResponse>;
+}
+
+interface OpenDmmPanelHandle {
+  panel: vscode.WebviewPanel;
+  focusOn: (target: DmmFocusTarget) => Promise<void>;
+  updateOptions: (options?: DmmPreviewOptions) => void;
+}
+
+const openDmmPanels = new Map<string, OpenDmmPanelHandle>();
 const DMI_BATCH_SIZE = 12;
 const GAGS_BATCH_SIZE = 24;
 
 export async function openDmmPreviewPanel(
-  fileUri: vscode.Uri,
-  host: DmmPreviewHost
+  fileUriOrPath: vscode.Uri | string,
+  host: DmmPreviewHost,
+  options?: DmmPreviewOptions
 ): Promise<void> {
+  const fileUri =
+    typeof fileUriOrPath === "string" ? vscode.Uri.file(fileUriOrPath) : fileUriOrPath;
   const filePath = fileUri.fsPath;
   const existing = openDmmPanels.get(filePath);
   if (existing) {
-    existing.reveal(vscode.ViewColumn.Beside);
+    existing.updateOptions(options);
+    existing.panel.reveal(vscode.ViewColumn.Beside);
+    if (options?.focusTarget) {
+      await existing.focusOn(options.focusTarget);
+    }
     return;
   }
 
@@ -35,11 +144,11 @@ export async function openDmmPreviewPanel(
     vscode.ViewColumn.Beside,
     { enableScripts: true, retainContextWhenHidden: true }
   );
-  openDmmPanels.set(filePath, panel);
 
-  attachDmmWebview(panel, fileUri, host, () => {
+  const handle = attachDmmWebview(panel, fileUri, host, options, () => {
     openDmmPanels.delete(filePath);
   });
+  openDmmPanels.set(filePath, handle);
 }
 
 /** Optional VS Code Custom Readonly Editor ("Reopen With -> DMRun DMM Map Viewer"). */
@@ -76,19 +185,219 @@ export class DmmReadonlyEditorProvider
   }
 }
 
+async function callCustomRpc<T>(
+  client: DmmCustomRpcClient,
+  method: string,
+  params: unknown,
+  timeoutMs = 20_000
+): Promise<T> {
+  if (typeof client.customRequest === "function") {
+    return client.customRequest<T>(method, params, undefined, timeoutMs);
+  }
+  if (typeof client.sendCustomRequest === "function") {
+    return client.sendCustomRequest<T>(method, params);
+  }
+  throw new Error(`LSP client does not support custom request '${method}'`);
+}
+
+function toWorkspaceRelativePosix(filePath: string, assetRoot: string): string {
+  const candidates: string[] = [];
+  for (const folder of vscode.workspace?.workspaceFolders ?? []) {
+    candidates.push(folder.uri.fsPath);
+  }
+  if (assetRoot) {
+    candidates.push(assetRoot);
+  }
+  for (const root of candidates) {
+    const rel = path.relative(root, filePath).split(path.sep).join("/");
+    if (rel && !rel.startsWith("..") && !path.isAbsolute(rel)) {
+      return rel;
+    }
+  }
+  return path.basename(filePath);
+}
+
+function postStudioAtelierJson<T>(route: string, body: unknown): Promise<T> {
+  const cfg = vscode.workspace?.getConfiguration?.("dmrun");
+  const baseUrl = (cfg?.get<string>("studioUrl", "http://127.0.0.1:8400") || "http://127.0.0.1:8400").replace(
+    /\/+$/,
+    ""
+  );
+  const adminToken = (cfg?.get<string>("adminToken", "") || "").trim();
+  const targetUrl = new URL(`${baseUrl}${route}`);
+  const payload = JSON.stringify(body);
+  const transport = targetUrl.protocol === "https:" ? https : http;
+
+  const headers: Record<string, string | number> = {
+    "Content-Type": "application/json",
+    "Content-Length": Buffer.from(payload, "utf8").length
+  };
+  if (adminToken) {
+    headers["Authorization"] = `Bearer ${adminToken}`;
+  }
+
+  return new Promise<T>((resolve, reject) => {
+    const req = transport.request(
+      {
+        protocol: targetUrl.protocol,
+        hostname: targetUrl.hostname,
+        port: targetUrl.port || (targetUrl.protocol === "https:" ? 443 : 80),
+        path: `${targetUrl.pathname}${targetUrl.search}`,
+        method: "POST",
+        headers,
+        timeout: 15_000
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on("data", (c: Buffer) => chunks.push(c));
+        res.on("end", () => {
+          const text = Buffer.concat(chunks).toString("utf8");
+          const status = res.statusCode ?? 0;
+          if (status < 200 || status >= 300) {
+            let errDetail = text.trim();
+            try {
+              const parsed = JSON.parse(text) as { error?: string; message?: string };
+              errDetail = parsed.error || parsed.message || errDetail;
+            } catch {
+              // keep raw body
+            }
+            reject(new Error(errDetail || `Atelier HTTP ${status}`));
+            return;
+          }
+          try {
+            resolve(JSON.parse(text) as T);
+          } catch (err) {
+            reject(new Error(`Invalid JSON from Atelier: ${String(err)}`));
+          }
+        });
+      }
+    );
+    req.on("timeout", () => req.destroy(new Error(`Timed out contacting ${targetUrl.href}`)));
+    req.on("error", (err) => reject(err));
+    req.write(payload);
+    req.end();
+  });
+}
+
 function attachDmmWebview(
   panel: vscode.WebviewPanel,
   fileUri: vscode.Uri,
   host: DmmPreviewHost,
+  initialOptions?: DmmPreviewOptions,
   onDisposeExtra?: () => void
-): void {
+): OpenDmmPanelHandle {
   const filePath = fileUri.fsPath;
   panel.webview.html = buildDmmPreviewHtml(panel.webview, path.basename(filePath));
 
-  let currentZ = 1;
+  let activeOptions: DmmPreviewOptions | undefined = initialOptions;
+  let currentZ = initialOptions?.focusTarget?.z ?? 1;
   let currentAssetRoot = path.dirname(filePath);
   let loadGeneration = 0;
+  let webviewReady = false;
+  let pendingFocus: DmmFocusTarget | null = initialOptions?.focusTarget ?? null;
   let disposed = false;
+
+  const resolveLspClient = (): DmmCustomRpcClient | null => {
+    if (activeOptions?.lspClient) {
+      return activeOptions.lspClient;
+    }
+    if (host.getLspClient) {
+      return host.getLspClient();
+    }
+    return null;
+  };
+
+  const readRegion = async (
+    x: number,
+    y: number,
+    z: number,
+    width = 1,
+    height = 1
+  ): Promise<DmmRegionResponse> => {
+    if (activeOptions?.readRegion) {
+      return activeOptions.readRegion(filePath, x, y, z, width, height);
+    }
+    if (host.readRegion) {
+      return host.readRegion(filePath, x, y, z, width, height);
+    }
+    const bridgeEdit = host.bridge as unknown as BridgeWithEditMethods;
+    if (typeof bridgeEdit.dmmRegion === "function") {
+      return bridgeEdit.dmmRegion(filePath, x, y, z, width, height);
+    }
+    const rpcClient = resolveLspClient();
+    if (rpcClient && rpcClient.isRunning !== false) {
+      try {
+        return await callCustomRpc<DmmRegionResponse>(rpcClient, "dmrun/dmm/region", {
+          path: filePath,
+          x,
+          y,
+          z,
+          width,
+          height
+        });
+      } catch {
+        // Fallback to Atelier Studio HTTP below
+      }
+    }
+    const relPath = toWorkspaceRelativePosix(filePath, currentAssetRoot);
+    return postStudioAtelierJson<DmmRegionResponse>("/api/v1/atelier/dmm/region", {
+      path: relPath,
+      x,
+      y,
+      z,
+      width,
+      height
+    });
+  };
+
+  const saveTileEdits = async (
+    sha256: string,
+    edits: DmmTileStackEdit[],
+    pruneUnusedKeys = false
+  ): Promise<DmmSaveTilesResponse> => {
+    if (activeOptions?.saveTileEdits) {
+      return activeOptions.saveTileEdits(filePath, sha256, edits, pruneUnusedKeys);
+    }
+    if (host.saveTileEdits) {
+      return host.saveTileEdits(filePath, sha256, edits, pruneUnusedKeys);
+    }
+    const bridgeEdit = host.bridge as unknown as BridgeWithEditMethods;
+    if (typeof bridgeEdit.dmmSave === "function") {
+      return bridgeEdit.dmmSave(filePath, sha256, edits, pruneUnusedKeys);
+    }
+    const rpcClient = resolveLspClient();
+    if (rpcClient && rpcClient.isRunning !== false) {
+      try {
+        return await callCustomRpc<DmmSaveTilesResponse>(rpcClient, "dmrun/dmm/save", {
+          path: filePath,
+          sha256,
+          edits,
+          prune_unused_keys: pruneUnusedKeys
+        });
+      } catch {
+        // Fallback to Atelier Studio HTTP below
+      }
+    }
+    const relPath = toWorkspaceRelativePosix(filePath, currentAssetRoot);
+    return postStudioAtelierJson<DmmSaveTilesResponse>("/api/v1/atelier/dmm/save", {
+      path: relPath,
+      sha256,
+      edits,
+      prune_unused_keys: pruneUnusedKeys
+    });
+  };
+
+  const triggerHotReload = async (): Promise<void> => {
+    if (activeOptions?.onHotReload) {
+      await activeOptions.onHotReload();
+      return;
+    }
+    if (host.onHotReload) {
+      await host.onHotReload();
+      return;
+    }
+    await vscode.commands.executeCommand("dmrun.hotReload");
+  };
 
   const streamDmiAndGags = async (scene: DmmSceneResponse, gen: number) => {
     const assetRoot = scene.asset_root || path.dirname(filePath);
@@ -173,8 +482,16 @@ function attachDmmWebview(
     }
   };
 
-  const loadScene = async (z: number) => {
+  const loadScene = async (
+    z: number,
+    opts?: { preserveCamera?: boolean; selectTile?: { x: number; y: number; z: number } }
+  ) => {
     const gen = ++loadGeneration;
+    const focusNow = pendingFocus && (pendingFocus.z ?? z) === z ? pendingFocus : null;
+    if (focusNow) {
+      pendingFocus = null;
+    }
+
     try {
       const scene = await host.bridge.dmmScene(filePath, z);
       if (disposed || gen !== loadGeneration) {
@@ -182,7 +499,14 @@ function attachDmmWebview(
       }
       currentZ = scene.z_level;
       currentAssetRoot = scene.asset_root || path.dirname(filePath);
-      void panel.webview.postMessage({ type: "scene", gen, scene });
+      void panel.webview.postMessage({
+        type: "scene",
+        gen,
+        scene,
+        preserveCamera: opts?.preserveCamera === true,
+        selectTile: opts?.selectTile ?? null,
+        focusTarget: focusNow
+      });
       void streamDmiAndGags(scene, gen);
     } catch (err) {
       // Fallback to basic minimap summary if scene resolution fails
@@ -195,6 +519,9 @@ function attachDmmWebview(
         void panel.webview.postMessage({
           type: "scene",
           gen,
+          preserveCamera: opts?.preserveCamera === true,
+          selectTile: opts?.selectTile ?? null,
+          focusTarget: focusNow,
           scene: {
             ...summary,
             tile_size: 32,
@@ -215,6 +542,24 @@ function attachDmmWebview(
     }
   };
 
+  const focusOn = async (target: DmmFocusTarget): Promise<void> => {
+    const targetZ = target.z ?? currentZ ?? 1;
+    pendingFocus = { ...target, z: targetZ };
+    if (!webviewReady) {
+      currentZ = targetZ;
+      return;
+    }
+    if (targetZ !== currentZ) {
+      await loadScene(targetZ);
+    } else {
+      pendingFocus = null;
+      void panel.webview.postMessage({
+        type: "focusTile",
+        target: { ...target, z: targetZ }
+      });
+    }
+  };
+
   const sub = panel.webview.onDidReceiveMessage(async (raw: unknown) => {
     if (!raw || typeof raw !== "object") {
       return;
@@ -222,7 +567,8 @@ function attachDmmWebview(
     const msg = raw as Record<string, unknown>;
     switch (msg.type) {
       case "ready":
-        await loadScene(currentZ);
+        webviewReady = true;
+        await loadScene(pendingFocus?.z ?? currentZ);
         break;
       case "selectZ":
         await loadScene(Number(msg.z) || 1);
@@ -238,6 +584,95 @@ function attachDmmWebview(
           void panel.webview.postMessage({
             type: "error",
             message: err instanceof Error ? err.message : String(err)
+          });
+        }
+        break;
+      }
+      case "saveTile": {
+        const x = Math.round(Number(msg.x) || 0);
+        const y = Math.round(Number(msg.y) || 0);
+        const z = Math.round(Number(msg.z) || currentZ);
+        const rawStack = Array.isArray(msg.stack) ? msg.stack : [];
+        if (x < 1 || y < 1 || z < 1 || rawStack.length === 0) {
+          void panel.webview.postMessage({
+            type: "tileSaved",
+            ok: false,
+            error: "Invalid tile coordinates or empty prefab stack."
+          });
+          return;
+        }
+        const stack: Array<{ path: string; kind?: string; vars: DmmVarDto[] }> = [];
+        for (const item of rawStack) {
+          if (!item || typeof item !== "object") {
+            continue;
+          }
+          const rec = item as Record<string, unknown>;
+          const p = String(rec.path ?? "").trim();
+          if (!p.startsWith("/")) {
+            void panel.webview.postMessage({
+              type: "tileSaved",
+              ok: false,
+              error: `Invalid DM prefab path '${p}' (must start with '/').`
+            });
+            return;
+          }
+          const rawVars = Array.isArray(rec.vars) ? rec.vars : [];
+          const vars: DmmVarDto[] = [];
+          for (const v of rawVars) {
+            if (!v || typeof v !== "object") {
+              continue;
+            }
+            const vr = v as Record<string, unknown>;
+            const k = String(vr.key ?? "").trim();
+            const val = String(vr.value ?? "").trim();
+            if (k && val) {
+              vars.push({ key: k, value: val });
+            }
+          }
+          const entry: { path: string; kind?: string; vars: DmmVarDto[] } = {
+            path: p,
+            vars
+          };
+          if (typeof rec.kind === "string" && rec.kind.trim()) {
+            entry.kind = rec.kind.trim();
+          }
+          stack.push(entry);
+        }
+
+        try {
+          const region = await readRegion(x, y, z, 1, 1);
+          const result = await saveTileEdits(region.sha256, [{ x, y, z, stack }], false);
+          await loadScene(z, { preserveCamera: true, selectTile: { x, y, z } });
+          void panel.webview.postMessage({
+            type: "tileSaved",
+            ok: true,
+            x,
+            y,
+            z,
+            result
+          });
+        } catch (err) {
+          void panel.webview.postMessage({
+            type: "tileSaved",
+            ok: false,
+            error: err instanceof Error ? err.message : String(err)
+          });
+        }
+        break;
+      }
+      case "hotReload": {
+        try {
+          await triggerHotReload();
+          void panel.webview.postMessage({
+            type: "toast",
+            level: "ok",
+            text: "Triggered DMRun Hot Reload."
+          });
+        } catch (err) {
+          void panel.webview.postMessage({
+            type: "toast",
+            level: "error",
+            text: `Hot Reload failed: ${err instanceof Error ? err.message : String(err)}`
           });
         }
         break;
@@ -286,6 +721,16 @@ function attachDmmWebview(
     sub.dispose();
     onDisposeExtra?.();
   });
+
+  return {
+    panel,
+    focusOn,
+    updateOptions(nextOpts?: DmmPreviewOptions) {
+      if (nextOpts) {
+        activeOptions = { ...activeOptions, ...nextOpts };
+      }
+    }
+  };
 }
 
 function buildDmmPreviewHtml(webview: vscode.Webview, title: string): string {
@@ -316,6 +761,8 @@ function buildDmmPreviewHtml(webview: vscode.Webview, title: string): string {
     --accent-fg: var(--vscode-button-foreground, #ffffff);
     --input-bg: var(--vscode-input-background, #2c313a);
     --input-fg: var(--vscode-input-foreground, #dcdfe4);
+    --danger: #e06c75;
+    --ok: #92c34a;
   }
   * { box-sizing: border-box; }
   html, body {
@@ -324,7 +771,7 @@ function buildDmmPreviewHtml(webview: vscode.Webview, title: string): string {
     font-family: var(--vscode-font-family, system-ui, sans-serif); font-size: 12px;
   }
   .layout {
-    display: grid; grid-template-columns: 1fr 328px; grid-template-rows: auto auto 1fr;
+    display: grid; grid-template-columns: 1fr 348px; grid-template-rows: auto auto 1fr;
     width: 100%; height: 100%;
   }
   .topbar {
@@ -339,7 +786,7 @@ function buildDmmPreviewHtml(webview: vscode.Webview, title: string): string {
     font-size: 11px; color: var(--muted); border: 1px solid var(--border);
     padding: 2px 6px; border-radius: 3px; white-space: nowrap;
   }
-  .badge.ok { color: #92c34a; border-color: rgba(146,195,74,.45); }
+  .badge.ok { color: var(--ok); border-color: rgba(146,195,74,.45); }
   .badge.warn { color: #f0b24a; border-color: rgba(240,178,74,.45); }
   .spacer { flex: 1; }
   button, input, select {
@@ -348,7 +795,10 @@ function buildDmmPreviewHtml(webview: vscode.Webview, title: string): string {
   }
   button { cursor: pointer; }
   button:hover { border-color: var(--accent); }
+  button:disabled { opacity: 0.55; cursor: not-allowed; }
   button.primary { background: var(--accent); color: var(--accent-fg); border-color: transparent; }
+  button.danger { color: var(--danger); border-color: rgba(224,108,117,.45); }
+  button.danger:hover { border-color: var(--danger); }
   button.toggle.active { background: var(--accent); color: var(--accent-fg); border-color: transparent; }
   .layer-chip {
     display: inline-flex; align-items: center; gap: 4px; cursor: pointer; user-select: none;
@@ -378,6 +828,16 @@ function buildDmmPreviewHtml(webview: vscode.Webview, title: string): string {
     border: 1px solid rgba(255,255,255,0.10); border-radius: 4px;
     padding: 3px 7px; font-size: 11px;
   }
+  .toast {
+    position: absolute; right: 10px; top: 8px; z-index: 25;
+    display: none; max-width: 340px;
+    background: var(--panel); color: var(--fg);
+    border: 1px solid var(--border); border-left: 3px solid var(--accent);
+    border-radius: 3px; padding: 6px 10px; font-size: 11.5px; line-height: 1.35;
+  }
+  .toast.show { display: block; }
+  .toast.ok { border-left-color: var(--ok); }
+  .toast.error { border-left-color: var(--danger); color: var(--danger); }
   .minimap-dock {
     position: absolute; left: 10px; bottom: 10px;
     background: rgba(16, 20, 28, 0.90); border: 1px solid rgba(255,255,255,0.22);
@@ -417,6 +877,7 @@ function buildDmmPreviewHtml(webview: vscode.Webview, title: string): string {
   }
   .kind-pill { font-size: 10px; padding: 1px 5px; border-radius: 3px; border: 1px solid var(--border); color: var(--muted); flex: none; }
   .mini-btn { font-size: 10px; padding: 1px 5px; border-radius: 3px; }
+  .mini-btn.active { background: var(--accent); color: var(--accent-fg); border-color: transparent; }
   .vars {
     margin-top: 4px; font-family: var(--vscode-editor-font-family, monospace); font-size: 10.5px;
     color: var(--muted); word-break: break-word; line-height: 1.4;
@@ -429,6 +890,68 @@ function buildDmmPreviewHtml(webview: vscode.Webview, title: string): string {
     font-family: var(--vscode-editor-font-family, monospace); font-size: 11px;
   }
   .match-row:hover { border-color: var(--accent); background: rgba(111,160,255,0.08); }
+
+  /* Collapsible Lossless Tile Editor */
+  .edit-drawer {
+    border: 1px solid var(--border); border-radius: 4px; background: var(--bg);
+    padding: 0; overflow: hidden;
+  }
+  .edit-drawer > summary {
+    list-style: none; cursor: pointer; user-select: none;
+    display: flex; align-items: center; justify-content: space-between; gap: 6px;
+    padding: 6px 8px; font-size: 11px; font-weight: 600;
+    background: var(--panel); color: var(--fg);
+  }
+  .edit-drawer > summary::-webkit-details-marker { display: none; }
+  .edit-drawer > summary::before {
+    content: "▸"; display: inline-block; margin-right: 4px; color: var(--muted);
+  }
+  .edit-drawer[open] > summary::before { content: "▾"; }
+  .edit-drawer[open] > summary { border-bottom: 1px solid var(--border); }
+  .edit-body {
+    padding: 7px 8px; display: flex; flex-direction: column; gap: 6px;
+  }
+  .edit-row {
+    display: flex; align-items: center; gap: 4px;
+  }
+  .edit-row input {
+    flex: 1; min-width: 0; font-size: 11px; padding: 3px 6px;
+    font-family: var(--vscode-editor-font-family, monospace);
+  }
+  .edit-actions {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 5px;
+    padding-top: 2px;
+  }
+  .dirty-pill {
+    font-size: 10px; padding: 1px 5px; border-radius: 3px;
+    color: #f0b24a; border: 1px solid rgba(240,178,74,.5);
+    background: rgba(240,178,74,.08);
+  }
+  .prefab-edit-bar {
+    margin-top: 5px; padding-top: 5px; border-top: 1px dashed var(--border);
+    display: flex; flex-direction: column; gap: 4px;
+  }
+  .dir-strip {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 3px;
+  }
+  .var-edit-row {
+    display: flex; align-items: center; gap: 3px;
+    font-family: var(--vscode-editor-font-family, monospace); font-size: 10.5px;
+  }
+  .var-key-tag {
+    color: var(--muted); max-width: 92px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+  .var-edit-row input {
+    flex: 1; min-width: 0; font-size: 10.5px; padding: 1px 5px;
+    font-family: var(--vscode-editor-font-family, monospace);
+  }
+  .var-add-row {
+    display: flex; align-items: center; gap: 3px; margin-top: 2px;
+  }
+  .var-add-row input {
+    font-size: 10.5px; padding: 2px 5px; min-width: 0;
+    font-family: var(--vscode-editor-font-family, monospace);
+  }
 </style>
 </head>
 <body>
@@ -447,6 +970,7 @@ function buildDmmPreviewHtml(webview: vscode.Webview, title: string): string {
     <button id="btnPan" class="toggle">${escapeHtml(i18n.panMode)}</button>
     <button id="btnMinimap" class="toggle active">${escapeHtml(i18n.minimap)}</button>
     <span class="spacer"></span>
+    <button id="btnTopHotReload" title="Trigger DMRun Hot Reload">Hot Reload</button>
     <button id="btnOpenText">${escapeHtml(i18n.openRaw)}</button>
   </div>
 
@@ -462,6 +986,7 @@ function buildDmmPreviewHtml(webview: vscode.Webview, title: string): string {
   <div class="map-stage" id="mapStage">
     <canvas id="mapCanvas"></canvas>
     <div class="hud-hint">${escapeHtml(i18n.panHint)}</div>
+    <div class="toast" id="statusToast"></div>
     <div class="minimap-dock" id="minimapDock">
       <canvas id="minimapCanvas"></canvas>
     </div>
@@ -515,6 +1040,7 @@ function buildDmmPreviewHtml(webview: vscode.Webview, title: string): string {
   const inspectorBody = document.getElementById("inspectorBody");
   const searchInput = document.getElementById("searchInput");
   const btnClearSearch = document.getElementById("btnClearSearch");
+  const statusToast = document.getElementById("statusToast");
 
   const chkArea = document.getElementById("chkArea");
   const chkTurf = document.getElementById("chkTurf");
@@ -528,6 +1054,12 @@ function buildDmmPreviewHtml(webview: vscode.Webview, title: string): string {
   // BYOND dir order inside a DMI state (4-dir: S,N,E,W; 8-dir: S,N,E,W,SE,SW,NE,NW)
   const BYOND_DIRS_4 = [2, 1, 4, 8];
   const BYOND_DIRS_8 = [2, 1, 4, 8, 6, 10, 5, 9];
+  const QUICK_DIRS = [
+    { dir: 1, label: "N (1)" },
+    { dir: 2, label: "S (2)" },
+    { dir: 4, label: "E (4)" },
+    { dir: 8, label: "W (8)" }
+  ];
   const NAMED_COLORS = {
     black: [0,0,0], white: [255,255,255], red: [255,0,0], green: [0,128,0],
     blue: [0,0,255], cyan: [0,255,255], aqua: [0,255,255], yellow: [255,255,0],
@@ -548,6 +1080,8 @@ function buildDmmPreviewHtml(webview: vscode.Webview, title: string): string {
   // Camera state: center tile (cx, cy) in 1-based BYOND coordinates, tilePx = pixels per tile
   let cam = { cx: 1, cy: 1, tilePx: 32 };
   let selectedTile = null;           // { x, y, z }
+  let focusRing = null;              // { x, y, z, label?, startedAt }
+  let pendingFocus = null;           // { x, y, z, label? } when waiting for Z-level load
   let hoveredTile = null;            // { x, y }
   let searchHits = [];               // [{ x, y, z, path }]
   let panTool = false;
@@ -555,6 +1089,15 @@ function buildDmmPreviewHtml(webview: vscode.Webview, title: string): string {
   let dragging = null;               // { startX, startY, origCx, origCy, moved }
   let miniDragging = false;
   let renderPending = false;
+  let toastTimer = null;
+
+  // Inline lossless tile editing state for selectedTile
+  let editDrawerOpen = false;
+  let draftTileKey = null;           // "x,y,z"
+  let draftStack = null;             // Array<{ path, kind, vars: [{key, value}], _preview }>
+  let draftDirty = false;
+  let draftSaving = false;
+  let lastTileDto = null;
 
   const layers = {
     area: false,
@@ -565,6 +1108,28 @@ function buildDmmPreviewHtml(webview: vscode.Webview, title: string): string {
     grid: false
   };
 
+  function showToast(text, level) {
+    statusToast.textContent = text;
+    statusToast.className = "toast show " + (level || "ok");
+    if (toastTimer) clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => {
+      statusToast.classList.remove("show");
+    }, level === "error" ? 6500 : 3800);
+  }
+
+  function inferKindFromPath(p) {
+    const s = String(p || "").trim();
+    if (s === "/turf" || s.startsWith("/turf/")) return "turf";
+    if (s === "/area" || s.startsWith("/area/")) return "area";
+    if (s === "/obj" || s.startsWith("/obj/")) return "obj";
+    if (s === "/mob" || s.startsWith("/mob/")) return "mob";
+    return "other";
+  }
+
+  function isValidDmIdent(k) {
+    return /^[A-Za-z_][A-Za-z0-9_]*$/.test(k);
+  }
+
   function requestRender() {
     if (!renderPending) {
       renderPending = true;
@@ -572,6 +1137,9 @@ function buildDmmPreviewHtml(webview: vscode.Webview, title: string): string {
         renderPending = false;
         renderMain();
         renderMinimap();
+        if (focusRing && performance.now() - focusRing.startedAt < 2600) {
+          requestRender();
+        }
       });
     }
   }
@@ -612,7 +1180,7 @@ function buildDmmPreviewHtml(webview: vscode.Webview, title: string): string {
       const c = NAMED_COLORS[s];
       return [c[0], c[1], c[2], 1];
     }
-    const m = /^rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)(?:\s*,\s*([\d.]+))?\s*\)$/.exec(s);
+    const m = /^rgba?\\(\\s*(\\d+)\\s*,\\s*(\\d+)\\s*,\\s*(\\d+)(?:\\s*,\\s*([\\d.]+))?\\s*\\)$/.exec(s);
     if (m) {
       const a = m[4] !== undefined ? (Number(m[4]) > 1 ? Number(m[4]) / 255 : Number(m[4])) : 1;
       return [Number(m[1]), Number(m[2]), Number(m[3]), Math.max(0, Math.min(1, a))];
@@ -810,6 +1378,34 @@ function buildDmmPreviewHtml(webview: vscode.Webview, title: string): string {
     requestRender();
   }
 
+  function applyFocusTarget(target) {
+    if (!target || !scene) return;
+    const tz = target.z || scene.z_level;
+    if (tz !== scene.z_level) {
+      pendingFocus = { x: target.x, y: target.y, z: tz, label: target.label };
+      vscode.postMessage({ type: "selectZ", z: tz });
+      return;
+    }
+    const tx = Math.max(1, Math.min(scene.width, Math.round(target.x)));
+    const ty = Math.max(1, Math.min(scene.height, Math.round(target.y)));
+    cam.cx = tx;
+    cam.cy = ty;
+    if (cam.tilePx < 32) {
+      cam.tilePx = Math.max(36, scene.tile_size || 32);
+      updateZoomLabel();
+    }
+    selectedTile = { x: tx, y: ty, z: scene.z_level };
+    focusRing = { x: tx, y: ty, z: scene.z_level, label: target.label || "", startedAt: performance.now() };
+    coordHud.textContent = "(" + tx + ", " + ty + ", " + scene.z_level + ")";
+    resetDraftState();
+    requestRender();
+    if (scene.grid && scene.grid.length > 0) {
+      showTileInspector(tx, ty, scene.z_level);
+    } else {
+      vscode.postMessage({ type: "inspectTile", x: tx, y: ty, z: scene.z_level });
+    }
+  }
+
   function renderMain() {
     const w = stage.clientWidth;
     const h = stage.clientHeight;
@@ -829,6 +1425,7 @@ function buildDmmPreviewHtml(webview: vscode.Webview, title: string): string {
         const [x0, y0] = tileToScreen(1, scene.height);
         ctx.drawImage(minimapImg, Math.round(x0), Math.round(y0), Math.round(scene.width * tilePx), Math.round(scene.height * tilePx));
       }
+      drawOverlays(tilePx);
       return;
     }
 
@@ -937,6 +1534,11 @@ function buildDmmPreviewHtml(webview: vscode.Webview, title: string): string {
       ctx.stroke();
     }
 
+    drawOverlays(tilePx, minX, maxX, minY, maxY);
+  }
+
+  function drawOverlays(tilePx, minX, maxX, minY, maxY) {
+    if (!scene) return;
     // Map border
     const [bx0, by0] = tileToScreen(1, scene.height);
     ctx.strokeStyle = "rgba(111, 160, 255, 0.45)";
@@ -950,7 +1552,7 @@ function buildDmmPreviewHtml(webview: vscode.Webview, title: string): string {
       ctx.lineWidth = 2;
       for (const hit of searchHits) {
         if (hit.z !== scene.z_level) continue;
-        if (hit.x < minX || hit.x > maxX || hit.y < minY || hit.y > maxY) continue;
+        if (minX !== undefined && (hit.x < minX || hit.x > maxX || hit.y < minY || hit.y > maxY)) continue;
         const [hx, hy] = tileToScreen(hit.x, hit.y);
         const s = Math.max(4, Math.round(tilePx));
         ctx.fillRect(Math.round(hx), Math.round(hy), s, s);
@@ -972,6 +1574,44 @@ function buildDmmPreviewHtml(webview: vscode.Webview, title: string): string {
       ctx.strokeStyle = "#f59e0b";
       ctx.lineWidth = 2;
       ctx.strokeRect(Math.round(sx) + 1, Math.round(sy) + 1, Math.max(4, Math.round(tilePx) - 2), Math.max(4, Math.round(tilePx) - 2));
+    }
+
+    // Crisp target ring for focusTarget navigation from DM code
+    if (focusRing && focusRing.z === scene.z_level) {
+      const [fx, fy] = tileToScreen(focusRing.x, focusRing.y);
+      const cx = fx + tilePx / 2;
+      const cy = fy + tilePx / 2;
+      const baseR = Math.max(14, tilePx * 0.72);
+      const age = performance.now() - focusRing.startedAt;
+
+      ctx.save();
+      // Pulsing outer wave for the first 2.6 seconds
+      if (age < 2600) {
+        const phase = (age % 900) / 900;
+        const pulseR = baseR + phase * Math.max(18, tilePx * 0.85);
+        ctx.strokeStyle = "rgba(56, 189, 248, " + (0.85 * (1 - phase)).toFixed(3) + ")";
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.arc(cx, cy, pulseR, 0, Math.PI * 2);
+        ctx.stroke();
+      }
+
+      // Crisp inner reticle ring + 4 cardinal ticks
+      ctx.strokeStyle = "#38bdf8";
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.arc(cx, cy, baseR, 0, Math.PI * 2);
+      ctx.stroke();
+
+      const tickIn = baseR - 4;
+      const tickOut = baseR + 6;
+      ctx.beginPath();
+      ctx.moveTo(cx, cy - tickOut); ctx.lineTo(cx, cy - tickIn);
+      ctx.moveTo(cx, cy + tickIn); ctx.lineTo(cx, cy + tickOut);
+      ctx.moveTo(cx - tickOut, cy); ctx.lineTo(cx - tickIn, cy);
+      ctx.moveTo(cx + tickIn, cy); ctx.lineTo(cx + tickOut, cy);
+      ctx.stroke();
+      ctx.restore();
     }
   }
 
@@ -997,6 +1637,17 @@ function buildDmmPreviewHtml(webview: vscode.Webview, title: string): string {
         const my = ((scene.height - hit.y + 0.5) / scene.height) * mh;
         miniCtx.fillRect(Math.round(mx - 1.5), Math.round(my - 1.5), 3, 3);
       }
+    }
+
+    // Draw focus target ring on minimap
+    if (focusRing && focusRing.z === scene.z_level) {
+      const fx = ((focusRing.x - 0.5) / scene.width) * mw;
+      const fy = ((scene.height - focusRing.y + 0.5) / scene.height) * mh;
+      miniCtx.strokeStyle = "#38bdf8";
+      miniCtx.lineWidth = 1.5;
+      miniCtx.beginPath();
+      miniCtx.arc(fx, fy, 4, 0, Math.PI * 2);
+      miniCtx.stroke();
     }
 
     // Draw live camera viewport rectangle
@@ -1038,28 +1689,82 @@ function buildDmmPreviewHtml(webview: vscode.Webview, title: string): string {
     return c;
   }
 
+  function resetDraftState() {
+    draftTileKey = null;
+    draftStack = null;
+    draftDirty = false;
+    draftSaving = false;
+  }
+
+  function clonePrefabsToDraft(prefabs) {
+    return (prefabs || []).map((p) => ({
+      path: p.path,
+      kind: p.kind || inferKindFromPath(p.path),
+      vars: (p.vars || []).map((v) => ({ key: String(v.key), value: String(v.value) })),
+      _preview: { ...p }
+    }));
+  }
+
+  function getDirValue(entry) {
+    const dirVar = (entry.vars || []).find((v) => v.key === "dir");
+    if (dirVar) {
+      const parsed = Number.parseInt(dirVar.value, 10);
+      if (Number.isFinite(parsed)) return parsed;
+    }
+    return entry._preview?.dir || 2;
+  }
+
+  function setDirOnEntry(entry, newDir) {
+    const existing = entry.vars.find((v) => v.key === "dir");
+    if (existing) {
+      existing.value = String(newDir);
+    } else {
+      entry.vars.push({ key: "dir", value: String(newDir) });
+    }
+    if (entry._preview) {
+      entry._preview = { ...entry._preview, dir: newDir };
+    }
+    draftDirty = true;
+  }
+
   function showTileInspector(x, y, z, fallbackTileDto) {
-    inspectorBody.innerHTML = "";
+    if (fallbackTileDto) {
+      lastTileDto = fallbackTileDto;
+    }
+    const tileKey = x + "," + y + "," + z;
     let keyStr = fallbackTileDto?.key || "";
-    let prefabs = null;
+    let sourcePrefabs = null;
 
     if (scene && scene.grid && scene.grid.length > 0 && z === scene.z_level) {
       const kidx = scene.grid[(y - 1) * scene.width + (x - 1)];
       if (kidx >= 0 && scene.keys[kidx]) {
         keyStr = scene.keys[kidx].key;
-        prefabs = scene.keys[kidx].prefabs;
+        sourcePrefabs = scene.keys[kidx].prefabs;
       }
     }
-    if (!prefabs && fallbackTileDto?.prefabs) {
-      prefabs = fallbackTileDto.prefabs;
+    if (!sourcePrefabs && fallbackTileDto?.prefabs) {
+      sourcePrefabs = fallbackTileDto.prefabs;
     }
+
+    if (draftTileKey !== tileKey || !draftStack) {
+      draftTileKey = tileKey;
+      draftStack = clonePrefabsToDraft(sourcePrefabs || []);
+      draftDirty = false;
+      draftSaving = false;
+    }
+
+    renderTileInspectorDom(x, y, z, keyStr, sourcePrefabs || []);
+  }
+
+  function renderTileInspectorDom(x, y, z, keyStr, originalPrefabs) {
+    inspectorBody.innerHTML = "";
 
     const head = document.createElement("div");
     head.className = "section-title";
     head.textContent = fmt("tileHeader", { x, y, z, key: keyStr || "none" });
     inspectorBody.appendChild(head);
 
-    if (!prefabs || prefabs.length === 0) {
+    if (!draftStack || draftStack.length === 0) {
       const empty = document.createElement("div");
       empty.style.color = "var(--muted)";
       empty.textContent = "—";
@@ -1067,7 +1772,186 @@ function buildDmmPreviewHtml(webview: vscode.Webview, title: string): string {
       return;
     }
 
-    for (const p of prefabs) {
+    // Collapsible "Edit Tile (Lossless)" control bar
+    const drawer = document.createElement("details");
+    drawer.className = "edit-drawer";
+    drawer.open = editDrawerOpen;
+    drawer.addEventListener("toggle", () => {
+      if (editDrawerOpen !== drawer.open) {
+        editDrawerOpen = drawer.open;
+        renderTileInspectorDom(x, y, z, keyStr, originalPrefabs);
+      }
+    });
+
+    const summary = document.createElement("summary");
+    const sumLeft = document.createElement("span");
+    sumLeft.textContent = "Edit Tile (Lossless)";
+    summary.appendChild(sumLeft);
+    if (draftDirty) {
+      const dirtyPill = document.createElement("span");
+      dirtyPill.className = "dirty-pill";
+      dirtyPill.textContent = "Modified";
+      summary.appendChild(dirtyPill);
+    }
+    drawer.appendChild(summary);
+
+    const editBody = document.createElement("div");
+    editBody.className = "edit-body";
+
+    // Row 1: Add Obj Path
+    const addObjRow = document.createElement("div");
+    addObjRow.className = "edit-row";
+    const addObjInput = document.createElement("input");
+    addObjInput.type = "text";
+    addObjInput.placeholder = "/obj/structure/table";
+    const btnAddObj = document.createElement("button");
+    btnAddObj.textContent = "+ Add Obj";
+    btnAddObj.onclick = () => {
+      const p = addObjInput.value.trim();
+      if (!p.startsWith("/")) {
+        showToast("Path must start with '/' (e.g. /obj/... or /mob/...)", "error");
+        return;
+      }
+      const kind = inferKindFromPath(p);
+      if (kind === "turf" || kind === "area") {
+        showToast("Use Replace Turf for /turf paths (tile must have exactly 1 turf & 1 area).", "error");
+        return;
+      }
+      const newEntry = {
+        path: p,
+        kind,
+        vars: [],
+        _preview: { path: p, kind, dir: 2, layer: 3, plane: 0, vars: [] }
+      };
+      // Insert right before turf (canonical DMM ordering: objs/mobs -> turf -> area)
+      const turfIdx = draftStack.findIndex((it) => it.kind === "turf");
+      if (turfIdx >= 0) {
+        draftStack.splice(turfIdx, 0, newEntry);
+      } else {
+        draftStack.unshift(newEntry);
+      }
+      draftDirty = true;
+      renderTileInspectorDom(x, y, z, keyStr, originalPrefabs);
+    };
+    addObjInput.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter") btnAddObj.click();
+    });
+    addObjRow.appendChild(addObjInput);
+    addObjRow.appendChild(btnAddObj);
+    editBody.appendChild(addObjRow);
+
+    // Row 2: Replace Turf
+    const currentTurf = draftStack.find((it) => it.kind === "turf");
+    const turfRow = document.createElement("div");
+    turfRow.className = "edit-row";
+    const turfInput = document.createElement("input");
+    turfInput.type = "text";
+    turfInput.value = currentTurf ? currentTurf.path : "/turf/open/floor/iron";
+    turfInput.placeholder = "/turf/open/floor/...";
+    const btnReplaceTurf = document.createElement("button");
+    btnReplaceTurf.textContent = "Replace Turf";
+    btnReplaceTurf.onclick = () => {
+      const p = turfInput.value.trim();
+      if (inferKindFromPath(p) !== "turf") {
+        showToast("Turf path must start with '/turf'.", "error");
+        return;
+      }
+      const idx = draftStack.findIndex((it) => it.kind === "turf");
+      const replacement = {
+        path: p,
+        kind: "turf",
+        vars: [],
+        _preview: { path: p, kind: "turf", dir: 2, layer: 2, plane: 0, vars: [] }
+      };
+      if (idx >= 0) {
+        draftStack[idx] = replacement;
+      } else {
+        const areaIdx = draftStack.findIndex((it) => it.kind === "area");
+        if (areaIdx >= 0) draftStack.splice(areaIdx, 0, replacement);
+        else draftStack.push(replacement);
+      }
+      draftDirty = true;
+      renderTileInspectorDom(x, y, z, keyStr, originalPrefabs);
+    };
+    turfInput.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter") btnReplaceTurf.click();
+    });
+    turfRow.appendChild(turfInput);
+    turfRow.appendChild(btnReplaceTurf);
+    editBody.appendChild(turfRow);
+
+    // Row 3: Save Tile to .dmm + Reset + Hot Reload
+    const actionsRow = document.createElement("div");
+    actionsRow.className = "edit-actions";
+
+    const btnSaveTile = document.createElement("button");
+    btnSaveTile.className = "primary";
+    btnSaveTile.textContent = draftSaving ? "Saving..." : "Save Tile to .dmm";
+    btnSaveTile.disabled = draftSaving;
+    btnSaveTile.onclick = () => {
+      const turfs = draftStack.filter((it) => inferKindFromPath(it.path) === "turf").length;
+      const areas = draftStack.filter((it) => inferKindFromPath(it.path) === "area").length;
+      if (turfs !== 1 || areas !== 1) {
+        showToast("Tile stack must contain exactly one /turf and one /area.", "error");
+        return;
+      }
+      for (const entry of draftStack) {
+        if (!entry.path || !entry.path.trim().startsWith("/")) {
+          showToast("Invalid prefab path: " + entry.path, "error");
+          return;
+        }
+        for (const v of entry.vars || []) {
+          if (!isValidDmIdent(v.key.trim())) {
+            showToast("Invalid DM variable name: '" + v.key + "'", "error");
+            return;
+          }
+          if (!String(v.value ?? "").trim()) {
+            showToast("Empty value for variable '" + v.key + "'", "error");
+            return;
+          }
+        }
+      }
+      draftSaving = true;
+      btnSaveTile.disabled = true;
+      btnSaveTile.textContent = "Saving...";
+      const payloadStack = draftStack.map((entry) => ({
+        path: entry.path.trim(),
+        kind: inferKindFromPath(entry.path.trim()),
+        vars: (entry.vars || []).map((v) => ({
+          key: v.key.trim(),
+          value: String(v.value).trim()
+        }))
+      }));
+      vscode.postMessage({ type: "saveTile", x, y, z, stack: payloadStack });
+    };
+
+    const btnResetTile = document.createElement("button");
+    btnResetTile.textContent = "Reset";
+    btnResetTile.disabled = !draftDirty || draftSaving;
+    btnResetTile.onclick = () => {
+      draftStack = clonePrefabsToDraft(originalPrefabs);
+      draftDirty = false;
+      renderTileInspectorDom(x, y, z, keyStr, originalPrefabs);
+    };
+
+    const btnHotReload = document.createElement("button");
+    btnHotReload.textContent = "Hot Reload";
+    btnHotReload.title = "Invoke DMRun Hot Reload on running server";
+    btnHotReload.onclick = () => {
+      vscode.postMessage({ type: "hotReload" });
+    };
+
+    actionsRow.appendChild(btnSaveTile);
+    actionsRow.appendChild(btnResetTile);
+    actionsRow.appendChild(btnHotReload);
+    editBody.appendChild(actionsRow);
+
+    drawer.appendChild(editBody);
+    inspectorBody.appendChild(drawer);
+
+    // Render prefab stack cards
+    draftStack.forEach((entry, idx) => {
+      const p = entry._preview || entry;
       const card = document.createElement("div");
       card.className = "prefab";
       card.appendChild(renderPrefabThumb(p));
@@ -1079,12 +1963,12 @@ function buildDmmPreviewHtml(webview: vscode.Webview, title: string): string {
       ph.className = "prefab-head";
       const a = document.createElement("span");
       a.className = "prefab-path";
-      a.textContent = p.path;
+      a.textContent = entry.path;
       a.title = fmt("gotoTip");
-      a.onclick = () => vscode.postMessage({ type: "gotoType", path: p.path });
+      a.onclick = () => vscode.postMessage({ type: "gotoType", path: entry.path });
       const kp = document.createElement("span");
       kp.className = "kind-pill";
-      kp.textContent = p.kind;
+      kp.textContent = entry.kind;
       ph.appendChild(a);
       ph.appendChild(kp);
       body.appendChild(ph);
@@ -1103,26 +1987,162 @@ function buildDmmPreviewHtml(webview: vscode.Webview, title: string): string {
       }
       if (typeof p.layer === "number") {
         const lp = document.createElement("span");
-        lp.textContent = "L=" + p.layer + " P=" + (p.plane || 0) + " D=" + (p.dir || 2);
+        lp.textContent = "L=" + p.layer + " P=" + (p.plane || 0) + " D=" + getDirValue(entry);
         meta.appendChild(lp);
       }
       if (meta.childNodes.length > 0) {
         body.appendChild(meta);
       }
 
-      if (p.vars && p.vars.length) {
-        const vs = document.createElement("div");
-        vs.className = "vars";
-        vs.textContent = p.vars.map((v) => v.key + " = " + v.value).join("; ");
-        body.appendChild(vs);
+      if (!editDrawerOpen) {
+        if (entry.vars && entry.vars.length) {
+          const vs = document.createElement("div");
+          vs.className = "vars";
+          vs.textContent = entry.vars.map((v) => v.key + " = " + v.value).join("; ");
+          body.appendChild(vs);
+        }
+      } else {
+        // Inline quick-edit bar for this prefab
+        const editBar = document.createElement("div");
+        editBar.className = "prefab-edit-bar";
+
+        // Dir (1/2/4/8) + Remove Object
+        const dirStrip = document.createElement("div");
+        dirStrip.className = "dir-strip";
+        const curDir = getDirValue(entry);
+        if (entry.kind !== "area") {
+          for (const dOpt of QUICK_DIRS) {
+            const db = document.createElement("button");
+            db.className = "mini-btn" + (curDir === dOpt.dir ? " active" : "");
+            db.textContent = dOpt.label;
+            db.title = "Set dir = " + dOpt.dir;
+            db.onclick = () => {
+              setDirOnEntry(entry, dOpt.dir);
+              renderTileInspectorDom(x, y, z, keyStr, originalPrefabs);
+            };
+            dirStrip.appendChild(db);
+          }
+        }
+        if (entry.kind !== "turf" && entry.kind !== "area") {
+          const spacer = document.createElement("span");
+          spacer.style.flex = "1";
+          dirStrip.appendChild(spacer);
+          const rmBtn = document.createElement("button");
+          rmBtn.className = "mini-btn danger";
+          rmBtn.textContent = "Remove";
+          rmBtn.title = "Remove this prefab from tile";
+          rmBtn.onclick = () => {
+            draftStack.splice(idx, 1);
+            draftDirty = true;
+            renderTileInspectorDom(x, y, z, keyStr, originalPrefabs);
+          };
+          dirStrip.appendChild(rmBtn);
+        }
+        if (dirStrip.childNodes.length > 0) {
+          editBar.appendChild(dirStrip);
+        }
+
+        // Editable var rows
+        (entry.vars || []).forEach((v, vIdx) => {
+          const vr = document.createElement("div");
+          vr.className = "var-edit-row";
+          const kSpan = document.createElement("span");
+          kSpan.className = "var-key-tag";
+          kSpan.textContent = v.key;
+          kSpan.title = v.key;
+          const eqSpan = document.createElement("span");
+          eqSpan.textContent = "=";
+          const valInput = document.createElement("input");
+          valInput.type = "text";
+          valInput.value = v.value;
+          valInput.onchange = () => {
+            v.value = valInput.value.trim();
+            if (v.key === "dir") {
+              const parsed = Number.parseInt(v.value, 10);
+              if (Number.isFinite(parsed) && entry._preview) {
+                entry._preview = { ...entry._preview, dir: parsed };
+              }
+            } else if (v.key === "icon_state" && entry._preview) {
+              entry._preview = { ...entry._preview, icon_state: v.value.replace(/^["']|["']$/g, "") };
+            }
+            draftDirty = true;
+            renderTileInspectorDom(x, y, z, keyStr, originalPrefabs);
+          };
+          const delVarBtn = document.createElement("button");
+          delVarBtn.className = "mini-btn danger";
+          delVarBtn.textContent = "×";
+          delVarBtn.title = "Delete var '" + v.key + "'";
+          delVarBtn.onclick = () => {
+            entry.vars.splice(vIdx, 1);
+            draftDirty = true;
+            renderTileInspectorDom(x, y, z, keyStr, originalPrefabs);
+          };
+          vr.appendChild(kSpan);
+          vr.appendChild(eqSpan);
+          vr.appendChild(valInput);
+          vr.appendChild(delVarBtn);
+          editBar.appendChild(vr);
+        });
+
+        // Add / Set var row
+        const addVarRow = document.createElement("div");
+        addVarRow.className = "var-add-row";
+        const newKey = document.createElement("input");
+        newKey.type = "text";
+        newKey.placeholder = "var key";
+        newKey.style.width = "76px";
+        const newVal = document.createElement("input");
+        newVal.type = "text";
+        newVal.placeholder = 'value (e.g. "Door" or 4)';
+        newVal.style.flex = "1";
+        const btnAddVar = document.createElement("button");
+        btnAddVar.className = "mini-btn";
+        btnAddVar.textContent = "+ Var";
+        btnAddVar.onclick = () => {
+          const k = newKey.value.trim();
+          const val = newVal.value.trim();
+          if (!isValidDmIdent(k)) {
+            showToast("Invalid DM var name: '" + k + "'", "error");
+            return;
+          }
+          if (!val) {
+            showToast("Enter a DM literal value for '" + k + "'.", "error");
+            return;
+          }
+          const existing = entry.vars.find((item) => item.key === k);
+          if (existing) {
+            existing.value = val;
+          } else {
+            entry.vars.push({ key: k, value: val });
+          }
+          if (k === "dir") {
+            const parsed = Number.parseInt(val, 10);
+            if (Number.isFinite(parsed) && entry._preview) {
+              entry._preview = { ...entry._preview, dir: parsed };
+            }
+          }
+          draftDirty = true;
+          renderTileInspectorDom(x, y, z, keyStr, originalPrefabs);
+        };
+        newVal.addEventListener("keydown", (ev) => {
+          if (ev.key === "Enter") btnAddVar.click();
+        });
+        addVarRow.appendChild(newKey);
+        addVarRow.appendChild(newVal);
+        addVarRow.appendChild(btnAddVar);
+        editBar.appendChild(addVarRow);
+
+        body.appendChild(editBar);
       }
+
       card.appendChild(body);
       inspectorBody.appendChild(card);
-    }
+    });
   }
 
   function refreshSelectedInspector() {
-    if (selectedTile && scene && selectedTile.z === scene.z_level && scene.grid && scene.grid.length > 0) {
+    if (selectedTile && scene && selectedTile.z === scene.z_level && scene.grid && scene.grid.length > 0 && !draftDirty) {
+      resetDraftState();
       showTileInspector(selectedTile.x, selectedTile.y, selectedTile.z);
     }
   }
@@ -1204,6 +2224,8 @@ function buildDmmPreviewHtml(webview: vscode.Webview, title: string): string {
       const tile = screenToTile(e.clientX, e.clientY);
       if (tile && scene) {
         selectedTile = { x: tile.x, y: tile.y, z: scene.z_level };
+        focusRing = null;
+        resetDraftState();
         requestRender();
         if (scene.grid && scene.grid.length > 0) {
           showTileInspector(tile.x, tile.y, scene.z_level);
@@ -1215,7 +2237,8 @@ function buildDmmPreviewHtml(webview: vscode.Webview, title: string): string {
   });
 
   window.addEventListener("keydown", (e) => {
-    if (e.code === "Space" && document.activeElement !== searchInput) {
+    const tag = document.activeElement?.tagName;
+    if (e.code === "Space" && tag !== "INPUT" && tag !== "TEXTAREA") {
       spaceDown = true;
       canvas.classList.add("panning");
     }
@@ -1258,6 +2281,9 @@ function buildDmmPreviewHtml(webview: vscode.Webview, title: string): string {
   };
   zSelect.onchange = () => {
     vscode.postMessage({ type: "selectZ", z: Number(zSelect.value) });
+  };
+  document.getElementById("btnTopHotReload").onclick = () => {
+    vscode.postMessage({ type: "hotReload" });
   };
   document.getElementById("btnOpenText").onclick = () => {
     vscode.postMessage({ type: "openText" });
@@ -1317,7 +2343,10 @@ function buildDmmPreviewHtml(webview: vscode.Webview, title: string): string {
       activeGen = msg.gen || 0;
       scene = msg.scene;
       scene._sortedKeys = (scene.keys || []).map((k) => sortKeyPrefabs(k.prefabs || []));
-      selectedTile = null;
+      if (!msg.preserveCamera) {
+        selectedTile = null;
+        resetDraftState();
+      }
 
       dimInfo.textContent = scene.width + "×" + scene.height + " (" + scene.z_levels.length + " z)";
       countInfo.textContent = fmt("counts", { turfs: scene.turfs, objs: scene.objs, mobs: scene.mobs });
@@ -1352,13 +2381,31 @@ function buildDmmPreviewHtml(webview: vscode.Webview, title: string): string {
       if (scene.minimap_png_base64) {
         minimapImg = await decodeBase64Image(scene.minimap_png_base64);
       }
-      // Small maps fit nicely on screen; huge maps open centered at 1x on suggested_center!
-      if (scene.width <= 48 && scene.height <= 48) {
-        fitMapToView();
+
+      const targetToFocus = msg.focusTarget || (pendingFocus && (pendingFocus.z || scene.z_level) === scene.z_level ? pendingFocus : null);
+      if (targetToFocus) {
+        pendingFocus = null;
+        applyFocusTarget(targetToFocus);
+      } else if (msg.preserveCamera) {
+        if (msg.selectTile) {
+          selectedTile = { x: msg.selectTile.x, y: msg.selectTile.y, z: scene.z_level };
+          resetDraftState();
+          showTileInspector(selectedTile.x, selectedTile.y, scene.z_level);
+        }
+        requestRender();
       } else {
-        centerAt1x();
+        // Small maps fit nicely on screen; huge maps open centered at 1x on suggested_center!
+        if (scene.width <= 48 && scene.height <= 48) {
+          fitMapToView();
+        } else {
+          centerAt1x();
+        }
+        requestRender();
       }
-      requestRender();
+    } else if (msg.type === "focusTile") {
+      if (msg.target) {
+        applyFocusTarget(msg.target);
+      }
     } else if (msg.type === "dmiBatch") {
       if (msg.gen !== activeGen) return;
       const bundles = msg.bundles || [];
@@ -1393,7 +2440,29 @@ function buildDmmPreviewHtml(webview: vscode.Webview, title: string): string {
       refreshSelectedInspector();
     } else if (msg.type === "tile") {
       const t = msg.tile;
+      resetDraftState();
       showTileInspector(t.x, t.y, t.z, t);
+    } else if (msg.type === "tileSaved") {
+      draftSaving = false;
+      if (msg.ok) {
+        draftDirty = false;
+        const r = msg.result || {};
+        const kb = typeof r.bytes === "number" ? " (" + (r.bytes / 1024).toFixed(1) + " KiB)" : "";
+        showToast("Saved tile (" + msg.x + ", " + msg.y + ", " + msg.z + ")" + kb, "ok");
+      } else {
+        showToast("Save failed: " + (msg.error || "Unknown error"), "error");
+        if (selectedTile) {
+          renderTileInspectorDom(
+            selectedTile.x,
+            selectedTile.y,
+            selectedTile.z,
+            lastTileDto?.key || "",
+            lastTileDto?.prefabs || []
+          );
+        }
+      }
+    } else if (msg.type === "toast") {
+      showToast(String(msg.text || ""), msg.level === "error" ? "error" : "ok");
     } else if (msg.type === "searchResult") {
       const r = msg.result;
       inspectorBody.innerHTML = "";
@@ -1409,19 +2478,7 @@ function buildDmmPreviewHtml(webview: vscode.Webview, title: string): string {
         row.className = "match-row";
         row.textContent = "(" + m.x + "," + m.y + "," + m.z + ") " + m.path;
         row.onclick = () => {
-          selectedTile = { x: m.x, y: m.y, z: m.z };
-          if (scene && m.z !== scene.z_level) {
-            vscode.postMessage({ type: "selectZ", z: m.z });
-          } else {
-            cam.cx = m.x;
-            cam.cy = m.y;
-            if (cam.tilePx < 24) {
-              cam.tilePx = 32;
-              updateZoomLabel();
-            }
-            requestRender();
-            showTileInspector(m.x, m.y, m.z);
-          }
+          applyFocusTarget({ x: m.x, y: m.y, z: m.z, label: m.path });
         };
         inspectorBody.appendChild(row);
       }

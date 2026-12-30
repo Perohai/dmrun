@@ -417,6 +417,236 @@ declare module "vscode" {
 
   export class WorkspaceEdit {
     replace(uri: Uri, range: Range, newText: string): void;
+    insert(uri: Uri, position: Position, newText: string): void;
+    delete(uri: Uri, range: Range): void;
+  }
+
+  export class TextEdit {
+    range: Range;
+    newText: string;
+    constructor(range: Range, newText: string);
+    static replace(range: Range, newText: string): TextEdit;
+    static insert(position: Position, newText: string): TextEdit;
+    static delete(range: Range): TextEdit;
+  }
+
+  export interface FormattingOptions {
+    tabSize: number;
+    insertSpaces: boolean;
+    [key: string]: boolean | number | string;
+  }
+
+  export interface DocumentFormattingEditProvider {
+    provideDocumentFormattingEdits(
+      document: TextDocument,
+      options: FormattingOptions,
+      token: CancellationToken
+    ): Thenable<TextEdit[] | undefined> | TextEdit[] | undefined;
+  }
+
+  export interface DocumentRangeFormattingEditProvider {
+    provideDocumentRangeFormattingEdits(
+      document: TextDocument,
+      range: Range,
+      options: FormattingOptions,
+      token: CancellationToken
+    ): Thenable<TextEdit[] | undefined> | TextEdit[] | undefined;
+  }
+
+  export class CodeActionKind {
+    static readonly Empty: CodeActionKind;
+    static readonly QuickFix: CodeActionKind;
+    static readonly Refactor: CodeActionKind;
+    static readonly RefactorExtract: CodeActionKind;
+    static readonly RefactorInline: CodeActionKind;
+    static readonly RefactorRewrite: CodeActionKind;
+    static readonly Source: CodeActionKind;
+    static readonly SourceOrganizeImports: CodeActionKind;
+    static readonly SourceFixAll: CodeActionKind;
+    readonly value: string;
+    constructor(value: string);
+    append(parts: string): CodeActionKind;
+    intersects(other: CodeActionKind): boolean;
+    contains(other: CodeActionKind): boolean;
+  }
+
+  export class CodeAction {
+    title: string;
+    kind?: CodeActionKind;
+    diagnostics?: Diagnostic[];
+    isPreferred?: boolean;
+    edit?: WorkspaceEdit;
+    command?: Command;
+    constructor(title: string, kind?: CodeActionKind);
+  }
+
+  export interface CodeActionContext {
+    readonly diagnostics: readonly Diagnostic[];
+    readonly only?: CodeActionKind;
+    readonly triggerKind?: number;
+  }
+
+  export interface CodeActionProviderMetadata {
+    readonly providedCodeActionKinds?: readonly CodeActionKind[];
+  }
+
+  export interface CodeActionProvider<T extends CodeAction = CodeAction> {
+    provideCodeActions(
+      document: TextDocument,
+      range: Range | Selection,
+      context: CodeActionContext,
+      token: CancellationToken
+    ): Thenable<(Command | T)[] | undefined> | (Command | T)[] | undefined;
+    resolveCodeAction?(
+      codeAction: T,
+      token: CancellationToken
+    ): Thenable<T | undefined> | T | undefined;
+  }
+
+  export class CallHierarchyItem {
+    kind: SymbolKind;
+    name: string;
+    detail: string;
+    uri: Uri;
+    range: Range;
+    selectionRange: Range;
+    data?: unknown;
+    constructor(
+      kind: SymbolKind,
+      name: string,
+      detail: string,
+      uri: Uri,
+      range: Range,
+      selectionRange: Range
+    );
+  }
+
+  export class CallHierarchyIncomingCall {
+    from: CallHierarchyItem;
+    fromRanges: Range[];
+    constructor(from: CallHierarchyItem, fromRanges: Range[]);
+  }
+
+  export class CallHierarchyOutgoingCall {
+    to: CallHierarchyItem;
+    fromRanges: Range[];
+    constructor(to: CallHierarchyItem, fromRanges: Range[]);
+  }
+
+  export interface CallHierarchyProvider {
+    prepareCallHierarchy(
+      document: TextDocument,
+      position: Position,
+      token: CancellationToken
+    ):
+      | Thenable<CallHierarchyItem | CallHierarchyItem[] | undefined>
+      | CallHierarchyItem
+      | CallHierarchyItem[]
+      | undefined;
+    provideCallHierarchyIncomingCalls(
+      item: CallHierarchyItem,
+      token: CancellationToken
+    ): Thenable<CallHierarchyIncomingCall[] | undefined> | CallHierarchyIncomingCall[] | undefined;
+    provideCallHierarchyOutgoingCalls(
+      item: CallHierarchyItem,
+      token: CancellationToken
+    ): Thenable<CallHierarchyOutgoingCall[] | undefined> | CallHierarchyOutgoingCall[] | undefined;
+  }
+
+  export enum TestRunProfileKind {
+    Run = 1,
+    Debug = 2,
+    Coverage = 3
+  }
+
+  export class TestMessage {
+    message: string | MarkdownString;
+    expectedOutput?: string;
+    actualOutput?: string;
+    location?: Location;
+    constructor(message: string | MarkdownString);
+  }
+
+  export interface TestItemCollection extends Iterable<[id: string, testItem: TestItem]> {
+    readonly size: number;
+    replace(items: readonly TestItem[]): void;
+    forEach(
+      callback: (item: TestItem, collection: TestItemCollection) => unknown,
+      thisArg?: unknown
+    ): void;
+    add(item: TestItem): void;
+    delete(itemId: string): void;
+    get(itemId: string): TestItem | undefined;
+  }
+
+  export interface TestItem {
+    readonly id: string;
+    readonly uri?: Uri;
+    readonly children: TestItemCollection;
+    readonly parent?: TestItem;
+    label: string;
+    description?: string;
+    sortText?: string;
+    canResolveChildren: boolean;
+    busy: boolean;
+    error?: string | MarkdownString;
+    range?: Range;
+  }
+
+  export class TestRunRequest {
+    readonly include?: readonly TestItem[];
+    readonly exclude?: readonly TestItem[];
+    readonly profile?: TestRunProfile;
+    constructor(
+      include?: readonly TestItem[],
+      exclude?: readonly TestItem[],
+      profile?: TestRunProfile
+    );
+  }
+
+  export interface TestRun {
+    readonly name?: string;
+    readonly token: CancellationToken;
+    readonly isPersisted: boolean;
+    enqueued(test: TestItem): void;
+    started(test: TestItem): void;
+    skipped(test: TestItem): void;
+    failed(
+      test: TestItem,
+      message: TestMessage | readonly TestMessage[],
+      duration?: number
+    ): void;
+    errored(
+      test: TestItem,
+      message: TestMessage | readonly TestMessage[],
+      duration?: number
+    ): void;
+    passed(test: TestItem, duration?: number): void;
+    appendOutput(output: string, location?: Location, test?: TestItem): void;
+    end(): void;
+  }
+
+  export interface TestRunProfile extends Disposable {
+    label: string;
+    readonly kind: TestRunProfileKind;
+    isDefault: boolean;
+    runHandler: (request: TestRunRequest, token: CancellationToken) => Thenable<void> | void;
+  }
+
+  export interface TestController extends Disposable {
+    readonly id: string;
+    label: string;
+    readonly items: TestItemCollection;
+    refreshHandler?: (token: CancellationToken) => Thenable<void> | void;
+    resolveHandler?: (item: TestItem | undefined) => Thenable<void> | void;
+    createRunProfile(
+      label: string,
+      kind: TestRunProfileKind,
+      runHandler: (request: TestRunRequest, token: CancellationToken) => Thenable<void> | void,
+      isDefault?: boolean
+    ): TestRunProfile;
+    createTestRun(request: TestRunRequest, name?: string, persist?: boolean): TestRun;
+    createTestItem(id: string, label: string, uri?: Uri): TestItem;
   }
 
   export class SemanticTokensLegend {
@@ -572,6 +802,7 @@ declare module "vscode" {
     export const workspaceFolders: readonly WorkspaceFolder[] | undefined;
     export const textDocuments: readonly TextDocument[];
     export function getConfiguration(section?: string): WorkspaceConfiguration;
+    export function applyEdit(edit: WorkspaceEdit): Thenable<boolean>;
     export function openTextDocument(uri: Uri): Thenable<TextDocument>;
     export function onDidOpenTextDocument(listener: (doc: TextDocument) => void): Disposable;
     export function onDidChangeTextDocument(
@@ -751,6 +982,7 @@ declare module "vscode" {
     export function registerDocumentSemanticTokensProvider(
       selector: DocumentSelector,
       provider: {
+        onDidChangeSemanticTokens?: Event<void>;
         provideDocumentSemanticTokens(
           document: TextDocument,
           token: CancellationToken
@@ -761,6 +993,7 @@ declare module "vscode" {
     export function registerCodeLensProvider(
       selector: DocumentSelector,
       provider: {
+        onDidChangeCodeLenses?: Event<void>;
         provideCodeLenses(
           document: TextDocument,
           token: CancellationToken
@@ -801,6 +1034,27 @@ declare module "vscode" {
         ): Thenable<InlayHint[] | undefined> | InlayHint[] | undefined;
       }
     ): Disposable;
+    export function registerDocumentFormattingEditProvider(
+      selector: DocumentSelector,
+      provider: DocumentFormattingEditProvider
+    ): Disposable;
+    export function registerDocumentRangeFormattingEditProvider(
+      selector: DocumentSelector,
+      provider: DocumentRangeFormattingEditProvider
+    ): Disposable;
+    export function registerCodeActionsProvider(
+      selector: DocumentSelector,
+      provider: CodeActionProvider,
+      metadata?: CodeActionProviderMetadata
+    ): Disposable;
+    export function registerCallHierarchyProvider(
+      selector: DocumentSelector,
+      provider: CallHierarchyProvider
+    ): Disposable;
+  }
+
+  export namespace tests {
+    export function createTestController(id: string, label: string): TestController;
   }
 
   export namespace debug {
