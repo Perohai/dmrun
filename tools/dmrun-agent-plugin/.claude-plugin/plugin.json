@@ -1,6 +1,6 @@
 {
   "name": "dmrun",
-  "version": "0.2.3",
+  "version": "0.2.4",
   "description": "DreamMaker & SS13 AI agent plugin powered by DMRun (19 annotated MCP tools: LSP/call-graph/rename, unit tests, live world VV & CPU profiler, DAP, visual DMM/DMI/GAGS Atelier + map placements, headless runner, and live hot-reload).",
   "author": {
     "name": "DMRun Contributors",

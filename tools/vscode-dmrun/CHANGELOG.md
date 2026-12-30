@@ -2,6 +2,12 @@
 
 All notable changes to the DMRun VS Code extension will be documented in this file.
 
+## [0.2.4] - 2026-12-30
+
+### Changed
+- **New Graphite Accent World Stack Brand Identity**: replaced the legacy D+Play icon across VS Code Marketplace, Open VSX, Activity Bar monochrome icon (`media/dmrun-activity.svg`), DMRun Studio, Web/Desktop Clients, and the AI Agent plugin (`tools/dmrun-agent-plugin/assets/logo.svg`) with the deterministic isometric World Stack mark (`#181818` graphite tile, 16u `#3a3d42` rim, silver-grey world layers, `#5c94ff` active tile).
+- **Harmonized Flat UI Accents**: unified dark/light focus and link fallback colors (`#8fb4ff` / `#2459bd`) across DMM webview panels, Studio, and bundled Web Client assets.
+
 ## [0.2.3] - 2026-12-30
 
 ### Added

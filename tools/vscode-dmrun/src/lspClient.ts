@@ -357,7 +357,7 @@ export class DmrunLspClient {
       processId: process.pid,
       clientInfo: {
         name: "vscode-dmrun",
-        version: "0.2.3"
+        version: "0.2.4"
       },
       rootPath: this.opts.workspaceRoot ?? null,
       rootUri,

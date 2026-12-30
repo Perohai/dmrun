@@ -1,6 +1,6 @@
 {
   "name": "@dmrun/mcp",
-  "version": "0.2.3",
+  "version": "0.2.4",
   "description": "Zero-config MCP launcher for DMRun (LSP semantic intelligence, DAP live debugging, DMM/DMI/GAGS Atelier tools, headless runner, and live hot-reload)",
   "license": "MIT",
   "type": "module",
