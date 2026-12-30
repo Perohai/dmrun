@@ -471,6 +471,65 @@ pub fn enabled() -> bool {
     MODE.get().is_some_and(|m| *m != Mode::Off)
 }
 
+/// Configure a strictly read-only sandbox policy for standalone `dmrun shadow-boot`.
+/// Unlike `Mode::RoundEnd` warm-standby promotion, shadow boots are NEVER promoted
+/// into live rounds, so `sql_allow_tables` is always forced empty (zero live SQL writes).
+pub(crate) fn configure_shadow_policy(toml: &TomlConfig) {
+    let http_allow_get = match crate::settings::env_var("DMRUN_WARM_HTTP_ALLOW_GET") {
+        Ok(v) => split_item_list(&v),
+        Err(_) => toml.http_allow_get.clone(),
+    }
+    .into_iter()
+    .map(|u| u.trim().trim_end_matches('/').to_string())
+    .filter(|u| !u.is_empty())
+    .collect::<Vec<_>>();
+
+    let _ = POLICY.set(Policy {
+        trigger_when: Vec::new(),
+        wait_when: Vec::new(),
+        wait_until: Vec::new(),
+        wait_limit: Duration::from_secs(75),
+        watch_file: None,
+        sql_allow_tables: Vec::new(),
+        http_allow_get,
+        volatile_paths: Vec::new(),
+        reboot_exit_code: None,
+    });
+    let _ = MODE.set(Mode::RoundEnd);
+    update_status(|s| {
+        s.mode = Mode::RoundEnd.as_str().to_string();
+        s.state_code = 0;
+        s.state = "shadow".to_string();
+        s.last_error = None;
+    });
+}
+
+/// Guard holding a disposable Copy-on-Write filesystem overlay for `dmrun shadow-boot`.
+/// Drops and deletes all staged temp files on exit without ever promoting to live disk.
+pub(crate) struct ShadowOverlayGuard;
+
+impl Drop for ShadowOverlayGuard {
+    fn drop(&mut self) {
+        STANDBY_OVERLAY.with(|cell| {
+            let _ = cell.borrow_mut().take();
+        });
+    }
+}
+
+pub(crate) fn install_shadow_overlay() -> Result<ShadowOverlayGuard> {
+    update_status(|s| s.last_error = None);
+    let ov = StandbyOverlay::create(0)?;
+    STANDBY_OVERLAY.with(|cell| *cell.borrow_mut() = Some(ov));
+    Ok(ShadowOverlayGuard)
+}
+
+pub(crate) fn take_last_abort_reason() -> Option<String> {
+    status_cell()
+        .write()
+        .ok()
+        .and_then(|mut s| s.last_error.take())
+}
+
 /// Optional `/world/proc/<name>()` hook invoked immediately after a warm-standby
 /// round promotes to live (`vm.standby_mode == false`, overlay promoted).
 pub(crate) const POST_PROMOTE_PROC: &str = "dmrun_on_warm_promote";

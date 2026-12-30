@@ -2,12 +2,12 @@
 use super::*;
 
 #[derive(Default)]
-pub(super) struct Resources {
+pub(crate) struct Resources {
     pub icons: Vec<String>,
     pub web_icons: fast::HashMap<String, String>,
 }
 
-pub(super) struct VmShell<'a> {
+pub(crate) struct VmShell<'a> {
     pub headless: bool,
     pub gags_cache: Option<PathBuf>,
     pub config: &'a compat::Config,

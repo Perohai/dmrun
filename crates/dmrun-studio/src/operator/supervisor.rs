@@ -32,6 +32,23 @@ use release::{Binary, Plan};
 const MAX_LOG_LINES: usize = 2_000;
 const STOP_GRACE_MS: u64 = 12_000;
 const ENGINE_PREWARM_GATE_TIMEOUT: Duration = Duration::from_secs(300);
+const ENGINE_SHADOW_BOOT_TIMEOUT_SECS: u64 = 120;
+const ENGINE_SHADOW_BOOT_KILL_GRACE: Duration = Duration::from_secs(15);
+
+/// Returned when the pre-flip shadow-boot gate sees DM runtime errors on BOTH
+/// the newly staged engine and the currently running engine for the same live
+/// checkout. Studio defers the engine swap (never draining the live server)
+/// without permanently blacklisting an innocent engine binary.
+#[derive(Debug)]
+pub struct LiveCheckoutShadowDeferral(pub String);
+
+impl std::fmt::Display for LiveCheckoutShadowDeferral {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for LiveCheckoutShadowDeferral {}
 
 /// Identity of an engine executable passed across the Supervisor <-> PlatformUpdater boundary.
 #[derive(Clone, Debug)]
@@ -67,6 +84,26 @@ pub trait EngineLkgHook: Send + Sync {
         broken: &EngineBinaryInfo,
         prewarm_candidate: &dyn Fn(&Path) -> anyhow::Result<()>,
     ) -> anyhow::Result<Option<EngineRollbackOutcome>>;
+
+    /// Return the persisted Last-Known-Good engine binary if it still exists on disk.
+    /// Used as a secondary rollback fallback if the previously running binary directory
+    /// vanished from disk during a long round.
+    fn last_known_good_binary(&self) -> Option<EngineBinaryInfo> {
+        None
+    }
+
+    /// Invoked after an engine-only activation rollback succeeds cleanly (`runtime_errors == 0`
+    /// on the restored previous engine), confirming that `broken` regressed relative to `restored`.
+    /// Reverts active engine links back to `restored` and blacklists `broken` so subsequent
+    /// restarts or Studio updates do not relaunch the broken engine.
+    fn record_activation_regression(
+        &self,
+        _instance_id: &str,
+        _broken: &EngineBinaryInfo,
+        _restored: &EngineBinaryInfo,
+    ) -> anyhow::Result<Option<String>> {
+        Ok(None)
+    }
 }
 
 /// One log line stored in an instance's ring buffer and broadcast over SSE.
@@ -338,6 +375,47 @@ impl Supervisor {
         }
     }
 
+    pub(super) fn lkg_binary(&self) -> Option<EngineBinaryInfo> {
+        self.lkg_hook
+            .read()
+            .unwrap()
+            .as_ref()
+            .and_then(|hook| hook.last_known_good_binary())
+    }
+
+    pub(super) fn notify_engine_activation_regression(
+        &self,
+        instance_id: &str,
+        broken: &Binary,
+        restored: &Binary,
+    ) {
+        let Some(hook) = self.lkg_hook.read().unwrap().clone() else {
+            return;
+        };
+        let broken_info = EngineBinaryInfo {
+            path: broken.path.clone(),
+            sha256: broken.sha256.clone(),
+        };
+        let restored_info = EngineBinaryInfo {
+            path: restored.path.clone(),
+            sha256: restored.sha256.clone(),
+        };
+        match hook.record_activation_regression(instance_id, &broken_info, &restored_info) {
+            Ok(Some(msg)) => {
+                eprintln!("[studio][rollback] {msg}");
+                self.push_studio_log(instance_id, msg);
+            }
+            Ok(None) => {}
+            Err(err) => {
+                let msg = format!(
+                    "[studio][rollback] failed to demote regressed engine for '{instance_id}': {err:#}"
+                );
+                eprintln!("{msg}");
+                self.push_studio_log(instance_id, msg);
+            }
+        }
+    }
+
     fn reset_crashes(&self, id: &str) {
         self.crashes.lock().unwrap().remove(id);
     }
@@ -436,6 +514,32 @@ impl Supervisor {
             .map(|m| m.binary.sha256.clone())
     }
 
+    pub(crate) fn running_binary_path(&self, id: &str) -> Option<PathBuf> {
+        self.processes
+            .lock()
+            .unwrap()
+            .get(id)
+            .map(|m| m.binary.path.clone())
+    }
+
+    /// Canonicalized release directories for all currently running managed instances.
+    /// Used by `PlatformUpdater::prune_old_releases()` so a long-running round never
+    /// loses its pinned rollback executable on disk.
+    pub(crate) fn running_binary_dirs(&self) -> Vec<PathBuf> {
+        self.processes
+            .lock()
+            .unwrap()
+            .values()
+            .filter_map(|m| {
+                let canon = std::fs::canonicalize(&m.binary.path)
+                    .unwrap_or_else(|_| m.binary.path.clone());
+                canon
+                    .parent()
+                    .map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()))
+            })
+            .collect()
+    }
+
     pub(crate) fn cancel_pending(&self, id: &str) -> anyhow::Result<()> {
         self.require_mutable(id)?;
         let old_plan = self
@@ -494,6 +598,28 @@ impl Supervisor {
                 path: PathBuf::from("test-dmrun"),
                 sha256: "active-engine-sha".to_string(),
             },
+            workspace: Mutex::new(Some(workspace)),
+            plan: Mutex::default(),
+            polling: Mutex::default(),
+            accepted: AtomicBool::new(true),
+            ever_ready: AtomicBool::new(true),
+            lkg_recorded: AtomicBool::new(true),
+        });
+        self.processes.lock().unwrap().insert(id.to_string(), managed);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn register_test_running_with_binary(&self, id: &str, worktree: &Path, bin: &Path) {
+        let workspace = lock_checkout(worktree, false).unwrap();
+        let binary = Binary::pin(bin).unwrap();
+        let managed = Arc::new(ManagedChild {
+            #[cfg(windows)]
+            job: Mutex::new(None),
+            generation: self.next_gen.fetch_add(1, Ordering::Relaxed),
+            pid: 4242,
+            stop_requested: Arc::new(AtomicBool::new(false)),
+            child: Arc::new(Mutex::new(None)),
+            binary,
             workspace: Mutex::new(Some(workspace)),
             plan: Mutex::default(),
             polling: Mutex::default(),
@@ -669,7 +795,7 @@ impl Supervisor {
         if self.is_running(instance_id) {
             bail!("instance '{instance_id}' is already running");
         }
-        self.check_unmanaged(&rec.config)?;
+        self.wait_unmanaged(&rec.config, Duration::from_millis(500))?;
         let binary = match selected {
             Some(binary) => { binary.verify()?; binary }
             None => self.resolve_binary()?,
@@ -1334,7 +1460,116 @@ impl Supervisor {
                 rec.config.id
             ),
         );
+
+        // Layer 2: isolated shadow-boot gate (`dmrun shadow-boot`). Runs `world/New()`
+        // inside a disposable Copy-on-Write filesystem & read-only SQL overlay before
+        // flipping active links or ever draining the running world. Skipped for emergency
+        // LKG rollbacks, when explicitly disabled, or for older binaries without `shadow-boot`.
+        if release_label != "last_known_good"
+            && shadow_boot_enabled()
+            && binary_supports_shadow_boot(staged_bin)
+        {
+            self.run_shadow_boot_gate_for_instance_locked(
+                &rec.config,
+                &worktree,
+                staged_bin,
+                release_label,
+                _temp_cache.as_ref().map(|d| d.path()),
+                &hub,
+            )?;
+        }
         Ok(())
+    }
+
+    fn run_shadow_boot_gate_for_instance_locked(
+        &self,
+        config: &InstanceConfig,
+        worktree: &Path,
+        staged_bin: &Path,
+        release_label: &str,
+        temp_cache: Option<&Path>,
+        hub: &LogHub,
+    ) -> anyhow::Result<()> {
+        hub.push(
+            "studio",
+            format!(
+                "[engine-gate] validating engine '{release_label}' via shadow-boot for {} ({})",
+                config.id, config.dme_path
+            ),
+        );
+        let outcome = run_shadow_boot_command(
+            staged_bin,
+            worktree,
+            config,
+            temp_cache,
+            ENGINE_SHADOW_BOOT_TIMEOUT_SECS,
+            hub,
+        )?;
+        match outcome {
+            ShadowBootOutcome::Passed { elapsed_ms } => {
+                hub.push(
+                    "studio",
+                    format!(
+                        "[engine-gate] pre-flip shadow-boot passed for '{}' (release={release_label}, {elapsed_ms} ms)",
+                        config.id
+                    ),
+                );
+                Ok(())
+            }
+            ShadowBootOutcome::SkippedSandboxBoundary { elapsed_ms, detail } => {
+                hub.push(
+                    "studio",
+                    format!(
+                        "[engine-gate] pre-flip shadow-boot reached sandbox boundary for '{}' (release={release_label}, {elapsed_ms} ms): {detail}; relying on compile-gate + held rollback",
+                        config.id
+                    ),
+                );
+                Ok(())
+            }
+            ShadowBootOutcome::Failed {
+                exit_code,
+                elapsed_ms,
+                is_runtime_error,
+                detail,
+            } => {
+                // Distinguish a genuine engine regression from a pre-existing DM bug in the
+                // live checkout (e.g. introduced via live hot-reload). If the currently running
+                // binary also hits DM runtime errors on the exact same checkout, defer without
+                // blacklisting the innocent staged engine.
+                if is_runtime_error {
+                    if let Some(running_bin) = self.running_binary_path(&config.id) {
+                        let same_bin = std::fs::canonicalize(&running_bin).ok()
+                            == std::fs::canonicalize(staged_bin).ok();
+                        if !same_bin && binary_supports_shadow_boot(&running_bin) {
+                            if let Ok(ShadowBootOutcome::Failed {
+                                is_runtime_error: true,
+                                ..
+                            }) = run_shadow_boot_command(
+                                &running_bin,
+                                worktree,
+                                config,
+                                temp_cache,
+                                ENGINE_SHADOW_BOOT_TIMEOUT_SECS,
+                                hub,
+                            ) {
+                                let msg = format!(
+                                    "[engine-gate] pre-flip shadow-boot deferred for '{}' (release={release_label}, {elapsed_ms} ms): live checkout already raises DM startup runtime errors on both current and staged engines ({detail}); keeping running world untouched",
+                                    config.id
+                                );
+                                hub.push("studio", msg.clone());
+                                return Err(anyhow::Error::new(LiveCheckoutShadowDeferral(msg)));
+                            }
+                        }
+                    }
+                }
+                let msg = format!(
+                    "[engine-gate] pre-flip shadow-boot FAILED for instance '{}' (release={release_label}, exit={exit_code}, {elapsed_ms} ms): {detail}",
+                    config.id
+                );
+                hub.push("studio", msg.clone());
+                bail!("{msg}");
+            }
+        }
     }
 
     pub fn poll_telemetry_tick(self: &Arc<Self>) {
@@ -1520,6 +1755,150 @@ fn build_prewarm_command_inner(
         cmd.env("DMRUN_CACHE", "1").env("DMRUN_CACHE_DIR", cache_dir);
     }
     Ok(cmd)
+}
+
+fn shadow_boot_enabled() -> bool {
+    match std::env::var("DMRUN_STUDIO_SHADOW_BOOT") {
+        Ok(v) => !matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "off" | "no"
+        ),
+        Err(_) => true,
+    }
+}
+
+fn binary_supports_shadow_boot(bin: &Path) -> bool {
+    let mut cmd = Command::new(bin);
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x0800_0000);
+    cmd.arg("--help")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    match run_prewarm_command_with_timeout(&mut cmd, bin, Duration::from_secs(5)) {
+        Ok((0, stdout, stderr)) => {
+            stdout.contains("shadow-boot") || stderr.contains("shadow-boot")
+        }
+        _ => false,
+    }
+}
+
+enum ShadowBootOutcome {
+    Passed {
+        elapsed_ms: u64,
+    },
+    SkippedSandboxBoundary {
+        elapsed_ms: u64,
+        detail: String,
+    },
+    Failed {
+        exit_code: i32,
+        elapsed_ms: u64,
+        is_runtime_error: bool,
+        detail: String,
+    },
+}
+
+fn build_shadow_boot_command_inner(
+    dmrun_bin: &Path,
+    worktree: &Path,
+    config: &InstanceConfig,
+    temp_cache_dir: Option<&Path>,
+    timeout_secs: u64,
+) -> anyhow::Result<Command> {
+    let run = build_run_command(dmrun_bin, worktree, config);
+    let mut cmd = Command::new(dmrun_bin);
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x0800_0000);
+    cmd.current_dir(worktree)
+        .arg("shadow-boot")
+        .arg(resolve_dme_arg(worktree, &config.dme_path))
+        .arg("--timeout")
+        .arg(timeout_secs.to_string())
+        .arg("--ticks")
+        .arg("2")
+        .arg("--max-runtime-errors")
+        .arg("0");
+    let mut args = run.get_args().skip(2);
+    while let Some(arg) = args.next() {
+        let flag = arg.to_str().context("invalid shadow-boot argument")?;
+        match flag {
+            "-D" | "--config" => {
+                let value = args
+                    .next()
+                    .filter(|v| !v.to_string_lossy().starts_with("--"))
+                    .with_context(|| format!("{flag} requires a value"))?;
+                cmd.arg(arg).arg(value);
+            }
+            "--lenient" | "--no-lenient" | "--allow-parse-errors" => {
+                cmd.arg(arg);
+            }
+            _ if flag.starts_with("-D") || flag.starts_with("--config=") => {
+                cmd.arg(arg);
+            }
+            _ => {}
+        }
+    }
+    for (key, value) in run.get_envs() {
+        if matches!(
+            key.to_str(),
+            Some("DMRUN_CACHE" | "DMRUN_CACHE_DIR" | "DMRUN_LENIENT" | "DMRUN_READY_WHEN")
+        ) {
+            if let Some(value) = value {
+                cmd.env(key, value);
+            }
+        }
+    }
+    if let Some(cache_dir) = temp_cache_dir {
+        cmd.env("DMRUN_CACHE", "1").env("DMRUN_CACHE_DIR", cache_dir);
+    }
+    Ok(cmd)
+}
+
+fn shadow_boot_reported_runtime_errors(stderr: &str) -> bool {
+    stderr.lines().any(|line| {
+        if let Some(rest) = line.split("runtime_errors=").nth(1) {
+            let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+            digits.parse::<u64>().is_ok_and(|n| n > 0)
+        } else {
+            false
+        }
+    })
+}
+
+fn run_shadow_boot_command(
+    bin: &Path,
+    worktree: &Path,
+    config: &InstanceConfig,
+    temp_cache: Option<&Path>,
+    timeout_secs: u64,
+    hub: &LogHub,
+) -> anyhow::Result<ShadowBootOutcome> {
+    let mut cmd = build_shadow_boot_command_inner(bin, worktree, config, temp_cache, timeout_secs)?;
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let t0 = Instant::now();
+    let hard_timeout = Duration::from_secs(timeout_secs) + ENGINE_SHADOW_BOOT_KILL_GRACE;
+    let (code, stdout, stderr) = run_prewarm_command_with_timeout(&mut cmd, bin, hard_timeout)?;
+    let elapsed_ms = t0.elapsed().as_millis() as u64;
+    for line in stdout.lines() {
+        hub.push("stdout", line.to_string());
+    }
+    for line in stderr.lines() {
+        hub.push("stderr", line.to_string());
+    }
+    let detail = format_diagnostic_snippet(&stderr, &stdout);
+    match code {
+        0 => Ok(ShadowBootOutcome::Passed { elapsed_ms }),
+        2 => Ok(ShadowBootOutcome::SkippedSandboxBoundary { elapsed_ms, detail }),
+        _ => Ok(ShadowBootOutcome::Failed {
+            exit_code: code,
+            elapsed_ms,
+            is_runtime_error: shadow_boot_reported_runtime_errors(&stderr),
+            detail,
+        }),
+    }
 }
 
 fn run_prewarm_command_with_timeout(

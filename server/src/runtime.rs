@@ -1,7 +1,7 @@
 //! World startup, tick loop and ordered shutdown.
 use super::*;
 
-mod boot;
+pub(crate) mod boot;
 mod events;
 mod idle_reboot;
 mod listeners;

@@ -98,6 +98,26 @@ impl Layout {
         })
     }
 
+    pub(super) fn is_generated(&self, path: &str) -> bool {
+        self.generated.iter().any(|p| {
+            #[cfg(windows)]
+            {
+                path.eq_ignore_ascii_case(p)
+                    || (path.len() > p.len()
+                        && path.is_char_boundary(p.len())
+                        && path[..p.len()].eq_ignore_ascii_case(p)
+                        && path.as_bytes()[p.len()] == b'/')
+            }
+            #[cfg(not(windows))]
+            {
+                path == p
+                    || path
+                        .strip_prefix(p.as_str())
+                        .is_some_and(|r| r.starts_with('/'))
+            }
+        })
+    }
+
     fn pathspec(&self) -> Vec<String> {
         let excluded: Vec<String> = self.external.iter().map(|(p, _)| p).chain(&self.generated)
             .map(|p| format!(":(exclude,literal){p}")).collect();

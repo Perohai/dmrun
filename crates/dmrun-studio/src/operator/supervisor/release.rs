@@ -10,6 +10,7 @@ use std::io::{Read, Write};
 const STARTUP_LIMIT: Duration = Duration::from_secs(180);
 const REQUEST_LIMIT: Duration = Duration::from_millis(REQUEST_LIFETIME_MS);
 const MAX_OPEN_ATTEMPTS: usize = 3;
+const UNMANAGED_WAIT_GRACE: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone)]
 pub(crate) struct Binary {
@@ -126,6 +127,58 @@ impl Supervisor {
         std::net::TcpListener::bind(endpoint)
             .with_context(|| format!("instance port {endpoint} unavailable, check for an existing world"))?;
         Ok(())
+    }
+
+    /// Retry `check_unmanaged` across brief kernel socket / `.world.lock` teardown
+    /// immediately following a cooperative drain or `stop_locked()`, while still
+    /// failing deterministically if an unmanaged world genuinely remains active.
+    pub(super) fn wait_unmanaged(&self, config: &InstanceConfig, grace: Duration) -> anyhow::Result<()> {
+        let deadline = Instant::now() + grace;
+        loop {
+            match self.check_unmanaged(config) {
+                Ok(()) => return Ok(()),
+                Err(err) => {
+                    if self.shutdown.load(Ordering::Relaxed) || Instant::now() >= deadline {
+                        return Err(err);
+                    }
+                    thread::sleep(Duration::from_millis(50));
+                }
+            }
+        }
+    }
+
+    fn resolve_rollback_binary(
+        &self,
+        id: &str,
+        old: Option<&Binary>,
+        plan: &Plan,
+    ) -> anyhow::Result<Option<Binary>> {
+        let Some(old) = old else {
+            return Ok(None);
+        };
+        match old.verify() {
+            Ok(()) => Ok(Some(old.clone())),
+            Err(old_err) if plan.is_engine_only() => {
+                if let Some(lkg) = self.lkg_binary() {
+                    if !lkg.sha256.eq_ignore_ascii_case(&plan.binary.sha256) {
+                        if let Ok(pinned) = Binary::pin(&lkg.path) {
+                            if pinned.sha256.eq_ignore_ascii_case(&lkg.sha256) {
+                                self.push_studio_log(
+                                    id,
+                                    format!(
+                                        "previous engine executable unavailable during rollback ({old_err:#}); falling back to last_known_good_engine ({})",
+                                        pinned.path.display(),
+                                    ),
+                                );
+                                return Ok(Some(pinned));
+                            }
+                        }
+                    }
+                }
+                Err(old_err)
+            }
+            Err(old_err) => Err(old_err),
+        }
     }
 
     pub(crate) fn resolve_binary(&self) -> anyhow::Result<Binary> {
@@ -616,12 +669,16 @@ fn inspect_storage(dir: &Path, layout: &git::Layout, fingerprint: bool) -> anyho
                     bail!("external storage needs an independent rollback check");
                 }
             } else if meta.is_dir() {
-                if rel_lower.as_deref().is_some_and(is_ephemeral_storage_dir) {
+                if rel.as_deref().is_some_and(|r| layout.is_generated(r))
+                    || rel_lower.as_deref().is_some_and(is_ephemeral_storage_dir)
+                {
                     continue;
                 }
                 dirs.push(entry.path());
             } else if git::storage_file(&name) {
-                if rel_lower.as_deref().is_some_and(is_dmrun_internal_storage_file) {
+                if rel.as_deref().is_some_and(|r| layout.is_generated(r))
+                    || rel_lower.as_deref().is_some_and(is_dmrun_internal_storage_file)
+                {
                     continue;
                 }
                 anyhow::ensure!(meta.is_file(), "unsupported indirect storage");
@@ -1006,7 +1063,8 @@ mod tests {
         assert!(!managed.accepted.load(Ordering::Acquire));
 
         // Engine-only rollback accepts the restored previous engine and logs the pre-existing DM error.
-        sup.confirm_rollback("game", &base, pid, true).unwrap();
+        let restored_errors = sup.confirm_rollback("game", &base, pid, true).unwrap();
+        assert_eq!(restored_errors, 1);
         assert!(managed.accepted.load(Ordering::Acquire));
         assert!(managed.ever_ready.load(Ordering::Acquire));
         assert_eq!(store.get("game").unwrap().runtime.state, "running");
@@ -1022,6 +1080,149 @@ mod tests {
             let _ = ch.kill();
             let _ = ch.wait();
         }
+    }
+
+    #[test]
+    fn wait_unmanaged_recovers_when_port_releases_within_grace_window() {
+        use crate::operator::store::CreateInstanceRequest;
+        let temp = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(&temp.path().join("studio")).unwrap());
+        let live = temp.path().join("work");
+        fs::create_dir(&live).unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let cfg = store
+            .create(CreateInstanceRequest {
+                id: Some("port-race".into()),
+                name: "Port Race".into(),
+                worktree_dir: Some(live.to_str().unwrap().to_owned()),
+                http_port: Some(port),
+                bind_addr: Some("127.0.0.1".into()),
+                ..Default::default()
+            })
+            .unwrap()
+            .config;
+        let sup = Arc::new(Supervisor::new(
+            store,
+            None,
+            Arc::new(AtomicBool::new(false)),
+        ));
+
+        // Single-shot check fails while listener holds the port.
+        assert!(sup.check_unmanaged(&cfg).is_err());
+
+        // Release the port 220ms later on a background thread; wait_unmanaged must recover cleanly.
+        let holder = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(220));
+            drop(listener);
+        });
+        sup.wait_unmanaged(&cfg, Duration::from_secs(2)).unwrap();
+        holder.join().unwrap();
+    }
+
+    #[test]
+    fn inspect_storage_skips_declared_runtime_generated_paths() {
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir_all(root.path().join("data/generated")).unwrap();
+        fs::write(root.path().join("data/boot_cache.sqlite"), b"v1").unwrap();
+        fs::write(root.path().join("data/generated/scratch.sav"), b"v1").unwrap();
+        fs::write(root.path().join("real.sav"), b"keep").unwrap();
+
+        let layout = git::Layout {
+            external: Vec::new(),
+            generated: vec!["data/boot_cache.sqlite".into(), "data/generated".into()],
+        };
+        let before = inspect_storage(root.path(), &layout, true).unwrap();
+        assert_eq!(before.len(), 1);
+        assert!(before[0].0.ends_with("real.sav"));
+
+        fs::write(root.path().join("data/boot_cache.sqlite"), b"v2").unwrap();
+        fs::write(root.path().join("data/generated/scratch.sav"), b"v2").unwrap();
+        assert_eq!(before, inspect_storage(root.path(), &layout, true).unwrap());
+
+        fs::write(root.path().join("real.sav"), b"mutated").unwrap();
+        assert_ne!(before, inspect_storage(root.path(), &layout, true).unwrap());
+    }
+
+    #[test]
+    fn resolve_rollback_binary_falls_back_to_lkg_when_old_binary_vanished() {
+        struct MockLkg(EngineBinaryInfo);
+        impl EngineLkgHook for MockLkg {
+            fn record_healthy_engine(&self, _: &str, _: &EngineBinaryInfo) {}
+            fn is_known_good_binary_sha256(&self, sha: &str) -> bool {
+                self.0.sha256.eq_ignore_ascii_case(sha)
+            }
+            fn try_cold_start_rollback(
+                &self,
+                _: &str,
+                _: &EngineBinaryInfo,
+                _: &dyn Fn(&Path) -> anyhow::Result<()>,
+            ) -> anyhow::Result<Option<EngineRollbackOutcome>> {
+                Ok(None)
+            }
+            fn last_known_good_binary(&self) -> Option<EngineBinaryInfo> {
+                Some(self.0.clone())
+            }
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(&temp.path().join("studio")).unwrap());
+        let sup = Arc::new(Supervisor::new(
+            store,
+            None,
+            Arc::new(AtomicBool::new(false)),
+        ));
+        let old_path = temp.path().join("dmrun-old");
+        let new_path = temp.path().join("dmrun-new");
+        let lkg_path = temp.path().join("dmrun-lkg");
+        fs::write(&old_path, b"old-bytes").unwrap();
+        fs::write(&new_path, b"new-bytes").unwrap();
+        fs::write(&lkg_path, b"lkg-bytes").unwrap();
+
+        let old_bin = Binary::pin(&old_path).unwrap();
+        let new_bin = Binary::pin(&new_path).unwrap();
+        let lkg_bin = Binary::pin(&lkg_path).unwrap();
+        sup.set_lkg_hook(Arc::new(MockLkg(EngineBinaryInfo {
+            path: lkg_bin.path.clone(),
+            sha256: lkg_bin.sha256.clone(),
+        })));
+
+        // Delete the previously running binary from disk (simulating external/prune removal).
+        fs::remove_file(&old_path).unwrap();
+
+        // Engine-only upgrade falls back to LKG cleanly when LKG differs from failed candidate.
+        let engine_only_plan = Plan {
+            id: 1,
+            binary: new_bin.clone(),
+            checkout: None,
+            live: temp.path().to_path_buf(),
+            layout: git::Layout::default(),
+            sent: None,
+            round_end_armed: false,
+        };
+        let resolved = sup
+            .resolve_rollback_binary("game", Some(&old_bin), &engine_only_plan)
+            .unwrap()
+            .unwrap();
+        assert_eq!(resolved.sha256, lkg_bin.sha256);
+
+        // Must refuse LKG fallback if LKG is the exact same SHA as the failed candidate.
+        let same_as_lkg_plan = Plan {
+            binary: lkg_bin.clone(),
+            ..engine_only_plan.clone()
+        };
+        assert!(sup
+            .resolve_rollback_binary("game", Some(&old_bin), &same_as_lkg_plan)
+            .is_err());
+
+        // Git checkout deployment does not silently substitute a different binary.
+        let git_plan = Plan {
+            checkout: Some(("a".repeat(40), "b".repeat(40))),
+            ..engine_only_plan
+        };
+        assert!(sup
+            .resolve_rollback_binary("game", Some(&old_bin), &git_plan)
+            .is_err());
     }
 }
 
@@ -1140,7 +1341,7 @@ impl Supervisor {
         base: &str,
         pid: u32,
         allow_preexisting_runtime_errors: bool,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<u64> {
         let agent = verification_agent();
         let started = Instant::now();
         let managed = self.processes.lock().unwrap().get(id).cloned().context("rollback missing")?;
@@ -1187,7 +1388,7 @@ impl Supervisor {
                             ),
                         );
                     }
-                    return Ok(());
+                    return Ok(restored_runtime_errors);
                 }
                 previous = Some((t.epoch, t.tick));
             } else {
@@ -1262,7 +1463,9 @@ impl Supervisor {
         let mut launched = false;
         let mut opening = false;
         let result = (|| {
-            if let Some(old) = old { old.verify()?; }
+            if let Some(old) = old {
+                self.resolve_rollback_binary(id, Some(old), plan)?;
+            }
             plan.binary.verify()?;
             anyhow::ensure!(rec.runtime.deployment.plan == Some(plan.id)
                 && self.store.resolve_worktree_dir(&rec.config).canonicalize()? == *live,
@@ -1270,7 +1473,8 @@ impl Supervisor {
             workspace.verify(live).context("managed checkout changed before activation")?;
             // Revoke delayed launches from the previous generation. A process
             // exit alone does not rule out a legacy successor on the same ticket.
-            self.check_unmanaged(&rec.config).context("world still active before activation")?;
+            self.wait_unmanaged(&rec.config, UNMANAGED_WAIT_GRACE)
+                .context("world still active before activation")?;
             snapshot = Some(inspect_storage(live, &plan.layout, true)?);
             if let Some((before, target)) = &plan.checkout {
                 git::switch(live, before, target, &plan.layout)?;
@@ -1383,8 +1587,9 @@ impl Supervisor {
             }
             let rollback = (|| {
                 if launched { self.stop_locked(id)?; }
-                self.check_unmanaged(&rec.config).context("cannot confirm world exit before rollback")?;
-                if let Some(old) = old { old.verify()?; }
+                self.wait_unmanaged(&rec.config, UNMANAGED_WAIT_GRACE)
+                    .context("cannot confirm world exit before rollback")?;
+                let rollback_binary = self.resolve_rollback_binary(id, old, plan)?;
                 workspace.verify(live).context("managed checkout changed before rollback")?;
                 if launched {
                     let after = inspect_storage(live, &plan.layout, true)?;
@@ -1408,9 +1613,52 @@ impl Supervisor {
                         git::check_switch(live, before, before, &plan.layout)?;
                     }
                 }
-                if let Some(old) = old.filter(|_| !self.shutdown.load(Ordering::Relaxed)) {
-                    let pid = self.start_claimed(id, Some(old.clone()), None, workspace.clone())?;
-                    self.confirm_rollback(id, &base, pid, plan.is_engine_only())?;
+                if let Some(restore_bin) = rollback_binary.filter(|_| !self.shutdown.load(Ordering::Relaxed)) {
+                    let mut restored_errors = None;
+                    let mut last_err = None;
+                    for attempt in 0..2 {
+                        if attempt > 0 {
+                            self.push_studio_log(
+                                id,
+                                "previous version failed to come up on first rollback attempt; retrying once",
+                            );
+                            let _ = self.stop_locked(id);
+                            self.wait_unmanaged(&rec.config, UNMANAGED_WAIT_GRACE)
+                                .context("cannot confirm world exit before rollback retry")?;
+                            thread::sleep(Duration::from_millis(300));
+                        }
+                        match self
+                            .start_claimed(id, Some(restore_bin.clone()), None, workspace.clone())
+                            .and_then(|pid| {
+                                self.confirm_rollback(id, &base, pid, plan.is_engine_only())
+                            }) {
+                            Ok(errors) => {
+                                restored_errors = Some(errors);
+                                break;
+                            }
+                            Err(err) => {
+                                // Only retry when no restored process stayed alive; never kill
+                                // a restored world that may already be serving players.
+                                let still_alive = self
+                                    .processes
+                                    .lock()
+                                    .unwrap()
+                                    .get(id)
+                                    .is_some_and(|m| m.child.lock().unwrap().is_some());
+                                last_err = Some(err);
+                                if still_alive || self.shutdown.load(Ordering::Relaxed) {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    let restored_errors = match restored_errors {
+                        Some(n) => n,
+                        None => return Err(last_err.unwrap_or_else(|| anyhow::anyhow!("rollback failed"))),
+                    };
+                    if plan.is_engine_only() && restored_errors == 0 {
+                        self.notify_engine_activation_regression(id, &plan.binary, &restore_bin);
+                    }
                 }
                 Ok::<_, anyhow::Error>(())
             })();

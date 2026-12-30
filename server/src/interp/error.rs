@@ -69,7 +69,16 @@ impl Vm {
         }
         // The caller already excluded DM try/catch. Count once before world/Error
         // can consume the exception or emit a multi-line diagnostic.
-        if !self.standby_mode {crate::metrics::global().inc_runtime_errors();}
+        if !self.standby_mode {
+            crate::metrics::global().inc_runtime_errors();
+        } else if let Some(errors) = &self.shadow_boot_errors {
+            crate::metrics::global().inc_runtime_errors();
+            if let Ok(mut list) = errors.lock() {
+                if list.len() < 5 {
+                    list.push(e.msg.clone());
+                }
+            }
+        }
         let world_ty = self.find_type("/world");
         let user_handler = world_ty.is_some_and(|w| self.type_has_code_proc(w, "Error"));
         let in_error = self.in_error_handler

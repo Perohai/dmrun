@@ -1180,6 +1180,8 @@ fn is_run_value_flag(flag: &str) -> bool {
             | "--replay-inspect"
             | "--snapshot-inspect"
             | "--ticks"
+            | "--timeout"
+            | "--max-runtime-errors"
             | "--map"
     )
 }
@@ -1848,6 +1850,245 @@ fn prewarm(settings: ResolvedRunSettings) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Isolated pre-drain / pre-flip startup verification: compiles the world, validates
+/// startup maps/skins/readiness, installs a disposable Copy-on-Write filesystem & read-only
+/// SQL sandbox (`StandbyOverlay`), executes `world/New()` until readiness + N ticks, and
+/// discards all overlay writes on exit.
+///
+/// Exit codes:
+/// - `0`: startup reached ready + target ticks within budget with `runtime_errors <= max`
+///   and `save_warnings == 0`.
+/// - `1`: parse/map/skin failure, panic, timeout, startup reboot, or runtime/save errors.
+/// - `2`: world hit a read-only sandbox side-effect boundary (e.g. live SQL write or
+///   external `world.Export`) with zero errors observed up to that point.
+fn shadow_boot(settings: ResolvedRunSettings, args: &[String]) -> anyhow::Result<i32> {
+    let t0 = Instant::now();
+    let timeout_secs = parse_cli_flag_str(args, "--timeout")?
+        .map(|v| {
+            v.parse::<u64>()
+                .ok()
+                .filter(|&s| (1..=600).contains(&s))
+                .context("--timeout requires an integer between 1 and 600 seconds")
+        })
+        .transpose()?
+        .unwrap_or(90);
+    let target_ticks = parse_cli_flag_str(args, "--ticks")?
+        .map(|v| {
+            v.parse::<u64>()
+                .ok()
+                .filter(|&n| n <= 50)
+                .context("--ticks requires an integer between 0 and 50")
+        })
+        .transpose()?
+        .unwrap_or(2);
+    let max_runtime_errors = parse_cli_flag_str(args, "--max-runtime-errors")?
+        .map(|v| {
+            v.parse::<u64>()
+                .ok()
+                .context("--max-runtime-errors requires a non-negative integer")
+        })
+        .transpose()?
+        .unwrap_or(0);
+    let timeout = Duration::from_secs(timeout_secs);
+
+    let dme = settings.dme.as_path();
+    let dme_dir = dme
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
+        .canonicalize()?;
+    let config = compat::load_config(&dme_dir)?;
+    let defines = build_predefines(&config.defines, &settings.extra_defines);
+    let allow_parse_errors = args.iter().any(|arg| arg == "--allow-parse-errors");
+    let mut declared_resources = Vec::new();
+    let (ctx, tree, outputs) = load_with_history(
+        dme,
+        &defines,
+        allow_parse_errors,
+        settings.lenient,
+        Some(&mut declared_resources),
+        None,
+    )?;
+    readiness::preflight(tree)?;
+    require_includes(&outputs)?;
+    let skins = outputs
+        .skins
+        .iter()
+        .map(std::path::absolute)
+        .collect::<std::io::Result<Vec<_>>>()?;
+    let skin_source = if skins.is_empty() {
+        None
+    } else {
+        Some(skin::read_interfaces(&skins)?)
+    };
+    let skin_fonts = serde_json::json!(skin::fonts(&declared_resources));
+    let skin_json = skin_source
+        .as_deref()
+        .map(|text| {
+            let mut skin = skin::parse(text)
+                .map_err(anyhow::Error::msg)
+                .context("invalid startup interface")?;
+            skin["fonts"] = skin_fonts.clone();
+            Ok::<_, anyhow::Error>(skin)
+        })
+        .transpose()?;
+    world::check_startup_maps(&outputs.maps)?;
+
+    std::env::set_current_dir(&dme_dir)?;
+    standby::configure_shadow_policy(&settings.toml.config.warm_standby);
+    let _overlay = standby::install_shadow_overlay()?;
+
+    let catalogs = i18n::load_dir(&dme_dir.join("i18n"));
+    let mut vm = Box::new(interp::Vm::new(ctx, tree, dme_dir.clone(), catalogs));
+    let error_samples = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    vm.standby_mode = true;
+    vm.shadow_boot_errors = Some(Arc::clone(&error_samples));
+
+    let shell = runtime::boot::VmShell {
+        headless: true,
+        gags_cache: None,
+        config: &config,
+        settings: &settings,
+        skin: skin_json.as_ref(),
+        capture_logs: false,
+    };
+    shell.install(&mut vm, &declared_resources, None)?;
+    let ready = readiness::Signal::configured(&vm)?;
+    let maps = outputs.maps;
+
+    let boot_start = Instant::now();
+    let run_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || -> anyhow::Result<u64> {
+        let mut ticks = 0u64;
+        let mut ready_ticks = 0u64;
+        vm.boot(&maps)?;
+        let check_errors = |errors: &Arc<std::sync::Mutex<Vec<String>>>| -> anyhow::Result<()> {
+            let rt_errs = metrics::global().runtime_errors();
+            let save_warns = metrics::global().binary_savefile_warnings();
+            if rt_errs > max_runtime_errors || save_warns > 0 {
+                let sample = errors
+                    .lock()
+                    .ok()
+                    .and_then(|v| v.first().cloned())
+                    .unwrap_or_default();
+                let detail = if sample.is_empty() {
+                    String::new()
+                } else {
+                    format!(": {sample}")
+                };
+                anyhow::bail!(
+                    "runtime_errors={rt_errs} save_warnings={save_warns}{detail}"
+                );
+            }
+            Ok(())
+        };
+        check_errors(&error_samples)?;
+
+        let mut burst = FastInitBurst::new(true, false, boot_start, timeout);
+        vm.set_fast_init_tick_budget_scale(FAST_INIT_TICK_BUDGET_SCALE);
+        loop {
+            if boot_start.elapsed() >= timeout {
+                anyhow::bail!("timed out after {timeout_secs}s waiting for readiness");
+            }
+            let busy = vm.startup_maps.pending()?
+                || vm.continuing_pass()
+                || world::mapping_mode::world_subsystems_initializing(&vm)
+                || ready.as_ref().is_some_and(|r| !r.satisfied(&vm));
+            let now = Instant::now();
+            vm.tick_start = now;
+            vm.gc_exhausted_tick = 0;
+            vm.tick();
+            ticks += 1;
+            check_errors(&error_samples)?;
+            let ready_after = !vm.startup_maps.pending()?
+                && !vm.continuing_pass()
+                && !world::mapping_mode::world_subsystems_initializing(&vm)
+                && ready.as_ref().is_none_or(|r| r.satisfied(&vm));
+            if ready_after {
+                ready_ticks += 1;
+                if ready_ticks >= target_ticks {
+                    break;
+                }
+            } else {
+                ready_ticks = 0;
+            }
+            if burst
+                .on_tick(
+                    Instant::now(),
+                    now.elapsed(),
+                    busy || !ready_after,
+                    false,
+                    !vm.tasks.is_empty(),
+                    !vm.ext.jobs.is_empty(),
+                )
+                .is_some_and(|s| matches!(s.reason, FastInitExitReason::Timeout))
+            {
+                anyhow::bail!("timed out after {timeout_secs}s waiting for readiness");
+            }
+            if !vm.ext.jobs.is_empty() {
+                std::thread::sleep(Duration::from_millis(2));
+            } else {
+                std::thread::yield_now();
+            }
+        }
+        vm.set_fast_init_tick_budget_scale(1.0);
+        natives::rust_g::reset_round();
+        Ok(ticks)
+    }));
+    natives::rust_g::reset_round();
+
+    let rt_errs = metrics::global().runtime_errors();
+    let save_warns = metrics::global().binary_savefile_warnings();
+    match run_result {
+        Ok(Ok(ticks)) => {
+            if rt_errs > max_runtime_errors || save_warns > 0 {
+                eprintln!(
+                    "[shadow-boot] FAIL runtime_errors={rt_errs} save_warnings={save_warns}"
+                );
+                return Ok(1);
+            }
+            eprintln!(
+                "[shadow-boot] PASS elapsed_ms={} ticks={ticks} runtime_errors={rt_errs} save_warnings={save_warns}",
+                t0.elapsed().as_millis()
+            );
+            Ok(0)
+        }
+        Ok(Err(err)) => {
+            eprintln!(
+                "[shadow-boot] FAIL runtime_errors={rt_errs} save_warnings={save_warns}: {err:#}"
+            );
+            Ok(1)
+        }
+        Err(payload) => {
+            if payload.is::<standby::WorldReboot>() {
+                if let Some(reason) = standby::take_last_abort_reason() {
+                    if rt_errs > max_runtime_errors || save_warns > 0 {
+                        eprintln!(
+                            "[shadow-boot] FAIL runtime_errors={rt_errs} save_warnings={save_warns} before sandbox_boundary={reason}"
+                        );
+                        return Ok(1);
+                    }
+                    eprintln!(
+                        "[shadow-boot] SKIPPED sandbox_boundary={reason} elapsed_ms={} runtime_errors={rt_errs} save_warnings={save_warns}",
+                        t0.elapsed().as_millis()
+                    );
+                    return Ok(2);
+                }
+                eprintln!(
+                    "[shadow-boot] FAIL runtime_errors={rt_errs} save_warnings={save_warns}: world requested reboot during startup"
+                );
+                return Ok(1);
+            }
+            let msg = payload
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                .unwrap_or("shadow-boot panicked");
+            eprintln!("[shadow-boot] PANIC: {msg}");
+            Ok(1)
+        }
+    }
+}
+
 fn game_bind_ip(value: Option<&str>) -> anyhow::Result<std::net::IpAddr> {
     use std::net::Ipv4Addr;
     let value = value.unwrap_or_default().trim();
@@ -2164,6 +2405,15 @@ pub fn cli_main() -> anyhow::Result<()> {
             let cwd = std::env::current_dir()?;
             prewarm(resolve_run_settings(&args, &cwd, |k| crate::settings::env_var(k).ok())?)
         }
+        (Some("shadow-boot"), _) => {
+            let cwd = std::env::current_dir()?;
+            let settings = resolve_run_settings(&args, &cwd, |k| crate::settings::env_var(k).ok())?;
+            let code = shadow_boot(settings, &args)?;
+            if code != 0 {
+                std::process::exit(code);
+            }
+            Ok(())
+        }
         (Some("run"), _) => {
             if let Some(inspect_path) = parse_cli_flag_str(&args, "--replay-inspect")? {
                 println!("{}", replay::inspect_file_json(Path::new(&inspect_path))?);
@@ -2438,6 +2688,7 @@ const USAGE: &[&str] = &[
     "dmrun init [path] [--force]",
     "dmrun atelier-index file.dme [--config <dmrun.toml>] [--lenient] [-D <define>]",
     "dmrun prewarm [file.dme] [--config <dmrun.toml>] [--lenient] [-D <define>]",
+    "dmrun shadow-boot [file.dme] [--config <dmrun.toml>] [--lenient] [--allow-parse-errors] [-D <define>] [--timeout <secs>] [--ticks <n>] [--max-runtime-errors <n>]",
     "dmrun run [file.dme] [--config <dmrun.toml>] [--http 8380] [--ws <legacy-port>] [--byond-topic <port>] [--byond-native <port>] [--byond-rsc <file>] [--allow-parse-errors] [--no-cache] [--fast-init|--no-fast-init] [--hot-reload|--watch] [--hot-reload-interval MS] [--hot-reload-reboot-types PATH[,PATH...]] [--hot-reload-reboot-on-new-vars] [--hot-reload-post-proc PROC] [--hot-reload-rollback-window-ms MS] [--hot-reload-rollback-threshold N] [--hot-reload-rollback-burst-ms MS] [--auto-reboot-idle SECS] [--behind-proxy] [--auth-mode legacy|email|email-verify|pubkey] [--asset-cdn-url <https-url>] [--hub [url|auto]]... [--hub-token <secret>] [--hub-token-file <path>] [--server-id <id>] [--server-name <name>] [--public-url <url>] [--web-url <url>] [--max-players N] [--max-conns-per-ip N] [--prune-icons-days DAYS] [--warm-next-round auto|snapshot|live|round-end|off] [--replay-dir <dir>] [--replay-checkpoint-interval N] [--record-replay <file.dmreplay>] [--replay <file.dmreplay> [--replay-verify]] [--save-snapshot <file.dmsnap>] [--load-snapshot <file.dmsnap> [--allow-snapshot-fallback]] [--map <file.dmm>]... [--start-paused]",
     "dmrun --replay-inspect <file.dmreplay>",
     "dmrun --snapshot-inspect <file.dmsnap>",

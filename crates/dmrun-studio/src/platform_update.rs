@@ -403,6 +403,11 @@ pub struct PlatformUpdater {
     op_lock: Mutex<()>,
     /// Leaf lock protecting symlink flips + state updates (strictly ordered after `deployment_lock`).
     link_lock: Mutex<()>,
+    /// In-memory cooldown when a staged engine was deferred solely because a live game checkout
+    /// currently raises DM startup runtime errors on both old and new engines:
+    /// `(archive_sha256, live_checkout_fingerprint, deferred_at)`.
+    /// Cleared automatically whenever any managed checkout's git revision changes or after 10 min.
+    deferred_live_checkout: Mutex<Option<(String, String, Instant)>>,
     shutdown: Arc<AtomicBool>,
     operator: Arc<OperatorManager>,
     self_updater: Arc<SelfUpdater>,
@@ -430,6 +435,7 @@ impl PlatformUpdater {
             busy: AtomicBool::new(false),
             op_lock: Mutex::new(()),
             link_lock: Mutex::new(()),
+            deferred_live_checkout: Mutex::new(None),
             shutdown,
             operator,
             self_updater,
@@ -844,30 +850,55 @@ impl PlatformUpdater {
                 if self.engine_needs_update(art, automatic) {
                     match self.download_and_apply_engine(art) {
                         Ok(msg) => {
+                            *self
+                                .deferred_live_checkout
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner()) = None;
                             engine_updated = true;
                             notes.push(msg);
                         }
                         Err(err) => {
+                            let deferred_live_checkout = err.chain().any(|cause| {
+                                cause
+                                    .is::<crate::operator::supervisor::LiveCheckoutShadowDeferral>()
+                            });
                             let msg = format!("engine update failed: {err:#}");
                             eprintln!("[studio][platform-update] {msg}");
+                            if deferred_live_checkout {
+                                let fp = self.managed_checkouts_fingerprint();
+                                *self
+                                    .deferred_live_checkout
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner()) = Some((
+                                    art.sha256.to_ascii_lowercase(),
+                                    fp,
+                                    Instant::now(),
+                                ));
+                            }
                             {
                                 let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                                st.failed_engine_sha256 = Some(art.sha256.to_ascii_lowercase());
-                                if let Some(bin_sha) = art
-                                    .dmrun_sha256
-                                    .as_deref()
-                                    .map(str::trim)
-                                    .filter(|s| !s.is_empty())
-                                {
-                                    st.failed_engine_binary_sha256 =
-                                        Some(bin_sha.to_ascii_lowercase());
+                                if !deferred_live_checkout {
+                                    st.failed_engine_sha256 = Some(art.sha256.to_ascii_lowercase());
+                                    if let Some(bin_sha) = art
+                                        .dmrun_sha256
+                                        .as_deref()
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                    {
+                                        st.failed_engine_binary_sha256 =
+                                            Some(bin_sha.to_ascii_lowercase());
+                                    }
                                 }
                                 st.last_error = Some(msg.clone());
                                 let _ = save_persisted_state(&self.state_path, &st);
                             }
                             self.push_event(UpdateEvent {
                                 ts_ms: now_ms(),
-                                kind: "apply".to_string(),
+                                kind: if deferred_live_checkout {
+                                    "defer".to_string()
+                                } else {
+                                    "apply".to_string()
+                                },
                                 target: "engine".to_string(),
                                 ok: false,
                                 message: msg.clone(),
@@ -972,8 +1003,42 @@ impl PlatformUpdater {
         }
     }
 
+    fn managed_checkouts_fingerprint(&self) -> String {
+        let mut items: Vec<String> = self
+            .operator
+            .store
+            .list_records()
+            .into_iter()
+            .filter(|r| !r.config.external_managed)
+            .map(|r| {
+                format!(
+                    "{}={}",
+                    r.config.id,
+                    r.runtime.git_commit.as_deref().unwrap_or("-")
+                )
+            })
+            .collect();
+        items.sort();
+        items.join(";")
+    }
+
     fn engine_needs_update(&self, art: &EngineArtifact, automatic: bool) -> bool {
         let want_sha = art.sha256.trim().to_ascii_lowercase();
+        if automatic {
+            let deferred = self
+                .deferred_live_checkout
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            if let Some((ref sha, ref fp, at)) = deferred {
+                if sha.eq_ignore_ascii_case(&want_sha)
+                    && *fp == self.managed_checkouts_fingerprint()
+                    && at.elapsed() < Duration::from_secs(600)
+                {
+                    return false;
+                }
+            }
+        }
         let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if st
             .installed_engine
@@ -1497,6 +1562,11 @@ impl PlatformUpdater {
                 }
             }
         }
+        // Always protect release directories currently executed by any live managed instance so a
+        // long round spanning many engine releases can never lose its pinned rollback binary.
+        for dir in self.operator.supervisor.running_binary_dirs() {
+            protected.insert(dir);
+        }
         // Always protect `last_known_good_engine` from pruning so a working release can never
         // be evicted by repeated newer/broken releases.
         if let Some(lkg_dir) = self
@@ -1686,6 +1756,24 @@ impl EngineLkgHook for WeakLkgHook {
             Some(updater) => {
                 updater.try_cold_start_rollback(instance_id, broken, prewarm_candidate)
             }
+            None => Ok(None),
+        }
+    }
+
+    fn last_known_good_binary(&self) -> Option<EngineBinaryInfo> {
+        self.0
+            .upgrade()
+            .and_then(|updater| updater.last_known_good_binary())
+    }
+
+    fn record_activation_regression(
+        &self,
+        instance_id: &str,
+        broken: &EngineBinaryInfo,
+        restored: &EngineBinaryInfo,
+    ) -> anyhow::Result<Option<String>> {
+        match self.0.upgrade() {
+            Some(updater) => updater.record_activation_regression(instance_id, broken, restored),
             None => Ok(None),
         }
     }
@@ -1962,6 +2050,190 @@ impl EngineLkgHook for PlatformUpdater {
             release_dir: lkg_dir,
             message: msg,
         }))
+    }
+
+    fn last_known_good_binary(&self) -> Option<EngineBinaryInfo> {
+        let lkg = self.last_known_good_engine()?;
+        let bin = fs::canonicalize(&lkg.binary_path)
+            .or_else(|_| fs::canonicalize(resolve_release_binary_path(Path::new(&lkg.release_dir))))
+            .ok()?;
+        bin.is_file().then_some(EngineBinaryInfo {
+            path: bin,
+            sha256: lkg.sha256,
+        })
+    }
+
+    fn record_activation_regression(
+        &self,
+        instance_id: &str,
+        broken: &EngineBinaryInfo,
+        restored: &EngineBinaryInfo,
+    ) -> anyhow::Result<Option<String>> {
+        if broken.sha256.eq_ignore_ascii_case(&restored.sha256) {
+            return Ok(None);
+        }
+        let restored_bin = fs::canonicalize(&restored.path).unwrap_or_else(|_| restored.path.clone());
+        let Some(restored_dir) = restored_bin
+            .parent()
+            .and_then(|p| fs::canonicalize(p).ok().or_else(|| Some(p.to_path_buf())))
+        else {
+            return Ok(None);
+        };
+        if !restored_dir.is_dir() || !restored_bin.is_file() {
+            return Ok(None);
+        }
+        let broken_bin = fs::canonicalize(&broken.path).unwrap_or_else(|_| broken.path.clone());
+        let broken_dir = broken_bin.parent().map(Path::to_path_buf);
+
+        let broken_marker = broken_dir
+            .as_deref()
+            .and_then(|d| fs::read_to_string(d.join(MANAGED_MARKER_FILENAME)).ok())
+            .and_then(|s| serde_json::from_str::<ManagedReleaseMarker>(&s).ok());
+        let restored_marker = fs::read_to_string(restored_dir.join(MANAGED_MARKER_FILENAME))
+            .ok()
+            .and_then(|s| serde_json::from_str::<ManagedReleaseMarker>(&s).ok());
+        let platform = self.config.platform_key();
+
+        let msg = {
+            let _link_guard = self.link_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let mut rolled_links = Vec::new();
+            let game_active_dir = self
+                .config
+                .game_active_link
+                .as_deref()
+                .and_then(|l| fs::canonicalize(l).ok());
+            if let Some(game_link) = self.config.game_active_link.as_deref() {
+                let points_to_broken = game_active_dir.as_deref() == broken_dir.as_deref()
+                    || sha256_file(&resolve_release_binary_path(game_link))
+                        .is_ok_and(|d| d.eq_ignore_ascii_case(&broken.sha256));
+                if points_to_broken {
+                    atomic_write_symlink(game_link, &restored_dir).with_context(|| {
+                        format!(
+                            "revert game_active_link {} to {}",
+                            game_link.display(),
+                            restored_dir.display()
+                        )
+                    })?;
+                    let link_bin = game_link.join(crate::platform_bin_name("dmrun"));
+                    if crate::is_executable_file(&link_bin) {
+                        self.operator.set_dmrun_bin(link_bin);
+                    } else {
+                        self.operator.set_dmrun_bin(restored_bin.clone());
+                    }
+                    rolled_links.push("game");
+                }
+            }
+            if let Some(studio_link) = self.config.studio_active_link.as_deref() {
+                let studio_canon = fs::canonicalize(studio_link).ok();
+                let points_to_broken = studio_canon.as_deref() == broken_dir.as_deref()
+                    || sha256_file(&resolve_release_binary_path(studio_link))
+                        .is_ok_and(|d| d.eq_ignore_ascii_case(&broken.sha256));
+                if points_to_broken {
+                    atomic_write_symlink(studio_link, &restored_dir).with_context(|| {
+                        format!(
+                            "revert studio_active_link {} to {}",
+                            studio_link.display(),
+                            restored_dir.display()
+                        )
+                    })?;
+                    rolled_links.push("studio");
+                }
+            }
+
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let failed_archive_sha = broken_marker
+                .as_ref()
+                .map(|m| m.sha256.to_ascii_lowercase())
+                .or_else(|| {
+                    st.installed_engine.as_ref().and_then(|inst| {
+                        let inst_dir = inst
+                            .release_dir
+                            .as_deref()
+                            .and_then(|d| fs::canonicalize(d).ok());
+                        (inst_dir.is_some() && inst_dir == broken_dir)
+                            .then(|| inst.sha256.to_ascii_lowercase())
+                    })
+                })
+                .or_else(|| {
+                    st.last_manifest
+                        .as_ref()
+                        .and_then(|m| m.components.engine.get(&platform))
+                        .filter(|art| {
+                            art.dmrun_sha256
+                                .as_deref()
+                                .is_some_and(|d| d.trim().eq_ignore_ascii_case(&broken.sha256))
+                        })
+                        .map(|art| art.sha256.to_ascii_lowercase())
+                })
+                .unwrap_or_else(|| broken.sha256.to_ascii_lowercase());
+
+            st.failed_engine_sha256 = Some(failed_archive_sha.clone());
+            st.failed_engine_binary_sha256 = Some(broken.sha256.to_ascii_lowercase());
+
+            if let Some(rm) = restored_marker {
+                st.installed_engine = Some(InstalledComponent {
+                    id: rm.id,
+                    commit: rm.commit,
+                    version: rm.version,
+                    sha256: rm.sha256.to_ascii_lowercase(),
+                    installed_at_ms: now_ms(),
+                    release_dir: Some(restored_dir.display().to_string()),
+                });
+            } else if let Some(lkg) = st
+                .last_known_good_engine
+                .as_ref()
+                .filter(|l| l.sha256.eq_ignore_ascii_case(&restored.sha256))
+                .cloned()
+            {
+                if let Some(archive_sha) = lkg.archive_sha256 {
+                    st.installed_engine = Some(InstalledComponent {
+                        id: lkg.id.unwrap_or_else(|| "restored".to_string()),
+                        commit: lkg.commit.unwrap_or_default(),
+                        version: lkg.version.unwrap_or_default(),
+                        sha256: archive_sha,
+                        installed_at_ms: now_ms(),
+                        release_dir: Some(restored_dir.display().to_string()),
+                    });
+                }
+            } else if st.installed_engine.as_ref().is_some_and(|inst| {
+                inst.release_dir
+                    .as_deref()
+                    .and_then(|d| fs::canonicalize(d).ok())
+                    == broken_dir
+            }) {
+                st.installed_engine = None;
+            }
+
+            let links_note = if rolled_links.is_empty() {
+                "none".to_string()
+            } else {
+                rolled_links.join(",")
+            };
+            let msg = format!(
+                "activation regression rollback for '{instance_id}': reverted active engine to {} [links: {links_note}] (blacklisted {})",
+                restored_dir.display(),
+                short_sha(&failed_archive_sha),
+            );
+            st.last_error = Some(msg.clone());
+            st.history.insert(
+                0,
+                UpdateEvent {
+                    ts_ms: now_ms(),
+                    kind: "rollback".to_string(),
+                    target: "engine".to_string(),
+                    ok: true,
+                    message: msg.clone(),
+                    id: None,
+                    commit: None,
+                },
+            );
+            st.history.truncate(MAX_HISTORY_EVENTS);
+            let _ = save_persisted_state(&self.state_path, &st);
+            msg
+        };
+
+        let _ = self.self_updater.check_staged_now();
+        Ok(Some(msg))
     }
 }
 
@@ -4611,5 +4883,408 @@ mod tests {
             Some("restart_limit")
         );
         op3.shutdown_and_join();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prune_old_releases_protects_running_instance_binary_dirs() {
+        let root = tempfile::tempdir().unwrap();
+        let data_dir = root.path().join("data");
+        let releases_dir = root.path().join("releases");
+        let active_dir = root.path().join("active");
+        let wt = root.path().join("wt");
+        for d in [&data_dir, &releases_dir, &active_dir, &wt] {
+            fs::create_dir_all(d).unwrap();
+        }
+
+        let mut dirs = Vec::new();
+        for i in 1..=6u64 {
+            let dir = releases_dir.join(format!("studio-v{i}-0000000{i}"));
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("dmrun"), format!("#!/bin/sh\necho v{i}\n")).unwrap();
+            ensure_executable_mode(&dir.join("dmrun")).unwrap();
+            write_json_atomic(
+                &dir.join(MANAGED_MARKER_FILENAME),
+                &ManagedReleaseMarker {
+                    id: format!("v{i}"),
+                    commit: format!("{i:040}"),
+                    version: format!("0.1.{i}"),
+                    sha256: format!("{i:064}"),
+                    staged_at_ms: i * 1_000,
+                },
+            )
+            .unwrap();
+            dirs.push(dir);
+        }
+
+        let game_link = active_dir.join("game-active");
+        atomic_write_symlink(&game_link, &dirs[5]).unwrap();
+
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let operator = OperatorManager::new(
+            data_dir.clone(),
+            Some(game_link.join("dmrun")),
+            Arc::clone(&shutdown),
+            false,
+        )
+        .unwrap();
+        // Register a live running instance pinned to the oldest release `dirs[0]` (v1),
+        // even though active link is on v6 and LKG is unset.
+        operator
+            .supervisor
+            .register_test_running_with_binary("long-round", &wt, &dirs[0].join("dmrun"));
+
+        let updater = PlatformUpdater::new(
+            PlatformUpdateConfig {
+                channel: UpdateChannel::Main,
+                releases_dir: Some(releases_dir.clone()),
+                game_active_link: Some(game_link),
+                keep_releases: 2,
+                ..Default::default()
+            },
+            data_dir,
+            operator,
+            Arc::new(SelfUpdater::new(crate::self_update::SelfUpdateConfig::default())),
+            shutdown,
+            false,
+        );
+        updater.prune_old_releases(&releases_dir).unwrap();
+
+        assert!(dirs[0].is_dir(), "oldest running instance release v1 must never be pruned");
+        assert!(dirs[5].is_dir(), "newest active release v6 must be kept");
+        assert!(dirs[4].is_dir(), "second newest release v5 must be kept");
+        assert!(!dirs[1].exists(), "unreferenced old release v2 should be pruned");
+        assert!(!dirs[2].exists(), "unreferenced old release v3 should be pruned");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn activation_regression_reverts_active_links_and_blacklists_broken_engine() {
+        let root = tempfile::tempdir().unwrap();
+        let data_dir = root.path().join("data");
+        let releases_dir = root.path().join("releases");
+        let active_dir = root.path().join("active");
+        for d in [&data_dir, &releases_dir, &active_dir] {
+            fs::create_dir_all(d).unwrap();
+        }
+
+        let v1_dir = releases_dir.join("studio-v1-11111111");
+        let v2_dir = releases_dir.join("studio-v2-22222222");
+        fs::create_dir_all(&v1_dir).unwrap();
+        fs::create_dir_all(&v2_dir).unwrap();
+        fs::write(v1_dir.join("dmrun"), b"#!/bin/sh\necho v1\n").unwrap();
+        fs::write(v2_dir.join("dmrun"), b"#!/bin/sh\necho v2-broken\n").unwrap();
+        ensure_executable_mode(&v1_dir.join("dmrun")).unwrap();
+        ensure_executable_mode(&v2_dir.join("dmrun")).unwrap();
+
+        let v1_archive_sha = "1".repeat(64);
+        let v2_archive_sha = "2".repeat(64);
+        write_json_atomic(
+            &v1_dir.join(MANAGED_MARKER_FILENAME),
+            &ManagedReleaseMarker {
+                id: "v1".into(),
+                commit: "a".repeat(40),
+                version: "0.1.1".into(),
+                sha256: v1_archive_sha.clone(),
+                staged_at_ms: 1_000,
+            },
+        )
+        .unwrap();
+        write_json_atomic(
+            &v2_dir.join(MANAGED_MARKER_FILENAME),
+            &ManagedReleaseMarker {
+                id: "v2".into(),
+                commit: "b".repeat(40),
+                version: "0.1.2".into(),
+                sha256: v2_archive_sha.clone(),
+                staged_at_ms: 2_000,
+            },
+        )
+        .unwrap();
+
+        let game_link = active_dir.join("game-active");
+        let studio_link = active_dir.join("studio-active");
+        atomic_write_symlink(&game_link, &v2_dir).unwrap();
+        atomic_write_symlink(&studio_link, &v2_dir).unwrap();
+
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let operator = OperatorManager::new(
+            data_dir.clone(),
+            Some(game_link.join("dmrun")),
+            Arc::clone(&shutdown),
+            false,
+        )
+        .unwrap();
+        let updater = PlatformUpdater::new(
+            PlatformUpdateConfig {
+                channel: UpdateChannel::Main,
+                releases_dir: Some(releases_dir),
+                game_active_link: Some(game_link.clone()),
+                studio_active_link: Some(studio_link.clone()),
+                ..Default::default()
+            },
+            data_dir,
+            Arc::clone(&operator),
+            Arc::new(SelfUpdater::new(crate::self_update::SelfUpdateConfig::default())),
+            shutdown,
+            false,
+        );
+
+        let v1_bin_sha = sha256_file(&v1_dir.join("dmrun")).unwrap();
+        let v2_bin_sha = sha256_file(&v2_dir.join("dmrun")).unwrap();
+        let note = updater
+            .record_activation_regression(
+                "prod",
+                &EngineBinaryInfo {
+                    path: v2_dir.join("dmrun"),
+                    sha256: v2_bin_sha.clone(),
+                },
+                &EngineBinaryInfo {
+                    path: v1_dir.join("dmrun"),
+                    sha256: v1_bin_sha,
+                },
+            )
+            .unwrap()
+            .unwrap();
+        assert!(note.contains("activation regression rollback"));
+        assert_eq!(fs::canonicalize(&game_link).unwrap(), fs::canonicalize(&v1_dir).unwrap());
+        assert_eq!(fs::canonicalize(&studio_link).unwrap(), fs::canonicalize(&v1_dir).unwrap());
+        assert_eq!(
+            fs::canonicalize(operator.dmrun_bin().unwrap()).unwrap(),
+            fs::canonicalize(v1_dir.join("dmrun")).unwrap()
+        );
+        let art_v2 = EngineArtifact {
+            id: "v2".into(),
+            commit: "b".repeat(40),
+            version: "0.1.2".into(),
+            filename: "v2.tar.gz".into(),
+            url: "https://example.invalid/v2.tar.gz".into(),
+            sha256: v2_archive_sha,
+            size_bytes: 10,
+            dmrun_sha256: Some(v2_bin_sha),
+            includes_studio_web: false,
+        };
+        assert!(!updater.engine_needs_update(&art_v2, true));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pre_flip_shadow_boot_distinguishes_engine_regression_live_checkout_bug_and_sandbox_boundary() {
+        use crate::operator::store::CreateInstanceRequest;
+        let root = tempfile::tempdir().unwrap();
+        let data_dir = root.path().join("data");
+        let releases_dir = root.path().join("releases");
+        let active_dir = root.path().join("active");
+        let wt = root.path().join("wt");
+        for d in [&data_dir, &releases_dir, &active_dir, &wt] {
+            fs::create_dir_all(d).unwrap();
+        }
+        fs::write(wt.join("game.dme"), "// test\n").unwrap();
+        let checkout_mode = root.path().join("checkout-mode.txt");
+
+        // Running v1 supports shadow-boot and reads `checkout-mode.txt` to simulate
+        // whether the live checkout currently has a pre-existing DM runtime error.
+        let v1_dir = releases_dir.join("v1");
+        fs::create_dir_all(v1_dir.join("web")).unwrap();
+        let v1_script = format!(
+            "#!/bin/sh\nif [ \"$1\" = \"--help\" ]; then echo 'usage: dmrun shadow-boot'; exit 0; fi\nif [ \"$1\" = \"prewarm\" ]; then exit 0; fi\nif [ \"$1\" = \"shadow-boot\" ]; then\n  mode=$(cat '{}' 2>/dev/null || echo ok)\n  if [ \"$mode\" = \"broken_checkout\" ]; then\n    echo '[shadow-boot] FAIL runtime_errors=1 save_warnings=0: duplicate i18n key' >&2\n    exit 1\n  fi\n  echo '[shadow-boot] PASS elapsed_ms=5 ticks=2 runtime_errors=0 save_warnings=0' >&2\n  exit 0\nfi\nexit 0\n",
+            checkout_mode.display()
+        );
+        fs::write(v1_dir.join("dmrun"), v1_script).unwrap();
+        ensure_executable_mode(&v1_dir.join("dmrun")).unwrap();
+        fs::write(v1_dir.join("web/index.html"), b"<html>v1</html>").unwrap();
+        fs::write(v1_dir.join("web/app.js"), b"console.log(1);").unwrap();
+
+        let game_link = active_dir.join("game-active");
+        let studio_link = active_dir.join("studio-active");
+        atomic_write_symlink(&game_link, &v1_dir).unwrap();
+        atomic_write_symlink(&studio_link, &v1_dir).unwrap();
+
+        // Candidate A: real engine regression (fails shadow-boot even when checkout is ok).
+        let v2_reg_script = b"#!/bin/sh\nif [ \"$1\" = \"--help\" ]; then echo 'usage: dmrun shadow-boot'; exit 0; fi\nif [ \"$1\" = \"prewarm\" ]; then exit 0; fi\nif [ \"$1\" = \"shadow-boot\" ]; then\n  echo '[shadow-boot] FAIL runtime_errors=1 save_warnings=0: engine vm bug' >&2\n  exit 1\nfi\nexit 0\n";
+        let (_e1, v2_reg_tar, v2_reg_sha) = build_targz(&[
+            ("dmrun", v2_reg_script, 0o755, b'0'),
+            ("web/index.html", b"<html>v2</html>", 0o644, b'0'),
+            ("web/app.js", b"console.log(2);", 0o644, b'0'),
+        ]);
+        let v2_reg_bytes = fs::read(&v2_reg_tar).unwrap();
+
+        // Candidate B: good engine that reproduces broken_checkout when live checkout is broken,
+        // and passes once live checkout is fixed (or hits sandbox boundary exit 2).
+        let v3_good_script = format!(
+            "#!/bin/sh\nif [ \"$1\" = \"--help\" ]; then echo 'usage: dmrun shadow-boot'; exit 0; fi\nif [ \"$1\" = \"prewarm\" ]; then exit 0; fi\nif [ \"$1\" = \"shadow-boot\" ]; then\n  mode=$(cat '{}' 2>/dev/null || echo ok)\n  if [ \"$mode\" = \"broken_checkout\" ]; then\n    echo '[shadow-boot] FAIL runtime_errors=1 save_warnings=0: duplicate i18n key' >&2\n    exit 1\n  fi\n  if [ \"$mode\" = \"sandbox_boundary\" ]; then\n    echo '[shadow-boot] SKIPPED sandbox_boundary=rust_g:sql_write:INSERT runtime_errors=0 save_warnings=0' >&2\n    exit 2\n  fi\n  echo '[shadow-boot] PASS elapsed_ms=4 ticks=2 runtime_errors=0 save_warnings=0' >&2\n  exit 0\nfi\nexit 0\n",
+            checkout_mode.display()
+        );
+        let (_e2, v3_tar, v3_sha) = build_targz(&[
+            ("dmrun", v3_good_script.as_bytes(), 0o755, b'0'),
+            ("web/index.html", b"<html>v3</html>", 0o644, b'0'),
+            ("web/app.js", b"console.log(3);", 0o644, b'0'),
+        ]);
+        let v3_bytes = fs::read(&v3_tar).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tiny_http::Server::from_listener(listener, None).unwrap();
+        let current_manifest = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let make_manifest = |id: &str, commit: &str, url_path: &str, sha: &str, size: usize| {
+            serde_json::to_vec(&json!({
+                "schema_version": 1,
+                "channel": "main",
+                "published_at": "2026-12-30T00:00:00Z",
+                "commit": commit,
+                "short_commit": &commit[..7],
+                "version": format!("0.1.{id}"),
+                "components": {
+                    "engine": {
+                        "linux-x86_64": {
+                            "id": id,
+                            "commit": commit,
+                            "version": format!("0.1.{id}"),
+                            "filename": format!("{id}.tar.gz"),
+                            "url": format!("http://{addr}{url_path}"),
+                            "sha256": sha,
+                            "size_bytes": size,
+                            "includes_studio_web": true
+                        }
+                    }
+                }
+            }))
+            .unwrap()
+        };
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_t = Arc::clone(&stop);
+        let manifest_t = Arc::clone(&current_manifest);
+        let v2_dl = v2_reg_bytes.clone();
+        let v3_dl = v3_bytes.clone();
+        let v3_hits = Arc::new(AtomicUsize::new(0));
+        let v3_hits_t = Arc::clone(&v3_hits);
+        let srv_thread = thread::spawn(move || {
+            while !stop_t.load(Ordering::Relaxed) {
+                let Ok(Some(req)) = srv.recv_timeout(Duration::from_millis(40)) else {
+                    continue;
+                };
+                match req.url() {
+                    "/manifest.json" => {
+                        let data = manifest_t.lock().unwrap().clone();
+                        let _ = req.respond(tiny_http::Response::from_data(data));
+                    }
+                    "/v2.tar.gz" => {
+                        let _ = req.respond(tiny_http::Response::from_data(v2_dl.clone()));
+                    }
+                    "/v3.tar.gz" => {
+                        v3_hits_t.fetch_add(1, Ordering::Relaxed);
+                        let _ = req.respond(tiny_http::Response::from_data(v3_dl.clone()));
+                    }
+                    _ => {
+                        let _ = req.respond(tiny_http::Response::empty(404));
+                    }
+                }
+            }
+        });
+
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let operator = OperatorManager::new(
+            data_dir.clone(),
+            Some(game_link.join("dmrun")),
+            Arc::clone(&shutdown),
+            false,
+        )
+        .unwrap();
+        operator
+            .store
+            .create(CreateInstanceRequest {
+                id: Some("prod".into()),
+                name: "Prod".into(),
+                worktree_dir: Some(wt.to_string_lossy().into_owned()),
+                dme_path: Some("game.dme".into()),
+                http_port: Some(18392),
+                auto_start: Some(true),
+                ..Default::default()
+            })
+            .unwrap();
+        operator
+            .store
+            .mutate_record("prod", false, |r| {
+                r.runtime.git_commit = Some("c111111111111111111111111111111111111111".into());
+            })
+            .unwrap();
+        operator
+            .supervisor
+            .register_test_running_with_binary("prod", &wt, &v1_dir.join("dmrun"));
+
+        let updater = PlatformUpdater::new(
+            PlatformUpdateConfig {
+                channel: UpdateChannel::Main,
+                manifest_urls: vec![format!("http://{addr}/manifest.json")],
+                releases_dir: Some(releases_dir),
+                game_active_link: Some(game_link.clone()),
+                studio_active_link: Some(studio_link.clone()),
+                platform_override: Some("linux-x86_64".into()),
+                ..Default::default()
+            },
+            data_dir,
+            Arc::clone(&operator),
+            Arc::new(SelfUpdater::new(crate::self_update::SelfUpdateConfig::default())),
+            Arc::clone(&shutdown),
+            false,
+        );
+
+        // Case A: real engine regression -> rejected, links untouched, AND permanently blacklisted.
+        fs::write(&checkout_mode, "ok").unwrap();
+        *current_manifest.lock().unwrap() =
+            make_manifest("v2-reg", &"2".repeat(40), "/v2.tar.gz", &v2_reg_sha, v2_reg_bytes.len());
+        let res_a = updater
+            .run_check_and_maybe_apply(true, ApplyTarget::Engine, false)
+            .unwrap();
+        assert!(!res_a.ok && !res_a.engine_updated);
+        assert_eq!(fs::canonicalize(&game_link).unwrap(), fs::canonicalize(&v1_dir).unwrap());
+        assert_eq!(
+            updater.status_json()["targets"]["engine"]["failed_sha256"].as_str(),
+            Some(v2_reg_sha.as_str())
+        );
+
+        // Case B: live checkout itself has a pre-existing DM runtime error on BOTH v1 and v3 ->
+        // deferred WITHOUT flipping links and WITHOUT blacklisting v3!
+        fs::write(&checkout_mode, "broken_checkout").unwrap();
+        *current_manifest.lock().unwrap() =
+            make_manifest("v3-good", &"3".repeat(40), "/v3.tar.gz", &v3_sha, v3_bytes.len());
+        let res_b1 = updater
+            .run_check_and_maybe_apply(true, ApplyTarget::Engine, false)
+            .unwrap();
+        assert!(!res_b1.ok && !res_b1.engine_updated);
+        assert_eq!(fs::canonicalize(&game_link).unwrap(), fs::canonicalize(&v1_dir).unwrap());
+        assert_ne!(
+            updater.status_json()["targets"]["engine"]["failed_sha256"].as_str(),
+            Some(v3_sha.as_str()),
+            "innocent v3 must NOT be blacklisted when live checkout fails on both v1 and v3"
+        );
+        assert_eq!(v3_hits.load(Ordering::Relaxed), 1);
+
+        // While live checkout commit is unchanged, automatic poll skips re-downloading v3.
+        let res_b2 = updater
+            .run_check_and_maybe_apply(true, ApplyTarget::Engine, false)
+            .unwrap();
+        assert!(res_b2.ok && !res_b2.engine_updated);
+        assert_eq!(v3_hits.load(Ordering::Relaxed), 1);
+
+        // Case C: developer fixes live checkout (commit advances) and world hits sandbox boundary (exit 2) ->
+        // automatically retries v3, passes gate cleanly, and flips links!
+        fs::write(&checkout_mode, "sandbox_boundary").unwrap();
+        operator
+            .store
+            .mutate_record("prod", false, |r| {
+                r.runtime.git_commit = Some("c222222222222222222222222222222222222222".into());
+            })
+            .unwrap();
+        let res_c = updater
+            .run_check_and_maybe_apply(true, ApplyTarget::Engine, false)
+            .unwrap();
+        assert!(res_c.ok && res_c.engine_updated, "expected v3 to apply after checkout fix: {res_c:?}");
+        assert_ne!(fs::canonicalize(&game_link).unwrap(), fs::canonicalize(&v1_dir).unwrap());
+        assert_eq!(v3_hits.load(Ordering::Relaxed), 2);
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = srv_thread.join();
     }
 }

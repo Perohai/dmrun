@@ -194,10 +194,36 @@ without the echo cannot authorize a retry.
   upgrades (`checkout` unchanged), rollback confirmation still requires
   matching identity, readiness, advancing ticks and zero `save_warnings`,
   but tolerates pre-existing non-fatal DM `runtime_errors` in the unchanged
-  checkout so a live game bug cannot strand the server offline. Ephemeral
-  scratch directories (`tmp/`) and DMRun-internal cache/auth/ban/trace files
+  checkout so a live game bug cannot strand the server offline. When an
+  engine-only rollback succeeds cleanly with zero `runtime_errors` on the
+  restored previous engine, Studio reverts the active engine link back to
+  that working release and blacklists the regressed candidate SHA so later
+  restarts do not relaunch it. Release pruning protects every live running
+  instance's binary directory (with `last_known_good_engine` fallback if a
+  pinned executable disappears), post-stop port/lease checks retry across
+  brief teardown windows, and ephemeral scratch directories (`tmp/`),
+  `runtime_generated` paths, and DMRun-internal cache/auth/ban/trace files
   are excluded from the held-startup storage diff while real game savefiles
   and databases remain strictly guarded.
+
+## Pre-flip engine shadow-boot gate
+
+Before flipping active engine links or arming a round-end drain for an
+automated platform engine update, Studio runs both `dmrun prewarm` and
+`dmrun shadow-boot` against eligible managed instances (when the staged
+engine advertises `shadow-boot` and `DMRUN_STUDIO_SHADOW_BOOT` is not set
+to `0`). `dmrun shadow-boot` executes `world/New()` and startup ticks
+inside a disposable Copy-on-Write filesystem overlay (`StandbyOverlay`)
+with strictly read-only SQL (no live saves, databases, ports, or hub
+connections are touched). If the staged engine crashes, panics, times out,
+or raises DM startup runtime errors that the currently running engine does
+not reproduce, Studio rejects and blacklists the release before touching
+the live world. If both current and staged engines hit DM runtime errors
+on the live checkout, Studio defers the swap without blacklisting the
+staged engine and automatically retries once the checkout revision changes.
+If a world hits an external read-only sandbox boundary with zero errors
+(exit code `2`), Studio logs the boundary and falls back to the compile
+gate plus held-startup rollback.
 
 Scheduled sync, push events and pull request events recheck the deployment
 state under the instance lock. They preserve `prepared_offline`,

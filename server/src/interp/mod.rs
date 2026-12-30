@@ -3089,6 +3089,7 @@ pub struct Vm {
     res_cache: HashMap<&'static str, ResourceName>,
     pub(crate) compiled_resources: Option<std::sync::Arc<resources::CompiledResources>>,
     pub(crate) standby_mode:bool,
+    pub(crate) shadow_boot_errors: Option<std::sync::Arc<std::sync::Mutex<Vec<String>>>>,
     pub(crate) finishing_world: bool,
     file_refs: std::cell::RefCell<RefInterner<ResourceName>>,
     pub(crate) resource_refs: std::cell::RefCell<RefInterner<ResourceName>>,
