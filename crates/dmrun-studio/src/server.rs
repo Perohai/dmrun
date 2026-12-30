@@ -169,6 +169,35 @@ impl RunningServer {
             0
         }
     }
+
+    /// Re-verify live child handoff readiness BEFORE stopping the HTTP listener
+    /// for any non-forced self-replacement. If any running managed child cannot
+    /// be handed off right now, cancels the restart request and leaves Studio
+    /// (and all live players) completely uninterrupted.
+    pub(crate) fn try_stop_for_self_replace(&mut self) -> Result<usize, String> {
+        if self.stopped {
+            return Ok(0);
+        }
+        if !self.self_updater.restart_forced() && self.operator.managed_child_count() > 0 {
+            if !self.self_updater.preserve_children_enabled() {
+                self.self_updater.cancel_restart_request(false);
+                return Err(
+                    "running managed instance(s) cannot be preserved while child preservation is disabled"
+                        .to_string(),
+                );
+            }
+            if let Err(err) = self.operator.verify_managed_children_handoff_ready() {
+                self.self_updater.cancel_restart_request(true);
+                return Err(err);
+            }
+        }
+        let reason = self
+            .self_updater
+            .restart_reason()
+            .unwrap_or_else(|| "auto".to_string());
+        eprintln!("[studio] stopping listener for self-replacement (reason={reason})...");
+        Ok(self.stop_for_self_replace())
+    }
 }
 
 impl Drop for RunningServer {
@@ -3513,5 +3542,76 @@ mod tests {
         // Non-existent directory is rejected
         let missing = tmp.path().join("does_not_exist");
         assert!(resolve_workspace_target(missing.to_str().unwrap()).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn try_stop_for_self_replace_aborts_before_stopping_listener_when_child_not_handoff_ready() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("studio-data");
+        let worktree = dir.path().join("world");
+        fs::create_dir_all(&worktree).unwrap();
+        fs::write(worktree.join("game.dme"), "// dme\n").unwrap();
+
+        let cfg = StudioConfig {
+            http_port: 0,
+            data_dir,
+            workspace_root: worktree.clone(),
+            no_auth: true,
+            self_update: crate::self_update::SelfUpdateConfig {
+                preserve_children_on_restart: Some(true),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut srv = start_server(cfg, false).unwrap();
+        srv.operator
+            .store
+            .create(crate::operator::store::CreateInstanceRequest {
+                id: Some("live".into()),
+                name: "Live".into(),
+                worktree_dir: Some(worktree.display().to_string()),
+                dme_path: Some("game.dme".into()),
+                http_port: Some(18499),
+                ..Default::default()
+            })
+            .unwrap();
+        // Register a running managed child that has NO control socket handoff runtime.
+        srv.operator.supervisor.register_test_running("live", &worktree);
+
+        // Simulate a non-forced self-replace having been armed earlier.
+        srv.self_updater.trigger_round_swap_handoff();
+        assert!(srv.restart_requested());
+
+        // `try_stop_for_self_replace` MUST abort BEFORE stopping the HTTP listener or child!
+        let err = srv
+            .try_stop_for_self_replace()
+            .expect_err("non-forced self-replace must abort when live child is not handoff-ready");
+        assert!(
+            err.contains("no Unix control socket") || err.contains("no longer running"),
+            "unexpected deferral reason: {err}"
+        );
+        assert!(
+            !srv.restart_requested(),
+            "aborted self-replace must clear restart_requested so Studio keeps serving"
+        );
+        assert!(!srv.stopped, "HTTP listener must remain alive");
+        assert!(
+            srv.operator.is_running("live"),
+            "running child must NOT be stopped when self-replace aborts"
+        );
+
+        // Verify the HTTP listener is genuinely still serving requests!
+        let agent = ureq::AgentBuilder::new()
+            .try_proxy_from_env(false)
+            .timeout(Duration::from_secs(2))
+            .build();
+        let resp = agent
+            .get(&format!("http://{}/api/v1/studio/info", srv.addr()))
+            .call()
+            .expect("Studio HTTP listener must still respond after aborted self-replace");
+        assert_eq!(resp.status(), 200);
+
+        srv.stop();
     }
 }

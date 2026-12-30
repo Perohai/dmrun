@@ -198,19 +198,33 @@ pub fn run(config: StudioConfig) -> anyhow::Result<()> {
     } else {
         eprintln!("[studio] auth mode: --no-auth (strict loopback only)");
     }
-    while !dmrun_core::shutdown::requested() && !handle.restart_requested() {
-        std::thread::sleep(std::time::Duration::from_millis(150));
-    }
-    if handle.restart_requested() && !dmrun_core::shutdown::requested() {
-        let reason = handle.restart_reason().unwrap_or_else(|| "auto".to_string());
-        let exit_code = handle.reboot_exit_code();
-        let target_exe = handle.target_exe().map(Path::to_path_buf);
-        eprintln!("[studio] stopping listener for self-replacement (reason={reason})...");
-        let preserved = handle.stop_for_self_replace();
-        if preserved > 0 {
-            eprintln!("[studio] preserved {preserved} live managed instance(s) for re-adoption");
+    loop {
+        while !dmrun_core::shutdown::requested() && !handle.restart_requested() {
+            std::thread::sleep(std::time::Duration::from_millis(150));
         }
-        self_update::execute_self_replace(exit_code, target_exe.as_deref(), &reason);
+        if dmrun_core::shutdown::requested() {
+            break;
+        }
+        if handle.restart_requested() {
+            let reason = handle.restart_reason().unwrap_or_else(|| "auto".to_string());
+            let exit_code = handle.reboot_exit_code();
+            let target_exe = handle.target_exe().map(Path::to_path_buf);
+            match handle.try_stop_for_self_replace() {
+                Ok(preserved) => {
+                    if preserved > 0 {
+                        eprintln!(
+                            "[studio] preserved {preserved} live managed instance(s) for re-adoption"
+                        );
+                    }
+                    self_update::execute_self_replace(exit_code, target_exe.as_deref(), &reason);
+                }
+                Err(err) => {
+                    eprintln!(
+                        "[studio] aborted self-replacement (reason={reason}) to avoid disrupting running instance(s): {err}"
+                    );
+                }
+            }
+        }
     }
     eprintln!("[studio] shutting down...");
     handle.stop();

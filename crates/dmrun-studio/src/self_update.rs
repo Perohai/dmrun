@@ -163,6 +163,8 @@ pub(crate) fn resolve_target_exe(
     current_exe.filter(|p| p.exists())
 }
 
+const HANDOFF_PREFLIGHT_COOLDOWN: Duration = Duration::from_secs(15);
+
 struct WatcherState {
     last_check: Instant,
     staged_pending: bool,
@@ -170,6 +172,7 @@ struct WatcherState {
     round_swap_pending: bool,
     restart_reason: Option<String>,
     sha_cache: HashMap<BinaryFingerprint, String>,
+    last_handoff_preflight_fail: Option<Instant>,
 }
 
 pub(crate) struct SelfUpdater {
@@ -180,6 +183,7 @@ pub(crate) struct SelfUpdater {
     last_activity_secs: AtomicU64,
     active_interactive_reqs: AtomicUsize,
     restart_requested: AtomicBool,
+    restart_forced: AtomicBool,
     watcher: Mutex<WatcherState>,
 }
 
@@ -214,6 +218,7 @@ impl SelfUpdater {
             last_activity_secs: AtomicU64::new(0),
             active_interactive_reqs: AtomicUsize::new(0),
             restart_requested: AtomicBool::new(false),
+            restart_forced: AtomicBool::new(false),
             watcher: Mutex::new(WatcherState {
                 last_check: Instant::now() - Duration::from_secs(60),
                 staged_pending: false,
@@ -221,6 +226,7 @@ impl SelfUpdater {
                 round_swap_pending: false,
                 restart_reason: None,
                 sha_cache: HashMap::new(),
+                last_handoff_preflight_fail: None,
             }),
         }
     }
@@ -244,6 +250,28 @@ impl SelfUpdater {
 
     pub(crate) fn restart_requested(&self) -> bool {
         self.restart_requested.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn restart_forced(&self) -> bool {
+        self.restart_forced.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn cancel_restart_request(&self, mark_preflight_failed: bool) {
+        let mut st = self.watcher.lock().unwrap_or_else(|e| e.into_inner());
+        self.restart_requested.store(false, Ordering::Release);
+        self.restart_forced.store(false, Ordering::Release);
+        st.restart_reason = None;
+        if mark_preflight_failed {
+            st.last_handoff_preflight_fail = Some(Instant::now());
+        }
+    }
+
+    fn handoff_preflight_cooling_down(&self) -> bool {
+        self.watcher
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .last_handoff_preflight_fail
+            .is_some_and(|at| at.elapsed() < HANDOFF_PREFLIGHT_COOLDOWN)
     }
 
     pub(crate) fn restart_reason(&self) -> Option<String> {
@@ -379,7 +407,9 @@ impl SelfUpdater {
         private_tmp: bool,
     ) -> Vec<&'static str> {
         let mut reasons = Vec::new();
-        if !self.can_preserve_children_with_private_tmp(operator, private_tmp) {
+        let preserve_ready = self.can_preserve_children_with_private_tmp(operator, private_tmp)
+            && !(operator.managed_child_count() > 0 && self.handoff_preflight_cooling_down());
+        if !preserve_ready {
             if operator.managed_children_busy() {
                 reasons.push("managed_players_online");
             } else if operator.managed_child_count() > 0 {
@@ -456,6 +486,23 @@ impl SelfUpdater {
         worlds: &Worlds,
         platform_update_busy: bool,
     ) {
+        self.poll_tick_with_private_tmp(
+            operator,
+            live_mapping,
+            worlds,
+            platform_update_busy,
+            running_under_systemd_private_tmp(),
+        );
+    }
+
+    pub(crate) fn poll_tick_with_private_tmp(
+        &self,
+        operator: &OperatorManager,
+        live_mapping: &LiveMappingManager,
+        worlds: &Worlds,
+        platform_update_busy: bool,
+        private_tmp: bool,
+    ) {
         if self.restart_requested() {
             return;
         }
@@ -502,23 +549,62 @@ impl SelfUpdater {
             return;
         }
 
-        let busy = self.busy_reasons(operator, live_mapping, worlds, platform_update_busy);
+        let busy = self.busy_reasons_with_private_tmp(
+            operator,
+            live_mapping,
+            worlds,
+            platform_update_busy,
+            private_tmp,
+        );
         if !busy.is_empty() {
             return;
         }
 
-        if self.config.auto_restart_on_round_swap && swap_seen {
-            self.trigger("round_swap");
+        let want_reason = if self.config.auto_restart_on_round_swap && swap_seen {
+            Some("round_swap")
         } else if self.config.auto_restart_idle_secs > 0
             && self.idle_secs() >= self.config.auto_restart_idle_secs
         {
-            self.trigger("idle");
+            Some("idle")
+        } else {
+            None
+        };
+        let Some(reason) = want_reason else {
+            return;
+        };
+
+        // Real live preflight check before arming automatic self-replacement whenever
+        // any managed child is running: verify every running child passes ALL handoff
+        // preconditions AND answers a live control-socket ping so Studio can never
+        // fall back to stopping live players mid-round just to replace itself.
+        if operator.managed_child_count() > 0 {
+            if !self.preserve_children_enabled() {
+                return;
+            }
+            if let Err(err) =
+                operator.verify_managed_children_handoff_ready_for_private_tmp(private_tmp)
+            {
+                let mut st = self.watcher.lock().unwrap_or_else(|e| e.into_inner());
+                st.last_handoff_preflight_fail = Some(Instant::now());
+                drop(st);
+                eprintln!(
+                    "[studio] deferring self-replacement (reason={reason}): {err}"
+                );
+                return;
+            }
         }
+
+        self.trigger(reason);
     }
 
     fn trigger(&self, reason: &str) {
+        self.trigger_with_force(reason, false);
+    }
+
+    fn trigger_with_force(&self, reason: &str, force: bool) {
         let mut st = self.watcher.lock().unwrap_or_else(|e| e.into_inner());
         if !self.restart_requested.swap(true, Ordering::AcqRel) {
+            self.restart_forced.store(force, Ordering::Release);
             st.restart_reason = Some(reason.to_string());
             eprintln!("[studio] self-replacement armed (reason={reason})");
         }
@@ -533,14 +619,44 @@ impl SelfUpdater {
         platform_update_busy: bool,
     ) -> Result<(), Vec<&'static str>> {
         if !force {
+            // Allow an explicit manual retry to run a fresh live handoff probe.
+            self.watcher
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .last_handoff_preflight_fail = None;
             // Exclude the current manual restart request itself from blocking.
             let mut busy = self.busy_reasons(operator, live_mapping, worlds, platform_update_busy);
             busy.retain(|r| *r != "active_request");
             if !busy.is_empty() {
                 return Err(busy);
             }
+            if operator.managed_child_count() > 0 {
+                if !self.preserve_children_enabled() {
+                    let reason = if operator.managed_children_busy() {
+                        "managed_players_online"
+                    } else {
+                        "managed_world_running"
+                    };
+                    return Err(vec![reason]);
+                }
+                if let Err(err) = operator.verify_managed_children_handoff_ready() {
+                    self.watcher
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .last_handoff_preflight_fail = Some(Instant::now());
+                    eprintln!(
+                        "[studio] refusing non-forced manual self-replacement: {err}"
+                    );
+                    let reason = if operator.managed_children_busy() {
+                        "managed_players_online"
+                    } else {
+                        "managed_world_running"
+                    };
+                    return Err(vec![reason]);
+                }
+            }
         }
-        self.trigger("manual");
+        self.trigger_with_force("manual", force);
         Ok(())
     }
 

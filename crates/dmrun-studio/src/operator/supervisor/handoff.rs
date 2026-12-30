@@ -20,6 +20,8 @@ use super::*;
 use dmrun_core::deployment::{DEPLOY_SOCKET_AUTH_PREFIX, PROTOCOL};
 #[cfg(unix)]
 use serde::{Deserialize, Serialize};
+#[cfg(unix)]
+use std::sync::Condvar;
 
 #[cfg(unix)]
 const HANDOFF_VERSION: u32 = 1;
@@ -68,6 +70,22 @@ pub(super) struct HandoffRuntime {
     pub(super) control_socket_ready: AtomicBool,
     pub(super) isolated_tmpdir: bool,
     pub(super) private_tmp_warned: AtomicBool,
+    /// True while `spawn_adopted_monitor` is actively reading from the persistent
+    /// Unix control socket (`managed.control_sock` holds its writer clone).
+    pub(super) monitor_connected: Arc<AtomicBool>,
+    /// Incremented and notified by `spawn_adopted_monitor` whenever `"pong\n"` arrives
+    /// over the persistent control socket, so pings never open a second connection
+    /// against the child's single-threaded control socket accept loop.
+    pub(super) pong: Arc<(Mutex<u64>, Condvar)>,
+}
+
+#[cfg(unix)]
+#[derive(Clone)]
+struct PingTarget {
+    socket_path: PathBuf,
+    ticket: String,
+    monitor_connected: Arc<AtomicBool>,
+    pong: Arc<(Mutex<u64>, Condvar)>,
 }
 
 /// True when `path` is an absolute path with no `..` traversal that resides
@@ -237,13 +255,80 @@ pub(super) fn connect_authenticated(
 #[cfg(unix)]
 pub(super) fn ping_control_socket(socket_path: &Path, ticket: &str) -> anyhow::Result<()> {
     use std::io::Write;
-    let mut stream = connect_authenticated(socket_path, ticket, Duration::from_millis(800))?;
+    let mut stream = connect_authenticated(socket_path, ticket, Duration::from_millis(1500))?;
     stream.write_all(b"ping\n")?;
     stream.flush()?;
     let mut line = String::new();
     BufReader::new(&stream).take(64).read_line(&mut line)?;
     anyhow::ensure!(line == "pong\n", "unexpected control ping reply: {}", line.trim());
     Ok(())
+}
+
+/// Ping a live managed child's Unix control socket without colliding with an
+/// already-open persistent monitor connection.
+///
+/// The game server's `dmrun-deploy-sock` thread accepts one client at a time.
+/// For freshly spawned children (`control_sock == None`), this opens a short-lived
+/// authenticated ping connection. For already re-adopted children whose persistent
+/// connection is actively read by `spawn_adopted_monitor`, this writes `ping\n`
+/// on the existing `control_sock` and waits for `pong\n` via `target.pong`.
+#[cfg(unix)]
+fn ping_managed_child(managed: &ManagedChild, target: &PingTarget) -> anyhow::Result<()> {
+    use std::io::Write;
+    use std::net::Shutdown;
+
+    let write_existing = {
+        let mut sock_guard = managed.control_sock.lock().unwrap();
+        if let Some(stream) = sock_guard.as_mut() {
+            if target.monitor_connected.load(Ordering::Acquire) {
+                let (ref lock, ref _cvar) = *target.pong;
+                let before = *lock.lock().unwrap();
+                let _ = stream.set_write_timeout(Some(Duration::from_millis(800)));
+                let ok = stream.write_all(b"ping\n").is_ok() && stream.flush().is_ok();
+                if ok {
+                    Some(before)
+                } else {
+                    if let Some(stale) = sock_guard.take() {
+                        let _ = stale.shutdown(Shutdown::Both);
+                    }
+                    target.monitor_connected.store(false, Ordering::Release);
+                    target.pong.1.notify_all();
+                    None
+                }
+            } else {
+                // Close any stale unmonitored socket so the child's accept loop is free.
+                if let Some(stale) = sock_guard.take() {
+                    let _ = stale.shutdown(Shutdown::Both);
+                }
+                None
+            }
+        } else {
+            None
+        }
+    };
+
+    if let Some(before) = write_existing {
+        let (ref lock, ref cvar) = *target.pong;
+        let guard = lock.lock().unwrap();
+        let (after, _) = cvar
+            .wait_timeout_while(guard, Duration::from_millis(1500), |count| {
+                *count == before && target.monitor_connected.load(Ordering::Acquire)
+            })
+            .unwrap();
+        if *after > before {
+            return Ok(());
+        }
+        drop(after);
+        // Persistent connection timed out or dropped; shut it down so a fresh probe
+        // can succeed if the child rebound its socket (e.g. after in-place reboot).
+        if let Some(stale) = managed.control_sock.lock().unwrap().take() {
+            let _ = stale.shutdown(Shutdown::Both);
+        }
+        target.monitor_connected.store(false, Ordering::Release);
+        target.pong.1.notify_all();
+    }
+
+    ping_control_socket(&target.socket_path, &target.ticket)
 }
 
 #[cfg(unix)]
@@ -285,6 +370,7 @@ pub(super) fn send_socket_request(
     message: dmrun_core::deployment::Request,
 ) -> anyhow::Result<()> {
     use std::io::Write;
+    use std::net::Shutdown;
     let encoded = message.encode();
     {
         let mut sock_guard = managed.control_sock.lock().unwrap();
@@ -292,35 +378,51 @@ pub(super) fn send_socket_request(
             if stream.write_all(encoded.as_bytes()).is_ok() && stream.flush().is_ok() {
                 return Ok(());
             }
-            *sock_guard = None;
+            if let Some(stale) = sock_guard.take() {
+                let _ = stale.shutdown(Shutdown::Both);
+            }
         }
     }
     // Reconnect once using the generation's ticket (e.g. after an in-place world.Reboot exec).
-    let (socket_path, ticket) = {
+    let (socket_path, ticket, monitor_connected, pong) = {
         let guard = managed.handoff.lock().unwrap();
         let Some(rt) = guard.as_ref() else {
             bail!("child has exited and has no control socket");
         };
-        (rt.socket_path.clone(), rt.ticket.clone())
+        (
+            rt.socket_path.clone(),
+            rt.ticket.clone(),
+            Arc::clone(&rt.monitor_connected),
+            Arc::clone(&rt.pong),
+        )
     };
+    monitor_connected.store(false, Ordering::Release);
+    pong.1.notify_all();
     let mut stream = connect_authenticated(&socket_path, &ticket, Duration::from_secs(2))?;
-    stream.set_read_timeout(None)?;
     stream
         .write_all(encoded.as_bytes())
         .context("write deployment request to control socket")?;
     stream.flush()?;
-    *managed.control_sock.lock().unwrap() = Some(stream);
+    // Consume the acknowledgement and close this temporary connection so we never
+    // hold an unmonitored persistent client that would block `spawn_adopted_monitor`
+    // or future handoff pings on the child's single-threaded accept loop.
+    let mut ack = String::new();
+    let _ = BufReader::new(&stream).take(64).read_line(&mut ack);
     Ok(())
 }
 
 #[cfg(unix)]
 pub(super) fn send_socket_stop(managed: &ManagedChild) -> bool {
     use std::io::Write;
+    use std::net::Shutdown;
     {
         let mut sock_guard = managed.control_sock.lock().unwrap();
         if let Some(stream) = sock_guard.as_mut() {
             if stream.write_all(b"stop\n").is_ok() && stream.flush().is_ok() {
                 return true;
+            }
+            if let Some(stale) = sock_guard.take() {
+                let _ = stale.shutdown(Shutdown::Both);
             }
         }
     }
@@ -415,6 +517,8 @@ fn spawn_adopted_monitor(
     managed: Arc<ManagedChild>,
     hub_watch: Arc<LogHub>,
     initial_stream: std::os::unix::net::UnixStream,
+    monitor_connected: Arc<AtomicBool>,
+    pong: Arc<(Mutex<u64>, Condvar)>,
 ) {
     let pid = managed.pid;
     let _ = thread::Builder::new()
@@ -429,18 +533,26 @@ fn spawn_adopted_monitor(
                     match reader.by_ref().take(256).read_line(&mut line) {
                         Ok(0) | Err(_) => break,
                         Ok(_) => {
-                            if let Some((_epoch, plan)) = parse_drained_event(&line) {
+                            if line == "pong\n" {
+                                let (ref lock, ref cvar) = *pong;
+                                let mut count = lock.lock().unwrap();
+                                *count = count.wrapping_add(1);
+                                cvar.notify_all();
+                            } else if let Some((_epoch, plan)) = parse_drained_event(&line) {
                                 drained_plan = Some(plan);
                             }
                         }
                     }
                 }
+                monitor_connected.store(false, Ordering::Release);
+                pong.1.notify_all();
                 if managed.exited.load(Ordering::Acquire)
                     || managed.stop_requested.load(Ordering::Acquire)
                     || sup.shutdown.load(Ordering::Acquire)
                 {
                     return;
                 }
+                *managed.control_sock.lock().unwrap() = None;
                 if drained_plan.is_some() {
                     // Server authoritatively reported DRAINED right before exit(75).
                     // Wait for PID exit so port & world lease have cleared.
@@ -485,6 +597,7 @@ fn spawn_adopted_monitor(
                         let _ = new_stream.set_read_timeout(None);
                         if let Ok(writer) = new_stream.try_clone() {
                             *managed.control_sock.lock().unwrap() = Some(writer);
+                            monitor_connected.store(true, Ordering::Release);
                             reconnected = Some(new_stream);
                             break;
                         }
@@ -510,6 +623,8 @@ fn spawn_adopted_monitor(
                 }
             };
 
+            monitor_connected.store(false, Ordering::Release);
+            pong.1.notify_all();
             managed.exited.store(true, Ordering::Release);
             *managed.control_sock.lock().unwrap() = None;
             if let Some(rt) = managed.handoff.lock().unwrap().as_ref() {
@@ -520,9 +635,136 @@ fn spawn_adopted_monitor(
 }
 
 impl Supervisor {
+    /// Single-source-of-truth check of all static preconditions required to hand
+    /// off `managed` across a zero-downtime Studio self-replacement.
+    #[cfg(unix)]
+    fn check_child_handoff_eligible(
+        &self,
+        id: &str,
+        managed: &ManagedChild,
+        private_tmp: bool,
+        emit_private_tmp_warning: bool,
+    ) -> Result<(Option<HandoffPlan>, PingTarget, bool), String> {
+        if !managed.accepted.load(Ordering::Acquire) {
+            return Err(format!("instance '{id}' is still verifying startup"));
+        }
+        if !managed.is_alive() {
+            return Err(format!("instance '{id}' is no longer running"));
+        }
+        let Some(rec) = self.store.get(id) else {
+            return Err(format!("instance '{id}' record missing"));
+        };
+        let phase = rec.runtime.deployment.phase.as_str();
+        if matches!(
+            phase,
+            "draining" | "verifying" | "opening" | "switching" | "recovering"
+        ) {
+            return Err(format!(
+                "instance '{id}' is mid-cutover (deployment phase '{phase}')"
+            ));
+        }
+        // Allow a waiting round-end / idle deployment plan to be carried across
+        // Studio hot-restart, while blocking active drains or mismatched state.
+        let pending_plan = {
+            let plan_guard = managed.plan.lock().unwrap();
+            match plan_guard.as_ref() {
+                None => {
+                    if rec.runtime.pending_deploy {
+                        return Err(format!(
+                            "instance '{id}' has pending_deploy without a handoffable plan"
+                        ));
+                    }
+                    None
+                }
+                Some(plan) => {
+                    if !plan.can_handoff_while_waiting() {
+                        return Err(format!(
+                            "instance '{id}' already dispatched an active deployment drain"
+                        ));
+                    }
+                    if phase != "waiting" || !rec.runtime.pending_deploy {
+                        return Err(format!(
+                            "instance '{id}' plan state is not waiting (phase='{phase}', pending_deploy={})",
+                            rec.runtime.pending_deploy
+                        ));
+                    }
+                    Some(HandoffPlan {
+                        id: plan.id,
+                        binary_path: plan.binary.path.clone(),
+                        binary_sha256: plan.binary.sha256.clone(),
+                        checkout: plan.checkout.clone(),
+                        live: plan.live.clone(),
+                        round_end_armed: plan.round_end_armed,
+                    })
+                }
+            }
+        };
+
+        let mut warn_msg = None;
+        let target_res = {
+            let guard = managed.handoff.lock().unwrap();
+            match guard.as_ref() {
+                None => Err(format!(
+                    "instance '{id}' (pid={}) has no Unix control socket handoff runtime",
+                    managed.pid
+                )),
+                Some(rt) => {
+                    if !rt.control_socket_ready.load(Ordering::Acquire) {
+                        Err(format!(
+                            "instance '{id}' (pid={}) control socket is not yet confirmed ready",
+                            managed.pid
+                        ))
+                    } else if !rt.socket_path.exists() {
+                        Err(format!(
+                            "instance '{id}' (pid={}) control socket {} does not exist",
+                            managed.pid,
+                            rt.socket_path.display()
+                        ))
+                    } else {
+                        let isolated_tmpdir =
+                            child_has_isolated_tmpdir(managed.pid, rt.isolated_tmpdir);
+                        if private_tmp && !isolated_tmpdir {
+                            if emit_private_tmp_warning
+                                && !rt.private_tmp_warned.swap(true, Ordering::AcqRel)
+                            {
+                                warn_msg = Some(format!(
+                                    "deferring zero-downtime Studio handoff for '{id}' (pid={}): Studio is running under systemd PrivateTmp=true while this child was started without an isolated TMPDIR outside /tmp; waiting for round end so child /tmp is not stranded",
+                                    managed.pid
+                                ));
+                            }
+                            Err(format!(
+                                "instance '{id}' (pid={}) lacks isolated TMPDIR outside /tmp under systemd PrivateTmp=true",
+                                managed.pid
+                            ))
+                        } else {
+                            Ok((
+                                PingTarget {
+                                    socket_path: rt.socket_path.clone(),
+                                    ticket: rt.ticket.clone(),
+                                    monitor_connected: Arc::clone(&rt.monitor_connected),
+                                    pong: Arc::clone(&rt.pong),
+                                },
+                                isolated_tmpdir,
+                            ))
+                        }
+                    }
+                }
+            }
+        };
+        if let Some(msg) = warn_msg {
+            eprintln!("[studio] {msg}");
+            self.push_studio_log(id, msg);
+        }
+        let (target, isolated_tmpdir) = target_res?;
+        if self.store.handoff_path(id).is_err() {
+            return Err(format!("instance '{id}' handoff manifest path unavailable"));
+        }
+        Ok((pending_plan, target, isolated_tmpdir))
+    }
+
     /// True when every currently running managed child supports zero-downtime
-    /// Unix socket handoff across Studio self-replacement (accepted, not in a
-    /// pending deploy, verified `control_socket: true`, and isolated `TMPDIR`
+    /// Unix socket handoff across Studio self-replacement (accepted, not
+    /// mid-cutover, verified `control_socket: true`, and isolated `TMPDIR`
     /// whenever Studio runs under systemd `PrivateTmp=true`).
     pub fn all_managed_children_handoff_ready(&self) -> bool {
         self.all_managed_children_handoff_ready_for_private_tmp(
@@ -549,56 +791,65 @@ impl Supervisor {
                 return true;
             }
             for (id, managed) in entries {
-                if !managed.accepted.load(Ordering::Acquire) || !managed.is_alive() {
-                    return false;
-                }
-                let Some(rec) = self.store.get(&id) else {
-                    return false;
-                };
-                // Allow a waiting round-end / idle deployment plan to be carried
-                // across Studio hot-restart, while still blocking active draining,
-                // switching, verifying, or opening transitions.
-                let plan_guard = managed.plan.lock().unwrap();
-                match plan_guard.as_ref() {
-                    None => {
-                        if rec.runtime.pending_deploy {
-                            return false;
-                        }
-                    }
-                    Some(plan) => {
-                        if !plan.can_handoff_while_waiting()
-                            || rec.runtime.deployment.phase != "waiting"
-                        {
-                            return false;
-                        }
-                    }
-                }
-                drop(plan_guard);
-                let mut warn_msg = None;
-                let ready = managed.handoff.lock().unwrap().as_ref().is_some_and(|rt| {
-                    if !rt.control_socket_ready.load(Ordering::Acquire) || !rt.socket_path.exists() {
-                        return false;
-                    }
-                    if private_tmp && !child_has_isolated_tmpdir(managed.pid, rt.isolated_tmpdir) {
-                        if !rt.private_tmp_warned.swap(true, Ordering::AcqRel) {
-                            warn_msg = Some(format!(
-                                "deferring zero-downtime Studio handoff for '{id}' (pid={}): Studio is running under systemd PrivateTmp=true while this child was started without an isolated TMPDIR outside /tmp; waiting for round end so child /tmp is not stranded",
-                                managed.pid
-                            ));
-                        }
-                        return false;
-                    }
-                    true
-                });
-                if let Some(msg) = warn_msg {
-                    eprintln!("[studio] {msg}");
-                    self.push_studio_log(&id, msg);
-                }
-                if !ready {
+                if self
+                    .check_child_handoff_eligible(&id, &managed, private_tmp, true)
+                    .is_err()
+                {
                     return false;
                 }
             }
             true
+        }
+    }
+
+    /// Active preflight check run right before arming or executing automatic
+    /// Studio self-replacement: verifies EVERY running managed child satisfies
+    /// all `try_handoff_locked` preconditions AND responds live to a control
+    /// socket `ping` (without racing an in-progress deployment lock).
+    pub fn verify_managed_children_handoff_ready(&self) -> Result<(), String> {
+        self.verify_managed_children_handoff_ready_for_private_tmp(
+            crate::self_update::running_under_systemd_private_tmp(),
+        )
+    }
+
+    pub fn verify_managed_children_handoff_ready_for_private_tmp(
+        &self,
+        private_tmp: bool,
+    ) -> Result<(), String> {
+        #[cfg(not(unix))]
+        {
+            let _ = private_tmp;
+            if self.managed_child_count() > 0 {
+                return Err("zero-downtime child handoff is only supported on Unix".into());
+            }
+            return Ok(());
+        }
+        #[cfg(unix)]
+        {
+            let ids: Vec<String> = self.processes.lock().unwrap().keys().cloned().collect();
+            if ids.is_empty() {
+                return Ok(());
+            }
+            for id in ids {
+                let lock = self.deployment_lock(&id);
+                let Ok(_guard) = lock.try_lock() else {
+                    return Err(format!(
+                        "instance '{id}' has an active deployment operation"
+                    ));
+                };
+                let Some(managed) = self.processes.lock().unwrap().get(&id).cloned() else {
+                    continue;
+                };
+                let (_, target, _) =
+                    self.check_child_handoff_eligible(&id, &managed, private_tmp, true)?;
+                if let Err(err) = ping_managed_child(&managed, &target) {
+                    return Err(format!(
+                        "instance '{id}' (pid={}) failed live handoff ping: {err:#}",
+                        managed.pid
+                    ));
+                }
+            }
+            Ok(())
         }
     }
 
@@ -634,63 +885,39 @@ impl Supervisor {
         let Some(managed) = managed else {
             return false;
         };
-        if !managed.accepted.load(Ordering::Acquire) || !managed.is_alive() {
+        let private_tmp = crate::self_update::running_under_systemd_private_tmp();
+        let (pending_plan, target, isolated_tmpdir) =
+            match self.check_child_handoff_eligible(id, &managed, private_tmp, false) {
+                Ok(ok) => ok,
+                Err(reason) => {
+                    let msg = format!(
+                        "skipping zero-downtime live handoff for '{id}' (pid={}): {reason}; falling back to graceful stop",
+                        managed.pid
+                    );
+                    eprintln!("[studio] {msg}");
+                    self.push_studio_log(id, msg);
+                    return false;
+                }
+            };
+
+        let mut ping_res = ping_managed_child(&managed, &target);
+        if ping_res.is_err() {
+            thread::sleep(Duration::from_millis(100));
+            ping_res = ping_managed_child(&managed, &target);
+        }
+        if let Err(err) = ping_res {
+            self.push_studio_log(
+                id,
+                format!("live handoff ping failed; falling back to graceful stop: {err:#}"),
+            );
             return false;
         }
-        let Some(rec) = self.store.get(id) else {
-            return false;
-        };
-        let pending_plan = {
-            let guard = managed.plan.lock().unwrap();
-            match guard.as_ref() {
-                None => {
-                    if rec.runtime.pending_deploy {
-                        return false;
-                    }
-                    None
-                }
-                Some(plan) => {
-                    if !plan.can_handoff_while_waiting()
-                        || rec.runtime.deployment.phase != "waiting"
-                    {
-                        return false;
-                    }
-                    Some(HandoffPlan {
-                        id: plan.id,
-                        binary_path: plan.binary.path.clone(),
-                        binary_sha256: plan.binary.sha256.clone(),
-                        checkout: plan.checkout.clone(),
-                        live: plan.live.clone(),
-                        round_end_armed: plan.round_end_armed,
-                    })
-                }
-            }
-        };
+
         let manifest = {
             let guard = managed.handoff.lock().unwrap();
             let Some(rt) = guard.as_ref() else {
                 return false;
             };
-            if !rt.control_socket_ready.load(Ordering::Acquire) || !rt.socket_path.exists() {
-                return false;
-            }
-            let isolated_tmpdir = child_has_isolated_tmpdir(managed.pid, rt.isolated_tmpdir);
-            if crate::self_update::running_under_systemd_private_tmp() && !isolated_tmpdir {
-                let msg = format!(
-                    "skipping zero-downtime live handoff for '{id}' (pid={}) under systemd PrivateTmp=true because child lacks an isolated TMPDIR outside /tmp; falling back to graceful stop",
-                    managed.pid
-                );
-                eprintln!("[studio] {msg}");
-                self.push_studio_log(id, msg);
-                return false;
-            }
-            if let Err(err) = ping_control_socket(&rt.socket_path, &rt.ticket) {
-                self.push_studio_log(
-                    id,
-                    format!("live handoff ping failed; falling back to graceful stop: {err:#}"),
-                );
-                return false;
-            }
             HandoffManifest {
                 version: HANDOFF_VERSION,
                 instance_id: id.to_string(),
@@ -722,14 +949,20 @@ impl Supervisor {
         // Detach cleanly WITHOUT signalling or killing the live game process:
         // 1. Mark stop_requested & exited so our local monitor/tailer threads exit
         //    without mutating Store or removing the socket/workspace.
-        // 2. Remove from `self.processes` and drop our Rust `Child` handle &
-        //    control stream (dropping `std::process::Child` on Unix does NOT kill it!).
+        // 2. Remove from `self.processes`, shut down & drop our control socket so
+        //    both `spawn_adopted_monitor` and the child's single-threaded control
+        //    socket accept loop unblock immediately for the replacement Studio,
+        //    and drop our Rust `Child` handle (dropping `Child` on Unix does NOT kill it!).
         // 3. Drop our `Arc<WorkspaceLock>` whose `passed == true` closes our fds
         //    without `flock(LOCK_UN)`, leaving the live child holding the flock!
         managed.stop_requested.store(true, Ordering::Release);
         managed.exited.store(true, Ordering::Release);
+        target.monitor_connected.store(false, Ordering::Release);
+        target.pong.1.notify_all();
         self.processes.lock().unwrap().remove(id);
-        *managed.control_sock.lock().unwrap() = None;
+        if let Some(stream) = managed.control_sock.lock().unwrap().take() {
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+        }
         let _detached_child = managed.child.lock().unwrap().take();
         let _detached_ws = managed.workspace.lock().unwrap().take();
         eprintln!(
@@ -798,8 +1031,24 @@ impl Supervisor {
                                     .deployment
                                     .transition("interrupted", Some("world_lease_held"));
                             });
+                        } else if rec.runtime.deployment.phase == "waiting" {
+                            // The handed-off child already exited cleanly (`.world.lock`
+                            // is free) while only `waiting` for idle/round end — never
+                            // mid-cutover. Clear the stale waiting plan so `auto_start`
+                            // can boot cleanly on the active binary.
+                            let _ = self.store.mutate_record(&id, true, |r| {
+                                r.runtime.pending_deploy = false;
+                                r.runtime.deployment.plan = None;
+                                r.runtime.deployment.candidate_sha256 = None;
+                                r.runtime.deployment.candidate_commit = None;
+                                r.runtime.deployment.base_commit = None;
+                                r.runtime.deployment.transition("cancelled", None);
+                            });
                         } else if rec.runtime.pending_deploy
-                            || rec.runtime.deployment.phase == "waiting"
+                            || matches!(
+                                rec.runtime.deployment.phase.as_str(),
+                                "draining" | "verifying" | "opening" | "switching" | "recovering"
+                            )
                         {
                             let _ = self.store.mutate_record(&id, true, |r| {
                                 r.runtime.pending_deploy = false;
@@ -902,6 +1151,8 @@ impl Supervisor {
         let exited = Arc::new(AtomicBool::new(false));
         let stdout_offset = Arc::new(AtomicU64::new(manifest.stdout_offset));
         let stderr_offset = Arc::new(AtomicU64::new(manifest.stderr_offset));
+        let monitor_connected = Arc::new(AtomicBool::new(true));
+        let pong = Arc::new((Mutex::new(0u64), Condvar::new()));
 
         let managed = Arc::new(ManagedChild {
             generation,
@@ -927,6 +1178,8 @@ impl Supervisor {
                 control_socket_ready: AtomicBool::new(true),
                 isolated_tmpdir: child_has_isolated_tmpdir(manifest.pid, manifest.isolated_tmpdir),
                 private_tmp_warned: AtomicBool::new(false),
+                monitor_connected: Arc::clone(&monitor_connected),
+                pong: Arc::clone(&pong),
             })),
             control_sock: Mutex::new(Some(stream)),
         });
@@ -937,7 +1190,9 @@ impl Supervisor {
             .insert(id.clone(), Arc::clone(&managed));
 
         let tele = poll_instance_telemetry(&agent, &base, Some(manifest.pid));
-        self.store.mutate_record(id, false, |r| {
+        let persist_deployment_change = !has_restored_plan
+            && (rec.runtime.pending_deploy || rec.runtime.deployment.phase == "waiting");
+        self.store.mutate_record(id, persist_deployment_change, |r| {
             r.runtime.state = "running".to_string();
             r.runtime.pid = Some(manifest.pid);
             r.runtime.started_at_ms = Some(manifest.started_at_ms);
@@ -986,6 +1241,8 @@ impl Supervisor {
             managed,
             hub,
             reader_stream,
+            monitor_connected,
+            pong,
         );
         Ok(manifest.pid)
     }
@@ -1406,6 +1663,18 @@ sys.exit(exit_code[0])
         );
         assert!(expected_child_tmp.is_dir());
 
+        // Wait for child to become ready & handoff-capable before inspecting `/proc/<pid>/environ`
+        // so `execve()` has definitely completed even under heavy parallel test load.
+        let deadline = Instant::now() + Duration::from_secs(6);
+        while Instant::now() < deadline {
+            op1.supervisor.poll_telemetry_tick();
+            if op1.all_managed_children_handoff_ready() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(80));
+        }
+        assert!(op1.all_managed_children_handoff_ready());
+
         // On Linux, verify child's live `/proc/<pid>/environ` received exact `<instance_dir>/tmp`.
         #[cfg(target_os = "linux")]
         {
@@ -1419,17 +1688,6 @@ sys.exit(exit_code[0])
                 expected_child_tmp.display()
             );
         }
-
-        // Wait for child to become ready & handoff-capable.
-        let deadline = Instant::now() + Duration::from_secs(6);
-        while Instant::now() < deadline {
-            op1.supervisor.poll_telemetry_tick();
-            if op1.all_managed_children_handoff_ready() {
-                break;
-            }
-            thread::sleep(Duration::from_millis(80));
-        }
-        assert!(op1.all_managed_children_handoff_ready());
 
         // Deleting Studio's own temp directory must leave `<instance_dir>/tmp` intact & writable.
         std::fs::remove_dir_all(&simulated_studio_tmp).unwrap();
@@ -1559,5 +1817,591 @@ sys.exit(exit_code[0])
         }"#;
         let parsed: HandoffManifest = serde_json::from_str(legacy_json).unwrap();
         assert!(!parsed.isolated_tmpdir);
+    }
+
+    fn reopen_operator_with_retry(
+        data_dir: &Path,
+        bin: &Path,
+        shutdown: Arc<AtomicBool>,
+    ) -> Arc<OperatorManager> {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            match OperatorManager::new(
+                data_dir.to_path_buf(),
+                Some(bin.to_path_buf()),
+                Arc::clone(&shutdown),
+                false,
+            ) {
+                Ok(op) => return op,
+                Err(_) if Instant::now() < deadline => thread::sleep(Duration::from_millis(25)),
+                Err(err) => panic!("failed to reopen OperatorManager: {err:#}"),
+            }
+        }
+    }
+
+    #[test]
+    fn re_adopted_child_with_newly_armed_round_end_upgrade_hands_off_cleanly_across_multiple_studio_restarts() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("studio-data");
+        let worktree = dir.path().join("world");
+        let v1_dir = dir.path().join("v1");
+        let v2_dir = dir.path().join("v2");
+        for d in [&worktree, &v1_dir, &v2_dir] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(worktree.join("game.dme"), "// mock").unwrap();
+        let mock_bin = v1_dir.join("dmrun");
+        write_mock_handoff_world_script(&mock_bin);
+        let staged_v2_bin = v2_dir.join("dmrun");
+        std::fs::write(
+            &staged_v2_bin,
+            b"#!/bin/sh\nif [ \"$1\" = \"prewarm\" ]; then exit 0; fi\nif [ \"$1\" = \"deployment-protocol\" ]; then echo 'dmrun-deploy-v1'; exit 0; fi\nexit 0\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&staged_v2_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let probe_sock = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = probe_sock.local_addr().unwrap().port();
+        drop(probe_sock);
+
+        // --- Studio #1 starts live game (12 players) and hands off to Studio #2 ---
+        let shutdown1 = Arc::new(AtomicBool::new(false));
+        let op1 = OperatorManager::new(
+            data_dir.clone(),
+            Some(mock_bin.clone()),
+            Arc::clone(&shutdown1),
+            false,
+        )
+        .unwrap();
+        op1.store
+            .create(CreateInstanceRequest {
+                id: Some("live".into()),
+                name: "Live Game".into(),
+                worktree_dir: Some(worktree.display().to_string()),
+                dme_path: Some("game.dme".into()),
+                http_port: Some(port),
+                bind_addr: Some("127.0.0.1".into()),
+                auto_start: Some(true),
+                auto_restart: Some(true),
+                auto_deploy_mode: Some("round_end".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        let pid = op1.supervisor.start("live").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(6);
+        while Instant::now() < deadline {
+            op1.supervisor.poll_telemetry_tick();
+            if op1.all_managed_children_handoff_ready_for_private_tmp(false) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(80));
+        }
+        assert!(op1
+            .verify_managed_children_handoff_ready_for_private_tmp(false)
+            .is_ok());
+        assert_eq!(op1.handoff_and_join(), 1);
+        drop(op1);
+
+        // --- Studio #2 re-adopts the live game (holding persistent Unix control socket) ---
+        let shutdown2 = Arc::new(AtomicBool::new(false));
+        let op2 = reopen_operator_with_retry(&data_dir, &staged_v2_bin, Arc::clone(&shutdown2));
+        assert_eq!(op2.supervisor.adopt_handed_off_children(), 1);
+        assert!(op2.is_running("live"));
+
+        // Now Studio #2 arms a NEW round-end engine upgrade on the ALREADY re-adopted child
+        // while 12 players are online (the exact 23:00:40 CST production sequence!).
+        op2.supervisor.poll_telemetry_tick();
+        op2.validate_engine_binary_pre_flip(&staged_v2_bin, "v2")
+            .unwrap();
+        let armed = op2.arm_staged_engine_upgrades();
+        assert_eq!(armed, vec!["live".to_string()]);
+        // Trigger one telemetry poll so `try_drain()` sends `Operation::RoundEndDrain`
+        // over the re-adopted child's persistent control socket.
+        op2.supervisor.poll_telemetry_tick();
+        let rec2 = op2.store.get("live").unwrap();
+        assert!(rec2.runtime.pending_deploy);
+        assert_eq!(rec2.runtime.deployment.phase, "waiting");
+        let plan_id = {
+            let managed2 = op2.supervisor.processes.lock().unwrap().get("live").cloned().unwrap();
+            let guard = managed2.plan.lock().unwrap();
+            let p = guard.as_ref().expect("armed plan must be populated on re-adopted child");
+            assert!(p.round_end_armed, "RoundEndDrain should be armed over adopted control socket");
+            assert!(p.can_handoff_while_waiting());
+            p.id
+        };
+
+        // Live preflight MUST succeed over the existing persistent control socket (no deadlock!).
+        assert!(
+            op2.verify_managed_children_handoff_ready_for_private_tmp(false)
+                .is_ok(),
+            "re-adopted child with armed round-end plan must pass live handoff ping"
+        );
+
+        // Studio #2 hands off the ALREADY re-adopted child + waiting plan to Studio #3!
+        // Before our fix, `ping_control_socket` opened a 2nd connection that deadlocked
+        // against the child's single-threaded accept loop and fell back to `stop_locked`,
+        // kicking all live players mid-round!
+        assert_eq!(
+            op2.handoff_and_join(),
+            1,
+            "second-hop handoff of re-adopted child must preserve live process instead of stopping it"
+        );
+        drop(op2);
+
+        // Exact same live game process MUST still be running with zero interruption!
+        assert!(
+            try_reap_pid(pid).is_none(),
+            "live child pid={pid} must stay alive across Studio #2 -> Studio #3 handoff"
+        );
+
+        // --- Studio #3 boots and re-adopts the exact same live child + armed plan ---
+        let shutdown3 = Arc::new(AtomicBool::new(false));
+        let op3 = reopen_operator_with_retry(&data_dir, &staged_v2_bin, Arc::clone(&shutdown3));
+        assert_eq!(
+            op3.supervisor.adopt_handed_off_children(),
+            1,
+            "Studio #3 must re-adopt live child immediately after Studio #2 shutdowns its socket"
+        );
+        let rec3 = op3.store.get("live").unwrap();
+        assert_eq!(rec3.runtime.state, "running");
+        assert_eq!(rec3.runtime.pid, Some(pid));
+        assert!(rec3.runtime.pending_deploy);
+        assert_eq!(rec3.runtime.deployment.phase, "waiting");
+        {
+            let managed3 = op3.supervisor.processes.lock().unwrap().get("live").cloned().unwrap();
+            let guard = managed3.plan.lock().unwrap();
+            assert_eq!(
+                guard.as_ref().map(|p| (p.id, p.round_end_armed)),
+                Some((plan_id, true))
+            );
+        }
+        assert!(op3
+            .verify_managed_children_handoff_ready_for_private_tmp(false)
+            .is_ok());
+
+        assert!(op3.supervisor.stop("live").unwrap());
+        assert!(try_reap_pid(pid).is_some());
+        op3.shutdown_and_join();
+    }
+
+    #[test]
+    fn idle_self_replace_preflight_refuses_when_running_instance_is_not_handoff_ready() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("studio-data");
+        let worktree = dir.path().join("world");
+        let v1_dir = dir.path().join("v1");
+        let v2_dir = dir.path().join("v2");
+        for d in [&worktree, &v1_dir, &v2_dir] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(worktree.join("game.dme"), "// mock").unwrap();
+        let v1_bin = v1_dir.join("dmrun");
+        write_mock_handoff_world_script(&v1_bin);
+        let v2_bin = v2_dir.join("dmrun");
+        std::fs::write(
+            &v2_bin,
+            b"#!/bin/sh\nif [ \"$1\" = \"prewarm\" ]; then exit 0; fi\nexit 0\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&v2_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let studio_link = dir.path().join("studio-active");
+        std::os::unix::fs::symlink(&v1_dir, &studio_link).unwrap();
+        let target_exe = studio_link.join("dmrun");
+        let boot_fp = crate::self_update::BinaryFingerprint::capture(&target_exe).unwrap();
+
+        let probe_sock = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = probe_sock.local_addr().unwrap().port();
+        drop(probe_sock);
+
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let op = OperatorManager::new(
+            data_dir.clone(),
+            Some(v1_bin.clone()),
+            Arc::clone(&shutdown),
+            false,
+        )
+        .unwrap();
+        op.store
+            .create(CreateInstanceRequest {
+                id: Some("live".into()),
+                name: "Live Game".into(),
+                worktree_dir: Some(worktree.display().to_string()),
+                dme_path: Some("game.dme".into()),
+                http_port: Some(port),
+                bind_addr: Some("127.0.0.1".into()),
+                auto_start: Some(true),
+                ..Default::default()
+            })
+            .unwrap();
+        let pid = op.supervisor.start("live").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(6);
+        while Instant::now() < deadline {
+            op.supervisor.poll_telemetry_tick();
+            if op.all_managed_children_handoff_ready_for_private_tmp(false) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(80));
+        }
+        assert!(op.all_managed_children_handoff_ready_for_private_tmp(false));
+
+        // Stage verified v2 Studio binary and wait 1s so `auto_restart_idle_secs = 1` is satisfied.
+        op.validate_engine_binary_pre_flip(&v2_bin, "v2").unwrap();
+        let tmp_link = dir.path().join("studio-active.new");
+        std::os::unix::fs::symlink(&v2_dir, &tmp_link).unwrap();
+        std::fs::rename(&tmp_link, &studio_link).unwrap();
+
+        let make_updater = |preserve: bool| {
+            let su = SelfUpdater::with_target_and_fp(
+                SelfUpdateConfig {
+                    reboot_exe: Some(target_exe.clone()),
+                    auto_restart_idle_secs: 1,
+                    auto_restart_on_round_swap: true,
+                    reboot_exit_code: Some(75),
+                    preserve_children_on_restart: Some(preserve),
+                },
+                Some(target_exe.clone()),
+                Some(boot_fp.clone()),
+            );
+            assert!(su.check_staged_now());
+            su
+        };
+
+        let live_mapping = LiveMappingManager::new();
+        let worlds = Worlds::default();
+
+        // Construct all updaters upfront, then sleep once so `idle_secs() >= 1` for all.
+        let su_no_plan = make_updater(true);
+        let su_mid_cutover = make_updater(true);
+        let su_private_tmp = make_updater(true);
+        let su_bad_ping = make_updater(true);
+        let su_missing_sock = make_updater(true);
+        let su_no_preserve = make_updater(false);
+        let su_ready = make_updater(true);
+        thread::sleep(Duration::from_millis(1100));
+
+        // (a1) pending_deploy == true with managed.plan == None -> MUST refuse idle self-replace.
+        op.store
+            .mutate_record("live", false, |r| {
+                r.runtime.pending_deploy = true;
+                r.runtime.deployment.transition("waiting", Some("players"));
+            })
+            .unwrap();
+        su_no_plan.poll_tick_with_private_tmp(&op, &live_mapping, &worlds, false, false);
+        assert!(
+            !su_no_plan.restart_requested(),
+            "must refuse idle self-replace when pending_deploy=true without handoffable plan"
+        );
+        assert!(su_no_plan
+            .request_manual_restart(false, &op, &live_mapping, &worlds, false)
+            .is_err());
+
+        // (a2) Mid-cutover deployment phase (`switching`) with plan=None -> MUST refuse.
+        op.store
+            .mutate_record("live", false, |r| {
+                r.runtime.pending_deploy = false;
+                r.runtime.deployment.transition("switching", None);
+            })
+            .unwrap();
+        su_mid_cutover.poll_tick_with_private_tmp(&op, &live_mapping, &worlds, false, false);
+        assert!(
+            !su_mid_cutover.restart_requested(),
+            "must refuse idle self-replace during mid-cutover phase"
+        );
+        op.store
+            .mutate_record("live", false, |r| {
+                r.runtime.deployment.transition("active", None);
+            })
+            .unwrap();
+
+        // (a3) PrivateTmp=true while child lacks isolated TMPDIR -> MUST refuse.
+        su_private_tmp.poll_tick_with_private_tmp(&op, &live_mapping, &worlds, false, true);
+        assert!(
+            !su_private_tmp.restart_requested(),
+            "must refuse idle self-replace under PrivateTmp=true without isolated TMPDIR"
+        );
+
+        // (a4) preserve_children_on_restart == false while players online -> MUST refuse.
+        su_no_preserve.poll_tick_with_private_tmp(&op, &live_mapping, &worlds, false, false);
+        assert!(
+            !su_no_preserve.restart_requested(),
+            "must refuse idle self-replace when preserve_children is disabled and players are online"
+        );
+
+        // (a5) Static checks pass, BUT live control-socket ping fails (wrong ticket) -> MUST refuse!
+        let real_ticket = {
+            let managed = op.supervisor.processes.lock().unwrap().get("live").cloned().unwrap();
+            let mut guard = managed.handoff.lock().unwrap();
+            let rt = guard.as_mut().unwrap();
+            let prev = rt.ticket.clone();
+            rt.ticket = "0".repeat(32);
+            prev
+        };
+        assert!(
+            op.all_managed_children_handoff_ready_for_private_tmp(false),
+            "static readiness is true before live ping"
+        );
+        su_bad_ping.poll_tick_with_private_tmp(&op, &live_mapping, &worlds, false, false);
+        assert!(
+            !su_bad_ping.restart_requested(),
+            "live handoff ping failure must block idle self-replace instead of killing players"
+        );
+        assert!(
+            su_bad_ping
+                .busy_reasons_with_private_tmp(&op, &live_mapping, &worlds, false, false)
+                .contains(&"managed_players_online"),
+            "failed live ping should surface busy reason during cooldown"
+        );
+        assert!(su_bad_ping
+            .request_manual_restart(false, &op, &live_mapping, &worlds, false)
+            .is_err());
+
+        // Restore real ticket, then test missing socket path on disk.
+        let orig_sock_path = {
+            let managed = op.supervisor.processes.lock().unwrap().get("live").cloned().unwrap();
+            let mut guard = managed.handoff.lock().unwrap();
+            let rt = guard.as_mut().unwrap();
+            rt.ticket = real_ticket;
+            let orig = rt.socket_path.clone();
+            rt.socket_path = dir.path().join("missing-ctl.sock");
+            orig
+        };
+        su_missing_sock.poll_tick_with_private_tmp(&op, &live_mapping, &worlds, false, false);
+        assert!(
+            !su_missing_sock.restart_requested(),
+            "missing control socket must block idle self-replace"
+        );
+
+        // Restore valid socket path -> now preflight passes and idle self-replace arms cleanly!
+        {
+            let managed = op.supervisor.processes.lock().unwrap().get("live").cloned().unwrap();
+            managed.handoff.lock().unwrap().as_mut().unwrap().socket_path = orig_sock_path;
+        }
+        su_ready.poll_tick_with_private_tmp(&op, &live_mapping, &worlds, false, false);
+        assert!(
+            su_ready.restart_requested(),
+            "idle self-replace should arm once all preconditions and live ping pass"
+        );
+        assert_eq!(su_ready.restart_reason().as_deref(), Some("idle"));
+
+        // Live child remained completely untouched throughout all negative preflight checks.
+        assert!(try_reap_pid(pid).is_none());
+        assert!(op.supervisor.stop("live").unwrap());
+        assert!(try_reap_pid(pid).is_some());
+        op.shutdown_and_join();
+    }
+
+    #[test]
+    fn cold_restart_from_waiting_phase_auto_starts_cleanly_while_mid_cutover_and_orphan_pause_for_review() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("studio-data");
+        let wt_waiting = dir.path().join("wt-waiting");
+        let wt_handoff_exited = dir.path().join("wt-handoff-exited");
+        let wt_draining = dir.path().join("wt-draining");
+        let wt_switching = dir.path().join("wt-switching");
+        let wt_orphan = dir.path().join("wt-orphan");
+        for wt in [
+            &wt_waiting,
+            &wt_handoff_exited,
+            &wt_draining,
+            &wt_switching,
+            &wt_orphan,
+        ] {
+            std::fs::create_dir_all(wt).unwrap();
+            std::fs::write(wt.join("game.dme"), "// mock").unwrap();
+        }
+        let mock_bin = dir.path().join("mock-dmrun");
+        write_mock_handoff_world_script(&mock_bin);
+
+        let alloc_port = || {
+            let s = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            s.local_addr().unwrap().port()
+        };
+        let p_waiting = alloc_port();
+        let p_handoff_exited = alloc_port();
+        let p_draining = alloc_port();
+        let p_switching = alloc_port();
+        let p_orphan = alloc_port();
+
+        // Studio #1 sets up all five auto_start=true instances and persists their states.
+        let orphan_lease_holder = {
+            let op1 = OperatorManager::new(
+                data_dir.clone(),
+                Some(mock_bin.clone()),
+                Arc::new(AtomicBool::new(false)),
+                false,
+            )
+            .unwrap();
+            for (id, wt, port) in [
+                ("waiting-cold", &wt_waiting, p_waiting),
+                ("waiting-handoff-exited", &wt_handoff_exited, p_handoff_exited),
+                ("mid-draining", &wt_draining, p_draining),
+                ("mid-switching", &wt_switching, p_switching),
+                ("waiting-orphan", &wt_orphan, p_orphan),
+            ] {
+                op1.store
+                    .create(CreateInstanceRequest {
+                        id: Some(id.into()),
+                        name: id.into(),
+                        worktree_dir: Some(wt.display().to_string()),
+                        dme_path: Some("game.dme".into()),
+                        http_port: Some(port),
+                        bind_addr: Some("127.0.0.1".into()),
+                        auto_start: Some(true),
+                        auto_restart: Some(true),
+                        ..Default::default()
+                    })
+                    .unwrap();
+            }
+
+            // (1) Harmless `waiting` with NO handoff manifest (simulates cold restart after child stopped).
+            op1.store
+                .mutate_record("waiting-cold", true, |r| {
+                    r.runtime.state = "running".into();
+                    r.runtime.pending_deploy = true;
+                    r.runtime.deployment.plan = Some(101);
+                    r.runtime.deployment.candidate_sha256 = Some("deadbeef".into());
+                    r.runtime.deployment.transition("waiting", Some("players"));
+                })
+                .unwrap();
+
+            // (2) Harmless `waiting` WITH a handoff manifest whose PID already exited cleanly.
+            op1.store
+                .mutate_record("waiting-handoff-exited", true, |r| {
+                    r.runtime.state = "running".into();
+                    r.runtime.pending_deploy = true;
+                    r.runtime.deployment.plan = Some(102);
+                    r.runtime.deployment.candidate_sha256 = Some("deadbeef".into());
+                    r.runtime.deployment.transition("waiting", Some("players"));
+                })
+                .unwrap();
+            let inst_dir = op1.store.instance_dir("waiting-handoff-exited").unwrap();
+            write_handoff_manifest(
+                &op1.store.handoff_path("waiting-handoff-exited").unwrap(),
+                &HandoffManifest {
+                    version: HANDOFF_VERSION,
+                    instance_id: "waiting-handoff-exited".into(),
+                    pid: 999_999_999, // dead PID
+                    ticket: "a".repeat(32),
+                    socket_path: inst_dir.join("ctl-dead.sock"),
+                    binary_path: mock_bin.clone(),
+                    binary_sha256: "deadbeef".into(),
+                    started_at_ms: 1,
+                    stdout_log: inst_dir.join("console-stdout.log"),
+                    stdout_offset: 0,
+                    stderr_log: inst_dir.join("console-stderr.log"),
+                    stderr_offset: 0,
+                    pending_plan: None,
+                    isolated_tmpdir: true,
+                },
+            )
+            .unwrap();
+
+            // (3) & (4) True mid-cutover phases (`draining` and `switching`).
+            op1.store
+                .mutate_record("mid-draining", true, |r| {
+                    r.runtime.state = "deploying".into();
+                    r.runtime.pending_deploy = true;
+                    r.runtime.deployment.transition("draining", None);
+                })
+                .unwrap();
+            op1.store
+                .mutate_record("mid-switching", true, |r| {
+                    r.runtime.state = "deploying".into();
+                    r.runtime.pending_deploy = false;
+                    r.runtime.deployment.transition("switching", None);
+                })
+                .unwrap();
+
+            // (5) `waiting` with NO handoff manifest, BUT an orphaned process still holds `.world.lock`.
+            op1.store
+                .mutate_record("waiting-orphan", true, |r| {
+                    r.runtime.state = "running".into();
+                    r.runtime.pending_deploy = true;
+                    r.runtime.deployment.transition("waiting", Some("players"));
+                })
+                .unwrap();
+            let orphan_cfg = op1.store.get("waiting-orphan").unwrap().config;
+            let ticket = "c".repeat(32);
+            let lease_path = op1.store.reserve_world(&orphan_cfg, Some(&ticket)).unwrap();
+            let holder = join_world(&lease_path, &ticket).unwrap();
+            op1.shutdown_and_join();
+            holder
+        };
+
+        // --- Studio #2 cold-boots ---
+        let op2 = reopen_operator_with_retry(
+            &data_dir,
+            &mock_bin,
+            Arc::new(AtomicBool::new(false)),
+        );
+
+        // (1) `waiting-cold` must be cleanly cleared to `cancelled`, NOT `interrupted`!
+        let r_waiting = op2.store.get("waiting-cold").unwrap();
+        assert_eq!(r_waiting.runtime.deployment.phase, "cancelled");
+        assert_eq!(r_waiting.runtime.deployment.blocked, None);
+        assert!(!r_waiting.runtime.pending_deploy);
+        assert_eq!(r_waiting.runtime.deployment.plan, None);
+        assert_eq!(r_waiting.runtime.deployment.candidate_sha256, None);
+
+        // (3) & (4) True mid-cutover phases MUST remain paused in `interrupted` (`supervisor_changed`).
+        for id in ["mid-draining", "mid-switching"] {
+            let r = op2.store.get(id).unwrap();
+            assert_eq!(
+                r.runtime.deployment.phase, "interrupted",
+                "{id} must stay interrupted"
+            );
+            assert_eq!(
+                r.runtime.deployment.blocked.as_deref(),
+                Some("supervisor_changed"),
+                "{id} must record supervisor_changed"
+            );
+        }
+
+        // (5) Orphaned world still holding `.world.lock` MUST remain `orphaned` + `interrupted`!
+        let r_orphan = op2.store.get("waiting-orphan").unwrap();
+        assert_eq!(r_orphan.runtime.state, "orphaned");
+        assert_eq!(r_orphan.runtime.deployment.phase, "interrupted");
+        assert_eq!(
+            r_orphan.runtime.deployment.blocked.as_deref(),
+            Some("world_lease_held")
+        );
+
+        // Run `adopt_handed_off_children()` then `start_auto_start_instances()` just like real boot!
+        assert_eq!(op2.supervisor.adopt_handed_off_children(), 0);
+        // (2) `waiting-handoff-exited` had a dead PID and free `.world.lock`: cleared to `cancelled`, NOT `interrupted`!
+        let r_handoff_exited = op2.store.get("waiting-handoff-exited").unwrap();
+        assert_eq!(r_handoff_exited.runtime.deployment.phase, "cancelled");
+        assert_eq!(r_handoff_exited.runtime.deployment.blocked, None);
+        assert!(!r_handoff_exited.runtime.pending_deploy);
+
+        op2.supervisor.start_auto_start_instances();
+
+        // Both harmless `waiting` instances MUST have auto-started cleanly!
+        assert!(
+            op2.is_running("waiting-cold"),
+            "auto_start instance cleared from 'waiting' must boot cleanly on Studio restart"
+        );
+        assert!(
+            op2.is_running("waiting-handoff-exited"),
+            "auto_start instance whose handed-off child exited cleanly during 'waiting' must boot on Studio restart"
+        );
+
+        // All true mid-cutover and orphaned instances MUST remain stopped for operator review!
+        for id in ["mid-draining", "mid-switching", "waiting-orphan"] {
+            assert!(
+                !op2.is_running(id),
+                "interrupted instance '{id}' must NOT auto-start without operator review"
+            );
+            let logs = op2.supervisor.log_hub(id).snapshot(20, 0);
+            assert!(
+                logs.iter()
+                    .any(|l| l.text.contains("auto-start skipped: deployment state 'interrupted'")),
+                "expected auto-start skipped log for '{id}': {logs:?}"
+            );
+        }
+
+        drop(orphan_lease_holder);
+        op2.shutdown_and_join();
     }
 }

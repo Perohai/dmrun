@@ -661,7 +661,7 @@ impl Supervisor {
     }
 
     #[cfg(test)]
-    pub(super) fn register_test_running(&self, id: &str, worktree: &Path) {
+    pub(crate) fn register_test_running(&self, id: &str, worktree: &Path) {
         let workspace = lock_checkout(worktree, false).unwrap();
         let managed = Arc::new(ManagedChild {
             #[cfg(windows)]
@@ -1028,6 +1028,8 @@ impl Supervisor {
                     control_socket_ready: AtomicBool::new(false),
                     isolated_tmpdir,
                     private_tmp_warned: AtomicBool::new(false),
+                    monitor_connected: Arc::new(AtomicBool::new(false)),
+                    pong: Arc::new((Mutex::new(0), std::sync::Condvar::new())),
                 };
                 (Some(rt), Some((stdout_log, out_off, stderr_log, err_off)))
             }
@@ -1455,8 +1457,12 @@ impl Supervisor {
         managed.exited.store(true, Ordering::Release);
         #[cfg(unix)]
         {
-            *managed.control_sock.lock().unwrap() = None;
+            if let Some(stream) = managed.control_sock.lock().unwrap().take() {
+                let _ = stream.shutdown(std::net::Shutdown::Both);
+            }
             if let Some(rt) = managed.handoff.lock().unwrap().as_ref() {
+                rt.monitor_connected.store(false, Ordering::Release);
+                rt.pong.1.notify_all();
                 let _ = std::fs::remove_file(&rt.socket_path);
             }
         }

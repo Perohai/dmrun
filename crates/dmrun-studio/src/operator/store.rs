@@ -640,6 +640,7 @@ impl Store {
         // For instances with a pending zero-downtime handoff manifest whose
         // deployment was peacefully `waiting` (e.g. armed round-end upgrade),
         // defer clearing `pending_deploy` / `waiting` to `adopt_handed_off_children()`.
+        let mut needs_persist = false;
         for rec in state.instances.values_mut() {
             let preserve_waiting_handoff = rec.runtime.deployment.phase == "waiting"
                 && has_pending_handoff_in_dir(&data_dir, &rec.config.id);
@@ -652,15 +653,30 @@ impl Store {
             rec.runtime.pid = None;
             rec.runtime.started_at_ms = None;
             rec.runtime.telemetry = None;
-            if !preserve_waiting_handoff
-                && (rec.runtime.pending_deploy
+            if !preserve_waiting_handoff {
+                if rec.runtime.deployment.phase == "waiting" {
+                    // `waiting` only queued a future idle/round-end swap and never
+                    // began draining, switching, verifying, or opening. Clear it
+                    // cleanly so `auto_start` can launch on the active binary
+                    // instead of stranding the instance in `interrupted`. (If an
+                    // orphaned child still holds `.world.lock`, the lease check
+                    // below still transitions it to `orphaned` + `interrupted`.)
+                    rec.runtime.pending_deploy = false;
+                    rec.runtime.deployment.plan = None;
+                    rec.runtime.deployment.candidate_sha256 = None;
+                    rec.runtime.deployment.candidate_commit = None;
+                    rec.runtime.deployment.base_commit = None;
+                    rec.runtime.deployment.transition("cancelled", None);
+                    needs_persist = true;
+                } else if rec.runtime.pending_deploy
                     || matches!(
                         rec.runtime.deployment.phase.as_str(),
-                        "draining" | "verifying" | "opening" | "switching" | "waiting" | "recovering"
-                    ))
-            {
-                rec.runtime.pending_deploy = false;
-                rec.runtime.deployment.transition("interrupted", Some("supervisor_changed"));
+                        "draining" | "verifying" | "opening" | "switching" | "recovering"
+                    )
+                {
+                    rec.runtime.pending_deploy = false;
+                    rec.runtime.deployment.transition("interrupted", Some("supervisor_changed"));
+                }
             }
             if rec.config.webhook_secret.trim().is_empty() {
                 rec.config.webhook_secret = generate_hex_token(16);
@@ -684,7 +700,7 @@ impl Store {
                 interrupted.push(rec.config.id);
             }
         }
-        if !interrupted.is_empty() {
+        if !interrupted.is_empty() || needs_persist {
             let mut state = store.state.write().unwrap();
             for id in interrupted {
                 let rec = state.instances.get_mut(&id).context("invalid Studio instance id")?;
@@ -692,7 +708,8 @@ impl Store {
                 rec.runtime.deployment.transition("interrupted", Some("world_lease_held"));
             }
             // Another Studio restart after the child exits must still require
-            // explicit review of the interrupted checkout before auto-pull.
+            // explicit review of the interrupted checkout before auto-pull, and
+            // cleared `waiting` plans remain persisted cleanly on disk.
             store.persist_locked(&state)?;
         }
         Ok(store)
