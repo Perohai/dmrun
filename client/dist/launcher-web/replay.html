@@ -420,8 +420,8 @@
   .win :is(input, textarea, [contenteditable]) { user-select: text; -webkit-user-select: text; }
   .win:not(.framed) { background: transparent; box-shadow: none; }
   .win.framed { background: var(--panel); border: 1px solid var(--line-2); overflow: hidden; }
-  .skin-window-body { position: relative; overflow: auto; background: #20252d; }
-  .win-bar { height: 36px; display: flex; align-items: center; gap: 4px; padding: 0 6px 0 10px; cursor: move;
+  .skin-window-body { position: relative; overflow: auto; background: var(--bg-2); }
+  .win-bar { height: 34px; display: flex; align-items: center; gap: 4px; padding: 0 6px 0 10px; cursor: move;
     color: var(--fg); font-weight: 600; font-size: 13px; user-select: none; background: var(--panel-2); border-bottom: 1px solid var(--line); }
   .win-bar span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .win-bar button { width: 26px; height: 26px; flex: none; display: inline-flex; align-items: center; justify-content: center; border: 0; border-radius: 6px; background: transparent; color: var(--muted); cursor: pointer; font-size: 18px; line-height: 1; }
