@@ -1,7 +1,7 @@
 {
   "name": "dmrun",
   "displayName": "DMRun",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "description": "DreamMaker & SS13 AI agent toolkit powered by DMRun: auto-refreshing semantic DM analysis & rename, live game-engine bridge (View-Variables, tick step, snapshots, CPU profiler, lag incidents, hot-reload), live DAP debugging, SS13 DMM map linting & atomic patching, and visual DMI/GAGS PNG inspection.",
   "logo": "assets/logo.svg",
   "author": {

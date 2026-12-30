@@ -2,6 +2,20 @@
 
 All notable changes to the DMRun VS Code extension will be documented in this file.
 
+## [0.2.3] - 2026-12-30
+
+### Added
+- **Automatic DM Code Formatting (`textDocument/formatting` & `rangeFormatting`)**: conservative SS13-safe formatter normalizing tab/space indentation, operator/comma spacing, trailing whitespace, and excessive blank lines while preserving `{"..."}`, `@{"..."}`, `@(TERM)...TERM`, `#define ... {" ... "}`, nested `/* */` comments, and `// dmrun-fmt: off`/`on` guards.
+- **Quick-Fix & Refactor Code Actions (`textDocument/codeAction`)**: one-click `. = ..()` / `..()` insertion (`missing-parent-call`), safe block-aware `spawn(0)` & `INVOKE_ASYNC(...)` fixes (`should-not-sleep`), DMI Levenshtein `icon_state` suggestions (`unknown-icon-state`), `undefined-{var,method,proc,ident,type}` typo fixes, and collision-safe `Extract to local var` (`refactor.extract`).
+- **Instant (<1ms) Live Syntax Diagnostics on Large SS13 Repos**: single-file overlay syntax checks (`dmrun-syntax`) run immediately on `didChange` for 10k+ file codebases with zero macro false positives, while `didSave` and dirty `didClose` reindex asynchronously in the background without stalling editor requests.
+- **Standard LSP Call Hierarchy + Interactive Visual Call & Signal Graph**: `prepareCallHierarchy`, `incomingCalls`, `outgoingCalls`, and `DMRun: Show Call & Signal Graph` (interactive SVG DAG Webview) covering direct calls, `..()` overrides, `PROC_REF`/`TYPE_PROC_REF`, DCS `COMSIG_*` signals, and `AddComponent`/`AddElement` edges; also exposed to AI agents via MCP `dm_signal_graph(action: "call_graph")`.
+- **Native VS Code Unit Test Explorer**: automatic discovery of `/datum/unit_test/*` suites (including fast `#ifdef UNIT_TESTS` file fallback), hierarchical module grouping, gutter Run (`dmrun run -D UNIT_TESTS`) & Debug (`dmrun-dap`) profiles, clickable `file:line` failure diagnostics, and filtered/paginated MCP `dm_workspace_info(include_unit_tests: true)`.
+- **Bidirectional DMM Map ↔ Code Editing**: canonical `Find in .dmm` CodeLens on map-placeable atom types, workspace-wide `DMRun: Find Type Placements in .dmm Maps` (and MCP `dm_dmm_inspect(action: "placements", group_by_map?)`) jumping directly to `(x, y, z)` with an animated focus reticle, plus inline lossless tile editing (`dmrun/dmm/region` & `dmrun/dmm/save` with SHA-256 lock and one-click Hot Reload).
+- **CLI Version Support**: added `-V` / `--version` across `dmrun-lsp`, `dmrun-dap`, `@dmrun/mcp`, and `dmrun` (with strict unknown-flag rejection).
+
+### Fixed
+- **Round 3 Large-Repo Performance & Accuracy**: eliminated remaining DMI false positives on full SS13 codebases (`0` FPs), memoized `SemanticPrecompute` & DMI diagnostics (warm single-file `dm_diagnostics` ~25x faster), fixed `signatureHelp` on completed calls, `var`-vs-`proc` hover/definition precedence, `var/<type>/<name>` type-leaf rename, TGUI `Cargo`/`PreferencesMenu` resolution, GAGS `worn_icon_state`, modular same-type `..()` parent resolution (0 self-loops), and canonical `CodeLens` placement.
+
 ## [0.2.2] - 2026-12-30
 
 ### Added
