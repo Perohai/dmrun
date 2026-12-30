@@ -14,6 +14,22 @@ use crate::value::{Key, ListRef, ObjId, Value};
 
 pub(crate) const FILTER_FIELDS: &[&str] = &["type", "name", "x", "y", "flags", "size", "offset", "render_source", "color", "space", "threshold", "alpha", "density", "factor", "repeat", "radius", "falloff", "blend_mode"];
 
+/// Filter wire keys in canonical alphabetical order (matching `serde_json::Map`
+/// key order so direct-streamed JSON matches `BTreeMap` output byte-for-byte).
+const FILTER_WIRE_FIELDS: &[&str] = &[
+    "alpha", "an", "blend_mode", "color", "density", "factor", "falloff", "flags",
+    "icon", "name", "offset", "radius", "render_source", "repeat", "size", "space",
+    "threshold", "transform", "type", "x", "y",
+];
+
+/// High-water mark at which dead unreferenced `Kind::Appearance` entries in
+/// `vm.appearance_cache` are swept at a top-level tick boundary.
+pub(crate) const APPEARANCE_CACHE_HIGH_WATER: usize = 65_536;
+
+/// Near-zero floating-point epsilon snapped to `0.0` in wire transforms,
+/// filter parameters, and animation steps (e.g. `sin(180)` = `1.2246468e-16`).
+const WIRE_ZERO_EPSILON: f32 = 1e-6;
+
 /// BYOND's FLOAT_LAYER / FLOAT_PLANE: "same as whatever I'm drawn on".
 const FLOAT_LAYER: f32 = -1.0;
 const FLOAT_PLANE: f32 = -32767.0;
@@ -1009,6 +1025,73 @@ impl Vm {
         Ok(Value::Ref(id))
     }
 
+    /// Sweep unreferenced interned `Kind::Appearance` objects once
+    /// `appearance_cache` crosses its high-water mark. Must only be invoked at
+    /// a top-level safe point outside `appearance_snapshot` / GC collection so
+    /// no Rust stack frame holds an unrooted `Kind::Appearance` `ObjId`.
+    pub(crate) fn maybe_sweep_appearance_cache(&mut self) -> usize {
+        if self.appearance_cache.len() < self.appearance_cache_sweep_at {
+            return 0;
+        }
+        let swept = self.sweep_appearance_cache();
+        let remaining = self.appearance_cache.len();
+        self.appearance_cache_sweep_at = (remaining + (remaining / 2)).max(APPEARANCE_CACHE_HIGH_WATER);
+        swept
+    }
+
+    /// Reclaim all `Kind::Appearance` objects held solely by `appearance_cache`
+    /// (zero stored references and zero expression-stack references).
+    pub(crate) fn sweep_appearance_cache(&mut self) -> usize {
+        if self.appearance_cache.is_empty()
+            || !self.snapshot_stack.is_empty()
+            || self.gc_collection_running()
+        {
+            return 0;
+        }
+        self.ensure_gc_census();
+        let mut total_swept = 0usize;
+        // Up to `MAX_DEPTH + 1` passes so destroying an unreferenced parent
+        // appearance also reclaims child appearances whose refcount just hit 0.
+        for _ in 0..=(MAX_DEPTH as usize) {
+            let mut dead: Vec<ObjId> = Vec::new();
+            {
+                let Some(counts) = self.gc_counts.as_ref() else { break };
+                let Some(expr) = self.gc_expr_counts.as_ref() else { break };
+                let objs = &self.objs;
+                #[cfg(test)]
+                let test_high_objs = &self.test_high_objs;
+                self.appearance_cache.retain(|_, &mut id| {
+                    let obj = objs.get(id.0 as usize).or_else(|| {
+                        #[cfg(test)]
+                        { test_high_objs.get(&id).map(|o| o.as_ref()) }
+                        #[cfg(not(test))]
+                        { None }
+                    });
+                    let Some(obj) = obj else {
+                        return false;
+                    };
+                    if obj.kind == Kind::Appearance && counts.count(id) == 0 && expr.count(id) == 0 {
+                        dead.push(id);
+                        return false;
+                    }
+                    true
+                });
+            }
+            if dead.is_empty() {
+                break;
+            }
+            total_swept += dead.len();
+            for id in dead {
+                self.destroy_without_del(id);
+            }
+        }
+        let max_cap = self.appearance_cache.len().saturating_mul(4).max(APPEARANCE_CACHE_HIGH_WATER);
+        if total_swept > 0 && self.appearance_cache.capacity() > max_cap {
+            self.appearance_cache.shrink_to(self.appearance_cache.len().saturating_mul(2).max(1024));
+        }
+        total_swept
+    }
+
     /// Items headed into `owner`'s overlay list (for +=, -=, Add, Remove...):
     /// each one as an appearance.
     pub fn overlay_items(&mut self, owner: ObjId, v: &Value) -> RtResult<Value> {
@@ -1201,37 +1284,237 @@ pub(crate) struct ImageAppearanceOverrides {
 }
 
 impl Vm {
-    fn serialize_anim_tracks(&self, id: ObjId, now: f32, alpha_scale: Option<f32>) -> Option<Vec<Json>> {
-        let tracks = self.ext.animations.get(&id)?;
+    /// Stream active `animate()` tracks for `id` directly into `out` as canonical
+    /// compact JSON (zero temporary `serde_json::Value`/`Map`/`Vec` allocations).
+    ///
+    /// Omits `"parallel":false` and `"e":0` (both Web `client/src/animate.ts` and
+    /// Native `native-client/src/protocol/types.rs` default missing `parallel` to
+    /// `false` and missing `e` to `0`/linear). Always emits `"l"` because Web's
+    /// `loopCount(undefined)` would treat a missing `l` as an infinite loop.
+    pub(crate) fn write_anim_tracks_json(
+        &self,
+        out: &mut String,
+        id: ObjId,
+        now: f32,
+        alpha_scale: Option<f32>,
+    ) -> bool {
+        use std::fmt::Write as _;
+        let Some(tracks) = self.ext.animations.get(&id) else {
+            return false;
+        };
         let live = |t: &&crate::natives::AnimTrack| {
             t.loops <= 0 || t.start + t.duration() * t.loops as f32 > now
         };
-        if !tracks.iter().any(|t| live(&t)) {
-            return None;
+        let mut any = false;
+        for t in tracks.iter().filter(live) {
+            if !any {
+                out.push('[');
+                any = true;
+            } else {
+                out.push(',');
+            }
+            out.push_str("{\"l\":");
+            let _ = write!(out, "{}", t.loops);
+            if t.parallel {
+                out.push_str(",\"parallel\":true");
+            }
+            out.push_str(",\"s\":");
+            push_json_compact_f32(out, t.start);
+            out.push_str(",\"st\":[");
+            for (si, st) in t.steps.iter().enumerate() {
+                if si > 0 {
+                    out.push(',');
+                }
+                out.push('{');
+                if st.easing != 0 {
+                    out.push_str("\"e\":");
+                    let _ = write!(out, "{}", st.easing);
+                    out.push_str(",\"t\":");
+                } else {
+                    out.push_str("\"t\":");
+                }
+                push_json_compact_f32(out, st.time);
+                out.push_str(",\"v\":[");
+                for (vi, (k, from, to)) in st.vars.iter().enumerate() {
+                    if vi > 0 {
+                        out.push(',');
+                    }
+                    out.push('[');
+                    push_json_str(out, k);
+                    out.push(',');
+                    write_anim_step_val(out, k, from, alpha_scale);
+                    out.push(',');
+                    write_anim_step_val(out, k, to, alpha_scale);
+                    out.push(']');
+                }
+                out.push_str("]}");
+            }
+            out.push_str("]}");
         }
-        let scale_val = |k: &str, v: &Json| -> Json {
-            if k == "a" {
-                if let (Some(scale), Some(n)) = (alpha_scale, v.as_f64()) {
-                    return json!((n * f64::from(scale)).clamp(0.0, 255.0));
+        if any {
+            out.push(']');
+        }
+        any
+    }
+
+    /// Stream an object's `filters` list directly into `out` as canonical compact
+    /// JSON (zero temporary `serde_json::Value`/`Map`/`Vec` allocations).
+    fn write_filters_json(&mut self, out: &mut String, filters: &ListRef, now: f32) -> bool {
+        let filter_ids: smallvec::SmallVec<[ObjId; 8]> = filters
+            .borrow()
+            .items
+            .iter()
+            .filter_map(Value::as_ref)
+            .collect();
+        if filter_ids.is_empty() {
+            return false;
+        }
+        let arr_start = out.len();
+        out.push('[');
+        let mut emitted_any = false;
+        for fid in filter_ids {
+            if self.obj(fid).is_none_or(|f| self.ty_dm_filter != Some(f.ty)) {
+                continue;
+            }
+            if emitted_any {
+                out.push(',');
+            }
+            emitted_any = true;
+            let obj_start = out.len();
+            out.push('{');
+            let is_rays = self
+                .obj(fid)
+                .unwrap()
+                .vars
+                .get_sym(sym::TYPE)
+                .is_some_and(|v| self.flat(v).as_ref() == "rays");
+            // Resolve `icon` up-front because `icon_var_value` takes `&mut self`.
+            let resolved_icon = self
+                .obj(fid)
+                .and_then(|f| f.vars.get(&self.syms, "icon").cloned())
+                .and_then(|icon_val| match self.icon_var_value(icon_val) {
+                    Value::Resource(r) => Some(Value::Resource(r)),
+                    Value::Text(t) => Some(Value::Text(t)),
+                    _ => None,
+                });
+            #[inline]
+            fn write_filter_key(out: &mut String, obj_start: usize, key: &str) {
+                if out.len() > obj_start + 1 {
+                    out.push(',');
+                }
+                out.push('"');
+                out.push_str(key);
+                out.push_str("\":");
+            }
+            for &key in FILTER_WIRE_FIELDS {
+                match key {
+                    "an" => {
+                        if self.ext.animations.contains_key(&fid) {
+                            let before = out.len();
+                            write_filter_key(out, obj_start, "an");
+                            if !self.write_anim_tracks_json(out, fid, now, None) {
+                                out.truncate(before);
+                            }
+                        }
+                    }
+                    "icon" => match &resolved_icon {
+                        Some(Value::Resource(r)) => {
+                            write_filter_key(out, obj_start, "icon");
+                            push_json_str(out, r);
+                        }
+                        Some(Value::Text(t)) => {
+                            write_filter_key(out, obj_start, "icon");
+                            push_json_str(out, &t.flat());
+                        }
+                        _ => {}
+                    },
+                    "transform" => {
+                        if let Some(tr_val) = self.obj(fid).and_then(|f| f.vars.get(&self.syms, "transform")) {
+                            let mat = if self.is_matrix(tr_val) {
+                                let m = self.mat_of(tr_val.as_ref().unwrap());
+                                m.iter().all(|n| n.is_finite()).then_some(m)
+                            } else if let Value::List(list) = tr_val {
+                                let b = list.borrow();
+                                if b.items.len() == 6 {
+                                    let mut m = [0.0f32; 6];
+                                    let mut ok = true;
+                                    for (slot, item) in m.iter_mut().zip(&b.items) {
+                                        match item.as_num() {
+                                            Some(n) if n.is_finite() => *slot = n,
+                                            _ => {
+                                                ok = false;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    ok.then_some(m)
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            };
+                            if let Some(m) = mat {
+                                write_filter_key(out, obj_start, "transform");
+                                out.push('[');
+                                for (idx, n) in m.iter().enumerate() {
+                                    if idx > 0 {
+                                        out.push(',');
+                                    }
+                                    push_json_compact_f32(out, *n);
+                                }
+                                out.push(']');
+                            }
+                        }
+                    }
+                    _ => {
+                        let Some(val) = self.obj(fid).unwrap().vars.get(&self.syms, key) else {
+                            continue;
+                        };
+                        match val {
+                            Value::Num(n) if key != "color" && n.is_finite() => {
+                                write_filter_key(out, obj_start, key);
+                                push_json_compact_f32(out, *n);
+                            }
+                            Value::Text(t) => {
+                                write_filter_key(out, obj_start, key);
+                                push_json_str(out, &t.flat());
+                            }
+                            Value::List(list) if key == "color" => {
+                                let list = list.borrow();
+                                write_filter_key(out, obj_start, "color");
+                                if is_rays {
+                                    if let Some(hex) = crate::natives::appearance::filter_color_matrix_to_hex(&list) {
+                                        push_json_str(out, &hex);
+                                        continue;
+                                    }
+                                }
+                                out.push('[');
+                                for (idx, item) in list.items.iter().enumerate() {
+                                    if idx > 0 {
+                                        out.push(',');
+                                    }
+                                    match item {
+                                        Value::Num(n) if n.is_finite() => push_json_compact_f32(out, *n),
+                                        Value::Text(t) => push_json_str(out, &t.flat()),
+                                        _ => out.push_str("null"),
+                                    }
+                                }
+                                out.push(']');
+                            }
+                            _ => {}
+                        }
+                    }
                 }
             }
-            v.clone()
-        };
-        Some(
-            tracks
-                .iter()
-                .filter(live)
-                .map(|t| {
-                    json!({
-                        "s": t.start, "l": t.loops, "parallel": t.parallel,
-                        "st": t.steps.iter().map(|st| json!({
-                            "t": st.time, "e": st.easing,
-                            "v": st.vars.iter().map(|(k, from, to)| json!([k, scale_val(k, from), scale_val(k, to)])).collect::<Vec<_>>(),
-                        })).collect::<Vec<_>>(),
-                    })
-                })
-                .collect(),
-        )
+            out.push('}');
+        }
+        if !emitted_any {
+            out.truncate(arr_start);
+            return false;
+        }
+        out.push(']');
+        true
     }
 
     /// Serialize the constant values of a particle set. Weighted icon and
@@ -1937,11 +2220,12 @@ impl Vm {
                     write_field(out, start_len, "f");
                     push_json_f32(out, flags_val);
                 }
-                {
+                if self.ext.animations.contains_key(&id) {
                     let now = self.caches.view_time.unwrap_or(self.time);
-                    if let Some(an) = self.serialize_anim_tracks(id, now, inherited_alpha_scale) {
-                        write_field(out, start_len, "an");
-                        push_json_val(out, &Json::Array(an));
+                    let before = out.len();
+                    write_field(out, start_len, "an");
+                    if !self.write_anim_tracks_json(out, id, now, inherited_alpha_scale) {
+                        out.truncate(before);
                     }
                 }
                 if let Some(blend) = num(sym::BLEND_MODE).filter(|n| *n != 0.0) {
@@ -1957,14 +2241,17 @@ impl Vm {
                     } else {
                         None
                     };
-                    if let Some(matrix) = matrix.filter(|m| *m != [1.0, 0.0, 0.0, 0.0, 1.0, 0.0]) {
+                    if let Some(matrix) = matrix
+                        .map(|m| m.map(snap_zero_f32))
+                        .filter(|m| *m != [1.0, 0.0, 0.0, 0.0, 1.0, 0.0])
+                    {
                         write_field(out, start_len, "tr");
                         out.push('[');
                         for (idx, m) in matrix.iter().enumerate() {
                             if idx > 0 {
                                 out.push(',');
                             }
-                            push_json_f32(out, *m);
+                            push_json_compact_f32(out, *m);
                         }
                         out.push(']');
                     }
@@ -1982,68 +2269,12 @@ impl Vm {
                             }
                         }
                     }
-                    if let Some(Value::List(filters)) = o.vars.get_sym(sym::FILTERS) {
-                        let filter_ids: Vec<ObjId> = filters.borrow().items.iter().filter_map(Value::as_ref).collect();
-                        let mut result = Vec::new();
-                        for fid in filter_ids {
-                            if self.obj(fid).is_none_or(|f| self.ty_dm_filter != Some(f.ty)) { continue; }
-                            let mut data = Map::new();
-                            let is_rays = self.obj(fid).unwrap().vars.get_sym(sym::TYPE)
-                                .is_some_and(|v| self.flat(v).as_ref() == "rays");
-                            for &key in FILTER_FIELDS {
-                                let value = match self.obj(fid).unwrap().vars.get(&self.syms, key) {
-                                    Some(Value::Num(n)) if key != "color" && n.is_finite() => json!(n),
-                                    Some(Value::Text(t)) => json!(t.flat().to_string()),
-                                    Some(Value::List(list)) if key == "color" => {
-                                        let list = list.borrow();
-                                        let map_item = |v: &Value| match v {
-                                            Value::Num(n) if n.is_finite() => json!(n),
-                                            Value::Text(t) => json!(t.flat().to_string()),
-                                            _ => Json::Null,
-                                        };
-                                        if is_rays {
-                                            if let Some(hex) = crate::natives::appearance::filter_color_matrix_to_hex(&list) {
-                                                json!(hex)
-                                            } else {
-                                                Json::Array(list.items.iter().map(map_item).collect())
-                                            }
-                                        } else {
-                                            Json::Array(list.items.iter().map(map_item).collect())
-                                        }
-                                    }
-                                    _ => continue,
-                                };
-                                data.insert(key.into(), value);
-                            }
-                            if let Some(icon_val) = self.obj(fid).and_then(|f| f.vars.get(&self.syms, "icon").cloned()) {
-                                match self.icon_var_value(icon_val) {
-                                    Value::Resource(r) => { data.insert("icon".into(), json!(r.to_string())); }
-                                    Value::Text(t) => { data.insert("icon".into(), json!(t.flat().to_string())); }
-                                    _ => {}
-                                }
-                            }
-                            if let Some(tr_val) = self.obj(fid).and_then(|f| f.vars.get(&self.syms, "transform").cloned()) {
-                                if self.is_matrix(&tr_val) {
-                                    let m = self.mat_of(tr_val.as_ref().unwrap());
-                                    if m.iter().all(|n| n.is_finite()) {
-                                        data.insert("transform".into(), json!(m.to_vec()));
-                                    }
-                                } else if let Value::List(list) = tr_val {
-                                    let nums: Option<Vec<f32>> = list.borrow().items.iter().map(|v| v.as_num()).collect();
-                                    if let Some(nums) = nums.filter(|v| v.len() == 6 && v.iter().all(|n| n.is_finite())) {
-                                        data.insert("transform".into(), json!(nums));
-                                    }
-                                }
-                            }
-                            let now = self.caches.view_time.unwrap_or(self.time);
-                            if let Some(an) = self.serialize_anim_tracks(fid, now, None) {
-                                data.insert("an".into(), Json::Array(an));
-                            }
-                            result.push(Json::Object(data));
-                        }
-                        if !result.is_empty() {
-                            write_field(out, start_len, "filters");
-                            push_json_val(out, &Json::Array(result));
+                    if let Some(Value::List(filters)) = o.vars.get_sym(sym::FILTERS).cloned() {
+                        let now = self.caches.view_time.unwrap_or(self.time);
+                        let before = out.len();
+                        write_field(out, start_len, "filters");
+                        if !self.write_filters_json(out, &filters, now) {
+                            out.truncate(before);
                         }
                     }
                 }
@@ -2287,16 +2518,53 @@ impl Vm {
 #[allow(dead_code)]
 pub const FLOAT: (f32, f32) = (FLOAT_LAYER, FLOAT_PLANE);
 
+#[inline]
+pub(crate) fn snap_zero_f32(n: f32) -> f32 {
+    if n.abs() < WIRE_ZERO_EPSILON { 0.0 } else { n }
+}
+
 pub(crate) fn push_json_str(out: &mut String, s: &str) {
     if !s.bytes().any(|b| b < 0x20 || b == b'"' || b == b'\\') {
         out.push('"');
         out.push_str(s);
         out.push('"');
-    } else if let Ok(escaped) = serde_json::to_string(s) {
-        out.push_str(&escaped);
-    } else {
-        out.push_str("\"\"");
+        return;
     }
+    out.push('"');
+    let bytes = s.as_bytes();
+    let mut start = 0;
+    for (i, &b) in bytes.iter().enumerate() {
+        let esc = match b {
+            b'"' => "\\\"",
+            b'\\' => "\\\\",
+            0x08 => "\\b",
+            0x0c => "\\f",
+            b'\n' => "\\n",
+            b'\r' => "\\r",
+            b'\t' => "\\t",
+            0x00..=0x1f => {
+                if i > start {
+                    out.push_str(&s[start..i]);
+                }
+                const HEX: &[u8; 16] = b"0123456789abcdef";
+                out.push_str("\\u00");
+                out.push(HEX[(b >> 4) as usize] as char);
+                out.push(HEX[(b & 0x0f) as usize] as char);
+                start = i + 1;
+                continue;
+            }
+            _ => continue,
+        };
+        if i > start {
+            out.push_str(&s[start..i]);
+        }
+        out.push_str(esc);
+        start = i + 1;
+    }
+    if start < s.len() {
+        out.push_str(&s[start..]);
+    }
+    out.push('"');
 }
 
 pub(crate) fn push_json_f32(out: &mut String, n: f32) {
@@ -2314,6 +2582,103 @@ pub(crate) fn push_json_f32(out: &mut String, n: f32) {
         }
     }
     out.push_str("null");
+}
+
+/// Write a finite `f32` in compact JSON form: snaps near-zero float epsilons
+/// (`|n| < 1e-6 -> 0`) and emits exact whole numbers as integers (`0` instead
+/// of `0.0`, `1` instead of `1.0`) to shrink JSON/DMRB string-pool payloads.
+#[inline]
+pub(crate) fn push_json_compact_f32(out: &mut String, n: f32) {
+    use std::fmt::Write as _;
+    if !n.is_finite() {
+        out.push_str("null");
+        return;
+    }
+    let n = snap_zero_f32(n);
+    if n.fract() == 0.0 && (-16_777_216.0..=16_777_216.0).contains(&n) {
+        let _ = write!(out, "{}", n as i64);
+        return;
+    }
+    push_json_f32(out, n);
+}
+
+#[inline]
+fn push_json_f64_fallback(out: &mut String, n: f64) {
+    if !n.is_finite() {
+        out.push_str("null");
+        return;
+    }
+    let mut buf = [0u8; 64];
+    let mut cur = std::io::Cursor::new(&mut buf[..]);
+    if serde_json::to_writer(&mut cur, &n).is_ok() {
+        let len = cur.position() as usize;
+        if let Ok(s) = std::str::from_utf8(&buf[..len]) {
+            out.push_str(s);
+            return;
+        }
+    }
+    out.push_str("null");
+}
+
+#[inline]
+fn write_anim_step_val(out: &mut String, key: &str, v: &Json, alpha_scale: Option<f32>) {
+    if key == "a" {
+        if let (Some(scale), Some(n)) = (alpha_scale, v.as_f64()) {
+            push_json_compact_f32(out, (n * f64::from(scale)).clamp(0.0, 255.0) as f32);
+            return;
+        }
+    }
+    write_anim_json_value(out, v);
+}
+
+fn write_anim_json_value(out: &mut String, v: &Json) {
+    use std::fmt::Write as _;
+    match v {
+        Json::Null => out.push_str("null"),
+        Json::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        Json::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                let _ = write!(out, "{i}");
+            } else if let Some(u) = n.as_u64() {
+                let _ = write!(out, "{u}");
+            } else if let Some(f) = n.as_f64() {
+                // DM values are `f32` promoted to `f64` inside `serde_json::Value`.
+                // Narrowing back to `f32` strips `f32->f64` noise (e.g. `0.10000000149011612`
+                // -> `0.1`) and snaps near-zero trig epsilons (`1.2246468e-16` -> `0`).
+                let f32_val = f as f32;
+                if f32_val.is_finite() {
+                    push_json_compact_f32(out, f32_val);
+                } else {
+                    push_json_f64_fallback(out, f);
+                }
+            } else {
+                out.push_str("null");
+            }
+        }
+        Json::String(s) => push_json_str(out, s),
+        Json::Array(arr) => {
+            out.push('[');
+            for (idx, item) in arr.iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                write_anim_json_value(out, item);
+            }
+            out.push(']');
+        }
+        Json::Object(map) => {
+            out.push('{');
+            for (idx, (k, val)) in map.iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                push_json_str(out, k);
+                out.push(':');
+                write_anim_json_value(out, val);
+            }
+            out.push('}');
+        }
+    }
 }
 
 pub(crate) fn push_json_val(out: &mut String, v: &Json) {
@@ -2542,7 +2907,7 @@ mod tests {
         vm.boot(&[]).unwrap();
         let a = vm.tags["plain"];
         let json = vm.appearance_json(&Value::Ref(a), None, 0).unwrap();
-        assert_eq!(json["tr"], json!([0.0, -1.0, 4.0, 1.0, 0.0, -2.0]));
+        assert_eq!(json["tr"], json!([0, -1, 4, 1, 0, -2]));
         assert_eq!(json["particles"]["width"], 64.0);
         assert_eq!(json["particles"]["height"], 48.0);
         assert_eq!(json["particles"]["bound1"], json!([-20.0, -10.0, -5.0]));
@@ -2608,7 +2973,7 @@ mod tests {
         assert!(filters[1].get("x").is_none());
         // Valid hex `color` and 6-element `transform` list must be emitted.
         assert_eq!(filters[2]["color"], "#ff00aa");
-        assert_eq!(filters[3]["transform"], json!([1.0, 0.0, 0.0, 0.0, 1.0, 0.0]));
+        assert_eq!(filters[3]["transform"], json!([1, 0, 0, 0, 1, 0]));
     }
 
     #[test]
@@ -2733,8 +3098,8 @@ mod tests {
         assert_eq!(an[0]["l"], -1);
         let steps = an[0]["st"].as_array().unwrap();
         assert_eq!(steps.len(), 2);
-        assert_eq!(steps[0]["v"][0], json!(["a", 0.0, 200.0]));
-        assert_eq!(steps[1]["v"][0], json!(["a", 200.0, 0.0]));
+        assert_eq!(steps[0]["v"][0], json!(["a", 0, 200]));
+        assert_eq!(steps[1]["v"][0], json!(["a", 200, 0]));
     }
 
     #[test]
@@ -2794,17 +3159,17 @@ mod tests {
         assert_eq!(filters[0]["type"], "alpha");
         assert_eq!(filters[0]["name"], "completion_mask");
         assert_eq!(filters[0]["icon"], "completion_mask.dmi");
-        assert_eq!(filters[0]["y"], -40.0);
+        assert_eq!(filters[0]["y"], -40);
         let an = filters[0]["an"].as_array().expect("completion_mask y animation emitted");
         assert_eq!(an.len(), 1);
-        assert_eq!(an[0]["st"][0]["v"][0], json!(["y", -56.0, -40.0]));
+        assert_eq!(an[0]["st"][0]["v"][0], json!(["y", -56, -40]));
 
         // Verify DMRB binary_view round-trips the animated alpha mask filter losslessly.
         let bin = dmrun_protocol::binary_view::app_from_json(&json).unwrap();
         let back = dmrun_protocol::binary_view::app_to_json(&bin);
         assert_eq!(back["o"][1]["filters"][0]["icon"], "completion_mask.dmi");
-        assert_eq!(back["o"][1]["filters"][0]["y"], -40.0);
-        assert_eq!(back["o"][1]["filters"][0]["an"][0]["st"][0]["v"][0], json!(["y", -56.0, -40.0]));
+        assert_eq!(back["o"][1]["filters"][0]["y"], -40);
+        assert_eq!(back["o"][1]["filters"][0]["an"][0]["st"][0]["v"][0], json!(["y", -56, -40]));
     }
 
     #[test]
@@ -3194,6 +3559,234 @@ mod tests {
         let AppRef::Inline(decoded_app) = &decoded.atoms[0].app else { panic!("expected inline app") };
         let rt_json = app_to_json(decoded_app);
         assert_eq!(rt_json["dp"], 1);
+    }
+
+    #[test]
+    fn direct_streamed_an_and_filters_compact_encoding_escaping_and_dmrb_roundtrip() {
+        use crate::natives::{AnimStep, AnimTrack};
+        use dmrun_protocol::binary_view::{app_from_json, app_to_json};
+
+        let dir = tempfile::tempdir().unwrap();
+        let dme = dir.path().join("compact_an_filters.dme");
+        std::fs::write(&dme, r##"
+/obj/actor
+    icon = 'actor.dmi'
+    icon_state = "idle"
+/world/New()
+    ..()
+    var/obj/actor/A = new()
+    A.tag = "actor"
+    A.filters += filter(type = "drop_shadow", name = "q\"\\line\n\t", color = "#112233", size = 1.5, x = 0, y = 2)
+    A.filters += filter(type = "rays", name = "sun", color = "#ffaa00", size = 16, density = 10)
+"##).unwrap();
+        let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+        let mut vm = Vm::new(ctx, tree, dir.path().into(), Default::default());
+        vm.boot(&[]).unwrap();
+        let actor = vm.tags["actor"];
+
+        // Attach a matrix with near-zero trig epsilon on the first filter and animate it.
+        let filter_ids: Vec<ObjId> = match vm.obj(actor).unwrap().vars.get_sym(sym::FILTERS) {
+            Some(Value::List(l)) => l.borrow().items.iter().filter_map(Value::as_ref).collect(),
+            _ => panic!("expected filters list"),
+        };
+        let tr_sym = vm.intern("transform");
+        let eps_mat = vm.new_matrix([-1.0, 1.2246468e-16, -0.0, -1.2246468e-16, -1.0, 0.0]).unwrap();
+        vm.gc_assign_own_sym(filter_ids[0], tr_sym, eps_mat);
+        vm.ext.animations.insert(filter_ids[0], vec![AnimTrack {
+            parallel: false,
+            start: 10.0,
+            loops: 1,
+            steps: vec![AnimStep {
+                time: 2.0,
+                easing: 0,
+                vars: vec![("size", json!(1.5_f32), json!(0.1_f32))],
+            }],
+        }]);
+
+        // Attach two actor animation tracks: one default non-parallel linear, one parallel cubic easing.
+        vm.time = 10.0;
+        vm.ext.animations.insert(actor, vec![
+            AnimTrack {
+                parallel: false,
+                start: 10.0,
+                loops: 1,
+                steps: vec![AnimStep {
+                    time: 2.0,
+                    easing: 0,
+                    vars: vec![
+                        ("tr", json!([1.0_f32, 0.0_f32, 0.0_f32, 0.0_f32, 1.0_f32, 0.0_f32]),
+                               json!([-1.0_f32, 1.2246468e-16_f32, -0.0_f32, -1.2246468e-16_f32, -1.0_f32, 5e-7_f32])),
+                        ("x", json!(0.0_f32), json!(12.0_f32)),
+                    ],
+                }],
+            },
+            AnimTrack {
+                parallel: true,
+                start: 10.5,
+                loops: -1,
+                steps: vec![AnimStep {
+                    time: 1.5,
+                    easing: 3,
+                    vars: vec![("a", json!(255.0_f32), json!(100.0_f32))],
+                }],
+            },
+        ]);
+
+        let raw = vm.appearance_json_str(&Value::Ref(actor), None, 0).unwrap();
+        // Default fields `"parallel":false` and `"e":0` must be omitted; `"l"` must remain present.
+        assert!(!raw.contains("\"parallel\":false"), "parallel:false must be omitted: {raw}");
+        assert!(!raw.contains("\"e\":0"), "e:0 must be omitted: {raw}");
+        assert!(!raw.contains("e-16"), "near-zero trig epsilons must be snapped to 0: {raw}");
+        assert!(!raw.contains("0.10000000149"), "f32->f64 noise must be stripped: {raw}");
+        assert!(raw.contains("\"parallel\":true"), "parallel:true must be emitted: {raw}");
+        assert!(raw.contains("\"e\":3"), "non-zero easing must be emitted: {raw}");
+        assert!(raw.contains("\"l\":1"), "loop count l must always be emitted for web parity: {raw}");
+        assert!(raw.contains("[-1,0,0,0,-1,0]"), "snapped 180-deg matrix must be compact: {raw}");
+
+        // Must parse as valid RFC 8259 JSON with properly escaped filter name.
+        let parsed: Json = serde_json::from_str(&raw).expect("valid RFC 8259 JSON");
+        let filters = parsed["filters"].as_array().unwrap();
+        assert_eq!(filters.len(), 2);
+        assert_eq!(filters[0]["name"], "q\"\\line\n\t");
+        assert_eq!(filters[0]["transform"], json!([-1, 0, 0, 0, -1, 0]));
+        assert_eq!(filters[0]["an"][0]["st"][0]["v"][0], json!(["size", 1.5, 0.1]));
+        assert_eq!(filters[1]["color"], "#ffaa00");
+
+        let an = parsed["an"].as_array().unwrap();
+        assert_eq!(an.len(), 2);
+        assert!(an[0].get("parallel").is_none());
+        assert_eq!(an[0]["l"], 1);
+        assert!(an[0]["st"][0].get("e").is_none());
+        assert_eq!(an[0]["st"][0]["v"][0], json!(["tr", [1, 0, 0, 0, 1, 0], [-1, 0, 0, 0, -1, 0]]));
+        assert_eq!(an[1]["parallel"], true);
+        assert_eq!(an[1]["l"], -1);
+        assert_eq!(an[1]["st"][0]["e"], 3);
+
+        // Verify alpha scaling helper streams scaled alpha cleanly.
+        let mut scaled_out = String::new();
+        assert!(vm.write_anim_tracks_json(&mut scaled_out, actor, 10.0, Some(0.5)));
+        let scaled: Json = serde_json::from_str(&scaled_out).unwrap();
+        assert_eq!(scaled[1]["st"][0]["v"][0], json!(["a", 127.5, 50]));
+
+        // Verify DMRB binary_view round-trips compact `an` & `filters` cleanly.
+        let bin = app_from_json(&parsed).unwrap();
+        let back = app_to_json(&bin);
+        assert_eq!(back["an"], parsed["an"]);
+        assert_eq!(back["filters"], parsed["filters"]);
+    }
+
+    #[test]
+    fn transform_epsilon_snapping_omits_near_identity_and_cleans_trig_noise() {
+        let dir = tempfile::tempdir().unwrap();
+        let dme = dir.path().join("tr_epsilon.dme");
+        std::fs::write(&dme, r#"
+/obj/spinner
+    icon = 'spin.dmi'
+    icon_state = "s"
+/world/New()
+    ..()
+    var/obj/spinner/A = new()
+    A.tag = "rot180"
+    var/obj/spinner/B = new()
+    B.tag = "near_id"
+"#).unwrap();
+        let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+        let mut vm = Vm::new(ctx, tree, dir.path().into(), Default::default());
+        vm.boot(&[]).unwrap();
+
+        let rot180 = vm.tags["rot180"];
+        let m180 = vm.new_matrix([-1.0, 1.2246468e-16, -0.0, -1.2246468e-16, -1.0, 5e-7]).unwrap();
+        vm.set_var(&Value::Ref(rot180), "transform", m180).unwrap();
+        let raw180 = vm.appearance_json_str(&Value::Ref(rot180), None, 0).unwrap();
+        assert!(raw180.contains("\"tr\":[-1,0,0,0,-1,0]"), "expected snapped compact matrix, got: {raw180}");
+
+        let near_id = vm.tags["near_id"];
+        let mid = vm.new_matrix([1.0, 1.2246468e-16, -0.0, -1.2246468e-16, 1.0, -5e-7]).unwrap();
+        vm.set_var(&Value::Ref(near_id), "transform", mid).unwrap();
+        let raw_id = vm.appearance_json_str(&Value::Ref(near_id), None, 0).unwrap();
+        assert!(!raw_id.contains("\"tr\""), "near-identity matrix must omit tr: {raw_id}");
+    }
+
+    #[test]
+    fn appearance_cache_sweep_reclaims_dead_entries_preserves_live_identity_and_gc_integrity() {
+        let dir = tempfile::tempdir().unwrap();
+        let dme = dir.path().join("app_cache_sweep.dme");
+        std::fs::write(&dme, r##"
+/obj/holder
+    icon = 'a.dmi'
+    icon_state = "base"
+/world/New()
+    ..()
+    var/obj/holder/Live1 = new()
+    Live1.tag = "live1"
+    var/obj/holder/Live2 = new()
+    Live2.tag = "live2"
+    var/mutable_appearance/kept = new()
+    kept.icon = 'a.dmi'
+    kept.icon_state = "kept"
+    var/mutable_appearance/kept_child = new()
+    kept_child.icon = 'a.dmi'
+    kept_child.icon_state = "kept_child"
+    kept.overlays += kept_child
+    Live1.overlays += kept
+    Live2.overlays += kept
+
+    // Generate 120 transient dynamic nested appearances with filters + transforms, then drop them.
+    var/obj/holder/Temp = new()
+    for(var/i = 1 to 120)
+        var/mutable_appearance/child = new()
+        child.icon = 'b.dmi'
+        child.icon_state = "child_[i]"
+        child.pixel_x = i
+        var/mutable_appearance/parent = new()
+        parent.icon = 'b.dmi'
+        parent.icon_state = "parent_[i]"
+        parent.transform = matrix(1, 0, i, 0, 1, 0)
+        parent.filters += filter(type = "outline", size = 1, color = "#ff0000")
+        parent.overlays += child
+        Temp.overlays = list(parent)
+    Temp.overlays = list()
+    del(Temp)
+"##).unwrap();
+        let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+        let mut vm = Vm::new(ctx, tree, dir.path().into(), Default::default());
+        vm.gc_verify_override = Some((1, true));
+        vm.boot(&[]).unwrap();
+        vm.collect_garbage().unwrap();
+
+        let live1 = vm.tags["live1"];
+        let live2 = vm.tags["live2"];
+        let live1_ov_id = match vm.get_var(&Value::Ref(live1), "overlays").unwrap() {
+            Value::List(l) => l.borrow().items[0].as_ref().unwrap(),
+            _ => panic!("expected overlays list"),
+        };
+        let live2_ov_id = match vm.get_var(&Value::Ref(live2), "overlays").unwrap() {
+            Value::List(l) => l.borrow().items[0].as_ref().unwrap(),
+            _ => panic!("expected overlays list"),
+        };
+        assert_eq!(live1_ov_id, live2_ov_id, "identical live appearances must share ObjId");
+
+        let before = vm.appearance_cache.len();
+        assert!(before >= 240, "expected >= 240 interned appearances before sweep, got {before}");
+
+        // Lower watermark artificially to exercise `maybe_sweep_appearance_cache` trigger too.
+        vm.appearance_cache_sweep_at = 100;
+        let swept = vm.maybe_sweep_appearance_cache();
+        assert!(swept >= 238, "expected dead parent+child appearances to be swept, got {swept}");
+        assert!(vm.appearance_cache.len() <= 10, "only live appearances should remain, got {}", vm.appearance_cache.len());
+        assert_eq!(vm.appearance_cache_sweep_at, APPEARANCE_CACHE_HIGH_WATER);
+
+        // Drain newly freed child /dm_filter and /matrix objects with fatal GC drift verification active!
+        vm.collect_garbage().unwrap();
+
+        // Live appearances & their nested children must remain intact and still intern identically.
+        assert!(vm.obj(live1_ov_id).is_some(), "live interned appearance must survive sweep");
+        let app1 = vm.to_appearance(&Value::Ref(live1)).unwrap().as_ref().expect("live1 appearance");
+        let app2 = vm.to_appearance(&Value::Ref(live2)).unwrap().as_ref().expect("live2 appearance");
+        assert_eq!(app1, app2, "identical live objects must still intern to identical appearance ObjId");
+        let live_json = vm.appearance_json(&Value::Ref(live1), None, 0).unwrap();
+        assert_eq!(live_json["o"][0]["s"], "kept");
+        assert_eq!(live_json["o"][0]["o"][0]["s"], "kept_child");
     }
 
 }

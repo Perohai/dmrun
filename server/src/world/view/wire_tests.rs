@@ -723,10 +723,10 @@ fn flick_is_one_cue_and_balloon_steps_share_the_initial_view_clock() {
     let tracks = image[5]["an"].as_array().unwrap();
     assert_eq!(tracks.len(), 2);
     assert_eq!(tracks[0]["s"], tracks[1]["s"]);
-    assert_eq!(tracks[0]["st"], serde_json::json!([{"t": 20.0, "e": 0, "v": [["y", 0.0, 38.0]]}]));
+    assert_eq!(tracks[0]["st"], serde_json::json!([{"t": 20, "v": [["y", 0, 38]]}]));
     assert_eq!(tracks[1]["st"], serde_json::json!([
-        {"t": 2.0, "e": 0, "v": [["a", 0.0, 255.0]]},
-        {"t": 18.0, "e": 0, "v": [["a", 255.0, 0.0]]},
+        {"t": 2, "v": [["a", 0, 255]]},
+        {"t": 18, "v": [["a", 255, 0]]},
     ]));
     vm.tick();
     assert!(peer.rx.try_iter().all(|wire| !wire.contains("\"t\":\"flick\"")));
@@ -3768,12 +3768,12 @@ fn client_pixel_offset_and_animate_expand_pvs_preserve_los_and_stream_json_and_d
     assert_eq!(j1["wt"], 50.0);
     let anim = j1["clientAnim"].as_array().expect("clientAnim array");
     assert_eq!(anim.len(), 1);
-    assert_eq!(anim[0]["s"], 50.0);
-    assert_eq!(anim[0]["st"][0]["t"], 11.0);
+    assert_eq!(anim[0]["s"], 50);
+    assert_eq!(anim[0]["st"][0]["t"], 11);
     assert_eq!(anim[0]["st"][0]["e"], 3);
     assert_eq!(
         anim[0]["st"][0]["v"],
-        serde_json::json!([["x", 0.0, 192.0], ["y", 0.0, 0.0]])
+        serde_json::json!([["x", 0, 192], ["y", 0, 0]])
     );
     // sightShade / sightOpaque hex length must remain exact for nominal 5x5 = 25 bits = 7 hex nibbles!
     if let Some(shade) = j1["sightShade"].as_str() {
@@ -3827,7 +3827,7 @@ fn client_pixel_offset_and_animate_expand_pvs_preserve_los_and_stream_json_and_d
     assert!(j2.get("eyePixel").is_none(), "eyePixel must be omitted when target is [0, 0]");
     assert_eq!(
         j2["clientAnim"][0]["st"][0]["v"],
-        serde_json::json!([["x", 192.0, 0.0], ["y", 0.0, 0.0]])
+        serde_json::json!([["x", 192, 0], ["y", 0, 0]])
     );
     assert!(vm.clients[&client_j].view_contains(beacon_id), "peered tiles stay streamed while sliding back");
     let b2_frame = decode_view_frame(&read_dmrb(&mut ws_bin)).unwrap();

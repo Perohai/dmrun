@@ -4882,30 +4882,13 @@ impl Vm {
     }
 
     fn serialize_client_anim(&self, client: ObjId, now: f32) -> Option<String> {
-        let tracks = self.ext.animations.get(&client)?;
-        let live = |t: &&crate::natives::AnimTrack| {
-            t.loops <= 0 || t.start + t.duration() * t.loops as f32 > now
-        };
-        if !tracks.iter().any(|t| live(&t)) {
+        if !self.ext.animations.contains_key(&client) {
             return None;
         }
-        let an: Vec<serde_json::Value> = tracks
-            .iter()
-            .filter(live)
-            .map(|t| {
-                serde_json::json!({
-                    "s": t.start,
-                    "l": t.loops,
-                    "parallel": t.parallel,
-                    "st": t.steps.iter().map(|st| serde_json::json!({
-                        "t": st.time,
-                        "e": st.easing,
-                        "v": st.vars.iter().map(|(k, from, to)| serde_json::json!([k, from, to])).collect::<Vec<_>>(),
-                    })).collect::<Vec<_>>(),
-                })
-            })
-            .collect();
-        let json = serde_json::Value::Array(an).to_string();
+        let mut json = String::with_capacity(96);
+        if !self.write_anim_tracks_json(&mut json, client, now, None) {
+            return None;
+        }
         (json.len() <= MAX_CLIENT_ANIM_BYTES).then_some(json)
     }
 

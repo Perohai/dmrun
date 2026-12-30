@@ -3229,6 +3229,8 @@ pub struct Vm {
     pub(crate) vm_stats: crate::vm_code::VmStats,
     /// Interned appearances by content.
     pub appearance_cache: HashMap<crate::appearance::AppearanceKey, ObjId>,
+    /// Next `appearance_cache.len()` threshold at which dead appearances are swept.
+    pub(crate) appearance_cache_sweep_at: usize,
     pub(crate) snapshot_stack: Vec<ObjId>,
     pub(crate) float_fields_cache: Option<Vec<Value>>,
     pub(crate) appearance_key_buf: Vec<crate::appearance::AKey>,

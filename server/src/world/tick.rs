@@ -376,6 +376,14 @@ impl Vm {
                 self.report(&e);
             }
         }
+        // Reclaim dead unreferenced interned appearances once the cache crosses its high-water mark.
+        if self.appearance_cache.len() >= self.appearance_cache_sweep_at {
+            if self.maybe_sweep_appearance_cache() > 0 && self.has_runnable_gc() {
+                if let Err(e) = self.collect_garbage_for_tick() {
+                    self.report(&e);
+                }
+            }
+        }
         let frame_time = self.time;
         self.time += self.clock_tick_lag;
         self.clock_tick += 1;

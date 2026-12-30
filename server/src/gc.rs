@@ -149,7 +149,7 @@ impl ExpressionCounts {
     }
 
     #[inline]
-    fn count(&self, id: ObjId) -> u32 {
+    pub(crate) fn count(&self, id: ObjId) -> u32 {
         let slot = self.slots[id.0 as usize % Self::SLOTS];
         if slot.0 == id.0 {
             slot.1
@@ -1619,7 +1619,7 @@ impl Vm {
         self.gc_expr_counts = Some(ExpressionCounts::from_census(census.expr_counts));
     }
 
-    fn ensure_gc_census(&mut self) {
+    pub(crate) fn ensure_gc_census(&mut self) {
         if self.gc_counts.is_none() {
             let census = Census::new(self);
             self.install_gc_census(census);
@@ -1955,7 +1955,7 @@ impl Vm {
         result
     }
 
-    fn gc_collection_running(&self) -> bool {
+    pub(crate) fn gc_collection_running(&self) -> bool {
         !self.gc_collecting.is_empty()
             && (self.gc_collecting.contains(&0) || self.yielders.iter().any(|ctx| self.gc_collecting.contains(&ctx.id)))
     }

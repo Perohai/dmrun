@@ -3000,6 +3000,8 @@ fn rebuild_appearance_cache(vm: &mut Vm, appearance_ids: &[ObjId]) -> Result<()>
     }
 
     vm.appearance_cache = rebuilt;
+    let remaining = vm.appearance_cache.len();
+    vm.appearance_cache_sweep_at = (remaining + (remaining / 2)).max(crate::appearance::APPEARANCE_CACHE_HIGH_WATER);
     vm.interned_appearance_changes = saved_changes;
     Ok(())
 }

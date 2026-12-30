@@ -140,7 +140,7 @@ pub(super) fn build_order_runs(old: &[Handle], index: &HashMap<ObjId, usize>, ne
                 .zip(&old[start..])
                 .take_while(|(a, b)| a.id == b.id)
                 .count();
-            if len >= 3 {
+            if len >= 2 {
                 ops.push(OrderOp::CopyRun { start: start as u32, len: len as u32 });
                 i += len;
                 continue;
@@ -184,7 +184,7 @@ pub(super) unsafe fn build_order_runs_wire(
             {
                 len += 1;
             }
-            if len >= 3 {
+            if len >= 2 {
                 ops.push(OrderOp::CopyRun { start: start as u32, len: len as u32 });
                 i += len;
                 continue;
@@ -1567,5 +1567,103 @@ mod tests {
         for i in 0..5 {
             assert_eq!(r3.atoms[i].app.icon_state.as_deref(), Some(format!("lit_turf_{i}").as_str()));
         }
+    }
+
+    #[test]
+    fn copy_run_len_2_threshold_encodes_and_roundtrips_seq_and_parallel() {
+        let make_row = |id: u32, x: i32| -> Handle {
+            let app = r#"{"i":"turf.dmi","s":"floor"}"#;
+            let json = format!(r#"[{id},{x},2,0,"floor",{app}]"#);
+            let app_start = json.find('{').unwrap();
+            let app_end = json.rfind('}').unwrap() + 1;
+            let row = WireRow::test_stub(ObjId(id), &json, app_start..app_end);
+            std::rc::Rc::new(super::rows::Row::test_from_wire(row))
+        };
+
+        // Build 60 baseline atoms with realistic high ObjIds (100_000..100_060).
+        let old: Vec<Handle> = (0..60u32).map(|i| make_row(100_000 + i, (i % 15) as i32)).collect();
+        let index: HashMap<ObjId, usize> = old.iter().enumerate().map(|(i, h)| (h.id, i)).collect();
+
+        // Fragment order into 2-atom runs separated by newly spawned combat effects (200_000+).
+        let mut new = Vec::new();
+        let mut next_new_id = 200_000u32;
+        for chunk in old.chunks_exact(2) {
+            new.push(chunk[0].clone());
+            new.push(chunk[1].clone());
+            new.push(make_row(next_new_id, 5));
+            next_new_id += 1;
+        }
+
+        let seq_order = build_order_runs(&old, &index, &new);
+        let par_order = unsafe {
+            build_order_runs_wire(rows::HandleSlice::from_slice(&old), &index, rows::HandleSlice::from_slice(&new))
+        };
+        assert_eq!(seq_order, par_order, "sequential and parallel order run builders must match");
+        let OrderUpdate::Runs(ref ops) = seq_order else {
+            panic!("expected OrderUpdate::Runs, got {seq_order:?}");
+        };
+        let copy2_count = ops.iter().filter(|op| matches!(op, OrderOp::CopyRun { len: 2, .. })).count();
+        assert_eq!(copy2_count, 30, "all 30 two-atom segments must encode as CopyRun(len=2)");
+        assert_eq!(ops.len(), 60, "30 CopyRun(len=2) + 30 Literals = 60 ops (down from 90)");
+
+        // Verify round-trip through full + delta DMRB encoding & decoding, plus strict byte savings.
+        let dict = dictionary::Dictionary::default();
+        let header = Header { cx: 5, cy: 2, rx: 8, ry: 8, tl: 0.5_f32.to_bits(), pipeline: true };
+        let eye = Eye { id: ObjId(1), mob: ObjId(1), z: 1, step: [0, 0], glide: 0, mount: None, pixel: [0, 0] };
+        let empty_guard = crate::fast::HashSet::default();
+        let extras = || BinaryViewExtras {
+            ext2: None,
+            eye,
+            time: None,
+            edge_guard: &empty_guard,
+            edge_forget: &[],
+            sight_shade: None,
+            sight_opaque: None,
+            sight_turf_opaque: None,
+            sight_flags: 0,
+            trace_move: None,
+            compact_dict: true,
+        };
+
+        let mut state_opt = BinaryClientState::default();
+        let mut dec = BinaryViewStreamDecoder::default();
+        let pkt_full = encode_view_binary(
+            header, (32, 32), &old, &[], None,
+            OrderUpdate::Unchanged, OrderUpdate::Unchanged, &[],
+            extras(), &dict, &mut state_opt, EncodeOptions::raw(),
+        );
+        dec.decode_and_apply(&pkt_full).unwrap();
+
+        let new_only: Vec<Handle> = new.iter().filter(|h| h.id.0 >= 200_000).cloned().collect();
+        let pkt_delta_len2 = encode_view_binary(
+            header, (32, 32), &new, &[], Some((&new_only, &[])),
+            seq_order.clone(), OrderUpdate::Unchanged, &[],
+            extras(), &dict, &mut state_opt, EncodeOptions::raw(),
+        );
+
+        // Compare against what len >= 3 (all literals for 2-atom chunks) would have emitted.
+        let mut state_lit = BinaryClientState::default();
+        let _ = encode_view_binary(
+            header, (32, 32), &old, &[], None,
+            OrderUpdate::Unchanged, OrderUpdate::Unchanged, &[],
+            extras(), &dict, &mut state_lit, EncodeOptions::raw(),
+        );
+        let all_literals = OrderUpdate::Runs(new.iter().map(|h| OrderOp::Literal(h.id.0)).collect());
+        let pkt_delta_lit = encode_view_binary(
+            header, (32, 32), &new, &[], Some((&new_only, &[])),
+            all_literals, OrderUpdate::Unchanged, &[],
+            extras(), &dict, &mut state_lit, EncodeOptions::raw(),
+        );
+        assert!(
+            pkt_delta_len2.len() < pkt_delta_lit.len(),
+            "CopyRun(len=2) delta ({}) must be strictly smaller than literal delta ({})",
+            pkt_delta_len2.len(),
+            pkt_delta_lit.len()
+        );
+
+        let resolved = dec.decode_and_apply(&pkt_delta_len2).expect("decode len=2 CopyRun delta");
+        let got_ids: Vec<u32> = resolved.atoms.iter().map(|a| a.id).collect();
+        let want_ids: Vec<u32> = new.iter().map(|h| h.id.0).collect();
+        assert_eq!(got_ids, want_ids, "CopyRun(len=2) must reconstruct exact atom order");
     }
 }

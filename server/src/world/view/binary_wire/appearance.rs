@@ -69,6 +69,18 @@ impl<'de> Visitor<'de> for Fields {
                     };
                     *field = value;
                 }
+                "filters" | "an" | "as" | "particles" => {
+                    let raw = map.next_value::<Option<&'de serde_json::value::RawValue>>()?;
+                    if let Some(raw) = raw.filter(|r| r.get() != "null") {
+                        let text = raw.get().to_owned();
+                        match key {
+                            "filters" => app.filters_json = Some(text),
+                            "an" => app.anim_tracks_json = Some(text),
+                            "as" => app.anim_slice_json = Some(text),
+                            _ => app.particles_json = Some(text),
+                        }
+                    }
+                }
                 "o" | "u" => {
                     let layers = map.next_value::<Option<Vec<Inline>>>()?.map(|items| {
                         items
@@ -106,6 +118,8 @@ fn streaming_matches_protocol_conversion() {
     for text in [
         r#"{"i":"a\"b","s":"idle","d":2,"l":-0.125,"p":-32767,"x":0,"y":1,"a":255,"b":2,"f":4}"#,
         r#"{"u":[{"d":2,"s":"one"}],"o":[{"u":[{"p":1}]}],"extra":9,"filters":[{"z":1.0}]}"#,
+        r##"{"an":[{"l":1,"s":10,"st":[{"t":2,"v":[["tr",[1,0,0,0,1,0],[-1,0,0,0,-1,0]]]}]}],"filters":[{"color":"#ffaa00","name":"q\"\\n","type":"rays"}]}"##,
+        r#"{"an":null,"filters":null,"as":null,"particles":null,"i":"a.dmi"}"#,
         r#"{"o":[null,5,[6,{"i":"a"}]],"u":[],"c":[null,1,0],"step":[1,2],"tr":[1,2,null,0,1,2]}"#,
         r#"{"i":3,"l":1e50,"d":1.5,"vi":-1,"mt":null,"f":null,"s":"test"}"#,
     ] {

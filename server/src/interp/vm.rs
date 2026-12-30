@@ -217,6 +217,7 @@ impl Vm {
             value_vec_pool: Vec::new(),
             vm_stats: Default::default(),
             appearance_cache: HashMap::default(),
+            appearance_cache_sweep_at: crate::appearance::APPEARANCE_CACHE_HIGH_WATER,
             snapshot_stack: Vec::new(),
             float_fields_cache: None,
             appearance_key_buf: Vec::new(),
