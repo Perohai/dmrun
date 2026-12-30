@@ -35,7 +35,7 @@ pub enum ZoomMode {
     /// Crisp nearest-neighbor scaling (BYOND default `"normal"`).
     #[default]
     Normal,
-    /// Stretched / aspect-free scaling (`"distort"`).
+    /// Fractional nearest-neighbor scaling (`"distort"`, honors `letterbox`).
     Distort,
     /// Bilinear smoothed scaling (`"blur"`).
     Blur,
@@ -100,8 +100,8 @@ pub fn compute_stage_present_rect(
         return [sx, sy, 0, 0];
     }
 
-    // `Distort` or `letterbox == false` stretches to fill the stage rectangle completely.
-    if cfg.zoom_mode == ZoomMode::Distort || !cfg.letterbox {
+    // `letterbox == false` stretches to fill the stage rectangle completely.
+    if !cfg.letterbox {
         return [sx, sy, sw, sh];
     }
 
@@ -2466,14 +2466,37 @@ mod tests {
         let r2 = compute_stage_present_rect([0, 0, 1000, 1000], [480.0, 480.0], &cfg_fixed);
         assert_eq!(r2, [140, 140, 720, 720]);
 
-        // Distort mode fills full stage even when non-square.
-        let cfg_distort = ViewportConfig {
+        // BYOND `zoom-mode=distort` means fractional nearest-neighbor filtering, NOT aspect-free
+        // stretching: with `letterbox: true` it preserves aspect ratio (pillarbox/letterbox bars).
+        let cfg_distort_letterbox = ViewportConfig {
+            zoom_mode: ZoomMode::Distort,
+            letterbox: true,
+            integer_crisp: false,
+            ..cfg
+        };
+        // 21:9 ultrawide (3440x1440) displaying a square 480x480 map -> centered 1440x1440 with 1000px pillarbox bars.
+        let r_ultra = compute_stage_present_rect(
+            [0, 0, 3440, 1440],
+            [480.0, 480.0],
+            &cfg_distort_letterbox,
+        );
+        assert_eq!(r_ultra, [1000, 0, 1440, 1440]);
+        // Narrow tall stage (600x900) displaying a 608x480 (19x15) map -> letterbox bars top & bottom.
+        let r_narrow = compute_stage_present_rect(
+            [10, 20, 600, 900],
+            [608.0, 480.0],
+            &cfg_distort_letterbox,
+        );
+        assert_eq!(r_narrow, [10, 233, 600, 474]);
+
+        // Only `letterbox: false` stretches to fill the full non-square stage.
+        let cfg_stretch = ViewportConfig {
             zoom_mode: ZoomMode::Distort,
             letterbox: false,
             integer_crisp: false,
             ..cfg
         };
-        let r3 = compute_stage_present_rect([10, 20, 1200, 800], [480.0, 480.0], &cfg_distort);
+        let r3 = compute_stage_present_rect([10, 20, 1200, 800], [480.0, 480.0], &cfg_stretch);
         assert_eq!(r3, [10, 20, 1200, 800]);
     }
 

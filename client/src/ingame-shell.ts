@@ -1015,6 +1015,7 @@ export abstract class InGameShellController {
             geometryRevision: st.geometryRevision,
           });
         }
+        this.syncSubMaps(w);
       },
       onDockBack: () => {
         if (sessionRef) this.finishDockBack(w, sessionRef.frame);
@@ -1087,6 +1088,7 @@ export abstract class InGameShellController {
       this.frameOutput.set(frame, popState);
     }
 
+    this.syncSubMaps(w);
     this.updateCenterWindowsButton();
     this.updateFramelessActions();
     session.focus();
@@ -1178,6 +1180,7 @@ export abstract class InGameShellController {
     }
     this.updateWindowInput(w, true);
     this.syncPopOutControls(w);
+    this.syncSubMaps(w);
     this.floating.focus(w.id);
     w.wantFocus = true;
     this.focusWindowIfRequested(w);
@@ -1196,6 +1199,7 @@ export abstract class InGameShellController {
     this.frameOutput.delete(popoutFrame);
     w.popout = undefined;
     w.box.classList.remove('win-popped-out');
+    this.syncSubMaps(w);
 
     if (w.selfManaged || w.keep) {
       if (w.onClose) this.send({ t: 'command', text: w.onClose });
@@ -1234,8 +1238,9 @@ export abstract class InGameShellController {
         this.panelKeys.release(st);
         this.releaseFrameWalk(popout.frame);
         this.frameOutput.delete(popout.frame);
-        popout.closeFromHost();
         w.box.classList.remove('win-popped-out');
+        this.syncSubMaps(w);
+        popout.closeFromHost();
       }
     }
   }
@@ -1769,6 +1774,7 @@ export abstract class InGameShellController {
         w.box.inert = true;
         w.frame.inert = true;
         this.floating.setVisible(w.id, false);
+        this.syncSubMaps(w);
         if (w.wantFocus) this.focusWindowIfRequested(w);
         this.updateCenterWindowsButton();
         return;
@@ -1782,8 +1788,9 @@ export abstract class InGameShellController {
       this.releaseFrameWalk(popout.frame);
       this.frameOutput.delete(popout.frame);
       w.popout = undefined;
-      popout.closeFromHost();
       w.box.classList.remove('win-popped-out');
+      this.syncSubMaps(w);
+      popout.closeFromHost();
       if (w.keep && w.lastHtml !== undefined) {
         if (w.replayBuffer) {
           w.replayBuffer.record({ func: 'update', text: '{"type":"close"}', single: true });
@@ -2517,17 +2524,39 @@ export abstract class InGameShellController {
     this.updateCenterWindowsButton();
   }
 
+  protected mountSubMapCanvas(mapId: string, m: SubMap, targetParent: HTMLElement): boolean {
+    if (m.canvas.parentElement === targetParent) return false;
+    const targetDoc = targetParent.ownerDocument ?? this.doc;
+    try {
+      if (m.canvas.ownerDocument !== targetDoc && typeof targetDoc.adoptNode === 'function') {
+        targetDoc.adoptNode(m.canvas);
+      }
+      targetParent.append(m.canvas);
+    } catch {
+      const replacement = targetDoc.createElement('canvas');
+      replacement.className = 'submap';
+      replacement.dataset.mapId = mapId;
+      m.canvas = replacement;
+      this.bindSubMapCanvasInput(mapId, m);
+      targetParent.append(m.canvas);
+    }
+    this.subFrames.delete(m);
+    return true;
+  }
+
   protected syncSubMaps(w: GameWindow): void {
-    const ox = w.frame.offsetLeft;
-    const oy = w.frame.offsetTop;
-    const mapOnly = this.isMapOnlyWindow(w);
+    const popout = w.popout && !w.popout.closed ? w.popout : undefined;
+    const targetParent = popout?.container ?? w.box;
+    const ox = popout ? 0 : w.frame.offsetLeft;
+    const oy = popout ? 0 : w.frame.offsetTop;
+    const mapOnly = !popout && this.isMapOnlyWindow(w);
     const bounds = mapOnly ? this.floating.getBounds(w.id) : undefined;
     const frameW = bounds ? Math.max(0, Math.round(bounds.width - (w.chrome?.width ?? 0))) : Math.max(0, Math.round(parseFloat(w.frame.style.width) || 0));
     const frameH = bounds ? Math.max(0, Math.round(bounds.height - (w.chrome?.height ?? 0))) : Math.max(0, Math.round(parseFloat(w.frame.style.height) || 0));
     let resized = false;
-    for (const m of this.subMaps.values()) {
+    for (const [mapId, m] of this.subMaps) {
       if (m.parent !== w.id) continue;
-      if (m.canvas.parentElement !== w.box) w.box.append(m.canvas);
+      if (this.mountSubMapCanvas(mapId, m, targetParent)) resized = true;
       const cssW = mapOnly && frameW > 0 ? frameW : Math.max(0, Math.round(m.size[0]));
       const cssH = mapOnly && frameH > 0 ? frameH : Math.max(0, Math.round(m.size[1]));
       const left = mapOnly ? ox : ox + m.pos[0];
@@ -3026,11 +3055,15 @@ export abstract class InGameShellController {
     if (state.lastOps !== rawOps) {
       const nextTurfs = new Map<number, [number, number]>();
       const nextMovables = new Map<number, { x: number; y: number; glide: number }>();
+      const hasTurfIds = ops.some((op) => !op.groupAnchor && op.turfId !== undefined && !!op.glideAnchor);
       for (const op of ops) {
-        if (op.groupAnchor || op.hitId === undefined || !op.glideAnchor) continue;
-        if (op.glide === undefined) {
+        if (op.groupAnchor || !op.glideAnchor) continue;
+        if (op.turfId !== undefined) {
+          if (!nextTurfs.has(op.turfId)) nextTurfs.set(op.turfId, op.glideAnchor);
+        } else if (!hasTurfIds && op.hitId !== undefined && op.glide === undefined) {
           if (!nextTurfs.has(op.hitId)) nextTurfs.set(op.hitId, op.glideAnchor);
-        } else if (!nextMovables.has(op.hitId)) {
+        }
+        if (op.hitId !== undefined && op.glide !== undefined && !nextMovables.has(op.hitId)) {
           nextMovables.set(op.hitId, { x: op.glideAnchor[0], y: op.glideAnchor[1], glide: op.glide });
         }
       }
@@ -3038,23 +3071,39 @@ export abstract class InGameShellController {
       let camDy = 0;
       let cameraJumped = false;
       if (state.turfs.size > 0 && nextTurfs.size > 0) {
-        let matched = false;
+        const votes = new Map<string, { dx: number; dy: number; count: number }>();
+        let best: { dx: number; dy: number; count: number } | undefined;
         for (const [tid, pos] of nextTurfs) {
           const prev = state.turfs.get(tid);
-          if (prev) {
-            camDx = pos[0] - prev[0];
-            camDy = pos[1] - prev[1];
-            matched = true;
-            break;
+          if (!prev) continue;
+          const dx = pos[0] - prev[0];
+          const dy = pos[1] - prev[1];
+          const key = `${Math.round(dx * 100)},${Math.round(dy * 100)}`;
+          let entry = votes.get(key);
+          if (!entry) {
+            entry = { dx, dy, count: 0 };
+            votes.set(key, entry);
           }
+          entry.count++;
+          if (!best || entry.count > best.count) best = entry;
         }
-        if (!matched) cameraJumped = true;
+        if (best) {
+          camDx = best.dx;
+          camDy = best.dy;
+        } else {
+          cameraJumped = true;
+        }
+      } else if (state.turfs.size > 0 || nextTurfs.size > 0) {
+        cameraJumped = true;
       }
+      const cameraPanned = Math.abs(camDx) >= 1e-3 || Math.abs(camDy) >= 1e-3;
+      const largeCameraSnap = Math.abs(camDx) >= tile * 2 || Math.abs(camDy) >= tile * 2;
       if (cameraJumped || !nextMovables.size) {
         state.glides.clear();
       } else if (state.movables.size > 0) {
+        if (largeCameraSnap) state.glides.clear();
         for (const [hid, cur] of nextMovables) {
-          if (cur.glide < 0) {
+          if (cur.glide <= 0) {
             state.glides.delete(hid);
             continue;
           }
@@ -3062,7 +3111,13 @@ export abstract class InGameShellController {
           if (!prev) continue;
           const dx = ((prev[0] + camDx) - cur.x) / tile;
           const dy = ((prev[1] + camDy) - cur.y) / tile;
-          if (Math.abs(dx) < 1e-4 && Math.abs(dy) < 1e-4) continue;
+          if (Math.abs(dx) < 1e-4 && Math.abs(dy) < 1e-4) {
+            if (cameraPanned) {
+              const existing = state.glides.get(hid);
+              if (existing && now >= existing.t0 + existing.ms) state.glides.delete(hid);
+            }
+            continue;
+          }
           const g = trajectoryGlide(state.glides.get(hid), dx, dy, cur.glide, tickMs, now, authorityTime, false);
           if (g) state.glides.set(hid, g);
           else state.glides.delete(hid);

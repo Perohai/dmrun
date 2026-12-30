@@ -603,7 +603,7 @@ fn fits_u8_exact(v: f32) -> Option<u8> {
 // ── Canonical DMRB v1 Encoder ────────────────────────────────────────────────
 
 fn encode_app_complex_extra(app: &App) -> Option<String> {
-    if app.gs.is_none() && app.dp.is_none() {
+    if app.gs.is_none() && app.dp.is_none() && app.ti.is_none() && app.va.is_none() {
         return None;
     }
     let mut extra = serde_json::Map::new();
@@ -612,6 +612,17 @@ fn encode_app_complex_extra(app: &App) -> Option<String> {
     }
     if let Some(dp) = app.dp {
         extra.insert("dp".to_string(), Value::Number(dp.into()));
+    }
+    if let Some(ti) = app.ti {
+        extra.insert("ti".to_string(), Value::Number(ti.into()));
+    }
+    if let Some([vx, vy]) = app.va {
+        if vx.is_finite() && vy.is_finite() {
+            extra.insert("va".to_string(), serde_json::json!([vx, vy]));
+        }
+    }
+    if extra.is_empty() {
+        return None;
     }
     Some(Value::Object(extra).to_string())
 }
@@ -786,11 +797,12 @@ fn write_app(
     if app.vi.is_some() {
         ext |= EXT_VI;
     }
+    let complex_extra = encode_app_complex_extra(app);
     let complex_mask = u8::from(app.filters.is_some()) * COMPLEX_FILTERS
         | u8::from(app.an.is_some()) * COMPLEX_ANIM_TRACKS
         | u8::from(app.anim_slice.is_some()) * COMPLEX_ANIM_SLICE
         | u8::from(app.particles.is_some()) * COMPLEX_PARTICLES
-        | u8::from(app.gs.is_some() || app.dp.is_some()) * COMPLEX_EXTRA;
+        | u8::from(complex_extra.is_some()) * COMPLEX_EXTRA;
     if complex_mask != 0 {
         ext |= EXT_COMPLEX;
     }
@@ -945,8 +957,8 @@ fn write_app(
                 let s = serde_json::to_string(p).map_err(|e| format!("encode particles: {e}"))?;
                 write_var_u32(out, pool.intern(&s));
             }
-            if let Some(s) = encode_app_complex_extra(app) {
-                write_var_u32(out, pool.intern(&s));
+            if let Some(s) = complex_extra.as_deref() {
+                write_var_u32(out, pool.intern(s));
             }
         }
     }
@@ -1893,6 +1905,25 @@ fn read_app(
                             })
                     }) {
                         app.dp = Some(dp);
+                    }
+                    if let Some(ti) = map.get("ti").and_then(|v| {
+                        v.as_u64().or_else(|| {
+                            v.as_f64()
+                                .filter(|f| f.is_finite() && *f >= 0.0)
+                                .map(|f| f.round() as u64)
+                        })
+                    }) {
+                        app.ti = Some(ti);
+                    }
+                    if let Some(va) = map.get("va").and_then(Value::as_array) {
+                        if va.len() == 2 {
+                            if let (Some(vx), Some(vy)) = (
+                                va[0].as_f64().filter(|f| f.is_finite()),
+                                va[1].as_f64().filter(|f| f.is_finite()),
+                            ) {
+                                app.va = Some([vx as f32, vy as f32]);
+                            }
+                        }
                     }
                 }
             }
@@ -3161,11 +3192,13 @@ mod tests {
             s: Some("body".into()),
             gs: Some(8.0),
             dp: Some(1),
+            va: Some([64.0, 32.0]),
             ..Default::default()
         };
         let app_no_dp = App {
             i: Some("icons/turf/walls.dmi".into()),
             s: Some("metal".into()),
+            ti: Some(9001),
             ..Default::default()
         };
         let spec = DmrbFrameSpec {
@@ -3234,9 +3267,13 @@ mod tests {
             let decoded = decode_dmrb_frame(&bytes, &mut apps).expect("decode dp frame");
             assert_eq!(decoded.atoms[0].app.dp, Some(1));
             assert_eq!(decoded.atoms[0].app.gs, None);
+            assert_eq!(decoded.atoms[0].app.ti, None);
+            assert_eq!(decoded.atoms[0].app.va, None);
             assert_eq!(decoded.atoms[1].app.dp, Some(1));
             assert_eq!(decoded.atoms[1].app.gs, Some(8.0));
+            assert_eq!(decoded.atoms[1].app.va, Some([64.0, 32.0]));
             assert_eq!(decoded.atoms[2].app.dp, None);
+            assert_eq!(decoded.atoms[2].app.ti, Some(9001));
             assert_eq!(decoded.screen[0].app.dp, Some(1));
         }
     }

@@ -222,6 +222,9 @@ export class LauncherApp {
   private readonly detectedOs: DetectedOs;
   private readonly cachedBridgeToken: string;
   private windowMaximized = false;
+  private windowFullscreen = false;
+  private windowFrameless = true;
+  private cancelPendingWindowDrag: (() => void) | null = null;
   private state: LauncherStateSnapshot = defaultLauncherState();
   private updaterState: UpdaterStateMsg | null = null;
   private updaterDeltaMeta: { isDelta: boolean; fullTotalBytes: number | null } = {
@@ -1303,6 +1306,8 @@ export class LauncherApp {
 
   applyWindowState(msg: WindowStateMsg): void {
     this.windowMaximized = !!msg.maximized;
+    this.windowFullscreen = !!msg.fullscreen;
+    if (typeof msg.frameless === 'boolean') this.windowFrameless = msg.frameless;
     this.renderTitlebar();
   }
 
@@ -2594,14 +2599,37 @@ export class LauncherApp {
     drag.className = 'dm-lbar-drag';
     drag.dataset.dragRegion = 'true';
     if (this.adapter.mode === 'native') {
+      this.cancelPendingWindowDrag?.();
       const bindDragTarget = (el: HTMLElement) => {
         el.addEventListener('mousedown', (e) => {
-          if (e.button !== 0) return;
+          if (e.button !== 0 || this.windowFullscreen || this.windowMaximized || !this.windowFrameless) return;
           if ((e.target as Element | null)?.closest('button, input, select, a')) return;
-          this.adapter.windowDrag?.();
+          this.cancelPendingWindowDrag?.();
+          const startX = e.clientX;
+          const startY = e.clientY;
+          const onMove = (mv: MouseEvent) => {
+            if ((mv.buttons & 1) === 0 || this.windowFullscreen || this.windowMaximized || !this.windowFrameless) {
+              cleanup();
+              return;
+            }
+            if (Math.hypot(mv.clientX - startX, mv.clientY - startY) < 4) return;
+            cleanup();
+            this.adapter.windowDrag?.();
+          };
+          const cleanup = () => {
+            this.win.removeEventListener('mousemove', onMove);
+            this.win.removeEventListener('mouseup', cleanup);
+            this.win.removeEventListener('blur', cleanup);
+            if (this.cancelPendingWindowDrag === cleanup) this.cancelPendingWindowDrag = null;
+          };
+          this.cancelPendingWindowDrag = cleanup;
+          this.win.addEventListener('mousemove', onMove);
+          this.win.addEventListener('mouseup', cleanup);
+          this.win.addEventListener('blur', cleanup);
         });
         el.addEventListener('dblclick', (e) => {
           if ((e.target as Element | null)?.closest('button, input, select, a')) return;
+          this.cancelPendingWindowDrag?.();
           this.adapter.windowToggleMaximize?.();
         });
       };
@@ -7565,6 +7593,8 @@ export class LauncherApp {
 
   dispose(): void {
     this.disposed = true;
+    this.cancelPendingWindowDrag?.();
+    this.cancelPendingWindowDrag = null;
     this.trackStudioDraft();
     this.stopHeroRotation();
     this.stopHeroBannerRotation();

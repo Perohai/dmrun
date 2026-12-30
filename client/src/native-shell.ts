@@ -2478,14 +2478,41 @@ export class NativeShell extends InGameShellController {
     // Game Window 30px custom titlebar drag + double-click maximize + window buttons
     const gtb = this.maybeEl('game-titlebar');
     if (gtb) {
+      let cancelPendingDrag: (() => void) | null = null;
+      signal.addEventListener('abort', () => {
+        cancelPendingDrag?.();
+        cancelPendingDrag = null;
+      });
       for (const dragEl of gtb.querySelectorAll<HTMLElement>('[data-drag-region="true"]')) {
         dragEl.addEventListener('mousedown', (e) => {
-          if (e.button !== 0) return;
+          if (e.button !== 0 || this.fullscreen || this.windowMaximized || !this.windowFrameless) return;
           if ((e.target as Element | null)?.closest('button, input, select, a')) return;
-          this.send({ t: 'native_action', action: 'window_drag' });
+          cancelPendingDrag?.();
+          const startX = e.clientX;
+          const startY = e.clientY;
+          const onMove = (mv: MouseEvent) => {
+            if ((mv.buttons & 1) === 0 || this.fullscreen || this.windowMaximized || !this.windowFrameless) {
+              cleanup();
+              return;
+            }
+            if (Math.hypot(mv.clientX - startX, mv.clientY - startY) < 4) return;
+            cleanup();
+            this.send({ t: 'native_action', action: 'window_drag' });
+          };
+          const cleanup = () => {
+            this.win.removeEventListener('mousemove', onMove);
+            this.win.removeEventListener('mouseup', cleanup);
+            this.win.removeEventListener('blur', cleanup);
+            if (cancelPendingDrag === cleanup) cancelPendingDrag = null;
+          };
+          cancelPendingDrag = cleanup;
+          this.win.addEventListener('mousemove', onMove);
+          this.win.addEventListener('mouseup', cleanup);
+          this.win.addEventListener('blur', cleanup);
         }, { signal });
         dragEl.addEventListener('dblclick', (e) => {
           if ((e.target as Element | null)?.closest('button, input, select, a')) return;
+          cancelPendingDrag?.();
           this.send({ t: 'native_action', action: 'window_toggle_maximize' });
         }, { signal });
       }

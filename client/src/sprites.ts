@@ -55,9 +55,11 @@ export interface DrawOp {
   /** mouse_opacity of the atom this sprite belongs to. */
   mo: number;
   hitId?: number;
+  /** Turf tracking ID for visual contents (independent of VIS_INHERIT_ID click target). */
+  turfId?: number;
   /** Glide speed (px/tick) for movable visual contents inside secondary-map turfs. */
   glide?: number;
-  /** Root position of `hitId` in secondary-map logical pixels (invariant to child overlay pixel_x/y). */
+  /** Physical tile+step anchor of `hitId`/`turfId` in secondary-map logical pixels (invariant to visual/animated pixel_x/y/w/z). */
   glideAnchor?: [number, number];
   hitOrigin?: { dx: number; dy: number; icon: string; transform?: Transform; group?: number };
   screen: boolean;
@@ -157,7 +159,7 @@ export function flatten(atom: Atom, ops: DrawOp[], seq: { n: number }, abs?: [nu
   const baseLayer = rank === 0 ? 2 : rank === 1 ? 3 : 4;
   type StackRef = { seq: number; nextSub: number };
   type Ctx = { layer: number; stack: StackRef };
-  type Hit = { id?: number; opacity: number; glide?: number; x: number; y: number; icon: string; transform?: Transform; group?: number };
+  type Hit = { id?: number; turfId?: number; opacity: number; glide?: number; x: number; y: number; anchorX: number; anchorY: number; icon: string; transform?: Transform; group?: number };
   const childFloatLayer = (capp: App): number | undefined => {
     let l = capp.l;
     if (flattenState.animTime !== null && capp.an) {
@@ -183,7 +185,10 @@ export function flatten(atom: Atom, ops: DrawOp[], seq: { n: number }, abs?: [nu
     };
     return visit(parent.u) || visit(parent.o);
   };
-  const walk = (app: App, dir: number, ctx: Ctx, plane: number, px: number, py: number, sideY: number | undefined, baseStepRow: number, stepRowRaw: number, pixelAccum: number, sideRow: number | undefined, sidePhysY: number | undefined, lockedSideY: boolean, alpha: number, colors: Color[], blend: number, transform: Transform | undefined, top: boolean, groups: readonly number[], parentHit?: Hit) => {
+  const walk = (app: App, dir: number, ctx: Ctx, plane: number, px: number, py: number, anchorPx: number, anchorPy: number, sideY: number | undefined, baseStepRow: number, stepRowRaw: number, pixelAccum: number, sideRow: number | undefined, sidePhysY: number | undefined, lockedSideY: boolean, alpha: number, colors: Color[], blend: number, transform: Transform | undefined, top: boolean, groups: readonly number[], parentHit?: Hit) => {
+    // Capture physical tile+step anchor BEFORE applying animated pixel offsets and excluding visual pixel_w/z.
+    const nodeAx = anchorPx + (app.va ? app.va[0] : (app.x ?? 0));
+    const nodeAy = anchorPy + (app.va ? app.va[1] : (app.y ?? 0));
     if (flattenState.animTime !== null && app.an) {
       const values = sample(app.an, flattenState.animTime, app.as, app);
       if (values) app = { ...app, ...values };
@@ -278,14 +283,38 @@ export function flatten(atom: Atom, ops: DrawOp[], seq: { n: number }, abs?: [nu
         (b === 2 && ((app.f ?? 0) & LIGHT_RESET) === LIGHT_RESET)))
     );
     const hit: Hit = passMouseRelay
-      ? { id: app.vi, opacity: 0, glide: undefined, x, y, icon: sprite.icon, transform: memberTransform, group: groupId }
-      : parentHit && app.vi === undefined
-        ? (app.m === 0 || visualChild ? { ...parentHit, opacity: 0 } : parentHit)
-        : {
-            id: app.vi, opacity: app.vi === undefined ? mo : app.vi ? app.m ?? 1 : 0,
+      ? { id: app.vi, turfId: undefined, opacity: 0, glide: undefined, x, y, anchorX: nodeAx, anchorY: nodeAy, icon: sprite.icon, transform: memberTransform, group: groupId }
+      : app.vi !== undefined
+        ? {
+            id: app.vi,
+            turfId: app.ti,
+            opacity: app.vi ? app.m ?? 1 : 0,
             glide: app.gs,
-            x, y, icon: sprite.icon, transform: memberTransform, group: groupId,
-          };
+            x, y, anchorX: nodeAx, anchorY: nodeAy, icon: sprite.icon, transform: memberTransform, group: groupId,
+          }
+        : app.ti !== undefined
+          ? {
+              id: parentHit?.id,
+              turfId: app.ti,
+              opacity: app.m === 0 ? 0 : (parentHit ? parentHit.opacity : mo),
+              glide: undefined,
+              x, y, anchorX: nodeAx, anchorY: nodeAy, icon: sprite.icon, transform: memberTransform, group: groupId,
+            }
+          : parentHit
+            ? (app.m === 0 || visualChild || app.gs !== undefined
+                ? {
+                    ...parentHit,
+                    ...(app.m === 0 || visualChild ? { opacity: 0 } : {}),
+                    ...(app.gs !== undefined ? { turfId: undefined } : {}),
+                  }
+                : parentHit)
+            : {
+                id: undefined,
+                turfId: undefined,
+                opacity: mo,
+                glide: app.gs,
+                x, y, anchorX: nodeAx, anchorY: nodeAy, icon: sprite.icon, transform: memberTransform, group: groupId,
+              };
     const childStack = keepTogether ? groupStack : groups;
     const child = (capp: App) => {
       const planeChange = capp.p !== undefined && capp.p > FLOAT_PLANE && capp.p !== pl;
@@ -296,7 +325,7 @@ export function flatten(atom: Atom, ops: DrawOp[], seq: { n: number }, abs?: [nu
       // on its own row rather than locking northern rows to the southwest root row.
       const multiTileOffset = !openGroup && !lockedSideY && Math.abs(capp.y ?? 0) >= TILE;
       const childLockedSideY = !detached && !multiTileOffset && (lockedSideY || keepTogether);
-      walk(capp, d, here, pl, x, y, sy, nextBaseStepRow, nextStepRowRaw, nextPixelAccum, sr, sp, childLockedSideY,
+      walk(capp, d, here, pl, x, y, nodeAx, nodeAy, sy, nextBaseStepRow, nextStepRowRaw, nextPixelAccum, sr, sp, childLockedSideY,
         detached ? a : memberAlpha,
         detached ? c : memberColors,
         detached || !keepTogether ? b : 0,
@@ -376,8 +405,9 @@ export function flatten(atom: Atom, ops: DrawOp[], seq: { n: number }, abs?: [nu
       sprites.push({ id, ...sprite, dir: d, plane: pl, layer: here.layer, stackSeq: here.stack.seq, sub: selfSub, seq: seq.n++, tx, ty, px: x, py: y, sideY: sy, sidePhysY: sp, sideRow: sr,
         alpha: memberAlpha, colors: memberColors, blend: openGroup ? 0 : b, source: app.rs, target: openGroup ? undefined : app.rt, transform: memberTransform,
         abs, mo: opacity, hitId: hit.id,
+        ...(hit.turfId !== undefined && { turfId: hit.turfId }),
         ...(hit.glide !== undefined && { glide: hit.glide }),
-        ...(hit.id !== undefined && abs && { glideAnchor: [abs[0] + hit.x, abs[1] + hit.y] as [number, number] }),
+        ...((hit.id !== undefined || hit.turfId !== undefined) && abs && { glideAnchor: [abs[0] + hit.anchorX, abs[1] + hit.anchorY] as [number, number] }),
         hitOrigin: hit === parentHit ? { dx: x - hit.x, dy: y - hit.y, icon: hit.icon, transform: hit.transform, group: hit.group } : undefined,
         screen: !!abs, filters: openGroup ? undefined : filters, group: groupId });
       if (secondaryMap && top && abs) sprites[sprites.length - 1].submapRoot = true;
@@ -392,6 +422,7 @@ export function flatten(atom: Atom, ops: DrawOp[], seq: { n: number }, abs?: [nu
     }
     walkChildren(app.o);
   };
+  const anchorX = atom[8] ?? 0;
   const anchorY = atom[9] ?? 0;
   const rgy = !abs && sideMap ? Math.round(glideY) : 0;
   const glideRowDelta = rgy === 0 ? 0 : sideMapGlideRowDelta(rgy);
@@ -401,7 +432,7 @@ export function flatten(atom: Atom, ops: DrawOp[], seq: { n: number }, abs?: [nu
   walk(atom[5], 2, {
     layer: (rank === 1 || rank === 2) && atom[7] == null && !abs ? 0 : baseLayer,
     stack: { seq: 0, nextSub: 0 },
-  }, atom[11] ?? 0, atom[8] ?? 0, anchorY, rootSideY, ty + glideRowDelta, ty, anchorY, undefined, rootSideY, false, inheritedAlpha, [], 0, undefined, true, []);
+  }, atom[11] ?? 0, anchorX, anchorY, anchorX, anchorY, rootSideY, ty + glideRowDelta, ty, anchorY, undefined, rootSideY, false, inheritedAlpha, [], 0, undefined, true, []);
 }
 
 export function blendMode(blend: number): GlobalCompositeOperation {

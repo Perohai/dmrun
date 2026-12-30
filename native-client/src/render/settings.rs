@@ -1,6 +1,6 @@
 use super::{MegaAtlasStats, render_graph::RenderGraphStats};
 use crate::protocol::AppearanceFilter;
-use crate::scene::{ViewportConfig, ZoomMode};
+use crate::scene::ViewportConfig;
 use serde::{Deserialize, Serialize};
 /// Default frame rate cap (`0` = follow display VSync cleanly when `vsync == true`,
 /// or unlimited when `vsync == false`; positive values disable VSync and apply a software FPS cap).
@@ -96,26 +96,20 @@ impl MapScalingExt for MapScalingMode {
             Self::Stretch => {
                 cfg.letterbox = false;
                 cfg.integer_crisp = false;
-                cfg.zoom_mode = ZoomMode::Distort;
             }
             Self::Fit => {
+                cfg.letterbox = true;
                 cfg.integer_crisp = false;
             }
             Self::Integer => {
                 cfg.integer_crisp = true;
                 cfg.letterbox = true;
-                if cfg.zoom_mode == ZoomMode::Distort {
-                    cfg.zoom_mode = ZoomMode::Normal;
-                }
             }
             Self::Pixel => {
                 cfg.integer_crisp = false;
                 cfg.letterbox = true;
                 cfg.zoom = 1.0;
                 cfg.icon_size = 0;
-                if cfg.zoom_mode == ZoomMode::Distort {
-                    cfg.zoom_mode = ZoomMode::Normal;
-                }
             }
         }
         cfg
@@ -251,6 +245,44 @@ fn legacy_and_unified_visual_settings() {
         to_value(from_value::<RenderSettings>(value.clone()).unwrap()).unwrap(),
         value
     );
+}
+
+#[test]
+fn map_scaling_mode_controls_letterbox_and_preserves_zoom_mode() {
+    use crate::scene::ZoomMode;
+    for zm in [ZoomMode::Normal, ZoomMode::Distort, ZoomMode::Blur] {
+        let base_no_lb = ViewportConfig {
+            zoom_mode: zm,
+            letterbox: false,
+            integer_crisp: true,
+            ..Default::default()
+        };
+        let fit = MapScalingMode::Fit.apply_to_viewport(base_no_lb);
+        assert!(fit.letterbox);
+        assert!(!fit.integer_crisp);
+        assert_eq!(fit.zoom_mode, zm);
+
+        let stretch = MapScalingMode::Stretch.apply_to_viewport(ViewportConfig {
+            zoom_mode: zm,
+            letterbox: true,
+            integer_crisp: true,
+            ..Default::default()
+        });
+        assert!(!stretch.letterbox);
+        assert!(!stretch.integer_crisp);
+        assert_eq!(stretch.zoom_mode, zm);
+
+        let int = MapScalingMode::Integer.apply_to_viewport(base_no_lb);
+        assert!(int.letterbox);
+        assert!(int.integer_crisp);
+        assert_eq!(int.zoom_mode, zm);
+
+        let px = MapScalingMode::Pixel.apply_to_viewport(base_no_lb);
+        assert!(px.letterbox);
+        assert!(!px.integer_crisp);
+        assert_eq!(px.zoom, 1.0);
+        assert_eq!(px.zoom_mode, zm);
+    }
 }
 
 

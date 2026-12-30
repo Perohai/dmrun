@@ -238,6 +238,7 @@ pub struct DrawOp {
     pub abs: Option<[f32; 2]>,
     pub mouse_opacity: u8,
     pub hit_id: Option<u64>,
+    pub turf_id: Option<u64>,
     pub glide: Option<f32>,
     pub glide_anchor: Option<[f32; 2]>,
     pub screen: bool,
@@ -300,6 +301,7 @@ struct LayerCtx {
 #[derive(Clone, Copy)]
 struct HitCtx {
     id: Option<u64>,
+    turf_id: Option<u64>,
     opacity: u8,
     glide: Option<f32>,
     anchor: Option<[f32; 2]>,
@@ -471,6 +473,8 @@ pub fn flatten_atom_with_side_map_glide_alpha(
         plane: i32,
         px: f32,
         py: f32,
+        anchor_px: f32,
+        anchor_py: f32,
         side_y: Option<f32>,
         base_step_row: i32,
         step_row_raw: i32,
@@ -606,6 +610,16 @@ pub fn flatten_atom_with_side_map_glide_alpha(
             .unwrap_or(0.0);
         let x = px + eff_x + eff_w;
         let y = py + eff_y + eff_z;
+        // Physical tile+step anchor excludes animated offsets (`sampled`) and visual `pixel_w/z`,
+        // and honors server-provided `app.va` (excluding static `pixel_x/y`) so submap glides
+        // track real movement without re-triggering on animated or visual pixel shifts.
+        let (node_ax, node_ay) = match app.va {
+            Some([vx, vy]) => (anchor_px + vx, anchor_py + vy),
+            None => (
+                anchor_px + app.x.unwrap_or(0.0),
+                anchor_py + app.y.unwrap_or(0.0),
+            ),
+        };
         let (sy, sr, sp, next_base_step_row, next_step_row_raw, next_pixel_accum) =
             if let Some(base) = side_y {
                 if top {
@@ -775,6 +789,7 @@ pub fn flatten_atom_with_side_map_glide_alpha(
                 abs,
                 mouse_opacity: 1,
                 hit_id: None,
+                turf_id: None,
                 glide: None,
                 glide_anchor: None,
                 screen: abs.is_some(),
@@ -805,42 +820,66 @@ pub fn flatten_atom_with_side_map_glide_alpha(
         };
 
         let pass_mouse_relay = (flags & PASS_MOUSE) != 0 && app.rs.is_some();
-        let hit_anchor = abs.map(|[ax, ay]| [ax + x, ay + y]);
+        let hit_anchor = abs.map(|[ax, ay]| [ax + node_ax, ay + node_ay]);
         let hit = if pass_mouse_relay {
             HitCtx {
                 id: None,
+                turf_id: None,
                 opacity: 0,
                 glide: None,
                 anchor: None,
             }
-        } else {
-            match (parent_hit, app.vi) {
-                (Some(ph), None) => {
-                    // Source-atop cannot extend the isolated group's silhouette.
-                    // Let the group's underlying pixels decide the target.
-                    const LIGHT_RESET: u32 = RESET_COLOR | RESET_ALPHA | RESET_TRANSFORM;
-                    let visual_child = abs.is_none() && app.m.is_none()
-                        && ((b == 5 && !groups.is_empty())
-                            || (pl > plane
-                                && (is_floor_light(state, x - px, y - py)
-                                    || (b == 2 && flags & LIGHT_RESET == LIGHT_RESET))));
-                    HitCtx {
-                        id: ph.id,
-                        opacity: if app.m == Some(0) || visual_child { 0 } else { ph.opacity },
-                        glide: ph.glide,
-                        anchor: ph.anchor,
-                    }
-                }
-                (_, vi) => HitCtx {
-                    id: vi,
-                    opacity: match vi {
-                        None => mo,
-                        Some(0) => 0,
-                        Some(_) => app.m.unwrap_or(1),
-                    },
-                    glide: app.gs,
-                    anchor: vi.and(hit_anchor),
+        } else if let Some(vi) = app.vi {
+            HitCtx {
+                id: Some(vi),
+                turf_id: app.ti,
+                opacity: if vi == 0 { 0 } else { app.m.unwrap_or(1) },
+                glide: app.gs,
+                anchor: hit_anchor,
+            }
+        } else if let Some(ti) = app.ti {
+            // Turf inside `vis_contents` with `VIS_INHERIT_ID`: keep inherited click target
+            // (`ph.id` / `mo`), while exposing dedicated `turf_id` and `glide_anchor` for
+            // secondary-map camera pan/jump tracking.
+            let (inherited_id, inherited_opacity) = match parent_hit {
+                Some(ph) => (ph.id, if app.m == Some(0) { 0 } else { ph.opacity }),
+                None => (None, if app.m == Some(0) { 0 } else { mo }),
+            };
+            HitCtx {
+                id: inherited_id,
+                turf_id: Some(ti),
+                opacity: inherited_opacity,
+                glide: None,
+                anchor: hit_anchor,
+            }
+        } else if let Some(ph) = parent_hit {
+            // Source-atop cannot extend the isolated group's silhouette.
+            // Let the group's underlying pixels decide the target.
+            const LIGHT_RESET: u32 = RESET_COLOR | RESET_ALPHA | RESET_TRANSFORM;
+            let visual_child = abs.is_none()
+                && app.m.is_none()
+                && ((b == 5 && !groups.is_empty())
+                    || (pl > plane
+                        && (is_floor_light(state, x - px, y - py)
+                            || (b == 2 && flags & LIGHT_RESET == LIGHT_RESET))));
+            HitCtx {
+                id: ph.id,
+                turf_id: if app.gs.is_some() { None } else { ph.turf_id },
+                opacity: if app.m == Some(0) || visual_child {
+                    0
+                } else {
+                    ph.opacity
                 },
+                glide: ph.glide,
+                anchor: ph.anchor,
+            }
+        } else {
+            HitCtx {
+                id: None,
+                turf_id: None,
+                opacity: mo,
+                glide: app.gs,
+                anchor: None,
             }
         };
 
@@ -895,6 +934,8 @@ pub fn flatten_atom_with_side_map_glide_alpha(
                 pl,
                 x,
                 y,
+                node_ax,
+                node_ay,
                 sy,
                 next_base_step_row,
                 next_step_row_raw,
@@ -1087,6 +1128,7 @@ pub fn flatten_atom_with_side_map_glide_alpha(
                 abs,
                 mouse_opacity: hit.opacity,
                 hit_id: hit.id,
+                turf_id: hit.turf_id,
                 glide: hit.glide,
                 glide_anchor: hit.anchor,
                 screen: abs.is_some(),
@@ -1144,6 +1186,8 @@ pub fn flatten_atom_with_side_map_glide_alpha(
             stack_seq: 0,
         },
         root_plane,
+        anchor_x,
+        anchor_y,
         anchor_x,
         anchor_y,
         root_side_y,
@@ -1279,6 +1323,8 @@ pub struct SubmapDrawOp {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hit_id: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub turf_id: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub glide: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub glide_anchor: Option<[f32; 2]>,
@@ -1326,6 +1372,7 @@ impl From<&DrawOp> for SubmapDrawOp {
             abs: op.abs,
             mo: op.mouse_opacity,
             hit_id: op.hit_id,
+            turf_id: op.turf_id,
             glide: op.glide,
             glide_anchor: op.glide_anchor,
             screen: op.screen,
@@ -2085,6 +2132,7 @@ impl DragGhostState {
                 abs: Some(origin),
                 mouse_opacity: 0,
                 hit_id: None,
+                turf_id: None,
                 glide: None,
                 glide_anchor: None,
                 screen: true,
@@ -3544,5 +3592,103 @@ mod tests {
         .expect("HUD dp=1 ghost captures");
         assert!(hud_ghost.is_screen());
         assert!(hud_ghost.can_activate(6.0, 6.0, 0.0));
+    }
+
+    #[test]
+    fn submap_flatten_preserves_inherit_id_turf_id_and_stable_physical_glide_anchor() {
+        use crate::protocol::{AnimStep, AnimTrack, ScreenObjRow};
+
+        // Screen camera with a VIS_INHERIT_ID turf (`ti=101`, no `vi`), a movable (`vi=202`, `gs=8`)
+        // carrying both static visual `pixel_x/y/w/z` + `va` AND active `animate(pixel_y/pixel_z)`,
+        // plus a depth-2 clickable vis_contents child (`vi=303`, no `gs`, no `ti`).
+        let cam_screen = vec![ScreenObjRow {
+            id: 500,
+            screen_loc: "ent_map:1,1".into(),
+            name: "cam".into(),
+            app: Arc::new(App {
+                o: Some(vec![
+                    App {
+                        i: Some("floor.dmi".into()),
+                        s: Some("steel".into()),
+                        ti: Some(101),
+                        x: Some(32.0),
+                        y: Some(64.0),
+                        ..Default::default()
+                    },
+                    App {
+                        i: Some("mob.dmi".into()),
+                        s: Some("crew".into()),
+                        vi: Some(202),
+                        gs: Some(8.0),
+                        x: Some(36.0),
+                        y: Some(58.0),
+                        w: Some(2.0),
+                        z: Some(5.0),
+                        va: Some([32.0, 64.0]),
+                        an: Some(vec![AnimTrack {
+                            s: 100.0,
+                            l: Some(-1),
+                            st: vec![AnimStep {
+                                t: 10.0,
+                                e: 0,
+                                f: None,
+                                v: vec![
+                                    serde_json::json!(["y", 58.0, 70.0]),
+                                    serde_json::json!(["z", 4.0, 12.0]),
+                                ],
+                            }],
+                            parallel: None,
+                            mode: None,
+                        }]),
+                        o: Some(vec![App {
+                            i: Some("hud.dmi".into()),
+                            s: Some("badge".into()),
+                            vi: Some(303),
+                            ..Default::default()
+                        }]),
+                        ..Default::default()
+                    },
+                ]),
+                ..Default::default()
+            }),
+        }];
+
+        let anim = AnimationState::default();
+        let b1 = extract_submap_batches(
+            &cam_screen,
+            Some(FlattenAnimCtx {
+                world_time: 102.0,
+                now_sec: 1.0,
+                anim: &anim,
+            }),
+        );
+        let b2 = extract_submap_batches(
+            &cam_screen,
+            Some(FlattenAnimCtx {
+                world_time: 108.0,
+                now_sec: 1.6,
+                anim: &anim,
+            }),
+        );
+        let ops1 = &b1["ent_map"].ops;
+        let ops2 = &b2["ent_map"].ops;
+
+        // 1) VIS_INHERIT_ID turf carries turf_id=101 and glide_anchor=[32, 64], with hit_id=None.
+        let turf1 = ops1.iter().find(|op| op.turf_id == Some(101)).expect("turf op");
+        assert_eq!(turf1.hit_id, None, "VIS_INHERIT_ID turf must keep hit_id=None");
+        assert_eq!(turf1.glide_anchor, Some([32.0, 64.0]));
+
+        // 2) Animated movable's visual `py` moves between t=102 and t=108, while `glide_anchor` stays locked at [32, 64]!
+        let mob1 = ops1.iter().find(|op| op.hit_id == Some(202)).expect("mob op t1");
+        let mob2 = ops2.iter().find(|op| op.hit_id == Some(202)).expect("mob op t2");
+        assert_ne!(mob1.py, mob2.py, "visual py must animate smoothly");
+        assert_eq!(mob1.glide_anchor, Some([32.0, 64.0]));
+        assert_eq!(mob2.glide_anchor, Some([32.0, 64.0]));
+        assert_eq!(mob1.turf_id, None);
+
+        // 3) Depth-2 vis_contents child has hit_id=303, glide=None, turf_id=None (never mistaken for a turf!).
+        let badge = ops1.iter().find(|op| op.hit_id == Some(303)).expect("badge op");
+        assert_eq!(badge.turf_id, None);
+        assert_eq!(badge.glide, None);
     }
 }

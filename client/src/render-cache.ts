@@ -77,7 +77,7 @@ export function sameDrawOp(a: Record<string, unknown>, b: Record<string, unknown
       || a.plane !== b.plane || a.layer !== b.layer || a.sub !== b.sub
       || a.alpha !== b.alpha || a.blend !== b.blend
       || a.source !== b.source || a.target !== b.target
-      || a.mo !== b.mo || a.hitId !== b.hitId || a.screen !== b.screen
+      || a.mo !== b.mo || a.hitId !== b.hitId || a.turfId !== b.turfId || a.screen !== b.screen
       || a.group !== b.group || a.parentGroup !== b.parentGroup || a.groupAnchor !== b.groupAnchor
       || a.sideY !== b.sideY || a.sidePhysY !== b.sidePhysY || a.sideRow !== b.sideRow
       || a.oneShot !== b.oneShot || a.particleSurface !== b.particleSurface || a.submapRoot !== b.submapRoot) {

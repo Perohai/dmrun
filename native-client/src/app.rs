@@ -9,7 +9,8 @@ use crate::native_webview::{
     NativeWebViewBackend, NativeWebViewConfig, NativeWebViewEvent, NativeWebViewHost,
     WebViewModifierKeys, WebViewMouseButton, WebViewMouseEventKind, WindowResizeEdge,
     apply_frameless_chrome, apply_fullscreen_chrome, default_user_data_dir, hit_test_resize_edge,
-    prepare_window_for_fullscreen, scroll_delta_to_wheel_units, system_cursor_id_to_winit,
+    prepare_window_for_fullscreen, scroll_delta_to_wheel_units, start_native_window_drag,
+    system_cursor_id_to_winit,
 };
 use crate::protocol::desktop_sso::DesktopSsoListener;
 use crate::protocol::http::{
@@ -6255,6 +6256,26 @@ impl DmrunApp {
         }
     }
 
+    /// Execute a queued frameless titlebar drag only while the left mouse button is still held
+    /// and the window is neither fullscreen nor maximized.
+    fn execute_pending_window_drag(&mut self, state: &mut GpuSurfaceState) {
+        if !self.pending_window_drag {
+            return;
+        }
+        self.pending_window_drag = false;
+        if !self.pointer_mods.left_button || self.window_fullscreen || self.window_maximized {
+            return;
+        }
+        self.pointer_mods.left_button = false;
+        if let Some(host) = state.native_webview.as_mut() {
+            host.release_pointer_for_window_drag(
+                self.last_pointer_phys[0],
+                self.last_pointer_phys[1],
+            );
+        }
+        let _ = start_native_window_drag(&state.window);
+    }
+
     fn flush_compositor_updates(
         &mut self,
         compositor: &mut WgpuCompositor,
@@ -6930,7 +6951,9 @@ impl DmrunApp {
                         }
                     }
                     "window_drag" => {
-                        self.pending_window_drag = true;
+                        if !self.window_fullscreen && !self.window_maximized {
+                            self.pending_window_drag = true;
+                        }
                     }
                     "window_resize" => {
                         if let Some(dir) = payload
@@ -7930,17 +7953,7 @@ impl DmrunApp {
             state.compositor.as_ref().map(|c| &c.telemetry),
         );
 
-        if self.pending_window_drag {
-            self.pending_window_drag = false;
-            self.pointer_mods.left_button = false;
-            if let Some(host) = state.native_webview.as_mut() {
-                host.release_pointer_for_window_drag(
-                    self.last_pointer_phys[0],
-                    self.last_pointer_phys[1],
-                );
-            }
-            let _ = state.window.drag_window();
-        }
+        self.execute_pending_window_drag(state);
         if let Some(edge) = self.pending_window_resize.take() {
             self.pointer_mods.left_button = false;
             if let Some(host) = state.native_webview.as_mut() {
@@ -7958,6 +7971,7 @@ impl DmrunApp {
         let mut sync_win_fullscreen_bounds = false;
         if self.pending_window_toggle_maximize {
             self.pending_window_toggle_maximize = false;
+            self.pending_window_drag = false;
             if state.window.fullscreen().is_some() {
                 // Never set WS_MAXIMIZE on top of borderless fullscreen; exit fullscreen cleanly.
                 self.was_maximized_before_fullscreen = false;
@@ -7976,6 +7990,7 @@ impl DmrunApp {
         }
         if self.pending_fullscreen_toggle {
             self.pending_fullscreen_toggle = false;
+            self.pending_window_drag = false;
             let next_fs = state.window.fullscreen().is_none();
             if next_fs {
                 self.was_maximized_before_fullscreen = state.window.is_maximized();
@@ -9732,7 +9747,7 @@ impl ApplicationHandler<AppWakeup> for DmrunApp {
                 let now_s = (now - self.start_instant).as_secs_f64();
                 let now_ms = now_s * 1000.0;
                 let time_ds = self.current_time_ds(now_ms, now_s);
-                let should_wake_render =
+                let mut should_wake_render =
                     self.next_redraw_at.is_none() || self.static_present_count > 0;
                 if let Some(mut state) = self.gpu_state.take() {
                     self.drain_ui_bridge_events(
@@ -9753,12 +9768,32 @@ impl ApplicationHandler<AppWakeup> for DmrunApp {
                             }
                         }
                     }
+                    // Start frameless titlebar drags immediately (non-blocking PostMessageW on
+                    // Windows) so idle/frame-paced windows never wait for the next frame tick
+                    // and miss the live LMB hold.
+                    self.execute_pending_window_drag(&mut state);
+                    if self.pending_window_drag
+                        || self.pending_window_resize.is_some()
+                        || self.pending_window_minimize
+                        || self.pending_window_toggle_maximize
+                        || self.pending_fullscreen_toggle
+                    {
+                        should_wake_render = true;
+                    }
                     if should_wake_render {
                         state.window.request_redraw();
                     }
                     self.gpu_state = Some(state);
                 } else {
                     self.drain_ui_bridge_events(None, now_ms, now_s, time_ds);
+                    if self.pending_window_drag
+                        || self.pending_window_resize.is_some()
+                        || self.pending_window_minimize
+                        || self.pending_window_toggle_maximize
+                        || self.pending_fullscreen_toggle
+                    {
+                        should_wake_render = true;
+                    }
                 }
                 if should_wake_render {
                     self.next_redraw_at = None;
@@ -10195,7 +10230,12 @@ impl ApplicationHandler<AppWakeup> for DmrunApp {
             WindowEvent::MouseInput { state, button, .. } => {
                 let pressed = *state == ElementState::Pressed;
                 match button {
-                    MouseButton::Left => self.pointer_mods.left_button = pressed,
+                    MouseButton::Left => {
+                        self.pointer_mods.left_button = pressed;
+                        if !pressed {
+                            self.pending_window_drag = false;
+                        }
+                    }
                     MouseButton::Right => self.pointer_mods.right_button = pressed,
                     MouseButton::Middle => self.pointer_mods.middle_button = pressed,
                     // Never forward browser Back/Forward side buttons into the embedded WebView shell.
@@ -10398,6 +10438,7 @@ impl ApplicationHandler<AppWakeup> for DmrunApp {
                     }
                 } else if !effective_focused {
                     self.pending_webview_focus = false;
+                    self.pending_window_drag = false;
                 }
                 self.push_window_state();
                 if !effective_focused {
@@ -16829,5 +16870,67 @@ mod tests {
         assert_eq!(legacy_app.webview.visible_window_ids(), vec!["tgui_say"]);
         assert_eq!(legacy_app.webview.pending_js_for("tgui_say").len(), 1);
         assert!(legacy_app.webview.pending_js_for("tgui_say")[0].contains(",true);"));
+    }
+
+    #[test]
+    fn window_drag_action_is_guarded_against_maximized_and_fullscreen_states() {
+        use futures_util::SinkExt;
+        use tokio_tungstenite::tungstenite::Message;
+
+        let mut app = DmrunApp::new(LaunchOptions {
+            headless_gpu: true,
+            ..Default::default()
+        })
+        .expect("init app");
+        app.screen = AppScreen::Workspace;
+        let ws_url = app.start_ui_bridge_if_needed().expect("bridge").ws_url();
+
+        let rt = app.rt.handle().clone();
+        rt.block_on(async {
+            let (mut ws, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
+
+            // Normal windowed state queues pending_window_drag.
+            app.window_maximized = false;
+            app.window_fullscreen = false;
+            app.pending_window_drag = false;
+            ws.send(Message::Text(
+                r#"{"t":"native_action","action":"window_drag"}"#.into(),
+            ))
+            .await
+            .unwrap();
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            app.drain_ui_bridge_events(None, 10.0, 0.01, 0.1);
+            assert!(app.pending_window_drag);
+
+            // Maximized state rejects window_drag.
+            app.window_maximized = true;
+            app.pending_window_drag = false;
+            ws.send(Message::Text(
+                r#"{"t":"native_action","action":"window_drag"}"#.into(),
+            ))
+            .await
+            .unwrap();
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            app.drain_ui_bridge_events(None, 20.0, 0.02, 0.2);
+            assert!(!app.pending_window_drag);
+
+            // Fullscreen state rejects window_drag.
+            app.window_maximized = false;
+            app.window_fullscreen = true;
+            app.pending_window_drag = false;
+            ws.send(Message::Text(
+                r#"{"t":"native_action","action":"window_drag"}"#.into(),
+            ))
+            .await
+            .unwrap();
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            app.drain_ui_bridge_events(None, 30.0, 0.03, 0.3);
+            assert!(!app.pending_window_drag);
+
+            let _ = ws.close(None).await;
+        });
+        if let Some(bridge) = app.ui_bridge.take() {
+            bridge.shutdown();
+        }
     }
 }

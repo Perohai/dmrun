@@ -12,7 +12,7 @@ import {
   isCorruptedTguiGeometry,
   sanitizeTguiStorageValue,
 } from '../dist/native-shell.js';
-import { icons } from '../dist/sprites.js';
+import { flatten, flattenState, icons } from '../dist/sprites.js';
 
 const testDir = dirname(fileURLToPath(import.meta.url));
 const clientDir = resolve(testDir, '..');
@@ -1293,10 +1293,29 @@ test('IME-guarded map_key, map_pointer, SkinWindows, context_menu, prompt, link,
 test('frameless titlebar, resize strips, window_state, WebView SettingsOverlay telemetry, and native launcher mode', (t) => {
   const { window, document, shell, sent } = createHarness(t, { stageWidth: 820, stageHeight: 690, dpr: 1 });
 
-  // Frameless game titlebar drag, maximize, minimize, close, and resize strips.
+  // Frameless game titlebar drag (>=4px with LMB held), maximize, minimize, close, and resize strips.
   sent.length = 0;
   const drag = document.getElementById('gtb-drag');
-  drag.dispatchEvent(new window.MouseEvent('mousedown', { button: 0, bubbles: true }));
+  // Single click and double-click on drag region must NOT emit window_drag (fb-340).
+  drag.dispatchEvent(new window.MouseEvent('mousedown', { button: 0, buttons: 1, clientX: 100, clientY: 14, bubbles: true }));
+  window.dispatchEvent(new window.MouseEvent('mousemove', { button: 0, buttons: 1, clientX: 102, clientY: 14, bubbles: true }));
+  window.dispatchEvent(new window.MouseEvent('mouseup', { button: 0, buttons: 0, clientX: 102, clientY: 14, bubbles: true }));
+  drag.dispatchEvent(new window.MouseEvent('dblclick', { bubbles: true }));
+  assert.deepEqual(
+    sent.filter((m) => m.t === 'native_action'),
+    [{ t: 'native_action', action: 'window_toggle_maximize' }],
+  );
+
+  // Moving >= 4px with LMB held emits window_drag once; moving after LMB release does not.
+  sent.length = 0;
+  drag.dispatchEvent(new window.MouseEvent('mousedown', { button: 0, buttons: 1, clientX: 100, clientY: 14, bubbles: true }));
+  window.dispatchEvent(new window.MouseEvent('mousemove', { button: 0, buttons: 0, clientX: 120, clientY: 14, bubbles: true }));
+  assert.equal(sent.some((m) => m.t === 'native_action' && m.action === 'window_drag'), false);
+
+  drag.dispatchEvent(new window.MouseEvent('mousedown', { button: 0, buttons: 1, clientX: 100, clientY: 14, bubbles: true }));
+  window.dispatchEvent(new window.MouseEvent('mousemove', { button: 0, buttons: 1, clientX: 105, clientY: 14, bubbles: true }));
+  window.dispatchEvent(new window.MouseEvent('mousemove', { button: 0, buttons: 1, clientX: 125, clientY: 14, bubbles: true }));
+  window.dispatchEvent(new window.MouseEvent('mouseup', { button: 0, buttons: 0, clientX: 125, clientY: 14, bubbles: true }));
   drag.dispatchEvent(new window.MouseEvent('dblclick', { bubbles: true }));
   document.getElementById('gtb-win-min').click();
   document.getElementById('gtb-win-max').click();
@@ -1314,7 +1333,7 @@ test('frameless titlebar, resize strips, window_state, WebView SettingsOverlay t
     ],
   );
 
-  // window_state maximized suppresses outer resize strip drags and updates body dataset.
+  // window_state maximized/fullscreen suppresses both outer resize strips and titlebar window_drag.
   sent.length = 0;
   shell.handleHostMessage({
     t: 'window_state',
@@ -1329,7 +1348,25 @@ test('frameless titlebar, resize strips, window_state, WebView SettingsOverlay t
   assert.ok(sent.some((m) => m.t === 'stage_rect'));
   sent.length = 0;
   document.querySelector('[data-resize-dir="e"]').dispatchEvent(new window.MouseEvent('mousedown', { button: 0, bubbles: true }));
+  drag.dispatchEvent(new window.MouseEvent('mousedown', { button: 0, buttons: 1, clientX: 100, clientY: 14, bubbles: true }));
+  window.dispatchEvent(new window.MouseEvent('mousemove', { button: 0, buttons: 1, clientX: 120, clientY: 14, bubbles: true }));
+  window.dispatchEvent(new window.MouseEvent('mouseup', { button: 0, buttons: 0, clientX: 120, clientY: 14, bubbles: true }));
   assert.equal(sent.some((m) => m.t === 'native_action' && m.action === 'window_resize'), false);
+  assert.equal(sent.some((m) => m.t === 'native_action' && m.action === 'window_drag'), false);
+
+  shell.handleHostMessage({
+    t: 'window_state',
+    maximized: false,
+    fullscreen: true,
+    frameless: true,
+    isGameWindow: true,
+    platform: 'windows',
+  });
+  sent.length = 0;
+  drag.dispatchEvent(new window.MouseEvent('mousedown', { button: 0, buttons: 1, clientX: 100, clientY: 14, bubbles: true }));
+  window.dispatchEvent(new window.MouseEvent('mousemove', { button: 0, buttons: 1, clientX: 120, clientY: 14, bubbles: true }));
+  window.dispatchEvent(new window.MouseEvent('mouseup', { button: 0, buttons: 0, clientX: 120, clientY: 14, bubbles: true }));
+  assert.equal(sent.some((m) => m.t === 'native_action' && m.action === 'window_drag'), false);
 
   // Opening SettingsOverlay blocks map_key forwarding; developerMode=false hides telemetry & backend readouts.
   const baseSettings = {
@@ -2972,4 +3009,135 @@ test('fb-332: native frameless titlebar inset prevents tall TGUI windows from hi
   assert.equal(fsBounds.y, 0);
   assert.equal(fsBounds.height, 720);
   assert.ok(frameMessages.get(win.frame)?.some((m) => m.dmrunBox && m.dmrunBox.top === 30));
+});
+
+test('fb-344/fb-348: secondary map glides track VIS_INHERIT_ID turfs, snap glide<=0, ignore depth-2 vis_contents & animated pixel offsets, and clear on room jump', (t) => {
+  const { shell } = createHarness(t);
+  shell.handleHostMessage({ t: 'skin', skin: NOVA_SKIN });
+  shell.handleHostMessage({ t: 'winclone', src: 'tgui_window', id: 'tgui-ent' });
+  shell.handleHostMessage({ t: 'browse', options: 'window=tgui-ent;file=tgui.html', html: '<html><body>Monitor</body></html>' });
+  shell.handleHostMessage({ t: 'winset', control: 'tgui-ent', params: 'is-visible=true' });
+  shell.handleHostMessage({
+    t: 'winset',
+    control: 'ent_map',
+    params: 'parent=tgui-ent;type=map;pos=8,32;size=224x224;is-visible=true',
+  });
+
+  const floorPath = 'icons/turf/fb344_floor.dmi';
+  const wallPath = 'icons/obj/fb344_wall.dmi';
+  const mobPath = 'icons/mob/fb344_mob.dmi';
+  const floorImg = { width: 32, height: 32, naturalWidth: 32, naturalHeight: 32 };
+  const wallImg = { width: 32, height: 32, naturalWidth: 32, naturalHeight: 32 };
+  const mobImg = { width: 32, height: 32, naturalWidth: 32, naturalHeight: 32 };
+  for (const [p, img] of [[floorPath, floorImg], [wallPath, wallImg], [mobPath, mobImg]]) {
+    icons.set(p, { img, meta: { w: 32, h: 32, cols: 1, states: { '': { i: 0, d: 1, f: 1, delays: [1] } } } });
+  }
+  t.after(() => {
+    icons.delete(floorPath);
+    icons.delete(wallPath);
+    icons.delete(mobPath);
+  });
+
+  const sub = shell.subMaps.get('ent_map');
+  assert.ok(sub);
+  const draws = [];
+  sub.canvas.getContext = () => ({
+    fillStyle: '',
+    globalAlpha: 1,
+    globalCompositeOperation: 'source-over',
+    imageSmoothingEnabled: false,
+    clearRect: () => {},
+    fillRect: () => {},
+    setTransform: () => {},
+    save: () => {},
+    restore: () => {},
+    beginPath: () => {},
+    rect: () => {},
+    clip: () => {},
+    drawImage: (img, _sx, _sy, _sw, _sh, dx, dy) => draws.push({ img, dx, dy }),
+  });
+
+  // 1) Web flatten() produces turfId without hitId for VIS_INHERIT_ID turf, and locks glideAnchor
+  //    to physical `va` while animated pixel_y/pixel_z still animate visually.
+  const prevAnimTime = flattenState.animTime;
+  try {
+    const camAtom = [500, 0, 0, 3, 'cam', {
+      o: [
+        { i: floorPath, ti: 1001, x: 32, y: 64 },
+        {
+          i: mobPath, vi: 2002, gs: 8, x: 36, y: 58, w: 3, z: 4, va: [32, 64],
+          an: [{ s: 100, l: -1, st: [{ t: 10, e: 0, v: [['y', 58, 70], ['z', 4, 10]] }] }],
+          o: [{ i: wallPath, vi: 3003 }], // depth-2 vis_contents child (no gs, no ti)
+        },
+      ],
+    }];
+    flattenState.animTime = 102;
+    const opsT1 = [];
+    flatten(camAtom, opsT1, { n: 0 }, [0, 0], undefined, true);
+    flattenState.animTime = 108;
+    const opsT2 = [];
+    flatten(camAtom, opsT2, { n: 0 }, [0, 0], undefined, true);
+
+    const turfOp = opsT1.find((op) => op.turfId === 1001);
+    assert.ok(turfOp);
+    assert.equal(turfOp.hitId, undefined, 'VIS_INHERIT_ID turf must keep hitId undefined');
+    assert.deepEqual(turfOp.glideAnchor, [32, 64]);
+
+    const mob1 = opsT1.find((op) => op.hitId === 2002);
+    const mob2 = opsT2.find((op) => op.hitId === 2002);
+    assert.ok(mob1 && mob2);
+    assert.notEqual(mob1.py, mob2.py, 'animated pixel_y/pixel_z must still update visual py');
+    assert.deepEqual(mob1.glideAnchor, [32, 64]);
+    assert.deepEqual(mob2.glideAnchor, [32, 64]);
+
+    const badge = opsT1.find((op) => op.hitId === 3003);
+    assert.ok(badge);
+    assert.equal(badge.turfId, undefined);
+    assert.equal(badge.glide, undefined);
+  } finally {
+    flattenState.animTime = prevAnimTime;
+  }
+
+  // 2) Camera pan with VIS_INHERIT_ID turfs (hitId=undefined, turfId=1001..1003), a moving
+  //    depth-2 vis_contents child (hitId=3003, glide=undefined), a stationary wall (glide=0),
+  //    and a walking mob (glide=8):
+  const makeBatch = (turfIds, turfShiftX, wallX, mobX, badgeX) => ({
+    width: 224,
+    height: 224,
+    iconSize: 32,
+    tickMs: 50,
+    ops: [
+      { id: 500, icon: floorPath, state: '', dir: 2, plane: 0, layer: 2, sub: 0, seq: 0, tx: 0, ty: 0, px: turfShiftX, py: 0, alpha: 1, colors: [], blend: 0, abs: [0, 0], mo: 1, turfId: turfIds[0], glideAnchor: [turfShiftX, 0], screen: true },
+      { id: 500, icon: floorPath, state: '', dir: 2, plane: 0, layer: 2, sub: 0, seq: 1, tx: 0, ty: 0, px: turfShiftX + 32, py: 0, alpha: 1, colors: [], blend: 0, abs: [0, 0], mo: 1, turfId: turfIds[1], glideAnchor: [turfShiftX + 32, 0], screen: true },
+      { id: 500, icon: floorPath, state: '', dir: 2, plane: 0, layer: 2, sub: 0, seq: 2, tx: 0, ty: 0, px: turfShiftX + 64, py: 0, alpha: 1, colors: [], blend: 0, abs: [0, 0], mo: 1, turfId: turfIds[2], glideAnchor: [turfShiftX + 64, 0], screen: true },
+      { id: 500, icon: wallPath, state: '', dir: 2, plane: 0, layer: 3, sub: 0, seq: 3, tx: 0, ty: 0, px: wallX, py: 32, alpha: 1, colors: [], blend: 0, abs: [0, 0], mo: 1, hitId: 2001, glide: 0, glideAnchor: [wallX, 32], screen: true },
+      { id: 500, icon: mobPath, state: '', dir: 2, plane: 0, layer: 4, sub: 0, seq: 4, tx: 0, ty: 0, px: mobX, py: 64, alpha: 1, colors: [], blend: 0, abs: [0, 0], mo: 1, hitId: 2002, glide: 8, glideAnchor: [mobX, 64], screen: true },
+      // Depth-2 vis_contents child (has hitId, no glide, no turfId) moving wildly — must NOT pollute camera pan!
+      { id: 500, icon: wallPath, state: '', dir: 2, plane: 0, layer: 4, sub: 1, seq: 5, tx: 0, ty: 0, px: badgeX, py: 64, alpha: 1, colors: [], blend: 0, abs: [0, 0], mo: 1, hitId: 3003, glideAnchor: [badgeX, 64], screen: true },
+    ],
+  });
+
+  // Frame 0: initial room
+  shell.handleHostMessage({ t: 'native_submap_ops', maps: { ent_map: makeBatch([1001, 1002, 1003], 32, 64, 64, 64) } });
+  shell.drawSubMaps(1000);
+
+  // Frame 1: camera pans east by 1 tile (all turfs & stationary wall shift -32px),
+  // while mob steps 1 tile east in world space (stays at x=64 on screen) and depth-2 badge jumps +96px!
+  shell.handleHostMessage({ t: 'native_submap_ops', maps: { ent_map: makeBatch([1001, 1002, 1003], 0, 32, 64, 160) } });
+  const glidingAfterPan = shell.drawSubMaps(1050);
+  assert.equal(glidingAfterPan, true, 'walking mob (glide=8) must smoothly glide after camera pan');
+  const glideState = shell.subGlides.get('ent_map');
+  assert.equal(glideState.glides.has(2001), false, 'stationary wall (glide=0) must NOT glide on camera pan');
+  assert.equal(glideState.glides.has(2002), true, 'walking mob (glide=8) must glide smoothly across the panned turf');
+
+  // Frame 2: even if a stationary wall (glide=0) shifts without camera pan, it must SNAP (never Hermite glide).
+  shell.handleHostMessage({ t: 'native_submap_ops', maps: { ent_map: makeBatch([1001, 1002, 1003], 0, 96, 64, 160) } });
+  shell.drawSubMaps(1080);
+  assert.equal(glideState.glides.has(2001), false, 'cur.glide === 0 movable must snap instead of gliding');
+
+  // Frame 3: camera switches to a completely different room (disjoint turfIds) -> ALL active glides clear!
+  shell.handleHostMessage({ t: 'native_submap_ops', maps: { ent_map: makeBatch([9001, 9002, 9003], 32, 64, 96, 96) } });
+  const glidingAfterSwitch = shell.drawSubMaps(1100);
+  assert.equal(glidingAfterSwitch, false, 'switching camera rooms must clear all active glides immediately');
+  assert.equal(glideState.glides.size, 0);
 });

@@ -502,7 +502,7 @@ fn rewrite_pose_appearance_json(
                 old_d_val = Some(&old_app[val_start..val_end]);
                 flush_to(1, &mut stage, out);
             }
-            b"vi" | b"m" | b"dp" => {
+            b"vi" | b"ti" | b"m" | b"dp" => {
                 if stage > 1 {
                     out.truncate(start_out);
                     return None;
@@ -513,7 +513,7 @@ fn rewrite_pose_appearance_json(
             b"step" => {
                 flush_to(2, &mut stage, out);
             }
-            b"gs" | b"l" | b"p" => {
+            b"gs" | b"va" | b"l" | b"p" => {
                 if stage > 2 {
                     out.truncate(start_out);
                     return None;

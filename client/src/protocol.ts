@@ -61,6 +61,8 @@ export interface App {
   surface?: true; // world object eligible for a previously visible surface snapshot
   oid?: number; // visual-contents object that owns this particle stream
   vi?: number; // click ID for visual contents (0 is click-through)
+  ti?: number; // turf tracking ID for visual contents (independent of VIS_INHERIT_ID click target)
+  va?: [number, number]; // physical tile+step anchor for turf-projected visual contents (excludes pixel_x/y/w/z)
   gs?: number; // glide_size for movable visual contents inside turfs (-1 = NO_STEPS, 0 = auto)
   dp?: number; // 1 when atom.mouse_drag_pointer is active
   mw?: number; mh?: number; mx?: number; my?: number; // maptext box, when not 32x32 at 0,0

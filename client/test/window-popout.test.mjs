@@ -13,6 +13,7 @@ import {
   safePopupWindowName,
 } from '../dist/window-popout.js';
 import { NativeShell } from '../dist/native-shell.js';
+import { icons } from '../dist/sprites.js';
 import { InGameShellController, WebGameHostAdapter } from '../dist/ingame-shell.js';
 import { bindChatHistory } from '../dist/command-panel.js';
 import { setLocale, text } from '../dist/shell.js';
@@ -788,4 +789,122 @@ test('.win-popout-pill positions dynamically from rightInset and pillTop across 
   assert.equal(w.popOutPill.style.right, '');
   assert.equal(w.popOutPill.style.top, '');
   assert.equal(w.dragStrip.style.display, 'none');
+});
+
+test('fb-345: popped-out TGUI window with <ByondUi type=map> mounts submap canvas in popup document, syncs layout, draws live frames, and restores on dock-back/close', (t) => {
+  const { window, document, shell } = installNativeShellDom(t);
+  setLocale('en');
+
+  const openedPopups = [];
+  window.open = () => {
+    const mock = createMockPopupDom(window, 640, 520);
+    openedPopups.push(mock);
+    return mock.popWin;
+  };
+
+  // Seed mock icon so drawSubMaps renders live frames synchronously.
+  const iconPath = 'icons/turf/fb345_monitor.dmi';
+  const mockImg = { width: 32, height: 32, naturalWidth: 32, naturalHeight: 32 };
+  icons.set(iconPath, {
+    img: mockImg,
+    meta: { w: 32, h: 32, cols: 1, states: { '': { i: 0, d: 1, f: 1, delays: [1] } } },
+  });
+  t.after(() => icons.delete(iconPath));
+
+  // Open a TGUI monitor window containing a <ByondUi type="map"> submap.
+  shell.handleHostMessage({
+    t: 'browse',
+    options: 'window=tgui-window-cam;file=tgui.html;titlebar=0;size=540x440',
+    html: '<html><head></head><body><div id="tgui-root"></div></body></html>',
+  });
+  shell.handleHostMessage({ t: 'winset', control: 'tgui-window-cam', params: 'is-visible=true;title=Entertainment Monitor' });
+  shell.handleHostMessage({
+    t: 'winset',
+    control: 'ent_camera_map',
+    params: 'parent=tgui-window-cam;type=map;pos=12,44;size=320x320;is-visible=true',
+  });
+
+  const w = shell.windows.get('tgui-window-cam');
+  const sub = shell.subMaps.get('ent_camera_map');
+  assert.ok(w && sub);
+  assert.equal(sub.canvas.parentElement, w.box, 'in-page submap canvas starts inside w.box');
+  assert.equal(sub.canvas.ownerDocument, document);
+
+  const draws = [];
+  sub.canvas.getContext = () => ({
+    fillStyle: '',
+    globalAlpha: 1,
+    globalCompositeOperation: 'source-over',
+    imageSmoothingEnabled: false,
+    clearRect: () => {},
+    fillRect: () => {},
+    setTransform: () => {},
+    save: () => {},
+    restore: () => {},
+    beginPath: () => {},
+    rect: () => {},
+    clip: () => {},
+    drawImage: (img, _sx, _sy, _sw, _sh, dx, dy) => draws.push({ img, dx, dy }),
+  });
+
+  // Pop out the monitor window -> canvas must move into popup document's stage container!
+  assert.equal(shell.popOutWindow('tgui-window-cam'), true);
+  assert.equal(openedPopups.length, 1);
+  const pop = openedPopups[0];
+  assert.ok(w.popout && !w.popout.closed);
+  assert.equal(sub.canvas.parentElement, w.popout.container, 'popped-out submap canvas must mount in popup stage container');
+  assert.equal(sub.canvas.ownerDocument, pop.popWin.document, 'popped-out submap canvas must belong to popup document');
+  assert.equal(sub.canvas.style.left, '12px');
+  assert.equal(sub.canvas.style.top, '44px');
+  assert.equal(sub.canvas.style.width, '320px');
+  assert.equal(sub.canvas.style.height, '320px');
+  assert.equal(sub.canvas.hidden, false);
+
+  // Popped-out iframe reports updated ByondUi placeholder bounds via dmrunSubmap (gen 2).
+  pop.emitFromFrame({ dmrunDocumentLoaded: 2 });
+  pop.emitFromFrame({
+    dmrunSubmap: { id: 'ent_camera_map', pos: [20, 56], size: [400, 360], visible: true, clip: [8, 0, 0, 0] },
+    generation: 2,
+  });
+  assert.equal(sub.canvas.parentElement, w.popout.container);
+  assert.equal(sub.canvas.style.left, '20px');
+  assert.equal(sub.canvas.style.top, '56px');
+  assert.equal(sub.canvas.style.width, '400px');
+  assert.equal(sub.canvas.style.height, '360px');
+  assert.equal(sub.canvas.style.clipPath, 'inset(8px 0px 0px 0px)');
+
+  // Live submap frames continue drawing to the popped-out canvas cleanly.
+  draws.length = 0;
+  shell.handleHostMessage({
+    t: 'native_submap_ops',
+    maps: {
+      ent_camera_map: {
+        width: 32,
+        height: 32,
+        iconSize: 32,
+        ops: [{
+          id: 900, icon: iconPath, state: '', dir: 2, plane: 0, layer: 2, sub: 0, seq: 0,
+          tx: 0, ty: 0, px: 0, py: 0, alpha: 1, colors: [], blend: 0, abs: [0, 0], mo: 1, screen: true,
+        }],
+      },
+    },
+  });
+  shell.drawSubMaps(2000);
+  assert.ok(draws.length >= 1, 'drawSubMaps must paint frames onto popped-out submap canvas');
+
+  // Dock back -> canvas restores cleanly to w.box in main document before popup closes!
+  pop.popWin.document.querySelector('.dmrun-popout-dock').click();
+  assert.equal(pop.isClosed(), true);
+  assert.equal(w.popout, undefined);
+  assert.equal(sub.canvas.parentElement, w.box, 'docking back must restore submap canvas to w.box');
+  assert.equal(sub.canvas.ownerDocument, document, 'docking back must adopt canvas back into main document');
+
+  // Pop out a second time and close via OS [X] -> pooled TGUI window restores canvas back to w.box cleanly!
+  assert.equal(shell.popOutWindow('tgui-window-cam'), true);
+  assert.equal(openedPopups.length, 2);
+  assert.equal(sub.canvas.parentElement, w.popout.container);
+  openedPopups[1].simulateUserOsClose();
+  assert.equal(w.popout, undefined);
+  assert.equal(sub.canvas.parentElement, w.box, 'closing pooled pop-out window must restore submap canvas to w.box');
+  assert.equal(sub.canvas.ownerDocument, document);
 });

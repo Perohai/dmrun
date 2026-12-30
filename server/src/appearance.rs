@@ -1174,6 +1174,7 @@ struct VisParent<'a> {
     plane: f32,
     offset: [f32; 2],
     from_turf: bool,
+    track_turf: bool,
 }
 
 /// Optional root-only overrides when serializing a `client.images` entry whose
@@ -1761,6 +1762,10 @@ impl Vm {
                     write_field(out, start_len, "vi");
                     out.push_str(&id.0.to_string());
                 }
+                if vis.is_some_and(|v| v.track_turf) && o.kind == Kind::Turf {
+                    write_field(out, start_len, "ti");
+                    out.push_str(&id.0.to_string());
+                }
                 let mouse = if let Some(forced) = root_overrides.and_then(|ov| ov.force_mouse_opacity) {
                     Some(f32::from(forced))
                 } else if area_overlay {
@@ -1806,6 +1811,19 @@ impl Vm {
                     };
                     write_field(out, start_len, "gs");
                     push_json_f32(out, glide);
+                }
+                if vis.is_some_and(|v| {
+                    (v.track_turf && o.kind == Kind::Turf)
+                        || (v.from_turf && o.kind.is_movable())
+                }) && (num(sym::PIXEL_X).unwrap_or(0.0) != 0.0
+                    || num(sym::PIXEL_Y).unwrap_or(0.0) != 0.0)
+                {
+                    write_field(out, start_len, "va");
+                    out.push('[');
+                    push_json_f32(out, vis_off[0] + step[0]);
+                    out.push(',');
+                    push_json_f32(out, vis_off[1] + step[1]);
+                    out.push(']');
                 }
                 for (k, key) in [
                     (sym::LAYER, "l"),
@@ -2044,7 +2062,16 @@ impl Vm {
                         .flatten()
                         .filter(|aid| hidden_vis.is_none_or(|hidden| !hidden.contains(aid)));
                     let pi = if area_overlay { icon } else { icon.or(parent_icon) };
-                    let parent = VisParent { icon, state, dir, layer, plane, offset: [0.0, 0.0], from_turf: false };
+                    let parent = VisParent {
+                        icon,
+                        state,
+                        dir,
+                        layer,
+                        plane,
+                        offset: [0.0, 0.0],
+                        from_turf: false,
+                        track_turf: o.kind.is_movable(),
+                    };
 
                     let mut vis_over: Vec<(ObjId, [f32; 2], bool)> = Vec::new();
                     let mut vis_under: Vec<(ObjId, [f32; 2], bool)> = Vec::new();
@@ -2407,11 +2434,77 @@ mod tests {
         let t2 = *vm.grid.get(&(4, 3, 1)).unwrap();
         let json = vm.appearance_json(&Value::Ref(cam), None, 0).unwrap();
         let o = json["o"].as_array().unwrap();
-        assert!(o.iter().any(|c| c["i"] == "floor.dmi" && c["x"].is_null() && c["y"].is_null() && c["vi"] == t1.0));
-        assert!(o.iter().any(|c| c["i"] == "floor.dmi" && c["x"] == 64.0 && c["y"] == 32.0 && c["vi"] == t2.0));
+        assert!(o.iter().any(|c| c["i"] == "floor.dmi" && c["x"].is_null() && c["y"].is_null() && c["vi"] == t1.0 && c["ti"] == t1.0));
+        assert!(o.iter().any(|c| c["i"] == "floor.dmi" && c["x"] == 64.0 && c["y"] == 32.0 && c["vi"] == t2.0 && c["ti"] == t2.0));
         assert!(o.iter().any(|c| c["i"] == "item.dmi" && c["s"] == "box" && c["x"] == 64.0 && c["y"] == 32.0 && c["vi"] == item.0 && c["gs"] == 8.0));
         assert!(o.iter().any(|c| c["i"] == "item.dmi" && c["s"] == "static" && c["vi"] == static_item.0 && c["gs"] == -1.0));
         assert!(o.iter().any(|c| c["i"] == "space.dmi" && c["an"].is_array()));
+    }
+
+    #[test]
+    fn vis_contents_inherit_id_turf_emits_tracking_id_and_physical_anchor_without_vi() {
+        let dir = tempfile::tempdir().unwrap();
+        let dme = dir.path().join("vis_turf_tracking.dme");
+        std::fs::write(&dme, r#"
+#define VIS_INHERIT_ID 32
+/turf/floor
+    icon = 'floor.dmi'
+    vis_flags = VIS_INHERIT_ID
+/turf/openspace
+    icon = 'space.dmi'
+/obj/poster
+    icon = 'item.dmi'
+    icon_state = "poster"
+    pixel_x = 4
+    pixel_y = -6
+    glide_size = 8
+/obj/screen/cam
+    icon = 'cam.dmi'
+/world
+    maxx = 5
+    maxy = 5
+    maxz = 2
+/world/New()
+    ..()
+    var/turf/t1 = new /turf/floor(locate(2, 2, 1))
+    var/turf/t2 = new /turf/floor(locate(4, 3, 1))
+    var/obj/poster/p = new /obj/poster(t2)
+    p.tag = "poster"
+    var/obj/screen/cam/c = new()
+    c.tag = "cam"
+    c.vis_contents = list(t1, t2)
+    var/turf/above = new /turf/openspace(locate(2, 2, 2))
+    above.tag = "above"
+    above.vis_contents += t1
+"#).unwrap();
+        let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+        let mut vm = Vm::new(ctx, tree, dir.path().into(), Default::default());
+        vm.boot(&[]).unwrap();
+        let cam = vm.tags["cam"];
+        let poster = vm.tags["poster"];
+        let above = vm.tags["above"];
+        let t1 = *vm.grid.get(&(2, 2, 1)).unwrap();
+        let t2 = *vm.grid.get(&(4, 3, 1)).unwrap();
+
+        let json = vm.appearance_json(&Value::Ref(cam), None, 0).unwrap();
+        let o = json["o"].as_array().unwrap();
+        let jt1 = o.iter().find(|c| c["ti"] == t1.0).expect("VIS_INHERIT_ID turf t1 must emit ti");
+        assert!(jt1.get("vi").is_none(), "VIS_INHERIT_ID turf must NOT emit click target vi: {jt1}");
+        let jt2 = o.iter().find(|c| c["ti"] == t2.0).expect("VIS_INHERIT_ID turf t2 must emit ti");
+        assert!(jt2.get("vi").is_none(), "VIS_INHERIT_ID turf must NOT emit click target vi: {jt2}");
+        assert_eq!(jt2["x"], 64.0);
+        assert_eq!(jt2["y"], 32.0);
+
+        let jp = o.iter().find(|c| c["vi"] == poster.0).expect("turf-projected movable must appear");
+        assert_eq!(jp["x"], 68.0);
+        assert_eq!(jp["y"], 26.0);
+        assert_eq!(jp["va"], serde_json::json!([64.0, 32.0]));
+        assert_eq!(jp["gs"], 8.0);
+
+        // Multi-Z openspace (turf -> turf) must NOT emit ti to avoid chunk-cache / string-pool bloat.
+        let jabove = vm.appearance_json(&Value::Ref(above), None, 0).unwrap();
+        let ao = jabove["o"].as_array().unwrap();
+        assert!(ao.iter().all(|c| c.get("ti").is_none()), "openspace turf->turf must omit ti: {jabove}");
     }
 
     #[test]

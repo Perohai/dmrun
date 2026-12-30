@@ -309,9 +309,17 @@ test('Native mode: 3-tab IA, frameless window buttons, Sites inline Direct Conne
   const navTabs = [...document.querySelectorAll('[data-launcher-tab]')].map((b) => b.dataset.launcherTab);
   assert.deepEqual(navTabs, ['home', 'studio', 'replays']);
 
-  // Native mode exposes frameless window buttons + drag strip.
+  // Native mode exposes frameless window buttons + drag strip (requiring >=4px drag with LMB held).
   sent.length = 0;
-  document.querySelector('[data-drag-region="true"]').dispatchEvent(new window.MouseEvent('mousedown', { button: 0, bubbles: true }));
+  const dragRegion = document.querySelector('[data-drag-region="true"]');
+  // Single click without drag must NOT trigger window_drag.
+  dragRegion.dispatchEvent(new window.MouseEvent('mousedown', { button: 0, buttons: 1, clientX: 50, clientY: 12, bubbles: true }));
+  window.dispatchEvent(new window.MouseEvent('mouseup', { button: 0, buttons: 0, clientX: 51, clientY: 12, bubbles: true }));
+  assert.deepEqual(sent.map((m) => m.action), []);
+  // Real drag >= 4px with LMB held triggers window_drag once.
+  dragRegion.dispatchEvent(new window.MouseEvent('mousedown', { button: 0, buttons: 1, clientX: 50, clientY: 12, bubbles: true }));
+  window.dispatchEvent(new window.MouseEvent('mousemove', { button: 0, buttons: 1, clientX: 56, clientY: 12, bubbles: true }));
+  window.dispatchEvent(new window.MouseEvent('mouseup', { button: 0, buttons: 0, clientX: 56, clientY: 12, bubbles: true }));
   document.getElementById('dm-win-min').click();
   document.getElementById('dm-win-max').click();
   document.getElementById('dm-win-close').click();

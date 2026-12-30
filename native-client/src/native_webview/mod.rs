@@ -412,6 +412,56 @@ pub fn apply_fullscreen_chrome(window: &winit::window::Window, fullscreen: bool)
     let _ = (window, fullscreen);
 }
 
+/// Initiate an OS native window move drag without triggering `winit 0.30`'s Win32
+/// `Window::drag_window()` lockup bug (`guard.dragging = true` never cleared when
+/// `WM_EXITSIZEMOVE` fails to fire, plus a dangling stack `POINTS` pointer in `PostMessageW`).
+///
+/// On Windows, checks live primary mouse button state via `GetAsyncKeyState`, calls
+/// `ReleaseCapture()`, and posts `WM_SYSCOMMAND(SC_MOVE | HTCAPTION, 0)` directly to the `HWND`.
+#[cfg(target_os = "windows")]
+pub fn start_native_window_drag(window: &winit::window::Window) -> bool {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        GetAsyncKeyState, ReleaseCapture, VK_LBUTTON, VK_RBUTTON,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetSystemMetrics, HTCAPTION, PostMessageW, SC_MOVE, SM_SWAPBUTTON, WM_SYSCOMMAND,
+    };
+
+    let Ok(handle) = window.window_handle() else {
+        return false;
+    };
+    let RawWindowHandle::Win32(h) = handle.as_raw() else {
+        return false;
+    };
+    let hwnd = HWND(h.hwnd.get() as *mut c_void);
+    unsafe {
+        let primary_vk = if GetSystemMetrics(SM_SWAPBUTTON) != 0 {
+            VK_RBUTTON
+        } else {
+            VK_LBUTTON
+        };
+        if GetAsyncKeyState(i32::from(primary_vk.0)) >= 0 {
+            return false;
+        }
+        let _ = ReleaseCapture();
+        PostMessageW(
+            Some(hwnd),
+            WM_SYSCOMMAND,
+            WPARAM((SC_MOVE | HTCAPTION) as usize),
+            LPARAM(0),
+        )
+        .is_ok()
+    }
+}
+
+/// Initiate an OS native window move drag on non-Windows platforms.
+#[cfg(not(target_os = "windows"))]
+pub fn start_native_window_drag(window: &winit::window::Window) -> bool {
+    window.drag_window().is_ok()
+}
+
 /// Asynchronous lifecycle & UI feedback events emitted by the native WebView host.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NativeWebViewEvent {

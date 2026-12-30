@@ -665,6 +665,16 @@ pub struct App {
     /// Visual-contents click target ID.
     #[serde(default, deserialize_with = "de_opt_u64")]
     pub vi: Option<u64>,
+    /// Visual-contents turf tracking ID (independent of `VIS_INHERIT_ID` / click `vi`).
+    #[serde(
+        default,
+        deserialize_with = "de_opt_u64",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub ti: Option<u64>,
+    /// Physical tile+step anchor `[x, y]` for turf-projected `vis_contents` (excludes visual `pixel_x/y/w/z`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub va: Option<[f32; 2]>,
     /// Visual-contents movable glide speed (`px/tick`, `0` = auto, `-1` = `NO_STEPS`).
     #[serde(default, deserialize_with = "de_lenient_opt_f32")]
     pub gs: Option<f32>,

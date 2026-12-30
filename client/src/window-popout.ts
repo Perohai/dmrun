@@ -235,6 +235,7 @@ export interface PopOutLoadOptions {
 export interface PopOutSession {
   readonly id: string;
   readonly popup: Window;
+  readonly container: HTMLElement;
   readonly frame: HTMLIFrameElement;
   readonly closed: boolean;
   setTitle(title: string): void;
@@ -350,11 +351,27 @@ html, body {
   outline: 2px solid var(--pop-accent);
   outline-offset: 1px;
 }
-.dmrun-popout-frame {
+.dmrun-popout-stage {
+  position: relative;
   flex: 1 1 auto;
   width: 100%;
-  height: 100%;
   min-height: 0;
+  overflow: hidden;
+}
+.dmrun-popout-stage > .submap {
+  position: absolute;
+  pointer-events: none;
+  image-rendering: pixelated;
+  display: block;
+  background: #000;
+  z-index: 1;
+}
+.dmrun-popout-stage > .submap[hidden] {
+  display: none !important;
+}
+.dmrun-popout-frame {
+  width: 100%;
+  height: 100%;
   border: 0;
   display: block;
   background: var(--pop-bg);
@@ -454,13 +471,17 @@ export function openPopOutWindow(options: OpenPopOutOptions): PopOutSession | nu
 
   bar.append(titleEl, dockBtn);
 
+  const stage = doc.createElement('div');
+  stage.className = 'dmrun-popout-stage';
+
   let currentFrame = doc.createElement('iframe');
   currentFrame.id = 'dmrun-popout-frame';
   currentFrame.className = 'dmrun-popout-frame';
   currentFrame.setAttribute('title', currentLabels.contentLabel(currentTitle));
   currentFrame.setAttribute('aria-label', currentLabels.contentLabel(currentTitle));
 
-  doc.body.append(bar, currentFrame);
+  stage.append(currentFrame);
+  doc.body.append(bar, stage);
 
   let settled = false;
   let dockingBack = false;
@@ -542,6 +563,7 @@ export function openPopOutWindow(options: OpenPopOutOptions): PopOutSession | nu
   const session: PopOutSession = {
     id,
     popup,
+    container: stage,
     get frame() { return currentFrame; },
     get closed() { return settled || popup!.closed; },
     setTitle(next: string) {
@@ -595,7 +617,7 @@ export function openPopOutWindow(options: OpenPopOutOptions): PopOutSession | nu
       nextFrame.setAttribute('title', lbl);
       nextFrame.setAttribute('aria-label', lbl);
       if (currentFrame.parentNode) currentFrame.replaceWith(nextFrame);
-      else doc.body.append(nextFrame);
+      else stage.prepend(nextFrame);
       currentFrame = nextFrame;
       if (opts.externalUrl) {
         nextFrame.src = opts.externalUrl;
@@ -614,8 +636,11 @@ export function openPopOutWindow(options: OpenPopOutOptions): PopOutSession | nu
       dockingBack = true;
       settled = true;
       cleanup();
-      try { popup!.close(); } catch { /* ignore */ }
-      onDockBack();
+      try {
+        onDockBack();
+      } finally {
+        try { popup!.close(); } catch { /* ignore */ }
+      }
     },
     closeFromHost() {
       if (settled) return;
