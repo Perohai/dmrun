@@ -213,6 +213,8 @@ pub struct LiveTelemetry {
     pub save_warnings: Option<u64>,
     #[serde(default)]
     pub runtime_errors: Option<u64>,
+    #[serde(default)]
+    pub control_socket: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub round: Option<serde_json::Value>,
     pub online: bool,
@@ -647,6 +649,12 @@ impl Store {
         };
         let mut interrupted = Vec::new();
         for rec in store.list_records() {
+            // Preserve live worlds handed off across a zero-downtime Studio
+            // self-replacement; Supervisor::adopt_handed_off_children() will
+            // either re-adopt them or fail-closed to orphaned/interrupted.
+            if store.has_pending_handoff(&rec.config.id) {
+                continue;
+            }
             if store.reserve_world(&rec.config, None).is_err() {
                 interrupted.push(rec.config.id);
             }
@@ -679,6 +687,38 @@ impl Store {
             anyhow::ensure!(dir.is_dir() && dir.canonicalize()? == dir, "redirected Studio cache directory");
         }
         Ok(dir)
+    }
+
+    pub(super) fn instance_dir(&self, id: &str) -> anyhow::Result<PathBuf> {
+        validate_instance_id(id)?;
+        let root = self.data_dir.canonicalize()?;
+        let dir = root.join("instances").join(id);
+        std::fs::create_dir_all(&dir)?;
+        anyhow::ensure!(
+            dir.canonicalize()? == dir,
+            "redirected Studio instance directory"
+        );
+        Ok(dir)
+    }
+
+    pub(super) fn handoff_path(&self, id: &str) -> anyhow::Result<PathBuf> {
+        Ok(self.instance_dir(id)?.join("handoff.json"))
+    }
+
+    pub(super) fn has_pending_handoff(&self, id: &str) -> bool {
+        if validate_instance_id(id).is_err() {
+            return false;
+        }
+        let Ok(root) = self.data_dir.canonicalize() else {
+            return false;
+        };
+        let dir = root.join("instances").join(id);
+        if dir.canonicalize().ok().as_deref() != Some(dir.as_path()) {
+            return false;
+        }
+        dir.join("handoff.json")
+            .symlink_metadata()
+            .is_ok_and(|m| m.is_file())
     }
 
     /// Acquire the instance exclusively before its checkout can be reused.

@@ -66,7 +66,6 @@ pub fn sleep_until(deadline: Instant) {
     }
 }
 
-#[cfg(windows)]
 pub fn request() {
     REQUESTED.store(true, Ordering::Relaxed);
 }

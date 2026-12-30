@@ -99,6 +99,7 @@ pub(crate) struct RunningServer {
     platform_updater: Arc<PlatformUpdater>,
     shutdown: Arc<AtomicBool>,
     accept_thread: Option<JoinHandle<()>>,
+    stopped: bool,
 }
 
 impl RunningServer {
@@ -131,6 +132,10 @@ impl RunningServer {
     }
 
     pub fn stop(&mut self) {
+        if self.stopped {
+            return;
+        }
+        self.stopped = true;
         if !self.shutdown.swap(true, Ordering::SeqCst) {
             self.server.unblock();
         }
@@ -140,6 +145,29 @@ impl RunningServer {
         self.live_mapping.stop();
         self.platform_updater.stop_and_join();
         self.operator.shutdown_and_join();
+    }
+
+    /// Stop Studio for self-replacement, preserving handoff-ready Unix managed
+    /// children alive across the restart when `preserve_children_enabled()` is true.
+    pub fn stop_for_self_replace(&mut self) -> usize {
+        if self.stopped {
+            return 0;
+        }
+        self.stopped = true;
+        if !self.shutdown.swap(true, Ordering::SeqCst) {
+            self.server.unblock();
+        }
+        if let Some(handle) = self.accept_thread.take() {
+            let _ = handle.join();
+        }
+        self.live_mapping.stop();
+        self.platform_updater.stop_and_join();
+        if self.self_updater.preserve_children_enabled() {
+            self.operator.handoff_and_join()
+        } else {
+            self.operator.shutdown_and_join();
+            0
+        }
     }
 }
 
@@ -235,6 +263,9 @@ pub(crate) fn start_server(
         self_updater: Arc::clone(&self_updater),
         platform_updater: Arc::downgrade(&platform_updater),
     }));
+    // Re-adopt any live managed children handed off by the previous Studio process
+    // BEFORE `start_background_loops()` invokes `start_auto_start_instances()`.
+    operator.supervisor.adopt_handed_off_children();
     if enable_background_loops {
         operator.start_background_loops()?;
     }
@@ -315,6 +346,7 @@ pub(crate) fn start_server(
         platform_updater,
         shutdown,
         accept_thread: Some(accept_thread),
+        stopped: false,
     })
 }
 

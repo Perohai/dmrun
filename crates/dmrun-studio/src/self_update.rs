@@ -37,6 +37,10 @@ pub struct SelfUpdateConfig {
     /// Optional non-zero exit code (`1..=125`) used to hand restart over to an external supervisor
     /// such as systemd (`Restart=always` / `Restart=on-failure`) so fresh CLI flags & env take effect.
     pub reboot_exit_code: Option<i32>,
+    /// Keep handoff-ready Unix managed children alive across Studio self-replacement
+    /// (`None` defaults to `true` on Unix in-place `exec` mode and `false` in
+    /// `supervisor_exit` mode unless the service manager uses `KillMode=process`).
+    pub preserve_children_on_restart: Option<bool>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -215,6 +219,23 @@ impl SelfUpdater {
         self.target_exe.as_deref()
     }
 
+    pub(crate) fn preserve_children_enabled(&self) -> bool {
+        #[cfg(not(unix))]
+        {
+            false
+        }
+        #[cfg(unix)]
+        {
+            self.config
+                .preserve_children_on_restart
+                .unwrap_or(self.config.reboot_exit_code.is_none())
+        }
+    }
+
+    pub(crate) fn can_preserve_children_now(&self, operator: &OperatorManager) -> bool {
+        self.preserve_children_enabled() && operator.all_managed_children_handoff_ready()
+    }
+
     fn compute_staged_pending(&self) -> bool {
         let (Some(boot), Some(target)) = (self.boot_fp.as_ref(), self.target_exe.as_deref()) else {
             return false;
@@ -289,10 +310,12 @@ impl SelfUpdater {
         platform_update_busy: bool,
     ) -> Vec<&'static str> {
         let mut reasons = Vec::new();
-        if operator.managed_children_busy() {
-            reasons.push("managed_players_online");
-        } else if operator.managed_child_count() > 0 {
-            reasons.push("managed_world_running");
+        if !self.can_preserve_children_now(operator) {
+            if operator.managed_children_busy() {
+                reasons.push("managed_players_online");
+            } else if operator.managed_child_count() > 0 {
+                reasons.push("managed_world_running");
+            }
         }
         if operator.has_active_deployment_job() {
             reasons.push("deployment_job_active");
@@ -467,6 +490,8 @@ impl SelfUpdater {
             "exec"
         };
         let reason = self.restart_reason();
+        let preserve_enabled = self.preserve_children_enabled();
+        let preserve_ready = self.can_preserve_children_now(operator);
         json!({
             "staged_binary_pending": staged,
             "auto_restart_idle_secs": self.config.auto_restart_idle_secs,
@@ -477,6 +502,8 @@ impl SelfUpdater {
             "restart_reason": reason,
             "mode": mode,
             "reboot_exit_code": self.config.reboot_exit_code,
+            "preserve_children_enabled": preserve_enabled,
+            "preserve_children_ready": preserve_ready,
         })
     }
 }
@@ -662,6 +689,7 @@ mod tests {
                 auto_restart_idle_secs: 0,
                 auto_restart_on_round_swap: true,
                 reboot_exit_code: Some(75),
+                preserve_children_on_restart: None,
             },
             Some(target_exe),
             Some(fp1),
@@ -722,6 +750,7 @@ mod tests {
                 auto_restart_idle_secs: 1,
                 auto_restart_on_round_swap: false,
                 reboot_exit_code: Some(75),
+                preserve_children_on_restart: None,
             },
             Some(studio_link.join("dmrun")),
             Some(BinaryFingerprint::capture(&v1_bin).unwrap()),
@@ -815,6 +844,7 @@ mod tests {
                 auto_restart_idle_secs: 0,
                 auto_restart_on_round_swap: true,
                 reboot_exit_code: Some(75),
+                preserve_children_on_restart: None,
             },
             Some(target_exe),
             Some(fp1),

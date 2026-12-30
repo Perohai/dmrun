@@ -1795,6 +1795,7 @@ fn studio_self_update_detects_staged_binary_idle_and_owner_restart() {
             auto_restart_idle_secs: 1,
             auto_restart_on_round_swap: true,
             reboot_exit_code: Some(75),
+            preserve_children_on_restart: None,
         },
         ..Default::default()
     })
@@ -1856,6 +1857,7 @@ fn studio_self_update_detects_staged_binary_idle_and_owner_restart() {
             auto_restart_idle_secs: 0,
             auto_restart_on_round_swap: false,
             reboot_exit_code: None,
+            preserve_children_on_restart: None,
         },
         ..Default::default()
     })

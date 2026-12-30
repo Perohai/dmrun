@@ -454,6 +454,21 @@ impl OperatorManager {
         }
     }
 
+    /// Preserve all handoff-ready managed children across a zero-downtime Studio
+    /// self-replacement, stopping only any children that cannot be handed off.
+    pub fn handoff_and_join(&self) -> usize {
+        self.shutdown.store(true, Ordering::Relaxed);
+        let handed_off = self.supervisor.handoff_all_for_restart();
+        if let Some(handle) = self.scheduler_thread.lock().unwrap().take() {
+            let _ = handle.join();
+        }
+        handed_off
+    }
+
+    pub fn all_managed_children_handoff_ready(&self) -> bool {
+        self.supervisor.all_managed_children_handoff_ready()
+    }
+
     pub fn set_handoff_hook(&self, hook: Arc<dyn supervisor::RoundSwapHandoffHook>) {
         self.supervisor.set_handoff_hook(hook);
     }

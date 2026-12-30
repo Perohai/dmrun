@@ -171,6 +171,10 @@ impl StudioHandle {
         self.inner.stop();
     }
 
+    pub fn stop_for_self_replace(&mut self) -> usize {
+        self.inner.stop_for_self_replace()
+    }
+
     pub fn restart_requested(&self) -> bool {
         self.inner.restart_requested()
     }
@@ -202,7 +206,10 @@ pub fn run(config: StudioConfig) -> anyhow::Result<()> {
         let exit_code = handle.reboot_exit_code();
         let target_exe = handle.target_exe().map(Path::to_path_buf);
         eprintln!("[studio] stopping listener for self-replacement (reason={reason})...");
-        handle.stop();
+        let preserved = handle.stop_for_self_replace();
+        if preserved > 0 {
+            eprintln!("[studio] preserved {preserved} live managed instance(s) for re-adoption");
+        }
         self_update::execute_self_replace(exit_code, target_exe.as_deref(), &reason);
     }
     eprintln!("[studio] shutting down...");

@@ -23,6 +23,7 @@ use dmrun_core::deployment::{
 };
 
 mod build;
+mod handoff;
 mod release;
 #[cfg(target_os = "linux")]
 mod prewarm;
@@ -221,6 +222,7 @@ struct ManagedChild {
     generation: u64,
     pid: u32,
     stop_requested: Arc<AtomicBool>,
+    exited: Arc<AtomicBool>,
     child: Arc<Mutex<Option<Child>>>,
     binary: Binary,
     // The monitor may outlive an explicit stop. Detach its copy only
@@ -236,6 +238,33 @@ struct ManagedChild {
     ever_ready: AtomicBool,
     /// Ensures `EngineLkgHook::record_healthy_engine` is invoked at most once per generation.
     lkg_recorded: AtomicBool,
+    #[cfg(unix)]
+    handoff: Mutex<Option<handoff::HandoffRuntime>>,
+    #[cfg(unix)]
+    control_sock: Mutex<Option<std::os::unix::net::UnixStream>>,
+}
+
+impl ManagedChild {
+    pub(super) fn is_alive(&self) -> bool {
+        if self.exited.load(Ordering::Acquire) {
+            return false;
+        }
+        let mut guard = self.child.lock().unwrap();
+        match guard.as_mut() {
+            Some(ch) => matches!(ch.try_wait(), Ok(None)),
+            None => {
+                #[cfg(unix)]
+                {
+                    self.handoff.lock().unwrap().is_some()
+                        && handoff::try_reap_pid(self.pid).is_none()
+                }
+                #[cfg(not(unix))]
+                {
+                    false
+                }
+            }
+        }
+    }
 }
 
 // Never treat the Windows handoff as a crash, a successful drain, or
@@ -593,6 +622,7 @@ impl Supervisor {
             generation: self.next_gen.fetch_add(1, Ordering::Relaxed),
             pid: 4242,
             stop_requested: Arc::new(AtomicBool::new(false)),
+            exited: Arc::new(AtomicBool::new(false)),
             child: Arc::new(Mutex::new(None)),
             binary: Binary {
                 path: PathBuf::from("test-dmrun"),
@@ -604,6 +634,10 @@ impl Supervisor {
             accepted: AtomicBool::new(true),
             ever_ready: AtomicBool::new(true),
             lkg_recorded: AtomicBool::new(true),
+            #[cfg(unix)]
+            handoff: Mutex::new(None),
+            #[cfg(unix)]
+            control_sock: Mutex::new(None),
         });
         self.processes.lock().unwrap().insert(id.to_string(), managed);
     }
@@ -618,6 +652,7 @@ impl Supervisor {
             generation: self.next_gen.fetch_add(1, Ordering::Relaxed),
             pid: 4242,
             stop_requested: Arc::new(AtomicBool::new(false)),
+            exited: Arc::new(AtomicBool::new(false)),
             child: Arc::new(Mutex::new(None)),
             binary,
             workspace: Mutex::new(Some(workspace)),
@@ -626,6 +661,10 @@ impl Supervisor {
             accepted: AtomicBool::new(true),
             ever_ready: AtomicBool::new(true),
             lkg_recorded: AtomicBool::new(true),
+            #[cfg(unix)]
+            handoff: Mutex::new(None),
+            #[cfg(unix)]
+            control_sock: Mutex::new(None),
         });
         self.processes.lock().unwrap().insert(id.to_string(), managed);
     }
@@ -843,8 +882,31 @@ impl Supervisor {
         cmd.env("DMRUN_REBOOT_EXE", dmrun_bin)
             .env_remove("DMRUN_REBOOT_EXIT_CODE")
             .env("DMRUN_DEPLOY_CHANNEL", PROTOCOL)
+            .env_remove(dmrun_core::deployment::DEPLOY_SOCKET)
             .env_remove("DMRUN_DEPLOY_HOLD");
         if let Some(plan) = hold { cmd.env("DMRUN_DEPLOY_HOLD", plan.to_string()); }
+
+        #[cfg(unix)]
+        let unix_handoff_setup = (|| -> Option<(PathBuf, PathBuf, PathBuf)> {
+            let inst_dir = self.store.instance_dir(instance_id).ok()?;
+            let sock_path = handoff::socket_path_for_ticket(&inst_dir, &ticket)?;
+            let stdout_log = inst_dir.join("console-stdout.log");
+            let stderr_log = inst_dir.join("console-stderr.log");
+            let out_file = handoff::open_console_log(&stdout_log).ok()?;
+            let err_file = handoff::open_console_log(&stderr_log).ok()?;
+            cmd.env(dmrun_core::deployment::DEPLOY_SOCKET, &sock_path)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::from(out_file))
+                .stderr(Stdio::from(err_file));
+            Some((sock_path, stdout_log, stderr_log))
+        })();
+        #[cfg(unix)]
+        if unix_handoff_setup.is_none() {
+            cmd.stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+        }
+        #[cfg(not(unix))]
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -873,7 +935,29 @@ impl Supervisor {
         let stderr = child.stderr.take();
         let generation = self.next_gen.fetch_add(1, Ordering::Relaxed);
         let stop_requested = Arc::new(AtomicBool::new(false));
+        let exited = Arc::new(AtomicBool::new(false));
         let child_slot = Arc::new(Mutex::new(Some(child)));
+        let started_at = now_ms();
+
+        #[cfg(unix)]
+        let (handoff_runtime, tail_logs) = match unix_handoff_setup {
+            Some((socket_path, stdout_log, stderr_log)) => {
+                let out_off = Arc::new(AtomicU64::new(0));
+                let err_off = Arc::new(AtomicU64::new(0));
+                let rt = handoff::HandoffRuntime {
+                    ticket: ticket.clone(),
+                    socket_path,
+                    started_at_ms: started_at,
+                    stdout_log: stdout_log.clone(),
+                    stdout_offset: Arc::clone(&out_off),
+                    stderr_log: stderr_log.clone(),
+                    stderr_offset: Arc::clone(&err_off),
+                    control_socket_ready: AtomicBool::new(false),
+                };
+                (Some(rt), Some((stdout_log, out_off, stderr_log, err_off)))
+            }
+            None => (None, None),
+        };
 
         let managed = Arc::new(ManagedChild {
             #[cfg(windows)]
@@ -881,6 +965,7 @@ impl Supervisor {
             generation,
             pid,
             stop_requested: stop_requested.clone(),
+            exited: Arc::clone(&exited),
             child: child_slot.clone(),
             binary: binary.clone(),
             workspace: Mutex::new(Some(workspace)),
@@ -889,6 +974,10 @@ impl Supervisor {
             accepted: AtomicBool::new(hold.is_none()),
             ever_ready: AtomicBool::new(false),
             lkg_recorded: AtomicBool::new(false),
+            #[cfg(unix)]
+            handoff: Mutex::new(handoff_runtime),
+            #[cfg(unix)]
+            control_sock: Mutex::new(None),
         });
 
         {
@@ -896,7 +985,6 @@ impl Supervisor {
             map.insert(instance_id.to_string(), managed.clone());
         }
 
-        let started_at = now_ms();
         let _ = self.store.mutate_record(instance_id, false, |r| {
             r.runtime.state = "starting".to_string();
             r.runtime.pid = Some(pid);
@@ -910,6 +998,28 @@ impl Supervisor {
             }
             r.runtime.telemetry = None;
         });
+
+        #[cfg(unix)]
+        if let Some((stdout_log, out_off, stderr_log, err_off)) = tail_logs {
+            handoff::spawn_log_tailer(
+                stdout_log,
+                "stdout",
+                Arc::clone(&hub),
+                out_off,
+                Arc::clone(&exited),
+                Arc::clone(&self.shutdown),
+                instance_id,
+            );
+            handoff::spawn_log_tailer(
+                stderr_log,
+                "stderr",
+                Arc::clone(&hub),
+                err_off,
+                Arc::clone(&exited),
+                Arc::clone(&self.shutdown),
+                instance_id,
+            );
+        }
 
         if let Some(out) = stdout {
             let hub_out = hub.clone();
@@ -942,6 +1052,9 @@ impl Supervisor {
             .name(format!("studio-watch-{instance_id}"))
             .spawn(move || {
                 let exit_status = loop {
+                    if exited.load(Ordering::Acquire) {
+                        return;
+                    }
                     let polled = {
                         let mut guard = child_slot.lock().unwrap();
                         match guard.as_mut() {
@@ -956,169 +1069,190 @@ impl Supervisor {
                     thread::sleep(Duration::from_millis(75));
                 };
 
+                exited.store(true, Ordering::Release);
                 #[cfg(windows)]
                 managed.job.lock().unwrap().take();
-                // Do not take a pending restart from a checkout being replaced.
-                let deployment = sup.deployment_lock(&id_owned);
-                let _guard = deployment.lock().unwrap();
-                // Remove from active table only if we are still the active generation.
-                let removed_self = {
-                    let mut map = sup.processes.lock().unwrap();
-                    let matches_gen = map
-                        .get(&id_owned)
-                        .is_some_and(|m| m.generation == generation);
-                    if matches_gen {
-                        map.remove(&id_owned);
-                        true
-                    } else {
-                        false
+                #[cfg(unix)]
+                {
+                    *managed.control_sock.lock().unwrap() = None;
+                    if let Some(rt) = managed.handoff.lock().unwrap().as_ref() {
+                        let _ = std::fs::remove_file(&rt.socket_path);
                     }
-                };
-                if !removed_self {
-                    return;
                 }
-
-                let Some(workspace) = managed.workspace.lock().unwrap().take() else { return };
-                let was_stopped = stop_requested.load(Ordering::Relaxed)
-                    || sup.shutdown.load(Ordering::Relaxed);
                 let code = exit_status.and_then(|s| s.code());
-                let mut plan = managed.plan.lock().unwrap().take();
-                let authorized = !was_stopped && code == Some(DRAINED)
-                    && plan.as_ref().is_some_and(|p| p.sent.is_some() || p.round_end_armed);
-                let accepted = managed.accepted.load(Ordering::Acquire);
-                let ever_ready = managed.ever_ready.load(Ordering::Acquire);
-                let reboot = can_resume_reboot(code, reboot_config.is_some(), was_stopped, accepted);
-                let crashed = !was_stopped && !authorized && !reboot && code != Some(0);
-                let auto_restart = sup.store.mutate_record(&id_owned, true, |r| {
-                    let runtime = &mut r.runtime;
-                    runtime.pid = None;
-                    runtime.telemetry = None;
-                    runtime.pending_deploy = false;
-                    if authorized {
-                        runtime.state = "deploying".into();
-                        runtime.deployment.transition("switching", None);
-                    } else {
-                        runtime.state = if crashed { "crashed" } else { "stopped" }.into();
-                        if crashed { runtime.crash_count = runtime.crash_count.saturating_add(1); }
-                        if plan.is_some() && !reboot {
-                            runtime.deployment.transition("failed", Some("unconfirmed_exit"));
-                        }
-                    }
-                    r.config.auto_restart && accepted
-                });
-                hub_watch.push("studio", format!(
-                    "process exited (pid={pid}, code={}, drained={authorized})",
-                    code.map(|c| c.to_string()).unwrap_or_else(|| "signal".into())
-                ));
-                if was_stopped || sup.shutdown.load(Ordering::Relaxed) { return; }
-                if reboot {
-                    // This is a game-requested new round even when automatic
-                    // crash recovery is disabled. Only the old image may run.
-                    let result = (|| -> anyhow::Result<()> {
-                        auto_restart?;
-                        anyhow::ensure!(sup.allow_restart(&id_owned), "reboot limit reached");
-                        let pid = sup.start_generation(&id_owned, Some(managed.binary.clone()),
-                            None, workspace, reboot_config)?;
-                        if let Some(mut pending) = plan {
-                            // No drain was confirmed. Discard its timestamp and
-                            // require two *new* idle samples before another attempt.
-                            pending.sent = None;
-                            let next = sup.processes.lock().unwrap().get(&id_owned).cloned()
-                                .context("missing replacement process")?;
-                            anyhow::ensure!(next.pid == pid, "replacement process changed");
-                            sup.store.mutate_record(&id_owned, true, |r| {
-                                r.runtime.pending_deploy = true;
-                                r.runtime.deployment.transition("waiting", Some("confirming"));
-                            })?;
-                            *next.plan.lock().unwrap() = Some(pending);
-                        }
-                        Ok(())
-                    })();
-                    if let Err(e) = result {
-                        let _ = sup.store.mutate_record(&id_owned, true, |r| {
-                            r.runtime.pending_deploy = false;
-                            r.runtime.deployment.transition("interrupted", Some("reboot_failed"));
-                        });
-                        hub_watch.push("studio", format!("managed reboot failed: {e:#}"));
-                    }
-                } else if authorized && auto_restart.is_ok() {
-                    let plan = plan.take().unwrap();
-                    let can_defer_to_studio_self_replace = plan.is_engine_only()
-                        && sup
-                            .store
-                            .get(&id_owned)
-                            .is_some_and(|r| r.config.auto_start && !r.config.external_managed)
-                        && sup.can_handoff_to_studio(&id_owned);
-                    if can_defer_to_studio_self_replace {
-                        let persisted = sup.store.mutate_record(&id_owned, true, |r| {
-                            r.runtime.state = "stopped".into();
-                            r.runtime.pending_deploy = false;
-                            let d = &mut r.runtime.deployment;
-                            d.previous_sha256 = Some(managed.binary.sha256.clone());
-                            d.plan = None;
-                            d.candidate_sha256 = None;
-                            d.failed_prewarm_sha256 = None;
-                            d.candidate_commit = None;
-                            d.base_commit = None;
-                            d.retry_held = false;
-                            d.transition("active", None);
-                        });
-                        if persisted.is_ok() {
-                            // Release the workspace lock BEFORE triggering Studio self-replacement
-                            // so the restarted Studio can immediately auto-start this instance
-                            // once on the newly staged binary with zero wasted rounds.
-                            drop(workspace);
-                            let msg = format!(
-                                "deferring launch of '{id_owned}' until Studio self-replacement completes (reason=round_swap_handoff)"
-                            );
-                            eprintln!("[studio] {msg}");
-                            hub_watch.push("studio", msg);
-                            sup.trigger_handoff_to_studio(&id_owned);
-                            return;
-                        }
-                    }
-                    if let Err(e) = sup.activate(&id_owned, &plan, Some(&managed.binary), workspace) {
-                        hub_watch.push("studio", format!("activation failed: {e:#}"));
-                    }
-                } else if authorized || (crashed && auto_restart.unwrap_or(false)) {
-                    if !sup.allow_restart(&id_owned) {
-                        if crashed && !ever_ready {
-                            if let Some(lkg_binary) = sup.try_cold_start_lkg_rollback(
-                                &id_owned,
-                                &managed.binary,
-                                &workspace,
-                                &hub_watch,
-                            ) {
-                                if let Err(e) = sup.start_claimed(
-                                    &id_owned,
-                                    Some(lkg_binary),
-                                    None,
-                                    workspace,
-                                ) {
-                                    let msg = format!(
-                                        "[studio][rollback] failed to restart '{}' on last_known_good_engine: {e:#}",
-                                        id_owned
-                                    );
-                                    eprintln!("{msg}");
-                                    hub_watch.push("studio", msg);
-                                }
-                                return;
-                            }
-                        }
-                        hub_watch.push("studio", "auto restart blocked by crash limit".into());
-                        return;
-                    }
-                    for _ in 0..20 {
-                        if sup.shutdown.load(Ordering::Relaxed) { return; }
-                        thread::sleep(Duration::from_millis(100));
-                    }
-                    if let Err(e) = sup.start_claimed(&id_owned, Some(managed.binary.clone()), None, workspace) {
-                        hub_watch.push("studio", format!("restart of previous version failed: {e:#}"));
-                    }
-                }
+                sup.handle_child_exit(&id_owned, &managed, &hub_watch, code, reboot_config);
             });
 
         Ok(pid)
+    }
+
+    fn handle_child_exit(
+        self: &Arc<Self>,
+        id_owned: &str,
+        managed: &Arc<ManagedChild>,
+        hub_watch: &Arc<LogHub>,
+        code: Option<i32>,
+        reboot_config: Option<InstanceConfig>,
+    ) {
+        let generation = managed.generation;
+        let pid = managed.pid;
+        // Do not take a pending restart from a checkout being replaced.
+        let deployment = self.deployment_lock(id_owned);
+        let _guard = deployment.lock().unwrap();
+        // Remove from active table only if we are still the active generation.
+        let removed_self = {
+            let mut map = self.processes.lock().unwrap();
+            let matches_gen = map
+                .get(id_owned)
+                .is_some_and(|m| m.generation == generation);
+            if matches_gen {
+                map.remove(id_owned);
+                true
+            } else {
+                false
+            }
+        };
+        if !removed_self {
+            return;
+        }
+
+        let Some(workspace) = managed.workspace.lock().unwrap().take() else { return };
+        let was_stopped = managed.stop_requested.load(Ordering::Relaxed)
+            || self.shutdown.load(Ordering::Relaxed);
+        let mut plan = managed.plan.lock().unwrap().take();
+        let authorized = !was_stopped && code == Some(DRAINED)
+            && plan.as_ref().is_some_and(|p| p.sent.is_some() || p.round_end_armed);
+        let accepted = managed.accepted.load(Ordering::Acquire);
+        let ever_ready = managed.ever_ready.load(Ordering::Acquire);
+        let reboot = can_resume_reboot(code, reboot_config.is_some(), was_stopped, accepted);
+        let crashed = !was_stopped && !authorized && !reboot && code != Some(0);
+        let auto_restart = self.store.mutate_record(id_owned, true, |r| {
+            let runtime = &mut r.runtime;
+            runtime.pid = None;
+            runtime.telemetry = None;
+            runtime.pending_deploy = false;
+            if authorized {
+                runtime.state = "deploying".into();
+                runtime.deployment.transition("switching", None);
+            } else {
+                runtime.state = if crashed { "crashed" } else { "stopped" }.into();
+                if crashed { runtime.crash_count = runtime.crash_count.saturating_add(1); }
+                if plan.is_some() && !reboot {
+                    runtime.deployment.transition("failed", Some("unconfirmed_exit"));
+                }
+            }
+            r.config.auto_restart && accepted
+        });
+        hub_watch.push("studio", format!(
+            "process exited (pid={pid}, code={}, drained={authorized})",
+            code.map(|c| c.to_string()).unwrap_or_else(|| "signal".into())
+        ));
+        if was_stopped || self.shutdown.load(Ordering::Relaxed) { return; }
+        if reboot {
+            // This is a game-requested new round even when automatic
+            // crash recovery is disabled. Only the old image may run.
+            let result = (|| -> anyhow::Result<()> {
+                auto_restart?;
+                anyhow::ensure!(self.allow_restart(id_owned), "reboot limit reached");
+                let pid = self.start_generation(id_owned, Some(managed.binary.clone()),
+                    None, workspace, reboot_config)?;
+                if let Some(mut pending) = plan {
+                    // No drain was confirmed. Discard its timestamp and
+                    // require two *new* idle samples before another attempt.
+                    pending.sent = None;
+                    let next = self.processes.lock().unwrap().get(id_owned).cloned()
+                        .context("missing replacement process")?;
+                    anyhow::ensure!(next.pid == pid, "replacement process changed");
+                    self.store.mutate_record(id_owned, true, |r| {
+                        r.runtime.pending_deploy = true;
+                        r.runtime.deployment.transition("waiting", Some("confirming"));
+                    })?;
+                    *next.plan.lock().unwrap() = Some(pending);
+                }
+                Ok(())
+            })();
+            if let Err(e) = result {
+                let _ = self.store.mutate_record(id_owned, true, |r| {
+                    r.runtime.pending_deploy = false;
+                    r.runtime.deployment.transition("interrupted", Some("reboot_failed"));
+                });
+                hub_watch.push("studio", format!("managed reboot failed: {e:#}"));
+            }
+        } else if authorized && auto_restart.is_ok() {
+            let plan = plan.take().unwrap();
+            let can_defer_to_studio_self_replace = plan.is_engine_only()
+                && self
+                    .store
+                    .get(id_owned)
+                    .is_some_and(|r| r.config.auto_start && !r.config.external_managed)
+                && self.can_handoff_to_studio(id_owned);
+            if can_defer_to_studio_self_replace {
+                let persisted = self.store.mutate_record(id_owned, true, |r| {
+                    r.runtime.state = "stopped".into();
+                    r.runtime.pending_deploy = false;
+                    let d = &mut r.runtime.deployment;
+                    d.previous_sha256 = Some(managed.binary.sha256.clone());
+                    d.plan = None;
+                    d.candidate_sha256 = None;
+                    d.failed_prewarm_sha256 = None;
+                    d.candidate_commit = None;
+                    d.base_commit = None;
+                    d.retry_held = false;
+                    d.transition("active", None);
+                });
+                if persisted.is_ok() {
+                    // Release the workspace lock BEFORE triggering Studio self-replacement
+                    // so the restarted Studio can immediately auto-start this instance
+                    // once on the newly staged binary with zero wasted rounds.
+                    drop(workspace);
+                    let msg = format!(
+                        "deferring launch of '{id_owned}' until Studio self-replacement completes (reason=round_swap_handoff)"
+                    );
+                    eprintln!("[studio] {msg}");
+                    hub_watch.push("studio", msg);
+                    self.trigger_handoff_to_studio(id_owned);
+                    return;
+                }
+            }
+            if let Err(e) = self.activate(id_owned, &plan, Some(&managed.binary), workspace) {
+                hub_watch.push("studio", format!("activation failed: {e:#}"));
+            }
+        } else if authorized || (crashed && auto_restart.unwrap_or(false)) {
+            if !self.allow_restart(id_owned) {
+                if crashed && !ever_ready {
+                    if let Some(lkg_binary) = self.try_cold_start_lkg_rollback(
+                        id_owned,
+                        &managed.binary,
+                        &workspace,
+                        hub_watch,
+                    ) {
+                        if let Err(e) = self.start_claimed(
+                            id_owned,
+                            Some(lkg_binary),
+                            None,
+                            workspace,
+                        ) {
+                            let msg = format!(
+                                "[studio][rollback] failed to restart '{}' on last_known_good_engine: {e:#}",
+                                id_owned
+                            );
+                            eprintln!("{msg}");
+                            hub_watch.push("studio", msg);
+                        }
+                        return;
+                    }
+                }
+                hub_watch.push("studio", "auto restart blocked by crash limit".into());
+                return;
+            }
+            for _ in 0..20 {
+                if self.shutdown.load(Ordering::Relaxed) { return; }
+                thread::sleep(Duration::from_millis(100));
+            }
+            if let Err(e) = self.start_claimed(id_owned, Some(managed.binary.clone()), None, workspace) {
+                hub_watch.push("studio", format!("restart of previous version failed: {e:#}"));
+            }
+        }
     }
 
     /// Gracefully stop a managed instance (`SIGTERM`, then `SIGKILL` after grace period).
@@ -1160,14 +1294,24 @@ impl Supervisor {
         // Hold the child slot until the signal is sent so a concurrent waiter
         // cannot reap the process and allow reuse of this PID in between.
         #[cfg(unix)]
-        {
+        let is_adopted = {
             let mut guard = managed.child.lock().unwrap();
             if let Some(c) = guard.as_mut() {
                 if matches!(c.try_wait(), Ok(None)) {
                     unsafe { libc::kill(managed.pid as libc::pid_t, libc::SIGTERM); }
                 }
+                false
+            } else {
+                let adopted = managed.handoff.lock().unwrap().is_some();
+                if adopted {
+                    let _ = handoff::send_socket_stop(&managed);
+                    if handoff::try_reap_pid(managed.pid).is_none() {
+                        unsafe { libc::kill(managed.pid as libc::pid_t, libc::SIGTERM); }
+                    }
+                }
+                adopted
             }
-        }
+        };
 
         #[cfg(windows)]
         let signalled = {
@@ -1191,7 +1335,16 @@ impl Supervisor {
                         Ok(None) => false,
                         Err(e) => return Err(e).context("cannot confirm managed process exit"),
                     },
-                    None => true,
+                    None => {
+                        #[cfg(unix)]
+                        {
+                            !is_adopted || handoff::try_reap_pid(managed.pid).is_some()
+                        }
+                        #[cfg(not(unix))]
+                        {
+                            true
+                        }
+                    }
                 }
             };
             if done {
@@ -1206,13 +1359,32 @@ impl Supervisor {
                         }
                     }
                     ch.wait().context("cannot confirm managed process exit")?;
+                    *guard = None;
+                } else {
+                    #[cfg(unix)]
+                    if is_adopted && handoff::try_reap_pid(managed.pid).is_none() {
+                        unsafe { libc::kill(managed.pid as libc::pid_t, libc::SIGKILL); }
+                        let kill_deadline = Instant::now() + Duration::from_secs(3);
+                        while Instant::now() < kill_deadline
+                            && handoff::try_reap_pid(managed.pid).is_none()
+                        {
+                            thread::sleep(Duration::from_millis(40));
+                        }
+                    }
                 }
-                *guard = None;
                 break;
             }
             thread::sleep(Duration::from_millis(40));
         }
 
+        managed.exited.store(true, Ordering::Release);
+        #[cfg(unix)]
+        {
+            *managed.control_sock.lock().unwrap() = None;
+            if let Some(rt) = managed.handoff.lock().unwrap().as_ref() {
+                let _ = std::fs::remove_file(&rt.socket_path);
+            }
+        }
         let _ = self.store.mutate_record(instance_id, false, |r| {
             r.runtime.state = "stopped".to_string();
             r.runtime.pid = None;
@@ -1602,6 +1774,8 @@ impl Supervisor {
                 && rec.runtime.telemetry.as_ref().zip(current.as_ref())
                     .is_some_and(|(prev, next)| confirmed_recovery(prev, next));
             let is_ready = current.as_ref().is_some_and(|t| t.ready);
+            #[cfg(unix)]
+            let control_socket_up = current.as_ref().is_some_and(|t| t.control_socket);
             let _ = self.store.mutate_record(&id, recovered, |r| {
                 if r.runtime.pid != rec.runtime.pid { return; }
                 if recovered {
@@ -1612,6 +1786,12 @@ impl Supervisor {
                 }
                 r.runtime.telemetry.clone_from(&current);
             });
+            #[cfg(unix)]
+            if control_socket_up {
+                if let Some(rt) = child.handoff.lock().unwrap().as_ref() {
+                    rt.control_socket_ready.store(true, Ordering::Release);
+                }
+            }
             if is_ready {
                 let managed = self.processes.lock().unwrap().get(&id).cloned();
                 if let Some(child) = managed.filter(|c| Some(c.pid) == rec.runtime.pid) {
@@ -2301,6 +2481,7 @@ fn decode_telemetry(
         last_drain_result: deploy.and_then(|v| Some((v["plan"].as_u64()?, v["result"].as_str()?.to_owned()))),
         save_warnings: deploy.and_then(|v| v["save_warnings"].as_u64()),
         runtime_errors: deploy.and_then(|v| v["runtime_errors"].as_u64()),
+        control_socket: deploy.and_then(|v| v["control_socket"].as_bool()).unwrap_or(false),
         round: deploy.and_then(|v| v.get("round")).filter(|v| v.is_object()).cloned(),
         online: true,
         ready: is_ready,

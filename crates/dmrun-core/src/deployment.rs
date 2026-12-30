@@ -24,8 +24,24 @@ fn try_lock(file: &File, shared: bool) -> io::Result<()> {
 
 pub const WORLD_LEASE: &str = "DMRUN_STUDIO_WORLD_LEASE";
 pub const WORLD_TICKET: &str = "DMRUN_STUDIO_WORLD_TICKET";
+/// Unix domain control socket bound by a managed world so a restarted Studio
+/// process can re-authenticate and resume supervision without stopping the world.
+pub const DEPLOY_SOCKET: &str = "DMRUN_DEPLOY_SOCKET";
+pub const DEPLOY_SOCKET_AUTH_PREFIX: &str = "auth ";
 /// Optional read-only parser image prepared in a separate mount namespace.
 pub const PREPARED_CACHE: &str = "DMRUN_STUDIO_PREPARED_CACHE";
+
+/// Constant-time byte slice comparison for control-socket ticket authentication.
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
 
 /// Validate the reservation *after* locking. A delayed child must not boot
 /// once a successor has inspected the checkout and invalidated its ticket.

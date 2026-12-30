@@ -59,6 +59,59 @@ impl WorkspaceLock {
         self.passed.store(true, Ordering::Release);
         Ok(())
     }
+
+    /// Transfer this workspace lock's open file descriptions across an
+    /// authenticated Unix domain socket so a restarted Studio process can
+    /// re-adopt a live world without releasing the workspace flock.
+    #[cfg(unix)]
+    pub fn send_over_unix(&self, stream: &std::os::unix::net::UnixStream) -> io::Result<()> {
+        if self.parent_only {
+            return Err(io::Error::other("cannot transfer a parent-only reservation"));
+        }
+        #[cfg(target_os = "linux")]
+        {
+            linux::send_over_unix(&self.files, stream)?;
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            use std::io::Write;
+            let mut s = stream;
+            s.write_all(&[b'N'])?;
+        }
+        self.passed.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    /// Receive a live world's workspace lock across an authenticated Unix
+    /// domain socket and verify it still matches `path`.
+    #[cfg(unix)]
+    pub fn recv_over_unix(
+        stream: &std::os::unix::net::UnixStream,
+        path: &Path,
+    ) -> io::Result<Self> {
+        #[cfg(target_os = "linux")]
+        let files = linux::recv_over_unix(stream)?;
+        #[cfg(not(target_os = "linux"))]
+        {
+            use std::io::Read;
+            let mut byte = [0u8];
+            let mut s = stream;
+            s.read_exact(&mut byte)?;
+            if byte[0] != b'N' {
+                return Err(io::Error::other("invalid workspace handoff marker"));
+            }
+        }
+        let lock = Self {
+            #[cfg(target_os = "linux")]
+            files,
+            parent_only: false,
+            // Shared open file description with the still-running child; do not
+            // explicitly flock(LOCK_UN) on drop while the child still holds it.
+            passed: AtomicBool::new(true),
+        };
+        lock.verify(path)?;
+        Ok(lock)
+    }
 }
 
 impl Drop for WorkspaceLock {
@@ -226,6 +279,131 @@ mod linux {
         }
         Ok(())
     }
+
+    pub(super) fn send_over_unix(
+        files: &[File],
+        stream: &std::os::unix::net::UnixStream,
+    ) -> io::Result<()> {
+        use std::mem;
+        const MAX_FDS: usize = 64;
+        if files.is_empty() || files.len() > MAX_FDS {
+            return Err(io::Error::other("invalid workspace descriptor count"));
+        }
+        let fds: Vec<libc::c_int> = files.iter().map(|f| f.as_raw_fd()).collect();
+        let payload_len = fds.len() * mem::size_of::<libc::c_int>();
+        let mut byte = [b'W'];
+        let mut iov = libc::iovec {
+            iov_base: byte.as_mut_ptr().cast(),
+            iov_len: 1,
+        };
+        let cmsg_space = unsafe { libc::CMSG_SPACE(payload_len as libc::c_uint) } as usize;
+        let mut cmsg_buf = vec![0u64; cmsg_space.div_ceil(mem::size_of::<u64>())];
+        let mut msg: libc::msghdr = unsafe { mem::zeroed() };
+        msg.msg_iov = &mut iov;
+        msg.msg_iovlen = 1;
+        msg.msg_control = cmsg_buf.as_mut_ptr().cast();
+        msg.msg_controllen = cmsg_space as _;
+        unsafe {
+            let cmsg = libc::CMSG_FIRSTHDR(&msg);
+            if cmsg.is_null() {
+                return Err(io::Error::other("missing control message header"));
+            }
+            (*cmsg).cmsg_level = libc::SOL_SOCKET;
+            (*cmsg).cmsg_type = libc::SCM_RIGHTS;
+            (*cmsg).cmsg_len = libc::CMSG_LEN(payload_len as libc::c_uint) as _;
+            std::ptr::copy_nonoverlapping(
+                fds.as_ptr().cast::<u8>(),
+                libc::CMSG_DATA(cmsg),
+                payload_len,
+            );
+        }
+        loop {
+            let n = unsafe { libc::sendmsg(stream.as_raw_fd(), &msg, libc::MSG_NOSIGNAL) };
+            if n < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err);
+            }
+            if n == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "failed to send workspace fds",
+                ));
+            }
+            return Ok(());
+        }
+    }
+
+    pub(super) fn recv_over_unix(stream: &std::os::unix::net::UnixStream) -> io::Result<Vec<File>> {
+        use std::mem;
+        const MAX_FDS: usize = 64;
+        let payload_cap = MAX_FDS * mem::size_of::<libc::c_int>();
+        let mut byte = [0u8];
+        let mut iov = libc::iovec {
+            iov_base: byte.as_mut_ptr().cast(),
+            iov_len: 1,
+        };
+        let cmsg_space = unsafe { libc::CMSG_SPACE(payload_cap as libc::c_uint) } as usize;
+        let mut cmsg_buf = vec![0u64; cmsg_space.div_ceil(mem::size_of::<u64>())];
+        let mut msg: libc::msghdr = unsafe { mem::zeroed() };
+        msg.msg_iov = &mut iov;
+        msg.msg_iovlen = 1;
+        msg.msg_control = cmsg_buf.as_mut_ptr().cast();
+        msg.msg_controllen = cmsg_space as _;
+        let n = loop {
+            let n = unsafe { libc::recvmsg(stream.as_raw_fd(), &mut msg, libc::MSG_CMSG_CLOEXEC) };
+            if n < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err);
+            }
+            break n;
+        };
+        if n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "eof receiving workspace fds",
+            ));
+        }
+        let mut files = Vec::new();
+        unsafe {
+            let mut cmsg = libc::CMSG_FIRSTHDR(&msg);
+            while !cmsg.is_null() {
+                if (*cmsg).cmsg_level == libc::SOL_SOCKET && (*cmsg).cmsg_type == libc::SCM_RIGHTS {
+                    let hdr_len = libc::CMSG_LEN(0) as usize;
+                    let total_len = (*cmsg).cmsg_len as usize;
+                    if total_len >= hdr_len {
+                        let data_len = total_len - hdr_len;
+                        let count = data_len / mem::size_of::<libc::c_int>();
+                        let ptr = libc::CMSG_DATA(cmsg);
+                        for i in 0..count {
+                            let mut raw_fd: libc::c_int = -1;
+                            std::ptr::copy_nonoverlapping(
+                                ptr.add(i * mem::size_of::<libc::c_int>()),
+                                (&mut raw_fd as *mut libc::c_int).cast::<u8>(),
+                                mem::size_of::<libc::c_int>(),
+                            );
+                            if raw_fd >= 0 {
+                                files.push(File::from_raw_fd(raw_fd));
+                            }
+                        }
+                    }
+                }
+                cmsg = libc::CMSG_NXTHDR(&msg, cmsg);
+            }
+        }
+        if msg.msg_flags & libc::MSG_CTRUNC != 0 {
+            return Err(io::Error::other("workspace control message truncated"));
+        }
+        if byte[0] != b'W' || files.is_empty() {
+            return Err(io::Error::other("missing workspace descriptors in handoff"));
+        }
+        Ok(files)
+    }
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -332,6 +510,22 @@ mod tests {
         assert!(lock_workspace(dir.path()).is_err());
         drop(supervisor_lock);
         let _reused = lock_workspace(dir.path()).unwrap();
+    }
+
+    #[test]
+    fn unix_scm_rights_handoff_preserves_workspace_flock_across_re_adoption() {
+        let dir = tempfile::tempdir().unwrap();
+        let original = lock_workspace(dir.path()).unwrap();
+        let (a, b) = std::os::unix::net::UnixStream::pair().unwrap();
+        original.send_over_unix(&a).unwrap();
+        let adopted = WorkspaceLock::recv_over_unix(&b, dir.path()).unwrap();
+        adopted.verify(dir.path()).unwrap();
+        // Dropping original must NOT unlock while adopted still holds the OFD.
+        drop(original);
+        assert!(lock_workspace(dir.path()).is_err());
+        // Dropping adopted closes the last descriptor on the OFD, releasing the flock.
+        drop(adopted);
+        let _reacquired = lock_workspace(dir.path()).unwrap();
     }
 }
 

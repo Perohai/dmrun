@@ -1,0 +1,1144 @@
+//! Zero-downtime Studio hot-restart handoff & live child re-adoption (Unix).
+//!
+//! When Studio replaces itself on Unix with child preservation enabled, eligible
+//! managed game servers stay completely alive serving players:
+//! 1. Each managed child binds a `0600` Unix domain control socket
+//!    (`DMRUN_DEPLOY_SOCKET`) authenticated by `SO_PEERCRED` (same UID) and the
+//!    per-generation 128-bit `WORLD_TICKET`, and writes stdout/stderr to
+//!    per-instance console log files rather than anonymous pipes (preventing
+//!    `EPIPE`/`SIGPIPE` when the parent Studio exits).
+//! 2. Before exiting for self-replacement, old Studio pings each child's control
+//!    socket, persists `handoff.json` (including exact console log byte offsets),
+//!    and detaches without signalling the child.
+//! 3. New Studio boots, verifies `/healthz` + `auth <ticket>`, receives the
+//!    child's live `WorkspaceLock` open file descriptions over `SCM_RIGHTS`,
+//!    resumes console log tailing from the exact byte offsets, and monitors the
+//!    adopted child over the persistent control socket.
+
+use super::*;
+#[cfg(unix)]
+use dmrun_core::deployment::{DEPLOY_SOCKET_AUTH_PREFIX, PROTOCOL};
+#[cfg(unix)]
+use serde::{Deserialize, Serialize};
+
+#[cfg(unix)]
+const HANDOFF_VERSION: u32 = 1;
+
+#[cfg(unix)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(super) struct HandoffManifest {
+    pub(super) version: u32,
+    pub(super) instance_id: String,
+    pub(super) pid: u32,
+    pub(super) ticket: String,
+    pub(super) socket_path: PathBuf,
+    pub(super) binary_path: PathBuf,
+    pub(super) binary_sha256: String,
+    pub(super) started_at_ms: u64,
+    pub(super) stdout_log: PathBuf,
+    pub(super) stdout_offset: u64,
+    pub(super) stderr_log: PathBuf,
+    pub(super) stderr_offset: u64,
+}
+
+#[cfg(unix)]
+pub(super) struct HandoffRuntime {
+    pub(super) ticket: String,
+    pub(super) socket_path: PathBuf,
+    pub(super) started_at_ms: u64,
+    pub(super) stdout_log: PathBuf,
+    pub(super) stdout_offset: Arc<AtomicU64>,
+    pub(super) stderr_log: PathBuf,
+    pub(super) stderr_offset: Arc<AtomicU64>,
+    pub(super) control_socket_ready: AtomicBool,
+}
+
+#[cfg(unix)]
+pub(super) fn socket_path_for_ticket(instance_dir: &Path, ticket: &str) -> Option<PathBuf> {
+    let prefix = ticket.get(..8).unwrap_or(ticket);
+    let path = instance_dir.join(format!("ctl-{prefix}.sock"));
+    // Linux/BSD sun_path limit is 108 bytes (104 on macOS); leave safe margin.
+    (path.as_os_str().len() <= 100).then_some(path)
+}
+
+#[cfg(unix)]
+pub(super) fn open_console_log(path: &Path) -> anyhow::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .mode(0o600)
+        .open(path)
+        .with_context(|| format!("open console log {}", path.display()))
+}
+
+#[cfg(unix)]
+pub(super) fn spawn_log_tailer(
+    path: PathBuf,
+    stream_name: &'static str,
+    hub: Arc<LogHub>,
+    offset: Arc<AtomicU64>,
+    exited: Arc<AtomicBool>,
+    shutdown: Arc<AtomicBool>,
+    instance_id: &str,
+) {
+    use std::io::{Seek, SeekFrom};
+    let name = format!("studio-tail-{stream_name}-{instance_id}");
+    let _ = thread::Builder::new().name(name).spawn(move || {
+        let Ok(mut file) = std::fs::File::open(&path) else {
+            return;
+        };
+        let mut pos = offset.load(Ordering::Acquire);
+        if let Ok(meta) = file.metadata() {
+            if pos > meta.len() {
+                pos = meta.len();
+                offset.store(pos, Ordering::Release);
+            }
+        }
+        let _ = file.seek(SeekFrom::Start(pos));
+        let mut pending: Vec<u8> = Vec::new();
+        let mut buf = [0u8; 8192];
+        let mut final_drain = false;
+        loop {
+            match file.read(&mut buf) {
+                Ok(0) => {
+                    if final_drain {
+                        if !pending.is_empty() {
+                            let text = String::from_utf8_lossy(&pending)
+                                .trim_end_matches('\r')
+                                .to_string();
+                            offset.store(pos + pending.len() as u64, Ordering::Release);
+                            hub.push(stream_name, text);
+                        }
+                        break;
+                    }
+                    if exited.load(Ordering::Acquire) || shutdown.load(Ordering::Acquire) {
+                        final_drain = true;
+                        continue;
+                    }
+                    thread::sleep(Duration::from_millis(25));
+                }
+                Ok(n) => {
+                    pending.extend_from_slice(&buf[..n]);
+                    while let Some(nl) = pending.iter().position(|&b| b == b'\n') {
+                        let line_bytes: Vec<u8> = pending.drain(..=nl).collect();
+                        pos += line_bytes.len() as u64;
+                        offset.store(pos, Ordering::Release);
+                        let trimmed = line_bytes
+                            .strip_suffix(b"\n")
+                            .unwrap_or(&line_bytes);
+                        let trimmed = trimmed.strip_suffix(b"\r").unwrap_or(trimmed);
+                        hub.push(stream_name, String::from_utf8_lossy(trimmed).into_owned());
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+    });
+}
+
+#[cfg(unix)]
+pub(super) fn connect_authenticated(
+    socket_path: &Path,
+    ticket: &str,
+    timeout: Duration,
+) -> anyhow::Result<std::os::unix::net::UnixStream> {
+    use std::io::Write;
+    use std::os::unix::net::UnixStream;
+
+    let mut stream = UnixStream::connect(socket_path)
+        .with_context(|| format!("connect control socket {}", socket_path.display()))?;
+    stream.set_read_timeout(Some(timeout))?;
+    stream.set_write_timeout(Some(timeout))?;
+    stream.write_all(format!("{DEPLOY_SOCKET_AUTH_PREFIX}{ticket}\n").as_bytes())?;
+    stream.flush()?;
+
+    let mut line = String::new();
+    let mut reader = BufReader::new(&stream);
+    reader.by_ref().take(128).read_line(&mut line)?;
+    anyhow::ensure!(
+        line == "ok\n",
+        "control socket authentication rejected: {}",
+        line.trim()
+    );
+    Ok(stream)
+}
+
+#[cfg(unix)]
+pub(super) fn ping_control_socket(socket_path: &Path, ticket: &str) -> anyhow::Result<()> {
+    use std::io::Write;
+    let mut stream = connect_authenticated(socket_path, ticket, Duration::from_millis(800))?;
+    stream.write_all(b"ping\n")?;
+    stream.flush()?;
+    let mut line = String::new();
+    BufReader::new(&stream).take(64).read_line(&mut line)?;
+    anyhow::ensure!(line == "pong\n", "unexpected control ping reply: {}", line.trim());
+    Ok(())
+}
+
+#[cfg(unix)]
+pub(super) fn adopt_control_socket(
+    socket_path: &Path,
+    ticket: &str,
+    worktree: &Path,
+) -> anyhow::Result<(std::os::unix::net::UnixStream, WorkspaceLock)> {
+    use std::io::Write;
+    let mut stream = connect_authenticated(socket_path, ticket, Duration::from_secs(3))?;
+    stream.write_all(b"adopt\n")?;
+    stream.flush()?;
+
+    // Read the header line directly byte-by-byte (without BufReader buffering
+    // ahead into the subsequent SCM_RIGHTS recvmsg payload!).
+    let mut line = Vec::with_capacity(32);
+    let mut byte = [0u8; 1];
+    loop {
+        stream.read_exact(&mut byte)?;
+        line.push(byte[0]);
+        if byte[0] == b'\n' || line.len() >= 64 {
+            break;
+        }
+    }
+    anyhow::ensure!(
+        line == b"workspace\n",
+        "control socket did not offer workspace lock: {}",
+        String::from_utf8_lossy(&line).trim()
+    );
+    let workspace = WorkspaceLock::recv_over_unix(&stream, worktree)
+        .context("receive live workspace lock via SCM_RIGHTS")?;
+    stream.set_read_timeout(None)?;
+    Ok((stream, workspace))
+}
+
+#[cfg(unix)]
+pub(super) fn send_socket_request(
+    managed: &ManagedChild,
+    message: dmrun_core::deployment::Request,
+) -> anyhow::Result<()> {
+    use std::io::Write;
+    let encoded = message.encode();
+    {
+        let mut sock_guard = managed.control_sock.lock().unwrap();
+        if let Some(stream) = sock_guard.as_mut() {
+            if stream.write_all(encoded.as_bytes()).is_ok() && stream.flush().is_ok() {
+                return Ok(());
+            }
+            *sock_guard = None;
+        }
+    }
+    // Reconnect once using the generation's ticket (e.g. after an in-place world.Reboot exec).
+    let (socket_path, ticket) = {
+        let guard = managed.handoff.lock().unwrap();
+        let Some(rt) = guard.as_ref() else {
+            bail!("child has exited and has no control socket");
+        };
+        (rt.socket_path.clone(), rt.ticket.clone())
+    };
+    let mut stream = connect_authenticated(&socket_path, &ticket, Duration::from_secs(2))?;
+    stream.set_read_timeout(None)?;
+    stream
+        .write_all(encoded.as_bytes())
+        .context("write deployment request to control socket")?;
+    stream.flush()?;
+    *managed.control_sock.lock().unwrap() = Some(stream);
+    Ok(())
+}
+
+#[cfg(unix)]
+pub(super) fn send_socket_stop(managed: &ManagedChild) -> bool {
+    use std::io::Write;
+    {
+        let mut sock_guard = managed.control_sock.lock().unwrap();
+        if let Some(stream) = sock_guard.as_mut() {
+            if stream.write_all(b"stop\n").is_ok() && stream.flush().is_ok() {
+                return true;
+            }
+        }
+    }
+    let creds = {
+        let guard = managed.handoff.lock().unwrap();
+        guard
+            .as_ref()
+            .map(|rt| (rt.socket_path.clone(), rt.ticket.clone()))
+    };
+    if let Some((socket_path, ticket)) = creds {
+        if let Ok(mut stream) = connect_authenticated(&socket_path, &ticket, Duration::from_secs(1)) {
+            let ok = stream.write_all(b"stop\n").is_ok() && stream.flush().is_ok();
+            return ok;
+        }
+    }
+    false
+}
+
+/// Non-blocking check for whether `pid` has exited.
+/// Returns `None` while still alive, or `Some(exit_code)` once exited.
+/// When `pid` is still a direct child (e.g. `exec()` self-replace), `waitpid`
+/// reaps the zombie and recovers the exact exit code. When reparented to PID 1
+/// (e.g. systemd restart), `kill(pid, 0) == ESRCH` detects process termination.
+#[cfg(unix)]
+pub(super) fn try_reap_pid(pid: u32) -> Option<Option<i32>> {
+    let raw_pid = pid as libc::pid_t;
+    if raw_pid <= 0 {
+        return Some(None);
+    }
+    let mut status: libc::c_int = 0;
+    let rc = unsafe { libc::waitpid(raw_pid, &mut status, libc::WNOHANG) };
+    if rc == raw_pid {
+        let code = if libc::WIFEXITED(status) {
+            Some(libc::WEXITSTATUS(status))
+        } else {
+            None
+        };
+        return Some(code);
+    }
+    if rc == 0 {
+        return None;
+    }
+    // ECHILD (reparented to init/systemd): probe liveness with kill(pid, 0).
+    let krc = unsafe { libc::kill(raw_pid, 0) };
+    if krc == 0 {
+        return None;
+    }
+    match std::io::Error::last_os_error().raw_os_error() {
+        Some(libc::EPERM) => None,
+        Some(libc::ESRCH) => Some(None),
+        _ => None,
+    }
+}
+
+#[cfg(unix)]
+fn write_handoff_manifest(path: &Path, manifest: &HandoffManifest) -> anyhow::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
+    let bytes = serde_json::to_vec_pretty(manifest)?;
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .mode(0o600)
+        .open(&tmp)
+        .with_context(|| format!("create {}", tmp.display()))?;
+    f.write_all(&bytes)?;
+    f.sync_all()?;
+    drop(f);
+    std::fs::rename(&tmp, path)
+        .with_context(|| format!("rename {} -> {}", tmp.display(), path.display()))?;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn parse_drained_event(line: &str) -> Option<(u64, u64)> {
+    let mut parts = line.split_ascii_whitespace();
+    if parts.next()? != "drained" {
+        return None;
+    }
+    let epoch = parts.next()?.parse::<u64>().ok()?;
+    let plan = parts.next()?.parse::<u64>().ok()?;
+    (parts.next().is_none() && epoch > 0 && plan > 0).then_some((epoch, plan))
+}
+
+#[cfg(unix)]
+fn spawn_adopted_monitor(
+    sup: Arc<Supervisor>,
+    id_owned: String,
+    managed: Arc<ManagedChild>,
+    hub_watch: Arc<LogHub>,
+    initial_stream: std::os::unix::net::UnixStream,
+) {
+    let pid = managed.pid;
+    let _ = thread::Builder::new()
+        .name(format!("studio-watch-adopted-{id_owned}"))
+        .spawn(move || {
+            let mut stream = initial_stream;
+            let mut drained_plan: Option<u64> = None;
+            let exit_code = 'monitor: loop {
+                let mut reader = BufReader::new(&stream);
+                loop {
+                    let mut line = String::new();
+                    match reader.by_ref().take(256).read_line(&mut line) {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {
+                            if let Some((_epoch, plan)) = parse_drained_event(&line) {
+                                drained_plan = Some(plan);
+                            }
+                        }
+                    }
+                }
+                if managed.exited.load(Ordering::Acquire)
+                    || managed.stop_requested.load(Ordering::Acquire)
+                    || sup.shutdown.load(Ordering::Acquire)
+                {
+                    return;
+                }
+                if drained_plan.is_some() {
+                    // Server authoritatively reported DRAINED right before exit(75).
+                    // Wait for PID exit so port & world lease have cleared.
+                    let deadline = Instant::now() + Duration::from_secs(15);
+                    while Instant::now() < deadline {
+                        if let Some(reaped) = try_reap_pid(pid) {
+                            break 'monitor reaped.or(Some(DRAINED));
+                        }
+                        thread::sleep(Duration::from_millis(50));
+                    }
+                    break 'monitor Some(DRAINED);
+                }
+                if let Some(reaped) = try_reap_pid(pid) {
+                    break 'monitor reaped;
+                }
+                // Process is still alive (e.g. in-place Linux `world.Reboot()` exec):
+                // wait briefly for it to rebind its control socket and reconnect.
+                let creds = {
+                    let guard = managed.handoff.lock().unwrap();
+                    guard
+                        .as_ref()
+                        .map(|rt| (rt.socket_path.clone(), rt.ticket.clone()))
+                };
+                let Some((socket_path, ticket)) = creds else {
+                    break 'monitor None;
+                };
+                let reconnect_deadline = Instant::now() + Duration::from_secs(10);
+                let mut reconnected = None;
+                while Instant::now() < reconnect_deadline {
+                    if managed.exited.load(Ordering::Acquire)
+                        || managed.stop_requested.load(Ordering::Acquire)
+                        || sup.shutdown.load(Ordering::Acquire)
+                    {
+                        return;
+                    }
+                    if let Some(reaped) = try_reap_pid(pid) {
+                        break 'monitor reaped;
+                    }
+                    if let Ok(new_stream) =
+                        connect_authenticated(&socket_path, &ticket, Duration::from_secs(1))
+                    {
+                        let _ = new_stream.set_read_timeout(None);
+                        if let Ok(writer) = new_stream.try_clone() {
+                            *managed.control_sock.lock().unwrap() = Some(writer);
+                            reconnected = Some(new_stream);
+                            break;
+                        }
+                    }
+                    thread::sleep(Duration::from_millis(100));
+                }
+                if let Some(next_stream) = reconnected {
+                    stream = next_stream;
+                    continue 'monitor;
+                }
+                // Still alive without rebinding control socket; fall back to PID poll.
+                loop {
+                    if managed.exited.load(Ordering::Acquire)
+                        || managed.stop_requested.load(Ordering::Acquire)
+                        || sup.shutdown.load(Ordering::Acquire)
+                    {
+                        return;
+                    }
+                    if let Some(reaped) = try_reap_pid(pid) {
+                        break 'monitor reaped;
+                    }
+                    thread::sleep(Duration::from_millis(100));
+                }
+            };
+
+            managed.exited.store(true, Ordering::Release);
+            *managed.control_sock.lock().unwrap() = None;
+            if let Some(rt) = managed.handoff.lock().unwrap().as_ref() {
+                let _ = std::fs::remove_file(&rt.socket_path);
+            }
+            sup.handle_child_exit(&id_owned, &managed, &hub_watch, exit_code, None);
+        });
+}
+
+impl Supervisor {
+    /// True when every currently running managed child supports zero-downtime
+    /// Unix socket handoff across Studio self-replacement (accepted, not in a
+    /// pending deploy, and verified `control_socket: true`).
+    pub fn all_managed_children_handoff_ready(&self) -> bool {
+        #[cfg(not(unix))]
+        {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            let entries: Vec<(String, Arc<ManagedChild>)> = self
+                .processes
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(id, m)| (id.clone(), Arc::clone(m)))
+                .collect();
+            if entries.is_empty() {
+                return true;
+            }
+            for (id, managed) in entries {
+                if !managed.accepted.load(Ordering::Acquire) || !managed.is_alive() {
+                    return false;
+                }
+                if managed.plan.lock().unwrap().is_some() {
+                    return false;
+                }
+                let Some(rec) = self.store.get(&id) else {
+                    return false;
+                };
+                if rec.runtime.pending_deploy {
+                    return false;
+                }
+                let ready = managed.handoff.lock().unwrap().as_ref().is_some_and(|rt| {
+                    rt.control_socket_ready.load(Ordering::Acquire) && rt.socket_path.exists()
+                });
+                if !ready {
+                    return false;
+                }
+            }
+            true
+        }
+    }
+
+    /// Hand off all eligible managed children for zero-downtime Studio
+    /// self-replacement, stopping only any children that cannot be handed off.
+    /// Returns the number of live children preserved across the restart.
+    pub fn handoff_all_for_restart(&self) -> usize {
+        #[cfg(not(unix))]
+        {
+            self.stop_all();
+            return 0;
+        }
+        #[cfg(unix)]
+        {
+            let ids: Vec<String> = self.processes.lock().unwrap().keys().cloned().collect();
+            let mut handed_off = 0usize;
+            for id in ids {
+                let lock = self.deployment_lock(&id);
+                let _guard = lock.lock().unwrap();
+                if self.try_handoff_locked(&id) {
+                    handed_off += 1;
+                } else {
+                    let _ = self.stop_locked(&id);
+                }
+            }
+            handed_off
+        }
+    }
+
+    #[cfg(unix)]
+    fn try_handoff_locked(&self, id: &str) -> bool {
+        let managed = { self.processes.lock().unwrap().get(id).cloned() };
+        let Some(managed) = managed else {
+            return false;
+        };
+        if !managed.accepted.load(Ordering::Acquire)
+            || !managed.is_alive()
+            || managed.plan.lock().unwrap().is_some()
+        {
+            return false;
+        }
+        if self
+            .store
+            .get(id)
+            .is_none_or(|r| r.runtime.pending_deploy)
+        {
+            return false;
+        }
+        let manifest = {
+            let guard = managed.handoff.lock().unwrap();
+            let Some(rt) = guard.as_ref() else {
+                return false;
+            };
+            if !rt.control_socket_ready.load(Ordering::Acquire) || !rt.socket_path.exists() {
+                return false;
+            }
+            if let Err(err) = ping_control_socket(&rt.socket_path, &rt.ticket) {
+                self.push_studio_log(
+                    id,
+                    format!("live handoff ping failed; falling back to graceful stop: {err:#}"),
+                );
+                return false;
+            }
+            HandoffManifest {
+                version: HANDOFF_VERSION,
+                instance_id: id.to_string(),
+                pid: managed.pid,
+                ticket: rt.ticket.clone(),
+                socket_path: rt.socket_path.clone(),
+                binary_path: managed.binary.path.clone(),
+                binary_sha256: managed.binary.sha256.clone(),
+                started_at_ms: rt.started_at_ms,
+                stdout_log: rt.stdout_log.clone(),
+                stdout_offset: rt.stdout_offset.load(Ordering::Acquire),
+                stderr_log: rt.stderr_log.clone(),
+                stderr_offset: rt.stderr_offset.load(Ordering::Acquire),
+            }
+        };
+        let Ok(handoff_path) = self.store.handoff_path(id) else {
+            return false;
+        };
+        if let Err(err) = write_handoff_manifest(&handoff_path, &manifest) {
+            self.push_studio_log(
+                id,
+                format!("failed to write handoff manifest; falling back to stop: {err:#}"),
+            );
+            return false;
+        }
+
+        // Detach cleanly WITHOUT signalling or killing the live game process:
+        // 1. Mark stop_requested & exited so our local monitor/tailer threads exit
+        //    without mutating Store or removing the socket/workspace.
+        // 2. Remove from `self.processes` and drop our Rust `Child` handle &
+        //    control stream (dropping `std::process::Child` on Unix does NOT kill it!).
+        // 3. Drop our `Arc<WorkspaceLock>` whose `passed == true` closes our fds
+        //    without `flock(LOCK_UN)`, leaving the live child holding the flock!
+        managed.stop_requested.store(true, Ordering::Release);
+        managed.exited.store(true, Ordering::Release);
+        self.processes.lock().unwrap().remove(id);
+        *managed.control_sock.lock().unwrap() = None;
+        let _detached_child = managed.child.lock().unwrap().take();
+        let _detached_ws = managed.workspace.lock().unwrap().take();
+        eprintln!(
+            "[studio] handed off live instance '{}' (pid={}) for zero-downtime Studio restart",
+            id, managed.pid
+        );
+        true
+    }
+
+    /// Re-adopt any live managed children preserved across a Studio hot-restart.
+    /// Must run on boot BEFORE `start_auto_start_instances()`.
+    pub fn adopt_handed_off_children(self: &Arc<Self>) -> usize {
+        #[cfg(not(unix))]
+        {
+            return 0;
+        }
+        #[cfg(unix)]
+        {
+            let mut adopted = 0usize;
+            for rec in self.store.list_records() {
+                if rec.config.external_managed {
+                    continue;
+                }
+                let id = rec.config.id.clone();
+                let Ok(handoff_path) = self.store.handoff_path(&id) else {
+                    continue;
+                };
+                if !handoff_path
+                    .symlink_metadata()
+                    .is_ok_and(|m| m.is_file())
+                {
+                    continue;
+                }
+                let raw = std::fs::read(&handoff_path);
+                let _ = std::fs::remove_file(&handoff_path);
+                let attempt = raw
+                    .map_err(anyhow::Error::from)
+                    .and_then(|bytes| {
+                        serde_json::from_slice::<HandoffManifest>(&bytes)
+                            .context("parse handoff manifest")
+                    })
+                    .and_then(|manifest| self.adopt_one_locked(&rec, manifest));
+                match attempt {
+                    Ok(pid) => {
+                        adopted += 1;
+                        eprintln!(
+                            "[studio] re-adopted live instance '{id}' (pid={pid}) after zero-downtime Studio restart"
+                        );
+                    }
+                    Err(err) => {
+                        eprintln!(
+                            "[studio] failed to re-adopt handed-off instance '{id}': {err:#}"
+                        );
+                        self.push_studio_log(
+                            &id,
+                            format!("handoff re-adoption failed: {err:#}"),
+                        );
+                        // Fail-closed: if the old world lease is still held by an
+                        // unreachable child, restore the exact orphaned/interrupted
+                        // guard that `Store::open()` skipped for this handoff.
+                        if self.store.reserve_world(&rec.config, None).is_err() {
+                            let _ = self.store.mutate_record(&id, true, |r| {
+                                r.runtime.state = "orphaned".into();
+                                r.runtime
+                                    .deployment
+                                    .transition("interrupted", Some("world_lease_held"));
+                            });
+                        }
+                    }
+                }
+            }
+            adopted
+        }
+    }
+
+    #[cfg(unix)]
+    fn adopt_one_locked(
+        self: &Arc<Self>,
+        rec: &InstanceRecord,
+        manifest: HandoffManifest,
+    ) -> anyhow::Result<u32> {
+        let id = &rec.config.id;
+        anyhow::ensure!(
+            manifest.version == HANDOFF_VERSION && manifest.instance_id == *id,
+            "handoff manifest mismatch"
+        );
+        anyhow::ensure!(
+            manifest.pid > 0 && try_reap_pid(manifest.pid).is_none(),
+            "handed-off process pid={} is no longer running",
+            manifest.pid
+        );
+        let inst_dir = self.store.instance_dir(id)?;
+        anyhow::ensure!(
+            manifest.socket_path.parent() == Some(inst_dir.as_path())
+                && manifest.stdout_log.parent() == Some(inst_dir.as_path())
+                && manifest.stderr_log.parent() == Some(inst_dir.as_path()),
+            "handoff paths escape Studio instance directory"
+        );
+        let worktree = self.store.resolve_worktree_dir(&rec.config);
+
+        // Verify live `/healthz` matches the exact PID and deployment protocol
+        // (unless the world is momentarily between ticks; retry briefly).
+        let base = instance_http_base(&rec.config);
+        let agent = ureq::AgentBuilder::new()
+            .try_proxy_from_env(false)
+            .redirects(0)
+            .timeout(Duration::from_millis(800))
+            .build();
+        let mut health_ok = false;
+        for _ in 0..3 {
+            if let Some(h) = get_json_opt(&agent, &format!("{base}/healthz")) {
+                if h["pid"].as_u64() == Some(u64::from(manifest.pid))
+                    && h["deployment"]["protocol"] == PROTOCOL
+                    && h["deployment"]["holding"] == false
+                {
+                    health_ok = true;
+                    break;
+                }
+            }
+            thread::sleep(Duration::from_millis(120));
+        }
+        anyhow::ensure!(
+            health_ok,
+            "could not verify /healthz for handed-off pid={} on {}",
+            manifest.pid,
+            base
+        );
+
+        let (stream, workspace) =
+            adopt_control_socket(&manifest.socket_path, &manifest.ticket, &worktree)?;
+        let reader_stream = stream.try_clone().context("clone control socket reader")?;
+
+        let binary = match Binary::pin(&manifest.binary_path) {
+            Ok(pinned) if pinned.sha256.eq_ignore_ascii_case(&manifest.binary_sha256) => pinned,
+            _ => Binary {
+                path: manifest.binary_path.clone(),
+                sha256: manifest.binary_sha256.clone(),
+            },
+        };
+
+        let generation = self.next_gen.fetch_add(1, Ordering::Relaxed);
+        let stop_requested = Arc::new(AtomicBool::new(false));
+        let exited = Arc::new(AtomicBool::new(false));
+        let stdout_offset = Arc::new(AtomicU64::new(manifest.stdout_offset));
+        let stderr_offset = Arc::new(AtomicU64::new(manifest.stderr_offset));
+
+        let managed = Arc::new(ManagedChild {
+            generation,
+            pid: manifest.pid,
+            stop_requested,
+            exited: Arc::clone(&exited),
+            child: Arc::new(Mutex::new(None)),
+            binary: binary.clone(),
+            workspace: Mutex::new(Some(Arc::new(workspace))),
+            plan: Mutex::default(),
+            polling: Mutex::default(),
+            accepted: AtomicBool::new(true),
+            ever_ready: AtomicBool::new(true),
+            lkg_recorded: AtomicBool::new(true),
+            handoff: Mutex::new(Some(HandoffRuntime {
+                ticket: manifest.ticket,
+                socket_path: manifest.socket_path,
+                started_at_ms: manifest.started_at_ms,
+                stdout_log: manifest.stdout_log.clone(),
+                stdout_offset: Arc::clone(&stdout_offset),
+                stderr_log: manifest.stderr_log.clone(),
+                stderr_offset: Arc::clone(&stderr_offset),
+                control_socket_ready: AtomicBool::new(true),
+            })),
+            control_sock: Mutex::new(Some(stream)),
+        });
+
+        self.processes
+            .lock()
+            .unwrap()
+            .insert(id.clone(), Arc::clone(&managed));
+
+        let tele = poll_instance_telemetry(&agent, &base, Some(manifest.pid));
+        self.store.mutate_record(id, false, |r| {
+            r.runtime.state = "running".to_string();
+            r.runtime.pid = Some(manifest.pid);
+            r.runtime.started_at_ms = Some(manifest.started_at_ms);
+            r.runtime.deployment.active_sha256 = Some(binary.sha256.clone());
+            r.runtime.telemetry = tele;
+        })?;
+
+        let hub = self.log_hub(id);
+        hub.push(
+            "studio",
+            format!(
+                "re-adopted live {} (pid={}) across zero-downtime Studio restart",
+                id, manifest.pid
+            ),
+        );
+        spawn_log_tailer(
+            manifest.stdout_log,
+            "stdout",
+            Arc::clone(&hub),
+            stdout_offset,
+            Arc::clone(&exited),
+            Arc::clone(&self.shutdown),
+            id,
+        );
+        spawn_log_tailer(
+            manifest.stderr_log,
+            "stderr",
+            Arc::clone(&hub),
+            stderr_offset,
+            exited,
+            Arc::clone(&self.shutdown),
+            id,
+        );
+        spawn_adopted_monitor(
+            Arc::clone(self),
+            id.clone(),
+            managed,
+            hub,
+            reader_stream,
+        );
+        Ok(manifest.pid)
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use crate::live_mapping::LiveMappingManager;
+    use crate::operator::store::CreateInstanceRequest;
+    use crate::operator::OperatorManager;
+    use crate::preview::Worlds;
+    use crate::self_update::{SelfUpdateConfig, SelfUpdater};
+    use std::os::unix::fs::PermissionsExt;
+
+    /// Tiny standalone mock game process written as a Python3 helper so it runs
+    /// identically as an external binary under `Supervisor::start()` without
+    /// depending on test-runner flag forwarding.
+    fn write_mock_handoff_world_script(path: &Path) {
+        let script = r#"#!/usr/bin/env python3
+import array, fcntl, http.server, json, os, signal, socket, sys, threading, time
+
+lease_path = os.environ["DMRUN_STUDIO_WORLD_LEASE"]
+ticket = os.environ["DMRUN_STUDIO_WORLD_TICKET"]
+sock_path = os.environ["DMRUN_DEPLOY_SOCKET"]
+ws_fds = [int(x) for x in os.environ.get("DMRUN_STUDIO_WORKSPACE_FDS", "").split(",") if x]
+
+# Hold shared flock on .world.lock like real dmrun does.
+lease_f = open(lease_path, "r")
+fcntl.flock(lease_f.fileno(), fcntl.LOCK_SH | fcntl.LOCK_NB)
+assert lease_f.read().strip() == ticket
+
+port = 0
+for i, a in enumerate(sys.argv):
+    if a in ("--http", "--http-port", "--port") and i + 1 < len(sys.argv):
+        port = int(sys.argv[i + 1])
+
+stop_evt = threading.Event()
+exit_code = [0]
+received_req = []
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+    def _json(self, obj):
+        body = json.dumps(obj).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def do_GET(self):
+        if self.path == "/healthz":
+            self._json({
+                "status": "ok",
+                "pid": os.getpid(),
+                "boot": 777,
+                "uptime_secs": 12.0,
+                "deployment": {
+                    "protocol": "dmrun-deploy-v1",
+                    "epoch": 55,
+                    "serial": 1,
+                    "idle": False,
+                    "holding": False,
+                    "control_socket": True,
+                    "save_warnings": 0,
+                    "runtime_errors": 0,
+                },
+            })
+        elif self.path == "/readyz":
+            self._json({"ready": True, "phase": "ready", "players": 12, "tick": 99, "tick_lag_ms": 1.0})
+        elif self.path == "/status":
+            self._json({"name": "HandoffStation", "players": 12, "boot": 777, "admission_open": True})
+        else:
+            self.send_response(404)
+            self.end_headers()
+
+httpd = http.server.ThreadingHTTPServer(("127.0.0.1", port), Handler)
+threading.Thread(target=httpd.serve_forever, daemon=True).start()
+
+if os.path.exists(sock_path):
+    os.unlink(sock_path)
+srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+srv.bind(sock_path)
+os.chmod(sock_path, 0o600)
+srv.listen(4)
+srv.settimeout(0.2)
+
+def sock_loop():
+    while not stop_evt.is_set():
+        try:
+            conn, _ = srv.accept()
+        except socket.timeout:
+            continue
+        except OSError:
+            break
+        try:
+            conn.settimeout(2.0)
+            f = conn.makefile("rwb", buffering=0)
+            auth = f.readline().decode("utf-8", "replace")
+            if auth != f"auth {ticket}\n":
+                conn.sendall(b"err unauthorized\n")
+                conn.close()
+                continue
+            conn.sendall(b"ok\n")
+            conn.settimeout(0.2)
+            buf = b""
+            while not stop_evt.is_set():
+                try:
+                    chunk = conn.recv(256)
+                except socket.timeout:
+                    continue
+                if not chunk:
+                    break
+                buf += chunk
+                while b"\n" in buf:
+                    raw, buf = buf.split(b"\n", 1)
+                    line = raw.decode("utf-8", "replace") + "\n"
+                    if line == "ping\n":
+                        conn.sendall(b"pong\n")
+                    elif line == "adopt\n":
+                        conn.sendall(b"workspace\n")
+                        if ws_fds:
+                            conn.sendmsg([b"W"], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", ws_fds))])
+                        else:
+                            conn.sendall(b"N")
+                    elif line == "stop\n":
+                        conn.sendall(b"stopping\n")
+                        stop_evt.set()
+                        break
+                    elif line.startswith("dmrun-deploy-v1 "):
+                        received_req.append(line.strip())
+                        conn.sendall(b"accepted\n")
+                        if " drain " in line:
+                            parts = line.split()
+                            conn.sendall(f"drained {parts[2]} {parts[5]}\n".encode())
+                            exit_code[0] = 75
+                            stop_evt.set()
+                            break
+        finally:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+threading.Thread(target=sock_loop, daemon=True).start()
+
+def handle_sigterm(signum, frame):
+    stop_evt.set()
+
+signal.signal(signal.SIGTERM, handle_sigterm)
+
+print("before-handoff stdout", flush=True)
+print("before-handoff stderr", file=sys.stderr, flush=True)
+
+# Emit a periodic line while running so Studio #2 verifies live log continuity.
+counter = 0
+while not stop_evt.is_set():
+    time.sleep(0.1)
+    counter += 1
+    if counter % 5 == 0:
+        print(f"heartbeat-{counter}", flush=True)
+
+httpd.shutdown()
+try:
+    srv.close()
+    if os.path.exists(sock_path):
+        os.unlink(sock_path)
+except Exception:
+    pass
+sys.exit(exit_code[0])
+"#;
+        std::fs::write(path, script).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[test]
+    fn zero_downtime_studio_hot_restart_preserves_live_game_and_re_adopts_full_control() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("studio-data");
+        let worktree = dir.path().join("world");
+        std::fs::create_dir_all(&worktree).unwrap();
+        std::fs::write(worktree.join("game.dme"), "// mock").unwrap();
+        let mock_bin = dir.path().join("mock-dmrun");
+        write_mock_handoff_world_script(&mock_bin);
+
+        // Pick an ephemeral loopback port for the mock world HTTP server.
+        let probe_sock = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = probe_sock.local_addr().unwrap().port();
+        drop(probe_sock);
+
+        // --- Studio #1 boots and starts the live managed game ---
+        let shutdown1 = Arc::new(AtomicBool::new(false));
+        let op1 = OperatorManager::new(
+            data_dir.clone(),
+            Some(mock_bin.clone()),
+            Arc::clone(&shutdown1),
+            false,
+        )
+        .unwrap();
+        op1.store
+            .create(CreateInstanceRequest {
+                id: Some("live".into()),
+                name: "Live Game".into(),
+                worktree_dir: Some(worktree.display().to_string()),
+                dme_path: Some("game.dme".into()),
+                http_port: Some(port),
+                bind_addr: Some("127.0.0.1".into()),
+                auto_start: Some(true),
+                auto_restart: Some(true),
+                ..Default::default()
+            })
+            .unwrap();
+        let pid = op1.supervisor.start("live").unwrap();
+
+        // Wait for mock world to report ready + control_socket: true (with 12 players online!).
+        let deadline = Instant::now() + Duration::from_secs(6);
+        while Instant::now() < deadline {
+            op1.supervisor.poll_telemetry_tick();
+            if op1.all_managed_children_handoff_ready() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(80));
+        }
+        assert!(
+            op1.all_managed_children_handoff_ready(),
+            "live child should report control_socket: true and be handoff-ready"
+        );
+        // Verify initial stdout/stderr logs landed with exact stream names.
+        let logs1 = op1.supervisor.log_hub("live").snapshot(50, 0);
+        assert!(logs1.iter().any(|l| l.stream == "stdout" && l.text.contains("before-handoff stdout")));
+        assert!(logs1.iter().any(|l| l.stream == "stderr" && l.text.contains("before-handoff stderr")));
+
+        // Verify SelfUpdater allows zero-downtime hot-restart even with 12 players online
+        // when preserve_children_on_restart is enabled (and blocks when disabled!).
+        let live_mapping = LiveMappingManager::new();
+        let worlds = Worlds::default();
+        let su_preserve = SelfUpdater::with_target_and_fp(
+            SelfUpdateConfig {
+                reboot_exit_code: Some(75),
+                preserve_children_on_restart: Some(true),
+                ..Default::default()
+            },
+            None,
+            None,
+        );
+        assert!(su_preserve.can_preserve_children_now(&op1));
+        assert!(
+            su_preserve
+                .busy_reasons(&op1, &live_mapping, &worlds, false)
+                .is_empty(),
+            "busy_reasons should be empty when preserve_children is ready: {:?}",
+            su_preserve.busy_reasons(&op1, &live_mapping, &worlds, false)
+        );
+        let su_no_preserve = SelfUpdater::with_target_and_fp(
+            SelfUpdateConfig {
+                reboot_exit_code: Some(75),
+                preserve_children_on_restart: Some(false),
+                ..Default::default()
+            },
+            None,
+            None,
+        );
+        assert!(su_no_preserve
+            .busy_reasons(&op1, &live_mapping, &worlds, false)
+            .contains(&"managed_players_online"));
+
+        // --- Studio #1 hands off live child and exits cleanly ---
+        let handed_off = op1.handoff_and_join();
+        assert_eq!(handed_off, 1);
+        drop(op1);
+
+        // Live game process MUST STILL BE RUNNING with the exact same PID while Studio is down!
+        assert!(
+            try_reap_pid(pid).is_none(),
+            "live child pid={pid} must stay alive while Studio restarts"
+        );
+        // Workspace flock is still held exclusively by the live child!
+        assert!(dmrun_core::deployment::lock_workspace(&worktree).is_err());
+
+        // --- Studio #2 boots and re-adopts the running game with zero disruption ---
+        let shutdown2 = Arc::new(AtomicBool::new(false));
+        let op2 = OperatorManager::new(
+            data_dir.clone(),
+            Some(mock_bin.clone()),
+            Arc::clone(&shutdown2),
+            false,
+        )
+        .unwrap();
+        let adopted = op2.supervisor.adopt_handed_off_children();
+        assert_eq!(adopted, 1, "Studio #2 must re-adopt the live game");
+        assert!(op2.is_running("live"));
+        let rec2 = op2.store.get("live").unwrap();
+        assert_eq!(rec2.runtime.state, "running");
+        assert_eq!(rec2.runtime.pid, Some(pid));
+        assert_ne!(rec2.runtime.deployment.phase, "interrupted");
+
+        // WorkspaceLock was received via SCM_RIGHTS so `live_workspace()` works immediately!
+        let ws = op2.supervisor.live_workspace(&rec2.config).unwrap();
+        ws.verify(&worktree).unwrap();
+
+        // Subsequent heartbeats arrive in Studio #2's LogHub without re-emitting pre-handoff lines!
+        let log_deadline = Instant::now() + Duration::from_secs(3);
+        let mut saw_heartbeat = false;
+        while Instant::now() < log_deadline {
+            let snap = op2.supervisor.log_hub("live").snapshot(50, 0);
+            if snap.iter().any(|l| l.stream == "stdout" && l.text.contains("heartbeat-")) {
+                assert!(
+                    !snap.iter().any(|l| l.text.contains("before-handoff stdout")),
+                    "should resume from exact byte offset without duplicating old log lines"
+                );
+                saw_heartbeat = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(80));
+        }
+        assert!(saw_heartbeat, "Studio #2 should continue tailing live console logs");
+
+        // Studio #2 can also hand off AGAIN (Studio #2 -> Studio #3) or stop the adopted child cleanly!
+        assert!(op2.all_managed_children_handoff_ready());
+        let stopped = op2.supervisor.stop("live").unwrap();
+        assert!(stopped);
+        assert!(!op2.is_running("live"));
+        // After clean stop, PID is gone and workspace + world lease are completely released!
+        assert!(try_reap_pid(pid).is_some());
+        drop(ws);
+        op2.store.reserve_world(&rec2.config, None).unwrap();
+        let _fresh_ws = dmrun_core::deployment::lock_workspace(&worktree).unwrap();
+        op2.shutdown_and_join();
+    }
+}

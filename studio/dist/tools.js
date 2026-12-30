@@ -611,6 +611,9 @@ studioProcessTitle|Studio 控制面进程|Studio control plane|Studio 控制面�
 studioWaitingRoundEnd|等待本局结束后自动更新|Waiting for round end|等待本局結束後自動更新|||Ожидание конца раунда
 studioWaitingIdle|等待任务空闲后自动更新|Waiting until idle|等待任務空閒後自動更新|||Ожидание простоя
 studioCanRestartSafe|可无感重启|Safe to restart|可無感重啟|||Можно перезапустить
+studioCanHotRestart|支持无中断热重启|Zero-downtime hot restart ready|支援無中斷熱重啟|||Готов горячий перезапуск без остановки игр
+studioHotRestartHint|当前托管游戏支持进程接管：重启 Studio 仅刷新控制面，不会中断在线回合或断开玩家。|Managed worlds support live handoff: restarting Studio refreshes only the control plane without interrupting active rounds or players.|目前託管遊戲支援行程接管：重啟 Studio 僅重新整理控制面，不會中斷線上回合或斷開玩家。|||Управляемые серверы поддерживают передачу без разрыва: перезапуск Studio обновит только панель управления, не прерывая игроков.
+studioRestartConfirmHot|确认无中断热重启 Studio？正在运行的游戏服将保持在线并由新版 Studio 自动重新接管，不会断开玩家连接。|Hot-restart Studio now? Running game worlds will stay online and be re-adopted automatically without disconnecting players.|確認無中斷熱重啟 Studio？正在運行的遊戲服將保持線上並由新版 Studio 自動重新接管，不會斷開玩家連線。|||Выполнить горячий перезапуск Studio? Запущенные игровые серверы останутся онлайн и будут автоматически подхвачены новой версией без отключения игроков.
 studioRestartBlockedLiveWorld|当前有直接托管的游戏正在运行；强制重启 Studio 会中断该回合，将在空服或本局结束后自动平滑更新。|A Studio-managed game is currently running; restarting Studio now would interrupt the round, so it will auto-update cleanly at round end.|目前有直接託管的遊戲正在運行；強制重啟 Studio 會中斷該回合，將在空服或本局結束後自動平滑更新。|||Сейчас запущен управляемый игровой мир; перезапуск Studio прервёт раунд, обновление применится автоматически в конце раунда.
 studioRestartConfirmSafe|当前无直接托管的运行中游戏。确定现在重启 Studio 以切换到新版本吗？|No directly managed game is running. Restart Studio now to switch to the new binary?|目前無直接託管的運行中遊戲。確定現在重啟 Studio 以切換到新版本嗎？|||Управляемых игровых процессов нет. Перезапустить Studio сейчас?
 studioRestartNow|重启 Studio|Restart Studio|重啟 Studio|||Перезапустить Studio

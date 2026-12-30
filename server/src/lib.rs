@@ -2307,6 +2307,7 @@ pub fn reboot() -> ! {
             && metrics::global().binary_savefile_warnings() == 0
         {
             eprintln!("[dmrun] world.Reboot(): handing off to Studio for armed round-end upgrade");
+            rollout::notify_draining_round_end();
             std::process::exit(dmrun_core::deployment::DRAINED);
         }
         #[cfg(windows)]
@@ -2508,6 +2509,20 @@ pub fn cli_main() -> anyhow::Result<()> {
                 }
                 None => None,
             };
+            let preserve_children_on_restart = if has_flag("--preserve-children-on-restart") {
+                Some(true)
+            } else if has_flag("--no-preserve-children-on-restart") {
+                Some(false)
+            } else {
+                match crate::settings::env_var("DMRUN_STUDIO_PRESERVE_CHILDREN") {
+                    Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
+                        "1" | "true" | "yes" | "on" => Some(true),
+                        "0" | "false" | "no" | "off" => Some(false),
+                        _ => None,
+                    },
+                    Err(_) => None,
+                }
+            };
             let env_bool = |name: &str, default: bool| -> bool {
                 match crate::settings::env_var(name) {
                     Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
@@ -2619,6 +2634,7 @@ pub fn cli_main() -> anyhow::Result<()> {
                     auto_restart_idle_secs,
                     auto_restart_on_round_swap,
                     reboot_exit_code,
+                    preserve_children_on_restart,
                 },
                 platform_update: dmrun_studio::platform_update::PlatformUpdateConfig {
                     channel: update_channel,

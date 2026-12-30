@@ -96,9 +96,22 @@ impl Plan {
 }
 
 fn write_control(child: &ManagedChild, message: Request) -> anyhow::Result<()> {
-    let mut guard = child.child.lock().unwrap();
-    let stdin = guard.as_mut().and_then(|c| c.stdin.as_mut()).context("child has exited")?;
-    stdin.write_all(message.encode().as_bytes()).context("write private deployment command")
+    {
+        let mut guard = child.child.lock().unwrap();
+        if let Some(stdin) = guard.as_mut().and_then(|c| c.stdin.as_mut()) {
+            return stdin
+                .write_all(message.encode().as_bytes())
+                .context("write private deployment command");
+        }
+    }
+    #[cfg(unix)]
+    {
+        handoff::send_socket_request(child, message)
+    }
+    #[cfg(not(unix))]
+    {
+        bail!("child has exited")
+    }
 }
 
 fn blocker(prev: Option<&LiveTelemetry>, current: Option<&LiveTelemetry>) -> Option<&'static str> {
@@ -223,7 +236,7 @@ impl Supervisor {
             if other.config.id == id || instance_http_base(&other.config) != base { continue; }
             let Some(child) = self.processes.lock().unwrap().get(&other.config.id).cloned() else { continue };
             if get_json_opt(&agent, &format!("{base}/healthz")).is_some_and(|h| h["pid"] == child.pid)
-                && child.child.lock().unwrap().as_mut().is_some_and(|c| matches!(c.try_wait(), Ok(None)))
+                && child.is_alive()
             {
                 let mut revised = rec.config.clone();
                 revised.http_port = port;
@@ -1006,6 +1019,7 @@ mod tests {
             generation: 1,
             pid,
             stop_requested: Arc::new(AtomicBool::new(false)),
+            exited: Arc::new(AtomicBool::new(false)),
             child: Arc::new(Mutex::new(Some(sleeper))),
             binary: Binary::pin(&image).unwrap(),
             workspace: Mutex::new(None),
@@ -1014,6 +1028,10 @@ mod tests {
             accepted: AtomicBool::new(false),
             ever_ready: AtomicBool::new(false),
             lkg_recorded: AtomicBool::new(false),
+            #[cfg(unix)]
+            handoff: Mutex::new(None),
+            #[cfg(unix)]
+            control_sock: Mutex::new(None),
         });
         sup.processes
             .lock()
@@ -1352,7 +1370,7 @@ impl Supervisor {
         let mut previous = None;
         loop {
             if self.shutdown.load(Ordering::Relaxed) { bail!("supervisor stopping"); }
-            if managed.child.lock().unwrap().is_none() {
+            if !managed.is_alive() {
                 bail!("rollback process exited");
             }
             if started.elapsed() > STARTUP_LIMIT { bail!("rollback readiness timeout"); }
@@ -1492,7 +1510,7 @@ impl Supervisor {
                 let mut last: Option<Sample> = None;
                 let sample = loop {
                     if self.shutdown.load(Ordering::Relaxed) { bail!("supervisor stopping"); }
-                    if child.child.lock().unwrap().is_none() { bail!("candidate exited during startup"); }
+                    if !child.is_alive() { bail!("candidate exited during startup"); }
                     if start.elapsed() > STARTUP_LIMIT { bail!("candidate readiness timeout"); }
                     let sample = held_sample(&agent, &base, pid)?;
                     if let (Some(a), Some(b)) = (last, sample) {
@@ -1545,7 +1563,7 @@ impl Supervisor {
                     // Request validity limits when the world can act, not how
                     // long it can take to observe a late, definitive refusal.
                     if start.elapsed() > STARTUP_LIMIT || self.shutdown.load(Ordering::Relaxed)
-                        || child.child.lock().unwrap().is_none()
+                        || !child.is_alive()
                     {
                         bail!("no authoritative acknowledgement after opening");
                     }
@@ -1644,7 +1662,7 @@ impl Supervisor {
                                     .lock()
                                     .unwrap()
                                     .get(id)
-                                    .is_some_and(|m| m.child.lock().unwrap().is_some());
+                                    .is_some_and(|m| m.is_alive());
                                 last_err = Some(err);
                                 if still_alive || self.shutdown.load(Ordering::Relaxed) {
                                     break;

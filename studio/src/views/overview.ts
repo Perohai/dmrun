@@ -157,6 +157,7 @@ export function platformUpdatePanel(ctx: Context) {
       const liveWorldBlocking = busyReasons.some(
         (r) => r === "managed_players_online" || r === "managed_world_running",
       );
+      const hotRestartReady = su.preserve_children_ready === true;
       const canRestartNow = isOwner && !su.restart_requested && busyReasons.length === 0;
       const suBadge = su.restart_requested
         ? badge(t("studioRestarting"), "amber")
@@ -164,7 +165,7 @@ export function platformUpdatePanel(ctx: Context) {
         ? badge(t("studioWaitingRoundEnd"), "amber")
         : busyReasons.length > 0
         ? badge(t("studioWaitingIdle"), "amber")
-        : badge(t("studioCanRestartSafe"), "ok");
+        : badge(t(hotRestartReady ? "studioCanHotRestart" : "studioCanRestartSafe"), "ok");
       items.append(
         el(
           "div",
@@ -174,13 +175,17 @@ export function platformUpdatePanel(ctx: Context) {
             suBadge,
             busyReasons.length > 0 ? mono(busyReasons.join(", ")) : "",
           ),
-          liveWorldBlocking ? muted(t("studioRestartBlockedLiveWorld")) : "",
+          liveWorldBlocking
+            ? muted(t("studioRestartBlockedLiveWorld"))
+            : hotRestartReady && busyReasons.length === 0
+            ? muted(t("studioHotRestartHint"))
+            : "",
           row(
             canRestartNow && action(
               t("studioRestartNow"),
               () => confirmAction(
                 "studioRestartNow",
-                t("studioRestartConfirmSafe"),
+                t(hotRestartReady ? "studioRestartConfirmHot" : "studioRestartConfirmSafe"),
                 () => triggerStudioRestart(),
               ),
               "primary",

@@ -382,6 +382,8 @@ export interface Info {
     restart_requested?: boolean;
     restart_reason?: string | null;
     mode?: string;
+    preserve_children_enabled?: boolean;
+    preserve_children_ready?: boolean;
   };
   platform_update?: PlatformUpdateInfo;
 }
