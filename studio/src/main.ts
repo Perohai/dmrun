@@ -180,41 +180,11 @@ function chooseTheme(next: ThemeMode) {
 function shell() {
   rootEl.lang = language;
   desk?.sync();
-  // Show sample-data warning in demo mode or staged Studio / platform update notice when online.
-  const su = !api.demo ? info.self_update : undefined;
-  const pu = !api.demo ? info.platform_update : undefined;
+  // Reserve the top banner for offline demo mode only; live update status is shown
+  // via the subtle indicator dot on the permanent Overview tab and inside its panel.
   if (api.demo) {
     banner.hidden = false;
     banner.replaceChildren(t("banner"), location.protocol !== "file:" ? action(t("refresh") + " API", boot) : "");
-  } else if (su?.staged_binary_pending) {
-    banner.hidden = false;
-    banner.replaceChildren(
-      t("studioUpdateReady"),
-      view !== "overview"
-        ? action(t("studioUpdateViewStatus"), () => {
-          view = "overview";
-          render();
-        })
-        : "",
-    );
-  } else if (pu?.configured && pu.update_available) {
-    banner.hidden = false;
-    const isOwner = !info.principal || info.principal.permissions.includes("manage_access");
-    const triggerApply = async () => {
-      try {
-        await api.request("studio/platform-update/apply", {
-          method: "POST",
-          body: { target: "all", async: true },
-        });
-        toast(t("platformUpdateQueued"), false);
-      } catch (e) {
-        toast(String((e as Error)?.message ?? e), true);
-      }
-    };
-    banner.replaceChildren(
-      t("platformUpdateBanner"),
-      isOwner && !pu.busy ? action(t("platformUpdateApplyAll"), () => void triggerApply()) : "",
-    );
   } else {
     banner.hidden = true;
     banner.replaceChildren();

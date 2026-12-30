@@ -5,9 +5,11 @@ import {
   action,
   badge,
   btn,
+  copy,
   disclosure,
   el,
   field,
+  input,
   modal,
   mono,
   muted,
@@ -78,6 +80,8 @@ export function platformUpdatePanel(ctx: Context) {
   const isOwner = ctx.can("manage_access");
   let current: PlatformUpdateInfo | undefined = ctx.info.platform_update;
   let selfUpdate = ctx.info.self_update;
+  let rememberedPoll = Math.max(30, current?.poll_interval_secs || 120);
+  let secretVisible = false;
   const body = stack();
   section.append(body);
 
@@ -112,6 +116,20 @@ export function platformUpdatePanel(ctx: Context) {
     if (res?.platform_update) {
       current = res.platform_update;
       ctx.info.platform_update = current;
+      toast(t("saved"), false);
+      draw();
+    }
+  }
+
+  async function rotateWebhookSecret() {
+    const res = await api.request<{ platform_update?: PlatformUpdateInfo }>(
+      "studio/platform-update/rotate-webhook-secret",
+      { method: "POST", body: {} },
+    );
+    if (res?.platform_update) {
+      current = res.platform_update;
+      ctx.info.platform_update = current;
+      secretVisible = true;
       toast(t("saved"), false);
       draw();
     }
@@ -269,6 +287,17 @@ export function platformUpdatePanel(ctx: Context) {
 
     const controls: (Node | string | false)[] = [];
     if (isOwner && pu && web && eng) {
+      if (pu.poll_interval_secs >= 30) rememberedPoll = pu.poll_interval_secs;
+      const hookOn = Boolean(pu.webhook_enabled);
+      const pollOn = pu.poll_interval_secs > 0;
+      const checkMode = hookOn && pollOn
+        ? "webhook_poll"
+        : hookOn
+        ? "webhook"
+        : pollOn
+        ? "poll"
+        : "manual";
+
       const chSel = select(
         [
           ["off", t("platformChannelOff")],
@@ -279,13 +308,89 @@ export function platformUpdatePanel(ctx: Context) {
       );
       chSel.onchange = () => void savePolicy({ channel: chSel.value });
 
-      const pollIn = numeric(pu.poll_interval_secs, 0);
+      const modeSel = select(
+        [
+          ["webhook", t("platformCheckModeWebhook")],
+          ["poll", t("platformCheckModePoll")],
+          ["webhook_poll", t("platformCheckModeWebhookPoll")],
+          ["manual", t("platformCheckModeManual")],
+        ],
+        checkMode,
+      );
+      modeSel.onchange = () => {
+        const next = modeSel.value;
+        if (next === "manual") {
+          void savePolicy({ webhook_enabled: false, poll_interval_secs: 0 });
+        } else if (next === "poll") {
+          void savePolicy({ webhook_enabled: false, poll_interval_secs: rememberedPoll || 120 });
+        } else if (next === "webhook") {
+          void savePolicy({ webhook_enabled: true, poll_interval_secs: 0 });
+        } else {
+          void savePolicy({
+            webhook_enabled: true,
+            poll_interval_secs: pu.poll_interval_secs >= 30 ? pu.poll_interval_secs : 3600,
+          });
+        }
+      };
+
+      const pollIn = numeric(pu.poll_interval_secs || rememberedPoll, 30);
       pollIn.step = "1";
       pollIn.onchange = () => {
-        const secs = Math.max(0, Math.round(Number(pollIn.value) || 0));
+        const secs = Math.max(30, Math.round(Number(pollIn.value) || 120));
         pollIn.value = String(secs);
+        rememberedPoll = secs;
         void savePolicy({ poll_interval_secs: secs });
       };
+
+      let webhookBox: HTMLElement | false = false;
+      if (hookOn) {
+        const hookUrl = new URL(
+          pu.webhook_path || "/api/v1/webhooks/platform-update",
+          location.protocol === "file:" ? "http://127.0.0.1:8400" : location.origin,
+        ).href;
+        const urlIn = input(hookUrl, "text");
+        urlIn.readOnly = true;
+        urlIn.title = hookUrl;
+        urlIn.setAttribute("aria-label", t("platformWebhookUrl"));
+
+        const secretVal = pu.webhook_secret ?? "";
+        const secIn = input(secretVal, secretVisible ? "text" : "password");
+        secIn.readOnly = true;
+        secIn.setAttribute("aria-label", t("platformWebhookSecret"));
+
+        webhookBox = el(
+          "div",
+          "pu-webhook stack",
+          field(
+            "platformWebhookUrl",
+            row(urlIn, action(t("copy"), () => void copy(hookUrl))),
+          ),
+          secretVal
+            ? field(
+              "platformWebhookSecret",
+              row(
+                secIn,
+                action(t("reveal"), () => {
+                  secretVisible = !secretVisible;
+                  draw();
+                }),
+                action(t("copy"), () => void copy(secretVal)),
+                !pu.webhook_secret_managed_by_env && action(
+                  t("platformWebhookRotate"),
+                  () => confirmAction(
+                    "platformWebhookRotate",
+                    t("platformWebhookRotateConfirm"),
+                    () => rotateWebhookSecret(),
+                  ),
+                  "text-btn",
+                ),
+              ),
+            )
+            : false,
+          pu.webhook_secret_managed_by_env ? muted(t("platformWebhookEnvManaged")) : false,
+          muted(t("platformWebhookHint")),
+        );
+      }
 
       controls.push(
         el(
@@ -293,7 +398,8 @@ export function platformUpdatePanel(ctx: Context) {
           "stack pu-controls",
           row(
             field("platformUpdateChannel", chSel),
-            field("platformPollInterval", pollIn),
+            field("platformCheckMode", modeSel),
+            pollOn ? field("platformPollInterval", pollIn) : false,
             !pu.busy && action(
               t("platformUpdateCheck"),
               () => trigger("studio/platform-update/check", { apply: false, async: false }),
@@ -304,6 +410,7 @@ export function platformUpdatePanel(ctx: Context) {
               "primary",
             ),
           ),
+          webhookBox,
           el(
             "div",
             "toggle-row",

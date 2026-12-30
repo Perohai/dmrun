@@ -1186,6 +1186,18 @@ test("creating a new sprite file from an open sprite tab keeps the active tab an
         { title: "icons/from-empty.dmi", selected: "true", dot: false },
       ], "creating from an empty dmi tab must reuse the empty tab without leaving an orphan");
 
+      const overviewDot = () => tabNames().find((t) => t.title === "dk_overviewPage")?.dot;
+      assert.equal(overviewDot(), false, "overview tab starts without update dot");
+      state = { ...state, info: { ...state.info, self_update: { staged_binary_pending: true } } };
+      shell.sync();
+      assert.equal(overviewDot(), true, "overview tab shows update dot when Studio binary is staged");
+      state = { ...state, info: { ...state.info, self_update: { staged_binary_pending: false }, platform_update: { configured: true, update_available: true } } };
+      shell.sync();
+      assert.equal(overviewDot(), true, "overview tab shows update dot when platform update is available");
+      state = { ...state, info: { ...state.info, platform_update: { configured: true, update_available: false } } };
+      shell.sync();
+      assert.equal(overviewDot(), false, "overview tab clears update dot once up to date");
+
       pageLife.abort();
       shell.close();
     } finally {

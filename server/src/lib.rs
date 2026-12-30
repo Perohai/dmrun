@@ -2679,6 +2679,11 @@ pub fn cli_main() -> anyhow::Result<()> {
                     .ok()
                     .filter(|s| !s.trim().is_empty())
             });
+            let update_webhook_secret = arg_value("--update-webhook-secret").or_else(|| {
+                crate::settings::env_var("DMRUN_STUDIO_UPDATE_WEBHOOK_SECRET")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+            });
             let dmrun_bin = arg_value("--dmrun-bin")
                 .map(PathBuf::from)
                 .or_else(|| {
@@ -2721,6 +2726,7 @@ pub fn cli_main() -> anyhow::Result<()> {
                     studio_active_link,
                     keep_releases: update_keep_releases,
                     auth_token: update_auth_token,
+                    webhook_secret: update_webhook_secret,
                     platform_override: None,
                 },
             })

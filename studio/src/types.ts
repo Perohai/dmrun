@@ -325,6 +325,11 @@ export interface PlatformUpdateInfo {
   channel: "off" | "main" | "stable" | string;
   manifest_urls: string[];
   poll_interval_secs: number;
+  webhook_enabled?: boolean;
+  webhook_path?: string;
+  webhook_secret?: string | null;
+  webhook_secret_configured?: boolean;
+  webhook_secret_managed_by_env?: boolean;
   auto_apply_web_client: boolean;
   auto_apply_engine: boolean;
   busy: boolean;

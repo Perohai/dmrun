@@ -2403,6 +2403,136 @@ fn platform_update_api_enforces_rbac_and_persists_policy() {
         Some(&json!({ "poll_interval_secs": 5 })),
     );
     assert_eq!(st, 400);
+
+    // Webhook is disabled by default -> 403.
+    let hook_url = format!("{base}/api/v1/webhooks/platform-update");
+    let (st, _, _) = http_raw("POST", &hook_url, &[("X-GitHub-Event", "ping")], Some(b"{}"));
+    assert_eq!(st, 403);
+
+    // Viewer cannot rotate secret and never sees webhook_secret.
+    let (st, _) = http_json(
+        "POST",
+        &format!("{base}/api/v1/studio/platform-update/rotate-webhook-secret"),
+        Some(&viewer_tok),
+        &[],
+        Some(&json!({})),
+    );
+    assert_eq!(st, 403);
+
+    // Owner switches to pure webhook trigger mode (poll=0, webhook_enabled=true).
+    let (st, hook_cfg) = http_json(
+        "PUT",
+        &format!("{base}/api/v1/studio/platform-update/config"),
+        owner,
+        &[],
+        Some(&json!({
+            "poll_interval_secs": 0,
+            "webhook_enabled": true
+        })),
+    );
+    assert_eq!(st, 200, "{hook_cfg}");
+    assert_eq!(hook_cfg["platform_update"]["poll_interval_secs"], 0);
+    assert_eq!(hook_cfg["platform_update"]["webhook_enabled"], true);
+    let secret = hook_cfg["platform_update"]["webhook_secret"]
+        .as_str()
+        .expect("owner receives auto-generated webhook secret")
+        .to_string();
+    assert_eq!(secret.len(), 32);
+
+    // Viewer still sees redacted secret while webhook_enabled/configured are visible.
+    let (st, v_status) = http_json(
+        "GET",
+        &format!("{base}/api/v1/studio/platform-update"),
+        Some(&viewer_tok),
+        &[],
+        None,
+    );
+    assert_eq!(st, 200, "{v_status}");
+    assert_eq!(v_status["platform_update"]["webhook_enabled"], true);
+    assert_eq!(v_status["platform_update"]["webhook_secret_configured"], true);
+    assert!(v_status["platform_update"]["webhook_secret"].is_null());
+
+    // Invalid signature -> 401.
+    let ping_body = br#"{"zen":"trigger-only"}"#;
+    let (st, _, _) = http_raw(
+        "POST",
+        &hook_url,
+        &[
+            ("X-GitHub-Event", "ping"),
+            (
+                "X-Hub-Signature-256",
+                "sha256=0000000000000000000000000000000000000000000000000000000000000000",
+            ),
+        ],
+        Some(ping_body),
+    );
+    assert_eq!(st, 401);
+
+    // Valid signature ping -> 200 pong.
+    let sig = sign_github_webhook(&secret, ping_body);
+    let (st, _, body_txt) = http_raw(
+        "POST",
+        &hook_url,
+        &[
+            ("X-GitHub-Event", "ping"),
+            ("X-Hub-Signature-256", &sig),
+        ],
+        Some(ping_body),
+    );
+    assert_eq!(st, 200, "{body_txt}");
+    let pong: Value = serde_json::from_str(&body_txt).unwrap();
+    assert_eq!(pong["action"], "pong");
+
+    // Ignored release action -> 200 ignored.
+    let del_body = br#"{"action":"deleted"}"#;
+    let del_sig = sign_github_webhook(&secret, del_body);
+    let (st, _, body_txt) = http_raw(
+        "POST",
+        &hook_url,
+        &[
+            ("X-GitHub-Event", "release"),
+            ("X-Hub-Signature-256", &del_sig),
+        ],
+        Some(del_body),
+    );
+    assert_eq!(st, 200, "{body_txt}");
+    let del_v: Value = serde_json::from_str(&body_txt).unwrap();
+    assert_eq!(del_v["action"], "ignored");
+
+    // Rotate secret -> old signature rejected, new signature accepted.
+    let (st, rot) = http_json(
+        "POST",
+        &format!("{base}/api/v1/studio/platform-update/rotate-webhook-secret"),
+        owner,
+        &[],
+        Some(&json!({})),
+    );
+    assert_eq!(st, 200, "{rot}");
+    let secret2 = rot["platform_update"]["webhook_secret"].as_str().unwrap().to_string();
+    assert_ne!(secret, secret2);
+
+    let (st, _, _) = http_raw(
+        "POST",
+        &hook_url,
+        &[
+            ("X-GitHub-Event", "ping"),
+            ("X-Hub-Signature-256", &sig),
+        ],
+        Some(ping_body),
+    );
+    assert_eq!(st, 401);
+
+    let sig2 = sign_github_webhook(&secret2, ping_body);
+    let (st, _, _) = http_raw(
+        "POST",
+        &hook_url,
+        &[
+            ("X-GitHub-Event", "ping"),
+            ("X-Hub-Signature-256", &sig2),
+        ],
+        Some(ping_body),
+    );
+    assert_eq!(st, 200);
 }
 
 #[cfg(unix)]

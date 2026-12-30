@@ -54,7 +54,7 @@
   .check input[type=checkbox]:checked { border-color: var(--accent); background: var(--accent); }
   .check input[type=checkbox]:checked::after { border: solid #fff; border-width: 0 0 2px 2px; background: none; transform: rotate(-45deg); }
 
-  :is(.panel, .overview-panel, .rail, .disclosure, .release, .metric, .persona, .template, .fleet-card, .pu-item, .revisions, .window, .storage-tile, .toolchain-bar, .stat) {
+  :is(.panel, .overview-panel, .rail, .disclosure, .release, .metric, .persona, .template, .fleet-card, .pu-item, .pu-webhook, .revisions, .window, .storage-tile, .toolchain-bar, .stat) {
     border: 0; border-radius: 4px;
   }
   :is(.panel, .overview-panel, .rail, .release) { padding: 10px 12px; }
@@ -64,7 +64,7 @@
   .persona img { display: none; }
   .persona .badge { display: none; }
   .persona:hover, .template:hover, .fleet-card:hover { background: var(--hover); }
-  :is(.template, .fleet-card, .pu-item, .revisions, .window) { background: var(--gap); }
+  :is(.template, .fleet-card, .pu-item, .pu-webhook, .revisions, .window) { background: var(--gap); }
   .rail .current { background: var(--rowsel); }
   .template-icon { border: 0; border-radius: 4px; background: var(--btn); color: var(--fg); }
 

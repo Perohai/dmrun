@@ -310,8 +310,19 @@ platformUpdateChannel|更新通道|Channel|更新通道|||Канал
 platformChannelOff|关闭（手动）|Off (manual)|關閉（手動）|||Выкл. (вручную)
 platformChannelMain|主干滚动 (main)|Main rolling (main)|主幹滾動 (main)|||Основная ветка (main)
 platformChannelStable|稳定发布 (stable)|Stable release (stable)|穩定發佈 (stable)|||Стабильный релиз (stable)
-platformPollInterval|轮询间隔（秒，0 = 手动）|Poll interval (s, 0 = manual)|輪詢間隔（秒，0 = 手動）|||Интервал опроса (с, 0 = вручную)
+platformPollInterval|轮询间隔（秒）|Poll interval (s)|輪詢間隔（秒）|||Интервал опроса (с)
 platformPollManual|仅手动|Manual only|僅手動|||Только вручную
+platformCheckMode|更新触发方式|Trigger mode|更新觸發方式|||Способ проверки
+platformCheckModeManual|仅手动检查|Manual only|僅手動檢查|||Только вручную
+platformCheckModePoll|定时轮询|Scheduled polling|定時輪詢|||По расписанию
+platformCheckModeWebhook|Webhook 触发（推荐）|Webhook trigger (recommended)|Webhook 觸發（推薦）|||По Webhook (рекомендуется)
+platformCheckModeWebhookPoll|Webhook + 兜底轮询|Webhook + fallback poll|Webhook + 備援輪詢|||Webhook + резервный опрос
+platformWebhookUrl|Webhook 地址|Webhook URL|Webhook 位址|||URL вебхука
+platformWebhookSecret|Webhook 密钥|Webhook secret|Webhook 密鑰|||Секрет вебхука
+platformWebhookRotate|重置密钥|Rotate secret|重設密鑰|||Сменить секрет
+platformWebhookRotateConfirm|确定生成新的平台更新 Webhook 密钥吗？原有 GitHub Webhook 中的旧密钥将立即失效。|Generate a new platform-update webhook secret? Existing webhooks using the old secret will stop authenticating.|確定生成新的平台更新 Webhook 密鑰嗎？原有 GitHub Webhook 中的舊密鑰將立即失效。|||Создать новый секрет вебхука? Старый секрет в GitHub перестанет работать.
+platformWebhookEnvManaged|密钥由启动参数/环境变量托管，不可在界面重置。|Secret is managed by CLI/environment and cannot be rotated in UI.|密鑰由啟動參數/環境變數託管，不可在介面重設。|||Секрет задан через CLI/окружение и не меняется из интерфейса.
+platformWebhookHint|在 GitHub 仓库 Webhooks 中填写上方地址与密钥，Content type 选 application/json，事件勾选 Releases 或 Workflow runs，发版后即自动触发更新检查。|Configure the URL and secret above in GitHub repository Webhooks with Content type application/json and Releases or Workflow runs events.|在 GitHub 儲存庫 Webhooks 中填寫上方位址與密鑰，Content type 選 application/json，事件勾選 Releases 或 Workflow runs，發版後即自動觸發更新檢查。|||Укажите URL и секрет в Webhooks репозитория GitHub (application/json, события Releases или Workflow runs).
 platformAutoWeb|自动更新 Web 客户端|Auto-update Web client|自動更新 Web 客戶端|||Автообновление веб-клиента
 platformAutoEngine|自动更新 DMRun 引擎|Auto-update DMRun engine|自動更新 DMRun 引擎|||Автообновление движка DMRun
 platformWebClient|Web 客户端|Web client|Web 客戶端|||Веб-клиент

@@ -42,10 +42,31 @@ const lastSync = new Map<string, Sync>();
 export const clearLastSync = () => lastSync.clear();
 const clock = (ms?: number) => clockIn(document.documentElement.lang, ms);
 const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
+type PullMode = "manual" | "poll" | "webhook" | "webhook_poll";
+const PULL_MODES: readonly PullMode[] = ["webhook", "poll", "webhook_poll", "manual"];
+
+function savedPullMode(id: string): PullMode | null {
+  try {
+    const raw = localStorage.getItem("dmrun_studio_pull_mode_" + id);
+    return raw && PULL_MODES.includes(raw as PullMode) ? (raw as PullMode) : null;
+  } catch {
+    return null;
+  }
+}
+
+function rememberPullMode(id: string, mode: PullMode) {
+  try {
+    localStorage.setItem("dmrun_studio_pull_mode_" + id, mode);
+  } catch {
+    /* ignore storage errors */
+  }
+}
 
 export function settingsDock({ ctx, instance, path, desk, edits, sync }: DockOptions) {
   const { can, signal } = ctx, { saveInstance, tags, withBrowse } = host.services;
   let shown = instance, hot: Hot | undefined, base = formOf(instance), blocked = false, drawnMerges = "";
+  let rememberedMins = Math.max(1, instance.auto_pull_interval_mins || 15);
+  let pullMode: PullMode = inferPullMode(instance.id, instance.auto_pull_interval_mins);
   const controls = new Map<string, Control>();
   const sections = Object.fromEntries(SECTIONS.map((id) => [id, section(id)])) as Record<SectionId, Section>;
 
@@ -57,17 +78,41 @@ export function settingsDock({ ctx, instance, path, desk, edits, sync }: DockOpt
   const synced = el("span", ""), next = el("span", ""), result = el("div", "dk-srv-sync");
   const syncRow = line("lastPull", el("span", "dk-row dk-srv-between", synced, iconAction("refresh", t("sync"), syncNow, t("sync"))));
   const nextRow = line("nextPull", next);
+  const pullModeSelect = select(PULL_MODES.map((m) => [m, t("srv_pullMode_" + m)] as const), pullMode);
+  const pullModeRow = line("srv_f_pull_mode", pullModeSelect);
   const merges = el("div", "dk-list dk-merges"), addMerge = mergeForm();
   for (const setting of [...SETTINGS, WATCH_CLIENT]) {
     const control = build(setting);
     controls.set(setting.key, control);
+    if (setting.key === "auto_pull_interval_mins") sections.repository.body.append(pullModeRow);
     sections[setting.section].body.append(control.row);
   }
+  pullModeSelect.onchange = () => {
+    const nextMode = pullModeSelect.value as PullMode;
+    pullMode = nextMode;
+    rememberPullMode(shown.id, nextMode);
+    const pollCtrl = controls.get("auto_pull_interval_mins");
+    const curMins = Number(edits.value("auto_pull_interval_mins", base) ?? 0) || 0;
+    if (curMins > 0) rememberedMins = curMins;
+    if (nextMode === "manual" || nextMode === "webhook") {
+      edits.put("auto_pull_interval_mins", "0", base);
+      pollCtrl?.show("0");
+    } else if (curMins <= 0) {
+      const targetMins = String(nextMode === "webhook_poll" ? Math.max(rememberedMins, 60) : (rememberedMins || 15));
+      edits.put("auto_pull_interval_mins", targetMins, base);
+      pollCtrl?.show(targetMins);
+    }
+    if (nextMode === "webhook" || nextMode === "webhook_poll") {
+      toggleSection("webhook", true);
+    }
+    redraw();
+  };
   sections.repository.body.append(syncRow, nextRow, result);
   if (instance.external_managed) sections.repository.body.append(el("p", "dk-srv-hint", t("externalGitHint")));
   if (instance.external_managed) sections.start.body.append(el("p", "dk-srv-hint", t("systemdManagedRestart", { unit: instance.systemd_unit || "systemd" })));
   sections.merges.body.append(merges, addMerge);
   sections.webhook.body.prepend(address());
+  sections.webhook.body.append(el("p", "dk-srv-hint", t("srv_webhookHint")));
 
   const state = el("p", "dk-srv-saved"), discard = el("button", "dk-btn", t("discardChanges")), save = el("button", "dk-btn primary", t("dk_save"));
   discard.type = save.type = "button";
@@ -130,15 +175,45 @@ export function settingsDock({ ctx, instance, path, desk, edits, sync }: DockOpt
     }
   }
 
+  function inferPullMode(id: string, mins: number): PullMode {
+    const pref = savedPullMode(id);
+    if (mins > 0) return pref === "webhook_poll" ? "webhook_poll" : "poll";
+    return pref === "webhook" ? "webhook" : "manual";
+  }
+
   function showAll() {
     for (const [key, { show }] of controls) if (key in base) show(edits.value(key, base));
+    const curMins = Number(edits.value("auto_pull_interval_mins", base) ?? 0) || 0;
+    if (curMins > 0) rememberedMins = curMins;
+    pullMode = inferPullMode(shown.id, curMins);
+    pullModeSelect.value = pullMode;
     redraw();
   }
 
   function redraw() {
+    const curMins = Number(edits.value("auto_pull_interval_mins", base) ?? 0) || 0;
+    if (curMins > 0) {
+      rememberedMins = curMins;
+      if (pullMode === "manual") pullMode = "poll";
+      else if (pullMode === "webhook") pullMode = "webhook_poll";
+    } else if (!edits.form.has("auto_pull_interval_mins")) {
+      pullMode = inferPullMode(shown.id, 0);
+    } else if (pullMode === "poll") {
+      pullMode = "manual";
+    } else if (pullMode === "webhook_poll") {
+      pullMode = "webhook";
+    }
+    pullModeSelect.value = pullMode;
+    const showPollInterval = pullMode === "poll" || pullMode === "webhook_poll";
+
+    const pullSetting = controls.get("auto_pull_interval_mins")?.setting;
+    const pullRight = pullSetting ? access(pullSetting, shown, can) : "hide";
+    pullModeRow.hidden = pullRight === "hide";
+    pullModeSelect.disabled = pullRight === "read";
+
     for (const [key, { setting, row, fields }] of controls) {
       const right = key === "watch_client" ? key in base && can("manage_hot_reload") ? "edit" : "hide" : access(setting, shown, can);
-      row.hidden = right === "hide";
+      row.hidden = right === "hide" || (key === "auto_pull_interval_mins" && !showPollInterval);
       row.classList.toggle("ch", edits.form.has(key));
       const buttons = setting.kind === "folder" ? row.querySelectorAll("button") : [];
       for (const field of [...fields(), ...buttons]) field.disabled = right === "read";
@@ -218,9 +293,14 @@ export function settingsDock({ ctx, instance, path, desk, edits, sync }: DockOpt
 
   function filter() {
     const wanted = search.value.trim().toLowerCase();
+    const showWebhook = pullMode === "webhook" || pullMode === "webhook_poll";
     let any = false;
     for (const id of SECTIONS) {
       const { root, body, name, draw } = sections[id], whole = !wanted || name.includes(wanted);
+      if (id === "webhook" && !wanted && !showWebhook) {
+        root.hidden = true;
+        continue;
+      }
       let some = false;
       for (const row of body.children as HTMLCollectionOf<HTMLElement>) {
         const hit = whole || !!row.dataset.find?.includes(wanted);

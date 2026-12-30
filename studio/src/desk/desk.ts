@@ -511,8 +511,12 @@ function open(app: DeskApp): DeskShell {
     const maps = bridge.maps();
     syncServers();
     tabs.sync(maps.map((map) => map.id), maps.find((map) => map.active)?.id ?? "");
-    const { status } = app.state();
+    const { info, status } = app.state();
     const hideServers = status === "locked" || (!isReady(status) && !servers.length);
+    const hasPlatformNotice = !api.demo && Boolean(
+      info.self_update?.staged_binary_pending ||
+      (info.platform_update?.configured && info.platform_update?.update_available),
+    );
     tabRow.replaceChildren(...tabs.tabs.filter((tab) => app.canView(tabView(tab.kind).view) && !(hideServers && tab.server)).map((tab) => {
       const kind = KIND[tab.kind], map = maps.find((item) => item.id === tab.map);
       const server = servers.find(({ id }) => id === tab.server);
@@ -524,6 +528,13 @@ function open(app: DeskApp): DeskShell {
       button.title = map?.path || tab.path || name;
       button.onclick = () => pick(tab);
       const item = el("div", "dk-tab" + (tab === tabs.active ? " on" : ""), button);
+      if (tab.kind === "overview" && hasPlatformNotice) {
+        const dot = el("span", "dk-dot");
+        dot.title = info.self_update?.staged_binary_pending
+          ? t("studioUpdateReady")
+          : t("platformUpdateBanner");
+        item.append(dot);
+      }
       if (server) {
         const status = serverStatus(server, can), tone = reachable ? serverTone(server, status) : "lost";
         button.title = `${name}, ${t(status.review ? "interrupted" : tone === "lost" ? "outdated" : server.runtime.state)}`;

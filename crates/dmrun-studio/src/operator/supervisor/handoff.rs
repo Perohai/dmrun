@@ -26,6 +26,17 @@ const HANDOFF_VERSION: u32 = 1;
 
 #[cfg(unix)]
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub(super) struct HandoffPlan {
+    pub(super) id: u64,
+    pub(super) binary_path: PathBuf,
+    pub(super) binary_sha256: String,
+    pub(super) checkout: Option<(String, String)>,
+    pub(super) live: PathBuf,
+    pub(super) round_end_armed: bool,
+}
+
+#[cfg(unix)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub(super) struct HandoffManifest {
     pub(super) version: u32,
     pub(super) instance_id: String,
@@ -39,6 +50,8 @@ pub(super) struct HandoffManifest {
     pub(super) stdout_offset: u64,
     pub(super) stderr_log: PathBuf,
     pub(super) stderr_offset: u64,
+    #[serde(default)]
+    pub(super) pending_plan: Option<HandoffPlan>,
 }
 
 #[cfg(unix)]
@@ -476,15 +489,28 @@ impl Supervisor {
                 if !managed.accepted.load(Ordering::Acquire) || !managed.is_alive() {
                     return false;
                 }
-                if managed.plan.lock().unwrap().is_some() {
-                    return false;
-                }
                 let Some(rec) = self.store.get(&id) else {
                     return false;
                 };
-                if rec.runtime.pending_deploy {
-                    return false;
+                // Allow a waiting round-end / idle deployment plan to be carried
+                // across Studio hot-restart, while still blocking active draining,
+                // switching, verifying, or opening transitions.
+                let plan_guard = managed.plan.lock().unwrap();
+                match plan_guard.as_ref() {
+                    None => {
+                        if rec.runtime.pending_deploy {
+                            return false;
+                        }
+                    }
+                    Some(plan) => {
+                        if !plan.can_handoff_while_waiting()
+                            || rec.runtime.deployment.phase != "waiting"
+                        {
+                            return false;
+                        }
+                    }
                 }
+                drop(plan_guard);
                 let ready = managed.handoff.lock().unwrap().as_ref().is_some_and(|rt| {
                     rt.control_socket_ready.load(Ordering::Acquire) && rt.socket_path.exists()
                 });
@@ -528,19 +554,38 @@ impl Supervisor {
         let Some(managed) = managed else {
             return false;
         };
-        if !managed.accepted.load(Ordering::Acquire)
-            || !managed.is_alive()
-            || managed.plan.lock().unwrap().is_some()
-        {
+        if !managed.accepted.load(Ordering::Acquire) || !managed.is_alive() {
             return false;
         }
-        if self
-            .store
-            .get(id)
-            .is_none_or(|r| r.runtime.pending_deploy)
-        {
+        let Some(rec) = self.store.get(id) else {
             return false;
-        }
+        };
+        let pending_plan = {
+            let guard = managed.plan.lock().unwrap();
+            match guard.as_ref() {
+                None => {
+                    if rec.runtime.pending_deploy {
+                        return false;
+                    }
+                    None
+                }
+                Some(plan) => {
+                    if !plan.can_handoff_while_waiting()
+                        || rec.runtime.deployment.phase != "waiting"
+                    {
+                        return false;
+                    }
+                    Some(HandoffPlan {
+                        id: plan.id,
+                        binary_path: plan.binary.path.clone(),
+                        binary_sha256: plan.binary.sha256.clone(),
+                        checkout: plan.checkout.clone(),
+                        live: plan.live.clone(),
+                        round_end_armed: plan.round_end_armed,
+                    })
+                }
+            }
+        };
         let manifest = {
             let guard = managed.handoff.lock().unwrap();
             let Some(rt) = guard.as_ref() else {
@@ -569,6 +614,7 @@ impl Supervisor {
                 stdout_offset: rt.stdout_offset.load(Ordering::Acquire),
                 stderr_log: rt.stderr_log.clone(),
                 stderr_offset: rt.stderr_offset.load(Ordering::Acquire),
+                pending_plan,
             }
         };
         let Ok(handoff_path) = self.store.handoff_path(id) else {
@@ -656,9 +702,19 @@ impl Supervisor {
                         if self.store.reserve_world(&rec.config, None).is_err() {
                             let _ = self.store.mutate_record(&id, true, |r| {
                                 r.runtime.state = "orphaned".into();
+                                r.runtime.pending_deploy = false;
                                 r.runtime
                                     .deployment
                                     .transition("interrupted", Some("world_lease_held"));
+                            });
+                        } else if rec.runtime.pending_deploy
+                            || rec.runtime.deployment.phase == "waiting"
+                        {
+                            let _ = self.store.mutate_record(&id, true, |r| {
+                                r.runtime.pending_deploy = false;
+                                r.runtime
+                                    .deployment
+                                    .transition("interrupted", Some("supervisor_changed"));
                             });
                         }
                     }
@@ -733,6 +789,23 @@ impl Supervisor {
             },
         };
 
+        let restored_plan = manifest.pending_plan.and_then(|hp| {
+            let pinned = Binary::pin(&hp.binary_path).ok()?;
+            if !pinned.sha256.eq_ignore_ascii_case(&hp.binary_sha256) {
+                return None;
+            }
+            Some(Plan {
+                id: hp.id,
+                binary: pinned,
+                checkout: hp.checkout,
+                live: hp.live,
+                layout: crate::operator::git::Layout::of(&rec.config),
+                sent: None,
+                round_end_armed: hp.round_end_armed,
+            })
+        });
+        let has_restored_plan = restored_plan.is_some();
+
         let generation = self.next_gen.fetch_add(1, Ordering::Relaxed);
         let stop_requested = Arc::new(AtomicBool::new(false));
         let exited = Arc::new(AtomicBool::new(false));
@@ -747,7 +820,7 @@ impl Supervisor {
             child: Arc::new(Mutex::new(None)),
             binary: binary.clone(),
             workspace: Mutex::new(Some(Arc::new(workspace))),
-            plan: Mutex::default(),
+            plan: Mutex::new(restored_plan),
             polling: Mutex::default(),
             accepted: AtomicBool::new(true),
             ever_ready: AtomicBool::new(true),
@@ -776,6 +849,15 @@ impl Supervisor {
             r.runtime.pid = Some(manifest.pid);
             r.runtime.started_at_ms = Some(manifest.started_at_ms);
             r.runtime.deployment.active_sha256 = Some(binary.sha256.clone());
+            if has_restored_plan {
+                r.runtime.pending_deploy = true;
+                if r.runtime.deployment.phase != "waiting" {
+                    r.runtime.deployment.transition("waiting", None);
+                }
+            } else if r.runtime.pending_deploy || r.runtime.deployment.phase == "waiting" {
+                r.runtime.pending_deploy = false;
+                r.runtime.deployment.transition("active", None);
+            }
             r.runtime.telemetry = tele;
         })?;
 
@@ -1078,7 +1160,38 @@ sys.exit(exit_code[0])
             .busy_reasons(&op1, &live_mapping, &worlds, false)
             .contains(&"managed_players_online"));
 
-        // --- Studio #1 hands off live child and exits cleanly ---
+        // Also verify that an armed waiting round-end engine upgrade plan
+        // (`phase == "waiting"`, `round_end_armed == true`, `sent == None`) does NOT
+        // block zero-downtime Studio hot-restart and is restored intact by Studio #2!
+        {
+            let managed1 = op1.supervisor.processes.lock().unwrap().get("live").cloned().unwrap();
+            let candidate_bin = Binary::pin(&mock_bin).unwrap();
+            *managed1.plan.lock().unwrap() = Some(Plan {
+                id: 987654,
+                binary: candidate_bin,
+                checkout: None,
+                live: worktree.canonicalize().unwrap(),
+                layout: crate::operator::git::Layout::default(),
+                sent: None,
+                round_end_armed: true,
+            });
+            op1.store
+                .mutate_record("live", true, |r| {
+                    r.runtime.pending_deploy = true;
+                    r.runtime.deployment.plan = Some(987654);
+                    r.runtime.deployment.transition("waiting", None);
+                })
+                .unwrap();
+        }
+        assert!(
+            op1.all_managed_children_handoff_ready(),
+            "waiting round-end deploy plan must not block Studio hot-restart"
+        );
+        assert!(su_preserve
+            .busy_reasons(&op1, &live_mapping, &worlds, false)
+            .is_empty());
+
+        // --- Studio #1 hands off live child + waiting plan and exits cleanly ---
         let handed_off = op1.handoff_and_join();
         assert_eq!(handed_off, 1);
         drop(op1);
@@ -1091,7 +1204,7 @@ sys.exit(exit_code[0])
         // Workspace flock is still held exclusively by the live child!
         assert!(dmrun_core::deployment::lock_workspace(&worktree).is_err());
 
-        // --- Studio #2 boots and re-adopts the running game with zero disruption ---
+        // --- Studio #2 boots and re-adopts the running game + waiting plan with zero disruption ---
         let shutdown2 = Arc::new(AtomicBool::new(false));
         let op2 = OperatorManager::new(
             data_dir.clone(),
@@ -1106,7 +1219,13 @@ sys.exit(exit_code[0])
         let rec2 = op2.store.get("live").unwrap();
         assert_eq!(rec2.runtime.state, "running");
         assert_eq!(rec2.runtime.pid, Some(pid));
-        assert_ne!(rec2.runtime.deployment.phase, "interrupted");
+        assert_eq!(rec2.runtime.pending_deploy, true);
+        assert_eq!(rec2.runtime.deployment.phase, "waiting");
+        {
+            let managed2 = op2.supervisor.processes.lock().unwrap().get("live").cloned().unwrap();
+            let restored = managed2.plan.lock().unwrap();
+            assert_eq!(restored.as_ref().map(|p| (p.id, p.round_end_armed)), Some((987654, true)));
+        }
 
         // WorkspaceLock was received via SCM_RIGHTS so `live_workspace()` works immediately!
         let ws = op2.supervisor.live_workspace(&rec2.config).unwrap();

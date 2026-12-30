@@ -110,6 +110,7 @@ pub struct PlatformUpdateConfig {
     pub studio_active_link: Option<PathBuf>,
     pub keep_releases: usize,
     pub auth_token: Option<String>,
+    pub webhook_secret: Option<String>,
     pub platform_override: Option<String>,
 }
 
@@ -128,6 +129,7 @@ impl Default for PlatformUpdateConfig {
             studio_active_link: None,
             keep_releases: DEFAULT_KEEP_RELEASES,
             auth_token: None,
+            webhook_secret: None,
             platform_override: None,
         }
     }
@@ -162,6 +164,8 @@ pub struct PolicyOverrides {
     #[serde(default)]
     pub poll_interval_secs: Option<u64>,
     #[serde(default)]
+    pub webhook_enabled: Option<bool>,
+    #[serde(default)]
     pub auto_apply_web_client: Option<bool>,
     #[serde(default)]
     pub auto_apply_engine: Option<bool>,
@@ -172,6 +176,7 @@ struct EffectivePolicy {
     channel: UpdateChannel,
     manifest_urls: Vec<String>,
     poll_interval_secs: u64,
+    webhook_enabled: bool,
     auto_apply_web_client: bool,
     auto_apply_engine: bool,
 }
@@ -288,6 +293,8 @@ struct PersistedState {
     schema_version: u32,
     #[serde(default)]
     policy: PolicyOverrides,
+    #[serde(default)]
+    webhook_secret: Option<String>,
     #[serde(default)]
     etag: Option<String>,
     #[serde(default)]
@@ -534,6 +541,40 @@ impl PlatformUpdater {
         }
     }
 
+    fn webhook_secret_managed_by_env(&self) -> bool {
+        self.config
+            .webhook_secret
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+    }
+
+    pub fn webhook_enabled(&self) -> bool {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.policy
+            .webhook_enabled
+            .unwrap_or_else(|| self.webhook_secret_managed_by_env())
+    }
+
+    pub fn webhook_secret(&self) -> Option<String> {
+        if let Some(s) = self
+            .config
+            .webhook_secret
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(s.to_string());
+        }
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .webhook_secret
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    }
+
     fn effective_policy(&self) -> EffectivePolicy {
         let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let channel = st.policy.channel.unwrap_or(self.config.channel);
@@ -556,6 +597,10 @@ impl PlatformUpdater {
             .policy
             .poll_interval_secs
             .unwrap_or(self.config.poll_interval_secs);
+        let webhook_enabled = st
+            .policy
+            .webhook_enabled
+            .unwrap_or_else(|| self.webhook_secret_managed_by_env());
         let auto_apply_web_client = st
             .policy
             .auto_apply_web_client
@@ -568,12 +613,13 @@ impl PlatformUpdater {
             channel,
             manifest_urls,
             poll_interval_secs,
+            webhook_enabled,
             auto_apply_web_client,
             auto_apply_engine,
         }
     }
 
-    /// Update runtime policy fields (`channel`, `poll_interval_secs`, `auto_apply_*`).
+    /// Update runtime policy fields (`channel`, `poll_interval_secs`, `webhook_enabled`, `auto_apply_*`).
     /// Never modifies configured filesystem paths or credentials.
     pub fn update_policy(&self, patch: PolicyOverrides) -> anyhow::Result<Value> {
         if let Some(secs) = patch.poll_interval_secs {
@@ -597,6 +643,19 @@ impl PlatformUpdater {
             if let Some(secs) = patch.poll_interval_secs {
                 st.policy.poll_interval_secs = Some(secs);
             }
+            if let Some(v) = patch.webhook_enabled {
+                st.policy.webhook_enabled = Some(v);
+                if v
+                    && !self.webhook_secret_managed_by_env()
+                    && st
+                        .webhook_secret
+                        .as_deref()
+                        .map(str::trim)
+                        .is_none_or(|s| s.is_empty())
+                {
+                    st.webhook_secret = Some(crate::auth::generate_hex_token(16));
+                }
+            }
             if let Some(v) = patch.auto_apply_web_client {
                 st.policy.auto_apply_web_client = Some(v);
             }
@@ -608,7 +667,167 @@ impl PlatformUpdater {
         if let Some(tx) = self.wake_tx.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
             let _ = tx.send(());
         }
-        Ok(self.status_json())
+        Ok(self.status_json_for(true))
+    }
+
+    /// Generate and persist a new HMAC secret for `POST /api/v1/webhooks/platform-update`.
+    pub fn rotate_webhook_secret(&self) -> anyhow::Result<Value> {
+        if self.webhook_secret_managed_by_env() {
+            bail!(
+                "platform update webhook secret is managed by CLI/environment and cannot be rotated via API"
+            );
+        }
+        {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.webhook_secret = Some(crate::auth::generate_hex_token(16));
+            if st.policy.webhook_enabled.is_none() {
+                st.policy.webhook_enabled = Some(true);
+            }
+            save_persisted_state(&self.state_path, &st)?;
+        }
+        Ok(self.status_json_for(true))
+    }
+
+    /// Spawn an asynchronous automatic check/apply pass (respects `auto_apply_*` flags).
+    pub fn spawn_async_automatic_check(self: &Arc<Self>) -> Result<(), String> {
+        if self.is_busy() {
+            return Err("another platform update operation is already in progress".to_string());
+        }
+        let this = Arc::clone(self);
+        thread::Builder::new()
+            .name("studio-platform-update-webhook".to_string())
+            .spawn(move || {
+                let _ = this.run_check_and_maybe_apply(true, ApplyTarget::All, false);
+            })
+            .map_err(|e| format!("spawn webhook update job failed: {e}"))?;
+        Ok(())
+    }
+
+    /// Handle a verified HMAC-signed webhook trigger for platform updates.
+    ///
+    /// Supports GitHub `ping`, `release` (published/released/prereleased/edited),
+    /// `workflow_run` (completed + success), `push`, `repository_dispatch`, and generic
+    /// `trigger` deliveries. Runs the manifest check/apply asynchronously so webhook callers
+    /// never hit short HTTP timeouts.
+    pub fn handle_webhook(
+        self: &Arc<Self>,
+        event_name: &str,
+        payload: &Value,
+    ) -> anyhow::Result<Value> {
+        let ev = event_name.trim().to_ascii_lowercase();
+        match ev.as_str() {
+            "ping" => {
+                return Ok(json!({
+                    "ok": true,
+                    "event": "ping",
+                    "triggered": false,
+                    "action": "pong",
+                }));
+            }
+            "release" => {
+                let action = payload.get("action").and_then(|v| v.as_str()).unwrap_or("");
+                if !matches!(
+                    action,
+                    "" | "published" | "released" | "prereleased" | "edited"
+                ) {
+                    return Ok(json!({
+                        "ok": true,
+                        "event": "release",
+                        "triggered": false,
+                        "action": "ignored",
+                        "reason": format!("release action '{action}' does not publish artifacts"),
+                    }));
+                }
+            }
+            "workflow_run" => {
+                let action = payload.get("action").and_then(|v| v.as_str()).unwrap_or("");
+                let conclusion = payload
+                    .get("workflow_run")
+                    .and_then(|w| w.get("conclusion"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                if action != "completed" || conclusion != "success" {
+                    return Ok(json!({
+                        "ok": true,
+                        "event": "workflow_run",
+                        "triggered": false,
+                        "action": "ignored",
+                        "reason": format!("workflow_run action='{action}' conclusion='{conclusion}' ignored"),
+                    }));
+                }
+            }
+            "" | "push" | "repository_dispatch" | "trigger" => {}
+            other => {
+                return Ok(json!({
+                    "ok": true,
+                    "event": other,
+                    "triggered": false,
+                    "action": "ignored",
+                    "reason": format!("event '{other}' does not trigger platform updates"),
+                }));
+            }
+        }
+
+        let policy = self.effective_policy();
+        if !self.config.any_target_configured() {
+            return Ok(json!({
+                "ok": true,
+                "event": ev,
+                "triggered": false,
+                "action": "ignored",
+                "reason": "no platform update targets configured",
+            }));
+        }
+        if policy.manifest_urls.is_empty() {
+            return Ok(json!({
+                "ok": true,
+                "event": ev,
+                "triggered": false,
+                "action": "ignored",
+                "reason": "platform update channel is off",
+            }));
+        }
+        if self.is_busy() {
+            return Ok(json!({
+                "ok": true,
+                "event": ev,
+                "triggered": false,
+                "action": "busy",
+                "reason": "platform update operation already in progress",
+            }));
+        }
+
+        match self.spawn_async_automatic_check() {
+            Ok(()) => {
+                self.push_event(UpdateEvent {
+                    ts_ms: now_ms(),
+                    kind: "webhook".to_string(),
+                    target: if ev.is_empty() {
+                        "trigger".to_string()
+                    } else {
+                        ev.clone()
+                    },
+                    ok: true,
+                    message: format!("Queued platform update check via webhook ({ev})"),
+                    id: None,
+                    commit: None,
+                });
+                Ok(json!({
+                    "ok": true,
+                    "event": if ev.is_empty() { "trigger" } else { ev.as_str() },
+                    "triggered": true,
+                    "queued": true,
+                    "action": "queued",
+                }))
+            }
+            Err(reason) => Ok(json!({
+                "ok": true,
+                "event": ev,
+                "triggered": false,
+                "action": "busy",
+                "reason": reason,
+            })),
+        }
     }
 
     fn set_progress(&self, phase: &str, detail: Option<String>) {
@@ -1615,9 +1834,16 @@ impl PlatformUpdater {
     }
 
     /// Rich status payload exposed on `GET /api/v1/studio/info` and `GET /api/v1/studio/platform-update`.
+    /// Redacts `webhook_secret` by default; pass `include_secret = true` only for Owner callers.
     pub fn status_json(&self) -> Value {
+        self.status_json_for(false)
+    }
+
+    pub fn status_json_for(&self, include_secret: bool) -> Value {
         let policy = self.effective_policy();
         let platform = self.config.platform_key();
+        let secret = self.webhook_secret();
+        let secret_managed_by_env = self.webhook_secret_managed_by_env();
         let (phase, detail, started_at_ms) = {
             let p = self.progress.lock().unwrap_or_else(|e| e.into_inner());
             (p.phase.clone(), p.detail.clone(), p.started_at_ms)
@@ -1674,6 +1900,11 @@ impl PlatformUpdater {
             "channel": policy.channel.as_str(),
             "manifest_urls": policy.manifest_urls,
             "poll_interval_secs": policy.poll_interval_secs,
+            "webhook_enabled": policy.webhook_enabled,
+            "webhook_path": "/api/v1/webhooks/platform-update",
+            "webhook_secret_configured": secret.is_some(),
+            "webhook_secret_managed_by_env": secret_managed_by_env,
+            "webhook_secret": if include_secret { secret } else { None },
             "auto_apply_web_client": policy.auto_apply_web_client,
             "auto_apply_engine": policy.auto_apply_engine,
             "busy": self.is_busy(),
@@ -3687,6 +3918,7 @@ mod tests {
                 studio_active_link: Some(studio_link.clone()),
                 keep_releases: 3,
                 auth_token: None,
+                webhook_secret: None,
                 platform_override: Some("linux-x86_64".to_string()),
             },
             data_dir.clone(),
@@ -3843,6 +4075,7 @@ mod tests {
                 studio_active_link: None,
                 keep_releases: 3,
                 auth_token: None,
+                webhook_secret: None,
                 platform_override: Some("linux-x86_64".to_string()),
             },
             data_dir,
@@ -3993,6 +4226,7 @@ mod tests {
                 studio_active_link: None,
                 keep_releases: 3,
                 auth_token: None,
+                webhook_secret: None,
                 platform_override: Some("linux-x86_64".to_string()),
             },
             data_dir,
@@ -4175,6 +4409,7 @@ mod tests {
                 studio_active_link: Some(studio_link.clone()),
                 keep_releases: 3,
                 auth_token: None,
+                webhook_secret: None,
                 platform_override: Some("linux-x86_64".to_string()),
             },
             data_dir,
@@ -4420,6 +4655,7 @@ mod tests {
                 studio_active_link: Some(studio_link.clone()),
                 keep_releases: 3,
                 auth_token: None,
+                webhook_secret: None,
                 platform_override: Some("linux-x86_64".to_string()),
             },
             data_dir,
@@ -5283,6 +5519,160 @@ mod tests {
         assert!(res_c.ok && res_c.engine_updated, "expected v3 to apply after checkout fix: {res_c:?}");
         assert_ne!(fs::canonicalize(&game_link).unwrap(), fs::canonicalize(&v1_dir).unwrap());
         assert_eq!(v3_hits.load(Ordering::Relaxed), 2);
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = srv_thread.join();
+    }
+
+    #[test]
+    fn platform_update_webhook_policy_secret_rotation_and_event_filtering() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+        let client_dir = tmp.path().join("client");
+        fs::create_dir_all(client_dir.join("dist")).unwrap();
+        fs::write(client_dir.join("index.html"), "<html>ok</html>").unwrap();
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+        let srv_thread = thread::spawn(move || {
+            listener.set_nonblocking(true).unwrap();
+            while !stop_srv.load(Ordering::Relaxed) {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let mut buf = [0u8; 4096];
+                    let _ = stream.read(&mut buf);
+                    hits_srv.fetch_add(1, Ordering::Relaxed);
+                    let body = serde_json::to_vec(&json!({
+                        "schema_version": 1,
+                        "channel": "main",
+                        "version": "v1",
+                        "commit": "1111111111111111111111111111111111111111",
+                        "components": {}
+                    }))
+                    .unwrap();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.write_all(&body);
+                } else {
+                    thread::sleep(Duration::from_millis(10));
+                }
+            }
+        });
+
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let operator =
+            OperatorManager::new(data_dir.join("operator"), None, Arc::clone(&shutdown), false)
+                .unwrap();
+        let updater = PlatformUpdater::new(
+            PlatformUpdateConfig {
+                channel: UpdateChannel::Main,
+                manifest_urls: vec![format!("http://{addr}/manifest.json")],
+                poll_interval_secs: 0,
+                client_dir: Some(client_dir),
+                ..Default::default()
+            },
+            data_dir.clone(),
+            Arc::clone(&operator),
+            Arc::new(SelfUpdater::new(crate::self_update::SelfUpdateConfig::default())),
+            Arc::clone(&shutdown),
+            false,
+        );
+
+        assert!(!updater.webhook_enabled());
+        assert!(updater.webhook_secret().is_none());
+        assert!(updater.status_json()["webhook_secret"].is_null());
+
+        // Enabling webhook auto-generates a 32-hex secret and exposes it only to owner view.
+        let enabled = updater
+            .update_policy(PolicyOverrides {
+                webhook_enabled: Some(true),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(enabled["webhook_enabled"], true);
+        let s1 = enabled["webhook_secret"].as_str().unwrap().to_string();
+        assert_eq!(s1.len(), 32);
+        assert!(updater.status_json()["webhook_secret"].is_null());
+        assert_eq!(
+            updater.status_json_for(true)["webhook_secret"].as_str(),
+            Some(s1.as_str())
+        );
+
+        // Rotating replaces the secret.
+        let rotated = updater.rotate_webhook_secret().unwrap();
+        let s2 = rotated["webhook_secret"].as_str().unwrap().to_string();
+        assert_eq!(s2.len(), 32);
+        assert_ne!(s1, s2);
+
+        // Event filtering.
+        let pong = updater.handle_webhook("ping", &json!({})).unwrap();
+        assert_eq!(pong["action"], "pong");
+        assert_eq!(pong["triggered"], false);
+
+        let ignored_del = updater
+            .handle_webhook("release", &json!({ "action": "deleted" }))
+            .unwrap();
+        assert_eq!(ignored_del["action"], "ignored");
+        assert_eq!(ignored_del["triggered"], false);
+
+        let ignored_fail = updater
+            .handle_webhook(
+                "workflow_run",
+                &json!({ "action": "completed", "workflow_run": { "conclusion": "failure" } }),
+            )
+            .unwrap();
+        assert_eq!(ignored_fail["action"], "ignored");
+        assert_eq!(ignored_fail["triggered"], false);
+
+        // Prereleased GitHub release triggers async manifest check!
+        let queued = updater
+            .handle_webhook("release", &json!({ "action": "prereleased" }))
+            .unwrap();
+        assert_eq!(queued["action"], "queued");
+        assert_eq!(queued["triggered"], true);
+        assert_eq!(queued["queued"], true);
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while hits.load(Ordering::Relaxed) == 0 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(hits.load(Ordering::Relaxed) >= 1, "webhook should fetch manifest");
+
+        // Wait for background job to finish before dropping temp dir.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while updater.is_busy() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+
+        // Static env/CLI webhook secret enables webhook by default and blocks API rotation.
+        let env_updater = PlatformUpdater::new(
+            PlatformUpdateConfig {
+                channel: UpdateChannel::Main,
+                webhook_secret: Some("fixed-env-secret".into()),
+                ..Default::default()
+            },
+            tmp.path().join("env-data"),
+            operator,
+            Arc::new(SelfUpdater::new(crate::self_update::SelfUpdateConfig::default())),
+            shutdown,
+            false,
+        );
+        assert!(env_updater.webhook_enabled());
+        assert_eq!(
+            env_updater.webhook_secret().as_deref(),
+            Some("fixed-env-secret")
+        );
+        assert_eq!(
+            env_updater.status_json_for(true)["webhook_secret_managed_by_env"],
+            true
+        );
+        assert!(env_updater.rotate_webhook_secret().is_err());
 
         stop.store(true, Ordering::Relaxed);
         let _ = srv_thread.join();

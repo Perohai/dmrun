@@ -600,6 +600,84 @@ fn handle_request(mut req: Request, state: Arc<SharedState>) {
         return;
     }
 
+    // 3b. Platform self-update Webhook endpoint (authenticated by HMAC-SHA256 signature).
+    if path == "/api/v1/webhooks/platform-update" {
+        if method != Method::Post {
+            respond_studio(req, StudioResponse::error(405, "POST required"));
+            return;
+        }
+        if !state.platform_updater.webhook_enabled() {
+            respond_studio(
+                req,
+                StudioResponse::error(403, "platform update webhook is disabled"),
+            );
+            return;
+        }
+        let Some(secret) = state.platform_updater.webhook_secret() else {
+            respond_studio(
+                req,
+                StudioResponse::error(503, "platform update webhook secret not configured"),
+            );
+            return;
+        };
+        let sig_header = find_header(&req, "X-Hub-Signature-256").map(str::to_string);
+        let event_name = find_header(&req, "X-GitHub-Event")
+            .unwrap_or("trigger")
+            .to_string();
+        let body = match read_body_limited(&mut req, MAX_JSON_BODY) {
+            Ok(b) => b,
+            Err(resp) => {
+                respond_studio(req, resp);
+                return;
+            }
+        };
+        if !verify_github_webhook_signature(&secret, &body, sig_header.as_deref()) {
+            respond_studio(req, StudioResponse::error(401, "invalid webhook signature"));
+            return;
+        }
+        let payload: serde_json::Value = if body.is_empty() {
+            json!({})
+        } else {
+            match serde_json::from_slice(&body) {
+                Ok(v) => v,
+                Err(e) => {
+                    respond_studio(
+                        req,
+                        StudioResponse::error(400, format!("invalid webhook JSON: {e}")),
+                    );
+                    return;
+                }
+            }
+        };
+        let client_ip = client_ip_for_audit(&req);
+        match state.platform_updater.handle_webhook(&event_name, &payload) {
+            Ok(val) => {
+                let code = if val["queued"].as_bool() == Some(true) {
+                    202
+                } else {
+                    200
+                };
+                state.access.record_audit(
+                    None,
+                    &client_ip,
+                    method_str(&method),
+                    &path,
+                    None,
+                    "studio.platform_update.webhook",
+                    code,
+                    format!(
+                        "event={} action={}",
+                        event_name,
+                        val["action"].as_str().unwrap_or("")
+                    ),
+                );
+                respond_studio(req, StudioResponse::json(code, val));
+            }
+            Err(e) => respond_studio(req, StudioResponse::error(500, format!("{e:#}"))),
+        }
+        return;
+    }
+
     // 4. Non-API paths -> Static SPA hosting.
     if !path.starts_with("/api/") {
         serve_static_spa(req, &path, &state.web_dir);
@@ -657,7 +735,9 @@ fn handle_request(mut req: Request, state: Arc<SharedState>) {
             &state.worlds,
             state.platform_updater.is_busy(),
         );
-        let platform_update = state.platform_updater.status_json();
+        let platform_update = state
+            .platform_updater
+            .status_json_for(principal.has(Permission::ManageAccess));
         respond_studio(
             req,
             StudioResponse::json(
@@ -781,7 +861,9 @@ fn handle_request(mut req: Request, state: Arc<SharedState>) {
                 200,
                 json!({
                     "ok": true,
-                    "platform_update": state.platform_updater.status_json(),
+                    "platform_update": state
+                        .platform_updater
+                        .status_json_for(principal.has(Permission::ManageAccess)),
                 }),
             ),
         );
@@ -823,12 +905,54 @@ fn handle_request(mut req: Request, state: Arc<SharedState>) {
                     "studio.platform_update.config",
                     200,
                     format!(
-                        "channel={} poll={}s auto_web={} auto_engine={}",
+                        "channel={} poll={}s webhook={} auto_web={} auto_engine={}",
                         status["channel"].as_str().unwrap_or(""),
                         status["poll_interval_secs"].as_u64().unwrap_or(0),
+                        status["webhook_enabled"].as_bool().unwrap_or(false),
                         status["auto_apply_web_client"].as_bool().unwrap_or(false),
                         status["auto_apply_engine"].as_bool().unwrap_or(false),
                     ),
+                );
+                respond_studio(
+                    req,
+                    StudioResponse::json(200, json!({ "ok": true, "platform_update": status })),
+                );
+            }
+            Err(err) => {
+                respond_studio(req, StudioResponse::error(400, format!("{err:#}")));
+            }
+        }
+        return;
+    }
+
+    if path == "/api/v1/studio/platform-update/rotate-webhook-secret" {
+        if method != Method::Post {
+            respond_studio(req, StudioResponse::error(405, "POST required"));
+            return;
+        }
+        if let Err(resp) = require_perm(
+            &principal,
+            Permission::ManageAccess,
+            &state,
+            &client_ip,
+            &method,
+            &path,
+            None,
+        ) {
+            respond_studio(req, resp);
+            return;
+        }
+        match state.platform_updater.rotate_webhook_secret() {
+            Ok(status) => {
+                state.access.record_audit(
+                    Some(&principal),
+                    &client_ip,
+                    method_str(&method),
+                    &path,
+                    None,
+                    "studio.platform_update.rotate_webhook_secret",
+                    200,
+                    "rotated webhook secret".to_string(),
                 );
                 respond_studio(
                     req,
@@ -903,7 +1027,7 @@ fn handle_request(mut req: Request, state: Arc<SharedState>) {
                             json!({
                                 "ok": true,
                                 "queued": true,
-                                "platform_update": state.platform_updater.status_json(),
+                                "platform_update": state.platform_updater.status_json_for(true),
                             }),
                         ),
                     );
@@ -942,7 +1066,7 @@ fn handle_request(mut req: Request, state: Arc<SharedState>) {
                         json!({
                             "ok": res.ok,
                             "result": res,
-                            "platform_update": state.platform_updater.status_json(),
+                            "platform_update": state.platform_updater.status_json_for(true),
                         }),
                     ),
                 );
@@ -970,7 +1094,7 @@ fn handle_request(mut req: Request, state: Arc<SharedState>) {
                         json!({
                             "ok": false,
                             "error": msg,
-                            "platform_update": state.platform_updater.status_json(),
+                            "platform_update": state.platform_updater.status_json_for(true),
                         }),
                     ),
                 );
@@ -1028,7 +1152,7 @@ fn handle_request(mut req: Request, state: Arc<SharedState>) {
                         json!({
                             "ok": true,
                             "result": res,
-                            "platform_update": state.platform_updater.status_json(),
+                            "platform_update": state.platform_updater.status_json_for(true),
                         }),
                     ),
                 );
@@ -1052,7 +1176,7 @@ fn handle_request(mut req: Request, state: Arc<SharedState>) {
                         json!({
                             "ok": false,
                             "error": msg,
-                            "platform_update": state.platform_updater.status_json(),
+                            "platform_update": state.platform_updater.status_json_for(true),
                         }),
                     ),
                 );

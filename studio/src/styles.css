@@ -365,6 +365,15 @@ pre { white-space: pre-wrap; font-size: 12px; }
 }
 .pu-controls { padding-top: 4px; }
 .pu-controls > .row:first-child { align-items: flex-end; }
+.pu-webhook {
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--s2);
+  border: 1px solid var(--bd);
+}
+.pu-webhook .field { width: 100%; }
+.pu-webhook .row { flex-wrap: nowrap; }
+.pu-webhook input { flex: 1; min-width: 0; font-family: var(--mn); font-size: 12px; }
 .tag-entry { flex-wrap: nowrap; }
 .tag-entry input { flex: 1; max-width: 340px; }
 

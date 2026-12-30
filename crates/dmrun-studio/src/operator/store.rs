@@ -598,6 +598,22 @@ fn listener_owner<'a>(state: &'a StudioState, cfg: &InstanceConfig) -> Option<&'
     })
 }
 
+fn has_pending_handoff_in_dir(data_dir: &Path, id: &str) -> bool {
+    if validate_instance_id(id).is_err() {
+        return false;
+    }
+    let Ok(root) = data_dir.canonicalize() else {
+        return false;
+    };
+    let dir = root.join("instances").join(id);
+    if dir.canonicalize().ok().as_deref() != Some(dir.as_path()) {
+        return false;
+    }
+    dir.join("handoff.json")
+        .symlink_metadata()
+        .is_ok_and(|m| m.is_file())
+}
+
 impl Store {
     pub fn open(data_dir: impl AsRef<Path>) -> anyhow::Result<Self> {
         let data_dir = data_dir.as_ref().to_path_buf();
@@ -621,7 +637,12 @@ impl Store {
         }
         // Any previously running process belongs to a prior daemon invocation;
         // clear stale live PIDs/state cleanly on boot while preserving git commits.
+        // For instances with a pending zero-downtime handoff manifest whose
+        // deployment was peacefully `waiting` (e.g. armed round-end upgrade),
+        // defer clearing `pending_deploy` / `waiting` to `adopt_handed_off_children()`.
         for rec in state.instances.values_mut() {
+            let preserve_waiting_handoff = rec.runtime.deployment.phase == "waiting"
+                && has_pending_handoff_in_dir(&data_dir, &rec.config.id);
             if matches!(
                 rec.runtime.state.as_str(),
                 "running" | "starting" | "deploying" | "orphaned"
@@ -631,8 +652,12 @@ impl Store {
             rec.runtime.pid = None;
             rec.runtime.started_at_ms = None;
             rec.runtime.telemetry = None;
-            if rec.runtime.pending_deploy || matches!(rec.runtime.deployment.phase.as_str(),
-                "draining" | "verifying" | "opening" | "switching" | "waiting" | "recovering")
+            if !preserve_waiting_handoff
+                && (rec.runtime.pending_deploy
+                    || matches!(
+                        rec.runtime.deployment.phase.as_str(),
+                        "draining" | "verifying" | "opening" | "switching" | "waiting" | "recovering"
+                    ))
             {
                 rec.runtime.pending_deploy = false;
                 rec.runtime.deployment.transition("interrupted", Some("supervisor_changed"));
@@ -706,19 +731,7 @@ impl Store {
     }
 
     pub(super) fn has_pending_handoff(&self, id: &str) -> bool {
-        if validate_instance_id(id).is_err() {
-            return false;
-        }
-        let Ok(root) = self.data_dir.canonicalize() else {
-            return false;
-        };
-        let dir = root.join("instances").join(id);
-        if dir.canonicalize().ok().as_deref() != Some(dir.as_path()) {
-            return false;
-        }
-        dir.join("handoff.json")
-            .symlink_metadata()
-            .is_ok_and(|m| m.is_file())
+        has_pending_handoff_in_dir(&self.data_dir, id)
     }
 
     /// Acquire the instance exclusively before its checkout can be reused.

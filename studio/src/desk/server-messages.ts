@@ -82,7 +82,13 @@ srv_keep|保留此合并|Keep this merge|保留此合併|このマージを残�
 srv_addVariable|添加变量|Add a variable|新增變數|変数を追加|변수 추가|Добавить переменную|Añadir una variable
 srv_f_repo_url|地址|Address|位址|アドレス|주소|Адрес|Dirección
 srv_f_branch|分支|Branch|分支|ブランチ|브랜치|Ветка|Rama
-srv_f_auto_pull_interval_mins|拉取间隔（分钟，0 为手动）|Pull, min (0 is manual)|拉取間隔（分鐘，0 為手動）|取得間隔、分（0 は手動）|가져오기 간격, 분(0은 수동)|Обновлять, мин (0 - вручную)|Actualizar, min (0 es manual)
+srv_f_auto_pull_interval_mins|拉取间隔（分钟）|Pull interval (min)|拉取間隔（分鐘）|取得間隔（分）|가져오기 간격(분)|Интервал (мин)|Intervalo (min)
+srv_f_pull_mode|拉取触发方式|Pull trigger|拉取觸發方式|取得トリガー|가져오기 트리거|Способ обновления|Disparador de pull
+srv_pullMode_manual|仅手动|Manual only|僅手動|手動のみ|수동만|Только вручную|Solo manual
+srv_pullMode_poll|定时轮询|Scheduled polling|定時輪詢|定期ポーリング|주기적 폴링|По расписанию|Sondeo programado
+srv_pullMode_webhook|Webhook 触发|Webhook trigger|Webhook 觸發|Webhook トリガー|웹훅 트리거|По Webhook|Por Webhook
+srv_pullMode_webhook_poll|Webhook + 兜底轮询|Webhook + fallback poll|Webhook + 備援輪詢|Webhook + 予備ポーリング|웹훅 + 예비 폴링|Webhook + резервный опрос|Webhook + sondeo de respaldo
+srv_webhookHint|在 GitHub 仓库 Webhooks 中填写上方地址与密钥，Content type 选 application/json，勾选 Just the push event（如需测试合并同步可再勾选 Pull requests）。|Set the URL and secret above in GitHub Webhooks with Content type application/json and the push event (plus pull_request if using test merges).|在 GitHub 儲存庫 Webhooks 中填寫上方位址與密鑰，Content type 選 application/json，勾選 Just the push event（如需測試合併同步可再勾選 Pull requests）。|GitHub の Webhooks に上の URL とシークレットを設定し、Content type は application/json、push イベントを有効にしてください。|GitHub 웹훅에 위 주소와 비밀 키를 입력하고 Content type을 application/json, push 이벤트를 선택하세요.|Укажите URL и секрет в GitHub Webhooks (application/json, событие push).|Configura la URL y el secreto en GitHub Webhooks (application/json, evento push).
 srv_f_auto_deploy_mode|方式|Mode|方式|方式|방식|Режим|Modo
 srv_f_webhook|地址|Address|位址|アドレス|주소|Адрес|Dirección
 srv_f_webhook_secret|密钥|Secret|密鑰|シークレット|비밀 키|Секрет|Secreto

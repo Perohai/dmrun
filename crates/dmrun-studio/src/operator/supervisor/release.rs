@@ -78,11 +78,11 @@ impl Binary {
 
 #[derive(Debug, Clone)]
 pub(super) struct Plan {
-    id: u64,
-    binary: Binary,
-    checkout: Option<(String, String)>,
-    live: PathBuf,
-    layout: git::Layout,
+    pub(super) id: u64,
+    pub(super) binary: Binary,
+    pub(super) checkout: Option<(String, String)>,
+    pub(super) live: PathBuf,
+    pub(super) layout: git::Layout,
     pub(super) sent: Option<Instant>,
     /// True once `Operation::RoundEndDrain` has been sent to the running world so it
     /// cleanly hands off (`DRAINED`) on its next natural `world.Reboot()` while players are online.
@@ -92,6 +92,13 @@ pub(super) struct Plan {
 impl Plan {
     pub(super) fn is_engine_only(&self) -> bool {
         self.checkout.is_none()
+    }
+
+    /// True when the plan is only waiting for idle / natural round end and has
+    /// not yet dispatched an immediate drain, so Studio can safely hand it off
+    /// across a zero-downtime Studio self-replacement.
+    pub(super) fn can_handoff_while_waiting(&self) -> bool {
+        self.sent.is_none()
     }
 }
 
