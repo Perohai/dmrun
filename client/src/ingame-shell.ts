@@ -38,8 +38,8 @@ import { glideAt, subMapFitBox } from './view.js';
 import { nameRestoreButton, POPOUT_ICON_SVG, windowButton, windowRestoreButton } from './window-chrome.js';
 import { FloatingWindowManager, type WindowBounds } from './window-manager.js';
 import {
-  canPopOutWindow, computeStandalonePopOutGeometry, NativePopoutPool, openPopOutWindow,
-  WindowOutputReplayBuffer,
+  canPopOutWindow, computeStandalonePopOutGeometry, MAX_HIDDEN_KEPT_POPOUTS, NativePopoutPool, openPopOutWindow,
+  POPOUT_HEADER_HEIGHT, shouldOmitAutoPopOutCoords, WindowOutputReplayBuffer,
   type NativePopoutBridge, type PopOutLabels, type PopOutSession,
 } from './window-popout.js';
 
@@ -60,10 +60,12 @@ export interface GameWindow extends Win {
   popOutPill?: HTMLButtonElement;
   lastDragZone?: DragZoneRect | null;
   popout?: PopOutSession;
+  popoutHiddenAt?: number;
   lastHtml?: string;
   externalUrl?: string;
   replayBuffer?: WindowOutputReplayBuffer;
   canClose?: boolean;
+  canResize?: boolean;
   disabled?: boolean;
   providesInput?: boolean;
 }
@@ -726,6 +728,7 @@ export abstract class InGameShellController {
     box.tabIndex = -1;
     const options = skinWindowOptions(props);
     w.canClose = options.canClose;
+    w.canResize = options.canResize;
     if (titlebar) this.attachWindowTitlebar(w, options);
     this.titleWindow(w, title);
     this.guardWindowBoxSelection(box);
@@ -818,6 +821,45 @@ export abstract class InGameShellController {
       this.setBrowserBounds(w, { pos: props.pos }, props.parent);
     } else if (!w.placed && visible && !utility) {
       this.centerWindow(w);
+    }
+    if (visible && this.useStandaloneGameWindows() && !w.popout &&
+        canPopOutWindow({
+          id: w.id,
+          docked: w.docked,
+          overlay: w.overlay,
+          utility: w.utility,
+          disabled: w.disabled,
+          hasHtml: true,
+        })) {
+      if (this.activeIframeDrag?.windowId === w.id) this.activeIframeDrag.stop(false);
+      w.lastHtml = html;
+      w.replayBuffer?.clear();
+      const ext = !w.selfManaged && !w.docked && !w.overlay
+        ? extractExternalIframe(html, this.win.location?.protocol === 'https:')
+        : null;
+      w.externalUrl = ext?.url;
+      if (ext?.title) this.titleWindow(w, ext.title);
+      if (existing) {
+        for (const [mapId, m] of this.subMaps) {
+          if (m.parent === w.id) {
+            if (this.submapPress?.mapId === mapId) this.cancelSubmapPress();
+            m.canvas.remove();
+            this.subMaps.delete(mapId);
+            this.subMapBg.delete(mapId);
+            this.subGlides.delete(mapId);
+            this.subHitFrames.delete(mapId);
+            this.subHover.delete(mapId);
+          }
+        }
+      }
+      if (this.popOutWindow(w.id, { standalone: true })) {
+        this.syncPopOutControls(w);
+        if (!wasShown && props.focus === undefined) {
+          w.wantFocus = true;
+          this.focusWindowIfRequested(w);
+        }
+        return;
+      }
     }
     this.setWindowHtml(w, html);
     this.show(w, visible);
@@ -937,8 +979,83 @@ export abstract class InGameShellController {
     return false;
   }
 
+  protected shouldPrewarmStandalonePopouts(): boolean {
+    return true;
+  }
+
   protected getNativePopoutBridge(): NativePopoutBridge | null {
     return null;
+  }
+
+  private lastPopoutHiddenAt = 0;
+
+  private nextPopoutHiddenAt(): number {
+    const now = Date.now();
+    this.lastPopoutHiddenAt = now > this.lastPopoutHiddenAt ? now : this.lastPopoutHiddenAt + 1;
+    return this.lastPopoutHiddenAt;
+  }
+
+  private showHiddenPopOut(w: GameWindow): void {
+    if (!w.popout || w.popout.closed || w.popout.visible) return;
+    const pref = this.floating.getPreferredBounds(w.id);
+    const contentW = pref ? Math.max(1, Math.round(pref.width - (w.chrome?.width ?? 0))) : undefined;
+    const contentH = pref ? Math.max(1, Math.round(pref.height - (w.chrome?.height ?? 0))) : undefined;
+    const headerH = w.selfManaged ? 0 : POPOUT_HEADER_HEIGHT;
+    const cascadeIndex = this.standaloneWindowCascadeIndex(w);
+    const geom = computeStandalonePopOutGeometry(
+      this.win,
+      { width: contentW, height: contentH },
+      headerH,
+      cascadeIndex,
+    );
+    const omitPos = shouldOmitAutoPopOutCoords(this.win);
+    w.popoutHiddenAt = undefined;
+    const st = this.frameOutput.get(w.popout.frame);
+    if (st) st.popoutVisibleSeen = true;
+    w.popout.setVisible(true, {
+      width: geom.width,
+      height: Math.max(1, geom.height - headerH),
+      ...(omitPos ? {} : { x: geom.left, y: geom.top }),
+      cascadeIndex,
+      focus: true,
+    });
+  }
+
+  private evictExcessHiddenPopOuts(keepWindow?: GameWindow): void {
+    const hiddenKept: GameWindow[] = [];
+    for (const candidate of this.windows.values()) {
+      if (candidate.selfManaged && candidate.popout && !candidate.popout.closed &&
+          candidate.popout.isNativeManaged && !candidate.popout.visible) {
+        hiddenKept.push(candidate);
+      }
+    }
+    if (hiddenKept.length <= MAX_HIDDEN_KEPT_POPOUTS) return;
+    hiddenKept.sort((a, b) => {
+      if (a === keepWindow) return 1;
+      if (b === keepWindow) return -1;
+      return (a.popoutHiddenAt ?? 0) - (b.popoutHiddenAt ?? 0);
+    });
+    const toEvict = hiddenKept.length - MAX_HIDDEN_KEPT_POPOUTS;
+    for (let i = 0; i < toEvict; i++) {
+      const victim = hiddenKept[i];
+      const popout = victim.popout;
+      if (!popout) continue;
+      const popState = this.frameOutput.get(popout.frame);
+      if (popState?.commitRaf !== undefined && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(popState.commitRaf);
+      }
+      this.panelKeys.release(popState);
+      this.releaseFrameWalk(popout.frame);
+      this.frameOutput.delete(popout.frame);
+      victim.popout = undefined;
+      victim.popoutHiddenAt = undefined;
+      victim.box.classList.remove('win-popped-out');
+      victim.box.classList.add('win-hidden');
+      this.floating.setVisible(victim.id, false);
+      this.updateWindowInput(victim, false);
+      this.syncSubMaps(victim);
+      popout.closeFromHost();
+    }
   }
 
   protected standaloneWindowCascadeIndex(exclude?: GameWindow): number {
@@ -1003,22 +1120,7 @@ export abstract class InGameShellController {
     if (!w || !this.canPopOut(w)) return false;
     if (w.popout && !w.popout.closed) {
       if (!w.popout.visible) {
-        const pref = this.floating.getPreferredBounds(w.id);
-        const contentW = pref ? Math.max(1, Math.round(pref.width - (w.chrome?.width ?? 0))) : undefined;
-        const contentH = pref ? Math.max(1, Math.round(pref.height - (w.chrome?.height ?? 0))) : undefined;
-        const geom = computeStandalonePopOutGeometry(
-          this.win,
-          { width: contentW, height: contentH },
-          w.selfManaged ? 0 : 28,
-          this.standaloneWindowCascadeIndex(w),
-        );
-        w.popout.setVisible(true, {
-          width: geom.width,
-          height: Math.max(1, geom.height - (w.selfManaged ? 0 : 28)),
-          x: geom.left,
-          y: geom.top,
-          focus: true,
-        });
+        this.showHiddenPopOut(w);
       } else {
         w.popout.focus();
       }
@@ -1071,6 +1173,8 @@ export abstract class InGameShellController {
           frameless: !!w.selfManaged,
           cascadeIndex: this.standaloneWindowCascadeIndex(w),
           initialVisible: true,
+          canClose: w.canClose,
+          canResize: w.canResize,
         })
       : openPopOutWindow(baseOptions);
     if (!session) {
@@ -1100,6 +1204,7 @@ export abstract class InGameShellController {
     w.frame = placeholder;
 
     w.popout = session;
+    w.popoutHiddenAt = undefined;
     w.box.classList.add('win-popped-out');
     w.box.inert = true;
     w.frame.inert = true;
@@ -1214,6 +1319,7 @@ export abstract class InGameShellController {
     this.releaseFrameWalk(popoutFrame);
     this.frameOutput.delete(popoutFrame);
     w.popout = undefined;
+    w.popoutHiddenAt = undefined;
     w.box.classList.remove('win-popped-out', 'win-hidden');
     w.box.style.display = '';
     this.floating.setVisible(w.id, true);
@@ -1239,13 +1345,21 @@ export abstract class InGameShellController {
 
   private handlePopOutUserClosed(w: GameWindow, popoutFrame: HTMLIFrameElement): void {
     if (this.windows.get(w.id) !== w) return;
-    // In native standalone mode, keep reusable TGUI (`selfManaged` / `keep`) windows
-    // attached to their hidden OS slot so subsequent opens avoid reloading TGUI assets.
-    if (w.popout && !w.popout.closed && w.popout.isNativeManaged && this.useStandaloneGameWindows() && (w.selfManaged || w.keep)) {
+    // In native standalone mode, keep reusable TGUI (`selfManaged`) windows attached
+    // to their hidden OS slot (LRU-capped at MAX_HIDDEN_KEPT_POPOUTS) so subsequent
+    // opens avoid reloading TGUI assets. Generic frameless browse() windows release
+    // their OS slot back to the pool immediately.
+    if (w.popout && !w.popout.closed && w.popout.isNativeManaged && this.useStandaloneGameWindows() && w.selfManaged) {
       const prevState = this.frameOutput.get(popoutFrame);
       this.panelKeys.release(prevState);
       this.releaseFrameWalk(popoutFrame);
+      if (prevState) prevState.popoutVisibleSeen = false;
       w.popout.setVisible(false);
+      w.popoutHiddenAt = this.nextPopoutHiddenAt();
+      this.controlVisible.set(w.id, false);
+      if (this.host.native) {
+        this.send({ t: 'winset_sync', control: w.id, params: 'is-visible=false' });
+      }
       if (w.onClose) this.send({ t: 'command', text: w.onClose });
       if (w.id.startsWith('tgui-window-') || w.replayBuffer?.isTgui) {
         this.send({
@@ -1257,6 +1371,7 @@ export abstract class InGameShellController {
       if (w.replayBuffer) {
         w.replayBuffer.record({ func: 'update', text: '{"type":"close"}', single: true });
       }
+      this.evictExcessHiddenPopOuts(w);
       this.syncSubMaps(w);
       this.updateCenterWindowsButton();
       this.updateFramelessActions();
@@ -1272,6 +1387,7 @@ export abstract class InGameShellController {
     this.frameOutput.delete(popoutFrame);
     const oldPopout = w.popout;
     w.popout = undefined;
+    w.popoutHiddenAt = undefined;
     w.box.classList.remove('win-popped-out');
     this.syncSubMaps(w);
     if (oldPopout && !oldPopout.closed) {
@@ -1318,13 +1434,18 @@ export abstract class InGameShellController {
           this.releaseFrameWalk(popout.frame);
           this.frameOutput.delete(popout.frame);
           w.popout = undefined;
+          w.popoutHiddenAt = undefined;
           w.box.classList.remove('win-popped-out');
+          w.box.classList.add('win-hidden');
+          w.box.style.display = w.keep ? '' : 'none';
+          this.floating.setVisible(w.id, false);
           this.syncSubMaps(w);
           popout.closeFromHost();
           if (w.keep && w.lastHtml !== undefined) {
             const replay = w.replayBuffer ? w.replayBuffer.snapshot() : [];
             this.reloadInPageFrameFromCache(w, prevState?.gen ?? 0, replay);
           }
+          this.updateWindowInput(w, false);
         }
       }
       this.syncPopOutControls(w);
@@ -1342,7 +1463,7 @@ export abstract class InGameShellController {
       }
     }
     const bridge = this.getNativePopoutBridge();
-    if (bridge && this.useStandaloneGameWindows()) {
+    if (bridge && this.useStandaloneGameWindows() && this.shouldPrewarmStandalonePopouts()) {
       this.nativePopoutPool.prewarm(this.win, bridge);
     }
     this.updateCenterWindowsButton();
@@ -1354,6 +1475,7 @@ export abstract class InGameShellController {
       if (w.popout) {
         const popout = w.popout;
         w.popout = undefined;
+        w.popoutHiddenAt = undefined;
         const st = this.frameOutput.get(popout.frame);
         if (st?.commitRaf !== undefined && typeof cancelAnimationFrame === 'function') {
           cancelAnimationFrame(st.commitRaf);
@@ -1388,6 +1510,17 @@ export abstract class InGameShellController {
       this.panelKeys.release(prev);
       this.releaseFrameWalk(oldPopFrame);
       this.frameOutput.delete(oldPopFrame);
+      for (const [mapId, m] of this.subMaps) {
+        if (m.parent === w.id) {
+          if (this.submapPress?.mapId === mapId) this.cancelSubmapPress();
+          m.canvas.remove();
+          this.subMaps.delete(mapId);
+          this.subMapBg.delete(mapId);
+          this.subGlides.delete(mapId);
+          this.subHitFrames.delete(mapId);
+          this.subHover.delete(mapId);
+        }
+      }
       const gen = (prev?.gen ?? 0) + 1;
       const state: FrameState = {
         gen,
@@ -1683,6 +1816,7 @@ export abstract class InGameShellController {
           w.restoreButton?.remove();
           w.restoreButton = undefined;
         }
+        this.syncSubMaps(w);
         this.updateCenterWindowsButton();
       },
     });
@@ -1896,22 +2030,7 @@ export abstract class InGameShellController {
     if (w.popout && !w.popout.closed) {
       if (visible) {
         if (!w.popout.visible) {
-          const pref = this.floating.getPreferredBounds(w.id);
-          const contentW = pref ? Math.max(1, Math.round(pref.width - (w.chrome?.width ?? 0))) : undefined;
-          const contentH = pref ? Math.max(1, Math.round(pref.height - (w.chrome?.height ?? 0))) : undefined;
-          const geom = computeStandalonePopOutGeometry(
-            this.win,
-            { width: contentW, height: contentH },
-            w.selfManaged ? 0 : 28,
-            this.standaloneWindowCascadeIndex(w),
-          );
-          w.popout.setVisible(true, {
-            width: geom.width,
-            height: Math.max(1, geom.height - (w.selfManaged ? 0 : 28)),
-            x: geom.left,
-            y: geom.top,
-            focus: true,
-          });
+          this.showHiddenPopOut(w);
         }
         w.box.classList.add('win-popped-out');
         w.box.inert = true;
@@ -1924,11 +2043,14 @@ export abstract class InGameShellController {
         this.updateCenterWindowsButton();
         return;
       }
-      if (w.popout.isNativeManaged && w.keep && this.useStandaloneGameWindows()) {
+      if (w.popout.isNativeManaged && w.selfManaged && this.useStandaloneGameWindows()) {
         const prevState = this.frameOutput.get(w.popout.frame);
         this.panelKeys.release(prevState);
         this.releaseFrameWalk(w.popout.frame);
+        if (prevState) prevState.popoutVisibleSeen = false;
         w.popout.setVisible(false);
+        w.popoutHiddenAt = this.nextPopoutHiddenAt();
+        this.evictExcessHiddenPopOuts(w);
         this.syncSubMaps(w);
         this.updateCenterWindowsButton();
         return;
@@ -1942,6 +2064,7 @@ export abstract class InGameShellController {
       this.releaseFrameWalk(popout.frame);
       this.frameOutput.delete(popout.frame);
       w.popout = undefined;
+      w.popoutHiddenAt = undefined;
       w.box.classList.remove('win-popped-out');
       this.syncSubMaps(w);
       popout.closeFromHost();
@@ -1956,6 +2079,10 @@ export abstract class InGameShellController {
       if (this.popOutWindow(w.id, { standalone: true })) {
         return;
       }
+    } else if (visible && (w.lastHtml !== undefined || w.externalUrl !== undefined) &&
+        !this.frameOutput.has(w.frame) && !w.frame.hasAttribute('srcdoc') && !w.frame.hasAttribute('src')) {
+      const replay = w.replayBuffer ? w.replayBuffer.snapshot() : [];
+      this.reloadInPageFrameFromCache(w, 0, replay);
     }
     if (!visible && this.activeIframeDrag?.windowId === w.id) this.activeIframeDrag.stop(true);
     w.box.classList.toggle('win-utility', !!w.utility);
@@ -2104,13 +2231,25 @@ export abstract class InGameShellController {
   protected browserBox(w: GameWindow) {
     if (w.popout && !w.popout.closed) {
       const b = w.popout.getBounds();
+      const popAvailW = w.popout.popup.screen?.availWidth ?? 0;
+      const hostAvailW = this.win.screen?.availWidth ?? 0;
+      const vw = Math.max(
+        b.width,
+        Math.round((popAvailW > 0 ? popAvailW : 0) || (hostAvailW > 0 ? hostAvailW : 0) || 1920),
+      );
+      const popAvailH = w.popout.popup.screen?.availHeight ?? 0;
+      const hostAvailH = this.win.screen?.availHeight ?? 0;
+      const vh = Math.max(
+        b.height,
+        Math.round((popAvailH > 0 ? popAvailH : 0) || (hostAvailH > 0 ? hostAvailH : 0) || 1080),
+      );
       return {
         x: 0,
         y: 0,
         width: b.width,
         height: b.height,
-        vw: b.width,
-        vh: b.height,
+        vw,
+        vh,
         top: 0,
         requestedWidth: b.width,
         requestedHeight: b.height,
@@ -2286,11 +2425,15 @@ export abstract class InGameShellController {
       this.setWindowTitlebar(w, skinFlag(p.titlebar, false), props);
     }
     if (p['can-resize'] !== undefined || p.can_resize !== undefined) {
-      this.floating.setCanResize(w.id, this.isMapOnlyWindow(w) ? true : options.canResize);
+      const canResize = this.isMapOnlyWindow(w) ? true : options.canResize;
+      w.canResize = canResize;
+      this.floating.setCanResize(w.id, canResize);
+      if (w.popout && !w.popout.closed) w.popout.setWindowFlags({ canResize });
     }
     if (p['can-close'] !== undefined) {
       w.canClose = options.canClose;
       if (w.closeButton) w.closeButton.hidden = !options.canClose;
+      if (w.popout && !w.popout.closed) w.popout.setWindowFlags({ canClose: options.canClose });
     }
     if (p['can-minimize'] !== undefined) {
       if (w.minimizeButton) w.minimizeButton.hidden = !options.canMinimize;
@@ -2628,7 +2771,8 @@ export abstract class InGameShellController {
         if (!wantVisible && !state.popoutVisibleSeen) {
           // TGUI <Window> calls Byond.winset(windowId, { 'is-visible': false }) in its
           // initial mount useLayoutEffect before recallWindowGeometry() shows the window.
-          // Do not tear down the freshly opened OS pop-out window on that pre-layout hide.
+          // Suppress only the very first pre-layout hide right after initial loadDocument.
+          state.popoutVisibleSeen = true;
           delete props['is-visible'];
           if (!Object.keys(props).length) return;
         } else if (wantVisible) {
@@ -2663,6 +2807,7 @@ export abstract class InGameShellController {
       if (w.popout) {
         const popout = w.popout;
         w.popout = undefined;
+        w.popoutHiddenAt = undefined;
         const popState = this.frameOutput.get(popout.frame);
         if (popState?.commitRaf !== undefined && typeof cancelAnimationFrame === 'function') {
           cancelAnimationFrame(popState.commitRaf);
@@ -2749,8 +2894,8 @@ export abstract class InGameShellController {
       const height = Math.max(1, cssH);
       if (m.canvas.width !== width) { m.canvas.width = width; resized = true; }
       if (m.canvas.height !== height) { m.canvas.height = height; resized = true; }
-      const popoutHidden = !!popout && !popout.visible;
-      m.canvas.hidden = !!m.hidden || popoutHidden || cssW <= 0 || cssH <= 0;
+      const hostHidden = popout ? !popout.visible : !this.shown(w);
+      m.canvas.hidden = !!m.hidden || hostHidden || cssW <= 0 || cssH <= 0;
     }
     if (resized) this.scheduleSubmapDraw();
   }
@@ -3932,14 +4077,24 @@ export abstract class InGameShellController {
   }
 
   protected upgradeWindowToOverlay(w: GameWindow, control: MapControl): void {
+    let wasPoppedOut = false;
+    let prevPopGen = 0;
     if (w.popout) {
+      wasPoppedOut = true;
       const popout = w.popout;
       w.popout = undefined;
-      this.panelKeys.release(this.frameOutput.get(popout.frame));
+      w.popoutHiddenAt = undefined;
+      const popState = this.frameOutput.get(popout.frame);
+      prevPopGen = popState?.gen ?? 0;
+      if (popState?.commitRaf !== undefined && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(popState.commitRaf);
+      }
+      this.panelKeys.release(popState);
       this.releaseFrameWalk(popout.frame);
       this.frameOutput.delete(popout.frame);
-      popout.closeFromHost();
       w.box.classList.remove('win-popped-out');
+      this.syncSubMaps(w);
+      popout.closeFromHost();
     }
     w.popOutPill?.remove();
     w.popOutPill = undefined;
@@ -3952,6 +4107,7 @@ export abstract class InGameShellController {
     w.restoreButton = undefined;
     w.box.querySelector('.win-bar')?.remove();
     w.box.className = 'overlay';
+    w.box.classList.remove('win-popped-out');
     w.box.style.display = '';
     w.frame.style.width = '';
     w.frame.style.height = '';
@@ -3960,13 +4116,21 @@ export abstract class InGameShellController {
     w.keep = true;
     this.overlaysEl.append(w.box);
     this.layoutOverlays();
+    if (wasPoppedOut && (w.lastHtml !== undefined || w.externalUrl !== undefined)) {
+      const replayQueue = w.replayBuffer ? w.replayBuffer.snapshot() : [];
+      this.reloadInPageFrameFromCache(w, prevPopGen, replayQueue);
+    }
     this.show(w, this.visibleControl(w.id) ?? control.visible);
+    this.syncSubMaps(w);
   }
 
   protected isMapOnlyWindow(w: GameWindow): boolean {
-    if (!this.host.native) return !this.frameOutput.has(w.frame) && [...this.subMaps.values()].some(m => m.parent === w.id);
-    return !w.docked && !w.overlay && !this.frameOutput.has(w.frame) &&
-      !w.frame.hasAttribute('srcdoc') && !w.frame.hasAttribute('src');
+    if (w.popout && !w.popout.closed) return false;
+    if (w.lastHtml !== undefined || w.externalUrl !== undefined) return false;
+    const active = this.activeFrame(w);
+    if (!this.host.native) return !this.frameOutput.has(active) && [...this.subMaps.values()].some(m => m.parent === w.id);
+    return !w.docked && !w.overlay && !this.frameOutput.has(active) &&
+      !active.hasAttribute('srcdoc') && !active.hasAttribute('src');
   }
 
   renderVerbs(list: string[]): void {

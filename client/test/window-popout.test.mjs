@@ -5,6 +5,9 @@ import vm from 'node:vm';
 import { JSDOM, VirtualConsole } from 'jsdom';
 import { isDragZonePayload, prepareDocument } from '../dist/browse.js';
 import {
+  MAX_HIDDEN_KEPT_POPOUTS,
+  MAX_NATIVE_POPOUT_POOL,
+  NativePopoutPool,
   POPOUT_HEADER_HEIGHT,
   WindowOutputReplayBuffer,
   canPopOutWindow,
@@ -1023,4 +1026,689 @@ test('BYOND-style default standalone owned windows: auto-open frameless TGUI, hi
   assert.ok(paper2.popout && paper2.popout.isNativeManaged && paper2.popout.visible);
   assert.equal(paper2.popOutButton.hidden, true);
   assert.ok(document.body);
+});
+
+test('P0 #1 & #2: popped-out browserBox uses OS screen availWidth/availHeight (never crushes vw/vh to popup size) and isMapOnlyWindow returns false', (t) => {
+  const { window, shell } = installNativeShellDom(t);
+  shell.handleHostMessage({ t: 'native_settings_state', standaloneGameWindows: true });
+
+  const opened = [];
+  window.open = () => {
+    const mock = createMockPopupDom(window, 420, 320);
+    Object.defineProperty(mock.popWin, 'screen', {
+      value: { availWidth: 2560, availHeight: 1440 },
+      configurable: true,
+    });
+    opened.push(mock);
+    return mock.popWin;
+  };
+
+  shell.handleHostMessage({
+    t: 'browse',
+    options: 'window=tgui-window-big;file=tgui.html;titlebar=0;size=420x320',
+    html: '<html><head></head><body><div id="tgui-root"></div></body></html>',
+  });
+  shell.handleHostMessage({ t: 'winset', control: 'tgui-window-big', params: 'is-visible=true;title=Large Panel' });
+
+  const w = shell.windows.get('tgui-window-big');
+  assert.ok(w && w.popout && !w.popout.closed);
+
+  // P0 #2: Even though w.frame is a blank placeholder without srcdoc/src, isMapOnlyWindow must be false!
+  assert.equal(w.frame.hasAttribute('srcdoc'), false);
+  assert.equal(shell.isMapOnlyWindow(w), false);
+  assert.equal(shell.canPopOut(w), true);
+
+  // P0 #1: browserBox reports popup screen's 2560x1440 as vw/vh, NOT 420x320!
+  const box1 = shell.browserBox(w);
+  assert.equal(box1.width, 420);
+  assert.equal(box1.height, 320);
+  assert.equal(box1.vw, 2560);
+  assert.equal(box1.vh, 1440);
+
+  // Fallback to host window.screen when popup screen reports 0x0.
+  Object.defineProperty(opened[0].popWin, 'screen', { value: { availWidth: 0, availHeight: 0 }, configurable: true });
+  Object.defineProperty(window, 'screen', { value: { availWidth: 3440, availHeight: 1400 }, configurable: true });
+  const box2 = shell.browserBox(w);
+  assert.equal(box2.vw, 3440);
+  assert.equal(box2.vh, 1400);
+
+  // Fallback to 1920x1080 when both screens report 0x0, and clamp >= b.width / b.height!
+  Object.defineProperty(window, 'screen', { value: { availWidth: 0, availHeight: 0 }, configurable: true });
+  const box3 = shell.browserBox(w);
+  assert.equal(box3.vw, 1920);
+  assert.equal(box3.vh, 1080);
+
+  opened[0].popWin.innerWidth = 2200;
+  opened[0].popWin.innerHeight = 1200;
+  const box4 = shell.browserBox(w);
+  assert.equal(box4.vw, 2200);
+  assert.equal(box4.vh, 1200);
+});
+
+test('P0 #3: canPopOutWindow strips dot prefixes for protected panels and upgradeWindowToOverlay reloads popped-out content cleanly', (t) => {
+  // Dot-prefixed and bare protected windows must never pop out.
+  for (const blocked of [
+    'tgui_say', 'mainwindow.tgui_say', 'mapwindow.TGUI_SAY',
+    'tooltip', 'mapwindow.tooltip',
+    'asset_cache_browser', 'mainwindow.asset_cache_browser',
+    'escape_menu', 'mapwindow.escape_menu',
+    'title_browser', 'mapwindow.title_browser',
+    'nova_title_browser', 'mapwindow.nova_title_browser',
+    'commandbar_spy', 'mainwindow.commandbar_spy',
+  ]) {
+    assert.equal(canPopOutWindow({ id: blocked, hasHtml: true }), false, `${blocked} must be rejected`);
+  }
+  assert.equal(canPopOutWindow({ id: 'custom.tgui-window-1', hasHtml: true }), true);
+
+  // upgradeWindowToOverlay on an actively popped-out window closes popup, removes win-popped-out,
+  // reloads w.frame from cache with replay queue, and restores submap canvas!
+  const { window, document, shell } = installNativeShellDom(t);
+  shell.handleHostMessage({ t: 'native_settings_state', standaloneGameWindows: true });
+  const opened = [];
+  window.open = () => {
+    const mock = createMockPopupDom(window, 600, 480);
+    opened.push(mock);
+    return mock.popWin;
+  };
+
+  shell.handleHostMessage({
+    t: 'browse',
+    options: 'window=custom_overlay_panel;title=Title Screen;size=600x480',
+    html: '<html><body><h1>Welcome Aboard</h1></body></html>',
+  });
+  shell.handleHostMessage({
+    t: 'winset',
+    control: 'overlay_cam',
+    params: 'parent=custom_overlay_panel;type=map;pos=10,10;size=200x200;is-visible=true',
+  });
+  const w = shell.windows.get('custom_overlay_panel');
+  const sub = shell.subMaps.get('overlay_cam');
+  assert.ok(w && w.popout && !w.popout.closed);
+  assert.equal(sub.canvas.parentElement, w.popout.container);
+
+  // Skin arrives classifying custom_overlay_panel as a map overlay -> upgradeWindowToOverlay!
+  shell.upgradeWindowToOverlay(w, {
+    id: 'custom_overlay_panel',
+    pos: [0, 0],
+    size: [1280, 720],
+    anchor1: [0, 0],
+    anchor2: [100, 100],
+    design: [1280, 720],
+    visible: true,
+    transparent: false,
+  });
+
+  assert.equal(w.popout, undefined);
+  assert.equal(w.box.classList.contains('win-popped-out'), false);
+  assert.equal(w.box.classList.contains('overlay'), true);
+  assert.equal(w.box.parentElement, document.getElementById('overlays'));
+  assert.match(w.frame.srcdoc, /Welcome Aboard/, 'upgraded overlay must reload cached HTML into in-page frame');
+  assert.equal(sub.canvas.parentElement, w.box, 'submap canvas must be restored to overlay box');
+  assert.equal(sub.canvas.ownerDocument, document);
+});
+
+test('P0 (Perf): hidden kept standalone TGUI windows are LRU-capped at MAX_HIDDEN_KEPT_POPOUTS=2, generic frameless browse() releases immediately, and MAX_NATIVE_POPOUT_POOL=2', (t) => {
+  assert.equal(MAX_HIDDEN_KEPT_POPOUTS, 2);
+  assert.equal(MAX_NATIVE_POPOUT_POOL, 2);
+
+  const { window, shell, sent } = installNativeShellDom(t);
+  shell.handleHostMessage({ t: 'native_settings_state', standaloneGameWindows: true });
+
+  const opened = [];
+  window.open = (url) => {
+    const mock = createMockPopupDom(window, 500, 400);
+    opened.push({ url, mock });
+    return mock.popWin;
+  };
+
+  // Open 3 TGUI windows in standalone mode.
+  const enc = (obj) => encodeURIComponent(JSON.stringify(obj));
+  for (const idx of [1, 2, 3]) {
+    const id = `tgui-window-${idx}`;
+    shell.handleHostMessage({
+      t: 'browse',
+      options: `window=${id};file=tgui.html;titlebar=0;display=0;size=500x400`,
+      html: `<html><body>TGUI ${idx}</body></html>`,
+    });
+    shell.handleHostMessage({ t: 'output', control: `${id}:update`, text: enc({ type: 'asset/stylesheet', payload: `tgui-${idx}.css` }) });
+    shell.handleHostMessage({ t: 'winset', control: id, params: `is-visible=true;title=Panel ${idx}` });
+  }
+  assert.equal(opened.length, 3);
+  const w1 = shell.windows.get('tgui-window-1');
+  const w2 = shell.windows.get('tgui-window-2');
+  const w3 = shell.windows.get('tgui-window-3');
+
+  // Hide w1, then w2 -> both kept warm (<= 2).
+  shell.handleHostMessage({ t: 'winset', control: 'tgui-window-1', params: 'is-visible=false' });
+  shell.handleHostMessage({ t: 'winset', control: 'tgui-window-2', params: 'is-visible=false' });
+  assert.ok(w1.popout && !w1.popout.visible);
+  assert.ok(w2.popout && !w2.popout.visible);
+  assert.ok(typeof w1.popoutHiddenAt === 'number' && typeof w2.popoutHiddenAt === 'number');
+  assert.ok(w2.popoutHiddenAt > w1.popoutHiddenAt);
+
+  // Hide w3 -> exceeds MAX_HIDDEN_KEPT_POPOUTS (2) -> oldest hidden w1 is evicted!
+  shell.handleHostMessage({ t: 'winset', control: 'tgui-window-3', params: 'is-visible=false' });
+  assert.equal(w1.popout, undefined, 'oldest hidden TGUI popout must be LRU-evicted');
+  assert.equal(w1.popoutHiddenAt, undefined);
+  assert.equal(w1.box.classList.contains('win-popped-out'), false);
+  assert.equal(w1.box.classList.contains('win-hidden'), true);
+  assert.ok(w1.lastHtml && w1.replayBuffer, 'evicted window retains lastHtml & replayBuffer for clean reopen');
+  assert.ok(w2.popout && !w2.popout.visible, 'w2 remains warm');
+  assert.ok(w3.popout && !w3.popout.visible, 'w3 remains warm');
+
+  // Reopen evicted w1 -> reuses idle pool slot with ZERO new window.open() and replays cached assets!
+  shell.handleHostMessage({ t: 'output', control: 'tgui-window-1:update', text: enc({ type: 'update', payload: { data: { revived: true } } }) });
+  shell.handleHostMessage({ t: 'winset', control: 'tgui-window-1', params: 'is-visible=true;title=Panel 1 Revived' });
+  assert.equal(opened.length, 3, 'reopening evicted TGUI must reuse idle slot from pool');
+  assert.ok(w1.popout && w1.popout.visible);
+  const w1Mock = opened.find((o) => o.mock.popWin === w1.popout.popup).mock;
+  const w1State = shell.frameOutput.get(w1.popout.frame);
+  w1Mock.postedToFrame.length = 0;
+  w1Mock.emitFromFrame({ dmrunDocumentLoaded: w1State.gen });
+  const replayed = w1Mock.postedToFrame.filter((m) => m.msg.dmrunOutput).map((m) => decodeURIComponent(m.msg.dmrunOutput.text));
+  assert.ok(replayed.some((s) => s.includes('tgui-1.css')));
+  assert.ok(replayed.some((s) => s.includes('"revived":true')));
+
+  // Generic frameless browse() window (NOT selfManaged) must NOT keep warm OS slot on hide or user close!
+  shell.handleHostMessage({
+    t: 'browse',
+    options: 'window=frameless_note;titlebar=0;size=400x300',
+    html: '<html><body>Frameless note</body></html>',
+  });
+  const note = shell.windows.get('frameless_note');
+  assert.ok(note && note.popout && !note.selfManaged);
+  shell.handleHostMessage({ t: 'winset', control: 'frameless_note', params: 'is-visible=false' });
+  assert.equal(note.popout, undefined, 'hiding generic frameless browse() must release its OS slot immediately');
+
+  // Reopen frameless_note and close via native OS close -> also releases OS slot immediately.
+  shell.handleHostMessage({ t: 'winset', control: 'frameless_note', params: 'is-visible=true' });
+  assert.ok(note.popout);
+  const noteSlotId = note.popout.slotId;
+  shell.handleHostMessage({ t: 'native_popout_close_requested', slotId: noteSlotId });
+  assert.equal(note.popout, undefined, 'closing generic frameless browse() must release its OS slot immediately');
+
+  // Verify warm TGUI user close updates controlVisible and sends winset_sync is-visible=false,
+  // and after warm reopen a subsequent TGUI winset(is-visible=false) actually hides the window!
+  sent.length = 0;
+  const w1SlotId = w1.popout.slotId;
+  shell.handleHostMessage({ t: 'native_popout_close_requested', slotId: w1SlotId });
+  assert.equal(w1.popout.visible, false);
+  assert.equal(shell.controlVisible.get('tgui-window-1'), false);
+  assert.ok(sent.some((m) => m.t === 'winset_sync' && m.control === 'tgui-window-1' && m.params === 'is-visible=false'));
+
+  // Warm reopen sets popoutVisibleSeen=true -> TGUI calling is-visible=false hides cleanly!
+  shell.handleHostMessage({ t: 'winset', control: 'tgui-window-1', params: 'is-visible=true' });
+  assert.equal(w1.popout.visible, true);
+  w1Mock.emitFromFrame({ dmrunCall: 'byond://winset?id=tgui-window-1&is-visible=false', generation: w1State.gen });
+  assert.equal(w1.popout.visible, false, 'post-reopen TGUI is-visible=false must hide the warm popout');
+});
+
+test('P0 (Perf): NativeShell lazily instantiates LauncherApp only in launcher mode, skips JS prewarm on Windows, and does not hijack Alt+F4 from popouts', (t) => {
+  const { window, document, shell, sent } = installNativeShellDom(t);
+  const launcherRoot = document.getElementById('launcher-root');
+
+  // 1) In default ingame mode, LauncherApp is NOT instantiated and #launcher-root stays empty!
+  assert.equal(shell.launcher, null, 'ingame NativeShell must not eagerly instantiate LauncherApp');
+  assert.equal(launcherRoot.children.length, 0, '#launcher-root must stay empty in ingame mode');
+
+  // Host messages arriving in ingame mode are safely cached without throwing or creating LauncherApp.
+  shell.handleHostMessage({ t: 'window_state', maximized: true, fullscreen: false, frameless: true, platform: 'windows' });
+  shell.handleHostMessage({ t: 'native_settings_state', themeMode: 'light', developerMode: true, standaloneGameWindows: true });
+  shell.handleHostMessage({
+    t: 'updater_state',
+    status: 'available',
+    currentVersion: '0.9.0',
+    latestVersion: '0.9.2',
+    assetName: 'DMRun.exe',
+    totalBytes: 1024,
+  });
+  shell.handleHostMessage({
+    t: 'launcher_state',
+    version: '0.9.0',
+    initialTab: 'studio',
+    favorites: [{ name: 'Lazy Station', address: 'https://lazy.example', description: 'Cached', featured: true }],
+    recentAddresses: [],
+    directory: { loading: false, activeMirror: 'https://dmrun.org/api/v1/servers', error: null, servers: [], discoveredMirrors: [] },
+    probes: {},
+    sessions: {},
+    local: { dir: '', entries: [], error: null, runningDme: null },
+    studio: {
+      workspace: '',
+      remoteUrl: '',
+      remoteTokenSet: false,
+      detectedWorkspaces: [],
+      assetCounts: null,
+      engineAvailable: true,
+      enginePath: '/usr/bin/dmrun',
+      studioDistAvailable: true,
+      vscodeExtPath: null,
+      fleet: { remote: false, loading: false, error: null, instances: [] },
+    },
+  });
+  assert.equal(shell.launcher, null, 'receiving launcher/settings/window state in ingame mode must keep LauncherApp lazy');
+
+  // 2) On Windows, scheduleStandalonePopoutPrewarm & popOutAllVisibleStandalone must NOT call window.open() to prewarm!
+  let openCalls = 0;
+  window.open = () => {
+    openCalls++;
+    return createMockPopupDom(window, 600, 480).popWin;
+  };
+  shell.handleHostMessage({ t: 'native_session_connected' });
+  shell.handleHostMessage({ t: 'native_mode', mode: 'ingame' });
+  shell.popOutAllVisibleStandalone();
+  assert.equal(openCalls, 0, 'Windows must skip JS popout prewarm because Rust already prewarms WebView2');
+
+  // On Linux, popOutAllVisibleStandalone DOES prewarm 1 hidden idle slot!
+  shell.handleHostMessage({ t: 'window_state', maximized: true, fullscreen: false, frameless: true, platform: 'linux' });
+  shell.popOutAllVisibleStandalone();
+  assert.equal(openCalls, 1, 'Linux should prewarm 1 hidden slot via JS');
+  shell.handleHostMessage({ t: 'window_state', maximized: true, fullscreen: false, frameless: true, platform: 'windows' });
+
+  // 3) Alt+F4 forwarded from a popout must NOT hijack into Developer Inspector or emit map_key,
+  //    while Shift+F4 from a popout (and Alt+F4 from an in-page frame) still toggle Inspector!
+  Object.defineProperty(document, 'hidden', { value: false, configurable: true });
+  shell.handleHostMessage({
+    t: 'browse',
+    options: 'window=dev_panel;title=Dev Panel;size=400x300',
+    html: '<html><body>Dev</body></html>',
+  });
+  const devWin = shell.windows.get('dev_panel');
+  assert.ok(devWin && devWin.popout);
+  const devMock = (() => {
+    const frame = devWin.popout.frame;
+    return {
+      emit(data) {
+        devWin.popout.popup.dispatchEvent(new devWin.popout.popup.MessageEvent('message', {
+          data,
+          source: frame.contentWindow,
+        }));
+      },
+    };
+  })();
+  const devState = shell.frameOutput.get(devWin.popout.frame);
+  devMock.emit({ dmrunDocumentLoaded: devState.gen });
+  let inspectorToggles = 0;
+  const origToggleInspector = shell.toggleInspector.bind(shell);
+  shell.toggleInspector = () => { inspectorToggles++; origToggleInspector(); };
+  sent.length = 0;
+  devMock.emit({
+    dmrunHotkey: { kind: 'down', code: 'F4', key: 'F4', alt: true, ctrl: false, shift: false, repeat: false },
+    generation: devState.gen,
+  });
+  assert.equal(inspectorToggles, 0, 'Alt+F4 from popout must NOT hijack Developer Inspector');
+  assert.equal(sent.some((m) => m.t === 'map_key'), false, 'Alt+F4 from popout must NOT forward as map_key');
+
+  // Shift+F4 from popout in developerMode still toggles Inspector.
+  devMock.emit({
+    dmrunHotkey: { kind: 'down', code: 'F4', key: 'F4', alt: false, ctrl: false, shift: true, repeat: false },
+    generation: devState.gen,
+  });
+  assert.equal(inspectorToggles, 1);
+
+  // Alt+F4 from an in-page frame (tgui_say stays in-page) still toggles Inspector!
+  shell.handleHostMessage({
+    t: 'browse',
+    options: 'window=tgui_say;file=tgui.html;titlebar=0;size=240x40',
+    html: '<html><body>Say</body></html>',
+  });
+  shell.handleHostMessage({ t: 'winset', control: 'tgui_say', params: 'is-visible=true' });
+  const sayWin = shell.windows.get('tgui_say');
+  const sayState = shell.frameOutput.get(sayWin.frame);
+  window.dispatchEvent(new window.MessageEvent('message', {
+    data: { dmrunDocumentLoaded: sayState.gen },
+    source: sayWin.frame.contentWindow,
+  }));
+  window.dispatchEvent(new window.MessageEvent('message', {
+    data: {
+      dmrunHotkey: { kind: 'down', code: 'F4', key: 'F4', alt: true, ctrl: false, shift: false, repeat: false },
+      generation: sayState.gen,
+    },
+    source: sayWin.frame.contentWindow,
+  }));
+  assert.equal(inspectorToggles, 2, 'Alt+F4 from in-page frame keeps existing Inspector shortcut');
+
+  // 4) Switching to launcher mode lazily creates LauncherApp and replays all cached state!
+  shell.handleHostMessage({ t: 'native_mode', mode: 'launcher' });
+  assert.ok(shell.launcher !== null, 'switching to launcher mode must lazily instantiate LauncherApp');
+  assert.equal(shell.launcher.getTab(), 'studio', 'cached launcher_state must replay on lazy creation');
+  assert.equal(document.getElementById('dm-update-banner').hidden, false, 'cached updater_state must replay on lazy creation');
+});
+
+test('P0 (Flat Style) & P1: popout CSS/chrome, pointer capture, focus forwarding, reload key shield, window flags, submap cleanup, placement cascadeIndex, direct browse popout, dockBack hidden ghost prevention, and Alt+drag mousedown suppression', (t) => {
+  const { window, document, shell, sent } = installNativeShellDom(t);
+  shell.handleHostMessage({ t: 'native_settings_state', standaloneGameWindows: true });
+
+  // 1) Verify flat style CSS tokens, 34px header, valid font declarations, compact 4x4 ne grip, and no double native border.
+  assert.equal(POPOUT_HEADER_HEIGHT, 34);
+  const opened = [];
+  window.open = (url) => {
+    const mock = createMockPopupDom(window, 500, 420);
+    opened.push({ url, mock });
+    return mock.popWin;
+  };
+
+  // Direct browse() in standalone mode must NOT double-load srcdoc into hidden in-page w.frame!
+  shell.handleHostMessage({
+    t: 'browse',
+    options: 'window=direct_book;title=Direct Book;size=480x360',
+    html: '<html><body><p>Direct load</p></body></html>',
+  });
+  const book = shell.windows.get('direct_book');
+  assert.ok(book && book.popout && book.popout.isNativeManaged);
+  assert.equal(book.frame.hasAttribute('srcdoc'), false, 'direct standalone browse() must not double-load srcdoc into in-page frame');
+
+  const popDoc = opened[0].mock.popWin.document;
+  const styleText = popDoc.querySelector('style').textContent;
+  assert.doesNotMatch(styleText, /font:\s*[^;]*\binherit\b/, 'must not contain invalid CSS `font: ... inherit` shorthand');
+  assert.match(styleText, /--pop-bar:\s*#cbcbcb;/);
+  assert.match(styleText, /--pop-btn:\s*#f1f1f1;/);
+  assert.match(styleText, /--pop-btn-hover:\s*#e4e4e4;/);
+  assert.match(styleText, /--pop-bg:\s*#dedede;/);
+  assert.match(styleText, /--pop-line:\s*#b5b5b5;/);
+  assert.match(styleText, /height:\s*34px;/);
+  assert.match(styleText, /border-bottom:\s*0;/);
+  assert.match(styleText, /\.dmrun-popout-close\s*\{[^}]*width:\s*30px;[^}]*height:\s*26px;/);
+  assert.match(styleText, /\.dmrun-popout-close:focus-visible\s*\{/);
+  assert.doesNotMatch(styleText, /:root\[data-native-owned="1"\]\s*body\s*\{[^}]*border:/);
+  assert.match(styleText, /\.dmrun-popout-resize\[data-dir="ne"\]\s*\{[^}]*width:\s*4px;\s*height:\s*4px;/);
+
+  // 2) Titlebar pointer capture on drag + release on drag start.
+  const bar = popDoc.querySelector('.dmrun-popout-bar');
+  const captured = [];
+  const released = [];
+  bar.setPointerCapture = (pid) => captured.push(pid);
+  bar.releasePointerCapture = (pid) => released.push(pid);
+  sent.length = 0;
+  const downEv = new opened[0].mock.popWin.MouseEvent('pointerdown', { button: 0, clientX: 20, clientY: 10, bubbles: true });
+  Object.defineProperty(downEv, 'pointerId', { value: 7 });
+  bar.dispatchEvent(downEv);
+  assert.deepEqual(captured, [7]);
+  const moveEv = new opened[0].mock.popWin.MouseEvent('pointermove', { buttons: 1, clientX: 20, clientY: 30, bubbles: true });
+  Object.defineProperty(moveEv, 'pointerId', { value: 7 });
+  bar.dispatchEvent(moveEv);
+  assert.deepEqual(released, [7]);
+  assert.ok(sent.some((m) => m.t === 'native_action' && m.action === 'popout_window_drag'));
+
+  // 3) Popup focus forwards into iframe contentWindow (except when bar button is focused),
+  //    and bubble-phase keydown blocks F5 / Ctrl+R / Ctrl+W!
+  let frameFocusCount = 0;
+  book.popout.frame.contentWindow.focus = () => { frameFocusCount++; };
+  opened[0].mock.popWin.dispatchEvent(new opened[0].mock.popWin.Event('focus'));
+  assert.equal(frameFocusCount, 1);
+  const closeBtn = popDoc.querySelector('.dmrun-popout-close');
+  closeBtn.focus();
+  opened[0].mock.popWin.dispatchEvent(new opened[0].mock.popWin.Event('focus'));
+  assert.equal(frameFocusCount, 1, 'must not steal focus from focused bar button');
+
+  for (const init of [
+    { code: 'F5', key: 'F5' },
+    { code: 'KeyR', key: 'r', ctrlKey: true },
+    { code: 'KeyW', key: 'w', ctrlKey: true },
+  ]) {
+    const kev = new opened[0].mock.popWin.KeyboardEvent('keydown', { ...init, bubbles: true, cancelable: true });
+    opened[0].mock.popWin.dispatchEvent(kev);
+    assert.equal(kev.defaultPrevented, true, `${init.code} must be blocked in popout`);
+  }
+
+  // 4) winset can-close=0 & can-resize=0 toggle close button & resize grips via setWindowFlags!
+  shell.handleHostMessage({ t: 'winset', control: 'direct_book', params: 'can-close=0;can-resize=0' });
+  assert.equal(closeBtn.hidden, true);
+  const grips = Array.from(popDoc.querySelectorAll('.dmrun-popout-resize'));
+  assert.equal(grips.length, 8);
+  assert.ok(grips.every((g) => g.hidden === true));
+  shell.handleHostMessage({ t: 'winset', control: 'direct_book', params: 'can-close=1;can-resize=1' });
+  assert.equal(closeBtn.hidden, false);
+  assert.ok(grips.every((g) => g.hidden === false));
+
+  // 5) setWindowHtml while popped out clears old subMaps owned by w.id, and releaseSlot cleans leftover .submap!
+  shell.handleHostMessage({
+    t: 'winset',
+    control: 'book_submap',
+    params: 'parent=direct_book;type=map;pos=0,0;size=100x100;is-visible=true',
+  });
+  assert.ok(shell.subMaps.has('book_submap'));
+  shell.handleHostMessage({
+    t: 'browse',
+    options: 'window=direct_book;title=Direct Book v2;size=480x360',
+    html: '<html><body><p>Reloaded</p></body></html>',
+  });
+  assert.equal(shell.subMaps.has('book_submap'), false, 'setWindowHtml on popped-out window must clear old subMaps');
+
+  // Inject stray .submap element into stage and verify releaseSlot removes it on close!
+  const stray = popDoc.createElement('canvas');
+  stray.className = 'submap';
+  popDoc.querySelector('.dmrun-popout-stage').append(stray);
+  shell.handleHostMessage({ t: 'browse', options: 'window=direct_book', html: '' });
+  assert.equal(popDoc.querySelector('.dmrun-popout-stage .submap'), null, 'releaseSlot must clean leftover .submap elements');
+
+  // 6) dockBackAllPopOuts must keep hidden warm TGUI windows hidden (win-hidden + inert), never ghost boxes!
+  shell.handleHostMessage({
+    t: 'browse',
+    options: 'window=tgui-window-ghost;file=tgui.html;titlebar=0;display=0;size=420x320',
+    html: '<html><body>Ghost check</body></html>',
+  });
+  shell.handleHostMessage({ t: 'winset', control: 'tgui-window-ghost', params: 'is-visible=true' });
+  shell.handleHostMessage({ t: 'winset', control: 'tgui-window-ghost', params: 'is-visible=false' });
+  const ghostWin = shell.windows.get('tgui-window-ghost');
+  assert.ok(ghostWin.popout && !ghostWin.popout.visible);
+  shell.dockBackAllPopOuts();
+  assert.equal(ghostWin.popout, undefined);
+  assert.equal(ghostWin.box.classList.contains('win-hidden'), true, 'dockBackAllPopOuts must add win-hidden on hidden warm popouts');
+  assert.equal(shell.shown(ghostWin), false);
+
+  // 7) syncSubMaps hides submap canvas when in-page window is hidden OR minimized!
+  shell.handleHostMessage({ t: 'native_settings_state', standaloneGameWindows: false });
+  shell.handleHostMessage({
+    t: 'browse',
+    options: 'window=inpage_cam;title=Inpage Cam;size=320x240',
+    html: '<html><body>Cam</body></html>',
+  });
+  shell.handleHostMessage({
+    t: 'winset',
+    control: 'inpage_cam_map',
+    params: 'parent=inpage_cam;type=map;pos=0,0;size=200x200;is-visible=true',
+  });
+  const camWin = shell.windows.get('inpage_cam');
+  const camSub = shell.subMaps.get('inpage_cam_map');
+  assert.equal(camSub.canvas.hidden, false);
+  shell.floating.minimize('inpage_cam');
+  assert.equal(camSub.canvas.hidden, true, 'minimized in-page window must hide submap canvas to stop 60Hz draws');
+  shell.floating.restore('inpage_cam');
+  assert.equal(camSub.canvas.hidden, false);
+  shell.show(camWin, false);
+  assert.equal(camSub.canvas.hidden, true, 'hidden in-page window must hide submap canvas');
+
+  // 8) NativePopoutPool placement: passes cascadeIndex and omits x/y on Windows or screenX=0,screenY=0,
+  //    preserves x/y when preferredPosition is explicitly supplied!
+  const poolActions = [];
+  const pool = new NativePopoutPool();
+  const fakeBridge = { token: 'tok', sendAction: (action, payload) => poolActions.push({ action, payload }) };
+  Object.defineProperty(window, 'screenX', { value: 200, writable: true, configurable: true });
+  Object.defineProperty(window, 'screenY', { value: 150, writable: true, configurable: true });
+  document.body.dataset.windowPlatform = 'windows';
+  const sWin = pool.acquire({
+    hostWin: window,
+    id: 'w_win',
+    title: 'Win',
+    bridge: fakeBridge,
+    frameless: true,
+    cascadeIndex: 2,
+    labels: { dockBack: 'Dock', contentLabel: (x) => x },
+    onFrameMessage() {},
+    onResize() {},
+    onDockBack() {},
+    onUserClosed() {},
+  });
+  const showWin = poolActions.find((a) => a.action === 'popout_window_show');
+  assert.equal(showWin.payload.cascadeIndex, 2);
+  assert.equal(showWin.payload.x, undefined, 'Windows auto-placement must omit x');
+  assert.equal(showWin.payload.y, undefined, 'Windows auto-placement must omit y');
+  sWin.closeFromHost();
+
+  poolActions.length = 0;
+  const sExplicit = pool.acquire({
+    hostWin: window,
+    id: 'w_exp',
+    title: 'Explicit',
+    bridge: fakeBridge,
+    frameless: true,
+    preferredPosition: { x: 320, y: 180 },
+    cascadeIndex: 3,
+    labels: { dockBack: 'Dock', contentLabel: (x) => x },
+    onFrameMessage() {},
+    onResize() {},
+    onDockBack() {},
+    onUserClosed() {},
+  });
+  const showExp = poolActions.find((a) => a.action === 'popout_window_show');
+  assert.equal(showExp.payload.x, 320);
+  assert.equal(showExp.payload.y, 180);
+  assert.equal(showExp.payload.cascadeIndex, undefined);
+  sExplicit.closeFromHost();
+
+  poolActions.length = 0;
+  document.body.dataset.windowPlatform = 'linux';
+  const sLinux = pool.acquire({
+    hostWin: window,
+    id: 'w_lin',
+    title: 'Linux',
+    bridge: fakeBridge,
+    frameless: true,
+    cascadeIndex: 1,
+    labels: { dockBack: 'Dock', contentLabel: (x) => x },
+    onFrameMessage() {},
+    onResize() {},
+    onDockBack() {},
+    onUserClosed() {},
+  });
+  const showLin = poolActions.find((a) => a.action === 'popout_window_show');
+  assert.equal(showLin.payload.cascadeIndex, 1);
+  assert.equal(typeof showLin.payload.x, 'number');
+  assert.equal(typeof showLin.payload.y, 'number');
+  sLinux.closeFromHost();
+
+  // Linux Wayland (screenX === 0 && screenY === 0) also omits x/y while passing cascadeIndex.
+  poolActions.length = 0;
+  Object.defineProperty(window, 'screenX', { value: 0, writable: true, configurable: true });
+  Object.defineProperty(window, 'screenY', { value: 0, writable: true, configurable: true });
+  const sWayland = pool.acquire({
+    hostWin: window,
+    id: 'w_wayland',
+    title: 'Wayland',
+    bridge: fakeBridge,
+    frameless: true,
+    cascadeIndex: 4,
+    labels: { dockBack: 'Dock', contentLabel: (x) => x },
+    onFrameMessage() {},
+    onResize() {},
+    onDockBack() {},
+    onUserClosed() {},
+  });
+  const showWayland = poolActions.find((a) => a.action === 'popout_window_show');
+  assert.equal(showWayland.payload.cascadeIndex, 4);
+  assert.equal(showWayland.payload.x, undefined);
+  assert.equal(showWayland.payload.y, undefined);
+
+  // Pool caps idle slots at MAX_NATIVE_POPOUT_POOL (2) when 3 concurrent sessions close!
+  const sExtra1 = pool.acquire({
+    hostWin: window,
+    id: 'w_e1',
+    title: 'E1',
+    bridge: fakeBridge,
+    frameless: true,
+    labels: { dockBack: 'Dock', contentLabel: (x) => x },
+    onFrameMessage() {},
+    onResize() {},
+    onDockBack() {},
+    onUserClosed() {},
+  });
+  const sExtra2 = pool.acquire({
+    hostWin: window,
+    id: 'w_e2',
+    title: 'E2',
+    bridge: fakeBridge,
+    frameless: true,
+    labels: { dockBack: 'Dock', contentLabel: (x) => x },
+    onFrameMessage() {},
+    onResize() {},
+    onDockBack() {},
+    onUserClosed() {},
+  });
+  sWayland.closeFromHost();
+  sExtra1.closeFromHost();
+  sExtra2.closeFromHost();
+  assert.equal(pool.idleCount, MAX_NATIVE_POPOUT_POOL, 'NativePopoutPool must cap idle slots at MAX_NATIVE_POPOUT_POOL (2)');
+  pool.destroyAll(fakeBridge);
+
+  // 9) browse.ts mousedown capture suppressor blocks Alt+mousedown inside .Window__content when __dmrunNativePopout=true!
+  const tguiHtml = prepareDocument(
+    '<!doctype html><html><head></head><body><div class="Window__content"><div id="body-inner">Hello</div></div></body></html>',
+    { selfManaged: true, box: { getBoundingClientRect: () => ({ left: 0, top: 0, width: 400, height: 300 }) }, frame: { getBoundingClientRect: () => ({ width: 400, height: 300 }) } },
+    7,
+    '',
+    { x: 0, y: 0, width: 400, height: 300, vw: 1920, vh: 1080, top: 0, requestedWidth: 400, requestedHeight: 300 },
+    ['tgui-window-alt'],
+    undefined,
+    true,
+    true,
+  );
+  const bDom = new JSDOM(tguiHtml, { url: 'http://127.0.0.1:45123/', virtualConsole: new VirtualConsole() });
+  try {
+    const bw = bDom.window;
+    const bd = bw.document;
+    const sb = {
+      EventTarget: class extends EventTarget {},
+      URL,
+      URLSearchParams,
+      location: { href: 'about:srcdoc', assign() {}, replace() {} },
+      document: bd,
+      Element: bw.Element,
+      HTMLElement: bw.HTMLElement,
+      getComputedStyle: bw.getComputedStyle.bind(bw),
+      screen: {},
+      console: { log() {}, warn() {}, error() {} },
+      parent: { postMessage() {} },
+      frameElement: null,
+      innerWidth: 400,
+      innerHeight: 300,
+      XMLHttpRequest: function () {},
+      MouseEvent: bw.MouseEvent,
+      SubmitEvent: class extends Event {},
+      HTMLFormElement: undefined,
+      MutationObserver: undefined,
+      setTimeout: () => 1,
+      clearTimeout() {},
+      requestAnimationFrame: () => 1,
+      navigation: undefined,
+      addEventListener() {},
+      removeEventListener() {},
+    };
+    sb.XMLHttpRequest.prototype = {
+      open() {},
+      send() {},
+      setRequestHeader() {},
+      get status() { return 200; },
+      get statusText() { return 'OK'; },
+      get responseText() { return ''; },
+      get response() { return ''; },
+    };
+    sb.window = sb;
+    const ctx = vm.createContext(sb);
+    for (const s of bd.querySelectorAll('script')) {
+      if (s.textContent) vm.runInContext(s.textContent, ctx);
+    }
+    let tguiReceived = 0;
+    const inner = bd.getElementById('body-inner');
+    inner.addEventListener('mousedown', () => { tguiReceived++; });
+
+    // Alt+mousedown inside .Window__content must be suppressed in capture phase before reaching TGUI!
+    inner.dispatchEvent(new bw.MouseEvent('mousedown', { button: 0, altKey: true, bubbles: true, cancelable: true }));
+    assert.equal(tguiReceived, 0, 'Alt+mousedown inside .Window__content must be suppressed in native popout mode');
+
+    // Normal non-Alt mousedown inside .Window__content must pass through to TGUI!
+    inner.dispatchEvent(new bw.MouseEvent('mousedown', { button: 0, altKey: false, bubbles: true, cancelable: true }));
+    assert.equal(tguiReceived, 1, 'non-Alt mousedown inside .Window__content must reach TGUI');
+  } finally {
+    bDom.window.close();
+  }
 });

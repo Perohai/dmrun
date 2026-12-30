@@ -938,9 +938,11 @@ if (window.__dmrunTgui) (function () {
       if (typeof e.stopImmediatePropagation === 'function') e.stopImmediatePropagation();
       return;
     }
-    if (t && t.closest && t.closest('.TitleBar__dragZone') &&
+    var onAltDrag = !!e.altKey && !!(t && t.closest && t.closest('.Window__content'));
+    var onDragZone = !!(t && t.closest && t.closest('.TitleBar__dragZone')) &&
         !(typeof Element === 'function' && t instanceof Element &&
-          t.closest('button, input, a, select, textarea, [role="button"], .TitleBar__buttons, .TitleBar__close, .TitleBar__clickable, .TitleBar__statusIcon'))) {
+          t.closest('button, input, a, select, textarea, [role="button"], .TitleBar__buttons, .TitleBar__close, .TitleBar__clickable, .TitleBar__statusIcon'));
+    if (onDragZone || onAltDrag) {
       // Prevent TGUI's JS drag loop from spamming winset(pos) while the OS natively drags the window.
       if (typeof e.stopImmediatePropagation === 'function') e.stopImmediatePropagation();
     }

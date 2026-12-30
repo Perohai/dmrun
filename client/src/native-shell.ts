@@ -604,6 +604,7 @@ export class NativeShell extends InGameShellController {
   private nativeBridgeToken = '';
   private nativePopoutBridgeCache: NativePopoutBridge | null = null;
   private standalonePrewarmTimer: ReturnType<typeof setTimeout> | undefined;
+  private windowPlatform = '';
   protected mode: 'ingame' | 'launcher' = 'ingame';
   protected connected = false;
   private hadSession = false;
@@ -653,7 +654,16 @@ export class NativeShell extends InGameShellController {
   private submapRaf: number | undefined;
   private resizeObserver?: ResizeObserver;
   readonly settingsOverlay: SettingsOverlay;
-  readonly launcher: LauncherApp | null;
+  private _launcher: LauncherApp | null = null;
+  private lastWindowState: WindowStateMsg | null = null;
+  private lastSettingsState: Partial<NativeSettingsStateMsg> | null = null;
+  private lastLauncherState: LauncherStateMsg | null = null;
+  private lastUpdaterState: UpdaterStateMsg | null = null;
+  private lastLauncherAuthFeedback: LauncherAuthFeedbackMsg | null = null;
+
+  get launcher(): LauncherApp | null {
+    return this._launcher;
+  }
   // Advertise the integrated HUD to hosts which inject legacy controls.
   readonly replayInstalled = true;
   private replay?:ReturnType<typeof replayHUD>;
@@ -679,6 +689,8 @@ export class NativeShell extends InGameShellController {
       this.mode = 'launcher';
       this.doc.body.dataset.nativeMode = 'launcher';
     }
+    const datasetPlatform = this.doc.body.dataset.windowPlatform?.toLowerCase() ?? '';
+    this.windowPlatform = datasetPlatform || (/\bWindows\b/i.test(this.win.navigator?.userAgent ?? '') ? 'windows' : '');
     this.sideHeadEl = this.el('side-head');
     this.sendButton = this.el<HTMLButtonElement>('cmd-send');
     this.appendChat = bindChatHistory(this.outEl, {
@@ -765,11 +777,13 @@ export class NativeShell extends InGameShellController {
           this.send({ t: 'native_action', action: 'clear_asset_cache' });
         },
         onSaveSsoProviders: (providers) => {
-          this.launcher?.applySettingsState({ ssoProviders: providers });
+          this.lastSettingsState = { ...this.lastSettingsState, ssoProviders: providers };
+          this._launcher?.applySettingsState({ ssoProviders: providers });
           this.send({ t: 'native_action', action: 'save_sso_providers', payload: { providers } });
         },
         onSaveDirectoryMirrors: (mirrors, restoreDefaults) => {
-          this.launcher?.applySettingsState({ directoryMirrors: mirrors });
+          this.lastSettingsState = { ...this.lastSettingsState, directoryMirrors: mirrors };
+          this._launcher?.applySettingsState({ directoryMirrors: mirrors });
           this.send({
             t: 'native_action',
             action: 'save_directory_mirrors',
@@ -801,29 +815,9 @@ export class NativeShell extends InGameShellController {
       },
     });
 
-    const launcherMount = this.maybeEl('launcher-root');
-    this.launcher = launcherMount
-      ? new LauncherApp({
-          doc: this.doc,
-          mount: launcherMount,
-          adapter: new NativeLauncherAdapter((msg) => this.send(msg)),
-          settingsOverlay: this.settingsOverlay,
-          locale: initialLocale,
-          themeMode: this.themeMode,
-          onOpenSettings: (section) => this.toggleSettingsDrawer(section),
-          onLocaleChange: (loc) => {
-            const normalized = normalizeLocale(loc, this.locale);
-            this.safePrefSet('locale', normalized);
-            this.applyLocale(normalized);
-          },
-          onThemeChange: (mode) => {
-            this.themeMode = mode;
-            this.safePrefSet('themeMode', mode);
-            applyThemeMode(this.doc, mode);
-            this.settingsOverlay.applySettingsState({ themeMode: mode });
-          },
-        })
-      : null;
+    if (this.mode === 'launcher') {
+      this.ensureLauncher();
+    }
 
     watchSystemTheme(this.win, () => {
       if (this.themeMode !== 'system') return;
@@ -871,8 +865,49 @@ export class NativeShell extends InGameShellController {
     catch { /* storage unavailable */ }
   }
 
+  private ensureLauncher(): LauncherApp | null {
+    if (this._launcher) return this._launcher;
+    const launcherMount = this.maybeEl('launcher-root');
+    if (!launcherMount) return null;
+    const app = new LauncherApp({
+      doc: this.doc,
+      mount: launcherMount,
+      adapter: new NativeLauncherAdapter((msg) => this.send(msg)),
+      settingsOverlay: this.settingsOverlay,
+      locale: this.locale,
+      themeMode: this.themeMode,
+      onOpenSettings: (section) => this.toggleSettingsDrawer(section),
+      onLocaleChange: (loc) => {
+        const normalized = normalizeLocale(loc, this.locale);
+        this.safePrefSet('locale', normalized);
+        this.applyLocale(normalized);
+      },
+      onThemeChange: (mode) => {
+        this.themeMode = mode;
+        this.safePrefSet('themeMode', mode);
+        applyThemeMode(this.doc, mode);
+        this.settingsOverlay.applySettingsState({ themeMode: mode });
+      },
+    });
+    this._launcher = app;
+    if (this.lastWindowState) app.applyWindowState(this.lastWindowState);
+    if (this.lastSettingsState) app.applySettingsState(this.lastSettingsState);
+    if (this.lastUpdaterState) app.applyUpdaterState(this.lastUpdaterState);
+    if (this.lastLauncherState) app.applyLauncherState(this.lastLauncherState);
+    if (this.lastLauncherAuthFeedback) app.applyAuthFeedback(this.lastLauncherAuthFeedback);
+    if (this.recordings.local_replays.length || this.recordings.server_replays.length) {
+      const list = this.maybeEl('dm-replay-list');
+      if (list) showArchiveList(list, app.adapter, [...this.recordings.local_replays, ...this.recordings.server_replays], this.locale);
+    }
+    return app;
+  }
+
   protected override useStandaloneGameWindows(): boolean {
     return this.host.native && this.standaloneGameWindows && this.mode === 'ingame' && Boolean(this.nativeBridgeToken);
+  }
+
+  protected override shouldPrewarmStandalonePopouts(): boolean {
+    return this.windowPlatform !== 'windows';
   }
 
   protected override getNativePopoutBridge(): NativePopoutBridge | null {
@@ -912,11 +947,11 @@ export class NativeShell extends InGameShellController {
   }
 
   private scheduleStandalonePopoutPrewarm(): void {
-    if (!this.useStandaloneGameWindows()) return;
+    if (!this.useStandaloneGameWindows() || this.windowPlatform === 'windows') return;
     if (this.standalonePrewarmTimer !== undefined) return;
     this.standalonePrewarmTimer = setTimeout(() => {
       this.standalonePrewarmTimer = undefined;
-      if (this.listeners.signal.aborted || !this.useStandaloneGameWindows()) return;
+      if (this.listeners.signal.aborted || !this.useStandaloneGameWindows() || this.windowPlatform === 'windows') return;
       const bridge = this.getNativePopoutBridge();
       if (bridge) {
         this.nativePopoutPool.prewarm(this.win, bridge);
@@ -1913,6 +1948,7 @@ export class NativeShell extends InGameShellController {
     this.settingsOverlay.setAllowFloating(this.mode === 'ingame');
     this.refreshSendButton();
     if (this.mode === 'launcher') {
+      this.ensureLauncher();
       this.cancelStandalonePopoutPrewarm();
       this.closeAllPopOuts();
       this.cancelRecovery();
@@ -1932,16 +1968,23 @@ export class NativeShell extends InGameShellController {
   }
 
   private handleWindowState(m: WindowStateMsg): void {
+    this.lastWindowState = m;
     this.windowMaximized = !!m.maximized;
     this.fullscreen = !!m.fullscreen;
     if (typeof m.frameless === 'boolean') this.windowFrameless = m.frameless;
     this.doc.body.dataset.windowMaximized = String(this.windowMaximized);
     this.doc.body.dataset.windowFullscreen = String(this.fullscreen);
     this.doc.body.dataset.windowFrameless = String(this.windowFrameless);
-    if (m.platform) this.doc.body.dataset.windowPlatform = m.platform;
+    if (m.platform) {
+      this.windowPlatform = m.platform.toLowerCase();
+      this.doc.body.dataset.windowPlatform = m.platform;
+      if (this.windowPlatform === 'windows') {
+        this.cancelStandalonePopoutPrewarm();
+      }
+    }
     this.renderFullscreenButton();
     this.renderChromeLabels();
-    this.launcher?.applyWindowState(m);
+    this._launcher?.applyWindowState(m);
     if (this.mode === 'ingame') {
       this.reportStageRect(true);
       this.layoutOverlays();
@@ -1997,8 +2040,9 @@ export class NativeShell extends InGameShellController {
     if (typeof rawStandalone === 'boolean') {
       this.applyStandaloneGameWindowsSetting(rawStandalone);
     }
+    this.lastSettingsState = this.lastSettingsState ? { ...this.lastSettingsState, ...m } : { ...m };
     this.settingsOverlay.applySettingsState(m);
-    this.launcher?.applySettingsState(m);
+    this._launcher?.applySettingsState(m);
   }
 
   private handleNativeTelemetry(m: NativeTelemetryMsg): void {
@@ -2006,7 +2050,8 @@ export class NativeShell extends InGameShellController {
   }
 
   private handleLauncherState(m: LauncherStateMsg): void {
-    this.launcher?.applyLauncherState(m);
+    this.lastLauncherState = m;
+    this._launcher?.applyLauncherState(m);
     if (m.version && !this.settingsOverlay.getUpdaterState()) {
       this.settingsOverlay.applyUpdaterState({
         t: 'updater_state',
@@ -2020,8 +2065,9 @@ export class NativeShell extends InGameShellController {
     const severity = m.severity ?? 'info';
     const defaultTtl = severity === 'error' ? 6000 : 4000;
     const ttlMs = m.persistent ? 0 : (typeof m.ttlMs === 'number' ? m.ttlMs : defaultTtl);
-    if (this.mode === 'launcher' && this.launcher) {
-      this.launcher.showToast(m.message, severity, ttlMs);
+    const launcher = this.mode === 'launcher' ? this.ensureLauncher() : null;
+    if (launcher) {
+      launcher.showToast(m.message, severity, ttlMs);
     } else {
       const action = typeof m.action === 'string' && m.action.trim()
         ? (m.action.trim() as import('./native-bridge.js').NativeActionKind)
@@ -2046,16 +2092,19 @@ export class NativeShell extends InGameShellController {
   }
 
   private handleLauncherAuthFeedback(m: LauncherAuthFeedbackMsg): void {
-    this.launcher?.applyAuthFeedback(m);
+    this.lastLauncherAuthFeedback = m;
+    this._launcher?.applyAuthFeedback(m);
   }
 
   private handleUpdaterState(m: UpdaterStateMsg): void {
+    this.lastUpdaterState = m;
     this.settingsOverlay.applyUpdaterState(m);
-    this.launcher?.applyUpdaterState(m);
+    this._launcher?.applyUpdaterState(m);
   }
 
   private handleStudioEmbedOpen(m: StudioEmbedOpenMsg): void {
-    this.launcher?.openEmbeddedStudio(m);
+    const launcher = this.mode === 'launcher' ? this.ensureLauncher() : this._launcher;
+    launcher?.openEmbeddedStudio(m);
   }
 
   private syncIframeMute(muted: boolean): void {
@@ -3467,6 +3516,10 @@ export class NativeShell extends InGameShellController {
         this.mode !== 'launcher' && !this.composing && !this.doc.hidden &&
         !this.doc.querySelector(BLOCKING_SELECTOR)) {
       const hk = data.dmrunHotkey;
+      if (fromPopout && hk.code === 'F4' && hk.alt) {
+        // Do not hijack OS Alt+F4 in standalone popout windows for developer Inspector or map keys.
+        return;
+      }
       if (hk.code === 'F11' && !hk.ctrl && !hk.alt && !hk.shift && !this.macros.has('F11')) {
         if (hk.kind === 'down' && !hk.repeat) this.toggleFullscreen();
       } else if (hk.code === 'F4' && !hk.ctrl && this.developerMode &&
@@ -3769,7 +3822,8 @@ export class NativeShell extends InGameShellController {
     this.skinActionRowCtl?.dispose();
     this.replay?.dispose();
     this.settingsOverlay.dispose();
-    this.launcher?.dispose();
+    this._launcher?.dispose();
+    this._launcher = null;
     this.bridge?.dispose();
   }
 }

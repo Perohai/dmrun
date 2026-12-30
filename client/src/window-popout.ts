@@ -1,7 +1,7 @@
 // Detachable pop-out OS window manager shared by both Web (`main.ts`) and
 // Native Desktop Client (`native-shell.ts`) shells via `InGameShellController`.
 
-export const POPOUT_HEADER_HEIGHT = 28;
+export const POPOUT_HEADER_HEIGHT = 34;
 const DEFAULT_POPOUT_WIDTH = 640;
 const DEFAULT_POPOUT_HEIGHT = 520;
 const MIN_POPOUT_WIDTH = 340;
@@ -14,8 +14,19 @@ const MIN_STANDALONE_HEIGHT = 160;
 const MAX_STANDALONE_HEIGHT = 1600;
 const MAX_REPLAY_ASSETS = 64;
 const MAX_REPLAY_OUTPUTS = 64;
-const MAX_NATIVE_POPOUT_POOL = 4;
+export const MAX_NATIVE_POPOUT_POOL = 2;
+export const MAX_HIDDEN_KEPT_POPOUTS = 2;
 const NATIVE_DRAG_THRESHOLD_PX = 4;
+
+const NON_POPOUT_WINDOW_IDS = new Set([
+  'tgui_say',
+  'tooltip',
+  'asset_cache_browser',
+  'escape_menu',
+  'title_browser',
+  'nova_title_browser',
+  'commandbar_spy',
+]);
 
 export type NativePopoutResizeDir = 'n' | 's' | 'e' | 'w' | 'ne' | 'nw' | 'se' | 'sw';
 
@@ -55,8 +66,20 @@ export function canPopOutWindow(win: PopOutCandidate): boolean {
   if (win.docked || win.overlay || win.utility || win.disabled) return false;
   if (win.hasHtml === false) return false;
   const id = win.id.toLowerCase();
-  if (id === 'tgui_say' || id === 'tooltip' || id === 'asset_cache_browser') return false;
+  const leaf = id.includes('.') ? id.slice(id.lastIndexOf('.') + 1) : id;
+  if (NON_POPOUT_WINDOW_IDS.has(leaf)) return false;
   return true;
+}
+
+export function isWindowsPopoutHost(hostWin: Window): boolean {
+  const plat = hostWin.document?.body?.dataset?.windowPlatform?.toLowerCase();
+  if (plat) return plat === 'windows';
+  return /\bWindows\b/i.test(hostWin.navigator?.userAgent ?? '');
+}
+
+export function shouldOmitAutoPopOutCoords(hostWin: Window): boolean {
+  if (isWindowsPopoutHost(hostWin)) return true;
+  return hostWin.screenX === 0 && hostWin.screenY === 0;
 }
 
 export interface ReplayOutputItem {
@@ -325,9 +348,10 @@ export interface PopOutSession {
   setTitle(title: string): void;
   setLabels(labels: PopOutLabels): void;
   setTheme(theme: string | null | undefined): void;
-  setVisible(visible: boolean, opts?: { x?: number; y?: number; width?: number; height?: number; focus?: boolean }): void;
+  setVisible(visible: boolean, opts?: { x?: number; y?: number; width?: number; height?: number; focus?: boolean; cascadeIndex?: number }): void;
   setBounds(bounds: { x?: number; y?: number; width?: number; height?: number }): void;
   setFrameless(frameless: boolean): void;
+  setWindowFlags(flags: { canClose?: boolean; canResize?: boolean }): void;
   startNativeDrag(): void;
   startNativeResize(dir: NativePopoutResizeDir): void;
   postToFrame(msg: unknown): void;
@@ -374,8 +398,8 @@ const POPOUT_STYLE = `
   color-scheme: light;
   --pop-bg: #dedede;
   --pop-bar: #cbcbcb;
-  --pop-btn: #cdcdcd;
-  --pop-btn-hover: #bdbdbd;
+  --pop-btn: #f1f1f1;
+  --pop-btn-hover: #e4e4e4;
   --pop-fg: #141414;
   --pop-muted: #3a3a3a;
   --pop-line: #b5b5b5;
@@ -400,30 +424,30 @@ html, body {
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 0 8px 0 10px;
+  padding: 0 4px 0 12px;
   background: var(--pop-bar);
-  border-bottom: 1px solid var(--pop-line);
+  border-bottom: 0;
   user-select: none;
   -webkit-user-select: none;
 }
 :root[data-frameless="1"] .dmrun-popout-bar {
   display: none;
 }
-:root[data-native-owned="1"] body {
-  border: 1px solid var(--pop-line);
-}
 :root[data-native-owned="1"] .dmrun-popout-bar {
   cursor: default;
 }
 .dmrun-popout-close {
   flex: none;
-  width: 24px;
-  height: 22px;
+  width: 30px;
+  height: 26px;
   border-radius: 4px;
   border: 0;
   background: transparent;
   color: var(--pop-muted);
-  font: 600 15px/1 inherit;
+  font-family: inherit;
+  font-size: 15px;
+  font-weight: 600;
+  line-height: 1;
   cursor: pointer;
   display: inline-flex;
   align-items: center;
@@ -433,6 +457,14 @@ html, body {
 .dmrun-popout-close:hover {
   background: #c42b1c;
   color: #ffffff;
+}
+.dmrun-popout-close:focus-visible {
+  outline: 2px solid var(--pop-accent);
+  outline-offset: 1px;
+}
+.dmrun-popout-close[hidden],
+.dmrun-popout-resize[hidden] {
+  display: none !important;
 }
 .dmrun-popout-resize {
   position: fixed;
@@ -446,13 +478,13 @@ html, body {
 .dmrun-popout-resize[data-dir="w"]  { left: 0; top: 6px; bottom: 6px; width: 4px; cursor: ew-resize; }
 .dmrun-popout-resize[data-dir="e"]  { right: 0; top: 6px; bottom: 6px; width: 4px; cursor: ew-resize; }
 .dmrun-popout-resize[data-dir="nw"] { top: 0; left: 0; width: 8px; height: 8px; cursor: nwse-resize; }
-.dmrun-popout-resize[data-dir="ne"] { top: 0; right: 0; width: 8px; height: 8px; cursor: nesw-resize; }
+.dmrun-popout-resize[data-dir="ne"] { top: 0; right: 0; width: 4px; height: 4px; cursor: nesw-resize; }
 .dmrun-popout-resize[data-dir="sw"] { bottom: 0; left: 0; width: 8px; height: 8px; cursor: nesw-resize; }
 .dmrun-popout-resize[data-dir="se"] { bottom: 0; right: 0; width: 8px; height: 8px; cursor: nwse-resize; }
 .dmrun-popout-title {
   flex: 1 1 auto;
   min-width: 0;
-  font-size: 12px;
+  font-size: 13px;
   font-weight: 500;
   line-height: 1.2;
   color: var(--pop-fg);
@@ -465,13 +497,16 @@ html, body {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  height: 22px;
+  height: 26px;
   padding: 0 8px;
   border-radius: 4px;
   border: 0;
   background: var(--pop-btn);
   color: var(--pop-fg);
-  font: 500 11.5px/1 inherit;
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1;
   cursor: pointer;
   transition: background 120ms ease, color 120ms ease;
 }
@@ -644,6 +679,8 @@ export function openPopOutWindow(options: OpenPopOutOptions): PopOutSession | nu
     try {
       popup!.removeEventListener('message', onPopupMessage);
       popup!.removeEventListener('resize', onPopupResize);
+      popup!.removeEventListener('focus', onPopupFocus);
+      popup!.removeEventListener('keydown', onPopupKeyDown);
       popup!.removeEventListener('beforeunload', onPopupUnload);
       popup!.removeEventListener('pagehide', onPopupUnload);
     } catch { /* window already torn down */ }
@@ -660,6 +697,28 @@ export function openPopOutWindow(options: OpenPopOutOptions): PopOutSession | nu
     onResize(computeBounds());
   };
 
+  const onPopupFocus = () => {
+    if (settled || popup!.closed) return;
+    const activeEl = doc.activeElement as HTMLElement | null;
+    if (activeEl && bar.contains(activeEl) && typeof activeEl.closest === 'function' && activeEl.closest('button')) {
+      return;
+    }
+    try { currentFrame.contentWindow?.focus(); } catch { /* ignore */ }
+  };
+
+  const onPopupKeyDown = (e: KeyboardEvent) => {
+    if (e.defaultPrevented || e.isComposing) return;
+    const code = e.code || '';
+    const key = (e.key || '').toLowerCase();
+    const mod = e.ctrlKey || e.metaKey;
+    if (
+      code === 'F5' || key === 'f5' ||
+      (mod && !e.altKey && (code === 'KeyR' || key === 'r' || code === 'KeyW' || key === 'w'))
+    ) {
+      e.preventDefault();
+    }
+  };
+
   const onPopupUnload = () => {
     if (settled) return;
     settled = true;
@@ -671,6 +730,8 @@ export function openPopOutWindow(options: OpenPopOutOptions): PopOutSession | nu
 
   popup.addEventListener('message', onPopupMessage);
   popup.addEventListener('resize', onPopupResize);
+  popup.addEventListener('focus', onPopupFocus);
+  popup.addEventListener('keydown', onPopupKeyDown);
   popup.addEventListener('beforeunload', onPopupUnload);
   popup.addEventListener('pagehide', onPopupUnload);
 
@@ -734,6 +795,7 @@ export function openPopOutWindow(options: OpenPopOutOptions): PopOutSession | nu
     },
     setBounds() {},
     setFrameless() {},
+    setWindowFlags() {},
     startNativeDrag() {},
     startNativeResize() {},
     postToFrame(msg: unknown) {
@@ -807,6 +869,7 @@ interface ManagedSlotDom {
   readonly bar: HTMLElement;
   readonly titleEl: HTMLElement;
   readonly closeBtn: HTMLButtonElement;
+  readonly resizeGrips: HTMLElement[];
   readonly stage: HTMLElement;
   frame: HTMLIFrameElement;
   activeCallbacks?: {
@@ -823,6 +886,8 @@ export interface AcquireManagedPopOutOptions extends OpenPopOutOptions {
   preferredPosition?: { x?: number; y?: number };
   cascadeIndex?: number;
   initialVisible?: boolean;
+  canClose?: boolean;
+  canResize?: boolean;
 }
 
 /**
@@ -937,40 +1002,62 @@ export class NativePopoutPool {
     stage.append(frame);
     doc.body.append(bar, stage);
 
+    const resizeGrips: HTMLElement[] = [];
     for (const dir of RESIZE_DIRS) {
       const grip = doc.createElement('div');
       grip.className = 'dmrun-popout-resize';
       grip.dataset.dir = dir;
       grip.addEventListener('pointerdown', (e) => {
-        if (e.button !== 0) return;
+        if (grip.hidden || e.button !== 0) return;
         e.preventDefault();
         e.stopPropagation();
         bridge.sendAction('popout_window_resize', { slotId, dir });
       });
       doc.body.append(grip);
+      resizeGrips.push(grip);
     }
 
-    let barDragArmed: { x: number; y: number } | null = null;
+    let barDragArmed: { pointerId?: number; x: number; y: number } | null = null;
+    const releaseBarCapture = (pointerId?: number) => {
+      if (typeof pointerId !== 'number') return;
+      try {
+        if (typeof bar.releasePointerCapture === 'function') {
+          bar.releasePointerCapture(pointerId);
+        }
+      } catch { /* capture already released or unsupported */ }
+    };
+    const disarmBar = (pointerId?: number) => {
+      const pid = typeof pointerId === 'number' ? pointerId : barDragArmed?.pointerId;
+      barDragArmed = null;
+      releaseBarCapture(pid);
+    };
     bar.addEventListener('pointerdown', (e) => {
       if (e.button !== 0) return;
       const target = e.target as HTMLElement | null;
       if (target?.closest('button, input, a, select')) return;
-      barDragArmed = { x: e.clientX, y: e.clientY };
+      const pid = typeof e.pointerId === 'number' ? e.pointerId : undefined;
+      barDragArmed = { pointerId: pid, x: e.clientX, y: e.clientY };
+      if (typeof pid === 'number' && typeof bar.setPointerCapture === 'function') {
+        try { bar.setPointerCapture(pid); } catch { /* synthetic event or unsupported */ }
+      }
     });
     bar.addEventListener('pointermove', (e) => {
       if (!barDragArmed) return;
+      const pid = typeof e.pointerId === 'number' ? e.pointerId : undefined;
+      if (barDragArmed.pointerId !== undefined && pid !== undefined && pid !== barDragArmed.pointerId) return;
       if ((e.buttons & 1) === 0) {
-        barDragArmed = null;
+        disarmBar(pid);
         return;
       }
       if (Math.hypot(e.clientX - barDragArmed.x, e.clientY - barDragArmed.y) >= NATIVE_DRAG_THRESHOLD_PX) {
+        const armedPid = barDragArmed.pointerId;
         barDragArmed = null;
+        releaseBarCapture(armedPid);
         bridge.sendAction('popout_window_drag', { slotId });
       }
     });
-    const disarmBar = () => { barDragArmed = null; };
-    bar.addEventListener('pointerup', disarmBar);
-    bar.addEventListener('pointercancel', disarmBar);
+    bar.addEventListener('pointerup', (e) => disarmBar(typeof e.pointerId === 'number' ? e.pointerId : undefined));
+    bar.addEventListener('pointercancel', (e) => disarmBar(typeof e.pointerId === 'number' ? e.pointerId : undefined));
 
     const slot: ManagedSlotDom = {
       slotId,
@@ -979,6 +1066,7 @@ export class NativePopoutPool {
       bar,
       titleEl,
       closeBtn,
+      resizeGrips,
       stage,
       frame,
       cleanupWindowListeners: () => {},
@@ -993,6 +1081,26 @@ export class NativePopoutPool {
       if (slot.popup.closed) return;
       slot.activeCallbacks?.onResize();
     };
+    const onFocus = () => {
+      if (slot.popup.closed || !slot.activeCallbacks) return;
+      const activeEl = slot.doc.activeElement as HTMLElement | null;
+      if (activeEl && slot.bar.contains(activeEl) && typeof activeEl.closest === 'function' && activeEl.closest('button')) {
+        return;
+      }
+      try { slot.frame.contentWindow?.focus(); } catch { /* ignore */ }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || e.isComposing) return;
+      const code = e.code || '';
+      const key = (e.key || '').toLowerCase();
+      const mod = e.ctrlKey || e.metaKey;
+      if (
+        code === 'F5' || key === 'f5' ||
+        (mod && !e.altKey && (code === 'KeyR' || key === 'r' || code === 'KeyW' || key === 'w'))
+      ) {
+        e.preventDefault();
+      }
+    };
     const onUnload = () => {
       const cbs = slot.activeCallbacks;
       slot.activeCallbacks = undefined;
@@ -1004,18 +1112,23 @@ export class NativePopoutPool {
 
     popup.addEventListener('message', onMessage);
     popup.addEventListener('resize', onResize);
+    popup.addEventListener('focus', onFocus);
+    popup.addEventListener('keydown', onKeyDown);
     popup.addEventListener('beforeunload', onUnload);
     popup.addEventListener('pagehide', onUnload);
     slot.cleanupWindowListeners = () => {
       try {
         popup!.removeEventListener('message', onMessage);
         popup!.removeEventListener('resize', onResize);
+        popup!.removeEventListener('focus', onFocus);
+        popup!.removeEventListener('keydown', onKeyDown);
         popup!.removeEventListener('beforeunload', onUnload);
         popup!.removeEventListener('pagehide', onUnload);
       } catch { /* window already torn down */ }
     };
 
     closeBtn.onclick = () => {
+      if (closeBtn.hidden) return;
       bridge.sendAction('popout_window_hide', { slotId });
       slot.activeCallbacks?.onUserClosed();
     };
@@ -1061,6 +1174,10 @@ export class NativePopoutPool {
     let currentTitle = options.title || id;
     let currentLabels = options.labels;
     const headerHeight = () => (isFrameless ? 0 : POPOUT_HEADER_HEIGHT);
+    const hasExplicitPos =
+      typeof preferredPosition?.x === 'number' && Number.isFinite(preferredPosition.x) &&
+      typeof preferredPosition?.y === 'number' && Number.isFinite(preferredPosition.y);
+    const omitAutoPos = !hasExplicitPos && shouldOmitAutoPopOutCoords(hostWin);
     const geom = computeStandalonePopOutGeometry(
       hostWin,
       {
@@ -1072,8 +1189,9 @@ export class NativePopoutPool {
       headerHeight(),
       cascadeIndex,
     );
+    const slotGeom: PopOutGeometry = omitAutoPos ? { width: geom.width, height: geom.height } : geom;
 
-    const slot = this.idle.pop() ?? this.createSlot(hostWin, bridge, geom);
+    const slot = this.idle.pop() ?? this.createSlot(hostWin, bridge, slotGeom);
     if (!slot || slot.popup.closed) return null;
 
     this.active.set(slot.slotId, slot);
@@ -1089,9 +1207,24 @@ export class NativePopoutPool {
       isFrameless = frameless;
       slot.doc.documentElement.dataset.frameless = frameless ? '1' : '0';
     };
+    const applyWindowFlags = (flags: { canClose?: boolean; canResize?: boolean }) => {
+      if (flags.canClose !== undefined) {
+        slot.closeBtn.hidden = !flags.canClose;
+      }
+      if (flags.canResize !== undefined) {
+        const hideResize = !flags.canResize;
+        for (const grip of slot.resizeGrips) {
+          grip.hidden = hideResize;
+        }
+      }
+    };
 
     applyTheme(options.theme);
     applyFrameless(isFrameless);
+    applyWindowFlags({
+      canClose: options.canClose ?? true,
+      canResize: options.canResize ?? true,
+    });
     slot.doc.title = currentTitle;
     slot.titleEl.textContent = currentTitle;
     const initLabel = currentLabels.contentLabel(currentTitle);
@@ -1130,12 +1263,19 @@ export class NativePopoutPool {
       this.active.delete(slot.slotId);
 
       try {
+        for (const el of Array.from(slot.stage.querySelectorAll('.submap'))) {
+          el.remove();
+        }
         const blank = slot.doc.createElement('iframe');
         blank.id = 'dmrun-popout-frame';
         blank.className = 'dmrun-popout-frame';
         if (slot.frame.parentNode) slot.frame.replaceWith(blank);
         else slot.stage.prepend(blank);
         slot.frame = blank;
+        slot.closeBtn.hidden = false;
+        for (const grip of slot.resizeGrips) {
+          grip.hidden = false;
+        }
       } catch { /* window already torn down */ }
 
       this.pruneClosedIdle();
@@ -1203,7 +1343,11 @@ export class NativePopoutPool {
         if (settled || slot.popup.closed) return;
         try { applyFrameless(frameless); } catch { /* ignore */ }
       },
-      setVisible(visible: boolean, opts?: { x?: number; y?: number; width?: number; height?: number; focus?: boolean }) {
+      setWindowFlags(flags: { canClose?: boolean; canResize?: boolean }) {
+        if (settled || slot.popup.closed) return;
+        try { applyWindowFlags(flags); } catch { /* ignore */ }
+      },
+      setVisible(visible: boolean, opts?: { x?: number; y?: number; width?: number; height?: number; focus?: boolean; cascadeIndex?: number }) {
         if (settled || slot.popup.closed) return;
         if (visible) {
           isVisible = true;
@@ -1222,6 +1366,9 @@ export class NativePopoutPool {
           };
           if (typeof opts?.x === 'number' && Number.isFinite(opts.x)) payload.x = Math.round(opts.x);
           if (typeof opts?.y === 'number' && Number.isFinite(opts.y)) payload.y = Math.round(opts.y);
+          if (typeof opts?.cascadeIndex === 'number' && Number.isFinite(opts.cascadeIndex)) {
+            payload.cascadeIndex = Math.max(0, Math.round(opts.cascadeIndex));
+          }
           bridge.sendAction('popout_window_show', payload);
         } else {
           isVisible = false;
@@ -1316,8 +1463,8 @@ export class NativePopoutPool {
 
     if (options.initialVisible !== false) {
       session.setVisible(true, {
-        x: geom.left,
-        y: geom.top,
+        ...(omitAutoPos ? {} : { x: geom.left, y: geom.top }),
+        ...(!hasExplicitPos ? { cascadeIndex } : {}),
         width: requestedContentW,
         height: requestedContentH,
         focus: true,
