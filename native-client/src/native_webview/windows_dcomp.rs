@@ -70,15 +70,16 @@ use windows::Win32::UI::WindowsAndMessaging::SetClassLongW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, EnumChildWindows, GCLP_HBRBACKGROUND,
     GUITHREADINFO, GWL_STYLE, GWLP_USERDATA, GetClientRect, GetForegroundWindow, GetGUIThreadInfo,
-    GetSystemMetrics, GetWindowLongPtrW, GetWindowLongW, GetWindowThreadProcessId, HTCAPTION,
-    HWND_TOP, IDC_ARROW, IsZoomed, LoadCursorW, MINMAXINFO, PostMessageW, RegisterClassExW,
-    SC_MOVE, SC_SIZE, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_SWAPBUTTON, SM_XVIRTUALSCREEN,
-    SM_YVIRTUALSCREEN, SMTO_ABORTIFHUNG, SMTO_NORMAL, SW_HIDE, SW_RESTORE, SW_SHOW,
-    SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    SWP_SHOWWINDOW, SendMessageTimeoutW, SetForegroundWindow, SetWindowLongPtrW, SetWindowLongW,
-    SetWindowPos, SetWindowTextW, ShowWindow, WINDOW_EX_STYLE, WM_CLOSE, WM_DPICHANGED,
-    WM_GETMINMAXINFO, WM_IME_CONTROL, WM_MOVE, WM_NCCALCSIZE, WM_NCDESTROY, WM_SIZE,
-    WM_SYSCOMMAND, WNDCLASSEXW, WS_CLIPCHILDREN, WS_MAXIMIZE, WS_POPUP, WS_THICKFRAME,
+    GetSystemMetrics, GetWindowLongPtrW, GetWindowLongW, GetWindowRect, GetWindowThreadProcessId,
+    HTCAPTION, HWND_TOP, IDC_ARROW, IsZoomed, LoadCursorW, MINMAXINFO, PostMessageW,
+    RegisterClassExW, SC_MOVE, SC_SIZE, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_SWAPBUTTON,
+    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SMTO_ABORTIFHUNG, SMTO_NORMAL, SW_HIDE, SW_RESTORE,
+    SW_SHOW, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageTimeoutW, SetForegroundWindow, SetWindowLongPtrW,
+    SetWindowLongW, SetWindowPos, SetWindowTextW, ShowWindow, WINDOW_EX_STYLE, WM_CLOSE,
+    WM_DPICHANGED, WM_GETMINMAXINFO, WM_IME_CONTROL, WM_MOVE, WM_NCCALCSIZE, WM_NCDESTROY,
+    WM_SIZE, WM_SYSCOMMAND, WNDCLASSEXW, WS_CLIPCHILDREN, WS_MAXIMIZE, WS_POPUP, WS_SYSMENU,
+    WS_THICKFRAME,
 };
 use windows_core::{BOOL, HSTRING, IUnknown, Interface, PCWSTR, PWSTR};
 
@@ -92,19 +93,79 @@ unsafe extern "system" {
     fn GetModuleHandleW(lpmodulename: *const u16) -> *mut c_void;
 }
 
-/// Process-lifetime Win32 solid brush matching our dark canvas (`#0d1017` -> `COLORREF 0x0017100D`)
-/// so `WM_ERASEBKGND` NEVER paints Win32's default white brush during startup, resize, or teardown.
-fn dark_window_background_brush() -> isize {
-    static DARK_BRUSH: OnceLock<isize> = OnceLock::new();
-    *DARK_BRUSH.get_or_init(|| {
-        // Win32 COLORREF is 0x00BBGGRR -> `#0d1017`.
-        const DARK_BG_COLORREF: u32 = 0x0017_100D;
-        unsafe { CreateSolidBrush(DARK_BG_COLORREF) as isize }
+/// Process-lifetime Win32 solid brush matching the dark flat game canvas (`#181818` -> `0x00181818`).
+fn dark_game_background_brush() -> isize {
+    static BRUSH: OnceLock<isize> = OnceLock::new();
+    *BRUSH.get_or_init(|| {
+        const COLORREF: u32 = 0x0018_1818;
+        unsafe { CreateSolidBrush(COLORREF) as isize }
     })
 }
 
-fn install_dark_class_background(hwnd: HWND) {
-    let brush = dark_window_background_brush();
+/// Process-lifetime Win32 solid brush matching the dark launcher surface (`#12151e` -> `0x001E1512`).
+fn dark_launcher_background_brush() -> isize {
+    static BRUSH: OnceLock<isize> = OnceLock::new();
+    *BRUSH.get_or_init(|| {
+        // Win32 COLORREF is 0x00BBGGRR -> `#12151e`.
+        const COLORREF: u32 = 0x001E_1512;
+        unsafe { CreateSolidBrush(COLORREF) as isize }
+    })
+}
+
+/// Process-lifetime Win32 solid brush matching the light flat surface (`#dedede` -> `0x00DEDEDE`).
+fn light_window_background_brush() -> isize {
+    static BRUSH: OnceLock<isize> = OnceLock::new();
+    *BRUSH.get_or_init(|| {
+        const COLORREF: u32 = 0x00DE_DEDE;
+        unsafe { CreateSolidBrush(COLORREF) as isize }
+    })
+}
+
+#[inline]
+fn window_background_brush(dark: bool, is_game: bool) -> isize {
+    if !dark {
+        light_window_background_brush()
+    } else if is_game {
+        dark_game_background_brush()
+    } else {
+        dark_launcher_background_brush()
+    }
+}
+
+#[inline]
+const fn dwm_flat_border_color(dark: bool) -> u32 {
+    if dark {
+        // `#3c3c3c` in Win32 COLORREF (`0x00BBGGRR`).
+        0x003C_3C3C
+    } else {
+        // `#b5b5b5` in Win32 COLORREF (`0x00BBGGRR`).
+        0x00B5_B5B5
+    }
+}
+
+#[inline]
+const fn owned_popout_bg_color(dark: bool) -> COREWEBVIEW2_COLOR {
+    if dark {
+        // `#181818`
+        COREWEBVIEW2_COLOR {
+            A: 255,
+            R: 24,
+            G: 24,
+            B: 24,
+        }
+    } else {
+        // `#dedede`
+        COREWEBVIEW2_COLOR {
+            A: 255,
+            R: 222,
+            G: 222,
+            B: 222,
+        }
+    }
+}
+
+fn install_window_class_background(hwnd: HWND, dark: bool, is_game: bool) {
+    let brush = window_background_brush(dark, is_game);
     if brush == 0 {
         return;
     }
@@ -117,6 +178,25 @@ fn install_dark_class_background(hwnd: HWND) {
         {
             let _ = SetClassLongW(hwnd, GCLP_HBRBACKGROUND, brush as i32);
         }
+    }
+}
+
+fn apply_dwm_theme_attributes(hwnd: HWND, dark: bool) {
+    unsafe {
+        let dark_mode = BOOL(i32::from(dark));
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            std::ptr::from_ref(&dark_mode).cast(),
+            std::mem::size_of::<BOOL>() as u32,
+        );
+        let border_color: u32 = dwm_flat_border_color(dark);
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_BORDER_COLOR,
+            std::ptr::from_ref(&border_color).cast(),
+            std::mem::size_of::<u32>() as u32,
+        );
     }
 }
 
@@ -165,10 +245,10 @@ pub fn hide_window_before_close(window: &winit::window::Window) {
     hide_hwnd_before_close(HWND(h.hwnd.get() as *mut c_void));
 }
 
-/// Configure Windows 11 dark class background brush (`#0d1017`), DWM rounded corners, dark
-/// immersive frame, dark 1px border (`#2c313f`), and subtle drop shadow on a frameless
-/// (`with_decorations(false)`) `winit` HWND.
-pub fn apply_frameless_dwm_chrome(window: &winit::window::Window) {
+/// Configure Windows 11 class background brush, DWM rounded corners, immersive dark/light
+/// frame, flat 1px border (`#3c3c3c` dark / `#b5b5b5` light), and subtle drop shadow on a
+/// frameless (`with_decorations(false)`) `winit` HWND.
+pub fn apply_frameless_dwm_chrome_themed(window: &winit::window::Window, dark: bool) {
     let Ok(handle) = window.window_handle() else {
         return;
     };
@@ -176,29 +256,15 @@ pub fn apply_frameless_dwm_chrome(window: &winit::window::Window) {
         return;
     };
     let hwnd = HWND(h.hwnd.get() as *mut c_void);
-    install_dark_class_background(hwnd);
+    install_window_class_background(hwnd, dark, true);
+    apply_dwm_theme_attributes(hwnd, dark);
     unsafe {
-        let dark = BOOL(1);
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_USE_IMMERSIVE_DARK_MODE,
-            std::ptr::from_ref(&dark).cast(),
-            std::mem::size_of::<BOOL>() as u32,
-        );
         let corner = DWMWCP_ROUND;
         let _ = DwmSetWindowAttribute(
             hwnd,
             DWMWA_WINDOW_CORNER_PREFERENCE,
             std::ptr::from_ref(&corner).cast(),
             std::mem::size_of_val(&corner) as u32,
-        );
-        // Win32 COLORREF is 0x00BBGGRR -> matches warm slate `#2c313f` (--line).
-        let border_color: u32 = 0x003F_312C;
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_BORDER_COLOR,
-            std::ptr::from_ref(&border_color).cast(),
-            std::mem::size_of::<u32>() as u32,
         );
         let margins = MARGINS {
             cxLeftWidth: 0,
@@ -208,6 +274,11 @@ pub fn apply_frameless_dwm_chrome(window: &winit::window::Window) {
         };
         let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
     }
+}
+
+/// Configure Windows 11 frameless DWM chrome using dark theme defaults.
+pub fn apply_frameless_dwm_chrome(window: &winit::window::Window) {
+    apply_frameless_dwm_chrome_themed(window, true);
 }
 
 /// Reset frameless DWM frame-extension margins when restoring a standard decorated Win32 window
@@ -333,8 +404,10 @@ use super::{
     MIN_MANAGED_POPOUT_HEIGHT, MIN_MANAGED_POPOUT_WIDTH, ManagedPopoutSpec, NativeWebViewConfig,
     NativeWebViewEvent, PopoutWindowCommand, ProcessCrashRateLimiter,
     WINDOWS_WEBVIEW2_DEFAULT_ARGS, WebViewModifierKeys, WebViewMouseButton, WebViewMouseEventKind,
-    clamp_managed_popout_dimensions, default_user_data_dir, extract_loopback_bridge_token,
-    fallback_isolated_user_data_dir, parse_managed_popout_slot,
+    clamp_managed_popout_dimensions, compute_cascaded_popout_position, default_user_data_dir,
+    extract_loopback_bridge_token, fallback_isolated_user_data_dir, parse_managed_popout_slot,
+    should_accept_prewarm_completion, should_prewarm_owned_popout,
+    should_replenish_prewarm_after_bind,
 };
 
 /// `HRESULT_FROM_WIN32(ERROR_INVALID_STATE)` (`0x8007139F`): returned when another running
@@ -407,6 +480,9 @@ struct AsyncWebViewState {
     allowed_origin: Option<String>,
     bridge_token: Option<String>,
     is_game_overlay: bool,
+    standalone_game_windows: bool,
+    dark_theme: bool,
+    prewarm_generation: u64,
     pending_content: Option<PendingContent>,
     pending_scripts: VecDeque<String>,
     visible: bool,
@@ -472,8 +548,9 @@ impl WindowsDCompHost {
             let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         }
 
-        // Ensure class background brush is dark even if attach_to_hwnd is called directly.
-        install_dark_class_background(hwnd);
+        // Ensure class background brush and DWM theme match the configured theme & window mode.
+        install_window_class_background(hwnd, config.dark_theme, config.transparent);
+        apply_dwm_theme_attributes(hwnd, config.dark_theme);
 
         // 1. DirectComposition2 desktop device, HWND target, and 2-visual tree (bottom=map, top=UI).
         let dcomp_device: IDCompositionDesktopDevice = unsafe {
@@ -578,6 +655,9 @@ impl WindowsDCompHost {
             allowed_origin,
             bridge_token,
             is_game_overlay: config.transparent,
+            standalone_game_windows: config.standalone_game_windows,
+            dark_theme: config.dark_theme,
+            prewarm_generation: 0,
             pending_content: config.initial_url.map(PendingContent::Url),
             pending_scripts: VecDeque::new(),
             visible: config.initial_visible,
@@ -825,6 +905,7 @@ impl WindowsDCompHost {
             }
             st.used_isolated_user_data_fallback = true;
             st.recovering = true;
+            st.prewarm_generation = st.prewarm_generation.wrapping_add(1);
             st.suspend_requested = false;
             st.webview_has_focus = false;
             st.input_suppressed_until = None;
@@ -1528,6 +1609,63 @@ impl WindowsDCompHost {
         st.managed_popouts.values().any(|p| p.hwnd == fg)
     }
 
+    /// Enable or disable managed standalone owned OS game windows at runtime.
+    /// When disabled, bumps `prewarm_generation` and destroys any background pre-warmed popout
+    /// controllers; when enabled in game-overlay mode, ensures one pre-warmed slot is ready.
+    pub fn set_standalone_game_windows(&mut self, enabled: bool) {
+        let (should_prewarm, prewarmed) = {
+            let mut st = self.state.borrow_mut();
+            if st.standalone_game_windows == enabled {
+                return;
+            }
+            st.standalone_game_windows = enabled;
+            if !enabled {
+                st.prewarm_generation = st.prewarm_generation.wrapping_add(1);
+                (false, st.prewarmed_popouts.drain(..).collect::<Vec<_>>())
+            } else {
+                (st.ready && st.is_game_overlay, Vec::new())
+            }
+        };
+        for p in prewarmed {
+            destroy_owned_popout_window(p.hwnd, Some(p.controller));
+        }
+        if should_prewarm {
+            ensure_prewarmed_popout(&self.state);
+        }
+    }
+
+    /// Synchronize DWM dark/light mode, flat border color, class background brush, and all
+    /// owned popout WebView2 default background colors with the active theme.
+    pub fn set_theme_dark(&mut self, dark: bool) {
+        let (is_game, popouts) = {
+            let mut st = self.state.borrow_mut();
+            if st.dark_theme == dark {
+                return;
+            }
+            st.dark_theme = dark;
+            let mut popouts: Vec<(HWND, ICoreWebView2Controller)> = st
+                .managed_popouts
+                .values()
+                .map(|p| (p.hwnd, p.controller.clone()))
+                .collect();
+            for p in &st.prewarmed_popouts {
+                popouts.push((p.hwnd, p.controller.clone()));
+            }
+            (st.is_game_overlay, popouts)
+        };
+        install_window_class_background(self.hwnd, dark, is_game);
+        apply_dwm_theme_attributes(self.hwnd, dark);
+        let bg = owned_popout_bg_color(dark);
+        for (child_hwnd, controller) in popouts {
+            apply_owned_popout_dwm_chrome(child_hwnd, dark);
+            unsafe {
+                if let Ok(ctrl2) = controller.cast::<ICoreWebView2Controller2>() {
+                    let _ = ctrl2.SetDefaultBackgroundColor(bg);
+                }
+            }
+        }
+    }
+
     /// Execute a lifecycle, geometry, or native drag/resize command on a managed standalone
     /// owned game window (`slot_id`).
     pub fn execute_popout_command(&mut self, cmd: PopoutWindowCommand) {
@@ -1540,6 +1678,7 @@ impl WindowsDCompHost {
                 height,
                 focus,
                 title,
+                cascade_index,
             } => {
                 let target = {
                     let st = self.state.borrow();
@@ -1556,43 +1695,99 @@ impl WindowsDCompHost {
                         let _ = SetWindowTextW(child_hwnd, PCWSTR(h.as_ptr()));
                     }
                 }
-                let scale = hwnd_dpi_scale(child_hwnd, fallback_scale);
+                let owner_dpi = unsafe { GetDpiForWindow(self.hwnd) };
+                let owner_scale = hwnd_dpi_scale(self.hwnd, fallback_scale);
+                let child_scale_before = hwnd_dpi_scale(child_hwnd, owner_scale);
                 let (cur_w, cur_h) = client_rect_physical_size(child_hwnd).unwrap_or((640, 520));
-                let (pw, ph) = match (width, height) {
-                    (Some(w), Some(h)) => {
-                        let (cw, ch) = clamp_managed_popout_dimensions(w, h);
-                        (
-                            ((cw as f64) * scale).round().max(1.0) as i32,
-                            ((ch as f64) * scale).round().max(1.0) as i32,
-                        )
-                    }
-                    (Some(w), None) => {
-                        let (cw, _) = clamp_managed_popout_dimensions(w, 520);
-                        (((cw as f64) * scale).round().max(1.0) as i32, cur_h)
-                    }
-                    (None, Some(h)) => {
-                        let (_, ch) = clamp_managed_popout_dimensions(640, h);
-                        (cur_w, ((ch as f64) * scale).round().max(1.0) as i32)
-                    }
-                    (None, None) => (cur_w, cur_h),
-                };
+                let cur_lw = ((cur_w as f64) / child_scale_before).round().max(1.0) as u32;
+                let cur_lh = ((cur_h as f64) / child_scale_before).round().max(1.0) as u32;
+                let (target_lw, target_lh) = clamp_managed_popout_dimensions(
+                    width.unwrap_or(cur_lw),
+                    height.unwrap_or(cur_lh),
+                );
+                let mut pw = ((target_lw as f64) * owner_scale).round().max(1.0) as i32;
+                let mut ph = ((target_lh as f64) * owner_scale).round().max(1.0) as i32;
                 let mut flags = SWP_NOZORDER | SWP_SHOWWINDOW | SWP_FRAMECHANGED;
                 if !focus {
                     flags |= SWP_NOACTIVATE;
                 }
-                let (px, py) = if let (Some(lx), Some(ly)) = (x, y) {
-                    clamp_physical_position_to_virtual_screen(
-                        ((lx as f64) * scale).round() as i32,
-                        ((ly as f64) * scale).round() as i32,
+                let (px, py) = match (x, y) {
+                    (Some(lx), Some(ly)) => clamp_physical_position_to_virtual_screen(
+                        ((lx as f64) * owner_scale).round() as i32,
+                        ((ly as f64) * owner_scale).round() as i32,
                         pw,
                         ph,
-                    )
-                } else {
-                    flags |= SWP_NOMOVE;
-                    (0, 0)
+                    ),
+                    (None, None) => {
+                        let mut owner_rect = RECT::default();
+                        if unsafe { GetWindowRect(self.hwnd, &mut owner_rect) }.is_ok() {
+                            compute_cascaded_popout_position(
+                                (
+                                    owner_rect.left,
+                                    owner_rect.top,
+                                    owner_rect.right,
+                                    owner_rect.bottom,
+                                ),
+                                owner_scale,
+                                pw,
+                                ph,
+                                cascade_index,
+                                virtual_screen_rect(),
+                            )
+                        } else {
+                            flags |= SWP_NOMOVE;
+                            (0, 0)
+                        }
+                    }
+                    (ox, oy) => {
+                        let mut owner_rect = RECT::default();
+                        if unsafe { GetWindowRect(self.hwnd, &mut owner_rect) }.is_ok() {
+                            let (cx, cy) = compute_cascaded_popout_position(
+                                (
+                                    owner_rect.left,
+                                    owner_rect.top,
+                                    owner_rect.right,
+                                    owner_rect.bottom,
+                                ),
+                                owner_scale,
+                                pw,
+                                ph,
+                                cascade_index,
+                                virtual_screen_rect(),
+                            );
+                            let raw_x =
+                                ox.map_or(cx, |lx| ((lx as f64) * owner_scale).round() as i32);
+                            let raw_y =
+                                oy.map_or(cy, |ly| ((ly as f64) * owner_scale).round() as i32);
+                            clamp_physical_position_to_virtual_screen(raw_x, raw_y, pw, ph)
+                        } else {
+                            flags |= SWP_NOMOVE;
+                            (0, 0)
+                        }
+                    }
                 };
                 unsafe {
                     let _ = SetWindowPos(child_hwnd, None, px, py, pw, ph, flags);
+                    // Re-apply physical size if `SetWindowPos` landed on a monitor whose DPI
+                    // differs from the owner window's monitor DPI.
+                    let post_dpi = GetDpiForWindow(child_hwnd);
+                    if post_dpi >= 48
+                        && (post_dpi != owner_dpi
+                            || ((post_dpi as f64) / 96.0 - owner_scale).abs() > 1e-4)
+                    {
+                        let dest_scale = (post_dpi as f64) / 96.0;
+                        let adj_w = ((target_lw as f64) * dest_scale).round().max(1.0) as i32;
+                        let adj_h = ((target_lh as f64) * dest_scale).round().max(1.0) as i32;
+                        if adj_w != pw || adj_h != ph {
+                            pw = adj_w;
+                            ph = adj_h;
+                            let mut adj_flags = SWP_NOZORDER | SWP_NOMOVE | SWP_FRAMECHANGED;
+                            if !focus {
+                                adj_flags |= SWP_NOACTIVATE;
+                            }
+                            let _ = SetWindowPos(child_hwnd, None, 0, 0, pw, ph, adj_flags);
+                        }
+                    }
                     let _ = controller.SetIsVisible(true);
                     let (rw, rh) = client_rect_physical_size(child_hwnd).unwrap_or((pw, ph));
                     let _ = controller.SetBounds(RECT {
@@ -1644,16 +1839,30 @@ impl WindowsDCompHost {
                 let Some((child_hwnd, controller, fallback_scale)) = target else {
                     return;
                 };
-                let scale = hwnd_dpi_scale(child_hwnd, fallback_scale);
-                let (cur_w, cur_h) = client_rect_physical_size(child_hwnd).unwrap_or((640, 520));
+                let owner_dpi = unsafe { GetDpiForWindow(self.hwnd) };
+                let owner_scale = hwnd_dpi_scale(self.hwnd, fallback_scale);
+                let child_scale_before = hwnd_dpi_scale(child_hwnd, owner_scale);
+                let has_move = x.is_some() && y.is_some();
                 let has_size = width.is_some() || height.is_some();
-                let (pw, ph) = if has_size {
-                    let lw = width.unwrap_or(((cur_w as f64) / scale).round().max(1.0) as u32);
-                    let lh = height.unwrap_or(((cur_h as f64) / scale).round().max(1.0) as u32);
-                    let (cw, ch) = clamp_managed_popout_dimensions(lw, lh);
+                // Use owner-relative DPI whenever `(x, y)` moves the popout so stale primary-monitor
+                // `child_hwnd` DPI before moving never mis-scales position or size.
+                let initial_scale = if has_move {
+                    owner_scale
+                } else {
+                    child_scale_before
+                };
+                let (cur_w, cur_h) = client_rect_physical_size(child_hwnd).unwrap_or((640, 520));
+                let (target_lw, target_lh) = {
+                    let lw =
+                        width.unwrap_or(((cur_w as f64) / child_scale_before).round().max(1.0) as u32);
+                    let lh = height
+                        .unwrap_or(((cur_h as f64) / child_scale_before).round().max(1.0) as u32);
+                    clamp_managed_popout_dimensions(lw, lh)
+                };
+                let (mut pw, mut ph) = if has_size {
                     (
-                        ((cw as f64) * scale).round().max(1.0) as i32,
-                        ((ch as f64) * scale).round().max(1.0) as i32,
+                        ((target_lw as f64) * initial_scale).round().max(1.0) as i32,
+                        ((target_lh as f64) * initial_scale).round().max(1.0) as i32,
                     )
                 } else {
                     (cur_w, cur_h)
@@ -1664,8 +1873,8 @@ impl WindowsDCompHost {
                 }
                 let (px, py) = if let (Some(lx), Some(ly)) = (x, y) {
                     clamp_physical_position_to_virtual_screen(
-                        ((lx as f64) * scale).round() as i32,
-                        ((ly as f64) * scale).round() as i32,
+                        ((lx as f64) * owner_scale).round() as i32,
+                        ((ly as f64) * owner_scale).round() as i32,
                         pw,
                         ph,
                     )
@@ -1675,7 +1884,31 @@ impl WindowsDCompHost {
                 };
                 unsafe {
                     let _ = SetWindowPos(child_hwnd, None, px, py, pw, ph, flags);
-                    if has_size {
+                    if has_move && has_size {
+                        let post_dpi = GetDpiForWindow(child_hwnd);
+                        if post_dpi >= 48
+                            && (post_dpi != owner_dpi
+                                || ((post_dpi as f64) / 96.0 - initial_scale).abs() > 1e-4)
+                        {
+                            let dest_scale = (post_dpi as f64) / 96.0;
+                            let adj_w = ((target_lw as f64) * dest_scale).round().max(1.0) as i32;
+                            let adj_h = ((target_lh as f64) * dest_scale).round().max(1.0) as i32;
+                            if adj_w != pw || adj_h != ph {
+                                pw = adj_w;
+                                ph = adj_h;
+                                let _ = SetWindowPos(
+                                    child_hwnd,
+                                    None,
+                                    0,
+                                    0,
+                                    pw,
+                                    ph,
+                                    SWP_NOZORDER | SWP_NOMOVE | SWP_NOACTIVATE,
+                                );
+                            }
+                        }
+                    }
+                    if has_size || has_move {
                         let (rw, rh) = client_rect_physical_size(child_hwnd).unwrap_or((pw, ph));
                         let _ = controller.SetBounds(RECT {
                             left: 0,
@@ -1754,21 +1987,7 @@ impl WindowsDCompHost {
                 }
             }
             PopoutWindowCommand::CloseAll => {
-                let (managed, prewarmed) = {
-                    let mut st = self.state.borrow_mut();
-                    st.hwnd_to_slot.clear();
-                    let managed: Vec<ManagedPopoutWindow> =
-                        st.managed_popouts.drain().map(|(_, v)| v).collect();
-                    let prewarmed: Vec<PrewarmedPopout> = st.prewarmed_popouts.drain(..).collect();
-                    (managed, prewarmed)
-                };
-                for mut p in managed {
-                    p.destroying = true;
-                    destroy_owned_popout_window(p.hwnd, Some(p.controller));
-                }
-                for p in prewarmed {
-                    destroy_owned_popout_window(p.hwnd, Some(p.controller));
-                }
+                teardown_all_owned_popouts(&self.state);
             }
         }
     }
@@ -1784,6 +2003,7 @@ impl Drop for WindowsDCompHost {
             // Invalidate any in-flight async environment/controller creation callbacks so they
             // cannot attach a WebView2 controller to `self.hwnd` after fallback to egui.
             st.init_generation = st.init_generation.wrapping_add(1);
+            st.prewarm_generation = st.prewarm_generation.wrapping_add(1);
             st.ready = false;
             st.hwnd_to_slot.clear();
             (
@@ -2240,94 +2460,7 @@ fn finish_composition_setup(
 
     // 2. Filter default context menu: suppress on bare non-editable/non-selection surfaces unless
     //    DevTools is enabled, and prune browser chrome entries down to the editing allowlist.
-    if let Ok(wv11) = webview.cast::<ICoreWebView2_11>() {
-        let ctx_handler = ContextMenuRequestedEventHandler::create(Box::new(move |_, args| {
-            let Some(args) = args else {
-                return Ok(());
-            };
-            unsafe {
-                let (is_editable, has_selection) = match args.ContextMenuTarget() {
-                    Ok(target) => {
-                        let mut editable = BOOL(0);
-                        let mut selection = BOOL(0);
-                        let _ = target.IsEditable(&mut editable);
-                        let _ = target.HasSelection(&mut selection);
-                        (editable.as_bool(), selection.as_bool())
-                    }
-                    Err(_) => (false, false),
-                };
-                if !is_editable && !has_selection && !enable_devtools {
-                    let _ = args.SetHandled(true);
-                    return Ok(());
-                }
-                let Ok(items) = args.MenuItems() else {
-                    let _ = args.SetHandled(true);
-                    return Ok(());
-                };
-                let mut count = 0u32;
-                if items.Count(&mut count).is_err() || count == 0 {
-                    let _ = args.SetHandled(true);
-                    return Ok(());
-                }
-
-                // Prune disallowed entries and trailing/duplicate separators in reverse order.
-                let mut seen_non_sep_after = false;
-                let mut prev_kept_sep = false;
-                for idx in (0..count).rev() {
-                    let Ok(item) = items.GetValueAtIndex(idx) else {
-                        let _ = items.RemoveValueAtIndex(idx);
-                        continue;
-                    };
-                    let mut kind = COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_COMMAND;
-                    let _ = item.Kind(&mut kind);
-                    if kind == COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_SEPARATOR {
-                        if !seen_non_sep_after || prev_kept_sep {
-                            let _ = items.RemoveValueAtIndex(idx);
-                        } else {
-                            prev_kept_sep = true;
-                        }
-                        continue;
-                    }
-                    let mut raw_name = PWSTR::null();
-                    let name = if item.Name(&mut raw_name).is_ok() {
-                        take_pwstr(raw_name)
-                    } else {
-                        String::new()
-                    };
-                    if is_allowed_context_menu_name(&name, enable_devtools) {
-                        seen_non_sep_after = true;
-                        prev_kept_sep = false;
-                    } else {
-                        let _ = items.RemoveValueAtIndex(idx);
-                    }
-                }
-
-                // Strip any remaining leading separator(s) and suppress if empty.
-                loop {
-                    let mut remaining = 0u32;
-                    if items.Count(&mut remaining).is_err() || remaining == 0 {
-                        let _ = args.SetHandled(true);
-                        break;
-                    }
-                    let Ok(first) = items.GetValueAtIndex(0) else {
-                        break;
-                    };
-                    let mut kind = COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_COMMAND;
-                    let _ = first.Kind(&mut kind);
-                    if kind == COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_SEPARATOR {
-                        let _ = items.RemoveValueAtIndex(0);
-                    } else {
-                        break;
-                    }
-                }
-            }
-            Ok(())
-        }));
-        let mut ctx_token = 0i64;
-        unsafe {
-            let _ = wv11.add_ContextMenuRequested(&ctx_handler, &mut ctx_token);
-        }
-    }
+    register_filtered_context_menu_handler(&webview, enable_devtools);
 
     // 3. Managed standalone owned pop-out windows (`about:blank?dmrun_slot=...&token=...`)
     //    authenticated with the per-process loopback bridge token (allowed without user gesture
@@ -2580,6 +2713,11 @@ fn finish_composition_setup(
             return Ok(());
         }
 
+        // Tear down ALL owned popouts (active + prewarmed) and bump `prewarm_generation`
+        // before BOTH render-process reload and full environment recreation so dead controllers
+        // or stale browser-environment handles can never poison new standalone game windows.
+        teardown_all_owned_popouts(&state_pf);
+
         let mut reload_ok = false;
         if is_reloadable {
             let (dcomp_pf, wv_opt, ctrl_opt, last_url, w, h, scale) = {
@@ -2642,6 +2780,7 @@ fn finish_composition_setup(
             tracing::warn!(
                 "WebView2 ProcessFailed({kind_label}): tearing down dead controller and recreating WebView2 environment"
             );
+            teardown_all_owned_popouts(&state_pf);
             let (dcomp_pf, old_comp, old_ctrl, old_wv, old_env) = {
                 let mut st = state_pf.borrow_mut();
                 st.ready = false;
@@ -2769,7 +2908,7 @@ fn finish_composition_setup(
         st.recovering = false;
         st.input_suppressed_until = None;
         st.events.push_back(NativeWebViewEvent::Ready);
-        st.is_game_overlay
+        st.is_game_overlay && st.standalone_game_windows
     };
     if should_prewarm {
         ensure_prewarmed_popout(state);
@@ -2792,19 +2931,25 @@ fn hwnd_dpi_scale(hwnd: HWND, fallback: f64) -> f64 {
     }
 }
 
-fn clamp_physical_position_to_virtual_screen(x: i32, y: i32, w: i32, h: i32) -> (i32, i32) {
+fn virtual_screen_rect() -> (i32, i32, i32, i32) {
     unsafe {
-        let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
-        let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
-        let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
-        let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
-        if vw <= 0 || vh <= 0 {
-            return (x, y);
-        }
-        let max_x = (vx + vw - w.min(vw)).max(vx);
-        let max_y = (vy + vh - h.min(vh)).max(vy);
-        (x.clamp(vx, max_x), y.clamp(vy, max_y))
+        (
+            GetSystemMetrics(SM_XVIRTUALSCREEN),
+            GetSystemMetrics(SM_YVIRTUALSCREEN),
+            GetSystemMetrics(SM_CXVIRTUALSCREEN),
+            GetSystemMetrics(SM_CYVIRTUALSCREEN),
+        )
     }
+}
+
+fn clamp_physical_position_to_virtual_screen(x: i32, y: i32, w: i32, h: i32) -> (i32, i32) {
+    let (vx, vy, vw, vh) = virtual_screen_rect();
+    if vw <= 0 || vh <= 0 {
+        return (x, y);
+    }
+    let max_x = (vx + vw - w.min(vw)).max(vx);
+    let max_y = (vy + vh - h.min(vh)).max(vy);
+    (x.clamp(vx, max_x), y.clamp(vy, max_y))
 }
 
 fn start_owned_popout_syscommand(hwnd: HWND, syscommand: u32) -> bool {
@@ -2817,6 +2962,9 @@ fn start_owned_popout_syscommand(hwnd: HWND, syscommand: u32) -> bool {
         if GetAsyncKeyState(i32::from(primary_vk.0)) >= 0 {
             return false;
         }
+        if GetForegroundWindow() != hwnd {
+            let _ = SetForegroundWindow(hwnd);
+        }
         let _ = ReleaseCapture();
         PostMessageW(
             Some(hwnd),
@@ -2828,29 +2976,16 @@ fn start_owned_popout_syscommand(hwnd: HWND, syscommand: u32) -> bool {
     }
 }
 
-fn apply_owned_popout_dwm_chrome(hwnd: HWND) {
+fn apply_owned_popout_dwm_chrome(hwnd: HWND, dark: bool) {
+    install_window_class_background(hwnd, dark, true);
+    apply_dwm_theme_attributes(hwnd, dark);
     unsafe {
-        let dark = BOOL(1);
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_USE_IMMERSIVE_DARK_MODE,
-            std::ptr::from_ref(&dark).cast(),
-            std::mem::size_of::<BOOL>() as u32,
-        );
         let corner = DWMWCP_ROUND;
         let _ = DwmSetWindowAttribute(
             hwnd,
             DWMWA_WINDOW_CORNER_PREFERENCE,
             std::ptr::from_ref(&corner).cast(),
             std::mem::size_of_val(&corner) as u32,
-        );
-        // Matches warm slate `--line` `#2c313f` (`COLORREF 0x00BBGGRR`).
-        let border_color: u32 = 0x003F_312C;
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_BORDER_COLOR,
-            std::ptr::from_ref(&border_color).cast(),
-            std::mem::size_of::<u32>() as u32,
         );
         let margins = MARGINS {
             cxLeftWidth: 0,
@@ -2872,7 +3007,7 @@ fn ensure_owned_popout_class_registered() -> Result<(), String> {
                 lpfnWndProc: Some(owned_popout_wnd_proc),
                 hInstance: current_module_hinstance(),
                 hCursor: unsafe { LoadCursorW(None, IDC_ARROW).unwrap_or_default() },
-                hbrBackground: HBRUSH(dark_window_background_brush() as *mut c_void),
+                hbrBackground: HBRUSH(dark_game_background_brush() as *mut c_void),
                 lpszClassName: PCWSTR(class_h.as_ptr()),
                 ..Default::default()
             };
@@ -3031,6 +3166,116 @@ unsafe extern "system" fn owned_popout_wnd_proc(
     }
 }
 
+fn teardown_all_owned_popouts(state: &Rc<RefCell<AsyncWebViewState>>) {
+    let (managed, prewarmed) = {
+        let mut st = state.borrow_mut();
+        st.prewarm_generation = st.prewarm_generation.wrapping_add(1);
+        st.hwnd_to_slot.clear();
+        let managed: Vec<ManagedPopoutWindow> =
+            st.managed_popouts.drain().map(|(_, v)| v).collect();
+        let prewarmed: Vec<PrewarmedPopout> = st.prewarmed_popouts.drain(..).collect();
+        (managed, prewarmed)
+    };
+    for mut p in managed {
+        p.destroying = true;
+        destroy_owned_popout_window(p.hwnd, Some(p.controller));
+    }
+    for p in prewarmed {
+        destroy_owned_popout_window(p.hwnd, Some(p.controller));
+    }
+}
+
+fn register_filtered_context_menu_handler(webview: &ICoreWebView2, enable_devtools: bool) {
+    if let Ok(wv11) = webview.cast::<ICoreWebView2_11>() {
+        let ctx_handler = ContextMenuRequestedEventHandler::create(Box::new(move |_, args| {
+            let Some(args) = args else {
+                return Ok(());
+            };
+            unsafe {
+                let (is_editable, has_selection) = match args.ContextMenuTarget() {
+                    Ok(target) => {
+                        let mut editable = BOOL(0);
+                        let mut selection = BOOL(0);
+                        let _ = target.IsEditable(&mut editable);
+                        let _ = target.HasSelection(&mut selection);
+                        (editable.as_bool(), selection.as_bool())
+                    }
+                    Err(_) => (false, false),
+                };
+                if !is_editable && !has_selection && !enable_devtools {
+                    let _ = args.SetHandled(true);
+                    return Ok(());
+                }
+                let Ok(items) = args.MenuItems() else {
+                    let _ = args.SetHandled(true);
+                    return Ok(());
+                };
+                let mut count = 0u32;
+                if items.Count(&mut count).is_err() || count == 0 {
+                    let _ = args.SetHandled(true);
+                    return Ok(());
+                }
+
+                // Prune disallowed entries and trailing/duplicate separators in reverse order.
+                let mut seen_non_sep_after = false;
+                let mut prev_kept_sep = false;
+                for idx in (0..count).rev() {
+                    let Ok(item) = items.GetValueAtIndex(idx) else {
+                        let _ = items.RemoveValueAtIndex(idx);
+                        continue;
+                    };
+                    let mut kind = COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_COMMAND;
+                    let _ = item.Kind(&mut kind);
+                    if kind == COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_SEPARATOR {
+                        if !seen_non_sep_after || prev_kept_sep {
+                            let _ = items.RemoveValueAtIndex(idx);
+                        } else {
+                            prev_kept_sep = true;
+                        }
+                        continue;
+                    }
+                    let mut raw_name = PWSTR::null();
+                    let name = if item.Name(&mut raw_name).is_ok() {
+                        take_pwstr(raw_name)
+                    } else {
+                        String::new()
+                    };
+                    if is_allowed_context_menu_name(&name, enable_devtools) {
+                        seen_non_sep_after = true;
+                        prev_kept_sep = false;
+                    } else {
+                        let _ = items.RemoveValueAtIndex(idx);
+                    }
+                }
+
+                // Strip any remaining leading separator(s) and suppress if empty.
+                loop {
+                    let mut remaining = 0u32;
+                    if items.Count(&mut remaining).is_err() || remaining == 0 {
+                        let _ = args.SetHandled(true);
+                        break;
+                    }
+                    let Ok(first) = items.GetValueAtIndex(0) else {
+                        break;
+                    };
+                    let mut kind = COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_COMMAND;
+                    let _ = first.Kind(&mut kind);
+                    if kind == COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_SEPARATOR {
+                        let _ = items.RemoveValueAtIndex(0);
+                    } else {
+                        break;
+                    }
+                }
+            }
+            Ok(())
+        }));
+        let mut ctx_token = 0i64;
+        unsafe {
+            let _ = wv11.add_ContextMenuRequested(&ctx_handler, &mut ctx_token);
+        }
+    }
+}
+
 fn create_owned_popout_hwnd(
     owner_hwnd: HWND,
     state: &Rc<RefCell<AsyncWebViewState>>,
@@ -3038,6 +3283,7 @@ fn create_owned_popout_hwnd(
     height_phys: i32,
     x_phys: Option<i32>,
     y_phys: Option<i32>,
+    dark_theme: bool,
 ) -> Result<HWND, String> {
     ensure_owned_popout_class_registered()?;
     let class_h = HSTRING::from(OWNED_POPOUT_CLASS_NAME);
@@ -3049,12 +3295,14 @@ fn create_owned_popout_hwnd(
     // Passing `owner_hwnd` as `hwndParent` with `WS_POPUP` and NO `WS_EX_APPWINDOW` creates a
     // true Win32 Owned Window: always above the game window in Z-order, hidden from taskbar,
     // and automatically minimizes/restores alongside the game window (matching BYOND).
+    // Including `WS_SYSMENU` enables `Alt+F4` -> `WM_CLOSE` cleanly while `WM_NCCALCSIZE`
+    // keeps the window 100% frameless.
     let hwnd = unsafe {
         CreateWindowExW(
             WINDOW_EX_STYLE(0),
             PCWSTR(class_h.as_ptr()),
             PCWSTR(title_h.as_ptr()),
-            WS_POPUP | WS_THICKFRAME | WS_CLIPCHILDREN,
+            WS_POPUP | WS_THICKFRAME | WS_SYSMENU | WS_CLIPCHILDREN,
             px,
             py,
             width_phys.max(1),
@@ -3073,7 +3321,7 @@ fn create_owned_popout_hwnd(
     unsafe {
         let _ = SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(userdata) as isize);
     }
-    apply_owned_popout_dwm_chrome(hwnd);
+    apply_owned_popout_dwm_chrome(hwnd, dark_theme);
     Ok(hwnd)
 }
 
@@ -3097,15 +3345,11 @@ fn configure_owned_popout_webview(
     webview: &ICoreWebView2,
     state: &Rc<RefCell<AsyncWebViewState>>,
     enable_devtools: bool,
+    dark_theme: bool,
 ) {
     unsafe {
         if let Ok(ctrl2) = controller.cast::<ICoreWebView2Controller2>() {
-            let _ = ctrl2.SetDefaultBackgroundColor(COREWEBVIEW2_COLOR {
-                A: 255,
-                R: 24,
-                G: 24,
-                B: 24,
-            });
+            let _ = ctrl2.SetDefaultBackgroundColor(owned_popout_bg_color(dark_theme));
         }
         if let Ok(settings) = webview.Settings() {
             let _ = settings.SetAreDevToolsEnabled(enable_devtools);
@@ -3137,6 +3381,9 @@ fn configure_owned_popout_webview(
             let _ = ctrl4.SetAllowExternalDrop(false);
         }
     }
+
+    // Filter context menu down to edit-only allowlist (never expose Edge browser menu).
+    register_filtered_context_menu_handler(webview, enable_devtools);
 
     // Block browser hardware keys while delivering DOM keys; allow DevTools shortcut when enabled.
     let wv_accel = webview.clone();
@@ -3236,10 +3483,22 @@ fn configure_owned_popout_webview(
 /// Maintain 1 hot pre-warmed owned `HWND + ICoreWebView2Controller` in the background so
 /// `NewWindowRequested` can bind `args.SetNewWindow()` synchronously with zero deferral stall.
 fn ensure_prewarmed_popout(state: &Rc<RefCell<AsyncWebViewState>>) {
-    let (env, owner_hwnd, scale, enable_devtools, expected_gen) = {
+    let (
+        env,
+        owner_hwnd,
+        scale,
+        enable_devtools,
+        dark_theme,
+        expected_gen,
+        expected_prewarm_gen,
+    ) = {
         let mut st = state.borrow_mut();
-        if !st.ready || !st.is_game_overlay || st.prewarmed_popouts.len() + st.prewarm_in_flight >= 1
-        {
+        if !should_prewarm_owned_popout(
+            st.ready,
+            st.is_game_overlay,
+            st.standalone_game_windows,
+            st.prewarmed_popouts.len() + st.prewarm_in_flight,
+        ) {
             return;
         }
         let Some(env) = st.env.clone() else {
@@ -3251,12 +3510,23 @@ fn ensure_prewarmed_popout(state: &Rc<RefCell<AsyncWebViewState>>) {
             st.owner_hwnd,
             st.scale_factor,
             st.enable_devtools,
+            st.dark_theme,
             st.init_generation,
+            st.prewarm_generation,
         )
     };
-    let pw = (640.0 * scale).round().max(240.0) as i32;
-    let ph = (520.0 * scale).round().max(160.0) as i32;
-    let child_hwnd = match create_owned_popout_hwnd(owner_hwnd, state, pw, ph, None, None) {
+    let owner_scale = hwnd_dpi_scale(owner_hwnd, scale);
+    let pw = (640.0 * owner_scale).round().max(240.0) as i32;
+    let ph = (520.0 * owner_scale).round().max(160.0) as i32;
+    let child_hwnd = match create_owned_popout_hwnd(
+        owner_hwnd,
+        state,
+        pw,
+        ph,
+        None,
+        None,
+        dark_theme,
+    ) {
         Ok(h) => h,
         Err(err) => {
             tracing::warn!("Failed to pre-warm owned popout HWND: {err}");
@@ -3268,16 +3538,19 @@ fn ensure_prewarmed_popout(state: &Rc<RefCell<AsyncWebViewState>>) {
     let state_cb = Rc::clone(state);
     let handler = CreateCoreWebView2ControllerCompletedHandler::create(Box::new(
         move |hr, ctrl_opt| {
-            {
+            let (still_valid, dark_now) = {
                 let mut st = state_cb.borrow_mut();
                 st.prewarm_in_flight = st.prewarm_in_flight.saturating_sub(1);
-                if st.init_generation != expected_gen || !st.ready {
-                    drop(st);
-                    destroy_owned_popout_window(child_hwnd, ctrl_opt);
-                    return Ok(());
-                }
-            }
-            if hr.is_err() {
+                let valid = should_accept_prewarm_completion(
+                    st.init_generation == expected_gen,
+                    st.prewarm_generation == expected_prewarm_gen,
+                    st.ready,
+                    st.is_game_overlay,
+                    st.standalone_game_windows,
+                );
+                (valid, st.dark_theme)
+            };
+            if !still_valid || hr.is_err() {
                 destroy_owned_popout_window(child_hwnd, ctrl_opt);
                 return Ok(());
             }
@@ -3292,12 +3565,16 @@ fn ensure_prewarmed_popout(state: &Rc<RefCell<AsyncWebViewState>>) {
                     return Ok(());
                 }
             };
+            if dark_now != dark_theme {
+                apply_owned_popout_dwm_chrome(child_hwnd, dark_now);
+            }
             configure_owned_popout_webview(
                 child_hwnd,
                 &controller,
                 &webview,
                 &state_cb,
                 enable_devtools,
+                dark_now,
             );
             unsafe {
                 let _ = controller.SetIsVisible(false);
@@ -3334,15 +3611,20 @@ fn attach_managed_popout_window(
     webview: ICoreWebView2,
     args: &ICoreWebView2NewWindowRequestedEventArgs,
 ) {
-    let fallback_scale = state.borrow().scale_factor;
-    let scale = hwnd_dpi_scale(child_hwnd, fallback_scale);
-    let pw = ((spec.width as f64) * scale).round().max(1.0) as i32;
-    let ph = ((spec.height as f64) * scale).round().max(1.0) as i32;
+    let (owner_hwnd, fallback_scale, dark_theme) = {
+        let st = state.borrow();
+        (st.owner_hwnd, st.scale_factor, st.dark_theme)
+    };
+    let owner_dpi = unsafe { GetDpiForWindow(owner_hwnd) };
+    let owner_scale = hwnd_dpi_scale(owner_hwnd, fallback_scale);
+    let mut pw = ((spec.width as f64) * owner_scale).round().max(1.0) as i32;
+    let mut ph = ((spec.height as f64) * owner_scale).round().max(1.0) as i32;
     let mut flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED;
+    let has_move = spec.x.is_some() && spec.y.is_some();
     let (px, py) = match (spec.x, spec.y) {
         (Some(lx), Some(ly)) => clamp_physical_position_to_virtual_screen(
-            ((lx as f64) * scale).round() as i32,
-            ((ly as f64) * scale).round() as i32,
+            ((lx as f64) * owner_scale).round() as i32,
+            ((ly as f64) * owner_scale).round() as i32,
             pw,
             ph,
         ),
@@ -3381,8 +3663,36 @@ fn attach_managed_popout_window(
         destroy_owned_popout_window(old.hwnd, Some(old.controller));
     }
 
+    apply_owned_popout_dwm_chrome(child_hwnd, dark_theme);
     unsafe {
+        if let Ok(ctrl2) = controller.cast::<ICoreWebView2Controller2>() {
+            let _ = ctrl2.SetDefaultBackgroundColor(owned_popout_bg_color(dark_theme));
+        }
         let _ = SetWindowPos(child_hwnd, None, px, py, pw, ph, flags);
+        if has_move {
+            let post_dpi = GetDpiForWindow(child_hwnd);
+            if post_dpi >= 48
+                && (post_dpi != owner_dpi
+                    || ((post_dpi as f64) / 96.0 - owner_scale).abs() > 1e-4)
+            {
+                let dest_scale = (post_dpi as f64) / 96.0;
+                let adj_w = ((spec.width as f64) * dest_scale).round().max(1.0) as i32;
+                let adj_h = ((spec.height as f64) * dest_scale).round().max(1.0) as i32;
+                if adj_w != pw || adj_h != ph {
+                    pw = adj_w;
+                    ph = adj_h;
+                    let _ = SetWindowPos(
+                        child_hwnd,
+                        None,
+                        0,
+                        0,
+                        pw,
+                        ph,
+                        SWP_NOZORDER | SWP_NOMOVE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                    );
+                }
+            }
+        }
         let (rw, rh) = client_rect_physical_size(child_hwnd).unwrap_or((pw, ph));
         let _ = controller.SetBounds(RECT {
             left: 0,
@@ -3413,12 +3723,16 @@ fn handle_managed_new_window_request(
             spec.hidden
         );
         attach_managed_popout_window(state, &spec, hot.hwnd, hot.controller, hot.webview, args);
-        ensure_prewarmed_popout(state);
+        // Only replenish a background pre-warm controller for visible windows so a hidden JS
+        // pre-warm slot never triggers a redundant 2nd Rust pre-warm controller.
+        if should_replenish_prewarm_after_bind(spec.hidden) {
+            ensure_prewarmed_popout(state);
+        }
         return;
     }
 
     // Fallback path: create a fresh owned controller via WebView2 Deferral.
-    let (env, owner_hwnd, scale, enable_devtools, expected_gen) = {
+    let (env, owner_hwnd, scale, enable_devtools, dark_theme, expected_gen) = {
         let st = state.borrow();
         let Some(env) = st.env.clone() else {
             let _ = unsafe { args.SetHandled(true) };
@@ -3429,6 +3743,7 @@ fn handle_managed_new_window_request(
             st.owner_hwnd,
             st.scale_factor,
             st.enable_devtools,
+            st.dark_theme,
             st.init_generation,
         )
     };
@@ -3440,9 +3755,18 @@ fn handle_managed_new_window_request(
             return;
         }
     };
-    let pw = ((spec.width as f64) * scale).round().max(240.0) as i32;
-    let ph = ((spec.height as f64) * scale).round().max(160.0) as i32;
-    let child_hwnd = match create_owned_popout_hwnd(owner_hwnd, state, pw, ph, None, None) {
+    let owner_scale = hwnd_dpi_scale(owner_hwnd, scale);
+    let pw = ((spec.width as f64) * owner_scale).round().max(240.0) as i32;
+    let ph = ((spec.height as f64) * owner_scale).round().max(160.0) as i32;
+    let child_hwnd = match create_owned_popout_hwnd(
+        owner_hwnd,
+        state,
+        pw,
+        ph,
+        None,
+        None,
+        dark_theme,
+    ) {
         Ok(h) => h,
         Err(err) => {
             tracing::warn!("create_owned_popout_hwnd fallback failed: {err}");
@@ -3457,7 +3781,10 @@ fn handle_managed_new_window_request(
     let state_cb = Rc::clone(state);
     let handler = CreateCoreWebView2ControllerCompletedHandler::create(Box::new(
         move |hr, ctrl_opt| {
-            let alive = state_cb.borrow().init_generation == expected_gen;
+            let (alive, dark_now) = {
+                let st = state_cb.borrow();
+                (st.init_generation == expected_gen, st.dark_theme)
+            };
             if !alive || hr.is_err() {
                 destroy_owned_popout_window(child_hwnd, ctrl_opt);
                 unsafe {
@@ -3491,7 +3818,9 @@ fn handle_managed_new_window_request(
                 &webview,
                 &state_cb,
                 enable_devtools,
+                dark_now,
             );
+            let replenish = should_replenish_prewarm_after_bind(spec.hidden);
             attach_managed_popout_window(
                 &state_cb,
                 &spec,
@@ -3503,7 +3832,9 @@ fn handle_managed_new_window_request(
             unsafe {
                 let _ = deferral.Complete();
             }
-            ensure_prewarmed_popout(&state_cb);
+            if replenish {
+                ensure_prewarmed_popout(&state_cb);
+            }
             Ok(())
         },
     ));

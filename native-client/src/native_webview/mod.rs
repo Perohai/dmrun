@@ -84,6 +84,12 @@ pub struct NativeWebViewConfig {
     /// `wgpu` canvas. When `false` (Launcher mode), pack an opaque WebView directly to avoid
     /// unnecessary alpha-overlay compositing overhead (critical on Linux GTK3/WebKitGTK).
     pub transparent: bool,
+    /// Whether managed standalone owned OS game windows (`window.open` pool) are enabled.
+    /// When `false`, background WebView2 controller pre-warming is skipped.
+    pub standalone_game_windows: bool,
+    /// Initial dark (`true`) or light (`false`) theme preference for native window chrome
+    /// (Windows DWM dark mode, border color, class brush, popout background, Linux GTK fills).
+    pub dark_theme: bool,
 }
 
 impl Default for NativeWebViewConfig {
@@ -98,6 +104,8 @@ impl Default for NativeWebViewConfig {
             scale_factor: 1.0,
             enable_devtools: devtools_enabled_from_env(),
             transparent: true,
+            standalone_game_windows: true,
+            dark_theme: true,
         }
     }
 }
@@ -382,6 +390,84 @@ pub struct ManagedPopoutSpec {
     pub y: Option<i32>,
 }
 
+/// Pure guard controlling whether the host may pre-warm one background standalone popout
+/// controller (only in game-overlay mode when `standalone_game_windows` is enabled and no
+/// pre-warmed or in-flight controller already exists).
+#[inline]
+pub const fn should_prewarm_owned_popout(
+    ready: bool,
+    is_game_overlay: bool,
+    standalone_game_windows: bool,
+    existing_plus_in_flight: usize,
+) -> bool {
+    ready && is_game_overlay && standalone_game_windows && existing_plus_in_flight < 1
+}
+
+/// Pure guard deciding whether an async pre-warm completion should be retained in the pool
+/// or immediately destroyed because generation/mode/setting changed while in flight.
+#[inline]
+pub const fn should_accept_prewarm_completion(
+    init_gen_matches: bool,
+    prewarm_gen_matches: bool,
+    ready: bool,
+    is_game_overlay: bool,
+    standalone_game_windows: bool,
+) -> bool {
+    init_gen_matches
+        && prewarm_gen_matches
+        && ready
+        && is_game_overlay
+        && standalone_game_windows
+}
+
+/// Pure guard preventing double pre-warming: hidden JS pre-warm slots must NOT trigger a
+/// redundant second Rust background pre-warm controller.
+#[inline]
+pub const fn should_replenish_prewarm_after_bind(hidden: bool) -> bool {
+    !hidden
+}
+
+/// Compute the centered + cascaded physical screen position `(x, y)` for a managed standalone
+/// popout window relative to its owner window's physical rectangle `(left, top, right, bottom)`
+/// and DPI scale, offset by `(cascade_index % 6) * 28` logical pixels and clamped inside
+/// `virtual_screen = (vx, vy, vw, vh)`.
+pub fn compute_cascaded_popout_position(
+    owner_rect: (i32, i32, i32, i32),
+    owner_scale: f64,
+    popout_w_phys: i32,
+    popout_h_phys: i32,
+    cascade_index: Option<u32>,
+    virtual_screen: (i32, i32, i32, i32),
+) -> (i32, i32) {
+    let scale = if owner_scale.is_finite() && owner_scale > 0.0 {
+        owner_scale
+    } else {
+        1.0
+    };
+    let (ol, ot, or_, ob) = owner_rect;
+    let owner_w = (or_ - ol).max(1);
+    let owner_h = (ob - ot).max(1);
+    let w = popout_w_phys.max(1);
+    let h = popout_h_phys.max(1);
+    let step = (cascade_index.unwrap_or(0) % 6) * 28;
+    let offset_phys = ((step as f64) * scale).round() as i32;
+    let raw_x = ol + (owner_w - w) / 2 + offset_phys;
+    let raw_y = ot + (owner_h - h) / 2 + offset_phys;
+    let (vx, vy, vw, vh) = virtual_screen;
+    if vw <= 0 || vh <= 0 {
+        return (raw_x, raw_y);
+    }
+    let max_x = (vx + vw - w.min(vw)).max(vx);
+    let max_y = (vy + vh - h.min(vh)).max(vy);
+    (raw_x.clamp(vx, max_x), raw_y.clamp(vy, max_y))
+}
+
+/// Win32 `WM_SYSCOMMAND` `wParam` combining `SC_SIZE` (`0xF000`) with `WMSZ_*` for native resize.
+#[inline]
+pub const fn win32_resize_syscommand(edge: WindowResizeEdge) -> u32 {
+    0xF000 | edge.to_win32_wmsz()
+}
+
 /// Host commands controlling managed standalone owned game windows (`slot_id`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PopoutWindowCommand {
@@ -393,6 +479,7 @@ pub enum PopoutWindowCommand {
         height: Option<u32>,
         focus: bool,
         title: Option<String>,
+        cascade_index: Option<u32>,
     },
     Hide {
         slot_id: String,
@@ -448,6 +535,14 @@ fn parse_opt_u32(v: Option<&serde_json::Value>) -> Option<u32> {
     Some(n.round() as u32)
 }
 
+fn parse_opt_nonneg_u32(v: Option<&serde_json::Value>) -> Option<u32> {
+    let n = v?.as_f64()?;
+    if !n.is_finite() || n < 0.0 || n > 10000.0 {
+        return None;
+    }
+    Some(n.round() as u32)
+}
+
 impl PopoutWindowCommand {
     /// Parse a `native_action` `(action, payload)` emitted by the trusted UI shell.
     pub fn from_action_payload(action: &str, payload: &serde_json::Value) -> Option<Self> {
@@ -473,6 +568,11 @@ impl PopoutWindowCommand {
                     .get("title")
                     .and_then(serde_json::Value::as_str)
                     .map(|s| s.chars().take(160).collect()),
+                cascade_index: parse_opt_nonneg_u32(
+                    payload
+                        .get("cascadeIndex")
+                        .or_else(|| payload.get("cascade_index")),
+                ),
             }),
             "popout_window_hide" => Some(Self::Hide { slot_id: slot_id? }),
             "popout_window_bounds" => Some(Self::SetBounds {
@@ -546,12 +646,17 @@ pub fn hit_test_resize_edge(
 }
 
 /// Apply platform-specific frameless chrome attributes (Windows 11 DWM rounded corners,
-/// immersive dark border, and subtle drop shadow without breaking DirectComposition).
-pub fn apply_frameless_chrome(window: &winit::window::Window) {
+/// immersive dark/light mode, flat border, and subtle drop shadow without breaking DirectComposition).
+pub fn apply_frameless_chrome_themed(window: &winit::window::Window, dark: bool) {
     #[cfg(all(target_os = "windows", feature = "webview"))]
-    windows_dcomp::apply_frameless_dwm_chrome(window);
+    windows_dcomp::apply_frameless_dwm_chrome_themed(window, dark);
     #[cfg(not(all(target_os = "windows", feature = "webview")))]
-    let _ = window;
+    let _ = (window, dark);
+}
+
+/// Apply platform-specific frameless chrome attributes using dark theme defaults.
+pub fn apply_frameless_chrome(window: &winit::window::Window) {
+    apply_frameless_chrome_themed(window, true);
 }
 
 /// Reset platform-specific frameless DWM frame extensions after restoring standard OS window
@@ -629,6 +734,62 @@ pub fn start_native_window_drag(window: &winit::window::Window) -> bool {
 #[cfg(not(target_os = "windows"))]
 pub fn start_native_window_drag(window: &winit::window::Window) -> bool {
     window.drag_window().is_ok()
+}
+
+/// Initiate an OS native window edge/corner resize without triggering `winit 0.30`'s Win32
+/// `Window::drag_resize_window()` lockup / stale-state bug.
+///
+/// On Windows, checks live primary mouse button state via `GetSystemMetrics(SM_SWAPBUTTON)` +
+/// `GetAsyncKeyState`, calls `ReleaseCapture()`, and posts `WM_SYSCOMMAND(SC_SIZE | WMSZ_*, 0)`
+/// directly to the `HWND`.
+#[cfg(target_os = "windows")]
+pub fn start_native_window_resize(
+    window: &winit::window::Window,
+    edge: WindowResizeEdge,
+) -> bool {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        GetAsyncKeyState, ReleaseCapture, VK_LBUTTON, VK_RBUTTON,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetSystemMetrics, PostMessageW, SC_SIZE, SM_SWAPBUTTON, WM_SYSCOMMAND,
+    };
+
+    let Ok(handle) = window.window_handle() else {
+        return false;
+    };
+    let RawWindowHandle::Win32(h) = handle.as_raw() else {
+        return false;
+    };
+    let hwnd = HWND(h.hwnd.get() as *mut c_void);
+    unsafe {
+        let primary_vk = if GetSystemMetrics(SM_SWAPBUTTON) != 0 {
+            VK_RBUTTON
+        } else {
+            VK_LBUTTON
+        };
+        if GetAsyncKeyState(i32::from(primary_vk.0)) >= 0 {
+            return false;
+        }
+        let _ = ReleaseCapture();
+        PostMessageW(
+            Some(hwnd),
+            WM_SYSCOMMAND,
+            WPARAM((SC_SIZE | edge.to_win32_wmsz()) as usize),
+            LPARAM(0),
+        )
+        .is_ok()
+    }
+}
+
+/// Initiate an OS native window edge/corner resize on non-Windows platforms.
+#[cfg(not(target_os = "windows"))]
+pub fn start_native_window_resize(
+    window: &winit::window::Window,
+    edge: WindowResizeEdge,
+) -> bool {
+    window.drag_resize_window(edge.to_winit()).is_ok()
 }
 
 /// Asynchronous lifecycle & UI feedback events emitted by the native WebView host.
@@ -1200,6 +1361,27 @@ impl NativeWebViewHost {
         }
     }
 
+    /// Update whether managed standalone owned OS game windows are enabled at runtime.
+    /// When disabled, tears down any background pre-warmed popout controller and prevents future
+    /// pre-warming; when enabled in game-overlay mode, ensures one pre-warmed slot is ready.
+    pub fn set_standalone_game_windows(&mut self, enabled: bool) {
+        match &mut self.inner {
+            #[cfg(all(target_os = "windows", feature = "webview"))]
+            NativeWebViewInner::Windows(w) => w.set_standalone_game_windows(enabled),
+            NativeWebViewInner::Stub(s) => s.set_standalone_game_windows(enabled),
+        }
+    }
+
+    /// Synchronize native OS chrome and owned popout background colors with the active dark/light
+    /// theme (`true` = dark, `false` = light).
+    pub fn set_theme_dark(&mut self, dark: bool) {
+        match &mut self.inner {
+            #[cfg(all(target_os = "windows", feature = "webview"))]
+            NativeWebViewInner::Windows(w) => w.set_theme_dark(dark),
+            NativeWebViewInner::Stub(s) => s.set_theme_dark(dark),
+        }
+    }
+
     /// Resize the WebView overlay to match the window physical pixel dimensions and DPI scale.
     pub fn resize(&mut self, phys_w: u32, phys_h: u32, scale_factor: f64) -> Result<(), String> {
         match &mut self.inner {
@@ -1331,6 +1513,9 @@ mod tests {
         assert_eq!(cfg.scale_factor, 1.0);
         assert!(!cfg.initial_visible);
         assert!(cfg.initial_url.is_none());
+        assert!(cfg.transparent);
+        assert!(cfg.standalone_game_windows);
+        assert!(cfg.dark_theme);
     }
 
     #[test]
@@ -1536,7 +1721,8 @@ mod tests {
                 "width": 520,
                 "height": 440,
                 "focus": false,
-                "title": "Chem Dispenser"
+                "title": "Chem Dispenser",
+                "cascadeIndex": 3
             }),
         )
         .unwrap();
@@ -1550,6 +1736,29 @@ mod tests {
                 height: Some(440),
                 focus: false,
                 title: Some("Chem Dispenser".into()),
+                cascade_index: Some(3),
+            }
+        );
+
+        let show_zero_cascade = PopoutWindowCommand::from_action_payload(
+            "popout_window_show",
+            &serde_json::json!({
+                "slotId": "slot_3",
+                "cascade_index": 0
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            show_zero_cascade,
+            PopoutWindowCommand::Show {
+                slot_id: "slot_3".into(),
+                x: None,
+                y: None,
+                width: None,
+                height: None,
+                focus: true,
+                title: None,
+                cascade_index: Some(0),
             }
         );
 
@@ -1575,5 +1784,94 @@ mod tests {
             &serde_json::json!({ "slotId": "bad/slot" })
         )
         .is_none());
+    }
+
+    #[test]
+    fn win32_resize_syscommand_maps_all_eight_edges_to_sc_size_wmsz() {
+        let cases = [
+            (WindowResizeEdge::West, 0xF001),
+            (WindowResizeEdge::East, 0xF002),
+            (WindowResizeEdge::North, 0xF003),
+            (WindowResizeEdge::NorthWest, 0xF004),
+            (WindowResizeEdge::NorthEast, 0xF005),
+            (WindowResizeEdge::South, 0xF006),
+            (WindowResizeEdge::SouthWest, 0xF007),
+            (WindowResizeEdge::SouthEast, 0xF008),
+        ];
+        for (edge, expected) in cases {
+            assert_eq!(win32_resize_syscommand(edge), expected);
+        }
+    }
+
+    #[test]
+    fn cascaded_popout_position_centers_on_owner_monitor_with_dpi_and_virtual_clamp() {
+        // Secondary 150%-DPI monitor placed to the right of primary 1080p monitor.
+        let virtual_screen = (0, 0, 4480, 1440);
+        let owner_rect = (2000, 100, 3920, 1180); // 1920x1080 phys on secondary monitor
+        // 640x520 logical @ 1.5x = 960x780 phys.
+        assert_eq!(
+            compute_cascaded_popout_position(owner_rect, 1.5, 960, 780, None, virtual_screen),
+            (2480, 250)
+        );
+        assert_eq!(
+            compute_cascaded_popout_position(owner_rect, 1.5, 960, 780, Some(0), virtual_screen),
+            (2480, 250)
+        );
+        // Step 1: 28 * 1.5 = 42 phys px offset.
+        assert_eq!(
+            compute_cascaded_popout_position(owner_rect, 1.5, 960, 780, Some(1), virtual_screen),
+            (2522, 292)
+        );
+        // Step 6 wraps mod 6 back to 0.
+        assert_eq!(
+            compute_cascaded_popout_position(owner_rect, 1.5, 960, 780, Some(6), virtual_screen),
+            (2480, 250)
+        );
+        // Negative-coordinate monitor to the left of primary stays on left monitor.
+        let left_vs = (-1920, 0, 3840, 1080);
+        let left_owner = (-1820, 100, -100, 980); // 1720x880
+        assert_eq!(
+            compute_cascaded_popout_position(left_owner, 1.0, 640, 520, Some(2), left_vs),
+            (-1280 + 56, 280 + 56)
+        );
+        // Oversized cascade near right/bottom edge clamps within virtual screen.
+        let near_edge = (3800, 900, 4480, 1440);
+        let (cx, cy) =
+            compute_cascaded_popout_position(near_edge, 1.5, 960, 780, Some(5), virtual_screen);
+        assert!(cx <= 4480 - 960);
+        assert!(cy <= 1440 - 780);
+    }
+
+    #[test]
+    fn prewarm_guards_block_launcher_disabled_stale_gen_and_hidden_double_prewarm() {
+        // Launcher (`is_game_overlay == false`) never pre-warms.
+        assert!(!should_prewarm_owned_popout(true, false, true, 0));
+        // Disabled standalone windows never pre-warm.
+        assert!(!should_prewarm_owned_popout(true, true, false, 0));
+        // Not ready or already having a pre-warmed / in-flight slot never pre-warms.
+        assert!(!should_prewarm_owned_popout(false, true, true, 0));
+        assert!(!should_prewarm_owned_popout(true, true, true, 1));
+        // Game overlay + enabled + ready + empty pool -> pre-warm!
+        assert!(should_prewarm_owned_popout(true, true, true, 0));
+
+        // Pre-warm completion rejects generation mismatch, disablement, or teardown.
+        assert!(should_accept_prewarm_completion(true, true, true, true, true));
+        assert!(!should_accept_prewarm_completion(false, true, true, true, true));
+        assert!(!should_accept_prewarm_completion(true, false, true, true, true));
+        assert!(!should_accept_prewarm_completion(true, true, true, true, false));
+        assert!(!should_accept_prewarm_completion(true, true, true, false, true));
+
+        // Hidden JS prewarm slot does NOT replenish a redundant 2nd Rust prewarm controller.
+        assert!(!should_replenish_prewarm_after_bind(true));
+        assert!(should_replenish_prewarm_after_bind(false));
+
+        // Stub host tracks standalone_game_windows & dark_theme runtime toggles cleanly.
+        let mut host = NativeWebViewHost::new_stub(NativeWebViewConfig {
+            standalone_game_windows: false,
+            dark_theme: false,
+            ..Default::default()
+        });
+        host.set_standalone_game_windows(true);
+        host.set_theme_dark(true);
     }
 }

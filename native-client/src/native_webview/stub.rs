@@ -13,6 +13,8 @@ pub struct StubWebViewHost {
     scale_factor: f64,
     current_url: Option<String>,
     last_eval: Option<String>,
+    standalone_game_windows: bool,
+    dark_theme: bool,
 }
 
 impl StubWebViewHost {
@@ -24,7 +26,17 @@ impl StubWebViewHost {
             scale_factor: config.scale_factor,
             current_url: config.initial_url,
             last_eval: None,
+            standalone_game_windows: config.standalone_game_windows,
+            dark_theme: config.dark_theme,
         }
+    }
+
+    pub fn set_standalone_game_windows(&mut self, enabled: bool) {
+        self.standalone_game_windows = enabled;
+    }
+
+    pub fn set_theme_dark(&mut self, dark: bool) {
+        self.dark_theme = dark;
     }
 
     pub fn navigate(&mut self, url: &str) -> Result<(), String> {

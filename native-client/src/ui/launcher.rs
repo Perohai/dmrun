@@ -1424,11 +1424,7 @@ impl LauncherState {
         let p = ui.painter().with_clip_rect(rect);
         let portrait = rect.height() > rect.width() * 0.70;
         let tightly = rect.height() < 400.;
-        let base = if dark {
-            Color32::from_rgb(15, 17, 24)
-        } else {
-            Color32::from_rgb(244, 240, 231)
-        };
+        let base = c.bg_canvas;
         let art_rect = if portrait {
             Rect::from_min_max(
                 rect.min,
@@ -2505,7 +2501,7 @@ impl LauncherState {
         egui::Frame::NONE
             .fill(c.bg_elevated)
             .stroke(c.border_subtle_stroke())
-            .corner_radius(18)
+            .corner_radius(CornerRadius::same(6))
             .inner_margin(3)
             .show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
@@ -2921,7 +2917,7 @@ impl LauncherState {
         }
 
         let response = egui::Modal::new(egui::Id::new("station-passport"))
-            .frame(egui::Frame::window(&ctx.style()).fill(colors.bg_canvas).inner_margin(24).corner_radius(9.))
+            .frame(egui::Frame::window(&ctx.style()).fill(colors.bg_canvas).inner_margin(24).corner_radius(CornerRadius::same(6)))
             .backdrop_color(Color32::from_black_alpha(150))
             .show(ctx, |ui| {
                 crate::ui::theme::apply_launcher_visuals(ui);
@@ -2931,9 +2927,9 @@ impl LauncherState {
                 let painter = ui.painter().with_clip_rect(cover);
                 let art = self.current_art.unwrap_or(Backdrop {art:None,seed:art_seed(&self.auth_target_address)});
                 draw_backdrop(&painter,cover,art,1.);
-                gradient(&painter,cover,false,Color32::from_rgb(19,21,29),&[(0.,250),(0.4,235),(0.8,130),(1.,90)]);
+                gradient(&painter,cover,false,Color32::from_rgb(0x18,0x18,0x18),&[(0.,250),(0.4,235),(0.8,130),(1.,90)]);
                 let origin = cover.min + egui::vec2(18.,15.);
-                paint_icon(&painter,Rect::from_min_size(origin,Vec2::splat(22.)),VectorIcon::OrbitMark,Color32::from_rgb(255,187,126));
+                paint_icon(&painter,Rect::from_min_size(origin,Vec2::splat(22.)),VectorIcon::OrbitMark,ThemeColors::for_mode(true).accent_lavender);
                 painter.text(origin + egui::vec2(32.,10.),egui::Align2::LEFT_CENTER,"DMRun",semibold_font_id(15.),Color32::WHITE);
                 painter.text(origin+egui::vec2(0.,49.),egui::Align2::LEFT_CENTER,locale.tr("站点通行证","Station access"),semibold_font_id(29.),Color32::WHITE);
                 let close_rect = Rect::from_min_size(cover.right_top() + egui::vec2(-42.,8.),Vec2::splat(34.));
@@ -2974,7 +2970,7 @@ impl LauncherState {
                             26,
                         ))
                         .stroke(Stroke::new(1.0_f32, accent))
-                        .corner_radius(CornerRadius::same(10))
+                        .corner_radius(CornerRadius::same(4))
                         .inner_margin(egui::Margin::symmetric(14, 10))
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
@@ -2993,7 +2989,7 @@ impl LauncherState {
                             1.0_f32,
                             Color32::from_rgba_unmultiplied(0x4A, 0xDE, 0x80, 90),
                         ))
-                        .corner_radius(CornerRadius::same(10))
+                        .corner_radius(CornerRadius::same(4))
                         .inner_margin(egui::Margin::symmetric(12, 8))
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
@@ -3036,7 +3032,7 @@ impl LauncherState {
                     egui::Frame::NONE
                         .fill(colors.bg_card)
                         .stroke(colors.border_accent_stroke(70))
-                        .corner_radius(CornerRadius::same(12))
+                        .corner_radius(CornerRadius::same(6))
                         .inner_margin(egui::Margin::same(14))
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
@@ -3170,7 +3166,7 @@ impl LauncherState {
                     egui::Frame::NONE
                         .fill(colors.bg_card)
                         .stroke(colors.border_subtle_stroke())
-                        .corner_radius(CornerRadius::same(12))
+                        .corner_radius(CornerRadius::same(6))
                         .inner_margin(egui::Margin::same(14))
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
@@ -3320,7 +3316,7 @@ impl LauncherState {
                         } else {
                             colors.bg_card
                         })
-                        .corner_radius(CornerRadius::same(8))
+                        .corner_radius(CornerRadius::same(4))
                         .min_size(Vec2::new(0.0, 32.0));
                         if ui.add(btn).clicked() {
                             self.auth_tab = tab;
@@ -3335,7 +3331,7 @@ impl LauncherState {
                         egui::Frame::NONE
                             .fill(colors.bg_card)
                             .stroke(colors.border_accent_stroke(65))
-                            .corner_radius(CornerRadius::same(12))
+                            .corner_radius(CornerRadius::same(6))
                             .inner_margin(egui::Margin::same(14))
                             .show(ui, |ui| {
                                 ui.set_width(ui.available_width());
@@ -3408,7 +3404,7 @@ impl LauncherState {
                                         .color(Color32::WHITE),
                                 )
                                 .fill(colors.accent_violet)
-                                .corner_radius(CornerRadius::same(10))
+                                .corner_radius(CornerRadius::same(4))
                                 .min_size(Vec2::new(ui.available_width(), 42.0)),
                             )
                             .clicked();
@@ -3533,7 +3529,7 @@ impl LauncherState {
                                         .color(Color32::WHITE),
                                 )
                                 .fill(colors.accent_violet)
-                                .corner_radius(CornerRadius::same(10))
+                                .corner_radius(CornerRadius::same(4))
                                 .min_size(Vec2::new(ui.available_width(), 42.0)),
                             )
                             .clicked();
@@ -3677,7 +3673,7 @@ impl LauncherState {
                                         .color(Color32::WHITE),
                                 )
                                 .fill(colors.accent_violet)
-                                .corner_radius(CornerRadius::same(10))
+                                .corner_radius(CornerRadius::same(4))
                                 .min_size(Vec2::new(ui.available_width(), 42.0)),
                             )
                             .clicked()
@@ -3828,7 +3824,7 @@ impl LauncherState {
                                         .color(Color32::WHITE),
                                 )
                                 .fill(colors.accent_violet)
-                                .corner_radius(CornerRadius::same(10))
+                                .corner_radius(CornerRadius::same(4))
                                 .min_size(Vec2::new(ui.available_width(), 42.0)),
                             )
                             .clicked()
@@ -4106,7 +4102,7 @@ fn studio_chip(ui: &mut egui::Ui, label: &str, active: bool, c: ThemeColors) -> 
         });
     ui.add(
         egui::Button::new(text)
-            .corner_radius(16)
+            .corner_radius(CornerRadius::same(4))
             .fill(if active {
                 c.text_primary
             } else {
@@ -4120,7 +4116,7 @@ fn studio_card(ui: &mut egui::Ui, c: ThemeColors, body: impl FnOnce(&mut egui::U
     egui::Frame::NONE
         .fill(c.bg_card)
         .stroke(c.border_subtle_stroke())
-        .corner_radius(10)
+        .corner_radius(CornerRadius::same(6))
         .inner_margin(12)
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
@@ -4152,7 +4148,7 @@ fn workshop_primary_button(ui: &mut egui::Ui, label: &str, enabled: bool) -> egu
                     .color(fg),
             )
             .wrap_mode(egui::TextWrapMode::Extend)
-            .corner_radius(8)
+            .corner_radius(CornerRadius::same(4))
             .min_size(egui::vec2(0., 30.)),
         )
     })
@@ -4281,7 +4277,7 @@ fn sheet(
     let any_popup_open = ctx.memory(|m| m.any_popup_open());
     let frame = egui::Frame::window(&ctx.style())
         .fill(c.bg_canvas)
-        .corner_radius(8.)
+        .corner_radius(CornerRadius::same(6))
         .inner_margin(22);
     let card = |ui: &mut egui::Ui| {
         crate::ui::theme::apply_launcher_visuals(ui);
@@ -4479,10 +4475,10 @@ fn icon_only_button(
     } else {
         colors.border_subtle_stroke()
     };
-    ui.painter().rect_filled(rect, CornerRadius::same(9), bg);
+    ui.painter().rect_filled(rect, CornerRadius::same(4), bg);
     ui.painter().rect_stroke(
         rect,
-        CornerRadius::same(9),
+        CornerRadius::same(4),
         stroke,
         egui::StrokeKind::Inside,
     );
@@ -4497,21 +4493,13 @@ fn icon_only_button(
 }
 
 fn primary_cta_colors(dark: bool, hovered: bool) -> (Color32, Color32) {
-    if dark {
-        let bg = if hovered {
-            Color32::from_rgb(0xFB, 0xBF, 0x24)
-        } else {
-            Color32::from_rgb(0xF5, 0x9E, 0x0B)
-        };
-        (bg, Color32::from_rgb(0x14, 0x12, 0x10))
+    let colors = ThemeColors::for_mode(dark);
+    let bg = if hovered {
+        colors.accent_hover
     } else {
-        let bg = if hovered {
-            Color32::from_rgb(0x92, 0x40, 0x0E)
-        } else {
-            Color32::from_rgb(0xB4, 0x53, 0x09)
-        };
-        (bg, Color32::WHITE)
-    }
+        colors.accent_violet
+    };
+    (bg, Color32::WHITE)
 }
 
 fn paint_cta_label(
@@ -4553,7 +4541,7 @@ fn primary_cta_button(
 ) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(min_w, height), egui::Sense::click());
     let (bg, fg) = primary_cta_colors(ui.visuals().dark_mode, resp.hovered());
-    ui.painter().rect_filled(rect, CornerRadius::same(11), bg);
+    ui.painter().rect_filled(rect, CornerRadius::same(4), bg);
     paint_cta_label(ui.painter(), rect, icon, label, 14., fg);
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
@@ -4577,10 +4565,10 @@ fn secondary_button(
     } else {
         colors.border_subtle_stroke()
     };
-    ui.painter().rect_filled(rect, CornerRadius::same(11), fill);
+    ui.painter().rect_filled(rect, CornerRadius::same(4), fill);
     ui.painter().rect_stroke(
         rect,
-        CornerRadius::same(11),
+        CornerRadius::same(4),
         stroke,
         egui::StrokeKind::Inside,
     );
@@ -4617,22 +4605,13 @@ struct PillColors {
 
 impl PillColors {
     fn new(dark: bool) -> Self {
-        if dark {
-            Self {
-                surface: Color32::from_rgb(0x1D, 0x22, 0x2E),
-                border: Color32::from_rgb(0x36, 0x3E, 0x52),
-                label: Color32::from_rgb(0xC8, 0xD0, 0xE0),
-                value: Color32::from_rgb(0xFC, 0xD3, 0x4D),
-                neutral: Color32::from_rgb(0xE2, 0xE8, 0xF0),
-            }
-        } else {
-            Self {
-                surface: Color32::from_rgb(0xF2, 0xEF, 0xE6),
-                border: Color32::from_rgb(0xC8, 0xC1, 0xB2),
-                label: Color32::from_rgb(0x38, 0x3A, 0x33),
-                value: Color32::from_rgb(0x9A, 0x3E, 0x06),
-                neutral: Color32::from_rgb(0x46, 0x47, 0x3F),
-            }
+        let colors = ThemeColors::for_mode(dark);
+        Self {
+            surface: colors.bg_elevated,
+            border: colors.border_subtle,
+            label: colors.text_secondary,
+            value: colors.accent_lavender,
+            neutral: colors.text_primary,
         }
     }
 
@@ -4640,7 +4619,7 @@ impl PillColors {
         egui::Frame::NONE
             .fill(self.surface)
             .stroke(Stroke::new(1.0_f32, self.border))
-            .corner_radius(CornerRadius::same(99))
+            .corner_radius(CornerRadius::same(4))
             .inner_margin(egui::Margin::symmetric(10, 4))
     }
 }

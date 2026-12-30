@@ -49,7 +49,7 @@ use crate::scene::{
     ViewportConfig, ZoomMode, app_has_any_tracks, app_has_root_alpha_tracks, build_fog_grid,
     build_fog_polar_map, compare_depth, compare_draw_ops,
     compute_stage_present_rect, extract_submap_batches_from_view, flatten_atom_with_side_map,
-    flatten_atom_with_side_map_glide, flatten_atom_with_side_map_glide_alpha, infer_side_map,
+    flatten_atom_with_side_map_glide_alpha, infer_side_map,
     is_game_color_plate, is_secondary_map_screen_loc, order_grouped_ops, parse_color,
     parse_screen_positions, sample_app_at, sample_filter_at, sample_loc_effective_alpha,
     sampled_color_to_wire, select_active_game_color_plate, side_map_offset_row, side_map_step_row,
@@ -11172,6 +11172,7 @@ fn hash_prepared_dmi_frames(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::scene::flatten_atom_with_side_map_glide;
     use serde_json::json;
 
     #[test]

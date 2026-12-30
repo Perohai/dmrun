@@ -11,12 +11,6 @@ impl DmrunApp {
             .ensure_local_identity(self.is_automated_run());
         let dir = self.web_launcher.local_dir.clone();
         self.web_launcher.scan_dir(dir);
-        self.web_launcher.detected_workspaces = detect_local_workspaces();
-        if self.config.studio_workspace.trim().is_empty() {
-            if let Some(first) = self.web_launcher.detected_workspaces.first() {
-                self.config.studio_workspace = first.path.clone();
-            }
-        }
         if !self.is_automated_run() {
             self.refresh_directory_async(None);
             self.refresh_hub_auth_config_async();
@@ -143,6 +137,11 @@ impl DmrunApp {
 
     pub(super) fn refresh_studio_async(&mut self, remote: bool) {
         self.web_launcher.detected_workspaces = detect_local_workspaces();
+        if self.config.studio_workspace.trim().is_empty() {
+            if let Some(first) = self.web_launcher.detected_workspaces.first() {
+                self.config.studio_workspace = first.path.clone();
+            }
+        }
         let ws = self.resolve_studio_workspace("");
         let tx = self.web_launcher.bg_tx.clone();
         self.rt.spawn_blocking(move || {

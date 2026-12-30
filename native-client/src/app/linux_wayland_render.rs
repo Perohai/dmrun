@@ -166,6 +166,7 @@ pub(crate) struct WaylandRenderFeedback {
     pub revealed: bool,
     pub frame_samples_ms: Vec<f32>,
     pub latest_telemetry: RenderTelemetry,
+    pub telemetry_dirty: bool,
     pub last_cutout: Option<StageViewportRect>,
 }
 
@@ -248,14 +249,22 @@ impl WaylandRenderHandle {
         }
     }
 
-    /// Drain recorded frame-time samples, reveal flag, and latest telemetry snapshot for HUD/Settings.
+    /// Drain recorded frame-time samples, reveal flag, and (only when dirty and requested for
+    /// HUD/Settings) the latest `RenderTelemetry` snapshot.
     pub(crate) fn drain_feedback(
         &self,
         samples_out: &mut Vec<f32>,
-    ) -> (bool, RenderTelemetry, Option<StageViewportRect>) {
+        want_telemetry: bool,
+    ) -> (bool, Option<RenderTelemetry>, Option<StageViewportRect>) {
         let mut fb = self.feedback.lock();
         samples_out.append(&mut fb.frame_samples_ms);
-        (fb.revealed, fb.latest_telemetry.clone(), fb.last_cutout)
+        let telemetry = if want_telemetry && fb.telemetry_dirty {
+            fb.telemetry_dirty = false;
+            Some(fb.latest_telemetry.clone())
+        } else {
+            None
+        };
+        (fb.revealed, telemetry, fb.last_cutout)
     }
 
     /// Deterministically stop and join the render thread so `wgpu::Surface<'static>`,
@@ -355,12 +364,14 @@ fn wayland_render_thread_main(
         let now_ms = now_s * 1000.0;
 
         let perf_debug = tracing::enabled!(tracing::Level::DEBUG);
-        if perf_debug {
-            let t0 = Instant::now();
-            gpu.device.poll(wgpu::Maintain::Poll);
-            sum_poll_us = sum_poll_us.saturating_add(t0.elapsed().as_micros() as u64);
-        } else {
-            gpu.device.poll(wgpu::Maintain::Poll);
+        if pending_gpu_frames.load(Ordering::Acquire) > 0 {
+            if perf_debug {
+                let t0 = Instant::now();
+                gpu.device.poll(wgpu::Maintain::Poll);
+                sum_poll_us = sum_poll_us.saturating_add(t0.elapsed().as_micros() as u64);
+            } else {
+                gpu.device.poll(wgpu::Maintain::Poll);
+            }
         }
 
         // 1. Drain latest state & compositor commands from GTK thread (brief microsecond lock).
@@ -925,10 +936,14 @@ fn wayland_render_thread_main(
             }
         }
 
-        // Publish latest RenderTelemetry snapshot periodically (~250 ms) for Settings / F3 HUD.
-        if last_telemetry_publish.elapsed() >= Duration::from_millis(250) {
+        // Publish latest RenderTelemetry snapshot periodically (~250 ms) only when Settings or
+        // F3 HUD is open so normal gameplay never clones telemetry vectors across threads.
+        if telemetry_stream_enabled && last_telemetry_publish.elapsed() >= Duration::from_millis(250)
+        {
             last_telemetry_publish = Instant::now();
-            feedback.lock().latest_telemetry = compositor.telemetry.clone();
+            let mut fb = feedback.lock();
+            fb.latest_telemetry = compositor.telemetry.clone();
+            fb.telemetry_dirty = true;
         }
 
         if effective_vsync && target_interval.is_none() && !skip_occluded && current_view.is_some()

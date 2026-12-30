@@ -263,6 +263,24 @@ pub(crate) fn resolve_wayland_subsurface_layout(
     })
 }
 
+/// Resolve the GLib fallback poll interval for the Linux GTK main loop:
+/// - Launcher (`!is_game_window`): `250 ms` (woken immediately by `gtk_wake_cb` on bridge/bg events)
+/// - Threaded Wayland Game Window: `33 ms` (woken in <0.2 ms by `gtk_wake_cb` on input/view events)
+/// - CairoReadback Game Window: `16 ms` (fallback when GDK frame clock stalls)
+#[inline]
+pub(crate) const fn linux_gtk_poll_interval(
+    is_game_window: bool,
+    is_wayland_threaded: bool,
+) -> Duration {
+    if !is_game_window {
+        Duration::from_millis(250)
+    } else if is_wayland_threaded {
+        Duration::from_millis(33)
+    } else {
+        Duration::from_millis(16)
+    }
+}
+
 enum LinuxPresenter {
     WaylandThreaded {
         handle: WaylandRenderHandle,
@@ -277,6 +295,7 @@ enum LinuxPresenter {
         last_sent_drag_active: bool,
         last_sent_bench_some: bool,
         last_sent_map_format: Option<i32>,
+        last_sent_telemetry_enabled: bool,
         last_telemetry: RenderTelemetry,
         revealed: bool,
     },
@@ -383,6 +402,11 @@ impl DmrunApp {
         };
         let user_data_dir = default_user_data_dir("webkit").join(profile_subdir);
         let is_game_window = launch_opts.is_game_window_mode();
+        let mut last_synced_dark = app
+            .launch_opts
+            .theme
+            .unwrap_or(app.config.theme_mode)
+            .is_dark(app.last_os_theme != Some(winit::window::Theme::Light));
 
         // Construct GTK host FIRST so on Wayland `wl_display*` + `child_wl_surface*` exist
         // before `wgpu` creates its Vulkan swapchain surface.
@@ -396,6 +420,8 @@ impl DmrunApp {
                 scale_factor: 1.0,
                 user_data_dir: Some(user_data_dir),
                 transparent: is_game_window,
+                standalone_game_windows: app.config.standalone_game_windows,
+                dark_theme: last_synced_dark,
                 ..Default::default()
             },
         )?;
@@ -575,6 +601,8 @@ impl DmrunApp {
                                             .and_then(|b| b.synthetic_extras.as_ref())
                                             .is_some(),
                                         last_sent_map_format: app.map_format,
+                                        last_sent_telemetry_enabled: app.telemetry_stream_enabled
+                                            || app.workspace.show_perf_hud,
                                         last_telemetry: RenderTelemetry::default(),
                                         revealed: false,
                                     });
@@ -660,15 +688,11 @@ impl DmrunApp {
         let mut last_fps_sample = Instant::now();
         let mut next_present_at: Option<Instant> = None;
         let mut feedback_samples: Vec<f32> = Vec::with_capacity(64);
-        let poll_interval = if is_wayland_threaded {
-            Duration::from_millis(8)
-        } else {
-            Duration::from_millis(16)
-        };
+        let poll_interval = linux_gtk_poll_interval(is_game_window, is_wayland_threaded);
 
         // Coalesced cross-thread GLib main-loop wakeup so incoming `UiBridge` events
-        // (`MapKey`/`MapPointer`) and `SessionEvent::View` frames drain in <0.2 ms instead
-        // of waiting 8–16 ms for `timeout_add_local_full`.
+        // (`MapKey`/`MapPointer`), `SessionEvent::View` frames, and launcher background probes
+        // drain in <0.2 ms without high-frequency idle polling.
         let wake_pending = Arc::new(AtomicBool::new(false));
         let wake_pending_cb = Arc::clone(&wake_pending);
         let gtk_wake_cb: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
@@ -689,7 +713,11 @@ impl DmrunApp {
                 );
             }
         });
-        app.set_wake_callbacks(Some(Arc::clone(&gtk_wake_cb)), Some(gtk_wake_cb));
+        app.set_wake_callbacks(
+            Some(Arc::clone(&gtk_wake_cb)),
+            Some(Arc::clone(&gtk_wake_cb)),
+        );
+        app.set_launcher_bg_wake_callback(Some(gtk_wake_cb));
 
         let stopped = Rc::new(Cell::new(false));
         let tick_runner: Rc<
@@ -840,6 +868,15 @@ impl DmrunApp {
                         app.drain_ui_bridge_events(None, now_ms, now_s, time_ds);
                     }
                 }
+                let effective_dark = app
+                    .launch_opts
+                    .theme
+                    .unwrap_or(app.config.theme_mode)
+                    .is_dark(app.last_os_theme != Some(winit::window::Theme::Light));
+                if effective_dark != last_synced_dark {
+                    last_synced_dark = effective_dark;
+                    gtk_handle.set_theme_dark(effective_dark);
+                }
                 app.pending_ime_action = None;
                 app.poll_audio();
 
@@ -913,17 +950,23 @@ impl DmrunApp {
                         last_sent_drag_active,
                         last_sent_bench_some,
                         last_sent_map_format,
+                        last_sent_telemetry_enabled,
                         last_telemetry,
                         revealed,
                     }) => {
-                        // 1. Drain frame samples, reveal flag, and RenderTelemetry from render thread.
+                        // 1. Drain frame samples, reveal flag, and (only when dirty + HUD/Settings
+                        //    open) RenderTelemetry from the dedicated Wayland render thread.
+                        let want_tel =
+                            app.telemetry_stream_enabled || app.workspace.show_perf_hud;
                         feedback_samples.clear();
                         let (fb_revealed, fb_tel, fb_cutout) =
-                            handle.drain_feedback(&mut feedback_samples);
+                            handle.drain_feedback(&mut feedback_samples, want_tel);
                         for sample_ms in feedback_samples.drain(..) {
                             app.record_frame_sample(sample_ms);
                         }
-                        *last_telemetry = fb_tel;
+                        if let Some(tel) = fb_tel {
+                            *last_telemetry = tel;
+                        }
                         if fb_revealed && !*revealed {
                             *revealed = true;
                             gtk_handle.set_wayland_revealed(true);
@@ -1118,6 +1161,7 @@ impl DmrunApp {
                             || *last_sent_drag_active != drag_active
                             || drag_active
                             || *last_sent_bench_some != bench_some
+                            || *last_sent_telemetry_enabled != want_tel
                             || vsync_reconf
                             || swap_dirty
                             || !cmds.is_empty();
@@ -1129,8 +1173,7 @@ impl DmrunApp {
                             *last_sent_stage = app.stage_rect;
                             *last_sent_drag_active = drag_active;
                             *last_sent_bench_some = bench_some;
-                            let want_tel =
-                                app.telemetry_stream_enabled || app.workspace.show_perf_hud;
+                            *last_sent_telemetry_enabled = want_tel;
                             let wt_anchor = app.server_wt_anchor;
                             let render_clone = app.config.render.clone();
                             handle.update_mail(state_changed, |m| {
@@ -1251,7 +1294,8 @@ impl DmrunApp {
                                 app.config.render.preset,
                                 memory_tier,
                             );
-                            compositor.resize_output(&gpu.device, target_w, target_h);
+                            let resized =
+                                compositor.resize_output(&gpu.device, target_w, target_h);
 
                             let mut live_extras = app
                                 .bench
@@ -1276,58 +1320,84 @@ impl DmrunApp {
                                 live_extras.extra_overlay_ops = ghost.build_draw_ops(use_group);
                             }
 
-                            let mut encoder = gpu.device.create_command_encoder(
-                                &wgpu::CommandEncoderDescriptor {
-                                    label: Some("dmrun_linux_gtk_frame"),
-                                },
-                            );
-                            compositor.notify_view_revision(app.view_rev);
-                            compositor.render_scene_with_extras(
-                                &gpu.device,
-                                &gpu.queue,
-                                &mut encoder,
-                                app.current_view.as_deref(),
-                                &app.camera,
-                                &app.assets,
-                                &app.config.render,
-                                DpiScale::new(gtk_scale as f32),
-                                sample_ms,
-                                sample_ds,
-                                Some(&live_extras),
-                            );
-
                             let present_size = compute_linux_gtk_present_size(
                                 last_stage.map(|s| [s.phys_w, s.phys_h]),
                                 [target_w, target_h],
                                 &app.config.render,
                                 cfg.zoom_mode,
                             );
-                            let need_present = !compositor.telemetry.frame_cache_hit
-                                || *presented_size != Some((present_size[0], present_size[1]))
-                                || *stage_changed_since_present;
+                            compositor.notify_view_revision(app.view_rev);
+                            let size_and_stage_unchanged = !resized
+                                && *presented_size == Some((present_size[0], present_size[1]))
+                                && !*stage_changed_since_present;
 
-                            if need_present {
-                                compositor.present_gtk(
-                                    gpu,
-                                    &mut encoder,
+                            // Preflight static-frame skip BEFORE allocating a `CommandEncoder`
+                            // when output dimensions and `#stage` rect are unchanged.
+                            if size_and_stage_unchanged
+                                && compositor.can_skip_present(
+                                    &app.camera,
+                                    &app.assets,
                                     &app.config.render,
-                                    present_size,
-                                    *bgra,
-                                );
-                                let slot =
-                                    compositor.encode_async_readback(&gpu.device, &mut encoder);
-                                gpu.queue.submit(Some(encoder.finish()));
-                                if let Some(slot_idx) = slot {
-                                    compositor.begin_async_readback_map(slot_idx);
-                                    *presented_size = Some((present_size[0], present_size[1]));
-                                    *stage_changed_since_present = false;
+                                    &live_extras,
+                                    sample_ms,
+                                    sample_ds,
+                                    DpiScale::new(gtk_scale as f32),
+                                )
+                            {
+                                if from_vsync && !presented_async {
+                                    let sample_ms =
+                                        (now - last_fps_sample).as_secs_f32() * 1000.0;
+                                    last_fps_sample = now;
+                                    if sample_ms > 0.25 {
+                                        app.record_frame_sample(sample_ms);
+                                    }
                                 }
-                            } else if from_vsync && !presented_async {
-                                let sample_ms =
-                                    (now - last_fps_sample).as_secs_f32() * 1000.0;
-                                last_fps_sample = now;
-                                if sample_ms > 0.25 {
-                                    app.record_frame_sample(sample_ms);
+                            } else {
+                                let mut encoder = gpu.device.create_command_encoder(
+                                    &wgpu::CommandEncoderDescriptor {
+                                        label: Some("dmrun_linux_gtk_frame"),
+                                    },
+                                );
+                                compositor.render_scene_with_extras(
+                                    &gpu.device,
+                                    &gpu.queue,
+                                    &mut encoder,
+                                    app.current_view.as_deref(),
+                                    &app.camera,
+                                    &app.assets,
+                                    &app.config.render,
+                                    DpiScale::new(gtk_scale as f32),
+                                    sample_ms,
+                                    sample_ds,
+                                    Some(&live_extras),
+                                );
+
+                                let need_present = !compositor.telemetry.frame_cache_hit
+                                    || !size_and_stage_unchanged;
+
+                                if need_present {
+                                    compositor.present_gtk(
+                                        gpu,
+                                        &mut encoder,
+                                        &app.config.render,
+                                        present_size,
+                                        *bgra,
+                                    );
+                                    let slot = compositor
+                                        .encode_async_readback(&gpu.device, &mut encoder);
+                                    gpu.queue.submit(Some(encoder.finish()));
+                                    if let Some(slot_idx) = slot {
+                                        compositor.begin_async_readback_map(slot_idx);
+                                        *presented_size = Some((present_size[0], present_size[1]));
+                                        *stage_changed_since_present = false;
+                                    }
+                                } else if from_vsync && !presented_async {
+                                    let sample_ms =
+                                        (now - last_fps_sample).as_secs_f32() * 1000.0;
+                                    last_fps_sample = now;
+                                    if sample_ms > 0.25 {
+                                        app.record_frame_sample(sample_ms);
+                                    }
                                 }
                             }
                         }
@@ -1395,6 +1465,14 @@ impl DmrunApp {
 mod tests {
     use super::*;
     use crate::native_webview::linux_wayland::snap_wayland_cutout_logical;
+
+    #[test]
+    fn linux_gtk_poll_interval_avoids_idle_launcher_and_threaded_wayland_spin() {
+        assert_eq!(linux_gtk_poll_interval(false, false), Duration::from_millis(250));
+        assert_eq!(linux_gtk_poll_interval(false, true), Duration::from_millis(250));
+        assert_eq!(linux_gtk_poll_interval(true, true), Duration::from_millis(33));
+        assert_eq!(linux_gtk_poll_interval(true, false), Duration::from_millis(16));
+    }
 
     #[test]
     fn wayland_swapchain_capability_selection_prefers_mailbox_srgb_premultiplied() {

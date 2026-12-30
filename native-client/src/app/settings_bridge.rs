@@ -513,6 +513,10 @@ impl DmrunApp {
             self.config.window_size = local_window_size;
             self.config.side_pane_width = local_side_pane_width;
         }
+        if let Some(mut state) = self.gpu_state.take() {
+            self.sync_native_host_preferences(&mut state);
+            self.gpu_state = Some(state);
+        }
         self.push_settings_state();
         if binary_view_toggled && matches!(self.screen, AppScreen::Workspace) && self.ws.is_some() {
             let loc = UiLocale::from_code(&self.config.locale);

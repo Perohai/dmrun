@@ -8,9 +8,10 @@ use crate::config::{
 use crate::native_webview::{
     NativeWebViewBackend, NativeWebViewConfig, NativeWebViewEvent, NativeWebViewHost,
     PopoutWindowCommand, WebViewModifierKeys, WebViewMouseButton, WebViewMouseEventKind,
-    WindowResizeEdge, apply_frameless_chrome, apply_fullscreen_chrome, default_user_data_dir,
-    hit_test_resize_edge, prepare_window_for_fullscreen, scroll_delta_to_wheel_units,
-    start_native_window_drag, system_cursor_id_to_winit,
+    WindowResizeEdge, apply_frameless_chrome_themed, apply_fullscreen_chrome,
+    default_user_data_dir, hit_test_resize_edge, prepare_window_for_fullscreen,
+    scroll_delta_to_wheel_units, start_native_window_drag, start_native_window_resize,
+    system_cursor_id_to_winit,
 };
 use crate::protocol::desktop_sso::DesktopSsoListener;
 use crate::protocol::http::{
@@ -2002,6 +2003,8 @@ pub struct DmrunApp {
     cached_gpu_info: GpuBackendInfo,
     cached_webview_backend: String,
     last_os_theme: Option<winit::window::Theme>,
+    last_synced_dark_theme: Option<bool>,
+    last_synced_standalone_windows: Option<bool>,
 
     // Window & GPU runtime (created on `resumed`)
     gpu_recovery: GpuRecoveryState,
@@ -2316,6 +2319,8 @@ impl DmrunApp {
             cached_gpu_info: GpuBackendInfo::default(),
             cached_webview_backend: webview_caps.backend.as_str().to_string(),
             last_os_theme: None,
+            last_synced_dark_theme: None,
+            last_synced_standalone_windows: None,
             gpu_recovery: GpuRecoveryState::new(),
             gpu_recovery_detached: None,
             gpu_state: None,
@@ -6293,6 +6298,37 @@ impl DmrunApp {
         }
     }
 
+    /// Synchronize native OS frameless DWM chrome, WebView theme colors, and standalone
+    /// owned-window pre-warm state whenever `theme_mode`, `last_os_theme`, or
+    /// `standalone_game_windows` changes.
+    fn sync_native_host_preferences(&mut self, state: &mut GpuSurfaceState) {
+        let os_dark = self
+            .last_os_theme
+            .or_else(|| state.window.theme())
+            != Some(winit::window::Theme::Light);
+        let dark = self
+            .launch_opts
+            .theme
+            .unwrap_or(self.config.theme_mode)
+            .is_dark(os_dark);
+        if self.last_synced_dark_theme != Some(dark) {
+            self.last_synced_dark_theme = Some(dark);
+            if self.frameless_active {
+                apply_frameless_chrome_themed(&state.window, dark);
+            }
+            if let Some(host) = state.native_webview.as_mut() {
+                host.set_theme_dark(dark);
+            }
+        }
+        let standalone = self.config.standalone_game_windows;
+        if self.last_synced_standalone_windows != Some(standalone) {
+            self.last_synced_standalone_windows = Some(standalone);
+            if let Some(host) = state.native_webview.as_mut() {
+                host.set_standalone_game_windows(standalone);
+            }
+        }
+    }
+
     fn flush_compositor_updates(
         &mut self,
         compositor: &mut WgpuCompositor,
@@ -7973,6 +8009,7 @@ impl DmrunApp {
 
         // Drain UI bridge events, flush pending fonts/invalidation/submaps, and push ~4 Hz telemetry.
         self.drain_ui_bridge_events(state.compositor.as_mut(), now_ms, now_s, time_ds);
+        self.sync_native_host_preferences(state);
         if let Some(action) = self.pending_ime_action.take() {
             if let Some(host) = state.native_webview.as_ref() {
                 match action {
@@ -8000,7 +8037,7 @@ impl DmrunApp {
                     self.last_pointer_phys[1],
                 );
             }
-            let _ = state.window.drag_resize_window(edge.to_winit());
+            let _ = start_native_window_resize(&state.window, edge);
         }
         if self.pending_window_minimize {
             self.pending_window_minimize = false;
@@ -8345,7 +8382,9 @@ impl DmrunApp {
         // Non-blocking GPU backpressure: drive completed work callbacks and skip encoding/present
         // if the GPU already has `max_in_flight` frames queued so the Win32 main thread NEVER blocks
         // inside `get_current_texture()`/`present()`.
-        state.gpu.device.poll(wgpu::Maintain::Poll);
+        if state.pending_gpu_frames.load(Ordering::Acquire) > 0 && !state.gpu.is_device_lost() {
+            state.gpu.device.poll(wgpu::Maintain::Poll);
+        }
         let max_in_flight: u32 = max_in_flight_frames_for_gpu(is_software_gpu);
         if self.launch_opts.benchmark_frames.is_none()
             && state.pending_gpu_frames.load(Ordering::Acquire) >= max_in_flight
@@ -8719,7 +8758,11 @@ impl DmrunApp {
             {
                 self.maybe_reveal_initial_window(state);
 
-                state.gpu.device.poll(wgpu::Maintain::Poll);
+                if state.pending_gpu_frames.load(Ordering::Acquire) > 0
+                    && !state.gpu.is_device_lost()
+                {
+                    state.gpu.device.poll(wgpu::Maintain::Poll);
+                }
                 self.last_rendered_at = Some(frame_start);
                 // Keep static-skip wakeup aligned to `frame_start` (and target FPS interval)
                 // instead of `Instant::now() + 16ms`, avoiding Win32 timer drift to ~47 FPS.
@@ -9324,6 +9367,7 @@ impl DmrunApp {
                 cfg.ui_scale = ui_scale;
                 cfg.locale = locale_copy;
             });
+            self.sync_native_host_preferences(state);
             self.push_settings_state();
         }
         for act in launcher_actions {
@@ -9943,8 +9987,15 @@ impl ApplicationHandler<AppWakeup> for DmrunApp {
 
         self.revealed_frame_presented = false;
         self.startup_revealed_logged = false;
+        let initial_os_theme = window.theme();
+        self.last_os_theme = initial_os_theme;
+        let effective_dark = self
+            .launch_opts
+            .theme
+            .unwrap_or(self.config.theme_mode)
+            .is_dark(initial_os_theme != Some(winit::window::Theme::Light));
         if use_win_dcomp {
-            apply_frameless_chrome(&window);
+            apply_frameless_chrome_themed(&window, effective_dark);
             self.frameless_active = true;
             self.pending_initial_reveal = Some(Instant::now());
             self.initial_dark_frame_presented = false;
@@ -10000,6 +10051,9 @@ impl ApplicationHandler<AppWakeup> for DmrunApp {
                             scale_factor,
                             user_data_dir: Some(user_data_dir),
                             fallback_profile_tag: Some(fallback_profile_tag.to_string()),
+                            transparent: self.launch_opts.is_game_window_mode(),
+                            standalone_game_windows: self.config.standalone_game_windows,
+                            dark_theme: effective_dark,
                             ..Default::default()
                         },
                     ) {
@@ -10159,24 +10213,19 @@ impl ApplicationHandler<AppWakeup> for DmrunApp {
             }
         }
 
-        let initial_os_theme = window.theme();
-        self.last_os_theme = initial_os_theme;
+        self.last_synced_dark_theme = Some(effective_dark);
+        self.last_synced_standalone_windows = Some(self.config.standalone_game_windows);
         // Skip eager egui_ctx / egui_winit / egui_wgpu::Renderer initialization whenever Native
         // WebView owns the UI (~100–150 MB RAM saved); instantiated lazily only if fallback runs.
         let egui = if native_webview.is_some() {
             let _ = scale_factor;
             None
         } else {
-            let dark = self
-                .launch_opts
-                .theme
-                .unwrap_or(self.config.theme_mode)
-                .is_dark(initial_os_theme != Some(winit::window::Theme::Light));
             Some(EguiFallbackState::new(
                 &window,
                 &gpu,
                 format,
-                dark,
+                effective_dark,
                 self.config.ui_scale,
             ))
         };
@@ -10372,7 +10421,7 @@ impl ApplicationHandler<AppWakeup> for DmrunApp {
                         let started_resize = if let Some(state) = self.gpu_state.as_ref() {
                             if !self.window_maximized && !self.window_fullscreen {
                                 self.pointer_mods.left_button = false;
-                                let _ = state.window.drag_resize_window(edge.to_winit());
+                                let _ = start_native_window_resize(&state.window, edge);
                                 true
                             } else {
                                 false
@@ -10597,13 +10646,15 @@ impl ApplicationHandler<AppWakeup> for DmrunApp {
                 self.next_redraw_at = None;
                 let effective_mode = self.launch_opts.theme.unwrap_or(self.config.theme_mode);
                 let dark = effective_mode.is_dark(theme != winit::window::Theme::Light);
-                if let Some(state) = &self.gpu_state {
+                if let Some(mut state) = self.gpu_state.take() {
+                    self.sync_native_host_preferences(&mut state);
                     if let Some(egui) = state.egui.as_ref() {
                         if egui.ctx.style().visuals.dark_mode != dark {
                             apply_theme(&egui.ctx, dark);
                         }
                     }
                     state.window.request_redraw();
+                    self.gpu_state = Some(state);
                 }
                 if self.config.theme_mode == ThemeMode::System {
                     self.push_settings_state();

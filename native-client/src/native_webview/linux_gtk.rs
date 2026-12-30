@@ -597,12 +597,51 @@ fn ensure_writable_surface(
     frame.surface.as_mut()
 }
 
+/// Flat canvas / owned-popout background RGB (`#181818` dark / `#dedede` light).
+#[inline]
+pub(crate) fn gtk_canvas_bg_rgb(dark: bool) -> (f64, f64, f64) {
+    if dark {
+        (24.0 / 255.0, 24.0 / 255.0, 24.0 / 255.0)
+    } else {
+        (222.0 / 255.0, 222.0 / 255.0, 222.0 / 255.0)
+    }
+}
+
+/// Opaque launcher WebView background RGB (`#12151e` dark / `#e9edf4` light).
+#[inline]
+pub(crate) fn gtk_launcher_webview_bg_rgb(dark: bool) -> (f64, f64, f64) {
+    if dark {
+        (18.0 / 255.0, 21.0 / 255.0, 30.0 / 255.0)
+    } else {
+        (233.0 / 255.0, 237.0 / 255.0, 244.0 / 255.0)
+    }
+}
+
+/// Resolve a single axis dimension for managed GTK popouts without snapping narrower windows
+/// back up to the default width/height when only the other axis is updated.
+#[inline]
+pub(crate) fn resolve_popout_axis_size(
+    requested: Option<u32>,
+    alloc_px: i32,
+    default_px: u32,
+) -> u32 {
+    requested.unwrap_or(if alloc_px > 1 {
+        alloc_px as u32
+    } else {
+        default_px
+    })
+}
+
 struct ManagedGtkPopout {
     window: gtk::Window,
     webview: WebView,
     last_pointer_root: Rc<Cell<(i32, i32)>>,
     last_input_time: Rc<Cell<u32>>,
     destroying: Rc<Cell<bool>>,
+    ready_to_show: Rc<Cell<bool>>,
+    want_visible: Rc<Cell<bool>>,
+    want_focus: Rc<Cell<bool>>,
+    positioned_by_cmd: Rc<Cell<bool>>,
 }
 
 struct LinuxGtkInner {
@@ -610,6 +649,8 @@ struct LinuxGtkInner {
     overlay: gtk::Overlay,
     canvas: gtk::DrawingArea,
     webview: WebView,
+    transparent: bool,
+    dark_theme: bool,
     allowed_origin: Option<String>,
     bridge_token: Option<String>,
     popout_windows: Vec<gtk::glib::WeakRef<gtk::Window>>,
@@ -1191,6 +1232,41 @@ impl LinuxGtkHostHandle {
         win.begin_resize_drag(gdk_edge, 1, rx, ry, time);
     }
 
+    /// Synchronize light/dark theme background colors across the GTK backing canvas, opaque
+    /// launcher WebView, and all managed standalone popout WebViews.
+    pub fn set_theme_dark(&self, dark: bool) {
+        let (transparent, canvas, main_wv, popout_wvs) = {
+            let mut inner = self.inner.borrow_mut();
+            if inner.dark_theme == dark {
+                return;
+            }
+            inner.dark_theme = dark;
+            let popout_wvs: Vec<WebView> = inner
+                .managed_popouts
+                .values()
+                .map(|p| p.webview.clone())
+                .collect();
+            (
+                inner.transparent,
+                inner.canvas.clone(),
+                inner.webview.clone(),
+                popout_wvs,
+            )
+        };
+        if !transparent {
+            let (r, g, b) = gtk_launcher_webview_bg_rgb(dark);
+            main_wv.set_background_color(&gtk::gdk::RGBA::new(r, g, b, 1.0));
+        }
+        let (pr, pg, pb) = gtk_canvas_bg_rgb(dark);
+        let popout_rgba = gtk::gdk::RGBA::new(pr, pg, pb, 1.0);
+        for wv in popout_wvs {
+            wv.set_background_color(&popout_rgba);
+        }
+        if transparent {
+            canvas.queue_draw();
+        }
+    }
+
     /// Execute a lifecycle, geometry, or native drag/resize command on a managed standalone
     /// owned game window (`slot_id`).
     pub fn execute_popout_command(&self, cmd: PopoutWindowCommand) {
@@ -1203,15 +1279,24 @@ impl LinuxGtkHostHandle {
                 height,
                 focus,
                 title,
+                cascade_index: _,
             } => {
                 let target = {
                     let inner = self.inner.borrow();
-                    inner
-                        .managed_popouts
-                        .get(&slot_id)
-                        .map(|p| (p.window.clone(), p.webview.clone()))
+                    inner.managed_popouts.get(&slot_id).map(|p| {
+                        (
+                            p.window.clone(),
+                            p.webview.clone(),
+                            Rc::clone(&p.ready_to_show),
+                            Rc::clone(&p.want_visible),
+                            Rc::clone(&p.want_focus),
+                            Rc::clone(&p.positioned_by_cmd),
+                        )
+                    })
                 };
-                let Some((win, wv)) = target else {
+                let Some((win, wv, ready_to_show, want_visible, want_focus, positioned_by_cmd)) =
+                    target
+                else {
                     return;
                 };
                 if let Some(t) = title.as_deref() {
@@ -1219,29 +1304,42 @@ impl LinuxGtkHostHandle {
                 }
                 if width.is_some() || height.is_some() {
                     let alloc = win.allocation();
-                    let lw = width.unwrap_or(alloc.width().max(640) as u32);
-                    let lh = height.unwrap_or(alloc.height().max(520) as u32);
+                    let lw = resolve_popout_axis_size(width, alloc.width(), 640);
+                    let lh = resolve_popout_axis_size(height, alloc.height(), 520);
                     let (cw, ch) = clamp_managed_popout_dimensions(lw, lh);
                     win.resize(cw as i32, ch as i32);
                 }
                 if let (Some(lx), Some(ly)) = (x, y) {
+                    positioned_by_cmd.set(true);
                     win.move_(lx, ly);
                 }
-                wv.show();
-                win.show();
-                if focus {
-                    win.present();
+                want_visible.set(true);
+                want_focus.set(focus);
+                if ready_to_show.get() {
+                    wv.show();
+                    win.show();
+                    if focus {
+                        win.present();
+                    }
                 }
             }
             PopoutWindowCommand::Hide { slot_id } => {
                 let (target, parent_win) = {
                     let inner = self.inner.borrow();
                     (
-                        inner.managed_popouts.get(&slot_id).map(|p| p.window.clone()),
+                        inner.managed_popouts.get(&slot_id).map(|p| {
+                            (
+                                p.window.clone(),
+                                Rc::clone(&p.want_visible),
+                                Rc::clone(&p.want_focus),
+                            )
+                        }),
                         inner.window.clone(),
                     )
                 };
-                if let Some(win) = target {
+                if let Some((win, want_visible, want_focus)) = target {
+                    want_visible.set(false);
+                    want_focus.set(false);
                     let was_active = win.is_active();
                     win.hide();
                     if was_active {
@@ -1261,16 +1359,17 @@ impl LinuxGtkHostHandle {
                     .borrow()
                     .managed_popouts
                     .get(&slot_id)
-                    .map(|p| p.window.clone());
-                if let Some(win) = target {
+                    .map(|p| (p.window.clone(), Rc::clone(&p.positioned_by_cmd)));
+                if let Some((win, positioned_by_cmd)) = target {
                     if width.is_some() || height.is_some() {
                         let alloc = win.allocation();
-                        let lw = width.unwrap_or(alloc.width().max(640) as u32);
-                        let lh = height.unwrap_or(alloc.height().max(520) as u32);
+                        let lw = resolve_popout_axis_size(width, alloc.width(), 640);
+                        let lh = resolve_popout_axis_size(height, alloc.height(), 520);
                         let (cw, ch) = clamp_managed_popout_dimensions(lw, lh);
                         win.resize(cw as i32, ch as i32);
                     }
                     if let (Some(lx), Some(ly)) = (x, y) {
+                        positioned_by_cmd.set(true);
                         win.move_(lx, ly);
                     }
                 }
@@ -1287,15 +1386,23 @@ impl LinuxGtkHostHandle {
                 }
             }
             PopoutWindowCommand::Focus { slot_id } => {
-                let target = self
-                    .inner
-                    .borrow()
-                    .managed_popouts
-                    .get(&slot_id)
-                    .map(|p| p.window.clone());
-                if let Some(win) = target {
-                    win.show();
-                    win.present();
+                let target = self.inner.borrow().managed_popouts.get(&slot_id).map(|p| {
+                    (
+                        p.window.clone(),
+                        p.webview.clone(),
+                        Rc::clone(&p.ready_to_show),
+                        Rc::clone(&p.want_visible),
+                        Rc::clone(&p.want_focus),
+                    )
+                });
+                if let Some((win, wv, ready_to_show, want_visible, want_focus)) = target {
+                    want_visible.set(true);
+                    want_focus.set(true);
+                    if ready_to_show.get() {
+                        wv.show();
+                        win.show();
+                        win.present();
+                    }
                 }
             }
             PopoutWindowCommand::StartDrag { slot_id } => {
@@ -1471,8 +1578,9 @@ impl LinuxGtkOverlayHost {
             // True per-pixel transparent background over the bottom wgpu canvas!
             webview.set_background_color(&gtk::gdk::RGBA::new(0.0, 0.0, 0.0, 0.0));
         } else {
-            // Opaque dark slate background matching launcher theme (zero GTK3 alpha compositing).
-            webview.set_background_color(&gtk::gdk::RGBA::new(0.063, 0.071, 0.098, 1.0));
+            // Opaque themed background matching launcher surface (zero GTK3 alpha compositing).
+            let (r, g, b) = gtk_launcher_webview_bg_rgb(config.dark_theme);
+            webview.set_background_color(&gtk::gdk::RGBA::new(r, g, b, 1.0));
         }
 
         if let Some(settings) = WebViewExt::settings(&webview) {
@@ -1510,6 +1618,8 @@ impl LinuxGtkOverlayHost {
             overlay: overlay.clone(),
             canvas: canvas.clone(),
             webview: webview.clone(),
+            transparent: config.transparent,
+            dark_theme: config.dark_theme,
             allowed_origin,
             bridge_token,
             popout_windows: Vec::new(),
@@ -1542,8 +1652,9 @@ impl LinuxGtkOverlayHost {
             let guard = inner_draw.borrow();
 
             if guard.wayland.is_some() {
+                let (r, g, b) = gtk_canvas_bg_rgb(guard.dark_theme);
                 cr.set_operator(gtk::cairo::Operator::Source);
-                cr.set_source_rgba(0.063, 0.071, 0.098, 1.0);
+                cr.set_source_rgba(r, g, b, 1.0);
                 let _ = cr.paint();
 
                 if guard.wayland_revealed {
@@ -1615,8 +1726,9 @@ impl LinuxGtkOverlayHost {
 
             cr.set_operator(gtk::cairo::Operator::Source);
             if !clip_covered_by_stage {
-                // Match warm slate dark background `#101219` outside `#stage` / before first frame.
-                cr.set_source_rgb(0.063, 0.071, 0.098);
+                // Match flat dark/light canvas background outside `#stage` / before first frame.
+                let (r, g, b) = gtk_canvas_bg_rgb(guard.dark_theme);
+                cr.set_source_rgb(r, g, b);
                 let _ = cr.paint();
             }
 
@@ -1670,12 +1782,13 @@ impl LinuxGtkOverlayHost {
                 .map(|u| u.to_string())
                 .unwrap_or_default();
             let user_gesture = nav_action.is_user_gesture();
-            let (allowed_origin, bridge_token, parent_win) = {
+            let (allowed_origin, bridge_token, parent_win, dark_theme) = {
                 let guard = inner_create.borrow();
                 (
                     guard.allowed_origin.clone(),
                     guard.bridge_token.clone(),
                     guard.window.clone(),
+                    guard.dark_theme,
                 )
             };
             let managed_spec = parse_managed_popout_slot(&uri, bridge_token.as_deref());
@@ -1690,7 +1803,8 @@ impl LinuxGtkOverlayHost {
             let child_wv = WebView::with_related_view(parent_wv);
             child_wv.set_hexpand(true);
             child_wv.set_vexpand(true);
-            child_wv.set_background_color(&gtk::gdk::RGBA::new(0.094, 0.094, 0.094, 1.0));
+            let (bg_r, bg_g, bg_b) = gtk_canvas_bg_rgb(dark_theme);
+            child_wv.set_background_color(&gtk::gdk::RGBA::new(bg_r, bg_g, bg_b, 1.0));
             if let Some(settings) = WebViewExt::settings(&child_wv) {
                 settings.set_enable_javascript(true);
                 settings.set_enable_javascript_markup(true);
@@ -1728,6 +1842,10 @@ impl LinuxGtkOverlayHost {
                 let last_pointer_root = Rc::new(Cell::new((0i32, 0i32)));
                 let last_input_time = Rc::new(Cell::new(0u32));
                 let destroying = Rc::new(Cell::new(false));
+                let ready_to_show = Rc::new(Cell::new(false));
+                let want_visible = Rc::new(Cell::new(!spec.hidden));
+                let want_focus = Rc::new(Cell::new(false));
+                let positioned_by_cmd = Rc::new(Cell::new(false));
 
                 let ptr_press = Rc::clone(&last_pointer_root);
                 let time_press = Rc::clone(&last_input_time);
@@ -1762,26 +1880,39 @@ impl LinuxGtkOverlayHost {
 
                 let win_for_show = child_win.clone();
                 let wv_for_show = child_wv.clone();
-                let init_hidden = spec.hidden;
+                let ready_cb = Rc::clone(&ready_to_show);
+                let want_vis_cb = Rc::clone(&want_visible);
+                let want_foc_cb = Rc::clone(&want_focus);
+                let pos_by_cmd_cb = Rc::clone(&positioned_by_cmd);
                 let init_pos = (spec.x, spec.y);
                 child_wv.connect_ready_to_show(move |_| {
+                    ready_cb.set(true);
                     wv_for_show.show();
-                    if !init_hidden {
-                        if let (Some(lx), Some(ly)) = init_pos {
-                            win_for_show.move_(lx, ly);
+                    if want_vis_cb.get() {
+                        if !pos_by_cmd_cb.get() {
+                            if let (Some(lx), Some(ly)) = init_pos {
+                                win_for_show.move_(lx, ly);
+                            }
                         }
                         win_for_show.show();
+                        if want_foc_cb.get() {
+                            win_for_show.present();
+                        }
                     }
                 });
 
                 let inner_del = Rc::clone(&inner_create);
                 let slot_del = spec.slot_id.clone();
                 let destroying_del = Rc::clone(&destroying);
+                let want_vis_del = Rc::clone(&want_visible);
+                let want_foc_del = Rc::clone(&want_focus);
                 let parent_for_del = parent_win.clone();
                 child_win.connect_delete_event(move |win, _| {
                     if destroying_del.get() {
                         return gtk::glib::Propagation::Proceed;
                     }
+                    want_vis_del.set(false);
+                    want_foc_del.set(false);
                     let was_active = win.is_active();
                     win.hide();
                     if was_active {
@@ -1822,6 +1953,10 @@ impl LinuxGtkOverlayHost {
                         last_pointer_root,
                         last_input_time,
                         destroying,
+                        ready_to_show,
+                        want_visible,
+                        want_focus,
+                        positioned_by_cmd,
                     },
                 );
                 if let Some(old) = replaced {
@@ -1903,6 +2038,17 @@ impl LinuxGtkOverlayHost {
                 )));
             if matches!(reason, WebProcessTerminationReason::TerminatedByApi) {
                 return;
+            }
+            // Drain and close all orphaned managed popout windows bound to the dead WebProcess.
+            let orphaned: Vec<ManagedGtkPopout> = inner_term
+                .borrow_mut()
+                .managed_popouts
+                .drain()
+                .map(|(_, v)| v)
+                .collect();
+            for p in orphaned {
+                p.destroying.set(true);
+                p.window.close();
             }
             let now = Instant::now();
             let mut times = crash_times.borrow_mut();
@@ -2821,6 +2967,38 @@ mod tests {
             Some(resumed),
             resumed + Duration::from_millis(16)
         ));
+    }
+
+    #[test]
+    fn single_axis_popout_resize_preserves_narrow_allocation_and_uses_default_when_unrealized() {
+        assert_eq!(resolve_popout_axis_size(Some(420), 640, 640), 420);
+        assert_eq!(resolve_popout_axis_size(None, 360, 640), 360);
+        assert_eq!(resolve_popout_axis_size(None, 280, 520), 280);
+        // Unrealized GTK window reports allocation 1x1 -> fall back to default dimensions.
+        assert_eq!(resolve_popout_axis_size(None, 1, 640), 640);
+        assert_eq!(resolve_popout_axis_size(None, 0, 520), 520);
+
+        // Theme color helpers match dark (`#181818` / `#12151e`) and light (`#dedede` / `#e9edf4`).
+        let (dr, dg, db) = gtk_canvas_bg_rgb(true);
+        assert_eq!(
+            ((dr * 255.0).round() as u8, (dg * 255.0).round() as u8, (db * 255.0).round() as u8),
+            (0x18, 0x18, 0x18)
+        );
+        let (lr, lg, lb) = gtk_canvas_bg_rgb(false);
+        assert_eq!(
+            ((lr * 255.0).round() as u8, (lg * 255.0).round() as u8, (lb * 255.0).round() as u8),
+            (0xDE, 0xDE, 0xDE)
+        );
+        let (ldr, ldg, ldb) = gtk_launcher_webview_bg_rgb(true);
+        assert_eq!(
+            ((ldr * 255.0).round() as u8, (ldg * 255.0).round() as u8, (ldb * 255.0).round() as u8),
+            (0x12, 0x15, 0x1E)
+        );
+        let (llr, llg, llb) = gtk_launcher_webview_bg_rgb(false);
+        assert_eq!(
+            ((llr * 255.0).round() as u8, (llg * 255.0).round() as u8, (llb * 255.0).round() as u8),
+            (0xE9, 0xED, 0xF4)
+        );
     }
 
     #[test]
