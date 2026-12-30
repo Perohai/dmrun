@@ -318,11 +318,20 @@ pub fn resolve_gags_config_typepath(
 }
 
 /// Resolve any DM typepath — either a `/datum/greyscale_config/...` subtype OR an atom/item type
-/// (e.g. `/obj/item/clothing/head/beret`) that declares `greyscale_config` — into
-/// `(config_type_path, json_config_rel, icon_file_rel, default_colors, default_icon_state)`.
+/// (e.g. `/obj/item/clothing/head/beret` or worn-only `/obj/item/fish_analyzer`) that declares
+/// `greyscale_config` (or `greyscale_config_worn` / `greyscale_config_inhand_*` / `greyscale_config_belt`) —
+/// into `(config_type_path, json_config_rel, icon_file_rel, default_colors, default_icon_state)`.
 pub fn resolve_gags_for_typepath(
     workspace_root: &Path,
     typepath: &str,
+) -> Option<(String, String, Option<String>, Vec<String>, Option<String>)> {
+    resolve_gags_for_typepath_slot(workspace_root, typepath, None)
+}
+
+pub fn resolve_gags_for_typepath_slot(
+    workspace_root: &Path,
+    typepath: &str,
+    slot: Option<&str>,
 ) -> Option<(String, String, Option<String>, Vec<String>, Option<String>)> {
     let trimmed = typepath.trim().trim_end_matches('/');
     let norm = if trimmed.starts_with('/') {
@@ -345,13 +354,29 @@ pub fn resolve_gags_for_typepath(
         return Some((norm, json_rel, icon_rel, Vec::new(), None));
     }
 
-    // Otherwise resolve `greyscale_config` + `greyscale_colors` + `icon_state` on the item/atom type.
-    let cfg_val = ty.get_value("greyscale_config")?;
-    let cfg_type = match cfg_val.constant.as_ref()? {
-        dm::constants::Constant::Prefab(pop) => format!("/{}", pop.path.join("/")),
-        dm::constants::Constant::String(s) if s.starts_with('/') => s.as_str().to_owned(),
-        _ => return None,
+    // Resolve `greyscale_config` (or requested/fallback slot such as `greyscale_config_worn`).
+    let candidate_vars: &[&str] = match slot.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("worn") => &["greyscale_config_worn"],
+        Some("inhand_left") => &["greyscale_config_inhand_left"],
+        Some("inhand_right") => &["greyscale_config_inhand_right"],
+        Some("belt") => &["greyscale_config_belt"],
+        Some("default") => &["greyscale_config"],
+        _ => &[
+            "greyscale_config",
+            "greyscale_config_worn",
+            "greyscale_config_inhand_left",
+            "greyscale_config_inhand_right",
+            "greyscale_config_belt",
+        ],
     };
+    let cfg_type = candidate_vars.iter().find_map(|var_name| {
+        let v = ty.get_value(var_name)?;
+        match v.constant.as_ref()? {
+            dm::constants::Constant::Prefab(pop) => Some(format!("/{}", pop.path.join("/"))),
+            dm::constants::Constant::String(s) if s.starts_with('/') => Some(s.as_str().to_owned()),
+            _ => None,
+        }
+    })?;
     let (json_rel, icon_rel) = resolve_gags_config_typepath(workspace_root, &cfg_type)?;
     let default_colors = ty
         .get_value("greyscale_colors")

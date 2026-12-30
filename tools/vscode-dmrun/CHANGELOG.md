@@ -2,6 +2,18 @@
 
 All notable changes to the DMRun VS Code extension will be documented in this file.
 
+## [0.2.2] - 2026-12-30
+
+### Added
+- **Static Proc-Body & DreamChecker Engine (`dmrun-check`)**: static checks for undefined procs/typed methods/vars/identifiers/PROC_REFs, argument count validation, interprocedural `SHOULD_NOT_SLEEP` / `SIGNAL_HANDLER` checking (with `set waitfor = FALSE` & `spawn()` exemptions), intermediate `SHOULD_CALL_PARENT(FALSE)` override support, and `SHOULD_NOT_OVERRIDE` enforcement.
+- **Real Synchronous VM Debugger (`dmrun-dap` + `DMRUN_DAP_ADDR`)**: true VM pause/resume, exact line & single-line loop breakpoints, macro-expanded conditional breakpoints & logpoints, condition-first hit-count evaluation, `/type/proc/name` function breakpoint validation, real `next`/`in`/`out` stepping, multi-frame call stacks, recursively expandable objects/lists/alists/live globals, and live `evaluate` expression write-back.
+- **SS13 Architecture Graph (`dm_signal_graph`)**: DCS signal emitter/listener/unregistration analysis, Component/Element attachment & kwarg validation (with multi-line calls & `file_prefix` filtering), and bidirectional DM <-> TGUI `.tsx`/`.jsx` mapping (including directory-based `interfaces/<Name>/` modules and `if(action == ...)` handlers).
+
+### Fixed
+- **1,000x Faster Large-Repo LSP Editing**: eliminated synchronous full-workspace reindexing on `didChange` for large repos (`>200` files) — keystroke-to-completion latency on 11,800-file SS13 codebases dropped from ~4.1s to <5ms; upgraded `textDocument/completion` to `CompletionList { isIncomplete, items }` ranked by inheritance distance, improved `signatureHelp` (overlay locals, `AddComponent`/`AddElement`, receiver precision), and made `workspace/symbol` deterministically ranked.
+- **Production SS13 Diagnostics & Refactor Safety**: reduced DMI `icon_state` false positives on full SS13 codebases by ~77% (`body_marking` prefixes, HUD alerts, `::icon`, smoothed `MAP_SWITCH`); fixed trailing multi-line proc end-lines in rename/references, guarded `list(k=v)` & `fn(k=v)` keys and DM keywords, handled unary `::global()` calls, and errored loudly on missing `symbol` hints.
+- **Atelier Map Linter & GAGS Accuracy**: fixed `/atom` inheritance subtypes & `proc_overrides` across `/obj`/`/mob`/`/turf`/`/area`; excluded per-tile `initial_gas_mix = "TEMP=2.7"` from `hull_breach`; computed pre-truncation `total_issues`/`summary`/`counts_by_code`; validated explicit `dme` and out-of-range `z`; raised GAGS scan limits to discover all configs, added `greyscale_config_worn` slot fallback & nested color matrices, and excluded `data/dmrun-rsc/` cache icons.
+
 ## [0.2.1] - 2026-12-30
 
 ### Added

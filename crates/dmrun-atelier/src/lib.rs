@@ -34,7 +34,9 @@ pub use gags_preview::{
     inspect_gags_config, list_gags_configs, render_gags_preview, GagsConfigInfo, GagsLayerTrace,
     GagsListEntry, GagsRenderRequest, GagsRenderResponse,
 };
-pub use project_index::{resolve_gags_config_typepath, resolve_gags_for_typepath};
+pub use project_index::{
+    resolve_gags_config_typepath, resolve_gags_for_typepath, resolve_gags_for_typepath_slot,
+};
 
 /// File entry returned by workspace tree discovery helpers.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -167,9 +169,9 @@ pub fn resolve_sandboxed_path(workspace_root: &Path, rel_path: &str) -> Result<P
     Ok(current)
 }
 
-const MAX_SCAN_ENTRIES: usize = 60_000;
-const MAX_SCAN_DURATION: Duration = Duration::from_millis(1500);
-const MAX_SCAN_DEPTH: usize = 14;
+const MAX_SCAN_ENTRIES: usize = 160_000;
+const MAX_SCAN_DURATION: Duration = Duration::from_millis(2500);
+const MAX_SCAN_DEPTH: usize = 16;
 const MAX_DME_SCAN_DEPTH: usize = 6;
 
 /// Breadth-first workspace file discovery for files with extension `ext`
@@ -379,9 +381,13 @@ pub fn dispatch_http(
         ("GET", "dmi/tree") => {
             let q = params.get("q").map(String::as_str);
             let limit = parse_limit(&params, 500, 5000);
-            let files = list_files_by_ext(workspace_root, "dmi", q, limit);
+            let mut files = list_files_by_ext(workspace_root, "dmi", q, 0);
             let total = files.len();
-            json_ok(&serde_json::json!({ "files": files, "total": total }))
+            if files.len() > limit {
+                files.truncate(limit);
+            }
+            let truncated = total > files.len();
+            json_ok(&serde_json::json!({ "files": files, "total": total, "returned": files.len(), "truncated": truncated }))
         }
         ("GET", "dmi/meta") => match require_param(&params, "path") {
             Ok(rel) => match resolve_sandboxed_path(workspace_root, rel)
@@ -447,11 +453,12 @@ pub fn dispatch_http(
                         || c.name.to_ascii_lowercase().contains(needle)
                 });
             }
+            let total = configs.len();
             if configs.len() > limit {
                 configs.truncate(limit);
             }
-            let total = configs.len();
-            json_ok(&serde_json::json!({ "configs": configs, "total": total }))
+            let truncated = total > configs.len();
+            json_ok(&serde_json::json!({ "configs": configs, "total": total, "returned": configs.len(), "truncated": truncated }))
         }
         ("GET", "gags/config") => match require_param(&params, "path") {
             Ok(rel) => match inspect_gags_config(workspace_root, rel) {
@@ -484,11 +491,12 @@ pub fn dispatch_http(
             let q = params.get("q").map(String::as_str);
             let limit = parse_limit(&params, 500, 5000);
             let mut files = list_dmm_files(workspace_root, q);
+            let total = files.len();
             if files.len() > limit {
                 files.truncate(limit);
             }
-            let total = files.len();
-            json_ok(&serde_json::json!({ "files": files, "total": total }))
+            let truncated = total > files.len();
+            json_ok(&serde_json::json!({ "files": files, "total": total, "returned": files.len(), "truncated": truncated }))
         }
         ("GET", "dmm/stations") => json_ok(&list_dmm_stations(workspace_root)),
         ("GET", "dmm/summary") => match require_param(&params, "path") {
@@ -532,7 +540,8 @@ pub fn dispatch_http(
                     json_error(400, "missing required query parameter 'q'")
                 } else {
                     let limit = parse_limit(&params, 200, 5000);
-                    match search_dmm(workspace_root, rel, q, limit) {
+                    let z_filter = params.get("z").and_then(|s| s.parse::<i32>().ok());
+                    match dmm_inspector::search_dmm_z(workspace_root, rel, q, limit, z_filter) {
                         Ok(res) => json_ok(&res),
                         Err(err) => error_response(err),
                     }

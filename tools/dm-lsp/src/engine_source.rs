@@ -353,15 +353,18 @@ impl EngineSourceIndex {
                             delegated_fn: delegated.clone(),
                             priority: if rel.ends_with("rust_g.rs") { 2 } else { 3 },
                         };
-                        self.insert_rustg(name.clone(), hit);
+                        self.insert_rustg(name.clone(), hit.clone());
+                        if let Some(stripped) = name.strip_prefix("rg_") {
+                            self.insert_rustg(stripped.to_owned(), hit);
+                        }
                     }
                 }
             }
 
             // 3. Built-in type methods inside `dispatch_method.rs` / `icons.rs` / `lists.rs` / `regex.rs` / `savefile.rs`
             if is_method_file {
-                // Skip `icon_method_params` table lines (`"Blend" => &["icon", ...]`)
-                if rhs.starts_with("&[") {
+                // Skip `icon_method_params` tables (`"Blend" => &["icon", ...]`) and 1-line `sym::*` / `Self::*` lookup tables.
+                if rhs.starts_with("&[") || rhs.starts_with("sym::") || rhs.starts_with("Self::") {
                     continue;
                 }
                 let inferred_ty = infer_method_type(rel, lhs, lines, i);
@@ -389,7 +392,7 @@ impl EngineSourceIndex {
                 if rhs.starts_with("&[") {
                     continue;
                 }
-                let priority = if rel.ends_with("dispatch_global.rs") {
+                let priority = if rel.ends_with("dispatch_global.rs") || rel.ends_with("dispatch_ext.rs") {
                     1
                 } else {
                     2
@@ -413,6 +416,9 @@ impl EngineSourceIndex {
 
             // 5. Built-in DM vars in `appearance.rs` / `interp/objects.rs` / `interp/vars.rs` / `world/`
             if is_var_file {
+                if rhs.starts_with("Self::") || rhs.starts_with("sym::") {
+                    continue;
+                }
                 for name in &quoted {
                     if is_known_engine_var(name) {
                         let prio = if rel.ends_with("appearance.rs") || rel.ends_with("objects.rs") {
@@ -447,7 +453,7 @@ impl EngineSourceIndex {
             ("/image", "server/src/natives/appearance.rs", "fn native_image"),
             ("/mutable_appearance", "server/src/natives/appearance.rs", "fn native_image"),
             ("/icon", "server/src/icons.rs", "pub struct "),
-            ("/matrix", "server/src/natives/matrix.rs", "fn native_matrix"),
+            ("/matrix", "server/src/natives/matrix.rs", "fn native_matrix("),
             ("/vector", "server/src/natives/vector.rs", "fn native_vector"),
             ("/regex", "server/src/natives/regex.rs", "fn ext_regex"),
             ("/list", "server/src/natives/lists.rs", "impl Vm"),
@@ -513,15 +519,23 @@ impl EngineSourceIndex {
             ("underlays", "server/src/appearance.rs", "sym::UNDERLAYS"),
             ("filters", "server/src/appearance.rs", "sym::FILTERS"),
             ("transform", "server/src/appearance.rs", "sym::TRANSFORM"),
+            ("render_target", "server/src/appearance.rs", "sym::RENDER_TARGET"),
+            ("render_source", "server/src/appearance.rs", "sym::RENDER_SOURCE"),
+            ("blend_mode", "server/src/appearance.rs", "sym::BLEND_MODE"),
+            ("vis_flags", "server/src/appearance.rs", "sym::VIS_FLAGS"),
+            ("plane", "server/src/appearance.rs", "sym::PLANE"),
+            ("layer", "server/src/appearance.rs", "sym::LAYER"),
+            ("color", "server/src/appearance.rs", "sym::COLOR"),
+            ("alpha", "server/src/appearance.rs", "sym::ALPHA"),
+            ("pixel_w", "server/src/appearance.rs", "sym::PIXEL_W"),
+            ("pixel_z", "server/src/appearance.rs", "sym::PIXEL_Z"),
+            ("glide_size", "server/src/appearance.rs", "sym::GLIDE_SIZE"),
         ];
         for (name, rel, needle) in special_vars {
-            if self.builtin_vars.contains_key(*name) {
-                continue;
-            }
             let full = normalize_path(&self.root.join(rel));
             if let Some(lines) = self.files.get(&full) {
                 if let Some(line0) = lines.iter().position(|l| l.contains(needle)) {
-                    self.builtin_vars.insert(
+                    self.insert_var(
                         (*name).to_owned(),
                         MatchArmHit {
                             file: full,
@@ -583,6 +597,38 @@ impl EngineSourceIndex {
 
     /// Look up the DMRun Rust implementation for a built-in global proc or type method.
     pub fn lookup_proc(&self, owner_type_path: &str, proc_name: &str) -> Option<EngineSourceHit> {
+        // Normalize slash-style method queries like `world/Export` or `/matrix/proc/Turn`.
+        let (norm_owner, norm_name) = if owner_type_path.is_empty() && proc_name.contains('/') {
+            let cleaned = proc_name
+                .trim()
+                .replace("/proc/", "/")
+                .replace("/verb/", "/");
+            let trimmed = cleaned.trim_end_matches('/');
+            if let Some((ty_part, m_name)) = trimmed.rsplit_once('/') {
+                let ty_norm = if ty_part.is_empty() {
+                    String::new()
+                } else if ty_part.starts_with('/') {
+                    ty_part.to_owned()
+                } else {
+                    format!("/{ty_part}")
+                };
+                (ty_norm, m_name.to_owned())
+            } else {
+                (String::new(), proc_name.trim().to_owned())
+            }
+        } else {
+            let ty_norm = if owner_type_path.is_empty() {
+                String::new()
+            } else if owner_type_path.starts_with('/') {
+                owner_type_path.trim_end_matches('/').to_owned()
+            } else {
+                format!("/{}", owner_type_path.trim_end_matches('/'))
+            };
+            (ty_norm, proc_name.trim().to_owned())
+        };
+        let owner_type_path = norm_owner.as_str();
+        let proc_name = norm_name.as_str();
+
         if owner_type_path.is_empty() {
             if let Some(arm) = self.global_procs.get(proc_name) {
                 return Some(self.materialize_arm(arm, &format!("/proc/{proc_name}")));
@@ -618,27 +664,91 @@ impl EngineSourceIndex {
 
     /// Look up the DMRun Rust implementation for a built-in `rust_g` exported function.
     pub fn lookup_rustg(&self, func_name: &str) -> Option<EngineSourceHit> {
-        let arm = self.rustg_funcs.get(func_name)?;
-        Some(self.materialize_arm(arm, &format!("rust_g::{func_name}")))
+        let raw = func_name.trim();
+        let stripped = raw
+            .strip_prefix("rust_g::")
+            .or_else(|| raw.strip_prefix("rustg_"))
+            .or_else(|| raw.strip_prefix("rg_"))
+            .unwrap_or(raw);
+        let arm = self
+            .rustg_funcs
+            .get(raw)
+            .or_else(|| self.rustg_funcs.get(stripped))
+            .or_else(|| self.rustg_funcs.get(&format!("rg_{stripped}")))?;
+        Some(self.materialize_arm(arm, &format!("rust_g::{stripped}")))
     }
 
     /// Look up the DMRun Rust handler for a built-in DM var (e.g. `overlays`, `transform`).
     pub fn lookup_var(&self, var_name: &str) -> Option<EngineSourceHit> {
-        let arm = self.builtin_vars.get(var_name)?;
-        Some(self.materialize_arm(arm, &format!("var/{var_name}")))
+        let arm = self.builtin_vars.get(var_name.trim())?;
+        Some(self.materialize_arm(arm, &format!("var/{}", var_name.trim())))
     }
 
     /// Look up the primary Rust implementation module/struct for a built-in DM type.
     pub fn lookup_type(&self, type_path: &str) -> Option<EngineSourceHit> {
-        let (file, rel, line0) = self.builtin_types.get(type_path)?;
+        let t = type_path.trim().trim_end_matches('/');
+        let norm = if t.starts_with('/') {
+            t.to_owned()
+        } else {
+            format!("/{t}")
+        };
+        let (file, rel, line0) = self.builtin_types.get(&norm)?;
         let snippet = self.extract_block_snippet(file, *line0, 16);
         Some(EngineSourceHit {
             file: file.clone(),
             rel_path: rel.clone(),
             line: (*line0 as u32) + 1,
             snippet,
-            label: type_path.to_owned(),
+            label: norm,
         })
+    }
+
+    /// Suggest up to 5 closest indexed symbols when a lookup misses.
+    pub fn suggest(&self, kind: &str, query: &str) -> Vec<String> {
+        let q = query
+            .trim()
+            .trim_start_matches("rust_g::")
+            .trim_start_matches("rustg_")
+            .trim_start_matches("rg_")
+            .to_ascii_lowercase();
+        if q.is_empty() {
+            return Vec::new();
+        }
+        let candidates: Vec<String> = match kind {
+            "rustg" | "rust_g" => self.rustg_funcs.keys().cloned().collect(),
+            "var" => self.builtin_vars.keys().cloned().collect(),
+            "type" => self.builtin_types.keys().cloned().collect(),
+            "method" => self
+                .type_methods
+                .keys()
+                .map(|(ty, m)| format!("{ty}/{m}"))
+                .collect(),
+            _ => self.global_procs.keys().cloned().collect(),
+        };
+        let mut scored: Vec<(usize, String)> = candidates
+            .into_iter()
+            .filter_map(|cand| {
+                let cl = cand.to_ascii_lowercase();
+                let score = if cl == q {
+                    0
+                } else if cl.starts_with(&q) || cl.contains(&q) {
+                    1
+                } else {
+                    // Token overlap (e.g. `toml_decode` -> `toml_file_to_json`, `toml_encode`).
+                    let q_parts: Vec<&str> = q.split(['_', '/']).filter(|s| s.len() >= 2).collect();
+                    let hits = q_parts.iter().filter(|p| cl.contains(*p)).count();
+                    if hits > 0 {
+                        10usize.saturating_sub(hits)
+                    } else {
+                        return None;
+                    }
+                };
+                Some((score, cand))
+            })
+            .collect();
+        scored.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        scored.dedup_by(|a, b| a.1 == b.1);
+        scored.into_iter().take(5).map(|(_, s)| s).collect()
     }
 
     /// Re-extract a snippet for an existing hit with a custom `max_lines` limit.
@@ -818,6 +928,19 @@ fn is_generic_helper_fn(name: &str) -> bool {
                 | "to_text"
                 | "arg"
                 | "num"
+                | "ext_ui"
+                | "ext_url"
+                | "ext_conversion"
+                | "ext_text"
+                | "ext_math"
+                | "ext_crypto"
+                | "ext_json"
+                | "ext_file"
+                | "ext_db"
+                | "ext_spatial"
+                | "ext_time"
+                | "ext_misc"
+                | "icon_state_names"
                 | "obj"
                 | "obj_mut"
                 | "kind"

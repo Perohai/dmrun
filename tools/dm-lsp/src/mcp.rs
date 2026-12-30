@@ -928,9 +928,20 @@ impl McpServer {
             cur = p.parent_type_without_root();
         }
 
-        let all_subtypes_count = ty.children().count();
-        let mut subtypes: Vec<String> = ty
-            .children()
+        // Compute inheritance children via `parent_type_without_root()` so built-in root
+        // types like `/atom` properly include `/turf`, `/area`, `/atom/movable` (and through it
+        // `/obj` and `/mob`) as well as custom `parent_type = ...` overrides.
+        let mut children_by_parent: HashMap<dm::objtree::NodeIndex, Vec<dm::objtree::TypeRef<'_>>> =
+            HashMap::new();
+        for node in index.tree.iter_types() {
+            if let Some(p) = node.parent_type_without_root() {
+                children_by_parent.entry(p.index()).or_default().push(node);
+            }
+        }
+        let direct_children = children_by_parent.get(&ty.index()).cloned().unwrap_or_default();
+        let all_subtypes_count = direct_children.len();
+        let mut subtypes: Vec<String> = direct_children
+            .iter()
             .map(|c| c.path.clone())
             .filter(|p| {
                 filter
@@ -1101,11 +1112,15 @@ impl McpServer {
             }
         }
 
-        // Optional: find all overrides of a specific proc across the entire descendant subtree.
+        // Optional: find all overrides of a specific proc across the entire inheritance subtree.
         let proc_overrides: Option<Vec<Value>> = proc_overrides_target.as_deref().map(|target| {
             let mut found = Vec::new();
             let mut stack = vec![ty];
+            let mut visited = std::collections::HashSet::new();
             while let Some(node) = stack.pop() {
+                if !visited.insert(node.index()) {
+                    continue;
+                }
                 if let Some(tproc) = node.procs.get(target) {
                     for pv in &tproc.value {
                         let loc = index.location_path(pv.location).map(|p| {
@@ -1131,9 +1146,11 @@ impl McpServer {
                         break;
                     }
                 }
-                let mut children: Vec<_> = node.children().collect();
-                children.sort_by(|a, b| b.path.cmp(&a.path));
-                stack.extend(children);
+                if let Some(kids) = children_by_parent.get(&node.index()) {
+                    let mut sorted = kids.clone();
+                    sorted.sort_by(|a, b| b.path.cmp(&a.path));
+                    stack.extend(sorted);
+                }
             }
             found
         });
@@ -1339,7 +1356,7 @@ impl McpServer {
         let engine_src = self.engine_source.as_ref();
 
         let full_path = resolve_input_file_for_index(index, raw_file);
-        let col1 = resolve_target_column(&full_path, line1, raw_col1, symbol_hint);
+        let col1 = resolve_target_column(&full_path, line1, raw_col1, symbol_hint)?;
         let line0 = line1.saturating_sub(1) as u32;
         let col0 = col1.saturating_sub(1) as u32;
         let overlays = HashMap::new();
@@ -1438,7 +1455,7 @@ impl McpServer {
 
         let index = self.ensure_index(args, false)?;
         let full_path = resolve_input_file_for_index(index, raw_file);
-        let col1 = resolve_target_column(&full_path, line1, raw_col1, symbol_hint);
+        let col1 = resolve_target_column(&full_path, line1, raw_col1, symbol_hint)?;
         let (resolved_symbol, refs_val) = index.references_filtered(
             &full_path,
             line1.saturating_sub(1) as u32,
@@ -1489,7 +1506,7 @@ impl McpServer {
                     .and_then(Value::as_str)
                     .filter(|s| !s.trim().is_empty())
                     .ok_or_else(|| anyhow!("action='type' requires 'type_path' (e.g. '/datum/component/radioactive_emitter' or '/obj/machinery/reactor')"))?;
-                Ok(index.component_graph(tp, limit))
+                Ok(index.component_graph(tp, file_prefix, limit))
             }
             "tgui" => {
                 let q = args
@@ -1533,7 +1550,7 @@ impl McpServer {
         let (env_dir, old_name, edit_plan) = {
             let index = self.ensure_index(args, false)?;
             let full_path = resolve_input_file_for_index(index, raw_file);
-            let col1 = resolve_target_column(&full_path, line1, raw_col1, symbol_hint);
+            let col1 = resolve_target_column(&full_path, line1, raw_col1, symbol_hint)?;
             let col0 = col1.saturating_sub(1) as u32;
             let prep = index.prepare_rename(&full_path, line0, col0, &overlays);
             if prep.is_null() {
@@ -1682,12 +1699,16 @@ impl McpServer {
                     "snippet": snippet,
                 }))
             }
-            None => Ok(json!({
-                "found": false,
-                "kind": kind,
-                "name": name,
-                "owner_type": owner_type,
-            })),
+            None => {
+                let suggestions = es.suggest(kind.as_str(), name);
+                Ok(json!({
+                    "found": false,
+                    "kind": kind,
+                    "name": name,
+                    "owner_type": owner_type,
+                    "suggestions": suggestions,
+                }))
+            }
         }
     }
 
@@ -1873,12 +1894,15 @@ impl McpServer {
                     .unwrap_or(false);
                 let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(100);
                 let fetch_limit = if unique_only { 5000 } else { limit };
-                let qs = format!(
+                let mut qs = format!(
                     "path={}&q={}&limit={}",
                     url_encode(path),
                     url_encode(query),
                     fetch_limit
                 );
+                if let Some(z) = args.get("z").and_then(Value::as_i64) {
+                    qs.push_str(&format!("&z={z}"));
+                }
                 let raw = self.call_atelier(
                     args,
                     "GET",
@@ -1950,6 +1974,15 @@ impl McpServer {
         if let Some(map) = payload.as_object_mut() {
             map.remove("action");
             map.remove("workspace");
+            if action == "create" {
+                if !map.contains_key("z_levels") {
+                    if let Some(z) = map.remove("z") {
+                        map.insert("z_levels".to_owned(), z);
+                    }
+                } else {
+                    map.remove("z");
+                }
+            }
         }
         let route = match action {
             "read_region" => "/api/v1/atelier/dmm/region",
@@ -2068,9 +2101,10 @@ impl McpServer {
             }
             "inspect" => {
                 let ws = self.resolve_workspace_root(args)?;
+                let slot = args.get("slot").and_then(Value::as_str);
                 let mut resolved_meta: Option<(String, String, Option<String>, Vec<String>, Option<String>)> = None;
                 let path = if let Some(tp) = args.get("type_path").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
-                    let info = dmrun_atelier::resolve_gags_for_typepath(&ws, tp)
+                    let info = dmrun_atelier::resolve_gags_for_typepath_slot(&ws, tp, slot)
                         .ok_or_else(|| anyhow!("could not resolve GAGS config for DM type_path '{tp}'"))?;
                     let p = info.1.clone();
                     resolved_meta = Some(info);
@@ -2107,12 +2141,13 @@ impl McpServer {
             }
             "render" => {
                 let ws = self.resolve_workspace_root(args)?;
+                let slot = args.get("slot").and_then(Value::as_str);
                 let mut resolved_icon: Option<String> = None;
                 let mut resolved_colors: Vec<String> = Vec::new();
                 let mut resolved_state: Option<String> = None;
                 let path: String = if let Some(tp) = args.get("type_path").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
                     let (_, json_rel, icon_rel, def_colors, def_state) =
-                        dmrun_atelier::resolve_gags_for_typepath(&ws, tp)
+                        dmrun_atelier::resolve_gags_for_typepath_slot(&ws, tp, slot)
                             .ok_or_else(|| anyhow!("could not resolve GAGS config for DM type_path '{tp}'"))?;
                     resolved_icon = icon_rel;
                     resolved_colors = def_colors;
@@ -2163,11 +2198,15 @@ impl McpServer {
                     .and_then(|c| c.get("color_slots"))
                     .and_then(Value::as_u64);
 
-                let explicit_state = args
+                let user_state = args
                     .get("icon_state")
                     .and_then(Value::as_str)
-                    .filter(|s| !s.trim().is_empty())
-                    .or(resolved_state.as_deref());
+                    .filter(|s| !s.trim().is_empty());
+                let valid_resolved_state = resolved_state.as_deref().filter(|st| {
+                    available_states.is_empty()
+                        || available_states.iter().any(|a| a == st)
+                });
+                let explicit_state = user_state.or(valid_resolved_state);
                 let inferred_state = if explicit_state.is_none() {
                     let stem = Path::new(&path)
                         .file_stem()
@@ -2176,6 +2215,7 @@ impl McpServer {
                     available_states
                         .iter()
                         .find(|st| st.eq_ignore_ascii_case(stem))
+                        .or_else(|| available_states.first())
                         .map(String::as_str)
                 } else {
                     None
@@ -3395,16 +3435,26 @@ fn resolve_target_column(
     line1: u64,
     raw_col1: Option<u64>,
     symbol_hint: Option<&str>,
-) -> u64 {
-    let Ok(text) = std::fs::read_to_string(path) else {
-        return raw_col1.unwrap_or(1);
+) -> Result<u64> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(_) => {
+            if let Some(sym) = symbol_hint.map(str::trim).filter(|s| !s.is_empty()) {
+                bail!("cannot read '{}' to locate symbol '{sym}' on line {line1}", path.display());
+            }
+            return Ok(raw_col1.unwrap_or(1));
+        }
     };
     let Some(line_str) = text.lines().nth(line1.saturating_sub(1) as usize) else {
-        return raw_col1.unwrap_or(1);
+        if let Some(sym) = symbol_hint.map(str::trim).filter(|s| !s.is_empty()) {
+            bail!("line {line1} is out of range in '{}' while locating symbol '{sym}'", path.display());
+        }
+        return Ok(raw_col1.unwrap_or(1));
     };
     let bytes = line_str.as_bytes();
 
-    // 1. Explicit `symbol` hint: find exact whole-identifier match on this line.
+    // 1. Explicit `symbol` hint: find exact whole-identifier match on this line; error loudly if absent
+    // rather than silently falling back to column 1 (which could target a keyword or unrelated token).
     if let Some(sym) = symbol_hint.map(str::trim).filter(|s| !s.is_empty()) {
         let needle = sym.rsplit('/').next().unwrap_or(sym);
         let mut from = 0usize;
@@ -3414,13 +3464,18 @@ fn resolve_target_column(
             let left_ok = start == 0 || !is_dm_ident_byte(bytes[start - 1]);
             let right_ok = end >= bytes.len() || !is_dm_ident_byte(bytes[end]);
             if left_ok && right_ok {
-                return byte_to_1based_char_col(line_str, start);
+                return Ok(byte_to_1based_char_col(line_str, start));
             }
             from = start + 1;
         }
         if let Some(idx) = line_str.find(needle) {
-            return byte_to_1based_char_col(line_str, idx);
+            return Ok(byte_to_1based_char_col(line_str, idx));
         }
+        bail!(
+            "symbol '{sym}' not found on line {line1} of '{}' (line text: `{}`)",
+            path.display(),
+            line_str.trim()
+        );
     }
 
     let snap_from = |mut pos: usize| -> u64 {
@@ -3451,7 +3506,7 @@ fn resolve_target_column(
         byte_to_1based_char_col(line_str, pos)
     };
 
-    match raw_col1 {
+    Ok(match raw_col1 {
         Some(col1) => {
             let byte_pos = line_str
                 .char_indices()
@@ -3465,7 +3520,7 @@ fn resolve_target_column(
             }
         }
         None => snap_from(0),
-    }
+    })
 }
 
 /// Remove inline `![alt](data:image/...;base64,...)` tags from LSP hover markdown so
@@ -3859,9 +3914,14 @@ pub fn tool_definitions() -> Value {
                     "path": { "type": "string", "description": "Workspace-relative .dmm path." },
                     "x": { "type": "integer" },
                     "y": { "type": "integer" },
-                    "z": { "type": "integer", "default": 1 },
+                    "z": { "type": "integer", "default": 1, "description": "1-based Z-level (for read_region; mapped to z_levels for create)." },
+                    "z_levels": { "type": "integer", "default": 1, "description": "Number of Z-levels (1..16) for action='create'." },
                     "width": { "type": "integer" },
                     "height": { "type": "integer" },
+                    "turf": { "type": "string", "description": "Default turf path for action='create'." },
+                    "area": { "type": "string", "description": "Default area path for action='create'." },
+                    "tgm": { "type": "boolean", "description": "Write TGM format (default true) for action='create'." },
+                    "overwrite": { "type": "boolean", "description": "Overwrite existing map for action='create'." },
                     "sha256": { "type": "string", "description": "Map sha256 from read_region (required for action='save')." },
                     "edits": { "type": "array", "description": "Array of tile edit objects ({x, y, z, turf?, area?, stack?, objects?, key?}) for action='save'." },
                     "prune_unused_keys": { "type": "boolean" },
@@ -3902,7 +3962,8 @@ pub fn tool_definitions() -> Value {
                 "properties": {
                     "action": { "type": "string", "enum": ["list", "inspect", "render"], "default": "list" },
                     "path": { "type": "string", "description": "Workspace-relative GAGS JSON path (for inspect/render)." },
-                    "type_path": { "type": "string", "description": "Optional DM type path (either /datum/greyscale_config/... or an item type with greyscale_config) to auto-resolve JSON, inherited icon_file, and default colors." },
+                    "type_path": { "type": "string", "description": "Optional DM type path (either /datum/greyscale_config/... or an item type with greyscale_config / greyscale_config_worn) to auto-resolve JSON, inherited icon_file, and default colors." },
+                    "slot": { "type": "string", "enum": ["default", "worn", "inhand_left", "inhand_right", "belt"], "description": "Optional GAGS config slot when resolving an item type_path (auto-falls back across slots if omitted)." },
                     "icon_state": { "type": "string", "description": "Optional icon_state to render (for action='render')." },
                     "icon_path": { "type": "string", "description": "Optional explicit .dmi icon path override (for action='render')." },
                     "colors": { "type": "array", "items": { "type": "string" }, "description": "Hex palette colors for action='render', e.g. ['#cc2222', '#222222']." },

@@ -244,13 +244,23 @@ impl LiveDebugBridge {
                 for bp in &st.breakpoints {
                     let mut obj = json!({ "id": bp.id, "line": bp.line });
                     if let Some(ref c) = bp.condition {
-                        obj["condition"] = json!(c);
+                        let expanded = st
+                            .index
+                            .as_ref()
+                            .map(|idx| idx.expand_expression_macros(c))
+                            .unwrap_or_else(|| c.clone());
+                        obj["condition"] = json!(expanded);
                     }
                     if let Some(ref hc) = bp.hit_condition {
                         obj["hitCondition"] = json!(hc);
                     }
                     if let Some(ref lm) = bp.log_message {
-                        obj["logMessage"] = json!(lm);
+                        let expanded = st
+                            .index
+                            .as_ref()
+                            .map(|idx| expand_logpoint_macros(idx, lm))
+                            .unwrap_or_else(|| lm.clone());
+                        obj["logMessage"] = json!(expanded);
                     }
                     by_file.entry(bp.source_path.clone()).or_default().push(obj);
                 }
@@ -577,6 +587,7 @@ impl<W: Write + Send + 'static> DapServer<W> {
 
         let explicit_bin = args
             .get("dmrunBin")
+            .or_else(|| args.get("dmrunPath"))
             .or_else(|| args.get("runtimeExecutable"))
             .and_then(Value::as_str)
             .map(PathBuf::from);
@@ -744,6 +755,17 @@ impl<W: Write + Send + 'static> DapServer<W> {
             let line = req_bp.line;
             let bp_id = self.next_bp_id;
             self.next_bp_id += 1;
+            if let Some(ref hc) = req_bp.hit_condition {
+                if !is_valid_hit_condition(hc) {
+                    response_bps.push(json!({
+                        "id": bp_id,
+                        "verified": false,
+                        "line": line,
+                        "message": format!("Invalid hitCondition `{hc}` (expected N, ==N, >N, >=N, or %N)")
+                    }));
+                    continue;
+                }
+            }
             if let (Some(sp), Some(idx)) = (&source_path, &index) {
                 if let Some(proc_range) = idx.proc_at(sp, line) {
                     let trace_pattern = proc_range.trace_pattern();
@@ -795,13 +817,23 @@ impl<W: Write + Send + 'static> DapServer<W> {
                 .map(|bp| {
                     let mut obj = json!({ "id": bp.id, "line": bp.line });
                     if let Some(ref c) = bp.condition {
-                        obj["condition"] = json!(c);
+                        let expanded = st
+                            .index
+                            .as_ref()
+                            .map(|idx| idx.expand_expression_macros(c))
+                            .unwrap_or_else(|| c.clone());
+                        obj["condition"] = json!(expanded);
                     }
                     if let Some(ref hc) = bp.hit_condition {
                         obj["hitCondition"] = json!(hc);
                     }
                     if let Some(ref lm) = bp.log_message {
-                        obj["logMessage"] = json!(lm);
+                        let expanded = st
+                            .index
+                            .as_ref()
+                            .map(|idx| expand_logpoint_macros(idx, lm))
+                            .unwrap_or_else(|| lm.clone());
+                        obj["logMessage"] = json!(expanded);
                     }
                     obj
                 })
@@ -848,13 +880,22 @@ impl<W: Write + Send + 'static> DapServer<W> {
         {
             let mut st = self.state.lock().unwrap();
             st.function_breakpoints = names.clone();
+            let idx = st.index.clone();
             for name in &names {
                 let id = self.next_bp_id;
                 self.next_bp_id += 1;
+                let verified = match &idx {
+                    Some(index) => function_breakpoint_exists(index, name),
+                    None => true,
+                };
                 response_bps.push(json!({
                     "id": id,
-                    "verified": true,
-                    "message": format!("Function breakpoint bound to `{name}`")
+                    "verified": verified,
+                    "message": if verified {
+                        format!("Function breakpoint bound to `{name}`")
+                    } else {
+                        format!("No proc matching `{name}` found in DM workspace")
+                    }
                 }));
             }
             st.sync_trace_file(&extra);
@@ -1085,6 +1126,14 @@ impl<W: Write + Send + 'static> DapServer<W> {
                         })),
                     );
                 }
+            } else {
+                let exited = self.state.lock().unwrap().child_exited.is_some();
+                let msg = if exited {
+                    "Debug session has exited (no active stack frames)"
+                } else {
+                    "VM is running (not paused); call pause or hit a breakpoint before inspecting stackTrace"
+                };
+                return self.send_response(req_seq, "stackTrace", false, Some(msg), None);
             }
         }
         let frames: Vec<TraceFrame> = {
@@ -1168,6 +1217,13 @@ impl<W: Write + Send + 'static> DapServer<W> {
                     json!({ "cmd": "scopes", "frame_id": frame_id }),
                     Duration::from_secs(5),
                 ) {
+                    if resp.get("ok").and_then(Value::as_bool) == Some(false) {
+                        let msg = resp
+                            .get("error")
+                            .and_then(Value::as_str)
+                            .unwrap_or("invalid frameId");
+                        return self.send_response(req_seq, "scopes", false, Some(msg), None);
+                    }
                     let scopes = resp.get("scopes").cloned().unwrap_or_else(|| json!([]));
                     return self.send_response(
                         req_seq,
@@ -1177,6 +1233,14 @@ impl<W: Write + Send + 'static> DapServer<W> {
                         Some(json!({ "scopes": scopes })),
                     );
                 }
+            } else {
+                let exited = self.state.lock().unwrap().child_exited.is_some();
+                let msg = if exited {
+                    "Debug session has exited"
+                } else {
+                    "VM is running (not paused)"
+                };
+                return self.send_response(req_seq, "scopes", false, Some(msg), None);
             }
         }
         self.send_response(
@@ -1226,6 +1290,14 @@ impl<W: Write + Send + 'static> DapServer<W> {
                         Some(json!({ "variables": vars })),
                     );
                 }
+            } else {
+                return self.send_response(
+                    req_seq,
+                    "variables",
+                    true,
+                    None,
+                    Some(json!({ "variables": [] })),
+                );
             }
         }
         let scope_kind = var_ref % 10;
@@ -1401,6 +1473,36 @@ impl<W: Write + Send + 'static> DapServer<W> {
                         return self.send_response(req_seq, "evaluate", false, Some(msg), None);
                     }
                 }
+            } else {
+                // Live VM is running (not paused) or already exited:
+                // - In non-headless live server mode, allow DMRUN_EVAL_FILE live world eval.
+                // - Otherwise return an explicit error instead of falling back to a bogus `Null`.
+                let is_live_server = self
+                    .launch_config
+                    .as_ref()
+                    .is_some_and(|c| !c.headless);
+                let exited = self.state.lock().unwrap().child_exited.is_some();
+                if is_live_server && !exited {
+                    if let Some(live_val) = self.try_live_eval(expr) {
+                        return self.send_response(
+                            req_seq,
+                            "evaluate",
+                            true,
+                            None,
+                            Some(json!({
+                                "result": live_val,
+                                "type": "dm-runtime",
+                                "variablesReference": 0
+                            })),
+                        );
+                    }
+                }
+                let msg = if exited {
+                    "Debug session has exited; cannot evaluate expressions"
+                } else {
+                    "VM is running (not paused); pause or hit a breakpoint to evaluate expressions in a stack frame"
+                };
+                return self.send_response(req_seq, "evaluate", false, Some(msg), None);
             }
         }
 
@@ -2005,6 +2107,74 @@ fn format_logpoint(template: &str, frame: &TraceFrame, hits: u64) -> String {
     out
 }
 
+fn expand_logpoint_macros(idx: &WorkspaceIndex, tpl: &str) -> String {
+    let mut out = String::with_capacity(tpl.len());
+    let mut rest = tpl;
+    while let Some(open) = rest.find('{') {
+        out.push_str(&rest[..open]);
+        let after = &rest[open + 1..];
+        if let Some(close) = after.find('}') {
+            let expr = after[..close].trim();
+            out.push('{');
+            if expr == "hits" {
+                out.push_str("hits");
+            } else {
+                out.push_str(&idx.expand_expression_macros(expr));
+            }
+            out.push('}');
+            rest = &after[close + 1..];
+        } else {
+            out.push_str(&rest[open..]);
+            rest = "";
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn is_valid_hit_condition(spec: &str) -> bool {
+    let s = spec.trim();
+    if s.is_empty() {
+        return false;
+    }
+    for prefix in [">=", "==", ">", "%"] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            return rest.trim().parse::<u64>().is_ok_and(|n| prefix != "%" || n > 0);
+        }
+    }
+    s.parse::<u64>().is_ok_and(|n| n > 0)
+}
+
+fn function_breakpoint_exists(idx: &WorkspaceIndex, raw_name: &str) -> bool {
+    let norm = raw_name
+        .trim()
+        .replace("/proc/", "/")
+        .replace("/verb/", "/");
+    let norm = norm.trim_end_matches('/');
+    if norm.is_empty() {
+        return false;
+    }
+    if norm.starts_with('/') {
+        let Some((ty_part, proc_name)) = norm.rsplit_once('/') else {
+            return false;
+        };
+        if ty_part.is_empty() {
+            return idx.tree.root().get_proc(proc_name).is_some();
+        }
+        return idx
+            .tree
+            .find(ty_part)
+            .is_some_and(|ty| ty.get_proc(proc_name).is_some());
+    }
+    // Bare proc name: match any global or member proc with that name.
+    if idx.tree.root().get_proc(norm).is_some() {
+        return true;
+    }
+    idx.tree
+        .iter_types()
+        .any(|ty| ty.procs.contains_key(norm))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2012,17 +2182,29 @@ mod tests {
     use std::net::{TcpListener, TcpStream};
 
     fn find_built_dmrun_binary() -> Option<PathBuf> {
+        if let Ok(explicit) = std::env::var("DMRUN_BIN") {
+            let p = PathBuf::from(explicit.trim());
+            if p.is_file() {
+                return Some(p);
+            }
+        }
         let workspace = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .parent()?
             .parent()?
             .to_path_buf();
-        for profile in ["release", "debug"] {
-            let candidate = workspace.join("target").join(profile).join("dmrun");
+        let exe_name = if cfg!(windows) { "dmrun.exe" } else { "dmrun" };
+        let mut candidates: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
+        for profile in ["debug", "release"] {
+            let candidate = workspace.join("target").join(profile).join(exe_name);
             if candidate.is_file() {
-                return Some(candidate);
+                let mtime = std::fs::metadata(&candidate)
+                    .and_then(|m| m.modified())
+                    .unwrap_or(std::time::UNIX_EPOCH);
+                candidates.push((mtime, candidate));
             }
         }
-        None
+        candidates.sort_by_key(|(mtime, _)| *mtime);
+        candidates.pop().map(|(_, p)| p)
     }
 
     fn send_req(w: &mut TcpStream, seq: u64, command: &str, arguments: Value) {
@@ -2065,7 +2247,9 @@ mod tests {
             return events.remove(pos);
         }
         loop {
-            let msg = read_message(r).unwrap().expect("unexpected DAP EOF waiting for event");
+            let msg = read_message(r)
+                .unwrap_or_else(|e| panic!("timeout/error waiting for event '{event_name}': {e}; seen events={events:#?}"))
+                .unwrap_or_else(|| panic!("unexpected DAP EOF waiting for '{event_name}'; seen events={events:#?}"));
             if msg.get("type").and_then(Value::as_str) == Some("event")
                 && msg.get("event").and_then(Value::as_str) == Some(event_name)
             {
@@ -2290,6 +2474,174 @@ mod tests {
         assert_eq!(fn_stopped["body"]["reason"], json!("function breakpoint"));
 
         // 14. disconnect cleanly
+        send_req(&mut client_w, seq, "disconnect", json!({}));
+        let _ = wait_for_response(&mut client_r, seq, &mut events);
+        drop(client_r);
+        drop(client_w);
+        let _ = server_thread.join();
+    }
+
+    #[test]
+    fn live_dap_round2_single_line_loop_macro_cond_eval_writeback_and_fn_validation() {
+        let Some(dmrun_bin) = find_built_dmrun_binary() else {
+            eprintln!("skipping Round 2 live DAP test: dmrun binary not built yet");
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let dme = dir.path().join("loop_dap.dme");
+        let src = concat!(
+            "#define HALF_LIMIT 3\n",                           // line 1
+            "/datum/loop_test/proc/run_loop()\n",                // line 2
+            "\tvar/total = 0\n",                                 // line 3
+            "\tfor(var/i = 1; i <= 5; i++) total += i\n",        // line 4
+            "\treturn finish(total)\n",                          // line 5
+            "/datum/loop_test/proc/finish(val)\n",               // line 6
+            "\treturn val\n",                                    // line 7
+            "/world/New()\n",                                    // line 8
+            "\tvar/datum/loop_test/L = new\n",                   // line 9
+            "\tvar/out = L.run_loop()\n",                        // line 10
+            "\tworld.log << \"OUT=[out]\"\n",                    // line 11
+            "\treturn ..()\n",                                   // line 12
+        );
+        std::fs::write(&dme, src).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_thread = std::thread::spawn(move || {
+            let (sock, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(sock.try_clone().unwrap());
+            let mut srv = DapServer::new(sock);
+            let _ = srv.run(&mut reader);
+        });
+
+        let mut client_w = TcpStream::connect(addr).unwrap();
+        client_w.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        let mut client_r = BufReader::new(client_w.try_clone().unwrap());
+        let mut events = Vec::new();
+        let mut seq = 1u64;
+
+        send_req(&mut client_w, seq, "initialize", json!({ "adapterID": "dmrun" }));
+        assert_eq!(wait_for_response(&mut client_r, seq, &mut events)["success"], json!(true));
+        seq += 1;
+
+        send_req(
+            &mut client_w,
+            seq,
+            "launch",
+            json!({
+                "dme": dme.display().to_string(),
+                "dmrunPath": dmrun_bin.display().to_string(),
+                "headless": true,
+                "ticks": 2,
+                "stopOnEntry": false
+            }),
+        );
+        assert_eq!(wait_for_response(&mut client_r, seq, &mut events)["success"], json!(true));
+        seq += 1;
+
+        // Conditional + hitCondition breakpoint on single-line loop body (line 4):
+        // condition uses macro HALF_LIMIT (3) and hitCondition "2" -> must stop on 2nd matching iteration (i == 4)!
+        send_req(
+            &mut client_w,
+            seq,
+            "setBreakpoints",
+            json!({
+                "source": { "path": dme.display().to_string() },
+                "breakpoints": [{
+                    "line": 4,
+                    "condition": "i >= HALF_LIMIT",
+                    "hitCondition": "2",
+                    "logMessage": "loop i={i} lim={HALF_LIMIT}"
+                }]
+            }),
+        );
+        let bp_resp = wait_for_response(&mut client_r, seq, &mut events);
+        assert_eq!(bp_resp["body"]["breakpoints"][0]["verified"], json!(true));
+
+        // Now switch to non-logpoint conditional + hitCondition BP on line 4 so VM pauses on i==4.
+        seq += 1;
+        send_req(
+            &mut client_w,
+            seq,
+            "setBreakpoints",
+            json!({
+                "source": { "path": dme.display().to_string() },
+                "breakpoints": [{
+                    "line": 4,
+                    "condition": "i >= HALF_LIMIT",
+                    "hitCondition": "2"
+                }]
+            }),
+        );
+        let bp_resp2 = wait_for_response(&mut client_r, seq, &mut events);
+        assert_eq!(bp_resp2["body"]["breakpoints"][0]["verified"], json!(true));
+        seq += 1;
+
+        // Function breakpoints: valid `/type/proc/name` verified=true, bogus verified=false!
+        send_req(
+            &mut client_w,
+            seq,
+            "setFunctionBreakpoints",
+            json!({
+                "breakpoints": [
+                    { "name": "/datum/loop_test/proc/finish" },
+                    { "name": "/datum/loop_test/proc/nonexistent_proc" }
+                ]
+            }),
+        );
+        let fbp_resp = wait_for_response(&mut client_r, seq, &mut events);
+        let fbps = fbp_resp["body"]["breakpoints"].as_array().unwrap();
+        assert_eq!(fbps[0]["verified"], json!(true), "valid /type/proc/name failed: {fbps:#?}");
+        assert_eq!(fbps[1]["verified"], json!(false), "nonexistent proc must be unverified: {fbps:#?}");
+        seq += 1;
+
+        send_req(&mut client_w, seq, "configurationDone", json!({}));
+        assert_eq!(wait_for_response(&mut client_r, seq, &mut events)["success"], json!(true));
+        seq += 1;
+
+        // Must stop on line 4 at i == 4 (1st matching hit is i==3, 2nd matching hit is i==4)!
+        let stopped = wait_for_event(&mut client_r, "stopped", &mut events);
+        assert_eq!(stopped["body"]["reason"], json!("breakpoint"), "stopped: {stopped}");
+
+        send_req(&mut client_w, seq, "evaluate", json!({ "expression": "i", "frameId": 1 }));
+        let ev_i = wait_for_response(&mut client_r, seq, &mut events);
+        assert_eq!(ev_i["body"]["result"], json!("4"), "expected i==4 on 2nd hit of i>=HALF_LIMIT: {ev_i}");
+        seq += 1;
+
+        // Mutate live local `total = 999` and verify persistence!
+        send_req(&mut client_w, seq, "evaluate", json!({ "expression": "total = 999", "frameId": 1 }));
+        let ev_set = wait_for_response(&mut client_r, seq, &mut events);
+        assert_eq!(ev_set["success"], json!(true), "set total failed: {ev_set}");
+        seq += 1;
+
+        send_req(&mut client_w, seq, "evaluate", json!({ "expression": "total", "frameId": 1 }));
+        let ev_read = wait_for_response(&mut client_r, seq, &mut events);
+        assert_eq!(ev_read["body"]["result"], json!("999"), "evaluate local write did not persist: {ev_read}");
+        seq += 1;
+
+        // Continue -> hits `/datum/loop_test/proc/finish` with `val == 1008` (999 + 4 + 5)!
+        send_req(&mut client_w, seq, "continue", json!({ "threadId": 1 }));
+        assert_eq!(wait_for_response(&mut client_r, seq, &mut events)["success"], json!(true));
+        seq += 1;
+        let fn_stopped = wait_for_event(&mut client_r, "stopped", &mut events);
+        assert_eq!(fn_stopped["body"]["reason"], json!("function breakpoint"));
+
+        send_req(&mut client_w, seq, "evaluate", json!({ "expression": "val", "frameId": 1 }));
+        let ev_val = wait_for_response(&mut client_r, seq, &mut events);
+        assert_eq!(ev_val["body"]["result"], json!("1008"), "mutated total should propagate to finish(val): {ev_val}");
+        seq += 1;
+
+        // Continue to exit, then verify `stackTrace` returns error (not fake /world/New)!
+        send_req(&mut client_w, seq, "continue", json!({ "threadId": 1 }));
+        assert_eq!(wait_for_response(&mut client_r, seq, &mut events)["success"], json!(true));
+        seq += 1;
+        let _ = wait_for_event(&mut client_r, "terminated", &mut events);
+
+        send_req(&mut client_w, seq, "stackTrace", json!({ "threadId": 1 }));
+        let post_st = wait_for_response(&mut client_r, seq, &mut events);
+        assert_eq!(post_st["success"], json!(false), "exited session must error on stackTrace: {post_st}");
+        seq += 1;
+
         send_req(&mut client_w, seq, "disconnect", json!({}));
         let _ = wait_for_response(&mut client_r, seq, &mut events);
         drop(client_r);

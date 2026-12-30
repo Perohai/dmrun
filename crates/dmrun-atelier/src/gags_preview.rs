@@ -797,14 +797,23 @@ pub(crate) fn parse_hex_color(s: &str) -> Option<RGBA> {
 
 fn parse_color_matrix(val: &Value) -> Option<[[f32; 4]; 5]> {
     let arr = val.as_array()?;
-    if arr.len() < 16 {
+    let mut nums: Vec<f32> = Vec::with_capacity(20);
+    if arr.first().is_some_and(Value::is_array) {
+        // Support nested row arrays (e.g. `[[1,0,0,0], [0,1,0,0], [0,0,1,0], [0,0,0,1], [0,0,0,0]]`).
+        for row in arr.iter().take(5) {
+            let r_arr = row.as_array()?;
+            for v in r_arr.iter().take(4) {
+                nums.push(v.as_f64()? as f32);
+            }
+        }
+    } else {
+        for v in arr.iter().take(20) {
+            nums.push(v.as_f64()? as f32);
+        }
+    }
+    if nums.len() < 16 {
         return None;
     }
-    let nums: Vec<f32> = arr
-        .iter()
-        .take(20)
-        .map(|v| v.as_f64().map(|f| f as f32))
-        .collect::<Option<_>>()?;
     let mut m = [[0.0f32; 4]; 5];
     for r in 0..4 {
         for c in 0..4 {
@@ -960,8 +969,17 @@ fn infer_icon_path(
         }
     }
 
-    // 5. Match by `.dmi` stem in workspace (`icons/` prioritized).
-    let dmis = crate::list_files_by_ext(workspace_root, "dmi", None, 2000);
+    // 5. Match by `.dmi` stem in workspace (`icons/` prioritized; skip runtime caches like `data/dmrun-rsc/`).
+    let dmis: Vec<_> = crate::list_files_by_ext(workspace_root, "dmi", None, 4000)
+        .into_iter()
+        .filter(|e| {
+            let p = e.path.as_str();
+            !p.starts_with("data/")
+                && !p.starts_with("tmp/")
+                && !p.starts_with("cache/")
+                && !p.contains("/dmrun-rsc/")
+        })
+        .collect();
     let stem_lower = stem.to_ascii_lowercase();
     if let Some(entry) = dmis.iter().find(|e| {
         Path::new(&e.path)

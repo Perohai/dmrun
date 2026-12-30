@@ -285,6 +285,10 @@ impl VmDebugger {
         Some(full)
     }
 
+    pub(crate) fn clear_last_stmt_loc(&mut self) {
+        self.last_stmt_loc = None;
+    }
+
     pub(crate) fn on_proc_enter(&mut self, vm: &Vm, ty: dm::objtree::NodeIndex, pname: &str) {
         let c = self.control.lock().unwrap_or_else(|e| e.into_inner());
         if c.function_breakpoints.is_empty() {
@@ -298,8 +302,17 @@ impl VmDebugger {
                 format!("{tp}/{pname}")
             }
         };
-        for pat in &c.function_breakpoints {
-            if pat == pname || full_proc == *pat || full_proc.ends_with(&format!("/{pat}")) || full_proc.contains(pat.as_str()) {
+        for raw_pat in &c.function_breakpoints {
+            let pat = raw_pat
+                .trim()
+                .replace("/proc/", "/")
+                .replace("/verb/", "/");
+            let pat = pat.as_str();
+            if pat == pname
+                || full_proc == pat
+                || full_proc.ends_with(&format!("/{pat}"))
+                || full_proc.contains(pat)
+            {
                 self.pending_fn_stop = Some(full_proc);
                 break;
             }
@@ -373,33 +386,51 @@ impl VmDebugger {
         if !same_line_repeat {
             if let Some(canon_file) = self.resolve_file(vm, loc.file) {
                 let candidates: Vec<SourceBreakpoint> = {
-                    let mut c = self.control.lock().unwrap_or_else(|e| e.into_inner());
-                    let mut matched = Vec::new();
-                    if let Some(bps) = c.source_breakpoints.get_mut(&canon_file) {
-                        for bp in bps.iter_mut() {
-                            if bp.line == loc.line {
-                                bp.hits += 1;
-                                matched.push(bp.clone());
-                            }
-                        }
-                    }
-                    matched
+                    let c = self.control.lock().unwrap_or_else(|e| e.into_inner());
+                    c.source_breakpoints
+                        .get(&canon_file)
+                        .map(|bps| bps.iter().filter(|bp| bp.line == loc.line).cloned().collect())
+                        .unwrap_or_default()
                 };
 
                 for bp in candidates {
+                    // Evaluate condition FIRST (standard DAP/GDB semantics: hit count only increments
+                    // on condition-matching hits!).
+                    if let Some(ref cond) = bp.condition {
+                        match eval_expr_in_frame(vm, &mut f.clone(), cond) {
+                            Ok(val) if val.truthy() => {}
+                            Ok(_) => continue,
+                            Err(e) => {
+                                send_json(
+                                    &self.writer,
+                                    &json!({
+                                        "event": "logpoint",
+                                        "message": format!("[condition error on line {}] `{cond}`: {e}", bp.line)
+                                    }),
+                                );
+                                continue;
+                            }
+                        }
+                    }
+                    // Increment hit count after condition matches.
+                    let cur_hits = {
+                        let mut c = self.control.lock().unwrap_or_else(|e| e.into_inner());
+                        let mut h = bp.hits + 1;
+                        if let Some(bps) = c.source_breakpoints.get_mut(&canon_file) {
+                            if let Some(slot) = bps.iter_mut().find(|x| x.id == bp.id) {
+                                slot.hits += 1;
+                                h = slot.hits;
+                            }
+                        }
+                        h
+                    };
                     if let Some(ref hc) = bp.hit_condition {
-                        if !eval_hit_condition(hc, bp.hits) {
+                        if !eval_hit_condition(hc, cur_hits) {
                             continue;
                         }
                     }
-                    if let Some(ref cond) = bp.condition {
-                        match eval_expr_in_frame(vm, f, cond) {
-                            Ok(val) if val.truthy() => {}
-                            _ => continue,
-                        }
-                    }
                     if let Some(ref log_tpl) = bp.log_message {
-                        let rendered = interpolate_logpoint(vm, f, log_tpl, bp.hits);
+                        let rendered = interpolate_logpoint(vm, f, log_tpl, cur_hits);
                         send_json(
                             &self.writer,
                             &json!({ "event": "logpoint", "message": rendered }),
@@ -529,6 +560,19 @@ impl VmDebugger {
                 "scopes" => {
                     let frame_id = msg.get("frame_id").and_then(Value::as_u64).unwrap_or(1) as usize;
                     let frame_idx = frame_id.saturating_sub(1);
+                    let max_frames = vm.frame_stack.len().max(1);
+                    if frame_id == 0 || frame_idx >= max_frames {
+                        send_json(
+                            &self.writer,
+                            &json!({
+                                "resp": "scopes",
+                                "seq": seq,
+                                "ok": false,
+                                "error": format!("frame_id {frame_id} out of range (stack depth {max_frames})")
+                            }),
+                        );
+                        continue;
+                    }
                     let locals_ref = self.alloc_handle(VarHandle::ScopeLocals { frame_idx });
                     let globals_ref = self.alloc_handle(VarHandle::ScopeGlobals);
                     send_json(
@@ -563,9 +607,24 @@ impl VmDebugger {
                         .trim();
                     let frame_id = msg.get("frame_id").and_then(Value::as_u64).unwrap_or(1) as usize;
                     let frame_idx = frame_id.saturating_sub(1);
-                    let target_frame = self.snapshot_frame_at(vm, active_frame, frame_idx);
-                    match eval_expr_in_frame(vm, &target_frame, expr_str) {
+                    let max_frames = vm.frame_stack.len().max(1);
+                    if frame_id == 0 || frame_idx >= max_frames {
+                        send_json(
+                            &self.writer,
+                            &json!({
+                                "resp": "evaluate",
+                                "seq": seq,
+                                "ok": false,
+                                "error": format!("frame_id {frame_id} out of range (stack depth {max_frames})"),
+                            }),
+                        );
+                        continue;
+                    }
+                    let mut target_frame = self.snapshot_frame_at(vm, active_frame, frame_idx);
+                    match eval_expr_in_frame(vm, &mut target_frame, expr_str) {
                         Ok(val) => {
+                            // Persist any local-variable or `.` mutations back to the live paused frame!
+                            self.commit_frame_writes(vm, active_frame, frame_idx, &target_frame);
                             let (rendered, ty_str, vref) = self.format_var_value(vm, &val);
                             send_json(
                                 &self.writer,
@@ -690,6 +749,32 @@ impl VmDebugger {
         active_frame.clone()
     }
 
+    fn commit_frame_writes(
+        &self,
+        vm: &mut Vm,
+        active_frame: &mut Frame,
+        rev_idx: usize,
+        updated: &Frame,
+    ) {
+        let dest: &mut Frame = if rev_idx == 0 {
+            active_frame
+        } else {
+            let len = vm.frame_stack.len();
+            if rev_idx < len {
+                // SAFETY: paused on the VM thread; all stacked frames are alive and exclusively accessed.
+                unsafe { &mut *vm.frame_stack[len - 1 - rev_idx].ptr }
+            } else {
+                return;
+            }
+        };
+        dest.dot = updated.dot.clone();
+        dest.slot_locals = updated.slot_locals.clone();
+        if let Some(ucold) = updated.cold() {
+            let dcold = dest.cold_mut();
+            dcold.locals = ucold.locals.clone();
+        }
+    }
+
     fn format_var_value(&mut self, vm: &Vm, val: &DmValue) -> (String, &'static str, u64) {
         match val {
             DmValue::Null => ("null".to_owned(), "null", 0),
@@ -724,12 +809,17 @@ impl VmDebugger {
             },
             DmValue::List(l) => {
                 let len = vm.list_len(l);
+                let is_alist = l.borrow().alist;
                 let vref = if len > 0 {
                     self.alloc_handle(VarHandle::List(l.clone()))
                 } else {
                     0
                 };
-                (format!("list({len})"), "list", vref)
+                if is_alist {
+                    (format!("alist({len})"), "alist", vref)
+                } else {
+                    (format!("list({len})"), "list", vref)
+                }
             }
             DmValue::Icon(ic) => (format!("icon({ic:?})"), "icon", 0),
             other => (format!("{other:?}"), "value", 0),
@@ -880,6 +970,14 @@ impl VmDebugger {
                         }
                     }
                 }
+                if items.len() > 150 {
+                    out.push(json!({
+                        "name": format!("... ({} more items)", items.len() - 150),
+                        "value": format!("total {}", items.len()),
+                        "type": "truncated",
+                        "variablesReference": 0
+                    }));
+                }
             }
         }
         out
@@ -931,7 +1029,7 @@ fn eval_hit_condition(spec: &str, hits: u64) -> bool {
 }
 
 /// Evaluate an arbitrary DM expression string directly inside a paused frame!
-fn eval_expr_in_frame(vm: &mut Vm, frame: &Frame, expr_str: &str) -> Result<DmValue, String> {
+fn eval_expr_in_frame(vm: &mut Vm, eval_frame: &mut Frame, expr_str: &str) -> Result<DmValue, String> {
     let trimmed = expr_str.trim();
     if trimmed.is_empty() {
         return Err("empty expression".to_owned());
@@ -946,9 +1044,8 @@ fn eval_expr_in_frame(vm: &mut Vm, frame: &Frame, expr_str: &str) -> Result<DmVa
     // Leak only the tiny debug AST expression for `&'static Expression` compatibility
     // (debug eval calls are interactive and few in number).
     let static_expr: &'static Expression = Box::leak(Box::new(parsed));
-    let mut eval_frame = frame.clone();
     let roots = crate::gc::TemporaryRoots::new(vm);
-    let res = vm.eval(&mut eval_frame, static_expr);
+    let res = vm.eval(eval_frame, static_expr);
     drop(roots);
     res.map_err(|e| e.msg)
 }
@@ -964,7 +1061,8 @@ fn interpolate_logpoint(vm: &mut Vm, frame: &Frame, tpl: &str, hits: u64) -> Str
             if expr == "hits" {
                 out.push_str(&hits.to_string());
             } else {
-                match eval_expr_in_frame(vm, frame, expr) {
+                let mut eval_f = frame.clone();
+                match eval_expr_in_frame(vm, &mut eval_f, expr) {
                     Ok(v) => out.push_str(&vm.flat(&v)),
                     Err(_) => {
                         out.push('{');

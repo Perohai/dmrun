@@ -129,8 +129,14 @@ pub struct LintSummary {
 pub struct LintResponse {
     pub path: String,
     pub z: u32,
+    #[serde(default)]
+    pub dme_loaded: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dme_used: Option<String>,
+    #[serde(default)]
+    pub total_issues: usize,
+    #[serde(default)]
+    pub truncated: bool,
     pub issues: Vec<LintIssue>,
     pub summary: LintSummary,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -195,7 +201,52 @@ fn run_lint_request(req: LintRequest, workspace_root: &Path) -> Result<AtelierHt
     };
 
     let dmm = parse_dmm_file(&full)?;
-    let index = crate::project_index::lookup_type_defaults(workspace_root, req.dme.as_deref());
+    let mut available_zs: Vec<u32> = dmm
+        .blocks
+        .iter()
+        .map(|&((_, _, z0), _)| z0)
+        .filter(|&z0| z0 >= 1)
+        .map(|z0| z0 as u32)
+        .collect();
+    available_zs.sort_unstable();
+    available_zs.dedup();
+    if !available_zs.is_empty() && !available_zs.contains(&z) {
+        anyhow::bail!(
+            "Z-level {z} does not exist in '{}' (available Z-levels: {:?})",
+            req.path,
+            available_zs
+        );
+    }
+
+    let normalized_dme = if let Some(raw_dme) = req.dme.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let candidate_rel = if Path::new(raw_dme).is_absolute() {
+            let canon_ws = std::fs::canonicalize(workspace_root)?;
+            let canon_dme = std::fs::canonicalize(raw_dme)
+                .map_err(|_| anyhow::anyhow!("DME file not found: '{raw_dme}'"))?;
+            let rel = canon_dme.strip_prefix(&canon_ws).map_err(|_| {
+                crate::SandboxViolation(format!("DME path escapes workspace: '{raw_dme}'"))
+            })?;
+            rel.to_string_lossy().replace('\\', "/")
+        } else {
+            raw_dme.to_owned()
+        };
+        let resolved_dme = resolve_sandboxed_path(workspace_root, &candidate_rel)?;
+        ensure!(
+            resolved_dme.is_file(),
+            "DME file not found: '{candidate_rel}'"
+        );
+        Some(candidate_rel)
+    } else {
+        None
+    };
+
+    let index = crate::project_index::lookup_type_defaults(workspace_root, normalized_dme.as_deref());
+    if let Some(ref explicit_dme) = normalized_dme {
+        ensure!(
+            index.is_some(),
+            "failed to load or parse DME project '{explicit_dme}'"
+        );
+    }
     let response = lint_parsed_dmm_filtered(&dmm, &req.path, z, index.as_deref(), max_issues, &filter)?;
     Ok(json_ok(&response))
 }
@@ -434,6 +485,7 @@ fn analyze_key<'a>(
     let mut area_path: Option<&'a str> = None;
     let mut second_turf: Option<&'a str> = None;
     let mut second_area: Option<&'a str> = None;
+    let mut turf_airless_var_override = false;
 
     let mut has_airtight_barrier = false;
     let mut has_apc = false;
@@ -450,6 +502,16 @@ fn analyze_key<'a>(
                 turf_count += 1;
                 if turf_path.is_none() {
                     turf_path = Some(p.path.as_str());
+                    if let Some(mix_var) = p.vars.iter().rev().find(|v| v.key == "initial_gas_mix") {
+                        let m = mix_var.value.trim().trim_matches('"').to_ascii_lowercase();
+                        if m.is_empty()
+                            || m.contains("airless")
+                            || m.contains("temp=2.7")
+                            || m == "tcmb"
+                        {
+                            turf_airless_var_override = true;
+                        }
+                    }
                 } else if second_turf.is_none() {
                     second_turf = Some(p.path.as_str());
                 }
@@ -590,8 +652,9 @@ fn analyze_key<'a>(
     }
 
     let open_floor = turf_path.is_some_and(is_open_passable_floor);
-    let pressurized_floor =
-        open_floor && turf_path.is_some_and(|t| !is_airless_or_exterior_turf(t, index));
+    let pressurized_floor = open_floor
+        && !turf_airless_var_override
+        && turf_path.is_some_and(|t| !is_airless_or_exterior_turf(t, index));
 
     KeyFacts {
         area_path,
@@ -667,7 +730,10 @@ pub(crate) fn lint_parsed_dmm_filtered(
         return Ok(LintResponse {
             path: rel_path.to_owned(),
             z: requested_z,
+            dme_loaded: dme_used.is_some(),
             dme_used,
+            total_issues: 0,
+            truncated: false,
             issues: Vec::new(),
             summary: LintSummary {
                 errors: 0,
@@ -744,12 +810,30 @@ pub(crate) fn lint_parsed_dmm_filtered(
         facts.get(key)
     };
 
-    // Bucket by severity so errors and warnings are never crowded out by info notices.
+    // Bucket by severity so errors and warnings are never crowded out by info notices,
+    // while tracking exact pre-truncation `summary`, `counts_by_code`, and `total_issues`.
     let mut errors: Vec<LintIssue> = Vec::new();
     let mut warnings: Vec<LintIssue> = Vec::new();
     let mut high_infos: Vec<LintIssue> = Vec::new();
     let mut redundant_infos: Vec<LintIssue> = Vec::new();
     let mut dangling_pipe_count = 0usize;
+    let mut summary = LintSummary {
+        errors: 0,
+        warnings: 0,
+        infos: 0,
+    };
+    let mut counts_by_code: BTreeMap<String, usize> = BTreeMap::new();
+    let mut total_issues = 0usize;
+
+    let mut record_count = |code: &str, severity: &str| {
+        total_issues += 1;
+        *counts_by_code.entry(code.to_owned()).or_insert(0) += 1;
+        match severity {
+            "error" => summary.errors += 1,
+            "warning" => summary.warnings += 1,
+            _ => summary.infos += 1,
+        }
+    };
 
     let mut area_stats: BTreeMap<&str, AreaStats> = BTreeMap::new();
 
@@ -777,14 +861,12 @@ pub(crate) fn lint_parsed_dmm_filtered(
             }
 
             // Static per-key errors (Checks #1 and #4)
-            if errors.len() < max_issues {
-                for tmpl in &kf.static_errors {
-                    if !filter.accepts(tmpl.code, tmpl.severity) {
-                        continue;
-                    }
-                    if errors.len() >= max_issues {
-                        break;
-                    }
+            for tmpl in &kf.static_errors {
+                if !filter.accepts(tmpl.code, tmpl.severity) {
+                    continue;
+                }
+                record_count(tmpl.code, tmpl.severity);
+                if errors.len() < max_issues {
                     errors.push(LintIssue {
                         code: tmpl.code.to_owned(),
                         severity: tmpl.severity.to_owned(),
@@ -798,14 +880,12 @@ pub(crate) fn lint_parsed_dmm_filtered(
             }
 
             // Static per-key warnings (Checks #2 and #5)
-            if warnings.len() < max_issues {
-                for tmpl in &kf.static_warnings {
-                    if !filter.accepts(tmpl.code, tmpl.severity) {
-                        continue;
-                    }
-                    if warnings.len() >= max_issues {
-                        break;
-                    }
+            for tmpl in &kf.static_warnings {
+                if !filter.accepts(tmpl.code, tmpl.severity) {
+                    continue;
+                }
+                record_count(tmpl.code, tmpl.severity);
+                if warnings.len() < max_issues {
                     warnings.push(LintIssue {
                         code: tmpl.code.to_owned(),
                         severity: tmpl.severity.to_owned(),
@@ -819,8 +899,7 @@ pub(crate) fn lint_parsed_dmm_filtered(
             }
 
             // Check #6: hull_breach (warning) — skips airless/exterior turfs, exterior areas, and atmos barriers
-            if warnings.len() < max_issues
-                && filter.accepts("hull_breach", "warning")
+            if filter.accepts("hull_breach", "warning")
                 && kf.is_pressurized_indoor_area
                 && kf.is_pressurized_floor
                 && !kf.has_airtight_barrier
@@ -839,49 +918,52 @@ pub(crate) fn lint_parsed_dmm_filtered(
                     }
                 }
                 if !breached_dirs.is_empty() {
-                    let area_label = kf.area_path.unwrap_or("/area");
-                    warnings.push(LintIssue {
-                        code: "hull_breach".to_owned(),
-                        severity: "warning".to_owned(),
-                        message: format!(
-                            "Indoor floor in '{area_label}' borders space to the {} without an airlock, window, firelock, or wall",
-                            breached_dirs.join("/")
-                        ),
-                        x,
-                        y,
-                        z: requested_z,
-                        path: kf.area_path.map(str::to_owned),
-                    });
+                    record_count("hull_breach", "warning");
+                    if warnings.len() < max_issues {
+                        let area_label = kf.area_path.unwrap_or("/area");
+                        warnings.push(LintIssue {
+                            code: "hull_breach".to_owned(),
+                            severity: "warning".to_owned(),
+                            message: format!(
+                                "Indoor floor in '{area_label}' borders space to the {} without an airlock, window, firelock, or wall",
+                                breached_dirs.join("/")
+                            ),
+                            x,
+                            y,
+                            z: requested_z,
+                            path: kf.area_path.map(str::to_owned),
+                        });
+                    }
                 }
             }
 
             // Check #8: dangling_pipe (info, capped cleanly)
             if dangling_pipe_count < MAX_DANGLING_PIPE_ISSUES
-                && high_infos.len() < max_issues
                 && filter.accepts("dangling_pipe", "info")
                 && !kf.straight_pipes.is_empty()
             {
                 for &(pipe_path, dir) in &kf.straight_pipes {
-                    if dangling_pipe_count >= MAX_DANGLING_PIPE_ISSUES
-                        || high_infos.len() >= max_issues
-                    {
+                    if dangling_pipe_count >= MAX_DANGLING_PIPE_ISSUES {
                         break;
                     }
                     for &(dx, dy, dir_name) in pipe_connection_offsets(dir) {
                         if let Some(nb) = tile_at(x as i32 + dx, y as i32 + dy) {
                             if nb.is_solid_wall_turf && !nb.has_atmos_connector {
                                 dangling_pipe_count += 1;
-                                high_infos.push(LintIssue {
-                                    code: "dangling_pipe".to_owned(),
-                                    severity: "info".to_owned(),
-                                    message: format!(
-                                        "Pipe '{pipe_path}' (dir={dir}) faces solid wall to the {dir_name} with no atmos device"
-                                    ),
-                                    x,
-                                    y,
-                                    z: requested_z,
-                                    path: Some(pipe_path.to_owned()),
-                                });
+                                record_count("dangling_pipe", "info");
+                                if high_infos.len() < max_issues {
+                                    high_infos.push(LintIssue {
+                                        code: "dangling_pipe".to_owned(),
+                                        severity: "info".to_owned(),
+                                        message: format!(
+                                            "Pipe '{pipe_path}' (dir={dir}) faces solid wall to the {dir_name} with no atmos device"
+                                        ),
+                                        x,
+                                        y,
+                                        z: requested_z,
+                                        path: Some(pipe_path.to_owned()),
+                                    });
+                                }
                                 break;
                             }
                         }
@@ -890,14 +972,12 @@ pub(crate) fn lint_parsed_dmm_filtered(
             }
 
             // Static per-key infos (Check #3: redundant_default_var)
-            if redundant_infos.len() < max_issues {
-                for tmpl in &kf.static_infos {
-                    if !filter.accepts(tmpl.code, tmpl.severity) {
-                        continue;
-                    }
-                    if redundant_infos.len() >= max_issues {
-                        break;
-                    }
+            for tmpl in &kf.static_infos {
+                if !filter.accepts(tmpl.code, tmpl.severity) {
+                    continue;
+                }
+                record_count(tmpl.code, tmpl.severity);
+                if redundant_infos.len() < max_issues {
                     redundant_infos.push(LintIssue {
                         code: tmpl.code.to_owned(),
                         severity: tmpl.severity.to_owned(),
@@ -916,27 +996,27 @@ pub(crate) fn lint_parsed_dmm_filtered(
     let mut apc_infos: Vec<LintIssue> = Vec::new();
     if filter.accepts("area_missing_apc", "info") {
         for (area_path, stats) in area_stats {
-            if apc_infos.len() >= max_issues {
-                break;
-            }
             if is_powered_indoor_area(area_path, index)
                 && stats.floor_count >= 6
                 && !stats.has_apc
                 && !areas_with_apc_any_z.contains(area_path)
             {
                 if let Some((fx, fy)) = stats.first_floor {
-                    apc_infos.push(LintIssue {
-                        code: "area_missing_apc".to_owned(),
-                        severity: "info".to_owned(),
-                        message: format!(
-                            "Indoor powered area '{area_path}' ({} floor tiles) has no APC on Z={requested_z}",
-                            stats.floor_count
-                        ),
-                        x: fx,
-                        y: fy,
-                        z: requested_z,
-                        path: Some(area_path.to_owned()),
-                    });
+                    record_count("area_missing_apc", "info");
+                    if apc_infos.len() < max_issues {
+                        apc_infos.push(LintIssue {
+                            code: "area_missing_apc".to_owned(),
+                            severity: "info".to_owned(),
+                            message: format!(
+                                "Indoor powered area '{area_path}' ({} floor tiles) has no APC on Z={requested_z}",
+                                stats.floor_count
+                            ),
+                            x: fx,
+                            y: fy,
+                            z: requested_z,
+                            path: Some(area_path.to_owned()),
+                        });
+                    }
                 }
             }
         }
@@ -955,25 +1035,13 @@ pub(crate) fn lint_parsed_dmm_filtered(
         }
     }
 
-    let mut summary = LintSummary {
-        errors: 0,
-        warnings: 0,
-        infos: 0,
-    };
-    let mut counts_by_code: BTreeMap<String, usize> = BTreeMap::new();
-    for issue in &issues {
-        *counts_by_code.entry(issue.code.clone()).or_insert(0) += 1;
-        match issue.severity.as_str() {
-            "error" => summary.errors += 1,
-            "warning" => summary.warnings += 1,
-            _ => summary.infos += 1,
-        }
-    }
-
     Ok(LintResponse {
         path: rel_path.to_owned(),
         z: requested_z,
+        dme_loaded: dme_used.is_some(),
         dme_used,
+        total_issues,
+        truncated: total_issues > issues.len(),
         issues,
         summary,
         counts_by_code,
@@ -1303,5 +1371,84 @@ UUU
         )
         .unwrap();
         assert!(filtered.issues.is_empty());
+    }
+
+    #[test]
+    fn lint_round2_tile_airless_override_pre_truncation_summary_dme_and_oob_z() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::write(root.join("mini.dme"), "#include \"defs.dm\"\n").unwrap();
+        std::fs::write(
+            root.join("defs.dm"),
+            "/turf/open/floor/plasteel\n\tinitial_gas_mix = \"o2=22;n2=82;TEMP=293.15\"\n/area/station/bridge\n\tname = \"Bridge\"\n",
+        )
+        .unwrap();
+        // Per-tile `initial_gas_mix = "TEMP=2.7"` next to space must NOT flag `hull_breach`,
+        // while 3 tiles with `invalid_dir` test pre-truncation totals with `max_issues = 1`.
+        std::fs::write(
+            root.join("airless.dmm"),
+            r#"
+"S" = (/turf/open/space, /area/space)
+"V" = (/turf/open/floor/plasteel{initial_gas_mix = "TEMP=2.7"}, /area/station/bridge)
+"B" = (/obj/structure/chair{dir = 3}, /turf/open/floor/plasteel{initial_gas_mix = "TEMP=2.7"}, /area/station/bridge)
+
+(1,1,1) = {"
+SVB
+BBB
+"}
+"#,
+        )
+        .unwrap();
+
+        // 1. Absolute workspace-contained `dme` loads properly, `TEMP=2.7` suppresses hull_breach,
+        //    and `max_issues = 1` still reports exact pre-truncation `total_issues` and `counts_by_code`!
+        let abs_dme = root.join("mini.dme").display().to_string();
+        let resp = dispatch_http(
+            "POST",
+            "/api/v1/atelier/dmm/lint",
+            "",
+            &serde_json::to_vec(&json!({
+                "path": "airless.dmm",
+                "z": 1,
+                "dme": abs_dme,
+                "max_issues": 1,
+                "codes": ["hull_breach", "invalid_dir"]
+            }))
+            .unwrap(),
+            root,
+        )
+        .unwrap();
+        assert_eq!(resp.status, 200, "body: {}", String::from_utf8_lossy(&resp.body));
+        let parsed: LintResponse = serde_json::from_slice(&resp.body).unwrap();
+        assert!(parsed.dme_loaded);
+        assert_eq!(parsed.dme_used.as_deref(), Some("mini.dme"));
+        assert_eq!(parsed.counts_by_code.get("hull_breach"), None, "TEMP=2.7 must not trigger hull_breach");
+        assert_eq!(parsed.counts_by_code.get("invalid_dir"), Some(&4));
+        assert_eq!(parsed.total_issues, 4);
+        assert_eq!(parsed.summary.warnings, 4);
+        assert_eq!(parsed.issues.len(), 1);
+        assert!(parsed.truncated);
+
+        // 2. Nonexistent explicit `dme` errors instead of silently skipping `.dme` checks!
+        let bad_dme = dispatch_http(
+            "POST",
+            "/api/v1/atelier/dmm/lint",
+            "",
+            &serde_json::to_vec(&json!({ "path": "airless.dmm", "z": 1, "dme": "nope.dme" })).unwrap(),
+            root,
+        )
+        .unwrap();
+        assert_eq!(bad_dme.status, 400);
+
+        // 3. Out-of-range `z = 2` errors instead of returning 0 issues!
+        let oob_z = dispatch_http(
+            "POST",
+            "/api/v1/atelier/dmm/lint",
+            "",
+            &serde_json::to_vec(&json!({ "path": "airless.dmm", "z": 2 })).unwrap(),
+            root,
+        )
+        .unwrap();
+        assert_eq!(oob_z.status, 400);
     }
 }

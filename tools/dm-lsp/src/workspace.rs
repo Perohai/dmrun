@@ -648,8 +648,8 @@ impl WorkspaceIndex {
                         continue;
                     };
                     // Flag accidental same-file duplicate proc definitions (merge/copy-paste bugs),
-                    // while permitting intentional DM same-file `..()` override chains and
-                    // macro-generated helpers (`GLOBAL_PROTECT` -> `InitGlobal*`).
+                    // while permitting intentional DM same-file `..()` override chains,
+                    // `CAN_BE_REDEFINED(TRUE)`, and macro-generated helpers (`GLOBAL_PROTECT` -> `InitGlobal*`).
                     if let Some(&first_line1) = first_def_by_file.get(p) {
                         let is_macro_generated = proc_name.starts_with("InitGlobal")
                             || proc_name.starts_with("__");
@@ -657,9 +657,22 @@ impl WorkspaceIndex {
                             .code
                             .as_deref()
                             .is_some_and(block_calls_parent);
+                        let can_be_redefined = type_proc.value.iter().any(|pv| {
+                            pv.code.as_deref().is_some_and(|blk| {
+                                blk.iter().any(|st| {
+                                    matches!(
+                                        &st.elem,
+                                        dm::ast::Statement::Setting { name, value, .. }
+                                            if name == "SpacemanDMM_can_be_redefined"
+                                                && !matches!(value.as_term(), Some(dm::ast::Term::Int(0)) | Some(dm::ast::Term::Null))
+                                    )
+                                })
+                            })
+                        });
                         if first_line1 != proc_val.location.line
                             && !is_macro_generated
                             && !chains_to_parent
+                            && !can_be_redefined
                         {
                             warning_count += 1;
                             total_diagnostics += 1;
@@ -744,11 +757,76 @@ impl WorkspaceIndex {
             }
         }
 
-        for syms in file_symbols.values_mut() {
-            syms.sort_by_key(|s| (s.start_line, s.start_col, s.name.clone()));
-        }
         for ranges in proc_ranges_by_file.values_mut() {
             ranges.sort_by_key(|r| (r.start_line, r.start_col));
+        }
+
+        // Extend every proc's `end_line` through trailing multi-line statements / paren calls
+        // (e.g. a trailing multi-line `RegisterSignals(\n...\n)` whose AST node location only
+        // records its opening line). Uses the OS page cache from preprocessing; very fast.
+        for (file_path, ranges) in proc_ranges_by_file.iter_mut() {
+            if ranges.is_empty() {
+                continue;
+            }
+            let text_opt = overlays
+                .get(file_path)
+                .cloned()
+                .or_else(|| fs::read_to_string(file_path).ok());
+            let Some(text) = text_opt else {
+                continue;
+            };
+            let lines: Vec<&str> = text.lines().collect();
+            let n_lines = lines.len();
+            let len = ranges.len();
+            for idx in 0..len {
+                let start1 = ranges[idx].start_line as usize;
+                if start1 == 0 || start1 > n_lines {
+                    continue;
+                }
+                let next_proc_start1 = if idx + 1 < len {
+                    (ranges[idx + 1].start_line as usize).saturating_sub(1)
+                } else {
+                    n_lines
+                };
+                let header_indent = leading_indent(lines[start1 - 1]);
+                let mut cur_end1 = (ranges[idx].end_line as usize).max(start1).min(next_proc_start1);
+                // Track open parens/brackets/braces and `\` line continuations from `start1`.
+                let mut paren_depth: i32 = 0;
+                let mut prev_continued = false;
+                for l1 in start1..=cur_end1 {
+                    let line = lines[l1 - 1];
+                    update_delim_balance(line, &mut paren_depth);
+                    prev_continued = line.trim_end().ends_with('\\');
+                }
+                let mut last_code_line1 = cur_end1;
+                for l1 in (cur_end1 + 1)..=next_proc_start1 {
+                    let line = lines[l1 - 1];
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    if trimmed.starts_with("//") || trimmed.starts_with('#') {
+                        if paren_depth > 0 || prev_continued {
+                            last_code_line1 = l1;
+                        }
+                        continue;
+                    }
+                    let indent = leading_indent(line);
+                    if paren_depth > 0 || prev_continued || indent > header_indent {
+                        update_delim_balance(line, &mut paren_depth);
+                        prev_continued = line.trim_end().ends_with('\\');
+                        last_code_line1 = l1;
+                    } else {
+                        break;
+                    }
+                }
+                cur_end1 = last_code_line1;
+                ranges[idx].end_line = cur_end1 as u32;
+            }
+        }
+
+        for syms in file_symbols.values_mut() {
+            syms.sort_by_key(|s| (s.start_line, s.start_col, s.name.clone()));
         }
 
         let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
@@ -986,10 +1064,26 @@ impl WorkspaceIndex {
         }
 
         // Special case: named argument in `AddComponent(/datum/component/foo, kw = val)` / `AddElement(...)`
-        if let Some((comp_type, arg_name)) = extract_component_named_arg(line_str, byte_col) {
+        // (supports both single-line and multi-line `\` / paren calls).
+        let all_lines: Vec<&str> = text.lines().collect();
+        if let Some((comp_type, arg_name)) =
+            extract_component_named_arg_multiline(&all_lines, line0 as usize, byte_col)
+        {
             if let Some((loc, _)) = self.resolve_component_init_param(&comp_type, &arg_name) {
                 if !loc.is_builtins() {
                     return self.to_lsp_location(loc, arg_name.len());
+                }
+            }
+        }
+
+        // Special case: non-`src` receiver field macro (`COOLDOWN_START(vim_mecha, sound_cooldown, ...)`,
+        // `VARSET_CALLBACK(SSticker, force_ending, ...)`, `NAMEOF(target, var)`).
+        if let Some((recv_expr, field_name)) =
+            extract_macro_receiver_field(&all_lines, line0 as usize, byte_col)
+        {
+            if let Some(recv_ty) = self.resolve_receiver_type(&recv_expr, &current_type, enclosing_proc) {
+                if let Some(loc) = self.resolve_member_definition(recv_ty, &field_name) {
+                    return Some(loc);
                 }
             }
         }
@@ -1226,7 +1320,11 @@ impl WorkspaceIndex {
         }
 
         // Special case: named argument in `AddComponent(/datum/component/foo, kw = val)` / `AddElement(...)`
-        if let Some((comp_type, arg_name)) = extract_component_named_arg(line_str, byte_col) {
+        // (supports both single-line and multi-line `\` / paren calls).
+        let all_lines: Vec<&str> = text.lines().collect();
+        if let Some((comp_type, arg_name)) =
+            extract_component_named_arg_multiline(&all_lines, line0 as usize, byte_col)
+        {
             if let Some((loc, param_sig)) = self.resolve_component_init_param(&comp_type, &arg_name) {
                 let mut lines = vec![format!("```dm\n{param_sig}\n```")];
                 let init_name = if comp_type.starts_with("/datum/element") { "Attach" } else { "Initialize" };
@@ -1237,6 +1335,20 @@ impl WorkspaceIndex {
                 return Some(json!({
                     "contents": { "kind": "markdown", "value": lines.join("\n\n") }
                 }));
+            }
+        }
+
+        // Special case: non-`src` receiver field macro (`COOLDOWN_START(vim_mecha, sound_cooldown, ...)`,
+        // `VARSET_CALLBACK(SSticker, force_ending, ...)`, `NAMEOF(target, var)`).
+        if let Some((recv_expr, field_name)) =
+            extract_macro_receiver_field(&all_lines, line0 as usize, byte_col)
+        {
+            if let Some(recv_ty) = self.resolve_receiver_type(&recv_expr, &current_type, enclosing_proc) {
+                if let Some(md) = self.hover_member(recv_ty, &field_name, overlays) {
+                    return Some(json!({
+                        "contents": { "kind": "markdown", "value": md }
+                    }));
+                }
             }
         }
 
@@ -1586,6 +1698,25 @@ impl WorkspaceIndex {
                 i += 1;
                 continue;
             }
+            // Skip block comments `/* ... */` without letting prose apostrophes toggle `in_quote`.
+            if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+                let start = i;
+                i += 2;
+                let mut depth = 1usize;
+                while i + 1 < bytes.len() && depth > 0 {
+                    if bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                        depth += 1;
+                        i += 2;
+                    } else if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                        depth -= 1;
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                }
+                out.push_str(&text[start..i.min(bytes.len())]);
+                continue;
+            }
             if b.is_ascii_alphabetic() || b == b'_' {
                 let start = i;
                 i += 1;
@@ -1710,34 +1841,68 @@ impl WorkspaceIndex {
                 entry.2 = loc;
             }
         }
+        // Also check direct proc definitions when var declarations live in macro-expanded files
+        // (e.g. `/datum/controller/global_vars` declared in `code/controllers/globals.dm`).
+        for tp in ty.procs.values() {
+            for pv in &tp.value {
+                let loc = pv.location;
+                if loc.is_builtins() {
+                    continue;
+                }
+                let entry = counts.entry(loc.file).or_insert((0, loc.line, loc));
+                entry.0 += 1;
+                if loc.line < entry.1 {
+                    entry.1 = loc.line;
+                    entry.2 = loc;
+                }
+            }
+        }
         if counts.is_empty() {
             return ty.location;
         }
         let orig_count = counts.get(&ty.location.file).map(|c| c.0).unwrap_or(0);
         let leaf = ty.name().to_ascii_lowercase();
         let best = counts.into_iter().max_by_key(|(fid, (cnt, line, _))| {
-            let stem_match = self
-                .file_paths
-                .get(fid)
+            let p_opt = self.file_paths.get(fid);
+            let stem_match = p_opt
                 .and_then(|p| p.file_stem())
                 .and_then(|s| s.to_str())
                 .is_some_and(|s| s.eq_ignore_ascii_case(&leaf));
-            let not_modular = self
-                .file_paths
-                .get(fid)
+            let not_modular = p_opt
                 .and_then(|p| p.strip_prefix(&self.env_dir).ok())
                 .is_some_and(|rel| {
                     let s = rel.to_string_lossy().replace('\\', "/");
                     !s.starts_with("modular_")
                 });
+            let has_explicit_header = p_opt
+                .and_then(|p| fs::read_to_string(p).ok())
+                .is_some_and(|txt| {
+                    txt.lines().any(|l| {
+                        let tr = l.trim();
+                        tr == ty.path
+                            || tr.starts_with(&format!("{} ", ty.path))
+                            || tr.starts_with(&format!("{}\t", ty.path))
+                    })
+                });
             (
-                usize::from(not_modular && stem_match) * 1000 + *cnt,
+                usize::from(has_explicit_header && not_modular) * 5000
+                    + usize::from(not_modular && stem_match) * 1000
+                    + *cnt,
                 usize::from(*fid == ty.location.file),
                 std::cmp::Reverse(*line),
             )
         });
         if let Some((best_fid, (best_cnt, _, best_loc))) = best {
-            if best_fid != ty.location.file && best_cnt >= orig_count.saturating_add(2) {
+            let prefer_best = best_fid != ty.location.file
+                && (best_cnt >= orig_count.saturating_add(2)
+                    || self
+                        .file_paths
+                        .get(&best_fid)
+                        .and_then(|p| fs::read_to_string(p).ok())
+                        .is_some_and(|txt| {
+                            txt.lines().any(|l| l.trim() == ty.path)
+                        }));
+            if prefer_best {
                 // Find the header line immediately above `best_loc` if possible.
                 if let Some(p) = self.file_paths.get(&best_fid) {
                     if let Ok(text) = fs::read_to_string(p) {
@@ -1801,10 +1966,16 @@ impl WorkspaceIndex {
         overlays: &HashMap<PathBuf, String>,
     ) -> Value {
         if let Some(icon_items) = self.complete_icon_or_state(path, line0, col0, overlays) {
-            return icon_items;
+            return json!({
+                "isIncomplete": false,
+                "items": icon_items
+            });
         }
         let Some(text) = self.read_text(path, overlays) else {
-            return json!([]);
+            return json!({
+                "isIncomplete": false,
+                "items": []
+            });
         };
         let line_str = text.lines().nth(line0 as usize).unwrap_or("");
         let (current_type, enclosing_proc) = self.enclosing_type_at(path, line0 + 1, &text);
@@ -1889,19 +2060,26 @@ impl WorkspaceIndex {
                                 }));
                             }
                         }
-                        // Also allow overriding procs directly as `/type/ProcName`
-                        for (name, tp) in parent_ty.procs.iter() {
-                            if matches_prefix(name, &prefix_lc) && seen.insert(name.clone()) {
-                                let detail = tp
-                                    .value
-                                    .last()
-                                    .map(|v| format_proc_signature(&parent_ty.path, name, tp.declaration.as_deref(), v))
-                                    .unwrap_or_default();
-                                items.push(json!({
-                                    "label": name,
-                                    "kind": 2, // Method
-                                    "detail": detail,
-                                }));
+                        // Only suggest proc overrides as `/type/ProcName` when at line-start declaration position
+                        // (not in value expressions like `var/T = /obj/machinery/power/`).
+                        let before_path = line_str[..char_col_to_byte(line_str, col0 as usize)]
+                            .trim_start();
+                        let is_decl_pos = before_path.starts_with('/');
+                        if is_decl_pos {
+                            for (name, tp) in parent_ty.procs.iter() {
+                                if matches_prefix(name, &prefix_lc) && seen.insert(name.clone()) {
+                                    let detail = tp
+                                        .value
+                                        .last()
+                                        .map(|v| format_proc_signature(&parent_ty.path, name, tp.declaration.as_deref(), v))
+                                        .unwrap_or_default();
+                                    items.push(json!({
+                                        "label": name,
+                                        "kind": 2, // Method
+                                        "detail": detail,
+                                        "sortText": format!("20_{}", name.to_ascii_lowercase()),
+                                    }));
+                                }
                             }
                         }
                     }
@@ -1909,99 +2087,178 @@ impl WorkspaceIndex {
             }
             CompletionContext::Member { receiver, prefix } => {
                 let prefix_lc = prefix.to_ascii_lowercase();
-                if let Some(recv_ty) = self.resolve_receiver_type(&receiver, &current_type, enclosing_proc) {
-                    self.collect_type_member_completions(recv_ty, &prefix_lc, &mut seen, &mut items);
+                if receiver == "global" {
+                    for (name, tv) in self.tree.root().vars.iter() {
+                        if matches_prefix(name, &prefix_lc) && seen.insert(name.clone()) {
+                            items.push(json!({
+                                "label": name,
+                                "kind": 6,
+                                "detail": format_var_detail(name, tv),
+                                "sortText": format!("00_{}", name.to_ascii_lowercase()),
+                            }));
+                        }
+                    }
+                    for (name, tp) in self.tree.root().procs.iter() {
+                        if matches_prefix(name, &prefix_lc) && seen.insert(name.clone()) {
+                            let detail = tp
+                                .value
+                                .last()
+                                .map(|v| format_proc_signature("", name, tp.declaration.as_deref(), v))
+                                .unwrap_or_default();
+                            items.push(json!({
+                                "label": name,
+                                "kind": 3,
+                                "detail": detail,
+                                "sortText": format!("01_{}", name.to_ascii_lowercase()),
+                            }));
+                        }
+                    }
+                } else {
+                    let recv_ty = self
+                        .resolve_receiver_type(&receiver, &current_type, enclosing_proc)
+                        .or_else(|| self.resolve_overlay_local_type(&text, line0 as usize, &receiver));
+                    if let Some(ty) = recv_ty {
+                        self.collect_type_member_completions(ty, &prefix_lc, &mut seen, &mut items);
+                    }
                 }
             }
             CompletionContext::Identifier { prefix } => {
                 let prefix_lc = prefix.to_ascii_lowercase();
-                // 1. Locals & params
-                if let Some(pr) = enclosing_proc {
-                    for local in &pr.locals {
-                        if matches_prefix(&local.name, &prefix_lc) && seen.insert(local.name.clone()) {
-                            let detail = if local.type_path.is_empty() {
-                                if local.is_param { "parameter".to_owned() } else { "local var".to_owned() }
-                            } else {
-                                format!("/{}", local.type_path.join("/"))
-                            };
+                // Check static `Type::prefix` context to avoid leaking local variables after `::`.
+                let byte_col = char_col_to_byte(line_str, col0 as usize);
+                let before_prefix = &line_str[..byte_col.saturating_sub(prefix.len())];
+                let is_static_scope = before_prefix.trim_end().ends_with("::");
+                if is_static_scope {
+                    let lhs = before_prefix.trim_end().trim_end_matches("::").trim_end();
+                    let ty_start = lhs
+                        .rfind(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '/')
+                        .map(|i| i + 1)
+                        .unwrap_or(0);
+                    let ty_path = &lhs[ty_start..];
+                    if ty_path.starts_with('/') {
+                        if let Some(ty) = self.tree.find(ty_path) {
+                            self.collect_type_member_completions(ty, &prefix_lc, &mut seen, &mut items);
+                        }
+                    } else {
+                        // Unary `::prefix` -> global procs/vars only!
+                        for (name, tp) in self.tree.root().procs.iter() {
+                            if matches_prefix(name, &prefix_lc) && seen.insert(name.clone()) {
+                                let detail = tp
+                                    .value
+                                    .last()
+                                    .map(|v| format_proc_signature("", name, tp.declaration.as_deref(), v))
+                                    .unwrap_or_default();
+                                items.push(json!({
+                                    "label": name,
+                                    "kind": 3,
+                                    "detail": detail,
+                                    "sortText": format!("00_{}", name.to_ascii_lowercase()),
+                                }));
+                            }
+                        }
+                    }
+                } else {
+                    // 1. Locals & params (including unsaved overlay locals)
+                    if let Some(pr) = enclosing_proc {
+                        for local in &pr.locals {
+                            if matches_prefix(&local.name, &prefix_lc) && seen.insert(local.name.clone()) {
+                                let detail = if local.type_path.is_empty() {
+                                    if local.is_param { "parameter".to_owned() } else { "local var".to_owned() }
+                                } else {
+                                    format!("/{}", local.type_path.join("/"))
+                                };
+                                items.push(json!({
+                                    "label": local.name,
+                                    "kind": 6, // Variable
+                                    "detail": detail,
+                                    "sortText": format!("00_{}", local.name.to_ascii_lowercase()),
+                                }));
+                            }
+                        }
+                    }
+                    // 2. Enclosing type members (ranked by inheritance distance)
+                    if !current_type.is_empty() {
+                        if let Some(ty) = self.tree.find(&current_type) {
+                            self.collect_type_member_completions(ty, &prefix_lc, &mut seen, &mut items);
+                        }
+                    }
+                    // 3. Global procs and vars/constants (rank before uppercase macros!)
+                    for (name, tp) in self.tree.root().procs.iter() {
+                        if matches_prefix(name, &prefix_lc) && seen.insert(name.clone()) {
+                            let detail = tp
+                                .value
+                                .last()
+                                .map(|v| format_proc_signature("", name, tp.declaration.as_deref(), v))
+                                .unwrap_or_default();
                             items.push(json!({
-                                "label": local.name,
-                                "kind": 6, // Variable
+                                "label": name,
+                                "kind": 3, // Function
                                 "detail": detail,
+                                "sortText": format!("40_{}", name.to_ascii_lowercase()),
                             }));
                         }
                     }
-                }
-                // 2. Enclosing type members
-                if !current_type.is_empty() {
-                    if let Some(ty) = self.tree.find(&current_type) {
-                        self.collect_type_member_completions(ty, &prefix_lc, &mut seen, &mut items);
+                    for (name, tv) in self.tree.root().vars.iter() {
+                        if matches_prefix(name, &prefix_lc) && seen.insert(name.clone()) {
+                            let is_const = tv.declaration.as_ref().is_some_and(|d| d.var_type.flags.is_const());
+                            items.push(json!({
+                                "label": name,
+                                "kind": if is_const { 21 } else { 6 },
+                                "detail": format_var_detail(name, tv),
+                                "sortText": format!("45_{}", name.to_ascii_lowercase()),
+                            }));
+                        }
                     }
-                }
-                // 3. Global procs and vars/constants
-                for (name, tp) in self.tree.root().procs.iter() {
-                    if items.len() >= 150 {
-                        break;
+                    // 4. Macros
+                    for (name, m) in &self.macros {
+                        if matches_prefix(name, &prefix_lc) && seen.insert(name.clone()) {
+                            items.push(json!({
+                                "label": name,
+                                "kind": 21, // Constant
+                                "detail": m.signature,
+                                "sortText": format!("60_{}", name.to_ascii_lowercase()),
+                            }));
+                        }
                     }
-                    if matches_prefix(name, &prefix_lc) && seen.insert(name.clone()) {
-                        let detail = tp
-                            .value
-                            .last()
-                            .map(|v| format_proc_signature("", name, tp.declaration.as_deref(), v))
-                            .unwrap_or_default();
-                        items.push(json!({
-                            "label": name,
-                            "kind": 3, // Function
-                            "detail": detail,
-                        }));
-                    }
-                }
-                for (name, tv) in self.tree.root().vars.iter() {
-                    if items.len() >= 180 {
-                        break;
-                    }
-                    if matches_prefix(name, &prefix_lc) && seen.insert(name.clone()) {
-                        let is_const = tv.declaration.as_ref().is_some_and(|d| d.var_type.flags.is_const());
-                        items.push(json!({
-                            "label": name,
-                            "kind": if is_const { 21 } else { 6 },
-                            "detail": format_var_detail(name, tv),
-                        }));
-                    }
-                }
-                // 4. Macros
-                for (name, m) in &self.macros {
-                    if items.len() >= 210 {
-                        break;
-                    }
-                    if matches_prefix(name, &prefix_lc) && seen.insert(name.clone()) {
-                        items.push(json!({
-                            "label": name,
-                            "kind": 21, // Constant
-                            "detail": m.signature,
-                        }));
-                    }
-                }
-                // 5. DM keywords
-                for kw in DM_KEYWORDS {
-                    if matches_prefix(kw, &prefix_lc) && seen.insert((*kw).to_owned()) {
-                        items.push(json!({
-                            "label": kw,
-                            "kind": 14, // Keyword
-                            "detail": "DM keyword",
-                        }));
+                    // 5. DM keywords
+                    for kw in DM_KEYWORDS {
+                        if matches_prefix(kw, &prefix_lc) && seen.insert((*kw).to_owned()) {
+                            items.push(json!({
+                                "label": kw,
+                                "kind": 14, // Keyword
+                                "detail": "DM keyword",
+                                "sortText": format!("70_{}", kw.to_ascii_lowercase()),
+                            }));
+                        }
                     }
                 }
             }
         }
 
         items.sort_by(|a, b| {
-            let la = a["label"].as_str().unwrap_or("");
-            let lb = b["label"].as_str().unwrap_or("");
-            la.cmp(lb)
+            let sa = a["sortText"]
+                .as_str()
+                .or_else(|| a["label"].as_str())
+                .unwrap_or("");
+            let sb = b["sortText"]
+                .as_str()
+                .or_else(|| b["label"].as_str())
+                .unwrap_or("");
+            sa.cmp(sb).then_with(|| {
+                a["label"]
+                    .as_str()
+                    .unwrap_or("")
+                    .cmp(b["label"].as_str().unwrap_or(""))
+            })
         });
-        items.truncate(150);
-        Value::Array(items)
+        let total = items.len();
+        let max_items = 200usize;
+        let is_incomplete = total > max_items;
+        items.truncate(max_items);
+        json!({
+            "isIncomplete": is_incomplete,
+            "items": items
+        })
     }
 
     fn collect_type_member_completions(
@@ -2011,9 +2268,20 @@ impl WorkspaceIndex {
         seen: &mut HashSet<String>,
         items: &mut Vec<Value>,
     ) {
-        for cur in ty.iter_parent_types() {
+        for (depth, cur) in ty.iter_parent_types().enumerate() {
             if cur.is_root() {
                 break;
+            }
+            let d = depth.min(29);
+            for (name, tv) in cur.vars.iter() {
+                if matches_prefix(name, prefix_lc) && seen.insert(name.clone()) {
+                    items.push(json!({
+                        "label": name,
+                        "kind": 5, // Field
+                        "detail": format!("{} ({})", format_var_detail(name, tv), cur.path),
+                        "sortText": format!("{d:02}_0_{}", name.to_ascii_lowercase()),
+                    }));
+                }
             }
             for (name, tp) in cur.procs.iter() {
                 if matches_prefix(name, prefix_lc) && seen.insert(name.clone()) {
@@ -2026,19 +2294,66 @@ impl WorkspaceIndex {
                         "label": name,
                         "kind": 2, // Method
                         "detail": detail,
-                    }));
-                }
-            }
-            for (name, tv) in cur.vars.iter() {
-                if matches_prefix(name, prefix_lc) && seen.insert(name.clone()) {
-                    items.push(json!({
-                        "label": name,
-                        "kind": 5, // Field
-                        "detail": format!("{} ({})", format_var_detail(name, tv), cur.path),
+                        "sortText": format!("{d:02}_1_{}", name.to_ascii_lowercase()),
                     }));
                 }
             }
         }
+    }
+
+    /// Scan lines above `line0` in an unsaved open buffer for `var/<type>/<ident>` declarations
+    /// (enables instant completion & signatureHelp without re-parsing the whole workspace on keystrokes).
+    pub(crate) fn resolve_overlay_local_type<'a>(
+        &'a self,
+        text: &str,
+        line0: usize,
+        ident: &str,
+    ) -> Option<TypeRef<'a>> {
+        let lines: Vec<&str> = text.lines().collect();
+        let start = line0.min(lines.len().saturating_sub(1));
+        for idx in (0..=start).rev() {
+            let line = lines[idx];
+            let tr = line.trim();
+            // Stop at proc header boundary (indent 0 line starting with `/`).
+            if idx < start && leading_indent(line) == 0 && tr.starts_with('/') {
+                // Check typed parameters inside the proc header `foo(obj/machinery/power/apc/P)`.
+                if let Some(open) = tr.find('(') {
+                    if let Some(close) = tr.rfind(')') {
+                        for param in tr[open + 1..close].split(',') {
+                            let clean = param.split('=').next().unwrap_or("").trim();
+                            let clean = clean.strip_prefix("var/").unwrap_or(clean);
+                            if let Some((ty_part, pname)) = clean.rsplit_once('/') {
+                                if pname.trim() == ident {
+                                    let norm = format!("/{}", ty_part.trim_start_matches('/'));
+                                    if let Some(t) = self.tree.find(&norm) {
+                                        return Some(t);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                break;
+            }
+            // Match `var/matrix/M` or `var/obj/machinery/power/apc/A = ...`
+            if let Some(after_var) = tr.strip_prefix("var/") {
+                let lhs = after_var.split('=').next().unwrap_or("").trim();
+                let lhs = lhs
+                    .strip_prefix("static/")
+                    .or_else(|| lhs.strip_prefix("tmp/"))
+                    .or_else(|| lhs.strip_prefix("const/"))
+                    .unwrap_or(lhs);
+                if let Some((ty_part, vname)) = lhs.rsplit_once('/') {
+                    if vname.trim() == ident {
+                        let norm = format!("/{}", ty_part.trim_start_matches('/'));
+                        if let Some(t) = self.tree.find(&norm) {
+                            return Some(t);
+                        }
+                    }
+                }
+            }
+        }
+        None
     }
 
     /// Resolve the DM `TypeRef` of a receiver expression like `world`, `src`,
@@ -2149,18 +2464,54 @@ impl WorkspaceIndex {
         Value::Array(list)
     }
 
-    /// Return LSP `SymbolInformation[]` matching `query` across the workspace.
+    /// Return LSP `SymbolInformation[]` matching `query` across the workspace,
+    /// deterministically ranked: exact full-path/name > prefix (types/procs before macros) >
+    /// name substring > container match > detail/body match.
     pub fn workspace_symbols(&self, query: &str) -> Value {
         let q = query.trim().to_ascii_lowercase();
-        let mut results = Vec::new();
+        let mut ranked: Vec<(u8, u8, &IndexedSymbol)> = Vec::new();
         for s in &self.all_symbols {
-            if !q.is_empty()
-                && !s.name.to_ascii_lowercase().contains(&q)
-                && !s.container.to_ascii_lowercase().contains(&q)
-                && !s.detail.to_ascii_lowercase().contains(&q)
-            {
-                continue;
-            }
+            let is_macro = s.container == "(macro)" || s.container == "(file-macro)";
+            let kind_rank: u8 = match s.kind {
+                SymbolKind::Class => 0,
+                SymbolKind::Function | SymbolKind::Method => 1,
+                SymbolKind::Field | SymbolKind::Variable => 2,
+                _ if is_macro => 4,
+                _ => 3,
+            };
+            let score: u8 = if q.is_empty() {
+                0
+            } else {
+                let name_lc = s.name.to_ascii_lowercase();
+                let leaf_lc = name_lc.rsplit('/').next().unwrap_or(&name_lc);
+                let cont_lc = s.container.to_ascii_lowercase();
+                if name_lc == q || leaf_lc == q {
+                    0
+                } else if name_lc.starts_with(&q) || leaf_lc.starts_with(&q) {
+                    if is_macro { 3 } else { 1 }
+                } else if name_lc.contains(&q) {
+                    if is_macro { 4 } else { 2 }
+                } else if cont_lc.contains(&q) {
+                    5
+                } else if !is_macro && s.detail.to_ascii_lowercase().contains(&q) {
+                    6
+                } else {
+                    continue;
+                }
+            };
+            ranked.push((score, kind_rank, s));
+        }
+        ranked.sort_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| a.2.name.len().cmp(&b.2.name.len()))
+                .then_with(|| a.2.name.cmp(&b.2.name))
+                .then_with(|| a.2.container.cmp(&b.2.container))
+                .then_with(|| a.2.path.cmp(&b.2.path))
+                .then_with(|| a.2.start_line.cmp(&b.2.start_line))
+        });
+        let mut results = Vec::with_capacity(ranked.len().min(200));
+        for (_, _, s) in ranked.into_iter().take(200) {
             let Some(uri) = path_to_uri(&s.path) else {
                 continue;
             };
@@ -2176,9 +2527,6 @@ impl WorkspaceIndex {
                     }
                 }
             }));
-            if results.len() >= 200 {
-                break;
-            }
         }
         Value::Array(results)
     }
@@ -3114,6 +3462,179 @@ pub(crate) fn extract_proc_ref_target(
     }
 }
 
+/// Multi-line aware version of `extract_component_named_arg`: handles both single-line
+/// `AddComponent(/datum/component/foo, kw = val)` and multi-line `\` / paren calls up to 16 lines back.
+pub(crate) fn extract_component_named_arg_multiline(
+    lines: &[&str],
+    line0: usize,
+    byte_col: usize,
+) -> Option<(String, String)> {
+    let cur_line = *lines.get(line0)?;
+    if let Some(hit) = extract_component_named_arg(cur_line, byte_col) {
+        return Some(hit);
+    }
+    let bytes = cur_line.as_bytes();
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut pos = byte_col.min(bytes.len());
+    if pos == bytes.len() || !is_ident_byte(bytes[pos]) {
+        if pos > 0 && is_ident_byte(bytes[pos - 1]) {
+            pos -= 1;
+        } else {
+            return None;
+        }
+    }
+    let mut id_start = pos;
+    while id_start > 0 && is_ident_byte(bytes[id_start - 1]) {
+        id_start -= 1;
+    }
+    let mut id_end = pos + 1;
+    while id_end < bytes.len() && is_ident_byte(bytes[id_end]) {
+        id_end += 1;
+    }
+    let after = cur_line[id_end..].trim_start();
+    if !after.starts_with('=') || after.starts_with("==") {
+        return None;
+    }
+    let arg_name = &cur_line[id_start..id_end];
+    let start_l = line0.saturating_sub(16);
+    let mut joined = String::new();
+    for l in &lines[start_l..line0] {
+        let cleaned = l.split("//").next().unwrap_or(l).trim().trim_end_matches('\\').trim();
+        joined.push_str(cleaned);
+        joined.push(' ');
+    }
+    let joined_offset = joined.len() + id_start;
+    joined.push_str(cur_line);
+    extract_component_named_arg(&joined, joined_offset).map(|(ty, _)| (ty, arg_name.to_owned()))
+}
+
+/// Detect `(receiver_expr, field_name)` when cursor is on the 2nd argument of common SS13
+/// receiver-field macros (`COOLDOWN_START(mecha, sound_cooldown, ...)`, `VARSET_CALLBACK(SSticker, force_ending, ...)`, etc.).
+pub(crate) fn extract_macro_receiver_field(
+    lines: &[&str],
+    line0: usize,
+    byte_col: usize,
+) -> Option<(String, String)> {
+    let line = *lines.get(line0)?;
+    let bytes = line.as_bytes();
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut pos = byte_col.min(bytes.len());
+    if pos == bytes.len() || !is_ident_byte(bytes[pos]) {
+        if pos > 0 && is_ident_byte(bytes[pos - 1]) {
+            pos -= 1;
+        } else {
+            return None;
+        }
+    }
+    let mut id_start = pos;
+    while id_start > 0 && is_ident_byte(bytes[id_start - 1]) {
+        id_start -= 1;
+    }
+    let mut id_end = pos + 1;
+    while id_end < bytes.len() && is_ident_byte(bytes[id_end]) {
+        id_end += 1;
+    }
+    let field_name = &line[id_start..id_end];
+    // Find enclosing `(`.
+    let mut depth = 0i32;
+    let mut open = None;
+    let mut i = id_start;
+    while i > 0 {
+        i -= 1;
+        match bytes[i] {
+            b')' => depth += 1,
+            b'(' => {
+                if depth == 0 {
+                    open = Some(i);
+                    break;
+                }
+                depth -= 1;
+            }
+            _ => {}
+        }
+    }
+    let open = open?;
+    let mut m_end = open;
+    while m_end > 0 && bytes[m_end - 1].is_ascii_whitespace() {
+        m_end -= 1;
+    }
+    let mut m_start = m_end;
+    while m_start > 0 && is_ident_byte(bytes[m_start - 1]) {
+        m_start -= 1;
+    }
+    let macro_name = &line[m_start..m_end];
+    if !matches!(
+        macro_name,
+        "COOLDOWN_START"
+            | "COOLDOWN_RESET"
+            | "COOLDOWN_FINISHED"
+            | "COOLDOWN_TIMELEFT"
+            | "TIMER_COOLDOWN_START"
+            | "TIMER_COOLDOWN_CHECK"
+            | "TIMER_COOLDOWN_END"
+            | "VARSET_CALLBACK"
+            | "NAMEOF"
+            | "LAZYACCESS"
+            | "LAZYSET"
+    ) {
+        return None;
+    }
+    // Confirm `field_name` is the 2nd top-level argument (`macro(recv, field_name, ...)`).
+    let before_field = &line[open + 1..id_start];
+    let mut commas = 0usize;
+    let mut d = 0usize;
+    for b in before_field.bytes() {
+        match b {
+            b'(' | b'[' | b'{' => d += 1,
+            b')' | b']' | b'}' => d = d.saturating_sub(1),
+            b',' if d == 0 => commas += 1,
+            _ => {}
+        }
+    }
+    if commas != 1 {
+        return None;
+    }
+    let recv = before_field.split(',').next()?.trim();
+    if recv.is_empty() || recv == "src" {
+        return None;
+    }
+    Some((recv.to_owned(), field_name.to_owned()))
+}
+
+fn update_delim_balance(line: &str, depth: &mut i32) {
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    let mut in_quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = in_quote {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                in_quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            break;
+        }
+        match b {
+            b'"' | b'\'' => in_quote = Some(b),
+            b'(' | b'[' | b'{' => *depth += 1,
+            b')' | b']' | b'}' => *depth = (*depth - 1).max(0),
+            _ => {}
+        }
+        i += 1;
+    }
+}
+
 /// Detect named argument `kw = ...` inside `AddComponent(/datum/component/foo, ..., kw = val)`
 /// or `AddElement(/datum/element/bar, ..., kw = val)` when cursor is on `kw`.
 pub(crate) fn extract_component_named_arg(line: &str, byte_col: usize) -> Option<(String, String)> {
@@ -3314,6 +3835,25 @@ fn substitute_macro_body(m: &MacroInfo, args: &[String]) -> String {
             in_quote = Some(b);
             out.push(b as char);
             i += 1;
+            continue;
+        }
+        // Skip `/* ... */` block comments so apostrophes/quotes inside doc comments never
+        // disable macro parameter substitution for the rest of the macro body (e.g. `INVOKE_ASYNC`).
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            i += 2;
+            let mut depth = 1usize;
+            while i + 1 < bytes.len() && depth > 0 {
+                if bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                    depth += 1;
+                    i += 2;
+                } else if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            out.push(' ');
             continue;
         }
         // Handle `##` token paste operator

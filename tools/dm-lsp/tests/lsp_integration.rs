@@ -305,17 +305,14 @@ fn hello_world_lsp_end_to_end() {
     let probe_lines: Vec<&str> = edited_world.lines().collect();
     let path_comp_line = probe_lines.iter().position(|l| l.contains("/obj/toy/")).unwrap();
     let path_comp_col = probe_lines[path_comp_line].len();
-    let path_items = client
-        .request(
-            "textDocument/completion",
-            json!({
-                "textDocument": { "uri": world_uri },
-                "position": { "line": path_comp_line, "character": path_comp_col }
-            }),
-        )
-        .as_array()
-        .cloned()
-        .unwrap();
+    let path_comp_resp = client.request(
+        "textDocument/completion",
+        json!({
+            "textDocument": { "uri": world_uri },
+            "position": { "line": path_comp_line, "character": path_comp_col }
+        }),
+    );
+    let path_items = path_comp_resp["items"].as_array().cloned().unwrap();
     let path_labels: Vec<&str> = path_items
         .iter()
         .filter_map(|i| i["label"].as_str())
@@ -327,17 +324,14 @@ fn hello_world_lsp_end_to_end() {
 
     let member_comp_line = probe_lines.iter().rposition(|l| l.contains("world.")).unwrap();
     let member_comp_col = probe_lines[member_comp_line].len();
-    let member_items = client
-        .request(
-            "textDocument/completion",
-            json!({
-                "textDocument": { "uri": world_uri },
-                "position": { "line": member_comp_line, "character": member_comp_col }
-            }),
-        )
-        .as_array()
-        .cloned()
-        .unwrap();
+    let member_comp_resp = client.request(
+        "textDocument/completion",
+        json!({
+            "textDocument": { "uri": world_uri },
+            "position": { "line": member_comp_line, "character": member_comp_col }
+        }),
+    );
+    let member_items = member_comp_resp["items"].as_array().cloned().unwrap();
     let member_labels: Vec<&str> = member_items
         .iter()
         .filter_map(|i| i["label"].as_str())
@@ -361,17 +355,14 @@ fn hello_world_lsp_end_to_end() {
     );
     let ident_lines: Vec<&str> = edited_ident.lines().collect();
     let ident_line = ident_lines.len() - 1;
-    let ident_items = client
-        .request(
-            "textDocument/completion",
-            json!({
-                "textDocument": { "uri": world_uri },
-                "position": { "line": ident_line, "character": ident_lines[ident_line].len() }
-            }),
-        )
-        .as_array()
-        .cloned()
-        .unwrap();
+    let ident_comp_resp = client.request(
+        "textDocument/completion",
+        json!({
+            "textDocument": { "uri": world_uri },
+            "position": { "line": ident_line, "character": ident_lines[ident_line].len() }
+        }),
+    );
+    let ident_items = ident_comp_resp["items"].as_array().cloned().unwrap();
     let ident_labels: Vec<&str> = ident_items.iter().filter_map(|i| i["label"].as_str()).collect();
     assert!(
         ident_labels.contains(&"english_list"),
@@ -807,7 +798,8 @@ aa
         }),
     );
     assert!(
-        comp.as_array()
+        comp["items"]
+            .as_array()
             .unwrap()
             .iter()
             .any(|i| i["label"] == json!("wrench")),

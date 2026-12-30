@@ -837,9 +837,19 @@ pub fn search_dmm(
     query: &str,
     limit: usize,
 ) -> Result<DmmSearchResponse> {
+    search_dmm_z(workspace_root, rel_path, query, limit, None)
+}
+
+pub fn search_dmm_z(
+    workspace_root: &Path,
+    rel_path: &str,
+    query: &str,
+    limit: usize,
+    z_filter: Option<i32>,
+) -> Result<DmmSearchResponse> {
     let full_path = crate::resolve_sandboxed_path(workspace_root, rel_path)?;
     let dmm = parse_dmm_file(&full_path)?;
-    search_parsed_dmm(&dmm, rel_path, query, limit)
+    search_parsed_dmm_z(&dmm, rel_path, query, limit, z_filter)
 }
 
 /// Search an already-parsed DMM by pre-filtering matching dictionary keys.
@@ -848,6 +858,16 @@ pub fn search_parsed_dmm(
     rel_path: &str,
     query: &str,
     limit: usize,
+) -> Result<DmmSearchResponse> {
+    search_parsed_dmm_z(dmm, rel_path, query, limit, None)
+}
+
+pub fn search_parsed_dmm_z(
+    dmm: &ParsedDmm,
+    rel_path: &str,
+    query: &str,
+    limit: usize,
+    z_filter: Option<i32>,
 ) -> Result<DmmSearchResponse> {
     let needle = query.trim().to_ascii_lowercase();
     ensure!(!needle.is_empty(), "search query must not be empty");
@@ -870,6 +890,11 @@ pub fn search_parsed_dmm(
     let mut total_matches = 0usize;
 
     for &((x0, y0, z0), ref rows) in &dmm.blocks {
+        if let Some(want_z) = z_filter {
+            if z0 != want_z {
+                continue;
+            }
+        }
         let n = rows.len() as i32;
         for (r, row) in rows.iter().enumerate() {
             let cols = row.len() / keylen;

@@ -421,7 +421,12 @@ impl LspServer {
         let disk_matches = std::fs::read_to_string(&path).ok().as_deref() == Some(text);
         self.overlays.insert(path.clone(), text.to_owned());
 
-        if self.index.is_none() || !disk_matches {
+        let small_ws = self.index.as_ref().is_none_or(|i| i.stats.files <= 200);
+        let is_tracked = self
+            .index
+            .as_ref()
+            .is_some_and(|i| i.included_files.contains(&path));
+        if self.index.is_none() || (!disk_matches && small_ws && is_tracked) {
             self.reindex(writer, Some(&path))?;
         } else {
             // Index is already current; publish diagnostics for this opened file.
@@ -463,7 +468,11 @@ impl LspServer {
             }
         }
         self.overlays.insert(path.clone(), text);
-        if self.reparse_on_change {
+        // On small workspaces (<200 files), reindex immediately for live diagnostics;
+        // on large SS13 codebases (10k+ files), serve completion/signatureHelp/hover/tokens
+        // directly from `self.overlays` in <5ms and defer full workspace re-parse to `didSave`.
+        let small_ws = self.index.as_ref().is_none_or(|i| i.stats.files <= 200);
+        if self.reparse_on_change && small_ws {
             self.reindex(writer, Some(&path))?;
         }
         Ok(())

@@ -38,6 +38,9 @@ impl Vm {
     // -----------------------------------------------------------------------
     // Statements
     pub fn exec_block(&mut self, f: &mut Frame, block: &'static Block) -> RtResult<Flow> {
+        if let Some(dbg) = self.debugger.as_mut() {
+            dbg.clear_last_stmt_loc();
+        }
         let mut start = 0;
         loop {
             match self.exec_from(f, block, start)? {

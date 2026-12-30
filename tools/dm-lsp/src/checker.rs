@@ -64,6 +64,7 @@ struct ProcContracts {
     allow_no_parent: bool,
     should_not_override: bool,
     allow_override: bool,
+    no_wait: bool,
 }
 
 impl WorkspaceIndex {
@@ -75,6 +76,7 @@ impl WorkspaceIndex {
             .filter(|s| !s.is_empty());
 
         let contracts = self.collect_proc_contracts();
+        let sleeping_procs = self.compute_sleeping_procs(&contracts);
         // O(P) precomputation: for every `(type_path, proc_name)`, compute `Option<usize>`:
         // - `None` if ANY definition in its ancestor OR descendant chain is built-in or uses `args`
         // - `Some(max_params)` = maximum parameter count across all definitions in its family.
@@ -251,19 +253,39 @@ impl WorkspaceIndex {
                         continue;
                     };
 
-                    // Check `SIGNAL_HANDLER` / `SHOULD_NOT_SLEEP(TRUE)` contract.
-                    if own_contract.should_not_sleep {
+                    // Check `SIGNAL_HANDLER` / `SHOULD_NOT_SLEEP(TRUE)` contract (respecting `set waitfor = FALSE`).
+                    if own_contract.should_not_sleep && !own_contract.no_wait {
                         let mut sleep_locs = Vec::new();
                         collect_blocking_calls_in_block(block, &mut sleep_locs);
-                        for (sloc, call_name) in sleep_locs {
-                            let loc = if sloc.is_builtins() { pv.location } else { sloc };
+                        if !sleep_locs.is_empty() {
+                            for (sloc, call_name) in sleep_locs {
+                                let loc = if sloc.is_builtins() { pv.location } else { sloc };
+                                push_diag(
+                                    file_path.clone(),
+                                    loc,
+                                    CheckSeverity::Warning,
+                                    "should-not-sleep",
+                                    format!(
+                                        "proc '{}/{pname}' marked SIGNAL_HANDLER / SHOULD_NOT_SLEEP must not call {call_name}()",
+                                        ty.path
+                                    ),
+                                );
+                            }
+                        } else if let Some((call_loc, callee_desc)) =
+                            self.find_indirect_blocking_call(ty, pname, block, &sleeping_procs)
+                        {
+                            let loc = if call_loc.is_builtins() {
+                                pv.location
+                            } else {
+                                call_loc
+                            };
                             push_diag(
                                 file_path.clone(),
                                 loc,
                                 CheckSeverity::Warning,
                                 "should-not-sleep",
                                 format!(
-                                    "proc '{}/{pname}' marked SIGNAL_HANDLER / SHOULD_NOT_SLEEP must not call {call_name}()",
+                                    "proc '{}/{pname}' marked SIGNAL_HANDLER / SHOULD_NOT_SLEEP calls blocking proc {callee_desc}",
                                     ty.path
                                 ),
                             );
@@ -342,22 +364,221 @@ impl WorkspaceIndex {
         contracts: &HashMap<(FileId, u32), ProcContracts>,
     ) -> Option<(String, ProcContracts, bool)> {
         let mut cur = ty.parent_type_without_root();
+        let mut parent_call_suppressed = false;
+        let mut found_should_call_parent: Option<String> = None;
+        let mut found_should_not_override: Option<(String, bool)> = None;
+
         while let Some(anc) = cur {
             if let Some(tp) = anc.procs.get(proc_name) {
                 let is_final = tp.declaration.as_ref().is_some_and(|d| d.flags.is_final());
-                let mut combined = ProcContracts::default();
+                let mut local = ProcContracts::default();
                 for pv in &tp.value {
                     if let Some(c) = contracts.get(&(pv.location.file, pv.location.line)) {
-                        combined.should_not_sleep |= c.should_not_sleep;
-                        combined.should_call_parent |= c.should_call_parent;
-                        combined.should_not_override |= c.should_not_override;
+                        local.should_not_sleep |= c.should_not_sleep;
+                        local.should_call_parent |= c.should_call_parent;
+                        local.allow_no_parent |= c.allow_no_parent;
+                        local.should_not_override |= c.should_not_override;
                     }
                 }
-                if is_final || combined.should_call_parent || combined.should_not_override {
-                    return Some((anc.path.clone(), combined, is_final));
+                if local.allow_no_parent && found_should_call_parent.is_none() {
+                    // An intermediate ancestor explicitly set `SHOULD_CALL_PARENT(FALSE)`:
+                    // stop propagating `SHOULD_CALL_PARENT(TRUE)` from higher ancestors!
+                    parent_call_suppressed = true;
+                } else if local.should_call_parent
+                    && !parent_call_suppressed
+                    && found_should_call_parent.is_none()
+                {
+                    found_should_call_parent = Some(anc.path.clone());
+                }
+                if (is_final || local.should_not_override) && found_should_not_override.is_none() {
+                    found_should_not_override = Some((anc.path.clone(), is_final));
+                }
+                if found_should_not_override.is_some()
+                    && (found_should_call_parent.is_some() || parent_call_suppressed)
+                {
+                    break;
                 }
             }
             cur = anc.parent_type_without_root();
+        }
+
+        if found_should_call_parent.is_none() && found_should_not_override.is_none() {
+            return None;
+        }
+        let mut combined = ProcContracts::default();
+        if found_should_call_parent.is_some() {
+            combined.should_call_parent = true;
+        }
+        let mut is_final = false;
+        if let Some((_, fin)) = &found_should_not_override {
+            combined.should_not_override = true;
+            is_final = *fin;
+        }
+        let anc_path = found_should_not_override
+            .map(|(p, _)| p)
+            .or(found_should_call_parent)
+            .unwrap_or_default();
+        Some((anc_path, combined, is_final))
+    }
+
+    /// Compute `(type_path, proc_name) -> blocking_cause` for every user proc that directly or
+    /// indirectly calls a blocking operation without `set waitfor = FALSE` / `spawn()`.
+    fn compute_sleeping_procs(
+        &self,
+        contracts: &HashMap<(FileId, u32), ProcContracts>,
+    ) -> HashMap<(String, String), String> {
+        let mut direct: HashMap<(String, String), String> = HashMap::new();
+        let mut edges: HashMap<(String, String), Vec<(String, String)>> = HashMap::new();
+        let mut no_wait_procs: HashSet<(String, String)> = HashSet::new();
+
+        for ty in self.tree.iter_types() {
+            for (pname, tp) in &ty.procs {
+                let mut is_no_wait = false;
+                for pv in &tp.value {
+                    if pv.location.is_builtins() {
+                        continue;
+                    }
+                    if contracts
+                        .get(&(pv.location.file, pv.location.line))
+                        .is_some_and(|c| c.no_wait)
+                    {
+                        is_no_wait = true;
+                    }
+                }
+                let key = (ty.path.clone(), pname.clone());
+                if is_no_wait {
+                    no_wait_procs.insert(key);
+                    continue;
+                }
+                for pv in &tp.value {
+                    if pv.location.is_builtins() {
+                        continue;
+                    }
+                    let Some(block) = pv.code.as_deref() else {
+                        continue;
+                    };
+                    let mut blocking = Vec::new();
+                    collect_blocking_calls_in_block(block, &mut blocking);
+                    if let Some((_, bname)) = blocking.first() {
+                        direct
+                            .entry(key.clone())
+                            .or_insert_with(|| format!("{bname}()"));
+                    } else {
+                        let callees = self.collect_direct_user_callees(ty, pname, block);
+                        if !callees.is_empty() {
+                            edges.entry(key.clone()).or_default().extend(callees);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Fixed-point propagation up to 6 hops (fast even on 80k procs).
+        let mut sleeping = direct;
+        for _ in 0..6 {
+            let mut changed = false;
+            for (caller, callees) in &edges {
+                if sleeping.contains_key(caller) || no_wait_procs.contains(caller) {
+                    continue;
+                }
+                for callee in callees {
+                    if let Some(reason) = sleeping.get(callee) {
+                        let msg = if callee.0.is_empty() {
+                            format!("'/proc/{}' (via {reason})", callee.1)
+                        } else {
+                            format!("'{}/{}' (via {reason})", callee.0, callee.1)
+                        };
+                        sleeping.insert(caller.clone(), msg);
+                        changed = true;
+                        break;
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        sleeping
+    }
+
+    fn collect_direct_user_callees(
+        &self,
+        owner: TypeRef<'_>,
+        proc_name: &str,
+        block: &[Spanned<Statement>],
+    ) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        let mut calls = Vec::new();
+        collect_user_calls_in_block(block, &mut calls);
+        for (_, kind) in calls {
+            match kind {
+                UserCallTarget::Global(name) => {
+                    if self.tree.root().procs.contains_key(&name) {
+                        out.push((String::new(), name));
+                    }
+                }
+                UserCallTarget::Unqualified(name) => {
+                    if let Some(pr) = owner.get_proc(&name) {
+                        if !pr.get().location.is_builtins() {
+                            out.push((pr.ty().path.clone(), name));
+                        }
+                    } else if self.tree.root().procs.contains_key(&name) {
+                        out.push((String::new(), name));
+                    }
+                }
+                UserCallTarget::Parent => {
+                    if let Some(anc) = owner.parent_type_without_root() {
+                        if let Some(pr) = anc.get_proc(proc_name) {
+                            if !pr.get().location.is_builtins() {
+                                out.push((pr.ty().path.clone(), proc_name.to_owned()));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn find_indirect_blocking_call(
+        &self,
+        owner: TypeRef<'_>,
+        proc_name: &str,
+        block: &[Spanned<Statement>],
+        sleeping: &HashMap<(String, String), String>,
+    ) -> Option<(Location, String)> {
+        let mut calls = Vec::new();
+        collect_user_calls_in_block(block, &mut calls);
+        for (loc, kind) in calls {
+            let target = match kind {
+                UserCallTarget::Global(name) => Some((String::new(), name)),
+                UserCallTarget::Unqualified(name) => owner
+                    .get_proc(&name)
+                    .filter(|pr| !pr.get().location.is_builtins())
+                    .map(|pr| (pr.ty().path.clone(), name.clone()))
+                    .or_else(|| {
+                        self.tree
+                            .root()
+                            .procs
+                            .contains_key(&name)
+                            .then(|| (String::new(), name))
+                    }),
+                UserCallTarget::Parent => owner
+                    .parent_type_without_root()
+                    .and_then(|anc| anc.get_proc(proc_name))
+                    .filter(|pr| !pr.get().location.is_builtins())
+                    .map(|pr| (pr.ty().path.clone(), proc_name.to_owned())),
+            };
+            if let Some(key) = target {
+                if let Some(reason) = sleeping.get(&key) {
+                    let label = if key.0.is_empty() {
+                        format!("'/proc/{}' ({reason})", key.1)
+                    } else {
+                        format!("'{}/{}' ({reason})", key.0, key.1)
+                    };
+                    return Some((loc, label));
+                }
+            }
         }
         None
     }
@@ -397,6 +618,11 @@ impl WorkspaceIndex {
                                 "SpacemanDMM_should_not_override" => {
                                     c.should_not_override = is_true
                                 }
+                                "waitfor" => {
+                                    if !is_true {
+                                        c.no_wait = true;
+                                    }
+                                }
                                 _ => {}
                             }
                         }
@@ -405,6 +631,7 @@ impl WorkspaceIndex {
                         || c.should_call_parent
                         || c.allow_no_parent
                         || c.should_not_override
+                        || c.no_wait
                     {
                         map.insert((pv.location.file, pv.location.line), c);
                     }
@@ -1491,6 +1718,7 @@ fn collect_blocking_calls_in_expr(
                         "input" => out.push((tloc, "input")),
                         "alert" => out.push((tloc, "alert")),
                         "winget" => out.push((tloc, "winget")),
+                        "shell" => out.push((tloc, "shell")),
                         _ => {}
                     }
                     for a in args.iter() {
@@ -1514,8 +1742,12 @@ fn collect_blocking_calls_in_expr(
                 }
                 _ => {}
             }
-            for f in follow.iter() {
-                if let Follow::Call(_, _, args) = &f.elem {
+            let is_world_term = matches!(&term.elem, Term::Ident(id) if id.as_str() == "world");
+            for (fi, f) in follow.iter().enumerate() {
+                if let Follow::Call(_, mname, args) = &f.elem {
+                    if fi == 0 && is_world_term && mname.as_str() == "Export" {
+                        out.push((tloc, "world.Export"));
+                    }
                     for a in args.iter() {
                         collect_blocking_calls_in_expr(a, loc, out);
                     }
@@ -1530,6 +1762,159 @@ fn collect_blocking_calls_in_expr(
             collect_blocking_calls_in_expr(cond, loc, out);
             collect_blocking_calls_in_expr(if_, loc, out);
             collect_blocking_calls_in_expr(else_, loc, out);
+        }
+    }
+}
+
+enum UserCallTarget {
+    Global(String),
+    Unqualified(String),
+    Parent,
+}
+
+fn collect_user_calls_in_block(
+    block: &[Spanned<Statement>],
+    out: &mut Vec<(Location, UserCallTarget)>,
+) {
+    for stmt in block {
+        collect_user_calls_in_stmt(&stmt.elem, stmt.location, out);
+    }
+}
+
+fn collect_user_calls_in_stmt(
+    stmt: &Statement,
+    loc: Location,
+    out: &mut Vec<(Location, UserCallTarget)>,
+) {
+    match stmt {
+        // Calls inside `spawn(...)` run asynchronously and never block the caller.
+        Statement::Spawn { .. } => {}
+        Statement::Expr(e) | Statement::Return(Some(e)) | Statement::Throw(e) => {
+            collect_user_calls_in_expr(e, loc, out);
+        }
+        Statement::Var(vs) => {
+            if let Some(ref v) = vs.value {
+                collect_user_calls_in_expr(v, loc, out);
+            }
+        }
+        Statement::Vars(list) => {
+            for vs in list.iter() {
+                if let Some(ref v) = vs.value {
+                    collect_user_calls_in_expr(v, loc, out);
+                }
+            }
+        }
+        Statement::While { condition, block } => {
+            collect_user_calls_in_expr(condition, loc, out);
+            collect_user_calls_in_block(block, out);
+        }
+        Statement::DoWhile { block, condition } => {
+            collect_user_calls_in_block(block, out);
+            collect_user_calls_in_expr(&condition.elem, condition.location, out);
+        }
+        Statement::If { arms, else_arm } => {
+            for (c, b) in arms.iter() {
+                collect_user_calls_in_expr(&c.elem, c.location, out);
+                collect_user_calls_in_block(b, out);
+            }
+            if let Some(b) = else_arm.as_deref() {
+                collect_user_calls_in_block(b, out);
+            }
+        }
+        Statement::ForInfinite { block }
+        | Statement::Label { block, .. }
+        | Statement::Block(block) => collect_user_calls_in_block(block, out),
+        Statement::ForLoop { init, test, inc, block } => {
+            if let Some(i) = init.as_deref() {
+                collect_user_calls_in_stmt(i, loc, out);
+            }
+            if let Some(t) = test.as_deref() {
+                collect_user_calls_in_expr(t, loc, out);
+            }
+            if let Some(i) = inc.as_deref() {
+                collect_user_calls_in_stmt(i, loc, out);
+            }
+            collect_user_calls_in_block(block, out);
+        }
+        Statement::ForList(fl) => collect_user_calls_in_block(&fl.block, out),
+        Statement::ForKeyValue(fkv) => collect_user_calls_in_block(&fkv.block, out),
+        Statement::ForRange(fr) => collect_user_calls_in_block(&fr.block, out),
+        Statement::Switch { input, cases, default } => {
+            collect_user_calls_in_expr(input, loc, out);
+            for (_, b) in cases.iter() {
+                collect_user_calls_in_block(b, out);
+            }
+            if let Some(b) = default.as_deref() {
+                collect_user_calls_in_block(b, out);
+            }
+        }
+        Statement::TryCatch {
+            try_block,
+            catch_block,
+            ..
+        } => {
+            collect_user_calls_in_block(try_block, out);
+            collect_user_calls_in_block(catch_block, out);
+        }
+        _ => {}
+    }
+}
+
+fn collect_user_calls_in_expr(
+    expr: &Expression,
+    loc: Location,
+    out: &mut Vec<(Location, UserCallTarget)>,
+) {
+    match expr {
+        Expression::Base { term, follow } => {
+            let tloc = if term.location.is_builtins() {
+                loc
+            } else {
+                term.location
+            };
+            match &term.elem {
+                Term::GlobalCall(name, args) => {
+                    out.push((tloc, UserCallTarget::Global(name.to_string())));
+                    for a in args.iter() {
+                        collect_user_calls_in_expr(a, tloc, out);
+                    }
+                }
+                Term::Call(name, args) => {
+                    out.push((tloc, UserCallTarget::Unqualified(name.to_string())));
+                    for a in args.iter() {
+                        collect_user_calls_in_expr(a, tloc, out);
+                    }
+                }
+                Term::ParentCall(args) => {
+                    out.push((tloc, UserCallTarget::Parent));
+                    for a in args.iter() {
+                        collect_user_calls_in_expr(a, tloc, out);
+                    }
+                }
+                Term::Expr(e) => collect_user_calls_in_expr(e, tloc, out),
+                Term::SelfCall(args) | Term::List(args) => {
+                    for a in args.iter() {
+                        collect_user_calls_in_expr(a, tloc, out);
+                    }
+                }
+                _ => {}
+            }
+            for f in follow.iter() {
+                if let Follow::Call(_, _, args) = &f.elem {
+                    for a in args.iter() {
+                        collect_user_calls_in_expr(a, loc, out);
+                    }
+                }
+            }
+        }
+        Expression::BinaryOp { lhs, rhs, .. } | Expression::AssignOp { lhs, rhs, .. } => {
+            collect_user_calls_in_expr(lhs, loc, out);
+            collect_user_calls_in_expr(rhs, loc, out);
+        }
+        Expression::TernaryOp { cond, if_, else_ } => {
+            collect_user_calls_in_expr(cond, loc, out);
+            collect_user_calls_in_expr(if_, loc, out);
+            collect_user_calls_in_expr(else_, loc, out);
         }
     }
 }
@@ -1551,7 +1936,7 @@ mod tests {
     #[test]
     fn catches_all_ten_static_and_dreamchecker_bugs() {
         let src = concat!(
-            "#define SIGNAL_HANDLER set waitfor = FALSE; set SpacemanDMM_should_not_sleep = TRUE\n",
+            "#define SIGNAL_HANDLER set SpacemanDMM_should_not_sleep = TRUE\n",
             "#define SHOULD_NOT_SLEEP(X) set SpacemanDMM_should_not_sleep = X\n",
             "#define SHOULD_CALL_PARENT(X) set SpacemanDMM_should_call_parent = X\n",
             "#define SHOULD_NOT_OVERRIDE(X) set SpacemanDMM_should_not_override = X\n",
@@ -1648,6 +2033,59 @@ mod tests {
         assert!(
             diags.is_empty(),
             "expected 0 diagnostics for clean SS13 patterns, got: {diags:#?}"
+        );
+    }
+
+    #[test]
+    fn round2_interprocedural_sleep_waitfor_and_parent_override_false() {
+        let src = concat!(
+            "#define SIGNAL_HANDLER set SpacemanDMM_should_not_sleep = TRUE\n",
+            "#define SHOULD_CALL_PARENT(X) set SpacemanDMM_should_call_parent = X\n",
+            "/datum/root/proc/act()\n",
+            "    SHOULD_CALL_PARENT(TRUE)\n",
+            "/datum/mid\n",
+            "    parent_type = /datum/root\n",
+            "/datum/mid/act()\n",
+            "    SHOULD_CALL_PARENT(FALSE)\n",
+            "/datum/leaf\n",
+            "    parent_type = /datum/mid\n",
+            "/datum/leaf/act()\n",
+            "    return 1\n",
+            "/datum/worker/proc/do_sleep()\n",
+            "    sleep(1)\n",
+            "/datum/worker/proc/wrapper()\n",
+            "    do_sleep()\n",
+            "/datum/worker/proc/async_wrapper()\n",
+            "    set waitfor = FALSE\n",
+            "    do_sleep()\n",
+            "/datum/worker/proc/bad_sig()\n",
+            "    SIGNAL_HANDLER\n",
+            "    wrapper()\n",
+            "/datum/worker/proc/good_sig()\n",
+            "    SIGNAL_HANDLER\n",
+            "    async_wrapper()\n",
+            "/datum/worker/proc/bad_shell_sig()\n",
+            "    SIGNAL_HANDLER\n",
+            "    shell(\"true\")\n",
+        );
+        let diags = check_dm_snippet(src);
+        assert!(
+            !diags.iter().any(|d| d.code == "missing-parent-call"),
+            "SHOULD_CALL_PARENT(FALSE) on /datum/mid must exempt /datum/leaf: {diags:#?}"
+        );
+        let sleep_diags: Vec<_> = diags.iter().filter(|d| d.code == "should-not-sleep").collect();
+        assert_eq!(
+            sleep_diags.len(),
+            2,
+            "expected exactly 2 should-not-sleep diags (bad_sig via wrapper + bad_shell_sig, NOT good_sig via waitfor=FALSE): {diags:#?}"
+        );
+        assert!(
+            sleep_diags.iter().any(|d| d.message.contains("wrapper")),
+            "expected indirect sleep message mentioning wrapper: {sleep_diags:#?}"
+        );
+        assert!(
+            sleep_diags.iter().any(|d| d.message.contains("shell")),
+            "expected shell blocking message: {sleep_diags:#?}"
         );
     }
 }
