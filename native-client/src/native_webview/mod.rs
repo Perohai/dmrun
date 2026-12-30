@@ -340,6 +340,175 @@ impl WindowResizeEdge {
             Self::SouthWest => CursorIcon::SwResize,
         }
     }
+
+    /// Win32 `WMSZ_*` sub-code combined with `SC_SIZE` in `WM_SYSCOMMAND`.
+    pub const fn to_win32_wmsz(self) -> u32 {
+        match self {
+            Self::West => 1,      // WMSZ_LEFT
+            Self::East => 2,      // WMSZ_RIGHT
+            Self::North => 3,     // WMSZ_TOP
+            Self::NorthWest => 4, // WMSZ_TOPLEFT
+            Self::NorthEast => 5, // WMSZ_TOPRIGHT
+            Self::South => 6,     // WMSZ_BOTTOM
+            Self::SouthWest => 7, // WMSZ_BOTTOMLEFT
+            Self::SouthEast => 8, // WMSZ_BOTTOMRIGHT
+        }
+    }
+}
+
+/// Logical min/max bounds for managed standalone game windows (CSS/logical pixels).
+pub const MIN_MANAGED_POPOUT_WIDTH: u32 = 240;
+pub const MAX_MANAGED_POPOUT_WIDTH: u32 = 2400;
+pub const MIN_MANAGED_POPOUT_HEIGHT: u32 = 160;
+pub const MAX_MANAGED_POPOUT_HEIGHT: u32 = 1600;
+
+/// Clamp a managed standalone game window's requested logical dimensions to sane bounds.
+#[inline]
+pub fn clamp_managed_popout_dimensions(width: u32, height: u32) -> (u32, u32) {
+    (
+        width.clamp(MIN_MANAGED_POPOUT_WIDTH, MAX_MANAGED_POPOUT_WIDTH),
+        height.clamp(MIN_MANAGED_POPOUT_HEIGHT, MAX_MANAGED_POPOUT_HEIGHT),
+    )
+}
+
+/// Parsed creation request from `window.open("about:blank?dmrun_slot=...&token=...")`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManagedPopoutSpec {
+    pub slot_id: String,
+    pub hidden: bool,
+    pub width: u32,
+    pub height: u32,
+    pub x: Option<i32>,
+    pub y: Option<i32>,
+}
+
+/// Host commands controlling managed standalone owned game windows (`slot_id`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PopoutWindowCommand {
+    Show {
+        slot_id: String,
+        x: Option<i32>,
+        y: Option<i32>,
+        width: Option<u32>,
+        height: Option<u32>,
+        focus: bool,
+        title: Option<String>,
+    },
+    Hide {
+        slot_id: String,
+    },
+    SetBounds {
+        slot_id: String,
+        x: Option<i32>,
+        y: Option<i32>,
+        width: Option<u32>,
+        height: Option<u32>,
+    },
+    SetTitle {
+        slot_id: String,
+        title: String,
+    },
+    Focus {
+        slot_id: String,
+    },
+    StartDrag {
+        slot_id: String,
+    },
+    StartResize {
+        slot_id: String,
+        edge: WindowResizeEdge,
+    },
+    Close {
+        slot_id: String,
+    },
+    CloseAll,
+}
+
+fn is_valid_popout_slot_id(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw.len() <= 48
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+fn parse_opt_i32(v: Option<&serde_json::Value>) -> Option<i32> {
+    let n = v?.as_f64()?;
+    if !n.is_finite() || n.abs() > 32768.0 {
+        return None;
+    }
+    Some(n.round() as i32)
+}
+
+fn parse_opt_u32(v: Option<&serde_json::Value>) -> Option<u32> {
+    let n = v?.as_f64()?;
+    if !n.is_finite() || n <= 0.0 || n > 10000.0 {
+        return None;
+    }
+    Some(n.round() as u32)
+}
+
+impl PopoutWindowCommand {
+    /// Parse a `native_action` `(action, payload)` emitted by the trusted UI shell.
+    pub fn from_action_payload(action: &str, payload: &serde_json::Value) -> Option<Self> {
+        let slot_id = payload
+            .get("slotId")
+            .or_else(|| payload.get("slot_id"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| is_valid_popout_slot_id(s))
+            .map(ToOwned::to_owned);
+        match action {
+            "popout_window_show" => Some(Self::Show {
+                slot_id: slot_id?,
+                x: parse_opt_i32(payload.get("x")),
+                y: parse_opt_i32(payload.get("y")),
+                width: parse_opt_u32(payload.get("width")),
+                height: parse_opt_u32(payload.get("height")),
+                focus: payload
+                    .get("focus")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(true),
+                title: payload
+                    .get("title")
+                    .and_then(serde_json::Value::as_str)
+                    .map(|s| s.chars().take(160).collect()),
+            }),
+            "popout_window_hide" => Some(Self::Hide { slot_id: slot_id? }),
+            "popout_window_bounds" => Some(Self::SetBounds {
+                slot_id: slot_id?,
+                x: parse_opt_i32(payload.get("x")),
+                y: parse_opt_i32(payload.get("y")),
+                width: parse_opt_u32(payload.get("width")),
+                height: parse_opt_u32(payload.get("height")),
+            }),
+            "popout_window_title" => Some(Self::SetTitle {
+                slot_id: slot_id?,
+                title: payload
+                    .get("title")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default()
+                    .chars()
+                    .take(160)
+                    .collect(),
+            }),
+            "popout_window_focus" => Some(Self::Focus { slot_id: slot_id? }),
+            "popout_window_drag" => Some(Self::StartDrag { slot_id: slot_id? }),
+            "popout_window_resize" => {
+                let dir = payload
+                    .get("dir")
+                    .or_else(|| payload.get("edge"))
+                    .and_then(serde_json::Value::as_str)?;
+                Some(Self::StartResize {
+                    slot_id: slot_id?,
+                    edge: WindowResizeEdge::from_dir_str(dir)?,
+                })
+            }
+            "popout_window_close" => Some(Self::Close { slot_id: slot_id? }),
+            "popout_window_close_all" => Some(Self::CloseAll),
+            _ => None,
+        }
+    }
 }
 
 /// Hit-test whether a physical cursor coordinate falls inside the frameless window's
@@ -477,6 +646,10 @@ pub enum NativeWebViewEvent {
         fullscreen: bool,
         focused: bool,
     },
+    /// User closed a managed standalone popout OS window (OS close button or Alt+F4).
+    /// The OS window has already been hidden (and kept warm in the pool); the UI shell
+    /// should close the corresponding game window cleanly.
+    PopoutCloseRequested { slot_id: String },
     /// Embedded browser/renderer/GPU process exited or hung (Windows WebView2 `ProcessFailed`).
     ProcessFailed { kind: String, recreated: bool },
     /// Non-fatal or fatal host error diagnostic.
@@ -536,6 +709,113 @@ pub(crate) fn extract_loopback_origin(url: &str) -> Option<String> {
     }
     let port = parsed.port()?;
     Some(format!("http://127.0.0.1:{port}"))
+}
+
+/// Extract the per-process loopback bridge auth `token` from an initial shell URL
+/// (`http://127.0.0.1:<port>/native-shell.html?token=<tok>`).
+#[cfg_attr(not(feature = "webview"), allow(dead_code))]
+pub(crate) fn extract_loopback_bridge_token(url: &str) -> Option<String> {
+    let parsed = url::Url::parse(url.trim()).ok()?;
+    if parsed.scheme() != "http"
+        || parsed.host_str() != Some("127.0.0.1")
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.port().is_none()
+    {
+        return None;
+    }
+    parsed
+        .query_pairs()
+        .find(|(k, _)| k == "token")
+        .map(|(_, v)| v.trim().to_string())
+        .filter(|tok| !tok.is_empty())
+}
+
+/// Authenticate and parse a shell-initiated managed standalone popout URI:
+/// `about:blank?dmrun_slot=<slot_id>&token=<bridge_token>[&hidden=1][&w=640&h=520&x=100&y=100]`.
+///
+/// Only the trusted loopback shell knows `expected_token`, so sandboxed game iframes cannot
+/// trigger script-initiated popup windows even when programmatic popouts are enabled.
+#[cfg_attr(not(feature = "webview"), allow(dead_code))]
+pub(crate) fn parse_managed_popout_slot(
+    uri: &str,
+    expected_token: Option<&str>,
+) -> Option<ManagedPopoutSpec> {
+    let expected = expected_token.map(str::trim).filter(|s| !s.is_empty())?;
+    let trimmed = uri.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if !lower.starts_with("about:blank?") {
+        return None;
+    }
+    let query_part = trimmed.split_once('?')?.1;
+    let query = query_part.split_once('#').map_or(query_part, |(q, _)| q);
+    let mut slot_id: Option<String> = None;
+    let mut token: Option<String> = None;
+    let mut hidden = false;
+    let mut width: u32 = 640;
+    let mut height: u32 = 520;
+    let mut x: Option<i32> = None;
+    let mut y: Option<i32> = None;
+    for (k, v) in url::form_urlencoded::parse(query.as_bytes()) {
+        match k.as_ref() {
+            "dmrun_slot" => {
+                let s = v.trim();
+                if is_valid_popout_slot_id(s) {
+                    slot_id = Some(s.to_string());
+                }
+            }
+            "token" => {
+                token = Some(v.trim().to_string());
+            }
+            "hidden" => {
+                hidden = v == "1" || v.eq_ignore_ascii_case("true");
+            }
+            "w" => {
+                if let Ok(n) = v.trim().parse::<u32>() {
+                    width = n;
+                }
+            }
+            "h" => {
+                if let Ok(n) = v.trim().parse::<u32>() {
+                    height = n;
+                }
+            }
+            "x" => {
+                if let Ok(n) = v.trim().parse::<i32>() {
+                    if n.abs() <= 32768 {
+                        x = Some(n);
+                    }
+                }
+            }
+            "y" => {
+                if let Ok(n) = v.trim().parse::<i32>() {
+                    if n.abs() <= 32768 {
+                        y = Some(n);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let provided = token?;
+    if provided.len() != expected.len()
+        || provided
+            .bytes()
+            .zip(expected.bytes())
+            .fold(0u8, |acc, (a, b)| acc | (a ^ b))
+            != 0
+    {
+        return None;
+    }
+    let (width, height) = clamp_managed_popout_dimensions(width, height);
+    Some(ManagedPopoutSpec {
+        slot_id: slot_id?,
+        hidden,
+        width,
+        height,
+        x,
+        y,
+    })
 }
 
 /// Allow same-origin loopback or `about:blank` pop-out windows opened by the trusted DMRun shell
@@ -897,6 +1177,29 @@ impl NativeWebViewHost {
         }
     }
 
+    /// Return whether EITHER the main DMRun window OR any managed owned standalone game window
+    /// is currently Windows' active foreground window (used for audio ducking/mute policy so
+    /// clicking an owned TGUI window never ducks in-game audio).
+    pub fn is_app_window_foreground(&self) -> Option<bool> {
+        match &self.inner {
+            #[cfg(all(target_os = "windows", feature = "webview"))]
+            NativeWebViewInner::Windows(w) => Some(w.is_app_window_foreground()),
+            NativeWebViewInner::Stub(_) => None,
+        }
+    }
+
+    /// Execute a lifecycle, geometry, or native drag/resize command on a managed standalone
+    /// owned game window (`slot_id`).
+    pub fn execute_popout_command(&mut self, cmd: PopoutWindowCommand) {
+        match &mut self.inner {
+            #[cfg(all(target_os = "windows", feature = "webview"))]
+            NativeWebViewInner::Windows(w) => w.execute_popout_command(cmd),
+            NativeWebViewInner::Stub(_) => {
+                let _ = cmd;
+            }
+        }
+    }
+
     /// Resize the WebView overlay to match the window physical pixel dimensions and DPI scale.
     pub fn resize(&mut self, phys_w: u32, phys_h: u32, scale_factor: f64) -> Result<(), String> {
         match &mut self.inner {
@@ -1181,5 +1484,96 @@ mod tests {
         assert!(!is_allowed_popout_uri("about:srcdoc", Some(origin)));
         assert!(!is_allowed_popout_uri("about:blankx", Some(origin)));
         assert!(!is_allowed_popout_uri("blob:http://127.0.0.1:45123/uuid", Some(origin)));
+    }
+
+    #[test]
+    fn managed_popout_slot_requires_exact_bridge_token_and_valid_slot_id() {
+        let token = extract_loopback_bridge_token(
+            "http://127.0.0.1:45123/native-shell.html?token=sec_tok_99&mode=ingame",
+        )
+        .unwrap();
+        assert_eq!(token, "sec_tok_99");
+        assert!(extract_loopback_bridge_token("https://127.0.0.1:45123/?token=abc").is_none());
+        assert!(extract_loopback_bridge_token("http://example.com/?token=abc").is_none());
+
+        let spec = parse_managed_popout_slot(
+            "about:blank?dmrun_slot=slot_1&token=sec_tok_99&hidden=1&w=500&h=420&x=120&y=-40",
+            Some(&token),
+        )
+        .unwrap();
+        assert_eq!(spec.slot_id, "slot_1");
+        assert!(spec.hidden);
+        assert_eq!((spec.width, spec.height), (500, 420));
+        assert_eq!((spec.x, spec.y), (Some(120), Some(-40)));
+
+        // Wrong token, missing token, bad slot id, or wrong scheme are strictly rejected.
+        assert!(parse_managed_popout_slot(
+            "about:blank?dmrun_slot=slot_1&token=wrong_tok!",
+            Some(&token)
+        )
+        .is_none());
+        assert!(parse_managed_popout_slot("about:blank?dmrun_slot=slot_1", Some(&token)).is_none());
+        assert!(parse_managed_popout_slot(
+            "about:blank?dmrun_slot=../bad&token=sec_tok_99",
+            Some(&token)
+        )
+        .is_none());
+        assert!(parse_managed_popout_slot(
+            "http://127.0.0.1:45123/?dmrun_slot=slot_1&token=sec_tok_99",
+            Some(&token)
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn popout_window_command_parses_all_actions_and_rejects_invalid_slots() {
+        let show = PopoutWindowCommand::from_action_payload(
+            "popout_window_show",
+            &serde_json::json!({
+                "slotId": "slot_2",
+                "x": 100,
+                "y": 80,
+                "width": 520,
+                "height": 440,
+                "focus": false,
+                "title": "Chem Dispenser"
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            show,
+            PopoutWindowCommand::Show {
+                slot_id: "slot_2".into(),
+                x: Some(100),
+                y: Some(80),
+                width: Some(520),
+                height: Some(440),
+                focus: false,
+                title: Some("Chem Dispenser".into()),
+            }
+        );
+
+        let resize = PopoutWindowCommand::from_action_payload(
+            "popout_window_resize",
+            &serde_json::json!({ "slotId": "slot_2", "dir": "se" }),
+        )
+        .unwrap();
+        assert_eq!(
+            resize,
+            PopoutWindowCommand::StartResize {
+                slot_id: "slot_2".into(),
+                edge: WindowResizeEdge::SouthEast,
+            }
+        );
+        assert_eq!(WindowResizeEdge::SouthEast.to_win32_wmsz(), 8);
+        assert_eq!(
+            PopoutWindowCommand::from_action_payload("popout_window_close_all", &serde_json::json!({})),
+            Some(PopoutWindowCommand::CloseAll)
+        );
+        assert!(PopoutWindowCommand::from_action_payload(
+            "popout_window_drag",
+            &serde_json::json!({ "slotId": "bad/slot" })
+        )
+        .is_none());
     }
 }

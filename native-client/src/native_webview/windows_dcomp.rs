@@ -20,11 +20,11 @@
 //!   back to Rust over the loopback WebSocket bridge.
 
 use std::cell::{Cell, RefCell};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
 use std::fs;
 use std::path::PathBuf;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::sync::{
     Arc, OnceLock,
     atomic::{AtomicBool, Ordering},
@@ -36,12 +36,13 @@ use webview2_com::Microsoft::Web::WebView2::Win32::*;
 use webview2_com::{
     AcceleratorKeyPressedEventHandler, ContextMenuRequestedEventHandler,
     CoreWebView2EnvironmentOptions, CreateCoreWebView2CompositionControllerCompletedHandler,
-    CreateCoreWebView2EnvironmentCompletedHandler, CursorChangedEventHandler,
-    FocusChangedEventHandler, MoveFocusRequestedEventHandler, NavigationCompletedEventHandler,
-    NavigationStartingEventHandler, NewWindowRequestedEventHandler, ProcessFailedEventHandler,
-    TrySuspendCompletedHandler, take_pwstr,
+    CreateCoreWebView2ControllerCompletedHandler, CreateCoreWebView2EnvironmentCompletedHandler,
+    CursorChangedEventHandler, FocusChangedEventHandler, MoveFocusRequestedEventHandler,
+    NavigationCompletedEventHandler, NavigationStartingEventHandler,
+    NewWindowRequestedEventHandler, ProcessFailedEventHandler, TrySuspendCompletedHandler,
+    WindowCloseRequestedEventHandler, take_pwstr,
 };
-use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::DirectComposition::{
     DCompositionCreateDevice2, IDCompositionDesktopDevice, IDCompositionScaleTransform,
     IDCompositionTarget, IDCompositionTransform, IDCompositionVisual, IDCompositionVisual2,
@@ -50,31 +51,45 @@ use windows::Win32::Graphics::Dwm::{
     DWMWA_BORDER_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
     DWMWCP_DONOTROUND, DWMWCP_ROUND, DwmExtendFrameIntoClientArea, DwmSetWindowAttribute,
 };
+use windows::Win32::Graphics::Gdi::HBRUSH;
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 use windows::Win32::UI::Controls::MARGINS;
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::Ime::{
     IMC_SETCONVERSIONMODE, IMC_SETOPENSTATUS, IME_CMODE_FULLSHAPE, IME_CMODE_NATIVE,
     ImmGetDefaultIMEWnd,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, SetFocus, VK_CONTROL, VK_MENU, VK_SHIFT,
+    GetAsyncKeyState, GetKeyState, ReleaseCapture, SetFocus, VK_CONTROL, VK_LBUTTON, VK_MENU,
+    VK_RBUTTON, VK_SHIFT,
 };
 #[cfg(target_pointer_width = "64")]
 use windows::Win32::UI::WindowsAndMessaging::SetClassLongPtrW;
 #[cfg(target_pointer_width = "32")]
 use windows::Win32::UI::WindowsAndMessaging::SetClassLongW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumChildWindows, GCLP_HBRBACKGROUND, GUITHREADINFO, GWL_STYLE, GetClientRect,
-    GetForegroundWindow, GetGUIThreadInfo, GetWindowLongW, GetWindowThreadProcessId, HWND_TOP,
-    IsZoomed, SMTO_ABORTIFHUNG, SMTO_NORMAL, SW_HIDE, SW_RESTORE, SWP_FRAMECHANGED,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageTimeoutW,
-    SetWindowLongW, SetWindowPos, ShowWindow, WM_IME_CONTROL, WS_MAXIMIZE,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, EnumChildWindows, GCLP_HBRBACKGROUND,
+    GUITHREADINFO, GWL_STYLE, GWLP_USERDATA, GetClientRect, GetForegroundWindow, GetGUIThreadInfo,
+    GetSystemMetrics, GetWindowLongPtrW, GetWindowLongW, GetWindowThreadProcessId, HTCAPTION,
+    HWND_TOP, IDC_ARROW, IsZoomed, LoadCursorW, MINMAXINFO, PostMessageW, RegisterClassExW,
+    SC_MOVE, SC_SIZE, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_SWAPBUTTON, SM_XVIRTUALSCREEN,
+    SM_YVIRTUALSCREEN, SMTO_ABORTIFHUNG, SMTO_NORMAL, SW_HIDE, SW_RESTORE, SW_SHOW,
+    SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SWP_SHOWWINDOW, SendMessageTimeoutW, SetForegroundWindow, SetWindowLongPtrW, SetWindowLongW,
+    SetWindowPos, SetWindowTextW, ShowWindow, WINDOW_EX_STYLE, WM_CLOSE, WM_DPICHANGED,
+    WM_GETMINMAXINFO, WM_IME_CONTROL, WM_MOVE, WM_NCCALCSIZE, WM_NCDESTROY, WM_SIZE,
+    WM_SYSCOMMAND, WNDCLASSEXW, WS_CLIPCHILDREN, WS_MAXIMIZE, WS_POPUP, WS_THICKFRAME,
 };
 use windows_core::{BOOL, HSTRING, IUnknown, Interface, PCWSTR, PWSTR};
 
 #[link(name = "gdi32")]
 unsafe extern "system" {
     fn CreateSolidBrush(color: u32) -> *mut c_void;
+}
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GetModuleHandleW(lpmodulename: *const u16) -> *mut c_void;
 }
 
 /// Process-lifetime Win32 solid brush matching our dark canvas (`#0d1017` -> `COLORREF 0x0017100D`)
@@ -315,9 +330,11 @@ pub fn sync_fullscreen_dwm_chrome(window: &winit::window::Window, fullscreen: bo
 }
 
 use super::{
-    WINDOWS_WEBVIEW2_DEFAULT_ARGS, default_user_data_dir, fallback_isolated_user_data_dir,
-    NativeWebViewConfig, NativeWebViewEvent, ProcessCrashRateLimiter, WebViewModifierKeys,
-    WebViewMouseButton, WebViewMouseEventKind,
+    MIN_MANAGED_POPOUT_HEIGHT, MIN_MANAGED_POPOUT_WIDTH, ManagedPopoutSpec, NativeWebViewConfig,
+    NativeWebViewEvent, PopoutWindowCommand, ProcessCrashRateLimiter,
+    WINDOWS_WEBVIEW2_DEFAULT_ARGS, WebViewModifierKeys, WebViewMouseButton, WebViewMouseEventKind,
+    clamp_managed_popout_dimensions, default_user_data_dir, extract_loopback_bridge_token,
+    fallback_isolated_user_data_dir, parse_managed_popout_slot,
 };
 
 /// `HRESULT_FROM_WIN32(ERROR_INVALID_STATE)` (`0x8007139F`): returned when another running
@@ -352,7 +369,29 @@ struct SavedImeState {
     conv_mode: Option<usize>,
 }
 
+struct PrewarmedPopout {
+    hwnd: HWND,
+    controller: ICoreWebView2Controller,
+    webview: ICoreWebView2,
+}
+
+struct ManagedPopoutWindow {
+    #[allow(dead_code)]
+    slot_id: String,
+    hwnd: HWND,
+    controller: ICoreWebView2Controller,
+    #[allow(dead_code)]
+    webview: ICoreWebView2,
+    destroying: bool,
+}
+
+struct PopoutWndUserData {
+    state: Weak<RefCell<AsyncWebViewState>>,
+    hwnd_key: isize,
+}
+
 struct AsyncWebViewState {
+    owner_hwnd: HWND,
     dcomp_device: IDCompositionDesktopDevice,
     ui_visual: IDCompositionVisual,
     env: Option<ICoreWebView2Environment>,
@@ -366,6 +405,8 @@ struct AsyncWebViewState {
     browser_args: String,
     last_url: Option<String>,
     allowed_origin: Option<String>,
+    bridge_token: Option<String>,
+    is_game_overlay: bool,
     pending_content: Option<PendingContent>,
     pending_scripts: VecDeque<String>,
     visible: bool,
@@ -385,6 +426,10 @@ struct AsyncWebViewState {
     saved_ime_states: Vec<(isize, SavedImeState)>,
     ime_forced_alphanumeric: bool,
     events: VecDeque<NativeWebViewEvent>,
+    managed_popouts: HashMap<String, ManagedPopoutWindow>,
+    hwnd_to_slot: HashMap<isize, String>,
+    prewarmed_popouts: VecDeque<PrewarmedPopout>,
+    prewarm_in_flight: usize,
 }
 
 /// Hardware-composited Windows 11 DirectComposition + WebView2 CompositionController host.
@@ -506,6 +551,10 @@ impl WindowsDCompHost {
             .initial_url
             .as_deref()
             .and_then(extract_loopback_origin);
+        let bridge_token = config
+            .initial_url
+            .as_deref()
+            .and_then(extract_loopback_bridge_token);
         let fallback_profile_tag = config
             .fallback_profile_tag
             .clone()
@@ -513,6 +562,7 @@ impl WindowsDCompHost {
         let gpu_health_check_needed = Arc::new(AtomicBool::new(false));
         let dcomp_commit_failed = Arc::new(AtomicBool::new(false));
         let state = Rc::new(RefCell::new(AsyncWebViewState {
+            owner_hwnd: hwnd,
             dcomp_device: dcomp_device.clone(),
             ui_visual: ui_visual.clone(),
             env: None,
@@ -526,6 +576,8 @@ impl WindowsDCompHost {
             browser_args,
             last_url: config.initial_url.clone(),
             allowed_origin,
+            bridge_token,
+            is_game_overlay: config.transparent,
             pending_content: config.initial_url.map(PendingContent::Url),
             pending_scripts: VecDeque::new(),
             visible: config.initial_visible,
@@ -548,6 +600,10 @@ impl WindowsDCompHost {
             saved_ime_states: Vec::new(),
             ime_forced_alphanumeric: false,
             events: VecDeque::new(),
+            managed_popouts: HashMap::new(),
+            hwnd_to_slot: HashMap::new(),
+            prewarmed_popouts: VecDeque::new(),
+            prewarm_in_flight: 0,
         }));
 
         // 2. Non-blocking WebView2 Environment -> CompositionController creation on STA message loop.
@@ -819,6 +875,9 @@ impl WindowsDCompHost {
             st.last_url = Some(url.to_string());
             if st.allowed_origin.is_none() {
                 st.allowed_origin = extract_loopback_origin(url);
+            }
+            if let Some(tok) = extract_loopback_bridge_token(url) {
+                st.bridge_token = Some(tok);
             }
             if let Some(wv) = st.webview.clone() {
                 Some(wv)
@@ -1457,6 +1516,262 @@ impl WindowsDCompHost {
     pub fn is_parent_window_foreground(&self) -> bool {
         unsafe { GetForegroundWindow() == self.hwnd }
     }
+
+    /// Whether EITHER the main DMRun window OR any managed owned standalone game window
+    /// is currently Windows' active foreground window.
+    pub fn is_app_window_foreground(&self) -> bool {
+        let fg = unsafe { GetForegroundWindow() };
+        if fg == self.hwnd {
+            return true;
+        }
+        let st = self.state.borrow();
+        st.managed_popouts.values().any(|p| p.hwnd == fg)
+    }
+
+    /// Execute a lifecycle, geometry, or native drag/resize command on a managed standalone
+    /// owned game window (`slot_id`).
+    pub fn execute_popout_command(&mut self, cmd: PopoutWindowCommand) {
+        match cmd {
+            PopoutWindowCommand::Show {
+                slot_id,
+                x,
+                y,
+                width,
+                height,
+                focus,
+                title,
+            } => {
+                let target = {
+                    let st = self.state.borrow();
+                    st.managed_popouts
+                        .get(&slot_id)
+                        .map(|p| (p.hwnd, p.controller.clone(), st.scale_factor))
+                };
+                let Some((child_hwnd, controller, fallback_scale)) = target else {
+                    return;
+                };
+                if let Some(t) = title.as_deref() {
+                    let h = HSTRING::from(t);
+                    unsafe {
+                        let _ = SetWindowTextW(child_hwnd, PCWSTR(h.as_ptr()));
+                    }
+                }
+                let scale = hwnd_dpi_scale(child_hwnd, fallback_scale);
+                let (cur_w, cur_h) = client_rect_physical_size(child_hwnd).unwrap_or((640, 520));
+                let (pw, ph) = match (width, height) {
+                    (Some(w), Some(h)) => {
+                        let (cw, ch) = clamp_managed_popout_dimensions(w, h);
+                        (
+                            ((cw as f64) * scale).round().max(1.0) as i32,
+                            ((ch as f64) * scale).round().max(1.0) as i32,
+                        )
+                    }
+                    (Some(w), None) => {
+                        let (cw, _) = clamp_managed_popout_dimensions(w, 520);
+                        (((cw as f64) * scale).round().max(1.0) as i32, cur_h)
+                    }
+                    (None, Some(h)) => {
+                        let (_, ch) = clamp_managed_popout_dimensions(640, h);
+                        (cur_w, ((ch as f64) * scale).round().max(1.0) as i32)
+                    }
+                    (None, None) => (cur_w, cur_h),
+                };
+                let mut flags = SWP_NOZORDER | SWP_SHOWWINDOW | SWP_FRAMECHANGED;
+                if !focus {
+                    flags |= SWP_NOACTIVATE;
+                }
+                let (px, py) = if let (Some(lx), Some(ly)) = (x, y) {
+                    clamp_physical_position_to_virtual_screen(
+                        ((lx as f64) * scale).round() as i32,
+                        ((ly as f64) * scale).round() as i32,
+                        pw,
+                        ph,
+                    )
+                } else {
+                    flags |= SWP_NOMOVE;
+                    (0, 0)
+                };
+                unsafe {
+                    let _ = SetWindowPos(child_hwnd, None, px, py, pw, ph, flags);
+                    let _ = controller.SetIsVisible(true);
+                    let (rw, rh) = client_rect_physical_size(child_hwnd).unwrap_or((pw, ph));
+                    let _ = controller.SetBounds(RECT {
+                        left: 0,
+                        top: 0,
+                        right: rw.max(1),
+                        bottom: rh.max(1),
+                    });
+                    let _ = controller.NotifyParentWindowPositionChanged();
+                    if focus {
+                        let _ = SetForegroundWindow(child_hwnd);
+                        let _ = controller
+                            .MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
+                    }
+                }
+            }
+            PopoutWindowCommand::Hide { slot_id } => {
+                let target = {
+                    let st = self.state.borrow();
+                    st.managed_popouts
+                        .get(&slot_id)
+                        .map(|p| (p.hwnd, p.controller.clone()))
+                };
+                let Some((child_hwnd, controller)) = target else {
+                    return;
+                };
+                unsafe {
+                    let was_fg = GetForegroundWindow() == child_hwnd;
+                    let _ = controller.SetIsVisible(false);
+                    let _ = ShowWindow(child_hwnd, SW_HIDE);
+                    if was_fg {
+                        let _ = SetForegroundWindow(self.hwnd);
+                    }
+                }
+            }
+            PopoutWindowCommand::SetBounds {
+                slot_id,
+                x,
+                y,
+                width,
+                height,
+            } => {
+                let target = {
+                    let st = self.state.borrow();
+                    st.managed_popouts
+                        .get(&slot_id)
+                        .map(|p| (p.hwnd, p.controller.clone(), st.scale_factor))
+                };
+                let Some((child_hwnd, controller, fallback_scale)) = target else {
+                    return;
+                };
+                let scale = hwnd_dpi_scale(child_hwnd, fallback_scale);
+                let (cur_w, cur_h) = client_rect_physical_size(child_hwnd).unwrap_or((640, 520));
+                let has_size = width.is_some() || height.is_some();
+                let (pw, ph) = if has_size {
+                    let lw = width.unwrap_or(((cur_w as f64) / scale).round().max(1.0) as u32);
+                    let lh = height.unwrap_or(((cur_h as f64) / scale).round().max(1.0) as u32);
+                    let (cw, ch) = clamp_managed_popout_dimensions(lw, lh);
+                    (
+                        ((cw as f64) * scale).round().max(1.0) as i32,
+                        ((ch as f64) * scale).round().max(1.0) as i32,
+                    )
+                } else {
+                    (cur_w, cur_h)
+                };
+                let mut flags = SWP_NOZORDER | SWP_NOACTIVATE;
+                if !has_size {
+                    flags |= SWP_NOSIZE;
+                }
+                let (px, py) = if let (Some(lx), Some(ly)) = (x, y) {
+                    clamp_physical_position_to_virtual_screen(
+                        ((lx as f64) * scale).round() as i32,
+                        ((ly as f64) * scale).round() as i32,
+                        pw,
+                        ph,
+                    )
+                } else {
+                    flags |= SWP_NOMOVE;
+                    (0, 0)
+                };
+                unsafe {
+                    let _ = SetWindowPos(child_hwnd, None, px, py, pw, ph, flags);
+                    if has_size {
+                        let (rw, rh) = client_rect_physical_size(child_hwnd).unwrap_or((pw, ph));
+                        let _ = controller.SetBounds(RECT {
+                            left: 0,
+                            top: 0,
+                            right: rw.max(1),
+                            bottom: rh.max(1),
+                        });
+                    }
+                    let _ = controller.NotifyParentWindowPositionChanged();
+                }
+            }
+            PopoutWindowCommand::SetTitle { slot_id, title } => {
+                let child_hwnd = self
+                    .state
+                    .borrow()
+                    .managed_popouts
+                    .get(&slot_id)
+                    .map(|p| p.hwnd);
+                if let Some(hwnd) = child_hwnd {
+                    let h = HSTRING::from(title.as_str());
+                    unsafe {
+                        let _ = SetWindowTextW(hwnd, PCWSTR(h.as_ptr()));
+                    }
+                }
+            }
+            PopoutWindowCommand::Focus { slot_id } => {
+                let target = {
+                    let st = self.state.borrow();
+                    st.managed_popouts
+                        .get(&slot_id)
+                        .map(|p| (p.hwnd, p.controller.clone()))
+                };
+                if let Some((hwnd, controller)) = target {
+                    unsafe {
+                        let _ = ShowWindow(hwnd, SW_SHOW);
+                        let _ = SetForegroundWindow(hwnd);
+                        let _ = controller
+                            .MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
+                    }
+                }
+            }
+            PopoutWindowCommand::StartDrag { slot_id } => {
+                let child_hwnd = self
+                    .state
+                    .borrow()
+                    .managed_popouts
+                    .get(&slot_id)
+                    .map(|p| p.hwnd);
+                if let Some(hwnd) = child_hwnd {
+                    start_owned_popout_syscommand(hwnd, SC_MOVE | HTCAPTION);
+                }
+            }
+            PopoutWindowCommand::StartResize { slot_id, edge } => {
+                let child_hwnd = self
+                    .state
+                    .borrow()
+                    .managed_popouts
+                    .get(&slot_id)
+                    .map(|p| p.hwnd);
+                if let Some(hwnd) = child_hwnd {
+                    start_owned_popout_syscommand(hwnd, SC_SIZE | edge.to_win32_wmsz());
+                }
+            }
+            PopoutWindowCommand::Close { slot_id } => {
+                let removed = {
+                    let mut st = self.state.borrow_mut();
+                    let entry = st.managed_popouts.remove(&slot_id);
+                    if let Some(ref p) = entry {
+                        st.hwnd_to_slot.remove(&(p.hwnd.0 as isize));
+                    }
+                    entry
+                };
+                if let Some(mut p) = removed {
+                    p.destroying = true;
+                    destroy_owned_popout_window(p.hwnd, Some(p.controller));
+                }
+            }
+            PopoutWindowCommand::CloseAll => {
+                let (managed, prewarmed) = {
+                    let mut st = self.state.borrow_mut();
+                    st.hwnd_to_slot.clear();
+                    let managed: Vec<ManagedPopoutWindow> =
+                        st.managed_popouts.drain().map(|(_, v)| v).collect();
+                    let prewarmed: Vec<PrewarmedPopout> = st.prewarmed_popouts.drain(..).collect();
+                    (managed, prewarmed)
+                };
+                for mut p in managed {
+                    p.destroying = true;
+                    destroy_owned_popout_window(p.hwnd, Some(p.controller));
+                }
+                for p in prewarmed {
+                    destroy_owned_popout_window(p.hwnd, Some(p.controller));
+                }
+            }
+        }
+    }
 }
 
 impl Drop for WindowsDCompHost {
@@ -1464,19 +1779,29 @@ impl Drop for WindowsDCompHost {
         // Hide the parent HWND BEFORE closing the WebView2 controller so tearing down the
         // DirectComposition visual never flashes the raw Win32 background before DestroyWindow.
         hide_hwnd_before_close(self.hwnd);
-        let (comp, controller, webview, env) = {
+        let (comp, controller, webview, env, managed_popouts, prewarmed_popouts) = {
             let mut st = self.state.borrow_mut();
             // Invalidate any in-flight async environment/controller creation callbacks so they
             // cannot attach a WebView2 controller to `self.hwnd` after fallback to egui.
             st.init_generation = st.init_generation.wrapping_add(1);
             st.ready = false;
+            st.hwnd_to_slot.clear();
             (
                 st.comp_controller.take(),
                 st.controller.take(),
                 st.webview.take(),
                 st.env.take(),
+                st.managed_popouts.drain().map(|(_, v)| v).collect::<Vec<_>>(),
+                st.prewarmed_popouts.drain(..).collect::<Vec<_>>(),
             )
         };
+        for mut p in managed_popouts {
+            p.destroying = true;
+            destroy_owned_popout_window(p.hwnd, Some(p.controller));
+        }
+        for p in prewarmed_popouts {
+            destroy_owned_popout_window(p.hwnd, Some(p.controller));
+        }
         if let Some(comp) = comp {
             unsafe {
                 let _ = comp.SetRootVisualTarget(None::<&IUnknown>);
@@ -2004,9 +2329,11 @@ fn finish_composition_setup(
         }
     }
 
-    // 3. Allow ONLY user-initiated same-origin loopback or `about:blank` pop-out windows
-    //    (used to detach floating TGUI/browse windows onto a second monitor); block all
-    //    external, cross-port, or script-initiated popup requests.
+    // 3. Managed standalone owned pop-out windows (`about:blank?dmrun_slot=...&token=...`)
+    //    authenticated with the per-process loopback bridge token (allowed without user gesture
+    //    so BYOND-style game panels open directly in owned OS windows via the pre-warmed pool),
+    //    plus legacy user-initiated `about:blank` / same-origin pop-outs; all external, cross-port,
+    //    or unauthenticated script-initiated popups are strictly blocked.
     let state_new_win = Rc::clone(state);
     let new_win_handler = NewWindowRequestedEventHandler::create(Box::new(move |_, args| {
         let Some(a) = args else {
@@ -2021,9 +2348,14 @@ fn finish_composition_setup(
         let mut raw_user_initiated = BOOL(0);
         let user_initiated = unsafe { a.IsUserInitiated(&mut raw_user_initiated) }.is_ok()
             && raw_user_initiated.as_bool();
-        let allowed_origin = state_new_win.borrow().allowed_origin.clone();
-        if user_initiated && super::is_allowed_popout_uri(&uri, allowed_origin.as_deref()) {
-            tracing::info!("Allowed native WebView2 pop-out window: {uri}");
+        let (allowed_origin, bridge_token) = {
+            let st = state_new_win.borrow();
+            (st.allowed_origin.clone(), st.bridge_token.clone())
+        };
+        if let Some(spec) = parse_managed_popout_slot(&uri, bridge_token.as_deref()) {
+            handle_managed_new_window_request(&state_new_win, &a, spec);
+        } else if user_initiated && super::is_allowed_popout_uri(&uri, allowed_origin.as_deref()) {
+            tracing::info!("Allowed user-initiated native WebView2 pop-out window: {uri}");
             let _ = unsafe { a.SetHandled(false) };
         } else {
             tracing::warn!(
@@ -2425,18 +2757,764 @@ fn finish_composition_setup(
             .map_err(|e| format!("IDCompositionDevice::Commit(wv2) failed: {e}"))?;
     }
 
-    let mut st = state.borrow_mut();
-    st.width = applied_w;
-    st.height = applied_h;
-    st.comp_controller = Some(comp);
-    st.controller = Some(controller);
-    st.webview = Some(webview);
-    st.ready = true;
-    st.suspend_requested = false;
-    st.recovering = false;
-    st.input_suppressed_until = None;
-    st.events.push_back(NativeWebViewEvent::Ready);
+    let should_prewarm = {
+        let mut st = state.borrow_mut();
+        st.width = applied_w;
+        st.height = applied_h;
+        st.comp_controller = Some(comp);
+        st.controller = Some(controller);
+        st.webview = Some(webview);
+        st.ready = true;
+        st.suspend_requested = false;
+        st.recovering = false;
+        st.input_suppressed_until = None;
+        st.events.push_back(NativeWebViewEvent::Ready);
+        st.is_game_overlay
+    };
+    if should_prewarm {
+        ensure_prewarmed_popout(state);
+    }
     Ok(())
+}
+
+const OWNED_POPOUT_CLASS_NAME: &str = "DMRunOwnedPopoutWindow";
+
+fn current_module_hinstance() -> HINSTANCE {
+    unsafe { HINSTANCE(GetModuleHandleW(std::ptr::null())) }
+}
+
+fn hwnd_dpi_scale(hwnd: HWND, fallback: f64) -> f64 {
+    let dpi = unsafe { GetDpiForWindow(hwnd) };
+    if dpi >= 48 {
+        (dpi as f64) / 96.0
+    } else {
+        fallback.max(0.5)
+    }
+}
+
+fn clamp_physical_position_to_virtual_screen(x: i32, y: i32, w: i32, h: i32) -> (i32, i32) {
+    unsafe {
+        let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+        let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+        if vw <= 0 || vh <= 0 {
+            return (x, y);
+        }
+        let max_x = (vx + vw - w.min(vw)).max(vx);
+        let max_y = (vy + vh - h.min(vh)).max(vy);
+        (x.clamp(vx, max_x), y.clamp(vy, max_y))
+    }
+}
+
+fn start_owned_popout_syscommand(hwnd: HWND, syscommand: u32) -> bool {
+    unsafe {
+        let primary_vk = if GetSystemMetrics(SM_SWAPBUTTON) != 0 {
+            VK_RBUTTON
+        } else {
+            VK_LBUTTON
+        };
+        if GetAsyncKeyState(i32::from(primary_vk.0)) >= 0 {
+            return false;
+        }
+        let _ = ReleaseCapture();
+        PostMessageW(
+            Some(hwnd),
+            WM_SYSCOMMAND,
+            WPARAM(syscommand as usize),
+            LPARAM(0),
+        )
+        .is_ok()
+    }
+}
+
+fn apply_owned_popout_dwm_chrome(hwnd: HWND) {
+    unsafe {
+        let dark = BOOL(1);
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            std::ptr::from_ref(&dark).cast(),
+            std::mem::size_of::<BOOL>() as u32,
+        );
+        let corner = DWMWCP_ROUND;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            std::ptr::from_ref(&corner).cast(),
+            std::mem::size_of_val(&corner) as u32,
+        );
+        // Matches warm slate `--line` `#2c313f` (`COLORREF 0x00BBGGRR`).
+        let border_color: u32 = 0x003F_312C;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_BORDER_COLOR,
+            std::ptr::from_ref(&border_color).cast(),
+            std::mem::size_of::<u32>() as u32,
+        );
+        let margins = MARGINS {
+            cxLeftWidth: 0,
+            cxRightWidth: 0,
+            cyTopHeight: 0,
+            cyBottomHeight: 1,
+        };
+        let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
+    }
+}
+
+fn ensure_owned_popout_class_registered() -> Result<(), String> {
+    static REGISTERED: OnceLock<Result<(), String>> = OnceLock::new();
+    REGISTERED
+        .get_or_init(|| {
+            let class_h = HSTRING::from(OWNED_POPOUT_CLASS_NAME);
+            let wc = WNDCLASSEXW {
+                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                lpfnWndProc: Some(owned_popout_wnd_proc),
+                hInstance: current_module_hinstance(),
+                hCursor: unsafe { LoadCursorW(None, IDC_ARROW).unwrap_or_default() },
+                hbrBackground: HBRUSH(dark_window_background_brush() as *mut c_void),
+                lpszClassName: PCWSTR(class_h.as_ptr()),
+                ..Default::default()
+            };
+            let atom = unsafe { RegisterClassExW(&wc) };
+            if atom == 0 {
+                Err("RegisterClassExW(DMRunOwnedPopoutWindow) failed".to_string())
+            } else {
+                Ok(())
+            }
+        })
+        .clone()
+}
+
+unsafe extern "system" fn owned_popout_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_NCCALCSIZE => {
+            if wparam.0 != 0 {
+                // Remove Win32 non-client caption/borders so TGUI's own titlebar sits flush
+                // while DWM still renders Win11 rounded corners, 1px dark border, and shadow.
+                return LRESULT(0);
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        WM_GETMINMAXINFO => {
+            if lparam.0 != 0 {
+                let mmi = unsafe { &mut *(lparam.0 as *mut MINMAXINFO) };
+                let scale = hwnd_dpi_scale(hwnd, 1.0);
+                mmi.ptMinTrackSize.x = ((MIN_MANAGED_POPOUT_WIDTH as f64) * scale).round() as i32;
+                mmi.ptMinTrackSize.y = ((MIN_MANAGED_POPOUT_HEIGHT as f64) * scale).round() as i32;
+            }
+            LRESULT(0)
+        }
+        WM_SIZE => {
+            let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const PopoutWndUserData;
+            if !ptr.is_null() {
+                let data = unsafe { &*ptr };
+                if let Some(state_rc) = data.state.upgrade() {
+                    let ctrl = state_rc.try_borrow().ok().and_then(|st| {
+                        st.hwnd_to_slot
+                            .get(&data.hwnd_key)
+                            .and_then(|slot| st.managed_popouts.get(slot))
+                            .map(|p| p.controller.clone())
+                    });
+                    if let Some(ctrl) = ctrl {
+                        if let Some((w, h)) = client_rect_physical_size(hwnd) {
+                            unsafe {
+                                let _ = ctrl.SetBounds(RECT {
+                                    left: 0,
+                                    top: 0,
+                                    right: w.max(1),
+                                    bottom: h.max(1),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            LRESULT(0)
+        }
+        WM_MOVE => {
+            let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const PopoutWndUserData;
+            if !ptr.is_null() {
+                let data = unsafe { &*ptr };
+                if let Some(state_rc) = data.state.upgrade() {
+                    let ctrl = state_rc.try_borrow().ok().and_then(|st| {
+                        st.hwnd_to_slot
+                            .get(&data.hwnd_key)
+                            .and_then(|slot| st.managed_popouts.get(slot))
+                            .map(|p| p.controller.clone())
+                    });
+                    if let Some(ctrl) = ctrl {
+                        unsafe {
+                            let _ = ctrl.NotifyParentWindowPositionChanged();
+                        }
+                    }
+                }
+            }
+            LRESULT(0)
+        }
+        WM_DPICHANGED => {
+            if lparam.0 != 0 {
+                let suggested = unsafe { &*(lparam.0 as *const RECT) };
+                unsafe {
+                    let _ = SetWindowPos(
+                        hwnd,
+                        None,
+                        suggested.left,
+                        suggested.top,
+                        (suggested.right - suggested.left).max(1),
+                        (suggested.bottom - suggested.top).max(1),
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                }
+            }
+            LRESULT(0)
+        }
+        WM_CLOSE => {
+            let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const PopoutWndUserData;
+            if !ptr.is_null() {
+                let data = unsafe { &*ptr };
+                if let Some(state_rc) = data.state.upgrade() {
+                    let action = state_rc.try_borrow_mut().ok().and_then(|mut st| {
+                        let slot_id = st.hwnd_to_slot.get(&data.hwnd_key)?.clone();
+                        let (destroying, ctrl, owner) = {
+                            let entry = st.managed_popouts.get(&slot_id)?;
+                            (entry.destroying, entry.controller.clone(), st.owner_hwnd)
+                        };
+                        if destroying {
+                            None
+                        } else {
+                            st.events
+                                .push_back(NativeWebViewEvent::PopoutCloseRequested { slot_id });
+                            Some((ctrl, owner))
+                        }
+                    });
+                    if let Some((ctrl, owner)) = action {
+                        unsafe {
+                            let was_fg = GetForegroundWindow() == hwnd;
+                            let _ = ctrl.SetIsVisible(false);
+                            let _ = ShowWindow(hwnd, SW_HIDE);
+                            if was_fg {
+                                let _ = SetForegroundWindow(owner);
+                            }
+                        }
+                        return LRESULT(0);
+                    }
+                }
+            }
+            unsafe {
+                let _ = DestroyWindow(hwnd);
+            }
+            LRESULT(0)
+        }
+        WM_NCDESTROY => {
+            let ptr = unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) } as *mut PopoutWndUserData;
+            if !ptr.is_null() {
+                let data = unsafe { Box::from_raw(ptr) };
+                if let Some(state_rc) = data.state.upgrade() {
+                    if let Ok(mut st) = state_rc.try_borrow_mut() {
+                        if let Some(slot_id) = st.hwnd_to_slot.remove(&data.hwnd_key) {
+                            st.managed_popouts.remove(&slot_id);
+                        }
+                        st.prewarmed_popouts
+                            .retain(|p| (p.hwnd.0 as isize) != data.hwnd_key);
+                    }
+                }
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+fn create_owned_popout_hwnd(
+    owner_hwnd: HWND,
+    state: &Rc<RefCell<AsyncWebViewState>>,
+    width_phys: i32,
+    height_phys: i32,
+    x_phys: Option<i32>,
+    y_phys: Option<i32>,
+) -> Result<HWND, String> {
+    ensure_owned_popout_class_registered()?;
+    let class_h = HSTRING::from(OWNED_POPOUT_CLASS_NAME);
+    let title_h = HSTRING::from("DMRun");
+    let (px, py) = match (x_phys, y_phys) {
+        (Some(x), Some(y)) => clamp_physical_position_to_virtual_screen(x, y, width_phys, height_phys),
+        _ => (0, 0),
+    };
+    // Passing `owner_hwnd` as `hwndParent` with `WS_POPUP` and NO `WS_EX_APPWINDOW` creates a
+    // true Win32 Owned Window: always above the game window in Z-order, hidden from taskbar,
+    // and automatically minimizes/restores alongside the game window (matching BYOND).
+    let hwnd = unsafe {
+        CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            PCWSTR(class_h.as_ptr()),
+            PCWSTR(title_h.as_ptr()),
+            WS_POPUP | WS_THICKFRAME | WS_CLIPCHILDREN,
+            px,
+            py,
+            width_phys.max(1),
+            height_phys.max(1),
+            Some(owner_hwnd),
+            None,
+            Some(current_module_hinstance()),
+            None,
+        )
+        .map_err(|e| format!("CreateWindowExW(owned popout) failed: {e}"))?
+    };
+    let userdata = Box::new(PopoutWndUserData {
+        state: Rc::downgrade(state),
+        hwnd_key: hwnd.0 as isize,
+    });
+    unsafe {
+        let _ = SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(userdata) as isize);
+    }
+    apply_owned_popout_dwm_chrome(hwnd);
+    Ok(hwnd)
+}
+
+fn destroy_owned_popout_window(hwnd: HWND, controller: Option<ICoreWebView2Controller>) {
+    hide_hwnd_before_close(hwnd);
+    if let Some(ctrl) = controller {
+        unsafe {
+            let _ = ctrl.SetIsVisible(false);
+            let _ = ctrl.Close();
+        }
+        drop(ctrl);
+    }
+    unsafe {
+        let _ = DestroyWindow(hwnd);
+    }
+}
+
+fn configure_owned_popout_webview(
+    child_hwnd: HWND,
+    controller: &ICoreWebView2Controller,
+    webview: &ICoreWebView2,
+    state: &Rc<RefCell<AsyncWebViewState>>,
+    enable_devtools: bool,
+) {
+    unsafe {
+        if let Ok(ctrl2) = controller.cast::<ICoreWebView2Controller2>() {
+            let _ = ctrl2.SetDefaultBackgroundColor(COREWEBVIEW2_COLOR {
+                A: 255,
+                R: 24,
+                G: 24,
+                B: 24,
+            });
+        }
+        if let Ok(settings) = webview.Settings() {
+            let _ = settings.SetAreDevToolsEnabled(enable_devtools);
+            let _ = settings.SetAreDefaultContextMenusEnabled(true);
+            let _ = settings.SetIsStatusBarEnabled(false);
+            let _ = settings.SetIsZoomControlEnabled(false);
+            let _ = settings.SetIsBuiltInErrorPageEnabled(false);
+            if let Ok(s3) = settings.cast::<ICoreWebView2Settings3>() {
+                let _ = s3.SetAreBrowserAcceleratorKeysEnabled(false);
+            }
+            if let Ok(s4) = settings.cast::<ICoreWebView2Settings4>() {
+                let _ = s4.SetIsPasswordAutosaveEnabled(false);
+                let _ = s4.SetIsGeneralAutofillEnabled(false);
+            }
+            if let Ok(s5) = settings.cast::<ICoreWebView2Settings5>() {
+                let _ = s5.SetIsPinchZoomEnabled(false);
+            }
+            if let Ok(s6) = settings.cast::<ICoreWebView2Settings6>() {
+                let _ = s6.SetIsSwipeNavigationEnabled(false);
+            }
+            if let Ok(s7) = settings.cast::<ICoreWebView2Settings7>() {
+                let _ = s7.SetHiddenPdfToolbarItems(COREWEBVIEW2_PDF_TOOLBAR_ITEMS(0x1FFF));
+            }
+            if let Ok(s8) = settings.cast::<ICoreWebView2Settings8>() {
+                let _ = s8.SetIsReputationCheckingRequired(false);
+            }
+        }
+        if let Ok(ctrl4) = controller.cast::<ICoreWebView2Controller4>() {
+            let _ = ctrl4.SetAllowExternalDrop(false);
+        }
+    }
+
+    // Block browser hardware keys while delivering DOM keys; allow DevTools shortcut when enabled.
+    let wv_accel = webview.clone();
+    let accel_handler = AcceleratorKeyPressedEventHandler::create(Box::new(move |_, args| {
+        let Some(args) = args else {
+            return Ok(());
+        };
+        unsafe {
+            if let Ok(args2) = args.cast::<ICoreWebView2AcceleratorKeyPressedEventArgs2>() {
+                let _ = args2.SetIsBrowserAcceleratorKeyEnabled(false);
+            }
+            let mut vk = 0u32;
+            let _ = args.VirtualKey(&mut vk);
+            if is_browser_hardware_vk(vk) {
+                let _ = args.SetHandled(true);
+                return Ok(());
+            }
+            if enable_devtools && vk == 0x49 {
+                let mut kind = COREWEBVIEW2_KEY_EVENT_KIND_KEY_UP;
+                let _ = args.KeyEventKind(&mut kind);
+                if kind == COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN {
+                    let ctrl = GetKeyState(i32::from(VK_CONTROL.0)) < 0;
+                    let shift = GetKeyState(i32::from(VK_SHIFT.0)) < 0;
+                    let alt = GetKeyState(i32::from(VK_MENU.0)) < 0;
+                    if ctrl && shift && !alt {
+                        let _ = wv_accel.OpenDevToolsWindow();
+                        let _ = args.SetHandled(true);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }));
+    let mut accel_token = 0i64;
+    unsafe {
+        let _ = controller.add_AcceleratorKeyPressed(&accel_handler, &mut accel_token);
+    }
+
+    // Enforce same top-level navigation restriction on owned popouts.
+    let state_nav = Rc::clone(state);
+    let nav_handler = NavigationStartingEventHandler::create(Box::new(move |_, args| {
+        let Some(args) = args else {
+            return Ok(());
+        };
+        let mut raw_uri = PWSTR::null();
+        let uri = if unsafe { args.Uri(&mut raw_uri) }.is_ok() {
+            take_pwstr(raw_uri)
+        } else {
+            String::new()
+        };
+        let allowed_origin = state_nav.borrow().allowed_origin.clone();
+        if !is_allowed_navigation_uri(&uri, allowed_origin.as_deref()) {
+            tracing::warn!("Blocked external navigation inside owned WebView2 popout: {uri}");
+            let _ = unsafe { args.SetCancel(true) };
+        }
+        Ok(())
+    }));
+    let mut nav_token = 0i64;
+    unsafe {
+        let _ = webview.add_NavigationStarting(&nav_handler, &mut nav_token);
+    }
+
+    // Block nested popups initiated from inside child game windows.
+    let block_nested = NewWindowRequestedEventHandler::create(Box::new(move |_, args| {
+        if let Some(a) = args {
+            let _ = unsafe { a.SetHandled(true) };
+        }
+        Ok(())
+    }));
+    let mut nested_token = 0i64;
+    unsafe {
+        let _ = webview.add_NewWindowRequested(&block_nested, &mut nested_token);
+    }
+
+    // Tear down owned HWND when the host JS explicitly calls `popup.close()`.
+    let state_close = Rc::clone(state);
+    let hwnd_key = child_hwnd.0 as isize;
+    let close_handler = WindowCloseRequestedEventHandler::create(Box::new(move |_, _| {
+        let removed = {
+            let mut st = state_close.borrow_mut();
+            st.hwnd_to_slot
+                .remove(&hwnd_key)
+                .and_then(|slot| st.managed_popouts.remove(&slot))
+        };
+        if let Some(mut p) = removed {
+            p.destroying = true;
+            destroy_owned_popout_window(p.hwnd, Some(p.controller));
+        }
+        Ok(())
+    }));
+    let mut close_token = 0i64;
+    unsafe {
+        let _ = webview.add_WindowCloseRequested(&close_handler, &mut close_token);
+    }
+}
+
+/// Maintain 1 hot pre-warmed owned `HWND + ICoreWebView2Controller` in the background so
+/// `NewWindowRequested` can bind `args.SetNewWindow()` synchronously with zero deferral stall.
+fn ensure_prewarmed_popout(state: &Rc<RefCell<AsyncWebViewState>>) {
+    let (env, owner_hwnd, scale, enable_devtools, expected_gen) = {
+        let mut st = state.borrow_mut();
+        if !st.ready || !st.is_game_overlay || st.prewarmed_popouts.len() + st.prewarm_in_flight >= 1
+        {
+            return;
+        }
+        let Some(env) = st.env.clone() else {
+            return;
+        };
+        st.prewarm_in_flight += 1;
+        (
+            env,
+            st.owner_hwnd,
+            st.scale_factor,
+            st.enable_devtools,
+            st.init_generation,
+        )
+    };
+    let pw = (640.0 * scale).round().max(240.0) as i32;
+    let ph = (520.0 * scale).round().max(160.0) as i32;
+    let child_hwnd = match create_owned_popout_hwnd(owner_hwnd, state, pw, ph, None, None) {
+        Ok(h) => h,
+        Err(err) => {
+            tracing::warn!("Failed to pre-warm owned popout HWND: {err}");
+            state.borrow_mut().prewarm_in_flight =
+                state.borrow().prewarm_in_flight.saturating_sub(1);
+            return;
+        }
+    };
+    let state_cb = Rc::clone(state);
+    let handler = CreateCoreWebView2ControllerCompletedHandler::create(Box::new(
+        move |hr, ctrl_opt| {
+            {
+                let mut st = state_cb.borrow_mut();
+                st.prewarm_in_flight = st.prewarm_in_flight.saturating_sub(1);
+                if st.init_generation != expected_gen || !st.ready {
+                    drop(st);
+                    destroy_owned_popout_window(child_hwnd, ctrl_opt);
+                    return Ok(());
+                }
+            }
+            if hr.is_err() {
+                destroy_owned_popout_window(child_hwnd, ctrl_opt);
+                return Ok(());
+            }
+            let Some(controller) = ctrl_opt else {
+                destroy_owned_popout_window(child_hwnd, None);
+                return Ok(());
+            };
+            let webview = match unsafe { controller.CoreWebView2() } {
+                Ok(wv) => wv,
+                Err(_) => {
+                    destroy_owned_popout_window(child_hwnd, Some(controller));
+                    return Ok(());
+                }
+            };
+            configure_owned_popout_webview(
+                child_hwnd,
+                &controller,
+                &webview,
+                &state_cb,
+                enable_devtools,
+            );
+            unsafe {
+                let _ = controller.SetIsVisible(false);
+                if let Some((cw, ch)) = client_rect_physical_size(child_hwnd) {
+                    let _ = controller.SetBounds(RECT {
+                        left: 0,
+                        top: 0,
+                        right: cw.max(1),
+                        bottom: ch.max(1),
+                    });
+                }
+            }
+            state_cb.borrow_mut().prewarmed_popouts.push_back(PrewarmedPopout {
+                hwnd: child_hwnd,
+                controller,
+                webview,
+            });
+            tracing::debug!("Pre-warmed owned WebView2 popout controller ready");
+            Ok(())
+        },
+    ));
+    if let Err(err) = unsafe { env.CreateCoreWebView2Controller(child_hwnd, &handler) } {
+        tracing::warn!("CreateCoreWebView2Controller(prewarm) failed: {err}");
+        state.borrow_mut().prewarm_in_flight = state.borrow().prewarm_in_flight.saturating_sub(1);
+        destroy_owned_popout_window(child_hwnd, None);
+    }
+}
+
+fn attach_managed_popout_window(
+    state: &Rc<RefCell<AsyncWebViewState>>,
+    spec: &ManagedPopoutSpec,
+    child_hwnd: HWND,
+    controller: ICoreWebView2Controller,
+    webview: ICoreWebView2,
+    args: &ICoreWebView2NewWindowRequestedEventArgs,
+) {
+    let fallback_scale = state.borrow().scale_factor;
+    let scale = hwnd_dpi_scale(child_hwnd, fallback_scale);
+    let pw = ((spec.width as f64) * scale).round().max(1.0) as i32;
+    let ph = ((spec.height as f64) * scale).round().max(1.0) as i32;
+    let mut flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED;
+    let (px, py) = match (spec.x, spec.y) {
+        (Some(lx), Some(ly)) => clamp_physical_position_to_virtual_screen(
+            ((lx as f64) * scale).round() as i32,
+            ((ly as f64) * scale).round() as i32,
+            pw,
+            ph,
+        ),
+        _ => {
+            flags |= SWP_NOMOVE;
+            (0, 0)
+        }
+    };
+    if !spec.hidden {
+        flags |= SWP_SHOWWINDOW;
+    }
+
+    // Replace any stale slot sharing the same `slot_id`.
+    let replaced = {
+        let mut st = state.borrow_mut();
+        let old = st.managed_popouts.remove(&spec.slot_id);
+        if let Some(ref o) = old {
+            st.hwnd_to_slot.remove(&(o.hwnd.0 as isize));
+        }
+        st.hwnd_to_slot
+            .insert(child_hwnd.0 as isize, spec.slot_id.clone());
+        st.managed_popouts.insert(
+            spec.slot_id.clone(),
+            ManagedPopoutWindow {
+                slot_id: spec.slot_id.clone(),
+                hwnd: child_hwnd,
+                controller: controller.clone(),
+                webview: webview.clone(),
+                destroying: false,
+            },
+        );
+        old
+    };
+    if let Some(mut old) = replaced {
+        old.destroying = true;
+        destroy_owned_popout_window(old.hwnd, Some(old.controller));
+    }
+
+    unsafe {
+        let _ = SetWindowPos(child_hwnd, None, px, py, pw, ph, flags);
+        let (rw, rh) = client_rect_physical_size(child_hwnd).unwrap_or((pw, ph));
+        let _ = controller.SetBounds(RECT {
+            left: 0,
+            top: 0,
+            right: rw.max(1),
+            bottom: rh.max(1),
+        });
+        let _ = controller.SetIsVisible(!spec.hidden);
+        if !spec.hidden {
+            let _ = ShowWindow(child_hwnd, SW_SHOWNOACTIVATE);
+        }
+        let _ = args.SetNewWindow(&webview);
+        let _ = args.SetHandled(true);
+    }
+}
+
+fn handle_managed_new_window_request(
+    state: &Rc<RefCell<AsyncWebViewState>>,
+    args: &ICoreWebView2NewWindowRequestedEventArgs,
+    spec: ManagedPopoutSpec,
+) {
+    // Fast path: bind an already-created pre-warmed owned controller synchronously (zero stall!).
+    let prewarmed = state.borrow_mut().prewarmed_popouts.pop_front();
+    if let Some(hot) = prewarmed {
+        tracing::info!(
+            "Bound pre-warmed owned WebView2 window for slot={} (hidden={})",
+            spec.slot_id,
+            spec.hidden
+        );
+        attach_managed_popout_window(state, &spec, hot.hwnd, hot.controller, hot.webview, args);
+        ensure_prewarmed_popout(state);
+        return;
+    }
+
+    // Fallback path: create a fresh owned controller via WebView2 Deferral.
+    let (env, owner_hwnd, scale, enable_devtools, expected_gen) = {
+        let st = state.borrow();
+        let Some(env) = st.env.clone() else {
+            let _ = unsafe { args.SetHandled(true) };
+            return;
+        };
+        (
+            env,
+            st.owner_hwnd,
+            st.scale_factor,
+            st.enable_devtools,
+            st.init_generation,
+        )
+    };
+    let deferral = match unsafe { args.GetDeferral() } {
+        Ok(d) => d,
+        Err(err) => {
+            tracing::warn!("GetDeferral() for owned popout failed: {err}");
+            let _ = unsafe { args.SetHandled(true) };
+            return;
+        }
+    };
+    let pw = ((spec.width as f64) * scale).round().max(240.0) as i32;
+    let ph = ((spec.height as f64) * scale).round().max(160.0) as i32;
+    let child_hwnd = match create_owned_popout_hwnd(owner_hwnd, state, pw, ph, None, None) {
+        Ok(h) => h,
+        Err(err) => {
+            tracing::warn!("create_owned_popout_hwnd fallback failed: {err}");
+            unsafe {
+                let _ = args.SetHandled(true);
+                let _ = deferral.Complete();
+            }
+            return;
+        }
+    };
+    let args_cloned = args.clone();
+    let state_cb = Rc::clone(state);
+    let handler = CreateCoreWebView2ControllerCompletedHandler::create(Box::new(
+        move |hr, ctrl_opt| {
+            let alive = state_cb.borrow().init_generation == expected_gen;
+            if !alive || hr.is_err() {
+                destroy_owned_popout_window(child_hwnd, ctrl_opt);
+                unsafe {
+                    let _ = args_cloned.SetHandled(true);
+                    let _ = deferral.Complete();
+                }
+                return Ok(());
+            }
+            let Some(controller) = ctrl_opt else {
+                destroy_owned_popout_window(child_hwnd, None);
+                unsafe {
+                    let _ = args_cloned.SetHandled(true);
+                    let _ = deferral.Complete();
+                }
+                return Ok(());
+            };
+            let webview = match unsafe { controller.CoreWebView2() } {
+                Ok(wv) => wv,
+                Err(_) => {
+                    destroy_owned_popout_window(child_hwnd, Some(controller));
+                    unsafe {
+                        let _ = args_cloned.SetHandled(true);
+                        let _ = deferral.Complete();
+                    }
+                    return Ok(());
+                }
+            };
+            configure_owned_popout_webview(
+                child_hwnd,
+                &controller,
+                &webview,
+                &state_cb,
+                enable_devtools,
+            );
+            attach_managed_popout_window(
+                &state_cb,
+                &spec,
+                child_hwnd,
+                controller,
+                webview,
+                &args_cloned,
+            );
+            unsafe {
+                let _ = deferral.Complete();
+            }
+            ensure_prewarmed_popout(&state_cb);
+            Ok(())
+        },
+    ));
+    if let Err(err) = unsafe { env.CreateCoreWebView2Controller(child_hwnd, &handler) } {
+        tracing::warn!("CreateCoreWebView2Controller(fallback) failed: {err}");
+        destroy_owned_popout_window(child_hwnd, None);
+        unsafe {
+            let _ = args.SetHandled(true);
+            let _ = deferral.Complete();
+        }
+    }
 }
 
 /// Pure browser hardware virtual keys (`VK_BROWSER_BACK` 0xA6 ..= `VK_BROWSER_HOME` 0xAC).

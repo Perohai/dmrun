@@ -48,6 +48,7 @@ impl DmrunApp {
             "playerName": self.config.player_name,
             "preferBinaryView": self.config.prefer_binary_view,
             "autoSaveReplayOnExit": self.config.auto_save_replay_on_exit,
+            "standaloneGameWindows": self.config.standalone_game_windows,
             "developerMode": self.config.developer_mode,
             "render": {
                 "preset": self.config.render.preset,
@@ -185,6 +186,13 @@ impl DmrunApp {
             } else if !auto_save && self.replay.recording() && self.replay.is_full_session() {
                 self.replay.record_with_mode(true, false);
             }
+        }
+        if let Some(standalone) = payload
+            .get("standaloneGameWindows")
+            .or_else(|| payload.get("standalone_game_windows"))
+            .and_then(serde_json::Value::as_bool)
+        {
+            self.config.standalone_game_windows = standalone;
         }
         if let Some(dev) = payload
             .get("developerMode")

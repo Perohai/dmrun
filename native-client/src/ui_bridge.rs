@@ -1546,6 +1546,15 @@ impl UiBridgeHandle {
         self.send_typed_json("native_settings_state", payload);
     }
 
+    /// Notify the native UI shell that the user closed a managed standalone popout OS window
+    /// (via OS close button or Alt+F4), so the shell closes the game window and returns the slot to the pool.
+    pub fn send_popout_close_requested(&self, slot_id: &str) {
+        self.send_json(&serde_json::json!({
+            "t": "native_popout_close_requested",
+            "slotId": slot_id,
+        }));
+    }
+
     /// Push 4 Hz hardware GPU / Mega-Atlas / spatial acoustics telemetry (`{"t":"native_telemetry", ...}`).
     pub fn send_telemetry(&self, payload: &Value) {
         self.send_typed_json("native_telemetry", payload);

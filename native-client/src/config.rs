@@ -430,6 +430,11 @@ pub struct AppConfig {
     /// Automatically record full-session POV replays and save a `.dmrec` archive on round end / exit.
     #[serde(default, alias = "autoSaveReplayOnExit")]
     pub auto_save_replay_on_exit: bool,
+    /// Open floating TGUI / `browse()` game panels in BYOND-style standalone owned OS windows
+    /// (always above the main game window, off the taskbar, draggable onto secondary monitors).
+    /// Enabled by default in the native client; toggling off falls back to in-page floating panels.
+    #[serde(default = "default_standalone_game_windows", alias = "standaloneGameWindows")]
+    pub standalone_game_windows: bool,
     /// Opt-in developer diagnostics mode (default OFF for normal players).
     /// Controls visibility of live acoustic DSP telemetry, audio/TGUI backend info,
     /// GPU/Mega-Atlas telemetry cards, and developer HUD metrics.
@@ -526,6 +531,10 @@ fn default_favorites() -> Vec<FavoriteServer> {
     Vec::new()
 }
 
+fn default_standalone_game_windows() -> bool {
+    true
+}
+
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
@@ -545,6 +554,7 @@ impl Default for AppConfig {
             side_pane_width: default_side_pane_width(),
             prefer_binary_view: default_prefer_binary_view(),
             auto_save_replay_on_exit: false,
+            standalone_game_windows: default_standalone_game_windows(),
             developer_mode: false,
             directory_mirrors: default_directory_mirrors(),
             federated_hubs: Vec::new(),
@@ -861,6 +871,7 @@ impl AppConfig {
             self.developer_mode = disk.developer_mode;
             self.prefer_binary_view = disk.prefer_binary_view;
             self.auto_save_replay_on_exit = disk.auto_save_replay_on_exit;
+            self.standalone_game_windows = disk.standalone_game_windows;
             self.directory_mirrors = disk.directory_mirrors;
             self.federated_hubs = disk.federated_hubs;
             self.federated_directory = disk.federated_directory;
@@ -1361,6 +1372,7 @@ mod tests {
         let legacy: AppConfig =
             serde_json::from_str(r#"{"player_name":"LegacyPlayer"}"#).expect("legacy config loads");
         assert!(legacy.prefer_binary_view);
+        assert!(legacy.standalone_game_windows);
         assert!(legacy.render.smooth_camera);
         assert!(legacy.render.drag_ghost);
         assert!(!legacy.developer_mode);
@@ -1368,13 +1380,16 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("dmrun-devmode-test-{}", std::process::id()));
         let path = dir.join("config.json");
         let mut cfg = AppConfig::default();
+        assert!(cfg.standalone_game_windows);
         cfg.developer_mode = true;
         cfg.prefer_binary_view = false;
+        cfg.standalone_game_windows = false;
         cfg.render.drag_ghost = false;
         cfg.save_to(&path).expect("save succeeds");
         let loaded = AppConfig::load_from(&path).expect("reload succeeds");
         assert!(loaded.developer_mode);
         assert!(!loaded.prefer_binary_view);
+        assert!(!loaded.standalone_game_windows);
         assert!(!loaded.render.drag_ghost);
         let _ = std::fs::remove_dir_all(&dir);
     }

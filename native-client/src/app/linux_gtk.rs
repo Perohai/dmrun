@@ -758,6 +758,11 @@ impl DmrunApp {
                             }
                             app.push_window_state();
                         }
+                        NativeWebViewEvent::PopoutCloseRequested { slot_id } => {
+                            if let Some(bridge) = app.ui_bridge.as_ref() {
+                                bridge.send_popout_close_requested(&slot_id);
+                            }
+                        }
                         NativeWebViewEvent::ProcessFailed { kind, recreated } => {
                             tracing::error!(
                                 "Linux WebKitGTK process failed (kind={kind}, recreated={recreated}); releasing held keys"
@@ -853,6 +858,9 @@ impl DmrunApp {
                 }
                 if let Some(edge) = app.pending_window_resize.take() {
                     gtk_handle.begin_resize(edge);
+                }
+                while let Some(cmd) = app.pending_popout_commands.pop_front() {
+                    gtk_handle.execute_popout_command(cmd);
                 }
                 if app.pending_window_minimize {
                     app.pending_window_minimize = false;

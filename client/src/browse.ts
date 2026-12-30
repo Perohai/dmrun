@@ -877,8 +877,32 @@ if (window.__dmrunTgui) (function () {
       }
     }
   };
+  var nativePopoutDragArmed = null;
+  function extractTguiResizeDir(el) {
+    if (!el || typeof el.className !== 'string') return '';
+    var m = el.className.match(/Window__resizeHandle__(nw|ne|sw|se|n|s|e|w)\b/i);
+    return m ? m[1].toLowerCase() : '';
+  }
   document.addEventListener('pointerdown', function (e) {
-    if (window.__dmrunPopout) return;
+    if (window.__dmrunPopout) {
+      if (!window.__dmrunNativePopout || e.button !== 0 || e.pointerType !== 'mouse') return;
+      var popTarget = e.target;
+      var resizeEl = popTarget && popTarget.closest ? popTarget.closest('[class*="Window__resizeHandle__"]') : null;
+      if (resizeEl) {
+        var dir = extractTguiResizeDir(resizeEl) || 'se';
+        e.preventDefault();
+        if (typeof e.stopImmediatePropagation === 'function') e.stopImmediatePropagation();
+        parent.postMessage({ dmrunNativePopoutResize: dir, generation: window.__dmrunDocument }, '*');
+        return;
+      }
+      var onPopDragZone = !!(popTarget && popTarget.closest && popTarget.closest('.TitleBar__dragZone'));
+      var onPopAltDrag = !!e.altKey && !!(popTarget && popTarget.closest && popTarget.closest('.Window__content'));
+      if (!onPopDragZone && !onPopAltDrag) return;
+      if (!onPopAltDrag && typeof Element === 'function' && popTarget instanceof Element &&
+          popTarget.closest('button, input, a, select, textarea, [role="button"], .TitleBar__buttons, .TitleBar__close, .TitleBar__clickable, .TitleBar__statusIcon')) return;
+      nativePopoutDragArmed = { pointerId: e.pointerId, x: e.clientX, y: e.clientY };
+      return;
+    }
     if (pointer !== null || dmrunParentDragging || e.button !== 0 || e.pointerType !== 'mouse') return;
     var target = e.target;
     var onResize = !!target.closest?.('[class*="Window__resizeHandle__"]');
@@ -906,7 +930,33 @@ if (window.__dmrunTgui) (function () {
     dmrunResizeBox = onResize ? { ...dmrunCommittedBox } : null;
     dmrunClearInFlight();
   }, true);
+  document.addEventListener('mousedown', function (e) {
+    if (!window.__dmrunNativePopout || e.button !== 0) return;
+    var t = e.target;
+    if (t && t.closest && t.closest('[class*="Window__resizeHandle__"]')) {
+      e.preventDefault();
+      if (typeof e.stopImmediatePropagation === 'function') e.stopImmediatePropagation();
+      return;
+    }
+    if (t && t.closest && t.closest('.TitleBar__dragZone') &&
+        !(typeof Element === 'function' && t instanceof Element &&
+          t.closest('button, input, a, select, textarea, [role="button"], .TitleBar__buttons, .TitleBar__close, .TitleBar__clickable, .TitleBar__statusIcon'))) {
+      // Prevent TGUI's JS drag loop from spamming winset(pos) while the OS natively drags the window.
+      if (typeof e.stopImmediatePropagation === 'function') e.stopImmediatePropagation();
+    }
+  }, true);
   document.addEventListener('pointermove', function (e) {
+    if (nativePopoutDragArmed && e.pointerId === nativePopoutDragArmed.pointerId) {
+      if (typeof e.buttons === 'number' && (e.buttons & 1) === 0) {
+        nativePopoutDragArmed = null;
+        return;
+      }
+      if (Math.hypot(e.clientX - nativePopoutDragArmed.x, e.clientY - nativePopoutDragArmed.y) >= 4) {
+        nativePopoutDragArmed = null;
+        parent.postMessage({ dmrunNativePopoutDrag: true, generation: window.__dmrunDocument }, '*');
+      }
+      return;
+    }
     if (pointer !== e.pointerId) return;
     if (dmrunParentDragging || dragRequested) {
       if (sawButtons && typeof e.buttons === 'number' && (e.buttons & 1) === 0) {
@@ -963,6 +1013,9 @@ if (window.__dmrunTgui) (function () {
     }
   }, true);
   function finished(e) {
+    if (nativePopoutDragArmed && (e.type === 'blur' || e.type === 'pointercancel' || e.pointerId === undefined || e.pointerId === nativePopoutDragArmed.pointerId)) {
+      nativePopoutDragArmed = null;
+    }
     if (dmrunParentDragging) {
       if (e.type === 'pointerup' && (e.pointerId === undefined || e.pointerId === pointer)) {
         var cancelPayload = { notify: true };
@@ -2775,7 +2828,7 @@ export function extractExternalRedirect(html: string): { url: string; title?: st
 
 /** Make a browse() document load inside our sandboxed iframe. */
 export function prepareDocument(
-  html: string, w?: Win, generation = 0, cacheScope = '', geometry?: ReturnType<typeof windowBox>, browserIds?: string[], tooltipCss?: string, popout = false,
+  html: string, w?: Win, generation = 0, cacheScope = '', geometry?: ReturnType<typeof windowBox>, browserIds?: string[], tooltipCss?: string, popout = false, nativePopout = false,
 ): string {
   html = stripLeadingMacroComment(html);
   // Relative URLs (browse_rsc'd assets) resolve against the server's cache.
@@ -2789,6 +2842,7 @@ window.__dmrunTgui=${!!w.selfManaged};
 window.__dmrunOverlay=${!!w.overlay};
 window.__dmrunUtility=${!!w.utility};
 window.__dmrunPopout=${!!popout};
+window.__dmrunNativePopout=${!!(popout && nativePopout)};
 window.__dmrunBrowserIds=${ids};
 window.__dmrunDockedChat=${w.docked === 'chat'};
 </script>` : '';

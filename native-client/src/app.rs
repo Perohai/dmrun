@@ -7,10 +7,10 @@ use crate::config::{
 };
 use crate::native_webview::{
     NativeWebViewBackend, NativeWebViewConfig, NativeWebViewEvent, NativeWebViewHost,
-    WebViewModifierKeys, WebViewMouseButton, WebViewMouseEventKind, WindowResizeEdge,
-    apply_frameless_chrome, apply_fullscreen_chrome, default_user_data_dir, hit_test_resize_edge,
-    prepare_window_for_fullscreen, scroll_delta_to_wheel_units, start_native_window_drag,
-    system_cursor_id_to_winit,
+    PopoutWindowCommand, WebViewModifierKeys, WebViewMouseButton, WebViewMouseEventKind,
+    WindowResizeEdge, apply_frameless_chrome, apply_fullscreen_chrome, default_user_data_dir,
+    hit_test_resize_edge, prepare_window_for_fullscreen, scroll_delta_to_wheel_units,
+    start_native_window_drag, system_cursor_id_to_winit,
 };
 use crate::protocol::desktop_sso::DesktopSsoListener;
 use crate::protocol::http::{
@@ -1951,6 +1951,7 @@ pub struct DmrunApp {
     pending_fullscreen_toggle: bool,
     pending_window_drag: bool,
     pending_window_resize: Option<WindowResizeEdge>,
+    pending_popout_commands: VecDeque<PopoutWindowCommand>,
     pending_window_minimize: bool,
     pending_window_toggle_maximize: bool,
     pending_vsync_reconfigure: bool,
@@ -2264,6 +2265,7 @@ impl DmrunApp {
             pending_fullscreen_toggle: false,
             pending_window_drag: false,
             pending_window_resize: None,
+            pending_popout_commands: VecDeque::new(),
             pending_window_minimize: false,
             pending_window_toggle_maximize: false,
             pending_vsync_reconfigure: false,
@@ -5137,6 +5139,8 @@ impl DmrunApp {
         self.active_endpoint = None;
         self.warm_rejoin = None;
         self.assets.detach();
+        self.pending_popout_commands
+            .push_back(PopoutWindowCommand::CloseAll);
         self.reset_round_state();
         self.workspace.set_http_origin(None);
         self.workspace.set_cache_scope(None);
@@ -5549,7 +5553,7 @@ impl DmrunApp {
             if let Some(fg) = state
                 .native_webview
                 .as_ref()
-                .and_then(|h| h.is_parent_window_foreground())
+                .and_then(|h| h.is_app_window_foreground())
             {
                 self.window_focused = fg;
                 self.audio.set_window_focused(fg, &self.config.audio);
@@ -6276,6 +6280,19 @@ impl DmrunApp {
         let _ = start_native_window_drag(&state.window);
     }
 
+    /// Execute any queued lifecycle, geometry, or drag/resize commands targeting managed
+    /// standalone owned game windows (`PopoutWindowCommand`).
+    fn flush_pending_popout_commands(&mut self, state: &mut GpuSurfaceState) {
+        if self.pending_popout_commands.is_empty() {
+            return;
+        }
+        if let Some(host) = state.native_webview.as_mut() {
+            while let Some(cmd) = self.pending_popout_commands.pop_front() {
+                host.execute_popout_command(cmd);
+            }
+        }
+    }
+
     fn flush_compositor_updates(
         &mut self,
         compositor: &mut WgpuCompositor,
@@ -6962,6 +6979,21 @@ impl DmrunApp {
                             .and_then(serde_json::Value::as_str)
                         {
                             self.pending_window_resize = WindowResizeEdge::from_dir_str(dir);
+                        }
+                    }
+                    "popout_window_show"
+                    | "popout_window_hide"
+                    | "popout_window_bounds"
+                    | "popout_window_title"
+                    | "popout_window_focus"
+                    | "popout_window_drag"
+                    | "popout_window_resize"
+                    | "popout_window_close"
+                    | "popout_window_close_all" => {
+                        if let Some(cmd) =
+                            PopoutWindowCommand::from_action_payload(&action, &payload)
+                        {
+                            self.pending_popout_commands.push_back(cmd);
                         }
                     }
                     "window_minimize" => {
@@ -7793,6 +7825,11 @@ impl DmrunApp {
                         self.audio.set_window_focused(focused, &self.config.audio);
                         window_state_dirty = true;
                     }
+                    NativeWebViewEvent::PopoutCloseRequested { slot_id } => {
+                        if let Some(bridge) = self.ui_bridge.as_ref() {
+                            bridge.send_popout_close_requested(&slot_id);
+                        }
+                    }
                     NativeWebViewEvent::ProcessFailed { kind, recreated } => {
                         tracing::error!(
                             "Native WebView process failed (kind={kind}, recreated={recreated}); releasing held keys and scheduling re-hydration"
@@ -7954,6 +7991,7 @@ impl DmrunApp {
         );
 
         self.execute_pending_window_drag(state);
+        self.flush_pending_popout_commands(state);
         if let Some(edge) = self.pending_window_resize.take() {
             self.pointer_mods.left_button = false;
             if let Some(host) = state.native_webview.as_mut() {
@@ -8267,7 +8305,7 @@ impl DmrunApp {
         if let Some(os_fg) = state
             .native_webview
             .as_ref()
-            .and_then(|h| h.is_parent_window_foreground())
+            .and_then(|h| h.is_app_window_foreground())
         {
             if os_fg != self.window_focused {
                 self.window_focused = os_fg;
@@ -9772,8 +9810,10 @@ impl ApplicationHandler<AppWakeup> for DmrunApp {
                     // Windows) so idle/frame-paced windows never wait for the next frame tick
                     // and miss the live LMB hold.
                     self.execute_pending_window_drag(&mut state);
+                    self.flush_pending_popout_commands(&mut state);
                     if self.pending_window_drag
                         || self.pending_window_resize.is_some()
+                        || !self.pending_popout_commands.is_empty()
                         || self.pending_window_minimize
                         || self.pending_window_toggle_maximize
                         || self.pending_fullscreen_toggle
@@ -10417,7 +10457,7 @@ impl ApplicationHandler<AppWakeup> for DmrunApp {
                     .gpu_state
                     .as_ref()
                     .and_then(|s| s.native_webview.as_ref())
-                    .and_then(|h| h.is_parent_window_foreground());
+                    .and_then(|h| h.is_app_window_foreground());
                 let effective_focused = resolve_effective_window_focus(focused, os_fg);
                 let focus_changed = effective_focused != self.window_focused;
                 self.window_focused = effective_focused;
@@ -16296,6 +16336,7 @@ mod tests {
         }
     }
 
+
     #[test]
     fn stage_pointer_suppresses_hover_while_actively_dragging() {
         let mut app = DmrunApp::new(LaunchOptions {
@@ -16652,6 +16693,7 @@ mod tests {
         }
     }
 
+
     #[test]
     fn launcher_idle_interval_parks_at_250ms_focused_and_500ms_background() {
         assert_eq!(
@@ -16926,6 +16968,86 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(25)).await;
             app.drain_ui_bridge_events(None, 30.0, 0.03, 0.3);
             assert!(!app.pending_window_drag);
+
+            let _ = ws.close(None).await;
+        });
+        if let Some(bridge) = app.ui_bridge.take() {
+            bridge.shutdown();
+        }
+    }
+
+    #[test]
+    fn standalone_game_windows_setting_and_popout_commands_route_over_ui_bridge() {
+        use futures_util::SinkExt;
+        use tokio_tungstenite::tungstenite::Message;
+
+        let mut app = DmrunApp::new(LaunchOptions {
+            headless_gpu: true,
+            ..Default::default()
+        })
+        .expect("init app");
+        app.screen = AppScreen::Workspace;
+        assert!(app.config.standalone_game_windows);
+        let ws_url = app.start_ui_bridge_if_needed().expect("bridge").ws_url();
+
+        let rt = app.rt.handle().clone();
+        rt.block_on(async {
+            let (mut ws, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
+
+            ws.send(Message::Text(
+                r#"{"t":"native_action","action":"update_settings","payload":{"standaloneGameWindows":false}}"#.into(),
+            ))
+            .await
+            .unwrap();
+            ws.send(Message::Text(
+                r#"{"t":"native_action","action":"popout_window_show","payload":{"slotId":"slot_1","width":520,"height":420,"x":100,"y":80,"focus":true,"title":"Autolathe"}}"#.into(),
+            ))
+            .await
+            .unwrap();
+            ws.send(Message::Text(
+                r#"{"t":"native_action","action":"popout_window_drag","payload":{"slotId":"slot_1"}}"#.into(),
+            ))
+            .await
+            .unwrap();
+            ws.send(Message::Text(
+                r#"{"t":"native_action","action":"popout_window_resize","payload":{"slotId":"slot_1","dir":"se"}}"#.into(),
+            ))
+            .await
+            .unwrap();
+            ws.send(Message::Text(
+                r#"{"t":"native_action","action":"popout_window_hide","payload":{"slotId":"slot_1"}}"#.into(),
+            ))
+            .await
+            .unwrap();
+            for _ in 0..40 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                app.drain_ui_bridge_events(None, 10.0, 0.01, 0.1);
+                if !app.config.standalone_game_windows && app.pending_popout_commands.len() == 4 {
+                    break;
+                }
+            }
+
+            assert!(!app.config.standalone_game_windows);
+            assert_eq!(app.pending_popout_commands.len(), 4);
+            assert!(matches!(
+                app.pending_popout_commands.pop_front(),
+                Some(PopoutWindowCommand::Show { ref slot_id, width: Some(520), height: Some(420), .. }) if slot_id == "slot_1"
+            ));
+            assert_eq!(
+                app.pending_popout_commands.pop_front(),
+                Some(PopoutWindowCommand::StartDrag { slot_id: "slot_1".into() })
+            );
+            assert_eq!(
+                app.pending_popout_commands.pop_front(),
+                Some(PopoutWindowCommand::StartResize {
+                    slot_id: "slot_1".into(),
+                    edge: WindowResizeEdge::SouthEast,
+                })
+            );
+            assert_eq!(
+                app.pending_popout_commands.pop_front(),
+                Some(PopoutWindowCommand::Hide { slot_id: "slot_1".into() })
+            );
 
             let _ = ws.close(None).await;
         });

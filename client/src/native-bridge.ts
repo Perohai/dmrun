@@ -103,6 +103,7 @@ export interface NativeSettingsStateMsg {
   playerName: string;
   preferBinaryView: boolean;
   autoSaveReplayOnExit?: boolean;
+  standaloneGameWindows?: boolean;
   developerMode?: boolean;
   render: NativeRenderSettings;
   audio: NativeAudioSettings;
@@ -453,6 +454,11 @@ export interface NativeSessionResetMsg {
   t: 'native_session_reset';
 }
 
+export interface NativePopoutCloseRequestedMsg {
+  t: 'native_popout_close_requested';
+  slotId: string;
+}
+
 export interface NativeSubmapOpsMsg {
   t: 'native_submap_ops';
   maps: Record<string, SubmapBatch>;
@@ -514,6 +520,7 @@ export type HostToShellMsg =
   | NativeStatusMsg
   | NativeModeMsg
   | NativeSessionResetMsg
+  | NativePopoutCloseRequestedMsg
   | NativeSubmapOpsMsg
   | NativeChatMsg
   | NativeBrowseRscMsg
@@ -588,6 +595,15 @@ export type NativeActionKind =
   | 'window_minimize'
   | 'window_toggle_maximize'
   | 'window_close'
+  | 'popout_window_show'
+  | 'popout_window_hide'
+  | 'popout_window_bounds'
+  | 'popout_window_title'
+  | 'popout_window_focus'
+  | 'popout_window_drag'
+  | 'popout_window_resize'
+  | 'popout_window_close'
+  | 'popout_window_close_all'
   | 'studio_draft_dirty'
   | 'update_settings'
   | 'set_telemetry_stream'

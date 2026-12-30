@@ -13,7 +13,7 @@
 //! continue using pure `wgpu` offscreen rendering with zero GTK initialization and zero OS windows.
 
 use std::cell::{Cell, RefCell};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
 use std::ptr::NonNull;
 use std::rc::Rc;
@@ -150,8 +150,10 @@ use webkit2gtk::{
 };
 
 use super::{
-    NativeWebViewConfig, NativeWebViewEvent, StageViewportRect, WindowResizeEdge,
-    default_user_data_dir, is_allowed_popout_uri,
+    MIN_MANAGED_POPOUT_HEIGHT, MIN_MANAGED_POPOUT_WIDTH, NativeWebViewConfig, NativeWebViewEvent,
+    PopoutWindowCommand, StageViewportRect, WindowResizeEdge, clamp_managed_popout_dimensions,
+    default_user_data_dir, extract_loopback_bridge_token, is_allowed_popout_uri,
+    parse_managed_popout_slot,
 };
 
 /// GLib priority for `LinuxWakeSchedule::ImmediateIdle` (uncapped `vsync = false, max_fps = 0`).
@@ -595,13 +597,23 @@ fn ensure_writable_surface(
     frame.surface.as_mut()
 }
 
+struct ManagedGtkPopout {
+    window: gtk::Window,
+    webview: WebView,
+    last_pointer_root: Rc<Cell<(i32, i32)>>,
+    last_input_time: Rc<Cell<u32>>,
+    destroying: Rc<Cell<bool>>,
+}
+
 struct LinuxGtkInner {
     window: gtk::Window,
     overlay: gtk::Overlay,
     canvas: gtk::DrawingArea,
     webview: WebView,
     allowed_origin: Option<String>,
+    bridge_token: Option<String>,
     popout_windows: Vec<gtk::glib::WeakRef<gtk::Window>>,
+    managed_popouts: HashMap<String, ManagedGtkPopout>,
     frame: FrameSlot,
     wayland: Option<super::linux_wayland::WaylandSubsurfaceHost>,
     wayland_revealed: bool,
@@ -1059,6 +1071,9 @@ impl LinuxGtkHostHandle {
             if inner.allowed_origin.is_none() {
                 inner.allowed_origin = extract_loopback_origin(url);
             }
+            if let Some(tok) = extract_loopback_bridge_token(url) {
+                inner.bridge_token = Some(tok);
+            }
             inner.webview.clone()
         };
         wv.load_uri(url);
@@ -1171,18 +1186,165 @@ impl LinuxGtkHostHandle {
 
     pub fn begin_resize(&self, edge: WindowResizeEdge) {
         let win = self.inner.borrow().window.clone();
-        let gdk_edge = match edge {
-            WindowResizeEdge::North => gtk::gdk::WindowEdge::North,
-            WindowResizeEdge::South => gtk::gdk::WindowEdge::South,
-            WindowResizeEdge::East => gtk::gdk::WindowEdge::East,
-            WindowResizeEdge::West => gtk::gdk::WindowEdge::West,
-            WindowResizeEdge::NorthEast => gtk::gdk::WindowEdge::NorthEast,
-            WindowResizeEdge::NorthWest => gtk::gdk::WindowEdge::NorthWest,
-            WindowResizeEdge::SouthEast => gtk::gdk::WindowEdge::SouthEast,
-            WindowResizeEdge::SouthWest => gtk::gdk::WindowEdge::SouthWest,
-        };
+        let gdk_edge = window_resize_edge_to_gdk(edge);
         let (rx, ry, time) = self.resolve_pointer_root_and_time();
         win.begin_resize_drag(gdk_edge, 1, rx, ry, time);
+    }
+
+    /// Execute a lifecycle, geometry, or native drag/resize command on a managed standalone
+    /// owned game window (`slot_id`).
+    pub fn execute_popout_command(&self, cmd: PopoutWindowCommand) {
+        match cmd {
+            PopoutWindowCommand::Show {
+                slot_id,
+                x,
+                y,
+                width,
+                height,
+                focus,
+                title,
+            } => {
+                let target = {
+                    let inner = self.inner.borrow();
+                    inner
+                        .managed_popouts
+                        .get(&slot_id)
+                        .map(|p| (p.window.clone(), p.webview.clone()))
+                };
+                let Some((win, wv)) = target else {
+                    return;
+                };
+                if let Some(t) = title.as_deref() {
+                    win.set_title(t);
+                }
+                if width.is_some() || height.is_some() {
+                    let alloc = win.allocation();
+                    let lw = width.unwrap_or(alloc.width().max(640) as u32);
+                    let lh = height.unwrap_or(alloc.height().max(520) as u32);
+                    let (cw, ch) = clamp_managed_popout_dimensions(lw, lh);
+                    win.resize(cw as i32, ch as i32);
+                }
+                if let (Some(lx), Some(ly)) = (x, y) {
+                    win.move_(lx, ly);
+                }
+                wv.show();
+                win.show();
+                if focus {
+                    win.present();
+                }
+            }
+            PopoutWindowCommand::Hide { slot_id } => {
+                let (target, parent_win) = {
+                    let inner = self.inner.borrow();
+                    (
+                        inner.managed_popouts.get(&slot_id).map(|p| p.window.clone()),
+                        inner.window.clone(),
+                    )
+                };
+                if let Some(win) = target {
+                    let was_active = win.is_active();
+                    win.hide();
+                    if was_active {
+                        parent_win.present();
+                    }
+                }
+            }
+            PopoutWindowCommand::SetBounds {
+                slot_id,
+                x,
+                y,
+                width,
+                height,
+            } => {
+                let target = self
+                    .inner
+                    .borrow()
+                    .managed_popouts
+                    .get(&slot_id)
+                    .map(|p| p.window.clone());
+                if let Some(win) = target {
+                    if width.is_some() || height.is_some() {
+                        let alloc = win.allocation();
+                        let lw = width.unwrap_or(alloc.width().max(640) as u32);
+                        let lh = height.unwrap_or(alloc.height().max(520) as u32);
+                        let (cw, ch) = clamp_managed_popout_dimensions(lw, lh);
+                        win.resize(cw as i32, ch as i32);
+                    }
+                    if let (Some(lx), Some(ly)) = (x, y) {
+                        win.move_(lx, ly);
+                    }
+                }
+            }
+            PopoutWindowCommand::SetTitle { slot_id, title } => {
+                let target = self
+                    .inner
+                    .borrow()
+                    .managed_popouts
+                    .get(&slot_id)
+                    .map(|p| p.window.clone());
+                if let Some(win) = target {
+                    win.set_title(&title);
+                }
+            }
+            PopoutWindowCommand::Focus { slot_id } => {
+                let target = self
+                    .inner
+                    .borrow()
+                    .managed_popouts
+                    .get(&slot_id)
+                    .map(|p| p.window.clone());
+                if let Some(win) = target {
+                    win.show();
+                    win.present();
+                }
+            }
+            PopoutWindowCommand::StartDrag { slot_id } => {
+                let target = self.inner.borrow().managed_popouts.get(&slot_id).map(|p| {
+                    (
+                        p.window.clone(),
+                        p.last_pointer_root.get(),
+                        p.last_input_time.get(),
+                    )
+                });
+                if let Some((win, last_pos, last_time)) = target {
+                    let (rx, ry, time) = resolve_gdk_pointer_root_and_time(last_pos, last_time);
+                    win.begin_move_drag(1, rx, ry, time);
+                }
+            }
+            PopoutWindowCommand::StartResize { slot_id, edge } => {
+                let target = self.inner.borrow().managed_popouts.get(&slot_id).map(|p| {
+                    (
+                        p.window.clone(),
+                        p.last_pointer_root.get(),
+                        p.last_input_time.get(),
+                    )
+                });
+                if let Some((win, last_pos, last_time)) = target {
+                    let (rx, ry, time) = resolve_gdk_pointer_root_and_time(last_pos, last_time);
+                    win.begin_resize_drag(window_resize_edge_to_gdk(edge), 1, rx, ry, time);
+                }
+            }
+            PopoutWindowCommand::Close { slot_id } => {
+                let removed = self.inner.borrow_mut().managed_popouts.remove(&slot_id);
+                if let Some(p) = removed {
+                    p.destroying.set(true);
+                    p.window.close();
+                }
+            }
+            PopoutWindowCommand::CloseAll => {
+                let removed: Vec<ManagedGtkPopout> = self
+                    .inner
+                    .borrow_mut()
+                    .managed_popouts
+                    .drain()
+                    .map(|(_, v)| v)
+                    .collect();
+                for p in removed {
+                    p.destroying.set(true);
+                    p.window.close();
+                }
+            }
+        }
     }
 
     /// Return `(physical_width, physical_height, scale_factor)` of the GTK window.
@@ -1220,12 +1382,18 @@ impl LinuxGtkHostHandle {
 
     /// Request graceful exit of the GTK main loop.
     pub fn request_quit(&self) {
-        let (win, popouts) = {
+        let (win, popouts, managed) = {
             let mut inner = self.inner.borrow_mut();
             inner.quit_requested = true;
             let popouts = std::mem::take(&mut inner.popout_windows);
-            (inner.window.clone(), popouts)
+            let managed: Vec<ManagedGtkPopout> =
+                inner.managed_popouts.drain().map(|(_, v)| v).collect();
+            (inner.window.clone(), popouts, managed)
         };
+        for p in managed {
+            p.destroying.set(true);
+            p.window.close();
+        }
         for weak in popouts {
             if let Some(child_win) = weak.upgrade() {
                 child_win.close();
@@ -1310,6 +1478,7 @@ impl LinuxGtkOverlayHost {
         if let Some(settings) = WebViewExt::settings(&webview) {
             settings.set_enable_javascript(true);
             settings.set_enable_javascript_markup(true);
+            settings.set_javascript_can_open_windows_automatically(true);
             settings.set_enable_developer_extras(config.enable_devtools);
             settings.set_media_playback_requires_user_gesture(false);
             settings.set_enable_back_forward_navigation_gestures(false);
@@ -1332,13 +1501,19 @@ impl LinuxGtkOverlayHost {
             .initial_url
             .as_deref()
             .and_then(extract_loopback_origin);
+        let bridge_token = config
+            .initial_url
+            .as_deref()
+            .and_then(extract_loopback_bridge_token);
         let inner = Rc::new(RefCell::new(LinuxGtkInner {
             window: window.clone(),
             overlay: overlay.clone(),
             canvas: canvas.clone(),
             webview: webview.clone(),
             allowed_origin,
+            bridge_token,
             popout_windows: Vec::new(),
+            managed_popouts: HashMap::new(),
             frame: FrameSlot::default(),
             wayland: None,
             wayland_revealed: false,
@@ -1494,16 +1669,28 @@ impl LinuxGtkOverlayHost {
                 .and_then(|req| req.uri())
                 .map(|u| u.to_string())
                 .unwrap_or_default();
-            let allowed_origin = inner_create.borrow().allowed_origin.clone();
-            if !is_allowed_popout_uri(&uri, allowed_origin.as_deref()) {
-                tracing::warn!("Blocked disallowed WebKitGTK popup WebView creation: {uri}");
+            let user_gesture = nav_action.is_user_gesture();
+            let (allowed_origin, bridge_token, parent_win) = {
+                let guard = inner_create.borrow();
+                (
+                    guard.allowed_origin.clone(),
+                    guard.bridge_token.clone(),
+                    guard.window.clone(),
+                )
+            };
+            let managed_spec = parse_managed_popout_slot(&uri, bridge_token.as_deref());
+            if managed_spec.is_none()
+                && !(user_gesture && is_allowed_popout_uri(&uri, allowed_origin.as_deref()))
+            {
+                tracing::warn!(
+                    "Blocked disallowed WebKitGTK popup WebView creation (user_gesture={user_gesture}): {uri}"
+                );
                 return None;
             }
-            tracing::info!("Creating native GTK pop-out window: {uri}");
             let child_wv = WebView::with_related_view(parent_wv);
             child_wv.set_hexpand(true);
             child_wv.set_vexpand(true);
-            child_wv.set_background_color(&gtk::gdk::RGBA::new(0.063, 0.071, 0.098, 1.0));
+            child_wv.set_background_color(&gtk::gdk::RGBA::new(0.094, 0.094, 0.094, 1.0));
             if let Some(settings) = WebViewExt::settings(&child_wv) {
                 settings.set_enable_javascript(true);
                 settings.set_enable_javascript_markup(true);
@@ -1519,9 +1706,134 @@ impl LinuxGtkOverlayHost {
             attach_webkit_origin_policy(&child_wv, &inner_create, false);
 
             let child_win = gtk::Window::new(gtk::WindowType::Toplevel);
-            child_win.set_decorated(true);
+            child_win.set_transient_for(Some(&parent_win));
             child_win.set_resizable(true);
             child_win.set_title("DMRun");
+
+            if let Some(spec) = managed_spec {
+                tracing::info!(
+                    "Creating managed owned GTK pop-out window slot={} (hidden={})",
+                    spec.slot_id,
+                    spec.hidden
+                );
+                child_win.set_decorated(false);
+                child_win.set_skip_taskbar_hint(true);
+                child_win.set_size_request(
+                    MIN_MANAGED_POPOUT_WIDTH as i32,
+                    MIN_MANAGED_POPOUT_HEIGHT as i32,
+                );
+                child_win.set_default_size(spec.width as i32, spec.height as i32);
+                child_win.add(&child_wv);
+
+                let last_pointer_root = Rc::new(Cell::new((0i32, 0i32)));
+                let last_input_time = Rc::new(Cell::new(0u32));
+                let destroying = Rc::new(Cell::new(false));
+
+                let ptr_press = Rc::clone(&last_pointer_root);
+                let time_press = Rc::clone(&last_input_time);
+                child_wv.connect_button_press_event(move |_wv, ev| {
+                    if matches!(ev.button(), 8 | 9) {
+                        return gtk::glib::Propagation::Stop;
+                    }
+                    let (rx, ry) = ev.root();
+                    ptr_press.set((rx.round() as i32, ry.round() as i32));
+                    time_press.set(ev.time());
+                    gtk::glib::Propagation::Proceed
+                });
+
+                let ptr_motion = Rc::clone(&last_pointer_root);
+                let time_motion = Rc::clone(&last_input_time);
+                child_wv.connect_motion_notify_event(move |_wv, ev| {
+                    let (rx, ry) = ev.root();
+                    ptr_motion.set((rx.round() as i32, ry.round() as i32));
+                    time_motion.set(ev.time());
+                    gtk::glib::Propagation::Proceed
+                });
+
+                let win_for_title = child_win.clone();
+                child_wv.connect_title_notify(move |wv| {
+                    if let Some(title) = wv.title() {
+                        let trimmed = title.trim();
+                        if !trimmed.is_empty() {
+                            win_for_title.set_title(trimmed);
+                        }
+                    }
+                });
+
+                let win_for_show = child_win.clone();
+                let wv_for_show = child_wv.clone();
+                let init_hidden = spec.hidden;
+                let init_pos = (spec.x, spec.y);
+                child_wv.connect_ready_to_show(move |_| {
+                    wv_for_show.show();
+                    if !init_hidden {
+                        if let (Some(lx), Some(ly)) = init_pos {
+                            win_for_show.move_(lx, ly);
+                        }
+                        win_for_show.show();
+                    }
+                });
+
+                let inner_del = Rc::clone(&inner_create);
+                let slot_del = spec.slot_id.clone();
+                let destroying_del = Rc::clone(&destroying);
+                let parent_for_del = parent_win.clone();
+                child_win.connect_delete_event(move |win, _| {
+                    if destroying_del.get() {
+                        return gtk::glib::Propagation::Proceed;
+                    }
+                    let was_active = win.is_active();
+                    win.hide();
+                    if was_active {
+                        parent_for_del.present();
+                    }
+                    if let Ok(mut guard) = inner_del.try_borrow_mut() {
+                        guard
+                            .events
+                            .push_back(NativeWebViewEvent::PopoutCloseRequested {
+                                slot_id: slot_del.clone(),
+                            });
+                    }
+                    gtk::glib::Propagation::Stop
+                });
+
+                let inner_active_child = Rc::clone(&inner_create);
+                child_win.connect_is_active_notify(move |_| {
+                    sync_linux_app_focus_state(&inner_active_child);
+                });
+
+                let inner_close = Rc::clone(&inner_create);
+                let slot_close = spec.slot_id.clone();
+                let win_for_close = child_win.clone();
+                let destroying_close = Rc::clone(&destroying);
+                child_wv.connect_close(move |_| {
+                    destroying_close.set(true);
+                    if let Ok(mut guard) = inner_close.try_borrow_mut() {
+                        guard.managed_popouts.remove(&slot_close);
+                    }
+                    win_for_close.close();
+                });
+
+                let replaced = inner_create.borrow_mut().managed_popouts.insert(
+                    spec.slot_id,
+                    ManagedGtkPopout {
+                        window: child_win,
+                        webview: child_wv.clone(),
+                        last_pointer_root,
+                        last_input_time,
+                        destroying,
+                    },
+                );
+                if let Some(old) = replaced {
+                    old.destroying.set(true);
+                    old.window.close();
+                }
+
+                return Some(child_wv.upcast::<gtk::Widget>());
+            }
+
+            tracing::info!("Creating user-initiated GTK pop-out window: {uri}");
+            child_win.set_decorated(true);
             let (init_w, init_h) = clamp_popout_window_size(
                 child_wv
                     .window_properties()
@@ -1691,20 +2003,8 @@ impl LinuxGtkOverlayHost {
         });
 
         let inner_active = Rc::clone(&inner);
-        window.connect_is_active_notify(move |win| {
-            let active = win.is_active();
-            let mut guard = inner_active.borrow_mut();
-            if guard.focused != active {
-                guard.focused = active;
-                let (maximized, fullscreen) = (guard.maximized, guard.fullscreen);
-                guard
-                    .events
-                    .push_back(NativeWebViewEvent::WindowStateChanged {
-                        maximized,
-                        fullscreen,
-                        focused: active,
-                    });
-            }
+        window.connect_is_active_notify(move |_| {
+            sync_linux_app_focus_state(&inner_active);
         });
 
         let inner_close = Rc::clone(&inner);
@@ -1715,11 +2015,18 @@ impl LinuxGtkOverlayHost {
 
         let inner_destroy = Rc::clone(&inner);
         window.connect_destroy(move |_| {
-            let popouts = if let Ok(mut guard) = inner_destroy.try_borrow_mut() {
-                std::mem::take(&mut guard.popout_windows)
+            let (popouts, managed) = if let Ok(mut guard) = inner_destroy.try_borrow_mut() {
+                (
+                    std::mem::take(&mut guard.popout_windows),
+                    guard.managed_popouts.drain().map(|(_, v)| v).collect::<Vec<_>>(),
+                )
             } else {
-                Vec::new()
+                (Vec::new(), Vec::new())
             };
+            for p in managed {
+                p.destroying.set(true);
+                p.window.close();
+            }
             for weak in popouts {
                 if let Some(child_win) = weak.upgrade() {
                     child_win.close();
@@ -2113,6 +2420,58 @@ fn clamp_popout_window_size((w, h): (i32, i32)) -> (i32, i32) {
     (width, height)
 }
 
+fn window_resize_edge_to_gdk(edge: WindowResizeEdge) -> gtk::gdk::WindowEdge {
+    match edge {
+        WindowResizeEdge::North => gtk::gdk::WindowEdge::North,
+        WindowResizeEdge::South => gtk::gdk::WindowEdge::South,
+        WindowResizeEdge::East => gtk::gdk::WindowEdge::East,
+        WindowResizeEdge::West => gtk::gdk::WindowEdge::West,
+        WindowResizeEdge::NorthEast => gtk::gdk::WindowEdge::NorthEast,
+        WindowResizeEdge::NorthWest => gtk::gdk::WindowEdge::NorthWest,
+        WindowResizeEdge::SouthEast => gtk::gdk::WindowEdge::SouthEast,
+        WindowResizeEdge::SouthWest => gtk::gdk::WindowEdge::SouthWest,
+    }
+}
+
+fn resolve_gdk_pointer_root_and_time(last_pos: (i32, i32), last_time: u32) -> (i32, i32, u32) {
+    let time = {
+        let t = gtk::current_event_time();
+        if t != 0 { t } else { last_time }
+    };
+    if let Some(pos) = gtk::gdk::Display::default()
+        .and_then(|d| d.default_seat())
+        .and_then(|s| s.pointer())
+        .map(|p| {
+            let (_, x, y) = p.position();
+            (x, y)
+        })
+    {
+        return (pos.0, pos.1, time);
+    }
+    (last_pos.0, last_pos.1, time)
+}
+
+fn sync_linux_app_focus_state(inner: &Rc<RefCell<LinuxGtkInner>>) {
+    if let Ok(mut guard) = inner.try_borrow_mut() {
+        let active = guard.window.is_active()
+            || guard
+                .managed_popouts
+                .values()
+                .any(|p| p.window.is_visible() && p.window.is_active());
+        if guard.focused != active {
+            guard.focused = active;
+            let (maximized, fullscreen) = (guard.maximized, guard.fullscreen);
+            guard
+                .events
+                .push_back(NativeWebViewEvent::WindowStateChanged {
+                    maximized,
+                    fullscreen,
+                    focused: active,
+                });
+        }
+    }
+}
+
 fn attach_webkit_origin_policy(
     webview: &WebView,
     inner: &Rc<RefCell<LinuxGtkInner>>,
@@ -2123,18 +2482,27 @@ fn attach_webkit_origin_policy(
         PolicyDecisionType::NewWindowAction => {
             if allow_popouts {
                 if let Some(nav) = decision.dynamic_cast_ref::<NavigationPolicyDecision>() {
-                    let uri = nav
-                        .navigation_action()
-                        .and_then(|action| action.request())
+                    let action = nav.navigation_action();
+                    let uri = action
+                        .as_ref()
+                        .and_then(|a| a.request())
                         .and_then(|req| req.uri())
                         .map(|u| u.to_string())
                         .unwrap_or_default();
-                    let allowed_origin = inner_policy.borrow().allowed_origin.clone();
-                    if is_allowed_popout_uri(&uri, allowed_origin.as_deref()) {
+                    let user_gesture = action.as_ref().is_some_and(|a| a.is_user_gesture());
+                    let (allowed_origin, bridge_token) = {
+                        let guard = inner_policy.borrow();
+                        (guard.allowed_origin.clone(), guard.bridge_token.clone())
+                    };
+                    if parse_managed_popout_slot(&uri, bridge_token.as_deref()).is_some()
+                        || (user_gesture && is_allowed_popout_uri(&uri, allowed_origin.as_deref()))
+                    {
                         decision.use_();
                         return true;
                     }
-                    tracing::warn!("Blocked disallowed WebKitGTK new-window popup: {uri}");
+                    tracing::warn!(
+                        "Blocked disallowed WebKitGTK new-window popup (user_gesture={user_gesture}): {uri}"
+                    );
                 }
             }
             decision.ignore();

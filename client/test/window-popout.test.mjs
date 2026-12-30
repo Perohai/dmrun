@@ -265,6 +265,7 @@ test('pop-out geometry, features string, and safe window name helpers', () => {
 
 test('TGUI window pop-out, zero-state-loss replay, live routing, locale sync, dock-back, and pooled close', (t) => {
   const { window, document, shell, sent, inPageMessages } = installNativeShellDom(t);
+  shell.handleHostMessage({ t: 'native_settings_state', standaloneGameWindows: false });
   setLocale('en');
 
   const openedPopups = [];
@@ -726,6 +727,7 @@ test('.win-popout-pill positions dynamically from rightInset and pillTop across 
   assert.match(webHtml, /\.win-popout-pill\s*\{[^}]*\bright:\s*42px;/);
 
   const { window, shell } = installNativeShellDom(t);
+  shell.handleHostMessage({ t: 'native_settings_state', standaloneGameWindows: false });
   shell.handleHostMessage({
     t: 'browse',
     options: 'window=tgui-window-pill;file=tgui.html;titlebar=0;size=400x300',
@@ -793,6 +795,7 @@ test('.win-popout-pill positions dynamically from rightInset and pillTop across 
 
 test('fb-345: popped-out TGUI window with <ByondUi type=map> mounts submap canvas in popup document, syncs layout, draws live frames, and restores on dock-back/close', (t) => {
   const { window, document, shell } = installNativeShellDom(t);
+  shell.handleHostMessage({ t: 'native_settings_state', standaloneGameWindows: false });
   setLocale('en');
 
   const openedPopups = [];
@@ -907,4 +910,117 @@ test('fb-345: popped-out TGUI window with <ByondUi type=map> mounts submap canva
   assert.equal(w.popout, undefined);
   assert.equal(sub.canvas.parentElement, w.box, 'closing pooled pop-out window must restore submap canvas to w.box');
   assert.equal(sub.canvas.ownerDocument, document);
+});
+
+test('BYOND-style default standalone owned windows: auto-open frameless TGUI, hide popout pill, reuse warm pool, native drag/resize, framed HTML bar, and live toggle', (t) => {
+  const { window, document, shell, sent } = installNativeShellDom(t);
+  setLocale('zh-Hans');
+
+  const opened = [];
+  window.open = (url, name, features) => {
+    const mock = createMockPopupDom(window, 560, 460);
+    opened.push({ url, name, features, mock });
+    return mock.popWin;
+  };
+
+  // 1) Default standaloneGameWindows=true: opening a visible TGUI window opens an authenticated
+  //    managed OS slot automatically (`about:blank?dmrun_slot=...&token=test...`) with no popout pill!
+  shell.handleHostMessage({
+    t: 'browse',
+    options: 'window=tgui-window-0;file=tgui.html;titlebar=0;display=0;size=560x460',
+    html: '<html><head></head><body><div id="tgui-root"></div></body></html>',
+  });
+  assert.equal(opened.length, 0, 'hidden display=0 TGUI pool preload must not spawn OS windows yet');
+
+  shell.handleHostMessage({ t: 'winset', control: 'tgui-window-0', params: 'is-visible=true;title=Chem Dispenser' });
+  assert.equal(opened.length, 1, 'showing TGUI window must auto-acquire managed standalone OS slot');
+  assert.match(opened[0].url, /^about:blank\?dmrun_slot=slot_1&token=test&hidden=1/);
+  const tguiWin = shell.windows.get('tgui-window-0');
+  assert.ok(tguiWin && tguiWin.popout && tguiWin.popout.isNativeManaged);
+  assert.equal(tguiWin.popout.visible, true);
+  assert.equal(tguiWin.popout.slotId, 'slot_1');
+  assert.equal(tguiWin.popOutPill, undefined, 'standalone mode hides redundant floating popout pill');
+  assert.equal(opened[0].mock.popWin.document.documentElement.dataset.frameless, '1', 'TGUI opens frameless (no double titlebar)');
+  assert.match(opened[0].mock.popWin.document.getElementById('dmrun-popout-frame').srcdoc, /window\.__dmrunNativePopout=true/);
+  assert.ok(
+    sent.some((m) => m.t === 'native_action' && m.action === 'popout_window_show' && m.payload.slotId === 'slot_1' && m.payload.title === 'Chem Dispenser'),
+    'must send popout_window_show to native host',
+  );
+
+  // 2) TGUI iframe drag & resize handoff forward to native popout_window_drag / popout_window_resize!
+  opened[0].mock.emitFromFrame({ dmrunDocumentLoaded: 2 });
+  sent.length = 0;
+  opened[0].mock.emitFromFrame({ dmrunNativePopoutDrag: true, generation: 2 });
+  assert.ok(sent.some((m) => m.t === 'native_action' && m.action === 'popout_window_drag' && m.payload.slotId === 'slot_1'));
+  opened[0].mock.emitFromFrame({ dmrunNativePopoutResize: 'se', generation: 2 });
+  assert.ok(sent.some((m) => m.t === 'native_action' && m.action === 'popout_window_resize' && m.payload.slotId === 'slot_1' && m.payload.dir === 'se'));
+
+  // 3) Hiding pooled TGUI (is-visible=false) hides the OS slot WITHOUT tearing down or reloading TGUI!
+  sent.length = 0;
+  const liveFrameBeforeHide = tguiWin.popout.frame;
+  shell.handleHostMessage({ t: 'winset', control: 'tgui-window-0', params: 'is-visible=false' });
+  assert.equal(tguiWin.popout.visible, false);
+  assert.equal(shell.shown(tguiWin), false);
+  assert.equal(opened[0].mock.isClosed(), false, 'hiding pooled TGUI keeps OS slot alive');
+  assert.ok(sent.some((m) => m.t === 'native_action' && m.action === 'popout_window_hide' && m.payload.slotId === 'slot_1'));
+
+  // Reopening reuses the exact same slot & iframe in place with ZERO new window.open()!
+  sent.length = 0;
+  shell.handleHostMessage({ t: 'winset', control: 'tgui-window-0', params: 'size=640x520;is-visible=true;title=Autolathe' });
+  assert.equal(opened.length, 1, 'reopening warm TGUI must not call window.open() again');
+  assert.equal(tguiWin.popout.frame, liveFrameBeforeHide, 'reopening warm TGUI preserves live loaded iframe');
+  assert.equal(tguiWin.popout.visible, true);
+  assert.ok(sent.some((m) => m.t === 'native_action' && m.action === 'popout_window_show' && m.payload.slotId === 'slot_1' && m.payload.width === 640));
+
+  // 4) Native OS close (`native_popout_close_requested`) notifies server TGUI close & keeps slot warm!
+  sent.length = 0;
+  shell.handleHostMessage({ t: 'native_popout_close_requested', slotId: 'slot_1' });
+  assert.equal(tguiWin.popout.visible, false);
+  assert.ok(sent.some((m) => m.t === 'topic' && m.href === '?tgui=1&window_id=tgui-window-0&type=close'));
+  assert.equal(opened[0].mock.isClosed(), false);
+
+  // 5) One-shot framed browse() windows open with single slim bar (`data-frameless="0"`), and closing
+  //    returns the slot to NativePopoutPool.idle so the next browse() reuses it with zero window.open()!
+  shell.handleHostMessage({
+    t: 'browse',
+    options: 'window=paper_1;title=Crew Note;size=420x320',
+    html: '<html><body><p>Hello station</p></body></html>',
+  });
+  assert.equal(opened.length, 2);
+  const paper1 = shell.windows.get('paper_1');
+  assert.ok(paper1 && paper1.popout && paper1.popout.slotId === 'slot_2');
+  assert.equal(opened[1].mock.popWin.document.documentElement.dataset.frameless, '0', 'framed HTML shows slim titlebar');
+  shell.handleHostMessage({ t: 'browse', options: 'window=paper_1', html: '' });
+  assert.equal(shell.windows.has('paper_1'), false);
+  assert.equal(opened[1].mock.isClosed(), false, 'closed browse() slot stays warm in idle pool');
+
+  shell.handleHostMessage({
+    t: 'browse',
+    options: 'window=paper_2;title=Note 2;size=400x300',
+    html: '<html><body><p>Second note</p></body></html>',
+  });
+  assert.equal(opened.length, 2, 'second browse() reuses idle slot_2 with ZERO window.open()');
+  const paper2 = shell.windows.get('paper_2');
+  assert.ok(paper2 && paper2.popout && paper2.popout.slotId === 'slot_2');
+
+  // 6) tgui_say and tooltip stay in-page even in standalone mode!
+  shell.handleHostMessage({
+    t: 'browse',
+    options: 'window=tgui_say;file=tgui.html;titlebar=0;size=240x40',
+    html: '<html><body>say</body></html>',
+  });
+  shell.handleHostMessage({ t: 'winset', control: 'tgui_say', params: 'is-visible=true' });
+  assert.equal(shell.windows.get('tgui_say').popout, undefined, 'tgui_say must remain in-page');
+
+  // 7) Live toggle standaloneGameWindows=false docks visible standalone windows back in-page and restores popout controls!
+  shell.handleHostMessage({ t: 'native_settings_state', standaloneGameWindows: false });
+  assert.equal(paper2.popout, undefined, 'toggling off docks standalone windows back in-page');
+  assert.equal(shell.shown(paper2), true);
+  assert.equal(paper2.popOutButton.hidden, false, 'manual popout button reappears in embedded mode');
+
+  // Toggling back ON pops visible windows right back out!
+  shell.handleHostMessage({ t: 'native_settings_state', standaloneGameWindows: true });
+  assert.ok(paper2.popout && paper2.popout.isNativeManaged && paper2.popout.visible);
+  assert.equal(paper2.popOutButton.hidden, true);
+  assert.ok(document.body);
 });

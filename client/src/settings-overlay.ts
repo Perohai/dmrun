@@ -103,6 +103,7 @@ export interface SettingsOverlayState {
   playerName: string;
   preferBinaryView: boolean;
   autoSaveReplayOnExit: boolean;
+  standaloneGameWindows: boolean;
   developerMode: boolean;
   render: OverlayRenderSettings;
   audio: OverlayAudioSettings;
@@ -170,6 +171,8 @@ const COPY = {
     tipUiScale: '调整启动器、侧边栏与设置面板的文字和控件缩放比例（90%–140%）。',
     language: '界面语言',
     tipLanguage: '切换客户端界面语言，并向服务器同步首选语言。',
+    standaloneGameWindows: '独立游戏窗口（类 BYOND）',
+    tipStandaloneGameWindows: '默认用独立系统窗口打开物品、制药、监控台等面板，可直接拖出主窗口或移到副屏；关闭后改为游戏主窗口内嵌浮窗。',
     systemGeneral: '系统与常规',
     registerProtocol: '注册 dmrun:// 协议',
     tipRegisterProtocol: '在操作系统中注册 dmrun:// 与 dmruns:// 深度链接，点击网页服务器链接可直接唤起桌面客户端。',
@@ -368,6 +371,8 @@ const COPY = {
     tipUiScale: 'Adjust text and control scaling for the launcher, sidebar, and settings drawer (90%–140%).',
     language: 'Language',
     tipLanguage: 'Switch the client interface language and notify the server of your locale.',
+    standaloneGameWindows: 'Standalone Game Windows (BYOND-style)',
+    tipStandaloneGameWindows: 'Open TGUI and game panels in standalone OS windows that stay above the game and can be dragged outside or onto another monitor. Turn off to use embedded in-page windows.',
     systemGeneral: 'System & General',
     registerProtocol: 'Register dmrun:// Protocol',
     tipRegisterProtocol: 'Register dmrun:// and dmruns:// OS URL handlers so web server links open directly in the desktop client.',
@@ -566,6 +571,8 @@ const COPY = {
     tipUiScale: '調整啟動器、側邊欄與設定面板的文字和控制項縮放比例（90%–140%）。',
     language: '介面語言',
     tipLanguage: '切換用戶端介面語言，並向伺服器同步偏好語言。',
+    standaloneGameWindows: '獨立遊戲視窗（類 BYOND）',
+    tipStandaloneGameWindows: '預設以獨立系統視窗開啟物品、製藥、監控台等面板，可直接拖出主視窗或移至副螢幕；關閉後改回主視窗內嵌浮窗。',
     systemGeneral: '系統與一般',
     registerProtocol: '註冊 dmrun:// 協定',
     tipRegisterProtocol: '在作業系統中註冊 dmrun:// 與 dmruns:// 深度連結，點擊網頁伺服器連結即可直接喚起桌面用戶端。',
@@ -764,6 +771,8 @@ const COPY = {
     tipUiScale: 'ランチャー、サイドバー、設定ドロワーの文字とコントロール倍率を調整します（90%–140%）。',
     language: '表示言語',
     tipLanguage: 'クライアント UI の言語を切り替え、サーバーへ優先言語を通知します。',
+    standaloneGameWindows: '独立ゲームウィンドウ（BYOND 風）',
+    tipStandaloneGameWindows: 'TGUI やゲームパネルをメイン画面の上に重なる独立 OS ウィンドウで開き、画面外や別モニターへ自由に移動できます。オフにすると内蔵フローティング表示になります。',
     systemGeneral: 'システムと一般',
     registerProtocol: 'dmrun:// プロトコル登録',
     tipRegisterProtocol: 'OS に dmrun:// と dmruns:// の URL ハンドラを登録し、Web のサーバーリンクから直接クライアントを起動できるようにします。',
@@ -962,6 +971,8 @@ const COPY = {
     tipUiScale: '런처, 사이드바 및 설정 서랍의 글자와 컨트롤 배율을 조절합니다 (90%–140%).',
     language: '표시 언어',
     tipLanguage: '클라이언트 인터페이스 언어를 전환하고 서버에 선호 언어를 알립니다.',
+    standaloneGameWindows: '독립 게임 창 (BYOND 방식)',
+    tipStandaloneGameWindows: 'TGUI 및 게임 패널을 게임 창 위에 유지되는 독립 OS 창으로 열어 다른 모니터로 자유롭게 옮길 수 있습니다. 끄면 메인 창 내부 부동 창으로 표시됩니다.',
     systemGeneral: '시스템 및 일반',
     registerProtocol: 'dmrun:// 프로토콜 등록',
     tipRegisterProtocol: '운영체제에 dmrun:// 및 dmruns:// URL 핸들러를 등록해 웹 링크로 데스크톱 클라이언트를 바로 실행합니다.',
@@ -1160,6 +1171,8 @@ const COPY = {
     tipUiScale: 'Масштабирование текста и элементов лаунчера, боковой панели и настроек (90%–140%).',
     language: 'Язык интерфейса',
     tipLanguage: 'Переключить язык интерфейса клиента и передать предпочтение серверу.',
+    standaloneGameWindows: 'Отдельные игровые окна (как в BYOND)',
+    tipStandaloneGameWindows: 'Открывать TGUI и игровые панели в отдельных окнах ОС поверх игры с возможностью переноса на другой монитор. Отключите для встроенных окон.',
     systemGeneral: 'Система и общие',
     registerProtocol: 'Зарегистрировать dmrun://',
     tipRegisterProtocol: 'Зарегистрировать обработчики dmrun:// и dmruns:// в ОС, чтобы ссылки серверов открывались прямо в клиенте.',
@@ -1358,6 +1371,8 @@ const COPY = {
     tipUiScale: 'Ajusta el tamaño de texto y controles del lanzador, barra lateral y panel de ajustes (90%–140%).',
     language: 'Idioma',
     tipLanguage: 'Cambia el idioma de la interfaz del cliente y sincroniza tu preferencia con el servidor.',
+    standaloneGameWindows: 'Ventanas de juego independientes (estilo BYOND)',
+    tipStandaloneGameWindows: 'Abre los paneles TGUI y menús del juego en ventanas del sistema independientes sobre el juego que puedes arrastrar fuera o a otro monitor. Desactívalo para ventanas integradas.',
     systemGeneral: 'Sistema y general',
     registerProtocol: 'Registrar protocolo dmrun://',
     tipRegisterProtocol: 'Registra dmrun:// y dmruns:// en el sistema para abrir enlaces de servidores directamente en el cliente de escritorio.',
@@ -1540,6 +1555,7 @@ export function defaultSettingsState(locale: Locale = 'zh-Hans'): SettingsOverla
     playerName: 'Spaceman',
     preferBinaryView: true,
     autoSaveReplayOnExit: false,
+    standaloneGameWindows: true,
     developerMode: false,
     render: {
       preset: 'original',
@@ -2105,6 +2121,9 @@ export class SettingsOverlay {
       autoSaveReplayOnExit: typeof (msg.autoSaveReplayOnExit ?? msg.auto_save_replay_on_exit) === 'boolean'
         ? Boolean(msg.autoSaveReplayOnExit ?? msg.auto_save_replay_on_exit)
         : this.state.autoSaveReplayOnExit,
+      standaloneGameWindows: typeof (msg.standaloneGameWindows ?? msg.standalone_game_windows) === 'boolean'
+        ? Boolean(msg.standaloneGameWindows ?? msg.standalone_game_windows)
+        : this.state.standaloneGameWindows,
       developerMode: typeof (msg.developerMode ?? msg.developer_mode) === 'boolean'
         ? Boolean(msg.developerMode ?? msg.developer_mode)
         : this.state.developerMode,
@@ -2661,6 +2680,19 @@ export class SettingsOverlay {
     });
     langRow.append(langSel);
     card.append(langRow);
+
+    if (this.isNative) {
+      card.append(this.buildCheckboxRow(
+        'dm-opt-standalone-game-windows',
+        this.t('standaloneGameWindows'),
+        this.state.standaloneGameWindows,
+        (value) => {
+          this.state = { ...this.state, standaloneGameWindows: value };
+          this.emitPatch({ standaloneGameWindows: value });
+        },
+        this.t('tipStandaloneGameWindows'),
+      ));
+    }
 
     return card;
   }

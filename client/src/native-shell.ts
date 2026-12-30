@@ -34,6 +34,7 @@ import type { App } from './protocol.js';
 import { cacheResourceUrl } from './sanitize.js';
 import { serverPath } from './server-path.js';
 import { isSettingsShortcut, SettingsOverlay, applyThemeMode, watchSystemTheme, type SettingsSectionFilter } from './settings-overlay.js';
+import type { NativePopoutBridge, NativePopoutResizeDir } from './window-popout.js';
 import {
   warmRejoinPlan, watchWarmRound, admissionNotice, pausedRetryMessage, type AdmissionNotice, showLastFrame, clampSidebarWidth, labelControl,
   latencyLevel, renderControls, setControlsReader, setLocale, text, type InputMode,
@@ -599,6 +600,10 @@ export class NativeShell extends InGameShellController {
   // Native host state
   private locale: Locale = 'zh-Hans';
   private themeMode: ThemeMode = 'dark';
+  private standaloneGameWindows = true;
+  private nativeBridgeToken = '';
+  private nativePopoutBridgeCache: NativePopoutBridge | null = null;
+  private standalonePrewarmTimer: ReturnType<typeof setTimeout> | undefined;
   protected mode: 'ingame' | 'launcher' = 'ingame';
   protected connected = false;
   private hadSession = false;
@@ -698,6 +703,15 @@ export class NativeShell extends InGameShellController {
     if (savedTheme === 'system' || savedTheme === 'light' || savedTheme === 'dark') {
       this.themeMode = savedTheme;
     }
+    const savedStandalone = this.safePrefGet('standaloneGameWindows');
+    if (savedStandalone === '0' || savedStandalone === 'false') {
+      this.standaloneGameWindows = false;
+    }
+    try {
+      this.nativeBridgeToken = new URLSearchParams(this.win.location?.search ?? '').get('token')?.trim() ?? '';
+    } catch {
+      this.nativeBridgeToken = '';
+    }
     this.doc.addEventListener('dmrun-pov',event=>{
       const {action,enabled}=(event as CustomEvent).detail;
       if (action==='toggle_pov_recorder'||action==='save_pov_clip') this.send({t:'native_action',action,payload:{enabled}});
@@ -735,6 +749,9 @@ export class NativeShell extends InGameShellController {
             if (!this.developerMode) this.f3Visible = false;
             this.renderStatus();
             renderControls();
+          }
+          if (typeof patch.standaloneGameWindows === 'boolean') {
+            this.applyStandaloneGameWindowsSetting(patch.standaloneGameWindows);
           }
           this.send({ t: 'native_action', action: 'update_settings', payload: patch });
         },
@@ -852,6 +869,61 @@ export class NativeShell extends InGameShellController {
   private safePrefSet(key: string, value: string): void {
     try { this.win.localStorage?.setItem(`dmrun-native:${key}`, value); }
     catch { /* storage unavailable */ }
+  }
+
+  protected override useStandaloneGameWindows(): boolean {
+    return this.host.native && this.standaloneGameWindows && this.mode === 'ingame' && Boolean(this.nativeBridgeToken);
+  }
+
+  protected override getNativePopoutBridge(): NativePopoutBridge | null {
+    if (!this.host.native || !this.nativeBridgeToken) return null;
+    if (!this.nativePopoutBridgeCache || this.nativePopoutBridgeCache.token !== this.nativeBridgeToken) {
+      const token = this.nativeBridgeToken;
+      this.nativePopoutBridgeCache = {
+        token,
+        sendAction: (action, payload) => {
+          this.send({ t: 'native_action', action, payload });
+        },
+      };
+    }
+    return this.nativePopoutBridgeCache;
+  }
+
+  private applyStandaloneGameWindowsSetting(enabled: boolean): void {
+    const prev = this.standaloneGameWindows;
+    this.standaloneGameWindows = enabled;
+    this.safePrefSet('standaloneGameWindows', enabled ? '1' : '0');
+    if (prev === enabled) return;
+    if (enabled) {
+      if (this.mode === 'ingame') {
+        this.popOutAllVisibleStandalone();
+      }
+    } else {
+      this.cancelStandalonePopoutPrewarm();
+      this.dockBackAllPopOuts();
+    }
+  }
+
+  private cancelStandalonePopoutPrewarm(): void {
+    if (this.standalonePrewarmTimer !== undefined) {
+      clearTimeout(this.standalonePrewarmTimer);
+      this.standalonePrewarmTimer = undefined;
+    }
+  }
+
+  private scheduleStandalonePopoutPrewarm(): void {
+    if (!this.useStandaloneGameWindows()) return;
+    if (this.standalonePrewarmTimer !== undefined) return;
+    this.standalonePrewarmTimer = setTimeout(() => {
+      this.standalonePrewarmTimer = undefined;
+      if (this.listeners.signal.aborted || !this.useStandaloneGameWindows()) return;
+      const bridge = this.getNativePopoutBridge();
+      if (bridge) {
+        this.nativePopoutPool.prewarm(this.win, bridge);
+      }
+    }, 300);
+    const timerObj = this.standalonePrewarmTimer as unknown as { unref?: () => void };
+    if (typeof timerObj?.unref === 'function') timerObj.unref();
   }
 
   applyLocale(next: Locale): void {
@@ -1133,8 +1205,14 @@ export class NativeShell extends InGameShellController {
         this.replay=this.playback=undefined;
         this.resetSessionUi();
         return;
+      case 'native_popout_close_requested':
+        if (typeof msg.slotId === 'string' && msg.slotId) {
+          this.nativePopoutPool.handleNativeCloseRequested(msg.slotId);
+        }
+        return;
       case 'native_session_connected':
         this.updateConnection(true, true);
+        this.scheduleStandalonePopoutPrewarm();
         return;
       case 'native_disconnected':
         this.handleNativeDisconnected(msg);
@@ -1387,6 +1465,8 @@ export class NativeShell extends InGameShellController {
     for (const id of [...this.windows.keys()]) {
       this.closeWindow(id, false);
     }
+    this.cancelStandalonePopoutPrewarm();
+    this.nativePopoutPool.destroyAll(this.getNativePopoutBridge() ?? undefined);
     for (const m of this.subMaps.values()) {
       m.canvas.remove();
     }
@@ -1833,6 +1913,8 @@ export class NativeShell extends InGameShellController {
     this.settingsOverlay.setAllowFloating(this.mode === 'ingame');
     this.refreshSendButton();
     if (this.mode === 'launcher') {
+      this.cancelStandalonePopoutPrewarm();
+      this.closeAllPopOuts();
       this.cancelRecovery();
       this.closeExitConfirmDialog(false);
       this.closeControlsHelp(false);
@@ -1845,6 +1927,7 @@ export class NativeShell extends InGameShellController {
       this.reportStageRect(true);
       this.layoutOverlays();
       this.fitWindows();
+      this.scheduleStandalonePopoutPrewarm();
     }
   }
 
@@ -1909,6 +1992,10 @@ export class NativeShell extends InGameShellController {
       if (!this.developerMode) this.f3Visible = false;
       this.renderStatus();
       renderControls();
+    }
+    const rawStandalone = rawMsg.standaloneGameWindows ?? rawMsg.standalone_game_windows;
+    if (typeof rawStandalone === 'boolean') {
+      this.applyStandaloneGameWindowsSetting(rawStandalone);
     }
     this.settingsOverlay.applySettingsState(m);
     this.launcher?.applySettingsState(m);
@@ -3405,6 +3492,21 @@ export class NativeShell extends InGameShellController {
       }
     }
 
+    if (fromPopout && from.popout && !from.popout.closed && from.popout.isNativeManaged && state && data.generation === state.gen) {
+      if (data.dmrunNativePopoutDrag === true) {
+        from.popout.startNativeDrag();
+        return;
+      }
+      if (typeof data.dmrunNativePopoutResize === 'string') {
+        const dir = data.dmrunNativePopoutResize.toLowerCase();
+        if (dir === 'n' || dir === 's' || dir === 'e' || dir === 'w' ||
+            dir === 'ne' || dir === 'nw' || dir === 'se' || dir === 'sw') {
+          from.popout.startNativeResize(dir as NativePopoutResizeDir);
+        }
+        return;
+      }
+    }
+
     if (!fromPopout && data.dmrunFocus === true && state && data.generation === state.gen && !from.box.inert) {
       this.clearFrameHostSelection(from.frame);
       this.floating.focus(from.id);
@@ -3637,6 +3739,8 @@ export class NativeShell extends InGameShellController {
   }
 
   dispose(): void {
+    this.cancelStandalonePopoutPrewarm();
+    this.closeAllPopOuts();
     this.host.inspector?.toggleInspector(false);
     this.panelKeys.reset();
     this.releaseFrameWalk();
