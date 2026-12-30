@@ -3738,20 +3738,29 @@ export class SettingsOverlay {
     const { width, height } = canvas;
     ctx.clearRect(0, 0, width, height);
 
+    const rootStyle = typeof this.win.getComputedStyle === 'function'
+      ? this.win.getComputedStyle(this.doc.documentElement)
+      : null;
+    const isLight = this.doc.documentElement.dataset.theme === 'light';
+    const accentColor = rootStyle?.getPropertyValue('--accent').trim() || (isLight ? '#2459bd' : '#4b83f0');
+    const warnColor = rootStyle?.getPropertyValue('--warn').trim() || '#d97706';
+
     const maxMs = 33.3;
     const y60 = height - Math.min(1, 16.6 / maxMs) * height;
-    const isLight = this.doc.documentElement.dataset.theme === 'light';
-    ctx.strokeStyle = isLight ? 'rgba(135, 68, 13, 0.22)' : 'rgba(255, 197, 138, 0.24)';
+    const prevAlpha = typeof ctx.globalAlpha === 'number' ? ctx.globalAlpha : 1;
+    ctx.globalAlpha = 0.3;
+    ctx.strokeStyle = warnColor;
     ctx.lineWidth = 1;
     ctx.beginPath();
     ctx.moveTo(0, y60);
     ctx.lineTo(width, y60);
     ctx.stroke();
+    ctx.globalAlpha = prevAlpha;
 
     if (samples.length < 2) return;
     const stepX = width / (MAX_SPARKLINE_SAMPLES - 1);
     const n = samples.length;
-    ctx.strokeStyle = isLight ? '#87440d' : '#ffc58a';
+    ctx.strokeStyle = accentColor;
     ctx.lineWidth = 1.6;
     ctx.beginPath();
     for (let i = 0; i < n; i++) {

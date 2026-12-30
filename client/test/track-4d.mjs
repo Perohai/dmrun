@@ -292,6 +292,12 @@ test('replayBrowser opens file picker on empty path, opens replay dir, and confi
   };
   replayBrowser(document.getElementById('root'), adapter, 'zh-Hans');
   await new Promise((r) => setTimeout(r, 10));
+  const textInputs = [...document.querySelectorAll('input:not([type="file"])')];
+  assert.equal(textInputs.length, 2, 'native replay browser renders address and assets inputs');
+  for (const input of textInputs) {
+    assert.equal(input.classList.contains('dm-input'), true, 'replay inputs should use .dm-input styling');
+    assert.equal(input.classList.contains('dm-replay-row'), false, 'replay inputs should not inherit .dm-replay-row pointer/row styling');
+  }
   const buttons = [...document.querySelectorAll('button')];
   const openBtn = buttons.find((b) => b.textContent === '打开路径或链接');
   const dirBtn = buttons.find((b) => b.textContent === '打开录像目录');

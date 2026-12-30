@@ -97,6 +97,9 @@ body[data-native-mode="ingame"][data-window-fullscreen="true"] #fullscreen-hotzo
   user-select: none;
   -webkit-user-select: none;
 }
+#game-titlebar:not(:has(#gtb-locale-menu:not([hidden]))) {
+  overflow: hidden;
+}
 body[data-window-fullscreen="true"] #game-titlebar:not(.fs-reveal),
 body[data-window-frameless="false"] #game-titlebar {
   display: none !important;
@@ -110,11 +113,15 @@ body[data-window-fullscreen="true"] #game-titlebar.fs-reveal {
   display: inline-flex;
   align-items: center;
   gap: 7px;
+  flex: 0 1 auto;
   min-width: 0;
   max-width: 60%;
+  overflow: hidden;
 }
 .gtb-mark { flex: none; }
 #gtb-title {
+  flex: 0 1 auto;
+  min-width: 0;
   font-size: 12px;
   font-weight: 660;
   color: var(--fg);
@@ -143,9 +150,14 @@ body[data-window-fullscreen="true"] #game-titlebar.fs-reveal {
   background: rgb(var(--accent-rgb) / .12);
 }
 .gtb-drag {
-  flex: 1;
-  min-width: 16px;
+  flex: 1 1 16px;
+  min-width: 4px;
   height: 100%;
+}
+@media (max-width: 560px) {
+  #game-titlebar { gap: 4px; }
+  .gtb-brand { gap: 5px; max-width: none; }
+  .gtb-metrics { display: none; }
 }
 .gtb-actions {
   display: inline-flex;
@@ -1433,7 +1445,9 @@ body[data-window-platform="linux"] :is(
   .dm-settings-backdrop.open,
   .dm-modal-back,
   .dm-hero-btn-outline,
+  .dm-hero-banner-dots,
   .dm-hero-carousel,
+  .win-popout-pill,
   #replay-hud,
   .dm-inspector-panel
 ) {

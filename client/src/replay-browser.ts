@@ -258,10 +258,10 @@ export function replayBrowser(
   const address=doc.createElement('input');
   address.placeholder=tr('addressPlaceholder');
   address.setAttribute('aria-label',address.placeholder);
-  address.className='dm-replay-row';
+  address.className='dm-input dm-replay-input';
   const assets=doc.createElement('input');
   assets.id='dm-replay-assets';
-  assets.className='dm-replay-row';
+  assets.className='dm-input dm-replay-input';
   assets.placeholder=tr('assetsPlaceholder');
   assets.setAttribute('aria-label',assets.placeholder);
   const open=doc.createElement('button');

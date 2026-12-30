@@ -1910,6 +1910,26 @@ test('Home Hero auto-rotation advances across stations, renders carousel control
     'when fewer than 2 stations are online, rotation must cover all discovered stations',
   );
 
+  // Entering native in-game mode (nativeMode !== 'launcher') pauses hero rotation immediately.
+  document.body.dataset.nativeMode = 'ingame';
+  const beforeIngame = document.getElementById('dm-home-hero').textContent;
+  await new Promise((r) => setTimeout(r, 110));
+  assert.equal(document.getElementById('dm-home-hero').textContent, beforeIngame, 'nativeMode="ingame" must pause hero rotation');
+  document.body.dataset.nativeMode = 'launcher';
+
+  // Window blur pauses hero rotation and window focus resumes it cleanly.
+  window.dispatchEvent(new window.Event('blur'));
+  const beforeBlur = document.getElementById('dm-home-hero').textContent;
+  await new Promise((r) => setTimeout(r, 110));
+  assert.equal(document.getElementById('dm-home-hero').textContent, beforeBlur, 'window blur must pause hero rotation');
+  window.dispatchEvent(new window.Event('focus'));
+  const resumedTarget = /Gamma Offline/.test(beforeBlur) ? /Alpha Deck/ : /Gamma Offline/;
+  assert.equal(
+    await waitForCondition(() => resumedTarget.test(document.getElementById('dm-home-hero')?.textContent ?? '')),
+    true,
+    'window focus must resume hero rotation',
+  );
+
   // Switching away from Home tab and disposing must cleanly stop the rotation timer (zero leaked ticks).
   app.selectTab('studio');
   app.dispose();
@@ -4259,6 +4279,10 @@ test('Workshop remote switcher, Operator fleet World Builder attach, and embedde
   // 3. Top view switcher in dm-studio-embed-bar switches views via postMessage without reloading iframe.
   const nav = document.getElementById('dm-studio-embed-nav');
   assert.ok(nav, 'embedded Studio bar must contain view switcher nav');
+  assert.equal(nav.style.borderRadius, '', 'flat-theme.css should control embed nav borderRadius');
+  for (const btn of nav.querySelectorAll('button')) {
+    assert.equal(btn.style.borderRadius, '', 'flat-theme.css should control embed nav tab borderRadius');
+  }
   const views = Array.from(nav.querySelectorAll('[data-studio-embed-view]')).map((b) => b.dataset.studioEmbedView);
   assert.deepEqual(views, ['overview', 'operator', 'atelier', 'developer', 'access']);
   assert.equal(nav.querySelector('[data-studio-embed-view="atelier"]').getAttribute('aria-pressed'), 'true');

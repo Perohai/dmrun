@@ -8094,7 +8094,7 @@ async function openPlayback(source:File|string, explicitLocale?:string | null, i
   };
   const fail=(error:unknown)=>{
     const notice=document.createElement('button');
-    notice.style.cssText='position:fixed;inset:30%;z-index:2147483647;background:#17202c;color:white;border-radius:12px;border:1px solid #eab77852;padding:16px;cursor:pointer';
+    notice.style.cssText='position:fixed;inset:30%;z-index:2147483647;background:var(--bg-2);color:var(--fg);border-radius:6px;border:1px solid var(--win-edge,var(--edge));border-left:3px solid var(--bad,#d13438);padding:16px;font:500 13px/1.5 var(--font,system-ui);box-shadow:var(--shadow,0 8px 24px rgb(0 0 0 / .45));cursor:pointer';
     notice.textContent=String(error)+' · '+replayText(locale, 'returnToLauncher');
     notice.onclick=close;
     document.body.append(notice);

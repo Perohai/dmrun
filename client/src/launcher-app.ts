@@ -293,6 +293,7 @@ export class LauncherApp {
   private heroRotateTimer: ReturnType<typeof setInterval> | null = null;
   private heroRotationPaused = false;
   private heroUserPinned = false;
+  private windowFocused = true;
 
   // Per-station Hero multi-banner cross-fade carousel state
   private readonly heroBannerRotateIntervalMs: number;
@@ -422,6 +423,8 @@ export class LauncherApp {
     this.root.dataset.launcherHost = this.adapter.mode;
     if (typeof this.win.addEventListener === 'function') {
       this.win.addEventListener('resize', () => this.syncActiveHeroFit(), { signal: this.listeners.signal });
+      this.win.addEventListener('blur', () => { this.windowFocused = false; }, { signal: this.listeners.signal });
+      this.win.addEventListener('focus', () => { this.windowFocused = true; }, { signal: this.listeners.signal });
     }
 
     this.barEl = this.doc.createElement('header');
@@ -1141,7 +1144,6 @@ export class LauncherApp {
     nav.className = 'dm-seg dm-studio-embed-nav';
     nav.setAttribute('role', 'tablist');
     nav.style.padding = '2px';
-    nav.style.borderRadius = '7px';
     nav.style.gap = '2px';
     nav.style.marginLeft = '4px';
     nav.style.flexShrink = '0';
@@ -1164,7 +1166,6 @@ export class LauncherApp {
       tabBtn.style.height = '22px';
       tabBtn.style.padding = '0 8px';
       tabBtn.style.fontSize = '11.5px';
-      tabBtn.style.borderRadius = '5px';
       tabBtn.textContent = this.t(item.key);
       tabBtn.addEventListener('click', () => this.switchEmbeddedStudioView(item.view));
       nav.append(tabBtn);
@@ -2260,9 +2261,10 @@ export class LauncherApp {
     if (
       !this.isHomeTab() ||
       this.heroRotationPaused ||
+      !this.windowFocused ||
       this.hasOpenModal() ||
       this.doc.hidden ||
-      this.doc.body.dataset.nativeMode === 'game' ||
+      (this.adapter.mode === 'native' && this.doc.body.dataset.nativeMode !== 'launcher') ||
       this.addingStation ||
       this.reducedMotion
     ) {
@@ -2290,10 +2292,11 @@ export class LauncherApp {
     if (
       !this.isHomeTab() ||
       this.heroRotationPaused ||
+      !this.windowFocused ||
       this.heroUserPinned ||
       this.hasOpenModal() ||
       this.doc.hidden ||
-      this.doc.body.dataset.nativeMode === 'game' ||
+      (this.adapter.mode === 'native' && this.doc.body.dataset.nativeMode !== 'launcher') ||
       this.addingStation
     ) {
       return;

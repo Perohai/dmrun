@@ -373,7 +373,7 @@ export class WebLauncherAdapter implements LauncherHostAdapter {
     const cleanAssetBase = resolveReplayApiBase(assetBase) || undefined;
     const frame = document.createElement('iframe');
     frame.title = replayText(locale, 'replayTitle');
-    frame.style.cssText = 'position:fixed;inset:0;width:100%;height:100%;border:none;z-index:2147483600;background:#101219';
+    frame.style.cssText = 'position:fixed;inset:0;width:100%;height:100%;border:none;z-index:2147483600;background:var(--bg, #181818)';
     const onMessage = (e: MessageEvent) => {
       if (e.origin !== location.origin || e.source !== frame.contentWindow) return;
       if (e.data === 'replay-ready') {

@@ -294,9 +294,15 @@ body[data-replay-mode="true"] #chat-pane > :not(.replay-dock-chat){display:none!
 :root[data-style="flat"] #replay-hud .log-item:hover .coord-pill{background:var(--accent-2,#2b67d5);color:#fff}
 :root[data-style="flat"] #replay-hud .stat-row{border-bottom-color:var(--line,#3e3e3e)}
 :root[data-style="flat"] .replay-dock-stat .stat-tabs button,:root[data-style="flat"] .replay-dock-chat .chat-filters button{border:0;border-radius:4px;background:var(--sel,#4c4c4c);color:var(--fg,#ffffff)}
+:root[data-style="flat"] .replay-dock-stat .stat-tabs button:hover,:root[data-style="flat"] .replay-dock-chat .chat-filters button:hover{background:var(--sel-hover,#585858);color:var(--fg,#ffffff)}
 :root[data-style="flat"] .replay-dock-stat .stat-tabs button[aria-pressed=true],:root[data-style="flat"] .replay-dock-chat .chat-filters button[aria-pressed=true]{background:var(--accent-2,#2b67d5);color:#fff}
+:root[data-style="flat"] .replay-dock-stat .stat-tabs button[aria-pressed=true]:hover,:root[data-style="flat"] .replay-dock-chat .chat-filters button[aria-pressed=true]:hover{background:var(--accent-hover,#2e70ea);color:#fff}
 :root[data-style="flat"] .replay-dock-chat input[type=search]{border-radius:4px;border-color:var(--line-2,#4c4c4c)}
-:root[data-style="flat"] .replay-dock-chat .log-item .log-cat,:root[data-style="flat"] .replay-dock-chat .log-item .coord-pill{border-radius:4px}
+:root[data-style="flat"] .replay-dock-chat input[type=search]:focus{border-color:var(--accent,#6fa0ff)}
+:root[data-style="flat"] .replay-dock-chat .log-item:hover{background:var(--hover,#434343);color:var(--fg,#ffffff)}
+:root[data-style="flat"] .replay-dock-chat .log-item .log-cat,:root[data-style="flat"] .replay-dock-chat .log-item .log-cat[data-cat]{border-radius:4px;background:var(--panel-2,#3e3e3e);color:var(--muted,#c2c2c2)}
+:root[data-style="flat"] .replay-dock-chat .log-item .coord-pill{border-radius:4px;background:var(--win-selected,#1f3257);color:var(--accent,#6fa0ff)}
+:root[data-style="flat"] .replay-dock-chat .log-item:hover .coord-pill{background:var(--accent-2,#2b67d5);color:#fff}
 `;
   root.append(style);
   const el = <K extends keyof HTMLElementTagNameMap>(tag:K, parent:HTMLElement=root)=>{

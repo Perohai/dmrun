@@ -2983,7 +2983,7 @@ export function watchWarmRound(doc: Document, plan: {previous:number; delay:numb
   note.id = 'round-transition';
   note.setAttribute('role','status');
   note.textContent = locale.startsWith('zh') ? '正在切换到下一局…' : 'Switching to Next Round…';
-  note.style.cssText = 'position:absolute;top:5%;left:50%;transform:translateX(-50%);pointer-events:none;z-index:12;padding:9px 18px;border:1px solid #70ddff70;border-radius:20px;background:#091923ed;color:#d8f6ff;font:600 14px system-ui;white-space:nowrap;box-shadow:0 4px 16px #0006';
+  note.style.cssText = 'position:absolute;top:5%;left:50%;transform:translateX(-50%);pointer-events:none;z-index:12;padding:9px 16px;border:1px solid var(--win-edge,var(--edge));border-left:3px solid var(--accent);border-radius:6px;background:var(--bg-2);color:var(--fg);font:500 13px/1.4 var(--font,system-ui);white-space:nowrap;box-shadow:var(--shadow-sm,0 4px 12px rgb(0 0 0 / .4))';
   doc.getElementById('stage')?.append(note);
   const controller = new AbortController();
   const {signal} = controller;

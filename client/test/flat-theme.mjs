@@ -162,6 +162,124 @@ test('flat theme covers replay HUD, pop-out OS windows, pop-out pill, and acoust
   assert.equal(fakePopup.document.documentElement.dataset.style, 'flat');
   assert.match(fakePopup.document.head.querySelector('style')?.textContent ?? '', /--pop-accent:\s*#6fa0ff/);
   session.closeFromHost();
+
+  // 4. Docked replay chat in flat mode uses neutral theme-safe pills and restores hover styles
+  assert.match(replayStyle, /:root\[data-style="flat"\]\s+\.replay-dock-chat\s+\.log-item\s+\.log-cat\[data-cat\]\{[^}]*background:var\(--panel-2/);
+  assert.match(replayStyle, /:root\[data-style="flat"\]\s+\.replay-dock-stat\s+\.stat-tabs\s+button:hover/);
+  assert.match(replayStyle, /:root\[data-style="flat"\]\s+\.replay-dock-chat\s+\.chat-filters\s+button:hover/);
+  assert.match(replayStyle, /:root\[data-style="flat"\]\s+\.replay-dock-chat\s+\.log-item:hover\{[^}]*background:var\(--hover/);
+});
+
+test('flat theme light launcher topbar, dossier overlay contrast, glassmorphism removal, toast accents, and chrome polish', t => {
+  // P0 #3: Light Launcher topbar must NOT be overridden by in-game #dedede/#f1f1f1 bar tokens
+  const inGameBarRule = /:root\[data-style="flat"\]\[data-theme="light"\]\s+#game-titlebar,\s*:root\[data-style="flat"\]\[data-theme="light"\]\s+:is\(([^)]+)\)\s*\{([^}]*)\}/.exec(css);
+  assert.ok(inGameBarRule, 'in-game light titlebar token override must exist');
+  assert.doesNotMatch(inGameBarRule[1], /\.dm-lbar\b/, '.dm-lbar must not be overridden with #cbcbcb in-game bar tokens');
+  assert.match(inGameBarRule[2], /--hover:\s*#dedede;/);
+  assert.match(inGameBarRule[2], /--sel:\s*#f1f1f1;/);
+  const launcherBarRule = /:root\[data-style="flat"\]\[data-theme="light"\]\s+body:is\(\[data-launcher-mode="web"\],\s*\[data-native-mode="launcher"\]\)\s+:is\([^)]*\.dm-lbar[^)]*\)\s*\{([^}]*)\}/.exec(css);
+  assert.ok(launcherBarRule, 'Light Launcher bars must restore high-contrast light-slate hover/sel');
+  assert.match(launcherBarRule[1], /--hover:\s*#edf1f8;/);
+  assert.match(launcherBarRule[1], /--sel:\s*#d8dfeb;/);
+
+  // P0 #4: Station dossier banner overlay remaps light-ink tokens with >= 4.5:1 contrast over dark scrim
+  const dossierMatch = /:root\[data-style="flat"\]\s+\.dm-dossier-banner-overlay\s*\{([^}]*)\}/.exec(css);
+  assert.ok(dossierMatch, 'flat dossier banner overlay rule must exist');
+  const dossierVars = Object.fromEntries([...dossierMatch[1].matchAll(/--([\w-]+):\s*(#[\da-f]{6});/g)].map(([, k, v]) => [k, v]));
+  const dossierBg = /background:\s*(rgb\([^)]*\))/.exec(dossierMatch[1])?.[1];
+  assert.ok(dossierBg, 'dossier overlay must declare scrim background');
+  for (const photo of ['#000000', '#ffffff']) {
+    const surface = blend(dossierBg, photo);
+    for (const token of ['fg', 'muted', 'ok', 'warn', 'bad']) {
+      assert.ok(dossierVars[token], `dossier overlay must define --${token}`);
+      const ratio = contrast(dossierVars[token], surface);
+      assert.ok(ratio >= 4.5, `dossier --${token} on ${photo} photo scrim: ${ratio.toFixed(2)}`);
+    }
+  }
+
+  // P1 #5: Zero glassmorphism in flat mode (.dm-hero-banner-dots, .overlay.overlay-blur) & Linux blur kill-list
+  assert.match(css, /:root\[data-style="flat"\]\s+\.dm-hero-banner-dots\s*\{[^}]*backdrop-filter:\s*none;/);
+  assert.match(css, /:root\[data-style="flat"\]\s+\.overlay\.overlay-blur\s*\{[^}]*backdrop-filter:\s*none;/);
+  const nativeCss = read('../src/native-shell.css');
+  assert.match(nativeCss, /body\[data-window-platform="linux"\]\s+:is\([^)]*\.dm-hero-banner-dots[^)]*\)/);
+
+  // P1 #7: Toast 3px severity accents & danger button hover affordance
+  for (const sel of ['\\.dm-settings-toast', '\\.dm-ltoast']) {
+    assert.match(css, new RegExp(`:root\\[data-style="flat"\\]\\s+${sel}\\s*\\{[^}]*border-left:\\s*3px solid var\\(--accent\\);`));
+    assert.match(css, new RegExp(`:root\\[data-style="flat"\\]\\s+${sel}\\[data-severity="success"\\]\\s*\\{[^}]*border-left-color:\\s*var\\(--ok\\);`));
+    assert.match(css, new RegExp(`:root\\[data-style="flat"\\]\\s+${sel}\\[data-severity="warning"\\]\\s*\\{[^}]*border-left-color:\\s*var\\(--warn\\);`));
+    assert.match(css, new RegExp(`:root\\[data-style="flat"\\]\\s+${sel}\\[data-severity="error"\\]\\s*\\{[^}]*border-left-color:\\s*var\\(--bad\\);`));
+  }
+  assert.match(css, /:root\[data-style="flat"\]\s+\.dm-setting-btn\.danger\s*\{[^}]*color:\s*var\(--bad\);/);
+  assert.match(css, /:root\[data-style="flat"\]\s+\.dm-setting-btn\.danger:hover:not\(:disabled,\s*\[aria-disabled="true"\]\)\s*\{[^}]*background:\s*var\(--bad\);/);
+
+  // P1 #8: Floating settings drawer flat chrome outside media query + balanced header title spacer
+  const beforeMedia641 = css.split('@media (min-width: 641px)')[0];
+  assert.match(beforeMedia641, /:root\[data-style="flat"\]\s+\.dm-settings-floating\s+\.dm-settings-drawer\s*\{[^}]*border-radius:\s*8px;/);
+  assert.match(css, /:root\[data-style="flat"\]\s+\.dm-settings-head::before\s*\{[^}]*content:\s*""/);
+
+  // P2: Chrome polish (34px .win-bar, var(--bg-2) skin-window-body, .insp-edge divider, replay mode badge, narrow titlebar & studio bar)
+  const indexHtml = read('../index.html');
+  assert.match(indexHtml, /\.skin-window-body\s*\{[^}]*background:\s*var\(--bg-2\);/);
+  assert.match(indexHtml, /\.win-bar\s*\{\s*height:\s*34px;/);
+  assert.match(css, /:root\[data-style="flat"\]\s+\.win-bar\s*\{[^}]*height:\s*34px;/);
+  assert.match(css, /:root\[data-style="flat"\]\s+\.insp-edge\s*\{[^}]*border-bottom-color:\s*var\(--edge\);/);
+  const launcherCss = read('../src/launcher-app.css');
+  assert.match(launcherCss, /\.dm-studio-embed-bar\s*\{[^}]*overflow-x:\s*auto;/);
+  assert.match(launcherCss, /\.dm-replay-mode\s*\{[^}]*background:\s*var\(--panel-2\);/);
+  assert.doesNotMatch(launcherCss, /\.dm-replay-mode\s*\{[^}]*148 163 184/);
+  assert.match(nativeCss, /#game-titlebar:not\(:has\(#gtb-locale-menu:not\(\[hidden\]\)\)\)\s*\{\s*overflow:\s*hidden;\s*\}/);
+
+  // P1 #6: SettingsOverlay sparkline reads computed --accent / --warn with flat blue/amber fallbacks (no legacy #ffc58a / #87440d)
+  const { window } = new JSDOM('<!doctype html><html data-theme="dark" data-style="flat"><body></body></html>', { url: 'https://game.example/' });
+  t.after(() => window.close());
+  const strokes = [];
+  const origCreate = window.document.createElement.bind(window.document);
+  window.document.createElement = (tag, opts) => {
+    const el = origCreate(tag, opts);
+    if (String(tag).toLowerCase() === 'canvas') {
+      el.getContext = () => ({
+        clearRect() {},
+        beginPath() {},
+        moveTo() {},
+        lineTo() {},
+        stroke() { strokes.push(this.strokeStyle); },
+        strokeStyle: '',
+        lineWidth: 1,
+        globalAlpha: 1,
+      });
+    }
+    return el;
+  };
+  const overlay = new SettingsOverlay({ doc: window.document, mount: window.document.body, isNative: true, locale: 'en', callbacks: {
+    onUpdateSettings() {}, onSetTelemetryStream() {}, onSaveSsoProviders() {}, onSaveDirectoryMirrors() {},
+  } });
+  t.after(() => overlay.dispose());
+  overlay.applySettingsState({ developerMode: true });
+  overlay.open('telemetry');
+  strokes.length = 0;
+  overlay.drawSparkline([8, 12, 16, 14]);
+  assert.deepEqual(strokes, ['#d97706', '#4b83f0']);
+  window.document.documentElement.dataset.theme = 'light';
+  strokes.length = 0;
+  overlay.drawSparkline([8, 12, 16, 14]);
+  assert.deepEqual(strokes, ['#d97706', '#2459bd']);
+  window.document.documentElement.style.setProperty('--accent', '#6fa0ff');
+  window.document.documentElement.style.setProperty('--warn', '#f0b24a');
+  strokes.length = 0;
+  overlay.drawSparkline([8, 12, 16, 14]);
+  assert.deepEqual(strokes, ['#f0b24a', '#6fa0ff']);
+
+  // P1 #6: No pre-flat hardcoded neon/amber/navy inline styles in shell.ts, main.ts, launcher-adapters.ts
+  const shellSrc = read('../src/shell.ts');
+  assert.doesNotMatch(shellSrc, /#70ddff70|#091923ed/);
+  assert.match(shellSrc, /border-left:3px solid var\(--accent\)/);
+  const mainSrc = read('../src/main.ts');
+  assert.doesNotMatch(mainSrc, /#17202c|#eab77852/);
+  assert.match(mainSrc, /border-left:3px solid var\(--bad,#d13438\)/);
+  const adaptersSrc = read('../src/launcher-adapters.ts');
+  assert.doesNotMatch(adaptersSrc, /background:#101219/);
+  assert.match(adaptersSrc, /background:var\(--bg, #181818\)/);
 });
 
 function splitSelectors(head) {
