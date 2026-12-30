@@ -412,12 +412,16 @@ impl Auth {
         db.busy_timeout(std::time::Duration::from_secs(5))?;
         Self::init_schema(&mut db)?;
         if override_db.is_none() {
-            let tx = db.transaction()?;
             let legacy = crate::accounts::Accounts::open(dir)?;
-            for key in legacy.keys() {
-                tx.execute("INSERT OR IGNORE INTO reserved_keys VALUES (?)", [key])?;
+            let mut legacy_keys = legacy.keys().peekable();
+            if legacy_keys.peek().is_some() {
+                let tx = db.transaction()?;
+                for key in legacy_keys {
+                    tx.execute("INSERT OR IGNORE INTO reserved_keys VALUES (?)", [key])?;
+                }
+                tx.commit()?;
             }
-            let conflict: Option<String> = tx
+            let conflict: Option<String> = db
                 .query_row(
                     "SELECT ckey FROM reserved_keys JOIN users USING(ckey) WHERE byond_ckey IS NULL
                  AND NOT EXISTS(SELECT 1 FROM sso_links WHERE user_id=users.id) LIMIT 1",
@@ -428,7 +432,6 @@ impl Auth {
             if let Some(key) = conflict {
                 anyhow::bail!("reserved ckey {key} already belongs to an unverified email account");
             }
-            tx.commit()?;
         }
         Ok(service)
     }
@@ -475,7 +478,11 @@ impl Auth {
     }
 
     fn init_schema(db: &mut Connection) -> rusqlite::Result<()> {
-        db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=OFF;")?;
+        let journal_mode: String = db.pragma_query_value(None, "journal_mode", |r| r.get(0))?;
+        if !journal_mode.eq_ignore_ascii_case("wal") {
+            db.pragma_update(None, "journal_mode", "WAL")?;
+        }
+        db.pragma_update(None, "foreign_keys", false)?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let version: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
         if version == 0 {

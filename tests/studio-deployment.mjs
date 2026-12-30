@@ -182,7 +182,8 @@ try {
   assert.match(active.deployment.active_sha256, /^[0-9a-f]{64}$/);
   assert.ok(active.deployment.last_success_ms);
   const bad = '    var/datum/item = null\n    world.log << item.type\n';
-  const v3 = version('broken', bad);
+  const scratchSave = '    var/savefile/T = new("tmp/dummy-save-1.sav")\n    T["icon"] << "scratch"\n    T.Flush()\n';
+  const v3 = version('broken', scratchSave + bad);
   await api('/idle/deploy',{mode:'round_end'});
   assert.equal((await deployments()).candidate_commit, v3);
   await waitFor(async () => (await deployments()).phase === 'rolled_back' && (await getReady()).ready,
@@ -192,7 +193,8 @@ try {
   assert.equal((await deployments()).rollback_count, 1);
   await waitFor(async () => (await recentDecisions()).startupError, 'specific startup error diagnostic');
   assert.match(readFileSync(marker, 'utf8'), /boot broken\s*boot v2/);
-  console.log('PASS startup failure restores previous SHA before opening the replacement');
+  assert.ok(existsSync(join(live, 'tmp', 'dummy-save-1.sav')));
+  console.log('PASS startup failure with ephemeral tmp/*.sav restores previous SHA before opening the replacement');
 
   version('storage-change', '    var/savefile/F = new("changed.sav")\n    F["version"] << "later"\n    F.Flush()\n' + bad);
   await api('/idle/deploy',{mode:'immediate'});
@@ -201,7 +203,12 @@ try {
   assert.equal((await runtime()).pid, null);
   assert.match(readFileSync(join(live, 'changed.sav'), 'utf8'), /later/);
   assert.equal(readFileSync(marker, 'utf8').trim().split(/boot /).at(-1), 'storage-change');
-  console.log('PASS changed save blocks automatic rollback to the old executable');
+  const blockedLogs = (await api('/idle/logs?tail=100')).lines
+    .filter(line => line.stream === 'studio')
+    .map(line => line.text)
+    .join('\n');
+  assert.match(blockedLogs, /rollback blocked \(added:changed\.sav\)/);
+  console.log('PASS changed save blocks automatic rollback to the old executable and names the changed file');
 } finally {
   socket?.close();
   await api('/idle/stop',{}).catch(()=>{});

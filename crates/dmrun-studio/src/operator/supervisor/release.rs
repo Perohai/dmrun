@@ -503,6 +503,87 @@ impl Supervisor {
     }
 }
 
+/// Ephemeral scratch or DMRun-owned cache/diagnostic directories inside a game
+/// worktree. Skipping them during rollback storage inspection prevents false
+/// `rollback_blocked` stops (for example `/tg/station`'s `tmp/dummy-save-*.sav`
+/// written by `icon2base64()` during `world/New`) and avoids walking large
+/// extracted asset caches such as `data/dmrun-rsc`.
+fn is_ephemeral_storage_dir(rel_lower: &str) -> bool {
+    matches!(
+        rel_lower,
+        "tmp"
+            | "data/dmrun-cache"
+            | "data/dmrun-rsc"
+            | "data/dmrun-movement"
+            | "data/replays"
+            | "data/incidents"
+    )
+}
+
+/// DMRun-owned internal SQLite stores (and their WAL/SHM/journal sidecars) that
+/// the engine itself initializes at boot while admission is held closed.
+/// Because no players or auth mutations are admitted before `Operation::Open`,
+/// schema/WAL touchups on these files never represent game save progress that
+/// would be unsafe to roll back across.
+fn is_dmrun_internal_storage_file(rel_lower: &str) -> bool {
+    rel_lower == "data/dmrun-auth.sqlite"
+        || rel_lower.starts_with("data/dmrun-auth.sqlite-")
+        || rel_lower == "data/dmrun-bans.sqlite3"
+        || rel_lower.starts_with("data/dmrun-bans.sqlite3-")
+}
+
+/// Summarize added, removed, or modified storage paths between two sorted
+/// `inspect_storage()` snapshots for actionable `rollback_blocked` diagnostics.
+fn changed_storage_paths(
+    dir: &Path,
+    before: &[(PathBuf, String)],
+    after: &[(PathBuf, String)],
+) -> Vec<String> {
+    let mut changed = Vec::new();
+    let mut i = 0;
+    let mut j = 0;
+    let format_rel = |p: &Path| {
+        p.strip_prefix(dir)
+            .unwrap_or(p)
+            .to_string_lossy()
+            .replace('\\', "/")
+    };
+    while i < before.len() && j < after.len() {
+        match before[i].0.cmp(&after[j].0) {
+            std::cmp::Ordering::Equal => {
+                if before[i].1 != after[j].1 {
+                    changed.push(format_rel(&after[j].0));
+                }
+                i += 1;
+                j += 1;
+            }
+            std::cmp::Ordering::Less => {
+                changed.push(format!("removed:{}", format_rel(&before[i].0)));
+                i += 1;
+            }
+            std::cmp::Ordering::Greater => {
+                changed.push(format!("added:{}", format_rel(&after[j].0)));
+                j += 1;
+            }
+        }
+    }
+    while i < before.len() {
+        changed.push(format!("removed:{}", format_rel(&before[i].0)));
+        i += 1;
+    }
+    while j < after.len() {
+        changed.push(format!("added:{}", format_rel(&after[j].0)));
+        j += 1;
+    }
+    const MAX_LISTED: usize = 5;
+    if changed.len() > MAX_LISTED {
+        let extra = changed.len() - MAX_LISTED;
+        changed.truncate(MAX_LISTED);
+        changed.push(format!("+{extra} more"));
+    }
+    changed
+}
+
 /// Compare local save generations across a failed, held startup. A change is
 /// a stop condition, never a reason to restore files over later progress.
 /// Declared external storage is skipped: other writers may share it and it can be large.
@@ -515,8 +596,14 @@ fn inspect_storage(dir: &Path, layout: &git::Layout, fingerprint: bool) -> anyho
             let name = entry.file_name();
             let name = name.to_string_lossy().to_ascii_lowercase();
             if name == ".git" { continue; }
-            if entry.path().strip_prefix(dir).ok().and_then(Path::to_str)
-                .is_some_and(|rel| layout.is_external(&rel.replace('\\', "/"))) { continue; }
+            let rel = entry
+                .path()
+                .strip_prefix(dir)
+                .ok()
+                .and_then(Path::to_str)
+                .map(|rel| rel.replace('\\', "/"));
+            if rel.as_deref().is_some_and(|rel| layout.is_external(rel)) { continue; }
+            let rel_lower = rel.as_deref().map(str::to_ascii_lowercase);
             let meta = std::fs::symlink_metadata(entry.path())?;
             if git::is_any_link(&meta) {
                 if git::storage_file(&name) {
@@ -529,8 +616,14 @@ fn inspect_storage(dir: &Path, layout: &git::Layout, fingerprint: bool) -> anyho
                     bail!("external storage needs an independent rollback check");
                 }
             } else if meta.is_dir() {
+                if rel_lower.as_deref().is_some_and(is_ephemeral_storage_dir) {
+                    continue;
+                }
                 dirs.push(entry.path());
             } else if git::storage_file(&name) {
+                if rel_lower.as_deref().is_some_and(is_dmrun_internal_storage_file) {
+                    continue;
+                }
                 anyhow::ensure!(meta.is_file(), "unsupported indirect storage");
                 if !fingerprint { continue; }
                 let mut file = std::fs::File::open(entry.path())?;
@@ -686,6 +779,250 @@ mod tests {
         assert_eq!(seen.len(), 1);
         assert!(seen[0].0.ends_with("local.sav"));
     }
+
+    #[test]
+    fn ephemeral_and_dmrun_internal_storage_paths_do_not_block_rollback() {
+        let root = tempfile::tempdir().unwrap();
+        let layout = git::Layout::default();
+        fs::create_dir_all(root.path().join("data/player_saves/a/alice")).unwrap();
+        fs::write(
+            root.path().join("data/player_saves/a/alice/preferences.json"),
+            r#"{"name":"Alice"}"#,
+        )
+        .unwrap();
+        fs::write(root.path().join("data/game.sqlite"), b"v1").unwrap();
+
+        let before = inspect_storage(root.path(), &layout, true).unwrap();
+        assert_eq!(before.len(), 2);
+
+        // Typical /tg/station startup scratch saves and DMRun internal engine stores.
+        fs::create_dir_all(root.path().join("tmp")).unwrap();
+        fs::write(root.path().join("tmp/dummy-save-1.sav"), b"icon-scratch-1").unwrap();
+        fs::write(root.path().join("tmp/dummy-save-2.sav"), b"icon-scratch-2").unwrap();
+        fs::create_dir_all(root.path().join("data/dmrun-cache")).unwrap();
+        fs::write(root.path().join("data/dmrun-cache/state.sqlite3"), b"cache").unwrap();
+        fs::create_dir_all(root.path().join("data/dmrun-rsc")).unwrap();
+        fs::write(root.path().join("data/dmrun-rsc/sprite.sav"), b"rsc").unwrap();
+        fs::create_dir_all(root.path().join("data/dmrun-movement")).unwrap();
+        fs::write(root.path().join("data/dmrun-movement/trace.sqlite3"), b"trace").unwrap();
+        fs::create_dir_all(root.path().join("data/replays")).unwrap();
+        fs::write(root.path().join("data/replays/index.sqlite"), b"replay").unwrap();
+        fs::create_dir_all(root.path().join("data/incidents")).unwrap();
+        fs::write(root.path().join("data/incidents/dump.db"), b"incident").unwrap();
+        fs::write(root.path().join("data/dmrun-auth.sqlite"), b"auth-db").unwrap();
+        fs::write(root.path().join("data/dmrun-auth.sqlite-wal"), b"auth-wal").unwrap();
+        fs::write(root.path().join("data/dmrun-auth.sqlite-shm"), b"auth-shm").unwrap();
+        fs::write(root.path().join("data/dmrun-bans.sqlite3"), b"bans-db").unwrap();
+        fs::write(root.path().join("data/dmrun-bans.sqlite3-wal"), b"bans-wal").unwrap();
+
+        let after_ephemeral = inspect_storage(root.path(), &layout, true).unwrap();
+        assert_eq!(before, after_ephemeral);
+
+        // Mutating real game savefiles or databases must still be detected immediately.
+        fs::write(root.path().join("changed.sav"), b"real-save").unwrap();
+        fs::write(root.path().join("data/game.sqlite"), b"v2").unwrap();
+        let after_real = inspect_storage(root.path(), &layout, true).unwrap();
+        assert_ne!(before, after_real);
+        let diff = changed_storage_paths(root.path(), &before, &after_real);
+        assert_eq!(diff, vec!["added:changed.sav", "data/game.sqlite"]);
+
+        // Symlinks targeting excluded names must still fail the indirect-storage guard.
+        #[cfg(unix)]
+        {
+            let sym_root = tempfile::tempdir().unwrap();
+            fs::create_dir_all(sym_root.path().join("data")).unwrap();
+            fs::write(sym_root.path().join("other.db"), b"x").unwrap();
+            std::os::unix::fs::symlink(
+                sym_root.path().join("other.db"),
+                sym_root.path().join("data/dmrun-auth.sqlite"),
+            )
+            .unwrap();
+            assert!(inspect_storage(sym_root.path(), &layout, false).is_err());
+        }
+    }
+
+    #[test]
+    fn changed_storage_paths_reports_added_modified_and_removed_files() {
+        let dir = Path::new("/srv/game");
+        let before = vec![
+            (dir.join("a.sav"), "1".into()),
+            (dir.join("b.sav"), "2".into()),
+            (dir.join("data/c.sqlite"), "3".into()),
+        ];
+        let after = vec![
+            (dir.join("a.sav"), "1".into()),
+            (dir.join("data/c.sqlite"), "3-mod".into()),
+            (dir.join("data/d.sav"), "4".into()),
+        ];
+        assert_eq!(
+            changed_storage_paths(dir, &before, &after),
+            vec!["removed:b.sav", "data/c.sqlite", "added:data/d.sav"]
+        );
+
+        let many_after: Vec<(PathBuf, String)> = (0..7)
+            .map(|i| (dir.join(format!("save-{i}.sav")), format!("h{i}")))
+            .collect();
+        let truncated = changed_storage_paths(dir, &[], &many_after);
+        assert_eq!(truncated.len(), 6);
+        assert_eq!(truncated.last().map(String::as_str), Some("+2 more"));
+    }
+
+    #[test]
+    fn verify_rollback_health_allows_preexisting_runtime_errors_only_when_permitted() {
+        use serde_json::json;
+        let mut tele = LiveTelemetry {
+            online: true,
+            ready: true,
+            boot: 100,
+            tick: 10,
+            epoch: Some(7),
+            save_warnings: Some(0),
+            runtime_errors: Some(0),
+            ..Default::default()
+        };
+        let mut health = json!({
+            "deployment": { "save_warnings": 0, "runtime_errors": 0 }
+        });
+
+        assert_eq!(verify_rollback_health(&tele, &health, false).unwrap(), 0);
+        assert_eq!(verify_rollback_health(&tele, &health, true).unwrap(), 0);
+
+        // Pre-existing non-fatal DM runtime errors: rejected for Git rollbacks,
+        // allowed for engine-only rollbacks on an unchanged checkout.
+        tele.runtime_errors = Some(2);
+        health["deployment"]["runtime_errors"] = json!(2);
+        assert!(verify_rollback_health(&tele, &health, false).is_err());
+        assert_eq!(verify_rollback_health(&tele, &health, true).unwrap(), 2);
+
+        // Missing/malformed runtime_errors field must still be rejected even when permitted.
+        health["deployment"]["runtime_errors"] = serde_json::Value::Null;
+        assert!(verify_rollback_health(&tele, &health, true).is_err());
+        health["deployment"]["runtime_errors"] = json!(2);
+
+        // Non-persistent save warnings must ALWAYS block rollback confirmation.
+        tele.save_warnings = Some(1);
+        health["deployment"]["save_warnings"] = json!(1);
+        assert!(verify_rollback_health(&tele, &health, true).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn confirm_rollback_accepts_engine_only_restore_with_preexisting_runtime_errors() {
+        use crate::operator::store::CreateInstanceRequest;
+        use serde_json::json;
+        use std::sync::atomic::AtomicU64;
+
+        let temp = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(&temp.path().join("studio")).unwrap());
+        let live = temp.path().join("work");
+        fs::create_dir(&live).unwrap();
+        let image = temp.path().join("dmrun-old");
+        fs::write(&image, b"old-binary").unwrap();
+
+        let mock = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let port = mock.server_addr().to_ip().unwrap().port();
+        store
+            .create(CreateInstanceRequest {
+                id: Some("game".into()),
+                name: "Game".into(),
+                worktree_dir: Some(live.to_str().unwrap().to_owned()),
+                http_port: Some(port),
+                bind_addr: Some("127.0.0.1".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        let sup = Arc::new(Supervisor::new(
+            store.clone(),
+            None,
+            Arc::new(AtomicBool::new(false)),
+        ));
+
+        let sleeper = Command::new("sleep")
+            .arg("30")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = sleeper.id();
+        let managed = Arc::new(ManagedChild {
+            generation: 1,
+            pid,
+            stop_requested: Arc::new(AtomicBool::new(false)),
+            child: Arc::new(Mutex::new(Some(sleeper))),
+            binary: Binary::pin(&image).unwrap(),
+            workspace: Mutex::new(None),
+            plan: Mutex::default(),
+            polling: Mutex::default(),
+            accepted: AtomicBool::new(false),
+            ever_ready: AtomicBool::new(false),
+            lkg_recorded: AtomicBool::new(false),
+        });
+        sup.processes
+            .lock()
+            .unwrap()
+            .insert("game".into(), managed.clone());
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let tick = Arc::new(AtomicU64::new(10));
+        let tick_bg = Arc::clone(&tick);
+        let worker = thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
+                let Ok(Some(req)) = mock.recv_timeout(Duration::from_millis(50)) else {
+                    continue;
+                };
+                let body = match req.url() {
+                    "/healthz" => json!({
+                        "status": "ok",
+                        "pid": pid,
+                        "boot": 1001,
+                        "deployment": {
+                            "protocol": PROTOCOL,
+                            "epoch": 42,
+                            "holding": false,
+                            "save_warnings": 0,
+                            "runtime_errors": 1
+                        }
+                    }),
+                    "/readyz" => {
+                        let cur = tick_bg.fetch_add(1, Ordering::Relaxed);
+                        json!({ "ready": true, "tick": cur, "players": 0 })
+                    }
+                    "/status" => json!({ "boot": 1001, "players": 0 }),
+                    _ => {
+                        let _ = req.respond(tiny_http::Response::empty(404));
+                        continue;
+                    }
+                };
+                let _ = req.respond(tiny_http::Response::from_string(body.to_string()));
+            }
+        });
+
+        let base = format!("http://127.0.0.1:{port}");
+        // Git rollback still rejects runtime_errors > 0.
+        let strict_err = sup.confirm_rollback("game", &base, pid, false).unwrap_err();
+        assert!(format!("{strict_err:#}").contains("runtime_errors=1"));
+        assert!(!managed.accepted.load(Ordering::Acquire));
+
+        // Engine-only rollback accepts the restored previous engine and logs the pre-existing DM error.
+        sup.confirm_rollback("game", &base, pid, true).unwrap();
+        assert!(managed.accepted.load(Ordering::Acquire));
+        assert!(managed.ever_ready.load(Ordering::Acquire));
+        assert_eq!(store.get("game").unwrap().runtime.state, "running");
+        let logs = sup.log_hub("game").snapshot(20, 0);
+        assert!(logs
+            .iter()
+            .any(|l| l.text.contains("pre-existing DM runtime error(s)")));
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = worker.join();
+        let child = managed.child.lock().unwrap().take();
+        if let Some(mut ch) = child {
+            let _ = ch.kill();
+            let _ = ch.wait();
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
@@ -738,8 +1075,14 @@ fn held_sample(agent: &ureq::Agent, base: &str, pid: u32) -> anyhow::Result<Opti
         "probe identity or admission state does not match the candidate");
     let Some(r) = get_json_opt(agent, &format!("{base}/readyz")) else { return Ok(None) };
     let Some(s) = get_json_opt(agent, &format!("{base}/status")) else { return Ok(None) };
-    anyhow::ensure!(deployment["save_warnings"] == 0 && deployment["runtime_errors"] == 0,
-        "candidate raised startup errors or non-persistent writes");
+    let save_warnings = deployment["save_warnings"].as_u64();
+    let runtime_errors = deployment["runtime_errors"].as_u64();
+    anyhow::ensure!(
+        save_warnings == Some(0) && runtime_errors == Some(0),
+        "candidate raised startup errors or non-persistent writes (runtime_errors={}, save_warnings={})",
+        runtime_errors.map(|v| v.to_string()).unwrap_or_else(|| "missing".into()),
+        save_warnings.map(|v| v.to_string()).unwrap_or_else(|| "missing".into()),
+    );
     if h["boot"].as_u64().unwrap_or(0) == 0 || h["boot"] != s["boot"] || deployment["idle"] != true
         || r["phase"] != "verifying" || r["ready"] != false || s["players"] != 0 || r["players"] != 0
     {
@@ -763,8 +1106,41 @@ fn verification_agent() -> ureq::Agent {
         .timeout(timeout).build()
 }
 
+fn verify_rollback_health(
+    t: &LiveTelemetry,
+    h: &serde_json::Value,
+    allow_preexisting_runtime_errors: bool,
+) -> anyhow::Result<u64> {
+    anyhow::ensure!(
+        t.save_warnings == Some(0) && h["deployment"]["save_warnings"] == 0,
+        "restored process reported non-persistent writes (save_warnings={})",
+        t.save_warnings
+            .map(|v| v.to_string())
+            .unwrap_or_else(|| "missing".into()),
+    );
+    let tele_errors = t.runtime_errors;
+    let health_errors = h["deployment"]["runtime_errors"].as_u64();
+    match (tele_errors, health_errors) {
+        (Some(0), Some(0)) => Ok(0),
+        (Some(te), Some(he)) if allow_preexisting_runtime_errors => Ok(te.max(he)),
+        _ => bail!(
+            "restored process reported startup errors or non-persistent writes (runtime_errors={})",
+            tele_errors
+                .or(health_errors)
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "missing".into()),
+        ),
+    }
+}
+
 impl Supervisor {
-    fn confirm_rollback(&self, id: &str, base: &str, pid: u32) -> anyhow::Result<()> {
+    fn confirm_rollback(
+        &self,
+        id: &str,
+        base: &str,
+        pid: u32,
+        allow_preexisting_runtime_errors: bool,
+    ) -> anyhow::Result<()> {
         let agent = verification_agent();
         let started = Instant::now();
         let managed = self.processes.lock().unwrap().get(id).cloned().context("rollback missing")?;
@@ -791,9 +1167,8 @@ impl Supervisor {
                     thread::sleep(Duration::from_millis(180));
                     continue;
                 };
-                anyhow::ensure!(t.save_warnings == Some(0) && t.runtime_errors == Some(0)
-                    && h["deployment"]["save_warnings"] == 0 && h["deployment"]["runtime_errors"] == 0,
-                    "restored process reported startup errors or non-persistent writes");
+                let restored_runtime_errors =
+                    verify_rollback_health(t, h, allow_preexisting_runtime_errors)?;
                 if previous.is_some_and(|(epoch, tick)| t.epoch == epoch && t.tick > tick) {
                     self.store.mutate_record(id, false, |r| {
                         r.runtime.state = "running".into();
@@ -803,6 +1178,14 @@ impl Supervisor {
                     managed.ever_ready.store(true, Ordering::Release);
                     if !managed.lkg_recorded.swap(true, Ordering::AcqRel) {
                         self.notify_engine_healthy(id, &managed.binary);
+                    }
+                    if allow_preexisting_runtime_errors && restored_runtime_errors > 0 {
+                        self.push_studio_log(
+                            id,
+                            format!(
+                                "restored previous engine (pid={pid}) reached ready with {restored_runtime_errors} pre-existing DM runtime error(s) in the unchanged checkout; keeping service online"
+                            ),
+                        );
                     }
                     return Ok(());
                 }
@@ -1003,8 +1386,20 @@ impl Supervisor {
                 self.check_unmanaged(&rec.config).context("cannot confirm world exit before rollback")?;
                 if let Some(old) = old { old.verify()?; }
                 workspace.verify(live).context("managed checkout changed before rollback")?;
-                if launched && snapshot.as_ref() != Some(&inspect_storage(live, &plan.layout, true)?) {
-                    bail!("persistent data changed during startup; rollback blocked");
+                if launched {
+                    let after = inspect_storage(live, &plan.layout, true)?;
+                    if let Some(before) = snapshot.as_ref() {
+                        if before != &after {
+                            let changed = changed_storage_paths(live, before, &after);
+                            if changed.is_empty() {
+                                bail!("persistent data changed during startup; rollback blocked");
+                            }
+                            bail!(
+                                "persistent data changed during startup; rollback blocked ({})",
+                                changed.join(", ")
+                            );
+                        }
+                    }
                 }
                 if let Some((before, target)) = &plan.checkout {
                     if switched {
@@ -1015,7 +1410,7 @@ impl Supervisor {
                 }
                 if let Some(old) = old.filter(|_| !self.shutdown.load(Ordering::Relaxed)) {
                     let pid = self.start_claimed(id, Some(old.clone()), None, workspace.clone())?;
-                    self.confirm_rollback(id, &base, pid)?;
+                    self.confirm_rollback(id, &base, pid, plan.is_engine_only())?;
                 }
                 Ok::<_, anyhow::Error>(())
             })();

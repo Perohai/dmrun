@@ -190,7 +190,14 @@ without the echo cannot authorize a retry.
 * **During rollback**, startup errors, unsafe persistence or uncertain
   identity and health produce `failed` and `rollback_blocked`. The old
   process may have accepted players already. Studio leaves it alive and
-  suspends automatic restarts until recovery is verified.
+  suspends automatic restarts until recovery is verified. For engine-only
+  upgrades (`checkout` unchanged), rollback confirmation still requires
+  matching identity, readiness, advancing ticks and zero `save_warnings`,
+  but tolerates pre-existing non-fatal DM `runtime_errors` in the unchanged
+  checkout so a live game bug cannot strand the server offline. Ephemeral
+  scratch directories (`tmp/`) and DMRun-internal cache/auth/ban/trace files
+  are excluded from the held-startup storage diff while real game savefiles
+  and databases remain strictly guarded.
 
 Scheduled sync, push events and pull request events recheck the deployment
 state under the instance lock. They preserve `prepared_offline`,
