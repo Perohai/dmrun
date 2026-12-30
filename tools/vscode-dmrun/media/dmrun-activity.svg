@@ -1,3 +1,7 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24">
-  <path fill="currentColor" fill-rule="evenodd" d="M 3 3 H 11.5 A 9 9 0 0 1 11.5 21 H 3 Z M 6 6 V 18 H 11.5 A 6 6 0 0 0 11.5 6 Z M 8.8 8.3 L 15.2 12 L 8.8 15.7 Z"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="currentColor" role="img" aria-label="DMRun · World Stack">
+  <title>DMRun · World Stack</title>
+  <path d="M12 2.5 16.5 5 12 7.5 7.5 5Z
+       M3 8.25 6.5 6.3 12 9.4 17.5 6.3 21 8.25 12 13.25Z
+       M3 10.25 12 15.25 21 10.25V12.5L12 17.5 3 12.5Z
+       M3 14.5 12 19.5 21 14.5V16.75L12 21.75 3 16.75Z"/>
 </svg>

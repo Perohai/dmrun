@@ -18,6 +18,33 @@ const file = (path) => readFile(new URL(path, import.meta.url), "utf8");
 const press = (code, key, mods = {}) =>
   strongCommand({ code, key, ctrlKey: false, metaKey: false, shiftKey: false, altKey: false, ...mods });
 
+test("Studio links, focus and white primary labels keep 4.5:1 contrast in both themes", async () => {
+  const css = await file("../src/desk/colors.css");
+  const luminance = (hex) => {
+    const [r, g, b] = hex.slice(1).match(/../g).map((pair) => {
+      const s = parseInt(pair, 16) / 255;
+      return s <= 0.04045 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+    });
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  };
+  const check = (fg, bg) => {
+    const [low, high] = [luminance(fg), luminance(bg)].sort((a, b) => a - b);
+    assert.ok((high + 0.05) / (low + 0.05) >= 4.5, fg + " on " + bg);
+  };
+  for (const theme of ["dark", "light"]) {
+    const { window } = new JSDOM(`<html data-style="flat" data-theme="${theme}"><style>${css}</style></html>`);
+    const style = window.getComputedStyle(window.document.documentElement);
+    const color = (key) => style.getPropertyValue("--" + key).trim();
+    const dark = theme === "dark";
+    assert.equal(color("focus"), dark ? "#8fb4ff" : "#2459bd");
+    assert.equal(color("accent"), dark ? "#2b67d5" : "#2459bd");
+    assert.equal(color("accent-h"), dark ? "#2459bd" : "#1d4ca5");
+    for (const surface of ["panel", "gap", "rowsel"]) check(color("focus"), color(surface));
+    for (const fill of ["accent", "accent-h"]) check("#ffffff", color(fill));
+    window.close();
+  }
+});
+
 test("Studio is unified on the flat desk shell with no legacy style switcher", async () => {
   const [html, main, css] = await Promise.all([file("../dist/index.html"), file("../src/main.ts"), file("../dist/desk.css")]);
   assert.match(html, /data-style="flat"/);

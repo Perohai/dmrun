@@ -39,23 +39,28 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: VectorIcon, color: Color3
 
     match icon {
         VectorIcon::OrbitMark => {
-            // Flat geometric D + Play brand mark matching DMRun's canonical icon.
-            let mut d_pts = Vec::with_capacity(28);
-            d_pts.push(c + Vec2::new(-0.72, -0.78) * s);
-            d_pts.push(c + Vec2::new(-0.04, -0.78) * s);
-            for i in 0..=24 {
-                let a = -std::f32::consts::FRAC_PI_2
-                    + (i as f32 / 24.0) * std::f32::consts::PI;
-                d_pts.push(c + Vec2::new(-0.04 + a.cos() * 0.78, a.sin() * 0.78) * s);
+            // World Stack in the activity mark's 24-unit viewBox. Split each
+            // concave plane at its center fold so every filled face is convex.
+            let face = |points: [(f32, f32); 4]| {
+                let vertices = points.map(|(x, y)| c + Vec2::new(x - 12.0, y - 12.0) * (s / 12.0));
+                painter.add(egui::Shape::convex_polygon(
+                    vertices.to_vec(),
+                    color,
+                    Stroke::NONE,
+                ));
+            };
+            face([(12.0, 2.5), (16.5, 5.0), (12.0, 7.5), (7.5, 5.0)]);
+            face([(3.0, 8.25), (6.5, 6.3), (12.0, 9.4), (12.0, 13.25)]);
+            face([(12.0, 9.4), (17.5, 6.3), (21.0, 8.25), (12.0, 13.25)]);
+            for y in [10.25, 14.5] {
+                face([(3.0, y), (12.0, y + 5.0), (12.0, y + 7.25), (3.0, y + 2.25)]);
+                face([
+                    (12.0, y + 5.0),
+                    (21.0, y),
+                    (21.0, y + 2.25),
+                    (12.0, y + 7.25),
+                ]);
             }
-            d_pts.push(c + Vec2::new(-0.72, 0.78) * s);
-            painter.add(egui::Shape::closed_line(d_pts, stroke));
-            let play = vec![
-                c + Vec2::new(-0.24, -0.36) * s,
-                c + Vec2::new(0.36, 0.0) * s,
-                c + Vec2::new(-0.24, 0.36) * s,
-            ];
-            painter.add(egui::Shape::convex_polygon(play, color, Stroke::NONE));
         }
         VectorIcon::Sun => {
             painter.circle_stroke(c, s * 0.44, stroke);

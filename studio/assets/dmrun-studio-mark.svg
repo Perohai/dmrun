@@ -1,8 +1,9 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024" role="img" aria-label="DMRun Studio">
-  <title>DMRun Studio</title>
-  <rect x="64" y="64" width="896" height="896" rx="208" fill="#181818"/>
-  <rect x="70" y="70" width="884" height="884" rx="202" fill="none" stroke="#343434" stroke-width="12"/>
-  <path fill="#2b67d5" fill-rule="evenodd" d="M 250 216 H 518 A 296 296 0 0 1 518 808 H 250 A 28 28 0 0 1 222 780 V 244 A 28 28 0 0 1 250 216 Z M 338 332 V 692 H 518 A 180 180 0 0 0 518 332 Z"/>
-  <path fill="#6fa0ff" d="M 518 216 A 296 296 0 0 1 814 512 H 698 A 180 180 0 0 0 518 332 Z"/>
-  <path fill="#ffffff" d="M 426 374 L 646 512 L 426 650 Z"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024" role="img" aria-label="DMRun · World Stack">
+  <title>DMRun · World Stack</title>
+  <rect x="64" y="64" width="896" height="896" rx="208" fill="#3a3d42"/>
+  <rect x="80" y="80" width="864" height="864" rx="192" fill="#181818"/>
+  <path fill="#585d66" d="M192 588 512 768 832 588V684L512 864 192 684Z"/>
+  <path fill="#7e8490" d="M192 428 512 608 832 428V524L512 704 192 524Z"/>
+  <path fill="#d4d9e1" d="M192 364 320 292 512 400 704 292 832 364 512 544Z"/>
+  <path fill="#5c94ff" d="M352 246 512 156 672 246 512 336Z"/>
 </svg>

@@ -868,7 +868,7 @@ function buildDmmPreviewHtml(webview: vscode.Webview, title: string): string {
   .prefab-head { display: flex; align-items: center; justify-content: space-between; gap: 4px; }
   .prefab-path {
     font-family: var(--vscode-editor-font-family, monospace); font-weight: 600; font-size: 11.5px;
-    color: var(--vscode-textLink-foreground, #6fa0ff); cursor: pointer; word-break: break-all;
+    color: var(--vscode-textLink-foreground, #8fb4ff); cursor: pointer; word-break: break-all;
   }
   .prefab-path:hover { text-decoration: underline; }
   .prefab-meta {
@@ -889,7 +889,7 @@ function buildDmmPreviewHtml(webview: vscode.Webview, title: string): string {
     padding: 4px 6px; border: 1px solid var(--border); border-radius: 3px; cursor: pointer;
     font-family: var(--vscode-editor-font-family, monospace); font-size: 11px;
   }
-  .match-row:hover { border-color: var(--accent); background: rgba(111,160,255,0.08); }
+  .match-row:hover { border-color: var(--accent); background: rgba(143,180,255,0.08); }
 
   /* Collapsible Lossless Tile Editor */
   .edit-drawer {
@@ -1541,7 +1541,7 @@ function buildDmmPreviewHtml(webview: vscode.Webview, title: string): string {
     if (!scene) return;
     // Map border
     const [bx0, by0] = tileToScreen(1, scene.height);
-    ctx.strokeStyle = "rgba(111, 160, 255, 0.45)";
+    ctx.strokeStyle = "rgba(143, 180, 255, 0.45)";
     ctx.lineWidth = 1;
     ctx.strokeRect(Math.round(bx0) + 0.5, Math.round(by0) + 0.5, Math.round(scene.width * tilePx), Math.round(scene.height * tilePx));
 

@@ -65,7 +65,7 @@ export class AcousticHud {
     const stroke = flat
       ? bold && p.category === 'alarm'
         ? (light ? '#754b00' : '#f0b24a')
-        : (light ? '#2459bd' : '#6fa0ff')
+        : (light ? '#2459bd' : '#8fb4ff')
       : bold && p.category === 'alarm'
         ? '#ffb654'
         : '#8beaff';

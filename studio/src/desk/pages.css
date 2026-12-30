@@ -33,7 +33,7 @@
   }
   input::placeholder, textarea::placeholder { color: var(--faint); opacity: 1; }
   input:not([type=checkbox], [type=color], [type=range]):focus, textarea:focus, button.dm-cselect-trigger[aria-expanded="true"] {
-    border-color: var(--accent); box-shadow: none; background: var(--inset);
+    border-color: var(--focus); box-shadow: none; background: var(--inset);
   }
   button.dm-cselect-trigger:hover:not(:disabled) { background: var(--inset); }
   button.dm-cselect-trigger.utility { background: transparent; }

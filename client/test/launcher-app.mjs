@@ -35,6 +35,7 @@ import {
   usableStationAddress,
 } from '../dist/launcher-app.js';
 import { SUPPORTED_LOCALES } from '../dist/i18n-locales.js';
+import { ICONS } from '../dist/launcher-icons.js';
 import { renderMarkdownInto, selectLocalizedReleaseNotes } from '../dist/markdown-lite.js';
 import { SettingsOverlay } from '../dist/settings-overlay.js';
 
@@ -109,7 +110,7 @@ test('Web, launcher and native shell share legible light and dark theme tokens',
     });
     return r * .2126 + g * .7152 + b * .0722;
   };
-  for (const [theme, bg, accent] of [['dark', '#2a2a2a', '#6fa0ff'], ['light', '#dedede', '#2459bd']]) {
+  for (const [theme, bg, accent] of [['dark', '#2a2a2a', '#8fb4ff'], ['light', '#dedede', '#2459bd']]) {
     const tokens = palette(tokensCss, theme);
     const styles = readFileSync(resolve(clientDir, 'src/game-styles.ts'), 'utf8');
     assert.match(styles, /import tokens from '.\/theme-tokens.css'/);
@@ -117,6 +118,11 @@ test('Web, launcher and native shell share legible light and dark theme tokens',
     assert.doesNotMatch(indexHtml, /--(?:bg|panel|fg|accent|muted):/);
     assert.equal(tokens.bg, bg);
     assert.equal(tokens.accent, accent);
+    assert.equal(tokens.cyan, accent);
+    assert.equal(tokens['accent-2'], theme === 'dark' ? '#2b67d5' : '#2459bd');
+    assert.equal(tokens['accent-hover'], theme === 'dark' ? '#2459bd' : '#1d4ca5');
+    assert.equal(tokens['accent-strong'], tokens['accent-hover']);
+    assert.equal(tokens['accent-rgb'], theme === 'dark' ? '43 103 213' : '36 89 189');
     assert.ok(Object.keys(tokens).length >= 25);
     const contrast = (a, b) => {
       const l1 = luminance(tokens[a] ?? a), l2 = luminance(tokens[b] ?? b);
@@ -146,9 +152,43 @@ test('Web, launcher and native shell share legible light and dark theme tokens',
   assert.match(launcherCss, /\.dm-download-links\s*\{[^}]*display:\s*grid;[^}]*minmax\(220px,\s*1fr\)/);
   assert.match(indexHtml, /:root\[data-theme="light"\]/);
   assert.doesNotMatch(indexHtml, /<link\s+rel="stylesheet"/i, 'index.html must stay self-contained single-file HTML');
-  // Both index.html and launcher-web.html ship the flat cobalt D + Play inline SVG favicon (zero purple!).
-  assert.match(indexHtml, /<link\s+rel="icon"\s+type="image\/svg\+xml"\s+href="data:image\/svg\+xml,[^"]*%232b67d5[^"]*"/);
-  assert.match(webHtml, /<link\s+rel="icon"\s+type="image\/svg\+xml"\s+href="data:image\/svg\+xml,[^"]*%232b67d5[^"]*"/);
+});
+
+test('favicons, login and titlebar marks match the World Stack master', () => {
+  const read = path => readFileSync(resolve(clientDir, path), 'utf8');
+  const master = JSDOM.fragment(read('src/brand/dmrun-icon.svg')).querySelector('svg');
+  assert.equal(master.querySelector('title').textContent, 'DMRun · World Stack');
+  const shapes = svg => Array.from(svg.querySelectorAll('rect, path'), node => node.outerHTML);
+  const paths = svg => Array.from(svg.querySelectorAll('path'), node => node.getAttribute('d'));
+  const checkBoxed = (svg, source) => {
+    assert.equal(svg.getAttribute('viewBox'), '0 0 1024 1024', source);
+    assert.deepEqual(shapes(svg), shapes(master), source);
+  };
+  const checkBare = (svg, source) => {
+    assert.equal(svg.getAttribute('viewBox'), '144 132 736 756', source);
+    assert.equal(svg.querySelectorAll('rect').length, 0, `${source} bare topbar mark must have no outer tile`);
+    assert.deepEqual(paths(svg), paths(master), source);
+    const fills = Array.from(svg.querySelectorAll('path'), node => node.getAttribute('fill'));
+    assert.deepEqual(fills, [
+      'var(--brand-bot, #5c6068)',
+      'var(--brand-mid, #828791)',
+      'var(--brand-upper, #d4d9e1)',
+      'var(--brand-top, #6fa0ff)',
+    ], source);
+  };
+  for (const page of ['index.html', 'src/launcher-web.html']) {
+    const doc = JSDOM.fragment(read(page));
+    const favicon = doc.querySelector('link[rel="icon"][type="image/svg+xml"]').getAttribute('href');
+    assert.match(favicon, /^data:image\/svg\+xml,/);
+    const svg = decodeURIComponent(favicon.slice(favicon.indexOf(',') + 1));
+    checkBoxed(JSDOM.fragment(svg).querySelector('svg'), page);
+    if (page === 'index.html') {
+      assert.equal(doc.querySelector('.wordmark').textContent.trim(), 'DMRun');
+      checkBare(doc.querySelector('.wordmark svg'), 'login');
+    }
+  }
+  checkBare(JSDOM.fragment(read('src/native-shell.html')).querySelector('#game-titlebar .gtb-mark'), 'native');
+  checkBare(JSDOM.fragment(ICONS.orbit).querySelector('svg'), 'launcher');
 });
 
 test('zero hardcoded community SSO branding in core launcher, settings, shell, and auth modules', () => {
@@ -2900,7 +2940,7 @@ test('built native-shell and launcher-web bundles exist when built', () => {
   if (existsSync(nativeStyle)) {
     const css = readFileSync(nativeStyle, 'utf8');
     assert.match(css, /--bg:\s*#2a2a2a/);
-    assert.match(css, /--accent:\s*#6fa0ff/);
+    assert.match(css, /--accent:\s*#8fb4ff/);
     assert.match(css, /--accent:\s*#2459bd/);
     assert.doesNotMatch(css, /#b9a6ff|#674bc4|#8e75f5/i);
     assert.match(css, /\.dm-launcher-root/);
@@ -2913,7 +2953,7 @@ test('built native-shell and launcher-web bundles exist when built', () => {
     assert.ok(existsSync(resolve(clientDir, 'dist/launcher-web/app.js')));
     const css = readFileSync(resolve(clientDir, 'dist/launcher-web/style.css'), 'utf8');
     assert.match(css, /--bg:\s*#2a2a2a/);
-    assert.match(css, /--accent:\s*#6fa0ff/);
+    assert.match(css, /--accent:\s*#8fb4ff/);
     assert.ok(existsSync(resolve(clientDir, 'dist/launcher-web/brand/dmrun-icon.png')));
     assert.ok(existsSync(resolve(clientDir, 'dist/launcher-web/brand/hero-station.webp')));
   }

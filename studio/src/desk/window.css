@@ -7,6 +7,7 @@
   .dk > .demo-banner { flex: none; margin: 0; padding: 4px 12px; font-size: 12.5px; }
   .dk .main { user-select: text; -webkit-user-select: text; }
   .dk-i { flex: none; display: block; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+  .dk-brand { flex: none; display: block; }
   .dk-dots { stroke-width: 3; }
   .dk-cut { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
   .dk-row { display: flex; align-items: center; gap: 4px; min-width: 0; }
@@ -31,7 +32,7 @@
     display: flex; align-items: center; gap: 7px; height: 26px; min-width: 0; padding: 0 8px; border: 1px solid transparent;
     border-radius: 4px; background: var(--inset); color: var(--label); font-size: 12.5px;
   }
-  .dk-in:focus-within { border-color: var(--accent); }
+  .dk-in:focus-within { border-color: var(--focus); }
   .dk-in > .dk-i { width: 14px; height: 14px; color: var(--faint); }
   .dk-in > input:not([type=color]) {
     flex: 1; width: 100%; min-width: 0; min-height: 0; height: 24px; padding: 0; border: 0; border-radius: 0; background: none;
@@ -90,7 +91,7 @@
   .dk-sash::after { content: ""; position: absolute; inset: 0; z-index: 4; }
   .dk-sash-column::after { inset-inline: -3px; }
   .dk-sash-row::after { inset-block: -3px; }
-  .dk-sash:hover, .dk-sash:active, .dk-sash:focus-visible { background: var(--accent); outline: 0; }
+  .dk-sash:hover, .dk-sash:active, .dk-sash:focus-visible { background: var(--focus); outline: 0; }
 
   .dk-lists { display: flex; flex-direction: column; flex: none; height: var(--dk-bottom); min-height: 0; background: var(--panel); }
   .dk-lists > :not(.dk-list-bar) { flex: 1; min-height: 0; }

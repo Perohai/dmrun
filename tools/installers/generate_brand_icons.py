@@ -1,26 +1,8 @@
 #!/usr/bin/env python3
-"""Deterministic DMRun flat geometric D + Play brand icon generator.
+"""Generate DMRun World Stack SVGs, anti-aliased PNGs and optional Windows ICO.
 
-Generates the canonical vector SVGs and anti-aliased raster PNG assets matching
-DMRun's flat UI theme palette (#181818 / #343434 / #2b67d5 / #6fa0ff / #ffffff):
-  - Dark flat rounded tile (#181818) with architectural hairline rim (#343434)
-  - Bold optically centered geometric 'D' in DMRun signature cobalt (#2b67d5)
-    with a crisp top-right quarter-arc highlight slice (#6fa0ff)
-  - Pure-white Play/Run triangle (#ffffff) optically centered inside the 'D'
-  - Matching 24x24 currentColor monochrome icon for VS Code Activity Bar
-
-Uses a zero-dependency pure-Python analytical-SDF rasterizer so output is
-bit-for-bit deterministic across Linux, Windows, macOS, and minimal CI/Nix hosts.
-
-Outputs (relative to repo root by default):
-  - client/src/brand/dmrun-icon.svg                 (vector master, 1024x1024)
-  - studio/assets/dmrun-studio-mark.svg             (studio vector mark, 1024x1024)
-  - native-client/assets/app-icon.png               (1024x1024 RGBA PNG)
-  - client/brand/dmrun-mark.png                     (512x512 RGBA PNG)
-  - client/brand/dmrun-icon.png                     (256x256 RGBA PNG)
-  - client/dist/launcher-web/brand/dmrun-icon.png   (256x256 RGBA PNG)
-  - tools/vscode-dmrun/media/dmrun-icon.png         (256x256 RGBA PNG)
-  - tools/vscode-dmrun/media/dmrun-activity.svg     (24x24 monochrome SVG)
+The color SVG and rasterizer share one set of 1024-unit geometry. The activity
+bar uses the separately spaced 24-unit monochrome master.
 """
 
 from __future__ import annotations
@@ -35,261 +17,101 @@ import sys
 import time
 import zlib
 from pathlib import Path
-from typing import List, Tuple
 
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
-
-# ---------------------------------------------------------------------------
-# Canonical DMRun Flat Theme Palette (exact CSS tokens from flat-theme.css)
-# ---------------------------------------------------------------------------
-BG_DARK = (0x18 / 255.0, 0x18 / 255.0, 0x18 / 255.0)        # #181818
-RIM_GRAY = (0x34 / 255.0, 0x34 / 255.0, 0x34 / 255.0)       # #343434
-COBALT = (0x2B / 255.0, 0x67 / 255.0, 0xD5 / 255.0)         # #2b67d5
-COBALT_HI = (0x6F / 255.0, 0xA0 / 255.0, 0xFF / 255.0)      # #6fa0ff
-WHITE = (1.0, 1.0, 1.0)                                      # #ffffff
-
-# ---------------------------------------------------------------------------
-# Canonical Geometry (in 1024x1024 master coordinates)
-# ---------------------------------------------------------------------------
 SIZE = 1024
-CX = 512.0
-CY = 512.0
+TITLE = "DMRun · World Stack"
 
-TILE_INSET = 64.0
-TILE_HALF = 512.0 - TILE_INSET  # 448.0 -> 896x896 tile
-TILE_RADIUS = 208.0
-RIM_WIDTH = 12.0
-
-# Optically centered architectural 'D' (uniform 116px stroke)
-D_LEFT = 222.0
-D_TOP = 216.0
-D_BOTTOM = 808.0
-D_CORNER_R = 28.0
-D_STROKE = 116.0
-D_ARC_CX = 518.0
-D_ARC_CY = 512.0
-D_OUTER_R = 296.0
-D_INNER_R = D_OUTER_R - D_STROKE  # 180.0
-D_INNER_LEFT = D_LEFT + D_STROKE  # 338.0
-D_INNER_TOP = D_TOP + D_STROKE    # 332.0
-D_INNER_BOTTOM = D_BOTTOM - D_STROKE  # 692.0
-
-# Pure-white Run/Play triangle optically centered inside the 'D' counter
-TRI_A = (426.0, 374.0)
-TRI_B = (646.0, 512.0)
-TRI_C = (426.0, 650.0)
+# Concentric rounded squares (inset, corner radius, fill), then filled planes.
+RIM = (64, 208, "#3a3d42")
+TILE = (80, 192, "#181818")
+PLANES = (
+    ("#585d66", ((192, 588), (512, 768), (832, 588), (832, 684), (512, 864), (192, 684))),
+    ("#7e8490", ((192, 428), (512, 608), (832, 428), (832, 524), (512, 704), (192, 524))),
+    ("#d4d9e1", ((192, 364), (320, 292), (512, 400), (704, 292), (832, 364), (512, 544))),
+    ("#5c94ff", ((352, 246), (512, 156), (672, 246), (512, 336))),
+)
 
 
-def _clamp01(v: float) -> float:
-    if v <= 0.0:
-        return 0.0
-    if v >= 1.0:
-        return 1.0
-    return v
+def _rounded_rect_sdf(dx: float, dy: float, half: float, radius: float) -> float:
+    """Exact signed distance to a centered rounded square, negative inside."""
+    qx = abs(dx) - (half - radius)
+    qy = abs(dy) - (half - radius)
+    return math.hypot(max(qx, 0), max(qy, 0)) + min(max(qx, qy), 0) - radius
 
 
-def _rounded_rect_sdf(dx: float, dy: float, hx: float, hy: float, r: float) -> float:
-    """Exact Euclidean signed distance to an axis-aligned rounded rectangle."""
-    qx = abs(dx) - (hx - r)
-    qy = abs(dy) - (hy - r)
-    ox = qx if qx > 0.0 else 0.0
-    oy = qy if qy > 0.0 else 0.0
-    outside = math.hypot(ox, oy)
-    inside = qx if qx > qy else qy
-    if inside > 0.0:
-        inside = 0.0
-    return outside + inside - r
-
-
-def _rect_sdf(px: float, py: float, x0: float, y0: float, x1: float, y1: float) -> float:
-    """Exact signed distance to an axis-aligned sharp rectangle."""
-    cx = (x0 + x1) * 0.5
-    cy = (y0 + y1) * 0.5
-    hx = (x1 - x0) * 0.5
-    hy = (y1 - y0) * 0.5
-    dx = abs(px - cx) - hx
-    dy = abs(py - cy) - hy
-    ox = dx if dx > 0.0 else 0.0
-    oy = dy if dy > 0.0 else 0.0
-    inside = dx if dx > dy else dy
-    if inside > 0.0:
-        inside = 0.0
-    return math.hypot(ox, oy) + inside
-
-
-def _outer_d_sdf(px: float, py: float) -> float:
-    """Exact signed distance to the outer 'D' silhouette."""
-    if px >= D_ARC_CX:
-        return math.hypot(px - D_ARC_CX, py - D_ARC_CY) - D_OUTER_R
-    # Left half: rounded on left edge (x = D_LEFT), flat join at x = D_ARC_CX.
-    # Extend the rounded rect right past D_ARC_CX by D_CORNER_R so only the left corners round.
-    rx_mid = (D_LEFT + (D_ARC_CX + D_CORNER_R)) * 0.5
-    rx_half = ((D_ARC_CX + D_CORNER_R) - D_LEFT) * 0.5
-    ry_mid = D_ARC_CY
-    ry_half = D_OUTER_R
-    d_left = _rounded_rect_sdf(px - rx_mid, py - ry_mid, rx_half, ry_half, D_CORNER_R)
-    d_circle = math.hypot(px - D_ARC_CX, py - D_ARC_CY) - D_OUTER_R
-    return d_left if d_left < d_circle else d_circle
-
-
-def _inner_d_sdf(px: float, py: float) -> float:
-    """Exact signed distance to the inner 'D' counter hole."""
-    if px >= D_ARC_CX:
-        return math.hypot(px - D_ARC_CX, py - D_ARC_CY) - D_INNER_R
-    d_rect = _rect_sdf(px, py, D_INNER_LEFT, D_INNER_TOP, D_ARC_CX + D_INNER_R, D_INNER_BOTTOM)
-    d_circle = math.hypot(px - D_ARC_CX, py - D_ARC_CY) - D_INNER_R
-    return d_rect if d_rect < d_circle else d_circle
-
-
-def _d_ring_sdf(px: float, py: float) -> float:
-    """Exact signed distance to the hollow 'D' shape (outer minus inner)."""
-    d_out = _outer_d_sdf(px, py)
-    d_in = _inner_d_sdf(px, py)
-    neg_in = -d_in
-    return d_out if d_out > neg_in else neg_in
-
-
-def _prepare_triangle_edges(
-    a: Tuple[float, float], b: Tuple[float, float], c: Tuple[float, float]
-) -> Tuple[Tuple[float, float, float, float, float, float], ...]:
-    """Precompute segment endpoints & outward unit normals for CCW/CW triangle SDF."""
-    pts = (a, b, c)
-    # Signed area * 2 (in y-down SVG coords, positive area => clockwise on screen)
-    area2 = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
-    sign = 1.0 if area2 > 0.0 else -1.0
-    edges = []
-    for i in range(3):
-        x0, y0 = pts[i]
-        x1, y1 = pts[(i + 1) % 3]
-        ex, ey = x1 - x0, y1 - y0
-        elen = math.hypot(ex, ey)
-        # Outward unit normal in y-down coords
-        nx = (ey / elen) * sign
-        ny = (-ex / elen) * sign
-        edges.append((x0, y0, ex, ey, nx, ny))
-    return tuple(edges)
-
-
-_TRI_EDGES = _prepare_triangle_edges(TRI_A, TRI_B, TRI_C)
-
-
-def _triangle_sdf(px: float, py: float) -> float:
-    """Exact Euclidean signed distance to the Play triangle."""
-    min_d2 = 1e18
-    max_signed = -1e18
-    for x0, y0, ex, ey, nx, ny in _TRI_EDGES:
-        vx, vy = px - x0, py - y0
-        s = vx * nx + vy * ny
-        if s > max_signed:
-            max_signed = s
-        e2 = ex * ex + ey * ey
-        t = (vx * ex + vy * ey) / e2
-        if t < 0.0:
-            t = 0.0
-        elif t > 1.0:
-            t = 1.0
-        dx = vx - ex * t
-        dy = vy - ey * t
-        d2 = dx * dx + dy * dy
-        if d2 < min_d2:
-            min_d2 = d2
-    dist = math.sqrt(min_d2)
-    return dist if max_signed > 0.0 else -dist
+def _polygon_sdf(px: float, py: float, edges: list[tuple[int, int, int, int, int]]) -> float:
+    """Nearest segment distance with an even-odd sign for concave notches."""
+    inside = False
+    nearest = math.inf
+    for x, y, dx, dy, length2 in edges:
+        vx, vy = px - x, py - y
+        t = min(1.0, max(0.0, (vx * dx + vy * dy) / length2))
+        ex, ey = vx - t * dx, vy - t * dy
+        nearest = min(nearest, ex * ex + ey * ey)
+        # A half-open crossing counts shared vertices once and skips horizontal edges.
+        if (y > py) != (y + dy > py) and vx < vy * dx / dy:
+            inside = not inside
+    distance = math.sqrt(nearest)
+    return -distance if inside else distance
 
 
 def render_master_rgba(size: int = SIZE) -> bytearray:
-    """Render the canonical flat D + Play DMRun app icon at `size x size` RGBA."""
+    """Sample each SDF at pixel centers with a one-pixel coverage ramp."""
     out = bytearray(size * size * 4)
-    scale = SIZE / float(size)
-    inv_scale = float(size) / SIZE  # pixels per master unit
+    scale = SIZE / size
+    planes = []
+    for fill, points in PLANES:
+        edges = []
+        for (x, y), (x1, y1) in zip(points, points[1:] + points[:1]):
+            dx, dy = x1 - x, y1 - y
+            edges.append((x, y, dx, dy, dx * dx + dy * dy))
+        xs, ys = zip(*points)
+        planes.append((min(xs), max(xs), min(ys), max(ys), edges, bytes.fromhex(fill[1:])))
 
-    bg_r, bg_g, bg_b = BG_DARK
-    rim_r, rim_g, rim_b = RIM_GRAY
-    cb_r, cb_g, cb_b = COBALT
-    hi_r, hi_g, hi_b = COBALT_HI
-
-    d_xmin = D_LEFT - 4.0
-    d_xmax = D_ARC_CX + D_OUTER_R + 4.0
-    d_ymin = D_TOP - 4.0
-    d_ymax = D_BOTTOM + 4.0
-
-    tri_xmin = TRI_A[0] - 4.0
-    tri_xmax = TRI_B[0] + 4.0
-    tri_ymin = TRI_A[1] - 4.0
-    tri_ymax = TRI_C[1] + 4.0
-
-    tile_flat_half = TILE_HALF - TILE_RADIUS - RIM_WIDTH - 4.0
-
+    inset, radius, rim_fill = RIM
+    rim = bytes.fromhex(rim_fill[1:])
+    inner_inset, inner_radius, tile_fill = TILE
+    tile = bytes.fromhex(tile_fill[1:])
+    # Both corner arcs have the same center, so the inner SDF is a constant offset.
+    rim_width = inner_inset - inset
+    assert radius - inner_radius == rim_width
+    center = SIZE / 2
     for y in range(size):
         py = (y + 0.5) * scale
-        dy = py - CY
-        ady = abs(dy)
-        in_d_y = d_ymin <= py <= d_ymax
-        in_tri_y = tri_ymin <= py <= tri_ymax
-        row_off = y * size * 4
-
+        row = [
+            (left, right, edges, fill)
+            for left, right, top, bottom, edges, fill in planes
+            if top - scale / 2 < py < bottom + scale / 2
+        ]
         for x in range(size):
             px = (x + 0.5) * scale
-            dx = px - CX
-            adx = abs(dx)
-
-            # 1. Outer rounded tile + subtle #343434 architectural rim
-            if adx <= tile_flat_half and ady <= tile_flat_half:
-                tile_cov = 1.0
-                r, g, b = bg_r, bg_g, bg_b
+            distance = _rounded_rect_sdf(px - center, py - center, center - inset, radius)
+            if distance >= scale / 2:
+                continue
+            offset = (y * size + x) * 4
+            out[offset + 3] = round(255 * min(1.0, 0.5 - distance / scale))
+            inner = 0.5 - (distance + rim_width) / scale
+            if inner < 1:
+                color = rim if inner <= 0 else _blend(rim, tile, inner)
             else:
-                sd_tile = _rounded_rect_sdf(dx, dy, TILE_HALF, TILE_HALF, TILE_RADIUS)
-                sd_px = sd_tile * inv_scale
-                if sd_px >= 0.5:
-                    continue
-                tile_cov = 1.0 if sd_px <= -0.5 else _clamp01(0.5 - sd_px)
-                # Rim covers sd_tile in [-RIM_WIDTH, 0]
-                rim_inner_px = (sd_tile + RIM_WIDTH) * inv_scale
-                if rim_inner_px <= -0.5:
-                    r, g, b = bg_r, bg_g, bg_b
-                else:
-                    rim_t = 1.0 if rim_inner_px >= 0.5 else _clamp01(0.5 + rim_inner_px)
-                    r = bg_r + (rim_r - bg_r) * rim_t
-                    g = bg_g + (rim_g - bg_g) * rim_t
-                    b = bg_b + (rim_b - bg_b) * rim_t
-
-            # 2. Geometric 'D' frame (#2b67d5 with #6fa0ff top-right quarter-arc)
-            if in_d_y and d_xmin <= px <= d_xmax:
-                sd_d = _d_ring_sdf(px, py) * inv_scale
-                if sd_d < 0.5:
-                    d_cov = 1.0 if sd_d <= -0.5 else _clamp01(0.5 - sd_d)
-                    # Crisp anti-aliased quarter-arc split at x = D_ARC_CX, y = D_ARC_CY
-                    hi_x = _clamp01(0.5 + (px - D_ARC_CX) * inv_scale)
-                    hi_y = _clamp01(0.5 + (D_ARC_CY - py) * inv_scale)
-                    hi_t = hi_x * hi_y
-                    dr = cb_r + (hi_r - cb_r) * hi_t
-                    dg = cb_g + (hi_g - cb_g) * hi_t
-                    db = cb_b + (hi_b - cb_b) * hi_t
-                    inv_d = 1.0 - d_cov
-                    r = dr * d_cov + r * inv_d
-                    g = dg * d_cov + g * inv_d
-                    b = db * d_cov + b * inv_d
-
-            # 3. Pure-white Play/Run triangle
-            if in_tri_y and tri_xmin <= px <= tri_xmax:
-                sd_tri = _triangle_sdf(px, py) * inv_scale
-                if sd_tri < 0.5:
-                    t_cov = 1.0 if sd_tri <= -0.5 else _clamp01(0.5 - sd_tri)
-                    inv_t = 1.0 - t_cov
-                    r = t_cov + r * inv_t
-                    g = t_cov + g * inv_t
-                    b = t_cov + b * inv_t
-
-            off = row_off + x * 4
-            out[off] = 255 if r >= 1.0 else (0 if r <= 0.0 else int(r * 255.0 + 0.5))
-            out[off + 1] = 255 if g >= 1.0 else (0 if g <= 0.0 else int(g * 255.0 + 0.5))
-            out[off + 2] = 255 if b >= 1.0 else (0 if b <= 0.0 else int(b * 255.0 + 0.5))
-            out[off + 3] = int(tile_cov * 255.0 + 0.5)
-
+                color = tile
+                # All planes are disjoint and lie entirely on the opaque tile.
+                for left, right, edges, fill in row:
+                    if left - scale / 2 < px < right + scale / 2:
+                        coverage = 0.5 - _polygon_sdf(px, py, edges) / scale
+                        if coverage > 0:
+                            color = fill if coverage >= 1 else _blend(tile, fill, coverage)
+                            break
+            out[offset : offset + 3] = color
     return out
 
 
-def halve_rgba_premul(w: int, h: int, src: bytearray) -> Tuple[int, int, bytearray]:
+def _blend(background: bytes, foreground: bytes, coverage: float) -> bytes:
+    return bytes(round(a + (b - a) * coverage) for a, b in zip(background, foreground))
+
+
+def halve_rgba_premul(w: int, h: int, src: bytearray) -> tuple[int, int, bytearray]:
     """Exact 2x2 premultiplied-alpha box downscale for supersampled smaller mip sizes."""
     nw, nh = w // 2, h // 2
     dst = bytearray(nw * nh * 4)
@@ -364,23 +186,43 @@ def encode_png_rgba(width: int, height: int, rgba: bytes | bytearray) -> bytes:
     )
 
 
-def build_svg_markup(title: str = "DMRun") -> str:
-    """Build the canonical flat geometric D + Play vector SVG logo."""
-    return f"""<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024" role="img" aria-label="{title}">
-  <title>{title}</title>
-  <rect x="64" y="64" width="896" height="896" rx="208" fill="#181818"/>
-  <rect x="70" y="70" width="884" height="884" rx="202" fill="none" stroke="#343434" stroke-width="12"/>
-  <path fill="#2b67d5" fill-rule="evenodd" d="M 250 216 H 518 A 296 296 0 0 1 518 808 H 250 A 28 28 0 0 1 222 780 V 244 A 28 28 0 0 1 250 216 Z M 338 332 V 692 H 518 A 180 180 0 0 0 518 332 Z"/>
-  <path fill="#6fa0ff" d="M 518 216 A 296 296 0 0 1 814 512 H 698 A 180 180 0 0 0 518 332 Z"/>
-  <path fill="#ffffff" d="M 426 374 L 646 512 L 426 650 Z"/>
-</svg>
-"""
+def build_svg_markup() -> str:
+    lines = [
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {SIZE} {SIZE}" '
+        f'width="{SIZE}" height="{SIZE}" role="img" aria-label="{TITLE}">',
+        f'  <title>{TITLE}</title>',
+    ]
+    for inset, radius, fill in (RIM, TILE):
+        length = SIZE - 2 * inset
+        lines.append(
+            f'  <rect x="{inset}" y="{inset}" width="{length}" height="{length}" '
+            f'rx="{radius}" fill="{fill}"/>'
+        )
+    paths: dict[str, list[str]] = {}
+    for fill, points in PLANES:
+        path = f"M{points[0][0]} {points[0][1]}"
+        separator = " "
+        for (x0, _), (x, y) in zip(points, points[1:]):
+            if x == x0:
+                path += f"V{y}"
+                separator = "L"
+            else:
+                path += f"{separator}{x} {y}"
+                separator = " "
+        paths.setdefault(fill, []).append(path + "Z")
+    for fill, shapes in paths.items():
+        lines.append(f'  <path fill="{fill}" d="{" ".join(shapes)}"/>')
+    return "\n".join([*lines, "</svg>", ""])
 
 
 def build_activity_mono_svg() -> str:
-    """Build the matching 24x24 currentColor monochrome icon for VS Code Activity Bar."""
-    return """<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24">
-  <path fill="currentColor" fill-rule="evenodd" d="M 3 3 H 11.5 A 9 9 0 0 1 11.5 21 H 3 Z M 6 6 V 18 H 11.5 A 6 6 0 0 0 11.5 6 Z M 8.8 8.3 L 15.2 12 L 8.8 15.7 Z"/>
+    """The monochrome master keeps wider gaps at activity-bar sizes."""
+    return f"""<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="currentColor" role="img" aria-label="{TITLE}">
+  <title>{TITLE}</title>
+  <path d="M12 2.5 16.5 5 12 7.5 7.5 5Z
+       M3 8.25 6.5 6.3 12 9.4 17.5 6.3 21 8.25 12 13.25Z
+       M3 10.25 12 15.25 21 10.25V12.5L12 17.5 3 12.5Z
+       M3 14.5 12 19.5 21 14.5V16.75L12 21.75 3 16.75Z"/>
 </svg>
 """
 
@@ -396,10 +238,10 @@ def _write_atomic(path: Path, data: bytes) -> None:
             tmp.unlink()
 
 
-def main(argv: List[str] | None = None) -> int:
+def main(argv: list[str] | None = None) -> int:
     repo_root = Path(__file__).resolve().parents[2]
     parser = argparse.ArgumentParser(
-        description="Generate deterministic flat geometric D + Play DMRun brand icons."
+        description="Generate deterministic DMRun World Stack brand icons."
     )
     parser.add_argument(
         "--repo-root",
@@ -438,13 +280,13 @@ def main(argv: List[str] | None = None) -> int:
         w_web, h_web = w256, h256
         png_web = png_256
 
-    svg_bytes = build_svg_markup("DMRun").encode("utf-8")
-    studio_svg_bytes = build_svg_markup("DMRun Studio").encode("utf-8")
+    svg_bytes = build_svg_markup().encode("utf-8")
     activity_svg_bytes = build_activity_mono_svg().encode("utf-8")
 
     outputs = [
         (root / "client/src/brand/dmrun-icon.svg", svg_bytes, "SVG 1024x1024"),
-        (root / "studio/assets/dmrun-studio-mark.svg", studio_svg_bytes, "SVG 1024x1024"),
+        (root / "studio/assets/dmrun-studio-mark.svg", svg_bytes, "SVG 1024x1024"),
+        (root / "tools/dmrun-agent-plugin/assets/logo.svg", svg_bytes, "SVG 1024x1024"),
         (root / "native-client/assets/app-icon.png", png_1024, "PNG 1024x1024"),
         (root / "client/brand/dmrun-mark.png", png_512, f"PNG {w512}x{h512}"),
         (root / "client/brand/dmrun-icon.png", png_web, f"PNG {w_web}x{h_web}"),
@@ -472,11 +314,14 @@ def main(argv: List[str] | None = None) -> int:
         print(f"[brand-icons] wrote {rel} ({desc}, {len(blob)} bytes, sha256={digest})")
 
     if args.with_ico:
-        make_ico = root / "tools/installers/windows/make_ico.py"
+        make_ico = repo_root / "tools/installers/windows/make_ico.py"
         dst_ico = root / "tools/installers/windows/dmrun-client.ico"
         res = subprocess.run(
             [
                 sys.executable,
+                # Keep the converter on its pure Python path even with Pillow installed.
+                "-I",
+                "-S",
                 str(make_ico),
                 str(root / "native-client/assets/app-icon.png"),
                 str(dst_ico),

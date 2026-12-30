@@ -82,3 +82,26 @@ export function icon(name: string, size = 15): SVGSVGElement {
   svg.append(path);
   return svg;
 }
+
+export function brandMark(size = 17): SVGSVGElement {
+  const ns = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(ns, "svg");
+  svg.setAttribute("viewBox", "144 132 736 756");
+  svg.setAttribute("width", String(size));
+  svg.setAttribute("height", String(size));
+  svg.setAttribute("aria-hidden", "true");
+  svg.classList.add("dk-brand");
+  const layers: [string, string][] = [
+    ["var(--brand-bot, #5c6068)", "M192 588 512 768 832 588V684L512 864 192 684Z"],
+    ["var(--brand-mid, #828791)", "M192 428 512 608 832 428V524L512 704 192 524Z"],
+    ["var(--brand-upper, #d4d9e1)", "M192 364 320 292 512 400 704 292 832 364 512 544Z"],
+    ["var(--brand-top, #6fa0ff)", "M352 246 512 156 672 246 512 336Z"],
+  ];
+  for (const [fill, d] of layers) {
+    const path = document.createElementNS(ns, "path");
+    path.setAttribute("fill", fill);
+    path.setAttribute("d", d);
+    svg.append(path);
+  }
+  return svg;
+}

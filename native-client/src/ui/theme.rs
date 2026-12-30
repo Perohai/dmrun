@@ -10,9 +10,9 @@ impl Palette {
     pub const BG_ELEVATED: Color32 = Color32::from_rgb(0x24, 0x24, 0x24);
     pub const BG_CARD: Color32 = Color32::from_rgb(0x2A, 0x2A, 0x2A);
     pub const BG_HOVER: Color32 = Color32::from_rgb(0x3E, 0x3E, 0x3E);
-    pub const ACCENT_LAVENDER: Color32 = Color32::from_rgb(0x6F, 0xA0, 0xFF);
+    pub const ACCENT_LAVENDER: Color32 = Color32::from_rgb(0x8F, 0xB4, 0xFF);
     pub const ACCENT_VIOLET: Color32 = Color32::from_rgb(0x2B, 0x67, 0xD5);
-    pub const ACCENT_CYAN: Color32 = Color32::from_rgb(0x7A, 0xB0, 0xFF);
+    pub const ACCENT_CYAN: Color32 = Self::ACCENT_LAVENDER;
     pub const STATUS_ONLINE: Color32 = Color32::from_rgb(0x92, 0xC3, 0x4A);
     pub const STATUS_AMBER: Color32 = Color32::from_rgb(0xF0, 0xB2, 0x4A);
     pub const STATUS_CORAL: Color32 = Color32::from_rgb(0xFF, 0x8A, 0x80);
@@ -29,7 +29,7 @@ impl Palette {
     pub fn border_accent_stroke(alpha: u8) -> Stroke {
         Stroke::new(
             1.0_f32,
-            Color32::from_rgba_unmultiplied(0x6F, 0xA0, 0xFF, alpha),
+            Self::ACCENT_LAVENDER.gamma_multiply(alpha as f32 / 255.0),
         )
     }
 }
@@ -59,16 +59,17 @@ impl ThemeColors {
             let [_, r, g, b] = (if is_dark { dark } else { light }).to_be_bytes();
             Color32::from_rgb(r, g, b)
         };
+        let accent = color(0x8FB4FF, 0x2459BD);
         Self {
             bg_canvas: color(0x181818, 0xDEDEDE),
             bg_elevated: color(0x242424, 0xF1F1F1),
             bg_card: color(0x2A2A2A, 0xFFFFFF),
             bg_hover: color(0x3E3E3E, 0xCDCDCD),
-            accent_lavender: color(0x6FA0FF, 0x2459BD),
+            accent_lavender: accent,
             // The egui shell draws white text over filled controls in both modes.
             accent_violet: color(0x2B67D5, 0x2459BD),
             accent_hover: color(0x2459BD, 0x1D4CA5),
-            accent_cyan: color(0x7AB0FF, 0x1D4CA5),
+            accent_cyan: accent,
             status_online: color(0x92C34A, 0x245D0A),
             status_amber: color(0xF0B24A, 0x754B00),
             status_coral: color(0xFF8A80, 0xB3261E),
@@ -413,7 +414,14 @@ mod tests {
                     check(fg, bg);
                 }
             }
+            let blue = Color32::from_rgb(0x24, 0x59, 0xBD);
+            let link = if dark { Palette::ACCENT_LAVENDER } else { blue };
+            assert_eq!(c.accent_violet, if dark { Palette::ACCENT_VIOLET } else { blue });
+            assert_eq!(c.accent_hover, if dark { blue } else { Color32::from_rgb(0x1D, 0x4C, 0xA5) });
+            assert_eq!(c.accent_lavender, link);
+            assert_eq!(c.accent_cyan, link);
             let v = themed_visuals(dark, c);
+            assert_eq!(v.hyperlink_color, link);
             check(v.selection.stroke.color, v.selection.bg_fill);
             check(v.widgets.active.fg_stroke.color, v.widgets.active.bg_fill);
             check(Color32::WHITE, c.accent_hover);

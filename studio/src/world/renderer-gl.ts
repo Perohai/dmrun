@@ -1773,7 +1773,7 @@ export class WebGLMapRenderer {
 
     ctx.fillStyle = neutral ? "transparent" : "rgba(92, 242, 255, 0.14)";
     ctx.fillRect(rx, ry, rw, rh);
-    ctx.strokeStyle = neutral ? "#5c94ff" : "#5cf2ff";
+    ctx.strokeStyle = neutral ? "#8fb4ff" : "#5cf2ff";
     ctx.lineWidth = 1.5;
     ctx.strokeRect(rx, ry, rw, rh);
 

@@ -15,7 +15,7 @@ import { askClose } from "./close-ask";
 import { accessPage } from "./access-page";
 import { assetPage } from "./asset-pages";
 import { developerPage } from "./developer-page";
-import { icon } from "./icons";
+import { brandMark, icon } from "./icons";
 import { KEY_PRESETS, type KeyName, keyLabel, parseKeys } from "./keys";
 import { clampSize, defaultLayout, fitLayout, type Layout, LIMITS, type ListId, parseLayout } from "./layout";
 import { closeMenus, type MenuItem, openMenu, openPanel, toggles } from "./menu";
@@ -478,9 +478,14 @@ function open(app: DeskApp): DeskShell {
     side?.onList(id);
   }
 
-  function draw() {
-    project.replaceChildren(icon("folder"), el("span", "dk-cut", side?.project() || "DMRun Studio"), icon("down", 12));
+  function drawProject() {
+    const name = side?.project() || "";
+    project.replaceChildren(name ? icon("folder") : brandMark(18), el("span", "dk-cut", name || "DMRun Studio"), icon("down", 12));
     project.disabled = !side;
+  }
+
+  function draw() {
+    drawProject();
     find.replaceChildren(icon("search", 14), el("span", "", t("dk_findAnything")), el("kbd", "", key("palette")));
     label(add, t("dk_newTab"));
     label(settings, t("dk_settings"));
@@ -502,8 +507,7 @@ function open(app: DeskApp): DeskShell {
 
   function drawMapState() {
     drawTabs();
-    const name = project.querySelector("span");
-    if (name && side) name.textContent = side.project() || "DMRun Studio";
+    drawProject();
     drawStatusLists();
   }
 

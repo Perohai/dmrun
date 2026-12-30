@@ -392,7 +392,7 @@ const POPOUT_STYLE = `
   --pop-fg: #ffffff;
   --pop-muted: #c2c2c2;
   --pop-line: #3e3e3e;
-  --pop-accent: #6fa0ff;
+  --pop-accent: #8fb4ff;
 }
 :root[data-theme="light"] {
   color-scheme: light;

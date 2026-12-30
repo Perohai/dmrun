@@ -25,15 +25,19 @@
   --ink-2: #c2c2c2;
   --muted: #c2c2c2;
   --faint: #9e9e9e;
-  --accent: #6fa0ff;
+  --accent: #8fb4ff;
   --accent-rgb: 43 103 213;
   --accent-2: #2b67d5;
-  --accent-hover: #2e70ea;
-  --accent-strong: #2e70ea;
+  --accent-hover: #2459bd;
+  --accent-strong: #2459bd;
   --accent-warm: #f0b24a;
   --accent-warm-rgb: 240 178 74;
   --accent-ink: #10192b;
-  --cyan: #6fa0ff;
+  --brand-bot: #5c6068;
+  --brand-mid: #828791;
+  --brand-upper: #d4d9e1;
+  --brand-top: #6fa0ff;
+  --cyan: #8fb4ff;
   --ok: #92c34a;
   --warn: #f0b24a;
   --bad: #ff8a80;
@@ -80,6 +84,10 @@
   --accent-warm: #754b00;
   --accent-warm-rgb: 117 75 0;
   --accent-ink: #ffffff;
+  --brand-bot: #9aa0aa;
+  --brand-mid: #6e747e;
+  --brand-upper: #2d3138;
+  --brand-top: #2459bd;
   --cyan: #2459bd;
   --ok: #2f660d;
   --warn: #754b00;
@@ -89,7 +97,7 @@
   --win-bar: #cbcbcb;
   --win-strip: #dedede;
   --win-list: #e4e4e4;
-  --win-selected: #c3d4f5;
+  --win-selected: #d5e3fd;
   --win-edge: #8a8a8a;
   color-scheme: light;
 }
@@ -4471,15 +4479,19 @@ button.dm-cselect-option[aria-selected="true"] .dm-cselect-check {
   --ink-2: #c2c2c2;
   --muted: #c2c2c2;
   --faint: #9e9e9e;
-  --accent: #6fa0ff;
+  --accent: #8fb4ff;
   --accent-rgb: 43 103 213;
   --accent-2: #2b67d5;
-  --accent-hover: #2e70ea;
-  --accent-strong: #2e70ea;
+  --accent-hover: #2459bd;
+  --accent-strong: #2459bd;
   --accent-warm: #f0b24a;
   --accent-warm-rgb: 240 178 74;
   --accent-ink: #10192b;
-  --cyan: #6fa0ff;
+  --brand-bot: #5c6068;
+  --brand-mid: #828791;
+  --brand-upper: #d4d9e1;
+  --brand-top: #6fa0ff;
+  --cyan: #8fb4ff;
   --ok: #92c34a;
   --warn: #f0b24a;
   --bad: #ff8a80;
@@ -4524,6 +4536,10 @@ button.dm-cselect-option[aria-selected="true"] .dm-cselect-check {
   --accent-warm: #754b00;
   --accent-warm-rgb: 117 75 0;
   --accent-ink: #ffffff;
+  --brand-bot: #9aa0aa;
+  --brand-mid: #6e747e;
+  --brand-upper: #2d3138;
+  --brand-top: #2459bd;
   --cyan: #2459bd;
   --ok: #2f660d;
   --warn: #754b00;
@@ -4533,7 +4549,7 @@ button.dm-cselect-option[aria-selected="true"] .dm-cselect-check {
   --win-bar: #cbcbcb;
   --win-strip: #dedede;
   --win-list: #e4e4e4;
-  --win-selected: #c3d4f5;
+  --win-selected: #d5e3fd;
   --win-edge: #8a8a8a;
 }
 
@@ -4941,10 +4957,10 @@ button.dm-cselect-option[aria-selected="true"] .dm-cselect-check {
   --muted: #aab2c4;
   --faint: #99a1b5;
   --accent: #8fb4ff;
-  --accent-rgb: 47 111 232;
-  --accent-2: #2f6fe8;
-  --accent-hover: #2866dc;
-  --accent-strong: #2866dc;
+  --accent-rgb: 43 103 213;
+  --accent-2: #2b67d5;
+  --accent-hover: #2459bd;
+  --accent-strong: #2459bd;
   --win-bar: #0f1524;
   --win-strip: #161a26;
   --win-list: #0c0e14;
@@ -4976,11 +4992,11 @@ button.dm-cselect-option[aria-selected="true"] .dm-cselect-check {
   --ink-2: #353d4e;
   --muted: #434b5f;
   --faint: #515a6e;
-  --accent: #2352ad;
-  --accent-rgb: 37 99 217;
-  --accent-2: #2560d2;
-  --accent-hover: #1d53bd;
-  --accent-strong: #1d53bd;
+  --accent: #2459bd;
+  --accent-rgb: 36 89 189;
+  --accent-2: #2459bd;
+  --accent-hover: #1d4ca5;
+  --accent-strong: #1d4ca5;
   --win-bar: #fafbfe;
   --win-strip: #edf1f8;
   --win-list: #ffffff;
@@ -4991,8 +5007,9 @@ button.dm-cselect-option[aria-selected="true"] .dm-cselect-check {
   --float: rgb(252 253 255 / .9);
   --float-hover: rgb(255 255 255 / .97);
   --float-selected: rgb(213 227 253 / .96);
-  --tag: #2352ad;
-  --tag-bg: rgb(37 99 217 / .12);
+  --tag: #2459bd;
+  /* Keep blue text legible even over the tinted selected card and dark art. */
+  --tag-bg: rgb(36 89 189 / .05);
 }
 :root[data-style="flat"][data-theme="light"] body:is([data-launcher-mode="web"], [data-native-mode="launcher"]) :is(.dm-lbar, .dm-settings-head, .dm-modal-head) {
   --hover: #edf1f8;

@@ -29,6 +29,15 @@ const launcher = ' body:is([data-launcher-mode="web"], [data-native-mode="launch
 for (const [theme, scope] of [['dark'], ['light'], ['dark', launcher], ['light', launcher]]) {
   test(`flat ${theme}${scope ? ' launcher' : ''} keeps text and controls legible`, () => {
     const colors = palette(theme, scope);
+    const dark = theme === 'dark';
+    assert.equal(colors.accent, dark ? '#8fb4ff' : '#2459bd');
+    assert.equal(colors.cyan, colors.accent);
+    assert.equal(colors['accent-ink'], dark ? '#10192b' : '#ffffff');
+    assert.equal(colors['accent-2'], dark ? '#2b67d5' : '#2459bd');
+    assert.equal(colors['accent-rgb'], dark ? '43 103 213' : '36 89 189');
+    assert.equal(colors['accent-hover'], dark ? '#2459bd' : '#1d4ca5');
+    assert.equal(colors['accent-strong'], colors['accent-hover']);
+    if (scope && !dark) assert.equal(colors.tag, colors.accent);
     const atLeast = (ratio, color, surface) => {
       const value = contrast(colors[color] ?? color, colors[surface]);
       assert.ok(value >= ratio, `${theme} ${color} on ${surface}: ${value.toFixed(2)}`);
@@ -38,7 +47,8 @@ for (const [theme, scope] of [['dark'], ['light'], ['dark', launcher], ['light',
     for (const surface of ['hover', 'sel', 'sel-hover', 'win-bar', 'win-strip', 'win-list', 'win-selected']) atLeast(4.5, 'fg', surface);
     for (const surface of ['hover', 'sel', 'win-bar', 'win-strip', 'win-selected']) atLeast(4.5, 'muted', surface);
     for (const surface of ['accent-2', 'accent-hover']) atLeast(4.5, '#ffffff', surface);
-    atLeast(4.5, 'accent-ink', 'accent');
+    atLeast(dark ? 8 : 4.5, 'accent-ink', 'accent');
+    atLeast(4.5, 'accent', 'win-selected');
     atLeast(4.5, 'bg-2', 'bad');
     const dangerMatch = /:root\[data-style="flat"\]\s+\.dm-btn-danger\s*\{([^}]*)\}/.exec(css);
     assert.ok(dangerMatch, 'flat sheet must style resting .dm-btn-danger');
@@ -59,7 +69,7 @@ for (const theme of ['dark', 'light']) for (const art of ['#000000', '#ffffff'])
     for (const text of ['fg', 'ink-2']) atLeast(text, home, 'home');
     for (const surface of ['float', 'float-hover', 'float-selected']) {
       const card = blend(colors[surface], home);
-      for (const text of ['fg', 'ink-2', 'muted', 'ok', 'bad']) atLeast(text, card, surface);
+      for (const text of ['fg', 'ink-2', 'muted', 'ok', 'bad', 'accent']) atLeast(text, card, surface);
       atLeast('tag', blend(colors['tag-bg'], card), 'tag on ' + surface);
     }
   });
@@ -126,6 +136,8 @@ test('flat theme covers replay HUD, pop-out OS windows, pop-out pill, and acoust
   const replayStyle = window.document.querySelector('#replay-hud style')?.textContent ?? '';
   assert.match(replayStyle, /:root\[data-style="flat"\]\s+#replay-hud\{/);
   assert.match(replayStyle, /:root\[data-style="flat"\]\[data-theme="light"\]\s+#replay-hud/);
+  assert.match(replayStyle, /var\(--accent,#8fb4ff\)/);
+  assert.match(replayStyle, /var\(--accent-hover,#2459bd\)/);
 
   // 2. Acoustic HUD uses flat accent palette with zero blur when data-style="flat"
   const stage = window.document.getElementById('stage');
@@ -134,8 +146,12 @@ test('flat theme covers replay HUD, pop-out OS windows, pop-out pill, and acoust
   acoustic.pulse({ sector: 2, intensity: 0.9, diffusion: 0.7, category: 'sfx', duration_ms: 500 });
   const arc = stage.querySelector('svg path');
   assert.ok(arc, 'acoustic HUD should render an arc path');
-  assert.equal(arc.getAttribute('stroke'), '#6fa0ff');
+  assert.equal(arc.getAttribute('stroke'), '#8fb4ff');
   assert.equal(arc.style.filter, 'none');
+  acoustic.clear();
+  window.document.documentElement.dataset.theme = 'light';
+  acoustic.pulse({ sector: 2, intensity: 0.9, diffusion: 0.7, category: 'sfx', duration_ms: 500 });
+  assert.equal(stage.querySelector('svg path').getAttribute('stroke'), '#2459bd');
   acoustic.clear();
 
   // 3. Pop-out OS window is unconditionally styled flat on open
@@ -160,7 +176,10 @@ test('flat theme covers replay HUD, pop-out OS windows, pop-out pill, and acoust
   });
   assert.ok(session, 'pop-out session should open');
   assert.equal(fakePopup.document.documentElement.dataset.style, 'flat');
-  assert.match(fakePopup.document.head.querySelector('style')?.textContent ?? '', /--pop-accent:\s*#6fa0ff/);
+  assert.match(fakePopup.document.head.querySelector('style')?.textContent ?? '', /--pop-accent:\s*#8fb4ff/);
+  session.setTheme('light');
+  const popupStyle = fakePopup.getComputedStyle(fakePopup.document.documentElement);
+  assert.equal(popupStyle.getPropertyValue('--pop-accent').trim(), '#2459bd');
   session.closeFromHost();
 
   // 4. Docked replay chat in flat mode uses neutral theme-safe pills and restores hover styles
@@ -296,7 +315,7 @@ function splitSelectors(head) {
 
 function palette(theme, scope = '') {
   const values = selector => Object.fromEntries([...css.split(selector + ' {')[1].split('}')[0]
-    .matchAll(/--([\w-]+):\s*(#[\da-f]{6}|rgb\([^)]*\));/g)].map(([, key, value]) => [key, value]));
+    .matchAll(/--([\w-]+):\s*(#[\da-f]{6}|rgb\([^)]*\)|\d+ \d+ \d+);/g)].map(([, key, value]) => [key, value]));
   const light = flat + '[data-theme="light"]';
   return Object.assign({}, ...[flat, theme === 'light' && light, scope && flat + scope, theme === 'light' && scope && light + scope].filter(Boolean).map(values));
 }
