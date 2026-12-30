@@ -1332,12 +1332,20 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
           void showSession(next);
         }
       },
-      closeMap: (id: string) => {
+      closeMap: (id: string, closeLast = false) => {
         const target = maps.list.find((item) => item.id === id);
-        if (target) {
-          deskAttachedAction = true;
-          run(() => closeSession(target));
-        }
+        if (!target) return Promise.resolve(true);
+        deskAttachedAction = true;
+        return new Promise<boolean>((resolve) => {
+          run(async () => {
+            try {
+              resolve(await closeSession(target, closeLast));
+            } catch (err) {
+              resolve(false);
+              throw err;
+            }
+          });
+        });
       },
       openDialog: () => openMapDialog(),
       newDialog: () => openNewMapDialog(),
@@ -2221,13 +2229,13 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
     return next;
   }
 
-  async function closeSession(target: MapSession): Promise<void> {
+  async function closeSession(target: MapSession, closeLast = false): Promise<boolean> {
     if (maps.dirty(target)) {
       if (target !== session) await showSession(target);
-      if (signal.aborted || (target.doc && target !== session)) return;
+      if (signal.aborted || (target.doc && target !== session)) return false;
       const answer = await askCloseMap(target);
       if (answer === "save") await saveCurrentMap();
-      if (signal.aborted || answer === "cancel" || (answer === "save" && maps.dirty(target))) return;
+      if (signal.aborted || answer === "cancel" || (answer === "save" && maps.dirty(target))) return false;
     }
     if (target === session) {
       settlePointer();
@@ -2237,13 +2245,20 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
     if (next && next === maps.active) {
       maps.remember();
       desk?.changed();
-      return;
+      return true;
     }
     if (next?.doc) enterSession(next);
     else if (next) await showSession(next);
-    if (signal.aborted) return;
-    if (!maps.active) enterSession(maps.add(MapDocument.createStarterStation(), true));
+    if (signal.aborted) return false;
+    if (!maps.active) {
+      if (closeLast) {
+        maps.remember();
+        return true;
+      }
+      enterSession(maps.add(MapDocument.createStarterStation(), true));
+    }
     if (!session.camera) fitCamera();
+    return true;
   }
 
   function askCloseMap(target: MapSession): Promise<CloseAnswer> {

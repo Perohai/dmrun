@@ -76,7 +76,7 @@ export interface EditorHandle {
     showInTypes(path: string): void;
     openMap(path: string, crop?: { x: number; y: number; z: number; width: number; height: number }): void;
     showMap(id: string): void;
-    closeMap(id: string): void;
+    closeMap(id: string, closeLast?: boolean): Promise<boolean>;
     openDialog(): void;
     newDialog(): void;
     exportDialog(): void;

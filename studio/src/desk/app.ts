@@ -53,7 +53,7 @@ export interface MapTab {
 export interface MapSide {
   maps(): MapTab[];
   showMap(id: string): void;
-  closeMap(id: string): void;
+  closeMap(id: string, closeLast?: boolean): Promise<boolean> | void;
   project(): string;
   lists: Record<Exclude<ListId, "console">, HTMLElement>;
   counts(): Record<Exclude<ListId, "console">, string>;

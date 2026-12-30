@@ -122,7 +122,16 @@ function open(app: DeskApp): DeskShell {
         draw();
       }, { once: true });
       if (mapCrop) next.openMap(mapCrop);
-      else if (mapWanted) mapWanted.close ? next.closeMap(mapWanted.id) : next.showMap(mapWanted.id);
+      else if (mapWanted) {
+        const wanted = mapWanted;
+        mapWanted = undefined;
+        if (wanted.close) {
+          const targetTab = tabs.tabs.find((tab) => tab.kind === "map" && tab.map === wanted.id);
+          if (targetTab) closeTab(targetTab);
+        } else {
+          next.showMap(wanted.id);
+        }
+      }
       mapCrop = mapWanted = undefined;
       draw();
     },
@@ -275,9 +284,27 @@ function open(app: DeskApp): DeskShell {
   }
 
   function closeTab(tab: Tab) {
+    if (tab.kind === "overview") return;
     if (tab.map !== undefined) {
-      if (side) side.closeMap(tab.map);
-      else {
+      if (side) {
+        const isLast = side.maps().length <= 1;
+        if (!isLast) {
+          void side.closeMap(tab.map, false);
+          return;
+        }
+        const currentSide = side;
+        run(async () => {
+          const closed = await currentSide.closeMap(tab.map!, true);
+          if (closed === false || side !== currentSide) return;
+          dropMap();
+          dropTab(tab);
+        });
+      } else {
+        const stored = storedMaps().find((item) => item.id === tab.map);
+        if (!stored?.dirty) {
+          dropTab(tab);
+          return;
+        }
         mapWanted = { id: tab.map, close: true };
         activate(tab);
       }
@@ -517,7 +544,7 @@ function open(app: DeskApp): DeskShell {
         dot.title = t("dk_unsaved");
         item.append(dot);
       }
-      if (tab.kind !== "map" || (map && !map.fixed)) {
+      if (tab.kind !== "overview") {
         const close = iconButton("close", "dk_closeTab", 12);
         close.onclick = () => closeTab(tab);
         item.append(close);

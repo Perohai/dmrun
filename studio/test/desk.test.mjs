@@ -66,7 +66,7 @@ test("docks shrink in a small window and keep their saved size", () => {
   assert.equal(clampSize("left", Number.NaN), defaultLayout().left);
 });
 
-test("the map tab stays, other tabs open once per file and are remembered", () => {
+test("the overview tab stays, other tabs open once per file and are remembered", () => {
   const list = new TabList();
   list.show("dmi", "icons/obj/chairs.dmi");
   list.show("operator");
@@ -77,11 +77,11 @@ test("the map tab stays, other tabs open once per file and are remembered", () =
   assert.deepEqual(again.tabs, list.tabs);
   assert.equal(again.active.path, "icons/obj/chairs.dmi");
   again.close(again.tabs[0]);
-  assert.equal(again.tabs[0].kind, "map");
+  assert.equal(again.tabs[0].kind, "overview");
   while (again.tabs.length > 1) again.close(again.tabs[1]);
-  assert.equal(again.active.kind, "map");
+  assert.equal(again.active.kind, "overview");
   const old = TabList.parse('{"tabs":[{"kind":"map"},{"kind":"other"},{"kind":"dmi","path":"a.dmi"}],"active":2}');
-  assert.deepEqual(old.tabs, [{ kind: "map", map: "" }, { kind: "dmi", path: "a.dmi" }]);
+  assert.deepEqual(old.tabs, [{ kind: "overview" }, { kind: "dmi", path: "a.dmi" }]);
   assert.equal(old.active.path, "a.dmi");
   for (const kind of ["map", "dmi", "gags", "dmm", "overview", "operator", "developer", "access"]) {
     const { view, tool } = tabView(kind);
@@ -89,10 +89,10 @@ test("the map tab stays, other tabs open once per file and are remembered", () =
   }
 });
 
-test("the first visit starts on the overview, later ones on the last tab", () => {
+test("the first visit starts on the overview only, later ones on the last tab", () => {
   for (const raw of [null, "", "{broken"]) {
     const list = TabList.parse(raw);
-    assert.deepEqual(list.tabs, [{ kind: "overview" }, { kind: "map", map: "" }]);
+    assert.deepEqual(list.tabs, [{ kind: "overview" }]);
     assert.equal(list.active, list.tabs[0]);
   }
   const list = TabList.parse(null);
@@ -100,12 +100,12 @@ test("the first visit starts on the overview, later ones on the last tab", () =>
   assert.equal(TabList.parse(String(list)).active.kind, "map");
 });
 
-test("every open map has a tab that comes and goes with it", () => {
+test("every open map has a closable tab that comes and goes with it", () => {
   const list = new TabList();
   list.show("dmi", "a.dmi");
   list.show("map");
   list.sync(["", "m2"], "m2");
-  assert.deepEqual(list.tabs.map((tab) => tab.map ?? tab.kind), ["", "m2", "dmi"]);
+  assert.deepEqual(list.tabs.map((tab) => tab.map ?? tab.kind), ["overview", "dmi", "", "m2"]);
   assert.equal(list.active.map, "m2");
   list.show("dmi", "a.dmi");
   list.sync(["", "m2", "m3"], "m3");
@@ -115,10 +115,11 @@ test("every open map has a tab that comes and goes with it", () => {
   assert.deepEqual(again.tabs, list.tabs);
   assert.equal(again.active.map, "m3");
   list.sync(["m2"], "m2");
-  assert.deepEqual(list.tabs.map((tab) => tab.map ?? tab.kind), ["m2", "dmi"]);
+  assert.deepEqual(list.tabs.map((tab) => tab.map ?? tab.kind), ["overview", "dmi", "m2"]);
   assert.equal(list.active.map, "m2");
   list.close(list.active);
-  assert.equal(list.tabs.length, 2);
+  assert.deepEqual(list.tabs.map((tab) => tab.map ?? tab.kind), ["overview", "dmi"]);
+  assert.equal(list.active.kind, "dmi");
 });
 
 test("the StrongDMM keys do what they do there", () => {
