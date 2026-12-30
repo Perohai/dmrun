@@ -55,6 +55,9 @@ impl Vm {
 
     pub(super) fn exec_from(&mut self, f: &mut Frame, block: &'static Block, start: usize) -> RtResult<Flow> {
         for stmt in block[start..].iter() {
+            if self.debugger.is_some() {
+                self.debug_before_stmt(f, stmt.location)?;
+            }
             self.budget += 1;
             if self.budget % 65_536 == 0 {
                 self.slow_report();

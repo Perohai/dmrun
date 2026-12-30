@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
-use std::net::TcpListener;
+use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -177,12 +177,243 @@ impl SharedDebugState {
     }
 }
 
+struct LiveBridgeInner {
+    writer: Option<TcpStream>,
+    attached: bool,
+    paused: bool,
+    closed: bool,
+    next_seq: u64,
+    responses: HashMap<u64, Value>,
+}
+
+/// Synchronous loopback TCP controller connected to `dmrun`'s live VM debugger (`DMRUN_DAP_ADDR`).
+#[derive(Clone)]
+struct LiveDebugBridge {
+    addr: String,
+    inner: Arc<(Mutex<LiveBridgeInner>, Condvar)>,
+}
+
+impl LiveDebugBridge {
+    fn start<W: Write + Send + 'static>(
+        state: Arc<Mutex<SharedDebugState>>,
+        out: Arc<Mutex<DapWriter<W>>>,
+        stop_on_entry: bool,
+    ) -> Result<Self> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?.to_string();
+        let inner = Arc::new((
+            Mutex::new(LiveBridgeInner {
+                writer: None,
+                attached: false,
+                paused: false,
+                closed: false,
+                next_seq: 1,
+                responses: HashMap::new(),
+            }),
+            Condvar::new(),
+        ));
+        let bg_inner = Arc::clone(&inner);
+        std::thread::spawn(move || {
+            let Ok((stream, _)) = listener.accept() else {
+                let (lock, cv) = &*bg_inner;
+                lock.lock().unwrap().closed = true;
+                cv.notify_all();
+                return;
+            };
+            let _ = stream.set_nodelay(true);
+            let Ok(reader_stream) = stream.try_clone() else {
+                return;
+            };
+            {
+                let (lock, cv) = &*bg_inner;
+                let mut guard = lock.lock().unwrap();
+                guard.writer = Some(stream);
+                guard.attached = true;
+                cv.notify_all();
+            }
+
+            // Immediately push all configured source/function breakpoints and release `start`
+            // BEFORE `/world/New()` runs!
+            let bridge_handle = LiveDebugBridge {
+                addr: String::new(),
+                inner: Arc::clone(&bg_inner),
+            };
+            let (bps_by_file, fn_bps) = {
+                let st = state.lock().unwrap();
+                let mut by_file: BTreeMap<PathBuf, Vec<Value>> = BTreeMap::new();
+                for bp in &st.breakpoints {
+                    let mut obj = json!({ "id": bp.id, "line": bp.line });
+                    if let Some(ref c) = bp.condition {
+                        obj["condition"] = json!(c);
+                    }
+                    if let Some(ref hc) = bp.hit_condition {
+                        obj["hitCondition"] = json!(hc);
+                    }
+                    if let Some(ref lm) = bp.log_message {
+                        obj["logMessage"] = json!(lm);
+                    }
+                    by_file.entry(bp.source_path.clone()).or_default().push(obj);
+                }
+                (by_file, st.function_breakpoints.clone())
+            };
+            for (file, bps) in bps_by_file {
+                let _ = bridge_handle.send_raw(json!({
+                    "cmd": "set_breakpoints",
+                    "file": file.display().to_string(),
+                    "breakpoints": bps,
+                }));
+            }
+            if !fn_bps.is_empty() {
+                let _ = bridge_handle.send_raw(json!({
+                    "cmd": "set_function_breakpoints",
+                    "names": fn_bps,
+                }));
+            }
+            let _ = bridge_handle.send_raw(json!({
+                "cmd": "start",
+                "stop_on_entry": stop_on_entry,
+            }));
+
+            let mut br = BufReader::new(reader_stream);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                match br.read_line(&mut line) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        let trimmed = line.trim();
+                        if trimmed.is_empty() {
+                            continue;
+                        }
+                        let Ok(msg) = serde_json::from_str::<Value>(trimmed) else {
+                            continue;
+                        };
+                        if let Some(seq) = msg.get("seq").and_then(Value::as_u64) {
+                            if msg.get("resp").is_some() {
+                                let (lock, cv) = &*bg_inner;
+                                lock.lock().unwrap().responses.insert(seq, msg);
+                                cv.notify_all();
+                                continue;
+                            }
+                        }
+                        if let Some(ev) = msg.get("event").and_then(Value::as_str) {
+                            match ev {
+                                "stopped" => {
+                                    {
+                                        let (lock, _) = &*bg_inner;
+                                        lock.lock().unwrap().paused = true;
+                                    }
+                                    let reason = msg
+                                        .get("reason")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("breakpoint");
+                                    let mut body = json!({
+                                        "reason": reason,
+                                        "threadId": 1,
+                                        "allThreadsStopped": true,
+                                    });
+                                    if let Some(ids) = msg.get("hit_breakpoint_ids").cloned() {
+                                        body["hitBreakpointIds"] = ids;
+                                    }
+                                    let _ = out.lock().unwrap().send_event("stopped", Some(body));
+                                }
+                                "logpoint" => {
+                                    if let Some(m) = msg.get("message").and_then(Value::as_str) {
+                                        let _ = out.lock().unwrap().send_event(
+                                            "output",
+                                            Some(json!({
+                                                "category": "console",
+                                                "output": format!("[logpoint] {m}\n")
+                                            })),
+                                        );
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+            let (lock, cv) = &*bg_inner;
+            let mut guard = lock.lock().unwrap();
+            guard.closed = true;
+            guard.paused = false;
+            guard.writer = None;
+            cv.notify_all();
+        });
+
+        Ok(Self { addr, inner })
+    }
+
+    fn is_attached(&self) -> bool {
+        let (lock, _) = &*self.inner;
+        let g = lock.lock().unwrap();
+        g.attached && !g.closed && g.writer.is_some()
+    }
+
+    fn is_paused(&self) -> bool {
+        let (lock, _) = &*self.inner;
+        let g = lock.lock().unwrap();
+        g.attached && g.paused && !g.closed && g.writer.is_some()
+    }
+
+    fn set_paused(&self, paused: bool) {
+        let (lock, _) = &*self.inner;
+        lock.lock().unwrap().paused = paused;
+    }
+
+    fn send_raw(&self, mut payload: Value) -> Option<u64> {
+        let (lock, _) = &*self.inner;
+        let mut g = lock.lock().unwrap();
+        let seq = g.next_seq;
+        g.next_seq += 1;
+        payload["seq"] = json!(seq);
+        let stream = g.writer.as_mut()?;
+        let line = serde_json::to_string(&payload).ok()?;
+        stream.write_all(line.as_bytes()).ok()?;
+        stream.write_all(b"\n").ok()?;
+        stream.flush().ok()?;
+        Some(seq)
+    }
+
+    fn request(&self, payload: Value, timeout: Duration) -> Option<Value> {
+        let seq = self.send_raw(payload)?;
+        let (lock, cv) = &*self.inner;
+        let deadline = Instant::now() + timeout;
+        let mut g = lock.lock().unwrap();
+        loop {
+            if let Some(resp) = g.responses.remove(&seq) {
+                return Some(resp);
+            }
+            if g.closed {
+                return None;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return None;
+            }
+            let (ng, _) = cv.wait_timeout(g, deadline - now).unwrap();
+            g = ng;
+        }
+    }
+
+    fn close(&self) {
+        let _ = self.send_raw(json!({ "cmd": "terminate" }));
+        let (lock, cv) = &*self.inner;
+        let mut g = lock.lock().unwrap();
+        g.closed = true;
+        g.writer = None;
+        cv.notify_all();
+    }
+}
+
 pub struct DapServer<W: Write + Send + 'static> {
     out: Arc<Mutex<DapWriter<W>>>,
     state: Arc<Mutex<SharedDebugState>>,
     eval_cv: Arc<Condvar>,
     next_bp_id: u64,
     launch_config: Option<LaunchConfig>,
+    live_bridge: Option<LiveDebugBridge>,
     child: Option<Child>,
     started: bool,
 }
@@ -195,6 +426,7 @@ impl<W: Write + Send + 'static> DapServer<W> {
             eval_cv: Arc::new(Condvar::new()),
             next_bp_id: 1,
             launch_config: None,
+            live_bridge: None,
             child: None,
             started: false,
         }
@@ -227,8 +459,7 @@ impl<W: Write + Send + 'static> DapServer<W> {
                 "continue" => self.handle_continue(req_seq)?,
                 "pause" => self.handle_pause(req_seq)?,
                 "next" | "stepIn" | "stepOut" => {
-                    self.send_response(req_seq, &command, true, None, None)?;
-                    self.handle_continue_event()?;
+                    self.handle_step(req_seq, &command)?;
                 }
                 "terminate" => {
                     self.stop_child();
@@ -556,7 +787,37 @@ impl<W: Write + Send + 'static> DapServer<W> {
             }));
         }
         st.sync_trace_file(&extra);
+        let live_bps: Option<(String, Vec<Value>)> = source_path.as_ref().map(|sp| {
+            let list = st
+                .breakpoints
+                .iter()
+                .filter(|bp| bp.source_path == *sp)
+                .map(|bp| {
+                    let mut obj = json!({ "id": bp.id, "line": bp.line });
+                    if let Some(ref c) = bp.condition {
+                        obj["condition"] = json!(c);
+                    }
+                    if let Some(ref hc) = bp.hit_condition {
+                        obj["hitCondition"] = json!(hc);
+                    }
+                    if let Some(ref lm) = bp.log_message {
+                        obj["logMessage"] = json!(lm);
+                    }
+                    obj
+                })
+                .collect();
+            (sp.display().to_string(), list)
+        });
         drop(st);
+
+        if let (Some(bridge), Some((file, bps))) = (&self.live_bridge, live_bps) {
+            if bridge.is_attached() {
+                let _ = bridge.request(
+                    json!({ "cmd": "set_breakpoints", "file": file, "breakpoints": bps }),
+                    Duration::from_secs(3),
+                );
+            }
+        }
 
         self.send_response(
             req_seq,
@@ -593,10 +854,18 @@ impl<W: Write + Send + 'static> DapServer<W> {
                 response_bps.push(json!({
                     "id": id,
                     "verified": true,
-                    "message": format!("Tracing proc pattern `{name}`")
+                    "message": format!("Function breakpoint bound to `{name}`")
                 }));
             }
             st.sync_trace_file(&extra);
+        }
+        if let Some(bridge) = &self.live_bridge {
+            if bridge.is_attached() {
+                let _ = bridge.request(
+                    json!({ "cmd": "set_function_breakpoints", "names": names }),
+                    Duration::from_secs(3),
+                );
+            }
         }
         self.send_response(
             req_seq,
@@ -640,18 +909,14 @@ impl<W: Write + Send + 'static> DapServer<W> {
             pats
         };
 
-        if cfg.stop_on_entry {
-            let entry_frame = self.entry_frame();
-            self.state.lock().unwrap().stopped_frames = Some(vec![entry_frame]);
-            self.send_event(
-                "stopped",
-                Some(json!({
-                    "reason": "entry",
-                    "threadId": 1,
-                    "allThreadsStopped": true
-                })),
-            )?;
-        }
+        let live_bridge = LiveDebugBridge::start(
+            Arc::clone(&self.state),
+            Arc::clone(&self.out),
+            cfg.stop_on_entry,
+        )
+        .ok();
+        let live_addr = live_bridge.as_ref().map(|b| b.addr.clone());
+        self.live_bridge = live_bridge;
 
         let mut cmd = Command::new(&cfg.dmrun_bin);
         cmd.arg("run").arg(&cfg.dme_path);
@@ -693,7 +958,11 @@ impl<W: Write + Send + 'static> DapServer<W> {
         for (k, v) in &cfg.extra_env {
             cmd.env(k, v);
         }
-        if !initial_patterns.is_empty() {
+        if let Some(addr) = live_addr {
+            // Enable real synchronous VM debugger (auto-forces AST interpreter for exact line hooks).
+            cmd.env("DMRUN_DAP_ADDR", addr);
+            cmd.env("DMRUN_VM", "0");
+        } else if !initial_patterns.is_empty() {
             cmd.env("DMRUN_TRACE", initial_patterns.join(","));
         }
         cmd.env("DMRUN_TRACE_FILE", &trace_file);
@@ -780,36 +1049,6 @@ impl<W: Write + Send + 'static> DapServer<W> {
         Ok(())
     }
 
-    fn entry_frame(&self) -> TraceFrame {
-        let st = self.state.lock().unwrap();
-        if let Some(idx) = &st.index {
-            if let Some((path, pr)) = idx.find_proc_location("/world/New") {
-                return TraceFrame {
-                    name: pr.qualified_name(),
-                    source_path: Some(path),
-                    line: pr.start_line,
-                    column: pr.start_col as u32,
-                    src_val: "/world".to_owned(),
-                    usr_val: "null".to_owned(),
-                    args: Vec::new(),
-                    depth: 0,
-                    last_return: None,
-                };
-            }
-        }
-        TraceFrame {
-            name: "/world/New".to_owned(),
-            source_path: self.launch_config.as_ref().map(|c| c.dme_path.clone()),
-            line: 1,
-            column: 1,
-            src_val: "/world".to_owned(),
-            usr_val: "null".to_owned(),
-            args: Vec::new(),
-            depth: 0,
-            last_return: None,
-        }
-    }
-
     fn handle_threads(&mut self, req_seq: u64) -> Result<()> {
         self.send_response(
             req_seq,
@@ -825,6 +1064,29 @@ impl<W: Write + Send + 'static> DapServer<W> {
     }
 
     fn handle_stack_trace(&mut self, req_seq: u64, _args: &Value) -> Result<()> {
+        if let Some(bridge) = &self.live_bridge {
+            if bridge.is_paused() {
+                if let Some(resp) =
+                    bridge.request(json!({ "cmd": "stack_trace" }), Duration::from_secs(5))
+                {
+                    let frames = resp
+                        .get("frames")
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_default();
+                    return self.send_response(
+                        req_seq,
+                        "stackTrace",
+                        true,
+                        None,
+                        Some(json!({
+                            "totalFrames": frames.len(),
+                            "stackFrames": frames
+                        })),
+                    );
+                }
+            }
+        }
         let frames: Vec<TraceFrame> = {
             let st = self.state.lock().unwrap();
             if let Some(stopped) = &st.stopped_frames {
@@ -900,6 +1162,23 @@ impl<W: Write + Send + 'static> DapServer<W> {
 
     fn handle_scopes(&mut self, req_seq: u64, args: &Value) -> Result<()> {
         let frame_id = args.get("frameId").and_then(Value::as_u64).unwrap_or(1);
+        if let Some(bridge) = &self.live_bridge {
+            if bridge.is_paused() {
+                if let Some(resp) = bridge.request(
+                    json!({ "cmd": "scopes", "frame_id": frame_id }),
+                    Duration::from_secs(5),
+                ) {
+                    let scopes = resp.get("scopes").cloned().unwrap_or_else(|| json!([]));
+                    return self.send_response(
+                        req_seq,
+                        "scopes",
+                        true,
+                        None,
+                        Some(json!({ "scopes": scopes })),
+                    );
+                }
+            }
+        }
         self.send_response(
             req_seq,
             "scopes",
@@ -932,6 +1211,23 @@ impl<W: Write + Send + 'static> DapServer<W> {
             .get("variablesReference")
             .and_then(Value::as_u64)
             .unwrap_or(0);
+        if let Some(bridge) = &self.live_bridge {
+            if bridge.is_paused() {
+                if let Some(resp) = bridge.request(
+                    json!({ "cmd": "variables", "variables_reference": var_ref }),
+                    Duration::from_secs(5),
+                ) {
+                    let vars = resp.get("variables").cloned().unwrap_or_else(|| json!([]));
+                    return self.send_response(
+                        req_seq,
+                        "variables",
+                        true,
+                        None,
+                        Some(json!({ "variables": vars })),
+                    );
+                }
+            }
+        }
         let scope_kind = var_ref % 10;
         let frame_idx = (var_ref / 10).saturating_sub(1) as usize;
 
@@ -1064,6 +1360,48 @@ impl<W: Write + Send + 'static> DapServer<W> {
                 Some("empty evaluate expression"),
                 None,
             );
+        }
+        let frame_id = args.get("frameId").and_then(Value::as_u64).unwrap_or(1);
+
+        // 0. Live evaluation directly inside the paused VM frame (with automatic macro expansion!).
+        if let Some(bridge) = &self.live_bridge {
+            if bridge.is_paused() {
+                let expanded_expr = {
+                    let st = self.state.lock().unwrap();
+                    st.index
+                        .as_ref()
+                        .map(|idx| idx.expand_expression_macros(expr))
+                        .unwrap_or_else(|| expr.to_owned())
+                };
+                if let Some(resp) = bridge.request(
+                    json!({
+                        "cmd": "evaluate",
+                        "frame_id": frame_id,
+                        "expression": expanded_expr,
+                    }),
+                    Duration::from_secs(8),
+                ) {
+                    if resp.get("ok").and_then(Value::as_bool) == Some(true) {
+                        return self.send_response(
+                            req_seq,
+                            "evaluate",
+                            true,
+                            None,
+                            Some(json!({
+                                "result": resp.get("result").and_then(Value::as_str).unwrap_or("null"),
+                                "type": resp.get("type").and_then(Value::as_str).unwrap_or("value"),
+                                "variablesReference": resp.get("variablesReference").and_then(Value::as_u64).unwrap_or(0),
+                            })),
+                        );
+                    } else {
+                        let msg = resp
+                            .get("error")
+                            .and_then(Value::as_str)
+                            .unwrap_or("evaluation failed");
+                        return self.send_response(req_seq, "evaluate", false, Some(msg), None);
+                    }
+                }
+            }
         }
 
         // 1. Check active frame locals (`src`, `usr`, captured parameters).
@@ -1215,6 +1553,12 @@ impl<W: Write + Send + 'static> DapServer<W> {
 
     fn handle_continue(&mut self, req_seq: u64) -> Result<()> {
         self.state.lock().unwrap().stopped_frames = None;
+        if let Some(bridge) = &self.live_bridge {
+            if bridge.is_attached() {
+                bridge.set_paused(false);
+                let _ = bridge.request(json!({ "cmd": "continue" }), Duration::from_secs(3));
+            }
+        }
         self.send_response(
             req_seq,
             "continue",
@@ -1222,6 +1566,23 @@ impl<W: Write + Send + 'static> DapServer<W> {
             None,
             Some(json!({ "allThreadsContinued": true })),
         )?;
+        self.handle_continue_event()
+    }
+
+    fn handle_step(&mut self, req_seq: u64, command: &str) -> Result<()> {
+        self.state.lock().unwrap().stopped_frames = None;
+        if let Some(bridge) = &self.live_bridge {
+            if bridge.is_attached() {
+                bridge.set_paused(false);
+                let wire_cmd = match command {
+                    "stepIn" => "step_in",
+                    "stepOut" => "step_out",
+                    _ => "next",
+                };
+                let _ = bridge.request(json!({ "cmd": wire_cmd }), Duration::from_secs(3));
+            }
+        }
+        self.send_response(req_seq, command, true, None, None)?;
         self.handle_continue_event()
     }
 
@@ -1236,6 +1597,12 @@ impl<W: Write + Send + 'static> DapServer<W> {
     }
 
     fn handle_pause(&mut self, req_seq: u64) -> Result<()> {
+        if let Some(bridge) = &self.live_bridge {
+            if bridge.is_attached() {
+                let _ = bridge.request(json!({ "cmd": "pause" }), Duration::from_secs(3));
+                return self.send_response(req_seq, "pause", true, None, None);
+            }
+        }
         {
             let mut st = self.state.lock().unwrap();
             let snapshot = if st.live_stack.is_empty() {
@@ -1257,6 +1624,9 @@ impl<W: Write + Send + 'static> DapServer<W> {
     }
 
     fn stop_child(&mut self) {
+        if let Some(bridge) = self.live_bridge.take() {
+            bridge.close();
+        }
         if let Some(mut child) = self.child.take() {
             let _ = child.kill();
             let _ = child.wait();
@@ -1633,4 +2003,297 @@ fn format_logpoint(template: &str, frame: &TraceFrame, hits: u64) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::BufReader;
+    use std::net::{TcpListener, TcpStream};
+
+    fn find_built_dmrun_binary() -> Option<PathBuf> {
+        let workspace = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()?
+            .parent()?
+            .to_path_buf();
+        for profile in ["release", "debug"] {
+            let candidate = workspace.join("target").join(profile).join("dmrun");
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+        None
+    }
+
+    fn send_req(w: &mut TcpStream, seq: u64, command: &str, arguments: Value) {
+        let payload = serde_json::to_string(&json!({
+            "seq": seq,
+            "type": "request",
+            "command": command,
+            "arguments": arguments,
+        }))
+        .unwrap();
+        write!(w, "Content-Length: {}\r\n\r\n{}", payload.len(), payload).unwrap();
+        w.flush().unwrap();
+    }
+
+    fn wait_for_response(
+        r: &mut BufReader<TcpStream>,
+        req_seq: u64,
+        events: &mut Vec<Value>,
+    ) -> Value {
+        loop {
+            let msg = read_message(r).unwrap().expect("unexpected DAP EOF");
+            if msg.get("type").and_then(Value::as_str) == Some("response")
+                && msg.get("request_seq").and_then(Value::as_u64) == Some(req_seq)
+            {
+                return msg;
+            }
+            events.push(msg);
+        }
+    }
+
+    fn wait_for_event(
+        r: &mut BufReader<TcpStream>,
+        event_name: &str,
+        events: &mut Vec<Value>,
+    ) -> Value {
+        if let Some(pos) = events.iter().position(|e| {
+            e.get("type").and_then(Value::as_str) == Some("event")
+                && e.get("event").and_then(Value::as_str) == Some(event_name)
+        }) {
+            return events.remove(pos);
+        }
+        loop {
+            let msg = read_message(r).unwrap().expect("unexpected DAP EOF waiting for event");
+            if msg.get("type").and_then(Value::as_str) == Some("event")
+                && msg.get("event").and_then(Value::as_str) == Some(event_name)
+            {
+                return msg;
+            }
+            events.push(msg);
+        }
+    }
+
+    #[test]
+    fn live_dap_pause_line_bp_multiframe_expandable_vars_eval_and_step() {
+        let Some(dmrun_bin) = find_built_dmrun_binary() else {
+            // Skip when `dmrun` binary has not been built yet.
+            return;
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let dme = dir.path().join("live_dap_test.dme");
+        let src = concat!(
+            "#define DOUBLE_VAL(V) ((V) * 2)\n",          // line 1
+            "var/global/GLOBAL_COUNTER = 10\n",            // line 2
+            "/datum/reactor\n",                            // line 3
+            "    var/power = 42\n",                        // line 4
+            "    var/list/cells = list(\"alpha\" = 7)\n",  // line 5
+            "/datum/reactor/proc/boost(amount)\n",         // line 6
+            "    var/before = power\n",                    // line 7
+            "    power += amount\n",                       // line 8  <-- line breakpoint!
+            "    GLOBAL_COUNTER += amount\n",              // line 9  <-- next lands here!
+            "    return before + power\n",                 // line 10
+            "/datum/reactor/proc/finish()\n",              // line 11 <-- function breakpoint!
+            "    return power\n",                          // line 12
+            "/world/New()\n",                              // line 13
+            "    var/datum/reactor/R = new()\n",           // line 14
+            "    GLOBAL_COUNTER = 55\n",                   // line 15
+            "    R.boost(8)\n",                            // line 16
+            "    R.finish()\n",                            // line 17
+        );
+        std::fs::write(&dme, src).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_thread = std::thread::spawn(move || {
+            let (sock, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(sock.try_clone().unwrap());
+            let mut srv = DapServer::new(sock);
+            let _ = srv.run(&mut reader);
+        });
+
+        let mut client_w = TcpStream::connect(addr).unwrap();
+        client_w.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        let mut client_r = BufReader::new(client_w.try_clone().unwrap());
+        let mut events = Vec::new();
+        let mut seq = 1u64;
+
+        // 1. initialize
+        send_req(&mut client_w, seq, "initialize", json!({ "adapterID": "dmrun" }));
+        let resp = wait_for_response(&mut client_r, seq, &mut events);
+        assert_eq!(resp["success"], json!(true));
+        seq += 1;
+
+        // 2. launch (real headless VM with DMRUN_DAP_ADDR)
+        send_req(
+            &mut client_w,
+            seq,
+            "launch",
+            json!({
+                "dme": dme.display().to_string(),
+                "dmrunPath": dmrun_bin.display().to_string(),
+                "headless": true,
+                "ticks": 2,
+                "lenient": false,
+            }),
+        );
+        let resp = wait_for_response(&mut client_r, seq, &mut events);
+        assert_eq!(resp["success"], json!(true), "launch failed: {resp}");
+        seq += 1;
+
+        // 3. setBreakpoints on line 8 (mid-proc `power += amount`)
+        send_req(
+            &mut client_w,
+            seq,
+            "setBreakpoints",
+            json!({
+                "source": { "path": dme.display().to_string() },
+                "breakpoints": [{ "line": 8 }]
+            }),
+        );
+        let resp = wait_for_response(&mut client_r, seq, &mut events);
+        assert_eq!(resp["body"]["breakpoints"][0]["verified"], json!(true));
+        seq += 1;
+
+        // 4. setFunctionBreakpoints on `finish`
+        send_req(
+            &mut client_w,
+            seq,
+            "setFunctionBreakpoints",
+            json!({ "breakpoints": [{ "name": "finish" }] }),
+        );
+        let resp = wait_for_response(&mut client_r, seq, &mut events);
+        assert_eq!(resp["success"], json!(true));
+        seq += 1;
+
+        // 5. configurationDone -> VM boots and pauses synchronously at line 8!
+        send_req(&mut client_w, seq, "configurationDone", json!({}));
+        let resp = wait_for_response(&mut client_r, seq, &mut events);
+        assert_eq!(resp["success"], json!(true));
+        seq += 1;
+
+        let stopped = wait_for_event(&mut client_r, "stopped", &mut events);
+        assert_eq!(stopped["body"]["reason"], json!("breakpoint"), "stopped: {stopped}");
+
+        // 6. stackTrace -> MUST show multi-frame stack (boost @ line 8, /world/New @ line 16)
+        send_req(&mut client_w, seq, "stackTrace", json!({ "threadId": 1 }));
+        let st_resp = wait_for_response(&mut client_r, seq, &mut events);
+        let frames = st_resp["body"]["stackFrames"].as_array().unwrap();
+        assert!(frames.len() >= 2, "expected multi-frame stack, got: {frames:#?}");
+        assert!(frames[0]["name"].as_str().unwrap().contains("boost"));
+        assert_eq!(frames[0]["line"], json!(8), "must pause at mid-proc line 8, not header: {frames:#?}");
+        assert!(frames[1]["name"].as_str().unwrap().contains("New"));
+        let top_frame_id = frames[0]["id"].as_u64().unwrap();
+        seq += 1;
+
+        // 7. scopes -> locals & World Globals
+        send_req(&mut client_w, seq, "scopes", json!({ "frameId": top_frame_id }));
+        let sc_resp = wait_for_response(&mut client_r, seq, &mut events);
+        let scopes = sc_resp["body"]["scopes"].as_array().unwrap();
+        let locals_ref = scopes[0]["variablesReference"].as_u64().unwrap();
+        let globals_ref = scopes[1]["variablesReference"].as_u64().unwrap();
+        seq += 1;
+
+        // 8. variables (locals) -> check `amount == 8`, `before == 42`, and expandable `src`!
+        send_req(&mut client_w, seq, "variables", json!({ "variablesReference": locals_ref }));
+        let vars_resp = wait_for_response(&mut client_r, seq, &mut events);
+        let vars = vars_resp["body"]["variables"].as_array().unwrap();
+        assert!(vars.iter().any(|v| v["name"] == "amount" && v["value"] == "8"), "vars: {vars:#?}");
+        assert!(vars.iter().any(|v| v["name"] == "before" && v["value"] == "42"), "vars: {vars:#?}");
+        let src_ref = vars
+            .iter()
+            .find(|v| v["name"] == "src")
+            .and_then(|v| v["variablesReference"].as_u64())
+            .unwrap_or(0);
+        assert!(src_ref > 0, "src must be expandable: {vars:#?}");
+        seq += 1;
+
+        // 9. expand `src` -> verify `power == 42` and expandable `cells` list!
+        send_req(&mut client_w, seq, "variables", json!({ "variablesReference": src_ref }));
+        let src_resp = wait_for_response(&mut client_r, seq, &mut events);
+        let src_vars = src_resp["body"]["variables"].as_array().unwrap();
+        assert!(
+            src_vars.iter().any(|v| v["name"] == "power" && v["value"] == "42"),
+            "src vars: {src_vars:#?}"
+        );
+        seq += 1;
+
+        // 10. variables (World Globals) -> verify live mutated `GLOBAL_COUNTER == 55` (NOT initial 10)!
+        send_req(&mut client_w, seq, "variables", json!({ "variablesReference": globals_ref }));
+        let glob_resp = wait_for_response(&mut client_r, seq, &mut events);
+        let globs = glob_resp["body"]["variables"].as_array().unwrap();
+        assert!(
+            globs.iter().any(|v| v["name"] == "GLOBAL_COUNTER" && v["value"] == "55"),
+            "expected live mutated GLOBAL_COUNTER=55, got: {globs:#?}"
+        );
+        seq += 1;
+
+        // 11. evaluate live expressions: `src.power`, `before + amount`, `GLOBAL_COUNTER`, and macro `DOUBLE_VAL(amount)`!
+        for (expr, expected) in [
+            ("src.power", "42"),
+            ("before + amount", "50"),
+            ("GLOBAL_COUNTER", "55"),
+            ("DOUBLE_VAL(amount)", "16"),
+        ] {
+            send_req(
+                &mut client_w,
+                seq,
+                "evaluate",
+                json!({ "expression": expr, "frameId": top_frame_id }),
+            );
+            let ev_resp = wait_for_response(&mut client_r, seq, &mut events);
+            assert_eq!(
+                ev_resp["success"],
+                json!(true),
+                "evaluate `{expr}` failed: {ev_resp}"
+            );
+            assert_eq!(
+                ev_resp["body"]["result"],
+                json!(expected),
+                "evaluate `{expr}` wrong value: {ev_resp}"
+            );
+            seq += 1;
+        }
+
+        // 12. `next` steps from line 8 -> line 9, and `src.power` is now 50!
+        send_req(&mut client_w, seq, "next", json!({ "threadId": 1 }));
+        let resp = wait_for_response(&mut client_r, seq, &mut events);
+        assert_eq!(resp["success"], json!(true));
+        seq += 1;
+        let step_stopped = wait_for_event(&mut client_r, "stopped", &mut events);
+        assert_eq!(step_stopped["body"]["reason"], json!("step"));
+
+        send_req(&mut client_w, seq, "stackTrace", json!({ "threadId": 1 }));
+        let st2 = wait_for_response(&mut client_r, seq, &mut events);
+        assert_eq!(st2["body"]["stackFrames"][0]["line"], json!(9));
+        let f2_id = st2["body"]["stackFrames"][0]["id"].as_u64().unwrap();
+        seq += 1;
+
+        send_req(
+            &mut client_w,
+            seq,
+            "evaluate",
+            json!({ "expression": "power", "frameId": f2_id }),
+        );
+        let ev2 = wait_for_response(&mut client_r, seq, &mut events);
+        assert_eq!(ev2["body"]["result"], json!("50"));
+        seq += 1;
+
+        // 13. `continue` hits function breakpoint `/datum/reactor/proc/finish`!
+        send_req(&mut client_w, seq, "continue", json!({ "threadId": 1 }));
+        let resp = wait_for_response(&mut client_r, seq, &mut events);
+        assert_eq!(resp["success"], json!(true));
+        seq += 1;
+        let fn_stopped = wait_for_event(&mut client_r, "stopped", &mut events);
+        assert_eq!(fn_stopped["body"]["reason"], json!("function breakpoint"));
+
+        // 14. disconnect cleanly
+        send_req(&mut client_w, seq, "disconnect", json!({}));
+        let _ = wait_for_response(&mut client_r, seq, &mut events);
+        drop(client_r);
+        drop(client_w);
+        let _ = server_thread.join();
+    }
 }

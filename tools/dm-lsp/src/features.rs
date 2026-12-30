@@ -21,7 +21,8 @@ use serde_json::{json, Value};
 use crate::atelier_rpc::{cached_inspect_dmi, list_dmi_files, render_dmi_state_preview};
 use crate::engine_source::{EngineSourceHit, EngineSourceIndex};
 use crate::workspace::{
-    analyze_cursor, char_col_to_byte, format_proc_signature, format_var_detail, is_ident_byte,
+    analyze_cursor, char_col_to_byte, cursor_on_parent_call, extract_component_named_arg,
+    extract_proc_ref_target, format_proc_signature, format_var_detail, is_ident_byte,
     is_path_byte, matches_prefix, normalize_dm_path, normalize_path, path_to_uri,
     split_member_path, CursorTarget, WorkspaceIndex,
 };
@@ -60,7 +61,7 @@ const MOD_DEFAULT_LIB: u32 = 1 << 2;
 const MOD_STATIC: u32 = 1 << 3;
 
 #[derive(Debug, Clone)]
-enum ResolvedSymbol {
+pub(crate) enum ResolvedSymbol {
     TypePath(String),
     Macro(String),
     Local {
@@ -71,9 +72,20 @@ enum ResolvedSymbol {
     },
     Member {
         name: String,
-        #[allow(dead_code)]
         is_proc: bool,
+        /// Concrete type where the symbol was resolved (e.g. `"/datum/element/cleaning"`), or `""` for globals.
+        owner_type: Option<String>,
+        /// Highest ancestor declaring this member (inheritance family root), or `""` for globals.
+        declaring_root: Option<String>,
     },
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ReferenceFilter {
+    pub type_prefix: Option<String>,
+    pub file_prefix: Option<String>,
+    pub calls_only: bool,
+    pub strict_for_rename: bool,
 }
 
 impl WorkspaceIndex {
@@ -92,8 +104,91 @@ impl WorkspaceIndex {
         let Some(sym) = self.resolve_symbol_at(path, line0, col0, overlays) else {
             return json!([]);
         };
-        let locs = self.find_symbol_occurrences(&sym, include_declaration, overlays, 500);
+        let locs = self.find_symbol_occurrences(
+            &sym,
+            include_declaration,
+            overlays,
+            500,
+            &ReferenceFilter::default(),
+        );
         Value::Array(locs)
+    }
+
+    pub fn references_filtered(
+        &self,
+        path: &Path,
+        line0: u32,
+        col0: u32,
+        include_declaration: bool,
+        filter: &ReferenceFilter,
+        limit: usize,
+        overlays: &HashMap<PathBuf, String>,
+    ) -> (Option<Value>, Value) {
+        let Some(sym) = self.resolve_symbol_at(path, line0, col0, overlays) else {
+            return (None, json!([]));
+        };
+        let meta = match &sym {
+            ResolvedSymbol::TypePath(tp) => json!({ "kind": "type", "name": tp }),
+            ResolvedSymbol::Macro(m) => json!({ "kind": "macro", "name": m }),
+            ResolvedSymbol::Local { name, .. } => json!({ "kind": "local", "name": name }),
+            ResolvedSymbol::Member {
+                name,
+                is_proc,
+                owner_type,
+                declaring_root,
+            } => json!({
+                "kind": if *is_proc { "proc" } else { "var" },
+                "name": name,
+                "owner_type": owner_type,
+                "declaring_root": declaring_root,
+            }),
+        };
+        let locs = self.find_symbol_occurrences(&sym, include_declaration, overlays, limit, filter);
+        (Some(meta), Value::Array(locs))
+    }
+
+    fn declaring_root_for_member(&self, ty: TypeRef<'_>, name: &str, is_proc: bool) -> String {
+        if ty.is_root() {
+            return String::new();
+        }
+        let mut root_path = ty.path.clone();
+        for anc in ty.iter_parent_types() {
+            if anc.is_root() {
+                break;
+            }
+            let has_member = if is_proc {
+                anc.procs.contains_key(name)
+            } else {
+                anc.vars.contains_key(name)
+            };
+            if has_member {
+                root_path = anc.path.clone();
+                let is_decl = if is_proc {
+                    anc.procs.get(name).is_some_and(|p| p.declaration.is_some())
+                } else {
+                    anc.vars.get(name).is_some_and(|v| v.declaration.is_some())
+                };
+                if is_decl {
+                    break;
+                }
+            }
+        }
+        root_path
+    }
+
+    fn member_symbol_on(&self, ty: TypeRef<'_>, name: &str, is_proc: bool) -> ResolvedSymbol {
+        let owner = if ty.is_root() {
+            String::new()
+        } else {
+            ty.path.clone()
+        };
+        let root = self.declaring_root_for_member(ty, name, is_proc);
+        ResolvedSymbol::Member {
+            name: name.to_owned(),
+            is_proc,
+            owner_type: Some(owner),
+            declaring_root: Some(root),
+        }
     }
 
     fn resolve_symbol_at(
@@ -106,16 +201,43 @@ impl WorkspaceIndex {
         let text = self.read_text(path, overlays)?;
         let line_str = text.lines().nth(line0 as usize)?;
         let (current_type, enclosing_proc) = self.enclosing_type_at(path, line0 + 1, &text);
+        let byte_col = char_col_to_byte(line_str, col0 as usize);
+
+        // Handle `TYPE_PROC_REF(/type, proc)` / `PROC_REF(proc)` / `GLOBAL_PROC_REF(proc)`.
+        if let Some((owner_type, proc_name)) =
+            extract_proc_ref_target(line_str, byte_col, &current_type)
+        {
+            let ty = if owner_type.is_empty() {
+                Some(self.tree.root())
+            } else {
+                self.tree.find(&owner_type)
+            };
+            if let Some(t) = ty {
+                return Some(self.member_symbol_on(t, &proc_name, true));
+            }
+        }
+
         let ctx = analyze_cursor(line_str, col0 as usize)?;
 
         match ctx {
             CursorTarget::Path { prefix, full } => {
                 for candidate in [&prefix, &full] {
                     let norm = normalize_dm_path(candidate, &current_type);
-                    if let Some((_, marker, name)) = split_member_path(&norm) {
+                    if let Some((owner, marker, name)) = split_member_path(&norm) {
+                        let is_proc = marker != "var";
+                        let ty = if owner.is_empty() {
+                            Some(self.tree.root())
+                        } else {
+                            self.tree.find(owner)
+                        };
+                        if let Some(t) = ty {
+                            return Some(self.member_symbol_on(t, name, is_proc));
+                        }
                         return Some(ResolvedSymbol::Member {
                             name: name.to_owned(),
-                            is_proc: marker != "var",
+                            is_proc,
+                            owner_type: Some(owner.to_owned()),
+                            declaring_root: Some(owner.to_owned()),
                         });
                     }
                     if self.tree.find(&norm).is_some() {
@@ -129,16 +251,10 @@ impl WorkspaceIndex {
                         };
                         if let Some(t) = ty {
                             if t.get_proc(name).is_some() {
-                                return Some(ResolvedSymbol::Member {
-                                    name: name.to_owned(),
-                                    is_proc: true,
-                                });
+                                return Some(self.member_symbol_on(t, name, true));
                             }
                             if t.get_var_declaration(name).is_some() || t.get_value(name).is_some() {
-                                return Some(ResolvedSymbol::Member {
-                                    name: name.to_owned(),
-                                    is_proc: false,
-                                });
+                                return Some(self.member_symbol_on(t, name, false));
                             }
                         }
                     }
@@ -160,16 +276,10 @@ impl WorkspaceIndex {
                         if let Some(ty) = self.tree.find(&current_type) {
                             if ty.get_var_declaration(leaf).is_some() || ty.get_value(leaf).is_some()
                             {
-                                return Some(ResolvedSymbol::Member {
-                                    name: leaf.to_owned(),
-                                    is_proc: false,
-                                });
+                                return Some(self.member_symbol_on(ty, leaf, false));
                             }
                             if ty.get_proc(leaf).is_some() {
-                                return Some(ResolvedSymbol::Member {
-                                    name: leaf.to_owned(),
-                                    is_proc: true,
-                                });
+                                return Some(self.member_symbol_on(ty, leaf, true));
                             }
                         }
                     }
@@ -177,12 +287,23 @@ impl WorkspaceIndex {
                 None
             }
             CursorTarget::Member { receiver, member } => {
-                let is_proc = self
-                    .resolve_receiver_type(&receiver, &current_type, enclosing_proc)
-                    .is_some_and(|ty| ty.get_proc(&member).is_some());
+                if let Some(ty) = self.resolve_receiver_type(&receiver, &current_type, enclosing_proc) {
+                    if ty.get_proc(&member).is_some() {
+                        return Some(self.member_symbol_on(ty, &member, true));
+                    }
+                    if ty.get_var_declaration(&member).is_some() || ty.get_value(&member).is_some() {
+                        return Some(self.member_symbol_on(ty, &member, false));
+                    }
+                }
+                // Dotted macro calls like `who.AddComponent(...)`
+                if self.macros.contains_key(&member) {
+                    return Some(ResolvedSymbol::Macro(member));
+                }
                 Some(ResolvedSymbol::Member {
                     name: member,
-                    is_proc,
+                    is_proc: false,
+                    owner_type: None,
+                    declaring_root: None,
                 })
             }
             CursorTarget::Ident(ident) => {
@@ -202,34 +323,22 @@ impl WorkspaceIndex {
                 if !current_type.is_empty() {
                     if let Some(ty) = self.tree.find(&current_type) {
                         if ty.get_proc(&ident).is_some() {
-                            return Some(ResolvedSymbol::Member {
-                                name: ident,
-                                is_proc: true,
-                            });
+                            return Some(self.member_symbol_on(ty, &ident, true));
                         }
                         if ty.get_var_declaration(&ident).is_some()
                             || ty.get_value(&ident).is_some()
                         {
-                            return Some(ResolvedSymbol::Member {
-                                name: ident,
-                                is_proc: false,
-                            });
+                            return Some(self.member_symbol_on(ty, &ident, false));
                         }
                     }
                 }
                 if self.tree.root().get_proc(&ident).is_some() {
-                    return Some(ResolvedSymbol::Member {
-                        name: ident,
-                        is_proc: true,
-                    });
+                    return Some(self.member_symbol_on(self.tree.root(), &ident, true));
                 }
                 if self.tree.root().get_var_declaration(&ident).is_some()
                     || self.tree.root().get_value(&ident).is_some()
                 {
-                    return Some(ResolvedSymbol::Member {
-                        name: ident,
-                        is_proc: false,
-                    });
+                    return Some(self.member_symbol_on(self.tree.root(), &ident, false));
                 }
                 let as_abs = format!("/{ident}");
                 if self.tree.find(&as_abs).is_some() {
@@ -238,9 +347,37 @@ impl WorkspaceIndex {
                 Some(ResolvedSymbol::Member {
                     name: ident,
                     is_proc: false,
+                    owner_type: None,
+                    declaring_root: None,
                 })
             }
         }
+    }
+
+    fn type_paths_compatible(candidate: &str, root: &str) -> bool {
+        if root.is_empty() {
+            return candidate.is_empty();
+        }
+        if candidate.is_empty() {
+            return false;
+        }
+        candidate == root
+            || candidate
+                .strip_prefix(root)
+                .is_some_and(|rest| rest.starts_with('/'))
+            || root
+                .strip_prefix(candidate)
+                .is_some_and(|rest| rest.starts_with('/'))
+    }
+
+    fn type_in_subtree(candidate: &str, prefix: &str) -> bool {
+        if prefix.is_empty() || prefix == "/" {
+            return true;
+        }
+        candidate == prefix
+            || candidate
+                .strip_prefix(prefix)
+                .is_some_and(|rest| rest.starts_with('/'))
     }
 
     fn find_symbol_occurrences(
@@ -249,9 +386,40 @@ impl WorkspaceIndex {
         include_declaration: bool,
         overlays: &HashMap<PathBuf, String>,
         limit: usize,
+        filter: &ReferenceFilter,
     ) -> Vec<Value> {
         let mut results = Vec::new();
         let mut seen: HashSet<(PathBuf, u32, u32)> = HashSet::new();
+        let file_prefix_lc = filter
+            .file_prefix
+            .as_deref()
+            .map(|s| s.trim().replace('\\', "/").to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+        let type_prefix_norm = filter
+            .type_prefix
+            .as_deref()
+            .map(|s| {
+                let t = s.trim().trim_end_matches('/');
+                if t.starts_with('/') {
+                    t.to_owned()
+                } else {
+                    format!("/{t}")
+                }
+            })
+            .filter(|s| s.len() > 1);
+
+        let file_allowed = |file: &Path| -> bool {
+            let Some(ref fp) = file_prefix_lc else {
+                return true;
+            };
+            let rel = file
+                .strip_prefix(&self.env_dir)
+                .unwrap_or(file)
+                .to_string_lossy()
+                .replace('\\', "/")
+                .to_ascii_lowercase();
+            rel.starts_with(fp) || rel.contains(fp)
+        };
 
         match sym {
             ResolvedSymbol::Local {
@@ -260,16 +428,19 @@ impl WorkspaceIndex {
                 end_line,
                 name,
             } => {
+                if !file_allowed(file) {
+                    return results;
+                }
                 let Some(text) = self.read_text(file, overlays) else {
                     return results;
                 };
                 let Some(uri) = path_to_uri(file) else {
                     return results;
                 };
-                let mut in_block_comment = false;
+                let mut scan_state = CodeScanState::default();
                 for (line_idx, line) in text.lines().enumerate() {
                     let line0 = line_idx as u32;
-                    let code_spans = scan_code_spans(line, &mut in_block_comment);
+                    let code_spans = scan_code_spans_stateful(line, &mut scan_state);
                     if line0 < *start_line || line0 > *end_line {
                         continue;
                     }
@@ -301,16 +472,25 @@ impl WorkspaceIndex {
                     if results.len() >= limit {
                         break;
                     }
+                    if !file_allowed(&file) {
+                        continue;
+                    }
                     let Some(text) = self.read_text(&file, overlays) else {
                         continue;
                     };
+                    if !text.contains(target_path.as_str()) {
+                        continue;
+                    }
                     let Some(uri) = path_to_uri(&file) else {
                         continue;
                     };
-                    let mut in_block_comment = false;
+                    let mut scan_state = CodeScanState::default();
                     for (line_idx, line) in text.lines().enumerate() {
                         let line0 = line_idx as u32;
-                        let code_spans = scan_code_spans(line, &mut in_block_comment);
+                        let code_spans = scan_code_spans_stateful(line, &mut scan_state);
+                        if !line.contains(target_path.as_str()) {
+                            continue;
+                        }
                         for (span_start, span_end) in code_spans {
                             let slice = &line[span_start..span_end];
                             let mut search_from = 0usize;
@@ -343,32 +523,38 @@ impl WorkspaceIndex {
                     }
                 }
             }
-            ResolvedSymbol::Macro(name) | ResolvedSymbol::Member { name, .. } => {
-                let decl_loc = match sym {
-                    ResolvedSymbol::Macro(m) => self
-                        .macros
-                        .get(m)
-                        .filter(|info| !info.is_builtin)
-                        .and_then(|info| {
-                            let p = self.location_path(info.location)?;
-                            Some((p.clone(), info.location.line.saturating_sub(1)))
-                        }),
-                    _ => None,
-                };
+            ResolvedSymbol::Macro(name) => {
+                let decl_loc = self
+                    .macros
+                    .get(name)
+                    .filter(|info| !info.is_builtin)
+                    .and_then(|info| {
+                        let p = self.location_path(info.location)?;
+                        Some((p.clone(), info.location.line.saturating_sub(1)))
+                    });
                 for file in self.candidate_source_files(overlays) {
                     if results.len() >= limit {
                         break;
                     }
+                    if !file_allowed(&file) {
+                        continue;
+                    }
                     let Some(text) = self.read_text(&file, overlays) else {
                         continue;
                     };
+                    if !text.contains(name.as_str()) {
+                        continue;
+                    }
                     let Some(uri) = path_to_uri(&file) else {
                         continue;
                     };
-                    let mut in_block_comment = false;
+                    let mut scan_state = CodeScanState::default();
                     for (line_idx, line) in text.lines().enumerate() {
                         let line0 = line_idx as u32;
-                        let code_spans = scan_code_spans(line, &mut in_block_comment);
+                        let code_spans = scan_code_spans_stateful(line, &mut scan_state);
+                        if !line.contains(name.as_str()) {
+                            continue;
+                        }
                         for (span_start, span_end) in code_spans {
                             for col_byte in find_ident_in_slice(&line[span_start..span_end], name) {
                                 let abs_byte = span_start + col_byte;
@@ -378,6 +564,84 @@ impl WorkspaceIndex {
                                             continue;
                                         }
                                     }
+                                }
+                                if let Some(ref tp) = type_prefix_norm {
+                                    let (cur_ty, _) = self.enclosing_type_at(&file, line0 + 1, &text);
+                                    if !Self::type_in_subtree(&cur_ty, tp) {
+                                        continue;
+                                    }
+                                }
+                                let col_utf16 = byte_to_utf16_col(line, abs_byte);
+                                if seen.insert((file.clone(), line0, col_utf16)) {
+                                    results.push(json!({
+                                        "uri": uri,
+                                        "range": {
+                                            "start": { "line": line0, "character": col_utf16 },
+                                            "end": { "line": line0, "character": col_utf16 + name.len() as u32 }
+                                        }
+                                    }));
+                                    if results.len() >= limit {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            ResolvedSymbol::Member {
+                name,
+                is_proc,
+                owner_type: _,
+                declaring_root,
+            } => {
+                let effective_root = type_prefix_norm
+                    .as_deref()
+                    .or(declaring_root.as_deref());
+                for file in self.candidate_source_files(overlays) {
+                    if results.len() >= limit {
+                        break;
+                    }
+                    if !file_allowed(&file) {
+                        continue;
+                    }
+                    let Some(text) = self.read_text(&file, overlays) else {
+                        continue;
+                    };
+                    if !text.contains(name.as_str()) {
+                        continue;
+                    }
+                    let Some(uri) = path_to_uri(&file) else {
+                        continue;
+                    };
+                    let mut scan_state = CodeScanState::default();
+                    for (line_idx, line) in text.lines().enumerate() {
+                        let line0 = line_idx as u32;
+                        let code_spans = scan_code_spans_stateful(line, &mut scan_state);
+                        if !line.contains(name.as_str()) {
+                            continue;
+                        }
+                        let mut enclosing_cache: Option<(String, Option<&crate::workspace::ProcRange>)> = None;
+                        for (span_start, span_end) in code_spans {
+                            for col_byte in find_ident_in_slice(&line[span_start..span_end], name) {
+                                let abs_byte = span_start + col_byte;
+                                let (cur_ty, enc_proc) = enclosing_cache.get_or_insert_with(|| {
+                                    self.enclosing_type_at(&file, line0 + 1, &text)
+                                });
+                                if !self.member_occurrence_matches(
+                                    line,
+                                    abs_byte,
+                                    name,
+                                    *is_proc,
+                                    effective_root,
+                                    type_prefix_norm.as_deref(),
+                                    cur_ty,
+                                    *enc_proc,
+                                    include_declaration,
+                                    filter.calls_only,
+                                    filter.strict_for_rename,
+                                ) {
+                                    continue;
                                 }
                                 let col_utf16 = byte_to_utf16_col(line, abs_byte);
                                 if seen.insert((file.clone(), line0, col_utf16)) {
@@ -399,6 +663,304 @@ impl WorkspaceIndex {
             }
         }
         results
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn member_occurrence_matches(
+        &self,
+        line: &str,
+        abs_byte: usize,
+        name: &str,
+        is_proc: bool,
+        declaring_root: Option<&str>,
+        explicit_type_prefix: Option<&str>,
+        current_type: &str,
+        enclosing_proc: Option<&crate::workspace::ProcRange>,
+        include_declaration: bool,
+        calls_only: bool,
+        strict_for_rename: bool,
+    ) -> bool {
+        let bytes = line.as_bytes();
+        let after_idx = abs_byte + name.len();
+        let prev_byte = abs_byte.checked_sub(1).map(|i| bytes[i]);
+        let next_byte = bytes.get(after_idx).copied();
+        let next_non_ws = line[after_idx..].trim_start().as_bytes().first().copied();
+        let is_call_syntax = next_non_ws == Some(b'(');
+
+        // 1. Check `TYPE_PROC_REF(/type, name)` / `PROC_REF(name)` / `GLOBAL_PROC_REF(name)`.
+        if let Some((ref_owner, ref_proc)) = extract_proc_ref_target(line, abs_byte, current_type) {
+            if ref_proc == name {
+                if !is_proc {
+                    return false;
+                }
+                if let Some(tp) = explicit_type_prefix {
+                    return Self::type_in_subtree(&ref_owner, tp);
+                }
+                if let Some(root) = declaring_root {
+                    return Self::type_paths_compatible(&ref_owner, root);
+                }
+                return true;
+            }
+        }
+
+        // 2. Path-delimited occurrence (`/type/proc/name`, `/type/name(...)`, `var/list/name`, `/datum/pet_command/name`).
+        if prev_byte == Some(b'/') || next_byte == Some(b'/') {
+            // If followed by `/`, this is a middle segment of a path (e.g. `/datum/clean/sub`), never our member.
+            if next_byte == Some(b'/') {
+                return false;
+            }
+            let mut p_start = abs_byte;
+            while p_start > 0 && is_path_byte(bytes[p_start - 1]) {
+                p_start -= 1;
+            }
+            let raw_path = &line[p_start..after_idx];
+
+            // Reject local/parameter `var/.../name` declarations inside procs!
+            if raw_path.starts_with("var/") || raw_path.contains("/var/") {
+                if is_proc {
+                    return false;
+                }
+                if enclosing_proc.is_some() && !raw_path.starts_with('/') {
+                    // Local variable inside a proc body, not a type member!
+                    return false;
+                }
+                let norm = normalize_dm_path(
+                    raw_path.strip_prefix("var/").map_or(raw_path, |_| raw_path),
+                    current_type,
+                );
+                let owner = split_member_path(&norm)
+                    .map(|(o, _, _)| o)
+                    .unwrap_or(current_type);
+                if !include_declaration {
+                    return false;
+                }
+                if let Some(tp) = explicit_type_prefix {
+                    return Self::type_in_subtree(owner, tp);
+                }
+                if let Some(root) = declaring_root {
+                    return Self::type_paths_compatible(owner, root);
+                }
+                return true;
+            }
+
+            // Handle relative `.proc/name` or `.verb/name`
+            if p_start >= 1 && bytes[p_start - 1] == b'.' && (raw_path == "/proc/".to_owned() + name || raw_path.starts_with("proc/") || raw_path.starts_with("verb/")) {
+                if !is_proc {
+                    return false;
+                }
+                if let Some(tp) = explicit_type_prefix {
+                    return Self::type_in_subtree(current_type, tp);
+                }
+                if let Some(root) = declaring_root {
+                    return Self::type_paths_compatible(current_type, root);
+                }
+                return true;
+            }
+
+            let norm = normalize_dm_path(raw_path, current_type);
+            if let Some((owner, marker, _)) = split_member_path(&norm) {
+                let marker_is_proc = marker != "var";
+                if marker_is_proc != is_proc {
+                    return false;
+                }
+                if calls_only && is_proc {
+                    // Skip proc header declarations at line start when calls_only is set.
+                    let trimmed = line.trim_start();
+                    if trimmed.starts_with('/') || trimmed.starts_with("proc/") || trimmed.starts_with("verb/") {
+                        return false;
+                    }
+                }
+                if !include_declaration {
+                    let trimmed = line.trim_start();
+                    if trimmed.starts_with('/') || trimmed.starts_with("proc/") || trimmed.starts_with("verb/") {
+                        return false;
+                    }
+                }
+                if let Some(tp) = explicit_type_prefix {
+                    return Self::type_in_subtree(owner, tp);
+                }
+                if let Some(root) = declaring_root {
+                    return Self::type_paths_compatible(owner, root);
+                }
+                return true;
+            }
+
+            // Reject pure type paths like `/datum/pet_command/clean`!
+            if self.tree.find(&norm).is_some() && !is_call_syntax {
+                return false;
+            }
+
+            // Shorthand proc override header `/type/name(...)` or typed param `type/name`
+            if is_call_syntax && is_proc {
+                let owner = norm.rsplit_once('/').map(|(o, _)| o).unwrap_or("");
+                if calls_only || !include_declaration {
+                    let trimmed = line.trim_start();
+                    if trimmed.starts_with('/') && trimmed.starts_with(raw_path) {
+                        return false;
+                    }
+                }
+                if let Some(tp) = explicit_type_prefix {
+                    return Self::type_in_subtree(owner, tp);
+                }
+                if let Some(root) = declaring_root {
+                    return Self::type_paths_compatible(owner, root);
+                }
+                return true;
+            }
+
+            // Typed parameter `atom/movable/clean` or `list/clean` — NOT a member!
+            return false;
+        }
+
+        // 3. Member access: `recv.name`, `recv?.name`, `recv:name`, `Type::name`
+        if matches!(prev_byte, Some(b'.' | b':')) {
+            // Check `Type::name` static/proc scope access
+            if prev_byte == Some(b':') && abs_byte >= 2 && bytes[abs_byte - 2] == b':' {
+                let mut t_end = abs_byte - 2;
+                while t_end > 0 && bytes[t_end - 1].is_ascii_whitespace() {
+                    t_end -= 1;
+                }
+                let mut t_start = t_end;
+                while t_start > 0 && is_path_byte(bytes[t_start - 1]) {
+                    t_start -= 1;
+                }
+                let target = line[t_start..t_end].trim();
+                if target.starts_with('/') {
+                    if let Some(tp) = explicit_type_prefix {
+                        return Self::type_in_subtree(target, tp);
+                    }
+                    if let Some(root) = declaring_root {
+                        return Self::type_paths_compatible(target, root);
+                    }
+                    return true;
+                }
+            }
+
+            // Global procs/vars cannot be accessed via `obj.name` (except `world.name` for world vars)
+            if declaring_root == Some("") {
+                return false;
+            }
+            if is_proc && !is_call_syntax {
+                return false;
+            }
+            if calls_only && !is_call_syntax {
+                return false;
+            }
+            let mut recv_end = abs_byte - 1;
+            if recv_end > 0 && bytes[recv_end - 1] == b'?' {
+                recv_end -= 1;
+            }
+            let mut recv_start = recv_end;
+            while recv_start > 0
+                && (is_ident_byte(bytes[recv_start - 1]) || bytes[recv_start - 1] == b'.')
+            {
+                recv_start -= 1;
+            }
+            let receiver = line[recv_start..recv_end].trim();
+            if let Some(recv_ty) = self.resolve_receiver_type(receiver, current_type, enclosing_proc) {
+                if let Some(tp) = explicit_type_prefix {
+                    return Self::type_in_subtree(&recv_ty.path, tp);
+                }
+                if let Some(root) = declaring_root {
+                    return Self::type_paths_compatible(&recv_ty.path, root);
+                }
+                return true;
+            }
+            // Untyped receiver: if strict_for_rename and declaring_root is a specific subtype,
+            // only accept if we are inside a compatible type or the member name is unique to this family!
+            if let Some(tp) = explicit_type_prefix {
+                return Self::type_in_subtree(current_type, tp);
+            }
+            if strict_for_rename {
+                if let Some(root) = declaring_root {
+                    if !root.is_empty() && !Self::type_paths_compatible(current_type, root) {
+                        // Allow untyped receiver outside the family ONLY if no other unrelated type declares this member.
+                        let has_unrelated = self.tree.iter_types().any(|t| {
+                            !t.is_root()
+                                && !Self::type_paths_compatible(&t.path, root)
+                                && if is_proc {
+                                    t.procs.contains_key(name)
+                                } else {
+                                    t.vars.contains_key(name)
+                                }
+                        });
+                        if has_unrelated {
+                            return false;
+                        }
+                    }
+                }
+            }
+            return true;
+        }
+
+        // 4. Bare identifier (not after `/`, `.`, `:`)
+        // Reject proc parameter definitions like `proc/RemoveMember(atom/thing, clean = TRUE)`
+        // and keyword argument names in calls when searching for a proc.
+        if let Some(pr) = enclosing_proc {
+            if pr.locals.iter().any(|l| l.name == name) {
+                return false;
+            }
+        }
+        // Reject bare parameter names inside a proc header line `foo(a, clean = TRUE)`
+        if line[..abs_byte].contains('(') && !is_call_syntax {
+            let trimmed_line = line.trim_start();
+            if (trimmed_line.starts_with('/') || trimmed_line.starts_with("proc/") || trimmed_line.starts_with("verb/"))
+                && !trimmed_line.contains('=')
+                    || (next_non_ws == Some(b'=') && !line[after_idx..].trim_start().starts_with("=="))
+            {
+                if is_proc {
+                    return false;
+                }
+            }
+        }
+
+        if is_proc {
+            if !is_call_syntax {
+                return false;
+            }
+            if calls_only {
+                let trimmed = line.trim_start();
+                if trimmed.starts_with(name) && !line[..abs_byte].contains('=') && enclosing_proc.is_none() {
+                    return false;
+                }
+            }
+        } else if calls_only {
+            return false;
+        }
+
+        // Scope check against `declaring_root` / `explicit_type_prefix`.
+        if let Some(tp) = explicit_type_prefix {
+            if !Self::type_in_subtree(current_type, tp) {
+                return false;
+            }
+        }
+        if let Some(root) = declaring_root {
+            if root.is_empty() {
+                // Global proc/var: reject if enclosing type shadows it with a member of the same name.
+                if !current_type.is_empty() {
+                    if let Some(ty) = self.tree.find(current_type) {
+                        if (is_proc && ty.get_proc(name).is_some())
+                            || (!is_proc && (ty.get_var_declaration(name).is_some() || ty.get_value(name).is_some()))
+                        {
+                            return false;
+                        }
+                    }
+                }
+                return true;
+            }
+            if !Self::type_paths_compatible(current_type, root) {
+                return false;
+            }
+        }
+
+        if !include_declaration && enclosing_proc.is_none() {
+            let trimmed = line.trim_start();
+            if trimmed.starts_with(name) {
+                return false;
+            }
+        }
+
+        true
     }
 
     fn candidate_source_files(&self, overlays: &HashMap<PathBuf, String>) -> Vec<PathBuf> {
@@ -441,11 +1003,26 @@ impl WorkspaceIndex {
             return json!([]);
         };
         let (current_type, enclosing_proc) = self.enclosing_type_at(path, line0 + 1, &text);
+        let byte_col = char_col_to_byte(line_str, col0 as usize);
+        let mut locs: Vec<Value> = Vec::new();
+
+        if let Some((owner_type, proc_name)) =
+            extract_proc_ref_target(line_str, byte_col, &current_type)
+        {
+            let base_ty = if owner_type.is_empty() {
+                Some(self.tree.root())
+            } else {
+                self.tree.find(&owner_type)
+            };
+            if let Some(ty) = base_ty {
+                self.collect_proc_overrides(ty, &proc_name, &mut locs);
+                return Value::Array(locs);
+            }
+        }
+
         let Some(ctx) = analyze_cursor(line_str, col0 as usize) else {
             return json!([]);
         };
-
-        let mut locs: Vec<Value> = Vec::new();
 
         match ctx {
             CursorTarget::Path { prefix, full } => {
@@ -792,6 +1369,28 @@ impl WorkspaceIndex {
         new_name: &str,
         overlays: &HashMap<PathBuf, String>,
     ) -> Value {
+        self.rename_filtered(
+            path,
+            line0,
+            col0,
+            new_name,
+            &ReferenceFilter {
+                strict_for_rename: true,
+                ..Default::default()
+            },
+            overlays,
+        )
+    }
+
+    pub fn rename_filtered(
+        &self,
+        path: &Path,
+        line0: u32,
+        col0: u32,
+        new_name: &str,
+        filter: &ReferenceFilter,
+        overlays: &HashMap<PathBuf, String>,
+    ) -> Value {
         let new_name = new_name.trim();
         if new_name.is_empty()
             || !new_name
@@ -804,6 +1403,8 @@ impl WorkspaceIndex {
         let Some(sym) = self.resolve_symbol_at(path, line0, col0, overlays) else {
             return Value::Null;
         };
+        let mut rename_filter = filter.clone();
+        rename_filter.strict_for_rename = true;
         // For type paths, rename only the final segment across references to that type.
         let (locs, replacement) = match &sym {
             ResolvedSymbol::TypePath(tp) => {
@@ -816,12 +1417,12 @@ impl WorkspaceIndex {
                     format!("{parent}/{new_name}")
                 };
                 (
-                    self.find_symbol_occurrences(&sym, true, overlays, 500),
+                    self.find_symbol_occurrences(&sym, true, overlays, 500, &rename_filter),
                     new_full,
                 )
             }
             _ => (
-                self.find_symbol_occurrences(&sym, true, overlays, 500),
+                self.find_symbol_occurrences(&sym, true, overlays, 500, &rename_filter),
                 new_name.to_owned(),
             ),
         };
@@ -856,7 +1457,7 @@ impl WorkspaceIndex {
         };
 
         let mut raw_tokens: Vec<(u32, u32, u32, u32, u32)> = Vec::new();
-        let mut in_block_comment = false;
+        let mut scan_state = CodeScanState::default();
         let mut skip_pp_continuation = false;
 
         for (line_idx, line) in text.lines().enumerate() {
@@ -865,8 +1466,8 @@ impl WorkspaceIndex {
                 skip_pp_continuation = line.trim_end_matches('\r').ends_with('\\');
                 continue;
             }
-            let was_in_block_comment = in_block_comment;
-            let code_spans = scan_code_spans(line, &mut in_block_comment);
+            let was_in_multiline = scan_state.in_multiline_context();
+            let code_spans = scan_code_spans_stateful(line, &mut scan_state);
             if code_spans.is_empty() {
                 continue;
             }
@@ -876,7 +1477,7 @@ impl WorkspaceIndex {
             // `#if defined(...)` never paints `defined` as a method call.
             let mut min_code_byte = 0usize;
             let mut pp_macro_only = false;
-            if !was_in_block_comment {
+            if !was_in_multiline {
                 let bytes = line.as_bytes();
                 let mut p = 0usize;
                 while p < bytes.len() && bytes[p].is_ascii_whitespace() {
@@ -1548,7 +2149,9 @@ impl WorkspaceIndex {
         None
     }
 
-    /// Validate `icon_state = "..."` declarations on user types against their resolved `.dmi` files.
+    /// Validate `icon_state = "..."` declarations on user types against their resolved `.dmi` files,
+    /// suppressing known SS13 dynamic-sprite patterns (GAGS `greyscale_config`, `post_init_icon_state`,
+    /// `use_user_hud_icon`, smoothing base prefixes, and explicit prefix templates).
     pub fn dmi_diagnostics_map(&self) -> BTreeMap<PathBuf, Vec<Value>> {
         let mut out: BTreeMap<PathBuf, Vec<Value>> = BTreeMap::new();
         for ty in self.tree.iter_types() {
@@ -1568,37 +2171,133 @@ impl WorkspaceIndex {
             if state_name.is_empty() {
                 continue;
             }
+            if Self::type_uses_dynamic_sprites(ty) {
+                continue;
+            }
             let Some((dmi_path, _)) = self.resolve_type_icon_info(ty) else {
                 continue;
             };
             let Ok(meta) = cached_inspect_dmi(&dmi_path) else {
                 continue;
             };
-            if !meta.states.iter().any(|s| s.name == state_name) {
-                if let Some(file_path) = self.location_path(tv.value.location) {
-                    let line0 = tv.value.location.line.saturating_sub(1);
-                    let col0 = tv.value.location.column.saturating_sub(1) as u32;
-                    let rel_dmi = dmi_path
-                        .strip_prefix(&self.env_dir)
-                        .unwrap_or(&dmi_path)
-                        .display();
-                    out.entry(file_path.clone()).or_default().push(json!({
-                        "range": {
-                            "start": { "line": line0, "character": col0 },
-                            "end": { "line": line0, "character": col0 + 10 }
-                        },
-                        "severity": 2, // Warning
-                        "source": "dmrun-dmi",
-                        "code": "unknown-icon-state",
-                        "message": format!(
-                            "icon_state \"{state_name}\" not found in '{rel_dmi}' ({} states available)",
-                            meta.states.len()
-                        )
-                    }));
-                }
+            if meta.states.iter().any(|s| s.name == state_name) {
+                continue;
+            }
+            // Skip dynamic prefix conventions (e.g. `icon_state = "wall"` with `"wall-0"`, or
+            // `icon_state = "foo_"` with `"foo_1"` / `"foo_open"`).
+            if Self::state_is_dynamic_prefix(ty, state_name, &meta.states) {
+                continue;
+            }
+            if let Some(file_path) = self.location_path(tv.value.location) {
+                let line0 = tv.value.location.line.saturating_sub(1);
+                let col0 = tv.value.location.column.saturating_sub(1) as u32;
+                let rel_dmi = dmi_path
+                    .strip_prefix(&self.env_dir)
+                    .unwrap_or(&dmi_path)
+                    .display();
+                out.entry(file_path.clone()).or_default().push(json!({
+                    "range": {
+                        "start": { "line": line0, "character": col0 },
+                        "end": { "line": line0, "character": col0 + 10 }
+                    },
+                    "severity": 2, // Warning
+                    "source": "dmrun-dmi",
+                    "code": "unknown-icon-state",
+                    "message": format!(
+                        "icon_state \"{state_name}\" not found in '{rel_dmi}' ({} states available)",
+                        meta.states.len()
+                    )
+                }));
             }
         }
         out
+    }
+
+    fn type_uses_dynamic_sprites(ty: TypeRef<'_>) -> bool {
+        let is_truthy_const = |c: &Constant| -> bool {
+            match c {
+                Constant::Null(_) => false,
+                Constant::Float(f) => *f != 0.0,
+                Constant::String(s) => !s.is_empty(),
+                _ => true,
+            }
+        };
+        for anc in ty.iter_parent_types() {
+            if anc.is_root() {
+                break;
+            }
+            for var_name in [
+                "greyscale_config",
+                "greyscale_config_inhand_left",
+                "greyscale_config_inhand_right",
+                "greyscale_config_worn",
+                "post_init_icon_state",
+                "use_user_hud_icon",
+                "icon_preview",
+            ] {
+                if let Some(tv) = anc.vars.get(var_name) {
+                    if let Some(c) = &tv.value.constant {
+                        if is_truthy_const(c) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        // Abstract base classes whose `icon_state` is only a prefix/template for subtypes
+        // (e.g. `/datum/bodypart_overlay/simple`, `/atom/movable/screen/fullscreen`).
+        let p = ty.path.as_str();
+        if p.starts_with("/datum/bodypart_overlay")
+            || p.starts_with("/datum/sprite_accessory")
+            || p.starts_with("/atom/movable/screen/fullscreen")
+        {
+            return true;
+        }
+        false
+    }
+
+    fn state_is_dynamic_prefix(
+        ty: TypeRef<'_>,
+        state_name: &str,
+        states: &[dmrun_atelier::dmi_codec::DmiStateDto],
+    ) -> bool {
+        // Explicit trailing separator prefix (`foo_` / `foo-`) that matches real states in the DMI.
+        if (state_name.ends_with('_') || state_name.ends_with('-'))
+            && states.iter().any(|s| s.name.starts_with(state_name))
+        {
+            return true;
+        }
+        // Smoothed turfs/walls/tables (`smoothing_flags` / `smooth` / `base_icon_state`):
+        // DMI contains `"{state_name}-0"` or `"{state_name}_0"`.
+        let has_smooth_or_base = ty.iter_parent_types().any(|anc| {
+            !anc.is_root()
+                && (anc.vars.contains_key("smoothing_flags")
+                    || anc.vars.contains_key("smooth")
+                    || anc.vars.contains_key("base_icon_state"))
+        });
+        if has_smooth_or_base {
+            let dash0 = format!("{state_name}-0");
+            let under0 = format!("{state_name}_0");
+            if states.iter().any(|s| s.name == dash0 || s.name == under0) {
+                return true;
+            }
+        }
+        // Prefix-with-suffix convention when DMI has multiple `"{state_name}_*"` or `"{state_name}-*"` states
+        // AND the type overrides `update_icon_state` / `update_overlays` / `Initialize`.
+        let dash_prefix = format!("{state_name}-");
+        let under_prefix = format!("{state_name}_");
+        let matching_variants = states
+            .iter()
+            .filter(|s| s.name.starts_with(&dash_prefix) || s.name.starts_with(&under_prefix))
+            .take(2)
+            .count();
+        if matching_variants >= 2
+            && (ty.get_proc("update_icon_state").is_some()
+                || ty.get_proc("update_icon").is_some())
+        {
+            return true;
+        }
+        false
     }
 
     // -----------------------------------------------------------------------
@@ -2047,6 +2746,24 @@ impl WorkspaceIndex {
         }
 
         let (current_type, enclosing_proc) = self.enclosing_type_at(path, line0 + 1, &text);
+
+        // 1b. `..()` parent proc built-in hit
+        if cursor_on_parent_call(line_str, byte_col) {
+            if let Some(pr) = enclosing_proc {
+                if let Some((owner_path, _, loc)) = self.resolve_parent_proc_info(pr) {
+                    if loc.is_builtins() {
+                        return engine.lookup_proc(&owner_path, &pr.proc_name);
+                    }
+                }
+            }
+            return None;
+        }
+
+        // 1c. Ignore component named arg identifiers so we don't confuse them with builtins.
+        if extract_component_named_arg(line_str, byte_col).is_some() {
+            return None;
+        }
+
         let ctx = analyze_cursor(line_str, col0 as usize)?;
 
         match ctx {
@@ -2094,9 +2811,22 @@ impl WorkspaceIndex {
                 None
             }
             CursorTarget::Ident(ident) => {
-                // Skip user macros & local vars so we never hijack user symbols.
-                if self.macros.get(&ident).is_some_and(|m| !m.is_builtin) {
-                    return None;
+                // If this is a user macro wrapping `RUSTG_CALL` / `call_ext` (e.g. `rustg_iconforge_gags`),
+                // unwrap the exported `rust_g` function name so engine source peek works directly on it!
+                if let Some(m) = self.macros.get(&ident) {
+                    if !m.is_builtin {
+                        if let Some(rustg_fn) = extract_rustg_func_from_macro_body(&m.body) {
+                            if let Some(hit) = engine.lookup_rustg(&rustg_fn) {
+                                return Some(hit);
+                            }
+                        }
+                        if m.body.contains("call_ext") {
+                            if let Some(hit) = engine.lookup_proc("", "call_ext") {
+                                return Some(hit);
+                            }
+                        }
+                        return None;
+                    }
                 }
                 if enclosing_proc.is_some_and(|pr| pr.locals.iter().any(|l| l.name == ident)) {
                     return None;
@@ -2152,29 +2882,244 @@ impl WorkspaceIndex {
 }
 
 // ---------------------------------------------------------------------------
-// Text Scanning Helpers
+// Text Scanning Helpers (Multiline-Aware DM Lexer)
 // ---------------------------------------------------------------------------
 
-/// Return non-comment, non-string byte spans within `line`, updating `in_block_comment`.
-fn scan_code_spans(line: &str, in_block_comment: &mut bool) -> Vec<(usize, usize)> {
-    let bytes = line.as_bytes();
+/// Persistent cross-line lexical state for DM files:
+/// tracks nested `/* /* */ */` block comments, `{" ... "}` / `@{" ... "}` multiline
+/// strings, and `\`-continued `"..."` / `@"..."` strings.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct CodeScanState {
+    pub block_comment_depth: usize,
+    pub in_multiline_string: bool,
+    pub multiline_raw: bool,
+    pub in_continued_string: bool,
+    pub continued_raw: bool,
+    pub skip_pp_continuation: bool,
+}
+
+impl CodeScanState {
+    pub fn in_multiline_context(&self) -> bool {
+        self.block_comment_depth > 0
+            || self.in_multiline_string
+            || self.in_continued_string
+            || self.skip_pp_continuation
+    }
+}
+
+/// Extract a `"rustg_func_name"` target from macro bodies such as `RUSTG_CALL(RUST_G, "iconforge_gags")`.
+fn extract_rustg_func_from_macro_body(body: &str) -> Option<String> {
+    if !body.contains("RUSTG") && !body.contains("rust_g") && !body.contains("call_ext") {
+        return None;
+    }
+    let bytes = body.as_bytes();
+    let mut i = 0usize;
+    let mut last_candidate = None;
+    while i < bytes.len() {
+        if bytes[i] == b'"' {
+            let start = i + 1;
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == b'"' {
+                    break;
+                }
+                i += 1;
+            }
+            if i < bytes.len() {
+                let lit = &body[start..i];
+                if lit.contains('_')
+                    && lit != "rust_g"
+                    && lit
+                        .bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+                {
+                    last_candidate = Some(lit.to_owned());
+                }
+                i += 1;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    last_candidate
+}
+
+/// Scan a DM interpolation expression `[...]` starting immediately AFTER `[`, pushing
+/// all live code spans inside it (excluding nested string literals `"..."`, `'...'`,
+/// and `{"..."}`) and returning the byte index immediately after the matching `]`.
+fn scan_interpolation_spans(
+    bytes: &[u8],
+    start: usize,
+    spans: &mut Vec<(usize, usize)>,
+) -> usize {
+    let len = bytes.len();
+    let mut i = start;
+    let mut depth = 1usize;
+    let mut seg_start = start;
+
+    while i < len && depth > 0 {
+        let b = bytes[i];
+        // Nested single- or double-quoted string inside `[...]` (e.g. `[cond ? "forced" : "reset"]`)
+        if b == b'"' || b == b'\'' {
+            if seg_start < i {
+                spans.push((seg_start, i));
+            }
+            let quote = b;
+            let is_raw = i > start && bytes[i - 1] == b'@';
+            i += 1;
+            while i < len {
+                if !is_raw && bytes[i] == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                // Recursively handle nested `[...]` inside an inner non-raw `"..."` string!
+                if !is_raw && quote == b'"' && bytes[i] == b'[' {
+                    i = scan_interpolation_spans(bytes, i + 1, spans);
+                    continue;
+                }
+                if bytes[i] == quote {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            seg_start = i;
+            continue;
+        }
+        if b == b'[' {
+            depth += 1;
+            i += 1;
+            continue;
+        }
+        if b == b']' {
+            depth -= 1;
+            if depth == 0 {
+                if seg_start < i {
+                    spans.push((seg_start, i));
+                }
+                return i + 1;
+            }
+            i += 1;
+            continue;
+        }
+        i += 1;
+    }
+    if seg_start < len {
+        spans.push((seg_start, len));
+    }
+    len
+}
+
+/// Return non-comment, non-string byte spans within `line`, tracking cross-line state in `state`.
+pub(crate) fn scan_code_spans_stateful(
+    line: &str,
+    state: &mut CodeScanState,
+) -> Vec<(usize, usize)> {
+    let clean_line = line.trim_end_matches('\r');
+    let bytes = clean_line.as_bytes();
     let len = bytes.len();
     let mut spans = Vec::new();
     let mut i = 0usize;
-    let mut span_start: Option<usize> = if *in_block_comment { None } else { Some(0) };
+
+    // Skip `#warn` / `#error` / `#include` / `#pragma` lines (and their `\` continuations)
+    // so prose inside compiler messages is never treated as DM code.
+    if state.skip_pp_continuation {
+        state.skip_pp_continuation = clean_line.ends_with('\\');
+        return spans;
+    }
+    if !state.in_multiline_context() {
+        let trimmed = clean_line.trim_start();
+        if let Some(rest) = trimmed.strip_prefix('#') {
+            let dir = rest
+                .trim_start()
+                .split(|c: char| !c.is_ascii_alphabetic())
+                .next()
+                .unwrap_or("");
+            if matches!(dir, "warn" | "error" | "include" | "pragma") {
+                state.skip_pp_continuation = clean_line.ends_with('\\');
+                return spans;
+            }
+        }
+    }
+
+    let mut span_start: Option<usize> = if state.block_comment_depth > 0
+        || state.in_multiline_string
+        || state.in_continued_string
+    {
+        None
+    } else {
+        Some(0)
+    };
 
     while i < len {
-        if *in_block_comment {
-            if i + 1 < len && bytes[i] == b'*' && bytes[i + 1] == b'/' {
-                *in_block_comment = false;
+        // 1. Inside nested `/* ... */` block comment
+        if state.block_comment_depth > 0 {
+            if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                state.block_comment_depth += 1;
                 i += 2;
-                span_start = Some(i);
+            } else if i + 1 < len && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                state.block_comment_depth -= 1;
+                i += 2;
+                if state.block_comment_depth == 0 {
+                    span_start = Some(i);
+                }
             } else {
                 i += 1;
             }
             continue;
         }
 
+        // 2. Inside `{" ... "}` or `@{" ... "}` multiline string
+        if state.in_multiline_string {
+            if !state.multiline_raw && bytes[i] == b'\\' {
+                i += 2;
+                continue;
+            }
+            if !state.multiline_raw && bytes[i] == b'[' {
+                i = scan_interpolation_spans(bytes, i + 1, &mut spans);
+                continue;
+            }
+            if i + 1 < len && bytes[i] == b'"' && bytes[i + 1] == b'}' {
+                state.in_multiline_string = false;
+                state.multiline_raw = false;
+                i += 2;
+                span_start = Some(i);
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+
+        // 3. Inside `\`-continued `"..."` or `@"..."` string from previous line
+        if state.in_continued_string {
+            if !state.continued_raw && bytes[i] == b'\\' {
+                if i + 1 >= len {
+                    // Continues onto next line as well!
+                    break;
+                }
+                i += 2;
+                continue;
+            }
+            if !state.continued_raw && bytes[i] == b'[' {
+                i = scan_interpolation_spans(bytes, i + 1, &mut spans);
+                continue;
+            }
+            if bytes[i] == b'"' {
+                state.in_continued_string = false;
+                state.continued_raw = false;
+                i += 1;
+                span_start = Some(i);
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+
+        // 4. Normal DM code
         if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'/' {
             if let Some(s) = span_start.take() {
                 if s < i {
@@ -2190,61 +3135,77 @@ fn scan_code_spans(line: &str, in_block_comment: &mut bool) -> Vec<(usize, usize
                     spans.push((s, i));
                 }
             }
-            *in_block_comment = true;
+            state.block_comment_depth = 1;
             i += 2;
             continue;
         }
 
+        // Raw or cooked multiline string opener: `@{"` or `{"`
+        if i + 1 < len && bytes[i] == b'{' && bytes[i + 1] == b'"' {
+            let is_raw = i > 0 && bytes[i - 1] == b'@';
+            if let Some(s) = span_start.take() {
+                let end = if is_raw { i - 1 } else { i };
+                if s < end {
+                    spans.push((s, end));
+                }
+            }
+            state.in_multiline_string = true;
+            state.multiline_raw = is_raw;
+            i += 2;
+            continue;
+        }
+
+        // Single-line / line-continued string or resource literal: `@"..."`, `"..."`, `'...'`
         if bytes[i] == b'"' || bytes[i] == b'\'' {
             let quote = bytes[i];
+            let is_raw = quote == b'"' && i > 0 && bytes[i - 1] == b'@';
             if let Some(s) = span_start.take() {
-                if s < i {
-                    spans.push((s, i));
+                let end = if is_raw { i - 1 } else { i };
+                if s < end {
+                    spans.push((s, end));
                 }
             }
             i += 1;
+            let mut closed = false;
             while i < len {
-                if bytes[i] == b'\\' {
+                if !is_raw && bytes[i] == b'\\' {
+                    if i + 1 >= len && quote == b'"' {
+                        // Trailing `\` continues the string onto the next line!
+                        state.in_continued_string = true;
+                        state.continued_raw = is_raw;
+                        i = len;
+                        break;
+                    }
                     i += 2;
                     continue;
                 }
-                // DM string interpolation: `"hello [var_name]"` contains live code inside `[...]`.
-                if quote == b'"' && bytes[i] == b'[' {
-                    let interp_start = i + 1;
-                    let mut depth = 1usize;
-                    i += 1;
-                    while i < len && depth > 0 {
-                        if bytes[i] == b'\\' {
-                            i += 2;
-                            continue;
-                        }
-                        if bytes[i] == b'[' {
-                            depth += 1;
-                        } else if bytes[i] == b']' {
-                            depth -= 1;
-                            if depth == 0 {
-                                if interp_start < i {
-                                    spans.push((interp_start, i));
-                                }
-                                i += 1;
-                                break;
-                            }
-                        }
-                        i += 1;
-                    }
+                if !is_raw && quote == b'"' && bytes[i] == b'[' {
+                    i = scan_interpolation_spans(bytes, i + 1, &mut spans);
                     continue;
                 }
                 if bytes[i] == quote {
                     i += 1;
+                    closed = true;
                     break;
                 }
                 i += 1;
             }
-            span_start = Some(i);
+            if closed {
+                span_start = Some(i);
+            } else if quote == b'"' && !state.in_continued_string {
+                // Unclosed string without trailing `\` ends at EOL.
+                span_start = None;
+            }
             continue;
         }
 
         i += 1;
+    }
+
+    // If a continued string reached EOL without a trailing `\` (and didn't close), reset cleanly.
+    if state.in_continued_string && !clean_line.ends_with('\\') {
+        state.in_continued_string = false;
+        state.continued_raw = false;
     }
 
     if let Some(s) = span_start {
@@ -2252,6 +3213,18 @@ fn scan_code_spans(line: &str, in_block_comment: &mut bool) -> Vec<(usize, usize
             spans.push((s, len));
         }
     }
+    spans
+}
+
+/// Legacy single-bool wrapper kept for callers that only need block-comment tracking.
+#[allow(dead_code)]
+fn scan_code_spans(line: &str, in_block_comment: &mut bool) -> Vec<(usize, usize)> {
+    let mut state = CodeScanState {
+        block_comment_depth: usize::from(*in_block_comment),
+        ..Default::default()
+    };
+    let spans = scan_code_spans_stateful(line, &mut state);
+    *in_block_comment = state.block_comment_depth > 0;
     spans
 }
 
@@ -2556,6 +3529,874 @@ fn is_builtin_dm_type_path(path: &str) -> bool {
     )
 }
 
+impl WorkspaceIndex {
+    /// Analyze an SS13 DCS signal (`COMSIG_*`), separating `SEND_SIGNAL` emitters,
+    /// `RegisterSignal` / `connect_loc` listeners (with resolved handler signatures),
+    /// and `UnregisterSignal` calls.
+    pub fn signal_graph(
+        &self,
+        signal: &str,
+        file_prefix: Option<&str>,
+        limit: usize,
+    ) -> Value {
+        let signal = signal.trim();
+        let overlays = HashMap::new();
+        let fp_lc = file_prefix
+            .map(|s| s.trim().replace('\\', "/").to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+
+        let def_info = self.macros.get(signal).map(|m| {
+            let file_rel = m.path.as_ref().map(|p| {
+                p.strip_prefix(&self.env_dir)
+                    .unwrap_or(p)
+                    .to_string_lossy()
+                    .replace('\\', "/")
+            });
+            let doc = self.doc_for_location_pub(m.location, &overlays);
+            json!({
+                "name": m.name,
+                "signature": m.signature,
+                "file": file_rel,
+                "line": m.location.line,
+                "doc": doc,
+            })
+        });
+
+        let mut emitters = Vec::new();
+        let mut listeners = Vec::new();
+        let mut unregistrations = Vec::new();
+        let mut other = Vec::new();
+        let mut total_emitters = 0usize;
+        let mut total_listeners = 0usize;
+        let mut total_unreg = 0usize;
+
+        for file in self.candidate_source_files(&overlays) {
+            let rel = file
+                .strip_prefix(&self.env_dir)
+                .unwrap_or(&file)
+                .to_string_lossy()
+                .replace('\\', "/");
+            if let Some(ref fp) = fp_lc {
+                let low = rel.to_ascii_lowercase();
+                if !low.starts_with(fp) && !low.contains(fp) {
+                    continue;
+                }
+            }
+            let Some(text) = self.read_text(&file, &overlays) else {
+                continue;
+            };
+            if !text.contains(signal) {
+                continue;
+            }
+            let lines: Vec<&str> = text.lines().collect();
+            let mut scan_state = CodeScanState::default();
+            for (line_idx, line) in lines.iter().enumerate() {
+                let line0 = line_idx as u32;
+                let code_spans = scan_code_spans_stateful(line, &mut scan_state);
+                if !line.contains(signal) {
+                    continue;
+                }
+                let trimmed = line.trim();
+                if trimmed.starts_with("#define") {
+                    continue;
+                }
+                let mut matched_on_line = false;
+                for (s, e) in &code_spans {
+                    if !find_ident_in_slice(&line[*s..*e], signal).is_empty() {
+                        matched_on_line = true;
+                        break;
+                    }
+                }
+                if !matched_on_line {
+                    continue;
+                }
+
+                let (enclosing_type, enclosing_proc) =
+                    self.enclosing_type_at(&file, line0 + 1, &text);
+                let proc_name = enclosing_proc.map(|p| p.proc_name.clone());
+
+                // Join up to 4 continuation lines if a multi-line call starts on this line or just before.
+                let context_window = {
+                    let start_l = line_idx.saturating_sub(2);
+                    let end_l = (line_idx + 3).min(lines.len());
+                    lines[start_l..end_l]
+                        .iter()
+                        .map(|l| l.trim())
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                };
+
+                if line.contains("SEND_SIGNAL")
+                    || line.contains("SEND_GLOBAL_SIGNAL")
+                    || line.contains("_SendSignal")
+                    || (context_window.contains("SEND_SIGNAL(")
+                        && !line.contains("RegisterSignal")
+                        && !line.contains("UnregisterSignal"))
+                {
+                    total_emitters += 1;
+                    if emitters.len() < limit {
+                        let call_expr = extract_call_snippet(&lines, line_idx, "SEND_SIGNAL")
+                            .or_else(|| extract_call_snippet(&lines, line_idx, "SEND_GLOBAL_SIGNAL"))
+                            .or_else(|| extract_call_snippet(&lines, line_idx, "_SendSignal"))
+                            .unwrap_or_else(|| trimmed.to_owned());
+                        emitters.push(json!({
+                            "file": rel,
+                            "line": line0 + 1,
+                            "enclosing_type": enclosing_type,
+                            "enclosing_proc": proc_name,
+                            "call": call_expr,
+                        }));
+                    }
+                } else if line.contains("UnregisterSignal")
+                    || context_window.contains("UnregisterSignal(")
+                {
+                    total_unreg += 1;
+                    if unregistrations.len() < limit {
+                        unregistrations.push(json!({
+                            "file": rel,
+                            "line": line0 + 1,
+                            "enclosing_type": enclosing_type,
+                            "enclosing_proc": proc_name,
+                            "preview": trimmed,
+                        }));
+                    }
+                } else if line.contains("RegisterSignal")
+                    || line.contains("RegisterSignals")
+                    || line.contains("PROC_REF(")
+                    || line.contains("TYPE_PROC_REF(")
+                    || line.contains("GLOBAL_PROC_REF(")
+                    || line.contains(".proc/")
+                    || context_window.contains("RegisterSignal(")
+                    || context_window.contains("RegisterSignals(")
+                {
+                    total_listeners += 1;
+                    if listeners.len() < limit {
+                        let handler = extract_handler_from_window(
+                            &lines,
+                            line_idx,
+                            &enclosing_type,
+                            self,
+                        );
+                        listeners.push(json!({
+                            "file": rel,
+                            "line": line0 + 1,
+                            "enclosing_type": enclosing_type,
+                            "enclosing_proc": proc_name,
+                            "handler": handler,
+                            "preview": trimmed,
+                        }));
+                    }
+                } else if other.len() < limit {
+                    other.push(json!({
+                        "file": rel,
+                        "line": line0 + 1,
+                        "enclosing_type": enclosing_type,
+                        "enclosing_proc": proc_name,
+                        "preview": trimmed,
+                    }));
+                }
+            }
+        }
+
+        json!({
+            "signal": signal,
+            "definition": def_info,
+            "total_emitters": total_emitters,
+            "emitters": emitters,
+            "total_listeners": total_listeners,
+            "listeners": listeners,
+            "total_unregistrations": total_unreg,
+            "unregistrations": unregistrations,
+            "other": other,
+        })
+    }
+
+    /// Inspect `AddComponent` / `LoadComponent` / `AddElement` attachments for either
+    /// a component/element type OR a host DM type, including named-argument validation
+    /// against `Initialize` / `Attach`.
+    pub fn component_graph(&self, raw_type_path: &str, limit: usize) -> Value {
+        let norm = if raw_type_path.trim().starts_with('/') {
+            raw_type_path.trim().trim_end_matches('/').to_owned()
+        } else {
+            format!("/{}", raw_type_path.trim().trim_end_matches('/'))
+        };
+        let overlays = HashMap::new();
+        let is_component_or_element =
+            norm.starts_with("/datum/component") || norm.starts_with("/datum/element");
+
+        if is_component_or_element {
+            let init_proc_name = if norm.starts_with("/datum/element") {
+                "Attach"
+            } else {
+                "Initialize"
+            };
+            let init_params: Vec<String> = self
+                .tree
+                .find(&norm)
+                .and_then(|ty| ty.get_proc(init_proc_name))
+                .map(|p| p.get().parameters.iter().map(|pa| pa.name.clone()).collect())
+                .unwrap_or_default();
+            let init_sig = self
+                .tree
+                .find(&norm)
+                .and_then(|ty| ty.get_proc(init_proc_name))
+                .map(|p| {
+                    format_proc_signature(&p.ty().path, p.name(), p.get_declaration(), p.get())
+                });
+
+            let mut attach_sites = Vec::new();
+            let mut total = 0usize;
+            for file in self.candidate_source_files(&overlays) {
+                let Some(text) = self.read_text(&file, &overlays) else {
+                    continue;
+                };
+                if !text.contains(&norm) {
+                    continue;
+                }
+                let rel = file
+                    .strip_prefix(&self.env_dir)
+                    .unwrap_or(&file)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                let lines: Vec<&str> = text.lines().collect();
+                let mut scan_state = CodeScanState::default();
+                for (line_idx, line) in lines.iter().enumerate() {
+                    let line0 = line_idx as u32;
+                    let code_spans = scan_code_spans_stateful(line, &mut scan_state);
+                    if !line.contains(&norm) {
+                        continue;
+                    }
+                    let in_code = code_spans
+                        .iter()
+                        .any(|(s, e)| line[*s..*e].contains(&norm));
+                    if !in_code {
+                        continue;
+                    }
+                    if line.contains("AddComponent")
+                        || line.contains("LoadComponent")
+                        || line.contains("AddElement")
+                        || line.contains("RemoveElement")
+                        || line.contains("GetComponent")
+                    {
+                        total += 1;
+                        if attach_sites.len() < limit {
+                            let (enc_ty, enc_proc) =
+                                self.enclosing_type_at(&file, line0 + 1, &text);
+                            let call_snip = extract_call_snippet(&lines, line_idx, "AddComponent")
+                                .or_else(|| extract_call_snippet(&lines, line_idx, "LoadComponent"))
+                                .or_else(|| extract_call_snippet(&lines, line_idx, "AddElement"))
+                                .unwrap_or_else(|| line.trim().to_owned());
+                            let kwargs = extract_named_args_from_call(&call_snip);
+                            let unknown_kwargs: Vec<String> = if init_params.is_empty() {
+                                Vec::new()
+                            } else {
+                                kwargs
+                                    .iter()
+                                    .filter(|k| !init_params.iter().any(|p| p == *k))
+                                    .cloned()
+                                    .collect()
+                            };
+                            attach_sites.push(json!({
+                                "file": rel,
+                                "line": line0 + 1,
+                                "host_type": enc_ty,
+                                "enclosing_proc": enc_proc.map(|p| p.proc_name.clone()),
+                                "call": call_snip,
+                                "named_args": kwargs,
+                                "unknown_named_args": unknown_kwargs,
+                            }));
+                        }
+                    }
+                }
+            }
+            return json!({
+                "mode": "component_or_element",
+                "type_path": norm,
+                "entry_proc": init_proc_name,
+                "entry_signature": init_sig,
+                "entry_params": init_params,
+                "total_sites": total,
+                "sites": attach_sites,
+            });
+        }
+
+        // Host type mode: inspect all AddComponent/LoadComponent/AddElement calls inside `norm` and its ancestors.
+        let Some(ty) = self.tree.find(&norm) else {
+            return json!({ "error": format!("DM type not found: {norm}") });
+        };
+        let ancestors: HashSet<String> = ty
+            .iter_parent_types()
+            .filter(|t| !t.is_root())
+            .map(|t| t.path.clone())
+            .collect();
+        let mut attached = Vec::new();
+        let mut candidate_files: HashSet<PathBuf> = HashSet::new();
+        for anc in ty.iter_parent_types() {
+            if anc.is_root() {
+                break;
+            }
+            for tp in anc.procs.values() {
+                for pv in &tp.value {
+                    if let Some(p) = self.location_path(pv.location) {
+                        candidate_files.insert(p.clone());
+                    }
+                }
+            }
+        }
+        let mut sorted_files: Vec<PathBuf> = candidate_files.into_iter().collect();
+        sorted_files.sort();
+
+        for file in sorted_files {
+            if attached.len() >= limit {
+                break;
+            }
+            let Some(text) = self.read_text(&file, &overlays) else {
+                continue;
+            };
+            if !text.contains("AddComponent")
+                && !text.contains("LoadComponent")
+                && !text.contains("AddElement")
+            {
+                continue;
+            }
+            let rel = file
+                .strip_prefix(&self.env_dir)
+                .unwrap_or(&file)
+                .to_string_lossy()
+                .replace('\\', "/");
+            let lines: Vec<&str> = text.lines().collect();
+            let mut scan_state = CodeScanState::default();
+            for (line_idx, line) in lines.iter().enumerate() {
+                let line0 = line_idx as u32;
+                let code_spans = scan_code_spans_stateful(line, &mut scan_state);
+                let hit_call = ["AddComponent", "LoadComponent", "AddElement"]
+                    .iter()
+                    .find(|&&kw| {
+                        code_spans
+                            .iter()
+                            .any(|(s, e)| line[*s..*e].contains(kw))
+                    })
+                    .copied();
+                let Some(kw) = hit_call else {
+                    continue;
+                };
+                let (enc_ty, enc_proc) = self.enclosing_type_at(&file, line0 + 1, &text);
+                if !ancestors.contains(&enc_ty) {
+                    continue;
+                }
+                let call_snip = extract_call_snippet(&lines, line_idx, kw)
+                    .unwrap_or_else(|| line.trim().to_owned());
+                let target_type = extract_first_typepath_arg(&call_snip);
+                let init_sig = target_type.as_deref().and_then(|tp| {
+                    let init_name = if tp.starts_with("/datum/element") {
+                        "Attach"
+                    } else {
+                        "Initialize"
+                    };
+                    let t = self.tree.find(tp)?;
+                    let p = t.get_proc(init_name)?;
+                    Some(format_proc_signature(&p.ty().path, p.name(), p.get_declaration(), p.get()))
+                });
+                attached.push(json!({
+                    "kind": kw,
+                    "target_type": target_type,
+                    "target_init_signature": init_sig,
+                    "declared_on": enc_ty,
+                    "enclosing_proc": enc_proc.map(|p| p.proc_name.clone()),
+                    "file": rel,
+                    "line": line0 + 1,
+                    "call": call_snip,
+                }));
+                if attached.len() >= limit {
+                    break;
+                }
+            }
+        }
+
+        json!({
+            "mode": "host_type",
+            "type_path": norm,
+            "attached_count": attached.len(),
+            "attachments": attached,
+        })
+    }
+
+    /// Map a DM type (e.g. `/obj/machinery/power/apc`) OR TGUI interface name (e.g. `Apc`)
+    /// bidirectionally between DM (`ui_interact`, `ui_data`, `ui_static_data`, `ui_act`) and
+    /// `tgui/packages/tgui/interfaces/*.tsx` (including `act("...")` cross-validation).
+    pub fn tgui_map(&self, query: &str, limit: usize) -> Value {
+        let q = query.trim();
+        let overlays = HashMap::new();
+        let mut dm_types: Vec<String> = Vec::new();
+        let mut interface_names: Vec<String> = Vec::new();
+
+        if q.starts_with('/') {
+            dm_types.push(q.trim_end_matches('/').to_owned());
+        } else {
+            let clean = q
+                .strip_suffix(".tsx")
+                .or_else(|| q.strip_suffix(".jsx"))
+                .unwrap_or(q);
+            interface_names.push(clean.to_owned());
+        }
+
+        let mut dm_bindings = Vec::new();
+
+        // If queried by DM type path, inspect its TGUI hooks and discover interface name(s).
+        for tp in &dm_types {
+            let Some(ty) = self.tree.find(tp) else {
+                continue;
+            };
+            let mut hooks = serde_json::Map::new();
+            let mut dm_actions = Vec::new();
+            for hook_name in [
+                "ui_interact",
+                "ui_data",
+                "ui_static_data",
+                "ui_act",
+                "ui_state",
+                "ui_status",
+                "ui_assets",
+            ] {
+                if let Some(pr) = ty.get_proc(hook_name) {
+                    if let Some(p) = self.location_path(pr.location) {
+                        let rel = p
+                            .strip_prefix(&self.env_dir)
+                            .unwrap_or(p)
+                            .to_string_lossy()
+                            .replace('\\', "/");
+                        hooks.insert(
+                            hook_name.to_owned(),
+                            json!({
+                                "owner": pr.ty().path,
+                                "file": rel,
+                                "line": pr.location.line,
+                                "signature": format_proc_signature(&pr.ty().path, pr.name(), pr.get_declaration(), pr.get()),
+                            }),
+                        );
+                        if hook_name == "ui_interact" {
+                            if let Some(src) = self.read_proc_source_slice(p, pr.location.line, &overlays) {
+                                for iface in extract_tgui_interfaces_from_dm(&src) {
+                                    if !interface_names.iter().any(|x| x.eq_ignore_ascii_case(&iface)) {
+                                        interface_names.push(iface);
+                                    }
+                                }
+                            }
+                        } else if hook_name == "ui_act" {
+                            if let Some(src) = self.read_proc_source_slice(p, pr.location.line, &overlays) {
+                                dm_actions = extract_dm_switch_string_cases(&src);
+                            }
+                        }
+                    }
+                }
+            }
+            dm_bindings.push(json!({
+                "type_path": tp,
+                "hooks": hooks,
+                "dm_ui_act_actions": dm_actions,
+            }));
+        }
+
+        // If queried by interface name, find DM types calling `new(..., "<Interface>")` in `ui_interact`.
+        if dm_types.is_empty() && !interface_names.is_empty() {
+            let needle = format!("\"{}\"", interface_names[0]);
+            for file in self.candidate_source_files(&overlays) {
+                if dm_bindings.len() >= limit {
+                    break;
+                }
+                let Some(text) = self.read_text(&file, &overlays) else {
+                    continue;
+                };
+                if !text.contains(&needle) {
+                    continue;
+                }
+                let rel = file
+                    .strip_prefix(&self.env_dir)
+                    .unwrap_or(&file)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                for (line_idx, line) in text.lines().enumerate() {
+                    if !line.contains(&needle) {
+                        continue;
+                    }
+                    let (enc_ty, enc_proc) = self.enclosing_type_at(&file, line_idx as u32 + 1, &text);
+                    if enc_proc.is_some_and(|p| p.proc_name == "ui_interact" || p.proc_name.contains("tgui"))
+                        || line.contains("tgui")
+                        || line.contains("ui = new")
+                    {
+                        let dm_actions = self
+                            .tree
+                            .find(&enc_ty)
+                            .and_then(|t| t.get_proc("ui_act"))
+                            .and_then(|pr| {
+                                let p = self.location_path(pr.location)?;
+                                let src = self.read_proc_source_slice(p, pr.location.line, &overlays)?;
+                                Some(extract_dm_switch_string_cases(&src))
+                            })
+                            .unwrap_or_default();
+                        dm_bindings.push(json!({
+                            "type_path": enc_ty,
+                            "ui_interact_file": rel,
+                            "ui_interact_line": line_idx + 1,
+                            "dm_ui_act_actions": dm_actions,
+                        }));
+                        break;
+                    }
+                }
+            }
+        }
+
+        // Locate matching TSX/JSX files under `tgui/packages/tgui/interfaces/`.
+        let mut frontend_files = Vec::new();
+        let iface_dir = self.env_dir.join("tgui/packages/tgui/interfaces");
+        if iface_dir.is_dir() && !interface_names.is_empty() {
+            let mut all_tsx = Vec::new();
+            collect_tsx_files(&iface_dir, &mut all_tsx);
+            for want in &interface_names {
+                let want_lc = want.to_ascii_lowercase();
+                for path in &all_tsx {
+                    let stem = path
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    if stem == want_lc {
+                        let rel = path
+                            .strip_prefix(&self.env_dir)
+                            .unwrap_or(path)
+                            .to_string_lossy()
+                            .replace('\\', "/");
+                        let tsx_text = std::fs::read_to_string(path).unwrap_or_default();
+                        let tsx_actions = extract_tsx_act_calls(&tsx_text);
+                        let dm_act_set: HashSet<String> = dm_bindings
+                            .iter()
+                            .filter_map(|b| b.get("dm_ui_act_actions").and_then(Value::as_array))
+                            .flatten()
+                            .filter_map(|v| v.as_str().map(str::to_owned))
+                            .collect();
+                        let missing_in_dm: Vec<String> = if dm_act_set.is_empty() {
+                            Vec::new()
+                        } else {
+                            tsx_actions
+                                .iter()
+                                .filter(|a| !dm_act_set.contains(*a))
+                                .cloned()
+                                .collect()
+                        };
+                        frontend_files.push(json!({
+                            "interface": want,
+                            "file": rel,
+                            "tsx_act_calls": tsx_actions,
+                            "unmatched_in_dm_ui_act": missing_in_dm,
+                        }));
+                    }
+                }
+            }
+        }
+
+        json!({
+            "query": q,
+            "interfaces": interface_names,
+            "dm_bindings": dm_bindings,
+            "frontend_files": frontend_files,
+        })
+    }
+
+    fn read_proc_source_slice(
+        &self,
+        path: &Path,
+        start_line1: u32,
+        overlays: &HashMap<PathBuf, String>,
+    ) -> Option<String> {
+        let text = self.read_text(path, overlays)?;
+        let pr = self.proc_at(path, start_line1)?;
+        let lines: Vec<&str> = text.lines().collect();
+        let start = (pr.start_line as usize).saturating_sub(1).min(lines.len());
+        let end = (pr.end_line as usize).min(lines.len()).max((start + 1).min(lines.len()));
+        Some(lines[start..end].join("\n"))
+    }
+}
+
+fn extract_call_snippet(lines: &[&str], line_idx: usize, call_name: &str) -> Option<String> {
+    let start_l = line_idx.saturating_sub(2);
+    let end_l = (line_idx + 4).min(lines.len());
+    let joined = lines[start_l..end_l]
+        .iter()
+        .map(|l| l.trim())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let pos = joined.find(&format!("{call_name}("))?;
+    let bytes = joined.as_bytes();
+    let mut i = pos + call_name.len();
+    let mut depth = 0usize;
+    let mut in_quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = in_quote {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                in_quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' | b'\'' => in_quote = Some(b),
+            b'(' => depth += 1,
+            b')' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(joined[pos..=i].to_owned());
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    Some(joined[pos..joined.len().min(pos + 180)].to_owned())
+}
+
+fn extract_handler_from_window(
+    lines: &[&str],
+    line_idx: usize,
+    enclosing_type: &str,
+    index: &WorkspaceIndex,
+) -> Option<Value> {
+    let end_l = (line_idx + 3).min(lines.len());
+    for l in &lines[line_idx..end_l] {
+        for needle in ["TYPE_PROC_REF(", "PROC_REF(", "GLOBAL_PROC_REF(", ".proc/"] {
+            if let Some(pos) = l.find(needle) {
+                let after = &l[pos + needle.len()..];
+                let (owner_ty, proc_name) = match needle {
+                    "TYPE_PROC_REF(" => {
+                        let inner = after.split(')').next().unwrap_or("");
+                        let Some((ty_raw, p_raw)) = inner.split_once(',') else {
+                            continue;
+                        };
+                        let ty_clean = ty_raw.trim().trim_end_matches('/');
+                        let owner = if ty_clean.starts_with('/') {
+                            ty_clean.to_owned()
+                        } else {
+                            format!("/{ty_clean}")
+                        };
+                        (owner, p_raw.trim().to_owned())
+                    }
+                    "GLOBAL_PROC_REF(" => {
+                        let p = after.split(')').next().unwrap_or("").trim().to_owned();
+                        (String::new(), p)
+                    }
+                    "PROC_REF(" => {
+                        let p = after.split(')').next().unwrap_or("").trim().to_owned();
+                        (enclosing_type.to_owned(), p)
+                    }
+                    _ => {
+                        let end = after
+                            .find(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                            .unwrap_or(after.len());
+                        (enclosing_type.to_owned(), after[..end].to_owned())
+                    }
+                };
+                if proc_name.is_empty() {
+                    continue;
+                }
+                let ty_ref = if owner_ty.is_empty() {
+                    Some(index.tree.root())
+                } else {
+                    index.tree.find(&owner_ty)
+                };
+                let sig = ty_ref.and_then(|t| t.get_proc(&proc_name)).map(|pr| {
+                    format_proc_signature(&pr.ty().path, pr.name(), pr.get_declaration(), pr.get())
+                });
+                let loc = ty_ref
+                    .and_then(|t| t.get_proc(&proc_name))
+                    .and_then(|pr| {
+                        let p = index.location_path(pr.location)?;
+                        Some(format!(
+                            "{}:{}",
+                            p.strip_prefix(&index.env_dir)
+                                .unwrap_or(p)
+                                .to_string_lossy()
+                                .replace('\\', "/"),
+                            pr.location.line
+                        ))
+                    });
+                return Some(json!({
+                    "owner": owner_ty,
+                    "proc": proc_name,
+                    "signature": sig,
+                    "location": loc,
+                }));
+            }
+        }
+    }
+    None
+}
+
+fn extract_named_args_from_call(call: &str) -> Vec<String> {
+    let Some(open) = call.find('(') else {
+        return Vec::new();
+    };
+    let inner = call[open + 1..].trim_end_matches(')');
+    let mut out = Vec::new();
+    let mut depth = 0usize;
+    let mut in_quote: Option<u8> = None;
+    let mut start = 0usize;
+    let bytes = inner.as_bytes();
+    let mut parts = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = in_quote {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                in_quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' | b'\'' => in_quote = Some(b),
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+            b',' if depth == 0 => {
+                parts.push(inner[start..i].trim());
+                start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    if start < inner.len() {
+        parts.push(inner[start..].trim());
+    }
+    for part in parts.into_iter().skip(1) {
+        if let Some((lhs, rhs)) = part.split_once('=') {
+            if !rhs.starts_with('=') {
+                let name = lhs.trim();
+                if !name.is_empty()
+                    && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                {
+                    out.push(name.to_owned());
+                }
+            }
+        }
+    }
+    out
+}
+
+fn extract_first_typepath_arg(call: &str) -> Option<String> {
+    let open = call.find('(')?;
+    let first = call[open + 1..].split([',', ')']).next()?.trim();
+    if first.starts_with('/') {
+        let end = first
+            .find(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '/')
+            .unwrap_or(first.len());
+        Some(first[..end].trim_end_matches('/').to_owned())
+    } else {
+        None
+    }
+}
+
+fn extract_tgui_interfaces_from_dm(src: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in src.lines() {
+        if !line.contains("new(") && !line.contains("tgui") {
+            continue;
+        }
+        let bytes = line.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if bytes[i] == b'"' {
+                let start = i + 1;
+                i += 1;
+                while i < bytes.len() && bytes[i] != b'"' {
+                    if bytes[i] == b'\\' {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                }
+                if i < bytes.len() {
+                    let s = &line[start..i];
+                    if !s.is_empty()
+                        && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                        && s.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+                        && !out.iter().any(|x| x == s)
+                    {
+                        out.push(s.to_owned());
+                    }
+                }
+            }
+            i += 1;
+        }
+    }
+    out
+}
+
+fn extract_dm_switch_string_cases(src: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in src.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("if(\"") || trimmed.starts_with("if (\"") {
+            if let Some(q1) = trimmed.find('"') {
+                let rest = &trimmed[q1 + 1..];
+                if let Some(q2) = rest.find('"') {
+                    let act = &rest[..q2];
+                    if !act.is_empty() && !out.iter().any(|x| x == act) {
+                        out.push(act.to_owned());
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn extract_tsx_act_calls(tsx: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for needle in ["act('", "act(\""] {
+        let quote = needle.as_bytes()[4];
+        let mut search = 0usize;
+        while let Some(pos) = tsx[search..].find(needle) {
+            let start = search + pos + needle.len();
+            if let Some(end_rel) = tsx[start..].find(quote as char) {
+                let act = &tsx[start..start + end_rel];
+                if !act.is_empty() && !out.iter().any(|x| x == act) {
+                    out.push(act.to_owned());
+                }
+                search = start + end_rel + 1;
+            } else {
+                break;
+            }
+        }
+    }
+    out
+}
+
+fn collect_tsx_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            collect_tsx_files(&p, out);
+        } else if p
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| matches!(e, "tsx" | "jsx" | "ts"))
+        {
+            out.push(p);
+        }
+    }
+}
+
 fn is_builtin_dm_constructor(ident: &str) -> bool {
     matches!(
         ident,
@@ -2733,5 +4574,188 @@ mod semantic_token_tests {
         assert_eq!(find_tok(13, "SSobj"), Some((TOK_VARIABLE, MOD_STATIC)));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn multiline_strings_and_type_scoped_rename_never_corrupt_prose_or_unrelated_types() {
+        let dir = tempfile::tempdir().unwrap();
+        let dme = dir.path().join("scoped_rename.dme");
+        let source = concat!(
+            "/datum/cleaner/proc/clean(target)\n",
+            "    var/desc = {\"\n",
+            "        You clean the floor cleanly.\n",
+            "    \"}\n",
+            "    var/cont = \"First line \\\n",
+            "        still clean inside string\"\n",
+            "    /* outer /* nested clean */ still comment clean */\n",
+            "    var/interp = \"[target ? \"clean\" : clean(null)]\"\n",
+            "    return \"[desc][cont][interp]\"\n",
+            "/datum/cleaner/sub\n",
+            "    parent_type = /datum/cleaner\n",
+            "/datum/cleaner/sub/clean(target)\n",
+            "    return ..()\n",
+            "/obj/mop\n",
+            "    var/clean = TRUE\n",
+            "/obj/mop/proc/use_mop(datum/cleaner/C)\n",
+            "    var/clean = 0\n",
+            "    clean += 1\n",
+            "    C.clean(src)\n",
+            "    src.clean = FALSE\n",
+        );
+        fs::write(&dme, source).unwrap();
+        let idx = WorkspaceIndex::build(&dme, &[], &HashMap::new()).unwrap();
+
+        // Position at `/datum/cleaner/proc/clean` (line 0, col 20)
+        let plan = idx.rename_filtered(
+            &dme,
+            0,
+            20,
+            "scrub",
+            &ReferenceFilter {
+                strict_for_rename: true,
+                ..Default::default()
+            },
+            &HashMap::new(),
+        );
+        let edits = plan["changes"]
+            .as_object()
+            .unwrap()
+            .values()
+            .next()
+            .unwrap()
+            .as_array()
+            .unwrap();
+        let edited_lines: Vec<u64> = edits
+            .iter()
+            .map(|e| e["range"]["start"]["line"].as_u64().unwrap())
+            .collect();
+        // Should edit:
+        // - line 0: `/datum/cleaner/proc/clean`
+        // - line 7: `clean(null)` inside interpolation (NOT the `"clean"` string literal!)
+        // - line 11: `/datum/cleaner/sub/clean`
+        // - line 18: `C.clean(src)`
+        // Must NOT edit:
+        // - line 2 (multiline `{"..."}` prose)
+        // - line 5 (`\`-continued string prose)
+        // - line 6 (nested block comment)
+        // - line 14 (`/obj/mop/var/clean`)
+        // - line 16/17 (local `var/clean`)
+        // - line 19 (`src.clean` on `/obj/mop`)
+        assert_eq!(edited_lines, vec![0, 7, 11, 18], "unexpected rename edits: {edits:#?}");
+    }
+
+    #[test]
+    fn ss13_navigation_and_signal_component_tgui_graphs() {
+        let dir = tempfile::tempdir().unwrap();
+        let dme = dir.path().join("ss13_nav.dme");
+        let tsx_dir = dir.path().join("tgui/packages/tgui/interfaces");
+        fs::create_dir_all(&tsx_dir).unwrap();
+        fs::write(
+            tsx_dir.join("PowerConsole.tsx"),
+            r#"
+export const PowerConsole = () => {
+    const { data, act } = useBackend();
+    return <Button onClick={() => { act('toggle_power'); act('ghost_action'); }}>{data.status}</Button>;
+};
+"#,
+        )
+        .unwrap();
+
+        let source = concat!(
+            "#define COMSIG_POWER_CHANGED \"power_changed\"\n",
+            "#define PROC_REF(X) (.proc/##X)\n",
+            "#define TYPE_PROC_REF(TYPE, X) (##TYPE.proc/##X)\n",
+            "#define SEND_SIGNAL(target, sigtype, arguments...) target._SendSignal(sigtype, list(target, ##arguments))\n",
+            "#define RegisterSignal(target, sigtype, proc_to_call) target._RegisterSignal(sigtype, proc_to_call)\n",
+            "#define AddComponent(new_type, arguments...) _AddComponent(list(new_type, ##arguments))\n",
+            "#define TEMP_LIMIT 42\n",
+            "/datum/component/shield/proc/Initialize(cooldown_time = 10, max_hp = 100)\n",
+            "    return cooldown_time + max_hp\n",
+            "/obj/machinery/power_console\n",
+            "/obj/machinery/power_console/proc/boot()\n",
+            "    return TEMP_LIMIT\n",
+            "#undef TEMP_LIMIT\n",
+            "/obj/machinery/power_console/proc/setup(obj/machinery/power_console/who)\n",
+            "    who.AddComponent(/datum/component/shield, cooldown_time = 25, bogus_arg = 1)\n",
+            "    RegisterSignal(src, COMSIG_POWER_CHANGED, PROC_REF(on_power))\n",
+            "    SEND_SIGNAL(src, COMSIG_POWER_CHANGED, 1)\n",
+            "    var/p = TYPE_PROC_REF(/datum/component/shield, Initialize)\n",
+            "    return p\n",
+            "/obj/machinery/power_console/proc/on_power(datum/source, state)\n",
+            "    return state\n",
+            "/obj/machinery/power_console/proc/ui_interact(mob/user)\n",
+            "    var/ui = new(user, src, \"PowerConsole\")\n",
+            "    return ui\n",
+            "/obj/machinery/power_console/proc/ui_data(mob/user)\n",
+            "    return list(\"status\" = \"on\")\n",
+            "/obj/machinery/power_console/proc/ui_act(action, list/params)\n",
+            "    switch(action)\n",
+            "        if(\"toggle_power\")\n",
+            "            return TRUE\n",
+            "/obj/machinery/power_console/sub\n",
+            "    parent_type = /obj/machinery/power_console\n",
+            "/obj/machinery/power_console/sub/boot()\n",
+            "    return ..()\n",
+        );
+        fs::write(&dme, source).unwrap();
+        let idx = WorkspaceIndex::build(&dme, &[], &HashMap::new()).unwrap();
+
+        // 1. `#undef`-scoped macro `TEMP_LIMIT` still resolves on hover!
+        let hover_undef = idx
+            .hover(&dme, 11, 14, &HashMap::new())
+            .expect("hover on #undef-scoped macro");
+        let htxt = hover_undef["contents"]["value"].as_str().unwrap();
+        assert!(htxt.contains("TEMP_LIMIT") && htxt.contains("42"), "hover: {htxt}");
+
+        // 2. Dotted macro `who.AddComponent(...)` resolves to macro definition!
+        let hover_dotted = idx
+            .hover(&dme, 14, 12, &HashMap::new())
+            .expect("hover on dotted AddComponent");
+        assert!(
+            hover_dotted["contents"]["value"]
+                .as_str()
+                .unwrap()
+                .contains("AddComponent"),
+            "dotted hover: {hover_dotted}"
+        );
+
+        // 3. `AddComponent` named arg `cooldown_time` jumps to `/datum/component/shield/proc/Initialize`!
+        let def_kwarg = idx
+            .goto_definition(&dme, 14, 50, &HashMap::new())
+            .expect("goto on AddComponent named arg");
+        assert_eq!(def_kwarg["range"]["start"]["line"].as_u64(), Some(7));
+
+        // 4. `TYPE_PROC_REF(/datum/component/shield, Initialize)` jumps to Initialize!
+        let def_ref = idx
+            .goto_definition(&dme, 17, 52, &HashMap::new())
+            .expect("goto on TYPE_PROC_REF");
+        assert_eq!(def_ref["range"]["start"]["line"].as_u64(), Some(7));
+
+        // 5. `..()` jumps to parent `/obj/machinery/power_console/proc/boot`!
+        let def_parent = idx
+            .goto_definition(&dme, 33, 12, &HashMap::new())
+            .expect("goto on ..()");
+        assert_eq!(def_parent["range"]["start"]["line"].as_u64(), Some(10));
+
+        // 6. Signal graph separates emitters & listeners!
+        let sig = idx.signal_graph("COMSIG_POWER_CHANGED", None, 20);
+        assert_eq!(sig["emitters"].as_array().unwrap().len(), 1, "sig: {sig}");
+        assert_eq!(sig["listeners"].as_array().unwrap().len(), 1, "sig: {sig}");
+
+        // 7. Component graph flags `bogus_arg` not in `Initialize` params!
+        let comp = idx.component_graph("/datum/component/shield", 20);
+        let sites = comp["sites"].as_array().unwrap();
+        assert_eq!(sites.len(), 1, "comp: {comp}");
+        assert_eq!(
+            sites[0]["unknown_named_args"],
+            json!(["bogus_arg"]),
+            "comp: {comp}"
+        );
+
+        // 8. TGUI map links PowerConsole.tsx and flags `ghost_action` unhandled in DM `ui_act`!
+        let tgui = idx.tgui_map("/obj/machinery/power_console", 20);
+        let frontends = tgui["frontend_files"].as_array().unwrap();
+        assert_eq!(frontends.len(), 1, "tgui: {tgui}");
+        assert_eq!(frontends[0]["unmatched_in_dm_ui_act"], json!(["ghost_action"]));
     }
 }

@@ -2210,7 +2210,30 @@ fn resolve_prefab_path(scope: PathScope<'_>, locals: &LocalTypeEnv, prefab: &mut
     if prefab.path.iter().any(|(op, _)| *op != PathOp::Slash) {
         match absolute_path(scope, &prefab.path) {
             Some(path) => prefab.path = path,
-            None => DMError::new(location, "undefined type path").register(scope.context),
+            None => {
+                let raw: String = prefab
+                    .path
+                    .iter()
+                    .map(|(op, seg)| {
+                        let sep = match op {
+                            PathOp::Slash => "/",
+                            PathOp::Dot => ".",
+                            PathOp::Colon => ":",
+                        };
+                        format!("{sep}{seg}")
+                    })
+                    .collect();
+                let is_proc = prefab
+                    .path
+                    .iter()
+                    .any(|(_, seg)| seg == "proc" || seg == "verb");
+                let msg = if is_proc {
+                    format!("undefined proc path '{raw}'")
+                } else {
+                    format!("undefined type path '{raw}'")
+                };
+                DMError::new(location, msg).register(scope.context);
+            }
         }
     }
     for (_, val) in prefab.vars.iter_mut() {

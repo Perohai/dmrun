@@ -250,8 +250,12 @@ pub struct MacroInfo {
     pub location: Location,
     pub path: Option<PathBuf>,
     pub signature: String,
+    pub body: String,
+    pub params: Vec<String>,
+    pub variadic: bool,
     pub is_builtin: bool,
     pub is_function: bool,
+    pub is_undef_scoped: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -326,6 +330,7 @@ pub struct IndexedSymbol {
 pub struct WorkspaceIndex {
     pub dme_path: PathBuf,
     pub env_dir: PathBuf,
+    pub active_defines: Vec<(String, String)>,
     pub tree: ObjectTree,
     pub files: FileList,
     pub file_paths: HashMap<FileId, PathBuf>,
@@ -368,27 +373,38 @@ impl WorkspaceIndex {
             byte_overlays,
         )
         .map_err(|e| anyhow::anyhow!("failed to open {}: {}", dme_path.display(), e.description()))?;
+        pp.record_history();
 
-        // Apply dmrun.json defines first, then explicit CLI/LSP defines.
+        // Apply explicit CLI/LSP defines, dmrun.json defines, and engine capability defines.
         let mut seen_defs = HashSet::new();
+        let mut active_defines: Vec<(String, String)> = Vec::new();
         for (name, val) in defines {
-            seen_defs.insert(name.clone());
-            pp.define(name, val);
+            if seen_defs.insert(name.clone()) {
+                pp.define(name, val);
+                active_defines.push((name.clone(), val.clone()));
+            }
         }
         for (name, val) in load_dmrun_defines(&env_dir) {
             if seen_defs.insert(name.clone()) {
                 pp.define(&name, &val);
+                active_defines.push((name, val));
             }
         }
         if !seen_defs.contains("CBT") && detects_ss13_cbt(&dme_path) {
             seen_defs.insert("CBT".to_owned());
             pp.define("CBT", "");
+            active_defines.push(("CBT".to_owned(), String::new()));
+        }
+        if seen_defs.insert("DMRUN_CAP_MOVEMENT_TRACE".to_owned()) {
+            pp.define("DMRUN_CAP_MOVEMENT_TRACE", "");
+            active_defines.push(("DMRUN_CAP_MOVEMENT_TRACE".to_owned(), String::new()));
         }
 
         let tree = dm::parser::parse(&ctx, dm::indents::IndentProcessor::new(&ctx, pp.by_ref()));
         let files = ctx.clone_file_list();
         let raw_errors = ctx.take_errors();
         let deps = pp.take_dependencies();
+        let macro_history = pp.take_history();
 
         let mut file_paths = HashMap::new();
         let mut path_to_file_id = HashMap::new();
@@ -453,7 +469,7 @@ impl WorkspaceIndex {
             let is_builtin = loc.is_builtins();
             let path = file_paths.get(&loc.file).cloned();
             let signature = def.display_with_name(name).to_string();
-            let is_function = matches!(def, Define::Function { .. });
+            let (body, params, variadic, is_function) = macro_parts(def);
             if !is_builtin {
                 user_macros += 1;
                 if let Some(p) = &path {
@@ -481,10 +497,59 @@ impl WorkspaceIndex {
                     location: *loc,
                     path,
                     signature,
+                    body,
+                    params,
+                    variadic,
                     is_builtin,
                     is_function,
+                    is_undef_scoped: false,
                 },
             );
+        }
+        // Preserve file-scoped `#define` + `#undef` macros (e.g. LINDA_turf_tile.dm helpers)
+        // so hover, goto_definition, and search still find them instead of vanishing.
+        if let Some(ref hist) = macro_history {
+            for (name, loc, def) in hist.iter_defines() {
+                if macros.contains_key(name) || loc.is_builtins() {
+                    continue;
+                }
+                let path = file_paths.get(&loc.file).cloned();
+                let signature = def.display_with_name(name).to_string();
+                let (body, params, variadic, is_function) = macro_parts(def);
+                user_macros += 1;
+                if let Some(p) = &path {
+                    let line0 = loc.line.saturating_sub(1);
+                    let col0 = loc.column.saturating_sub(1) as u32;
+                    let sym = IndexedSymbol {
+                        name: name.to_owned(),
+                        detail: signature.clone(),
+                        kind: SymbolKind::Constant,
+                        container: "(file-macro)".to_owned(),
+                        path: p.clone(),
+                        start_line: line0,
+                        start_col: col0,
+                        end_line: line0,
+                        end_col: col0 + name.len() as u32,
+                    };
+                    file_symbols.entry(p.clone()).or_default().push(sym.clone());
+                    all_symbols.push(sym);
+                }
+                macros.insert(
+                    name.to_owned(),
+                    MacroInfo {
+                        name: name.to_owned(),
+                        location: loc,
+                        path,
+                        signature,
+                        body,
+                        params,
+                        variadic,
+                        is_builtin: false,
+                        is_function,
+                        is_undef_scoped: true,
+                    },
+                );
+            }
         }
 
         // Walk the ObjectTree to index types, vars, procs, and proc line ranges.
@@ -582,10 +647,20 @@ impl WorkspaceIndex {
                     let Some(p) = file_paths.get(&proc_val.location.file) else {
                         continue;
                     };
-                    // Flag same-file duplicate proc definitions (common SS13 merge/copy-paste bug)
-                    // while permitting intentional cross-file modular overrides.
+                    // Flag accidental same-file duplicate proc definitions (merge/copy-paste bugs),
+                    // while permitting intentional DM same-file `..()` override chains and
+                    // macro-generated helpers (`GLOBAL_PROTECT` -> `InitGlobal*`).
                     if let Some(&first_line1) = first_def_by_file.get(p) {
-                        if first_line1 != proc_val.location.line {
+                        let is_macro_generated = proc_name.starts_with("InitGlobal")
+                            || proc_name.starts_with("__");
+                        let chains_to_parent = proc_val
+                            .code
+                            .as_deref()
+                            .is_some_and(block_calls_parent);
+                        if first_line1 != proc_val.location.line
+                            && !is_macro_generated
+                            && !chains_to_parent
+                        {
                             warning_count += 1;
                             total_diagnostics += 1;
                             let qualified = if ty.is_root() {
@@ -599,7 +674,7 @@ impl WorkspaceIndex {
                                 column: proc_val.location.column.saturating_sub(1) as u32,
                                 severity: Severity::Warning,
                                 message: format!(
-                                    "duplicate proc definition '{qualified}' in same file (first defined on line {first_line1})"
+                                    "duplicate proc definition '{qualified}' in same file without calling ..() (first defined on line {first_line1})"
                                 ),
                                 notes: vec![DiagnosticNoteEntry {
                                     path: Some(p.clone()),
@@ -695,6 +770,7 @@ impl WorkspaceIndex {
         Ok(Self {
             dme_path,
             env_dir,
+            active_defines,
             tree,
             files,
             file_paths,
@@ -877,6 +953,47 @@ impl WorkspaceIndex {
         }
 
         let (current_type, enclosing_proc) = self.enclosing_type_at(path, line0 + 1, &text);
+        let byte_col = char_col_to_byte(line_str, col0 as usize);
+
+        // Special case: `..()` parent proc call
+        if cursor_on_parent_call(line_str, byte_col) {
+            if let Some(pr) = enclosing_proc {
+                if let Some((_, _, loc)) = self.resolve_parent_proc_info(pr) {
+                    if !loc.is_builtins() {
+                        return self.to_lsp_location(loc, pr.proc_name.len());
+                    }
+                }
+            }
+            return None;
+        }
+
+        // Special case: `TYPE_PROC_REF(/type, proc)` / `PROC_REF(proc)` / `GLOBAL_PROC_REF(proc)`
+        if let Some((owner_type, proc_name)) =
+            extract_proc_ref_target(line_str, byte_col, &current_type)
+        {
+            let owner_ty = if owner_type.is_empty() {
+                Some(self.tree.root())
+            } else {
+                self.tree.find(&owner_type)
+            };
+            if let Some(ty) = owner_ty {
+                if let Some(proc_ref) = ty.get_proc(&proc_name) {
+                    if !proc_ref.location.is_builtins() {
+                        return self.to_lsp_location(proc_ref.location, proc_name.len());
+                    }
+                }
+            }
+        }
+
+        // Special case: named argument in `AddComponent(/datum/component/foo, kw = val)` / `AddElement(...)`
+        if let Some((comp_type, arg_name)) = extract_component_named_arg(line_str, byte_col) {
+            if let Some((loc, _)) = self.resolve_component_init_param(&comp_type, &arg_name) {
+                if !loc.is_builtins() {
+                    return self.to_lsp_location(loc, arg_name.len());
+                }
+            }
+        }
+
         let ctx = analyze_cursor(line_str, col0 as usize)?;
 
         match ctx {
@@ -912,6 +1029,12 @@ impl WorkspaceIndex {
                 if let Some(recv_ty) = self.resolve_receiver_type(&receiver, &current_type, enclosing_proc) {
                     if let Some(loc) = self.resolve_member_definition(recv_ty, &member) {
                         return Some(loc);
+                    }
+                }
+                // Dotted macro calls like `who.AddComponent(...)` expand macros before member lookup.
+                if let Some(m) = self.macros.get(&member) {
+                    if !m.is_builtin {
+                        return self.to_lsp_location(m.location, member.len());
                     }
                 }
                 self.fallback_symbol_definition(&member)
@@ -1034,7 +1157,7 @@ impl WorkspaceIndex {
             "uri": uri,
             "range": {
                 "start": { "line": sym.start_line, "character": sym.start_col },
-                "end": { "line": sym.end_line, "character": sym.end_col }
+                "end": { "line": sym.start_line, "character": sym.start_col + sym.name.len() as u32 }
             }
         }))
     }
@@ -1059,6 +1182,64 @@ impl WorkspaceIndex {
         let text = self.read_text(path, overlays)?;
         let line_str = text.lines().nth(line0 as usize)?;
         let (current_type, enclosing_proc) = self.enclosing_type_at(path, line0 + 1, &text);
+        let byte_col = char_col_to_byte(line_str, col0 as usize);
+
+        // Special case: `..()` parent proc call hover
+        if cursor_on_parent_call(line_str, byte_col) {
+            if let Some(pr) = enclosing_proc {
+                if let Some((owner_path, sig, loc)) = self.resolve_parent_proc_info(pr) {
+                    let mut lines = vec![format!("```dm\n{sig}\n```")];
+                    lines.push(format!("Parent proc invoked by `..()` (from `{}`)", if owner_path.is_empty() { "(global)" } else { &owner_path }));
+                    if let Some(doc) = self.doc_for_location(loc, overlays) {
+                        lines.push(doc);
+                    }
+                    if let Some(where_str) = self.format_loc_brief(loc) {
+                        lines.push(format!("Defined at `{where_str}`"));
+                    } else if loc.is_builtins() {
+                        lines.push("Built-in DM proc".to_owned());
+                    }
+                    return Some(json!({
+                        "contents": { "kind": "markdown", "value": lines.join("\n\n") }
+                    }));
+                }
+            }
+            return None;
+        }
+
+        // Special case: `TYPE_PROC_REF(/type, proc)` / `PROC_REF(proc)` / `GLOBAL_PROC_REF(proc)`
+        if let Some((owner_type, proc_name)) =
+            extract_proc_ref_target(line_str, byte_col, &current_type)
+        {
+            let owner_ty = if owner_type.is_empty() {
+                Some(self.tree.root())
+            } else {
+                self.tree.find(&owner_type)
+            };
+            if let Some(proc_ref) = owner_ty.and_then(|ty| ty.get_proc(&proc_name)) {
+                return Some(json!({
+                    "contents": {
+                        "kind": "markdown",
+                        "value": self.format_proc_hover(proc_ref, overlays)
+                    }
+                }));
+            }
+        }
+
+        // Special case: named argument in `AddComponent(/datum/component/foo, kw = val)` / `AddElement(...)`
+        if let Some((comp_type, arg_name)) = extract_component_named_arg(line_str, byte_col) {
+            if let Some((loc, param_sig)) = self.resolve_component_init_param(&comp_type, &arg_name) {
+                let mut lines = vec![format!("```dm\n{param_sig}\n```")];
+                let init_name = if comp_type.starts_with("/datum/element") { "Attach" } else { "Initialize" };
+                lines.push(format!("Named parameter of `{comp_type}/proc/{init_name}`"));
+                if let Some(where_str) = self.format_loc_brief(loc) {
+                    lines.push(format!("Defined at `{where_str}`"));
+                }
+                return Some(json!({
+                    "contents": { "kind": "markdown", "value": lines.join("\n\n") }
+                }));
+            }
+        }
+
         let ctx = analyze_cursor(line_str, col0 as usize)?;
 
         let markdown = match ctx {
@@ -1079,14 +1260,22 @@ impl WorkspaceIndex {
                 })?,
             CursorTarget::Member { receiver, member } => {
                 if let Some(recv_ty) = self.resolve_receiver_type(&receiver, &current_type, enclosing_proc) {
-                    self.hover_member(recv_ty, &member, overlays)?
+                    if let Some(md) = self.hover_member(recv_ty, &member, overlays) {
+                        md
+                    } else if let Some(m) = self.macros.get(&member) {
+                        self.format_macro_hover_at(m, line_str, byte_col, overlays)
+                    } else {
+                        return None;
+                    }
+                } else if let Some(m) = self.macros.get(&member) {
+                    self.format_macro_hover_at(m, line_str, byte_col, overlays)
                 } else {
                     return None;
                 }
             }
             CursorTarget::Ident(ident) => {
                 if let Some(m) = self.macros.get(&ident) {
-                    self.format_macro_hover(m, overlays)
+                    self.format_macro_hover_at(m, line_str, byte_col, overlays)
                 } else if let Some(local) = enclosing_proc.and_then(|pr| pr.locals.iter().find(|l| l.name == ident)) {
                     self.format_local_hover(local, enclosing_proc.unwrap())
                 } else if let Some(md) = (!current_type.is_empty())
@@ -1303,11 +1492,25 @@ impl WorkspaceIndex {
         )
     }
 
-    fn format_macro_hover(&self, m: &MacroInfo, overlays: &HashMap<PathBuf, String>) -> String {
+    fn format_macro_hover_at(
+        &self,
+        m: &MacroInfo,
+        line_str: &str,
+        byte_col: usize,
+        overlays: &HashMap<PathBuf, String>,
+    ) -> String {
         let mut lines = vec![format!("```dm\n{}\n```", m.signature)];
+        if let Some(expanded) = self.expand_macro_at_site(m, line_str, byte_col) {
+            if expanded != m.body && !expanded.is_empty() {
+                lines.push(format!("**Expanded at call site:**\n```dm\n{expanded}\n```"));
+            }
+        }
         if m.is_builtin {
             lines.push("Built-in preprocessor macro".to_owned());
         } else {
+            if m.is_undef_scoped {
+                lines.push("File-scoped macro (`#undef`'d later in compilation)".to_owned());
+            }
             if let Some(doc) = self.doc_for_location(m.location, overlays) {
                 lines.push(doc);
             }
@@ -1316,6 +1519,253 @@ impl WorkspaceIndex {
             }
         }
         lines.join("\n\n")
+    }
+
+    /// Best-effort call-site macro expansion preview (up to 3 recursive levels).
+    pub fn expand_macro_at_site(
+        &self,
+        m: &MacroInfo,
+        line_str: &str,
+        byte_col: usize,
+    ) -> Option<String> {
+        let initial = if m.is_function {
+            let args = extract_macro_call_args_at(line_str, byte_col, &m.name)?;
+            substitute_macro_body(m, &args)
+        } else {
+            m.body.clone()
+        };
+        if initial.is_empty() {
+            return None;
+        }
+        let mut current = initial;
+        for _ in 0..3 {
+            let next = self.expand_nested_macros_once(&current);
+            if next == current {
+                break;
+            }
+            current = next;
+        }
+        Some(current)
+    }
+
+    /// Expand known user macros inside an arbitrary expression string (used by DAP `evaluate`
+    /// so macros like `COOLDOWN_TIMELEFT(src, rad_cooldown)` evaluate live inside the VM).
+    pub fn expand_expression_macros(&self, expr: &str) -> String {
+        let mut current = expr.to_owned();
+        for _ in 0..4 {
+            let next = self.expand_nested_macros_once(&current);
+            if next == current {
+                break;
+            }
+            current = next;
+        }
+        current
+    }
+
+    fn expand_nested_macros_once(&self, text: &str) -> String {
+        let bytes = text.as_bytes();
+        let mut out = String::with_capacity(text.len());
+        let mut i = 0usize;
+        let mut in_quote: Option<u8> = None;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if let Some(q) = in_quote {
+                out.push(b as char);
+                if b == b'\\' && i + 1 < bytes.len() {
+                    i += 1;
+                    out.push(bytes[i] as char);
+                } else if b == q {
+                    in_quote = None;
+                }
+                i += 1;
+                continue;
+            }
+            if b == b'"' || b == b'\'' {
+                in_quote = Some(b);
+                out.push(b as char);
+                i += 1;
+                continue;
+            }
+            if b.is_ascii_alphabetic() || b == b'_' {
+                let start = i;
+                i += 1;
+                while i < bytes.len() && is_ident_byte(bytes[i]) {
+                    i += 1;
+                }
+                let ident = &text[start..i];
+                if let Some(m) = self.macros.get(ident).filter(|m| !m.is_builtin && !m.body.is_empty()) {
+                    if m.is_function {
+                        if let Some((args, end_pos)) = parse_paren_call_args(text, i) {
+                            out.push_str(&substitute_macro_body(m, &args));
+                            i = end_pos;
+                            continue;
+                        }
+                    } else {
+                        out.push_str(&m.body);
+                        continue;
+                    }
+                }
+                out.push_str(ident);
+            } else {
+                let ch = text[i..].chars().next().unwrap();
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+        }
+        out
+    }
+
+    /// Resolve parent proc info for `..()` inside `pr`, supporting both same-type
+    /// multi-definition override chains and inherited parent procs.
+    pub(crate) fn resolve_parent_proc_info(
+        &self,
+        pr: &ProcRange,
+    ) -> Option<(String, String, Location)> {
+        let owner_ty = if pr.type_path.is_empty() {
+            self.tree.root()
+        } else {
+            self.tree.find(&pr.type_path)?
+        };
+        if let Some(tp) = owner_ty.procs.get(&pr.proc_name) {
+            // Check if there is an earlier definition on the same type (same-file or cross-file chain).
+            let mut prev_pv = None;
+            for pv in &tp.value {
+                if pv.location.line == pr.start_line
+                    && self
+                        .location_path(pv.location)
+                        .is_some()
+                {
+                    if let Some(prev) = prev_pv {
+                        let sig = format_proc_signature(
+                            &owner_ty.path,
+                            &pr.proc_name,
+                            tp.declaration.as_deref(),
+                            prev,
+                        );
+                        return Some((owner_ty.path.clone(), sig, prev.location));
+                    }
+                }
+                prev_pv = Some(pv);
+            }
+        }
+        let proc_ref = owner_ty.get_proc(&pr.proc_name)?;
+        let parent = proc_ref.parent_proc()?;
+        let sig = format_proc_signature(
+            &parent.ty().path,
+            parent.name(),
+            parent.get_declaration(),
+            parent.get(),
+        );
+        Some((parent.ty().path.clone(), sig, parent.location))
+    }
+
+    /// Resolve a named parameter of a `/datum/component` (`Initialize`) or `/datum/element` (`Attach`).
+    pub(crate) fn resolve_component_init_param(
+        &self,
+        type_path: &str,
+        arg_name: &str,
+    ) -> Option<(Location, String)> {
+        let ty = self.tree.find(type_path)?;
+        let init_name = if type_path.starts_with("/datum/element") {
+            "Attach"
+        } else {
+            "Initialize"
+        };
+        let proc_ref = ty.get_proc(init_name)?;
+        let param = proc_ref
+            .get()
+            .parameters
+            .iter()
+            .find(|p| p.name == arg_name)?;
+        let loc = if param.location.is_builtins() {
+            proc_ref.location
+        } else {
+            param.location
+        };
+        Some((loc, format_parameter(param)))
+    }
+
+    /// Pick the most canonical declaration location for a DM type (preferring the file that
+    /// declares the bulk of its direct vars or matches its leaf name, rather than an unrelated
+    /// file that happened to mention a subtype or proc override earlier in `.dme` order).
+    pub fn canonical_type_location(&self, ty: TypeRef<'_>) -> Location {
+        if ty.is_root() || ty.location.is_builtins() {
+            return ty.location;
+        }
+        // Count direct var declarations per file to locate the primary definition block.
+        let mut counts: HashMap<FileId, (usize, u32, Location)> = HashMap::new();
+        for tv in ty.vars.values() {
+            let loc = tv
+                .declaration
+                .as_ref()
+                .map(|d| d.location)
+                .unwrap_or(tv.value.location);
+            if loc.is_builtins() {
+                continue;
+            }
+            let entry = counts.entry(loc.file).or_insert((0, loc.line, loc));
+            entry.0 += 1;
+            if loc.line < entry.1 {
+                entry.1 = loc.line;
+                entry.2 = loc;
+            }
+        }
+        if counts.is_empty() {
+            return ty.location;
+        }
+        let orig_count = counts.get(&ty.location.file).map(|c| c.0).unwrap_or(0);
+        let leaf = ty.name().to_ascii_lowercase();
+        let best = counts.into_iter().max_by_key(|(fid, (cnt, line, _))| {
+            let stem_match = self
+                .file_paths
+                .get(fid)
+                .and_then(|p| p.file_stem())
+                .and_then(|s| s.to_str())
+                .is_some_and(|s| s.eq_ignore_ascii_case(&leaf));
+            let not_modular = self
+                .file_paths
+                .get(fid)
+                .and_then(|p| p.strip_prefix(&self.env_dir).ok())
+                .is_some_and(|rel| {
+                    let s = rel.to_string_lossy().replace('\\', "/");
+                    !s.starts_with("modular_")
+                });
+            (
+                usize::from(not_modular && stem_match) * 1000 + *cnt,
+                usize::from(*fid == ty.location.file),
+                std::cmp::Reverse(*line),
+            )
+        });
+        if let Some((best_fid, (best_cnt, _, best_loc))) = best {
+            if best_fid != ty.location.file && best_cnt >= orig_count.saturating_add(2) {
+                // Find the header line immediately above `best_loc` if possible.
+                if let Some(p) = self.file_paths.get(&best_fid) {
+                    if let Ok(text) = fs::read_to_string(p) {
+                        let lines: Vec<&str> = text.lines().collect();
+                        let start = (best_loc.line as usize).saturating_sub(1).min(lines.len());
+                        for idx in (0..start).rev() {
+                            let tr = lines[idx].trim();
+                            if tr == ty.path
+                                || tr.starts_with(&format!("{} ", ty.path))
+                                || tr.starts_with(&format!("{}\t", ty.path))
+                                || tr.starts_with(&format!("{}/", ty.path))
+                            {
+                                return Location {
+                                    file: best_fid,
+                                    line: (idx + 1) as u32,
+                                    column: 1,
+                                };
+                            }
+                            if !tr.is_empty() && !tr.starts_with("//") && leading_indent(lines[idx]) == 0 {
+                                break;
+                            }
+                        }
+                    }
+                }
+                return best_loc;
+            }
+        }
+        ty.location
     }
 
     pub(crate) fn doc_for_location_pub(
@@ -2398,6 +2848,515 @@ fn format_f32(f: f32) -> String {
     } else {
         format!("{f}")
     }
+}
+
+fn macro_parts(def: &Define) -> (String, Vec<String>, bool, bool) {
+    let body: String = def
+        .substitution()
+        .iter()
+        .map(|t| t.to_string())
+        .collect::<String>()
+        .trim()
+        .to_owned();
+    match def {
+        Define::Function { params, variadic, .. } => (body, params.clone(), *variadic, true),
+        Define::Constant { .. } => (body, Vec::new(), false, false),
+    }
+}
+
+/// Returns `true` if `block` contains a `..()` parent proc invocation.
+pub(crate) fn block_calls_parent(block: &[Spanned<Statement>]) -> bool {
+    for stmt in block {
+        if stmt_calls_parent(&stmt.elem) {
+            return true;
+        }
+    }
+    false
+}
+
+fn stmt_calls_parent(stmt: &Statement) -> bool {
+    match stmt {
+        Statement::Expr(e) | Statement::Throw(e) | Statement::Del(e) => expr_calls_parent(e),
+        Statement::Return(e) | Statement::Crash(e) => e.as_deref().is_some_and(expr_calls_parent),
+        Statement::Var(v) => v.value.as_ref().is_some_and(expr_calls_parent),
+        Statement::Vars(vs) => vs
+            .iter()
+            .any(|v| v.value.as_ref().is_some_and(expr_calls_parent)),
+        Statement::While { condition, block } => {
+            expr_calls_parent(condition) || block_calls_parent(block)
+        }
+        Statement::DoWhile { block, condition } => {
+            block_calls_parent(block) || expr_calls_parent(&condition.elem)
+        }
+        Statement::If { arms, else_arm } => {
+            arms.iter()
+                .any(|(c, b)| expr_calls_parent(&c.elem) || block_calls_parent(b))
+                || else_arm.as_deref().is_some_and(block_calls_parent)
+        }
+        Statement::ForInfinite { block }
+        | Statement::Label { block, .. }
+        | Statement::Block(block) => block_calls_parent(block),
+        Statement::Spawn { delay, block } => {
+            delay.as_deref().is_some_and(expr_calls_parent) || block_calls_parent(block)
+        }
+        Statement::ForLoop { init, test, inc, block } => {
+            init.as_deref().is_some_and(stmt_calls_parent)
+                || test.as_deref().is_some_and(expr_calls_parent)
+                || inc.as_deref().is_some_and(stmt_calls_parent)
+                || block_calls_parent(block)
+        }
+        Statement::ForList(fl) => {
+            fl.in_list.as_ref().is_some_and(expr_calls_parent) || block_calls_parent(&fl.block)
+        }
+        Statement::ForKeyValue(fkv) => {
+            fkv.in_list.as_ref().is_some_and(expr_calls_parent) || block_calls_parent(&fkv.block)
+        }
+        Statement::ForRange(fr) => {
+            expr_calls_parent(&fr.start)
+                || expr_calls_parent(&fr.end)
+                || fr.step.as_deref().is_some_and(expr_calls_parent)
+                || block_calls_parent(&fr.block)
+        }
+        Statement::Switch { input, cases, default } => {
+            expr_calls_parent(input)
+                || cases.iter().any(|(_, b)| block_calls_parent(b))
+                || default.as_deref().is_some_and(block_calls_parent)
+        }
+        Statement::TryCatch {
+            try_block,
+            catch_block,
+            ..
+        } => block_calls_parent(try_block) || block_calls_parent(catch_block),
+        Statement::Setting { .. }
+        | Statement::Continue(_)
+        | Statement::Break(_)
+        | Statement::Goto(_) => false,
+    }
+}
+
+fn expr_calls_parent(expr: &Expression) -> bool {
+    match expr {
+        Expression::Base { term, follow } => {
+            term_calls_parent(&term.elem) || follow.iter().any(|f| follow_calls_parent(&f.elem))
+        }
+        Expression::BinaryOp { lhs, rhs, .. } | Expression::AssignOp { lhs, rhs, .. } => {
+            expr_calls_parent(lhs) || expr_calls_parent(rhs)
+        }
+        Expression::TernaryOp { cond, if_, else_ } => {
+            expr_calls_parent(cond) || expr_calls_parent(if_) || expr_calls_parent(else_)
+        }
+    }
+}
+
+fn follow_calls_parent(follow: &dm::ast::Follow) -> bool {
+    match follow {
+        dm::ast::Follow::Index(_, e) => expr_calls_parent(e),
+        dm::ast::Follow::Call(_, _, args) => args.iter().any(expr_calls_parent),
+        _ => false,
+    }
+}
+
+fn term_calls_parent(term: &Term) -> bool {
+    match term {
+        Term::ParentCall(_) => true,
+        Term::Expr(e) => expr_calls_parent(e),
+        Term::InterpString(_, parts) => parts
+            .iter()
+            .any(|(e, _)| e.as_ref().is_some_and(expr_calls_parent)),
+        Term::Call(_, args)
+        | Term::SelfCall(args)
+        | Term::GlobalCall(_, args)
+        | Term::List(args) => args.iter().any(expr_calls_parent),
+        Term::NewImplicit { args }
+        | Term::NewPrefab { args, .. }
+        | Term::NewMiniExpr { args, .. } => {
+            args.as_deref().is_some_and(|a| a.iter().any(expr_calls_parent))
+        }
+        Term::Input { args, in_list, .. } | Term::Locate { args, in_list } => {
+            args.iter().any(expr_calls_parent) || in_list.as_deref().is_some_and(expr_calls_parent)
+        }
+        Term::Pick(items) => items
+            .iter()
+            .any(|(w, e)| w.as_ref().is_some_and(expr_calls_parent) || expr_calls_parent(e)),
+        Term::DynamicCall(lhs, rhs) => {
+            lhs.iter().any(expr_calls_parent) || rhs.iter().any(expr_calls_parent)
+        }
+        Term::ExternalCall { library, function, args } => {
+            library.as_deref().is_some_and(expr_calls_parent)
+                || expr_calls_parent(function)
+                || args.iter().any(expr_calls_parent)
+        }
+        _ => false,
+    }
+}
+
+/// Detect whether `byte_col` sits on `..` of a `..()` parent proc call.
+pub(crate) fn cursor_on_parent_call(line: &str, byte_col: usize) -> bool {
+    let bytes = line.as_bytes();
+    if bytes.len() < 3 {
+        return false;
+    }
+    let idx = byte_col.min(bytes.len().saturating_sub(1));
+    // Check windows `[i..i+2]` == `..` followed by optional whitespace and `(`.
+    let start = idx.saturating_sub(2);
+    let end = (idx + 1).min(bytes.len().saturating_sub(1));
+    for i in start..end {
+        if bytes[i] == b'.' && bytes[i + 1] == b'.' {
+            if i > 0 && bytes[i - 1] == b'.' {
+                continue;
+            }
+            if byte_col < i || byte_col > i + 2 {
+                continue;
+            }
+            let mut j = i + 2;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b'(' {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Detect `TYPE_PROC_REF(/type, proc)`, `PROC_REF(proc)`, `GLOBAL_PROC_REF(proc)` when
+/// cursor sits on the proc name argument. Returns `(owner_type_path, proc_name)`.
+pub(crate) fn extract_proc_ref_target(
+    line: &str,
+    byte_col: usize,
+    current_type: &str,
+) -> Option<(String, String)> {
+    let bytes = line.as_bytes();
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut pos = byte_col.min(bytes.len());
+    if pos == bytes.len() || !is_ident_byte(bytes[pos]) {
+        if pos > 0 && is_ident_byte(bytes[pos - 1]) {
+            pos -= 1;
+        } else {
+            return None;
+        }
+    }
+    let mut id_start = pos;
+    while id_start > 0 && is_ident_byte(bytes[id_start - 1]) {
+        id_start -= 1;
+    }
+    let mut id_end = pos + 1;
+    while id_end < bytes.len() && is_ident_byte(bytes[id_end]) {
+        id_end += 1;
+    }
+    let proc_name = &line[id_start..id_end];
+    if matches!(
+        proc_name,
+        "TYPE_PROC_REF" | "PROC_REF" | "GLOBAL_PROC_REF" | "TYPE_VERB_REF" | "VERB_REF"
+    ) {
+        return None;
+    }
+    // Walk backwards to find enclosing `(`.
+    let mut depth = 0i32;
+    let mut open_paren = None;
+    let mut i = id_start;
+    while i > 0 {
+        i -= 1;
+        match bytes[i] {
+            b')' => depth += 1,
+            b'(' => {
+                if depth == 0 {
+                    open_paren = Some(i);
+                    break;
+                }
+                depth -= 1;
+            }
+            _ => {}
+        }
+    }
+    let open = open_paren?;
+    let mut m_end = open;
+    while m_end > 0 && bytes[m_end - 1].is_ascii_whitespace() {
+        m_end -= 1;
+    }
+    let mut m_start = m_end;
+    while m_start > 0 && is_ident_byte(bytes[m_start - 1]) {
+        m_start -= 1;
+    }
+    let macro_name = &line[m_start..m_end];
+    match macro_name {
+        "PROC_REF" | "VERB_REF" => {
+            if line[open + 1..id_start].trim().is_empty() {
+                Some((current_type.to_owned(), proc_name.to_owned()))
+            } else {
+                None
+            }
+        }
+        "GLOBAL_PROC_REF" => {
+            if line[open + 1..id_start].trim().is_empty() {
+                Some((String::new(), proc_name.to_owned()))
+            } else {
+                None
+            }
+        }
+        "TYPE_PROC_REF" | "TYPE_VERB_REF" => {
+            let before = line[open + 1..id_start].trim();
+            let raw_ty = before.strip_suffix(',')?.trim().trim_end_matches('/');
+            if raw_ty.is_empty() {
+                return None;
+            }
+            let norm = if raw_ty.starts_with('/') {
+                raw_ty.to_owned()
+            } else {
+                format!("/{raw_ty}")
+            };
+            Some((norm, proc_name.to_owned()))
+        }
+        _ => None,
+    }
+}
+
+/// Detect named argument `kw = ...` inside `AddComponent(/datum/component/foo, ..., kw = val)`
+/// or `AddElement(/datum/element/bar, ..., kw = val)` when cursor is on `kw`.
+pub(crate) fn extract_component_named_arg(line: &str, byte_col: usize) -> Option<(String, String)> {
+    let bytes = line.as_bytes();
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut pos = byte_col.min(bytes.len());
+    if pos == bytes.len() || !is_ident_byte(bytes[pos]) {
+        if pos > 0 && is_ident_byte(bytes[pos - 1]) {
+            pos -= 1;
+        } else {
+            return None;
+        }
+    }
+    let mut id_start = pos;
+    while id_start > 0 && is_ident_byte(bytes[id_start - 1]) {
+        id_start -= 1;
+    }
+    let mut id_end = pos + 1;
+    while id_end < bytes.len() && is_ident_byte(bytes[id_end]) {
+        id_end += 1;
+    }
+    // Must be followed by `=` (and not `==`).
+    let after = line[id_end..].trim_start();
+    if !after.starts_with('=') || after.starts_with("==") {
+        return None;
+    }
+    let arg_name = &line[id_start..id_end];
+
+    // Find enclosing `AddComponent(` / `_AddComponent(` / `AddElement(` / `_AddElement(`.
+    let mut depth = 0i32;
+    let mut i = id_start;
+    while i > 0 {
+        i -= 1;
+        match bytes[i] {
+            b')' => depth += 1,
+            b'(' => {
+                if depth == 0 {
+                    let mut m_end = i;
+                    while m_end > 0 && bytes[m_end - 1].is_ascii_whitespace() {
+                        m_end -= 1;
+                    }
+                    let mut m_start = m_end;
+                    while m_start > 0 && is_ident_byte(bytes[m_start - 1]) {
+                        m_start -= 1;
+                    }
+                    let call_name = &line[m_start..m_end];
+                    if matches!(
+                        call_name,
+                        "AddComponent" | "_AddComponent" | "AddElement" | "_AddElement" | "LoadComponent"
+                    ) {
+                        let first_arg = line[i + 1..id_start]
+                            .split(',')
+                            .next()?
+                            .trim()
+                            .trim_start_matches("list(")
+                            .trim();
+                        if first_arg.starts_with('/') {
+                            let end = first_arg
+                                .find(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '/')
+                                .unwrap_or(first_arg.len());
+                            let ty = first_arg[..end].trim_end_matches('/');
+                            if !ty.is_empty() {
+                                return Some((ty.to_owned(), arg_name.to_owned()));
+                            }
+                        }
+                    }
+                    return None;
+                }
+                depth -= 1;
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn extract_macro_call_args_at(line: &str, byte_col: usize, macro_name: &str) -> Option<Vec<String>> {
+    let bytes = line.as_bytes();
+    let mut pos = byte_col.min(bytes.len());
+    if pos == bytes.len() || !is_ident_byte(bytes[pos]) {
+        if pos > 0 && is_ident_byte(bytes[pos - 1]) {
+            pos -= 1;
+        } else {
+            return None;
+        }
+    }
+    let mut id_start = pos;
+    while id_start > 0 && is_ident_byte(bytes[id_start - 1]) {
+        id_start -= 1;
+    }
+    let mut id_end = pos + 1;
+    while id_end < bytes.len() && is_ident_byte(bytes[id_end]) {
+        id_end += 1;
+    }
+    if &line[id_start..id_end] != macro_name {
+        return None;
+    }
+    parse_paren_call_args(line, id_end).map(|(args, _)| args)
+}
+
+fn parse_paren_call_args(text: &str, after_name: usize) -> Option<(Vec<String>, usize)> {
+    let bytes = text.as_bytes();
+    let mut i = after_name;
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    if i >= bytes.len() || bytes[i] != b'(' {
+        return None;
+    }
+    i += 1;
+    let mut args = Vec::new();
+    let mut cur_start = i;
+    let mut depth = 1usize;
+    let mut in_quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = in_quote {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                in_quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' | b'\'' => in_quote = Some(b),
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    let arg = text[cur_start..i].trim();
+                    if !arg.is_empty() || !args.is_empty() {
+                        args.push(arg.to_owned());
+                    }
+                    return Some((args, i + 1));
+                }
+            }
+            b',' if depth == 1 => {
+                args.push(text[cur_start..i].trim().to_owned());
+                cur_start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn substitute_macro_body(m: &MacroInfo, args: &[String]) -> String {
+    if !m.is_function || m.params.is_empty() {
+        return m.body.clone();
+    }
+    let mut map: HashMap<&str, String> = HashMap::new();
+    let fixed_count = if m.variadic {
+        m.params.len().saturating_sub(1)
+    } else {
+        m.params.len()
+    };
+    for (idx, param) in m.params.iter().take(fixed_count).enumerate() {
+        map.insert(param.as_str(), args.get(idx).cloned().unwrap_or_default());
+    }
+    if m.variadic {
+        let rest = if args.len() > fixed_count {
+            args[fixed_count..].join(", ")
+        } else {
+            String::new()
+        };
+        if let Some(last_param) = m.params.last() {
+            map.insert(last_param.as_str(), rest.clone());
+        }
+        map.insert("__VA_ARGS__", rest);
+    }
+
+    let body = &m.body;
+    let bytes = body.as_bytes();
+    let mut out = String::with_capacity(body.len());
+    let mut i = 0usize;
+    let mut in_quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = in_quote {
+            out.push(b as char);
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 1;
+                out.push(bytes[i] as char);
+            } else if b == q {
+                in_quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' || b == b'\'' {
+            in_quote = Some(b);
+            out.push(b as char);
+            i += 1;
+            continue;
+        }
+        // Handle `##` token paste operator
+        if b == b'#' && i + 1 < bytes.len() && bytes[i + 1] == b'#' {
+            // Trim trailing spaces immediately before `##`, and skip spaces after `##`.
+            while out.ends_with(' ') || out.ends_with('\t') {
+                out.pop();
+            }
+            i += 2;
+            while i < bytes.len() && (bytes[i] == b' ' || bytes[i] == b'\t') {
+                i += 1;
+            }
+            continue;
+        }
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            i += 1;
+            while i < bytes.len() && is_ident_byte(bytes[i]) {
+                i += 1;
+            }
+            let ident = &body[start..i];
+            if let Some(val) = map.get(ident) {
+                // Handle `, ##arguments` elision when variadic arg is empty
+                if val.is_empty() && out.trim_end().ends_with(',') {
+                    while out.ends_with(' ') || out.ends_with('\t') {
+                        out.pop();
+                    }
+                    if out.ends_with(',') {
+                        out.pop();
+                    }
+                } else {
+                    out.push_str(val);
+                }
+            } else {
+                out.push_str(ident);
+            }
+        } else {
+            let ch = body[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out.trim().to_owned()
 }
 
 #[cfg(test)]

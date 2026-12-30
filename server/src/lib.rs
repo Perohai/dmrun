@@ -89,6 +89,7 @@ mod compat;
 mod compiled_cache;
 mod coverage;
 mod database;
+mod debugger;
 mod gags;
 pub mod flight_recorder;
 mod gc;

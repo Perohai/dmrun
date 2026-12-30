@@ -83,13 +83,14 @@ fn mcp_initialize_list_and_semantic_atelier_engine_tools_work_end_to_end() {
 
     // 2. tools/list
     let tools = responses[1]["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 18);
+    assert_eq!(tools.len(), 19);
     for expected in [
         "dm_workspace_info",
         "dm_diagnostics",
         "dm_type_info",
         "dm_symbol_search",
         "dm_inspect_position",
+        "dm_signal_graph",
         "dm_references",
         "dm_rename",
         "dm_engine_source",

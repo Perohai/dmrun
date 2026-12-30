@@ -21,5 +21,5 @@ When a local/dev DMRun server is running (`url` defaults to `http://127.0.0.1:83
 - Review `report.procs_reloaded`, `report.assets_reloaded`, `report.warnings`, `report.errors`, and `report.needs_reboot`.
 
 ## 4. Headless Boot & Artifact Inspection
-- Run `dm_run_headless(dme?, ticks: 20, lenient: true, defines?)` to compile and execute a DM project headlessly.
+- Run `dm_run_headless(dme?, ticks: 20, lenient: false, defines?)` to compile and execute a DM project headlessly with strict error reporting (`clean_boot` + deduplicated `runtime_errors`).
 - Inspect `.dmreplay` round recordings or `.dmsnap` snapshots: `dm_inspect_artifact(kind: "replay" | "snapshot", path)`.

@@ -23,6 +23,7 @@ use dm::Severity;
 use serde_json::{json, Value};
 
 use crate::engine_source::{discover_engine_source_root, EngineSourceIndex};
+use crate::features::ReferenceFilter;
 use crate::rpc::{read_message, write_message};
 use crate::workspace::{
     detects_ss13_cbt, discover_dme, format_constant, format_proc_signature, format_var_detail,
@@ -353,7 +354,7 @@ impl McpServer {
                 "name": "dmrun-mcp",
                 "version": env!("CARGO_PKG_VERSION")
             },
-            "instructions": "Unified DMRun toolchain server for DreamMaker / SS13 codebases. Semantic tools auto-refresh on file edits and return 1-based file:line locations with source previews: dm_workspace_info, dm_diagnostics, dm_type_info (supports filter & proc_overrides), dm_symbol_search, dm_inspect_position, dm_references, dm_rename, and dm_engine_source. Asset tools support lossless edits and multimodal PNG previews: dm_dmm_lint, dm_dmm_inspect (returns minimap PNG), dm_dmm_patch, dm_dmi_inspect (supports action='render' PNG), and dm_gags_inspect (supports action='render' PNG). Runtime & live game-engine tools: dm_run_headless, dm_hot_reload, dm_live_world (live VV/spawn/pause/step/snapshot/CPU profiler/lag incidents), dm_inspect_artifact, and dm_debug_session (DAP)."
+            "instructions": "Unified DMRun toolchain server for DreamMaker / SS13 codebases. Semantic tools auto-refresh on file edits, preserve active preprocessor defines (e.g. UNIT_TESTS) across calls, and return 1-based file:line locations with source previews: dm_workspace_info, dm_diagnostics (compile, semantic body checks, DreamChecker contracts, and DMI validation), dm_type_info (filter, file_prefix, proc_overrides), dm_symbol_search (exact/prefix-ranked), dm_inspect_position (with TYPE_PROC_REF, ..(), AddComponent named args, dotted macros, and call-site macro expansion), dm_references (type-scoped), dm_rename (type-scoped dry-run/apply), dm_signal_graph (DCS signal emitters/listeners, Component/Element attachments, and TGUI DM<->TSX mapping), and dm_engine_source. Asset tools support lossless edits and multimodal PNG previews: dm_dmm_lint, dm_dmm_inspect (minimap PNG), dm_dmm_patch, dm_dmi_inspect (render PNG), and dm_gags_inspect (supports type_path, reference layers, and render PNG). Runtime & live debugging tools: dm_run_headless (strict lenient=false by default), dm_hot_reload, dm_live_world, dm_inspect_artifact, and dm_debug_session (real VM pause, line breakpoints, stepping, multi-frame stack, expandable variables, and live frame evaluation)."
         }))
     }
 
@@ -457,6 +458,7 @@ impl McpServer {
             "dm_inspect_position" => self.tool_inspect_position(&args).map(ToolOutput::json),
             "dm_references" => self.tool_references(&args).map(ToolOutput::json),
             "dm_rename" => self.tool_rename(&args).map(ToolOutput::json),
+            "dm_signal_graph" => self.tool_signal_graph(&args).map(ToolOutput::json),
             "dm_engine_source" => self.tool_engine_source(&args).map(ToolOutput::json),
             "dm_dmm_lint" => self.tool_dmm_lint(&args).map(ToolOutput::json),
             "dm_dmm_inspect" => self.tool_dmm_inspect(&args),
@@ -556,8 +558,20 @@ impl McpServer {
             bail!("DME file not found: {}", dme_path.display());
         }
 
+        let explicit_defines = args.get("defines").and_then(Value::as_array);
+        // When a caller omits `defines` on a follow-up semantic query for the same `.dme`
+        // (e.g. after calling `dm_workspace_info(defines: ["UNIT_TESTS"])`), preserve the
+        // active cached defines instead of silently dropping back to defaults!
+        if explicit_defines.is_none() && args.get("auto_detect_defines").is_none() {
+            if let Some(ref cached) = self.workspace_cache {
+                if cached.dme_path == dme_path {
+                    return Ok((dme_path, cached.defines.clone()));
+                }
+            }
+        }
+
         let mut defines = self.config.defines.clone();
-        if let Some(arr) = args.get("defines").and_then(Value::as_array) {
+        if let Some(arr) = explicit_defines {
             for item in arr {
                 if let Some(spec) = item.as_str() {
                     let parsed = parse_define_arg(spec);
@@ -658,9 +672,9 @@ impl McpServer {
             .get("refresh")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        let (_, defines) = self.resolve_dme_and_defines(args)?;
         let index = self.ensure_index(args, refresh)?;
-        let defines_list: Vec<String> = defines
+        let defines_list: Vec<String> = index
+            .active_defines
             .iter()
             .map(|(k, v)| {
                 if v.is_empty() || v == "1" {
@@ -686,6 +700,10 @@ impl McpServer {
             .unwrap_or(false);
         let include_dmi = args
             .get("include_dmi_validation")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let include_semantic = args
+            .get("include_semantic_checks")
             .and_then(Value::as_bool)
             .unwrap_or(true);
         let source_filter = args
@@ -759,6 +777,38 @@ impl McpServer {
             }
         }
 
+        let mut semantic_errors = 0usize;
+        let mut semantic_warnings = 0usize;
+        if include_semantic && (source_filter == "all" || source_filter == "dmrun-check") {
+            for diag in index.semantic_diagnostics(file_filter.as_deref()) {
+                let sev = diag.severity.as_str();
+                match diag.severity {
+                    crate::checker::CheckSeverity::Error => semantic_errors += 1,
+                    crate::checker::CheckSeverity::Warning => semantic_warnings += 1,
+                }
+                if severity_filter != "all" && sev != severity_filter {
+                    continue;
+                }
+                if items.len() < limit {
+                    let rel = diag
+                        .file
+                        .strip_prefix(&index.env_dir)
+                        .unwrap_or(&diag.file)
+                        .to_string_lossy()
+                        .replace('\\', "/");
+                    items.push(json!({
+                        "source": "dmrun-check",
+                        "code": diag.code,
+                        "file": rel,
+                        "line": diag.line,
+                        "column": diag.column,
+                        "severity": sev,
+                        "message": diag.message,
+                    }));
+                }
+            }
+        }
+
         let mut dmi_issues = 0usize;
         let mut dmi_errors = 0usize;
         let mut dmi_warnings = 0usize;
@@ -819,8 +869,10 @@ impl McpServer {
             "source_filter": source_filter,
             "compile_errors": compile_errors,
             "compile_warnings": compile_warnings,
-            "total_errors": compile_errors + dmi_errors,
-            "total_warnings": compile_warnings + dmi_warnings,
+            "semantic_errors": semantic_errors,
+            "semantic_warnings": semantic_warnings,
+            "total_errors": compile_errors + semantic_errors + dmi_errors,
+            "total_warnings": compile_warnings + semantic_warnings + dmi_warnings,
             "dmi_validation_issues": dmi_issues,
             "returned": items.len(),
             "diagnostics": items,
@@ -840,6 +892,11 @@ impl McpServer {
             .get("filter")
             .and_then(Value::as_str)
             .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+        let file_prefix = args
+            .get("file_prefix")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().replace('\\', "/").to_ascii_lowercase())
             .filter(|s| !s.is_empty());
         let proc_overrides_target = args
             .get("proc_overrides")
@@ -932,16 +989,44 @@ impl McpServer {
                         tvar.value.location.line
                     )
                 });
-                vars.insert(
-                    vname.clone(),
-                    json!({
-                        "name": vname,
-                        "owner": owner,
-                        "detail": format_var_detail(vname, tvar),
-                        "default": val,
-                        "location": loc,
-                    }),
-                );
+                let declared_loc = tvar
+                    .declaration
+                    .as_ref()
+                    .filter(|d| d.location != tvar.value.location && !d.location.is_builtins())
+                    .and_then(|d| {
+                        index.location_path(d.location).map(|p| {
+                            format!(
+                                "{}:{}",
+                                p.strip_prefix(&index.env_dir)
+                                    .unwrap_or(p)
+                                    .to_string_lossy()
+                                    .replace('\\', "/"),
+                                d.location.line
+                            )
+                        })
+                    });
+                if let Some(ref fp) = file_prefix {
+                    let matches_file = loc
+                        .as_deref()
+                        .is_some_and(|l| l.to_ascii_lowercase().contains(fp))
+                        || declared_loc
+                            .as_deref()
+                            .is_some_and(|l| l.to_ascii_lowercase().contains(fp));
+                    if !matches_file {
+                        continue;
+                    }
+                }
+                let mut var_obj = json!({
+                    "name": vname,
+                    "owner": owner,
+                    "detail": format_var_detail(vname, tvar),
+                    "default": val,
+                    "location": loc,
+                });
+                if let Some(dl) = declared_loc {
+                    var_obj["declared_at"] = json!(dl);
+                }
+                vars.insert(vname.clone(), var_obj);
             }
             for (pname, tproc) in &node.procs {
                 if procs.contains_key(pname) {
@@ -981,6 +1066,14 @@ impl McpServer {
                     })
                 };
                 let loc = first_val.and_then(fmt_loc);
+                if let Some(ref fp) = file_prefix {
+                    let any_match = tproc.value.iter().any(|pv| {
+                        fmt_loc(pv).is_some_and(|l| l.to_ascii_lowercase().contains(fp))
+                    });
+                    if !any_match {
+                        continue;
+                    }
+                }
                 let mut entry = json!({
                     "name": pname,
                     "owner": owner,
@@ -1045,16 +1138,23 @@ impl McpServer {
             found
         });
 
-        let location = index.location_path(ty.location).map(|p| {
-            format!(
-                "{}:{}",
-                p.strip_prefix(&index.env_dir)
-                    .unwrap_or(p)
-                    .to_string_lossy()
-                    .replace('\\', "/"),
-                ty.location.line
-            )
-        });
+        let canonical_loc = index.canonical_type_location(ty);
+        let fmt_type_loc = |loc: dm::Location| {
+            index.location_path(loc).map(|p| {
+                format!(
+                    "{}:{}",
+                    p.strip_prefix(&index.env_dir)
+                        .unwrap_or(p)
+                        .to_string_lossy()
+                        .replace('\\', "/"),
+                    loc.line
+                )
+            })
+        };
+        let location = fmt_type_loc(canonical_loc);
+        let first_seen_location = (canonical_loc != ty.location)
+            .then(|| fmt_type_loc(ty.location))
+            .flatten();
 
         let icon_info = index.resolve_type_icon_info(ty).map(|(p, state)| {
             json!({
@@ -1086,6 +1186,9 @@ impl McpServer {
             "procs": procs_vec,
             "truncated": subtypes.len() < total_subtypes || vars_vec.len() < total_vars || procs_vec.len() < total_procs,
         });
+        if let Some(fsl) = first_seen_location {
+            resp["first_seen_location"] = json!(fsl);
+        }
         if let Some(overrides) = proc_overrides {
             resp["proc_overrides_query"] = json!(proc_overrides_target);
             resp["proc_overrides_count"] = json!(overrides.len());
@@ -1118,6 +1221,11 @@ impl McpServer {
                 }
             })
             .filter(|s| s.len() > 1);
+        let file_prefix = args
+            .get("file_prefix")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().replace('\\', "/").to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
         let limit = args
             .get("limit")
             .and_then(Value::as_u64)
@@ -1125,7 +1233,8 @@ impl McpServer {
             .clamp(1, 300) as usize;
 
         let index = self.ensure_index(args, false)?;
-        let mut results: Vec<Value> = Vec::new();
+        let mut ranked: Vec<(u8, usize, Value)> = Vec::new();
+        let mut total_matches = 0usize;
 
         for sym in &index.all_symbols {
             let kind_str = match sym.kind {
@@ -1144,37 +1253,69 @@ impl McpServer {
                     continue;
                 }
             }
-            if !query.is_empty()
-                && !sym.name.to_ascii_lowercase().contains(&query)
-                && !sym.container.to_ascii_lowercase().contains(&query)
-            {
-                continue;
-            }
             let rel = sym
                 .path
                 .strip_prefix(&index.env_dir)
                 .unwrap_or(&sym.path)
                 .to_string_lossy()
                 .replace('\\', "/");
-            results.push(json!({
-                "name": sym.name,
-                "kind": kind_str,
-                "container": sym.container,
-                "detail": sym.detail,
-                "file": rel,
-                "line": sym.start_line + 1,
-                "column": sym.start_col + 1,
-            }));
-            if results.len() >= limit {
-                break;
+            if let Some(ref fp) = file_prefix {
+                let rel_lc = rel.to_ascii_lowercase();
+                if !rel_lc.starts_with(fp) && !rel_lc.contains(fp) {
+                    continue;
+                }
+            }
+            let rank: u8 = if query.is_empty() {
+                3
+            } else {
+                let name_low = sym.name.to_ascii_lowercase();
+                let leaf_low = name_low.rsplit('/').next().unwrap_or(&name_low);
+                if name_low == query || leaf_low == query {
+                    0 // Exact match
+                } else if name_low.starts_with(&query) || leaf_low.starts_with(&query) {
+                    1 // Prefix match
+                } else if name_low.contains(&format!("_{query}"))
+                    || name_low.contains(&format!("/{query}"))
+                {
+                    2 // Word/segment boundary match
+                } else if name_low.contains(&query) {
+                    3 // Substring match on symbol name
+                } else if sym.container.to_ascii_lowercase().contains(&query) {
+                    4 // Substring match on container
+                } else {
+                    continue;
+                }
+            };
+            total_matches += 1;
+            // Keep a generous working pool so top-ranked exact/prefix hits are never crowded out.
+            if ranked.len() < limit * 8 || rank <= 1 {
+                ranked.push((
+                    rank,
+                    sym.name.len(),
+                    json!({
+                        "name": sym.name,
+                        "kind": kind_str,
+                        "container": sym.container,
+                        "detail": sym.detail,
+                        "file": rel,
+                        "line": sym.start_line + 1,
+                        "column": sym.start_col + 1,
+                    }),
+                ));
             }
         }
+
+        ranked.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        let results: Vec<Value> = ranked.into_iter().take(limit).map(|(_, _, v)| v).collect();
 
         Ok(json!({
             "query": query,
             "kind": kind_filter,
             "type_prefix": type_prefix,
+            "file_prefix": file_prefix,
+            "total": total_matches,
             "count": results.len(),
+            "truncated": results.len() < total_matches,
             "symbols": results,
         }))
     }
@@ -1279,15 +1420,32 @@ impl McpServer {
             .and_then(Value::as_u64)
             .unwrap_or(100)
             .clamp(1, 500) as usize;
+        let filter = ReferenceFilter {
+            type_prefix: args
+                .get("type_prefix")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            file_prefix: args
+                .get("file_prefix")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            calls_only: args
+                .get("calls_only")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            strict_for_rename: false,
+        };
 
         let index = self.ensure_index(args, false)?;
         let full_path = resolve_input_file_for_index(index, raw_file);
         let col1 = resolve_target_column(&full_path, line1, raw_col1, symbol_hint);
-        let refs_val = index.references(
+        let (resolved_symbol, refs_val) = index.references_filtered(
             &full_path,
             line1.saturating_sub(1) as u32,
             col1.saturating_sub(1) as u32,
             include_decl,
+            &filter,
+            500,
             &HashMap::new(),
         );
         let total = refs_val.as_array().map(|a| a.len()).unwrap_or(0);
@@ -1295,10 +1453,56 @@ impl McpServer {
         let refs = normalize_lsp_locations(index, &refs_val, limit, &mut line_cache);
         Ok(json!({
             "resolved_column": col1,
+            "resolved_symbol": resolved_symbol,
             "total": total,
             "returned": refs.len(),
             "references": refs,
         }))
+    }
+
+    fn tool_signal_graph(&mut self, args: &Value) -> Result<Value> {
+        let action = args
+            .get("action")
+            .and_then(Value::as_str)
+            .unwrap_or("signal");
+        let limit = args
+            .get("limit")
+            .and_then(Value::as_u64)
+            .unwrap_or(60)
+            .clamp(1, 300) as usize;
+        let file_prefix = args.get("file_prefix").and_then(Value::as_str);
+        let index = self.ensure_index(args, false)?;
+        match action {
+            "signal" => {
+                let signal = args
+                    .get("signal")
+                    .or_else(|| args.get("query"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| anyhow!("action='signal' requires 'signal' (e.g. 'COMSIG_ATOM_EXAMINE')"))?;
+                Ok(index.signal_graph(signal, file_prefix, limit))
+            }
+            "type" | "component" => {
+                let tp = args
+                    .get("type_path")
+                    .or_else(|| args.get("query"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| anyhow!("action='type' requires 'type_path' (e.g. '/datum/component/radioactive_emitter' or '/obj/machinery/reactor')"))?;
+                Ok(index.component_graph(tp, limit))
+            }
+            "tgui" => {
+                let q = args
+                    .get("type_path")
+                    .or_else(|| args.get("interface"))
+                    .or_else(|| args.get("query"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| anyhow!("action='tgui' requires 'type_path' or 'interface' (e.g. '/obj/machinery/power/apc' or 'Apc')"))?;
+                Ok(index.tgui_map(q, limit))
+            }
+            other => bail!("unsupported dm_signal_graph action '{other}' (expected signal, type, or tgui)"),
+        }
     }
 
     fn tool_rename(&mut self, args: &Value) -> Result<Value> {
@@ -1340,7 +1544,19 @@ impl McpServer {
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_owned();
-            let ws_edit = index.rename(&full_path, line0, col0, new_name, &overlays);
+            let rename_filter = ReferenceFilter {
+                type_prefix: args
+                    .get("type_prefix")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                file_prefix: args
+                    .get("file_prefix")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                calls_only: false,
+                strict_for_rename: true,
+            };
+            let ws_edit = index.rename_filtered(&full_path, line0, col0, new_name, &rename_filter, &overlays);
             let Some(changes) = ws_edit.get("changes").and_then(Value::as_object) else {
                 bail!("rename produced no workspace edits (verify '{new_name}' is a valid DM identifier)");
             };
@@ -1851,25 +2067,64 @@ impl McpServer {
                 )?))
             }
             "inspect" => {
-                let path = args
-                    .get("path")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| anyhow!("missing required 'path'"))?;
-                let qs = format!("path={}", url_encode(path));
-                Ok(ToolOutput::json(self.call_atelier(
+                let ws = self.resolve_workspace_root(args)?;
+                let mut resolved_meta: Option<(String, String, Option<String>, Vec<String>, Option<String>)> = None;
+                let path = if let Some(tp) = args.get("type_path").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
+                    let info = dmrun_atelier::resolve_gags_for_typepath(&ws, tp)
+                        .ok_or_else(|| anyhow!("could not resolve GAGS config for DM type_path '{tp}'"))?;
+                    let p = info.1.clone();
+                    resolved_meta = Some(info);
+                    p
+                } else {
+                    args.get("path")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| anyhow!("missing required 'path' or 'type_path'"))?
+                        .to_owned()
+                };
+                let qs = format!("path={}", url_encode(&path));
+                let mut data = self.call_atelier(
                     args,
                     "GET",
                     "/api/v1/atelier/gags/config",
                     &qs,
                     Value::Null,
-                )?))
+                )?;
+                if let (Some(map), Some((cfg_ty, _, icon_rel, def_colors, def_state))) =
+                    (data.as_object_mut(), resolved_meta)
+                {
+                    map.insert("resolved_config_type".to_owned(), json!(cfg_ty));
+                    if let Some(ic) = icon_rel {
+                        map.insert("resolved_icon_path".to_owned(), json!(ic));
+                    }
+                    if !def_colors.is_empty() {
+                        map.insert("default_colors".to_owned(), json!(def_colors));
+                    }
+                    if let Some(st) = def_state {
+                        map.insert("default_icon_state".to_owned(), json!(st));
+                    }
+                }
+                Ok(ToolOutput::json(data))
             }
             "render" => {
-                let path = args
-                    .get("path")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| anyhow!("missing required 'path'"))?;
-                let colors: Vec<String> = args
+                let ws = self.resolve_workspace_root(args)?;
+                let mut resolved_icon: Option<String> = None;
+                let mut resolved_colors: Vec<String> = Vec::new();
+                let mut resolved_state: Option<String> = None;
+                let path: String = if let Some(tp) = args.get("type_path").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
+                    let (_, json_rel, icon_rel, def_colors, def_state) =
+                        dmrun_atelier::resolve_gags_for_typepath(&ws, tp)
+                            .ok_or_else(|| anyhow!("could not resolve GAGS config for DM type_path '{tp}'"))?;
+                    resolved_icon = icon_rel;
+                    resolved_colors = def_colors;
+                    resolved_state = def_state;
+                    json_rel
+                } else {
+                    args.get("path")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| anyhow!("missing required 'path' or 'type_path'"))?
+                        .to_owned()
+                };
+                let mut colors: Vec<String> = args
                     .get("colors")
                     .and_then(Value::as_array)
                     .map(|arr| {
@@ -1878,6 +2133,9 @@ impl McpServer {
                             .collect()
                     })
                     .unwrap_or_default();
+                if colors.is_empty() && !resolved_colors.is_empty() {
+                    colors = resolved_colors;
+                }
 
                 // Inspect config metadata so we can prefer a state matching the filename stem
                 // and surface `available_states` + `color_slots` in the response.
@@ -1886,7 +2144,7 @@ impl McpServer {
                         args,
                         "GET",
                         "/api/v1/atelier/gags/config",
-                        &format!("path={}", url_encode(path)),
+                        &format!("path={}", url_encode(&path)),
                         Value::Null,
                     )
                     .ok();
@@ -1908,9 +2166,10 @@ impl McpServer {
                 let explicit_state = args
                     .get("icon_state")
                     .and_then(Value::as_str)
-                    .filter(|s| !s.trim().is_empty());
+                    .filter(|s| !s.trim().is_empty())
+                    .or(resolved_state.as_deref());
                 let inferred_state = if explicit_state.is_none() {
-                    let stem = Path::new(path)
+                    let stem = Path::new(&path)
                         .file_stem()
                         .and_then(|s| s.to_str())
                         .unwrap_or("");
@@ -1931,7 +2190,11 @@ impl McpServer {
                 if let Some(st) = explicit_state.or(inferred_state) {
                     body["icon_state"] = json!(st);
                 }
-                if let Some(ic) = args.get("icon_path").and_then(Value::as_str) {
+                if let Some(ic) = args
+                    .get("icon_path")
+                    .and_then(Value::as_str)
+                    .or(resolved_icon.as_deref())
+                {
                     body["icon_path"] = json!(ic);
                 }
                 let mut data = self.call_atelier(
@@ -2058,10 +2321,12 @@ impl McpServer {
         )?;
 
         let ticks = args.get("ticks").and_then(Value::as_u64).unwrap_or(20);
+        // Default to strict (`lenient: false`) so undefined procs and runtime typos fail loudly
+        // instead of silently returning `null`.
         let lenient = args
             .get("lenient")
             .and_then(Value::as_bool)
-            .unwrap_or(true);
+            .unwrap_or(false);
         let timeout_secs = args
             .get("timeout_secs")
             .and_then(Value::as_u64)
@@ -2131,25 +2396,43 @@ impl McpServer {
 
         let stdout = out_handle.join().unwrap_or_default();
         let stderr = err_handle.join().unwrap_or_default();
+        let mut seen_errs = std::collections::HashSet::new();
         let runtime_errors: Vec<String> = stdout
             .lines()
             .chain(stderr.lines())
-            .filter(|l| {
-                let low = l.to_ascii_lowercase();
-                low.contains("runtime error")
+            .filter_map(|l| {
+                let trimmed = l.trim();
+                let low = trimmed.to_ascii_lowercase();
+                let is_err = low.contains("runtime error")
+                    || low.contains("runtime in ")
                     || low.contains("error:")
                     || low.contains("panic")
-                    || low.contains("crash(")
+                    || low.contains("crash(");
+                if !is_err {
+                    return None;
+                }
+                // Deduplicate identical messages echoed to both `[world.log]` stdout and stderr.
+                let canonical = trimmed
+                    .strip_prefix("[world.log]")
+                    .unwrap_or(trimmed)
+                    .trim()
+                    .to_owned();
+                if seen_errs.insert(canonical.clone()) {
+                    Some(canonical)
+                } else {
+                    None
+                }
             })
             .take(50)
-            .map(str::to_owned)
             .collect();
 
         Ok(json!({
             "dme_path": dme_path.display().to_string(),
             "dmrun_bin": dmrun_bin.display().to_string(),
             "ticks": ticks,
+            "lenient": lenient,
             "exit_code": exit_code,
+            "clean_boot": exit_code == 0 && !timed_out && runtime_errors.is_empty(),
             "timed_out": timed_out,
             "elapsed_ms": started.elapsed().as_millis(),
             "runtime_error_count": runtime_errors.len(),
@@ -2478,8 +2761,9 @@ impl McpServer {
                     "program": dme_path.display().to_string(),
                     "dmrunBin": dmrun_bin.display().to_string(),
                     "defines": defines_strings,
-                    "lenient": args.get("lenient").and_then(Value::as_bool).unwrap_or(true),
+                    "lenient": args.get("lenient").and_then(Value::as_bool).unwrap_or(false),
                     "headless": args.get("headless").and_then(Value::as_bool).unwrap_or(true),
+                    "stopOnEntry": args.get("stop_on_entry").and_then(Value::as_bool).unwrap_or(false),
                 });
                 if let Some(ticks) = args.get("ticks").and_then(Value::as_u64) {
                     launch_args["ticks"] = json!(ticks);
@@ -2490,7 +2774,7 @@ impl McpServer {
                 let launch_resp =
                     session.request("launch", launch_args, Duration::from_secs(20))?;
 
-                // Optional initial source breakpoints: [{ file, lines: [12, 34] }]
+                // Optional initial source breakpoints: [{ file, lines: [12, 34] or [{ line, condition?, hitCondition?, logMessage? }] }]
                 // Automatically resolves workspace-relative file paths against the .dme directory!
                 let mut bp_results = Vec::new();
                 if let Some(bps) = args.get("breakpoints").and_then(Value::as_array) {
@@ -2502,7 +2786,15 @@ impl McpServer {
                                 .and_then(Value::as_array)
                                 .map(|arr| {
                                     arr.iter()
-                                        .filter_map(|v| v.as_u64().map(|l| json!({ "line": l })))
+                                        .filter_map(|v| {
+                                            if let Some(l) = v.as_u64() {
+                                                Some(json!({ "line": l }))
+                                            } else if v.is_object() {
+                                                Some(v.clone())
+                                            } else {
+                                                None
+                                            }
+                                        })
                                         .collect()
                                 })
                                 .unwrap_or_default();
@@ -2648,6 +2940,24 @@ impl McpServer {
                     .dap
                     .as_mut()
                     .ok_or_else(|| anyhow!("no active debug session"))?;
+                // If caller supplies an explicit `variables_reference` (e.g. expanding `src` or a list),
+                // query that child container directly.
+                if let Some(vref) = args
+                    .get("variables_reference")
+                    .or_else(|| args.get("variablesReference"))
+                    .and_then(Value::as_i64)
+                    .filter(|&r| r > 0)
+                {
+                    let vars = session.request(
+                        "variables",
+                        json!({ "variablesReference": vref }),
+                        Duration::from_secs(5),
+                    )?;
+                    return Ok(json!({
+                        "variables_reference": vref,
+                        "variables": vars.pointer("/body/variables").cloned().unwrap_or(json!([]))
+                    }));
+                }
                 let frame_id = args.get("frame_id").and_then(Value::as_i64).unwrap_or(1);
                 let scopes = session.request(
                     "scopes",
@@ -2670,6 +2980,7 @@ impl McpServer {
                             )?;
                             out.push(json!({
                                 "scope": name,
+                                "variablesReference": vref,
                                 "variables": vars.pointer("/body/variables").cloned().unwrap_or(json!([]))
                             }));
                         }
@@ -3343,10 +3654,12 @@ pub fn tool_definitions() -> Value {
                 "properties": {
                     "workspace": { "type": "string", "description": "Workspace directory or .dme path (defaults to cwd)." },
                     "dme": { "type": "string", "description": "Optional explicit .dme path." },
+                    "defines": { "type": "array", "items": { "type": "string" }, "description": "Optional preprocessor defines (e.g. ['CBT', 'UNIT_TESTS']); omits preserve active cached defines." },
                     "file": { "type": "string", "description": "Optional substring filter on relative file path." },
-                    "source": { "type": "string", "enum": ["all", "dmrun-lang", "dmrun-dmi"], "default": "all", "description": "Filter by diagnostic source: compiler ('dmrun-lang') or DMI check ('dmrun-dmi')." },
+                    "source": { "type": "string", "enum": ["all", "dmrun-lang", "dmrun-check", "dmrun-dmi"], "default": "all", "description": "Filter by diagnostic source: compiler ('dmrun-lang'), static semantic/DreamChecker ('dmrun-check'), or DMI check ('dmrun-dmi')." },
                     "severity": { "type": "string", "enum": ["all", "error", "warning", "info"], "default": "all" },
                     "include_dmi_validation": { "type": "boolean", "default": true },
+                    "include_semantic_checks": { "type": "boolean", "default": true, "description": "Run static proc-body & DreamChecker contract checks (undefined procs/typed members, arg counts, SIGNAL_HANDLER sleep, SHOULD_CALL_PARENT)." },
                     "refresh": { "type": "boolean", "default": false },
                     "limit": { "type": "integer", "default": 100 }
                 }
@@ -3364,8 +3677,10 @@ pub fn tool_definitions() -> Value {
                     "include_inherited": { "type": "boolean", "default": false, "description": "Include inherited vars and procs from parent types." },
                     "exclude_builtins": { "type": "boolean", "description": "Exclude built-in /datum & /atom stubs when inspecting user types (defaults to true when include_inherited=true)." },
                     "filter": { "type": "string", "description": "Optional case-insensitive substring filter on var/proc/subtype names." },
+                    "file_prefix": { "type": "string", "description": "Optional file path filter (e.g. 'modular_skyrat/') to inspect only vars/procs defined or overridden under that path." },
                     "proc_overrides": { "type": "string", "description": "Optional proc name (e.g. 'Initialize', 'attackby') to list all descendant types overriding it." },
                     "limit": { "type": "integer", "default": 100 },
+                    "defines": { "type": "array", "items": { "type": "string" } },
                     "refresh": { "type": "boolean", "default": false },
                     "workspace": { "type": "string" },
                     "dme": { "type": "string" }
@@ -3374,15 +3689,17 @@ pub fn tool_definitions() -> Value {
         }),
         json!({
             "name": "dm_symbol_search",
-            "description": "Search DreamMaker types, procs/verbs, vars, and #define macros across the entire indexed workspace with optional kind and type_prefix filters.",
+            "description": "Search DreamMaker types, procs/verbs, vars, and #define macros across the entire indexed workspace (ranked exact -> prefix -> boundary -> substring) with kind, type_prefix, and file_prefix filters.",
             "annotations": ro(),
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "query": { "type": "string", "description": "Case-insensitive substring query." },
+                    "query": { "type": "string", "description": "Case-insensitive query (exact and prefix matches rank first)." },
                     "kind": { "type": "string", "enum": ["all", "type", "proc", "var", "macro"], "default": "all" },
                     "type_prefix": { "type": "string", "description": "Optional DM type subtree prefix filter (e.g. '/obj/machinery')." },
+                    "file_prefix": { "type": "string", "description": "Optional relative file prefix/substring filter (e.g. 'modular_skyrat/')." },
                     "limit": { "type": "integer", "default": 60 },
+                    "defines": { "type": "array", "items": { "type": "string" } },
                     "refresh": { "type": "boolean", "default": false },
                     "workspace": { "type": "string" },
                     "dme": { "type": "string" }
@@ -3402,6 +3719,7 @@ pub fn tool_definitions() -> Value {
                     "column": { "type": "integer", "description": "Optional 1-based column number (omit or pass 'symbol' to auto-locate on the line)." },
                     "symbol": { "type": "string", "description": "Optional identifier name on 'line' to locate automatically without counting columns." },
                     "limit": { "type": "integer", "default": 30, "description": "Maximum number of implementations/overrides to return (1..200)." },
+                    "defines": { "type": "array", "items": { "type": "string" } },
                     "refresh": { "type": "boolean", "default": false },
                     "workspace": { "type": "string" },
                     "dme": { "type": "string" }
@@ -3410,7 +3728,7 @@ pub fn tool_definitions() -> Value {
         }),
         json!({
             "name": "dm_references",
-            "description": "Find all references across the workspace (including DM string interpolations `[var]`) to the symbol at a 1-based (file, line) position (specify 'symbol' name or 1-based 'column'), returning 1-based file:line locations with source line previews.",
+            "description": "Find type-scoped references across the workspace (tracking multiline strings & nested interpolations accurately) to the symbol at a 1-based (file, line) position, with optional type_prefix, file_prefix, and calls_only filters.",
             "annotations": ro(),
             "inputSchema": {
                 "type": "object",
@@ -3421,7 +3739,11 @@ pub fn tool_definitions() -> Value {
                     "column": { "type": "integer", "description": "Optional 1-based column number (omit or pass 'symbol' to auto-locate)." },
                     "symbol": { "type": "string", "description": "Optional identifier name on 'line' to locate automatically." },
                     "include_declaration": { "type": "boolean", "default": true },
+                    "type_prefix": { "type": "string", "description": "Optional DM type subtree prefix to further narrow member references (e.g. '/obj/machinery/power')." },
+                    "file_prefix": { "type": "string", "description": "Optional relative file prefix/substring filter." },
+                    "calls_only": { "type": "boolean", "default": false, "description": "For procs: return call sites & PROC_REF/TYPE_PROC_REF references only." },
                     "limit": { "type": "integer", "default": 100 },
+                    "defines": { "type": "array", "items": { "type": "string" } },
                     "refresh": { "type": "boolean", "default": false },
                     "workspace": { "type": "string" },
                     "dme": { "type": "string" }
@@ -3430,7 +3752,7 @@ pub fn tool_definitions() -> Value {
         }),
         json!({
             "name": "dm_rename",
-            "description": "Semantically rename a DreamMaker proc, var, macro, or type leaf across the workspace (including DM string interpolations `[var]`). Defaults to dry_run=true to preview affected files and lines; pass dry_run=false to apply atomically.",
+            "description": "Type-scoped semantic rename of a DreamMaker proc, var, local, macro, or type leaf across the workspace (skipping comments, multiline strings, unrelated types, and shadowing locals). Defaults to dry_run=true to preview affected files and lines; pass dry_run=false to apply atomically.",
             "annotations": write_local(),
             "inputSchema": {
                 "type": "object",
@@ -3441,7 +3763,29 @@ pub fn tool_definitions() -> Value {
                     "column": { "type": "integer", "description": "Optional 1-based column number (omit or pass 'symbol' to auto-locate)." },
                     "symbol": { "type": "string", "description": "Optional identifier name on 'line' to locate automatically." },
                     "new_name": { "type": "string", "description": "New valid DM identifier." },
+                    "type_prefix": { "type": "string", "description": "Optional DM type subtree filter to restrict rename scope." },
+                    "file_prefix": { "type": "string", "description": "Optional file path prefix filter to restrict rename scope." },
                     "dry_run": { "type": "boolean", "default": true, "description": "Preview edits without modifying files (default true)." },
+                    "defines": { "type": "array", "items": { "type": "string" } },
+                    "workspace": { "type": "string" },
+                    "dme": { "type": "string" }
+                }
+            }
+        }),
+        json!({
+            "name": "dm_signal_graph",
+            "description": "SS13 architecture navigator: (1) action='signal' splits a COMSIG_* signal into SEND_SIGNAL emitters (with args), RegisterSignal/connect_loc listeners (with resolved handler signatures), and UnregisterSignal calls; (2) action='type' maps AddComponent/AddElement attachments and validates named kwargs against Initialize/Attach; (3) action='tgui' maps DM ui_interact/ui_data/ui_act bidirectionally to tgui/packages/tgui/interfaces/*.tsx and cross-checks act() names.",
+            "annotations": ro(),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["signal", "type", "tgui"], "default": "signal" },
+                    "signal": { "type": "string", "description": "For action='signal': COMSIG_* macro name (e.g. 'COMSIG_ATOM_EXAMINE')." },
+                    "type_path": { "type": "string", "description": "For action='type' or 'tgui': DM type path (e.g. '/datum/component/radioactive_emitter', '/obj/machinery/power/apc')." },
+                    "interface": { "type": "string", "description": "For action='tgui': TGUI interface name (e.g. 'Apc')." },
+                    "file_prefix": { "type": "string", "description": "Optional file filter." },
+                    "limit": { "type": "integer", "default": 60 },
+                    "defines": { "type": "array", "items": { "type": "string" } },
                     "workspace": { "type": "string" },
                     "dme": { "type": "string" }
                 }
@@ -3551,13 +3895,14 @@ pub fn tool_definitions() -> Value {
         }),
         json!({
             "name": "dm_gags_inspect",
-            "description": "List, inspect, or visually render (action='render' -> PNG image block + layer trace) GAGS (Greyscale-As-A-Service) sprite coloring JSON configs.",
+            "description": "List, inspect, or visually render (action='render' -> PNG image block + layer trace) GAGS sprite coloring configs. Accepts either a workspace-relative JSON 'path' OR a DM 'type_path' (e.g. '/datum/greyscale_config/beret_badge' or '/obj/item/clothing/head/beret') with inherited icon_file and reference-layer compositing.",
             "annotations": ro(),
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "action": { "type": "string", "enum": ["list", "inspect", "render"], "default": "list" },
                     "path": { "type": "string", "description": "Workspace-relative GAGS JSON path (for inspect/render)." },
+                    "type_path": { "type": "string", "description": "Optional DM type path (either /datum/greyscale_config/... or an item type with greyscale_config) to auto-resolve JSON, inherited icon_file, and default colors." },
                     "icon_state": { "type": "string", "description": "Optional icon_state to render (for action='render')." },
                     "icon_path": { "type": "string", "description": "Optional explicit .dmi icon path override (for action='render')." },
                     "colors": { "type": "array", "items": { "type": "string" }, "description": "Hex palette colors for action='render', e.g. ['#cc2222', '#222222']." },
@@ -3572,7 +3917,7 @@ pub fn tool_definitions() -> Value {
         }),
         json!({
             "name": "dm_run_headless",
-            "description": "Compile and boot a DM world headlessly with `dmrun run --headless --ticks N` to verify initialization, run ticks, and capture runtime errors or stdout/stderr.",
+            "description": "Compile and boot a DM world headlessly with `dmrun run --headless --ticks N` to verify initialization, run ticks, and capture deduplicated runtime errors or stdout/stderr. Defaults to strict lenient=false.",
             "annotations": runtime_local(),
             "inputSchema": {
                 "type": "object",
@@ -3580,7 +3925,7 @@ pub fn tool_definitions() -> Value {
                     "workspace": { "type": "string" },
                     "dme": { "type": "string" },
                     "ticks": { "type": "integer", "default": 20 },
-                    "lenient": { "type": "boolean", "default": true },
+                    "lenient": { "type": "boolean", "default": false, "description": "When false (default), missing procs fail loudly instead of returning null." },
                     "defines": { "type": "array", "items": { "type": "string" } },
                     "timeout_secs": { "type": "integer", "default": 30 },
                     "extra_args": { "type": "array", "items": { "type": "string" } }
@@ -3666,7 +4011,7 @@ pub fn tool_definitions() -> Value {
         }),
         json!({
             "name": "dm_debug_session",
-            "description": "Interactive live DM debugger backed by `dmrun-dap`: start a debug session with source or function breakpoints, pause/continue/step, read call stack & `src`/`usr`/local variables, evaluate live DM expressions, and stop.",
+            "description": "Real synchronous interactive DM VM debugger backed by `dmrun-dap` + VM `DMRUN_DAP_ADDR`: pauses the VM on exact source line breakpoints, function breakpoints, conditional breakpoints, hit counts, or stop_on_entry; supports true next/in/out stepping, full multi-frame call stacks, recursively expandable live variables (locals, src, objects, lists, live globals via variables_reference), and live DM expression evaluation (with automatic macro expansion) in any paused frame.",
             "annotations": runtime_local(),
             "inputSchema": {
                 "type": "object",
@@ -3678,19 +4023,22 @@ pub fn tool_definitions() -> Value {
                     },
                     "workspace": { "type": "string" },
                     "dme": { "type": "string" },
+                    "defines": { "type": "array", "items": { "type": "string" } },
                     "headless": { "type": "boolean", "default": true },
-                    "lenient": { "type": "boolean", "default": true },
+                    "lenient": { "type": "boolean", "default": false },
+                    "stop_on_entry": { "type": "boolean", "default": false },
                     "ticks": { "type": "integer" },
                     "http_port": { "type": "integer" },
                     "file": { "type": "string", "description": "File path for set_breakpoints." },
-                    "lines": { "type": "array", "description": "Line numbers or breakpoint objects for set_breakpoints." },
+                    "lines": { "type": "array", "description": "Line numbers or breakpoint objects ({line, condition?, hitCondition?, logMessage?}) for set_breakpoints." },
                     "names": { "type": "array", "items": { "type": "string" }, "description": "Proc names for set_function_breakpoints." },
                     "breakpoints": { "type": "array", "description": "Initial [{file, lines}] for start." },
                     "function_breakpoints": { "type": "array", "items": { "type": "string" }, "description": "Initial function breakpoints for start." },
                     "mode": { "type": "string", "enum": ["next", "in", "out"], "default": "next" },
                     "frame_id": { "type": "integer", "default": 1 },
-                    "expression": { "type": "string", "description": "DM expression to evaluate when action='evaluate'." },
-                    "wait_ms": { "type": "integer", "default": 2000 }
+                    "variables_reference": { "type": "integer", "description": "Expand a nested object/list variablesReference returned by variables or evaluate." },
+                    "expression": { "type": "string", "description": "DM expression (macros auto-expanded) to evaluate live in frame_id when action='evaluate'." },
+                    "wait_ms": { "type": "integer", "default": 5000 }
                 }
             }
         }),

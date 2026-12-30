@@ -1961,6 +1961,9 @@ impl Vm {
             self.gc_retain(&v);
             f.arg_params = i + 1;
         }
+        if self.debugger.is_some() {
+            self.debug_on_proc_enter(ty, pname);
+        }
         let r = if self.profile.enabled || proc_stats_enabled() {
             self.measure_proc(ty, pname, |vm| vm.exec_block(&mut f, code))
         } else {

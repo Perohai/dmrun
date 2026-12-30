@@ -193,7 +193,8 @@ impl Vm {
             proc_stats: HashMap::default(),
             profile: Profile::default(),
             child_ns: 0,
-            vm_enabled: !crate::settings::env_var_os("DMRUN_VM").is_some_and(|v| v == "off" || v == "0"),
+            vm_enabled: !crate::settings::env_var_os("DMRUN_VM").is_some_and(|v| v == "off" || v == "0")
+                && crate::settings::env_var_os("DMRUN_DAP_ADDR").is_none(),
             user_proc_names: HashSet::default(),
             member_proc_names: HashSet::default(),
             builtin_method_names: HashSet::default(),
@@ -230,6 +231,7 @@ impl Vm {
             gc_verify_override: None,
             gc_verify_seq: 0,
             gc_last_clean: None,
+            debugger: crate::debugger::VmDebugger::connect_from_env(),
         };
         let n_types = tree.iter_types().map(|t| t.index().index() + 1).max().unwrap_or(0);
         vm.caches.children = vec![Vec::new(); n_types];

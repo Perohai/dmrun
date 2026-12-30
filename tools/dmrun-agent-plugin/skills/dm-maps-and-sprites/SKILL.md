@@ -27,4 +27,4 @@ Never edit `.dmm` coordinate grids or dictionary keys with raw text search/repla
 - Check states, 1/4/8 directions, frame counts, delays, and movement flags: `dm_dmi_inspect(action: "inspect", path)`.
 - **Visually render** a single sprite state or full sheet as a crisp upscaled PNG image: `dm_dmi_inspect(action: "render", path, state?, dir?, frame?, scale?)`.
 - Create a valid blank sprite sheet: `dm_dmi_inspect(action: "create", path, width, height, initial_state, dirs, frames)`.
-- List, inspect, or **visually render** GAGS greyscale layer configs with a hex palette: `dm_gags_inspect(action: "list" | "inspect" | "render", path?, colors?, icon_state?, dir?)`.
+- List, inspect, or **visually render** GAGS greyscale layer configs with a hex palette (supports passing a JSON `path` OR a DM `type_path` like `/obj/item/clothing/...` or `/datum/greyscale_config/...`, including modular `"reference"` layers): `dm_gags_inspect(action: "list" | "inspect" | "render", path?, type_path?, colors?, icon_state?, dir?)`.

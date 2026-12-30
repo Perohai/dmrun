@@ -247,6 +247,7 @@ impl EngineSourceIndex {
         }
 
         idx.index_builtin_types();
+        idx.index_special_forms_and_vars();
         idx
     }
 
@@ -437,19 +438,20 @@ impl EngineSourceIndex {
         let mappings: &[(&str, &str, &str)] = &[
             ("/world", "server/src/world/mod.rs", "pub struct "),
             ("/client", "server/src/natives/client.rs", "impl Vm"),
-            ("/atom", "server/src/appearance.rs", "pub struct "),
+            ("/atom", "server/src/appearance.rs", "pub const APPEARANCE_VARS"),
             ("/atom/movable", "server/src/natives/movement.rs", "impl Vm"),
             ("/mob", "server/src/natives/client.rs", "impl Vm"),
             ("/turf", "server/src/world/mod.rs", "pub struct "),
             ("/area", "server/src/world/mod.rs", "pub struct "),
             ("/datum", "server/src/interp/objects.rs", "impl Vm"),
             ("/image", "server/src/natives/appearance.rs", "fn native_image"),
-            ("/mutable_appearance", "server/src/appearance.rs", "pub struct "),
+            ("/mutable_appearance", "server/src/natives/appearance.rs", "fn native_image"),
             ("/icon", "server/src/icons.rs", "pub struct "),
             ("/matrix", "server/src/natives/matrix.rs", "fn native_matrix"),
             ("/vector", "server/src/natives/vector.rs", "fn native_vector"),
-            ("/regex", "server/src/natives/regex.rs", "impl Vm"),
+            ("/regex", "server/src/natives/regex.rs", "fn ext_regex"),
             ("/list", "server/src/natives/lists.rs", "impl Vm"),
+            ("/alist", "server/src/interp/eval.rs", "if name == \"alist\""),
             ("/savefile", "server/src/savefile.rs", "pub struct "),
             ("/sound", "server/src/natives/sound.rs", "fn native_sound"),
             ("/pixloc", "server/src/pixloc.rs", "pub struct "),
@@ -469,10 +471,77 @@ impl EngineSourceIndex {
         }
     }
 
+    fn index_special_forms_and_vars(&mut self) {
+        // Core DM special forms handled directly by the interpreter/bridge rather than dispatch_global.rs.
+        let special_procs: &[(&str, &str, &str)] = &[
+            ("call", "server/src/interp/bridge.rs", "pub(crate) fn dynamic_call("),
+            ("call_ext", "server/src/natives/rust_g.rs", "pub fn call_ext("),
+            ("arglist", "server/src/interp/eval.rs", "if name.as_str() == \"arglist\""),
+            ("locate", "server/src/natives/lists.rs", "pub fn locate("),
+            ("alist", "server/src/interp/eval.rs", "if name == \"alist\""),
+            ("new", "server/src/interp/objects.rs", "pub fn instantiate("),
+            ("del", "server/src/interp/objects.rs", "pub fn delete_obj("),
+            ("initial", "server/src/interp/eval.rs", "name == \"initial\""),
+        ];
+        for (name, rel, needle) in special_procs {
+            if self.global_procs.contains_key(*name) {
+                continue;
+            }
+            let full = normalize_path(&self.root.join(rel));
+            if let Some(lines) = self.files.get(&full) {
+                if let Some(line0) = lines.iter().position(|l| l.contains(needle)) {
+                    self.global_procs.insert(
+                        (*name).to_owned(),
+                        MatchArmHit {
+                            file: full,
+                            rel_path: (*rel).to_owned(),
+                            line0,
+                            delegated_fn: None,
+                            priority: 3,
+                        },
+                    );
+                }
+            }
+        }
+
+        // Built-in DM vars stored in dedicated tables/proxies rather than string match arms.
+        let special_vars: &[(&str, &str, &str)] = &[
+            ("vis_contents", "server/src/interp/vars.rs", "sym::VIS_CONTENTS"),
+            ("vis_locs", "server/src/interp/vars.rs", "sym::VIS_LOCS"),
+            ("appearance_flags", "server/src/appearance.rs", "sym::APPEARANCE_FLAGS"),
+            ("overlays", "server/src/appearance.rs", "sym::OVERLAYS"),
+            ("underlays", "server/src/appearance.rs", "sym::UNDERLAYS"),
+            ("filters", "server/src/appearance.rs", "sym::FILTERS"),
+            ("transform", "server/src/appearance.rs", "sym::TRANSFORM"),
+        ];
+        for (name, rel, needle) in special_vars {
+            if self.builtin_vars.contains_key(*name) {
+                continue;
+            }
+            let full = normalize_path(&self.root.join(rel));
+            if let Some(lines) = self.files.get(&full) {
+                if let Some(line0) = lines.iter().position(|l| l.contains(needle)) {
+                    self.builtin_vars.insert(
+                        (*name).to_owned(),
+                        MatchArmHit {
+                            file: full,
+                            rel_path: (*rel).to_owned(),
+                            line0,
+                            delegated_fn: None,
+                            priority: 3,
+                        },
+                    );
+                }
+            }
+        }
+    }
+
     fn insert_global(&mut self, name: String, hit: MatchArmHit) {
         match self.global_procs.get(&name) {
             Some(existing) if existing.priority > hit.priority => {}
-            Some(existing) if existing.priority == hit.priority && existing.delegated_fn.is_some() && hit.delegated_fn.is_none() => {}
+            Some(existing)
+                if existing.priority == hit.priority
+                    && (existing.delegated_fn.is_some() || hit.delegated_fn.is_none()) => {}
             _ => {
                 self.global_procs.insert(name, hit);
             }
@@ -482,6 +551,9 @@ impl EngineSourceIndex {
     fn insert_method(&mut self, key: (String, String), hit: MatchArmHit) {
         match self.type_methods.get(&key) {
             Some(existing) if existing.priority > hit.priority => {}
+            Some(existing)
+                if existing.priority == hit.priority
+                    && (existing.delegated_fn.is_some() || hit.delegated_fn.is_none()) => {}
             _ => {
                 self.type_methods.insert(key, hit);
             }
@@ -491,6 +563,9 @@ impl EngineSourceIndex {
     fn insert_rustg(&mut self, name: String, hit: MatchArmHit) {
         match self.rustg_funcs.get(&name) {
             Some(existing) if existing.priority > hit.priority => {}
+            Some(existing)
+                if existing.priority == hit.priority
+                    && (existing.delegated_fn.is_some() || hit.delegated_fn.is_none()) => {}
             _ => {
                 self.rustg_funcs.insert(name, hit);
             }
@@ -499,7 +574,7 @@ impl EngineSourceIndex {
 
     fn insert_var(&mut self, name: String, hit: MatchArmHit) {
         match self.builtin_vars.get(&name) {
-            Some(existing) if existing.priority > hit.priority => {}
+            Some(existing) if existing.priority >= hit.priority => {}
             _ => {
                 self.builtin_vars.insert(name, hit);
             }
@@ -573,10 +648,10 @@ impl EngineSourceIndex {
     }
 
     fn materialize_arm(&self, arm: &MatchArmHit, label: &str) -> EngineSourceHit {
-        // Automatically unwrap single-line delegation like `"animate" => self.native_animate(f, args)`,
-        // but avoid jumping to generic argument-parsing helpers like `parse_spatial_args`.
+        // Automatically unwrap thin single-call delegations like `"animate" => self.native_animate(f, args)`,
+        // while keeping multi-statement inline match arms anchored at their real arm implementation.
         if let Some(ref fn_name) = arm.delegated_fn {
-            if !fn_name.starts_with("parse_") {
+            if !is_generic_helper_fn(fn_name) {
                 if let Some(fdef) = self.fn_defs.get(fn_name) {
                     return self.materialize_fn(fdef, label);
                 }
@@ -735,11 +810,53 @@ fn extract_quoted_strings(s: &str) -> Vec<String> {
     out
 }
 
+fn is_generic_helper_fn(name: &str) -> bool {
+    name.starts_with("parse_")
+        || matches!(
+            name,
+            "flat"
+                | "to_text"
+                | "arg"
+                | "num"
+                | "obj"
+                | "obj_mut"
+                | "kind"
+                | "err"
+                | "value"
+                | "root_pos_args"
+                | "root_args"
+                | "root_val"
+                | "root_slice"
+                | "overload"
+                | "icon_mut"
+                | "icon_ref"
+                | "icon_src_of"
+                | "bad_icon_operation"
+                | "color_matrix_args"
+                | "snapshot_file_icons"
+                | "start_rustg_job"
+                | "start_rustg_job_with_output"
+                | "resolve_standby_write"
+                | "regex_id"
+                | "intern"
+                | "find_type"
+                | "is_subtype"
+                | "get_var"
+                | "set_var"
+        )
+}
+
 fn extract_delegated_fn(rhs: &str) -> Option<String> {
     // Match patterns like `self.native_animate(`, `return self.world_export(`, `Ok(self.native_rgb(`,
-    // `rustg_ext::something(`, `crate::icons::...`. Skip GC rooting/arg helper calls so re-entrant
-    // arms like `{ let roots = self.root_pos_args(a); self.native_animate_pos(f, a) }` unwrap cleanly.
-    for marker in ["self.", "rustg_ext::", "dmrun_media::"] {
+    // `rustg_ext::something(`, `crate::icons::...`, `dmrun_media::...`, `self.ext_...(`.
+    for marker in [
+        "self.",
+        "rustg_ext::",
+        "dmrun_media::",
+        "crate::icons::",
+        "gags::",
+        "super::",
+    ] {
         let mut cursor = rhs;
         while let Some(pos) = cursor.find(marker) {
             let rest = &cursor[pos + marker.len()..];
@@ -748,39 +865,51 @@ fn extract_delegated_fn(rhs: &str) -> Option<String> {
                 .unwrap_or(rest.len());
             if end > 0 && rest[end..].starts_with('(') {
                 let name = &rest[..end];
-                if !matches!(
-                    name,
-                    "flat"
-                        | "to_text"
-                        | "arg"
-                        | "num"
-                        | "obj"
-                        | "kind"
-                        | "err"
-                        | "value"
-                        | "root_pos_args"
-                        | "root_args"
-                        | "root_val"
-                        | "root_slice"
-                        | "overload"
-                ) {
+                if !is_generic_helper_fn(name) {
                     return Some(name.to_owned());
                 }
             }
             cursor = &rest[end..];
         }
     }
+    // Also unwrap thin 1-line module-free helper calls like `Value::str(&hash(...))` or `Ok(mat_turn(...))`
+    // when the whole RHS is a single-line call expression wrapping a known engine fn.
+    let clean = rhs.trim().trim_end_matches(',');
+    if !clean.starts_with('{') && !clean.contains(';') {
+        for candidate_prefix in ["Ok(Value::str(&", "Value::str(&", "Ok(self.", "Ok("] {
+            if let Some(after) = clean.strip_prefix(candidate_prefix) {
+                let end = after
+                    .find(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                    .unwrap_or(after.len());
+                if end > 0 && after[end..].starts_with('(') {
+                    let name = &after[..end];
+                    if !is_generic_helper_fn(name)
+                        && name.chars().next().is_some_and(|c| c.is_ascii_lowercase())
+                    {
+                        return Some(name.to_owned());
+                    }
+                }
+            }
+        }
+    }
     None
 }
 
 fn extract_arm_delegated_fn(rhs: &str, lines: &[String], line_idx: usize) -> Option<String> {
-    if let Some(name) = extract_delegated_fn(rhs) {
-        return Some(name);
-    }
+    // Direct single-expression arm (e.g. `"animate" => self.native_animate(f, a),`).
     if !rhs.starts_with('{') {
-        return None;
+        return extract_delegated_fn(rhs);
     }
+    // Only unwrap a `{ ... }` block if it is a tiny thin wrapper (at most 6 lines) whose sole
+    // purpose is rooting args and forwarding to a single `native_*` / `ext_*` / `global_*` / `world_*` fn.
+    // Multi-statement inline implementations (like `/icon/Blend`, `rust_g::iconforge_gags`, `regex`)
+    // MUST stay anchored at their match arm rather than jumping to an unrelated helper!
     let mut depth: i32 = 0;
+    let mut body_lines: Vec<&str> = Vec::new();
+    let after_brace = rhs.trim_start_matches('{').trim();
+    if !after_brace.is_empty() && after_brace != "}" {
+        body_lines.push(after_brace);
+    }
     for ch in rhs.chars() {
         if ch == '{' {
             depth += 1;
@@ -788,13 +917,16 @@ fn extract_arm_delegated_fn(rhs: &str, lines: &[String], line_idx: usize) -> Opt
             depth -= 1;
         }
     }
-    let limit = lines.len().min(line_idx + 16);
+    let limit = lines.len().min(line_idx + 8);
+    let mut closed = depth <= 0;
     for line in &lines[(line_idx + 1)..limit] {
         if depth <= 0 {
+            closed = true;
             break;
         }
-        if let Some(name) = extract_delegated_fn(line) {
-            return Some(name);
+        let t = line.trim();
+        if !t.is_empty() && !t.starts_with("//") && t != "}" && t != "}," {
+            body_lines.push(t);
         }
         for ch in line.chars() {
             if ch == '{' {
@@ -803,8 +935,41 @@ fn extract_arm_delegated_fn(rhs: &str, lines: &[String], line_idx: usize) -> Opt
                 depth -= 1;
             }
         }
+        if depth <= 0 {
+            closed = true;
+            break;
+        }
     }
-    None
+    if !closed || body_lines.len() > 5 {
+        return None;
+    }
+    // Only treat as thin wrapper if all non-final statements are `let roots = ...` / `drop(roots)` / simple forwarding.
+    let mut delegated = None;
+    for bl in &body_lines {
+        if bl.starts_with("let roots")
+            || bl.starts_with("let _roots")
+            || bl.starts_with("drop(roots")
+            || bl.starts_with("drop(_roots")
+            || *bl == "res"
+        {
+            continue;
+        }
+        if let Some(fn_name) = extract_delegated_fn(bl) {
+            let is_dispatcher = fn_name.starts_with("native_")
+                || fn_name.starts_with("ext_")
+                || fn_name.starts_with("global_")
+                || fn_name.starts_with("world_")
+                || fn_name.starts_with("client_")
+                || fn_name.starts_with("mat_");
+            if is_dispatcher && delegated.is_none() {
+                delegated = Some(fn_name);
+                continue;
+            }
+        }
+        // Any other inline logic means this block IS the implementation.
+        return None;
+    }
+    delegated
 }
 
 fn infer_method_type(rel: &str, lhs: &str, lines: &[String], line_idx: usize) -> Option<String> {
@@ -920,4 +1085,75 @@ fn is_known_engine_var(name: &str) -> bool {
             | "mob"
             | "client"
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn indexes_icon_methods_rustg_special_forms_vars_and_types() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let idx = EngineSourceIndex::build(&root);
+
+        // Icon methods must resolve into server/src/natives/icons.rs (never an unrelated helper).
+        for method in ["Blend", "Insert", "Scale", "MapColors"] {
+            let hit = idx
+                .lookup_proc("/icon", method)
+                .unwrap_or_else(|| panic!("missing /icon/{method}"));
+            assert!(
+                hit.rel_path.ends_with("icons.rs"),
+                "/icon/{method} resolved to wrong file: {} ({})",
+                hit.rel_path,
+                hit.label
+            );
+            assert!(
+                hit.snippet.contains(&format!("\"{method}\"")) || hit.snippet.contains(method),
+                "/icon/{method} snippet should show its implementation, got: {}",
+                hit.snippet
+            );
+        }
+
+        // rust_g functions must resolve to their real handler arms/functions, not unwrap a helper call.
+        for func in ["iconforge_gags", "http_request_blocking", "sql_query_blocking"] {
+            let hit = idx
+                .lookup_rustg(func)
+                .unwrap_or_else(|| panic!("missing rust_g::{func}"));
+            assert!(
+                hit.rel_path.contains("rust_g") || hit.rel_path.contains("rustg"),
+                "rust_g::{func} resolved outside rust_g: {}",
+                hit.rel_path
+            );
+            assert!(
+                !hit.label.contains("json_error"),
+                "rust_g::{func} wrongly unwrapped to helper: {}",
+                hit.label
+            );
+        }
+
+        // Special forms, built-in vars, and built-in types.
+        for proc_name in ["call", "call_ext", "arglist", "locate", "regex"] {
+            assert!(
+                idx.lookup_proc("", proc_name).is_some(),
+                "missing proc/special-form `{proc_name}`"
+            );
+        }
+        for var_name in ["vis_contents", "appearance_flags", "overlays"] {
+            assert!(
+                idx.lookup_var(var_name).is_some(),
+                "missing var `{var_name}`"
+            );
+        }
+        for ty_name in ["/alist", "/atom", "/mutable_appearance"] {
+            assert!(
+                idx.lookup_type(ty_name).is_some(),
+                "missing type `{ty_name}`"
+            );
+        }
+    }
 }

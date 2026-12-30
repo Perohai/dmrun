@@ -1996,6 +1996,8 @@ pub struct FrameCold {
     pub(crate) init_global: Option<Sym>,
     /// Type whose `var/static` initializer is running (src is null there).
     pub(crate) ctx_ty: Option<NodeIndex>,
+    /// Current executing statement location (populated only while interactive debugger is attached).
+    pub(crate) current_loc: Option<dm::Location>,
 }
 
 impl FrameCold {
@@ -2012,6 +2014,7 @@ impl FrameCold {
             proc_version: None,
             init_global: None,
             ctx_ty: None,
+            current_loc: None,
         }
     }
 }
@@ -3247,6 +3250,8 @@ pub struct Vm {
     pub(crate) gc_verify_override: Option<(usize, bool)>,
     pub(crate) gc_verify_seq: usize,
     pub(crate) gc_last_clean: Option<String>,
+    /// Optional interactive DAP debugger controller (`None` unless `DMRUN_DAP_ADDR` is set).
+    pub(crate) debugger: Option<Box<crate::debugger::VmDebugger>>,
 }
 
 #[derive(Clone)]
@@ -3294,6 +3299,25 @@ impl Vm {
     #[inline]
     pub(crate) fn emit_world_log(&self, line: &str) {
         emit_world_log_sink(&self.log_sink, line);
+    }
+
+    #[cold]
+    pub(crate) fn debug_before_stmt(&mut self, f: &mut Frame, loc: dm::Location) -> RtResult<()> {
+        let Some(mut dbg) = self.debugger.take() else {
+            return Ok(());
+        };
+        let res = dbg.on_before_stmt(self, f, loc);
+        self.debugger = Some(dbg);
+        res
+    }
+
+    #[cold]
+    pub(crate) fn debug_on_proc_enter(&mut self, ty: NodeIndex, pname: &str) {
+        let Some(mut dbg) = self.debugger.take() else {
+            return;
+        };
+        dbg.on_proc_enter(self, ty, pname);
+        self.debugger = Some(dbg);
     }
 }
 

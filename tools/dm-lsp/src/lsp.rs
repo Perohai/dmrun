@@ -559,6 +559,27 @@ impl LspServer {
             return Ok(());
         };
         let mut current_map = index.lsp_diagnostics_map();
+        if let Some(focus) = focus_file {
+            let rel_focus = focus
+                .strip_prefix(&index.env_dir)
+                .unwrap_or(focus)
+                .to_string_lossy()
+                .replace('\\', "/");
+            for d in index.semantic_diagnostics(Some(&rel_focus)) {
+                let line0 = d.line.saturating_sub(1);
+                let col0 = d.column.saturating_sub(1);
+                current_map.entry(d.file).or_default().push(json!({
+                    "range": {
+                        "start": { "line": line0, "character": col0 },
+                        "end": { "line": line0, "character": col0 + 1 }
+                    },
+                    "severity": d.severity.lsp_code(),
+                    "source": "dmrun-check",
+                    "code": d.code,
+                    "message": d.message,
+                }));
+            }
+        }
         if self.validate_icon_states {
             for (dmi_path, dmi_diags) in index.dmi_diagnostics_map() {
                 current_map.entry(dmi_path).or_default().extend(dmi_diags);

@@ -34,6 +34,7 @@ pub use gags_preview::{
     inspect_gags_config, list_gags_configs, render_gags_preview, GagsConfigInfo, GagsLayerTrace,
     GagsListEntry, GagsRenderRequest, GagsRenderResponse,
 };
+pub use project_index::{resolve_gags_config_typepath, resolve_gags_for_typepath};
 
 /// File entry returned by workspace tree discovery helpers.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

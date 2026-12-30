@@ -295,6 +295,7 @@ pub fn render_gags_preview(
 
     let ctx = RenderCtx {
         workspace_root,
+        config_path: &req.config_path,
         bitmap: &bitmap,
         meta: &meta,
         width,
@@ -324,6 +325,7 @@ pub fn render_gags_preview(
 
 struct RenderCtx<'a> {
     workspace_root: &'a Path,
+    config_path: &'a str,
     bitmap: &'a lodepng::Bitmap<RGBA>,
     meta: &'a Metadata,
     width: u32,
@@ -442,6 +444,44 @@ fn eval_layer_group(
                     applied_color: None,
                     found: applied,
                 });
+            }
+            "reference" => {
+                let ref_type = obj
+                    .get("reference_type")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let ref_state = obj
+                    .get("icon_state")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let sub_colors = remap_reference_colors(
+                    obj.get("color_ids"),
+                    ctx.colors,
+                    ctx.zero_based,
+                );
+                let rendered_ref = ref_type.and_then(|rt| {
+                    render_referenced_gags_layer(
+                        ctx,
+                        rt,
+                        ref_state,
+                        &sub_colors,
+                    )
+                });
+                let found = rendered_ref.is_some();
+                trace.push(GagsLayerTrace {
+                    layer_type: "reference".to_owned(),
+                    icon_state: ref_state
+                        .map(str::to_owned)
+                        .or_else(|| ref_type.map(str::to_owned)),
+                    blend_mode: blend_str.to_owned(),
+                    applied_color: sub_colors.first().cloned(),
+                    found,
+                });
+                if let Some(pixels) = rendered_ref {
+                    blend_onto(&mut canvas, &pixels, mode);
+                }
             }
             other => {
                 trace.push(GagsLayerTrace {
@@ -904,6 +944,15 @@ fn infer_icon_path(
         return Some(sibling_str);
     }
 
+    // 3b. Exact `.dme` ObjectTree lookup (handles inherited `icon_file` and modular overrides!).
+    if let Some(tree_icon) =
+        crate::project_index::infer_gags_icon_from_project_tree(workspace_root, config_rel_path)
+    {
+        if crate::resolve_sandboxed_path(workspace_root, &tree_icon).is_ok_and(|p| p.is_file()) {
+            return Some(tree_icon);
+        }
+    }
+
     // 4. DM greyscale config definition binding (`json_config = '...'` -> `icon_file = '...'`).
     if let Some(dm_icon) = infer_from_dm_config(workspace_root, config_rel_path) {
         if crate::resolve_sandboxed_path(workspace_root, &dm_icon).is_ok_and(|p| p.is_file()) {
@@ -962,19 +1011,129 @@ fn find_first_layer_icon_file(val: &Value) -> Option<String> {
     }
 }
 
+fn remap_reference_colors(
+    color_ids: Option<&Value>,
+    parent_colors: &[String],
+    zero_based: bool,
+) -> Vec<String> {
+    let Some(arr) = color_ids.and_then(Value::as_array) else {
+        return parent_colors.to_vec();
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    for entry in arr {
+        if let Some(lit) = entry.as_str() {
+            out.push(lit.to_owned());
+        } else if let Some(idx_raw) = entry.as_u64() {
+            let slot = if zero_based {
+                Some(idx_raw as usize)
+            } else {
+                (idx_raw as usize).checked_sub(1)
+            };
+            if let Some(hex) = slot.and_then(|s| parent_colors.get(s)) {
+                out.push(hex.clone());
+            }
+        }
+    }
+    if out.is_empty() {
+        parent_colors.to_vec()
+    } else {
+        out
+    }
+}
+
+fn render_referenced_gags_layer(
+    ctx: &RenderCtx<'_>,
+    ref_type: &str,
+    ref_state: Option<&str>,
+    colors: &[String],
+) -> Option<Vec<RGBA>> {
+    let (json_rel, icon_rel) =
+        crate::project_index::resolve_gags_config_typepath(ctx.workspace_root, ref_type)
+            .or_else(|| resolve_reference_json_fallback(ctx.workspace_root, ctx.config_path, ref_type))?;
+    if json_rel == ctx.config_path {
+        return None;
+    }
+    let req = GagsRenderRequest {
+        config_path: json_rel,
+        icon_state: ref_state.map(str::to_owned),
+        icon_path: icon_rel,
+        colors: colors.to_vec(),
+        dir: ctx.dir.to_int(),
+        frame: ctx.frame,
+    };
+    let res = render_gags_preview(ctx.workspace_root, &req).ok()?;
+    if res.missing_icon.is_some() || res.width != ctx.width || res.height != ctx.height {
+        return None;
+    }
+    let png = base64::decode(&res.png_base64).ok()?;
+    let bmp = lodepng::decode32(&png).ok()?;
+    if bmp.width as u32 != ctx.width || bmp.height as u32 != ctx.height {
+        return None;
+    }
+    Some(bmp.buffer)
+}
+
+fn resolve_reference_json_fallback(
+    workspace_root: &Path,
+    parent_config_rel: &str,
+    ref_type: &str,
+) -> Option<(String, Option<String>)> {
+    let stem = ref_type
+        .trim()
+        .trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .filter(|s| !s.is_empty())?;
+    let filename = format!("{stem}.json");
+    let mut candidates: Vec<String> = Vec::new();
+    if let Some(parent_dir) = Path::new(parent_config_rel).parent() {
+        let p = parent_dir.join(&filename);
+        candidates.push(p.to_string_lossy().replace('\\', "/"));
+    }
+    candidates.push(format!("code/modules/greyscale/json_configs/{filename}"));
+    candidates.push(format!("code/datums/greyscale/json_configs/{filename}"));
+    for rel in candidates {
+        if workspace_root.join(&rel).is_file() {
+            return Some((rel, None));
+        }
+    }
+    if let Some(found) = list_gags_configs(workspace_root).into_iter().find(|entry| {
+        Path::new(&entry.path)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .is_some_and(|s| s.eq_ignore_ascii_case(stem))
+    }) {
+        return Some((found.path, None));
+    }
+    None
+}
+
 fn infer_from_dm_config(workspace_root: &Path, config_rel_path: &str) -> Option<String> {
-    let search_dirs = [
-        "code/datums/greyscale/config_types",
-        "code/modules/greyscale",
-        "modular_nova/modules/GAGS",
+    let mut search_dirs: Vec<String> = vec![
+        "code/datums/greyscale/config_types".to_owned(),
+        "code/modules/greyscale".to_owned(),
+        "modular_nova/modules/GAGS".to_owned(),
     ];
+    // Also discover any `modular_*/` GAGS folders (e.g. `modular_skyrat`, `modular_tianguan`, etc.).
+    if let Ok(entries) = std::fs::read_dir(workspace_root) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                if let Some(name) = p.file_name().and_then(|s| s.to_str()) {
+                    if name.starts_with("modular_") {
+                        search_dirs.push(name.to_owned());
+                    }
+                }
+            }
+        }
+    }
     let file_name = Path::new(config_rel_path).file_name()?.to_str()?;
     for dir in search_dirs {
-        let dir_path = workspace_root.join(dir);
+        let dir_path = workspace_root.join(&dir);
         if !dir_path.is_dir() {
             continue;
         }
-        let dms = crate::list_files_by_ext(&dir_path, "dm", None, 256);
+        let dms = crate::list_files_by_ext(&dir_path, "dm", None, 1024);
         for dm_entry in dms {
             let full = dir_path.join(&dm_entry.path);
             let Ok(text) = std::fs::read_to_string(&full) else {
@@ -1286,5 +1445,58 @@ mod tests {
         // Inside stripe (14,14): sub-group = #303030 - #101010 = (0x20,0x20,0x20),
         // added to base(255)*#402010 = (0x40,0x20,0x10) => (0x60,0x40,0x30,255).
         assert_eq!(bmp.buffer[14 * 32 + 14], RGBA::new(0x60, 0x40, 0x30, 255));
+    }
+
+    #[test]
+    fn gags_reference_layer_composites_and_remaps_color_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        make_synthetic_gags_dmi(&dir.path().join("icons/base.dmi"));
+        make_synthetic_gags_dmi(&dir.path().join("icons/badge.dmi"));
+
+        let base_cfg = "code/modules/greyscale/json_configs/base_item.json";
+        let badge_cfg = "code/modules/greyscale/json_configs/badge_overlay.json";
+        let base_path = dir.path().join(base_cfg);
+        std::fs::create_dir_all(base_path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &dir.path().join(badge_cfg),
+            r#"{
+                "icon_file": "icons/badge.dmi",
+                "main": [
+                    { "type": "icon_state", "icon_state": "stripe", "blend_mode": "overlay", "color_ids": [1] }
+                ]
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            &base_path,
+            r#"{
+                "icon_file": "icons/base.dmi",
+                "main": [
+                    { "type": "icon_state", "icon_state": "base", "blend_mode": "overlay", "color_ids": [1] },
+                    { "type": "reference", "reference_type": "/datum/greyscale_config/badge_overlay", "blend_mode": "overlay", "color_ids": [2] }
+                ]
+            }"#,
+        )
+        .unwrap();
+
+        let res = render_gags_preview(
+            dir.path(),
+            &GagsRenderRequest {
+                config_path: base_cfg.to_owned(),
+                icon_state: Some("main".to_owned()),
+                icon_path: None,
+                colors: vec!["#204080".to_owned(), "#ff0000".to_owned()],
+                dir: 2,
+                frame: 0,
+            },
+        )
+        .unwrap();
+
+        assert!(res.missing_icon.is_none());
+        let bmp = lodepng::decode32(base64::decode(&res.png_base64).unwrap()).unwrap();
+        // Outside stripe: base pixel tinted by #204080.
+        assert_eq!(bmp.buffer[4 * 32 + 4], RGBA::new(0x20, 0x40, 0x80, 255));
+        // Inside stripe (14,14): referenced badge stripe remapped to color slot 2 (#ff0000)!
+        assert_eq!(bmp.buffer[14 * 32 + 14], RGBA::new(0xff, 0x00, 0x00, 255));
     }
 }

@@ -278,7 +278,7 @@ pub(crate) fn lookup_type_defaults(
 
 /// Resolve a `/datum/greyscale_config/...` DM typepath to `(json_config_rel, optional_icon_file_rel)`
 /// using the cached `.dme` ObjectTree if available in `workspace_root`.
-pub(crate) fn resolve_gags_config_typepath(
+pub fn resolve_gags_config_typepath(
     workspace_root: &Path,
     typepath: &str,
 ) -> Option<(String, Option<String>)> {
@@ -315,6 +315,156 @@ pub(crate) fn resolve_gags_config_typepath(
         )
     });
     Some((json_rel, icon_rel))
+}
+
+/// Resolve any DM typepath — either a `/datum/greyscale_config/...` subtype OR an atom/item type
+/// (e.g. `/obj/item/clothing/head/beret`) that declares `greyscale_config` — into
+/// `(config_type_path, json_config_rel, icon_file_rel, default_colors, default_icon_state)`.
+pub fn resolve_gags_for_typepath(
+    workspace_root: &Path,
+    typepath: &str,
+) -> Option<(String, String, Option<String>, Vec<String>, Option<String>)> {
+    let trimmed = typepath.trim().trim_end_matches('/');
+    let norm = if trimmed.starts_with('/') {
+        trimmed.to_owned()
+    } else {
+        format!("/{trimmed}")
+    };
+    let cached = load_or_build_project(workspace_root, None, false).ok()?;
+    let ty = cached.tree.find(&norm)?;
+    let canon_ws = std::fs::canonicalize(workspace_root).ok()?;
+    let dme_dir = if cached.dme_rel_dir.is_empty() {
+        canon_ws.clone()
+    } else {
+        canon_ws.join(&cached.dme_rel_dir)
+    };
+    let mut res_cache = HashMap::new();
+
+    if ty.get_value("json_config").is_some() {
+        let (json_rel, icon_rel) = resolve_gags_config_typepath(workspace_root, &norm)?;
+        return Some((norm, json_rel, icon_rel, Vec::new(), None));
+    }
+
+    // Otherwise resolve `greyscale_config` + `greyscale_colors` + `icon_state` on the item/atom type.
+    let cfg_val = ty.get_value("greyscale_config")?;
+    let cfg_type = match cfg_val.constant.as_ref()? {
+        dm::constants::Constant::Prefab(pop) => format!("/{}", pop.path.join("/")),
+        dm::constants::Constant::String(s) if s.starts_with('/') => s.as_str().to_owned(),
+        _ => return None,
+    };
+    let (json_rel, icon_rel) = resolve_gags_config_typepath(workspace_root, &cfg_type)?;
+    let default_colors = ty
+        .get_value("greyscale_colors")
+        .and_then(|v| match v.constant.as_ref()? {
+            dm::constants::Constant::String(s) => {
+                let raw = s.as_str().trim();
+                let mut cols = Vec::new();
+                for part in raw.split('#').filter(|p| !p.trim().is_empty()) {
+                    cols.push(format!("#{}", part.trim()));
+                }
+                Some(cols)
+            }
+            _ => None,
+        })
+        .unwrap_or_default();
+    let extract_state = |var_name: &str| {
+        ty.get_value(var_name).and_then(|v| match v.constant.as_ref()? {
+            dm::constants::Constant::String(s) => {
+                let st = s.as_str().trim();
+                // Ignore TGstation mapper placeholder icon_states like `"/obj/item/..."`.
+                if !st.is_empty() && !st.starts_with('/') {
+                    Some(st.to_owned())
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        })
+    };
+    let default_icon_state = extract_state("post_init_icon_state")
+        .or_else(|| extract_state("icon_state"));
+    let fallback_icon = icon_rel.or_else(|| {
+        ty.get_value("icon").and_then(|v| {
+            extract_resource_or_string(
+                v,
+                workspace_root,
+                &dme_dir,
+                &cached.dme_rel_dir,
+                true,
+                &mut res_cache,
+            )
+        })
+    });
+    Some((cfg_type, json_rel, fallback_icon, default_colors, default_icon_state))
+}
+
+/// Look up the inherited `icon_file` for a GAGS JSON config path via the cached `.dme` ObjectTree,
+/// correctly handling modular GAGS overrides (e.g. `modular_skyrat/...`) and inherited `icon_file`.
+pub(crate) fn infer_gags_icon_from_project_tree(
+    workspace_root: &Path,
+    config_rel_path: &str,
+) -> Option<String> {
+    let cached = load_or_build_project(workspace_root, None, false).ok()?;
+    let canon_ws = std::fs::canonicalize(workspace_root).ok()?;
+    let dme_dir = if cached.dme_rel_dir.is_empty() {
+        canon_ws.clone()
+    } else {
+        canon_ws.join(&cached.dme_rel_dir)
+    };
+    let target_norm = config_rel_path.replace('\\', "/");
+    let target_file_name = Path::new(&target_norm)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    let mut res_cache = HashMap::new();
+    let mut fallback_by_name = None;
+
+    for ty in cached.tree.iter_types() {
+        if !ty.path.starts_with("/datum/greyscale_config") {
+            continue;
+        }
+        let Some(jv) = ty.vars.get("json_config") else {
+            continue;
+        };
+        let Some(json_rel) = extract_resource_or_string(
+            &jv.value,
+            workspace_root,
+            &dme_dir,
+            &cached.dme_rel_dir,
+            false,
+            &mut res_cache,
+        ) else {
+            continue;
+        };
+        let exact = json_rel.eq_ignore_ascii_case(&target_norm);
+        let name_match = !target_file_name.is_empty()
+            && Path::new(&json_rel)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case(target_file_name));
+        if !exact && !name_match {
+            continue;
+        }
+        // `ty.get_value("icon_file")` walks the inheritance chain!
+        if let Some(icon_val) = ty.get_value("icon_file") {
+            if let Some(icon_rel) = extract_resource_or_string(
+                icon_val,
+                workspace_root,
+                &dme_dir,
+                &cached.dme_rel_dir,
+                true,
+                &mut res_cache,
+            ) {
+                if exact {
+                    return Some(icon_rel);
+                }
+                if fallback_by_name.is_none() {
+                    fallback_by_name = Some(icon_rel);
+                }
+            }
+        }
+    }
+    fallback_by_name
 }
 
 /// Discover `.dme` files under `workspace_root`, ordered with real game/station

@@ -114,35 +114,216 @@ fn register_constants(tree: &mut ObjectTreeBuilder) {
 }
 
 fn register_global_procs(tree: &mut ObjectTreeBuilder) {
-    const PROCS: &[&str] = &[
-        "abs", "addtext", "alert", "animate", "arccos", "arcsin", "arctan", "arglist", "ascii2text",
-        "astype", "block", "bound_pixloc", "bounds", "bounds_dist", "browse", "browse_rsc", "call",
-        "call_ext", "ceil", "ckey", "ckeyEx", "clamp", "cmptext", "cmptextEx", "copytext", "copytext_char",
-        "cos", "CRASH", "del", "fcopy", "fcopy_rsc", "fdel", "fexists", "file", "file2text", "filter",
-        "findlasttext", "findlasttextEx", "findlasttext_char", "findlasttextEx_char", "findtext", "findtextEx",
-        "findtext_char", "findtextEx_char", "flick", "flist", "floor", "fract", "ftime", "ftp", "generator",
-        "get_dir", "get_dist", "get_step", "get_step_away", "get_step_rand", "get_step_to", "get_step_towards",
-        "get_steps_to", "gradient", "hascall", "hearers", "html_decode", "html_encode", "icon", "icon_states",
-        "image", "initial", "input", "isarea", "isfile", "isicon", "isinf", "islist", "isloc", "ismob", "ismovable",
-        "isnan", "isnull", "isnum", "isobj", "ispath", "ispointer", "issaved", "istext", "isturf", "istype",
-        "jointext", "json_decode", "json_encode", "length", "length_char", "lentext", "lentext_char", "lerp", "link", "list",
-        "alist", "list2params", "load_ext", "load_resource", "locate", "log", "lowertext", "matrix", "max", "md5",
-        "min", "missile", "nameof", "new", "newlist", "noise_hash", "nonspantext", "nonspantext_char", "num2text",
-        "obounds", "ohearers", "orange", "output", "oview", "oviewers", "params2list", "pick", "pixloc", "prob",
-        "rand", "rand_seed", "range", "ref", "refcount", "regex", "REGEX_QUOTE", "REGEX_QUOTE_REPLACEMENT",
-        "replacetext", "replacetextEx", "replacetext_char", "replacetextEx_char", "rgb", "rgb2num", "roll", "round",
-        "run", "sha1", "shell", "shutdown", "sign", "sin", "sleep", "sorttext", "sorttextEx", "sound", "spantext",
-        "spantext_char", "splicetext", "splicetext_char", "splittext", "splittext_char", "sqrt", "startup", "stat",
-        "statpanel", "step", "step_away", "step_rand", "step_to", "step_towards", "tan", "text", "text2ascii",
-        "text2ascii_char", "text2file", "text2num", "text2path", "time2text", "trimtext", "trunc", "turn", "typesof",
-        "uppertext", "url_decode", "url_encode", "values_cut_over", "values_cut_under", "values_dot", "values_product",
-        "values_sum", "vector", "view", "viewers", "walk", "walk_away", "walk_rand", "walk_to", "walk_towards",
-        "winclone", "winexists", "winget", "winset", "winshow", "SpacemanDMM_unlint",
+    const PROCS_WITH_PARAMS: &[(&str, &[&str])] = &[
+        ("abs", &["A"]),
+        ("addtext", &["..."]),
+        ("alert", &["Usr", "Message", "Title", "Button1", "Button2", "Button3"]),
+        ("animate", &["Object", "..."]),
+        ("arccos", &["X"]),
+        ("arcsin", &["X"]),
+        ("arctan", &["X", "Y"]),
+        ("arglist", &["List"]),
+        ("ascii2text", &["N"]),
+        ("block", &["Start", "End"]),
+        ("bounds", &["Ref", "Dist"]),
+        ("bounds_dist", &["Ref", "Target"]),
+        ("browse", &["User", "Body", "Options"]),
+        ("browse_rsc", &["User", "File", "FileName"]),
+        ("call", &["..."]),
+        ("call_ext", &["Object", "ProcName"]),
+        ("ceil", &["A"]),
+        ("ckey", &["Key"]),
+        ("ckeyEx", &["Text"]),
+        ("clamp", &["Value", "Low", "High"]),
+        ("cmptext", &["T1", "..."]),
+        ("cmptextEx", &["T1", "..."]),
+        ("copytext", &["T", "Start", "End"]),
+        ("copytext_char", &["T", "Start", "End"]),
+        ("cos", &["X"]),
+        ("CRASH", &["msg"]),
+        ("del", &["O"]),
+        ("fcopy", &["Src", "Dst"]),
+        ("fcopy_rsc", &["File"]),
+        ("fdel", &["File"]),
+        ("fexists", &["File"]),
+        ("file", &["Path"]),
+        ("file2text", &["File"]),
+        ("filter", &["type", "..."]),
+        ("findlasttext", &["Haystack", "Needle", "Start", "End"]),
+        ("findlasttextEx", &["Haystack", "Needle", "Start", "End"]),
+        ("findlasttext_char", &["Haystack", "Needle", "Start", "End"]),
+        ("findlasttextEx_char", &["Haystack", "Needle", "Start", "End"]),
+        ("findtext", &["Haystack", "Needle", "Start", "End"]),
+        ("findtextEx", &["Haystack", "Needle", "Start", "End"]),
+        ("findtext_char", &["Haystack", "Needle", "Start", "End"]),
+        ("findtextEx_char", &["Haystack", "Needle", "Start", "End"]),
+        ("flick", &["Icon", "Object"]),
+        ("flist", &["Path"]),
+        ("floor", &["A"]),
+        ("fract", &["n"]),
+        ("ftime", &["File", "IsCreationTime"]),
+        ("ftp", &["User", "File", "FileName"]),
+        ("generator", &["type", "A", "B", "rand"]),
+        ("get_dir", &["Loc1", "Loc2"]),
+        ("get_dist", &["Loc1", "Loc2"]),
+        ("get_step", &["Ref", "Dir"]),
+        ("get_step_away", &["Ref", "Trg", "Max"]),
+        ("get_step_rand", &["Ref"]),
+        ("get_step_to", &["Ref", "Trg", "Min"]),
+        ("get_step_towards", &["Ref", "Trg"]),
+        ("get_steps_to", &["Ref", "Trg", "Min"]),
+        ("gradient", &["A", "index", "..."]),
+        ("hascall", &["Object", "ProcName"]),
+        ("hearers", &["Depth", "Center"]),
+        ("html_decode", &["HtmlText"]),
+        ("html_encode", &["PlainText"]),
+        ("icon", &["icon", "icon_state", "dir", "frame", "moving"]),
+        ("icon_states", &["Icon", "mode"]),
+        ("image", &["icon", "loc", "icon_state", "layer", "dir", "pixel_x", "pixel_y"]),
+        ("initial", &["v"]),
+        ("input", &["Usr", "Message", "Title", "Default", "..."]),
+        ("isarea", &["Loc1"]),
+        ("isfile", &["File"]),
+        ("isicon", &["Icon"]),
+        ("isinf", &["n"]),
+        ("islist", &["Object"]),
+        ("isloc", &["Loc1"]),
+        ("ismob", &["Loc1"]),
+        ("ismovable", &["Loc1"]),
+        ("isnan", &["n"]),
+        ("isnull", &["Val"]),
+        ("isnum", &["Val"]),
+        ("isobj", &["Loc1"]),
+        ("ispath", &["Val", "Type"]),
+        ("ispointer", &["Value"]),
+        ("issaved", &["v"]),
+        ("istext", &["Val"]),
+        ("isturf", &["Loc1"]),
+        ("istype", &["Val", "Type"]),
+        ("jointext", &["List", "Glue", "Start", "End"]),
+        ("json_decode", &["JSON", "flags"]),
+        ("json_encode", &["Value", "flags"]),
+        ("length", &["E"]),
+        ("length_char", &["E"]),
+        ("lentext", &["T"]),
+        ("lentext_char", &["T"]),
+        ("lerp", &["A", "B", "factor"]),
+        ("link", &["User", "Url"]),
+        ("list", &["..."]),
+        ("alist", &["..."]),
+        ("list2params", &["List"]),
+        ("load_ext", &["LibName", "FuncName"]),
+        ("load_resource", &["File"]),
+        ("locate", &["X", "Y", "Z"]),
+        ("log", &["X", "Y"]),
+        ("lowertext", &["T"]),
+        ("matrix", &["..."]),
+        ("max", &["A", "..."]),
+        ("md5", &["T"]),
+        ("min", &["A", "..."]),
+        ("missile", &["Type", "Start", "End"]),
+        ("nameof", &["Var"]),
+        ("new", &["type", "..."]),
+        ("newlist", &["..."]),
+        ("noise_hash", &["..."]),
+        ("nonspantext", &["Haystack", "Needles", "Start"]),
+        ("nonspantext_char", &["Haystack", "Needles", "Start"]),
+        ("num2text", &["N", "Digits", "Radix"]),
+        ("obounds", &["Ref", "Dist"]),
+        ("ohearers", &["Depth", "Center"]),
+        ("orange", &["Dist", "Center"]),
+        ("output", &["User", "Msg", "Control"]),
+        ("oview", &["Dist", "Center"]),
+        ("oviewers", &["Depth", "Center"]),
+        ("params2list", &["Params"]),
+        ("pick", &["..."]),
+        ("pixloc", &["..."]),
+        ("prob", &["P"]),
+        ("rand", &["L", "H"]),
+        ("rand_seed", &["Seed"]),
+        ("range", &["Dist", "Center"]),
+        ("ref", &["Object"]),
+        ("refcount", &["Object"]),
+        ("regex", &["pattern", "flags"]),
+        ("REGEX_QUOTE", &["text"]),
+        ("REGEX_QUOTE_REPLACEMENT", &["text"]),
+        ("replacetext", &["Haystack", "Needle", "Replacement", "Start", "End"]),
+        ("replacetextEx", &["Haystack", "Needle", "Replacement", "Start", "End"]),
+        ("replacetext_char", &["Haystack", "Needle", "Replacement", "Start", "End"]),
+        ("replacetextEx_char", &["Haystack", "Needle", "Replacement", "Start", "End"]),
+        ("rgb", &["R", "G", "B", "A", "space"]),
+        ("rgb2num", &["color", "space"]),
+        ("roll", &["ndice", "sides"]),
+        ("round", &["A", "B"]),
+        ("run", &["User", "File"]),
+        ("sha1", &["input"]),
+        ("shell", &["command"]),
+        ("shutdown", &["Addr", "Natural"]),
+        ("sign", &["n"]),
+        ("sin", &["X"]),
+        ("sleep", &["Delay"]),
+        ("sorttext", &["T1", "T2"]),
+        ("sorttextEx", &["T1", "T2"]),
+        ("sound", &["file", "repeat", "wait", "channel", "volume"]),
+        ("spantext", &["Haystack", "Needles", "Start"]),
+        ("spantext_char", &["Haystack", "Needles", "Start"]),
+        ("splicetext", &["Text", "Start", "End", "Insert"]),
+        ("splicetext_char", &["Text", "Start", "End", "Insert"]),
+        ("splittext", &["Text", "Delimiter", "Start", "End", "IncludeEmpty"]),
+        ("splittext_char", &["Text", "Delimiter", "Start", "End", "IncludeEmpty"]),
+        ("sqrt", &["A"]),
+        ("startup", &["Addr", "Natural"]),
+        ("stat", &["Name", "Value"]),
+        ("statpanel", &["Panel", "Name", "Value"]),
+        ("step", &["Ref", "Dir", "Speed"]),
+        ("step_away", &["Ref", "Trg", "Max", "Speed"]),
+        ("step_rand", &["Ref", "Speed"]),
+        ("step_to", &["Ref", "Trg", "Min", "Speed"]),
+        ("step_towards", &["Ref", "Trg", "Speed"]),
+        ("tan", &["X"]),
+        ("text", &["FormatText", "..."]),
+        ("text2ascii", &["T", "pos"]),
+        ("text2ascii_char", &["T", "pos"]),
+        ("text2file", &["Text", "File"]),
+        ("text2num", &["T", "radix"]),
+        ("text2path", &["T"]),
+        ("time2text", &["timestamp", "format", "timezone"]),
+        ("trimtext", &["Text"]),
+        ("trunc", &["n"]),
+        ("turn", &["Dir", "Angle"]),
+        ("typesof", &["Item1", "..."]),
+        ("uppertext", &["T"]),
+        ("url_decode", &["UrlText"]),
+        ("url_encode", &["PlainText", "format"]),
+        ("values_cut_over", &["L", "max", "new_max"]),
+        ("values_cut_under", &["L", "min", "new_min"]),
+        ("values_dot", &["L1", "L2"]),
+        ("values_product", &["L", "..."]),
+        ("values_sum", &["L", "..."]),
+        ("vector", &["..."]),
+        ("view", &["Dist", "Center"]),
+        ("viewers", &["Depth", "Center"]),
+        ("walk", &["Ref", "Dir", "Lag", "Speed"]),
+        ("walk_away", &["Ref", "Trg", "Max", "Lag", "Speed"]),
+        ("walk_rand", &["Ref", "Lag", "Speed"]),
+        ("walk_to", &["Ref", "Trg", "Min", "Lag", "Speed"]),
+        ("walk_towards", &["Ref", "Trg", "Lag", "Speed"]),
+        ("winclone", &["player", "window_name", "clone_name"]),
+        ("winexists", &["player", "control_id"]),
+        ("winget", &["player", "control_id", "params"]),
+        ("winset", &["player", "control_id", "params"]),
+        ("winshow", &["player", "window", "show"]),
+    ];
+    for &(name, params) in PROCS_WITH_PARAMS {
+        proc_with(tree, name, params);
+    }
+    const EXTRA_PROCS: &[&str] = &[
+        "astype", "bound_pixloc", "SpacemanDMM_unlint",
         "_dm_db_new_query", "_dm_db_execute", "_dm_db_next_row", "_dm_db_rows_affected", "_dm_db_row_count",
         "_dm_db_error_msg", "_dm_db_columns", "_dm_db_close", "_dm_db_new_con", "_dm_db_connect", "_dm_db_quote",
         "_dm_db_is_connected",
     ];
-    for &name in PROCS { proc(tree, name); }
+    for &name in EXTRA_PROCS { proc(tree, name); }
 }
 
 fn register_core_types(tree: &mut ObjectTreeBuilder) {
@@ -160,20 +341,34 @@ fn register_core_types(tree: &mut ObjectTreeBuilder) {
         var(tree, &format!("{owner}/var/tag"), None);
         var(tree, &format!("{owner}/var/const/list/vars"), None);
     }
-    for name in ["New", "Del", "Read", "Write", "Topic"] { proc(tree, &format!("datum/{name}")); }
+    proc(tree, "datum/New");
+    proc(tree, "datum/Del");
+    proc_with(tree, "datum/Read", &["F"]);
+    proc_with(tree, "datum/Write", &["F"]);
+    proc_with(tree, "datum/Topic", &["href", "href_list"]);
     for owner in ["list", "alist"] {
         var(tree, &format!("{owner}/var/len"), None);
-        for name in ["Add", "Copy", "Cut", "Find", "Insert", "Join", "Remove", "RemoveAll", "Splice", "Swap"] {
-            proc(tree, &format!("{owner}/{name}"));
-        }
+        proc_with(tree, &format!("{owner}/Add"), &["Item1", "..."]);
+        proc_with(tree, &format!("{owner}/Copy"), &["Start", "End"]);
+        proc_with(tree, &format!("{owner}/Cut"), &["Start", "End"]);
+        proc_with(tree, &format!("{owner}/Find"), &["Elem", "Start", "End"]);
+        proc_with(tree, &format!("{owner}/Insert"), &["Index", "Item1", "..."]);
+        proc_with(tree, &format!("{owner}/Join"), &["Glue", "Start", "End"]);
+        proc_with(tree, &format!("{owner}/Remove"), &["Item1", "..."]);
+        proc_with(tree, &format!("{owner}/RemoveAll"), &["Item1", "..."]);
+        proc_with(tree, &format!("{owner}/Splice"), &["Start", "End", "Item1", "..."]);
+        proc_with(tree, &format!("{owner}/Swap"), &["Index1", "Index2"]);
     }
-    for name in ["New", "Del"] { proc(tree, &format!("savefile/{name}")); }
+    proc_with(tree, "savefile/New", &["filename", "timeout"]);
+    proc(tree, "savefile/Del");
     for name in ["cd", "dir", "eof", "name", "byond_build", "byond_version"] {
         var(tree, &format!("savefile/var/{name}"), None);
     }
-    for name in ["ExportText", "Flush", "ImportText", "Lock", "Unlock"] {
-        proc(tree, &format!("savefile/{name}"));
-    }
+    proc_with(tree, "savefile/ExportText", &["path", "file"]);
+    proc(tree, "savefile/Flush");
+    proc_with(tree, "savefile/ImportText", &["path", "source"]);
+    proc_with(tree, "savefile/Lock", &["timeout"]);
+    proc(tree, "savefile/Unlock");
 }
 
 fn register_atoms(tree: &mut ObjectTreeBuilder) {
@@ -187,6 +382,7 @@ fn register_atoms(tree: &mut ObjectTreeBuilder) {
         "appearance", "bounds", "color", "list/atom/contents", "desc", "icon/icon", "icon_state", "tmp/atom/loc", "maptext",
         "mouse_over_pointer", "mouse_drag_pointer", "name", "tmp/list/overlays", "pixloc/pixloc", "render_source", "render_target",
         "suffix", "text", "matrix/transform", "tmp/list/underlays", "tmp/list/verbs", "list/filters",
+        "list/vis_contents", "tmp/list/vis_locs",
     ];
     for name in ATOM_NULL { var(tree, &format!("atom/var/{name}"), None); }
     const ATOM_NUMBERS: &[(&str, f32)] = &[
@@ -199,12 +395,27 @@ fn register_atoms(tree: &mut ObjectTreeBuilder) {
     ];
     for &(name, value) in ATOM_NUMBERS { var(tree, &format!("atom/var/{name}"), number(value)); }
     var(tree, "atom/var/gender", string("neuter"));
-    for name in ["Click", "Cross", "Crossed", "DblClick", "Enter", "Entered", "Exit", "Exited", "MouseDown",
-        "MouseDrag", "MouseDrop", "MouseEntered", "MouseExited", "MouseMove", "MouseUp", "MouseWheel", "New", "Stat",
-        "Uncross", "Uncrossed"] {
-        proc(tree, &format!("atom/{name}"));
-    }
-    const MOVABLE_NULL: &[&str] = &["tmp/list/locs", "screen_loc", "particles/particles", "list/vis_contents", "tmp/list/vis_locs"];
+    proc_with(tree, "atom/Click", &["location", "control", "params"]);
+    proc_with(tree, "atom/Cross", &["O"]);
+    proc_with(tree, "atom/Crossed", &["O", "oldloc"]);
+    proc_with(tree, "atom/DblClick", &["location", "control", "params"]);
+    proc_with(tree, "atom/Enter", &["O", "oldloc"]);
+    proc_with(tree, "atom/Entered", &["Obj", "OldLoc"]);
+    proc_with(tree, "atom/Exit", &["O", "newloc"]);
+    proc_with(tree, "atom/Exited", &["Obj", "newloc"]);
+    proc_with(tree, "atom/MouseDown", &["location", "control", "params"]);
+    proc_with(tree, "atom/MouseDrag", &["over_object", "src_location", "over_location", "src_control", "over_control", "params"]);
+    proc_with(tree, "atom/MouseDrop", &["over_object", "src_location", "over_location", "src_control", "over_control", "params"]);
+    proc_with(tree, "atom/MouseEntered", &["location", "control", "params"]);
+    proc_with(tree, "atom/MouseExited", &["location", "control", "params"]);
+    proc_with(tree, "atom/MouseMove", &["location", "control", "params"]);
+    proc_with(tree, "atom/MouseUp", &["location", "control", "params"]);
+    proc_with(tree, "atom/MouseWheel", &["delta_x", "delta_y", "location", "control", "params"]);
+    proc_with(tree, "atom/New", &["loc"]);
+    proc(tree, "atom/Stat");
+    proc_with(tree, "atom/Uncross", &["O"]);
+    proc_with(tree, "atom/Uncrossed", &["O"]);
+    const MOVABLE_NULL: &[&str] = &["tmp/list/locs", "screen_loc", "particles/particles"];
     for name in MOVABLE_NULL { var(tree, &format!("atom/movable/var/{name}"), None); }
     const MOVABLE_NUMBERS: &[(&str, f32)] = &[
         ("animate_movement", 1.0), ("bound_x", 0.0), ("bound_y", 0.0), ("bound_width", 32.0),
@@ -212,13 +423,13 @@ fn register_atoms(tree: &mut ObjectTreeBuilder) {
     ];
     for &(name, value) in MOVABLE_NUMBERS { var(tree, &format!("atom/movable/var/{name}"), number(value)); }
     var(tree, "atom/movable/layer", number(3.0));
-    for name in ["Move", "Cross", "Bump"] { proc(tree, &format!("atom/movable/{name}")); }
+    proc_with(tree, "atom/movable/Move", &["NewLoc", "Dir", "step_x", "step_y"]);
+    proc_with(tree, "atom/movable/Cross", &["O"]);
+    proc_with(tree, "atom/movable/Bump", &["Obstacle"]);
 
     var(tree, "area/layer", number(1.0));
     var(tree, "area/luminosity", number(1.0));
     var(tree, "turf/layer", number(2.0));
-    var(tree, "turf/var/list/vis_contents", None);
-    var(tree, "turf/var/tmp/list/vis_locs", None);
     var(tree, "obj/layer", number(3.0));
     var(tree, "mob/layer", number(4.0));
     var(tree, "mob/density", number(1.0));
@@ -313,14 +524,30 @@ fn register_datums(tree: &mut ObjectTreeBuilder) {
         var(tree, &format!("matrix/var/{name}"), number(value));
     }
     proc(tree, "matrix/New");
-    for name in ["Multiply", "Add", "Subtract", "Invert", "Turn", "Scale", "Translate", "Interpolate"] {
-        proc(tree, &format!("matrix/proc/{name}"));
-    }
-    proc(tree, "icon/New");
-    for name in ["Blend", "Crop", "DrawBox", "Flip", "GetPixel", "Width", "Height", "IconStates", "Insert", "MapColors",
-        "Scale", "SetIntensity", "Shift", "SwapColor", "Turn"] {
-        proc(tree, &format!("icon/proc/{name}"));
-    }
+    proc_with(tree, "matrix/proc/Multiply", &["m"]);
+    proc_with(tree, "matrix/proc/Add", &["m"]);
+    proc_with(tree, "matrix/proc/Subtract", &["m"]);
+    proc(tree, "matrix/proc/Invert");
+    proc_with(tree, "matrix/proc/Turn", &["angle"]);
+    proc_with(tree, "matrix/proc/Scale", &["x", "y"]);
+    proc_with(tree, "matrix/proc/Translate", &["x", "y"]);
+    proc_with(tree, "matrix/proc/Interpolate", &["Matrix2", "t"]);
+    proc_with(tree, "icon/New", &["icon", "icon_state", "dir", "frame", "moving"]);
+    proc_with(tree, "icon/proc/Blend", &["icon", "function", "x", "y"]);
+    proc_with(tree, "icon/proc/Crop", &["x1", "y1", "x2", "y2"]);
+    proc_with(tree, "icon/proc/DrawBox", &["rgb", "x1", "y1", "x2", "y2"]);
+    proc_with(tree, "icon/proc/Flip", &["dir"]);
+    proc_with(tree, "icon/proc/GetPixel", &["x", "y", "icon_state", "dir", "frame", "moving"]);
+    proc(tree, "icon/proc/Width");
+    proc(tree, "icon/proc/Height");
+    proc_with(tree, "icon/proc/IconStates", &["mode"]);
+    proc_with(tree, "icon/proc/Insert", &["new_icon", "icon_state", "dir", "frame", "moving", "delay"]);
+    proc_with(tree, "icon/proc/MapColors", &["..."]);
+    proc_with(tree, "icon/proc/Scale", &["width", "height"]);
+    proc_with(tree, "icon/proc/SetIntensity", &["r", "g", "b"]);
+    proc_with(tree, "icon/proc/Shift", &["dir", "offset", "wrap"]);
+    proc_with(tree, "icon/proc/SwapColor", &["old_rgb", "new_rgb"]);
+    proc_with(tree, "icon/proc/Turn", &["angle"]);
     for name in ["name", "desc", "file", "line"] { var(tree, &format!("exception/var/{name}"), None); }
     proc_with(tree, "exception/New", &["name", "file", "line"]);
 
@@ -335,8 +562,11 @@ fn register_datums(tree: &mut ObjectTreeBuilder) {
     proc_with(tree, "sound/New", &["file", "repeat", "wait", "channel", "volume"]);
 
     for name in ["name", "flags", "text", "match", "group", "index", "next"] { var(tree, &format!("regex/var/{name}"), None); }
-    proc(tree, "regex/New");
-    for name in ["Find", "Replace", "Find_char", "Replace_char"] { proc(tree, &format!("regex/proc/{name}")); }
+    proc_with(tree, "regex/New", &["pattern", "flags"]);
+    proc_with(tree, "regex/proc/Find", &["haystack", "start", "end"]);
+    proc_with(tree, "regex/proc/Replace", &["haystack", "replacement", "start", "end"]);
+    proc_with(tree, "regex/proc/Find_char", &["haystack", "start", "end"]);
+    proc_with(tree, "regex/proc/Replace_char", &["haystack", "replacement", "start", "end"]);
     var(tree, "database/var/_binobj", None);
     proc(tree, "database/New");
     for name in ["Close", "Error", "ErrorMsg", "Open"] { proc(tree, &format!("database/proc/{name}")); }
@@ -369,7 +599,11 @@ fn register_datums(tree: &mut ObjectTreeBuilder) {
     }
     for name in ["atom/loc", "step_x", "step_y", "x", "y", "z"] { var(tree, &format!("pixloc/var/{name}"), None); }
     for name in ["len", "size", "x", "y", "z"] { var(tree, &format!("vector/var/{name}"), None); }
-    for name in ["Cross", "Dot", "Interpolate", "Normalize", "Turn"] { proc(tree, &format!("vector/{name}")); }
+    proc_with(tree, "vector/Cross", &["v"]);
+    proc_with(tree, "vector/Dot", &["v"]);
+    proc_with(tree, "vector/Interpolate", &["v", "t"]);
+    proc(tree, "vector/Normalize");
+    proc_with(tree, "vector/Turn", &["angle"]);
     for owner in ["procpath", "verb"] {
         for name in ["name", "desc", "category", "hidden", "src", "type"] {
             var(tree, &format!("{owner}/var/{name}"), None);

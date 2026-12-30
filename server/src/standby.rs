@@ -359,7 +359,14 @@ pub fn configure(args: &[String], toml: &TomlConfig) -> Result<Mode> {
     let raw = crate::parse_cli_flag_str(args, "--warm-next-round")?
         .or_else(|| crate::settings::env_var("DMRUN_WARM_NEXT_ROUND").ok())
         .or_else(|| toml.mode.clone());
-    let mode = match raw.as_deref().unwrap_or("auto") {
+    let default_mode = if args.iter().any(|a| a == "--headless" || a == "--ticks")
+        || crate::settings::env_var_os("DMRUN_DAP_ADDR").is_some()
+    {
+        "off"
+    } else {
+        "auto"
+    };
+    let mode = match raw.as_deref().unwrap_or(default_mode) {
         "off" => Mode::Off,
         "auto" => Mode::Auto,
         "snapshot" => Mode::Snapshot,
@@ -2030,7 +2037,7 @@ pub(super) fn serve(
         && crate::readiness::Signal::configured(&vm)?
             .as_ref()
             .is_none_or(|r| r.satisfied(&vm));
-    let image = if ready && matches!(mode, Mode::Snapshot | Mode::Auto) {
+    let image = if ready && vm.debugger.is_none() && matches!(mode, Mode::Snapshot | Mode::Auto) {
         match snapshot::capture_in_memory(&vm) {
             Ok(s) => Some(s),
             Err(e) => {

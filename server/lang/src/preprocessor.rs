@@ -51,7 +51,7 @@ impl Define {
         impl fmt::Display for DisplayDefine<'_> {
             fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
                 write!(f, "#define {}", self.0)?;
-                if let Define::Function { params, .. } = self.1 {
+                if let Define::Function { params, variadic, .. } = self.1 {
                     f.write_str("(")?;
                     for (index, param) in params.iter().enumerate() {
                         if index != 0 {
@@ -59,10 +59,19 @@ impl Define {
                         }
                         f.write_str(param)?;
                     }
+                    if *variadic {
+                        f.write_str("...")?;
+                    }
                     f.write_str(")")?;
                 }
-                for token in self.1.substitution() {
-                    write!(f, "{token}")?;
+                let subst = self.1.substitution();
+                if let Some(first) = subst.first() {
+                    if !matches!(first, Token::Punct(Punctuation::Space | Punctuation::Tab)) {
+                        f.write_str(" ")?;
+                    }
+                    for token in subst {
+                        write!(f, "{token}")?;
+                    }
                 }
                 Ok(())
             }
@@ -480,6 +489,13 @@ impl MacroHistory {
             || before.iter().zip(&fragment.changes).any(|((n,a,d),(m,b,e))| {
                 n != m || d != e || a.as_ref().map(|v| &v.1) != b.as_ref().map(|v| &v.1)
             })
+    }
+
+    /// Iterate over all recorded `#define` directives (including macros later `#undef`'d).
+    pub fn iter_defines(&self) -> impl Iterator<Item = (&str, Location, &Define)> {
+        self.changes.iter().filter_map(|(name, def, _)| {
+            def.as_ref().map(|(loc, d)| (name.as_str(), *loc, d))
+        })
     }
 
     fn replay(&self, range: std::ops::Range<usize>, pp: &mut Preprocessor<'_>) {
