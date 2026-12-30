@@ -22,7 +22,7 @@
   [hidden] { display: none !important; }
   .muted { color: var(--muted); }
   /* The flat sheet comes with the entry bundle, so the login waits for it */
-  :root[data-style="flat"]:not([data-dm-cselect-css], :has(#client-load-error:not([hidden]))) #login { visibility: hidden; }
+  :root[data-style="flat"]:not([data-dm-cselect-css], [data-load-error="1"]) #login { visibility: hidden; }
 
   /* ---------- Login ---------- */
   #login { position: fixed; inset: 0; display: flex; padding: clamp(14px,4vw,46px); overflow: auto;
@@ -1060,6 +1060,7 @@
       } catch {}
       document.getElementById('auth-progress').hidden = true;
       errorNotice.hidden = false;
+      document.documentElement.dataset.loadError = '1';
     }, { once: true });
     errorNotice.querySelector('a').addEventListener('click', clearRetry);
     document.body.append(entry);

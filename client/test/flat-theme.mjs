@@ -299,6 +299,13 @@ test('flat theme light launcher topbar, dossier overlay contrast, glassmorphism 
   const adaptersSrc = read('../src/launcher-adapters.ts');
   assert.doesNotMatch(adaptersSrc, /background:#101219/);
   assert.match(adaptersSrc, /background:var\(--bg, #181818\)/);
+
+  // P2-3: Remove document-wide :root:has(#client-load-error...) and add CSS containment on #out and #stat-body
+  assert.doesNotMatch(indexHtml, /:has\(#client-load-error/, 'index.html must not use document-wide :root:has(#client-load-error)');
+  assert.match(indexHtml, /:root\[data-style="flat"\]:not\(\[data-dm-cselect-css\],\s*\[data-load-error="1"\]\)\s*#login/);
+  assert.match(indexHtml, /document\.documentElement\.dataset\.loadError\s*=\s*'1'/);
+  assert.match(css, /:root\[data-style="flat"\]\s+#stat-body\s*\{[^}]*contain:\s*layout style;/);
+  assert.match(css, /:root\[data-style="flat"\]\s+#out\s*\{[^}]*contain:\s*layout style;/);
 });
 
 function splitSelectors(head) {

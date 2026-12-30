@@ -652,6 +652,11 @@ export class NativeShell extends InGameShellController {
   private sideWidth = 460;
   private statSplit = 38;
   private submapRaf: number | undefined;
+  private submapRafWin: Window | null = null;
+  private submapTimer: ReturnType<typeof setTimeout> | undefined;
+  private resizeRaf: number | undefined;
+  private resizeDirty = false;
+  private cachedTitlebarHeight: number | null = null;
   private resizeObserver?: ResizeObserver;
   readonly settingsOverlay: SettingsOverlay;
   private _launcher: LauncherApp | null = null;
@@ -1943,6 +1948,7 @@ export class NativeShell extends InGameShellController {
 
   private handleNativeMode(m: NativeModeMsg): void {
     this.mode = m.mode === 'launcher' ? 'launcher' : 'ingame';
+    this.invalidateTitlebarTopInset();
     if (this.mode === 'launcher') this.host.inspector?.toggleInspector(false);
     this.doc.body.dataset.nativeMode = this.mode;
     this.settingsOverlay.setAllowFloating(this.mode === 'ingame');
@@ -1968,24 +1974,37 @@ export class NativeShell extends InGameShellController {
   }
 
   private handleWindowState(m: WindowStateMsg): void {
+    const nextMaximized = !!m.maximized;
+    const nextFullscreen = !!m.fullscreen;
+    const nextFrameless = typeof m.frameless === 'boolean' ? m.frameless : this.windowFrameless;
+    const nextPlatform = m.platform ? m.platform.toLowerCase() : this.windowPlatform;
+    const layoutChanged =
+      !this.lastWindowState ||
+      nextMaximized !== this.windowMaximized ||
+      nextFullscreen !== this.fullscreen ||
+      nextFrameless !== this.windowFrameless ||
+      nextPlatform !== this.windowPlatform;
     this.lastWindowState = m;
-    this.windowMaximized = !!m.maximized;
-    this.fullscreen = !!m.fullscreen;
-    if (typeof m.frameless === 'boolean') this.windowFrameless = m.frameless;
-    this.doc.body.dataset.windowMaximized = String(this.windowMaximized);
-    this.doc.body.dataset.windowFullscreen = String(this.fullscreen);
-    this.doc.body.dataset.windowFrameless = String(this.windowFrameless);
-    if (m.platform) {
-      this.windowPlatform = m.platform.toLowerCase();
-      this.doc.body.dataset.windowPlatform = m.platform;
-      if (this.windowPlatform === 'windows') {
-        this.cancelStandalonePopoutPrewarm();
+    this.windowMaximized = nextMaximized;
+    this.fullscreen = nextFullscreen;
+    this.windowFrameless = nextFrameless;
+    if (layoutChanged) {
+      this.doc.body.dataset.windowMaximized = String(this.windowMaximized);
+      this.doc.body.dataset.windowFullscreen = String(this.fullscreen);
+      this.doc.body.dataset.windowFrameless = String(this.windowFrameless);
+      if (m.platform) {
+        this.windowPlatform = nextPlatform;
+        this.doc.body.dataset.windowPlatform = m.platform;
+        if (this.windowPlatform === 'windows') {
+          this.cancelStandalonePopoutPrewarm();
+        }
       }
+      this.invalidateTitlebarTopInset();
+      this.renderFullscreenButton();
+      this.renderChromeLabels();
     }
-    this.renderFullscreenButton();
-    this.renderChromeLabels();
     this._launcher?.applyWindowState(m);
-    if (this.mode === 'ingame') {
+    if (layoutChanged && this.mode === 'ingame') {
       this.reportStageRect(true);
       this.layoutOverlays();
       this.fitWindows();
@@ -1993,6 +2012,7 @@ export class NativeShell extends InGameShellController {
   }
 
   private handleNativeSettingsState(m: NativeSettingsStateMsg): void {
+    this.invalidateTitlebarTopInset();
     // Avoid reporting the settings drawer's illustrative defaults as live data.
     if (m.render && m.audio && m.backends) this.summarySettingsReady = true;
     const rawMsg = m as unknown as Record<string, unknown>;
@@ -2843,10 +2863,35 @@ export class NativeShell extends InGameShellController {
   }
 
   private setupResizeObservers(): void {
-    const onResize = () => {
+    const flushResize = () => {
+      this.invalidateTitlebarTopInset();
       this.reportStageRect();
       this.layoutOverlays();
       this.fitWindows();
+    };
+    const armResizeFrame = () => {
+      const raf = typeof this.win.requestAnimationFrame === 'function'
+        ? this.win.requestAnimationFrame.bind(this.win)
+        : (typeof requestAnimationFrame === 'function' ? requestAnimationFrame : null);
+      if (!raf) return;
+      this.resizeRaf = raf(() => {
+        this.resizeRaf = undefined;
+        if (this.listeners.signal.aborted) return;
+        if (this.resizeDirty) {
+          this.resizeDirty = false;
+          flushResize();
+          armResizeFrame();
+        }
+      });
+    };
+    const onResize = () => {
+      if (this.listeners.signal.aborted) return;
+      if (this.resizeRaf !== undefined) {
+        this.resizeDirty = true;
+        return;
+      }
+      flushResize();
+      armResizeFrame();
     };
     if (typeof ResizeObserver === 'function') {
       this.resizeObserver = new ResizeObserver(onResize);
@@ -3656,13 +3701,19 @@ export class NativeShell extends InGameShellController {
 
   // ---------- Browser windows, overlays, docked panels ----------
 
+  private invalidateTitlebarTopInset(): void {
+    this.cachedTitlebarHeight = null;
+  }
+
   private titlebarTopInset(viewportHeight = this.win.innerHeight || 720): number {
     const titlebar = this.maybeEl('game-titlebar');
     if (!titlebar) return 0;
-    const measured = typeof titlebar.getBoundingClientRect === 'function'
-      ? titlebar.getBoundingClientRect().height
-      : 0;
-    return computeTitlebarTopInset(this.fullscreen, this.windowFrameless, measured, viewportHeight);
+    if (this.cachedTitlebarHeight === null) {
+      this.cachedTitlebarHeight = typeof titlebar.getBoundingClientRect === 'function'
+        ? titlebar.getBoundingClientRect().height
+        : 0;
+    }
+    return computeTitlebarTopInset(this.fullscreen, this.windowFrameless, this.cachedTitlebarHeight, viewportHeight);
   }
 
   private fitWindows(): void {
@@ -3746,19 +3797,91 @@ export class NativeShell extends InGameShellController {
     for (const [id, batch] of Object.entries(maps)) {
       this.subBatches.set(id.toLowerCase(), batch);
     }
+    if (!this.hasVisibleSubMap()) return;
     this.scheduleSubmapDraw();
   }
 
-  protected scheduleSubmapDraw(): void {
-    if (this.submapRaf !== undefined) return;
-    const raf = typeof requestAnimationFrame === 'function' ? requestAnimationFrame : (fn: FrameRequestCallback) => setTimeout(() => fn(performance.now()), 16) as unknown as number;
-    this.submapRaf = raf((now) => {
+  private cancelSubmapSchedule(): void {
+    if (this.submapRaf !== undefined) {
+      const cancel = this.submapRafWin?.cancelAnimationFrame
+        ?? (typeof cancelAnimationFrame === 'function' ? cancelAnimationFrame : undefined);
+      try { cancel?.(this.submapRaf); } catch { /* window already torn down */ }
       this.submapRaf = undefined;
-      const keepAnimating = this.drawSubMaps(now);
-      if (keepAnimating && this.subMaps.size > 0 && !this.listeners.signal.aborted) {
-        this.scheduleSubmapDraw();
+      this.submapRafWin = null;
+    }
+    if (this.submapTimer !== undefined) {
+      clearTimeout(this.submapTimer);
+      this.submapTimer = undefined;
+    }
+  }
+
+  private runSubmapDraw(now: number): void {
+    if (this.listeners.signal.aborted || !this.hasVisibleSubMap()) return;
+    const keepAnimating = this.drawSubMaps(now);
+    if (!keepAnimating || !this.hasVisibleSubMap() || this.listeners.signal.aborted) return;
+    const sched = this.lastSubmapSchedule;
+    if (sched.needsRaf) {
+      this.scheduleSubmapDraw({ targetWin: sched.rafTargetWin });
+    } else {
+      const delay = Number.isFinite(sched.minDelayMs)
+        ? Math.min(250, Math.max(16, Math.ceil(sched.minDelayMs)))
+        : 100;
+      this.scheduleSubmapDraw({ delayMs: delay });
+    }
+  }
+
+  protected scheduleSubmapDraw(opts?: { delayMs?: number; targetWin?: Window | null }): void {
+    if (this.listeners.signal.aborted || !this.hasVisibleSubMap()) return;
+    const delayMs = opts?.delayMs;
+    if (delayMs !== undefined && delayMs > 0) {
+      if (this.submapRaf !== undefined || this.submapTimer !== undefined) return;
+      this.submapTimer = setTimeout(() => {
+        this.submapTimer = undefined;
+        this.runSubmapDraw(performance.now());
+      }, delayMs);
+      return;
+    }
+    if (this.submapTimer !== undefined) {
+      clearTimeout(this.submapTimer);
+      this.submapTimer = undefined;
+    }
+    if (this.submapRaf !== undefined) return;
+
+    let targetWin = opts?.targetWin ?? null;
+    if (!targetWin) {
+      let popWin: Window | null = null;
+      let hasMain = false;
+      for (const m of this.subMaps.values()) {
+        if (m.canvas.hidden) continue;
+        if (m.canvas.ownerDocument === this.doc) { hasMain = true; break; }
+        const dv = m.canvas.ownerDocument?.defaultView ?? null;
+        if (dv && typeof dv.requestAnimationFrame === 'function') popWin = dv;
+        else { hasMain = true; break; }
       }
-    });
+      if (!hasMain && popWin) targetWin = popWin;
+    }
+
+    const winRaf = targetWin && typeof targetWin.requestAnimationFrame === 'function'
+      ? targetWin.requestAnimationFrame.bind(targetWin)
+      : null;
+    if (winRaf) {
+      this.submapRafWin = targetWin;
+      this.submapRaf = winRaf(() => {
+        this.submapRaf = undefined;
+        this.submapRafWin = null;
+        // Always pass host monotonic clock so glide timestamps stay aligned across windows.
+        this.runSubmapDraw(performance.now());
+      });
+    } else {
+      this.submapRafWin = null;
+      const raf = typeof requestAnimationFrame === 'function'
+        ? requestAnimationFrame
+        : (fn: FrameRequestCallback) => setTimeout(() => fn(performance.now()), 16) as unknown as number;
+      this.submapRaf = raf((now) => {
+        this.submapRaf = undefined;
+        this.runSubmapDraw(now);
+      });
+    }
   }
 
   // ---------- Legacy statpanels, verbs, prompts, links, measure, render_icon ----------
@@ -3807,10 +3930,15 @@ export class NativeShell extends InGameShellController {
     this.toastTimer = undefined;
     this.listeners.abort();
     this.resizeObserver?.disconnect();
-    if (this.submapRaf !== undefined && typeof cancelAnimationFrame === 'function') {
-      cancelAnimationFrame(this.submapRaf);
-      this.submapRaf = undefined;
+    if (this.resizeRaf !== undefined) {
+      const cancel = typeof this.win.cancelAnimationFrame === 'function'
+        ? this.win.cancelAnimationFrame.bind(this.win)
+        : (typeof cancelAnimationFrame === 'function' ? cancelAnimationFrame : undefined);
+      try { cancel?.(this.resizeRaf); } catch { /* ignore */ }
+      this.resizeRaf = undefined;
     }
+    this.resizeDirty = false;
+    this.cancelSubmapSchedule();
     for (const w of this.windows.values()) {
       const state = this.frameOutput.get(w.frame);
       if (state?.commitRaf !== undefined && typeof cancelAnimationFrame === 'function') {

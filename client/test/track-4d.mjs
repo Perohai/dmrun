@@ -571,3 +571,72 @@ test('replay picker classifies players/mobs/locations, parses coords, and chat d
 
   hud.dispose();
 });
+
+test('P2-2: SettingsOverlay switches tabs and clears search in-place without rebuilding drawer DOM', (t) => {
+  const dom = new JSDOM('<!doctype html><html lang="en"><body><div id="mount"></div></body></html>', { url: 'http://localhost/' });
+  t.after(() => dom.window.close());
+  const { window } = dom;
+  const { document } = window;
+  const savedGlobals = {};
+  for (const k of ['window', 'document', 'HTMLElement', 'HTMLInputElement', 'HTMLSelectElement', 'Event', 'KeyboardEvent', 'localStorage']) {
+    savedGlobals[k] = Object.getOwnPropertyDescriptor(globalThis, k);
+    Object.defineProperty(globalThis, k, { configurable: true, writable: true, value: window[k] });
+  }
+  t.after(() => {
+    for (const [k, desc] of Object.entries(savedGlobals)) {
+      if (desc) Object.defineProperty(globalThis, k, desc);
+      else delete globalThis[k];
+    }
+  });
+  const overlay = new SettingsOverlay({
+    doc: document,
+    mount: document.getElementById('mount'),
+    isNative: true,
+    locale: 'en',
+    callbacks: { onUpdateSettings: () => {}, onSetTelemetryStream: () => {} },
+  });
+  t.after(() => overlay.dispose());
+  overlay.open('all');
+
+  const headBefore = document.querySelector('.dm-settings-head');
+  const navBefore = document.querySelector('.dm-settings-nav');
+  const displayCard = document.querySelector('[data-section="display"]');
+  const audioCard = document.querySelector('[data-section="audio"]');
+  const uiScaleSel = document.getElementById('dm-opt-ui-scale');
+  assert.ok(headBefore && navBefore && displayCard && audioCard && uiScaleSel);
+
+  // Clicking Audio tab updates aria-pressed & card.hidden IN PLACE with zero DOM teardown!
+  const audioTab = document.querySelector('[data-settings-tab="audio"]');
+  const displayTab = document.querySelector('[data-settings-tab="display"]');
+  const allTab = document.querySelector('[data-settings-tab="all"]');
+  audioTab.click();
+  assert.equal(document.querySelector('.dm-settings-head'), headBefore, 'header must not be rebuilt on tab switch');
+  assert.equal(document.querySelector('.dm-settings-nav'), navBefore, 'nav must not be rebuilt on tab switch');
+  assert.equal(document.querySelector('[data-section="audio"]'), audioCard, 'audio card node must be reused in place');
+  assert.equal(document.getElementById('dm-opt-ui-scale'), uiScaleSel, 'select controls must not be torn down on tab switch');
+  assert.equal(audioTab.getAttribute('aria-pressed'), 'true');
+  assert.equal(allTab.getAttribute('aria-pressed'), 'false');
+  assert.equal(audioCard.hidden, false);
+  assert.equal(displayCard.hidden, true);
+
+  // Switch to Display tab in place.
+  displayTab.click();
+  assert.equal(document.querySelector('[data-section="display"]'), displayCard);
+  assert.equal(displayTab.getAttribute('aria-pressed'), 'true');
+  assert.equal(audioTab.getAttribute('aria-pressed'), 'false');
+  assert.equal(displayCard.hidden, false);
+  assert.equal(audioCard.hidden, true);
+
+  // Search + clear (input & Escape) also restores section filter in place without rebuilding DOM.
+  const search = document.getElementById('dm-settings-search');
+  search.value = 'master';
+  search.dispatchEvent(new window.Event('input'));
+  assert.equal(audioCard.hidden, false);
+  assert.equal(displayCard.hidden, true);
+  search.value = '';
+  search.dispatchEvent(new window.Event('input'));
+  assert.equal(document.querySelector('[data-section="display"]'), displayCard, 'clearing search must not rebuild DOM');
+  assert.equal(displayCard.hidden, false);
+  assert.equal(audioCard.hidden, true);
+  assert.equal(displayTab.getAttribute('aria-pressed'), 'true');
+});

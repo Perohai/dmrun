@@ -335,6 +335,7 @@
 :root[data-style="flat"] #stat-tabs button { height: 24px; padding: 0 8px; border: 0; border-radius: 4px; background: transparent; color: var(--muted); font-size: 13px; font-weight: 500; }
 :root[data-style="flat"] #stat-tabs button:hover { background: var(--hover); color: var(--fg); }
 :root[data-style="flat"] #stat-tabs button.on { background: var(--sel); color: var(--fg); font-weight: 500; }
+:root[data-style="flat"] #stat-body { contain: layout style; }
 :root[data-style="flat"] #stat-body .stat-line { padding: 0 2px; }
 :root[data-style="flat"] #stat-body .stat-line:nth-child(odd):not(:focus-within) { background: none; }
 :root[data-style="flat"] #stat-body .stat-line span:first-child { color: var(--muted); opacity: 1; }
@@ -343,7 +344,7 @@
 :root[data-style="flat"] #verbs .verb-search:focus { border-color: var(--accent); outline: none; }
 :root[data-style="flat"] #verbs button { height: 26px; padding: 0 8px; border: 0; border-radius: 4px; background: var(--panel); color: var(--fg); font-weight: 500; }
 :root[data-style="flat"] #verbs button:is(:hover, :focus-visible) { background: var(--sel); color: var(--fg); }
-:root[data-style="flat"] #out { background: var(--bg-2); }
+:root[data-style="flat"] #out { background: var(--bg-2); contain: layout style; }
 :root[data-style="flat"] #out .boxed_message { border-radius: 4px; }
 :root[data-style="flat"] #jump-latest { border: 0; border-radius: 4px; background: var(--sel); color: var(--fg); font-weight: 500; }
 :root[data-style="flat"] #jump-latest:hover { background: var(--sel-hover); }

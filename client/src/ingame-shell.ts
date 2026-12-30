@@ -82,6 +82,58 @@ type FrameState = {
   commitRaf?: number;
 };
 
+type DmiFrameTiming = { frames: number[]; ends: number[]; duration: number };
+const submapDmiTimings = new WeakMap<LoadedIcon['meta']['states'][string], DmiFrameTiming>();
+
+function submapDmiTiming(st: LoadedIcon['meta']['states'][string]): DmiFrameTiming {
+  let timing = submapDmiTimings.get(st);
+  if (!timing) {
+    const frames = Array.from({ length: st.f }, (_, i) => i);
+    if (st.rewind) for (let i = st.f - 2; i > 0; i--) frames.push(i);
+    let duration = 0;
+    const ends = frames.map((i) => (duration += (st.delays?.[i] ?? 1) * 100));
+    timing = { frames, ends, duration };
+    submapDmiTimings.set(st, timing);
+  }
+  return timing;
+}
+
+function msUntilNextDmiFrame(
+  st: LoadedIcon['meta']['states'][string],
+  op: DrawOp,
+  now: number,
+  moving: boolean,
+): number {
+  if (st.f <= 1 || (st.movement && !moving)) return Infinity;
+  const { ends, duration } = submapDmiTiming(st);
+  if (duration <= 0) return Infinity;
+  const playback = op.playback;
+  const elapsed = playback && st.loop
+    ? now - (playback.start ?? now)
+    : now - (playback?.start ?? 0);
+  const loops = op.oneShot ? 1 : st.loop ?? 0;
+  if (loops > 0 && elapsed >= duration * loops) return Infinity;
+  const t = Math.max(0, elapsed) % duration;
+  let low = 0, high = ends.length - 1;
+  while (low < high) {
+    const mid = (low + high) >>> 1;
+    if (t < ends[mid]) high = mid;
+    else low = mid + 1;
+  }
+  const remaining = ends[low] - t;
+  if (loops > 0 && elapsed + remaining >= duration * loops && low === ends.length - 1) {
+    return Infinity;
+  }
+  return Math.max(1, remaining);
+}
+
+export interface SubmapScheduleHint {
+  needMoreFrames: boolean;
+  needsRaf: boolean;
+  minDelayMs: number;
+  rafTargetWin: Window | null;
+}
+
 function sanitizeSubmapColor(raw: string | undefined): string {
   const s = (raw ?? '').trim();
   if (!s || s.toLowerCase() === 'none') return '#000';
@@ -277,8 +329,16 @@ export abstract class InGameShellController {
   private noticeToastTimer?: ReturnType<typeof setTimeout>;
   protected readonly subFrames = new WeakMap<SubMap, { ops?: DrawOp[]; assets: number; width: number; height: number; bg: string; indices?: number[] }>();
   protected readonly subOrders = new WeakMap<DrawOp[], { ops: DrawOp[]; subAnchors: Map<number, DrawOp> }>();
+  protected lastSubmapSchedule: SubmapScheduleHint = {
+    needMoreFrames: false,
+    needsRaf: false,
+    minDelayMs: Infinity,
+    rafTargetWin: null,
+  };
   private submapScratchCanvas?: HTMLCanvasElement;
   private submapScratchCtx?: CanvasRenderingContext2D | null;
+  private submapGroupCanvas?: HTMLCanvasElement;
+  private submapGroupCtx?: CanvasRenderingContext2D | null;
   readonly mapControls = new Map<string, MapControl>();
   readonly controlVisible = new Map<string, boolean>();
   readonly controlOverrides = new Map<string, Record<string, string>>();
@@ -947,6 +1007,7 @@ export abstract class InGameShellController {
   }
 
   canPopOut(w: GameWindow): boolean {
+    if (!w || !w.id || w.docked || w.overlay || w.utility || w.disabled) return false;
     const active = this.activeFrame(w);
     return canPopOutWindow({
       id: w.id,
@@ -1115,6 +1176,16 @@ export abstract class InGameShellController {
       : 'allow-scripts allow-forms allow-popups';
   }
 
+  protected markPopoutCloseTopic(w: GameWindow, rawHref: string): void {
+    const href = rawHref.replace(/^byond:\/\//i, '');
+    if (!href.startsWith('?')) return;
+    const p = parseParams(href.slice(1));
+    if (p.tgui === '1' && p.type === 'close') {
+      const st = this.activeFrameState(w);
+      if (st) st.popoutVisibleSeen = true;
+    }
+  }
+
   popOutWindow(id: string, opts?: { standalone?: boolean }): boolean {
     const w = this.windows.get(id);
     if (!w || !this.canPopOut(w)) return false;
@@ -1143,6 +1214,17 @@ export abstract class InGameShellController {
       labels: this.popOutLabels(),
       onFrameMessage: (data: unknown) => {
         if (this.listeners.signal.aborted || this.windows.get(w.id) !== w || !w.popout) return;
+        if (data && typeof data === 'object') {
+          const d = data as { dmrunTopic?: unknown; dmrunCall?: unknown; generation?: unknown };
+          const st = this.activeFrameState(w);
+          if (st && (d.generation === undefined || d.generation === st.gen)) {
+            if (typeof d.dmrunTopic === 'string') {
+              this.markPopoutCloseTopic(w, d.dmrunTopic);
+            } else if (typeof d.dmrunCall === 'string' && /^byond:\/\/\?/i.test(d.dmrunCall)) {
+              this.markPopoutCloseTopic(w, d.dmrunCall);
+            }
+          }
+        }
         this.onPopoutFrameMessage(w, data);
       },
       onResize: () => {
@@ -1660,7 +1742,9 @@ export abstract class InGameShellController {
     if (func) {
       if (!w) return;
       const item: FrameOutput = { func, text: content, ...(single && { single }) };
-      (w.replayBuffer ??= new WindowOutputReplayBuffer()).record(item);
+      if (this.canPopOut(w)) {
+        (w.replayBuffer ??= new WindowOutputReplayBuffer()).record(item);
+      }
       const state = this.activeFrameState(w);
       if (state && !state.ready) {
         state.queue.push(item);
@@ -1825,8 +1909,10 @@ export abstract class InGameShellController {
 
   protected applyWindowBounds(w: GameWindow, bounds: WindowBounds): void {
     Object.assign(w.box.style, floatingPosition(bounds.x, bounds.y));
-    w.frame.style.width = Math.max(0, bounds.width - (w.chrome?.width ?? 0)) + 'px';
-    w.frame.style.height = Math.max(0, bounds.height - (w.chrome?.height ?? 0)) + 'px';
+    const nextW = Math.max(0, bounds.width - (w.chrome?.width ?? 0)) + 'px';
+    const nextH = Math.max(0, bounds.height - (w.chrome?.height ?? 0)) + 'px';
+    if (w.frame.style.width !== nextW) w.frame.style.width = nextW;
+    if (w.frame.style.height !== nextH) w.frame.style.height = nextH;
     this.syncSubMaps(w);
     if (this.activeIframeDrag?.windowId === w.id) return;
     this.postBox(w);
@@ -2746,7 +2832,9 @@ export abstract class InGameShellController {
     const path = q < 0 ? rest : rest.slice(0, q);
     const query = q < 0 ? '' : rest.slice(q + 1);
     if (path === '') {
-      this.send({ t: 'topic', href: `?${query}`, ...(this.host.native && {window:from.id}) });
+      const href = `?${query}`;
+      this.markPopoutCloseTopic(from, href);
+      this.send({ t: 'topic', href, ...(this.host.native && {window:from.id}) });
       return;
     }
     const p = parseParams(query);
@@ -2765,18 +2853,31 @@ export abstract class InGameShellController {
         delete props.pos;
         if (!Object.keys(props).length) return;
       }
-      if (from.popout && !from.popout.closed && from.selfManaged && state &&
-          this.findWindow(id) === from && props['is-visible'] !== undefined) {
-        const wantVisible = skinFlag(props['is-visible'], true);
-        if (!wantVisible && !state.popoutVisibleSeen) {
-          // TGUI <Window> calls Byond.winset(windowId, { 'is-visible': false }) in its
-          // initial mount useLayoutEffect before recallWindowGeometry() shows the window.
-          // Suppress only the very first pre-layout hide right after initial loadDocument.
-          state.popoutVisibleSeen = true;
-          delete props['is-visible'];
+      if (from.popout && !from.popout.closed && (from.selfManaged || from.replayBuffer?.isTgui) && state) {
+        if (this.findWindow(id) === from && props['is-visible'] !== undefined) {
+          const wantVisible = skinFlag(props['is-visible'], true);
+          if (!wantVisible && !state.popoutVisibleSeen) {
+            // TGUI <Window> / Suspense / backend init can emit Byond.winset(id, { 'is-visible': false })
+            // multiple times before recallWindowGeometry() shows the window. Keep suppressing until
+            // 'is-visible': true or an explicit TGUI type=close topic arrives.
+            delete props['is-visible'];
+            if (!Object.keys(props).length) return;
+          } else if (wantVisible) {
+            state.popoutVisibleSeen = true;
+          }
+        } else if (!id) {
+          for (const key of Object.keys(props)) {
+            const dot = key.lastIndexOf('.');
+            if (dot < 0 || key.slice(dot + 1) !== 'is-visible') continue;
+            if (this.findWindow(key.slice(0, dot)) !== from) continue;
+            const wantVisible = skinFlag(props[key], true);
+            if (!wantVisible && !state.popoutVisibleSeen) {
+              delete props[key];
+            } else if (wantVisible) {
+              state.popoutVisibleSeen = true;
+            }
+          }
           if (!Object.keys(props).length) return;
-        } else if (wantVisible) {
-          state.popoutVisibleSeen = true;
         }
       }
       if (state && from.selfManaged && this.findWindow(id) === from && typeof geometrySequence === 'number' &&
@@ -2866,7 +2967,21 @@ export abstract class InGameShellController {
     return true;
   }
 
+  protected hasVisibleSubMap(): boolean {
+    if (this.subMaps.size === 0) return false;
+    for (const m of this.subMaps.values()) {
+      if (!m.canvas.hidden) return true;
+    }
+    return false;
+  }
+
   protected syncSubMaps(w: GameWindow): void {
+    if (this.subMaps.size === 0) return;
+    let hasChild = false;
+    for (const m of this.subMaps.values()) {
+      if (m.parent === w.id) { hasChild = true; break; }
+    }
+    if (!hasChild) return;
     const popout = w.popout && !w.popout.closed ? w.popout : undefined;
     const targetParent = popout?.container ?? w.box;
     const ox = popout ? 0 : w.frame.offsetLeft;
@@ -2895,7 +3010,9 @@ export abstract class InGameShellController {
       if (m.canvas.width !== width) { m.canvas.width = width; resized = true; }
       if (m.canvas.height !== height) { m.canvas.height = height; resized = true; }
       const hostHidden = popout ? !popout.visible : !this.shown(w);
-      m.canvas.hidden = !!m.hidden || hostHidden || cssW <= 0 || cssH <= 0;
+      const nextHidden = !!m.hidden || hostHidden || cssW <= 0 || cssH <= 0;
+      if (m.canvas.hidden && !nextHidden) resized = true;
+      m.canvas.hidden = nextHidden;
     }
     if (resized) this.scheduleSubmapDraw();
   }
@@ -3473,6 +3590,10 @@ export abstract class InGameShellController {
   drawSubMaps(now = performance.now(), animationChanged = false): boolean {
     const assets = assetRevision();
     let needMoreFrames = false;
+    let needsRaf = false;
+    let hasMainDocRaf = false;
+    let popoutRafWin: Window | null = null;
+    let minMsUntilNextFrame = Infinity;
 
     for (const [id, m] of this.subMaps) {
       if (m.canvas.hidden) continue;
@@ -3528,7 +3649,17 @@ export abstract class InGameShellController {
       const tickMs = batch?.tickMs ?? timing.tickMs;
       const authorityTime = batch?.worldTime !== undefined ? batch.worldTime * 100 : timing.authorityTime;
       const { offsets: subOffsets, active: subGliding } = this.syncSubmapGlides(id, rawOps, ops, tile, now, tickMs, authorityTime);
-      if (subGliding) needMoreFrames = true;
+      if (subGliding) {
+        needMoreFrames = true;
+        needsRaf = true;
+        if (m.canvas.ownerDocument === this.doc) {
+          hasMainDocRaf = true;
+        } else {
+          const dv = m.canvas.ownerDocument?.defaultView ?? null;
+          if (dv && typeof dv.requestAnimationFrame === 'function') popoutRafWin = dv;
+          else hasMainDocRaf = true;
+        }
+      }
       if (!subGliding && !animationChanged && last && !last.indices && last.ops === rawOps && last.assets === assets && last.width === width && last.height === height && last.bg === bg) {
         continue;
       }
@@ -3551,17 +3682,23 @@ export abstract class InGameShellController {
             if (op.icon && !failedIcon(op.icon)) {
               stable = false;
               needMoreFrames = true;
+              if (50 < minMsUntilNextFrame) minMsUntilNextFrame = 50;
             }
             continue;
           }
           const st = ic.meta.states[op.state] ?? ic.meta.states[''];
           if (!st) continue;
-          if (st.f > 1) {
-            hasAnimated = true;
-            needMoreFrames = true;
-          }
           const targetId = op.hitId ?? op.id;
-          const idx = opFrameIndex(st, op, now, true, this.submapMoving(targetId, now, id));
+          const moving = this.submapMoving(targetId, now, id);
+          const idx = opFrameIndex(st, op, now, true, moving);
+          if (st.f > 1) {
+            const nextMs = msUntilNextDmiFrame(st, op, now, moving);
+            if (Number.isFinite(nextMs)) {
+              hasAnimated = true;
+              needMoreFrames = true;
+              if (nextMs < minMsUntilNextFrame) minMsUntilNextFrame = nextMs;
+            }
+          }
           frameIndices.push(idx);
           const { cols } = ic.meta;
           ({ w, h } = ic.meta);
@@ -3668,6 +3805,12 @@ export abstract class InGameShellController {
       }
     }
 
+    this.lastSubmapSchedule = {
+      needMoreFrames,
+      needsRaf,
+      minDelayMs: minMsUntilNextFrame,
+      rafTargetWin: needsRaf ? (hasMainDocRaf ? null : popoutRafWin) : null,
+    };
     return needMoreFrames;
   }
 
@@ -4241,11 +4384,20 @@ export abstract class InGameShellController {
     if (!items.length || !(right > left && bottom > top)) return;
     const cw = right - left;
     const ch = bottom - top;
-    const surface = this.doc.createElement('canvas');
-    surface.width = cw;
-    surface.height = ch;
-    const sctx = surface.getContext('2d', { willReadFrequently: true });
+    let surface = this.submapGroupCanvas;
+    if (!surface) {
+      surface = this.doc.createElement('canvas');
+      this.submapGroupCanvas = surface;
+      this.submapGroupCtx = surface.getContext('2d', { willReadFrequently: true });
+    }
+    const sctx = this.submapGroupCtx;
     if (!sctx) return;
+    if (surface.width < cw) surface.width = cw;
+    if (surface.height < ch) surface.height = ch;
+    sctx.setTransform?.(1, 0, 0, 1, 0, 0);
+    sctx.globalAlpha = 1;
+    sctx.globalCompositeOperation = 'source-over';
+    sctx.clearRect(0, 0, cw, ch);
     for (const item of items) {
       withSurfaceClip(sctx, submapClip(item.op, x0 + left, y1 - top), () => {
         sctx.globalAlpha = item.op.alpha;
@@ -4265,7 +4417,7 @@ export abstract class InGameShellController {
     ctx.globalAlpha = anchor.alpha;
     ctx.globalCompositeOperation = blendMode(anchor.blend);
     withTransform(ctx, anchor.transform, left, top, cw, ch, (dx, dy) => {
-      ctx.drawImage(surface, dx, dy, cw, ch);
+      ctx.drawImage(surface, 0, 0, cw, ch, dx, dy, cw, ch);
     });
     ctx.globalAlpha = 1;
     ctx.globalCompositeOperation = 'source-over';

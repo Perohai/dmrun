@@ -195,15 +195,61 @@ if (window.__dmrunUtility) (function () {
   });
 })();
 if (window.__dmrunDockedChat) (function () {
-  var input = null, reported;
-  function scan() {
-    if (!input?.isConnected) input = document.querySelector('input.CommandBar__input');
-    if (reported === !!input) return;
-    reported = !!input;
+  var input = null, reported, mo = null;
+  function report(next) {
+    if (reported === next) return;
+    reported = next;
     parent.postMessage({ dmrunCommandInput: reported, generation: window.__dmrunDocument }, '*');
   }
-  new MutationObserver(scan).observe(document, { childList: true, subtree: true });
-  scan();
+  function matchInput(node) {
+    if (!node || node.nodeType !== 1) return null;
+    if (typeof node.matches === 'function' && node.matches('input.CommandBar__input')) return node;
+    if (node.childElementCount > 0 && typeof node.querySelector === 'function') {
+      return node.querySelector('input.CommandBar__input');
+    }
+    return null;
+  }
+  function observeForMount() {
+    if (!mo) return;
+    mo.disconnect();
+    mo.observe(document, { childList: true, subtree: true });
+  }
+  function observeAttachedInput(el) {
+    if (!mo) return;
+    mo.disconnect();
+    // Watch only the direct ancestor chain (no subtree) so rapid chat appends
+    // in sibling log containers never trigger MutationObserver callbacks.
+    for (var cur = el.parentElement; cur; cur = cur.parentElement) {
+      mo.observe(cur, { childList: true });
+    }
+  }
+  function onMutations(records) {
+    if (input) {
+      if (input.isConnected) return;
+      input = null;
+      report(false);
+      observeForMount();
+    }
+    for (var i = 0; i < records.length; i++) {
+      var added = records[i].addedNodes;
+      for (var j = 0; j < added.length; j++) {
+        var found = matchInput(added[j]);
+        if (found) {
+          input = found;
+          report(true);
+          observeAttachedInput(input);
+          return;
+        }
+      }
+    }
+  }
+  input = typeof document.querySelector === 'function' ? document.querySelector('input.CommandBar__input') : null;
+  report(!!input);
+  if (typeof MutationObserver === 'function') {
+    mo = new MutationObserver(onMutations);
+    if (input && input.isConnected) observeAttachedInput(input);
+    else observeForMount();
+  }
 })();
 // A browse document has a scoped HTTP base, but srcdoc exposes an opaque
 // location.href. Games also use that explicit href as a URL constructor base.
@@ -324,6 +370,13 @@ var dmrunSubMapTracker = (function () {
     var hasClip = ct > 0.5 || cr2 > 0.5 || cb > 0.5 || cl > 0.5;
     return { visible: visible, clip: hasClip ? [ct, cr2, cb, cl] : null };
   }
+  function observeTrackedHost(el) {
+    if (!el || !ro) return;
+    try { ro.observe(el); } catch (_) {}
+    if (el.parentElement && el.parentElement !== document.body && el.parentElement !== document.documentElement) {
+      try { ro.observe(el.parentElement); } catch (_) {}
+    }
+  }
   function syncAll() {
     rafId = 0;
     if (!tracked.size) return;
@@ -331,7 +384,7 @@ var dmrunSubMapTracker = (function () {
     for (var [id, entry] of tracked) {
       if (!entry.el || !entry.el.isConnected) {
         entry.el = findPlaceholder(entry.initPos[0], entry.initPos[1], entry.initSize[0], entry.initSize[1], id);
-        if (entry.el && ro) { try { ro.observe(entry.el); } catch (_) {} }
+        observeTrackedHost(entry.el);
       }
       if (!entry.el || !entry.el.isConnected) continue;
       var r = entry.el.getBoundingClientRect();
@@ -375,7 +428,7 @@ var dmrunSubMapTracker = (function () {
     }
     if (typeof MutationObserver === 'function' && (document.body || document.documentElement)) {
       mo = new MutationObserver(schedule);
-      mo.observe(document.body || document.documentElement, { childList: true, subtree: true, attributes: true, characterData: true });
+      mo.observe(document.body || document.documentElement, { childList: true, subtree: true });
     }
     document.addEventListener('scroll', schedule, true);
     window.addEventListener('resize', schedule);
@@ -440,7 +493,7 @@ var dmrunSubMapTracker = (function () {
       };
       tracked.set(id, entry);
       startWatching();
-      if (entry.el && ro) { try { ro.observe(entry.el); } catch (_) {} }
+      observeTrackedHost(entry.el);
       schedule();
       scheduleSettle(50);
       scheduleSettle(200);
@@ -1065,7 +1118,8 @@ if (window.__dmrunTgui) (function () {
 // Report the unobstructed TGUI titlebar text span to the parent host so it can
 // mount a parent-owned transparent drag strip for live, zero-feedback-loop dragging.
 var dmrunDragZoneTracker = (function () {
-  if (!window.__dmrunTgui || !window.__dmrunBrowserIds || window.__dmrunPopout || typeof document.querySelector !== 'function') {
+  var isTguiSay = Array.isArray(window.__dmrunBrowserIds) && window.__dmrunBrowserIds.includes('tgui_say');
+  if (!window.__dmrunTgui || !window.__dmrunBrowserIds || window.__dmrunPopout || isTguiSay || typeof document.querySelector !== 'function') {
     return { schedule: function () {}, sync: function () {} };
   }
   var lastKey = '__init__';
@@ -1094,7 +1148,8 @@ var dmrunDragZoneTracker = (function () {
     var w = Math.floor(right) - x;
     var h = Math.floor(bottom) - y;
     if (!Number.isFinite(w) || !Number.isFinite(h) || w < 24 || h < 14) return null;
-    if (typeof document.elementFromPoint === 'function') {
+    if (typeof document.elementFromPoint === 'function' &&
+        document.querySelector('.Modal, .Dropdown__menu')) {
       var midX = x + w * 0.5;
       var midY = y + h * 0.5;
       var pts = [

@@ -369,27 +369,68 @@ export class FloatingWindowManager {
   }
 
   private bindPointer(id: string, entry: FloatingWindow, target: HTMLElement, signal: AbortSignal, edge?: ResizeEdge) {
-    let drag: { pointer: number; x: number; y: number; bounds: WindowBounds } | undefined;
+    let drag: {
+      pointer: number;
+      x: number;
+      y: number;
+      bounds: WindowBounds;
+      moved: boolean;
+      lastDx: number;
+      lastDy: number;
+      pending?: { dx: number; dy: number };
+      raf?: number;
+    } | undefined;
     const body = target.ownerDocument.body;
     const host = target.ownerDocument.defaultView;
-    const stop = () => {
+    const applyMove = (active: NonNullable<typeof drag>, dx: number, dy: number) => {
+      active.lastDx = dx;
+      active.lastDy = dy;
+      if (edge) {
+        entry.options.onUserResize?.();
+        this.resize(id, edge, dx, dy, active.bounds);
+      } else {
+        this.move(id, active.bounds.x + dx, active.bounds.y + dy);
+      }
+    };
+    const cancelRaf = (active: NonNullable<typeof drag>) => {
+      if (active.raf !== undefined) {
+        host?.cancelAnimationFrame?.(active.raf);
+        active.raf = undefined;
+      }
+    };
+    const stop = (flush = false) => {
       if (!drag) return;
-      const { pointer } = drag;
+      const active = drag;
+      cancelRaf(active);
+      const pending = active.pending;
+      active.pending = undefined;
       drag = undefined;
       this.drag = undefined;
       body?.classList.remove('floating-drag');
-      host?.removeEventListener('blur', stop);
-      if (target.hasPointerCapture?.(pointer)) target.releasePointerCapture(pointer);
+      host?.removeEventListener('blur', onBlur);
+      if (target.hasPointerCapture?.(active.pointer)) target.releasePointerCapture(active.pointer);
+      if (flush && pending) {
+        applyMove(active, pending.dx, pending.dy);
+      }
     };
+    const onBlur = () => stop(false);
     target.style.touchAction = 'none';
     target.addEventListener('pointerdown', (event) => {
       if (this.drag || !entry.visible || entry.minimized || event.button !== 0 ||
           (event.target as Element | null)?.closest('button, input, a')) return;
       target.setPointerCapture(event.pointerId);
-      drag = { pointer: event.pointerId, x: event.clientX, y: event.clientY, bounds: entry.bounds };
-      this.drag = { id, stop };
+      drag = {
+        pointer: event.pointerId,
+        x: event.clientX,
+        y: event.clientY,
+        bounds: entry.bounds,
+        moved: false,
+        lastDx: NaN,
+        lastDy: NaN,
+      };
+      this.drag = { id, stop: () => stop(false) };
       body?.classList.add('floating-drag');
-      host?.addEventListener('blur', stop);
+      host?.addEventListener('blur', onBlur);
       this.focus(id);
       entry.options.box?.focus?.({ preventScroll: true });
       event.preventDefault();
@@ -397,17 +438,40 @@ export class FloatingWindowManager {
     target.addEventListener('pointermove', (event) => {
       if (!drag || drag.pointer !== event.pointerId) return;
       const dx = event.clientX - drag.x, dy = event.clientY - drag.y;
-      if (edge) {
-        entry.options.onUserResize?.();
-        this.resize(id, edge, dx, dy, drag.bounds);
+      drag.moved = true;
+      if (typeof host?.requestAnimationFrame === 'function') {
+        drag.pending = { dx, dy };
+        if (drag.raf === undefined) {
+          const active = drag;
+          active.raf = host.requestAnimationFrame(() => {
+            active.raf = undefined;
+            if (drag !== active || !active.pending) return;
+            const { dx: pdx, dy: pdy } = active.pending;
+            active.pending = undefined;
+            applyMove(active, pdx, pdy);
+          });
+        }
       } else {
-        this.move(id, drag.bounds.x + dx, drag.bounds.y + dy);
+        applyMove(drag, dx, dy);
       }
     }, { signal });
-    for (const type of ['pointerup', 'pointercancel', 'lostpointercapture'] as const) {
-      target.addEventListener(type, (event) => { if (drag?.pointer === event.pointerId) stop(); }, { signal });
-    }
-    signal.addEventListener('abort', stop, { once: true });
+    target.addEventListener('pointerup', (event) => {
+      if (drag?.pointer !== event.pointerId) return;
+      if (drag.moved && typeof event.clientX === 'number' && typeof event.clientY === 'number') {
+        const dx = event.clientX - drag.x, dy = event.clientY - drag.y;
+        if (drag.pending || dx !== drag.lastDx || dy !== drag.lastDy) {
+          drag.pending = { dx, dy };
+        }
+      }
+      stop(true);
+    }, { signal });
+    target.addEventListener('lostpointercapture', (event) => {
+      if (drag?.pointer === event.pointerId) stop(true);
+    }, { signal });
+    target.addEventListener('pointercancel', (event) => {
+      if (drag?.pointer === event.pointerId) stop(false);
+    }, { signal });
+    signal.addEventListener('abort', () => stop(false), { once: true });
   }
 
   setCanMinimize(id: string, canMinimize: boolean) {

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 import { JSDOM, VirtualConsole } from 'jsdom';
-import { isDragZonePayload, prepareDocument } from '../dist/browse.js';
+import { BRIDGE, isDragZonePayload, prepareDocument } from '../dist/browse.js';
 import {
   MAX_HIDDEN_KEPT_POPOUTS,
   MAX_NATIVE_POPOUT_POOL,
@@ -13,8 +13,10 @@ import {
   canPopOutWindow,
   computePopOutGeometry,
   formatPopOutFeatures,
+  openPopOutWindow,
   safePopupWindowName,
 } from '../dist/window-popout.js';
+import { FloatingWindowManager } from '../dist/window-manager.js';
 import { NativeShell } from '../dist/native-shell.js';
 import { icons } from '../dist/sprites.js';
 import { InGameShellController, WebGameHostAdapter } from '../dist/ingame-shell.js';
@@ -1710,5 +1712,526 @@ test('P0 (Flat Style) & P1: popout CSS/chrome, pointer capture, focus forwarding
     assert.equal(tguiReceived, 1, 'non-Alt mousedown inside .Window__content must reach TGUI');
   } finally {
     bDom.window.close();
+  }
+});
+
+test('P0 regression: Web TGUI pop-out stays popped out across multiple pre-visible is-visible=false calls and closes cleanly after is-visible=true or type=close', (t) => {
+  const { window, shell } = installNativeShellDom(t);
+  shell.handleHostMessage({ t: 'native_settings_state', standaloneGameWindows: false });
+  setLocale('en');
+
+  const opened = [];
+  window.open = () => {
+    const mock = createMockPopupDom(window, 620, 480);
+    opened.push(mock);
+    return mock.popWin;
+  };
+
+  const enc = (obj) => encodeURIComponent(JSON.stringify(obj));
+  shell.handleHostMessage({
+    t: 'browse',
+    options: 'window=tgui-window-bounce;file=tgui.html;titlebar=0;size=520x420',
+    html: '<html><head></head><body><div id="tgui-root"></div></body></html>',
+  });
+  shell.handleHostMessage({ t: 'winset', control: 'tgui-window-bounce', params: 'is-visible=true;title=Airlock Console' });
+  shell.handleHostMessage({ t: 'output', control: 'tgui-window-bounce:update', text: enc({ type: 'asset/stylesheet', payload: 'tgui.css' }) });
+  shell.handleHostMessage({ t: 'output', control: 'tgui-window-bounce:update', text: enc({ type: 'update', payload: { data: { open: 1 } } }) });
+
+  const w = shell.windows.get('tgui-window-bounce');
+  assert.ok(w);
+  assert.equal(shell.popOutWindow('tgui-window-bounce'), true);
+  const pop1 = opened[0];
+  const st1 = shell.frameOutput.get(w.popout.frame);
+  pop1.emitFromFrame({ dmrunDocumentLoaded: st1.gen });
+
+  // Multiple pre-layout is-visible=false emissions (e.g. backend init + Window mount + Suspense remount)
+  // must NEVER close the Web popup or bounce TGUI back into the main page!
+  pop1.emitFromFrame({ dmrunCall: 'byond://winset?id=tgui-window-bounce&is-visible=false', generation: st1.gen });
+  pop1.emitFromFrame({ dmrunCall: 'byond://winset?id=tgui-window-bounce&is-visible=false', generation: st1.gen });
+  pop1.emitFromFrame({ dmrunCall: 'byond://winset?id=&tgui-window-bounce.is-visible=false', generation: st1.gen });
+  assert.equal(pop1.isClosed(), false, 'repeated pre-visible hides must NOT close Web popup');
+  assert.ok(w.popout && !w.popout.closed, 'window must stay popped out');
+  assert.equal(w.box.classList.contains('win-popped-out'), true);
+
+  // Once TGUI finishes layout and sends is-visible=true, subsequent user-triggered is-visible=false closes cleanly.
+  pop1.emitFromFrame({ dmrunCall: 'byond://winset?id=tgui-window-bounce&is-visible=true', generation: st1.gen });
+  assert.equal(pop1.isClosed(), false);
+  pop1.emitFromFrame({ dmrunCall: 'byond://winset?id=tgui-window-bounce&is-visible=false', generation: st1.gen });
+  assert.equal(pop1.isClosed(), true, 'post-visible is-visible=false must close Web popup cleanly');
+  assert.equal(w.popout, undefined);
+
+  // Even if is-visible=true was never sent, clicking TGUI close (type=close topic) arms popoutVisibleSeen so is-visible=false closes cleanly!
+  shell.handleHostMessage({ t: 'winset', control: 'tgui-window-bounce', params: 'is-visible=true' });
+  assert.equal(shell.popOutWindow('tgui-window-bounce'), true);
+  const pop2 = opened[1];
+  const st2 = shell.frameOutput.get(w.popout.frame);
+  pop2.emitFromFrame({ dmrunDocumentLoaded: st2.gen });
+  pop2.emitFromFrame({ dmrunCall: 'byond://winset?id=tgui-window-bounce&is-visible=false', generation: st2.gen });
+  assert.equal(pop2.isClosed(), false, 'pre-close hide stays popped out');
+  pop2.emitFromFrame({ dmrunTopic: '?tgui=1&window_id=tgui-window-bounce&type=close', generation: st2.gen });
+  pop2.emitFromFrame({ dmrunCall: 'byond://winset?id=tgui-window-bounce&is-visible=false', generation: st2.gen });
+  assert.equal(pop2.isClosed(), true, 'explicit TGUI type=close must allow is-visible=false to close Web popup');
+  assert.equal(w.popout, undefined);
+
+  // Also test byond://?tgui=1&...&type=close via dmrunCall (cef_to_byond path).
+  shell.handleHostMessage({ t: 'winset', control: 'tgui-window-bounce', params: 'is-visible=true' });
+  assert.equal(shell.popOutWindow('tgui-window-bounce'), true);
+  const pop3 = opened[2];
+  const st3 = shell.frameOutput.get(w.popout.frame);
+  pop3.emitFromFrame({ dmrunDocumentLoaded: st3.gen });
+  pop3.emitFromFrame({ dmrunCall: 'byond://?tgui=1&window_id=tgui-window-bounce&type=close', generation: st3.gen });
+  pop3.emitFromFrame({ dmrunCall: 'byond://winset?id=tgui-window-bounce&is-visible=false', generation: st3.gen });
+  assert.equal(pop3.isClosed(), true, 'dmrunCall type=close must allow is-visible=false to close Web popup');
+});
+
+test('P0-F1: output() skips replayBuffer on non-popout windows and WindowOutputReplayBuffer extracts type in O(1) without JSON.parse on fast path', (t) => {
+  const { shell } = installNativeShellDom(t);
+  shell.handleHostMessage({ t: 'native_settings_state', standaloneGameWindows: false });
+  shell.installSkin({
+    windows: {
+      mapwindow: {
+        elems: [
+          { id: 'mapwindow', type: 'MAIN', size: '640x480', 'is-default': 'true' },
+          { id: 'map', type: 'MAP', pos: '0,0', size: '640x480', anchor1: '0,0', anchor2: '100,100', 'is-default': 'true' },
+          { id: 'escape_menu', type: 'BROWSER', pos: '0,0', size: '640x480', anchor1: '0,0', anchor2: '100,100', 'is-visible': 'false' },
+        ],
+      },
+      infowindow: { elems: [{ id: 'infowindow', type: 'MAIN' }, { id: 'statbrowser', type: 'BROWSER', 'is-visible': 'true' }] },
+      outputwindow: { elems: [{ id: 'outputwindow', type: 'MAIN' }, { id: 'browseroutput', type: 'BROWSER', 'is-visible': 'true' }] },
+    },
+  });
+
+  shell.handleHostMessage({ t: 'browse', options: 'window=browseroutput;file=chat.html', html: '<html><body>Chat</body></html>' });
+  shell.handleHostMessage({ t: 'browse', options: 'window=statbrowser;file=stat.html', html: '<html><body>Stat</body></html>' });
+  shell.handleHostMessage({ t: 'browse', options: 'window=tgui_say;file=tgui.html', html: '<html><body>Say</body></html>' });
+  shell.handleHostMessage({ t: 'browse', options: 'window=tooltip;size=1x1', html: '<html><body>Tip</body></html>' });
+  shell.handleHostMessage({ t: 'browse', options: 'window=escape_menu;size=640x480', html: '<html><body>Esc</body></html>' });
+
+  const enc = (obj) => encodeURIComponent(JSON.stringify(obj));
+  const payload = enc({ type: 'chat/message', payload: 'hello station' });
+  for (const id of ['browseroutput', 'statbrowser', 'tgui_say', 'tooltip', 'escape_menu']) {
+    const winObj = shell.findWindow(id);
+    assert.ok(winObj, `${id} window should exist`);
+    shell.handleHostMessage({ t: 'output', control: `${id}:update`, text: payload });
+    assert.equal(winObj.replayBuffer, undefined, `${id} must not allocate replayBuffer`);
+  }
+
+  // Fast-path WindowOutputReplayBuffer avoids JSON.parse on standard large TGUI JSON payloads (including UTF-8 near slice boundary).
+  const buf = new WindowOutputReplayBuffer();
+  const origParse = JSON.parse;
+  let parseCalls = 0;
+  JSON.parse = (...args) => { parseCalls++; return origParse(...args); };
+  t.after(() => { JSON.parse = origParse; });
+
+  const bigUtf8 = enc({ type: 'update', payload: { text: '空间站'.repeat(8000), num: 42 } });
+  buf.record({ func: 'update', text: bigUtf8 });
+  buf.record({ func: 'update', text: enc({ type: 'ping' }) });
+  buf.record({ func: 'update', text: enc({ type: 'asset/stylesheet', payload: 'a.css' }) });
+  buf.record({ func: 'customFn', text: 'plain=1&other=2' });
+  assert.equal(parseCalls, 0, 'fast path must extract TGUI type and skip non-JSON without calling JSON.parse');
+  assert.equal(buf.isTgui, true);
+  assert.equal(buf.snapshot().length, 3);
+
+  // Fallback still parses when "type" is not the first key or contains escape chars.
+  buf.record({ func: 'update', text: enc({ payload: { ok: 1 }, type: 'data' }) });
+  buf.record({ func: 'update', text: encodeURIComponent('{"type":"asset\\/mappings","payload":{}}') });
+  assert.equal(parseCalls, 2, 'non-first-key or escaped type falls back cleanly to JSON.parse');
+  assert.equal(buf.snapshot().length, 5);
+});
+
+test('P0-F2: submap loop skips empty/hidden ops, uses setTimeout for discrete DMI animations, targets popout rAF for gliding popouts, and pools group scratch canvas', (t) => {
+  const { window, document, shell } = installNativeShellDom(t);
+  shell.handleHostMessage({ t: 'native_settings_state', standaloneGameWindows: false });
+
+  let mainRafCalls = 0;
+  const origRaf = globalThis.requestAnimationFrame;
+  globalThis.requestAnimationFrame = (fn) => {
+    mainRafCalls++;
+    return origRaf(fn);
+  };
+  t.after(() => { globalThis.requestAnimationFrame = origRaf; });
+
+  // 1) handleSubmapOps with 0 submaps must NOT schedule rAF!
+  shell.handleSubmapOps({ cam: { width: 32, height: 32, iconSize: 32, ops: [] } });
+  assert.equal(mainRafCalls, 0, 'handleSubmapOps with 0 submaps must not schedule rAF');
+
+  // 2) Discrete multi-frame DMI animation computes minDelayMs and uses setTimeout instead of main rAF!
+  const animPath = 'icons/obj/p0f2_anim.dmi';
+  icons.set(animPath, {
+    img: { width: 64, height: 32, naturalWidth: 64, naturalHeight: 32 },
+    meta: { w: 32, h: 32, cols: 2, states: { '': { o: 0, d: 1, f: 2, delays: [2, 2] } } },
+  });
+  t.after(() => icons.delete(animPath));
+
+  shell.handleHostMessage({
+    t: 'browse',
+    options: 'window=anim_win;title=Anim;size=240x240',
+    html: '<html><body>Anim</body></html>',
+  });
+  shell.handleHostMessage({
+    t: 'winset',
+    control: 'anim_map',
+    params: 'parent=anim_win;type=map;pos=0,0;size=128x128;is-visible=true',
+  });
+  const animSub = shell.subMaps.get('anim_map');
+  const noopCtx = () => ({
+    fillStyle: '',
+    globalAlpha: 1,
+    globalCompositeOperation: 'source-over',
+    imageSmoothingEnabled: false,
+    clearRect() {},
+    fillRect() {},
+    setTransform() {},
+    save() {},
+    restore() {},
+    beginPath() {},
+    rect() {},
+    clip() {},
+    drawImage() {},
+    getImageData: (_x, _y, w, h) => ({ data: new Uint8ClampedArray(w * h * 4) }),
+    putImageData() {},
+  });
+  animSub.canvas.getContext = noopCtx;
+  shell.subBatches.set('anim_map', {
+    width: 32,
+    height: 32,
+    iconSize: 32,
+    ops: [{
+      id: 1, icon: animPath, state: '', dir: 2, plane: 0, layer: 2, sub: 0, seq: 0,
+      tx: 0, ty: 0, px: 0, py: 0, alpha: 1, colors: [], blend: 0, abs: [0, 0], mo: 1, screen: true,
+    }],
+  });
+  const keepAnim = shell.drawSubMaps(1000);
+  assert.equal(keepAnim, true);
+  assert.equal(shell.lastSubmapSchedule.needsRaf, false, 'discrete DMI animation must not require 60-144Hz rAF');
+  assert.ok(shell.lastSubmapSchedule.minDelayMs >= 190 && shell.lastSubmapSchedule.minDelayMs <= 200);
+
+  // When hidden, handleSubmapOps does not schedule rAF!
+  shell.show(shell.windows.get('anim_win'), false);
+  assert.equal(animSub.canvas.hidden, true);
+  mainRafCalls = 0;
+  shell.handleSubmapOps({ anim_map: shell.subBatches.get('anim_map') });
+  assert.equal(mainRafCalls, 0, 'handleSubmapOps with only hidden submaps must not schedule rAF');
+
+  // 3) Popped-out gliding submap routes rAF to popWin.requestAnimationFrame instead of main window rAF!
+  shell.show(shell.windows.get('anim_win'), true);
+  let popRafCalls = 0;
+  window.open = () => {
+    const mock = createMockPopupDom(window, 400, 320);
+    mock.popWin.requestAnimationFrame = () => { popRafCalls++; return 99; };
+    mock.popWin.cancelAnimationFrame = () => {};
+    return mock.popWin;
+  };
+  assert.equal(shell.popOutWindow('anim_win'), true);
+  shell.subMaps.get('anim_map').canvas.getContext = noopCtx;
+  shell.cancelSubmapSchedule();
+  mainRafCalls = 0;
+  popRafCalls = 0;
+  shell.handleSubmapOps({
+    anim_map: {
+      width: 64,
+      height: 64,
+      iconSize: 32,
+      ops: [
+        { id: 10, hitId: 10, turfId: 10, glideAnchor: [0, 0], icon: animPath, state: '', dir: 2, plane: 0, layer: 2, sub: 0, seq: 0, tx: 0, ty: 0, px: 0, py: 0, alpha: 1, colors: [], blend: 0, abs: [0, 0], mo: 1, screen: true },
+        { id: 20, hitId: 20, glide: 8, glideAnchor: [0, 0], icon: animPath, state: '', dir: 2, plane: 0, layer: 4, sub: 0, seq: 1, tx: 0, ty: 0, px: 0, py: 0, alpha: 1, colors: [], blend: 0, abs: [0, 0], mo: 1, screen: true },
+      ],
+    },
+  });
+  assert.equal(popRafCalls, 1, 'popped-out submap must schedule on popup rAF');
+  assert.equal(mainRafCalls, 0, 'popped-out submap must NOT wake main overlay rAF');
+
+  // 4) drawSubmapGroup pools a single scratch <canvas> across repeated group draws!
+  let canvasCreates = 0;
+  const origCreate = document.createElement.bind(document);
+  document.createElement = (tag, opts) => {
+    const el = origCreate(tag, opts);
+    if (String(tag).toLowerCase() === 'canvas') {
+      canvasCreates++;
+      el.getContext = noopCtx;
+    }
+    return el;
+  };
+  const anchor = {
+    id: 1, icon: animPath, state: '', dir: 2, plane: 0, layer: 4, sub: 0, seq: 0,
+    tx: 0, ty: 0, px: 0, py: 0, alpha: 1, colors: [], blend: 0, mo: 1, screen: true, group: 1, groupAnchor: true,
+  };
+  const member = {
+    id: 2, icon: animPath, state: '', dir: 2, plane: 0, layer: 4, sub: 0, seq: 1,
+    tx: 0, ty: 0, px: 0, py: 0, alpha: 1, colors: [], blend: 0, mo: 1, screen: true, group: 1,
+  };
+  const frameOf = new Map([[member, { op: member, ic: icons.get(animPath), sx: 0, sy: 0, x: 0, y: 0 }]]);
+  const targetCtx = noopCtx();
+  shell.drawSubmapGroup(targetCtx, anchor, [member], frameOf, 0, 32, 32);
+  const afterFirst = canvasCreates;
+  assert.ok(afterFirst >= 1, 'initial group draw allocates pooled scratch canvas');
+  shell.drawSubmapGroup(targetCtx, anchor, [member], frameOf, 0, 32, 32);
+  shell.drawSubmapGroup(targetCtx, anchor, [member], frameOf, 0, 32, 32);
+  shell.drawSubmapGroup(targetCtx, anchor, [member], frameOf, 0, 32, 32);
+  assert.equal(canvasCreates, afterFirst, 'subsequent drawSubmapGroup calls must reuse pooled scratch canvas with zero allocations');
+});
+
+test('P1-4 / P1-F4: reflow elimination on syncSubMaps, applyWindowBounds, FloatingWindowManager rAF, popout resize rAF, titlebarTopInset cache, and handleWindowState diff', (t) => {
+  const { window, document, shell, sent } = installNativeShellDom(t);
+  shell.handleHostMessage({ t: 'native_settings_state', standaloneGameWindows: false });
+
+  // 1) syncSubMaps early-returns without reading w.frame.offsetLeft/offsetTop when no submaps exist!
+  shell.handleHostMessage({
+    t: 'browse',
+    options: 'window=drag_win;title=Drag;size=320x240',
+    html: '<html><body>Drag</body></html>',
+  });
+  const w = shell.windows.get('drag_win');
+  let offsetReads = 0;
+  Object.defineProperty(w.frame, 'offsetLeft', { get: () => { offsetReads++; return 0; }, configurable: true });
+  Object.defineProperty(w.frame, 'offsetTop', { get: () => { offsetReads++; return 34; }, configurable: true });
+  shell.syncSubMaps(w);
+  assert.equal(offsetReads, 0, 'syncSubMaps must not read offsetLeft/offsetTop when no submap belongs to w');
+
+  // 2) applyWindowBounds does not rewrite w.frame.style.width/height during pure drags!
+  let widthWrites = 0;
+  let heightWrites = 0;
+  const origWidthDesc = Object.getOwnPropertyDescriptor(window.CSSStyleDeclaration.prototype, 'width');
+  const origHeightDesc = Object.getOwnPropertyDescriptor(window.CSSStyleDeclaration.prototype, 'height');
+  const styleProxy = w.frame.style;
+  let curW = styleProxy.width;
+  let curH = styleProxy.height;
+  Object.defineProperty(styleProxy, 'width', {
+    get: () => curW,
+    set: (v) => { widthWrites++; curW = v; },
+    configurable: true,
+  });
+  Object.defineProperty(styleProxy, 'height', {
+    get: () => curH,
+    set: (v) => { heightWrites++; curH = v; },
+    configurable: true,
+  });
+  const curBounds = shell.floating.getBounds('drag_win');
+  shell.applyWindowBounds(w, { ...curBounds, x: curBounds.x + 20, y: curBounds.y + 15 });
+  shell.applyWindowBounds(w, { ...curBounds, x: curBounds.x + 40, y: curBounds.y + 30 });
+  assert.equal(widthWrites, 0, 'pure drag must not write frame.style.width');
+  assert.equal(heightWrites, 0, 'pure drag must not write frame.style.height');
+  if (origWidthDesc) delete styleProxy.width;
+  if (origHeightDesc) delete styleProxy.height;
+
+  // 3) handleWindowState skips redundant stage_rect/layout when geometry/mode fields did not change!
+  shell.handleHostMessage({ t: 'window_state', maximized: false, fullscreen: false, frameless: true, platform: 'linux' });
+  sent.length = 0;
+  shell.handleHostMessage({ t: 'window_state', maximized: false, fullscreen: false, frameless: true, platform: 'linux' });
+  assert.equal(sent.some((m) => m.t === 'stage_rect'), false, 'unchanged window_state must not force reportStageRect');
+
+  // 4) handleStorage reuses cached titlebarTopInset without calling getBoundingClientRect() on every call!
+  const titlebar = document.getElementById('game-titlebar');
+  let rectCalls = 0;
+  titlebar.getBoundingClientRect = () => { rectCalls++; return { height: 34, width: 1280, top: 0, left: 0, right: 1280, bottom: 34 }; };
+  shell.handleHostMessage({ t: 'window_state', maximized: true, fullscreen: false, frameless: true, platform: 'linux' });
+  rectCalls = 0;
+  shell.handleStorage({ op: 'get', key: 'k1' });
+  shell.handleStorage({ op: 'get', key: 'k2' });
+  shell.handleStorage({ op: 'set', key: 'k3', value: '{"pos":[10,40]}' });
+  assert.equal(rectCalls, 0, 'handleStorage must use cached titlebar height instead of forcing reflow');
+
+  // 5) FloatingWindowManager coalesces pointermove via rAF and flushes final coordinates on pointerup!
+  const rafQueue = [];
+  const fakeHost = Object.assign(new window.EventTarget(), {
+    requestAnimationFrame: (fn) => { rafQueue.push(fn); return rafQueue.length; },
+    cancelAnimationFrame: (id) => { rafQueue[id - 1] = null; },
+  });
+  const fakeDoc = {
+    defaultView: fakeHost,
+    body: { classList: { add() {}, remove() {} } },
+    createElement: () => makeFakeEl(),
+  };
+  function makeFakeEl() {
+    const el = Object.assign(new window.EventTarget(), {
+      ownerDocument: fakeDoc,
+      children: [],
+      style: {},
+      dataset: {},
+      append(c) { this.children.push(c); },
+      remove() {},
+      setAttribute() {},
+      contains: () => false,
+      setPointerCapture() {},
+      hasPointerCapture: () => false,
+      releasePointerCapture() {},
+      closest: () => null,
+    });
+    return el;
+  }
+  const box = makeFakeEl();
+  const bar = makeFakeEl();
+  box.append(bar);
+  let applyCount = 0;
+  const fwm = new FloatingWindowManager({ width: 1000, height: 800 });
+  fwm.register('coalesce', { x: 100, y: 100, width: 300, height: 200 }, {
+    box,
+    titlebar: bar,
+    applyBounds: () => { applyCount++; },
+  });
+  applyCount = 0;
+  const firePtr = (el, name, x, y) => el.dispatchEvent(Object.assign(new window.Event(name, { cancelable: true }), {
+    button: 0, pointerId: 1, clientX: x, clientY: y,
+  }));
+  firePtr(bar, 'pointerdown', 100, 100);
+  firePtr(bar, 'pointermove', 120, 110);
+  firePtr(bar, 'pointermove', 140, 120);
+  firePtr(bar, 'pointermove', 160, 130);
+  assert.equal(applyCount, 0, 'pointermove burst must coalesce behind 1 rAF');
+  assert.equal(rafQueue.length, 1);
+  rafQueue[0](16);
+  assert.equal(applyCount, 1);
+  assert.deepEqual(fwm.getBounds('coalesce'), { x: 160, y: 130, width: 300, height: 200 });
+  firePtr(bar, 'pointermove', 180, 145);
+  firePtr(bar, 'pointerup', 185, 150);
+  assert.deepEqual(fwm.getBounds('coalesce'), { x: 185, y: 150, width: 300, height: 200 }, 'pointerup must flush final coordinates');
+
+  // 6) openPopOutWindow coalesces popup resize via popup.requestAnimationFrame when available!
+  const popRafs = [];
+  let resizeEvents = 0;
+  const mockPop = createMockPopupDom(window, 500, 400);
+  mockPop.popWin.requestAnimationFrame = (fn) => { popRafs.push(fn); return popRafs.length; };
+  mockPop.popWin.cancelAnimationFrame = (id) => { popRafs[id - 1] = null; };
+  window.open = () => mockPop.popWin;
+  const popSess = openPopOutWindow({
+    hostWin: window,
+    id: 'resize_coalesce',
+    title: 'Resize',
+    labels: { dockBack: 'Dock', contentLabel: (x) => x },
+    onFrameMessage() {},
+    onResize: () => { resizeEvents++; },
+    onDockBack() {},
+    onUserClosed() {},
+  });
+  assert.ok(popSess);
+  mockPop.popWin.dispatchEvent(new mockPop.popWin.Event('resize'));
+  mockPop.popWin.dispatchEvent(new mockPop.popWin.Event('resize'));
+  mockPop.popWin.dispatchEvent(new mockPop.popWin.Event('resize'));
+  assert.equal(resizeEvents, 0, 'popup resize burst must coalesce via popup rAF');
+  assert.equal(popRafs.length, 1);
+  popRafs[0](16);
+  assert.equal(resizeEvents, 1);
+  popSess.closeFromHost();
+});
+
+test('P1-F3: browse.ts avoids MutationObserver storms in __dmrunDockedChat, dmrunSubMapTracker, and dmrunDragZoneTracker', () => {
+  // 1) dmrunSubMapTracker must NOT observe characterData: true on document.body!
+  assert.doesNotMatch(BRIDGE, /characterData\s*:\s*true/, 'dmrunSubMapTracker must not observe characterData: true');
+
+  // 2) dmrunDragZoneTracker skips tgui_say and gates elementFromPoint behind .Modal / .Dropdown__menu!
+  const html = prepareDocument(
+    `<!doctype html><html><head></head><body>
+      <div class="TitleBar"><div class="TitleBar__dragZone"></div><div class="TitleBar__title">Monitor</div></div>
+    </body></html>`,
+    { selfManaged: true, box: { getBoundingClientRect: () => ({ left: 0, top: 0, width: 400, height: 300 }) }, frame: { getBoundingClientRect: () => ({ width: 400, height: 300 }) } },
+    91,
+    '',
+    { x: 0, y: 0, width: 400, height: 300, vw: 1280, vh: 720, top: 0, requestedWidth: 400, requestedHeight: 300 },
+    ['tgui-window-perf'],
+  );
+  const dom = new JSDOM(html, { url: 'http://127.0.0.1:45123/', virtualConsole: new VirtualConsole() });
+  try {
+    const bw = dom.window;
+    const bd = bw.document;
+    const dragZone = bd.querySelector('.TitleBar__dragZone');
+    const titleEl = bd.querySelector('.TitleBar__title');
+    dragZone.getBoundingClientRect = () => ({ left: 0, top: 0, right: 400, bottom: 32, width: 400, height: 32 });
+    titleEl.getBoundingClientRect = () => ({ left: 40, top: 6, right: 320, bottom: 26, width: 280, height: 20 });
+    let hitTestCalls = 0;
+    bd.elementFromPoint = () => { hitTestCalls++; return dragZone; };
+
+    const sb = {
+      EventTarget: class extends EventTarget {},
+      URL,
+      URLSearchParams,
+      location: { href: 'about:srcdoc', assign() {}, replace() {} },
+      document: bd,
+      Element: bw.Element,
+      HTMLElement: bw.HTMLElement,
+      getComputedStyle: bw.getComputedStyle.bind(bw),
+      screen: {},
+      console: { log() {}, warn() {}, error() {} },
+      parent: { postMessage() {} },
+      frameElement: null,
+      innerWidth: 400,
+      innerHeight: 300,
+      XMLHttpRequest: function () {},
+      MouseEvent: bw.MouseEvent,
+      SubmitEvent: class extends Event {},
+      HTMLFormElement: undefined,
+      MutationObserver: undefined,
+      setTimeout: (fn) => { fn(); return 1; },
+      clearTimeout() {},
+      requestAnimationFrame: (fn) => { fn(0); return 1; },
+      navigation: undefined,
+      addEventListener() {},
+      removeEventListener() {},
+    };
+    sb.XMLHttpRequest.prototype = { open() {}, send() {}, setRequestHeader() {}, status: 200, statusText: 'OK', responseText: '', response: '' };
+    sb.window = sb;
+    const ctx = vm.createContext(sb);
+    for (const s of bd.querySelectorAll('script')) {
+      if (s.textContent) vm.runInContext(s.textContent, ctx);
+    }
+    assert.equal(hitTestCalls, 0, 'dmrunDragZoneTracker must skip elementFromPoint when no .Modal or .Dropdown__menu exists');
+  } finally {
+    dom.window.close();
+  }
+
+  // 3) tgui_say does not attach MutationObserver for dmrunDragZoneTracker!
+  const sayHtml = prepareDocument(
+    '<!doctype html><html><head></head><body><div class="window">Say</div></body></html>',
+    { selfManaged: true, box: { getBoundingClientRect: () => ({ left: 0, top: 0, width: 240, height: 40 }) }, frame: { getBoundingClientRect: () => ({ width: 240, height: 40 }) } },
+    92,
+    '',
+    { x: 0, y: 0, width: 240, height: 40, vw: 1280, vh: 720, top: 0, requestedWidth: 240, requestedHeight: 40 },
+    ['tgui_say'],
+  );
+  const sayDom = new JSDOM(sayHtml, { url: 'http://127.0.0.1:45123/', virtualConsole: new VirtualConsole() });
+  try {
+    const bw = sayDom.window;
+    const bd = bw.document;
+    let moCount = 0;
+    class CountingMO {
+      constructor() { moCount++; }
+      observe() {}
+      disconnect() {}
+    }
+    const sb = {
+      EventTarget: class extends EventTarget {},
+      URL,
+      URLSearchParams,
+      location: { href: 'about:srcdoc', assign() {}, replace() {} },
+      document: bd,
+      Element: bw.Element,
+      HTMLElement: bw.HTMLElement,
+      getComputedStyle: bw.getComputedStyle.bind(bw),
+      screen: {},
+      console: { log() {}, warn() {}, error() {} },
+      parent: { postMessage() {} },
+      frameElement: null,
+      innerWidth: 240,
+      innerHeight: 40,
+      XMLHttpRequest: function () {},
+      MouseEvent: bw.MouseEvent,
+      SubmitEvent: class extends Event {},
+      HTMLFormElement: undefined,
+      MutationObserver: CountingMO,
+      setTimeout: () => 1,
+      clearTimeout() {},
+      requestAnimationFrame: () => 1,
+      navigation: undefined,
+      addEventListener() {},
+      removeEventListener() {},
+    };
+    sb.XMLHttpRequest.prototype = { open() {}, send() {}, setRequestHeader() {}, status: 200, statusText: 'OK', responseText: '', response: '' };
+    sb.window = sb;
+    const ctx = vm.createContext(sb);
+    for (const s of bd.querySelectorAll('script')) {
+      if (s.textContent) vm.runInContext(s.textContent, ctx);
+    }
+    assert.equal(moCount, 0, 'tgui_say must not attach root MutationObserver in dmrunDragZoneTracker');
+  } finally {
+    sayDom.window.close();
   }
 });

@@ -1787,7 +1787,7 @@ export class SettingsOverlay {
     this.searchEl.autocomplete = 'off';
     this.searchEl.spellcheck = false;
     this.searchEl.addEventListener('input', () => {
-      if (!this.searchEl.value.trim()) this.render({ resetScroll: true });
+      if (!this.searchEl.value.trim()) this.applySectionFilter({ resetScroll: true });
       else {
         this.bodyEl.scrollTop = 0;
         this.applySearch();
@@ -1899,7 +1899,7 @@ export class SettingsOverlay {
         if (e.repeat) return;
         if (!this.searchEl.value) return this.close();
         this.searchEl.value = '';
-        this.render({ resetScroll: true });
+        this.applySectionFilter({ resetScroll: true });
         this.searchEl.focus({ preventScroll: true });
       }
     }, { capture: true, signal: this.listeners.signal });
@@ -2460,7 +2460,7 @@ export class SettingsOverlay {
         const changed = this.filter !== id || this.searchEl.value !== '';
         this.filter = id;
         this.searchEl.value = '';
-        this.render({ resetScroll: changed });
+        this.applySectionFilter({ resetScroll: changed });
       });
       nav.append(btn);
     }
@@ -2562,6 +2562,29 @@ export class SettingsOverlay {
     }
 
     if (this.telemetry) this.updateTelemetryDom();
+  }
+
+  private applySectionFilter(opts?: { resetScroll?: boolean }): void {
+    this.hideTooltip();
+    if (!this.webGame && !this.state.developerMode && this.filter === 'telemetry') {
+      this.filter = 'all';
+    }
+    this.bodyEl.querySelector('.dm-settings-none')?.remove();
+    for (const row of this.bodyEl.querySelectorAll('.dm-settings-miss')) {
+      row.classList.remove('dm-settings-miss');
+    }
+    for (const tab of this.drawer.querySelectorAll<HTMLElement>('[data-settings-tab]')) {
+      tab.setAttribute('aria-pressed', String(tab.dataset.settingsTab === this.filter));
+    }
+    for (const card of this.bodyEl.querySelectorAll<HTMLElement>('[data-section]')) {
+      const sec = card.dataset.section as Exclude<SettingsSectionFilter, 'all'> | undefined;
+      if (!sec) continue;
+      const hidden = !this.showSection(sec) || (sec === 'telemetry' && !this.webGame && !this.state.developerMode);
+      card.hidden = hidden;
+      if (card.hasAttribute('aria-hidden')) card.setAttribute('aria-hidden', String(hidden));
+    }
+    if (opts?.resetScroll) this.bodyEl.scrollTop = 0;
+    if (this.telemetry && this.showSection('telemetry')) this.updateTelemetryDom();
   }
 
   private applySearch(): void {

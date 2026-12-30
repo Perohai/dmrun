@@ -90,8 +90,29 @@ export interface ReplayOutputItem {
 
 type NonAssetKind = 'open' | 'update' | 'data' | 'other';
 
+const FAST_TYPE_RE = /^\s*\{\s*"type"\s*:\s*"([^"\\]+)"/;
+
+function trimIncompletePercentEscape(s: string): string {
+  let end = s.length;
+  if (end >= 1 && s[end - 1] === '%') end -= 1;
+  else if (end >= 2 && s[end - 2] === '%') end -= 2;
+  // Trim up to 4 trailing non-ASCII percent-encoded bytes (one UTF-8 codepoint)
+  // so slicing a large URL-encoded payload never splits a multi-byte sequence.
+  for (let steps = 0; steps < 4 && end >= 3 && s[end - 3] === '%'; steps++) {
+    const hi = s.charCodeAt(end - 2);
+    if ((hi >= 56 && hi <= 57) || (hi >= 65 && hi <= 70) || (hi >= 97 && hi <= 102)) {
+      end -= 3;
+    } else {
+      break;
+    }
+  }
+  return end === s.length ? s : s.slice(0, end);
+}
+
 function decodeFirstOutputArg(item: ReplayOutputItem): string {
-  const raw = item.single ? String(item.text) : String(item.text).split('&', 1)[0] ?? '';
+  const text = String(item.text);
+  const ampIdx = item.single ? -1 : text.indexOf('&');
+  const raw = ampIdx >= 0 ? text.slice(0, ampIdx) : text;
   try {
     return decodeURIComponent(item.single ? raw : raw.replace(/\+/g, ' '));
   } catch {
@@ -100,6 +121,23 @@ function decodeFirstOutputArg(item: ReplayOutputItem): string {
 }
 
 function parseTguiPacketType(item: ReplayOutputItem): string | null {
+  const text = String(item.text);
+  const ampIdx = item.single ? -1 : text.indexOf('&');
+  const rawLen = ampIdx >= 0 ? ampIdx : text.length;
+  const sliceLen = Math.min(rawLen, 384);
+  const rawPrefix = sliceLen < rawLen ? trimIncompletePercentEscape(text.slice(0, sliceLen)) : text.slice(0, rawLen);
+  let prefixDecoded = '';
+  try {
+    prefixDecoded = decodeURIComponent(item.single ? rawPrefix : rawPrefix.replace(/\+/g, ' '));
+  } catch {
+    prefixDecoded = '';
+  }
+  if (prefixDecoded) {
+    const trimmedPrefix = prefixDecoded.trimStart();
+    if (trimmedPrefix.length > 0 && !trimmedPrefix.startsWith('{')) return null;
+    const fast = FAST_TYPE_RE.exec(trimmedPrefix);
+    if (fast) return fast[1];
+  }
   const decoded = decodeFirstOutputArg(item).trim();
   if (!decoded.startsWith('{')) return null;
   try {
@@ -654,6 +692,7 @@ export function openPopOutWindow(options: OpenPopOutOptions): PopOutSession | nu
   let dockingBack = false;
   let closingFromHost = false;
   let pollTimer: ReturnType<typeof setInterval> | undefined;
+  let resizeRaf: number | undefined;
 
   const computeBounds = (): PopOutBounds => {
     const rawW = (typeof popup!.innerWidth === 'number' && popup!.innerWidth > 0)
@@ -676,6 +715,10 @@ export function openPopOutWindow(options: OpenPopOutOptions): PopOutSession | nu
       clearInterval(pollTimer);
       pollTimer = undefined;
     }
+    if (resizeRaf !== undefined) {
+      try { popup!.cancelAnimationFrame?.(resizeRaf); } catch { /* ignore */ }
+      resizeRaf = undefined;
+    }
     try {
       popup!.removeEventListener('message', onPopupMessage);
       popup!.removeEventListener('resize', onPopupResize);
@@ -694,7 +737,16 @@ export function openPopOutWindow(options: OpenPopOutOptions): PopOutSession | nu
 
   const onPopupResize = () => {
     if (settled || popup!.closed) return;
-    onResize(computeBounds());
+    if (typeof popup!.requestAnimationFrame === 'function') {
+      if (resizeRaf !== undefined) return;
+      resizeRaf = popup!.requestAnimationFrame(() => {
+        resizeRaf = undefined;
+        if (settled || popup!.closed) return;
+        onResize(computeBounds());
+      });
+    } else {
+      onResize(computeBounds());
+    }
   };
 
   const onPopupFocus = () => {
@@ -719,8 +771,9 @@ export function openPopOutWindow(options: OpenPopOutOptions): PopOutSession | nu
     }
   };
 
-  const onPopupUnload = () => {
+  const onPopupUnload = (e?: Event) => {
     if (settled) return;
+    if (e && e.target && e.target !== popup && e.target !== doc) return;
     settled = true;
     cleanup();
     if (!dockingBack && !closingFromHost) {
@@ -1072,6 +1125,7 @@ export class NativePopoutPool {
       cleanupWindowListeners: () => {},
     };
 
+    let resizeRaf: number | undefined;
     const onMessage = (e: MessageEvent) => {
       const cbs = slot.activeCallbacks;
       if (!cbs || e.source !== slot.frame.contentWindow) return;
@@ -1079,7 +1133,16 @@ export class NativePopoutPool {
     };
     const onResize = () => {
       if (slot.popup.closed) return;
-      slot.activeCallbacks?.onResize();
+      if (typeof slot.popup.requestAnimationFrame === 'function') {
+        if (resizeRaf !== undefined) return;
+        resizeRaf = slot.popup.requestAnimationFrame(() => {
+          resizeRaf = undefined;
+          if (slot.popup.closed) return;
+          slot.activeCallbacks?.onResize();
+        });
+      } else {
+        slot.activeCallbacks?.onResize();
+      }
     };
     const onFocus = () => {
       if (slot.popup.closed || !slot.activeCallbacks) return;
@@ -1101,7 +1164,8 @@ export class NativePopoutPool {
         e.preventDefault();
       }
     };
-    const onUnload = () => {
+    const onUnload = (e?: Event) => {
+      if (e && e.target && e.target !== popup && e.target !== doc) return;
       const cbs = slot.activeCallbacks;
       slot.activeCallbacks = undefined;
       this.active.delete(slotId);
@@ -1117,6 +1181,10 @@ export class NativePopoutPool {
     popup.addEventListener('beforeunload', onUnload);
     popup.addEventListener('pagehide', onUnload);
     slot.cleanupWindowListeners = () => {
+      if (resizeRaf !== undefined) {
+        try { popup!.cancelAnimationFrame?.(resizeRaf); } catch { /* ignore */ }
+        resizeRaf = undefined;
+      }
       try {
         popup!.removeEventListener('message', onMessage);
         popup!.removeEventListener('resize', onResize);
