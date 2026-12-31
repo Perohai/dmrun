@@ -209,11 +209,9 @@ function handleMirrorPresets(request: Request, env: MirrorWorkerEnv): Response {
   const globalDl = cleanOrigin(env.GLOBAL_DL_ORIGIN, DEFAULT_GLOBAL_DL_ORIGIN);
   const cnDl = cleanOrigin(env.CN_DL_ORIGIN, reqOrigin);
   const portalUrl = cleanOrigin(env.MIRROR_PORTAL_URL, cnDl);
-  const upstreamOrigin = cleanOrigin(env.UPSTREAM_HUB_ORIGIN, DEFAULT_UPSTREAM_HUB_ORIGIN);
-  const directoryMirrors =
-    portalUrl === upstreamOrigin
-      ? [`${upstreamOrigin}/api/v1/servers`]
-      : [`${portalUrl}/api/v1/servers`, `${upstreamOrigin}/api/v1/servers`];
+  // A mirror portal is its own directory source — never expose upstream or alternate
+  // mirror switchers that could bypass this mirror's policy or send traffic elsewhere.
+  const directoryMirrors = [`${reqOrigin}/api/v1/servers`];
   const hideAdult = shouldHideAdultServers(env);
   return jsonResponse(
     {
@@ -225,6 +223,10 @@ function handleMirrorPresets(request: Request, env: MirrorWorkerEnv): Response {
       },
       directoryMirrors,
       directory_mirrors: directoryMirrors,
+      lock_directory_mirror: true,
+      lockDirectoryMirror: true,
+      presets_url: `${reqOrigin}/launcher-presets.json`,
+      preset_version: 1,
       download_mirror: "cn",
       downloadMirrors: {
         cn: cnDl,
@@ -279,6 +281,7 @@ async function proxyReadonlyHubEndpoint(
     headers: {
       Accept: "application/json",
       "User-Agent": "DMRun-CN-Mirror/1.0",
+      ...(filterAdult ? { "X-DMRun-Hide-Adult": "1" } : {}),
     },
     redirect: "error",
   };

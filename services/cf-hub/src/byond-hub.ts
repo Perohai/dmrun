@@ -116,6 +116,7 @@ export interface ByondHubResponse {
   hub_path: string | null;
   upstream_format?: "live_info" | "text";
   stale: boolean;
+  adult_filtered?: boolean;
   error?: string;
   servers: ByondHubServer[];
   mirrors: [];
@@ -1108,6 +1109,17 @@ async function fetchUpstreamLatin1(
   }
 }
 
+export function requestWantsAdultFilter(request: Request): boolean {
+  const hdr = request.headers.get("X-DMRun-Hide-Adult")?.trim().toLowerCase();
+  if (hdr === "1" || hdr === "true" || hdr === "yes") return true;
+  try {
+    const q = new URL(request.url).searchParams.get("hide_adult")?.trim().toLowerCase();
+    return q === "1" || q === "true" || q === "yes";
+  } catch {
+    return false;
+  }
+}
+
 export async function handleByondHub(
   request: Request,
   env: HubEnv,
@@ -1139,14 +1151,16 @@ export async function handleByondHub(
     gamePath = validated;
   }
 
+  const hideAdult = requestWantsAdultFilter(request);
   const edgeCache = getEdgeCache();
   const encodedGamePath = encodeURIComponent(gamePath);
+  const filterSuffix = hideAdult ? "?hide_adult=1" : "";
   const freshCacheKey = new Request(
-    `https://byond-hub-cache.dmrun.internal/v1/${encodedGamePath}`,
+    `https://byond-hub-cache.dmrun.internal/v1/${encodedGamePath}${filterSuffix}`,
     { method: "GET" },
   );
   const staleCacheKey = new Request(
-    `https://byond-hub-cache.dmrun.internal/v1/stale/${encodedGamePath}`,
+    `https://byond-hub-cache.dmrun.internal/v1/stale/${encodedGamePath}${filterSuffix}`,
     { method: "GET" },
   );
 
@@ -1210,15 +1224,23 @@ export async function handleByondHub(
         try {
           const cachedBody = (await staleResp.json()) as ByondHubResponse;
           if (cachedBody && Array.isArray(cachedBody.servers)) {
+            const staleServers = hideAdult
+              ? cachedBody.servers.filter((s) => !s.adult)
+              : cachedBody.servers;
             return jsonResponse(
               {
                 ...cachedBody,
+                ...(hideAdult ? { adult_filtered: true } : {}),
+                servers: staleServers,
                 stale: true,
                 error: lastError,
               },
               200,
               BYOND_HUB_STALE_CACHE_CONTROL,
-              { "X-DMRun-Cache": "stale" },
+              {
+                "X-DMRun-Cache": "stale",
+                ...(hideAdult ? { "X-DMRun-Adult-Filtered": "1" } : {}),
+              },
             );
           }
         } catch {
@@ -1244,7 +1266,8 @@ export async function handleByondHub(
     );
   }
 
-  const servers = mapWorldsToDirectoryServers(feed.worlds, gamePath, nowMs);
+  const allServers = mapWorldsToDirectoryServers(feed.worlds, gamePath, nowMs);
+  const servers = hideAdult ? allServers.filter((s) => !s.adult) : allServers;
   const body: ByondHubResponse = {
     schema_version: 1,
     generated_at: nowMs,
@@ -1253,6 +1276,7 @@ export async function handleByondHub(
     hub_path: gamePath,
     upstream_format: upstreamFormat,
     stale: false,
+    ...(hideAdult ? { adult_filtered: true } : {}),
     servers,
     mirrors: [],
   };
@@ -1265,6 +1289,7 @@ export async function handleByondHub(
         "Content-Type": "application/json; charset=utf-8",
         "Cache-Control": cacheControl,
         "Access-Control-Allow-Origin": "*",
+        ...(hideAdult ? { "X-DMRun-Adult-Filtered": "1" } : {}),
       },
     });
   const response = makeResponse(BYOND_HUB_CACHE_CONTROL);

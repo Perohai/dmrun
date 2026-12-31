@@ -67,6 +67,9 @@ export interface LauncherPresetManifest {
   favorites?: FavoriteServerItem[];
   defaultServers?: FavoriteServerItem[];
   directoryMirrors?: string[];
+  directory_mirrors?: string[];
+  lock_directory_mirror?: boolean;
+  lockDirectoryMirror?: boolean;
   ssoProviders?: SsoProviderConfig[];
   downloadMirrors?: Partial<Record<DownloadMirrorId, string>>;
   hide_adult_servers?: boolean;
@@ -153,6 +156,7 @@ export interface LauncherStateSnapshot extends LauncherStateMsg {
   byondAccount?: ByondAccountState | null;
   byondHub?: ByondHubDirectoryState | null;
   adultServersBlocked?: boolean;
+  directoryMirrorLocked?: boolean;
 }
 
 export type LocalDmeOptions = {

@@ -108,6 +108,7 @@ export interface NativeSettingsStateMsg {
   render: NativeRenderSettings;
   audio: NativeAudioSettings;
   directoryMirrors: string[];
+  directoryMirrorLocked?: boolean;
   ssoProviders: SsoProviderConfig[];
   backends: NativeBackendsInfo;
 }
@@ -341,6 +342,8 @@ export interface LauncherStateMsg {
   t: 'launcher_state';
   version?: string;
   initialTab?: 'home' | 'sites' | 'host' | 'studio' | null;
+  adultServersBlocked?: boolean;
+  directoryMirrorLocked?: boolean;
   presetBrand?: {
     name?: string;
     tagline?: string;

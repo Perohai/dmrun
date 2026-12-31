@@ -11,6 +11,7 @@ import {
 } from '../dist/launcher-app.js';
 import { ByondAdOverlay, BYOND_MEMBERSHIP_URL } from '../dist/byond-ad-overlay.js';
 import { NativeShell } from '../dist/native-shell.js';
+import { SettingsOverlay } from '../dist/settings-overlay.js';
 
 const testDir = dirname(fileURLToPath(import.meta.url));
 const clientDir = resolve(testDir, '..');
@@ -620,4 +621,149 @@ test('NativeShell routes byond_ad show/progress/hide, sends byond_ad_done, and d
   assert.ok(document.getElementById('byond-ad-modal'));
   shell.handleHostMessage({ t: 'native_mode', mode: 'launcher' });
   assert.equal(document.getElementById('byond-ad-modal'), null);
+});
+
+test('Mirror portal locks to its own origin, hides mirror switcher & Settings mirrors card, and ignores stale localStorage mirrors', async (t) => {
+  const { document, window } = setupLauncherDom(t);
+  window.localStorage.setItem(
+    'dmrun-web-launcher:mirrors',
+    JSON.stringify(['https://dmrun.org/api/v1/servers']),
+  );
+
+  const fetchedUrls = [];
+  const adapter = new WebLauncherAdapter({
+    hubOrigin: 'https://mirror.example.cn',
+    storage: window.localStorage,
+    fetchImpl: async (url) => {
+      const s = String(url);
+      fetchedUrls.push(s);
+      if (s === '/launcher-presets.json') {
+        return new Response(
+          JSON.stringify({
+            schema_version: 1,
+            preset_id: 'regional-mirror',
+            directoryMirrors: ['https://mirror.example.cn/api/v1/servers'],
+            lock_directory_mirror: true,
+            hide_adult_servers: true,
+          }),
+          {
+            status: 200,
+            headers: {
+              'Content-Type': 'application/json',
+              'X-DMRun-Mirror': 'cn',
+            },
+          },
+        );
+      }
+      if (s === 'https://mirror.example.cn/api/v1/servers') {
+        return new Response(
+          JSON.stringify({
+            schema_version: 1,
+            adult_filtered: true,
+            servers: [
+              { id: 'cn-1', name: 'Safe Station', address: 'https://safe.example.cn', players: 12, online: true },
+            ],
+            mirrors: [
+              { url: 'https://dmrun.org/api/v1/servers', region: 'global' },
+            ],
+          }),
+          {
+            status: 200,
+            headers: {
+              'Content-Type': 'application/json',
+              'X-DMRun-Mirror': 'cn',
+              'X-DMRun-Adult-Filtered': '1',
+            },
+          },
+        );
+      }
+      if (s === '/api/v1/releases' || s === 'https://mirror.example.cn/api/v1/releases') {
+        return new Response(
+          JSON.stringify({
+            schema_version: 1,
+            latest: '0.1.73',
+            mirrors: { cn: { label: 'CN', labelEn: 'CN', baseUrl: 'https://mirror.example.cn' } },
+            artifacts: { cn: [] },
+            history: [],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (s === 'https://mirror.example.cn/api/v1/byond-hub') {
+        return new Response(
+          JSON.stringify({
+            schema_version: 1,
+            source: 'byond_hub',
+            adult_filtered: true,
+            servers: [
+              { id: 'byond-1', name: 'Classic SS13', connect_url: 'byond://BYOND.world.1', players: 30, adult: false },
+            ],
+          }),
+          {
+            status: 200,
+            headers: {
+              'Content-Type': 'application/json',
+              'X-DMRun-Adult-Filtered': '1',
+            },
+          },
+        );
+      }
+      return new Response(JSON.stringify({ error: 'unexpected' }), { status: 404 });
+    },
+    openUrl: () => {},
+  });
+
+  const settings = new SettingsOverlay({
+    doc: document,
+    mount: document.getElementById('settings'),
+    isNative: false,
+    locale: 'zh-Hans',
+    callbacks: {
+      onUpdateSettings: () => {},
+      onSetTelemetryStream: () => {},
+      onSaveSsoProviders: () => {},
+      onSaveDirectoryMirrors: (mirrors, restoreDefaults) => adapter.saveDirectoryMirrors(mirrors, restoreDefaults),
+    },
+  });
+  const app = new LauncherApp({
+    doc: document,
+    mount: document.getElementById('mount'),
+    adapter,
+    settingsOverlay: settings,
+    locale: 'zh-Hans',
+    heroRotateIntervalMs: 0,
+    heroBannerRotateIntervalMs: 0,
+  });
+  t.after(() => app.dispose());
+
+  const flush = () => new Promise((r) => setTimeout(r, 25));
+  await flush();
+  app.selectTab('sites');
+  await flush();
+
+  // Mirror portal hides both the mirror dropdown and the 18+ toggle.
+  assert.equal(document.getElementById('dm-mirror-select'), null, 'mirror site must not render mirror switcher');
+  assert.equal(document.getElementById('dm-sites-show-adult'), null, 'mirror site must not render 18+ toggle');
+
+  // Settings panel must also hide the Directory Mirrors editor when locked.
+  settings.open('network');
+  assert.equal(document.getElementById('dm-mirror-input'), null, 'mirror site must hide Directory Mirrors settings card');
+
+  // Explicit attempts to switch or save dmrun.org are ignored and stay on self-origin.
+  adapter.saveDirectoryMirrors(['https://dmrun.org/api/v1/servers'], false);
+  adapter.refreshDirectory('https://dmrun.org/api/v1/servers');
+  await flush();
+
+  assert.ok(
+    fetchedUrls.every((u) => !u.includes('dmrun.org')),
+    `locked mirror must never query dmrun.org, saw: ${JSON.stringify(fetchedUrls)}`,
+  );
+  assert.ok(
+    fetchedUrls.some((u) => u === 'https://mirror.example.cn/api/v1/servers'),
+    'expected self-origin directory fetch',
+  );
+  assert.ok(
+    fetchedUrls.some((u) => u === 'https://mirror.example.cn/api/v1/byond-hub'),
+    'expected self-origin BYOND Hub fetch',
+  );
 });

@@ -87,6 +87,7 @@ impl DmrunApp {
                 "reverbAmount": self.config.audio.reverb_amount,
             },
             "directoryMirrors": self.config.directory_mirrors,
+            "directoryMirrorLocked": self.config.lock_directory_mirror,
             "ssoProviders": self.config.sso_providers,
             "backends": {
                 "audio": self.audio.backend_name(),
@@ -230,10 +231,11 @@ impl DmrunApp {
             launcher_dirty = true;
         }
 
-        if let Some(mirrors_val) = payload
-            .get("directoryMirrors")
-            .or_else(|| payload.get("directory_mirrors"))
-            .and_then(serde_json::Value::as_array)
+        if !self.config.lock_directory_mirror
+            && let Some(mirrors_val) = payload
+                .get("directoryMirrors")
+                .or_else(|| payload.get("directory_mirrors"))
+                .and_then(serde_json::Value::as_array)
         {
             let mut normalized = Vec::new();
             for item in mirrors_val {

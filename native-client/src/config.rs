@@ -288,15 +288,105 @@ pub struct LauncherPresets {
     pub preset_id: String,
     #[serde(default)]
     pub brand: Option<PresetBrand>,
-    #[serde(default)]
+    #[serde(default, alias = "directoryMirrors")]
     pub directory_mirrors: Vec<String>,
     /// Optional extra independent federated Hubs queried in parallel alongside `directory_mirrors`.
     #[serde(default, alias = "federatedHubs")]
     pub federated_hubs: Vec<String>,
-    #[serde(default)]
+    #[serde(default, alias = "defaultFavorites")]
     pub default_favorites: Vec<FavoriteServer>,
-    #[serde(default)]
+    #[serde(default, alias = "ssoProviders")]
     pub sso_providers: Vec<SsoProviderConfig>,
+    /// Optional distributor/mirror policy hiding 18+ servers and the 18+ toggle in the launcher.
+    #[serde(default, alias = "hideAdultServers")]
+    pub hide_adult_servers: bool,
+    /// Optional distributor/mirror policy locking the directory source to the preset mirrors.
+    #[serde(default, alias = "lockDirectoryMirror")]
+    pub lock_directory_mirror: bool,
+    /// Optional HTTPS URL for background preset refresh (e.g. `https://mirror.example/launcher-presets.json`).
+    #[serde(default, alias = "presetsUrl")]
+    pub presets_url: Option<String>,
+    /// Optional monotonic revision number for remote preset updates.
+    #[serde(default, alias = "presetVersion")]
+    pub preset_version: u64,
+}
+
+/// Extract canonical `scheme://host[:port]` origin from a preset refresh URL.
+pub fn presets_url_origin(raw: &str) -> Option<String> {
+    let parsed = url::Url::parse(raw.trim()).ok()?;
+    let host = parsed.host_str()?;
+    let scheme = parsed.scheme();
+    if scheme != "https" && scheme != "http" {
+        return None;
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return None;
+    }
+    match parsed.port() {
+        Some(port) => Some(format!("{scheme}://{}:{}", host.to_ascii_lowercase(), port)),
+        None => Some(format!("{scheme}://{}", host.to_ascii_lowercase())),
+    }
+}
+
+/// Whether `raw` is allowed as a remote `launcher-presets.json` refresh URL.
+/// Production strictly requires `https://` on a non-loopback public host; unit tests also allow loopback `http://`.
+pub fn is_allowed_presets_url(raw: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(raw.trim()) else {
+        return false;
+    };
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return false;
+    }
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let lower = host.to_ascii_lowercase();
+    let is_loopback = lower == "localhost"
+        || lower == "127.0.0.1"
+        || lower == "::1"
+        || lower == "[::1]";
+    match parsed.scheme() {
+        "https" => !is_loopback,
+        #[cfg(test)]
+        "http" => is_loopback,
+        _ => false,
+    }
+}
+
+/// On Windows first-run (e.g. portable `.zip` extracted via Explorer), read the standard NTFS
+/// `:Zone.Identifier` stream to derive `<origin>/launcher-presets.json` if downloaded over HTTPS.
+#[cfg(windows)]
+fn discover_download_origin_presets_url() -> Option<String> {
+    let exe = std::env::current_exe().ok()?;
+    let zi_path = format!("{}:Zone.Identifier", exe.display());
+    let content = std::fs::read_to_string(zi_path).ok()?;
+    for line in content.lines() {
+        if let Some(raw_url) = line.trim().strip_prefix("HostUrl=") {
+            let origin = presets_url_origin(raw_url)?;
+            let candidate = format!("{origin}/launcher-presets.json");
+            if is_allowed_presets_url(&candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(not(windows))]
+fn discover_download_origin_presets_url() -> Option<String> {
+    None
+}
+
+/// Optional build-time opt-in policy (`DMRUN_HIDE_ADULT_SERVERS=1`) for mirror/regional client builds.
+pub fn build_hides_adult_servers() -> bool {
+    option_env!("DMRUN_HIDE_ADULT_SERVERS")
+        .map(|v| {
+            let trimmed = v.trim();
+            trimmed == "1"
+                || trimmed.eq_ignore_ascii_case("true")
+                || trimmed.eq_ignore_ascii_case("yes")
+        })
+        .unwrap_or(false)
 }
 
 impl LauncherPresets {
@@ -332,8 +422,35 @@ impl LauncherPresets {
         out
     }
 
-    /// Discover and parse the first readable `launcher-presets.json`, if present.
+    /// Writable per-user cache path for background-refreshed `launcher-presets.json`.
+    pub fn remote_cache_path() -> Option<PathBuf> {
+        dirs::config_dir().map(|d| d.join("dmrun-client").join("launcher-presets.remote.json"))
+    }
+
+    /// Atomically persist a validated remote preset snapshot into the user's config directory.
+    pub fn save_remote_cache(&self) -> Result<(), String> {
+        let path = Self::remote_cache_path()
+            .ok_or_else(|| "Unable to determine config directory for preset cache".to_string())?;
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("Failed creating preset cache dir: {e}"))?;
+        }
+        let body = serde_json::to_string_pretty(self)
+            .map_err(|e| format!("Failed serializing remote presets: {e}"))?;
+        let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
+        std::fs::write(&tmp, body)
+            .map_err(|e| format!("Failed writing temp preset cache: {e}"))?;
+        if let Err(err) = std::fs::rename(&tmp, &path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("Failed committing preset cache: {err}"));
+        }
+        Ok(())
+    }
+
+    /// Discover and parse the first readable `launcher-presets.json`, merging a newer
+    /// same-origin cached remote preset when present.
     pub fn discover_and_load() -> Option<Self> {
+        let mut local: Option<Self> = None;
         for path in Self::candidate_paths() {
             if path.is_file() {
                 match Self::load_from(&path) {
@@ -343,7 +460,8 @@ impl LauncherPresets {
                             presets.preset_id,
                             path.display()
                         );
-                        return Some(presets);
+                        local = Some(presets);
+                        break;
                     }
                     Err(err) => {
                         tracing::warn!(
@@ -354,13 +472,45 @@ impl LauncherPresets {
                 }
             }
         }
-        None
+        let local = local?;
+        if let (Some(local_url), Some(cache_path)) =
+            (local.presets_url.as_deref(), Self::remote_cache_path())
+            && cache_path.is_file()
+            && let Ok(mut remote) = Self::load_from(&cache_path)
+            && remote.preset_version >= local.preset_version
+        {
+            let local_origin = presets_url_origin(local_url);
+            let remote_origin = remote
+                .presets_url
+                .as_deref()
+                .and_then(presets_url_origin);
+            if local_origin.is_some() && local_origin == remote_origin {
+                if remote.presets_url.as_deref().map(str::trim).unwrap_or("").is_empty() {
+                    remote.presets_url = local.presets_url.clone();
+                }
+                return Some(remote);
+            }
+        }
+        Some(local)
     }
 
     pub fn load_from(path: &Path) -> Result<Self, String> {
         let raw = std::fs::read_to_string(path)
             .map_err(|e| format!("Failed reading {}: {e}", path.display()))?;
         serde_json::from_str(&raw).map_err(|e| format!("Invalid JSON in {}: {e}", path.display()))
+    }
+
+    /// Whether this preset carries distributor-level overrides beyond the default global hub.
+    pub fn has_distributor_override(&self) -> bool {
+        self.hide_adult_servers
+            || self.lock_directory_mirror
+            || self
+                .presets_url
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|u| !u.is_empty())
+            || !self.sso_providers.is_empty()
+            || !self.default_favorites.is_empty()
     }
 }
 
@@ -455,9 +605,21 @@ pub struct AppConfig {
     /// User- and preset-configured community SSO providers (empty by default in upstream client).
     #[serde(default)]
     pub sso_providers: Vec<SsoProviderConfig>,
+    /// Distributor/preset policy hiding 18+ servers and the 18+ toggle in the launcher.
+    #[serde(default, alias = "hideAdultServers")]
+    pub hide_adult_servers: bool,
+    /// Distributor/preset policy locking the directory source to the preset mirrors.
+    #[serde(default, alias = "lockDirectoryMirror")]
+    pub lock_directory_mirror: bool,
+    /// Optional HTTPS URL for background `launcher-presets.json` refresh (absent on default builds).
+    #[serde(default, alias = "presetsUrl")]
+    pub presets_url: Option<String>,
     /// Tracks which `launcher-presets.json` `preset_id` was seeded so user edits/deletions persist.
     #[serde(default)]
     pub applied_preset_id: Option<String>,
+    /// Monotonic `preset_version` last applied from `launcher-presets.json`.
+    #[serde(default, alias = "appliedPresetVersion")]
+    pub applied_preset_version: u64,
     /// One-time migration guard for pruning superseded pre-v0.1.0 directory mirror defaults.
     #[serde(default)]
     pub legacy_mirrors_pruned: bool,
@@ -560,7 +722,11 @@ impl Default for AppConfig {
             federated_hubs: Vec::new(),
             federated_directory: default_federated_directory(),
             sso_providers: Vec::new(),
+            hide_adult_servers: false,
+            lock_directory_mirror: false,
+            presets_url: None,
             applied_preset_id: None,
+            applied_preset_version: 0,
             legacy_mirrors_pruned: true,
             default_local_favorite_pruned: true,
             render_network_defaults_v2_migrated: true,
@@ -594,6 +760,12 @@ impl AppConfig {
             if cfg.apply_presets(&presets) {
                 dirty = true;
             }
+        } else if !existed
+            && cfg.presets_url.is_none()
+            && let Some(origin_presets_url) = discover_download_origin_presets_url()
+        {
+            cfg.presets_url = Some(origin_presets_url);
+            dirty = true;
         }
         if cfg.prune_superseded_legacy_mirrors() {
             dirty = true;
@@ -914,24 +1086,61 @@ impl AppConfig {
     /// Non-destructively apply an external `LauncherPresets` document once per `preset_id`.
     /// Returns `true` if persisted config collections were updated.
     pub fn apply_presets(&mut self, presets: &LauncherPresets) -> bool {
+        let mut changed = false;
         if let Some(brand) = &presets.brand {
-            if !brand.name.trim().is_empty() {
+            if !brand.name.trim().is_empty() && self.preset_brand.name != brand.name {
                 self.preset_brand.name = brand.name.clone();
+                changed = true;
             }
-            if !brand.tagline.trim().is_empty() {
+            if !brand.tagline.trim().is_empty() && self.preset_brand.tagline != brand.tagline {
                 self.preset_brand.tagline = brand.tagline.clone();
+                changed = true;
             }
-            if !brand.hero_banner.trim().is_empty() {
+            if !brand.hero_banner.trim().is_empty()
+                && self.preset_brand.hero_banner != brand.hero_banner
+            {
                 self.preset_brand.hero_banner = brand.hero_banner.clone();
+                changed = true;
+            }
+        }
+        if let Some(url) = presets.presets_url.as_deref().map(str::trim)
+            && is_allowed_presets_url(url)
+            && self.presets_url.as_deref() != Some(url)
+        {
+            self.presets_url = Some(url.to_string());
+            changed = true;
+        }
+        if presets.hide_adult_servers && !self.hide_adult_servers {
+            self.hide_adult_servers = true;
+            changed = true;
+        }
+        if presets.lock_directory_mirror {
+            if !self.lock_directory_mirror {
+                self.lock_directory_mirror = true;
+                changed = true;
+            }
+            let locked_mirrors: Vec<String> = presets
+                .directory_mirrors
+                .iter()
+                .map(|m| m.trim().to_string())
+                .filter(|m| !m.is_empty())
+                .collect();
+            if !locked_mirrors.is_empty() && self.directory_mirrors != locked_mirrors {
+                self.directory_mirrors = locked_mirrors;
+                changed = true;
             }
         }
 
         let preset_id = presets.preset_id.trim();
-        if !preset_id.is_empty() && self.applied_preset_id.as_deref() == Some(preset_id) {
-            return false;
+        let same_id = !preset_id.is_empty() && self.applied_preset_id.as_deref() == Some(preset_id);
+        let same_or_older_version = presets.preset_version <= self.applied_preset_version;
+        if same_id && same_or_older_version {
+            return changed;
         }
-
-        let mut changed = false;
+        if presets.preset_version > self.applied_preset_version {
+            self.applied_preset_version = presets.preset_version;
+            changed = true;
+        }
 
         // Prepend preset mirrors not yet present (preserving user-added mirrors).
         let mut insert_at = 0usize;
@@ -1442,6 +1651,10 @@ mod tests {
                 allowed_origins: vec!["https://play.example.org".into()],
                 icon_url: None,
             }],
+            hide_adult_servers: false,
+            lock_directory_mirror: false,
+            presets_url: None,
+            preset_version: 0,
         };
 
         assert!(cfg.apply_presets(&presets));
@@ -1461,6 +1674,43 @@ mod tests {
                 .iter()
                 .all(|f| f.address != "https://play.example.org/")
         );
+
+        let mut adult_blocked_cfg = AppConfig::default();
+        assert!(!adult_blocked_cfg.hide_adult_servers);
+        assert!(!adult_blocked_cfg.lock_directory_mirror);
+        let adult_preset: LauncherPresets = serde_json::from_str(
+            r#"{"schema_version":1,"preset_id":"regional-safe","preset_version":1,"presets_url":"https://mirror.example.org/launcher-presets.json","directory_mirrors":["https://mirror.example.org/api/v1/servers"],"hide_adult_servers":true,"lock_directory_mirror":true}"#,
+        )
+        .unwrap();
+        assert!(adult_preset.hide_adult_servers);
+        assert!(adult_preset.lock_directory_mirror);
+        assert!(adult_blocked_cfg.apply_presets(&adult_preset));
+        assert!(adult_blocked_cfg.hide_adult_servers);
+        assert!(adult_blocked_cfg.lock_directory_mirror);
+        assert_eq!(
+            adult_blocked_cfg.presets_url.as_deref(),
+            Some("https://mirror.example.org/launcher-presets.json")
+        );
+        assert_eq!(
+            adult_blocked_cfg.directory_mirrors,
+            vec!["https://mirror.example.org/api/v1/servers".to_string()]
+        );
+
+        // Remote preset v2 from the same distributor updates locked mirrors & brand cleanly.
+        let updated_preset: LauncherPresets = serde_json::from_str(
+            r#"{"schema_version":1,"preset_id":"regional-safe","preset_version":2,"presets_url":"https://mirror.example.org/launcher-presets.json","brand":{"name":"Mirror v2"},"directoryMirrors":["https://mirror2.example.org/api/v1/servers"],"hide_adult_servers":true,"lock_directory_mirror":true}"#,
+        )
+        .unwrap();
+        assert!(adult_blocked_cfg.apply_presets(&updated_preset));
+        assert_eq!(adult_blocked_cfg.applied_preset_version, 2);
+        assert_eq!(adult_blocked_cfg.preset_brand.name, "Mirror v2");
+        assert_eq!(
+            adult_blocked_cfg.directory_mirrors,
+            vec!["https://mirror2.example.org/api/v1/servers".to_string()]
+        );
+        assert!(is_allowed_presets_url("https://mirror.example.org/launcher-presets.json"));
+        assert!(!is_allowed_presets_url("http://mirror.example.org/launcher-presets.json"));
+        assert!(!is_allowed_presets_url("https://localhost/launcher-presets.json"));
     }
 
     #[test]

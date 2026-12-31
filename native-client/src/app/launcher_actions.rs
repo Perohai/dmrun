@@ -1879,6 +1879,9 @@ impl DmrunApp {
                 true
             }
             "save_directory_mirrors" => {
+                if self.config.lock_directory_mirror {
+                    return true;
+                }
                 if let Some(arr) = payload
                     .get("mirrors")
                     .or_else(|| payload.get("directoryMirrors"))

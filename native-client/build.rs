@@ -25,6 +25,7 @@ fn main() {
     println!("cargo:rerun-if-changed={ICO_REL_PATH}");
     println!("cargo:rerun-if-env-changed=WINDRES");
     println!("cargo:rerun-if-env-changed=DMRUN_SKIP_WIN_ICON");
+    println!("cargo:rerun-if-env-changed=DMRUN_HIDE_ADULT_SERVERS");
 
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;

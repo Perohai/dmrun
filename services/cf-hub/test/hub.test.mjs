@@ -1968,9 +1968,12 @@ describe("6. China Edge Mirror Worker (dmrun-cn-mirror)", () => {
     // Unconfigured mirrors keep 18+ filtering off by default (each operator opts in via HIDE_ADULT_SERVERS=1).
     assert.equal(presets.hide_adult_servers, undefined);
     assert.equal(presets.hideAdultServers, undefined);
+    assert.equal(presets.lock_directory_mirror, true);
+    assert.equal(presets.lockDirectoryMirror, true);
+    assert.equal(presets.presets_url, "https://mirror.example.org/launcher-presets.json");
+    assert.equal(presets.preset_version, 1);
     assert.deepEqual(presets.directory_mirrors, [
       "https://mirror.example.org/api/v1/servers",
-      "https://dmrun.org/api/v1/servers",
     ]);
 
     // 5a. Operator opt-in HIDE_ADULT_SERVERS=1 strips 18+ servers on /api/v1/byond-hub, /api/v1/servers, and /servers.json
@@ -5229,5 +5232,72 @@ fill_live = function() { return "trailing js ignored"; };
       mirrorCtx,
     );
     assert.equal(mPost.status, 405);
+  });
+
+  it("supports X-DMRun-Hide-Adult header and hide_adult query on upstream hub endpoints", async () => {
+    const h = await createTestHarness({
+      fetchByondHub: async () =>
+        new Response(
+          "live_games = { hub: { name: 'Space Station 13' }, worlds: [" +
+            "{ id: 101, url: 'pager://autologin?url=byond%3A%2F%2FBYOND%2Eworld%2E101', status: '<b>Normal Station</b><br>Classic SS13', total_players: 24 }," +
+            "{ id: 102, url: 'pager://autologin?url=byond%3A%2F%2FBYOND%2Eworld%2E102', status: '<b>After Dark [18+]</b><br>ERP Adults Only', total_players: 40 }" +
+            "] };",
+          { status: 200 },
+        ),
+    });
+
+    // Register one normal and one 18+ DMRun server via heartbeat.
+    const hbHeaders = { Authorization: `Bearer ${h.env.HEARTBEAT_SECRET}` };
+    const r1 = await h.req(
+      "POST",
+      "/api/v1/servers/heartbeat",
+      {
+        id: "normal-srv",
+        name: "Normal Station",
+        address: "https://normal.example.org",
+        tags: ["RP"],
+      },
+      hbHeaders,
+    );
+    assert.equal(r1.status, 200);
+    const r2 = await h.req(
+      "POST",
+      "/api/v1/servers/heartbeat",
+      {
+        id: "adult-srv",
+        name: "After Dark [18+]",
+        address: "https://adult.example.org",
+        tags: ["18+", "ERP"],
+      },
+      hbHeaders,
+    );
+    assert.equal(r2.status, 200);
+
+    // Unfiltered default keeps both servers and does not emit the adult-filtered header.
+    const byondDefault = await h.req("GET", "/api/v1/byond-hub");
+    assert.equal(byondDefault.status, 200);
+    assert.equal(byondDefault.headers.get("X-DMRun-Adult-Filtered"), null);
+    assert.equal(byondDefault.json.servers.length, 2);
+
+    // X-DMRun-Hide-Adult: 1 header (e.g. from Nginx mirror proxy) filters adult entries and emits signal.
+    const byondFiltered = await h.req("GET", "/api/v1/byond-hub", undefined, {
+      "X-DMRun-Hide-Adult": "1",
+    });
+    assert.equal(byondFiltered.status, 200);
+    assert.equal(byondFiltered.headers.get("X-DMRun-Adult-Filtered"), "1");
+    assert.equal(byondFiltered.json.adult_filtered, true);
+    assert.deepEqual(byondFiltered.json.servers.map((s) => s.id), ["byond-101"]);
+
+    // ?hide_adult=1 query also works on /api/v1/servers and isolates filtered responses.
+    const dirDefault = await h.req("GET", "/api/v1/servers");
+    assert.equal(dirDefault.status, 200);
+    assert.equal(dirDefault.headers.get("X-DMRun-Adult-Filtered"), null);
+    assert.equal(dirDefault.json.servers.length, 2);
+
+    const dirFiltered = await h.req("GET", "/api/v1/servers?hide_adult=1");
+    assert.equal(dirFiltered.status, 200);
+    assert.equal(dirFiltered.headers.get("X-DMRun-Adult-Filtered"), "1");
+    assert.equal(dirFiltered.json.adult_filtered, true);
+    assert.deepEqual(dirFiltered.json.servers.map((s) => s.id), ["normal-srv"]);
   });
 });

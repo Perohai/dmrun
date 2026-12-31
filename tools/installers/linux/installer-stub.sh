@@ -389,6 +389,67 @@ fi
 UNINST_EOF
     chmod 0755 -- "$stage_dir/uninstall.sh" || return 1
 
+    # Preserve or install optional distributor launcher-presets.json:
+    # 1) Adjacent sidecar file next to the .run installer
+    # 2) Existing launcher-presets.json from a previous installation on upgrade
+    # 3) Best-effort FreeDesktop download origin xattr (user.xdg.origin.url) on fresh install
+    local preset_dst="$stage_dir/share/dmrun-client/launcher-presets.json"
+    local installer_dir
+    installer_dir=$(dirname -- "$SELF")
+    if [[ -f "$installer_dir/launcher-presets.json" && ! -L "$installer_dir/launcher-presets.json" ]]; then
+        mkdir -p -- "$stage_dir/share/dmrun-client"
+        cp -f -- "$installer_dir/launcher-presets.json" "$preset_dst" || true
+    elif [[ -f "$PREFIX/.dmrun-install-manifest" ]]; then
+        if [[ -f "$PREFIX/share/dmrun-client/launcher-presets.json" && ! -L "$PREFIX/share/dmrun-client/launcher-presets.json" ]]; then
+            mkdir -p -- "$stage_dir/share/dmrun-client"
+            cp -f -- "$PREFIX/share/dmrun-client/launcher-presets.json" "$preset_dst" || true
+        elif [[ -f "$PREFIX/bin/launcher-presets.json" && ! -L "$PREFIX/bin/launcher-presets.json" ]]; then
+            mkdir -p -- "$stage_dir/share/dmrun-client"
+            cp -f -- "$PREFIX/bin/launcher-presets.json" "$preset_dst" || true
+        fi
+    elif command -v python3 >/dev/null 2>&1; then
+        DMRUN_SELF_PATH="$SELF" DMRUN_PRESETS_OUT="$preset_dst" python3 - <<'PY' 2>/dev/null || true
+import json, os, urllib.parse, urllib.request
+
+self_path = os.environ.get("DMRUN_SELF_PATH", "")
+out_path = os.environ.get("DMRUN_PRESETS_OUT", "")
+if not self_path or not out_path:
+    raise SystemExit(0)
+try:
+    origin_raw = os.getxattr(self_path, "user.xdg.origin.url").decode("utf-8", "ignore").strip()
+except Exception:
+    raise SystemExit(0)
+parsed = urllib.parse.urlparse(origin_raw)
+host = (parsed.hostname or "").lower()
+if parsed.scheme != "https" or not host or host in ("localhost", "127.0.0.1", "::1"):
+    raise SystemExit(0)
+presets_url = f"https://{parsed.netloc}/launcher-presets.json"
+req = urllib.request.Request(presets_url, headers={"User-Agent": "DMRun-Installer/1.0"})
+with urllib.request.urlopen(req, timeout=3) as resp:
+    raw = resp.read(65537)
+if len(raw) > 65536:
+    raise SystemExit(0)
+obj = json.loads(raw.decode("utf-8"))
+if not isinstance(obj, dict) or not obj.get("schema_version"):
+    raise SystemExit(0)
+has_override = bool(
+    obj.get("hide_adult_servers") is True
+    or obj.get("hideAdultServers") is True
+    or obj.get("lock_directory_mirror") is True
+    or obj.get("lockDirectoryMirror") is True
+    or obj.get("presets_url")
+    or obj.get("presetsUrl")
+    or obj.get("sso_providers")
+    or obj.get("ssoProviders")
+    or obj.get("default_favorites")
+)
+if has_override:
+    os.makedirs(os.path.dirname(out_path), exist_ok=True)
+    with open(out_path, "wb") as f:
+        f.write(raw)
+PY
+    fi
+
     _emit 60 "$(tr_msg "正在写入安装目录..." "Installing payload to target directory...")"
     # Confirm an upgrade is runnable before exposing it. Fresh installations
     # still allow the dependency diagnostics to help set up missing libraries.

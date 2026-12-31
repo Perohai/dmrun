@@ -69,9 +69,31 @@ impl DmrunApp {
     }
 
     pub(super) fn refresh_directory_async(&mut self, preferred: Option<&str>) {
+        if !self.web_launcher.presets_refresh_started {
+            self.web_launcher.presets_refresh_started = true;
+            if let Some(url) = self.config.presets_url.clone() {
+                let tx = self.web_launcher.bg_tx.clone();
+                self.rt.spawn_blocking(move || {
+                    match crate::protocol::directory::fetch_remote_launcher_presets(&url) {
+                        Ok(presets) => {
+                            let _ = presets.save_remote_cache();
+                            let _ = tx.send(WebLauncherBgMsg::PresetsRefreshed(Box::new(presets)));
+                        }
+                        Err(err) => {
+                            tracing::debug!("Skipping background launcher preset refresh: {err}");
+                        }
+                    }
+                });
+            }
+        }
+        let effective_preferred = if self.config.lock_directory_mirror {
+            None
+        } else {
+            preferred
+        };
         let (request, mirrors) = self
             .web_launcher
-            .begin_directory_refresh(&self.config.directory_mirrors, preferred);
+            .begin_directory_refresh(&self.config.directory_mirrors, effective_preferred);
         let tx = self.web_launcher.bg_tx.clone();
         let mirrors_for_byond = mirrors.clone();
         self.rt.spawn_blocking(move || {
@@ -88,8 +110,14 @@ impl DmrunApp {
         self.web_launcher.byond_hub_error = None;
         self.web_launcher.dirty = true;
         let tx = self.web_launcher.bg_tx.clone();
+        let hide_adult_fallback = self.config.hide_adult_servers
+            || crate::config::build_hides_adult_servers()
+            || self.web_launcher.directory_adult_filtered;
         self.rt.spawn_blocking(move || {
-            let result = fetch_byond_hub_directory(&mirrors);
+            let result = crate::protocol::directory::fetch_byond_hub_directory_with_policy(
+                &mirrors,
+                hide_adult_fallback,
+            );
             let _ = tx.send(WebLauncherBgMsg::ByondHubDirectory { request, result });
         });
     }
@@ -253,20 +281,29 @@ impl DmrunApp {
             return;
         };
         let is_zh = UiLocale::from_code(&self.config.locale).is_zh();
-        let servers_json = self.web_launcher.directory_servers_json();
-        let mirrors_json: Vec<serde_json::Value> = self
+        let adult_servers_blocked = self.config.hide_adult_servers
+            || crate::config::build_hides_adult_servers()
+            || self.web_launcher.directory_adult_filtered
+            || self.web_launcher.byond_hub_adult_filtered;
+        let servers_json = self
             .web_launcher
-            .discovered_mirrors
-            .iter()
-            .map(|m| {
-                serde_json::json!({
-                    "url": m.url,
-                    "operator": m.operator,
-                    "region": m.region,
-                    "lastVerifiedMs": m.last_verified_ms,
+            .directory_servers_json(adult_servers_blocked);
+        let mirrors_json: Vec<serde_json::Value> = if self.config.lock_directory_mirror {
+            Vec::new()
+        } else {
+            self.web_launcher
+                .discovered_mirrors
+                .iter()
+                .map(|m| {
+                    serde_json::json!({
+                        "url": m.url,
+                        "operator": m.operator,
+                        "region": m.region,
+                        "lastVerifiedMs": m.last_verified_ms,
+                    })
                 })
-            })
-            .collect();
+                .collect()
+        };
 
         let mut probes_map = serde_json::Map::new();
         for (addr, probe) in &self.web_launcher.probes {
@@ -504,6 +541,8 @@ impl DmrunApp {
         let mut payload = serde_json::json!({
             "t": "launcher_state",
             "version": env!("CARGO_PKG_VERSION"),
+            "adultServersBlocked": adult_servers_blocked,
+            "directoryMirrorLocked": self.config.lock_directory_mirror,
             "presetBrand": {
                 "name": self.config.preset_brand.name,
                 "tagline": self.config.preset_brand.tagline,
@@ -831,12 +870,33 @@ impl DmrunApp {
                     self.web_launcher.finish_directory_refresh(request, result);
                     saw_immediate_dirty = true;
                 }
+                WebLauncherBgMsg::PresetsRefreshed(presets) => {
+                    let prev_mirrors = self.config.directory_mirrors.clone();
+                    let prev_hide_adult = self.config.hide_adult_servers;
+                    let prev_locked = self.config.lock_directory_mirror;
+                    let mut changed = false;
+                    let _ = self.mutate_config_persisted(|cfg| {
+                        changed = cfg.apply_presets(&presets);
+                    });
+                    if changed {
+                        self.push_settings_state();
+                        self.web_launcher.dirty = true;
+                        saw_immediate_dirty = true;
+                        if self.config.directory_mirrors != prev_mirrors
+                            || self.config.hide_adult_servers != prev_hide_adult
+                            || self.config.lock_directory_mirror != prev_locked
+                        {
+                            self.refresh_directory_async(None);
+                        }
+                    }
+                }
                 WebLauncherBgMsg::ByondHubDirectory { request, result } => {
                     if request == self.web_launcher.byond_hub_request {
                         self.web_launcher.byond_hub_loading = false;
                         match result {
-                            Ok(servers) => {
-                                self.web_launcher.byond_hub_servers = servers;
+                            Ok(fetched) => {
+                                self.web_launcher.byond_hub_servers = fetched.servers;
+                                self.web_launcher.byond_hub_adult_filtered = fetched.adult_filtered;
                                 self.web_launcher.byond_hub_error = None;
                             }
                             Err(err) => {
@@ -857,7 +917,7 @@ impl DmrunApp {
                                 "{} {} ({})",
                                 locale.tr("BYOND 账号登录成功：", "Signed in to BYOND as:"),
                                 key_display,
-                                locale.tr("BYOND Member · 免广告", "BYOND Member · Ad-Free")
+                                locale.tr("BYOND 会员 · 公服无广告", "BYOND Member")
                             )
                         } else {
                             format!(

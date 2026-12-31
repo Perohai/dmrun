@@ -24,8 +24,8 @@ use crate::protocol::{
     ClientPacket, DecodedView, DirectoryMirrorEntry, DirectoryResponse, DirectoryServerEntry,
     FlickMsg, HttpClient, LocalIdentity, ParsedAddress, ServerEndpoint, ServerStatus, SessionEvent,
     StoredByondAccount, ViewportMetrics, WsConnectOptions, WsHandle,
-    default_byond_ad_cooldown_path, delete_default_byond_account, fetch_byond_hub_directory,
-    fetch_directory_with_fallback, load_default_byond_account, normalize_directory_mirror_url,
+    default_byond_ad_cooldown_path, delete_default_byond_account, fetch_directory_with_fallback,
+    load_default_byond_account, normalize_directory_mirror_url,
     now_unix_ms, parse_address, probe_byond_status, register_loopback_bridge_token,
     save_default_byond_account, spawn_session_with_binary_opt_in,
     unregister_loopback_bridge_token,
@@ -407,8 +407,9 @@ enum WebLauncherBgMsg {
     },
     ByondHubDirectory {
         request: u64,
-        result: Result<Vec<DirectoryServerEntry>, String>,
+        result: Result<crate::protocol::directory::ByondHubDirectoryFetch, String>,
     },
+    PresetsRefreshed(Box<crate::config::LauncherPresets>),
     ByondAccountLoginDone {
         result: Result<StoredByondAccount, String>,
     },
@@ -580,10 +581,13 @@ struct WebLauncherState {
     discovered_mirrors: Vec<DirectoryMirrorEntry>,
     directory_loading: bool,
     directory_error: Option<String>,
+    directory_adult_filtered: bool,
+    presets_refresh_started: bool,
     byond_hub_request: u64,
     byond_hub_servers: Vec<DirectoryServerEntry>,
     byond_hub_loading: bool,
     byond_hub_error: Option<String>,
+    byond_hub_adult_filtered: bool,
     byond_account: Option<StoredByondAccount>,
     probe_slots: HashMap<String, ProbeSlot>,
     probes: HashMap<String, WebServerProbe>,
@@ -714,16 +718,18 @@ impl WebLauncherState {
                 self.directory_active_mirror = Some(mirror);
                 self.directory_servers = resp.servers;
                 self.discovered_mirrors = resp.mirrors;
+                self.directory_adult_filtered = resp.adult_filtered;
                 self.directory_error = None;
             }
             Err(error) => self.directory_error = Some(error),
         }
     }
 
-    fn directory_servers_json(&self) -> Vec<serde_json::Value> {
+    fn directory_servers_json(&self, hide_adult: bool) -> Vec<serde_json::Value> {
         self.directory_servers
             .iter()
             .chain(self.byond_hub_servers.iter())
+            .filter(|s| !hide_adult || !crate::protocol::directory::is_adult_directory_entry(s))
             .map(|s| {
                 let banners = s.resolved_banner_urls();
                 let mut obj = serde_json::json!({
@@ -781,10 +787,13 @@ impl WebLauncherState {
             discovered_mirrors: Vec::new(),
             directory_loading: false,
             directory_error: None,
+            directory_adult_filtered: false,
+            presets_refresh_started: false,
             byond_hub_request: 0,
             byond_hub_servers: Vec::new(),
             byond_hub_loading: false,
             byond_hub_error: None,
+            byond_hub_adult_filtered: false,
             byond_account: None,
             probe_slots: HashMap::new(),
             probes: HashMap::new(),
@@ -14424,7 +14433,7 @@ mod tests {
         })).unwrap();
         state.finish_directory_refresh(retry, Ok((selected.into(), response)));
         assert!(state.discovered_mirrors.is_empty());
-        let rows = state.directory_servers_json();
+        let rows = state.directory_servers_json(false);
         assert_eq!(rows[0]["address"], "byond://game.test:1337");
         assert_eq!(rows[0]["webUrl"], "https://bridge.test/");
         assert!(rows[1]["webUrl"].is_null());

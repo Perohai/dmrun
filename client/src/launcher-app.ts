@@ -2122,7 +2122,13 @@ export class LauncherApp {
   }
 
   private isAdultBlocked(): boolean {
-    return this.state.adultServersBlocked === true;
+    if (this.state.adultServersBlocked === true) return true;
+    return this.adapter.mode === 'web' && !this.hasAppliedLauncherState;
+  }
+
+  private isMirrorLocked(): boolean {
+    if (this.state.directoryMirrorLocked === true) return true;
+    return this.adapter.mode === 'web' && !this.hasAppliedLauncherState;
   }
 
   private getHeroEligibleStations(stations: readonly UnifiedStation[]): UnifiedStation[] {
@@ -4610,26 +4616,32 @@ export class LauncherApp {
       this.renderSitesGridOnly();
     });
 
-    const mirrorSelect = this.doc.createElement('select');
-    mirrorSelect.id = 'dm-mirror-select';
-    mirrorSelect.className = 'dm-select';
-    mirrorSelect.title = this.t('mirrorLabel');
-    mirrorSelect.setAttribute('aria-label', this.t('mirrorLabel'));
-    const allMirrors = new Set<string>([
-      ...this.directoryMirrors,
-      ...(this.state.directory.discoveredMirrors ?? []).map((m) => m.url),
-      ...(this.state.directory.activeMirror ? [this.state.directory.activeMirror] : []),
-    ]);
-    for (const url of allMirrors) {
-      const opt = this.doc.createElement('option');
-      opt.value = url;
-      opt.textContent = hostOf(url);
-      if (url === this.state.directory.activeMirror) opt.selected = true;
-      mirrorSelect.append(opt);
+    const showMirrorSelect = !this.isMirrorLocked();
+    let mirrorSelect: HTMLSelectElement | null = null;
+    if (showMirrorSelect) {
+      mirrorSelect = this.doc.createElement('select');
+      mirrorSelect.id = 'dm-mirror-select';
+      mirrorSelect.className = 'dm-select';
+      mirrorSelect.title = this.t('mirrorLabel');
+      mirrorSelect.setAttribute('aria-label', this.t('mirrorLabel'));
+      const allMirrors = new Set<string>([
+        ...this.directoryMirrors,
+        ...(this.state.directory.discoveredMirrors ?? []).map((m) => m.url),
+        ...(this.state.directory.activeMirror ? [this.state.directory.activeMirror] : []),
+      ]);
+      for (const url of allMirrors) {
+        const opt = this.doc.createElement('option');
+        opt.value = url;
+        opt.textContent = hostOf(url);
+        if (url === this.state.directory.activeMirror) opt.selected = true;
+        mirrorSelect.append(opt);
+      }
+      mirrorSelect.addEventListener('change', () => {
+        if (mirrorSelect) this.adapter.refreshDirectory(mirrorSelect.value);
+      });
+    } else {
+      toolbar.classList.add('no-mirror-select');
     }
-    mirrorSelect.addEventListener('change', () => {
-      this.adapter.refreshDirectory(mirrorSelect.value);
-    });
 
     const refreshBtn = this.doc.createElement('button');
     refreshBtn.id = 'dm-dir-refresh';
@@ -4638,7 +4650,11 @@ export class LauncherApp {
     refreshBtn.title = this.t('refresh');
     refreshBtn.setAttribute('aria-label', this.t('refresh'));
     this.setIcon(refreshBtn, ICONS.refresh);
-    refreshBtn.addEventListener('click', () => this.adapter.refreshDirectory(mirrorSelect.value));
+    refreshBtn.addEventListener('click', () => {
+      this.adapter.refreshDirectory(
+        mirrorSelect ? mirrorSelect.value : (this.state.directory.activeMirror ?? undefined),
+      );
+    });
 
     const addBtn = this.doc.createElement('button');
     addBtn.id = 'dm-add-station-toggle';
@@ -4652,8 +4668,10 @@ export class LauncherApp {
       if (this.addingStation) this.doc.getElementById('dm-add-name')?.focus();
     });
 
-    if (adultBtn) toolbar.append(seg, search, adultBtn, mirrorSelect, refreshBtn, addBtn);
-    else toolbar.append(seg, search, mirrorSelect, refreshBtn, addBtn);
+    toolbar.append(seg, search);
+    if (adultBtn) toolbar.append(adultBtn);
+    if (mirrorSelect) toolbar.append(mirrorSelect);
+    toolbar.append(refreshBtn, addBtn);
     wrap.append(toolbar);
 
     const byondHost = this.doc.createElement('div');

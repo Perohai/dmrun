@@ -412,6 +412,8 @@ export class WebLauncherAdapter implements LauncherHostAdapter {
   private readonly hubPollIntervalMs: number;
   private state: LauncherStateSnapshot = defaultLauncherState();
   private mirrors: string[];
+  private directoryMirrorLocked = false;
+  private lockedMirrorUrl: string | null = null;
   private ssoProviders: SsoProviderConfig[] = [];
   private hubPassport: string | null = null;
   private passportReturnTarget: string | null = null;
@@ -694,7 +696,33 @@ export class WebLauncherAdapter implements LauncherHostAdapter {
     return null;
   }
 
+  private lockToSelfMirror(candidateUrl?: string | null): void {
+    const pageOrigin = this.resolvePageOrigin();
+    const fallbackCandidate = candidateUrl?.trim() || this.mirrors[0] || DEFAULT_MIRRORS[0];
+    const target = pageOrigin ? `${pageOrigin}/api/v1/servers` : fallbackCandidate;
+    this.directoryMirrorLocked = true;
+    this.lockedMirrorUrl = target;
+    this.mirrors = [target];
+    this.state.directoryMirrorLocked = true;
+    this.state.directory = {
+      ...this.state.directory,
+      activeMirror: target,
+      discoveredMirrors: [],
+    };
+  }
+
+  private lockedOrigin(): string | null {
+    if (!this.directoryMirrorLocked || !this.lockedMirrorUrl) return null;
+    try {
+      return new URL(this.lockedMirrorUrl).origin;
+    } catch {
+      return this.resolvePageOrigin();
+    }
+  }
+
   private hubApiOrigins(preferredOrigin?: string | null): string[] {
+    const locked = this.lockedOrigin();
+    if (locked) return [locked];
     const base = deriveHubApiOrigins(
       this.mirrors.length > 0 ? this.mirrors : this.defaultMirrors,
       this.resolvePageOrigin(),
@@ -858,12 +886,25 @@ export class WebLauncherAdapter implements LauncherHostAdapter {
         ) {
           this.state.adultServersBlocked = true;
         }
+        const presetMirrors = Array.isArray(preset.directoryMirrors) && preset.directoryMirrors.length > 0
+          ? preset.directoryMirrors
+          : (Array.isArray(preset.directory_mirrors) && preset.directory_mirrors.length > 0
+              ? preset.directory_mirrors
+              : null);
+        const lockedByPreset =
+          preset.lock_directory_mirror === true ||
+          preset.lockDirectoryMirror === true ||
+          preset.hide_adult_servers === true ||
+          preset.hideAdultServers === true ||
+          Boolean(res.headers?.get?.('x-dmrun-mirror'));
+        if (lockedByPreset) {
+          this.lockToSelfMirror(presetMirrors?.[0]);
+        } else if (presetMirrors && !this.storage?.getItem(WEB_STORE_PREFIX + 'mirrors')) {
+          this.mirrors = presetMirrors;
+        }
         const presetFavs = preset.favorites ?? preset.defaultServers;
         if (Array.isArray(presetFavs) && this.state.favorites.length === 0) {
           this.state.favorites = presetFavs.filter((fav) => fav && typeof fav === 'object' && !isLegacyDefaultLocalFavorite(fav));
-        }
-        if (Array.isArray(preset.directoryMirrors) && preset.directoryMirrors.length > 0 && !this.storage?.getItem(WEB_STORE_PREFIX + 'mirrors')) {
-          this.mirrors = preset.directoryMirrors;
         }
         if (Array.isArray(preset.ssoProviders) && this.ssoProviders.length === 0) {
           this.ssoProviders = preset.ssoProviders;
@@ -887,6 +928,7 @@ export class WebLauncherAdapter implements LauncherHostAdapter {
       locale: savedLocale,
       developerMode: Boolean(savedDevMode),
       directoryMirrors: this.mirrors,
+      directoryMirrorLocked: this.directoryMirrorLocked,
       ssoProviders: this.ssoProviders,
     });
     this.pushState();
@@ -1164,13 +1206,16 @@ export class WebLauncherAdapter implements LauncherHostAdapter {
   refreshDirectory(mirror?: string): void {
     if (this.disposed) return;
     this.directoryRequest?.abort();
-    const candidates = mirror ? [mirror, ...this.mirrors.filter((m) => m !== mirror)] : [...this.mirrors];
+    const candidates = this.directoryMirrorLocked && this.lockedMirrorUrl
+      ? [this.lockedMirrorUrl]
+      : (mirror ? [mirror, ...this.mirrors.filter((m) => m !== mirror)] : [...this.mirrors]);
     if (candidates.length === 0) candidates.push(...DEFAULT_MIRRORS);
     this.state.directory = {
       ...this.state.directory,
       loading: true,
       error: null,
       activeMirror: candidates[0],
+      ...(this.directoryMirrorLocked ? { discoveredMirrors: [] } : {}),
     };
     this.pushState();
     this.refreshByondHubDirectory(candidates[0]);
@@ -1210,6 +1255,21 @@ export class WebLauncherAdapter implements LauncherHostAdapter {
             json?.adult_filtered === true
           ) {
             this.state.adultServersBlocked = true;
+          }
+          const pageOrigin = this.resolvePageOrigin();
+          if (
+            !this.directoryMirrorLocked &&
+            res.headers?.get?.('x-dmrun-mirror') &&
+            pageOrigin &&
+            (() => {
+              try { return new URL(url).origin === pageOrigin; } catch { return false; }
+            })()
+          ) {
+            this.lockToSelfMirror(url);
+            this.app?.applySettingsState({
+              directoryMirrors: this.mirrors,
+              directoryMirrorLocked: true,
+            });
           }
           if (!Array.isArray(json?.servers)) throw new Error('Invalid directory response');
           const rawServers = json.servers;
@@ -1251,14 +1311,16 @@ export class WebLauncherAdapter implements LauncherHostAdapter {
             .filter((s) => usableStationAddress(s.address));
           if (rawServers.length && !servers.length) throw new Error('Directory has no usable addresses');
           const rawMirrors = Array.isArray(json.mirrors) ? json.mirrors : [];
-          const discoveredMirrors: DiscoveredMirrorItem[] = rawMirrors
-            .filter((m): m is Record<string, unknown> => !!m && typeof m === 'object' && typeof m.url === 'string')
-            .map((m) => ({
-              url: String(m.url),
-              operator: typeof m.operator === 'string' ? m.operator : undefined,
-              region: typeof m.region === 'string' ? m.region : undefined,
-              lastVerifiedMs: Number(m.last_verified_ms ?? m.lastVerifiedMs ?? 0) || undefined,
-            }));
+          const discoveredMirrors: DiscoveredMirrorItem[] = this.directoryMirrorLocked
+            ? []
+            : rawMirrors
+                .filter((m): m is Record<string, unknown> => !!m && typeof m === 'object' && typeof m.url === 'string')
+                .map((m) => ({
+                  url: String(m.url),
+                  operator: typeof m.operator === 'string' ? m.operator : undefined,
+                  region: typeof m.region === 'string' ? m.region : undefined,
+                  lastVerifiedMs: Number(m.last_verified_ms ?? m.lastVerifiedMs ?? 0) || undefined,
+                }));
           this.dmrunDirectoryServers = servers;
           this.state.directory = {
             loading: false,
@@ -1834,6 +1896,7 @@ export class WebLauncherAdapter implements LauncherHostAdapter {
   }
 
   saveDirectoryMirrors(mirrors: string[], restoreDefaults?: boolean): void {
+    if (this.directoryMirrorLocked) return;
     this.mirrors = restoreDefaults ? [...this.defaultMirrors] : [...mirrors];
     this.saveJson('mirrors', this.mirrors);
     this.refreshDirectory(this.mirrors[0]);

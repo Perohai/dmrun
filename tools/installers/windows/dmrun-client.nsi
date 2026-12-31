@@ -451,6 +451,25 @@ Section "$(STR_SEC_CORE)" SecCore
     !endif
   !endif
 
+  ; Runtime distributor sidecar launcher-presets.json (next to installer) takes precedence
+  ${If} "$EXEDIR" != "$INSTDIR"
+    ${If} ${FileExists} "$EXEDIR\launcher-presets.json"
+      CopyFiles /SILENT "$EXEDIR\launcher-presets.json" "$INSTDIR\launcher-presets.json"
+    ${EndIf}
+  ${EndIf}
+
+  ; Best-effort mirror origin preset detection on fresh install via Windows Zone.Identifier
+  ; (no-op on upgrades that already have launcher-presets.json or on offline / default installs)
+  IfFileExists "$INSTDIR\launcher-presets.json" skip_origin_preset 0
+    System::Call 'kernel32::SetEnvironmentVariableW(w "DMRUN_SETUP_EXE", w "$EXEPATH")'
+    System::Call 'kernel32::SetEnvironmentVariableW(w "DMRUN_PRESETS_OUT", w "$INSTDIR\launcher-presets.json")'
+    nsExec::ExecToStack `"$WINDIR\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -Command "try { $$exe = $$env:DMRUN_SETUP_EXE; $$out = $$env:DMRUN_PRESETS_OUT; if (-not $$exe -or -not $$out) { exit 0 }; $$zi = Get-Content -LiteralPath ($$exe + ':Zone.Identifier') -ErrorAction Stop; $$m = ($$zi | Select-String -Pattern '^HostUrl=(.+)$$').Matches | Select-Object -First 1; if (-not $$m) { exit 0 }; $$u = [Uri]$$m.Groups[1].Value.Trim(); if ($$u.Scheme -ne 'https' -or $$u.IsLoopback) { exit 0 }; $$purl = $$u.GetLeftPart('Authority') + '/launcher-presets.json'; [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; $$r = Invoke-WebRequest -UseBasicParsing -Uri $$purl -TimeoutSec 3 -MaximumRedirection 2 -ErrorAction Stop; $$raw = $$r.Content; if ([Text.Encoding]::UTF8.GetByteCount($$raw) -gt 65536) { exit 0 }; $$obj = $$raw | ConvertFrom-Json -ErrorAction Stop; if (-not $$obj.schema_version) { exit 0 }; $$hasOverride = ($$obj.hide_adult_servers -eq $$true) -or ($$obj.hideAdultServers -eq $$true) -or ($$obj.lock_directory_mirror -eq $$true) -or ($$obj.lockDirectoryMirror -eq $$true) -or [bool]$$obj.presets_url -or [bool]$$obj.presetsUrl -or (($$obj.sso_providers -and $$obj.sso_providers.Count -gt 0)) -or (($$obj.ssoProviders -and $$obj.ssoProviders.Count -gt 0)) -or (($$obj.default_favorites -and $$obj.default_favorites.Count -gt 0)); if ($$hasOverride) { [IO.File]::WriteAllText($$out, $$raw, [Text.UTF8Encoding]::new($$false)) } } catch {}"`
+    Pop $0
+    Pop $1
+    System::Call 'kernel32::SetEnvironmentVariableW(w "DMRUN_SETUP_EXE", i 0)'
+    System::Call 'kernel32::SetEnvironmentVariableW(w "DMRUN_PRESETS_OUT", i 0)'
+  skip_origin_preset:
+
   ; Application assets & native-shell WebView bundle
   SetOutPath "$INSTDIR\assets"
   File "${STAGE_DIR}${HOST_SEP}assets${HOST_SEP}app-icon.png"

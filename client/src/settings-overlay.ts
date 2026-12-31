@@ -108,6 +108,7 @@ export interface SettingsOverlayState {
   render: OverlayRenderSettings;
   audio: OverlayAudioSettings;
   directoryMirrors: string[];
+  directoryMirrorLocked?: boolean;
   ssoProviders: SsoProviderConfig[];
   backends: NativeBackendsInfo;
 }
@@ -1649,6 +1650,7 @@ export function defaultSettingsState(locale: Locale = 'zh-Hans'): SettingsOverla
       reverbAmount: 0.35,
     },
     directoryMirrors: [...DEFAULT_DIRECTORY_MIRRORS],
+    directoryMirrorLocked: false,
     ssoProviders: [],
     backends: {
       audio: 'Rodio + Symphonia (3A Spatial DSP)',
@@ -2205,6 +2207,7 @@ export class SettingsOverlay {
       ? normalizeLocale(locRaw, prevState.locale)
       : prevState.locale;
     const mirrorsRaw = msg.directoryMirrors ?? msg.directory_mirrors;
+    const mirrorLockedRaw = msg.directoryMirrorLocked ?? msg.directory_mirror_locked;
     const ssoRaw = msg.ssoProviders ?? msg.sso_providers;
     const rawMaxFpsVal = rawRender.maxFps ?? rawRender.max_fps;
     const parsedMaxFps = rawMaxFpsVal === '' || rawMaxFpsVal === null || rawMaxFpsVal === undefined || typeof rawMaxFpsVal === 'boolean'
@@ -2288,6 +2291,7 @@ export class SettingsOverlay {
         reverbAmount: Number(rawAudio.reverbAmount ?? rawAudio.reverb_amount ?? prevState.audio.reverbAmount),
       },
       directoryMirrors: Array.isArray(mirrorsRaw) ? mirrorsRaw.map(String) : prevState.directoryMirrors,
+      directoryMirrorLocked: typeof mirrorLockedRaw === 'boolean' ? mirrorLockedRaw : Boolean(prevState.directoryMirrorLocked),
       ssoProviders: Array.isArray(ssoRaw)
         ? ssoRaw.filter((x): x is Record<string, unknown> => !!x && typeof x === 'object').map(normalizeSsoProvider)
         : prevState.ssoProviders,
@@ -2331,6 +2335,7 @@ export class SettingsOverlay {
       this.fpsOptionsChanged(prevState.render, nextState.render) ||
       !ssoProvidersEqual(prevState.ssoProviders, nextState.ssoProviders) ||
       !stringArraysEqual(prevState.directoryMirrors, nextState.directoryMirrors) ||
+      Boolean(prevState.directoryMirrorLocked) !== Boolean(nextState.directoryMirrorLocked) ||
       !backendsEqual(prevState.backends, nextState.backends);
 
     if (needsStructuralRender) {
@@ -2968,7 +2973,12 @@ export class SettingsOverlay {
         }
       }
     }
-    if (!this.webGame) this.bodyEl.append(this.buildSsoCard(), this.buildMirrorsCard());
+    if (!this.webGame) {
+      this.bodyEl.append(this.buildSsoCard());
+      if (!this.state.directoryMirrorLocked) {
+        this.bodyEl.append(this.buildMirrorsCard());
+      }
+    }
     this.drawer.append(this.bodyEl);
     this.applySearch();
     this.bodyEl.scrollTop = prevScrollTop;

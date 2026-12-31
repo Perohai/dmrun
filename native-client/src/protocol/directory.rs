@@ -7,6 +7,8 @@ use std::time::Duration;
 
 /// Maximum JSON response size accepted from a server directory mirror (2 MiB).
 pub const MAX_DIRECTORY_BYTES: usize = 2 * 1024 * 1024;
+/// Maximum JSON size accepted for remote `launcher-presets.json` refresh (64 KiB).
+pub const MAX_PRESETS_BYTES: usize = 64 * 1024;
 /// Maximum custom server hero banner image size (4 MiB).
 pub const MAX_BANNER_BYTES: usize = 4 * 1024 * 1024;
 /// Short per-mirror timeout so fallback across Mainland China & global mirrors feels instant.
@@ -188,6 +190,8 @@ pub struct DirectoryResponse {
     pub hub_name: Option<String>,
     #[serde(default)]
     pub pubkey_hex: Option<String>,
+    #[serde(default)]
+    pub adult_filtered: bool,
     #[serde(default)]
     pub servers: Vec<DirectoryServerEntry>,
 }
@@ -676,6 +680,14 @@ fn fetch_directory_single(agent: &ureq::Agent, url: &str) -> Result<DirectoryRes
             ureq::Error::Transport(t) => format!("network error: {t}"),
         })?;
 
+    let header_adult_filtered = resp
+        .header("X-DMRun-Adult-Filtered")
+        .map(|v| {
+            let t = v.trim();
+            t == "1" || t.eq_ignore_ascii_case("true")
+        })
+        .unwrap_or(false);
+
     let mut bytes = Vec::new();
     resp.into_reader()
         .take((MAX_DIRECTORY_BYTES + 1) as u64)
@@ -705,7 +717,11 @@ fn fetch_directory_single(agent: &ureq::Agent, url: &str) -> Result<DirectoryRes
     }
     let text = String::from_utf8(bytes).map_err(|e| format!("invalid UTF-8: {e}"))?;
     // A metadata-only document cannot satisfy a server list request. Try another mirror.
-    parse_directory_document(&text, true)
+    let mut parsed = parse_directory_document(&text, true)?;
+    if header_adult_filtered {
+        parsed.adult_filtered = true;
+    }
+    Ok(parsed)
 }
 
 /// Fetch a community server's custom hero banner image safely.
@@ -977,15 +993,141 @@ pub fn byond_worlds_to_directory_entries(
     out
 }
 
+/// Result of fetching live BYOND Hub directory entries (via Hub/Mirror or direct fallback).
+#[derive(Debug, Clone, Default)]
+pub struct ByondHubDirectoryFetch {
+    pub servers: Vec<DirectoryServerEntry>,
+    pub adult_filtered: bool,
+}
+
+fn is_adult_boundary(b: u8) -> bool {
+    matches!(
+        b,
+        b' ' | b'\t'
+            | b'\r'
+            | b'\n'
+            | b'['
+            | b']'
+            | b'('
+            | b')'
+            | b'{'
+            | b'}'
+            | b'/'
+            | b'|'
+            | b','
+            | b';'
+            | b':'
+            | b'-'
+            | b'_'
+            | b'"'
+            | b'\''
+            | b'`'
+            | b'!'
+            | b'?'
+            | b'.'
+            | b'~'
+    )
+}
+
+fn contains_adult_token(lower: &str, token: &str) -> bool {
+    let bytes = lower.as_bytes();
+    let tbytes = token.as_bytes();
+    let mut start = 0usize;
+    while let Some(pos) = lower[start..].find(token) {
+        let abs = start + pos;
+        let end = abs + tbytes.len();
+        let left_ok = abs == 0 || is_adult_boundary(bytes[abs - 1]) || !bytes[abs - 1].is_ascii();
+        let right_ok = end == bytes.len() || is_adult_boundary(bytes[end]) || !bytes[end].is_ascii();
+        if left_ok && right_ok {
+            return true;
+        }
+        start = abs + 1;
+    }
+    false
+}
+
+/// Conservative client-side adult/18+ check used when a distributor/mirror policy blocks 18+
+/// servers and BYOND Hub listing falls back directly to `byond.com`.
+pub fn is_adult_directory_entry(entry: &DirectoryServerEntry) -> bool {
+    let mut combined = String::new();
+    combined.push_str(&entry.name);
+    if let Some(t) = entry.tagline.as_deref() {
+        combined.push(' ');
+        combined.push_str(t);
+    }
+    if let Some(d) = entry.description.as_deref() {
+        combined.push(' ');
+        combined.push_str(d);
+    }
+    if let Some(s) = entry.status_text.as_deref() {
+        combined.push(' ');
+        combined.push_str(s);
+    }
+    for tag in &entry.tags {
+        combined.push(' ');
+        combined.push_str(tag);
+    }
+    for zh in ["18禁", "成人向", "成年人专属", "仅限成年人", "限制级"] {
+        if combined.contains(zh) {
+            return true;
+        }
+    }
+    let lower = combined.to_ascii_lowercase();
+    for tok in [
+        "18+",
+        "+18",
+        "r18",
+        "r-18",
+        "nsfw",
+        "erp",
+        "merp",
+        "m/erp",
+        "smut",
+        "lewd",
+        "yiff",
+        "vore",
+        "fetish",
+        "kink",
+        "bdsm",
+        "gooning",
+        "porn",
+        "rape",
+        "adults only",
+        "adult only",
+        "18 only",
+        "18 and over",
+        "18 plus",
+    ] {
+        if contains_adult_token(&lower, tok) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Fetch live BYOND Hub SS13 servers from the configured Hub/Mirror `/api/v1/byond-hub`
 /// endpoint (with automatic mirror failover), falling back directly to BYOND's official
 /// `live_info` and `?format=text` feeds if all Hub mirrors fail or return empty.
 pub fn fetch_byond_hub_directory(mirrors: &[String]) -> Result<Vec<DirectoryServerEntry>, String> {
+    fetch_byond_hub_directory_with_policy(mirrors, false).map(|r| r.servers)
+}
+
+/// Same as `fetch_byond_hub_directory`, also reporting whether the mirror applied adult filtering
+/// and enforcing local filtering on direct `byond.com` fallback when `hide_adult_fallback` is true.
+pub fn fetch_byond_hub_directory_with_policy(
+    mirrors: &[String],
+    hide_adult_fallback: bool,
+) -> Result<ByondHubDirectoryFetch, String> {
     let mut errors = Vec::new();
     for url in derive_byond_hub_endpoint_urls(mirrors) {
         let agent = build_directory_agent(&url, DIRECTORY_MIRROR_TIMEOUT);
         match fetch_byond_hub_single(&agent, &url) {
-            Ok(servers) if !servers.is_empty() => return Ok(servers),
+            Ok(mut fetched) if !fetched.servers.is_empty() => {
+                if hide_adult_fallback || fetched.adult_filtered {
+                    fetched.servers.retain(|s| !is_adult_directory_entry(s));
+                }
+                return Ok(fetched);
+            }
             Ok(_) => errors.push(format!("{url}: empty server list")),
             Err(e) => errors.push(format!("{url}: {e}")),
         }
@@ -997,9 +1139,15 @@ pub fn fetch_byond_hub_directory(mirrors: &[String]) -> Result<Vec<DirectoryServ
         direct_timeout,
     ) {
         Ok(worlds) if !worlds.is_empty() => {
-            let mapped = byond_worlds_to_directory_entries(worlds);
+            let mut mapped = byond_worlds_to_directory_entries(worlds);
+            if hide_adult_fallback {
+                mapped.retain(|s| !is_adult_directory_entry(s));
+            }
             if !mapped.is_empty() {
-                return Ok(mapped);
+                return Ok(ByondHubDirectoryFetch {
+                    servers: mapped,
+                    adult_filtered: hide_adult_fallback,
+                });
             }
         }
         Ok(_) => errors.push("byond live_info returned empty list".to_string()),
@@ -1011,9 +1159,15 @@ pub fn fetch_byond_hub_directory(mirrors: &[String]) -> Result<Vec<DirectoryServ
         direct_timeout,
     ) {
         Ok(worlds) if !worlds.is_empty() => {
-            let mapped = byond_worlds_to_directory_entries(worlds);
+            let mut mapped = byond_worlds_to_directory_entries(worlds);
+            if hide_adult_fallback {
+                mapped.retain(|s| !is_adult_directory_entry(s));
+            }
             if !mapped.is_empty() {
-                return Ok(mapped);
+                return Ok(ByondHubDirectoryFetch {
+                    servers: mapped,
+                    adult_filtered: hide_adult_fallback,
+                });
             }
             errors.push("byond text feed had no usable servers".to_string());
         }
@@ -1030,7 +1184,7 @@ pub fn fetch_byond_hub_directory(mirrors: &[String]) -> Result<Vec<DirectoryServ
 fn fetch_byond_hub_single(
     agent: &ureq::Agent,
     url: &str,
-) -> Result<Vec<DirectoryServerEntry>, String> {
+) -> Result<ByondHubDirectoryFetch, String> {
     let resp = agent
         .get(url)
         .set("Accept", "application/json")
@@ -1041,6 +1195,13 @@ fn fetch_byond_hub_single(
             ureq::Error::Status(code, _) => format!("HTTP {code}"),
             ureq::Error::Transport(t) => format!("network error: {t}"),
         })?;
+    let header_adult_filtered = resp
+        .header("X-DMRun-Adult-Filtered")
+        .map(|v| {
+            let t = v.trim();
+            t == "1" || t.eq_ignore_ascii_case("true")
+        })
+        .unwrap_or(false);
     let mut bytes = Vec::new();
     resp.into_reader()
         .take((MAX_DIRECTORY_BYTES + 1) as u64)
@@ -1061,7 +1222,68 @@ fn fetch_byond_hub_single(
         bytes = decoded;
     }
     let text = String::from_utf8(bytes).map_err(|e| format!("invalid UTF-8: {e}"))?;
-    parse_byond_hub_json(&text)
+    let json_adult_filtered = serde_json::from_str::<Value>(&text)
+        .ok()
+        .and_then(|v| v.get("adult_filtered").and_then(Value::as_bool))
+        .unwrap_or(false);
+    let servers = parse_byond_hub_json(&text)?;
+    Ok(ByondHubDirectoryFetch {
+        servers,
+        adult_filtered: header_adult_filtered || json_adult_filtered,
+    })
+}
+
+/// Fetch an updated `launcher-presets.json` from a distributor-declared HTTPS URL.
+/// Enforces same-origin redirects and a strict 64 KiB ceiling.
+pub fn fetch_remote_launcher_presets(
+    url: &str,
+) -> Result<crate::config::LauncherPresets, String> {
+    let trimmed = url.trim();
+    if !crate::config::is_allowed_presets_url(trimmed) {
+        return Err("Unsupported presets_url scheme or host".to_string());
+    }
+    let expected_origin = crate::config::presets_url_origin(trimmed)
+        .ok_or_else(|| "Invalid presets_url origin".to_string())?;
+    let mut builder = ureq::AgentBuilder::new()
+        .timeout(Duration::from_secs(5))
+        .redirects(2);
+    if trimmed.starts_with("http://127.0.0.1")
+        || trimmed.starts_with("http://localhost")
+        || trimmed.starts_with("http://[::1]")
+    {
+        builder = builder.try_proxy_from_env(false);
+    }
+    let agent = builder.build();
+    let resp = agent
+        .get(trimmed)
+        .set("Accept", "application/json")
+        .set("Cache-Control", "no-cache")
+        .call()
+        .map_err(|e| format!("Failed to fetch launcher presets: {e}"))?;
+    let final_origin = crate::config::presets_url_origin(resp.get_url());
+    if final_origin.as_deref() != Some(expected_origin.as_str()) {
+        return Err("Rejected cross-origin redirect for launcher presets".to_string());
+    }
+    let mut buf = Vec::new();
+    resp.into_reader()
+        .take((MAX_PRESETS_BYTES + 1) as u64)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("Failed reading launcher presets body: {e}"))?;
+    if buf.len() > MAX_PRESETS_BYTES {
+        return Err("Remote launcher presets exceeded 64 KiB limit".to_string());
+    }
+    let mut parsed: crate::config::LauncherPresets = serde_json::from_slice(&buf)
+        .map_err(|e| format!("Invalid remote launcher presets JSON: {e}"))?;
+    if parsed.schema_version == 0 {
+        return Err("Remote launcher presets missing schema_version".to_string());
+    }
+    if !parsed.has_distributor_override() {
+        return Err("Remote launcher presets declare no distributor override".to_string());
+    }
+    if parsed.presets_url.as_deref().map(str::trim).unwrap_or("").is_empty() {
+        parsed.presets_url = Some(trimmed.to_string());
+    }
+    Ok(parsed)
 }
 
 #[cfg(test)]
@@ -1169,6 +1391,7 @@ mod tests {
             generated_at: Some(1000),
             hub_name: Some("Hub A".into()),
             pubkey_hex: Some("a".repeat(64)),
+            adult_filtered: false,
             mirrors: vec![DirectoryMirrorEntry {
                 url: "https://mirror.example.org/".into(),
                 operator: "CN".into(),
@@ -1205,6 +1428,7 @@ mod tests {
             generated_at: Some(2500),
             hub_name: Some("Hub B".into()),
             pubkey_hex: Some("b".repeat(64)),
+            adult_filtered: false,
             mirrors: vec![
                 DirectoryMirrorEntry {
                     url: "https://mirror.example.org".into(),
@@ -1549,5 +1773,99 @@ mod tests {
         assert!(direct[0].web_url.is_none());
         assert_eq!(direct[0].players, 22);
         assert_eq!(direct[0].address, "byond://198.51.100.10:7777");
+    }
+
+    #[test]
+    fn detects_adult_directory_entries_without_false_positives_and_honors_filtered_header() {
+        let safe_tg13 = DirectoryServerEntry {
+            name: "[CN][MRP] TianGuan13-SPLURT".into(),
+            tagline: Some("天关13 · SPLURT".into()),
+            tags: vec!["CN".into(), "MRP".into(), "SPLURT".into()],
+            ..Default::default()
+        };
+        assert!(!is_adult_directory_entry(&safe_tg13));
+
+        let safe_goon = DirectoryServerEntry {
+            name: "Goonstation 4 Roleplay: Sylvester".into(),
+            description: Some("Classic SS13 experience since 2018+".into()),
+            ..Default::default()
+        };
+        assert!(!is_adult_directory_entry(&safe_goon));
+
+        for (name, desc) in [
+            ("Ratwood Keep 2.0", "Completely rebased! 18+ medieval RP"),
+            ("Iskhod Outpost", "(Discord)18+ M/HRP"),
+            ("SoL M/ERP +18(WL)", "Main server"),
+            ("Nightclub", "成人向 18禁空间站"),
+        ] {
+            let entry = DirectoryServerEntry {
+                name: name.into(),
+                description: Some(desc.into()),
+                ..Default::default()
+            };
+            assert!(is_adult_directory_entry(&entry), "expected adult: {name} | {desc}");
+        }
+
+        // Loopback HTTP server returning X-DMRun-Adult-Filtered: 1 propagates adult_filtered=true.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_handle = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 2048];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let body = if req.contains("/api/v1/byond-hub") {
+                    r#"{"schema_version":1,"adult_filtered":true,"servers":[{"id":"byond:1","name":"Goonstation","address":"byond://BYOND.world.1","players":10}]}"#
+                } else {
+                    r#"{"schema_version":1,"adult_filtered":true,"servers":[{"id":"cn-1","name":"TianGuan13","address":"https://play.dmrun.org","players":21}]}"#
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nX-DMRun-Adult-Filtered: 1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                stream.write_all(resp.as_bytes()).unwrap();
+            }
+        });
+
+        let mirror_url = format!("http://{addr}/api/v1/servers");
+        let (_, dir) = fetch_directory_with_fallback(&[mirror_url.clone()]).unwrap();
+        assert!(dir.adult_filtered);
+        assert_eq!(dir.servers.len(), 1);
+
+        let byond = fetch_byond_hub_directory_with_policy(&[mirror_url], false).unwrap();
+        assert!(byond.adult_filtered);
+        assert_eq!(byond.servers.len(), 1);
+        server_handle.join().unwrap();
+    }
+
+    #[test]
+    fn fetches_remote_launcher_presets_over_loopback_and_rejects_non_https_remote() {
+        assert!(fetch_remote_launcher_presets("http://evil.example.org/launcher-presets.json").is_err());
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = stream.read(&mut buf);
+            let body = r#"{"schema_version":1,"preset_id":"mirror-v2","preset_version":2,"directory_mirrors":["https://mirror.example.org/api/v1/servers"],"hide_adult_servers":true,"lock_directory_mirror":true}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(resp.as_bytes()).unwrap();
+        });
+
+        let url = format!("http://{addr}/launcher-presets.json");
+        let presets = fetch_remote_launcher_presets(&url).unwrap();
+        assert_eq!(presets.preset_id, "mirror-v2");
+        assert_eq!(presets.preset_version, 2);
+        assert!(presets.hide_adult_servers);
+        assert!(presets.lock_directory_mirror);
+        assert_eq!(presets.presets_url.as_deref(), Some(url.as_str()));
+        server_handle.join().unwrap();
     }
 }

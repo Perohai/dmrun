@@ -2825,6 +2825,9 @@ button.dm-lbar-ver:hover {
     display: grid;
     grid-template-columns: minmax(0, 1fr) auto auto;
   }
+  .dm-sites-toolbar.no-mirror-select {
+    grid-template-columns: auto minmax(0, 1fr);
+  }
   .dm-sites-toolbar .dm-seg { grid-column: 1 / -1; }
   .dm-sites-toolbar .dm-seg button { flex: 1; }
   .dm-sites-toolbar .dm-search-box { grid-column: 1 / -1; min-width: 0; }

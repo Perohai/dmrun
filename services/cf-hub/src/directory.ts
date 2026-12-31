@@ -6,6 +6,7 @@
 // Follows frozen DMRun directory JSON schema v1 with edge cache & CORS headers.
 
 import { consumeWindow, readBoundedJson, readBoundedBytes } from "./bounded.ts";
+import { isAdultByondServer, requestWantsAdultFilter } from "./byond-hub.ts";
 import {
   bytesToHex,
   constantTimeEqualString,
@@ -496,6 +497,10 @@ export async function handleListServers(
     const url = new URL(request.url);
     servers = applyDirectoryFilters(servers, url.searchParams);
   }
+  const hideAdult = requestWantsAdultFilter(request);
+  if (hideAdult) {
+    servers = servers.filter((s) => !isAdultByondServer(s.name, s.tagline ?? "", "", s.tags));
+  }
 
   let pubkeyHex: string | undefined;
   if (env.HUB_SIGNING_KEY_PKCS8_B64?.trim()) {
@@ -506,16 +511,22 @@ export async function handleListServers(
     pubkeyHex = keyMaterial.pubkeyHex;
   }
 
-  const body: DirectoryResponse = {
+  const body: DirectoryResponse & { adult_filtered?: boolean } = {
     schema_version: 1,
     generated_at: nowMs,
     hub_name: env.HUB_NAME?.trim() || "DMRun Community Directory",
     ...(pubkeyHex ? { pubkey_hex: pubkeyHex } : {}),
+    ...(hideAdult ? { adult_filtered: true } : {}),
     servers,
     mirrors,
   };
 
-  return jsonResponse(body, 200, DIRECTORY_CACHE_CONTROL);
+  return jsonResponse(
+    body,
+    200,
+    DIRECTORY_CACHE_CONTROL,
+    hideAdult ? { "X-DMRun-Adult-Filtered": "1" } : undefined,
+  );
 }
 
 export async function handleHeartbeat(
