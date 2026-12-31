@@ -57,16 +57,19 @@ impl DmrunApp {
                         Duration::from_secs(12),
                     )
                     .and_then(|login| {
-                        let is_member = dmrun_protocol::byond_auth::fetch_byond_member_status(
-                            &login.ckey,
-                            Duration::from_secs(8),
-                        )
-                        .map(|m| m.is_member)
-                        .unwrap_or_else(|_| login.is_member.unwrap_or(false));
+                        let is_member = login.is_member.unwrap_or_else(|| {
+                            dmrun_protocol::byond_auth::fetch_byond_member_status(
+                                &login.ckey,
+                                Duration::from_secs(8),
+                            )
+                            .map(|m| m.is_member)
+                            .unwrap_or(false)
+                        });
                         let stored = StoredByondAccount {
                             key: login.key,
                             ckey: login.ckey,
                             key_id: login.key_id,
+                            key_secret: login.key_secret,
                             password_hash: login.password_hash,
                             is_member,
                             checked_at_ms: now_unix_ms(),

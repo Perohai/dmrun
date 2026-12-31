@@ -870,11 +870,219 @@ impl NativeWriter {
 }
 
 const DEFAULT_HUB_ADDR: &str = "hub.byond.com:6001";
+const DEFAULT_HUB_FALLBACK_ADDR: &str = "hub.byond.com:20002";
 const HUB_MSG_VERSION: u16 = 0x007b;
 const HUB_MSG_HELLO: u16 = 0x0042;
 const HUB_MSG_ACK: u16 = 0x00db;
 const HUB_MSG_CERT_REQUEST: u16 = 0x001c;
 const HUB_MSG_RESULT: u16 = 0x0043;
+const HUB_MSG_SID_CHALLENGE: u16 = 0x0058;
+
+/// Request a short-lived Hub certificate using stock BYOND 516 authenticated
+/// `C>H 0x0042` Hub session authentication (`KeyBlob+0x14` `account_key_id` and
+/// `KeyBlob+0x18` `key_secret`), generating a fresh ephemeral `"03..."` session
+/// rekey secret sent in `C>H 0x001c` and returned alongside `cert_id`.
+pub fn request_certificate_authenticated(
+    account_key_id: u32,
+    key_secret: u32,
+    timeout: Duration,
+) -> io::Result<(u32, String)> {
+    if let Ok(custom) = dmrun_core::settings::env_var("DMRUN_BYOND_HUB_ADDR") {
+        if !custom.trim().is_empty() {
+            return request_certificate_authenticated_at(
+                custom.trim(),
+                account_key_id,
+                key_secret,
+                timeout,
+            );
+        }
+    }
+    match request_certificate_authenticated_at(
+        DEFAULT_HUB_ADDR,
+        account_key_id,
+        key_secret,
+        timeout,
+    ) {
+        Ok(res) => Ok(res),
+        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => Err(err),
+        Err(_) => request_certificate_authenticated_at(
+            DEFAULT_HUB_FALLBACK_ADDR,
+            account_key_id,
+            key_secret,
+            timeout,
+        ),
+    }
+}
+
+fn rand_nonzero_u32() -> u32 {
+    loop {
+        let v: u32 = rand::random();
+        if v != 0 {
+            return v;
+        }
+    }
+}
+
+fn send_hub_auth_0x0042(
+    stream: &mut TcpStream,
+    hub_key: u32,
+    account_key_id: u32,
+    key_secret: u32,
+) -> io::Result<u32> {
+    let r0 = rand_nonzero_u32();
+    let r1 = rand_nonzero_u32();
+    let r2 = rand_nonzero_u32();
+    let new_hub_key = hub_key
+        .wrapping_add(r0)
+        .wrapping_add(r1)
+        .wrapping_add(r2);
+
+    let mut inner = Vec::with_capacity(12);
+    inner.extend_from_slice(&r0.to_le_bytes());
+    inner.extend_from_slice(&r1.to_le_bytes());
+    inner.extend_from_slice(&r2.to_le_bytes());
+    let enc_inner = runsub_encrypt(&inner, key_secret);
+
+    let sid = crate::byond_auth::hub_client_sid_token();
+    let unix_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as u32)
+        .unwrap_or(0);
+
+    let mut body = Vec::with_capacity(enc_inner.len() + sid.len() + 1 + 16);
+    body.extend_from_slice(&enc_inner);
+    body.extend_from_slice(sid.as_bytes());
+    body.push(0);
+    body.extend_from_slice(&((sid.len() + 1) as u32).to_le_bytes());
+    body.extend_from_slice(&unix_secs.to_le_bytes());
+    body.extend_from_slice(&account_key_id.to_le_bytes());
+    body.extend_from_slice(&PROTOCOL_VERSION.to_le_bytes());
+
+    let encrypted = runsub_encrypt(&body, hub_key);
+    write_hub_frame(stream, HUB_MSG_HELLO, &encrypted)?;
+    Ok(new_hub_key)
+}
+
+/// Request a short-lived Hub certificate against `addr` after authenticating the
+/// Hub TCP session via stock BYOND 516 `C>H 0x0042` / `H>C 0x007b`.
+pub fn request_certificate_authenticated_at(
+    addr: &str,
+    account_key_id: u32,
+    key_secret: u32,
+    timeout: Duration,
+) -> io::Result<(u32, String)> {
+    if account_key_id == 0 || key_secret == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "BYOND Hub authenticated certificate request requires non-zero key_id and key_secret",
+        ));
+    }
+    let (host, port) = parse_address(addr).map_err(|_| invalid("invalid BYOND Hub address"))?;
+    let mut stream = connect_any(&host, port, timeout)?;
+    stream.set_nodelay(true)?;
+    stream.set_read_timeout(Some(timeout))?;
+    stream.set_write_timeout(Some(timeout))?;
+
+    let unix_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as u32)
+        .unwrap_or(0);
+    let mut hello = [0u8; 8];
+    hello[0..4].copy_from_slice(&PROTOCOL_VERSION.to_le_bytes());
+    hello[4..8].copy_from_slice(&unix_secs.to_le_bytes());
+    write_hub_frame(&mut stream, HUB_MSG_VERSION, &hello)?;
+
+    let (kind, body) = read_hub_frame(&mut stream)?;
+    if kind != HUB_MSG_HELLO || body.len() < 20 {
+        return Err(invalid("unexpected BYOND Hub hello reply"));
+    }
+    let mut hub_key = le_u32(&body[12..16]).unwrap();
+
+    let mut ack = [0u8; 9];
+    ack[0..2].copy_from_slice(&2u16.to_le_bytes());
+    ack[2..4].copy_from_slice(&1u16.to_le_bytes());
+    ack[4..6].copy_from_slice(&(PROTOCOL_VERSION as u16).to_le_bytes());
+    ack[6..8].copy_from_slice(&CLIENT_BUILD.to_le_bytes());
+    ack[8] = 0;
+    write_hub_frame(&mut stream, HUB_MSG_ACK, &ack)?;
+
+    // Authenticate the Hub TCP session via C>H 0x0042 -> H>C 0x007b (max 2 rounds if Hub asks for reauth).
+    let mut pending_key = send_hub_auth_0x0042(&mut stream, hub_key, account_key_id, key_secret)?;
+    let mut reauth_rounds = 0u8;
+    let mut authenticated = false;
+    for _ in 0..8 {
+        let (kind, body) = read_hub_frame(&mut stream)?;
+        if kind == HUB_MSG_ACK {
+            continue;
+        }
+        if kind != HUB_MSG_VERSION {
+            return Err(invalid("unexpected BYOND Hub session auth frame"));
+        }
+        if body.is_empty() || body[0] == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "BYOND Hub rejected authenticated session handshake",
+            ));
+        }
+        hub_key = pending_key;
+        let reauth = body.get(6).copied().unwrap_or(0) != 0;
+        if reauth && reauth_rounds < 1 {
+            reauth_rounds += 1;
+            pending_key = send_hub_auth_0x0042(&mut stream, hub_key, account_key_id, key_secret)?;
+            continue;
+        }
+        authenticated = true;
+        break;
+    }
+    if !authenticated {
+        return Err(invalid("BYOND Hub session authentication did not complete"));
+    }
+
+    // Generate stock BYOND 516 ephemeral session key ("03%.8x%.8x%.8x") used to
+    // rekey the game connection after S>C 0x0036.
+    let session_pwd = format!(
+        "03{:08x}{:08x}{:08x}",
+        rand_nonzero_u32(),
+        rand_nonzero_u32(),
+        rand_nonzero_u32()
+    );
+    let mut plain = Vec::with_capacity(5 + session_pwd.len());
+    plain.extend_from_slice(&account_key_id.to_le_bytes());
+    plain.extend_from_slice(session_pwd.as_bytes());
+    plain.push(0);
+    let encrypted = runsub_encrypt(&plain, hub_key);
+    write_hub_frame(&mut stream, HUB_MSG_CERT_REQUEST, &encrypted)?;
+
+    let mut sid_resent = false;
+    for _ in 0..8 {
+        let (kind, body) = read_hub_frame(&mut stream)?;
+        if kind == HUB_MSG_ACK {
+            continue;
+        }
+        if kind == HUB_MSG_SID_CHALLENGE {
+            crate::byond_auth::reply_hub_sid_challenge(
+                &mut stream,
+                hub_key,
+                &body,
+                Some((HUB_MSG_CERT_REQUEST, &encrypted)),
+                &mut sid_resent,
+            )?;
+            continue;
+        }
+        if kind != HUB_MSG_RESULT {
+            return Err(invalid("unexpected BYOND Hub response frame"));
+        }
+        let plain = runsub_decrypt(&body, hub_key)?;
+        let (cert_id, returned_key) = parse_hub_cert_reply(&plain)?;
+        let cert_key = if returned_key.is_empty() {
+            session_pwd
+        } else {
+            returned_key
+        };
+        return Ok((cert_id, cert_key));
+    }
+    Err(invalid("BYOND Hub sent too many control ACKs"))
+}
 
 /// Request a short-lived Hub certificate for a client session and capture both
 /// the numeric certificate ID and the optional post-`0x0036` rekeying cert string.
@@ -883,11 +1091,18 @@ pub fn request_certificate_with_key(
     password_hash: &str,
     timeout: Duration,
 ) -> io::Result<(u32, String)> {
-    let addr = dmrun_core::settings::env_var("DMRUN_BYOND_HUB_ADDR")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| DEFAULT_HUB_ADDR.to_owned());
-    request_certificate_with_key_at(&addr, key_id, password_hash, timeout)
+    if let Ok(custom) = dmrun_core::settings::env_var("DMRUN_BYOND_HUB_ADDR") {
+        if !custom.trim().is_empty() {
+            return request_certificate_with_key_at(custom.trim(), key_id, password_hash, timeout);
+        }
+    }
+    match request_certificate_with_key_at(DEFAULT_HUB_ADDR, key_id, password_hash, timeout) {
+        Ok(res) => Ok(res),
+        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => Err(err),
+        Err(_) => {
+            request_certificate_with_key_at(DEFAULT_HUB_FALLBACK_ADDR, key_id, password_hash, timeout)
+        }
+    }
 }
 
 /// Request a short-lived Hub certificate against `addr`, returning `(cert_id, cert_key)`.
@@ -933,9 +1148,20 @@ pub fn request_certificate_with_key_at(
     let encrypted = runsub_encrypt(&plain, hub_key);
     write_hub_frame(&mut stream, HUB_MSG_CERT_REQUEST, &encrypted)?;
 
-    for _ in 0..4 {
+    let mut sid_resent = false;
+    for _ in 0..8 {
         let (kind, body) = read_hub_frame(&mut stream)?;
         if kind == HUB_MSG_ACK {
+            continue;
+        }
+        if kind == HUB_MSG_SID_CHALLENGE {
+            crate::byond_auth::reply_hub_sid_challenge(
+                &mut stream,
+                hub_key,
+                &body,
+                Some((HUB_MSG_CERT_REQUEST, &encrypted)),
+                &mut sid_resent,
+            )?;
             continue;
         }
         if kind != HUB_MSG_RESULT {
@@ -1541,6 +1767,142 @@ mod tests {
             request_certificate_with_key_at(&addr, 42, "pw-hash", Duration::from_secs(2)).unwrap();
         assert_eq!(cert_id, 0x00fe_dcba);
         assert_eq!(cert_key, "0101234567");
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn request_certificate_with_key_at_handles_0x0058_sid_challenge() {
+        use std::net::TcpListener;
+        use std::thread;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let expected_sid = crate::byond_auth::hub_client_sid_token().to_owned();
+        let server = thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let (kind, _) = read_hub_frame(&mut sock).unwrap();
+            assert_eq!(kind, HUB_MSG_VERSION);
+            let hub_key = 0x5160_1689u32;
+            let mut hello = [0u8; 20];
+            hello[12..16].copy_from_slice(&hub_key.to_le_bytes());
+            write_hub_frame(&mut sock, HUB_MSG_HELLO, &hello).unwrap();
+            let (kind, _) = read_hub_frame(&mut sock).unwrap();
+            assert_eq!(kind, HUB_MSG_ACK);
+            let (kind, first_body) = read_hub_frame(&mut sock).unwrap();
+            assert_eq!(kind, HUB_MSG_CERT_REQUEST);
+
+            write_hub_frame(&mut sock, HUB_MSG_SID_CHALLENGE, b"\x00\x01").unwrap();
+            let (sid_kind, sid_body) = read_hub_frame(&mut sock).unwrap();
+            assert_eq!(sid_kind, HUB_MSG_SID_CHALLENGE);
+            let sid_plain = runsub_decrypt(&sid_body, hub_key).unwrap();
+            assert_eq!(sid_plain, format!("{expected_sid}\0").into_bytes());
+
+            let (resent_kind, resent_body) = read_hub_frame(&mut sock).unwrap();
+            assert_eq!(resent_kind, HUB_MSG_CERT_REQUEST);
+            assert_eq!(resent_body, first_body);
+
+            let resp = b"\x0100deadbe\0";
+            write_hub_frame(&mut sock, HUB_MSG_RESULT, &runsub_encrypt(resp, hub_key)).unwrap();
+        });
+
+        let (cert_id, cert_key) =
+            request_certificate_with_key_at(&addr, 42, "pw-hash", Duration::from_secs(2)).unwrap();
+        assert_eq!(cert_id, 0x00de_adbe);
+        assert!(cert_key.is_empty());
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn request_certificate_authenticated_at_performs_0x0042_rekey_and_0x001c() {
+        use std::net::TcpListener;
+        use std::thread;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let account_key_id = 424242u32;
+        let key_secret = 0x1357_2468u32;
+        let expected_sid = crate::byond_auth::hub_client_sid_token().to_owned();
+        let server = thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let (kind, _) = read_hub_frame(&mut sock).unwrap();
+            assert_eq!(kind, HUB_MSG_VERSION);
+            let hub_key = 0x5160_1689u32;
+            let mut hello = [0u8; 20];
+            hello[12..16].copy_from_slice(&hub_key.to_le_bytes());
+            write_hub_frame(&mut sock, HUB_MSG_HELLO, &hello).unwrap();
+            let (kind, _) = read_hub_frame(&mut sock).unwrap();
+            assert_eq!(kind, HUB_MSG_ACK);
+
+            // Expect C>H 0x0042 authenticated session handshake.
+            let (kind, body42) = read_hub_frame(&mut sock).unwrap();
+            assert_eq!(kind, HUB_MSG_HELLO);
+            let plain42 = runsub_decrypt(&body42, hub_key).unwrap();
+            let tail_start = plain42.len() - 16;
+            let sid_len = le_u32(&plain42[tail_start..tail_start + 4]).unwrap() as usize;
+            let got_key_id = le_u32(&plain42[tail_start + 8..tail_start + 12]).unwrap();
+            let got_ver = le_u32(&plain42[tail_start + 12..tail_start + 16]).unwrap();
+            assert_eq!(got_key_id, account_key_id);
+            assert_eq!(got_ver, PROTOCOL_VERSION);
+            let sid_start = tail_start - sid_len;
+            assert_eq!(&plain42[sid_start..tail_start], format!("{expected_sid}\0").as_bytes());
+            let inner = runsub_decrypt(&plain42[..sid_start], key_secret).unwrap();
+            assert_eq!(inner.len(), 12);
+            let mut new_hub_key = hub_key;
+            for chunk in inner.chunks_exact(4) {
+                new_hub_key = new_hub_key.wrapping_add(le_u32(chunk).unwrap());
+            }
+
+            write_hub_frame(&mut sock, HUB_MSG_ACK, &[]).unwrap();
+            write_hub_frame(&mut sock, HUB_MSG_VERSION, &[1, 0, 0, 0, 0, 0, 0, 0]).unwrap();
+
+            // Expect C>H 0x001c encrypted under new_hub_key with ephemeral "03..." session pwd.
+            let (kind, body1c) = read_hub_frame(&mut sock).unwrap();
+            assert_eq!(kind, HUB_MSG_CERT_REQUEST);
+            let plain1c = runsub_decrypt(&body1c, new_hub_key).unwrap();
+            assert_eq!(le_u32(&plain1c[0..4]), Some(account_key_id));
+            let pwd = std::str::from_utf8(&plain1c[4..plain1c.len() - 1]).unwrap();
+            assert_eq!(pwd.len(), 26);
+            assert!(pwd.starts_with("03"));
+            assert!(pwd.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+
+            let resp = b"\x01abcdef01\0";
+            write_hub_frame(&mut sock, HUB_MSG_RESULT, &runsub_encrypt(resp, new_hub_key)).unwrap();
+        });
+
+        let (cert_id, session_pwd) = request_certificate_authenticated_at(
+            &addr,
+            account_key_id,
+            key_secret,
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        assert_eq!(cert_id, 0xabcd_ef01);
+        assert_eq!(session_pwd.len(), 26);
+        assert!(session_pwd.starts_with("03"));
+        server.join().unwrap();
+
+        // Rejected 0x0042 returns PermissionDenied.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let server = thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let _ = read_hub_frame(&mut sock).unwrap();
+            let mut hello = [0u8; 20];
+            hello[12..16].copy_from_slice(&0x1122_3344u32.to_le_bytes());
+            write_hub_frame(&mut sock, HUB_MSG_HELLO, &hello).unwrap();
+            let _ = read_hub_frame(&mut sock).unwrap();
+            let (kind, _) = read_hub_frame(&mut sock).unwrap();
+            assert_eq!(kind, HUB_MSG_HELLO);
+            write_hub_frame(&mut sock, HUB_MSG_VERSION, &[0, 0, 1, 0, 0, 0, 0, 0]).unwrap();
+        });
+        let err = request_certificate_authenticated_at(
+            &addr,
+            account_key_id,
+            key_secret,
+            Duration::from_secs(2),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
         server.join().unwrap();
     }
 }

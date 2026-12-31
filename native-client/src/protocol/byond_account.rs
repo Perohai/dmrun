@@ -19,6 +19,10 @@ pub struct StoredByondAccount {
     pub ckey: String,
     #[serde(default)]
     pub key_id: Option<u32>,
+    /// Account 32-bit Hub session secret (`KeyBlob+0x18`) from `BEGIN KEY`.
+    /// Never serialized to launcher UI state or logged.
+    #[serde(default)]
+    pub key_secret: Option<u32>,
     /// `PwordCrypt` Level 2 hash returned by BYOND Hub login (`0x0088`).
     /// Never serialized to launcher UI state or logged.
     pub password_hash: String,
@@ -34,6 +38,14 @@ impl fmt::Debug for StoredByondAccount {
             .field("key", &self.key)
             .field("ckey", &self.ckey)
             .field("key_id", &self.key_id)
+            .field(
+                "key_secret",
+                if self.key_secret.is_some() {
+                    &"<redacted>"
+                } else {
+                    &"None"
+                },
+            )
             .field("password_hash", &"<redacted>")
             .field("is_member", &self.is_member)
             .field("checked_at_ms", &self.checked_at_ms)
@@ -59,6 +71,7 @@ impl StoredByondAccount {
             key: self.key.clone(),
             ckey: self.ckey.clone(),
             key_id: self.key_id,
+            key_secret: self.key_secret,
             password_hash: self.password_hash.clone(),
             is_member: self.is_member,
             checked_at_ms: self.checked_at_ms,
@@ -91,6 +104,8 @@ pub struct ByondAccountStdin {
     pub ckey: String,
     #[serde(default)]
     pub key_id: Option<u32>,
+    #[serde(default)]
+    pub key_secret: Option<u32>,
     pub password_hash: String,
     #[serde(default)]
     pub is_member: bool,
@@ -104,6 +119,14 @@ impl fmt::Debug for ByondAccountStdin {
             .field("key", &self.key)
             .field("ckey", &self.ckey)
             .field("key_id", &self.key_id)
+            .field(
+                "key_secret",
+                if self.key_secret.is_some() {
+                    &"<redacted>"
+                } else {
+                    &"None"
+                },
+            )
             .field("password_hash", &"<redacted>")
             .field("is_member", &self.is_member)
             .field("checked_at_ms", &self.checked_at_ms)
@@ -128,6 +151,7 @@ impl ByondAccountStdin {
         dmrun_bridge::loopback::LoopbackAuth::ByondAccount {
             key: self.key.clone(),
             key_id: self.key_id.unwrap_or(0),
+            key_secret: self.key_secret,
             password_hash: self.password_hash.clone(),
             is_member: fresh.then_some(self.is_member),
         }
@@ -224,22 +248,26 @@ mod tests {
             key: "SpaceMarine".to_string(),
             ckey: "spacemarine".to_string(),
             key_id: Some(424242),
+            key_secret: Some(0x1357_9bdf),
             password_hash: "0123456789abcdef0123456789abcdef".to_string(),
             is_member: true,
             checked_at_ms: now_unix_ms(),
         };
 
-        // Debug output and public status must NEVER contain the password hash.
+        // Debug output and public status must NEVER contain the password hash or key_secret.
         let dbg = format!("{acct:?}");
         assert!(dbg.contains("<redacted>"));
         assert!(!dbg.contains(&acct.password_hash));
+        assert!(!dbg.contains("324508639")); // 0x13579bdf
 
         let stdin_dbg = format!("{:?}", acct.to_stdin_payload());
         assert!(stdin_dbg.contains("<redacted>"));
         assert!(!stdin_dbg.contains(&acct.password_hash));
+        assert!(!stdin_dbg.contains("324508639"));
 
         let public_json = serde_json::to_string(&acct.public_status()).unwrap();
         assert!(!public_json.contains(&acct.password_hash));
+        assert!(!public_json.contains("key_secret"));
         assert!(public_json.contains("\"logged_in\":true"));
         assert!(public_json.contains("\"is_member\":true"));
 

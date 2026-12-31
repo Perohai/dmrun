@@ -1763,11 +1763,21 @@ fn read_loop(
             }
             0x001c => {
                 let certificate = hub_cred.as_ref().filter(|_| !certificate_sent).and_then(|cred| {
-                    dmrun_protocol::byond_client::request_certificate_with_key(
-                        cred.key_id,
-                        &cred.password_hash,
-                        DEFAULT_CONNECT_TIMEOUT,
-                    ).ok()
+                    if let Some(secret) = cred.key_secret.filter(|&s| s != 0 && cred.key_id != 0) {
+                        dmrun_protocol::byond_client::request_certificate_authenticated(
+                            cred.key_id,
+                            secret,
+                            DEFAULT_CONNECT_TIMEOUT,
+                        )
+                        .ok()
+                    } else {
+                        dmrun_protocol::byond_client::request_certificate_with_key(
+                            cred.key_id,
+                            &cred.password_hash,
+                            DEFAULT_CONNECT_TIMEOUT,
+                        )
+                        .ok()
+                    }
                 });
                 if preload.closing.load(Ordering::Acquire) {
                     break;

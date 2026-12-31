@@ -31,8 +31,9 @@ const HUB_MSG_ACK: u16 = 0x00db;
 const HUB_MSG_CERT_REQUEST: u16 = 0x001c;
 const HUB_MSG_CERT_VERIFY: u16 = 0x0048;
 const HUB_MSG_RESULT: u16 = 0x0043;
+const HUB_MSG_SID_CHALLENGE: u16 = 0x0058;
 const HUB_MSG_LOGIN: u16 = 0x0088;
-const HUB_MSG_WORLD_INFO: u16 = 0x0096;
+const HUB_MSG_HUB_INFO: u16 = 0x0093;
 
 /// Official BYOND passport ID for `"BYOND.Members"`.
 pub const BYOND_MEMBERS_PASSPORT_ID: &str = "14c888926d7a8549";
@@ -592,10 +593,95 @@ fn connect_hub(addr: &str, timeout: Duration) -> io::Result<(TcpStream, u32)> {
     Ok((stream, hub_key))
 }
 
-fn hub_read_result(stream: &mut TcpStream, hub_key: u32) -> io::Result<(u8, String)> {
-    for _ in 0..4 {
+/// Return a stable 32-char lowercase hex MD5 client SID token matching BYOND 516's
+/// `gen_token` format for `0x0088` login and `0x0058` SID challenges.
+pub(crate) fn hub_client_sid_token() -> &'static str {
+    static TOKEN: OnceLock<String> = OnceLock::new();
+    TOKEN.get_or_init(|| {
+        let mut seed = String::new();
+        for path in ["/etc/machine-id", "/var/lib/dbus/machine-id"] {
+            if let Ok(raw) = std::fs::read_to_string(path) {
+                let trimmed = raw.trim();
+                if !trimmed.is_empty() {
+                    seed.push_str(trimmed);
+                    break;
+                }
+            }
+        }
+        if seed.is_empty() {
+            for var in ["COMPUTERNAME", "HOSTNAME", "USER", "USERNAME", "HOME", "USERPROFILE"] {
+                if let Ok(val) = dmrun_core::settings::env_var(var) {
+                    let trimmed = val.trim();
+                    if !trimmed.is_empty() {
+                        seed.push_str(var);
+                        seed.push('=');
+                        seed.push_str(trimmed);
+                        seed.push(';');
+                    }
+                }
+            }
+        }
+        let mut hasher = Md5::new();
+        hasher.update(b"dmrun-byond-sid-v1:");
+        if seed.is_empty() {
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            hasher.update(now.to_le_bytes());
+            hasher.update(std::process::id().to_le_bytes());
+        } else {
+            hasher.update(seed.as_bytes());
+        }
+        hex_lower(&hasher.finalize())
+    })
+}
+
+/// Handle an unencrypted `H>C 0x0058` (`[seed: cstring][need_reply: u8]`) client
+/// SID challenge from `hub.byond.com`, sending RUNSUB-encrypted `C>H 0x0058` and
+/// re-sending the pending request frame once if `need_reply != 0`.
+pub(crate) fn reply_hub_sid_challenge(
+    stream: &mut TcpStream,
+    hub_key: u32,
+    body: &[u8],
+    pending_frame: Option<(u16, &[u8])>,
+    resent: &mut bool,
+) -> io::Result<()> {
+    let need_reply = body
+        .iter()
+        .position(|&b| b == 0)
+        .and_then(|nul| body.get(nul + 1).copied())
+        .unwrap_or(0);
+    if need_reply != 0 {
+        let token = hub_client_sid_token();
+        let mut sid_plain = Vec::with_capacity(token.len() + 1);
+        push_cstring(&mut sid_plain, token);
+        let sid_encrypted = runsub_encrypt(&sid_plain, hub_key);
+        write_hub_frame(stream, HUB_MSG_SID_CHALLENGE, &sid_encrypted)?;
+        if let Some((resend_kind, resend_encrypted)) = pending_frame {
+            if !*resent {
+                *resent = true;
+                write_hub_frame(stream, resend_kind, resend_encrypted)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn hub_read_result_with_resend(
+    stream: &mut TcpStream,
+    hub_key: u32,
+    pending_frame: Option<(u16, &[u8])>,
+    latin1: bool,
+) -> io::Result<(u8, String)> {
+    let mut sid_resent = false;
+    for _ in 0..8 {
         let (kind, body) = read_hub_frame(stream)?;
         if kind == HUB_MSG_ACK {
+            continue;
+        }
+        if kind == HUB_MSG_SID_CHALLENGE {
+            reply_hub_sid_challenge(stream, hub_key, &body, pending_frame, &mut sid_resent)?;
             continue;
         }
         if kind != HUB_MSG_RESULT {
@@ -607,10 +693,38 @@ fn hub_read_result(stream: &mut TcpStream, hub_key: u32) -> io::Result<(u8, Stri
         }
         let status = plain[0];
         let msg_bytes = plain[1..].split(|&b| b == 0).next().unwrap_or(&[]);
-        let msg = String::from_utf8_lossy(msg_bytes).into_owned();
+        let msg = if latin1 {
+            decode_latin1_bytes(msg_bytes)
+        } else {
+            String::from_utf8_lossy(msg_bytes).into_owned()
+        };
         return Ok((status, msg));
     }
     Err(invalid("BYOND Hub sent too many control ACKs"))
+}
+
+fn exchange_cert_verify(
+    stream: &mut TcpStream,
+    hub_key: u32,
+    plain: &[u8],
+) -> io::Result<HubVerifyResult> {
+    let encrypted = runsub_encrypt(plain, hub_key);
+    write_hub_frame(stream, HUB_MSG_CERT_VERIFY, &encrypted)?;
+
+    let (status, msg) = hub_read_result_with_resend(
+        stream,
+        hub_key,
+        Some((HUB_MSG_CERT_VERIFY, &encrypted)),
+        false,
+    )?;
+    if status > 0 {
+        // Hub 0x0043 approval payload is `<cert_hex>[;meta...]`.
+        Ok(HubVerifyResult::Approved(parse_hub_approval(&msg)))
+    } else if let Some(reason) = msg.strip_prefix("Banned by hub;") {
+        Ok(HubVerifyResult::HubBanned(reason.trim().to_owned()))
+    } else {
+        Ok(HubVerifyResult::Rejected(msg))
+    }
 }
 
 fn build_cert_verify_payload(
@@ -634,25 +748,6 @@ fn build_cert_verify_payload(
     push_cstring(&mut plain, world_hub_password);
     plain.push(0);
     plain
-}
-
-fn exchange_cert_verify(
-    stream: &mut TcpStream,
-    hub_key: u32,
-    plain: &[u8],
-) -> io::Result<HubVerifyResult> {
-    let encrypted = runsub_encrypt(plain, hub_key);
-    write_hub_frame(stream, HUB_MSG_CERT_VERIFY, &encrypted)?;
-
-    let (status, msg) = hub_read_result(stream, hub_key)?;
-    if status > 0 {
-        // Hub 0x0043 approval payload is `<cert_hex>[;meta...]`.
-        Ok(HubVerifyResult::Approved(parse_hub_approval(&msg)))
-    } else if let Some(reason) = msg.strip_prefix("Banned by hub;") {
-        Ok(HubVerifyResult::HubBanned(reason.trim().to_owned()))
-    } else {
-        Ok(HubVerifyResult::Rejected(msg))
-    }
 }
 
 fn is_stale_conn_error(err: &io::Error) -> bool {
@@ -976,7 +1071,12 @@ pub fn request_certificate_at(
     let encrypted = runsub_encrypt(&plain, hub_key);
     write_hub_frame(&mut stream, HUB_MSG_CERT_REQUEST, &encrypted)?;
 
-    let (status, msg) = hub_read_result(&mut stream, hub_key)?;
+    let (status, msg) = hub_read_result_with_resend(
+        &mut stream,
+        hub_key,
+        Some((HUB_MSG_CERT_REQUEST, &encrypted)),
+        false,
+    )?;
     if status == 0 {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
@@ -1187,7 +1287,7 @@ pub fn pword_crypt_level2(password: &str) -> String {
 }
 
 // ===========================================================================
-// BYOND Hub Account Login (0x0088), World Resolution (0x0096), Member Status
+// BYOND Hub Account Login (0x0088), World Resolution (0x0093), Member Status
 // ===========================================================================
 
 fn decode_latin1_bytes(bytes: &[u8]) -> String {
@@ -1210,7 +1310,10 @@ pub struct ByondLoginResult {
     pub key: String,
     pub ckey: String,
     pub key_id: Option<u32>,
-    /// `PwordCrypt` Level 2 hash for subsequent Hub certificate requests (`0x001c`).
+    /// Account 32-bit Hub session secret (`KeyBlob+0x18`) decrypted from the
+    /// `BEGIN KEY` roving key payload; used for authenticated Hub `0x0042` handshakes.
+    pub key_secret: Option<u32>,
+    /// `PwordCrypt` Level 2 hash returned by BYOND Hub login (`0x0088`).
     pub password_hash: String,
     pub key_data: String,
     pub extra: String,
@@ -1224,8 +1327,16 @@ impl fmt::Debug for ByondLoginResult {
             .field("key", &self.key)
             .field("ckey", &self.ckey)
             .field("key_id", &self.key_id)
+            .field(
+                "key_secret",
+                if self.key_secret.is_some() {
+                    &"<redacted>"
+                } else {
+                    &"None"
+                },
+            )
             .field("password_hash", &"<redacted>")
-            .field("key_data", &self.key_data)
+            .field("key_data", &"<redacted>")
             .field("extra", &self.extra)
             .field("flags", &self.flags)
             .field("is_member", &self.is_member)
@@ -1259,6 +1370,182 @@ fn parse_key_id_token(raw: &str) -> Option<u32> {
         return u32::from_str_radix(hex, 16).ok();
     }
     s.parse::<u32>().ok()
+}
+
+fn decode_roving_uu_armor(input: &[u8]) -> Option<Vec<u8>> {
+    let mut pos = 0usize;
+    let mut out = Vec::with_capacity(input.len());
+    while pos < input.len() {
+        let len_ch = input[pos];
+        pos += 1;
+        let mut rem = 0x60u8.wrapping_sub(len_ch);
+        if rem == 0 || rem == 0x40 {
+            return Some(out);
+        }
+        if rem > 0x40 {
+            return None;
+        }
+        while rem > 0 {
+            if pos + 4 > input.len() {
+                return None;
+            }
+            let v0 = input[pos].wrapping_sub(0x20);
+            let v1 = input[pos + 1].wrapping_sub(0x20);
+            let v2 = input[pos + 2].wrapping_sub(0x20);
+            let v3 = input[pos + 3].wrapping_sub(0x20);
+            pos += 4;
+            let b0 = (v3 << 2) | (v2 >> 4);
+            let b1 = (v2 << 4) | (v1 >> 2);
+            let b2 = (v1 << 6) | v0;
+            let take = rem.min(3);
+            let triple = [b0, b1, b2];
+            out.extend_from_slice(&triple[..usize::from(take)]);
+            rem -= take;
+        }
+        if pos < input.len() && input[pos] == b'\r' {
+            pos += 1;
+        }
+        if pos >= input.len() || input[pos] != b'\n' {
+            return None;
+        }
+        pos += 1;
+    }
+    Some(out)
+}
+
+fn decrypt_roving_key_payload(
+    armored: &str,
+    password: &str,
+    password_hash: &str,
+) -> Option<(Option<u32>, Option<u32>)> {
+    let normalized = armored.replace("\r\n", "\n");
+    let bytes = normalized.as_bytes();
+    if bytes.len() < 2 {
+        return None;
+    }
+    let ver = bytes[0];
+    if !(b'A'..=b'F').contains(&ver) {
+        return None;
+    }
+    let skip = (0x7ai32 - i32::from(bytes[1])).max(0) as usize;
+    let body_start = 2usize.checked_add(skip)?;
+    if body_start >= bytes.len() {
+        return None;
+    }
+
+    let mut buf = decode_roving_uu_armor(&bytes[body_start..])?;
+    if buf.len() < 2 {
+        return None;
+    }
+
+    let secret = match ver {
+        b'F' => password_hash.to_owned(),
+        b'E' => des_crypt(password, "DM"),
+        _ => password.to_owned(),
+    };
+    if secret.is_empty() {
+        return None;
+    }
+    let pw_key: Vec<u8> = secret
+        .as_bytes()
+        .iter()
+        .enumerate()
+        .map(|(i, &b)| b.wrapping_add(i as u8))
+        .collect();
+    blob_pass_decrypt(&mut buf, &pw_key);
+
+    let len = buf.len();
+    let xor_csum = buf[..len - 2].iter().fold(0u8, |a, &b| a ^ b);
+    let sum_csum = buf[..len - 1].iter().fold(0u8, |a, &b| a.wrapping_add(b));
+    if xor_csum != buf[len - 2] || sum_csum != buf[len - 1] {
+        return None;
+    }
+
+    let mut pos = 0usize;
+    if buf[pos..].starts_with(b"server: ") {
+        let nl = buf[pos..].iter().position(|&b| b == b'\n')?;
+        pos += nl + 1;
+    }
+    if buf[pos..].starts_with(b"friends: ") {
+        let nul = buf[pos..].iter().position(|&b| b == 0)?;
+        pos += nul + 1;
+    }
+    if buf[pos..].starts_with(b"ds: ") {
+        pos += 4;
+        while pos + 2 <= len {
+            let idx = u16::from_le_bytes([buf[pos], buf[pos + 1]]) ^ 0x59b3;
+            pos += 2;
+            if idx == 0 {
+                break;
+            }
+            if pos + 4 > len {
+                return None;
+            }
+            let rec_len =
+                (u32::from_le_bytes(buf[pos..pos + 4].try_into().ok()?) ^ 0x34ab_c645) as usize;
+            pos += 4;
+            if pos.checked_add(rec_len)? > len {
+                return None;
+            }
+            pos += rec_len;
+        }
+    }
+    if buf[pos..].starts_with(b"save: ") || buf[pos..].starts_with(b"nave: ") {
+        pos += 6;
+        if pos + 2 > len {
+            return None;
+        }
+        let slen = u16::from_be_bytes([buf[pos], buf[pos + 1]]) as usize;
+        pos += 2;
+        if pos.checked_add(slen)? > len {
+            return None;
+        }
+        pos += slen;
+    }
+
+    let rem = &buf[pos..];
+    let tail_size = match ver {
+        b'A' => return None,
+        b'B' => 8usize,
+        b'C' => 12usize,
+        _ => 13usize,
+    };
+    if rem.len() < tail_size {
+        return None;
+    }
+    let tail = &rem[rem.len() - tail_size..];
+    let raw_key_id = u32::from_le_bytes(tail[2..6].try_into().ok()?);
+    let key_id = (raw_key_id != 0 && raw_key_id != u32::MAX).then_some(raw_key_id);
+    let key_secret = if ver >= b'C' {
+        let raw_secret = u32::from_le_bytes(tail[6..10].try_into().ok()?);
+        (raw_secret != 0).then_some(raw_secret)
+    } else {
+        None
+    };
+    Some((key_id, key_secret))
+}
+
+/// Extract canonical BYOND key name, decrypted `key_id` (`KeyBlob+0x14`), and
+/// `key_secret` (`KeyBlob+0x18`) from a `BEGIN KEY <Key>\n...\nEND KEY` roving
+/// key payload returned by `H>C 0x0088`.
+fn parse_roving_key_login(
+    key_data: &str,
+    password: &str,
+    password_hash: &str,
+) -> Option<(Option<String>, Option<u32>, Option<u32>)> {
+    let rest = key_data.strip_prefix("BEGIN KEY ")?;
+    let nl = rest.find('\n')?;
+    let header_key = rest[..nl].trim_end_matches('\r').trim();
+    let canonical_key = (!header_key.is_empty()).then(|| header_key.to_owned());
+    let body_all = &rest[nl + 1..];
+    let body = body_all
+        .strip_suffix("END KEY\n")
+        .or_else(|| body_all.strip_suffix("END KEY\r\n"))
+        .or_else(|| body_all.strip_suffix("END KEY"))
+        .unwrap_or(body_all);
+    let (key_id, key_secret) = decrypt_roving_key_payload(body, password, password_hash)
+        .unwrap_or((None, None));
+    Some((canonical_key, key_id, key_secret))
 }
 
 fn parse_login_identity(submitted_key: &str, key_data: &str, extra: &str) -> (String, Option<u32>, Option<bool>) {
@@ -1346,21 +1633,37 @@ fn login_byond_account_inner(
     let (mut stream, hub_key) = connect_hub(&addr, timeout)
         .map_err(|e| HubLoginError::Transport(format!("failed to connect to BYOND Hub ({addr}): {e}")))?;
 
-    let mut plain = Vec::with_capacity(trimmed_key.len() + password_hash.len() + 12);
+    let sid_token = hub_client_sid_token();
+    let mut plain =
+        Vec::with_capacity(trimmed_key.len() + password_hash.len() + sid_token.len() + 12);
     push_cstring(&mut plain, trimmed_key);
     push_cstring(&mut plain, ""); // domain
     push_cstring(&mut plain, &password_hash);
     plain.extend_from_slice(&2u32.to_le_bytes()); // crypt_level = 2
-    push_cstring(&mut plain, ""); // token
+    push_cstring(&mut plain, sid_token); // 32-char hex MD5 client SID token
 
     let encrypted = runsub_encrypt(&plain, hub_key);
     write_hub_frame(&mut stream, HUB_MSG_LOGIN, &encrypted)
         .map_err(|e| HubLoginError::Transport(format!("failed to send BYOND Hub login: {e}")))?;
 
-    for _ in 0..4 {
+    let mut sid_resent = false;
+    for _ in 0..8 {
         let (kind, body) = read_hub_frame(&mut stream)
             .map_err(|e| HubLoginError::Transport(format!("failed to read BYOND Hub login reply: {e}")))?;
         if kind == HUB_MSG_ACK {
+            continue;
+        }
+        if kind == HUB_MSG_SID_CHALLENGE {
+            reply_hub_sid_challenge(
+                &mut stream,
+                hub_key,
+                &body,
+                Some((HUB_MSG_LOGIN, &encrypted)),
+                &mut sid_resent,
+            )
+            .map_err(|e| {
+                HubLoginError::Transport(format!("failed to reply to BYOND Hub SID challenge: {e}"))
+            })?;
             continue;
         }
         if kind == HUB_MSG_RESULT {
@@ -1409,8 +1712,15 @@ fn login_byond_account_inner(
             return Err(HubLoginError::Rejected(reason));
         }
 
-        let (canonical_key, key_id, mut is_member) =
+        let roving = parse_roving_key_login(&key_data, password, &password_hash);
+        let (parsed_key, parsed_key_id, mut is_member) =
             parse_login_identity(trimmed_key, &key_data, &extra);
+        let canonical_key = roving
+            .as_ref()
+            .and_then(|(k, _, _)| k.clone())
+            .unwrap_or(parsed_key);
+        let key_id = roving.as_ref().and_then(|(_, id, _)| *id).or(parsed_key_id);
+        let key_secret = roving.and_then(|(_, _, secret)| secret);
         let ckey = dmrun_core::keys::ckey(&canonical_key);
         if is_member.is_none() && !ckey.is_empty() && !is_local_test_host(hub_host) {
             is_member = fetch_byond_member_status(&ckey, timeout.min(Duration::from_secs(5)))
@@ -1422,6 +1732,7 @@ fn login_byond_account_inner(
             key: canonical_key,
             ckey,
             key_id,
+            key_secret,
             password_hash,
             key_data,
             extra,
@@ -1491,7 +1802,7 @@ fn login_byond_account_fallback(
         .map_err(|second_err| format!("{first_err}; fallback failed: {second_err}"))
 }
 
-/// Concrete server address and metadata resolved from `BYOND.world.<id>` via Hub `0x0096`.
+/// Concrete server address and metadata resolved from `BYOND.world.<id>` via Hub `0x0093`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResolvedByondWorld {
     pub world_ref: String,
@@ -1541,7 +1852,36 @@ fn parse_host_and_port_str(raw: &str) -> Option<(String, u16)> {
     Some((host.to_owned(), port))
 }
 
-/// Parse the Latin-1 `key: value` lines returned in `H>C 0x0043` for a `0x0096` world query.
+fn url_decode_hub_value(raw: &str) -> String {
+    let b = raw.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0usize;
+    while i < b.len() {
+        match b[i] {
+            b'%' if i + 2 < b.len() => {
+                if let Some(v) = raw
+                    .get(i + 1..i + 3)
+                    .filter(|hex| hex.bytes().all(|c| c.is_ascii_hexdigit()))
+                    .and_then(|hex| u8::from_str_radix(hex, 16).ok())
+                {
+                    out.push(v);
+                    i += 3;
+                    continue;
+                }
+                out.push(b'%');
+            }
+            b'+' => out.push(b' '),
+            c => out.push(c),
+        }
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|e| decode_latin1_bytes(e.as_bytes()))
+}
+
+/// Parse the response returned in `H>C 0x0043` for a `0x0093` BYOND Hub world query
+/// (semicolon-delimited URL-encoded `key=value` pairs such as
+/// `hubpath=BYOND.world.<id>;expires=1;login=byond%3a%2f%2f1.2.3.4%3a7777;...`,
+/// as well as legacy newline-delimited `key: value` lines).
 pub fn parse_world_info_response(world_ref: &str, kv_text: &str) -> Result<ResolvedByondWorld, String> {
     let mut url_hp: Option<(String, u16)> = None;
     let mut host_hp: Option<(String, u16)> = None;
@@ -1552,18 +1892,19 @@ pub fn parse_world_info_response(world_ref: &str, kv_text: &str) -> Result<Resol
     let mut players: Option<u32> = None;
     let mut online_flag: Option<bool> = None;
 
-    for raw_line in kv_text.lines() {
-        let line = raw_line.trim_end_matches('\r').trim();
-        let Some((k, v)) = line.split_once(':') else {
-            continue;
+    let mut apply_pair = |raw_k: &str, raw_v: &str, url_encoded: bool| {
+        let key = raw_k.trim().to_ascii_lowercase();
+        let decoded = if url_encoded {
+            url_decode_hub_value(raw_v.trim())
+        } else {
+            raw_v.trim().to_owned()
         };
-        let key = k.trim().to_ascii_lowercase();
-        let val = v.trim();
+        let val = decoded.trim();
         if val.is_empty() {
-            continue;
+            return;
         }
         match key.as_str() {
-            "url" => {
+            "login" | "url" => {
                 let normalized = crate::byond_directory::normalize_byond_url(val, "");
                 if let Some(hp) = parse_host_and_port_str(&normalized) {
                     url_hp = Some(hp);
@@ -1596,6 +1937,25 @@ pub fn parse_world_info_response(world_ref: &str, kv_text: &str) -> Result<Resol
             }
             _ => {}
         }
+    };
+
+    for raw_line in kv_text.lines() {
+        let line = raw_line.trim_end_matches('\r').trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some((k, v)) = line.split_once(':') {
+            // Distinguish `key: value` lines from `k=v;login=byond://...` records.
+            if !k.contains('=') && !k.contains(';') {
+                apply_pair(k, v, false);
+                continue;
+            }
+        }
+        for part in line.split(';') {
+            if let Some((k, v)) = part.split_once('=') {
+                apply_pair(k, v, true);
+            }
+        }
     }
 
     let endpoint = url_hp
@@ -1620,24 +1980,43 @@ pub fn parse_world_info_response(world_ref: &str, kv_text: &str) -> Result<Resol
     })
 }
 
-fn hub_read_result_latin1(stream: &mut TcpStream, hub_key: u32) -> io::Result<(u8, String)> {
-    for _ in 0..4 {
-        let (kind, body) = read_hub_frame(stream)?;
-        if kind == HUB_MSG_ACK {
-            continue;
-        }
-        if kind != HUB_MSG_RESULT {
-            return Err(invalid("unexpected BYOND Hub response frame"));
-        }
-        let plain = runsub_decrypt(&body, hub_key)?;
-        if plain.is_empty() {
-            return Err(invalid("empty BYOND Hub result"));
-        }
-        let status = plain[0];
-        let msg_bytes = plain[1..].split(|&b| b == 0).next().unwrap_or(&[]);
-        return Ok((status, decode_latin1_bytes(msg_bytes)));
+enum HubResolveError {
+    Transport(String),
+    Rejected(String),
+}
+
+fn resolve_byond_world_at_inner(
+    hub_addr: &str,
+    world_ref: &str,
+    timeout: Duration,
+) -> Result<ResolvedByondWorld, HubResolveError> {
+    let canonical_ref = normalize_byond_world_ref(world_ref)
+        .ok_or_else(|| HubResolveError::Rejected(format!("invalid BYOND world reference: {world_ref}")))?;
+    let (mut stream, hub_key) = connect_hub(hub_addr, timeout)
+        .map_err(|e| HubResolveError::Transport(format!("failed to connect to BYOND Hub ({hub_addr}): {e}")))?;
+
+    let mut plain = Vec::with_capacity(canonical_ref.len() + 1);
+    push_cstring(&mut plain, &canonical_ref);
+    let encrypted = runsub_encrypt(&plain, hub_key);
+    write_hub_frame(&mut stream, HUB_MSG_HUB_INFO, &encrypted)
+        .map_err(|e| HubResolveError::Transport(format!("failed to send BYOND Hub world query: {e}")))?;
+
+    let (status, kv_text) = hub_read_result_with_resend(
+        &mut stream,
+        hub_key,
+        Some((HUB_MSG_HUB_INFO, &encrypted)),
+        true,
+    )
+    .map_err(|e| HubResolveError::Transport(format!("failed to read BYOND Hub world reply: {e}")))?;
+    if status == 0 {
+        let reason = kv_text.trim();
+        return Err(HubResolveError::Rejected(if reason.is_empty() {
+            format!("BYOND world {canonical_ref} is offline or not listed on the Hub")
+        } else {
+            reason.to_owned()
+        }));
     }
-    Err(invalid("BYOND Hub sent too many control ACKs"))
+    parse_world_info_response(&canonical_ref, &kv_text).map_err(HubResolveError::Rejected)
 }
 
 /// Resolve `"BYOND.world.<id>"` (or `"byond://BYOND.world.<id>"`) against a specific Hub address.
@@ -1646,33 +2025,14 @@ pub fn resolve_byond_world_at(
     world_ref: &str,
     timeout: Duration,
 ) -> Result<ResolvedByondWorld, String> {
-    let canonical_ref = normalize_byond_world_ref(world_ref)
-        .ok_or_else(|| format!("invalid BYOND world reference: {world_ref}"))?;
-    let (mut stream, hub_key) = connect_hub(hub_addr, timeout)
-        .map_err(|e| format!("failed to connect to BYOND Hub ({hub_addr}): {e}"))?;
-
-    let mut plain = Vec::with_capacity(canonical_ref.len() + 2);
-    push_cstring(&mut plain, &canonical_ref);
-    plain.push(0);
-    let encrypted = runsub_encrypt(&plain, hub_key);
-    write_hub_frame(&mut stream, HUB_MSG_WORLD_INFO, &encrypted)
-        .map_err(|e| format!("failed to send BYOND Hub world query: {e}"))?;
-
-    let (status, kv_text) = hub_read_result_latin1(&mut stream, hub_key)
-        .map_err(|e| format!("failed to read BYOND Hub world reply: {e}"))?;
-    if status == 0 {
-        let reason = kv_text.trim();
-        return Err(if reason.is_empty() {
-            format!("BYOND Hub could not resolve {canonical_ref}")
-        } else {
-            reason.to_owned()
-        });
-    }
-    parse_world_info_response(&canonical_ref, &kv_text)
+    resolve_byond_world_at_inner(hub_addr, world_ref, timeout).map_err(|e| match e {
+        HubResolveError::Transport(m) | HubResolveError::Rejected(m) => m,
+    })
 }
 
 /// Resolve `"BYOND.world.<id>"` (or `"byond://BYOND.world.<id>"`) via the BYOND Hub
-/// (`hub.byond.com:6001`, falling back to `hub.byond.com:20002`, or `DMRUN_BYOND_HUB_ADDR` if set).
+/// (`hub.byond.com:6001`, falling back to `hub.byond.com:20002` on transport failure,
+/// or `DMRUN_BYOND_HUB_ADDR` if set).
 pub fn resolve_byond_world(
     world_ref: &str,
     timeout: Duration,
@@ -1682,10 +2042,13 @@ pub fn resolve_byond_world(
             return resolve_byond_world_at(custom.trim(), world_ref, timeout);
         }
     }
-    match resolve_byond_world_at(DEFAULT_HUB_ADDR, world_ref, timeout) {
+    match resolve_byond_world_at_inner(DEFAULT_HUB_ADDR, world_ref, timeout) {
         Ok(world) => Ok(world),
-        Err(first_err) => resolve_byond_world_at(DEFAULT_HUB_FALLBACK_ADDR, world_ref, timeout)
-            .map_err(|second_err| format!("{first_err}; fallback failed: {second_err}")),
+        Err(HubResolveError::Rejected(msg)) => Err(msg),
+        Err(HubResolveError::Transport(first_err)) => {
+            resolve_byond_world_at(DEFAULT_HUB_FALLBACK_ADDR, world_ref, timeout)
+                .map_err(|second_err| format!("{first_err}; fallback failed: {second_err}"))
+        }
     }
 }
 
@@ -2176,14 +2539,102 @@ mod tests {
         }
     }
 
-    #[test]
-    fn mock_hub_account_login_0x0088_handles_success_and_rejection() {
-        let timeout = Duration::from_secs(2);
+    fn encode_roving_uu_armor_for_test(raw: &[u8]) -> String {
+        let mut out = String::new();
+        for chunk in raw.chunks(45) {
+            out.push((0x60u8 - chunk.len() as u8) as char);
+            for triple in chunk.chunks(3) {
+                let b0 = triple[0];
+                let b1 = *triple.get(1).unwrap_or(&0);
+                let b2 = *triple.get(2).unwrap_or(&0);
+                let v3 = b0 >> 2;
+                let v2 = ((b0 & 0x03) << 4) | (b1 >> 4);
+                let v1 = ((b1 & 0x0f) << 2) | (b2 >> 6);
+                let v0 = b2 & 0x3f;
+                out.push((v0 + 0x20) as char);
+                out.push((v1 + 0x20) as char);
+                out.push((v2 + 0x20) as char);
+                out.push((v3 + 0x20) as char);
+            }
+            out.push('\n');
+        }
+        out.push('`');
+        out.push('\n');
+        out
+    }
 
-        // Success case: verify exact C>H 0x0088 payload encoding and H>C 0x0088 parsing.
+    fn build_roving_key_for_test(
+        ver: u8,
+        header_key: &str,
+        password: &str,
+        key_id: u32,
+        key_secret: u32,
+    ) -> String {
+        let mut plain = Vec::new();
+        plain.extend_from_slice(b"server: hub.byond.com:6001\n");
+        plain.extend_from_slice(b"friends: bob\0");
+        plain.extend_from_slice(b"ds: ");
+        // One ds record (idx = 1 ^ 0x59b3, len = 3 ^ 0x34abc645, payload = b"abc") + terminator.
+        plain.extend_from_slice(&(1u16 ^ 0x59b3).to_le_bytes());
+        plain.extend_from_slice(&(3u32 ^ 0x34ab_c645).to_le_bytes());
+        plain.extend_from_slice(b"abc");
+        plain.extend_from_slice(&(0u16 ^ 0x59b3).to_le_bytes());
+        plain.extend_from_slice(b"save: ");
+        plain.extend_from_slice(&2u16.to_be_bytes());
+        plain.extend_from_slice(b"ok");
+        // Signed auth blob placeholder.
+        plain.extend_from_slice(&build_auth_blob(header_key, "").unwrap());
+        // Tail: u16 day + u32 key_id + u32 key_secret + u8 flags (+ xor & sum checksums).
+        plain.extend_from_slice(&0x1234u16.to_le_bytes());
+        plain.extend_from_slice(&key_id.to_le_bytes());
+        if ver >= b'C' {
+            plain.extend_from_slice(&key_secret.to_le_bytes());
+        }
+        if ver >= b'D' {
+            plain.push(0x01);
+        }
+        let xor_csum = plain.iter().fold(0u8, |a, &b| a ^ b);
+        plain.push(xor_csum);
+        let sum_csum = plain.iter().fold(0u8, |a, &b| a.wrapping_add(b));
+        plain.push(sum_csum);
+
+        let secret = match ver {
+            b'F' => pword_crypt_level2(password),
+            b'E' => des_crypt(password, "DM"),
+            _ => password.to_owned(),
+        };
+        let pw_key: Vec<u8> = secret
+            .as_bytes()
+            .iter()
+            .enumerate()
+            .map(|(i, &b)| b.wrapping_add(i as u8))
+            .collect();
+        blob_pass_encrypt(&mut plain, &pw_key);
+
+        let skip_bytes = b"xyz"; // skip = 3 => skip_ch = 0x7a - 3 = 'w'
+        let armor = encode_roving_uu_armor_for_test(&plain);
+        format!(
+            "BEGIN KEY {header_key}\n{}{}{}{armor}END KEY\n",
+            ver as char,
+            (0x7au8 - skip_bytes.len() as u8) as char,
+            std::str::from_utf8(skip_bytes).unwrap()
+        )
+    }
+
+    #[test]
+    fn mock_hub_account_login_0x0088_handles_sid_challenge_roving_key_and_rejection() {
+        let timeout = Duration::from_secs(2);
+        let expected_sid = hub_client_sid_token().to_owned();
+        assert_eq!(expected_sid.len(), 32);
+        assert!(expected_sid.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+
+        // 1. Success case with H>C 0x0058 challenge -> C>H 0x0058 reply -> re-sent 0x0088
+        //    and real BEGIN KEY ('F') roving key response.
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let expected_hash = pword_crypt_level2("password");
+        let expected_sid_s = expected_sid.clone();
+        let roving_key_f = build_roving_key_for_test(b'F', "Alice Test", "password", 123456, 0x9876_5432);
         let server = thread::spawn(move || {
             let (mut sock, _) = listener.accept().unwrap();
             let hub_key = 0x55aa_1234u32;
@@ -2193,31 +2644,54 @@ mod tests {
             assert_eq!(kind, HUB_MSG_LOGIN);
             let plain = runsub_decrypt(&body, hub_key).unwrap();
             let mut pos = 0;
-            assert_eq!(read_nul_latin1(&plain, &mut pos), "AliceTest");
+            assert_eq!(read_nul_latin1(&plain, &mut pos), "alicetest");
             assert_eq!(read_nul_latin1(&plain, &mut pos), "");
             assert_eq!(read_nul_latin1(&plain, &mut pos), expected_hash);
             assert_eq!(u32::from_le_bytes(plain[pos..pos + 4].try_into().unwrap()), 2);
             pos += 4;
-            assert_eq!(read_nul_latin1(&plain, &mut pos), "");
+            assert_eq!(read_nul_latin1(&plain, &mut pos), expected_sid_s);
+
+            // Simulate hub.byond.com issuing an unencrypted H>C 0x0058 SID challenge.
+            write_hub_frame(&mut sock, HUB_MSG_SID_CHALLENGE, b"\x00\x01").unwrap();
+
+            // Client must reply with RUNSUB-encrypted C>H 0x0058 [sid\0] and re-send 0x0088.
+            let (sid_kind, sid_body) = read_hub_frame(&mut sock).unwrap();
+            assert_eq!(sid_kind, HUB_MSG_SID_CHALLENGE);
+            let sid_plain = runsub_decrypt(&sid_body, hub_key).unwrap();
+            let mut spos = 0;
+            assert_eq!(read_nul_latin1(&sid_plain, &mut spos), expected_sid_s);
+
+            let (resent_kind, resent_body) = read_hub_frame(&mut sock).unwrap();
+            assert_eq!(resent_kind, HUB_MSG_LOGIN);
+            assert_eq!(resent_body, body);
 
             let mut resp = Vec::new();
             resp.push(1u8);
-            push_cstring(&mut resp, "AliceTest;123456");
+            push_cstring(&mut resp, &roving_key_f);
             push_cstring(&mut resp, "is_member=1");
             resp.extend_from_slice(&0x0000_0007u32.to_le_bytes());
             write_hub_frame(&mut sock, HUB_MSG_LOGIN, &runsub_encrypt(&resp, hub_key)).unwrap();
         });
 
-        let result = login_byond_account("AliceTest", "password", "127.0.0.1", port, timeout).unwrap();
+        let result = login_byond_account("alicetest", "password", "127.0.0.1", port, timeout).unwrap();
         server.join().unwrap();
-        assert_eq!(result.key, "AliceTest");
+        assert_eq!(result.key, "Alice Test");
         assert_eq!(result.ckey, "alicetest");
         assert_eq!(result.key_id, Some(123456));
+        assert_eq!(result.key_secret, Some(0x9876_5432));
         assert_eq!(result.flags, 7);
         assert_eq!(result.is_member, Some(true));
-        assert!(!format!("{result:?}").contains(&result.password_hash));
+        let dbg = format!("{result:?}");
+        assert!(!dbg.contains(&result.password_hash));
+        assert!(!dbg.contains("BEGIN KEY"));
+        assert!(!dbg.contains("2557891634")); // 0x98765432 decimal must be redacted
 
-        // Failure case: status 0 returns clean error message without leaking password/hash.
+        // 2. Verify roving key 'E' (DES crypt) decryption too.
+        let roving_key_e = build_roving_key_for_test(b'E', "LegacyUser", "TestPass!", 654321, 0x1357_9bdf);
+        let parsed_e = parse_roving_key_login(&roving_key_e, "TestPass!", &pword_crypt_level2("TestPass!")).unwrap();
+        assert_eq!(parsed_e, (Some("LegacyUser".to_owned()), Some(654321), Some(0x1357_9bdf)));
+
+        // 3. Failure case: status 0 returns clean error message without leaking password/hash.
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let server = thread::spawn(move || {
@@ -2228,7 +2702,7 @@ mod tests {
             assert_eq!(kind, HUB_MSG_LOGIN);
             let mut resp = Vec::new();
             resp.push(0u8);
-            push_cstring(&mut resp, "Invalid key or password.");
+            push_cstring(&mut resp, "Invalid login.");
             push_cstring(&mut resp, "");
             resp.extend_from_slice(&0u32.to_le_bytes());
             write_hub_frame(&mut sock, HUB_MSG_LOGIN, &runsub_encrypt(&resp, hub_key)).unwrap();
@@ -2236,12 +2710,12 @@ mod tests {
 
         let err = login_byond_account("AliceTest", "wrongpw", "127.0.0.1", port, timeout).unwrap_err();
         server.join().unwrap();
-        assert_eq!(err, "Invalid key or password.");
+        assert_eq!(err, "Invalid login.");
         assert!(!err.contains("wrongpw"));
     }
 
     #[test]
-    fn mock_hub_resolve_byond_world_0x0096_handles_latin1_and_world_ref_checks() {
+    fn mock_hub_resolve_byond_world_0x0093_handles_live_format_sid_challenge_and_offline() {
         assert!(is_byond_world_ref("BYOND.world.123456"));
         assert!(is_byond_world_ref("byond.world.42"));
         assert!(is_byond_world_ref("byond://BYOND.world.99999"));
@@ -2249,24 +2723,33 @@ mod tests {
         assert!(!is_byond_world_ref("BYOND.world.abc"));
         assert!(!is_byond_world_ref("play.example.com:7777"));
 
+        // 1. Live 0x0093 semicolon URL-encoded format + H>C 0x0058 challenge/resend.
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap().to_string();
+        let expected_sid = hub_client_sid_token().to_owned();
         let server = thread::spawn(move || {
             let (mut sock, _) = listener.accept().unwrap();
             let hub_key = 0x7788_99aau32;
             hub_handshake_server(&mut sock, hub_key);
 
             let (kind, body) = read_hub_frame(&mut sock).unwrap();
-            assert_eq!(kind, HUB_MSG_WORLD_INFO);
+            assert_eq!(kind, HUB_MSG_HUB_INFO);
             let plain = runsub_decrypt(&body, hub_key).unwrap();
-            assert_eq!(plain, b"BYOND.world.12345\0\0");
+            assert_eq!(plain, b"BYOND.world.12345\0");
 
-            // Latin-1 payload (0xe9 = 'é').
-            let mut resp = vec![1u8];
-            resp.extend_from_slice(b"world online: 1\nurl: byond://198.51.100.42:7777\ntitle: Caf");
-            resp.push(0xe9);
-            resp.extend_from_slice(b" Station\nstatus: Running\nplayers: 64\n\0");
-            write_hub_frame(&mut sock, HUB_MSG_RESULT, &runsub_encrypt(&resp, hub_key)).unwrap();
+            write_hub_frame(&mut sock, HUB_MSG_SID_CHALLENGE, b"\x00\x01").unwrap();
+            let (sid_kind, sid_body) = read_hub_frame(&mut sock).unwrap();
+            assert_eq!(sid_kind, HUB_MSG_SID_CHALLENGE);
+            let sid_plain = runsub_decrypt(&sid_body, hub_key).unwrap();
+            let mut spos = 0;
+            assert_eq!(read_nul_latin1(&sid_plain, &mut spos), expected_sid);
+
+            let (resent_kind, resent_body) = read_hub_frame(&mut sock).unwrap();
+            assert_eq!(resent_kind, HUB_MSG_HUB_INFO);
+            assert_eq!(resent_body, body);
+
+            let resp = b"\x01hubpath=BYOND.world.12345;expires=1;login=byond%3a%2f%2f198.51.100.42%3a7777;title=Caf%e9+Station;status=Running;players=64;mtime=1;rtime=1\0";
+            write_hub_frame(&mut sock, HUB_MSG_RESULT, &runsub_encrypt(resp, hub_key)).unwrap();
         });
 
         let resolved =
@@ -2280,6 +2763,34 @@ mod tests {
         assert_eq!(resolved.status.as_deref(), Some("Running"));
         assert_eq!(resolved.players, Some(64));
         assert!(resolved.online);
+
+        // 2. Offline / unknown world returns status=0 empty message -> clean rejection.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let server = thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let hub_key = 0x1234_5678u32;
+            hub_handshake_server(&mut sock, hub_key);
+            let (kind, _) = read_hub_frame(&mut sock).unwrap();
+            assert_eq!(kind, HUB_MSG_HUB_INFO);
+            write_hub_frame(&mut sock, HUB_MSG_RESULT, &runsub_encrypt(b"\x00\0", hub_key)).unwrap();
+        });
+
+        let err = resolve_byond_world_at(&addr, "BYOND.world.99999", Duration::from_secs(2)).unwrap_err();
+        server.join().unwrap();
+        assert!(err.contains("offline or not listed"), "unexpected err: {err}");
+
+        // 3. Legacy newline-delimited Latin-1 `key: value` compatibility.
+        let mut legacy = Vec::new();
+        legacy.extend_from_slice(b"world online: 1\nurl: byond://198.51.100.43:8888\ntitle: Caf");
+        legacy.push(0xe9);
+        legacy.extend_from_slice(b" Legacy\nstatus: Lobby\nplayers: 12\n");
+        let parsed = parse_world_info_response("BYOND.world.54321", &decode_latin1_bytes(&legacy)).unwrap();
+        assert_eq!(parsed.host, "198.51.100.43");
+        assert_eq!(parsed.port, 8888);
+        assert_eq!(parsed.title.as_deref(), Some("Café Legacy"));
+        assert_eq!(parsed.status.as_deref(), Some("Lobby"));
+        assert_eq!(parsed.players, Some(12));
     }
 
     #[test]

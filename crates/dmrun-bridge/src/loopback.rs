@@ -58,10 +58,12 @@ pub enum LoopbackAuth {
         cid: String,
         is_member: Option<bool>,
     },
-    /// Authenticated BYOND account with precomputed `key_id` and `PwordCrypt` Level 2 hash.
+    /// Authenticated BYOND account with precomputed `key_id`, optional Hub session
+    /// `key_secret` (`KeyBlob+0x18`), and `PwordCrypt` Level 2 hash.
     ByondAccount {
         key: String,
         key_id: u32,
+        key_secret: Option<u32>,
         password_hash: String,
         is_member: Option<bool>,
     },
@@ -87,12 +89,21 @@ impl fmt::Debug for LoopbackAuth {
             Self::ByondAccount {
                 key,
                 key_id,
+                key_secret,
                 is_member,
                 ..
             } => f
                 .debug_struct("LoopbackAuth::ByondAccount")
                 .field("key", key)
                 .field("key_id", key_id)
+                .field(
+                    "key_secret",
+                    if key_secret.is_some() {
+                        &"<redacted>"
+                    } else {
+                        &"None"
+                    },
+                )
                 .field("password_hash", &"<redacted>")
                 .field("is_member", is_member)
                 .finish(),
@@ -124,9 +135,16 @@ impl LoopbackAuth {
             Self::ByondAccount {
                 key,
                 key_id,
+                key_secret,
                 password_hash,
                 is_member,
-            } => Lease::byond_account(key, *key_id, password_hash.clone(), *is_member),
+            } => Lease::byond_account_with_secret(
+                key,
+                *key_id,
+                *key_secret,
+                password_hash.clone(),
+                *is_member,
+            ),
             Self::ByondPassword {
                 key,
                 password,
@@ -145,7 +163,13 @@ impl LoopbackAuth {
                     .map_err(anyhow::Error::msg)?;
                     let id = login.key_id.unwrap_or(0);
                     let member = is_member.or(login.is_member);
-                    Lease::byond_account(&login.key, id, login.password_hash, member)
+                    Lease::byond_account_with_secret(
+                        &login.key,
+                        id,
+                        login.key_secret,
+                        login.password_hash,
+                        member,
+                    )
                 }
             }
         }

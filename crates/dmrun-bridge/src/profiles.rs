@@ -12,6 +12,7 @@ use std::sync::Arc;
 #[derive(Clone)]
 pub struct HubCred {
     pub key_id: u32,
+    pub key_secret: Option<u32>,
     pub password_hash: String,
 }
 
@@ -19,6 +20,14 @@ impl std::fmt::Debug for HubCred {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("HubCred")
             .field("key_id", &self.key_id)
+            .field(
+                "key_secret",
+                if self.key_secret.is_some() {
+                    &"<redacted>"
+                } else {
+                    &"None"
+                },
+            )
             .field("password_hash", &"<redacted>")
             .finish()
     }
@@ -107,6 +116,18 @@ impl Lease {
         password_hash: String,
         is_member: Option<bool>,
     ) -> anyhow::Result<Self> {
+        Self::byond_account_with_secret(key, key_id, None, password_hash, is_member)
+    }
+
+    /// Build an ephemeral authenticated BYOND account lease carrying the
+    /// `BEGIN KEY` Hub session secret (`KeyBlob+0x18`) for stock `0x0042` / `0x001c`.
+    pub fn byond_account_with_secret(
+        key: &str,
+        key_id: u32,
+        key_secret: Option<u32>,
+        password_hash: String,
+        is_member: Option<bool>,
+    ) -> anyhow::Result<Self> {
         let clean = key.trim();
         let ckey = dmrun_core::keys::ckey(clean);
         if ckey.is_empty() {
@@ -114,8 +135,9 @@ impl Lease {
         }
         let hwid: [u8; 16] = rand::random();
         let bytes = dmrun_protocol::byond_auth::encode_named_auth(clean, key_id, hwid, "")?;
-        let hub_cred = (!password_hash.is_empty()).then_some(HubCred {
+        let hub_cred = (!password_hash.is_empty() || key_secret.is_some()).then_some(HubCred {
             key_id,
+            key_secret,
             password_hash,
         });
         Ok(Self::Ephemeral {
@@ -138,11 +160,19 @@ impl Drop for Lease {
 
 fn env_hub_cred() -> Option<HubCred> {
     let key_id = dmrun_core::settings::env_var("DMRUN_BYOND_KEY_ID").ok()?.trim().parse::<u32>().ok()?;
-    let password_hash = dmrun_core::settings::env_var("DMRUN_BYOND_PWD_HASH").ok()?;
-    if password_hash.is_empty() {
+    let key_secret = dmrun_core::settings::env_var("DMRUN_BYOND_KEY_SECRET")
+        .ok()
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .filter(|&v| v != 0);
+    let password_hash = dmrun_core::settings::env_var("DMRUN_BYOND_PWD_HASH").unwrap_or_default();
+    if password_hash.is_empty() && key_secret.is_none() {
         return None;
     }
-    Some(HubCred { key_id, password_hash })
+    Some(HubCred {
+        key_id,
+        key_secret,
+        password_hash,
+    })
 }
 
 impl Record {
@@ -174,6 +204,8 @@ struct Profile {
     #[serde(default)]
     key_id: Option<u32>,
     #[serde(default)]
+    key_secret: Option<u32>,
+    #[serde(default)]
     password_hash: Option<String>,
 }
 
@@ -191,12 +223,15 @@ impl Credentials {
         let mut records = HashMap::new();
         let mut identities = HashSet::new();
         for row in rows {
-            let hub_cred = match (row.key_id, row.password_hash) {
-                (Some(key_id), Some(password_hash)) if !password_hash.is_empty() => {
-                    Some(HubCred { key_id, password_hash })
+            let hub_cred = match (row.key_id, row.key_secret, row.password_hash) {
+                (Some(key_id), key_secret, Some(password_hash)) if !password_hash.is_empty() => {
+                    Some(HubCred { key_id, key_secret, password_hash })
                 }
-                (None, None) => None,
-                _ => bail!("profile Hub credential requires both non-empty key_id and password_hash"),
+                (Some(key_id), Some(key_secret), None) if key_secret != 0 => {
+                    Some(HubCred { key_id, key_secret: Some(key_secret), password_hash: String::new() })
+                }
+                (None, None, None) => None,
+                _ => bail!("profile Hub credential requires key_id with non-empty password_hash or key_secret"),
             };
             let mut digest = [0u8; 32];
             let hex = row.ticket_sha256.as_bytes();
