@@ -1313,7 +1313,11 @@ pub(crate) fn notify_reboot(outputs: impl ExactSizeIterator<Item = net::WsOut>, 
     }
     for out in outputs {
         let _ = out.send(msg.clone());
-        out.close_with_reason("reboot");
+        // Native DreamSeeker sessions close cleanly right after flushing
+        // WORLD_REBOOT (0x001e) without QUIT(0) so DreamSeeker auto-reconnects.
+        if !out.is_native() {
+            out.close_with_reason("reboot");
+        }
     }
 }
 
@@ -2103,6 +2107,35 @@ mod tests {
                 serde_json::from_str(&reboot_message(true, 7, players)).unwrap();
             assert_eq!(notice["jitter_ms"], delay);
         }
+    }
+
+    #[test]
+    fn notify_reboot_omits_close_for_native_so_dreamseeker_gets_world_reboot_without_quit() {
+        let (ntx, nrx) = mpsc::channel();
+        let (btx, brx) = mpsc::channel();
+        let outputs = [
+            net::WsOut::from_native_channel(ntx),
+            net::WsOut::from_channel(btx),
+        ];
+        notify_reboot(outputs.into_iter(), false);
+
+        // Native client receives ONLY the reboot JSON (encoded as WORLD_REBOOT 0x001e) and no CLOSE.
+        let native_msgs: Vec<_> = nrx.try_iter().collect();
+        assert_eq!(native_msgs.len(), 1);
+        match &native_msgs[0] {
+            net::WsPayload::Json(raw) => {
+                let parsed: serde_json::Value = serde_json::from_str(raw).unwrap();
+                assert_eq!(parsed["t"], "reboot");
+            }
+            other => panic!("expected reboot json, got {other:?}"),
+        }
+
+        // Browser client receives reboot JSON followed by CLOSE.
+        let browser_msgs: Vec<_> = brx.try_iter().collect();
+        assert_eq!(browser_msgs.len(), 2);
+        let parsed: serde_json::Value = serde_json::from_str(&browser_msgs[0]).unwrap();
+        assert_eq!(parsed["t"], "reboot");
+        assert_eq!(browser_msgs[1], net::CLOSE);
     }
 
     #[test]

@@ -5,10 +5,17 @@ use crate::interp::*;
 use crate::natives::Flick;
 use crate::value::*;
 
+use std::cell::RefCell;
 use std::time::{Duration, Instant};
 
 const MID_TICK_VIEW_MIN_INTERVAL_SECS: f32 = 0.2;
 const MID_TICK_VIEW_REPEAT_INTERVAL: Duration = Duration::from_secs(1);
+
+thread_local! {
+    /// Per-native-connection requested statpanel `mode` byte from `C->S kind=107`,
+    /// keyed by the connection's unique UUID `cache_scope` (default `1`).
+    static NATIVE_STAT_MODES: RefCell<crate::fast::HashMap<String, u8>> = RefCell::default();
+}
 
 pub(crate) struct TickUsageSamples {
     samples: [(f32, f32); 16],
@@ -49,13 +56,33 @@ impl TickUsageSamples {
 
 impl Vm {
     /// Does any type define Stat() (BYOND's legacy info panel)?
-    fn stat_defined(&mut self) -> bool {
+    pub(super) fn stat_defined(&mut self) -> bool {
         if let Some(b) = self.stat_defined {
             return b;
         }
         let b = self.all_type_indices().any(|t| self.type_has_code_proc(t, "Stat"));
         self.stat_defined = Some(b);
         b
+    }
+
+    pub(super) fn set_native_stat_mode(&self, client: ObjId, mode: u8) {
+        let Some(scope) = self.clients.get(&client).map(|c| c.cache_scope.clone()) else {
+            return;
+        };
+        NATIVE_STAT_MODES.with(|cell| {
+            let mut modes = cell.borrow_mut();
+            if modes.len() > self.clients.len().saturating_add(16) {
+                modes.retain(|k, _| self.clients.values().any(|c| c.cache_scope == *k));
+            }
+            modes.insert(scope, mode);
+        });
+    }
+
+    fn native_stat_mode(&self, client: ObjId) -> u8 {
+        let Some(scope) = self.clients.get(&client).map(|c| c.cache_scope.as_str()) else {
+            return 1;
+        };
+        NATIVE_STAT_MODES.with(|cell| cell.borrow().get(scope).copied().unwrap_or(1))
     }
 
     /// The client whose Stat() is running.
@@ -112,9 +139,10 @@ impl Vm {
                     }
                 })
                 .collect();
+            let mode = self.native_stat_mode(client);
             let nv = self.clients.get_mut(&client).unwrap().native.as_mut().unwrap();
             if !(tabs.is_empty() && nv.last_native_stat.is_empty()) {
-                let bytes = crate::byond_media::encode_statpanels(&tabs, active_idx, &rows);
+                let bytes = crate::byond_media::encode_statpanels_with_mode(&tabs, active_idx, &rows, mode);
                 if nv.last_native_stat != bytes {
                     nv.last_native_stat = bytes.clone();
                     self.clients[&client]
@@ -415,10 +443,12 @@ impl Vm {
                 !chains.is_empty() || animations.contains_key(id)
             });
         }
-        if self.tick_count % 20 == 1 && !self.clients.is_empty() {
+        if self.tick_count % 20 == 1 && self.clients.values().any(|c| !c.out.is_native()) {
             let clock: std::sync::Arc<str> = json!({ "t": "clock", "wt": frame_time, "tl": self.tick_lag() }).to_string().into();
             for c in self.clients.values() {
-                c.out.broadcast_event(&clock);
+                if !c.out.is_native() {
+                    c.out.broadcast_event(&clock);
+                }
             }
         }
         self.refresh_verbs();
@@ -500,10 +530,12 @@ impl Vm {
         let tick_ms = work.as_secs_f32() * 1000.0;
         self.last_tick_ms = tick_ms;
         self.avg_tick_ms = if self.avg_tick_ms == 0.0 { tick_ms } else { self.avg_tick_ms * 0.85 + tick_ms * 0.15 };
-        if !self.clients.is_empty() && self.tick_count % per_second == 0 {
+        if self.tick_count % per_second == 0 && self.clients.values().any(|c| !c.out.is_native()) {
             let stats: std::sync::Arc<str> = self.server_stats_json().to_string().into();
             for client in self.clients.values() {
-                client.out.broadcast_event(&stats);
+                if !client.out.is_native() {
+                    client.out.broadcast_event(&stats);
+                }
             }
         }
         if crate::replay::tick_hook_active() {
@@ -967,5 +999,107 @@ mod adaptive_budget_tests {
         vm.tick();
         assert!(!vm.continuing_pass());
         assert_eq!(count_views(&rx), 1);
+    }
+
+    #[test]
+    fn tick_skips_browser_clock_and_stats_for_native_clients_and_echoes_stat_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let dme = dir.path().join("native_tick_filter.dme");
+        std::fs::write(&dme, r#"
+/world
+    maxx = 1
+    maxy = 1
+    maxz = 1
+    fps = 10
+/client/Stat()
+    if(statpanel("Status"))
+        stat("HP", 100)
+    if(statpanel("Gear"))
+        stat("Item", "Wrench")
+"#).unwrap();
+        let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+        let mut vm = Vm::new(ctx, tree, dir.path().to_path_buf(), Default::default());
+        vm.boot(&[]).unwrap();
+
+        let (ntx, nrx) = std::sync::mpsc::channel();
+        let native_client = vm.connect(
+            &crate::net::Login {
+                key: "NativeOnly".into(),
+                locale: "en".into(),
+                token: String::new(),
+                cid: String::new(),
+                address: "127.0.0.1".into(),
+                view_delta: false,
+            },
+            crate::net::WsOut::from_native_channel(ntx),
+        );
+        let (btx, brx) = std::sync::mpsc::channel();
+        let _browser_client = vm.connect(
+            &crate::net::Login {
+                key: "BrowserOnly".into(),
+                locale: "en".into(),
+                token: String::new(),
+                cid: String::new(),
+                address: "127.0.0.1".into(),
+                view_delta: false,
+            },
+            crate::net::WsOut::from_channel(btx),
+        );
+        nrx.try_iter().for_each(drop);
+        brx.try_iter().for_each(drop);
+
+        // Run 20 ticks (covers tick_count % 20 == 1 clock and tick_count % per_second == 0 stats).
+        for _ in 0..20 {
+            vm.tick_start = Instant::now();
+            vm.tick();
+        }
+        let native_json_types: Vec<String> = nrx
+            .try_iter()
+            .filter_map(|p| match p {
+                crate::net::WsPayload::Json(raw) => serde_json::from_str::<serde_json::Value>(&raw)
+                    .ok()
+                    .and_then(|v| v["t"].as_str().map(str::to_owned)),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            !native_json_types.iter().any(|t| t == "clock" || t == "stats"),
+            "native client must not receive browser-only clock/stats JSON: {native_json_types:?}"
+        );
+        let browser_json_types: Vec<String> = brx
+            .try_iter()
+            .filter_map(|raw| {
+                serde_json::from_str::<serde_json::Value>(&raw)
+                    .ok()
+                    .and_then(|v| v["t"].as_str().map(str::to_owned))
+            })
+            .collect();
+        assert!(browser_json_types.iter().any(|t| t == "clock"));
+        assert!(browser_json_types.iter().any(|t| t == "stats"));
+
+        // Click tab "Gear" with mode=5 -> immediate STATPANELS packet echoes mode=5!
+        vm.handle_input(
+            native_client,
+            &json!({"t": "statpanel", "name": "Gear", "mode": 5}).to_string(),
+        );
+        let packet = nrx
+            .try_iter()
+            .find_map(|p| match p {
+                crate::net::WsPayload::Native(crate::byond_media::STATPANELS, bytes) => Some(bytes),
+                _ => None,
+            })
+            .expect("expected STATPANELS response to statpanel tab click");
+        assert_eq!(packet[1], 5, "S->C 106 must echo requested mode byte");
+        let expected = crate::byond_media::encode_statpanels_with_mode(
+            &["Status".to_string(), "Gear".to_string()],
+            1,
+            &[crate::byond_media::StatRow {
+                label: "Item".to_string(),
+                value: crate::byond_media::StatValue::Text("Wrench".to_string()),
+                index: 0,
+            }],
+            5,
+        );
+        assert_eq!(packet, expected);
     }
 }

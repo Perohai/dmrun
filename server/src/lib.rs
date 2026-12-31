@@ -332,11 +332,43 @@ impl InputSlice {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PointerUpdateKind {
+    WebMove,
+    NativeHover,
+    NativeDrag,
+}
+
+fn pointer_update_kind(out: &net::WsOut, text: &str) -> Option<PointerUpdateKind> {
+    if !out.is_native() {
+        return net::is_pointer_update(text).then_some(PointerUpdateKind::WebMove);
+    }
+    if !text.contains("\"t\":\"native_mouse_hover\"")
+        && !text.contains("\"t\":\"native_mouse_drag\"")
+    {
+        return None;
+    }
+    #[derive(serde::Deserialize)]
+    struct Kind<'a> {
+        #[serde(borrow)]
+        t: std::borrow::Cow<'a, str>,
+    }
+    match serde_json::from_str::<Kind<'_>>(text).ok()?.t.as_ref() {
+        "native_mouse_hover" => Some(PointerUpdateKind::NativeHover),
+        "native_mouse_drag" => Some(PointerUpdateKind::NativeDrag),
+        _ => None,
+    }
+}
+
 impl InputQueue {
     fn clear_for_new_round(&mut self) {
         for lane in self.lanes.values() {
             if let Some(out) = &lane.out {
-                out.close_with_reason("reboot");
+                if out.is_native() {
+                    let _ = out.send(r#"{"t":"reboot"}"#.to_owned());
+                } else {
+                    out.close_with_reason("reboot");
+                }
             }
         }
         *self = Self::default();
@@ -395,10 +427,10 @@ impl InputQueue {
                 // Coalesce adjacent pointer updates only. Mouse enter/exit
                 // and every command, move, click and reply retain FIFO order.
                 let out = lane.out.as_ref().unwrap();
-                let pointer = !out.is_native() && net::is_pointer_update(text);
-                if pointer {
+                let pointer = pointer_update_kind(out, text);
+                if let Some(kind) = pointer {
                     if let Some((_, Input { text: prior, .. })) = lane.events.back() {
-                        if net::is_pointer_update(prior) {
+                        if pointer_update_kind(out, prior) == Some(kind) {
                             let bytes = lane.input_bytes - prior.capacity() + text.capacity();
                             if bytes <= MAX_PENDING_INPUT_BYTES {
                                 lane.input_bytes = bytes;
@@ -411,7 +443,7 @@ impl InputQueue {
                 if lane.events.len() >= MAX_PENDING_INPUTS
                     || text.capacity() > MAX_PENDING_INPUT_BYTES - lane.input_bytes
                 {
-                    if !pointer {
+                    if pointer.is_none() {
                         lane.closing = true;
                         let conn = key.unwrap();
                         let len = lane.events.len();
@@ -2948,6 +2980,77 @@ mod main_tests {
         assert_eq!(pop(), (0, r#"{"t":"move","dir":4}"#.into()));
         assert_eq!(pop(), (1, r#"{"t":"click","id":4}"#.into()));
         assert!(queue.pop(&mut slice, now + TICK).is_none());
+    }
+
+    #[test]
+    fn native_mouse_hover_and_drag_coalesce_without_kicking_or_coalescing_clicks() {
+        let now = Instant::now();
+        let mut queue = InputQueue::default();
+        let (tx, rx) = channel();
+        queue.register_native(42, WsOut::from_native_channel(tx));
+        let push = |queue: &mut InputQueue, text: &str| {
+            queue.push(now, NetEvent::Input { conn: 42, text: text.to_owned() });
+        };
+
+        // 1000 rapid native_mouse_hover events coalesce to 1 and never close/kick DreamSeeker.
+        for i in 0..1000 {
+            push(&mut queue, &serde_json::json!({
+                "t": "native_mouse_hover",
+                "control": "mapwindow.map",
+                "ix": i,
+            }).to_string());
+        }
+        assert!(rx.try_recv().is_err(), "hover flood must not kick native client");
+        assert_eq!(queue.lanes[&Some(42)].events.len(), 1);
+
+        // Non-pointer native events are NEVER coalesced and keep strict FIFO order.
+        let non_coalesced = [
+            r#"{"t":"native_mouse_down","control":"mapwindow.map"}"#,
+            r#"{"t":"native_click","control":"mapwindow.map"}"#,
+            r#"{"t":"native_mouse_up","control":"mapwindow.map"}"#,
+            r#"{"t":"native_mouse_drop","src_control":"mapwindow.map"}"#,
+            r#"{"t":"native_mouse_left"}"#,
+            r#"{"t":"command","text":"say {\"t\":\"native_mouse_hover\"}"}"#,
+            r#"{"t":"native_verb","id":16,"args":[]}"#,
+        ];
+        for ev in non_coalesced {
+            push(&mut queue, ev);
+        }
+        // Adjacent native_mouse_drag events coalesce onto each other, never onto prior verb.
+        for i in 0..500 {
+            push(&mut queue, &serde_json::json!({
+                "t": "native_mouse_drag",
+                "ix": i,
+            }).to_string());
+        }
+        // A hover after drag does not coalesce across kinds.
+        push(&mut queue, r#"{"t":"native_mouse_hover","ix":7}"#);
+        assert!(rx.try_recv().is_err(), "drag+hover burst must not kick native client");
+
+        let mut slice = InputSlice::new(now, TICK, 1, 1);
+        let mut drained = Vec::new();
+        while let Some(NetEvent::Input { text, .. }) = queue.pop(&mut slice, now) {
+            drained.push(text);
+        }
+        assert_eq!(drained.len(), 1 + non_coalesced.len() + 2);
+        let first: serde_json::Value = serde_json::from_str(&drained[0]).unwrap();
+        assert_eq!((first["t"].as_str(), first["ix"].as_i64()), (Some("native_mouse_hover"), Some(999)));
+        for (i, expected) in non_coalesced.iter().enumerate() {
+            assert_eq!(drained[1 + i], *expected);
+        }
+        let drag: serde_json::Value = serde_json::from_str(&drained[1 + non_coalesced.len()]).unwrap();
+        assert_eq!((drag["t"].as_str(), drag["ix"].as_i64()), (Some("native_mouse_drag"), Some(499)));
+        let last: serde_json::Value = serde_json::from_str(&drained[2 + non_coalesced.len()]).unwrap();
+        assert_eq!((last["t"].as_str(), last["ix"].as_i64()), (Some("native_mouse_hover"), Some(7)));
+
+        // Even when the queue is full of real events, extra pointer updates drop silently without kicking.
+        for _ in 0..MAX_PENDING_INPUTS {
+            push(&mut queue, r#"{"t":"move","dir":1}"#);
+        }
+        push(&mut queue, r#"{"t":"native_mouse_hover","ix":1}"#);
+        push(&mut queue, r#"{"t":"native_mouse_drag","ix":2}"#);
+        assert!(rx.try_recv().is_err(), "pointer updates at queue cap must drop without kicking");
+        assert!(!queue.lanes[&Some(42)].closing);
     }
 
     #[test]

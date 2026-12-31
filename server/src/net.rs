@@ -237,7 +237,6 @@ impl NativeSocketReceiver {
         self.rx.recv()
     }
 
-    #[cfg(test)]
     pub(crate) fn try_recv(&self) -> Result<NativeQueueItem, TryRecvError> {
         self.rx.try_recv()
     }

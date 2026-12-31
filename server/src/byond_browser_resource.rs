@@ -17,6 +17,8 @@ const MAX_LOGIN_BYTES: usize = MAX_SESSION;
 const CHUNK: usize = 523_776;
 const GENERATED_ICON_CACHE_MAX_ENTRIES: usize = 2048;
 const GENERATED_ICON_CACHE_MAX_BYTES: usize = 128 << 20;
+const BROWSE_RSC_CACHE_MAX_ENTRIES: usize = 4096;
+const BROWSE_RSC_CACHE_MAX_BYTES: usize = 256 << 20;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct GeneratedIconKey {
@@ -119,6 +121,133 @@ fn generated_icon_cache() -> &'static Mutex<GeneratedIconCache> {
     })
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum BrowseRscKey {
+    File {
+        canonical_path: PathBuf,
+        file_len: u64,
+        mtime_nanos: u128,
+        #[cfg(unix)]
+        dev: u64,
+        #[cfg(unix)]
+        ino: u64,
+        name: String,
+    },
+    #[cfg(unix)]
+    Archive {
+        dev: u64,
+        ino: u64,
+        mtime_nanos: u128,
+        offset: u64,
+        len: u64,
+        name: String,
+    },
+}
+
+impl BrowseRscKey {
+    fn from_file_metadata(canonical_path: PathBuf, meta: &Metadata, name: &str) -> Option<Self> {
+        if !meta.is_file() {
+            return None;
+        }
+        let mtime_nanos = meta
+            .modified()
+            .ok()?
+            .duration_since(UNIX_EPOCH)
+            .ok()?
+            .as_nanos();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Some(Self::File {
+                canonical_path,
+                file_len: meta.len(),
+                mtime_nanos,
+                dev: meta.dev(),
+                ino: meta.ino(),
+                name: name.to_owned(),
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            Some(Self::File {
+                canonical_path,
+                file_len: meta.len(),
+                mtime_nanos,
+                name: name.to_owned(),
+            })
+        }
+    }
+
+    #[cfg(unix)]
+    fn from_archive(slice: &dmrun_core::cached_file::ArchiveSlice, name: &str) -> Option<Self> {
+        use std::os::unix::fs::MetadataExt;
+        let meta = slice.file.metadata().ok()?;
+        let mtime_nanos = meta
+            .modified()
+            .ok()?
+            .duration_since(UNIX_EPOCH)
+            .ok()?
+            .as_nanos();
+        Some(Self::Archive {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            mtime_nanos,
+            offset: slice.offset,
+            len: slice.remaining,
+            name: name.to_owned(),
+        })
+    }
+}
+
+struct BrowseRscCache {
+    entries: lru::LruCache<BrowseRscKey, Arc<Asset>>,
+    bytes: usize,
+    max_bytes: usize,
+}
+
+impl BrowseRscCache {
+    fn new(max_entries: usize, max_bytes: usize) -> Self {
+        Self {
+            entries: lru::LruCache::new(NonZeroUsize::new(max_entries.max(1)).unwrap()),
+            bytes: 0,
+            max_bytes,
+        }
+    }
+
+    fn get(&mut self, key: &BrowseRscKey) -> Option<Arc<Asset>> {
+        self.entries.get(key).cloned()
+    }
+
+    fn insert(&mut self, key: BrowseRscKey, asset: Arc<Asset>) {
+        let len = asset.bytes.len();
+        if len > self.max_bytes {
+            return;
+        }
+        if let Some(prev) = self.entries.pop(&key) {
+            self.bytes = self.bytes.saturating_sub(prev.bytes.len());
+        }
+        while self.bytes + len > self.max_bytes || self.entries.len() == self.entries.cap().get() {
+            let Some((_, evicted)) = self.entries.pop_lru() else {
+                break;
+            };
+            self.bytes = self.bytes.saturating_sub(evicted.bytes.len());
+        }
+        self.bytes += len;
+        self.entries.put(key, asset);
+    }
+}
+
+static BROWSE_RSC_CACHE: OnceLock<Mutex<BrowseRscCache>> = OnceLock::new();
+
+fn browse_rsc_cache() -> &'static Mutex<BrowseRscCache> {
+    BROWSE_RSC_CACHE.get_or_init(|| {
+        Mutex::new(BrowseRscCache::new(
+            BROWSE_RSC_CACHE_MAX_ENTRIES,
+            BROWSE_RSC_CACHE_MAX_BYTES,
+        ))
+    })
+}
+
 fn content_id(bytes: &[u8]) -> u32 {
     crate::byond_resources::update_content_id(u32::MAX, bytes)
 }
@@ -164,7 +293,9 @@ impl Asset {
             .unwrap_or("")
             .to_ascii_lowercase();
         let kind = match ext.as_str() {
-            "js" | "css" | "html" | "htm" | "txt" | "woff2" | "woff" | "eot" | "json" | "svg" | "ico" | "cur" | "ogg" | "wav" | "mp3" => 0,
+            "js" | "css" | "html" | "htm" | "txt" | "woff2" | "woff" | "eot" | "json" | "svg"
+            | "ico" | "cur" | "ogg" | "wav" | "mp3" | "webp" | "bmp" | "wasm" | "xml" | "csv"
+            | "map" | "flac" | "webm" => 0,
             "png" | "apng" => 6,
             "jpg" | "jpeg" => 11,
             "gif" => 13,
@@ -187,6 +318,11 @@ impl Asset {
             "png" | "apng" => bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
             "jpg" | "jpeg" => bytes.starts_with(b"\xff\xd8\xff"),
             "gif" => bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a"),
+            "webp" => bytes.len() >= 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP",
+            "bmp" => bytes.starts_with(b"BM"),
+            "wasm" => bytes.starts_with(b"\x00asm"),
+            "flac" => bytes.starts_with(b"fLaC"),
+            "webm" => bytes.starts_with(&[0x1a, 0x45, 0xdf, 0xa3]),
             "woff2" => bytes.starts_with(b"wOF2"),
             "woff" => bytes.starts_with(b"wOFF"),
             "eot" => valid_eot,
@@ -208,6 +344,63 @@ impl Asset {
             kind,
             name: name.to_owned(),
         })
+    }
+
+    /// Process-wide cached read of a `browse_rsc` asset, keyed by
+    /// `(canonical_path, len, mtime[, dev, ino], name)` so multiple joining native
+    /// clients share one in-memory `Arc<Asset>` without re-reading disk or
+    /// recomputing the BYOND CRC on the VM thread.
+    pub(crate) fn read_cached(
+        file: &crate::net::CachedFile,
+        canonical_path: Option<&Path>,
+        name: &str,
+    ) -> io::Result<Arc<Self>> {
+        let resolved_path: Option<PathBuf> = match (canonical_path, file) {
+            (Some(p), _) => Some(p.to_path_buf()),
+            (None, crate::net::CachedFile::Path(p)) => std::fs::canonicalize(p).ok(),
+            _ => None,
+        };
+        let key = if let Some(ref path) = resolved_path {
+            std::fs::metadata(path)
+                .ok()
+                .and_then(|meta| BrowseRscKey::from_file_metadata(path.clone(), &meta, name))
+        } else {
+            #[cfg(unix)]
+            {
+                match file {
+                    crate::net::CachedFile::Archive(slice) => BrowseRscKey::from_archive(slice, name),
+                    _ => None,
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                None
+            }
+        };
+        if let Some(ref key) = key {
+            if let Some(cached) = browse_rsc_cache().lock().unwrap().get(key) {
+                return Ok(cached);
+            }
+        }
+        let asset = Arc::new(Self::read(file, name)?);
+        if let Some(pre_key) = key {
+            let still_matches = match resolved_path {
+                Some(ref path) => std::fs::metadata(path)
+                    .ok()
+                    .filter(|m| m.is_file() && m.len() == asset.bytes.len() as u64)
+                    .and_then(|m| BrowseRscKey::from_file_metadata(path.clone(), &m, name))
+                    .as_ref()
+                    == Some(&pre_key),
+                None => true,
+            };
+            if still_matches {
+                browse_rsc_cache()
+                    .lock()
+                    .unwrap()
+                    .insert(pre_key, Arc::clone(&asset));
+            }
+        }
+        Ok(asset)
     }
 }
 
@@ -1183,5 +1376,65 @@ mod tests {
         assert!(small.get(&mk_key("a")).is_none());
         assert!(small.get(&mk_key("b")).is_some());
         assert_eq!(small.bytes, 6);
+    }
+
+    #[test]
+    fn browse_rsc_cache_shares_arc_invalidates_on_change_and_allows_extra_extensions() {
+        use std::time::{Duration, SystemTime};
+
+        let dir = tempfile::tempdir().unwrap();
+        let cases: &[(&str, &[u8])] = &[
+            ("pic.webp", b"RIFF\x00\x00\x00\x00WEBPVP8 "),
+            ("bmp1.bmp", b"BM\x00\x00\x00\x00"),
+            ("mod.wasm", b"\x00asm\x01\x00\x00\x00"),
+            ("doc.xml", b"<?xml version=\"1.0\"?><root/>"),
+            ("data.csv", b"a,b,c\n1,2,3\n"),
+            ("bundle.js.map", b"{\"version\":3}"),
+            ("track.flac", b"fLaC\x00\x00\x00\x22"),
+            ("clip.webm", b"\x1a\x45\xdf\xa3webm"),
+        ];
+        for &(name, payload) in cases {
+            let p = dir.path().join(name);
+            std::fs::write(&p, payload).unwrap();
+            let canonical = std::fs::canonicalize(&p).unwrap();
+            let file = crate::net::CachedFile::from(canonical.clone());
+            let first = Asset::read_cached(&file, Some(&canonical), name).unwrap();
+            assert_eq!(first.kind, 0, "{name}");
+            assert_eq!(&*first.bytes, payload);
+            // Second read shares the exact same Arc<Asset>.
+            let second = Asset::read_cached(&file, Some(&canonical), name).unwrap();
+            assert!(Arc::ptr_eq(&first, &second), "expected shared Arc for {name}");
+        }
+
+        // Invalid magic is rejected for newly allowed binary extensions.
+        for name in ["bad.webp", "bad.bmp", "bad.wasm", "bad.flac", "bad.webm"] {
+            let p = dir.path().join(name);
+            std::fs::write(&p, b"not-valid-magic").unwrap();
+            let file = crate::net::CachedFile::from(p);
+            assert!(Asset::read(&file, name).is_err(), "{name}");
+        }
+
+        // Updating content/mtime invalidates the browse_rsc cache cleanly.
+        let js_path = dir.path().join("tgui.js");
+        std::fs::write(&js_path, b"console.log('v1');").unwrap();
+        let canonical = std::fs::canonicalize(&js_path).unwrap();
+        let file = crate::net::CachedFile::from(canonical.clone());
+        let v1_a = Asset::read_cached(&file, Some(&canonical), "tgui.js").unwrap();
+        let v1_b = Asset::read_cached(&file, Some(&canonical), "tgui.js").unwrap();
+        assert!(Arc::ptr_eq(&v1_a, &v1_b));
+
+        // Even with identical byte length, a newer mtime produces a fresh Arc<Asset>.
+        std::fs::write(&js_path, b"console.log('v2');").unwrap();
+        File::options()
+            .write(true)
+            .open(&js_path)
+            .unwrap()
+            .set_modified(SystemTime::now() + Duration::from_secs(5))
+            .unwrap();
+        let v2_a = Asset::read_cached(&file, Some(&canonical), "tgui.js").unwrap();
+        let v2_b = Asset::read_cached(&file, Some(&canonical), "tgui.js").unwrap();
+        assert!(!Arc::ptr_eq(&v1_a, &v2_a));
+        assert!(Arc::ptr_eq(&v2_a, &v2_b));
+        assert_eq!(&*v2_a.bytes, b"console.log('v2');");
     }
 }

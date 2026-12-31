@@ -703,7 +703,9 @@ impl Vm {
         let path = self.rsc_root.join(source.as_ref());
         let alias_for_log = || alias.chars().take(128).collect::<String>();
         let asset = self.compiled_browser_resource(&source).and_then(|compiled| {
-            if let Some(entry) = compiled { return Ok(entry); }
+            if let Some((file, allowed)) = compiled {
+                return Ok((file, allowed, None));
+            }
             let relative = path.strip_prefix(&self.rsc_root).ok().and_then(Path::to_str);
             let allowed = if native.is_empty() { None } else {
                 relative.and_then(|rel| crate::net::safe_join(&self.rsc_root, rel, true))
@@ -715,9 +717,10 @@ impl Vm {
             } else {
                 return Err(std::io::Error::other("native source is missing or outside the game resource roots"));
             };
-            Ok((file, allowed.is_some()))
+            let native_allowed = allowed.is_some();
+            Ok((file, native_allowed, allowed))
         });
-        let (file, native_allowed) = match asset {
+        let (file, native_allowed, canonical_path) = match asset {
             Ok(asset) => asset,
             Err(e) => {
                 eprintln!("[browse_rsc] could not send {:?}: {e}", alias_for_log());
@@ -758,9 +761,8 @@ impl Vm {
             preview_name = format!("{}.png", &name[..name.len() - 4]);
             &preview_name
         } else { name };
-        match Asset::read(&file, name) {
+        match Asset::read_cached(&file, canonical_path.as_deref(), name) {
             Ok(asset) => {
-                let asset = Arc::new(asset);
                 for out in native { out.send_browser_resource(alias, asset.clone()); }
             }
             Err(e) => eprintln!("[browse_rsc] native resource {:?} omitted: {e}", alias_for_log()),

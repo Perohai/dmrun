@@ -1,6 +1,6 @@
 //! BYOND 516 cache announcements and the deferred bulk DMI transfer.
 //! Client requests contain table slots; resource hashes are solely cache keys.
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::Path;
@@ -14,6 +14,7 @@ use sha2::{Digest, Sha256};
 const SNAPSHOT_LIMIT: usize = 1024 << 20;
 const ICON_LIMIT: usize = 32 << 20;
 const CHUNK: usize = 523_776;
+const BUNDLE_CACHE_CAP: usize = 8;
 const NO_TRANSLATION: u32 = u32::MAX;
 pub const RESOURCE_SOUND: u8 = 2;
 pub const RESOURCE_ICON: u8 = 3;
@@ -86,9 +87,9 @@ pub struct Resources {
     slots: HashMap<String, u32>,
     // Keep the snapshot open without a pathname that would survive exec.
     snapshot: Option<Mutex<File>>,
-    // The last requested bundle covers cold installs as well as clients with
-    // identical warm caches. Other slot sets can compress independently.
-    latest: Mutex<Option<Arc<RequestedBundle>>>,
+    // Bounded LRU of requested bundles covering multi-batch cold installs
+    // (e.g. fonts batch + icons/sounds batch) and warm-client slot sets.
+    latest: Mutex<VecDeque<Arc<RequestedBundle>>>,
 }
 
 impl Resources {
@@ -404,7 +405,7 @@ impl Resources {
         if !cache_as_latest {
             let cached = {
                 let latest = self.latest.lock().unwrap();
-                latest.as_ref().filter(|last| last.slots == slots).cloned()
+                latest.iter().find(|entry| entry.slots == slots).cloned()
             };
             if let Some(slot_set) = cached {
                 let mut packed = slot_set.packed.lock().unwrap();
@@ -423,16 +424,20 @@ impl Resources {
         }
         let slot_set = {
             let mut latest = self.latest.lock().unwrap();
-            match latest.as_ref().filter(|last| last.slots == slots) {
-                Some(last) => Arc::clone(last),
-                None => {
-                    let entry = Arc::new(RequestedBundle {
-                        slots,
-                        packed: Mutex::new(None),
-                    });
-                    *latest = Some(Arc::clone(&entry));
-                    entry
+            if let Some(pos) = latest.iter().position(|entry| entry.slots == slots) {
+                let entry = latest.remove(pos).unwrap();
+                latest.push_back(Arc::clone(&entry));
+                entry
+            } else {
+                if latest.len() >= BUNDLE_CACHE_CAP {
+                    latest.pop_front();
                 }
+                let entry = Arc::new(RequestedBundle {
+                    slots,
+                    packed: Mutex::new(None),
+                });
+                latest.push_back(Arc::clone(&entry));
+                entry
             }
         };
         let mut packed = slot_set.packed.lock().unwrap();
@@ -1027,5 +1032,45 @@ mod tests {
         // An uncached request that matches `latest` still reuses the cached bundle.
         let uncached_hit = resources.transfer_with_cache(&both, false).unwrap();
         assert!(initial.same_bundle(&uncached_hit));
+    }
+
+    #[test]
+    fn bundle_lru_cache_retains_multi_batch_and_evicts_lru_past_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut names = Vec::new();
+        for i in 0..10 {
+            let name = format!("f{i:02}.ttf");
+            std::fs::write(dir.path().join(&name), format!("font-payload-{i}")).unwrap();
+            names.push(name);
+        }
+        let resources = Resources::from_sources(dir.path(), names).unwrap();
+        assert_eq!(resources.len(), 10);
+
+        let req = |slots: &[u32]| -> Vec<u8> {
+            slots.iter().flat_map(|s| s.to_le_bytes()).collect()
+        };
+
+        // Batch 1 (fonts) and Batch 2 (icons/sounds) stay cached simultaneously without thrashing.
+        let batch1 = resources.transfer(&req(&[0, 1])).unwrap();
+        let batch2 = resources.transfer(&req(&[2, 3, 4])).unwrap();
+        assert!(!batch1.same_bundle(&batch2));
+        assert!(batch1.same_bundle(&resources.transfer(&req(&[0, 1])).unwrap()));
+        assert!(batch2.same_bundle(&resources.transfer(&req(&[2, 3, 4])).unwrap()));
+        // Uncached lookups also hit non-MRU cached entries without evicting anything.
+        assert!(batch1.same_bundle(&resources.transfer_with_cache(&req(&[0, 1]), false).unwrap()));
+
+        // Fill the remaining 6 LRU slots (entries 0..=5 -> total 8 in cache).
+        let mut extras = Vec::new();
+        for slot in 0..6u32 {
+            extras.push(resources.transfer(&req(&[slot])).unwrap());
+        }
+        // Touch batch1 to refresh it to MRU, then insert one more distinct set to evict batch2 (LRU).
+        assert!(batch1.same_bundle(&resources.transfer(&req(&[0, 1])).unwrap()));
+        let _ninth = resources.transfer(&req(&[6])).unwrap();
+        assert!(batch1.same_bundle(&resources.transfer(&req(&[0, 1])).unwrap()));
+        assert!(
+            !batch2.same_bundle(&resources.transfer(&req(&[2, 3, 4])).unwrap()),
+            "LRU entry should have been evicted once cache exceeded {BUNDLE_CACHE_CAP}"
+        );
     }
 }

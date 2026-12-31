@@ -17,7 +17,8 @@ use std::thread;
 use std::time::Duration;
 
 use crate::byond_resources::{update_content_id, Resources};
-use crate::byond::{read_body, read_native_header, runsub_decrypt, runsub_encrypt};
+use crate::byond::{read_body, read_native_header, runsub_decrypt, runsub_encrypt, runsub_encrypt_into};
+use crate::byond_ui::decode_byond_text;
 use crate::net::{ByondVersion, NetEvent, WsOut, CLOSE};
 
 #[path = "byond_browser_resource.rs"]
@@ -47,35 +48,17 @@ const PRE_READY_READ_TIMEOUT_MAX_SECS: u64 = 1800;
 /// clamped to `30..=1800`).
 const PRE_READY_READ_TIMEOUT: Duration = Duration::from_secs(PRE_READY_READ_TIMEOUT_DEFAULT_SECS);
 const MAX_PRE_READY_UNKNOWN_FRAMES: usize = 32;
+const MAX_PRE_READY_TRANSFERS: usize = 16;
+const MAX_RESOURCE_ANNOUNCE_SLOTS: usize = 6400;
+const MAX_RESOURCE_ANNOUNCE_BYTES: usize = MAX_RESOURCE_ANNOUNCE_SLOTS * 5;
 const MAX_RETAINED_BATCH_BUF: usize = 256 * 1024;
+const MAX_COALESCED_MESSAGES: usize = 64;
+const MAX_COALESCED_BYTES: usize = 512 * 1024;
+const INBOUND_READ_BUF_CAPACITY: usize = 64 * 1024;
 const MAX_PRE_VIEW_UI_FRAMES: usize = 4096;
 const MAX_UPLOAD_CACHE_ENTRIES: usize = 64;
 const MAX_UPLOAD_CACHE_BYTES: usize = 64 * 1024 * 1024;
 const UPLOAD_DENIED_RESOURCE_ID: u32 = 0xffff;
-
-/// Decode text coming from Windows DreamSeeker 516: fast-path valid UTF-8, and
-/// decode legacy Windows-1252 single-byte payloads instead of dropping frames.
-fn decode_byond_text(bytes: &[u8]) -> Cow<'_, str> {
-    if let Ok(s) = std::str::from_utf8(bytes) {
-        return Cow::Borrowed(s);
-    }
-    const CP1252_80_9F: [char; 32] = [
-        '\u{20AC}', '\u{0081}', '\u{201A}', '\u{0192}', '\u{201E}', '\u{2026}', '\u{2020}', '\u{2021}',
-        '\u{02C6}', '\u{2030}', '\u{0160}', '\u{2039}', '\u{0152}', '\u{008D}', '\u{017D}', '\u{008F}',
-        '\u{0090}', '\u{2018}', '\u{2019}', '\u{201C}', '\u{201D}', '\u{2022}', '\u{2013}', '\u{2014}',
-        '\u{02DC}', '\u{2122}', '\u{0161}', '\u{203A}', '\u{0153}', '\u{009D}', '\u{017E}', '\u{0178}',
-    ];
-    let mut out = String::with_capacity(bytes.len());
-    for &b in bytes {
-        let ch = if b < 0x80 || b >= 0xa0 {
-            b as char
-        } else {
-            CP1252_80_9F[(b - 0x80) as usize]
-        };
-        out.push(ch);
-    }
-    Cow::Owned(out)
-}
 
 #[derive(Clone)]
 struct PendingUploadPrompt {
@@ -385,13 +368,49 @@ fn read_frame<R: Read>(reader: &mut R, has_sequence: bool, key: Option<u32>) -> 
     Ok(Frame { sequence, kind, data })
 }
 
+/// Write a framed, RUNSUB-encrypted native BYOND message directly into `buf`
+/// with zero per-frame intermediate `Vec<u8>` heap allocation.
+fn write_plain_encrypted_into(buf: &mut Vec<u8>, kind: u16, data: &[u8], key: u32) -> io::Result<()> {
+    let enc_len = data
+        .len()
+        .checked_add(1)
+        .ok_or_else(|| invalid("native BYOND frame is too large"))?;
+    if let Ok(len) = u16::try_from(enc_len) {
+        buf.reserve(4 + enc_len);
+        buf.extend_from_slice(&kind.to_be_bytes());
+        buf.extend_from_slice(&len.to_be_bytes());
+    } else {
+        let len = u32::try_from(enc_len)
+            .map_err(|_| invalid("native BYOND frame is too large"))?;
+        buf.reserve(10 + enc_len);
+        buf.extend_from_slice(&[0, 0xa0, 0, 6]);
+        buf.extend_from_slice(&kind.to_be_bytes());
+        buf.extend_from_slice(&len.to_be_bytes());
+    }
+    runsub_encrypt_into(buf, data, key);
+    Ok(())
+}
+
 fn write_frame<W: Write>(writer: &mut W, kind: u16, data: &[u8], key: u32) -> io::Result<()> {
     let encrypted = runsub_encrypt(data, key);
     write_plain(writer, kind, &encrypted)
 }
 
+fn flush_batch_buf<W: Write>(writer: &mut W, buf: &mut Vec<u8>) -> io::Result<()> {
+    if buf.is_empty() {
+        return Ok(());
+    }
+    let write_res = writer.write_all(buf).and_then(|()| writer.flush());
+    buf.clear();
+    if buf.capacity() > MAX_RETAINED_BATCH_BUF {
+        *buf = Vec::new();
+    }
+    write_res
+}
+
 /// Coalesce an ordered batch of native frames into a reusable buffer and submit
 /// them in one write/flush pass instead of per-frame syscalls on `TCP_NODELAY`.
+#[cfg(test)]
 fn write_native_batch<W: Write>(
     writer: &mut W,
     frames: &[(u16, Vec<u8>)],
@@ -410,14 +429,9 @@ fn write_native_batch<W: Write>(
         buf.reserve(total - buf.len());
     }
     for (kind, body) in frames {
-        write_frame(buf, *kind, body, key)?;
+        write_plain_encrypted_into(buf, *kind, body, key)?;
     }
-    let write_res = writer.write_all(buf).and_then(|()| writer.flush());
-    buf.clear();
-    if buf.capacity() > MAX_RETAINED_BATCH_BUF {
-        *buf = Vec::new();
-    }
-    write_res
+    flush_batch_buf(writer, buf)
 }
 
 fn write_plain<W: Write>(writer: &mut W, kind: u16, data: &[u8]) -> io::Result<()> {
@@ -545,15 +559,31 @@ fn send_initial<W: Write>(
     caps: ClientCapabilities,
     package_url: &str,
 ) -> io::Result<()> {
-    write_frame(writer, T_CLIENT_SETTINGS, &client_settings(resources.len(), 0, caps, package_url), key)?;
+    let mut buf = Vec::new();
+    write_plain_encrypted_into(
+        &mut buf,
+        T_CLIENT_SETTINGS,
+        &client_settings(resources.len(), 0, caps, package_url),
+        key,
+    )?;
     let mut name = Vec::new();
     name.extend_from_slice(&u32::MAX.to_le_bytes());
     push_string(&mut name, "");
     name.extend_from_slice(&0u16.to_le_bytes());
-    write_frame(writer, 239, &name, key)?;
-    write_frame(writer, 14, &resources.announcement(), key)?;
-    write_frame(writer, 106, &[4, 0, 0, 0, 0, 0, 0, 0], key)?; // empty default stat panel
-    write_frame(writer, 205, &[], key)
+    write_plain_encrypted_into(&mut buf, 239, &name, key)?;
+    // Fragment 0x000e into chunks of at most 6,400 slots (32,000 bytes), matching
+    // stock DreamDaemon 516.1689 so worlds with >13,107 resources never exceed u16::MAX.
+    let announcement = resources.announcement();
+    if announcement.is_empty() {
+        write_plain_encrypted_into(&mut buf, 14, &[], key)?;
+    } else {
+        for chunk in announcement.chunks(MAX_RESOURCE_ANNOUNCE_BYTES) {
+            write_plain_encrypted_into(&mut buf, 14, chunk, key)?;
+        }
+    }
+    write_plain_encrypted_into(&mut buf, 106, &[4, 0, 0, 0, 0, 0, 0, 0], key)?; // empty default stat panel
+    write_plain_encrypted_into(&mut buf, 205, &[], key)?;
+    writer.write_all(&buf)
 }
 
 /// How DreamSeeker lays out the map and orders what stands on it.
@@ -856,9 +886,18 @@ fn map_mouse_event(data: &[u8]) -> Option<serde_json::Value> {
             let params_arg = read_wire_arg(&mut rest, 512)?;
             if !rest.is_empty() { return None; }
             if sub == 8 && ctrl_arg["kind"] == "null" { return Some(serde_json::json!({"t": "native_mouse_left"})); }
-            let control = ctrl_arg.get("v").and_then(|v| v.as_str())?;
-            if control.is_empty() { return None; }
-            let tail = params_arg.get("v").and_then(|v| v.as_str())?;
+            let control = if sub == 5 && ctrl_arg["kind"] == "null" {
+                serde_json::Value::Null
+            } else {
+                let c = ctrl_arg.get("v").and_then(|v| v.as_str())?;
+                if c.is_empty() { return None; }
+                serde_json::Value::String(c.to_owned())
+            };
+            let tail = if sub == 5 && params_arg["kind"] == "null" {
+                ""
+            } else {
+                params_arg.get("v").and_then(|v| v.as_str())?
+            };
             let t = match sub {
                 3 => "native_click",
                 4 => "native_dblclick",
@@ -941,8 +980,18 @@ pub(crate) fn client_input(kind: u16, data: &[u8]) -> Option<serde_json::Value> 
         (crate::byond_client::CLIENT_CMD, data) => verb_invocation(data).or_else(|| map_mouse_event(data)),
         (45 | 57 | LIST_NAMES | 124, data) => argument_question(kind, data),
         (58, data) => command_line(data),
+        (crate::byond_media::STAT_TAB, data) => {
+            let (_tab_idx, mode, name) = crate::byond_media::decode_stat_tab(data)?;
+            Some(serde_json::json!({"t": "statpanel", "name": name, "mode": mode}))
+        }
         _ => crate::byond_ui::decode_reply(kind, data),
     }
+}
+
+fn topic_input(data: &[u8]) -> serde_json::Value {
+    let bytes = data.split(|&b| b == 0).next().unwrap_or(&[]);
+    let href = decode_byond_text(bytes);
+    serde_json::json!({ "t": "topic", "href": href })
 }
 
 fn command_line(data: &[u8]) -> Option<serde_json::Value> {
@@ -1013,11 +1062,143 @@ fn translate_output(writer: &mut TcpStream, raw: &str, key: u32, offers: &Mutex<
             Ok(false)
         }
         JsonOutputAction::Ignore => Ok(true),
+        JsonOutputAction::Frame(crate::byond_ui::WORLD_REBOOT, body) => {
+            write_frame(writer, crate::byond_ui::WORLD_REBOOT, &body, key)?;
+            Ok(false)
+        }
         JsonOutputAction::Frame(kind, body) => {
             write_frame(writer, kind, &body, key)?;
             Ok(true)
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn enqueue_outbound_payload(
+    payload: crate::net::WsPayload,
+    key: u32,
+    lists: &Mutex<ListOffers>,
+    uploads: Option<&Mutex<NativeUploads>>,
+    browser_resources: &mut browser_resource::Session,
+    interface_ready: &mut bool,
+    pre_ready_ui: &mut Vec<(u16, Vec<u8>)>,
+    batch_buf: &mut Vec<u8>,
+) -> io::Result<bool> {
+    match payload {
+        crate::net::WsPayload::Json(raw) => {
+            match encode_json_output(&raw, lists, uploads) {
+                JsonOutputAction::Close => {
+                    for (kind, body) in pre_ready_ui.drain(..) {
+                        write_plain_encrypted_into(batch_buf, kind, &body, key)?;
+                    }
+                    write_plain_encrypted_into(batch_buf, QUIT, &0u16.to_le_bytes(), key)?;
+                    return Ok(false);
+                }
+                JsonOutputAction::Ignore => {}
+                JsonOutputAction::Frame(crate::byond_ui::WORLD_REBOOT, body) => {
+                    // Emit WORLD_REBOOT (0x001e) and close socket cleanly without QUIT(0)
+                    // so DreamSeeker auto-reconnects to the new round.
+                    write_plain_encrypted_into(batch_buf, crate::byond_ui::WORLD_REBOOT, &body, key)?;
+                    return Ok(false);
+                }
+                JsonOutputAction::Frame(kind, body) => {
+                    if !*interface_ready && is_pre_ready_deferrable_ui(kind) {
+                        if pre_ready_ui.len() < MAX_PRE_VIEW_UI_FRAMES {
+                            pre_ready_ui.push((kind, body));
+                        } else {
+                            // Preserve strict FIFO ordering if the pre-ready cap is hit.
+                            for (ui_kind, ui_body) in pre_ready_ui.drain(..) {
+                                write_plain_encrypted_into(batch_buf, ui_kind, &ui_body, key)?;
+                            }
+                            write_plain_encrypted_into(batch_buf, kind, &body, key)?;
+                        }
+                    } else {
+                        write_plain_encrypted_into(batch_buf, kind, &body, key)?;
+                    }
+                }
+            }
+        }
+        crate::net::WsPayload::BrowserResource(browser_resource::Event::InterfaceReady) => {
+            if !*interface_ready {
+                *interface_ready = true;
+                for (kind, body) in pre_ready_ui.drain(..) {
+                    write_plain_encrypted_into(batch_buf, kind, &body, key)?;
+                }
+                pre_ready_ui.shrink_to_fit();
+            }
+        }
+        crate::net::WsPayload::BrowserResource(event) => {
+            for (kind, body) in browser_resources.handle(event)? {
+                write_plain_encrypted_into(batch_buf, kind, &body, key)?;
+            }
+        }
+        // Body bytes were produced by the VM's native encoder; framing,
+        // sequence-less s2c layout and RUNSUB live here.
+        crate::net::WsPayload::Native(kind, body) => {
+            write_plain_encrypted_into(batch_buf, kind, &body, key)?;
+        }
+        crate::net::WsPayload::NativeBatch(frames) => {
+            for (kind, body) in &frames {
+                write_plain_encrypted_into(batch_buf, *kind, body, key)?;
+            }
+        }
+    }
+    Ok(true)
+}
+
+fn run_outbound_loop<W: Write>(
+    writer: &mut W,
+    key: u32,
+    lists: &Mutex<ListOffers>,
+    uploads: Option<&Mutex<NativeUploads>>,
+    browser_resources: &mut browser_resource::Session,
+    mut recv_next: impl FnMut() -> Option<crate::net::WsPayload>,
+    mut try_recv_next: impl FnMut() -> Option<crate::net::WsPayload>,
+) -> io::Result<()> {
+    let mut batch_buf = Vec::new();
+    // DreamSeeker 516.1689 silently drops WINSET macro creations (`parent=...`)
+    // that arrive before it completes skin instantiation and sends C->S kind=25.
+    // Buffer pre-ready WINSET/WINGET/WINCLONE frames and flush them right after
+    // handling C->S kind=25.
+    let mut interface_ready = false;
+    let mut pre_ready_ui: Vec<(u16, Vec<u8>)> = Vec::new();
+    while let Some(first) = recv_next() {
+        let mut keep_open = enqueue_outbound_payload(
+            first,
+            key,
+            lists,
+            uploads,
+            browser_resources,
+            &mut interface_ready,
+            &mut pre_ready_ui,
+            &mut batch_buf,
+        )?;
+        let mut drained = 1usize;
+        while keep_open
+            && drained < MAX_COALESCED_MESSAGES
+            && batch_buf.len() < MAX_COALESCED_BYTES
+        {
+            let Some(next) = try_recv_next() else {
+                break;
+            };
+            drained += 1;
+            keep_open = enqueue_outbound_payload(
+                next,
+                key,
+                lists,
+                uploads,
+                browser_resources,
+                &mut interface_ready,
+                &mut pre_ready_ui,
+                &mut batch_buf,
+            )?;
+        }
+        flush_batch_buf(writer, &mut batch_buf)?;
+        if !keep_open {
+            break;
+        }
+    }
+    Ok(())
 }
 
 fn write_login_denial(stream: &mut impl Write, message: &str, key: u32) -> io::Result<()> {
@@ -1283,8 +1464,8 @@ fn wait_for_ready<S: Read + Write>(
     resources: &Resources,
 ) -> io::Result<Option<usize>> {
     let mut transfer = None;
-    let mut transfer_started = false;
-    let mut requested_slots = 0;
+    let mut transfer_count = 0usize;
+    let mut requested_slots = 0usize;
     let mut unknown_frames = 0usize;
     loop {
         let packet = read_frame(stream, true, Some(key)).map_err(|e| phase_err("resources", e))?;
@@ -1296,11 +1477,14 @@ fn wait_for_ready<S: Read + Write>(
         }
         *expected = next_sequence(*expected);
         match packet.kind {
-            60 if !transfer_started => {
+            60 if transfer.is_none() => {
+                if transfer_count >= MAX_PRE_READY_TRANSFERS {
+                    return Err(invalid("resources: too many pre-READY resource transfers"));
+                }
                 let batch = resources.transfer(&packet.data)?;
-                requested_slots = packet.data.len() / 4;
+                requested_slots = requested_slots.saturating_add(packet.data.len() / 4);
                 write_frame(stream, 159, &batch.offer(), key).map_err(|e| phase_err("resources", e))?;
-                transfer_started = true;
+                transfer_count += 1;
                 if !batch.is_finished() {
                     transfer = Some(batch);
                 }
@@ -1443,7 +1627,7 @@ fn native_session(mut stream: TcpStream, handshake: crate::net::admission::Hands
     let out = WsOut::with_native_catalog(out_tx, catalog);
     stream.set_read_timeout(None)?;
     stream.set_write_timeout(Some(POST_READY_WRITE_TIMEOUT))?;
-    let mut disconnect_reader = stream.try_clone()?;
+    let mut disconnect_reader = io::BufReader::with_capacity(INBOUND_READ_BUF_CAPACITY, stream.try_clone()?);
     let input_events = events.clone();
     let input_socket = stream.try_clone()?;
     if link_only {
@@ -1552,9 +1736,7 @@ fn native_session(mut stream: TcpStream, handshake: crate::net::admission::Hands
                     }
                 }
                 Ok(packet) if packet.kind == 129 => {
-                    let bytes = packet.data.split(|&b| b == 0).next().unwrap_or(&[]);
-                    let href = String::from_utf8_lossy(bytes);
-                    let text = serde_json::json!({ "t": "topic", "href": href }).to_string();
+                    let text = topic_input(&packet.data).to_string();
                     if input_events.send(NetEvent::Input { conn, text }).is_err() { break; }
                 }
                 Ok(packet) => {
@@ -1592,70 +1774,15 @@ fn native_session(mut stream: TcpStream, handshake: crate::net::admission::Hands
         let _ = input_events.send(NetEvent::Disconnect { conn });
         let _ = input_socket.shutdown(Shutdown::Both);
     });
-    let result = (|| {
-        let mut batch_buf = Vec::new();
-        // DreamSeeker 516.1689 silently drops WINSET macro creations (`parent=...`)
-        // that arrive before it completes skin instantiation and sends C->S kind=25.
-        // Buffer pre-ready WINSET/WINGET/WINCLONE frames and flush them right after
-        // handling C->S kind=25.
-        let mut interface_ready = false;
-        let mut pre_ready_ui: Vec<(u16, Vec<u8>)> = Vec::new();
-        while let Ok(item) = out_rx.recv() {
-            match item.payload {
-                crate::net::WsPayload::Json(raw) => {
-                    match encode_json_output(&raw, &lists, Some(&uploads)) {
-                        JsonOutputAction::Close => {
-                            if !pre_ready_ui.is_empty() {
-                                write_native_batch(&mut stream, &pre_ready_ui, key, &mut batch_buf)?;
-                                pre_ready_ui.clear();
-                            }
-                            write_frame(&mut stream, QUIT, &0u16.to_le_bytes(), key)?;
-                            break;
-                        }
-                        JsonOutputAction::Ignore => {}
-                        JsonOutputAction::Frame(kind, body) => {
-                            if !interface_ready && is_pre_ready_deferrable_ui(kind) {
-                                if pre_ready_ui.len() < MAX_PRE_VIEW_UI_FRAMES {
-                                    pre_ready_ui.push((kind, body));
-                                } else {
-                                    // Preserve strict FIFO ordering if the pre-ready cap is hit.
-                                    write_native_batch(&mut stream, &pre_ready_ui, key, &mut batch_buf)?;
-                                    pre_ready_ui.clear();
-                                    write_frame(&mut stream, kind, &body, key)?;
-                                }
-                            } else {
-                                write_frame(&mut stream, kind, &body, key)?;
-                            }
-                        }
-                    }
-                }
-                crate::net::WsPayload::BrowserResource(browser_resource::Event::InterfaceReady) => {
-                    if !interface_ready {
-                        interface_ready = true;
-                        if !pre_ready_ui.is_empty() {
-                            write_native_batch(&mut stream, &pre_ready_ui, key, &mut batch_buf)?;
-                            pre_ready_ui.clear();
-                            pre_ready_ui.shrink_to_fit();
-                        }
-                    }
-                }
-                crate::net::WsPayload::BrowserResource(event) => {
-                    for (kind, body) in browser_resources.handle(event)? {
-                        write_frame(&mut stream, kind, &body, key)?;
-                    }
-                }
-                // Body bytes were produced by the VM's native encoder; framing,
-                // sequence-less s2c layout and RUNSUB live here.
-                crate::net::WsPayload::Native(kind, body) => {
-                    write_frame(&mut stream, kind, &body, key)?;
-                }
-                crate::net::WsPayload::NativeBatch(frames) => {
-                    write_native_batch(&mut stream, &frames, key, &mut batch_buf)?;
-                }
-            }
-        }
-        Ok(())
-    })();
+    let result = run_outbound_loop(
+        &mut stream,
+        key,
+        &lists,
+        Some(&uploads),
+        &mut browser_resources,
+        || out_rx.recv().ok().map(|item| item.payload),
+        || out_rx.try_recv().ok().map(|item| item.payload),
+    );
     // The cloned reader owns the disconnect event. Wake it even when a
     // write fails or times out while the peer still holds its end open.
     let _ = stream.shutdown(Shutdown::Both);
@@ -3357,5 +3484,323 @@ var/entered = 0
             small_limit.handle_offer(&make_offer(sample_hash, u32::MAX, 2, 32, 0, "too_big.bin")),
             UploadOfferAction::Deny { .. }
         ));
+    }
+
+    #[test]
+    fn wait_for_ready_handles_multi_batch_0x003c_preload_and_transfer_cap() {
+        let key = 0x5151_a2a2u32;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("font.ttf"), b"\0\x01\0\0font-bytes").unwrap();
+        std::fs::write(
+            dir.path().join("equipment.dmi"),
+            include_bytes!("../../tests/native/equipment.dmi"),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("beep.wav"),
+            include_bytes!("../../tests/native/protocol-probe/beep.wav"),
+        )
+        .unwrap();
+        let resources = Arc::new(
+            Resources::load(
+                dir.path(),
+                vec!["font.ttf".into(), "equipment.dmi".into(), "beep.wav".into()],
+                &dir.path().join("test.rsc"),
+                false,
+            )
+            .unwrap(),
+        );
+        assert_eq!(resources.len(), 3);
+        let font_slot = resources.slot("font.ttf").unwrap();
+        let icon_slot = resources.slot("equipment.dmi").unwrap();
+        let sound_slot = resources.slot("beep.wav").unwrap();
+
+        // (a) Sequential Batch 1 (fonts) then Batch 2 (icons+sounds) then READY succeeds
+        //     and accumulates total requested_slots = 1 + 2 = 3.
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            client.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let (mut server, _) = listener.accept().unwrap();
+            server.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let res_clone = Arc::clone(&resources);
+            let handle = thread::spawn(move || {
+                let mut expected = 1u16;
+                wait_for_ready(&mut server, key, &mut expected, &res_clone)
+            });
+
+            let mut seq = 1u16;
+            for batch in [vec![font_slot], vec![icon_slot, sound_slot]] {
+                let req: Vec<u8> = batch.iter().flat_map(|s| s.to_le_bytes()).collect();
+                client
+                    .write_all(&crate::byond_client::encode_client_frame(seq, 60, &req, key).unwrap())
+                    .unwrap();
+                seq = next_sequence(seq);
+                let offer = read_frame(&mut client, false, Some(key)).unwrap();
+                assert_eq!(offer.kind, 159);
+                let mut ack = offer.data[..8].to_vec();
+                ack.push(0);
+                ack.extend(1u32.to_le_bytes());
+                client
+                    .write_all(&crate::byond_client::encode_client_frame(seq, 159, &ack, key).unwrap())
+                    .unwrap();
+                seq = next_sequence(seq);
+                let chunk = read_frame(&mut client, false, Some(key)).unwrap();
+                assert_eq!(chunk.kind, 159);
+            }
+            client
+                .write_all(&crate::byond_client::encode_client_frame(seq, READY, &[], key).unwrap())
+                .unwrap();
+            client.flush().unwrap();
+            assert_eq!(handle.join().unwrap().unwrap(), Some(3));
+        }
+
+        // (b) Exceeding MAX_PRE_READY_TRANSFERS is rejected cleanly.
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            client.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let (mut server, _) = listener.accept().unwrap();
+            server.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let res_clone = Arc::clone(&resources);
+            let handle = thread::spawn(move || {
+                let mut expected = 1u16;
+                wait_for_ready(&mut server, key, &mut expected, &res_clone)
+            });
+
+            let mut seq = 1u16;
+            for _ in 0..MAX_PRE_READY_TRANSFERS {
+                client
+                    .write_all(
+                        &crate::byond_client::encode_client_frame(seq, 60, &font_slot.to_le_bytes(), key)
+                            .unwrap(),
+                    )
+                    .unwrap();
+                seq = next_sequence(seq);
+                let offer = read_frame(&mut client, false, Some(key)).unwrap();
+                let mut ack = offer.data[..8].to_vec();
+                ack.push(0);
+                ack.extend(1u32.to_le_bytes());
+                client
+                    .write_all(&crate::byond_client::encode_client_frame(seq, 159, &ack, key).unwrap())
+                    .unwrap();
+                seq = next_sequence(seq);
+                let _chunk = read_frame(&mut client, false, Some(key)).unwrap();
+            }
+            // One more 0x003c past MAX_PRE_READY_TRANSFERS must error.
+            let _ = client.write_all(
+                &crate::byond_client::encode_client_frame(seq, 60, &font_slot.to_le_bytes(), key)
+                    .unwrap(),
+            );
+            let _ = client.flush();
+            let err = handle.join().unwrap().unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+            assert!(err.to_string().contains("too many pre-READY resource transfers"), "{err}");
+        }
+    }
+
+    #[test]
+    fn send_initial_fragments_large_0x000e_announcement_into_32000_byte_chunks() {
+        let dir = tempfile::tempdir().unwrap();
+        let dmi = include_bytes!("../../tests/native/equipment.dmi");
+        std::fs::write(dir.path().join("first.dmi"), dmi).unwrap();
+        std::fs::write(dir.path().join("last.dmi"), dmi).unwrap();
+        let base = Resources::load(
+            dir.path(),
+            vec!["first.dmi".into(), "last.dmi".into()],
+            &dir.path().join("big.rsc"),
+            false,
+        )
+        .unwrap();
+        // 13,500 slots = 67,500 bytes (> u16::MAX), splitting into 32,000 + 32,000 + 3,500.
+        let mut names = vec!["placeholder.txt"; 13_500];
+        names[0] = "first.dmi";
+        names[13_499] = "last.dmi";
+        let resources = base.bind_vm_slots(names.into_iter());
+        assert_eq!(resources.len(), 13_500);
+        let expected_ann = resources.announcement();
+        assert_eq!(expected_ann.len(), 13_500 * 5);
+
+        let key = 0x8765_4321u32;
+        let mut wire = Vec::new();
+        send_initial(&mut wire, key, &resources, ClientCapabilities::default(), "").unwrap();
+
+        // Inspect raw frame headers to confirm NO 0x00a0 extended frames were needed for 0x000e.
+        let mut slice = wire.as_slice();
+        let mut ann_chunks = Vec::new();
+        let mut kinds = Vec::new();
+        while !slice.is_empty() {
+            let raw_kind = u16::from_be_bytes([slice[0], slice[1]]);
+            assert_ne!(raw_kind, 0x00a0, "fragmented 0x000e must never require extended header");
+            let frame = read_frame(&mut slice, false, Some(key)).unwrap();
+            kinds.push(frame.kind);
+            if frame.kind == 14 {
+                assert!(frame.data.len() <= MAX_RESOURCE_ANNOUNCE_BYTES);
+                assert_eq!(frame.data.len() % 5, 0);
+                ann_chunks.push(frame.data);
+            }
+        }
+        assert_eq!(kinds, vec![T_CLIENT_SETTINGS, 239, 14, 14, 14, 106, 205]);
+        assert_eq!(
+            ann_chunks.iter().map(Vec::len).collect::<Vec<_>>(),
+            vec![32_000, 32_000, 3_500]
+        );
+        let reassembled: Vec<u8> = ann_chunks.into_iter().flatten().collect();
+        assert_eq!(reassembled, expected_ann);
+    }
+
+    #[test]
+    fn write_plain_encrypted_into_matches_write_frame_across_sizes_and_keys() {
+        for key in [0u32, 0x1234_5678, 0x9234_5678, u32::MAX] {
+            for size in [0usize, 1, 17, 65_534, 65_535, 70_000] {
+                let data: Vec<u8> = (0..size).map(|i| ((i * 73 + 19) & 0xff) as u8).collect();
+                let mut via_write_frame = Vec::new();
+                write_frame(&mut via_write_frame, 38, &data, key).unwrap();
+
+                let mut via_in_place = Vec::new();
+                write_plain_encrypted_into(&mut via_in_place, 38, &data, key).unwrap();
+                assert_eq!(via_in_place, via_write_frame, "mismatch for key={key:#x} size={size}");
+            }
+        }
+    }
+
+    #[test]
+    fn mouse_up_null_control_stat_tab_and_cp1252_topic_decode_cleanly() {
+        // sub == 5 (native_mouse_up) with null target, null loc, null control (released outside map).
+        let mut up_outside = vec![5, 0, 255, 255, 0, 255, 255, 0, 0, 3];
+        up_outside.extend_from_slice(&[0, 0, 255, 255, 0, 0]); // loc = null
+        up_outside.extend_from_slice(&[0, 0, 255, 255, 0, 0]); // ctrl = null
+        up_outside.extend_from_slice(&[2, 0]); // params = ""
+        let parsed = map_mouse_event(&up_outside).expect("mouse_up with null control must not be dropped");
+        assert_eq!(parsed["t"], "native_mouse_up");
+        assert!(parsed["control"].is_null());
+
+        // C->S kind=107 (STAT_TAB) forwards statpanel with mode byte.
+        let mut tab_pkt = 2u16.to_le_bytes().to_vec();
+        tab_pkt.push(7);
+        tab_pkt.extend_from_slice(b"Inventory\0");
+        let stat_msg = client_input(crate::byond_media::STAT_TAB, &tab_pkt).unwrap();
+        assert_eq!(stat_msg, serde_json::json!({"t": "statpanel", "name": "Inventory", "mode": 7}));
+
+        // C->S kind=129 (Topic) uses CP1252-aware text decoding.
+        let topic = topic_input(&[b'?', b'm', b'=', 0x80, b' ', 0xe9, 0]);
+        assert_eq!(topic, serde_json::json!({"t": "topic", "href": "?m=€ é"}));
+    }
+
+    #[test]
+    fn outbound_loop_coalesces_mixed_payloads_and_closes_world_reboot_without_quit() {
+        use crate::net::WsPayload;
+
+        #[derive(Default)]
+        struct CountingWriter {
+            bytes: Vec<u8>,
+            writes: usize,
+            flushes: usize,
+        }
+        impl Write for CountingWriter {
+            fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+                self.writes += 1;
+                self.bytes.extend_from_slice(data);
+                Ok(data.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                self.flushes += 1;
+                Ok(())
+            }
+        }
+
+        let key = 0x4242_8888u32;
+
+        // 1. Mixed BrowserResource (14+254), Json, Native, NativeBatch all coalesce into ONE write + flush.
+        {
+            let (tx, rx) = channel();
+            for item in [
+                WsPayload::BrowserResource(browser_resource::Event::InterfaceReady),
+                WsPayload::BrowserResource(browser_resource::Event::Announced(vec![
+                    (14, vec![1, 2, 3, 4, 0]),
+                    (254, b"\x00\x00\x00\x00a.js\0".to_vec()),
+                ])),
+                WsPayload::Json(r#"{"t":"msg","text":"hi"}"#.into()),
+                WsPayload::Native(24, Vec::new()),
+                WsPayload::NativeBatch(vec![(38, vec![1, 2, 3]), (97, vec![4, 5])]),
+            ] {
+                tx.send(item).unwrap();
+            }
+            drop(tx);
+            let lists = Mutex::new(ListOffers::default());
+            let mut br = browser_resource::Session::default();
+            let mut writer = CountingWriter::default();
+            run_outbound_loop(
+                &mut writer,
+                key,
+                &lists,
+                None,
+                &mut br,
+                || rx.recv().ok(),
+                || rx.try_recv().ok(),
+            )
+            .unwrap();
+            assert_eq!(writer.writes, 1, "expected all ready payloads coalesced into 1 write_all");
+            assert_eq!(writer.flushes, 1);
+            let mut slice = writer.bytes.as_slice();
+            let mut kinds = Vec::new();
+            while !slice.is_empty() {
+                kinds.push(read_frame(&mut slice, false, Some(key)).unwrap().kind);
+            }
+            assert_eq!(kinds, vec![14, 254, crate::byond_ui::MSG, 24, 38, 97]);
+        }
+
+        // 2. WORLD_REBOOT emits 0x001e and stops cleanly WITHOUT QUIT(0), even if CLOSE is queued right after.
+        {
+            let (tx, rx) = channel();
+            tx.send(WsPayload::Json(r#"{"t":"reboot","warm":true,"previous_boot":1}"#.into())).unwrap();
+            tx.send(WsPayload::Json(CLOSE.to_owned())).unwrap();
+            drop(tx);
+            let lists = Mutex::new(ListOffers::default());
+            let mut br = browser_resource::Session::default();
+            let mut writer = CountingWriter::default();
+            run_outbound_loop(
+                &mut writer,
+                key,
+                &lists,
+                None,
+                &mut br,
+                || rx.recv().ok(),
+                || rx.try_recv().ok(),
+            )
+            .unwrap();
+            let mut slice = writer.bytes.as_slice();
+            let mut frames = Vec::new();
+            while !slice.is_empty() {
+                let f = read_frame(&mut slice, false, Some(key)).unwrap();
+                frames.push((f.kind, f.data));
+            }
+            assert_eq!(frames, vec![(crate::byond_ui::WORLD_REBOOT, Vec::new())]);
+        }
+
+        // 3. Plain CLOSE (without WORLD_REBOOT) still emits QUIT(0).
+        {
+            let (tx, rx) = channel();
+            tx.send(WsPayload::Json(CLOSE.to_owned())).unwrap();
+            drop(tx);
+            let lists = Mutex::new(ListOffers::default());
+            let mut br = browser_resource::Session::default();
+            let mut writer = CountingWriter::default();
+            run_outbound_loop(
+                &mut writer,
+                key,
+                &lists,
+                None,
+                &mut br,
+                || rx.recv().ok(),
+                || rx.try_recv().ok(),
+            )
+            .unwrap();
+            let mut slice = writer.bytes.as_slice();
+            let f = read_frame(&mut slice, false, Some(key)).unwrap();
+            assert_eq!(f.kind, QUIT);
+            assert_eq!(f.data, 0u16.to_le_bytes());
+            assert!(slice.is_empty());
+        }
     }
 }

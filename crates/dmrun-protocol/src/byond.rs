@@ -678,18 +678,28 @@ pub fn request_encrypted(address: &str, request: WorldExport, timeout: Duration)
     Ok(reply)
 }
 
+/// RUNSUB-encrypt `data` directly into `out`, appending `data.len() + 1` bytes
+/// (ciphertext plus trailing clear checksum) with zero intermediate allocation.
+/// The key is an unsigned u32: real 516 high-bit captures require a logical shift.
+pub fn runsub_encrypt_into(out: &mut Vec<u8>, data: &[u8], key: u32) {
+    out.reserve(data.len() + 1);
+    let start = out.len();
+    out.extend_from_slice(data);
+    let mut checksum = 0u8;
+    for byte in &mut out[start..] {
+        let plain = *byte;
+        let round = checksum.wrapping_add((key >> (checksum % 32)) as u8);
+        checksum = checksum.wrapping_add(plain);
+        *byte = plain.wrapping_add(round);
+    }
+    out.push(checksum);
+}
+
 /// RUNSUB encrypts a plaintext body and appends its clear checksum byte.
 /// The key is an unsigned u32: real 516 high-bit captures require a logical shift.
 pub fn runsub_encrypt(data: &[u8], key: u32) -> Vec<u8> {
     let mut out = Vec::with_capacity(data.len() + 1);
-    out.extend_from_slice(data);
-    let mut checksum = 0u8;
-    for i in 0..data.len() {
-        let round = checksum.wrapping_add((key >> (checksum % 32)) as u8);
-        checksum = checksum.wrapping_add(data[i]);
-        out[i] = out[i].wrapping_add(round);
-    }
-    out.push(checksum);
+    runsub_encrypt_into(&mut out, data, key);
     out
 }
 
@@ -757,6 +767,26 @@ mod tests {
             let last = damaged.len() - 1;
             damaged[last] ^= 1;
             assert!(runsub_decrypt(&damaged, key).is_err());
+        }
+    }
+
+    #[test]
+    fn runsub_encrypt_into_matches_runsub_encrypt_and_appends_in_place() {
+        let payloads: &[&[u8]] = &[
+            b"",
+            b"a",
+            b"native\0BYOND",
+            &[0x00, 0x7f, 0x80, 0xff, 0x55, 0xaa],
+        ];
+        for key in [0u32, 1, 0x1234_5678, 0x9234_5678, u32::MAX] {
+            for &payload in payloads {
+                let expected = runsub_encrypt(payload, key);
+                let mut buf = b"PREFIX".to_vec();
+                runsub_encrypt_into(&mut buf, payload, key);
+                assert_eq!(&buf[..6], b"PREFIX");
+                assert_eq!(&buf[6..], expected.as_slice());
+                assert_eq!(runsub_decrypt(&buf[6..], key).unwrap(), payload);
+            }
         }
     }
 

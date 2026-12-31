@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use serde_json::{json, Value};
 
 /// DreamDaemon 516.1689 requests a new world session on the existing connection.
@@ -19,9 +21,33 @@ pub const MEASURE_TEXT: u16 = 252;
 
 const CANCELLED: [u8; 5] = [0, 0xff, 0xff, 0, 0];
 
+/// Decode text coming from Windows DreamSeeker 516: fast-path valid UTF-8, and
+/// fall back to Windows-1252 single-byte decoding instead of lossy U+FFFD replacement.
+pub fn decode_byond_text(bytes: &[u8]) -> Cow<'_, str> {
+    if let Ok(s) = std::str::from_utf8(bytes) {
+        return Cow::Borrowed(s);
+    }
+    const CP1252_80_9F: [char; 32] = [
+        '\u{20AC}', '\u{0081}', '\u{201A}', '\u{0192}', '\u{201E}', '\u{2026}', '\u{2020}', '\u{2021}',
+        '\u{02C6}', '\u{2030}', '\u{0160}', '\u{2039}', '\u{0152}', '\u{008D}', '\u{017D}', '\u{008F}',
+        '\u{0090}', '\u{2018}', '\u{2019}', '\u{201C}', '\u{201D}', '\u{2022}', '\u{2013}', '\u{2014}',
+        '\u{02DC}', '\u{2122}', '\u{0161}', '\u{203A}', '\u{0153}', '\u{009D}', '\u{017E}', '\u{0178}',
+    ];
+    let mut out = String::with_capacity(bytes.len());
+    for &b in bytes {
+        let ch = if b < 0x80 || b >= 0xa0 {
+            b as char
+        } else {
+            CP1252_80_9F[(b - 0x80) as usize]
+        };
+        out.push(ch);
+    }
+    Cow::Owned(out)
+}
+
 fn string(bytes: &mut &[u8]) -> Option<String> {
     let end = bytes.iter().position(|&byte| byte == 0)?;
-    let text = String::from_utf8_lossy(&bytes[..end]).into_owned();
+    let text = decode_byond_text(&bytes[..end]).into_owned();
     *bytes = &bytes[end + 1..];
     Some(text)
 }
@@ -591,5 +617,39 @@ mod tests {
         assert_eq!(decode_display(SEND_PAGE, raw), Some(msg.clone()));
         assert_eq!(encode_display(&msg), Some((SEND_PAGE, raw.to_vec())));
         assert!(decode_display(SEND_PAGE, &raw[..raw.len() - 1]).is_none());
+    }
+
+    #[test]
+    fn decode_reply_decodes_cp1252_and_utf8_text() {
+        // CP1252 bytes: 0x80='€', 0x93='“', 0xe9='é', 0x94='”', 0x97='—'
+        let mut input_body = vec![2, 0x80, 0x93, b'c', b'a', b'f', 0xe9, 0x94, 0x97, 0];
+        input_body.extend_from_slice(&5u32.to_le_bytes());
+        assert_eq!(
+            decode_reply(INPUT, &input_body),
+            Some(json!({"t": "prompt_reply", "id": 5, "value": "€“café”—"}))
+        );
+
+        let mut alert_body = 9u32.to_le_bytes().to_vec();
+        alert_body.extend_from_slice(&[b'O', b'K', b' ', 0x80, 0]);
+        assert_eq!(
+            decode_reply(ALERT, &alert_body),
+            Some(json!({"t": "prompt_reply", "id": 9, "value": "OK €"}))
+        );
+
+        let mut winget_body = vec![b't', b'i', b't', b'l', b'e', b'=', 0xe9, 0xa7, 0];
+        winget_body.extend_from_slice(&12u32.to_le_bytes());
+        assert_eq!(
+            decode_reply(WINGET, &winget_body),
+            Some(json!({"t": "winget_reply", "id": 12, "values": {"native_result": "title=é§"}}))
+        );
+
+        // Valid UTF-8 continues to pass through untouched.
+        let mut utf8_body = vec![2];
+        utf8_body.extend_from_slice("天宫 café ☃\0".as_bytes());
+        utf8_body.extend_from_slice(&6u32.to_le_bytes());
+        assert_eq!(
+            decode_reply(INPUT, &utf8_body),
+            Some(json!({"t": "prompt_reply", "id": 6, "value": "天宫 café ☃"}))
+        );
     }
 }

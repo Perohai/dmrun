@@ -53,7 +53,7 @@ fn read_f32(data: &mut &[u8]) -> Option<f32> {
 
 fn read_cstr(data: &mut &[u8], max_len: usize) -> Option<String> {
     let end = data.iter().take(max_len + 1).position(|&b| b == 0)?;
-    let s = String::from_utf8_lossy(&data[..end]).into_owned();
+    let s = crate::byond_ui::decode_byond_text(&data[..end]).into_owned();
     *data = &data[end + 1..];
     Some(s)
 }
@@ -267,9 +267,18 @@ pub struct StatRow {
 }
 
 pub fn encode_statpanels(tabs: &[String], active_tab: u16, rows: &[StatRow]) -> Vec<u8> {
+    encode_statpanels_with_mode(tabs, active_tab, rows, 0x01)
+}
+
+pub fn encode_statpanels_with_mode(
+    tabs: &[String],
+    active_tab: u16,
+    rows: &[StatRow],
+    mode: u8,
+) -> Vec<u8> {
     let mut out = Vec::with_capacity(64);
     out.push(0x06); // tabs + active_tab full sync
-    out.push(0x01);
+    out.push(mode);
     out.extend_from_slice(&(tabs.len().min(u16::MAX as usize) as u16).to_le_bytes());
     for tab in tabs.iter().take(u16::MAX as usize) {
         push_str(&mut out, tab);
@@ -306,6 +315,15 @@ pub fn encode_statpanels(tabs: &[String], active_tab: u16, rows: &[StatRow]) -> 
     }
     out.extend_from_slice(&0u16.to_le_bytes()); // removed_count
     out
+}
+
+/// Decode a `C->S kind=107` (`STAT_TAB`) tab selection packet:
+/// `[tab_idx: u16 LE][mode: u8][tab_name\0]`.
+pub fn decode_stat_tab(mut body: &[u8]) -> Option<(u16, u8, String)> {
+    let tab_idx = read_u16(&mut body)?;
+    let mode = read_u8(&mut body)?;
+    let tab_name = read_cstr(&mut body, 512)?;
+    body.is_empty().then_some((tab_idx, mode, tab_name))
 }
 
 #[derive(Default, Debug)]
@@ -1217,5 +1235,44 @@ mod tests {
         assert_eq!(encode_load_resource(&decoded), wmulti);
         assert!(decode_load_resource(&[]).is_none());
         assert!(decode_load_resource(&[0; 7]).is_none());
+    }
+
+    #[test]
+    fn stat_tab_decode_and_mode_echo_round_trip() {
+        let mut st = StatPanelState::default();
+        let initial = encode_statpanels_with_mode(
+            &["Status".into(), "Gear".into()],
+            0,
+            &[StatRow { label: "HP".into(), value: StatValue::Number(100.0), index: 0 }],
+            1,
+        );
+        assert_eq!(st.apply(&initial, |_| None).unwrap()["active"], "Status");
+
+        let req = st.select_tab("Gear").unwrap();
+        let (tab_idx, mode, tab_name) = decode_stat_tab(&req).unwrap();
+        assert_eq!((tab_idx, mode, tab_name.as_str()), (1, 2, "Gear"));
+
+        // Stale mode=1 is rejected by StatPanelState once mode=2 was requested.
+        let stale = encode_statpanels(&["Status".into(), "Gear".into()], 1, &[]);
+        assert!(st.apply(&stale, |_| None).is_none());
+
+        // Echoing mode=2 is accepted and switches active tab.
+        let reply = encode_statpanels_with_mode(
+            &["Status".into(), "Gear".into()],
+            1,
+            &[StatRow { label: "Item".into(), value: StatValue::Text("Wrench".into()), index: 0 }],
+            mode,
+        );
+        let applied = st.apply(&reply, |_| None).unwrap();
+        assert_eq!(applied["active"], "Gear");
+        assert_eq!(applied["panels"][1]["lines"], json!([["Item", "Wrench"]]));
+
+        // CP1252 tab name decodes cleanly; truncated/trailing bytes are rejected.
+        assert_eq!(
+            decode_stat_tab(&[0, 0, 5, b'c', b'a', b'f', 0xe9, 0]),
+            Some((0, 5, "café".into()))
+        );
+        assert_eq!(decode_stat_tab(&[0, 0, 5, b'a']), None);
+        assert_eq!(decode_stat_tab(&[0, 0, 5, b'a', 0, 0xff]), None);
     }
 }

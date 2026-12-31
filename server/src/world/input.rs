@@ -16,9 +16,12 @@ impl Vm {
                 let wire = u32::try_from(spec["id"].as_u64()?).ok()?;
                 let id = self.clients.get(&client)?.native.as_ref()?.wire_object(wire)?;
                 if self.obj(id).is_none() { return None; }
-                let in_view = self.view_contains(client, id);
-                let on_screen = self.client_screen(client).contains(&id);
-                if !(id == mob || on_screen || (in_view && self.visible_to(mob, id))) {
+                // Check mob and HUD screen before `view_contains` so HUD hovers/clicks
+                // never trigger a full LOS `client_map()` scan or `client_screen()` alloc.
+                if !(id == mob
+                    || self.client_screen_contains(client, id)
+                    || (self.view_contains(client, id) && self.visible_to(mob, id)))
+                {
                     return None;
                 }
                 Some((Some(id), Value::Ref(id), None))
@@ -31,10 +34,23 @@ impl Vm {
                 seen.then_some((Some(id), Value::Ref(id), None))
             }
             "turf" => {
-                let (_, _, z) = self.coords(mob)?;
-                let x = i32::try_from(spec["x"].as_i64()?).ok()?;
-                let y = i32::try_from(spec["y"].as_i64()?).ok()?;
-                let &turf = self.grid.get(&(x, y, z))?;
+                let raw_x = spec["x"].as_i64()?;
+                let raw_y = spec["y"].as_i64()?;
+                let place = self
+                    .clients
+                    .get(&client)
+                    .and_then(|c| c.native.as_ref())
+                    .and_then(|native| native.turf_place(raw_x, raw_y))
+                    .or_else(|| {
+                        let eye = self
+                            .obj(client)
+                            .and_then(|c| c.vars.get_sym(sym::EYE))
+                            .and_then(Value::as_ref)
+                            .unwrap_or(mob);
+                        let (_, _, z) = self.coords(eye).or_else(|| self.coords(mob))?;
+                        Some((i32::try_from(raw_x).ok()?, i32::try_from(raw_y).ok()?, z))
+                    })?;
+                let &turf = self.grid.get(&place)?;
                 let in_view = self.view_contains(client, turf);
                 if !in_view || !self.visible_to(mob, turf) {
                     return None;
@@ -58,7 +74,7 @@ impl Vm {
         spec: &serde_json::Value,
     ) -> Option<(Option<ObjId>, Value, Option<String>)> {
         let is_hud = target_id.is_some_and(|oid| {
-            self.client_screen(client).contains(&oid)
+            self.client_screen_contains(client, oid)
                 && self.obj(oid).is_some_and(|o| o.loc.is_none())
         });
         if is_hud && spec["kind"].as_str() != Some("text") {
@@ -93,9 +109,27 @@ impl Vm {
         let id = match spec["kind"].as_str() {
             Some("ref") => spec["id"].as_u64().and_then(|n| u32::try_from(n).ok())
                 .and_then(|wire| self.clients.get(&client)?.native.as_ref()?.wire_object(wire)),
-            Some("turf") => self.coords(mob).and_then(|(_, _, z)| {
-                self.grid.get(&(spec["x"].as_i64()? as i32, spec["y"].as_i64()? as i32, z)).copied()
-            }),
+            Some("turf") => {
+                let raw_x = spec["x"].as_i64();
+                let raw_y = spec["y"].as_i64();
+                raw_x.zip(raw_y).and_then(|(x, y)| {
+                    let place = self
+                        .clients
+                        .get(&client)
+                        .and_then(|c| c.native.as_ref())
+                        .and_then(|n| n.turf_place(x, y))
+                        .or_else(|| {
+                            let eye = self
+                                .obj(client)
+                                .and_then(|c| c.vars.get_sym(sym::EYE))
+                                .and_then(Value::as_ref)
+                                .unwrap_or(mob);
+                            let (_, _, z) = self.coords(eye).or_else(|| self.coords(mob))?;
+                            Some((i32::try_from(x).ok()?, i32::try_from(y).ok()?, z))
+                        })?;
+                    self.grid.get(&place).copied()
+                })
+            }
             _ => None,
         };
         let what = match id.and_then(|id| Some((id, self.obj(id)?))) {
@@ -957,8 +991,19 @@ impl Vm {
                     let refused = if target.is_none() { Some("target") } else if location.is_none() { Some("loc") } else { None };
                     eprintln!("[native-click] {}", self.describe_native_click(client, mob, msg, refused));
                 }
-                let (Some((obj_opt, object, _)), Some((_, location, _))) = (target, location) else { return false };
-                let Some(control) = msg["control"].as_str() else { return false };
+                let (obj_opt, object, location) = match (target, location) {
+                    (Some((obj_opt, object, _)), Some((_, location, _))) => (obj_opt, object, location),
+                    // Mirror browser `mouse_up`: still invoke `client.MouseUp()` with `(null, null)`
+                    // if the target died, left view, or the button was released outside the map,
+                    // so full-auto weapons and hold actions never get stuck.
+                    _ if kind == "native_mouse_up" => (None, Value::Null, Value::Null),
+                    _ => return false,
+                };
+                let control = match msg["control"].as_str() {
+                    Some(c) => c,
+                    None if kind == "native_mouse_up" => "",
+                    None => return false,
+                };
                 let params = Self::resolve_native_params(msg);
                 let proc_name = match kind {
                     "native_click" => "Click",
@@ -1084,9 +1129,14 @@ impl Vm {
             Some(kind @ ("native_mouse_drag" | "native_mouse_drop")) => {
                 if self.clients.get(&client).is_none_or(|c| c.native.is_none()) { return false; }
                 let Some((src_opt, src, _)) = self.resolve_native_pointed(client, mob, &msg["src"]) else { return false };
-                let Some((over_opt, over, _)) = self.resolve_native_pointed(client, mob, &msg["over"]) else { return false };
                 let Some((_, src_loc, _)) = self.resolve_native_mouse_loc(client, mob, src_opt, &msg["src_loc"]) else { return false };
-                let Some((_, over_loc, _)) = self.resolve_native_mouse_loc(client, mob, over_opt, &msg["over_loc"]) else { return false };
+                let over_res = self.resolve_native_pointed(client, mob, &msg["over"]);
+                let over_loc_res = over_res.as_ref().and_then(|(id, ..)| self.resolve_native_mouse_loc(client, mob, *id, &msg["over_loc"]));
+                let (over_opt, over, over_loc) = match (over_res, over_loc_res) {
+                    (Some((over_opt, over, _)), Some((_, over_loc, _))) => (over_opt, over, over_loc),
+                    _ if kind == "native_mouse_drop" => (None, Value::Null, Value::Null),
+                    _ => return false,
+                };
                 let src_ctrl = msg["src_control"].as_str().map(Value::str).unwrap_or(Value::Null);
                 let over_ctrl = msg["over_control"].as_str().map(Value::str).unwrap_or(Value::Null);
                 let params = Self::resolve_native_params(msg);
@@ -1242,11 +1292,21 @@ impl Vm {
             // A legacy info panel tab picked: client.statpanel.
             Some("statpanel") => {
                 let mut name: String = msg["name"].as_str().unwrap_or("").chars().take(64).collect();
-                let tabs = self.clients.get(&client).map_or(&[][..], |c| c.stat_tabs.as_slice());
-                if tabs.iter().any(String::is_empty) && name == Self::bare_panel_label(tabs.iter()) {
-                    name.clear();
+                let is_native = self.clients.get(&client).is_some_and(|c| c.native.is_some());
+                if is_native {
+                    if let Some(mode) = msg["mode"].as_u64().and_then(|m| u8::try_from(m).ok()) {
+                        self.set_native_stat_mode(client, mode);
+                    }
+                } else {
+                    let tabs = self.clients.get(&client).map_or(&[][..], |c| c.stat_tabs.as_slice());
+                    if tabs.iter().any(String::is_empty) && name == Self::bare_panel_label(tabs.iter()) {
+                        name.clear();
+                    }
                 }
                 self.select_stat_panel(client, &name);
+                if is_native && self.stat_defined() {
+                    self.refresh_stat(client);
+                }
                 return false;
             }
             // Clicking an object listed in an info panel: client.Click(object).
@@ -4483,6 +4543,168 @@ world/var/pre_wg = "unset"
         let eot = drain_views(&rx);
         assert_eq!(eot.len(), 1, "end-of-tick must deliver the second move from the same tick");
         assert_eq!((eot[0]["cx"].as_i64(), eot[0]["cy"].as_i64()), (Some(8), Some(7)));
+    }
+
+    #[test]
+    fn native_mouse_up_and_drop_fallback_on_missing_target_and_hud_hover_and_remote_z_turf() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("equipment.dmi"),
+            include_bytes!("../../../tests/native/equipment.dmi"),
+        )
+        .unwrap();
+        let dme = dir.path().join("native_mouse.dme");
+        std::fs::write(&dme, r#"
+/world
+    maxx = 10
+    maxy = 10
+    maxz = 2
+    view = 4
+/turf/floor
+    name = "floor"
+    icon = 'equipment.dmi'
+/obj/target
+    name = "target"
+    icon = 'equipment.dmi'
+/obj/hud_btn
+    name = "hud_btn"
+    icon = 'equipment.dmi'
+    screen_loc = "1,1"
+/obj/camera
+    name = "cam"
+    icon = 'equipment.dmi'
+/mob/Login()
+    ..()
+    loc = locate(3, 3, 1)
+/client
+    var/list/events = list()
+    MouseUp(object, location, control, params)
+        events += "up:[isnull(object) ? "null" : object.name]:[isnull(location) ? "null" : location.name]:[control]"
+    MouseDrop(src_object, over_object, src_location, over_location, src_control, over_control, params)
+        events += "drop:[isnull(src_object) ? "null" : src_object.name]:[isnull(over_object) ? "null" : over_object.name]:[isnull(over_location) ? "null" : over_location.name]"
+"#).unwrap();
+        let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+        let mut vm = Vm::new(ctx, tree, dir.path().into(), Default::default());
+        let resources = crate::byond_resources::Resources::load(
+            dir.path(),
+            vec!["equipment.dmi".into()],
+            &dir.path().join("native_mouse.rsc"),
+            false,
+        )
+        .unwrap();
+        vm.ext.native_resources = Some(std::sync::Arc::new(resources));
+        vm.boot(&[]).unwrap();
+
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let client = vm.connect(
+            &Login {
+                key: "NativeMouse".into(),
+                locale: "en".into(),
+                token: String::new(),
+                cid: "nm1".into(),
+                address: "127.0.0.1".into(),
+                view_delta: false,
+            },
+            crate::net::WsOut::from_native_channel(tx),
+        );
+        let mob = vm.client_mob(client).unwrap();
+        let t_ty = vm.find_type("/obj/target").unwrap();
+        let src_obj = vm.instantiate(t_ty).unwrap();
+        let gone_obj = vm.instantiate(t_ty).unwrap();
+        let turf_1 = *vm.grid.get(&(3, 3, 1)).unwrap();
+        vm.relocate(src_obj, Some(turf_1));
+        vm.relocate(gone_obj, Some(turf_1));
+
+        // Add a HUD button to client.screen with loc = null.
+        let hud_ty = vm.find_type("/obj/hud_btn").unwrap();
+        let hud_btn = vm.instantiate(hud_ty).unwrap();
+        if let Ok(Value::List(screen)) = vm.get_var_sym(&Value::Ref(client), sym::SCREEN) {
+            screen.borrow_mut().items.push(Value::Ref(hud_btn));
+        }
+
+        // Render initial native view so wire IDs are allocated.
+        vm.tick_start = std::time::Instant::now();
+        vm.tick();
+        let src_wire = vm.clients[&client].native.as_ref().unwrap().wire_id(src_obj).unwrap();
+        let gone_wire = vm.clients[&client].native.as_ref().unwrap().wire_id(gone_obj).unwrap();
+        let hud_wire = vm.clients[&client].native.as_ref().unwrap().wire_id(hud_btn).unwrap();
+
+        // 1. HUD hover resolves via `client_screen_contains` even when `native.reach` is cleared
+        //    (proving `view_contains` is bypassed on HUD elements).
+        vm.clients.get_mut(&client).unwrap().native.as_mut().unwrap().forget_reach();
+        assert!(!vm.view_contains(client, hud_btn));
+        let hud_res = vm.resolve_native_ref(client, mob, &json!({"kind": "ref", "id": hud_wire}));
+        assert_eq!(hud_res.map(|(id, ..)| id), Some(Some(hud_btn)));
+
+        // 2. Delete `gone_obj` before MouseUp and MouseDrop arrive -> both still invoke DM procs with null fallback!
+        vm.delete(gone_obj).unwrap();
+        vm.handle_input(
+            client,
+            &json!({
+                "t": "native_mouse_up",
+                "target": {"kind": "ref", "id": gone_wire},
+                "loc": {"kind": "turf", "x": 3, "y": 3},
+                "control": "mapwindow.map",
+                "raw_params": "left=1;button=left",
+            })
+            .to_string(),
+        );
+        // Also test MouseUp released outside map control (`control: null`).
+        vm.handle_input(
+            client,
+            &json!({
+                "t": "native_mouse_up",
+                "target": {"kind": "null"},
+                "loc": {"kind": "null"},
+                "control": null,
+                "raw_params": "",
+            })
+            .to_string(),
+        );
+        // MouseDrop where `over` target was deleted falls back to `(null, null)`.
+        vm.handle_input(
+            client,
+            &json!({
+                "t": "native_mouse_drop",
+                "src": {"kind": "ref", "id": src_wire},
+                "over": {"kind": "ref", "id": gone_wire},
+                "src_loc": {"kind": "turf", "x": 3, "y": 3},
+                "over_loc": {"kind": "ref", "id": gone_wire},
+                "src_control": "mapwindow.map",
+                "over_control": "mapwindow.map",
+                "raw_params": "left=1;button=left",
+            })
+            .to_string(),
+        );
+        let events = match vm.get_var(&Value::Ref(client), "events").unwrap() {
+            Value::List(l) => l.borrow().items.iter().map(|v| vm.flat(v).to_string()).collect::<Vec<_>>(),
+            other => panic!("expected list, got {other:?}"),
+        };
+        assert_eq!(
+            events,
+            vec![
+                "up:null:null:mapwindow.map",
+                "up:null:null:",
+                "drop:target:null:null",
+            ]
+        );
+
+        // 3. Remote-Z turf resolution: mob stays on z=1 while client.eye moves to camera on z=2!
+        let cam_ty = vm.find_type("/obj/camera").unwrap();
+        let cam = vm.instantiate(cam_ty).unwrap();
+        let turf_z2 = *vm.grid.get(&(6, 7, 2)).unwrap();
+        vm.relocate(cam, Some(turf_z2));
+        vm.set_var(&Value::Ref(client), "eye", Value::Ref(cam)).unwrap();
+        vm.set_var(&Value::Ref(client), "perspective", Value::Num(1.0)).unwrap();
+        assert_eq!(vm.coords(mob).map(|(_, _, z)| z), Some(1));
+        vm.tick_start = std::time::Instant::now();
+        vm.tick();
+        let resolved_turf = vm.resolve_native_ref(client, mob, &json!({"kind": "turf", "x": 6, "y": 7}));
+        assert_eq!(
+            resolved_turf.map(|(id, ..)| id),
+            Some(Some(turf_z2)),
+            "remote-Z camera/AI turf click must resolve on eye/window Z=2, not mob Z=1"
+        );
     }
 
     fn walk_file_count(dir: &std::path::Path) -> usize {
