@@ -14,17 +14,17 @@ use std::hash::BuildHasher;
 pub(super) const SLOTS: usize = 1024;
 const MAX_ENTRY_BYTES: usize = 32 * 1024;
 pub(super) const LAYER_SLOTS: usize = 2048;
-pub(super) const WAYS: usize = 4;
+pub(super) const WAYS: usize = 16;
 
 pub(super) type Tag = [u64; 2];
 
-/// Per-client 4-way set-associative LRU appearance / layer slot table.
+/// Per-client 16-way set-associative LRU appearance / layer slot table.
 ///
 /// Uses the exact wire-safe slot bounds (`0..1024` for appearances, `0..2048` for layers)
-/// enforced by both web and native clients, grouping slots into 256 / 512 4-way sets
-/// (`4 * 16 = 64 B` = one cache line per set). Evicting the minimum-epoch way within a set
-/// automatically prefers empty slots, then least-recently-used slots from prior frames, and
-/// only reuses a slot touched in the current frame if all 4 ways collided in the same frame.
+/// enforced by both web and native clients, grouping slots into 64 / 128 16-way sets
+/// so crowded 70-player views avoid conflict-miss thrashing. Evicting the minimum-epoch way
+/// within a set automatically prefers empty slots, then least-recently-used slots from prior
+/// frames, and only reuses a slot touched in the current frame if all 16 ways collided.
 #[derive(Clone, Default)]
 pub(super) struct SlotTable {
     tags: Vec<Tag>,
@@ -431,15 +431,13 @@ mod tests {
             let mut row = super::super::rows::test_row(ObjId(1), format!("[1,{body}]"));
             let r = Rc::get_mut(&mut row).unwrap();
             r.wire.appearance = 3..3 + body.len();
-            // Force all appearances into the same 4-way set (set 4 -> slots 16..20).
-            let _ = r.wire.app_cache.slot_tag.set(SlotTag { slot: 17, tag: table.tag(body) });
+            // Force all appearances into the same WAYS-way set (set 1 -> slots WAYS..2*WAYS).
+            let _ = r.wire.app_cache.slot_tag.set(SlotTag { slot: (WAYS + 1) as u16, tag: table.tag(body) });
             row
         };
-        let a = row(r#"{"layer":2}"#);
-        let b = row(r#"{"layer":3}"#);
-        let c = row(r#"{"layer":4}"#);
-        let d = row(r#"{"layer":5}"#);
-        let e = row(r#"{"layer":6}"#);
+        let rows: Vec<_> = (0..=WAYS)
+            .map(|i| row(&format!(r#"{{"layer":{}}}"#, i + 2)))
+            .collect();
         let mut alice = SlotTable::default();
         let mut bob = SlotTable::default();
         let encode = |r: &super::super::rows::Handle, known: &mut SlotTable| {
@@ -447,26 +445,83 @@ mod tests {
             table.write(&mut text, &r.wire, known, None);
             text
         };
-        // 4 colliding items fill the 4 ways (16, 17, 18, 19) with zero evictions!
-        assert_eq!(encode(&a, &mut alice), r#"[1,[16,{"layer":2}]]"#);
-        assert_eq!(encode(&a, &mut alice), "[1,16]");
-        assert_eq!(encode(&a, &mut bob), r#"[1,[16,{"layer":2}]]"#);
-        assert_eq!(encode(&b, &mut bob), r#"[1,[17,{"layer":3}]]"#);
-        assert_eq!(encode(&c, &mut bob), r#"[1,[18,{"layer":4}]]"#);
-        assert_eq!(encode(&d, &mut bob), r#"[1,[19,{"layer":5}]]"#);
-        // All 4 ways hit on Bob without thrashing.
-        assert_eq!(encode(&a, &mut bob), "[1,16]");
-        assert_eq!(encode(&b, &mut bob), "[1,17]");
+        // WAYS colliding items fill all WAYS slots (WAYS..2*WAYS) with zero evictions!
+        assert_eq!(encode(&rows[0], &mut alice), format!(r#"[1,[{WAYS},{{"layer":2}}]]"#));
+        assert_eq!(encode(&rows[0], &mut alice), format!("[1,{WAYS}]"));
+        for i in 0..WAYS {
+            let slot = WAYS + i;
+            assert_eq!(encode(&rows[i], &mut bob), format!(r#"[1,[{slot},{{"layer":{}}}]]"#, i + 2));
+        }
+        // Touch ways 0 and 1 so way 2 (slot WAYS+2) is the LRU victim.
+        assert_eq!(encode(&rows[0], &mut bob), format!("[1,{WAYS}]"));
+        assert_eq!(encode(&rows[1], &mut bob), format!("[1,{}]", WAYS + 1));
         // Independent per-client tables: Bob's inserts never touch Alice.
-        assert_eq!(encode(&a, &mut alice), "[1,16]");
-        assert_eq!(encode(&b, &mut alice), r#"[1,[17,{"layer":3}]]"#);
-        // 5th colliding item on Bob evicts the LRU way (`c` in slot 18, since `a` and `b` were touched after `c`).
-        assert_eq!(encode(&e, &mut bob), r#"[1,[18,{"layer":6}]]"#);
-        assert_eq!(encode(&a, &mut bob), "[1,16]");
-        assert_eq!(encode(&b, &mut bob), "[1,17]");
-        assert_eq!(encode(&d, &mut bob), "[1,19]");
-        assert_eq!(encode(&e, &mut bob), "[1,18]");
+        assert_eq!(encode(&rows[0], &mut alice), format!("[1,{WAYS}]"));
+        assert_eq!(encode(&rows[1], &mut alice), format!(r#"[1,[{},{{"layer":3}}]]"#, WAYS + 1));
+        // (WAYS+1)-th colliding item on Bob evicts the LRU way (slot WAYS+2).
+        let victim = WAYS + 2;
+        assert_eq!(
+            encode(&rows[WAYS], &mut bob),
+            format!(r#"[1,[{victim},{{"layer":{}}}]]"#, WAYS + 2)
+        );
+        assert_eq!(encode(&rows[0], &mut bob), format!("[1,{WAYS}]"));
+        assert_eq!(encode(&rows[1], &mut bob), format!("[1,{}]", WAYS + 1));
+        assert_eq!(encode(&rows[WAYS - 1], &mut bob), format!("[1,{}]", 2 * WAYS - 1));
+        assert_eq!(encode(&rows[WAYS], &mut bob), format!("[1,{victim}]"));
         bob.reset();
-        assert_eq!(encode(&a, &mut bob), r#"[1,[16,{"layer":2}]]"#);
+        assert_eq!(encode(&rows[0], &mut bob), format!(r#"[1,[{WAYS},{{"layer":2}}]]"#));
+    }
+
+    #[test]
+    fn sixteen_way_slot_table_retains_crowded_working_set() {
+        let table = Dictionary::default();
+        let app_tags: Vec<SlotTag> = (0..700usize)
+            .map(|i| {
+                let body = format!(
+                    r##"{{"i":"human.dmi","s":"crew_{i}","d":{},"c":"#{:06x}"}}"##,
+                    (i % 4) + 1,
+                    i * 179
+                );
+                table.slot_tag(&body)
+            })
+            .collect();
+        let layer_tags: Vec<SlotTag> = (0..1400usize)
+            .map(|i| {
+                let body = format!(
+                    r##"{{"i":"clothing.dmi","s":"ov_{i}","l":{},"c":"#{:06x}"}}"##,
+                    4 + (i % 12),
+                    i * 257
+                );
+                table.layer_slot_tag(&body)
+            })
+            .collect();
+        let mut apps = SlotTable::default();
+        let mut layers = SlotTable::default();
+        apps.ensure_len(SLOTS);
+        layers.ensure_len(LAYER_SLOTS);
+        let mut steady_app_misses = 0usize;
+        let mut steady_layer_misses = 0usize;
+        for tick in 0..10usize {
+            apps.begin_frame();
+            layers.begin_frame();
+            for &st in &app_tags {
+                let (_, hit) = apps.lookup_or_insert(st);
+                if !hit && tick >= 2 {
+                    steady_app_misses += 1;
+                }
+            }
+            for &st in &layer_tags {
+                let (_, hit) = layers.lookup_or_insert(st);
+                if !hit && tick >= 2 {
+                    steady_layer_misses += 1;
+                }
+            }
+        }
+        let app_hit_rate = 1.0 - steady_app_misses as f64 / (8.0 * app_tags.len() as f64);
+        let layer_hit_rate = 1.0 - steady_layer_misses as f64 / (8.0 * layer_tags.len() as f64);
+        assert!(
+            app_hit_rate >= 0.90 && layer_hit_rate >= 0.90,
+            "16-way SlotTable must maintain >=90% hit rate for 70-player working set (got app={app_hit_rate:.3}, layer={layer_hit_rate:.3})"
+        );
     }
 }

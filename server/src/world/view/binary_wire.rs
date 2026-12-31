@@ -1503,8 +1503,12 @@ mod tests {
             std::rc::Rc::new(super::rows::Row::test_from_wire(row))
         };
 
-        // 4 distinct appearances forced into the same 4-way set (set 10 -> slots 40..44).
-        let rows4: Vec<Handle> = (0..4)
+        let ways = dictionary::WAYS;
+        let set_base = (41usize & !(ways - 1)) as u16;
+        let set_range = set_base..(set_base + ways as u16);
+
+        // `WAYS` distinct appearances forced into the same set (`set_range`).
+        let rows_w: Vec<Handle> = (0..ways as u32)
             .map(|i| make_row(10 + i, &format!("lit_turf_{i}"), 41))
             .collect();
         let header = Header { cx: 2, cy: 2, rx: 3, ry: 3, tl: 0.5_f32.to_bits(), pipeline: true };
@@ -1527,44 +1531,45 @@ mod tests {
         let mut state = BinaryClientState::default();
         let mut dec = BinaryViewStreamDecoder::default();
 
-        // Frame 1 (Full): all 4 colliding appearances fit into the 4 ways (40..44) with 0 inline overwrites.
+        // Frame 1 (Full): all `WAYS` colliding appearances fit into `set_range` with 0 inline overwrites.
         let pkt1 = encode_view_binary(
-            header, (32, 32), &rows4, &[], None,
+            header, (32, 32), &rows_w, &[], None,
             OrderUpdate::Unchanged, OrderUpdate::Unchanged, &[],
             extras(), &dict, &mut state, EncodeOptions::raw(),
         );
         let f1 = decode_view_frame(&pkt1).unwrap();
-        assert_eq!(f1.app_defs.len(), 4, "all 4 colliding apps should be hoisted into distinct ways");
-        assert!(f1.app_defs.iter().all(|d| (40..44).contains(&d.slot)));
+        assert_eq!(f1.app_defs.len(), ways, "all WAYS colliding apps should be hoisted into distinct ways");
+        assert!(f1.app_defs.iter().all(|d| set_range.contains(&d.slot)));
         let r1 = dec.apply(&f1).unwrap();
-        assert_eq!(r1.atoms.len(), 4);
+        assert_eq!(r1.atoms.len(), ways);
 
-        // Frame 2 (Delta re-emitting all 4 rows): 100% cache hits -> 0 app_defs and all AppRef::Slot!
+        // Frame 2 (Delta re-emitting all `WAYS` rows): 100% cache hits -> 0 app_defs and all AppRef::Slot!
         let pkt2 = encode_view_binary(
-            header, (32, 32), &rows4, &[], Some((&rows4, &[])),
+            header, (32, 32), &rows_w, &[], Some((&rows_w, &[])),
             OrderUpdate::Unchanged, OrderUpdate::Unchanged, &[],
             extras(), &dict, &mut state, EncodeOptions::raw(),
         );
         let f2 = decode_view_frame(&pkt2).unwrap();
-        assert!(f2.app_defs.is_empty(), "all 4 ways must hit with 0 evictions");
-        assert!(f2.atoms.iter().all(|a| matches!(a.app, AppRef::Slot(s) if (40..44).contains(&s))));
+        assert!(f2.app_defs.is_empty(), "all WAYS must hit with 0 evictions");
+        assert!(f2.atoms.iter().all(|a| matches!(a.app, AppRef::Slot(s) if set_range.contains(&s))));
         let r2 = dec.apply(&f2).unwrap();
-        for i in 0..4 {
+        for i in 0..ways {
             assert_eq!(r2.atoms[i].app.icon_state.as_deref(), Some(format!("lit_turf_{i}").as_str()));
         }
 
-        // Frame 3 (Delta with a 5th colliding appearance in the same frame): stays inline in wire order!
-        let mut rows5 = rows4.clone();
-        rows5.push(make_row(14, "lit_turf_4", 41));
+        // Frame 3 (Delta with a `(WAYS + 1)`-th colliding appearance in the same frame): stays inline in wire order!
+        let mut rows_overflow = rows_w.clone();
+        rows_overflow.push(make_row(10 + ways as u32, &format!("lit_turf_{ways}"), 41));
+        let order_full: Vec<u32> = (0..=ways as u32).map(|i| 10 + i).collect();
         let pkt3 = encode_view_binary(
-            header, (32, 32), &rows5, &[], Some((&rows5, &[])),
-            OrderUpdate::Full(vec![10, 11, 12, 13, 14]), OrderUpdate::Unchanged, &[],
+            header, (32, 32), &rows_overflow, &[], Some((&rows_overflow, &[])),
+            OrderUpdate::Full(order_full), OrderUpdate::Unchanged, &[],
             extras(), &dict, &mut state, EncodeOptions::raw(),
         );
         let f3 = decode_view_frame(&pkt3).unwrap();
-        assert!(matches!(f3.atoms[4].app, AppRef::Define(s, _) if (40..44).contains(&s)));
+        assert!(matches!(f3.atoms[ways].app, AppRef::Define(s, _) if set_range.contains(&s)));
         let r3 = dec.apply(&f3).unwrap();
-        for i in 0..5 {
+        for i in 0..=ways {
             assert_eq!(r3.atoms[i].app.icon_state.as_deref(), Some(format!("lit_turf_{i}").as_str()));
         }
     }

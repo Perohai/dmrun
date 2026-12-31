@@ -57,7 +57,7 @@ import type {
   GPUBackend, GPUFallback, GPUFogSpec, GPUPlane, GPUPlaneFilter, GPUPlaneOperation, GPUSprite, GPUSurface, SurfaceClip,
 } from './gpu-types.js';
 import { colorMatrixHasOffset, compileGPUFilters, filterCanMaterialize, finiteVector, GLPlaneGraph, gpuBlendFallback } from './gl-graph.js';
-import { GLTextures, type TexturePinToken } from './gl-textures.js';
+import { GLTextures, type CpuBakedFilter, type TexturePinToken } from './gl-textures.js';
 import { SoundPlayer } from './sound.js';
 import { CameraFollow, FrameClock, FramePacer, MapFeedback, PerformanceMeter, reducedMotion, wireBytes } from './game-feel.js';
 import {
@@ -4721,17 +4721,21 @@ class Game extends InGameShellController {
   }
 
   private transformedBoundsYUp(transform: Transform | undefined, x: number, y: number, w: number, h: number, pad: number, originX?: number, originY?: number): [number, number, number, number] {
-    const [a, b, c, d, e, f] = transform ?? [1, 0, 0, 0, 1, 0];
-    const ox = originX ?? x + w / 2, oy = originY ?? y + h / 2;
-    let left = Infinity, bottom = Infinity, right = -Infinity, top = -Infinity;
-    for (const [u, v] of [[x, y], [x + w, y], [x, y + h], [x + w, y + h]]) {
-      const lx = u - ox, ly = v - oy;
-      const px = ox + a * lx + b * ly + c, py = oy + d * lx + e * ly + f;
-      if (px < left) left = px;
-      if (px > right) right = px;
-      if (py < bottom) bottom = py;
-      if (py > top) top = py;
+    if (!transform) {
+      const x0 = Math.floor(x - pad), y0 = Math.floor(y - pad);
+      return [x0, y0, Math.max(1, Math.ceil(x + w + pad) - x0), Math.max(1, Math.ceil(y + h + pad) - y0)];
     }
+    const a = transform[0], b = transform[1], c = transform[2], d = transform[3], e = transform[4], f = transform[5];
+    const ox = originX ?? x + w * 0.5, oy = originY ?? y + h * 0.5;
+    const lx0 = x - ox, ly0 = y - oy, lx1 = lx0 + w, ly1 = ly0 + h;
+    const p0x = ox + a * lx0 + b * ly0 + c, p0y = oy + d * lx0 + e * ly0 + f;
+    const p1x = ox + a * lx1 + b * ly0 + c, p1y = oy + d * lx1 + e * ly0 + f;
+    const p2x = ox + a * lx0 + b * ly1 + c, p2y = oy + d * lx0 + e * ly1 + f;
+    const p3x = ox + a * lx1 + b * ly1 + c, p3y = oy + d * lx1 + e * ly1 + f;
+    const left = Math.min(p0x, p1x, p2x, p3x);
+    const right = Math.max(p0x, p1x, p2x, p3x);
+    const bottom = Math.min(p0y, p1y, p2y, p3y);
+    const top = Math.max(p0y, p1y, p2y, p3y);
     const x0 = Math.floor(left - pad), y0 = Math.floor(bottom - pad);
     return [x0, y0, Math.max(1, Math.ceil(right + pad) - x0), Math.max(1, Math.ceil(top + pad) - y0)];
   }
@@ -4879,6 +4883,7 @@ class Game extends InGameShellController {
       if (!input || input.layoutRev !== layoutRev || input.opsLen !== ops.length || input.assets !== assets
           || input.glideIdsVersion !== this.glideIdsVersion || input.texts !== texts) {
         const positionedIdx: number[] = [], positionedOps: DrawOp[] = [], animatedIdx: number[] = [], sources: string[] = [];
+        const seenPositionedIds = new Set<number>();
         const iconNodes = new Map<string, RenderNode>();
         const iconPaths = new Set<string>();
         let hasNonEyeWorld = false;
@@ -4895,10 +4900,15 @@ class Game extends InGameShellController {
             const isEye = eyeId !== undefined && op.id === eyeId;
             if (isEye) {
               if (!hasEyeWorld) { positionedIdx.push(i); positionedOps.push(op); hasEyeWorld = true; }
-            } else if (!hasNonEyeWorld || this.glides.has(op.id) || op.id === this.view?.mobId) {
+            } else if (!hasNonEyeWorld) {
               positionedIdx.push(i);
               positionedOps.push(op);
+              seenPositionedIds.add(op.id);
               hasNonEyeWorld = true;
+            } else if ((this.glides.has(op.id) || op.id === this.view?.mobId) && !seenPositionedIds.has(op.id)) {
+              positionedIdx.push(i);
+              positionedOps.push(op);
+              seenPositionedIds.add(op.id);
             }
           }
           if (op.source) sources.push(sourceId(op.source));
@@ -4972,9 +4982,16 @@ class Game extends InGameShellController {
       }
       const isOs = !!overscanPlanes?.has(id);
       const posKey = this.positionKeyInto(positionedOps, mts, isOs, posScratch);
+      let pk1 = 2166136261 >>> 0, pk2 = 0x9e3779b9 >>> 0;
+      for (let pi = 0; pi < posKey.length; pi++) {
+        const q = Math.round(posKey[pi] * 16) | 0;
+        pk1 = Math.imul(pk1 ^ q, 16777619) >>> 0;
+        pk2 = Math.imul(pk2 ^ (q + ((pi * 31) | 0)), 2246822519) >>> 0;
+      }
+      const posKeyStr = posKey.length ? `${posKey.length}:${pk1.toString(36)}:${pk2.toString(36)}` : '';
       nodes.set(`plane:${id}`, {
         local: `${layoutRev}|${this.animationRevisions.get(id) ?? 0}|${this.canvas.width}x${this.canvas.height}`
-          + `|${isOs ? 'os' : 'sc'}:${posKey}|${input.spriteRevision}|${mts.length ? maptextRevision() : 0}|${frameKey}`,
+          + `|${isOs ? 'os' : 'sc'}:${posKeyStr}|${input.spriteRevision}|${mts.length ? maptextRevision() : 0}|${frameKey}`,
         sources,
       });
     }
@@ -5978,7 +5995,7 @@ class Game extends InGameShellController {
         }
       };
 
-      const pushSpritesOp = (dest: GPUPlaneOperation[], list: GPUSprite[]) => {
+      const pushSpritesOp = (dest: GPUPlaneOperation[], list: readonly GPUSprite[]) => {
         if (!list.length) return;
         const prev = dest[dest.length - 1];
         if (prev?.type === 'sprites') {
@@ -6397,8 +6414,110 @@ class Game extends InGameShellController {
         return this.transformedBoundsYUp(anchor.transform, left, bottom, cw, ch, pad, originX, originY);
       };
 
+      const matrixCommutesWithDisplace = (m: readonly number[]): boolean =>
+        Math.abs(m[16]) <= 1e-5 && Math.abs(m[17]) <= 1e-5 && Math.abs(m[18]) <= 1e-5 && Math.abs(m[19]) <= 1e-5
+        && Math.abs(m[12]) <= 1e-5 && Math.abs(m[13]) <= 1e-5 && Math.abs(m[14]) <= 1e-5 && Math.abs(m[15] - 1) <= 1e-5;
+
+      /** CPU-bake static-icon `displace` / `layer` filter chains directly into GLTextures'
+       * 2048x2048 dynamic shelf atlas so custom-height clothing & material-layered overlays
+       * become plain batched atlas quads with zero offscreen FBOs or RenderPasses. */
+      const tryBakeStaticIconFilterSprite = (
+        op: DrawOp,
+        rawFilters: readonly AppearanceFilter[] | undefined,
+        ox: number,
+        oy: number,
+        os: boolean,
+        blendOverride?: number,
+        alphaOverride?: number,
+      ): GPUSprite | null => {
+        if (!rawFilters?.length || rawFilters.length > 8) return null;
+        if (op.source || op.grid || op.pCorners || op.clip || op.transform) return null;
+        const leaf = this.leafIcon(op, false);
+        if (!leaf) return null;
+        const ic = leaf.icon;
+        const sw = ic.meta.w, sh = ic.meta.h;
+        if (sw <= 0 || sh <= 0 || sw > 96 || sh > 96) return null;
+        let hasLayer = false;
+        let pad = 0;
+        const specs: CpuBakedFilter[] = [];
+        let fKey = '';
+        for (let i = 0; i < rawFilters.length; i++) {
+          const f = rawFilters[i];
+          if (f.render_source || !f.icon) return null;
+          if (!icon(f.icon)) return null;
+          if (f.type === 'displace') {
+            const sz = Number(f.size ?? 32);
+            const fx = Number(f.x ?? 0), fy = Number(f.y ?? 0), fl = Number(f.flags ?? 0);
+            if (!Number.isFinite(sz) || !Number.isFinite(fx) || !Number.isFinite(fy) || Math.abs(sz) > 32) return null;
+            pad = Math.max(pad, Math.ceil(Math.abs(sz)));
+            specs.push({ type: 'displace', icon: f.icon, x: fx, y: fy, size: sz, flags: fl });
+            fKey += `d:${f.icon}@${assetRevision(f.icon)},${fx},${fy},${sz},${fl};`;
+          } else if (f.type === 'layer') {
+            if (f.transform) return null;
+            const blend = f.blend_mode ?? 0;
+            if (!Number.isInteger(blend) || blend < 0 || blend > 5) return null;
+            const fx = Number(f.x ?? 0), fy = Number(f.y ?? 0), fl = Number(f.flags ?? 0);
+            if (!Number.isFinite(fx) || !Number.isFinite(fy)) return null;
+            let lMat: readonly number[] | undefined;
+            if (f.color !== undefined) {
+              const col = typeof f.color === 'number'
+                ? '#' + (Math.round(f.color) & 0xffffff).toString(16).padStart(6, '0')
+                : f.color;
+              const m = colorMatrix(col);
+              if (!m) return null;
+              lMat = m;
+            }
+            hasLayer = true;
+            specs.push({ type: 'layer', icon: f.icon, x: fx, y: fy, blend, underlay: !!(fl & 2), matrix: lMat });
+            fKey += `l:${f.icon}@${assetRevision(f.icon)},${fx},${fy},${blend},${fl & 2},${lMat ? lMat.join(',') : ''};`;
+          } else {
+            return null;
+          }
+        }
+        const outW = sw + pad * 2, outH = sh + pad * 2;
+        if (outW > 128 || outH > 128) return null;
+
+        let passThroughMatrix: readonly number[] | undefined;
+        let baseMatrices: readonly (readonly number[])[] = [];
+        let colorKey = '';
+        if (op.colors.length) {
+          const ce = resolveLeafColorEntry(op.colors, ic.img);
+          if (!ce.finite) return null;
+          if (!hasLayer && ce.matrix && matrixCommutesWithDisplace(ce.matrix)) {
+            passThroughMatrix = ce.matrix;
+          } else {
+            baseMatrices = RESOLVE_COLOR_MATRICES(op.colors);
+            colorKey = colorListKey(op.colors);
+          }
+        }
+        const frame = this.cachedOpFrame(op, leaf.state, animNow, now);
+        const cols = ic.meta.cols;
+        const sx = (frame % cols) * sw, sy = Math.floor(frame / cols) * sh;
+        const baked = textures.bakedFilterFrame(
+          ic.img, rawPixels.get(ic.img), sx, sy, sw, sh, pad, baseMatrices, specs, `${colorKey}|${fKey}`,
+        );
+        if (!baked) return null;
+        fillOpBox(op, os, boxScratch);
+        return {
+          image: baked.image,
+          uv: baked.uv,
+          x: boxScratch[0] - pad - ox,
+          y: boxScratch[1] - pad - oy,
+          width: outW,
+          height: outH,
+          alpha: alphaOverride ?? op.alpha,
+          blend: blendOverride ?? op.blend,
+          matrix: passThroughMatrix,
+        };
+      };
+
       const buildRelayOrLeafOps = (op: DrawOp, ox: number, oy: number, out: GPUPlaneOperation[], os = false, allowStable = true) => {
         if (op.filters?.length) {
+          const bakedSprite = tryBakeStaticIconFilterSprite(op, safeFiltersFor(op.filters), ox, oy, os);
+          if (bakedSprite) {
+            pushSpritesOp(out, [bakedSprite]);
+            return;
+          }
           const [rx, ry] = opBox(op, os);
           let sw = TILE, sh = TILE, offX = 0, offY = 0;
           if (op.source && targets.has(op.source)) {
@@ -6430,9 +6549,18 @@ class Game extends InGameShellController {
           const pivotW = ic?.meta.w ?? sw, pivotH = ic?.meta.h ?? sh;
           const pivotWorld: [number, number] | undefined = offX !== 0 || offY !== 0 ? [rx + pivotW / 2, ry + pivotH / 2] : undefined;
           const pad = this.filterPadding(safeFiltersFor(op.filters) ?? []);
-          const b = op.pCorners ? measureOpBounds(op, os) : this.transformedBoundsYUp(op.transform, rx + offX, ry + offY, ew, eh, pad, pivotWorld?.[0], pivotWorld?.[1]);
-          if (!b) return;
-          const [fx, fy, fw, fh] = b;
+          let fx: number, fy: number, fw: number, fh: number;
+          if (!op.pCorners && !op.transform && offX === 0 && offY === 0) {
+            // Translation-invariant local bounds so HiDPI subpixel gliding never busts `of:` groupCache keys.
+            fx = rx - pad;
+            fy = ry - pad;
+            fw = Math.max(1, Math.ceil(ew) + 2 * pad);
+            fh = Math.max(1, Math.ceil(eh) + 2 * pad);
+          } else {
+            const b = op.pCorners ? measureOpBounds(op, os) : this.transformedBoundsYUp(op.transform, rx + offX, ry + offY, ew, eh, pad, pivotWorld?.[0], pivotWorld?.[1]);
+            if (!b) return;
+            [fx, fy, fw, fh] = b;
+          }
           const gpuFilters = compiled.get(op.filters);
           const innerOps: GPUPlaneOperation[] = [];
           if (op.source && (targets.has(op.source) || (synthIds.has(op.source) && planes.has(synthIds.get(op.source)!)))) {
@@ -6634,8 +6762,10 @@ class Game extends InGameShellController {
           expand(measureOpBounds(op, os));
         }
         if (!Number.isFinite(left)) return null;
-        const cx = Math.floor(left), cy = Math.floor(bottom);
-        const cw = Math.max(1, Math.ceil(right) - cx), ch = Math.max(1, Math.ceil(top) - cy);
+        // Translation-invariant local bounds: keep member offsets and group dimensions integer-stable
+        // across HiDPI fractional glide frames, placing subpixel position on the outer group op's x/y.
+        const cx = left, cy = bottom;
+        const cw = Math.max(1, Math.ceil(right - left)), ch = Math.max(1, Math.ceil(top - bottom));
 
         // Build inner content operations relative to [cx, cy].
         const innerOps: GPUPlaneOperation[] = [];
@@ -6658,7 +6788,10 @@ class Game extends InGameShellController {
             const run = this.groupRun(members, i, groupAnchors);
             if (!op.target?.startsWith('*') && !(excludeSource && op.source === excludeSource)) {
               const nested = buildGroupOperation(op, run.members, cx, cy, os, excludeSource, allowStable);
-              if (nested) innerOps.push(nested);
+              if (nested) {
+                if (nested.type === 'sprites') pushSpritesOp(innerOps, nested.sprites);
+                else innerOps.push(nested);
+              }
             }
             i = run.end;
             continue;
@@ -6697,35 +6830,55 @@ class Game extends InGameShellController {
         const filterDy = meta ? originY + (anchor.transform?.[5] ?? 0) - (fy + fh / 2) : 0;
         const anchorFilters = shiftGroupFilters(rawAnchorFilters, filterDx, filterDy);
 
+        // Fast path: single-leaf filtered overlay group (e.g. TG13 custom-height displace or material
+        // layer filter opened by sprites.ts openGroup) -> CPU-bake directly into GLTextures dynamic
+        // shelf atlas and emit a plain atlas sprite (0 FBOs, 0 RenderPasses, merges into parent batch!).
+        const leaf = members.length === 1 ? members[0] : undefined;
+        if (rawAnchorFilters.length && !anchor.transform && !contentFilters.length
+            && leaf && !leaf.groupAnchor && !leaf.target && !leaf.source && !leaf.clip && !leaf.filters?.length
+            && !anchor.clip && !groupMts?.length) {
+          const bakedSprite = tryBakeStaticIconFilterSprite(
+            leaf, safeFiltersFor(anchor.filters), ox, oy, os, anchor.blend, leaf.alpha,
+          );
+          if (bakedSprite) {
+            const batchOp: GPUPlaneOperation = { type: 'sprites', sprites: [bakedSprite] };
+            checkedBatches.add(batchOp);
+            return batchOp;
+          }
+        }
+
         // A filtered icon or small static KEEP_TOGETHER group can keep its local pixels
         // as it glides across a plane. Apply its filters inside the padded surface once,
         // then position the cached result at the current frame's origin.
-        const leaf = members.length === 1 ? members[0] : undefined;
         const batch = innerOps.length === 1 ? innerOps[0] : undefined;
         const sprite = batch?.type === 'sprites' && batch.sprites.length === 1 ? batch.sprites[0] : undefined;
-        const staticLeafBatch = batch?.type === 'sprites' && batch.sprites.length === members.length
-          && members.length > 0 && members.length <= 16
+        const staticLeafBatch = batch?.type === 'sprites' && batch.sprites.length > 0 && batch.sprites.length <= 64
           && !groupMts?.length
-          && members.every(m => !m.groupAnchor && !m.target && !m.source && !m.clip && !m.filters?.length && !m.grid && !m.pCorners)
-          && batch.sprites.every(s => !s.corners && !s.pivot && !s.clip);
+          && batch.sprites.every(s => !s.corners && !s.pivot && !s.clip)
+          && (
+            (batch.sprites.length === members.length
+              && members.every(m => !m.groupAnchor && !m.target && !m.source && !m.clip && !m.filters?.length && !m.grid && !m.pCorners))
+            || members.every(m => !m.target && !m.source && !m.clip && !m.grid && !m.pCorners)
+          );
         const leafBatchKeyStr = (): string => {
           const sprites = (batch as Extract<GPUPlaneOperation, { type: 'sprites' }>).sprites;
-          const len = members.length;
-          if (len === 1) {
+          const len = sprites.length;
+          if (len === 1 && members.length === 1 && !members[0].groupAnchor && !members[0].filters?.length) {
             const m = members[0];
             const sp = sprites[0];
             const fr = this.leafIcon(m, false);
             const fIdx = fr ? this.cachedOpFrame(m, fr.state, animNow, now) : -1;
             return `${m.icon}\x1f${assetRevision(m.icon)}\x1f${fIdx}\x1f${sp.x},${sp.y},${sp.width},${sp.height},${sp.alpha},${sp.blend}\x1f${transformKey(sp.transform)}\x1f${colorListKey(m.colors)}`;
           }
+          // Works uniformly whether inner sprites came directly from leaves OR from CPU-baked static-icon filter overlays!
           let s = '';
           for (let idx = 0; idx < len; idx++) {
             if (idx > 0) s += '\x1e';
-            const m = members[idx];
             const sp = sprites[idx];
-            const fr = this.leafIcon(m, false);
-            const fIdx = fr ? this.cachedOpFrame(m, fr.state, animNow, now) : -1;
-            s += `${m.icon}\x1f${assetRevision(m.icon)}\x1f${fIdx}\x1f${sp.x},${sp.y},${sp.width},${sp.height},${sp.alpha},${sp.blend}\x1f${transformKey(sp.transform)}\x1f${colorListKey(m.colors)}`;
+            const uv = sp.uv;
+            const uvKey = uv ? `${uv[0]},${uv[1]},${uv[2]},${uv[3]}` : '';
+            const matKey = sp.matrix ? sp.matrix.join(',') : '';
+            s += `${textures.surfaceId(sp.image)}:${uvKey}\x1f${sp.x},${sp.y},${sp.width},${sp.height},${sp.alpha},${sp.blend}\x1f${transformKey(sp.transform)}\x1f${matKey}`;
           }
           return s;
         };
@@ -6748,7 +6901,7 @@ class Game extends InGameShellController {
         }
 
         if (!anchorFilters.length) {
-          const contentCacheKey = contentFilters.length && !anchor.transform && staticLeafBatch
+          const contentCacheKey = (contentFilters.length || (batch?.type === 'sprites' && batch.sprites.length > 1)) && staticLeafBatch
             ? `gc:${cw},${ch}\x1f${colorListKey(anchor.colors)}\x1f${anchor.alpha < 1 ? anchor.alpha : 1}\x1f${leafBatchKeyStr()}`
             : undefined;
           return {

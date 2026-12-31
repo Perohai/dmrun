@@ -687,7 +687,8 @@ export class GLPlaneGraph {
       } else if (!overBytes && this.sizedPoolBytes + entry.bytes <= poolLimit) {
         const sizeKey = `${entry.surface.width}x${entry.surface.height}`;
         const bucket = this.sizedPool.get(sizeKey);
-        if ((!bucket && this.sizedPool.size < 32) || (bucket && bucket.length < 4)) {
+        const maxBucket = entry.surface.width <= 128 && entry.surface.height <= 128 ? 32 : 4;
+        if ((!bucket && this.sizedPool.size < 48) || (bucket && bucket.length < maxBucket)) {
           this.releaseSizedForce(entry.surface);
         } else {
           this.gpu.destroy(entry.surface);

@@ -1,11 +1,42 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::TryRecvError;
 
 use crate::byond::{IncomingTopic, TopicResult};
 use crate::interp::{RtResult, Vm};
 use crate::net::TopicReply;
 use crate::value::Value;
+
+/// Maximum concurrent in-flight `world/Topic` VM coroutines (protects both
+/// native TCP `0x0083` and HTTP `/byond-topic` storms from exhausting tasks).
+const MAX_CONCURRENT_WORLD_TOPICS: usize = 64;
+static ACTIVE_WORLD_TOPICS: AtomicUsize = AtomicUsize::new(0);
+
+struct TopicSlotGuard;
+impl Drop for TopicSlotGuard {
+    fn drop(&mut self) {
+        ACTIVE_WORLD_TOPICS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn try_acquire_world_topic_slot() -> Option<TopicSlotGuard> {
+    let mut cur = ACTIVE_WORLD_TOPICS.load(Ordering::Acquire);
+    loop {
+        if cur >= MAX_CONCURRENT_WORLD_TOPICS {
+            return None;
+        }
+        match ACTIVE_WORLD_TOPICS.compare_exchange_weak(
+            cur,
+            cur + 1,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => return Some(TopicSlotGuard),
+            Err(next) => cur = next,
+        }
+    }
+}
 
 // Coroutines share one OS thread. Include the VM and task identity so a
 // sleeping Topic never lends its offer to another Topic, spawn or input task.
@@ -26,8 +57,13 @@ impl Vm {
     /// Dispatch an inbound native BYOND Topic as its own DM task. The network
     /// thread waits on a byte-only reply, so DM values never cross threads.
     pub(crate) fn world_topic(&mut self, topic: IncomingTopic, address: String, reply: TopicReply) {
+        let Some(topic_guard) = try_acquire_world_topic_slot() else {
+            let _ = reply.send(TopicResult::Null);
+            return;
+        };
         let world = Value::Ref(self.world);
         self.top_level(move |vm| {
+            let _topic_guard = topic_guard;
             let _scope = topic.file.map(|_| {
                 let key = (vm as *const _, vm.gc_task().expect("Topic task"));
                 OFFERS.with_borrow_mut(|offers| offers.insert(key, reply.clone()));

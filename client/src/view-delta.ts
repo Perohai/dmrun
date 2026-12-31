@@ -119,7 +119,7 @@ function patchRowIndex<T extends RowTuple>(
   updates: Map<number, T>,
 ): ReadonlyMap<number, T> {
   if (prev instanceof OverlayRowMap) {
-    if (prev.overrides.size + updates.size <= 64) {
+    if (prev.overrides.size + updates.size <= 512) {
       const merged = new Map(prev.overrides);
       let allInBase = true;
       for (const [id, row] of updates) {
@@ -133,7 +133,7 @@ function patchRowIndex<T extends RowTuple>(
     for (const [id, row] of updates) flat.set(id, row);
     return flat;
   }
-  if (prev instanceof Map && updates.size <= 64) {
+  if (prev instanceof Map && updates.size <= 512) {
     let allInBase = true;
     for (const id of updates.keys()) {
       if (!prev.has(id)) { allInBase = false; break; }

@@ -424,7 +424,7 @@ const XBUTTON2_DATA: u32 = 2;
 // `IMC_SETCONVERSIONMODE = 0x0002` and `IMC_SETOPENSTATUS = 0x0006` come from `Win32::UI::Input::Ime`).
 const IMC_GETCONVERSIONMODE: usize = 0x0001;
 const IMC_GETOPENSTATUS: usize = 0x0005;
-const IME_SEND_TIMEOUT_MS: u32 = 15;
+const IME_SEND_TIMEOUT_MS: u32 = 3;
 
 const PROCESS_FAILED_WINDOW: Duration = Duration::from_secs(60);
 const PROCESS_FAILED_MAX_RECOVERIES: usize = 6;

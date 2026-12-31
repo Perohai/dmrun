@@ -33,7 +33,12 @@ pub(super) enum BulkKind {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Kind {
     Telemetry,
+    /// Non-view-dependent event (`sound`, `prompt`, `winget`, `winset`, etc.):
+    /// superseded views behind it can safely be dropped under backpressure.
     Event,
+    /// View-order-dependent event (e.g. `flick`): views preceding it must never
+    /// be dropped while this event remains queued.
+    ViewBarrier,
     Bulk(BulkKind),
     Full,
     Delta,
@@ -343,7 +348,7 @@ impl BrowserOut {
     }
 
     pub(super) fn send_view(&self, kind: Kind, mut text: String, start: Option<ViewStart>, moving: bool) -> Result<(), SendError<String>> {
-        if matches!(kind, Kind::Event | Kind::Telemetry | Kind::Bulk(_)) && text != CLOSE {
+        if matches!(kind, Kind::Event | Kind::ViewBarrier | Kind::Telemetry | Kind::Bulk(_)) && text != CLOSE {
             return self.send_event(kind, Payload::Text(text)).map_err(|p| SendError(p.into_text()));
         }
         let mut queue = self.pending.lock().unwrap();
@@ -423,10 +428,12 @@ impl BrowserOut {
                 && message.payload.capacity() <= MAX_PENDING_VIEW_BYTES - queue.view_bytes
         };
         if !fits(queue) {
-            // The FIFO prefix remains decodable. Never remove a view on the
-            // far side of an event, which may depend on that view (e.g. flick).
-            while Self::tail(queue).is_some() {
-                self.drop_tail_view(queue);
+            // Queue is already overflowing and entering full-resync recovery:
+            // purge every obsolete queued view behind non-barrier events (e.g.
+            // `sound`/`winset`) while preserving views preceding a `ViewBarrier`
+            // (`flick`) so dead views never clog slow sockets.
+            while let Some(idx) = Self::overflow_tail(queue) {
+                self.drop_view_at(queue, idx);
             }
             if kind == Kind::Delta || !fits(queue) {
                 queue.waiting_for_full = true;
@@ -444,12 +451,33 @@ impl BrowserOut {
         queue.messages.push_back((kind, message));
     }
 
+    /// Adjacent-view tail used under normal (non-overflow) coalescing: treats
+    /// all non-telemetry events as FIFO barriers.
     fn tail(q:&Pending)->Option<usize>{
-        q.messages.iter().rposition(|(k,_)| *k!=Kind::Telemetry).filter(|&i|q.messages[i].0!=Kind::Event)
+        q.messages.iter().rposition(|(k,_)| *k!=Kind::Telemetry).filter(|&i| !matches!(q.messages[i].0, Kind::Event | Kind::ViewBarrier))
+    }
+
+    /// Overflow-recovery tail: skips non-view-dependent `Kind::Event` frames
+    /// (`sound`, `winset`, etc.) so superseded views are purged immediately,
+    /// stopping only at `Kind::ViewBarrier` (`flick`).
+    fn overflow_tail(q: &Pending) -> Option<usize> {
+        for i in (0..q.messages.len()).rev() {
+            match q.messages[i].0 {
+                Kind::Full | Kind::Delta => return Some(i),
+                Kind::ViewBarrier => return None,
+                Kind::Telemetry | Kind::Event | Kind::Bulk(_) => {}
+            }
+        }
+        None
     }
 
     fn drop_tail_view(&self, queue: &mut Pending) {
-        let (_, message) = queue.messages.remove(Self::tail(queue).unwrap()).unwrap();
+        let idx = Self::tail(queue).unwrap();
+        self.drop_view_at(queue, idx);
+    }
+
+    fn drop_view_at(&self, queue: &mut Pending, idx: usize) {
+        let (_, message) = queue.messages.remove(idx).unwrap();
         queue.view_bytes -= message.payload.capacity();
         queue.views -= 1;
         self.dropped_stale_views.fetch_add(1, Relaxed);
@@ -520,7 +548,7 @@ impl BrowserOut {
                 if !batch.is_empty() && queue.in_flight_bytes + next.payload.capacity() > 128 * 1024 { break; }
                 let (kind, message) = queue.messages.pop_front().unwrap();
                 let bytes = message.payload.capacity();
-                if matches!(kind, Kind::Event | Kind::Telemetry | Kind::Bulk(_)) {
+                if matches!(kind, Kind::Event | Kind::ViewBarrier | Kind::Telemetry | Kind::Bulk(_)) {
                     queue.event_bytes -= bytes;
                 } else {
                     queue.view_bytes -= bytes;
@@ -636,5 +664,45 @@ mod tests {
             overloaded.next_batch(&mut Vec::new(), 1),
             Next::Close { overloaded: true }
         ));
+    }
+
+    #[test]
+    fn overflow_view_purging_skips_non_barrier_events_but_stops_at_flick_barrier() {
+        // 1. Interleaved non-barrier events (`sound`) must not trap stale views during overflow.
+        let out = BrowserOut::new(false, false, true);
+        out.send_view_binary(Kind::Full, vec![1u8; 8192], None, false)
+            .unwrap();
+        for tick in 0..30 {
+            let _ = out.send_view_binary(Kind::Delta, vec![2u8; 2048], None, true);
+            out.send(Kind::Event, format!(r#"{{"t":"sound","file":"s_{tick}.ogg"}}"#))
+                .unwrap();
+        }
+        assert!(out.needs_full_resync.load(Relaxed));
+        assert_eq!(
+            out.dropped_stale_views.load(Relaxed),
+            31,
+            "all 31 superseded views behind sound events must be purged immediately"
+        );
+
+        // 2. An explicit `ViewBarrier` (`flick`) still protects pre-flick views from overflow purging.
+        let barrier_out = BrowserOut::new(false, false, true);
+        barrier_out
+            .send_view_binary(Kind::Full, vec![1u8; 1024], None, false)
+            .unwrap();
+        barrier_out
+            .send(Kind::ViewBarrier, r#"{"t":"flick"}"#.to_owned())
+            .unwrap();
+        for tick in 0..16 {
+            let _ = barrier_out.send_view_binary(Kind::Delta, vec![2u8; 1024], None, true);
+            barrier_out
+                .send(Kind::Event, format!(r#"{{"t":"sound","file":"b_{tick}.ogg"}}"#))
+                .unwrap();
+        }
+        let mut batch = Vec::new();
+        assert!(matches!(barrier_out.next_batch(&mut batch, 64), Next::Ready));
+        assert!(
+            matches!(batch.first().map(|m| &m.payload), Some(Payload::Binary(b)) if b.len() == 1024 && b[0] == 1),
+            "pre-flick full view before ViewBarrier must remain intact"
+        );
     }
 }

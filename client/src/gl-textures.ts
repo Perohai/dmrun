@@ -5,6 +5,10 @@ import { colorMatrix, type Color } from './color.js';
 import { icon, rawPixels, invalidateDeferredUpload } from './sprites.js';
 import type { GPUBackend, GPUSprite, GPUSurface, GPUTextureRegion } from './gpu-types.js';
 
+export type CpuBakedFilter =
+  | { type: 'displace'; icon: string; x: number; y: number; size: number; flags: number }
+  | { type: 'layer'; icon: string; x: number; y: number; blend: number; underlay: boolean; matrix?: readonly number[] };
+
 export type GLSurface = GPUSurface;
 export type GLSprite = GPUSprite;
 
@@ -104,6 +108,95 @@ function binaryAlpha(pixels: ArrayLike<number>): boolean {
   return true;
 }
 
+function clampByte(v: number): number {
+  return v <= 0 ? 0 : v >= 255 ? 255 : Math.round(v);
+}
+
+/** Sample straight-RGBA Y-up buffer bilinearly in premultiplied space (matches gl-compositor sampleBilinearUnprem). */
+function sampleBilinearYUp(
+  buf: Uint8Array, w: number, h: number, fx: number, fy: number, out: Float32Array,
+): void {
+  const cx = fx < 0 ? 0 : fx > w - 1 ? w - 1 : fx;
+  const cy = fy < 0 ? 0 : fy > h - 1 ? h - 1 : fy;
+  const x0 = Math.floor(cx), y0 = Math.floor(cy);
+  const x1 = x0 + 1 < w ? x0 + 1 : x0;
+  const y1 = y0 + 1 < h ? y0 + 1 : y0;
+  const tx = cx - x0, ty = cy - y0;
+  const w00 = (1 - tx) * (1 - ty), w10 = tx * (1 - ty), w01 = (1 - tx) * ty, w11 = tx * ty;
+  const i00 = (y0 * w + x0) * 4, i10 = (y0 * w + x1) * 4;
+  const i01 = (y1 * w + x0) * 4, i11 = (y1 * w + x1) * 4;
+  const a00 = (buf[i00 + 3] / 255) * w00;
+  const a10 = (buf[i10 + 3] / 255) * w10;
+  const a01 = (buf[i01 + 3] / 255) * w01;
+  const a11 = (buf[i11 + 3] / 255) * w11;
+  const a = a00 + a10 + a01 + a11;
+  if (a <= 1e-6) {
+    out[0] = 0; out[1] = 0; out[2] = 0; out[3] = 0;
+    return;
+  }
+  const invA = 1 / (255 * a);
+  out[0] = (buf[i00] * a00 + buf[i10] * a10 + buf[i01] * a01 + buf[i11] * a11) * invA;
+  out[1] = (buf[i00 + 1] * a00 + buf[i10 + 1] * a10 + buf[i01 + 1] * a01 + buf[i11 + 1] * a11) * invA;
+  out[2] = (buf[i00 + 2] * a00 + buf[i10 + 2] * a10 + buf[i01 + 2] * a01 + buf[i11 + 2] * a11) * invA;
+  out[3] = a;
+}
+
+function applyColorMatrixStraight(buf: Uint8Array, m: readonly number[]): void {
+  for (let i = 0; i < buf.length; i += 4) {
+    const a = buf[i + 3] / 255;
+    if (a === 0 && m[16] === 0 && m[17] === 0 && m[18] === 0 && m[19] === 0) continue;
+    const r = buf[i] / 255, g = buf[i + 1] / 255, b = buf[i + 2] / 255;
+    const nr = r * m[0] + g * m[4] + b * m[8] + a * m[12] + m[16];
+    const ng = r * m[1] + g * m[5] + b * m[9] + a * m[13] + m[17];
+    const nb = r * m[2] + g * m[6] + b * m[10] + a * m[14] + m[18];
+    const na = r * m[3] + g * m[7] + b * m[11] + a * m[15] + m[19];
+    buf[i] = clampByte(nr * 255);
+    buf[i + 1] = clampByte(ng * 255);
+    buf[i + 2] = clampByte(nb * 255);
+    buf[i + 3] = clampByte(na * 255);
+  }
+}
+
+function blendPremulOverDst(
+  srcR: number, srcG: number, srcB: number, srcA: number,
+  dstR: number, dstG: number, dstB: number, dstA: number,
+  blend: number, out: Float32Array,
+): void {
+  const sPr = srcR * srcA, sPg = srcG * srcA, sPb = srcB * srcA;
+  const dPr = dstR * dstA, dPg = dstG * dstA, dPb = dstB * dstA;
+  const invS = 1 - srcA;
+  let oPr: number, oPg: number, oPb: number, oA: number;
+  if (blend === 2) {
+    oPr = Math.min(1, sPr + dPr); oPg = Math.min(1, sPg + dPg); oPb = Math.min(1, sPb + dPb);
+    oA = Math.min(1, srcA + dstA);
+  } else if (blend === 3) {
+    oPr = Math.max(0, dPr - sPr); oPg = Math.max(0, dPg - sPg); oPb = Math.max(0, dPb - sPb);
+    oA = dstA;
+  } else if (blend === 4) {
+    oPr = sPr * dPr + dPr * invS; oPg = sPg * dPg + dPg * invS; oPb = sPb * dPb + dPb * invS;
+    oA = dstA;
+  } else if (blend === 5) {
+    oPr = sPr * dstA + dPr * invS; oPg = sPg * dstA + dPg * invS; oPb = sPb * dstA + dPb * invS;
+    oA = dstA;
+  } else {
+    oPr = sPr + dPr * invS; oPg = sPg + dPg * invS; oPb = sPb + dPb * invS;
+    oA = srcA + dstA * invS;
+  }
+  if (oA <= 1e-6) {
+    out[0] = 0; out[1] = 0; out[2] = 0; out[3] = 0;
+  } else {
+    const invA = 1 / oA;
+    out[0] = Math.min(1, Math.max(0, oPr * invA));
+    out[1] = Math.min(1, Math.max(0, oPg * invA));
+    out[2] = Math.min(1, Math.max(0, oPb * invA));
+    out[3] = Math.min(1, Math.max(0, oA));
+  }
+}
+
+const sampleScratch = new Float32Array(4);
+const maskSampleScratch = new Float32Array(4);
+const blendScratch = new Float32Array(4);
+
 /** GPU atlas and transformed-frame cache. References returned in a frame stay
  * valid until endFrame; old textures are evicted only after that frame. */
 export class GLTextures {
@@ -121,6 +214,7 @@ export class GLTextures {
   private surfaceTiles = new WeakMap<GPUSurface, Map<number, number>>();
   private atlasPages: AtlasPage[] = [];
   private atlasSlots = new Map<string, AtlasSlot>();
+  private filterIconPixels = new WeakMap<object, { rawId: number; w: number; h: number; yUp: Uint8Array }>();
   // A single cold atlas must also fit the budget on the CPU upload fallback.
   static wholeAtlasPixels = UPLOAD_PIXEL_BUDGET;
   private uploadedPixels = 0;
@@ -141,6 +235,9 @@ export class GLTextures {
     let id = this.ids.get(value);
     if (id === undefined) { id = ++this.nextId; this.ids.set(value, id); }
     return id;
+  }
+  surfaceId(surface: GPUSurface): number {
+    return this.id(surface);
   }
   beginFrame(burstUploads = false): void {
     this.burstUploads = burstUploads;
@@ -182,6 +279,7 @@ export class GLTextures {
       this.gpu.destroy(entry.surface);
     }
     this.decoded = new WeakMap();
+    this.filterIconPixels = new WeakMap();
     this.entries.clear(); this.bySurface = new WeakMap(); this.surfaceTiles = new WeakMap(); this.bytes = 0;
   }
   private touch(entry: TextureEntry) {
@@ -354,6 +452,237 @@ export class GLTextures {
     } finally { this.gpu.destroy(premultiplied); }
     this.put(key, surface);
     return surface;
+  }
+
+  /** Extract straight-RGBA Y-up bytes for a rectangular sub-region of a loaded icon. */
+  private extractRegionYUp(
+    image: HTMLImageElement | HTMLCanvasElement,
+    raw: GLRawPixels | null | undefined,
+    ax: number, ay: number, aw: number, ah: number,
+  ): Uint8Array | null {
+    const iw = image instanceof HTMLImageElement ? image.naturalWidth : image.width;
+    const ih = image instanceof HTMLImageElement ? image.naturalHeight : image.height;
+    if (!Number.isFinite(iw) || !Number.isFinite(ih) || iw <= 0 || ih <= 0
+        || ax < 0 || ay < 0 || aw <= 0 || ah <= 0 || ax + aw > iw || ay + ah > ih) return null;
+    if (raw && raw.width === iw && raw.height === ih && raw.data.length === iw * ih * 4) {
+      const out = new Uint8Array(aw * ah * 4);
+      const stride = iw * 4, row = aw * 4;
+      for (let y = 0; y < ah; y++) {
+        const from = (ay + y) * stride + ax * 4;
+        out.set(raw.data.subarray(from, from + row), (ah - y - 1) * row);
+      }
+      return out;
+    }
+    const banded = bandPixelsFlipped(image, ax, ay, aw, ah);
+    if (banded) return banded.slice();
+    const crop = cropCanvas(aw, ah);
+    const ctx = crop.getContext('2d', { willReadFrequently: true });
+    if (!ctx || typeof ctx.clearRect !== 'function' || typeof ctx.drawImage !== 'function' || typeof ctx.getImageData !== 'function') return null;
+    ctx.clearRect(0, 0, aw, ah);
+    ctx.drawImage(image, ax, ay, aw, ah, 0, 0, aw, ah);
+    const imgData = ctx.getImageData(0, 0, aw, ah);
+    if (imgData.data.length !== aw * ah * 4) return null;
+    const out = new Uint8Array(aw * ah * 4);
+    const row = aw * 4;
+    for (let y = 0; y < ah; y++) {
+      const from = y * row;
+      out.set(imgData.data.subarray(from, from + row), (ah - y - 1) * row);
+    }
+    return out;
+  }
+
+  /** Cached Y-up straight-RGBA pixels of a static filter icon's first physical DMI cell. */
+  private filterIconYUp(path: string): { w: number; h: number; yUp: Uint8Array } | null {
+    const loaded = icon(path);
+    if (!loaded) return null;
+    const raw = rawPixels.get(loaded.img);
+    const rawId = raw ? this.id(raw) : 0;
+    const cached = this.filterIconPixels.get(loaded.img);
+    if (cached && cached.rawId === rawId) return cached;
+    const w = loaded.meta.w, h = loaded.meta.h;
+    const yUp = this.extractRegionYUp(loaded.img, raw, 0, 0, w, h);
+    if (!yUp) return null;
+    const entry = { rawId, w, h, yUp };
+    this.filterIconPixels.set(loaded.img, entry);
+    return entry;
+  }
+
+  /** CPU-bake a static-icon `displace` / `layer` filter chain straight into the
+   * 2048x2048 dynamic shelf atlas, collapsing hundreds of offscreen FBO/RenderPass
+   * groups (e.g. TG13 custom-height human clothing overlays) into plain atlas quads. */
+  bakedFilterFrame(
+    image: HTMLImageElement | HTMLCanvasElement,
+    raw: GLRawPixels | null | undefined,
+    sx: number, sy: number, width: number, height: number,
+    pad: number,
+    baseColorMatrices: readonly (readonly number[])[],
+    filters: readonly CpuBakedFilter[],
+    cacheSuffix: string,
+  ): GLTextureRegion | null {
+    const outW = width + pad * 2, outH = height + pad * 2;
+    if (outW <= 0 || outH <= 0 || outW > DYNAMIC_ATLAS_MAX_FRAME || outH > DYNAMIC_ATLAS_MAX_FRAME) return null;
+    if (this.limit < DYNAMIC_ATLAS_BYTES || typeof this.gpu.upload !== 'function') return null;
+    const rawId = raw ? this.id(raw) : 0;
+    const key = `baked:${this.id(image)}:${rawId}:${sx},${sy},${width}x${height}:${pad}:${cacheSuffix}`;
+    const existingSlot = this.atlasSlots.get(key);
+    if (existingSlot && existingSlot.alive) {
+      this.touchAtlasSlot(existingSlot);
+      return existingSlot.region;
+    }
+    const existingSurf = this.get(key);
+    if (existingSurf) return { image: existingSurf, uv: [0, 0, 1, 1] };
+
+    // Resolve all filter icons before doing any pixel work.
+    const iconData: { w: number; h: number; yUp: Uint8Array }[] = [];
+    for (let i = 0; i < filters.length; i++) {
+      const fIcon = this.filterIconYUp(filters[i].icon);
+      if (!fIcon) return null;
+      iconData.push(fIcon);
+    }
+    const srcCell = this.extractRegionYUp(image, raw, sx, sy, width, height);
+    if (!srcCell) return null;
+
+    // Place source sprite centered in padded outW x outH Y-up buffer.
+    let cur = new Uint8Array(outW * outH * 4);
+    const rowBytes = width * 4;
+    for (let y = 0; y < height; y++) {
+      const dstOff = ((pad + y) * outW + pad) * 4;
+      cur.set(srcCell.subarray(y * rowBytes, y * rowBytes + rowBytes), dstOff);
+    }
+    for (let ci = 0; ci < baseColorMatrices.length; ci++) {
+      applyColorMatrixStraight(cur, baseColorMatrices[ci]);
+    }
+
+    // Apply each static-icon displace/layer filter sequentially in exact Y-up texel space.
+    let next = new Uint8Array(outW * outH * 4);
+    for (let fi = 0; fi < filters.length; fi++) {
+      const f = filters[fi];
+      const fIcon = iconData[fi];
+      if (f.type === 'displace') {
+        const mw = fIcon.w, mh = fIcon.h, mask = fIcon.yUp;
+        const mbX = (outW - mw) * 0.5 + f.x;
+        const mbY = (outH - mh) * 0.5 + f.y;
+        const sizeScale = (255 / 128) * f.size;
+        const overlayOrig = (f.flags & 1) !== 0;
+        next.fill(0);
+        for (let oy = 0; oy < outH; oy++) {
+          const fragY = oy + 0.5;
+          const localY = fragY - mbY;
+          const inY = localY > 0 && localY <= mh;
+          for (let ox = 0; ox < outW; ox++) {
+            const fragX = ox + 0.5;
+            const localX = fragX - mbX;
+            let pullX = 0, pullY = 0;
+            if (inY && localX >= 0 && localX < mw) {
+              sampleBilinearYUp(mask, mw, mh, localX - 0.5, localY - 0.5, maskSampleScratch);
+              const sc = sizeScale * maskSampleScratch[3];
+              pullX = (maskSampleScratch[0] - 128 / 255) * sc;
+              pullY = -(maskSampleScratch[1] - 128 / 255) * sc;
+            }
+            const sx2 = fragX + pullX, sy2 = fragY + pullY;
+            let dr = 0, dg = 0, db = 0, da = 0;
+            if (sx2 >= 0 && sy2 >= 0 && sx2 <= outW && sy2 <= outH) {
+              sampleBilinearYUp(cur, outW, outH, sx2 - 0.5, sy2 - 0.5, sampleScratch);
+              dr = sampleScratch[0]; dg = sampleScratch[1]; db = sampleScratch[2]; da = sampleScratch[3];
+            }
+            const dstOff = (oy * outW + ox) * 4;
+            if (overlayOrig) {
+              const or = cur[dstOff] / 255, og = cur[dstOff + 1] / 255, ob = cur[dstOff + 2] / 255, oa = cur[dstOff + 3] / 255;
+              const a = da + oa * (1 - da);
+              if (a > 1e-6) {
+                const invA = 1 / a;
+                next[dstOff] = clampByte((dr * da + or * oa * (1 - da)) * invA * 255);
+                next[dstOff + 1] = clampByte((dg * da + og * oa * (1 - da)) * invA * 255);
+                next[dstOff + 2] = clampByte((db * da + ob * oa * (1 - da)) * invA * 255);
+                next[dstOff + 3] = clampByte(a * 255);
+              }
+            } else if (da > 0) {
+              next[dstOff] = clampByte(dr * 255);
+              next[dstOff + 1] = clampByte(dg * 255);
+              next[dstOff + 2] = clampByte(db * 255);
+              next[dstOff + 3] = clampByte(da * 255);
+            }
+          }
+        }
+      } else {
+        // Static-icon `layer` filter (matches GLPlaneGraph.applyFilters layer + GLCompositor blend modes 0..5).
+        let layerBuf = fIcon.yUp;
+        if (f.matrix) {
+          layerBuf = layerBuf.slice();
+          applyColorMatrixStraight(layerBuf, f.matrix);
+        }
+        const lw = fIcon.w, lh = fIcon.h;
+        const lx0 = (outW - lw) * 0.5 + f.x;
+        const ly0 = (outH - lh) * 0.5 + f.y;
+        next.fill(0);
+        for (let oy = 0; oy < outH; oy++) {
+          const ly = oy + 0.5 - ly0;
+          const inY = ly >= 0 && ly < lh;
+          for (let ox = 0; ox < outW; ox++) {
+            const dstOff = (oy * outW + ox) * 4;
+            const br = cur[dstOff] / 255, bg = cur[dstOff + 1] / 255, bb = cur[dstOff + 2] / 255, ba = cur[dstOff + 3] / 255;
+            const lx = ox + 0.5 - lx0;
+            let lr = 0, lg = 0, lb = 0, la = 0;
+            if (inY && lx >= 0 && lx < lw) {
+              const ilx = Math.min(lw - 1, Math.max(0, Math.floor(lx)));
+              const ily = Math.min(lh - 1, Math.max(0, Math.floor(ly)));
+              const lOff = (ily * lw + ilx) * 4;
+              lr = layerBuf[lOff] / 255; lg = layerBuf[lOff + 1] / 255; lb = layerBuf[lOff + 2] / 255; la = layerBuf[lOff + 3] / 255;
+            }
+            if (f.underlay) {
+              blendPremulOverDst(br, bg, bb, ba, lr, lg, lb, la, f.blend, blendScratch);
+            } else {
+              blendPremulOverDst(lr, lg, lb, la, br, bg, bb, ba, f.blend, blendScratch);
+            }
+            if (blendScratch[3] > 0) {
+              next[dstOff] = clampByte(blendScratch[0] * 255);
+              next[dstOff + 1] = clampByte(blendScratch[1] * 255);
+              next[dstOff + 2] = clampByte(blendScratch[2] * 255);
+              next[dstOff + 3] = clampByte(blendScratch[3] * 255);
+            }
+          }
+        }
+      }
+      const tmp = cur; cur = next; next = tmp;
+    }
+
+    const isBinary = binaryAlpha(cur);
+    const packed = this.allocateAtlasSlot(outW, outH, isBinary);
+    if (packed) {
+      const { page, shelf, x, y } = packed;
+      try {
+        this.gpu.upload(page.surface, cur, [x, y, outW, outH]);
+      } catch (error) {
+        shelf.freeX.push(x);
+        throw error;
+      }
+      const slotUv: GLTextureRegion['uv'] = [
+        x / DYNAMIC_ATLAS_SIZE,
+        y / DYNAMIC_ATLAS_SIZE,
+        (x + outW) / DYNAMIC_ATLAS_SIZE,
+        (y + outH) / DYNAMIC_ATLAS_SIZE,
+      ];
+      const slot: AtlasSlot = {
+        isSlot: true, owner: this,
+        key, page, shelf, x, y, epoch: this.epoch, alive: true,
+        region: { image: page.surface, uv: slotUv },
+      };
+      this.atlasSlots.set(key, slot);
+      Object.defineProperty(slotUv, ATLAS_SLOT_SYM, { value: slot, enumerable: false });
+      page.slots.add(slot);
+      this.touch(page.entry);
+      return slot.region;
+    }
+    const surface = this.gpu.create(outW, outH);
+    try {
+      this.gpu.upload(surface, cur);
+      surface.binaryAlpha = isBinary;
+    } catch (error) {
+      this.gpu.destroy(surface);
+      throw error;
+    }
+    this.put(key, surface);
+    return { image: surface, uv: [0, 0, 1, 1] };
   }
 
   /** Filter icons use the first physical DMI cell, like the Canvas icon mask.

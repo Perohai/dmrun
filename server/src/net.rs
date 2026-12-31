@@ -396,6 +396,7 @@ impl WsOut {
                 Some("winset" | "winclone") => out
                     .send_event_ordered(Kind::Event, outbound::Payload::Text(msg), true)
                     .map_err(|p| std::sync::mpsc::SendError(p.into_text())),
+                Some("flick") => out.send(Kind::ViewBarrier, msg),
                 _ => out.send(Kind::Event, msg),
             },
             #[cfg(test)]
@@ -417,6 +418,7 @@ impl WsOut {
                     (Kind::Bulk(outbound::BulkKind::Ui), false)
                 }
                 Some("winset" | "winclone") => (Kind::Event, true),
+                Some("flick") => (Kind::ViewBarrier, false),
                 _ => (Kind::Event, false),
             };
             let _ = out.send_event_ordered(kind, outbound::Payload::Shared(msg.clone()), follow_ui);

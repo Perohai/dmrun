@@ -20,6 +20,8 @@ pub const MEGA_ATLAS_MAX_LAYERS_LOW_VRAM: u32 = 12;
 pub const MEGA_ATLAS_ULTRA_VRAM_MB: u64 = 10_240;
 /// Key prefix identifying ephemeral rasterized BYOND `maptext` textures in the Mega-Atlas.
 pub const EPHEMERAL_MAPTEXT_PREFIX: &str = "__mt__:";
+/// Key prefix identifying ephemeral CPU-baked `displace`/`layer`/composite sprites in the Mega-Atlas.
+pub const EPHEMERAL_DISPLACED_PREFIX: &str = "__disp__:";
 /// Choose the Mega-Atlas maximum layer budget for the active GPU adapter class.
 pub fn max_atlas_layers_for_gpu(is_integrated_or_software: bool, device_max_layers: u32) -> u32 {
     let tier_cap = if is_integrated_or_software {
@@ -148,6 +150,13 @@ struct Shelf {
     cursor_x: u32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PageKind {
+    Persistent,
+    EphemeralMaptext,
+    EphemeralDisplaced,
+}
+
 #[derive(Debug, Clone)]
 struct AtlasPage {
     shelves: Vec<Shelf>,
@@ -159,9 +168,9 @@ struct AtlasPage {
     generation: u64,
     keys: Vec<String>,
     pinned: bool,
-    /// Dedicated ephemeral page reserved exclusively for `__mt__:` maptext entries so
-    /// runechat/tooltip churn can be recycled cleanly without polluting or evicting DMI sheets.
-    ephemeral_only: bool,
+    /// Isolates ephemeral `__mt__:` maptext and `__disp__:` CPU-baked sprite pages from
+    /// durable DMI sprite sheets so churn recycles cleanly without evicting DMI sheets.
+    kind: PageKind,
 }
 
 impl AtlasPage {
@@ -174,11 +183,11 @@ impl AtlasPage {
             generation: 1,
             keys: Vec::new(),
             pinned,
-            ephemeral_only: false,
+            kind: PageKind::Persistent,
         }
     }
 
-    fn new_ephemeral(frame_id: u64) -> Self {
+    fn new_ephemeral(frame_id: u64, kind: PageKind) -> Self {
         Self {
             shelves: Vec::new(),
             next_y: 0,
@@ -187,8 +196,13 @@ impl AtlasPage {
             generation: 1,
             keys: Vec::new(),
             pinned: false,
-            ephemeral_only: true,
+            kind,
         }
+    }
+
+    #[inline]
+    fn is_ephemeral(&self) -> bool {
+        self.kind != PageKind::Persistent
     }
 
     fn clear_for_reuse(&mut self, frame_id: u64) -> Vec<String> {
@@ -371,7 +385,7 @@ impl ShelfAtlasAllocator {
         for (idx, page) in self.pages.iter_mut().enumerate() {
             let _ = page.clear_for_reuse(0);
             if idx > 0 {
-                page.ephemeral_only = false;
+                page.kind = PageKind::Persistent;
             }
         }
         if let Some(fb) = fallback {
@@ -425,13 +439,33 @@ impl ShelfAtlasAllocator {
         let h = height.clamp(1, max_dim);
         let padded_w = w + ATLAS_GUTTER_PX * 2;
         let padded_h = h + ATLAS_GUTTER_PX * 2;
-        let is_ephemeral = key.starts_with(EPHEMERAL_MAPTEXT_PREFIX) && self.max_layers >= 3;
+        let target_kind = if key.starts_with(EPHEMERAL_MAPTEXT_PREFIX) && self.max_layers >= 3 {
+            PageKind::EphemeralMaptext
+        } else if key.starts_with(EPHEMERAL_DISPLACED_PREFIX) && self.max_layers >= 4 {
+            PageKind::EphemeralDisplaced
+        } else {
+            PageKind::Persistent
+        };
 
-        if is_ephemeral {
-            let max_ephemeral_pages: usize = if self.max_layers >= 4 { 2 } else { 1 };
-            // 1. Try existing dedicated ephemeral maptext pages first.
+        if target_kind != PageKind::Persistent {
+            let max_ephemeral_pages: usize = match target_kind {
+                PageKind::EphemeralMaptext => {
+                    if self.max_layers >= 4 { 2 } else { 1 }
+                }
+                PageKind::EphemeralDisplaced => {
+                    if self.max_layers >= 16 {
+                        4
+                    } else if self.max_layers >= 8 {
+                        2
+                    } else {
+                        1
+                    }
+                }
+                PageKind::Persistent => 0,
+            };
+            // 1. Try existing dedicated ephemeral pages of the matching kind first.
             for (layer_idx, page) in self.pages.iter_mut().enumerate() {
-                if page.ephemeral_only {
+                if page.kind == target_kind {
                     if let Some((px, py)) = page.try_place(self.page_size, padded_w, padded_h) {
                         let region =
                             self.commit_region(layer_idx as u32, key, px, py, w, h, frame_id);
@@ -445,11 +479,11 @@ impl ShelfAtlasAllocator {
                 }
             }
 
-            let eph_count = self.pages.iter().filter(|p| p.ephemeral_only).count();
+            let eph_count = self.pages.iter().filter(|p| p.kind == target_kind).count();
             // 2. Allocate a fresh dedicated ephemeral layer (capped at `max_ephemeral_pages`).
             if eph_count < max_ephemeral_pages && (self.pages.len() as u32) < self.max_layers {
                 let layer_idx = self.pages.len();
-                let mut page = AtlasPage::new_ephemeral(frame_id);
+                let mut page = AtlasPage::new_ephemeral(frame_id, target_kind);
                 let (px, py) = page.try_place(self.page_size, padded_w, padded_h)?;
                 self.pages.push(page);
                 let region = self.commit_region(layer_idx as u32, key, px, py, w, h, frame_id);
@@ -461,20 +495,20 @@ impl ShelfAtlasAllocator {
                 });
             }
 
-            // 3. Recycle the least-recently-used ephemeral page without evicting sprite sheets
-            //    or bumping sprite `evictions` (prevents full static-sprite table rebuilds!).
+            // 3. Recycle the least-recently-used ephemeral page of the matching kind without
+            //    evicting durable DMI sheets or bumping sprite `evictions`.
             let victim_idx = self
                 .pages
                 .iter()
                 .enumerate()
-                .filter(|(_, p)| p.ephemeral_only && p.last_used_frame < frame_id)
+                .filter(|(_, p)| p.kind == target_kind && p.last_used_frame < frame_id)
                 .min_by_key(|(_, p)| p.last_used_frame)
                 .map(|(i, _)| i)
                 .or_else(|| {
                     self.pages
                         .iter()
                         .enumerate()
-                        .filter(|(_, p)| p.ephemeral_only)
+                        .filter(|(_, p)| p.kind == target_kind)
                         .min_by_key(|(_, p)| p.last_used_frame)
                         .map(|(i, _)| i)
                 });
@@ -498,7 +532,7 @@ impl ShelfAtlasAllocator {
 
         // 1. Try placing into any active non-ephemeral page.
         for (layer_idx, page) in self.pages.iter_mut().enumerate() {
-            if page.ephemeral_only {
+            if page.is_ephemeral() {
                 continue;
             }
             if let Some((px, py)) = page.try_place(self.page_size, padded_w, padded_h) {
@@ -535,7 +569,7 @@ impl ShelfAtlasAllocator {
             .pages
             .iter()
             .enumerate()
-            .filter(|(_, p)| !p.pinned && !p.ephemeral_only && p.last_used_frame < frame_id)
+            .filter(|(_, p)| !p.pinned && !p.is_ephemeral() && p.last_used_frame < frame_id)
             .min_by_key(|(_, p)| p.last_used_frame)
             .map(|(i, _)| i)
             .or_else(|| {
@@ -550,7 +584,7 @@ impl ShelfAtlasAllocator {
                 self.pages
                     .iter()
                     .enumerate()
-                    .filter(|(_, p)| !p.pinned && !p.ephemeral_only)
+                    .filter(|(_, p)| !p.pinned && !p.is_ephemeral())
                     .min_by_key(|(_, p)| p.last_used_frame)
                     .map(|(i, _)| i)
             })
@@ -570,9 +604,9 @@ impl ShelfAtlasAllocator {
                     .map(|(i, _)| i)
             })?;
 
-        let was_ephemeral = self.pages[victim_idx].ephemeral_only;
+        let was_ephemeral = self.pages[victim_idx].is_ephemeral();
         let evicted_keys = self.pages[victim_idx].clear_for_reuse(frame_id);
-        self.pages[victim_idx].ephemeral_only = false;
+        self.pages[victim_idx].kind = target_kind;
         for k in evicted_keys {
             self.entries.remove(&k);
         }
@@ -595,7 +629,7 @@ impl ShelfAtlasAllocator {
     pub fn ephemeral_entry_count(&self) -> usize {
         self.pages
             .iter()
-            .filter(|p| p.ephemeral_only)
+            .filter(|p| p.kind == PageKind::EphemeralMaptext)
             .map(|p| p.keys.len())
             .sum()
     }
@@ -611,7 +645,9 @@ impl ShelfAtlasAllocator {
                 .iter()
                 .enumerate()
                 .filter(|(_, p)| {
-                    p.ephemeral_only && !p.keys.is_empty() && p.last_used_frame < current_frame_id
+                    p.kind == PageKind::EphemeralMaptext
+                        && !p.keys.is_empty()
+                        && p.last_used_frame < current_frame_id
                 })
                 .min_by_key(|(_, p)| p.last_used_frame)
                 .map(|(i, _)| i)
@@ -1534,5 +1570,47 @@ mod tests {
         assert_eq!(alloc.peek("icons/hud/screen_midnight.dmi"), Some(hud.region));
         assert_eq!(alloc.peek("icons/obj/target.dmi_other"), Some(sibling.region));
         assert_eq!(alloc.peek(FALLBACK_KEY), Some(fb.region));
+    }
+
+    #[test]
+    fn ephemeral_displaced_pages_isolate_from_durable_sheets_and_maptext() {
+        let mut alloc = ShelfAtlasAllocator::new(256, 8);
+        alloc.pin_layer(0, true);
+        let _ = alloc.allocate(FALLBACK_KEY, 2, 2, 0).expect("fallback");
+        let durable = alloc
+            .allocate("icons/mob/human.dmi", 200, 200, 1)
+            .expect("durable");
+        let mt = alloc
+            .allocate(&format!("{EPHEMERAL_MAPTEXT_PREFIX}bubble_1"), 120, 32, 2)
+            .expect("maptext");
+        assert_ne!(mt.region.layer, durable.region.layer);
+
+        // Allocate enough 120x120 displaced overlays to overflow dedicated displaced pages and force recycling.
+        let mut disp_layers = std::collections::HashSet::new();
+        for i in 0..16u64 {
+            let key = format!("{EPHEMERAL_DISPLACED_PREFIX}{i:032x}");
+            let out = alloc.allocate(&key, 120, 120, i + 3).expect("displaced");
+            disp_layers.insert(out.region.layer);
+            assert_ne!(out.region.layer, durable.region.layer);
+            assert_ne!(out.region.layer, mt.region.layer);
+        }
+        assert!(disp_layers.len() <= 2, "max_layers=8 caps displaced pages at 2");
+        assert!(alloc.ephemeral_evictions() >= 1);
+        assert_eq!(
+            alloc.evictions(),
+            0,
+            "displaced cache recycling must never evict durable DMI sheets"
+        );
+        assert_eq!(alloc.peek("icons/mob/human.dmi"), Some(durable.region));
+        assert_eq!(
+            alloc.peek(&format!("{EPHEMERAL_MAPTEXT_PREFIX}bubble_1")),
+            Some(mt.region),
+            "displaced cache recycling must not evict maptext pages"
+        );
+        assert_eq!(
+            alloc.ephemeral_entry_count(),
+            1,
+            "ephemeral_entry_count tracks maptext only so maptext pruning spares displaced pages"
+        );
     }
 }

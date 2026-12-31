@@ -285,6 +285,9 @@ fn log_fast_init_complete(summary: FastInitSummary) {
 
 #[derive(Default)]
 struct InputQueue {
+    /// Immediate control events (such as `NetEvent::Turn` for the native BYOND
+    /// listener accept gate) that must never wait behind 70 players' `Input` lanes.
+    priority: VecDeque<(Instant, net::NetEvent)>,
     lanes: HashMap<Option<u64>, InputLane>,
     ready: VecDeque<Option<u64>>,
     last_overflow_log: Option<Instant>,
@@ -292,10 +295,39 @@ struct InputQueue {
 
 #[derive(Default)]
 struct InputLane {
+    /// Interactive / movement / click / command inputs (FIFO, prioritized over topics).
     events: VecDeque<(Instant, net::NetEvent)>,
+    /// Deferred `topic` (TGUI/HTML link) inputs kept FIFO relative to each other
+    /// so a bursty TGUI storm can never starve this player's movement or clicks.
+    topics: VecDeque<(Instant, net::NetEvent)>,
     out: Option<net::WsOut>,
     input_bytes: usize,
     closing: bool,
+}
+
+impl InputLane {
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.events.is_empty() && self.topics.is_empty()
+    }
+
+    #[inline]
+    fn total_len(&self) -> usize {
+        self.events.len() + self.topics.len()
+    }
+}
+
+#[inline]
+fn is_topic_input(text: &str) -> bool {
+    let t = text.trim_start();
+    t.starts_with("{\"t\":\"topic\"") || (t.contains("\"t\":\"topic\"") && {
+        #[derive(serde::Deserialize)]
+        struct Tag<'a> {
+            #[serde(borrow)]
+            t: std::borrow::Cow<'a, str>,
+        }
+        serde_json::from_str::<Tag<'_>>(t).is_ok_and(|m| m.t == "topic")
+    })
 }
 
 /// Let each ready lane take a turn before spending the rest of the soft
@@ -303,6 +335,7 @@ struct InputLane {
 struct InputSlice {
     turns: usize,
     processed: usize,
+    topics_processed: usize,
     max_input_wait: Duration,
     limit: usize,
     soft_deadline: Instant,
@@ -314,6 +347,7 @@ impl InputSlice {
         Self {
             turns,
             processed: 0,
+            topics_processed: 0,
             max_input_wait: Duration::ZERO,
             limit: (clients * 2).max(turns).max(64),
             soft_deadline: start + budget / 5,
@@ -329,6 +363,13 @@ impl InputSlice {
             return false;
         }
         self.processed < self.turns || now < self.soft_deadline
+    }
+
+    #[inline]
+    fn permits_topic(&self, now: Instant) -> bool {
+        // Reserve room in the tick budget so bursty 70-player TGUI topic storms
+        // never exhaust the slice before interactive movement/click inputs run.
+        self.topics_processed < 16 || now < self.soft_deadline
     }
 }
 
@@ -408,6 +449,10 @@ impl InputQueue {
 
     fn push(&mut self, queued: Instant, event: net::NetEvent) {
         use net::NetEvent::*;
+        if matches!(event, Turn(_)) {
+            self.priority.push_back((queued, event));
+            return;
+        }
         // Keep native setup and input together until NativeReady identifies
         // the attached client. Standalone world.Topic also uses this lane.
         let key = match &event {
@@ -417,7 +462,8 @@ impl InputQueue {
             _ => None,
         };
         let lane = self.lanes.entry(key).or_default();
-        let was_empty = lane.events.is_empty();
+        let was_empty = lane.is_empty();
+        let mut is_topic = false;
         match &event {
             Connect { out, .. } => lane.out = Some(out.clone()),
             Input { text, .. } if key.is_some() => {
@@ -439,14 +485,16 @@ impl InputQueue {
                             return;
                         }
                     }
+                } else {
+                    is_topic = is_topic_input(text);
                 }
-                if lane.events.len() >= MAX_PENDING_INPUTS
+                if lane.total_len() >= MAX_PENDING_INPUTS
                     || text.capacity() > MAX_PENDING_INPUT_BYTES - lane.input_bytes
                 {
                     if pointer.is_none() {
                         lane.closing = true;
                         let conn = key.unwrap();
-                        let len = lane.events.len();
+                        let len = lane.total_len();
                         let bytes = lane.input_bytes;
                         let msg_bytes = text.capacity();
                         out.close_with_reason("input_queue_overflow");
@@ -469,37 +517,65 @@ impl InputQueue {
         if was_empty {
             self.ready.push_back(key);
         }
-        lane.events.push_back((queued, event));
+        if is_topic {
+            lane.topics.push_back((queued, event));
+        } else {
+            lane.events.push_back((queued, event));
+        }
     }
 
     fn pop(&mut self, slice: &mut InputSlice, now: Instant) -> Option<net::NetEvent> {
+        if let Some((_, event)) = self.priority.pop_front() {
+            // Accept-gate Turn handshakes are sub-microsecond and must never starve behind player inputs.
+            return Some(event);
+        }
         if !slice.permits(now) {
             return None;
         }
-        let key = self.ready.pop_front()?;
-        let lane = self.lanes.get_mut(&key).unwrap();
-        let (queued, event) = lane.events.pop_front().unwrap();
-        if matches!(event, net::NetEvent::Input { .. }) {
-            slice.max_input_wait = slice.max_input_wait.max(now.saturating_duration_since(queued));
-        }
-        if key.is_some() {
-            if let net::NetEvent::Input { text, .. } = &event {
-                lane.input_bytes -= text.capacity();
+        let allow_topic = slice.permits_topic(now);
+        let ready_len = self.ready.len();
+        for _ in 0..ready_len {
+            let key = self.ready.pop_front()?;
+            let lane = self.lanes.get_mut(&key).unwrap();
+            let popped = if let Some(ev) = lane.events.pop_front() {
+                Some((ev, false))
+            } else if allow_topic {
+                lane.topics.pop_front().map(|ev| (ev, true))
+            } else {
+                None
+            };
+            let Some(((queued, event), from_topic)) = popped else {
+                // This lane only has deferred topics while topic budget is exhausted; keep it queued for next tick.
+                self.ready.push_back(key);
+                continue;
+            };
+            if matches!(event, net::NetEvent::Input { .. }) {
+                slice.max_input_wait = slice.max_input_wait.max(now.saturating_duration_since(queued));
             }
+            if from_topic {
+                slice.topics_processed += 1;
+            }
+            if key.is_some() {
+                if let net::NetEvent::Input { text, .. } = &event {
+                    lane.input_bytes -= text.capacity();
+                }
+            }
+            if key.is_some() && matches!(event, net::NetEvent::Disconnect { .. }) {
+                // A late admission reply cannot log in a closed connection.
+                self.lanes.remove(&key);
+            } else if !lane.is_empty() {
+                self.ready.push_back(key);
+            }
+            slice.processed += 1;
+            return Some(event);
         }
-        if key.is_some() && matches!(event, net::NetEvent::Disconnect { .. }) {
-            // A late admission reply cannot log in a closed connection.
-            self.lanes.remove(&key);
-        } else if !lane.events.is_empty() {
-            self.ready.push_back(key);
-        }
-        slice.processed += 1;
-        Some(event)
+        None
     }
 
     fn oldest_input(&self, now: Instant) -> Duration {
         self.ready.iter().filter_map(|key| {
-            self.lanes[key].events.iter().find_map(|(queued, event)| {
+            let lane = &self.lanes[key];
+            lane.events.iter().chain(lane.topics.iter()).find_map(|(queued, event)| {
                 matches!(event, net::NetEvent::Input { .. }).then_some(*queued)
             })
         }).min().map_or(Duration::ZERO, |queued| now.saturating_duration_since(queued))
@@ -4038,5 +4114,68 @@ address = "toml.example.com:8382"
         assert_eq!(parse_byond_hub_address("byond://1.2.3.4:7777/"), (Some("1.2.3.4"), Some(7777)));
         assert_eq!(parse_byond_hub_address(":8382"), (None, Some(8382)));
         assert_eq!(parse_byond_hub_address(""), (None, None));
+    }
+
+    #[test]
+    fn input_queue_prioritizes_turn_and_moves_over_topic_storm() {
+        let mut q = InputQueue::default();
+        let now = Instant::now();
+        for conn in 1..=70u64 {
+            let out = net::WsOut::test_browser_ext2();
+            q.push(now, net::NetEvent::Connect {
+                conn,
+                login: net::Login {
+                    key: format!("Crew_{conn}"),
+                    locale: "zh-Hans".into(),
+                    address: "127.0.0.1".into(),
+                    cid: format!("{conn}"),
+                    token: String::new(),
+                    view_delta: true,
+                },
+                out,
+            });
+        }
+        let mut drain_slice = InputSlice::new(now, Duration::from_secs(1), 70, 70);
+        while q.pop(&mut drain_slice, now).is_some() {}
+
+        for conn in 1..=20u64 {
+            for k in 0..20 {
+                q.push(now, net::NetEvent::Input {
+                    conn,
+                    text: format!(r#"{{"t":"topic","href":"?src=0x1;action=slider;val={k}"}}"#),
+                });
+            }
+            q.push(now, net::NetEvent::Input { conn, text: r#"{"t":"move","dir":1}"#.into() });
+        }
+        for conn in 21..=70u64 {
+            q.push(now, net::NetEvent::Input { conn, text: r#"{"t":"move","dir":4}"#.into() });
+        }
+        let (turn_tx, _turn_rx) = std::sync::mpsc::channel();
+        q.push(now, net::NetEvent::Turn(turn_tx));
+
+        let mut slice = InputSlice::new(now, Duration::from_millis(50), 70, 70);
+        let mut sim_now = now;
+        let mut turn_pop_idx: Option<usize> = None;
+        let mut moves_served = 0usize;
+        let mut topics_served = 0usize;
+        let mut pops = 0usize;
+        while let Some(ev) = q.pop(&mut slice, sim_now) {
+            pops += 1;
+            match ev {
+                net::NetEvent::Turn(_) => turn_pop_idx = Some(pops),
+                net::NetEvent::Input { text, .. } if text.contains("\"t\":\"topic\"") => {
+                    topics_served += 1;
+                    sim_now += Duration::from_micros(600);
+                }
+                net::NetEvent::Input { text, .. } if text.contains("\"t\":\"move\"") => {
+                    moves_served += 1;
+                    sim_now += Duration::from_micros(40);
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(turn_pop_idx, Some(1), "NetEvent::Turn accept gate must pop before player lanes");
+        assert_eq!(moves_served, 70, "all 70 player moves must be served without topic-storm starvation");
+        assert!(topics_served > 0 && topics_served <= 16);
     }
 }

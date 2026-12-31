@@ -2,12 +2,11 @@ use super::*;
 
 /// Cache key for the compiled multi-plane SS13 DAG topology & offscreen slot allocation.
 ///
-/// Keyed by `(view_rev, active_planes_sig, plane_masters_sig, target_size, quality_tier)` so
-/// 60–240 Hz camera glide frames reuse the compiled execution order, identity aliases, and
-/// register-allocated texture slots in O(1) without rebuilding the 23–26 plane DAG every frame.
+/// Keyed by `(active_planes_sig, plane_masters_sig, target_size, quality_tier)` so both
+/// 60–240 Hz camera glide frames AND steady-topology 20 Hz `view_delta` ticks reuse the
+/// compiled execution order, identity aliases, and register-allocated texture slots in O(1).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct PlaneDagCacheKey {
-    pub view_rev: u64,
     pub active_planes_sig: u64,
     pub plane_masters_sig: u64,
     pub target_size: (u32, u32),
@@ -220,7 +219,6 @@ pub(super) fn compile_or_reuse_plane_dag(
     let plane_masters_sig =
         compute_plane_masters_sig(masters, reduce_plane_filters, &mut mp.dag_sig_planes);
     let dag_key = PlaneDagCacheKey {
-        view_rev,
         active_planes_sig,
         plane_masters_sig,
         target_size,
@@ -241,6 +239,9 @@ pub(super) fn compile_or_reuse_plane_dag(
         && mp.dag_cache_key.as_ref() == Some(&dag_key)
         && mp.dag_cached_plan.is_some()
     {
+        for (name, pid) in &mp.sprite_target_planes {
+            mp.target_to_plane.entry(name.clone()).or_insert(*pid);
+        }
         mp.dag_cache_hits = mp.dag_cache_hits.wrapping_add(1);
         return (mp.dag_cached_plan.unwrap(), true);
     }
@@ -291,6 +292,12 @@ pub(super) fn compile_or_reuse_plane_dag(
                 &mut mp.target_to_plane,
                 &mut mp.sprite_target_names,
             );
+        }
+    }
+    mp.sprite_target_planes.clear();
+    for name in &mp.sprite_target_names {
+        if let Some(&pid) = mp.target_to_plane.get(name) {
+            mp.sprite_target_planes.push((name.clone(), pid));
         }
     }
     mp.all_planes.extend(masters.keys().copied());

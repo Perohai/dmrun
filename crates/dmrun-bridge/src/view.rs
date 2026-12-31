@@ -679,18 +679,29 @@ struct LayerView<'p, F> {
     remaining: usize,
     bytes: usize,
     see_invisible: u8,
+    /// Per-publish memo for leaf appearances (`layers` empty) keyed by `(app_id, dir)`,
+    /// avoiding hundreds of duplicate `sprite_resolved` JSON map builds for repeated turfs/items.
+    leaf_cache: HashMap<(u32, u8), Value>,
 }
 
 impl<'i, F: FnMut(u32) -> Option<&'i str>> LayerView<'_, F> {
     fn render(&mut self, id: u32, a: &Appearance, dir: u8) -> Value {
+        let has_layers = a.layers.iter().any(|v| !v.is_empty());
+        if !has_layers {
+            if let Some(cached) = self.leaf_cache.get(&(id, dir)) {
+                return cached.clone();
+            }
+        }
         let path = (self.icon)(a.slot);
         let mut sprite = a.sprite_resolved(path, &mut |s| (self.icon)(s));
         sprite["d"] = dir.into();
         sprite["m"] = a.mouse.into();
-        if a.layers.iter().any(|v| !v.is_empty()) {
+        if has_layers {
             let mut ancestors = vec![id];
             let mut remaining = MAX_LAYERS_PER_ATOM;
             self.children(a, a.slot, &mut sprite, &mut ancestors, &mut remaining);
+        } else {
+            self.leaf_cache.insert((id, dir), sprite.clone());
         }
         sprite
     }
@@ -1016,6 +1027,7 @@ pub(super) struct MapView {
     images: BTreeMap<u32, Option<images::TurfImage>>,
     opacity_gen: u64,
     los_cache: Option<LosCache>,
+    los_solid_scratch: Vec<bool>,
     last: Option<Snapshot>,
     dirty: bool,
 }
@@ -1597,7 +1609,9 @@ impl MapView {
             if see_thru {
                 visible.fill(true);
             } else {
-                let mut solid = vec![false; len];
+                self.los_solid_scratch.clear();
+                self.los_solid_scratch.resize(len, false);
+                let solid = &mut self.los_solid_scratch;
                 for dy in 0..height {
                     let y = y0 + dy as u16;
                     let row_off = dy * width;
@@ -1611,7 +1625,9 @@ impl MapView {
                 }
                 for e in self.entities.values() {
                     if let Some([x, y]) = e.on_map_pos(z, geo.world) {
-                        if x >= x0 && x <= x1 && y >= y0 && y <= y1 && self.is_app_opaque(e.app) {
+                        if x >= x0 && x <= x1 && y >= y0 && y <= y1
+                            && e.app.and_then(|id| self.apps.get(&id)).is_some_and(|a| a.opaque)
+                        {
                             solid[usize::from(y - y0) * width + usize::from(x - x0)] = true;
                         }
                     }
@@ -1646,7 +1662,7 @@ impl MapView {
         &self,
         los: &LosCache,
         layers: &mut LayerView<'_, impl FnMut(u32) -> Option<&'a str>>,
-    ) -> Option<Snapshot> {
+    ) -> Option<(Snapshot, usize)> {
         let geo = self.geometry?;
         if geo.world.contains(&0) {
             return None;
@@ -1660,10 +1676,15 @@ impl MapView {
         let [rx, ry] = geo.radius;
         let z = grid.origin[2];
         let mut snap = Snapshot::empty(center, self.eye_pixel(), geo.radius);
+        if let Some(prev) = self.last.as_ref() {
+            snap.rows.reserve(prev.rows.len());
+            snap.row_order.reserve(prev.row_order.len());
+            snap.targets.reserve(prev.targets.len());
+        }
         snap.visual_picks = visual::Picks::after(self.last.as_ref().map(|prev| &prev.visual_picks));
         let blind = self.sight & BLIND != 0;
         if blind && self.sight & (SEE_TURFS | SEE_OBJS | SEE_MOBS | SEE_SELF) == 0 {
-            return Some(snap);
+            return Some((snap, 0));
         }
         let x0 = cx.saturating_sub(rx);
         let x1 = cx.saturating_add(rx).min(geo.world[0] - 1);
@@ -1713,8 +1734,10 @@ impl MapView {
         // Collect visible on-map entities and order same-tile piles bottom-to-top
         // using the Section 2 `next` linked-list pointer.
         let mut visible_entities: Vec<(u8, u16, u16, u32)> = Vec::new();
+        let mut offmap_entities = 0usize;
         for (&(kind, reference), e) in &self.entities {
             let Some([x, y]) = e.on_map_pos(z, geo.world) else {
+                offmap_entities += 1;
                 continue;
             };
             if x < x0 || x > x1 || y < y0 || y > y1 {
@@ -1751,7 +1774,7 @@ impl MapView {
             }
         }
         self.append_images(&mut snap, grid, geo.world, z, layers);
-        Some(snap)
+        Some((snap, offmap_entities))
     }
 
     fn push_entity_row<'a>(
@@ -1809,10 +1832,15 @@ impl MapView {
             remaining: MAX_LAYERS_PER_VIEW,
             bytes: MAX_LAYER_BYTES,
             see_invisible: self.see_invisible,
+            leaf_cache: HashMap::new(),
         };
+        let mut offmap_entities = 0usize;
         let map = if has_los {
             let los = self.los_cache.as_ref().unwrap();
-            self.snapshot(los, &mut layers)
+            self.snapshot(los, &mut layers).map(|(snap, offmap)| {
+                offmap_entities = offmap;
+                snap
+            })
         } else {
             None
         };
@@ -1839,6 +1867,9 @@ impl MapView {
             if self.reported_layers.insert(issue) {
                 eprintln!("[bridge] {issue}: some layers omitted");
             }
+        }
+        if self.entities.len() > 512 && offmap_entities.saturating_mul(2) > self.entities.len() {
+            self.prune_offmap_entities();
         }
         // Single-pass diff against `self.last`: avoids double deep PartialEq on every tick.
         let prev = self.last.as_ref();
@@ -3114,6 +3145,48 @@ pub(super) mod tests {
         // Changing a turf via Type 241 MUST bump opacity_gen.
         map.apply(241, &hex("0100350000000000000000000000")).unwrap();
         assert_ne!(map.opacity_gen, gen0);
+    }
+
+    #[test]
+    fn map_view_prunes_stale_offmap_entities_and_reuses_layer_leaf_cache() {
+        let mut map = hello();
+        map.geometry = Some(Geometry { world: [100, 100], buffer: [15, 15], radius: [7, 7] });
+        map.grid = Some(Grid {
+            origin: [43, 43, 0],
+            width: 15,
+            cells: vec![2; 15 * 15],
+            areas: vec![None; 15 * 15],
+            pending_areas: Vec::new(),
+        });
+        map.camera = Some([50, 50]);
+        for h in 0..70u32 {
+            map.entities.insert((2, 1000 + h), Entity {
+                serial: 1,
+                pos: Some([45 + (h % 11) as u16, 45 + (h / 11) as u16, 0]),
+                loc: Some(0xffff),
+                app: Some(8),
+                ..Default::default()
+            });
+        }
+        for off in 0..900u32 {
+            map.entities.insert((1, 10_000 + off), Entity {
+                serial: 1,
+                pos: Some([0xffff, 0xffff, 0xffff]),
+                loc: Some(0xffff),
+                app: Some(8),
+                ..Default::default()
+            });
+        }
+        map.resources_changed();
+        let snap = map.publish(false, icon).unwrap();
+        assert!(
+            map.entities.len() < 100,
+            "stale off-map entities must auto-prune once >50% of table is off-map (left {})",
+            map.entities.len()
+        );
+        // All 70 visible on-map entities + 15x15 turfs remain present in the published snapshot.
+        let atoms = snap["atoms"].as_array().unwrap();
+        assert!(atoms.len() >= 70 + 15 * 15, "got {} atoms", atoms.len());
     }
 }
 

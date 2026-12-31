@@ -57,7 +57,7 @@ const MAX_WS_FLUSH_BATCH: usize = 64;
 const MAX_PRE_READY_BUFFER: usize = 4096;
 /// Hard bound on queued active WebSocket outbound messages so a stalled WebView2 process
 /// can never grow the bridge channel unboundedly into an OOM.
-const MAX_WS_OUTBOUND_QUEUE: usize = 2048;
+const MAX_WS_OUTBOUND_QUEUE: usize = 4096;
 /// Remaining free-slot threshold below which coalescable high-rate telemetry/status frames
 /// are shed immediately, reserving the upper half of the queue for real UI/chat/control packets.
 const WS_OUTBOUND_TELEMETRY_RESERVE: usize = MAX_WS_OUTBOUND_QUEUE / 2;
@@ -369,6 +369,8 @@ enum DockedBrowseSlot {
 enum OutboundPacketKind {
     Normal,
     Telemetry,
+    StatPanels,
+    Verbs,
     Bootstrap,
     Skin,
     DockedBrowse(DockedBrowseSlot),
@@ -403,6 +405,8 @@ impl OutboundPacketKind {
                 | "acoustic_pulse"
                 | "native_submap_ops",
             ) => Self::Telemetry,
+            Some("statpanels") => Self::StatPanels,
+            Some("verbs") => Self::Verbs,
             Some("native_session_reset") => Self::SessionReset,
             _ => Self::Normal,
         }
@@ -451,6 +455,11 @@ struct OutboundState {
     shell_ready: bool,
     active_tx: Option<mpsc::Sender<String>>,
     buffered: VecDeque<BufferedOutbound>,
+    /// Latest-wins coalesced snapshots held while the active WS channel has backlog,
+    /// preventing 70-player statpanel/verb storms from clogging WebView2/WebKitGTK or
+    /// causing real chat/topic packet drops.
+    pending_statpanels: Option<String>,
+    pending_verbs: Option<String>,
     dropped_backpressure: u64,
     skin_sent_on_current_ws: bool,
     browseroutput_sent_on_current_ws: bool,
@@ -463,11 +472,17 @@ impl OutboundState {
             shell_ready: false,
             active_tx: None,
             buffered: VecDeque::new(),
+            pending_statpanels: None,
+            pending_verbs: None,
             dropped_backpressure: 0,
             skin_sent_on_current_ws: false,
             browseroutput_sent_on_current_ws: false,
             statbrowser_sent_on_current_ws: false,
         }
+    }
+
+    fn take_coalesced_snapshots(&mut self) -> (Option<String>, Option<String>) {
+        (self.pending_statpanels.take(), self.pending_verbs.take())
     }
 
     fn reset_delivery_flags(&mut self) {
@@ -491,10 +506,15 @@ impl OutboundState {
     }
 
     fn push_buffered(&mut self, msg: BufferedOutbound) {
-        if msg.kind == OutboundPacketKind::Skin
-            || matches!(msg.kind, OutboundPacketKind::DockedBrowse(_))
-        {
-            // Keep only the latest `skin` or per-docked-panel `browse` snapshot in the pre-ready buffer.
+        if matches!(
+            msg.kind,
+            OutboundPacketKind::Skin
+                | OutboundPacketKind::DockedBrowse(_)
+                | OutboundPacketKind::StatPanels
+                | OutboundPacketKind::Verbs
+        ) {
+            // Keep only the latest `skin`, per-docked-panel `browse`, `statpanels`, or `verbs`
+            // snapshot in the pre-ready buffer.
             let replace_kind = msg.kind;
             self.buffered.retain(|existing| existing.kind != replace_kind);
         }
@@ -522,6 +542,18 @@ impl OutboundState {
     fn send_or_buffer_tagged(&mut self, text: String, kind: OutboundPacketKind) {
         if self.shell_ready {
             if let Some(tx) = self.active_tx.as_ref() {
+                // Coalesce repeated `statpanels`/`verbs` snapshots whenever the shell WS already
+                // has unread backlog, so 70-player stat storms never clog the queue or drop chat.
+                if matches!(kind, OutboundPacketKind::StatPanels | OutboundPacketKind::Verbs)
+                    && tx.capacity() < MAX_WS_OUTBOUND_QUEUE.saturating_sub(16)
+                {
+                    if kind == OutboundPacketKind::StatPanels {
+                        self.pending_statpanels = Some(text);
+                    } else {
+                        self.pending_verbs = Some(text);
+                    }
+                    return;
+                }
                 if tx.capacity() <= WS_OUTBOUND_TELEMETRY_RESERVE
                     && kind == OutboundPacketKind::Telemetry
                 {
@@ -3903,6 +3935,7 @@ async fn handle_ws_upgrade(stream: PrefixedStream, shared: Arc<BridgeShared>) {
         shared.shell_ready_flag.store(false, Ordering::Relaxed);
     }
 
+    let shared_for_send = Arc::clone(&shared);
     let send_task = tokio::spawn(async move {
         while let Some(first) = out_rx.recv().await {
             if ws_sink.feed(Message::Text(first.into())).await.is_err() {
@@ -3918,6 +3951,18 @@ async fn handle_ws_upgrade(stream: PrefixedStream, shared: Arc<BridgeShared>) {
                         fed += 1;
                     }
                     Err(_) => break,
+                }
+            }
+            // Drain any latest-wins coalesced `statpanels`/`verbs` snapshot once per flush batch.
+            let (stat_snap, verbs_snap) = shared_for_send.outbound.write().take_coalesced_snapshots();
+            if let Some(s) = stat_snap {
+                if ws_sink.feed(Message::Text(s.into())).await.is_err() {
+                    break;
+                }
+            }
+            if let Some(v) = verbs_snap {
+                if ws_sink.feed(Message::Text(v.into())).await.is_err() {
+                    break;
                 }
             }
             if ws_sink.flush().await.is_err() {
@@ -7627,4 +7672,40 @@ fn inspector_wire_roundtrip() {
         command
     );
     assert!(crate::protocol::is_ui_bridge_packet_tag("inspect_reply"));
+}
+
+#[test]
+fn statpanels_and_verbs_coalesce_under_backpressure_without_dropping_chat() {
+    let mut state = OutboundState::new();
+    let (tx, mut rx) = mpsc::channel::<String>(MAX_WS_OUTBOUND_QUEUE);
+    state.attach_ws(tx);
+    state.mark_ready_and_flush();
+    for i in 0..120usize {
+        for j in 0..20usize {
+            let chat = format!(
+                r#"{{"t":"output","control":"browseroutput:update","text":"[70P] Crew_{j} says line {i}!"}}"#
+            );
+            state.send_or_buffer(chat);
+        }
+        let stat = format!(
+            r#"{{"t":"statpanels","panels":[{{"name":"Status","entries":[["Players","70"],["Tick","{i}"]]}}]}}"#
+        );
+        state.send_or_buffer(stat);
+    }
+    let mut drained = 0usize;
+    let mut stat_frames = 0usize;
+    while let Ok(msg) = rx.try_recv() {
+        drained += 1;
+        if msg.contains("\"statpanels\"") {
+            stat_frames += 1;
+        }
+    }
+    let latest_stat = state
+        .pending_statpanels
+        .take()
+        .expect("latest statpanels snapshot must be retained for flush");
+    assert!(latest_stat.contains("\"119\""));
+    assert_eq!(state.dropped_backpressure, 0);
+    assert_eq!(drained, 2400);
+    assert_eq!(stat_frames, 0);
 }

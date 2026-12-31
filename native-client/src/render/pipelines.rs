@@ -1183,7 +1183,6 @@ impl WgpuCompositor {
             filter_icon_map: HashMap::new(),
             cpu_filter_masks: HashMap::new(),
             displaced_sprite_cache: HashMap::new(),
-            displaced_cache_seq: 0,
             last_transient_sig: (0, 0, 0),
             mega_atlas,
             transient_pool: TransientTexturePool::new(),

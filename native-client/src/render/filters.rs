@@ -3,7 +3,7 @@
 //! Filter sizes use BYOND logical pixels, independent of the display scale.
 
 use crate::protocol::{AppearanceFilter, ThresholdValue, WireColor};
-use crate::render::pipeline::{ColorFilterUniformRaw, PostUniformRaw};
+use crate::render::pipeline::{ColorFilterUniformRaw, ColorMatrixGpu, PostUniformRaw};
 use crate::scene::color::{parse_color, parse_hex_color};
 use crate::scene::transform::Affine2D;
 
@@ -535,6 +535,459 @@ fn sample_bilinear_f32_clamp(buf: &[[f32; 4]], w: u32, h: u32, px: f32, py: f32)
     ]
 }
 
+/// A single static-icon CPU-baked filter stage (`displace` or `layer`), matching `fs_displace`
+/// and `fs_layer_filter` in `shaders.wgsl` bit-for-bit.
+pub enum CpuFilterStage<'a> {
+    Displace(CpuDisplaceSpec<'a>),
+    Layer {
+        mask: &'a CpuFilterMask,
+        x: f32,
+        y: f32,
+        blend_mode: u8,
+        underlay: bool,
+        color: [f32; 4],
+    },
+}
+
+/// Input sprite descriptor for [`cpu_composite_small_group`] (used to CPU-bake 2..=8 sprite
+/// `KEEP_TOGETHER` / `BLEND_INSET_OVERLAY` groups such as bloody clothes into a single Mega-Atlas sprite).
+pub struct CpuCompositeSprite<'a> {
+    pub straight_rgba: &'a [u8],
+    pub width: u32,
+    pub height: u32,
+    /// Relative offset in Y-up logical pixels from the group's bounding-box bottom-left `(min_x, min_y)`.
+    pub offset_x: u32,
+    pub offset_y: u32,
+    /// Hardware blend pipeline bucket (`0=Normal, 1=Add, 2=Subtract, 3=Multiply, 4=Inset`).
+    pub blend_bucket: u8,
+    pub tint_rgba: u32,
+    pub color_matrices: &'a [ColorMatrixGpu],
+    pub alpha: f32,
+}
+
+#[inline]
+fn premul_to_straight_rgba8(cur: &[[f32; 4]]) -> Vec<u8> {
+    let mut out_rgba = vec![0u8; cur.len() * 4];
+    for (i, p) in cur.iter().enumerate() {
+        let a = p[3].clamp(0.0, 1.0);
+        let a_u8 = (a * 255.0 + 0.5) as u8;
+        let o = i * 4;
+        if a > 1e-5 && a_u8 > 0 {
+            out_rgba[o] = ((p[0] / a).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+            out_rgba[o + 1] = ((p[1] / a).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+            out_rgba[o + 2] = ((p[2] / a).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+            out_rgba[o + 3] = a_u8;
+        }
+    }
+    out_rgba
+}
+
+/// Composite 1..=8 leaf sprites into a premultiplied `canvas_w × canvas_h` top-down f32 buffer,
+/// matching `fs_sprite_atlas` + `WgpuCompositor::BLEND_STATES` bit-for-bit.
+pub fn cpu_composite_small_group_premul(
+    canvas_w: u32,
+    canvas_h: u32,
+    sprites: &[CpuCompositeSprite<'_>],
+) -> Option<Vec<[f32; 4]>> {
+    if canvas_w == 0 || canvas_h == 0 || canvas_w > 128 || canvas_h > 128 || sprites.is_empty() {
+        return None;
+    }
+    let cw = canvas_w as usize;
+    let ch = canvas_h as usize;
+    let mut canvas = vec![[0.0f32; 4]; cw * ch];
+
+    for sp in sprites {
+        if sp.width == 0
+            || sp.height == 0
+            || sp.offset_x.checked_add(sp.width)? > canvas_w
+            || sp.offset_y.checked_add(sp.height)? > canvas_h
+        {
+            return None;
+        }
+        let sw = sp.width as usize;
+        let sh = sp.height as usize;
+        if sp.straight_rgba.len() < sw.checked_mul(sh)?.checked_mul(4)? {
+            return None;
+        }
+        let tr = f32::from((sp.tint_rgba & 0xFF) as u8) * (1.0 / 255.0);
+        let tg = f32::from(((sp.tint_rgba >> 8) & 0xFF) as u8) * (1.0 / 255.0);
+        let tb = f32::from(((sp.tint_rgba >> 16) & 0xFF) as u8) * (1.0 / 255.0);
+        let ta = f32::from(((sp.tint_rgba >> 24) & 0xFF) as u8) * (1.0 / 255.0);
+        let has_cm = !sp.color_matrices.is_empty();
+        let sp_alpha = sp.alpha.clamp(0.0, 1.0);
+        let top_y = (canvas_h - sp.offset_y - sp.height) as usize;
+        let left_x = sp.offset_x as usize;
+
+        for sy in 0..sh {
+            let cy = top_y + sy;
+            let dst_row = cy * cw + left_x;
+            let src_row = sy * sw;
+            for sx in 0..sw {
+                let so = (src_row + sx) * 4;
+                let mut c = [
+                    f32::from(sp.straight_rgba[so]) * (1.0 / 255.0),
+                    f32::from(sp.straight_rgba[so + 1]) * (1.0 / 255.0),
+                    f32::from(sp.straight_rgba[so + 2]) * (1.0 / 255.0),
+                    f32::from(sp.straight_rgba[so + 3]) * (1.0 / 255.0),
+                ];
+                if has_cm {
+                    for cm in sp.color_matrices {
+                        let nr = (c[0] * cm.cm0[0]
+                            + c[1] * cm.cm1[0]
+                            + c[2] * cm.cm2[0]
+                            + c[3] * cm.cm3[0]
+                            + cm.cm_offset[0])
+                            .clamp(0.0, 1.0);
+                        let ng = (c[0] * cm.cm0[1]
+                            + c[1] * cm.cm1[1]
+                            + c[2] * cm.cm2[1]
+                            + c[3] * cm.cm3[1]
+                            + cm.cm_offset[1])
+                            .clamp(0.0, 1.0);
+                        let nb = (c[0] * cm.cm0[2]
+                            + c[1] * cm.cm1[2]
+                            + c[2] * cm.cm2[2]
+                            + c[3] * cm.cm3[2]
+                            + cm.cm_offset[2])
+                            .clamp(0.0, 1.0);
+                        let na = (c[0] * cm.cm0[3]
+                            + c[1] * cm.cm1[3]
+                            + c[2] * cm.cm2[3]
+                            + c[3] * cm.cm3[3]
+                            + cm.cm_offset[3])
+                            .clamp(0.0, 1.0);
+                        c = [
+                            (nr * 255.0 + 0.5).floor() * (1.0 / 255.0),
+                            (ng * 255.0 + 0.5).floor() * (1.0 / 255.0),
+                            (nb * 255.0 + 0.5).floor() * (1.0 / 255.0),
+                            (na * 255.0 + 0.5).floor() * (1.0 / 255.0),
+                        ];
+                    }
+                } else {
+                    c = [c[0] * tr, c[1] * tg, c[2] * tb, c[3] * ta];
+                }
+                let sa = (c[3] * sp_alpha).clamp(0.0, 1.0);
+                if sa <= 0.0 && sp.blend_bucket != 0 {
+                    continue;
+                }
+                let src = [c[0] * sa, c[1] * sa, c[2] * sa, sa];
+                let dst = &mut canvas[dst_row + sx];
+                match sp.blend_bucket {
+                    1 => {
+                        // BLEND_ADD
+                        dst[0] = (dst[0] + src[0]).clamp(0.0, 1.0);
+                        dst[1] = (dst[1] + src[1]).clamp(0.0, 1.0);
+                        dst[2] = (dst[2] + src[2]).clamp(0.0, 1.0);
+                        dst[3] = (dst[3] + src[3]).clamp(0.0, 1.0);
+                    }
+                    2 => {
+                        // BLEND_SUBTRACT
+                        dst[0] = (dst[0] - src[0]).clamp(0.0, 1.0);
+                        dst[1] = (dst[1] - src[1]).clamp(0.0, 1.0);
+                        dst[2] = (dst[2] - src[2]).clamp(0.0, 1.0);
+                    }
+                    3 => {
+                        // BLEND_MULTIPLY (Dst * src.rgb + OneMinusSrcAlpha * dst.rgb)
+                        let inv_a = 1.0 - src[3];
+                        dst[0] = (src[0] * dst[0] + dst[0] * inv_a).clamp(0.0, 1.0);
+                        dst[1] = (src[1] * dst[1] + dst[1] * inv_a).clamp(0.0, 1.0);
+                        dst[2] = (src[2] * dst[2] + dst[2] * inv_a).clamp(0.0, 1.0);
+                    }
+                    4 => {
+                        // BLEND_INSET_OVERLAY (source-atop: src.rgb * dst.a + dst.rgb * (1 - src.a))
+                        let inv_a = 1.0 - src[3];
+                        let da = dst[3];
+                        dst[0] = (src[0] * da + dst[0] * inv_a).clamp(0.0, 1.0);
+                        dst[1] = (src[1] * da + dst[1] * inv_a).clamp(0.0, 1.0);
+                        dst[2] = (src[2] * da + dst[2] * inv_a).clamp(0.0, 1.0);
+                    }
+                    _ => {
+                        // Normal premultiplied source-over
+                        let inv_a = 1.0 - src[3];
+                        dst[0] = src[0] + dst[0] * inv_a;
+                        dst[1] = src[1] + dst[1] * inv_a;
+                        dst[2] = src[2] + dst[2] * inv_a;
+                        dst[3] = src[3] + dst[3] * inv_a;
+                    }
+                }
+            }
+        }
+    }
+    Some(canvas)
+}
+
+/// Evaluate a chain of static-icon `displace` and `layer` filters on a premultiplied top-down
+/// `src_w × src_h` buffer, matching `fs_displace` and `fs_layer_filter` (`shaders.wgsl`) bit-for-bit.
+///
+/// If `stages` is empty, unpremultiplies `src_premul` directly with `pad = 0`.
+/// Returns `(out_w, out_h, pad, straight_rgba8)` where the output quad sits at
+/// `[pos_x - pad, pos_y - pad, out_w, out_h]`.
+pub fn cpu_eval_static_icon_filter_chain_premul(
+    src_premul: &[[f32; 4]],
+    src_w: u32,
+    src_h: u32,
+    pivot_rel: [f32; 2],
+    stages: &[CpuFilterStage<'_>],
+) -> Option<(u32, u32, u32, Vec<u8>)> {
+    if src_w == 0 || src_h == 0 {
+        return None;
+    }
+    let expected = (src_w as usize).checked_mul(src_h as usize)?;
+    if src_premul.len() < expected {
+        return None;
+    }
+    if stages.is_empty() {
+        return Some((src_w, src_h, 0, premul_to_straight_rgba8(&src_premul[..expected])));
+    }
+
+    let mut displace_pad = 0.0f32;
+    let mut layer_overhang = 0.0f32;
+    let src_wf = src_w as f32;
+    let src_hf = src_h as f32;
+    for st in stages {
+        match st {
+            CpuFilterStage::Displace(s) => {
+                if !s.size.is_finite() || !s.x.is_finite() || !s.y.is_finite() || s.size.abs() > 32.0 {
+                    return None;
+                }
+                displace_pad += s.size.abs();
+            }
+            CpuFilterStage::Layer {
+                mask,
+                x,
+                y,
+                blend_mode,
+                underlay,
+                ..
+            } => {
+                if !x.is_finite() || !y.is_finite() || x.abs() > 32.0 || y.abs() > 32.0 {
+                    return None;
+                }
+                if *underlay || *blend_mode <= 2 {
+                    let mw = mask.width.max(1) as f32;
+                    let mh = mask.height.max(1) as f32;
+                    let min_x = pivot_rel[0] + *x - mw * 0.5;
+                    let max_x = pivot_rel[0] + *x + mw * 0.5;
+                    let min_y = pivot_rel[1] + *y - mh * 0.5;
+                    let max_y = pivot_rel[1] + *y + mh * 0.5;
+                    layer_overhang = layer_overhang
+                        .max(-min_x)
+                        .max(max_x - src_wf)
+                        .max(-min_y)
+                        .max(max_y - src_hf);
+                }
+            }
+        }
+    }
+    let pad = ((displace_pad + layer_overhang.max(0.0)).ceil() as u32).min(32);
+    let out_w = src_w.checked_add(pad.saturating_mul(2))?;
+    let out_h = src_h.checked_add(pad.saturating_mul(2))?;
+    if out_w > 256 || out_h > 256 {
+        return None;
+    }
+
+    let n_px = (out_w as usize) * (out_h as usize);
+    let mut cur = vec![[0.0f32; 4]; n_px];
+    let mut next = vec![[0.0f32; 4]; n_px];
+
+    for sy in 0..src_h as usize {
+        let src_off = sy * (src_w as usize);
+        let dst_off = (sy + pad as usize) * (out_w as usize) + (pad as usize);
+        cur[dst_off..dst_off + src_w as usize]
+            .copy_from_slice(&src_premul[src_off..src_off + src_w as usize]);
+    }
+
+    let pad_fl = pad as f32;
+    let out_wf = out_w as f32;
+    let out_hf = out_h as f32;
+
+    for stage in stages {
+        match stage {
+            CpuFilterStage::Displace(spec) => {
+                let mask_w = spec.mask.width.max(1);
+                let mask_h = spec.mask.height.max(1);
+                let mask_wf = mask_w as f32;
+                let mask_hf = mask_h as f32;
+                let mask_rgba = &spec.mask.premul_rgba;
+                if mask_rgba.len() < (mask_w as usize) * (mask_h as usize) * 4 {
+                    return None;
+                }
+                let overlay_flag = (spec.flags & 1) != 0;
+
+                for oy in 0..out_h {
+                    let oyf = oy as f32 + 0.5;
+                    let ry = (src_hf + pad_fl) - oyf;
+                    let my = mask_hf - ((ry - pivot_rel[1]) + mask_hf * 0.5 - spec.y);
+                    let row_base = (oy as usize) * (out_w as usize);
+                    for ox in 0..out_w {
+                        let oxf = ox as f32 + 0.5;
+                        let rx = oxf - pad_fl;
+                        let mx = (rx - pivot_rel[0]) + mask_wf * 0.5 - spec.x;
+
+                        let (pull_x, pull_y) =
+                            if mx >= 0.0 && mx <= mask_wf && my >= 0.0 && my <= mask_hf {
+                                let raw =
+                                    sample_bilinear_u8_clamp(mask_rgba, mask_w, mask_h, mx, my);
+                                let ms = if raw[3] > 1e-5 {
+                                    [raw[0] / raw[3], raw[1] / raw[3], raw[2] / raw[3], raw[3]]
+                                } else {
+                                    [0.0; 4]
+                                };
+                                let scale = (255.0 / 128.0) * spec.size * ms[3];
+                                (
+                                    (ms[0] - 128.0 / 255.0) * scale,
+                                    -(ms[1] - 128.0 / 255.0) * scale,
+                                )
+                            } else {
+                                (0.0, 0.0)
+                            };
+
+                        let src_ox = oxf + pull_x;
+                        let src_oy = oyf - pull_y;
+                        let disp = if src_ox >= 0.0
+                            && src_ox <= out_wf
+                            && src_oy >= 0.0
+                            && src_oy <= out_hf
+                        {
+                            sample_bilinear_f32_clamp(&cur, out_w, out_h, src_ox, src_oy)
+                        } else {
+                            [0.0; 4]
+                        };
+
+                        let idx = row_base + ox as usize;
+                        next[idx] = if overlay_flag {
+                            let orig = cur[idx];
+                            let inv_a = 1.0 - disp[3];
+                            [
+                                disp[0] + orig[0] * inv_a,
+                                disp[1] + orig[1] * inv_a,
+                                disp[2] + orig[2] * inv_a,
+                                disp[3] + orig[3] * inv_a,
+                            ]
+                        } else {
+                            disp
+                        };
+                    }
+                }
+            }
+            CpuFilterStage::Layer {
+                mask,
+                x,
+                y,
+                blend_mode,
+                underlay,
+                color,
+            } => {
+                let mask_w = mask.width.max(1);
+                let mask_h = mask.height.max(1);
+                let mask_wf = mask_w as f32;
+                let mask_hf = mask_h as f32;
+                let mask_rgba = &mask.premul_rgba;
+                if mask_rgba.len() < (mask_w as usize) * (mask_h as usize) * 4 {
+                    return None;
+                }
+                let bm = *blend_mode;
+                let is_underlay = *underlay;
+                let col = *color;
+
+                for oy in 0..out_h {
+                    let oyf = oy as f32 + 0.5;
+                    let ry = (src_hf + pad_fl) - oyf;
+                    let my = mask_hf - ((ry - pivot_rel[1]) + mask_hf * 0.5 - *y);
+                    let row_base = (oy as usize) * (out_w as usize);
+                    let y_in = my >= 0.0 && my <= mask_hf;
+                    for ox in 0..out_w {
+                        let idx = row_base + ox as usize;
+                        let base = cur[idx];
+                        let oxf = ox as f32 + 0.5;
+                        let rx = oxf - pad_fl;
+                        let mx = (rx - pivot_rel[0]) + mask_wf * 0.5 - *x;
+                        let lraw = if y_in && mx >= 0.0 && mx <= mask_wf {
+                            sample_bilinear_u8_clamp(mask_rgba, mask_w, mask_h, mx, my)
+                        } else {
+                            [0.0; 4]
+                        };
+                        let lp = [
+                            lraw[0] * col[0] * col[3],
+                            lraw[1] * col[1] * col[3],
+                            lraw[2] * col[2] * col[3],
+                            (lraw[3] * col[3]).clamp(0.0, 1.0),
+                        ];
+                        next[idx] = if is_underlay {
+                            let inv = 1.0 - base[3];
+                            [
+                                base[0] + lp[0] * inv,
+                                base[1] + lp[1] * inv,
+                                base[2] + lp[2] * inv,
+                                base[3] + lp[3] * inv,
+                            ]
+                        } else if bm == 2 {
+                            [
+                                (base[0] + lp[0]).clamp(0.0, 1.0),
+                                (base[1] + lp[1]).clamp(0.0, 1.0),
+                                (base[2] + lp[2]).clamp(0.0, 1.0),
+                                (base[3] + lp[3]).clamp(0.0, 1.0),
+                            ]
+                        } else if bm == 3 {
+                            [
+                                (base[0] - lp[0]).clamp(0.0, 1.0),
+                                (base[1] - lp[1]).clamp(0.0, 1.0),
+                                (base[2] - lp[2]).clamp(0.0, 1.0),
+                                base[3],
+                            ]
+                        } else if bm == 4 {
+                            let da = base[3];
+                            if da <= 1e-5 {
+                                [0.0; 4]
+                            } else {
+                                let sa = lp[3];
+                                let s = if sa > 1e-5 {
+                                    [
+                                        (lp[0] / sa).clamp(0.0, 1.0),
+                                        (lp[1] / sa).clamp(0.0, 1.0),
+                                        (lp[2] / sa).clamp(0.0, 1.0),
+                                    ]
+                                } else {
+                                    [0.0; 3]
+                                };
+                                let d = [
+                                    (base[0] / da).clamp(0.0, 1.0),
+                                    (base[1] / da).clamp(0.0, 1.0),
+                                    (base[2] / da).clamp(0.0, 1.0),
+                                ];
+                                let m0 = d[0] + (d[0] * s[0] - d[0]) * sa;
+                                let m1 = d[1] + (d[1] * s[1] - d[1]) * sa;
+                                let m2 = d[2] + (d[2] * s[2] - d[2]) * sa;
+                                [m0 * da, m1 * da, m2 * da, da]
+                            }
+                        } else if bm == 5 {
+                            let inv = 1.0 - lp[3];
+                            let da = base[3];
+                            [
+                                lp[0] * da + base[0] * inv,
+                                lp[1] * da + base[1] * inv,
+                                lp[2] * da + base[2] * inv,
+                                da,
+                            ]
+                        } else {
+                            let inv = 1.0 - lp[3];
+                            [
+                                lp[0] + base[0] * inv,
+                                lp[1] + base[1] * inv,
+                                lp[2] + base[2] * inv,
+                                lp[3] + base[3] * inv,
+                            ]
+                        };
+                    }
+                }
+            }
+        }
+        std::mem::swap(&mut cur, &mut next);
+    }
+
+    Some((out_w, out_h, pad, premul_to_straight_rgba8(&cur)))
+}
+
 /// Evaluate a chain of static-icon `displace` filters on a straight-RGBA8 sprite cell,
 /// matching `fs_displace` (`shaders.wgsl`) bit-for-bit so the displaced bitmap can be
 /// cached in Mega-Atlas and rendered in the single instanced sprite batch (eliminating
@@ -556,121 +1009,29 @@ pub fn cpu_eval_displace_chain(
     if src_straight_rgba.len() < expected_len {
         return None;
     }
-    let mut pad_f = 0.0f32;
-    for s in specs {
-        if !s.size.is_finite() || !s.x.is_finite() || !s.y.is_finite() || s.size.abs() > 32.0 {
-            return None;
-        }
-        pad_f += s.size.abs();
+    let mut premul = Vec::with_capacity((src_w as usize) * (src_h as usize));
+    for px in src_straight_rgba[..expected_len].chunks_exact(4) {
+        let a = f32::from(px[3]) * (1.0 / 255.0);
+        premul.push([
+            f32::from(px[0]) * (1.0 / 255.0) * a,
+            f32::from(px[1]) * (1.0 / 255.0) * a,
+            f32::from(px[2]) * (1.0 / 255.0) * a,
+            a,
+        ]);
     }
-    let pad = (pad_f.ceil() as u32).min(32);
-    let out_w = src_w.checked_add(pad.saturating_mul(2))?;
-    let out_h = src_h.checked_add(pad.saturating_mul(2))?;
-    if out_w > 256 || out_h > 256 {
-        return None;
-    }
-
-    let n_px = (out_w as usize) * (out_h as usize);
-    let mut cur = vec![[0.0f32; 4]; n_px];
-    let mut next = vec![[0.0f32; 4]; n_px];
-
-    // Copy source sprite into padded premultiplied canvas.
-    for sy in 0..src_h as usize {
-        for sx in 0..src_w as usize {
-            let so = (sy * (src_w as usize) + sx) * 4;
-            let a = f32::from(src_straight_rgba[so + 3]) * (1.0 / 255.0);
-            let r = f32::from(src_straight_rgba[so]) * (1.0 / 255.0) * a;
-            let g = f32::from(src_straight_rgba[so + 1]) * (1.0 / 255.0) * a;
-            let b = f32::from(src_straight_rgba[so + 2]) * (1.0 / 255.0) * a;
-            let di = (sy + pad as usize) * (out_w as usize) + (sx + pad as usize);
-            cur[di] = [r, g, b, a];
-        }
-    }
-
-    let pad_fl = pad as f32;
-    let src_hf = src_h as f32;
-    let out_wf = out_w as f32;
-    let out_hf = out_h as f32;
-
-    for spec in specs {
-        let mask_w = spec.mask.width.max(1);
-        let mask_h = spec.mask.height.max(1);
-        let mask_wf = mask_w as f32;
-        let mask_hf = mask_h as f32;
-        let mask_rgba = &spec.mask.premul_rgba;
-        if mask_rgba.len() < (mask_w as usize) * (mask_h as usize) * 4 {
-            return None;
-        }
-        let overlay_flag = (spec.flags & 1) != 0;
-
-        for oy in 0..out_h {
-            let oyf = oy as f32 + 0.5;
-            let ry = (src_hf + pad_fl) - oyf;
-            let my = mask_hf - ((ry - pivot_rel[1]) + mask_hf * 0.5 - spec.y);
-            let row_base = (oy as usize) * (out_w as usize);
-            for ox in 0..out_w {
-                let oxf = ox as f32 + 0.5;
-                let rx = oxf - pad_fl;
-                let mx = (rx - pivot_rel[0]) + mask_wf * 0.5 - spec.x;
-
-                let (pull_x, pull_y) = if mx >= 0.0 && mx <= mask_wf && my >= 0.0 && my <= mask_hf
-                {
-                    let raw = sample_bilinear_u8_clamp(mask_rgba, mask_w, mask_h, mx, my);
-                    let ms = if raw[3] > 1e-5 {
-                        [raw[0] / raw[3], raw[1] / raw[3], raw[2] / raw[3], raw[3]]
-                    } else {
-                        [0.0; 4]
-                    };
-                    let scale = (255.0 / 128.0) * spec.size * ms[3];
-                    (
-                        (ms[0] - 128.0 / 255.0) * scale,
-                        -(ms[1] - 128.0 / 255.0) * scale,
-                    )
-                } else {
-                    (0.0, 0.0)
-                };
-
-                let src_ox = oxf + pull_x;
-                let src_oy = oyf - pull_y;
-                let disp = if src_ox >= 0.0 && src_ox <= out_wf && src_oy >= 0.0 && src_oy <= out_hf
-                {
-                    sample_bilinear_f32_clamp(&cur, out_w, out_h, src_ox, src_oy)
-                } else {
-                    [0.0; 4]
-                };
-
-                let idx = row_base + ox as usize;
-                next[idx] = if overlay_flag {
-                    let orig = cur[idx];
-                    let inv_a = 1.0 - disp[3];
-                    [
-                        disp[0] + orig[0] * inv_a,
-                        disp[1] + orig[1] * inv_a,
-                        disp[2] + orig[2] * inv_a,
-                        disp[3] + orig[3] * inv_a,
-                    ]
-                } else {
-                    disp
-                };
-            }
-        }
-        std::mem::swap(&mut cur, &mut next);
-    }
-
-    // Unpremultiply back to straight RGBA8 for Mega-Atlas upload.
-    let mut out_rgba = vec![0u8; n_px * 4];
-    for (i, p) in cur.iter().enumerate() {
-        let a = p[3].clamp(0.0, 1.0);
-        let a_u8 = (a * 255.0 + 0.5) as u8;
-        let o = i * 4;
-        if a > 1e-5 && a_u8 > 0 {
-            out_rgba[o] = ((p[0] / a).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-            out_rgba[o + 1] = ((p[1] / a).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-            out_rgba[o + 2] = ((p[2] / a).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-            out_rgba[o + 3] = a_u8;
-        }
-    }
-    Some((out_w, out_h, pad, out_rgba))
+    let stages: Vec<CpuFilterStage<'_>> = specs
+        .iter()
+        .map(|s| {
+            CpuFilterStage::Displace(CpuDisplaceSpec {
+                mask: s.mask,
+                x: s.x,
+                y: s.y,
+                size: s.size,
+                flags: s.flags,
+            })
+        })
+        .collect();
+    cpu_eval_static_icon_filter_chain_premul(&premul, src_w, src_h, pivot_rel, &stages)
 }
 
 /// Build `PostUniformRaw` for `layer` filter.
