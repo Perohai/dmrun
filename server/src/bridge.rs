@@ -29,10 +29,13 @@ mod static_cache;
 pub use profiles::AuthMode;
 pub(crate) use http_preload::parse_url as parse_preload_url;
 pub(crate) use resources::validate_dmi;
-use resources::{ResourceSession, TransferStep};
+use resources::{ReceiveStep, ResourceSession};
+#[cfg(test)]
+use resources::TransferStep;
 use profiles::{Credentials, HubCred, Lease};
 use browser_resources::{BrowserResources, PushStep};
 use static_cache::StaticCache;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, VecDeque};
 use std::io;
 use std::path::PathBuf;
@@ -95,11 +98,19 @@ impl SessionCache {
         if let Some(file) = sources.files.lock().unwrap().open(alias)? {
             return Ok(Some(net::CacheEntry::File(file)));
         }
-        let Some(digits) = alias.strip_prefix("[0xc").and_then(|s| s.strip_suffix(']')) else { return Ok(None) };
-        if digits.len() != 6 { return Ok(None); }
-        let Ok(slot) = u32::from_str_radix(digits, 16) else { return Ok(None) };
-        let state = sources.state.lock().unwrap();
-        Ok(state.icons.as_ref().and_then(|icons| icons.local_path(slot)).map(net::CacheEntry::Icon))
+        if let Some(digits) = alias.strip_prefix("[0xc").and_then(|s| s.strip_suffix(']')) {
+            if digits.len() == 6 {
+                if let Ok(slot) = u32::from_str_radix(digits, 16) {
+                    let state = sources.state.lock().unwrap();
+                    if let Some(path) = state.icons.as_ref().and_then(|icons| icons.local_path(slot)) {
+                        return Ok(Some(net::CacheEntry::Icon(path)));
+                    }
+                }
+            }
+        }
+        // Session is active but the requested asset has not been published yet;
+        // let the HTTP route hold browser subresource loads or answer XHR probes with 204.
+        Ok(Some(net::CacheEntry::Unpublished))
     }
 }
 
@@ -143,7 +154,12 @@ pub fn run(config: BridgeConfig) -> anyhow::Result<()> {
     let (events_tx, events_rx) = channel::<NetEvent>();
     let next_conn = Arc::new(AtomicU64::new(1));
     let client_dir = net::client_dir();
-    let resource_root = tempfile::tempdir()?;
+    // Place per-session temp directories on the same filesystem as `StaticCache`
+    // when available so warm restores and cold stores use zero-copy `hard_link`.
+    let resource_root = static_cache
+        .as_ref()
+        .and_then(|cache| cache.sessions_tempdir().ok())
+        .map_or_else(tempfile::tempdir, Ok)?;
     let caches = CacheSessions::default();
     let served = caches.clone();
     let status: net::ServerStatus = Arc::new(Mutex::new(json!({"name": config.upstream, "boot": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_millis() as u64}).to_string()));
@@ -247,16 +263,19 @@ enum InputCmd {
 }
 
 /// Both stock skin flag values can accompany inline DMF text.
-fn custom_skin(body: &[u8]) -> Result<Option<&str>, &'static str> {
+/// Legacy BYOND `.dmf` skins may contain non-UTF-8 Latin-1 bytes; fall back to
+/// ISO-8859-1 decoding (matching `crates/dmrun-protocol/src/skin.rs`).
+fn custom_skin(body: &[u8]) -> Result<Option<Cow<'_, str>>, &'static str> {
     if body.len() > crate::skin::MAX_SKIN_BYTES + 4 { return Err("native DMF exceeds size limit"); }
     let mut fields = body.splitn(3, |&b| b == 0);
     let text = fields.next().unwrap_or_default();
     fields.next().ok_or("invalid native DMF header")?;
     match fields.next() {
         Some([0, 0]) if text.is_empty() => Ok(None),
-        Some([0 | 1, 0]) if !text.is_empty() => {
-            std::str::from_utf8(text).map(Some).map_err(|_| "unsupported native DMF text encoding")
-        }
+        Some([0 | 1, 0]) if !text.is_empty() => Ok(Some(match std::str::from_utf8(text) {
+            Ok(s) => Cow::Borrowed(s),
+            Err(_) => Cow::Owned(text.iter().copied().map(char::from).collect()),
+        })),
         _ => Err("unsupported native DMF flags"),
     }
 }
@@ -360,10 +379,129 @@ fn notify(out: &WsOut, message: &str) {
     );
 }
 
+const WINGET_QUERY_TTL: Duration = Duration::from_secs(60);
+const MAX_WINGET_QUERIES: usize = 512;
+const MAX_MEASURE_QUERIES: usize = 256;
+const MAX_DEFERRED_UI_BYTES: usize = 32 << 20;
+const MAX_DEFERRED_UI_FRAMES: usize = 4096;
+const MAX_COALESCED_VIEW_FRAMES: usize = 512;
+
 #[derive(Clone)]
 struct WingetQuery {
     controls: Vec<String>,
     props: Vec<String>,
+    created: Instant,
+}
+
+/// Complete client view state reconstructed from published `"view"` / `"view_delta"`
+/// frames so `publish_map` can always emit a `Kind::Full` `"view"` resync after
+/// WebSocket backpressure even when the underlying map has no new changes.
+#[derive(Clone, Default)]
+struct CachedView {
+    cx: Value,
+    cy: Value,
+    rx: Value,
+    ry: Value,
+    tl: Option<Value>,
+    mob_id: Option<Value>,
+    eye_pixel: Option<Value>,
+    pipeline: bool,
+    atoms: BTreeMap<u64, Value>,
+    atom_order: Vec<u64>,
+    screen: BTreeMap<u64, Value>,
+    screen_order: Vec<u64>,
+}
+
+impl CachedView {
+    fn update(&mut self, msg: &Value) {
+        self.cx = msg["cx"].clone();
+        self.cy = msg["cy"].clone();
+        self.rx = msg["rx"].clone();
+        self.ry = msg["ry"].clone();
+        self.tl = msg.get("tl").cloned();
+        self.mob_id = msg.get("mobId").cloned();
+        self.eye_pixel = msg.get("eyePixel").cloned();
+        self.pipeline = msg.get("pipeline").and_then(Value::as_bool).unwrap_or(false);
+
+        let is_full = msg["t"] == "view";
+        if is_full {
+            self.atoms.clear();
+            self.atom_order.clear();
+            self.screen.clear();
+            self.screen_order.clear();
+        }
+        if let Some(rows) = msg["atoms"].as_array() {
+            for row in rows {
+                if let Some(id) = row.get(0).and_then(Value::as_u64) {
+                    self.atoms.insert(id, row.clone());
+                    if is_full {
+                        self.atom_order.push(id);
+                    }
+                }
+            }
+        }
+        if !is_full {
+            if let Some(order) = msg["atom_order"].as_array() {
+                self.atom_order = order.iter().filter_map(Value::as_u64).collect();
+                let keep: std::collections::HashSet<u64> =
+                    self.atom_order.iter().copied().collect();
+                self.atoms.retain(|id, _| keep.contains(id));
+            }
+        }
+        if let Some(rows) = msg["screen"].as_array() {
+            for row in rows {
+                if let Some(id) = row.get(0).and_then(Value::as_u64) {
+                    self.screen.insert(id, row.clone());
+                    if is_full {
+                        self.screen_order.push(id);
+                    }
+                }
+            }
+        }
+        if !is_full {
+            if let Some(order) = msg["screen_order"].as_array() {
+                self.screen_order = order.iter().filter_map(Value::as_u64).collect();
+                let keep: std::collections::HashSet<u64> =
+                    self.screen_order.iter().copied().collect();
+                self.screen.retain(|id, _| keep.contains(id));
+            }
+        }
+    }
+
+    fn to_full_view(&self) -> Value {
+        let rows: Vec<&Value> = self
+            .atom_order
+            .iter()
+            .filter_map(|id| self.atoms.get(id))
+            .collect();
+        let screen: Vec<&Value> = self
+            .screen_order
+            .iter()
+            .filter_map(|id| self.screen.get(id))
+            .collect();
+        let mut msg = json!({
+            "t": "view",
+            "cx": self.cx,
+            "cy": self.cy,
+            "rx": self.rx,
+            "ry": self.ry,
+            "atoms": rows,
+            "screen": screen,
+        });
+        if let Some(tl) = &self.tl {
+            msg["tl"] = tl.clone();
+        }
+        if let Some(mob_id) = &self.mob_id {
+            msg["mobId"] = mob_id.clone();
+        }
+        if let Some(eye_pixel) = &self.eye_pixel {
+            msg["eyePixel"] = eye_pixel.clone();
+        }
+        if self.pipeline {
+            msg["pipeline"] = true.into();
+        }
+        msg
+    }
 }
 
 #[derive(Default)]
@@ -379,6 +517,8 @@ struct NativeState {
     skin_resource: Option<u32>,
     map_control: Option<String>,
     allow_deltas: bool,
+    pending_full_resync: bool,
+    last_view: Option<CachedView>,
     map: view::MapView,
     map_version: u32,
     /// `0x0072` server information, preserved for later native-map work.
@@ -389,7 +529,7 @@ struct NativeState {
     announced_slots: usize,
     expected_slots: Option<usize>,
     winget_queries: BTreeMap<u32, WingetQuery>,
-    measure_queries: std::collections::BTreeSet<u32>,
+    measure_queries: BTreeMap<u32, Instant>,
     input_prompts: BTreeMap<u32, crate::byond_ui::Prompt>,
     resolving_lists: std::collections::BTreeSet<u32>,
     mouse_press: Option<MousePress>,
@@ -427,13 +567,57 @@ fn stat_control(skin: &Value) -> Option<String> {
 }
 
 impl NativeState {
+    fn record_view(&mut self, msg: &Value) {
+        self.last_view
+            .get_or_insert_with(CachedView::default)
+            .update(msg);
+    }
+
+    fn prune_winget_queries(&mut self, now: Instant) {
+        self.winget_queries
+            .retain(|_, q| now.duration_since(q.created) < WINGET_QUERY_TTL);
+        while self.winget_queries.len() >= MAX_WINGET_QUERIES {
+            let Some(&oldest_id) = self
+                .winget_queries
+                .iter()
+                .min_by_key(|(_, q)| q.created)
+                .map(|(id, _)| id)
+            else {
+                break;
+            };
+            self.winget_queries.remove(&oldest_id);
+        }
+    }
+
+    fn prune_measure_queries(&mut self, now: Instant) {
+        self.measure_queries
+            .retain(|_, created| now.duration_since(*created) < WINGET_QUERY_TTL);
+    }
+
+    fn clear_pending_queries(&mut self) {
+        self.winget_queries.clear();
+        self.measure_queries.clear();
+        self.input_prompts.clear();
+        self.resolving_lists.clear();
+    }
+
+    /// Prune mob-owned verbs from the previous mob on mob switch (`0x0071`),
+    /// retaining client-owned verbs (`src_kind == 0x08` or bound to client appearance).
+    fn prune_mob_verbs(&mut self) {
+        let map = &self.map;
+        self.verbs
+            .retain(|&id, v| v.src_kind == 0x08 || (v.src_kind == 0 && map.is_client_verb(id)));
+    }
+
     fn set_icon_size(&mut self, body: &[u8]) {
-        if let (Some(icons), Some(width), Some(height)) = (
-            self.icons.as_mut(),
+        if let (Some(width), Some(height)) = (
             le_u16(body),
             body.get(2..).and_then(le_u16),
         ) {
-            icons.set_icon_size(width, height);
+            self.map.set_icon_size(width, height);
+            if let Some(icons) = self.icons.as_mut() {
+                icons.set_icon_size(width, height);
+            }
         }
     }
 
@@ -674,6 +858,7 @@ fn read_loop(
 
     let mut end = None;
     let mut certificate_sent = false;
+    let mut pending_cert_key: Option<String> = None;
     while !preload.closing.load(Ordering::Acquire) {
         let allow_media = !state.lock().unwrap().http_pending;
         let (request, awaiting_files, waiting_for_ui) = {
@@ -685,6 +870,7 @@ fn read_loop(
             if !request_asset(&writer, &out, slot) { break; }
         }
         let next = if waiting_for_ui { None } else { deferred_ui.pop_front() };
+        let from_deferred = next.is_some();
         let read = match next {
             Some(frame) => {
                 deferred_bytes -= frame.body.len();
@@ -732,9 +918,9 @@ fn read_loop(
         }
         // A page can synchronously request its script or style as soon as
         // the browser receives it. Keep subsequent UI calls in wire order.
-        if waiting_for_ui && matches!(frame.kind, 39 | 98 | 132 | 146 | 167 | 168 | 169 | 175) {
+        if waiting_for_ui && is_deferred_ui_frame(frame.kind) {
             deferred_bytes += frame.body.len();
-            if deferred_bytes > 16 << 20 || deferred_ui.len() >= 1024 {
+            if deferred_bytes > MAX_DEFERRED_UI_BYTES || deferred_ui.len() >= MAX_DEFERRED_UI_FRAMES {
                 notify(&out, "native UI exceeded its pending resource queue");
                 break;
             }
@@ -744,18 +930,60 @@ fn read_loop(
 
         if is_view_frame(frame.kind) {
             let mut session = state.lock().unwrap();
+            let mut read_error: Option<io::Error> = None;
             if session.map_version == 516 {
-                if let Err(reason) = session.map.apply(frame.kind, &frame.body) {
-                    if map_notices.insert((frame.kind, reason)) {
-                        notify(&out, &format!("native map type {}: {reason}", frame.kind));
+                let mut current = frame;
+                let mut coalesced = 0usize;
+                loop {
+                    if current.kind == 0x0007 {
+                        bump_ping_count(&mut ping_count, &mut ping_outstanding, &writer);
+                    }
+                    if let Err(reason) = session.map.apply(current.kind, &current.body) {
+                        if map_notices.insert((current.kind, reason)) {
+                            notify(&out, &format!("native map type {}: {reason}", current.kind));
+                        }
+                    }
+                    if from_deferred
+                        || coalesced >= MAX_COALESCED_VIEW_FRAMES
+                        || preload.closing.load(Ordering::Acquire)
+                        || !reader.next_available_kind().is_some_and(is_view_frame)
+                    {
+                        break;
+                    }
+                    match reader.recv() {
+                        Ok(next_frame) => {
+                            current = next_frame;
+                            coalesced += 1;
+                        }
+                        Err(error) => {
+                            read_error = Some(error);
+                            break;
+                        }
                     }
                 }
-                if !reader.buffered_kind().is_some_and(is_view_frame) {
-                    publish_map(&mut session, &out, &mut map_notices, &cache.files);
+                publish_map(&mut session, &out, &mut map_notices, &cache.files);
+                flush_cues(&mut session, &out);
+            } else {
+                if frame.kind == 0x0007 {
+                    bump_ping_count(&mut ping_count, &mut ping_outstanding, &writer);
                 }
-            } else if map_notices.insert((0, "version")) {
-                notify(&out, "map decoding requires a 516 upstream");
+                if map_notices.insert((0, "version")) {
+                    notify(&out, "map decoding requires a 516 upstream");
+                }
+                flush_cues(&mut session, &out);
             }
+            drop(session);
+            if let Some(error) = read_error {
+                if !preload.closing.load(Ordering::Acquire) {
+                    if error.kind() == io::ErrorKind::UnexpectedEof {
+                        notify(&out, "the native upstream closed the connection");
+                    } else {
+                        notify(&out, &format!("native upstream read failed: {error}"));
+                    }
+                }
+                break;
+            }
+            continue;
         }
 
         match frame.kind {
@@ -838,6 +1066,16 @@ fn read_loop(
                 // The client's own mob reference, plus a trailing flag byte.
                 if let Some(value) = le_u32(&frame.body) {
                     if let Ok(mut state) = state.lock() {
+                        let mob_switched = state.self_ref.is_some_and(|prev| prev != value);
+                        if mob_switched {
+                            state.prune_mob_verbs();
+                            verbs_changed = true;
+                            if reader.next_available_kind() != Some(0x0011) {
+                                let list = visible_verb_list(&state.verbs);
+                                let _ = out.send(json!({ "t":"verbs", "list":list }).to_string());
+                                verbs_changed = false;
+                            }
+                        }
                         state.self_ref = Some(value);
                         state.map.set_controlled_mob(value);
                         if entry.entered() {
@@ -855,10 +1093,11 @@ fn read_loop(
             }
             0x003b => {
                 // Global config: the FormatFlags word at [12:16], and the
-                // movement mode in the extra word when present.
+                // extra/extended_mouse word at [16:20] only when bit 31 is set.
                 if frame.body.len() >= 16 {
                     let flags = le_u32(&frame.body[12..]).unwrap_or(0);
-                    let extra = if frame.body.len() >= 20 {
+                    let has_extra = (flags & 0x8000_0000) != 0 && frame.body.len() >= 20;
+                    let extra = if has_extra {
                         le_u32(&frame.body[16..]).unwrap_or(0)
                     } else {
                         0
@@ -878,9 +1117,11 @@ fn read_loop(
                                 frame.body.len()
                             );
                         }
-                        if frame.body.len() >= 20 {
-                            state.movement_mode = ((extra >> 2) & 3) as u8;
-                        }
+                        state.movement_mode = if has_extra {
+                            ((extra >> 2) & 3) as u8
+                        } else {
+                            0
+                        };
                     }
                 }
                 if let Some(url) = http_preload::advertised_url(&frame.body) {
@@ -900,7 +1141,7 @@ fn read_loop(
                 if let Some(tick_ms) = le_u32(&frame.body).filter(|_| frame.body.len() >= 8) {
                     let mut session = state.lock().unwrap();
                     session.map.set_tick_ms(tick_ms);
-                    if !reader.buffered_kind().is_some_and(is_view_frame) {
+                    if !reader.next_available_kind().is_some_and(is_view_frame) {
                         publish_map(&mut session, &out, &mut map_notices, &cache.files);
                     }
                 }
@@ -917,7 +1158,7 @@ fn read_loop(
             }
             0x00af => match custom_skin(&frame.body) {
                 Ok(Some(source)) => {
-                    let skin = match crate::skin::parse(source) {
+                    let skin = match crate::skin::parse(&source) {
                         Ok(skin) => skin,
                         Err(reason) => {
                             notify(&out, reason);
@@ -949,19 +1190,6 @@ fn read_loop(
                     let _ = writer.send(0x0090, &frame.body);
                 }
             }
-            0x0007 => {
-                // Keepalive cadence: with no ping outstanding, an empty 0x0016
-                // every 1000 frames.
-                if !ping_outstanding && ping_count + 1 == 1000 {
-                    ping_count = 0;
-                    ping_outstanding = true;
-                    if let Ok(mut writer) = writer.lock() {
-                        let _ = writer.send(0x0016, &[]);
-                    }
-                } else {
-                    ping_count = ping_count.wrapping_add(1);
-                }
-            }
             0x0016 => {
                 ping_outstanding = false;
                 ping_count = 0;
@@ -972,14 +1200,17 @@ fn read_loop(
                     session.verbs.insert(verb.id, verb);
                     verbs_changed = true;
                 }
-                if verbs_changed && reader.buffered_kind() != Some(0x0011) {
-                    let list: Vec<_> = session.verbs.values().map(|v| v.name.as_str()).collect();
+                if verbs_changed && reader.next_available_kind() != Some(0x0011) {
+                    let list = visible_verb_list(&session.verbs);
                     let _ = out.send(json!({ "t":"verbs", "list":list }).to_string());
                     verbs_changed = false;
                 }
             }
             crate::byond_ui::WORLD_REBOOT => {
-                state.lock().unwrap().cues.clear();
+                if let Ok(mut session) = state.lock() {
+                    session.cues.clear();
+                    session.clear_pending_queries();
+                }
                 end = crate::byond_ui::decode_display(frame.kind, &frame.body);
                 if end.is_none() {
                     notify(&out, "invalid native reboot notice");
@@ -997,7 +1228,7 @@ fn read_loop(
             }
             0x001c => {
                 let certificate = hub_cred.as_ref().filter(|_| !certificate_sent).and_then(|cred| {
-                    crate::byond_auth::request_certificate(
+                    crate::byond_client::request_certificate_with_key(
                         cred.key_id,
                         &cred.password_hash,
                         DEFAULT_CONNECT_TIMEOUT,
@@ -1006,8 +1237,9 @@ fn read_loop(
                 if preload.closing.load(Ordering::Acquire) {
                     break;
                 }
-                if let Some(cert_id) = certificate {
+                if let Some((cert_id, cert_key)) = certificate {
                     certificate_sent = true;
+                    pending_cert_key = (!cert_key.is_empty()).then_some(cert_key);
                     let mut body = [0u8; 5];
                     body[1..].copy_from_slice(&cert_id.to_le_bytes());
                     if !send_native(&writer, &out, |w| w.send(0x0036, &body)) {
@@ -1025,10 +1257,21 @@ fn read_loop(
                 }
                 break;
             }
-            0x0036 => {}
+            0x0036 => {
+                // Stock BYOND 516 DreamDaemon & DreamSeeker both advance the
+                // RUNSUB session key immediately after `S>C 0x0036` using the
+                // Hub-returned certificate key string.
+                if let Some(cert_key) = pending_cert_key.take() {
+                    reader.rekey_after_cert(&cert_key);
+                    if let Ok(mut writer) = writer.lock() {
+                        writer.rekey_after_cert(&cert_key);
+                    }
+                }
+            }
             0x00a9 => {
                 if let Some((id, query)) = parse_winget_query(&frame.body) {
                     if let Ok(mut state) = state.lock() {
+                        state.prune_winget_queries(Instant::now());
                         state.winget_queries.insert(id, query.clone());
                     }
                     let _ = out.send(json!({
@@ -1041,14 +1284,21 @@ fn read_loop(
             }
             crate::byond_ui::MEASURE_TEXT => {
                 if let Some((id, message)) = crate::byond_ui::decode_measure_text(&frame.body) {
+                    let now = Instant::now();
                     let mut session = state.lock().unwrap();
-                    if session.measure_queries.len() < 256 && session.measure_queries.insert(id) {
+                    session.prune_measure_queries(now);
+                    if session.measure_queries.len() < MAX_MEASURE_QUERIES
+                        && session.measure_queries.insert(id, now).is_none()
+                    {
                         let _ = out.send(message.to_string());
                     }
                 }
             }
             crate::byond_ui::INPUT | crate::byond_ui::ALERT => {
-                if let Some((id, dialog, prompt)) = crate::byond_ui::decode_prompt(frame.kind, &frame.body) {
+                if let Some((id, dialog, mut prompt)) = crate::byond_ui::decode_prompt(frame.kind, &frame.body) {
+                    if frame.kind == crate::byond_ui::INPUT && input_prompt_is_cancelable(&frame.body) {
+                        prompt["cancelable"] = json!(true);
+                    }
                     if matches!(dialog, crate::byond_ui::Prompt::List(_)) {
                         if list_queue.len() >= 64 { break; }
                         if list_queue.is_empty() {
@@ -1086,18 +1336,35 @@ fn read_loop(
                 }
             }
             0x00fe => {
-                let mut session = state.lock().unwrap();
-                let preloaded = le_u32(&frame.body).and_then(|slot| {
-                    let icons = session.icons.as_mut()?;
-                    match icons.prepare_dynamic(slot) {
-                        Ok(Some(_)) => Some((slot, icons.local_path(slot))),
-                        Ok(None) => icons.browser_media_path(slot).map(|path| (slot, Some(path))),
-                        Err(error) => {
-                            if map_notices.insert((38, "unsupported dynamic icon")) {
-                                notify(&out, &format!("cannot render preloaded native icon: {error}"));
+                let slot_opt = le_u32(&frame.body);
+                let mut dynamic_error: Option<anyhow::Error> = None;
+                if let Some(slot) = slot_opt {
+                    let queued = {
+                        let mut session = state.lock().unwrap();
+                        session.icons.as_mut().map(|icons| icons.prepare_dynamic_no_replay(slot))
+                    };
+                    match queued {
+                        Some(Err(error)) => dynamic_error = Some(error),
+                        Some(Ok(Some(false))) => {
+                            if let Err(error) = drain_ready_recipes(&state) {
+                                dynamic_error = Some(error);
                             }
-                            Some((slot, None))
                         }
+                        _ => {}
+                    }
+                }
+                let mut session = state.lock().unwrap();
+                let preloaded = slot_opt.and_then(|slot| {
+                    if let Some(error) = dynamic_error.take() {
+                        if map_notices.insert((38, "unsupported dynamic icon")) {
+                            notify(&out, &format!("cannot render preloaded native icon: {error}"));
+                        }
+                        return Some((slot, None));
+                    }
+                    let icons = session.icons.as_ref()?;
+                    match icons.dynamic_status(slot) {
+                        Some(_) => Some((slot, icons.local_path(slot))),
+                        None => icons.browser_media_path(slot).map(|path| (slot, Some(path))),
                     }
                 });
                 let mut files = cache.files.lock().unwrap();
@@ -1136,39 +1403,74 @@ fn read_loop(
                             }
                         }
                         if let Some(browser_resources::MediaDownload { kind, id, sound_ext, file }) = media {
-                            let mut session = state.lock().unwrap();
+                            let target = state.lock().unwrap().icons.as_ref().unwrap().live_target();
                             if kind == resources::SOUND {
-                                match session.icons.as_mut().unwrap().install_live_sound(id, sound_ext, file) {
-                                    Ok(path) => cache.files.lock().unwrap().publish_sound(id, path),
+                                let prepared = match target.prepare_live_sound(id, sound_ext, file) {
+                                    Ok(prepared) => prepared,
                                     Err(error) => {
                                         notify(&out, &format!("invalid live native sound: {error}"));
                                         break;
                                     }
+                                };
+                                let to_store = {
+                                    let mut session = state.lock().unwrap();
+                                    let (path, to_store) = match session.icons.as_mut().unwrap().commit_live_sound(prepared) {
+                                        Ok(res) => res,
+                                        Err(error) => {
+                                            notify(&out, &format!("invalid live native sound: {error}"));
+                                            break;
+                                        }
+                                    };
+                                    cache.files.lock().unwrap().publish_sound(id, path);
+                                    flush_cues(&mut session, &out);
+                                    to_store
+                                };
+                                if let Some((sc, key, full_path)) = to_store {
+                                    resources::store_live_in_cache(&sc, key, &full_path);
                                 }
-                                flush_cues(&mut session, &out);
                                 continue;
                             }
-                            match session.icons.as_mut().unwrap().install_live_icon(kind, id, file) {
-                                Ok(installed) => {
-                                    if installed {
-                                        session.map.resources_changed();
-                                        if let Some(path) = session.icons.as_ref().unwrap().path_for_key((kind, id)) {
-                                            cache.files.lock().unwrap().publish_preloaded(kind, id, path);
-                                        }
-                                    } else if kind == resources::DYNAMIC_ICON
-                                        && session.icons.as_ref().unwrap().dynamic_icon_omitted(id)
-                                        && map_notices.insert((38, "unsupported dynamic icon"))
-                                    {
-                                        notify(&out, "some generated icons use unsupported native operations or sources");
-                                    }
-                                    if session.publish_completed_previews(&cache.files) || installed {
-                                        publish_map(&mut session, &out, &mut map_notices, &cache.files);
-                                    }
-                                }
+                            let prepared = match target.prepare_live_icon(kind, id, file) {
+                                Ok(prepared) => prepared,
                                 Err(error) => {
                                     notify(&out, &format!("invalid live native icon: {error}"));
                                     break;
                                 }
+                            };
+                            let (mut installed, to_store) = {
+                                let mut session = state.lock().unwrap();
+                                match session.icons.as_mut().unwrap().commit_live_icon_no_replay(prepared) {
+                                    Ok(res) => res,
+                                    Err(error) => {
+                                        notify(&out, &format!("invalid live native icon: {error}"));
+                                        break;
+                                    }
+                                }
+                            };
+                            if let Some((sc, key, full_path)) = to_store {
+                                resources::store_live_in_cache(&sc, key, &full_path);
+                            }
+                            if let Err(error) = drain_ready_recipes(&state) {
+                                notify(&out, &format!("invalid live native icon: {error}"));
+                                break;
+                            }
+                            let mut session = state.lock().unwrap();
+                            if kind == resources::DYNAMIC_ICON {
+                                installed = session.icons.as_ref().unwrap().path_for_key((kind, id)).is_some();
+                            }
+                            if installed {
+                                session.map.resources_changed();
+                                if let Some(path) = session.icons.as_ref().unwrap().path_for_key((kind, id)) {
+                                    cache.files.lock().unwrap().publish_preloaded(kind, id, path);
+                                }
+                            } else if kind == resources::DYNAMIC_ICON
+                                && session.icons.as_ref().unwrap().dynamic_icon_omitted(id)
+                                && map_notices.insert((38, "unsupported dynamic icon"))
+                            {
+                                notify(&out, "some generated icons use unsupported native operations or sources");
+                            }
+                            if session.publish_completed_previews(&cache.files) || installed {
+                                publish_map(&mut session, &out, &mut map_notices, &cache.files);
                             }
                         }
                     }
@@ -1185,15 +1487,38 @@ fn read_loop(
                         if trace_enabled() { eprintln!("[bridge-trace] 0x009f ignored (downloading=false, len={})", frame.body.len()); }
                         continue;
                     }
-                    let step = session.icons.as_mut().unwrap().receive(&frame.body);
-                    if matches!(step, Ok(TransferStep::Complete)) { session.downloading = false; }
+                    let step = session.icons.as_mut().unwrap().receive_chunk(&frame.body);
+                    if matches!(step, Ok(ReceiveStep::ReadyToInstall(_))) {
+                        session.downloading = false;
+                    }
                     step
                 };
                 match step {
-                    Ok(TransferStep::Ack(bytes)) => {
+                    Ok(ReceiveStep::Ack(bytes)) => {
                         if !send_native(&writer, &out, |w| w.send(0x009f, &bytes)) { break; }
                     }
-                    Ok(TransferStep::Complete) => {
+                    Ok(ReceiveStep::ReadyToInstall(pending)) => {
+                        // Run decompression, DMI validation, disk writes, and StaticCache
+                        // hard-linking completely outside `state.lock()`.
+                        let installed = match pending.execute() {
+                            Ok(installed) => installed,
+                            Err(error) => {
+                                notify(&out, &format!("invalid native resource transfer: {error}"));
+                                break;
+                            }
+                        };
+                        let commit = {
+                            let mut session = state.lock().unwrap();
+                            session.icons.as_mut().unwrap().commit_install_no_replay(installed)
+                        };
+                        if let Err(error) = commit {
+                            notify(&out, &format!("invalid native resource transfer: {error}"));
+                            break;
+                        }
+                        if let Err(error) = drain_ready_recipes(&state) {
+                            notify(&out, &format!("invalid native resource transfer: {error}"));
+                            break;
+                        }
                         let mut session = state.lock().unwrap();
                         session.map.resources_changed();
                         publish_map(&mut session, &out, &mut map_notices, &cache.files);
@@ -1248,33 +1573,107 @@ fn read_loop(
         flush_cues(&mut state.lock().unwrap(), &out);
     }
 
+    if let Ok(mut session) = state.lock() {
+        session.clear_pending_queries();
+    }
     if let Ok(writer) = writer.lock() {
         writer.shutdown();
     }
     end
 }
 
+fn bump_ping_count(ping_count: &mut u16, ping_outstanding: &mut bool, writer: &Arc<Mutex<NativeWriter>>) {
+    // Keepalive cadence: with no ping outstanding, an empty 0x0016 every 1000 frames.
+    if !*ping_outstanding && *ping_count + 1 == 1000 {
+        *ping_count = 0;
+        *ping_outstanding = true;
+        if let Ok(mut writer) = writer.lock() {
+            let _ = writer.send(0x0016, &[]);
+        }
+    } else {
+        *ping_count = ping_count.wrapping_add(1);
+    }
+}
+
+fn drain_ready_recipes(state: &Arc<Mutex<NativeState>>) -> anyhow::Result<()> {
+    let mut first_error = None;
+    loop {
+        let (jobs, take_err) = {
+            let mut session = state.lock().unwrap();
+            let Some(icons) = session.icons.as_mut() else {
+                break;
+            };
+            icons.take_ready_recipe_jobs()
+        };
+        if let Some(error) = take_err {
+            first_error.get_or_insert(error);
+        }
+        if jobs.is_empty() {
+            break;
+        }
+        let completed: Vec<_> = jobs.into_iter().map(|job| job.execute()).collect();
+        let commit_res = {
+            let mut session = state.lock().unwrap();
+            session
+                .icons
+                .as_mut()
+                .map(|icons| icons.commit_ready_recipes(completed))
+        };
+        if let Some(Err(error)) = commit_res {
+            first_error.get_or_insert(error);
+        }
+    }
+    first_error.map_or(Ok(()), Err)
+}
+
 fn begin_preload(state: &Arc<Mutex<NativeState>>, writer: &Arc<Mutex<NativeWriter>>, ready: &Arc<AtomicBool>, out: &WsOut, files: &SharedBrowserResources, preload: &PreloadContext) -> bool {
     if preload.closing.load(Ordering::Acquire) { return true; }
-    let url;
-    let request = {
+    let (url, demand_load, plan) = {
         let mut state = state.lock().unwrap();
         if state.init_complete { return true; }
         state.init_complete = true;
-        url = preload.explicit_url.clone().or_else(|| state.preload_url.clone());
+        let url = preload.explicit_url.clone().or_else(|| state.preload_url.clone());
         state.demand_load |= url.is_some();
         state.preload_url = url.clone();
-        let request = if state.demand_load {
-            state.icons.as_mut().unwrap().begin_on_demand().map(|()| None)
-        } else {
-            state.icons.as_mut().unwrap().request()
-        };
-        state.publish_completed_previews(files);
-        state.downloading = matches!(request, Ok(Some(_)));
-        request
+        let demand_load = state.demand_load;
+        let plan = state.icons.as_mut().unwrap().plan_request();
+        (url, demand_load, plan)
     };
+    let plan = match plan {
+        Ok(plan) => plan,
+        Err(error) => {
+            notify(out, &format!("cannot request native resources: {error}"));
+            return false;
+        }
+    };
+    // Restore static cache files via hard-link / copy completely outside `state.lock()`.
+    let outcome = match plan.execute() {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            notify(out, &format!("cannot request native resources: {error}"));
+            return false;
+        }
+    };
+    let request = {
+        let mut state = state.lock().unwrap();
+        let body = state
+            .icons
+            .as_mut()
+            .unwrap()
+            .commit_request_no_replay(outcome, demand_load);
+        state.downloading = body.is_some();
+        body
+    };
+    if let Err(error) = drain_ready_recipes(state) {
+        notify(out, &format!("cannot request native resources: {error}"));
+        return false;
+    }
+    {
+        let mut state = state.lock().unwrap();
+        state.publish_completed_previews(files);
+    }
     match request {
-        Ok(Some(mut slots)) => {
+        Some(mut slots) => {
             if trace_enabled() { eprintln!("[bridge-trace] begin_preload: requesting {} slots via 0x003c", slots.len() / 4); }
             // Stock uses its individual-transfer handler for exactly one
             // index. Repeat that index to retain the bulk preload handshake.
@@ -1284,13 +1683,12 @@ fn begin_preload(state: &Arc<Mutex<NativeState>>, writer: &Arc<Mutex<NativeWrite
             }
             send_native(writer, out, |w| w.send(0x003c, &slots))
         }
-        Ok(None) => {
+        None => {
             if trace_enabled() { eprintln!("[bridge-trace] begin_preload: no preload slots, sending READY"); }
             if let Some(url) = url { start_http_preload(url, state, writer, ready, out, files, preload); }
             send_ready(writer, ready);
             true
         }
-        Err(error) => { notify(out, &format!("cannot request native resources: {error}")); false }
     }
 }
 
@@ -1313,36 +1711,53 @@ fn start_http_preload(url: url::Url, state: &Arc<Mutex<NativeState>>, writer: &A
                 eprintln!("[bridge-trace] HTTP preload: {bytes} archive bytes (reused={reused}), {} installed, {} unavailable in archive", imported.paths.len(), wanted.len() - imported.paths.len());
             }
             if let Some(cache) = static_cache {
-                let mut buffer = Vec::new();
+                let mut stored = 0usize;
                 for (&key, name) in &imported.paths {
                     if preload.closing.load(Ordering::Acquire) { break; }
-                    let _ = cache.store(key, &imported.dir.path().join(name), &mut buffer);
+                    if cache.store_verified(key, &imported.dir.path().join(name)).unwrap_or(false) {
+                        stored += 1;
+                    }
+                }
+                if stored > 0 {
+                    let _ = cache.flush_index();
                 }
                 let _ = cache.prune();
             }
             Ok::<_, anyhow::Error>(imported)
         })();
         if preload.closing.load(Ordering::Acquire) { return; }
-        let mut session = state.lock().unwrap();
-        if session.preload_url.as_ref() != Some(&url) { return; }
-        session.http_pending = false;
-        match result {
-            Ok(imported) => {
-                let keys: Vec<_> = imported.paths.keys().copied().collect();
-                let icons = session.icons.as_mut().unwrap();
-                if let Err(error) = icons.install_http(imported) {
-                    notify(&out, &format!("cannot install HTTP preload resources: {error}"));
-                }
-                let mut files = files.lock().unwrap();
-                for key @ (kind, id) in keys {
-                    if let Some(path) = icons.path_for_key(key) {
-                        files.publish_preloaded(kind, id, path);
+        let installed_ok = {
+            let mut session = state.lock().unwrap();
+            if session.preload_url.as_ref() != Some(&url) { return; }
+            session.http_pending = false;
+            match result {
+                Ok(imported) => {
+                    let keys: Vec<_> = imported.paths.keys().copied().collect();
+                    let icons = session.icons.as_mut().unwrap();
+                    if let Err(error) = icons.install_http_no_replay(imported) {
+                        notify(&out, &format!("cannot install HTTP preload resources: {error}"));
                     }
+                    let mut files = files.lock().unwrap();
+                    for key @ (kind, id) in keys {
+                        if let Some(path) = icons.path_for_key(key) {
+                            files.publish_preloaded(kind, id, path);
+                        }
+                    }
+                    session.map.resources_changed();
+                    true
                 }
-                session.map.resources_changed();
+                Err(error) => {
+                    notify(&out, &format!("HTTP resource preload failed, fetching needed game assets via BYOND: {error}"));
+                    false
+                }
             }
-            Err(error) => notify(&out, &format!("HTTP resource preload failed, fetching needed game assets via BYOND: {error}")),
+        };
+        if installed_ok {
+            if let Err(error) = drain_ready_recipes(&state) {
+                notify(&out, &format!("cannot replay dynamic icons after HTTP preload: {error}"));
+            }
         }
+        let mut session = state.lock().unwrap();
         publish_map(&mut session, &out, &mut Default::default(), &files);
         flush_cues(&mut session, &out);
         drop(session);
@@ -1380,13 +1795,70 @@ fn send_ready(writer: &Arc<Mutex<NativeWriter>>, sent: &AtomicBool) {
     }
 }
 
+fn merge_view_deltas(mut first: Value, second: Value) -> Value {
+    let mut atoms = BTreeMap::<u64, Value>::new();
+    if let Some(arr) = first["atoms"].as_array_mut() {
+        for row in arr.drain(..) {
+            if let Some(id) = row.get(0).and_then(Value::as_u64) {
+                atoms.insert(id, row);
+            }
+        }
+    }
+    if let Some(arr) = second["atoms"].as_array() {
+        for row in arr {
+            if let Some(id) = row.get(0).and_then(Value::as_u64) {
+                atoms.insert(id, row.clone());
+            }
+        }
+    }
+    let mut screen = BTreeMap::<u64, Value>::new();
+    if let Some(arr) = first["screen"].as_array_mut() {
+        for row in arr.drain(..) {
+            if let Some(id) = row.get(0).and_then(Value::as_u64) {
+                screen.insert(id, row);
+            }
+        }
+    }
+    if let Some(arr) = second["screen"].as_array() {
+        for row in arr {
+            if let Some(id) = row.get(0).and_then(Value::as_u64) {
+                screen.insert(id, row.clone());
+            }
+        }
+    }
+    let mut out = second;
+    if let Some(order) = out["atom_order"].as_array() {
+        let keep: std::collections::HashSet<u64> =
+            order.iter().filter_map(Value::as_u64).collect();
+        atoms.retain(|id, _| keep.contains(id));
+    }
+    out["atoms"] = Value::Array(atoms.into_values().collect());
+    let merged_screen: Vec<Value> = if let Some(order) = out["screen_order"].as_array() {
+        order
+            .iter()
+            .filter_map(Value::as_u64)
+            .filter_map(|id| screen.remove(&id))
+            .collect()
+    } else {
+        screen.into_values().collect()
+    };
+    out["screen"] = Value::Array(merged_screen);
+    out
+}
+
 fn publish_map(session: &mut NativeState, out: &WsOut, notices: &mut std::collections::HashSet<(u16, &'static str)>, files: &Mutex<BrowserResources>) {
+    if out.take_needs_full_resync() {
+        session.pending_full_resync = true;
+    }
+    let need_full = session.pending_full_resync;
+    let allow_deltas = session.allow_deltas && !need_full;
+
     session.publish_completed_previews(files);
     let icons = session.icons.as_ref();
     let entered = session.self_ref.is_some();
     let mut missing_icons = Vec::new();
     let mut missing = None;
-    let mut msg = session.map.publish(session.allow_deltas, |slot| {
+    let mut msg = session.map.publish(allow_deltas, |slot| {
         if matches!(slot, 0xffff | u32::MAX) { return None; }
         let path = icons.and_then(|r| r.icon_path(slot));
         if entered && path.is_none() && icons.is_some_and(|r| r.is_icon_slot(slot)) {
@@ -1432,16 +1904,81 @@ fn publish_map(session: &mut NativeState, out: &WsOut, notices: &mut std::collec
         files.publish_previews(ids, icons);
         if rendered {
             session.map.resources_changed();
-            // Send the follow-up against the actual first view below.
-            if let Some(first) = msg.take() { let _ = out.send(first.to_string()); }
-            msg = session.map.publish(session.allow_deltas, |slot| icons.icon_path(slot));
+            // Fold sprite completion into a single outbound frame instead of
+            // sending a broken intermediate view followed by a second view.
+            let first = msg.take();
+            let first_is_full = first.as_ref().is_some_and(|m| m["t"] == "view");
+            let second = session
+                .map
+                .publish(allow_deltas && !first_is_full, |slot| icons.icon_path(slot));
+            msg = match (first, second) {
+                (Some(first), Some(second)) if first["t"] == "view_delta" && second["t"] == "view_delta" => {
+                    Some(merge_view_deltas(first, second))
+                }
+                (_, Some(second)) => Some(second),
+                (Some(first), None) => Some(first),
+                (None, None) => None,
+            };
         }
     }
     if let Some(slot) = missing.filter(|_| notices.insert((38, "missing icon"))) {
         if trace_enabled() { eprintln!("[bridge-trace] missing visible DMI slot {slot:#x}"); }
         notify(out, "a visible appearance references a DMI that is not installed");
     }
-    if let Some(msg) = msg { let _ = out.send(msg.to_string()); }
+    if let Some(msg) = msg {
+        session.record_view(&msg);
+        if msg["t"] == "view" {
+            session.pending_full_resync = false;
+        }
+        let _ = out.send(msg.to_string());
+    } else if need_full {
+        if let Some(full) = session.last_view.as_ref().map(CachedView::to_full_view) {
+            session.pending_full_resync = false;
+            let _ = out.send(full.to_string());
+        }
+    }
+}
+
+fn is_deferred_ui_frame(kind: u16) -> bool {
+    matches!(
+        kind,
+        crate::byond_ui::MSG
+            | crate::byond_ui::INPUT
+            | crate::byond_ui::LINK
+            | crate::byond_ui::BROWSE
+            | crate::byond_ui::ALERT
+            | crate::byond_ui::OUTPUT
+            | crate::byond_ui::WINSET
+            | crate::byond_ui::WINGET
+            | 0x00af
+            | crate::byond_ui::WINCLONE
+            | crate::byond_ui::MEASURE_TEXT
+    )
+}
+
+fn visible_verb_list(verbs: &BTreeMap<u32, VerbInfo>) -> Vec<&str> {
+    verbs
+        .values()
+        .filter(|v| v.flags & (0x01 | 0x80) == 0)
+        .map(|v| v.name.as_str())
+        .collect()
+}
+
+fn input_prompt_is_cancelable(body: &[u8]) -> bool {
+    let mut pos = 0;
+    for _ in 0..3 {
+        if read_cstring(body, &mut pos).is_none() {
+            return false;
+        }
+    }
+    body.get(pos..).and_then(le_u32).is_some_and(|mask| mask & 0x80 != 0)
+}
+
+fn encode_prompt_cancel(id: u32) -> (u16, Vec<u8>) {
+    let mut body = Vec::with_capacity(10);
+    body.extend_from_slice(&[0, 0, 0xff, 0xff, 0, 0]);
+    body.extend_from_slice(&id.to_le_bytes());
+    (crate::byond_ui::INPUT, body)
 }
 
 fn is_view_frame(kind: u16) -> bool {
@@ -1485,7 +2022,7 @@ fn parse_winget_query(body: &[u8]) -> Option<(u32, WingetQuery)> {
     } else {
         props.split([';', ',']).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).collect()
     };
-    Some((request, WingetQuery { controls, props }))
+    Some((request, WingetQuery { controls, props, created: Instant::now() }))
 }
 
 fn encode_winget_reply(id: u32, query: &WingetQuery, values: &serde_json::Map<String, Value>) -> Vec<u8> {
@@ -1545,16 +2082,26 @@ fn handle_browser_message(
         }
         Some("prompt_reply") => {
             let Some(id) = message["id"].as_u64().and_then(|id| u32::try_from(id).ok()) else { return true };
-            let Some(value) = message["value"].as_str() else { return true };
-            let reply = state.lock().ok().and_then(|mut state| {
-                let reply = state.input_prompts.get(&id)?.reply(id, value)?;
-                if reply.0 == 99 {
-                    if state.resolving_lists.len() >= 64 { return None; }
-                    state.resolving_lists.insert(id);
-                }
-                state.input_prompts.remove(&id);
-                Some(reply)
-            });
+            let reply = match message.get("value") {
+                Some(Value::Null) => state.lock().ok().and_then(|mut state| {
+                    let prompt = state.input_prompts.get(&id)?;
+                    if matches!(prompt, crate::byond_ui::Prompt::Buttons(_)) {
+                        return None;
+                    }
+                    state.input_prompts.remove(&id);
+                    Some(encode_prompt_cancel(id))
+                }),
+                Some(Value::String(value)) => state.lock().ok().and_then(|mut state| {
+                    let reply = state.input_prompts.get(&id)?.reply(id, value)?;
+                    if reply.0 == 99 {
+                        if state.resolving_lists.len() >= 64 { return None; }
+                        state.resolving_lists.insert(id);
+                    }
+                    state.input_prompts.remove(&id);
+                    Some(reply)
+                }),
+                _ => None,
+            };
             if let Some((kind, body)) = reply {
                 return send_native(writer, out, |writer| writer.send(kind, &body));
             }
@@ -1566,11 +2113,14 @@ fn handle_browser_message(
             if let Some(body) = values.get("size").and_then(Value::as_str)
                 .and_then(|size| crate::byond_ui::encode_measure_text_reply(id, size))
             {
-                if state.lock().unwrap().measure_queries.remove(&id) {
+                if state.lock().unwrap().measure_queries.remove(&id).is_some() {
                     return send_native(writer, out, |writer| writer.send(crate::byond_ui::MEASURE_TEXT, &body));
                 }
             }
-            let query = state.lock().ok().and_then(|mut state| state.winget_queries.remove(&id));
+            let query = state.lock().ok().and_then(|mut state| {
+                state.prune_winget_queries(Instant::now());
+                state.winget_queries.remove(&id)
+            });
             if let Some(query) = query {
                 let body = encode_winget_reply(id, &query, values);
                 return send_native(writer, out, |writer| writer.send(0x00a9, &body));
@@ -1594,9 +2144,8 @@ fn handle_browser_message(
             if line.is_empty() {
                 return true;
             }
-            let (name, rest) = line.split_once(' ').unwrap_or((line, ""));
             let resolved = match state.lock() {
-                Ok(state) => resolve_verb(&*state, name, rest.trim()),
+                Ok(state) => resolve_command_line(&*state, line),
                 Err(_) => return false,
             };
             match resolved {
@@ -1665,20 +2214,67 @@ fn split_command_args(argument: &str) -> Vec<String> {
     words
 }
 
+/// Match a verb name prefix against a typed command line, treating spaces and
+/// dashes equivalently and ignoring ASCII case. Returns the trimmed remaining
+/// argument slice when the prefix ends at the end of `line` or whitespace.
+fn match_verb_prefix<'a>(verb_name: &str, line: &'a str) -> Option<&'a str> {
+    let mut v_chars = verb_name.chars();
+    let mut l_iter = line.char_indices();
+    let norm = |c: char| if c == '-' { ' ' } else { c.to_ascii_lowercase() };
+    loop {
+        match v_chars.next() {
+            None => {
+                return match l_iter.next() {
+                    None => Some(""),
+                    Some((idx, c)) if c.is_whitespace() => Some(line[idx..].trim_start()),
+                    Some(_) => None,
+                };
+            }
+            Some(vc) => {
+                let (_, lc) = l_iter.next()?;
+                if norm(vc) != norm(lc) {
+                    return None;
+                }
+            }
+        }
+    }
+}
+
+/// Resolve a full typed command line (supporting multi-word verb names such as
+/// `"Ping Me"` or `"Mob Action hello 42"` as well as dash-separated forms).
+fn resolve_command_line(state: &NativeState, line: &str) -> Result<Vec<u8>, String> {
+    let best = state
+        .verbs
+        .values()
+        .filter_map(|verb| match_verb_prefix(&verb.name, line).map(|rest| (verb, rest)))
+        .max_by_key(|(verb, _)| verb.name.len());
+    if let Some((verb, rest)) = best {
+        return encode_resolved_verb(state, verb, rest);
+    }
+    let (name, rest) = line.split_once(' ').unwrap_or((line, ""));
+    resolve_verb(state, name, rest.trim())
+}
+
 /// Resolve a typed command against the advertised verb table.
 ///
-/// Supports 0..=16 scalar arguments, and sources whose reference the bridge
-/// knows: the client (ref 0) and the player's own mob (from 0x0071).
+/// Supports 0..=16 scalar arguments (including fewer/optional args when the
+/// user omits trailing arguments or clicks a verb in the panel), and sources
+/// whose reference the bridge knows: the client (ref 0) and the player's own
+/// mob (from 0x0071).
 fn resolve_verb(state: &NativeState, name: &str, argument: &str) -> Result<Vec<u8>, String> {
     let verb = state
         .verbs
         .values()
-        .find(|verb| {
-            verb.name.eq_ignore_ascii_case(name)
-                || verb.name.replace(' ', "-").eq_ignore_ascii_case(name)
-        })
+        .find(|verb| crate::byond_ui::name_like(&verb.name, name) == Some(true))
         .ok_or_else(|| format!("Invalid verb \"{name}\"."))?;
+    encode_resolved_verb(state, verb, argument)
+}
 
+fn encode_resolved_verb(
+    state: &NativeState,
+    verb: &VerbInfo,
+    argument: &str,
+) -> Result<Vec<u8>, String> {
     let source_kind = if verb.src_kind == 0 && state.map.is_client_verb(verb.id) {
         0x08
     } else {
@@ -1701,12 +2297,18 @@ fn resolve_verb(state: &NativeState, name: &str, argument: &str) -> Result<Vec<u
 
     let args = match verb.args.len() {
         0 => Vec::new(),
-        1 => vec![argument_for(verb.args[0].type_mask, argument)?],
+        1 => {
+            if argument.trim().is_empty() {
+                Vec::new()
+            } else {
+                vec![argument_for(verb.args[0].type_mask, argument)?]
+            }
+        }
         count if count <= 16 => {
             let words = split_command_args(argument);
-            if words.len() != count {
+            if words.len() > count {
                 return Err(format!(
-                    "verb \"{}\" expects {count} arguments, got {}",
+                    "verb \"{}\" expects at most {count} arguments, got {}",
                     verb.name, words.len()
                 ));
             }
@@ -2019,10 +2621,20 @@ mod tests {
 
     #[test]
     fn reads_native_dmf_only_with_a_complete_custom_skin_header() {
-        assert_eq!(custom_skin(b"window \"room\"\0Example.Game\0\x01\0"), Ok(Some("window \"room\"")));
+        assert_eq!(custom_skin(b"window \"room\"\0Example.Game\0\x01\0").unwrap().as_deref(), Some("window \"room\""));
         assert_eq!(custom_skin(b"\0\0\0\0"), Ok(None));
-        assert_eq!(custom_skin(b"window \"room\"\0\0\0\0"), Ok(Some("window \"room\"")));
-        for invalid in [&b"room\0hub\0"[..], b"room\0\0\x02\0", b"\xff\0hub\0\x01\0"] {
+        assert_eq!(custom_skin(b"window \"room\"\0\0\0\0").unwrap().as_deref(), Some("window \"room\""));
+        // Legacy non-UTF-8 Latin-1 DMF skins fall back to ISO-8859-1 decoding.
+        assert_eq!(
+            custom_skin(b"\xff\0hub\0\x01\0").unwrap().as_deref(),
+            Some("\u{00ff}")
+        );
+        let latin1_dmf = b"window \"caf\xe9\"\n\telem \"main\"\n\t\ttype = MAIN\0\0\x01\0";
+        let decoded = custom_skin(latin1_dmf).unwrap().unwrap();
+        assert!(decoded.contains("café"));
+        let parsed = crate::skin::parse(&decoded).unwrap();
+        assert!(parsed["windows"]["café"].is_object());
+        for invalid in [&b"room\0hub\0"[..], b"room\0\0\x02\0"] {
             assert!(custom_skin(invalid).is_err());
         }
     }
@@ -2189,10 +2801,266 @@ mod tests {
                 ],
             },
         );
-        assert!(resolve_verb(&state, "two", "onlyone").is_err());
+        // Fewer/optional args are accepted so DreamDaemon fills defaults or prompts.
+        assert_eq!(
+            resolve_verb(&state, "two", "onlyone").unwrap(),
+            vec![0x02, 0x00, 2, 0, 0x02, 3, 0, 0, 0, 1, 0x02, b'o', b'n', b'l', b'y', b'o', b'n', b'e', 0]
+        );
+        assert_eq!(
+            resolve_verb(&state, "two", "").unwrap(),
+            vec![0x02, 0x00, 2, 0, 0x02, 3, 0, 0, 0, 0]
+        );
         assert_eq!(
             resolve_verb(&state, "two", "a b").unwrap(),
             vec![0x02, 0x00, 2, 0, 0x02, 3, 0, 0, 0, 2, 0x02, b'a', 0, 0x02, b'b', 0]
         );
+        // Excess arguments are still rejected.
+        assert!(resolve_verb(&state, "two", "a b c").is_err());
+    }
+
+    #[test]
+    fn backpressure_take_needs_full_resync_forces_full_view_even_without_changes() {
+        let files = Mutex::new(BrowserResources::new().unwrap());
+        let out = WsOut::test_browser();
+        let mut notices = std::collections::HashSet::new();
+        let mut state = NativeState {
+            allow_deltas: true,
+            map: view::tests::hello(),
+            ..NativeState::default()
+        };
+
+        // Initial publish emits a full `"view"`, which populates `last_view`.
+        publish_map(&mut state, &out, &mut notices, &files);
+        let initial = out.drain_test_browser();
+        let initial_json: Value = initial
+            .iter()
+            .map(|raw| serde_json::from_str::<Value>(raw).unwrap())
+            .find(|msg| msg["t"] == "view")
+            .expect("initial publish must emit a full view");
+        assert!(!initial_json["atoms"].as_array().unwrap().is_empty());
+
+        // Trigger WebSocket backpressure (> MAX_PENDING_VIEWS queued deltas) so
+        // `BrowserOut` enters `waiting_for_full = true` and `needs_full_resync = true`.
+        for i in 0..20 {
+            let delta = json!({"t":"view_delta","cx":1,"cy":1,"rx":1,"ry":1,"atoms":[[i]],"screen":[]}).to_string();
+            let _ = out.send(delta);
+        }
+        assert!(out.waiting_for_full(), "backpressure must set waiting_for_full");
+
+        // Drain the writer queue so `views == 0 && in_flight_bytes == 0`.
+        let _ = out.drain_test_browser();
+        assert!(out.waiting_for_full(), "waiting_for_full persists until a Kind::Full view is accepted");
+
+        // Call publish_map with ZERO new map changes (`map.dirty == false`).
+        // `take_needs_full_resync()` must force a `Kind::Full` `"view"` frame from `last_view`
+        // and clear `waiting_for_full` so the viewport unfreezes immediately.
+        publish_map(&mut state, &out, &mut notices, &files);
+        assert!(!out.waiting_for_full(), "Kind::Full resync must clear waiting_for_full");
+        let resync = out.drain_test_browser();
+        assert_eq!(resync.len(), 1);
+        let resync_json: Value = serde_json::from_str(&resync[0]).unwrap();
+        assert_eq!(resync_json["t"], "view");
+        assert_eq!(resync_json["atoms"], initial_json["atoms"]);
+        assert_eq!(resync_json["screen"], initial_json["screen"]);
+    }
+
+    #[test]
+    fn prompt_reply_null_sends_byond_cancel_and_clears_input_prompts() {
+        use crate::byond::runsub_decrypt;
+        use std::io::Read;
+        use std::net::TcpListener;
+
+        // Verify cancelable flag detection on 0x0062 INPUT bodies.
+        let cancelable_body = b"Title\0default\0Prompt\0\x84\0\0\0\0\0\x05\0\0\0";
+        let required_body = b"Title\0default\0Prompt\0\x04\0\0\0\0\0\x06\0\0\0";
+        assert!(input_prompt_is_cancelable(cancelable_body));
+        assert!(!input_prompt_is_cancelable(required_body));
+        let (cid, dialog, mut prompt) =
+            crate::byond_ui::decode_prompt(crate::byond_ui::INPUT, cancelable_body).unwrap();
+        assert_eq!(cid, 5);
+        if input_prompt_is_cancelable(cancelable_body) {
+            prompt["cancelable"] = json!(true);
+        }
+        assert_eq!(prompt["cancelable"], true);
+
+        // Verify handle_browser_message sends the BYOND cancel wire frame and removes the prompt.
+        let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
+        let upstream_addr = upstream.local_addr().unwrap().to_string();
+        let server = thread::spawn(move || {
+            use crate::byond::runsub_encrypt;
+            use crate::byond_client::encode_plain_frame;
+            use std::io::Write;
+
+            let (mut sock, _) = upstream.accept().unwrap();
+            sock.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let mut handshake = [0u8; 26];
+            sock.read_exact(&mut handshake).unwrap();
+            let seed = le_u32(&handshake[12..]).unwrap();
+            let base = seed.wrapping_add(276 << 16).wrapping_add(516);
+            let mut reply = vec![4, 2, 0, 0, 234, 1, 0, 0, 1, 1, 1];
+            reply.extend(0x71bd_632fu32.wrapping_neg().to_le_bytes());
+            reply.extend([0; 8]);
+            sock.write_all(&encode_plain_frame(1, &runsub_encrypt(&reply, base)).unwrap()).unwrap();
+
+            // Consume 0x001a auth frame.
+            let mut hdr = [0u8; 6];
+            sock.read_exact(&mut hdr).unwrap();
+            let auth_len = u16::from_be_bytes([hdr[4], hdr[5]]) as usize;
+            sock.read_exact(&mut vec![0u8; auth_len]).unwrap();
+
+            // Read the prompt cancel frame.
+            sock.read_exact(&mut hdr).unwrap();
+            let kind = u16::from_be_bytes([hdr[2], hdr[3]]);
+            let len = u16::from_be_bytes([hdr[4], hdr[5]]) as usize;
+            let mut enc = vec![0u8; len];
+            sock.read_exact(&mut enc).unwrap();
+            let plain = runsub_decrypt(&enc, base).unwrap();
+            (kind, plain)
+        });
+
+        let auth = crate::byond_auth::encode_guest_auth([7; 16]);
+        let client = NativeClient::connect_and_login(&upstream_addr, &auth, Duration::from_secs(2)).unwrap();
+        let (_reader, writer) = client.split();
+        let writer = Arc::new(Mutex::new(writer));
+        let state = Arc::new(Mutex::new(NativeState::default()));
+        state.lock().unwrap().input_prompts.insert(0, dialog);
+        let (tx, _rx) = channel();
+        let out = WsOut::from_channel(tx);
+
+        assert!(handle_browser_message(r#"{"t":"prompt_reply","id":0,"value":null}"#, &writer, &state, &out));
+        assert!(!state.lock().unwrap().input_prompts.contains_key(&0));
+
+        let (kind, plain) = server.join().unwrap();
+        assert_eq!(kind, crate::byond_ui::INPUT);
+        assert_eq!(plain, vec![0, 0, 0xff, 0xff, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(
+            crate::byond_ui::decode_reply(kind, &plain),
+            Some(json!({"t": "prompt_reply", "id": 0, "value": null}))
+        );
+    }
+
+    #[test]
+    fn verb_filtering_mob_switch_pruning_and_multiword_commands() {
+        let mut state = NativeState {
+            self_ref: Some(10),
+            map: view::MapView::with_wide_verbs(false),
+            ..NativeState::default()
+        };
+        let make_verb = |id: u32, name: &str, src_kind: u8, flags: u8, args: Vec<VerbArgSpec>| VerbInfo {
+            id,
+            name: name.into(),
+            description: String::new(),
+            category: String::new(),
+            head: 0,
+            src_kind,
+            flags,
+            args,
+        };
+        // Visible client verb, hidden verb (flags & 1), instant verb (flags & 0x80), and multi-word mob verbs.
+        state.verbs.insert(1, make_verb(1, "OOC", 0x08, 0x04, vec![VerbArgSpec { type_mask: 0x04, filter: 0, filter_kind: 0 }]));
+        state.verbs.insert(2, make_verb(2, "Hidden Verb", 0x02, 0x05, vec![]));
+        state.verbs.insert(3, make_verb(3, "keyDown", 0x08, 0x80, vec![]));
+        state.verbs.insert(4, make_verb(4, "Ping Me", 0x02, 0x04, vec![]));
+        state.verbs.insert(5, make_verb(5, "Mob Action", 0x02, 0x04, vec![
+            VerbArgSpec { type_mask: 0x04, filter: 0, filter_kind: 0 },
+            VerbArgSpec { type_mask: 0x08, filter: 0, filter_kind: 0 },
+        ]));
+
+        // Browser verb panel omits hidden (flags & 1) and instant (flags & 0x80) verbs.
+        let panel = visible_verb_list(&state.verbs);
+        assert_eq!(panel, vec!["OOC", "Ping Me", "Mob Action"]);
+
+        // Multi-word verb resolution via command bar (both space and dash forms, optional args).
+        assert_eq!(
+            resolve_command_line(&state, "Ping Me").unwrap(),
+            vec![0x02, 0x00, 4, 0, 0x02, 10, 0, 0, 0, 0]
+        );
+        assert_eq!(
+            resolve_command_line(&state, "ping-me").unwrap(),
+            vec![0x02, 0x00, 4, 0, 0x02, 10, 0, 0, 0, 0]
+        );
+        assert_eq!(
+            resolve_command_line(&state, "Mob Action hello 5").unwrap(),
+            encode_verb(5, 0x02, 10, &[VerbArg::Text("hello".into()), VerbArg::Number(5.0)], false)
+        );
+        // Optional trailing args omitted: clicking 1-arg verb with empty arg sends 0 args.
+        assert_eq!(
+            resolve_verb(&state, "OOC", "").unwrap(),
+            encode_verb(1, 0x08, 0, &[], false)
+        );
+        assert_eq!(
+            resolve_command_line(&state, "Mob Action onlytext").unwrap(),
+            encode_verb(5, 0x02, 10, &[VerbArg::Text("onlytext".into())], false)
+        );
+
+        // Mob switch prunes mob-owned verbs while preserving client-owned verbs.
+        state.prune_mob_verbs();
+        assert!(state.verbs.contains_key(&1));
+        assert!(state.verbs.contains_key(&3));
+        assert!(!state.verbs.contains_key(&2));
+        assert!(!state.verbs.contains_key(&4));
+        assert!(!state.verbs.contains_key(&5));
+        assert_eq!(visible_verb_list(&state.verbs), vec!["OOC"]);
+    }
+
+    #[test]
+    fn deferred_ui_includes_winclone_link_measure_and_prunes_stale_winget_queries() {
+        assert!(is_deferred_ui_frame(crate::byond_ui::WINCLONE));
+        assert!(is_deferred_ui_frame(crate::byond_ui::LINK));
+        assert!(is_deferred_ui_frame(crate::byond_ui::MEASURE_TEXT));
+        assert!(MAX_DEFERRED_UI_FRAMES >= 4096);
+        assert!(MAX_DEFERRED_UI_BYTES >= 32 << 20);
+
+        let mut state = NativeState::default();
+        let old = Instant::now() - WINGET_QUERY_TTL - Duration::from_secs(1);
+        let fresh = Instant::now();
+        state.winget_queries.insert(1, WingetQuery { controls: vec!["a".into()], props: vec!["size".into()], created: old });
+        state.winget_queries.insert(2, WingetQuery { controls: vec!["b".into()], props: vec!["size".into()], created: fresh });
+        state.prune_winget_queries(fresh);
+        assert!(!state.winget_queries.contains_key(&1));
+        assert!(state.winget_queries.contains_key(&2));
+
+        state.clear_pending_queries();
+        assert!(state.winget_queries.is_empty());
+    }
+
+    #[test]
+    fn session_cache_returns_unpublished_for_active_sessions_and_none_when_closed() {
+        let sessions = CacheSessions::default();
+        let state = Arc::new(Mutex::new(NativeState::default()));
+        let active = SessionCache::register(sessions.clone(), "sess-1".into(), state).unwrap();
+        assert!(matches!(
+            SessionCache::open(&sessions, "sess-1/tgui.js").unwrap(),
+            Some(net::CacheEntry::Unpublished)
+        ));
+        assert!(SessionCache::open(&sessions, "unknown/tgui.js").unwrap().is_none());
+        drop(active);
+        assert!(SessionCache::open(&sessions, "sess-1/tgui.js").unwrap().is_none());
+    }
+
+    #[test]
+    fn merge_view_deltas_folds_consecutive_deltas_into_single_frame() {
+        let first = json!({
+            "t": "view_delta",
+            "cx": 1, "cy": 1, "rx": 2, "ry": 2,
+            "atoms": [[1, "a_old"], [2, "b"]],
+            "atom_order": [1, 2, 3],
+            "screen": [[10, "s_old"]],
+            "screen_order": [10, 11],
+        });
+        let second = json!({
+            "t": "view_delta",
+            "cx": 1, "cy": 1, "rx": 2, "ry": 2,
+            "atoms": [[1, "a_with_sprite"]],
+            "atom_order": [1, 2],
+            "screen": [[10, "s_with_sprite"]],
+            "screen_order": [10],
+        });
+        let merged = merge_view_deltas(first, second);
+        assert_eq!(merged["t"], "view_delta");
+        assert_eq!(merged["atoms"], json!([[1, "a_with_sprite"], [2, "b"]]));
+        assert_eq!(merged["atom_order"], json!([1, 2]));
+        assert_eq!(merged["screen"], json!([[10, "s_with_sprite"]]));
+        assert_eq!(merged["screen_order"], json!([10]));
     }
 }

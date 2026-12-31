@@ -20,13 +20,17 @@
 //! account record). It is a bearer token: this module never logs it and the
 //! bridge only reads it from a caller-supplied file.
 
-use std::io::{self, BufReader, Read, Write};
+use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpStream, ToSocketAddrs};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Context as _};
 
 use crate::byond::{read_body, read_native_header, runsub_decrypt, runsub_encrypt};
+
+/// Read buffer capacity for `NativeReader` (512 KiB). Large enough to absorb
+/// multi-object eruption ticks in one kernel read without splitting `publish_map`.
+pub const NATIVE_READ_BUF_CAPACITY: usize = 512 * 1024;
 
 /// Client protocol version advertised in the type-1 version message.
 pub const PROTOCOL_VERSION: u32 = 516;
@@ -503,13 +507,134 @@ impl NativeClient {
     pub fn split(self) -> (NativeReader, NativeWriter) {
         let NativeClient { reader, writer, .. } = self;
         let key = writer.key;
-        (NativeReader { stream: BufReader::with_capacity(32 * 1024, reader), key }, writer)
+        (
+            NativeReader {
+                stream: SocketBuf::new(reader, NATIVE_READ_BUF_CAPACITY),
+                key,
+            },
+            writer,
+        )
+    }
+}
+
+struct SocketBuf {
+    stream: TcpStream,
+    buf: Vec<u8>,
+    pos: usize,
+    filled: usize,
+}
+
+impl SocketBuf {
+    fn new(stream: TcpStream, capacity: usize) -> Self {
+        Self {
+            stream,
+            buf: vec![0u8; capacity.max(4096)],
+            pos: 0,
+            filled: 0,
+        }
+    }
+
+    fn capacity(&self) -> usize {
+        self.buf.len()
+    }
+
+    fn buffer(&self) -> &[u8] {
+        &self.buf[self.pos..self.filled]
+    }
+
+    fn compact(&mut self) {
+        if self.pos == 0 {
+            return;
+        }
+        let rem = self.filled - self.pos;
+        if rem > 0 {
+            self.buf.copy_within(self.pos..self.filled, 0);
+        }
+        self.pos = 0;
+        self.filled = rem;
+    }
+
+    /// Pull any bytes already queued in the kernel socket buffer without blocking
+    /// and without mutating `O_NONBLOCK` on the shared file descriptor.
+    fn try_fill_nonblocking(&mut self) {
+        self.compact();
+        if self.filled >= self.buf.len() {
+            return;
+        }
+        #[cfg(any(
+            target_os = "linux",
+            target_os = "android",
+            target_os = "macos",
+            target_os = "freebsd",
+            target_os = "netbsd",
+            target_os = "openbsd"
+        ))]
+        {
+            use std::ffi::{c_int, c_void};
+            use std::os::unix::io::AsRawFd;
+
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            const MSG_DONTWAIT: c_int = 0x40;
+            #[cfg(any(
+                target_os = "macos",
+                target_os = "freebsd",
+                target_os = "netbsd",
+                target_os = "openbsd"
+            ))]
+            const MSG_DONTWAIT: c_int = 0x80;
+
+            extern "C" {
+                fn recv(sockfd: c_int, buf: *mut c_void, len: usize, flags: c_int) -> isize;
+            }
+
+            let dst = &mut self.buf[self.filled..];
+            // SAFETY: `dst` is a valid mutable slice of initialized bytes with length `dst.len()`,
+            // and `self.stream.as_raw_fd()` is an open TCP socket owned by `self`.
+            let n = unsafe {
+                recv(
+                    self.stream.as_raw_fd(),
+                    dst.as_mut_ptr().cast::<c_void>(),
+                    dst.len(),
+                    MSG_DONTWAIT,
+                )
+            };
+            if n > 0 {
+                self.filled += n as usize;
+            }
+        }
+    }
+}
+
+impl Read for SocketBuf {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if out.is_empty() {
+            return Ok(0);
+        }
+        if self.pos == self.filled {
+            if out.len() >= self.buf.len() {
+                return self.stream.read(out);
+            }
+            self.pos = 0;
+            self.filled = self.stream.read(&mut self.buf)?;
+            if self.filled == 0 {
+                return Ok(0);
+            }
+        }
+        let avail = self.filled - self.pos;
+        let n = avail.min(out.len());
+        out[..n].copy_from_slice(&self.buf[self.pos..self.pos + n]);
+        self.pos += n;
+        if self.pos == self.filled {
+            self.pos = 0;
+            self.filled = 0;
+        }
+        Ok(n)
     }
 }
 
 /// The read half of a live session. `recv` blocks until a whole frame arrives.
 pub struct NativeReader {
-    stream: BufReader<TcpStream>,
+    stream: SocketBuf,
     key: u32,
 }
 
@@ -518,9 +643,35 @@ impl NativeReader {
         read_server_frame(&mut self.stream, Some(self.key))
     }
 
+    /// Configured read buffer capacity in bytes.
+    pub fn buffer_capacity(&self) -> usize {
+        self.stream.capacity()
+    }
+
+    /// Current RUNSUB decryption key.
+    pub fn key(&self) -> u32 {
+        self.key
+    }
+
+    /// Advance the RUNSUB decryption key after `S>C 0x0036` (`CERT_REPLY`).
+    pub fn rekey_after_cert(&mut self, cert: &str) -> u32 {
+        self.key = crate::byond_auth::rekey_after_cert(self.key, cert);
+        self.key
+    }
+
     /// Only coalesce a subsequent update when this socket read already
     /// contains the whole next frame. A partial frame must never delay UI.
     pub fn buffered_kind(&self) -> Option<u16> {
+        buffered_kind(self.stream.buffer())
+    }
+
+    /// Check whether a complete next frame is already buffered or immediately
+    /// readable from the kernel socket buffer without blocking.
+    pub fn next_available_kind(&mut self) -> Option<u16> {
+        if let Some(kind) = buffered_kind(self.stream.buffer()) {
+            return Some(kind);
+        }
+        self.stream.try_fill_nonblocking();
         buffered_kind(self.stream.buffer())
     }
 }
@@ -546,6 +697,16 @@ pub struct NativeWriter {
 }
 
 impl NativeWriter {
+    pub fn key(&self) -> u32 {
+        self.key
+    }
+
+    /// Advance the RUNSUB encryption key after `S>C 0x0036` (`CERT_REPLY`).
+    pub fn rekey_after_cert(&mut self, cert: &str) -> u32 {
+        self.key = crate::byond_auth::rekey_after_cert(self.key, cert);
+        self.key
+    }
+
     pub fn send(&mut self, kind: u16, body: &[u8]) -> io::Result<()> {
         let frame = encode_client_frame(self.sequence, kind, body, self.key)?;
         self.stream.write_all(&frame)?;
@@ -567,6 +728,141 @@ impl NativeWriter {
     pub fn shutdown(&self) {
         let _ = self.stream.shutdown(Shutdown::Both);
     }
+}
+
+const DEFAULT_HUB_ADDR: &str = "hub.byond.com:6001";
+const HUB_MSG_VERSION: u16 = 0x007b;
+const HUB_MSG_HELLO: u16 = 0x0042;
+const HUB_MSG_ACK: u16 = 0x00db;
+const HUB_MSG_CERT_REQUEST: u16 = 0x001c;
+const HUB_MSG_RESULT: u16 = 0x0043;
+
+/// Request a short-lived Hub certificate for a client session and capture both
+/// the numeric certificate ID and the optional post-`0x0036` rekeying cert string.
+pub fn request_certificate_with_key(
+    key_id: u32,
+    password_hash: &str,
+    timeout: Duration,
+) -> io::Result<(u32, String)> {
+    let addr = dmrun_core::settings::env_var("DMRUN_BYOND_HUB_ADDR")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| DEFAULT_HUB_ADDR.to_owned());
+    request_certificate_with_key_at(&addr, key_id, password_hash, timeout)
+}
+
+/// Request a short-lived Hub certificate against `addr`, returning `(cert_id, cert_key)`.
+pub fn request_certificate_with_key_at(
+    addr: &str,
+    key_id: u32,
+    password_hash: &str,
+    timeout: Duration,
+) -> io::Result<(u32, String)> {
+    let (host, port) = parse_address(addr).map_err(|_| invalid("invalid BYOND Hub address"))?;
+    let mut stream = connect_any(&host, port, timeout)?;
+    stream.set_nodelay(true)?;
+    stream.set_read_timeout(Some(timeout))?;
+    stream.set_write_timeout(Some(timeout))?;
+
+    let unix_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as u32)
+        .unwrap_or(0);
+    let mut hello = [0u8; 8];
+    hello[0..4].copy_from_slice(&PROTOCOL_VERSION.to_le_bytes());
+    hello[4..8].copy_from_slice(&unix_secs.to_le_bytes());
+    write_hub_frame(&mut stream, HUB_MSG_VERSION, &hello)?;
+
+    let (kind, body) = read_hub_frame(&mut stream)?;
+    if kind != HUB_MSG_HELLO || body.len() < 20 {
+        return Err(invalid("unexpected BYOND Hub hello reply"));
+    }
+    let hub_key = le_u32(&body[12..16]).unwrap();
+
+    let mut ack = [0u8; 9];
+    ack[0..2].copy_from_slice(&2u16.to_le_bytes());
+    ack[2..4].copy_from_slice(&1u16.to_le_bytes());
+    ack[4..6].copy_from_slice(&(PROTOCOL_VERSION as u16).to_le_bytes());
+    ack[6..8].copy_from_slice(&CLIENT_BUILD.to_le_bytes());
+    ack[8] = 0;
+    write_hub_frame(&mut stream, HUB_MSG_ACK, &ack)?;
+
+    let mut plain = Vec::with_capacity(5 + password_hash.len());
+    plain.extend_from_slice(&key_id.to_le_bytes());
+    plain.extend(password_hash.as_bytes().iter().copied().filter(|&b| b != 0));
+    plain.push(0);
+    let encrypted = runsub_encrypt(&plain, hub_key);
+    write_hub_frame(&mut stream, HUB_MSG_CERT_REQUEST, &encrypted)?;
+
+    for _ in 0..4 {
+        let (kind, body) = read_hub_frame(&mut stream)?;
+        if kind == HUB_MSG_ACK {
+            continue;
+        }
+        if kind != HUB_MSG_RESULT {
+            return Err(invalid("unexpected BYOND Hub response frame"));
+        }
+        let plain = runsub_decrypt(&body, hub_key)?;
+        return parse_hub_cert_reply(&plain);
+    }
+    Err(invalid("BYOND Hub sent too many control ACKs"))
+}
+
+fn parse_hub_cert_reply(plain: &[u8]) -> io::Result<(u32, String)> {
+    if plain.is_empty() {
+        return Err(invalid("empty BYOND Hub result"));
+    }
+    let status = plain[0];
+    let mut fields = plain[1..].split(|&b| b == 0);
+    let first = String::from_utf8_lossy(fields.next().unwrap_or(&[]));
+    if status == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            if first.is_empty() {
+                "BYOND Hub denied certificate request".to_owned()
+            } else {
+                first.into_owned()
+            },
+        ));
+    }
+    let (id_part, inline_key) = match first.split_once(';') {
+        Some((id, rest)) => (id.trim(), rest.split(';').next().unwrap_or("").trim()),
+        None => (first.trim(), ""),
+    };
+    let cert_id = u32::from_str_radix(id_part, 16)
+        .map_err(|_| invalid("invalid Hub certificate id"))?;
+    let cert_key = if !inline_key.is_empty() {
+        inline_key.to_owned()
+    } else if let Some(second) = fields.next().filter(|s| !s.is_empty()) {
+        String::from_utf8_lossy(second)
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_owned()
+    } else {
+        String::new()
+    };
+    Ok((cert_id, cert_key))
+}
+
+fn write_hub_frame(stream: &mut impl Write, kind: u16, body: &[u8]) -> io::Result<()> {
+    let len = u16::try_from(body.len())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "Hub frame too large"))?;
+    let mut out = Vec::with_capacity(4 + body.len());
+    out.extend_from_slice(&kind.to_be_bytes());
+    out.extend_from_slice(&len.to_be_bytes());
+    out.extend_from_slice(body);
+    stream.write_all(&out)?;
+    stream.flush()
+}
+
+fn read_hub_frame(stream: &mut impl Read) -> io::Result<(u16, Vec<u8>)> {
+    let mut header = [0u8; 4];
+    stream.read_exact(&mut header)?;
+    let kind = u16::from_be_bytes([header[0], header[1]]);
+    let len = u16::from_be_bytes([header[2], header[3]]) as usize;
+    Ok((kind, read_body(stream, len)?))
 }
 
 fn parse_address(address: &str) -> anyhow::Result<(String, u16)> {
@@ -889,5 +1185,174 @@ mod tests {
         assert_eq!((ctx_atom.args[0].type_mask, ctx_atom.args[0].filter, ctx_atom.args[0].filter_kind), (0x0123, 0x7f, 0x10));
         let mob_act = parsed.iter().find(|v| v.name == "Mob Action").unwrap();
         assert_eq!((mob_act.description.as_str(), mob_act.category.as_str(), mob_act.args.len()), ("Mob test", "IC", 2));
+    }
+
+    #[test]
+    fn native_reader_512k_buffer_coalesces_large_eruption_bursts() {
+        use std::net::TcpListener;
+        use std::thread;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let key = 0x1357_9bdfu32;
+
+        // Build a >64 KiB burst (20 frames of 4 KiB each = ~80 KiB, exceeding the old 32 KiB buffer).
+        let payload = vec![0x42u8; 4096];
+        let mut burst = Vec::new();
+        for _ in 0..20 {
+            let enc = runsub_encrypt(&payload, key);
+            burst.extend_from_slice(&encode_plain_frame(0x0008, &enc).unwrap());
+        }
+        let burst_clone = burst.clone();
+        let server = thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            sock.set_nodelay(true).unwrap();
+            sock.write_all(&burst_clone).unwrap();
+            sock.flush().unwrap();
+            // Keep socket open briefly while reader drains.
+            let mut hold = [0u8; 1];
+            let _ = sock.read(&mut hold);
+        });
+
+        let stream = TcpStream::connect(addr).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut reader = NativeReader {
+            stream: SocketBuf::new(stream, NATIVE_READ_BUF_CAPACITY),
+            key,
+        };
+        assert_eq!(reader.buffer_capacity(), 512 * 1024);
+
+        let first = reader.recv().unwrap();
+        assert_eq!(first.kind, 0x0008);
+        assert_eq!(first.body.len(), 4096);
+        let mut coalesced = 1usize;
+        while reader.next_available_kind() == Some(0x0008) {
+            let frame = reader.recv().unwrap();
+            assert_eq!(frame.body.len(), 4096);
+            coalesced += 1;
+            if coalesced == 20 {
+                break;
+            }
+        }
+        // All 20 frames (80+ KiB) should coalesce cleanly without blocking.
+        assert_eq!(coalesced, 20);
+        // Once drained, next_available_kind must return None immediately without blocking.
+        assert_eq!(reader.next_available_kind(), None);
+        drop(reader);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn reader_and_writer_rekey_after_cert_stay_in_sync() {
+        use std::net::TcpListener;
+        use std::thread;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_key = 0x1234_5678u32;
+        let cert_key = "0101234567";
+        let expected_new_key = crate::byond_auth::rekey_after_cert(base_key, cert_key);
+        assert_ne!(expected_new_key, base_key);
+
+        let server = thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            sock.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            // Send S>C 0x0036 (empty body) under old key, then 0x0027 under new key.
+            sock.write_all(&encode_plain_frame(0x0036, &[]).unwrap()).unwrap();
+            let msg_enc = runsub_encrypt(b"post-rekey\n\0", expected_new_key);
+            sock.write_all(&encode_plain_frame(0x0027, &msg_enc).unwrap()).unwrap();
+            sock.flush().unwrap();
+
+            // Read C>S frame sent by NativeWriter under the rekeyed key.
+            let mut seq_hdr = [0u8; 6];
+            sock.read_exact(&mut seq_hdr).unwrap();
+            let kind = u16::from_be_bytes([seq_hdr[2], seq_hdr[3]]);
+            let len = u16::from_be_bytes([seq_hdr[4], seq_hdr[5]]) as usize;
+            let body = read_body(&mut sock, len).unwrap();
+            assert_eq!(kind, TOPIC);
+            assert_eq!(runsub_decrypt(&body, expected_new_key).unwrap(), b"?ping=1\0");
+        });
+
+        let stream = TcpStream::connect(addr).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let writer_stream = stream.try_clone().unwrap();
+        let mut reader = NativeReader {
+            stream: SocketBuf::new(stream, NATIVE_READ_BUF_CAPACITY),
+            key: base_key,
+        };
+        let mut writer = NativeWriter {
+            stream: writer_stream,
+            key: base_key,
+            sequence: 1,
+            wide: false,
+        };
+
+        let cert_ack = reader.recv().unwrap();
+        assert_eq!(cert_ack.kind, 0x0036);
+        assert!(cert_ack.body.is_empty());
+
+        assert_eq!(reader.rekey_after_cert(cert_key), expected_new_key);
+        assert_eq!(writer.rekey_after_cert(cert_key), expected_new_key);
+        assert_eq!(reader.key(), expected_new_key);
+        assert_eq!(writer.key(), expected_new_key);
+
+        let next = reader.recv().unwrap();
+        assert_eq!(next.kind, 0x0027);
+        assert_eq!(next.body, b"post-rekey\n\0");
+
+        writer.send_topic("ping=1").unwrap();
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn hub_cert_reply_captures_inline_and_secondary_cert_keys() {
+        assert_eq!(
+            parse_hub_cert_reply(b"\x0100abcdef;0101234567;meta=1\0").unwrap(),
+            (0x00ab_cdef, "0101234567".to_owned())
+        );
+        assert_eq!(
+            parse_hub_cert_reply(b"\x0100abcdef\00101234567;meta=1\0").unwrap(),
+            (0x00ab_cdef, "0101234567".to_owned())
+        );
+        assert_eq!(
+            parse_hub_cert_reply(b"\x0100abcdef\0").unwrap(),
+            (0x00ab_cdef, String::new())
+        );
+        assert_eq!(
+            parse_hub_cert_reply(b"\x00denied\0").unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+    }
+
+    #[test]
+    fn request_certificate_with_key_at_exchanges_with_mock_hub() {
+        use std::net::TcpListener;
+        use std::thread;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let server = thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let (kind, _) = read_hub_frame(&mut sock).unwrap();
+            assert_eq!(kind, HUB_MSG_VERSION);
+            let hub_key = 0x5160_1689u32;
+            let mut hello = [0u8; 20];
+            hello[12..16].copy_from_slice(&hub_key.to_le_bytes());
+            write_hub_frame(&mut sock, HUB_MSG_HELLO, &hello).unwrap();
+            let (kind, _) = read_hub_frame(&mut sock).unwrap();
+            assert_eq!(kind, HUB_MSG_ACK);
+            let (kind, body) = read_hub_frame(&mut sock).unwrap();
+            assert_eq!(kind, HUB_MSG_CERT_REQUEST);
+            let plain = runsub_decrypt(&body, hub_key).unwrap();
+            assert_eq!(le_u32(&plain[0..4]), Some(42));
+            let resp = b"\x0100fedcba;0101234567\0";
+            write_hub_frame(&mut sock, HUB_MSG_RESULT, &runsub_encrypt(resp, hub_key)).unwrap();
+        });
+
+        let (cert_id, cert_key) =
+            request_certificate_with_key_at(&addr, 42, "pw-hash", Duration::from_secs(2)).unwrap();
+        assert_eq!(cert_id, 0x00fe_dcba);
+        assert_eq!(cert_key, "0101234567");
+        server.join().unwrap();
     }
 }

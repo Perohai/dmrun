@@ -478,6 +478,21 @@ impl WsOut {
         }
     }
     #[cfg(test)]
+    pub(crate) fn drain_test_browser(&self) -> Vec<String> {
+        let OutSink::Browser(out) = &self.sink else {
+            return Vec::new();
+        };
+        let mut all = Vec::new();
+        let mut batch = Vec::new();
+        while matches!(out.next_batch(&mut batch, 64), Next::Ready) {
+            for msg in batch.drain(..) {
+                all.push(msg.payload.into_text());
+            }
+            out.finish_write();
+        }
+        all
+    }
+    #[cfg(test)]
     pub(crate) fn test_browser_ext2() -> Self {
         let mut out = BrowserOut::new(true, true, true);
         out.view_binary = true;
@@ -1401,6 +1416,7 @@ pub type RscCache = Arc<std::sync::Mutex<crate::fast::HashMap<String, crate::fas
 pub enum CacheEntry {
     File(std::fs::File),
     Icon(PathBuf),
+    Unpublished,
 }
 
 pub enum CacheFiles {
@@ -1508,14 +1524,50 @@ impl CacheFiles {
                 Ok(icons.get(&decoded).and_then(|path| game_resource(root, path))
                     .map_or(Unpublished, |path| Ready(OpenedEntry::Icon(path))))
             }
-            Self::Gateway(open) => match open(&path_decode(raw_path))? {
-                None => Ok(Missing),
-                Some(CacheEntry::File(file)) => {
-                    let len = file.metadata()?.len();
-                    published(CachedFile::archive(Arc::new(file), 0, len)?, &path_decode(raw_path))
+            Self::Gateway(open) => {
+                let Some((scope, alias)) = raw_path.split_once('/') else {
+                    return Ok(Missing);
+                };
+                let decoded_alias = path_decode(alias);
+                let decoded_path = format!("{scope}/{decoded_alias}");
+                let first = open(&decoded_path)?;
+                let resolved = match first {
+                    Some(CacheEntry::File(file)) => Some((CacheEntry::File(file), decoded_alias)),
+                    Some(CacheEntry::Icon(path)) => Some((CacheEntry::Icon(path), decoded_alias)),
+                    other => {
+                        if alias.contains('+') {
+                            let form_alias = percent_decode(alias);
+                            let form_path = format!("{scope}/{form_alias}");
+                            match open(&form_path)? {
+                                Some(CacheEntry::File(file)) => Some((CacheEntry::File(file), form_alias)),
+                                Some(CacheEntry::Icon(path)) => Some((CacheEntry::Icon(path), form_alias)),
+                                Some(CacheEntry::Unpublished) => return Ok(Unpublished),
+                                None => {
+                                    return Ok(if matches!(other, Some(CacheEntry::Unpublished)) {
+                                        Unpublished
+                                    } else {
+                                        Missing
+                                    });
+                                }
+                            }
+                        } else {
+                            return Ok(if matches!(other, Some(CacheEntry::Unpublished)) {
+                                Unpublished
+                            } else {
+                                Missing
+                            });
+                        }
+                    }
+                };
+                match resolved {
+                    Some((CacheEntry::File(file), alias_name)) => {
+                        let len = file.metadata()?.len();
+                        published(CachedFile::archive(Arc::new(file), 0, len)?, &alias_name)
+                    }
+                    Some((CacheEntry::Icon(path), _)) => Ok(Ready(OpenedEntry::Icon(path))),
+                    _ => Ok(Missing),
                 }
-                Some(CacheEntry::Icon(path)) => Ok(Ready(OpenedEntry::Icon(path))),
-            },
+            }
         }
     }
 }
@@ -2091,6 +2143,62 @@ state = "b\\b"
             assert_eq!(std::io::read_to_string(body.into_reader()).unwrap(), expected);
         }
         assert!(matches!(cache.open(dir.path(), "other/a+b.css"), Ok(CacheLookup::Missing)));
+    }
+
+    #[test]
+    fn gateway_cache_returns_unpublished_and_supports_plus_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut entries = std::collections::HashMap::<String, PathBuf>::new();
+        for (name, contents) in [("a b.css", "space"), ("a+b.css", "plus"), ("c d.css", "legacy")] {
+            let file = dir.path().join(name);
+            std::fs::write(&file, contents).unwrap();
+            entries.insert(name.to_owned(), file);
+        }
+        let cache = CacheFiles::Gateway(Box::new(move |path| {
+            let Some((scope, alias)) = path.split_once('/') else {
+                return Ok(None);
+            };
+            if scope != "session" {
+                return Ok(None);
+            }
+            match entries.get(alias) {
+                Some(p) => Ok(Some(CacheEntry::File(std::fs::File::open(p)?))),
+                None => Ok(Some(CacheEntry::Unpublished)),
+            }
+        }));
+
+        // Published aliases match World semantics including literal '+' precedence and '+'->' ' fallback.
+        for (alias, expected) in [
+            ("a+b.css", "plus"),
+            ("a%2Bb.css", "plus"),
+            ("a%20b.css", "space"),
+            ("c+d.css", "legacy"),
+        ] {
+            let CacheLookup::Ready(OpenedEntry::Body(body, _, _)) =
+                cache.open(dir.path(), &format!("session/{alias}")).unwrap()
+            else {
+                panic!("missing gateway alias {alias}");
+            };
+            assert_eq!(std::io::read_to_string(body.into_reader()).unwrap(), expected);
+        }
+        // Active session with an asset not yet published returns Unpublished (enabling 5s wait & 204 XHR probe).
+        assert!(matches!(
+            cache.open(dir.path(), "session/tgui-bundle.js"),
+            Ok(CacheLookup::Unpublished)
+        ));
+        assert!(matches!(
+            cache.open(dir.path(), "session/pending+asset.js"),
+            Ok(CacheLookup::Unpublished)
+        ));
+        // Unknown session or missing scope separator still returns Missing (immediate 404).
+        assert!(matches!(
+            cache.open(dir.path(), "unknown/tgui-bundle.js"),
+            Ok(CacheLookup::Missing)
+        ));
+        assert!(matches!(
+            cache.open(dir.path(), "no-slash"),
+            Ok(CacheLookup::Missing)
+        ));
     }
 
 

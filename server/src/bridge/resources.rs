@@ -25,6 +25,7 @@ use flate2::bufread::GzDecoder;
 use tempfile::{Builder, NamedTempFile, TempDir};
 
 use super::static_cache::StaticCache;
+use crate::byond_resources::update_content_id;
 
 pub(super) const SOUND: u8 = 2;
 pub(super) const ICON: u8 = 3;
@@ -45,6 +46,331 @@ const ACTION: &[u8] = b"\x0aresources\0##action=load_rsc\0\x01";
 pub enum TransferStep {
     Ack([u8; 13]),
     Complete,
+}
+
+pub(super) enum ReceiveStep {
+    Ack([u8; 13]),
+    ReadyToInstall(PendingInstall),
+}
+
+pub(super) struct RequestPlan {
+    candidates: Vec<(u32, IconKey)>,
+    session_dir: PathBuf,
+    prefix: String,
+    cache: Option<StaticCache>,
+}
+
+pub(super) struct RequestOutcome {
+    restored: HashMap<IconKey, String>,
+    requested: HashSet<IconKey>,
+    body: Vec<u8>,
+}
+
+impl RequestPlan {
+    /// Restore cached static resources into the session directory without
+    /// holding `NativeState`'s lock.
+    pub(super) fn execute(self) -> Result<RequestOutcome> {
+        let mut requested = HashSet::new();
+        let mut body = Vec::new();
+        let mut restored = HashMap::new();
+        let dir = self.session_dir.join("icons");
+        let mut bytes = Vec::new();
+        for (slot, key) in self.candidates {
+            if let Some(cache) = self.cache.as_ref().filter(|_| key.0 != DYNAMIC_ICON) {
+                if let Ok(Some(name)) = cache.restore(key, &dir, &mut bytes) {
+                    restored.insert(key, format!("{}/icons/{name}", self.prefix));
+                    continue;
+                }
+            }
+            requested.insert(key);
+            body.extend_from_slice(&slot.to_le_bytes());
+        }
+        if trace_enabled() && self.cache.is_some() {
+            eprintln!(
+                "[bridge-trace] static cache: {} reused, {} requested",
+                restored.len(),
+                requested.len()
+            );
+        }
+        Ok(RequestOutcome {
+            restored,
+            requested,
+            body,
+        })
+    }
+}
+
+pub(super) struct PendingInstall {
+    transfer: Transfer,
+    direct: Option<(IconKey, bool, &'static str)>,
+    requested: HashSet<IconKey>,
+    session_dir: PathBuf,
+    prefix: String,
+    folder: &'static str,
+    cache: Option<StaticCache>,
+}
+
+pub(super) struct InstalledPreload {
+    paths: HashMap<IconKey, String>,
+    recipes: HashMap<u32, PathBuf>,
+    missing_dynamic: Vec<u32>,
+}
+
+impl PendingInstall {
+    /// Stream-decompress, validate, install to disk, and hard-link into
+    /// `StaticCache` completely outside `NativeState`'s lock.
+    pub(super) fn execute(self) -> Result<InstalledPreload> {
+        let t_install = std::time::Instant::now();
+        let root = self
+            .session_dir
+            .parent()
+            .context("missing session root")?
+            .to_owned();
+        let (mut paths, verified_for_cache) = if let Some((key, flagged, extension)) = self.direct {
+            install_direct_to(
+                &self.session_dir,
+                &self.prefix,
+                self.transfer,
+                key,
+                flagged,
+                extension,
+                self.cache.is_some(),
+            )?
+        } else {
+            install_archive_to(
+                &self.session_dir,
+                &self.prefix,
+                self.folder,
+                self.transfer,
+                &self.requested,
+                self.cache.is_some(),
+            )?
+        };
+        let installed = paths.len();
+        let mut recipes = HashMap::new();
+        paths.retain(|&(kind, id), path| {
+            if kind != DYNAMIC_ICON {
+                return true;
+            }
+            recipes.insert(id, root.join(path));
+            false
+        });
+        let missing_dynamic: Vec<u32> = self
+            .requested
+            .iter()
+            .filter_map(|&(kind, id)| {
+                (kind == DYNAMIC_ICON && !recipes.contains_key(&id)).then_some(id)
+            })
+            .collect();
+        if let Some(cache) = &self.cache {
+            let mut stored = 0usize;
+            for (&key, path) in &paths {
+                if !verified_for_cache.contains(&key) {
+                    continue;
+                }
+                if cache.store_verified(key, &root.join(path)).unwrap_or(false) {
+                    stored += 1;
+                }
+            }
+            if stored > 0 {
+                let _ = cache.flush_index();
+            }
+            if let Err(error) = cache.prune() {
+                eprintln!("[bridge] cannot prune static resource cache: {error}");
+            }
+            if trace_enabled() {
+                eprintln!(
+                    "[bridge-trace] static cache: stored {stored}/{} resources",
+                    paths.len()
+                );
+            }
+        }
+        if trace_enabled() {
+            eprintln!(
+                "[bridge-trace] 0x009f install complete: {} files in {:.3}s (missing_dynamic={})",
+                installed,
+                t_install.elapsed().as_secs_f64(),
+                missing_dynamic.len()
+            );
+        }
+        Ok(InstalledPreload {
+            paths,
+            recipes,
+            missing_dynamic,
+        })
+    }
+}
+
+pub(super) struct ReadyRecipeJob {
+    id: u32,
+    depth: usize,
+    icon_size: (u32, u32),
+    bytes: Vec<u8>,
+    sources: HashMap<u32, (PathBuf, Option<Box<[(usize, f32)]>>)>,
+    dir: PathBuf,
+    prefix: String,
+    max_bytes: usize,
+}
+
+pub(super) struct RenderedRecipe {
+    rel_path: String,
+    full_path: PathBuf,
+    file_bytes: usize,
+    delays: Box<[(usize, f32)]>,
+}
+
+pub(super) struct CompletedRecipe {
+    id: u32,
+    depth: usize,
+    outcome: Result<Option<RenderedRecipe>>,
+}
+
+impl ReadyRecipeJob {
+    /// Replay DDMI operations, encode/validate the DMI, and persist it to disk
+    /// completely outside `NativeState`'s lock.
+    pub(super) fn execute(self) -> CompletedRecipe {
+        let id = self.id;
+        let depth = self.depth;
+        let outcome = (|| -> Result<Option<RenderedRecipe>> {
+            let recipe =
+                super::ddmi::IconRecipe::parse(&self.bytes)?.context("invalid queued recipe")?;
+            let icon = recipe.replay_with(self.icon_size, |slot| {
+                let (path, delays) = self.sources.get(&slot).context("missing DDMI source")?;
+                Ok((fs::read(path)?, delays.as_deref()))
+            })?;
+            let Some(icon) = icon else {
+                return Ok(None);
+            };
+            let bytes = crate::icons::encode_dmi(&icon).map_err(anyhow::Error::msg)?;
+            let delays: Box<[_]> = icon.single_frame_delays().collect();
+            let private_bytes = std::mem::size_of_val(delays.as_ref());
+            if bytes.len() + private_bytes > self.max_bytes || validate_dmi(&bytes).is_err() {
+                return Ok(None);
+            }
+            let dir = self.dir.join("dynamic");
+            fs::create_dir_all(&dir)?;
+            let filename = format!("{id:08x}.dmi");
+            let full_path = dir.join(&filename);
+            let mut tmp = NamedTempFile::new_in(&dir)?;
+            tmp.write_all(&bytes)?;
+            tmp.persist(&full_path)?;
+            Ok(Some(RenderedRecipe {
+                rel_path: format!("{}/dynamic/{filename}", self.prefix),
+                full_path,
+                file_bytes: bytes.len(),
+                delays,
+            }))
+        })();
+        CompletedRecipe { id, depth, outcome }
+    }
+}
+
+pub(super) struct LiveTarget {
+    session_dir: PathBuf,
+    prefix: String,
+    cache: Option<StaticCache>,
+}
+
+pub(super) enum PreparedLiveIcon {
+    Static {
+        id: u32,
+        rel_path: String,
+        full_path: PathBuf,
+        content_id_ok: bool,
+        cache: Option<StaticCache>,
+    },
+    Dynamic {
+        id: u32,
+        bytes: Vec<u8>,
+    },
+}
+
+pub(super) struct PreparedLiveSound {
+    id: u32,
+    rel_path: String,
+    full_path: PathBuf,
+    content_id_ok: bool,
+    cache: Option<StaticCache>,
+}
+
+impl LiveTarget {
+    /// Validate and stage a live icon/recipe outside `NativeState`'s lock.
+    pub(super) fn prepare_live_icon(
+        self,
+        kind: u8,
+        id: u32,
+        mut file: NamedTempFile,
+    ) -> Result<PreparedLiveIcon> {
+        ensure!(matches!(kind, ICON | DYNAMIC_ICON), "unexpected live icon type");
+        file.rewind()?;
+        let mut bytes = Vec::new();
+        file.take(MAX_ICON as u64 + 1).read_to_end(&mut bytes)?;
+        ensure!(bytes.len() <= MAX_ICON, "live DMI exceeds limit");
+        if kind == DYNAMIC_ICON {
+            return Ok(PreparedLiveIcon::Dynamic { id, bytes });
+        }
+        validate_dmi(&bytes)?;
+        let content_id_ok = self.cache.is_some() && update_content_id(u32::MAX, &bytes) == id;
+        let dir = self.session_dir.join("icons");
+        fs::create_dir_all(&dir)?;
+        let filename = format!("{id:08x}.dmi");
+        let full_path = dir.join(&filename);
+        let mut tmp = NamedTempFile::new_in(&dir)?;
+        tmp.write_all(&bytes)?;
+        tmp.persist(&full_path)?;
+        Ok(PreparedLiveIcon::Static {
+            id,
+            rel_path: format!("{}/icons/{filename}", self.prefix),
+            full_path,
+            content_id_ok,
+            cache: self.cache,
+        })
+    }
+
+    /// Stage a live sound file outside `NativeState`'s lock.
+    pub(super) fn prepare_live_sound(
+        self,
+        id: u32,
+        ext: &'static str,
+        file: NamedTempFile,
+    ) -> Result<PreparedLiveSound> {
+        let dir = self.session_dir.join("sounds");
+        fs::create_dir_all(&dir)?;
+        let name = format!("{id:08x}.{ext}");
+        let full_path = dir.join(&name);
+        let mut reader = file.reopen()?;
+        let mut staged = NamedTempFile::new_in(&dir)?;
+        let mut content_id = u32::MAX;
+        let mut total = 0usize;
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            let n = reader.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            total += n;
+            ensure!(total <= MAX_SOUND, "live sound exceeds limit");
+            if self.cache.is_some() {
+                content_id = update_content_id(content_id, &buf[..n]);
+            }
+            staged.write_all(&buf[..n])?;
+        }
+        staged.persist(&full_path)?;
+        Ok(PreparedLiveSound {
+            id,
+            rel_path: format!("{}/sounds/{name}", self.prefix),
+            full_path,
+            content_id_ok: self.cache.is_some() && total > 0 && content_id == id,
+            cache: self.cache,
+        })
+    }
+}
+
+pub(super) fn store_live_in_cache(cache: &StaticCache, key: IconKey, path: &Path) {
+    if cache.store_verified(key, path).unwrap_or(false) {
+        let _ = cache.flush_index();
+        cache.prune_live();
+    }
 }
 
 pub(super) struct Transfer {
@@ -173,6 +499,7 @@ pub struct ResourceSession {
     prefix: String,
     icon_size: (u32, u32),
     slots: Vec<Option<IconKey>>,
+    first_slot: HashMap<IconKey, u32>,
     requested: Option<HashSet<IconKey>>,
     transfer: Option<Transfer>,
     direct: Option<(IconKey, bool, &'static str)>,
@@ -182,6 +509,7 @@ pub struct ResourceSession {
     cache: Option<StaticCache>,
     recipes: HashMap<u32, Option<PathBuf>>,
     pending: HashMap<u32, PendingRecipe>,
+    ready_recipes: Vec<u32>,
     completed_previews: Vec<u32>,
     pending_bytes: usize,
     waiting: HashMap<Dependency, HashSet<u32>>,
@@ -227,6 +555,7 @@ impl ResourceSession {
             prefix: prefix.into(),
             icon_size: (32, 32),
             slots: Vec::new(),
+            first_slot: HashMap::new(),
             requested: None,
             transfer: None,
             direct: None,
@@ -236,6 +565,7 @@ impl ResourceSession {
             cache: None,
             recipes: HashMap::new(),
             pending: HashMap::new(),
+            ready_recipes: Vec::new(),
             completed_previews: Vec::new(),
             pending_bytes: 0,
             waiting: HashMap::new(),
@@ -252,10 +582,12 @@ impl ResourceSession {
         self.cache = cache;
     }
 
-    pub(super) fn begin_on_demand(&mut self) -> Result<()> {
-        self.request()?;
-        self.requested.as_mut().unwrap().clear();
-        Ok(())
+    pub(super) fn live_target(&self) -> LiveTarget {
+        LiveTarget {
+            session_dir: self.dir.path().to_owned(),
+            prefix: self.prefix.clone(),
+            cache: self.cache.clone(),
+        }
     }
 
     pub(super) fn http_plan(&self) -> (PathBuf, HashSet<IconKey>, Option<StaticCache>) {
@@ -265,26 +597,25 @@ impl ResourceSession {
         (self.dir.path().to_owned(), wanted, self.cache.clone())
     }
 
-    pub(super) fn install_http(&mut self, imported: super::http_preload::Imported) -> Result<()> {
+    pub(super) fn install_http_no_replay(&mut self, imported: super::http_preload::Imported) -> Result<()> {
         if imported.paths.is_empty() { return Ok(()); }
         let dir = imported.dir.keep();
         let folder = dir.file_name().and_then(|name| name.to_str()).context("invalid HTTP preload directory")?;
-        let mut ready = Vec::new();
         for (key, name) in imported.paths {
             if self.paths.contains_key(&key) {
                 fs::remove_file(dir.join(name))?;
                 continue;
             }
             self.paths.insert(key, format!("{}/{folder}/{name}", self.prefix));
-            self.wake(Dependency::Resource(key), &mut ready);
+            self.wake_queued(Dependency::Resource(key));
         }
-        self.resume_recipes(ready)
+        Ok(())
     }
 
     pub(super) fn recipe_source_slots(&self) -> impl Iterator<Item = u32> + '_ {
         self.waiting.keys().filter_map(|dependency| {
             let Dependency::Resource(key) = dependency else { return None; };
-            self.slots.iter().position(|slot| slot.as_ref() == Some(key)).map(|slot| slot as u32)
+            self.first_slot.get(key).copied()
         })
     }
 
@@ -318,12 +649,15 @@ impl ResourceSession {
             "invalid resource table size"
         );
         let first = self.slots.len();
-        self.slots.extend(
-            body.chunks_exact(5).map(|row| {
-                (is_preloaded_kind(row[4]) || row[4] == DYNAMIC_ICON)
-                    .then(|| (row[4], u32::from_le_bytes(row[..4].try_into().unwrap())))
-            }),
-        );
+        self.slots.reserve(body.len() / 5);
+        for (offset, row) in body.chunks_exact(5).enumerate() {
+            let entry = (is_preloaded_kind(row[4]) || row[4] == DYNAMIC_ICON)
+                .then(|| (row[4], u32::from_le_bytes(row[..4].try_into().unwrap())));
+            if let Some(key) = entry {
+                self.first_slot.entry(key).or_insert((first + offset) as u32);
+            }
+            self.slots.push(entry);
+        }
         let mut ready = Vec::new();
         for slot in first..self.slots.len() {
             self.wake(Dependency::Slot(slot as u32), &mut ready);
@@ -355,55 +689,91 @@ impl ResourceSession {
 
     /// Publish a validated DMI or queue a dynamic recipe. New sources also
     /// resume dependents whose own payload arrived first.
-    pub fn install_live_icon(&mut self, kind: u8, id: u32, mut file: NamedTempFile) -> Result<bool> {
-        ensure!(matches!(kind, ICON | DYNAMIC_ICON), "unexpected live icon type");
-        file.rewind()?;
-        let mut bytes = Vec::new();
-        file.take(MAX_ICON as u64 + 1).read_to_end(&mut bytes)?;
-        ensure!(bytes.len() <= MAX_ICON, "live DMI exceeds limit");
-        let installed = self.install_icon_bytes(kind, id, bytes)?;
-        if installed && kind == ICON {
-            self.store_live((kind, id));
+    #[cfg(test)]
+    pub fn install_live_icon(&mut self, kind: u8, id: u32, file: NamedTempFile) -> Result<bool> {
+        let already = self.paths.contains_key(&(kind, id));
+        let prepared = self.live_target().prepare_live_icon(kind, id, file)?;
+        let (installed, to_store) = self.commit_live_icon_no_replay(prepared)?;
+        if let Some((cache, key, full_path)) = to_store {
+            store_live_in_cache(&cache, key, &full_path);
         }
-        Ok(installed)
-    }
-
-    fn install_icon_bytes(&mut self, kind: u8, id: u32, bytes: Vec<u8>) -> Result<bool> {
-        let key = (kind, id);
-        let mut ready = Vec::new();
-        if kind == DYNAMIC_ICON {
-            if self.paths.contains_key(&key) {
-                return Ok(false);
-            }
-            self.queue_recipe(id, bytes)?;
-            ready.push(id);
-        } else {
-            validate_dmi(&bytes)?;
-            if self.paths.contains_key(&key) { return Ok(false); }
-            self.publish_icon(key, &bytes)?;
-            self.wake(Dependency::Resource(key), &mut ready);
-        }
-        self.resume_recipes(ready)?;
-        Ok(self.paths.contains_key(&key))
-    }
-
-    fn publish_icon(&mut self, key @ (kind, id): IconKey, bytes: &[u8]) -> Result<()> {
-        let folder = if kind == ICON { "icons" } else { "dynamic" };
-        let dir = self.dir.path().join(folder);
-        fs::create_dir_all(&dir)?;
-        let filename = format!("{id:08x}.dmi");
-        let mut tmp = NamedTempFile::new_in(&dir)?;
-        tmp.write_all(bytes)?;
-        tmp.persist(dir.join(&filename))?;
-        self.paths.insert(key, format!("{}/{folder}/{filename}", self.prefix));
-        if kind == DYNAMIC_ICON { self.generated_bytes += bytes.len(); }
-        Ok(())
+        self.drain_recipes_sync()?;
+        Ok(!already && (installed || self.paths.contains_key(&(kind, id))))
     }
 
     fn wake(&mut self, dependency: Dependency, ready: &mut Vec<u32>) {
         if let Some(ids) = self.waiting.remove(&dependency) {
             ready.extend(ids);
         }
+    }
+
+    fn wake_queued(&mut self, dependency: Dependency) {
+        if let Some(ids) = self.waiting.remove(&dependency) {
+            self.ready_recipes.extend(ids);
+        }
+    }
+
+    pub(super) fn commit_live_icon_no_replay(
+        &mut self,
+        prepared: PreparedLiveIcon,
+    ) -> Result<(bool, Option<(StaticCache, IconKey, PathBuf)>)> {
+        match prepared {
+            PreparedLiveIcon::Static {
+                id,
+                rel_path,
+                full_path,
+                content_id_ok,
+                cache,
+            } => {
+                let key = (ICON, id);
+                if self.paths.contains_key(&key) {
+                    return Ok((false, None));
+                }
+                self.paths.insert(key, rel_path);
+                self.wake_queued(Dependency::Resource(key));
+                let to_store = if content_id_ok {
+                    cache.map(|c| (c, key, full_path))
+                } else {
+                    None
+                };
+                Ok((true, to_store))
+            }
+            PreparedLiveIcon::Dynamic { id, bytes } => {
+                let key = (DYNAMIC_ICON, id);
+                if self.paths.contains_key(&key) {
+                    return Ok((false, None));
+                }
+                self.queue_recipe(id, bytes)?;
+                self.ready_recipes.push(id);
+                Ok((false, None))
+            }
+        }
+    }
+
+    pub(super) fn commit_live_sound(
+        &mut self,
+        prepared: PreparedLiveSound,
+    ) -> Result<(PathBuf, Option<(StaticCache, IconKey, PathBuf)>)> {
+        let key = (SOUND, prepared.id);
+        let to_store = if !self.paths.contains_key(&key) {
+            self.paths.insert(key, prepared.rel_path);
+            if prepared.content_id_ok {
+                prepared.cache.map(|c| (c, key, prepared.full_path.clone()))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let path = self.paths.get(&key).context("missing installed sound")?;
+        Ok((
+            self.dir
+                .path()
+                .parent()
+                .context("missing session root")?
+                .join(path),
+            to_store,
+        ))
     }
 
     fn queue_recipe(&mut self, id: u32, bytes: Vec<u8>) -> Result<()> {
@@ -468,13 +838,11 @@ impl ResourceSession {
 
     /// Advance the cursor until the recipe can render or encounters an operand
     /// whose table entry or payload has not arrived.
-    fn advance_recipe(
+    fn advance_recipe_to_job(
         &mut self,
         id: u32,
         pending: &mut PendingRecipe,
-        ready: &mut Vec<u32>,
-    ) -> Result<()> {
-        let key = (DYNAMIC_ICON, id);
+    ) -> Result<Option<ReadyRecipeJob>> {
         pending.waiting = None;
         while let Some(&slot) = pending.sources.get(pending.next) {
             match self.slots.get(slot as usize).copied() {
@@ -509,7 +877,7 @@ impl ResourceSession {
                             break;
                         }
                         if !self.pending.contains_key(&src_id) && self.queue_archived(src_id)? {
-                            ready.push(src_id);
+                            self.ready_recipes.push(src_id);
                         }
                     }
                     pending.waiting = Some(Dependency::Resource(source));
@@ -519,47 +887,51 @@ impl ResourceSession {
             break;
         }
         if pending.next == pending.sources.len() && self.generated_bytes < MAX_GENERATED_BYTES {
-            let recipe =
-                super::ddmi::IconRecipe::parse(&pending.bytes)?.context("invalid queued recipe")?;
-            let icon = recipe.replay_with(self.icon_size, |slot| {
-                let (kind, id) = self.slots[slot as usize].context("missing DDMI slot")?;
+            let mut sources = HashMap::with_capacity(pending.sources.len());
+            for &slot in &pending.sources {
+                if sources.contains_key(&slot) {
+                    continue;
+                }
+                let (kind, src_id) = self.slots[slot as usize].context("missing DDMI slot")?;
+                let path = self.local_path(slot).context("missing DDMI source")?;
                 let delays = (kind == DYNAMIC_ICON).then(|| {
                     self.single_frame_delays
-                        .get(&id)
-                        .map_or(&[][..], |d| d.as_ref())
+                        .get(&src_id)
+                        .cloned()
+                        .unwrap_or_default()
                 });
-                Ok((
-                    fs::read(self.local_path(slot).context("missing DDMI source")?)?,
-                    delays,
-                ))
-            })?;
-            if let Some(icon) = icon {
-                let bytes = crate::icons::encode_dmi(&icon).map_err(anyhow::Error::msg)?;
-                let delays: Box<[_]> = icon.single_frame_delays().collect();
-                let private_bytes = std::mem::size_of_val(delays.as_ref());
-                if bytes.len() + private_bytes <= MAX_GENERATED_BYTES - self.generated_bytes
-                    && validate_dmi(&bytes).is_ok()
-                {
-                    self.publish_icon(key, &bytes)?;
-                    self.completed_previews.push(id);
-                    self.depths.insert(id, pending.depth);
-                    if !delays.is_empty() {
-                        self.generated_bytes += private_bytes;
-                        self.single_frame_delays.insert(id, delays);
-                    }
-                }
+                sources.insert(slot, (path, delays));
             }
+            return Ok(Some(ReadyRecipeJob {
+                id,
+                depth: pending.depth,
+                icon_size: self.icon_size,
+                bytes: std::mem::take(&mut pending.bytes),
+                sources,
+                dir: self.dir.path().to_owned(),
+                prefix: self.prefix.clone(),
+                max_bytes: MAX_GENERATED_BYTES - self.generated_bytes,
+            }));
         }
-        Ok(())
+        Ok(None)
     }
 
-    fn resume_recipes(&mut self, mut ready: Vec<u32>) -> Result<()> {
+    /// Pop all currently runnable DDMI recipe jobs so the caller can execute
+    /// their pixel decoding/encoding outside `NativeState`'s lock.
+    pub(super) fn take_ready_recipe_jobs(&mut self) -> (Vec<ReadyRecipeJob>, Option<anyhow::Error>) {
         let mut first_error = None;
-        while let Some(id) = ready.pop() {
+        let mut jobs = Vec::new();
+        while let Some(id) = self.ready_recipes.pop() {
             let key = (DYNAMIC_ICON, id);
             if let Some(mut pending) = self.pending.remove(&id) {
-                match self.advance_recipe(id, &mut pending, &mut ready) {
-                    Ok(()) => {
+                let cost = pending.cost();
+                match self.advance_recipe_to_job(id, &mut pending) {
+                    Ok(Some(job)) => {
+                        self.pending_bytes -= cost;
+                        jobs.push(job);
+                        continue;
+                    }
+                    Ok(None) => {
                         if let Some(waiting) = pending.waiting {
                             self.waiting.entry(waiting).or_default().insert(id);
                             self.pending.insert(id, pending);
@@ -570,16 +942,108 @@ impl ResourceSession {
                         first_error.get_or_insert(error);
                     }
                 }
-                self.pending_bytes -= pending.cost();
+                self.pending_bytes -= cost;
                 if !self.paths.contains_key(&key) {
                     self.omitted.insert(id);
                 }
             }
             if self.paths.contains_key(&key) || self.omitted.contains(&id) {
-                self.wake(Dependency::Resource(key), &mut ready);
+                self.wake_queued(Dependency::Resource(key));
+            }
+        }
+        (jobs, first_error)
+    }
+
+    /// Commit DDMI replay results produced outside the lock and queue any newly
+    /// unblocked dependent recipes.
+    pub(super) fn commit_ready_recipes(&mut self, completed: Vec<CompletedRecipe>) -> Result<()> {
+        let mut first_error = None;
+        for item in completed {
+            let key = (DYNAMIC_ICON, item.id);
+            match item.outcome {
+                Ok(Some(rendered)) => {
+                    let private_bytes = std::mem::size_of_val(rendered.delays.as_ref());
+                    let total_bytes = rendered.file_bytes + private_bytes;
+                    if total_bytes <= MAX_GENERATED_BYTES - self.generated_bytes {
+                        self.paths.insert(key, rendered.rel_path);
+                        self.generated_bytes += total_bytes;
+                        self.completed_previews.push(item.id);
+                        self.depths.insert(item.id, item.depth);
+                        if !rendered.delays.is_empty() {
+                            self.single_frame_delays.insert(item.id, rendered.delays);
+                        }
+                    } else {
+                        let _ = fs::remove_file(rendered.full_path);
+                        self.omitted.insert(item.id);
+                    }
+                }
+                Ok(None) => {
+                    self.omitted.insert(item.id);
+                }
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                    self.omitted.insert(item.id);
+                }
+            }
+            self.wake_queued(Dependency::Resource(key));
+        }
+        first_error.map_or(Ok(()), Err)
+    }
+
+    fn drain_recipes_sync(&mut self) -> Result<()> {
+        let mut first_error = None;
+        loop {
+            let (jobs, take_err) = self.take_ready_recipe_jobs();
+            if let Some(error) = take_err {
+                first_error.get_or_insert(error);
+            }
+            if jobs.is_empty() {
+                break;
+            }
+            let completed: Vec<_> = jobs.into_iter().map(ReadyRecipeJob::execute).collect();
+            if let Err(error) = self.commit_ready_recipes(completed) {
+                first_error.get_or_insert(error);
             }
         }
         first_error.map_or(Ok(()), Err)
+    }
+
+    fn resume_recipes(&mut self, ready: Vec<u32>) -> Result<()> {
+        self.ready_recipes.extend(ready);
+        self.drain_recipes_sync()
+    }
+
+    pub(super) fn prepare_dynamic_no_replay(&mut self, slot: u32) -> Result<Option<bool>> {
+        let Some(Some((DYNAMIC_ICON, id))) = self.slots.get(slot as usize).copied() else {
+            return Ok(None);
+        };
+        if self.paths.contains_key(&(DYNAMIC_ICON, id)) {
+            return Ok(Some(true));
+        }
+        if !self.pending.contains_key(&id) && self.queue_archived(id)? {
+            self.ready_recipes.push(id);
+            return Ok(Some(false));
+        }
+        Ok(if self.paths.contains_key(&(DYNAMIC_ICON, id)) {
+            Some(true)
+        } else if self.omitted.contains(&id) || self.pending.contains_key(&id) {
+            Some(false)
+        } else {
+            None
+        })
+    }
+
+    pub(super) fn dynamic_status(&self, slot: u32) -> Option<bool> {
+        let Some((DYNAMIC_ICON, id)) = self.slots.get(slot as usize).copied()? else {
+            return None;
+        };
+        if self.paths.contains_key(&(DYNAMIC_ICON, id)) {
+            Some(true)
+        } else if self.omitted.contains(&id) || self.pending.contains_key(&id) {
+            Some(false)
+        } else {
+            None
+        }
     }
 
     pub(super) fn prepare_dynamic(&mut self, slot: u32) -> Result<Option<bool>> {
@@ -592,13 +1056,7 @@ impl ResourceSession {
         if !self.pending.contains_key(&id) && self.queue_archived(id)? {
             self.resume_recipes(vec![id])?;
         }
-        Ok(if self.paths.contains_key(&(DYNAMIC_ICON, id)) {
-            Some(true)
-        } else if self.omitted.contains(&id) || self.pending.contains_key(&id) {
-            Some(false)
-        } else {
-            None
-        })
+        Ok(self.dynamic_status(slot))
     }
 
     /// Browser aliases retain their original payloads. Publish a PNG as a
@@ -650,41 +1108,55 @@ impl ResourceSession {
         Some(self.dir.path().parent()?.join(self.paths.get(&(DYNAMIC_ICON, id))?))
     }
 
-    /// Cold-cache request. A repeated resource ID needs only its first slot.
-    /// None means that READY may proceed without a resource request.
-    pub fn request(&mut self) -> Result<Option<Vec<u8>>> {
+    /// Seal the resource table and produce a lock-free `RequestPlan` whose
+    /// `execute()` restores static cache entries without holding `state.lock()`.
+    pub(super) fn plan_request(&mut self) -> Result<RequestPlan> {
         ensure!(self.requested.is_none(), "duplicate resource request");
-        let mut requested = HashSet::new();
-        let mut body = Vec::new();
-        let mut restored = HashMap::new();
-        let dir = self.dir.path().join("icons");
-        let mut bytes = Vec::new();
+        self.requested = Some(HashSet::new());
+        let mut seen = HashSet::new();
+        let mut candidates = Vec::new();
         for (slot, key) in self.slots.iter().enumerate() {
             if let Some(key) = key.filter(|key| is_preloaded_kind(key.0) || key.0 == DYNAMIC_ICON) {
-                if requested.contains(&key) || restored.contains_key(&key) {
-                    continue;
+                if seen.insert(key) {
+                    candidates.push((slot as u32, key));
                 }
-                if let Some(cache) = self.cache.as_ref().filter(|_| key.0 != DYNAMIC_ICON) {
-                    if let Ok(Some(name)) = cache.restore(key, &dir, &mut bytes) {
-                        restored.insert(key, format!("{}/icons/{name}", self.prefix));
-                        continue;
-                    }
-                }
-                requested.insert(key);
-                body.extend_from_slice(&(slot as u32).to_le_bytes());
             }
         }
-        if trace_enabled() && self.cache.is_some() {
-            eprintln!("[bridge-trace] static cache: {} reused, {} requested", restored.len(), requested.len());
+        Ok(RequestPlan {
+            candidates,
+            session_dir: self.dir.path().to_owned(),
+            prefix: self.prefix.clone(),
+            cache: self.cache.clone(),
+        })
+    }
+
+    pub(super) fn commit_request_no_replay(
+        &mut self,
+        outcome: RequestOutcome,
+        demand_load: bool,
+    ) -> Option<Vec<u8>> {
+        for key in outcome.restored.keys() {
+            self.wake_queued(Dependency::Resource(*key));
         }
-        let mut ready = Vec::new();
-        for key in restored.keys() {
-            self.wake(Dependency::Resource(*key), &mut ready);
+        self.paths.extend(outcome.restored);
+        if demand_load {
+            self.requested = Some(HashSet::new());
+            None
+        } else {
+            self.requested = Some(outcome.requested);
+            (!outcome.body.is_empty()).then_some(outcome.body)
         }
-        self.paths.extend(restored);
-        self.resume_recipes(ready)?;
-        self.requested = Some(requested);
-        Ok((!body.is_empty()).then_some(body))
+    }
+
+    /// Cold-cache request. A repeated resource ID needs only its first slot.
+    /// None means that READY may proceed without a resource request.
+    #[cfg(test)]
+    pub fn request(&mut self) -> Result<Option<Vec<u8>>> {
+        let plan = self.plan_request()?;
+        let outcome = plan.execute()?;
+        let body = self.commit_request_no_replay(outcome, false);
+        self.drain_recipes_sync()?;
+        Ok(body)
     }
 
     pub fn is_icon_slot(&self, slot: u32) -> bool {
@@ -712,29 +1184,14 @@ impl ResourceSession {
         matches!(self.slots.get(slot as usize), Some(Some((SOUND, _))))
     }
 
+    #[cfg(test)]
     pub(super) fn install_live_sound(&mut self, id: u32, ext: &'static str, file: NamedTempFile) -> Result<PathBuf> {
-        let key = (SOUND, id);
-        if !self.paths.contains_key(&key) {
-            let dir = self.dir.path().join("sounds");
-            fs::create_dir_all(&dir)?;
-            let name = format!("{id:08x}.{ext}");
-            // The browser transfer's temp directory may be on another filesystem.
-            let mut staged = NamedTempFile::new_in(&dir)?;
-            io::copy(&mut file.reopen()?, &mut staged)?;
-            staged.persist(dir.join(&name))?;
-            self.paths.insert(key, format!("{}/sounds/{name}", self.prefix));
+        let prepared = self.live_target().prepare_live_sound(id, ext, file)?;
+        let (path, to_store) = self.commit_live_sound(prepared)?;
+        if let Some((cache, key, full_path)) = to_store {
+            store_live_in_cache(&cache, key, &full_path);
         }
-        let path = self.paths.get(&key).context("missing installed sound")?;
-        self.store_live(key);
-        Ok(self.dir.path().parent().context("missing session root")?.join(path))
-    }
-
-    fn store_live(&self, key: IconKey) {
-        if let (Some(cache), Some(path)) = (&self.cache, self.path_for_key(key)) {
-            if cache.store(key, &path, &mut Vec::new()).unwrap_or(false) {
-                cache.prune_live();
-            }
-        }
+        Ok(path)
     }
 
     pub(super) fn path_for_key(&self, key: IconKey) -> Option<PathBuf> {
@@ -753,7 +1210,11 @@ impl ResourceSession {
         Some(self.dir.path().parent()?.join(self.paths.get(&key)?))
     }
 
-    pub fn receive(&mut self, body: &[u8]) -> Result<TransferStep> {
+    /// Receive one `0x009f` preload offer or chunk under lock. When the final
+    /// chunk arrives, returns a self-contained `PendingInstall` so heavy gzip,
+    /// DMI validation, disk writes, and `StaticCache` hard-linking run without
+    /// holding `NativeState`'s lock.
+    pub(super) fn receive_chunk(&mut self, body: &[u8]) -> Result<ReceiveStep> {
         let requested = self
             .requested
             .as_ref()
@@ -778,7 +1239,7 @@ impl ResourceSession {
             let ack = transfer.ack();
             self.direct = direct;
             self.transfer = Some(transfer);
-            return Ok(TransferStep::Ack(ack));
+            return Ok(ReceiveStep::Ack(ack));
         }
 
         let transfer = self
@@ -786,50 +1247,44 @@ impl ResourceSession {
             .as_mut()
             .context("resource chunk without offer")?;
         let step = transfer.push(body)?;
-        if step != TransferStep::Complete {
-            return Ok(step);
+        if let TransferStep::Ack(ack) = step {
+            return Ok(ReceiveStep::Ack(ack));
         }
         let transfer = self.transfer.take().unwrap();
-        let t_install = std::time::Instant::now();
-        let mut paths = if let Some((key, flagged, extension)) = self.direct.take() {
-            self.install_direct(transfer, key, flagged, extension)?
+        let direct = self.direct.take();
+        let icons_prefix = format!("{}/icons/", self.prefix);
+        let folder = if self.paths.values().any(|path| path.starts_with(&icons_prefix)) {
+            "preload"
         } else {
-            self.install(transfer, requested)?
+            "icons"
         };
-        let installed = paths.len();
-        let root = self.dir.path().parent().context("missing session root")?;
-        paths.retain(|&(kind, id), path| {
-            if kind != DYNAMIC_ICON { return true; }
-            self.recipes.insert(id, Some(root.join(path)));
-            false
-        });
-        if let Some(cache) = &self.cache {
-            let mut stored = 0;
-            let mut bytes = Vec::new();
-            for (&key, path) in &paths {
-                if cache.store(key, &root.join(path), &mut bytes).unwrap_or(false) {
-                    stored += 1;
-                }
-            }
-            if let Err(error) = cache.prune() {
-                eprintln!("[bridge] cannot prune static resource cache: {error}");
-            }
-            if trace_enabled() {
-                eprintln!("[bridge-trace] static cache: stored {stored}/{} resources", paths.len());
+        Ok(ReceiveStep::ReadyToInstall(PendingInstall {
+            transfer,
+            direct,
+            requested: requested.clone(),
+            session_dir: self.dir.path().to_owned(),
+            prefix: self.prefix.clone(),
+            folder,
+            cache: self.cache.clone(),
+        }))
+    }
+
+    /// Commit the completed `PendingInstall` without replaying DDMI recipes yet.
+    pub(super) fn commit_install_no_replay(&mut self, installed: InstalledPreload) -> Result<()> {
+        for (id, path) in installed.recipes {
+            self.recipes.insert(id, Some(path));
+        }
+        for id in installed.missing_dynamic {
+            let key = (DYNAMIC_ICON, id);
+            if !self.paths.contains_key(&key) && !self.pending.contains_key(&id) {
+                self.omitted.insert(id);
+                self.wake_queued(Dependency::Resource(key));
             }
         }
-        if trace_enabled() {
-            eprintln!(
-                "[bridge-trace] 0x009f install complete: {} files in {:.3}s",
-                installed,
-                t_install.elapsed().as_secs_f64()
-            );
+        for key in installed.paths.keys() {
+            self.wake_queued(Dependency::Resource(*key));
         }
-        let mut ready = Vec::new();
-        for key in paths.keys() {
-            self.wake(Dependency::Resource(*key), &mut ready);
-        }
-        self.paths.extend(paths);
+        self.paths.extend(installed.paths);
         // Recipes are normally demand-loaded. An earlier live recipe may
         // already be waiting for one of the newly available archive members.
         let needed: Vec<_> = self
@@ -844,201 +1299,249 @@ impl ResourceSession {
             .collect();
         for id in needed {
             if self.queue_archived(id)? {
-                ready.push(id);
+                self.ready_recipes.push(id);
             }
         }
-        self.resume_recipes(ready)?;
         self.preload_installed = true;
-        Ok(TransferStep::Complete)
+        Ok(())
     }
 
-    fn install_direct(
-        &self, transfer: Transfer, (kind, id): IconKey, flagged: bool, extension: &str,
-    ) -> Result<HashMap<IconKey, String>> {
-        let dir = self.dir.path().join("direct");
-        fs::create_dir_all(&dir)?;
-        let mut file = NamedTempFile::new_in(&dir)?;
-        super::browser_resources::copy_payload(transfer.file, transfer.raw_len, id, flagged, &mut file)?;
-        let name = match kind {
-            ICON => {
-                validate_dmi(&fs::read(file.path())?)?;
-                format!("{id:08x}.dmi")
+    #[cfg(test)]
+    pub fn receive(&mut self, body: &[u8]) -> Result<TransferStep> {
+        match self.receive_chunk(body)? {
+            ReceiveStep::Ack(ack) => Ok(TransferStep::Ack(ack)),
+            ReceiveStep::ReadyToInstall(pending) => {
+                let installed = pending.execute()?;
+                self.commit_install_no_replay(installed)?;
+                self.drain_recipes_sync()?;
+                Ok(TransferStep::Complete)
             }
-            SOUND => format!("{id:08x}.{extension}"),
-            _ => format!("{kind:02x}-{id:08x}.bin"),
-        };
-        file.persist(dir.join(&name))?;
-        Ok(HashMap::from([((kind, id), format!("{}/direct/{name}", self.prefix))]))
+        }
     }
+}
 
-    fn install(
-        &self,
-        transfer: Transfer,
-        requested: &HashSet<IconKey>,
-    ) -> Result<HashMap<IconKey, String>> {
-        let mut remaining = transfer.raw_len;
-        let mut stream = BufReader::new(GzDecoder::new(BufReader::new(transfer.file)));
-        let stage = Builder::new().rand_bytes(16).tempdir_in(self.dir.path())?;
-        // Preserve previously restored or published static files.
-        let icons_prefix = format!("{}/icons/", self.prefix);
-        let folder = if self.paths.values().any(|path| path.starts_with(&icons_prefix)) {
-            "preload"
-        } else {
-            "icons"
-        };
-        let mut paths = HashMap::new();
-        let mut bytes = Vec::new();
-        let mut free_count = 0usize;
-        let mut wrong_rtype_counts: HashMap<u8, usize> = HashMap::new();
-        let mut not_requested_count = 0usize;
-        let mut dup_count = 0usize;
-        let mut samples: Vec<(u8, u8, u32, usize, usize)> = Vec::new();
-        while remaining != 0 {
-            let mut prefix = [0u8; 5];
-            ensure!(remaining >= prefix.len(), "truncated RSC header");
-            stream.read_exact(&mut prefix)?;
-            let size = (word(&prefix, 0)? as usize)
-                .checked_add(5)
-                .context("invalid RSC record length")?;
-            ensure!(
-                size >= prefix.len() && size <= remaining,
-                "invalid RSC record length (size={size}, remaining={remaining})"
-            );
-            remaining -= size;
-            let active = prefix[4];
-            if active == 0 {
-                free_count += 1;
-                if samples.len() < 8 {
-                    samples.push((0, 0, 0, 0, size));
+fn install_direct_to(
+    session_dir: &Path,
+    prefix: &str,
+    transfer: Transfer,
+    (kind, id): IconKey,
+    flagged: bool,
+    extension: &str,
+    check_content_id: bool,
+) -> Result<(HashMap<IconKey, String>, HashSet<IconKey>)> {
+    let dir = session_dir.join("direct");
+    fs::create_dir_all(&dir)?;
+    let mut file = NamedTempFile::new_in(&dir)?;
+    super::browser_resources::copy_payload(transfer.file, transfer.raw_len, id, flagged, &mut file)?;
+    let mut verified = HashSet::new();
+    let name = match kind {
+        ICON => {
+            let bytes = fs::read(file.path())?;
+            validate_dmi(&bytes)?;
+            if check_content_id && update_content_id(u32::MAX, &bytes) == id {
+                verified.insert((kind, id));
+            }
+            format!("{id:08x}.dmi")
+        }
+        SOUND => {
+            if check_content_id {
+                let bytes = fs::read(file.path())?;
+                if update_content_id(u32::MAX, &bytes) == id {
+                    verified.insert((kind, id));
                 }
-                let skip = (size - prefix.len()) as u64;
-                ensure!(
-                    io::copy(&mut (&mut stream).take(skip), &mut io::sink())? == skip,
-                    "truncated free RSC record"
-                );
-                continue;
             }
-            ensure!(active == 1, "invalid RSC record status {active}");
-            ensure!(size >= 22, "truncated active RSC header (size={size})");
-            let mut rest = [0u8; 17];
-            stream.read_exact(&mut rest)?;
-            let flagged = rest[0] & 0x80 != 0;
-            let rtype = rest[0] & 0x7f;
-            if flagged {
-                let mut state = FLAGGED_ID_STATE;
-                decode_record_bytes(&mut rest[1..5], &mut state);
-            }
-            let id = word(&rest, 1)?;
-            let len = word(&rest, 13)? as usize;
-            let key = (rtype, id);
-            if samples.len() < 8 {
-                samples.push((active, rtype, id, len, size));
-            }
-            if !is_preloaded_kind(rtype) && rtype != DYNAMIC_ICON {
-                *wrong_rtype_counts.entry(rtype).or_insert(0) += 1;
-                let skip = (size - 22) as u64;
-                ensure!(
-                    io::copy(&mut (&mut stream).take(skip), &mut io::sink())? == skip,
-                    "truncated skipped RSC record"
-                );
-                continue;
-            }
-            if !requested.contains(&key) {
-                not_requested_count += 1;
-                let skip = (size - 22) as u64;
-                ensure!(
-                    io::copy(&mut (&mut stream).take(skip), &mut io::sink())? == skip,
-                    "truncated skipped RSC record"
-                );
-                continue;
-            }
-            if paths.contains_key(&key) {
-                dup_count += 1;
-                let skip = (size - 22) as u64;
-                ensure!(
-                    io::copy(&mut (&mut stream).take(skip), &mut io::sink())? == skip,
-                    "truncated skipped RSC record"
-                );
-                continue;
-            }
-            let record_limit = match rtype {
-                SOUND => MAX_SOUND,
-                ICON | DYNAMIC_ICON => MAX_ICON,
-                _ => MAX_BROWSER_MEDIA,
-            };
-            ensure!(
-                (1..=record_limit).contains(&len),
-                "invalid resource size (id={id:08x}, rtype={rtype}, len={len}, limit={record_limit})"
-            );
-            let mut record = (&mut stream).take((size - 22) as u64);
-            let mut name = Vec::new();
-            (&mut record).take(4097).read_until(0, &mut name)?;
-            ensure!(
-                name.last() == Some(&0) && record.limit() >= len as u64,
-                "invalid RSC name"
-            );
-            bytes.resize(len, 0);
-            record.read_exact(&mut bytes)?;
-            if flagged {
-                let mut state = id;
-                decode_record_bytes(&mut bytes, &mut state);
-            }
-            // DreamMaker archives can retain padding after a shortened entry.
-            let padding = record.limit();
-            ensure!(
-                io::copy(&mut record, &mut io::sink())? == padding,
-                "truncated RSC padding"
-            );
-            let file = if rtype == ICON {
-                validate_dmi(&bytes).with_context(|| format!("invalid DMI for resource {id:08x}"))?;
-                format!("{id:08x}.dmi")
-            } else if rtype == SOUND {
-                let ext = sound_extension(&name[..name.len() - 1]);
-                format!("{id:08x}.{ext}")
-            } else {
-                format!("{rtype:02x}-{id:08x}.bin")
-            };
-            // RSC names are descriptive, may be absent or contain separators,
-            // and must never select a local filename or a browser URL.
-            let mut tmp = NamedTempFile::new_in(stage.path())?;
-            tmp.write_all(&bytes)?;
-            tmp.persist(stage.path().join(&file))?;
-            paths.insert(key, format!("{}/{folder}/{file}", self.prefix));
+            format!("{id:08x}.{extension}")
         }
-        // Reading through EOF verifies the gzip trailer. Both trailing inflated
-        // bytes and trailing compressed bytes (including other members) fail.
+        _ => {
+            if check_content_id && kind != DYNAMIC_ICON {
+                let bytes = fs::read(file.path())?;
+                if update_content_id(u32::MAX, &bytes) == id {
+                    verified.insert((kind, id));
+                }
+            }
+            format!("{kind:02x}-{id:08x}.bin")
+        }
+    };
+    file.persist(dir.join(&name))?;
+    Ok((
+        HashMap::from([((kind, id), format!("{prefix}/direct/{name}"))]),
+        verified,
+    ))
+}
+
+fn install_archive_to(
+    session_dir: &Path,
+    prefix: &str,
+    folder: &str,
+    transfer: Transfer,
+    requested: &HashSet<IconKey>,
+    check_content_id: bool,
+) -> Result<(HashMap<IconKey, String>, HashSet<IconKey>)> {
+    let mut remaining = transfer.raw_len;
+    let mut stream = BufReader::new(GzDecoder::new(BufReader::new(transfer.file)));
+    let stage = Builder::new().rand_bytes(16).tempdir_in(session_dir)?;
+    let mut paths = HashMap::new();
+    let mut verified = HashSet::new();
+    let mut bytes = Vec::new();
+    let mut free_count = 0usize;
+    let mut wrong_rtype_counts: HashMap<u8, usize> = HashMap::new();
+    let mut not_requested_count = 0usize;
+    let mut dup_count = 0usize;
+    let mut samples: Vec<(u8, u8, u32, usize, usize)> = Vec::new();
+    while remaining != 0 {
+        let mut prefix_hdr = [0u8; 5];
+        ensure!(remaining >= prefix_hdr.len(), "truncated RSC header");
+        stream.read_exact(&mut prefix_hdr)?;
+        let size = (word(&prefix_hdr, 0)? as usize)
+            .checked_add(5)
+            .context("invalid RSC record length")?;
         ensure!(
-            stream.fill_buf()?.is_empty()
-                && stream.into_inner().into_inner().fill_buf()?.is_empty(),
-            "invalid gzip archive length"
+            size >= prefix_hdr.len() && size <= remaining,
+            "invalid RSC record length (size={size}, remaining={remaining})"
         );
-        if trace_enabled() {
-            let fmt_samples: Vec<_> = samples
-                .iter()
-                .map(|&(a, r, id, l, s)| format!("(active={a}, rtype={r}, id={id:#010x}, len={l}, size={s})"))
-                .collect();
-            let req_samples: Vec<_> = requested
-                .iter()
-                .take(8)
-                .map(|&(r, id)| format!("(rtype={r}, id={id:#010x})"))
-                .collect();
-            eprintln!(
-                "[bridge-trace] install summary: free={free_count} wrong_rtype={wrong_rtype_counts:?} not_requested={not_requested_count} dup={dup_count} installed={} requested={} samples={fmt_samples:?} req_samples={req_samples:?}",
-                paths.len(),
-                requested.len()
+        remaining -= size;
+        let active = prefix_hdr[4];
+        if active == 0 {
+            free_count += 1;
+            if samples.len() < 8 {
+                samples.push((0, 0, 0, 0, size));
+            }
+            let skip = (size - prefix_hdr.len()) as u64;
+            ensure!(
+                io::copy(&mut (&mut stream).take(skip), &mut io::sink())? == skip,
+                "truncated free RSC record"
             );
+            continue;
         }
+        ensure!(active == 1, "invalid RSC record status {active}");
+        ensure!(size >= 22, "truncated active RSC header (size={size})");
+        let mut rest = [0u8; 17];
+        stream.read_exact(&mut rest)?;
+        let flagged = rest[0] & 0x80 != 0;
+        let rtype = rest[0] & 0x7f;
+        if flagged {
+            let mut state = FLAGGED_ID_STATE;
+            decode_record_bytes(&mut rest[1..5], &mut state);
+        }
+        let id = word(&rest, 1)?;
+        let len = word(&rest, 13)? as usize;
+        let key = (rtype, id);
+        if samples.len() < 8 {
+            samples.push((active, rtype, id, len, size));
+        }
+        if !is_preloaded_kind(rtype) && rtype != DYNAMIC_ICON {
+            *wrong_rtype_counts.entry(rtype).or_insert(0) += 1;
+            let skip = (size - 22) as u64;
+            ensure!(
+                io::copy(&mut (&mut stream).take(skip), &mut io::sink())? == skip,
+                "truncated skipped RSC record"
+            );
+            continue;
+        }
+        if !requested.contains(&key) {
+            not_requested_count += 1;
+            let skip = (size - 22) as u64;
+            ensure!(
+                io::copy(&mut (&mut stream).take(skip), &mut io::sink())? == skip,
+                "truncated skipped RSC record"
+            );
+            continue;
+        }
+        if paths.contains_key(&key) {
+            dup_count += 1;
+            let skip = (size - 22) as u64;
+            ensure!(
+                io::copy(&mut (&mut stream).take(skip), &mut io::sink())? == skip,
+                "truncated skipped RSC record"
+            );
+            continue;
+        }
+        let record_limit = match rtype {
+            SOUND => MAX_SOUND,
+            ICON | DYNAMIC_ICON => MAX_ICON,
+            _ => MAX_BROWSER_MEDIA,
+        };
         ensure!(
-            paths.len() == requested.len(),
-            "incomplete RSC archive (installed={}, requested={})",
+            (1..=record_limit).contains(&len),
+            "invalid resource size (id={id:08x}, rtype={rtype}, len={len}, limit={record_limit})"
+        );
+        let mut record = (&mut stream).take((size - 22) as u64);
+        let mut name = Vec::new();
+        (&mut record).take(4097).read_until(0, &mut name)?;
+        ensure!(
+            name.last() == Some(&0) && record.limit() >= len as u64,
+            "invalid RSC name"
+        );
+        bytes.resize(len, 0);
+        record.read_exact(&mut bytes)?;
+        if flagged {
+            let mut state = id;
+            decode_record_bytes(&mut bytes, &mut state);
+        }
+        // DreamMaker archives can retain padding after a shortened entry.
+        let padding = record.limit();
+        ensure!(
+            io::copy(&mut record, &mut io::sink())? == padding,
+            "truncated RSC padding"
+        );
+        let file = if rtype == ICON {
+            validate_dmi(&bytes).with_context(|| format!("invalid DMI for resource {id:08x}"))?;
+            format!("{id:08x}.dmi")
+        } else if rtype == SOUND {
+            let ext = sound_extension(&name[..name.len() - 1]);
+            format!("{id:08x}.{ext}")
+        } else {
+            format!("{rtype:02x}-{id:08x}.bin")
+        };
+        if check_content_id && rtype != DYNAMIC_ICON && update_content_id(u32::MAX, &bytes) == id {
+            verified.insert(key);
+        }
+        // `stage` is an exclusive private directory published atomically via
+        // `fs::rename` below, so writing directly avoids per-file temp renames.
+        fs::write(stage.path().join(&file), &bytes)?;
+        paths.insert(key, format!("{prefix}/{folder}/{file}"));
+    }
+    // Reading through EOF verifies the gzip trailer. Both trailing inflated
+    // bytes and trailing compressed bytes (including other members) fail.
+    ensure!(
+        stream.fill_buf()?.is_empty()
+            && stream.into_inner().into_inner().fill_buf()?.is_empty(),
+        "invalid gzip archive length"
+    );
+    if trace_enabled() {
+        let fmt_samples: Vec<_> = samples
+            .iter()
+            .map(|&(a, r, id, l, s)| format!("(active={a}, rtype={r}, id={id:#010x}, len={l}, size={s})"))
+            .collect();
+        let req_samples: Vec<_> = requested
+            .iter()
+            .take(8)
+            .map(|&(r, id)| format!("(rtype={r}, id={id:#010x})"))
+            .collect();
+        eprintln!(
+            "[bridge-trace] install summary: free={free_count} wrong_rtype={wrong_rtype_counts:?} not_requested={not_requested_count} dup={dup_count} installed={} requested={} samples={fmt_samples:?} req_samples={req_samples:?}",
             paths.len(),
             requested.len()
         );
-        let dest = self.dir.path().join(folder);
-        ensure!(!dest.exists(), "resource destination already exists: {}", dest.display());
-        fs::rename(stage.path(), &dest)?;
-        Ok(paths)
     }
+    // Stock DreamDaemon can GC ephemeral DYNAMIC_ICON (12) slots between 0x000e
+    // and bulk archive construction; tolerate missing dynamic icons while still
+    // requiring every static resource to be present.
+    let missing_static = requested
+        .iter()
+        .filter(|&&(kind, _)| kind != DYNAMIC_ICON)
+        .filter(|key| !paths.contains_key(*key))
+        .count();
+    ensure!(
+        missing_static == 0,
+        "incomplete RSC archive (installed={}, requested={}, missing_static={missing_static})",
+        paths.len(),
+        requested.len()
+    );
+    let dest = session_dir.join(folder);
+    ensure!(!dest.exists(), "resource destination already exists: {}", dest.display());
+    fs::rename(stage.path(), &dest)?;
+    Ok((paths, verified))
 }
 
 pub(super) fn word(bytes: &[u8], offset: usize) -> Result<u32> {
@@ -1935,6 +2438,38 @@ mod tests {
             fs::read(root.path().join(session.icon_path(0).unwrap())).unwrap(),
             ROOM[3].2
         );
+    }
+
+    #[test]
+    fn bulk_preload_tolerates_missing_gcd_dynamic_icon_slots_and_indexes_recipe_sources() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut session = ResourceSession::new(root.path(), "gcd-dyn")?;
+        // Slot 0 = static ICON #1, Slot 1 = GC'd DYNAMIC_ICON #99, Slot 2 = duplicate ICON #1.
+        session.announce(&[
+            1, 0, 0, 0, ICON,
+            99, 0, 0, 0, DYNAMIC_ICON,
+            1, 0, 0, 0, ICON,
+        ])?;
+        assert_eq!(
+            session.request()?.unwrap(),
+            [0, 0, 0, 0, 1, 0, 0, 0]
+        );
+        // Server omits the GC'd DYNAMIC_ICON #99 from the bulk archive, shipping only ICON #1.
+        assert_eq!(
+            deliver(&mut session, &record(1, b"toy.dmi", ROOM[3].2))?,
+            TransferStep::Complete
+        );
+        assert!(session.icon_path(0).is_some());
+        assert!(session.dynamic_icon_omitted(99));
+        assert_eq!(session.prepare_dynamic(1)?, Some(false));
+
+        // Verify O(1) first_slot lookup in recipe_source_slots returns the first slot (0, not 2).
+        session.announce_late(&[10, 0, 0, 0, ICON, 11, 0, 0, 0, DYNAMIC_ICON])?;
+        let recipe = ddmi_recipe("padded", 3); // references slot 3 (ICON #10, not yet installed)
+        assert!(!session.install_live_icon(DYNAMIC_ICON, 11, live_file(&recipe))?);
+        let waiting_slots: Vec<u32> = session.recipe_source_slots().collect();
+        assert_eq!(waiting_slots, vec![3]);
+        Ok(())
     }
 
     #[test]
