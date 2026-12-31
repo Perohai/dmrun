@@ -6873,8 +6873,8 @@ impl DmrunApp {
                                     "t": "native_session_connected",
                                 }));
                             }
-                            if is_reload {
-                                if let Some(skin) = self.last_skin_packet.as_ref() {
+                            if let Some(skin) = self.last_skin_packet.as_ref() {
+                                if is_reload || !bridge.has_delivered_skin_to_shell() {
                                     bridge.send_json(&serde_json::json!({
                                         "t": "skin",
                                         "skin": skin,
@@ -17256,6 +17256,131 @@ mod tests {
             let _ = ws.close(None).await;
         });
         if let Some(bridge) = app.ui_bridge.take() {
+            bridge.shutdown();
+        }
+    }
+
+    #[test]
+    fn initial_shell_ready_replays_skin_without_reload_and_avoids_duplicate_when_flushed() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        // 1. First ShellReady (`shell_ready_count == 0`, `shell_rehydrate_needed == false`):
+        //    when `last_skin_packet` is present and has not yet been flushed over the current WS,
+        //    ShellReady MUST still replay `{"t":"skin", ...}` so MeasureText has `skinStyle`.
+        let mut app = DmrunApp::new(LaunchOptions {
+            headless_gpu: true,
+            ..Default::default()
+        })
+        .expect("init app");
+        app.screen = AppScreen::Workspace;
+        app.active_endpoint = Some(ServerEndpoint {
+            http_base: "http://127.0.0.1:8390/".to_string(),
+            ws_base: "ws://127.0.0.1:8390/".to_string(),
+            ws_port_override: None,
+            display_host: "127.0.0.1:8390".to_string(),
+            secure: false,
+        });
+        app.workspace.server_title = "Station 13".to_string();
+        app.workspace.connected = true;
+        app.last_skin_packet = Some(serde_json::json!({
+            "windows": { "mainwindow": { "elems": [] } }
+        }));
+        assert_eq!(app.shell_ready_count, 0);
+        assert!(!app.shell_rehydrate_needed);
+
+        let ws_url = app.start_ui_bridge_if_needed().expect("bridge").ws_url();
+        let rt = app.rt.handle().clone();
+        rt.block_on(async {
+            let (mut ws, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
+            ws.send(Message::Text(r#"{"t":"shell_ready"}"#.into()))
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            app.drain_ui_bridge_events(None, 50.0, 0.05, 0.5);
+            assert_eq!(app.shell_ready_count, 1);
+
+            let mut skin_count = 0usize;
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < deadline {
+                match tokio::time::timeout(Duration::from_millis(80), ws.next()).await {
+                    Ok(Some(Ok(Message::Text(txt)))) => {
+                        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&txt) {
+                            if v.get("t").and_then(|x| x.as_str()) == Some("skin") {
+                                skin_count += 1;
+                            }
+                        }
+                    }
+                    _ => break,
+                }
+            }
+            assert_eq!(
+                skin_count, 1,
+                "initial ShellReady must replay last_skin_packet once when not already delivered"
+            );
+            let _ = ws.close(None).await;
+        });
+        if let Some(bridge) = app.ui_bridge.take() {
+            bridge.shutdown();
+        }
+
+        // 2. When `skin` was already buffered and flushed on initial `shell_ready`,
+        //    ShellReady must NOT send a redundant duplicate `skin` packet.
+        let mut app2 = DmrunApp::new(LaunchOptions {
+            headless_gpu: true,
+            ..Default::default()
+        })
+        .expect("init app2");
+        app2.screen = AppScreen::Workspace;
+        app2.active_endpoint = Some(ServerEndpoint {
+            http_base: "http://127.0.0.1:8390/".to_string(),
+            ws_base: "ws://127.0.0.1:8390/".to_string(),
+            ws_port_override: None,
+            display_host: "127.0.0.1:8390".to_string(),
+            secure: false,
+        });
+        let skin_val = serde_json::json!({
+            "windows": { "mainwindow": { "elems": [] } }
+        });
+        app2.last_skin_packet = Some(skin_val.clone());
+        let ws_url2 = {
+            let bridge = app2.start_ui_bridge_if_needed().expect("bridge2");
+            bridge.send_server_packet(&serde_json::json!({
+                "t": "skin",
+                "skin": skin_val,
+            }));
+            bridge.ws_url()
+        };
+        let rt2 = app2.rt.handle().clone();
+        rt2.block_on(async {
+            let (mut ws, _) = tokio_tungstenite::connect_async(&ws_url2).await.unwrap();
+            ws.send(Message::Text(r#"{"t":"shell_ready"}"#.into()))
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            app2.drain_ui_bridge_events(None, 50.0, 0.05, 0.5);
+
+            let mut skin_count = 0usize;
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < deadline {
+                match tokio::time::timeout(Duration::from_millis(80), ws.next()).await {
+                    Ok(Some(Ok(Message::Text(txt)))) => {
+                        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&txt) {
+                            if v.get("t").and_then(|x| x.as_str()) == Some("skin") {
+                                skin_count += 1;
+                            }
+                        }
+                    }
+                    _ => break,
+                }
+            }
+            assert_eq!(
+                skin_count, 1,
+                "buffered skin flushed on initial shell_ready should not be duplicated"
+            );
+            let _ = ws.close(None).await;
+        });
+        if let Some(bridge) = app2.ui_bridge.take() {
             bridge.shutdown();
         }
     }

@@ -755,8 +755,10 @@ impl MaptextEngine {
         // Compute raster scale:
         // - Pixel fonts: snap to integer scale `1..=4` (identical to Web `maptextRasterScale(dpr, true)`).
         // - Outline fonts: `1.0` at `<=1.0` (exact 1:1 legacy contract), else ceil integer `2..=4`.
-        // - Clamp scale uniformly so BOTH `lw * scale` and `lh * scale` fit `MAX_MAPTEXT_DIM`
+        // - Clamp scale uniformly so BOTH `lw * scale` and `eff_lh * scale` fit `MAX_MAPTEXT_DIM`
         //   without distorting aspect ratio or clipping bottom-aligned screentips!
+        let orig_w = lw;
+        let orig_h = lh;
         let raw_scale = if any_pixelated {
             dpr.round().clamp(1.0, 4.0)
         } else if dpr <= 1.0 {
@@ -764,17 +766,17 @@ impl MaptextEngine {
         } else {
             dpr.ceil().clamp(1.0, 4.0)
         };
-        let max_fit_scale = (MAX_MAPTEXT_DIM as f32 / lw)
-            .min(MAX_MAPTEXT_DIM as f32 / lh)
-            .max(1.0);
-        let scale = if any_pixelated {
-            raw_scale.min(max_fit_scale).floor().max(1.0)
-        } else {
-            raw_scale.min(max_fit_scale).max(1.0)
+        let compute_fit_scale = |fit_h: f32| {
+            let max_fit_scale = (MAX_MAPTEXT_DIM as f32 / lw)
+                .min(MAX_MAPTEXT_DIM as f32 / fit_h)
+                .max(1.0);
+            if any_pixelated {
+                raw_scale.min(max_fit_scale).floor().max(1.0)
+            } else {
+                raw_scale.min(max_fit_scale).max(1.0)
+            }
         };
-        let w_px = (lw * scale).ceil().clamp(1.0, MAX_MAPTEXT_DIM as f32) as u32;
-        let h_px = (lh * scale).ceil().clamp(1.0, MAX_MAPTEXT_DIM as f32) as u32;
-        let scale_milli = (scale * 1000.0).round() as u16;
+        let initial_scale = compute_fit_scale(orig_h);
 
         let mut job = LayoutJob::default();
         job.wrap.max_width = lw;
@@ -871,14 +873,110 @@ impl MaptextEngine {
                 section.format.line_height = Some(height);
             }
         }
-        let scale_clamped = if pixel_grid { 1.0 } else { scale.clamp(1.0, 4.0) };
-        let glyph_zoom = if pixel_grid { scale as usize } else { 1 };
+        let mut scale_clamped = if pixel_grid {
+            1.0
+        } else {
+            initial_scale.clamp(1.0, 4.0)
+        };
+        // Only clone `job` when an outline font at HiDPI might need a smaller scale if
+        // overflowing lines expand `eff_lh` past `MAX_MAPTEXT_DIM / raw_scale`.
+        let relayout_job = (!pixel_grid && raw_scale > 1.0).then(|| job.clone());
         let glyph_atlas_size = self.glyph_atlas_size;
-        let fonts = self.ensure_fonts(scale_clamped);
-        // Reset epaint's glyph atlas cleanly once >80% full and flush stale galley cache entries
-        // so long CJK/runechat sessions never overflow the glyph atlas or leak galley RAM.
-        fonts.begin_pass(scale_clamped, glyph_atlas_size);
-        let galley = fonts.layout_job(job);
+        let mut galley = {
+            let fonts = self.ensure_fonts(scale_clamped);
+            // Reset epaint's glyph atlas cleanly once >80% full and flush stale galley cache entries
+            // so long CJK/runechat sessions never overflow the glyph atlas or leak galley RAM.
+            fonts.begin_pass(scale_clamped, glyph_atlas_size);
+            fonts.layout_job(job)
+        };
+
+        let measure_vertical_bounds = |galley: &egui::epaint::text::Galley,
+                                       layout_scale: f32,
+                                       base_style: &MaptextStyle|
+         -> (f32, f32, f32, f32) {
+            let galley_h = galley.rect.height();
+            let baseline_shift = if let Some((_, baseline)) = line {
+                galley
+                    .rows
+                    .iter()
+                    .find(|row| !row.glyphs.is_empty())
+                    .map_or(0.0, |row| baseline - (row.glyphs[0].pos.y - row.rect.top()))
+            } else {
+                0.0
+            };
+            let mut min_y = baseline_shift;
+            let mut max_y = baseline_shift + galley_h;
+            for row in &galley.rows {
+                for glyph in &row.glyphs {
+                    let style = run_meta
+                        .get(glyph.section_index as usize)
+                        .map_or(base_style, |(s, _)| *s);
+                    let gy_pos = baseline_shift + glyph.pos.y;
+                    if style.background.is_some_and(|c| c[3] > 0) {
+                        let bg_top = gy_pos - glyph.font_ascent;
+                        min_y = min_y.min(bg_top);
+                        max_y = max_y.max(bg_top + glyph.line_height);
+                    }
+                    if !glyph.uv_rect.is_nothing() {
+                        let uv_h =
+                            f32::from(glyph.uv_rect.max[1].saturating_sub(glyph.uv_rect.min[1]));
+                        let gh_pt = uv_h / layout_scale;
+                        let g_top = gy_pos + glyph.uv_rect.offset.y;
+                        min_y = min_y.min(g_top);
+                        max_y = max_y.max(g_top + gh_pt);
+                    }
+                    if style.underline {
+                        max_y = max_y.max(gy_pos + 2.0);
+                    }
+                }
+            }
+            (galley_h, baseline_shift, min_y, max_y)
+        };
+
+        let outline_pad = if parsed.outline_px > 0 && parsed.outline_color[3] > 0 {
+            f32::from(parsed.outline_px)
+        } else {
+            0.0
+        };
+        let (mut galley_h, mut baseline_shift, mut min_content_y, mut max_content_y) =
+            measure_vertical_bounds(&galley, scale_clamped, &self.base_style);
+        let mut content_span = (max_content_y - min_content_y).max(galley_h);
+        let mut overflows_h = content_span > orig_h;
+        let mut eff_lh = if overflows_h {
+            (content_span + outline_pad * 2.0)
+                .ceil()
+                .clamp(orig_h, MAX_MAPTEXT_DIM as f32)
+        } else {
+            orig_h
+        };
+        let scale = compute_fit_scale(eff_lh);
+        if !pixel_grid {
+            let next_scale_clamped = scale.clamp(1.0, 4.0);
+            if (next_scale_clamped - scale_clamped).abs() > 1e-3 {
+                if let Some(job_retry) = relayout_job {
+                    scale_clamped = next_scale_clamped;
+                    let fonts = self.ensure_fonts(scale_clamped);
+                    fonts.begin_pass(scale_clamped, glyph_atlas_size);
+                    galley = fonts.layout_job(job_retry);
+                    (galley_h, baseline_shift, min_content_y, max_content_y) =
+                        measure_vertical_bounds(&galley, scale_clamped, &self.base_style);
+                    content_span = (max_content_y - min_content_y).max(galley_h);
+                    overflows_h = content_span > orig_h;
+                    eff_lh = if overflows_h {
+                        (content_span + outline_pad * 2.0)
+                            .ceil()
+                            .clamp(orig_h, MAX_MAPTEXT_DIM as f32)
+                    } else {
+                        orig_h
+                    };
+                }
+            }
+        }
+        let glyph_zoom = if pixel_grid { scale as usize } else { 1 };
+        let w_px = (lw * scale).ceil().clamp(1.0, MAX_MAPTEXT_DIM as f32) as u32;
+        let h_px = (eff_lh * scale).ceil().clamp(1.0, MAX_MAPTEXT_DIM as f32) as u32;
+        let scale_milli = (scale * 1000.0).round() as u16;
+
         // Center a whole row once. Rounding individual positions on both
         // sides of x=0 inserts a gap in rows with an odd advance.
         let row_shift = |row: &egui::epaint::text::Row| {
@@ -891,21 +989,43 @@ impl MaptextEngine {
             let width = (last.pos.x + last.advance_width - first.pos.x).round();
             (((lw - width) * 0.5).floor() - first.pos.x) * scale
         };
-        let font_img = fonts.image();
+        let font_img = self.ensure_fonts(scale_clamped).image();
         let fw = font_img.width();
         let fh = font_img.height();
 
-        let galley_h = galley.rect.height();
-        let mut y_base_pt = match parsed.valign {
-            MaptextVAlign::Top => 0.0,
-            MaptextVAlign::Middle => ((lh - galley_h) * 0.5).max(0.0),
-            MaptextVAlign::Bottom => (lh - galley_h).max(0.0),
-        };
-        if let Some((_, baseline)) = line {
-            if let Some(row) = galley.rows.iter().find(|row| !row.glyphs.is_empty()) {
-                y_base_pt += baseline - (row.glyphs[0].pos.y - row.rect.top());
+        let (mut y_base_pt, expand_offset_y) = if overflows_h {
+            match parsed.valign {
+                MaptextVAlign::Top => (
+                    outline_pad - min_content_y + baseline_shift,
+                    orig_h - eff_lh,
+                ),
+                MaptextVAlign::Middle => {
+                    let ink_mid = (min_content_y + max_content_y) * 0.5;
+                    let base = (eff_lh * 0.5 - ink_mid).max(outline_pad - min_content_y);
+                    let extra = eff_lh - orig_h;
+                    let off_y = if any_pixelated {
+                        -(extra * 0.5).floor()
+                    } else {
+                        -(extra * 0.5)
+                    };
+                    (base + baseline_shift, off_y)
+                }
+                MaptextVAlign::Bottom => {
+                    // Bottom-aligned overflowing text (e.g. multi-line runechat) expands UPWARD
+                    // above the speaker while keeping the bottom edge pinned at `orig_h`'s bottom.
+                    let base =
+                        (eff_lh - max_content_y - outline_pad).max(outline_pad - min_content_y);
+                    (base + baseline_shift, 0.0)
+                }
             }
-        }
+        } else {
+            let base = match parsed.valign {
+                MaptextVAlign::Top => 0.0,
+                MaptextVAlign::Middle => ((orig_h - galley_h) * 0.5).max(0.0),
+                MaptextVAlign::Bottom => (orig_h - galley_h).max(0.0),
+            };
+            (base + baseline_shift, 0.0)
+        };
         let mut x_base_pt = match parsed.halign {
             MaptextHAlign::Left => 0.0,
             MaptextHAlign::Center if center_pixels => 0.0,
@@ -970,8 +1090,7 @@ impl MaptextEngine {
         let x_base_px = x_base_px - x0 as f32;
         let y_base_px = y_base_px - y0 as f32;
         let inv_x = lw / box_w as f32;
-        let inv_y = lh / box_h as f32;
-        let (orig_w, orig_h) = (lw, lh);
+        let inv_y = eff_lh / box_h as f32;
         let (lw, lh) = (w_px as f32 * inv_x, h_px as f32 * inv_y);
         let mut fg = vec![0u8; (w_px as usize) * (h_px as usize) * 4];
         let mut any_visible = false;
@@ -1244,7 +1363,7 @@ impl MaptextEngine {
             logical_w: out_lw,
             logical_h: out_lh,
             logical_offset_x: logical_offset_x + x0 as f32 * inv_x,
-            logical_offset_y: logical_offset_y + (box_h - y0 - h_px) as f32 * inv_y,
+            logical_offset_y: expand_offset_y + logical_offset_y + (box_h - y0 - h_px) as f32 * inv_y,
             orig_logical_w: orig_w,
             orig_logical_h: orig_h,
             rgba,
@@ -2799,8 +2918,9 @@ fn sfnt_table<'a>(bytes: &'a [u8], face_index: u32, tag: &[u8; 4]) -> Option<&'a
     None
 }
 
-// DreamSeeker spaces bottom-aligned pixel text using the Windows ascent
-// for unitless line-height, keeping room for descenders on the last line.
+// DreamSeeker spaces bottom-aligned pixel text using at least the font's em
+// size or Windows ascent for unitless line-height, keeping room for descenders
+// on the last line and preventing full-em CJK bitmap rows from colliding.
 fn pixel_line_metrics(bytes: &[u8], size: f32, factor: f32) -> Option<(f32, f32)> {
     let em = f32::from(read_be_u16(sfnt_table(bytes, 0, b"head")?, 18)?);
     let os2 = sfnt_table(bytes, 0, b"OS/2")?;
@@ -2809,7 +2929,7 @@ fn pixel_line_metrics(bytes: &[u8], size: f32, factor: f32) -> Option<(f32, f32)
     if !(1.0..=2.0 * size).contains(&ascent) || descent > size {
         return None;
     }
-    let height = (ascent * factor).floor().clamp(4.0, 128.0);
+    let height = (ascent.max(size) * factor).floor().clamp(4.0, 128.0);
     (height > descent).then_some((height, ascent.min(height - descent)))
 }
 
@@ -3485,7 +3605,8 @@ mod tests {
 
         // Real Chinese pixel font screentip must render cleanly in Fusion Pixel 12px.
         engine.set_skin_maptext_style(
-            ".context { font-family: 'Fusion Pixel 12px Mono zh_hans', 'Pixellari'; font-size: 9pt; -dm-text-outline: 1px black; }",
+            ".context { font-family: 'Fusion Pixel 12px Mono zh_hans', 'Pixellari'; font-size: 9pt; -dm-text-outline: 1px black; }
+             .center { text-align: center; font-family: 'Fusion Pixel 12px Mono zh_hans', 'Pixellari'; font-size: 9pt; -dm-text-outline: 1px black; line-height: 1.0; }",
         );
         let cjk = engine
             .rasterize("<span class='context' style='text-align:center'>气闸门</span>", 120.0, 32.0, 2.0)
@@ -3493,6 +3614,54 @@ mod tests {
         assert!(cjk.pixelated);
         assert_eq!(cjk.width, 240);
         assert_eq!(cjk.height, 64);
+
+        // Two-line CJK runechat overflowing a 15px box in real Fusion Pixel 12px must expand
+        // upward from the original bottom baseline and render BOTH lines cleanly without collision.
+        let runechat = engine
+            .rasterize(
+                "<span class='center' style='color:#ffffff'>我觉得你得更小心一点</span>",
+                112.0,
+                15.0,
+                1.0,
+            )
+            .expect("2-line Fusion Pixel CJK runechat should rasterize");
+        assert!(runechat.pixelated);
+        assert!(
+            runechat.logical_h > 15.0,
+            "overflowing 2-line CJK runechat must expand beyond 15px, got {}",
+            runechat.logical_h
+        );
+        assert!(
+            runechat.logical_offset_y >= 0.0,
+            "bottom-aligned overflow must expand upward, not shift downward: offset_y={}",
+            runechat.logical_offset_y
+        );
+        let fg_bands = count_bright_foreground_bands(&runechat);
+        assert!(
+            fg_bands.len() >= 2,
+            "both lines of Fusion Pixel 12px CJK runechat must render cleanly without colliding, got {fg_bands:?}"
+        );
+        // Line 1 ("我觉得你得更小心一") and line 2 ("点") must be separated by at least 1 empty
+        // foreground row (zero vertical collision) and line 2 must render past the old 15px clip!
+        assert!(
+            fg_bands[0].1 + 1 < fg_bands[1].0,
+            "line 1 and line 2 glyphs must have vertical separation, got {fg_bands:?}"
+        );
+        let line2_bottom_row = fg_bands.last().unwrap().1;
+        assert!(
+            line2_bottom_row >= 15,
+            "line 2 ink must extend past the old 15px hard clip, got bands {fg_bands:?}"
+        );
+        let row_to_world_y = |r: &RasterizedMaptext, py: u32| {
+            r.logical_offset_y
+                + ((r.height - 1 - py) as f32 + 0.5) * (r.logical_h / r.height as f32)
+        };
+        let line1_top_world_y = row_to_world_y(&runechat, fg_bands[0].0);
+        let line2_bot_world_y = row_to_world_y(&runechat, line2_bottom_row);
+        assert!(
+            line2_bot_world_y >= 0.0 && line2_bot_world_y <= 4.0 && line1_top_world_y > 15.0,
+            "bottom-anchored overflow must keep line 2 at baseline while line 1 expands upward: line2_bot_y={line2_bot_world_y}, line1_top_y={line1_top_world_y}"
+        );
     }
 
     #[test]
@@ -3603,6 +3772,15 @@ mod tests {
         assert_eq!(pixel_line_metrics(&font, 8., 1.), Some((10., 8.)));
         assert_eq!(pixel_line_metrics(&font, 8., 1.4), Some((14., 10.)));
         assert_eq!(pixel_line_metrics(&font[..173], 8., 1.), None);
+
+        // Full-em CJK bitmap font like Fusion Pixel 12px (UPM=1200, usWinAscent=1000, usWinDescent=200):
+        // at 12px and line-height 1.0, height must be at least font_size (12px) so 11px CJK glyphs
+        // on consecutive lines never collide vertically.
+        let mut cjk_font = font;
+        cjk_font[94..96].copy_from_slice(&1200u16.to_be_bytes());
+        cjk_font[170..172].copy_from_slice(&1000u16.to_be_bytes());
+        cjk_font[172..174].copy_from_slice(&200u16.to_be_bytes());
+        assert_eq!(pixel_line_metrics(&cjk_font, 12., 1.), Some((12., 10.)));
     }
 
     #[test]
@@ -3727,5 +3905,141 @@ mod tests {
             two_bands[1].1 < 30,
             "Two-line 32x32 status display must not overflow downward: {two_bands:?}"
         );
+    }
+
+    fn count_bright_foreground_bands(raster: &RasterizedMaptext) -> Vec<(u32, u32)> {
+        let mut bands = Vec::new();
+        let mut cur_start: Option<u32> = None;
+        for y in 0..raster.height {
+            let row_has_fg = (0..raster.width).any(|x| {
+                let off = ((y * raster.width + x) * 4) as usize;
+                raster.rgba[off + 3] > 20
+                    && raster.rgba[off] > 180
+                    && raster.rgba[off + 1] > 180
+                    && raster.rgba[off + 2] > 180
+            });
+            match (cur_start, row_has_fg) {
+                (None, true) => cur_start = Some(y),
+                (Some(s), false) => {
+                    bands.push((s, y - 1));
+                    cur_start = None;
+                }
+                _ => {}
+            }
+        }
+        if let Some(s) = cur_start {
+            bands.push((s, raster.height - 1));
+        }
+        bands
+    }
+
+    #[test]
+    fn multiline_overflow_runechat_expands_height_and_preserves_anchor() {
+        let mut engine = MaptextEngine::new();
+
+        // 1. Unconditional Latin 2-line runechat overflowing w=112, h=15 at 1x, 2x, and 3x (cropped).
+        for dpr in [1.0_f32, 2.0, 3.0] {
+            let bottom_html = r#"<span style="color:#ffffff;font-size:12px;-dm-text-outline:1px #000000;text-align:center">Hello station crew watch out</span>"#;
+            let bottom = engine
+                .rasterize(bottom_html, 112.0, 15.0, dpr)
+                .expect("2-line bottom-aligned runechat should rasterize");
+            assert!(
+                bottom.logical_h > 15.0,
+                "overflowing 2-line runechat must expand beyond 15px at dpr={dpr}, got {}",
+                bottom.logical_h
+            );
+            assert!(
+                (bottom.orig_logical_h - 15.0).abs() < 1e-3,
+                "orig_logical_h must remain the requested 15px box height"
+            );
+            assert!(
+                bottom.logical_offset_y >= 0.0
+                    && bottom.logical_offset_y + bottom.logical_h > 15.0,
+                "bottom-aligned overflow must stay anchored at bottom (>=0) and grow upward at dpr={dpr}: offset_y={}, logical_h={}",
+                bottom.logical_offset_y,
+                bottom.logical_h
+            );
+            let bands = count_bright_foreground_bands(&bottom);
+            assert!(
+                bands.len() >= 2,
+                "both lines must have visible foreground ink (no hard clip at 15px) at dpr={dpr}, got {bands:?}"
+            );
+
+            // Top-aligned overflow must stay anchored at the top edge (`orig_h = 15`) and expand downward.
+            let top_html = r#"<div valign="top" style="color:#ffffff;font-size:12px;-dm-text-outline:1px #000000;text-align:center">Hello station crew watch out</div>"#;
+            let top = engine
+                .rasterize(top_html, 112.0, 15.0, dpr)
+                .expect("2-line top-aligned maptext should rasterize");
+            assert!(
+                top.logical_offset_y < 0.0,
+                "top-aligned overflow must expand downward (negative offset_y) at dpr={dpr}: offset_y={}",
+                top.logical_offset_y
+            );
+            assert!(
+                (top.logical_offset_y + top.logical_h - 15.0).abs() <= 2.5,
+                "top-aligned overflow must keep top anchored near 15px at dpr={dpr}: top={}",
+                top.logical_offset_y + top.logical_h
+            );
+            assert!(count_bright_foreground_bands(&top).len() >= 2);
+
+            // Middle-aligned overflow must expand symmetrically around the original box center.
+            let mid_html = r#"<div valign="middle" style="color:#ffffff;font-size:12px;-dm-text-outline:1px #000000;text-align:center">Hello station crew watch out</div>"#;
+            let mid = engine
+                .rasterize(mid_html, 112.0, 15.0, dpr)
+                .expect("2-line middle-aligned maptext should rasterize");
+            assert!(
+                mid.logical_offset_y < 0.0 && mid.logical_offset_y + mid.logical_h > 15.0,
+                "middle-aligned overflow must expand both upward and downward at dpr={dpr}: offset_y={}, logical_h={}",
+                mid.logical_offset_y,
+                mid.logical_h
+            );
+            assert!(count_bright_foreground_bands(&mid).len() >= 2);
+        }
+
+        // 2. Two-line CJK runechat ("我觉得你得更小心一点") in w=112, h=15 with bottom valign & outline.
+        let has_real_cjk = crate::ui::theme::discover_system_cjk_fonts()
+            .into_iter()
+            .any(|(path, idx)| load_valid_cjk_font(&path, idx, MAX_SYSTEM_CJK_FONT_BYTES).is_some());
+        if !has_real_cjk {
+            return;
+        }
+        engine.wait_for_cjk_fallback_for_test();
+        let cjk_html = r#"<span style="color:#ffffff;font-size:12px;-dm-text-outline:1px #000000;text-align:center">我觉得你得更小心一点</span>"#;
+        for dpr in [1.0_f32, 2.0] {
+            let cjk = engine
+                .rasterize(cjk_html, 112.0, 15.0, dpr)
+                .expect("2-line CJK runechat should rasterize");
+            assert!(
+                cjk.logical_h > 15.0,
+                "2-line CJK runechat must expand beyond 15px at dpr={dpr}, got {}",
+                cjk.logical_h
+            );
+            assert!(
+                cjk.logical_offset_y >= 0.0 && cjk.logical_offset_y + cjk.logical_h > 15.0,
+                "2-line CJK runechat must keep line 2 anchored at bottom while expanding upward at dpr={dpr}: offset_y={}, logical_h={}",
+                cjk.logical_offset_y,
+                cjk.logical_h
+            );
+            let fg_bands = count_bright_foreground_bands(&cjk);
+            assert!(
+                fg_bands.len() >= 2,
+                "2-line CJK runechat must render visible non-zero ink on BOTH line 1 and line 2 at dpr={dpr}, got {fg_bands:?}"
+            );
+            assert!(
+                fg_bands[0].1 + 1 < fg_bands[1].0,
+                "line 1 and line 2 of CJK runechat must not collide vertically at dpr={dpr}: {fg_bands:?}"
+            );
+            let line2_bottom_row = fg_bands.last().unwrap().1;
+            let row_to_world_y = |r: &RasterizedMaptext, py: u32| {
+                r.logical_offset_y
+                    + ((r.height - 1 - py) as f32 + 0.5) * (r.logical_h / r.height as f32)
+            };
+            let line1_top_world_y = row_to_world_y(&cjk, fg_bands[0].0);
+            let line2_bot_world_y = row_to_world_y(&cjk, line2_bottom_row);
+            assert!(
+                line2_bot_world_y >= 0.0 && line2_bot_world_y <= 5.0 && line1_top_world_y > 15.0,
+                "2-line CJK runechat must keep line 2 anchored at original bottom baseline while line 1 expands upward at dpr={dpr}: line2_bot_y={line2_bot_world_y}, line1_top_y={line1_top_world_y}, bands={fg_bands:?}"
+            );
+        }
     }
 }

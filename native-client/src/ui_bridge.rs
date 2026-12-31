@@ -358,11 +358,62 @@ impl MemoryAssetCache {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OutboundPacketKind {
+    Normal,
+    Telemetry,
+    Bootstrap,
+    Skin,
+    SessionReset,
+}
+
+impl OutboundPacketKind {
+    fn from_tag(tag: Option<&str>) -> Self {
+        match tag {
+            Some("skin") => Self::Skin,
+            Some(
+                "native_init"
+                | "native_mode"
+                | "cache_scope"
+                | "world_cache_scope"
+                | "client_info"
+                | "output_clear",
+            ) => Self::Bootstrap,
+            Some(
+                "native_telemetry"
+                | "native_status"
+                | "acoustic_pulse"
+                | "native_submap_ops",
+            ) => Self::Telemetry,
+            Some("native_session_reset") => Self::SessionReset,
+            _ => Self::Normal,
+        }
+    }
+
+    fn is_critical_bootstrap(self) -> bool {
+        matches!(self, Self::Bootstrap | Self::Skin)
+    }
+}
+
+struct BufferedOutbound {
+    text: String,
+    kind: OutboundPacketKind,
+}
+
+impl std::ops::Deref for BufferedOutbound {
+    type Target = str;
+
+    fn deref(&self) -> &Self::Target {
+        &self.text
+    }
+}
+
 struct OutboundState {
     shell_ready: bool,
     active_tx: Option<mpsc::Sender<String>>,
-    buffered: VecDeque<String>,
+    buffered: VecDeque<BufferedOutbound>,
     dropped_backpressure: u64,
+    skin_sent_on_current_ws: bool,
 }
 
 impl OutboundState {
@@ -372,20 +423,59 @@ impl OutboundState {
             active_tx: None,
             buffered: VecDeque::new(),
             dropped_backpressure: 0,
+            skin_sent_on_current_ws: false,
         }
     }
 
+    fn note_delivered(&mut self, kind: OutboundPacketKind) {
+        match kind {
+            OutboundPacketKind::Skin => self.skin_sent_on_current_ws = true,
+            OutboundPacketKind::SessionReset => self.skin_sent_on_current_ws = false,
+            _ => {}
+        }
+    }
+
+    fn push_buffered(&mut self, msg: BufferedOutbound) {
+        if msg.kind == OutboundPacketKind::Skin {
+            // Keep only the latest `skin` snapshot in the pre-ready buffer.
+            self.buffered
+                .retain(|existing| existing.kind != OutboundPacketKind::Skin);
+        }
+        if self.buffered.len() >= MAX_PRE_READY_BUFFER {
+            if let Some(idx) = self
+                .buffered
+                .iter()
+                .position(|existing| !existing.kind.is_critical_bootstrap())
+            {
+                self.buffered.remove(idx);
+            } else {
+                // Degenerate case: every buffered frame is critical; keep memory bounded.
+                self.buffered.pop_front();
+            }
+        }
+        self.buffered.push_back(msg);
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
     fn send_or_buffer(&mut self, text: String) {
+        let kind = classify_outbound_json(&text);
+        self.send_or_buffer_tagged(text, kind);
+    }
+
+    fn send_or_buffer_tagged(&mut self, text: String, kind: OutboundPacketKind) {
         if self.shell_ready {
             if let Some(tx) = self.active_tx.as_ref() {
                 if tx.capacity() <= WS_OUTBOUND_TELEMETRY_RESERVE
-                    && is_coalescable_telemetry_json(&text)
+                    && kind == OutboundPacketKind::Telemetry
                 {
                     self.dropped_backpressure = self.dropped_backpressure.saturating_add(1);
                     return;
                 }
                 match tx.try_send(text) {
-                    Ok(()) => return,
+                    Ok(()) => {
+                        self.note_delivered(kind);
+                        return;
+                    }
                     Err(mpsc::error::TrySendError::Full(_)) => {
                         self.dropped_backpressure = self.dropped_backpressure.saturating_add(1);
                         if self.dropped_backpressure == 1 || self.dropped_backpressure % 256 == 0 {
@@ -400,26 +490,23 @@ impl OutboundState {
                         // Active sink closed unexpectedly — re-buffer without cloning until shell reconnects.
                         self.shell_ready = false;
                         self.active_tx = None;
-                        if self.buffered.len() >= MAX_PRE_READY_BUFFER {
-                            self.buffered.pop_front();
-                        }
-                        self.buffered.push_back(unsent);
+                        self.skin_sent_on_current_ws = false;
+                        self.push_buffered(BufferedOutbound { text: unsent, kind });
                         return;
                     }
                 }
             }
             self.shell_ready = false;
             self.active_tx = None;
+            self.skin_sent_on_current_ws = false;
         }
-        if self.buffered.len() >= MAX_PRE_READY_BUFFER {
-            self.buffered.pop_front();
-        }
-        self.buffered.push_back(text);
+        self.push_buffered(BufferedOutbound { text, kind });
     }
 
     fn attach_ws(&mut self, tx: mpsc::Sender<String>) {
         self.active_tx = Some(tx);
         self.shell_ready = false;
+        self.skin_sent_on_current_ws = false;
     }
 
     fn mark_ready_and_flush(&mut self) -> usize {
@@ -428,22 +515,33 @@ impl OutboundState {
         if let Some(tx) = self.active_tx.as_ref() {
             while let Some(msg) = self.buffered.pop_front() {
                 if tx.capacity() <= WS_OUTBOUND_TELEMETRY_RESERVE
-                    && is_coalescable_telemetry_json(&msg)
+                    && msg.kind == OutboundPacketKind::Telemetry
                 {
                     self.dropped_backpressure = self.dropped_backpressure.saturating_add(1);
                     continue;
                 }
-                match tx.try_send(msg) {
-                    Ok(()) => flushed += 1,
+                let kind = msg.kind;
+                match tx.try_send(msg.text) {
+                    Ok(()) => {
+                        flushed += 1;
+                        match kind {
+                            OutboundPacketKind::Skin => self.skin_sent_on_current_ws = true,
+                            OutboundPacketKind::SessionReset => {
+                                self.skin_sent_on_current_ws = false;
+                            }
+                            _ => {}
+                        }
+                    }
                     Err(mpsc::error::TrySendError::Full(unsent)) => {
-                        self.buffered.push_front(unsent);
+                        self.buffered.push_front(BufferedOutbound { text: unsent, kind });
                         self.dropped_backpressure = self.dropped_backpressure.saturating_add(1);
                         break;
                     }
                     Err(mpsc::error::TrySendError::Closed(unsent)) => {
-                        self.buffered.push_front(unsent);
+                        self.buffered.push_front(BufferedOutbound { text: unsent, kind });
                         self.shell_ready = false;
                         self.active_tx = None;
+                        self.skin_sent_on_current_ws = false;
                         break;
                     }
                 }
@@ -454,6 +552,7 @@ impl OutboundState {
 
     fn clear_session_buffered(&mut self) {
         self.buffered.retain(|msg| !is_session_ui_packet_json(msg));
+        self.skin_sent_on_current_ws = false;
     }
 
     fn detach_ws_if_same(&mut self, tx: &mpsc::Sender<String>) {
@@ -464,23 +563,18 @@ impl OutboundState {
         {
             self.active_tx = None;
             self.shell_ready = false;
+            self.skin_sent_on_current_ws = false;
         }
     }
 }
 
-/// Returns `true` for high-frequency coalescable telemetry/status packets that may be safely
-/// dropped first whenever the active WebView2 WS outbound queue backs up.
-fn is_coalescable_telemetry_json(raw: &str) -> bool {
+/// Classifies a serialized outbound UI bridge message by its `"t"` tag for telemetry
+/// backpressure shedding, bootstrap eviction protection, and `skin` delivery tracking.
+fn classify_outbound_json(raw: &str) -> OutboundPacketKind {
     let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) else {
-        return false;
+        return OutboundPacketKind::Normal;
     };
-    let Some(tag) = val.get("t").and_then(|v| v.as_str()) else {
-        return false;
-    };
-    matches!(
-        tag,
-        "native_telemetry" | "native_status" | "acoustic_pulse" | "native_submap_ops"
-    )
+    OutboundPacketKind::from_tag(val.get("t").and_then(|v| v.as_str()))
 }
 
 /// Returns `true` for per-session game/UI packets that must be purged from the
@@ -1668,10 +1762,20 @@ impl UiBridgeHandle {
         *self.shared.wake_cb.write() = cb;
     }
 
+    /// Returns `true` if a `{"t":"skin"}` packet has already been delivered to the currently
+    /// connected Shell WebSocket since the last connect / session reset.
+    pub fn has_delivered_skin_to_shell(&self) -> bool {
+        self.shared.outbound.read().skin_sent_on_current_ws
+    }
+
     /// Send an arbitrary JSON message to the Shell (buffered if `shell_ready` has not arrived yet).
     pub fn send_json(&self, msg: &Value) {
         if let Ok(text) = serde_json::to_string(msg) {
-            self.shared.outbound.write().send_or_buffer(text);
+            let kind = OutboundPacketKind::from_tag(msg.get("t").and_then(Value::as_str));
+            self.shared
+                .outbound
+                .write()
+                .send_or_buffer_tagged(text, kind);
         }
     }
 
@@ -1717,6 +1821,10 @@ impl UiBridgeHandle {
                             self.invalidate_cached_assets(&[name.to_string()]);
                         }
                     }
+                    // `native-shell.ts` ignores `browse_rsc` (`case 'browse_rsc': return;`) because
+                    // Rust serves cached assets directly over HTTP. Skip WS serialization/buffering
+                    // so thousands of `browse_rsc` frames during connect never bloat or evict the queue.
+                    return;
                 }
                 "reload_assets" => {
                     if let Some(arr) = packet.get("paths").and_then(Value::as_array) {
@@ -6544,6 +6652,166 @@ mod tests {
             drained += 1;
         }
         assert_eq!(drained, MAX_WS_OUTBOUND_QUEUE);
+    }
+
+    #[test]
+    fn browse_rsc_flood_before_shell_ready_never_evicts_skin_or_bloats_buffer() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let root = temp_test_dir("browse-rsc-flood");
+        let bridge = UiBridgeServer::start(
+            rt.handle(),
+            UiBridgeConfig {
+                shell_bundle_dir: None,
+                cache_dir: Some(root.join("cache")),
+                storage_dir: Some(root.join("storage")),
+                remote_server_url: Some("http://127.0.0.1:8390".to_string()),
+            },
+        )
+        .unwrap();
+
+        // Queue critical bootstrap packets before ShellReady arrives.
+        bridge.send_init("http://127.0.0.1:8390", "Station", "Tester", "zh-Hans", "0.2.0");
+        bridge.send_mode(NativeMode::InGame);
+        bridge.send_server_packet(&serde_json::json!({
+            "t": "cache_scope",
+            "id": "11111111-2222-3333-4444-555555555555"
+        }));
+        bridge.send_server_packet(&serde_json::json!({
+            "t": "skin",
+            "skin": { "windows": { "mainwindow": { "elems": [] } } }
+        }));
+
+        // Flood > MAX_PRE_READY_BUFFER (4096) `browse_rsc` packets before ShellReady.
+        for i in 0..(MAX_PRE_READY_BUFFER + 512) {
+            if i == 0 {
+                bridge.send_server_packet(&serde_json::json!({
+                    "t": "browse_rsc",
+                    "name": "test_inline.txt",
+                    "data": "aGVsbG8="
+                }));
+            } else {
+                bridge.send_server_packet(&serde_json::json!({
+                    "t": "browse_rsc",
+                    "name": format!("sprite_{i}.png"),
+                    "url": format!("/cache/scope/sprite_{i}.png")
+                }));
+            }
+        }
+
+        // Inline `browse_rsc` asset must still be cached in Rust's MemoryAssetCache,
+        // while ZERO `browse_rsc` packets are buffered for WS forwarding.
+        assert_eq!(
+            bridge
+                .shared
+                .lookup_memory_asset("test_inline.txt")
+                .map(|a| a.bytes.as_ref().to_vec()),
+            Some(b"hello".to_vec())
+        );
+        {
+            let out = bridge.shared.outbound.read();
+            assert_eq!(
+                out.buffered.len(),
+                4,
+                "browse_rsc packets must not bloat the pre-ready buffer"
+            );
+            assert!(
+                out.buffered.iter().all(|m| !m.contains(r#""browse_rsc""#)),
+                "no browse_rsc frame should be buffered"
+            );
+        }
+
+        let ws_url = bridge.ws_url();
+        rt.block_on(async {
+            let (mut ws, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
+            ws.send(Message::Text(r#"{"t":"shell_ready"}"#.into()))
+                .await
+                .unwrap();
+
+            let mut tags = Vec::new();
+            for _ in 0..4 {
+                let frame = tokio::time::timeout(Duration::from_secs(2), ws.next())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap();
+                let Message::Text(txt) = frame else {
+                    panic!("expected text frame");
+                };
+                let v: Value = serde_json::from_str(&txt).unwrap();
+                tags.push(v["t"].as_str().unwrap().to_string());
+            }
+            assert_eq!(
+                tags,
+                vec!["native_init", "native_mode", "cache_scope", "skin"]
+            );
+            assert!(bridge.has_delivered_skin_to_shell());
+            let _ = ws.close(None).await;
+        });
+
+        bridge.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pre_ready_buffer_overflow_preserves_critical_bootstrap_frames() {
+        let mut out = OutboundState::new();
+        let bootstrap = [
+            r#"{"t":"native_init","serverName":"S"}"#,
+            r#"{"t":"native_mode","mode":"ingame"}"#,
+            r#"{"t":"cache_scope","id":"11111111-2222-3333-4444-555555555555"}"#,
+            r#"{"t":"client_info","key":"Tester"}"#,
+            r#"{"t":"output_clear","control":"output"}"#,
+            r#"{"t":"skin","skin":{"rev":1}}"#,
+        ];
+        for msg in bootstrap {
+            out.send_or_buffer(msg.to_string());
+        }
+
+        // Sending an updated skin replaces the earlier buffered skin rather than duplicating it.
+        out.send_or_buffer(r#"{"t":"skin","skin":{"rev":2}}"#.to_string());
+
+        // Overflow past MAX_PRE_READY_BUFFER with ordinary non-bootstrap packets.
+        let flood_count = MAX_PRE_READY_BUFFER + 256;
+        for i in 0..flood_count {
+            out.send_or_buffer(format!(r#"{{"t":"chat","seq":{i}}}"#));
+        }
+
+        assert_eq!(out.buffered.len(), MAX_PRE_READY_BUFFER);
+        let parsed: Vec<Value> = out
+            .buffered
+            .iter()
+            .map(|raw| serde_json::from_str::<Value>(raw).unwrap())
+            .collect();
+        for required in [
+            "native_init",
+            "native_mode",
+            "cache_scope",
+            "client_info",
+            "output_clear",
+            "skin",
+        ] {
+            assert!(
+                parsed.iter().any(|v| v["t"].as_str() == Some(required)),
+                "overflow must never evict critical bootstrap frame '{required}'"
+            );
+        }
+        let skins: Vec<&Value> = parsed
+            .iter()
+            .filter(|v| v["t"].as_str() == Some("skin"))
+            .collect();
+        assert_eq!(skins.len(), 1, "only the latest buffered skin should remain");
+        assert_eq!(skins[0]["skin"]["rev"].as_i64(), Some(2));
+
+        // Verify the oldest non-bootstrap chat packets were evicted while the newest remain.
+        let first_chat_seq = parsed
+            .iter()
+            .find(|v| v["t"].as_str() == Some("chat"))
+            .and_then(|v| v["seq"].as_u64())
+            .unwrap();
+        assert_eq!(first_chat_seq, (flood_count - (MAX_PRE_READY_BUFFER - 6)) as u64);
     }
 
     #[test]
