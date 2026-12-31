@@ -137,11 +137,38 @@ fn verify_peer_same_uid(stream: &std::os::unix::net::UnixStream) -> bool {
 }
 
 #[cfg(unix)]
+struct ActiveSocketGuard<'a> {
+    slot: &'a Mutex<Option<(u64, std::os::unix::net::UnixStream)>>,
+    conn_id: u64,
+}
+
+#[cfg(unix)]
+impl Drop for ActiveSocketGuard<'_> {
+    fn drop(&mut self) {
+        let mut guard = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.as_ref().is_some_and(|(id, _)| *id == self.conn_id) {
+            *guard = None;
+        }
+    }
+}
+
+#[cfg(unix)]
 fn handle_control_client(
     stream: std::os::unix::net::UnixStream,
     ticket: &str,
     tx: &mpsc::SyncSender<Request>,
     workspace: Option<&Arc<WorkspaceLock>>,
+) {
+    handle_control_client_with_events(stream, ticket, tx, workspace, Some(&ACTIVE_SOCKET_WRITER));
+}
+
+#[cfg(unix)]
+fn handle_control_client_with_events(
+    stream: std::os::unix::net::UnixStream,
+    ticket: &str,
+    tx: &mpsc::SyncSender<Request>,
+    workspace: Option<&Arc<WorkspaceLock>>,
+    active_writer: Option<&Mutex<Option<(u64, std::os::unix::net::UnixStream)>>>,
 ) {
     use dmrun_core::deployment::{constant_time_eq, DEPLOY_SOCKET_AUTH_PREFIX};
     use std::io::{BufReader, Write};
@@ -173,10 +200,12 @@ fn handle_control_client(
     }
     let _ = reader.get_ref().set_read_timeout(None);
 
-    let conn_id = NEXT_SOCKET_CONN_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    if let Ok(event_writer) = writer.try_clone() {
-        *ACTIVE_SOCKET_WRITER.lock().unwrap_or_else(|e| e.into_inner()) = Some((conn_id, event_writer));
-    }
+    let _active_guard = active_writer.and_then(|slot| {
+        let conn_id = NEXT_SOCKET_CONN_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let event_writer = writer.try_clone().ok()?;
+        *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some((conn_id, event_writer));
+        Some(ActiveSocketGuard { slot, conn_id })
+    });
 
     loop {
         let mut line = String::new();
@@ -187,11 +216,16 @@ fn handle_control_client(
         }
         match line.as_str() {
             "ping\n" => {
+                let _lock = active_writer.map(|slot| slot.lock().unwrap_or_else(|e| e.into_inner()));
                 if writer.write_all(b"pong\n").is_err() || writer.flush().is_err() {
                     break;
                 }
             }
             "adopt\n" => {
+                // Serialize against concurrent send_control_event() writes so an
+                // async event line can never interleave between the header line
+                // and the SCM_RIGHTS workspace lock payload.
+                let _lock = active_writer.map(|slot| slot.lock().unwrap_or_else(|e| e.into_inner()));
                 if let Some(ws) = workspace {
                     if writer.write_all(b"workspace\n").is_err() || writer.flush().is_err() {
                         break;
@@ -204,6 +238,7 @@ fn handle_control_client(
                 }
             }
             "stop\n" => {
+                let _lock = active_writer.map(|slot| slot.lock().unwrap_or_else(|e| e.into_inner()));
                 let _ = writer.write_all(b"stopping\n");
                 let _ = writer.flush();
                 crate::shutdown::request();
@@ -214,16 +249,12 @@ fn handle_control_client(
                     if tx.send(request).is_err() {
                         break;
                     }
+                    let _lock = active_writer.map(|slot| slot.lock().unwrap_or_else(|e| e.into_inner()));
                     let _ = writer.write_all(b"accepted\n");
                     let _ = writer.flush();
                 }
             }
         }
-    }
-
-    let mut guard = ACTIVE_SOCKET_WRITER.lock().unwrap_or_else(|e| e.into_inner());
-    if guard.as_ref().is_some_and(|(id, _)| *id == conn_id) {
-        *guard = None;
     }
 }
 
@@ -450,8 +481,23 @@ impl Channel {
 #[cfg(all(test, unix))]
 mod socket_tests {
     use super::*;
-    use std::io::{BufReader, Write};
+    use std::io::Write;
     use std::os::unix::net::UnixStream;
+
+    /// Read a single `\n`-terminated line directly from the `UnixStream` without
+    /// buffering ahead into any following `SCM_RIGHTS` / `recv_over_unix` payload.
+    fn read_line_exact(stream: &mut UnixStream) -> io::Result<String> {
+        let mut buf = Vec::with_capacity(64);
+        let mut byte = [0u8; 1];
+        loop {
+            stream.read_exact(&mut byte)?;
+            buf.push(byte[0]);
+            if byte[0] == b'\n' || buf.len() >= 256 {
+                break;
+            }
+        }
+        String::from_utf8(buf).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
+    }
 
     #[test]
     fn control_socket_authenticates_forwards_requests_and_transfers_workspace_lock() {
@@ -460,45 +506,55 @@ mod socket_tests {
         let ticket = "0123456789abcdef0123456789abcdef";
         let (tx, rx) = mpsc::sync_channel(4);
 
-        // Wrong ticket is rejected immediately.
+        // Wrong ticket is rejected immediately without binding process-global state.
         {
             let (s_srv, mut s_cli) = UnixStream::pair().unwrap();
+            s_cli.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            s_cli.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
             let tx_bad = tx.clone();
             let ws_bad = Arc::clone(&ws);
             let h = std::thread::spawn(move || {
-                handle_control_client(s_srv, ticket, &tx_bad, Some(&ws_bad));
+                handle_control_client_with_events(s_srv, ticket, &tx_bad, Some(&ws_bad), None);
             });
             s_cli.write_all(b"auth wrong-ticket\n").unwrap();
-            let mut reply = String::new();
-            BufReader::new(s_cli).read_line(&mut reply).unwrap();
+            let reply = read_line_exact(&mut s_cli).unwrap();
             assert!(reply.starts_with("err"), "got {reply:?}");
             h.join().unwrap();
         }
 
-        // Valid ticket supports ping, SCM_RIGHTS adopt, and Request forwarding.
-        let (s_srv, s_cli) = UnixStream::pair().unwrap();
+        // Valid ticket supports ping, SCM_RIGHTS adopt, and Request forwarding,
+        // using an isolated active-writer slot so parallel tests calling
+        // send_control_event() cannot interleave into this stream.
+        let (s_srv, mut s_cli) = UnixStream::pair().unwrap();
+        s_cli.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        s_cli.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
         let ws_srv = Arc::clone(&ws);
+        let active_slot = Arc::new(Mutex::new(None));
+        let active_srv = Arc::clone(&active_slot);
         let h = std::thread::spawn(move || {
-            handle_control_client(s_srv, ticket, &tx, Some(&ws_srv));
+            handle_control_client_with_events(
+                s_srv,
+                ticket,
+                &tx,
+                Some(&ws_srv),
+                Some(&active_srv),
+            );
         });
-        let mut cli_w = s_cli.try_clone().unwrap();
-        let mut cli_r = BufReader::new(s_cli);
-        let mut line = String::new();
 
-        cli_w.write_all(format!("auth {ticket}\n").as_bytes()).unwrap();
-        cli_r.read_line(&mut line).unwrap();
-        assert_eq!(line, "ok\n");
+        s_cli.write_all(format!("auth {ticket}\n").as_bytes()).unwrap();
+        assert_eq!(read_line_exact(&mut s_cli).unwrap(), "ok\n");
 
-        line.clear();
-        cli_w.write_all(b"ping\n").unwrap();
-        cli_r.read_line(&mut line).unwrap();
-        assert_eq!(line, "pong\n");
+        // Process-global send_control_event must not disturb this isolated client.
+        send_control_event("drained 99 99\n");
 
-        line.clear();
-        cli_w.write_all(b"adopt\n").unwrap();
-        cli_r.read_line(&mut line).unwrap();
-        assert_eq!(line, "workspace\n");
-        let adopted = WorkspaceLock::recv_over_unix(cli_r.get_ref(), dir.path()).unwrap();
+        s_cli.write_all(b"ping\n").unwrap();
+        assert_eq!(read_line_exact(&mut s_cli).unwrap(), "pong\n");
+        // Processing "ping" happens strictly after _active_guard installs into active_slot.
+        assert!(active_slot.lock().unwrap().is_some());
+
+        s_cli.write_all(b"adopt\n").unwrap();
+        assert_eq!(read_line_exact(&mut s_cli).unwrap(), "workspace\n");
+        let adopted = WorkspaceLock::recv_over_unix(&s_cli, dir.path()).unwrap();
         adopted.verify(dir.path()).unwrap();
 
         let req = Request {
@@ -509,14 +565,38 @@ mod socket_tests {
             plan: 7,
             issued_ms: dmrun_core::deployment::now_ms(),
         };
-        line.clear();
-        cli_w.write_all(req.encode().as_bytes()).unwrap();
-        cli_r.read_line(&mut line).unwrap();
-        assert_eq!(line, "accepted\n");
+        s_cli.write_all(req.encode().as_bytes()).unwrap();
+        assert_eq!(read_line_exact(&mut s_cli).unwrap(), "accepted\n");
         assert_eq!(rx.recv_timeout(Duration::from_secs(1)).unwrap(), req);
 
-        drop(cli_w);
-        drop(cli_r);
+        drop(s_cli);
+        h.join().unwrap();
+        assert!(active_slot.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn adopt_does_not_buffer_ahead_into_workspace_lock_payload() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = Arc::new(dmrun_core::deployment::lock_workspace(dir.path()).unwrap());
+        let (mut s_srv, mut s_cli) = UnixStream::pair().unwrap();
+        s_cli.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        s_cli.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+
+        let (sent_tx, sent_rx) = mpsc::sync_channel(1);
+        let ws_srv = Arc::clone(&ws);
+        let h = std::thread::spawn(move || {
+            s_srv.write_all(b"workspace\n").unwrap();
+            s_srv.flush().unwrap();
+            ws_srv.send_over_unix(&s_srv).unwrap();
+            sent_tx.send(()).unwrap();
+        });
+
+        // Wait until BOTH "workspace\n" and the SCM_RIGHTS/marker payload are
+        // sitting in the kernel socket buffer before reading the header line.
+        sent_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(read_line_exact(&mut s_cli).unwrap(), "workspace\n");
+        let adopted = WorkspaceLock::recv_over_unix(&s_cli, dir.path()).unwrap();
+        adopted.verify(dir.path()).unwrap();
         h.join().unwrap();
     }
 }

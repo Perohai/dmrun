@@ -1,5 +1,6 @@
 //! Load operator-configured DM extensions and serve BYONDAPI callbacks for workers.
 //! DM objects stay in the VM. Worker sessions are shared by all calls to a library.
+use crate::fast;
 use crate::gc::TemporaryRoots;
 use crate::interp::{err, CallArgs, Frame, Kind, Place, RtResult, Vm};
 use crate::value::{Key, ObjId, Value};
@@ -14,6 +15,7 @@ use std::time::{Duration, Instant};
 
 const AWAIT_PREFIX: &str = "byond,await:";
 const WAITING_PROC: u64 = 88;
+const SEEN_REFS_PRUNE_INITIAL: usize = 131_072;
 
 // Never search the process loader's library paths. The caller must select a trusted root.
 pub(crate) fn relative_library_path(library: &str) -> Option<&Path> {
@@ -154,6 +156,30 @@ impl<'a> Abi<'a> {
             Self::Classic(name) | Self::Byond(name) | Self::Await(name) => name,
         }
     }
+}
+
+fn is_clear_ref_userdata(abi: Abi<'_>) -> bool {
+    matches!(
+        abi,
+        Abi::Byond("clear_ref_userdata") | Abi::Classic("clear_ref_userdata")
+    )
+}
+
+fn is_dreamluau_library(paths: &[PathBuf]) -> bool {
+    paths.iter().any(|path| {
+        let path = path.strip_prefix(".").unwrap_or(path);
+        path == Path::new("libdreamluau.so")
+            || path
+                .to_str()
+                .is_some_and(|p| p.eq_ignore_ascii_case("dreamluau.dll"))
+    })
+}
+
+#[derive(Copy, Clone)]
+enum ExtensionDir<'a> {
+    None,
+    GameDir,
+    Path(&'a Path),
 }
 
 enum Architecture {
@@ -439,6 +465,11 @@ struct Session {
     pinned: RefCell<HashMap<Key, (Value, usize)>>,
     waiting: RefCell<HashMap<u32, Option<Value>>>,
     next_waiter: Cell<u32>,
+    /// Every `ObjId` that has crossed between the VM and this worker session
+    /// (in either direction). Enables O(1) zero-IPC short-circuiting of
+    /// `clear_ref_userdata(ref)` for refs never exposed to the worker.
+    seen_refs: RefCell<fast::HashSet<u32>>,
+    seen_refs_prune_threshold: Cell<usize>,
 }
 #[derive(Default)]
 struct Handles {
@@ -451,6 +482,7 @@ struct Handles {
 pub struct Extensions {
     sessions: HashMap<PathBuf, Rc<Session>>,
     retries: HashMap<PathBuf, Retry>,
+    resolved_libraries: fast::HashMap<PathBuf, fast::HashMap<String, PathBuf>>,
     #[cfg(target_os = "linux")]
     native: HashMap<PathBuf, NativeLibrary>,
 }
@@ -460,6 +492,38 @@ struct Retry {
     reason: String,
 }
 impl Extensions {
+    fn cached_library_path(&self, dir: &Path, library: &str) -> Option<&PathBuf> {
+        self.resolved_libraries
+            .get(dir)
+            .and_then(|by_lib| by_lib.get(library))
+    }
+
+    fn resolve_library_cached(
+        &mut self,
+        dir: &Path,
+        library: &str,
+        paths: &[PathBuf],
+    ) -> std::io::Result<Option<PathBuf>> {
+        if let Some(cached) = self.cached_library_path(dir, library) {
+            return Ok(Some(cached.clone()));
+        }
+        let Some(resolved) = resolve_library(dir, paths)? else {
+            return Ok(None);
+        };
+        self.resolved_libraries
+            .entry(dir.to_owned())
+            .or_default()
+            .insert(library.to_owned(), resolved.clone());
+        Ok(Some(resolved))
+    }
+
+    fn invalidate_resolved_library(&mut self, canonical: &Path) {
+        self.resolved_libraries.retain(|_, by_lib| {
+            by_lib.retain(|_, path| path != canonical);
+            !by_lib.is_empty()
+        });
+    }
+
     fn failed(&mut self, library: &Path, reason: String, opened: Option<Instant>) {
         let now = Instant::now();
         let failures = match self.retries.get(library) {
@@ -546,6 +610,7 @@ impl Call<'_> {
                 let Some(o) = vm.obj(*id) else {
                     return json!([0, 0]);
                 };
+                self.session.record_seen_ref(vm, *id);
                 let t = match o.kind {
                     Kind::Turf => 1,
                     Kind::Obj | Kind::Movable | Kind::Atom => 2,
@@ -650,7 +715,35 @@ impl Session {
             pinned: RefCell::default(),
             waiting: RefCell::default(),
             next_waiter: Cell::new(0),
+            seen_refs: RefCell::default(),
+            seen_refs_prune_threshold: Cell::new(SEEN_REFS_PRUNE_INITIAL),
         }
+    }
+
+    fn record_seen_ref(&self, vm: &Vm, id: ObjId) {
+        let should_prune = {
+            let mut seen = self.seen_refs.borrow_mut();
+            seen.insert(id.0) && seen.len() >= self.seen_refs_prune_threshold.get()
+        };
+        if should_prune {
+            self.prune_seen_refs(vm);
+        }
+    }
+
+    fn maybe_prune_seen_refs(&self, vm: &Vm) {
+        if self.seen_refs.borrow().len() >= self.seen_refs_prune_threshold.get() {
+            self.prune_seen_refs(vm);
+        }
+    }
+
+    fn prune_seen_refs(&self, vm: &Vm) {
+        let mut seen = self.seen_refs.borrow_mut();
+        seen.retain(|&id| vm.obj(ObjId(id)).is_some());
+        let next = seen
+            .len()
+            .saturating_mul(2)
+            .max(SEEN_REFS_PRUNE_INITIAL);
+        self.seen_refs_prune_threshold.set(next);
     }
 
     fn retain(&self, vm: &mut Vm, v: &Value) {
@@ -692,11 +785,15 @@ impl Session {
         Ok(match tag {
             0 => Value::Null,
             42 => Value::Num(f32::from_bits(id)),
-            14 if id == 0 => Value::Ref(vm.world),
+            14 if id == 0 => {
+                self.record_seen_ref(vm, vm.world);
+                Value::Ref(vm.world)
+            }
             14 if id == 1 => Value::Global,
             WAITING_PROC => return err("invalid use of a BYONDAPI waiting proc"),
             1..=5 | 13 | 33 | 58 => {
                 if vm.obj(ObjId(id)).is_some() {
+                    self.record_seen_ref(vm, ObjId(id));
                     Value::Ref(ObjId(id))
                 } else {
                     Value::Null
@@ -985,20 +1082,29 @@ impl Call<'_> {
                     |i, max| num(i).min(num(i + 3)).max(1)..=num(i).max(num(i + 3)).min(max);
                 let capacity = a[6].as_u64().unwrap_or(0) as usize;
                 let mut count = 0;
-                let mut items = Vec::new();
+                let mut ids = Vec::new();
                 for z in range(2, vm.maxz) {
                     for y in range(1, vm.maxy) {
                         for x in range(0, vm.maxx) {
-                            if let Some(id) = vm.grid.get(&(x, y, z)) {
+                            if let Some(&id) = vm.grid.get(&(x, y, z)) {
                                 count += 1;
                                 if count <= capacity {
-                                    items.push(json!([1, id.0]));
+                                    ids.push(id);
                                 }
                             }
                         }
                     }
                 }
                 return Ok(if count <= capacity {
+                    let mut items = Vec::with_capacity(ids.len());
+                    {
+                        let mut seen = self.session.seen_refs.borrow_mut();
+                        for id in ids {
+                            seen.insert(id.0);
+                            items.push(json!([1, id.0]));
+                        }
+                    }
+                    self.session.maybe_prune_seen_refs(vm);
                     json!({"count": count, "items": items})
                 } else {
                     json!({"count": count})
@@ -1180,6 +1286,9 @@ impl Call<'_> {
                 let key = v.key();
                 if op == "retain" {
                     if v.as_ref().is_none_or(|id| vm.obj(id).is_some()) {
+                        if let Some(id) = v.as_ref() {
+                            self.session.record_seen_ref(vm, id);
+                        }
                         self.session.retain(vm, &v);
                     }
                 } else {
@@ -1218,6 +1327,7 @@ impl Vm {
         sessions.remove(library);
         session.host.borrow_mut().take();
         session.handles.take();
+        session.seen_refs.take();
         for (_, (v, count)) in session.pinned.take() {
             for _ in 0..count {
                 self.gc_release(&v);
@@ -1226,6 +1336,7 @@ impl Vm {
         for v in session.waiting.take().into_values().flatten() {
             self.gc_release(&v);
         }
+        self.ext.byond_api.invalidate_resolved_library(library);
         self.ext
             .byond_api
             .failed(library, reason, Some(session.opened));
@@ -1395,49 +1506,135 @@ impl Vm {
         usr: Value,
         execute: bool,
     ) -> RtResult<Option<Value>> {
-        let Some(paths) = library_paths(library) else {
-            return err(format!("{library}: invalid extension path"));
-        };
-        let abi = Abi::parse(symbol);
-        if abi.name().is_empty() || abi.name().contains('\0') {
-            return err(format!("{library}: invalid extension symbol"));
-        }
-        let dir = crate::settings::env_var_os("DMRUN_EXTENSION_DIR")
+        let explicit = crate::settings::env_var_os("DMRUN_EXTENSION_DIR")
             .filter(|dir| !dir.is_empty())
-            .map(PathBuf::from)
-            .or_else(|| {
-                (crate::settings::env_var_os("DMRUN_EXTENSION_GAME_DIR").as_deref()
-                    == Some("1".as_ref()))
-                .then(|| self.rsc_root.clone())
-            });
-        let clear_userdata = matches!(abi, Abi::Byond("clear_ref_userdata"))
-            && paths.iter().any(|path| {
-                let path = path.strip_prefix(".").unwrap_or(path);
-                path == Path::new("libdreamluau.so")
-                    || path
-                        .to_str()
-                        .is_some_and(|p| p.eq_ignore_ascii_case("dreamluau.dll"))
-            });
-        let Some(dir) = dir else {
-            return Ok(clear_userdata.then_some(Value::Null));
+            .map(PathBuf::from);
+        let dir = if let Some(dir) = explicit.as_deref() {
+            ExtensionDir::Path(dir)
+        } else if crate::settings::env_var_os("DMRUN_EXTENSION_GAME_DIR").as_deref()
+            == Some("1".as_ref())
+        {
+            ExtensionDir::GameDir
+        } else {
+            ExtensionDir::None
         };
+        self.byond_api_call_in_dir(dir, library, symbol, args, usr, execute)
+    }
+
+    fn byond_api_call_in_dir(
+        &mut self,
+        dir: ExtensionDir<'_>,
+        library: &str,
+        symbol: &str,
+        args: &[Value],
+        usr: Value,
+        execute: bool,
+    ) -> RtResult<Option<Value>> {
+        let abi = Abi::parse(symbol);
+        let valid_symbol = !abi.name().is_empty() && !abi.name().contains('\0');
+
+        // Fast path: already-resolved library in cache avoids library_paths()
+        // allocation, canonicalize()/is_file() syscalls, and host discovery.
+        let cached_path = if valid_symbol {
+            let dir_ref = match dir {
+                ExtensionDir::None => None,
+                ExtensionDir::GameDir => Some(self.rsc_root.as_path()),
+                ExtensionDir::Path(p) => Some(p),
+            };
+            if let Some(dir_ref) = dir_ref {
+                if let Some(cached) = self.ext.byond_api.cached_library_path(dir_ref, library) {
+                    if let Some(session) = self.ext.byond_api.sessions.get(cached) {
+                        if execute && is_clear_ref_userdata(abi) {
+                            if let [Value::Ref(id)] = args {
+                                if !session.seen_refs.borrow().contains(&id.0) {
+                                    return Ok(Some(Value::Null));
+                                }
+                            }
+                        }
+                        let session = session.clone();
+                        let path = cached.to_owned();
+                        return self.invoke_extension(&path, &session, abi, args, &usr, execute);
+                    }
+                    if execute && is_clear_ref_userdata(abi) && matches!(args, [Value::Ref(_)]) {
+                        #[cfg(target_os = "linux")]
+                        let has_native = self.ext.byond_api.native.contains_key(cached);
+                        #[cfg(not(target_os = "linux"))]
+                        let has_native = false;
+                        if !has_native {
+                            return Ok(Some(Value::Null));
+                        }
+                    }
+                    Some(cached.to_owned())
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
         // Discover workers only if this call needs one. Keep the results local so
         // the next call still observes changes to the executable directory.
         let executable = LazyCell::new(|| std::env::current_exe().ok());
         let host32 = LazyCell::new(|| configured_host(Architecture::I686, executable.as_deref()));
         let host64 = LazyCell::new(|| configured_host(Architecture::Host, executable.as_deref()));
-        if clear_userdata && host32.is_none() && host64.is_none() {
-            return Ok(Some(Value::Null));
-        }
-        let Some(path) = resolve_library(&dir, &paths).map_err(|error| crate::interp::RtError {
-            msg: format!("{library}: {error}"),
-            ..Default::default()
-        })?
-        else {
-            return Ok(None);
+
+        let (path, clear_userdata) = if let Some(path) = cached_path {
+            let clear_userdata = is_clear_ref_userdata(abi)
+                && library_paths(library).is_some_and(|paths| is_dreamluau_library(&paths));
+            (path, clear_userdata)
+        } else {
+            let Some(paths) = library_paths(library) else {
+                return err(format!("{library}: invalid extension path"));
+            };
+            if !valid_symbol {
+                return err(format!("{library}: invalid extension symbol"));
+            }
+            let clear_userdata = is_clear_ref_userdata(abi) && is_dreamluau_library(&paths);
+            let resolved = match dir {
+                ExtensionDir::None => return Ok(clear_userdata.then_some(Value::Null)),
+                ExtensionDir::GameDir => self.ext.byond_api.resolve_library_cached(
+                    self.rsc_root.as_path(),
+                    library,
+                    &paths,
+                ),
+                ExtensionDir::Path(dir) => {
+                    self.ext.byond_api.resolve_library_cached(dir, library, &paths)
+                }
+            };
+            match resolved {
+                Ok(Some(path)) => (path, clear_userdata),
+                Ok(None) => {
+                    return Ok(
+                        (clear_userdata && host32.is_none() && host64.is_none())
+                            .then_some(Value::Null),
+                    );
+                }
+                Err(error) => {
+                    if clear_userdata && host32.is_none() && host64.is_none() {
+                        return Ok(Some(Value::Null));
+                    }
+                    return err(format!("{library}: {error}"));
+                }
+            }
         };
+
         if let Some(session) = self.ext.byond_api.sessions.get(&path).cloned() {
             return self.invoke_extension(&path, &session, abi, args, &usr, execute);
+        }
+        if execute && is_clear_ref_userdata(abi) && matches!(args, [Value::Ref(_)]) {
+            #[cfg(target_os = "linux")]
+            let has_native = self.ext.byond_api.native.contains_key(&path);
+            #[cfg(not(target_os = "linux"))]
+            let has_native = false;
+            if !has_native {
+                return Ok(Some(Value::Null));
+            }
+        }
+        if clear_userdata && host32.is_none() && host64.is_none() {
+            return Ok(Some(Value::Null));
         }
         #[cfg(target_os = "linux")]
         if let Abi::Classic(name) = abi {
@@ -1483,6 +1680,18 @@ impl Vm {
         if !execute {
             return self.extension_exchange(library, session, "resolve", name, args, usr, None);
         }
+        let clear_ref_id = if is_clear_ref_userdata(abi) {
+            if let [Value::Ref(id)] = args {
+                if !session.seen_refs.borrow().contains(&id.0) {
+                    return Ok(Some(Value::Null));
+                }
+                Some(*id)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         match abi {
             Abi::Classic(_) => {
                 if !session.classic_supported.get() {
@@ -1502,10 +1711,20 @@ impl Vm {
                         return err("extension worker needs an update for classic C-ABI calls");
                     }
                 }
-                return self.extension_exchange(library, session, "classic", name, args, usr, None);
+                let result =
+                    self.extension_exchange(library, session, "classic", name, args, usr, None)?;
+                if let (Some(id), Some(_)) = (clear_ref_id, &result) {
+                    session.seen_refs.borrow_mut().remove(&id.0);
+                }
+                return Ok(result);
             }
             Abi::Byond(_) => {
-                return self.extension_exchange(library, session, "invoke", name, args, usr, None);
+                let result =
+                    self.extension_exchange(library, session, "invoke", name, args, usr, None)?;
+                if let (Some(id), Some(_)) = (clear_ref_id, &result) {
+                    session.seen_refs.borrow_mut().remove(&id.0);
+                }
+                return Ok(result);
             }
             Abi::Await(_) => {}
         }
@@ -2338,5 +2557,339 @@ exit 17
         assert!(done.get());
         assert!(session.waiting.borrow().is_empty());
         assert!(!vm.ext.byond_api.sessions.contains_key(&lib));
+    }
+
+    #[test]
+    fn library_path_resolution_caches_resolved_paths_and_invalidates_on_close() {
+        let (dir_a, mut vm) = test_vm();
+        let dir_b = tempfile::tempdir().unwrap();
+        let paths = library_paths("libdreamluau.so").unwrap();
+        let ty = vm.find_type("/datum").unwrap();
+        let datum = vm.instantiate(ty).unwrap();
+
+        // Missing file is not cached.
+        assert_eq!(
+            vm.ext
+                .byond_api
+                .resolve_library_cached(dir_a.path(), "libdreamluau.so", &paths)
+                .unwrap(),
+            None
+        );
+
+        let file_name = &paths[0];
+        let lib_a = dir_a.path().join(file_name);
+        std::fs::write(&lib_a, b"not-a-real-binary").unwrap();
+        let canonical_a = lib_a.canonicalize().unwrap();
+
+        // First call resolves and populates cache; unspawned clear_ref_userdata
+        // returns Null without spawning a worker or inspecting the binary header.
+        assert!(matches!(
+            vm.byond_api_call_in_dir(
+                ExtensionDir::Path(dir_a.path()),
+                "libdreamluau.so",
+                "byond:clear_ref_userdata",
+                &[Value::Ref(datum)],
+                Value::Null,
+                true,
+            ),
+            Ok(Some(Value::Null))
+        ));
+        assert!(vm.ext.byond_api.sessions.is_empty());
+        assert_eq!(
+            vm.ext
+                .byond_api
+                .cached_library_path(dir_a.path(), "libdreamluau.so"),
+            Some(&canonical_a)
+        );
+
+        // Remove the file from disk: a cache hit still resolves without calling
+        // canonicalize()/is_file() again, while a separate directory misses.
+        std::fs::remove_file(&lib_a).unwrap();
+        assert_eq!(
+            vm.ext
+                .byond_api
+                .resolve_library_cached(dir_a.path(), "libdreamluau.so", &paths)
+                .unwrap(),
+            Some(canonical_a.clone())
+        );
+        assert!(matches!(
+            vm.byond_api_call_in_dir(
+                ExtensionDir::Path(dir_a.path()),
+                "libdreamluau.so",
+                "clear_ref_userdata",
+                &[Value::Ref(datum)],
+                Value::Null,
+                true,
+            ),
+            Ok(Some(Value::Null))
+        ));
+        assert_eq!(
+            vm.ext
+                .byond_api
+                .resolve_library_cached(dir_b.path(), "libdreamluau.so", &paths)
+                .unwrap(),
+            None
+        );
+
+        // Invalidating the canonical path forces a fresh filesystem check.
+        vm.ext.byond_api.invalidate_resolved_library(&canonical_a);
+        assert_eq!(
+            vm.ext
+                .byond_api
+                .resolve_library_cached(dir_a.path(), "libdreamluau.so", &paths)
+                .unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn seen_refs_prunes_dead_objects_at_threshold() {
+        let (_dir, mut vm) = test_vm();
+        let session = Rc::new(Session::disconnected());
+        session.seen_refs_prune_threshold.set(4);
+
+        let ty = vm.find_type("/datum").unwrap();
+        let live_a = vm.instantiate(ty).unwrap();
+        let live_b = vm.instantiate(ty).unwrap();
+        let dead_a = ObjId(999_991);
+        let dead_b = ObjId(999_992);
+        assert!(vm.obj(dead_a).is_none());
+        assert!(vm.obj(dead_b).is_none());
+
+        session.record_seen_ref(&vm, live_a);
+        session.record_seen_ref(&vm, dead_a);
+        session.record_seen_ref(&vm, live_b);
+        assert_eq!(session.seen_refs.borrow().len(), 3);
+
+        // Reaching threshold prunes dead IDs while retaining live ones.
+        session.record_seen_ref(&vm, dead_b);
+        let seen = session.seen_refs.borrow();
+        assert_eq!(seen.len(), 2);
+        assert!(seen.contains(&live_a.0));
+        assert!(seen.contains(&live_b.0));
+        assert!(!seen.contains(&dead_a.0));
+        assert!(!seen.contains(&dead_b.0));
+        assert_eq!(session.seen_refs_prune_threshold.get(), SEEN_REFS_PRUNE_INITIAL);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn clear_ref_userdata_short_circuits_unseen_refs_and_forwards_all_exposed_refs() {
+        let (dir, mut vm) = test_vm();
+        let lib_file = dir.path().join("libdreamluau.so");
+        std::fs::write(&lib_file, b"placeholder").unwrap();
+        let lib = lib_file.canonicalize().unwrap();
+        let log_file = dir.path().join("libdreamluau.so.calls");
+
+        let ty = vm.find_type("/datum").unwrap();
+        let unseen = vm.instantiate(ty).unwrap();
+        let arg_ref = vm.instantiate(ty).unwrap();
+        let classic_ref = vm.instantiate(ty).unwrap();
+        let callback_ref = vm.instantiate(ty).unwrap();
+        let unpacked_ref = vm.instantiate(ty).unwrap();
+        let retained_ref = vm.instantiate(ty).unwrap();
+        let block_turf = *vm.grid.get(&(1, 1, 1)).unwrap();
+
+        // Store callback_ref on an obj var so the worker can fetch it via a "get" callback
+        // without receiving callback_ref as a direct call argument.
+        let holder_ty = vm.find_type("/obj/probe").unwrap();
+        let holder = vm.instantiate(holder_ty).unwrap();
+        vm.set_var(&Value::Ref(holder), "mark", Value::Ref(callback_ref))
+            .unwrap();
+
+        // 1. Before any session is spawned, clear_ref_userdata short-circuits without spawning.
+        assert!(matches!(
+            vm.byond_api_call_in_dir(
+                ExtensionDir::Path(dir.path()),
+                "libdreamluau.so",
+                "byond:clear_ref_userdata",
+                &[Value::Ref(unseen)],
+                Value::Null,
+                true,
+            ),
+            Ok(Some(Value::Null))
+        ));
+        assert!(vm.ext.byond_api.sessions.is_empty());
+
+        // 2. Spawn a counting worker session that logs every received IPC request.
+        let host = worker(
+            dir.path(),
+            &format!(
+                r#"
+while IFS= read -r call; do
+  printf '%s\n' "$call" >> "$1.calls"
+  case "$call" in
+    *'["capabilities",'*)
+      printf '%s\n' '["capabilities",1]'
+      ;;
+    *'"fetch_via_get"'*)
+      printf '%s\n' '["callback","get",[[2,{holder}],"mark"],false]'
+      IFS= read -r _reply
+      printf '%s\n' '["result",[0,0]]'
+      ;;
+    *'"fetch_via_block"'*)
+      printf '%s\n' '["callback","block",[1,1,1,1,1,1,1],false]'
+      IFS= read -r _reply
+      printf '%s\n' '["result",[0,0]]'
+      ;;
+    *'"synth_via_valid"'*)
+      printf '%s\n' '["callback","valid",[[33,{unpacked}]],false]'
+      IFS= read -r _reply
+      printf '%s\n' '["result",[0,0]]'
+      ;;
+    *'"synth_via_retain"'*)
+      printf '%s\n' '["callback","retain",[[33,{retained}]],false]'
+      IFS= read -r _reply
+      printf '%s\n' '["result",[0,0]]'
+      ;;
+    *)
+      printf '%s\n' '["result",[0,0]]'
+      ;;
+  esac
+done
+"#,
+                holder = holder.0,
+                unpacked = unpacked_ref.0,
+                retained = retained_ref.0,
+            ),
+        );
+        let session = vm.extension_session(&lib, &host).unwrap();
+        let ipc_count = || -> usize {
+            std::fs::read_to_string(&log_file)
+                .map(|s| s.lines().count())
+                .unwrap_or(0)
+        };
+
+        // 3. Unseen ref short-circuits with ZERO IPC for both byond: and unprefixed forms.
+        for sym in ["byond:clear_ref_userdata", "clear_ref_userdata"] {
+            assert!(matches!(
+                vm.byond_api_call_in_dir(
+                    ExtensionDir::Path(dir.path()),
+                    "libdreamluau.so",
+                    sym,
+                    &[Value::Ref(unseen)],
+                    Value::Null,
+                    true,
+                ),
+                Ok(Some(Value::Null))
+            ));
+        }
+        assert_eq!(ipc_count(), 0);
+
+        // 4. Ref exposed via direct call arg is tracked, forwarded once, then cleared.
+        vm.byond_api_call_in_dir(
+            ExtensionDir::Path(dir.path()),
+            "libdreamluau.so",
+            "byond:touch",
+            &[Value::Ref(arg_ref)],
+            Value::Null,
+            true,
+        )
+        .unwrap();
+        assert_eq!(ipc_count(), 1);
+        assert!(session.seen_refs.borrow().contains(&arg_ref.0));
+
+        vm.byond_api_call_in_dir(
+            ExtensionDir::Path(dir.path()),
+            "libdreamluau.so",
+            "byond:clear_ref_userdata",
+            &[Value::Ref(arg_ref)],
+            Value::Null,
+            true,
+        )
+        .unwrap();
+        assert_eq!(ipc_count(), 2);
+        assert!(!session.seen_refs.borrow().contains(&arg_ref.0));
+
+        // Second clear_ref_userdata for the same ref short-circuits with zero IPC.
+        vm.byond_api_call_in_dir(
+            ExtensionDir::Path(dir.path()),
+            "libdreamluau.so",
+            "byond:clear_ref_userdata",
+            &[Value::Ref(arg_ref)],
+            Value::Null,
+            true,
+        )
+        .unwrap();
+        assert_eq!(ipc_count(), 2);
+
+        // 5. Unprefixed "clear_ref_userdata" also forwards for seen refs and clears them.
+        vm.byond_api_call_in_dir(
+            ExtensionDir::Path(dir.path()),
+            "libdreamluau.so",
+            "byond:touch",
+            &[Value::Ref(classic_ref)],
+            Value::Null,
+            true,
+        )
+        .unwrap();
+        let before_classic_clear = ipc_count();
+        vm.byond_api_call_in_dir(
+            ExtensionDir::Path(dir.path()),
+            "libdreamluau.so",
+            "clear_ref_userdata",
+            &[Value::Ref(classic_ref)],
+            Value::Null,
+            true,
+        )
+        .unwrap();
+        let after_classic_clear = ipc_count();
+        assert!(after_classic_clear > before_classic_clear);
+        assert!(!session.seen_refs.borrow().contains(&classic_ref.0));
+        vm.byond_api_call_in_dir(
+            ExtensionDir::Path(dir.path()),
+            "libdreamluau.so",
+            "clear_ref_userdata",
+            &[Value::Ref(classic_ref)],
+            Value::Null,
+            true,
+        )
+        .unwrap();
+        assert_eq!(ipc_count(), after_classic_clear);
+
+        // 6. Refs exposed via callbacks ("get" pack, "block", "valid" unpack, "retain")
+        // are all tracked, forwarded once, and short-circuited on subsequent clears.
+        for (trigger, exposed) in [
+            ("byond:fetch_via_get", callback_ref),
+            ("byond:fetch_via_block", block_turf),
+            ("byond:synth_via_valid", unpacked_ref),
+            ("byond:synth_via_retain", retained_ref),
+        ] {
+            assert!(!session.seen_refs.borrow().contains(&exposed.0), "{trigger}");
+            vm.byond_api_call_in_dir(
+                ExtensionDir::Path(dir.path()),
+                "libdreamluau.so",
+                trigger,
+                &[],
+                Value::Null,
+                true,
+            )
+            .unwrap();
+            assert!(session.seen_refs.borrow().contains(&exposed.0), "{trigger}");
+
+            let before = ipc_count();
+            vm.byond_api_call_in_dir(
+                ExtensionDir::Path(dir.path()),
+                "libdreamluau.so",
+                "byond:clear_ref_userdata",
+                &[Value::Ref(exposed)],
+                Value::Null,
+                true,
+            )
+            .unwrap();
+            assert_eq!(ipc_count(), before + 1, "{trigger} first clear must forward");
+            assert!(!session.seen_refs.borrow().contains(&exposed.0), "{trigger}");
+
+            vm.byond_api_call_in_dir(
+                ExtensionDir::Path(dir.path()),
+                "libdreamluau.so",
+                "byond:clear_ref_userdata",
+                &[Value::Ref(exposed)],
+                Value::Null,
+                true,
+            )
+            .unwrap();
+            assert_eq!(ipc_count(), before + 1, "{trigger} second clear must short-circuit");
+        }
     }
 }
