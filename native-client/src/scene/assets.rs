@@ -7,7 +7,7 @@ use parking_lot::{Mutex, RwLock};
 use ring::digest::{SHA256, digest};
 use serde_json::Value;
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io::Read as _;
 use std::num::NonZeroUsize;
@@ -28,6 +28,18 @@ const MAX_CONCURRENT_ASSET_HTTP: usize = 4;
 const MAX_BATCH_DECODE_THREADS: usize = 4;
 /// Bounded queue depth for asynchronous background disk-cache writes (`DiskWriteQueue`).
 const MAX_DISK_WRITE_QUEUE: usize = 256;
+/// Bounded per-path invalidation journal depth before falling back to a full compositor wipe.
+const MAX_INVALIDATION_LOG: usize = 512;
+
+/// Granular asset-invalidation delta consumed by `WgpuCompositor` so single-path
+/// hot reloads or stale-cache refreshes purge ONLY affected sheets instead of wiping
+/// the entire GPU Mega-Atlas.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AssetInvalidationDelta {
+    None,
+    Paths(Vec<String>),
+    Full,
+}
 
 /// Default persistent on-disk cache budget for sprites & fonts (`<cache_dir>/dmrun-assets/`).
 const MAX_ASSET_DISK_CACHE_BYTES: u64 = 512 * 1024 * 1024;
@@ -948,6 +960,9 @@ struct AssetCacheInner {
     rsc_manifest: Option<Arc<RscManifest>>,
     invalidated_manifest_hashes: HashSet<u64>,
     refreshed_stale_paths: HashSet<String>,
+    invalidation_seq: u64,
+    full_invalidation_seq: u64,
+    invalidation_log: VecDeque<(u64, String)>,
     fonts_loaded: HashSet<String>,
     fonts_cached_ver: HashMap<String, (bool, Option<u64>)>,
     fonts_in_flight: HashSet<String>,
@@ -963,6 +978,37 @@ impl AssetCacheInner {
             return None;
         }
         manifest.version_for_hash(ph)
+    }
+
+    fn record_full_invalidation(&mut self, invalidation_gen: &AtomicU64) {
+        self.invalidation_seq = self.invalidation_seq.saturating_add(1);
+        self.full_invalidation_seq = self.invalidation_seq;
+        self.invalidation_log.clear();
+        invalidation_gen.store(self.invalidation_seq, Ordering::Release);
+    }
+
+    fn record_path_invalidations<I, S>(&mut self, invalidation_gen: &AtomicU64, paths: I)
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        let mut added = false;
+        for raw in paths {
+            let path = raw.into();
+            if path.is_empty() {
+                continue;
+            }
+            self.invalidation_seq = self.invalidation_seq.saturating_add(1);
+            self.invalidation_log
+                .push_back((self.invalidation_seq, path));
+            while self.invalidation_log.len() > MAX_INVALIDATION_LOG {
+                self.invalidation_log.pop_front();
+            }
+            added = true;
+        }
+        if added {
+            invalidation_gen.store(self.invalidation_seq, Ordering::Release);
+        }
     }
 
     fn clear_sheets(&mut self) -> Vec<Arc<DecodedSpriteSheet>> {
@@ -1308,6 +1354,9 @@ impl AssetManager {
                 rsc_manifest: None,
                 invalidated_manifest_hashes: HashSet::new(),
                 refreshed_stale_paths: HashSet::new(),
+                invalidation_seq: 0,
+                full_invalidation_seq: 0,
+                invalidation_log: VecDeque::new(),
                 fonts_loaded: HashSet::new(),
                 fonts_cached_ver: HashMap::new(),
                 fonts_in_flight: HashSet::new(),
@@ -1352,7 +1401,7 @@ impl AssetManager {
                 guard.fonts_cached_ver.clear();
                 guard.ready_fonts.clear();
                 self.has_ready_fonts.store(false, Ordering::Release);
-                self.invalidation_generation.fetch_add(1, Ordering::AcqRel);
+                guard.record_full_invalidation(&self.invalidation_generation);
                 self.revision.fetch_add(1, Ordering::Relaxed);
             }
             // Drop stale in-flight & failure backoff markers from previous channels so any
@@ -1543,7 +1592,7 @@ impl AssetManager {
             guard.ready_fonts.clear();
             guard.refreshed_stale_paths.clear();
             self.has_ready_fonts.store(false, Ordering::Release);
-            self.invalidation_generation.fetch_add(1, Ordering::AcqRel);
+            guard.record_full_invalidation(&self.invalidation_generation);
             self.revision.fetch_add(1, Ordering::Relaxed);
             cleared
         };
@@ -1588,7 +1637,7 @@ impl AssetManager {
         let mut dropped_sheets = Vec::new();
         let base = {
             let mut guard = self.inner.write();
-            let mut changed = false;
+            let mut invalidated_sprite_paths = Vec::with_capacity(paths.len());
             for raw in paths {
                 let norm = raw.replace('\\', "/");
                 guard
@@ -1598,37 +1647,39 @@ impl AssetManager {
                 guard.refreshed_stale_paths.remove(&norm);
                 if let Some(s) = guard.pop_sheet(raw) {
                     dropped_sheets.push(s);
-                    changed = true;
-                } else if guard.pop_hit_mask(raw) {
-                    changed = true;
+                } else {
+                    guard.pop_hit_mask(raw);
                 }
                 if let Some(s) = guard.pop_sheet(&norm) {
                     dropped_sheets.push(s);
-                    changed = true;
-                } else if guard.pop_hit_mask(&norm) {
-                    changed = true;
+                } else {
+                    guard.pop_hit_mask(&norm);
                 }
                 guard.in_flight.remove(raw);
                 guard.in_flight.remove(&norm);
-                if guard.failed.remove(raw).is_some() || guard.failed.remove(&norm).is_some() {
-                    changed = true;
-                }
-                if guard.fonts_loaded.remove(raw) || guard.fonts_loaded.remove(&norm) {
-                    changed = true;
-                }
+                guard.failed.remove(raw);
+                guard.failed.remove(&norm);
+                guard.fonts_loaded.remove(raw);
+                guard.fonts_loaded.remove(&norm);
                 guard.fonts_cached_ver.remove(raw);
                 guard.fonts_cached_ver.remove(&norm);
                 guard.fonts_in_flight.remove(raw);
                 guard.fonts_in_flight.remove(&norm);
-                if guard.fonts_failed.remove(raw).is_some()
-                    || guard.fonts_failed.remove(&norm).is_some()
-                {
-                    changed = true;
+                guard.fonts_failed.remove(raw);
+                guard.fonts_failed.remove(&norm);
+                if !raw.is_empty() {
+                    invalidated_sprite_paths.push(raw.clone());
+                }
+                if norm != *raw && !norm.is_empty() {
+                    invalidated_sprite_paths.push(norm);
                 }
             }
-            if changed {
+            if !invalidated_sprite_paths.is_empty() {
                 guard.cache_epoch = guard.cache_epoch.wrapping_add(1);
-                self.invalidation_generation.fetch_add(1, Ordering::AcqRel);
+                guard.record_path_invalidations(
+                    &self.invalidation_generation,
+                    invalidated_sprite_paths,
+                );
                 self.revision.fetch_add(1, Ordering::Relaxed);
             }
             guard.attached_http_base.clone()
@@ -1648,6 +1699,43 @@ impl AssetManager {
     /// rebuild its `resolved_sheets` / `baked_cell_cache` / `Mega-Atlas` entries.
     pub fn invalidation_generation(&self) -> u64 {
         self.invalidation_generation.load(Ordering::Acquire)
+    }
+
+    /// Consume all asset invalidations since `cursor`, returning `Paths(...)` for targeted
+    /// per-path reloads/refreshes and `Full` only on full cache clears or server switches.
+    pub fn take_invalidation_delta(&self, cursor: &mut u64) -> AssetInvalidationDelta {
+        let latest_atomic = self.invalidation_generation.load(Ordering::Acquire);
+        if latest_atomic == *cursor {
+            return AssetInvalidationDelta::None;
+        }
+        let guard = self.inner.read();
+        let latest = guard.invalidation_seq;
+        if latest == *cursor {
+            return AssetInvalidationDelta::None;
+        }
+        let prev = *cursor;
+        *cursor = latest;
+        if guard.full_invalidation_seq > prev {
+            return AssetInvalidationDelta::Full;
+        }
+        let Some(&(first_seq, _)) = guard.invalidation_log.front() else {
+            return AssetInvalidationDelta::Full;
+        };
+        if first_seq > prev.saturating_add(1) {
+            return AssetInvalidationDelta::Full;
+        }
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        for (seq, path) in &guard.invalidation_log {
+            if *seq > prev && seen.insert(path.as_str()) {
+                out.push(path.clone());
+            }
+        }
+        if out.is_empty() {
+            AssetInvalidationDelta::None
+        } else {
+            AssetInvalidationDelta::Paths(out)
+        }
     }
 
     /// Apply a freshly validated `/rsc-manifest` for `base_url`.
@@ -1713,7 +1801,12 @@ impl AssetManager {
 
             if !stale_paths.is_empty() || !stale_fonts.is_empty() {
                 guard.cache_epoch = guard.cache_epoch.wrapping_add(1);
-                self.invalidation_generation.fetch_add(1, Ordering::AcqRel);
+                if !stale_paths.is_empty() {
+                    guard.record_path_invalidations(
+                        &self.invalidation_generation,
+                        stale_paths.iter().cloned(),
+                    );
+                }
                 self.revision.fetch_add(1, Ordering::Relaxed);
             }
         }
@@ -1755,7 +1848,10 @@ impl AssetManager {
             let Some((sheet, meta, _)) = guard.sheets.peek(path) else {
                 return false;
             };
+            let manifest_verified =
+                meta.cached_ver.is_some() && guard.expected_ver_for(path) == meta.cached_ver;
             if !meta.loaded_from_disk
+                || manifest_verified
                 || sheet.meta.states.is_empty()
                 || guard.refreshed_stale_paths.contains(path)
             {
@@ -1766,7 +1862,10 @@ impl AssetManager {
         let (dropped, base) = {
             let mut guard = self.inner.write();
             let should_refresh = guard.sheets.peek(path).is_some_and(|(sheet, meta, _)| {
+                let manifest_verified =
+                    meta.cached_ver.is_some() && guard.expected_ver_for(path) == meta.cached_ver;
                 meta.loaded_from_disk
+                    && !manifest_verified
                     && !sheet.meta.states.is_empty()
                     && !guard.refreshed_stale_paths.contains(path)
             });
@@ -1778,7 +1877,7 @@ impl AssetManager {
             guard.failed.remove(path);
             guard.in_flight.insert(path.to_string());
             guard.cache_epoch = guard.cache_epoch.wrapping_add(1);
-            self.invalidation_generation.fetch_add(1, Ordering::AcqRel);
+            guard.record_path_invalidations(&self.invalidation_generation, [path.to_string()]);
             self.revision.fetch_add(1, Ordering::Relaxed);
             (dropped, guard.attached_http_base.clone())
         };
@@ -3294,8 +3393,59 @@ fn stale_disk_dmi_self_heals_via_manifest_and_missing_state_refresh() {
     };
     assert!(refreshed.meta.states.contains_key("stamp-ntc"));
     assert_eq!(http_hits.load(Ordering::SeqCst), 2);
+
+    // Case 3: A disk-cached DMI already verified against `/rsc-manifest` must NEVER trigger
+    // `maybe_refresh_missing_state()` for a game-side missing `icon_state` (no HTTP re-fetch,
+    // no eviction, and no invalidation delta).
+    let cache_dir3 = tests::unique_temp_dir("self_heal_manifest_verified");
+    let seed_dc3 = DiskCache::new(cache_dir3.clone(), 8 * 1024 * 1024);
+    seed_dc3.put_with_version(&ep.http_base, "rsc", path, false, Some(200), &new_dmi);
+
+    let mgr3 = AssetManager::with_disk_cache_dir(32, Some(cache_dir3.clone()), 8 * 1024 * 1024);
+    mgr3.attach_endpoint(rt.handle(), ep.clone());
+    let manifest3 = Arc::new(RscManifest::from_entries(&[(path, 200)]));
+    assert_eq!(mgr3.apply_rsc_manifest(&ep.http_base, manifest3), 0);
+    let _ = mgr3.get_or_request(path);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        if mgr3.get_or_request(path).is_some() {
+            break;
+        }
+        assert!(Instant::now() < deadline, "timed out loading verified v200 disk DMI");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let mut cursor3 = mgr3.invalidation_generation();
+    assert!(
+        !mgr3.maybe_refresh_missing_state(path, "nonexistent-game-state"),
+        "manifest-verified disk DMI must not re-fetch or invalidate on missing icon_state"
+    );
+    assert_eq!(
+        mgr3.take_invalidation_delta(&mut cursor3),
+        AssetInvalidationDelta::None
+    );
+    assert_eq!(http_hits.load(Ordering::SeqCst), 2);
+
+    // Case 4: Granular per-path invalidation emits `Paths(...)` (not `Full`), while `clear()`
+    // emits `Full`.
+    let mut cursor4 = mgr3.invalidation_generation();
+    mgr3.invalidate_paths(&[path.to_string()]);
+    assert_eq!(
+        mgr3.take_invalidation_delta(&mut cursor4),
+        AssetInvalidationDelta::Paths(vec![path.to_string()])
+    );
+    assert_eq!(
+        mgr3.take_invalidation_delta(&mut cursor4),
+        AssetInvalidationDelta::None
+    );
+    mgr3.clear();
+    assert_eq!(
+        mgr3.take_invalidation_delta(&mut cursor4),
+        AssetInvalidationDelta::Full
+    );
+
     let _ = fs::remove_dir_all(cache_dir1);
     let _ = fs::remove_dir_all(cache_dir2);
+    let _ = fs::remove_dir_all(cache_dir3);
 }
 
 #[test]

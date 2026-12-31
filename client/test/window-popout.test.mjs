@@ -2349,3 +2349,151 @@ test('multi-popout prewarm vs live acquire URLs, concurrent standalone windows, 
   assert.equal(shell.shown(blockedWin), true, 'failed standalone browse() falls back cleanly to visible in-page window');
   assert.match(blockedWin.frame.srcdoc, /Fallback in-page/);
 });
+
+test('WindowOutputReplayBuffer preserves static_data + i18n across periodic partial TGUI updates (Techweb BSOD regression)', () => {
+  const buf = new WindowOutputReplayBuffer();
+  const enc = (obj) => encodeURIComponent(JSON.stringify(obj));
+
+  // Initial send_full_update() with static_data (id_cache) + static i18n overlay.
+  buf.record({
+    func: 'update',
+    text: enc({
+      type: 'update',
+      payload: {
+        config: { interface: { name: 'Techweb' }, status: 2 },
+        data: { stored_research: true, points: { General: 100 } },
+        static_data: { id_cache: ['design_a', 'node_1'], node_cache: {}, design_cache: {} },
+        i18n: { 'Basic Tech': '基础科技' },
+      },
+    }),
+  });
+  // Periodic 1 Hz send_update() omits static_data and only carries dynamic data.
+  buf.record({
+    func: 'update',
+    text: enc({
+      type: 'update',
+      payload: {
+        config: { interface: { name: 'Techweb' }, status: 2 },
+        data: { stored_research: true, points: { General: 250 } },
+        i18n: { 'Research Console': '科研控制台' },
+      },
+    }),
+  });
+  // Second 1 Hz partial update replaces the first partial update, still preserving static_data!
+  buf.record({
+    func: 'update',
+    text: enc({
+      type: 'update',
+      payload: {
+        config: { interface: { name: 'Techweb' }, status: 2 },
+        data: { stored_research: true, points: { General: 400 } },
+      },
+    }),
+  });
+  // Status-only update (e.g. UI_DISABLED with no data/static_data) preserves both earlier updates!
+  buf.record({
+    func: 'update',
+    text: enc({
+      type: 'update',
+      payload: {
+        config: { interface: { name: 'Techweb' }, status: 0 },
+      },
+    }),
+  });
+
+  const snap = buf.snapshot().map((m) => JSON.parse(decodeURIComponent(m.text)));
+  assert.equal(snap.length, 3, 'replay snapshot must retain full static_data update + latest data update + latest config-only update');
+  assert.deepEqual(snap[0].payload.static_data.id_cache, ['design_a', 'node_1']);
+  assert.equal(snap[0].payload.i18n['Basic Tech'], '基础科技');
+  assert.equal(snap[1].payload.data.points.General, 400);
+  assert.equal(snap[2].payload.config.status, 0);
+
+  // A new full update (e.g. switching modular computer app) supersedes previous static + partial + config updates.
+  buf.record({
+    func: 'update',
+    text: enc({
+      type: 'update',
+      payload: {
+        config: { interface: { name: 'NtosMain' }, status: 2 },
+        data: { programs: [] },
+        static_data: { show_imprint: true },
+      },
+    }),
+  });
+  const snapAfterSwitch = buf.snapshot().map((m) => JSON.parse(decodeURIComponent(m.text)));
+  assert.equal(snapAfterSwitch.length, 1);
+  assert.equal(snapAfterSwitch[0].payload.config.interface.name, 'NtosMain');
+  assert.equal(snapAfterSwitch[0].payload.static_data.show_imprint, true);
+});
+
+test('standalone TGUI BSOD winset(titlebar=true) reveals popout titlebar + close button and closing tears down BSOD cleanly', (t) => {
+  const { window, shell, sent } = installNativeShellDom(t);
+  shell.handleHostMessage({ t: 'window_state', maximized: false, fullscreen: false, frameless: true, platform: 'windows' });
+  shell.handleHostMessage({ t: 'native_settings_state', standaloneGameWindows: true });
+
+  const popups = [];
+  window.open = () => {
+    const mock = createMockPopupDom(window, 640, 735);
+    popups.push(mock);
+    return mock.popWin;
+  };
+
+  // 1. Open pooled TGUI window frameless in standalone native popout mode.
+  shell.handleHostMessage({
+    t: 'browse',
+    options: 'window=tgui-window-1;file=tgui-window-1.html;can_minimize=0;auto_format=0;titlebar=0;can_resize=0;size=640x735',
+    html: '<html><body><div id="FatalError">BSOD</div></body></html>',
+  });
+  shell.handleHostMessage({ t: 'winset', control: 'tgui-window-1', params: 'on-close="uiclose tgui-window-1"' });
+  shell.handleHostMessage({ t: 'winset', control: 'tgui-window-1', params: 'is-visible=true' });
+
+  const w = shell.windows.get('tgui-window-1');
+  assert.ok(w && w.popout && w.popout.isNativeManaged);
+  assert.equal(popups.length, 1);
+  const pop = popups[0];
+  assert.equal(pop.popWin.document.documentElement.dataset.frameless, '1', 'normal TGUI starts frameless');
+
+  // 2. Simulate TGUI fatal error BSOD: sends fatal log topic + 1000ms winset({ titlebar: true, is-visible: true, can-resize: true }).
+  const boundsActionsBefore = sent.filter((m) => m.t === 'native_action' && m.action === 'popout_window_bounds').length;
+  pop.emitFromFrame({
+    dmrunCall: 'byond://?type=log&fatal=1&message=TypeError&tgui=1&window_id=tgui-window-1',
+    generation: 2,
+  });
+  assert.equal(w.fatallyErrored, true);
+  pop.emitFromFrame({
+    dmrunCall: 'byond://winset?id=tgui-window-1&titlebar=true&is-visible=true&can-resize=true',
+    generation: 2,
+  });
+
+  // Standalone popout MUST exit frameless mode so the draggable header bar & [×] close button appear!
+  assert.equal(pop.popWin.document.documentElement.dataset.frameless, '0', 'BSOD titlebar=true must reveal standalone popout titlebar');
+  const closeBtn = pop.popWin.document.querySelector('.dmrun-popout-close');
+  assert.ok(closeBtn && !closeBtn.hidden, 'BSOD popout [×] close button must be visible');
+  const boundsAfterFirst = sent.filter((m) => m.t === 'native_action' && m.action === 'popout_window_bounds');
+  assert.equal(boundsAfterFirst.length, boundsActionsBefore + 1, 'exiting frameless adjusts OS height for header bar');
+
+  // Subsequent 1000ms setFatalErrorGeometry ticks must be idempotent (not spam popout_window_bounds).
+  pop.emitFromFrame({
+    dmrunCall: 'byond://winset?id=tgui-window-1&titlebar=true&is-visible=true&can-resize=true',
+    generation: 2,
+  });
+  assert.equal(
+    sent.filter((m) => m.t === 'native_action' && m.action === 'popout_window_bounds').length,
+    boundsAfterFirst.length,
+    'repeated titlebar=true ticks must not repeatedly resize window',
+  );
+
+  // 3. Click the revealed [×] close button on the BSOD popout!
+  sent.length = 0;
+  const oldFrame = pop.popWin.document.getElementById('dmrun-popout-frame');
+  closeBtn.click();
+
+  // Must tear down the BSOD iframe (replacing it with blank frame so 1000ms setInterval stops),
+  // send close topic + uiclose command, and remove the fatally errored window from shell.windows!
+  const replacedFrame = pop.popWin.document.getElementById('dmrun-popout-frame');
+  assert.notEqual(replacedFrame, oldFrame, 'closing BSOD popout must tear down the crashed iframe immediately');
+  assert.equal(replacedFrame.hasAttribute('srcdoc'), false, 'replacement slot frame must be blank');
+  assert.equal(shell.windows.has('tgui-window-1'), false, 'fatally errored BSOD window must be destroyed rather than kept hidden');
+  assert.ok(sent.some((m) => m.t === 'command' && m.text === 'uiclose tgui-window-1'));
+  assert.ok(sent.some((m) => m.t === 'topic' && m.href === '?tgui=1&window_id=tgui-window-1&type=close'));
+});

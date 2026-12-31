@@ -134,6 +134,7 @@ pub(crate) enum WaylandCompositorCmd {
     SetViewportConfig(ViewportConfig),
     SetMapFormat(Option<i32>),
     InvalidateAssets,
+    InvalidateAssetPaths(Vec<String>),
     SetView {
         view_rev: u64,
         view: Option<Arc<DecodedView>>,
@@ -475,6 +476,10 @@ fn wayland_render_thread_main(
                 }
                 WaylandCompositorCmd::InvalidateAssets => {
                     compositor.invalidate_assets();
+                    surface_dirty = true;
+                }
+                WaylandCompositorCmd::InvalidateAssetPaths(paths) => {
+                    compositor.invalidate_asset_paths(&paths);
                     surface_dirty = true;
                 }
                 WaylandCompositorCmd::SetView {

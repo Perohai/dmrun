@@ -1113,7 +1113,7 @@ impl DmrunApp {
                         } else if !app.pending_invalidate_paths.is_empty() {
                             let paths = std::mem::take(&mut app.pending_invalidate_paths);
                             app.assets.invalidate_paths(&paths);
-                            cmds.push(WaylandCompositorCmd::InvalidateAssets);
+                            cmds.push(WaylandCompositorCmd::InvalidateAssetPaths(paths));
                         }
                         if app.submaps_dirty {
                             app.submaps_dirty = false;

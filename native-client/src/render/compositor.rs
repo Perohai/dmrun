@@ -1871,7 +1871,83 @@ impl WgpuCompositor {
         self.mp_scratch.render_graph_telemetry_enabled = enabled;
     }
 
-    /// Clear cached GPU icon/filter textures (called on `ServerPacket::ReloadAssets`).
+    /// Selectively invalidate ONLY specific asset paths (for per-path `ReloadAssets`,
+    /// `/rsc-manifest` updates, or legacy missing-state self-heal) without wiping unrelated
+    /// resident sprite sheets from the GPU Mega-Atlas!
+    pub fn invalidate_asset_paths(&mut self, paths: &[String]) {
+        if paths.is_empty() {
+            return;
+        }
+        let mut target_paths: std::collections::HashSet<String> =
+            std::collections::HashSet::with_capacity(paths.len());
+        for raw in paths {
+            if raw.is_empty() {
+                continue;
+            }
+            target_paths.insert(raw.clone());
+            let norm = raw.replace('\\', "/");
+            if norm != *raw {
+                target_paths.insert(norm);
+            }
+        }
+        if target_paths.is_empty() {
+            return;
+        }
+
+        self.mega_atlas.invalidate_paths(paths);
+
+        let mut purged_sheet_indices: std::collections::HashSet<usize> =
+            std::collections::HashSet::new();
+        let mut purged_sheet_serials: std::collections::HashSet<u64> =
+            std::collections::HashSet::new();
+        for path in &target_paths {
+            if let Some(sheet_idx) = self.icon_to_sheet.remove(path) {
+                purged_sheet_indices.insert(sheet_idx);
+                if let Some(entry) = self.resolved_sheets.get_mut(sheet_idx) {
+                    purged_sheet_serials.insert(entry.serial);
+                    // Bump the slot's serial immediately so any `CachedBakedSprite` referencing
+                    // this sheet in `static_atom_cache` is invalidated in O(1) without clearing
+                    // unrelated cached bakes!
+                    entry.serial = self.next_sheet_serial;
+                    self.next_sheet_serial = self.next_sheet_serial.wrapping_add(1).max(1);
+                }
+                self.free_sheet_slots.push(sheet_idx);
+            }
+        }
+
+        if !purged_sheet_serials.is_empty() {
+            self.baked_cell_cache
+                .retain(|(serial, _, _), _| !purged_sheet_serials.contains(serial));
+        }
+        if !purged_sheet_indices.is_empty() {
+            self.mp_scratch
+                .sliced_cell_cache
+                .retain(|(sheet_idx, _), _| !purged_sheet_indices.contains(sheet_idx));
+        }
+
+        let mut purged_filter_icon = false;
+        for path in &target_paths {
+            if let Some(idx) = self.filter_icon_map.remove(path) {
+                if let Some(entry) = self.filter_icon_textures.get_mut(idx) {
+                    entry.last_used_frame = 0;
+                }
+                purged_filter_icon = true;
+            }
+        }
+        if purged_filter_icon {
+            self.cached_post_bgs.clear();
+            self.cached_post_linear_bgs.clear();
+        }
+
+        // Trigger a lightweight `rebuild_prepared_static` pass: 99%+ of unaffected atoms hit
+        // their valid `cached_bake` in O(1) with zero GPU re-uploads, while affected ops
+        // (including previously skipped `Empty` ops) re-resolve cleanly.
+        self.prepared_static_dirty = true;
+        self.last_frame_sig = None;
+        self.last_dynamic_anim_hash = None;
+    }
+
+    /// Clear cached GPU icon/filter textures (called on full `ReloadAssets` / cache clear).
     pub fn invalidate_assets(&mut self) {
         self.mega_atlas.invalidate_all();
         let _ = self.mega_atlas.take_evicted_layers();
@@ -2633,16 +2709,22 @@ impl WgpuCompositor {
         }
 
         // 3. Maintain pre-resolved static sprite table:
-        //    - Full rebuild only when `prepared_static_dirty` (new 20 Hz view / flick / full clear).
+        //    - Always touch active & previous-frame atlas layers (even on `need_rebuild_ops`)
+        //      so movement / tram arrivals never LRU-evict live animated/sliced/HUD layers!
+        //    - Apply granular per-path asset invalidations without wiping unrelated Mega-Atlas
+        //      sheets; only full cache clears / server switches invoke `invalidate_assets()`.
+        //    - Full rebuild only when `prepared_static_dirty` (new 20 Hz view / flick / clear).
         //    - Selective per-layer eviction when Mega-Atlas evicted specific layer(s).
         //    - Incremental O(unresolved) resolution when `assets_rev` bumped during streaming HTTP downloads!
-        if !need_rebuild_ops {
-            self.touch_active_atlas_layers();
-        }
-        let assets_inv_gen = assets.invalidation_generation();
-        if assets_inv_gen != self.last_assets_invalidation_gen {
-            self.last_assets_invalidation_gen = assets_inv_gen;
-            self.invalidate_assets();
+        self.touch_active_atlas_layers();
+        match assets.take_invalidation_delta(&mut self.last_assets_invalidation_gen) {
+            crate::scene::AssetInvalidationDelta::None => {}
+            crate::scene::AssetInvalidationDelta::Paths(paths) => {
+                self.invalidate_asset_paths(&paths);
+            }
+            crate::scene::AssetInvalidationDelta::Full => {
+                self.invalidate_assets();
+            }
         }
         let assets_rev = assets.revision();
         let atlas_evictions_before = self.mega_atlas.evictions();
@@ -5356,7 +5438,9 @@ impl WgpuCompositor {
             checked_sheets.clear();
             checked_sheets.resize(self.resolved_sheets.len(), false);
             need_resolve_ops.clear();
-            let mut touched_layers_mask: u64 = 0;
+            // Seed with the previous frame's active layers so dynamic overlays, animated sliced
+            // cells, and HUD sheets stay protected during Pass 1 sheet uploads.
+            let mut touched_layers_mask: u64 = self.last_frame_used_layers_mask;
             let mut any_unbaked_sliced = false;
 
             for i in 0..ops_len {
@@ -13616,6 +13700,85 @@ mod tests {
         let (w2, _, rgba2) =
             render_and_readback_rgba(&gpu, &mut comp, &view, 1, &mut cam, &assets, &settings, 16.0, 0.2);
         assert_tile_rect_rgba(&rgba2, w2, 32, 32, 32, 32, cyan, "Post-reload tile must show new cyan pixels");
+    }
+
+    #[test]
+    fn selective_path_invalidation_preserves_cpu_evicted_wall_and_hud_in_mega_atlas() {
+        let Ok(gpu) = crate::render::GpuContext::initialize_headless() else {
+            return;
+        };
+        let mut comp = WgpuCompositor::new(&gpu.device, &gpu.queue, 96, 96);
+        let assets = AssetManager::with_disk_cache_dir(64, None, 0);
+        let wall_red = [210u8, 40u8, 40u8, 255];
+        let prop_green = [30u8, 210u8, 60u8, 255];
+        let prop_blue = [40u8, 90u8, 230u8, 255];
+
+        assets.insert_sheet(make_solid_sheet("icons/turf/wall.dmi", 32, 32, wall_red));
+        assets.insert_sheet(make_solid_sheet("icons/obj/prop.dmi", 32, 32, prop_green));
+
+        let mut cam = CameraFollow::new(false);
+        let mut settings = RenderSettings::default();
+        settings.preset = GraphicsPreset::Ultra;
+        settings.fog_of_war = false;
+        settings.smooth_camera = false;
+        let view = make_3x3_view(vec![
+            make_tile_atom(1, 0, 1, "icons/turf/wall.dmi", None),
+            make_tile_atom(2, 1, 1, "icons/obj/prop.dmi", None),
+        ]);
+
+        // Frame 1: both wall (tile 0,1) and prop (tile 1,1) upload into GPU Mega-Atlas.
+        let (w, _, rgba1) =
+            render_and_readback_rgba(&gpu, &mut comp, &view, 1, &mut cam, &assets, &settings, 0.0, 0.0);
+        assert_tile_rect_rgba(&rgba1, w, 0, 32, 32, 32, wall_red, "Initial wall tile");
+        assert_tile_rect_rgba(&rgba1, w, 32, 32, 32, 32, prop_green, "Initial prop tile");
+
+        // Evict `icons/turf/wall.dmi` from CPU RAM `AssetManager` (simulating 128 MiB CPU LRU
+        // eviction after minutes of gameplay) while it remains resident in GPU Mega-Atlas!
+        for i in 0..16 {
+            assets.insert_sheet(make_solid_sheet(
+                &format!("icons/filler_{i}.dmi"),
+                384,
+                384,
+                [10, 10, 10, 255],
+            ));
+        }
+        assets.set_ram_budget_bytes(4 * 1024 * 1024);
+
+        // Now invalidate ONLY `icons/obj/prop.dmi` and re-insert updated pixels for it.
+        assets.invalidate_paths(&["icons/obj/prop.dmi".to_string()]);
+        assets.insert_sheet(make_solid_sheet("icons/obj/prop.dmi", 32, 32, prop_blue));
+
+        let evictions_before = comp.mega_atlas.evictions();
+        let (w2, _, rgba2) =
+            render_and_readback_rgba(&gpu, &mut comp, &view, 2, &mut cam, &assets, &settings, 16.0, 0.2);
+
+        // The CPU-evicted wall MUST stay solid red (ZERO black flash / zero atlas wipe!),
+        // while the invalidated prop updates cleanly to blue.
+        assert_eq!(
+            comp.mega_atlas.evictions(),
+            evictions_before,
+            "selective per-path invalidation must not wipe Mega-Atlas"
+        );
+        assert_tile_rect_rgba(
+            &rgba2,
+            w2,
+            0,
+            32,
+            32,
+            32,
+            wall_red,
+            "CPU-evicted wall must remain resident in GPU Mega-Atlas without black flicker",
+        );
+        assert_tile_rect_rgba(
+            &rgba2,
+            w2,
+            32,
+            32,
+            32,
+            32,
+            prop_blue,
+            "Selectively invalidated prop must re-upload fresh blue pixels",
+        );
     }
 
     #[test]

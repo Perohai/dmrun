@@ -334,6 +334,35 @@ impl ShelfAtlasAllocator {
         self.pages.get(layer as usize).map_or(0, |p| p.generation)
     }
 
+    /// Remove `path` and any sliced sub-cell keys (`"{path}#cell:*"`) from the atlas lookup
+    /// table without clearing or evicting any other sheets resident on the same layers.
+    pub fn remove_path_entries(&mut self, path: &str) -> usize {
+        if path.is_empty() || path == FALLBACK_KEY {
+            return 0;
+        }
+        let matches_path = |key: &str| -> bool {
+            key == path
+                || key
+                    .strip_prefix(path)
+                    .is_some_and(|rest| rest.starts_with("#cell:"))
+        };
+        let mut removed = 0usize;
+        self.entries.retain(|k, _| {
+            if matches_path(k) {
+                removed += 1;
+                false
+            } else {
+                true
+            }
+        });
+        if removed > 0 {
+            for page in &mut self.pages {
+                page.keys.retain(|k| !matches_path(k));
+            }
+        }
+        removed
+    }
+
     /// Clear all uploaded entries except the reserved layer-0 fallback placeholder tile so
     /// hot-reloaded assets re-upload fresh pixels without recreating the GPU texture array.
     pub fn clear_non_fallback(&mut self) {
@@ -836,6 +865,26 @@ impl GpuMegaAtlas {
     #[inline]
     pub fn peek_evicted_layers(&self) -> (bool, u64) {
         (self.evicted_all_layers, self.evicted_layers_mask)
+    }
+
+    /// Selectively remove specific asset paths (and any sliced `#cell:` subrects) so only those
+    /// assets re-upload on demand while all unrelated sheets remain resident in GPU VRAM.
+    pub fn invalidate_paths(&mut self, paths: &[String]) -> usize {
+        let mut removed = 0usize;
+        for raw in paths {
+            if raw.is_empty() {
+                continue;
+            }
+            removed += self.allocator.remove_path_entries(raw);
+            let norm = raw.replace('\\', "/");
+            if norm != *raw {
+                removed += self.allocator.remove_path_entries(&norm);
+            }
+        }
+        if removed > 0 {
+            self.revision = self.revision.wrapping_add(1);
+        }
+        removed
     }
 
     /// Invalidate all uploaded sprite & maptext entries while preserving the layer-0 fallback tile.
@@ -1446,5 +1495,44 @@ mod tests {
             0,
             "ephemeral page recycle must not evict durable sheets"
         );
+    }
+
+    #[test]
+    fn remove_path_entries_purges_only_target_and_its_sliced_cells() {
+        let mut alloc = ShelfAtlasAllocator::new(256, 4);
+        alloc.pin_layer(0, true);
+        let fb = alloc.allocate(FALLBACK_KEY, 2, 2, 0).expect("fallback");
+        let wall = alloc
+            .allocate("icons/turf/walls/wall.dmi", 64, 64, 1)
+            .expect("wall");
+        let hud = alloc
+            .allocate("icons/hud/screen_midnight.dmi", 64, 64, 1)
+            .expect("hud");
+        let _cell0 = alloc
+            .allocate("icons/obj/target.dmi#cell:0", 32, 32, 1)
+            .expect("target cell 0");
+        let _cell1 = alloc
+            .allocate("icons/obj/target.dmi#cell:17", 32, 32, 1)
+            .expect("target cell 17");
+        let _target = alloc
+            .allocate("icons/obj/target.dmi", 32, 32, 1)
+            .expect("target");
+        let sibling = alloc
+            .allocate("icons/obj/target.dmi_other", 32, 32, 1)
+            .expect("sibling prefix");
+
+        let evictions_before = alloc.evictions();
+        let wall_gen_before = alloc.layer_generation(wall.region.layer);
+        let removed = alloc.remove_path_entries("icons/obj/target.dmi");
+        assert_eq!(removed, 3, "must remove target sheet and both #cell:* entries");
+        assert_eq!(alloc.evictions(), evictions_before);
+        assert_eq!(alloc.layer_generation(wall.region.layer), wall_gen_before);
+        assert!(alloc.peek("icons/obj/target.dmi").is_none());
+        assert!(alloc.peek("icons/obj/target.dmi#cell:0").is_none());
+        assert!(alloc.peek("icons/obj/target.dmi#cell:17").is_none());
+        assert_eq!(alloc.peek("icons/turf/walls/wall.dmi"), Some(wall.region));
+        assert_eq!(alloc.peek("icons/hud/screen_midnight.dmi"), Some(hud.region));
+        assert_eq!(alloc.peek("icons/obj/target.dmi_other"), Some(sibling.region));
+        assert_eq!(alloc.peek(FALLBACK_KEY), Some(fb.region));
     }
 }

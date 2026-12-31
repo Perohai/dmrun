@@ -6267,7 +6267,10 @@ impl DmrunApp {
                             || reason == "Write error on ping"
                             || reason == "Server closed connection"
                             || reason.starts_with("WebSocket connect")
-                            || reason.starts_with("WebSocket handshake timed out"))
+                            || reason.starts_with("WebSocket handshake timed out")
+                            || reason.starts_with("Binary view state desync")
+                            || reason.starts_with("Deflated DMRB decode error")
+                            || reason.starts_with("View state desync"))
                     {
                         let jitter = self.start_instant.elapsed().subsec_nanos() as u64 % 650;
                         self.retry_at = Some(
@@ -6897,7 +6900,7 @@ impl DmrunApp {
         } else if !self.pending_invalidate_paths.is_empty() {
             let paths = std::mem::take(&mut self.pending_invalidate_paths);
             self.assets.invalidate_paths(&paths);
-            compositor.invalidate_assets();
+            compositor.invalidate_asset_paths(&paths);
         }
         if self.submaps_dirty {
             self.submaps_dirty = false;

@@ -17,8 +17,8 @@ pub use animate_state::{
     sampled_color_to_wire,
 };
 pub use assets::{
-    AssetManager, DecodedSpriteSheet, HitTestSheet, HitTestSpriteSheet, RscManifest, SpriteHitMask,
-    rsc_manifest_path_hash,
+    AssetInvalidationDelta, AssetManager, DecodedSpriteSheet, HitTestSheet, HitTestSpriteSheet,
+    RscManifest, SpriteHitMask, rsc_manifest_path_hash,
 };
 pub use camera::{
     CameraFollow, FOG_POLAR_BINS, FOG_POLAR_H, FOG_POLAR_W, FogGrid, HitResult, StepGlide,

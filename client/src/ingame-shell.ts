@@ -68,6 +68,7 @@ export interface GameWindow extends Win {
   canResize?: boolean;
   disabled?: boolean;
   providesInput?: boolean;
+  fatallyErrored?: boolean;
 }
 
 type FrameOutput = { func: string; text: string; single?: true };
@@ -858,17 +859,17 @@ export abstract class InGameShellController {
     const wasShown = existing ? this.shown(existing) : false;
     const w = existing ?? this.createWindow(id, p.title || id, !frameless && !utility, props, tgui, false);
     w.utility = utility;
+    w.fatallyErrored = false;
     if (p.focus !== undefined) w.wantFocus = !w.utility && skinFlag(p.focus, false);
-    if (tgui && !w.selfManaged) {
-      this.floating.restore(id);
-      w.box.querySelector('.win-bar')?.remove();
-      w.box.classList.remove('framed');
-      w.minimizeButton = undefined;
-      w.closeButton = undefined;
-      w.popOutButton = undefined;
-      w.selfManaged = true;
-      w.frame.allow = 'focus-without-user-activation *';
-      this.registerWindow(w, props);
+    if (tgui) {
+      if (!w.selfManaged) {
+        this.floating.restore(id);
+        w.selfManaged = true;
+        w.frame.allow = 'focus-without-user-activation *';
+      }
+      if (!utility) {
+        this.setWindowTitlebar(w, !frameless, props);
+      }
     }
     if (tgui || frameless || !visible || utility) w.keep = true;
     if (w.browseSize !== size) {
@@ -1063,7 +1064,8 @@ export abstract class InGameShellController {
     const pref = this.floating.getPreferredBounds(w.id);
     const contentW = pref ? Math.max(1, Math.round(pref.width - (w.chrome?.width ?? 0))) : undefined;
     const contentH = pref ? Math.max(1, Math.round(pref.height - (w.chrome?.height ?? 0))) : undefined;
-    const headerH = w.selfManaged ? 0 : POPOUT_HEADER_HEIGHT;
+    const frameless = !!w.selfManaged && !w.box.classList.contains('framed');
+    const headerH = frameless ? 0 : POPOUT_HEADER_HEIGHT;
     const cascadeIndex = this.standaloneWindowCascadeIndex(w);
     const geom = computeStandalonePopOutGeometry(
       this.win,
@@ -1075,6 +1077,7 @@ export abstract class InGameShellController {
     w.popoutHiddenAt = undefined;
     const st = this.frameOutput.get(w.popout.frame);
     if (st) st.popoutVisibleSeen = true;
+    w.popout.setFrameless(frameless);
     w.popout.setVisible(true, {
       width: geom.width,
       height: Math.max(1, geom.height - headerH),
@@ -1185,6 +1188,9 @@ export abstract class InGameShellController {
     if (p.tgui === '1' && p.type === 'close') {
       const st = this.activeFrameState(w);
       if (st) st.popoutVisibleSeen = true;
+    } else if (p.tgui === '1' && p.type === 'log' && (p.fatal === '1' || p.fatal === 'true')) {
+      w.fatallyErrored = true;
+      if (this.floating.activeId === w.id) this.updateFramelessActions(w.id);
     }
   }
 
@@ -1254,7 +1260,7 @@ export abstract class InGameShellController {
       ? this.nativePopoutPool.acquire({
           ...baseOptions,
           bridge: nativeBridge,
-          frameless: !!w.selfManaged,
+          frameless: !!w.selfManaged && !w.box.classList.contains('framed'),
           cascadeIndex: this.standaloneWindowCascadeIndex(w),
           initialVisible: true,
           canClose: w.canClose,
@@ -1429,11 +1435,16 @@ export abstract class InGameShellController {
 
   private handlePopOutUserClosed(w: GameWindow, popoutFrame: HTMLIFrameElement): void {
     if (this.windows.get(w.id) !== w) return;
+    // Fatally errored (BSOD) TGUI windows run a 1000ms `setFatalErrorGeometry` interval
+    // that keeps issuing `winset(titlebar=true; is-visible=true)`. They must NEVER be kept
+    // alive hidden in the popout pool — tear down the document immediately so closing `[×]`
+    // cleanly dismisses the error window and stops the timer.
+    const fatalOrFramedTgui = !!w.fatallyErrored || (!!w.selfManaged && w.box.classList.contains('framed'));
     // In native standalone mode, keep reusable TGUI (`selfManaged`) windows attached
     // to their hidden OS slot (LRU-capped at MAX_HIDDEN_KEPT_POPOUTS) so subsequent
     // opens avoid reloading TGUI assets. Generic frameless browse() windows release
     // their OS slot back to the pool immediately.
-    if (w.popout && !w.popout.closed && w.popout.isNativeManaged && this.useStandaloneGameWindows() && w.selfManaged) {
+    if (!fatalOrFramedTgui && w.popout && !w.popout.closed && w.popout.isNativeManaged && this.useStandaloneGameWindows() && w.selfManaged) {
       const prevState = this.frameOutput.get(popoutFrame);
       this.panelKeys.release(prevState);
       this.releaseFrameWalk(popoutFrame);
@@ -1478,7 +1489,7 @@ export abstract class InGameShellController {
       oldPopout.closeFromHost();
     }
 
-    if (w.selfManaged || w.keep) {
+    if (!fatalOrFramedTgui && (w.selfManaged || w.keep)) {
       if (w.onClose) this.send({ t: 'command', text: w.onClose });
       if (w.id.startsWith('tgui-window-') || w.replayBuffer?.isTgui) {
         this.send({
@@ -1497,6 +1508,13 @@ export abstract class InGameShellController {
       }
       this.winset(w.id, { 'is-visible': 'false' }, true);
     } else {
+      if (w.id.startsWith('tgui-window-') || w.replayBuffer?.isTgui) {
+        this.send({
+          t: 'topic',
+          href: `?tgui=1&window_id=${encodeURIComponent(w.id)}&type=close`,
+          ...(this.host.native && { window: w.id }),
+        });
+      }
       this.closeWindow(w.id, true);
     }
     this.updateCenterWindowsButton();
@@ -1578,6 +1596,7 @@ export abstract class InGameShellController {
   protected setWindowHtml(w: GameWindow, html: string): void {
     if (this.activeIframeDrag?.windowId === w.id) this.activeIframeDrag.stop(false);
     w.lastHtml = html;
+    w.fatallyErrored = false;
     w.replayBuffer?.clear();
     const ext = !w.selfManaged && !w.docked && !w.overlay
       ? extractExternalIframe(html, this.win.location?.protocol === 'https:')
@@ -1614,7 +1633,7 @@ export abstract class InGameShellController {
         geometrySequence: 0,
         geometryRevision: 0,
       };
-      w.popout.setFrameless(!!w.selfManaged);
+      w.popout.setFrameless(!!w.selfManaged && !w.box.classList.contains('framed'));
       if (ext) {
         if (ext.title) this.titleWindow(w, ext.title);
         const frame = w.popout.loadDocument({
@@ -1808,8 +1827,9 @@ export abstract class InGameShellController {
       const hadFocus = this.doc.activeElement === minimize;
       if (this.floating.minimize(w!.id, true) && hadFocus) w!.restoreButton?.focus({ preventScroll: true });
     };
-    // TGUI's native close action returns its UI to the game's window pool.
-    close.hidden = !!w.selfManaged || !w.canClose;
+    // TGUI's native close action returns its UI to the game's window pool, unless
+    // the window fatally errored (BSOD) and needs an emergency host close control.
+    close.hidden = (!!w.selfManaged && !w.fatallyErrored) || !w.canClose;
     close.onclick = close.hidden ? null : () => {
       const hadFocus = this.doc.activeElement === close;
       this.closeWindow(w!.id, true);
@@ -1851,9 +1871,19 @@ export abstract class InGameShellController {
   }
 
   protected setWindowTitlebar(w: GameWindow, titlebar: boolean, props: Record<string, string>): void {
-    const hasBar = !!w.box.querySelector('.win-bar');
-    if (titlebar === hasBar && titlebar === w.box.classList.contains('framed')) return;
     const options = skinWindowOptions(props);
+    const hasBar = !!w.box.querySelector('.win-bar');
+    const inPageUnchanged = titlebar === hasBar && titlebar === w.box.classList.contains('framed');
+    if (w.popout && !w.popout.closed) {
+      w.popout.setFrameless(!titlebar);
+      w.popout.setWindowFlags({
+        canClose: options.canClose,
+        ...(props['can-resize'] !== undefined || props.can_resize !== undefined
+          ? { canResize: this.isMapOnlyWindow(w) ? true : options.canResize }
+          : {}),
+      });
+    }
+    if (inPageUnchanged) return;
     if (titlebar) {
       this.attachWindowTitlebar(w, options);
     } else {
@@ -1865,6 +1895,7 @@ export abstract class InGameShellController {
     }
     this.syncPopOutControls(w);
     this.registerWindow(w, props);
+    if (this.floating.activeId === w.id) this.updateFramelessActions(w.id);
   }
 
   protected registerWindow(w: GameWindow, props: Record<string, string>): void {

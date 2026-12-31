@@ -88,7 +88,20 @@ export interface ReplayOutputItem {
   single?: true;
 }
 
-type NonAssetKind = 'open' | 'update' | 'data' | 'other';
+type NonAssetKind = 'open' | 'update-static' | 'update-data' | 'update-config' | 'data' | 'other';
+
+const STATIC_DATA_KEY_RE = /(?:[{,]|%7b|%2c)(?:\s|%20|\+)*(?:"|%22)static_data(?:"|%22)(?:\s|%20|\+)*(?::|%3a)(?:\s|%20|\+)*(?:\{|%7b|\[|%5b)/i;
+const DATA_KEY_RE = /(?:[{,]|%7b|%2c)(?:\s|%20|\+)*(?:"|%22)data(?:"|%22)(?:\s|%20|\+)*(?::|%3a)(?:\s|%20|\+)*(?:\{|%7b|\[|%5b)/i;
+
+function classifyTguiUpdate(item: ReplayOutputItem): { hasStaticData: boolean; hasData: boolean } {
+  const text = String(item.text);
+  const ampIdx = item.single ? -1 : text.indexOf('&');
+  const raw = ampIdx >= 0 ? text.slice(0, ampIdx) : text;
+  return {
+    hasStaticData: STATIC_DATA_KEY_RE.test(raw),
+    hasData: DATA_KEY_RE.test(raw),
+  };
+}
 
 const FAST_TYPE_RE = /^\s*\{\s*"type"\s*:\s*"([^"\\]+)"/;
 
@@ -197,9 +210,27 @@ export class WindowOutputReplayBuffer {
         return;
       }
       if (lower === 'update') {
-        // A full TGUI `update` carries both `config` and `data`, superseding prior `update` & `data`.
-        this.nonAssets = this.nonAssets.filter((e) => e.kind !== 'update' && e.kind !== 'data');
-        this.pushNonAsset('update', item);
+        const { hasStaticData, hasData } = classifyTguiUpdate(item);
+        if (hasStaticData) {
+          // A full TGUI `update` carries `static_data` (and its i18n overlay), superseding any prior
+          // static snapshot and config; if it also carries `data`, it supersedes prior partial updates too.
+          this.nonAssets = this.nonAssets.filter((e) =>
+            e.kind !== 'update-static' &&
+            e.kind !== 'update-config' &&
+            (!hasData || (e.kind !== 'update-data' && e.kind !== 'data')));
+          this.pushNonAsset('update-static', item);
+        } else if (hasData) {
+          // Periodic 1 Hz `send_update()` omits `static_data` and static `i18n` translations; keep any
+          // earlier `update-static` intact ahead of it so popout/dock-back replays never lose `static_data`.
+          this.nonAssets = this.nonAssets.filter(
+            (e) => e.kind !== 'update-data' && e.kind !== 'update-config' && e.kind !== 'data',
+          );
+          this.pushNonAsset('update-data', item);
+        } else {
+          // Status/config-only `update` (e.g. `UI_DISABLED` status change without data/static_data).
+          this.nonAssets = this.nonAssets.filter((e) => e.kind !== 'update-config');
+          this.pushNonAsset('update-config', item);
+        }
         return;
       }
       if (lower === 'data') {
@@ -1417,7 +1448,15 @@ export class NativePopoutPool {
       },
       setFrameless(frameless: boolean) {
         if (settled || slot.popup.closed) return;
+        const prevFrameless = isFrameless;
         try { applyFrameless(frameless); } catch { /* ignore */ }
+        if (prevFrameless !== isFrameless && isVisible) {
+          bridge.sendAction('popout_window_bounds', {
+            slotId: slot.slotId,
+            width: requestedContentW,
+            height: requestedContentH + headerHeight(),
+          });
+        }
       },
       setWindowFlags(flags: { canClose?: boolean; canResize?: boolean }) {
         if (settled || slot.popup.closed) return;
