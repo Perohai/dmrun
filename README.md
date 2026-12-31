@@ -13,6 +13,7 @@
   <a href="https://dmrun.org"><img src="https://img.shields.io/badge/website-dmrun.org-f59e0b.svg" alt="Website: dmrun.org" /></a>
   <a href="https://marketplace.visualstudio.com/items?itemName=DMRun.vscode-dmrun"><img src="https://vsmarketplacebadges.dev/version-short/DMRun.vscode-dmrun.svg?color=2b67d5&amp;label=VS%20Code" alt="VS Code Marketplace" /></a>
   <a href="https://open-vsx.org/extension/dmrun/vscode-dmrun"><img src="https://img.shields.io/open-vsx/v/dmrun/vscode-dmrun?color=a60ee5&amp;label=Open%20VSX" alt="Open VSX Registry" /></a>
+  <a href="https://www.npmjs.com/package/@dmrun/mcp"><img src="https://img.shields.io/npm/v/%40dmrun%2Fmcp?color=cb3837&amp;label=%40dmrun%2Fmcp" alt="npm: @dmrun/mcp" /></a>
 </p>
 
 <p align="center">
