@@ -65,6 +65,20 @@ impl VmShell<'_> {
                 vm.ext.world_address =
                     local_ipv4_address().map(|ip| text::Text::plain(&ip.to_string()));
             }
+            let byond_hub = &self.settings.byond_hub;
+            vm.ext.byond_hub_override = byond_hub.hub.clone();
+            vm.ext.byond_hub_password_override = byond_hub.password.clone();
+            vm.ext.byond_hub_visibility_override = match byond_hub.visibility {
+                ByondHubVisibility::Auto => None,
+                ByondHubVisibility::Visible => Some(true),
+                ByondHubVisibility::Hidden => Some(false),
+            };
+            vm.ext.byond_hub_address_override = byond_hub.address.clone();
+            if let Some(addr) = byond_hub.address.as_deref() {
+                if let (Some(host), _) = parse_byond_hub_address(addr) {
+                    vm.ext.world_address = Some(text::Text::plain(host));
+                }
+            }
         }
         if self.capture_logs {
             vm.log_sink = Some(std::cell::RefCell::new(Vec::new()));

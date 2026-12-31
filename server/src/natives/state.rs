@@ -157,6 +157,11 @@ pub struct ExtState {
     /// Player port (native when enabled, otherwise HTTP), zero for an offline VM.
     pub world_port: u16,
     pub world_address: Option<crate::text::Text>,
+    /// Operator-configured BYOND Hub overrides (`[byond_hub]` / CLI / env).
+    pub byond_hub_override: Option<String>,
+    pub byond_hub_password_override: Option<String>,
+    pub byond_hub_visibility_override: Option<bool>,
+    pub byond_hub_address_override: Option<String>,
     pub native_resources: Option<std::sync::Arc<crate::byond_resources::Resources>>,
     /// /generator datums.
     pub generators: HashMap<ObjId, crate::generator::Gen>,

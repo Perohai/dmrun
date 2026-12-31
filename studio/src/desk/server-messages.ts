@@ -73,6 +73,7 @@ srv_sec_start|启动|Start|啟動|起動|시작|Запуск|Inicio
 srv_sec_hot|热重载|Hot reload|熱重載|ホットリロード|핫 리로드|Горячая перезагрузка|Recarga en caliente
 srv_sec_recordings|录像|Recordings|錄影|記録|녹화|Записи|Grabaciones
 srv_sec_network|网络|Network|網路|ネットワーク|네트워크|Сеть|Red
+srv_sec_byond_hub|BYOND Hub|BYOND Hub|BYOND Hub|BYOND Hub|BYOND Hub|BYOND Hub|BYOND Hub
 srv_sec_runtime|运行|Runtime|執行|実行環境|런타임|Среда выполнения|Ejecución
 srv_sec_community|社区|Community|社群|コミュニティ|커뮤니티|Сообщество|Comunidad
 srv_never|尚未同步|Not synced yet|尚未同步|まだ同期していません|아직 동기화하지 않음|Ещё не было|Aún sin sincronizar
@@ -111,6 +112,24 @@ srv_f_http_port|HTTP 端口|HTTP port|HTTP 連接埠|HTTP ポート|HTTP 포트|
 srv_f_byond_native_port|BYOND 端口|BYOND port|BYOND 連接埠|BYOND ポート|BYOND 포트|Порт BYOND|Puerto BYOND
 srv_f_byond_topic_port|BYOND Topic 端口|BYOND Topic port|BYOND Topic 連接埠|BYOND Topic ポート|BYOND Topic 포트|Порт BYOND Topic|Puerto BYOND Topic
 srv_f_public_url|公开网址|Public address|公開網址|公開 URL|공개 주소|Публичный адрес|Dirección pública
+srv_f_byond_hub|Hub 路径|Hub path|Hub 路徑|Hub パス|Hub 경로|Путь Hub|Ruta de Hub
+srv_f_byond_hub_visibility|可见性|Visibility|可見性|公開設定|공개 여부|Видимость|Visibilidad
+srv_f_byond_hub_address|公开地址覆盖|Public address override|公開位址覆寫|公開アドレス上書き|공개 주소 재정의|Публичный адрес|Dirección pública
+srv_f_byond_hub_password|Hub 密码|Hub password|Hub 密碼|Hub パスワード|Hub 비밀번호|Пароль Hub|Contraseña de Hub
+srv_f_clear_byond_hub_password|清除已保存的密码|Clear stored password|清除已儲存的密碼|保存済みパスワードを消去|저장된 비밀번호 삭제|Очистить сохранённый пароль|Borrar contraseña guardada
+srv_byondVis_auto|自动（跟随 world.visibility）|Auto (follow world.visibility)|自動（跟隨 world.visibility）|自動（world.visibility に従う）|자동(world.visibility 따름)|Авто (как в world.visibility)|Auto (según world.visibility)
+srv_byondVis_visible|公开（强制显示）|Visible (force public)|公開（強制顯示）|公開（強制表示）|공개(강제 표시)|Видимый (показывать)|Visible (forzar público)
+srv_byondVis_hidden|隐藏（不列出）|Hidden (do not list)|隱藏（不列出）|非公開（掲載しない）|숨김(목록 제외)|Скрытый (не публиковать)|Oculto (no listar)
+srv_byondHub_pwConfigured|已配置（留空以保留）|Configured (leave blank to keep)|已設定（留空以保留）|設定済み（空欄で維持）|설정됨(비워두면 유지)|Задан (оставьте пустым)|Configurada (dejar vacío para mantener)
+srv_byondHub_pwUnset|可选的 Hub 密码|Optional Hub password|可選的 Hub 密碼|任意の Hub パスワード|선택적 Hub 비밀번호|Необязательный пароль Hub|Contraseña opcional de Hub
+srv_byondHub_status|BYOND Hub|BYOND Hub|BYOND Hub|BYOND Hub|BYOND Hub|BYOND Hub|BYOND Hub
+srv_byondHub_registered|已注册|Registered|已註冊|登録済み|등록됨|Зарегистрирован|Registrado
+srv_byondHub_hidden|已隐藏|Hidden|已隱藏|非公開|숨김|Скрыт|Oculto
+srv_byondHub_pending|等待注册|Pending|等待註冊|登録待ち|등록 대기|Ожидание|Pendiente
+srv_byondHub_error|注册错误|Error|註冊錯誤|エラー|오류|Ошибка|Error
+srv_byondHub_disabled|未启用|Disabled|未啟用|無効|비활성화|Отключён|Desactivado
+srv_byondHub_configured|已配置|Configured|已設定|設定済み|설정됨|Настроен|Configurado
+srv_byondHub_heartbeat|{n} 秒前心跳|Heartbeat {n}s ago|{n} 秒前心跳|{n} 秒前にハートビート|{n}초 전 하트비트|Отклик {n} с назад|Latido hace {n} s
 srv_f_name|在 Studio 中的名称|Name in Studio|在 Studio 中的名稱|Studio での名前|Studio에서의 이름|Имя в Studio|Nombre en Studio
 srv_f_dme_path|.dme 文件|.dme file|.dme 檔案|.dme ファイル|.dme 파일|Файл .dme|Archivo .dme
 srv_f_worktree_dir|工作目录|Working folder|工作目錄|作業フォルダー|작업 폴더|Рабочая папка|Carpeta de trabajo

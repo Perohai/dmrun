@@ -4,7 +4,7 @@ import { hotInterval, joinDiskMib, splitDiskMib, whole } from "../setting-values
 import type { Hot, Instance, ReplayConfig } from "../types.ts";
 
 export const SECTIONS = [
-  "repository", "deployment", "merges", "webhook", "start", "hot", "recordings", "network", "runtime", "community",
+  "repository", "deployment", "merges", "webhook", "start", "hot", "recordings", "network", "byond_hub", "runtime", "community",
 ] as const;
 export type SectionId = typeof SECTIONS[number];
 export interface Setting {
@@ -48,6 +48,11 @@ export const SETTINGS: readonly Setting[] = [
   one("network", "byond_native_port", "number", port),
   one("network", "byond_topic_port", "number", port),
   one("network", "public_url", "text"),
+  one("byond_hub", "byond_hub", "text", { right: "owner" }),
+  one("byond_hub", "byond_hub_visibility", "choice", { right: "owner", options: ["auto", "visible", "hidden"], initial: "auto" }),
+  one("byond_hub", "byond_hub_address", "text", { right: "owner" }),
+  one("byond_hub", "byond_hub_password", "secret", { right: "owner" }),
+  one("byond_hub", "clear_byond_hub_password", "check", { right: "owner", initial: false }),
   one("runtime", "name", "text", { required: true }),
   one("runtime", "dme_path", "file", { required: true }),
   one("runtime", "worktree_dir", "folder", { right: "owner" }),
@@ -93,6 +98,40 @@ export interface Send {
   hot(config: NonNullable<SavePlan["hot"]>): Promise<unknown>;
 }
 
+export interface ByondHubSummary {
+  tone: "ok" | "amber" | "bad" | "";
+  stateKey: string;
+  hub: string;
+  address: string;
+  heartbeatAgeSecs?: number | null;
+  error?: string | null;
+  live: boolean;
+}
+
+export function byondHubInfo(instance: Instance): ByondHubSummary | undefined {
+  const live = instance.runtime.telemetry?.byond_hub ?? instance.runtime.telemetry?.raw_status?.byond_hub;
+  const running = instance.runtime.state === "running";
+  const cfgHub = (instance.byond_hub ?? "").trim();
+  const hub = (live?.hub || cfgHub).trim();
+  const address = (live?.address || instance.byond_hub_address || "").trim();
+  if (running && live) {
+    if (live.last_error) {
+      return { tone: "bad", stateKey: "srv_byondHub_error", hub, address, heartbeatAgeSecs: live.last_heartbeat_age_secs, error: live.last_error, live: true };
+    }
+    if (live.registered) {
+      return { tone: "ok", stateKey: "srv_byondHub_registered", hub, address, heartbeatAgeSecs: live.last_heartbeat_age_secs, live: true };
+    }
+    if (live.enabled) {
+      const hidden = live.visibility === "hidden";
+      return { tone: hidden ? "" : "amber", stateKey: hidden ? "srv_byondHub_hidden" : "srv_byondHub_pending", hub, address, heartbeatAgeSecs: live.last_heartbeat_age_secs, live: true };
+    }
+    if (!cfgHub) return undefined;
+  }
+  if (!cfgHub) return undefined;
+  const hidden = instance.byond_hub_visibility === "hidden";
+  return { tone: "", stateKey: hidden ? "srv_byondHub_hidden" : "srv_byondHub_configured", hub: cfgHub, address, live: false };
+}
+
 export const hasDock = (can: Can) => can("manage_git") || can("operate_instance");
 
 export function access({ right }: Setting, instance: Instance, can: Can): Access {
@@ -111,6 +150,8 @@ export function formOf(instance: Instance, hot?: Hot): Form {
 }
 
 function toForm({ key, kind, initial }: Setting, instance: Instance): unknown {
+  if (key === "byond_hub_password") return "";
+  if (key === "clear_byond_hub_password") return false;
   const value = instance[key as keyof Instance] ?? initial;
   if (kind === "check") return Boolean(value);
   if (kind === "disk") return splitDiskMib(value as number);
@@ -127,6 +168,7 @@ export function toBody({ key, kind, min, max, initial }: Setting, form: unknown)
   if (kind === "lines") return (form as string).split("\n").filter((line) => line.trim());
   if (kind === "env") return Object.fromEntries((form as [string, string][]).filter(([name]) => name));
   if (kind === "file" || kind === "folder") return studioPath(form as string);
+  if (key === "byond_hub" || key === "byond_hub_address") return String(form ?? "").trim();
   if (kind !== "number") return form;
   if (key.endsWith("_port")) return form ? Number(form) : null;
   return key === "hot_reload_interval_ms" ? hotInterval(form) : whole(form, min ? Number(initial) : 0, min, max);
@@ -221,7 +263,24 @@ class Drafts extends Map<string, string> {
 export function savePlan(instance: Instance, edits: ServerEdits, base: Form, can: Can, hot?: Hot): SavePlan {
   const plan: SavePlan = { merges: [] };
   const allowed = SETTINGS.filter((setting) => edits.form.has(setting.key) && access(setting, instance, can) === "edit");
-  if (allowed.length) plan.settings = Object.fromEntries(allowed.map((setting) => [setting.key, toBody(setting, edits.form.get(setting.key))]));
+  if (allowed.length) {
+    const body: Form = {};
+    const clearingHubPw = allowed.some(({ key }) => key === "clear_byond_hub_password")
+      && Boolean(edits.form.get("clear_byond_hub_password"));
+    for (const setting of allowed) {
+      if (setting.key === "clear_byond_hub_password") {
+        if (clearingHubPw) body.clear_byond_hub_password = true;
+        continue;
+      }
+      if (setting.key === "byond_hub_password") {
+        const pw = String(edits.form.get(setting.key) ?? "");
+        if (!clearingHubPw && pw.length > 0) body.byond_hub_password = pw;
+        continue;
+      }
+      body[setting.key] = toBody(setting, edits.form.get(setting.key));
+    }
+    if (Object.keys(body).length) plan.settings = body;
+  }
   if (canEditSource(instance, can)) {
     for (const [pr, edit] of edits.merges) {
       plan.merges.push(edit.kind === "remove" ? { pr, method: "DELETE" }
@@ -272,6 +331,14 @@ export async function saveEdits(plan: SavePlan, edits: ServerEdits, send: Send):
     const kept = !settings || await attempt("settings", () => send.settings(settings));
     if (settings && kept) {
       Object.keys(settings).forEach(done);
+      // Never retain write-only BYOND Hub secrets or clear toggles in form baselines.
+      if ("byond_hub_password" in settings) saved.byond_hub_password = "";
+      if ("clear_byond_hub_password" in settings) {
+        saved.clear_byond_hub_password = false;
+        if (equal(edits.form.get("byond_hub_password"), sent.get("byond_hub_password"))) {
+          edits.form.delete("byond_hub_password");
+        }
+      }
       // A server without hot deployment stores another mode than the one that was asked for
       if ("auto_deploy_mode" in settings) saved.auto_deploy_mode = settings.auto_deploy_mode;
     }

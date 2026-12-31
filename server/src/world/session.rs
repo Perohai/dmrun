@@ -164,6 +164,43 @@ impl Vm {
         }
     }
 
+    pub(crate) fn effective_byond_hub(&mut self) -> String {
+        if let Some(hub) = self
+            .ext
+            .byond_hub_override
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return hub.to_string();
+        }
+        self.world_string_var("hub").trim().to_string()
+    }
+
+    pub(crate) fn effective_hub_password(&self) -> hub::Password<'_> {
+        if let Some(pw) = self.ext.byond_hub_password_override.as_deref() {
+            return hub::Password::Text(pw);
+        }
+        self.hub_password()
+    }
+
+    pub(crate) fn effective_byond_visibility(&mut self) -> bool {
+        if let Some(forced) = self.ext.byond_hub_visibility_override {
+            return forced;
+        }
+        self.get_var(&Value::Ref(self.world), "visibility")
+            .is_ok_and(|v| v.truthy())
+    }
+
+    pub(crate) fn effective_byond_listing_port(&self) -> u16 {
+        if let Some(addr) = self.ext.byond_hub_address_override.as_deref() {
+            if let (_, Some(port)) = crate::parse_byond_hub_address(addr) {
+                return port;
+            }
+        }
+        self.ext.world_port
+    }
+
     pub(crate) fn check_native_login(
         &mut self,
         conn: u64,
@@ -184,9 +221,9 @@ impl Vm {
         login.prepare_identity();
         let policy = NativeAuthPolicy {
             authenticate: self.client_authenticate(),
-            world_hub: self.world_string_var("hub"),
+            world_hub: self.effective_byond_hub(),
             // The stock certificate verifier sends the same credential as a listing.
-            world_hub_password: self.hub_password().wire(),
+            world_hub_password: self.effective_hub_password().wire(),
         };
         self.run_admission(login.admission_args(), &["message", "desc"], move |denial| {
             let decision = match denial {
@@ -335,26 +372,47 @@ impl Vm {
         }
         // native_resources is installed after the native listener is configured.
         // The regular network status tick also catches changes made by sleeping DM procs.
-        if !self.standby_mode && self.ext.native_resources.is_some() {
-            let hub_path = self.world_string_var("hub");
-            let visible = self.get_var(&world, "visibility").is_ok_and(|v| v.truthy());
-            let publish = visible && !hub_path.is_empty() && crate::net::admission::can_advertise();
-            hub::update(publish.then(|| {
-                let password = self.hub_password().wire();
+        if !self.standby_mode {
+            let hub_path = self.effective_byond_hub();
+            let visible = self.effective_byond_visibility();
+            let password_configured =
+                matches!(self.effective_hub_password(), hub::Password::Text(text) if !text.is_empty());
+            let status_text = self.world_string_var("status");
+            let players = self.clients.len() as u32;
+            let listing_port = self.effective_byond_listing_port();
+            let snapshot = hub::WorldHubSnapshot {
+                hub: hub_path.clone(),
+                visible,
+                password_configured,
+                status_text: status_text.clone(),
+                players,
+                port: listing_port,
+            };
+            let publish = self.ext.native_resources.is_some()
+                && visible
+                && !hub_path.is_empty()
+                && crate::net::admission::can_advertise();
+            let listing = publish.then(|| {
+                let wire_password = self.effective_hub_password().wire();
                 hub::Listing {
-                    hub: hub_path, password, name: crate::text::strip_markers(&name).to_string(),
-                    status: self.world_string_var("status"),
-                    port: self.ext.world_port, players: self.clients.len() as u32,
+                    hub: hub_path,
+                    password: wire_password,
+                    name: crate::text::strip_markers(&name).to_string(),
+                    status: status_text,
+                    port: listing_port,
+                    players,
                     version: self.get_var(&world, "version").ok().and_then(|v| v.as_num()).unwrap_or_default() as u32,
                     game_state: self.get_var(&world, "game_state").ok().and_then(|v| v.as_num()).unwrap_or_default() as u32,
                 }
-            }));
+            });
+            hub::sync(snapshot, listing);
         }
         serde_json::json!({
             "name": crate::text::strip_markers(&name),
             "players": self.clients.len(),
             "boot": crate::BOOT_TIME.load(std::sync::atomic::Ordering::Acquire),
             "warm_standby": crate::standby::status_json(),
+            "byond_hub": hub::status().to_json(),
         })
     }
 
@@ -1347,5 +1405,59 @@ mod tests {
         assert_eq!(views.len(), 1, "first view must emit immediately even when /client/New() errors");
         assert_eq!(views[0]["rx"], 9);
         assert_eq!(views[0]["ry"], 7);
+    }
+
+    #[test]
+    fn server_status_exposes_byond_hub_with_overrides_and_masks_password() {
+        let dir = tempfile::tempdir().unwrap();
+        let dme = dir.path().join("hub_status.dme");
+        std::fs::write(
+            &dme,
+            r#"
+/world
+    name = "HubStatusWorld"
+    hub = "Dm.DefaultHub"
+    visibility = 1
+    status = "Warming"
+"#,
+        )
+        .unwrap();
+        let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+        let mut vm = Vm::new(ctx, tree, dir.path().into(), Default::default());
+        vm.boot(&[]).unwrap();
+
+        // Auto visibility follows DM world.visibility = 1 and DM world.hub.
+        hub::configure_address(String::new());
+        let st1 = vm.server_status();
+        assert_eq!(st1["name"], "HubStatusWorld");
+        assert_eq!(st1["byond_hub"]["enabled"], true);
+        assert_eq!(st1["byond_hub"]["hub"], "Dm.DefaultHub");
+        assert_eq!(st1["byond_hub"]["visibility"], "visible");
+        assert_eq!(st1["byond_hub"]["password_configured"], false);
+        assert_eq!(st1["byond_hub"]["registered"], false);
+        assert_eq!(st1["byond_hub"]["status_text"], "Warming");
+
+        // Operator overrides win over DM world.hub / world.visibility / world.hub_password.
+        vm.ext.byond_hub_override = Some("Exadv1.SpaceStation13".into());
+        vm.ext.byond_hub_password_override = Some("TopSecretOverridePw".into());
+        vm.ext.byond_hub_visibility_override = Some(false);
+        vm.ext.byond_hub_address_override = Some("play.example.com:8382".into());
+        hub::configure_address("play.example.com:8382".into());
+        let st2 = vm.server_status();
+        assert_eq!(st2["byond_hub"]["enabled"], true);
+        assert_eq!(st2["byond_hub"]["hub"], "Exadv1.SpaceStation13");
+        assert_eq!(st2["byond_hub"]["visibility"], "hidden");
+        assert_eq!(st2["byond_hub"]["address"], "play.example.com:8382");
+        assert_eq!(st2["byond_hub"]["password_configured"], true);
+        assert_eq!(vm.effective_byond_listing_port(), 8382);
+        let serialized = st2.to_string();
+        assert!(!serialized.contains("TopSecretOverridePw"));
+        assert!(st2["byond_hub"].get("password").is_none());
+
+        // Forced visible overrides DM visibility = 0.
+        vm.set_var(&Value::Ref(vm.world), "visibility", Value::Num(0.0)).unwrap();
+        vm.ext.byond_hub_visibility_override = Some(true);
+        let st3 = vm.server_status();
+        assert_eq!(st3["byond_hub"]["visibility"], "visible");
     }
 }

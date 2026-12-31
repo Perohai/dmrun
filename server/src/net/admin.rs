@@ -337,6 +337,22 @@ pub(super) fn serve(
             if req.method()!=&Method::Get {auth_response(req,405,json!({"error":"GET required"}));return;}
             return auth_response(req,200,json!({"ok":true,"warm_standby":crate::standby::status_json()}));
         }
+        "/admin/status" => {
+            if req.method() != &Method::Get {
+                auth_response(req, 405, json!({"ok": false, "error": "GET required"}));
+                return;
+            }
+            return auth_response(
+                req,
+                200,
+                json!({
+                    "ok": true,
+                    "boot": crate::BOOT_TIME.load(std::sync::atomic::Ordering::Acquire),
+                    "warm_standby": crate::standby::status_json(),
+                    "byond_hub": crate::byond::hub::status().to_json(),
+                }),
+            );
+        }
         "/admin/standby/cancel" => {
             if req.method()!=&Method::Post {auth_response(req,405,json!({"error":"POST required"}));return;}
             if !crate::standby::enabled(){auth_response(req,409,json!({"error":"warm standby disabled"}));return;}
@@ -1065,7 +1081,7 @@ mod tests {
         let listener = tiny_http::Server::http("127.0.0.1:0").unwrap();
         let addr = listener.server_addr().to_ip().unwrap();
         let worker = thread::spawn(move || {
-            for req in listener.incoming_requests().take(8) {
+            for req in listener.incoming_requests().take(10) {
                 serve(req, None, None);
             }
         });
@@ -1154,6 +1170,19 @@ mod tests {
         assert_eq!(hr["ok"], true);
         assert_eq!(hr["enabled"], false);
         let (st, _, _) = call("POST", "/admin/hot-reload/status", None, true);
+        assert_eq!(st, 405);
+
+        // 8. Admin status includes warm_standby and byond_hub and rejects POST with 405.
+        let (st, _, body) = call("GET", "/admin/status", None, true);
+        assert_eq!(st, 200, "{body}");
+        let admin_st: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(admin_st["ok"], true);
+        assert!(admin_st["warm_standby"].is_object());
+        assert!(admin_st["byond_hub"].is_object());
+        assert!(admin_st["byond_hub"].get("enabled").is_some());
+        assert!(admin_st["byond_hub"].get("password_configured").is_some());
+        assert!(admin_st["byond_hub"].get("password").is_none());
+        let (st, _, _) = call("POST", "/admin/status", None, true);
         assert_eq!(st, 405);
 
         worker.join().unwrap();

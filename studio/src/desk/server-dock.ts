@@ -9,8 +9,8 @@ import { sash } from "./sash";
 import { locked } from "./server-choice";
 import type { ServerDesk } from "./server";
 import {
-  access, canEditSource, type Form, formOf, type MergeEdit, type Part, saveEdits, savePlan, SECTIONS, type SectionId, type ServerEdits,
-  type Setting, SETTINGS, WATCH_CLIENT,
+  access, byondHubInfo, canEditSource, type Form, formOf, type MergeEdit, type Part, saveEdits, savePlan, SECTIONS, type SectionId,
+  type ServerEdits, type Setting, SETTINGS, WATCH_CLIENT,
 } from "./server-settings";
 
 interface DockOptions {
@@ -37,7 +37,7 @@ interface Section {
   draw: () => void;
 }
 
-const FOLDED: readonly SectionId[] = ["hot", "recordings", "network", "runtime", "community"];
+const FOLDED: readonly SectionId[] = ["hot", "recordings", "network", "byond_hub", "runtime", "community"];
 const lastSync = new Map<string, Sync>();
 export const clearLastSync = () => lastSync.clear();
 const clock = (ms?: number) => clockIn(document.documentElement.lang, ms);
@@ -80,6 +80,10 @@ export function settingsDock({ ctx, instance, path, desk, edits, sync }: DockOpt
   const nextRow = line("nextPull", next);
   const pullModeSelect = select(PULL_MODES.map((m) => [m, t("srv_pullMode_" + m)] as const), pullMode);
   const pullModeRow = line("srv_f_pull_mode", pullModeSelect);
+  const hubDockBadge = el("div", "dk-srv-hub-bar");
+  const hubStatusRow = el("div", "dk-srv-hub-status");
+  hubStatusRow.dataset.find = "byond hub";
+  sections.byond_hub.body.append(hubStatusRow);
   const merges = el("div", "dk-list dk-merges"), addMerge = mergeForm();
   for (const setting of [...SETTINGS, WATCH_CLIENT]) {
     const control = build(setting);
@@ -126,6 +130,7 @@ export function settingsDock({ ctx, instance, path, desk, edits, sync }: DockOpt
   const fold = iconAction("dockRight", t("dk_foldPanel"), () => open(false));
   const panel = el("div", "dk-srv-dock",
     el("header", "dk-dock-tabs", el("span", "dk-dock-tab", icon("sliders", 14), el("b", "dk-cut", t("srv_settings"))), el("span", "dk-gap"), fold),
+    hubDockBadge,
     el("div", "dk-insp-find", el("label", "dk-in", icon("search", 14), search)), fields,
     el("footer", "dk-srv-foot", state, discard, save));
   const rail = el("div", "dk-rail", iconAction("sliders", t("srv_settings"), () => open(true)));
@@ -211,19 +216,62 @@ export function settingsDock({ ctx, instance, path, desk, edits, sync }: DockOpt
     pullModeRow.hidden = pullRight === "hide";
     pullModeSelect.disabled = pullRight === "read";
 
+    const clearHubPwChecked = Boolean(edits.value("clear_byond_hub_password", base));
     for (const [key, { setting, row, fields }] of controls) {
       const right = key === "watch_client" ? key in base && can("manage_hot_reload") ? "edit" : "hide" : access(setting, shown, can);
-      row.hidden = right === "hide" || (key === "auto_pull_interval_mins" && !showPollInterval);
+      const hideClearPw = key === "clear_byond_hub_password" && !shown.byond_hub_password_configured;
+      row.hidden = right === "hide" || hideClearPw || (key === "auto_pull_interval_mins" && !showPollInterval);
       row.classList.toggle("ch", edits.form.has(key));
       const buttons = setting.kind === "folder" ? row.querySelectorAll("button") : [];
-      for (const field of [...fields(), ...buttons]) field.disabled = right === "read";
+      for (const field of [...fields(), ...buttons]) {
+        field.disabled = right === "read" || (key === "byond_hub_password" && clearHubPwChecked);
+      }
+      if (key === "byond_hub_password") {
+        const pwField = fields()[0];
+        if (pwField) {
+          pwField.placeholder = t(shown.byond_hub_password_configured ? "srv_byondHub_pwConfigured" : "srv_byondHub_pwUnset");
+        }
+      }
     }
+    drawByondHub();
     drawSync();
     drawMerges();
     filter();
     fields.inert = blocked || edits.saving;
     addMerge.hidden = !canEditSource(shown, can);
     drawFoot();
+  }
+
+  function drawByondHub() {
+    const info = byondHubInfo(shown);
+    sections.byond_hub.note.textContent = info ? t(info.stateKey) : "";
+    sections.byond_hub.note.className = "dk-count" + (info?.tone ? " " + info.tone : "");
+    if (!info) {
+      hubDockBadge.hidden = true;
+      hubDockBadge.replaceChildren();
+      hubStatusRow.hidden = true;
+      hubStatusRow.replaceChildren();
+      return;
+    }
+    const pill = () => el("span", "dk-srv-hub-pill" + (info.tone ? " " + info.tone : ""), t(info.stateKey));
+    const details: string[] = [];
+    if (info.hub) details.push(info.hub);
+    if (info.live && typeof info.heartbeatAgeSecs === "number") {
+      details.push(t("srv_byondHub_heartbeat", { n: info.heartbeatAgeSecs }));
+    }
+    if (info.error) details.push(info.error);
+    hubDockBadge.hidden = false;
+    hubDockBadge.replaceChildren(
+      el("span", "dk-var-name", t("srv_byondHub_status")),
+      pill(),
+      ...(info.hub ? [el("span", "dk-cut mono", info.hub)] : []),
+    );
+    hubDockBadge.title = details.join(" · ");
+    hubStatusRow.hidden = false;
+    hubStatusRow.replaceChildren(
+      pill(),
+      ...(details.length ? [el("span", "dk-srv-hint" + (info.error ? " bad" : ""), details.join(" · "))] : []),
+    );
   }
 
   function drawFoot() {
@@ -261,6 +309,11 @@ export function settingsDock({ ctx, instance, path, desk, edits, sync }: DockOpt
     });
     if (hot && "watch_client" in saved) hot.watch_client = saved.watch_client as boolean;
     base = { ...base, ...saved };
+    if ("byond_hub_password" in saved) controls.get("byond_hub_password")?.show("");
+    if ("clear_byond_hub_password" in saved) {
+      controls.get("clear_byond_hub_password")?.show(false);
+      controls.get("byond_hub_password")?.show("");
+    }
     if (!signal.aborted) await ctx.refresh();
   }
 
@@ -325,12 +378,20 @@ export function settingsDock({ ctx, instance, path, desk, edits, sync }: DockOpt
     if (kind === "check") {
       const box = input("", "checkbox");
       box.className = "dk-check";
-      box.onchange = () => put(box.checked);
+      box.onchange = () => {
+        if (key === "clear_byond_hub_password" && box.checked) {
+          edits.put("byond_hub_password", "", base);
+          controls.get("byond_hub_password")?.show("");
+        }
+        put(box.checked);
+      };
       return control(line("srv_f_" + key, box, true), (value) => box.checked = Boolean(value), () => box.checked, () => [box]);
     }
     if (kind === "choice") {
       const list = options!.filter((option) => key !== "auto_deploy_mode" || !instance.external_managed || option === "hot_reload" || option === "manual");
-      const pick = select(list.map((option) => [option, key === "auth_mode" ? option : t(option)] as const));
+      const label = (option: string) =>
+        key === "auth_mode" ? option : key === "byond_hub_visibility" ? t("srv_byondVis_" + option) : t(option);
+      const pick = select(list.map((option) => [option, label(option)] as const));
       pick.onchange = () => put(pick.value);
       return control(line("srv_f_" + key, pick), (value) => pick.value = String(value), () => pick.value, () => []);
     }
@@ -363,12 +424,21 @@ export function settingsDock({ ctx, instance, path, desk, edits, sync }: DockOpt
     field.spellcheck = false;
     field.autocomplete = "off";
     if (step) field.step = String(step);
-    field.oninput = () => put(field.value);
+    if (key === "byond_hub") field.placeholder = "Exadv1.SpaceStation13";
+    else if (key === "byond_hub_address") field.placeholder = "host:port";
+    field.oninput = () => {
+      if (key === "byond_hub_password" && field.value) {
+        edits.put("clear_byond_hub_password", false, base);
+        controls.get("clear_byond_hub_password")?.show(false);
+      }
+      put(field.value);
+    };
     field.setAttribute("aria-label", name);
     const box = kind === "secret" ? secret(field, key === "webhook_secret")
       : kind === "file" ? withBrowse(ctx, field, "file", ["dme"])
       : kind === "folder" ? withBrowse(ctx, field, "folder") : field;
-    const wide = kind === "file" || kind === "folder" || key === "public_url" || key === "hub_url" || key === "hub_public_key" || key === "server_desc";
+    const wide = kind === "file" || kind === "folder" || key === "public_url" || key === "hub_url" || key === "hub_public_key"
+      || key === "server_desc" || key === "byond_hub" || key === "byond_hub_address" || key === "byond_hub_password";
     return control(wide ? long(name, box) : line("srv_f_" + key, box, kind !== "secret"), (value) => {
       field.value = String(value);
       if (kind !== "secret") field.title = field.value;

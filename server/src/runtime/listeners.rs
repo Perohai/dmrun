@@ -26,6 +26,9 @@ pub(super) fn start(
         net::spawn_byond_topic((bind_ip, port).into(), tx.clone())?;
         eprintln!("[net] BYOND world.Topic listening on port {port}");
     }
+    crate::byond::hub::configure_address(
+        vm.ext.byond_hub_address_override.clone().unwrap_or_default(),
+    );
     *status.lock().unwrap() = vm.server_status().to_string();
     let client_dir = net::client_dir();
     let skin = skin_json
@@ -54,10 +57,7 @@ pub(super) fn start(
         let dimensions = [vm.maxx, vm.maxy, rx, ry].map(|v| v.clamp(0, i32::from(u16::MAX)) as u16);
         let [mx, my, rx, ry] = dimensions;
         let view = world::native_view::encode_view_resize(mx, my, rx, ry, [1; 4]);
-        let world_hub = match vm.get_var(&value::Value::Ref(vm.world), "hub") {
-            Ok(value::Value::Text(text)) => text.flat().to_string(),
-            _ => String::new(),
-        };
+        let world_hub = vm.effective_byond_hub();
         let tick_ms = (vm.tick_lag() * 100.0).round().clamp(1.0, u32::MAX as f32) as u32;
         let caps = vm.native_client_caps();
         let initial_package = vm.native_compiled_resource_package();
@@ -80,6 +80,7 @@ pub(super) fn start(
             eprintln!("[net] BYOND world.Topic shares native port {port}");
         }
         eprintln!("[net] BYOND native sessions on port {port}");
+        *status.lock().unwrap() = vm.server_status().to_string();
     }
     net::spawn_http(
         (bind_ip, http_port).into(),

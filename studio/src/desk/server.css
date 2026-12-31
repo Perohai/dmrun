@@ -181,6 +181,9 @@
   .dk-srv-sync:empty { display: none; }
   .dk-srv-sync p, .dk-srv-hint { margin: 2px 0; font-size: 12px; line-height: 16px; overflow-wrap: anywhere; }
   .dk-srv-hint { color: var(--faint); }
+  .dk-srv-hub-bar { display: flex; align-items: center; gap: 6px; flex: none; padding: 5px 10px; border-bottom: 1px solid var(--gap); background: var(--panel); font-size: 12px; }
+  .dk-srv-hub-status { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-bottom: 6px; }
+  .dk-srv-hub-pill { flex: none; padding: 1px 6px; border-radius: 3px; background: var(--btn); font-size: 11px; font-weight: 600; }
   .dk-merges:empty { display: none; }
   .dk-merge { display: flex; align-items: center; gap: 7px; min-height: 28px; padding: 0 3px 0 6px; }
   .dk-merge > .dk-cut { flex: 1; color: var(--fg); }

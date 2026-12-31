@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { locked, mainChoice, powerChoices, serverTone } from "../src/desk/server-choice.ts";
-import { access, formOf, hasDock, saveEdits, savePlan, ServerEdits, SETTINGS } from "../src/desk/server-settings.ts";
+import { access, byondHubInfo, formOf, hasDock, saveEdits, savePlan, ServerEdits, SETTINGS } from "../src/desk/server-settings.ts";
 import { TabList } from "../src/desk/tabs.ts";
 import { serverStatus } from "../src/server-state.ts";
 
@@ -169,4 +169,123 @@ test("what is typed while saving stays unsaved", async () => {
     settings: async () => edits.put("branch", "c", base), merge: async () => {}, replay: async () => {}, hot: async () => {},
   });
   assert.equal(edits.form.get("branch"), "c");
+});
+
+test("BYOND Hub settings preserve or clear write-only passwords, gate RBAC, and summarize live status", async () => {
+  const inst = server(
+    {
+      state: "running",
+      telemetry: {
+        online: true,
+        ready: true,
+        players: 7,
+        sampled_at_ms: Date.now(),
+        byond_hub: {
+          enabled: true,
+          hub: "Exadv1.SpaceStation13",
+          visibility: "visible",
+          address: "play.example:8382",
+          registered: true,
+          password_configured: true,
+          last_heartbeat_age_secs: 12,
+          last_error: null,
+          status_text: "Round Active",
+          players: 7,
+        },
+      },
+    },
+    {
+      byond_hub: "Exadv1.SpaceStation13",
+      byond_hub_visibility: "auto",
+      byond_hub_password_configured: true,
+      byond_hub_address: "play.example:8382",
+    },
+  );
+  const base = formOf(inst);
+  assert.equal(base.byond_hub, "Exadv1.SpaceStation13");
+  assert.equal(base.byond_hub_visibility, "auto");
+  assert.equal(base.byond_hub_password, "");
+  assert.equal(base.clear_byond_hub_password, false);
+
+  // All BYOND Hub fields are owner-only (hidden from operator).
+  for (const key of ["byond_hub", "byond_hub_visibility", "byond_hub_address", "byond_hub_password", "clear_byond_hub_password"]) {
+    const setting = SETTINGS.find((s) => s.key === key);
+    assert.ok(setting, key);
+    assert.equal(access(setting, inst, can("operator")), "hide", key);
+    assert.equal(access(setting, inst, can("owner")), "edit", key);
+  }
+
+  // Editing hub path alone omits byond_hub_password so existing password is preserved.
+  const edits = new ServerEdits();
+  edits.put("byond_hub", "  Exadv1/NewHub  ", base);
+  const preservePlan = savePlan(inst, edits, base, can("owner"));
+  assert.deepEqual(preservePlan.settings, { byond_hub: "Exadv1/NewHub" });
+
+  // Setting a new password sends it once and resets the saved baseline to "" (write-only).
+  edits.put("byond_hub_password", "FreshSecret!", base);
+  const setPlan = savePlan(inst, edits, base, can("owner"));
+  assert.deepEqual(setPlan.settings, { byond_hub: "Exadv1/NewHub", byond_hub_password: "FreshSecret!" });
+  const payloads = [];
+  const saved = await saveEdits(setPlan, edits, {
+    settings: async (body) => { payloads.push(body); },
+    merge: async () => {},
+    replay: async () => {},
+    hot: async () => {},
+  });
+  assert.equal(saved.byond_hub_password, "");
+  assert.equal(edits.form.size, 0);
+  assert.deepEqual(payloads[0], { byond_hub: "Exadv1/NewHub", byond_hub_password: "FreshSecret!" });
+
+  // Checking clear_byond_hub_password sends { clear_byond_hub_password: true } and omits byond_hub_password.
+  edits.put("byond_hub_password", "IgnoredWhenClearing", base);
+  edits.put("clear_byond_hub_password", true, base);
+  const clearPlan = savePlan(inst, edits, base, can("owner"));
+  assert.deepEqual(clearPlan.settings, { clear_byond_hub_password: true });
+  const clearedSaved = await saveEdits(clearPlan, edits, {
+    settings: async (body) => { payloads.push(body); },
+    merge: async () => {},
+    replay: async () => {},
+    hot: async () => {},
+  });
+  assert.equal(clearedSaved.clear_byond_hub_password, false);
+  assert.equal(edits.form.size, 0);
+
+  // Live BYOND Hub status summaries cover registered, error, hidden, pending, configured, and unset.
+  assert.deepEqual(byondHubInfo(inst), {
+    tone: "ok",
+    stateKey: "srv_byondHub_registered",
+    hub: "Exadv1.SpaceStation13",
+    address: "play.example:8382",
+    heartbeatAgeSecs: 12,
+    live: true,
+  });
+  const errInst = server({
+    state: "running",
+    telemetry: {
+      online: true,
+      ready: true,
+      players: 0,
+      sampled_at_ms: Date.now(),
+      byond_hub: {
+        enabled: true,
+        hub: "Exadv1.SpaceStation13",
+        visibility: "visible",
+        address: "",
+        registered: false,
+        password_configured: false,
+        last_heartbeat_age_secs: null,
+        last_error: "Hub declined listing request",
+        status_text: "",
+        players: 0,
+      },
+    },
+  }, { byond_hub: "Exadv1.SpaceStation13" });
+  assert.equal(byondHubInfo(errInst)?.tone, "bad");
+  assert.equal(byondHubInfo(errInst)?.stateKey, "srv_byondHub_error");
+  assert.equal(byondHubInfo(errInst)?.error, "Hub declined listing request");
+
+  const hiddenInst = server({ state: "stopped", telemetry: undefined }, { byond_hub: "Exadv1.SpaceStation13", byond_hub_visibility: "hidden" });
+  assert.equal(byondHubInfo(hiddenInst)?.stateKey, "srv_byondHub_hidden");
+
+  assert.equal(byondHubInfo(server({ state: "stopped", telemetry: undefined })), undefined);
 });

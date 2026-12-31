@@ -1065,6 +1065,7 @@ pub struct DmrunTomlConfig {
     pub warm_standby: standby::TomlConfig,
     pub server: ServerTomlSection,
     pub hub: HubTomlSection,
+    pub byond_hub: ByondHubTomlSection,
     pub sso: SsoTomlSection,
 }
 
@@ -1143,6 +1144,107 @@ impl HubTomlSection {
     }
 }
 
+#[derive(serde::Deserialize, Clone, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct ByondHubTomlSection {
+    pub hub: Option<String>,
+    pub password: Option<String>,
+    pub password_file: Option<String>,
+    pub visibility: Option<String>,
+    pub address: Option<String>,
+}
+
+impl std::fmt::Debug for ByondHubTomlSection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ByondHubTomlSection")
+            .field("hub", &self.hub)
+            .field(
+                "password",
+                &self
+                    .password
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .map(|_| "<redacted>"),
+            )
+            .field("password_file", &self.password_file)
+            .field("visibility", &self.visibility)
+            .field("address", &self.address)
+            .finish()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum ByondHubVisibility {
+    #[default]
+    Auto,
+    Visible,
+    Hidden,
+}
+
+impl ByondHubVisibility {
+    pub(crate) fn parse(raw: &str) -> anyhow::Result<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "visible" => Ok(Self::Visible),
+            "hidden" => Ok(Self::Hidden),
+            other => anyhow::bail!(
+                "invalid BYOND Hub visibility '{other}' (expected auto, visible, or hidden)"
+            ),
+        }
+    }
+}
+
+#[derive(Clone, Default, PartialEq, Eq)]
+pub(crate) struct ByondHubConfig {
+    pub hub: Option<String>,
+    pub password: Option<String>,
+    pub visibility: ByondHubVisibility,
+    pub address: Option<String>,
+}
+
+impl std::fmt::Debug for ByondHubConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ByondHubConfig")
+            .field("hub", &self.hub)
+            .field("password", &self.password.as_ref().map(|_| "<redacted>"))
+            .field("visibility", &self.visibility)
+            .field("address", &self.address)
+            .finish()
+    }
+}
+
+/// Extract optional host and optional port from a BYOND Hub address override
+/// such as `play.example.com:8382`, `play.example.com`, `[2001:db8::1]:8382`, or `:8382`.
+pub(crate) fn parse_byond_hub_address(raw: &str) -> (Option<&str>, Option<u16>) {
+    let mut s = raw.trim();
+    if let Some(rest) = s.strip_prefix("byond://").or_else(|| s.strip_prefix("BYOND://")) {
+        s = rest;
+    }
+    s = s.trim_end_matches('/');
+    if s.is_empty() {
+        return (None, None);
+    }
+    if let Some(rest) = s.strip_prefix('[') {
+        if let Some((host, after)) = rest.split_once(']') {
+            let port = after
+                .strip_prefix(':')
+                .and_then(|p| p.parse::<u16>().ok())
+                .filter(|&p| p > 0);
+            let host = (!host.is_empty()).then_some(host);
+            return (host, port);
+        }
+    }
+    if let Some((host, port_str)) = s.rsplit_once(':') {
+        if !host.contains(':') {
+            if let Ok(port) = port_str.parse::<u16>() {
+                let host = (!host.is_empty()).then_some(host);
+                return (host, (port > 0).then_some(port));
+            }
+        }
+    }
+    (Some(s), None)
+}
+
 #[derive(serde::Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 #[serde(default)]
 pub struct SsoTomlSection {
@@ -1169,6 +1271,7 @@ struct ResolvedRunSettings {
     ws_port: u16,
     byond_topic_port: Option<u16>,
     byond_native_port: Option<u16>,
+    byond_hub: ByondHubConfig,
     lenient: bool,
     extra_defines: Vec<String>,
     max_players: Option<u64>,
@@ -1186,6 +1289,10 @@ fn is_run_value_flag(flag: &str) -> bool {
             | "--byond-topic"
             | "--byond-native"
             | "--byond-rsc"
+            | "--byond-hub"
+            | "--byond-hub-visibility"
+            | "--byond-hub-password-file"
+            | "--byond-hub-address"
             | "--asset-cdn-url"
             | "--hot-reload-interval"
             | "--hot-reload-reboot-types"
@@ -1260,6 +1367,8 @@ fn validate_run_cli_flags(args: &[String]) -> anyhow::Result<()> {
                     | "--no-cache"
                     | "--no-hub"
                     | "--hub"
+                    | "--byond-hub-visible"
+                    | "--no-byond-hub"
                     | "--trusted"
                     | "--start-paused"
                     | "--watch"
@@ -1520,6 +1629,104 @@ fn parse_env_bool(val: Option<&str>) -> Option<bool> {
     }
 }
 
+fn read_secret_file(raw_path: &str, base_dir: &Path, source: &str) -> anyhow::Result<Option<String>> {
+    let trimmed = raw_path.trim();
+    anyhow::ensure!(!trimmed.is_empty(), "{source} requires a file path");
+    let path = Path::new(trimmed);
+    let resolved = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        base_dir.join(path)
+    };
+    let content = std::fs::read_to_string(&resolved)
+        .with_context(|| format!("read {source} {}", resolved.display()))?;
+    let secret = content.trim_end_matches(['\r', '\n']).to_string();
+    Ok((!secret.is_empty()).then_some(secret))
+}
+
+fn parse_cli_byond_hub_visibility(args: &[String]) -> anyhow::Result<Option<ByondHubVisibility>> {
+    let mut found = None;
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--byond-hub-visibility" {
+            let val = args
+                .get(i + 1)
+                .filter(|v| !v.starts_with("--"))
+                .context("--byond-hub-visibility requires a value (auto, visible, or hidden)")?;
+            found = Some(ByondHubVisibility::parse(val)?);
+            i += 2;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--byond-hub-visibility=") {
+            found = Some(ByondHubVisibility::parse(val)?);
+        } else if arg == "--byond-hub-visible" {
+            found = Some(ByondHubVisibility::Visible);
+        } else if arg == "--no-byond-hub" {
+            found = Some(ByondHubVisibility::Hidden);
+        }
+        i += 1;
+    }
+    Ok(found)
+}
+
+fn resolve_byond_hub_config(
+    args: &[String],
+    cwd: &Path,
+    toml: &LoadedTomlConfig,
+    lookup_env: &mut impl FnMut(&str) -> Option<String>,
+) -> anyhow::Result<ByondHubConfig> {
+    let clean = |v: Option<String>| {
+        v.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+    };
+    let bh = &toml.config.byond_hub;
+    let toml_base = toml
+        .path
+        .as_deref()
+        .and_then(Path::parent)
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(cwd);
+
+    let hub = clean(parse_cli_flag_str(args, "--byond-hub")?)
+        .or_else(|| clean(lookup_env("DMRUN_BYOND_HUB")))
+        .or_else(|| clean(bh.hub.clone()));
+
+    let visibility = if let Some(v) = parse_cli_byond_hub_visibility(args)? {
+        v
+    } else if let Some(env_vis) = clean(lookup_env("DMRUN_BYOND_HUB_VISIBILITY")) {
+        ByondHubVisibility::parse(&env_vis)?
+    } else if let Some(toml_vis) = clean(bh.visibility.clone()) {
+        ByondHubVisibility::parse(&toml_vis)?
+    } else {
+        ByondHubVisibility::Auto
+    };
+
+    let password = if let Some(path) = parse_cli_flag_str(args, "--byond-hub-password-file")? {
+        read_secret_file(&path, cwd, "--byond-hub-password-file")?
+    } else if let Some(env_pw) = lookup_env("DMRUN_BYOND_HUB_PASSWORD").filter(|s| !s.is_empty()) {
+        Some(env_pw)
+    } else if let Some(env_file) = clean(lookup_env("DMRUN_BYOND_HUB_PASSWORD_FILE")) {
+        read_secret_file(&env_file, cwd, "DMRUN_BYOND_HUB_PASSWORD_FILE")?
+    } else if let Some(toml_pw) = bh.password.as_deref().filter(|s| !s.is_empty()) {
+        Some(toml_pw.to_string())
+    } else if let Some(toml_file) = clean(bh.password_file.clone()) {
+        read_secret_file(&toml_file, toml_base, "[byond_hub].password_file")?
+    } else {
+        None
+    };
+
+    let address = clean(parse_cli_flag_str(args, "--byond-hub-address")?)
+        .or_else(|| clean(lookup_env("DMRUN_BYOND_HUB_ADDRESS")))
+        .or_else(|| clean(bh.address.clone()));
+
+    Ok(ByondHubConfig {
+        hub,
+        password,
+        visibility,
+        address,
+    })
+}
+
 fn resolve_run_settings(
     args: &[String],
     cwd: &Path,
@@ -1581,6 +1788,8 @@ fn resolve_run_settings(
         .or(toml.config.server.byond_native)
         .filter(|&port| port != 0);
 
+    let byond_hub = resolve_byond_hub_config(args, cwd, &toml, &mut lookup_env)?;
+
     let lenient = if args.iter().any(|a| a == "--lenient") {
         true
     } else if args.iter().any(|a| a == "--no-lenient") {
@@ -1625,6 +1834,7 @@ fn resolve_run_settings(
         ws_port,
         byond_topic_port,
         byond_native_port,
+        byond_hub,
         lenient,
         extra_defines,
         max_players,
@@ -1820,6 +2030,13 @@ url = "{default_hub}"
 # token = ""
 token_file = "{default_token_file}"
 heartbeat_secs = 45
+
+# [byond_hub]
+# Optional BYOND Hub (hub.byond.com) live listing overrides (requires byond_native).
+# hub = "Exadv1.SpaceStation13"
+# visibility = "auto"   # auto | visible | hidden
+# password_file = "secrets/byond-hub-password.txt"
+# address = "play.example.com:8382"
 
 [sso]
 # Optional community SSO provider settings (env vars override these).
@@ -2816,7 +3033,7 @@ const USAGE: &[&str] = &[
     "dmrun atelier-index file.dme [--config <dmrun.toml>] [--lenient] [-D <define>]",
     "dmrun prewarm [file.dme] [--config <dmrun.toml>] [--lenient] [-D <define>]",
     "dmrun shadow-boot [file.dme] [--config <dmrun.toml>] [--lenient] [--allow-parse-errors] [-D <define>] [--timeout <secs>] [--ticks <n>] [--max-runtime-errors <n>]",
-    "dmrun run [file.dme] [--config <dmrun.toml>] [--http 8380] [--ws <legacy-port>] [--byond-topic <port>] [--byond-native <port>] [--byond-rsc <file>] [--allow-parse-errors] [--no-cache] [--fast-init|--no-fast-init] [--hot-reload|--watch] [--hot-reload-interval MS] [--hot-reload-reboot-types PATH[,PATH...]] [--hot-reload-reboot-on-new-vars] [--hot-reload-post-proc PROC] [--hot-reload-rollback-window-ms MS] [--hot-reload-rollback-threshold N] [--hot-reload-rollback-burst-ms MS] [--auto-reboot-idle SECS] [--behind-proxy] [--auth-mode legacy|email|email-verify|pubkey] [--asset-cdn-url <https-url>] [--hub [url|auto]]... [--hub-token <secret>] [--hub-token-file <path>] [--server-id <id>] [--server-name <name>] [--public-url <url>] [--web-url <url>] [--max-players N] [--max-conns-per-ip N] [--prune-icons-days DAYS] [--warm-next-round auto|snapshot|live|round-end|off] [--replay-dir <dir>] [--replay-checkpoint-interval N] [--record-replay <file.dmreplay>] [--replay <file.dmreplay> [--replay-verify]] [--save-snapshot <file.dmsnap>] [--load-snapshot <file.dmsnap> [--allow-snapshot-fallback]] [--map <file.dmm>]... [--start-paused]",
+    "dmrun run [file.dme] [--config <dmrun.toml>] [--http 8380] [--ws <legacy-port>] [--byond-topic <port>] [--byond-native <port>] [--byond-rsc <file>] [--byond-hub <hub>] [--byond-hub-visibility auto|visible|hidden] [--byond-hub-visible|--no-byond-hub] [--byond-hub-password-file <path>] [--byond-hub-address <host:port>] [--allow-parse-errors] [--no-cache] [--fast-init|--no-fast-init] [--hot-reload|--watch] [--hot-reload-interval MS] [--hot-reload-reboot-types PATH[,PATH...]] [--hot-reload-reboot-on-new-vars] [--hot-reload-post-proc PROC] [--hot-reload-rollback-window-ms MS] [--hot-reload-rollback-threshold N] [--hot-reload-rollback-burst-ms MS] [--auto-reboot-idle SECS] [--behind-proxy] [--auth-mode legacy|email|email-verify|pubkey] [--asset-cdn-url <https-url>] [--hub [url|auto]]... [--hub-token <secret>] [--hub-token-file <path>] [--server-id <id>] [--server-name <name>] [--public-url <url>] [--web-url <url>] [--max-players N] [--max-conns-per-ip N] [--prune-icons-days DAYS] [--warm-next-round auto|snapshot|live|round-end|off] [--replay-dir <dir>] [--replay-checkpoint-interval N] [--record-replay <file.dmreplay>] [--replay <file.dmreplay> [--replay-verify]] [--save-snapshot <file.dmsnap>] [--load-snapshot <file.dmsnap> [--allow-snapshot-fallback]] [--map <file.dmm>]... [--start-paused]",
     "dmrun --replay-inspect <file.dmreplay>",
     "dmrun --snapshot-inspect <file.dmsnap>",
     "dmrun batch-diff [--dir tests/diff] [--manifest <file>] [--vm both|on|off] [--gc-verify] [--jobs N] [--ticks 5000] [--json] [--quiet] [names...]",
@@ -3717,5 +3934,106 @@ secret = "sso-secret"
         assert!(ok, "jemalloc _rjem_mallctl tcache flush & arena purge should succeed");
         #[cfg(not(all(target_os = "linux", feature = "jemalloc")))]
         let _ = ok;
+    }
+
+    #[test]
+    fn byond_hub_config_precedence_secret_file_validation_and_address_parsing() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().join("cwd");
+        std::fs::create_dir_all(&cwd).unwrap();
+        std::fs::write(cwd.join("world.dme"), "").unwrap();
+        std::fs::write(cwd.join("toml-pw.txt"), "toml-file-secret\n").unwrap();
+        std::fs::write(cwd.join("cli-pw.txt"), "cli-file-secret\r\n").unwrap();
+        std::fs::write(
+            cwd.join("dmrun.toml"),
+            r#"
+[server]
+dme = "world.dme"
+
+[byond_hub]
+hub = "Toml.Hub"
+password_file = "toml-pw.txt"
+visibility = "visible"
+address = "toml.example.com:8382"
+"#,
+        )
+        .unwrap();
+
+        let args = |xs: &[&str]| xs.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+
+        // 1. TOML values apply when CLI and env are unset; Debug masks password.
+        let from_toml = resolve_run_settings(&args(&["dmrun", "run"]), &cwd, |_| None).unwrap();
+        assert_eq!(from_toml.byond_hub.hub.as_deref(), Some("Toml.Hub"));
+        assert_eq!(from_toml.byond_hub.password.as_deref(), Some("toml-file-secret"));
+        assert_eq!(from_toml.byond_hub.visibility, ByondHubVisibility::Visible);
+        assert_eq!(from_toml.byond_hub.address.as_deref(), Some("toml.example.com:8382"));
+        assert!(!format!("{:?}", from_toml.byond_hub).contains("toml-file-secret"));
+
+        // 2. Env overrides TOML.
+        let from_env = resolve_run_settings(&args(&["dmrun", "run"]), &cwd, |k| match k {
+            "DMRUN_BYOND_HUB" => Some("Env.Hub".into()),
+            "DMRUN_BYOND_HUB_VISIBILITY" => Some("hidden".into()),
+            "DMRUN_BYOND_HUB_PASSWORD" => Some("env-secret".into()),
+            "DMRUN_BYOND_HUB_ADDRESS" => Some("env.example.com:9000".into()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(from_env.byond_hub.hub.as_deref(), Some("Env.Hub"));
+        assert_eq!(from_env.byond_hub.password.as_deref(), Some("env-secret"));
+        assert_eq!(from_env.byond_hub.visibility, ByondHubVisibility::Hidden);
+        assert_eq!(from_env.byond_hub.address.as_deref(), Some("env.example.com:9000"));
+
+        // 3. CLI overrides Env and TOML; positional DME skips BYOND hub flag values.
+        let cli_args = args(&[
+            "dmrun",
+            "run",
+            "--byond-hub",
+            "Exadv1/SpaceStation13",
+            "--byond-hub-visible",
+            "--byond-hub-password-file",
+            "cli-pw.txt",
+            "--byond-hub-address",
+            "cli.example.com:7777",
+            "world.dme",
+        ]);
+        validate_run_cli_flags(&cli_args).unwrap();
+        assert_eq!(find_run_positional_dme(&cli_args), Some(PathBuf::from("world.dme")));
+        let from_cli = resolve_run_settings(&cli_args, &cwd, |k| match k {
+            "DMRUN_BYOND_HUB" => Some("Env.Hub".into()),
+            "DMRUN_BYOND_HUB_VISIBILITY" => Some("hidden".into()),
+            "DMRUN_BYOND_HUB_PASSWORD" => Some("env-secret".into()),
+            "DMRUN_BYOND_HUB_ADDRESS" => Some("env.example.com:9000".into()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(from_cli.byond_hub.hub.as_deref(), Some("Exadv1/SpaceStation13"));
+        assert_eq!(from_cli.byond_hub.password.as_deref(), Some("cli-file-secret"));
+        assert_eq!(from_cli.byond_hub.visibility, ByondHubVisibility::Visible);
+        assert_eq!(from_cli.byond_hub.address.as_deref(), Some("cli.example.com:7777"));
+
+        // 4. --no-byond-hub forces Hidden; plaintext --byond-hub-password CLI flag is rejected.
+        let hidden_args = args(&["dmrun", "run", "--byond-hub-visible", "--no-byond-hub", "world.dme"]);
+        validate_run_cli_flags(&hidden_args).unwrap();
+        let hidden = resolve_run_settings(&hidden_args, &cwd, |_| None).unwrap();
+        assert_eq!(hidden.byond_hub.visibility, ByondHubVisibility::Hidden);
+        assert!(validate_run_cli_flags(&args(&["dmrun", "run", "--byond-hub-password", "leak"])).is_err());
+
+        // 5. Invalid visibility rejected.
+        assert!(
+            resolve_run_settings(
+                &args(&["dmrun", "run", "--byond-hub-visibility", "bogus"]),
+                &cwd,
+                |_| None,
+            )
+            .is_err()
+        );
+
+        // 6. Address parser handles IPv4, hostname, IPv6, port-only, and byond:// prefix.
+        assert_eq!(parse_byond_hub_address("play.example.com:8382"), (Some("play.example.com"), Some(8382)));
+        assert_eq!(parse_byond_hub_address("play.example.com"), (Some("play.example.com"), None));
+        assert_eq!(parse_byond_hub_address("[2001:db8::1]:8382"), (Some("2001:db8::1"), Some(8382)));
+        assert_eq!(parse_byond_hub_address("byond://1.2.3.4:7777/"), (Some("1.2.3.4"), Some(7777)));
+        assert_eq!(parse_byond_hub_address(":8382"), (None, Some(8382)));
+        assert_eq!(parse_byond_hub_address(""), (None, None));
     }
 }

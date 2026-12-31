@@ -1245,3 +1245,112 @@ test("creating a new sprite file from an open sprite tab keeps the active tab an
     }
   });
 });
+
+test("settingsDock renders BYOND Hub controls, write-only password UX, clear payload, and live badge", async () => {
+  await withDom(async ({ dom, services }) => {
+    const savedPayloads = [];
+    services.withBrowse = (_ctx, f) => f;
+    services.saveInstance = async (_path, body) => { savedPayloads.push(body); };
+    services.tags = () => services.el("div");
+    services.area = (v = "") => { const a = services.el("textarea"); a.value = v; return a; };
+    services.numeric = (v = "", min, max) => {
+      const i = services.input(String(v), "number");
+      if (min != null) i.min = String(min);
+      if (max != null) i.max = String(max);
+      return i;
+    };
+    services.action = (text, fn, cls = "") => {
+      const b = services.el("button", cls, text);
+      b.type = "button";
+      b.onclick = fn;
+      return b;
+    };
+    services.copy = () => {};
+
+    const mod = await import(bundleModule('export { settingsDock } from "./server-dock"; export { ServerEdits } from "./server-settings";', "../src/desk/") + "#byond-hub-dock");
+    const inst = {
+      id: "hub1", name: "HubOne", repo_url: "https://example.org/a.git", branch: "master", dme_path: "a.dme",
+      auto_pull_interval_mins: 0, auto_deploy_mode: "manual", webhook_secret: "sec", http_port: 8380,
+      bind_addr: "127.0.0.1", byond_native_port: 8382, byond_topic_port: 8382,
+      byond_hub: "Exadv1.SpaceStation13", byond_hub_visibility: "visible",
+      byond_hub_password_configured: true, byond_hub_address: "play.example:8382",
+      lenient: true, fast_init: true, no_cache: false, hot_reload: true, hot_reload_watch: true,
+      defines: [], auth_mode: "legacy", server_name: "", server_desc: "", server_region: "", server_tags: [],
+      public_url: "", hub_url: "", hub_public_key: "", admin_token: "", auto_start: false, auto_restart: false,
+      extra_args: [], extra_env: {}, test_merges: [], resolved_worktree_dir: "/srv/hub1", webhook_path: "/wh",
+      runtime: {
+        state: "running", git_dirty: false, pending_deploy: false, crash_count: 0,
+        telemetry: {
+          online: true, ready: true, phase: "ready", players: 5, tick: 100, tick_lag_ms: 50,
+          uptime_secs: 60, boot: 1, sampled_at_ms: Date.now(),
+          byond_hub: {
+            enabled: true, hub: "Exadv1.SpaceStation13", visibility: "visible",
+            address: "play.example:8382", registered: true, password_configured: true,
+            last_heartbeat_age_secs: 8, last_error: null, status_text: "Lobby", players: 5,
+          },
+        },
+      },
+    };
+    const life = new dom.window.AbortController();
+    const edits = new mod.ServerEdits();
+    const layout = { right: 320, rightOpen: true, sections: { "server:byond_hub": true } };
+    const desk = { layout, saveLayout: (p) => Object.assign(layout, p), edits: () => edits, changed: () => {}, editLive: () => {}, sampled: () => {} };
+    const ctx = {
+      root: dom.window.document.body, signal: life.signal, instances: [inst], info: {}, selected: "hub1", embedded: false,
+      can: () => true, navigate: () => {}, refresh: async () => {}, sampleFleet: async () => [inst], create: () => {},
+    };
+    const dock = mod.settingsDock({ ctx, instance: inst, path: "instances/hub1", desk, edits, sync: async () => ({}) });
+    edits.changed = () => dock.redraw();
+    dom.window.document.body.append(...dock.nodes);
+
+    // Compact dock badge shows registered state and hub path.
+    const badge = dom.window.document.querySelector(".dk-srv-hub-bar");
+    assert.equal(badge.hidden, false);
+    assert.match(badge.textContent, /srv_byondHub_registered/);
+    assert.match(badge.textContent, /Exadv1\.SpaceStation13/);
+
+    // Write-only password input shows configured placeholder and clear checkbox is visible.
+    const pwInput = dom.window.document.querySelector('input[aria-label="srv_f_byond_hub_password"]');
+    assert.equal(pwInput.type, "password");
+    assert.equal(pwInput.value, "");
+    assert.equal(pwInput.placeholder, "srv_byondHub_pwConfigured");
+    const clearRow = [...dom.window.document.querySelectorAll(".dk-fl")].find((r) => r.textContent.includes("srv_f_clear_byond_hub_password"));
+    assert.ok(clearRow && !clearRow.hidden);
+
+    // Editing hub path and saving omits password (preserving stored secret).
+    const hubInput = dom.window.document.querySelector('input[aria-label="srv_f_byond_hub"]');
+    hubInput.value = "Exadv1.NewStation";
+    hubInput.oninput();
+    const saveBtn = dom.window.document.querySelector("button.primary");
+    saveBtn.click();
+    await new Promise((r) => setTimeout(r, 10));
+    assert.deepEqual(savedPayloads.at(-1), { byond_hub: "Exadv1.NewStation" });
+
+    // Toggling clear password disables password input and sends { clear_byond_hub_password: true }.
+    const clearBox = clearRow.querySelector('input[type="checkbox"]');
+    clearBox.checked = true;
+    clearBox.onchange();
+    assert.equal(pwInput.disabled, true);
+    saveBtn.click();
+    await new Promise((r) => setTimeout(r, 10));
+    assert.deepEqual(savedPayloads.at(-1), { clear_byond_hub_password: true });
+
+    // Updating instance to password_configured=false hides clear checkbox and switches placeholder.
+    const unsetInst = {
+      ...inst,
+      byond_hub_password_configured: false,
+      runtime: {
+        ...inst.runtime,
+        telemetry: {
+          ...inst.runtime.telemetry,
+          byond_hub: { ...inst.runtime.telemetry.byond_hub, registered: false, last_error: "Hub declined" },
+        },
+      },
+    };
+    dock.update(unsetInst, { fresh: unsetInst.runtime.telemetry, running: true, review: false, switching: false, prepared: false, allowed: {} });
+    assert.equal(pwInput.placeholder, "srv_byondHub_pwUnset");
+    assert.equal(clearRow.hidden, true);
+    assert.match(badge.textContent, /srv_byondHub_error/);
+    life.abort();
+  });
+});

@@ -2,11 +2,14 @@
 //! Both identify this boot by the same 32-bit ID, including after reconnects.
 use super::{connect_stream, invalid, runsub_decrypt, runsub_encrypt};
 use md5::{Digest, Md5};
+use std::fmt;
 use std::io::{self, Read, Write};
-use std::sync::{mpsc, Mutex, OnceLock};
+use std::sync::{mpsc, Arc, Mutex, Once, OnceLock};
 use std::time::{Duration, Instant};
 
 const DEFAULT_UPDATE_DEBOUNCE: Duration = Duration::from_secs(10);
+const DEFAULT_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
+const DEFAULT_HUB_ENDPOINT: &str = "hub.byond.com:6001";
 
 fn md5(text: &str) -> String {
     format!("{:x}", Md5::digest(text.as_bytes()))
@@ -54,6 +57,111 @@ pub struct Listing {
     pub players: u32,
     pub game_state: u32,
     pub version: u32,
+}
+
+impl fmt::Debug for Listing {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Listing")
+            .field("hub", &self.hub)
+            .field(
+                "password",
+                if self.password.is_empty() {
+                    &""
+                } else {
+                    &"<redacted>"
+                },
+            )
+            .field("name", &self.name)
+            .field("status", &self.status)
+            .field("port", &self.port)
+            .field("players", &self.players)
+            .field("game_state", &self.game_state)
+            .field("version", &self.version)
+            .finish()
+    }
+}
+
+/// Read-only status snapshot of BYOND Hub registration state.
+/// Never contains the Hub password itself — only `password_configured`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ByondHubStatus {
+    pub enabled: bool,
+    pub hub: String,
+    pub visibility: String,
+    pub address: String,
+    pub registered: bool,
+    pub password_configured: bool,
+    pub last_heartbeat_age_secs: Option<u64>,
+    pub last_error: Option<String>,
+    pub status_text: String,
+    pub players: u32,
+}
+
+pub type StatusSnapshot = ByondHubStatus;
+
+impl ByondHubStatus {
+    pub fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "enabled": self.enabled,
+            "hub": self.hub,
+            "visibility": self.visibility,
+            "address": self.address,
+            "registered": self.registered,
+            "password_configured": self.password_configured,
+            "last_heartbeat_age_secs": self.last_heartbeat_age_secs,
+            "last_error": self.last_error,
+            "status_text": self.status_text,
+            "players": self.players,
+        })
+    }
+}
+
+/// Desired world-level BYOND Hub state observed by the server tick, including
+/// hidden or unadvertised worlds so status endpoints still report configuration.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WorldHubSnapshot {
+    pub hub: String,
+    pub visible: bool,
+    pub password_configured: bool,
+    pub status_text: String,
+    pub players: u32,
+    pub port: u16,
+}
+
+#[derive(Default)]
+struct HubState {
+    configured_address: String,
+    hub: String,
+    visible: bool,
+    password_configured: bool,
+    status_text: String,
+    players: u32,
+    port: u16,
+    registered: bool,
+    last_heartbeat_at: Option<Instant>,
+    last_error: Option<String>,
+}
+
+impl HubState {
+    fn snapshot(&self) -> ByondHubStatus {
+        let hub = self.hub.trim().to_string();
+        ByondHubStatus {
+            enabled: !hub.is_empty(),
+            hub,
+            visibility: if self.visible {
+                "visible".to_string()
+            } else {
+                "hidden".to_string()
+            },
+            address: self.configured_address.clone(),
+            registered: self.registered,
+            password_configured: self.password_configured,
+            last_heartbeat_age_secs: self.last_heartbeat_at.map(|t| t.elapsed().as_secs()),
+            last_error: self.last_error.clone(),
+            status_text: self.status_text.clone(),
+            players: self.players,
+        }
+    }
 }
 
 fn string(out: &mut Vec<u8>, value: &str) -> io::Result<()> {
@@ -154,9 +262,19 @@ impl Publisher {
         Self::with_debounce(address, interval, Duration::ZERO)
     }
 
+    #[cfg(test)]
     fn with_debounce(address: String, interval: Duration, debounce: Duration) -> Self {
+        Self::with_state(address, interval, debounce, Arc::new(Mutex::new(HubState::default())))
+    }
+
+    fn with_state(
+        address: String,
+        interval: Duration,
+        debounce: Duration,
+        state: Arc<Mutex<HubState>>,
+    ) -> Self {
         let (tx, rx) = mpsc::channel();
-        std::thread::spawn(move || worker(&address, interval, debounce, rx));
+        std::thread::spawn(move || worker(&address, interval, debounce, rx, state));
         Self { tx, last: None }
     }
 
@@ -175,7 +293,13 @@ impl Publisher {
     }
 }
 
-fn worker(address: &str, interval: Duration, debounce: Duration, rx: mpsc::Receiver<Command>) {
+fn worker(
+    address: &str,
+    interval: Duration,
+    debounce: Duration,
+    rx: mpsc::Receiver<Command>,
+    state: Arc<Mutex<HubState>>,
+) {
     let id = rand::random::<u32>();
     let mut desired: Option<Listing> = None;
     let mut published: Option<Listing> = None;
@@ -227,6 +351,10 @@ fn worker(address: &str, interval: Duration, debounce: Duration, rx: mpsc::Recei
                     last_publish_at = None;
                     next_heartbeat_at = None;
                     pending_publish_at = None;
+                    if let Ok(mut st) = state.lock() {
+                        st.registered = false;
+                        st.last_error = None;
+                    }
                 }
             }
             if let Some(listing) = &desired {
@@ -238,11 +366,20 @@ fn worker(address: &str, interval: Duration, debounce: Duration, rx: mpsc::Recei
                     let seconds = exchange(address, 0xae, &ping)?;
                     confirmed = seconds > 0;
                     if confirmed {
+                        let done_at = Instant::now();
                         next_heartbeat_at =
-                            Some(Instant::now() + interval.max(Duration::from_secs(seconds as u64)));
+                            Some(done_at + interval.max(Duration::from_secs(seconds as u64)));
+                        if let Ok(mut st) = state.lock() {
+                            st.registered = true;
+                            st.last_heartbeat_at = Some(done_at);
+                            st.last_error = None;
+                        }
                     } else {
                         heartbeat_expired = true;
                         next_heartbeat_at = None;
+                        if let Ok(mut st) = state.lock() {
+                            st.registered = false;
+                        }
                     }
                 }
                 let now = Instant::now();
@@ -277,6 +414,11 @@ fn worker(address: &str, interval: Duration, debounce: Duration, rx: mpsc::Recei
                 confirmed = true;
                 let done_at = Instant::now();
                 last_publish_at = Some(done_at);
+                if let Ok(mut st) = state.lock() {
+                    st.registered = true;
+                    st.last_heartbeat_at = Some(done_at);
+                    st.last_error = None;
+                }
                 if next_heartbeat_at.is_none_or(|due| due <= done_at) {
                     next_heartbeat_at = Some(done_at + interval);
                 }
@@ -284,50 +426,196 @@ fn worker(address: &str, interval: Duration, debounce: Duration, rx: mpsc::Recei
             Ok(())
         })();
         if let Some(done) = stopping {
+            if let Ok(mut st) = state.lock() {
+                st.registered = false;
+            }
             let _ = done.send(());
             break;
         }
         if let Err(error) = result {
             eprintln!("[hub] {error}");
+            if let Ok(mut st) = state.lock() {
+                st.registered = false;
+                st.last_error = Some(error.to_string());
+            }
             pending_publish_at = None;
             next_heartbeat_at = Some(Instant::now() + interval);
         }
     }
 }
 
-static PUBLISHER: OnceLock<Mutex<Option<Publisher>>> = OnceLock::new();
+/// Manages BYOND Hub registration, heartbeats, external address override, and
+/// live status reporting without ever exposing Hub passwords.
+pub struct ByondHubManager {
+    hub_endpoint: Option<String>,
+    interval: Duration,
+    debounce: Duration,
+    register_atexit: bool,
+    publisher: Mutex<Option<Publisher>>,
+    state: Arc<Mutex<HubState>>,
+}
+
+impl fmt::Debug for ByondHubManager {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ByondHubManager")
+            .field("hub_endpoint", &self.hub_endpoint)
+            .field("status", &self.status())
+            .finish()
+    }
+}
+
+impl Default for ByondHubManager {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ByondHubManager {
+    pub fn new() -> Self {
+        Self {
+            hub_endpoint: None,
+            interval: DEFAULT_HEARTBEAT_INTERVAL,
+            debounce: DEFAULT_UPDATE_DEBOUNCE,
+            register_atexit: false,
+            publisher: Mutex::new(None),
+            state: Arc::new(Mutex::new(HubState::default())),
+        }
+    }
+
+    pub fn with_endpoint(hub_endpoint: String, interval: Duration, debounce: Duration) -> Self {
+        Self {
+            hub_endpoint: Some(hub_endpoint),
+            interval,
+            debounce,
+            register_atexit: false,
+            publisher: Mutex::new(None),
+            state: Arc::new(Mutex::new(HubState::default())),
+        }
+    }
+
+    pub fn global() -> &'static Self {
+        static MANAGER: OnceLock<ByondHubManager> = OnceLock::new();
+        MANAGER.get_or_init(|| Self {
+            hub_endpoint: None,
+            interval: DEFAULT_HEARTBEAT_INTERVAL,
+            debounce: DEFAULT_UPDATE_DEBOUNCE,
+            register_atexit: true,
+            publisher: Mutex::new(None),
+            state: Arc::new(Mutex::new(HubState::default())),
+        })
+    }
+
+    /// Set the configured external address (e.g. `host:port`) reported in Hub status.
+    pub fn configure_address(&self, address: String) {
+        if let Ok(mut st) = self.state.lock() {
+            st.configured_address = address.trim().to_string();
+        }
+    }
+
+    /// Return a read-only status snapshot. Never includes the Hub password.
+    pub fn status(&self) -> ByondHubStatus {
+        self.state
+            .lock()
+            .map(|st| st.snapshot())
+            .unwrap_or_else(|e| e.into_inner().snapshot())
+    }
+
+    pub fn to_json(&self) -> serde_json::Value {
+        self.status().to_json()
+    }
+
+    /// Record the world's observed Hub settings and optionally publish or withdraw
+    /// the live listing on the background publisher worker.
+    pub fn sync(&self, snapshot: WorldHubSnapshot, listing: Option<Listing>) {
+        let has_publisher = self.publisher.lock().is_ok_and(|p| p.is_some());
+        if let Ok(mut st) = self.state.lock() {
+            st.hub = snapshot.hub.trim().to_string();
+            st.visible = snapshot.visible;
+            st.password_configured = snapshot.password_configured;
+            st.status_text = snapshot.status_text;
+            st.players = snapshot.players;
+            st.port = snapshot.port;
+            if listing.is_none() && !has_publisher {
+                st.registered = false;
+            }
+        }
+        self.publish_listing(listing);
+    }
+
+    /// Publish or withdraw a listing directly, deriving status metadata from `listing`.
+    pub fn update(&self, listing: Option<Listing>) {
+        if let Ok(mut st) = self.state.lock() {
+            if let Some(ref l) = listing {
+                st.hub = l.hub.trim().to_string();
+                st.visible = !st.hub.is_empty();
+                st.password_configured = !l.password.is_empty();
+                st.status_text = l.status.clone();
+                st.players = l.players;
+                st.port = l.port;
+            } else {
+                st.visible = false;
+            }
+        }
+        self.publish_listing(listing);
+    }
+
+    fn publish_listing(&self, listing: Option<Listing>) {
+        let mut guard = self.publisher.lock().unwrap();
+        if listing.is_none() && guard.is_none() {
+            return;
+        }
+        if self.register_atexit {
+            static ATEXIT: Once = Once::new();
+            ATEXIT.call_once(|| {
+                // DM shutdown() calls process::exit. Rust stack guards do not run there.
+                unsafe extern "C" {
+                    fn atexit(callback: extern "C" fn()) -> std::ffi::c_int;
+                }
+                unsafe {
+                    atexit(stop);
+                }
+            });
+        }
+        let endpoint = self.hub_endpoint.clone().unwrap_or_else(|| {
+            dmrun_core::settings::env_var("DMRUN_BYOND_HUB_ADDR")
+                .ok()
+                .filter(|a| !a.is_empty())
+                .unwrap_or_else(|| DEFAULT_HUB_ENDPOINT.into())
+        });
+        let worker = guard.get_or_insert_with(|| {
+            Publisher::with_state(endpoint, self.interval, self.debounce, Arc::clone(&self.state))
+        });
+        worker.update(listing);
+    }
+
+    pub fn stop(&self) {
+        if let Some(publisher) = self.publisher.lock().ok().and_then(|mut g| g.take()) {
+            publisher.stop();
+        }
+        if let Ok(mut st) = self.state.lock() {
+            st.registered = false;
+        }
+    }
+}
 
 pub fn update(listing: Option<Listing>) {
-    if listing.is_none() && PUBLISHER.get().is_none() {
-        return;
-    }
-    let mut publisher = PUBLISHER
-        .get_or_init(|| {
-            // DM shutdown() calls process::exit. Rust stack guards do not run there.
-            unsafe extern "C" {
-                fn atexit(callback: extern "C" fn()) -> std::ffi::c_int;
-            }
-            unsafe {
-                atexit(stop);
-            }
-            Mutex::new(None)
-        })
-        .lock()
-        .unwrap();
-    let worker = publisher.get_or_insert_with(|| {
-        let address = dmrun_core::settings::env_var("DMRUN_BYOND_HUB_ADDR")
-            .ok()
-            .filter(|a| !a.is_empty())
-            .unwrap_or_else(|| "hub.byond.com:6001".into());
-        Publisher::with_debounce(address, Duration::from_secs(30), DEFAULT_UPDATE_DEBOUNCE)
-    });
-    worker.update(listing);
+    ByondHubManager::global().update(listing);
+}
+
+pub fn sync(snapshot: WorldHubSnapshot, listing: Option<Listing>) {
+    ByondHubManager::global().sync(snapshot, listing);
+}
+
+pub fn status() -> ByondHubStatus {
+    ByondHubManager::global().status()
+}
+
+pub fn configure_address(address: String) {
+    ByondHubManager::global().configure_address(address);
 }
 
 pub extern "C" fn stop() {
-    if let Some(publisher) = PUBLISHER.get().and_then(|m| m.lock().ok()?.take()) {
-        publisher.stop();
-    }
+    ByondHubManager::global().stop();
 }
 
 #[cfg(test)]
@@ -781,5 +1069,198 @@ mod tests {
             "shutdown unpublish must bypass debounce"
         );
         hub.join().unwrap();
+    }
+
+    #[test]
+    fn manager_status_snapshot_address_configuration_and_password_masking() {
+        let server = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let endpoint = server.local_addr().unwrap().to_string();
+        let hub_thread = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut peer, _) = server.accept().unwrap();
+                peer.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+                read(&mut peer).unwrap();
+                let mut hello = [0; 29];
+                let key = 0x3344_5566u32;
+                hello[12..16].copy_from_slice(&key.to_le_bytes());
+                frame(&mut peer, 66, &hello).unwrap();
+                read(&mut peer).unwrap();
+                let (kind, body) = read(&mut peer).unwrap();
+                let plain = runsub_decrypt(&body, key).unwrap();
+                frame(&mut peer, 67, &runsub_encrypt(&[30, 0], key)).unwrap();
+                if kind == 170 && plain.get(4) == Some(&0) {
+                    break;
+                }
+            }
+        });
+
+        let mgr = ByondHubManager::with_endpoint(
+            endpoint,
+            Duration::from_secs(30),
+            Duration::ZERO,
+        );
+
+        // Initial snapshot before any config or registration.
+        let initial = mgr.status();
+        assert!(!initial.enabled);
+        assert_eq!(initial.hub, "");
+        assert_eq!(initial.visibility, "hidden");
+        assert_eq!(initial.address, "");
+        assert!(!initial.registered);
+        assert!(!initial.password_configured);
+        assert_eq!(initial.last_heartbeat_age_secs, None);
+        assert_eq!(initial.last_error, None);
+        assert_eq!(initial.players, 0);
+
+        // Configure external address (trims surrounding whitespace).
+        mgr.configure_address("  play.station13.example:8382  ".into());
+        assert_eq!(mgr.status().address, "play.station13.example:8382");
+
+        // Hidden world snapshot reports enabled + hidden + password_configured without registering.
+        mgr.sync(
+            WorldHubSnapshot {
+                hub: "Exadv1.SpaceStation13".into(),
+                visible: false,
+                password_configured: true,
+                status_text: "Lobby".into(),
+                players: 4,
+                port: 8382,
+            },
+            None,
+        );
+        let hidden = mgr.status();
+        assert!(hidden.enabled);
+        assert_eq!(hidden.hub, "Exadv1.SpaceStation13");
+        assert_eq!(hidden.visibility, "hidden");
+        assert!(!hidden.registered);
+        assert!(hidden.password_configured);
+        assert_eq!(hidden.status_text, "Lobby");
+        assert_eq!(hidden.players, 4);
+
+        // Publish live listing with a real password and verify masking across Debug & JSON.
+        let raw_pw = "SuperSecretHubPassword99!";
+        let wire_pw = listing_password(raw_pw);
+        let listing = Listing {
+            hub: "Exadv1.SpaceStation13".into(),
+            password: wire_pw.clone(),
+            name: "Station 13".into(),
+            status: "Round Active".into(),
+            port: 8382,
+            players: 17,
+            game_state: 1,
+            version: 1,
+        };
+        let listing_dbg = format!("{listing:?}");
+        assert!(!listing_dbg.contains(raw_pw));
+        assert!(!listing_dbg.contains(&wire_pw));
+        assert!(listing_dbg.contains("<redacted>"));
+
+        mgr.sync(
+            WorldHubSnapshot {
+                hub: "Exadv1.SpaceStation13".into(),
+                visible: true,
+                password_configured: true,
+                status_text: "Round Active".into(),
+                players: 17,
+                port: 8382,
+            },
+            Some(listing),
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let live = loop {
+            let s = mgr.status();
+            if s.registered {
+                break s;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for hub registration: {s:?}");
+            std::thread::sleep(Duration::from_millis(15));
+        };
+        assert!(live.enabled);
+        assert_eq!(live.hub, "Exadv1.SpaceStation13");
+        assert_eq!(live.visibility, "visible");
+        assert_eq!(live.address, "play.station13.example:8382");
+        assert!(live.registered);
+        assert!(live.password_configured);
+        assert!(live.last_heartbeat_age_secs.is_some());
+        assert_eq!(live.last_error, None);
+        assert_eq!(live.status_text, "Round Active");
+        assert_eq!(live.players, 17);
+
+        // Password must NEVER appear in Manager Debug, Status Debug, or JSON output.
+        let mgr_dbg = format!("{mgr:?}");
+        let status_dbg = format!("{live:?}");
+        let json_str = mgr.to_json().to_string();
+        for serialized in [&mgr_dbg, &status_dbg, &json_str] {
+            assert!(!serialized.contains(raw_pw), "raw password leaked in {serialized}");
+            assert!(!serialized.contains(&wire_pw), "wire password leaked in {serialized}");
+        }
+        let json_val = mgr.to_json();
+        assert_eq!(json_val["enabled"], true);
+        assert_eq!(json_val["registered"], true);
+        assert_eq!(json_val["password_configured"], true);
+        assert_eq!(json_val["address"], "play.station13.example:8382");
+        assert!(json_val.get("password").is_none());
+
+        // Stopping withdraws the listing and clears registered.
+        mgr.stop();
+        assert!(!mgr.status().registered);
+        hub_thread.join().unwrap();
+    }
+
+    #[test]
+    fn manager_records_last_error_when_hub_declines() {
+        let server = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let endpoint = server.local_addr().unwrap().to_string();
+        let hub_thread = std::thread::spawn(move || {
+            let (mut peer, _) = server.accept().unwrap();
+            peer.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            read(&mut peer).unwrap();
+            let mut hello = [0; 29];
+            let key = 0x7766_5544u32;
+            hello[12..16].copy_from_slice(&key.to_le_bytes());
+            frame(&mut peer, 66, &hello).unwrap();
+            read(&mut peer).unwrap();
+            let _ = read(&mut peer).unwrap();
+            // Negative code (-1 = 0xff) declines listing.
+            frame(&mut peer, 67, &runsub_encrypt(&[0xff, 0], key)).unwrap();
+        });
+
+        let mgr = ByondHubManager::with_endpoint(
+            endpoint,
+            Duration::from_secs(30),
+            Duration::ZERO,
+        );
+        mgr.update(Some(Listing {
+            hub: "Bad.Hub".into(),
+            password: listing_password("wrong"),
+            name: "Declined".into(),
+            status: "Boot".into(),
+            port: 8382,
+            players: 0,
+            game_state: 0,
+            version: 0,
+        }));
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let snap = loop {
+            let s = mgr.status();
+            if s.last_error.is_some() {
+                break s;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for error: {s:?}");
+            std::thread::sleep(Duration::from_millis(15));
+        };
+        assert!(!snap.registered);
+        assert!(
+            snap.last_error
+                .as_deref()
+                .is_some_and(|e| e.contains("declined")),
+            "unexpected error: {:?}",
+            snap.last_error
+        );
+        assert!(!format!("{snap:?}").contains("wrong"));
+        mgr.stop();
+        hub_thread.join().unwrap();
     }
 }

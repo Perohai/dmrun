@@ -3356,3 +3356,160 @@ fn hot_reload_sync_runs_build_command_with_triggers_and_manual_build_api() {
     let (st, _) = http_json("POST", &format!("{instance}/stop"), owner, &[], None);
     assert_eq!(st, 200);
 }
+
+#[test]
+fn byond_hub_settings_secret_hygiene_permissions_and_rbac() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data = tmp.path().join("studio-data");
+    let handle = spawn_for_test(StudioConfig {
+        http_port: 0,
+        data_dir: data.clone(),
+        workspace_root: workspace_root_dir(),
+        token: Some("owner-secret-token".into()),
+        no_auth: false,
+        ..Default::default()
+    })
+    .unwrap();
+    let api = format!("{}/api/v1", handle.base_url());
+    let owner = Some("owner-secret-token");
+
+    // Create a non-owner operator token to verify RBAC gating.
+    let (st, tok_resp) = http_json(
+        "POST",
+        &format!("{api}/access/tokens"),
+        owner,
+        &[],
+        Some(&json!({
+            "label": "Operator Bob",
+            "role": "operator",
+            "allowed_instances": [],
+        })),
+    );
+    assert_eq!(st, 201, "{tok_resp}");
+    let op_tok = tok_resp["token"].as_str().unwrap().to_string();
+
+    // 1. Owner creates an instance with BYOND Hub settings including a write-only password.
+    let secret_pw = "UltraSecretByondHubPw_2026!";
+    let (st, created) = http_json(
+        "POST",
+        &format!("{api}/instances"),
+        owner,
+        &[],
+        Some(&json!({
+            "id": "hub-station",
+            "name": "Hub Station",
+            "http_port": 18412,
+            "byond_native_port": 18413,
+            "byond_hub": "Exadv1.SpaceStation13",
+            "byond_hub_visibility": "visible",
+            "byond_hub_password": secret_pw,
+            "byond_hub_address": "play.station.example:18413",
+        })),
+    );
+    assert_eq!(st, 201, "{created}");
+    assert_eq!(created["instance"]["byond_hub"], "Exadv1.SpaceStation13");
+    assert_eq!(created["instance"]["byond_hub_visibility"], "visible");
+    assert_eq!(created["instance"]["byond_hub_address"], "play.station.example:18413");
+    assert_eq!(created["instance"]["byond_hub_password_configured"], true);
+    assert!(created["instance"].get("byond_hub_password").is_none());
+    assert!(!created.to_string().contains(secret_pw));
+
+    // 2. GET /api/v1/instances and GET /api/v1/instances/:id NEVER return the password.
+    let (st, list_resp) = http_json("GET", &format!("{api}/instances"), owner, &[], None);
+    assert_eq!(st, 200, "{list_resp}");
+    assert!(!list_resp.to_string().contains(secret_pw));
+    assert_eq!(list_resp["instances"][0]["byond_hub_password_configured"], true);
+    assert!(list_resp["instances"][0].get("byond_hub_password").is_none());
+
+    let (st, single_resp) =
+        http_json("GET", &format!("{api}/instances/hub-station"), owner, &[], None);
+    assert_eq!(st, 200, "{single_resp}");
+    assert!(!single_resp.to_string().contains(secret_pw));
+    assert_eq!(single_resp["instance"]["byond_hub_password_configured"], true);
+    assert!(single_resp["instance"].get("byond_hub_password").is_none());
+
+    // 3. studio-state.json is persisted with owner-only 0600 permissions.
+    let state_file = data.join("studio-state.json");
+    assert!(state_file.is_file());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&state_file).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "studio-state.json must have 0600 permissions, got {mode:o}");
+    }
+
+    // 4. Non-owner is rejected (403) from editing any byond_hub* setting.
+    for payload in [
+        json!({"byond_hub": "Evil.Hub"}),
+        json!({"byond_hub_visibility": "hidden"}),
+        json!({"byond_hub_address": "evil.example:8382"}),
+        json!({"byond_hub_password": "hijacked"}),
+        json!({"clear_byond_hub_password": true}),
+    ] {
+        let (st, denied) = http_json(
+            "PATCH",
+            &format!("{api}/instances/hub-station"),
+            Some(&op_tok),
+            &[],
+            Some(&payload),
+        );
+        assert_eq!(st, 403, "expected 403 for non-owner payload {payload}: {denied}");
+    }
+
+    // 5. Invalid visibility is rejected with 400.
+    let (st, bad_vis) = http_json(
+        "PATCH",
+        &format!("{api}/instances/hub-station"),
+        owner,
+        &[],
+        Some(&json!({"byond_hub_visibility": "unlisted"})),
+    );
+    assert_eq!(st, 400, "{bad_vis}");
+
+    // 6. Unrelated config edits preserve the stored password.
+    let (st, edited) = http_json(
+        "PATCH",
+        &format!("{api}/instances/hub-station"),
+        owner,
+        &[],
+        Some(&json!({"server_name": "Hub Station Renamed"})),
+    );
+    assert_eq!(st, 200, "{edited}");
+    assert_eq!(edited["instance"]["byond_hub_password_configured"], true);
+    assert!(!edited.to_string().contains(secret_pw));
+
+    // 7. Restart Studio from the same data dir and verify persistence + password preservation.
+    drop(handle);
+    let handle2 = spawn_for_test(StudioConfig {
+        http_port: 0,
+        data_dir: data.clone(),
+        workspace_root: workspace_root_dir(),
+        token: Some("owner-secret-token".into()),
+        no_auth: false,
+        ..Default::default()
+    })
+    .unwrap();
+    let api2 = format!("{}/api/v1", handle2.base_url());
+    let (st, reloaded) =
+        http_json("GET", &format!("{api2}/instances/hub-station"), owner, &[], None);
+    assert_eq!(st, 200, "{reloaded}");
+    assert_eq!(reloaded["instance"]["byond_hub"], "Exadv1.SpaceStation13");
+    assert_eq!(reloaded["instance"]["byond_hub_visibility"], "visible");
+    assert_eq!(reloaded["instance"]["byond_hub_address"], "play.station.example:18413");
+    assert_eq!(reloaded["instance"]["byond_hub_password_configured"], true);
+    assert!(!reloaded.to_string().contains(secret_pw));
+
+    // 8. Clear password via clear_byond_hub_password: true.
+    let (st, cleared) = http_json(
+        "PATCH",
+        &format!("{api2}/instances/hub-station"),
+        owner,
+        &[],
+        Some(&json!({"clear_byond_hub_password": true})),
+    );
+    assert_eq!(st, 200, "{cleared}");
+    assert_eq!(cleared["instance"]["byond_hub_password_configured"], false);
+    assert!(cleared["instance"].get("byond_hub_password").is_none());
+    let persisted_raw = fs::read_to_string(&state_file).unwrap();
+    assert!(!persisted_raw.contains(secret_pw));
+}

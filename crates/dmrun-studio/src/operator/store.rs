@@ -13,6 +13,15 @@ const STATE_FILE_NAME: &str = "studio-state.json";
 
 pub const VALID_DEPLOY_MODES: &[&str] = &["hot_reload", "round_end", "immediate", "manual"];
 pub const VALID_AUTH_MODES: &[&str] = &["legacy", "pubkey", "email", "email-verify", "sso"];
+pub const VALID_BYOND_HUB_VISIBILITIES: &[&str] = &["auto", "visible", "hidden"];
+
+fn deserialize_optional_nullable<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::Deserialize<'de>,
+{
+    Deserialize::deserialize(deserializer).map(Some)
+}
 
 fn default_branch() -> String {
     "master".to_string()
@@ -97,6 +106,16 @@ pub struct InstanceConfig {
     pub byond_native_port: Option<u16>,
     #[serde(default)]
     pub byond_topic_port: Option<u16>,
+    #[serde(default)]
+    pub byond_hub: Option<String>,
+    #[serde(default)]
+    pub byond_hub_visibility: Option<String>,
+    /// Write-only BYOND Hub secret. Persisted in `studio-state.json` (0600) and
+    /// ALWAYS cleared in `Store::to_view()` before sending over HTTP/JSON APIs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub byond_hub_password: Option<String>,
+    #[serde(default)]
+    pub byond_hub_address: Option<String>,
     #[serde(default = "default_true")]
     pub lenient: bool,
     #[serde(default = "default_true")]
@@ -229,6 +248,8 @@ pub struct LiveTelemetry {
     pub world_name: Option<String>,
     pub sampled_at_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub byond_hub: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub raw_status: Option<serde_json::Value>,
 }
 
@@ -342,6 +363,7 @@ pub struct InstanceRecord {
 pub struct InstanceView {
     #[serde(flatten)]
     pub config: InstanceConfig,
+    pub byond_hub_password_configured: bool,
     pub test_merges: Vec<TestMerge>,
     pub runtime: InstanceRuntime,
     pub resolved_worktree_dir: String,
@@ -398,6 +420,14 @@ pub struct CreateInstanceRequest {
     pub byond_native_port: Option<u16>,
     #[serde(default)]
     pub byond_topic_port: Option<u16>,
+    #[serde(default)]
+    pub byond_hub: Option<String>,
+    #[serde(default)]
+    pub byond_hub_visibility: Option<String>,
+    #[serde(default)]
+    pub byond_hub_password: Option<String>,
+    #[serde(default)]
+    pub byond_hub_address: Option<String>,
     #[serde(default)]
     pub lenient: Option<bool>,
     #[serde(default)]
@@ -487,6 +517,16 @@ pub struct UpdateInstanceRequest {
     pub bind_addr: Option<String>,
     pub byond_native_port: Option<Option<u16>>,
     pub byond_topic_port: Option<Option<u16>>,
+    #[serde(default, deserialize_with = "deserialize_optional_nullable")]
+    pub byond_hub: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_optional_nullable")]
+    pub byond_hub_visibility: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_optional_nullable")]
+    pub byond_hub_password: Option<Option<String>>,
+    #[serde(default)]
+    pub clear_byond_hub_password: Option<bool>,
+    #[serde(default, deserialize_with = "deserialize_optional_nullable")]
+    pub byond_hub_address: Option<Option<String>>,
     pub lenient: Option<bool>,
     pub fast_init: Option<bool>,
     pub no_cache: Option<bool>,
@@ -866,10 +906,19 @@ impl Store {
 
     pub fn to_view(&self, rec: &InstanceRecord) -> InstanceView {
         let dir = self.resolve_worktree_dir(&rec.config);
+        let byond_hub_password_configured = rec
+            .config
+            .byond_hub_password
+            .as_deref()
+            .is_some_and(|s| !s.is_empty());
+        let mut config = rec.config.clone();
+        // Write-only secret: NEVER return the BYOND Hub password in API views.
+        config.byond_hub_password = None;
         InstanceView {
             webhook_path: format!("/api/v1/webhooks/github/{}", rec.config.id),
             resolved_worktree_dir: dir.to_string_lossy().into_owned(),
-            config: rec.config.clone(),
+            config,
+            byond_hub_password_configured,
             test_merges: rec.test_merges.clone(),
             runtime: rec.runtime.clone(),
         }
@@ -877,7 +926,7 @@ impl Store {
 
     fn persist_locked(&self, state: &StudioState) -> anyhow::Result<()> {
         let bytes = serde_json::to_vec_pretty(state).context("serialize studio-state.json")?;
-        dmrun_core::persistence::replace(&self.state_path, &bytes)
+        dmrun_core::persistence::replace_private(&self.state_path, &bytes)
             .with_context(|| format!("persist {}", self.state_path.display()))
     }
 
@@ -949,6 +998,31 @@ impl Store {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
 
+        let byond_hub = req
+            .byond_hub
+            .as_deref()
+            .map(|v| validate_byond_hub_text("byond_hub", v))
+            .transpose()?
+            .flatten();
+        let byond_hub_visibility = req
+            .byond_hub_visibility
+            .as_deref()
+            .map(validate_byond_hub_visibility_opt)
+            .transpose()?
+            .flatten();
+        let byond_hub_password = req
+            .byond_hub_password
+            .as_deref()
+            .map(validate_byond_hub_password)
+            .transpose()?
+            .flatten();
+        let byond_hub_address = req
+            .byond_hub_address
+            .as_deref()
+            .map(|v| validate_byond_hub_text("byond_hub_address", v))
+            .transpose()?
+            .flatten();
+
         let config = InstanceConfig {
             id: id.clone(),
             name,
@@ -967,6 +1041,10 @@ impl Store {
                 .unwrap_or_else(default_bind_addr),
             byond_native_port: req.byond_native_port.filter(|&p| p > 0),
             byond_topic_port: req.byond_topic_port.filter(|&p| p > 0),
+            byond_hub,
+            byond_hub_visibility,
+            byond_hub_password,
+            byond_hub_address,
             lenient: req.lenient.unwrap_or(true),
             fast_init: req.fast_init.unwrap_or(true),
             no_cache: req.no_cache.unwrap_or(false),
@@ -1127,6 +1205,32 @@ impl Store {
         }
         if let Some(port) = patch.byond_topic_port {
             rec.config.byond_topic_port = port.filter(|&p| p > 0);
+        }
+        if let Some(hub) = patch.byond_hub {
+            rec.config.byond_hub = match hub {
+                Some(raw) => validate_byond_hub_text("byond_hub", &raw)?,
+                None => None,
+            };
+        }
+        if let Some(vis) = patch.byond_hub_visibility {
+            rec.config.byond_hub_visibility = match vis {
+                Some(raw) => validate_byond_hub_visibility_opt(&raw)?,
+                None => None,
+            };
+        }
+        if patch.clear_byond_hub_password == Some(true) {
+            rec.config.byond_hub_password = None;
+        } else if let Some(pw) = patch.byond_hub_password {
+            rec.config.byond_hub_password = match pw {
+                Some(raw) => validate_byond_hub_password(&raw)?,
+                None => None,
+            };
+        }
+        if let Some(addr) = patch.byond_hub_address {
+            rec.config.byond_hub_address = match addr {
+                Some(raw) => validate_byond_hub_text("byond_hub_address", &raw)?,
+                None => None,
+            };
         }
         if let Some(v) = patch.lenient {
             rec.config.lenient = v;
@@ -1573,6 +1677,40 @@ pub fn validate_auth_mode(mode: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+pub fn validate_byond_hub_visibility(vis: &str) -> anyhow::Result<String> {
+    let normalized = vis.trim().to_ascii_lowercase();
+    if !VALID_BYOND_HUB_VISIBILITIES.contains(&normalized.as_str()) {
+        bail!(
+            "invalid byond_hub_visibility '{vis}'; expected one of: {}",
+            VALID_BYOND_HUB_VISIBILITIES.join(", ")
+        );
+    }
+    Ok(normalized)
+}
+
+fn validate_byond_hub_visibility_opt(raw: &str) -> anyhow::Result<Option<String>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    validate_byond_hub_visibility(trimmed).map(Some)
+}
+
+fn validate_byond_hub_text(field: &str, raw: &str) -> anyhow::Result<Option<String>> {
+    if raw.chars().any(char::is_control) {
+        bail!("{field} must not contain control characters");
+    }
+    let trimmed = raw.trim();
+    Ok((!trimmed.is_empty()).then(|| trimmed.to_string()))
+}
+
+fn validate_byond_hub_password(raw: &str) -> anyhow::Result<Option<String>> {
+    if raw.contains(['\0', '\r', '\n']) {
+        bail!("byond_hub_password must not contain NUL or newline characters");
+    }
+    Ok((!raw.is_empty()).then(|| raw.to_string()))
+}
+
 fn slugify_id(name: &str) -> String {
     let mut slug = String::new();
     let mut last_dash = false;
@@ -1938,5 +2076,120 @@ mod tests {
                 bad_target.display()
             );
         }
+    }
+
+    #[test]
+    fn byond_hub_settings_persist_private_mask_view_preserve_and_clear_password() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+
+        let created = store
+            .create(CreateInstanceRequest {
+                id: Some("hub-test".into()),
+                name: "Hub Test".into(),
+                byond_hub: Some("  Exadv1.SpaceStation13  ".into()),
+                byond_hub_visibility: Some("Visible".into()),
+                byond_hub_password: Some("MyHubSecret123!".into()),
+                byond_hub_address: Some(" play.example.org:8382 ".into()),
+                ..Default::default()
+            })
+            .unwrap();
+
+        // API view NEVER returns the password, while accurately setting byond_hub_password_configured.
+        assert_eq!(created.config.byond_hub.as_deref(), Some("Exadv1.SpaceStation13"));
+        assert_eq!(created.config.byond_hub_visibility.as_deref(), Some("visible"));
+        assert_eq!(created.config.byond_hub_address.as_deref(), Some("play.example.org:8382"));
+        assert_eq!(created.config.byond_hub_password, None);
+        assert!(created.byond_hub_password_configured);
+        let view_json = serde_json::to_string(&created).unwrap();
+        assert!(!view_json.contains("MyHubSecret123!"));
+        assert!(!view_json.contains("\"byond_hub_password\""));
+        assert!(view_json.contains("\"byond_hub_password_configured\":true"));
+
+        // Internal record persists password to studio-state.json with 0600 permissions.
+        assert_eq!(
+            store.get("hub-test").unwrap().config.byond_hub_password.as_deref(),
+            Some("MyHubSecret123!")
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(store.state_path()).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "studio-state.json must be owner-only (0600), got {mode:o}");
+        }
+
+        // Unrelated config update preserves existing stored password.
+        let updated = store
+            .update(
+                "hub-test",
+                UpdateInstanceRequest {
+                    name: Some("Hub Test Renamed".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(updated.byond_hub_password_configured);
+        assert_eq!(updated.config.byond_hub_password, None);
+        assert_eq!(
+            store.get("hub-test").unwrap().config.byond_hub_password.as_deref(),
+            Some("MyHubSecret123!")
+        );
+
+        // Invalid visibility is rejected without mutating state.
+        assert!(
+            store
+                .update(
+                    "hub-test",
+                    UpdateInstanceRequest {
+                        byond_hub_visibility: Some(Some("public-ish".into())),
+                        ..Default::default()
+                    },
+                )
+                .is_err()
+        );
+        assert_eq!(
+            store.get("hub-test").unwrap().config.byond_hub_visibility.as_deref(),
+            Some("visible")
+        );
+
+        // Reload from disk preserves password & BYOND Hub fields.
+        drop(store);
+        let reopened = Store::open(dir.path()).unwrap();
+        assert_eq!(
+            reopened.get("hub-test").unwrap().config.byond_hub_password.as_deref(),
+            Some("MyHubSecret123!")
+        );
+        let reloaded_view = reopened.get_view("hub-test").unwrap();
+        assert!(reloaded_view.byond_hub_password_configured);
+        assert_eq!(reloaded_view.config.byond_hub_password, None);
+
+        // Explicit clear_byond_hub_password clears the password.
+        let cleared = reopened
+            .update(
+                "hub-test",
+                UpdateInstanceRequest {
+                    clear_byond_hub_password: Some(true),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(!cleared.byond_hub_password_configured);
+        assert_eq!(reopened.get("hub-test").unwrap().config.byond_hub_password, None);
+
+        // Re-set password, then clear via explicit empty string JSON `{"byond_hub_password": ""}`.
+        let set_patch: UpdateInstanceRequest =
+            serde_json::from_str(r#"{"byond_hub_password":"SecondSecret"}"#).unwrap();
+        let after_set = reopened.update("hub-test", set_patch).unwrap();
+        assert!(after_set.byond_hub_password_configured);
+        assert_eq!(
+            reopened.get("hub-test").unwrap().config.byond_hub_password.as_deref(),
+            Some("SecondSecret")
+        );
+        let empty_patch: UpdateInstanceRequest =
+            serde_json::from_str(r#"{"byond_hub_password":"","byond_hub":""}"#).unwrap();
+        let after_empty = reopened.update("hub-test", empty_patch).unwrap();
+        assert!(!after_empty.byond_hub_password_configured);
+        assert_eq!(after_empty.config.byond_hub, None);
+        assert_eq!(reopened.get("hub-test").unwrap().config.byond_hub_password, None);
     }
 }

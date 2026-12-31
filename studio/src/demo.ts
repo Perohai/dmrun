@@ -20,6 +20,10 @@ function instance(id: string, name: string): Instance {
     bind_addr: "127.0.0.1",
     byond_native_port: 8392,
     byond_topic_port: 8392,
+    byond_hub: "Exadv1.SpaceStation13",
+    byond_hub_visibility: "auto",
+    byond_hub_password_configured: true,
+    byond_hub_address: null,
     lenient: true,
     fast_init: true,
     no_cache: false,
@@ -84,13 +88,30 @@ const incidents = new Map<string, Incident[]>([[flagship.id, [{
 let serial = 1;
 function telemetry(i: Instance) {
   const secs = Math.floor((Date.now() - (i.runtime.started_at_ms ?? Date.now())) / 1000),
-    online = i.runtime.state === "running";
+    online = i.runtime.state === "running",
+    players = online ? 26 + Math.round(3 * Math.sin(secs / 33)) : 0,
+    hub = (i.byond_hub ?? "").trim(),
+    vis = i.byond_hub_visibility === "hidden" ? "hidden" : "visible",
+    registered = online && !!hub && vis === "visible",
+    byond_hub = {
+      enabled: !!hub,
+      hub,
+      visibility: vis,
+      address: i.byond_hub_address ?? "",
+      registered,
+      password_configured: !!i.byond_hub_password_configured,
+      last_heartbeat_age_secs: registered ? secs % 30 : null,
+      last_error: null,
+      status_text: online ? `Players: ${players}` : "",
+      players,
+    };
   i.runtime.telemetry = {
-    raw_status: { next_round_standby: standby.has(i.id) },
+    raw_status: { next_round_standby: standby.has(i.id), byond_hub },
+    byond_hub,
     online,
     ready: online,
     phase: online ? "playing" : "offline",
-    players: online ? 26 + Math.round(3 * Math.sin(secs / 33)) : 0,
+    players,
     tick: online ? secs * 20 : 0,
     tick_lag_ms: online ? +(12.5 + 2 * Math.sin(secs / 8)).toFixed(2) : 0,
     uptime_secs: online ? secs : 0,
@@ -287,7 +308,15 @@ export const demoTransport: DemoTransport = (path, { method = "GET", query = {},
   }
   if (!op) {
     if (method === "DELETE") fleet.splice(fleet.indexOf(i), 1);
-    else if (method === "PUT") Object.assign(i, b);
+    else if (method === "PUT" || method === "PATCH") {
+      const { byond_hub_password, clear_byond_hub_password, ...rest } = b;
+      if (clear_byond_hub_password === true || byond_hub_password === "" || byond_hub_password === null) {
+        i.byond_hub_password_configured = false;
+      } else if (typeof byond_hub_password === "string" && byond_hub_password.length > 0) {
+        i.byond_hub_password_configured = true;
+      }
+      Object.assign(i, rest);
+    }
     return i;
   }
   if (["start", "restart", "stop"].includes(op)) {

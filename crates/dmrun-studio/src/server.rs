@@ -2103,6 +2103,11 @@ fn dispatch_instance_api(
                 || patch.build_command.as_ref().is_some_and(|c| !c.is_empty());
             let touches_sensitive = patch.admin_token.is_some()
                 || patch.webhook_secret.is_some()
+                || patch.byond_hub.is_some()
+                || patch.byond_hub_visibility.is_some()
+                || patch.byond_hub_password.is_some()
+                || patch.clear_byond_hub_password.is_some()
+                || patch.byond_hub_address.is_some()
                 || patch.extra_env.is_some()
                 || patch.extra_args.is_some()
                 || patch.build_command.is_some()

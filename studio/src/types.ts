@@ -176,6 +176,19 @@ export type Standby = boolean | string | {
   last_error?: string | null;
   swaps_total?: number;
 };
+export type ByondHubVisibility = "auto" | "visible" | "hidden";
+export interface ByondHubStatus {
+  enabled: boolean;
+  hub: string;
+  visibility: "visible" | "hidden" | string;
+  address: string;
+  registered: boolean;
+  password_configured: boolean;
+  last_heartbeat_age_secs?: number | null;
+  last_error?: string | null;
+  status_text: string;
+  players: number;
+}
 export interface RoundStatus {
   warm_standby_state?: number | string;
   warm_standby_bytes?: number;
@@ -184,6 +197,7 @@ export interface RoundStatus {
   next_round?: Standby;
   warm_standby?: Standby;
   next_round_standby?: Standby;
+  byond_hub?: ByondHubStatus;
 }
 export interface RoundWindow {
   ticks: number;
@@ -206,6 +220,7 @@ export interface Deployment {
 }
 export interface Telemetry {
   raw_status?: RoundStatus;
+  byond_hub?: ByondHubStatus;
   admission_idle?: boolean;
   save_warnings?: number;
   runtime_errors?: number;
@@ -261,6 +276,10 @@ export interface Instance {
   bind_addr: string;
   byond_native_port?: number | null;
   byond_topic_port?: number | null;
+  byond_hub?: string | null;
+  byond_hub_visibility?: ByondHubVisibility | null;
+  byond_hub_password_configured?: boolean;
+  byond_hub_address?: string | null;
   lenient: boolean;
   fast_init: boolean;
   no_cache: boolean;

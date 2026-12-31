@@ -2292,6 +2292,30 @@ pub fn build_run_command(
     if let Some(topic_port) = config.byond_topic_port.filter(|&p| p > 0) {
         cmd.arg("--byond-topic").arg(topic_port.to_string());
     }
+    if let Some(hub) = config
+        .byond_hub
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        cmd.arg("--byond-hub").arg(hub);
+    }
+    if let Some(vis) = config
+        .byond_hub_visibility
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        cmd.arg("--byond-hub-visibility").arg(vis);
+    }
+    if let Some(addr) = config
+        .byond_hub_address
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        cmd.arg("--byond-hub-address").arg(addr);
+    }
     if config.lenient {
         cmd.arg("--lenient");
     }
@@ -2380,10 +2404,16 @@ pub fn build_run_command(
     cmd.env("DMRUN_REPLAY_KEYFRAME_SECS", config.replay_keyframe_secs.max(1).to_string());
     cmd.env("DMRUN_REPLAY_MAX_DISK_MIB", config.replay_max_disk_mib.to_string());
     cmd.env("DMRUN_REPLAY_MAX_ROUNDS", config.replay_max_rounds.to_string());
+    // Clear any inherited BYOND Hub password from Studio's parent env first.
+    cmd.env_remove("DMRUN_BYOND_HUB_PASSWORD");
     for (k, v) in &config.extra_env {
         if !k.trim().is_empty() {
             cmd.env(k.trim(), v);
         }
+    }
+    // Pass configured BYOND Hub password EXCLUSIVELY via env var (never argv, never logged).
+    if let Some(pw) = config.byond_hub_password.as_deref().filter(|s| !s.is_empty()) {
+        cmd.env("DMRUN_BYOND_HUB_PASSWORD", pw);
     }
 
     cmd
@@ -2574,6 +2604,11 @@ fn decode_telemetry(
         boot,
         world_name,
         sampled_at_ms: now_ms(),
+        byond_hub: status
+            .as_ref()
+            .and_then(|v| v.get("byond_hub"))
+            .filter(|v| v.is_object())
+            .cloned(),
         raw_status: status,
     })
 }
@@ -2840,6 +2875,10 @@ mod tests {
             bind_addr: "0.0.0.0".into(),
             byond_native_port: Some(8392),
             byond_topic_port: Some(8393),
+            byond_hub: Some("Exadv1.SpaceStation13".into()),
+            byond_hub_visibility: Some("visible".into()),
+            byond_hub_password: Some("SuperSecretHubPw!".into()),
+            byond_hub_address: Some("nova.example:8392".into()),
             lenient: true,
             fast_init: true,
             no_cache: true,
@@ -2894,6 +2933,16 @@ mod tests {
         assert!(args.contains(&"8392".into()));
         assert!(args.contains(&"--byond-topic".into()));
         assert!(args.contains(&"8393".into()));
+        assert!(args.contains(&"--byond-hub".into()));
+        assert!(args.contains(&"Exadv1.SpaceStation13".into()));
+        assert!(args.contains(&"--byond-hub-visibility".into()));
+        assert!(args.contains(&"visible".into()));
+        assert!(args.contains(&"--byond-hub-address".into()));
+        assert!(args.contains(&"nova.example:8392".into()));
+        assert!(
+            !args.iter().any(|a| a.contains("SuperSecretHubPw!") || a.contains("password")),
+            "BYOND Hub password must NEVER be passed in argv: {args:?}"
+        );
         assert!(args.contains(&"--lenient".into()));
         assert!(args.contains(&"--fast-init".into()));
         assert!(args.contains(&"--no-cache".into()));
@@ -2916,21 +2965,58 @@ mod tests {
         assert_eq!(envs.get("DMRUN_SERVER_TAGS").map(String::as_str), Some("HRP,zh"));
         assert_eq!(envs.get("DMRUN_ADMIN_TOKEN").map(String::as_str), Some("adm-secret"));
         assert_eq!(envs.get("DMRUN_HUB_PUBLIC_KEY").map(String::as_str), Some("abc123"));
+        assert_eq!(
+            envs.get("DMRUN_BYOND_HUB_PASSWORD").map(String::as_str),
+            Some("SuperSecretHubPw!")
+        );
         assert_eq!(envs.get("CUSTOM_VAR").map(String::as_str), Some("42"));
         assert_eq!(envs.get("DMRUN_REPLAY_INPUTS"), None);
 
         let mut opt_in_cfg = cfg;
         opt_in_cfg.replay_include_inputs = true;
+        opt_in_cfg.byond_hub_password = None;
         let cmd_in = build_run_command(Path::new("/usr/bin/dmrun"), Path::new("/srv/nova"), &opt_in_cfg);
-        let envs_in: HashMap<String, String> = cmd_in
+        let raw_envs_in: HashMap<String, Option<String>> = cmd_in
             .get_envs()
-            .filter_map(|(k, v)| {
-                Some((
+            .map(|(k, v)| {
+                (
                     k.to_string_lossy().into_owned(),
-                    v?.to_string_lossy().into_owned(),
-                ))
+                    v.map(|val| val.to_string_lossy().into_owned()),
+                )
             })
             .collect();
-        assert_eq!(envs_in.get("DMRUN_REPLAY_INPUTS").map(String::as_str), Some("1"));
+        assert_eq!(
+            raw_envs_in.get("DMRUN_REPLAY_INPUTS").and_then(|v| v.as_deref()),
+            Some("1")
+        );
+        // When unset, DMRUN_BYOND_HUB_PASSWORD must be explicitly removed so parent env cannot leak.
+        assert_eq!(raw_envs_in.get("DMRUN_BYOND_HUB_PASSWORD"), Some(&None));
+
+        // Verify decode_telemetry extracts byond_hub from /status JSON.
+        let tele = decode_telemetry(
+            Some(serde_json::json!({"status": "ok", "pid": 1, "boot": 42})),
+            Some(serde_json::json!({"ready": true, "players": 3, "tick": 10})),
+            Some(serde_json::json!({
+                "name": "Nova",
+                "players": 3,
+                "boot": 42,
+                "byond_hub": {
+                    "enabled": true,
+                    "hub": "Exadv1.SpaceStation13",
+                    "visibility": "visible",
+                    "address": "nova.example:8392",
+                    "registered": true,
+                    "password_configured": true,
+                    "last_heartbeat_age_secs": 5,
+                    "last_error": null,
+                    "status_text": "Round Active",
+                    "players": 3
+                }
+            })),
+            Some(1),
+        )
+        .unwrap();
+        assert_eq!(tele.byond_hub.as_ref().unwrap()["registered"], true);
+        assert_eq!(tele.byond_hub.as_ref().unwrap()["hub"], "Exadv1.SpaceStation13");
     }
 }
