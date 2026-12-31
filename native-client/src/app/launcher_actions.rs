@@ -23,8 +23,105 @@ impl DmrunApp {
             .to_string();
         let tx = self.web_launcher.bg_tx.clone();
 
-        // Global DMRun Hub Passport actions work even when `address` is empty.
+        // Global DMRun Hub Passport & local BYOND Hub account actions work even when `address` is empty.
         match kind {
+            "byond_hub_login" => {
+                let key = payload
+                    .get("key")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let password = payload
+                    .get("password")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                if key.is_empty() || password.is_empty() {
+                    let msg = locale
+                        .tr(
+                            "请输入 BYOND Key 和密码。",
+                            "Please enter your BYOND Key and password.",
+                        )
+                        .to_string();
+                    if let Some(bridge) = self.ui_bridge.as_ref() {
+                        bridge.send_launcher_auth_feedback("byond://hub", &msg, true, None);
+                    }
+                    return;
+                }
+                let persist = !self.is_automated_run();
+                self.rt.spawn_blocking(move || {
+                    let res = dmrun_protocol::byond_auth::login_byond_account_default(
+                        &key,
+                        &password,
+                        Duration::from_secs(12),
+                    )
+                    .and_then(|login| {
+                        let is_member = dmrun_protocol::byond_auth::fetch_byond_member_status(
+                            &login.ckey,
+                            Duration::from_secs(8),
+                        )
+                        .map(|m| m.is_member)
+                        .unwrap_or_else(|_| login.is_member.unwrap_or(false));
+                        let stored = StoredByondAccount {
+                            key: login.key,
+                            ckey: login.ckey,
+                            key_id: login.key_id,
+                            password_hash: login.password_hash,
+                            is_member,
+                            checked_at_ms: now_unix_ms(),
+                        };
+                        if persist {
+                            save_default_byond_account(&stored)?;
+                        }
+                        Ok(stored)
+                    });
+                    let _ = tx.send(WebLauncherBgMsg::ByondAccountLoginDone { result: res });
+                });
+                return;
+            }
+            "byond_hub_logout" => {
+                if !self.is_automated_run() {
+                    let _ = delete_default_byond_account();
+                }
+                self.web_launcher.byond_account = None;
+                let msg = locale
+                    .tr(
+                        "已退出 BYOND 账号，恢复访客模式。",
+                        "Signed out of BYOND account (Guest mode).",
+                    )
+                    .to_string();
+                if let Some(bridge) = self.ui_bridge.as_ref() {
+                    bridge.send_launcher_auth_feedback("byond://hub", &msg, false, None);
+                }
+                self.emit_toast(msg, ToastSeverity::Info, 3.0);
+                self.web_launcher.dirty = true;
+                self.push_launcher_state();
+                return;
+            }
+            "byond_hub_refresh_member" => {
+                let Some(ckey) = self
+                    .web_launcher
+                    .byond_account
+                    .as_ref()
+                    .map(|a| a.ckey.clone())
+                    .filter(|c| !c.trim().is_empty())
+                else {
+                    return;
+                };
+                self.rt.spawn_blocking(move || {
+                    let res = dmrun_protocol::byond_auth::fetch_byond_member_status(
+                        &ckey,
+                        Duration::from_secs(8),
+                    )
+                    .map(|m| m.is_member);
+                    let _ = tx.send(WebLauncherBgMsg::ByondAccountMemberRefreshed {
+                        ckey,
+                        result: res,
+                    });
+                });
+                return;
+            }
             "hub_byond_start" => {
                 let mode = payload
                     .get("mode")
@@ -1559,6 +1656,10 @@ impl DmrunApp {
             }
             "launcher_auth_passport" => {
                 self.handle_launcher_auth_action("passport", payload);
+                true
+            }
+            "byond_hub_login" | "byond_hub_logout" | "byond_hub_refresh_member" => {
+                self.handle_launcher_auth_action(action, payload);
                 true
             }
             "launcher_scan_local" => {

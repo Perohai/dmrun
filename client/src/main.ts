@@ -16,6 +16,7 @@ import { normalizeLocale } from './i18n-locales.js';
 import type { MovementFrameDecision } from './movement-telemetry.js';
 import { reloadGamePage } from './exit-confirmation.js';
 import { installCustomSelectObserver } from './custom-select.js';
+import { ByondAdOverlay } from './byond-ad-overlay.js';
 import { startAuth } from './auth.js';
 import {
   backingSize, resolutionFactor, worldBackingSize, worldEffects, protectPresentation, hasNativeWorldSurfaces, reconstructsWorldPixels,
@@ -770,6 +771,7 @@ class Game extends InGameShellController {
 
 
   private readonly playerKey: string;
+  private readonly byondAdOverlay: ByondAdOverlay;
 
   viewRescue?: ViewRescue;
   onFrameRendered?: (canvas: HTMLCanvasElement) => void;
@@ -791,6 +793,12 @@ class Game extends InGameShellController {
     super(new WebGameHostAdapter(document, msg => this.send(msg)));
     this.replayMode = replay;
     this.playerKey = key;
+    this.byondAdOverlay = new ByondAdOverlay({
+      doc: document,
+      getLocale: () => document.documentElement.lang || locale || 'en',
+      onAdDone: () => this.send({ t: 'byond_ad_done', type: 'byond_ad_done' }),
+      onOpenExternal: (url) => { window.open(url, '_blank', 'noopener,noreferrer'); },
+    });
     this.dragGhostEnabled = this.settings.display.dragGhost !== false;
     const search = this.search;
     this.startWebGPU();
@@ -905,7 +913,14 @@ class Game extends InGameShellController {
         }
         // The name's token (first login under it), or a name that is someone else's.
         if (m.t === 'token') { saveNameToken(key, m.token); return; }
-        if (m.t === 'denied' || m.t === 'reboot' || m.t === 'replaced') this.panelKeys.reset();
+        if (m.t === 'byond_ad') {
+          this.byondAdOverlay.handleEvent(m);
+          return;
+        }
+        if (m.t === 'denied' || m.t === 'reboot' || m.t === 'replaced') {
+          this.byondAdOverlay.hide();
+          this.panelKeys.reset();
+        }
         if (m.t === 'denied' && m.reason === 'session_expired' && session) { reloadGamePage(); return; }
         if (m.t === 'denied') { nameRefused(key, m.reason, m.message); return; }
         if (m.t === 'reboot') {
@@ -946,7 +961,11 @@ class Game extends InGameShellController {
       };
       const receive = (text: string, bytes: number, receipt?: Arrival) => {
         const textReadyAt = receipt?.trace?.compressed ? performance.now() : 0;
-        const packet = JSON.parse(text) as RescueWire;
+        const rawPacket = JSON.parse(text) as Record<string, unknown>;
+        if (typeof rawPacket.t !== 'string' && typeof rawPacket.type === 'string') {
+          rawPacket.t = rawPacket.type;
+        }
+        const packet = rawPacket as unknown as RescueWire;
         if (packet.t === 'rescue_capable') {
           if (supportsQuic && !quicDisabled && packet.quic && typeof packet.quic.url === 'string') {
             quic = explicitQuic ?? viewQuicOffer(packet.quic.url, packet.quic.pin);
@@ -1024,6 +1043,7 @@ class Game extends InGameShellController {
         if (decoder) await decoder.finish().catch(failed);
         if (retired) return;
         this.panelKeys.reset();
+        this.byondAdOverlay.hide();
         this.viewRescue?.close();
         for (const w of this.windows.values()) w.box.classList.remove('overlay-blur');
         this.verbMenu.close();

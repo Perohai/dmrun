@@ -475,16 +475,27 @@ impl HttpClient {
         }
     }
 
+    fn apply_endpoint_auth(req: ureq::Request, endpoint: &ServerEndpoint) -> ureq::Request {
+        if let Some(tok) = endpoint.bridge_token() {
+            req.set("Authorization", &format!("Bearer {tok}"))
+        } else {
+            req
+        }
+    }
+
     pub fn fetch_status(
         &self,
         endpoint: &ServerEndpoint,
     ) -> Result<(ServerStatus, Duration), String> {
         let url = endpoint.api_url("/status");
         let start = Instant::now();
-        let resp = self
-            .agent
-            .get(&url)
-            .set("Cache-Control", "no-store")
+        let req = Self::apply_endpoint_auth(
+            self.agent_for(&url)
+                .get(&url)
+                .set("Cache-Control", "no-store"),
+            endpoint,
+        );
+        let resp = req
             .call()
             .map_err(|e| format!("GET /status failed: {e}"))?;
         let rtt = start.elapsed();
@@ -496,10 +507,13 @@ impl HttpClient {
 
     pub fn fetch_skin(&self, endpoint: &ServerEndpoint) -> Result<Value, String> {
         let url = endpoint.api_url("/skin");
-        let resp = self
-            .agent_for(&url)
-            .get(&url)
-            .set("Accept-Encoding", "br, gzip")
+        let req = Self::apply_endpoint_auth(
+            self.agent_for(&url)
+                .get(&url)
+                .set("Accept-Encoding", "br, gzip"),
+            endpoint,
+        );
+        let resp = req
             .call()
             .map_err(|e| format!("GET /skin failed: {e}"))?;
         let bytes = read_response_bytes(resp, MAX_SINGLE_ASSET as u64, "/skin")?;
@@ -1267,10 +1281,13 @@ impl HttpClient {
         }
         let query = encode_batch_query(paths);
         let url = format!("{}?{query}", endpoint.api_url("/meta-batch"));
-        let resp = self
-            .agent
-            .get(&url)
-            .set("Accept-Encoding", "br, gzip")
+        let req = Self::apply_endpoint_auth(
+            self.agent_for(&url)
+                .get(&url)
+                .set("Accept-Encoding", "br, gzip"),
+            endpoint,
+        );
+        let resp = req
             .call()
             .map_err(|e| format!("GET /meta-batch failed: {e}"))?;
         let bytes = read_response_bytes(resp, MAX_BATCH_PAYLOAD as u64, "/meta-batch")?;
@@ -1313,11 +1330,14 @@ impl HttpClient {
         }
         let query = encode_batch_query(paths);
         let url = format!("{}?{query}", endpoint.api_url("/rsc-batch"));
-        let resp = self
-            .agent
-            .get(&url)
-            .set("Accept", "application/vnd.dmrun.atlas-batch, image/webp")
-            .set("Accept-Encoding", "br, gzip")
+        let req = Self::apply_endpoint_auth(
+            self.agent_for(&url)
+                .get(&url)
+                .set("Accept", "application/vnd.dmrun.atlas-batch, image/webp")
+                .set("Accept-Encoding", "br, gzip"),
+            endpoint,
+        );
+        let resp = req
             .call()
             .map_err(|e| format!("GET /rsc-batch failed: {e}"))?;
         let bytes = read_response_bytes(
@@ -1331,7 +1351,11 @@ impl HttpClient {
     pub fn fetch_rsc(&self, endpoint: &ServerEndpoint, rel_path: &str) -> Result<Vec<u8>, String> {
         let encoded = encode_path_segments(rel_path);
         let url = endpoint.api_url(&format!("/rsc/{encoded}"));
-        self.fetch_bytes_with_accept(&url, Some("image/webp, image/png, */*;q=0.8"))
+        self.fetch_bytes_with_accept(
+            endpoint,
+            &url,
+            Some("image/webp, image/png, */*;q=0.8"),
+        )
     }
 
     /// Fetch `GET /rsc-manifest` with optional `If-None-Match` ETag revalidation so clients
@@ -1342,11 +1366,13 @@ impl HttpClient {
         if_none_match: Option<&str>,
     ) -> Result<RscManifestFetch, String> {
         let url = endpoint.api_url("/rsc-manifest");
-        let mut req = self
-            .agent
-            .get(&url)
-            .set("Accept", "application/vnd.dmrun.rsc-manifest")
-            .set("Accept-Encoding", "br, gzip");
+        let mut req = Self::apply_endpoint_auth(
+            self.agent_for(&url)
+                .get(&url)
+                .set("Accept", "application/vnd.dmrun.rsc-manifest")
+                .set("Accept-Encoding", "br, gzip"),
+            endpoint,
+        );
         if let Some(etag) = if_none_match.map(str::trim).filter(|s| !s.is_empty()) {
             req = req.set("If-None-Match", etag);
         }
@@ -1370,6 +1396,7 @@ impl HttpClient {
         let encoded = encode_path_segments(rel_path);
         let url = endpoint.api_url(&format!("/rsc/{encoded}"));
         self.fetch_bytes_with_accept(
+            endpoint,
             &url,
             Some("audio/ogg;codecs=vorbis, audio/mpeg;q=0.9, audio/*;q=0.8"),
         )
@@ -1382,11 +1409,25 @@ impl HttpClient {
     ) -> Result<Vec<u8>, String> {
         let encoded = encode_path_segments(rel_path);
         let url = endpoint.api_url(&format!("/cache/{encoded}"));
-        self.fetch_bytes_with_accept(&url, Some("image/webp, image/png, */*;q=0.8"))
+        self.fetch_bytes_with_accept(
+            endpoint,
+            &url,
+            Some("image/webp, image/png, */*;q=0.8"),
+        )
     }
 
-    fn fetch_bytes_with_accept(&self, url: &str, accept: Option<&str>) -> Result<Vec<u8>, String> {
-        let mut req = self.agent.get(url).set("Accept-Encoding", "br, gzip");
+    fn fetch_bytes_with_accept(
+        &self,
+        endpoint: &ServerEndpoint,
+        url: &str,
+        accept: Option<&str>,
+    ) -> Result<Vec<u8>, String> {
+        let mut req = Self::apply_endpoint_auth(
+            self.agent_for(url)
+                .get(url)
+                .set("Accept-Encoding", "br, gzip"),
+            endpoint,
+        );
         if let Some(a) = accept {
             req = req.set("Accept", a);
         }

@@ -166,18 +166,39 @@ export interface DirectoryServerItem {
   address: string;
   webUrl?: string | null;
   tagline?: string | null;
+  description?: string | null;
+  statusText?: string | null;
   bannerUrl?: string | null;
   bannerUrls?: string[];
   codebase?: string | null;
   language?: string | null;
   tags?: string[];
   players: number;
+  guests?: number | null;
   maxPlayers?: number;
   authMode?: string;
   pubkeyAuth?: boolean;
   ssoLabel?: string | null;
   online: boolean;
+  adult?: boolean;
+  nsfw?: boolean;
   lastSeenMs?: number;
+  source?: 'dmrun' | 'byond_hub' | string | null;
+  worldId?: string | null;
+  hubPath?: string | null;
+}
+
+export interface ByondAccountState {
+  loggedIn: boolean;
+  key?: string | null;
+  ckey?: string | null;
+  isMember: boolean;
+  checkedAtMs?: number | null;
+}
+
+export interface ByondHubDirectoryState {
+  loading: boolean;
+  error?: string | null;
 }
 
 export interface DiscoveredMirrorItem {
@@ -334,6 +355,15 @@ export interface LauncherStateMsg {
     servers: DirectoryServerItem[];
     discoveredMirrors: DiscoveredMirrorItem[];
   };
+  byondHub?: ByondHubDirectoryState | null;
+  byondAccount?: ByondAccountState | null;
+  byond_account?: {
+    logged_in?: boolean;
+    key?: string | null;
+    ckey?: string | null;
+    is_member?: boolean;
+    checked_at_ms?: number | null;
+  } | null;
   probes: Record<string, ServerProbeItem>;
   sessions: Record<string, boolean>;
   ssoPending?: { address: string; providerId?: string | null } | null;
@@ -627,6 +657,9 @@ export type NativeActionKind =
   | 'launcher_stop_local_dme'
   | 'launcher_open_studio'
   | 'launcher_refresh_studio'
+  | 'byond_hub_login'
+  | 'byond_hub_logout'
+  | 'byond_hub_refresh_member'
   | 'check_update'
   | 'install_update';
 
@@ -674,6 +707,7 @@ export type ShellToHostMsg =
   | { t: 'statpanel'; name: string }
   | { t: 'stat_click'; id: number }
   | { t: 'open_external'; url: string }
+  | { t: 'byond_ad_done'; type?: 'byond_ad_done' }
   | { t: 'native_action'; action: NativeActionKind; payload?: Record<string, unknown> };
 
 export interface BridgeSocket {
@@ -774,7 +808,12 @@ export class NativeBridge {
         console.warn('[native-bridge] malformed JSON message', error);
         return;
       }
-      if (!parsed || typeof parsed !== 'object' || typeof (parsed as { t?: unknown }).t !== 'string') return;
+      if (!parsed || typeof parsed !== 'object') return;
+      const rec = parsed as { t?: unknown; type?: unknown };
+      if (typeof rec.t !== 'string') {
+        if (typeof rec.type === 'string') rec.t = rec.type;
+        else return;
+      }
       this.options.onMessage?.(parsed as HostToShellMsg);
     };
     ws.onerror = () => {

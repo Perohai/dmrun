@@ -39,6 +39,9 @@ audio = ["dep:rodio", "dep:symphonia"]
 [dependencies]
 # Shared pure-Rust client core (Native + Web WASM single source of truth)
 dmrun-client-core = { path = "../crates/dmrun-client-core" }
+dmrun-core = { path = "../crates/dmrun-core" }
+dmrun-protocol = { path = "../crates/dmrun-protocol" }
+dmrun-bridge = { path = "../crates/dmrun-bridge", features = ["loopback"] }
 
 # Windowing, GPU & immediate-mode UI
 winit = "0.30"

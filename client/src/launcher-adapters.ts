@@ -110,6 +110,18 @@ export class NativeLauncherAdapter implements LauncherHostAdapter {
     this.act('launcher_auth_submit', payload);
   }
 
+  byondHubLogin(opts: { key: string; password: string }): void {
+    this.act('byond_hub_login', { key: opts.key, password: opts.password });
+  }
+
+  byondHubLogout(): void {
+    this.act('byond_hub_logout', {});
+  }
+
+  byondHubRefreshMember(): void {
+    this.act('byond_hub_refresh_member', {});
+  }
+
   pickPath(opts: LauncherPickPathOpts): void {
     this.act('launcher_pick_path', {
       target: opts.target,
@@ -407,6 +419,9 @@ export class WebLauncherAdapter implements LauncherHostAdapter {
   private hubByondPollInFlight = false;
   private hubByondPollSessionId: string | null = null;
   private directoryRequest: AbortController | null = null;
+  private byondHubRequest: AbortController | null = null;
+  private dmrunDirectoryServers: DirectoryServerItem[] = [];
+  private byondHubServers: DirectoryServerItem[] = [];
   private readonly probeRequests = new Map<string, AbortController>();
   private readonly warmedStations = new Set<string>();
   private disposed = false;
@@ -657,6 +672,8 @@ export class WebLauncherAdapter implements LauncherHostAdapter {
     this.disposed = true;
     this.directoryRequest?.abort();
     this.directoryRequest = null;
+    this.byondHubRequest?.abort();
+    this.byondHubRequest = null;
     for (const request of this.probeRequests.values()) request.abort();
     this.probeRequests.clear();
     this.stopHubByondPoll();
@@ -835,6 +852,12 @@ export class WebLauncherAdapter implements LauncherHostAdapter {
       if (res.ok) {
         const preset = (await res.json()) as LauncherPresetManifest;
         if (preset.brand) this.state.presetBrand = preset.brand;
+        if (
+          preset.hide_adult_servers === true ||
+          preset.hideAdultServers === true
+        ) {
+          this.state.adultServersBlocked = true;
+        }
         const presetFavs = preset.favorites ?? preset.defaultServers;
         if (Array.isArray(presetFavs) && this.state.favorites.length === 0) {
           this.state.favorites = presetFavs.filter((fav) => fav && typeof fav === 'object' && !isLegacyDefaultLocalFavorite(fav));
@@ -1030,6 +1053,114 @@ export class WebLauncherAdapter implements LauncherHostAdapter {
     })();
   }
 
+  private syncMergedDirectoryServers(): void {
+    this.state.directory = {
+      ...this.state.directory,
+      servers: [...this.dmrunDirectoryServers, ...this.byondHubServers],
+    };
+  }
+
+  private refreshByondHubDirectory(preferredMirror?: string): void {
+    if (this.disposed) return;
+    this.byondHubRequest?.abort();
+    const request = new AbortController();
+    this.byondHubRequest = request;
+    this.state.byondHub = { loading: true, error: null };
+
+    const origins = this.hubApiOrigins(
+      preferredMirror
+        ? (() => {
+            try { return new URL(preferredMirror).origin; } catch { return null; }
+          })()
+        : null,
+    );
+
+    void (async () => {
+      let lastError: string | null = null;
+      for (const origin of origins) {
+        if (this.disposed || request !== this.byondHubRequest) return;
+        const timer = setTimeout(() => request.abort(), 5000);
+        try {
+          const res = await this.fetchImpl(`${origin}/api/v1/byond-hub`, {
+            cache: 'no-store',
+            signal: request.signal,
+          });
+          if (request !== this.byondHubRequest || this.disposed) return;
+          if (!res.ok) {
+            lastError = `HTTP ${res.status}`;
+            continue;
+          }
+          const ctype = (res.headers?.get?.('content-type') ?? '').toLowerCase();
+          if (ctype && !ctype.includes('json')) {
+            lastError = 'Invalid BYOND Hub content-type';
+            continue;
+          }
+          const data = (await res.json()) as Record<string, unknown>;
+          if (request !== this.byondHubRequest || this.disposed) return;
+          if (
+            res.headers?.get?.('x-dmrun-adult-filtered') === '1' ||
+            data?.adult_filtered === true
+          ) {
+            this.state.adultServersBlocked = true;
+          }
+          const rawList = Array.isArray(data?.servers) ? data.servers : [];
+          const mapped: DirectoryServerItem[] = rawList
+            .filter((s): s is Record<string, unknown> => !!s && typeof s === 'object')
+            .map((s) => {
+              const addr = String(s.connect_url ?? s.address ?? '').trim();
+              const desc = typeof s.description === 'string' && s.description.trim()
+                ? s.description.trim()
+                : (typeof s.tagline === 'string' && s.tagline.trim()
+                  ? s.tagline.trim()
+                  : (typeof s.status_text === 'string' ? s.status_text.trim() : undefined));
+              const worldId = typeof s.world_id === 'string' && s.world_id.trim() ? s.world_id.trim() : undefined;
+              const hubPath = typeof s.hub_path === 'string' && s.hub_path.trim() ? s.hub_path.trim() : undefined;
+              const guestsRaw = Number(s.guests);
+              return {
+                id: String(s.id ?? (worldId ? `byond:${worldId}` : addr)),
+                name: String(s.name ?? addr ?? 'BYOND World'),
+                address: addr,
+                webUrl: null,
+                tagline: desc,
+                description: desc,
+                statusText: typeof s.status_text === 'string' ? s.status_text : undefined,
+                tags: Array.isArray(s.tags) ? s.tags.map(String) : [],
+                players: Number(s.players ?? 0) || 0,
+                guests: Number.isFinite(guestsRaw) && guestsRaw >= 0 ? guestsRaw : undefined,
+                authMode: 'byond',
+                pubkeyAuth: false,
+                ssoLabel: null,
+                online: s.online !== false,
+                ...(typeof s.adult === 'boolean' ? { adult: s.adult } : {}),
+                ...(typeof s.nsfw === 'boolean' ? { nsfw: s.nsfw } : {}),
+                lastSeenMs: Number(s.last_seen_ms ?? 0) || undefined,
+                source: 'byond_hub',
+                worldId,
+                hubPath,
+              };
+            })
+            .filter((s) => usableStationAddress(s.address));
+          this.byondHubServers = mapped;
+          this.state.byondHub = { loading: false, error: null };
+          this.syncMergedDirectoryServers();
+          this.pushState();
+          return;
+        } catch (err) {
+          if (request !== this.byondHubRequest || this.disposed) return;
+          lastError = request.signal.aborted
+            ? 'BYOND Hub timeout'
+            : (err instanceof Error ? err.message : 'Network error');
+        } finally {
+          clearTimeout(timer);
+        }
+      }
+      if (request !== this.byondHubRequest || this.disposed) return;
+      this.byondHubRequest = null;
+      this.state.byondHub = { loading: false, error: lastError };
+      this.pushState();
+    })();
+  }
+
   refreshDirectory(mirror?: string): void {
     if (this.disposed) return;
     this.directoryRequest?.abort();
@@ -1042,6 +1173,7 @@ export class WebLauncherAdapter implements LauncherHostAdapter {
       activeMirror: candidates[0],
     };
     this.pushState();
+    this.refreshByondHubDirectory(candidates[0]);
 
     void (async () => {
       let lastError = 'Directory unreachable';
@@ -1073,6 +1205,12 @@ export class WebLauncherAdapter implements LauncherHostAdapter {
             if (request.signal.aborted) throw new Error('Directory timeout');
           }
           const json = (Array.isArray(data) ? { servers: data } : data) as Record<string, unknown>;
+          if (
+            res.headers?.get?.('x-dmrun-adult-filtered') === '1' ||
+            json?.adult_filtered === true
+          ) {
+            this.state.adultServersBlocked = true;
+          }
           if (!Array.isArray(json?.servers)) throw new Error('Invalid directory response');
           const rawServers = json.servers;
           const optionalString = (value: unknown) => typeof value === 'string' ? value : undefined;
@@ -1105,6 +1243,8 @@ export class WebLauncherAdapter implements LauncherHostAdapter {
               pubkeyAuth: Boolean(s.pubkey_auth ?? s.pubkeyAuth ?? false),
               ssoLabel: optionalString(s.sso_label ?? s.ssoLabel),
               online: s.online !== false,
+              ...(typeof s.adult === 'boolean' ? { adult: s.adult } : {}),
+              ...(typeof s.nsfw === 'boolean' ? { nsfw: s.nsfw } : {}),
               lastSeenMs: Number(s.last_seen_ms ?? s.lastSeenMs ?? 0) || undefined,
               };
             })
@@ -1119,11 +1259,12 @@ export class WebLauncherAdapter implements LauncherHostAdapter {
               region: typeof m.region === 'string' ? m.region : undefined,
               lastVerifiedMs: Number(m.last_verified_ms ?? m.lastVerifiedMs ?? 0) || undefined,
             }));
+          this.dmrunDirectoryServers = servers;
           this.state.directory = {
             loading: false,
             activeMirror: url,
             error: null,
-            servers,
+            servers: [...servers, ...this.byondHubServers],
             discoveredMirrors,
           };
           // A successful directory replaces old observations, including stations

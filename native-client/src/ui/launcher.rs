@@ -61,10 +61,9 @@ pub enum LauncherAction {
         session_token: Option<String>,
         title: String,
     },
-    ByondUnsupported {
+    ConnectByond {
         raw: String,
-        host: String,
-        port: u16,
+        title: String,
     },
     SaveConfig,
     RegisterOsProtocol,
@@ -777,17 +776,24 @@ impl LauncherState {
         }
     }
 
-    /// Launch a background BYOND 516 `0x0083` TCP status probe for a `byond://host:port` server.
+    /// Launch a background BYOND 516 `0x0083` TCP status probe for a `byond://` server.
     pub fn spawn_byond_probe(
         &self,
         rt: &tokio::runtime::Handle,
         address: String,
         host: String,
-        port: u16,
+        port: Option<u16>,
     ) {
         let tx = self.probe_tx.clone();
         rt.spawn_blocking(move || {
-            let result = probe_byond_status(&host, port, Duration::from_secs(3));
+            let result = match port {
+                Some(p) => probe_byond_status(&host, p, Duration::from_secs(3)),
+                None => dmrun_protocol::byond_auth::resolve_byond_world(
+                    &host,
+                    Duration::from_secs(4),
+                )
+                .and_then(|w| probe_byond_status(&w.host, w.port, Duration::from_secs(3))),
+            };
             let _ = tx.send(ProbeMsg::ByondStatus { address, result });
         });
     }
@@ -3945,7 +3951,20 @@ impl LauncherState {
                 });
             }
             Ok(ParsedAddress::Byond { host, port, raw }) => {
-                actions.push(LauncherAction::ByondUnsupported { raw, host, port });
+                let resolved_title = if !title.trim().is_empty() {
+                    title.trim().to_string()
+                } else {
+                    ParsedAddress::Byond {
+                        host,
+                        port,
+                        raw: raw.clone(),
+                    }
+                    .display_label()
+                };
+                actions.push(LauncherAction::ConnectByond {
+                    raw,
+                    title: resolved_title,
+                });
             }
             Err(e) => {
                 actions.push(LauncherAction::Toast(e, ToastSeverity::Error));

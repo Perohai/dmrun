@@ -1,5 +1,6 @@
 pub mod address;
 pub mod binary;
+pub mod byond_account;
 pub mod byond_native;
 pub mod deflate;
 pub mod delta;
@@ -12,7 +13,16 @@ pub mod prediction;
 pub mod types;
 pub mod ws;
 
-pub use address::{ParsedAddress, ServerEndpoint, WsConnectOptions, parse_address};
+pub use address::{
+    ParsedAddress, ServerEndpoint, WsConnectOptions, lookup_loopback_bridge_token, parse_address,
+    register_loopback_bridge_token, unregister_loopback_bridge_token,
+};
+pub use byond_account::{
+    ByondAccountPublicStatus, ByondAccountStdin, StoredByondAccount,
+    default_byond_account_path, default_byond_ad_cooldown_path, delete_byond_account,
+    delete_default_byond_account, load_byond_account, load_default_byond_account, now_unix_ms,
+    save_byond_account, save_default_byond_account,
+};
 pub use binary::{
     DMRB_FLAG_COMPRESSED_DEFLATE, DMRB_FLAG_DEFLATE, DMRB_FLAG_DELTA, DMRB_FLAG_FULL,
     DMRB_FLAG_HAS_CLOCK, DMRB_FLAG_HAS_EXTRAS, DMRB_FLAG_HAS_EYE, DMRB_FLAG_HAS_ORDER_RUNS,
@@ -35,9 +45,9 @@ pub use deflate::{DeflateError, SyncDeflateDecoder, SyncDeflateEncoder};
 pub use delta::{DecodedView, DeltaError, ViewAppearances, apply_poses, apply_rows, expand_order};
 pub use directory::{
     BANNER_FETCH_TIMEOUT, DIRECTORY_MIRROR_TIMEOUT, DirectoryMirrorEntry, DirectoryResponse,
-    DirectoryServerEntry, MAX_BANNER_BYTES, MAX_DIRECTORY_BYTES, fetch_directory_with_fallback,
-    fetch_server_banner_bytes, mirror_display_host, normalize_directory_mirror_url,
-    parse_directory_json, validate_http_url,
+    DirectoryServerEntry, MAX_BANNER_BYTES, MAX_DIRECTORY_BYTES, fetch_byond_hub_directory,
+    fetch_directory_with_fallback, fetch_server_banner_bytes, mirror_display_host,
+    normalize_directory_mirror_url, parse_directory_json, validate_http_url,
 };
 pub use http::{
     AuthConfig, AuthSession, AuthSsoConfig, HttpClient, IconMeta, PassportHubConfig,

@@ -51,8 +51,40 @@ export interface UnifiedStation {
   isFavorite: boolean;
   featured: boolean;
   inDirectory: boolean;
+  isByondHub: boolean;
+  isAdult: boolean;
+  source?: string | null;
+  worldId?: string | null;
+  hubPath?: string | null;
   signedIn: boolean;
   probe?: ServerProbeItem;
+}
+
+const ADULT_SERVER_RE =
+  /(?:^|[\s\[\(\)\{\/|,;:\-·•—–_"'`])(?:18\s*\+|\+\s*18|r-?18|nsfw|(?:m\/)?erp|merp|smut|lewd|yiff|vore|fetish|kink|bdsm|gooning|porn|rape|adults?\s*only|18\s*only|18\s*and\s*over|18\s*plus)(?:$|[\s\[\]\(\)\{\/|,;:\-·•—–!?.~"'`])|(?:18\s*禁|成人向|成年人专属|仅限成年人|限制级)/i;
+
+export function isAdultServerMeta(meta: {
+  adult?: boolean;
+  nsfw?: boolean;
+  name?: string | null;
+  liveName?: string | null;
+  description?: string | null;
+  tagline?: string | null;
+  statusText?: string | null;
+  tags?: readonly string[];
+}): boolean {
+  if (meta.adult === true || meta.nsfw === true) return true;
+  const combined = [
+    meta.name,
+    meta.liveName,
+    meta.description,
+    meta.tagline,
+    meta.statusText,
+    ...(meta.tags ?? []),
+  ]
+    .filter((v): v is string => typeof v === 'string' && v.length > 0)
+    .join(' ');
+  return combined.length > 0 && ADULT_SERVER_RE.test(combined);
 }
 
 // Index once per host snapshot. Do not scan and normalize every probe
@@ -97,6 +129,16 @@ export function buildStations(state: LauncherStateSnapshot): UnifiedStation[] {
       isFavorite: true,
       featured: !!fav.featured,
       inDirectory: false,
+      isByondHub: /^byond:\/\//i.test(fav.address.trim()),
+      isAdult: isAdultServerMeta({
+        name: fav.name || probe?.name || fav.address,
+        liveName: probe?.name ?? null,
+        description: fav.description || probe?.tagline || '',
+        tags: probe?.tags ?? [],
+      }),
+      source: /^byond:\/\//i.test(fav.address.trim()) ? 'byond_hub' : null,
+      worldId: null,
+      hubPath: null,
       signedIn: sessions.has(base),
       probe,
     });
@@ -108,11 +150,29 @@ export function buildStations(state: LauncherStateSnapshot): UnifiedStation[] {
     const probePubkey = probe?.authConfig?.pubkeyAuth ?? probe?.authConfig?.pubkey_auth;
     const existing = map.get(base);
     const dirBanners = normalizeBannerUrls(dir.bannerUrl, dir.bannerUrls);
+    const dirIsByondHub = dir.source === 'byond_hub'
+      || (dir.authMode === 'byond' && /^byond:\/\//i.test(dir.address.trim()));
+    const dirDesc = dir.tagline || dir.description || dir.statusText || '';
+    const dirIsAdult = isAdultServerMeta({
+      adult: dir.adult,
+      nsfw: dir.nsfw,
+      name: dir.name,
+      liveName: probe?.name ?? null,
+      description: dir.description,
+      tagline: dir.tagline,
+      statusText: dir.statusText,
+      tags: [...(dir.tags ?? []), ...(probe?.tags ?? [])],
+    });
     if (existing) {
       existing.inDirectory = true;
+      existing.isByondHub = existing.isByondHub || dirIsByondHub;
+      existing.isAdult = existing.isAdult || dirIsAdult;
+      existing.source = existing.source || dir.source || (dirIsByondHub ? 'byond_hub' : null);
+      existing.worldId = existing.worldId || dir.worldId || null;
+      existing.hubPath = existing.hubPath || dir.hubPath || null;
       existing.liveName = existing.liveName || probe?.name || null;
       existing.webUrl ??= resolveServerWebUrl(existing.address, dir.webUrl);
-      existing.description = existing.description || dir.tagline || '';
+      existing.description = existing.description || dirDesc;
       if (existing.bannerUrls.length === 0 && dirBanners.length > 0) {
         existing.bannerUrls = dirBanners;
         existing.bannerUrl = dirBanners[0];
@@ -133,10 +193,12 @@ export function buildStations(state: LauncherStateSnapshot): UnifiedStation[] {
       existing.authMode = existing.authMode || dir.authMode || null;
       existing.pubkeyAuth = typeof probePubkey === 'boolean' ? probePubkey : (existing.pubkeyAuth || dir.pubkeyAuth === true);
       existing.ssoLabel = existing.ssoLabel || dir.ssoLabel || null;
-      existing.hasOwnAuth = stationDeclaresOwnAuth(probe?.authConfig, {
-        ssoLabel: existing.ssoLabel,
-        pubkeyAuth: existing.pubkeyAuth,
-      });
+      existing.hasOwnAuth = dirIsByondHub
+        ? false
+        : stationDeclaresOwnAuth(probe?.authConfig, {
+            ssoLabel: existing.ssoLabel,
+            pubkeyAuth: existing.pubkeyAuth,
+          });
       existing.signedIn = existing.signedIn || sessions.has(base);
     } else {
       const ssoLabel = probe?.authConfig?.sso?.enabled ? probe.authConfig.sso.label : (dir.ssoLabel ?? null);
@@ -152,9 +214,9 @@ export function buildStations(state: LauncherStateSnapshot): UnifiedStation[] {
         name: dir.name || dir.address,
         liveName: probe?.name ?? null,
         address: dir.address,
-        webUrl: resolveServerWebUrl(dir.address, dir.webUrl),
+        webUrl: dirIsByondHub ? null : resolveServerWebUrl(dir.address, dir.webUrl),
         httpBase: base,
-        description: dir.tagline || '',
+        description: dirDesc,
         bannerUrl: mergedBanners[0] ?? null,
         bannerUrls: mergedBanners,
         codebase: dir.codebase ?? null,
@@ -167,10 +229,15 @@ export function buildStations(state: LauncherStateSnapshot): UnifiedStation[] {
         authMode: probe?.authConfig?.mode ?? dir.authMode ?? null,
         pubkeyAuth,
         ssoLabel,
-        hasOwnAuth: stationDeclaresOwnAuth(probe?.authConfig, { ssoLabel, pubkeyAuth }),
+        hasOwnAuth: dirIsByondHub ? false : stationDeclaresOwnAuth(probe?.authConfig, { ssoLabel, pubkeyAuth }),
         isFavorite: false,
         featured: false,
         inDirectory: true,
+        isByondHub: dirIsByondHub,
+        isAdult: dirIsAdult,
+        source: dir.source ?? (dirIsByondHub ? 'byond_hub' : null),
+        worldId: dir.worldId ?? null,
+        hubPath: dir.hubPath ?? null,
         signedIn: sessions.has(base),
         probe,
       });
@@ -193,7 +260,7 @@ export function buildStations(state: LauncherStateSnapshot): UnifiedStation[] {
   // imply a live observation after the directory has failed.
   if (state.directory.error) {
     for (const item of map.values()) {
-      if (!item.inDirectory) continue;
+      if (!item.inDirectory || item.isByondHub) continue;
       item.online = null;
       item.players = null;
       item.rttMs = null;
@@ -210,12 +277,25 @@ export function buildStations(state: LauncherStateSnapshot): UnifiedStation[] {
   });
 }
 
-export function filterStations(stations: readonly UnifiedStation[], filter: SitesFilter, search: string): UnifiedStation[] {
+export interface StationFilterOptions {
+  showAdult?: boolean;
+}
+
+export function filterStations(
+  stations: readonly UnifiedStation[],
+  filter: SitesFilter,
+  search: string,
+  options: StationFilterOptions = {},
+): UnifiedStation[] {
   const q = search.trim().toLowerCase();
+  const showAdult = options.showAdult === true;
   return stations.filter((st) => {
+    if (filter === 'all' && st.isByondHub) return false;
     if (filter === 'saved' && !st.isFavorite) return false;
-    if (filter === 'directory' && !st.inDirectory) return false;
+    if (filter === 'directory' && (!st.inDirectory || st.isByondHub)) return false;
+    if (filter === 'byond' && !st.isByondHub) return false;
+    if (!showAdult && st.isAdult && filter !== 'saved') return false;
     if (!q) return true;
-    return [st.name, st.address, st.description, st.codebase, st.language, ...st.tags].join(' ').toLowerCase().includes(q);
+    return [st.name, st.address, st.description, st.codebase, st.language, st.worldId, ...st.tags].join(' ').toLowerCase().includes(q);
   });
 }

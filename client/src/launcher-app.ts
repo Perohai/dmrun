@@ -67,6 +67,7 @@ import {
   resolveHeroImageFit,
   safeImageUrl,
   normalizeHubAccount,
+  normalizeByondAccount,
   normalizeHubByondPending,
   normalizeHubExternalProviders,
   normalizeHubExternalPending,
@@ -264,9 +265,14 @@ export class LauncherApp {
   private selectedAddress = '';
   private directAddress = '';
   private sitesFilter: SitesFilter = 'all';
+  private showAdult = false;
   private sitesSearch = '';
   private addingStation = false;
   private stationDraft = { name: '', address: '', description: '' };
+  private byondLoginModalOpen = false;
+  private byondLoginBusy = false;
+  private byondLoginError: string | null = null;
+  private byondLoginKeyDraft = '';
   private composingInput: Element | null = null;
   private pendingBodyRender = false;
   private directProbePending = '';
@@ -1369,8 +1375,11 @@ export class LauncherApp {
       hub_external_providers?: unknown;
       hub_external_pending?: unknown;
       sso_domains?: unknown;
+      byond_account?: unknown;
+      byond_hub?: unknown;
     };
     const nextHubAccount = normalizeHubAccount(rawNext.hubAccount ?? rawNext.hub_account);
+    const nextByondAccount = normalizeByondAccount(rawNext.byond_account ?? rawNext.byondAccount);
     const nextHubSetupPending = normalizeHubSetupPending(
       rawNext.hubSetupPending ?? rawNext.hub_setup_pending,
     );
@@ -1383,10 +1392,13 @@ export class LauncherApp {
     );
     const nextSsoDomains = normalizeSsoDomainSessions(rawNext.ssoDomains ?? rawNext.sso_domains);
     this.stationCache = undefined;
+    const prevByondLoggedIn = Boolean(this.state.byondAccount?.loggedIn);
     this.state = {
       ...defaultLauncherState(),
       ...next,
       hubAccount: nextHubAccount,
+      byondAccount: nextByondAccount,
+      byondHub: rawNext.byondHub ?? (rawNext.byond_hub as LauncherStateSnapshot['byondHub']) ?? defaultLauncherState().byondHub,
       hubSetupPending: nextHubSetupPending,
       hubByondPending: nextHubPending,
       hubExternalProviders: nextHubExtProviders,
@@ -1400,6 +1412,13 @@ export class LauncherApp {
         fleet: { ...defaultLauncherState().studio.fleet, ...(next.studio?.fleet ?? {}) },
       },
     };
+    if (nextByondAccount.loggedIn && (!prevByondLoggedIn || this.byondLoginBusy)) {
+      this.byondLoginBusy = false;
+      this.byondLoginError = null;
+      if (this.byondLoginModalOpen) {
+        this.closeModals(false);
+      }
+    }
     if (nextHubAccount?.hasDmrunAccount) {
       this.hubBindFormOpen = false;
       this.hubBindCode = '';
@@ -1742,6 +1761,19 @@ export class LauncherApp {
       this.clearLaunchingState();
     }
     const formatted = this.formatAuthFeedbackMessage(msg);
+    if ((msg.address ?? '').trim().toLowerCase() === 'byond://hub') {
+      this.byondLoginBusy = false;
+      if (msg.isError) {
+        this.byondLoginError = formatted || this.t('hubAuthFailed');
+        if (this.byondLoginModalOpen) this.renderModal();
+        else if (formatted) this.showToast(formatted, 'error');
+      } else {
+        this.byondLoginError = null;
+        if (this.byondLoginModalOpen) this.closeModals(false);
+        if (formatted) this.showToast(formatted, 'success');
+      }
+      return;
+    }
     if (msg.closeModal) {
       if (this.authModalAddress !== null) {
         this.closeModals(false);
@@ -1776,6 +1808,9 @@ export class LauncherApp {
     this.addStationModalOpen = false;
     this.changelogModalOpen = false;
     this.confirmDiscardModal = null;
+    this.byondLoginModalOpen = false;
+    this.byondLoginBusy = false;
+    this.byondLoginError = null;
     this.setAuthTarget(target);
     if (target && !this.getProbeFor(target)) {
       this.adapter.probeServer(target);
@@ -1793,6 +1828,9 @@ export class LauncherApp {
     this.addStationModalOpen = false;
     this.changelogModalOpen = false;
     this.confirmDiscardModal = null;
+    this.byondLoginModalOpen = false;
+    this.byondLoginBusy = false;
+    this.byondLoginError = null;
     this.dossierAddress = target;
     this.renderModal();
   }
@@ -1805,6 +1843,9 @@ export class LauncherApp {
     this.dossierAddress = null;
     this.changelogModalOpen = false;
     this.confirmDiscardModal = null;
+    this.byondLoginModalOpen = false;
+    this.byondLoginBusy = false;
+    this.byondLoginError = null;
     this.addStationModalOpen = true;
     this.renderModal();
     const input = this.modalBackEl.querySelector<HTMLInputElement>('#dm-add-station-name');
@@ -1819,8 +1860,28 @@ export class LauncherApp {
     this.dossierAddress = null;
     this.addStationModalOpen = false;
     this.confirmDiscardModal = null;
+    this.byondLoginModalOpen = false;
+    this.byondLoginBusy = false;
+    this.byondLoginError = null;
     this.changelogModalOpen = true;
     this.renderModal();
+  }
+
+  openByondLoginModal(): void {
+    this.openMenu = null;
+    this.authModalAddress = null;
+    this.quickOpen = false;
+    this.studioModalPersona = null;
+    this.dossierAddress = null;
+    this.addStationModalOpen = false;
+    this.changelogModalOpen = false;
+    this.confirmDiscardModal = null;
+    this.byondLoginModalOpen = true;
+    this.byondLoginBusy = false;
+    this.byondLoginError = null;
+    this.renderModal();
+    const input = this.modalBackEl.querySelector<HTMLInputElement>('#dm-byond-login-key');
+    input?.focus();
   }
 
   openQuickConnect(): void {
@@ -1831,6 +1892,9 @@ export class LauncherApp {
     this.addStationModalOpen = false;
     this.changelogModalOpen = false;
     this.confirmDiscardModal = null;
+    this.byondLoginModalOpen = false;
+    this.byondLoginBusy = false;
+    this.byondLoginError = null;
     this.quickOpen = true;
     this.quickQuery = '';
     this.renderModal();
@@ -1849,6 +1913,9 @@ export class LauncherApp {
     this.addStationModalOpen = false;
     this.changelogModalOpen = false;
     this.confirmDiscardModal = null;
+    this.byondLoginModalOpen = false;
+    this.byondLoginBusy = false;
+    this.byondLoginError = null;
     this.studioModalPersona = persona;
     this.studioModalUrl = (opts?.initialUrl || this.remoteStudioUrl || 'http://127.0.0.1:8394').trim();
     this.studioModalToken = opts?.initialToken ?? this.remoteStudioToken;
@@ -1874,6 +1941,9 @@ export class LauncherApp {
     this.addStationModalOpen = false;
     this.changelogModalOpen = false;
     this.confirmDiscardModal = null;
+    this.byondLoginModalOpen = false;
+    this.byondLoginBusy = false;
+    this.byondLoginError = null;
     this.studioModalBusy = false;
     this.studioModalError = null;
     this.hubBindFormOpen = false;
@@ -2051,11 +2121,33 @@ export class LauncherApp {
     );
   }
 
+  private isAdultBlocked(): boolean {
+    return this.state.adultServersBlocked === true;
+  }
+
+  private getHeroEligibleStations(stations: readonly UnifiedStation[]): UnifiedStation[] {
+    return stations.filter((s) => !s.isByondHub && !s.isAdult);
+  }
+
+  private getSelectableHeroStations(stations: readonly UnifiedStation[]): UnifiedStation[] {
+    const allowAdult = !this.isAdultBlocked() && this.showAdult;
+    return stations.filter((s) => {
+      if (s.isByondHub && this.sitesFilter !== 'byond' && !(this.sitesFilter === 'saved' && s.isFavorite)) {
+        return false;
+      }
+      if (s.isAdult && !allowAdult && !(this.sitesFilter === 'saved' && s.isFavorite)) {
+        return false;
+      }
+      return true;
+    });
+  }
+
   private getHeroRotationStations(stations: UnifiedStation[]): UnifiedStation[] {
-    if (stations.length <= 1) return stations;
-    const online = stations.filter((s) => s.online === true);
+    const eligible = this.getHeroEligibleStations(stations);
+    if (eligible.length <= 1) return eligible;
+    const online = eligible.filter((s) => s.online === true);
     if (online.length >= 2) return online;
-    return stations;
+    return eligible;
   }
 
   private syncHeroRotation(shouldRun: boolean): void {
@@ -2948,8 +3040,11 @@ export class LauncherApp {
     const focused = active && active.id && this.bodyEl.contains(active) ? active : null;
     const field = focused?.tagName === 'INPUT' ? focused as HTMLInputElement : null;
     const previousTab = this.bodyEl.dataset.tab;
+    if (this.isAdultBlocked() && this.showAdult) {
+      this.showAdult = false;
+    }
     const isLanding = this.isHomeTab();
-    const layout = isLanding ? JSON.stringify([this.tab, this.locale, this.addingStation,
+    const layout = isLanding ? JSON.stringify([this.tab, this.locale, this.addingStation, this.isAdultBlocked(),
       this.directoryMirrors, this.state.directory.discoveredMirrors?.map(m => m.url),
       this.state.directory.activeMirror]) : '';
     if (layout && this.landingLayout === layout) {
@@ -2960,10 +3055,17 @@ export class LauncherApp {
       }
       const direct = this.bodyEl.querySelector<HTMLElement>('#dm-direct-connect');
       if (direct) this.syncDirectStatus(direct, stations);
+      const byondHost = this.bodyEl.querySelector<HTMLElement>('#dm-byond-account-host');
+      if (byondHost) this.syncByondAccountHost(byondHost);
       const grid = this.bodyEl.querySelector<HTMLElement>('#dm-sites-grid-host');
       if (grid) this.populateSitesGrid(grid, stations);
       for (const filter of this.bodyEl.querySelectorAll<HTMLElement>('[data-sites-filter]')) {
         filter.setAttribute('aria-pressed', String(this.sitesFilter === filter.dataset.sitesFilter));
+      }
+      const adultToggle = this.bodyEl.querySelector<HTMLButtonElement>('#dm-sites-show-adult');
+      if (adultToggle) {
+        adultToggle.setAttribute('aria-pressed', String(this.showAdult));
+        adultToggle.classList.toggle('active', this.showAdult);
       }
     } else if (
       this.tab === 'replays' &&
@@ -3087,10 +3189,12 @@ export class LauncherApp {
   }
 
   private syncHero(shell: HTMLElement, stations: UnifiedStation[]): void {
-    const rotationList = this.getHeroRotationStations(stations);
+    const heroEligible = this.getHeroEligibleStations(stations);
+    const rotationList = this.getHeroRotationStations(heroEligible);
     this.syncHeroRotation(rotationList.length > 1);
-    const heroStation = stations.find((s) => s.httpBase === this.selectedAddress || s.address === this.selectedAddress)
-      ?? stations[0]
+    const selectableForHero = this.getSelectableHeroStations(stations);
+    const heroStation = selectableForHero.find((s) => s.httpBase === this.selectedAddress || s.address === this.selectedAddress)
+      ?? heroEligible[0]
       ?? null;
 
     const presetBanner = safeImageUrl(this.state.presetBrand?.heroBanner);
@@ -4445,6 +4549,7 @@ export class LauncherApp {
       { id: 'all', label: 'filterAll' },
       { id: 'saved', label: 'filterSaved' },
       { id: 'directory', label: 'filterDirectory' },
+      { id: 'byond', label: 'filterByond' },
     ];
     for (const f of filters) {
       const b = this.doc.createElement('button');
@@ -4455,9 +4560,42 @@ export class LauncherApp {
       b.textContent = this.t(f.label);
       b.addEventListener('click', () => {
         this.sitesFilter = f.id;
+        if (this.selectedAddress) {
+          const selectable = this.getSelectableHeroStations(this.buildUnifiedStations());
+          if (!selectable.some((s) => s.httpBase === this.selectedAddress || s.address === this.selectedAddress)) {
+            this.selectedAddress = '';
+            this.heroUserPinned = this.reducedMotion;
+          }
+        }
         this.renderBody();
       });
       seg.append(b);
+    }
+
+    const showAdultControl = !this.isAdultBlocked();
+    if (showAdultControl) toolbar.classList.add('has-adult-toggle');
+
+    let adultBtn: HTMLButtonElement | null = null;
+    if (showAdultControl) {
+      adultBtn = this.doc.createElement('button');
+      adultBtn.id = 'dm-sites-show-adult';
+      adultBtn.type = 'button';
+      adultBtn.className = `dm-btn dm-adult-toggle${this.showAdult ? ' active' : ''}`;
+      adultBtn.setAttribute('aria-pressed', String(this.showAdult));
+      adultBtn.title = this.t('showAdultTip');
+      adultBtn.textContent = this.t('showAdultToggle');
+      adultBtn.addEventListener('click', () => {
+        if (this.isAdultBlocked()) return;
+        this.showAdult = !this.showAdult;
+        if (!this.showAdult && this.selectedAddress) {
+          const selectable = this.getSelectableHeroStations(this.buildUnifiedStations());
+          if (!selectable.some((s) => s.httpBase === this.selectedAddress || s.address === this.selectedAddress)) {
+            this.selectedAddress = '';
+            this.heroUserPinned = this.reducedMotion;
+          }
+        }
+        this.renderBody();
+      });
     }
 
     const search = this.doc.createElement('input');
@@ -4514,8 +4652,14 @@ export class LauncherApp {
       if (this.addingStation) this.doc.getElementById('dm-add-name')?.focus();
     });
 
-    toolbar.append(seg, search, mirrorSelect, refreshBtn, addBtn);
+    if (adultBtn) toolbar.append(seg, search, adultBtn, mirrorSelect, refreshBtn, addBtn);
+    else toolbar.append(seg, search, mirrorSelect, refreshBtn, addBtn);
     wrap.append(toolbar);
+
+    const byondHost = this.doc.createElement('div');
+    byondHost.id = 'dm-byond-account-host';
+    this.syncByondAccountHost(byondHost);
+    wrap.append(byondHost);
 
     if (this.addingStation) {
       const form = this.doc.createElement('form');
@@ -4602,14 +4746,18 @@ export class LauncherApp {
 
   private populateSitesGrid(host: HTMLElement, stations = this.buildUnifiedStations()): void {
     const q = this.sitesSearch.trim().toLowerCase();
-    const filtered = filterStations(stations, this.sitesFilter, q);
+    const filtered = filterStations(stations, this.sitesFilter, q, { showAdult: !this.isAdultBlocked() && this.showAdult });
 
     if (filtered.length === 0) {
       host.replaceChildren();
       if (!q && this.sitesFilter === 'all' && (this.state.directory.loading || this.state.directory.error)) return;
       const empty = this.doc.createElement('div');
       empty.className = 'dm-empty';
-      empty.textContent = this.t('noStations');
+      if (this.sitesFilter === 'byond' && !q) {
+        empty.textContent = this.t(this.state.byondHub?.loading ? 'byondHubLoading' : 'byondHubEmpty');
+      } else {
+        empty.textContent = this.t('noStations');
+      }
       host.append(empty);
       return;
     }
@@ -5576,6 +5724,7 @@ export class LauncherApp {
     else if (this.dossierAddress !== null) this.renderDossierModal(this.dossierAddress);
     else if (this.addStationModalOpen) this.renderAddStationModal();
     else if (this.changelogModalOpen) this.renderChangelogModal();
+    else if (this.byondLoginModalOpen) this.renderByondLoginModal();
     else if (this.studioModalPersona !== null) this.renderStudioModal(this.studioModalPersona);
     else if (this.authModalAddress !== null) this.renderAuthModal(this.authModalAddress);
     else return this.closeModals();
@@ -5591,6 +5740,219 @@ export class LauncherApp {
       ?? this.modalBackEl.querySelector<HTMLElement>('input:not([type=hidden]):enabled')
       ?? this.modalBackEl.querySelector<HTMLElement>('button:enabled');
     focus?.focus({ preventScroll: true });
+  }
+
+  private syncByondAccountHost(host: HTMLElement): void {
+    host.replaceChildren();
+    if (this.sitesFilter === 'byond') {
+      host.hidden = false;
+      host.append(this.buildByondAccountBar());
+    } else {
+      host.hidden = true;
+    }
+  }
+
+  private buildByondAccountBar(): HTMLElement {
+    const bar = this.doc.createElement('div');
+    bar.id = 'dm-byond-account-bar';
+    bar.className = 'dm-byond-account-bar';
+
+    if (this.adapter.mode !== 'native') {
+      const hint = this.doc.createElement('span');
+      hint.className = 'dm-byond-account-status';
+      hint.textContent = this.t('byondWebAccountHint');
+      bar.append(hint);
+      return bar;
+    }
+
+    const acct = this.state.byondAccount ?? { loggedIn: false, key: null, ckey: null, isMember: false };
+    const statusWrap = this.doc.createElement('div');
+    statusWrap.className = 'dm-byond-account-status-wrap';
+
+    const statusText = this.doc.createElement('span');
+    statusText.id = 'dm-byond-account-status';
+    statusText.className = 'dm-byond-account-status';
+    if (!acct.loggedIn || !acct.key) {
+      statusText.textContent = this.t('byondAccountGuest');
+    } else if (acct.isMember) {
+      statusText.textContent = this.t('byondAccountMember').replace('{key}', acct.key);
+      statusWrap.append(this.makePill('Member', 'ok'));
+    } else {
+      statusText.textContent = this.t('byondAccountNonMember').replace('{key}', acct.key);
+    }
+    statusWrap.prepend(statusText);
+
+    const actions = this.doc.createElement('div');
+    actions.className = 'dm-byond-account-actions';
+
+    if (!acct.loggedIn || !acct.key) {
+      const loginBtn = this.doc.createElement('button');
+      loginBtn.id = 'dm-byond-login-open';
+      loginBtn.type = 'button';
+      loginBtn.className = 'dm-btn dm-btn-primary dm-btn-sm';
+      loginBtn.textContent = this.t('byondSignInBtn');
+      loginBtn.addEventListener('click', () => {
+        this.openByondLoginModal();
+      });
+      actions.append(loginBtn);
+    } else {
+      if (!acct.isMember) {
+        const memBtn = this.doc.createElement('button');
+        memBtn.id = 'dm-byond-become-member';
+        memBtn.type = 'button';
+        memBtn.className = 'dm-btn dm-btn-sm';
+        memBtn.textContent = this.t('byondBecomeMemberBtn');
+        memBtn.addEventListener('click', () => {
+          this.adapter.openExternal('https://www.byond.com/membership');
+        });
+        actions.append(memBtn);
+      }
+      const refreshBtn = this.doc.createElement('button');
+      refreshBtn.id = 'dm-byond-refresh-member';
+      refreshBtn.type = 'button';
+      refreshBtn.className = 'dm-btn dm-btn-sm';
+      refreshBtn.textContent = this.t('byondRefreshMemberBtn');
+      refreshBtn.addEventListener('click', () => {
+        if (this.adapter.byondHubRefreshMember) {
+          this.adapter.byondHubRefreshMember();
+        } else {
+          this.adapter.submitAuth({ kind: 'byond_hub_refresh_member' });
+        }
+      });
+      const logoutBtn = this.doc.createElement('button');
+      logoutBtn.id = 'dm-byond-logout';
+      logoutBtn.type = 'button';
+      logoutBtn.className = 'dm-btn dm-btn-sm';
+      logoutBtn.textContent = this.t('byondSignOutBtn');
+      logoutBtn.addEventListener('click', () => {
+        if (this.adapter.byondHubLogout) {
+          this.adapter.byondHubLogout();
+        } else {
+          this.adapter.submitAuth({ kind: 'byond_hub_logout' });
+        }
+      });
+      actions.append(refreshBtn, logoutBtn);
+    }
+
+    bar.append(statusWrap, actions);
+    return bar;
+  }
+
+  private renderByondLoginModal(): void {
+    const card = this.doc.createElement('div');
+    card.className = 'dm-modal-card dm-byond-login-modal';
+    card.id = 'dm-byond-login-modal';
+    card.setAttribute('role', 'dialog');
+    card.setAttribute('aria-modal', 'true');
+
+    const head = this.doc.createElement('div');
+    head.className = 'dm-modal-head';
+    const h = this.doc.createElement('h3');
+    h.id = 'dm-byond-login-title';
+    h.textContent = this.t('byondLoginTitle');
+    const closeB = this.doc.createElement('button');
+    closeB.type = 'button';
+    closeB.className = 'icon-btn';
+    closeB.setAttribute('aria-label', this.t('winClose'));
+    this.setIcon(closeB, ICONS.close);
+    closeB.addEventListener('click', () => this.closeModals());
+    head.append(h, closeB);
+
+    const body = this.doc.createElement('form');
+    body.className = 'dm-modal-body dm-byond-login-form';
+
+    const note = this.doc.createElement('p');
+    note.className = 'dm-byond-login-note';
+    note.textContent = this.t('byondLoginPrivacy');
+
+    const keyLabel = this.doc.createElement('label');
+    keyLabel.className = 'dm-field-label';
+    keyLabel.htmlFor = 'dm-byond-login-key';
+    keyLabel.textContent = this.t('byondLoginKeyLabel');
+    const keyInput = this.doc.createElement('input');
+    keyInput.id = 'dm-byond-login-key';
+    keyInput.type = 'text';
+    keyInput.className = 'dm-input';
+    keyInput.autocomplete = 'username';
+    keyInput.placeholder = this.t('byondLoginKeyPh');
+    keyInput.value = this.byondLoginKeyDraft;
+    keyInput.disabled = this.byondLoginBusy;
+    keyInput.addEventListener('input', () => {
+      this.byondLoginKeyDraft = keyInput.value;
+    });
+
+    const pwLabel = this.doc.createElement('label');
+    pwLabel.className = 'dm-field-label';
+    pwLabel.htmlFor = 'dm-byond-login-password';
+    pwLabel.textContent = this.t('byondLoginPasswordLabel');
+    const pwInput = this.doc.createElement('input');
+    pwInput.id = 'dm-byond-login-password';
+    pwInput.type = 'password';
+    pwInput.className = 'dm-input';
+    pwInput.autocomplete = 'current-password';
+    pwInput.placeholder = this.t('byondLoginPasswordPh');
+    pwInput.disabled = this.byondLoginBusy;
+
+    body.append(note, keyLabel, keyInput, pwLabel, pwInput);
+
+    if (this.byondLoginError) {
+      const errEl = this.doc.createElement('div');
+      errEl.id = 'dm-byond-login-error';
+      errEl.className = 'dm-auth-feedback is-error';
+      errEl.setAttribute('role', 'alert');
+      errEl.textContent = this.byondLoginError;
+      body.append(errEl);
+    } else if (this.byondLoginBusy) {
+      const busyEl = this.doc.createElement('div');
+      busyEl.id = 'dm-byond-login-status';
+      busyEl.className = 'dm-auth-feedback';
+      busyEl.setAttribute('role', 'status');
+      busyEl.textContent = this.t('byondLoginWorking');
+      body.append(busyEl);
+    }
+
+    const actions = this.doc.createElement('div');
+    actions.className = 'dm-modal-actions';
+
+    const cancelB = this.doc.createElement('button');
+    cancelB.type = 'button';
+    cancelB.className = 'dm-btn';
+    cancelB.textContent = this.t('cancel');
+    cancelB.disabled = this.byondLoginBusy;
+    cancelB.addEventListener('click', () => this.closeModals());
+
+    const submitB = this.doc.createElement('button');
+    submitB.id = 'dm-byond-login-submit';
+    submitB.type = 'submit';
+    submitB.className = 'dm-btn dm-btn-primary';
+    submitB.textContent = this.t(this.byondLoginBusy ? 'byondLoginWorking' : 'byondLoginSubmit');
+    submitB.disabled = this.byondLoginBusy;
+    actions.append(cancelB, submitB);
+    body.append(actions);
+
+    body.addEventListener('submit', (e) => {
+      e.preventDefault();
+      if (this.byondLoginBusy) return;
+      const key = keyInput.value.trim();
+      const password = pwInput.value;
+      if (!key || !password) {
+        this.byondLoginError = this.t('byondLoginEmptyErr');
+        this.renderModal();
+        return;
+      }
+      this.byondLoginKeyDraft = key;
+      this.byondLoginBusy = true;
+      this.byondLoginError = null;
+      this.renderModal();
+      if (this.adapter.byondHubLogin) {
+        this.adapter.byondHubLogin({ key, password });
+      } else {
+        this.adapter.submitAuth({ kind: 'byond_hub_login', key, password });
+      }
+    });
+
+    card.append(head, body);
+    this.modalBackEl.append(card);
   }
 
   private renderConfirmDiscardModal(modal: { message: string; onConfirm: () => void }): void {
@@ -6289,7 +6651,10 @@ export class LauncherApp {
       list.replaceChildren();
       const q = input.value.trim();
       const ql = q.toLowerCase();
+      const allowAdult = !this.isAdultBlocked() && this.showAdult;
       const stations = this.buildUnifiedStations().filter((s) => {
+        if (s.isByondHub && this.sitesFilter !== 'byond' && !s.isFavorite && !ql.includes('byond')) return false;
+        if (s.isAdult && !allowAdult && !s.isFavorite) return false;
         if (!ql) return true;
         return `${s.name} ${s.address} ${s.description}`.toLowerCase().includes(ql);
       });

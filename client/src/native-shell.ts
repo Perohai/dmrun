@@ -23,6 +23,7 @@ import {
   SUPPORTED_LOCALES, TRANSLATE_ICON_SVG, localeInfo, normalizeLocale, resolveLocaleDict, type Locale,
 } from './i18n-locales.js';
 import { LauncherApp, NativeLauncherAdapter } from './launcher-app.js';
+import { ByondAdOverlay } from './byond-ad-overlay.js';
 import { loadFonts } from './maptext.js';
 import {
   NativeBridge, type HostToShellMsg, type LauncherAuthFeedbackMsg, type LauncherStateMsg, type LauncherToastMsg,
@@ -588,6 +589,7 @@ export class NativeShell extends InGameShellController {
 
   readonly bridge: NativeBridge | null;
   private readonly sendFn: (msg: ShellToHostMsg) => void;
+  private readonly byondAdOverlay: ByondAdOverlay;
 
 
   // DOM elements
@@ -737,6 +739,12 @@ export class NativeShell extends InGameShellController {
       if (e.altKey && e.code==='F9' && !e.repeat) this.send({t:'native_action',action:'save_pov_clip'});
     },{signal:this.listeners.signal});
     applyThemeMode(this.doc, this.themeMode);
+    this.byondAdOverlay = new ByondAdOverlay({
+      doc: this.doc,
+      getLocale: () => this.locale,
+      onAdDone: () => this.send({ t: 'byond_ad_done', type: 'byond_ad_done' }),
+      onOpenExternal: (url) => this.send({ t: 'open_external', url }),
+    });
     const settingsMount = this.maybeEl('settings-overlay-root') ?? this.doc.body;
     this.settingsOverlay = new SettingsOverlay({
       doc: this.doc,
@@ -821,6 +829,7 @@ export class NativeShell extends InGameShellController {
     });
 
     if (this.mode === 'launcher') {
+      this.byondAdOverlay.hide();
       this.ensureLauncher();
     }
 
@@ -1410,7 +1419,11 @@ export class NativeShell extends InGameShellController {
           this.applyLocale(normalizeLocale(msg.locale, this.locale));
         }
         return;
+      case 'byond_ad':
+        this.byondAdOverlay.handleEvent(msg);
+        return;
       case 'reboot': {
+        this.byondAdOverlay.hide();
         if (this.stopWarm) return;
         this.endSession();
         const plan = warmRejoinPlan(msg,this.joinedBoot);
@@ -1428,6 +1441,7 @@ export class NativeShell extends InGameShellController {
         return;
       }
       case 'replaced':
+        this.byondAdOverlay.hide();
         this.endSession();
         this.cancelRecovery();
         this.showToast(this.t('replacedNotice'), {
@@ -1442,6 +1456,7 @@ export class NativeShell extends InGameShellController {
         });
         return;
       case 'denied':
+        this.byondAdOverlay.hide();
         this.endSession();
         this.cancelRecovery();
         this.showToast(msg.message || msg.reason || this.t('disconnected'), {
@@ -1479,6 +1494,7 @@ export class NativeShell extends InGameShellController {
   /** Tear down all session-scoped windows, docked iframes (`statbrowser`, `browseroutput`),
    *  skin controls, overrides, and caches before starting a fresh session or returning to launcher. */
   resetSessionUi(): void {
+    this.byondAdOverlay.hide();
     this.acousticHud.clear();
     this.host.inspector?.toggleInspector(false);
     this.panelKeys.reset();
@@ -1618,6 +1634,7 @@ export class NativeShell extends InGameShellController {
   }
 
   private handleNativeDisconnected(m: NativeDisconnectedMsg): void {
+    this.byondAdOverlay.hide();
     this.updateConnection(false);
     this.closeExitConfirmDialog(false);
     if (m.intentional || m.suppressed || this.recoveryPaused || this.recoveryMode === 'reboot') return;
@@ -1954,6 +1971,7 @@ export class NativeShell extends InGameShellController {
     this.settingsOverlay.setAllowFloating(this.mode === 'ingame');
     this.refreshSendButton();
     if (this.mode === 'launcher') {
+      this.byondAdOverlay.hide();
       this.ensureLauncher();
       this.cancelStandalonePopoutPrewarm();
       this.closeAllPopOuts();
@@ -3915,6 +3933,7 @@ export class NativeShell extends InGameShellController {
   }
 
   dispose(): void {
+    this.byondAdOverlay.dispose();
     this.cancelStandalonePopoutPrewarm();
     this.closeAllPopOuts();
     this.host.inspector?.toggleInspector(false);

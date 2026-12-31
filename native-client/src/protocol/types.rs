@@ -1099,6 +1099,7 @@ pub fn is_ui_bridge_packet_tag(tag: &str) -> bool {
             | "reload_skin"
             | "reload_assets"
             | "locale"
+            | "byond_ad"
     )
 }
 
@@ -1789,6 +1790,8 @@ pub enum ClientPacket {
     },
     #[serde(rename = "locale")]
     Locale { locale: String },
+    #[serde(rename = "byond_ad_done")]
+    ByondAdDone,
 }
 
 impl ClientPacket {

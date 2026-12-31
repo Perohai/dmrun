@@ -211,6 +211,7 @@ pub enum UiBridgeEvent {
     OpenExternal {
         url: String,
     },
+    ByondAdDone,
     NativeAction {
         action: String,
         payload: Value,
@@ -2811,15 +2812,19 @@ async fn handle_prompt_upload_api(
         .unwrap_or_else(|| "application/octet-stream".to_string());
     let req_body = req.body;
     let agent = shared.http_agent.clone();
+    let bridge_bearer = crate::protocol::lookup_loopback_bridge_token(&base);
 
     let forward_res = tokio::task::spawn_blocking(move || -> Result<(u16, String, Vec<u8>), String> {
         use std::io::Read;
 
-        let resp_res = agent
+        let mut req = agent
             .post(&upstream_url)
             .timeout(Duration::from_secs(60))
-            .set("Content-Type", &req_content_type)
-            .send_bytes(&req_body);
+            .set("Content-Type", &req_content_type);
+        if let Some(tok) = bridge_bearer.as_deref() {
+            req = req.set("Authorization", &format!("Bearer {tok}"));
+        }
+        let resp_res = req.send_bytes(&req_body);
 
         let (status, resp) = match resp_res {
             Ok(r) => (r.status(), r),
@@ -3174,12 +3179,14 @@ async fn handle_proxy_request(
     });
 
     let agent = shared.http_agent.clone();
+    let bridge_bearer = crate::protocol::lookup_loopback_bridge_token(&base);
     let fetch_res = tokio::task::spawn_blocking(move || {
         let primary = fetch_upstream_asset(
             &agent,
             &upstream_url,
             sec_fetch_dest.as_deref(),
             if_none_match.as_deref(),
+            bridge_bearer.as_deref(),
         )?;
         if primary.status == 404 {
             if let Some(fallback_url) = scoped_fallback_url {
@@ -3188,6 +3195,7 @@ async fn handle_proxy_request(
                     &fallback_url,
                     sec_fetch_dest.as_deref(),
                     if_none_match.as_deref(),
+                    bridge_bearer.as_deref(),
                 ) {
                     if fallback.status != 404 {
                         return Ok::<UpstreamResponse, String>(fallback);
@@ -3349,9 +3357,13 @@ fn fetch_upstream_asset(
     url: &str,
     sec_fetch_dest: Option<&str>,
     if_none_match: Option<&str>,
+    bearer_token: Option<&str>,
 ) -> Result<UpstreamResponse, String> {
     use std::io::Read;
     let mut req = agent.get(url);
+    if let Some(tok) = bearer_token.map(str::trim).filter(|s| !s.is_empty()) {
+        req = req.set("Authorization", &format!("Bearer {tok}"));
+    }
     if let Some(dest) = sec_fetch_dest {
         req = req.set("Sec-Fetch-Dest", dest);
     }
@@ -3859,7 +3871,11 @@ async fn handle_shell_ws_message(text: &str, shared: &Arc<BridgeShared>) {
         tracing::warn!("Ignoring invalid JSON from Native UI Shell");
         return;
     };
-    let Some(tag) = val.get("t").and_then(Value::as_str) else {
+    let Some(tag) = val
+        .get("t")
+        .or_else(|| val.get("type"))
+        .and_then(Value::as_str)
+    else {
         return;
     };
 
@@ -4121,6 +4137,7 @@ fn parse_shell_event(tag: &str, val: &Value) -> Option<UiBridgeEvent> {
         "inspect" => Some(UiBridgeEvent::Inspect { id: u64_at("id") }),
         "stat_click" => Some(UiBridgeEvent::StatClick { id: u64_at("id") }),
         "open_external" => Some(UiBridgeEvent::OpenExternal { url: str_at("url") }),
+        "byond_ad_done" => Some(UiBridgeEvent::ByondAdDone),
         "native_action" => Some(UiBridgeEvent::NativeAction {
             action: str_at("action"),
             payload: val.get("payload").cloned().unwrap_or(Value::Null),
@@ -4134,7 +4151,10 @@ fn parse_shell_event(tag: &str, val: &Value) -> Option<UiBridgeEvent> {
         | "save_pov_clip"
         | "toggle_pov_recorder"
         | "launcher_pick_path"
-        | "launcher_close_auth_modal" => Some(UiBridgeEvent::NativeAction {
+        | "launcher_close_auth_modal"
+        | "byond_hub_login"
+        | "byond_hub_logout"
+        | "byond_hub_refresh_member" => Some(UiBridgeEvent::NativeAction {
             action: tag.to_string(),
             payload: val.clone(),
         }),

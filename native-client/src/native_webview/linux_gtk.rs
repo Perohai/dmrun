@@ -17,7 +17,10 @@ use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
 use std::ptr::NonNull;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 use std::time::{Duration, Instant};
 
 static AUTO_FORCED_WEBKIT_SHM: AtomicBool = AtomicBool::new(false);
@@ -145,15 +148,17 @@ use webkit2gtk::{
     ContextMenuAction, ContextMenuExt, ContextMenuItemExt, HardwareAccelerationPolicy,
     HitTestResultExt, LoadEvent, NavigationPolicyDecision, NavigationPolicyDecisionExt,
     PolicyDecisionExt, PolicyDecisionType, ResponsePolicyDecision, ResponsePolicyDecisionExt,
-    Settings, SettingsExt, URIRequestExt, URIResponseExt, WebContext, WebProcessTerminationReason,
-    WebView, WebViewExt, WebsiteDataManager, WindowPropertiesExt,
+    Settings, SettingsExt, URIRequestExt, URIResponseExt, UserContentInjectedFrames,
+    UserContentManager, UserContentManagerExt, UserScript, UserScriptInjectionTime, WebContext,
+    WebProcessTerminationReason, WebView, WebViewExt, WebsiteDataManager, WindowPropertiesExt,
 };
 
 use super::{
     MIN_MANAGED_POPOUT_HEIGHT, MIN_MANAGED_POPOUT_WIDTH, NativeWebViewConfig, NativeWebViewEvent,
-    PopoutWindowCommand, StageViewportRect, WindowResizeEdge, clamp_managed_popout_dimensions,
-    default_user_data_dir, extract_loopback_bridge_token, is_allowed_popout_uri,
-    parse_managed_popout_slot,
+    PopoutWindowCommand, StageViewportRect, WindowResizeEdge, build_byond_gamesplash_shim_js,
+    byond_ad_webkit_allow_pattern, clamp_managed_popout_dimensions, default_user_data_dir,
+    extract_https_origin, extract_loopback_bridge_token, is_allowed_ad_subframe_uri,
+    is_allowed_popout_uri, parse_managed_popout_slot,
 };
 
 /// GLib priority for `LinuxWakeSchedule::ImmediateIdle` (uncapped `vsync = false, max_fps = 0`).
@@ -656,6 +661,8 @@ struct LinuxGtkInner {
     dark_theme: bool,
     allowed_origin: Option<String>,
     bridge_token: Option<String>,
+    ad_frame_active: Arc<AtomicBool>,
+    ad_origin: Option<String>,
     popout_windows: Vec<gtk::glib::WeakRef<gtk::Window>>,
     managed_popouts: HashMap<String, ManagedGtkPopout>,
     frame: FrameSlot,
@@ -683,6 +690,11 @@ pub struct LinuxGtkHostHandle {
 }
 
 impl LinuxGtkHostHandle {
+    /// Wire the live BYOND ad-gate active flag (`LoopbackBridge::ad_active()`) so external HTTPS
+    /// ad subframes are permitted ONLY while the ad splash is showing.
+    pub fn set_ad_frame_active(&self, active: Arc<AtomicBool>) {
+        self.inner.borrow_mut().ad_frame_active = active;
+    }
     /// Compatibility entry point for RGBA-only callers.
     pub fn present_rgba_mapped(&self, width: u32, height: u32, padded_bpr: u32, rgba: &[u8]) {
         self.present_mapped(width, height, padded_bpr, rgba, false);
@@ -1584,7 +1596,24 @@ impl LinuxGtkOverlayHost {
             .base_cache_directory(cache_dir.to_string_lossy().as_ref())
             .build();
         let web_context = WebContext::with_website_data_manager(&data_mgr);
-        let webview = WebView::with_context(&web_context);
+        let user_content_manager = UserContentManager::new();
+        if let (Some(shim_js), Some(allow_pattern)) = (
+            build_byond_gamesplash_shim_js(&config.ad_url),
+            byond_ad_webkit_allow_pattern(&config.ad_url),
+        ) {
+            let script = UserScript::new(
+                &shim_js,
+                UserContentInjectedFrames::AllFrames,
+                UserScriptInjectionTime::Start,
+                &[allow_pattern.as_str()],
+                &[],
+            );
+            user_content_manager.add_script(&script);
+        }
+        let webview = WebView::builder()
+            .web_context(&web_context)
+            .user_content_manager(&user_content_manager)
+            .build();
         webview.set_hexpand(true);
         webview.set_vexpand(true);
 
@@ -1627,6 +1656,7 @@ impl LinuxGtkOverlayHost {
             .initial_url
             .as_deref()
             .and_then(extract_loopback_bridge_token);
+        let ad_origin = extract_https_origin(&config.ad_url);
         let inner = Rc::new(RefCell::new(LinuxGtkInner {
             window: window.clone(),
             overlay: overlay.clone(),
@@ -1636,6 +1666,8 @@ impl LinuxGtkOverlayHost {
             dark_theme: config.dark_theme,
             allowed_origin,
             bridge_token,
+            ad_frame_active: config.ad_frame_active,
+            ad_origin,
             popout_windows: Vec::new(),
             managed_popouts: HashMap::new(),
             frame: FrameSlot::default(),
@@ -2723,22 +2755,37 @@ fn attach_webkit_origin_policy(
                         .map(|u| u.to_string());
                     let frame_name = action.frame_name().map(|f| f.to_string());
                     if let Some(uri) = uri {
-                        let allowed_origin = inner_policy.borrow().allowed_origin.clone();
+                        let (allowed_origin, ad_origin, ad_active) = {
+                            let guard = inner_policy.borrow();
+                            (
+                                guard.allowed_origin.clone(),
+                                guard.ad_origin.clone(),
+                                guard.ad_frame_active.load(Ordering::Acquire),
+                            )
+                        };
                         // If WebKit reports an explicit target frame name, apply the
                         // frame-aware check directly. When `frame_name` is `None`, WebKitGTK
                         // 4.1 cannot distinguish `<iframe src=...>` loads from main-frame
                         // navigations at `NavigationAction` time (both have `frame_name ==
-                        // None`), so block all non-loopback URIs immediately here and enforce
-                        // exact main-frame origin matching in `PolicyDecisionType::Response`
-                        // via `is_main_frame_main_resource()`.
+                        // None`), so allow scoped HTTPS ad subframes ONLY when `ad_active` is
+                        // true and enforce exact main-frame origin matching in
+                        // `PolicyDecisionType::Response` via `is_main_frame_main_resource()`.
                         let allowed = if frame_name.is_some() {
-                            is_allowed_navigation_uri_for_frame(
+                            is_allowed_navigation_uri_for_frame_with_ad(
                                 &uri,
                                 allowed_origin.as_deref(),
                                 frame_name.as_deref(),
+                                ad_origin.as_deref(),
+                                ad_active,
                             )
                         } else {
                             is_allowed_subframe_navigation_uri(&uri)
+                                || is_allowed_ad_subframe_uri(
+                                    &uri,
+                                    ad_origin.as_deref(),
+                                    allowed_origin.as_deref(),
+                                    ad_active,
+                                )
                         };
                         if !allowed {
                             tracing::warn!("Blocked non-loopback WebKitGTK navigation: {uri}");
@@ -2753,14 +2800,27 @@ fn attach_webkit_origin_policy(
         PolicyDecisionType::Response => {
             if let Some(resp) = decision.dynamic_cast_ref::<ResponsePolicyDecision>() {
                 let is_main_frame = resp.is_main_frame_main_resource();
-                let allowed_origin = inner_policy.borrow().allowed_origin.clone();
+                let (allowed_origin, ad_origin, ad_active) = {
+                    let guard = inner_policy.borrow();
+                    (
+                        guard.allowed_origin.clone(),
+                        guard.ad_origin.clone(),
+                        guard.ad_frame_active.load(Ordering::Acquire),
+                    )
+                };
                 let req_uri = resp
                     .request()
                     .and_then(|req| req.uri())
                     .map(|u| u.to_string());
                 let resp_uri = resp.response().and_then(|r| r.uri()).map(|u| u.to_string());
                 for uri in req_uri.into_iter().chain(resp_uri) {
-                    if !is_allowed_response_uri(&uri, allowed_origin.as_deref(), is_main_frame) {
+                    if !is_allowed_response_uri_with_ad(
+                        &uri,
+                        allowed_origin.as_deref(),
+                        is_main_frame,
+                        ad_origin.as_deref(),
+                        ad_active,
+                    ) {
                         tracing::warn!(
                             "Blocked disallowed WebKitGTK {} response: {uri}",
                             if is_main_frame {
@@ -2981,21 +3041,44 @@ fn is_allowed_subframe_navigation_uri(uri: &str) -> bool {
     extract_subframe_loopback_origin(trimmed).is_some()
 }
 
+#[cfg(test)]
 fn is_allowed_navigation_uri_for_frame(
     uri: &str,
     allowed_origin: Option<&str>,
     frame_name: Option<&str>,
 ) -> bool {
+    is_allowed_navigation_uri_for_frame_with_ad(uri, allowed_origin, frame_name, None, false)
+}
+
+fn is_allowed_navigation_uri_for_frame_with_ad(
+    uri: &str,
+    allowed_origin: Option<&str>,
+    frame_name: Option<&str>,
+    ad_origin: Option<&str>,
+    ad_active: bool,
+) -> bool {
     let is_named_subframe = frame_name
         .map(str::trim)
         .is_some_and(|n| !n.is_empty() && !n.starts_with('_'));
     if is_named_subframe {
-        return is_allowed_subframe_navigation_uri(uri);
+        return is_allowed_subframe_navigation_uri(uri)
+            || is_allowed_ad_subframe_uri(uri, ad_origin, allowed_origin, ad_active);
     }
     is_allowed_navigation_uri(uri, allowed_origin)
 }
 
+#[cfg(test)]
 fn is_allowed_response_uri(uri: &str, allowed_origin: Option<&str>, is_main_frame: bool) -> bool {
+    is_allowed_response_uri_with_ad(uri, allowed_origin, is_main_frame, None, false)
+}
+
+fn is_allowed_response_uri_with_ad(
+    uri: &str,
+    allowed_origin: Option<&str>,
+    is_main_frame: bool,
+    ad_origin: Option<&str>,
+    ad_active: bool,
+) -> bool {
     if is_main_frame {
         return is_allowed_navigation_uri(uri, allowed_origin);
     }
@@ -3007,6 +3090,7 @@ fn is_allowed_response_uri(uri: &str, allowed_origin: Option<&str>, is_main_fram
         return extract_subframe_loopback_origin(inner).is_some();
     }
     is_allowed_subframe_navigation_uri(trimmed)
+        || is_allowed_ad_subframe_uri(trimmed, ad_origin, allowed_origin, ad_active)
 }
 
 #[cfg(test)]

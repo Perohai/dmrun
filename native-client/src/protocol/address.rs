@@ -1,3 +1,7 @@
+use std::collections::HashMap;
+use std::sync::OnceLock;
+
+use parking_lot::RwLock;
 use url::Url;
 
 /// Parsed destination from the Quick-Connect bar or CLI argument.
@@ -5,8 +9,74 @@ use url::Url;
 pub enum ParsedAddress {
     /// Standard DMRun HTTP(S)/WS(S) server endpoint (preserving reverse-proxy mount paths).
     Dmrun(ServerEndpoint),
-    /// Native BYOND DreamDaemon address (`byond://host:port`), flagged for bridge/native path.
-    Byond { host: String, port: u16, raw: String },
+    /// Native BYOND DreamDaemon address (`byond://host:port` or `byond://BYOND.world.<id>`).
+    Byond {
+        host: String,
+        port: Option<u16>,
+        raw: String,
+    },
+}
+
+impl ParsedAddress {
+    /// Concise display label for window titles and toast notifications.
+    pub fn display_label(&self) -> String {
+        match self {
+            Self::Dmrun(ep) => ep.display_host.clone(),
+            Self::Byond { host, port, .. } => match port {
+                Some(p) => format!("{host}:{p}"),
+                None => host.clone(),
+            },
+        }
+    }
+}
+
+/// Process-local registry mapping ephemeral embedded loopback bridge bases
+/// (`http://127.0.0.1:<port>`) to their per-session `auth_token`.
+///
+/// Kept outside `ServerEndpoint`'s serialized struct fields so tokens can NEVER
+/// leak into `config.json`, recent addresses, or URLs.
+static LOOPBACK_BRIDGE_TOKENS: OnceLock<RwLock<HashMap<String, String>>> = OnceLock::new();
+
+fn loopback_token_store() -> &'static RwLock<HashMap<String, String>> {
+    LOOPBACK_BRIDGE_TOKENS.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+fn canonical_loopback_key(base: &str) -> Option<String> {
+    let parsed = Url::parse(base.trim()).ok()?;
+    if !matches!(parsed.scheme(), "http" | "ws")
+        || parsed.host_str() != Some("127.0.0.1")
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
+        return None;
+    }
+    let port = parsed.port()?;
+    Some(format!("http://127.0.0.1:{port}"))
+}
+
+/// Register the ephemeral auth token for an embedded `LoopbackBridge` bound to `http_base`.
+pub fn register_loopback_bridge_token(http_base: &str, token: &str) {
+    if let Some(key) = canonical_loopback_key(http_base) {
+        let tok = token.trim();
+        if !tok.is_empty() {
+            loopback_token_store()
+                .write()
+                .insert(key, tok.to_string());
+        }
+    }
+}
+
+/// Remove the registered auth token for an embedded `LoopbackBridge` on disconnect/shutdown.
+pub fn unregister_loopback_bridge_token(http_base: &str) {
+    if let Some(key) = canonical_loopback_key(http_base) {
+        loopback_token_store().write().remove(&key);
+    }
+}
+
+/// Look up the registered auth token for a local `127.0.0.1` loopback bridge URL.
+pub fn lookup_loopback_bridge_token(url_or_base: &str) -> Option<String> {
+    let key = canonical_loopback_key(url_or_base)?;
+    loopback_token_store().read().get(&key).cloned()
 }
 
 /// Normalized DMRun HTTP + WebSocket endpoint preserving base mount path
@@ -59,6 +129,23 @@ impl Default for WsConnectOptions {
 }
 
 impl ServerEndpoint {
+    /// Return the ephemeral auth token if this endpoint points at a local embedded
+    /// `LoopbackBridge` registered via [`register_loopback_bridge_token`].
+    pub fn bridge_token(&self) -> Option<String> {
+        lookup_loopback_bridge_token(&self.http_base)
+    }
+
+    /// Construct a `ServerEndpoint` targeting an embedded loopback bridge bound to `port`.
+    pub fn loopback_bridge(port: u16, display_host: String) -> Self {
+        Self {
+            http_base: format!("http://127.0.0.1:{port}/"),
+            ws_base: format!("ws://127.0.0.1:{port}/ws"),
+            ws_port_override: None,
+            display_host,
+            secure: false,
+        }
+    }
+
     /// Resolve a relative API path (`status`, `/skin`, `/auth/config`, `/rsc/...`, `/cache/...`)
     /// anchored under this server's mount path.
     pub fn api_url(&self, path: &str) -> String {
@@ -73,10 +160,16 @@ impl ServerEndpoint {
         if let Some(port) = self.ws_port_override {
             let _ = url.set_port(Some(port));
         }
+        let bridge_tok = self.bridge_token();
         {
             let mut q = url.query_pairs_mut();
             q.append_pair("ext2", "1");
-            if let Some(session) = opts.session.as_deref().filter(|s| !s.is_empty()) {
+            if let Some(tok) = bridge_tok.as_deref() {
+                q.append_pair("token", tok);
+                if !opts.key.is_empty() {
+                    q.append_pair("key", &opts.key);
+                }
+            } else if let Some(session) = opts.session.as_deref().filter(|s| !s.is_empty()) {
                 q.append_pair("session", session);
             } else {
                 q.append_pair("key", &opts.key);
@@ -114,37 +207,135 @@ impl ServerEndpoint {
     }
 }
 
-/// Parse user-entered addresses supporting `dmrun://`, `dmruns://`, `https://`, `http://`,
-/// `ws://`, `wss://`, `byond://`, and bare host[:port][/path].
+/// Unwrap `dmrun://connect?url=...`, `dmrun://connect?address=...`, or `dmrun://connect?server=...`
+/// (case-insensitive `dmrun://` / `dmruns://`) into the inner target address.
+fn unwrap_dmrun_connect_deep_link(raw: &str) -> Option<String> {
+    let lower = raw.to_ascii_lowercase();
+    if !(lower.starts_with("dmrun://") || lower.starts_with("dmruns://")) {
+        return None;
+    }
+    let parsed = Url::parse(raw).ok()?;
+    let host = parsed.host_str()?;
+    if !host.eq_ignore_ascii_case("connect") || parsed.port().is_some() {
+        return None;
+    }
+    for (k, v) in parsed.query_pairs() {
+        if k.eq_ignore_ascii_case("url")
+            || k.eq_ignore_ascii_case("address")
+            || k.eq_ignore_ascii_case("server")
+        {
+            let inner = v.trim();
+            if !inner.is_empty() {
+                return Some(inner.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn parse_byond_address(raw: &str) -> Result<ParsedAddress, String> {
+    let rest = &raw[8..];
+    let host_port = rest.split(['/', '?', '#']).next().unwrap_or("").trim();
+    if host_port.is_empty() {
+        return Err("Missing host in byond:// address".to_string());
+    }
+    if host_port.contains('@')
+        || host_port.contains('\\')
+        || host_port
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err("Invalid byond:// address".to_string());
+    }
+
+    // BYOND Hub world reference (`byond://BYOND.world.<id>`): no port required.
+    if let Some(world_ref) = dmrun_protocol::byond_auth::normalize_byond_world_ref(host_port) {
+        return Ok(ParsedAddress::Byond {
+            raw: format!("byond://{world_ref}"),
+            host: world_ref,
+            port: None,
+        });
+    }
+
+    let parsed = Url::parse(&format!("http://{host_port}"))
+        .map_err(|e| format!("Invalid byond:// address: {e}"))?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("byond:// address must not contain credentials".to_string());
+    }
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| "Missing host in byond:// address".to_string())?
+        .to_string();
+
+    // Extract explicit port (including `:80`, which `Url` elides for `http://`).
+    // Bracketed IPv6 hosts may omit `:port` (e.g. `byond://[::1]`).
+    let explicit_port = if let Some(rest_v6) = host_port.strip_prefix('[') {
+        let (_, tail) = rest_v6
+            .split_once(']')
+            .ok_or_else(|| "Invalid IPv6 host in byond:// address".to_string())?;
+        if tail.is_empty() {
+            None
+        } else if let Some(p_str) = tail.strip_prefix(':') {
+            let p = p_str
+                .parse::<u16>()
+                .map_err(|_| format!("Invalid port in byond:// address: '{p_str}'"))?;
+            if p == 0 {
+                return Err("Port 0 is not allowed in byond:// address".to_string());
+            }
+            Some(p)
+        } else {
+            return Err("Invalid authority in byond:// address".to_string());
+        }
+    } else if let Some((_, p_str)) = host_port.rsplit_once(':') {
+        let p = p_str
+            .parse::<u16>()
+            .map_err(|_| format!("Invalid port in byond:// address: '{p_str}'"))?;
+        if p == 0 {
+            return Err("Port 0 is not allowed in byond:// address".to_string());
+        }
+        Some(p)
+    } else {
+        None
+    };
+
+    let canonical_raw = match explicit_port {
+        Some(p) => format!("byond://{host}:{p}"),
+        None => format!("byond://{host}"),
+    };
+    let port = explicit_port.or(Some(1337));
+    Ok(ParsedAddress::Byond {
+        host,
+        port,
+        raw: canonical_raw,
+    })
+}
+
+/// Parse user-entered addresses supporting `dmrun://`, `dmruns://`, `dmrun://connect?url=...`,
+/// `https://`, `http://`, `ws://`, `wss://`, `byond://host:port`, `byond://BYOND.world.<id>`,
+/// and bare host[:port][/path].
 pub fn parse_address(input: &str) -> Result<ParsedAddress, String> {
-    let raw = input.trim();
+    let mut current = input.trim().to_string();
+    if current.is_empty() {
+        return Err("Address cannot be empty".to_string());
+    }
+
+    // Unwrap up to 2 layers of `dmrun://connect?url=...` / `dmrun://connect?address=...`.
+    for _ in 0..2 {
+        if let Some(unwrapped) = unwrap_dmrun_connect_deep_link(&current) {
+            current = unwrapped;
+        } else {
+            break;
+        }
+    }
+
+    let raw = current.trim();
     if raw.is_empty() {
         return Err("Address cannot be empty".to_string());
     }
 
     let lower = raw.to_ascii_lowercase();
     if lower.starts_with("byond://") {
-        let rest = &raw[8..];
-        let host_port = rest.split(['/', '?', '#']).next().unwrap_or("").trim();
-        if host_port.is_empty() {
-            return Err("Missing host in byond:// address".to_string());
-        }
-        let parsed = Url::parse(&format!("http://{host_port}"))
-            .map_err(|e| format!("Invalid byond:// address: {e}"))?;
-        let host = parsed
-            .host_str()
-            .ok_or_else(|| "Missing host in byond:// address".to_string())?
-            .to_string();
-        // The HTTP URL parser validates the authority but drops explicit :80.
-        // Preserve the BYOND port. A bracketed IPv6 host ends in ']' without one.
-        let port = host_port.rsplit_once(':')
-            .and_then(|(_, suffix)| suffix.parse::<u16>().ok())
-            .unwrap_or(1337);
-        return Ok(ParsedAddress::Byond {
-            host,
-            port,
-            raw: raw.to_string(),
-        });
+        return parse_byond_address(raw);
     }
 
     let (normalized, secure) = if let Some(rest) = strip_scheme_ci(raw, "dmruns://") {
@@ -254,5 +445,87 @@ fn normalize_mount_path(path: &str) -> String {
         clean.to_string()
     } else {
         format!("{clean}/")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_byond_host_port_and_world_ref_and_unwraps_dmrun_connect() {
+        assert_eq!(
+            parse_address("byond://play.tgstation13.org:1337").unwrap(),
+            ParsedAddress::Byond {
+                host: "play.tgstation13.org".to_string(),
+                port: Some(1337),
+                raw: "byond://play.tgstation13.org:1337".to_string(),
+            }
+        );
+
+        assert_eq!(
+            parse_address("byond://classic.example:80").unwrap(),
+            ParsedAddress::Byond {
+                host: "classic.example".to_string(),
+                port: Some(80),
+                raw: "byond://classic.example:80".to_string(),
+            }
+        );
+
+        assert_eq!(
+            parse_address("BYOND://byond.world.123456/").unwrap(),
+            ParsedAddress::Byond {
+                host: "BYOND.world.123456".to_string(),
+                port: None,
+                raw: "byond://BYOND.world.123456".to_string(),
+            }
+        );
+
+        assert_eq!(
+            parse_address("dmrun://connect?url=byond%3A%2F%2F198.51.100.10%3A7777&title=Test")
+                .unwrap(),
+            ParsedAddress::Byond {
+                host: "198.51.100.10".to_string(),
+                port: Some(7777),
+                raw: "byond://198.51.100.10:7777".to_string(),
+            }
+        );
+
+        assert_eq!(
+            parse_address("dmrun://connect?address=byond://BYOND.world.98765").unwrap(),
+            ParsedAddress::Byond {
+                host: "BYOND.world.98765".to_string(),
+                port: None,
+                raw: "byond://BYOND.world.98765".to_string(),
+            }
+        );
+
+        assert!(matches!(
+            parse_address("dmrun://connect?url=https%3A%2F%2Fstation.example%2Fplay%2F").unwrap(),
+            ParsedAddress::Dmrun(ep) if ep.http_base == "https://station.example/play/"
+        ));
+
+        assert!(parse_address("byond://").is_err());
+        assert!(parse_address("byond://:8382").is_err());
+        assert!(parse_address("byond://[::1]:0").is_err());
+        assert!(parse_address("byond://host:0").is_err());
+    }
+
+    #[test]
+    fn loopback_bridge_token_registry_attaches_ws_token_and_cleans_up() {
+        let ep = ServerEndpoint::loopback_bridge(45123, "BYOND.world.42".to_string());
+        assert!(ep.bridge_token().is_none());
+        register_loopback_bridge_token(&ep.http_base, "0123456789abcdef0123456789abcdef");
+        assert_eq!(
+            ep.bridge_token().as_deref(),
+            Some("0123456789abcdef0123456789abcdef")
+        );
+        let ws_url = ep.ws_url(&WsConnectOptions::default()).unwrap();
+        assert!(ws_url
+            .query()
+            .unwrap()
+            .contains("token=0123456789abcdef0123456789abcdef"));
+        unregister_loopback_bridge_token(&ep.http_base);
+        assert!(ep.bridge_token().is_none());
     }
 }

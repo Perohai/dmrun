@@ -426,6 +426,7 @@ impl DmrunApp {
                 transparent: is_game_window,
                 standalone_game_windows: app.config.standalone_game_windows,
                 dark_theme: last_synced_dark,
+                ad_frame_active: app.current_ad_frame_active(),
                 ..Default::default()
             },
         )?;
@@ -919,6 +920,9 @@ impl DmrunApp {
                 }
                 while let Some(cmd) = app.pending_popout_commands.pop_front() {
                     gtk_handle.execute_popout_command(cmd);
+                }
+                if let Some(ad_flag) = app.take_pending_ad_frame_active() {
+                    gtk_handle.set_ad_frame_active(ad_flag);
                 }
                 if app.pending_window_minimize {
                     app.pending_window_minimize = false;

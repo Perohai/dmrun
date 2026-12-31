@@ -72,6 +72,18 @@ pub struct DirectoryServerEntry {
     pub online: bool,
     #[serde(default)]
     pub last_seen_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, alias = "statusText", skip_serializing_if = "Option::is_none")]
+    pub status_text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guests: Option<u64>,
+    #[serde(default, alias = "worldId", skip_serializing_if = "Option::is_none")]
+    pub world_id: Option<String>,
+    #[serde(default, alias = "hubPath", skip_serializing_if = "Option::is_none")]
+    pub hub_path: Option<String>,
 }
 
 /// Convenience alias matching Hub directory terminology.
@@ -138,6 +150,12 @@ impl Default for DirectoryServerEntry {
             sso_label: None,
             online: true,
             last_seen_ms: 0,
+            source: None,
+            description: None,
+            status_text: None,
+            guests: None,
+            world_id: None,
+            hub_path: None,
         }
     }
 }
@@ -252,6 +270,12 @@ fn usable_station_address(raw: &str) -> bool {
             if !matches!(scheme.to_ascii_lowercase().as_str(),
                 "http" | "https" | "ws" | "wss" | "byond" | "dmrun" | "dmruns") {
                 return false;
+            }
+            if scheme.eq_ignore_ascii_case("byond")
+                && rest.len() >= 12
+                && rest[..12].eq_ignore_ascii_case("byond.world.")
+            {
+                return dmrun_protocol::byond_auth::is_byond_world_ref(address);
             }
             rest
         }
@@ -735,6 +759,311 @@ pub fn mirror_display_host(mirror_url: &str) -> String {
     mirror_url.to_string()
 }
 
+/// Default BYOND Hub game path queried when falling back directly to `www.byond.com`.
+pub const DEFAULT_BYOND_HUB_GAME_PATH: &str = "Exadv1/SpaceStation13";
+
+/// Derive ordered `<origin>/api/v1/byond-hub` candidate URLs from configured directory mirrors.
+pub fn derive_byond_hub_endpoint_urls(mirrors: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut push_origin = |origin: String| {
+        let endpoint = format!("{}/api/v1/byond-hub", origin.trim_end_matches('/'));
+        if !out.iter().any(|u: &String| u.eq_ignore_ascii_case(&endpoint)) {
+            out.push(endpoint);
+        }
+    };
+    for raw in mirrors {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(parsed) = url::Url::parse(trimmed) else {
+            continue;
+        };
+        if !matches!(parsed.scheme(), "http" | "https") {
+            continue;
+        }
+        let Some(host) = parsed.host_str() else {
+            continue;
+        };
+        let port_part = parsed.port().map(|p| format!(":{p}")).unwrap_or_default();
+        let origin = format!("{}://{host}{port_part}", parsed.scheme());
+        push_origin(origin);
+        if host.eq_ignore_ascii_case("hub.dmrun.org") {
+            push_origin("https://dmrun.org".to_string());
+        }
+    }
+    push_origin("https://dmrun.org".to_string());
+    out
+}
+
+/// Parse a `GET /api/v1/byond-hub` JSON response into normalized `DirectoryServerEntry` items
+/// tagged with `source: Some("byond_hub")`, `auth_mode: "byond"`, and `web_url: None`.
+pub fn parse_byond_hub_json(text: &str) -> Result<Vec<DirectoryServerEntry>, String> {
+    let raw: Value =
+        serde_json::from_str(text).map_err(|e| format!("Invalid BYOND Hub JSON: {e}"))?;
+    let list = if let Some(arr) = raw.as_array() {
+        arr
+    } else if let Some(arr) = raw.get("servers").and_then(Value::as_array) {
+        arr
+    } else {
+        return Err("BYOND Hub JSON missing servers array".to_string());
+    };
+    let mut out = Vec::with_capacity(list.len());
+    for item in list {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        let addr_raw = obj
+            .get("connect_url")
+            .or_else(|| obj.get("address"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        if addr_raw.is_empty() || !usable_station_address(addr_raw) {
+            continue;
+        }
+        let name = obj
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(addr_raw)
+            .to_string();
+        let description = obj
+            .get("description")
+            .or_else(|| obj.get("tagline"))
+            .or_else(|| obj.get("status_text"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let status_text = obj
+            .get("status_text")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let world_id = obj
+            .get("world_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let hub_path = obj
+            .get("hub_path")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| Some(DEFAULT_BYOND_HUB_GAME_PATH.to_string()));
+        let id = obj
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                world_id
+                    .as_deref()
+                    .map(|wid| format!("byond:{wid}"))
+                    .unwrap_or_else(|| addr_raw.to_string())
+            });
+        let players = obj.get("players").and_then(Value::as_u64).unwrap_or(0);
+        let guests = obj.get("guests").and_then(Value::as_u64);
+        let last_seen_ms = obj.get("last_seen_ms").and_then(Value::as_u64).unwrap_or(0);
+        let tags = obj
+            .get("tags")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        out.push(DirectoryServerEntry {
+            id,
+            name,
+            address: addr_raw.to_string(),
+            web_url: None,
+            tagline: description.clone(),
+            banner_url: None,
+            banner_urls: Vec::new(),
+            codebase: None,
+            language: None,
+            tags,
+            players,
+            max_players: 0,
+            auth_mode: "byond".to_string(),
+            pubkey_auth: false,
+            sso_label: None,
+            online: obj.get("online").and_then(Value::as_bool).unwrap_or(true),
+            last_seen_ms,
+            source: Some("byond_hub".to_string()),
+            description,
+            status_text,
+            guests,
+            world_id,
+            hub_path,
+        });
+    }
+    Ok(out)
+}
+
+/// Convert direct `dmrun_protocol::byond_directory::ByondHubWorld` entries into
+/// launcher `DirectoryServerEntry` listings (`source: "byond_hub"`, `auth_mode: "byond"`, `web_url: None`).
+pub fn byond_worlds_to_directory_entries(
+    worlds: Vec<dmrun_protocol::byond_directory::ByondHubWorld>,
+) -> Vec<DirectoryServerEntry> {
+    let mut out = Vec::with_capacity(worlds.len());
+    for w in worlds {
+        let addr = w.byond_url.trim();
+        if addr.is_empty() || !usable_station_address(addr) {
+            continue;
+        }
+        let name = if w.title.trim().is_empty() {
+            addr.to_string()
+        } else {
+            w.title.trim().to_string()
+        };
+        let status_clean = w.status_text.trim().to_string();
+        let desc = if status_clean.is_empty() {
+            None
+        } else {
+            Some(status_clean.chars().take(240).collect())
+        };
+        let wid = (!w.world_id.trim().is_empty()).then(|| w.world_id.trim().to_string());
+        let id = wid
+            .as_deref()
+            .map(|id| format!("byond:{id}"))
+            .unwrap_or_else(|| addr.to_string());
+        let hub_path = if w.hub_path.trim().is_empty() {
+            Some(DEFAULT_BYOND_HUB_GAME_PATH.to_string())
+        } else {
+            Some(w.hub_path.trim().to_string())
+        };
+        out.push(DirectoryServerEntry {
+            id,
+            name,
+            address: addr.to_string(),
+            web_url: None,
+            tagline: desc.clone(),
+            banner_url: None,
+            banner_urls: Vec::new(),
+            codebase: None,
+            language: None,
+            tags: Vec::new(),
+            players: u64::from(w.total_players),
+            max_players: 0,
+            auth_mode: "byond".to_string(),
+            pubkey_auth: false,
+            sso_label: None,
+            online: true,
+            last_seen_ms: 0,
+            source: Some("byond_hub".to_string()),
+            description: desc,
+            status_text: (!status_clean.is_empty()).then_some(status_clean),
+            guests: Some(u64::from(w.guests)),
+            world_id: wid,
+            hub_path,
+        });
+    }
+    out.sort_by(|a, b| {
+        Reverse(a.players)
+            .cmp(&Reverse(b.players))
+            .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+    });
+    out
+}
+
+/// Fetch live BYOND Hub SS13 servers from the configured Hub/Mirror `/api/v1/byond-hub`
+/// endpoint (with automatic mirror failover), falling back directly to BYOND's official
+/// `live_info` and `?format=text` feeds if all Hub mirrors fail or return empty.
+pub fn fetch_byond_hub_directory(mirrors: &[String]) -> Result<Vec<DirectoryServerEntry>, String> {
+    let mut errors = Vec::new();
+    for url in derive_byond_hub_endpoint_urls(mirrors) {
+        let agent = build_directory_agent(&url, DIRECTORY_MIRROR_TIMEOUT);
+        match fetch_byond_hub_single(&agent, &url) {
+            Ok(servers) if !servers.is_empty() => return Ok(servers),
+            Ok(_) => errors.push(format!("{url}: empty server list")),
+            Err(e) => errors.push(format!("{url}: {e}")),
+        }
+    }
+
+    let direct_timeout = Duration::from_secs(8);
+    match dmrun_protocol::byond_directory::fetch_byond_live_info(
+        DEFAULT_BYOND_HUB_GAME_PATH,
+        direct_timeout,
+    ) {
+        Ok(worlds) if !worlds.is_empty() => {
+            let mapped = byond_worlds_to_directory_entries(worlds);
+            if !mapped.is_empty() {
+                return Ok(mapped);
+            }
+        }
+        Ok(_) => errors.push("byond live_info returned empty list".to_string()),
+        Err(e) => errors.push(format!("byond live_info: {e}")),
+    }
+
+    match dmrun_protocol::byond_directory::fetch_byond_hub_text(
+        DEFAULT_BYOND_HUB_GAME_PATH,
+        direct_timeout,
+    ) {
+        Ok(worlds) if !worlds.is_empty() => {
+            let mapped = byond_worlds_to_directory_entries(worlds);
+            if !mapped.is_empty() {
+                return Ok(mapped);
+            }
+            errors.push("byond text feed had no usable servers".to_string());
+        }
+        Ok(_) => errors.push("byond text feed returned empty list".to_string()),
+        Err(e) => errors.push(format!("byond text feed: {e}")),
+    }
+
+    Err(format!(
+        "BYOND Hub directory unavailable: {}",
+        errors.join(" | ")
+    ))
+}
+
+fn fetch_byond_hub_single(
+    agent: &ureq::Agent,
+    url: &str,
+) -> Result<Vec<DirectoryServerEntry>, String> {
+    let resp = agent
+        .get(url)
+        .set("Accept", "application/json")
+        .set("Accept-Encoding", "identity")
+        .set("Cache-Control", "no-cache")
+        .call()
+        .map_err(|e| match e {
+            ureq::Error::Status(code, _) => format!("HTTP {code}"),
+            ureq::Error::Transport(t) => format!("network error: {t}"),
+        })?;
+    let mut bytes = Vec::new();
+    resp.into_reader()
+        .take((MAX_DIRECTORY_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("read error: {e}"))?;
+    if bytes.len() > MAX_DIRECTORY_BYTES {
+        return Err("BYOND Hub payload exceeds size limit".to_string());
+    }
+    if bytes.starts_with(&[0x1f, 0x8b]) {
+        let mut decoded = Vec::new();
+        flate2::read::GzDecoder::new(&bytes[..])
+            .take((MAX_DIRECTORY_BYTES + 1) as u64)
+            .read_to_end(&mut decoded)
+            .map_err(|e| format!("gzip decode error: {e}"))?;
+        if decoded.len() > MAX_DIRECTORY_BYTES {
+            return Err("decompressed BYOND Hub payload exceeds size limit".to_string());
+        }
+        bytes = decoded;
+    }
+    let text = String::from_utf8(bytes).map_err(|e| format!("invalid UTF-8: {e}"))?;
+    parse_byond_hub_json(&text)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1162,5 +1491,63 @@ mod tests {
                 "https://cdn.example.org/b.webp",
             ]
         );
+    }
+
+    #[test]
+    fn parses_byond_hub_json_and_maps_direct_worlds_to_byond_hub_entries() {
+        let json = serde_json::json!({
+            "schema_version": 1,
+            "source": "byond_hub",
+            "hub_path": "Exadv1/SpaceStation13",
+            "servers": [
+                {
+                    "id": "byond:12345",
+                    "name": "TG Station Manuel",
+                    "address": "byond://BYOND.world.12345",
+                    "connect_url": "byond://BYOND.world.12345",
+                    "web_url": null,
+                    "description": "MRP · Boxstation",
+                    "status_text": "MRP · Boxstation",
+                    "players": 68,
+                    "guests": 4,
+                    "auth_mode": "byond",
+                    "pubkey_auth": false,
+                    "online": true,
+                    "source": "byond_hub",
+                    "hub_path": "Exadv1/SpaceStation13",
+                    "world_id": "12345"
+                }
+            ]
+        })
+        .to_string();
+        let parsed = parse_byond_hub_json(&json).unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].name, "TG Station Manuel");
+        assert_eq!(parsed[0].address, "byond://BYOND.world.12345");
+        assert_eq!(parsed[0].source.as_deref(), Some("byond_hub"));
+        assert_eq!(parsed[0].auth_mode, "byond");
+        assert!(parsed[0].web_url.is_none());
+        assert_eq!(parsed[0].players, 68);
+        assert_eq!(parsed[0].world_id.as_deref(), Some("12345"));
+
+        let direct = byond_worlds_to_directory_entries(vec![
+            dmrun_protocol::byond_directory::ByondHubWorld {
+                world_id: "99999".to_string(),
+                hub_path: "Exadv1/SpaceStation13".to_string(),
+                title: "Direct Fallback Station".to_string(),
+                status_html: "<b>Direct Fallback Station</b>".to_string(),
+                status_text: "Direct Fallback Station · Running".to_string(),
+                byond_url: "byond://198.51.100.10:7777".to_string(),
+                players: 20,
+                guests: 2,
+                total_players: 22,
+            },
+        ]);
+        assert_eq!(direct.len(), 1);
+        assert_eq!(direct[0].source.as_deref(), Some("byond_hub"));
+        assert_eq!(direct[0].auth_mode, "byond");
+        assert!(direct[0].web_url.is_none());
+        assert_eq!(direct[0].players, 22);
+        assert_eq!(direct[0].address, "byond://198.51.100.10:7777");
     }
 }

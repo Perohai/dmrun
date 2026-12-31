@@ -34,8 +34,9 @@ use std::time::{Duration, Instant};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use webview2_com::Microsoft::Web::WebView2::Win32::*;
 use webview2_com::{
-    AcceleratorKeyPressedEventHandler, ContextMenuRequestedEventHandler,
-    CoreWebView2EnvironmentOptions, CreateCoreWebView2CompositionControllerCompletedHandler,
+    AcceleratorKeyPressedEventHandler, AddScriptToExecuteOnDocumentCreatedCompletedHandler,
+    ContextMenuRequestedEventHandler, CoreWebView2EnvironmentOptions,
+    CreateCoreWebView2CompositionControllerCompletedHandler,
     CreateCoreWebView2ControllerCompletedHandler, CreateCoreWebView2EnvironmentCompletedHandler,
     CursorChangedEventHandler, FocusChangedEventHandler, MoveFocusRequestedEventHandler,
     NavigationCompletedEventHandler, NavigationStartingEventHandler,
@@ -482,6 +483,9 @@ struct AsyncWebViewState {
     last_url: Option<String>,
     allowed_origin: Option<String>,
     bridge_token: Option<String>,
+    ad_frame_active: Arc<AtomicBool>,
+    ad_url: String,
+    ad_origin: Option<String>,
     is_game_overlay: bool,
     standalone_game_windows: bool,
     dark_theme: bool,
@@ -636,6 +640,7 @@ impl WindowsDCompHost {
             .initial_url
             .as_deref()
             .and_then(extract_loopback_bridge_token);
+        let ad_origin = super::extract_https_origin(&config.ad_url);
         let fallback_profile_tag = config
             .fallback_profile_tag
             .clone()
@@ -658,6 +663,9 @@ impl WindowsDCompHost {
             last_url: config.initial_url.clone(),
             allowed_origin,
             bridge_token,
+            ad_frame_active: config.ad_frame_active,
+            ad_url: config.ad_url,
+            ad_origin,
             is_game_overlay: config.transparent,
             standalone_game_windows: config.standalone_game_windows,
             dark_theme: config.dark_theme,
@@ -713,6 +721,12 @@ impl WindowsDCompHost {
     /// Raw `IDCompositionVisual*` pointer for `wgpu::SurfaceTargetUnsafe::CompositionVisual`.
     pub fn map_composition_visual_ptr(&self) -> *mut c_void {
         self.map_visual.as_raw()
+    }
+
+    /// Wire the live BYOND ad-gate active flag (`LoopbackBridge::ad_active()`) so external HTTPS
+    /// ad subframes are permitted ONLY while the ad splash is showing.
+    pub fn set_ad_frame_active(&mut self, active: Arc<AtomicBool>) {
+        self.state.borrow_mut().ad_frame_active = active;
     }
 
     /// Returns `true` (and clears the latch) if WebView2 reported a GPU process exit or
@@ -2444,7 +2458,18 @@ fn finish_composition_setup(
     let controller: ICoreWebView2Controller = comp
         .cast()
         .map_err(|e| format!("QueryInterface(ICoreWebView2Controller) failed: {e}"))?;
-    let (ui_visual, dcomp_device, w, h, scale, visible, enable_devtools, pending_content, pending_scripts) = {
+    let (
+        ui_visual,
+        dcomp_device,
+        w,
+        h,
+        scale,
+        visible,
+        enable_devtools,
+        ad_url,
+        pending_content,
+        pending_scripts,
+    ) = {
         let mut st = state.borrow_mut();
         (
             st.ui_visual.clone(),
@@ -2454,6 +2479,7 @@ fn finish_composition_setup(
             st.scale_factor,
             st.visible,
             st.enable_devtools,
+            st.ad_url.clone(),
             st.pending_content.take(),
             st.pending_scripts.drain(..).collect::<Vec<_>>(),
         )
@@ -2502,6 +2528,10 @@ fn finish_composition_setup(
             let _ = settings.SetIsStatusBarEnabled(false);
             let _ = settings.SetIsZoomControlEnabled(false);
             let _ = settings.SetIsBuiltInErrorPageEnabled(false);
+            // DMRun uses the authenticated loopback WebSocket bridge for all host IPC, never
+            // WebView2 `WebMessage`, so disabling WebMessage guarantees external ad frames like
+            // `byond.com` can NEVER send host IPC messages.
+            let _ = settings.SetIsWebMessageEnabled(false);
             if let Ok(s3) = settings.cast::<ICoreWebView2Settings3>() {
                 let _ = s3.SetAreBrowserAcceleratorKeysEnabled(false);
             }
@@ -2612,8 +2642,9 @@ fn finish_composition_setup(
         let _ = webview.add_NewWindowRequested(&new_win_handler, &mut new_win_token);
     }
 
-    // 4. Restrict top-level navigation to our initial loopback origin, `about:blank`,
-    //    `about:srcdoc`, and `data:` URIs.
+    // 4. Restrict top-level navigation strictly to our initial loopback origin, `about:blank`,
+    //    `about:srcdoc`, and `data:` URIs. Subframe navigation additionally permits scoped
+    //    `https://` BYOND ad splash URLs ONLY while `ad_frame_active` is true.
     let state_nav_start = Rc::clone(state);
     let nav_start_handler = NavigationStartingEventHandler::create(Box::new(move |_, args| {
         let Some(args) = args else {
@@ -2627,11 +2658,44 @@ fn finish_composition_setup(
         };
         let allowed_origin = state_nav_start.borrow().allowed_origin.clone();
         if !is_allowed_navigation_uri(&uri, allowed_origin.as_deref()) {
-            tracing::warn!("Blocked non-loopback WebView2 navigation: {uri}");
+            tracing::warn!("Blocked non-loopback WebView2 main-frame navigation: {uri}");
             let _ = unsafe { args.SetCancel(true) };
         }
         Ok(())
     }));
+    let state_frame_nav_start = Rc::clone(state);
+    let frame_nav_start_handler =
+        NavigationStartingEventHandler::create(Box::new(move |_, args| {
+            let Some(args) = args else {
+                return Ok(());
+            };
+            let mut raw_uri = PWSTR::null();
+            let uri = if unsafe { args.Uri(&mut raw_uri) }.is_ok() {
+                take_pwstr(raw_uri)
+            } else {
+                String::new()
+            };
+            let (allowed_origin, ad_origin, ad_active) = {
+                let st = state_frame_nav_start.borrow();
+                (
+                    st.allowed_origin.clone(),
+                    st.ad_origin.clone(),
+                    st.ad_frame_active.load(Ordering::Acquire),
+                )
+            };
+            let allowed = is_allowed_navigation_uri(&uri, allowed_origin.as_deref())
+                || super::is_allowed_ad_subframe_uri(
+                    &uri,
+                    ad_origin.as_deref(),
+                    allowed_origin.as_deref(),
+                    ad_active,
+                );
+            if !allowed {
+                tracing::warn!("Blocked non-loopback WebView2 subframe navigation: {uri}");
+                let _ = unsafe { args.SetCancel(true) };
+            }
+            Ok(())
+        }));
     let mut nav_start_token = 0i64;
     unsafe {
         webview
@@ -2639,8 +2703,20 @@ fn finish_composition_setup(
             .map_err(|e| format!("Register NavigationStarting: {e}"))?;
         let mut frame_token = 0i64;
         webview
-            .add_FrameNavigationStarting(&nav_start_handler, &mut frame_token)
+            .add_FrameNavigationStarting(&frame_nav_start_handler, &mut frame_token)
             .map_err(|e| format!("Register FrameNavigationStarting: {e}"))?;
+    }
+
+    // 4b. Inject isolated `gamesplash.html` shim scoped strictly to `ad_url` so official BYOND
+    //     ad cards invoke `window.loadsplash()` on load without exposing any host IPC or tokens.
+    if let Some(shim_js) = super::build_byond_gamesplash_shim_js(&ad_url) {
+        let shim_h = HSTRING::from(shim_js);
+        let shim_handler =
+            AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(|_, _| Ok(())));
+        unsafe {
+            let _ = webview
+                .AddScriptToExecuteOnDocumentCreated(PCWSTR(shim_h.as_ptr()), &shim_handler);
+        }
     }
 
     // Track WebView2 cursor changes so winit mirrors hand/text/resize cursors seamlessly.
@@ -3483,6 +3559,10 @@ fn configure_owned_popout_webview(
             let _ = settings.SetIsStatusBarEnabled(false);
             let _ = settings.SetIsZoomControlEnabled(false);
             let _ = settings.SetIsBuiltInErrorPageEnabled(false);
+            // DMRun uses the authenticated loopback WebSocket bridge for all host IPC, never
+            // WebView2 `WebMessage`, so disabling WebMessage guarantees external ad frames like
+            // `byond.com` can NEVER send host IPC messages.
+            let _ = settings.SetIsWebMessageEnabled(false);
             if let Ok(s3) = settings.cast::<ICoreWebView2Settings3>() {
                 let _ = s3.SetAreBrowserAcceleratorKeysEnabled(false);
             }

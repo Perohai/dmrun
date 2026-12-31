@@ -13,6 +13,7 @@ impl DmrunApp {
         self.scan_local_dir_async(dir);
         self.probe_studio_env_async(false);
         if !self.is_automated_run() {
+            self.web_launcher.byond_account = load_default_byond_account();
             self.refresh_directory_async(None);
             self.refresh_hub_auth_config_async();
             self.refresh_studio_async(false);
@@ -72,9 +73,24 @@ impl DmrunApp {
             .web_launcher
             .begin_directory_refresh(&self.config.directory_mirrors, preferred);
         let tx = self.web_launcher.bg_tx.clone();
+        let mirrors_for_byond = mirrors.clone();
         self.rt.spawn_blocking(move || {
             let result = fetch_directory_with_fallback(&mirrors);
             let _ = tx.send(WebLauncherBgMsg::Directory { request, result });
+        });
+        self.refresh_byond_hub_async_with_mirrors(mirrors_for_byond);
+    }
+
+    pub(super) fn refresh_byond_hub_async_with_mirrors(&mut self, mirrors: Vec<String>) {
+        self.web_launcher.byond_hub_request = self.web_launcher.byond_hub_request.wrapping_add(1);
+        let request = self.web_launcher.byond_hub_request;
+        self.web_launcher.byond_hub_loading = true;
+        self.web_launcher.byond_hub_error = None;
+        self.web_launcher.dirty = true;
+        let tx = self.web_launcher.bg_tx.clone();
+        self.rt.spawn_blocking(move || {
+            let result = fetch_byond_hub_directory(&mirrors);
+            let _ = tx.send(WebLauncherBgMsg::ByondHubDirectory { request, result });
         });
     }
 
@@ -129,7 +145,17 @@ impl DmrunApp {
             Ok(ParsedAddress::Byond { host, port, .. }) => {
                 let tx = self.web_launcher.bg_tx.clone();
                 self.rt.spawn_blocking(move || {
-                    let probe = match probe_byond_status(&host, port, Duration::from_secs(3)) {
+                    let target = match port {
+                        Some(p) => Ok((host, p)),
+                        None => dmrun_protocol::byond_auth::resolve_byond_world(
+                            &host,
+                            Duration::from_secs(4),
+                        )
+                        .map(|w| (w.host, w.port)),
+                    };
+                    let probe = match target
+                        .and_then(|(h, p)| probe_byond_status(&h, p, Duration::from_secs(3)))
+                    {
                         Ok(info) => WebServerProbe {
                             online: true,
                             rtt_ms: Some(info.rtt_ms as f32),
@@ -468,6 +494,13 @@ impl DmrunApp {
             })
             .collect();
 
+        let byond_account_public = self
+            .web_launcher
+            .byond_account
+            .as_ref()
+            .map(StoredByondAccount::public_status)
+            .unwrap_or_else(ByondAccountPublicStatus::guest);
+
         let mut payload = serde_json::json!({
             "t": "launcher_state",
             "version": env!("CARGO_PKG_VERSION"),
@@ -485,6 +518,11 @@ impl DmrunApp {
                 "servers": servers_json,
                 "discoveredMirrors": mirrors_json,
             },
+            "byondHub": {
+                "loading": self.web_launcher.byond_hub_loading,
+                "error": self.web_launcher.byond_hub_error,
+            },
+            "byond_account": byond_account_public,
             "probes": probes_map,
             "sessions": sessions_map,
             "ssoPending": sso_pending,
@@ -793,6 +831,106 @@ impl DmrunApp {
                     self.web_launcher.finish_directory_refresh(request, result);
                     saw_immediate_dirty = true;
                 }
+                WebLauncherBgMsg::ByondHubDirectory { request, result } => {
+                    if request == self.web_launcher.byond_hub_request {
+                        self.web_launcher.byond_hub_loading = false;
+                        match result {
+                            Ok(servers) => {
+                                self.web_launcher.byond_hub_servers = servers;
+                                self.web_launcher.byond_hub_error = None;
+                            }
+                            Err(err) => {
+                                self.web_launcher.byond_hub_error = Some(err);
+                            }
+                        }
+                        self.web_launcher.dirty = true;
+                        saw_immediate_dirty = true;
+                    }
+                }
+                WebLauncherBgMsg::ByondAccountLoginDone { result } => match result {
+                    Ok(acct) => {
+                        let key_display = acct.key.clone();
+                        let is_member = acct.is_member;
+                        self.web_launcher.byond_account = Some(acct);
+                        let msg = if is_member {
+                            format!(
+                                "{} {} ({})",
+                                locale.tr("BYOND 账号登录成功：", "Signed in to BYOND as:"),
+                                key_display,
+                                locale.tr("BYOND Member · 免广告", "BYOND Member · Ad-Free")
+                            )
+                        } else {
+                            format!(
+                                "{} {}",
+                                locale.tr("BYOND 账号登录成功：", "Signed in to BYOND as:"),
+                                key_display
+                            )
+                        };
+                        if let Some(bridge) = self.ui_bridge.as_ref() {
+                            bridge.send_launcher_auth_feedback("byond://hub", &msg, false, None);
+                        }
+                        self.emit_toast(msg, ToastSeverity::Success, 4.0);
+                        self.web_launcher.dirty = true;
+                        self.push_launcher_state();
+                        saw_immediate_dirty = true;
+                    }
+                    Err(err) => {
+                        let msg = format!(
+                            "{} {err}",
+                            locale.tr("BYOND 登录失败：", "BYOND sign-in failed:")
+                        );
+                        if let Some(bridge) = self.ui_bridge.as_ref() {
+                            bridge.send_launcher_auth_feedback("byond://hub", &msg, true, None);
+                        }
+                        self.emit_toast(msg, ToastSeverity::Error, 6.0);
+                    }
+                },
+                WebLauncherBgMsg::ByondAccountMemberRefreshed { ckey, result } => match result {
+                    Ok(is_member) => {
+                        let automated = self.is_automated_run();
+                        let updated = if let Some(acct) = self.web_launcher.byond_account.as_mut() {
+                            if acct.ckey.eq_ignore_ascii_case(&ckey) {
+                                acct.is_member = is_member;
+                                acct.checked_at_ms = now_unix_ms();
+                                if !automated {
+                                    let _ = save_default_byond_account(acct);
+                                }
+                                true
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        };
+                        if updated {
+                            let msg = if is_member {
+                                locale.tr(
+                                    "已确认 BYOND Member 会员状态（免广告）。",
+                                    "Confirmed BYOND Member status (ad-free).",
+                                )
+                            } else {
+                                locale.tr(
+                                    "BYOND 会员状态已更新（非会员）。",
+                                    "BYOND membership status refreshed (non-member).",
+                                )
+                            };
+                            self.emit_toast(msg, ToastSeverity::Info, 3.5);
+                            self.web_launcher.dirty = true;
+                            self.push_launcher_state();
+                            saw_immediate_dirty = true;
+                        }
+                    }
+                    Err(err) => {
+                        let msg = format!(
+                            "{} {err}",
+                            locale.tr(
+                                "无法刷新 BYOND 会员状态：",
+                                "Failed to refresh BYOND membership status:",
+                            )
+                        );
+                        self.emit_toast(msg, ToastSeverity::Warning, 4.5);
+                    }
+                },
                 WebLauncherBgMsg::ServerProbe {
                     request,
                     address,

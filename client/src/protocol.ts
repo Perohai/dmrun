@@ -293,6 +293,22 @@ export type ServerMsg =
   | { t: 'render_icon'; id: number; app: App }
   | { t: 'ftp' | 'run'; url: string; name: string }
   | { t: 'winclone'; src: string; id: string }
+  | {
+      t: 'byond_ad';
+      type?: 'byond_ad';
+      action: 'show' | 'progress' | 'hide';
+      url?: string;
+      duration_secs?: number;
+      remaining_secs?: number;
+      skip_mode?: boolean;
+      timeout_secs?: number;
+      resources_done?: boolean;
+      loaded?: number;
+      total?: number;
+      reason?: string;
+      member_checked?: boolean;
+      is_member?: boolean;
+    }
   | ServerStatsMsg
   | InspectReplyMsg
     | {

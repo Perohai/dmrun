@@ -35,7 +35,7 @@ DMRun runs unmodified DreamMaker (`.dme`) projects — including full-size Space
 ## Why DMRun?
 
 ### For Players
-- **Play in your browser or on desktop** — Jump straight into a server from any modern browser with zero install, or use the Windows / Linux desktop app for smooth 60–144+ FPS GPU rendering and spatial audio.
+- **Play in your browser or on desktop** — Jump straight into a server from any modern browser with zero install, or use the Windows / Linux desktop app for smooth 60–144+ FPS GPU rendering, spatial audio, and direct play for both DMRun and BYOND Hub (`byond://`) servers.
 - **Built-in replays** — Watch full-round server replays or save your own POV clips, scrub the timeline, follow any player, and view recorded chat and status panels.
 - **Optional modern visuals** — Enjoy soft ray-cast shadows, smooth lighting, subtle bloom, and optional non-grid movement — or switch to **Crisp Pixel** / **Performance** anytime for the classic BYOND look and great performance on integrated GPUs.
 - **Multi-language UI** — Switch interface language on the fly without leaving the game.
@@ -100,6 +100,13 @@ Every enhancement below is opt-in — unmodified BYOND worlds keep classic tile 
 - **Real-Time Lighting & Soft Shadows** — Dynamic wall/pillar/airlock shadows, smooth lighting, and subtle bloom; every effect can be toggled per player in Settings.
 - **Free Non-Grid Movement** — Smooth pixel-level movement (`step_x`/`step_y`/`step_size`) with fluid interpolation and built-in sprite-geometry natives; hosts can disable globally (`DMRUN_PIXEL_MOVEMENT=0`) and players can toggle smoothing anytime. See the MIT starter kit in [`examples/pixel-movement/`](examples/pixel-movement/README.md) and the [Pixel Movement Integration Guide](docs/pixel-movement.md).
 - **True Pixel Collision** — Accurate bounding boxes (`bound_*`, `bounds()`, `obounds()`) for worlds that opt in, with zero overhead on standard tile objects.
+
+## BYOND Hub & Direct Play
+
+- **Browse & join BYOND servers** — Open the **BYOND Hub** tab in the DMRun Desktop Client to browse live Space Station 13 servers and connect directly to `byond://` servers without installing DreamSeeker.
+- **Local BYOND account sign-in** — Sign in with your BYOND account directly from the desktop launcher; credentials are sent only to BYOND and never shared with DMRun servers.
+- **DreamSeeker-compatible BYOND ads** — When joining public BYOND servers, DMRun follows the same behavior as DreamSeeker: BYOND's official ad screen is shown to everyone except active BYOND Members (and is skipped on local/LAN servers).
+- **List your DMRun server on BYOND Hub** — Server hosts can enable BYOND Hub listing and visibility directly in DMRun Studio when running with native BYOND compatibility enabled.
 
 ## Communities on DMRun
 

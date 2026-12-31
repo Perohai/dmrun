@@ -34,7 +34,7 @@ export function syncStationCards(
     existing.delete(key);
     const signature = JSON.stringify([
       st.name, st.address, st.webUrl, st.description, st.isFavorite, st.online, st.closedEndpoint, st.closedLabel,
-      st.players, st.maxPlayers, st.rttMs, st.codebase, st.language, st.signedIn, st.ssoLabel, st.pubkeyAuth, st.hasOwnAuth, st.tags,
+      st.players, st.maxPlayers, st.rttMs, st.codebase, st.language, st.signedIn, st.ssoLabel, st.pubkeyAuth, st.hasOwnAuth, st.isByondHub, st.isAdult, st.tags,
     ]);
     let card = old;
     if (!card || rendered.get(card) !== signature) {
@@ -119,6 +119,8 @@ export function buildStationCard(view: CardContext, st: UnifiedStation): HTMLEle
 
   const tags = view.doc.createElement('div');
   tags.className = 'dm-station-tags';
+  if (st.isByondHub) tags.append(view.makePill(view.t('byondHubBadge'), 'byond'));
+  if (st.isAdult) tags.append(view.makePill(view.t('adultBadge'), 'adult'));
   if (st.codebase) tags.append(view.makePill(st.codebase));
   if (st.language) tags.append(view.makePill(st.language));
   if (st.signedIn) tags.append(view.makePill(view.t('signedIn'), 'ok'));
@@ -164,6 +166,22 @@ export function buildStationCard(view: CardContext, st: UnifiedStation): HTMLEle
       view.launch({ address: st.address, title: st.name }, st.closedEndpoint);
     });
     btns.append(playB);
+  } else if (st.isByondHub && !st.webUrl) {
+    const note = view.doc.createElement('span');
+    note.className = 'dm-byond-desktop-note';
+    note.textContent = view.t('byondDesktopRequired');
+
+    const nativeB = view.doc.createElement('button');
+    nativeB.type = 'button';
+    nativeB.dataset.stationAction = 'launch-native';
+    nativeB.className = 'dm-btn dm-btn-primary dm-btn-sm';
+    nativeB.textContent = view.t('launchNative');
+    nativeB.title = view.t('byondDesktopRequired');
+    nativeB.addEventListener('click', () => {
+      view.select(st, false);
+      view.launch({ address: st.address, title: st.name, viaProtocol: true });
+    });
+    btns.append(note, nativeB);
   } else {
     const webB = view.doc.createElement('button');
     webB.type = 'button';

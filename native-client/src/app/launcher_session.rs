@@ -620,9 +620,39 @@ impl DmrunApp {
             }
         }
         if self.launch_opts.is_game_window_mode() && self.screen == AppScreen::Launcher {
-            if let Ok(ParsedAddress::Dmrun(ep)) = parse_address(address.trim()) {
-                self.connect_in_place_from_launcher(ep, address, player_name, session_token, title);
-                return;
+            match parse_address(address.trim()) {
+                Ok(ParsedAddress::Dmrun(ep)) => {
+                    self.connect_in_place_from_launcher(ep, address, player_name, session_token, title);
+                    return;
+                }
+                Ok(ParsedAddress::Byond { raw, host, port }) => {
+                    let resolved_title = title
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .unwrap_or_else(|| {
+                            ParsedAddress::Byond {
+                                host,
+                                port,
+                                raw: raw.clone(),
+                            }
+                            .display_label()
+                        });
+                    let acct = self
+                        .web_launcher
+                        .byond_account
+                        .as_ref()
+                        .map(StoredByondAccount::to_stdin_payload)
+                        .or_else(|| {
+                            (!self.is_automated_run())
+                                .then(load_default_byond_account)
+                                .flatten()
+                                .map(|a| a.to_stdin_payload())
+                        });
+                    self.connect_byond(&raw, resolved_title, acct);
+                    return;
+                }
+                Err(_) => {}
             }
         }
         self.spawn_game_window(address, player_name, session_token, title);
@@ -756,6 +786,7 @@ impl DmrunApp {
                                     session_token: resolved_token,
                                     player_name: Some(effective_player.clone()),
                                     title: Some(resolved_title.clone()),
+                                    byond_account: None,
                                 };
                                 if let Ok(line) = serde_json::to_string(&payload) {
                                     let _ = writeln!(stdin, "{line}");
@@ -786,17 +817,118 @@ impl DmrunApp {
                 }
             }
             Ok(ParsedAddress::Byond { raw, host, port }) => {
-                self.emit_toast(
-                    format!(
-                        "byond://{host}:{port} ({raw}) — {}",
-                        locale.tr(
-                            "请先启动 `dmrun bridge` 桥接进程后再连接。",
-                            "Start `dmrun bridge` to join BYOND servers via DMRun.",
-                        )
-                    ),
-                    ToastSeverity::Warning,
-                    6.0,
+                let save_res = self.mutate_config_persisted(|cfg| {
+                    cfg.recent_addresses
+                        .retain(|a| !a.eq_ignore_ascii_case(&raw));
+                    cfg.recent_addresses.insert(0, raw.clone());
+                    cfg.recent_addresses.truncate(12);
+                });
+                if let Err(err) = save_res {
+                    tracing::warn!("Atomic config save before spawning BYOND game window failed: {err}");
+                }
+                self.push_settings_state();
+
+                let resolved_title = title
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| {
+                        ParsedAddress::Byond {
+                            host,
+                            port,
+                            raw: raw.clone(),
+                        }
+                        .display_label()
+                    });
+                let byond_account = self
+                    .web_launcher
+                    .byond_account
+                    .as_ref()
+                    .map(StoredByondAccount::to_stdin_payload)
+                    .or_else(|| {
+                        (!self.is_automated_run())
+                            .then(load_default_byond_account)
+                            .flatten()
+                            .map(|a| a.to_stdin_payload())
+                    });
+                let effective_player = byond_account
+                    .as_ref()
+                    .map(|a| a.key.clone())
+                    .unwrap_or_else(|| "Guest".to_string());
+
+                let exe = match std::env::current_exe() {
+                    Ok(p) => p,
+                    Err(err) => {
+                        self.emit_toast(
+                            format!("Failed to locate client binary: {err}"),
+                            ToastSeverity::Error,
+                            5.0,
+                        );
+                        return;
+                    }
+                };
+                // Pass BYOND account credentials strictly over stdin pipe (NEVER CLI args/env/URL).
+                let pass_stdin = byond_account.is_some();
+                let args = build_game_window_args(
+                    &raw,
+                    &resolved_title,
+                    &effective_player,
+                    &self.launch_opts,
+                    pass_stdin,
                 );
+                let mut cmd = std::process::Command::new(&exe);
+                cmd.args(&args);
+                #[cfg(target_os = "windows")]
+                {
+                    use std::os::windows::process::CommandExt;
+                    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                    cmd.creation_flags(CREATE_NO_WINDOW);
+                }
+                if pass_stdin {
+                    cmd.stdin(std::process::Stdio::piped());
+                } else {
+                    cmd.stdin(std::process::Stdio::null());
+                }
+                cmd.stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null());
+
+                match cmd.spawn() {
+                    Ok(mut child) => {
+                        if pass_stdin {
+                            if let Some(mut stdin) = child.stdin.take() {
+                                use std::io::Write;
+                                let payload = SessionStdinPayload {
+                                    session_token: None,
+                                    player_name: Some(effective_player),
+                                    title: Some(resolved_title.clone()),
+                                    byond_account,
+                                };
+                                if let Ok(line) = serde_json::to_string(&payload) {
+                                    let _ = writeln!(stdin, "{line}");
+                                }
+                            }
+                        }
+                        self.emit_toast(
+                            format!(
+                                "{} {resolved_title}",
+                                locale.tr("已启动独立游戏窗口：", "Launched game window:")
+                            ),
+                            ToastSeverity::Success,
+                            3.5,
+                        );
+                        self.web_launcher.dirty = true;
+                    }
+                    Err(err) => {
+                        self.emit_toast(
+                            format!(
+                                "{} {err}",
+                                locale.tr("无法启动游戏窗口：", "Failed to launch game window:")
+                            ),
+                            ToastSeverity::Error,
+                            5.0,
+                        );
+                    }
+                }
             }
             Err(err) => {
                 self.emit_toast(err, ToastSeverity::Error, 5.0);

@@ -20,11 +20,15 @@ use crate::protocol::http::{
     derive_hub_api_origins,
 };
 use crate::protocol::{
-    App, AtomRow, AuthConfig, ByondStatusProbe, ClientPacket, DecodedView, DirectoryMirrorEntry,
-    DirectoryResponse, DirectoryServerEntry, FlickMsg, HttpClient, LocalIdentity, ParsedAddress,
-    ServerEndpoint, ServerStatus, SessionEvent, ViewportMetrics, WsConnectOptions, WsHandle,
-    fetch_directory_with_fallback, normalize_directory_mirror_url, parse_address,
-    probe_byond_status, spawn_session_with_binary_opt_in,
+    App, AtomRow, AuthConfig, ByondAccountPublicStatus, ByondAccountStdin, ByondStatusProbe,
+    ClientPacket, DecodedView, DirectoryMirrorEntry, DirectoryResponse, DirectoryServerEntry,
+    FlickMsg, HttpClient, LocalIdentity, ParsedAddress, ServerEndpoint, ServerStatus, SessionEvent,
+    StoredByondAccount, ViewportMetrics, WsConnectOptions, WsHandle,
+    default_byond_ad_cooldown_path, delete_default_byond_account, fetch_byond_hub_directory,
+    fetch_directory_with_fallback, load_default_byond_account, normalize_directory_mirror_url,
+    now_unix_ms, parse_address, probe_byond_status, register_loopback_bridge_token,
+    save_default_byond_account, spawn_session_with_binary_opt_in,
+    unregister_loopback_bridge_token,
 };
 use crate::render::settings::{AntiAliasingExt, MapScalingExt, gpu_name, sanitize_gpu_preference};
 use crate::render::pipeline::GpuMemoryTier;
@@ -114,7 +118,7 @@ pub(crate) fn is_unresolved_map_key(byond_key: &str) -> bool {
         || trimmed.eq_ignore_ascii_case("Dead")
 }
 
-#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize, Serialize)]
 struct SessionStdinPayload {
     #[serde(default)]
     session_token: Option<String>,
@@ -122,6 +126,22 @@ struct SessionStdinPayload {
     player_name: Option<String>,
     #[serde(default)]
     title: Option<String>,
+    #[serde(default)]
+    byond_account: Option<ByondAccountStdin>,
+}
+
+impl std::fmt::Debug for SessionStdinPayload {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SessionStdinPayload")
+            .field(
+                "session_token",
+                &self.session_token.as_ref().map(|_| "<redacted>"),
+            )
+            .field("player_name", &self.player_name)
+            .field("title", &self.title)
+            .field("byond_account", &self.byond_account)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -385,6 +405,17 @@ enum WebLauncherBgMsg {
         request: u64,
         result: Result<(String, DirectoryResponse), String>,
     },
+    ByondHubDirectory {
+        request: u64,
+        result: Result<Vec<DirectoryServerEntry>, String>,
+    },
+    ByondAccountLoginDone {
+        result: Result<StoredByondAccount, String>,
+    },
+    ByondAccountMemberRefreshed {
+        ckey: String,
+        result: Result<bool, String>,
+    },
     ServerProbe {
         request: u64,
         address: String,
@@ -549,6 +580,11 @@ struct WebLauncherState {
     discovered_mirrors: Vec<DirectoryMirrorEntry>,
     directory_loading: bool,
     directory_error: Option<String>,
+    byond_hub_request: u64,
+    byond_hub_servers: Vec<DirectoryServerEntry>,
+    byond_hub_loading: bool,
+    byond_hub_error: Option<String>,
+    byond_account: Option<StoredByondAccount>,
     probe_slots: HashMap<String, ProbeSlot>,
     probes: HashMap<String, WebServerProbe>,
     sso: Option<(String, String, DesktopSsoListener)>,
@@ -687,6 +723,7 @@ impl WebLauncherState {
     fn directory_servers_json(&self) -> Vec<serde_json::Value> {
         self.directory_servers
             .iter()
+            .chain(self.byond_hub_servers.iter())
             .map(|s| {
                 let banners = s.resolved_banner_urls();
                 let mut obj = serde_json::json!({
@@ -710,6 +747,24 @@ impl WebLauncherState {
                 if banners.len() > 1 {
                     obj["bannerUrls"] = serde_json::json!(banners);
                 }
+                if let Some(src) = s.source.as_deref() {
+                    obj["source"] = serde_json::json!(src);
+                }
+                if let Some(desc) = s.description.as_deref() {
+                    obj["description"] = serde_json::json!(desc);
+                }
+                if let Some(st) = s.status_text.as_deref() {
+                    obj["statusText"] = serde_json::json!(st);
+                }
+                if let Some(g) = s.guests {
+                    obj["guests"] = serde_json::json!(g);
+                }
+                if let Some(wid) = s.world_id.as_deref() {
+                    obj["worldId"] = serde_json::json!(wid);
+                }
+                if let Some(hp) = s.hub_path.as_deref() {
+                    obj["hubPath"] = serde_json::json!(hp);
+                }
                 obj
             })
             .collect()
@@ -726,6 +781,11 @@ impl WebLauncherState {
             discovered_mirrors: Vec::new(),
             directory_loading: false,
             directory_error: None,
+            byond_hub_request: 0,
+            byond_hub_servers: Vec::new(),
+            byond_hub_loading: false,
+            byond_hub_error: None,
+            byond_account: None,
             probe_slots: HashMap::new(),
             probes: HashMap::new(),
             sso: None,
@@ -2162,6 +2222,10 @@ pub struct DmrunApp {
 
     // Live game session & engines
     active_endpoint: Option<ServerEndpoint>,
+    byond_bridge: Option<(String, dmrun_bridge::loopback::LoopbackBridge)>,
+    byond_connect_target: Option<(String, String, Option<ByondAccountStdin>)>,
+    ad_frame_active: Arc<AtomicBool>,
+    pending_ad_frame_active: Option<Arc<AtomicBool>>,
     ws: Option<WsHandle>,
     current_view: Option<Arc<DecodedView>>,
     view_rev: u64,
@@ -2477,6 +2541,10 @@ impl DmrunApp {
             settings_drawer: SettingsDrawerState::new(),
             toasts: ToastStack::default(),
             active_endpoint: None,
+            byond_bridge: None,
+            byond_connect_target: None,
+            ad_frame_active: Arc::new(AtomicBool::new(false)),
+            pending_ad_frame_active: None,
             ws: None,
             current_view: None,
             view_rev: 0,
@@ -2674,12 +2742,26 @@ impl DmrunApp {
                         .unwrap_or_else(|| ep.display_host.clone());
                     app.connect(ep, key, session, title);
                 }
-                Ok(ParsedAddress::Byond { raw, .. }) => {
-                    app.toasts.push(
-                        format!("BYOND target {raw} requires dmrun bridge or native BYOND"),
-                        ToastSeverity::Warning,
-                        5.0,
-                    );
+                Ok(ParsedAddress::Byond { raw, host, port }) => {
+                    let title = stdin_override
+                        .title
+                        .or_else(|| launch_opts.initial_title.clone())
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or_else(|| {
+                            ParsedAddress::Byond {
+                                host,
+                                port,
+                                raw: raw.clone(),
+                            }
+                            .display_label()
+                        });
+                    let account = stdin_override.byond_account.or_else(|| {
+                        (!automated)
+                            .then(load_default_byond_account)
+                            .flatten()
+                            .map(|a| a.to_stdin_payload())
+                    });
+                    app.connect_byond(&raw, title, account);
                 }
                 Err(e) => {
                     app.toasts.push(e, ToastSeverity::Error, 5.0);
@@ -4600,6 +4682,15 @@ impl DmrunApp {
         });
     }
 
+    pub(super) fn current_ad_frame_active(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.ad_frame_active)
+    }
+
+    #[cfg_attr(not(all(target_os = "linux", feature = "webview")), allow(dead_code))]
+    pub(super) fn take_pending_ad_frame_active(&mut self) -> Option<Arc<AtomicBool>> {
+        self.pending_ad_frame_active.take()
+    }
+
     fn connect(
         &mut self,
         endpoint: ServerEndpoint,
@@ -4608,7 +4699,69 @@ impl DmrunApp {
         title: String,
     ) {
         self.disconnect_inner(false);
+        self.byond_connect_target = None;
         self.start_session(endpoint, player_name, session_token, title);
+    }
+
+    pub(super) fn connect_byond(
+        &mut self,
+        upstream_byond_url: &str,
+        title: String,
+        account: Option<ByondAccountStdin>,
+    ) {
+        let locale = UiLocale::from_code(&self.config.locale);
+        self.disconnect_inner(false);
+
+        let auth = account
+            .as_ref()
+            .map(ByondAccountStdin::to_loopback_auth)
+            .unwrap_or(dmrun_bridge::loopback::LoopbackAuth::Guest);
+        let player_name = account
+            .as_ref()
+            .map(|a| a.key.clone())
+            .filter(|k| !k.trim().is_empty())
+            .unwrap_or_else(|| "Guest".to_string());
+
+        let mut cfg = dmrun_bridge::loopback::LoopbackConfig::new(upstream_byond_url, auth);
+        cfg.ad_policy = dmrun_bridge::ad_gate::AdPolicy::compiled();
+        cfg.cooldown = Some(dmrun_bridge::ad_gate::AdCooldownTracker::with_file(
+            default_byond_ad_cooldown_path(),
+        ));
+
+        match dmrun_bridge::loopback::LoopbackBridge::start(cfg) {
+            Ok(bridge) => {
+                let endpoint = ServerEndpoint::loopback_bridge(bridge.port(), title.clone());
+                register_loopback_bridge_token(&endpoint.http_base, bridge.auth_token());
+                let ad_flag = bridge.ad_active();
+                self.ad_frame_active = Arc::clone(&ad_flag);
+                self.pending_ad_frame_active = Some(Arc::clone(&ad_flag));
+                if let Some(wv) = self
+                    .gpu_state
+                    .as_mut()
+                    .and_then(|s| s.native_webview.as_mut())
+                {
+                    wv.set_ad_frame_active(ad_flag);
+                }
+                self.byond_bridge = Some((endpoint.http_base.clone(), bridge));
+                self.byond_connect_target =
+                    Some((upstream_byond_url.to_string(), title.clone(), account));
+                self.start_session(endpoint, player_name, None, title);
+            }
+            Err(err) => {
+                tracing::error!("Failed to start embedded BYOND LoopbackBridge: {err}");
+                self.emit_toast(
+                    format!(
+                        "{} {err}",
+                        locale.tr(
+                            "无法启动内置 BYOND 桥接服务：",
+                            "Failed to start embedded BYOND bridge:",
+                        )
+                    ),
+                    ToastSeverity::Error,
+                    6.0,
+                );
+            }
+        }
     }
 
     fn start_session(
@@ -4628,20 +4781,29 @@ impl DmrunApp {
             session_token.clone(),
             title.clone(),
         ));
+        let is_loopback_bridge = endpoint.bridge_token().is_some();
         let token_key = AppConfig::token_key(&endpoint.http_base, &player_name);
-        let saved_name_token = self
-            .config
-            .name_tokens
-            .get(&token_key)
-            .cloned()
-            .unwrap_or_default();
+        let saved_name_token = if is_loopback_bridge {
+            String::new()
+        } else {
+            self.config
+                .name_tokens
+                .get(&token_key)
+                .cloned()
+                .unwrap_or_default()
+        };
 
         let opts = WsConnectOptions {
             key: player_name.clone(),
             token: saved_name_token,
-            session: session_token,
+            session: if is_loopback_bridge {
+                None
+            } else {
+                session_token
+            },
             rejoin_from: self.warm_rejoin.and_then(|n| n.previous_boot),
             locale: self.config.locale.clone(),
+            compress_deflate: !is_loopback_bridge,
             ..WsConnectOptions::default()
         };
 
@@ -4659,10 +4821,14 @@ impl DmrunApp {
         }
         self.audio
             .attach_endpoint(self.rt.handle(), endpoint.clone());
-        let prefer_bin = match std::env::var("DMRUN_VIEW_BIN") {
-            Ok(v) if v == "0" || v.eq_ignore_ascii_case("false") => false,
-            Ok(v) if v == "1" || v.eq_ignore_ascii_case("true") => true,
-            _ => self.config.prefer_binary_view,
+        let prefer_bin = if is_loopback_bridge {
+            false
+        } else {
+            match std::env::var("DMRUN_VIEW_BIN") {
+                Ok(v) if v == "0" || v.eq_ignore_ascii_case("false") => false,
+                Ok(v) if v == "1" || v.eq_ignore_ascii_case("true") => true,
+                _ => self.config.prefer_binary_view,
+            }
         };
         let handle =
             spawn_session_with_binary_opt_in(self.rt.handle(), endpoint.clone(), opts, prefer_bin);
@@ -5441,6 +5607,11 @@ impl DmrunApp {
         if let Some(ws) = self.ws.take() {
             ws.disconnect();
         }
+        if let Some((bridge_base, mut bridge)) = self.byond_bridge.take() {
+            unregister_loopback_bridge_token(&bridge_base);
+            bridge.shutdown();
+        }
+        self.ad_frame_active.store(false, Ordering::Release);
         self.last_ws_viewport = None;
         self.active_endpoint = None;
         self.warm_rejoin = None;
@@ -7393,6 +7564,9 @@ impl DmrunApp {
                         Self::open_url_in_os_browser(trimmed);
                     }
                 }
+                UiBridgeEvent::ByondAdDone => {
+                    ws_actions.push(WorkspaceAction::SendPacket(ClientPacket::ByondAdDone));
+                }
                 UiBridgeEvent::NativeAction { action, payload } => {
                     if !matches!(
                         action.as_str(),
@@ -7617,7 +7791,9 @@ impl DmrunApp {
         if self.pending_reconnect {
             self.pending_reconnect = false;
             visual_dirty = true;
-            if let Some((ep, player, token, title)) = self.last_connect_params.clone() {
+            if let Some((byond_url, title, account)) = self.byond_connect_target.clone() {
+                self.connect_byond(&byond_url, title, account);
+            } else if let Some((ep, player, token, title)) = self.last_connect_params.clone() {
                 self.connect(ep, player, token, title);
             }
         }
@@ -9873,14 +10049,19 @@ impl DmrunApp {
                 } => {
                     self.connect(endpoint, player_name, session_token, title);
                 }
-                LauncherAction::ByondUnsupported { raw, host, port } => {
-                    self.toasts.push(
-                        format!(
-                            "byond://{host}:{port} detected ({raw}). Start `dmrun bridge {raw}` to join via DMRun."
-                        ),
-                        ToastSeverity::Warning,
-                        6.0,
-                    );
+                LauncherAction::ConnectByond { raw, title } => {
+                    let acct = self
+                        .web_launcher
+                        .byond_account
+                        .as_ref()
+                        .map(StoredByondAccount::to_stdin_payload)
+                        .or_else(|| {
+                            (!self.is_automated_run())
+                                .then(load_default_byond_account)
+                                .flatten()
+                                .map(|a| a.to_stdin_payload())
+                        });
+                    self.connect_byond(&raw, title, acct);
                 }
                 LauncherAction::SaveConfig => {
                     if !self.is_automated_run() {
@@ -10556,6 +10737,7 @@ impl ApplicationHandler<AppWakeup> for DmrunApp {
                             transparent: self.launch_opts.is_game_window_mode(),
                             standalone_game_windows: self.config.standalone_game_windows,
                             dark_theme: effective_dark,
+                            ad_frame_active: self.current_ad_frame_active(),
                             ..Default::default()
                         },
                     ) {
@@ -12492,12 +12674,8 @@ impl HeadlessAgentRuntime {
                     self.app
                         .connect(endpoint, player_name, session_token, title);
                 }
-                LauncherAction::ByondUnsupported { raw, host, port } => {
-                    self.app.toasts.push(
-                        format!("byond://{host}:{port} detected ({raw})."),
-                        ToastSeverity::Warning,
-                        6.0,
-                    );
+                LauncherAction::ConnectByond { raw, title } => {
+                    self.app.connect_byond(&raw, title, None);
                 }
                 LauncherAction::ToggleSettingsDrawer => {
                     self.app.settings_drawer.toggle();
@@ -13785,36 +13963,49 @@ impl HeadlessAgentRuntime {
                 }
             }
             AgentCommand::Connect(payload) => {
-                let ep = match parse_address(&payload.url) {
-                    Ok(ParsedAddress::Dmrun(ep)) => ep,
-                    Ok(ParsedAddress::Byond { raw, .. }) => {
-                        return HttpResponse::error(
-                            400,
-                            format!("BYOND target {raw} requires dmrun bridge"),
-                        );
+                match parse_address(&payload.url) {
+                    Ok(ParsedAddress::Dmrun(ep)) => {
+                        if let Some(k) = payload.key.as_deref().filter(|s| !s.trim().is_empty()) {
+                            self.app.config.player_name = k.trim().to_string();
+                        }
+                        let key = self.app.config.player_name.clone();
+                        let session = payload
+                            .session_token
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                            .or_else(|| self.app.config.session_tokens.get(&ep.http_base).cloned());
+                        let title = payload
+                            .title
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                            .unwrap_or_else(|| ep.display_host.clone());
+                        self.held_modifiers = egui::Modifiers::NONE;
+                        self.app.connect(ep, key, session, title);
+                    }
+                    Ok(ParsedAddress::Byond { raw, host, port }) => {
+                        let title = payload
+                            .title
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                            .unwrap_or_else(|| {
+                                ParsedAddress::Byond {
+                                    host,
+                                    port,
+                                    raw: raw.clone(),
+                                }
+                                .display_label()
+                            });
+                        self.held_modifiers = egui::Modifiers::NONE;
+                        self.app.connect_byond(&raw, title, None);
                     }
                     Err(e) => return HttpResponse::error(400, e),
-                };
-                if let Some(k) = payload.key.as_deref().filter(|s| !s.trim().is_empty()) {
-                    self.app.config.player_name = k.trim().to_string();
                 }
-                let key = self.app.config.player_name.clone();
-                let session = payload
-                    .session_token
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string)
-                    .or_else(|| self.app.config.session_tokens.get(&ep.http_base).cloned());
-                let title = payload
-                    .title
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string)
-                    .unwrap_or_else(|| ep.display_host.clone());
-                self.held_modifiers = egui::Modifiers::NONE;
-                self.app.connect(ep, key, session, title);
 
                 let wait_ms = payload.wait_ms.unwrap_or(1500).min(15_000);
                 let deadline = Instant::now() + Duration::from_millis(wait_ms);

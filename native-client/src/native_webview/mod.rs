@@ -17,7 +17,9 @@
 //!   (headless CI / server-side tests).
 
 use std::ffi::c_void;
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, atomic::AtomicBool};
 
 pub mod stub;
 
@@ -90,6 +92,11 @@ pub struct NativeWebViewConfig {
     /// Initial dark (`true`) or light (`false`) theme preference for native window chrome
     /// (Windows DWM dark mode, border color, class brush, popout background, Linux GTK fills).
     pub dark_theme: bool,
+    /// Shared flag owned by the embedded BYOND `LoopbackBridge` (`ad_active()`).
+    /// Subframe `https://` navigation for the BYOND ad splash is allowed ONLY while `true`.
+    pub ad_frame_active: Arc<AtomicBool>,
+    /// Build-time configured BYOND ad splash URL (from `AdPolicy::compiled().ad_url`).
+    pub ad_url: String,
 }
 
 impl Default for NativeWebViewConfig {
@@ -106,8 +113,153 @@ impl Default for NativeWebViewConfig {
             transparent: true,
             standalone_game_windows: true,
             dark_theme: true,
+            ad_frame_active: Arc::new(AtomicBool::new(false)),
+            ad_url: dmrun_bridge::ad_gate::AdPolicy::compiled().ad_url,
         }
     }
+}
+
+/// Extract a canonical `https://<host>[:port]` origin from `url` (rejecting non-HTTPS
+/// schemes, embedded credentials, or missing host).
+pub fn extract_https_origin(url: &str) -> Option<String> {
+    let parsed = url::Url::parse(url.trim()).ok()?;
+    if parsed.scheme() != "https" || !parsed.username().is_empty() || parsed.password().is_some() {
+        return None;
+    }
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    let origin = match parsed.port() {
+        Some(p) if p != 443 => format!("https://{host}:{p}"),
+        _ => format!("https://{host}"),
+    };
+    Some(origin)
+}
+
+fn is_disallowed_ad_host(host: &str) -> bool {
+    let clean = host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.');
+    let lower = clean.to_ascii_lowercase();
+    if lower.is_empty()
+        || lower == "localhost"
+        || lower.ends_with(".localhost")
+        || lower.ends_with(".local")
+    {
+        return true;
+    }
+    if let Ok(ip) = clean.parse::<IpAddr>() {
+        return match ip.to_canonical() {
+            IpAddr::V4(v4) => {
+                v4.is_loopback()
+                    || v4.is_private()
+                    || v4.is_link_local()
+                    || v4.is_unspecified()
+                    || v4.is_multicast()
+                    || v4.is_broadcast()
+                    || matches!(
+                        v4.octets(),
+                        [0, ..] | [100, 64..=127, ..] | [192, 0, 0, _] | [240..=255, ..]
+                    )
+            }
+            IpAddr::V6(v6) => {
+                let seg0 = v6.segments()[0];
+                let is_ula = (seg0 & 0xfe00) == 0xfc00;
+                let is_link_local = (seg0 & 0xffc0) == 0xfe80;
+                v6.is_loopback()
+                    || v6.is_unspecified()
+                    || v6.is_multicast()
+                    || is_ula
+                    || is_link_local
+                    || (seg0 & 0xe000) != 0x2000
+            }
+        };
+    }
+    false
+}
+
+/// Decide whether a subframe (`!is_main_frame`) URI is permitted under the scoped BYOND ad
+/// gate.
+///
+/// Rules:
+/// - Returns `false` unconditionally whenever `ad_active` is `false` or `ad_origin` is `None`.
+/// - Strictly requires `https://` with no embedded credentials (blocks `http://`, `file://`,
+///   `javascript:`, `blob:`, `ws:`, etc.).
+/// - Never permits navigating to the local DMRun `app_origin` or loopback/private/LAN hosts
+///   (unless explicitly equal to a configured HTTPS `ad_origin`).
+pub fn is_allowed_ad_subframe_uri(
+    uri: &str,
+    ad_origin: Option<&str>,
+    app_origin: Option<&str>,
+    ad_active: bool,
+) -> bool {
+    if !ad_active {
+        return false;
+    }
+    let Some(configured_ad_origin) = ad_origin.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let Some(uri_origin) = extract_https_origin(uri) else {
+        return false;
+    };
+    if let Some(app) = app_origin {
+        if uri_origin.eq_ignore_ascii_case(app) {
+            return false;
+        }
+    }
+    if uri_origin.eq_ignore_ascii_case(configured_ad_origin) {
+        return true;
+    }
+    let Ok(parsed) = url::Url::parse(uri.trim()) else {
+        return false;
+    };
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    !is_disallowed_ad_host(host)
+}
+
+/// Build the WebKitGTK `UserScript` URL allow-list pattern (`"<ad_url>*"`) when `ad_url` is a
+/// valid HTTPS URL.
+pub fn byond_ad_webkit_allow_pattern(ad_url: &str) -> Option<String> {
+    let trimmed = ad_url.trim();
+    extract_https_origin(trimmed)?;
+    let base = trimmed.split('#').next().unwrap_or(trimmed);
+    Some(format!("{base}*"))
+}
+
+/// Tiny isolated `gamesplash.html` shim for BOTH Linux WebKitGTK and Windows WebView2.
+///
+/// Official BYOND `gamesplash.html` posts `'loaded'` to `window.chrome.webview` on
+/// `DOMContentLoaded` and waits for the host to invoke `window.loadsplash()`. This self-contained
+/// script injects ZERO DMRun tokens and ZERO host IPC: it checks `location.href` against the
+/// configured `ad_url`, installs a minimal `window.chrome.webview.postMessage` stub when absent,
+/// and invokes `window.loadsplash()` once on load.
+pub fn build_byond_gamesplash_shim_js(ad_url: &str) -> Option<String> {
+    let trimmed = ad_url.trim();
+    extract_https_origin(trimmed)?;
+    let base = trimmed.split('#').next().unwrap_or(trimmed);
+    let escaped = serde_json::to_string(base).ok()?;
+    Some(format!(
+        "(function(){{\
+try{{\
+var p={escaped};\
+if(String(location.href||'').indexOf(p)!==0)return;\
+var ran=false;\
+var fire=function(){{\
+if(ran)return;\
+try{{if(typeof window.loadsplash==='function'){{ran=true;window.loadsplash();}}}}catch(_){{}}\
+}};\
+if(!(window.chrome&&window.chrome.webview)){{\
+window.chrome=window.chrome||{{}};\
+window.chrome.webview={{postMessage:function(m){{if(String(m||'').indexOf('loaded')===0)setTimeout(fire,0);}}}};\
+}}\
+if(document.readyState==='loading'){{\
+document.addEventListener('DOMContentLoaded',function(){{setTimeout(fire,0);}},{{once:true}});\
+}}else{{setTimeout(fire,0);}}\
+}}catch(_){{}}\
+}})();"
+    ))
 }
 
 /// Physical and logical (GTK/CSS) pixel rectangle for the transparent `#stage` viewport hole.
@@ -1403,6 +1555,16 @@ impl NativeWebViewHost {
         }
     }
 
+    /// Wire the live BYOND ad-gate active flag (`LoopbackBridge::ad_active()`) so external HTTPS
+    /// ad subframes are permitted ONLY while the ad splash is showing.
+    pub fn set_ad_frame_active(&mut self, active: Arc<AtomicBool>) {
+        match &mut self.inner {
+            #[cfg(all(target_os = "windows", feature = "webview"))]
+            NativeWebViewInner::Windows(w) => w.set_ad_frame_active(active),
+            NativeWebViewInner::Stub(s) => s.set_ad_frame_active(active),
+        }
+    }
+
     /// Resize the WebView overlay to match the window physical pixel dimensions and DPI scale.
     pub fn resize(&mut self, phys_w: u32, phys_h: u32, scale_factor: f64) -> Result<(), String> {
         match &mut self.inner {
@@ -1960,5 +2122,66 @@ mod tests {
         });
         host.set_standalone_game_windows(true);
         host.set_theme_dark(true);
+        let flag = Arc::new(AtomicBool::new(true));
+        host.set_ad_frame_active(Arc::clone(&flag));
+        assert!(flag.load(std::sync::atomic::Ordering::Acquire));
+    }
+
+    #[test]
+    fn scoped_ad_subframe_policy_blocks_when_inactive_and_enforces_https_only() {
+        let ad_origin = extract_https_origin("https://www.byond.com/rsc/gamesplash.html");
+        assert_eq!(ad_origin.as_deref(), Some("https://www.byond.com"));
+        let app_origin = Some("http://127.0.0.1:41234");
+
+        // Strictly blocked whenever ad_active == false.
+        assert!(!is_allowed_ad_subframe_uri(
+            "https://www.byond.com/rsc/gamesplash.html?time=1&url=byond%3A%2F%2F1.2.3.4%3A7777",
+            ad_origin.as_deref(),
+            app_origin,
+            false
+        ));
+
+        // Allowed for configured HTTPS ad origin and HTTPS ad subframes while ad_active == true.
+        assert!(is_allowed_ad_subframe_uri(
+            "https://www.byond.com/rsc/gamesplash.html?time=1&url=byond%3A%2F%2F1.2.3.4%3A7777",
+            ad_origin.as_deref(),
+            app_origin,
+            true
+        ));
+        assert!(is_allowed_ad_subframe_uri(
+            "https://cdn.example-ads.net/banner.html",
+            ad_origin.as_deref(),
+            app_origin,
+            true
+        ));
+
+        // Always block non-HTTPS, file, javascript, loopback, private LAN, and credentials.
+        for bad in [
+            "http://www.byond.com/rsc/gamesplash.html",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "https://127.0.0.1:8080/secret",
+            "https://localhost:443/local",
+            "https://192.168.1.1/router",
+            "https://10.0.0.1/internal",
+            "https://user:pass@www.byond.com/rsc/gamesplash.html",
+        ] {
+            assert!(
+                !is_allowed_ad_subframe_uri(bad, ad_origin.as_deref(), app_origin, true),
+                "expected {bad} to be blocked"
+            );
+        }
+
+        // Shim generator produces isolated JS scoped strictly to ad_url with zero DMRun tokens.
+        let shim =
+            build_byond_gamesplash_shim_js("https://www.byond.com/rsc/gamesplash.html").unwrap();
+        assert!(shim.contains("https://www.byond.com/rsc/gamesplash.html"));
+        assert!(shim.contains("loadsplash"));
+        assert!(!shim.contains("dmrun_tok"));
+        assert_eq!(
+            byond_ad_webkit_allow_pattern("https://www.byond.com/rsc/gamesplash.html").as_deref(),
+            Some("https://www.byond.com/rsc/gamesplash.html*")
+        );
+        assert!(build_byond_gamesplash_shim_js("http://insecure.example/ad.html").is_none());
     }
 }

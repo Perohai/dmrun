@@ -15,6 +15,7 @@ pub struct StubWebViewHost {
     last_eval: Option<String>,
     standalone_game_windows: bool,
     dark_theme: bool,
+    ad_frame_active: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl StubWebViewHost {
@@ -28,7 +29,12 @@ impl StubWebViewHost {
             last_eval: None,
             standalone_game_windows: config.standalone_game_windows,
             dark_theme: config.dark_theme,
+            ad_frame_active: config.ad_frame_active,
         }
+    }
+
+    pub fn set_ad_frame_active(&mut self, active: std::sync::Arc<std::sync::atomic::AtomicBool>) {
+        self.ad_frame_active = active;
     }
 
     pub fn set_standalone_game_windows(&mut self, enabled: bool) {

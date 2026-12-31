@@ -1,4 +1,6 @@
 import {
+  type ByondAccountState,
+  type ByondHubDirectoryState,
   type FavoriteServerItem,
   type HubExternalPendingState,
   type HubExternalProviderItem,
@@ -14,7 +16,7 @@ import { type Locale } from './i18n-locales.js';
 import { type LauncherApp } from './launcher-app.js';
 
 export type LauncherTab = 'replays' | 'home' | 'sites' | 'host' | 'studio' | 'download' | 'features';
-export type SitesFilter = 'all' | 'saved' | 'directory';
+export type SitesFilter = 'all' | 'saved' | 'directory' | 'byond';
 export type DownloadMirrorId = 'cn' | 'global';
 export type StudioPersona = 'world' | 'dmi' | 'gags' | 'dmm' | 'developer' | 'operator';
 export type DetectedOs = 'windows' | 'linux-deb' | 'linux-rpm' | 'linux' | 'macos' | 'unknown';
@@ -56,6 +58,7 @@ export interface ReleasesState {
 }
 
 export interface LauncherPresetManifest {
+  preset_id?: string;
   brand?: {
     name?: string;
     tagline?: string;
@@ -66,6 +69,8 @@ export interface LauncherPresetManifest {
   directoryMirrors?: string[];
   ssoProviders?: SsoProviderConfig[];
   downloadMirrors?: Partial<Record<DownloadMirrorId, string>>;
+  hide_adult_servers?: boolean;
+  hideAdultServers?: boolean;
 }
 
 export interface HubPassportClaims {
@@ -117,7 +122,26 @@ export interface HubByondPendingState {
   expiresAt?: number | null;
 }
 
-export type { HubExternalProviderItem, HubExternalPendingState, SsoDomainSessionItem };
+export type { ByondAccountState, ByondHubDirectoryState, HubExternalProviderItem, HubExternalPendingState, SsoDomainSessionItem };
+
+export function normalizeByondAccount(raw: unknown): ByondAccountState {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { loggedIn: false, key: null, ckey: null, isMember: false, checkedAtMs: null };
+  }
+  const obj = raw as Record<string, unknown>;
+  const loggedIn = Boolean(obj.loggedIn ?? obj.logged_in);
+  const key = typeof obj.key === 'string' && obj.key.trim() ? obj.key.trim() : null;
+  const ckey = typeof obj.ckey === 'string' && obj.ckey.trim() ? obj.ckey.trim() : null;
+  const isMember = Boolean(obj.isMember ?? obj.is_member);
+  const checkedRaw = Number(obj.checkedAtMs ?? obj.checked_at_ms);
+  return {
+    loggedIn: loggedIn && Boolean(key),
+    key: loggedIn ? key : null,
+    ckey: loggedIn ? ckey : null,
+    isMember: loggedIn && isMember,
+    checkedAtMs: Number.isFinite(checkedRaw) && checkedRaw > 0 ? checkedRaw : null,
+  };
+}
 
 export interface LauncherStateSnapshot extends LauncherStateMsg {
   hubAccount?: HubAccountSummary | null;
@@ -126,6 +150,9 @@ export interface LauncherStateSnapshot extends LauncherStateMsg {
   hubExternalProviders?: HubExternalProviderItem[];
   hubExternalPending?: HubExternalPendingState | null;
   ssoDomains?: SsoDomainSessionItem[];
+  byondAccount?: ByondAccountState | null;
+  byondHub?: ByondHubDirectoryState | null;
+  adultServersBlocked?: boolean;
 }
 
 export type LocalDmeOptions = {
@@ -160,6 +187,9 @@ export interface LauncherHostAdapter {
   closeAuthModal?(): void;
   logoutSso(address: string, domainKey?: string): void;
   submitAuth(payload: Record<string, unknown>): void;
+  byondHubLogin?(opts: { key: string; password: string }): void;
+  byondHubLogout?(): void;
+  byondHubRefreshMember?(): void;
   pickPath?(opts: LauncherPickPathOpts): void;
   scanLocal(opts: { dir?: string; parent?: boolean }): void;
   runLocalDme(opts: LocalDmeOptions & { dmePath: string }): void;
@@ -664,6 +694,9 @@ export function displayHostWithPort(address: string): string {
 /** Validate directory hosts without changing the launch scheme or explicit port. */
 export function usableStationAddress(raw: string): boolean {
   const address = raw.trim();
+  if (/^byond:\/\/byond\.world\./i.test(address)) {
+    return /^byond:\/\/byond\.world\.\d+\/?$/i.test(address);
+  }
   const separator = address.indexOf('://');
   if (separator >= 0 && !/^(?:https?|wss?|byond|dmruns?)$/i.test(address.slice(0, separator))) return false;
   const endpoint = separator < 0 ? address : address.slice(separator + 3);
@@ -910,6 +943,17 @@ export function defaultLauncherState(): LauncherStateSnapshot {
       error: null,
       servers: [],
       discoveredMirrors: [],
+    },
+    byondHub: {
+      loading: false,
+      error: null,
+    },
+    byondAccount: {
+      loggedIn: false,
+      key: null,
+      ckey: null,
+      isMember: false,
+      checkedAtMs: null,
     },
     probes: {},
     sessions: {},
