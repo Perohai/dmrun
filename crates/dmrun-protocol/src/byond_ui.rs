@@ -17,6 +17,7 @@ pub const OUTPUT: u16 = 167;
 pub const WINSET: u16 = 168;
 pub const WINGET: u16 = 169;
 pub const WINCLONE: u16 = 177;
+pub const WINSHOW: u16 = 178; // 0x00b2: [control: cstring][show: u8]
 pub const MEASURE_TEXT: u16 = 252;
 
 const CANCELLED: [u8; 5] = [0, 0xff, 0xff, 0, 0];
@@ -231,6 +232,11 @@ pub fn decode_display(kind: u16, mut bytes: &[u8]) -> Option<Value> {
         OUTPUT => json!({"t":"output", "control":string(&mut bytes)?, "text":text}),
         WINSET => json!({"t":"winset", "control":first, "params":string(&mut bytes)?}),
         WINCLONE => json!({"t":"winclone", "src":first, "id":string(&mut bytes)?}),
+        WINSHOW => {
+            let [show] = bytes else { return None };
+            let visible = if *show != 0 { "true" } else { "false" };
+            return Some(json!({"t":"winset", "control":first, "params":format!("is-visible={visible}")}));
+        }
         BROWSE => {
             let options = string(&mut bytes)?;
             let html = match bytes {
@@ -651,5 +657,19 @@ mod tests {
             decode_reply(INPUT, &utf8_body),
             Some(json!({"t": "prompt_reply", "id": 6, "value": "天宫 café ☃"}))
         );
+    }
+
+    #[test]
+    fn winshow_translates_to_winset_is_visible() {
+        assert_eq!(
+            decode_display(WINSHOW, b"mainwindow.authfailed\0\x01"),
+            Some(json!({"t": "winset", "control": "mainwindow.authfailed", "params": "is-visible=true"}))
+        );
+        assert_eq!(
+            decode_display(WINSHOW, b"mainwindow.authfailed\0\x00"),
+            Some(json!({"t": "winset", "control": "mainwindow.authfailed", "params": "is-visible=false"}))
+        );
+        assert_eq!(decode_display(WINSHOW, b"mainwindow.authfailed\0"), None);
+        assert_eq!(decode_display(WINSHOW, b"mainwindow.authfailed\0\x01\x00"), None);
     }
 }

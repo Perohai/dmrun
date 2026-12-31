@@ -23,7 +23,7 @@ const DEFAULT_HUB_POOL_IDLE_TTL: Duration = Duration::from_secs(60);
 const DEFAULT_HUB_POOL_MAX_PER_ADDR: usize = 2;
 const DEFAULT_HUB_POOL_MAX_ADDRS: usize = 16;
 const HUB_PROTOCOL_VERSION: u32 = 516;
-const HUB_CLIENT_BUILD: u16 = 1689;
+const HUB_CLIENT_BUILD: u16 = 1694;
 
 const HUB_MSG_VERSION: u16 = 0x007b;
 const HUB_MSG_HELLO: u16 = 0x0042;
@@ -1629,16 +1629,18 @@ fn login_byond_account_inner(
         format!("{hub_host}:{hub_port}")
     };
     let password_hash = pword_crypt_level2(password);
+    let password_des = des_crypt(password, "DM");
+    let login_password = format!("{password_hash};{password_des}");
 
     let (mut stream, hub_key) = connect_hub(&addr, timeout)
         .map_err(|e| HubLoginError::Transport(format!("failed to connect to BYOND Hub ({addr}): {e}")))?;
 
     let sid_token = hub_client_sid_token();
     let mut plain =
-        Vec::with_capacity(trimmed_key.len() + password_hash.len() + sid_token.len() + 12);
+        Vec::with_capacity(trimmed_key.len() + 7 + login_password.len() + sid_token.len() + 12);
     push_cstring(&mut plain, trimmed_key);
-    push_cstring(&mut plain, ""); // domain
-    push_cstring(&mut plain, &password_hash);
+    push_cstring(&mut plain, "dantom"); // stock BYOND Hub domain (required by hub.byond.com)
+    push_cstring(&mut plain, &login_password); // "<level2_md5>;<level1_des>" matching stock byond.exe
     plain.extend_from_slice(&2u32.to_le_bytes()); // crypt_level = 2
     push_cstring(&mut plain, sid_token); // 32-char hex MD5 client SID token
 
@@ -1647,10 +1649,26 @@ fn login_byond_account_inner(
         .map_err(|e| HubLoginError::Transport(format!("failed to send BYOND Hub login: {e}")))?;
 
     let mut sid_resent = false;
+    let mut ack_resent = false;
     for _ in 0..8 {
         let (kind, body) = read_hub_frame(&mut stream)
             .map_err(|e| HubLoginError::Transport(format!("failed to read BYOND Hub login reply: {e}")))?;
         if kind == HUB_MSG_ACK {
+            if body.first() == Some(&1) && !ack_resent {
+                ack_resent = true;
+                let mut ack = [0u8; 9];
+                ack[0..2].copy_from_slice(&2u16.to_le_bytes());
+                ack[2..4].copy_from_slice(&1u16.to_le_bytes());
+                ack[4..6].copy_from_slice(&(HUB_PROTOCOL_VERSION as u16).to_le_bytes());
+                ack[6..8].copy_from_slice(&HUB_CLIENT_BUILD.to_le_bytes());
+                ack[8] = 0;
+                write_hub_frame(&mut stream, HUB_MSG_ACK, &ack).map_err(|e| {
+                    HubLoginError::Transport(format!("failed to re-ack BYOND Hub login: {e}"))
+                })?;
+                write_hub_frame(&mut stream, HUB_MSG_LOGIN, &encrypted).map_err(|e| {
+                    HubLoginError::Transport(format!("failed to re-send BYOND Hub login: {e}"))
+                })?;
+            }
             continue;
         }
         if kind == HUB_MSG_SID_CHALLENGE {
@@ -2645,8 +2663,11 @@ mod tests {
             let plain = runsub_decrypt(&body, hub_key).unwrap();
             let mut pos = 0;
             assert_eq!(read_nul_latin1(&plain, &mut pos), "alicetest");
-            assert_eq!(read_nul_latin1(&plain, &mut pos), "");
-            assert_eq!(read_nul_latin1(&plain, &mut pos), expected_hash);
+            assert_eq!(read_nul_latin1(&plain, &mut pos), "dantom");
+            assert_eq!(
+                read_nul_latin1(&plain, &mut pos),
+                format!("{expected_hash};{}", des_crypt("password", "DM"))
+            );
             assert_eq!(u32::from_le_bytes(plain[pos..pos + 4].try_into().unwrap()), 2);
             pos += 4;
             assert_eq!(read_nul_latin1(&plain, &mut pos), expected_sid_s);

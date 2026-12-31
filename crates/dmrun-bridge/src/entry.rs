@@ -40,16 +40,28 @@ impl Entry {
         true
     }
 
-    pub(super) fn quit(&self, body: &[u8], out: &BridgeOut) {
+    pub(super) fn quit(&self, body: &[u8], is_guest: bool, out: &BridgeOut) -> serde_json::Value {
         if !self.entered && body == [10, 0] {
             let mut denial = json!({"t":"denied","reason":"world_ban"});
             if let Some(message) = &self.notice {
                 denial["message"] = json!(message);
             }
-            let _ = out.send(denial.to_string());
+            denial
         } else {
             let reason = le_u16(body).unwrap_or(0);
+            let message = if let Some(notice) = &self.notice {
+                notice.clone()
+            } else if is_guest && reason == 0 {
+                "The upstream BYOND server ended the session (reason 0). Many public servers disallow Guest accounts — sign in with a BYOND account and try again.".to_owned()
+            } else {
+                format!("The upstream BYOND server ended the session (reason {reason}).")
+            };
             notify(out, &format!("the native upstream ended the session (reason {reason})"));
+            json!({
+                "t": "denied",
+                "reason": "upstream_closed",
+                "message": message,
+            })
         }
     }
 }
@@ -67,8 +79,7 @@ mod tests {
         let mut entry = Entry::default();
         entry.notice("Banned by host: <img onerror='x'> 房间已关闭。\n\0".as_bytes());
         assert!(rx.try_recv().is_err());
-        entry.quit(&[10, 0], &out);
-        let msg: Value = serde_json::from_str(&rx.try_recv().unwrap()).unwrap();
+        let msg = entry.quit(&[10, 0], false, &out);
         assert_eq!(msg, json!({"t":"denied","reason":"world_ban",
             "message":"Banned by host: <img onerror='x'> 房间已关闭。"}));
         assert!(rx.try_recv().is_err());
@@ -86,29 +97,35 @@ mod tests {
                 entry.notice(b"earlier\0");
                 entry.notice(body);
             }
-            entry.quit(&[10, 0], &out);
-            let msg: Value = serde_json::from_str(&rx.try_recv().unwrap()).unwrap();
+            let msg = entry.quit(&[10, 0], false, &out);
             assert_eq!(msg, json!({"t":"denied","reason":"world_ban"}));
         }
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]
-    fn other_quit_and_in_world_disconnect_keep_their_original_behavior() {
+    fn other_quit_and_in_world_disconnect_emit_terminal_upstream_closed_denial() {
         let (tx, rx) = channel();
         let out = BridgeOut::from_channel(tx);
         let mut entry = Entry::default();
         entry.notice(b"login notice\0");
         for quit in [&[6, 0][..], &[10], &[10, 0, 0]] {
-            entry.quit(quit, &out);
+            let denial = entry.quit(quit, false, &out);
             assert_eq!(serde_json::from_str::<Value>(&rx.try_recv().unwrap()).unwrap()["t"], "msg");
+            assert_eq!(denial["t"], "denied");
+            assert_eq!(denial["reason"], "upstream_closed");
+            assert_eq!(denial["message"], "login notice");
         }
         let mut entry = Entry::default();
         assert!(entry.enter(&out));
         assert_eq!(rx.try_recv().unwrap(), r#"{"t":"bridge_entered"}"#);
         assert!(!entry.enter(&out));
         entry.notice(b"late notice\0");
-        entry.quit(&[10, 0], &out);
+        let denial = entry.quit(&[0, 0], true, &out);
         assert_eq!(serde_json::from_str::<Value>(&rx.try_recv().unwrap()).unwrap()["t"], "msg");
+        assert_eq!(denial["t"], "denied");
+        assert_eq!(denial["reason"], "upstream_closed");
+        assert!(denial["message"].as_str().unwrap().contains("Guest"));
         assert!(rx.try_recv().is_err());
     }
 }

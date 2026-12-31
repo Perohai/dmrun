@@ -939,11 +939,20 @@ async fn handle_connection(
                 })
                 .await
                 .map_err(std::io::Error::other)??;
+                let cache_ctl = if decoded_rest
+                    .rsplit('/')
+                    .next()
+                    .is_some_and(|leaf| leaf.eq_ignore_ascii_case("asset_data.json"))
+                {
+                    "no-store"
+                } else {
+                    "private, max-age=3600"
+                };
                 write_response(
                     &mut stream,
                     "200 OK",
                     content_type_for_path(&decoded_rest),
-                    &[("Cache-Control", "private, max-age=3600".to_owned())],
+                    &[("Cache-Control", cache_ctl.to_owned())],
                     &bytes,
                 )
                 .await

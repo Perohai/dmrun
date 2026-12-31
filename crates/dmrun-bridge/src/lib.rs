@@ -292,16 +292,18 @@ pub fn run_session(
     opts: SessionOptions,
 ) {
     let hub_cred = auth.hub_cred().cloned();
+    let is_guest = auth.is_guest();
     let (connect_addr, connect_host, original_target_url) =
         match resolve_upstream_target(&upstream, DEFAULT_CONNECT_TIMEOUT) {
             Ok(resolved) => resolved,
             Err(error) => {
                 eprintln!("[bridge] resolve {upstream}: {error}");
-                notify(
-                    &out,
-                    &format!("cannot resolve BYOND world {upstream}: {error}"),
-                );
+                let msg = format!("cannot resolve BYOND world {upstream}: {error}");
+                notify(&out, &msg);
                 drop(auth);
+                let _ = out.send(
+                    json!({"t":"denied","reason":"connect_failed","message":msg}).to_string(),
+                );
                 let _ = out.send(CLOSE.to_string());
                 return;
             }
@@ -312,11 +314,12 @@ pub fn run_session(
             Ok(client) => client,
             Err(error) => {
                 eprintln!("[bridge] {upstream}: {error:#}");
-                notify(
-                    &out,
-                    &format!("cannot log in to native upstream {upstream}: {error:#}"),
-                );
+                let msg = format!("cannot log in to native upstream {upstream}: {error:#}");
+                notify(&out, &msg);
                 drop(auth);
+                let _ = out.send(
+                    json!({"t":"denied","reason":"connect_failed","message":msg}).to_string(),
+                );
                 let _ = out.send(CLOSE.to_string());
                 return;
             }
@@ -469,6 +472,7 @@ pub fn run_session(
             read_out,
             cache,
             hub_cred,
+            is_guest,
             &preload,
             read_ready,
             read_gate,
@@ -1357,6 +1361,7 @@ fn read_loop(
     out: BridgeOut,
     cache: SessionCache,
     hub_cred: Option<HubCred>,
+    is_guest: bool,
     preload: &PreloadContext,
     ready_sent: Arc<AtomicBool>,
     ready_gate: Arc<Mutex<ReadyGate>>,
@@ -1401,7 +1406,7 @@ fn read_loop(
             Ok(frame) => frame,
             Err(_) if preload.closing.load(Ordering::Acquire) => break,
             Err(error) => {
-                if error.kind() == io::ErrorKind::UnexpectedEof {
+                let msg = if error.kind() == io::ErrorKind::UnexpectedEof {
                     let phase = if state.lock().unwrap().downloading {
                         " during resource preload"
                     } else if awaiting_files {
@@ -1409,9 +1414,17 @@ fn read_loop(
                     } else {
                         ""
                     };
-                    notify(&out, &format!("the native upstream closed the connection{phase}"));
+                    format!("the native upstream closed the connection{phase}")
                 } else {
-                    notify(&out, &format!("native upstream read failed: {error}"));
+                    format!("native upstream read failed: {error}")
+                };
+                notify(&out, &msg);
+                if !entry.entered() {
+                    end = Some(json!({
+                        "t": "denied",
+                        "reason": "upstream_closed",
+                        "message": msg,
+                    }));
                 }
                 break;
             }
@@ -1757,26 +1770,36 @@ fn read_loop(
                 if !entry.entered() && frame.body == [9, 0] {
                     end = Some(profiles::hub_certificate_failed());
                 } else {
-                    entry.quit(&frame.body, &out);
+                    end = Some(entry.quit(&frame.body, is_guest, &out));
                 }
                 break;
             }
             0x001c => {
                 let certificate = hub_cred.as_ref().filter(|_| !certificate_sent).and_then(|cred| {
                     if let Some(secret) = cred.key_secret.filter(|&s| s != 0 && cred.key_id != 0) {
-                        dmrun_protocol::byond_client::request_certificate_authenticated(
+                        match dmrun_protocol::byond_client::request_certificate_authenticated(
                             cred.key_id,
                             secret,
                             DEFAULT_CONNECT_TIMEOUT,
-                        )
-                        .ok()
+                        ) {
+                            Ok(cert) => Some(cert),
+                            Err(err) => {
+                                eprintln!("[bridge] authenticated Hub cert request failed: {err}");
+                                None
+                            }
+                        }
                     } else {
-                        dmrun_protocol::byond_client::request_certificate_with_key(
+                        match dmrun_protocol::byond_client::request_certificate_with_key(
                             cred.key_id,
                             &cred.password_hash,
                             DEFAULT_CONNECT_TIMEOUT,
-                        )
-                        .ok()
+                        ) {
+                            Ok(cert) => Some(cert),
+                            Err(err) => {
+                                eprintln!("[bridge] Hub cert request failed: {err}");
+                                None
+                            }
+                        }
                     }
                 });
                 if preload.closing.load(Ordering::Acquire) {
@@ -2076,7 +2099,7 @@ fn read_loop(
                     }
                 }
             }
-            0x0027 | dmrun_protocol::byond_ui::LINK | 0x00a7 | 0x00a8 | dmrun_protocol::byond_ui::WINCLONE | 0x0084 => {
+            0x0027 | dmrun_protocol::byond_ui::LINK | 0x00a7 | 0x00a8 | dmrun_protocol::byond_ui::WINCLONE | dmrun_protocol::byond_ui::WINSHOW | 0x0084 => {
                 if let Some(message) = dmrun_protocol::byond_ui::decode_display(frame.kind, &frame.body) {
                     let _ = out.send(message.to_string());
                 }
@@ -2506,6 +2529,7 @@ fn is_deferred_ui_frame(kind: u16) -> bool {
             | dmrun_protocol::byond_ui::WINGET
             | 0x00af
             | dmrun_protocol::byond_ui::WINCLONE
+            | dmrun_protocol::byond_ui::WINSHOW
             | dmrun_protocol::byond_ui::MEASURE_TEXT
     )
 }
@@ -2632,6 +2656,21 @@ fn handle_browser_message(
         return true;
     }
     match message["t"].as_str() {
+        Some("ping") => {
+            let mut pong = json!({"t": "pong"});
+            if let Some(id) = message.get("id") {
+                if !id.is_null() {
+                    pong["id"] = id.clone();
+                }
+            }
+            if let Some(ts) = message.get("ts") {
+                if !ts.is_null() {
+                    pong["ts"] = ts.clone();
+                }
+            }
+            let _ = out.send(pong.to_string());
+            true
+        }
         Some(kind @ ("click" | "dblclick" | "mouse_down" | "mouse_up" | "mouse_drag"
             | "mouse_drop" | "mouse_entered" | "mouse_exited" | "mouse_move" | "mouse_wheel"
             | "mousedown" | "mouseup" | "drag" | "drop" | "hover" | "exit")) => {
@@ -3196,6 +3235,138 @@ mod tests {
             assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), CLOSE);
             assert!(profiles.claim_ticket(&ticket).is_ok());
             worker.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn bridge_answers_browser_ping_and_emits_terminal_denial_on_quit_zero_and_handshake_eof() {
+        use dmrun_protocol::byond::runsub_encrypt;
+        use dmrun_protocol::byond_client::encode_plain_frame;
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let root = tempfile::tempdir().unwrap();
+
+        // 1. Handshake EOF -> terminal denied(connect_failed) before CLOSE.
+        {
+            let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = upstream.local_addr().unwrap().to_string();
+            let (tx, rx) = channel();
+            let (wake, input) = channel();
+            let worker_root = root.path().to_path_buf();
+            let worker = thread::spawn(move || {
+                run_session(
+                    address,
+                    Credentials::claim_guest(),
+                    BridgeOut::from_channel(tx),
+                    input,
+                    wake,
+                    worker_root,
+                    CacheSessions::default(),
+                    None,
+                    Arc::default(),
+                    SessionOptions::default(),
+                )
+            });
+            let (mut socket, _) = upstream.accept().unwrap();
+            let mut handshake = [0; 26];
+            let _ = socket.read_exact(&mut handshake);
+            drop(socket);
+
+            let mut saw_denied = false;
+            let mut saw_close = false;
+            while let Ok(raw) = rx.recv_timeout(Duration::from_secs(2)) {
+                if raw == CLOSE {
+                    saw_close = true;
+                    break;
+                }
+                let msg: Value = serde_json::from_str(&raw).unwrap();
+                if msg["t"] == "denied" {
+                    assert_eq!(msg["reason"], "connect_failed");
+                    assert!(msg["message"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .contains("closed the connection before completing the BYOND handshake"));
+                    saw_denied = true;
+                }
+            }
+            worker.join().unwrap();
+            assert!(saw_denied, "expected terminal connect_failed denial");
+            assert!(saw_close, "expected CLOSE after denial");
+        }
+
+        // 2. Live session answers browser ping with pong and turns QUIT(0) into terminal denied(upstream_closed).
+        {
+            let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = upstream.local_addr().unwrap().to_string();
+            let (tx, rx) = channel();
+            let (wake, input) = channel();
+            let worker_wake = wake.clone();
+            let worker_root = root.path().to_path_buf();
+            let worker = thread::spawn(move || {
+                run_session(
+                    address,
+                    Credentials::claim_guest(),
+                    BridgeOut::from_channel(tx),
+                    input,
+                    worker_wake,
+                    worker_root,
+                    CacheSessions::default(),
+                    None,
+                    Arc::default(),
+                    SessionOptions::default(),
+                )
+            });
+            let (mut socket, _) = upstream.accept().unwrap();
+            socket.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let mut handshake = [0; 26];
+            socket.read_exact(&mut handshake).unwrap();
+            let seed = le_u32(&handshake[12..]).unwrap();
+            let base = seed.wrapping_add(276 << 16).wrapping_add(516);
+            let mut reply = vec![4, 2, 0, 0, 234, 1, 0, 0, 1, 1, 1];
+            reply.extend(0x71bd_632fu32.wrapping_neg().to_le_bytes());
+            reply.extend([0; 8]);
+            socket.write_all(&encode_plain_frame(1, &runsub_encrypt(&reply, base)).unwrap()).unwrap();
+            let mut auth_header = [0; 6];
+            socket.read_exact(&mut auth_header).unwrap();
+            let len = u16::from_be_bytes(auth_header[4..].try_into().unwrap());
+            socket.read_exact(&mut vec![0; usize::from(len)]).unwrap();
+
+            // Send browser ping and assert pong reply.
+            wake.send(InputCmd::Message(r#"{"t":"ping","id":7,"ts":12345}"#.into()))
+                .unwrap();
+            let mut saw_pong = false;
+            for _ in 0..8 {
+                let raw = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                let msg: Value = serde_json::from_str(&raw).unwrap();
+                if msg["t"] == "pong" {
+                    assert_eq!(msg["id"], 7);
+                    assert_eq!(msg["ts"], 12345);
+                    saw_pong = true;
+                    break;
+                }
+            }
+            assert!(saw_pong, "bridge must answer browser ping with pong");
+
+            // Upstream kicks Guest with 0x0000 QUIT (reason 0).
+            socket
+                .write_all(&encode_plain_frame(0, &runsub_encrypt(&[0, 0], base)).unwrap())
+                .unwrap();
+
+            let mut saw_denied = false;
+            while let Ok(raw) = rx.recv_timeout(Duration::from_secs(2)) {
+                if raw == CLOSE {
+                    break;
+                }
+                let msg: Value = serde_json::from_str(&raw).unwrap();
+                if msg["t"] == "denied" {
+                    assert_eq!(msg["reason"], "upstream_closed");
+                    assert!(msg["message"].as_str().unwrap_or_default().contains("Guest"));
+                    saw_denied = true;
+                }
+            }
+            worker.join().unwrap();
+            assert!(saw_denied, "QUIT(0) must emit terminal upstream_closed denial");
         }
     }
 

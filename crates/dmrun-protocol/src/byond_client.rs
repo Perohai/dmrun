@@ -36,8 +36,8 @@ pub const NATIVE_READ_BUF_CAPACITY: usize = 512 * 1024;
 pub const PROTOCOL_VERSION: u32 = 516;
 /// Client minor build (the stock 516 client sends 276).
 pub const CLIENT_MINOR: u32 = 276;
-/// DreamSeeker 516.1689, the stock client used by the protocol fixtures.
-pub const CLIENT_BUILD: u16 = 1689;
+/// DreamSeeker 516.1694, current stock 516 client build.
+pub const CLIENT_BUILD: u16 = 1694;
 pub const HANDSHAKE_TAIL: u16 = 0x4100;
 
 /// Hard bound on one decoded frame body, in bytes. The protocol's extended
@@ -456,7 +456,18 @@ impl NativeClient {
             .write_all(&encode_plain_frame(HANDSHAKE, &body)?)
             .context("send native handshake")?;
 
-        let reply = read_server_frame(&mut reader, None).context("read native handshake reply")?;
+        let reply = match read_server_frame(&mut reader, None) {
+            Ok(reply) => reply,
+            Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => {
+                bail!(
+                    "upstream {host}:{port} closed the connection before completing the BYOND handshake \
+                     (server may be unreachable, geo-blocked, or blocked by a proxy/firewall)"
+                );
+            }
+            Err(err) => {
+                return Err(err).context("read native handshake reply");
+            }
+        };
         if reply.kind != HANDSHAKE {
             bail!(
                 "native handshake reply has type {}, expected 1",
@@ -1298,7 +1309,7 @@ mod tests {
         assert_eq!(le_u32(&body[0..4]), Some(516));
         assert_eq!(le_u32(&body[4..8]), Some(276));
         assert_eq!(le_u32(&body[8..12]), Some(0x1122_3344));
-        assert_eq!(le_u32(&body[12..16]), Some((1689 << 16) | 0x1234));
+        assert_eq!(le_u32(&body[12..16]), Some((u32::from(CLIENT_BUILD) << 16) | 0x1234));
         assert_eq!(le_u32(&body[16..20]), Some(0));
         assert_eq!(le_u16(&body[20..22]), Some(0x4100));
         assert_eq!(
@@ -1306,6 +1317,32 @@ mod tests {
             0x1122_3344u32
                 .wrapping_add(276u32.wrapping_shl(16))
                 .wrapping_add(516)
+        );
+    }
+
+    #[test]
+    fn handshake_eof_reports_actionable_upstream_close_error() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 26];
+            let _ = sock.read_exact(&mut buf);
+            // Close immediately without sending a handshake reply (simulates
+            // unreachable/geo-blocked upstream behind a proxy/TUN).
+        });
+        let err = NativeClient::connect_and_login(
+            &addr.to_string(),
+            &[0u8; 8],
+            Duration::from_secs(2),
+        )
+        .err()
+        .expect("immediate EOF must fail handshake");
+        server.join().unwrap();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("closed the connection before completing the BYOND handshake"),
+            "unexpected handshake EOF error: {msg}"
         );
     }
 
