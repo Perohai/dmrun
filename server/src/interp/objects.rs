@@ -3626,7 +3626,9 @@ impl Vm {
         self.prune_alist_dead_key(id);
         self.vis_clear_holder(id);
         self.vis_clear_child(id);
-        self.vis_contents_lists.remove(&id);
+        if self.vis_contents_lists.remove(&id).is_some() {
+            self.vis_contents_rev = self.vis_contents_rev.wrapping_add(1);
+        }
         self.vis_locs_lists.remove(&id);
         self.contents_lists.remove(&id);
         if self.obj(id).is_some_and(|o| o.kind.is_atom() && o.vars.get_sym(sym::OPACITY).is_some_and(Value::truthy)) {
@@ -4857,6 +4859,7 @@ impl Vm {
         let lr = ListCell::new_rc(list);
         self.obj_mut(holder)?.vars.bump_rev();
         self.vis_contents_lists.insert(holder, lr.clone());
+        self.vis_contents_rev = self.vis_contents_rev.wrapping_add(1);
         if let Some(Value::List(init_list)) = self.obj(holder)?.vars.get_sym(sym::VIS_CONTENTS).cloned() {
             let items = self.list_items_vec(&init_list);
             self.gc_assign_own_sym(holder, sym::VIS_CONTENTS, Value::Null);
@@ -4913,6 +4916,7 @@ impl Vm {
         } else {
             self.vis_image_holders.entry(child).or_default().push(holder);
         }
+        self.vis_contents_rev = self.vis_contents_rev.wrapping_add(1);
         self.mark_replay_dirty(holder);
         true
     }
@@ -4938,6 +4942,7 @@ impl Vm {
             }
         }
         if removed > 0 {
+            self.vis_contents_rev = self.vis_contents_rev.wrapping_add(1);
             self.mark_replay_dirty(holder);
         }
         removed > 0

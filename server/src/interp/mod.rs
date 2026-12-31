@@ -830,6 +830,7 @@ impl VarStore {
                     | sym::DENSITY
                     | sym::LUMINOSITY
                     | sym::VERBS
+                    | sym::OVERRIDE
             )
     }
 
@@ -3134,6 +3135,8 @@ pub struct Vm {
     pub(crate) contents_lists: HashMap<ObjId, ListRef>,
     /// Canonical `.vis_contents` proxy lists per holder (strong refs to children, counted in GC).
     pub(crate) vis_contents_lists: HashMap<ObjId, ListRef>,
+    /// Monotonically incremented whenever any `vis_contents` proxy list is created, mutated, or removed.
+    pub(crate) vis_contents_rev: u64,
     /// Canonical `.vis_locs` weak proxy lists per child (turf/movable).
     pub(crate) vis_locs_lists: HashMap<ObjId, ListRef>,
     /// Reverse holders (`H.vis_contents`) for non-atom items (`/image`) that lack `vis_locs`.

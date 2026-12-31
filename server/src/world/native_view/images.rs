@@ -3,6 +3,7 @@
 use super::*;
 use crate::fast::HashSet;
 
+#[derive(Clone, Copy)]
 pub(super) struct Image {
     pub id: ObjId,
     pub host_kind: u8,
@@ -10,6 +11,110 @@ pub(super) struct Image {
     pub image_override: bool,
     pub invisibility: u8,
     pub explicit_dir: bool,
+}
+
+#[derive(Default)]
+pub(super) struct ImagesCache {
+    initialized: bool,
+    list_ptr: usize,
+    list_valid: Option<Rc<std::cell::Cell<bool>>>,
+    world_dims: (i32, i32),
+    obj_del_epoch: u64,
+    mirror_epoch: u32,
+    mirror_sweep_rev: u64,
+    mirror_stale_rev: u64,
+    mirror_pass: u32,
+    pub(super) images: Vec<Image>,
+    pub(super) omitted: u32,
+    image_ids: HashSet<ObjId>,
+    pub(super) bindings_valid: bool,
+    pub(super) bindings_wire_rev: u64,
+    pub(super) bindings_vis_rev: u64,
+    pub(super) all_settled: bool,
+}
+
+impl ImagesCache {
+    /// Returns `true` when `self.images` and `self.omitted` are unchanged since the previous tick.
+    pub(super) fn refresh(&mut self, vm: &mut Vm, client: ObjId, mirror: &mut mirror::Mirror) -> bool {
+        let list_opt = match vm.obj(client).and_then(|o| o.vars.get_sym(sym::IMAGES)) {
+            Some(Value::List(list)) => Some(list.clone()),
+            _ => None,
+        };
+        let empty_now = list_opt.as_ref().is_none_or(|l| l.borrow().items.is_empty());
+        if empty_now {
+            if self.initialized && self.images.is_empty() && self.omitted == 0 {
+                self.mirror_epoch = mirror.epoch;
+                self.mirror_sweep_rev = mirror.sweep_rev;
+                self.mirror_stale_rev = mirror.stale_rev;
+                self.mirror_pass = mirror.pass();
+                return true;
+            }
+            *self = Self {
+                initialized: true,
+                world_dims: (vm.maxx, vm.maxy),
+                obj_del_epoch: vm.obj_del_epoch,
+                mirror_epoch: mirror.epoch,
+                mirror_sweep_rev: mirror.sweep_rev,
+                mirror_stale_rev: mirror.stale_rev,
+                mirror_pass: mirror.pass(),
+                all_settled: true,
+                ..Self::default()
+            };
+            return false;
+        }
+        let list = list_opt.unwrap();
+        let list_ptr = Rc::as_ptr(&list) as usize;
+        let mirror_clean = self.mirror_stale_rev == mirror.stale_rev
+            || (self.mirror_pass.wrapping_add(1) == mirror.pass()
+                && mirror.global_invalidation_pass <= self.mirror_pass
+                && !mirror.pass_dirty_ids.iter().any(|id| self.image_ids.contains(id)));
+        if self.initialized
+            && self.omitted == 0
+            && self.list_ptr == list_ptr
+            && self.list_valid.as_ref().is_some_and(|v| v.get())
+            && self.world_dims == (vm.maxx, vm.maxy)
+            && self.obj_del_epoch == vm.obj_del_epoch
+            && self.mirror_epoch == mirror.epoch
+            && self.mirror_sweep_rev == mirror.sweep_rev
+            && mirror_clean
+        {
+            self.mirror_stale_rev = mirror.stale_rev;
+            self.mirror_pass = mirror.pass();
+            return true;
+        }
+
+        let (images, omitted) = collect(vm, client, mirror);
+        let mut image_ids = HashSet::with_capacity_and_hasher(images.len(), Default::default());
+        for img in &images {
+            image_ids.insert(img.id);
+        }
+        let list_valid = if omitted == 0 {
+            let valid = Rc::new(std::cell::Cell::new(true));
+            if let Ok(mut list_mut) = list.try_borrow_mut() {
+                list_mut.watch_items(&valid);
+                Some(valid)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        self.initialized = true;
+        self.list_ptr = list_ptr;
+        self.list_valid = list_valid;
+        self.world_dims = (vm.maxx, vm.maxy);
+        self.obj_del_epoch = vm.obj_del_epoch;
+        self.mirror_epoch = mirror.epoch;
+        self.mirror_sweep_rev = mirror.sweep_rev;
+        self.mirror_stale_rev = mirror.stale_rev;
+        self.mirror_pass = mirror.pass();
+        self.images = images;
+        self.omitted = omitted;
+        self.image_ids = image_ids;
+        self.bindings_valid = false;
+        self.all_settled = false;
+        false
+    }
 }
 
 pub(super) fn collect(vm: &mut Vm, client: ObjId, mirror: &mut mirror::Mirror) -> (Vec<Image>, u32) {
@@ -96,6 +201,19 @@ impl Membership {
     pub(super) fn ids(&self) -> impl Iterator<Item = ObjId> + '_ { self.bound.keys().copied() }
 
     pub(super) fn handle(&self, id: ObjId) -> Option<u32> { self.bound.get(&id).map(|v| v.0) }
+
+    pub(super) fn mark_wire_used(&self, wire: &mut wire_ids::WireIds) {
+        for (_, binding) in self.bound.values() {
+            if matches!(binding.host_kind, 1 | 2) {
+                wire.mark_used(binding.host);
+            }
+            for &(kind, reference) in &binding.members {
+                if matches!(kind, 2 | 3) {
+                    wire.mark_used(reference);
+                }
+            }
+        }
+    }
 
     pub(super) fn update(&mut self, images: &[(ObjId, Binding)], frames: &mut Vec<(u16, Vec<u8>)>) {
         if self.bound.is_empty() && images.is_empty() { return; }

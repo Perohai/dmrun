@@ -22,6 +22,7 @@ pub(super) struct WireIds {
     cooldown: VecDeque<(u64, u32)>,
     pins: HashMap<u32, u32>,
     view_seq: u64,
+    alloc_rev: u64,
 }
 
 impl WireIds {
@@ -57,6 +58,18 @@ impl WireIds {
         }
     }
 
+    #[inline]
+    pub(super) fn alloc_rev(&self) -> u64 {
+        self.alloc_rev
+    }
+
+    #[inline]
+    pub(super) fn mark_used(&mut self, wire: u32) {
+        if let Some(slot) = self.used.get_mut(wire as usize) {
+            *slot = true;
+        }
+    }
+
     pub(super) fn forget_use(&mut self) {
         self.used.fill(false);
     }
@@ -89,19 +102,25 @@ impl WireIds {
             }
         }
         if !release { return; }
+        let mut released_any = false;
         for (wire, used) in self.used.iter_mut().enumerate() {
             if !std::mem::take(used) {
                 if let Some(id) = self.objs[wire].take() {
                     self.by_obj.remove(&id);
+                    released_any = true;
                     if !self.pins.contains_key(&(wire as u32)) {
                         self.cooldown.push_back((seq, wire as u32));
                     }
                 }
             }
         }
+        if released_any {
+            self.alloc_rev = self.alloc_rev.wrapping_add(1);
+        }
     }
 
     fn fresh(&mut self) -> u32 {
+        self.alloc_rev = self.alloc_rev.wrapping_add(1);
         let recycled = self.free.pop_front().or_else(|| {
             (self.objs.len() > EMERGENCY_RECYCLE_LIMIT)
                 .then(|| self.cooldown.pop_front().map(|(_, wire)| wire))

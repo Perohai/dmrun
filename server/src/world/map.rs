@@ -1129,6 +1129,7 @@ impl Vm {
         }
         self.contents_lists.remove(&fresh);
         self.vis_contents_lists.remove(&fresh);
+        self.vis_contents_rev = self.vis_contents_rev.wrapping_add(1);
         self.vis_locs_lists.remove(&fresh);
         self.atom_app_cache.remove(&fresh);
         self.atom_app_cache.remove(&old);

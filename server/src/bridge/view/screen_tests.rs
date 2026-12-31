@@ -271,4 +271,19 @@ fn lobby_corner_hud_clicks_clamp_and_respect_custom_icon_size() {
     map.set_icon_size(48, 48);
     assert!(map.pick_at(hud_id, Some("5:48,5:48")).is_some());
     assert!(map.pick_at(hud_id, Some("5:49,5:48")).is_none());
+
+    // Lobby (1,1,1) HUD click omitting `"sl"` (None) falls back cleanly to a valid turf location.
+    map.camera = Some([0, 0]);
+    map.resources_changed();
+    let _ = map.publish(true, icon).unwrap();
+    let no_sl = map.pick_at(hud_id, None).unwrap();
+    assert_eq!((no_sl.kind, no_sl.reference, no_sl.x, no_sl.y), (1, 2, 1, 1));
+    // Non-numeric screen_loc (e.g. "CENTER") falls back to the camera tile.
+    let app_id = map.screen.entries[0].appearance;
+    map.apps.get_mut(&app_id).unwrap().screen_loc = "CENTER".into();
+    map.camera = Some([3, 4]);
+    map.resources_changed();
+    let _ = map.publish(true, icon).unwrap();
+    let center_no_sl = map.pick_at(hud_id, None).unwrap();
+    assert_eq!((center_no_sl.kind, center_no_sl.reference, center_no_sl.x, center_no_sl.y), (1, 2, 4, 5));
 }

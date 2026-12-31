@@ -650,8 +650,8 @@ fn the_mirror_forgets_idle_and_deleted_atoms_and_ends_with_the_last_client() {
 fn turf_membership_matches_the_stock_516_1689_bridge_capture() {
     // Same hello-room attach/detach records read by bridge::view's
     // stock_visual_contents_attach_and_detach_from_turf test.
-    let empty = visual::Membership::new();
-    let entries = [(visual::Owner::Turf([7, 8, 0]), (0, vec![(2, 0)]))].into();
+    let empty = visual::Membership::default();
+    let entries: visual::Membership = [(visual::Owner::Turf([7, 8, 0]), (0, smallvec::smallvec![(2, 0)]))].into_iter().collect();
     let sent = |old, new| {
         let stream = || streams::Stream::new(T_OBJ_POSITION, None);
         let (mut turfs, mut frames) = (visual::TurfVisuals::default(), Vec::new());
@@ -670,8 +670,10 @@ fn turf_membership_matches_the_stock_516_1689_bridge_capture() {
         ]
     );
     // DreamDaemon 516.1689, three turfs changed in one tick.
-    let three = [(18, 0x335, 0x640), (19, 0x334, 0x641), (20, 0x333, 0x642)]
-        .map(|(x, a, b)| (visual::Owner::Turf([x, 19, 0]), (0, vec![(2, a), (2, b)]))).into();
+    let three: visual::Membership = [(18, 0x335, 0x640), (19, 0x334, 0x641), (20, 0x333, 0x642)]
+        .into_iter()
+        .map(|(x, a, b)| (visual::Owner::Turf([x, 19, 0]), (0, smallvec::smallvec![(2, a), (2, b)])))
+        .collect();
     let stock = "0300011200130000000000000002000235030000024006000001130013000000000000000200023403000002410600000114\
                  001300000000000000020002330300000242060000";
     assert_eq!(sent(&empty, &three), [(216, streams::tests::bytes(stock))]);
@@ -3218,12 +3220,12 @@ fn nullspace_login_mob_receives_type_9_binding_upon_entering_map() {
 
 #[test]
 fn turf_visuals_flushes_before_exceeding_frame_byte_cap() {
-    let empty = visual::Membership::new();
-    let big_members: Vec<visual::Member> = (0..4000u32).map(|i| (2, i)).collect();
+    let empty = visual::Membership::default();
+    let big_members: visual::MemberList = (0..4000u32).map(|i| (2, i)).collect();
     let entries: visual::Membership = [
         (visual::Owner::Turf([1, 1, 0]), (1, big_members.clone())),
         (visual::Owner::Turf([2, 1, 0]), (2, big_members)),
-    ].into();
+    ].into_iter().collect();
     let mut objects = streams::Stream::new(T_OBJ_POSITION, None);
     let mut mobs = streams::Stream::new(T_MOB_POSITION, None);
     let mut turfs = visual::TurfVisuals::default();
@@ -4920,4 +4922,86 @@ fn native_client_caps_caches_and_browser_subpass_skips_mirror_open() {
         pass_before + 1,
         "native subpass must open Mirror"
     );
+}
+
+#[test]
+fn cached_visual_scene_and_images_track_child_mutations_overrides_and_openspace() {
+    let (_root, mut vm) = room_from(
+        r#"/world
+    maxx = 8
+    maxy = 8
+    maxz = 2
+/turf
+    icon = 'equipment.dmi'
+    icon_state = "floor"
+/obj/light
+    icon = 'equipment.dmi'
+    icon_state = "body"
+/obj/prop
+    icon = 'equipment.dmi'
+    icon_state = "body"
+/mob/player
+    icon = 'equipment.dmi'
+    icon_state = "body"
+/mob/player/Login()
+    ..()
+    loc = locate(4, 4, 1)
+"#,
+    );
+    let (client, rx) = connect(&mut vm, "viewer");
+    let turf = *vm.grid.get(&(4, 4, 1)).unwrap();
+    let lower_turf = *vm.grid.get(&(4, 4, 2)).unwrap();
+    let lower_adj = *vm.grid.get(&(5, 4, 2)).unwrap();
+
+    // Nullspace lighting object attached to turf.vis_contents + referenced lower turf.
+    let light = create(&mut vm, "/obj/light");
+    let lower_prop = create(&mut vm, "/obj/prop");
+    vm.relocate(lower_prop, Some(lower_turf));
+    vm.vis_link_at(turf, &Value::Ref(light), None);
+    vm.vis_link_at(turf, &Value::Ref(lower_turf), None);
+
+    // Private image attached to turf (using available equipment.dmi so all_settled == true).
+    let img = create(&mut vm, "/image");
+    vm.set_var(&Value::Ref(img), "icon", Value::Resource("equipment.dmi".into())).unwrap();
+    vm.set_var(&Value::Ref(img), "icon_state", Value::str("body")).unwrap();
+    vm.set_var(&Value::Ref(img), "loc", Value::Ref(turf)).unwrap();
+    vm.set_var(&Value::Ref(client), "images", Value::list(vec![Value::Ref(img)])).unwrap();
+
+    // Initial view populates VisualCache and ImagesCache (cross-checked by view.audit).
+    let initial = view(&mut vm, client, &rx);
+    assert!(!initial.is_empty());
+    {
+        let nv = vm.clients[&client].native.as_ref().unwrap();
+        assert!(nv.visual_cache.membership_valid);
+        assert!(nv.images_cache.bindings_valid);
+        assert!(nv.images_cache.all_settled);
+    }
+
+    // Idle ticks hit both caches and emit 0 frames (still cross-checked by view.audit).
+    assert!(view(&mut vm, client, &rx).is_empty());
+    assert!(view(&mut vm, client, &rx).is_empty());
+
+    // Mutate only the off-map vis_contents child's color without mutating vis_contents list.
+    vm.set_var(&Value::Ref(light), "color", Value::str("#ff0000")).unwrap();
+    let color_frames = view(&mut vm, client, &rx);
+    assert!(!color_frames.is_empty(), "off-map vis_contents child mutation must emit updates");
+    assert!(view(&mut vm, client, &rx).is_empty());
+
+    // Toggle image.override on a cached private image -> must invalidate ImagesCache & re-emit.
+    vm.set_var(&Value::Ref(img), "override", Value::Num(1.0)).unwrap();
+    let ovr_frames = view(&mut vm, client, &rx);
+    assert!(!ovr_frames.is_empty(), "image.override mutation must invalidate ImagesCache");
+    assert!(view(&mut vm, client, &rx).is_empty());
+
+    // Move an atom off a referenced lower turf -> must invalidate VisualCache referenced_turfs.
+    vm.relocate(lower_prop, Some(lower_adj));
+    let moved_lower = view(&mut vm, client, &rx);
+    assert!(!moved_lower.is_empty(), "standing atom leaving referenced_turf must update view");
+    assert!(view(&mut vm, client, &rx).is_empty());
+
+    // Detach vis_contents child -> vis_contents_rev invalidates VisualCache cleanly.
+    assert!(vm.vis_unlink(turf, light));
+    let unlinked = view(&mut vm, client, &rx);
+    assert!(!unlinked.is_empty());
+    assert!(view(&mut vm, client, &rx).is_empty());
 }

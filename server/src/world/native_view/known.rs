@@ -26,7 +26,7 @@ pub(super) struct Extra {
 pub(super) struct Atom {
     tiles: u16,
     noted: u32,
-    stamp: u64,
+    pub(super) stamp: u64,
     /// Drawn where it stands. Otherwise it is only there as an extra.
     pub on_map: bool,
     pub look: Option<Rc<Look>>,
@@ -77,6 +77,8 @@ pub(super) struct Known {
     extras: HashMap<ObjId, Extra>,
     /// Atoms standing in sight with something in their vis_contents.
     owners: HashSet<ObjId>,
+    owners_rev: u64,
+    on_map_rev: u64,
     pub animated: HashSet<ObjId>,
     /// Icons the client could not get yet.
     pub unsettled: HashSet<ObjId>,
@@ -129,6 +131,16 @@ impl Known {
 
     pub(super) fn owners(&self) -> impl Iterator<Item = ObjId> + '_ {
         self.owners.iter().copied()
+    }
+
+    #[inline]
+    pub(super) fn owners_rev(&self) -> u64 {
+        self.owners_rev
+    }
+
+    #[inline]
+    pub(super) fn on_map_rev(&self) -> u64 {
+        self.on_map_rev
     }
 
     pub(super) fn extra(&self, id: ObjId) -> Option<&Extra> {
@@ -185,7 +197,14 @@ impl Known {
     pub(super) fn remove(&mut self, id: ObjId) {
         let Some(atom) = self.atoms.get_mut(&id) else { return };
         if atom.tiles == 0 {
-            self.atoms.remove(&id);
+            if let Some(removed) = self.atoms.remove(&id) {
+                if removed.on_map {
+                    self.on_map_rev = self.on_map_rev.wrapping_add(1);
+                }
+                if self.owners.remove(&id) {
+                    self.owners_rev = self.owners_rev.wrapping_add(1);
+                }
+            }
         } else {
             (atom.look, atom.placed, atom.next) = (None, None, None);
         }
@@ -325,11 +344,18 @@ impl Known {
             let record = mirror.record(vm, id).filter(|_| atom.tiles != 0);
             let seen = record.is_some_and(|r| r.invisibility <= 0. || r.invisibility <= sight);
             // The camera hangs on the player's own mob, so the client gets it however hidden it is.
-            atom.on_map = record.is_some_and(|r| {
+            let new_on_map = record.is_some_and(|r| {
                 id == mob || r.shades() || (seen && (r.matters() || hosts.contains(&id)))
             });
+            if atom.on_map != new_on_map {
+                atom.on_map = new_on_map;
+                self.on_map_rev = self.on_map_rev.wrapping_add(1);
+            }
             let owns = atom.on_map && (seen || id == mob) && record.is_some_and(|r| r.has_visuals);
-            if owns { self.owners.insert(id); } else { self.owners.remove(&id); }
+            let owner_changed = if owns { self.owners.insert(id) } else { self.owners.remove(&id) };
+            if owner_changed {
+                self.owners_rev = self.owners_rev.wrapping_add(1);
+            }
         }
     }
 

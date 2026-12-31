@@ -1,9 +1,10 @@
 //! Stock 516 visual references are independent atoms, including nullspace
 //! movables and turfs beyond the regular grid window.
 use super::*;
-use std::collections::{BTreeMap, BTreeSet};
+use crate::fast::HashSet;
 
 pub(super) type Member = (u8, u32);
+pub(super) type MemberList = smallvec::SmallVec<[Member; 2]>;
 
 pub(super) fn turf_reference(vm: &Vm, (x, y, z): (i32, i32, i32)) -> Option<u32> {
     if x < 1 || y < 1 || z < 1 || x > vm.maxx || y > vm.maxy {
@@ -13,17 +14,18 @@ pub(super) fn turf_reference(vm: &Vm, (x, y, z): (i32, i32, i32)) -> Option<u32>
     u32::try_from(layer.checked_mul(i64::from(vm.maxx))? + i64::from(x - 1)).ok()
 }
 
-fn contents(vm: &Vm, id: ObjId) -> Option<ListRef> {
-    vm.vis_contents_lists.get(&id).cloned().or_else(|| {
+#[inline]
+fn contents_ref(vm: &Vm, id: ObjId) -> Option<&ListRef> {
+    vm.vis_contents_lists.get(&id).or_else(|| {
         match vm.obj(id)?.vars.get_sym(sym::VIS_CONTENTS)? {
-            Value::List(l) => Some(l.clone()),
+            Value::List(l) => Some(l),
             _ => None,
         }
     })
 }
 
 pub(super) fn has_contents(vm: &Vm, id: ObjId) -> bool {
-    contents(vm, id).is_some_and(|l| !l.borrow().items.is_empty())
+    contents_ref(vm, id).is_some_and(|l| !l.borrow().items.is_empty())
 }
 
 pub(super) fn serialize(vm: &mut Vm, id: ObjId) -> Option<Rc<str>> {
@@ -67,33 +69,55 @@ pub(super) fn serialize(vm: &mut Vm, id: ObjId) -> Option<Rc<str>> {
     Some(Rc::from(app.to_string()))
 }
 
-pub(super) fn children(vm: &Vm, id: ObjId) -> Vec<(ObjId, Member)> {
-    let Some(l) = contents(vm, id) else {
-        return Vec::new();
+fn fill_children(vm: &Vm, id: ObjId, out: &mut Vec<(ObjId, Member)>) {
+    out.clear();
+    let Some(l) = contents_ref(vm, id) else {
+        return;
     };
     let list = l.borrow();
-    list.items
-        .iter()
-        .filter_map(|v| {
-            let id = v.as_ref()?;
-            let obj = vm.obj(id)?;
-            let member = match obj.kind {
-                Kind::Turf => (1, turf_reference(vm, obj.xyz)?),
-                Kind::Mob => (3, id.0),
-                kind if kind.is_movable() => (2, id.0),
-                _ => return None,
-            };
-            Some((id, member))
-        })
-        .take(usize::from(u16::MAX) + 1)
-        .collect()
+    let limit = usize::from(u16::MAX) + 1;
+    for v in &list.items {
+        let Some(child_id) = v.as_ref() else { continue };
+        let Some(obj) = vm.obj(child_id) else { continue };
+        let member = match obj.kind {
+            Kind::Turf => match turf_reference(vm, obj.xyz) {
+                Some(r) => (1, r),
+                None => continue,
+            },
+            Kind::Mob => (3, child_id.0),
+            kind if kind.is_movable() => (2, child_id.0),
+            _ => continue,
+        };
+        out.push((child_id, member));
+        if out.len() == limit {
+            break;
+        }
+    }
+}
+
+pub(super) fn children(vm: &Vm, id: ObjId) -> Vec<(ObjId, Member)> {
+    let mut out = Vec::new();
+    fill_children(vm, id, &mut out);
+    out
 }
 
 #[derive(Default)]
 pub(super) struct Scene {
-    pub children: BTreeMap<ObjId, Vec<Member>>,
+    pub children: HashMap<ObjId, MemberList>,
     pub truncated: bool,
-    referenced_turfs: BTreeSet<ObjId>,
+    referenced_turfs: HashSet<ObjId>,
+}
+
+impl Scene {
+    #[inline]
+    pub(super) fn has_owner(&self, id: ObjId) -> bool {
+        self.children.contains_key(&id) || self.referenced_turfs.contains(&id)
+    }
+
+    #[inline]
+    pub(super) fn referenced_turfs(&self) -> &HashSet<ObjId> {
+        &self.referenced_turfs
+    }
 }
 
 /// Follows vis_contents from everything shown and adds what stands nowhere in sight to `extras`.
@@ -104,26 +128,36 @@ pub(super) fn collect(
     known: &known::Known,
     extras: &mut HashMap<ObjId, known::Extra>,
 ) -> Scene {
-    let mut scene = Scene::default();
     let mut owners: Vec<_> = known.owners()
         .chain(extras.keys().copied().filter(|&id| !known.on_map(id) && mirror.known(id).is_some_and(|r| r.has_visuals)))
         .chain(images.iter().map(|image| image.id).filter(|&id| has_contents(vm, id)))
         .collect();
+    let mut scene = Scene {
+        children: HashMap::with_capacity_and_hasher(owners.len(), Default::default()),
+        truncated: false,
+        referenced_turfs: HashSet::default(),
+    };
+    let mut children_buf: Vec<(ObjId, Member)> = Vec::new();
+    let mut add_buf: Vec<(ObjId, bool)> = Vec::new();
     while let Some(owner) = owners.pop() {
         if scene.children.contains_key(&owner) { continue; }
-        let mut children = children(vm, owner);
-        if children.len() > usize::from(u16::MAX) {
-            children.truncate(usize::from(u16::MAX));
+        fill_children(vm, owner, &mut children_buf);
+        if children_buf.len() > usize::from(u16::MAX) {
+            children_buf.truncate(usize::from(u16::MAX));
             scene.truncated = true;
         }
-        if children.is_empty() { continue; }
-        scene.children.insert(owner, children.iter().map(|&(_, m)| m).collect());
-        let mut add = Vec::new();
-        for (id, (kind, _)) in children {
-            add.push((id, false));
-            if kind == 1 && scene.referenced_turfs.insert(id) { add.extend(standing_on(vm, id).map(|child| (child, true))); }
+        if children_buf.is_empty() { continue; }
+        let mut members = MemberList::with_capacity(children_buf.len());
+        add_buf.clear();
+        for &(id, member) in &children_buf {
+            members.push(member);
+            add_buf.push((id, false));
+            if member.0 == 1 && scene.referenced_turfs.insert(id) {
+                add_buf.extend(standing_on(vm, id).map(|child| (child, true)));
+            }
         }
-        for (id, on_turf) in add {
+        scene.children.insert(owner, members);
+        for &(id, on_turf) in &add_buf {
             if known.on_map(id) { continue; }
             let known_extra = extras.get(&id).map(|extra| extra.screen_loc.is_some());
             if known_extra == Some(true) || (known_extra.is_some() && !on_turf) { continue; }
@@ -171,20 +205,22 @@ pub(super) fn write_members(body: &mut Vec<u8>, members: &[Member]) {
     }
 }
 
-#[derive(PartialEq, Eq, PartialOrd, Ord, Clone, Copy)]
+#[derive(PartialEq, Eq, PartialOrd, Ord, Hash, Clone, Copy)]
 pub(super) enum Owner {
     Turf([u16; 3]),
     Entity(u8, u32, u16),
 }
 
-pub(super) type Membership = BTreeMap<Owner, (u32, Vec<Member>)>;
+pub(super) type Membership = HashMap<Owner, (u32, MemberList)>;
 
 impl Scene {
     pub(super) fn membership(&self, vm: &Vm, known: &known::Known, wire: &mut wire_ids::WireIds) -> Membership {
+        let cap = self.children.len() + self.referenced_turfs.len();
+        let mut out = HashMap::with_capacity_and_hasher(cap, Default::default());
         let owners = self.children.keys().chain(self.referenced_turfs.iter().filter(|id| !self.children.contains_key(id)));
-        owners.filter_map(|&id| {
-            let look = known.get(id)?.look.as_ref()?;
-            let obj = vm.obj(id)?;
+        for &id in owners {
+            let Some(look) = known.get(id).and_then(|atom| atom.look.as_ref()) else { continue };
+            let Some(obj) = vm.obj(id) else { continue };
             let (owner, app) = if obj.kind == Kind::Turf {
                 let (x, y, z) = obj.xyz;
                 (Owner::Turf([x, y, z].map(|n| word(n - 1))), look.appearance)
@@ -192,9 +228,22 @@ impl Scene {
                 let entity = wire.wire(id);
                 (Owner::Entity(if obj.kind == Kind::Mob { 3 } else { 2 }, entity, wire.serial(entity)), 0)
             };
-            Some((owner, (app, self.children.get(&id).map_or_else(Vec::new, |m| wire_members(m, wire)))))
-        }).collect()
+            let members = self.children.get(&id).map_or_else(MemberList::new, |m| wire_members_list(m, wire));
+            out.insert(owner, (app, members));
+        }
+        out
     }
+}
+
+pub(super) fn wire_members_list(members: &[Member], wire: &mut wire_ids::WireIds) -> MemberList {
+    let mut out = MemberList::with_capacity(members.len());
+    for &(kind, reference) in members {
+        out.push(match kind {
+            2 | 3 => (kind, wire.wire(ObjId(reference))),
+            _ => (kind, reference),
+        });
+    }
+    out
 }
 
 pub(super) fn wire_members(members: &[Member], wire: &mut wire_ids::WireIds) -> Vec<Member> {
@@ -239,13 +288,28 @@ pub(super) fn update(
     old: &Membership, current: &Membership, placed: impl Fn(u32) -> bool, objects: &mut streams::Stream, mobs: &mut streams::Stream,
     turfs: &mut TurfVisuals,
 ) {
-    for (&owner, entry) in current
-        .iter()
-        .filter(|(k, v)| old.get(k) != Some(*v))
-        .chain(old.iter().filter(|(k, _)| !current.contains_key(k)))
-    {
-        let removed = !current.contains_key(&owner);
-        let members = if removed { &[][..] } else { &entry.1 };
+    let mut diff: Vec<(Owner, Option<&(u32, MemberList)>)> = Vec::new();
+    for (&owner, entry) in current {
+        if old.get(&owner) != Some(entry) {
+            diff.push((owner, Some(entry)));
+        }
+    }
+    for &owner in old.keys() {
+        if !current.contains_key(&owner) {
+            diff.push((owner, None));
+        }
+    }
+    if diff.is_empty() {
+        return;
+    }
+    if diff.len() > 1 {
+        diff.sort_unstable_by_key(|&(owner, entry)| (entry.is_none(), owner));
+    }
+    for (owner, entry) in diff {
+        let members: &[Member] = match entry {
+            Some((_, members)) => members.as_slice(),
+            None => &[],
+        };
         match owner {
             Owner::Turf(pos) => {
                 turfs.reserve(13 + members.len() * 5);
@@ -255,7 +319,10 @@ pub(super) fn update(
                 for v in pos {
                     push_u16(body, v);
                 }
-                push_u32(body, if removed { 0xffff } else { entry.0 });
+                push_u32(body, match entry {
+                    Some((app, _)) => *app,
+                    None => 0xffff,
+                });
                 write_members(body, members);
             }
             Owner::Entity(_, id, _) if !placed(id) => {}

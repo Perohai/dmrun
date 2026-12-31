@@ -57,7 +57,10 @@ fn build_params(message: &Value, default_button: bool) -> Option<String> {
             params.push_str("=1");
         }
     }
-    if let Some(loc) = message["sl"].as_str() {
+    if let Some(loc) = message["sl"]
+        .as_str()
+        .or_else(|| message["screen_loc"].as_str())
+    {
         if loc.is_empty()
             || loc.len() > 64
             || !loc

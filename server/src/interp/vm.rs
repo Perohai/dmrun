@@ -60,6 +60,7 @@ impl Vm {
             world_by_kind: Default::default(),
             contents_lists: HashMap::default(),
             vis_contents_lists: HashMap::default(),
+            vis_contents_rev: 0,
             vis_locs_lists: HashMap::default(),
             vis_image_holders: HashMap::default(),
             gc_pending: Vec::new(),

@@ -27,6 +27,14 @@ pub(crate) struct Mirror {
     pass: u32,
     clock: u32,
     swept: u64,
+    /// Monotonically incremented whenever any cached `Record` becomes stale or is evicted.
+    pub(super) stale_rev: u64,
+    /// Monotonically incremented whenever `sweep()` runs and may evict idle records.
+    pub(super) sweep_rev: u64,
+    /// Pass number of the latest global invalidation (`doubt_everything` / `sweep`).
+    pub(super) global_invalidation_pass: u32,
+    /// Atoms whose cached `Record` became stale during the current `open()` pass.
+    pub(super) pass_dirty_ids: Vec<ObjId>,
     levels: Vec<Level>,
     records: ObjTable<Record>,
     /// Atoms whose watches are `Watch::Polled` or `Watch::Unknown`, checked
@@ -129,6 +137,7 @@ impl Mirror {
         self.icon_size = vm.world_icon_size();
         self.open = true;
         self.pass = self.pass.wrapping_add(1).max(1);
+        self.pass_dirty_ids.clear();
         self.tracks.get_mut().clear();
         for id in changed.ids { self.forget(vm, id); }
         for id in changed.tiles { self.touch(vm, id); }
@@ -143,6 +152,11 @@ impl Mirror {
 
     pub(super) fn is_open(&self) -> bool {
         self.open
+    }
+
+    #[inline]
+    pub(super) fn pass(&self) -> u32 {
+        self.pass
     }
 
     /// Ensure level `z` is sized to the current world dimensions and return `(level_index, width)`.
@@ -199,10 +213,16 @@ impl Mirror {
             record.polled_slot = NO_POLL;
         });
         for level in &mut self.levels { level.versions.fill(0); }
+        self.global_invalidation_pass = self.pass;
+        self.stale_rev = self.stale_rev.wrapping_add(1);
     }
 
     fn forget(&mut self, vm: &Vm, id: ObjId) {
-        if let Some(record) = self.records.get_mut(id) { record.fresh = false; }
+        if let Some(record) = self.records.get_mut(id) {
+            record.fresh = false;
+            self.pass_dirty_ids.push(id);
+            self.stale_rev = self.stale_rev.wrapping_add(1);
+        }
         self.unpoll(id);
         self.touch(vm, id);
     }
@@ -228,6 +248,8 @@ impl Mirror {
             let id = self.polled_atoms[i];
             let keep = if vm.obj(id).is_none() {
                 self.records.remove(id);
+                self.pass_dirty_ids.push(id);
+                self.stale_rev = self.stale_rev.wrapping_add(1);
                 false
             } else if let Some(record) = self.records.get_mut(id) {
                 if !record.fresh {
@@ -239,6 +261,8 @@ impl Mirror {
                 } else {
                     record.fresh = false;
                     record.polled_slot = NO_POLL;
+                    self.pass_dirty_ids.push(id);
+                    self.stale_rev = self.stale_rev.wrapping_add(1);
                     self.touch(vm, id);
                     false
                 }
@@ -287,6 +311,9 @@ impl Mirror {
         let now = vm.tick_count;
         if now.saturating_sub(self.swept) < IDLE_TICKS { return; }
         self.swept = now;
+        self.sweep_rev = self.sweep_rev.wrapping_add(1);
+        self.stale_rev = self.stale_rev.wrapping_add(1);
+        self.global_invalidation_pass = self.pass;
         let recent = |used: u64| now.saturating_sub(used) < IDLE_TICKS;
         for level in &mut self.levels {
             for (version, tile) in level.versions.iter_mut().zip(&mut level.tiles) {

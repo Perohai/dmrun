@@ -2575,6 +2575,7 @@ fn restore_heap_into_vm(
         vm.contents_lists.insert(ObjId(owner), restorer.list(lid)?);
     }
     vm.vis_contents_lists.clear();
+    vm.vis_contents_rev = vm.vis_contents_rev.wrapping_add(1);
     for &(owner, lid) in &heap.vis_contents_lists {
         vm.vis_contents_lists.insert(ObjId(owner), restorer.list(lid)?);
     }

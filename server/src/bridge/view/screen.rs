@@ -156,27 +156,35 @@ impl MapView {
         if let Some(pick) = snapshot.visual_picks.entries.get(&id) {
             let [x, y] = match pick.location {
                 Some(location) => location,
-                None => self.screen_coordinates(snapshot, screen_loc)?,
+                None => match screen_loc {
+                    Some(sl) => self.screen_coordinates(snapshot, sl)?,
+                    None => self.fallback_screen_coordinates(snapshot, None)?,
+                },
             };
             return Some(Target { kind: pick.kind, reference: pick.reference, x, y });
         }
         let row = snapshot.screen.get(&id)?;
         let member = self.screen.entries.iter().find(|m| m.browser_id() == id)?;
-        if row[3]["m"] == 0 || self.screen_binding(member)?.1.mouse == 0 {
+        let (_, app) = self.screen_binding(member)?;
+        if row[3]["m"] == 0 || app.mouse == 0 {
             return None;
         }
-        let [x, y] = self.screen_coordinates(snapshot, screen_loc)?;
+        let [x, y] = match screen_loc {
+            Some(sl) => self.screen_coordinates(snapshot, sl)?,
+            None => self.fallback_screen_coordinates(snapshot, Some(&app.screen_loc))?,
+        };
         Some(Target { kind: member.kind, reference: member.reference, x, y })
     }
 
-    fn screen_coordinates(&self, snapshot: &Snapshot, screen_loc: Option<&str>) -> Option<[u16; 2]> {
-        let (col, line) = screen_loc?.split_once(',')?;
+    fn screen_coordinates(&self, snapshot: &Snapshot, screen_loc: &str) -> Option<[u16; 2]> {
+        let (col, line) = screen_loc.split_once(',')?;
         let geo = self.geometry?;
         let icon_size = self.icon_size();
         let world_coord = |axis: usize, part: &str| {
-            let (tile, pixel) = part.split_once(':')?;
-            let tile = tile.parse::<u16>().ok()?;
-            let pixel = pixel.parse::<u16>().ok()?;
+            let (tile, pixel) = match part.split_once(':') {
+                Some((t, p)) => (t.parse::<u16>().ok()?, p.parse::<u16>().ok()?),
+                None => (part.parse::<u16>().ok()?, 1),
+            };
             let radius = snapshot.radius[axis];
             if !(1..=2 * radius + 1).contains(&tile) || !(1..=icon_size[axis]).contains(&pixel) {
                 return None;
@@ -189,6 +197,29 @@ impl MapView {
             Some(coord.clamp(1, max) as u16)
         };
         Some([world_coord(0, col)?, world_coord(1, line)?])
+    }
+
+    /// Fallback 1-based turf location for HUD clicks that omit an explicit `"sl"`
+    /// field: derive from the HUD atom's numeric `screen_loc` (e.g. `"1,1"`) when
+    /// possible, otherwise use the camera's own tile clamped to world bounds.
+    fn fallback_screen_coordinates(
+        &self,
+        snapshot: &Snapshot,
+        app_screen_loc: Option<&str>,
+    ) -> Option<[u16; 2]> {
+        if let Some(sl) = app_screen_loc {
+            if let Some(coords) = self.screen_coordinates(snapshot, sl.trim()) {
+                return Some(coords);
+            }
+        }
+        let max = self.geometry.map(|g| g.world).unwrap_or([u16::MAX, u16::MAX]);
+        if max[0] == 0 || max[1] == 0 {
+            return None;
+        }
+        Some([
+            (i32::from(snapshot.camera[0]) + 1).clamp(1, i32::from(max[0])) as u16,
+            (i32::from(snapshot.camera[1]) + 1).clamp(1, i32::from(max[1])) as u16,
+        ])
     }
 }
 

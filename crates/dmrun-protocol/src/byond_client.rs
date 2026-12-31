@@ -524,6 +524,14 @@ struct SocketBuf {
     filled: usize,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FillStatus {
+    Read(usize),
+    WouldBlock,
+    Eof,
+    Full,
+}
+
 impl SocketBuf {
     fn new(stream: TcpStream, capacity: usize) -> Self {
         Self {
@@ -556,10 +564,10 @@ impl SocketBuf {
 
     /// Pull any bytes already queued in the kernel socket buffer without blocking
     /// and without mutating `O_NONBLOCK` on the shared file descriptor.
-    fn try_fill_nonblocking(&mut self) {
+    fn try_fill_nonblocking(&mut self) -> FillStatus {
         self.compact();
         if self.filled >= self.buf.len() {
-            return;
+            return FillStatus::Full;
         }
         #[cfg(any(
             target_os = "linux",
@@ -600,7 +608,98 @@ impl SocketBuf {
             };
             if n > 0 {
                 self.filled += n as usize;
+                FillStatus::Read(n as usize)
+            } else if n == 0 {
+                FillStatus::Eof
+            } else {
+                FillStatus::WouldBlock
             }
+        }
+        #[cfg(not(any(
+            target_os = "linux",
+            target_os = "android",
+            target_os = "macos",
+            target_os = "freebsd",
+            target_os = "netbsd",
+            target_os = "openbsd"
+        )))]
+        {
+            FillStatus::WouldBlock
+        }
+    }
+
+    /// Wait up to `timeout` for the socket to become readable without mutating
+    /// socket timeout or non-blocking flags shared with `NativeWriter`.
+    fn poll_readable(&self, timeout: Duration) -> bool {
+        #[cfg(any(
+            target_os = "linux",
+            target_os = "android",
+            target_os = "macos",
+            target_os = "freebsd",
+            target_os = "netbsd",
+            target_os = "openbsd"
+        ))]
+        {
+            use std::ffi::{c_int, c_short};
+            use std::os::unix::io::AsRawFd;
+
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            type Nfds = std::ffi::c_ulong;
+            #[cfg(any(
+                target_os = "macos",
+                target_os = "freebsd",
+                target_os = "netbsd",
+                target_os = "openbsd"
+            ))]
+            type Nfds = std::ffi::c_uint;
+
+            #[repr(C)]
+            struct PollFd {
+                fd: c_int,
+                events: c_short,
+                revents: c_short,
+            }
+
+            const POLLIN: c_short = 0x0001;
+
+            extern "C" {
+                fn poll(fds: *mut PollFd, nfds: Nfds, timeout: c_int) -> c_int;
+            }
+
+            let timeout_ms = if timeout.is_zero() {
+                0
+            } else {
+                let ms = timeout.as_millis().min(i32::MAX as u128) as c_int;
+                ms.max(1)
+            };
+            let mut pfd = PollFd {
+                fd: self.stream.as_raw_fd(),
+                events: POLLIN,
+                revents: 0,
+            };
+            loop {
+                // SAFETY: `pfd` is a valid stack-allocated `PollFd` with `nfds = 1`.
+                let rc = unsafe { poll(&mut pfd, 1, timeout_ms) };
+                if rc < 0 {
+                    if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    return false;
+                }
+                return rc > 0;
+            }
+        }
+        #[cfg(not(any(
+            target_os = "linux",
+            target_os = "android",
+            target_os = "macos",
+            target_os = "freebsd",
+            target_os = "netbsd",
+            target_os = "openbsd"
+        )))]
+        {
+            let _ = timeout;
+            false
         }
     }
 }
@@ -671,8 +770,48 @@ impl NativeReader {
         if let Some(kind) = buffered_kind(self.stream.buffer()) {
             return Some(kind);
         }
-        self.stream.try_fill_nonblocking();
+        let _ = self.stream.try_fill_nonblocking();
         buffered_kind(self.stream.buffer())
+    }
+
+    /// Wait up to `timeout` for a complete next frame to arrive on the socket
+    /// without mutating socket timeouts or blocking flags. Returns `None` on
+    /// timeout, EOF, or when the read buffer is already full.
+    pub fn wait_next_available_kind(&mut self, timeout: Duration) -> Option<u16> {
+        if let Some(kind) = buffered_kind(self.stream.buffer()) {
+            return Some(kind);
+        }
+        match self.stream.try_fill_nonblocking() {
+            FillStatus::Read(_) => {
+                if let Some(kind) = buffered_kind(self.stream.buffer()) {
+                    return Some(kind);
+                }
+            }
+            FillStatus::Eof | FillStatus::Full => return None,
+            FillStatus::WouldBlock => {}
+        }
+        if timeout.is_zero() {
+            return None;
+        }
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                return None;
+            }
+            if !self.stream.poll_readable(remaining) {
+                return None;
+            }
+            match self.stream.try_fill_nonblocking() {
+                FillStatus::Read(_) => {
+                    if let Some(kind) = buffered_kind(self.stream.buffer()) {
+                        return Some(kind);
+                    }
+                }
+                FillStatus::Eof | FillStatus::Full => return None,
+                FillStatus::WouldBlock => {}
+            }
+        }
     }
 }
 
@@ -1240,6 +1379,55 @@ mod tests {
         assert_eq!(reader.next_available_kind(), None);
         drop(reader);
         server.join().unwrap();
+    }
+
+    #[test]
+    fn wait_next_available_kind_coalesces_delayed_frame_and_exits_fast_on_eof() {
+        use std::net::TcpListener;
+        use std::thread;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let key = 0x55aa_1234u32;
+
+        let server = thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let _ = sock.set_nodelay(true);
+            let f1 = encode_plain_frame(0x0026, &runsub_encrypt(&[1, 2, 3, 4], key)).unwrap();
+            let f2 = encode_plain_frame(0x0007, &runsub_encrypt(&[5, 6, 7, 8], key)).unwrap();
+            sock.write_all(&f1).unwrap();
+            sock.flush().unwrap();
+            // Simulate a brief inter-packet gap between 0x0026 and 0x0007.
+            thread::sleep(Duration::from_millis(5));
+            sock.write_all(&f2).unwrap();
+            sock.flush().unwrap();
+            // Pause longer than the reader's short timeout, then close for EOF test.
+            thread::sleep(Duration::from_millis(30));
+            drop(sock);
+        });
+
+        let stream = TcpStream::connect(addr).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut reader = NativeReader {
+            stream: SocketBuf::new(stream, NATIVE_READ_BUF_CAPACITY),
+            key,
+        };
+
+        let first = reader.recv().unwrap();
+        assert_eq!(first.kind, 0x0026);
+        assert_eq!(reader.next_available_kind(), None);
+        assert_eq!(reader.wait_next_available_kind(Duration::from_millis(80)), Some(0x0007));
+        let second = reader.recv().unwrap();
+        assert_eq!(second.kind, 0x0007);
+
+        // No more frames within 2ms -> times out cleanly.
+        assert_eq!(reader.wait_next_available_kind(Duration::from_millis(2)), None);
+        server.join().unwrap();
+
+        // After EOF, wait_next_available_kind returns None immediately without waiting 200ms.
+        let t0 = std::time::Instant::now();
+        assert_eq!(reader.wait_next_available_kind(Duration::from_millis(200)), None);
+        assert!(t0.elapsed() < Duration::from_millis(100));
     }
 
     #[test]

@@ -110,7 +110,11 @@ pub struct NativeView {
     /// Worked out when an input asks for it after a view.
     reach: std::cell::OnceCell<Rc<crate::fast::HashSet<ObjId>>>,
     screen: Vec<hud::Member>,
+    screen_valid: bool,
+    screen_sig: u64,
+    screen_wire_rev: u64,
     images: images::Membership,
+    images_cache: images::ImagesCache,
     reported: u32,
     pub(super) verbs: Vec<NativeVerb>,
     verb_ids: HashMap<NativeVerb, u16>,
@@ -129,6 +133,7 @@ pub struct NativeView {
     pub(crate) last_native_stat: Vec<u8>,
     sent_anims: animation::Sent,
     visual: visual::Membership,
+    visual_cache: VisualCache,
     particles: particles::Attachments,
     wire: wire_ids::WireIds,
     waited: u8,
@@ -253,6 +258,8 @@ struct AppearanceTable {
     /// Superseded `(id, body)` entries kept until `finish_view` frees them after
     /// DreamSeeker finishes processing the current view's removals and updates.
     superseded: Vec<(u32, Rc<[u8]>)>,
+    /// True when `retire()` ran during the current view so `finish()` sweeps even if `frames` is empty.
+    retired_this_view: bool,
     used: Vec<bool>,
     recording: Option<smallvec::SmallVec<[u32; 2]>>,
     free: Vec<u32>,
@@ -294,6 +301,7 @@ impl AppearanceTable {
         };
         self.entries.remove(&key);
         self.superseded.push((id, key));
+        self.retired_this_view = true;
     }
 
     fn sweep_live(&mut self, live_ids: impl Iterator<Item = u32>) {
@@ -1893,10 +1901,12 @@ impl Vm {
         if view.refresh_own_verbs(self, mob, client, &mut frames) { view.known.note(mob); }
         view.known.follow(self, mirror, &scope, &window, mob);
         laps.mark("map");
-        let (images, omitted) = images::collect(self, client, mirror);
-        let mut unsupported = omitted;
-        if !images.is_empty() || !view.hosts.is_empty() {
-            let hosts: crate::fast::HashSet<_> = images.iter().filter(|i| matches!(i.host_kind, 1 | 2)).map(|i| ObjId(i.host)).collect();
+        let mut images_cache = std::mem::take(&mut view.images_cache);
+        let mut visual_cache = std::mem::take(&mut view.visual_cache);
+        let images_hit = images_cache.refresh(self, client, mirror);
+        let mut unsupported = images_cache.omitted;
+        if !images_hit && (!images_cache.images.is_empty() || !view.hosts.is_empty()) {
+            let hosts: crate::fast::HashSet<_> = images_cache.images.iter().filter(|i| matches!(i.host_kind, 1 | 2)).map(|i| ObjId(i.host)).collect();
             for &host in hosts.symmetric_difference(&view.hosts) {
                 if view.known.get(host).is_some() { view.known.note(host); }
             }
@@ -1904,13 +1914,132 @@ impl Vm {
         }
         view.known.settle(self, mirror, mob, sight, &view.hosts);
         laps.mark("atoms");
-        let mut extras = HashMap::default();
-        let (screen_order, omitted) = hud::collect(self, client, mirror, &mut extras);
+        let (screen_entries, omitted, screen_sig) = hud::collect_entries(self, client, mirror);
         unsupported |= omitted;
         laps.mark("hud");
-        let scene = visual::collect(self, &images, mirror, &view.known, &mut extras);
-        if scene.truncated { unsupported |= TRUNCATED_LAYERS; }
-        view.known.replace_extras(mirror, extras, &screen_order);
+        let image_owners_sig = if images_cache.images.is_empty() {
+            0
+        } else if images_hit && visual_cache.initialized && visual_cache.vis_contents_rev == self.vis_contents_rev {
+            visual_cache.image_owners_sig
+        } else {
+            let mut h = foldhash::fast::FixedState::default().build_hasher();
+            let mut count = 0usize;
+            for image in &images_cache.images {
+                if visual::has_contents(self, image.id) {
+                    image.id.hash(&mut h);
+                    count += 1;
+                }
+            }
+            count.hash(&mut h);
+            h.finish()
+        };
+        let mut visual_hit = visual_cache.initialized
+            && visual_cache.mirror_epoch == mirror.epoch
+            && visual_cache.mirror_sweep_rev == mirror.sweep_rev
+            && visual_cache.vis_contents_rev == self.vis_contents_rev
+            && visual_cache.obj_del_epoch == self.obj_del_epoch
+            && visual_cache.world_dims == (self.maxx, self.maxy)
+            && visual_cache.owners_rev == view.known.owners_rev()
+            && visual_cache.on_map_rev == view.known.on_map_rev()
+            && visual_cache.screen_sig == screen_sig
+            && visual_cache.image_owners_sig == image_owners_sig;
+        if visual_hit && !visual_cache.referenced_turfs.is_empty() {
+            visual_hit = visual_cache.referenced_turfs.iter().all(|(turf, expected)| {
+                let mut actual = visual::standing_on(self, *turf);
+                expected.iter().all(|&(id, coords)| {
+                    actual.next() == Some(id) && self.atom_var_coords(id) == coords
+                }) && actual.next().is_none()
+            });
+        }
+        let mut dirty_visual_extras: smallvec::SmallVec<[ObjId; 8]> = Default::default();
+        if visual_hit && visual_cache.mirror_stale_rev != mirror.stale_rev {
+            if visual_cache.mirror_pass.wrapping_add(1) == mirror.pass()
+                && mirror.global_invalidation_pass <= visual_cache.mirror_pass
+            {
+                for idx in 0..mirror.pass_dirty_ids.len() {
+                    let id = mirror.pass_dirty_ids[idx];
+                    if (visual_cache.scene.children.contains_key(&id) || view.known.extra(id).is_some())
+                        && !self.vis_contents_lists.contains_key(&id)
+                        && self.obj(id).is_some_and(|o| matches!(o.vars.get_sym(sym::VIS_CONTENTS), Some(Value::List(_))))
+                    {
+                        visual_hit = false;
+                        break;
+                    }
+                    if view.known.extra(id).is_some() {
+                        let had_children = visual_cache.scene.children.contains_key(&id);
+                        match mirror.record(self, id) {
+                            Some(record) if record.has_visuals == had_children => {
+                                if view.known.get(id).is_none_or(|atom| atom.stamp != record.stamp) {
+                                    dirty_visual_extras.push(id);
+                                }
+                            }
+                            _ => {
+                                visual_hit = false;
+                                break;
+                            }
+                        }
+                    }
+                }
+            } else {
+                visual_hit = false;
+            }
+        }
+        if visual_hit {
+            if visual_cache.scene.truncated { unsupported |= TRUNCATED_LAYERS; }
+            for &(id, ..) in &screen_entries {
+                if view.known.get(id).is_none_or(|atom| mirror.known(id).is_none_or(|r| r.stamp != atom.stamp)) {
+                    view.known.note(id);
+                }
+            }
+            if !dirty_visual_extras.is_empty() {
+                dirty_visual_extras.sort_unstable_by_key(|id| id.0);
+                dirty_visual_extras.dedup();
+                for id in dirty_visual_extras {
+                    view.known.note(id);
+                }
+            }
+            visual_cache.mirror_stale_rev = mirror.stale_rev;
+            visual_cache.mirror_pass = mirror.pass();
+        } else {
+            let mut extras = HashMap::with_capacity_and_hasher(
+                screen_entries.len() + visual_cache.scene.children.len(),
+                Default::default(),
+            );
+            let mut screen_order = Vec::with_capacity(screen_entries.len());
+            for (id, screen_loc, _) in &screen_entries {
+                extras.insert(*id, known::Extra { screen_loc: Some(screen_loc.clone()), at: (0, 0, 0) });
+                screen_order.push(*id);
+            }
+            let scene = visual::collect(self, &images_cache.images, mirror, &view.known, &mut extras);
+            if scene.truncated { unsupported |= TRUNCATED_LAYERS; }
+            view.known.replace_extras(mirror, extras, &screen_order);
+            let referenced_turfs = if scene.referenced_turfs().is_empty() {
+                Vec::new()
+            } else {
+                scene.referenced_turfs().iter().map(|&turf| {
+                    let standing = visual::standing_on(self, turf).map(|id| (id, self.atom_var_coords(id))).collect();
+                    (turf, standing)
+                }).collect()
+            };
+            visual_cache = VisualCache {
+                initialized: true,
+                scene,
+                mirror_epoch: mirror.epoch,
+                mirror_sweep_rev: mirror.sweep_rev,
+                mirror_stale_rev: mirror.stale_rev,
+                mirror_pass: mirror.pass(),
+                vis_contents_rev: self.vis_contents_rev,
+                obj_del_epoch: self.obj_del_epoch,
+                world_dims: (self.maxx, self.maxy),
+                owners_rev: view.known.owners_rev(),
+                on_map_rev: view.known.on_map_rev(),
+                screen_sig,
+                image_owners_sig,
+                referenced_turfs,
+                membership_valid: false,
+                membership_wire_rev: 0,
+            };
+        }
         laps.mark("visual");
         let changed = view.known.take_changed(mob);
         let mut areas = if changed.is_empty()
@@ -2024,11 +2153,22 @@ impl Vm {
             let verbs: &[u16] = own_lists.get(&id).or_else(|| view.type_verbs.get(&record.ty)).map_or(&[], |ids: &Rc<[u16]>| ids);
             area_entries.push((id, dresser.key(id, record, None, verbs)));
         }
-        let mut image_entries: smallvec::SmallVec<[(usize, ObjId, u64); 8]> = smallvec::SmallVec::with_capacity(images.len());
-        for (idx, image) in images.iter().enumerate() {
-            let Some(record) = mirror.known(image.id) else { continue };
-            let key = mirror::hash_of(("image", record.key, image.invisibility, image.image_override, image.explicit_dir));
-            image_entries.push((idx, image.id, key));
+        let has_any_anims = !self.ext.animations.is_empty() || !self.ext.chains.is_empty();
+        let images_bindings_skip = images_hit
+            && visual_hit
+            && !has_any_anims
+            && images_cache.bindings_valid
+            && images_cache.all_settled
+            && images_cache.bindings_wire_rev == view.wire.alloc_rev()
+            && images_cache.bindings_vis_rev == self.vis_contents_rev;
+        let mut image_entries: smallvec::SmallVec<[(usize, ObjId, u64); 8]> = smallvec::SmallVec::new();
+        if !images_bindings_skip {
+            image_entries.reserve(images_cache.images.len());
+            for (idx, image) in images_cache.images.iter().enumerate() {
+                let Some(record) = mirror.known(image.id) else { continue };
+                let key = mirror::hash_of(("image", record.key, image.invisibility, image.image_override, image.explicit_dir));
+                image_entries.push((idx, image.id, key));
+            }
         }
 
         // Release looks owned by the client, atoms, areas, or images leaving or changing
@@ -2094,7 +2234,7 @@ impl Vm {
                 }
             }
         }
-        if !view.held_images.is_empty() {
+        if !images_bindings_skip && !view.held_images.is_empty() {
             let image_key_map: Option<HashMap<ObjId, u64>> = (image_entries.len() > 16)
                 .then(|| image_entries.iter().map(|&(_, id, k)| (id, k)).collect());
             let mut drop_images: smallvec::SmallVec<[(ObjId, bool); 8]> = Default::default();
@@ -2235,7 +2375,6 @@ impl Vm {
             // At the next tick's time a one-tick animation would already be over.
             now: self.caches.view_time.unwrap_or(self.time),
         };
-        let has_any_anims = !self.ext.animations.is_empty() || !self.ext.chains.is_empty();
         if has_any_anims {
             if let Some(chains) = animation::chains(self, client) {
                 let source = mirror::hash_of((mirror.tracks(self, client), client_key, pixel.map(f32::to_bits)));
@@ -2293,56 +2432,76 @@ impl Vm {
         laps.mark("anim");
 
         let mut image_edits = Vec::new();
-        let mut animated_images: smallvec::SmallVec<[(usize, ObjId, u64); 4]> = Default::default();
-        let mut bindings = Vec::with_capacity(image_entries.len());
-        for &(idx, img_id, key) in &image_entries {
-            let image = &images[idx];
-            let Some(record) = mirror.known(img_id) else { continue };
-            let look = if let Some(kept) = view.held_images.get(&img_id) {
-                kept.clone()
-            } else {
-                let look = dresser.look(key, |encoder| {
+        if !images_bindings_skip {
+            let mut animated_images: smallvec::SmallVec<[(usize, ObjId, u64); 4]> = Default::default();
+            let mut bindings = Vec::with_capacity(image_entries.len());
+            let mut all_images_settled = true;
+            for &(idx, img_id, key) in &image_entries {
+                let image = &images_cache.images[idx];
+                let Some(record) = mirror.known(img_id) else { continue };
+                let look = if let Some(kept) = view.held_images.get(&img_id) {
+                    kept.clone()
+                } else {
+                    let look = dresser.look(key, |encoder| {
+                        let mut app = parse_appearance_with_defaults(record.json(), true, self.world_icon_size());
+                        set_filter_numbers(&mut app, &self.filter_numbers(img_id));
+                        app.invisibility = image.invisibility;
+                        app.image_override = image.image_override;
+                        app.explicit_layer_dir = image.explicit_dir;
+                        encoder.appearance(&app, "", 4, &[])
+                    });
+                    view.held_images.insert(img_id, look.clone());
+                    look
+                };
+                if look.unsupported & OMIT_RESOURCES != 0 {
+                    all_images_settled = false;
+                }
+                if has_any_anims && animation::chains(self, img_id).is_some() {
+                    animated_images.push((idx, img_id, key));
+                }
+                let host = match image.host_kind {
+                    1 | 2 => view.wire.wire(ObjId(image.host)),
+                    _ => image.host,
+                };
+                let members = visual_cache.scene.children.get(&img_id).map_or_else(Vec::new, |m| visual::wire_members(m, &mut view.wire));
+                bindings.push((img_id, images::Binding { appearance: look.appearance, host_kind: image.host_kind, host, members }));
+            }
+            view.images.update(&bindings, &mut image_edits);
+            images_cache.all_settled = all_images_settled;
+            images_cache.bindings_valid = !has_any_anims && all_images_settled;
+            images_cache.bindings_wire_rev = view.wire.alloc_rev();
+            images_cache.bindings_vis_rev = self.vis_contents_rev;
+            for (idx, id, key) in animated_images {
+                let (Some(handle), Some(chains)) = (view.images.handle(id), animation::chains(self, id)) else { continue };
+                let subject = animation::Subject { id, target: (13, handle), serial: 0, source: mirror::hash_of((mirror.tracks(self, id), key)) };
+                if let Some(source) = animations.keep_if_unchanged(&subject, chains) {
+                    let Some(record) = mirror.known(id) else { continue };
+                    let image = &images_cache.images[idx];
                     let mut app = parse_appearance_with_defaults(record.json(), true, self.world_icon_size());
-                    set_filter_numbers(&mut app, &self.filter_numbers(img_id));
+                    set_filter_numbers(&mut app, &self.filter_numbers(id));
                     app.invisibility = image.invisibility;
                     app.image_override = image.image_override;
                     app.explicit_layer_dir = image.explicit_dir;
-                    encoder.appearance(&app, "", 4, &[])
-                });
-                view.held_images.insert(img_id, look.clone());
-                look
-            };
-            if has_any_anims && animation::chains(self, img_id).is_some() {
-                animated_images.push((idx, img_id, key));
-            }
-            let host = match image.host_kind {
-                1 | 2 => view.wire.wire(ObjId(image.host)),
-                _ => image.host,
-            };
-            let members = scene.children.get(&img_id).map_or_else(Vec::new, |m| visual::wire_members(m, &mut view.wire));
-            bindings.push((img_id, images::Binding { appearance: look.appearance, host_kind: image.host_kind, host, members }));
-        }
-        view.images.update(&bindings, &mut image_edits);
-        for (idx, id, key) in animated_images {
-            let (Some(handle), Some(chains)) = (view.images.handle(id), animation::chains(self, id)) else { continue };
-            let subject = animation::Subject { id, target: (13, handle), serial: 0, source: mirror::hash_of((mirror.tracks(self, id), key)) };
-            if let Some(source) = animations.keep_if_unchanged(&subject, chains) {
-                let Some(record) = mirror.known(id) else { continue };
-                let image = &images[idx];
-                let mut app = parse_appearance_with_defaults(record.json(), true, self.world_icon_size());
-                set_filter_numbers(&mut app, &self.filter_numbers(id));
-                app.invisibility = image.invisibility;
-                app.image_override = image.image_override;
-                app.explicit_layer_dir = image.explicit_dir;
-                let subject = animation::Subject { source, ..subject };
-                animations.track_resolved(&mut dresser.encoder, subject, chains, &app, "", 4, &[]);
+                    let subject = animation::Subject { source, ..subject };
+                    animations.track_resolved(&mut dresser.encoder, subject, chains, &app, "", 4, &[]);
+                }
             }
         }
         unsupported |= dresser.encoder.unsupported;
         laps.mark("images");
 
-        let screen = hud::members(&screen_order, &view.known, &mut view.wire);
-        hud::update(&view.screen, &screen, &mut frames);
+        let screen_hit = view.screen_valid
+            && view.screen_sig == screen_sig
+            && view.screen_wire_rev == view.wire.alloc_rev()
+            && changed.is_empty();
+        let new_screen = if screen_hit {
+            None
+        } else {
+            let screen_order: smallvec::SmallVec<[ObjId; 32]> = screen_entries.iter().map(|&(id, ..)| id).collect();
+            let screen = hud::members(&screen_order, &view.known, &mut view.wire);
+            hud::update(&view.screen, &screen, &mut frames);
+            Some(screen)
+        };
         let areas_changed = match view.turfs.as_ref() {
             Some(old) => {
                 old.area_apps.len() != area_apps.len()
@@ -2410,10 +2569,19 @@ impl Vm {
             frames.push((9, binding));
             view.mob_bound = true;
         }
-        let visual = scene.membership(self, &view.known, &mut view.wire);
-        let mut turf_visuals = visual::TurfVisuals::default();
         let placed = |id| view.known.is_placed(id);
-        visual::update(&view.visual, &visual, |wire| view.wire.obj(wire).is_some_and(placed), &mut objects, &mut mobs, &mut turf_visuals);
+        let membership_hit = visual_hit
+            && visual_cache.membership_valid
+            && visual_cache.membership_wire_rev == view.wire.alloc_rev()
+            && !changed.iter().any(|&id| visual_cache.scene.has_owner(id));
+        let mut turf_visuals = visual::TurfVisuals::default();
+        let new_visual = if membership_hit {
+            None
+        } else {
+            let visual = visual_cache.scene.membership(self, &view.known, &mut view.wire);
+            visual::update(&view.visual, &visual, |wire| view.wire.obj(wire).is_some_and(placed), &mut objects, &mut mobs, &mut turf_visuals);
+            Some(visual)
+        };
         if let Some(attachments) = attachments {
             particles::update(&view.particles, &attachments, placed, &view.wire, &mut objects, &mut mobs);
             view.particles = attachments;
@@ -2426,7 +2594,11 @@ impl Vm {
         laps.mark("movables");
 
         view.sent_anims = animations.current;
-        view.visual = visual;
+        if let Some(visual) = new_visual {
+            view.visual = visual;
+            visual_cache.membership_valid = true;
+            visual_cache.membership_wire_rev = view.wire.alloc_rev();
+        }
         view.perspective = perspective;
         view.popup_menus_hidden = Some(popup_menus_hidden);
         view.senses = senses;
@@ -2439,8 +2611,16 @@ impl Vm {
         }
         view.client_app_id = Some(client_look.appearance);
         view.tick_ms = Some(tick_ms);
-        view.screen = screen;
-        if !frames.is_empty() || !view.palette.superseded.is_empty() {
+        if let Some(screen) = new_screen {
+            view.screen = screen;
+            view.screen_valid = true;
+            view.screen_sig = screen_sig;
+            view.screen_wire_rev = view.wire.alloc_rev();
+        }
+        view.images_cache = images_cache;
+        view.visual_cache = visual_cache;
+        let palette_retired = std::mem::take(&mut view.palette.retired_this_view);
+        if !frames.is_empty() || palette_retired {
             view.finish(sweep);
         }
         for &(bit, text) in REPORT_TEXT {
@@ -2484,6 +2664,28 @@ impl Vm {
     }
 }
 
+/// Cached `vis_contents` scene and membership state so idle ticks skip
+/// rebuilding and dropping `visual::Scene` and `visual::Membership`.
+#[derive(Default)]
+struct VisualCache {
+    initialized: bool,
+    scene: visual::Scene,
+    mirror_epoch: u32,
+    mirror_sweep_rev: u64,
+    mirror_stale_rev: u64,
+    mirror_pass: u32,
+    vis_contents_rev: u64,
+    obj_del_epoch: u64,
+    world_dims: (i32, i32),
+    owners_rev: u64,
+    on_map_rev: u64,
+    screen_sig: u64,
+    image_owners_sig: u64,
+    referenced_turfs: Vec<(ObjId, Vec<(ObjId, (i32, i32, i32))>)>,
+    membership_valid: bool,
+    membership_wire_rev: u64,
+}
+
 /// Whose eyes the rows are for. Any change means going over all of them again.
 #[derive(Clone, Copy, PartialEq)]
 struct Viewer {
@@ -2506,6 +2708,9 @@ impl NativeView {
         self.looks.clear();
         self.mob_verbs = None;
         self.client_verbs = None;
+        self.visual_cache = VisualCache::default();
+        self.images_cache = images::ImagesCache::default();
+        self.screen_valid = false;
     }
 
     fn finish(&mut self, sweep: bool) {
@@ -2526,6 +2731,17 @@ impl NativeView {
             for (id, atom) in self.known.atoms() {
                 if atom.placed.is_some() { self.wire.wire(id); }
             }
+            for (owner, (_, members)) in &self.visual {
+                if let visual::Owner::Entity(_, wire, _) = *owner {
+                    self.wire.mark_used(wire);
+                }
+                for &(kind, wire) in members {
+                    if matches!(kind, 2 | 3) {
+                        self.wire.mark_used(wire);
+                    }
+                }
+            }
+            self.images.mark_wire_used(&mut self.wire);
         }
         self.wire.finish_view(sweep);
     }

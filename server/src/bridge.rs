@@ -37,6 +37,7 @@ use browser_resources::{BrowserResources, PushStep};
 use static_cache::StaticCache;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, VecDeque};
+use std::hash::BuildHasher as _;
 use std::io;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -385,6 +386,319 @@ const MAX_MEASURE_QUERIES: usize = 256;
 const MAX_DEFERRED_UI_BYTES: usize = 32 << 20;
 const MAX_DEFERRED_UI_FRAMES: usize = 4096;
 const MAX_COALESCED_VIEW_FRAMES: usize = 512;
+const VIEW_COALESCE_POLL_WAIT: Duration = Duration::from_millis(2);
+const MAX_VIEW_COALESCE_BATCH_WAIT: Duration = Duration::from_millis(3);
+const BRIDGE_APP_SLOTS: usize = 1024;
+const BRIDGE_LAYER_SLOTS: usize = 2048;
+const BRIDGE_CACHE_WAYS: usize = 4;
+
+#[derive(Clone, Copy, Default)]
+struct ViewWireCaps {
+    compact_views: bool,
+    layer_cache: bool,
+    order_runs: bool,
+    pose_deltas: bool,
+}
+
+impl ViewWireCaps {
+    fn of(out: &WsOut) -> Self {
+        Self {
+            compact_views: out.compact_views(),
+            layer_cache: out.layer_cache(),
+            order_runs: out.order_runs(),
+            pose_deltas: out.pose_deltas(),
+        }
+    }
+}
+
+#[derive(Default)]
+struct JsonSlotCache {
+    entries: Vec<Option<String>>,
+    epochs: Vec<u32>,
+    clock: u32,
+}
+
+impl JsonSlotCache {
+    fn reset(&mut self, slots: usize) {
+        if self.entries.len() != slots {
+            self.entries = vec![None; slots];
+            self.epochs = vec![0; slots];
+        } else {
+            self.entries.fill(None);
+            self.epochs.fill(0);
+        }
+        self.clock = 1;
+    }
+
+    fn lookup_or_insert(&mut self, key: String, slots: usize) -> (usize, bool) {
+        if self.entries.len() != slots {
+            self.reset(slots);
+        }
+        if self.clock > 0xF000_0000 {
+            for e in &mut self.epochs {
+                if *e != 0 {
+                    *e = 1;
+                }
+            }
+            self.clock = 2;
+        }
+        let sets = slots / BRIDGE_CACHE_WAYS;
+        let hash = foldhash::fast::FixedState::default().hash_one(key.as_bytes());
+        let base = ((hash as usize) & (sets - 1)) * BRIDGE_CACHE_WAYS;
+        for way in 0..BRIDGE_CACHE_WAYS {
+            let idx = base + way;
+            if self.entries[idx].as_deref() == Some(key.as_str()) {
+                self.clock = self.clock.wrapping_add(1).max(2);
+                self.epochs[idx] = self.clock;
+                return (idx, true);
+            }
+        }
+        let mut victim = base;
+        let mut best_epoch = self.epochs[base];
+        if best_epoch != 0 {
+            for way in 1..BRIDGE_CACHE_WAYS {
+                let idx = base + way;
+                let e = self.epochs[idx];
+                if e < best_epoch {
+                    best_epoch = e;
+                    victim = idx;
+                    if e == 0 {
+                        break;
+                    }
+                }
+            }
+        }
+        self.clock = self.clock.wrapping_add(1).max(2);
+        self.entries[victim] = Some(key);
+        self.epochs[victim] = self.clock;
+        (victim, false)
+    }
+}
+
+/// Wire-level view compressor matching DMRun's browser `ViewAppearances` (`ac: 1`),
+/// `expandOrder` (`atom_runs`/`screen_runs`), and `applyPoses` (`poses`) decoder.
+#[derive(Default)]
+struct BridgeViewCompressor {
+    apps: JsonSlotCache,
+    layers: JsonSlotCache,
+    atom_order: Vec<u64>,
+    screen_order: Vec<u64>,
+}
+
+fn encode_order_runs(prev: &[u64], next: &[u64]) -> Value {
+    if prev == next {
+        return Value::Null;
+    }
+    if prev.is_empty() {
+        return Value::Array(next.iter().map(|&id| json!(id)).collect());
+    }
+    let mut prev_pos: crate::fast::HashMap<u64, usize> =
+        crate::fast::HashMap::with_capacity_and_hasher(prev.len(), Default::default());
+    for (idx, &id) in prev.iter().enumerate() {
+        prev_pos.insert(id, idx);
+    }
+    let mut runs = Vec::new();
+    let mut i = 0usize;
+    while i < next.len() {
+        let id = next[i];
+        if let Some(&start) = prev_pos.get(&id) {
+            let mut len = 1usize;
+            while i + len < next.len()
+                && start + len < prev.len()
+                && next[i + len] == prev[start + len]
+            {
+                len += 1;
+            }
+            runs.push(json!([start, len]));
+            i += len;
+        } else {
+            runs.push(json!(id));
+            i += 1;
+        }
+    }
+    Value::Array(runs)
+}
+
+fn same_app_except_dir(old: &Value, new: &Value) -> Option<u64> {
+    let (old_obj, new_obj) = (old.as_object()?, new.as_object()?);
+    if old_obj.len() != new_obj.len()
+        || old_obj.contains_key("step")
+        || new_obj.contains_key("step")
+    {
+        return None;
+    }
+    // `applyPoses` drops zero `x`/`y` properties; only use a pose delta when
+    // neither app carries an explicit zero offset that would differ structurally.
+    for axis in ["x", "y"] {
+        if old_obj.get(axis).and_then(Value::as_i64) == Some(0)
+            || new_obj.get(axis).and_then(Value::as_i64) == Some(0)
+        {
+            return None;
+        }
+    }
+    let dir = new_obj.get("d")?.as_u64()?;
+    if dir > 255 || !old_obj.contains_key("d") {
+        return None;
+    }
+    for (k, v) in new_obj {
+        if k == "d" {
+            continue;
+        }
+        if old_obj.get(k) != Some(v) {
+            return None;
+        }
+    }
+    Some(dir)
+}
+
+fn collect_pose_deltas(prev: Option<&CachedView>, msg: &Value) -> Vec<(usize, Value)> {
+    let Some(prev) = prev else { return Vec::new() };
+    let Some(rows) = msg["atoms"].as_array() else { return Vec::new() };
+    let mut poses = Vec::new();
+    for (idx, row) in rows.iter().enumerate() {
+        let Some(arr) = row.as_array() else { continue };
+        if arr.len() != 7 {
+            continue;
+        }
+        let Some(id) = arr[0].as_u64() else { continue };
+        let Some(prev_arr) = prev.atoms.get(&id).and_then(Value::as_array) else { continue };
+        if prev_arr.len() != 7 || prev_arr[3] != arr[3] || prev_arr[4] != arr[4] {
+            continue;
+        }
+        let Some(dir) = same_app_except_dir(&prev_arr[5], &arr[5]) else { continue };
+        poses.push((
+            idx,
+            Value::Array(vec![
+                arr[0].clone(),
+                arr[1].clone(),
+                arr[2].clone(),
+                json!(0),
+                json!(0),
+                json!(dir),
+                arr[6].clone(),
+            ]),
+        ));
+    }
+    poses
+}
+
+impl BridgeViewCompressor {
+    fn compress_app(&mut self, val: &mut Value, layer_cache: bool) {
+        if !val.is_object() {
+            return;
+        }
+        let Ok(key) = serde_json::to_string(val) else { return };
+        let (slot, hit) = self.apps.lookup_or_insert(key, BRIDGE_APP_SLOTS);
+        if hit {
+            *val = json!(slot);
+            return;
+        }
+        let mut layered = false;
+        if layer_cache {
+            if let Some(obj) = val.as_object_mut() {
+                for (field, list) in obj.iter_mut() {
+                    if field != "o" && field != "u" {
+                        continue;
+                    }
+                    if let Some(items) = list.as_array_mut() {
+                        for item in items.iter_mut() {
+                            if !item.is_object() {
+                                continue;
+                            }
+                            let Ok(lkey) = serde_json::to_string(item) else { continue };
+                            let (lslot, lhit) = self.layers.lookup_or_insert(lkey, BRIDGE_LAYER_SLOTS);
+                            layered = true;
+                            if lhit {
+                                *item = json!(lslot);
+                            } else {
+                                let owned = std::mem::replace(item, Value::Null);
+                                *item = Value::Array(vec![json!(lslot), owned]);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let owned = std::mem::replace(val, Value::Null);
+        *val = if layered {
+            Value::Array(vec![json!(slot), owned, json!(1)])
+        } else {
+            Value::Array(vec![json!(slot), owned])
+        };
+    }
+
+    fn compress(&mut self, msg: &mut Value, poses: Vec<(usize, Value)>, caps: ViewWireCaps) {
+        let is_full = msg["t"] == "view";
+        if !is_full && !poses.is_empty() {
+            if let Some(atoms) = msg["atoms"].as_array_mut() {
+                let mut pose_values = Vec::with_capacity(poses.len());
+                let mut skip = poses.iter().map(|(i, _)| *i).peekable();
+                let mut out_atoms = Vec::with_capacity(atoms.len() - poses.len());
+                for (idx, row) in atoms.drain(..).enumerate() {
+                    if skip.peek() == Some(&idx) {
+                        skip.next();
+                    } else {
+                        out_atoms.push(row);
+                    }
+                }
+                *atoms = out_atoms;
+                for (_, p) in poses {
+                    pose_values.push(p);
+                }
+                msg["poses"] = Value::Array(pose_values);
+            }
+        }
+        if !caps.compact_views {
+            return;
+        }
+        msg["ac"] = json!(1);
+        if is_full {
+            self.apps.reset(BRIDGE_APP_SLOTS);
+            self.layers.reset(BRIDGE_LAYER_SLOTS);
+            self.atom_order = msg["atoms"]
+                .as_array()
+                .map(|rows| rows.iter().filter_map(|r| r.get(0).and_then(Value::as_u64)).collect())
+                .unwrap_or_default();
+            self.screen_order = msg["screen"]
+                .as_array()
+                .map(|rows| rows.iter().filter_map(|r| r.get(0).and_then(Value::as_u64)).collect())
+                .unwrap_or_default();
+        } else {
+            let new_atom_order: Vec<u64> = msg["atom_order"]
+                .as_array()
+                .map(|arr| arr.iter().filter_map(Value::as_u64).collect())
+                .unwrap_or_default();
+            let new_screen_order: Vec<u64> = msg["screen_order"]
+                .as_array()
+                .map(|arr| arr.iter().filter_map(Value::as_u64).collect())
+                .unwrap_or_default();
+            if caps.order_runs {
+                if let Some(obj) = msg.as_object_mut() {
+                    obj.remove("atom_order");
+                    obj.insert("atom_runs".into(), encode_order_runs(&self.atom_order, &new_atom_order));
+                    obj.remove("screen_order");
+                    obj.insert("screen_runs".into(), encode_order_runs(&self.screen_order, &new_screen_order));
+                }
+            }
+            self.atom_order = new_atom_order;
+            self.screen_order = new_screen_order;
+        }
+        if let Some(rows) = msg["atoms"].as_array_mut() {
+            for row in rows {
+                if let Some(app) = row.get_mut(5) {
+                    self.compress_app(app, caps.layer_cache);
+                }
+            }
+        }
+        if let Some(rows) = msg["screen"].as_array_mut() {
+            for row in rows {
+                if let Some(app) = row.get_mut(3) {
+                    self.compress_app(app, caps.layer_cache);
+                }
+            }
+        }
+    }
+}
 
 #[derive(Clone)]
 struct WingetQuery {
@@ -519,6 +833,7 @@ struct NativeState {
     allow_deltas: bool,
     pending_full_resync: bool,
     last_view: Option<CachedView>,
+    view_compressor: BridgeViewCompressor,
     map: view::MapView,
     map_version: u32,
     /// `0x0072` server information, preserved for later native-map work.
@@ -632,8 +947,13 @@ impl NativeState {
 
     fn mouse(&mut self, kind: &str, message: &Value) -> Option<Vec<u8>> {
         let id = message["id"].as_u64()?;
-        let sl = message["sl"].as_str();
-        let control = self.map_control.as_deref()?;
+        let sl = message["sl"]
+            .as_str()
+            .or_else(|| message["screen_loc"].as_str());
+        let control = self
+            .map_control
+            .as_deref()
+            .or_else(|| message["control"].as_str())?;
         let wide = self.wide_verbs;
         if matches!(kind, "mouse_exited" | "exit") {
             if self.hovered != Some(id) {
@@ -934,6 +1254,7 @@ fn read_loop(
             if session.map_version == 516 {
                 let mut current = frame;
                 let mut coalesced = 0usize;
+                let mut wait_deadline: Option<Instant> = None;
                 loop {
                     if current.kind == 0x0007 {
                         bump_ping_count(&mut ping_count, &mut ping_outstanding, &writer);
@@ -946,8 +1267,22 @@ fn read_loop(
                     if from_deferred
                         || coalesced >= MAX_COALESCED_VIEW_FRAMES
                         || preload.closing.load(Ordering::Acquire)
-                        || !reader.next_available_kind().is_some_and(is_view_frame)
                     {
+                        break;
+                    }
+                    let next_kind = reader.next_available_kind().or_else(|| {
+                        if !is_partial_tick_view_frame(current.kind, &current.body) {
+                            return None;
+                        }
+                        let now = Instant::now();
+                        let deadline = *wait_deadline.get_or_insert(now + MAX_VIEW_COALESCE_BATCH_WAIT);
+                        let remaining = deadline.saturating_duration_since(now);
+                        if remaining.is_zero() {
+                            return None;
+                        }
+                        reader.wait_next_available_kind(remaining.min(VIEW_COALESCE_POLL_WAIT))
+                    });
+                    if !next_kind.is_some_and(is_view_frame) {
                         break;
                     }
                     match reader.recv() {
@@ -1925,15 +2260,24 @@ fn publish_map(session: &mut NativeState, out: &WsOut, notices: &mut std::collec
         if trace_enabled() { eprintln!("[bridge-trace] missing visible DMI slot {slot:#x}"); }
         notify(out, "a visible appearance references a DMI that is not installed");
     }
-    if let Some(msg) = msg {
+    let caps = ViewWireCaps::of(out);
+    if let Some(mut msg) = msg {
+        let is_full = msg["t"] == "view";
+        let poses = if !is_full && caps.pose_deltas {
+            collect_pose_deltas(session.last_view.as_ref(), &msg)
+        } else {
+            Vec::new()
+        };
         session.record_view(&msg);
-        if msg["t"] == "view" {
+        if is_full {
             session.pending_full_resync = false;
         }
+        session.view_compressor.compress(&mut msg, poses, caps);
         let _ = out.send(msg.to_string());
     } else if need_full {
-        if let Some(full) = session.last_view.as_ref().map(CachedView::to_full_view) {
+        if let Some(mut full) = session.last_view.as_ref().map(CachedView::to_full_view) {
             session.pending_full_resync = false;
+            session.view_compressor.compress(&mut full, Vec::new(), caps);
             let _ = out.send(full.to_string());
         }
     }
@@ -1979,6 +2323,23 @@ fn encode_prompt_cancel(id: u32) -> (u16, Vec<u8>) {
     body.extend_from_slice(&[0, 0, 0xff, 0xff, 0, 0]);
     body.extend_from_slice(&id.to_le_bytes());
     (crate::byond_ui::INPUT, body)
+}
+
+fn is_partial_tick_view_frame(kind: u16, body: &[u8]) -> bool {
+    match kind {
+        // Appearance definitions, grid/scroll/area/turf-patch updates, viewport resize,
+        // screen membership edits, and private image updates precede the completing
+        // movable/camera update within the same tick.
+        0x0026 | 0x0020 | 0x0061 | 0x0014 | 0x00f1 | 0x003e | 0x0076
+        | 0x0033 | 0x0034 | 0x0035 => true,
+        // Type 8 (`T_OBJ_POSITION`) precedes `0x0007` (`T_MOB_POSITION`) when mobs or the
+        // camera also update, and precedes continuation `0x0008` chunks when `more == 1`.
+        0x0008 => true,
+        // Type 7 (`T_MOB_POSITION`) terminates a tick when its trailing `more` byte is 0,
+        // so only wait when `more == 1` indicates another `0x0007` chunk follows.
+        0x0007 => body.last() == Some(&1),
+        _ => false,
+    }
 }
 
 fn is_view_frame(kind: u16) -> bool {
@@ -3062,5 +3423,147 @@ mod tests {
         assert_eq!(merged["atom_order"], json!([1, 2]));
         assert_eq!(merged["screen"], json!([[10, "s_with_sprite"]]));
         assert_eq!(merged["screen_order"], json!([10]));
+    }
+
+    #[test]
+    fn partial_tick_view_frame_classification_waits_mid_tick_and_flushes_on_mob_end() {
+        assert!(is_partial_tick_view_frame(0x0026, &[]));
+        assert!(is_partial_tick_view_frame(0x0020, &[]));
+        assert!(is_partial_tick_view_frame(0x0061, &[]));
+        assert!(is_partial_tick_view_frame(0x0014, &[]));
+        assert!(is_partial_tick_view_frame(0x00f1, &[]));
+        assert!(is_partial_tick_view_frame(0x0033, &[]));
+        assert!(is_partial_tick_view_frame(0x0034, &[]));
+        assert!(is_partial_tick_view_frame(0x0035, &[]));
+        assert!(is_partial_tick_view_frame(0x0008, &[1, 0, 0, 0, 0, 0, 1]));
+        assert!(is_partial_tick_view_frame(0x0008, &[1, 0, 0, 0, 0, 0, 0]));
+        assert!(is_partial_tick_view_frame(0x0007, &[1, 0, 0, 0, 0, 0, 1]));
+        assert!(!is_partial_tick_view_frame(0x0007, &[1, 0, 0, 0, 0, 0, 0]));
+        assert!(!is_partial_tick_view_frame(0x00f0, &[]));
+        assert!(!is_partial_tick_view_frame(0x00d8, &[]));
+    }
+
+    #[test]
+    fn bridge_view_compressor_round_trips_ac_slots_layers_runs_poses_and_resync() {
+        let caps = ViewWireCaps {
+            compact_views: true,
+            layer_cache: true,
+            order_runs: true,
+            pose_deltas: true,
+        };
+        let mut comp = BridgeViewCompressor::default();
+        let mut cached = CachedView::default();
+
+        let shared_overlay = json!({"s": "glow", "i": "fx.dmi", "l": 5.0});
+        let app_a = json!({"s": "crate", "i": "objs.dmi", "l": 3.0, "d": 2, "m": 1, "o": [shared_overlay.clone()]});
+        let app_b = json!({"s": "crate", "i": "objs.dmi", "l": 3.0, "d": 4, "m": 1, "o": [shared_overlay.clone()]});
+        let hud_app = json!({"s": "btn", "i": "hud.dmi", "l": 20.0, "d": 2, "m": 1});
+
+        // 1. Initial full view deduplicates identical appearances and resets tables.
+        let mut full = json!({
+            "t": "view", "cx": 5, "cy": 5, "rx": 7, "ry": 7,
+            "atoms": [
+                [1001, 5, 5, 1, "box1", app_a.clone(), 4.0],
+                [1002, 6, 5, 1, "box2", app_a.clone(), 0.0],
+                [1003, 7, 5, 1, "box3", app_b.clone(), 0.0],
+            ],
+            "screen": [
+                [2001, "1,1", "btn", hud_app.clone()],
+            ],
+        });
+        cached.update(&full);
+        comp.compress(&mut full, Vec::new(), caps);
+        assert_eq!(full["ac"], 1);
+        // Box 1 defines slot with layered=1; Box 2 reuses the exact integer slot.
+        let slot_a = full["atoms"][0][5][0].as_u64().unwrap();
+        assert_eq!(full["atoms"][0][5][2], 1);
+        assert_eq!(full["atoms"][1][5], json!(slot_a));
+        // Box 3 has a different dir so it gets a new app slot, but its overlay reuses the layer slot!
+        let layer_slot = full["atoms"][0][5][1]["o"][0][0].as_u64().unwrap();
+        assert_eq!(full["atoms"][2][5][1]["o"][0], json!(layer_slot));
+
+        // 2. Delta where box1 only moves + turns (pose delta!) and orders stay identical.
+        let mut delta = json!({
+            "t": "view_delta", "cx": 5, "cy": 5, "rx": 7, "ry": 7,
+            "atoms": [
+                [1001, 6, 6, 1, "box1", app_b.clone(), 8.0],
+            ],
+            "atom_order": [1001, 1002, 1003],
+            "screen": [],
+            "screen_order": [2001],
+        });
+        let poses = collect_pose_deltas(Some(&cached), &delta);
+        cached.update(&delta);
+        comp.compress(&mut delta, poses, caps);
+        assert_eq!(delta["ac"], 1);
+        assert!(delta.get("atom_order").is_none());
+        assert!(delta.get("screen_order").is_none());
+        assert_eq!(delta["atom_runs"], Value::Null);
+        assert_eq!(delta["screen_runs"], Value::Null);
+        assert_eq!(delta["atoms"], json!([]));
+        assert_eq!(delta["poses"], json!([[1001, 6, 6, 0, 0, 4, 8.0]]));
+
+        // 3. Delta with one new atom appended uses compact `[0, 3]` run + new ID and reuses app slot!
+        let mut delta2 = json!({
+            "t": "view_delta", "cx": 5, "cy": 5, "rx": 7, "ry": 7,
+            "atoms": [
+                [1004, 8, 5, 1, "box4", app_a.clone(), 0.0],
+            ],
+            "atom_order": [1001, 1002, 1003, 1004],
+            "screen": [],
+            "screen_order": [2001],
+        });
+        let poses2 = collect_pose_deltas(Some(&cached), &delta2);
+        cached.update(&delta2);
+        comp.compress(&mut delta2, poses2, caps);
+        assert_eq!(delta2["atom_runs"], json!([[0, 3], 1004]));
+        assert_eq!(delta2["screen_runs"], Value::Null);
+        assert_eq!(delta2["atoms"][0][5], json!(slot_a));
+
+        // 4. Full resync view resets slots so the browser gets fresh definitions:
+        // atoms[0] (box1, app_b) shares slot with atoms[2] (box3, app_b);
+        // atoms[1] (box2, app_a) shares slot with atoms[3] (box4, app_a) and reuses the layer slot.
+        let mut resync = cached.to_full_view();
+        comp.compress(&mut resync, Vec::new(), caps);
+        assert_eq!(resync["t"], "view");
+        assert_eq!(resync["ac"], 1);
+        assert!(resync["atoms"][0][5].is_array());
+        assert_eq!(resync["atoms"][2][5], json!(resync["atoms"][0][5][0]));
+        assert!(resync["atoms"][1][5].is_array());
+        assert_eq!(resync["atoms"][3][5], json!(resync["atoms"][1][5][0]));
+        assert_eq!(resync["atoms"][1][5][1]["o"][0], json!(resync["atoms"][0][5][1]["o"][0][0]));
+    }
+
+    #[test]
+    fn lobby_hud_click_without_sl_encodes_valid_native_mouse_packet() {
+        let mut state = NativeState {
+            map: view::tests::hello(),
+            map_control: Some("main.map".into()),
+            ..NativeState::default()
+        };
+        // Attach a minimal screen object with screen_loc="1,1" and click without `"sl"`.
+        state.map.apply(38, &hex_bytes(
+            "2a0000006875645f62746e000000000000666c6f6f720068000020002000000000000204020000000001ffff000000000000000000004040312c310000"
+        )).unwrap();
+        state.map.apply(8, &hex_bytes(
+            "0100010a0000000600ffffffffffff010a0000000600ffff0000010a000000060002010a00000006002a000000000000000000"
+        )).unwrap();
+        state.map.apply(118, &hex_bytes(
+            "020e00020a00000006002a000000"
+        )).unwrap();
+        let view = state.map.publish(false, |_| Some("probe.dmi")).unwrap();
+        let hud_id = view["screen"][0][0].as_u64().unwrap();
+        let click_msg = json!({"t": "click", "id": hud_id, "button": "left", "control": "main.map"});
+        let body = state.mouse("click", &click_msg).expect("HUD click without sl must encode");
+        // sub=3, proc=0xffff, target=(kind=1 obj, ref=10)
+        assert_eq!(&body[..9], &[3, 0, 255, 255, 1, 10, 0, 0, 0]);
+        assert!(body.ends_with(b"main.map\0\x02icon-x=1;icon-y=1;left=1;button=left\0"));
+    }
+
+    fn hex_bytes(s: &str) -> Vec<u8> {
+        (0..s.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+            .collect()
     }
 }

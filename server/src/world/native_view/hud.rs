@@ -3,20 +3,60 @@
 use super::*;
 
 /// The members of `client.screen` in their order, each once.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn collect(vm: &mut Vm, client: ObjId, mirror: &mut mirror::Mirror, extras: &mut HashMap<ObjId, known::Extra>) -> (Vec<ObjId>, u32) {
+    let (entries, omitted, _) = collect_entries(vm, client, mirror);
+    let mut members = Vec::with_capacity(entries.len());
+    for (id, screen_loc, _) in entries {
+        extras.insert(id, known::Extra { screen_loc: Some(screen_loc), at: (0, 0, 0) });
+        members.push(id);
+    }
+    (members, omitted)
+}
+
+/// Collects deduplicated `client.screen` entries along with a hash signature of
+/// `(id, screen_loc, has_visuals)` so unchanged views avoid rebuilding `extras`.
+pub(super) fn collect_entries(
+    vm: &mut Vm,
+    client: ObjId,
+    mirror: &mut mirror::Mirror,
+) -> (Vec<(ObjId, mirror::ScreenLoc, bool)>, u32, u64) {
     let Some(Value::List(list)) = vm.obj(client).and_then(|c| c.vars.get_sym(sym::SCREEN)) else {
-        return (Vec::new(), 0);
+        return (Vec::new(), 0, 0);
     };
     let list = list.clone();
     let screen = list.borrow();
-    let mut members = Vec::with_capacity(screen.items.len());
-    let mut omitted = 0;
+    if screen.items.is_empty() {
+        return (Vec::new(), 0, 0);
+    }
+    let mut entries: Vec<(ObjId, mirror::ScreenLoc, bool)> = Vec::with_capacity(screen.items.len());
+    let mut seen: Option<crate::fast::HashSet<ObjId>> = None;
+    let mut omitted = 0u32;
+    let mut h = foldhash::fast::FixedState::default().build_hasher();
     for id in screen.items.iter().filter_map(Value::as_ref) {
         let Some(record) = mirror.record(vm, id).filter(|record| record.kind.is_movable()) else { continue };
         if record.screen_loc == mirror::ScreenLoc::Bad { omitted |= OMIT_SCREEN; }
-        if extras.insert(id, known::Extra { screen_loc: Some(record.screen_loc.clone()), at: (0, 0, 0) }).is_none() { members.push(id); }
+        let duplicate = if let Some(set) = &mut seen {
+            !set.insert(id)
+        } else if entries.iter().any(|(prev, ..)| *prev == id) {
+            true
+        } else {
+            if entries.len() == 16 {
+                let mut set: crate::fast::HashSet<ObjId> = entries.iter().map(|(prev, ..)| *prev).collect();
+                set.insert(id);
+                seen = Some(set);
+            }
+            false
+        };
+        if !duplicate {
+            id.hash(&mut h);
+            record.screen_loc.hash(&mut h);
+            record.has_visuals.hash(&mut h);
+            entries.push((id, record.screen_loc.clone(), record.has_visuals));
+        }
     }
-    (members, omitted)
+    entries.len().hash(&mut h);
+    (entries, omitted, h.finish())
 }
 
 const T_SCREEN: u16 = 118;
