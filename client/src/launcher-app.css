@@ -2825,12 +2825,10 @@ button.dm-lbar-ver:hover {
     display: grid;
     grid-template-columns: minmax(0, 1fr) auto auto;
   }
-  .dm-sites-toolbar.has-adult-toggle {
-    grid-template-columns: auto minmax(0, 1fr) auto auto;
-  }
   .dm-sites-toolbar .dm-seg { grid-column: 1 / -1; }
   .dm-sites-toolbar .dm-seg button { flex: 1; }
   .dm-sites-toolbar .dm-search-box { grid-column: 1 / -1; min-width: 0; }
+  .dm-sites-toolbar .dm-adult-toggle { grid-column: 1 / -1; justify-self: start; }
   .dm-sites-toolbar .dm-select { max-width: none; }
 }
 
