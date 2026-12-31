@@ -2,7 +2,7 @@
   "mcpServers": {
     "dmrun": {
       "command": "npx",
-      "args": ["-y", "@dmrun/mcp"]
+      "args": ["-y", "@dmrun/mcp@latest"]
     }
   }
 }

@@ -6,14 +6,14 @@
   },
   "metadata": {
     "description": "Official DMRun DreamMaker & SS13 AI agent plugins (LSP, DAP, live world VV & profiler, visual Atelier DMM/DMI/GAGS, headless runner, and live hot-reload).",
-    "version": "0.2.1"
+    "version": "0.2.5"
   },
   "plugins": [
     {
       "name": "dmrun",
       "source": "./tools/dmrun-agent-plugin",
-      "description": "DreamMaker & SS13 AI agent toolkit powered by DMRun (18 annotated MCP tools + 4 prompts + LSP + DAP + live world VV/profiler + visual DMM/DMI/GAGS + skills + reviewer agent).",
-      "version": "0.2.1",
+      "description": "DreamMaker & SS13 AI agent toolkit powered by DMRun (19 annotated MCP tools + 4 prompts + LSP + DAP + live world VV/profiler + visual DMM/DMI/GAGS + skills + reviewer agent).",
+      "version": "0.2.5",
       "category": "development"
     }
   ]
