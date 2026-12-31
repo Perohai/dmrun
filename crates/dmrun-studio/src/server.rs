@@ -3332,7 +3332,11 @@ fn serve_static_spa(req: Request, req_path: &str, web_dir: &Path) {
     if let Some(target_file) = resolve_safe_web_file(&canonical_web, &decoded_rel) {
         if let Ok(bytes) = fs::read(&target_file) {
             let ctype = static_content_type(&target_file);
-            let cache = if decoded_rel.starts_with("assets/") {
+            let has_version_query = req.url().split_once('?').is_some_and(|(_, q)| {
+                q.split('&')
+                    .any(|pair| pair.starts_with("v=") && pair.len() > 2)
+            });
+            let cache = if has_version_query {
                 "public, max-age=31536000, immutable"
             } else {
                 "no-cache"

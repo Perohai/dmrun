@@ -257,6 +257,7 @@ test("distribution is self-contained, preserves flat brand mark, and meets the 1
     ["index.html", "app.js", "app.css"].map((p) => read("dist/" + p)),
   );
   assert.match(html.toString(), /data-style="flat"/);
+  assert.match(html.toString(), /href="\.\/assets\/dmrun-studio-mark\.svg\?v=[0-9a-f]{10}"/);
   assert.match(html.toString(), /src="\.\/app\.js(\?v=[0-9a-f]+)?"/);
   assert.match(html.toString(), /href="\.\/app\.css(\?v=[0-9a-f]+)?"/);
   assert.match(html.toString(), /href="\.\/desk\.css(\?v=[0-9a-f]+)?"/);

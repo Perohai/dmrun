@@ -939,6 +939,21 @@ fn developer_toolchain_repro_admin_proxy_atelier_hook_and_spa_hosting() {
     let (st, ctype, _) = http_raw("GET", &format!("{abase}/assets/dmrun-studio-mark.svg"), &[], None);
     assert_eq!(st, 200);
     assert!(ctype.contains("image/svg+xml"));
+    // Unversioned favicon/assets must not be marked immutable; versioned `?v=` requests may be immutable.
+    let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(10)).build();
+    let unversioned_resp = agent
+        .get(&format!("{abase}/assets/dmrun-studio-mark.svg"))
+        .call()
+        .unwrap();
+    assert_eq!(unversioned_resp.header("Cache-Control"), Some("no-cache"));
+    let versioned_resp = agent
+        .get(&format!("{abase}/assets/dmrun-studio-mark.svg?v=64b5b8f4e4"))
+        .call()
+        .unwrap();
+    assert_eq!(
+        versioned_resp.header("Cache-Control"),
+        Some("public, max-age=31536000, immutable")
+    );
 
     // Real DMI inspection over HTTP against repo's `tests/native/live_qa_world/sprites.dmi`.
     let (st, tree) = http_json(

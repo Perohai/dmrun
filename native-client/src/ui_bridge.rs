@@ -4269,20 +4269,43 @@ fn inject_studio_bridge_auth_html(raw: &[u8], token: &str, is_remote: bool) -> V
             html.insert_str(0, &metas);
         }
     }
-    html = html
-        .replace(
-            r#"href="./app.css""#,
-            &format!(r#"href="./app.css?{AUTH_COOKIE_NAME}={token}""#),
-        )
-        .replace(
-            r#"src="./app.js""#,
-            &format!(r#"src="./app.js?{AUTH_COOKIE_NAME}={token}""#),
-        )
-        .replace(
-            r#"href="./assets/dmrun-studio-mark.svg""#,
-            &format!(r#"href="./assets/dmrun-studio-mark.svg?{AUTH_COOKIE_NAME}={token}""#),
-        );
+    for attr_prefix in [
+        r#"href="./app.css"#,
+        r#"href="./desk.css"#,
+        r#"src="./app.js"#,
+        r#"href="./assets/dmrun-studio-mark.svg"#,
+    ] {
+        html = append_bridge_token_to_attr(&html, attr_prefix, token);
+    }
     html.into_bytes()
+}
+
+fn append_bridge_token_to_attr(html: &str, attr_prefix: &str, token: &str) -> String {
+    let mut out = String::with_capacity(html.len() + 64);
+    let mut rest = html;
+    while let Some(pos) = rest.find(attr_prefix) {
+        let after_prefix = pos + attr_prefix.len();
+        out.push_str(&rest[..after_prefix]);
+        let tail = &rest[after_prefix..];
+        if let Some(quote_pos) = tail.find('"') {
+            let suffix = &tail[..quote_pos];
+            if suffix.is_empty() {
+                out.push_str(&format!("?{AUTH_COOKIE_NAME}={token}\""));
+            } else if suffix.starts_with('?') && !suffix.contains(AUTH_COOKIE_NAME) {
+                out.push_str(suffix);
+                out.push_str(&format!("&{AUTH_COOKIE_NAME}={token}\""));
+            } else {
+                out.push_str(suffix);
+                out.push('"');
+            }
+            rest = &tail[quote_pos + 1..];
+        } else {
+            out.push_str(tail);
+            return out;
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 fn percent_decode(input: &str) -> String {
