@@ -60,6 +60,27 @@ fn passport_key(s: &str) -> Result<(&str, String)> {
     Ok((key, ckey))
 }
 
+/// Validates a BYOND display key (e.g. `C.C.I.A`, `O'Brien`).
+/// BYOND permits printable ASCII keys up to 30 chars including `.` and `'`;
+/// `dmrun_core::keys::ckey` strips punctuation down to lowercase alphanumerics.
+fn byond_display_key(s: &str) -> Result<(&str, String)> {
+    let key = s.trim();
+    let chars = key.chars().count();
+    if chars == 0
+        || chars > 30
+        || !key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b" _-.'".contains(&b))
+    {
+        return Err(Error(400, "invalid_key"));
+    }
+    let ckey = dmrun_core::keys::ckey(key);
+    if ckey.is_empty() || ckey.starts_with("guest") {
+        return Err(Error(400, "invalid_key"));
+    }
+    Ok((key, ckey))
+}
+
 pub(super) fn allow_pubkey_env() -> bool {
     dmrun_core::settings::env_var("DMRUN_AUTH_ALLOW_PUBKEY").as_deref() == Ok("1")
 }
@@ -444,23 +465,28 @@ impl HubPassport {
         {
             return Err(DENIED);
         }
-        let (display_key, derived_ckey) = passport_key(&claims.key).map_err(|_| DENIED)?;
+        let (display_key, derived_ckey) = if claims.byond_verified {
+            passport_key(&claims.key).or_else(|_| byond_display_key(&claims.key))
+        } else {
+            passport_key(&claims.key)
+        }
+        .map_err(|_| DENIED)?;
         if claims.ckey != derived_ckey {
             return Err(DENIED);
         }
 
-        let (byond_ckey, byond_display_key) = if claims.byond_verified {
+        let (byond_ckey, byond_display_key_out) = if claims.byond_verified {
             let raw_byond = claims.byond_ckey.as_deref().ok_or(DENIED)?;
             let (byond_key, normalized_byond_ckey) =
-                registered_key(raw_byond).map_err(|_| DENIED)?;
+                byond_display_key(raw_byond).map_err(|_| DENIED)?;
             let resolved_display = if let Some(raw_display) = claims.byond_display_key.as_deref() {
-                let (disp_key, disp_ckey) = registered_key(raw_display).map_err(|_| DENIED)?;
+                let (disp_key, disp_ckey) = byond_display_key(raw_display).map_err(|_| DENIED)?;
                 if disp_ckey != normalized_byond_ckey {
                     return Err(DENIED);
                 }
                 disp_key.to_owned()
             } else if byond_key == normalized_byond_ckey {
-                match registered_key(display_key) {
+                match byond_display_key(display_key) {
                     Ok((dk, dk_ckey)) if dk_ckey == normalized_byond_ckey => dk.to_owned(),
                     _ => normalized_byond_ckey.clone(),
                 }
@@ -481,7 +507,7 @@ impl HubPassport {
             email_verified: claims.email_verified,
             namespace: claims.namespace,
             byond_ckey,
-            byond_display_key,
+            byond_display_key: byond_display_key_out,
             byond_verified: claims.byond_verified,
         })
     }
@@ -1209,6 +1235,57 @@ mod tests {
         ] {
             assert!(passport_key(invalid).is_err(), "expected {invalid:?} to fail");
         }
+    }
+
+    #[test]
+    fn byond_verified_passport_accepts_dot_and_apostrophe_display_keys() {
+        let (_dir, mut auth) = test_auth(true);
+        let (hub_pair, hub_pub) = gen_keypair();
+        auth.passport = Some(HubPassport::new(hub_pub, Some("https://dmrun.org".into())));
+        let t = now();
+        let token = sign_passport(
+            &hub_pair,
+            &json!({
+                "iss": "https://dmrun.org",
+                "sub": "hub-ccia",
+                "key": "C.C.I.A",
+                "ckey": "ccia",
+                "email": null,
+                "email_verified": false,
+                "namespace": "dmrun",
+                "byond_verified": true,
+                "byond_ckey": "ccia",
+                "byond_display_key": "C.C.I.A",
+                "iat": t - 5,
+                "exp": t + 300,
+            }),
+        );
+        let session = auth
+            .request("passport/exchange", "", &json!({"passport": token}), "127.0.0.1")
+            .expect("verified BYOND display key with dots must pass passport exchange");
+        assert_eq!(session["ckey"], "ccia");
+        assert_eq!(session["key"], "C.C.I.A");
+        assert_eq!(session["byond_ckey"], "ccia");
+
+        // Unverified DMRun-only passports must still reject dots in key.
+        let unverified = sign_passport(
+            &hub_pair,
+            &json!({
+                "iss": "https://dmrun.org",
+                "sub": "hub-dot",
+                "key": "C.C.I.A",
+                "ckey": "ccia",
+                "email": null,
+                "email_verified": false,
+                "namespace": "dmrun",
+                "byond_verified": false,
+                "iat": t - 5,
+                "exp": t + 300,
+            }),
+        );
+        assert!(auth
+            .request("passport/exchange", "", &json!({"passport": unverified}), "127.0.0.1")
+            .is_err());
     }
 
     #[test]

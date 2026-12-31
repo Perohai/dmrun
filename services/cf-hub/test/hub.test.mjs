@@ -5319,4 +5319,36 @@ fill_live = function() { return "trailing js ignored"; };
     assert.equal(dirFiltered.json.adult_filtered, true);
     assert.deepEqual(dirFiltered.json.servers.map((s) => s.id), ["normal-srv"]);
   });
+
+  it("sanitizes dotted BYOND display keys in emitted Passport claims while preserving D1 verbatim (TEMP_COMPAT)", async () => {
+    const h = await createTestHarness({
+      BYOND_AUTH_URL: "byond://auth.dmrun.org:8382",
+      BYOND_VERIFIER_SECRET: "test-verifier-secret",
+    });
+    const complete = await h.req(
+      "POST",
+      "/api/v1/auth/byond/complete",
+      {
+        byond_key: "C.C.I.A",
+        byond_ckey: "ccia",
+        peer_ip: "42.92.235.153",
+        hub_verified: true,
+      },
+      { Authorization: "Bearer test-verifier-secret" },
+    );
+    assert.equal(complete.status, 200);
+    assert.ok(complete.json.fallback_code);
+
+    const redeemed = await h.req("POST", "/api/v1/auth/byond/redeem", {
+      code: complete.json.fallback_code,
+      mode: "login",
+    });
+    assert.equal(redeemed.status, 200);
+    assert.equal(redeemed.json.claims.ckey, "ccia");
+    assert.equal(redeemed.json.claims.byond_ckey, "ccia");
+    assert.equal(redeemed.json.claims.key, "CCIA");
+    assert.equal(redeemed.json.claims.byond_display_key, "CCIA");
+    // Verbatim BYOND key remains preserved in D1 user record.
+    assert.equal(redeemed.json.user.byond_display_key, "C.C.I.A");
+  });
 });
