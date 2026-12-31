@@ -1,7 +1,7 @@
 // DreamSeeker caches a rectangle within a z level, in zero-based coordinates.
 use std::collections::BTreeMap;
 
-use super::{encode_runs, push_u16, push_u32, T_TURF_GRID};
+use super::{encode_runs_into, push_u16, push_u32, T_TURF_GRID};
 
 const T_TURF_SCROLL: u16 = 20;
 const T_AREA_GRID: u16 = 32;
@@ -109,8 +109,14 @@ pub(super) fn update(previous: Option<&Cells>, current: &Cells, world: [u16; 2],
     match reusable.and_then(|old| incremental(old, current, world)) {
         Some(patch) if patch.is_empty() => {}
         Some(patch) => {
-            let full = full(current);
-            frames.extend(if size(&patch) < size(&full) { patch } else { full });
+            let patch_size = size(&patch);
+            let total_cells = current.window.len();
+            if patch_size >= total_cells * 2 {
+                let full = full(current);
+                frames.extend(if patch_size < size(&full) { patch } else { full });
+            } else {
+                frames.extend(patch);
+            }
         }
         None => frames.extend(full(current)),
     }
@@ -136,11 +142,12 @@ fn incremental(old: &Cells, current: &Cells, world: [u16; 2]) -> Option<Vec<(u16
     }
     let mut frames = Vec::new();
     if !uncovered.is_empty() {
-        let mut turfs = Vec::new();
+        let mut turfs = Vec::with_capacity(6 + uncovered.len() * 4);
         for v in current.window.origin { push_u16(&mut turfs, v); }
-        turfs.extend(encode_runs(&uncovered.iter().map(|&c| current.turfs[c]).collect::<Vec<_>>()));
+        encode_runs_into(&mut turfs, uncovered.iter().map(|&c| current.turfs[c]));
         frames.push((T_TURF_SCROLL, turfs));
-        let mut areas = encode_runs(&uncovered.iter().map(|&c| current.areas[c]).collect::<Vec<_>>());
+        let mut areas = Vec::new();
+        encode_runs_into(&mut areas, uncovered.iter().map(|&c| current.areas[c]));
         push_area_table(&mut areas, &std::mem::take(&mut table));
         frames.push((T_AREA_GRID, areas));
     }
@@ -163,8 +170,8 @@ fn encode_patch(current: &Cells, changed: &[usize], table: &[(u32, u32)], world:
             .checked_add(u64::try_from(x - 1).ok()?)?;
         push_u32(&mut b, u32::try_from(idx).ok()?);
     }
-    b.extend(encode_runs(&changed.iter().map(|&c| current.turfs[c]).collect::<Vec<_>>()));
-    b.extend(encode_runs(&changed.iter().map(|&c| current.areas[c]).collect::<Vec<_>>()));
+    encode_runs_into(&mut b, changed.iter().map(|&c| current.turfs[c]));
+    encode_runs_into(&mut b, changed.iter().map(|&c| current.areas[c]));
     if !table.is_empty() {
         push_area_table(&mut b, table);
     }
@@ -172,10 +179,11 @@ fn encode_patch(current: &Cells, changed: &[usize], table: &[(u32, u32)], world:
 }
 
 fn full(current: &Cells) -> Vec<(u16, Vec<u8>)> {
-    let mut turfs = Vec::new();
+    let mut turfs = Vec::with_capacity(6 + current.turfs.len() * 2);
     for v in current.window.origin { push_u16(&mut turfs, v); }
-    turfs.extend(encode_runs(&current.turfs));
-    let mut areas = encode_runs(&current.areas);
+    encode_runs_into(&mut turfs, current.turfs.iter().copied());
+    let mut areas = Vec::new();
+    encode_runs_into(&mut areas, current.areas.iter().copied());
     let table: Vec<_> = std::iter::once((0, 0)).chain(current.area_apps.iter().map(|(&k, &v)| (k, v))).collect();
     push_area_table(&mut areas, &table);
     vec![(T_TURF_GRID, turfs), (T_AREA_GRID, areas)]
@@ -196,6 +204,7 @@ fn size(frames: &[(u16, Vec<u8>)]) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::world::native_view::encode_runs;
 
     const STILL: [u16; 4] = [2; 4];
 

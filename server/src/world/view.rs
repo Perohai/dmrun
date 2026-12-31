@@ -15,7 +15,7 @@ mod proof;
 mod rows;
 mod tiles;
 
-pub(in crate::world) use proof::{Input, ObjTable, Watch};
+pub(in crate::world) use proof::{ObjTable, Watch};
 use rows::{Budget, Handle, Placement, Rows};
 
 const BLIND: i32 = 1;
@@ -1774,9 +1774,10 @@ impl Vm {
                 // interned appearance ID for the projectile; otherwise cleanly
                 // no-op so DreamSeeker never receives an unknown appearance ID.
                 if let Some((_, _, _, app_id)) = spec.source_obj.and_then(|id| nv.movable_stat_info(id)) {
-                    let (Ok(sx), Ok(sy), Ok(ex), Ok(ey)) = (
+                    let (Ok(sx), Ok(sy), Ok(sz), Ok(ex), Ok(ey)) = (
                         u16::try_from(spec.start.0 - 1),
                         u16::try_from(spec.start.1 - 1),
+                        u32::try_from(spec.start.2 - 1),
                         u16::try_from(spec.end.0 - 1),
                         u16::try_from(spec.end.1 - 1),
                     ) else {
@@ -1785,7 +1786,17 @@ impl Vm {
                     let end_atom = nv
                         .movable_stat_info(spec.end_id)
                         .map(|(kind, id, _, _)| (if kind == 3 { 1 } else { 2 }, id));
-                    let turf_idx = u32::from(sy) * (self.maxx.max(1) as u32) + u32::from(sx);
+                    let maxx = u64::from(self.maxx.max(1) as u32);
+                    let maxy = u64::from(self.maxy.max(1) as u32);
+                    let Some(turf_idx) = u64::from(sz)
+                        .checked_mul(maxy)
+                        .and_then(|v| v.checked_add(u64::from(sy)))
+                        .and_then(|v| v.checked_mul(maxx))
+                        .and_then(|v| v.checked_add(u64::from(sx)))
+                        .and_then(|v| u32::try_from(v).ok())
+                    else {
+                        continue;
+                    };
                     let pkt = crate::byond_media::MissilePacket {
                         app_id,
                         start_x: sx,
@@ -3179,7 +3190,7 @@ impl Vm {
         Some(ClientMap { eye, extent, atoms })
     }
 
-    pub(super) fn send_views(&mut self) {
+    pub(crate) fn send_views(&mut self) {
         let _ = self.send_views_for(None);
     }
 
@@ -3730,7 +3741,7 @@ impl Vm {
         true
     }
 
-    fn send_views_for(&mut self, selected: Option<ObjId>) -> bool {
+    pub(super) fn send_views_for(&mut self, selected: Option<ObjId>) -> bool {
         match selected {
             Some(client) => {
                 let mut sent: smallvec::SmallVec<[ObjId; 8]> = smallvec::SmallVec::new();
@@ -4407,7 +4418,13 @@ impl Vm {
                 paced(pending,self.tick_count.wrapping_add(u64::from(id.0)))
             });
             let (mut native_views, mut native_spent) = (0usize, Duration::ZERO);
-            if self.clients.values().any(|c| c.native.is_some()) {
+            let open_mirror = match selected {
+                None => self.clients.values().any(|c| c.native.is_some()),
+                Some(batch) => batch
+                    .iter()
+                    .any(|id| self.clients.get(id).is_some_and(|c| c.native.is_some())),
+            };
+            if open_mirror {
                 let mut mirror = std::mem::take(&mut self.caches.native_mirror);
                 mirror.open(self);
                 self.caches.native_mirror = mirror;

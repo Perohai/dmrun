@@ -70,6 +70,50 @@ pub(super) fn chains(vm: &Vm, id: ObjId) -> Option<Chains<'_>> {
     vm.ext.animations.get(&id).map(|tracks| Chains::Plain(tracks))
 }
 
+fn hash_json_value(v: &serde_json::Value, h: &mut impl std::hash::Hasher) {
+    use serde_json::Value;
+    match v {
+        Value::Null => 0u8.hash(h),
+        Value::Bool(b) => {
+            1u8.hash(h);
+            b.hash(h);
+        }
+        Value::Number(n) => {
+            if let Some(u) = n.as_u64() {
+                2u8.hash(h);
+                u.hash(h);
+            } else if let Some(i) = n.as_i64() {
+                3u8.hash(h);
+                i.hash(h);
+            } else if let Some(f) = n.as_f64() {
+                4u8.hash(h);
+                f.to_bits().hash(h);
+            } else {
+                5u8.hash(h);
+            }
+        }
+        Value::String(s) => {
+            6u8.hash(h);
+            s.hash(h);
+        }
+        Value::Array(items) => {
+            7u8.hash(h);
+            items.len().hash(h);
+            for item in items {
+                hash_json_value(item, h);
+            }
+        }
+        Value::Object(map) => {
+            8u8.hash(h);
+            map.len().hash(h);
+            for (k, val) in map {
+                k.hash(h);
+                hash_json_value(val, h);
+            }
+        }
+    }
+}
+
 pub(super) fn fingerprint(chains: Chains<'_>) -> u64 {
     let mut h = foldhash::fast::FixedState::default().build_hasher();
     chains.len().hash(&mut h);
@@ -80,10 +124,19 @@ pub(super) fn fingerprint(chains: Chains<'_>) -> u64 {
             (s.time.to_bits(), s.easing, s.vars.len()).hash(&mut h);
             for (k, from_v, to_v) in &s.vars {
                 k.hash(&mut h);
-                from_v.to_string().hash(&mut h);
-                to_v.to_string().hash(&mut h);
+                hash_json_value(from_v, &mut h);
+                hash_json_value(to_v, &mut h);
             }
         }
+    }
+    h.finish()
+}
+
+fn track_source(source: u64, chains: Chains<'_>, now: f32) -> u64 {
+    let mut h = foldhash::fast::FixedState::default().build_hasher();
+    source.hash(&mut h);
+    for c in chains.iter() {
+        (!c.track.steps.is_empty() && c.track.running(now)).hash(&mut h);
     }
     h.finish()
 }
@@ -105,7 +158,26 @@ pub(super) struct Updates {
 }
 
 impl Updates {
-    pub(super) fn track(
+    /// If `target` already matches the previous view's animation entry, move it
+    /// into `current` and return `None` so callers skip building/cloning `NativeAppearance`.
+    /// Otherwise return `Some(resolved_source)` for `track_resolved`.
+    pub(super) fn keep_if_unchanged(&mut self, subject: &Subject, chains: Chains<'_>) -> Option<u64> {
+        let source = track_source(subject.source, chains, self.now);
+        if self
+            .previous
+            .get(&subject.target)
+            .is_some_and(|e| (e.id, e.serial, e.source) == (subject.id, subject.serial, source))
+        {
+            if let Some(entry) = self.previous.remove_entry(&subject.target) {
+                self.current.insert(entry.0, entry.1);
+            }
+            None
+        } else {
+            Some(source)
+        }
+    }
+
+    pub(super) fn track_resolved(
         &mut self,
         encoder: &mut LayerEncoder<'_>,
         Subject { id, target, serial, source }: Subject,
@@ -115,13 +187,6 @@ impl Updates {
         flags: u8,
         verbs: &[u16],
     ) {
-        let running: smallvec::SmallVec<[bool; 8]> = chains.iter()
-            .map(|c| !c.track.steps.is_empty() && c.track.running(self.now)).collect();
-        let source = mirror::hash_of((source, &running[..]));
-        if self.previous.get(&target).is_some_and(|e| (e.id, e.serial, e.source) == (id, serial, source)) {
-            self.current.extend(self.previous.remove_entry(&target));
-            return;
-        }
         let active: smallvec::SmallVec<[Chain<'_>; 4]> = chains
             .iter()
             .filter(|c| !c.track.steps.is_empty() && c.track.running(self.now))
@@ -215,5 +280,66 @@ impl Updates {
                 }));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::natives::AnimStep;
+    use serde_json::json;
+
+    fn plain_track(vars: Vec<(&'static str, serde_json::Value, serde_json::Value)>) -> Vec<AnimTrack> {
+        vec![AnimTrack {
+            start: 10.0,
+            loops: 1,
+            parallel: false,
+            steps: vec![AnimStep { time: 5.0, easing: 1, vars }],
+        }]
+    }
+
+    #[test]
+    fn fingerprint_parity_and_json_variant_sensitivity() {
+        let rich = plain_track(vec![
+            ("a", json!(null), json!(255)),
+            ("x", json!(-4), json!(12)),
+            ("y", json!(0.0), json!(1.5)),
+            ("c", json!("#ff0000"), json!([1, 0, 0, 0, 1, 0])),
+            ("flag", json!(true), json!(false)),
+            ("obj", json!({"a": 1, "b": "hi"}), json!({"a": 1, "b": "bye"})),
+        ]);
+        let same = rich.clone();
+        assert_eq!(fingerprint(Chains::Plain(&rich)), fingerprint(Chains::Plain(&same)));
+
+        // Every JSON variant / numeric representation difference must distinguish fingerprints,
+        // matching the previous JSON-stringification behavior without allocating.
+        let cases: &[(&str, serde_json::Value, serde_json::Value)] = &[
+            ("neg_zero_vs_pos_zero", json!(0.0), json!(-0.0)),
+            ("int_vs_float", json!(1), json!(1.0)),
+            ("null_vs_zero", json!(null), json!(0)),
+            ("bool_flip", json!(true), json!(false)),
+            ("string_diff", json!("abc"), json!("abd")),
+            ("array_len", json!([1, 2]), json!([1, 2, 3])),
+            ("array_order", json!([1, 2]), json!([2, 1])),
+            ("object_val", json!({"k": 1}), json!({"k": 2})),
+            ("object_key", json!({"k": 1}), json!({"m": 1})),
+        ];
+        for (label, a, b) in cases {
+            let ta = plain_track(vec![("v", a.clone(), json!(0))]);
+            let tb = plain_track(vec![("v", b.clone(), json!(0))]);
+            assert_ne!(
+                fingerprint(Chains::Plain(&ta)),
+                fingerprint(Chains::Plain(&tb)),
+                "fingerprint collision on {label}: {a} vs {b}"
+            );
+        }
+
+        // Track metadata differences also change fingerprint.
+        let mut diff_start = rich.clone();
+        diff_start[0].start = 11.0;
+        assert_ne!(fingerprint(Chains::Plain(&rich)), fingerprint(Chains::Plain(&diff_start)));
+        let mut diff_loops = rich.clone();
+        diff_loops[0].loops = 2;
+        assert_ne!(fingerprint(Chains::Plain(&rich)), fingerprint(Chains::Plain(&diff_loops)));
     }
 }

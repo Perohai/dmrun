@@ -79,7 +79,7 @@ impl NativeView {
         let bodies: HashMap<u32, &[u8]> = self.palette.entries.iter().map(|(body, &id)| (id, &body[4..]))
             .chain(self.palette.superseded.iter().map(|(id, body)| (*id, &body[4..])))
             .collect();
-        let looks = self.known.atoms().filter_map(|(_, atom)| atom.look.as_ref()).chain(&self.held);
+        let looks = self.known.atoms().filter_map(|(_, atom)| atom.look.as_ref()).chain(self.held_looks());
         let pins = self.sent_anims.values().flat_map(|entry| &entry.pins);
         for id in looks.flat_map(|look| look.pins.iter().chain([&look.appearance])).chain(pins) {
             let held = model.appearances.get(id);
@@ -137,7 +137,7 @@ impl NativeView {
         let mut images: Vec<_> = self.images.ids().collect();
         images.sort_by_key(|id| id.0);
         told.insert("images".into(), format!("{images:?}"));
-        let mut held: Vec<_> = self.held.iter().map(|look| keys.get(&Rc::as_ptr(look))).collect();
+        let mut held: Vec<_> = self.held_looks().map(|look| keys.get(&Rc::as_ptr(look))).collect();
         held.sort();
         told.insert("held".into(), format!("{held:?}"));
         told.insert("anchor".into(), format!("{:?}", self.anchor));

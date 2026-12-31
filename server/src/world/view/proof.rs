@@ -430,6 +430,24 @@ impl Dependencies {
     }
 
     #[inline]
+    pub(in crate::world) fn still_valid(&self, vm: &Vm) -> bool {
+        debug_assert!(self.native);
+        debug_assert!(self.interned.is_empty());
+        debug_assert!(self.turf_children.is_empty());
+        debug_assert!(self.animation.is_none());
+        debug_assert!(self.child_animations.is_empty());
+        self.lists_valid.as_ref().is_none_or(|v| v.get())
+            && self
+                .children
+                .iter()
+                .all(|(id, stamp)| vm.obj(*id).is_some_and(|o| stamp.current_non_turf(o)))
+            && (self.icon_resources.is_empty()
+                || self.icon_resources.iter().all(|(id, file)| {
+                    vm.ext.icons.get(id).and_then(|i| i.ready_resource()) == Some(file)
+                }))
+    }
+
+    #[inline]
     fn matches(&self, vm: &Vm, id: ObjId, scratch: &mut Vec<Input>) -> bool {
         self.matches_inner(vm, id, scratch, true)
     }
@@ -577,14 +595,17 @@ impl Watch {
         let mut lists = Vec::new();
         if deps.atom(vm, id, 0, &mut lists).is_none() { return Self::Unknown; }
         if let Some(Value::List(verbs)) = vm.obj(id).and_then(|o| o.vars.get_sym(sym::VERBS)) { lists.push(verbs.clone()); }
-        lists.sort_unstable_by_key(Rc::as_ptr);
-        lists.dedup_by(|a, b| Rc::ptr_eq(a, b));
-        let valid = Rc::new(std::cell::Cell::new(true));
-        for list in lists {
-            let Ok(mut list) = list.try_borrow_mut() else { return Self::Unknown };
-            if !list.watch_owner(id) {
-                list.watch_items(&valid);
-                deps.lists_valid = Some(valid.clone());
+        if !lists.is_empty() {
+            lists.sort_unstable_by_key(Rc::as_ptr);
+            lists.dedup_by(|a, b| Rc::ptr_eq(a, b));
+            for list in lists {
+                let Ok(mut list) = list.try_borrow_mut() else { return Self::Unknown };
+                if !list.watch_owner(id) {
+                    let valid = deps
+                        .lists_valid
+                        .get_or_insert_with(|| Rc::new(std::cell::Cell::new(true)));
+                    list.watch_items(valid);
+                }
             }
         }
         for (interned, _) in std::mem::take(&mut deps.interned) {
@@ -594,14 +615,17 @@ impl Watch {
         if deps.children.is_empty() && deps.icon_resources.is_empty() && deps.lists_valid.is_none() {
             Self::Told
         } else {
+            deps.children.shrink_to_fit();
+            deps.icon_resources.shrink_to_fit();
             Self::Polled(Box::new(deps))
         }
     }
 
-    pub(in crate::world) fn holds(&self, vm: &Vm, id: ObjId, scratch: &mut Vec<Input>) -> bool {
+    #[inline]
+    pub(in crate::world) fn holds(&self, vm: &Vm) -> bool {
         match self {
             Self::Told => true,
-            Self::Polled(deps) => deps.matches(vm, id, scratch),
+            Self::Polled(deps) => deps.still_valid(vm),
             Self::Unknown => false,
         }
     }

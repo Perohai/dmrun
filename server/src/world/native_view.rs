@@ -98,8 +98,10 @@ pub struct NativeView {
     turfs: Option<grid_window::Cells>,
     palette: AppearanceTable,
     looks: HashMap<u64, Rc<known::Look>>,
-    /// Looks in use outside of `known`.
-    held: Vec<Rc<known::Look>>,
+    /// Looks in use outside of `known` (client, visible areas, private images).
+    held_client: Option<Rc<known::Look>>,
+    held_areas: HashMap<ObjId, Rc<known::Look>>,
+    held_images: HashMap<ObjId, Rc<known::Look>>,
     known: known::Known,
     /// Atoms that count as drawn because a private image hangs on them.
     hosts: crate::fast::HashSet<ObjId>,
@@ -231,16 +233,26 @@ impl NativeView {
     pub(super) fn list_index(&self, verb: u16, arg: usize) -> Option<u16> {
         self.lists.iter().position(|&l| l == (verb, arg)).map(|list| list as u16)
     }
+
+    #[cfg(test)]
+    fn held_looks(&self) -> impl Iterator<Item = &Rc<known::Look>> {
+        self.held_client
+            .iter()
+            .chain(self.held_areas.values())
+            .chain(self.held_images.values())
+    }
 }
 
 /// Appearance IDs are local to the connection. Keep both the preceding and the
 /// current view pinned until the client has received every changed binding.
 #[derive(Default)]
 struct AppearanceTable {
-    entries: HashMap<Vec<u8>, u32>,
+    entries: HashMap<Rc<[u8]>, u32>,
+    /// Reverse index from active appearance ID to its `entries` key for O(1) `retire()`.
+    by_id: Vec<Option<Rc<[u8]>>>,
     /// Superseded `(id, body)` entries kept until `finish_view` frees them after
     /// DreamSeeker finishes processing the current view's removals and updates.
-    superseded: Vec<(u32, Vec<u8>)>,
+    superseded: Vec<(u32, Rc<[u8]>)>,
     used: Vec<bool>,
     recording: Option<smallvec::SmallVec<[u32; 2]>>,
     free: Vec<u32>,
@@ -249,16 +261,20 @@ struct AppearanceTable {
 
 impl AppearanceTable {
     fn intern(&mut self, mut body: Vec<u8>, frames: &mut Vec<(u16, Vec<u8>)>) -> u32 {
-        let id = if let Some(&id) = self.entries.get(&body) {
+        let id = if let Some(&id) = self.entries.get(body.as_slice()) {
             id
         } else {
             let id = self.free.pop().unwrap_or_else(|| {
                 self.next += 1;
                 if self.next == 0xffff { self.next += 1; }
-                self.used.resize(self.next as usize + 1, false);
+                let len = self.next as usize + 1;
+                self.used.resize(len, false);
+                self.by_id.resize(len, None);
                 self.next
             });
-            self.entries.insert(body.clone(), id);
+            let key: Rc<[u8]> = Rc::from(body.as_slice());
+            self.entries.insert(Rc::clone(&key), id);
+            self.by_id[id as usize] = Some(key);
             body[..4].copy_from_slice(&id.to_le_bytes());
             frames.push((T_APPEARANCE, body));
             id
@@ -268,38 +284,56 @@ impl AppearanceTable {
         id
     }
 
-    /// Retire `id` from `entries` without immediately recycling it so an intra-view
-    /// handoff allocates and emits a fresh `T_APPEARANCE` ID while DreamSeeker may
-    /// still drop `id` when its previous holder unbinds in the same view.
+    /// O(1) retirement of `id` from `entries` without immediately recycling it so an
+    /// intra-view handoff allocates and emits a fresh `T_APPEARANCE` ID while DreamSeeker
+    /// may still drop `id` when its previous holder unbinds in the same view.
     #[cold]
     fn retire(&mut self, id: u32) {
-        let mut moved = None;
-        self.entries.retain(|body, &mut cur| {
-            if cur == id {
-                moved = Some((cur, body.clone()));
-                false
-            } else {
-                true
+        let Some(key) = self.by_id.get_mut(id as usize).and_then(Option::take) else {
+            return;
+        };
+        self.entries.remove(&key);
+        self.superseded.push((id, key));
+    }
+
+    fn sweep_live(&mut self, live_ids: impl Iterator<Item = u32>) {
+        self.used.fill(false);
+        for id in live_ids {
+            if let Some(slot) = self.used.get_mut(id as usize) {
+                *slot = true;
             }
+        }
+        self.sweep_marked();
+    }
+
+    fn sweep_marked(&mut self) {
+        self.entries.retain(|_, id| {
+            let keep = self.used[*id as usize];
+            if !keep {
+                self.by_id[*id as usize] = None;
+                self.free.push(*id);
+            }
+            keep
         });
-        if let Some(entry) = moved {
-            self.superseded.push(entry);
+        if !self.superseded.is_empty() {
+            let mut kept = Vec::new();
+            for (id, body) in std::mem::take(&mut self.superseded) {
+                if !self.used[id as usize] {
+                    self.free.push(id);
+                } else if !self.entries.contains_key(&body) {
+                    self.entries.insert(Rc::clone(&body), id);
+                    self.by_id[id as usize] = Some(body);
+                } else {
+                    kept.push((id, body));
+                }
+            }
+            self.superseded = kept;
         }
     }
 
+    #[cfg(test)]
     fn finish_view(&mut self) {
-        self.entries.retain(|_, id| {
-            if self.used[*id as usize] { true } else {
-                self.free.push(*id);
-                false
-            }
-        });
-        self.superseded.retain(|&(id, _)| {
-            if self.used[id as usize] { true } else {
-                self.free.push(id);
-                false
-            }
-        });
+        self.sweep_marked();
         self.used.fill(false);
     }
 }
@@ -1036,7 +1070,11 @@ fn encode_filter(b: &mut Vec<u8>, f: &NativeFilter) {
 
 /// Complete 516.1689 type-38 appearance definition body.
 fn encode_appearance(name: &str, slot: Option<u32>, flags: u8, app: &NativeAppearance, verb_ids: &[u16], layers: &[Vec<u32>; 2]) -> Vec<u8> {
-    let mut b = Vec::new();
+    encode_appearance_slices(name, slot, flags, app, verb_ids, &[&layers[0], &layers[1]])
+}
+
+fn encode_appearance_slices(name: &str, slot: Option<u32>, flags: u8, app: &NativeAppearance, verb_ids: &[u16], layers: &[&[u32]; 2]) -> Vec<u8> {
+    let mut b = Vec::with_capacity(96);
     push_u32(&mut b, 0); // filled by the per-client appearance table
     push_str(&mut b, name);
     b.push(0);
@@ -1082,7 +1120,7 @@ fn encode_appearance(name: &str, slot: Option<u32>, flags: u8, app: &NativeAppea
     for &id in verb_ids { push_u16(&mut b, id); }
     for ids in layers {
         push_u16(&mut b, ids.len() as u16);
-        for &id in ids { push_u32(&mut b, id); }
+        for &id in *ids { push_u32(&mut b, id); }
     }
     // DreamDaemon has already sorted by the exact layer, all floating ones go out as FLOAT_LAYER.
     b.extend(if app.layer < 0.0 { -1f32 } else { app.layer }.to_le_bytes());
@@ -1241,11 +1279,14 @@ impl LayerEncoder<'_> {
 
     fn encode(&mut self, app: &NativeAppearance, name: &str, flags: u8, verb_ids: &[u16], slot: Option<u32>) -> u32 {
         self.unsupported |= app.unsupported;
-        let mut layers = [Vec::new(), Vec::new()];
+        let mut layers = [smallvec::SmallVec::<[u32; 4]>::new(), smallvec::SmallVec::<[u32; 4]>::new()];
         for (ids, children) in layers.iter_mut().zip([&app.overlays, &app.underlays]) {
+            if children.is_empty() { continue; }
             // DreamSeeker draws them in the order sent, whatever their layers are.
-            let mut children: Vec<_> = children.iter().collect();
-            children.sort_by(|a, b| a.layer.total_cmp(&b.layer));
+            let mut children: smallvec::SmallVec<[&NativeAppearance; 8]> = children.iter().collect();
+            if children.len() > 1 {
+                children.sort_by(|a, b| a.layer.total_cmp(&b.layer));
+            }
             for child in children {
                 if ids.len() == usize::from(u16::MAX) {
                     self.unsupported |= TRUNCATED_LAYERS;
@@ -1267,7 +1308,10 @@ impl LayerEncoder<'_> {
         if let std::borrow::Cow::Owned(text) = native_inline_icons(&app.maptext, |path| self.slot(path)) {
             resolved.to_mut().maptext = text;
         }
-        self.palette.intern(encode_appearance(name, slot, flags, &resolved, verb_ids, &layers), self.frames)
+        self.palette.intern(
+            encode_appearance_slices(name, slot, flags, &resolved, verb_ids, &[&layers[0], &layers[1]]),
+            self.frames,
+        )
     }
 
     fn cursor(&mut self, cursor: Cursor, owner: &NativeAppearance) -> Cursor {
@@ -1287,19 +1331,36 @@ impl LayerEncoder<'_> {
 }
 
 /// Hidden cells use the reserved empty appearance. DreamDaemon writes even a pair as a sentinel run.
+#[cfg_attr(not(test), allow(dead_code))]
 fn encode_runs(cells: &[u32]) -> Vec<u8> {
     let mut out = Vec::new();
-    for run in cells.chunk_by(|a, b| a == b) {
-        push_u32(&mut out, run[0]);
-        let mut left = run.len() - 1;
+    encode_runs_into(&mut out, cells.iter().copied());
+    out
+}
+
+fn encode_runs_into(out: &mut Vec<u8>, mut cells: impl Iterator<Item = u32>) {
+    let Some(mut cur) = cells.next() else { return };
+    let mut run_len = 1usize;
+    let push_run = |out: &mut Vec<u8>, value: u32, len: usize| {
+        push_u32(out, value);
+        let mut left = len - 1;
         while left > 0 {
             let n = left.min(256);
-            push_u32(&mut out, TURF_GRID_SENTINEL);
+            push_u32(out, TURF_GRID_SENTINEL);
             out.push((n - 1) as u8);
             left -= n;
         }
+    };
+    for v in cells {
+        if v == cur {
+            run_len += 1;
+        } else {
+            push_run(out, cur, run_len);
+            cur = v;
+            run_len = 1;
+        }
     }
-    out
+    push_run(out, cur, run_len);
 }
 
 pub(crate) fn validate_preload_rsc_url(raw: &str) -> String {
@@ -1609,8 +1670,21 @@ impl Vm {
     }
 
     pub(crate) fn native_client_caps(&self) -> crate::byond_native::ClientCapabilities {
+        self.native_client_caps_cached(&self.caches.native_mirror)
+    }
+
+    fn native_client_caps_cached(&self, mirror: &Mirror) -> crate::byond_native::ClientCapabilities {
+        let gen = (self.hot_types.len(), self.hot_procs.len(), self.hot_proc_chains.len());
+        if let Some((cached_gen, caps)) = mirror.client_caps.get() {
+            if cached_gen == gen {
+                return caps;
+            }
+        }
         let mut caps = crate::byond_native::ClientCapabilities::default();
-        let Some(client_root) = self.find_type("/client") else { return caps };
+        let Some(client_root) = self.find_type("/client") else {
+            mirror.client_caps.set(Some((gen, caps)));
+            return caps;
+        };
         let atom_root = self.find_type("/atom");
         for ty in self.all_type_indices() {
             let client = self.is_subtype(ty, client_root);
@@ -1658,6 +1732,7 @@ impl Vm {
             Some(dm::constants::Constant::String(_)) => ResourceLoading::OnDemand,
             _ => ResourceLoading::Preload,
         };
+        mirror.client_caps.set(Some((gen, caps)));
         caps
     }
 
@@ -1820,11 +1895,13 @@ impl Vm {
         laps.mark("map");
         let (images, omitted) = images::collect(self, client, mirror);
         let mut unsupported = omitted;
-        let hosts: crate::fast::HashSet<_> = images.iter().filter(|i| matches!(i.host_kind, 1 | 2)).map(|i| ObjId(i.host)).collect();
-        for &host in hosts.symmetric_difference(&view.hosts) {
-            if view.known.get(host).is_some() { view.known.note(host); }
+        if !images.is_empty() || !view.hosts.is_empty() {
+            let hosts: crate::fast::HashSet<_> = images.iter().filter(|i| matches!(i.host_kind, 1 | 2)).map(|i| ObjId(i.host)).collect();
+            for &host in hosts.symmetric_difference(&view.hosts) {
+                if view.known.get(host).is_some() { view.known.note(host); }
+            }
+            view.hosts = hosts;
         }
-        view.hosts = hosts;
         view.known.settle(self, mirror, mob, sight, &view.hosts);
         laps.mark("atoms");
         let mut extras = HashMap::default();
@@ -1835,9 +1912,16 @@ impl Vm {
         if scene.truncated { unsupported |= TRUNCATED_LAYERS; }
         view.known.replace_extras(mirror, extras, &screen_order);
         laps.mark("visual");
-        let mut areas = view.known.areas();
-        areas.retain(|&area| mirror.record(self, area).is_some());
         let changed = view.known.take_changed(mob);
+        let mut areas = if changed.is_empty()
+            && !view.known.grid_dirty()
+            && view.turfs.as_ref().is_some_and(|t| t.window == window)
+        {
+            view.held_areas.keys().copied().collect()
+        } else {
+            view.known.active_areas(mob)
+        };
+        areas.retain(|&area| mirror.record(self, area).is_some());
         let mut own_lists = HashMap::default();
         for &id in changed.iter().chain(&areas).filter(|&&id| id != mob) {
             if let Some(record) = mirror.known(id) { view.learn_verbs(self, id, record, sight, &mut own_lists, &mut frames); }
@@ -1893,7 +1977,7 @@ impl Vm {
             || view.popup_menus_hidden != Some(popup_menus_hidden)
             || view.resource_package.as_deref() != Some(resource_package.as_str())
         {
-            let mut caps = self.native_client_caps();
+            let mut caps = self.native_client_caps_cached(mirror);
             let package_changed = match &view.resource_package {
                 Some(sent) => *sent != resource_package,
                 None => self.native_compiled_resource_package() != resource_package,
@@ -1923,7 +2007,6 @@ impl Vm {
                 frames: &mut frames, unsupported: 0,
             },
         };
-        let mut held = Vec::with_capacity(1 + areas.len() + images.len());
         let client_key = mirror::hash_of(("client", client_mouse, &client_cursor, &view.client_verb_ids, dresser.icon_size));
         let client_app = || {
             let mut app = parse_appearance_with_defaults("{}", false, self.world_icon_size());
@@ -1932,7 +2015,120 @@ impl Vm {
             app.cursors.pointers[0] = client_cursor.clone();
             app
         };
-        let client_look = dresser.look(client_key, |encoder| encoder.appearance(&client_app(), "client", 0, &view.client_verb_ids));
+
+        // Precompute keys for visible areas and private images so leaving/changing
+        // `view.held_*` looks are released and retired BEFORE any new looks are dressed.
+        let mut area_entries: smallvec::SmallVec<[(ObjId, u64); 8]> = smallvec::SmallVec::with_capacity(areas.len());
+        for &id in &areas {
+            let Some(record) = mirror.known(id) else { continue };
+            let verbs: &[u16] = own_lists.get(&id).or_else(|| view.type_verbs.get(&record.ty)).map_or(&[], |ids: &Rc<[u16]>| ids);
+            area_entries.push((id, dresser.key(id, record, None, verbs)));
+        }
+        let mut image_entries: smallvec::SmallVec<[(usize, ObjId, u64); 8]> = smallvec::SmallVec::with_capacity(images.len());
+        for (idx, image) in images.iter().enumerate() {
+            let Some(record) = mirror.known(image.id) else { continue };
+            let key = mirror::hash_of(("image", record.key, image.invisibility, image.image_override, image.explicit_dir));
+            image_entries.push((idx, image.id, key));
+        }
+
+        // Release looks owned by the client, atoms, areas, or images leaving or changing
+        // appearance in this view BEFORE dressing replacements so intra-view handoffs see
+        // `strong_count == 1` and retire parent + child overlay IDs regardless of order.
+        // Only looks whose holder is *leaving* this view eagerly retire `pins` before
+        // dressing (changing movables may only have shifted pixel/step offsets while
+        // keeping the exact same encoded appearance ID on DreamSeeker).
+        let mut departing: smallvec::SmallVec<[std::rc::Weak<known::Look>; 8]> = Default::default();
+        let mut depart_look = |old: Rc<known::Look>, palette: &mut AppearanceTable| {
+            if Rc::strong_count(&old) == 1 {
+                for &pin in &old.pins {
+                    palette.retire(pin);
+                }
+            } else {
+                departing.push(Rc::downgrade(&old));
+            }
+        };
+        if let Some(old) = view.held_client.as_ref() {
+            let keep = dresser.looks.get(&client_key).is_some_and(|cur| Rc::ptr_eq(cur, old));
+            if !keep {
+                view.held_client = None;
+            }
+        }
+        let mut changed_keys: smallvec::SmallVec<[Option<u64>; 16]> = smallvec::SmallVec::with_capacity(changed.len());
+        for &id in &changed {
+            let extra = view.known.extra(id);
+            let on_map = view.known.on_map(id);
+            let Some(record) = mirror.known(id).filter(|_| on_map || extra.is_some()) else {
+                if let Some(old) = view.known.get_mut(id).and_then(|atom| atom.look.take()) {
+                    depart_look(old, dresser.encoder.palette);
+                }
+                changed_keys.push(None);
+                continue;
+            };
+            let screen_loc = extra.and_then(|extra| extra.screen_loc.as_ref());
+            let verbs: &[u16] = if id == mob { &view.mob_verb_ids } else {
+                own_lists.get(&id).or_else(|| view.type_verbs.get(&record.ty)).map_or(&[], |ids: &Rc<[u16]>| ids)
+            };
+            let key = dresser.key(id, record, screen_loc, verbs);
+            let keep = view.known.get(id).and_then(|atom| atom.look.as_ref())
+                .is_some_and(|old| dresser.looks.get(&key).is_some_and(|cur| Rc::ptr_eq(cur, old)));
+            if !keep {
+                if let Some(atom) = view.known.get_mut(id) { atom.look = None; }
+            }
+            changed_keys.push(Some(key));
+        }
+        if !view.held_areas.is_empty() {
+            let area_key_map: Option<HashMap<ObjId, u64>> = (area_entries.len() > 16)
+                .then(|| area_entries.iter().copied().collect());
+            let mut drop_areas: smallvec::SmallVec<[(ObjId, bool); 8]> = Default::default();
+            for (&aid, old) in &view.held_areas {
+                let new_key = match &area_key_map {
+                    Some(map) => map.get(&aid).copied(),
+                    None => area_entries.iter().find(|&&(id, _)| id == aid).map(|&(_, k)| k),
+                };
+                let keep = new_key.is_some_and(|k| dresser.looks.get(&k).is_some_and(|cur| Rc::ptr_eq(cur, old)));
+                if !keep { drop_areas.push((aid, new_key.is_none())); }
+            }
+            for (aid, left) in drop_areas {
+                if let Some(old) = view.held_areas.remove(&aid) {
+                    if left { depart_look(old, dresser.encoder.palette); }
+                }
+            }
+        }
+        if !view.held_images.is_empty() {
+            let image_key_map: Option<HashMap<ObjId, u64>> = (image_entries.len() > 16)
+                .then(|| image_entries.iter().map(|&(_, id, k)| (id, k)).collect());
+            let mut drop_images: smallvec::SmallVec<[(ObjId, bool); 8]> = Default::default();
+            for (&img_id, old) in &view.held_images {
+                let new_key = match &image_key_map {
+                    Some(map) => map.get(&img_id).copied(),
+                    None => image_entries.iter().find(|&&(_, id, _)| id == img_id).map(|&(_, _, k)| k),
+                };
+                let keep = new_key.is_some_and(|k| dresser.looks.get(&k).is_some_and(|cur| Rc::ptr_eq(cur, old)));
+                if !keep { drop_images.push((img_id, new_key.is_none())); }
+            }
+            for (img_id, left) in drop_images {
+                if let Some(old) = view.held_images.remove(&img_id) {
+                    if left { depart_look(old, dresser.encoder.palette); }
+                }
+            }
+        }
+        for weak in departing {
+            if let Some(look) = weak.upgrade() {
+                if Rc::strong_count(&look) == 2 {
+                    for &pin in &look.pins {
+                        dresser.encoder.palette.retire(pin);
+                    }
+                }
+            }
+        }
+
+        let client_look = if let Some(kept) = view.held_client.clone() {
+            kept
+        } else {
+            let look = dresser.look(client_key, |encoder| encoder.appearance(&client_app(), "client", 0, &view.client_verb_ids));
+            view.held_client = Some(look.clone());
+            look
+        };
         if view.client_app_id != Some(client_look.appearance) {
             let mut body = client_look.appearance.to_le_bytes().to_vec();
             body.extend([0; 8]);
@@ -1956,35 +2152,11 @@ impl Vm {
             let kind = if kind == 3 { T_MOB_POSITION } else { T_OBJ_POSITION };
             (seat, streams::Placed { kind, on_map: true, position: center, dir: 2, offset: [0; 4], step: default_step, appearance: 0 })
         });
-        // Release looks owned by atoms leaving or changing appearance in this view
-        // before dressing replacements so intra-view handoffs see `strong_count == 1`
-        // regardless of tile iteration order.
-        for &id in &changed {
-            let extra = view.known.extra(id);
-            let on_map = view.known.on_map(id);
-            let Some(record) = mirror.known(id).filter(|_| on_map || extra.is_some()) else {
-                if let Some(atom) = view.known.get_mut(id) { atom.look = None; }
-                continue;
-            };
-            let screen_loc = extra.and_then(|extra| extra.screen_loc.as_ref());
-            let verbs: &[u16] = if id == mob { &view.mob_verb_ids } else {
-                own_lists.get(&id).or_else(|| view.type_verbs.get(&record.ty)).map_or(&[], |ids: &Rc<[u16]>| ids)
-            };
-            let key = dresser.key(id, record, screen_loc, verbs);
-            let keep = view.known.get(id).and_then(|atom| atom.look.as_ref())
-                .is_some_and(|old| dresser.looks.get(&key).is_some_and(|cur| Rc::ptr_eq(cur, old)));
-            if !keep {
-                if let Some(atom) = view.known.get_mut(id) { atom.look = None; }
-            }
-        }
         let mut moves: Vec<known::Move> = Vec::with_capacity(changed.len());
         let mut attachments = None;
-        for &id in &changed {
+        for (&id, key_opt) in changed.iter().zip(changed_keys) {
             let known = &mut view.known;
-            let extra = known.extra(id).cloned();
-            let on_map = known.on_map(id);
-            let record = mirror.known(id).filter(|_| on_map || extra.is_some());
-            let Some(record) = record else {
+            let Some(key) = key_opt else {
                 known.animated.remove(&id);
                 if let Some(turf) = self.obj(id).filter(|o| o.kind == Kind::Turf) { known.set_turf(turf.xyz, 0); }
                 let old = known.get(id).and_then(|atom| atom.placed);
@@ -1995,16 +2167,26 @@ impl Vm {
                 known.remove(id);
                 continue;
             };
+            let extra = known.extra(id).cloned();
+            let on_map = known.on_map(id);
+            let record = mirror.known(id).unwrap();
             let screen_loc = extra.as_ref().and_then(|extra| extra.screen_loc.as_ref());
             let verbs: &[u16] = if id == mob { &view.mob_verb_ids } else {
                 own_lists.get(&id).or_else(|| view.type_verbs.get(&record.ty)).map_or(&[], |ids: &Rc<[u16]>| ids)
             };
-            let look = dresser.dress(id, record, screen_loc, verbs);
+            let look = match known.get(id).and_then(|atom| atom.look.clone()) {
+                Some(kept) => kept,
+                None => dresser.dress_with_key(id, key, record, screen_loc, verbs),
+            };
             if look.unsupported & OMIT_RESOURCES != 0 { known.unsettled.insert(id); }
             known.set_look(id, record.stamp, Some(look.clone()));
             if record.animated { known.animated.insert(id); } else { known.animated.remove(&id); }
             if record.kind == Kind::Turf {
-                if on_map { known.set_turf(self.atom_var_coords(id), look.appearance); }
+                if on_map {
+                    known.set_turf(self.atom_var_coords(id), look.appearance);
+                } else {
+                    known.set_turf(self.atom_var_coords(id), 0);
+                }
                 continue;
             }
             let at = if on_map { self.coords(id).unwrap_or_default() } else { extra.map_or((0, 0, 0), |extra| extra.at) };
@@ -2053,83 +2235,137 @@ impl Vm {
             // At the next tick's time a one-tick animation would already be over.
             now: self.caches.view_time.unwrap_or(self.time),
         };
-        if let Some(chains) = animation::chains(self, client) {
-            let mut app = client_app();
-            [app.pixel_x, app.pixel_y, app.pixel_w, app.pixel_z] = pixel;
-            let source = mirror::hash_of((mirror.tracks(self, client), client_key, pixel.map(f32::to_bits)));
-            let subject = animation::Subject { id: client, target: CLIENT_TARGET, serial: 0, source };
-            animations.track(&mut dresser.encoder, subject, chains, &app, "client", 0, &view.client_verb_ids);
+        let has_any_anims = !self.ext.animations.is_empty() || !self.ext.chains.is_empty();
+        if has_any_anims {
+            if let Some(chains) = animation::chains(self, client) {
+                let source = mirror::hash_of((mirror.tracks(self, client), client_key, pixel.map(f32::to_bits)));
+                let subject = animation::Subject { id: client, target: CLIENT_TARGET, serial: 0, source };
+                if let Some(source) = animations.keep_if_unchanged(&subject, chains) {
+                    let mut app = client_app();
+                    [app.pixel_x, app.pixel_y, app.pixel_w, app.pixel_z] = pixel;
+                    let subject = animation::Subject { source, ..subject };
+                    animations.track_resolved(&mut dresser.encoder, subject, chains, &app, "client", 0, &view.client_verb_ids);
+                }
+            }
         }
-        let mut cells = grid_window::Cells::new(window);
-        for (at, (turf, area)) in view.known.grid().enumerate() { (cells.turfs[at], cells.areas[at]) = (turf, area); }
-        let area_verbs = |record: &mirror::Record, id: ObjId| own_lists.get(&id).or_else(|| view.type_verbs.get(&record.ty)).cloned().unwrap_or_default();
-        areas.retain(|area| cells.areas.contains(&area.0));
-        for &id in &areas {
-            let Some(record) = mirror.known(id) else { continue };
-            let look = dresser.dress(id, record, None, &area_verbs(record, id));
-            cells.area_apps.insert(id.0, look.appearance);
-            held.push(look);
-        }
-        for id in view.known.animated.iter().copied().chain(areas.iter().copied()) {
-            let Some(chains) = animation::chains(self, id) else { continue };
-            let source = mirror.tracks(self, id);
-            let Some(record) = mirror.known(id) else { continue };
-            let extra = view.known.extra(id);
-            let screen_loc = extra.and_then(|extra| extra.screen_loc.as_ref());
-            let target = match record.kind {
-                Kind::Turf => visual::turf_reference(self, self.atom_var_coords(id)).map(|id| (1, id)),
-                Kind::Mob => Some((3, view.wire.wire(id))),
-                Kind::Area => Some((4, id.0)),
-                _ => Some((2, view.wire.wire(id))),
+        let mut area_apps: smallvec::SmallVec<[(u32, u32); 8]> = smallvec::SmallVec::with_capacity(area_entries.len());
+        for &(id, key) in &area_entries {
+            let look = if let Some(kept) = view.held_areas.get(&id) {
+                kept.clone()
+            } else {
+                let Some(record) = mirror.known(id) else { continue };
+                let verbs: &[u16] = own_lists.get(&id).or_else(|| view.type_verbs.get(&record.ty)).map_or(&[], |ids: &Rc<[u16]>| ids);
+                let look = dresser.dress_with_key(id, key, record, None, verbs);
+                view.held_areas.insert(id, look.clone());
+                look
             };
-            let Some(target) = target else { continue };
-            let serial = if record.kind.is_movable() { view.wire.serial(target.1) } else { 0 };
-            let verbs = if id == mob { Rc::from(&*view.mob_verb_ids) } else { area_verbs(record, id) };
-            let source = mirror::hash_of((source, dresser.key(id, record, screen_loc, &verbs)));
-            let parsed = record.parsed(self, id).clone();
-            let name = dresser.name(id, &parsed).into_owned();
-            let subject = animation::Subject { id, target, serial, source };
-            animations.track(&mut dresser.encoder, subject, chains, &on_screen(&parsed.app, screen_loc), &name, parsed.flags, &verbs);
+            area_apps.push((id.0, look.appearance));
+        }
+        if has_any_anims {
+            for id in view.known.animated.iter().copied().chain(area_entries.iter().map(|&(id, _)| id)) {
+                let Some(chains) = animation::chains(self, id) else { continue };
+                let source = mirror.tracks(self, id);
+                let Some(record) = mirror.known(id) else { continue };
+                let extra = view.known.extra(id);
+                let screen_loc = extra.and_then(|extra| extra.screen_loc.as_ref());
+                let target = match record.kind {
+                    Kind::Turf => visual::turf_reference(self, self.atom_var_coords(id)).map(|id| (1, id)),
+                    Kind::Mob => Some((3, view.wire.wire(id))),
+                    Kind::Area => Some((4, id.0)),
+                    _ => Some((2, view.wire.wire(id))),
+                };
+                let Some(target) = target else { continue };
+                let serial = if record.kind.is_movable() { view.wire.serial(target.1) } else { 0 };
+                let verbs: &[u16] = if id == mob { &view.mob_verb_ids } else {
+                    own_lists.get(&id).or_else(|| view.type_verbs.get(&record.ty)).map_or(&[], |ids: &Rc<[u16]>| ids)
+                };
+                let source = mirror::hash_of((source, dresser.key(id, record, screen_loc, verbs)));
+                let subject = animation::Subject { id, target, serial, source };
+                if let Some(source) = animations.keep_if_unchanged(&subject, chains) {
+                    let parsed = record.parsed(self, id);
+                    let name = dresser.catalog.map_or_else(|| std::borrow::Cow::Borrowed(parsed.name.as_str()), |catalog| self.view_name(id, Some(catalog)));
+                    let app = on_screen(&parsed.app, screen_loc);
+                    let subject = animation::Subject { source, ..subject };
+                    animations.track_resolved(&mut dresser.encoder, subject, chains, &app, &name, parsed.flags, verbs);
+                }
+            }
         }
         laps.mark("anim");
 
         let mut image_edits = Vec::new();
-        let mut image_apps = Vec::new();
-        let mut bindings = Vec::with_capacity(images.len());
-        for image in &images {
-            let Some(record) = mirror.known(image.id) else { continue };
-            let app = || {
-                let mut app = parse_appearance_with_defaults(record.json(), true, self.world_icon_size());
-                set_filter_numbers(&mut app, &self.filter_numbers(image.id));
-                app.invisibility = image.invisibility;
-                app.image_override = image.image_override;
-                app.explicit_layer_dir = image.explicit_dir;
-                app
+        let mut animated_images: smallvec::SmallVec<[(usize, ObjId, u64); 4]> = Default::default();
+        let mut bindings = Vec::with_capacity(image_entries.len());
+        for &(idx, img_id, key) in &image_entries {
+            let image = &images[idx];
+            let Some(record) = mirror.known(img_id) else { continue };
+            let look = if let Some(kept) = view.held_images.get(&img_id) {
+                kept.clone()
+            } else {
+                let look = dresser.look(key, |encoder| {
+                    let mut app = parse_appearance_with_defaults(record.json(), true, self.world_icon_size());
+                    set_filter_numbers(&mut app, &self.filter_numbers(img_id));
+                    app.invisibility = image.invisibility;
+                    app.image_override = image.image_override;
+                    app.explicit_layer_dir = image.explicit_dir;
+                    encoder.appearance(&app, "", 4, &[])
+                });
+                view.held_images.insert(img_id, look.clone());
+                look
             };
-            let key = mirror::hash_of(("image", record.key, image.invisibility, image.image_override, image.explicit_dir));
-            let look = dresser.look(key, |encoder| encoder.appearance(&app(), "", 4, &[]));
-            if animation::chains(self, image.id).is_some() { image_apps.push((image.id, key, app())); }
+            if has_any_anims && animation::chains(self, img_id).is_some() {
+                animated_images.push((idx, img_id, key));
+            }
             let host = match image.host_kind {
                 1 | 2 => view.wire.wire(ObjId(image.host)),
                 _ => image.host,
             };
-            let members = scene.children.get(&image.id).map_or_else(Vec::new, |m| visual::wire_members(m, &mut view.wire));
-            bindings.push((image.id, images::Binding { appearance: look.appearance, host_kind: image.host_kind, host, members }));
-            held.push(look);
+            let members = scene.children.get(&img_id).map_or_else(Vec::new, |m| visual::wire_members(m, &mut view.wire));
+            bindings.push((img_id, images::Binding { appearance: look.appearance, host_kind: image.host_kind, host, members }));
         }
         view.images.update(&bindings, &mut image_edits);
-        for (id, key, app) in image_apps {
+        for (idx, id, key) in animated_images {
             let (Some(handle), Some(chains)) = (view.images.handle(id), animation::chains(self, id)) else { continue };
             let subject = animation::Subject { id, target: (13, handle), serial: 0, source: mirror::hash_of((mirror.tracks(self, id), key)) };
-            animations.track(&mut dresser.encoder, subject, chains, &app, "", 4, &[]);
+            if let Some(source) = animations.keep_if_unchanged(&subject, chains) {
+                let Some(record) = mirror.known(id) else { continue };
+                let image = &images[idx];
+                let mut app = parse_appearance_with_defaults(record.json(), true, self.world_icon_size());
+                set_filter_numbers(&mut app, &self.filter_numbers(id));
+                app.invisibility = image.invisibility;
+                app.image_override = image.image_override;
+                app.explicit_layer_dir = image.explicit_dir;
+                let subject = animation::Subject { source, ..subject };
+                animations.track_resolved(&mut dresser.encoder, subject, chains, &app, "", 4, &[]);
+            }
         }
         unsupported |= dresser.encoder.unsupported;
         laps.mark("images");
 
         let screen = hud::members(&screen_order, &view.known, &mut view.wire);
         hud::update(&view.screen, &screen, &mut frames);
-        let sent_turfs = view.turfs.as_ref().filter(|_| !resized);
-        grid_window::update(sent_turfs, &cells, [geometry.0, geometry.1], &mut frames);
+        let areas_changed = match view.turfs.as_ref() {
+            Some(old) => {
+                old.area_apps.len() != area_apps.len()
+                    || area_apps.iter().any(|&(aid, app)| old.area_apps.get(&aid) != Some(&app))
+            }
+            None => true,
+        };
+        let need_cells = resized
+            || view.known.grid_dirty()
+            || areas_changed
+            || view.turfs.as_ref().is_none_or(|t| t.window != window);
+        let new_turfs = if need_cells {
+            let mut cells = grid_window::Cells::new(window);
+            for (at, (turf, area)) in view.known.grid().enumerate() { (cells.turfs[at], cells.areas[at]) = (turf, area); }
+            for &(aid, app) in &area_apps {
+                cells.area_apps.insert(aid, app);
+            }
+            let sent_turfs = view.turfs.as_ref().filter(|_| !resized);
+            grid_window::update(sent_turfs, &cells, [geometry.0, geometry.1], &mut frames);
+            Some(cells)
+        } else {
+            None
+        };
         let images_changed = !image_edits.is_empty();
         frames.append(&mut image_edits);
         let previous_camera = view.camera.filter(|_| view.geometry == Some(geometry) && view.mob == Some(mob));
@@ -2189,8 +2425,6 @@ impl Vm {
         frames.extend(animations.bodies.into_iter().map(|body| (crate::byond_media::ANIMATE, body)));
         laps.mark("movables");
 
-        held.push(client_look.clone());
-        view.held = held;
         view.sent_anims = animations.current;
         view.visual = visual;
         view.perspective = perspective;
@@ -2200,11 +2434,15 @@ impl Vm {
         view.geometry = Some(geometry);
         view.mob = Some(mob);
         view.camera = Some(camera);
-        view.turfs = Some(cells);
+        if let Some(cells) = new_turfs {
+            view.turfs = Some(cells);
+        }
         view.client_app_id = Some(client_look.appearance);
         view.tick_ms = Some(tick_ms);
         view.screen = screen;
-        if !frames.is_empty() { view.finish(sweep); }
+        if !frames.is_empty() || !view.palette.superseded.is_empty() {
+            view.finish(sweep);
+        }
         for &(bit, text) in REPORT_TEXT {
             if unsupported & bit != 0 && view.reported & bit == 0 {
                 view.reported |= bit;
@@ -2256,7 +2494,7 @@ struct Viewer {
 }
 
 /// Views between two rounds of freeing ids nothing uses any more.
-const SWEEP_EVERY: u32 = if cfg!(test) { 1 } else { 16 };
+const SWEEP_EVERY: u32 = if cfg!(test) { 1 } else { 4 };
 
 impl NativeView {
     fn sweep_due(&self) -> bool {
@@ -2273,11 +2511,17 @@ impl NativeView {
     fn finish(&mut self, sweep: bool) {
         // DreamSeeker drops an appearance as soon as nothing it shows has it, so it has to be defined anew to come back.
         self.looks.retain(|_, look| Rc::strong_count(look) > 1);
-        self.palette.used.fill(false);
-        let looks = self.looks.values().chain(&self.held).chain(self.known.atoms().filter_map(|(_, atom)| atom.look.as_ref()));
-        let pins = looks.flat_map(|look| &look.pins).chain(self.sent_anims.values().flat_map(|entry| &entry.pins));
-        for &id in pins { self.palette.used[id as usize] = true; }
-        self.palette.finish_view();
+        let looks = self
+            .looks
+            .values()
+            .chain(self.held_client.iter())
+            .chain(self.held_areas.values())
+            .chain(self.held_images.values())
+            .chain(self.known.atoms().filter_map(|(_, atom)| atom.look.as_ref()));
+        let pins = looks
+            .flat_map(|look| look.pins.iter().copied())
+            .chain(self.sent_anims.values().flat_map(|entry| entry.pins.iter().copied()));
+        self.palette.sweep_live(pins);
         if sweep {
             for (id, atom) in self.known.atoms() {
                 if atom.placed.is_some() { self.wire.wire(id); }
@@ -2335,14 +2579,16 @@ struct Dresser<'a> {
 }
 
 impl Dresser<'_> {
-    fn dress(&mut self, id: ObjId, record: &mirror::Record, screen_loc: Option<&mirror::ScreenLoc>, verbs: &[u16]) -> Rc<known::Look> {
+    fn dress_with_key(&mut self, id: ObjId, key: u64, record: &mirror::Record, screen_loc: Option<&mirror::ScreenLoc>, verbs: &[u16]) -> Rc<known::Look> {
         let vm = self.vm;
         let catalog = self.catalog;
-        self.look_with(self.key(id, record, screen_loc, verbs), |encoder| {
+        self.look_with(key, |encoder| {
             let parsed = record.parsed(vm, id);
             let mut app = on_screen(&parsed.app, screen_loc);
             let dir = app.dir;
-            if record.kind.is_movable() {
+            if record.kind.is_movable()
+                && (app.pixel_x != 0. || app.pixel_y != 0. || app.pixel_w != 0. || app.pixel_z != 0.)
+            {
                 // DreamSeeker ignores a movable's offsets in its appearance.
                 let app = app.to_mut();
                 (app.pixel_x, app.pixel_y, app.pixel_w, app.pixel_z) = (0., 0., 0., 0.);
@@ -2356,10 +2602,6 @@ impl Dresser<'_> {
         mirror::hash_of((record.key, verbs, screen_loc, self.catalog.map(|catalog| self.vm.view_name(id, Some(catalog)))))
     }
 
-    fn name<'a>(&'a self, id: ObjId, parsed: &'a mirror::Parsed) -> std::borrow::Cow<'a, str> {
-        self.catalog.map_or_else(|| parsed.name.as_str().into(), |catalog| self.vm.view_name(id, Some(catalog)))
-    }
-
     fn look(&mut self, key: u64, encode: impl FnOnce(&mut LayerEncoder) -> u32) -> Rc<known::Look> {
         self.look_with(key, |encoder| (encode(encoder), 2, [0; 4], streams::DEFAULT_STEP))
     }
@@ -2370,7 +2612,9 @@ impl Dresser<'_> {
                 return look.clone();
             }
             let old = self.looks.remove(&key).unwrap();
-            self.encoder.palette.retire(old.appearance);
+            for &pin in &old.pins {
+                self.encoder.palette.retire(pin);
+            }
         }
         let before = std::mem::take(&mut self.encoder.unsupported);
         self.encoder.palette.recording = Some(Default::default());

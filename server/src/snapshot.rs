@@ -2481,6 +2481,12 @@ fn restore_heap_into_vm(
             }
             vars.insert_sym(s, val);
         }
+        if kind.is_atom()
+            || kind == Kind::Appearance
+            || vm.has_type_flag(ty, crate::interp::tflags::IMAGE)
+        {
+            vars.rev |= 1;
+        }
         let mut contents = ObjContents::default();
         for &cid in &snap_obj.contents {
             contents.push(ObjId(cid));
@@ -3843,5 +3849,124 @@ var/global/ref_g_ov
             Blend::from_name("multiply").unwrap(),
         );
         assert_eq!(rendered.state("ref_painted").unwrap().at(0, 0)[0], expected);
+    }
+
+    #[test]
+    fn snapshot_restore_preserves_visual_tracking_and_mirror_stays_quiet() {
+        let code = format!(
+            "{RICH_HEAP_WORLD_DM}\n/var/global/image/marker_img\n/proc/setup_marker_img()\n    marker_img = image('equipment.dmi', icon_state = \"badge\")\n/obj/crate/icon = 'equipment.dmi'\n/obj/crate/icon_state = \"body\"\n/turf/icon = 'equipment.dmi'\n/turf/icon_state = \"floor\"\n/mob/Login()\n    ..()\n    loc = locate(3, 4, 1)\n"
+        );
+        let fixture = SnapFixture::build_with_setup(&code, |dir| {
+            std::fs::write(
+                dir.join("equipment.dmi"),
+                include_bytes!("../../tests/native/equipment.dmi"),
+            )
+            .unwrap();
+        });
+
+        let mut vm = fixture.fresh_vm();
+        vm.boot(&[]).unwrap();
+        let mut frame = crate::interp::Frame::new(Value::Null, Value::Null);
+        vm.call_global_pub(&mut frame, "setup_marker_img", Vec::new()).unwrap();
+
+        let snap_path = fixture._dir.path().join("visual_track.dmsnap");
+        save_snapshot(&mut vm, &snap_path, "visual.dme", fixture.fingerprint, Vec::new()).unwrap();
+
+        let mut restored = fixture.fresh_vm();
+        restored.ext.native_resources = Some(
+            crate::byond_resources::Resources::load(
+                fixture._dir.path(),
+                vec!["equipment.dmi".into()],
+                &fixture._dir.path().join("visual.rsc"),
+                false,
+            )
+            .unwrap()
+            .into(),
+        );
+        let summary = load_and_restore(&mut restored, &snap_path, &fixture.fingerprint, &[]).unwrap();
+        assert!(summary.gc_verified);
+
+        let mut atoms_checked = 0usize;
+        let mut appearances_checked = 0usize;
+        let mut images_checked = 0usize;
+        let mut plain_datums_checked = 0usize;
+        for idx in 1..restored.objs.len() {
+            let Some(obj) = restored.objs.get(idx) else { continue };
+            let should_track = obj.kind.is_atom()
+                || obj.kind == Kind::Appearance
+                || restored.has_type_flag(obj.ty, crate::interp::tflags::IMAGE);
+            assert_eq!(
+                obj.vars.is_visual_tracked(),
+                should_track,
+                "slot {idx} ({:?} {}) rev & 1 mismatch",
+                obj.kind,
+                restored.type_path(obj.ty)
+            );
+            if obj.kind.is_atom() {
+                atoms_checked += 1;
+            } else if obj.kind == Kind::Appearance {
+                appearances_checked += 1;
+            } else if restored.has_type_flag(obj.ty, crate::interp::tflags::IMAGE) {
+                images_checked += 1;
+            } else if obj.kind == Kind::Datum {
+                plain_datums_checked += 1;
+            }
+        }
+        assert!(atoms_checked > 0);
+        assert!(appearances_checked > 0);
+        assert!(images_checked > 0);
+        assert!(plain_datums_checked > 0);
+
+        // Connect a native client and verify Mirror watches restored atoms via Changed (`Watch::Told`)
+        // with zero polled fallback and zero look_again rescans on quiet ticks.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let _client = restored.connect(
+            &crate::net::Login {
+                key: "restored_native".into(),
+                locale: "en".into(),
+                token: String::new(),
+                cid: String::new(),
+                address: "127.0.0.1".into(),
+                view_delta: false,
+            },
+            crate::net::WsOut::from_native_channel(tx),
+        );
+        let next_frames = |vm: &mut Vm| -> Vec<(u16, Vec<u8>)> {
+            vm.send_views();
+            rx.try_iter()
+                .filter_map(|p| match p {
+                    crate::net::WsPayload::Native(k, b) => Some((k, b)),
+                    _ => None,
+                })
+                .collect()
+        };
+        let initial = next_frames(&mut restored);
+        assert!(!initial.is_empty());
+        assert_eq!(
+            restored.caches.native_mirror.polled_len(),
+            0,
+            "restored atoms/overlays must register as Watch::Told, not Watch::Unknown/Polled"
+        );
+        let scans_after_first = restored.caches.native_mirror.look_again_count();
+
+        let idle = next_frames(&mut restored);
+        assert!(idle.is_empty(), "idle tick after snapshot restore must emit no frames");
+        assert_eq!(
+            restored.caches.native_mirror.look_again_count(),
+            scans_after_first,
+            "Mirror must stay completely quiet (0 look_again rescans) on restored atoms"
+        );
+
+        // Mutating a restored atom's appearance must still fire Changed and reach the client.
+        let crate_id = *restored.tags.get("hero_crate").expect("hero_crate tag restored");
+        restored
+            .set_var(&Value::Ref(crate_id), "name", Value::str("titanium crate"))
+            .unwrap();
+        let mutated = next_frames(&mut restored);
+        assert!(
+            mutated.iter().any(|(k, _)| *k == 38),
+            "mutated restored atom must emit T_APPEARANCE"
+        );
+        assert!(next_frames(&mut restored).is_empty());
     }
 }

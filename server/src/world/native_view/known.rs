@@ -83,6 +83,8 @@ pub(super) struct Known {
     changed: Vec<ObjId>,
     /// Cells whose contents may have a new order.
     piles: Vec<u32>,
+    /// True if any cell's `(turf, area)` or window changed during this view.
+    grid_dirty: bool,
 }
 
 impl Known {
@@ -145,7 +147,15 @@ impl Known {
         self.view = self.view.wrapping_add(1).max(1);
         self.changed.clear();
         self.piles.clear();
-        for id in self.unsettled.drain().collect::<Vec<_>>() { self.note(id); }
+        self.grid_dirty = false;
+        if !self.unsettled.is_empty() {
+            for id in self.unsettled.drain().collect::<Vec<_>>() { self.note(id); }
+        }
+    }
+
+    #[inline]
+    pub(super) fn grid_dirty(&self) -> bool {
+        self.grid_dirty
     }
 
     pub(super) fn view(&self) -> u32 {
@@ -185,30 +195,52 @@ impl Known {
     pub(super) fn leave(&mut self, mob: ObjId) {
         for cell in std::mem::take(&mut self.cells) { self.replace(&cell, &Cell::default(), mob); }
         self.window = None;
+        self.grid_dirty = true;
     }
 
     /// Goes over the window and picks up every tile that is not as it was.
     pub(super) fn follow(&mut self, vm: &mut Vm, mirror: &mut Mirror, scope: &crate::world::view::NativeScope, window: &grid_window::GridWindow, mob: ObjId) {
         if self.window.as_ref() != Some(window) { self.move_window(window, mob); }
         let z = i32::from(window.origin[2]) + 1;
-        for index in 0..self.cells.len() {
-            let (x, y) = window.world_index(index);
-            let layers = scope.layers(x, y);
-            let version = if layers == 0 { 0 } else { mirror.version(vm, (x, y, z)) };
-            let cell = &self.cells[index];
-            if (cell.version, cell.layers) == (version, layers) { continue; }
-            let mut new = Cell { version, layers, turf: cell.turf, ..Cell::default() };
-            if let Some((rows, area)) = (version != 0).then(|| mirror.tile(vm, (x, y, z))).flatten() {
-                (new.rows, new.area) = (Some(rows), area);
+        let level_info = mirror.ensure_level(vm, z);
+        let width = usize::from(window.size[0]);
+        let height = usize::from(window.size[1]);
+        let ox = i32::from(window.origin[0]) + 1;
+        let oy = i32::from(window.origin[1]) + 1;
+        let mut index = 0usize;
+        for dy in 0..height {
+            let y = oy + dy as i32;
+            for dx in 0..width {
+                let x = ox + dx as i32;
+                let layers = scope.layers(x, y);
+                let version = if layers == 0 {
+                    0
+                } else if let Some((level, world_w)) = level_info {
+                    mirror.version_in_level(vm, (x, y, z), level, world_w)
+                } else {
+                    0
+                };
+                let cell = &self.cells[index];
+                if (cell.version, cell.layers) != (version, layers) {
+                    let mut new = Cell { version, layers, turf: cell.turf, ..Cell::default() };
+                    if let Some((rows, area)) = (version != 0).then(|| mirror.tile(vm, (x, y, z))).flatten() {
+                        (new.rows, new.area) = (Some(rows), area);
+                    }
+                    if !new.shown(mob).any(|row| row.layer == TURF) { new.turf = 0; }
+                    let old = std::mem::replace(&mut self.cells[index], new.clone());
+                    if (old.turf, old.area) != (new.turf, new.area) {
+                        self.grid_dirty = true;
+                    }
+                    self.replace(&old, &new, mob);
+                    self.piles.push(index as u32);
+                }
+                index += 1;
             }
-            if !new.shown(mob).any(|row| row.layer == TURF) { new.turf = 0; }
-            let old = std::mem::replace(&mut self.cells[index], new.clone());
-            self.replace(&old, &new, mob);
-            self.piles.push(index as u32);
         }
     }
 
     fn move_window(&mut self, window: &grid_window::GridWindow, mob: ObjId) {
+        self.grid_dirty = true;
         let mut old = std::mem::take(&mut self.cells);
         self.cells = vec![Cell::default(); window.len()];
         if let Some(previous) = self.window.replace(window.clone()) {
@@ -247,6 +279,7 @@ impl Known {
     /// DreamSeeker draws a pile in the order of these links, without them upside down.
     pub(super) fn relink(&mut self, vm: &Vm, moves: &[Move], mob: ObjId) -> Vec<(ObjId, Option<ObjId>)> {
         let Some(window) = &self.window else { return Vec::new() };
+        if self.piles.is_empty() && moves.is_empty() { return Vec::new(); }
         let z = window.origin[2] + 1;
         let mut piles: Vec<[u16; 3]> = self.piles.drain(..).map(|at| {
             let (x, y) = window.world_index(at as usize);
@@ -302,13 +335,21 @@ impl Known {
 
     /// New ones are noted in the order of `screen`, objects get their numbers in it.
     pub(super) fn replace_extras(&mut self, mirror: &Mirror, extras: HashMap<ObjId, Extra>, screen: &[ObjId]) {
+        if self.extras.is_empty() && extras.is_empty() { return; }
         let old = std::mem::replace(&mut self.extras, extras);
         let gone: Vec<ObjId> = old.keys().copied().filter(|id| !self.extras.contains_key(id)).collect();
         let mut news: Vec<ObjId> = self.extras.iter().filter(|(id, extra)| {
             old.get(id) != Some(*extra)
                 || self.atoms.get(id).is_none_or(|atom| mirror.known(**id).is_none_or(|record| record.stamp != atom.stamp))
         }).map(|(&id, _)| id).collect();
-        news.sort_by_cached_key(|id| (screen.iter().position(|member| member == id).unwrap_or(usize::MAX), id.0));
+        if news.len() > 1 {
+            if screen.len() > 16 {
+                let positions: HashMap<ObjId, usize> = screen.iter().enumerate().map(|(i, &id)| (id, i)).collect();
+                news.sort_unstable_by_key(|id| (positions.get(id).copied().unwrap_or(usize::MAX), id.0));
+            } else {
+                news.sort_unstable_by_key(|id| (screen.iter().position(|member| member == id).unwrap_or(usize::MAX), id.0));
+            }
+        }
         for id in gone.into_iter().chain(news) { self.note(id); }
     }
 
@@ -320,17 +361,35 @@ impl Known {
 
     pub(super) fn set_turf(&mut self, (x, y, z): (i32, i32, i32), appearance: u32) {
         let Some(window) = self.window.as_ref().filter(|w| i32::from(w.origin[2]) + 1 == z) else { return };
-        if let Some(at) = window.index(x, y) { self.cells[at as usize].turf = appearance; }
+        if let Some(at) = window.index(x, y) {
+            let slot = &mut self.cells[at as usize].turf;
+            if *slot != appearance {
+                *slot = appearance;
+                self.grid_dirty = true;
+            }
+        }
     }
 
-    /// Areas of the tiles in the window, each once.
-    pub(super) fn areas(&self) -> Vec<ObjId> {
+    /// Areas of tiles in the window that have a drawn `on_map` turf, each once.
+    pub(super) fn active_areas(&self, mob: ObjId) -> Vec<ObjId> {
         let mut areas: Vec<ObjId> = Vec::new();
+        let mut seen: Option<HashSet<ObjId>> = None;
         let mut last = None;
         for cell in &self.cells {
-            if cell.area == last { continue; }
-            last = cell.area;
-            if let Some(area) = last.filter(|area| !areas.contains(area)) { areas.push(area); }
+            let Some(area) = cell.area else { continue };
+            if !cell.shown(mob).any(|row| row.layer == TURF && self.on_map(row.id)) {
+                continue;
+            }
+            if Some(area) == last { continue; }
+            last = Some(area);
+            if let Some(set) = &mut seen {
+                if set.insert(area) { areas.push(area); }
+            } else if !areas.contains(&area) {
+                areas.push(area);
+                if areas.len() == 16 {
+                    seen = Some(areas.iter().copied().collect());
+                }
+            }
         }
         areas
     }

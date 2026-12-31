@@ -4575,3 +4575,349 @@ fn intra_view_appearance_handoff_emits_fresh_appearance() {
     // Retired IDs are reclaimed after finish_view with no lingering superseded entries.
     assert!(vm.clients[&client].native.as_ref().unwrap().palette.superseded.is_empty());
 }
+
+#[test]
+fn intra_view_handoff_covers_client_images_areas_and_child_pins() {
+    let (_root, mut vm) = open_room(
+        r#"
+/area/zone_a
+    name = "shared_zone"
+    icon = 'equipment.dmi'
+    icon_state = "floor"
+/area/zone_b
+    name = "shared_zone"
+    icon = 'equipment.dmi'
+    icon_state = "floor"
+/obj/overlay_badge
+    icon = 'equipment.dmi'
+    icon_state = "badge"
+"#,
+    );
+    let (client, rx) = connect(&mut vm, "held_handoff");
+    let defined_ids = |frames: &[(u16, Vec<u8>)]| -> Vec<u32> {
+        frames
+            .iter()
+            .filter(|(kind, _)| *kind == T_APPEARANCE)
+            .map(|(_, body)| u32::from_le_bytes(body[..4].try_into().unwrap()))
+            .collect()
+    };
+    let turf = *vm.grid.get(&(21, 20, 1)).unwrap();
+    let badge = create(&mut vm, "/obj/overlay_badge");
+    let make_image = |vm: &mut Vm| -> ObjId {
+        let img = create(vm, "/image");
+        vm.set_var(&Value::Ref(img), "icon", Value::Resource("equipment.dmi".into())).unwrap();
+        vm.set_var(&Value::Ref(img), "icon_state", Value::str("jacket")).unwrap();
+        vm.set_var(&Value::Ref(img), "loc", Value::Ref(turf)).unwrap();
+        vm.set_var(&Value::Ref(img), "overlays", Value::list(vec![Value::Ref(badge)])).unwrap();
+        img
+    };
+
+    // Case 1: client.images intra-view handoff must retire BOTH parent and child overlay pins.
+    let img1 = make_image(&mut vm);
+    vm.set_var(&Value::Ref(client), "images", Value::list(vec![Value::Ref(img1)])).unwrap();
+    view(&mut vm, client, &rx);
+    let img1_pins: Vec<u32> = vm.clients[&client]
+        .native
+        .as_ref()
+        .unwrap()
+        .held_images
+        .get(&img1)
+        .unwrap()
+        .pins
+        .iter()
+        .copied()
+        .collect();
+    assert!(img1_pins.len() >= 2, "expected parent + child overlay pins, got {img1_pins:?}");
+
+    let img2 = make_image(&mut vm);
+    vm.set_var(&Value::Ref(client), "images", Value::list(vec![Value::Ref(img2)])).unwrap();
+    let frames = view(&mut vm, client, &rx);
+    let img2_pins: Vec<u32> = vm.clients[&client]
+        .native
+        .as_ref()
+        .unwrap()
+        .held_images
+        .get(&img2)
+        .unwrap()
+        .pins
+        .iter()
+        .copied()
+        .collect();
+    let emitted = defined_ids(&frames);
+    for &pin in &img2_pins {
+        assert!(!img1_pins.contains(&pin), "image handoff reused retired pin {pin} from {img1_pins:?}");
+        assert!(emitted.contains(&pin), "fresh T_APPEARANCE missing for image pin {pin}");
+    }
+    assert!(vm.clients[&client].native.as_ref().unwrap().palette.superseded.is_empty());
+    // Clear client.images before Case 2 so `badge` is exclusively owned by `area_a`.
+    vm.set_var(&Value::Ref(client), "images", Value::list(Vec::new())).unwrap();
+    view(&mut vm, client, &rx);
+
+    // Case 2: departing area -> entering area with identical appearance + child overlay in one tick.
+    let area_a = create(&mut vm, "/area/zone_a");
+    let area_b = create(&mut vm, "/area/zone_b");
+    for a in [area_a, area_b] {
+        vm.set_var(&Value::Ref(a), "overlays", Value::list(vec![Value::Ref(badge)])).unwrap();
+    }
+    vm.relocate(turf, Some(area_a));
+    view(&mut vm, client, &rx);
+    let area_a_pins: Vec<u32> = vm.clients[&client]
+        .native
+        .as_ref()
+        .unwrap()
+        .held_areas
+        .get(&area_a)
+        .unwrap()
+        .pins
+        .iter()
+        .copied()
+        .collect();
+    assert!(area_a_pins.len() >= 2, "expected parent + child overlay pins on area, got {area_a_pins:?}");
+
+    vm.relocate(turf, Some(area_b));
+    let frames = view(&mut vm, client, &rx);
+    let area_b_pins: Vec<u32> = vm.clients[&client]
+        .native
+        .as_ref()
+        .unwrap()
+        .held_areas
+        .get(&area_b)
+        .unwrap()
+        .pins
+        .iter()
+        .copied()
+        .collect();
+    let emitted = defined_ids(&frames);
+    for &pin in &area_b_pins {
+        assert!(!area_a_pins.contains(&pin), "area handoff reused retired pin {pin} from {area_a_pins:?}");
+        assert!(emitted.contains(&pin), "fresh T_APPEARANCE missing for area pin {pin}");
+    }
+    assert!(vm.clients[&client].native.as_ref().unwrap().palette.superseded.is_empty());
+
+    // Clear area_b before Case 3 so `badge` is exclusively owned by `old_ov`.
+    let default_area = vm.areas.values().copied().find(|&a| a != area_a && a != area_b).unwrap();
+    vm.relocate(turf, Some(default_area));
+    view(&mut vm, client, &rx);
+
+    // Case 3: changing atom + reverse-order spawning atom with identical child overlay retires old.pins.
+    let spawn_with_overlay = |vm: &mut Vm, (x, y): (i32, i32), name: &str| {
+        let id = create(vm, "/obj/token");
+        vm.set_var(&Value::Ref(id), "name", Value::str(name)).unwrap();
+        vm.set_var(&Value::Ref(id), "icon_state", Value::str("body")).unwrap();
+        vm.set_var(&Value::Ref(id), "overlays", Value::list(vec![Value::Ref(badge)])).unwrap();
+        vm.relocate(id, Some(*vm.grid.get(&(x, y, 1)).unwrap()));
+        id
+    };
+    let old_ov = spawn_with_overlay(&mut vm, (21, 21), "ov_handoff");
+    view(&mut vm, client, &rx);
+    let old_ov_pins: Vec<u32> = vm.clients[&client]
+        .native
+        .as_ref()
+        .unwrap()
+        .known
+        .get(old_ov)
+        .unwrap()
+        .look
+        .as_ref()
+        .unwrap()
+        .pins
+        .iter()
+        .copied()
+        .collect();
+    assert!(old_ov_pins.len() >= 2);
+
+    vm.set_var(&Value::Ref(old_ov), "name", Value::str("ov_changed")).unwrap();
+    let new_ov = spawn_with_overlay(&mut vm, (19, 19), "ov_handoff");
+    let frames = view(&mut vm, client, &rx);
+    let new_ov_pins: Vec<u32> = vm.clients[&client]
+        .native
+        .as_ref()
+        .unwrap()
+        .known
+        .get(new_ov)
+        .unwrap()
+        .look
+        .as_ref()
+        .unwrap()
+        .pins
+        .iter()
+        .copied()
+        .collect();
+    let emitted = defined_ids(&frames);
+    for &pin in &new_ov_pins {
+        assert!(!old_ov_pins.contains(&pin), "child overlay handoff reused retired pin {pin}");
+        assert!(emitted.contains(&pin), "fresh T_APPEARANCE missing for child overlay pin {pin}");
+    }
+    assert!(vm.clients[&client].native.as_ref().unwrap().palette.superseded.is_empty());
+}
+
+#[test]
+fn polled_atoms_stay_quiet_and_prune_on_delete() {
+    let (_root, mut vm) = open_room("");
+    let (client, rx) = connect(&mut vm, "poller");
+    let tile = *vm.grid.get(&(21, 20, 1)).unwrap();
+
+    // Give a token a non-identity /matrix transform so its Watch is Watch::Polled
+    // (identity matrices are normalized to null by stored_transform).
+    let obj = create(&mut vm, "/obj/token");
+    let mat = create(&mut vm, "/matrix");
+    vm.set_var(&Value::Ref(mat), "a", Value::Num(1.5)).unwrap();
+    vm.set_var(&Value::Ref(obj), "transform", Value::Ref(mat)).unwrap();
+    let stored_mat = vm
+        .obj(obj)
+        .unwrap()
+        .vars
+        .get_sym(sym::TRANSFORM)
+        .and_then(Value::as_ref)
+        .expect("non-identity transform must be stored as a /matrix ref");
+    vm.relocate(obj, Some(tile));
+
+    let first = view(&mut vm, client, &rx);
+    assert!(!first.is_empty());
+    assert!(
+        vm.caches.native_mirror.polled_len() >= 1,
+        "atom with /matrix transform must register in Mirror::polled_atoms"
+    );
+    let scans_after_first = vm.caches.native_mirror.look_again_count();
+
+    // Quiet ticks must keep the tile version intact with ZERO look_again tile rescans.
+    for _ in 0..5 {
+        let idle = view(&mut vm, client, &rx);
+        assert!(idle.is_empty(), "unchanged polled atom must emit no frames");
+        assert_eq!(
+            vm.caches.native_mirror.look_again_count(),
+            scans_after_first,
+            "unchanged polled atom must NOT trigger look_again tile rescans"
+        );
+    }
+
+    // Mutating the stored matrix in place must invalidate only that atom's tile and emit an update.
+    vm.set_var(&Value::Ref(stored_mat), "a", Value::Num(2.)).unwrap();
+    let updated = view(&mut vm, client, &rx);
+    assert!(
+        updated.iter().any(|(k, _)| *k == T_APPEARANCE),
+        "in-place matrix mutation must emit updated appearance"
+    );
+    assert_eq!(
+        vm.caches.native_mirror.look_again_count(),
+        scans_after_first + 1,
+        "only the polled atom's single tile should rescan"
+    );
+    let scans_after_update = vm.caches.native_mirror.look_again_count();
+    assert!(view(&mut vm, client, &rx).is_empty());
+    assert_eq!(vm.caches.native_mirror.look_again_count(), scans_after_update);
+
+    // Deleting the polled atom must prune it from polled_atoms immediately.
+    vm.delete(obj).unwrap();
+    let removed = view(&mut vm, client, &rx);
+    assert!(!removed.is_empty());
+    assert_eq!(
+        vm.caches.native_mirror.polled_len(),
+        0,
+        "deleted polled atom must be pruned from polled_atoms immediately"
+    );
+    let scans_after_delete = vm.caches.native_mirror.look_again_count();
+    assert!(view(&mut vm, client, &rx).is_empty());
+    assert_eq!(vm.caches.native_mirror.look_again_count(), scans_after_delete);
+}
+
+#[test]
+fn emit_missile_encodes_z_greater_than_one_turf_ref() {
+    use crate::byond_media::{decode_missile, MISSILE};
+
+    let (_root, mut vm) = room_from(
+        r#"
+/client/authenticate = 0
+/world
+    maxx = 10
+    maxy = 8
+    maxz = 2
+    view = 4
+/turf/icon = 'equipment.dmi'
+/obj/projectile
+    icon = 'equipment.dmi'
+    icon_state = "body"
+/mob/Login()
+    ..()
+    loc = locate(4, 4, 2)
+"#,
+    );
+    let (client, rx) = connect(&mut vm, "z2_shooter");
+    let start_turf = *vm.grid.get(&(3, 4, 2)).unwrap();
+    let end_turf = *vm.grid.get(&(6, 4, 2)).unwrap();
+    let proj = create(&mut vm, "/obj/projectile");
+    vm.relocate(proj, Some(start_turf));
+    view(&mut vm, client, &rx);
+
+    let mut frame = Frame::new(Value::Null, Value::Null);
+    vm.call_global_pub(
+        &mut frame,
+        "missile",
+        vec![
+            (None, Value::Ref(proj)),
+            (None, Value::Ref(start_turf)),
+            (None, Value::Ref(end_turf)),
+        ],
+    )
+    .unwrap();
+    let missiles: Vec<_> = rx
+        .try_iter()
+        .filter_map(|p| match p {
+            WsPayload::Native(MISSILE, body) => Some(decode_missile(&body).unwrap()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(missiles.len(), 1);
+    let expected_idx = ((2u32 - 1) * 8 + (4 - 1)) * 10 + (3 - 1);
+    assert_eq!(
+        missiles[0].start_turf_ref,
+        (1u32 << 24) | expected_idx,
+        "emit_missile must include (z - 1) * maxy * maxx in start_turf_ref"
+    );
+    assert_eq!((missiles[0].start_x, missiles[0].start_y), (2, 3));
+    assert_eq!((missiles[0].end_x, missiles[0].end_y), (5, 3));
+}
+
+#[test]
+fn native_client_caps_caches_and_browser_subpass_skips_mirror_open() {
+    let (_root, mut vm) = room();
+    assert!(vm.caches.native_mirror.client_caps.get().is_none());
+    let caps1 = vm.native_client_caps();
+    assert!(vm.caches.native_mirror.client_caps.get().is_some());
+    let caps2 = vm.native_client_caps();
+    assert_eq!(caps1, caps2);
+
+    // invalidate_proc_settings must clear the cached capabilities.
+    vm.invalidate_proc_settings(&Default::default());
+    assert!(vm.caches.native_mirror.client_caps.get().is_none());
+    assert_eq!(vm.native_client_caps(), caps1);
+
+    // Browser-only subpass must not call Mirror::open even when a native client is connected.
+    let (native_client, _nat_rx) = connect(&mut vm, "nat_user");
+    let (b_tx, _b_rx) = channel();
+    let browser_client = vm.connect(
+        &Login {
+            key: "browser_user".into(),
+            locale: "en".into(),
+            token: String::new(),
+            cid: String::new(),
+            address: "127.0.0.1".into(),
+            view_delta: false,
+        },
+        WsOut::from_channel(b_tx),
+    );
+    vm.send_views_for(None);
+    let pass_before = vm.caches.native_mirror.pass_count();
+    vm.send_views_for(Some(browser_client));
+    assert_eq!(
+        vm.caches.native_mirror.pass_count(),
+        pass_before,
+        "browser-only subpass must skip Mirror::open"
+    );
+    vm.send_views_for(Some(native_client));
+    assert_eq!(
+        vm.caches.native_mirror.pass_count(),
+        pass_before + 1,
+        "native subpass must open Mirror"
+    );
+}

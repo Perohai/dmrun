@@ -99,6 +99,13 @@ impl Membership {
 
     pub(super) fn update(&mut self, images: &[(ObjId, Binding)], frames: &mut Vec<(u16, Vec<u8>)>) {
         if self.bound.is_empty() && images.is_empty() { return; }
+        if self.bound.len() == images.len()
+            && images
+                .iter()
+                .all(|(id, binding)| self.bound.get(id).is_some_and(|(_, old)| old == binding))
+        {
+            return;
+        }
         let keep: HashSet<_> = images.iter().map(|(id, _)| *id).collect();
         self.bound.retain(|id, (handle, _)| {
             if keep.contains(id) { return true; }

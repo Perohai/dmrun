@@ -2,7 +2,7 @@
 //! Atoms tell when they change, see `Changed`, so an untouched tile costs a client one comparison.
 use super::*;
 use crate::fast::HashSet;
-use crate::world::view::{Input, ObjTable, Watch};
+use crate::world::view::{ObjTable, Watch};
 use dm::objtree::NodeIndex;
 
 pub(in crate::world) const TURF: u8 = 1;
@@ -14,6 +14,8 @@ pub(in crate::world) const ALL: u8 = TURF | OBJ | MOB;
 
 /// Ticks an atom nobody looked at is remembered for.
 const IDLE_TICKS: u64 = 1200;
+/// Sentinel for `Record::polled_slot` when the atom is not in `Mirror::polled_atoms`.
+const NO_POLL: u32 = u32::MAX;
 
 #[derive(Default)]
 pub(crate) struct Mirror {
@@ -27,12 +29,17 @@ pub(crate) struct Mirror {
     swept: u64,
     levels: Vec<Level>,
     records: ObjTable<Record>,
-    /// Tiles with inputs that have to be compared every pass.
-    polled: Vec<(usize, usize)>,
+    /// Atoms whose watches are `Watch::Polled` or `Watch::Unknown`, checked
+    /// individually on `open()` without wiping untouched tiles.
+    polled_atoms: Vec<ObjId>,
     animated: HashSet<ObjId>,
     tracks: std::cell::RefCell<HashMap<ObjId, u64>>,
     mouse: HashMap<NodeIndex, (bool, u8)>,
-    scratch: Vec<Input>,
+    /// Cached `Vm::native_client_caps` keyed by `(hot_types, hot_procs, hot_proc_chains)` lengths.
+    /// Cleared on `Mirror::clear()` (including `invalidate_proc_settings`).
+    pub(super) client_caps: std::cell::Cell<Option<((usize, usize, usize), crate::byond_native::ClientCapabilities)>>,
+    #[cfg(test)]
+    look_again_count: u64,
 }
 
 #[derive(Default)]
@@ -76,6 +83,7 @@ pub(super) struct Record {
     json: Rc<str>,
     parsed: std::cell::OnceCell<Rc<Parsed>>,
     watch: Watch,
+    polled_slot: u32,
     fresh: bool,
     checked: u32,
     used: u64,
@@ -112,7 +120,11 @@ impl Mirror {
             self.listener = LISTENERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         let changed = Changed::take(self.listener);
-        if changed.listener != self.listener || self.icon_size != vm.world_icon_size() { self.clear(); }
+        if changed.listener != self.listener || self.icon_size != vm.world_icon_size() {
+            let caps = self.client_caps.get();
+            self.clear();
+            self.client_caps.set(caps);
+        }
         if changed.all { self.doubt_everything(); }
         self.icon_size = vm.world_icon_size();
         self.open = true;
@@ -120,8 +132,8 @@ impl Mirror {
         self.tracks.get_mut().clear();
         for id in changed.ids { self.forget(vm, id); }
         for id in changed.tiles { self.touch(vm, id); }
-        for (level, cell) in std::mem::take(&mut self.polled) { self.levels[level].versions[cell] = 0; }
         self.follow_animations(vm);
+        self.poll_watches(vm);
         self.sweep(vm);
     }
 
@@ -133,17 +145,29 @@ impl Mirror {
         self.open
     }
 
-    /// Zero where there is no tile. The same number always stands for the same rows.
+    /// Ensure level `z` is sized to the current world dimensions and return `(level_index, width)`.
     #[inline]
-    pub(super) fn version(&mut self, vm: &mut Vm, at: (i32, i32, i32)) -> u32 {
-        let Some((level, cell)) = self.locate(vm, at) else { return 0 };
+    pub(super) fn ensure_level(&mut self, vm: &Vm, z: i32) -> Option<(usize, usize)> {
+        if z < 1 || vm.maxx < 1 || vm.maxy < 1 { return None; }
+        let (level, width, height) = (z as usize, vm.maxx as usize, vm.maxy as usize);
+        if self.levels.get(level).is_none_or(|l| l.width != width || l.versions.len() != width * height) {
+            self.add_level(level, width, height);
+        }
+        Some((level, width))
+    }
+
+    /// Fast tile version lookup for a caller that already validated `z` via `ensure_level`.
+    #[inline]
+    pub(super) fn version_in_level(&mut self, vm: &mut Vm, (x, y, z): (i32, i32, i32), level: usize, width: usize) -> u32 {
+        if x < 1 || y < 1 || x > vm.maxx || y > vm.maxy { return 0; }
+        let cell = (y - 1) as usize * width + (x - 1) as usize;
         match self.levels[level].versions[cell] {
-            0 => self.look_again(vm, at, level, cell),
+            0 => self.look_again(vm, (x, y, z), level, cell),
             version => version,
         }
     }
 
-    /// What `version` was asked for.
+    /// What `version_in_level` was asked for.
     pub(super) fn tile(&mut self, vm: &Vm, at: (i32, i32, i32)) -> Option<(Rc<[TileRow]>, Option<ObjId>)> {
         let (level, cell) = self.locate(vm, at)?;
         let tile = self.levels[level].tiles[cell].as_mut()?;
@@ -169,13 +193,69 @@ impl Mirror {
     }
 
     fn doubt_everything(&mut self) {
-        self.records.for_each_mut(|record| record.fresh = false);
+        self.polled_atoms.clear();
+        self.records.for_each_mut(|record| {
+            record.fresh = false;
+            record.polled_slot = NO_POLL;
+        });
         for level in &mut self.levels { level.versions.fill(0); }
     }
 
     fn forget(&mut self, vm: &Vm, id: ObjId) {
         if let Some(record) = self.records.get_mut(id) { record.fresh = false; }
+        self.unpoll(id);
         self.touch(vm, id);
+    }
+
+    #[inline]
+    fn unpoll(&mut self, id: ObjId) {
+        let Some(slot) = self.records.get_mut(id).map(|r| std::mem::replace(&mut r.polled_slot, NO_POLL)) else { return };
+        if slot == NO_POLL { return; }
+        let idx = slot as usize;
+        self.polled_atoms.swap_remove(idx);
+        if let Some(&moved) = self.polled_atoms.get(idx) {
+            if let Some(r) = self.records.get_mut(moved) {
+                r.polled_slot = slot;
+            }
+        }
+    }
+
+    fn poll_watches(&mut self, vm: &Vm) {
+        if self.polled_atoms.is_empty() { return; }
+        let pass = self.pass;
+        let mut i = 0;
+        while i < self.polled_atoms.len() {
+            let id = self.polled_atoms[i];
+            let keep = if vm.obj(id).is_none() {
+                self.records.remove(id);
+                false
+            } else if let Some(record) = self.records.get_mut(id) {
+                if !record.fresh {
+                    record.polled_slot = NO_POLL;
+                    false
+                } else if record.watch.holds(vm) {
+                    record.checked = pass;
+                    true
+                } else {
+                    record.fresh = false;
+                    record.polled_slot = NO_POLL;
+                    self.touch(vm, id);
+                    false
+                }
+            } else {
+                false
+            };
+            if keep {
+                i += 1;
+            } else {
+                self.polled_atoms.swap_remove(i);
+                if let Some(&moved) = self.polled_atoms.get(i) {
+                    if let Some(r) = self.records.get_mut(moved) {
+                        r.polled_slot = i as u32;
+                    }
+                }
+            }
+        }
     }
 
     /// Marks every tile `id` stands on.
@@ -220,6 +300,20 @@ impl Mirror {
         let standing: HashSet<ObjId> = self.levels.iter().flat_map(|level| level.tiles.iter().flatten())
             .flat_map(|tile| tile.rows.iter().map(|row| row.id)).collect();
         self.records.retain(|id, record| vm.obj(id).is_some() && (recent(record.used) || standing.contains(&id)));
+        let mut i = 0;
+        while i < self.polled_atoms.len() {
+            let id = self.polled_atoms[i];
+            if self.records.get(id).is_some_and(|r| r.polled_slot != NO_POLL) {
+                i += 1;
+            } else {
+                self.polled_atoms.swap_remove(i);
+                if let Some(&moved) = self.polled_atoms.get(i) {
+                    if let Some(r) = self.records.get_mut(moved) {
+                        r.polled_slot = i as u32;
+                    }
+                }
+            }
+        }
     }
 
     #[inline]
@@ -233,24 +327,26 @@ impl Mirror {
     #[cold]
     fn add_level(&mut self, level: usize, width: usize, height: usize) {
         if level >= self.levels.len() { self.levels.resize_with(level + 1, Level::default); }
-        self.polled.retain(|&(z, _)| z != level);
         let mut tiles = Vec::new();
         tiles.resize_with(width * height, || None);
         self.levels[level] = Level { width, versions: vec![0; width * height], tiles };
     }
 
     fn look_again(&mut self, vm: &mut Vm, at: (i32, i32, i32), level: usize, cell: usize) -> u32 {
+        #[cfg(test)]
+        {
+            self.look_again_count += 1;
+        }
         let Some(&turf) = vm.grid.get(&at) else { return 0 };
         let Some(tile) = vm.obj(turf) else { return 0 };
         let area = tile.loc.filter(|&area| vm.obj(area).is_some_and(|o| o.kind == Kind::Area));
         let ids: smallvec::SmallVec<[ObjId; 8]> = std::iter::once(turf).chain(tile.contents.iter()).collect();
-        let (mut rows, mut polled) = (smallvec::SmallVec::<[TileRow; 8]>::new(), false);
+        let mut rows = smallvec::SmallVec::<[TileRow; 8]>::new();
         for id in ids {
             let own = if vm.ext.bound_locs.is_empty() || !vm.ext.bound_locs.contains_key(&id) { at } else {
                 vm.coords(id).unwrap_or(at)
             };
             let Some(record) = self.record(vm, id) else { continue };
-            polled |= !matches!(record.watch, Watch::Told);
             let layer = match record.kind { Kind::Turf => TURF, Kind::Mob => MOB, _ => OBJ };
             let stamp = if own == at { record.stamp } else { hash_of((record.stamp, own)) };
             rows.push(TileRow { id, layer, stamp });
@@ -265,7 +361,6 @@ impl Mirror {
             }
         };
         level_tiles.versions[cell] = version;
-        if polled { self.polled.push((level, cell)); }
         version
     }
 
@@ -277,6 +372,21 @@ impl Mirror {
     #[cfg(test)]
     pub(super) fn is_fresh(&self, id: ObjId) -> bool {
         self.records.get(id).is_some_and(|record| record.fresh)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn polled_len(&self) -> usize {
+        self.polled_atoms.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn look_again_count(&self) -> u64 {
+        self.look_again_count
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pass_count(&self) -> u32 {
+        self.pass
     }
 
     /// Works out everything believed to be unchanged and tells what turns out to be stale.
@@ -305,20 +415,38 @@ impl Mirror {
         let pass = self.pass;
         if let Some(record) = self.records.get_mut(id) {
             record.used = vm.tick_count;
-            if record.fresh && (record.checked == pass || record.watch.holds(vm, id, &mut self.scratch)) {
+            if record.fresh && (record.checked == pass || record.watch.holds(vm)) {
                 record.checked = pass;
                 return true;
             }
         }
         let Some(ty) = vm.obj(id).map(|o| o.ty) else {
+            self.unpoll(id);
             self.records.remove(id);
             return false;
         };
         let mouse = self.mouse_tracking(vm, ty);
         let mut record = Record::read(vm, id, mouse);
         record.checked = pass;
-        // The parse outlives changes that end up looking the same.
-        if let Some(old) = self.records.get_mut(id).filter(|old| old.key == record.key) { record.parsed = std::mem::take(&mut old.parsed); }
+        let needs_poll = !matches!(record.watch, Watch::Told);
+        let existing_slot = if let Some(old) = self.records.get_mut(id) {
+            if old.key == record.key {
+                record.parsed = std::mem::take(&mut old.parsed);
+            }
+            old.polled_slot
+        } else {
+            NO_POLL
+        };
+        if needs_poll {
+            if existing_slot != NO_POLL {
+                record.polled_slot = existing_slot;
+            } else {
+                record.polled_slot = self.polled_atoms.len() as u32;
+                self.polled_atoms.push(id);
+            }
+        } else if existing_slot != NO_POLL {
+            self.unpoll(id);
+        }
         self.records.insert(id, record);
         true
     }
@@ -356,7 +484,7 @@ impl Record {
         ));
         let stamp = hash_of((key, kind as u8, ty, invisibility.to_bits(), drawable, has_visuals, animated, verbs, &screen_loc));
         Self { key, stamp, kind, ty, flags, invisibility, drawable, has_visuals, animated, own_verbs: verbs.is_some(), mouse, screen_loc,
-            json, parsed: Default::default(), watch, fresh: true, checked: 0, used: vm.tick_count }
+            json, parsed: Default::default(), watch, polled_slot: NO_POLL, fresh: true, checked: 0, used: vm.tick_count }
     }
 
     /// Whether the client needs it once the player may see it.
