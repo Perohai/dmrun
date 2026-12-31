@@ -34,7 +34,7 @@ webview = [
     "dep:windows-core",
 ]
 # Enable native audio playback via rodio + symphonia (requires ALSA/PipeWire on Linux, WASAPI on Windows, CoreAudio on macOS)
-audio = ["dep:rodio", "dep:symphonia"]
+audio = ["dep:rodio", "dep:symphonia", "dep:windows-core"]
 
 [dependencies]
 # Shared pure-Rust client core (Native + Web WASM single source of truth)
@@ -99,6 +99,7 @@ windows = { version = "0.61", features = [
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",
+    "Win32_Media_Audio",
     "Win32_Storage_FileSystem",
     "Win32_System_Com",
     "Win32_System_Console",

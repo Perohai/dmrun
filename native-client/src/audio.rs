@@ -2891,10 +2891,8 @@ impl AudioHost {
 
     #[cfg(feature = "audio")]
     fn poll_output(&mut self, mixer: &AudioMixerConfig, now: Instant) {
-        let wanted = !mixer.muted
-            && mixer.master > 0.0
-            && self.focus_gain_target > 0.0
-            && !self.channels.is_empty();
+        let audible = !mixer.muted && mixer.master > 0.0 && self.focus_gain_target > 0.0;
+        let wanted = audible && (!self.channels.is_empty() || self.output.needs_hot_reopen());
         let restored = self.output.poll(now, wanted, !self.sinks.is_empty());
         if !self.output.ready() {
             self.sinks.clear();

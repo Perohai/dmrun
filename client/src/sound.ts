@@ -57,6 +57,8 @@ const GAIN_FADE = .015;
 const STALL_POLL_MS = 1000;
 const STALL_THRESHOLD_MS = 2000;
 const STALL_RECOVER_COOLDOWN_MS = 5000;
+const DEVICE_CHANGE_DEBOUNCE_MS = 350;
+const DEVICE_CHANGE_VERIFY_MS = 600;
 const MAX_EPHEMERAL_VOICES = 28;
 const BURST_COALESCE_MS = 35;
 const POSITIONAL_ROUTE_THROTTLE_MS = 100;
@@ -312,6 +314,8 @@ export class SoundPlayer {
   private ran = false;
   private resuming?: { gesture: boolean; at: number };
   private stallTimer?: ReturnType<typeof setInterval>;
+  private deviceChangeTimer?: ReturnType<typeof setTimeout>;
+  private deviceVerifyTimer?: ReturnType<typeof setTimeout>;
   private stallObservedTime = -1;
   private stallLastAdvanceAt = 0;
   private stallLastRecoverAt = 0;
@@ -349,6 +353,9 @@ export class SoundPlayer {
       window.addEventListener('dmrun:mixer', (event) => this.setMixer((event as CustomEvent<MixerSettings>).detail));
     }
     if (typeof document !== 'undefined') document.addEventListener('visibilitychange', this.visibilityChanged);
+    if (typeof navigator !== 'undefined') {
+      navigator.mediaDevices?.addEventListener?.('devicechange', this.deviceChanged);
+    }
   }
 
   invalidate(paths: readonly string[]) {
@@ -362,6 +369,42 @@ export class SoundPlayer {
     this.applyMixer();
     this.resumeAudio(false);
     this.syncWatchdog();
+  };
+
+  private deviceChanged = () => {
+    if (!this.ctx || this.ctx.state === 'closed') return;
+    if (this.deviceChangeTimer !== undefined) clearTimeout(this.deviceChangeTimer);
+    if (this.deviceVerifyTimer !== undefined) {
+      clearTimeout(this.deviceVerifyTimer);
+      this.deviceVerifyTimer = undefined;
+    }
+    this.deviceChangeTimer = setTimeout(() => {
+      this.deviceChangeTimer = undefined;
+      const ctx = this.ctx;
+      if (!ctx || ctx.state === 'closed') return;
+      if (this.mixer.muted || !this.mixer.master ||
+          (typeof document !== 'undefined' && document.visibilityState === 'hidden')) return;
+      if (ctx.state !== 'running') {
+        this.resumeAudio(false);
+        return;
+      }
+      // Verify currentTime actually advances after an output switch; if the browser
+      // froze the sink on a removed endpoint (even during silence), recreate the context.
+      const before = ctx.currentTime;
+      this.stallObservedTime = before;
+      this.stallLastAdvanceAt = performance.now();
+      this.deviceVerifyTimer = setTimeout(() => {
+        this.deviceVerifyTimer = undefined;
+        if (this.ctx !== ctx || ctx.state !== 'running') return;
+        const now = performance.now();
+        if (ctx.currentTime === before && now - this.stallLastRecoverAt >= STALL_RECOVER_COOLDOWN_MS) {
+          this.stallLastRecoverAt = now;
+          this.recoverStalledContext();
+        }
+      }, DEVICE_CHANGE_VERIFY_MS);
+      (this.deviceVerifyTimer as unknown as { unref?: () => void }).unref?.();
+    }, DEVICE_CHANGE_DEBOUNCE_MS);
+    (this.deviceChangeTimer as unknown as { unref?: () => void }).unref?.();
   };
 
   /** Return from interruption is not permission to start a new audio session. */
@@ -584,6 +627,10 @@ export class SoundPlayer {
     if (!old) return;
     console.warn('sound: AudioContext currentTime stalled while running; recreating context');
     old.onstatechange = null;
+    if (this.deviceVerifyTimer !== undefined) {
+      clearTimeout(this.deviceVerifyTimer);
+      this.deviceVerifyTimer = undefined;
+    }
     this.stopWatchdog();
     this.ctx = null;
     const fresh = this.context();

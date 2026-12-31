@@ -120,8 +120,15 @@ fn seek_is_delivered_by_callback_even_when_sink_cannot_acknowledge() {
 #[ignore = "requires a disposable audio device, e.g. ALSA pcm.!default { type null }"]
 fn stalled_output_reopens_once_and_restores_only_live_channels() {
     let mut host = AudioHost::with_disk_cache_dir(None, 0);
-    assert!(host.output.ready(), "configure a null output device");
     let mut mixer = AudioMixerConfig::default();
+    for _ in 0..500 {
+        host.poll_output(&mixer, Instant::now());
+        if host.output.ready() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(host.output.ready(), "configure a null output device");
     let start = Instant::now();
     let at = |seconds| start + Duration::from_secs(seconds);
     host.handle_cue(&cue("old.wav", 5), &mixer);

@@ -730,6 +730,93 @@ test('stalled currentTime watchdog recreates AudioContext and restores active vo
   assert.equal(intervals.size, 0);
 });
 
+test('mediaDevices devicechange debounces and resumes suspended or recreates stalled AudioContext', async t => {
+  let now = 20_000;
+  mockGlobal(t, 'performance', { now: () => now });
+  const timeouts = new Map();
+  let nextTimeoutId = 1;
+  mockGlobal(t, 'setTimeout', (fn) => {
+    const id = nextTimeoutId++;
+    timeouts.set(id, fn);
+    return id;
+  });
+  mockGlobal(t, 'clearTimeout', (id) => {
+    timeouts.delete(id);
+  });
+  const listeners = new Map();
+  mockGlobal(t, 'navigator', {
+    mediaDevices: {
+      addEventListener: (event, fn) => listeners.set(event, fn),
+    },
+  });
+  const warn = t.mock.method(console, 'warn', () => {});
+  const created = [];
+  class DeviceChangeContext extends Context {
+    resumeCalls = 0;
+    closed = false;
+    constructor() {
+      super();
+      created.push(this);
+    }
+    resume() {
+      this.resumeCalls++;
+      this.state = 'running';
+      return Promise.resolve();
+    }
+    close() {
+      this.closed = true;
+      this.state = 'closed';
+      return Promise.resolve();
+    }
+  }
+  fakeAudio(t, DeviceChangeContext);
+  const player = new SoundPlayer(f => f);
+  const onDeviceChange = listeners.get('devicechange');
+  assert.equal(typeof onDeviceChange, 'function');
+
+  player.play({ file: 'ambient.wav', channel: 1018, repeat: 1 });
+  await until(() => player.query().length === 1);
+  const first = created[0];
+  assert.equal(created.length, 1);
+
+  // Rapid burst of devicechange events debounces into a single scheduled check.
+  first.state = 'suspended';
+  onDeviceChange();
+  onDeviceChange();
+  assert.equal(timeouts.size, 1);
+  const flushTimeouts = () => {
+    const batch = [...timeouts.entries()];
+    timeouts.clear();
+    for (const [, fn] of batch) fn();
+  };
+  flushTimeouts();
+  assert.equal(first.resumeCalls, 1);
+  assert.equal(first.state, 'running');
+  assert.equal(created.length, 1);
+
+  // If context stays running with advancing currentTime after a switch, no recreate occurs.
+  first.currentTime = 3.0;
+  onDeviceChange();
+  flushTimeouts(); // schedules verify timeout
+  assert.equal(timeouts.size, 1);
+  first.currentTime = 3.6;
+  flushTimeouts();
+  assert.equal(created.length, 1);
+  assert.equal(first.closed, false);
+
+  // If currentTime stays frozen after a switch (even without active voices), recreate context.
+  player.play({ file: '', channel: 0 });
+  assert.equal(player.query().length, 0);
+  now += 6000;
+  onDeviceChange();
+  flushTimeouts(); // schedules verify timeout
+  assert.equal(timeouts.size, 1);
+  flushTimeouts(); // currentTime unchanged -> recreates AudioContext
+  assert.equal(created.length, 2);
+  assert.equal(first.closed, true);
+  assert.equal(warn.mock.callCount(), 1);
+});
+
 test('Standard MIDI (.mid/.midi and MThd magic bytes) decodes into WebAudio buffers with full spatial and queue support', async t => {
   let decodeAudioDataCalls = 0;
   class MidiTrackingContext extends Context {
