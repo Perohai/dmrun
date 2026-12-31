@@ -70,15 +70,16 @@ DMRun 可以直接运行**未经修改的 DreamMaker（`.dme`）项目**（如 `
 
 ![DMRun 统一启动器与 DMRun Studio](docs/showcase-ecosystem.png)
 
-## IDE 扩展与 AI Agent 工具链
+## 编辑器扩展与 AI 编程助手
 
-基于同一套 Rust 引擎内核（`dmrun-lang`、`dmrun-atelier`、`dmrun-lsp`、`dmrun-dap`），DMRun 为人类开发者与 AI 编程助手提供开箱即用的工具链：
+在常用编辑器或 AI 编程助手里直接开发、改图、画精灵、断点调试和热重载游戏世界：
 
-- **VS Code / Cursor / Windsurf / VSCodium**：在 Visual Studio Marketplace 安装 [**DMRun（`DMRun.vscode-dmrun`）**](https://marketplace.visualstudio.com/items?itemName=DMRun.vscode-dmrun)，或在 [**Open VSX（`dmrun.vscode-dmrun`）**](https://open-vsx.org/extension/dmrun/vscode-dmrun) 一键安装——自带跨平台 `dmrun` / `dmrun-lsp` / `dmrun-dap`、完整图标渲染 `.dmm` 地图预览、无损 `.dmi` 精灵编辑器、一键启动世界/热重载/打开 Studio 侧边栏、SS13 `-D CBT` 自动探测、引擎 Rust 源码悬停速查以及 8 语言本地化。详见 [`tools/vscode-dmrun/README.md`](tools/vscode-dmrun/README.md)。
-- **Zed 编辑器**：原生 DM 扩展（`tools/zed-dmrun`），集成 Tree-sitter 与 `dmrun-lsp`。
-- **AI Agent（Antigravity / Claude Code / Cursor / Codex / OpenCode）**：
-  - **统一 MCP 服务（`dmrun-lsp --mcp` / `npx -y @dmrun/mcp@latest`）**：一次暴露 19 个工具，覆盖 DM 语义查询与编译/`icon_state` 诊断、DMRun 引擎源码速查、SS13 `.dmm` 工程检查器与原子无损地图修补、`.dmi`/GAGS 检查与 PNG 渲染、实机世界 View-Variables/性能分析/快照、`.dmreplay`/`.dmsnap` 录像快照检查、无头跑服验错、实机热重载以及交互式 `dmrun-dap` 断点/变量/表达式求值调试。
-  - **标准 Agent 插件包（[`tools/dmrun-agent-plugin/`](tools/dmrun-agent-plugin/README.md)）**：同时提供 Antigravity（一行安装并自动更新：`npx -y @dmrun/mcp@latest install-plugin`）与 Claude Code（`.claude-plugin/` + `.lsp.json`，支持 `/plugin marketplace add sernseek/dmrun`）规范，内置 3 个按需技能手册、护栏规则与只读审查子代理 `dm-reviewer`。
+- **VS Code / Cursor / Windsurf / VSCodium**：在 [Visual Studio Marketplace](https://marketplace.visualstudio.com/items?itemName=DMRun.vscode-dmrun) 或 [Open VSX](https://open-vsx.org/extension/dmrun/vscode-dmrun) 一键安装 DMRun——自带代码智能补全与跳转、断点调试、内置地图与像素精灵编辑器，以及一键开服与热重载。（[查看详情](tools/vscode-dmrun/README.md)）
+- **Zed 编辑器**：原生 DreamMaker 语言支持（`tools/zed-dmrun`）。
+- **AI 编程助手（Antigravity / Claude Code / Cursor / Codex / OpenCode）**：让 AI 直接读懂代码、检查和修改地图与精灵、断点调试实机服务器并自动验证改动：
+  - **Antigravity**：一行安装并自动更新：`npx -y @dmrun/mcp@latest install-plugin`
+  - **Claude Code**：`/plugin marketplace add sernseek/dmrun`
+  - **其他 AI 工具**：接入 `npx -y @dmrun/mcp@latest`（[配置说明](tools/dmrun-agent-plugin/README.md)）
 
 ## 性能对比（vs. BYOND 516）
 

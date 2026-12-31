@@ -71,15 +71,16 @@ Browse community servers, launch desktop or browser sessions in one click, and o
 
 ![DMRun Unified Launcher and DMRun Studio](docs/showcase-ecosystem.png)
 
-## IDE Extensions & AI Agent Toolchain
+## Editor Extensions & AI Assistant Support
 
-DMRun ships first-class developer tooling powered by the same Rust engine (`dmrun-lang`, `dmrun-atelier`, `dmrun-lsp`, `dmrun-dap`):
+Build, edit maps and sprites, and debug DreamMaker worlds directly from your favorite editor or AI coding assistant:
 
-- **VS Code / Cursor / Windsurf / VSCodium**: Install [**DMRun (`DMRun.vscode-dmrun`)**](https://marketplace.visualstudio.com/items?itemName=DMRun.vscode-dmrun) from the Visual Studio Marketplace or [**Open VSX (`dmrun.vscode-dmrun`)**](https://open-vsx.org/extension/dmrun/vscode-dmrun) (bundles `dmrun`, `dmrun-lsp`, `dmrun-dap`, full icon-rendered `.dmm` viewer, lossless `.dmi` pixel studio, Control Center with one-click Launch/Studio/Hot Reload, auto SS13 `-D CBT` detection, Rust engine source peek, and 8-language UI). See [`tools/vscode-dmrun/README.md`](tools/vscode-dmrun/README.md).
-- **Zed**: Native DM language extension (`tools/zed-dmrun`) backed by `dmrun-lsp` and Tree-sitter.
-- **AI Coding Agents (Antigravity, Claude Code, Cursor, Codex, OpenCode)**:
-  - **Unified MCP Server (`dmrun-lsp --mcp` / `npx -y @dmrun/mcp@latest`)**: Exposes 19 tools across LSP semantics & diagnostics, DMRun Rust engine source peek, SS13 DMM engineering linter & atomic lossless map patcher, DMI/GAGS inspection & PNG rendering, live world View-Variables/profiling/snapshots, `.dmreplay`/`.dmsnap` artifact inspection, headless world verification, live `/admin/reload`, and interactive `dmrun-dap` breakpoint/variable/eval debugging.
-  - **Agent Plugin Bundle ([`tools/dmrun-agent-plugin/`](tools/dmrun-agent-plugin/README.md))**: Includes `plugin.json` + `mcp_config.json` (Antigravity: one-line install & auto-update via `npx -y @dmrun/mcp@latest install-plugin`), `.claude-plugin/` + `.lsp.json` (Claude Code: `/plugin marketplace add sernseek/dmrun`), progressive `SKILL.md` playbooks, guardrail rules, and a read-only `dm-reviewer` subagent.
+- **VS Code / Cursor / Windsurf / VSCodium**: Install DMRun from the [Visual Studio Marketplace](https://marketplace.visualstudio.com/items?itemName=DMRun.vscode-dmrun) or [Open VSX](https://open-vsx.org/extension/dmrun/vscode-dmrun) for code intelligence, live debugging, built-in map and sprite editors, and one-click world launch & hot reload. ([Details](tools/vscode-dmrun/README.md))
+- **Zed**: Native DreamMaker language support (`tools/zed-dmrun`).
+- **AI Coding Assistants (Antigravity, Claude Code, Cursor, Codex, OpenCode)**: Let your AI inspect code, check and edit maps/sprites, debug live servers, and verify changes automatically:
+  - **Antigravity**: One-line install with auto-updates — `npx -y @dmrun/mcp@latest install-plugin`
+  - **Claude Code**: `/plugin marketplace add sernseek/dmrun`
+  - **Other AI tools**: Run `npx -y @dmrun/mcp@latest` ([Setup guide](tools/dmrun-agent-plugin/README.md))
 
 ## Performance vs. BYOND 516
 
