@@ -891,21 +891,44 @@ function authCredentials(url: string): RequestCredentials {
     return 'omit';
   }
 }
-async function api<T>(path: string, data?: Record<string, string>, bearer = '', signal?: AbortSignal): Promise<T> {
+function createTimeoutSignal(ms: number): { signal?: AbortSignal; clear: () => void } {
+  if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function') {
+    return { signal: AbortSignal.timeout(ms), clear: () => {} };
+  }
+  if (typeof AbortController === 'undefined') {
+    return { signal: undefined, clear: () => {} };
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => {
+    try {
+      controller.abort(new DOMException('The operation timed out.', 'TimeoutError'));
+    } catch {
+      controller.abort();
+    }
+  }, ms);
+  return { signal: controller.signal, clear: () => clearTimeout(timer) };
+}
+async function api<T>(path: string, data?: Record<string, string>, bearer = '', signalOrTimeout?: AbortSignal | number): Promise<T> {
   const headers = new Headers();
   if (data) headers.set('Content-Type', 'application/json');
   if (bearer) headers.set('Authorization', 'Bearer ' + bearer);
   const url = serverPath('/auth/' + path);
-  const response = await fetch(url, {
-    method: data ? 'POST' : 'GET', headers, signal,
-    body: data ? JSON.stringify(data) : undefined, cache: 'no-store', redirect: 'error',
-    credentials: authCredentials(url),
-  });
-  if (!response.ok) {
-    const reason = (await response.json().catch(() => ({}))).error;
-    throw new ApiError(response.status, Object.hasOwn(AUTH_DICTS['zh-Hans'], reason) ? reason : 'unavailable');
+  const timeout = typeof signalOrTimeout === 'number' ? createTimeoutSignal(signalOrTimeout) : undefined;
+  const signal: AbortSignal | undefined = timeout ? timeout.signal : (typeof signalOrTimeout === 'number' ? undefined : signalOrTimeout);
+  try {
+    const response = await fetch(url, {
+      method: data ? 'POST' : 'GET', headers, signal,
+      body: data ? JSON.stringify(data) : undefined, cache: 'no-store', redirect: 'error',
+      credentials: authCredentials(url),
+    });
+    if (!response.ok) {
+      const reason = (await response.json().catch(() => ({}))).error;
+      throw new ApiError(response.status, Object.hasOwn(AUTH_DICTS['zh-Hans'], reason) ? reason : 'unavailable');
+    }
+    return await response.json() as T;
+  } finally {
+    timeout?.clear();
   }
-  return response.json() as Promise<T>;
 }
 function save(session: Session) {
   token = session.session_token;
@@ -922,7 +945,7 @@ async function performLogout() {
   clearDesktopSso();
   if (current) {
     try {
-      await api('logout', {}, current, AbortSignal.timeout(3000));
+      await api('logout', {}, current, 3000);
     } catch {
       // Best-effort server-side session revocation: never leave the user stuck
       // signed in locally when the session expired or the server is unreachable.
@@ -1915,7 +1938,7 @@ function accountPanel(config: Config, initial: Account) {
 async function loadConfig(): Promise<Config | null> {
   for (let attempt = 0; ; attempt++) {
     try {
-      const config = await api<Config>('config', undefined, '', AbortSignal.timeout(4000));
+      const config = await api<Config>('config', undefined, '', 4000);
       if (!['legacy', 'email', 'email-verify', 'pubkey'].includes(config?.mode)) throw new Error('Invalid auth config');
       return config;
     } catch (err) {
@@ -1963,7 +1986,7 @@ export async function startAuth(
         let error: SsoError = 'upstream_error';
         if (feedbackReturn.code !== null) {
           try {
-            const session = await api<Session>('sso/exchange', { code: feedbackReturn.code }, '', AbortSignal.timeout(4000));
+            const session = await api<Session>('sso/exchange', { code: feedbackReturn.code }, '', 4000);
             save(session);
             try {
               const hist = document.defaultView?.history ?? globalThis.history;
@@ -2000,7 +2023,7 @@ export async function startAuth(
             'passport/exchange',
             { passport: passportHandoff.passport },
             '',
-            AbortSignal.timeout(6000),
+            6000,
           );
           save(session);
           onAuthenticated(session);
@@ -2023,7 +2046,7 @@ export async function startAuth(
         }
         if (token) {
           try {
-            const account = await api<Account>('me', undefined, token, AbortSignal.timeout(4000));
+            const account = await api<Account>('me', undefined, token, 4000);
             handoffToDesktop(desktopSso, { ...account, session_token: token }, replaceNav);
             return;
           } catch (err) {
@@ -2039,7 +2062,7 @@ export async function startAuth(
         return;
       }
       if (token) {
-        try { enter(await api<Account>('me', undefined, token, AbortSignal.timeout(4000))); return; }
+        try { enter(await api<Account>('me', undefined, token, 4000)); return; }
         catch (err) { if (!(err instanceof ApiError && err.status === 401)) throw err; signOut(); }
       }
       if (config.passport_hub?.enabled) {
@@ -2050,7 +2073,7 @@ export async function startAuth(
               'passport/exchange',
               { passport: storedHub.passport },
               '',
-              AbortSignal.timeout(6000),
+              6000,
             );
             save(session);
             onAuthenticated(session);

@@ -296,10 +296,22 @@ export class DevTools {
   private async probeMovementUpload(movement: MovementTelemetry) {
     // The mounted endpoint is write-only and returns 405 to a probe. Older
     // runtimes return 404. Probe again on each new F3 session after a reboot.
+    let controller: AbortController | undefined;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let signal: AbortSignal | undefined;
+    if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function') {
+      signal = AbortSignal.timeout(4000);
+    } else if (typeof AbortController !== 'undefined') {
+      controller = new AbortController();
+      timer = setTimeout(() => {
+        try { controller!.abort(new DOMException('The operation timed out.', 'TimeoutError')); } catch { controller!.abort(); }
+      }, 4000);
+      signal = controller.signal;
+    }
     const available = await fetch(serverPath('/api/diagnostics/movement'), {
       method: 'HEAD', credentials: 'omit', referrerPolicy: 'no-referrer',
-      cache: 'no-store', redirect: 'error', signal: AbortSignal.timeout(4000),
-    }).then(response => response.status === 405, () => false);
+      cache: 'no-store', redirect: 'error', signal,
+    }).then(response => response.status === 405, () => false).finally(() => { if (timer !== undefined) clearTimeout(timer); });
     if (this.movement !== movement) return;
     this.movementUploadAvailable = available;
     this.renderTelemetry(true);

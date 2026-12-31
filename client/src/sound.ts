@@ -45,6 +45,24 @@ function isTracker(file: string): boolean {
   return dot > Math.max(path.lastIndexOf('/'), path.lastIndexOf('\\')) && TRACKER_EXT.has(path.slice(dot + 1).toLowerCase());
 }
 
+function createFetchTimeoutSignal(ms: number): { signal?: AbortSignal; clear: () => void } {
+  if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function') {
+    return { signal: AbortSignal.timeout(ms), clear: () => {} };
+  }
+  if (typeof AbortController === 'undefined') {
+    return { signal: undefined, clear: () => {} };
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => {
+    try {
+      controller.abort(new DOMException('The operation timed out.', 'TimeoutError'));
+    } catch {
+      controller.abort();
+    }
+  }, ms);
+  return { signal: controller.signal, clear: () => clearTimeout(timer) };
+}
+
 export type BackgroundAudio = 'off' | 'duck' | 'mute';
 export interface MixerSettings {
   master: number; music: number; sfx: number; ambience: number; muted: boolean;
@@ -694,8 +712,10 @@ export class SoundPlayer {
     if (!b) {
       const ctx = this.context();
       if (!ctx) return Promise.resolve(null);
-      b = fetch(this.url(file), { headers: { Accept: audioAcceptHeader() }, signal: AbortSignal.timeout?.(15_000) })
+      const timeout = createFetchTimeoutSignal(15_000);
+      b = fetch(this.url(file), { headers: { Accept: audioAcceptHeader() }, signal: timeout.signal })
         .then((r) => (r.ok ? r.arrayBuffer() : Promise.reject(new Error(String(r.status)))))
+        .finally(timeout.clear)
         .then(data => {
           this.onResource?.(file,data);
           return this.decodeBuffer(this.ctx ?? ctx, file, data);
@@ -717,8 +737,10 @@ export class SoundPlayer {
   private trackerBytes(file: string): Promise<ArrayBuffer> {
     let b = this.trackerFiles.get(file);
     if (!b) {
-      b = Promise.resolve().then(() => fetch(this.url(file), { signal: AbortSignal.timeout(15_000) }))
+      const timeout = createFetchTimeoutSignal(15_000);
+      b = Promise.resolve().then(() => fetch(this.url(file), { signal: timeout.signal }))
         .then((r) => (r.ok ? r.arrayBuffer() : Promise.reject(new Error(`HTTP ${r.status}`))))
+        .finally(timeout.clear)
         .then(data=>{this.onResource?.(file,data);return data;})
         .catch((error) => { if (this.trackerFiles.get(file) === b) this.trackerFiles.delete(file); throw error; });
       this.trackerFiles.set(file, b);
@@ -776,11 +798,14 @@ export class SoundPlayer {
   }
 
   private async fetchBytes(file: string): Promise<ArrayBuffer | null> {
+    const timeout = createFetchTimeoutSignal(15_000);
     try {
-      const r = await fetch(this.url(file), { headers: { Accept: audioAcceptHeader() }, signal: AbortSignal.timeout?.(15_000) });
+      const r = await fetch(this.url(file), { headers: { Accept: audioAcceptHeader() }, signal: timeout.signal });
       return r.ok ? await r.arrayBuffer() : null;
     } catch {
       return null;
+    } finally {
+      timeout.clear();
     }
   }
 

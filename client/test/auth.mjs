@@ -881,3 +881,27 @@ test('Unified DMRun Hub email OTP login+auto-register, deferred username, option
   assert.deepEqual(pLogin.joined, [['Captain@dmrun', 'en', 'hub-pw-sess']]);
   assert.deepEqual(pLogin.calls.find(c => c.path === 'passport/exchange')?.body, { passport: hubPassportWithPw });
 });
+
+test('browsers without AbortSignal.timeout (e.g. Chrome 101 / Safari 15) still load auth config and sign in', async t => {
+  const originalTimeout = Object.getOwnPropertyDescriptor(AbortSignal, 'timeout');
+  Object.defineProperty(AbortSignal, 'timeout', { configurable: true, writable: true, value: undefined });
+  t.after(() => {
+    if (originalTimeout) Object.defineProperty(AbortSignal, 'timeout', originalTimeout);
+    else delete AbortSignal.timeout;
+  });
+
+  // 1. Cold email-verify page loads config cleanly and renders login card (not auth-config-error).
+  const p = page(t, 'email-verify', {});
+  await p.start();
+  assert.equal(p.doc.getElementById('auth-config-error'), null, 'must replace boot error panel with auth card when AbortSignal.timeout is missing');
+  assert.ok(p.doc.querySelector('.auth-card'), 'auth card must render on browsers without AbortSignal.timeout');
+  assert.deepEqual(p.calls.map(c => c.path), ['config']);
+
+  // 2. Existing saved session token verifies /auth/me cleanly without AbortSignal.timeout.
+  const pMe = page(t, 'email-verify', { me: user });
+  pMe.store.setItem('dmrun-session./play/', 'saved-tok');
+  await pMe.start();
+  assert.equal(pMe.doc.getElementById('auth-config-error')?.hidden ?? true, true);
+  assert.deepEqual(pMe.joined, [[user.key, 'en', 'saved-tok']]);
+  assert.deepEqual(pMe.calls.map(c => c.path), ['config', 'me']);
+});
