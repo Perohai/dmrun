@@ -108,6 +108,7 @@ pub struct WsConnectOptions {
     pub sight_shade: bool,
     pub poses: bool,
     pub rejoin_from: Option<u64>,
+    pub delegate_winget_to_ui: bool,
 }
 
 impl Default for WsConnectOptions {
@@ -124,6 +125,7 @@ impl Default for WsConnectOptions {
             sight_shade: true,
             poses: true,
             rejoin_from: None,
+            delegate_winget_to_ui: false,
         }
     }
 }

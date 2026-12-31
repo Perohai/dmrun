@@ -2630,3 +2630,60 @@ test('GLPlaneGraph.groupCache bounds total entries and evicts stale idle group t
   assert.ok(graph.groupCache.has('persistent-bullet|24x24|false'));
   graph.dispose();
 });
+
+test('UltraWorld invalidates GI cadence cache and skips stale Reproject on dynamic lighting updates', async () => {
+  const { UltraWorld } = await import('../dist/ultra-pipeline.js');
+  const { PostPass } = await import('../dist/gpu-types.js');
+  const { qualityPreset } = await import('../dist/graphics-quality.js');
+  const gpu = backend();
+  let transports = 0;
+  let reprojects = 0;
+  gpu.post = (target, source, aux, pass) => {
+    assert.notEqual(target, source);
+    assert.notEqual(target, aux);
+    if (pass === PostPass.Transport) transports++;
+    if (pass === PostPass.Reproject) reprojects++;
+  };
+  const ultra = new UltraWorld(gpu);
+  const q = qualityPreset('ultra');
+  const world = surface(128, 128);
+  const light = surface(128, 128);
+  ultra.walls = { grid: surface(4, 4), transform: [128, 128, 0, 0], version: 'w1' };
+  ultra.plane = 1;
+  ultra.rapidMotion = true;
+
+  // Frame 1: seed GI cache at lightRevision=L1, lightsKey=k1.
+  ultra.beginFrame(1.0);
+  ultra.lighting = { origin: [0, 0], z: 1, lightsKey: 'k1', transform: [128, 128, 0, 0] };
+  ultra.cachedShade(world, light, q, 'world-1', undefined, 'L1');
+  assert.equal(transports, 1);
+
+  // Frame 2 (+10ms, within 33ms cadence window): camera moves while lighting is unchanged -> cadenceHit reuses GI.
+  ultra.beginFrame(1.010);
+  ultra.lighting = { origin: [2, 0], z: 1, lightsKey: 'k1', transform: [128, 128, 0, 0] };
+  ultra.cachedShade(world, light, q, 'world-2', undefined, 'L1');
+  assert.equal(transports, 1, 'camera glide with unchanged lighting hits 33ms cadence cache');
+
+  // Frame 3 (+16ms, still within 33ms window): LIGHTING_PLANE revision changes (L1 -> L2) -> MUST recompute GI and MUST NOT blend stale prior via Reproject.
+  ultra.beginFrame(1.016);
+  ultra.lighting = { origin: [4, 0], z: 1, lightsKey: 'k1', transform: [128, 128, 0, 0] };
+  ultra.cachedShade(world, light, q, 'world-3', undefined, 'L2');
+  assert.equal(transports, 2, 'lightRevision change must bypass cadenceHit so stale GI/Protect cannot flicker');
+  assert.equal(reprojects, 0, 'lightRevision change must skip PostPass.Reproject temporal blend');
+
+  // Frame 4 (+24ms): stationary camera with dynamic light move (k1 -> k2) -> MUST recompute GI immediately (matching native).
+  ultra.beginFrame(1.024);
+  ultra.lighting = { origin: [4, 0], z: 1, lightsKey: 'k2', transform: [128, 128, 0, 0] };
+  ultra.cachedShade(world, light, q, 'world-4', undefined, 'L2');
+  assert.equal(transports, 3, 'stationary dynamic light change must bypass cadenceHit immediately');
+  assert.equal(reprojects, 0, 'lightsSig change must skip PostPass.Reproject temporal blend');
+
+  // Frame 5 (+60ms): camera moves with unchanged lighting (L2, k2) -> Reproject resumes cleanly.
+  ultra.beginFrame(1.060);
+  ultra.lighting = { origin: [6, 0], z: 1, lightsKey: 'k2', transform: [128, 128, 0, 0] };
+  ultra.cachedShade(world, light, q, 'world-5', undefined, 'L2');
+  assert.equal(transports, 4);
+  assert.equal(reprojects, 1, 'camera motion with stable lighting still uses temporal Reproject');
+
+  ultra.dispose();
+});

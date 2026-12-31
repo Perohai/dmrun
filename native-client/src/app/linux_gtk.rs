@@ -831,6 +831,16 @@ impl DmrunApp {
                         }
                         NativeWebViewEvent::Error(err) => {
                             if err.contains("WebKitWebProcess terminated") {
+                                let mut acts = Vec::new();
+                                app.workspace.release_all_keys(&mut acts);
+                                app.stage_pointer.cancel_active_button(&mut acts);
+                                for act in acts {
+                                    if let WorkspaceAction::SendPacket(pkt) = act {
+                                        if let Some(ws) = app.ws.as_ref() {
+                                            ws.send(pkt);
+                                        }
+                                    }
+                                }
                                 app.shell_rehydrate_needed = true;
                             }
                             tracing::warn!("Linux WebKitGTK event error: {err}");

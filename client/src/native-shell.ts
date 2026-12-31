@@ -1338,9 +1338,7 @@ export class NativeShell extends InGameShellController {
         return;
       case 'world_cache_scope':
       case 'cache_scope':
-        if (/^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(msg.id)) {
-          this.cacheScope = msg.id;
-        }
+        this.applyCacheScope(msg.id);
         return;
       case 'font_resource': {
         if (!this.cacheScope) return;

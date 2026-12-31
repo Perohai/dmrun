@@ -3126,6 +3126,9 @@ export function refusalMessage(reason: string): { state: ConnectionState; key: T
     case 'bridge_ticket': return { state: 'rejected', key: 'bridgeTicket' };
     case 'bridge_busy': return { state: 'rejected', key: 'bridgeBusy' };
     case 'world_ban':
+    case 'auth_failed':
+    case 'upstream_closed':
+    case 'connect_failed':
     case 'client_new': return { state: 'rejected', key: 'worldDenied' };
     case 'storage': return { state: 'rejected', key: 'accountStorageError' };
     case 'taken': return { state: 'rejected', key: 'nameTaken' };

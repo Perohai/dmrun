@@ -446,6 +446,7 @@ export class GLPlaneGraph {
   }
   private packedLights = new Set<GPUSurface>();
   private lightInputs = new Map<number, GPUSurface>();
+  private smoothedLights = new Set<number>();
   private emissivePlanes = new Set<number>();
   private specularMaskPlanes = new Set<number>();
   private padded = new Map<number, MapSize>();
@@ -714,6 +715,7 @@ export class GLPlaneGraph {
     for (const surface of this.packedLights) this.gpu.destroy(surface);
     this.packedLights.clear();
     this.lightInputs.clear();
+    this.smoothedLights.clear();
     this.reset();
     for (const surface of this.pool) this.gpu.destroy(surface);
     this.pool = [];
@@ -1021,6 +1023,7 @@ export class GLPlaneGraph {
           if (!swap) {
             if (planeId !== undefined && this.quality.smoothLighting && this.emissivePlanes.has(filter.source)) {
               const smooth = this.lightPass(current, planeId);
+              this.smoothedLights.add(planeId);
               if (owned) this.release(current);
               output = smooth; owned = true;
             }
@@ -1267,7 +1270,7 @@ export class GLPlaneGraph {
         && Math.abs(relayUv[0] * size.width - Math.round(relayUv[0] * size.width)) < 1e-3
         && Math.abs(relayUv[1] * size.height - Math.round(relayUv[1] * size.height)) < 1e-3);
       const deferSmaa = canCropOverscan && this.quality.antiAliasing === 'smaa' && !(this.gpu.kind === 'webgl' && this.ultra.adaptiveFast) && !colors.length && !operation.fog;
-      if (operation.smoothLight && !this.lightInputs.has(operation.source)) image = this.lightPass(source, operation.source);
+      if (operation.smoothLight && !this.lightInputs.has(operation.source) && !this.smoothedLights.has(operation.source)) image = this.lightPass(source, operation.source);
       else if (operation.enhance) {
         // Resolving the producer may capture its pre-cutout light for the first time.
         const resolved = operation.lightSource === undefined ? undefined : (resolvePlane(operation.lightSource) ?? undefined);
@@ -1508,6 +1511,9 @@ export class GLPlaneGraph {
         if (plane?.operationsElided && plane.revision === entry.revision) continue;
         this.uncache(id);
       }
+    }
+    for (const id of this.smoothedLights) {
+      if (!this.cache.has(id)) this.smoothedLights.delete(id);
     }
     for (const [id, surface] of this.lightInputs) {
       if (!this.cache.has(id)) {
@@ -1846,7 +1852,7 @@ export class GLPlaneGraph {
           ensureOutputSize(plane);
           black = false;
         }
-        const image = light && this.quality.smoothLighting && !this.lightInputs.has(plane.id) ? this.lightPass(raw, plane.id) : raw;
+        const image = light && this.quality.smoothLighting && !this.lightInputs.has(plane.id) && !this.smoothedLights.has(plane.id) ? this.lightPass(raw, plane.id) : raw;
         if (light) { worldLight = this.lightInputs.get(plane.id) ?? raw; lightRevision = this.worldVersion(plane.id); }
         if (needCoverage && !light) {
           if (mixed) {

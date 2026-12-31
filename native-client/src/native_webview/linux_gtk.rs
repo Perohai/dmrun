@@ -403,25 +403,148 @@ pub(crate) fn resolve_webkit_enable_media(env_override: Option<&str>, has_audio_
     }
 }
 
+/// JavaScript stub injected into every frame (including sandboxed `srcdoc` TGUI
+/// iframes such as `escape_menu` and `tgui-panel`) when GStreamer audio sinks
+/// are unavailable on Linux.
+///
+/// WebKitGTK 2.54.x's `webkit_settings_set_enable_media(FALSE)` gates `<audio>`
+/// and `<video>` tags via `HTMLAudioElement` / `HTMLVideoElement` tag
+/// constructors, but `window.Audio` (`HTMLAudioElement::createForLegacyFactoryFunction`)
+/// bypasses `Settings::mediaEnabled()` and still calls
+/// `MediaPlayerPrivateGStreamer::createAudioSink()` -> `abort()` (`SIGABRT`).
+/// Stubbing `window.Audio` and neutering `HTMLMediaElement.prototype.{load,play,src}`
+/// prevents `WebKitWebProcess` from crashing when TGUI plays UI sound effects
+/// (e.g. pressing `Esc` to open `EscapeMenu.tsx`).
+pub(crate) const WEBKIT_SAFE_MEDIA_STUB_JS: &str = r#"(function(){
+  if (window.__dmrunSafeMediaStubbed) return;
+  window.__dmrunSafeMediaStubbed = true;
+  function SafeAudio(src) {
+    var target = typeof EventTarget === 'function' ? new EventTarget() : null;
+    var listeners = Object.create(null);
+    var currentSrc = src != null ? String(src) : '';
+    var stub = {
+      get src() { return currentSrc; },
+      set src(v) { currentSrc = v != null ? String(v) : ''; },
+      get currentSrc() { return ''; },
+      volume: 1,
+      muted: true,
+      paused: true,
+      ended: true,
+      loop: false,
+      autoplay: false,
+      preload: 'none',
+      playbackRate: 1,
+      defaultPlaybackRate: 1,
+      currentTime: 0,
+      duration: NaN,
+      readyState: 0,
+      networkState: 0,
+      error: null,
+      controls: false,
+      crossOrigin: null,
+      play: function() { return Promise.resolve(); },
+      pause: function() {},
+      load: function() {},
+      canPlayType: function() { return ''; },
+      fastSeek: function() {},
+      setAttribute: function(k, v) { if (k === 'src') currentSrc = v != null ? String(v) : ''; },
+      getAttribute: function(k) { return k === 'src' ? currentSrc : null; },
+      removeAttribute: function(k) { if (k === 'src') currentSrc = ''; },
+      addEventListener: function(t, fn, opts) {
+        if (target) return target.addEventListener(t, fn, opts);
+        if (typeof fn === 'function') (listeners[t] = listeners[t] || []).push(fn);
+      },
+      removeEventListener: function(t, fn, opts) {
+        if (target) return target.removeEventListener(t, fn, opts);
+        var arr = listeners[t];
+        if (!arr) return;
+        var idx = arr.indexOf(fn);
+        if (idx >= 0) arr.splice(idx, 1);
+      },
+      dispatchEvent: function(ev) {
+        if (target) return target.dispatchEvent(ev);
+        return true;
+      },
+    };
+    return stub;
+  }
+  try {
+    Object.defineProperty(window, 'Audio', {
+      configurable: true,
+      writable: true,
+      value: SafeAudio,
+    });
+  } catch (_) {
+    try { window.Audio = SafeAudio; } catch (_) {}
+  }
+  if (typeof HTMLMediaElement === 'function' && HTMLMediaElement.prototype) {
+    try {
+      Object.defineProperty(HTMLMediaElement.prototype, 'load', {
+        configurable: true,
+        writable: true,
+        value: function() {},
+      });
+    } catch (_) {}
+    try {
+      Object.defineProperty(HTMLMediaElement.prototype, 'play', {
+        configurable: true,
+        writable: true,
+        value: function() { return Promise.resolve(); },
+      });
+    } catch (_) {}
+    try {
+      Object.defineProperty(HTMLMediaElement.prototype, 'src', {
+        configurable: true,
+        get: function() { return this.__dmrunStubSrc || ''; },
+        set: function(v) { this.__dmrunStubSrc = v != null ? String(v) : ''; },
+      });
+    } catch (_) {}
+  }
+})();"#;
+
 /// Apply safe media settings to a WebKitGTK `WebView`, preventing `SIGABRT` inside
-/// `MediaPlayerPrivateGStreamer::createAudioSink()` when GStreamer audio sinks are absent.
+/// `MediaPlayerPrivateGStreamer::createAudioSink()` and
+/// `AudioDestinationGStreamer::initializePipeline()` when GStreamer audio sinks are absent.
 pub(crate) fn apply_webkit_safe_media_settings(webview: &WebView) {
     let env_override = std::env::var("DMRUN_WEBKIT_ENABLE_MEDIA").ok();
     let has_sink = has_gstreamer_audio_sink();
     if !resolve_webkit_enable_media(env_override.as_deref(), has_sink) {
         if let Some(settings) = WebViewExt::settings(webview) {
             settings.set_enable_media(false);
+            settings.set_enable_webaudio(false);
+            settings.set_enable_mediasource(false);
+            settings.set_enable_media_stream(false);
             if has_sink {
                 tracing::info!(
-                    "Disabled WebKitGTK HTMLMediaElement via DMRUN_WEBKIT_ENABLE_MEDIA override"
+                    "Disabled WebKitGTK HTMLMediaElement/WebAudio via DMRUN_WEBKIT_ENABLE_MEDIA override"
                 );
             } else {
                 tracing::warn!(
                     "Complete GStreamer audio sink plugins not found in GStreamer search paths; \
-                     disabled WebKitGTK HTMLMediaElement to prevent SIGABRT in \
-                     MediaPlayerPrivateGStreamer::createAudioSink \
+                     disabled WebKitGTK HTMLMediaElement/WebAudio and installed window.Audio stub \
+                     to prevent SIGABRT in MediaPlayerPrivateGStreamer::createAudioSink \
                      (set DMRUN_WEBKIT_ENABLE_MEDIA=1 to override)"
                 );
+            }
+        }
+        if let Some(ucm) = WebViewExt::user_content_manager(webview) {
+            const SAFE_MEDIA_STUB_KEY: &str = "dmrun-safe-media-stub";
+            // Deduplicate once per UserContentManager because related popout WebViews
+            // created via `WebView::with_related_view` inherit the parent manager.
+            let already_installed =
+                unsafe { ucm.data::<()>(SAFE_MEDIA_STUB_KEY).is_some() };
+            if !already_installed {
+                let script = UserScript::new(
+                    WEBKIT_SAFE_MEDIA_STUB_JS,
+                    UserContentInjectedFrames::AllFrames,
+                    UserScriptInjectionTime::Start,
+                    &[],
+                    &[],
+                );
+                ucm.add_script(&script);
+                unsafe {
+                    ucm.set_data(SAFE_MEDIA_STUB_KEY, ());
+                }
             }
         }
     }
@@ -3732,5 +3855,15 @@ mod tests {
         assert!(!resolve_webkit_enable_media(Some("off"), true));
         assert!(resolve_webkit_enable_media(Some("auto"), true));
         assert!(!resolve_webkit_enable_media(Some(""), false));
+    }
+
+    #[test]
+    fn webkit_safe_media_stub_js_neuters_audio_constructor_and_media_element_proto() {
+        assert!(WEBKIT_SAFE_MEDIA_STUB_JS.contains("__dmrunSafeMediaStubbed"));
+        assert!(WEBKIT_SAFE_MEDIA_STUB_JS.contains("Object.defineProperty(window, 'Audio'"));
+        assert!(WEBKIT_SAFE_MEDIA_STUB_JS.contains("HTMLMediaElement.prototype, 'load'"));
+        assert!(WEBKIT_SAFE_MEDIA_STUB_JS.contains("HTMLMediaElement.prototype, 'play'"));
+        assert!(WEBKIT_SAFE_MEDIA_STUB_JS.contains("HTMLMediaElement.prototype, 'src'"));
+        assert!(WEBKIT_SAFE_MEDIA_STUB_JS.contains("Promise.resolve()"));
     }
 }

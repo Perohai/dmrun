@@ -3264,3 +3264,44 @@ test('fb-357: Native Launcher mode applies slider native_settings_state once wit
   assert.equal(launcherRenderCount, 1, 'changing a Launcher-owned field must re-render LauncherApp');
   assert.equal(document.documentElement.dataset.theme, 'light');
 });
+
+test('late world_cache_scope re-renders docked browseroutput with scoped base href and preserves queued output', (t) => {
+  const { shell } = createHarness(t);
+
+  // Simulate reconnect where `browse(browseroutput)` arrives before `world_cache_scope`.
+  shell.handleHostMessage({ t: 'native_session_reset' });
+  shell.handleHostMessage({
+    t: 'browse',
+    options: 'window=outputwindow.browseroutput',
+    html: '<!doctype html><html><head><link rel="stylesheet" href="tgui-panel.bundle.css"></head><body>chat</body></html>',
+  });
+  shell.handleHostMessage({
+    t: 'output',
+    control: 'browseroutput:update',
+    text: '{"type":"chat/message","payload":{"text":"hello"}}',
+  });
+
+  const chatWin = shell.windows.get('browseroutput');
+  assert.ok(chatWin, 'docked browseroutput window must be mounted');
+  assert.equal(chatWin.renderedCacheScope, '', 'initial render happened before cacheScope arrived');
+  const firstFrame = chatWin.frame;
+  assert.ok(
+    firstFrame.getAttribute('srcdoc')?.includes('/cache/'),
+    'unscoped srcdoc should initially have unscoped /cache/ base href',
+  );
+
+  // Now `world_cache_scope` arrives: docked window must re-render with `/cache/<scope>/`
+  // AND preserve the early queued `browseroutput:update` output message.
+  const scope = '11111111-2222-3333-4444-555555555555';
+  shell.handleHostMessage({ t: 'world_cache_scope', id: scope });
+
+  assert.equal(chatWin.renderedCacheScope, scope, 'docked chat must re-render under the new cacheScope');
+  assert.notEqual(chatWin.frame, firstFrame, 'docked chat iframe must be replaced with scoped srcdoc');
+  assert.ok(
+    chatWin.frame.getAttribute('srcdoc')?.includes(`/cache/${scope}/`),
+    `re-rendered docked chat srcdoc must point <base href> to /cache/${scope}/`,
+  );
+  const queued = shell.frameOutput.get(chatWin.frame)?.queue ?? [];
+  assert.equal(queued.length, 1, 'early queued browseroutput:update must be preserved across scope upgrade');
+  assert.equal(queued[0].func, 'update');
+});

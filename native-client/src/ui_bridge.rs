@@ -360,15 +360,32 @@ impl MemoryAssetCache {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DockedBrowseSlot {
+    BrowserOutput,
+    StatBrowser,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum OutboundPacketKind {
     Normal,
     Telemetry,
     Bootstrap,
     Skin,
+    DockedBrowse(DockedBrowseSlot),
     SessionReset,
 }
 
 impl OutboundPacketKind {
+    fn from_value(val: &Value) -> Self {
+        let tag = val.get("t").and_then(Value::as_str);
+        if tag == Some("browse") {
+            if let Some(slot) = classify_docked_browse_slot(val) {
+                return Self::DockedBrowse(slot);
+            }
+        }
+        Self::from_tag(tag)
+    }
+
     fn from_tag(tag: Option<&str>) -> Self {
         match tag {
             Some("skin") => Self::Skin,
@@ -392,7 +409,28 @@ impl OutboundPacketKind {
     }
 
     fn is_critical_bootstrap(self) -> bool {
-        matches!(self, Self::Bootstrap | Self::Skin)
+        matches!(self, Self::Bootstrap | Self::Skin | Self::DockedBrowse(_))
+    }
+}
+
+fn classify_docked_browse_slot(val: &Value) -> Option<DockedBrowseSlot> {
+    let html = val.get("html").and_then(Value::as_str)?;
+    if html.trim().is_empty() {
+        return None;
+    }
+    let options = val.get("options").and_then(Value::as_str).unwrap_or("");
+    let parsed = crate::webview::parse_browse_options(options);
+    if parsed.get("display").map(String::as_str) == Some("0") {
+        return None;
+    }
+    let win_id = parsed.get("window").map(String::as_str)?;
+    let leaf = win_id.rsplit('.').next().unwrap_or(win_id);
+    if leaf.eq_ignore_ascii_case("browseroutput") {
+        Some(DockedBrowseSlot::BrowserOutput)
+    } else if leaf.eq_ignore_ascii_case("statbrowser") {
+        Some(DockedBrowseSlot::StatBrowser)
+    } else {
+        None
     }
 }
 
@@ -415,6 +453,8 @@ struct OutboundState {
     buffered: VecDeque<BufferedOutbound>,
     dropped_backpressure: u64,
     skin_sent_on_current_ws: bool,
+    browseroutput_sent_on_current_ws: bool,
+    statbrowser_sent_on_current_ws: bool,
 }
 
 impl OutboundState {
@@ -425,22 +465,38 @@ impl OutboundState {
             buffered: VecDeque::new(),
             dropped_backpressure: 0,
             skin_sent_on_current_ws: false,
+            browseroutput_sent_on_current_ws: false,
+            statbrowser_sent_on_current_ws: false,
         }
+    }
+
+    fn reset_delivery_flags(&mut self) {
+        self.skin_sent_on_current_ws = false;
+        self.browseroutput_sent_on_current_ws = false;
+        self.statbrowser_sent_on_current_ws = false;
     }
 
     fn note_delivered(&mut self, kind: OutboundPacketKind) {
         match kind {
             OutboundPacketKind::Skin => self.skin_sent_on_current_ws = true,
-            OutboundPacketKind::SessionReset => self.skin_sent_on_current_ws = false,
+            OutboundPacketKind::DockedBrowse(DockedBrowseSlot::BrowserOutput) => {
+                self.browseroutput_sent_on_current_ws = true;
+            }
+            OutboundPacketKind::DockedBrowse(DockedBrowseSlot::StatBrowser) => {
+                self.statbrowser_sent_on_current_ws = true;
+            }
+            OutboundPacketKind::SessionReset => self.reset_delivery_flags(),
             _ => {}
         }
     }
 
     fn push_buffered(&mut self, msg: BufferedOutbound) {
-        if msg.kind == OutboundPacketKind::Skin {
-            // Keep only the latest `skin` snapshot in the pre-ready buffer.
-            self.buffered
-                .retain(|existing| existing.kind != OutboundPacketKind::Skin);
+        if msg.kind == OutboundPacketKind::Skin
+            || matches!(msg.kind, OutboundPacketKind::DockedBrowse(_))
+        {
+            // Keep only the latest `skin` or per-docked-panel `browse` snapshot in the pre-ready buffer.
+            let replace_kind = msg.kind;
+            self.buffered.retain(|existing| existing.kind != replace_kind);
         }
         if self.buffered.len() >= MAX_PRE_READY_BUFFER {
             if let Some(idx) = self
@@ -491,7 +547,7 @@ impl OutboundState {
                         // Active sink closed unexpectedly — re-buffer without cloning until shell reconnects.
                         self.shell_ready = false;
                         self.active_tx = None;
-                        self.skin_sent_on_current_ws = false;
+                        self.reset_delivery_flags();
                         self.push_buffered(BufferedOutbound { text: unsent, kind });
                         return;
                     }
@@ -499,7 +555,7 @@ impl OutboundState {
             }
             self.shell_ready = false;
             self.active_tx = None;
-            self.skin_sent_on_current_ws = false;
+            self.reset_delivery_flags();
         }
         self.push_buffered(BufferedOutbound { text, kind });
     }
@@ -507,13 +563,13 @@ impl OutboundState {
     fn attach_ws(&mut self, tx: mpsc::Sender<String>) {
         self.active_tx = Some(tx);
         self.shell_ready = false;
-        self.skin_sent_on_current_ws = false;
+        self.reset_delivery_flags();
     }
 
     fn mark_ready_and_flush(&mut self) -> usize {
         self.shell_ready = true;
         let mut flushed = 0usize;
-        if let Some(tx) = self.active_tx.as_ref() {
+        if let Some(tx) = self.active_tx.clone() {
             while let Some(msg) = self.buffered.pop_front() {
                 if tx.capacity() <= WS_OUTBOUND_TELEMETRY_RESERVE
                     && msg.kind == OutboundPacketKind::Telemetry
@@ -525,13 +581,7 @@ impl OutboundState {
                 match tx.try_send(msg.text) {
                     Ok(()) => {
                         flushed += 1;
-                        match kind {
-                            OutboundPacketKind::Skin => self.skin_sent_on_current_ws = true,
-                            OutboundPacketKind::SessionReset => {
-                                self.skin_sent_on_current_ws = false;
-                            }
-                            _ => {}
-                        }
+                        self.note_delivered(kind);
                     }
                     Err(mpsc::error::TrySendError::Full(unsent)) => {
                         self.buffered.push_front(BufferedOutbound { text: unsent, kind });
@@ -542,7 +592,7 @@ impl OutboundState {
                         self.buffered.push_front(BufferedOutbound { text: unsent, kind });
                         self.shell_ready = false;
                         self.active_tx = None;
-                        self.skin_sent_on_current_ws = false;
+                        self.reset_delivery_flags();
                         break;
                     }
                 }
@@ -553,7 +603,7 @@ impl OutboundState {
 
     fn clear_session_buffered(&mut self) {
         self.buffered.retain(|msg| !is_session_ui_packet_json(msg));
-        self.skin_sent_on_current_ws = false;
+        self.reset_delivery_flags();
     }
 
     fn detach_ws_if_same(&mut self, tx: &mpsc::Sender<String>) {
@@ -564,18 +614,18 @@ impl OutboundState {
         {
             self.active_tx = None;
             self.shell_ready = false;
-            self.skin_sent_on_current_ws = false;
+            self.reset_delivery_flags();
         }
     }
 }
 
-/// Classifies a serialized outbound UI bridge message by its `"t"` tag for telemetry
-/// backpressure shedding, bootstrap eviction protection, and `skin` delivery tracking.
+/// Classifies a serialized outbound UI bridge message by its `"t"` tag (and docked browse target)
+/// for telemetry backpressure shedding, bootstrap eviction protection, and delivery tracking.
 fn classify_outbound_json(raw: &str) -> OutboundPacketKind {
     let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) else {
         return OutboundPacketKind::Normal;
     };
-    OutboundPacketKind::from_tag(val.get("t").and_then(|v| v.as_str()))
+    OutboundPacketKind::from_value(&val)
 }
 
 /// Returns `true` for per-session game/UI packets that must be purged from the
@@ -598,6 +648,7 @@ fn is_session_ui_packet_json(raw: &str) -> bool {
             | "browse"
             | "browse_rsc"
             | "output"
+            | "output_clear"
             | "chat"
             | "msg"
             | "winset"
@@ -605,14 +656,29 @@ fn is_session_ui_packet_json(raw: &str) -> bool {
             | "winshow"
             | "winclone"
             | "skin"
+            | "reload_skin"
+            | "reload_assets"
             | "verbs"
             | "statpanels"
             | "cache_scope"
+            | "world_cache_scope"
+            | "font_resource"
+            | "client_info"
             | "view_meta"
             | "prompt"
             | "alert"
             | "list_prompt"
+            | "context_menu"
+            | "popup_mode"
+            | "map_cursor"
             | "link"
+            | "ftp"
+            | "run"
+            | "measure"
+            | "render_icon"
+            | "reboot"
+            | "replaced"
+            | "denied"
     )
 }
 
@@ -1769,10 +1835,24 @@ impl UiBridgeHandle {
         self.shared.outbound.read().skin_sent_on_current_ws
     }
 
+    /// Returns `true` if a docked `{"t":"browse"}` packet for `browseroutput` or `statbrowser`
+    /// has already been delivered to the currently connected Shell WebSocket since the last
+    /// connect / session reset.
+    pub fn has_delivered_docked_browse_to_shell(&self, leaf: &str) -> bool {
+        let out = self.shared.outbound.read();
+        if leaf.eq_ignore_ascii_case("browseroutput") {
+            out.browseroutput_sent_on_current_ws
+        } else if leaf.eq_ignore_ascii_case("statbrowser") {
+            out.statbrowser_sent_on_current_ws
+        } else {
+            false
+        }
+    }
+
     /// Send an arbitrary JSON message to the Shell (buffered if `shell_ready` has not arrived yet).
     pub fn send_json(&self, msg: &Value) {
         if let Ok(text) = serde_json::to_string(msg) {
-            let kind = OutboundPacketKind::from_tag(msg.get("t").and_then(Value::as_str));
+            let kind = OutboundPacketKind::from_value(msg);
             self.shared
                 .outbound
                 .write()
@@ -3007,15 +3087,19 @@ async fn handle_proxy_request(
 
     let is_head = req.method.eq_ignore_ascii_case("HEAD");
     let is_cache_xhr = has_query_flag(&req.query, "__dmrun_cache_xhr", "1");
-    let cacheable = req.path != "/skin" && req.path != "/status";
+    let is_no_store_asset = is_no_store_cache_asset(&decoded_path);
+    let cacheable = req.path != "/skin" && req.path != "/status" && !is_no_store_asset;
     let mutable_cache = cacheable && is_mutable_cache_path(&decoded_path);
 
     // 1. Check in-memory raw-byte `browse_rsc` / `display=0;file=...` store first!
+    // Always serve with `Cache-Control: no-store` so WebKitGTK / WebView2 never
+    // reuses a previous session's `asset_data.json` or mutable `browse_rsc` across
+    // reconnects (loopback RAM hits take <50 µs anyway).
     if let Some(mem) = shared.lookup_memory_asset(&decoded_path) {
         let extra = [
             ("Access-Control-Allow-Origin", "*"),
             ("X-Content-Type-Options", "nosniff"),
-            ("Cache-Control", "public, max-age=60"),
+            ("Cache-Control", "no-store"),
         ];
         let body = if is_head { &[][..] } else { mem.bytes.as_ref() };
         return write_http_response_len(
@@ -4588,12 +4672,37 @@ fn looks_like_dm_type_path_fallback(trimmed: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'_' | b'-'))
 }
 
+fn looks_like_cache_scope_uuid(seg: &str) -> bool {
+    let b = seg.as_bytes();
+    b.len() == 36
+        && b[8] == b'-'
+        && b[13] == b'-'
+        && b[18] == b'-'
+        && b[23] == b'-'
+        && b.iter()
+            .enumerate()
+            .all(|(i, c)| matches!(i, 8 | 13 | 18 | 23) || c.is_ascii_hexdigit())
+}
+
 fn unscoped_cache_alias(path: &str) -> Option<&str> {
     let rest = path.strip_prefix("/cache/")?;
-    if rest.is_empty() || rest.contains('/') {
+    if rest.is_empty() {
+        return None;
+    }
+    let first_seg = rest.split('/').next().unwrap_or(rest);
+    if looks_like_cache_scope_uuid(first_seg) {
         return None;
     }
     Some(rest)
+}
+
+/// Session-scoped asset manifest files that MUST never be cached in browser HTTP cache or
+/// persisted to disk cache: if `validate_assets.html` reads a stale `asset_data.json` after
+/// reconnect, the server skips re-sending `.css` files (`tgui-panel.bundle.css`,
+/// `spritesheet_chat.css`, `font-awesome.min.css`, `tgfont.css`) and chat mounts unstyled.
+fn is_no_store_cache_asset(decoded_path: &str) -> bool {
+    let leaf = decoded_path.rsplit('/').next().unwrap_or(decoded_path);
+    leaf.eq_ignore_ascii_case("asset_data.json")
 }
 
 fn is_mutable_cache_path(decoded_path: &str) -> bool {
@@ -7328,6 +7437,178 @@ mod tests {
             "evicted disk cache paths must be pruned from disk_index, got {}",
             bridge.shared.disk_index.read().len()
         );
+
+        bridge.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn send_session_reset_purges_world_cache_scope_and_font_resource() {
+        let mut out = OutboundState::new();
+        out.send_or_buffer(r#"{"t":"window_state","maximized":false}"#.to_string());
+        out.send_or_buffer(
+            r#"{"t":"world_cache_scope","id":"11111111-2222-3333-4444-555555555555"}"#.to_string(),
+        );
+        out.send_or_buffer(
+            r#"{"t":"font_resource","file":"tgfont.ttf","name":"tgfont"}"#.to_string(),
+        );
+        out.send_or_buffer(r#"{"t":"reload_skin","rev":2}"#.to_string());
+        out.send_or_buffer(r#"{"t":"reboot","delay":5}"#.to_string());
+        out.send_or_buffer(r#"{"t":"replaced"}"#.to_string());
+        out.send_or_buffer(r#"{"t":"denied","reason":"upstream_closed"}"#.to_string());
+        out.send_or_buffer(r#"{"t":"native_settings_state","themeMode":"dark"}"#.to_string());
+        out.clear_session_buffered();
+        out.send_or_buffer(r#"{"t":"native_session_reset"}"#.to_string());
+
+        let tags: Vec<String> = out
+            .buffered
+            .iter()
+            .filter_map(|raw| {
+                serde_json::from_str::<serde_json::Value>(raw)
+                    .ok()
+                    .and_then(|v| v.get("t").and_then(|t| t.as_str()).map(str::to_string))
+            })
+            .collect();
+        assert_eq!(
+            tags,
+            vec![
+                "window_state".to_string(),
+                "native_settings_state".to_string(),
+                "native_session_reset".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn pre_ready_buffer_overflow_preserves_docked_browseroutput_browse() {
+        let mut out = OutboundState::new();
+        out.send_or_buffer(
+            r#"{"t":"browse","options":"window=outputwindow.browseroutput","html":"<link rel='stylesheet' href='tgui-panel.bundle.css'>v1"}"#.to_string(),
+        );
+        out.send_or_buffer(
+            r#"{"t":"browse","options":"window=statwindow.statbrowser","html":"<div>stat-v1</div>"}"#.to_string(),
+        );
+        // Newer browseroutput browse replaces earlier buffered copy without clobbering statbrowser.
+        out.send_or_buffer(
+            r#"{"t":"browse","options":"window=browseroutput","html":"<link rel='stylesheet' href='tgui-panel.bundle.css'>v2"}"#.to_string(),
+        );
+        // Overflow buffer with ordinary chat packets.
+        for i in 0..(MAX_PRE_READY_BUFFER + 256) {
+            out.send_or_buffer(format!(r#"{{"t":"chat","seq":{i}}}"#));
+        }
+
+        assert_eq!(out.buffered.len(), MAX_PRE_READY_BUFFER);
+        let browses: Vec<Value> = out
+            .buffered
+            .iter()
+            .filter_map(|raw| serde_json::from_str::<Value>(raw).ok())
+            .filter(|v| v["t"].as_str() == Some("browse"))
+            .collect();
+        assert_eq!(browses.len(), 2, "both docked browse panels must survive overflow");
+        assert!(browses.iter().any(|v| {
+            v["options"].as_str() == Some("window=browseroutput")
+                && v["html"].as_str().unwrap_or("").contains("v2")
+        }));
+        assert!(browses.iter().any(|v| {
+            v["options"].as_str() == Some("window=statwindow.statbrowser")
+                && v["html"].as_str().unwrap_or("").contains("stat-v1")
+        }));
+    }
+
+    #[test]
+    fn unscoped_cache_alias_supports_nested_css_paths() {
+        assert_eq!(
+            unscoped_cache_alias("/cache/tgui-panel.bundle.css"),
+            Some("tgui-panel.bundle.css")
+        );
+        assert_eq!(
+            unscoped_cache_alias("/cache/namespaces/4b/tgfont/tgfont.css"),
+            Some("namespaces/4b/tgfont/tgfont.css")
+        );
+        assert_eq!(
+            unscoped_cache_alias(
+                "/cache/11111111-2222-3333-4444-555555555555/namespaces/4b/tgfont/tgfont.css"
+            ),
+            None
+        );
+        assert_eq!(unscoped_cache_alias("/cache/"), None);
+        assert_eq!(unscoped_cache_alias("/rsc/foo.png"), None);
+    }
+
+    #[test]
+    fn asset_data_json_never_cached_with_max_age_or_disk() {
+        use std::sync::atomic::AtomicUsize;
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let root = temp_test_dir("asset-data-no-store");
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+
+        let mock_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mock_port = mock_listener.local_addr().unwrap().port();
+        mock_listener.set_nonblocking(true).unwrap();
+        rt.spawn(async move {
+            let listener = TcpListener::from_std(mock_listener).unwrap();
+            loop {
+                let Ok((mut s, _)) = listener.accept().await else {
+                    break;
+                };
+                let hits_c = Arc::clone(&hits_srv);
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let Ok(Some(end)) = read_http_headers(&mut s, &mut buf).await else {
+                        return;
+                    };
+                    let Some(_req) = parse_http_head(&buf[..end]) else {
+                        return;
+                    };
+                    let n = hits_c.fetch_add(1, Ordering::SeqCst) + 1;
+                    let body = format!(r#"{{"rev":{n}}}"#);
+                    let _ = write_http_response(
+                        &mut s,
+                        200,
+                        "OK",
+                        "application/json",
+                        &[("Cache-Control", "public, max-age=3600")],
+                        body.as_bytes(),
+                        false,
+                    )
+                    .await;
+                });
+            }
+        });
+
+        let bridge = UiBridgeServer::start(
+            rt.handle(),
+            UiBridgeConfig {
+                shell_bundle_dir: None,
+                cache_dir: Some(root.join("cache")),
+                storage_dir: Some(root.join("storage")),
+                remote_server_url: Some(format!("http://127.0.0.1:{mock_port}")),
+            },
+        )
+        .unwrap();
+
+        let scope = "11111111-2222-3333-4444-555555555555";
+        let url = format!("{}/cache/{scope}/asset_data.json", bridge.base_url());
+
+        // 1. In-memory display=0 `asset_data.json` must be served with `Cache-Control: no-store`.
+        bridge.register_browse_display_zero_text("asset_data.json", r#"{"rev":"mem-1"}"#);
+        let resp1 = ureq::get(&url).call().expect("memory asset_data.json");
+        assert_eq!(resp1.header("cache-control"), Some("no-store"));
+        assert_eq!(resp1.into_string().unwrap(), r#"{"rev":"mem-1"}"#);
+
+        // 2. After clearing memory_assets (simulating reconnect), upstream proxy must NOT serve
+        //    from disk cache and must always return `Cache-Control: no-store` on repeated fetches.
+        bridge.set_remote_server(Some(format!("http://127.0.0.1:{mock_port}")));
+        let resp2 = ureq::get(&url).call().expect("upstream asset_data.json #1");
+        assert_eq!(resp2.header("cache-control"), Some("no-store"));
+        assert_eq!(resp2.into_string().unwrap(), r#"{"rev":1}"#);
+
+        let resp3 = ureq::get(&url).call().expect("upstream asset_data.json #2");
+        assert_eq!(resp3.header("cache-control"), Some("no-store"));
+        assert_eq!(resp3.into_string().unwrap(), r#"{"rev":2}"#);
+        assert_eq!(hits.load(Ordering::SeqCst), 2, "asset_data.json must never be served from disk cache");
 
         bridge.shutdown();
         let _ = std::fs::remove_dir_all(&root);

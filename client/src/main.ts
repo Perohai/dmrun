@@ -1602,14 +1602,11 @@ class Game extends InGameShellController {
         break;
       case 'world_cache_scope':
       case 'cache_scope':
-        if (/^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(m.id)) {
-          if (m.id !== this.cacheScope) {
-            this.surfaceMemory.clear();
-            this.presentedSurfaces = undefined;
-            this.lastPipelineOps = null;
-            this.requestDraw();
-          }
-          this.cacheScope = m.id;
+        if (this.applyCacheScope(m.id)) {
+          this.surfaceMemory.clear();
+          this.presentedSurfaces = undefined;
+          this.lastPipelineOps = null;
+          this.requestDraw();
         }
         break;
       case 'font_resource': {
@@ -3085,6 +3082,18 @@ class Game extends InGameShellController {
     return false;
   }
 
+  /** Is the camera/eye itself actively gliding at `now` (ignoring background conveyor/mob glides)? */
+  private cameraGliding(now: number): boolean {
+    const [sx, sy] = this.view?.eyeStep ?? [0, 0];
+    if (this.followCameraOffset[0] !== -sx || this.followCameraOffset[1] !== -sy) return true;
+    const eyeId = this.view?.eyeId ?? this.view?.mobId;
+    if (eyeId !== undefined) {
+      const g = this.glides.get(eyeId);
+      if (g && now - g.t0 < g.ms) return true;
+    }
+    return false;
+  }
+
   private getAtomRows(view: ViewMsg): ReadonlyMap<number, Atom> {
     return atomRowMap(view.atoms);
   }
@@ -4011,26 +4020,23 @@ class Game extends InGameShellController {
       this.lastGpuFrameAt = now;
       this.lastFrameBackpressure = true;
     } else if (drawMs !== undefined && isGpuBackend) {
-      const fpsLimit = this.settings.quality.fpsLimit;
-      const pacingLow = fpsLimit !== 'vsync' && fpsLimit !== 'uncapped' && Number(fpsLimit) < 50;
       const wasBackpressure = this.lastFrameBackpressure;
-      const dt = this.lastFrameRendered && !wasBackpressure && this.lastGpuFrameAt > -Infinity
-        ? now - this.lastGpuFrameAt : NaN;
-      const activeFrameMs = !pacingLow && dt > 0 && dt < 250 ? dt : undefined;
       this.lastGpuFrameAt = now;
       this.lastFrameBackpressure = false;
       const gpuMs = this.gpu?.kind === backend ? this.gpu.lastGpuMs : undefined;
-      const sampleMs = gpuMs !== undefined
-        ? Math.max(drawMs, gpuMs)
-        : Math.max(drawMs, activeFrameMs ?? 0);
+      // When hardware GPU timing (`lastGpuMs`) is unavailable (WebGL2 with telemetry closed or
+      // WebGPU without `timestamp-query`), use `drawMs` instead of wall-clock rAF interval so
+      // 46-94ms server ticks or browser scheduling gaps never falsely trip `gpuAdaptiveFast` and
+      // toggle GI2D/beams off and back on. Genuine GPU saturation still increments `gpuSlowStreak`
+      // via `frameDecision === 'backpressure'` above.
+      const sampleMs = gpuMs !== undefined ? Math.max(drawMs, gpuMs) : drawMs;
       const fastLimit = gpuMs !== undefined ? 13 : 18.5;
       if (sampleMs > 28) {
         this.gpuSlowStreak++;
         this.gpuFastStreak = 0;
         if (this.gpuSlowStreak >= 6) this.gpuAdaptiveFast = true;
       } else if (gpuMs === undefined && wasBackpressure) {
-        // Right after a backpressure skip, activeFrameMs is intentionally omitted
-        // so the skip is not double-counted; keep streak steady instead of decaying on CPU-only drawMs.
+        // Right after a backpressure skip, keep streak steady instead of decaying on CPU-only drawMs.
       } else if (sampleMs < fastLimit) {
         this.gpuSlowStreak = Math.max(0, this.gpuSlowStreak - 1);
         if (this.gpuAdaptiveFast && ++this.gpuFastStreak >= 180) {
@@ -6860,7 +6866,7 @@ class Game extends InGameShellController {
       } : undefined;
       this.gpuGraph!.physicalMotion = this.rasterScale.some(s => s > 1);
       this.gpuGraph!.setAdaptiveFast(this.gpuAdaptiveFast);
-      this.gpuGraph!.setRapidMotion(walking || this.gliding(now));
+      this.gpuGraph!.setRapidMotion(walking || this.cameraGliding(now));
       if ((gpuFogActive || quality.smoothLighting || quality.gi2d || quality.volumetric) && curView) {
         const cols = 2 * curView.rx + 1, rows = 2 * curView.ry + 1;
         const nextFogKey = `${cols}x${rows}:${curView.sightShade}:${curView.sightOpaque}:${curView.sightSolidOpaque ?? curView.sightTurfOpaque ?? ''}`;

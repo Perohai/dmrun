@@ -650,7 +650,7 @@ pub fn spawn_session_with_binary_opt_in(
     let bin_flag = Arc::clone(&binary_view_active);
     let dmrb_fallback_triggered = Arc::new(AtomicBool::new(false));
     let fallback_flag = Arc::clone(&dmrb_fallback_triggered);
-    let delegate_winget_to_ui = Arc::new(AtomicBool::new(false));
+    let delegate_winget_to_ui = Arc::new(AtomicBool::new(opts.delegate_winget_to_ui));
     let delegate_winget_clone = Arc::clone(&delegate_winget_to_ui);
     let last_edges: Arc<RwLock<(Vec<u64>, Vec<[i32; 2]>)>> =
         Arc::new(RwLock::new((Vec::new(), Vec::new())));

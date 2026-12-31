@@ -31,6 +31,9 @@ interface SdfCacheEntry {
 interface GiFieldCacheEntry {
   structuralKey: string;
   exactKey: string;
+  originKey: string;
+  lightsSig: string;
+  lightRevision: string;
   time: number;
   surface: GPUSurface;
   beams?: GPUSurface;
@@ -50,7 +53,16 @@ export class UltraWorld {
   rapidMotion = false;
   lighting?: import('./gpu-types.js').LightingFrame;
   plane?: number;
-  private priors = new Map<number, { x:number; y:number; key:string; frame:number; field:GPUSurface; owned:boolean }>();
+  private priors = new Map<number, {
+    x: number;
+    y: number;
+    key: string;
+    lightRevision: string;
+    lightsSig: string;
+    frame: number;
+    field: GPUSurface;
+    owned: boolean;
+  }>();
   private deferredDestroy: GPUSurface[] = [];
   private lamps?: GPUSurface;
   private sdfCache = new Map<string, SdfCacheEntry>();
@@ -167,6 +179,8 @@ export class UltraWorld {
       if (!hit.sharedShadows || (hit.sharedShadowsSize !== undefined && this.giBeamsKeys.get(hit.sharedShadowsSize) === hit.sharedShadowsKey
           && this.buffers.get(`giBeams:${hit.sharedShadowsSize}`) === hit.sharedShadows)) {
         hit.frame = this.frame;
+        const existingPrior = this.priors.get(this.plane ?? 0x7fffffff);
+        if (existingPrior) existingPrior.frame = this.frame;
         return resolve(hit);
       }
       hit.key = '';
@@ -222,11 +236,15 @@ export class UltraWorld {
       this.packedLight, !!light, this.walls?.version ?? '',
       l?.z ?? '', l?.solid ?? '', transform[0], transform[1], transform[2], transform[3],
     ].join('|');
-    const exactKey = `${structuralKey}|o=${l ? `${l.origin[0]},${l.origin[1]}` : ''}|l=${lightsSig}|lr=${lightRevision ?? ''}|b=${beams}`;
+    const originKey = l ? `${l.origin[0]},${l.origin[1]}` : '';
+    const curLightRev = lightRevision ?? '';
+    const exactKey = `${structuralKey}|o=${originKey}|l=${lightsSig}|lr=${curLightRev}|b=${beams}`;
 
     // Reuse the denoised low-res GI radiance field across sub-pixel glide frames
-    // (and within a 33ms / 30Hz cadence window during rapid motion) and run
+    // (and within a 33ms / 30Hz cadence window during active camera motion) and run
     // only the single full-res PostPass.Material pass against fresh world pixels.
+    // Never reuse stale GI/Protect across a lighting-plane revision change, and
+    // invalidate immediately when stationary lights change (matching native).
     if (cache && quality.gi2d && this.lighting) {
       const cachedGi = this.giCache.get(giCacheKey);
       const giAlive = !!(cachedGi && this.buffers.get(`${giShadedName}:${sizeKey}`) === cachedGi.surface);
@@ -234,8 +252,11 @@ export class UltraWorld {
         && this.buffers.get(`giBeams:${sizeKey}`) === cachedGi.beams
         && this.giBeamsKeys.get(sizeKey) === cachedGi.beamsKey);
       const exactHit = !!(cachedGi && giAlive && beamsAlive && cachedGi.exactKey === exactKey);
+      const stationaryLightsChanged = !!(cachedGi && cachedGi.originKey === originKey && cachedGi.lightsSig !== lightsSig);
       const cadenceHit = !!(this.rapidMotion && cachedGi && giAlive && beamsAlive
         && cachedGi.structuralKey === structuralKey
+        && cachedGi.lightRevision === curLightRev
+        && !stationaryLightsChanged
         && cachedGi.hasBeams === beams
         && this.elapsedSeconds >= cachedGi.time
         && this.elapsedSeconds - cachedGi.time < 0.033);
@@ -331,7 +352,8 @@ export class UltraWorld {
     } else this.gpu.post(field,plate,distance,PostPass.Transport,flags,tile,[transform[0],transform[1],x,y]);
 
     let current = field;
-    if (quality.gi2d && shift && prior) {
+    const lightingStableForReproject = !!(prior && prior.lightRevision === curLightRev && prior.lightsSig === lightsSig);
+    if (quality.gi2d && shift && prior && lightingStableForReproject) {
       current = this.buffer('temporal',width,height);
       this.gpu.post(current,field,prior.field,PostPass.Reproject,0,1,[shift[0],shift[1],0,0]);
     }
@@ -370,7 +392,10 @@ export class UltraWorld {
         if (shift) this.deferredDestroy.push(prior.field);
         else this.gpu.destroy(prior.field);
       }
-      this.priors.set(planeKey, { x, y, key, frame: this.frame, field: denoised, owned: denoised === priorField });
+      this.priors.set(planeKey, {
+        x, y, key, lightRevision: curLightRev, lightsSig, frame: this.frame,
+        field: denoised, owned: denoised === priorField,
+      });
     } else if (prior) {
       if (prior.owned) {
         if (shift) this.deferredDestroy.push(prior.field);
@@ -393,6 +418,9 @@ export class UltraWorld {
       this.giCache.set(giCacheKey, {
         structuralKey,
         exactKey,
+        originKey,
+        lightsSig,
+        lightRevision: curLightRev,
         time: this.elapsedSeconds,
         surface: shaded,
         beams: beams ? visibility : undefined,

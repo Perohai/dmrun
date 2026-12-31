@@ -62,6 +62,7 @@ export interface GameWindow extends Win {
   popout?: PopOutSession;
   popoutHiddenAt?: number;
   lastHtml?: string;
+  renderedCacheScope?: string;
   externalUrl?: string;
   replayBuffer?: WindowOutputReplayBuffer;
   canClose?: boolean;
@@ -1165,6 +1166,7 @@ export abstract class InGameShellController {
   }
 
   protected buildWindowSrcdoc(w: GameWindow, html: string, gen: number, popout: boolean, nativePopout = false): string {
+    w.renderedCacheScope = this.cacheScope;
     const geometry = this.browserBox(w);
     const audio = `<script>(${installFrameMute.toString()})(${this.muted})</script>`;
     const ids = w.selfManaged
@@ -1172,6 +1174,32 @@ export abstract class InGameShellController {
       : undefined;
     const tooltipCss = w.id === 'tooltip' ? this.tooltipFontCss() : undefined;
     return prepareDocument(html + audio, w, gen, this.cacheScope, geometry, ids, tooltipCss, popout, nativePopout);
+  }
+
+  /**
+   * Update the active `/cache/<scope>/` UUID. If any docked browser panel (`browseroutput`,
+   * `statbrowser`) was already rendered while `cacheScope` was still empty (so its `<base href>`
+   * pointed at unscoped `/cache/`), re-render it immediately with the real scope while
+   * preserving any queued early `output()` messages.
+   */
+  protected applyCacheScope(id: string): boolean {
+    if (!/^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(id)) return false;
+    const changed = this.cacheScope !== id;
+    const hadEmptyScope = !this.cacheScope;
+    this.cacheScope = id;
+    if (hadEmptyScope) {
+      for (const w of this.windows.values()) {
+        if (w.docked && w.lastHtml !== undefined && !w.externalUrl && !w.renderedCacheScope) {
+          const prevQueue = this.frameOutput.get(w.frame)?.queue.slice();
+          this.setWindowHtml(w, w.lastHtml);
+          if (prevQueue && prevQueue.length > 0) {
+            const nextState = this.frameOutput.get(w.frame);
+            if (nextState) nextState.queue.unshift(...prevQueue);
+          }
+        }
+      }
+    }
+    return changed;
   }
 
   protected externalIframeSandbox(url: string): string {

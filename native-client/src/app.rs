@@ -2290,6 +2290,7 @@ pub struct DmrunApp {
     last_status_push: Instant,
     last_view_meta: Option<(u32, u32)>,
     last_skin_packet: Option<serde_json::Value>,
+    last_docked_browse: HashMap<String, (String, String)>,
     shell_ready_count: u64,
     shell_rehydrate_needed: bool,
     submaps_dirty: bool,
@@ -2612,6 +2613,7 @@ impl DmrunApp {
             last_status_push: Instant::now(),
             last_view_meta: None,
             last_skin_packet: None,
+            last_docked_browse: HashMap::new(),
             shell_ready_count: 0,
             shell_rehydrate_needed: false,
             submaps_dirty: false,
@@ -4813,6 +4815,7 @@ impl DmrunApp {
             rejoin_from: self.warm_rejoin.and_then(|n| n.previous_boot),
             locale: self.config.locale.clone(),
             compress_deflate: !is_loopback_bridge,
+            delegate_winget_to_ui: self.ui_bridge.is_some(),
             ..WsConnectOptions::default()
         };
 
@@ -4839,12 +4842,13 @@ impl DmrunApp {
                 _ => self.config.prefer_binary_view,
             }
         };
-        let handle =
-            spawn_session_with_binary_opt_in(self.rt.handle(), endpoint.clone(), opts, prefer_bin);
-        handle.set_wake_callback(self.session_wake_cb.clone());
+        // Reset per-session bridge state & push `native_init` / `native_mode` BEFORE spawning
+        // the WebSocket task so early server frames (`world_cache_scope`, `browse_rsc`, `skin`,
+        // `browse(browseroutput)`, `winget`) can never race ahead of `set_remote_server()` and
+        // get wiped or answered with stale state.
         self.last_skin_packet = None;
+        self.last_docked_browse.clear();
         if let Some(bridge) = self.ui_bridge.as_ref() {
-            handle.set_delegate_winget_to_ui(true);
             bridge.set_remote_server(Some(endpoint.http_base.clone()));
             bridge.send_init(
                 &endpoint.http_base,
@@ -4855,6 +4859,9 @@ impl DmrunApp {
             );
             bridge.send_mode(NativeMode::InGame);
         }
+        let handle =
+            spawn_session_with_binary_opt_in(self.rt.handle(), endpoint.clone(), opts, prefer_bin);
+        handle.set_wake_callback(self.session_wake_cb.clone());
         self.spawn_rsc_manifest_sync(endpoint.clone(), false);
         self.active_endpoint = Some(endpoint);
         self.ws = Some(handle);
@@ -5584,6 +5591,7 @@ impl DmrunApp {
         self.workspace.set_has_custom_map_cursor(false);
         self.last_view_meta = None;
         self.last_skin_packet = None;
+        self.last_docked_browse.clear();
         self.submaps_dirty = false;
         self.had_submaps = false;
         self.cache_scope = None;
@@ -6149,6 +6157,7 @@ impl DmrunApp {
     fn mark_server_session_ended(&mut self) {
         self.workspace.connected = false;
         self.last_disconnect_suppressed = true;
+        self.retry_at = None;
         self.exit_confirm_pending = false;
     }
 
@@ -6166,7 +6175,9 @@ impl DmrunApp {
     fn drain_network_events(&mut self, now_ms: f64) {
         if self.retry_at.is_some_and(|t| Instant::now() >= t) {
             self.retry_at = None;
-            if let Some((ep, name, token, title)) = self.last_connect_params.clone() {
+            if let Some((byond_url, title, account)) = self.byond_connect_target.clone() {
+                self.connect_byond(&byond_url, title, account);
+            } else if let Some((ep, name, token, title)) = self.last_connect_params.clone() {
                 if self.warm_rejoin.is_some() {
                     self.start_session(ep, name, token, title);
                 } else {
@@ -6370,16 +6381,31 @@ impl DmrunApp {
                 }
                 SessionEvent::Browse { options, html } => {
                     let parsed_opts = crate::webview::parse_browse_options(&options);
-                    if parsed_opts.get("display").map(String::as_str) == Some("0") {
+                    let is_display_zero = parsed_opts.get("display").map(String::as_str) == Some("0");
+                    if is_display_zero {
                         if let Some(file) = parsed_opts.get("file").filter(|s| !s.is_empty()) {
                             if let Some(bridge) = self.ui_bridge.as_ref() {
                                 bridge.register_browse_display_zero_text(file, &html);
                             }
                         }
+                    } else if let Some(win_id) = parsed_opts.get("window") {
+                        let leaf = win_id
+                            .rsplit('.')
+                            .next()
+                            .unwrap_or(win_id)
+                            .to_ascii_lowercase();
+                        if matches!(leaf.as_str(), "browseroutput" | "statbrowser") {
+                            if html.trim().is_empty() {
+                                self.last_docked_browse.remove(&leaf);
+                            } else {
+                                self.last_docked_browse
+                                    .insert(leaf, (options.clone(), html.clone()));
+                            }
+                        }
                     }
                     if let Some(win_id) = parsed_opts.get("window") {
                         self.record_webview_candidate(win_id);
-                    } else if parsed_opts.get("display").map(String::as_str) != Some("0") {
+                    } else if !is_display_zero {
                         self.record_webview_candidate("browser");
                     }
                     if self.launch_opts.auto_observe && !self.auto_observe_topic_sent {
@@ -6953,12 +6979,17 @@ impl DmrunApp {
         } else {
             "JSON"
         };
+        let avg_frame_ms = self.settings_drawer.average_frame_ms();
         let status = NativeStatusPayload {
             connected: self.workspace.connected,
             fps: self.settings_drawer.last_fps,
             gpu: gpu_info.adapter_name.clone(),
             backend: gpu_info.backend.clone(),
-            frame_ms: dt * 1000.0,
+            frame_ms: if avg_frame_ms > 0.05 {
+                avg_frame_ms
+            } else {
+                dt * 1000.0
+            },
             ping_ms: self.workspace.rtt_ms.unwrap_or(0.0),
             protocol: protocol.to_string(),
         };
@@ -7062,6 +7093,19 @@ impl DmrunApp {
                                         "t": "skin",
                                         "skin": skin,
                                     }));
+                                }
+                            }
+                            for leaf in ["browseroutput", "statbrowser"] {
+                                if let Some((options, html)) = self.last_docked_browse.get(leaf) {
+                                    if is_reload
+                                        || !bridge.has_delivered_docked_browse_to_shell(leaf)
+                                    {
+                                        bridge.send_json(&serde_json::json!({
+                                            "t": "browse",
+                                            "options": options,
+                                            "html": html,
+                                        }));
+                                    }
                                 }
                             }
                         }
@@ -17584,6 +17628,113 @@ mod tests {
             let _ = ws.close(None).await;
         });
         if let Some(bridge) = app2.ui_bridge.take() {
+            bridge.shutdown();
+        }
+    }
+
+    #[test]
+    fn shell_ready_replays_docked_browseroutput_after_recovery_and_resets_on_round_reset() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let mut app = DmrunApp::new(LaunchOptions {
+            headless_gpu: true,
+            ..Default::default()
+        })
+        .expect("init app");
+        app.screen = AppScreen::Workspace;
+        app.active_endpoint = Some(ServerEndpoint {
+            http_base: "http://127.0.0.1:8390/".to_string(),
+            ws_base: "ws://127.0.0.1:8390/".to_string(),
+            ws_port_override: None,
+            display_host: "127.0.0.1:8390".to_string(),
+            secure: false,
+        });
+        app.workspace.server_title = "Station 13".to_string();
+        app.workspace.connected = true;
+        app.cache_scope = Some("11111111-2222-3333-4444-555555555555".to_string());
+        app.last_skin_packet = Some(serde_json::json!({
+            "windows": { "mainwindow": { "elems": [] } }
+        }));
+        app.last_docked_browse.insert(
+            "browseroutput".to_string(),
+            (
+                "window=outputwindow.browseroutput".to_string(),
+                "<link rel=\"stylesheet\" href=\"tgui-panel.bundle.css\">".to_string(),
+            ),
+        );
+        app.last_docked_browse.insert(
+            "statbrowser".to_string(),
+            (
+                "window=statwindow.statbrowser".to_string(),
+                "<div>stat</div>".to_string(),
+            ),
+        );
+        app.shell_rehydrate_needed = true;
+
+        let ws_url = app.start_ui_bridge_if_needed().expect("bridge").ws_url();
+        let rt = app.rt.handle().clone();
+        rt.block_on(async {
+            let (mut ws, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
+            ws.send(Message::Text(r#"{"t":"shell_ready"}"#.into()))
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            app.drain_ui_bridge_events(None, 50.0, 0.05, 0.5);
+
+            let mut frames = Vec::new();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < deadline {
+                match tokio::time::timeout(Duration::from_millis(80), ws.next()).await {
+                    Ok(Some(Ok(Message::Text(txt)))) => {
+                        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&txt) {
+                            frames.push(v);
+                        }
+                    }
+                    _ => break,
+                }
+            }
+
+            let idx_scope = frames
+                .iter()
+                .position(|v| v["t"].as_str() == Some("cache_scope"))
+                .expect("cache_scope replayed");
+            let idx_skin = frames
+                .iter()
+                .position(|v| v["t"].as_str() == Some("skin"))
+                .expect("skin replayed");
+            let idx_chat = frames
+                .iter()
+                .position(|v| {
+                    v["t"].as_str() == Some("browse")
+                        && v["options"]
+                            .as_str()
+                            .is_some_and(|o| o.contains("browseroutput"))
+                })
+                .expect("browseroutput browse replayed");
+            let idx_stat = frames
+                .iter()
+                .position(|v| {
+                    v["t"].as_str() == Some("browse")
+                        && v["options"]
+                            .as_str()
+                            .is_some_and(|o| o.contains("statbrowser"))
+                })
+                .expect("statbrowser browse replayed");
+
+            assert!(
+                idx_scope < idx_skin && idx_skin < idx_chat && idx_chat < idx_stat,
+                "expected cache_scope -> skin -> browseroutput -> statbrowser order, got {frames:?}"
+            );
+            let _ = ws.close(None).await;
+        });
+
+        app.reset_round_state();
+        assert!(
+            app.last_docked_browse.is_empty(),
+            "reset_round_state must clear cached docked browse documents"
+        );
+        if let Some(bridge) = app.ui_bridge.take() {
             bridge.shutdown();
         }
     }
