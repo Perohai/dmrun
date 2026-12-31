@@ -404,6 +404,275 @@ pub fn build_displace_uniform(
     }
 }
 
+/// CPU-cached premultiplied RGBA8 mask extracted from a static DMI `icon=` filter mask
+/// (identical to `WgpuCompositor::ensure_filter_icon_texture`).
+#[derive(Debug, Clone)]
+pub struct CpuFilterMask {
+    pub width: u32,
+    pub height: u32,
+    pub premul_rgba: Vec<u8>,
+}
+
+/// Extract the default `""` state frame (or frame 0) from `sheet` and premultiply RGB by alpha,
+/// matching `WgpuCompositor::ensure_filter_icon_texture` bit-for-bit.
+pub fn extract_filter_icon_premul(sheet: &crate::scene::DecodedSpriteSheet) -> CpuFilterMask {
+    let (w, h, mut rgba) = if !sheet.meta.states.is_empty()
+        && sheet.meta.width > 0
+        && sheet.meta.height > 0
+        && sheet.meta.width <= sheet.width
+        && sheet.meta.height <= sheet.height
+    {
+        let cw = sheet.meta.width;
+        let ch = sheet.meta.height;
+        let cols = (sheet.width / cw).max(1) as usize;
+        let slot = sheet.meta.states.get("").map_or(0, |st| st.first_frame);
+        let col = (slot % cols) as u32;
+        let row0 = (slot / cols) as u32;
+        let x0 = if (col + 1) * cw <= sheet.width { col * cw } else { 0 };
+        let y0 = if (row0 + 1) * ch <= sheet.height { row0 * ch } else { 0 };
+        let mut out = vec![0u8; (cw as usize) * (ch as usize) * 4];
+        for row in 0..ch as usize {
+            let src_off = ((y0 as usize + row) * (sheet.width as usize) + x0 as usize) * 4;
+            let dst_off = row * (cw as usize) * 4;
+            let row_bytes = (cw as usize) * 4;
+            if src_off + row_bytes <= sheet.rgba.len() {
+                out[dst_off..dst_off + row_bytes]
+                    .copy_from_slice(&sheet.rgba[src_off..src_off + row_bytes]);
+            }
+        }
+        (cw, ch, out)
+    } else {
+        (sheet.width.max(1), sheet.height.max(1), sheet.rgba.clone())
+    };
+    for px in rgba.chunks_exact_mut(4) {
+        let a = u16::from(px[3]);
+        px[0] = ((u16::from(px[0]) * a + 127) / 255) as u8;
+        px[1] = ((u16::from(px[1]) * a + 127) / 255) as u8;
+        px[2] = ((u16::from(px[2]) * a + 127) / 255) as u8;
+    }
+    CpuFilterMask {
+        width: w,
+        height: h,
+        premul_rgba: rgba,
+    }
+}
+
+/// Parameters for one static-icon `displace` filter stage evaluated on CPU.
+#[derive(Clone, Copy)]
+pub struct CpuDisplaceSpec<'a> {
+    pub mask: &'a CpuFilterMask,
+    pub x: f32,
+    pub y: f32,
+    pub size: f32,
+    pub flags: u32,
+}
+
+#[inline]
+fn sample_bilinear_u8_clamp(rgba: &[u8], w: u32, h: u32, px: f32, py: f32) -> [f32; 4] {
+    let wf = w as f32;
+    let hf = h as f32;
+    let fx = (px - 0.5).clamp(0.0, (wf - 1.0).max(0.0));
+    let fy = (py - 0.5).clamp(0.0, (hf - 1.0).max(0.0));
+    let x0 = fx.floor() as u32;
+    let y0 = fy.floor() as u32;
+    let x1 = (x0 + 1).min(w - 1);
+    let y1 = (y0 + 1).min(h - 1);
+    let tx = fx - x0 as f32;
+    let ty = fy - y0 as f32;
+
+    let load = |x: u32, y: u32| -> [f32; 4] {
+        let o = ((y as usize) * (w as usize) + (x as usize)) * 4;
+        [
+            f32::from(rgba[o]) * (1.0 / 255.0),
+            f32::from(rgba[o + 1]) * (1.0 / 255.0),
+            f32::from(rgba[o + 2]) * (1.0 / 255.0),
+            f32::from(rgba[o + 3]) * (1.0 / 255.0),
+        ]
+    };
+    let c00 = load(x0, y0);
+    let c10 = load(x1, y0);
+    let c01 = load(x0, y1);
+    let c11 = load(x1, y1);
+    let w00 = (1.0 - tx) * (1.0 - ty);
+    let w10 = tx * (1.0 - ty);
+    let w01 = (1.0 - tx) * ty;
+    let w11 = tx * ty;
+    [
+        c00[0] * w00 + c10[0] * w10 + c01[0] * w01 + c11[0] * w11,
+        c00[1] * w00 + c10[1] * w10 + c01[1] * w01 + c11[1] * w11,
+        c00[2] * w00 + c10[2] * w10 + c01[2] * w01 + c11[2] * w11,
+        c00[3] * w00 + c10[3] * w10 + c01[3] * w01 + c11[3] * w11,
+    ]
+}
+
+#[inline]
+fn sample_bilinear_f32_clamp(buf: &[[f32; 4]], w: u32, h: u32, px: f32, py: f32) -> [f32; 4] {
+    let wf = w as f32;
+    let hf = h as f32;
+    let fx = (px - 0.5).clamp(0.0, (wf - 1.0).max(0.0));
+    let fy = (py - 0.5).clamp(0.0, (hf - 1.0).max(0.0));
+    let x0 = fx.floor() as u32;
+    let y0 = fy.floor() as u32;
+    let x1 = (x0 + 1).min(w - 1);
+    let y1 = (y0 + 1).min(h - 1);
+    let tx = fx - x0 as f32;
+    let ty = fy - y0 as f32;
+
+    let wu = w as usize;
+    let c00 = buf[(y0 as usize) * wu + (x0 as usize)];
+    let c10 = buf[(y0 as usize) * wu + (x1 as usize)];
+    let c01 = buf[(y1 as usize) * wu + (x0 as usize)];
+    let c11 = buf[(y1 as usize) * wu + (x1 as usize)];
+    let w00 = (1.0 - tx) * (1.0 - ty);
+    let w10 = tx * (1.0 - ty);
+    let w01 = (1.0 - tx) * ty;
+    let w11 = tx * ty;
+    [
+        c00[0] * w00 + c10[0] * w10 + c01[0] * w01 + c11[0] * w11,
+        c00[1] * w00 + c10[1] * w10 + c01[1] * w01 + c11[1] * w11,
+        c00[2] * w00 + c10[2] * w10 + c01[2] * w01 + c11[2] * w11,
+        c00[3] * w00 + c10[3] * w10 + c01[3] * w01 + c11[3] * w11,
+    ]
+}
+
+/// Evaluate a chain of static-icon `displace` filters on a straight-RGBA8 sprite cell,
+/// matching `fs_displace` (`shaders.wgsl`) bit-for-bit so the displaced bitmap can be
+/// cached in Mega-Atlas and rendered in the single instanced sprite batch (eliminating
+/// thousands of per-overlay offscreen `VkRenderPass`es on custom-height SS13 humans).
+///
+/// Returns `(out_w, out_h, pad, straight_rgba8)` where the output quad sits at
+/// `[pos_x - pad, pos_y - pad, out_w, out_h]`.
+pub fn cpu_eval_displace_chain(
+    src_straight_rgba: &[u8],
+    src_w: u32,
+    src_h: u32,
+    pivot_rel: [f32; 2],
+    specs: &[CpuDisplaceSpec<'_>],
+) -> Option<(u32, u32, u32, Vec<u8>)> {
+    if src_w == 0 || src_h == 0 || specs.is_empty() {
+        return None;
+    }
+    let expected_len = (src_w as usize).checked_mul(src_h as usize)?.checked_mul(4)?;
+    if src_straight_rgba.len() < expected_len {
+        return None;
+    }
+    let mut pad_f = 0.0f32;
+    for s in specs {
+        if !s.size.is_finite() || !s.x.is_finite() || !s.y.is_finite() || s.size.abs() > 32.0 {
+            return None;
+        }
+        pad_f += s.size.abs();
+    }
+    let pad = (pad_f.ceil() as u32).min(32);
+    let out_w = src_w.checked_add(pad.saturating_mul(2))?;
+    let out_h = src_h.checked_add(pad.saturating_mul(2))?;
+    if out_w > 256 || out_h > 256 {
+        return None;
+    }
+
+    let n_px = (out_w as usize) * (out_h as usize);
+    let mut cur = vec![[0.0f32; 4]; n_px];
+    let mut next = vec![[0.0f32; 4]; n_px];
+
+    // Copy source sprite into padded premultiplied canvas.
+    for sy in 0..src_h as usize {
+        for sx in 0..src_w as usize {
+            let so = (sy * (src_w as usize) + sx) * 4;
+            let a = f32::from(src_straight_rgba[so + 3]) * (1.0 / 255.0);
+            let r = f32::from(src_straight_rgba[so]) * (1.0 / 255.0) * a;
+            let g = f32::from(src_straight_rgba[so + 1]) * (1.0 / 255.0) * a;
+            let b = f32::from(src_straight_rgba[so + 2]) * (1.0 / 255.0) * a;
+            let di = (sy + pad as usize) * (out_w as usize) + (sx + pad as usize);
+            cur[di] = [r, g, b, a];
+        }
+    }
+
+    let pad_fl = pad as f32;
+    let src_hf = src_h as f32;
+    let out_wf = out_w as f32;
+    let out_hf = out_h as f32;
+
+    for spec in specs {
+        let mask_w = spec.mask.width.max(1);
+        let mask_h = spec.mask.height.max(1);
+        let mask_wf = mask_w as f32;
+        let mask_hf = mask_h as f32;
+        let mask_rgba = &spec.mask.premul_rgba;
+        if mask_rgba.len() < (mask_w as usize) * (mask_h as usize) * 4 {
+            return None;
+        }
+        let overlay_flag = (spec.flags & 1) != 0;
+
+        for oy in 0..out_h {
+            let oyf = oy as f32 + 0.5;
+            let ry = (src_hf + pad_fl) - oyf;
+            let my = mask_hf - ((ry - pivot_rel[1]) + mask_hf * 0.5 - spec.y);
+            let row_base = (oy as usize) * (out_w as usize);
+            for ox in 0..out_w {
+                let oxf = ox as f32 + 0.5;
+                let rx = oxf - pad_fl;
+                let mx = (rx - pivot_rel[0]) + mask_wf * 0.5 - spec.x;
+
+                let (pull_x, pull_y) = if mx >= 0.0 && mx <= mask_wf && my >= 0.0 && my <= mask_hf
+                {
+                    let raw = sample_bilinear_u8_clamp(mask_rgba, mask_w, mask_h, mx, my);
+                    let ms = if raw[3] > 1e-5 {
+                        [raw[0] / raw[3], raw[1] / raw[3], raw[2] / raw[3], raw[3]]
+                    } else {
+                        [0.0; 4]
+                    };
+                    let scale = (255.0 / 128.0) * spec.size * ms[3];
+                    (
+                        (ms[0] - 128.0 / 255.0) * scale,
+                        -(ms[1] - 128.0 / 255.0) * scale,
+                    )
+                } else {
+                    (0.0, 0.0)
+                };
+
+                let src_ox = oxf + pull_x;
+                let src_oy = oyf - pull_y;
+                let disp = if src_ox >= 0.0 && src_ox <= out_wf && src_oy >= 0.0 && src_oy <= out_hf
+                {
+                    sample_bilinear_f32_clamp(&cur, out_w, out_h, src_ox, src_oy)
+                } else {
+                    [0.0; 4]
+                };
+
+                let idx = row_base + ox as usize;
+                next[idx] = if overlay_flag {
+                    let orig = cur[idx];
+                    let inv_a = 1.0 - disp[3];
+                    [
+                        disp[0] + orig[0] * inv_a,
+                        disp[1] + orig[1] * inv_a,
+                        disp[2] + orig[2] * inv_a,
+                        disp[3] + orig[3] * inv_a,
+                    ]
+                } else {
+                    disp
+                };
+            }
+        }
+        std::mem::swap(&mut cur, &mut next);
+    }
+
+    // Unpremultiply back to straight RGBA8 for Mega-Atlas upload.
+    let mut out_rgba = vec![0u8; n_px * 4];
+    for (i, p) in cur.iter().enumerate() {
+        let a = p[3].clamp(0.0, 1.0);
+        let a_u8 = (a * 255.0 + 0.5) as u8;
+        let o = i * 4;
+        if a > 1e-5 && a_u8 > 0 {
+            out_rgba[o] = ((p[0] / a).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+            out_rgba[o + 1] = ((p[1] / a).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+            out_rgba[o + 2] = ((p[2] / a).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+            out_rgba[o + 3] = a_u8;
+        }
+    }
+    Some((out_w, out_h, pad, out_rgba))
+}
+
 /// Build `PostUniformRaw` for `layer` filter.
 /// Pass `origin_shift` for `icon=` layers and `[0.0, 0.0]` for viewport-aligned `render_source`.
 pub fn build_layer_filter_uniform(
@@ -728,4 +997,97 @@ fn packed_bloom_threshold_preserves_leading_zeroes() {
         };
         assert_eq!(parse_bloom_threshold(&f), expected);
     }
+}
+
+#[test]
+fn cpu_eval_displace_chain_matches_shader_pull_signs_and_chaining() {
+    // Build a 4x4 sprite with a single bright red pixel at top-down (1, 2).
+    let mut src = vec![0u8; 4 * 4 * 4];
+    let set_px = |buf: &mut [u8], w: usize, x: usize, y: usize, rgba: [u8; 4]| {
+        let o = (y * w + x) * 4;
+        buf[o..o + 4].copy_from_slice(&rgba);
+    };
+    set_px(&mut src, 4, 1, 2, [255, 0, 0, 255]);
+
+    // 1. Neutral mask (R=128, G=128, A=255) leaves the pixel at its exact padded position.
+    let neutral_mask = CpuFilterMask {
+        width: 4,
+        height: 4,
+        premul_rgba: [128u8, 128, 0, 255].repeat(16),
+    };
+    let (ow, oh, pad, out) = cpu_eval_displace_chain(
+        &src,
+        4,
+        4,
+        [2.0, 2.0],
+        &[CpuDisplaceSpec {
+            mask: &neutral_mask,
+            x: 0.0,
+            y: 0.0,
+            size: 1.0,
+            flags: 0,
+        }],
+    )
+    .expect("neutral displace");
+    assert_eq!((ow, oh, pad), (6, 6, 1));
+    let px_at = |buf: &[u8], w: usize, x: usize, y: usize| -> [u8; 4] {
+        let o = (y * w + x) * 4;
+        [buf[o], buf[o + 1], buf[o + 2], buf[o + 3]]
+    };
+    assert_eq!(px_at(&out, 6, 1 + 1, 2 + 1), [255, 0, 0, 255]);
+
+    // 2. Green = 255 mask (size = 1): matches fs_displace pull_y = -(1 - 128/255)*(255/128)*1 ~= -1,
+    //    so uv2.y = in.uv.y + 1/h (samples LOWER row oy+1, shifting the sprite UP by 1 row!).
+    let shift_up_mask = CpuFilterMask {
+        width: 4,
+        height: 4,
+        premul_rgba: [128u8, 255, 0, 255].repeat(16),
+    };
+    let (ow2, oh2, pad2, out2) = cpu_eval_displace_chain(
+        &src,
+        4,
+        4,
+        [2.0, 2.0],
+        &[CpuDisplaceSpec {
+            mask: &shift_up_mask,
+            x: 0.0,
+            y: 0.0,
+            size: 1.0,
+            flags: 0,
+        }],
+    )
+    .expect("shift-up displace");
+    assert_eq!((ow2, oh2, pad2), (6, 6, 1));
+    // Output pixel at (2, 2) samples src_oy = 2.5 - (-1) = 3.5 -> row 3 (orig row 2)!
+    let shifted = px_at(&out2, 6, 2, 2);
+    assert!(shifted[0] > 240 && shifted[3] > 240, "expected red pixel shifted up 1 row, got {shifted:?}");
+
+    // 3. Chaining two size=1 masks shifts UP by 2 rows (total pad=2, out=8x8).
+    let (ow3, oh3, pad3, out3) = cpu_eval_displace_chain(
+        &src,
+        4,
+        4,
+        [2.0, 2.0],
+        &[
+            CpuDisplaceSpec {
+                mask: &shift_up_mask,
+                x: 0.0,
+                y: 0.0,
+                size: 1.0,
+                flags: 0,
+            },
+            CpuDisplaceSpec {
+                mask: &shift_up_mask,
+                x: 0.0,
+                y: 0.0,
+                size: 1.0,
+                flags: 0,
+            },
+        ],
+    )
+    .expect("chained displace");
+    assert_eq!((ow3, oh3, pad3), (8, 8, 2));
+    // Original pixel at (1+2, 2+2) = (3, 4) shifts up 2 rows -> (3, 2)!
+    let chained = px_at(&out3, 8, 3, 2);
+    assert!(chained[0] > 235 && chained[3] > 235, "expected red pixel shifted up 2 rows, got {chained:?}");
 }

@@ -234,6 +234,8 @@ fn fs_sprite_atlas(in: AtlasSpriteVertOut) -> @location(0) vec4<f32> {
     // snap cleanly to texel centers to keep walking/gliding pixel art razor-sharp!
     // Branching on the dynamically uniform `vp_atlas.aa_params.x > 0.5` skips `textureDimensions`,
     // `fwidth`, and sharp-bilinear math completely when AA is OFF.
+    let force_nearest = (in.atlas_layer & 0x80000000u) != 0u;
+    let layer_idx = i32(in.atlas_layer & 0x7fffffffu);
     let bounds_min = min(in.uv_bounds.xy, in.uv_bounds.zw);
     let bounds_max = max(in.uv_bounds.xy, in.uv_bounds.zw);
     var sample_uv: vec2<f32>;
@@ -249,7 +251,7 @@ fn fs_sprite_atlas(in: AtlasSpriteVertOut) -> @location(0) vec4<f32> {
         let uv_hi = bounds_max - half_tex;
         let aa_uv = clamp(aa_p / tex_dims, uv_lo, max(uv_lo, uv_hi));
         let center_uv = clamp((floor(p) + vec2<f32>(0.5)) / tex_dims, uv_lo, max(uv_lo, uv_hi));
-        sample_uv = select(center_uv, aa_uv, max(fw.x, fw.y) < 0.85);
+        sample_uv = select(center_uv, aa_uv, !force_nearest && max(fw.x, fw.y) < 0.85);
     } else {
         // Strictly clamp UV inside the DMI sub-frame with an epsilon inset (`0.01 / page_size`)
         // so boundary rasterization ULP drift NEVER samples an adjacent frame in the same sheet.
@@ -260,7 +262,7 @@ fn fs_sprite_atlas(in: AtlasSpriteVertOut) -> @location(0) vec4<f32> {
     }
 
     // Sample unconditionally first to satisfy WGSL uniform control-flow rules.
-    var c = textureSample(mega_atlas_tex, mega_atlas_samp, sample_uv, i32(in.atlas_layer));
+    var c = textureSample(mega_atlas_tex, mega_atlas_samp, sample_uv, layer_idx);
 
     if (in.clip_rect.z > in.clip_rect.x && in.clip_rect.w > in.clip_rect.y) {
         if (in.world_pos.x < in.clip_rect.x || in.world_pos.x > in.clip_rect.z ||

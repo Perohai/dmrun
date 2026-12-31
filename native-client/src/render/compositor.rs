@@ -8,12 +8,13 @@ use crate::render::atlas::{
 };
 use crate::render::compute_particles::{GpuParticleSystem, ParticleEmitterDesc};
 use crate::render::filters::{
-    build_alpha_mask_uniform, build_blur_uniform, build_color_filter_uniform,
-    build_directional_blur_uniform, build_displace_uniform, build_drop_shadow_uniform,
-    build_layer_filter_uniform, build_outline_uniform, build_rays_uniform, build_ripple_uniform,
-    build_transformed_relay_uniform_aa, build_wave_uniform, compute_gaussian_kernel,
-    drop_shadow_kernel, filter_origin_shift, parse_bloom_threshold, sprite_source_filter_shift,
-    sprite_source_layer_shift,
+    CpuDisplaceSpec, CpuFilterMask, build_alpha_mask_uniform, build_blur_uniform,
+    build_color_filter_uniform, build_directional_blur_uniform, build_displace_uniform,
+    build_drop_shadow_uniform, build_layer_filter_uniform, build_outline_uniform,
+    build_rays_uniform, build_ripple_uniform, build_transformed_relay_uniform_aa,
+    build_wave_uniform, compute_gaussian_kernel, cpu_eval_displace_chain, drop_shadow_kernel,
+    extract_filter_icon_premul, filter_origin_shift, parse_bloom_threshold,
+    sprite_source_filter_shift, sprite_source_layer_shift,
 };
 use crate::render::maptext::{
     DEFAULT_MAPTEXT_CACHE_BYTES, DEFAULT_MAPTEXT_GLYPH_ATLAS_SIZE, LOW_VRAM_MAPTEXT_CACHE_BYTES,
@@ -119,8 +120,13 @@ const MAX_UNIFORM_RING_SLOTS: usize = 65_536;
 /// Direct-copy / alpha-scale mode in `fs_composite` (`i32(-2.0 + 0.5) == -1 < 0`).
 const COMPOSITE_MODE_DIRECT_COPY: f32 = -2.0;
 /// Bit flag packed into `blend_bucket` to force crisp nearest-neighbor Mega-Atlas sampling
-/// (used for pixelated BYOND maptext fonts so they remain razor-sharp even when AA is ON).
+/// (retained for compatibility; pixelated maptext now packs `ATLAS_LAYER_FORCE_NEAREST` into
+/// `SpriteInstanceCompact::atlas_layer` so it never splits instanced draw calls!).
 const BLEND_BUCKET_FORCE_NEAREST: u8 = 0x80;
+/// Bit 31 of `SpriteInstanceCompact::atlas_layer`: forces exact texel-center nearest sampling
+/// in `fs_sprite_atlas` without switching sampler bind groups or splitting instanced draw calls.
+const ATLAS_LAYER_FORCE_NEAREST: u32 = 1u32 << 31;
+const MAX_DISPLACED_SPRITE_CACHE: usize = 2048;
 
 /// Maximum offscreen `output_target` / `plane_targets` dimension on discrete GPUs.
 pub const DISCRETE_GPU_MAX_OUTPUT_DIM: u32 = 4096;
@@ -1578,11 +1584,43 @@ impl UngroupedExtra {
         }
     }
 }
+struct DisplaceSpriteSource {
+    icon: Arc<str>,
+    state: Arc<str>,
+    dir: u8,
+    time_ds: f64,
+    elapsed_ds: Option<f64>,
+    flick_ds: Option<f64>,
+    moving: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct DisplacedSpriteKey {
+    src_layer: u32,
+    src_gen: u64,
+    src_uv_bits: [u32; 4],
+    src_size_q4: [i32; 2],
+    pivot_rel_q4: [i32; 2],
+    filters_hash_lo: u64,
+    filters_hash_hi: u64,
+    filter_count: u8,
+}
+
+#[derive(Clone, Copy)]
+struct CachedDisplacedSprite {
+    region: AtlasRegion,
+    atlas_gen: u64,
+    out_size: [f32; 2],
+    pad: f32,
+}
+
 struct OpenGroupFrame {
     gid: u64,
     plane: i32,
     star_shift: [f32; 2],
     group_translate: [f32; 2],
+    is_displace_only: bool,
+    displace_srcs: Vec<(u32, DisplaceSpriteSource)>,
     group: PlaneGroupItem,
 }
 
@@ -1662,6 +1700,9 @@ pub struct WgpuCompositor {
     cached_color_filter_bgs: BoundedFrameCache<BgTexKey, wgpu::BindGroup>,
     filter_icon_textures: Vec<FilterIconEntry>,
     filter_icon_map: HashMap<String, usize>,
+    cpu_filter_masks: HashMap<String, Arc<CpuFilterMask>>,
+    displaced_sprite_cache: HashMap<DisplacedSpriteKey, CachedDisplacedSprite>,
+    displaced_cache_seq: u64,
     last_transient_sig: (u32, u32, usize),
 
     mega_atlas: GpuMegaAtlas,
@@ -1961,6 +2002,8 @@ impl WgpuCompositor {
         self.last_frame_used_layers_mask = 0;
         self.filter_icon_textures.clear();
         self.filter_icon_map.clear();
+        self.cpu_filter_masks.clear();
+        self.displaced_sprite_cache.clear();
         self.cached_post_bgs.clear();
         self.cached_post_linear_bgs.clear();
         self.fallback_particle_dot_uploaded = false;
@@ -1985,6 +2028,8 @@ impl WgpuCompositor {
         self.frame_retired_buffers.clear();
         self.filter_icon_textures.clear();
         self.filter_icon_map.clear();
+        self.cpu_filter_masks.clear();
+        self.displaced_sprite_cache.clear();
         self.icon_to_sheet.clear();
         self.resolved_sheets.clear();
         self.free_sheet_slots.clear();
@@ -4131,7 +4176,12 @@ impl WgpuCompositor {
         self.scratch_instances
             .iter()
             .zip(self.scratch_instance_gens.iter())
-            .any(|(inst, &page_gen)| page_gen != self.mega_atlas.layer_generation(inst.atlas_layer))
+            .any(|(inst, &page_gen)| {
+                page_gen
+                    != self
+                        .mega_atlas
+                        .layer_generation(inst.atlas_layer & !ATLAS_LAYER_FORCE_NEAREST)
+            })
     }
 
     /// Last-resort safety net: replace any packed instance pointing at an evicted layer with the
@@ -4146,8 +4196,9 @@ impl WgpuCompositor {
             .iter_mut()
             .zip(self.scratch_instance_gens.iter_mut())
         {
-            if *page_gen != self.mega_atlas.layer_generation(inst.atlas_layer) {
-                inst.atlas_layer = fb.layer;
+            let raw_layer = inst.atlas_layer & !ATLAS_LAYER_FORCE_NEAREST;
+            if *page_gen != self.mega_atlas.layer_generation(raw_layer) {
+                inst.atlas_layer = fb.layer | (inst.atlas_layer & ATLAS_LAYER_FORCE_NEAREST);
                 inst.uv_rect = fb_uv;
                 *page_gen = fb_gen;
                 neutralized = true;
@@ -4166,6 +4217,7 @@ impl WgpuCompositor {
             self.free_sheet_slots.clear();
             self.baked_cell_cache.clear();
             self.mp_scratch.sliced_cell_cache.clear();
+            self.displaced_sprite_cache.clear();
             self.fallback_particle_dot_uploaded = false;
             self.prepared_static_dirty = true;
             return;
@@ -4176,10 +4228,14 @@ impl WgpuCompositor {
                 || atlas.layer_generation(layer) != layer_gen
         };
 
-        // 1. Purge only sliced cells & pre-baked cells residing on evicted layer(s).
+        // 1. Purge only sliced cells, pre-baked cells, & displaced sprites residing on evicted layer(s).
         self.mp_scratch
             .sliced_cell_cache
             .retain(|_, (reg, layer_gen)| !is_evicted_layer(reg.layer, *layer_gen));
+        self.displaced_sprite_cache.retain(|k, entry| {
+            !is_evicted_layer(k.src_layer, k.src_gen)
+                && !is_evicted_layer(entry.region.layer, entry.atlas_gen)
+        });
         self.baked_cell_cache
             .retain(|_, b| b.is_empty || b.oversized_sheet || !is_evicted_layer(b.atlas_layer, b.atlas_gen));
 
@@ -6006,6 +6062,7 @@ impl WgpuCompositor {
             });
         }
 
+        let cur_frame_id = self.frame_id;
         // Helper to pop open groups that do not contain `next_group`, flushing grouped maptext & particles.
         let flush_group_stack = |stack: &mut Vec<OpenGroupFrame>,
                                  keep_gid: Option<u64>,
@@ -6016,7 +6073,17 @@ impl WgpuCompositor {
                                  layers_mask: &mut u64,
                                  cms: &mut Vec<ColorMatrixGpu>,
                                  plane_items: &mut HashMap<i32, Vec<PlaneDrawItem>>,
-                                 planes_seen: &mut HashSet<i32>| {
+                                 planes_seen: &mut HashSet<i32>,
+                                 mega_atlas: &mut GpuMegaAtlas,
+                                 atlas_tex_bgl: &wgpu::BindGroupLayout,
+                                 nearest_sampler: &wgpu::Sampler,
+                                 linear_sampler: &wgpu::Sampler,
+                                 cpu_filter_masks: &mut HashMap<String, Arc<CpuFilterMask>>,
+                                 displaced_cache: &mut HashMap<
+                                     DisplacedSpriteKey,
+                                     CachedDisplacedSprite,
+                                 >,
+                                 displaced_seq: &mut u64| {
             while let Some(top) = stack.last() {
                 if Some(top.gid) == keep_gid {
                     break;
@@ -6045,7 +6112,12 @@ impl WgpuCompositor {
                             affine_abcd: mt.affine_abcd,
                             clip_rect: [0.0; 4],
                             tint_rgba: mt.tint_rgba,
-                            atlas_layer: mt.atlas_layer,
+                            atlas_layer: mt.atlas_layer
+                                | if mt.pixelated {
+                                    ATLAS_LAYER_FORCE_NEAREST
+                                } else {
+                                    0
+                                },
                             cm_index,
                             alpha_bits: mt.alpha_bits,
                         });
@@ -6053,12 +6125,7 @@ impl WgpuCompositor {
                         if mt.atlas_layer < 64 {
                             *layers_mask |= 1u64 << mt.atlas_layer;
                         }
-                        let mt_bucket = if mt.pixelated {
-                            BLEND_BUCKET_FORCE_NEAREST
-                        } else {
-                            0
-                        };
-                        push_sprite_item(&mut frame.group.items, mt_bucket, idx);
+                        push_sprite_item(&mut frame.group.items, 0, idx);
                     }
                 }
                 if let Some(pts) = grouped_pt.remove(&frame.gid) {
@@ -6104,13 +6171,35 @@ impl WgpuCompositor {
                 // render_target, no non-translational transform, default src-over blending, and
                 // alpha == 1.0: drawing children directly into the parent/plane instanced batch
                 // is mathematically bit-identical and avoids 2 full-viewport offscreen passes per atom!
-                let inlined = try_inline_trivial_group(&mut frame.group, instances, cms);
+                let mut inlined = try_inline_trivial_group(&mut frame.group, instances, cms);
                 if !inlined {
                     // For filtered groups with leaf sprites only, fold pre-filter `composed_cm`,
                     // `alpha`, and `transform` directly into each child `SpriteInstanceCompact`
                     // (eliminating `dmrun_group_color_matrix` + `dmrun_group_pre_filter_transform`
                     // passes AND normalizing identical-filter groups for multi-scissor batching!).
                     fold_filtered_group_pre_passes(&mut frame.group, instances, cms);
+                    if frame.is_displace_only && !frame.displace_srcs.is_empty() {
+                        inlined = try_bake_displace_group_into_atlas(
+                            device,
+                            queue,
+                            assets,
+                            &mut frame.group,
+                            &frame.displace_srcs,
+                            instances,
+                            instance_gens,
+                            layers_mask,
+                            cms,
+                            mega_atlas,
+                            atlas_tex_bgl,
+                            nearest_sampler,
+                            linear_sampler,
+                            cur_frame_id,
+                            fallback_region,
+                            cpu_filter_masks,
+                            displaced_cache,
+                            displaced_seq,
+                        );
+                    }
                 }
                 let is_star_group = frame
                     .group
@@ -6135,6 +6224,30 @@ impl WgpuCompositor {
                 }
             }
         };
+
+        macro_rules! flush_groups {
+            ($keep_gid:expr) => {
+                flush_group_stack(
+                    &mut group_stack,
+                    $keep_gid,
+                    &mut grouped_mt,
+                    &mut grouped_pt,
+                    &mut self.scratch_instances,
+                    &mut self.scratch_instance_gens,
+                    &mut frame_layers_mask,
+                    &mut self.scratch_cms,
+                    &mut self.scratch_plane_items,
+                    &mut self.scratch_planes_seen,
+                    &mut self.mega_atlas,
+                    &self.atlas_tex_bgl,
+                    &self.nearest_sampler,
+                    &self.linear_sampler,
+                    &mut self.cpu_filter_masks,
+                    &mut self.displaced_sprite_cache,
+                    &mut self.displaced_cache_seq,
+                )
+            };
+        }
 
         macro_rules! push_packed_sprite {
             ($plane:expr, $blend_bucket:expr, $idx:expr, $target:expr, $origin:expr, $size:expr, $is_screen:expr) => {{
@@ -6310,18 +6423,7 @@ impl WgpuCompositor {
                                     let is_star_target = target
                                         .as_deref()
                                         .is_some_and(|t| t.starts_with('*'));
-                                    flush_group_stack(
-                                        &mut group_stack,
-                                        parent_group,
-                                        &mut grouped_mt,
-                                        &mut grouped_pt,
-                                        &mut self.scratch_instances,
-                                        &mut self.scratch_instance_gens,
-                                        &mut frame_layers_mask,
-                                        &mut self.scratch_cms,
-                                        &mut self.scratch_plane_items,
-                                        &mut self.scratch_planes_seen,
-                                    );
+                                    flush_groups!(parent_group);
                                     let (parent_shift, parent_translate) = group_stack
                                         .last()
                                         .map_or(([0.0, 0.0], [0.0, 0.0]), |f| {
@@ -6345,11 +6447,17 @@ impl WgpuCompositor {
                                         };
                                     let half = icon_size
                                         .map_or([16.0, 16.0], |[w, h]| [w * 0.5, h * 0.5]);
+                                    let is_displace_only = target.is_none()
+                                        && filters
+                                            .as_deref()
+                                            .is_some_and(is_static_icon_displace_chain);
                                     group_stack.push(OpenGroupFrame {
                                         gid,
                                         plane,
                                         star_shift,
                                         group_translate,
+                                        is_displace_only,
+                                        displace_srcs: Vec::new(),
                                         group: PlaneGroupItem {
                                             alpha: *alpha,
                                             blend: *blend,
@@ -6387,18 +6495,7 @@ impl WgpuCompositor {
                                 {
                                     let pos = compute_pos(*id, *tx, *ty, *px, *py, *abs);
                                     let grp = *group;
-                                    flush_group_stack(
-                                        &mut group_stack,
-                                        grp,
-                                        &mut grouped_mt,
-                                        &mut grouped_pt,
-                                        &mut self.scratch_instances,
-                                        &mut self.scratch_instance_gens,
-                                        &mut frame_layers_mask,
-                                        &mut self.scratch_cms,
-                                        &mut self.scratch_plane_items,
-                                        &mut self.scratch_planes_seen,
-                                    );
+                                    flush_groups!(grp);
                                     let (shift, translate) = group_stack
                                         .last()
                                         .map_or(([0.0, 0.0], [0.0, 0.0]), |f| {
@@ -6495,18 +6592,7 @@ impl WgpuCompositor {
                             };
 
                             if needs_plane_pipeline {
-                                flush_group_stack(
-                                    &mut group_stack,
-                                    group,
-                                    &mut grouped_mt,
-                                    &mut grouped_pt,
-                                    &mut self.scratch_instances,
-                                    &mut self.scratch_instance_gens,
-                                    &mut frame_layers_mask,
-                                    &mut self.scratch_cms,
-                                    &mut self.scratch_plane_items,
-                                    &mut self.scratch_planes_seen,
-                                );
+                                flush_groups!(group);
                             }
 
                             let resolved = if needs_dynamic_cell {
@@ -6594,6 +6680,42 @@ impl WgpuCompositor {
                                     if atlas_layer < 64 {
                                         frame_layers_mask |= 1u64 << atlas_layer;
                                     }
+                                    if target_opt.is_none() {
+                                        if let Some(top) = group_stack.last_mut() {
+                                            if top.is_displace_only {
+                                                if let PreparedStaticKind::Sprite {
+                                                    icon,
+                                                    state,
+                                                    dir,
+                                                    has_finite_loop,
+                                                    ..
+                                                } = &self.prepared_static_ops[si].kind
+                                                {
+                                                    let moving = abs.is_none()
+                                                        && camera.is_atom_moving(id, now_ms);
+                                                    let elapsed = if *has_finite_loop {
+                                                        Some(self.dmi_timelines.elapsed_ds(
+                                                            id, icon, state, time_ds,
+                                                        ))
+                                                    } else {
+                                                        None
+                                                    };
+                                                    top.displace_srcs.push((
+                                                        idx,
+                                                        DisplaceSpriteSource {
+                                                            icon: Arc::clone(icon),
+                                                            state: Arc::clone(state),
+                                                            dir: *dir,
+                                                            time_ds,
+                                                            elapsed_ds: elapsed,
+                                                            flick_ds: None,
+                                                            moving,
+                                                        },
+                                                    ));
+                                                }
+                                            }
+                                        }
+                                    }
                                     push_packed_sprite!(
                                         plane,
                                         blend_bucket,
@@ -6620,18 +6742,7 @@ impl WgpuCompositor {
                                 let pos = compute_pos(op.id, op.tx, op.ty, op.px, op.py, op.abs);
                                 let is_star_target =
                                     op.target.as_deref().is_some_and(|t| t.starts_with('*'));
-                                flush_group_stack(
-                                    &mut group_stack,
-                                    op.parent_group,
-                                    &mut grouped_mt,
-                                    &mut grouped_pt,
-                                    &mut self.scratch_instances,
-                                    &mut self.scratch_instance_gens,
-                                    &mut frame_layers_mask,
-                                    &mut self.scratch_cms,
-                                    &mut self.scratch_plane_items,
-                                    &mut self.scratch_planes_seen,
-                                );
+                                flush_groups!(op.parent_group);
                                 let (parent_shift, parent_translate) = group_stack
                                     .last()
                                     .map_or(([0.0, 0.0], [0.0, 0.0]), |f| {
@@ -6662,11 +6773,18 @@ impl WgpuCompositor {
                                     };
                                 let half = icon_size
                                     .map_or([16.0, 16.0], |[w, h]| [w * 0.5, h * 0.5]);
+                                let is_displace_only = op.target.is_none()
+                                    && op
+                                        .filters
+                                        .as_deref()
+                                        .is_some_and(is_static_icon_displace_chain);
                                 group_stack.push(OpenGroupFrame {
                                     gid,
                                     plane: op.plane,
                                     star_shift,
                                     group_translate,
+                                    is_displace_only,
+                                    displace_srcs: Vec::new(),
                                     group: PlaneGroupItem {
                                         alpha: op.alpha,
                                         blend: op.blend,
@@ -6686,18 +6804,7 @@ impl WgpuCompositor {
                         }
                     } else if op.alpha > 0.0 {
                         if needs_plane_pipeline {
-                            flush_group_stack(
-                                &mut group_stack,
-                                op.group,
-                                &mut grouped_mt,
-                                &mut grouped_pt,
-                                &mut self.scratch_instances,
-                                &mut self.scratch_instance_gens,
-                                &mut frame_layers_mask,
-                                &mut self.scratch_cms,
-                                &mut self.scratch_plane_items,
-                                &mut self.scratch_planes_seen,
-                            );
+                            flush_groups!(op.group);
                         }
                         if let Some(rs) = &op.source {
                             if needs_plane_pipeline {
@@ -6744,6 +6851,7 @@ impl WgpuCompositor {
                                     self.dmi_timelines
                                         .elapsed_ds(op.id, &op.icon, &op.state, time_ds),
                                 );
+                                let mut used_flick_fallback = false;
                                 let resolved = self
                                     .resolve_sprite_cell(
                                         device,
@@ -6769,7 +6877,7 @@ impl WgpuCompositor {
                                             self.dmi_timelines
                                                 .elapsed_ds(op.id, fb_icon, fb_state, time_ds),
                                         );
-                                        self.resolve_sprite_cell(
+                                        let fb_res = self.resolve_sprite_cell(
                                             device,
                                             queue,
                                             assets,
@@ -6780,7 +6888,11 @@ impl WgpuCompositor {
                                             fb_elapsed,
                                             None,
                                             moving,
-                                        )
+                                        );
+                                        if fb_res.is_some() {
+                                            used_flick_fallback = true;
+                                        }
+                                        fb_res
                                     });
                                 if let Some((atlas_uv, atlas_layer, atlas_gen, size)) = resolved {
                                     let raw_pos =
@@ -6815,6 +6927,44 @@ impl WgpuCompositor {
                                     if atlas_layer < 64 {
                                         frame_layers_mask |= 1u64 << atlas_layer;
                                     }
+                                    if op.target.is_none() {
+                                        if let Some(top) = group_stack.last_mut() {
+                                            if top.is_displace_only {
+                                                let (src_icon, src_state, src_elapsed, src_flick) =
+                                                    if used_flick_fallback {
+                                                        let (fb_i, fb_s) =
+                                                            op.flick_fallback.as_ref().unwrap();
+                                                        (
+                                                            Arc::<str>::from(fb_i.as_str()),
+                                                            Arc::<str>::from(fb_s.as_str()),
+                                                            Some(self.dmi_timelines.elapsed_ds(
+                                                                op.id, fb_i, fb_s, time_ds,
+                                                            )),
+                                                            None,
+                                                        )
+                                                    } else {
+                                                        (
+                                                            Arc::<str>::from(op.icon.as_str()),
+                                                            Arc::<str>::from(op.state.as_str()),
+                                                            elapsed,
+                                                            op.flick_elapsed_ds,
+                                                        )
+                                                    };
+                                                top.displace_srcs.push((
+                                                    idx,
+                                                    DisplaceSpriteSource {
+                                                        icon: src_icon,
+                                                        state: src_state,
+                                                        dir: op.dir,
+                                                        time_ds,
+                                                        elapsed_ds: src_elapsed,
+                                                        flick_ds: src_flick,
+                                                        moving,
+                                                    },
+                                                ));
+                                            }
+                                        }
+                                    }
                                     let blend_bucket = blend_mode_pipeline_index(op.blend);
                                     push_packed_sprite!(
                                         op.plane,
@@ -6836,18 +6986,7 @@ impl WgpuCompositor {
             ($ei:expr) => {{
                 let ei: usize = $ei;
                 if needs_plane_pipeline {
-                    flush_group_stack(
-                        &mut group_stack,
-                        None,
-                        &mut grouped_mt,
-                        &mut grouped_pt,
-                        &mut self.scratch_instances,
-                        &mut self.scratch_instance_gens,
-                        &mut frame_layers_mask,
-                        &mut self.scratch_cms,
-                        &mut self.scratch_plane_items,
-                        &mut self.scratch_planes_seen,
-                    );
+                    flush_groups!(None);
                 }
                     match &ungrouped_extras[ei] {
                         UngroupedExtra::Maptext(mt) => {
@@ -6863,7 +7002,12 @@ impl WgpuCompositor {
                                 affine_abcd: mt.affine_abcd,
                                 clip_rect: [0.0; 4],
                                 tint_rgba: mt.tint_rgba,
-                                atlas_layer: mt.atlas_layer,
+                                atlas_layer: mt.atlas_layer
+                                    | if mt.pixelated {
+                                        ATLAS_LAYER_FORCE_NEAREST
+                                    } else {
+                                        0
+                                    },
                                 cm_index,
                                 alpha_bits: mt.alpha_bits,
                             });
@@ -6871,14 +7015,9 @@ impl WgpuCompositor {
                             if mt.atlas_layer < 64 {
                                 frame_layers_mask |= 1u64 << mt.atlas_layer;
                             }
-                            let mt_bucket = if mt.pixelated {
-                                BLEND_BUCKET_FORCE_NEAREST
-                            } else {
-                                0
-                            };
                             push_packed_sprite!(
                                 mt.plane,
-                                mt_bucket,
+                                0u8,
                                 idx,
                                 None::<String>,
                                 [0.0, 0.0],
@@ -7073,18 +7212,7 @@ impl WgpuCompositor {
         }
 
         // Flush any remaining open groups & orphan grouped maptext/particles (when plane pipeline is off).
-        flush_group_stack(
-            &mut group_stack,
-            None,
-            &mut grouped_mt,
-            &mut grouped_pt,
-            &mut self.scratch_instances,
-            &mut self.scratch_instance_gens,
-            &mut frame_layers_mask,
-            &mut self.scratch_cms,
-            &mut self.scratch_plane_items,
-            &mut self.scratch_planes_seen,
-        );
+        flush_groups!(None);
         for (_, mts) in grouped_mt.drain() {
             for mt in mts {
                 let cm_index = if let Some(ref cm) = mt.color_matrix {
@@ -7099,7 +7227,12 @@ impl WgpuCompositor {
                     affine_abcd: mt.affine_abcd,
                     clip_rect: [0.0; 4],
                     tint_rgba: mt.tint_rgba,
-                    atlas_layer: mt.atlas_layer,
+                    atlas_layer: mt.atlas_layer
+                        | if mt.pixelated {
+                            ATLAS_LAYER_FORCE_NEAREST
+                        } else {
+                            0
+                        },
                     cm_index,
                     alpha_bits: mt.alpha_bits,
                 });
@@ -7107,14 +7240,9 @@ impl WgpuCompositor {
                 if mt.atlas_layer < 64 {
                     frame_layers_mask |= 1u64 << mt.atlas_layer;
                 }
-                let mt_bucket = if mt.pixelated {
-                    BLEND_BUCKET_FORCE_NEAREST
-                } else {
-                    0
-                };
                 push_packed_sprite!(
                     mt.plane,
-                    mt_bucket,
+                    0u8,
                     idx,
                     None::<String>,
                     [0.0, 0.0],
@@ -9986,6 +10114,397 @@ fn fold_filtered_group_pre_passes(
     }
 
     folded_any
+}
+
+/// Returns `true` when `filters` is a non-empty chain of static-icon `displace` filters
+/// (no `render_source`, `flags & 1 == 0`, reasonable displacement radius `<= 32` px) such as
+/// TG13/SPLURT's `Cut_Legs` / `Cut_Torso` / `Lenghten_Legs` character height filters.
+fn is_static_icon_displace_chain(filters: &[AppearanceFilter]) -> bool {
+    if filters.is_empty() || filters.len() > 8 {
+        return false;
+    }
+    let mut total_size = 0.0f32;
+    for f in filters {
+        if f.filter_type.as_deref() != Some("displace") {
+            return false;
+        }
+        if f.render_source.as_deref().is_some_and(|s| !s.is_empty()) {
+            return false;
+        }
+        if f.icon.as_deref().map_or(true, str::is_empty) {
+            return false;
+        }
+        if (f.flags.unwrap_or(0) & 1) != 0 {
+            return false;
+        }
+        let sz = f.size.unwrap_or(1.0);
+        if !sz.is_finite()
+            || !f.x.unwrap_or(0.0).is_finite()
+            || !f.y.unwrap_or(0.0).is_finite()
+            || sz.abs() > 32.0
+        {
+            return false;
+        }
+        total_size += sz.abs();
+    }
+    total_size <= 32.0
+}
+
+#[inline]
+fn hash_displace_filters(filters: &[AppearanceFilter]) -> (u64, u64) {
+    let mut h1: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut h2: u64 = 0x8422_2325_cbf2_9ce4;
+    let mix = |h: &mut u64, v: u64, mul: u64| {
+        *h ^= v;
+        *h = h.wrapping_mul(mul);
+        *h ^= *h >> 27;
+    };
+    for f in filters {
+        let icon = f.icon.as_deref().unwrap_or("");
+        for b in icon.as_bytes() {
+            mix(&mut h1, u64::from(*b), 0x0000_0100_0000_01b3);
+            mix(&mut h2, u64::from(*b).wrapping_add(0x9e), 0x9e37_79b9_7f4a_7c15);
+        }
+        let xq = (f.x.unwrap_or(0.0) * 16.0).round() as i32 as u32 as u64;
+        let yq = (f.y.unwrap_or(0.0) * 16.0).round() as i32 as u32 as u64;
+        let sq = (f.size.unwrap_or(1.0) * 16.0).round() as i32 as u32 as u64;
+        let fl = u64::from(f.flags.unwrap_or(0));
+        let packed = xq ^ (yq.rotate_left(16)) ^ (sq.rotate_left(32)) ^ (fl.rotate_left(48));
+        mix(&mut h1, packed, 0x0000_0100_0000_01b3);
+        mix(&mut h2, packed.rotate_left(13), 0x9e37_79b9_7f4a_7c15);
+    }
+    (h1, h2)
+}
+
+#[inline]
+fn inst_cm_commutes_with_displace(inst: &SpriteInstanceCompact, cms: &[ColorMatrixGpu]) -> bool {
+    if inst.cm_index == 0 {
+        return true;
+    }
+    let start = ((inst.cm_index & 0xfffff) as usize).saturating_sub(1);
+    let count = ((inst.cm_index >> 20) as usize) + 1;
+    let Some(slice) = cms.get(start..start.saturating_add(count)) else {
+        return false;
+    };
+    slice.iter().all(|cm| {
+        cm.cm_offset.iter().all(|v| v.abs() <= 1e-5)
+            && cm.cm3[0].abs() <= 1e-5
+            && cm.cm3[1].abs() <= 1e-5
+            && cm.cm3[2].abs() <= 1e-5
+            && (cm.cm3[3] - 1.0).abs() <= 1e-5
+    })
+}
+
+fn extract_sprite_cell_straight_rgba(
+    assets: &AssetManager,
+    src: &DisplaceSpriteSource,
+) -> Option<(u32, u32, Vec<u8>)> {
+    let sheet = assets.get_or_request(&src.icon)?;
+    let sw = sheet.width.max(1);
+    let sh = sheet.height.max(1);
+    if sheet.meta.states.is_empty() {
+        return Some((sw, sh, sheet.rgba.clone()));
+    }
+    let st = if src.flick_ds.is_some() {
+        if src.state.is_empty() {
+            sheet.meta.states.get("")?
+        } else {
+            sheet.meta.states.get(src.state.as_ref())?
+        }
+    } else {
+        lookup_state(&sheet.meta, &src.state, src.moving)?
+    };
+    let icon_w = sheet.meta.width.max(1);
+    let icon_h = sheet.meta.height.max(1);
+    let cols = (sw / icon_w).max(1) as usize;
+    let dir_slot = dir_to_slot(src.dir, st.dirs);
+    let frame_i = if let Some(fds) = src.flick_ds {
+        select_frame_index_one_shot(st, fds)
+    } else {
+        select_frame_index_with_loop(st, src.time_ds, src.elapsed_ds)
+    };
+    let slot = st.first_frame + frame_i * usize::from(st.dirs.max(1)) + dir_slot;
+    let col = (slot % cols) as u32;
+    let row = (slot / cols) as u32;
+    let x0 = col.saturating_mul(icon_w);
+    let y0 = row.saturating_mul(icon_h);
+    if x0 + icon_w > sw || y0 + icon_h > sh {
+        return None;
+    }
+    let mut out = vec![0u8; (icon_w as usize) * (icon_h as usize) * 4];
+    let row_bytes = (icon_w as usize) * 4;
+    for r in 0..icon_h as usize {
+        let src_off = ((y0 as usize + r) * (sw as usize) + (x0 as usize)) * 4;
+        let dst_off = r * row_bytes;
+        if src_off + row_bytes > sheet.rgba.len() {
+            return None;
+        }
+        out[dst_off..dst_off + row_bytes].copy_from_slice(&sheet.rgba[src_off..src_off + row_bytes]);
+    }
+    Some((icon_w, icon_h, out))
+}
+
+/// CPU-bake and Mega-Atlas-cache static-icon `displace` filter groups (e.g. TG13/SPLURT
+/// custom character height filters applied to 10–15 clothing/bodypart overlays per human)
+/// into plain instanced Mega-Atlas sprites, collapsing ~2,000 offscreen `VkRenderPass`es
+/// and draw calls into the main instanced sprite batch!
+#[allow(clippy::too_many_arguments)]
+fn try_bake_displace_group_into_atlas(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    assets: &AssetManager,
+    group: &mut PlaneGroupItem,
+    displace_srcs: &[(u32, DisplaceSpriteSource)],
+    instances: &mut [SpriteInstanceCompact],
+    instance_gens: &mut [u64],
+    layers_mask: &mut u64,
+    cms: &[ColorMatrixGpu],
+    mega_atlas: &mut GpuMegaAtlas,
+    atlas_tex_bgl: &wgpu::BindGroupLayout,
+    nearest_sampler: &wgpu::Sampler,
+    linear_sampler: &wgpu::Sampler,
+    frame_id: u64,
+    fallback_region: AtlasRegion,
+    cpu_filter_masks: &mut HashMap<String, Arc<CpuFilterMask>>,
+    displaced_cache: &mut HashMap<DisplacedSpriteKey, CachedDisplacedSprite>,
+    displaced_seq: &mut u64,
+) -> bool {
+    if group.target.is_some()
+        || group.composed_cm.is_some()
+        || group.transform.is_some()
+        || (group.alpha - 1.0).abs() > 1e-4
+        || group.items.is_empty()
+    {
+        return false;
+    }
+    let filters = group.filters_slice();
+    if !is_static_icon_displace_chain(filters) {
+        return false;
+    }
+
+    // Validate leaf-only sprite structure and collect sprite indices (cap at 16 sprites/group).
+    let mut sprite_indices: Vec<u32> = Vec::with_capacity(displace_srcs.len().min(16));
+    let mut max_child_blend = 0u8;
+    for item in &group.items {
+        match item {
+            PlaneDrawItem::Sprites {
+                blend_bucket,
+                range,
+            } => {
+                let base_blend = *blend_bucket & !BLEND_BUCKET_FORCE_NEAREST;
+                max_child_blend = max_child_blend.max(base_blend);
+                for idx in range.clone() {
+                    if sprite_indices.len() >= 16 || (idx as usize) >= instances.len() {
+                        return false;
+                    }
+                    sprite_indices.push(idx);
+                }
+            }
+            PlaneDrawItem::Group(_) | PlaneDrawItem::Relay { .. } => return false,
+        }
+    }
+    if sprite_indices.is_empty() {
+        return false;
+    }
+    let single_sprite = sprite_indices.len() == 1;
+    if single_sprite {
+        if max_child_blend > 1 || group.blend > 5 {
+            return false;
+        }
+    } else if max_child_blend != 0 || group.blend > 1 {
+        return false;
+    }
+
+    let fb_uv_bits = [
+        fallback_region.u0.to_bits(),
+        fallback_region.v0.to_bits(),
+        fallback_region.u1.to_bits(),
+        fallback_region.v1.to_bits(),
+    ];
+    let (filters_hash_lo, filters_hash_hi) = hash_displace_filters(filters);
+    let filter_count = filters.len() as u8;
+    let pivot = group.pivot;
+
+    // Resolve or bake every sprite atomically BEFORE mutating any instance.
+    let mut planned: Vec<(u32, CachedDisplacedSprite)> = Vec::with_capacity(sprite_indices.len());
+    let mut loaded_masks: Vec<Arc<CpuFilterMask>> = Vec::new();
+
+    for &idx in &sprite_indices {
+        let inst = &instances[idx as usize];
+        // Require identity affine, no clip rect, integer positive 1..=128 size, linear CM.
+        if (inst.affine_abcd[0] - 1.0).abs() > 1e-5
+            || inst.affine_abcd[1].abs() > 1e-5
+            || inst.affine_abcd[2].abs() > 1e-5
+            || (inst.affine_abcd[3] - 1.0).abs() > 1e-5
+        {
+            return false;
+        }
+        if inst.clip_rect[2] > inst.clip_rect[0] && inst.clip_rect[3] > inst.clip_rect[1] {
+            return false;
+        }
+        let sw_f = inst.pos_size[2];
+        let sh_f = inst.pos_size[3];
+        if !sw_f.is_finite()
+            || !sh_f.is_finite()
+            || sw_f < 1.0
+            || sh_f < 1.0
+            || sw_f > 128.0
+            || sh_f > 128.0
+            || (sw_f - sw_f.round()).abs() > 1e-3
+            || (sh_f - sh_f.round()).abs() > 1e-3
+        {
+            return false;
+        }
+        if !inst_cm_commutes_with_displace(inst, cms) {
+            return false;
+        }
+        let raw_layer = inst.atlas_layer & !ATLAS_LAYER_FORCE_NEAREST;
+        let src_gen = instance_gens[idx as usize];
+        let src_uv_bits = [
+            inst.uv_rect[0].to_bits(),
+            inst.uv_rect[1].to_bits(),
+            inst.uv_rect[2].to_bits(),
+            inst.uv_rect[3].to_bits(),
+        ];
+        // Never cache a displaced placeholder while the source sheet is still downloading.
+        if raw_layer == fallback_region.layer && src_uv_bits == fb_uv_bits {
+            return false;
+        }
+        let pivot_rel = [pivot[0] - inst.pos_size[0], pivot[1] - inst.pos_size[1]];
+        if !pivot_rel[0].is_finite() || !pivot_rel[1].is_finite() {
+            return false;
+        }
+        let key = DisplacedSpriteKey {
+            src_layer: raw_layer,
+            src_gen,
+            src_uv_bits,
+            src_size_q4: [(sw_f * 16.0).round() as i32, (sh_f * 16.0).round() as i32],
+            pivot_rel_q4: [
+                (pivot_rel[0] * 16.0).round() as i32,
+                (pivot_rel[1] * 16.0).round() as i32,
+            ],
+            filters_hash_lo,
+            filters_hash_hi,
+            filter_count,
+        };
+
+        if let Some(&entry) = displaced_cache.get(&key) {
+            if mega_atlas.layer_generation(entry.region.layer) == entry.atlas_gen {
+                mega_atlas.touch_layer(entry.region.layer, frame_id);
+                planned.push((idx, entry));
+                continue;
+            }
+            displaced_cache.remove(&key);
+        }
+
+        // Cache miss: load masks once, extract source RGBA cell, run exact CPU displace, upload.
+        let Some((_, src)) = displace_srcs.iter().find(|(si, _)| *si == idx) else {
+            return false;
+        };
+        if loaded_masks.is_empty() {
+            loaded_masks.reserve(filters.len());
+            for f in filters {
+                let icon_name = f.icon.as_deref().unwrap_or("");
+                if let Some(m) = cpu_filter_masks.get(icon_name) {
+                    loaded_masks.push(Arc::clone(m));
+                } else {
+                    let Some(sheet) = assets.get_or_request(icon_name) else {
+                        return false;
+                    };
+                    let mask = Arc::new(extract_filter_icon_premul(&sheet));
+                    if cpu_filter_masks.len() >= 256 {
+                        cpu_filter_masks.clear();
+                    }
+                    cpu_filter_masks.insert(icon_name.to_string(), Arc::clone(&mask));
+                    loaded_masks.push(mask);
+                }
+            }
+        }
+        let Some((cell_w, cell_h, src_rgba)) = extract_sprite_cell_straight_rgba(assets, src)
+        else {
+            return false;
+        };
+        if cell_w != sw_f.round() as u32 || cell_h != sh_f.round() as u32 {
+            return false;
+        }
+        let specs: Vec<CpuDisplaceSpec<'_>> = filters
+            .iter()
+            .zip(loaded_masks.iter())
+            .map(|(f, m)| CpuDisplaceSpec {
+                mask: m.as_ref(),
+                x: f.x.unwrap_or(0.0),
+                y: f.y.unwrap_or(0.0),
+                size: f.size.unwrap_or(1.0),
+                flags: f.flags.unwrap_or(0),
+            })
+            .collect();
+        let Some((out_w, out_h, pad, out_rgba)) =
+            cpu_eval_displace_chain(&src_rgba, cell_w, cell_h, pivot_rel, &specs)
+        else {
+            return false;
+        };
+        *displaced_seq = displaced_seq.wrapping_add(1);
+        let atlas_key = format!("__disp__:{}", *displaced_seq);
+        let region = mega_atlas.ensure_uploaded(
+            device,
+            queue,
+            atlas_tex_bgl,
+            nearest_sampler,
+            linear_sampler,
+            &atlas_key,
+            out_w,
+            out_h,
+            &out_rgba,
+            frame_id,
+        );
+        let atlas_gen = mega_atlas.layer_generation(region.layer);
+        let entry = CachedDisplacedSprite {
+            region,
+            atlas_gen,
+            out_size: [out_w as f32, out_h as f32],
+            pad: pad as f32,
+        };
+        if displaced_cache.len() >= MAX_DISPLACED_SPRITE_CACHE {
+            displaced_cache
+                .retain(|_, e| mega_atlas.layer_generation(e.region.layer) == e.atlas_gen);
+            if displaced_cache.len() >= MAX_DISPLACED_SPRITE_CACHE {
+                displaced_cache.clear();
+            }
+        }
+        displaced_cache.insert(key, entry);
+        planned.push((idx, entry));
+    }
+
+    // Commit all baked sprite replacements atomically and drop the group wrapper!
+    for (idx, entry) in planned {
+        let inst = &mut instances[idx as usize];
+        let force_nearest_bit = inst.atlas_layer & ATLAS_LAYER_FORCE_NEAREST;
+        inst.pos_size = [
+            inst.pos_size[0] - entry.pad,
+            inst.pos_size[1] - entry.pad,
+            entry.out_size[0],
+            entry.out_size[1],
+        ];
+        inst.uv_rect = [
+            entry.region.u0,
+            entry.region.v0,
+            entry.region.u1,
+            entry.region.v1,
+        ];
+        inst.atlas_layer = entry.region.layer | force_nearest_bit;
+        instance_gens[idx as usize] = entry.atlas_gen;
+        if entry.region.layer < 64 {
+            *layers_mask |= 1u64 << entry.region.layer;
+        }
+    }
+    if single_sprite {
+        if let Some(PlaneDrawItem::Sprites { blend_bucket, .. }) = group.items.first_mut() {
+            let force_nearest = *blend_bucket & BLEND_BUCKET_FORCE_NEAREST;
+            *blend_bucket = blend_mode_pipeline_index(group.blend) | force_nearest;
+        }
+    }
+    group.filters = None;
+    true
 }
 
 /// A single translation grid for the world, actors, text, particles and fog.
@@ -19116,5 +19635,173 @@ mod tests {
         assert_ne!(h_start, h_mid, "hash must wake while loc fades alpha");
         assert_ne!(h_mid, h_end, "hash must advance through end of fade");
         assert_eq!(h_end, h_after, "hash must settle for stationary frame skip after fade");
+    }
+
+    #[test]
+    fn crowded_shuttle_height_displace_humans_bake_into_atlas_with_minimal_draw_calls() {
+        let Ok(gpu) = crate::render::GpuContext::initialize_headless() else {
+            return;
+        };
+        let (device, queue) = (&gpu.device, &gpu.queue);
+        let assets = AssetManager::new(16);
+        // 32x32 human torso/clothing sheet with a colored lower band so displacement is visible.
+        let mut clothing_rgba = vec![0u8; 32 * 32 * 4];
+        for y in 16..28usize {
+            for x in 10..22usize {
+                let o = (y * 32 + x) * 4;
+                clothing_rgba[o..o + 4].copy_from_slice(&[220, 80, 40, 255]);
+            }
+        }
+        assets.insert_sheet(crate::scene::DecodedSpriteSheet {
+            path: "uniform.dmi".into(),
+            width: 32,
+            height: 32,
+            rgba: clothing_rgba,
+            meta: crate::scene::dmi::DmiMetadata::default(),
+        });
+        // Static 32x32 height displacement mask (G=255 pulls pixels up by `size` px).
+        let mask_rgba = [128u8, 255, 0, 255].repeat(32 * 32);
+        assets.insert_sheet(crate::scene::DecodedSpriteSheet {
+            path: "cut_legs.dmi".into(),
+            width: 32,
+            height: 32,
+            rgba: mask_rgba.clone(),
+            meta: crate::scene::dmi::DmiMetadata::default(),
+        });
+        assets.insert_sheet(crate::scene::DecodedSpriteSheet {
+            path: "cut_torso.dmi".into(),
+            width: 32,
+            height: 32,
+            rgba: mask_rgba,
+            meta: crate::scene::dmi::DmiMetadata::default(),
+        });
+
+        let height_filters = vec![
+            AppearanceFilter {
+                filter_type: Some("displace".into()),
+                icon: Some("cut_torso.dmi".into()),
+                x: Some(0.0),
+                y: Some(0.0),
+                size: Some(1.0),
+                flags: Some(0),
+                ..Default::default()
+            },
+            AppearanceFilter {
+                filter_type: Some("displace".into()),
+                icon: Some("cut_legs.dmi".into()),
+                x: Some(0.0),
+                y: Some(0.0),
+                size: Some(1.0),
+                flags: Some(0),
+                ..Default::default()
+            },
+        ];
+
+        // 50 custom-height KEEP_TOGETHER humans × 10 displaced clothing/bodypart overlays = 500 displace groups!
+        let mut atoms = Vec::with_capacity(51);
+        for h in 0..50u64 {
+            let mut overlays = Vec::with_capacity(10);
+            for ov in 0..10u32 {
+                overlays.push(App {
+                    i: Some("uniform.dmi".into()),
+                    p: Some(0),
+                    l: Some(4.0 + ov as f32 * 0.01),
+                    c: Some(WireColor::Hex(
+                        format!("#{:02x}{:02x}cc", (h * 17) % 256, (ov * 23) % 256).into(),
+                    )),
+                    filters: Some(height_filters.clone()),
+                    ..Default::default()
+                });
+            }
+            atoms.push(AtomRow {
+                id: 100 + h,
+                x: (h % 3) as i32,
+                y: ((h / 3) % 3) as i32,
+                rank: 0,
+                name: format!("human_{h}").into(),
+                app: Arc::new(App {
+                    i: Some("uniform.dmi".into()),
+                    p: Some(0),
+                    l: Some(4.0),
+                    f: Some(32), // KEEP_TOGETHER
+                    o: Some(overlays),
+                    ..Default::default()
+                }),
+                glide: None,
+                loc: None,
+                anchor_x: None,
+                anchor_y: None,
+                loc_mouse: None,
+                loc_plane: None,
+                pose: None,
+            });
+        }
+        let mut view = make_3x3_view(atoms);
+        view.pipeline = true;
+        // Include a plane master with alpha=255 so the multi-plane SS13 path is active.
+        view.screen = vec![test_master(App {
+            p: Some(0),
+            ..Default::default()
+        })];
+
+        let mut camera = CameraFollow::new(false);
+        camera.on_view(&view, 0.0);
+        let mut comp = WgpuCompositor::new_for_gpu(&gpu, 96, 96);
+        let settings = RenderSettings::default();
+        let surface = create_offscreen_target(
+            device,
+            "test_shuttle_displace",
+            96,
+            96,
+            gpu.supports_view_formats,
+        );
+        let mut enc = device.create_command_encoder(&Default::default());
+        comp.render_scene_with_extras(
+            device,
+            queue,
+            &mut enc,
+            Some(&view),
+            &camera,
+            &assets,
+            &settings,
+            DpiScale::new(1.0),
+            0.0,
+            0.0,
+            None,
+        );
+        comp.present_to_surface_view(
+            device,
+            queue,
+            &mut enc,
+            &surface.view,
+            TARGET_FORMAT,
+            [96, 96],
+            wgpu::Color::BLACK,
+            &settings,
+        );
+        queue.submit(Some(enc.finish()));
+
+        // Without the Mega-Atlas CPU displace cache, 500 displaced groups would produce ~2,000+ draw calls!
+        // With the cache, ALL 500 overlays + 50 KEEP_TOGETHER humans coalesce into <= 4 draw calls!
+        assert!(
+            comp.telemetry.draw_calls <= 4,
+            "expected 500 height-displaced human overlays to coalesce into <= 4 draw calls, got {}",
+            comp.telemetry.draw_calls
+        );
+        assert!(
+            comp.telemetry.sprite_instances >= 500,
+            "all 500+ human sprites must still be rendered, got {}",
+            comp.telemetry.sprite_instances
+        );
+        assert_eq!(
+            comp.displaced_sprite_cache.len(),
+            1,
+            "all 500 overlays sharing the same source cell + height filter chain must share 1 cached Mega-Atlas tile"
+        );
+        let px = readback_texture_rgba(device, queue, &surface.texture, 96, 96);
+        assert!(
+            px.chunks_exact(4).any(|p| p[0] > 40 || p[1] > 40 || p[2] > 40),
+            "displaced human sprites must render visible non-black pixels"
+        );
     }
 }
