@@ -31,7 +31,7 @@ env:
 jobs:
   client-core:
     name: Shared client core and Wasm ABI (${{ matrix.os }})
-    if: github.event_name != 'push' || github.ref != 'refs/heads/main' || !startsWith(github.event.head_commit.message, 'release: v')
+    if: "github.event_name != 'push' || github.ref != 'refs/heads/main' || !startsWith(github.event.head_commit.message, 'release: v')"
     strategy:
       fail-fast: false
       matrix:
@@ -56,7 +56,7 @@ jobs:
 
   rust-workspace:
     name: Full runtime, workspace and deployment checks
-    if: github.event_name != 'push' || github.ref != 'refs/heads/main' || !startsWith(github.event.head_commit.message, 'release: v')
+    if: "github.event_name != 'push' || github.ref != 'refs/heads/main' || !startsWith(github.event.head_commit.message, 'release: v')"
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -90,7 +90,7 @@ jobs:
 
   isolated-e2e:
     name: Isolated loopback gameplay, editor and role release checks
-    if: github.event_name != 'push' || github.ref != 'refs/heads/main' || !startsWith(github.event.head_commit.message, 'release: v')
+    if: "github.event_name != 'push' || github.ref != 'refs/heads/main' || !startsWith(github.event.head_commit.message, 'release: v')"
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -124,7 +124,7 @@ jobs:
 
   native-client:
     name: Native library, protocol, live view and shader checks
-    if: github.event_name != 'push' || github.ref != 'refs/heads/main' || !startsWith(github.event.head_commit.message, 'release: v')
+    if: "github.event_name != 'push' || github.ref != 'refs/heads/main' || !startsWith(github.event.head_commit.message, 'release: v')"
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -141,7 +141,7 @@ jobs:
 
   windows-server:
     name: Windows MSVC server, Studio and tools
-    if: github.event_name != 'push' || github.ref != 'refs/heads/main' || !startsWith(github.event.head_commit.message, 'release: v')
+    if: "github.event_name != 'push' || github.ref != 'refs/heads/main' || !startsWith(github.event.head_commit.message, 'release: v')"
     runs-on: windows-latest
     env:
       CARGO_BUILD_JOBS: '4'
@@ -190,7 +190,7 @@ jobs:
 
   windows-native:
     name: Windows MSVC native client, WGSL and delta
-    if: github.event_name != 'push' || github.ref != 'refs/heads/main' || !startsWith(github.event.head_commit.message, 'release: v')
+    if: "github.event_name != 'push' || github.ref != 'refs/heads/main' || !startsWith(github.event.head_commit.message, 'release: v')"
     runs-on: windows-latest
     env:
       CARGO_BUILD_JOBS: '4'
@@ -252,7 +252,7 @@ jobs:
 
   jit:
     name: Interpreter, bytecode and Cranelift parity
-    if: github.event_name != 'push' || github.ref != 'refs/heads/main' || !startsWith(github.event.head_commit.message, 'release: v')
+    if: "github.event_name != 'push' || github.ref != 'refs/heads/main' || !startsWith(github.event.head_commit.message, 'release: v')"
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -266,7 +266,7 @@ jobs:
 
   web-and-services:
     name: Web, shell, Studio, CF Hub, extension and registry
-    if: github.event_name != 'push' || github.ref != 'refs/heads/main' || !startsWith(github.event.head_commit.message, 'release: v')
+    if: "github.event_name != 'push' || github.ref != 'refs/heads/main' || !startsWith(github.event.head_commit.message, 'release: v')"
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -291,7 +291,7 @@ jobs:
 
   windows-web:
     name: Windows web client, shell and Studio
-    if: github.event_name != 'push' || github.ref != 'refs/heads/main' || !startsWith(github.event.head_commit.message, 'release: v')
+    if: "github.event_name != 'push' || github.ref != 'refs/heads/main' || !startsWith(github.event.head_commit.message, 'release: v')"
     runs-on: windows-latest
     steps:
       - run: git config --global core.autocrlf false
