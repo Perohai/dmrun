@@ -1,6 +1,7 @@
 {
   "name": "@dmrun/mcp",
-  "version": "0.2.5",
+  "version": "0.2.6",
+  "mcpName": "io.github.sernseek/dmrun",
   "description": "Zero-config MCP launcher for DMRun (LSP semantic intelligence, DAP live debugging, DMM/DMI/GAGS Atelier tools, headless runner, and live hot-reload)",
   "license": "MIT",
   "type": "module",

@@ -13,7 +13,7 @@
       "name": "dmrun",
       "source": "./tools/dmrun-agent-plugin",
       "description": "DreamMaker & SS13 AI agent toolkit powered by DMRun (19 annotated MCP tools + 4 prompts + LSP + DAP + live world VV/profiler + visual DMM/DMI/GAGS + skills + reviewer agent).",
-      "version": "0.2.5",
+      "version": "0.2.6",
       "category": "development"
     }
   ]

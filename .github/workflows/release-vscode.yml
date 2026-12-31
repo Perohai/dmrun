@@ -32,6 +32,7 @@ on:
 
 permissions:
   contents: write
+  id-token: write
 
 concurrency:
   group: release-vscode-${{ github.ref }}
@@ -438,3 +439,32 @@ jobs:
           printf '//registry.npmjs.org/:_authToken=%s\n' "${NODE_AUTH_TOKEN}" > "${RUNNER_TEMP}/.npmrc"
           (cd tools/dmrun-mcp && NPM_CONFIG_USERCONFIG="${RUNNER_TEMP}/.npmrc" npm publish --access public)
           rm -f "${RUNNER_TEMP}/.npmrc"
+
+      - name: Publish @dmrun/mcp to Official MCP Registry
+        if: (github.event_name == 'push' || inputs.publish_marketplace == true || inputs.publish_npm == true) && github.repository == 'sernseek/dmrun'
+        run: |
+          set -euo pipefail
+          PKG_VER="$(node -e 'console.log(require("./tools/dmrun-mcp/package.json").version)')"
+          node -e '
+            const fs = require("fs");
+            const p = "./tools/dmrun-mcp/server.json";
+            const s = JSON.parse(fs.readFileSync(p, "utf8"));
+            s.version = process.argv[1];
+            if (Array.isArray(s.packages)) {
+              for (const pkg of s.packages) {
+                if (pkg.registryType === "npm" && pkg.identifier === "@dmrun/mcp") {
+                  pkg.version = process.argv[1];
+                }
+              }
+            }
+            fs.writeFileSync(p, JSON.stringify(s, null, 2) + "\n");
+          ' "${PKG_VER}"
+          MCP_PUBLISHER_VERSION="v1.8.63"
+          PUB_DIR="${RUNNER_TEMP}/mcp-publisher"
+          mkdir -p "${PUB_DIR}"
+          curl -sSL "https://github.com/modelcontextprotocol/registry/releases/download/${MCP_PUBLISHER_VERSION}/mcp-publisher_linux_amd64.tar.gz" \
+            | tar -xz -C "${PUB_DIR}"
+          "${PUB_DIR}/mcp-publisher" validate --offline tools/dmrun-mcp/server.json
+          "${PUB_DIR}/mcp-publisher" wait-for-npm --timeout 5m tools/dmrun-mcp/server.json
+          "${PUB_DIR}/mcp-publisher" login github-oidc
+          "${PUB_DIR}/mcp-publisher" publish --skip-existing tools/dmrun-mcp/server.json
