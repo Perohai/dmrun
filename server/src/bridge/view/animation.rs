@@ -6,6 +6,19 @@ pub(super) struct Animation {
     packet: AnimatePacket,
 }
 
+impl Animation {
+    pub(super) fn appearances(&self) -> impl Iterator<Item = u32> + '_ {
+        self.packet.steps.iter().flat_map(|step| [step.from_app, step.to_app])
+    }
+
+    pub(super) fn uses_any(&self, ids: &HashSet<u32>) -> bool {
+        self.packet
+            .steps
+            .iter()
+            .any(|step| ids.contains(&step.from_app) || ids.contains(&step.to_app))
+    }
+}
+
 impl MapView {
     pub(super) fn apply_animation(&mut self, body: &[u8]) -> Result<()> {
         let packet = decode_animate(body).ok_or("unsupported animate frame")?;

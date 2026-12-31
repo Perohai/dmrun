@@ -24,8 +24,16 @@ pub(super) struct Membership {
 }
 
 impl Membership {
-    pub(super) fn uses(&self, appearance: u32) -> bool {
-        self.entries.iter().any(|m| m.appearance == appearance)
+    pub(super) fn appearances(&self) -> impl Iterator<Item = u32> + '_ {
+        self.entries.iter().map(|m| m.appearance)
+    }
+
+    pub(super) fn entities(&self) -> impl Iterator<Item = (u8, u32)> + '_ {
+        self.entries.iter().map(|m| (m.kind, m.reference))
+    }
+
+    pub(super) fn uses_any(&self, ids: &HashSet<u32>) -> bool {
+        self.entries.iter().any(|m| ids.contains(&m.appearance))
     }
 
     pub(super) fn apply(&mut self, body: &[u8]) -> Result<()> {
@@ -164,18 +172,21 @@ impl MapView {
     fn screen_coordinates(&self, snapshot: &Snapshot, screen_loc: Option<&str>) -> Option<[u16; 2]> {
         let (col, line) = screen_loc?.split_once(',')?;
         let geo = self.geometry?;
+        let icon_size = self.icon_size();
         let world_coord = |axis: usize, part: &str| {
             let (tile, pixel) = part.split_once(':')?;
             let tile = tile.parse::<u16>().ok()?;
-            let pixel = pixel.parse::<u8>().ok()?;
+            let pixel = pixel.parse::<u16>().ok()?;
             let radius = snapshot.radius[axis];
-            if !(1..=2 * radius + 1).contains(&tile) || !(1..=32).contains(&pixel) {
+            if !(1..=2 * radius + 1).contains(&tile) || !(1..=icon_size[axis]).contains(&pixel) {
+                return None;
+            }
+            let max = i32::from(geo.world[axis]);
+            if max <= 0 {
                 return None;
             }
             let coord = i32::from(snapshot.camera[axis]) + i32::from(tile) - i32::from(radius);
-            (1..=i32::from(geo.world[axis]))
-                .contains(&coord)
-                .then_some(coord as u16)
+            Some(coord.clamp(1, max) as u16)
         };
         Some([world_coord(0, col)?, world_coord(1, line)?])
     }

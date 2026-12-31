@@ -14,14 +14,41 @@ pub(super) fn button(message: &Value) -> Option<&str> {
     matches!(button, "left" | "right" | "middle").then_some(button)
 }
 
-fn build_params(message: &Value, include_button: bool) -> Option<String> {
+fn build_params(message: &Value, default_button: bool) -> Option<String> {
     let ix = i32::try_from(message["ix"].as_i64().unwrap_or(1)).ok()?;
     let iy = i32::try_from(message["iy"].as_i64().unwrap_or(1)).ok()?;
-    let mut params = if include_button {
+    let mut params = if default_button {
         let button = button(message)?;
         format!("icon-x={ix};icon-y={iy};{button}=1;button={button}")
     } else {
-        format!("icon-x={ix};icon-y={iy}")
+        let mut s = format!("icon-x={ix};icon-y={iy}");
+        let explicit_btn = match message.get("button").and_then(Value::as_str) {
+            Some(b) if matches!(b, "left" | "right" | "middle") => Some(b),
+            Some(_) => return None,
+            None => None,
+        };
+        let mut added = [false; 3];
+        for (idx, name) in ["left", "right", "middle"].into_iter().enumerate() {
+            if message[name] == true || explicit_btn == Some(name) {
+                added[idx] = true;
+                s.push(';');
+                s.push_str(name);
+                s.push_str("=1");
+            }
+        }
+        if let Some(b) = explicit_btn {
+            s.push_str(";button=");
+            s.push_str(b);
+        } else if let Some(buttons) = message["buttons"].as_u64() {
+            for (idx, (bit, name)) in [(1u64, "left"), (2, "right"), (4, "middle")].into_iter().enumerate() {
+                if buttons & bit != 0 && !added[idx] {
+                    s.push(';');
+                    s.push_str(name);
+                    s.push_str("=1");
+                }
+            }
+        }
+        s
     };
     for modifier in ["shift", "ctrl", "alt"] {
         if message[modifier] == true {
@@ -338,5 +365,44 @@ mod tests {
             Some(stat.as_slice())
         );
         assert!(encode_stat_click(1, 0, "bad\0panel", "screen.info", false).is_none());
+    }
+
+    #[test]
+    fn mouse_move_preserves_held_button_params() {
+        let target = Target {
+            kind: 1,
+            reference: 7,
+            x: 3,
+            y: 4,
+        };
+        let with_btn = encode_mouse(
+            8,
+            Some(target),
+            "screen.map",
+            &json!({"ix":10,"iy":12,"button":"left","sl":"3:10,4:12"}),
+            false,
+        )
+        .unwrap();
+        assert!(with_btn.ends_with(b"icon-x=10;icon-y=12;left=1;button=left;screen-loc=3:10,4:12\0"));
+
+        let with_flags = encode_mouse(
+            8,
+            Some(target),
+            "screen.map",
+            &json!({"ix":10,"iy":12,"right":true,"middle":true}),
+            false,
+        )
+        .unwrap();
+        assert!(with_flags.ends_with(b"icon-x=10;icon-y=12;right=1;middle=1\0"));
+
+        let with_mask = encode_mouse(
+            8,
+            Some(target),
+            "screen.map",
+            &json!({"ix":10,"iy":12,"buttons":3}),
+            false,
+        )
+        .unwrap();
+        assert!(with_mask.ends_with(b"icon-x=10;icon-y=12;left=1;right=1\0"));
     }
 }

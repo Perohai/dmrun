@@ -22,10 +22,14 @@ use crate::byond_resources::{resource_kind_for_path, update_content_id};
 const MAX_PACKAGE: u64 = 1 << 30;
 const MAX_MEMBERS: usize = 262_144;
 
-/// The URL follows the fixed 22-byte prefix in the 516 config frame. It is
-/// populated both at startup and when the game assigns preload_rsc later.
+/// The URL follows the fixed prefix in the 516 config frame (offset 26 when
+/// `flags & 0x8000_0000` inserts the 4-byte `extended_mouse` word before
+/// `[516 u16][490 u16][0,0]`, else offset 22). It is populated both at startup
+/// and when the game assigns preload_rsc later.
 pub(super) fn advertised_url(body: &[u8]) -> Option<Url> {
-    let tail = body.get(22..)?;
+    let flags = u32::from_le_bytes(body.get(12..16)?.try_into().ok()?);
+    let url_offset = if (flags & 0x8000_0000) != 0 { 26 } else { 22 };
+    let tail = body.get(url_offset..)?;
     let end = tail.iter().position(|&byte| byte == 0)?;
     parse_url(std::str::from_utf8(&tail[..end]).ok()?).ok()
 }
@@ -398,6 +402,36 @@ mod tests {
 
     fn hex_config_prefix() -> Vec<u8> {
         b"\0\0\x01\x01\0\x01\x01\0\x01\0\0\0\0\xab\0\0\x04\x02\xea\x01\0\0".to_vec()
+    }
+
+    #[test]
+    fn reads_preload_url_with_extended_mouse_flag_at_offset_26() {
+        let mut config = Vec::new();
+        config.extend_from_slice(&[0, 0, 1, 1, 0, 1, 1, 0]);
+        config.extend_from_slice(&1u32.to_le_bytes()); // resource count
+        config.extend_from_slice(&0x8000_ab00u32.to_le_bytes()); // flags with extended_mouse bit
+        config.extend_from_slice(&3u32.to_le_bytes()); // extended_mouse word (offset 16..20)
+        config.extend_from_slice(&516u16.to_le_bytes()); // offset 20..22
+        config.extend_from_slice(&490u16.to_le_bytes()); // offset 22..24
+        config.extend_from_slice(&[0, 0]); // offset 24..26
+        config.extend_from_slice(b"https://cdn.example/extended.zip\0Commands\0");
+        assert_eq!(
+            advertised_url(&config).unwrap().as_str(),
+            "https://cdn.example/extended.zip"
+        );
+        // Empty URL at offset 26 must not fall back into trailing strings.
+        let mut empty = config[..26].to_vec();
+        empty.extend_from_slice(b"\0Commands\0");
+        assert!(advertised_url(&empty).is_none());
+
+        // Round-trip against dmrun's own 516 client_settings encoder (both with and without extended_mouse).
+        let mut caps = crate::byond_native::ClientCapabilities::default();
+        let plain = crate::byond_native::client_settings(5, 0, caps, "https://cdn.example/plain.zip");
+        assert_eq!(advertised_url(&plain).unwrap().as_str(), "https://cdn.example/plain.zip");
+        caps.mouse_move = true;
+        caps.mouse_wheel = true;
+        let ext = crate::byond_native::client_settings(5, 0, caps, "https://cdn.example/ext.zip");
+        assert_eq!(advertised_url(&ext).unwrap().as_str(), "https://cdn.example/ext.zip");
     }
 
     #[test]

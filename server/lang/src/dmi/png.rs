@@ -111,7 +111,10 @@ pub(super) fn inspect(bytes: &[u8], check_pixels: bool) -> Result<(usize, usize,
     let pixels = || validate_scanlines(width, height, &bytes[24..29], &packed_pixels);
     let description = || -> Result<Metadata> {
         match desc.as_deref() {
-            Some(text) => Ok(Metadata::meta_from_str(std::str::from_utf8(text)?)?),
+            Some(text) => {
+                let decoded = decode_png_text(text);
+                Ok(Metadata::meta_from_str(&decoded)?)
+            }
             None => {
                 let mut meta = Metadata::meta_from_str("")?;
                 (meta.width, meta.height) = (width as u32, height as u32);
@@ -269,6 +272,15 @@ fn split_nul(bytes: &[u8]) -> Result<(&[u8], &[u8])> {
     Ok((&bytes[..end], &bytes[end + 1..]))
 }
 
+/// PNG `tEXt`/`zTXt` chunks are ISO-8859-1 per spec, while modern DMIs write UTF-8.
+/// Fast-path valid UTF-8 and fall back to ISO-8859-1 byte-for-byte decoding.
+fn decode_png_text(bytes: &[u8]) -> Cow<'_, str> {
+    match std::str::from_utf8(bytes) {
+        Ok(s) => Cow::Borrowed(s),
+        Err(_) => Cow::Owned(bytes.iter().map(|&b| char::from(b)).collect()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -388,6 +400,24 @@ mod description_tests {
             let at = bytes.windows(4).position(|s| s == b"IDAT").unwrap();
             bytes[at + 4] ^= 1;
             assert!(Metadata::inspect_layout(&bytes).is_err());
+        }
+    }
+
+    #[test]
+    fn latin1_description_chunks_decode_via_iso_8859_1_fallback() {
+        // Legacy DMI state name containing ISO-8859-1 byte 0xe9 ('é'), invalid as UTF-8.
+        let desc = b"# BEGIN DMI\nversion = 4.0\nwidth = 1\nheight = 1\nstate = \"caf\xe9\"\n# END DMI\n";
+        let mut z = ZlibEncoder::new(b"Description\0\0".to_vec(), Compression::fast());
+        z.write_all(desc).unwrap();
+        let plain = [b"Description\0".as_slice(), desc].concat();
+        for (key, data) in [(b"tEXt", plain), (b"zTXt", z.finish().unwrap())] {
+            let mut encoder = lodepng::Encoder::new();
+            encoder.info_png_mut().create_chunk(lodepng::ChunkPosition::IHDR, key, &data).unwrap();
+            let pixel = lodepng::RGBA::new(1, 2, 3, 255);
+            let bytes = encoder.encode(&[pixel], 1, 1).unwrap();
+            let layout = Metadata::inspect_layout(&bytes).unwrap();
+            assert_eq!(layout.states[0].name, "caf\u{00e9}");
+            assert_eq!(Metadata::inspect(&bytes).unwrap().2, layout);
         }
     }
 }

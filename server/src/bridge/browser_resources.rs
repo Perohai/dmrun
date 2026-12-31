@@ -92,6 +92,7 @@ pub struct BrowserResources {
     finished_media: Option<MediaDownload>,
     finished_png: Option<(u32, PathBuf)>,
     media_queue: VecDeque<u32>,
+    media_deferred: bool,
     pushed_files: HashMap<u32, PushedFile>,
     failed: bool,
 }
@@ -113,6 +114,7 @@ impl BrowserResources {
             finished_media: None,
             finished_png: None,
             media_queue: VecDeque::new(),
+            media_deferred: false,
             pushed_files: HashMap::new(),
             failed: false,
         })
@@ -143,8 +145,18 @@ impl BrowserResources {
     }
 
     pub fn waiting_for_ui_files(&self) -> bool {
-        !self.queue.is_empty() || !self.pending_media.is_empty()
-            || self.active.as_ref().is_some_and(|d| !d.resource.is_media() && d.resource.kind != PNG)
+        let blocked_by_http = |kind: u8| self.media_deferred && is_preloaded_kind(kind);
+        let has_queued_ui = self.queue.iter().any(|&slot| {
+            let res = self.slots[slot as usize];
+            !self.files.contains_key(&res) && !blocked_by_http(res.kind)
+        });
+        let has_pending_media = self.pending_media.iter().any(|res| {
+            !self.files.contains_key(res) && !blocked_by_http(res.kind)
+        });
+        let active_ui = self.active.as_ref().is_some_and(|d| {
+            !d.resource.is_media() && d.resource.kind != PNG && !blocked_by_http(d.resource.kind)
+        });
+        has_queued_ui || has_pending_media || active_ui
     }
 
     pub(super) fn publish_previews(&mut self, ids: Vec<u32>, icons: &super::resources::ResourceSession) {
@@ -202,6 +214,7 @@ impl BrowserResources {
     }
 
     pub(super) fn next_request_with_media(&mut self, allow_media: bool) -> Option<[u8; 4]> {
+        self.media_deferred = !allow_media;
         if self.failed || self.active.is_some() {
             return None;
         }
@@ -355,25 +368,34 @@ impl BrowserResources {
                     .slots
                     .get(slot as usize)
                     .context("browser alias references an unknown slot")?;
-                ensure!(
-                    is_browser_media(key.kind) || matches!(key.kind, 0 | SOUND | DYNAMIC_ICON),
-                    "unsupported browse_rsc type {}",
-                    key.kind
-                );
+                if !(is_browser_media(key.kind) || matches!(key.kind, 0 | SOUND | ICON | DYNAMIC_ICON)) {
+                    if super::trace_enabled() {
+                        eprintln!(
+                            "[bridge-trace] skipping unsupported browse_rsc slot={slot} kind={} id={:#x}",
+                            key.kind, key.id
+                        );
+                    }
+                    return Ok(None);
+                }
                 let name = body[4..]
                     .strip_suffix(&[0])
                     .context("unterminated browser alias")?;
                 let name = std::str::from_utf8(name)?;
-                if key.kind == DYNAMIC_ICON {
-                    ensure!(name.rsplit_once('.').is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("png")),
-                        "unsupported dynamic icon alias");
-                }
                 self.bind_alias(name, key)?;
-                if matches!(key.kind, SOUND | DYNAMIC_ICON | PNG) && !self.files.contains_key(&key) {
-                    self.pending_media.insert(key);
-                }
-                if !self.files.contains_key(&key) && self.scheduled.insert(key) {
-                    self.queue.push_back(slot);
+                if !self.files.contains_key(&key) {
+                    if matches!(key.kind, ICON | SOUND | DYNAMIC_ICON | PNG) {
+                        self.pending_media.insert(key);
+                    }
+                    if self.scheduled.insert(key) {
+                        self.queue.push_back(slot);
+                    } else if let Some(pos) = self
+                        .media_queue
+                        .iter()
+                        .position(|&queued| self.slots[queued as usize] == key)
+                    {
+                        let promoted = self.media_queue.remove(pos).unwrap();
+                        self.queue.push_back(promoted);
+                    }
                 }
             }
             0x009f => return self.receive(body),
@@ -437,10 +459,17 @@ impl BrowserResources {
             }
         };
         let key = active.resource;
-        self.pending_media.remove(&key);
+        let requested_for_browser = self.pending_media.remove(&key);
         if key.is_media() {
             if key.kind == DYNAMIC_ICON {
                 self.files.entry(key).or_insert(None);
+            } else if key.kind == ICON && requested_for_browser && !self.files.contains_key(&key) {
+                let path = self.dir.path().join(format!("{:02x}-{:08x}", key.kind, key.id));
+                let mut copy = File::create(&path)?;
+                io::Seek::rewind(file.as_file_mut())?;
+                io::copy(file.as_file_mut(), &mut copy)?;
+                io::Seek::rewind(file.as_file_mut())?;
+                self.files.insert(key, Some(path));
             }
             self.finished_media = Some(MediaDownload { kind: key.kind, id: key.id, sound_ext, file });
         } else {
@@ -738,12 +767,17 @@ mod tests {
         let png = lodepng::decode32(&bytes).unwrap();
         assert_eq!((png.width, png.height), (32,32));
         assert!(png.buffer.iter().all(|&p| p == lodepng::RGBA::new(0xaa,0x50,0xc4,255)));
-        // An alias assigned after installation shares the published PNG.
+        // An alias assigned after installation shares the published PNG,
+        // including non-.png dynamic icon aliases.
         cache.handle(254, &[&alias_body[..4], b"other.PNG\0"].concat()).unwrap();
         assert!(cache.open("other.PNG").unwrap().is_some());
+        cache.handle(254, &[&alias_body[..4], b"preview.dmi\0"].concat()).unwrap();
+        assert!(cache.open("preview.dmi").unwrap().is_some());
+        cache.handle(254, &[&alias_body[..4], b"icon_preview\0"].concat()).unwrap();
+        assert!(cache.open("icon_preview").unwrap().is_some());
         assert!(cache.next_request().is_none());
         assert!(BrowserResources::new().unwrap().open(alias).unwrap().is_none());
-        assert!(cache.handle(254, &[&alias_body[..4], b"page.html\0"].concat()).is_err());
+        assert!(cache.handle(254, &[&alias_body[..4], b"../escape.html\0"].concat()).is_err());
     }
 
     #[test]
@@ -1195,5 +1229,90 @@ mod tests {
         cache.open("photo.jpg").unwrap().unwrap().read_to_end(&mut loaded).unwrap();
         assert_eq!(loaded, jpg_bytes);
         assert_eq!(cache.next_request().unwrap(), 1u32.to_le_bytes());
+    }
+
+    #[test]
+    fn accepts_icon_browse_rsc_and_skips_unknown_kind_without_failing() {
+        let mut cache = BrowserResources::new().unwrap();
+        let dmi = include_bytes!("../../../tests/native/equipment.dmi");
+        let dmi_id = crate::byond_resources::update_content_id(u32::MAX, dmi);
+        let mut announce = Vec::new();
+        announce.extend(dmi_id.to_le_bytes());
+        announce.push(ICON);
+        announce.extend(0x1122_3344u32.to_le_bytes());
+        announce.push(99); // unknown kind
+        cache.handle(14, &announce).unwrap();
+
+        // Unknown kind must skip cleanly without aborting the session.
+        cache.handle(254, b"\x01\0\0\0mystery.bin\0").unwrap();
+        assert!(cache.ready());
+        assert!(cache.open("mystery.bin").unwrap().is_none());
+
+        // ICON (3) alias queues, downloads, and opens cleanly.
+        cache.handle(254, b"\0\0\0\0equipment.dmi\0").unwrap();
+        assert!(cache.waiting_for_ui_files());
+        assert_eq!(cache.next_request().unwrap(), 0u32.to_le_bytes());
+        let mut offer = Vec::new();
+        offer.extend(dmi_id.to_le_bytes());
+        offer.extend(u32::MAX.to_le_bytes());
+        offer.extend(0u32.to_le_bytes());
+        offer.extend(2u32.to_le_bytes());
+        offer.push(1);
+        offer.extend((dmi.len() as u32).to_le_bytes());
+        offer.push(ICON);
+        offer.extend(b"equipment.dmi\0##action=load_rsc\0\0");
+        assert!(cache.handle(159, &offer).unwrap().is_some());
+        let mut data = Vec::new();
+        data.extend(dmi_id.to_le_bytes());
+        data.extend(u32::MAX.to_le_bytes());
+        data.extend(1u32.to_le_bytes());
+        data.extend(2u32.to_le_bytes());
+        data.extend(0u32.to_le_bytes());
+        data.extend(dmi);
+        assert!(cache.handle(159, &data).unwrap().is_none());
+        assert!(!cache.waiting_for_ui_files());
+        let mut loaded = Vec::new();
+        cache.open("equipment.dmi").unwrap().unwrap().read_to_end(&mut loaded).unwrap();
+        assert_eq!(loaded, dmi);
+        let media = cache.take_media().unwrap();
+        assert_eq!((media.kind, media.id), (ICON, dmi_id));
+    }
+
+    #[test]
+    fn http_pending_does_not_starve_ui_and_promotes_media_queue_slots() {
+        let mut cache = BrowserResources::new().unwrap();
+        let mut announce = Vec::new();
+        // slot 0: ICON (preloaded kind), slot 1: PNG (preloaded kind), slot 2: JS (kind 0, non-preloaded)
+        announce.extend(0xaaaa_0001u32.to_le_bytes());
+        announce.push(ICON);
+        announce.extend(0xaaaa_0002u32.to_le_bytes());
+        announce.push(PNG);
+        announce.extend(0xaaaa_0003u32.to_le_bytes());
+        announce.push(0);
+        cache.handle(14, &announce).unwrap();
+
+        // Background map sprites enter media_queue first.
+        cache.queue_media(0);
+        cache.queue_media(1);
+        // 0x00fe references slot 1 (currently behind slot 0 in media_queue) -> promoted to UI queue.
+        cache.handle(254, b"\x01\0\0\0hud.png\0").unwrap();
+        // While http_pending (allow_media == false), preloaded-kind slot 1 is skipped and MUST NOT block UI.
+        assert_eq!(cache.next_request_with_media(false), None);
+        assert!(!cache.waiting_for_ui_files());
+
+        // A non-preloaded UI file (kind 0) still requests immediately and sets waiting_for_ui_files().
+        cache.handle(254, b"\x02\0\0\0app.js\0").unwrap();
+        assert!(cache.waiting_for_ui_files());
+        assert_eq!(cache.next_request_with_media(false), Some(2u32.to_le_bytes()));
+        assert!(cache.waiting_for_ui_files());
+
+        // Clear active (simulate JS install) by using a fresh cache to verify promotion order when allow_media == true.
+        let mut promo = BrowserResources::new().unwrap();
+        promo.handle(14, &announce).unwrap();
+        promo.queue_media(0);
+        promo.queue_media(1);
+        promo.handle(254, b"\x01\0\0\0hud.png\0").unwrap();
+        // Promoted slot 1 must be requested BEFORE background slot 0!
+        assert_eq!(promo.next_request_with_media(true), Some(1u32.to_le_bytes()));
     }
 }

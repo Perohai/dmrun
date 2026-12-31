@@ -243,3 +243,32 @@ fn screen_only_snapshot_and_mouse_transparent_redefinition() {
     assert_eq!(delta["screen"][0][3]["m"], 0);
     assert_eq!(delta["screen_order"], json!([id]));
 }
+
+#[test]
+fn lobby_corner_hud_clicks_clamp_and_respect_custom_icon_size() {
+    let (mut map, app, binding) = camera();
+    map.apply(38, &app).unwrap();
+    map.apply(8, &binding).unwrap();
+    edit(&mut map, 0);
+    // Simulate SS13 lobby at (1, 1, 1) (0-based camera [0, 0]) on world 10x10 with radius 4x4.
+    map.camera = Some([0, 0]);
+    map.resources_changed();
+    let view = map.publish(true, icon).unwrap();
+    let hud_id = view["screen"][0][0].as_u64().unwrap();
+    // Clicking HUD at tile 1:16,1:16 yields raw coord 0 + 1 - 4 = -3 -> clamped to (1, 1).
+    let lobby_click = map.pick_at(hud_id, Some("1:16,1:16")).unwrap();
+    assert_eq!((lobby_click.kind, lobby_click.reference, lobby_click.x, lobby_click.y), (1, 2, 1, 1));
+
+    // North-east map edge clamps cleanly to world bounds instead of dropping clicks.
+    let world = map.geometry.unwrap().world;
+    map.camera = Some([world[0] - 1, world[1] - 1]);
+    map.resources_changed();
+    let _ = map.publish(true, icon).unwrap();
+    let edge_click = map.pick_at(hud_id, Some("9:16,9:16")).unwrap();
+    assert_eq!((edge_click.x, edge_click.y), (world[0], world[1]));
+
+    // Custom icon_size (48x48) accepts pixels up to 48 and rejects 49.
+    map.set_icon_size(48, 48);
+    assert!(map.pick_at(hud_id, Some("5:48,5:48")).is_some());
+    assert!(map.pick_at(hud_id, Some("5:49,5:48")).is_none());
+}

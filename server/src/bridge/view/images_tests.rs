@@ -248,3 +248,59 @@ fn obj_mob_hosts_and_override_images_match_capture_c() {
         .unwrap();
     assert_eq!(moved_img[7], json!(mob_host));
 }
+
+#[test]
+fn supports_null_area_buried_entity_hosts_and_vis_contents_in_images() {
+    let mut map = room();
+    palette(&mut map);
+    // Assign area id 42 to turf (2, 4) (index = 4 * 9 + 2 = 38).
+    map.grid.as_mut().unwrap().areas[4 * 9 + 2] = Some(42);
+    // Put a buried entity (loc = 999 != 0xffff) at (3, 4, 0) and a vis_contents entity (id=55).
+    map.entities.insert((1, 50), Entity {
+        serial: 2, pos: Some([3, 4, 0]), loc: Some(999), app: Some(8), ..Default::default()
+    });
+    map.entities.insert((1, 55), Entity {
+        serial: 1, pos: None, loc: Some(0xffff), app: Some(8), ..Default::default()
+    });
+    let _ = map.publish(true, icon).unwrap();
+
+    // host_kind = 0 (null): accepted without error, produces no row.
+    let mut null_img = Vec::new();
+    null_img.extend_from_slice(&10u32.to_le_bytes());
+    null_img.extend_from_slice(&8u32.to_le_bytes());
+    null_img.push(0);
+    null_img.extend_from_slice(&0xffffu32.to_le_bytes());
+    null_img.extend_from_slice(&0u16.to_le_bytes());
+    map.apply(51, &null_img).unwrap();
+
+    // host_kind = 4 (area 42) with vis_contents containing entity (kind=2 -> obj, id=55).
+    let mut area_img = Vec::new();
+    area_img.extend_from_slice(&11u32.to_le_bytes());
+    area_img.extend_from_slice(&8u32.to_le_bytes());
+    area_img.push(4);
+    area_img.extend_from_slice(&42u32.to_le_bytes());
+    area_img.extend_from_slice(&1u16.to_le_bytes()); // 1 vis_contents member
+    area_img.push(2); // obj
+    area_img.extend_from_slice(&55u32.to_le_bytes());
+    map.apply(51, &area_img).unwrap();
+
+    // host_kind = 1 (buried obj 50 with loc != 0xffff).
+    let mut buried_img = Vec::new();
+    buried_img.extend_from_slice(&12u32.to_le_bytes());
+    buried_img.extend_from_slice(&8u32.to_le_bytes());
+    buried_img.push(1);
+    buried_img.extend_from_slice(&50u32.to_le_bytes());
+    buried_img.extend_from_slice(&0u16.to_le_bytes());
+    map.apply(51, &buried_img).unwrap();
+
+    let delta = map.publish(true, icon).unwrap();
+    let atoms = delta["atoms"].as_array().unwrap();
+    // Area image renders at turf (3, 5) (1-based) and carries its vis_contents overlay!
+    let area_row = atoms.iter().find(|r| r[1] == 3 && r[2] == 5 && r[7].is_u64()).unwrap();
+    assert_eq!(area_row[5]["s"], "ripleytoy");
+    assert_eq!(area_row[5]["o"][0]["s"], "ripleytoy");
+    // Buried entity image renders attached to entity 50!
+    let buried_host = browser_id(1, 2, 50);
+    let buried_row = atoms.iter().find(|r| r[0] == json!(browser_id(6, 0, 12))).unwrap();
+    assert_eq!(buried_row[7], json!(buried_host));
+}

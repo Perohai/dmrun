@@ -189,8 +189,9 @@ impl MapView {
                 }
             }
             if let (Some([x, y, _]), Some([left, bottom])) = (pos, turf_anchor) {
-                child["x"] = (i32::from(app.offset[0]) + i32::from(x - left) * 32).into();
-                child["y"] = (i32::from(app.offset[1]) + i32::from(y - bottom) * 32).into();
+                let icon_size = self.icon_size();
+                child["x"] = (i32::from(app.offset[0]) + i32::from(x - left) * i32::from(icon_size[0])).into();
+                child["y"] = (i32::from(app.offset[1]) + i32::from(y - bottom) * i32::from(icon_size[1])).into();
             }
             for (mask, field) in [(1, "i"), (2, "s"), (4, "d"), (16, "p")] {
                 if flags & mask != 0 {

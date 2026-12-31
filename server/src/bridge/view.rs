@@ -1,7 +1,7 @@
 //! The basic 516.1689 map stream. A grid is an upstream cache rectangle,
 //! often larger than the view. Only publish rows at the current camera.
 //! All coordinates on the wire and in this decoder are zero based.
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::time::Instant;
 
 use serde_json::{json, Value};
@@ -16,8 +16,10 @@ mod visual;
 type Result<T> = std::result::Result<T, &'static str>;
 const SHORT: &str = "truncated map frame";
 const MAX_SIDE: u16 = 127;
-const MAX_ENTITIES: usize = 8192;
-const MAX_APPS: usize = 32768;
+const MAX_ENTITIES: usize = 65_536;
+const MAX_APPS: usize = 131_072;
+const MAX_AREA_APPS: usize = 131_072;
+const MAX_MAP_STRING: usize = 65_536;
 const BLIND: u32 = 1;
 const SEE_MOBS: u32 = 4;
 const SEE_OBJS: u32 = 8;
@@ -54,7 +56,7 @@ impl<'a> Reader<'a> {
         let n = self
             .0
             .iter()
-            .take(4097)
+            .take(MAX_MAP_STRING + 1)
             .position(|&b| b == 0)
             .ok_or("unsupported map string")?;
         Ok(&self.take(n + 1)?[..n])
@@ -84,7 +86,11 @@ impl Geometry {
         r.take(8)?;
         r.end()?;
         for i in 0..2 {
-            if world[i] == 0 || view[i] % 2 == 0 || buffer[i] < view[i] || buffer[i] > MAX_SIDE {
+            if world[i] == 0
+                || !(1..=65).contains(&view[i])
+                || buffer[i] < view[i]
+                || buffer[i] > MAX_SIDE
+            {
                 return Err("unsupported map or viewport dimensions");
             }
         }
@@ -286,6 +292,7 @@ struct Appearance {
     filters: Vec<DecodedFilter>,
     render_source: String,
     render_target: String,
+    cursor_apps: [Option<u32>; 3],
     layers: [Vec<u32>; 2],
     layers_omitted: bool,
 }
@@ -341,24 +348,25 @@ impl Appearance {
         let maptext_pos = [r.word()? as i16, r.word()? as i16];
         let dir = r.byte()?;
         let opaque = r.byte()? & 1 != 0;
-        let fixed = r.take(5)?;
-        // Stock clients can carry input metadata even though their own
-        // appearance is iconless. Keep their attached verb list.
-        let client_metadata = fixed[3] == 2 && slot == 0xffff && name == "client";
-        if !client_metadata && !matches!(&fixed[3..], [0 | 7, 0] | [0, 1] | [7, 2]) {
-            return Err("unsupported appearance header flags");
-        }
+        let fixed = r.take(3)?;
         let fixed12 = u16::from_le_bytes([fixed[1], fixed[2]]);
         let mut appearance_flags = u32::from(fixed12 >> 5);
         let explicit_dir = fixed12 & 2 != 0;
         let image_override = fixed12 & 4 != 0;
-        let mouse = match (r.byte()?, fixed[0] & 0x30) {
-            (0, _) | (_, 0x30) => 0,
-            (_, 0x10) => 2,
-            (mouse, _) => mouse,
+        let mouse = match fixed[0] & 0x30 {
+            0x30 => 0,
+            0x10 => 2,
+            _ => 1,
         };
-        if client_metadata || fixed[3..] == [7, 2] {
-            r.id()?; // Extra mouse metadata.
+        let mut cursor_apps = [None; 3];
+        for cursor_app in &mut cursor_apps {
+            let cursor = r.byte()?;
+            if cursor > 7 {
+                return Err("unsupported appearance header flags");
+            }
+            if cursor == 2 {
+                *cursor_app = Some(r.id()?);
+            }
         }
         if r.take(4)? != [255, 255, 0, 0] {
             return Err("unsupported appearance header");
@@ -534,6 +542,7 @@ impl Appearance {
             filters,
             render_source,
             render_target,
+            cursor_apps,
             layers,
             layers_omitted,
         })
@@ -663,9 +672,9 @@ impl Appearance {
 // Per-snapshot accounting is shared by all visible tiles and movables. Count
 // each attempted edge (also missing and cyclic ones), not just unique IDs.
 struct LayerView<'p, F> {
-    palette: &'p BTreeMap<u32, Appearance>,
+    palette: &'p HashMap<u32, Appearance>,
     icon: F,
-    watched: BTreeSet<u32>,
+    watched: HashSet<u32>,
     omissions: BTreeSet<&'static str>,
     remaining: usize,
     bytes: usize,
@@ -755,6 +764,8 @@ impl<'i, F: FnMut(u32) -> Option<&'i str>> LayerView<'_, F> {
 struct Entity {
     serial: u16,
     pos: Option<[u16; 3]>,
+    /// Section 2 tile-pile linked-list `next` pointer (`0xffff` = top of pile;
+    /// otherwise wire ID of the entity directly above this one on the same tile).
     loc: Option<u32>,
     app: Option<u32>,
     dir: Option<u8>,
@@ -765,6 +776,15 @@ struct Entity {
 }
 
 impl Entity {
+    fn on_map_pos(&self, z: u16, world: [u16; 2]) -> Option<[u16; 2]> {
+        let [x, y, ez] = self.pos?;
+        if ez != z || x == u16::MAX || y == u16::MAX || ez == u16::MAX
+            || x >= world[0] || y >= world[1]
+        {
+            return None;
+        }
+        Some([x, y])
+    }
     fn append_particles<'a>(&self, sprite: &mut Value, resolve_slot: &mut impl FnMut(u32) -> Option<&'a str>) {
         if let Some(particles) = &self.particles {
             sprite["particles"] = particles.json(resolve_slot);
@@ -798,6 +818,8 @@ enum Field {
 
 struct Update {
     camera: Option<[u16; 2]>,
+    camera_pixel_xy: Option<[i16; 2]>,
+    camera_pixel_xywz: Option<[i16; 4]>,
     sight: Option<u32>,
     see_invisible: Option<u8>,
     fields: Vec<(u32, u16, Field)>,
@@ -808,6 +830,8 @@ impl Update {
     fn read(r: &mut Reader, mob: bool) -> Result<Self> {
         let flags = r.byte()?;
         let mut camera = None;
+        let mut camera_pixel_xy = None;
+        let mut camera_pixel_xywz = None;
         let mut sight = None;
         let mut see_invisible = None;
         if mob {
@@ -852,6 +876,15 @@ impl Update {
                         match bit {
                             1 => see_invisible = Some(r.byte()?),
                             2 => sight = Some(r.id()?),
+                            4 => camera_pixel_xy = Some([r.word()? as i16, r.word()? as i16]),
+                            5 => {
+                                camera_pixel_xywz = Some([
+                                    r.word()? as i16,
+                                    r.word()? as i16,
+                                    r.word()? as i16,
+                                    r.word()? as i16,
+                                ]);
+                            }
                             _ => { r.take(n)?; }
                         }
                     }
@@ -907,12 +940,14 @@ impl Update {
                 fields.push((id, serial, field));
             }
         }
-        if r.0 == [0] || (!mob && r.0 == [1]) {
+        if matches!(r.0, [0] | [1]) {
             r.byte()?;
         }
         r.end()?;
         Ok(Self {
             camera,
+            camera_pixel_xy,
+            camera_pixel_xywz,
             sight,
             see_invisible,
             fields,
@@ -921,28 +956,66 @@ impl Update {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct LosKey {
+    center: [u16; 2],
+    z: u16,
+    world: [u16; 2],
+    radius: [u16; 2],
+    blind: bool,
+    see_thru: bool,
+    opacity_gen: u64,
+}
+
+struct LosCache {
+    key: LosKey,
+    x0: u16,
+    y0: u16,
+    width: usize,
+    height: usize,
+    visible: Vec<bool>,
+}
+
+impl LosCache {
+    #[inline]
+    fn is_visible(&self, x: u16, y: u16) -> bool {
+        let Some(dx) = x.checked_sub(self.x0).map(usize::from) else {
+            return false;
+        };
+        let Some(dy) = y.checked_sub(self.y0).map(usize::from) else {
+            return false;
+        };
+        dx < self.width && dy < self.height && self.visible[dy * self.width + dx]
+    }
+}
+
 #[derive(Default)]
 pub(super) struct MapView {
     start: Option<Instant>,
     wide_verbs: bool,
     client_appearance: Option<u32>,
+    icon_size: [u16; 2],
     geometry: Option<Geometry>,
     grid: Option<Grid>,
-    area_apps: BTreeMap<u32, u32>,
+    area_apps: HashMap<u32, u32>,
     turf_visual: BTreeMap<[u16; 3], Vec<visual::Member>>,
     animations: BTreeMap<(u8, u32), animation::Animation>,
     camera: Option<[u16; 2]>,
+    camera_pixel: [i16; 4],
     controlled_mob: Option<u32>,
     sight: u32,
     see_invisible: u8,
     tick_ms: Option<u32>,
-    apps: BTreeMap<u32, Appearance>,
-    watched_layers: BTreeSet<u32>,
+    apps: HashMap<u32, Appearance>,
+    watched_layers: HashSet<u32>,
+    dirty_apps: HashSet<u32>,
     reported_layers: BTreeSet<&'static str>,
     entities: BTreeMap<(u8, u32), Entity>,
     screen: screen::Membership,
     // A granted handle can temporarily lack a supported binding.
     images: BTreeMap<u32, Option<images::TurfImage>>,
+    opacity_gen: u64,
+    los_cache: Option<LosCache>,
     last: Option<Snapshot>,
     dirty: bool,
 }
@@ -950,13 +1023,15 @@ pub(super) struct MapView {
 #[derive(PartialEq)]
 struct Snapshot {
     camera: [u16; 2],
+    eye_pixel: [i32; 2],
     mob_id: Option<u64>,
     radius: [u16; 2],
     tick_ms: Option<u32>,
-    rows: BTreeMap<u64, Value>,
-    screen: BTreeMap<u64, Value>,
+    rows: HashMap<u64, Value>,
+    row_order: Vec<u64>,
+    screen: HashMap<u64, Value>,
     screen_order: Vec<u64>,
-    targets: BTreeMap<u64, (u8, u32, u16, u16)>,
+    targets: HashMap<u64, (u8, u32, u16, u16)>,
     visual_picks: visual::Picks,
 }
 
@@ -982,6 +1057,170 @@ impl MapView {
 
     pub(super) fn resources_changed(&mut self) {
         self.dirty = true;
+        self.bump_opacity();
+    }
+
+    pub(super) fn icon_size(&self) -> [u16; 2] {
+        [
+            if self.icon_size[0] == 0 { 32 } else { self.icon_size[0] },
+            if self.icon_size[1] == 0 { 32 } else { self.icon_size[1] },
+        ]
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn set_icon_size(&mut self, width: u16, height: u16) {
+        let next = [width.clamp(1, 256), height.clamp(1, 256)];
+        if self.icon_size() != next {
+            self.icon_size = next;
+            self.dirty = true;
+        }
+    }
+
+    fn bump_opacity(&mut self) {
+        self.opacity_gen = self.opacity_gen.wrapping_add(1);
+    }
+
+    fn is_app_opaque(&self, app: Option<u32>) -> bool {
+        app.and_then(|id| self.apps.get(&id))
+            .is_none_or(|a| a.opaque)
+    }
+
+    fn eye_pixel(&self) -> [i32; 2] {
+        [
+            i32::from(self.camera_pixel[0]) + i32::from(self.camera_pixel[2]),
+            i32::from(self.camera_pixel[1]) + i32::from(self.camera_pixel[3]),
+        ]
+    }
+
+    fn uses_any_app(&self, ids: &HashSet<u32>) -> bool {
+        ids.iter().any(|id| self.watched_layers.contains(id))
+            || self
+                .grid
+                .as_ref()
+                .is_some_and(|g| g.cells.iter().any(|id| ids.contains(id)))
+            || self
+                .entities
+                .values()
+                .any(|e| e.app.is_some_and(|id| ids.contains(&id)))
+            || self.screen.uses_any(ids)
+            || self
+                .images
+                .values()
+                .flatten()
+                .any(|img| ids.contains(&img.appearance()))
+            || self.area_apps.values().any(|id| ids.contains(id))
+            || self.animations.values().any(|anim| anim.uses_any(ids))
+    }
+
+    fn sweep_apps(&mut self) {
+        let mut live = HashSet::new();
+        let mut stack = Vec::new();
+        if let Some(id) = self.client_appearance {
+            stack.push(id);
+        }
+        if let Some(grid) = &self.grid {
+            stack.extend(grid.cells.iter().copied());
+            for area_id in grid.areas.iter().flatten() {
+                if let Some(&app_id) = self.area_apps.get(area_id) {
+                    stack.push(app_id);
+                }
+            }
+        }
+        for e in self.entities.values() {
+            if let Some(id) = e.app {
+                stack.push(id);
+            }
+        }
+        stack.extend(self.screen.appearances());
+        for img in self.images.values().flatten() {
+            stack.push(img.appearance());
+        }
+        for anim in self.animations.values() {
+            stack.extend(anim.appearances());
+        }
+        while let Some(aid) = stack.pop() {
+            if !live.insert(aid) {
+                continue;
+            }
+            if let Some(app) = self.apps.get(&aid) {
+                for layer_ids in &app.layers {
+                    for &child in layer_ids {
+                        if !live.contains(&child) {
+                            stack.push(child);
+                        }
+                    }
+                }
+                for cursor_app in app.cursor_apps.into_iter().flatten() {
+                    if !live.contains(&cursor_app) {
+                        stack.push(cursor_app);
+                    }
+                }
+            }
+        }
+        self.apps.retain(|aid, _| live.contains(aid));
+        self.dirty_apps.retain(|aid| live.contains(aid));
+    }
+
+    fn prune_offmap_entities(&mut self) {
+        let mut keep: HashSet<(u8, u32)> = HashSet::new();
+        let mut stack: Vec<(u8, u32)> = Vec::new();
+        if let (Some(geo), Some(grid)) = (self.geometry, self.grid.as_ref()) {
+            let z = grid.origin[2];
+            for (&key, e) in &self.entities {
+                if let Some([x, y]) = e.on_map_pos(z, geo.world) {
+                    if grid.at(x, y).is_some() {
+                        stack.push(key);
+                    }
+                }
+            }
+        }
+        if let Some(mob) = self.controlled_mob {
+            stack.push((2, mob));
+        }
+        stack.extend(self.screen.entities());
+        for img in self.images.values().flatten() {
+            if let Some(host) = img.host_entity() {
+                stack.push(host);
+            }
+            for member in img.visual() {
+                if let visual::Member::Entity(k, id) = *member {
+                    stack.push((k, id));
+                }
+            }
+        }
+        for members in self.turf_visual.values() {
+            for member in members {
+                if let visual::Member::Entity(k, id) = *member {
+                    stack.push((k, id));
+                }
+            }
+        }
+        while let Some(key) = stack.pop() {
+            if !keep.insert(key) {
+                continue;
+            }
+            if let Some(e) = self.entities.get(&key) {
+                for member in &e.visual {
+                    if let visual::Member::Entity(k, id) = *member {
+                        if !keep.contains(&(k, id)) {
+                            stack.push((k, id));
+                        }
+                    }
+                }
+            }
+        }
+        let before = self.entities.len();
+        self.entities.retain(|key, _| keep.contains(key));
+        self.animations.retain(|&(anim_kind, id), _| {
+            match anim_kind {
+                2 => keep.contains(&(1, id)),
+                3 => keep.contains(&(2, id)),
+                _ => true,
+            }
+        });
+        if self.entities.len() != before {
+            self.bump_opacity();
+        }
     }
 
     pub(super) fn set_controlled_mob(&mut self, reference: u32) {
@@ -1045,11 +1284,13 @@ impl MapView {
                 if self.geometry != geo.as_ref().ok().copied() {
                     self.grid = None;
                     self.geometry = geo.as_ref().ok().copied();
+                    self.bump_opacity();
                 }
                 geo?;
             }
             97 | 20 => {
                 self.dirty = true;
+                self.bump_opacity();
                 let previous = self.grid.take();
                 let base = if kind == 20 {
                     Some(
@@ -1069,6 +1310,7 @@ impl MapView {
             }
             241 => {
                 self.dirty = true;
+                self.bump_opacity();
                 let grid = self
                     .grid
                     .as_mut()
@@ -1089,22 +1331,32 @@ impl MapView {
             38 => {
                 let id = r.id()?;
                 if self.apps.len() >= MAX_APPS && !self.apps.contains_key(&id) {
-                    return Err("appearance cache limit reached");
+                    self.sweep_apps();
+                    if self.apps.len() >= MAX_APPS {
+                        return Err("appearance cache limit reached");
+                    }
                 }
                 let app = match Appearance::read(&mut r, self.wide_verbs) {
                     Ok(app) => app,
                     Err(error) => {
-                        if error == SHORT {
-                            self.dirty |= self.apps.remove(&id).is_some();
+                        if error == SHORT && self.apps.remove(&id).is_some() {
+                            self.dirty = true;
+                            self.bump_opacity();
                         }
                         return Err(error);
                     }
                 };
-                self.dirty |= self.apps.contains_key(&id)
-                    || self.watched_layers.contains(&id)
-                    || self.grid.as_ref().is_some_and(|g| g.cells.contains(&id))
-                    || self.entities.values().any(|e| e.app == Some(id))
-                    || self.screen.uses(id);
+                let prev_opaque = self.apps.get(&id).map(|old| old.opaque);
+                if prev_opaque != Some(app.opaque) {
+                    self.bump_opacity();
+                }
+                if !self.dirty {
+                    if prev_opaque.is_some() || self.watched_layers.contains(&id) {
+                        self.dirty = true;
+                    } else {
+                        self.dirty_apps.insert(id);
+                    }
+                }
                 let omitted = app.layers_omitted;
                 self.apps.insert(id, app);
                 if omitted {
@@ -1133,10 +1385,12 @@ impl MapView {
                     Err(e) if e != SHORT => return Err(e),
                     Err(e) => {
                         self.dirty = true;
+                        self.bump_opacity();
                         self.entities.retain(|&(k, _), _| k != actor);
                         self.animations.retain(|&(kind, _), _| kind != actor + 1);
                         if kind == 7 {
                             self.camera = None;
+                            self.camera_pixel = [0; 4];
                             self.sight = 0;
                             self.see_invisible = 0;
                         }
@@ -1148,6 +1402,14 @@ impl MapView {
                     self.dirty |= self.camera != Some(camera);
                     self.camera = Some(camera);
                 }
+                if let Some(xywz) = update.camera_pixel_xywz {
+                    self.dirty |= self.camera_pixel != xywz;
+                    self.camera_pixel = xywz;
+                } else if let Some([x, y]) = update.camera_pixel_xy {
+                    let next = [x, y, self.camera_pixel[2], self.camera_pixel[3]];
+                    self.dirty |= self.camera_pixel != next;
+                    self.camera_pixel = next;
+                }
                 if let Some(sight) = update.sight {
                     self.dirty |= self.sight != sight;
                     self.sight = sight;
@@ -1156,37 +1418,75 @@ impl MapView {
                     self.dirty |= self.see_invisible != see_invisible;
                     self.see_invisible = see_invisible;
                 }
+                let mut opacity_dirty = false;
                 for (id, serial, field) in update.fields {
                     let key = (actor, id);
                     if matches!(field, Field::Remove) {
                         if self.entities.get(&key).is_some_and(|e| e.serial == serial) {
-                            self.entities.remove(&key);
+                            if let Some(removed) = self.entities.remove(&key) {
+                                if removed.pos.is_some() && self.is_app_opaque(removed.app) {
+                                    opacity_dirty = true;
+                                }
+                            }
                             self.animations.remove(&(actor + 1, id));
                         }
                         continue;
                     }
                     if self.entities.len() >= MAX_ENTITIES && !self.entities.contains_key(&key) {
-                        self.entities.clear();
-                        return Err("visible entity cache limit reached");
+                        self.prune_offmap_entities();
+                        if self.entities.len() >= MAX_ENTITIES {
+                            self.entities.clear();
+                            self.animations.retain(|&(k, _), _| k != 2 && k != 3);
+                            self.bump_opacity();
+                            return Err("visible entity cache limit reached");
+                        }
                     }
+                    let existing_opaque = self
+                        .entities
+                        .get(&key)
+                        .map(|e| (e.serial, e.pos, self.is_app_opaque(e.app)));
                     let e = self.entities.entry(key).or_default();
                     if e.serial != serial {
+                        if existing_opaque.is_some_and(|(_, pos, opq)| pos.is_some() && opq) {
+                            opacity_dirty = true;
+                        }
                         *e = Entity {
                             serial,
                             ..Default::default()
                         };
                     }
+                    let cur_pos = e.pos;
+                    let cur_app = e.app;
                     match field {
                         Field::Remove => unreachable!(),
-                        Field::Position(p) => e.pos = Some(p),
+                        Field::Position(p) => {
+                            if cur_pos != Some(p) {
+                                e.pos = Some(p);
+                                if self.is_app_opaque(cur_app) {
+                                    opacity_dirty = true;
+                                }
+                            }
+                        }
                         Field::Location(l) => e.loc = Some(l),
                         Field::Direction(d) => e.dir = Some(d),
-                        Field::Appearance(a) => e.app = Some(a),
+                        Field::Appearance(a) => {
+                            if cur_app != Some(a) {
+                                e.app = Some(a);
+                                if cur_pos.is_some()
+                                    && self.is_app_opaque(cur_app) != self.is_app_opaque(Some(a))
+                                {
+                                    opacity_dirty = true;
+                                }
+                            }
+                        }
                         Field::Pixel(pixel) => e.pixel = Some(pixel),
                         Field::Step(step) => e.step = step,
                         Field::Visual(visual) => e.visual = visual,
                         Field::Particles(particles) => e.particles = particles,
                     }
+                }
+                if opacity_dirty {
+                    self.bump_opacity();
                 }
                 if update.partial {
                     return Err("extended entity fields omitted");
@@ -1199,9 +1499,19 @@ impl MapView {
                     return Err("unsupported mob binding");
                 }
                 r.end()?;
+                let new_opaque = self.is_app_opaque(Some(app));
+                let mut opacity_dirty = false;
+                if let Some((old_app, has_pos)) = self.entities.get(&(2, id)).map(|e| (e.app, e.pos.is_some())) {
+                    if has_pos && self.is_app_opaque(old_app) != new_opaque {
+                        opacity_dirty = true;
+                    }
+                }
                 if let Some(e) = self.entities.get_mut(&(2, id)) {
                     self.dirty |= e.app != Some(app);
                     e.app = Some(app);
+                }
+                if opacity_dirty {
+                    self.bump_opacity();
                 }
             }
             199 => {
@@ -1209,23 +1519,132 @@ impl MapView {
                 let _ = r.take(11)?;
                 r.end()?;
             }
+            200 => {
+                // MapLayout: `[icon_w u16][icon_h u16][format u16]`.
+                let width = r.word()?;
+                let height = r.word()?;
+                let _format = r.word()?;
+                r.end()?;
+                self.set_icon_size(width, height);
+            }
             240 => self.apply_animation(body)?,
+            10 | 18 | 36 | 50 | 66 => {
+                // Harmless unimplemented native view opcodes routed by is_view_frame.
+            }
             _ => return Err("unsupported native map frame"),
         }
         Ok(())
     }
 
     fn update_areas(&mut self, apps: Vec<(u32, u32)>) -> Result<()> {
-        if self.area_apps.len() + apps.len() > MAX_APPS {
-            return Err("area appearance cache limit reached");
+        if self.area_apps.len() + apps.len() > MAX_AREA_APPS {
+            let mut live_areas = HashSet::new();
+            if let Some(grid) = &self.grid {
+                live_areas.extend(grid.areas.iter().flatten().copied());
+            }
+            self.area_apps.retain(|id, _| live_areas.contains(id));
+            let incoming_new = apps
+                .iter()
+                .filter(|(id, _)| !self.area_apps.contains_key(id))
+                .count();
+            if self.area_apps.len() + incoming_new > MAX_AREA_APPS {
+                return Err("area appearance cache limit reached");
+            }
         }
         self.area_apps.extend(apps);
         self.dirty = true;
         Ok(())
     }
 
+    fn ensure_los(&mut self) -> Option<()> {
+        let geo = self.geometry?;
+        if geo.world.contains(&0) {
+            return None;
+        }
+        let center = self.camera?;
+        let grid = self.grid.as_ref()?;
+        if grid.at(center[0], center[1]).is_none() {
+            return None;
+        }
+        let [cx, cy] = center;
+        let [rx, ry] = geo.radius;
+        let z = grid.origin[2];
+        let blind = self.sight & BLIND != 0;
+        let see_thru = self.sight & SEE_THRU != 0;
+        let key = LosKey {
+            center,
+            z,
+            world: geo.world,
+            radius: geo.radius,
+            blind,
+            see_thru,
+            opacity_gen: self.opacity_gen,
+        };
+        if self.los_cache.as_ref().is_some_and(|c| c.key == key) {
+            return Some(());
+        }
+        let x0 = cx.saturating_sub(rx);
+        let x1 = cx.saturating_add(rx).min(geo.world[0] - 1);
+        let y0 = cy.saturating_sub(ry);
+        let y1 = cy.saturating_add(ry).min(geo.world[1] - 1);
+        let width = usize::from(x1 - x0) + 1;
+        let height = usize::from(y1 - y0) + 1;
+        let len = width * height;
+        let mut visible = self.los_cache.take().map(|c| c.visible).unwrap_or_default();
+        visible.clear();
+        visible.resize(len, false);
+        if !blind {
+            if see_thru {
+                visible.fill(true);
+            } else {
+                let mut solid = vec![false; len];
+                for dy in 0..height {
+                    let y = y0 + dy as u16;
+                    let row_off = dy * width;
+                    for dx in 0..width {
+                        let x = x0 + dx as u16;
+                        solid[row_off + dx] = grid
+                            .at(x, y)
+                            .and_then(|id| self.apps.get(&id))
+                            .is_none_or(|a| a.opaque);
+                    }
+                }
+                for e in self.entities.values() {
+                    if let Some([x, y]) = e.on_map_pos(z, geo.world) {
+                        if x >= x0 && x <= x1 && y >= y0 && y <= y1 && self.is_app_opaque(e.app) {
+                            solid[usize::from(y - y0) * width + usize::from(x - x0)] = true;
+                        }
+                    }
+                }
+                let is_solid = |x: u16, y: u16| -> bool {
+                    solid[usize::from(y - y0) * width + usize::from(x - x0)]
+                };
+                for dy in 0..height {
+                    let y = y0 + dy as u16;
+                    let row_off = dy * width;
+                    for dx in 0..width {
+                        let x = x0 + dx as u16;
+                        if clear_ray(center, [x, y], is_solid) {
+                            visible[row_off + dx] = true;
+                        }
+                    }
+                }
+            }
+        }
+        self.los_cache = Some(LosCache {
+            key,
+            x0,
+            y0,
+            width,
+            height,
+            visible,
+        });
+        Some(())
+    }
+
     fn snapshot<'a>(
         &self,
+        los: &LosCache,
         layers: &mut LayerView<'_, impl FnMut(u32) -> Option<&'a str>>,
     ) -> Option<Snapshot> {
         let geo = self.geometry?;
@@ -1240,35 +1659,19 @@ impl MapView {
         let [cx, cy] = center;
         let [rx, ry] = geo.radius;
         let z = grid.origin[2];
-        let mut snap = Snapshot::empty(center, geo.radius);
+        let mut snap = Snapshot::empty(center, self.eye_pixel(), geo.radius);
         snap.visual_picks = visual::Picks::after(self.last.as_ref().map(|prev| &prev.visual_picks));
         let blind = self.sight & BLIND != 0;
         if blind && self.sight & (SEE_TURFS | SEE_OBJS | SEE_MOBS | SEE_SELF) == 0 {
             return Some(snap);
         }
-        let mut blocked = BTreeSet::new();
-        for e in self.entities.values().filter(|e| e.loc == Some(0xffff)) {
-            if let Some([x, y, ez]) = e.pos {
-                if ez == z
-                    && e.app
-                        .and_then(|a| self.apps.get(&a))
-                        .is_none_or(|a| a.opaque)
-                {
-                    blocked.insert((x, y));
-                }
-            }
-        }
-
-        let mut visible = BTreeSet::new();
-        let solid = |x, y| {
-            grid.at(x, y)
-                .and_then(|id| self.apps.get(&id))
-                .is_none_or(|a| a.opaque)
-                || blocked.contains(&(x, y))
-        };
-        for y in cy.saturating_sub(ry)..=cy.saturating_add(ry).min(geo.world[1] - 1) {
-            for x in cx.saturating_sub(rx)..=cx.saturating_add(rx).min(geo.world[0] - 1) {
-                let in_sight = !blind && (self.sight & SEE_THRU != 0 || clear_ray(center, [x, y], &solid));
+        let x0 = cx.saturating_sub(rx);
+        let x1 = cx.saturating_add(rx).min(geo.world[0] - 1);
+        let y0 = cy.saturating_sub(ry);
+        let y1 = cy.saturating_add(ry).min(geo.world[1] - 1);
+        for y in y0..=y1 {
+            for x in x0..=x1 {
+                let in_sight = los.is_visible(x, y);
                 if !in_sight && self.sight & SEE_TURFS == 0 {
                     continue;
                 }
@@ -1276,9 +1679,6 @@ impl MapView {
                 else {
                     continue;
                 };
-                if in_sight {
-                    visible.insert((x, y));
-                }
                 if !a.visible_to(self.see_invisible) {
                     continue;
                 }
@@ -1305,46 +1705,87 @@ impl MapView {
                         sprite["m"] = 0.into();
                         let id = browser_id(7, z, reference);
                         let host = browser_id(3, z, reference);
-                        snap.rows.insert(id, json!([id, x + 1, y + 1, 0, "", sprite, 0, host]));
+                        snap.insert_row(id, json!([id, x + 1, y + 1, 0, "", sprite, 0, host]));
                     }
                 }
             }
         }
+        // Collect visible on-map entities and order same-tile piles bottom-to-top
+        // using the Section 2 `next` linked-list pointer.
+        let mut visible_entities: Vec<(u8, u16, u16, u32)> = Vec::new();
         for (&(kind, reference), e) in &self.entities {
-            let Some([x, y, ez]) = e.pos else {
+            let Some([x, y]) = e.on_map_pos(z, geo.world) else {
                 continue;
             };
-            let see_kind = if kind == 2 { SEE_MOBS } else { SEE_OBJS };
-            let see_self = kind == 2 && self.controlled_mob == Some(reference) && (self.sight & SEE_SELF != 0);
-            let in_view = x.abs_diff(cx) <= rx && y.abs_diff(cy) <= ry && grid.at(x, y).is_some();
-            if ez != z || e.loc != Some(0xffff)
-                || (!visible.contains(&(x, y)) && !(in_view && ((self.sight & see_kind != 0) || see_self)))
-            {
+            if x < x0 || x > x1 || y < y0 || y > y1 {
                 continue;
             }
-            if let Some((app_id, a)) = e.app.and_then(|id| self.apps.get_key_value(&id)) {
+            let Some(turf_app_id) = grid.at(x, y) else {
+                continue;
+            };
+            let tile_in_sight = los.is_visible(x, y) && self.apps.contains_key(&turf_app_id);
+            let see_kind = if kind == 2 { SEE_MOBS } else { SEE_OBJS };
+            let see_self = kind == 2
+                && self.controlled_mob == Some(reference)
+                && (self.sight & SEE_SELF != 0);
+            if !tile_in_sight && !((self.sight & see_kind != 0) || see_self) {
+                continue;
+            }
+            if let Some(a) = e.app.and_then(|id| self.apps.get(&id)) {
                 if !a.visible_to(self.see_invisible) {
                     continue;
                 }
-                let mut sprite = layers.render(*app_id, a, e.dir.unwrap_or(a.dir));
-                e.place_sprite(a, &mut sprite);
-                e.append_particles(&mut sprite, &mut layers.icon);
-                let placement = visual::Placement { host: browser_id(kind, e.serial, reference), location: Some([x + 1, y + 1]) };
-                self.append_visual(layers, &e.visual, &mut sprite, &mut vec![visual::Member::Entity(kind, reference)], placement, &mut snap.visual_picks);
-                self.append_animation((kind + 1, reference), e.step, &mut sprite, layers);
-                snap.push(
-                    kind,
-                    e.serial,
-                    reference,
-                    x,
-                    y,
-                    a,
-                    sprite,
-                );
+                visible_entities.push((kind, x, y, reference));
             }
         }
-        self.append_images(&mut snap, geo.world, z, layers);
+        visible_entities.sort_unstable_by_key(|&(kind, x, y, reference)| (kind, y, x, reference));
+        for pile in visible_entities.chunk_by(|a, b| (a.0, a.1, a.2) == (b.0, b.1, b.2)) {
+            let (kind, x, y, _) = pile[0];
+            if pile.len() == 1 {
+                let reference = pile[0].3;
+                self.push_entity_row(kind, reference, x, y, layers, &mut snap);
+            } else {
+                for reference in order_pile(kind, [x, y, z], pile, &self.entities) {
+                    self.push_entity_row(kind, reference, x, y, layers, &mut snap);
+                }
+            }
+        }
+        self.append_images(&mut snap, grid, geo.world, z, layers);
         Some(snap)
+    }
+
+    fn push_entity_row<'a>(
+        &self,
+        kind: u8,
+        reference: u32,
+        x: u16,
+        y: u16,
+        layers: &mut LayerView<'_, impl FnMut(u32) -> Option<&'a str>>,
+        snap: &mut Snapshot,
+    ) {
+        let Some(e) = self.entities.get(&(kind, reference)) else {
+            return;
+        };
+        let Some((app_id, a)) = e.app.and_then(|id| self.apps.get_key_value(&id)) else {
+            return;
+        };
+        let mut sprite = layers.render(*app_id, a, e.dir.unwrap_or(a.dir));
+        e.place_sprite(a, &mut sprite);
+        e.append_particles(&mut sprite, &mut layers.icon);
+        let placement = visual::Placement {
+            host: browser_id(kind, e.serial, reference),
+            location: Some([x + 1, y + 1]),
+        };
+        self.append_visual(
+            layers,
+            &e.visual,
+            &mut sprite,
+            &mut vec![visual::Member::Entity(kind, reference)],
+            placement,
+            &mut snap.visual_picks,
+        );
+        self.append_animation((kind + 1, reference), e.step, &mut sprite, layers);
+        snap.push(kind, e.serial, reference, x, y, a, sprite);
     }
 
     pub(super) fn publish<'a>(
@@ -1352,20 +1793,29 @@ impl MapView {
         allow_deltas: bool,
         icon: impl FnMut(u32) -> Option<&'a str>,
     ) -> Option<Value> {
+        let dirty_apps = std::mem::take(&mut self.dirty_apps);
         if !std::mem::take(&mut self.dirty) {
-            return None;
+            if dirty_apps.is_empty() || !self.uses_any_app(&dirty_apps) {
+                return None;
+            }
         }
         let full = !allow_deltas || self.last.is_none();
+        let has_los = self.ensure_los().is_some();
         let mut layers = LayerView {
             palette: &self.apps,
             icon,
-            watched: BTreeSet::new(),
+            watched: HashSet::new(),
             omissions: BTreeSet::new(),
             remaining: MAX_LAYERS_PER_VIEW,
             bytes: MAX_LAYER_BYTES,
             see_invisible: self.see_invisible,
         };
-        let map = self.snapshot(&mut layers);
+        let map = if has_los {
+            let los = self.los_cache.as_ref().unwrap();
+            self.snapshot(los, &mut layers)
+        } else {
+            None
+        };
         let has_map = map.is_some();
         let mut snap = map.or_else(|| {
             let prev = self.last.as_ref();
@@ -1374,7 +1824,7 @@ impl MapView {
                 .geometry
                 .map(|g| g.radius)
                 .or_else(|| prev.map(|s| s.radius))?;
-            let mut snap = Snapshot::empty(center, radius);
+            let mut snap = Snapshot::empty(center, self.eye_pixel(), radius);
             snap.visual_picks = visual::Picks::after(prev.map(|prev| &prev.visual_picks));
             Some(snap)
         })?;
@@ -1390,31 +1840,68 @@ impl MapView {
                 eprintln!("[bridge] {issue}: some layers omitted");
             }
         }
-        if self.last.as_ref() == Some(&snap) {
-            return None;
+        // Single-pass diff against `self.last`: avoids double deep PartialEq on every tick.
+        let prev = self.last.as_ref();
+        let header_changed = prev.is_none_or(|p| {
+            p.camera != snap.camera
+                || p.eye_pixel != snap.eye_pixel
+                || p.mob_id != snap.mob_id
+                || p.radius != snap.radius
+                || p.tick_ms != snap.tick_ms
+        });
+        let order_changed = prev.is_none_or(|p| {
+            p.row_order != snap.row_order || p.screen_order != snap.screen_order
+        });
+        let mut rows_changed = prev.is_none();
+        let mut changed_rows: Vec<&Value> = Vec::new();
+        if let Some(p) = prev {
+            for id in &snap.row_order {
+                let row = &snap.rows[id];
+                if p.rows.get(id) != Some(row) {
+                    rows_changed = true;
+                    if !full {
+                        changed_rows.push(row);
+                    }
+                }
+            }
         }
-        let rows: Vec<_> = snap
-            .rows
-            .iter()
-            .filter(|(id, row)| {
-                full || self.last.as_ref().and_then(|s| s.rows.get(id)) != Some(*row)
-            })
-            .map(|(_, row)| row)
-            .collect();
-        let screen: Vec<_> = snap
-            .screen_order
-            .iter()
-            .filter_map(|id| {
-                let row = snap.screen.get(id)?;
-                (full || self.last.as_ref().and_then(|s| s.screen.get(id)) != Some(row))
-                    .then_some(row)
-            })
-            .collect();
+        let mut screen_changed = prev.is_none();
+        let mut changed_screen: Vec<&Value> = Vec::new();
+        if let Some(p) = prev {
+            for id in &snap.screen_order {
+                let row = &snap.screen[id];
+                if p.screen.get(id) != Some(row) {
+                    screen_changed = true;
+                    if !full {
+                        changed_screen.push(row);
+                    }
+                }
+            }
+        }
+        if !header_changed && !order_changed && !rows_changed && !screen_changed {
+            if prev.is_some_and(|p| p.targets == snap.targets && p.visual_picks == snap.visual_picks)
+            {
+                return None;
+            }
+        }
+        let rows: Vec<&Value> = if full {
+            snap.row_order.iter().map(|id| &snap.rows[id]).collect()
+        } else {
+            changed_rows
+        };
+        let screen: Vec<&Value> = if full {
+            snap.screen_order.iter().map(|id| &snap.screen[id]).collect()
+        } else {
+            changed_screen
+        };
         let mut msg = json!({
             "t":if full { "view" } else { "view_delta" },
             "cx":u32::from(snap.camera[0])+1,"cy":u32::from(snap.camera[1])+1,
             "rx":snap.radius[0],"ry":snap.radius[1],"atoms":rows,"screen":screen
         });
+        if snap.eye_pixel != [0, 0] {
+            msg["eyePixel"] = json!(snap.eye_pixel);
+        }
         if let Some(tick_ms) = snap.tick_ms {
             msg["tl"] = (f64::from(tick_ms) / 100.0).into();
         }
@@ -1428,7 +1915,7 @@ impl MapView {
             msg["pipeline"] = true.into();
         }
         if !full {
-            msg["atom_order"] = json!(snap.rows.keys().collect::<Vec<_>>());
+            msg["atom_order"] = json!(snap.row_order);
             msg["screen_order"] = json!(snap.screen_order);
         }
         self.last = Some(snap);
@@ -1436,18 +1923,110 @@ impl MapView {
     }
 }
 
+/// Order entities on the same tile bottom-to-top following BYOND's Section 2 `next`
+/// linked-list pointer (`0xffff` = top of pile), hopping over invisible members
+/// and breaking any corrupted cycles deterministically.
+fn order_pile(
+    kind: u8,
+    tile: [u16; 3],
+    pile: &[(u8, u16, u16, u32)],
+    entities: &BTreeMap<(u8, u32), Entity>,
+) -> Vec<u32> {
+    let n = pile.len();
+    let index_of: HashMap<u32, usize> = pile
+        .iter()
+        .enumerate()
+        .map(|(idx, &(_, _, _, r))| (r, idx))
+        .collect();
+    let mut succ = vec![None; n];
+    let mut in_deg = vec![0usize; n];
+    let max_hops = entities.len().min(4096);
+    for i in 0..n {
+        let start_ref = pile[i].3;
+        let mut cur = entities.get(&(kind, start_ref)).and_then(|e| e.loc);
+        let mut hops = 0;
+        let mut seen_invisible: Option<HashSet<u32>> = None;
+        while let Some(next_ref) = cur {
+            if next_ref == 0xffff || next_ref == start_ref || hops >= max_hops {
+                break;
+            }
+            if let Some(&j) = index_of.get(&next_ref) {
+                succ[i] = Some(j);
+                in_deg[j] += 1;
+                break;
+            }
+            let Some(next_ent) = entities.get(&(kind, next_ref)) else {
+                break;
+            };
+            if next_ent.pos != Some(tile) {
+                break;
+            }
+            if !seen_invisible.get_or_insert_with(HashSet::new).insert(next_ref) {
+                break;
+            }
+            cur = next_ent.loc;
+            hops += 1;
+        }
+    }
+    let mut ordered = Vec::with_capacity(n);
+    let mut emitted = vec![false; n];
+    let mut ready: VecDeque<usize> = (0..n).filter(|&i| in_deg[i] == 0).collect();
+    loop {
+        while let Some(u) = ready.pop_front() {
+            if emitted[u] {
+                continue;
+            }
+            emitted[u] = true;
+            ordered.push(pile[u].3);
+            if let Some(v) = succ[u] {
+                if !emitted[v] {
+                    in_deg[v] -= 1;
+                    if in_deg[v] == 0 {
+                        ready.push_front(v);
+                    }
+                }
+            }
+        }
+        if ordered.len() == n {
+            break;
+        }
+        let Some(u) = (0..n).find(|&i| !emitted[i]) else {
+            break;
+        };
+        emitted[u] = true;
+        ordered.push(pile[u].3);
+        if let Some(v) = succ[u] {
+            if !emitted[v] {
+                in_deg[v] -= 1;
+                if in_deg[v] == 0 {
+                    ready.push_front(v);
+                }
+            }
+        }
+    }
+    ordered
+}
+
 impl Snapshot {
-    fn empty(camera: [u16; 2], radius: [u16; 2]) -> Self {
+    fn empty(camera: [u16; 2], eye_pixel: [i32; 2], radius: [u16; 2]) -> Self {
         Self {
             camera,
+            eye_pixel,
             mob_id: None,
             radius,
             tick_ms: None,
-            rows: BTreeMap::new(),
-            screen: BTreeMap::new(),
+            rows: HashMap::new(),
+            row_order: Vec::new(),
+            screen: HashMap::new(),
             screen_order: Vec::new(),
-            targets: BTreeMap::new(),
+            targets: HashMap::new(),
             visual_picks: visual::Picks::default(),
+        }
+    }
+
+    fn insert_row(&mut self, id: u64, row: Value) {
+        if self.rows.insert(id, row).is_none() {
+            self.row_order.push(id);
         }
     }
 
@@ -1473,7 +2052,7 @@ impl Snapshot {
         }
         let id = browser_id(kind, serial, reference);
         let rank = if kind == 3 { 0 } else { kind };
-        self.rows.insert(
+        self.insert_row(
             id,
             Value::Array(vec![
                 id.into(),
@@ -2253,6 +2832,288 @@ pub(super) mod tests {
         assert!(session.icon_path(0).is_none());
         assert!(session.icon_path(1).is_some_and(|p| p.ends_with(".dmi")));
         assert!(session.sound_path(1).is_none());
+    }
+
+    fn build_appearance(
+        id: u32,
+        name: &str,
+        desc: &str,
+        state: &str,
+        maptext: &str,
+        flags: u8,
+        fixed0: u8,
+        cursors: &[(u8, Option<u32>)],
+    ) -> Vec<u8> {
+        let mut b = Vec::new();
+        b.extend_from_slice(&id.to_le_bytes());
+        b.extend_from_slice(name.as_bytes());
+        b.push(0);
+        b.extend_from_slice(desc.as_bytes());
+        b.push(0);
+        b.extend_from_slice(&0u32.to_le_bytes()); // icon slot 0
+        b.extend_from_slice(state.as_bytes());
+        b.push(0);
+        b.extend_from_slice(b"a\0"); // glyph
+        b.extend_from_slice(maptext.as_bytes());
+        b.push(0);
+        b.extend_from_slice(&32u16.to_le_bytes());
+        b.extend_from_slice(&32u16.to_le_bytes());
+        b.extend_from_slice(&0i16.to_le_bytes());
+        b.extend_from_slice(&0i16.to_le_bytes());
+        b.push(2); // dir
+        b.push(flags);
+        b.push(fixed0);
+        b.extend_from_slice(&0u16.to_le_bytes()); // fixed12
+        assert_eq!(cursors.len(), 3);
+        for &(shape, app_id) in cursors {
+            b.push(shape);
+            if shape == 2 {
+                b.extend_from_slice(&app_id.unwrap().to_le_bytes());
+            }
+        }
+        b.extend_from_slice(&[255, 255, 0, 0]);
+        b.extend_from_slice(&0u16.to_le_bytes()); // verbs
+        b.extend_from_slice(&0u16.to_le_bytes()); // overlays
+        b.extend_from_slice(&0u16.to_le_bytes()); // underlays
+        b.extend_from_slice(&3.0f32.to_le_bytes()); // layer
+        b.push(0); // screen_loc
+        b.push(0); // ext
+        b
+    }
+
+    #[test]
+    fn stacked_pile_next_chain_renders_all_items_bottom_to_top_and_breaks_cycles() {
+        let mut map = hello();
+        // Spawn a 5-item pile on tile (4,4) (0-based [3,3,0]) where wire IDs are NOT
+        // in bottom-to-top order: bottom=104 -> 101 -> 103 -> 100 -> 102 (top=0xffff).
+        let chain: &[(u32, u32)] = &[
+            (104, 101),
+            (101, 103),
+            (103, 100),
+            (100, 102),
+            (102, 0xffff),
+        ];
+        // Also add a nullspace object [0xffff, 0xffff, 0xffff] that must NOT render.
+        let mut frame = vec![1u8]; // header flags
+        frame.push(0); // section 0: removed
+        frame.push((chain.len() + 1) as u8); // section 1: pos
+        for &(id, _) in chain {
+            frame.extend_from_slice(&id.to_le_bytes());
+            frame.extend_from_slice(&1u16.to_le_bytes());
+            frame.extend_from_slice(&3u16.to_le_bytes());
+            frame.extend_from_slice(&3u16.to_le_bytes());
+            frame.extend_from_slice(&0u16.to_le_bytes());
+        }
+        frame.extend_from_slice(&999u32.to_le_bytes());
+        frame.extend_from_slice(&1u16.to_le_bytes());
+        frame.extend_from_slice(&[0xff; 6]);
+
+        frame.push((chain.len() + 1) as u8); // section 2: next pointer
+        for &(id, next) in chain {
+            frame.extend_from_slice(&id.to_le_bytes());
+            frame.extend_from_slice(&1u16.to_le_bytes());
+            frame.extend_from_slice(&next.to_le_bytes());
+        }
+        frame.extend_from_slice(&999u32.to_le_bytes());
+        frame.extend_from_slice(&1u16.to_le_bytes());
+        frame.extend_from_slice(&0xffffu32.to_le_bytes());
+
+        frame.push(0); // section 3: dir
+        frame.push((chain.len() + 1) as u8); // section 4: appearance
+        for &(id, _) in chain {
+            frame.extend_from_slice(&id.to_le_bytes());
+            frame.extend_from_slice(&1u16.to_le_bytes());
+            frame.extend_from_slice(&8u32.to_le_bytes()); // TOY
+        }
+        frame.extend_from_slice(&999u32.to_le_bytes());
+        frame.extend_from_slice(&1u16.to_le_bytes());
+        frame.extend_from_slice(&8u32.to_le_bytes());
+        frame.extend_from_slice(&[0, 0, 0, 0, 0, 0]); // sections 5..9 + more=0
+        map.apply(8, &frame).unwrap();
+
+        let view = map.publish(false, icon).unwrap();
+        let atoms = view["atoms"].as_array().unwrap();
+        let pile_ids: Vec<u32> = atoms
+            .iter()
+            .filter(|r| r[1] == 4 && r[2] == 4 && r[3] == 1)
+            .map(|r| r[0].as_u64().unwrap() as u32)
+            .collect();
+        assert_eq!(pile_ids, vec![104, 101, 103, 100, 102]);
+        assert!(!atoms.iter().any(|r| r[0].as_u64().unwrap() as u32 == 999));
+
+        // Corrupt the pile into a cycle (102 -> 104) and confirm graceful termination with all 5 items.
+        let mut cyc = vec![1, 0, 0, 1];
+        cyc.extend_from_slice(&102u32.to_le_bytes());
+        cyc.extend_from_slice(&1u16.to_le_bytes());
+        cyc.extend_from_slice(&104u32.to_le_bytes());
+        cyc.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0]);
+        map.apply(8, &cyc).unwrap();
+        let view = map.publish(false, icon).unwrap();
+        let cyc_ids: Vec<u32> = view["atoms"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|r| r[1] == 4 && r[2] == 4 && r[3] == 1)
+            .map(|r| r[0].as_u64().unwrap() as u32)
+            .collect();
+        assert_eq!(cyc_ids.len(), 5);
+
+        // Opaque entity buried under another entity (loc != 0xffff) must still block LOS!
+        let mut map2 = MapView::default();
+        for app in [FLOOR, WALL, TOY] {
+            map2.apply(38, &hex(app)).unwrap();
+        }
+        map2.geometry = Some(Geometry { world: [5, 1], buffer: [5, 1], radius: [4, 0] });
+        map2.grid = Some(Grid {
+            origin: [0, 0, 0], width: 5, cells: vec![2, 2, 2, 2, 2],
+            areas: vec![None; 5], pending_areas: Vec::new(),
+        });
+        map2.camera = Some([0, 0]);
+        // Entity 10 is opaque (WALL=0) at (1,0) buried beneath entity 11 (TOY=8, non-opaque).
+        map2.entities.insert((1, 10), Entity {
+            serial: 1, pos: Some([1, 0, 0]), loc: Some(11), app: Some(0), ..Default::default()
+        });
+        map2.entities.insert((1, 11), Entity {
+            serial: 1, pos: Some([1, 0, 0]), loc: Some(0xffff), app: Some(8), ..Default::default()
+        });
+        map2.resources_changed();
+        let view2 = map2.publish(false, icon).unwrap();
+        // Turfs at x=3,4,5 (1-based) are occluded behind opaque buried entity at x=2!
+        let visible_xs: Vec<u64> = view2["atoms"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|r| r[3] == 0)
+            .map(|r| r[1].as_u64().unwrap())
+            .collect();
+        assert_eq!(visible_xs, vec![1, 2]);
+    }
+
+    #[test]
+    fn type38_parses_three_cursor_slots_true_mouse_opacity_and_long_strings() {
+        let mut map = MapView::default();
+        // All cursor shapes: MOUSE_HAND_POINTER (7), MOUSE_CROSSHAIRS_POINTER (6),
+        // MOUSE_DRAG_POINTER (3), MOUSE_DROP_POINTER (4), MOUSE_ICON_POINTER (2) with 4-byte ID,
+        // and MOUSE_INACTIVE_POINTER (0) in slot 2 without corrupting mouse_opacity!
+        let cases: &[(u32, u8, u8, [(u8, Option<u32>); 3])] = &[
+            (100, 0x00, 1, [(7, None), (0, None), (1, None)]),           // hand pointer
+            (101, 0x00, 1, [(6, None), (3, None), (4, None)]),           // crosshairs + drag + drop
+            (102, 0x00, 1, [(0, None), (2, Some(777)), (0, None)]),      // [0, 2, 0] + mouse_opacity=1!
+            (103, 0x10, 2, [(2, Some(888)), (2, Some(889)), (2, Some(890))]), // 3 icon pointers + opacity=2
+            (104, 0x30, 0, [(5, None), (1, None), (1, None)]),           // arrow + mouse_opacity=0
+        ];
+        for &(id, fixed0, expected_mouse, cursors) in cases {
+            let body = build_appearance(id, "crate", "", "crate", "", 4, fixed0, &cursors);
+            map.apply(38, &body).unwrap();
+            let app = &map.apps[&id];
+            assert_eq!(app.mouse, expected_mouse, "case {id}");
+            assert_eq!(app.cursor_apps, cursors.map(|(_, cid)| cid), "case {id}");
+        }
+
+        // Long description & maptext (> 4096 bytes, e.g., Chinese paper / flavor text) must succeed.
+        let long_desc = "纸张内容测试".repeat(1000); // 18,000 UTF-8 bytes
+        let long_maptext = "地图文本".repeat(600); // 7,200 UTF-8 bytes
+        assert!(long_desc.len() > 4096 && long_maptext.len() > 4096);
+        let body = build_appearance(105, "paper", &long_desc, "paper", &long_maptext, 4, 0, &[(0, None), (0, None), (1, None)]);
+        map.apply(38, &body).unwrap();
+        assert_eq!(map.apps[&105].maptext, long_maptext);
+    }
+
+    #[test]
+    fn accepts_even_viewports_type7_more_flag_harmless_opcodes_and_eye_pixel() {
+        let mut map = hello();
+        // Even viewport 16x16 and 20x16 in Type 62 (Geometry).
+        for (vw, vh, rx, ry) in [(16u16, 16u16, 8u16, 8u16), (20, 16, 10, 8)] {
+            let mut geo = Vec::new();
+            for v in [64u16, 64, vw + 4, vh + 4, vw + 2, vh + 2, vw, vh, 2, 2, 2, 2] {
+                geo.extend_from_slice(&v.to_le_bytes());
+            }
+            map.apply(62, &geo).unwrap();
+            assert_eq!(map.geometry.unwrap().radius, [rx, ry]);
+        }
+
+        // Restore hello world, test harmless opcodes, Type-7 more=1, and client.pixel_x/y.
+        let mut map = hello();
+        for opcode in [10u16, 18, 36, 50, 66] {
+            map.apply(opcode, &[0xde, 0xad, 0xbe, 0xef]).unwrap();
+        }
+        let initial = map.publish(true, icon).unwrap();
+        assert!(initial.get("eyePixel").is_none());
+
+        // Type-7 with extra & 0x30 (eye pixel x=12, y=-8, w=4, z=2 -> eyePixel=[16, -6]) and trailing more=1!
+        let mut mob_frame = vec![0x81, 0x30];
+        for v in [12i16, -8, 12, -8, 4, 2] {
+            mob_frame.extend_from_slice(&v.to_le_bytes());
+        }
+        mob_frame.extend_from_slice(&[0; 10]); // 10 empty sections
+        mob_frame.push(1); // more == 1 on Type-7 mob frame!
+        map.apply(7, &mob_frame).unwrap();
+        let delta = map.publish(true, icon).unwrap();
+        assert_eq!(delta["eyePixel"], json!([16, -6]));
+
+        // Reset client.pixel_x/y/w/z back to 0 -> omits eyePixel cleanly.
+        let mut reset_frame = vec![0x81, 0x30];
+        for v in [0i16; 6] {
+            reset_frame.extend_from_slice(&v.to_le_bytes());
+        }
+        reset_frame.extend_from_slice(&[0; 10]);
+        reset_frame.push(0);
+        map.apply(7, &reset_frame).unwrap();
+        let delta2 = map.publish(true, icon).unwrap();
+        assert!(delta2.get("eyePixel").is_none());
+    }
+
+    #[test]
+    fn appearance_and_entity_caches_evict_unreferenced_entries_before_failing() {
+        let mut map = hello();
+        let live_turf_app = map.grid.as_ref().unwrap().cells[0];
+        let live_entity_app = map.entities.values().next().unwrap().app.unwrap();
+        let base_count = map.apps.len();
+        // Insert unreferenced dummy appearances.
+        let sample = build_appearance(900_000, "stale", "", "stale", "", 4, 0, &[(0, None), (0, None), (1, None)]);
+        for id in 900_000..900_050 {
+            let mut r = Reader(&sample[4..]);
+            map.apps.insert(id, Appearance::read(&mut r, false).unwrap());
+        }
+        assert_eq!(map.apps.len(), base_count + 50);
+        map.sweep_apps();
+        // Stale unreferenced appearances are evicted while live turf/entity appearances survive!
+        assert!(!map.apps.contains_key(&900_000));
+        assert!(map.apps.contains_key(&live_turf_app));
+        assert!(map.apps.contains_key(&live_entity_app));
+
+        // Nullspace / off-z entities are pruned by prune_offmap_entities while on-map entities survive!
+        let on_map_count = map.entities.len();
+        for id in 50_000..50_020 {
+            map.entities.insert((1, id), Entity {
+                serial: 1,
+                pos: Some([0xffff, 0xffff, 0xffff]),
+                loc: Some(0xffff),
+                app: Some(live_entity_app),
+                ..Default::default()
+            });
+        }
+        assert_eq!(map.entities.len(), on_map_count + 20);
+        map.prune_offmap_entities();
+        assert_eq!(map.entities.len(), on_map_count);
+    }
+
+    #[test]
+    fn los_cache_hits_when_unchanged_and_recomputes_on_opacity_change() {
+        let mut map = hello();
+        let _ = map.publish(true, icon).unwrap();
+        let gen0 = map.opacity_gen;
+        assert!(map.los_cache.is_some());
+        // Non-opaque entity movement must NOT bump opacity_gen.
+        let update = hex("01000101000000040007000300000001010000000400ffff00000000000000000000");
+        map.apply(7, &update).unwrap();
+        assert_eq!(map.opacity_gen, gen0);
+        let _ = map.publish(true, icon).unwrap();
+        assert_eq!(map.los_cache.as_ref().unwrap().key.opacity_gen, gen0);
+
+        // Changing a turf via Type 241 MUST bump opacity_gen.
+        map.apply(241, &hex("0100350000000000000000000000")).unwrap();
+        assert_ne!(map.opacity_gen, gen0);
     }
 }
 
