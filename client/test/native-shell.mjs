@@ -3141,3 +3141,126 @@ test('fb-344/fb-348: secondary map glides track VIS_INHERIT_ID turfs, snap glide
   assert.equal(glidingAfterSwitch, false, 'switching camera rooms must clear all active glides immediately');
   assert.equal(glideState.glides.size, 0);
 });
+
+test('fb-357: Native Launcher mode applies slider native_settings_state once without re-rendering Launcher DOM', (t) => {
+  const { window, document } = createHarness(t);
+  document.body.dataset.nativeMode = 'launcher';
+  const sent = [];
+  const shell = new NativeShell({
+    doc: document,
+    autoConnect: false,
+    send: (m) => sent.push(m),
+  });
+  t.after(() => shell.dispose());
+
+  const makeSettingsMsg = (overrides = {}) => ({
+    t: 'native_settings_state',
+    themeMode: 'dark',
+    uiScale: 1.0,
+    locale: 'zh-Hans',
+    playerName: 'Spaceman',
+    preferBinaryView: true,
+    autoSaveReplayOnExit: false,
+    standaloneGameWindows: true,
+    developerMode: false,
+    render: {
+      preset: 'original',
+      resolutionScale: 1.0,
+      smoothCamera: true,
+      dragGhost: true,
+      antiAliasing: 'off',
+      smoothLighting: false,
+      bloom: 'off',
+      tonemap: 'off',
+      sharpening: 0,
+      hidpiMaptext: true,
+      atmosphere: false,
+      fogOfWar: true,
+      radianceCascades: true,
+      giIntensity: 0.7,
+      volumetricBeams: false,
+      dustDensity: 0.35,
+      vsync: true,
+      maxFps: 0,
+      mapScaling: 'fit',
+      displayRefreshHz: 144,
+      reducePlaneFilters: false,
+      gpuPreference: 'auto',
+      ...(overrides.render ?? {}),
+    },
+    audio: {
+      muted: false,
+      master: 0.85,
+      music: 0.7,
+      sfx: 0.9,
+      ambience: 0.65,
+      backgroundAudio: 'duck',
+      spatialAcoustics: true,
+      occlusionStrength: 1.0,
+      reverbAmount: 0.35,
+      ...(overrides.audio ?? {}),
+    },
+    directoryMirrors: [...(overrides.directoryMirrors ?? ['https://dmrun.org/api/v1/servers'])],
+    ssoProviders: [...(overrides.ssoProviders ?? [])],
+    backends: {
+      audio: 'Rodio',
+      webview: 'WebView2',
+      gpu: 'NVIDIA RTX 4070',
+      gpuBackend: 'Dx12',
+      gpuDeviceType: 'DiscreteGpu',
+    },
+    ...(overrides.top ?? {}),
+  });
+
+  // Seed initial state in Launcher mode and open SettingsOverlay.
+  shell.handleHostMessage(makeSettingsMsg());
+  shell.settingsOverlay.open('display');
+
+  const launcherRoot = document.querySelector('#launcher-root .dm-launcher-root');
+  const launcherBodyChild = launcherRoot?.querySelector('.dm-lbody')?.firstElementChild;
+  const resSlider = document.getElementById('dm-opt-res-scale');
+  assert.ok(launcherRoot && launcherBodyChild && resSlider, 'launcher DOM and settings slider must exist');
+
+  // Spy on SettingsOverlay.applySettingsState call count & LauncherApp.render() calls.
+  let overlayApplyCount = 0;
+  const origOverlayApply = shell.settingsOverlay.applySettingsState.bind(shell.settingsOverlay);
+  shell.settingsOverlay.applySettingsState = (msg) => {
+    overlayApplyCount++;
+    return origOverlayApply(msg);
+  };
+  let launcherRenderCount = 0;
+  const launcher = shell.launcher;
+  assert.ok(launcher, 'Native Launcher mode must initialize LauncherApp');
+  const origLauncherRender = launcher.render.bind(launcher);
+  launcher.render = (...args) => {
+    launcherRenderCount++;
+    return origLauncherRender(...args);
+  };
+
+  // Drag slider and receive Rust's native_settings_state echoes (with fresh cloned arrays/objects).
+  resSlider.dispatchEvent(new window.Event('pointerdown', { bubbles: true }));
+  resSlider.value = '1.25';
+  resSlider.dispatchEvent(new window.Event('input', { bubbles: true }));
+  resSlider.value = '1.5';
+  resSlider.dispatchEvent(new window.Event('input', { bubbles: true }));
+
+  shell.handleHostMessage(makeSettingsMsg({ render: { preset: 'custom', resolutionScale: 1.25 } }));
+  assert.equal(overlayApplyCount, 1, 'native_settings_state must invoke SettingsOverlay.applySettingsState exactly once');
+  assert.equal(launcherRenderCount, 0, 'slider native_settings_state must NOT re-render LauncherApp');
+  assert.equal(document.querySelector('#launcher-root .dm-launcher-root .dm-lbody')?.firstElementChild, launcherBodyChild, 'Launcher DOM must remain untouched');
+  assert.equal(document.getElementById('dm-opt-res-scale'), resSlider, 'slider node must remain identical');
+  assert.equal(resSlider.value, '1.5', 'stale echo must not rubber-band slider');
+
+  shell.handleHostMessage(makeSettingsMsg({ render: { preset: 'custom', resolutionScale: 1.5 } }));
+  assert.equal(overlayApplyCount, 2, 'second native_settings_state must also invoke applySettingsState exactly once');
+  assert.equal(launcherRenderCount, 0, 'second slider echo must still NOT re-render LauncherApp');
+  window.dispatchEvent(new window.Event('pointerup', { bubbles: true }));
+  assert.equal(document.getElementById('dm-opt-res-scale'), resSlider);
+  assert.equal(resSlider.value, '1.5');
+
+  // When a Launcher-owned field (e.g. themeMode or playerName) genuinely changes, LauncherApp DOES re-render.
+  shell.handleHostMessage(makeSettingsMsg({ top: { themeMode: 'light' }, render: { preset: 'custom', resolutionScale: 1.5 } }));
+  assert.equal(overlayApplyCount, 3);
+  assert.equal(launcherRenderCount, 1, 'changing a Launcher-owned field must re-render LauncherApp');
+  assert.equal(document.documentElement.dataset.theme, 'light');
+});

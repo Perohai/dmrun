@@ -26,6 +26,8 @@ import {
   normalizeUpdaterState,
   resolveEffectiveTheme,
   SettingsOverlay,
+  ssoProvidersEqual,
+  stringArraysEqual,
 } from './settings-overlay.js';
 import {
   type Locale,
@@ -1313,24 +1315,46 @@ export class LauncherApp {
   }
 
   applySettingsState(msg: Partial<NativeSettingsStateMsg>): void {
+    let launcherChanged = false;
     if (typeof msg.locale === 'string' && msg.locale.trim()) {
-      this.locale = normalizeLocale(msg.locale, this.locale);
-      this.doc.documentElement.lang = this.locale;
+      const nextLocale = normalizeLocale(msg.locale, this.locale);
+      if (nextLocale !== this.locale) {
+        this.locale = nextLocale;
+        this.doc.documentElement.lang = this.locale;
+        launcherChanged = true;
+      }
     }
     if (msg.themeMode === 'dark' || msg.themeMode === 'light' || msg.themeMode === 'system') {
-      this.themeMode = msg.themeMode;
-      applyThemeMode(this.doc, this.themeMode);
+      if (msg.themeMode !== this.themeMode) {
+        this.themeMode = msg.themeMode;
+        applyThemeMode(this.doc, this.themeMode);
+        launcherChanged = true;
+      }
     }
-    if (Array.isArray(msg.ssoProviders)) this.ssoProviders = msg.ssoProviders;
-    if (Array.isArray(msg.directoryMirrors) && msg.directoryMirrors.length > 0) {
+    if (Array.isArray(msg.ssoProviders) && !ssoProvidersEqual(this.ssoProviders, msg.ssoProviders)) {
+      this.ssoProviders = msg.ssoProviders;
+      launcherChanged = true;
+    }
+    if (
+      Array.isArray(msg.directoryMirrors) &&
+      msg.directoryMirrors.length > 0 &&
+      !stringArraysEqual(this.directoryMirrors, msg.directoryMirrors)
+    ) {
       this.directoryMirrors = msg.directoryMirrors;
+      launcherChanged = true;
     }
     if (typeof msg.playerName === 'string') {
-      this.playerName = msg.playerName.trim();
+      const nextName = msg.playerName.trim();
+      if (nextName !== this.playerName) {
+        this.playerName = nextName;
+        launcherChanged = true;
+      }
     }
     this.settingsOverlay?.applySettingsState(msg);
-    this.render();
-    this.syncEmbeddedStudioContext();
+    if (launcherChanged) {
+      this.render();
+      this.syncEmbeddedStudioContext();
+    }
   }
 
   applyLauncherState(next: LauncherStateSnapshot): void {

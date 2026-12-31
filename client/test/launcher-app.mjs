@@ -4722,3 +4722,287 @@ test('adaptive hero image fit switches tall/4:3/7:5 custom art to contain while 
   assert.equal(media.dataset.fit, 'contain');
   assert.equal(img.dataset.fit, 'contain');
 });
+
+test('fb-357: SettingsOverlay slider drag & keyboard adjustment preserve DOM node and avoid stale-echo rubber-banding', (t) => {
+  const { window, document } = setupDom(t);
+  const { Event } = window;
+  const patches = [];
+  const overlay = new SettingsOverlay({
+    doc: document,
+    mount: document.getElementById('settings'),
+    isNative: true,
+    locale: 'zh-Hans',
+    callbacks: {
+      onUpdateSettings: (p) => patches.push(p),
+      onSetTelemetryStream: () => {},
+      onSaveSsoProviders: () => {},
+      onSaveDirectoryMirrors: () => {},
+    },
+  });
+  t.after(() => overlay.dispose());
+
+  const makeFullHostState = (overrides = {}) => ({
+    t: 'native_settings_state',
+    themeMode: 'dark',
+    uiScale: 1.0,
+    locale: 'zh-Hans',
+    playerName: 'Spaceman',
+    preferBinaryView: true,
+    autoSaveReplayOnExit: false,
+    standaloneGameWindows: true,
+    developerMode: false,
+    render: {
+      preset: 'ultra',
+      resolutionScale: 1.0,
+      smoothCamera: true,
+      dragGhost: true,
+      antiAliasing: 'smaa',
+      smoothLighting: true,
+      bloom: 'medium',
+      tonemap: 'aces',
+      sharpening: 0.25,
+      hidpiMaptext: true,
+      atmosphere: false,
+      fogOfWar: true,
+      radianceCascades: true,
+      giIntensity: 0.7,
+      volumetricBeams: true,
+      dustDensity: 0.35,
+      vsync: true,
+      maxFps: 0,
+      mapScaling: 'fit',
+      displayRefreshHz: 144,
+      reducePlaneFilters: false,
+      gpuPreference: 'auto',
+      ...(overrides.render ?? {}),
+    },
+    audio: {
+      muted: false,
+      master: 0.85,
+      music: 0.7,
+      sfx: 0.9,
+      ambience: 0.65,
+      backgroundAudio: 'duck',
+      spatialAcoustics: true,
+      occlusionStrength: 1.0,
+      reverbAmount: 0.35,
+      ...(overrides.audio ?? {}),
+    },
+    directoryMirrors: [...(overrides.directoryMirrors ?? ['https://dmrun.org/api/v1/servers'])],
+    ssoProviders: [...(overrides.ssoProviders ?? [])],
+    backends: {
+      audio: 'Rodio',
+      webview: 'WebView2',
+      gpu: 'RTX 4070',
+      gpuBackend: 'Vulkan',
+      gpuDeviceType: 'DiscreteGpu',
+      ...(overrides.backends ?? {}),
+    },
+    ...(overrides.top ?? {}),
+  });
+
+  overlay.applySettingsState(makeFullHostState());
+  overlay.open('display');
+
+  // 1) Pointer drag with interleaved + out-of-order echoes + f32 precision drift + final host clamp sync.
+  const giSlider = document.getElementById('dm-opt-gi-intensity');
+  const giOut = giSlider.nextElementSibling;
+  assert.ok(giSlider && giOut);
+
+  giSlider.dispatchEvent(new Event('pointerdown', { bubbles: true }));
+  giSlider.value = '0.9';
+  giSlider.dispatchEvent(new Event('input', { bubbles: true }));
+  giSlider.value = '1.15';
+  giSlider.dispatchEvent(new Event('input', { bubbles: true }));
+  giSlider.value = '1.4';
+  giSlider.dispatchEvent(new Event('input', { bubbles: true }));
+
+  // Out-of-order echo: 1.15 (with Rust f32 precision noise) arrives BEFORE 0.9 while thumb is at 1.4!
+  overlay.applySettingsState(makeFullHostState({ render: { preset: 'custom', giIntensity: 1.1500000953674316 } }));
+  assert.equal(document.getElementById('dm-opt-gi-intensity'), giSlider, 'slider DOM node must not be replaced during drag');
+  assert.equal(giSlider.value, '1.4', 'stale intermediate echo must not rubber-band thumb');
+  assert.equal(giOut.textContent, '140%');
+  assert.equal(overlay.getState().render.giIntensity, 1.4);
+
+  // Delayed out-of-order echo 0.9 arrives next — must ALSO not rubber-band!
+  overlay.applySettingsState(makeFullHostState({ render: { preset: 'custom', giIntensity: 0.8999999761581421 } }));
+  assert.equal(document.getElementById('dm-opt-gi-intensity'), giSlider);
+  assert.equal(giSlider.value, '1.4', 'out-of-order older echo must not rubber-band thumb');
+  assert.equal(giOut.textContent, '140%');
+  assert.equal(overlay.getState().render.giIntensity, 1.4);
+
+  // Host clamps final 1.4 -> 1.25 while pointer is STILL held down:
+  // thumb stays steady during drag, then snaps to authoritative 1.25 on pointerup.
+  overlay.applySettingsState(makeFullHostState({ render: { preset: 'custom', giIntensity: 1.25 } }));
+  assert.equal(document.getElementById('dm-opt-gi-intensity'), giSlider);
+  assert.equal(giSlider.value, '1.4', 'actively dragged thumb must not jump before pointerup');
+  assert.equal(giOut.textContent, '140%');
+
+  window.dispatchEvent(new Event('pointerup', { bubbles: true }));
+  assert.equal(document.getElementById('dm-opt-gi-intensity'), giSlider, 'pointerup re-sync must happen in place');
+  assert.equal(giSlider.value, '1.25', 'pointerup must sync clamped authoritative host value');
+  assert.equal(giOut.textContent, '125%');
+  assert.equal(overlay.getState().render.giIntensity, 1.25);
+
+  // Also test normal pointer drag completion on resolution scale slider (matching final f32 echo).
+  const resSlider = document.getElementById('dm-opt-res-scale');
+  const resOut = resSlider.nextElementSibling;
+  resSlider.dispatchEvent(new Event('pointerdown', { bubbles: true }));
+  resSlider.value = '1.25';
+  resSlider.dispatchEvent(new Event('input', { bubbles: true }));
+  resSlider.value = '1.5';
+  resSlider.dispatchEvent(new Event('input', { bubbles: true }));
+  overlay.applySettingsState(makeFullHostState({ render: { preset: 'custom', giIntensity: 1.25, resolutionScale: 1.25 } }));
+  assert.equal(document.getElementById('dm-opt-res-scale'), resSlider);
+  assert.equal(resSlider.value, '1.5');
+  assert.equal(resOut.textContent, '150%');
+  overlay.applySettingsState(makeFullHostState({ render: { preset: 'custom', giIntensity: 1.25, resolutionScale: 1.50000001 } }));
+  window.dispatchEvent(new Event('pointerup', { bubbles: true }));
+  assert.equal(document.getElementById('dm-opt-res-scale'), resSlider);
+  assert.equal(resSlider.value, '1.5');
+  assert.equal(resOut.textContent, '150%');
+
+  // 2) Keyboard arrow-key slider adjustment (NO pointerdown): keeps node, focus, and prevents stale-echo rubber-banding.
+  overlay.open('audio');
+  const masterSlider = document.getElementById('dm-opt-vol-master');
+  const masterOut = masterSlider.nextElementSibling;
+  masterSlider.focus();
+  assert.equal(document.activeElement, masterSlider);
+
+  masterSlider.value = '0.86';
+  masterSlider.dispatchEvent(new Event('input', { bubbles: true }));
+  masterSlider.value = '0.87';
+  masterSlider.dispatchEvent(new Event('input', { bubbles: true }));
+  masterSlider.value = '0.88';
+  masterSlider.dispatchEvent(new Event('input', { bubbles: true }));
+
+  overlay.applySettingsState(makeFullHostState({ audio: { master: 0.8600000143051147 } }));
+  assert.equal(document.getElementById('dm-opt-vol-master'), masterSlider, 'keyboard slider node must survive echo');
+  assert.equal(document.activeElement, masterSlider, 'keyboard slider must retain focus across echo');
+  assert.equal(masterSlider.value, '0.88', 'stale keyboard echo must not rubber-band');
+  assert.equal(masterOut.textContent, '88%');
+
+  overlay.applySettingsState(makeFullHostState({ audio: { master: 0.87 } }));
+  assert.equal(masterSlider.value, '0.88');
+  overlay.applySettingsState(makeFullHostState({ audio: { master: 0.88 } }));
+  assert.equal(document.getElementById('dm-opt-vol-master'), masterSlider);
+  assert.equal(document.activeElement, masterSlider);
+  assert.equal(masterSlider.value, '0.88');
+
+  // External authoritative update while idle applies cleanly in-place.
+  overlay.applySettingsState(makeFullHostState({ audio: { master: 0.4 } }));
+  assert.equal(document.getElementById('dm-opt-vol-master'), masterSlider);
+  assert.equal(masterSlider.value, '0.4');
+  assert.equal(masterOut.textContent, '40%');
+});
+
+test('fb-357: SettingsOverlay defers structural updates during active slider drag, preserves select focus, and keeps unsaved drafts', async (t) => {
+  const { window, document } = setupDom(t);
+  const { Event } = window;
+  const overlay = new SettingsOverlay({
+    doc: document,
+    mount: document.getElementById('settings'),
+    isNative: true,
+    locale: 'en',
+    callbacks: {
+      onUpdateSettings: () => {},
+      onSetTelemetryStream: () => {},
+      onSaveSsoProviders: () => {},
+      onSaveDirectoryMirrors: () => {},
+    },
+  });
+  t.after(() => overlay.dispose());
+  overlay.open('all');
+
+  // Wait a microtask so custom-select MutationObserver mounts trigger buttons.
+  await Promise.resolve();
+
+  // 1) Structural applySettingsState during active slider drag is deferred until pointerup;
+  //    non-active controls still sync in-place immediately.
+  const dustSlider = document.getElementById('dm-opt-dust');
+  const muteChk = document.getElementById('dm-opt-mute');
+  assert.equal(document.querySelector('[data-settings-tab="telemetry"]').hidden, true);
+
+  dustSlider.dispatchEvent(new Event('pointerdown', { bubbles: true }));
+  dustSlider.value = '0.75';
+  dustSlider.dispatchEvent(new Event('input', { bubbles: true }));
+
+  overlay.applySettingsState({ developerMode: true, audio: { muted: true } });
+  assert.equal(document.getElementById('dm-opt-dust'), dustSlider, 'structural update must not tear down active slider');
+  assert.equal(dustSlider.value, '0.75');
+  assert.equal(muteChk.checked, true, 'non-active controls must still sync in-place while structural render is deferred');
+  assert.equal(document.querySelector('[data-settings-tab="telemetry"]').hidden, true, 'structural rebuild must remain deferred until pointerup');
+
+  window.dispatchEvent(new Event('pointerup', { bubbles: true }));
+  assert.equal(document.querySelector('[data-settings-tab="telemetry"]').hidden, false, 'deferred structural render must flush on pointerup');
+  assert.equal(document.getElementById('dm-opt-dust').value, '0.75');
+
+  // 2) <select> change + scalar echo preserves exact <select> node, custom trigger node, and focus.
+  await Promise.resolve();
+  const aaSel = document.getElementById('dm-opt-aa');
+  const aaTrigger = document.querySelector('[data-select-id="dm-opt-aa"]');
+  assert.ok(aaSel && aaTrigger, 'custom select trigger must be mounted for #dm-opt-aa');
+  aaTrigger.focus();
+  assert.equal(document.activeElement, aaTrigger);
+
+  aaSel.value = 'smaa';
+  aaSel.dispatchEvent(new Event('change', { bubbles: true }));
+  overlay.applySettingsState({ render: { preset: 'custom', antiAliasing: 'smaa', bloom: 'subtle' } });
+
+  assert.equal(document.getElementById('dm-opt-aa'), aaSel, 'scalar echo must preserve <select> node');
+  assert.equal(document.querySelector('[data-select-id="dm-opt-aa"]'), aaTrigger, 'scalar echo must preserve custom trigger');
+  assert.equal(document.activeElement, aaTrigger, 'scalar echo must preserve focus on custom select trigger');
+  assert.equal(document.getElementById('dm-opt-bloom').value, 'subtle');
+
+  // VSync <-> FPS limit mutual sync stays in-place when option exists.
+  const fpsSel = document.getElementById('dm-opt-max-fps');
+  const fpsTrigger = document.querySelector('[data-select-id="dm-opt-max-fps"]');
+  fpsTrigger.focus();
+  fpsSel.value = '120';
+  fpsSel.dispatchEvent(new Event('change', { bubbles: true }));
+  overlay.applySettingsState({ render: { preset: 'custom', vsync: false, maxFps: 120 } });
+  assert.equal(document.getElementById('dm-opt-max-fps'), fpsSel, 'FPS select change must sync VSync in-place');
+  assert.equal(document.getElementById('dm-opt-vsync').checked, false);
+  assert.equal(document.activeElement, fpsTrigger, 'FPS select trigger must keep focus');
+
+  // Structural rebuild (locale change) restores focus to custom select trigger via data-select-id.
+  const localeSel = document.getElementById('dm-opt-locale');
+  const localeTrigger = document.querySelector('[data-select-id="dm-opt-locale"]');
+  assert.ok(localeSel && localeTrigger);
+  localeTrigger.focus();
+  assert.equal(document.activeElement, localeTrigger);
+  localeSel.value = 'zh-Hans';
+  localeSel.dispatchEvent(new Event('change', { bubbles: true }));
+  assert.equal(document.activeElement?.dataset?.selectId, 'dm-opt-locale', 'structural rebuild must restore focus to custom select trigger');
+
+  // 3) Unsaved #dm-mirror-input & SSO .dm-form-grid drafts survive scalar echoes (and structural echoes while focused).
+  const ssoToggle = document.getElementById('dm-sso-add-toggle');
+  ssoToggle.click();
+  const ssoForm = document.querySelector('.dm-form-grid');
+  const ssoInputs = ssoForm.querySelectorAll('input');
+  const mirrorInput = document.getElementById('dm-mirror-input');
+  assert.ok(ssoForm && ssoInputs.length >= 2 && mirrorInput);
+
+  ssoInputs[0].value = 'my-station-sso';
+  ssoInputs[1].value = 'My Station';
+  mirrorInput.value = 'https://draft-mirror.example/api';
+
+  // Scalar echo while unfocused leaves both drafts intact.
+  overlay.applySettingsState({ audio: { sfx: 0.42 }, render: { sharpening: 0.5 } });
+  assert.equal(document.getElementById('dm-mirror-input'), mirrorInput);
+  assert.equal(mirrorInput.value, 'https://draft-mirror.example/api');
+  assert.equal(document.querySelector('.dm-form-grid'), ssoForm);
+  assert.equal(ssoInputs[0].value, 'my-station-sso');
+  assert.equal(ssoInputs[1].value, 'My Station');
+
+  // Structural echo while focused inside #dm-mirror-input defers until blur, preserving draft & input node.
+  mirrorInput.focus();
+  assert.equal(document.activeElement, mirrorInput);
+  overlay.applySettingsState({ render: { displayRefreshHz: 165 } });
+  assert.equal(document.getElementById('dm-mirror-input'), mirrorInput, 'focused mirror input must defer structural rebuild');
+  assert.equal(mirrorInput.value, 'https://draft-mirror.example/api');
+  assert.equal(document.getElementById('dm-opt-max-fps').options[0].textContent.includes('165 Hz'), false);
+
+  mirrorInput.blur();
+  assert.equal(document.getElementById('dm-opt-max-fps').options[0].textContent.includes('165 Hz'), true, 'deferred structural rebuild must flush on blur');
+});

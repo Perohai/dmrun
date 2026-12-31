@@ -29,7 +29,7 @@ import {
   type Locale,
 } from './i18n-locales.js';
 import { renderMarkdownInto, selectLocalizedReleaseNotes } from './markdown-lite.js';
-import { installCustomSelectObserver } from './custom-select.js';
+import { enhanceSelect, installCustomSelectObserver } from './custom-select.js';
 
 export function isSettingsShortcut(e: KeyboardEvent): boolean {
   return !e.defaultPrevented && !e.repeat && !e.isComposing && e.keyCode !== 229 &&
@@ -141,6 +141,70 @@ export interface SettingsOverlayOptions {
 const CLEAR_LOWPASS_HZ = 22_000;
 const MIN_LOWPASS_HZ = 250;
 const MAX_SPARKLINE_SAMPLES = 120;
+const STANDARD_FPS_CAPS = new Set<number>([30, 60, 90, 120, 144, 165, 240]);
+const SLIDER_IDS = [
+  'dm-opt-res-scale',
+  'dm-opt-gi-intensity',
+  'dm-opt-dust',
+  'dm-opt-sharpening',
+  'dm-opt-vol-master',
+  'dm-opt-vol-music',
+  'dm-opt-vol-sfx',
+  'dm-opt-vol-ambience',
+  'dm-opt-occlusion',
+  'dm-opt-reverb',
+] as const;
+
+type SliderId = (typeof SLIDER_IDS)[number];
+
+interface MountedSliderRef {
+  input: HTMLInputElement;
+  output: HTMLOutputElement;
+  format: (v: number) => string;
+}
+
+export function stringArraysEqual(a: readonly string[], b: readonly string[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+export function ssoProvidersEqual(
+  a: readonly SsoProviderConfig[],
+  b: readonly SsoProviderConfig[],
+): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    const p = a[i];
+    const q = b[i];
+    if (
+      p.id !== q.id ||
+      p.label !== q.label ||
+      (p.labelEn ?? null) !== (q.labelEn ?? null) ||
+      p.kind !== q.kind ||
+      p.entryUrl !== q.entryUrl ||
+      (p.loginUrl ?? null) !== (q.loginUrl ?? null) ||
+      (p.iconUrl ?? null) !== (q.iconUrl ?? null) ||
+      !stringArraysEqual(p.serverMatch ?? [], q.serverMatch ?? []) ||
+      !stringArraysEqual(p.allowedOrigins ?? [], q.allowedOrigins ?? [])
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function backendsEqual(a: NativeBackendsInfo, b: NativeBackendsInfo): boolean {
+  return (
+    a.audio === b.audio &&
+    a.webview === b.webview &&
+    a.gpu === b.gpu &&
+    a.gpuBackend === b.gpuBackend &&
+    a.gpuDeviceType === b.gpuDeviceType
+  );
+}
 
 const COPY = {
   'zh-Hans': {
@@ -1725,6 +1789,14 @@ export class SettingsOverlay {
   private allowFloating = false;
   private preferFloating = true;
   private floatingPos: { left: number; top: number } | null = null;
+  private activeDragSliderId: string | null = null;
+  private draggingFloating = false;
+  private composing = false;
+  private composingTarget: Element | null = null;
+  private pendingRender: { resetScroll: boolean } | null = null;
+  private readonly sliderRefs = new Map<string, MountedSliderRef>();
+  private readonly inFlightSliderValues = new Map<string, number[]>();
+  private readonly supersededSliderValues = new Map<string, number[]>();
 
   // Live DOM references updated without full re-render on 4 Hz telemetry ticks.
   private sparkCanvas: HTMLCanvasElement | null = null;
@@ -1826,8 +1898,40 @@ export class SettingsOverlay {
     this.drawer.addEventListener('focusin', () => {
       this.syncDrawerFocus();
     }, { signal: this.listeners.signal });
-    this.drawer.addEventListener('focusout', () => {
-      this.win.setTimeout(() => this.syncDrawerFocus(), 0);
+    this.drawer.addEventListener('focusout', (e) => {
+      const related = (e as FocusEvent).relatedTarget as Element | null;
+      this.win.setTimeout(() => {
+        this.syncDrawerFocus();
+        this.flushPendingRender();
+      }, 0);
+      if (this.pendingRender && !this.isInlineFormInput(related)) {
+        const targetForm = (e.target as Element | null)?.closest?.('form') ?? null;
+        const movingToSameForm = Boolean(targetForm && related && related.closest?.('form') === targetForm);
+        if (!movingToSameForm && !this.isDeferringStructuralRender()) {
+          this.flushPendingRender();
+        }
+      }
+    }, { signal: this.listeners.signal });
+
+    const endSliderDrag = () => {
+      const draggedId = this.activeDragSliderId;
+      if (!draggedId) return;
+      this.activeDragSliderId = null;
+      if (!this.openState) return;
+      if (this.pendingRender && !this.isDeferringStructuralRender()) {
+        this.flushPendingRender();
+      } else {
+        this.syncSliderInPlace(draggedId);
+      }
+    };
+    this.win.addEventListener('pointerup', endSliderDrag, { capture: true, signal: this.listeners.signal });
+    this.win.addEventListener('pointercancel', endSliderDrag, { capture: true, signal: this.listeners.signal });
+    this.win.addEventListener('blur', () => {
+      endSliderDrag();
+      if (this.draggingFloating) {
+        this.draggingFloating = false;
+        this.flushPendingRender();
+      }
     }, { signal: this.listeners.signal });
     this.doc.addEventListener('pointerdown', (e) => {
       if (this.openState && this.isFloatingActive() && !this.drawer.contains(e.target as Node)) {
@@ -1872,12 +1976,21 @@ export class SettingsOverlay {
       this.hideTooltip();
     }, { passive: true, signal: this.listeners.signal });
 
-    let composing = false;
-    this.root.addEventListener('compositionstart', () => { composing = true; }, { signal: this.listeners.signal });
-    this.root.addEventListener('compositionend', () => { composing = false; }, { signal: this.listeners.signal });
-    this.root.addEventListener('focusout', () => { composing = false; }, { signal: this.listeners.signal });
+    this.root.addEventListener('compositionstart', (e) => {
+      this.composing = true;
+      this.composingTarget = (e.target as Element | null) ?? null;
+    }, { signal: this.listeners.signal });
+    this.root.addEventListener('compositionend', () => {
+      this.composing = false;
+      this.composingTarget = null;
+      this.flushPendingRender();
+    }, { signal: this.listeners.signal });
+    this.root.addEventListener('focusout', () => {
+      this.composing = false;
+      this.composingTarget = null;
+    }, { signal: this.listeners.signal });
     this.win.addEventListener('keydown', (e) => {
-      if (!this.openState || composing || e.isComposing || e.keyCode === 229) return;
+      if (!this.openState || this.composing || e.isComposing || e.keyCode === 229) return;
       // In floating play-through mode, keys when focus is on the game map belong to the game.
       if (this.isFloatingActive() && !this.drawer.contains(this.doc.activeElement)) return;
       // A host-requested exit confirmation can open above this drawer.
@@ -2001,6 +2114,9 @@ export class SettingsOverlay {
     }
     const wasOpen = this.openState;
     if (!wasOpen) this.returnFocus = this.doc.activeElement as HTMLElement | null;
+    this.inFlightSliderValues.clear();
+    this.supersededSliderValues.clear();
+    this.pendingRender = null;
     this.openState = true;
     this.syncFloatingClasses();
     this.root.classList.add('open');
@@ -2019,6 +2135,13 @@ export class SettingsOverlay {
     if (!this.openState) return;
     this.openState = false;
     this.addingSso = false;
+    this.activeDragSliderId = null;
+    this.draggingFloating = false;
+    this.composing = false;
+    this.composingTarget = null;
+    this.pendingRender = null;
+    this.inFlightSliderValues.clear();
+    this.supersededSliderValues.clear();
     this.searchEl.value = '';
     this.hideTooltip();
     // Language and theme updates can rebuild the trigger while the drawer is open.
@@ -2068,18 +2191,19 @@ export class SettingsOverlay {
   }
 
   applySettingsState(input: Partial<NativeSettingsStateMsg> | Record<string, unknown>): void {
+    const prevState = this.state;
     const msg = input as Record<string, unknown>;
     const rawRender = (msg.render ?? {}) as Record<string, unknown>;
     const rawAudio = (msg.audio ?? {}) as Record<string, unknown>;
     const rawBackends = (msg.backends ?? {}) as Record<string, unknown>;
     const themeRaw = msg.themeMode ?? msg.theme_mode;
-    const themeMode: ThemeMode = themeRaw === 'light' || themeRaw === 'system' || themeRaw === 'dark' ? themeRaw : this.state.themeMode;
-    const uiScaleRaw = Number(msg.uiScale ?? msg.ui_scale ?? this.state.uiScale);
-    const uiScale = Number.isFinite(uiScaleRaw) ? Math.max(0.85, Math.min(1.6, uiScaleRaw)) : this.state.uiScale;
+    const themeMode: ThemeMode = themeRaw === 'light' || themeRaw === 'system' || themeRaw === 'dark' ? themeRaw : prevState.themeMode;
+    const uiScaleRaw = Number(msg.uiScale ?? msg.ui_scale ?? prevState.uiScale);
+    const uiScale = Number.isFinite(uiScaleRaw) ? Math.max(0.85, Math.min(1.6, uiScaleRaw)) : prevState.uiScale;
     const locRaw = msg.locale;
     const locale: Locale = typeof locRaw === 'string' && locRaw.trim()
-      ? normalizeLocale(locRaw, this.state.locale)
-      : this.state.locale;
+      ? normalizeLocale(locRaw, prevState.locale)
+      : prevState.locale;
     const mirrorsRaw = msg.directoryMirrors ?? msg.directory_mirrors;
     const ssoRaw = msg.ssoProviders ?? msg.sso_providers;
     const rawMaxFpsVal = rawRender.maxFps ?? rawRender.max_fps;
@@ -2088,7 +2212,7 @@ export class SettingsOverlay {
       : Number(rawMaxFpsVal);
     const maxFps = Number.isFinite(parsedMaxFps) && parsedMaxFps >= 0
       ? Math.round(parsedMaxFps) || 0
-      : this.state.render.maxFps;
+      : prevState.render.maxFps;
     const hasRefreshKey = 'displayRefreshHz' in rawRender || 'display_refresh_hz' in rawRender;
     const rawRefreshVal = 'displayRefreshHz' in rawRender ? rawRender.displayRefreshHz : rawRender.display_refresh_hz;
     const parsedRefresh = rawRefreshVal === '' || rawRefreshVal === null || rawRefreshVal === undefined || typeof rawRefreshVal === 'boolean'
@@ -2098,91 +2222,132 @@ export class SettingsOverlay {
       ? null
       : (Number.isFinite(parsedRefresh) && parsedRefresh >= 24 && parsedRefresh <= 1000
           ? Math.round(parsedRefresh)
-          : this.state.render.displayRefreshHz ?? null);
+          : prevState.render.displayRefreshHz ?? null);
 
-    const preset = rawRender.preset === undefined ? this.state.render.preset : normalizePreset(rawRender.preset);
+    const preset = rawRender.preset === undefined ? prevState.render.preset : normalizePreset(rawRender.preset);
     const defaults = qualityPreset(preset);
-    const prev = rawRender.preset === undefined || preset === 'custom' ? this.state.render : defaults;
+    const prevRenderBase = rawRender.preset === undefined || preset === 'custom' ? prevState.render : defaults;
     const scaling = rawRender.scalingMode ?? rawRender.scaling_mode ?? rawRender.mapScaling ?? rawRender.map_scaling;
     const qualityValue = <K extends 'antiAliasing' | 'sharpening' | 'bloom' | 'tonemap' | 'smoothLighting' | 'hidpiMaptext' | 'atmosphere' | 'giIntensity' | 'dustDensity' | 'reducePlaneFilters'>(k: K): GraphicsQuality[K] => {
       const snake = k.replace(/[A-Z]/g, letter => '_' + letter.toLowerCase());
-      return overrideQuality(defaults, k, rawRender[k] ?? rawRender[snake] ?? prev[k])[k];
+      return overrideQuality(defaults, k, rawRender[k] ?? rawRender[snake] ?? prevRenderBase[k])[k];
     };
-    this.state = {
+    const nextState: SettingsOverlayState = {
       themeMode,
       uiScale,
       locale,
       playerName: typeof (msg.playerName ?? msg.player_name) === 'string'
         ? String(msg.playerName ?? msg.player_name)
-        : this.state.playerName,
+        : prevState.playerName,
       preferBinaryView: typeof (msg.preferBinaryView ?? msg.prefer_binary_view) === 'boolean'
         ? Boolean(msg.preferBinaryView ?? msg.prefer_binary_view)
-        : this.state.preferBinaryView,
+        : prevState.preferBinaryView,
       autoSaveReplayOnExit: typeof (msg.autoSaveReplayOnExit ?? msg.auto_save_replay_on_exit) === 'boolean'
         ? Boolean(msg.autoSaveReplayOnExit ?? msg.auto_save_replay_on_exit)
-        : this.state.autoSaveReplayOnExit,
+        : prevState.autoSaveReplayOnExit,
       standaloneGameWindows: typeof (msg.standaloneGameWindows ?? msg.standalone_game_windows) === 'boolean'
         ? Boolean(msg.standaloneGameWindows ?? msg.standalone_game_windows)
-        : this.state.standaloneGameWindows,
+        : prevState.standaloneGameWindows,
       developerMode: typeof (msg.developerMode ?? msg.developer_mode) === 'boolean'
         ? Boolean(msg.developerMode ?? msg.developer_mode)
-        : this.state.developerMode,
+        : prevState.developerMode,
       render: {
         preset,
-        resolutionScale: resolutionFactor(rawRender.resolutionScale ?? rawRender.resolution_scale ?? this.state.render.resolutionScale),
-        smoothCamera: Boolean(rawRender.smoothCamera ?? rawRender.smooth_camera ?? this.state.render.smoothCamera),
-        dragGhost: Boolean(rawRender.dragGhost ?? rawRender.drag_ghost ?? this.state.render.dragGhost ?? true),
+        resolutionScale: resolutionFactor(rawRender.resolutionScale ?? rawRender.resolution_scale ?? prevState.render.resolutionScale),
+        smoothCamera: Boolean(rawRender.smoothCamera ?? rawRender.smooth_camera ?? prevState.render.smoothCamera),
+        dragGhost: Boolean(rawRender.dragGhost ?? rawRender.drag_ghost ?? prevState.render.dragGhost ?? true),
         antiAliasing: qualityValue('antiAliasing'), smoothLighting: qualityValue('smoothLighting'),
         bloom: qualityValue('bloom'), tonemap: qualityValue('tonemap'), sharpening: qualityValue('sharpening'),
         hidpiMaptext: qualityValue('hidpiMaptext'), atmosphere: qualityValue('atmosphere'),
-        fogOfWar: Boolean(rawRender.fogOfWar ?? rawRender.fog_of_war ?? (prev === defaults ? preset !== 'performance' : this.state.render.fogOfWar)),
-        radianceCascades: Boolean(rawRender.gi2d ?? rawRender.radianceCascades ?? rawRender.radiance_cascades ?? (prev === defaults ? defaults.gi2d : this.state.render.radianceCascades)),
+        fogOfWar: Boolean(rawRender.fogOfWar ?? rawRender.fog_of_war ?? (prevRenderBase === defaults ? preset !== 'performance' : prevState.render.fogOfWar)),
+        radianceCascades: Boolean(rawRender.gi2d ?? rawRender.radianceCascades ?? rawRender.radiance_cascades ?? (prevRenderBase === defaults ? defaults.gi2d : prevState.render.radianceCascades)),
         giIntensity: qualityValue('giIntensity'),
         volumetricBeams: overrideQuality(defaults,'volumetric',rawRender.volumetricBeams ?? rawRender.volumetric_beams ??
-          rawRender.volumetric ?? (prev === defaults ? defaults.volumetric : this.state.render.volumetricBeams)).volumetric,
+          rawRender.volumetric ?? (prevRenderBase === defaults ? defaults.volumetric : prevState.render.volumetricBeams)).volumetric,
         dustDensity: qualityValue('dustDensity'),
-        vsync: Boolean(rawRender.vsync ?? this.state.render.vsync),
+        vsync: Boolean(rawRender.vsync ?? prevState.render.vsync),
         maxFps,
-        mapScaling: normalizeMapScaling(scaling ?? this.state.render.mapScaling),
+        mapScaling: normalizeMapScaling(scaling ?? prevState.render.mapScaling),
         displayRefreshHz,
         reducePlaneFilters: qualityValue('reducePlaneFilters'),
         gpuPreference: (rawRender.gpuPreference ?? rawRender.gpu_preference) !== undefined
           ? normalizeGpuPreference(rawRender.gpuPreference ?? rawRender.gpu_preference)
-          : (this.state.render.gpuPreference ?? 'auto'),
+          : (prevState.render.gpuPreference ?? 'auto'),
       },
       audio: {
-        muted: Boolean(rawAudio.muted ?? this.state.audio.muted),
-        master: Number(rawAudio.master ?? this.state.audio.master),
-        music: Number(rawAudio.music ?? this.state.audio.music),
-        sfx: Number(rawAudio.sfx ?? this.state.audio.sfx),
-        ambience: Number(rawAudio.ambience ?? this.state.audio.ambience),
+        muted: Boolean(rawAudio.muted ?? prevState.audio.muted),
+        master: Number(rawAudio.master ?? prevState.audio.master),
+        music: Number(rawAudio.music ?? prevState.audio.music),
+        sfx: Number(rawAudio.sfx ?? prevState.audio.sfx),
+        ambience: Number(rawAudio.ambience ?? prevState.audio.ambience),
         backgroundAudio: (rawAudio.backgroundAudio ?? rawAudio.background_audio ?? rawAudio.background) !== undefined
           ? normalizeBackgroundAudio(rawAudio.backgroundAudio ?? rawAudio.background_audio ?? rawAudio.background)
-          : (this.state.audio.backgroundAudio ?? 'duck'),
-        spatialAcoustics: Boolean(rawAudio.spatialAcoustics ?? rawAudio.spatial_acoustics ?? this.state.audio.spatialAcoustics),
-        occlusionStrength: Number(rawAudio.occlusionStrength ?? rawAudio.occlusion_strength ?? this.state.audio.occlusionStrength),
-        reverbAmount: Number(rawAudio.reverbAmount ?? rawAudio.reverb_amount ?? this.state.audio.reverbAmount),
+          : (prevState.audio.backgroundAudio ?? 'duck'),
+        spatialAcoustics: Boolean(rawAudio.spatialAcoustics ?? rawAudio.spatial_acoustics ?? prevState.audio.spatialAcoustics),
+        occlusionStrength: Number(rawAudio.occlusionStrength ?? rawAudio.occlusion_strength ?? prevState.audio.occlusionStrength),
+        reverbAmount: Number(rawAudio.reverbAmount ?? rawAudio.reverb_amount ?? prevState.audio.reverbAmount),
       },
-      directoryMirrors: Array.isArray(mirrorsRaw) ? mirrorsRaw.map(String) : this.state.directoryMirrors,
+      directoryMirrors: Array.isArray(mirrorsRaw) ? mirrorsRaw.map(String) : prevState.directoryMirrors,
       ssoProviders: Array.isArray(ssoRaw)
         ? ssoRaw.filter((x): x is Record<string, unknown> => !!x && typeof x === 'object').map(normalizeSsoProvider)
-        : this.state.ssoProviders,
+        : prevState.ssoProviders,
       backends: {
-        audio: String(rawBackends.audio ?? this.state.backends.audio),
-        webview: String(rawBackends.webview ?? this.state.backends.webview),
-        gpu: String(rawBackends.gpu ?? rawBackends.gpuAdapter ?? this.state.backends.gpu),
-        gpuBackend: String(rawBackends.gpuBackend ?? rawBackends.gpu_backend ?? this.state.backends.gpuBackend),
-        gpuDeviceType: String(rawBackends.gpuDeviceType ?? rawBackends.gpu_device_type ?? this.state.backends.gpuDeviceType),
+        audio: String(rawBackends.audio ?? prevState.backends.audio),
+        webview: String(rawBackends.webview ?? prevState.backends.webview),
+        gpu: String(rawBackends.gpu ?? rawBackends.gpuAdapter ?? prevState.backends.gpu),
+        gpuBackend: String(rawBackends.gpuBackend ?? rawBackends.gpu_backend ?? prevState.backends.gpuBackend),
+        gpuDeviceType: String(rawBackends.gpuDeviceType ?? rawBackends.gpu_device_type ?? prevState.backends.gpuDeviceType),
       },
     };
 
-    const forcedTabReset = !this.webGame && !this.state.developerMode && this.filter === 'telemetry';
+    if (this.isNative) {
+      for (const id of SLIDER_IDS) {
+        if (!this.hasSliderFieldInMsg(id, rawRender, rawAudio, preset)) continue;
+        const echoV = this.getSliderStateValue(id, nextState);
+        if (echoV === null || !Number.isFinite(echoV)) continue;
+        const resolved = this.reconcileSliderEcho(id, echoV, prevState);
+        if (resolved !== echoV) {
+          this.setSliderStateValue(id, resolved, nextState);
+        }
+      }
+    }
+
+    this.state = nextState;
+
+    const forcedTabReset = !this.webGame && !nextState.developerMode && this.filter === 'telemetry';
     if (forcedTabReset) {
       this.filter = 'all';
     }
-    applyThemeMode(this.doc, this.state.themeMode);
-    this.applyUiScale(this.state.uiScale);
-    if (this.openState) this.render({ resetScroll: forcedTabReset });
+    applyThemeMode(this.doc, nextState.themeMode);
+    this.applyUiScale(nextState.uiScale);
+    if (!this.openState) return;
+
+    const needsStructuralRender =
+      forcedTabReset ||
+      nextState.locale !== prevState.locale ||
+      nextState.developerMode !== prevState.developerMode ||
+      nextState.audio.spatialAcoustics !== prevState.audio.spatialAcoustics ||
+      (nextState.render.displayRefreshHz ?? null) !== (prevState.render.displayRefreshHz ?? null) ||
+      this.fpsOptionsChanged(prevState.render, nextState.render) ||
+      !ssoProvidersEqual(prevState.ssoProviders, nextState.ssoProviders) ||
+      !stringArraysEqual(prevState.directoryMirrors, nextState.directoryMirrors) ||
+      !backendsEqual(prevState.backends, nextState.backends);
+
+    if (needsStructuralRender) {
+      if (this.isDeferringStructuralRender()) {
+        this.syncControlsInPlace();
+        this.pendingRender = {
+          resetScroll: Boolean(this.pendingRender?.resetScroll || forcedTabReset),
+        };
+      } else {
+        this.render({ resetScroll: forcedTabReset });
+      }
+    } else {
+      this.syncControlsInPlace();
+      if (nextState.themeMode !== prevState.themeMode && this.telemetry) {
+        this.drawSparkline(this.telemetry.frameHistoryMs);
+      }
+    }
   }
 
   applyTelemetry(input: Partial<NativeTelemetryMsg> | Record<string, unknown>): void {
@@ -2320,10 +2485,271 @@ export class SettingsOverlay {
     this.tooltipEl.setAttribute('aria-hidden', 'true');
   }
 
-  private captureFocusTarget(): { id?: string; attr?: [string, string] } | null {
+  private normalizeDisplayHz(raw: number | null | undefined): number | null {
+    return typeof raw === 'number' && Number.isFinite(raw) && raw >= 24 && raw <= 1000
+      ? Math.round(raw)
+      : null;
+  }
+
+  private computeFpsCapOptions(render: OverlayRenderSettings): number[] {
+    const caps = new Set<number>(STANDARD_FPS_CAPS);
+    const displayHz = this.normalizeDisplayHz(render.displayRefreshHz);
+    if (displayHz) caps.add(displayHz);
+    if (Number.isFinite(render.maxFps) && render.maxFps > 0) caps.add(render.maxFps);
+    return Array.from(caps).sort((a, b) => a - b);
+  }
+
+  private selectHasOption(sel: HTMLSelectElement | null, value: string): boolean {
+    if (!sel) return false;
+    for (let i = 0; i < sel.options.length; i++) {
+      if (sel.options[i]?.value === value) return true;
+    }
+    return false;
+  }
+
+  private fpsOptionsChanged(prevRender: OverlayRenderSettings, nextRender: OverlayRenderSettings): boolean {
+    const prevCaps = this.computeFpsCapOptions(prevRender);
+    const nextCaps = this.computeFpsCapOptions(nextRender);
+    if (prevCaps.length !== nextCaps.length) return true;
+    for (let i = 0; i < prevCaps.length; i++) {
+      if (prevCaps[i] !== nextCaps[i]) return true;
+    }
+    const fpsSel = this.bodyEl.querySelector<HTMLSelectElement>('#dm-opt-max-fps');
+    if (fpsSel) {
+      const vsyncActive = Boolean(nextRender.vsync && nextRender.maxFps === 0);
+      const targetVal = vsyncActive ? 'vsync' : String(nextRender.maxFps);
+      if (!this.selectHasOption(fpsSel, targetVal)) return true;
+    }
+    return false;
+  }
+
+  private getSliderStateValue(id: string, state: SettingsOverlayState = this.state): number | null {
+    switch (id) {
+      case 'dm-opt-res-scale': return state.render.resolutionScale;
+      case 'dm-opt-gi-intensity': return state.render.giIntensity;
+      case 'dm-opt-dust': return state.render.dustDensity ?? 0.35;
+      case 'dm-opt-sharpening': return state.render.sharpening ?? 0;
+      case 'dm-opt-vol-master': return Number(state.audio.master);
+      case 'dm-opt-vol-music': return Number(state.audio.music);
+      case 'dm-opt-vol-sfx': return Number(state.audio.sfx);
+      case 'dm-opt-vol-ambience': return Number(state.audio.ambience);
+      case 'dm-opt-occlusion': return Number(state.audio.occlusionStrength);
+      case 'dm-opt-reverb': return Number(state.audio.reverbAmount);
+      default: return null;
+    }
+  }
+
+  private setSliderStateValue(id: SliderId, value: number, state: SettingsOverlayState): void {
+    switch (id) {
+      case 'dm-opt-res-scale': state.render.resolutionScale = value; break;
+      case 'dm-opt-gi-intensity': state.render.giIntensity = value; break;
+      case 'dm-opt-dust': state.render.dustDensity = value; break;
+      case 'dm-opt-sharpening': state.render.sharpening = value; break;
+      case 'dm-opt-vol-master': state.audio.master = value; break;
+      case 'dm-opt-vol-music': state.audio.music = value; break;
+      case 'dm-opt-vol-sfx': state.audio.sfx = value; break;
+      case 'dm-opt-vol-ambience': state.audio.ambience = value; break;
+      case 'dm-opt-occlusion': state.audio.occlusionStrength = value; break;
+      case 'dm-opt-reverb': state.audio.reverbAmount = value; break;
+    }
+  }
+
+  private hasSliderFieldInMsg(
+    id: SliderId,
+    rawRender: Record<string, unknown>,
+    rawAudio: Record<string, unknown>,
+    preset: GraphicsPresetId,
+  ): boolean {
+    const presetDriven = rawRender.preset !== undefined && preset !== 'custom';
+    switch (id) {
+      case 'dm-opt-res-scale': return 'resolutionScale' in rawRender || 'resolution_scale' in rawRender;
+      case 'dm-opt-gi-intensity': return 'giIntensity' in rawRender || 'gi_intensity' in rawRender || presetDriven;
+      case 'dm-opt-dust': return 'dustDensity' in rawRender || 'dust_density' in rawRender || presetDriven;
+      case 'dm-opt-sharpening': return 'sharpening' in rawRender || presetDriven;
+      case 'dm-opt-vol-master': return 'master' in rawAudio;
+      case 'dm-opt-vol-music': return 'music' in rawAudio;
+      case 'dm-opt-vol-sfx': return 'sfx' in rawAudio;
+      case 'dm-opt-vol-ambience': return 'ambience' in rawAudio;
+      case 'dm-opt-occlusion': return 'occlusionStrength' in rawAudio || 'occlusion_strength' in rawAudio;
+      case 'dm-opt-reverb': return 'reverbAmount' in rawAudio || 'reverb_amount' in rawAudio;
+    }
+  }
+
+  private reconcileSliderEcho(id: SliderId, echoV: number, prevState: SettingsOverlayState): number {
+    const EPS = 1e-4;
+    const isDraggingThis = this.activeDragSliderId === id;
+    const queue = this.inFlightSliderValues.get(id);
+    const localVal = this.getSliderStateValue(id, prevState) ?? echoV;
+
+    if (queue && queue.length > 0) {
+      const matchIdx = queue.findIndex((v) => Math.abs(v - echoV) <= EPS);
+      if (matchIdx !== -1) {
+        if (matchIdx > 0) {
+          let sup = this.supersededSliderValues.get(id);
+          if (!sup) {
+            sup = [];
+            this.supersededSliderValues.set(id, sup);
+          }
+          for (let i = 0; i < matchIdx; i++) sup.push(queue[i]);
+          if (sup.length > 32) sup.splice(0, sup.length - 32);
+        }
+        if (matchIdx < queue.length - 1) {
+          queue.splice(0, matchIdx + 1);
+          return queue[queue.length - 1];
+        }
+        this.inFlightSliderValues.delete(id);
+        return echoV;
+      }
+
+      const sup = this.supersededSliderValues.get(id);
+      if (sup && sup.length > 0) {
+        const supIdx = sup.findIndex((v) => Math.abs(v - echoV) <= EPS);
+        if (supIdx !== -1) {
+          sup.splice(supIdx, 1);
+          if (sup.length === 0) this.supersededSliderValues.delete(id);
+          return queue[queue.length - 1];
+        }
+      }
+
+      this.inFlightSliderValues.delete(id);
+      this.supersededSliderValues.delete(id);
+      return echoV;
+    }
+
+    const sup = this.supersededSliderValues.get(id);
+    if (sup && sup.length > 0) {
+      const supIdx = sup.findIndex((v) => Math.abs(v - echoV) <= EPS);
+      if (supIdx !== -1) {
+        sup.splice(supIdx, 1);
+        if (sup.length === 0) this.supersededSliderValues.delete(id);
+        return localVal;
+      }
+      if (!isDraggingThis) {
+        this.supersededSliderValues.delete(id);
+      }
+    }
+
+    return echoV;
+  }
+
+  private isInlineFormInput(el: Element | null): boolean {
+    if (!el || !this.drawer.contains(el)) return false;
+    if (el.id === 'dm-mirror-input') return true;
+    return Boolean(
+      el.closest('.dm-form-grid') &&
+      (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.tagName === 'SELECT'),
+    );
+  }
+
+  private isDeferringStructuralRender(): boolean {
+    if (this.activeDragSliderId !== null) return true;
+    if (this.draggingFloating) return true;
+    if (this.isInlineFormInput(this.doc.activeElement)) return true;
+    if (this.composing && this.isInlineFormInput(this.composingTarget)) return true;
+    return false;
+  }
+
+  private flushPendingRender(): void {
+    if (!this.pendingRender || !this.openState) return;
+    if (this.isDeferringStructuralRender()) return;
+    const pending = this.pendingRender;
+    this.pendingRender = null;
+    this.render(pending);
+  }
+
+  private syncSliderInPlace(id: string): void {
+    const ref = this.sliderRefs.get(id);
+    if (!ref) return;
+    const v = this.getSliderStateValue(id);
+    if (v === null || !Number.isFinite(v)) return;
+    if (Math.abs(Number(ref.input.value) - v) > 1e-4) {
+      ref.input.value = String(v);
+    }
+    const formatted = ref.format(v);
+    if (ref.output.textContent !== formatted) {
+      ref.output.textContent = formatted;
+    }
+  }
+
+  private syncControlsInPlace(): void {
+    // Segmented buttons
+    for (const btn of this.bodyEl.querySelectorAll<HTMLElement>('[data-theme-option]')) {
+      btn.setAttribute('aria-pressed', String(btn.dataset.themeOption === this.state.themeMode));
+    }
+    for (const btn of this.bodyEl.querySelectorAll<HTMLElement>('[data-preset-option]')) {
+      btn.setAttribute('aria-pressed', String(btn.dataset.presetOption === this.state.render.preset));
+    }
+
+    // Checkboxes
+    const setCheck = (id: string, checked: boolean) => {
+      const el = this.bodyEl.querySelector<HTMLInputElement>(`#${id}`);
+      if (el && el.checked !== checked) el.checked = checked;
+    };
+    const r = this.state.render;
+    const a = this.state.audio;
+    const vsyncActive = Boolean(r.vsync && r.maxFps === 0);
+
+    setCheck('dm-opt-standalone-game-windows', this.state.standaloneGameWindows);
+    setCheck('dm-opt-dev-mode', this.state.developerMode);
+    setCheck('dm-opt-binary-view', this.state.preferBinaryView);
+    if (this.isNative) {
+      setCheck('dm-opt-pov-autosave', this.state.autoSaveReplayOnExit);
+      let povLocal = false;
+      try { povLocal = this.win.localStorage?.getItem('dmrun-pov') === '1'; } catch { /* ignore */ }
+      setCheck('dm-opt-pov', povLocal || this.state.autoSaveReplayOnExit);
+    }
+    setCheck('dm-opt-vsync', vsyncActive);
+    setCheck('dm-opt-gi', Boolean(r.radianceCascades));
+    setCheck('dm-opt-volumetricBeams', Boolean(r.volumetricBeams));
+    setCheck('dm-opt-smoothLighting', Boolean(r.smoothLighting));
+    setCheck('dm-opt-hidpiMaptext', Boolean(r.hidpiMaptext));
+    setCheck('dm-opt-atmosphere', Boolean(r.atmosphere));
+    setCheck('dm-opt-smooth-cam', Boolean(r.smoothCamera));
+    setCheck('dm-opt-drag-ghost', Boolean(r.dragGhost ?? true));
+    setCheck('dm-opt-fog', Boolean(r.fogOfWar));
+    setCheck('dm-opt-reduce-filters', Boolean(r.reducePlaneFilters));
+    setCheck('dm-opt-mute', Boolean(a.muted));
+    setCheck('dm-opt-spatial', Boolean(a.spatialAcoustics));
+
+    const giIntensityRef = this.sliderRefs.get('dm-opt-gi-intensity');
+    if (giIntensityRef) {
+      const giEnabled = Boolean(r.radianceCascades);
+      giIntensityRef.input.disabled = !giEnabled;
+      giIntensityRef.input.closest('.dm-setting-row')?.classList.toggle('dm-setting-disabled', !giEnabled);
+    }
+
+    // Custom <select> controls (custom-select.ts prototype value setter updates trigger label/menu cleanly)
+    const setSelect = (id: string, value: string) => {
+      const sel = this.bodyEl.querySelector<HTMLSelectElement>(`#${id}`);
+      if (!sel || sel.value === value) return;
+      if (this.selectHasOption(sel, value)) {
+        sel.value = value;
+      }
+    };
+    const uiScalePct = Math.round(this.state.uiScale * 100);
+    setSelect('dm-opt-ui-scale', String(uiScalePct / 100));
+    setSelect('dm-opt-locale', this.state.locale);
+    setSelect('dm-opt-max-fps', vsyncActive ? 'vsync' : String(r.maxFps));
+    setSelect('dm-opt-map-scaling', r.mapScaling ?? 'fit');
+    setSelect('dm-opt-gpu-pref', r.gpuPreference ?? 'auto');
+    setSelect('dm-opt-aa', String(r.antiAliasing));
+    setSelect('dm-opt-bloom', String(r.bloom ?? 'off'));
+    setSelect('dm-opt-tonemap', String(r.tonemap ?? 'off'));
+    setSelect('dm-opt-acoustic-hud', hudSettings(this.doc).acoustic);
+    setSelect('dm-opt-bg-audio', a.backgroundAudio ?? 'duck');
+
+    // Sliders (never overwrite the slider currently being dragged)
+    for (const id of this.sliderRefs.keys()) {
+      if (this.activeDragSliderId === id) continue;
+      this.syncSliderInPlace(id);
+    }
+  }
+
+  private captureFocusTarget(): { id?: string; attr?: [string, string]; selectId?: string } | null {
     const active = this.doc.activeElement as HTMLElement | null;
     if (!active || !this.drawer.contains(active)) return null;
     if (active.id) return { id: active.id };
+    if (active.dataset?.selectId) return { selectId: active.dataset.selectId };
     if (active.dataset?.settingsTab) return { attr: ['data-settings-tab', active.dataset.settingsTab] };
     if (active.dataset?.themeOption) return { attr: ['data-theme-option', active.dataset.themeOption] };
     if (active.dataset?.presetOption) return { attr: ['data-preset-option', active.dataset.presetOption] };
@@ -2331,6 +2757,7 @@ export class SettingsOverlay {
   }
 
   private render(opts?: { resetScroll?: boolean }): void {
+    this.pendingRender = null;
     this.hideTooltip();
     let resetScroll = Boolean(opts?.resetScroll);
     if (!this.webGame && !this.state.developerMode && this.filter === 'telemetry') {
@@ -2364,9 +2791,10 @@ export class SettingsOverlay {
       let startLeft = 0;
       let startTop = 0;
       head.addEventListener('pointerdown', (e) => {
-        if (e.button !== 0 || (e.target as Element | null)?.closest?.('button')) return;
+        if ((typeof (e as PointerEvent).button === 'number' && (e as PointerEvent).button !== 0) || (e.target as Element | null)?.closest?.('button')) return;
         const rect = this.drawer.getBoundingClientRect();
         dragging = true;
+        this.draggingFloating = true;
         startX = e.clientX;
         startY = e.clientY;
         startLeft = rect.left;
@@ -2386,11 +2814,13 @@ export class SettingsOverlay {
       const endDrag = (e: PointerEvent) => {
         if (!dragging) return;
         dragging = false;
+        this.draggingFloating = false;
         head.classList.remove('dragging');
         try { head.releasePointerCapture(e.pointerId); } catch { /* ignore */ }
         if (this.floatingPos) {
           try { this.win.localStorage?.setItem('dmrun-settings-pos', JSON.stringify(this.floatingPos)); } catch { /* ignore */ }
         }
+        this.flushPendingRender();
       };
       head.addEventListener('pointerup', endDrag);
       head.addEventListener('pointercancel', endDrag);
@@ -2468,6 +2898,7 @@ export class SettingsOverlay {
 
     // Body cards
     this.bodyEl.replaceChildren();
+    this.sliderRefs.clear();
     this.sparkCanvas = null;
     this.acousticStatusEl = null;
     this.acousticBarEl = null;
@@ -2543,11 +2974,19 @@ export class SettingsOverlay {
     this.bodyEl.scrollTop = prevScrollTop;
 
     if (focusTarget) {
-      const candidate = focusTarget.id
-        ? this.doc.getElementById(focusTarget.id)
-        : focusTarget.attr
-          ? this.drawer.querySelector<HTMLElement>(`[${focusTarget.attr[0]}="${focusTarget.attr[1]}"]`)
-          : null;
+      let candidate: HTMLElement | null = null;
+      if (focusTarget.selectId) {
+        const sel = this.doc.getElementById(focusTarget.selectId);
+        if (sel && sel.tagName === 'SELECT' && this.drawer.contains(sel)) {
+          enhanceSelect(sel as HTMLSelectElement);
+        }
+        candidate = this.drawer.querySelector<HTMLElement>(`[data-select-id="${focusTarget.selectId}"]`)
+          ?? (sel && this.drawer.contains(sel) ? sel : null);
+      } else if (focusTarget.id) {
+        candidate = this.doc.getElementById(focusTarget.id);
+      } else if (focusTarget.attr) {
+        candidate = this.drawer.querySelector<HTMLElement>(`[${focusTarget.attr[0]}="${focusTarget.attr[1]}"]`);
+      }
       if (candidate && this.drawer.contains(candidate) && !candidate.hidden && !candidate.closest?.('[hidden], .dm-settings-miss')) {
         if (candidate !== this.doc.activeElement) {
           this.restoringFocus = true;
@@ -2653,7 +3092,8 @@ export class SettingsOverlay {
         applyThemeMode(this.doc, mode);
         this.callbacks.onThemeChange?.(mode);
         this.emitPatch({ themeMode: mode });
-        this.render();
+        this.syncControlsInPlace();
+        if (this.telemetry) this.drawSparkline(this.telemetry.frameHistoryMs);
       });
       themeSeg.append(btn);
     }
@@ -2810,9 +3250,11 @@ export class SettingsOverlay {
           atmosphere: q.atmosphere, radianceCascades: q.gi2d, giIntensity: q.giIntensity,
           reducePlaneFilters: q.reducePlaneFilters, fogOfWar: !q.reducePlaneFilters,
         };
+        this.inFlightSliderValues.clear();
+        this.supersededSliderValues.clear();
         this.state = { ...this.state, render: nextRender };
         this.emitPatch({ render: nextRender });
-        this.render();
+        this.syncControlsInPlace();
       });
       presetSeg.append(btn);
     }
@@ -2838,27 +3280,30 @@ export class SettingsOverlay {
     // VSync & FPS Limit are mutually exclusive:
     // - VSync ON  <=> { vsync: true, maxFps: 0 } (follow monitor's native refresh rate via AutoVsync)
     // - VSync OFF <=> { vsync: false, maxFps: <cap or 0 for Unlimited> }
-    const rawDisplayHz = this.state.render.displayRefreshHz;
-    const displayHz = typeof rawDisplayHz === 'number' && Number.isFinite(rawDisplayHz) && rawDisplayHz >= 24 && rawDisplayHz <= 1000
-      ? Math.round(rawDisplayHz)
-      : null;
+    const displayHz = this.normalizeDisplayHz(this.state.render.displayRefreshHz);
     const currentMaxFps = this.state.render.maxFps;
     const vsyncActive = this.state.render.vsync && currentMaxFps === 0;
+    const fpsSel = this.el('select', 'dm-setting-select');
+    fpsSel.id = 'dm-opt-max-fps';
 
     card.append(this.buildCheckboxRow(
       'dm-opt-vsync',
       this.t('vsync'),
       vsyncActive,
       (checked) => {
-        if (checked) {
-          this.state = { ...this.state, render: { ...this.state.render, vsync: true, maxFps: 0 } };
-          this.emitPatch({ render: { vsync: true, maxFps: 0 } });
+        const curRender = this.state.render;
+        const curDisplayHz = this.normalizeDisplayHz(curRender.displayRefreshHz);
+        const nextMaxFps = checked
+          ? 0
+          : (curRender.maxFps > 0 ? curRender.maxFps : (curDisplayHz ?? 60));
+        this.state = { ...this.state, render: { ...curRender, vsync: checked, maxFps: nextMaxFps } };
+        this.emitPatch({ render: { vsync: checked, maxFps: nextMaxFps } });
+        const targetVal = checked ? 'vsync' : String(nextMaxFps);
+        if (this.selectHasOption(fpsSel, targetVal)) {
+          this.syncControlsInPlace();
         } else {
-          const fallbackCap = currentMaxFps > 0 ? currentMaxFps : (displayHz ?? 60);
-          this.state = { ...this.state, render: { ...this.state.render, vsync: false, maxFps: fallbackCap } };
-          this.emitPatch({ render: { vsync: false, maxFps: fallbackCap } });
+          this.render();
         }
-        this.render();
       },
       this.t('tipVsync'),
     ));
@@ -2866,8 +3311,6 @@ export class SettingsOverlay {
     // FPS Limit dropdown ('vsync' = Match Display Refresh Rate, fixed caps incl. display Hz, '0' = Unlimited)
     const fpsRow = this.attachTooltip(this.el('label', 'dm-setting-row'), this.t('tipMaxFps'));
     fpsRow.append(this.el('span', '', this.t('maxFps')));
-    const fpsSel = this.el('select', 'dm-setting-select');
-    fpsSel.id = 'dm-opt-max-fps';
 
     const vsyncOpt = this.doc.createElement('option');
     vsyncOpt.value = 'vsync';
@@ -2877,10 +3320,7 @@ export class SettingsOverlay {
     if (vsyncActive) vsyncOpt.selected = true;
     fpsSel.append(vsyncOpt);
 
-    const fpsCaps = new Set<number>([30, 60, 90, 120, 144, 165, 240]);
-    if (displayHz) fpsCaps.add(displayHz);
-    if (Number.isFinite(currentMaxFps) && currentMaxFps > 0) fpsCaps.add(currentMaxFps);
-    const sortedCaps = Array.from(fpsCaps).sort((a, b) => a - b);
+    const sortedCaps = this.computeFpsCapOptions(this.state.render);
     for (const cap of sortedCaps) {
       const opt = this.doc.createElement('option');
       opt.value = String(cap);
@@ -2905,7 +3345,14 @@ export class SettingsOverlay {
         this.state = { ...this.state, render: { ...this.state.render, vsync: false, maxFps: v } };
         this.emitPatch({ render: { vsync: false, maxFps: v } });
       }
-      this.render();
+      const nextVal = this.state.render.vsync && this.state.render.maxFps === 0
+        ? 'vsync'
+        : String(this.state.render.maxFps);
+      if (this.selectHasOption(fpsSel, nextVal)) {
+        this.syncControlsInPlace();
+      } else {
+        this.render();
+      }
     });
     fpsRow.append(fpsSel);
     card.append(fpsRow);
@@ -3047,7 +3494,7 @@ export class SettingsOverlay {
     }
     card.append(this.buildSliderRow('dm-opt-dust', this.t('dustDensity'), this.state.render.dustDensity ?? .35,
       0, 1, .05, v => Math.round(v * 100) + '%', dustDensity => {
-        this.state.render.dustDensity = dustDensity;
+        this.state = { ...this.state, render: { ...this.state.render, dustDensity } };
         this.emitPatch({render:{dustDensity}});
       }, undefined, this.t('tipDustDensity')));
     for (const [field, labelKey, tipKey] of [
@@ -3057,13 +3504,13 @@ export class SettingsOverlay {
       ['atmosphere', 'atmosphere', 'tipAtmosphere'],
     ] as const) {
       card.append(this.buildCheckboxRow('dm-opt-' + field, this.t(labelKey), !!this.state.render[field], checked => {
-        this.state.render = { ...this.state.render, [field]: checked };
+        this.state = { ...this.state, render: { ...this.state.render, [field]: checked } };
         this.emitPatch({ render: { [field]: checked } });
       }, this.t(tipKey)));
     }
     card.append(this.buildSliderRow('dm-opt-sharpening', this.t('sharpening'), this.state.render.sharpening ?? 0,
       0, 1, 0.05, v => Math.round(v * 100) + '%', v => {
-        this.state.render.sharpening = v;
+        this.state = { ...this.state, render: { ...this.state.render, sharpening: v } };
         this.emitPatch({ render: { sharpening: v } });
       }, undefined, this.t('tipSharpening')));
     card.append(
@@ -3681,11 +4128,27 @@ export class SettingsOverlay {
     const out = this.doc.createElement('output');
     out.htmlFor = id;
     out.textContent = format(value);
+    input.addEventListener('pointerdown', (e) => {
+      if (input.disabled) return;
+      if (typeof (e as PointerEvent).button === 'number' && (e as PointerEvent).button !== 0) return;
+      this.activeDragSliderId = id;
+      this.supersededSliderValues.delete(id);
+    });
     input.addEventListener('input', () => {
       const v = Number(input.value);
       out.textContent = format(v);
+      if (this.isNative && Number.isFinite(v)) {
+        let q = this.inFlightSliderValues.get(id);
+        if (!q) {
+          q = [];
+          this.inFlightSliderValues.set(id, q);
+        }
+        q.push(v);
+        if (q.length > 64) q.splice(0, q.length - 64);
+      }
       onInput(v);
     });
+    this.sliderRefs.set(id, { input, output: out, format });
     row.append(left, input, out);
     return row;
   }

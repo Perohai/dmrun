@@ -2061,8 +2061,8 @@ export class NativeShell extends InGameShellController {
       this.applyStandaloneGameWindowsSetting(rawStandalone);
     }
     this.lastSettingsState = this.lastSettingsState ? { ...this.lastSettingsState, ...m } : { ...m };
-    this.settingsOverlay.applySettingsState(m);
-    this._launcher?.applySettingsState(m);
+    if (this._launcher) this._launcher.applySettingsState(m);
+    else this.settingsOverlay.applySettingsState(m);
   }
 
   private handleNativeTelemetry(m: NativeTelemetryMsg): void {
