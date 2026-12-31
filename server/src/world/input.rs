@@ -617,6 +617,19 @@ impl Vm {
             crate::replay::record_raw_input(self, client, raw);
         }
         let Ok(msg) = serde_json::from_str::<serde_json::Value>(raw) else { return };
+        // The action itself still reads the old value, as in DreamDaemon.
+        if self.dispatch_input(client, &msg) {
+            self.note_client_action(client);
+        }
+    }
+
+    fn note_client_action(&mut self, client: ObjId) {
+        if let Some(conn) = self.clients.get_mut(&client) {
+            conn.last_action = self.time;
+        }
+    }
+
+    fn dispatch_input(&mut self, client: ObjId, msg: &serde_json::Value) -> bool {
         if msg["t"] == "movement_trace" {
             if let Some(enabled) = msg["enabled"].as_bool() {
                 if let Some(conn) = self.clients.get(&client) {
@@ -625,10 +638,11 @@ impl Vm {
                 }
                 self.subscribe_move_trace(client, enabled);
             }
-            return;
+            return false;
         }
         if msg["t"] == "native_question" {
-            return self.answer_native_question(client, &msg);
+            self.answer_native_question(client, msg);
+            return false;
         }
         match msg["t"].as_str() {
             Some("winget_reply") => {
@@ -661,7 +675,7 @@ impl Vm {
                         *slot = Some(values);
                     }
                 }
-                return;
+                return false;
             }
             Some("prompt_reply") => {
                 // Accept the first valid reply from the connection that owns the prompt,
@@ -709,7 +723,7 @@ impl Vm {
                         }
                     }
                 }
-                return;
+                return false;
             }
             _ => {}
         }
@@ -717,16 +731,17 @@ impl Vm {
             | "native_mouse_down" | "native_mouse_up" | "native_mouse_drop")) {
             if let Some(native) = self.clients.get_mut(&client).and_then(|c| c.native.as_mut()) { native.note_action(); }
         }
-        let Some(mob) = self.client_mob(client) else { return };
+        let Some(mob) = self.client_mob(client) else { return false };
         let usr = Value::Ref(mob);
         let mut resolve_cmd: Option<(Vec<String>, bool)> = None;
         let mut track_early_view = false;
+        let mut counts_as_action = true;
         // (target, owner, proc, args): the call runs as its own task.
         let call: (Value, Option<dm::objtree::NodeIndex>, String, Vec<(Option<String>, Value)>) = match msg["t"].as_str() {
             Some("move") => {
                 let dir = msg["dir"].as_i64().unwrap_or(0) as i32;
                 if ![1, 2, 4, 8, 5, 6, 9, 10].contains(&dir) {
-                    return;
+                    return false;
                 }
                 let pre_pose = self.early_view_snapshot_pose(client);
                 if self.coords(mob).is_some() {
@@ -736,22 +751,22 @@ impl Vm {
                 }
                 self.direction_input(client, mob, dir);
                 self.maybe_flush_early_client_view(client, pre_pose);
-                return;
+                return true;
             }
             Some("native_verb") => {
-                let Some(id) = msg["id"].as_u64().and_then(|v| u16::try_from(v).ok()) else { return };
-                let Some(NativeCall { verb, holder, exec_owner, is_atom_target }) = self.native_verb_call(client, mob, id, &msg) else { return };
-                let Some(raw_args) = msg["args"].as_array() else { return };
-                let Some(params) = self.verb_parameters(exec_owner, &verb.proc) else { return };
-                if raw_args.len() != verb.args.len() || raw_args.len() != params.len() { return; }
-                let Some(native) = self.clients.get(&client).and_then(|c| c.native.as_ref()) else { return };
+                let Some(id) = msg["id"].as_u64().and_then(|v| u16::try_from(v).ok()) else { return false };
+                let Some(NativeCall { verb, holder, exec_owner, is_atom_target }) = self.native_verb_call(client, mob, id, msg) else { return false };
+                let Some(raw_args) = msg["args"].as_array() else { return false };
+                let Some(params) = self.verb_parameters(exec_owner, &verb.proc) else { return false };
+                if raw_args.len() != verb.args.len() || raw_args.len() != params.len() { return false; }
+                let Some(native) = self.clients.get(&client).and_then(|c| c.native.as_ref()) else { return false };
                 let Some(args) = raw_args.iter().zip(params).enumerate()
                     .map(|(i, (raw, param))| {
                         self.native_verb_argument(client, mob, param, verb.args[i].0, native.list_index(id, i), raw).map(|value| (None, value))
                     })
                     .collect::<Option<Vec<_>>>()
                 else {
-                    return;
+                    return false;
                 };
                 if let Some(native) = self.clients.get_mut(&client).and_then(|c| c.native.as_mut()) {
                     for (i, raw) in raw_args.iter().enumerate() {
@@ -762,12 +777,15 @@ impl Vm {
                 if check_in_list {
                     let proc_name = verb.proc;
                     let verb_owner = verb.owner;
+                    let accepted = std::rc::Rc::new(std::cell::Cell::new(true));
+                    let accepted_in_task = accepted.clone();
                     self.top_level(move |vm| {
                         let _roots = crate::gc::TemporaryRoots::new(vm);
                         for (_, v) in &args {
                             vm.gc_push_root(v.clone());
                         }
                         if !vm.validate_native_verb_in_lists(client, mob, holder, exec_owner, verb_owner, &proc_name, is_atom_target, &args)? {
+                            accepted_in_task.set(false);
                             return Ok(Value::Null);
                         }
                         if crate::replay_visual::capturing_inputs() {
@@ -794,7 +812,7 @@ impl Vm {
                             vm.call_proc(target, &proc_name, args, usr)
                         }
                     });
-                    return;
+                    return accepted.get();
                 }
                 if crate::replay_visual::capturing_inputs() {
                     let first_arg = args.first().and_then(|(_, v)| match v {
@@ -835,7 +853,7 @@ impl Vm {
                         let pre_pose = self.early_view_snapshot_pose(client);
                         self.direction_input(client, mob, dir);
                         self.maybe_flush_early_client_view(client, pre_pose);
-                        return;
+                        return true;
                     }
                     // A command no verb understands goes to client.Command() when the game defines it.
                     let mut t = Some(client_ty);
@@ -860,7 +878,8 @@ impl Vm {
                     if kind == "cmd" {
                         self.send(client, json!({ "t": "msg", "text": format!("Unknown verb: {verb}") }));
                     }
-                    return;
+                    // DreamDaemon resets inactivity on any non-empty command line, even if no verb matches.
+                    return kind == "command" && !verb.is_empty();
                 };
                 if crate::replay_visual::capturing_inputs() {
                     let first_arg = (!text_arg.is_empty()).then_some(text_arg.as_str());
@@ -882,7 +901,7 @@ impl Vm {
                         );
                     }
                 }
-                let Some(params) = self.verb_parameters(owner, &verb) else { return; };
+                let Some(params) = self.verb_parameters(owner, &verb) else { return false; };
                 // Words of the command line; "quoted text" is one word.
                 let mut words: Vec<String> = Vec::new();
                 let mut rest = text_arg.trim();
@@ -923,7 +942,7 @@ impl Vm {
                     let missing = &params[raw_args.len()..];
                     let needs_prompt = missing.iter().any(|p| !accepts_null(p) && has_prompt(p));
                     if needs_prompt && self.client_pending_prompts(client) > 0 {
-                        return;
+                        return false;
                     }
                     resolve_cmd = Some((raw_args, needs_prompt));
                     Vec::new()
@@ -931,16 +950,16 @@ impl Vm {
                 (target, Some(owner), verb, args)
             }
             Some(kind @ ("native_click" | "native_dblclick" | "native_mouse_down" | "native_mouse_up")) => {
-                if self.clients.get(&client).is_none_or(|c| c.native.is_none()) { return; }
+                if self.clients.get(&client).is_none_or(|c| c.native.is_none()) { return false; }
                 let target = self.resolve_native_pointed(client, mob, &msg["target"]);
                 let location = target.as_ref().and_then(|(id, ..)| self.resolve_native_mouse_loc(client, mob, *id, &msg["loc"]));
                 if crate::byond_native::click_stats() {
                     let refused = if target.is_none() { Some("target") } else if location.is_none() { Some("loc") } else { None };
-                    eprintln!("[native-click] {}", self.describe_native_click(client, mob, &msg, refused));
+                    eprintln!("[native-click] {}", self.describe_native_click(client, mob, msg, refused));
                 }
-                let (Some((obj_opt, object, _)), Some((_, location, _))) = (target, location) else { return };
-                let Some(control) = msg["control"].as_str() else { return };
-                let params = Self::resolve_native_params(&msg);
+                let (Some((obj_opt, object, _)), Some((_, location, _))) = (target, location) else { return false };
+                let Some(control) = msg["control"].as_str() else { return false };
+                let params = Self::resolve_native_params(msg);
                 let proc_name = match kind {
                     "native_click" => "Click",
                     "native_dblclick" => "DblClick",
@@ -951,7 +970,7 @@ impl Vm {
                     && matches!(kind, "native_click" | "native_dblclick")
                 {
                     if let Some(target_id) = obj_opt {
-                        let (button, shift, ctrl, alt) = Self::replay_parse_click_mods(&msg, Some(&params));
+                        let (button, shift, ctrl, alt) = Self::replay_parse_click_mods(msg, Some(&params));
                         let is_hud = matches!(location, Value::Null);
                         let target_name = self.replay_atom_name(target_id);
                         let hud_name = if is_hud { target_name.as_str() } else { "" };
@@ -977,11 +996,11 @@ impl Vm {
                 )
             }
             Some("native_mouse_hover") => {
-                if self.clients.get(&client).is_none_or(|c| c.native.is_none()) { return; }
-                let Some((obj_opt, object, _)) = self.resolve_native_pointed(client, mob, &msg["target"]) else { return };
-                let Some((loc_opt, location, loc_text)) = self.resolve_native_mouse_loc(client, mob, obj_opt, &msg["loc"]) else { return };
-                let Some(control) = msg["control"].as_str() else { return };
-                let params = Self::resolve_native_params(&msg);
+                if self.clients.get(&client).is_none_or(|c| c.native.is_none()) { return false; }
+                let Some((obj_opt, object, _)) = self.resolve_native_pointed(client, mob, &msg["target"]) else { return false };
+                let Some((loc_opt, location, loc_text)) = self.resolve_native_mouse_loc(client, mob, obj_opt, &msg["loc"]) else { return false };
+                let Some(control) = msg["control"].as_str() else { return false };
+                let params = Self::resolve_native_params(msg);
                 let prev_hover = self
                     .clients
                     .get(&client)
@@ -1029,8 +1048,8 @@ impl Vm {
                 )
             }
             Some("native_mouse_left") => {
-                let Some(prev) = self.clients.get_mut(&client).and_then(|c| c.native.as_mut()).and_then(|n| n.hover.take()) else { return };
-                if prev.obj.is_some_and(|id| self.obj(id).is_none()) { return; }
+                let Some(prev) = self.clients.get_mut(&client).and_then(|c| c.native.as_mut()).and_then(|n| n.hover.take()) else { return false };
+                if prev.obj.is_some_and(|id| self.obj(id).is_none()) { return false; }
                 let object = prev.obj.map_or(Value::Null, Value::Ref);
                 let location = match (prev.loc.filter(|&id| self.obj(id).is_some()), prev.loc_text) {
                     (Some(id), _) => Value::Ref(id),
@@ -1041,13 +1060,13 @@ impl Vm {
                 (Value::Ref(client), None, "MouseExited".into(), args.map(|arg| (None, arg)).to_vec())
             }
             Some("native_mouse_wheel") => {
-                if self.clients.get(&client).is_none_or(|c| c.native.is_none()) { return; }
-                let Some((obj_opt, object, _)) = self.resolve_native_pointed(client, mob, &msg["target"]) else { return };
-                let Some((_, location, _)) = self.resolve_native_mouse_loc(client, mob, obj_opt, &msg["loc"]) else { return };
-                let Some(dx) = msg["dx"].as_f64() else { return };
-                let Some(dy) = msg["dy"].as_f64() else { return };
+                if self.clients.get(&client).is_none_or(|c| c.native.is_none()) { return false; }
+                let Some((obj_opt, object, _)) = self.resolve_native_pointed(client, mob, &msg["target"]) else { return false };
+                let Some((_, location, _)) = self.resolve_native_mouse_loc(client, mob, obj_opt, &msg["loc"]) else { return false };
+                let Some(dx) = msg["dx"].as_f64() else { return false };
+                let Some(dy) = msg["dy"].as_f64() else { return false };
                 let control = msg["control"].as_str().map(Value::str).unwrap_or(Value::Null);
-                let params = Self::resolve_native_params(&msg);
+                let params = Self::resolve_native_params(msg);
                 (
                     Value::Ref(client),
                     None,
@@ -1063,14 +1082,14 @@ impl Vm {
                 )
             }
             Some(kind @ ("native_mouse_drag" | "native_mouse_drop")) => {
-                if self.clients.get(&client).is_none_or(|c| c.native.is_none()) { return; }
-                let Some((src_opt, src, _)) = self.resolve_native_pointed(client, mob, &msg["src"]) else { return };
-                let Some((over_opt, over, _)) = self.resolve_native_pointed(client, mob, &msg["over"]) else { return };
-                let Some((_, src_loc, _)) = self.resolve_native_mouse_loc(client, mob, src_opt, &msg["src_loc"]) else { return };
-                let Some((_, over_loc, _)) = self.resolve_native_mouse_loc(client, mob, over_opt, &msg["over_loc"]) else { return };
+                if self.clients.get(&client).is_none_or(|c| c.native.is_none()) { return false; }
+                let Some((src_opt, src, _)) = self.resolve_native_pointed(client, mob, &msg["src"]) else { return false };
+                let Some((over_opt, over, _)) = self.resolve_native_pointed(client, mob, &msg["over"]) else { return false };
+                let Some((_, src_loc, _)) = self.resolve_native_mouse_loc(client, mob, src_opt, &msg["src_loc"]) else { return false };
+                let Some((_, over_loc, _)) = self.resolve_native_mouse_loc(client, mob, over_opt, &msg["over_loc"]) else { return false };
                 let src_ctrl = msg["src_control"].as_str().map(Value::str).unwrap_or(Value::Null);
                 let over_ctrl = msg["over_control"].as_str().map(Value::str).unwrap_or(Value::Null);
-                let params = Self::resolve_native_params(&msg);
+                let params = Self::resolve_native_params(msg);
                 let proc_name = if kind == "native_mouse_drag" { "MouseDrag" } else { "MouseDrop" };
                 if kind == "native_mouse_drop" && crate::replay_visual::capturing_inputs() {
                     if let (Some(from_id), Some(to_id)) = (src_opt, over_opt) {
@@ -1100,12 +1119,12 @@ impl Vm {
             Some("click") => {
                 let id = ObjId(msg["id"].as_u64().unwrap_or(0) as u32);
                 // Clicks require a visible atom or this client's own HUD.
-                let Some((object @ Value::Ref(target_id), location)) = self.mouse_target(client, mob, id) else { return };
-                let params = Self::mouse_params(&msg);
-                let control = Self::mouse_control(&msg);
+                let Some((object @ Value::Ref(target_id), location)) = self.mouse_target(client, mob, id) else { return false };
+                let params = Self::mouse_params(msg);
+                let control = Self::mouse_control(msg);
                 let kind = if msg["double"].as_bool() == Some(true) { "DblClick" } else { "Click" };
                 if crate::replay_visual::capturing_inputs() {
-                    let (button, shift, ctrl, alt) = Self::replay_parse_click_mods(&msg, None);
+                    let (button, shift, ctrl, alt) = Self::replay_parse_click_mods(msg, None);
                     let is_hud = matches!(location, Value::Null);
                     let target_name = self.replay_atom_name(target_id);
                     let hud_name = if is_hud { target_name.as_str() } else { "" };
@@ -1131,11 +1150,11 @@ impl Vm {
             }
             Some("mouse_wheel") => {
                 let id = ObjId(msg["id"].as_u64().unwrap_or(0) as u32);
-                let Some((object, location)) = self.mouse_target(client, mob, id) else { return };
+                let Some((object, location)) = self.mouse_target(client, mob, id) else { return false };
                 let dx = msg["dx"].as_f64().unwrap_or(0.0) as f32;
                 let dy = msg["dy"].as_f64().unwrap_or(0.0) as f32;
-                let params = Self::mouse_params(&msg);
-                let control = Self::mouse_control(&msg);
+                let params = Self::mouse_params(msg);
+                let control = Self::mouse_control(msg);
                 (
                     Value::Ref(client),
                     None,
@@ -1159,10 +1178,10 @@ impl Vm {
                     // atom under the cursor was deleted or left view mid-flight; otherwise full-auto weapons
                     // stay stuck firing and HUD action-button drags never receive their drop notification.
                     None if matches!(kind, "mouse_up" | "mouse_drop") => (Value::Null, Value::Null),
-                    None => return,
+                    None => return false,
                 };
-                let params = Self::mouse_params(&msg);
-                let control = Self::mouse_control(&msg);
+                let params = Self::mouse_params(msg);
+                let control = Self::mouse_control(msg);
                 if kind == "mouse_down" {
                     self.gc_retain(&object);
                     self.gc_retain(&location);
@@ -1176,7 +1195,7 @@ impl Vm {
                     }
                 }
                 let (name, args) = if kind == "mouse_drag" || kind == "mouse_drop" {
-                    let Some((src, src_loc, src_ctrl)) = self.mouse_down.get(&client).cloned() else { return };
+                    let Some((src, src_loc, src_ctrl)) = self.mouse_down.get(&client).cloned() else { return false };
                     if kind == "mouse_drop" && crate::replay_visual::capturing_inputs() {
                         if let (Some(from_id), Some(to_id)) = (src.as_ref(), object.as_ref()) {
                             crate::replay_visual::record_input_drag(
@@ -1206,9 +1225,12 @@ impl Vm {
             // (MouseExited), or over the same one (MouseMove).
             Some(kind @ ("mouse_entered" | "mouse_exited" | "mouse_move")) => {
                 let id = ObjId(msg["id"].as_u64().unwrap_or(0) as u32);
-                let Some((object, location)) = self.mouse_target(client, mob, id) else { return };
-                let params = Self::mouse_params(&msg);
-                let control = Self::mouse_control(&msg);
+                let Some((object, location)) = self.mouse_target(client, mob, id) else { return false };
+                // Web/Native-shell emits synthetic mouse_entered/mouse_exited when sprites pass
+                // under a stationary cursor; do not let those reset AFK timers.
+                counts_as_action = kind == "mouse_move";
+                let params = Self::mouse_params(msg);
+                let control = Self::mouse_control(msg);
                 let name = match kind {
                     "mouse_entered" => "MouseEntered",
                     "mouse_exited" => "MouseExited",
@@ -1225,13 +1247,13 @@ impl Vm {
                     name.clear();
                 }
                 self.select_stat_panel(client, &name);
-                return;
+                return false;
             }
             // Clicking an object listed in an info panel: client.Click(object).
             Some("stat_click") => {
                 let id = ObjId(msg["id"].as_u64().unwrap_or(0) as u32);
                 if self.obj(id).is_none() || !self.clients.get(&client).is_some_and(|c| c.stat_ids.contains(&id)) {
-                    return;
+                    return false;
                 }
                 if crate::replay_visual::capturing_inputs() {
                     let target_name = self.replay_atom_name(id);
@@ -1255,20 +1277,20 @@ impl Vm {
                 // Keep well below MAX_WS_INPUT (1 MiB) while allowing large TGUI payloads
                 // such as `asset_cache_preload_data=...`, and drop instead of truncating mid-JSON.
                 const MAX_TOPIC_HREF: usize = 256 * 1024;
-                let href = msg["href"].as_str().unwrap_or("");
+                let Some(href) = msg["href"].as_str() else { return false };
                 if href.len() > MAX_TOPIC_HREF {
                     eprintln!(
                         "[topic] dropping oversized href ({} bytes > {MAX_TOPIC_HREF}) from client {:?}",
                         href.len(),
                         client
                     );
-                    return;
+                    return false;
                 }
                 let query = href.trim_start_matches("byond://").trim_start_matches('?');
                 let mut f = Frame::new(Value::Null, usr.clone());
                 let params = match self.native_ext(&mut f, "params2list", &[Value::str(query)]) {
                     Ok(Some(v)) => v,
-                    _ => return,
+                    _ => return false,
                 };
                 let resolve_hsrc_text = |t: &crate::text::Text| -> Option<ObjId> {
                     let raw = t.flat();
@@ -1340,28 +1362,28 @@ impl Vm {
                         }
                     }
                 }
-                return;
+                return false;
             }
             Some(kind @ ("context_menu" | "invoke_obj_verb")) => {
-                let Some(id) = msg["id"].as_u64().and_then(|id| u32::try_from(id).ok()).map(ObjId) else { return };
+                let Some(id) = msg["id"].as_u64().and_then(|id| u32::try_from(id).ok()).map(ObjId) else { return false };
                 if kind == "context_menu" {
-                    self.send_context_menu(client, mob, id, &msg);
+                    return self.send_context_menu(client, mob, id, msg);
                 } else if let Some(name) = msg["proc"].as_str() {
-                    self.invoke_context_verb(client, mob, id, name, msg["holder"].as_u64());
+                    return self.invoke_context_verb(client, mob, id, name, msg["holder"].as_u64());
                 }
-                return;
+                return false;
             }
             Some("inspect") => {
                 let id = ObjId(msg["id"].as_u64().unwrap_or(0) as u32);
                 self.handle_inspect(client, mob, id);
-                return;
+                return false;
             }
             Some("telemetry") => {
                 let stats = self.server_stats_json();
                 self.send(client, stats);
-                return;
+                return false;
             }
-            _ => return,
+            _ => return false,
         };
         let (target, owner, proc_name, mut args) = call;
         let early_pre_pose = track_early_view
@@ -1392,6 +1414,7 @@ impl Vm {
         if early_pre_pose.is_some() {
             self.maybe_flush_early_client_view(client, early_pre_pose);
         }
+        counts_as_action
     }
 
     /// A direction key or skin command: the game's client.North() and the like
@@ -1746,6 +1769,198 @@ mod tests {
         let got = vm.call_proc(Value::Ref(client), "take_calls", vec![], Value::Null).unwrap();
         assert_eq!(vm.flat(&got).as_ref(), "Northeast");
         assert_eq!(vm.clients[&client].last_input_seq, Some(4));
+    }
+
+    #[test]
+    fn inactivity_counts_from_the_last_player_action() {
+        for vm_enabled in [false, true] {
+            let mut vm = test_vm(r#"
+/world
+    maxx = 3
+    maxy = 3
+    maxz = 1
+    tick_lag = 0.5
+/mob/Login()
+    ..()
+    loc = locate(2, 2, 1)
+/client/var/in_topic
+/client/Topic(href)
+    in_topic = inactivity
+/client/proc/idle()
+    return inactivity
+/client/proc/is_afk(limit)
+    if(inactivity > limit)
+        return inactivity
+    return FALSE
+/client/proc/try_write_self()
+    try
+        inactivity = 999
+        return "wrote"
+    catch(var/exception/E)
+        return E.name
+/mob/proc/idle()
+    return client.inactivity
+/mob/proc/hot_idle(rounds)
+    var/last = 0
+    for(var/i = 1 to rounds)
+        last = client.inactivity
+    return last
+/mob/proc/try_write_ext()
+    try
+        client.inactivity = 999
+        return "wrote"
+    catch(var/exception/E)
+        return E.name
+/mob/proc/try_write_vars()
+    try
+        client.vars["inactivity"] = 999
+        return "wrote"
+    catch(var/exception/E)
+        return E.name
+/mob/proc/try_del_inactivity()
+    try
+        del(client.inactivity)
+        return "deleted"
+    catch(var/exception/E)
+        return E.name
+"#);
+            vm.vm_enabled = vm_enabled;
+            let (tx, _rx) = std::sync::mpsc::channel();
+            let client = vm.connect(&Login { key: "Idler".into(), locale: "en".into(), token: String::new(),
+                cid: String::new(), address: "127.0.0.1".into(), view_delta: false }, crate::net::WsOut::from_channel(tx));
+            let mob = vm.client_mob(client).unwrap();
+            let idle = |vm: &mut Vm| {
+                let own = vm.call_proc(Value::Ref(client), "idle", vec![], Value::Null).unwrap().as_num();
+                let through_mob = vm.call_proc(Value::Ref(mob), "idle", vec![], Value::Null).unwrap().as_num();
+                let via_vars = vm.get_var(&Value::Ref(client), "inactivity").unwrap().as_num();
+                assert_eq!(own, through_mob, "vm={vm_enabled}");
+                assert_eq!(own, via_vars, "vm={vm_enabled}");
+                own.unwrap()
+            };
+            let wait = |vm: &mut Vm| for _ in 0..10 { vm.tick(); };
+            assert_eq!(idle(&mut vm), 0.0);
+            wait(&mut vm);
+            assert_eq!(idle(&mut vm), 5.0);
+
+            // Warm bytecode + Cranelift JIT paths (when compiled with --features jit)
+            // reading both bare `inactivity` and `client.inactivity`.
+            for _ in 0..64 {
+                assert_eq!(idle(&mut vm), 5.0, "vm={vm_enabled}");
+                let hot = vm.call_proc(Value::Ref(mob), "hot_idle", vec![(None, Value::Num(32.0))], Value::Null).unwrap().as_num();
+                assert_eq!(hot, Some(5.0), "vm={vm_enabled}");
+            }
+            let afk = vm.call_proc(Value::Ref(client), "is_afk", vec![(None, Value::Num(3.0))], Value::Null).unwrap();
+            assert_eq!(afk.as_num(), Some(5.0));
+
+            // Read-only guard: writes and del(client.inactivity) must fail and leave the computed value intact.
+            for (target, proc_name) in [
+                (client, "try_write_self"),
+                (mob, "try_write_ext"),
+                (mob, "try_write_vars"),
+            ] {
+                let res = vm.call_proc(Value::Ref(target), proc_name, vec![], Value::Null).unwrap();
+                assert_eq!(vm.flat(&res).as_ref(), "Cannot write to client.inactivity.", "{proc_name} vm={vm_enabled}");
+                assert_eq!(idle(&mut vm), 5.0, "{proc_name} vm={vm_enabled}");
+            }
+            let del_res = vm.call_proc(Value::Ref(mob), "try_del_inactivity", vec![], Value::Null).unwrap();
+            assert_eq!(vm.flat(&del_res).as_ref(), "bad del", "vm={vm_enabled}");
+            assert_eq!(idle(&mut vm), 5.0, "vm={vm_enabled}");
+
+            // Replies, telemetry, malformed/spoofed inputs, and synthetic Web hover enter/exit do not reset inactivity.
+            let turf_id = vm.grid.get(&(2, 2, 1)).copied().unwrap();
+            let non_actions = [
+                r#"{"t":"winget_reply","id":1,"values":{}}"#.to_string(),
+                r#"{"t":"prompt_reply","id":1,"value":"x"}"#.to_string(),
+                r#"{"t":"telemetry"}"#.to_string(),
+                r#"{"t":"move","dir":99}"#.to_string(),
+                r#"{"t":"command","text":""}"#.to_string(),
+                r#"{"t":"topic"}"#.to_string(),
+                r#"{"t":"native_mouse_hover"}"#.to_string(),
+                r#"{"t":"native_click"}"#.to_string(),
+                r#"{"t":"click","id":999999}"#.to_string(),
+                r#"{"t":"mouse_drag","id":1}"#.to_string(),
+                format!(r#"{{"t":"mouse_entered","id":{}}}"#, turf_id.0),
+                format!(r#"{{"t":"mouse_exited","id":{}}}"#, turf_id.0),
+            ];
+            for msg in &non_actions {
+                vm.handle_input(client, msg);
+                assert_eq!(idle(&mut vm), 5.0, "{msg} vm={vm_enabled}");
+            }
+
+            // Accepted actions reset inactivity after the handler observes the prior value.
+            vm.handle_input(client, r#"{"t":"topic","href":"?x=1"}"#);
+            assert_eq!(vm.get_var(&Value::Ref(client), "in_topic").unwrap().as_num(), Some(5.0));
+            assert_eq!(idle(&mut vm), 0.0);
+            for action in [
+                r#"{"t":"move","dir":1}"#.to_string(),
+                r#"{"t":"command","text":"nosuchverb"}"#.to_string(),
+                format!(r#"{{"t":"click","id":{}}}"#, turf_id.0),
+                format!(r#"{{"t":"mouse_move","id":{}}}"#, turf_id.0),
+            ] {
+                wait(&mut vm);
+                assert_eq!(idle(&mut vm), 5.0, "{action} vm={vm_enabled}");
+                vm.handle_input(client, &action);
+                assert_eq!(idle(&mut vm), 0.0, "{action} vm={vm_enabled}");
+            }
+        }
+    }
+
+    #[test]
+    fn native_accepted_and_rejected_actions_inactivity() {
+        let mut vm = test_vm(r#"
+/world
+    maxx = 3
+    maxy = 3
+    maxz = 1
+    tick_lag = 0.5
+/mob/Login()
+    ..()
+    loc = locate(2, 2, 1)
+/client/proc/idle()
+    return inactivity
+"#);
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let client = vm.connect(
+            &Login {
+                key: "NativeIdler".into(),
+                locale: "en".into(),
+                token: String::new(),
+                cid: String::new(),
+                address: "127.0.0.1".into(),
+                view_delta: false,
+            },
+            crate::net::WsOut::from_native_channel(tx),
+        );
+        let wait = |vm: &mut Vm| for _ in 0..10 { vm.tick(); };
+        let idle = |vm: &mut Vm| {
+            vm.call_proc(Value::Ref(client), "idle", vec![], Value::Null)
+                .unwrap()
+                .as_num()
+                .unwrap()
+        };
+        wait(&mut vm);
+        assert_eq!(idle(&mut vm), 5.0);
+
+        // Malformed / rejected native inputs must NOT reset inactivity.
+        for rejected in [
+            r#"{"t":"native_click"}"#,
+            r#"{"t":"native_mouse_hover"}"#,
+            r#"{"t":"native_click","target":{"kind":"ref","id":999999},"loc":{"kind":"turf","x":2,"y":2},"control":"mapwindow.map"}"#,
+        ] {
+            vm.handle_input(client, rejected);
+            assert_eq!(idle(&mut vm), 5.0, "{rejected}");
+        }
+
+        // Real accepted native hover and click on a visible turf DO reset inactivity.
+        for accepted in [
+            r#"{"t":"native_mouse_hover","target":{"kind":"turf","x":2,"y":2},"loc":{"kind":"turf","x":2,"y":2},"control":"mapwindow.map","raw_params":""}"#,
+            r#"{"t":"native_click","target":{"kind":"turf","x":2,"y":2},"loc":{"kind":"turf","x":2,"y":2},"control":"mapwindow.map","raw_params":"left=1"}"#,
+        ] {
+            vm.handle_input(client, accepted);
+            assert_eq!(idle(&mut vm), 0.0, "{accepted}");
+            wait(&mut vm);
+            assert_eq!(idle(&mut vm), 5.0, "{accepted}");
+        }
     }
 
     #[test]
