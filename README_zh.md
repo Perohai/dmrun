@@ -75,8 +75,8 @@ DMRun 可以直接运行**未经修改的 DreamMaker（`.dme`）项目**（如 `
 - **VS Code / Cursor / Windsurf / VSCodium**：在 Visual Studio Marketplace 一键安装 [**DMRun（`DMRun.vscode-dmrun`）**](https://marketplace.visualstudio.com/items?itemName=DMRun.vscode-dmrun)——自带跨平台 `dmrun` / `dmrun-lsp` / `dmrun-dap`、完整图标渲染 `.dmm` 地图预览、无损 `.dmi` 精灵编辑器、一键启动世界/热重载/打开 Studio 侧边栏、SS13 `-D CBT` 自动探测、引擎 Rust 源码悬停速查以及 8 语言本地化。详见 [`tools/vscode-dmrun/README.md`](tools/vscode-dmrun/README.md)。
 - **Zed 编辑器**：原生 DM 扩展（`tools/zed-dmrun`），集成 Tree-sitter 与 `dmrun-lsp`。
 - **AI Agent（Antigravity / Claude Code / Cursor / Codex / OpenCode）**：
-  - **统一 MCP 服务（`dmrun-lsp --mcp` / `@dmrun/mcp`）**：一次暴露 16 个工具，覆盖 DM 语义查询与编译/`icon_state` 诊断、DMRun 引擎源码速查、SS13 `.dmm` 工程检查器与原子无损地图修补、`.dmi`/GAGS 资产检查、无头跑服验错、实机热重载以及交互式 `dmrun-dap` 断点/变量/表达式求值调试。
-  - **标准 Agent 插件包（[`tools/dmrun-agent-plugin/`](tools/dmrun-agent-plugin/README.md)）**：同时提供 Antigravity（`plugin.json` + `mcp_config.json`）与 Claude Code（`.claude-plugin/` + `.lsp.json`，支持 `/plugin marketplace add sernseek/dmrun`）规范，内置 3 个按需技能手册、护栏规则与只读审查子代理 `dm-reviewer`。
+  - **统一 MCP 服务（`dmrun-lsp --mcp` / `npx -y @dmrun/mcp@latest`）**：一次暴露 19 个工具，覆盖 DM 语义查询与编译/`icon_state` 诊断、DMRun 引擎源码速查、SS13 `.dmm` 工程检查器与原子无损地图修补、`.dmi`/GAGS 检查与 PNG 渲染、实机世界 View-Variables/性能分析/快照、`.dmreplay`/`.dmsnap` 录像快照检查、无头跑服验错、实机热重载以及交互式 `dmrun-dap` 断点/变量/表达式求值调试。
+  - **标准 Agent 插件包（[`tools/dmrun-agent-plugin/`](tools/dmrun-agent-plugin/README.md)）**：同时提供 Antigravity（一行安装并自动更新：`npx -y @dmrun/mcp@latest install-plugin`）与 Claude Code（`.claude-plugin/` + `.lsp.json`，支持 `/plugin marketplace add sernseek/dmrun`）规范，内置 3 个按需技能手册、护栏规则与只读审查子代理 `dm-reviewer`。
 
 ## 性能对比（vs. BYOND 516）
 

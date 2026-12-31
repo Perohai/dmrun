@@ -3,7 +3,7 @@
 All-in-one, cross-platform DreamMaker (`.dm`, `.dme`, `.dmf`, `.dms`, `.dmi`, `.dmm`) IDE extension powered directly by DMRun's native Rust toolchain (`dmrun-lang`, `dmrun-atelier`, `dmrun-lsp`, `dmrun-dap`, `/admin/reload`, and DMRun Studio).
 
 - **Install from Visual Studio Marketplace**: [DMRun (`DMRun.vscode-dmrun`)](https://marketplace.visualstudio.com/items?itemName=DMRun.vscode-dmrun)
-- **Built-in AI Agent MCP Mode**: The bundled `dmrun-lsp` binary also supports `dmrun-lsp --mcp` (16 MCP tools for LSP semantics, DAP debugging, DMM lint/patch, DMI/GAGS, headless runner, and live hot-reload) — see [`tools/dmrun-agent-plugin`](../dmrun-agent-plugin/README.md) and [`tools/dmrun-mcp`](../dmrun-mcp/README.md).
+- **Built-in AI Agent MCP Mode**: The bundled `dmrun-lsp` binary also supports `dmrun-lsp --mcp` (19 MCP tools for LSP semantics, DAP debugging, DMM lint/patch, DMI/GAGS, live world ops, headless runner, and live hot-reload; install the Antigravity plugin via `npx -y @dmrun/mcp@latest install-plugin`) — see [`tools/dmrun-agent-plugin`](../dmrun-agent-plugin/README.md) and [`tools/dmrun-mcp`](../dmrun-mcp/README.md).
 
 Supports **Windows (`x64`/`arm64`)**, **macOS (`x64`/`arm64`)**, and **Linux (`x64`/`arm64`)**.
 
