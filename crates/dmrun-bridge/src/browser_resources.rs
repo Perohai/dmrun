@@ -269,7 +269,7 @@ impl BrowserResources {
             );
             (FileAction::Output(window.into()), MAX_OUTPUT_BYTES)
         } else if let Some(options) = action.strip_prefix(BROWSE_ACTION) {
-            let options = crate::natives::url_decode(action_argument(options)?);
+            let options = dmrun_core::encoding::url_decode(action_argument(options)?);
             ensure!(!options.chars().any(char::is_control), "invalid browse options");
             let mut params = options.split([';', '&']).filter_map(|part| part.split_once('='));
             let alias = params.clone().filter(|(key, _)| key.trim() == "file")
@@ -321,7 +321,7 @@ impl BrowserResources {
                     file.reopen()?.read_to_end(&mut bytes)?;
                     Some(String::from_utf8_lossy(&bytes).into_owned())
                 } else {
-                    let url = alias.split('/').map(|part| crate::natives::url_encode(part).replace('+', "%20"))
+                    let url = alias.split('/').map(|part| dmrun_core::encoding::url_encode(part).replace('+', "%20"))
                         .collect::<Vec<_>>().join("/");
                     Some(format!("<img src=\"{url}\">"))
                 };
@@ -549,7 +549,7 @@ pub(super) fn copy_payload(src: impl Read, len: usize, id: u32, flagged: bool, d
         if flagged {
             decode_record_bytes(bytes, &mut state);
         }
-        crc = crate::byond_resources::update_content_id(crc, bytes);
+        crc = dmrun_protocol::byond_resources::update_content_id(crc, bytes);
         dest.write_all(bytes)?;
     }
     ensure!(crc == id, "browser resource content ID mismatch");
@@ -602,11 +602,11 @@ mod tests {
     use std::path::Path;
 
     fn fixture() -> PathBuf {
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/native/browser-resources")
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/native/browser-resources")
     }
 
     fn trace() -> Vec<(u8, u16, Vec<u8>)> {
-        let path = crate::settings::env_var_os("DMRUN_BROWSE_FRAMES")
+        let path = dmrun_core::settings::env_var_os("DMRUN_BROWSE_FRAMES")
             .map(PathBuf::from)
             .unwrap_or_else(|| fixture().join("stock.frames"));
         records(&std::fs::read(path).unwrap())
@@ -634,7 +634,7 @@ mod tests {
         assert!(icons.request().unwrap().is_none());
 
         let audio = b"OggS fixture";
-        let audio_id = crate::byond_resources::update_content_id(u32::MAX, audio);
+        let audio_id = dmrun_protocol::byond_resources::update_content_id(u32::MAX, audio);
         let row = [&audio_id.to_le_bytes()[..], &[SOUND]].concat();
         cache.handle(14, &row).unwrap();
         let (late, _) = icons.announce_late(&row).unwrap();
@@ -645,7 +645,7 @@ mod tests {
         assert!(cache.waiting_for_ui_files());
 
         let html = b"<p>Typing indicator</p>";
-        let html_id = crate::byond_resources::update_content_id(u32::MAX, html);
+        let html_id = dmrun_protocol::byond_resources::update_content_id(u32::MAX, html);
         let packet = |id, index, trailer: &[u8]| {
             let mut body: Vec<_> = [id, u32::MAX, index, 2]
                 .into_iter().flat_map(u32::to_le_bytes).collect();
@@ -684,7 +684,7 @@ mod tests {
     fn stock_browse_file_display_zero_publishes_only_the_session_alias() {
         let mut cache = BrowserResources::new().unwrap();
         let bytes = b"\x89PNG\r\n\x1a\nfixture";
-        let id = crate::byond_resources::update_content_id(u32::MAX, bytes);
+        let id = dmrun_protocol::byond_resources::update_content_id(u32::MAX, bytes);
         let mut offer: Vec<_> = [id, u32::MAX, 0, 2].into_iter().flat_map(u32::to_le_bytes).collect();
         offer.push(1);
         offer.extend((bytes.len() as u32).to_le_bytes());
@@ -729,7 +729,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let mut icons = ResourceSession::new(root.path(), "owner").unwrap();
         let mut cache = BrowserResources::new().unwrap();
-        let source = crate::byond_resources::Resources::load(
+        let source = dmrun_protocol::byond_resources::Resources::load(
             fixture().parent().unwrap(), vec!["equipment.dmi".into()], &root.path().join("no.rsc"), false,
         ).unwrap();
         icons.announce(&source.announcement()).unwrap();
@@ -916,44 +916,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires local Chromium, Node and client/node_modules"]
-    fn chromium_loads_stock_html_js_css_and_png() {
-        use crate::net::{spawn_http, CacheFiles};
-        let cache = replay();
-        let scope = format!("{}/", uuid::Uuid::new_v4());
-        let prefix = scope.clone();
-        let files = CacheFiles::Gateway(Box::new(move |path| match path.strip_prefix(&prefix) {
-            Some(alias) => cache.open(alias).map(|f| f.map(crate::net::CacheEntry::File)),
-            None => Ok(None),
-        }));
-        let root = tempfile::tempdir().unwrap();
-        let address = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap();
-        let (events, _rx) = std::sync::mpsc::channel();
-        spawn_http(
-            address,
-            root.path().into(),
-            root.path().into(),
-            files,
-            "{}".into(),
-            Default::default(),
-            events,
-            Default::default(),
-            false,
-            None, None,
-        )
-        .unwrap();
-        let status = std::process::Command::new("node")
-            .arg(fixture().join("browser.mjs"))
-            .arg(format!("http://{address}/cache/{scope}"))
-            .status()
-            .unwrap();
-        assert!(status.success());
-    }
-
-    #[test]
     fn late_icon_slots_and_browser_aliases_share_one_transfer_channel() {
         use super::super::resources::{ResourceSession, ICON};
         let root = tempfile::tempdir().unwrap();
@@ -965,7 +927,7 @@ mod tests {
         assert!(icons.request().unwrap().is_none());
 
         let dmi = include_bytes!("../../../tests/native/equipment.dmi");
-        let id = crate::byond_resources::update_content_id(u32::MAX, dmi);
+        let id = dmrun_protocol::byond_resources::update_content_id(u32::MAX, dmi);
         let mut row = id.to_le_bytes().to_vec();
         row.push(ICON);
         let table = [row.as_slice(), &[9, 0, 0, 0, 0], &row].concat();
@@ -1010,7 +972,7 @@ mod tests {
         // The stock fixture's DMF occupies slot zero. Use the same DMI bytes
         // as the stock preload, exercising its regular bulk installation.
         let equipment = fixture().parent().unwrap().to_owned();
-        let source = crate::byond_resources::Resources::load(
+        let source = dmrun_protocol::byond_resources::Resources::load(
             &equipment, vec!["equipment.dmi".to_owned()], &root.path().join("no.rsc"), false,
         ).unwrap();
         let mut table = vec![0x20, 0xf1, 0x56, 0xcc, 0];
@@ -1196,7 +1158,7 @@ mod tests {
     fn accepts_jpg_and_ttf_otf_browse_rsc_kinds() {
         let mut cache = BrowserResources::new().unwrap();
         let jpg_bytes = b"\xff\xd8\xff\xe0";
-        let jpg_id = crate::byond_resources::update_content_id(u32::MAX, jpg_bytes);
+        let jpg_id = dmrun_protocol::byond_resources::update_content_id(u32::MAX, jpg_bytes);
         let ttf_id = 0x55667788u32;
         let mut announce = Vec::new();
         announce.extend(jpg_id.to_le_bytes());
@@ -1235,7 +1197,7 @@ mod tests {
     fn accepts_icon_browse_rsc_and_skips_unknown_kind_without_failing() {
         let mut cache = BrowserResources::new().unwrap();
         let dmi = include_bytes!("../../../tests/native/equipment.dmi");
-        let dmi_id = crate::byond_resources::update_content_id(u32::MAX, dmi);
+        let dmi_id = dmrun_protocol::byond_resources::update_content_id(u32::MAX, dmi);
         let mut announce = Vec::new();
         announce.extend(dmi_id.to_le_bytes());
         announce.push(ICON);

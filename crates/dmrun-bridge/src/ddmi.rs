@@ -1,6 +1,6 @@
 //! Bounded DDMI replay for source selections and pixel operations observed on
 //! DreamDaemon 516.1689. Unknown recipes are omitted as a whole.
-use crate::icons::{self, Blend, ColorMatrix, Icon, Sprite, RGBA};
+use dmrun_dmi::icons::{self, Blend, ColorMatrix, Icon, Sprite, RGBA};
 use anyhow::{ensure, Context, Result};
 use std::rc::Rc;
 
@@ -365,7 +365,7 @@ impl<'a> IconRecipe<'a> {
                     if pixels > MAX_ATLAS_PIXELS || consume(&mut budget, pixels).is_none() {
                         return Ok(None);
                     }
-                    let (atlas, meta) = dm::dmi::Metadata::from_bytes(&bytes)?;
+                    let (atlas, meta) = dmrun_dmi::dmi::Metadata::from_bytes(&bytes)?;
                     if !dimensions(meta.width, meta.height) {
                         return Ok(None);
                     }
@@ -548,7 +548,7 @@ mod tests {
 
     #[test]
     fn icon_programs_match_stock_fcopy_rgba_and_dmi_cells() {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/native/dynamic-icon/ddmi");
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/native/dynamic-icon/ddmi");
         let cases = samples();
         assert_eq!(cases["partial"].ddmi, cases["alternate"].ddmi);
         assert_ne!(cases["partial"].reference, cases["alternate"].reference);
@@ -571,7 +571,7 @@ mod tests {
                 .unwrap()
                 .unwrap_or_else(|| panic!("omitted {name}"));
             let reference = std::fs::read(dir.join("stock").join(case.reference)).unwrap();
-            let (expected, metadata) = dm::dmi::Metadata::from_bytes(&reference).unwrap();
+            let (expected, metadata) = dmrun_dmi::dmi::Metadata::from_bytes(&reference).unwrap();
             assert_eq!(
                 (icon.w, icon.h),
                 (metadata.width, metadata.height),
@@ -625,7 +625,7 @@ mod tests {
     #[test]
     fn extended_stock_recipes_match_all_states_and_pixels_after_encoding() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../tests/native/dynamic-icon/ddmi/extended");
+            .join("../../tests/native/dynamic-icon/ddmi/extended");
         let cases: BTreeMap<String, MultiCase> = serde_json::from_str(include_str!(
             "../../../tests/native/dynamic-icon/ddmi/extended/cases.json"
         ))
@@ -653,8 +653,8 @@ mod tests {
                 super::super::resources::validate_dmi(&png).unwrap();
                 slots.push((png, Some(icon.single_frame_delays().collect())));
             }
-            let actual = dm::dmi::Metadata::from_bytes(&slots.last().unwrap().0).unwrap();
-            let expected = dm::dmi::Metadata::from_file(&dir.join(case.reference)).unwrap();
+            let actual = dmrun_dmi::dmi::Metadata::from_bytes(&slots.last().unwrap().0).unwrap();
+            let expected = dmrun_dmi::dmi::Metadata::from_file(&dir.join(case.reference)).unwrap();
             if actual.1 != expected.1 {
                 errors.push(format!(
                     "{name} metadata: {:?} != {:?}",
@@ -777,7 +777,7 @@ mod tests {
     #[test]
     fn narrow_icons_can_use_the_static_dimension_limit() {
         let (w, h) = (8192, 8);
-        let source = crate::icons::encode_dmi(&Icon {
+        let source = dmrun_dmi::icons::encode_dmi(&Icon {
             w,
             h,
             states: vec![("body".to_owned(), Sprite::empty(w, h))],

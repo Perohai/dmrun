@@ -197,6 +197,7 @@ fn ws_session<S: Read + Write>(mut ws: tungstenite::WebSocket<S>, query: String,
         native_catalog: None,
         auth_verified,
         supports_sight_turf,
+        byond_hub_info: None,
     };
     let login = Login {
         key,

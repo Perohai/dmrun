@@ -148,7 +148,7 @@ impl MapView {
         }
     }
 
-    pub(in crate::bridge) fn pick_at(&self, id: u64, screen_loc: Option<&str>) -> Option<Target> {
+    pub(crate) fn pick_at(&self, id: u64, screen_loc: Option<&str>) -> Option<Target> {
         if let Some(target) = self.pick(id) {
             return Some(target);
         }

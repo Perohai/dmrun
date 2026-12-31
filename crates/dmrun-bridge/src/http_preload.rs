@@ -17,7 +17,7 @@ use super::resources::{
     decode_record_bytes, is_preloaded_kind, sound_extension, validate_dmi, word, IconKey,
     FLAGGED_ID_STATE, ICON, MAX_BROWSER_MEDIA, MAX_ICON, MAX_SOUND, PNG, SOUND,
 };
-use crate::byond_resources::{resource_kind_for_path, update_content_id};
+use dmrun_protocol::byond_resources::{resource_kind_for_path, update_content_id};
 
 const MAX_PACKAGE: u64 = 1 << 30;
 const MAX_MEMBERS: usize = 262_144;
@@ -26,7 +26,7 @@ const MAX_MEMBERS: usize = 262_144;
 /// `flags & 0x8000_0000` inserts the 4-byte `extended_mouse` word before
 /// `[516 u16][490 u16][0,0]`, else offset 22). It is populated both at startup
 /// and when the game assigns preload_rsc later.
-pub(super) fn advertised_url(body: &[u8]) -> Option<Url> {
+pub fn advertised_url(body: &[u8]) -> Option<Url> {
     let flags = u32::from_le_bytes(body.get(12..16)?.try_into().ok()?);
     let url_offset = if (flags & 0x8000_0000) != 0 { 26 } else { 22 };
     let tail = body.get(url_offset..)?;
@@ -34,7 +34,7 @@ pub(super) fn advertised_url(body: &[u8]) -> Option<Url> {
     parse_url(std::str::from_utf8(&tail[..end]).ok()?).ok()
 }
 
-pub(crate) fn parse_url(text: &str) -> Result<Url> {
+pub fn parse_url(text: &str) -> Result<Url> {
     ensure!(
         text.len() <= 4096 && !text.chars().any(char::is_control),
         "invalid HTTP preload URL"
@@ -52,7 +52,7 @@ pub(crate) fn parse_url(text: &str) -> Result<Url> {
 }
 
 #[derive(Default)]
-pub(super) struct Packages {
+pub struct Packages {
     // DreamSeeker retains a package by URL. Keep the last successful ZIP/RSC
     // for simultaneous tabs and reconnects, without retaining obsolete URLs.
     recent: Mutex<Option<(Url, NamedTempFile, u64)>>,
@@ -423,15 +423,6 @@ mod tests {
         let mut empty = config[..26].to_vec();
         empty.extend_from_slice(b"\0Commands\0");
         assert!(advertised_url(&empty).is_none());
-
-        // Round-trip against dmrun's own 516 client_settings encoder (both with and without extended_mouse).
-        let mut caps = crate::byond_native::ClientCapabilities::default();
-        let plain = crate::byond_native::client_settings(5, 0, caps, "https://cdn.example/plain.zip");
-        assert_eq!(advertised_url(&plain).unwrap().as_str(), "https://cdn.example/plain.zip");
-        caps.mouse_move = true;
-        caps.mouse_wheel = true;
-        let ext = crate::byond_native::client_settings(5, 0, caps, "https://cdn.example/ext.zip");
-        assert_eq!(advertised_url(&ext).unwrap().as_str(), "https://cdn.example/ext.zip");
     }
 
     #[test]

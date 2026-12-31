@@ -12,6 +12,7 @@ path = "src/lib.rs"
 
 [dependencies]
 anyhow = "1"
+dmrun-dmi = { path = "../../crates/dmrun-dmi" }
 flate2 = "1"
 lodepng = "3.10"
 bincode = "1.3"

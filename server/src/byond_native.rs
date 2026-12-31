@@ -1240,6 +1240,7 @@ struct NativeAdmission {
     guest: crate::world::AdmittedGuest,
     hub_verified: bool,
     guard_approved: bool,
+    hub_info: Option<crate::byond_auth::HubApprovedInfo>,
 }
 
 fn begin_native_entry(
@@ -1317,6 +1318,7 @@ fn begin_native_entry_with_guard(
                     Ok((guest, policy)) => {
                         let mut hub_verified = false;
                         let mut guard_approved = false;
+                        let mut hub_info: Option<crate::byond_auth::HubApprovedInfo> = None;
                         let mut guard_denial: Option<String> = None;
                         let bypass_hub = guard_override.is_some()
                             || crate::auth::get().is_some_and(|a| a.bypass_hub(peer));
@@ -1397,13 +1399,14 @@ fn begin_native_entry_with_guard(
                                 ),
                             };
                             match verify {
-                                Ok(crate::byond_auth::HubVerifyResult::Approved(cert_key)) => {
+                                Ok(crate::byond_auth::HubVerifyResult::Approved(info)) => {
                                     hub_verified = true;
                                     write_frame(stream, CERT_REPLY, &[], *key)?;
                                     // Stock BYOND 516 DreamDaemon & DreamSeeker both advance the
                                     // RUNSUB session key immediately after `S>C 0x0036` using the
                                     // Hub-returned certificate hex string.
-                                    *key = crate::byond_auth::rekey_after_cert(*key, &cert_key);
+                                    *key = crate::byond_auth::rekey_after_cert(*key, &info.cert_key);
+                                    hub_info = Some(info);
                                 }
                                 Ok(crate::byond_auth::HubVerifyResult::HubBanned(reason)) => {
                                     eprintln!("[byond-native] hub ban conn={conn} ckey={}: {reason}", auth.ckey);
@@ -1425,7 +1428,7 @@ fn begin_native_entry_with_guard(
                         stream.set_read_timeout(Some(pre_ready_read_timeout()))?;
                         stream.set_write_timeout(Some(PRE_READY_WRITE_TIMEOUT))?;
                         send_initial(stream, *key, resources, caps, package_url)?;
-                        return Ok(Some(NativeAdmission { guest, hub_verified, guard_approved }));
+                        return Ok(Some(NativeAdmission { guest, hub_verified, guard_approved, hub_info }));
                     }
                     Err(message) => {
                         write_login_denial(stream, &message, *key)?;
@@ -1577,7 +1580,7 @@ fn native_session(mut stream: TcpStream, handshake: crate::net::admission::Hands
         }
     };
     let mut expected = next_sequence(sequence);
-    let Some(NativeAdmission { guest, hub_verified, guard_approved }) = begin_native_entry(&mut stream, conn, &events, &parsed_auth, version, &mut key, &mut expected, &resources, caps, &initial_package, None)
+    let Some(NativeAdmission { guest, hub_verified, guard_approved, hub_info }) = begin_native_entry(&mut stream, conn, &events, &parsed_auth, version, &mut key, &mut expected, &resources, caps, &initial_package, None)
         .map_err(|e| if e.to_string().starts_with("cert_reply:") { e } else { phase_err("admission", e) })? else {
         return Ok(());
     };
@@ -1624,7 +1627,10 @@ fn native_session(mut stream: TcpStream, handshake: crate::net::admission::Hands
     let uploads = Arc::new(Mutex::new(NativeUploads::default()));
     let reader_uploads = uploads.clone();
     let reader_rsc_root = rsc_root.clone();
-    let out = WsOut::with_native_catalog(out_tx, catalog);
+    let mut out = WsOut::with_native_catalog(out_tx, catalog);
+    if let Some(info) = hub_info {
+        out.set_byond_hub_info(info);
+    }
     stream.set_read_timeout(None)?;
     stream.set_write_timeout(Some(POST_READY_WRITE_TIMEOUT))?;
     let mut disconnect_reader = io::BufReader::with_capacity(INBOUND_READ_BUF_CAPACITY, stream.try_clone()?);
@@ -2371,9 +2377,10 @@ var/entered = 0
             let first = read_frame(&mut peer, false, Some(99)).unwrap();
             assert_eq!(first.kind, T_CLIENT_SETTINGS);
             let (out, _rx) = channel();
-            let NativeAdmission { guest, hub_verified, guard_approved } = guest.unwrap().unwrap();
+            let NativeAdmission { guest, hub_verified, guard_approved, hub_info } = guest.unwrap().unwrap();
             assert!(!hub_verified);
             assert!(!guard_approved);
+            assert!(hub_info.is_none());
             let (_, client, _) = guest.enter(&mut vm, WsOut::from_native_channel(out)).unwrap();
             let client_key = vm.get_var(&Value::Ref(client), "key").unwrap();
             let client_ckey = vm.get_var(&Value::Ref(client), "ckey").unwrap();
@@ -3802,5 +3809,79 @@ var/entered = 0
             assert_eq!(f.data, 0u16.to_le_bytes());
             assert!(slice.is_empty());
         }
+    }
+
+    #[test]
+    fn client_is_byond_member_and_check_passport_reflect_hub_approval() {
+        use crate::interp::Vm;
+        use crate::value::Value;
+        let dir = tempfile::tempdir().unwrap();
+        let dme = dir.path().join("member_test.dme");
+        std::fs::write(
+            &dme,
+            r#"
+/client
+    var/last_member = -1
+    var/last_pp_member_id = -1
+    var/last_pp_member_name = -1
+    var/last_pp_custom = -1
+    var/last_pp_missing = -1
+    New()
+        ..()
+        last_member = IsByondMember()
+        last_pp_member_id = CheckPassport("14c888926d7a8549")
+        last_pp_member_name = CheckPassport("BYOND.Members")
+        last_pp_custom = CheckPassport("deadbeef01234567")
+        last_pp_missing = CheckPassport("not_owned")
+"#,
+        )
+        .unwrap();
+        let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+        let mut vm = Vm::new(ctx, tree, dir.path().into(), Default::default());
+        vm.boot(&[]).unwrap();
+
+        // 1. Hub-approved BYOND Member with extra passport.
+        let (tx1, _rx1) = channel();
+        let mut out1 = WsOut::from_native_channel(tx1);
+        out1.set_byond_hub_info(crate::byond_auth::parse_hub_approval(
+            "0101234567;gender=female&pp=14c888926d7a8549,deadbeef01234567",
+        ));
+        let login1 = crate::net::Login {
+            key: "MemberPlayer".into(),
+            locale: "en".into(),
+            token: String::new(),
+            cid: "1000000001".into(),
+            address: "198.51.100.1".into(),
+            view_delta: false,
+        };
+        let c1 = vm.connect(&login1, out1);
+        vm.tick();
+        assert_eq!(vm.get_var(&Value::Ref(c1), "last_member").unwrap().as_num(), Some(1.0));
+        assert_eq!(vm.get_var(&Value::Ref(c1), "last_pp_member_id").unwrap().as_num(), Some(1.0));
+        assert_eq!(vm.get_var(&Value::Ref(c1), "last_pp_member_name").unwrap().as_num(), Some(1.0));
+        assert_eq!(vm.get_var(&Value::Ref(c1), "last_pp_custom").unwrap().as_num(), Some(1.0));
+        assert_eq!(vm.get_var(&Value::Ref(c1), "last_pp_missing").unwrap().as_num(), Some(0.0));
+
+        // 2. Non-member client (pp=0).
+        let (tx2, _rx2) = channel();
+        let mut out2 = WsOut::from_native_channel(tx2);
+        out2.set_byond_hub_info(crate::byond_auth::parse_hub_approval(
+            "0101234567;gender=neuter&pp=0",
+        ));
+        let login2 = crate::net::Login {
+            key: "FreePlayer".into(),
+            locale: "en".into(),
+            token: String::new(),
+            cid: "1000000002".into(),
+            address: "198.51.100.2".into(),
+            view_delta: false,
+        };
+        let c2 = vm.connect(&login2, out2);
+        vm.tick();
+        assert_eq!(vm.get_var(&Value::Ref(c2), "last_member").unwrap().as_num(), Some(0.0));
+        assert_eq!(vm.get_var(&Value::Ref(c2), "last_pp_member_id").unwrap().as_num(), Some(0.0));
+        assert_eq!(vm.get_var(&Value::Ref(c2), "last_pp_member_name").unwrap().as_num(), Some(0.0));
+        assert_eq!(vm.get_var(&Value::Ref(c2), "last_pp_custom").unwrap().as_num(), Some(0.0));
+        assert_eq!(vm.get_var(&Value::Ref(c2), "last_pp_missing").unwrap().as_num(), Some(0.0));
     }
 }

@@ -1,5 +1,5 @@
 use super::*;
-use crate::byond_media::{decode_animate, AnimatePacket};
+use dmrun_protocol::byond_media::{decode_animate, AnimatePacket};
 
 pub(super) struct Animation {
     received: f32,

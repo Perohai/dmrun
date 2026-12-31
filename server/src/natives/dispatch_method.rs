@@ -337,7 +337,26 @@ impl Vm {
                 }
                 Value::list(out)
             }
-            // No BYOND hub here: nobody is a member, has medals, scores or credits.
+            "IsByondMember" if kind == Some(Kind::Client) => {
+                let is_member = src
+                    .as_ref()
+                    .and_then(|c| self.clients.get(&c))
+                    .and_then(|conn| conn.out.byond_hub_info())
+                    .is_some_and(|info| info.is_byond_member);
+                Value::bool(is_member)
+            }
+            "CheckPassport" if kind == Some(Kind::Client) => {
+                let passport_id = args
+                    .first()
+                    .map(|v| self.flat(v).to_string())
+                    .unwrap_or_default();
+                let has_passport = src
+                    .as_ref()
+                    .and_then(|c| self.clients.get(&c))
+                    .and_then(|conn| conn.out.byond_hub_info())
+                    .is_some_and(|info| info.has_passport(&passport_id));
+                Value::bool(has_passport)
+            }
             "IsByondMember" | "CheckPassport" | "GetCredits" | "PayCredits" | "AddCredits" | "SetMedal" | "ClearMedal" | "GetMedal" => Value::Num(0.0),
             // client.AllowUpload(filename, filelength): allows upload by default (returns 1).
             "AllowUpload" if kind == Some(Kind::Client) => Value::Num(1.0),

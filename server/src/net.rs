@@ -337,9 +337,18 @@ pub struct WsOut {
     native_catalog: Option<Arc<std::sync::Mutex<Catalog>>>,
     auth_verified: bool,
     supports_sight_turf: bool,
+    byond_hub_info: Option<Arc<crate::byond_auth::HubApprovedInfo>>,
 }
 
 impl WsOut {
+    pub(crate) fn set_byond_hub_info(&mut self, info: crate::byond_auth::HubApprovedInfo) {
+        self.byond_hub_info = Some(Arc::new(info));
+    }
+
+    pub(crate) fn byond_hub_info(&self) -> Option<&crate::byond_auth::HubApprovedInfo> {
+        self.byond_hub_info.as_deref()
+    }
+
     pub(crate) fn auth_verified(&self) -> bool {
         self.auth_verified
     }
@@ -469,6 +478,7 @@ impl WsOut {
             native_catalog: None,
             auth_verified: false,
             supports_sight_turf: false,
+            byond_hub_info: None,
         }
     }
     #[cfg(test)]
@@ -478,6 +488,7 @@ impl WsOut {
         }
     }
     #[cfg(test)]
+    #[allow(dead_code)]
     pub(crate) fn drain_test_browser(&self) -> Vec<String> {
         let OutSink::Browser(out) = &self.sink else {
             return Vec::new();
@@ -502,6 +513,7 @@ impl WsOut {
             native_catalog: None,
             auth_verified: false,
             supports_sight_turf: false,
+            byond_hub_info: None,
         }
     }
     #[cfg(test)]
@@ -516,6 +528,7 @@ impl WsOut {
             native_catalog: None,
             auth_verified: false,
             supports_sight_turf: true,
+            byond_hub_info: None,
         }
     }
 
@@ -629,7 +642,7 @@ impl WsOut {
     /// queued messages immediately after the VM sends them.
     #[cfg(test)]
     pub(crate) fn from_channel(tx: Sender<String>) -> Self {
-        Self { sink: OutSink::Text(tx), native_catalog: None, auth_verified: false, supports_sight_turf: false }
+        Self { sink: OutSink::Text(tx), native_catalog: None, auth_verified: false, supports_sight_turf: false, byond_hub_info: None }
     }
 
     /// Native channel: the transport thread reads bodies and writes RUNSUB
@@ -640,7 +653,7 @@ impl WsOut {
     }
 
     pub(crate) fn with_native_catalog(tx: impl Into<NativeSender>, catalog: Arc<std::sync::Mutex<Catalog>>) -> Self {
-        Self { sink: OutSink::Payload(tx.into()), native_catalog: Some(catalog), auth_verified: false, supports_sight_turf: false }
+        Self { sink: OutSink::Payload(tx.into()), native_catalog: Some(catalog), auth_verified: false, supports_sight_turf: false, byond_hub_info: None }
     }
 }
 

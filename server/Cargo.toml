@@ -20,7 +20,9 @@ jit = [
 
 [dependencies]
 dm = { package = "dmrun-lang", path = "lang" }
+dmrun-bridge = { path = "../crates/dmrun-bridge" }
 dmrun-core = { path = "../crates/dmrun-core" }
+dmrun-dmi = { path = "../crates/dmrun-dmi" }
 dmrun-media = { path = "../crates/dmrun-media" }
 dmrun-ops = { path = "../crates/dmrun-ops" }
 dmrun-protocol = { path = "../crates/dmrun-protocol" }

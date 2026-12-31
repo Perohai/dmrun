@@ -197,7 +197,7 @@ fn screen_and_map_clicks_keep_distinct_locations_for_one_movable() {
     let atom_id = browser_id(1, 5, 2);
     let hit = map.pick_at(hud_id, Some("1:3,1:4")).unwrap();
     let body =
-        crate::bridge::click::encode_mouse(3, Some(hit), "mapwindow.map", &json!({"sl":"1:3,1:4","ix":3,"iy":4}), false)
+        crate::click::encode_mouse(3, Some(hit), "mapwindow.map", &json!({"sl":"1:3,1:4","ix":3,"iy":4}), false)
             .unwrap();
     // Click the object ref, retaining the turf under the pointer at (1,2).
     assert_eq!(

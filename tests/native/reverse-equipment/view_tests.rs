@@ -291,18 +291,12 @@ fn stock_reset_flags_and_explicit_direction_are_independent() {
     assert_eq!(children.len(), 6);
 }
 
-#[test]
-#[ignore = "requires Chromium, the browser bundle and a built dmrun HTTP server"]
-fn stock_equipment_browser_pixels() {
-    let script = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../tests/native/reverse-equipment/pixels.mjs"
-    );
-    use crate::bridge::resources::{ResourceSession, TransferStep};
-    use crate::byond_resources::Resources;
-    use std::path::Path;
+pub fn run_stock_equipment_browser_pixels() {
+    let native = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/native");
+    let script = native.join("reverse-equipment/pixels.mjs");
+    use crate::resources::{ResourceSession, TransferStep};
+    use dmrun_protocol::byond_resources::Resources;
 
-    let native = Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/native");
     let source = Resources::load(
         &native,
         vec!["equipment.dmi".into(), "garments.dmi".into()],
@@ -329,7 +323,7 @@ fn stock_equipment_browser_pixels() {
     }
     let views = states_with(|slot| resources.icon_path(slot));
     let mut node = Command::new("node")
-        .arg(script)
+        .arg(&script)
         .arg(tmp.path())
         .stdin(Stdio::piped())
         .spawn()
@@ -340,4 +334,10 @@ fn stock_equipment_browser_pixels() {
         .write_all(&serde_json::to_vec(&views).unwrap())
         .unwrap();
     assert!(node.wait().unwrap().success());
+}
+
+#[test]
+#[ignore = "requires Chromium, the browser bundle and a built dmrun HTTP server"]
+fn stock_equipment_browser_pixels() {
+    run_stock_equipment_browser_pixels();
 }

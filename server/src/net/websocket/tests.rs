@@ -14,6 +14,7 @@ fn paused_out() -> (Arc<BrowserOut>, WsOut) {
         native_catalog: None,
         auth_verified: false,
         supports_sight_turf: false,
+        byond_hub_info: None,
     };
     (writer, out)
 }

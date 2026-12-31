@@ -24,7 +24,7 @@ use tempfile::NamedTempFile;
 use super::resources::{
     is_preloaded_kind, ICON, MAX_BROWSER_MEDIA, MAX_ICON, MAX_SOUND, SOUND, SOUND_EXTENSIONS,
 };
-use crate::byond_resources::update_content_id;
+use dmrun_protocol::byond_resources::update_content_id;
 
 const MAX_BYTES: u64 = 1 << 30;
 const INDEX_FILE: &str = "index.v2";
@@ -76,15 +76,15 @@ impl IndexEntry {
 }
 
 #[derive(Clone)]
-pub(super) struct StaticCache {
+pub struct StaticCache {
     dir: PathBuf,
     index: Arc<Mutex<HashMap<(u8, u32), IndexEntry>>>,
     last_live_prune: Arc<Mutex<Option<Instant>>>,
 }
 
 impl StaticCache {
-    pub(super) fn for_upstream(upstream: &str) -> io::Result<Option<Self>> {
-        let root = crate::settings::env_var_os("DMRUN_BRIDGE_CACHE_DIR")
+    pub fn for_upstream(upstream: &str) -> io::Result<Option<Self>> {
+        let root = dmrun_core::settings::env_var_os("DMRUN_BRIDGE_CACHE_DIR")
             .filter(|p| !p.is_empty())
             .map(PathBuf::from)
             .or_else(|| {
@@ -107,7 +107,7 @@ impl StaticCache {
         Self::open(root.join("v2").join(namespace)).map(Some)
     }
 
-    pub(super) fn open(dir: PathBuf) -> io::Result<Self> {
+    pub fn open(dir: PathBuf) -> io::Result<Self> {
         create_private_dir(&dir)?;
         let index = load_index(&dir.join(INDEX_FILE));
         Ok(Self {
@@ -119,7 +119,7 @@ impl StaticCache {
 
     /// Create a temporary session root on the same filesystem as this cache
     /// (`<cache_root>/sessions/bridge-*`) so `hard_link` never hits `EXDEV`.
-    pub(super) fn sessions_tempdir(&self) -> io::Result<tempfile::TempDir> {
+    pub fn sessions_tempdir(&self) -> io::Result<tempfile::TempDir> {
         let root = self
             .dir
             .parent()

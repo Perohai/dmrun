@@ -10,9 +10,18 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 #[derive(Clone)]
-pub(crate) struct HubCred {
-    pub(crate) key_id: u32,
-    pub(crate) password_hash: String,
+pub struct HubCred {
+    pub key_id: u32,
+    pub password_hash: String,
+}
+
+impl std::fmt::Debug for HubCred {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HubCred")
+            .field("key_id", &self.key_id)
+            .field("password_hash", &"<redacted>")
+            .finish()
+    }
 }
 
 pub enum AuthMode {
@@ -22,41 +31,100 @@ pub enum AuthMode {
     Named,
 }
 
-pub(super) enum Credentials {
+pub enum Credentials {
     Single(Arc<Record>),
     Profiles(HashMap<[u8; 32], Arc<Record>>),
     Guest,
     Named,
 }
 
-pub(super) struct Record {
+pub struct Record {
     bytes: Vec<u8>,
     hub_cred: Option<HubCred>,
     active: AtomicBool,
 }
 
-pub(super) enum Lease {
+pub enum Lease {
     Provisioned(Arc<Record>),
-    Ephemeral(Vec<u8>),
+    Ephemeral {
+        bytes: Vec<u8>,
+        hub_cred: Option<HubCred>,
+        ckey: Option<String>,
+        is_guest: bool,
+        is_member: Option<bool>,
+    },
 }
 
-pub(super) fn hub_certificate_failed() -> serde_json::Value {
+pub(crate) fn hub_certificate_failed() -> serde_json::Value {
     serde_json::json!({"t": "denied", "reason": "hub_certificate_failed"})
 }
 
 impl Lease {
-    pub(super) fn bytes(&self) -> &[u8] {
+    pub fn bytes(&self) -> &[u8] {
         match self {
             Self::Provisioned(record) => &record.bytes,
-            Self::Ephemeral(bytes) => bytes,
+            Self::Ephemeral { bytes, .. } => bytes,
         }
     }
 
-    pub(super) fn hub_cred(&self) -> Option<&HubCred> {
+    pub fn hub_cred(&self) -> Option<&HubCred> {
         match self {
             Self::Provisioned(record) => record.hub_cred.as_ref(),
-            Self::Ephemeral(_) => None,
+            Self::Ephemeral { hub_cred, .. } => hub_cred.as_ref(),
         }
+    }
+
+    pub fn is_guest(&self) -> bool {
+        match self {
+            Self::Provisioned(record) => dmrun_protocol::byond_auth::parse_auth_packet(&record.bytes, "")
+                .map(|p| p.is_guest)
+                .unwrap_or(false),
+            Self::Ephemeral { is_guest, .. } => *is_guest,
+        }
+    }
+
+    pub fn ckey(&self) -> Option<String> {
+        match self {
+            Self::Provisioned(record) => dmrun_protocol::byond_auth::parse_auth_packet(&record.bytes, "")
+                .ok()
+                .filter(|p| !p.is_guest && !p.ckey.is_empty())
+                .map(|p| p.ckey),
+            Self::Ephemeral { ckey, .. } => ckey.clone(),
+        }
+    }
+
+    pub fn is_member(&self) -> Option<bool> {
+        match self {
+            Self::Provisioned(_) => None,
+            Self::Ephemeral { is_member, .. } => *is_member,
+        }
+    }
+
+    /// Build an ephemeral authenticated BYOND account lease purely in memory.
+    pub fn byond_account(
+        key: &str,
+        key_id: u32,
+        password_hash: String,
+        is_member: Option<bool>,
+    ) -> anyhow::Result<Self> {
+        let clean = key.trim();
+        let ckey = dmrun_core::keys::ckey(clean);
+        if ckey.is_empty() {
+            bail!("BYOND account key produced an empty ckey");
+        }
+        let hwid: [u8; 16] = rand::random();
+        let bytes = dmrun_protocol::byond_auth::encode_named_auth(clean, key_id, hwid, "")?;
+        let hub_cred = (!password_hash.is_empty()).then_some(HubCred {
+            key_id,
+            password_hash,
+        });
+        Ok(Self::Ephemeral {
+            bytes,
+            hub_cred,
+            ckey: Some(ckey),
+            is_guest: false,
+            is_member,
+        })
     }
 }
 
@@ -69,8 +137,8 @@ impl Drop for Lease {
 }
 
 fn env_hub_cred() -> Option<HubCred> {
-    let key_id = crate::settings::env_var("DMRUN_BYOND_KEY_ID").ok()?.trim().parse::<u32>().ok()?;
-    let password_hash = crate::settings::env_var("DMRUN_BYOND_PWD_HASH").ok()?;
+    let key_id = dmrun_core::settings::env_var("DMRUN_BYOND_KEY_ID").ok()?.trim().parse::<u32>().ok()?;
+    let password_hash = dmrun_core::settings::env_var("DMRUN_BYOND_PWD_HASH").ok()?;
     if password_hash.is_empty() {
         return None;
     }
@@ -90,7 +158,7 @@ impl Record {
         }))
     }
 
-    pub(super) fn claim(self: &Arc<Self>) -> Result<Lease, &'static str> {
+    pub fn claim(self: &Arc<Self>) -> Result<Lease, &'static str> {
         self.active
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
             .map(|_| Lease::Provisioned(self.clone()))
@@ -110,7 +178,7 @@ struct Profile {
 }
 
 impl Credentials {
-    pub(super) fn load(mode: &AuthMode) -> anyhow::Result<Self> {
+    pub fn load(mode: &AuthMode) -> anyhow::Result<Self> {
         let path = match mode {
             AuthMode::Single(path) => return Ok(Self::Single(Record::load(path, env_hub_cred())?)),
             AuthMode::Profiles(path) => path,
@@ -151,29 +219,46 @@ impl Credentials {
         Ok(Self::Profiles(records))
     }
 
-    pub(super) fn claim_guest() -> Lease {
+    pub fn claim_guest() -> Lease {
         let hwid: [u8; 16] = rand::random();
-        Lease::Ephemeral(crate::byond_auth::encode_guest_auth(hwid))
+        Lease::Ephemeral {
+            bytes: dmrun_protocol::byond_auth::encode_guest_auth(hwid),
+            hub_cred: None,
+            ckey: None,
+            is_guest: true,
+            is_member: Some(false),
+        }
     }
 
-    pub(super) fn claim_named(key: &str, cid: &str) -> Lease {
-        let clean = crate::world::clean_key(key);
+    pub fn claim_named(key: &str, cid: &str) -> Lease {
+        Self::claim_named_with_member(key, cid, None)
+    }
+
+    pub fn claim_named_with_member(key: &str, cid: &str, is_member: Option<bool>) -> Lease {
+        let clean = dmrun_core::keys::clean_key(key);
         if clean.is_empty() {
             return Self::claim_guest();
         }
+        let ckey = dmrun_core::keys::ckey(&clean);
         let hwid: [u8; 16] = if cid.is_empty() {
             rand::random()
         } else {
             let digest = Sha256::digest(cid.as_bytes());
             digest[..16].try_into().unwrap()
         };
-        match crate::byond_auth::encode_named_auth(&clean, 0, hwid, "") {
-            Ok(bytes) => Lease::Ephemeral(bytes),
+        match dmrun_protocol::byond_auth::encode_named_auth(&clean, 0, hwid, "") {
+            Ok(bytes) => Lease::Ephemeral {
+                bytes,
+                hub_cred: None,
+                ckey: (!ckey.is_empty()).then_some(ckey),
+                is_guest: false,
+                is_member,
+            },
             Err(_) => Self::claim_guest(),
         }
     }
 
-    pub(super) fn claim_ticket(&self, ticket: &str) -> Result<Lease, &'static str> {
+    pub fn claim_ticket(&self, ticket: &str) -> Result<Lease, &'static str> {
         let Self::Profiles(records) = self else {
             return Err("bridge_ticket");
         };
@@ -244,11 +329,11 @@ mod tests {
     fn guest_and_named_modes_produce_valid_auth_packets() {
         let guest = Credentials::claim_guest();
         assert_eq!(guest.bytes().len(), 47);
-        let parsed = crate::byond_auth::parse_auth_packet(guest.bytes(), "").unwrap();
+        let parsed = dmrun_protocol::byond_auth::parse_auth_packet(guest.bytes(), "").unwrap();
         assert!(parsed.is_guest);
 
         let named = Credentials::claim_named("AliceTest", "cid-1");
-        let parsed = crate::byond_auth::parse_auth_packet(named.bytes(), "").unwrap();
+        let parsed = dmrun_protocol::byond_auth::parse_auth_packet(named.bytes(), "").unwrap();
         assert!(!parsed.is_guest);
         assert_eq!(parsed.key, "AliceTest");
         assert_eq!(parsed.ckey, "alicetest");

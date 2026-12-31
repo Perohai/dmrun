@@ -2219,7 +2219,7 @@ pub(super) mod tests {
         "0100000004000000000000000000020000000600000000000000000003000000070000000000000000000000000000",
     );
 
-    pub(in crate::bridge) fn hello() -> MapView {
+    pub(crate) fn hello() -> MapView {
         let mut map = MapView::default();
         let frames = [
             (62, GEOMETRY),
@@ -2768,11 +2768,11 @@ pub(super) mod tests {
         // #47 state flick, #53 icon flick
         let f47 = hex("00626f6479000200000000000000000200");
         let f53 = hex("010000000002000000000200");
-        assert!(matches!(crate::byond_media::decode_flick(&f47), Some(crate::byond_media::FlickTarget::State { .. })));
-        assert!(matches!(crate::byond_media::decode_flick(&f53), Some(crate::byond_media::FlickTarget::Icon { .. })));
+        assert!(matches!(dmrun_protocol::byond_media::decode_flick(&f47), Some(dmrun_protocol::byond_media::FlickTarget::State { .. })));
+        assert!(matches!(dmrun_protocol::byond_media::decode_flick(&f53), Some(dmrun_protocol::byond_media::FlickTarget::Icon { .. })));
 
         // #40/#42/#44 statpanels resolved with MapView::app_name
-        let mut st = crate::byond_media::StatPanelState::default();
+        let mut st = dmrun_protocol::byond_media::StatPanelState::default();
         let w40 = hex("06010100537461747573000000030048503a002a0000c84200004e616d653a00064865726f00010000020000000002000600000002000000");
         let j40 = st.apply(&w40, |app_id| map.app_name(app_id)).unwrap();
         assert_eq!(j40["panels"][0]["lines"][2], json!(["", "ProbeObj", 3]));
@@ -2784,7 +2784,7 @@ pub(super) mod tests {
 
         // ResourceSession extracts static SOUND (rtype=2) alongside ICON (rtype=3).
         let root = tempfile::tempdir().unwrap();
-        let mut session = crate::bridge::ResourceSession::new(root.path(), "soundtest").unwrap();
+        let mut session = crate::resources::ResourceSession::new(root.path(), "soundtest").unwrap();
         let mut table = Vec::new();
         table.extend(0xe8cbe4e0u32.to_le_bytes());
         table.push(2);
@@ -2821,13 +2821,13 @@ pub(super) mod tests {
         offer.extend((raw.len() as u32).to_le_bytes());
         offer.extend(b"\x0aresources\0##action=load_rsc\0\x01");
         offer.extend((gzip.len() as u32).to_le_bytes());
-        assert!(matches!(session.receive(&offer).unwrap(), crate::bridge::TransferStep::Ack(_)));
+        assert!(matches!(session.receive(&offer).unwrap(), crate::resources::TransferStep::Ack(_)));
         let mut chunk: Vec<u8> = [0x11223344u32, u32::MAX, 1, 2, 0]
             .into_iter()
             .flat_map(u32::to_le_bytes)
             .collect();
         chunk.extend(&gzip);
-        assert_eq!(session.receive(&chunk).unwrap(), crate::bridge::TransferStep::Complete);
+        assert_eq!(session.receive(&chunk).unwrap(), crate::resources::TransferStep::Complete);
         assert!(session.sound_path(0).is_some_and(|p| p.ends_with(".wav")));
         assert!(session.icon_path(0).is_none());
         assert!(session.icon_path(1).is_some_and(|p| p.ends_with(".dmi")));
@@ -3119,4 +3119,4 @@ pub(super) mod tests {
 
 #[cfg(test)]
 #[path = "../../../tests/native/reverse-equipment/view_tests.rs"]
-mod equipment_tests;
+pub mod equipment_tests;

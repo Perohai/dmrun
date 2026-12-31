@@ -91,21 +91,7 @@ pub fn xxh64(data: &[u8], seed: u64) -> u64 {
     h ^ (h >> 32)
 }
 
-pub fn url_encode(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for b in s.bytes() {
-        if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) {
-            out.push(b as char);
-        } else if b == b' ' {
-            out.push('+');
-        } else {
-            push_pct_hex(&mut out, b);
-        }
-    }
-    out
-}
-
-pub use dmrun_core::encoding::url_decode;
+pub use dmrun_core::encoding::{url_decode, url_encode};
 
 
 fn hex_pair(pair: &[u8]) -> Option<u8> {

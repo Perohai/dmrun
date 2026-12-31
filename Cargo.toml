@@ -2,8 +2,10 @@
 resolver = "2"
 members = [
     "crates/dmrun-atelier",
+    "crates/dmrun-bridge",
     "crates/dmrun-core",
     "crates/dmrun-client-core",
+    "crates/dmrun-dmi",
     "crates/dmrun-protocol",
     "crates/dmrun-ops",
     "crates/dmrun-media",

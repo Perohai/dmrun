@@ -1,3 +1,20 @@
+pub fn url_encode(s: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) {
+            out.push(b as char);
+        } else if b == b' ' {
+            out.push('+');
+        } else {
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0f) as usize] as char);
+        }
+    }
+    out
+}
+
 pub fn url_decode(s: &str) -> String {
     let b = s.as_bytes();
     let mut out = Vec::new();
@@ -27,6 +44,16 @@ pub fn url_decode(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn url_encode_and_decode_round_trip() {
+        assert_eq!(url_encode("a b+c%"), "a+b%2bc%25");
+        assert_eq!(
+            url_encode("byond://BYOND.world.12345"),
+            "byond%3a%2f%2fBYOND.world.12345"
+        );
+        assert_eq!(url_decode(&url_encode("a b+c%:/?=&~-_.")), "a b+c%:/?=&~-_.");
+    }
 
     #[test]
     fn url_decode_handles_percent_and_plus() {

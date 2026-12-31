@@ -17,7 +17,7 @@ use std::sync::OnceLock;
 
 fn trace_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| crate::settings::env_var_os("DMRUN_BRIDGE_TRACE").is_some())
+    *ENABLED.get_or_init(|| dmrun_core::settings::env_var_os("DMRUN_BRIDGE_TRACE").is_some())
 }
 
 use anyhow::{ensure, Context, Result};
@@ -25,7 +25,7 @@ use flate2::bufread::GzDecoder;
 use tempfile::{Builder, NamedTempFile, TempDir};
 
 use super::static_cache::StaticCache;
-use crate::byond_resources::update_content_id;
+use dmrun_protocol::byond_resources::update_content_id;
 
 pub(super) const SOUND: u8 = 2;
 pub(super) const ICON: u8 = 3;
@@ -35,7 +35,7 @@ pub(super) const FLAGGED_ID_STATE: u32 = 0x45dd0ba6;
 pub(super) type IconKey = (u8, u32);
 const MAX_GENERATED_BYTES: usize = 128 << 20;
 const MAX_SLOTS: usize = 262_144;
-pub(super) use dm::dmi::{MAX_PNG_BYTES as MAX_ICON, MAX_PNG_DIMENSION as MAX_DIMENSION};
+pub(super) use dmrun_dmi::dmi::{MAX_PNG_BYTES as MAX_ICON, MAX_PNG_DIMENSION as MAX_DIMENSION};
 pub(super) const MAX_SOUND: usize = 64 << 20;
 pub(super) const MAX_BROWSER_MEDIA: usize = 64 << 20;
 const MAX_ARCHIVE: usize = 1024 << 20;
@@ -241,7 +241,7 @@ impl ReadyRecipeJob {
             let Some(icon) = icon else {
                 return Ok(None);
             };
-            let bytes = crate::icons::encode_dmi(&icon).map_err(anyhow::Error::msg)?;
+            let bytes = dmrun_dmi::icons::encode_dmi(&icon).map_err(anyhow::Error::msg)?;
             let delays: Box<[_]> = icon.single_frame_delays().collect();
             let private_bytes = std::mem::size_of_val(delays.as_ref());
             if bytes.len() + private_bytes > self.max_bytes || validate_dmi(&bytes).is_err() {
@@ -634,6 +634,13 @@ impl ResourceSession {
     }
 
     /// Append a whole table fragment. Non-icon records still occupy slots.
+    /// Return `(loaded, total)` counts for preload progress reporting.
+    pub fn progress(&self) -> (usize, usize) {
+        let loaded = self.paths.len();
+        let total = self.slots.len().max(loaded);
+        (loaded, total)
+    }
+
     pub fn announce(&mut self, body: &[u8]) -> Result<()> {
         ensure!(self.requested.is_none(), "resource table already sealed");
         if trace_enabled() && self.slots.is_empty() && !body.is_empty() {
@@ -1150,7 +1157,6 @@ impl ResourceSession {
 
     /// Cold-cache request. A repeated resource ID needs only its first slot.
     /// None means that READY may proceed without a resource request.
-    #[cfg(test)]
     pub fn request(&mut self) -> Result<Option<Vec<u8>>> {
         let plan = self.plan_request()?;
         let outcome = plan.execute()?;
@@ -1306,7 +1312,6 @@ impl ResourceSession {
         Ok(())
     }
 
-    #[cfg(test)]
     pub fn receive(&mut self, body: &[u8]) -> Result<TransferStep> {
         match self.receive_chunk(body)? {
             ReceiveStep::Ack(ack) => Ok(TransferStep::Ack(ack)),
@@ -1581,8 +1586,8 @@ pub(super) fn decode_record_bytes(bytes: &mut [u8], state: &mut u32) {
     }
 }
 
-pub(crate) fn validate_dmi(bytes: &[u8]) -> Result<()> {
-    dm::dmi::Metadata::inspect(bytes).map(|_| ()).map_err(Into::into)
+pub fn validate_dmi(bytes: &[u8]) -> Result<()> {
+    dmrun_dmi::dmi::Metadata::inspect(bytes).map(|_| ()).map_err(Into::into)
 }
 
 #[cfg(test)]
@@ -1685,7 +1690,7 @@ mod tests {
         let root = tempfile::tempdir()?;
         let pixels = [lodepng::RGBA::new(98, 51, 32, 255); 2];
         let image = lodepng::encode32(&pixels, 2, 1)?;
-        let id = crate::byond_resources::update_content_id(u32::MAX, &image);
+        let id = dmrun_protocol::byond_resources::update_content_id(u32::MAX, &image);
         let table = [&id.to_le_bytes()[..], &[PNG]].concat();
         let mut session = ResourceSession::new(root.path(), "preloaded")?;
         session.announce(&table)?;
@@ -1738,11 +1743,11 @@ mod tests {
         let session_dir = tempfile::tempdir()?;
         let (icon_name, icon_id, icon) = ROOM[0];
         let audio = b"OggS test";
-        let audio_id = crate::byond_resources::update_content_id(u32::MAX, audio);
+        let audio_id = dmrun_protocol::byond_resources::update_content_id(u32::MAX, audio);
         let mut audio_record = record(audio_id, b"test.ogg", audio);
         audio_record[5] = SOUND;
         let png = b"\x89PNG\r\n\x1a\nfixture";
-        let png_id = crate::byond_resources::update_content_id(u32::MAX, png);
+        let png_id = dmrun_protocol::byond_resources::update_content_id(u32::MAX, png);
         let mut png_record = record(png_id, b"image.png", png);
         png_record[5] = 6;
         let table = [
@@ -1832,10 +1837,10 @@ mod tests {
         assert_ne!(static_path, generated);
         assert_eq!(Some(generated), session.icon_path(3));
         assert_eq!(fs::read(root.path().join(static_path))?, source);
-        let path = crate::net::safe_join(root.path(), generated, true).unwrap();
+        let path = dmrun_core::media_path::safe_join(root.path(), generated, true).unwrap();
         assert_eq!(path.extension().unwrap(), "dmi");
         validate_dmi(&fs::read(&path)?)?;
-        let (_, meta) = dm::dmi::Metadata::from_file(&path)?;
+        let (_, meta) = dmrun_dmi::dmi::Metadata::from_file(&path)?;
         assert_eq!((meta.width, meta.height, meta.states.len()), (32, 32, 1));
         assert_eq!(meta.states[0].name, "");
         let expected = include_bytes!("../../../tests/native/dynamic-icon/ddmi/stock/result-partial.dmi");
@@ -1861,7 +1866,7 @@ mod tests {
     fn chained_stock_recipes_resolve_out_of_order_in_archive_and_live_stream() -> Result<()> {
         let root = tempfile::tempdir()?;
         let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../tests/native/dynamic-icon/ddmi/extended");
+            .join("../../tests/native/dynamic-icon/ddmi/extended");
         let cases: serde_json::Value =
             serde_json::from_slice(&fs::read(fixture.join("cases.json"))?)?;
         for case_name in ["chain", "chain_single_delay", "chain_empty"] {
@@ -1908,8 +1913,8 @@ mod tests {
                 assert_eq!(session.prepare_dynamic(slot)?, Some(true));
                 let result = fs::read(session.local_path(slot).unwrap())?;
                 validate_dmi(&result)?;
-                let (actual, meta) = dm::dmi::Metadata::from_bytes(&result)?;
-                let (expected, reference) = dm::dmi::Metadata::from_file(
+                let (actual, meta) = dmrun_dmi::dmi::Metadata::from_bytes(&result)?;
+                let (expected, reference) = dmrun_dmi::dmi::Metadata::from_file(
                     &fixture.join(case["reference"].as_str().unwrap()),
                 )?;
                 assert_eq!(meta, reference);
@@ -1943,7 +1948,7 @@ mod tests {
         let root = tempfile::tempdir()?;
         let mut session = ResourceSession::new(root.path(), "png-dependency")?;
         let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../tests/native/dynamic-icon/ddmi/extended");
+            .join("../../tests/native/dynamic-icon/ddmi/extended");
         let cases: serde_json::Value = serde_json::from_slice(&fs::read(dir.join("cases.json"))?)?;
         let hex = cases["png_source"]["programs"][0].as_str().unwrap();
         let program: Vec<_> = (0..hex.len())
@@ -2059,7 +2064,7 @@ mod tests {
         let archive = game.path().join("hello.rsc");
         fs::write(&archive, rsc).unwrap();
         let sender =
-            crate::byond_resources::Resources::load(game.path(), names, &archive, true).unwrap();
+            dmrun_protocol::byond_resources::Resources::load(game.path(), names, &archive, true).unwrap();
         let root = tempfile::tempdir().unwrap();
         let mut receiver = ResourceSession::new(root.path(), "browser-a").unwrap();
         for table in sender.announcement().chunks_exact(10) {
@@ -2287,7 +2292,7 @@ mod tests {
     fn single_cold_slot_accepts_the_stock_individual_offer() {
         let root = tempfile::tempdir().unwrap();
         let bytes = ROOM[1].2;
-        let id = crate::byond_resources::update_content_id(u32::MAX, bytes);
+        let id = dmrun_protocol::byond_resources::update_content_id(u32::MAX, bytes);
         let mut session = ResourceSession::new(root.path(), "single").unwrap();
         let mut row = id.to_le_bytes().to_vec();
         row.push(ICON);
@@ -2397,7 +2402,7 @@ mod tests {
             png(&format!(
                 "{desc}frames = 999999999999\ndelay = 1\n# END DMI\n"
             )),
-            png(&"x".repeat(dm::dmi::MAX_PNG_METADATA + 1)),
+            png(&"x".repeat(dmrun_dmi::dmi::MAX_PNG_METADATA + 1)),
             valid[..valid.len() - 12].to_vec(),
             [&valid[..], b"extra"].concat(),
         ] {
@@ -2514,7 +2519,7 @@ mod tests {
     #[test]
     #[ignore = "requires a large project archive in DMRUN_STOCK_RSC"]
     fn validate_stock_icon_archive() -> Result<()> {
-        let path = crate::settings::env_var_os("DMRUN_STOCK_RSC").context("set DMRUN_STOCK_RSC")?;
+        let path = dmrun_core::settings::env_var_os("DMRUN_STOCK_RSC").context("set DMRUN_STOCK_RSC")?;
         let data = fs::read(path)?;
         let mut records = data.as_slice();
         let mut checked = 0;

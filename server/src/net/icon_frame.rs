@@ -1,231 +1,18 @@
 //! BYOND browse windows use a DM resource reference as a relative image URL.
 //! Decode and crop on a bounded HTTP worker pool, outside the world and accept loops.
-use std::borrow::Cow;
-use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{sync_channel, SyncSender};
 use std::sync::{Arc, Mutex};
-use std::time::SystemTime;
 
-use dm::dmi::Metadata;
-use lodepng::{Bitmap, RGBA};
 use tiny_http::Request;
 
-const ATLAS_CACHE_CAP: usize = 24;
-const TILE_CACHE_CAP: usize = 512;
-const TILE_CACHE_MAX_BYTES: usize = 16 * 1024 * 1024;
+pub use dmrun_dmi::icon_frame::{render_frame as render, FrameCache};
+#[cfg(test)]
+use dmrun_dmi::icon_frame::{frame_index, CachedTile, TileCache};
+
 const QUEUE_CAPACITY: usize = 512;
 const WORKER_THREADS: usize = 4;
 const ICON_FRAME_CACHE_CONTROL: &str = "private, max-age=3600";
-
-type TileKey = (PathBuf, Option<SystemTime>, u64, usize);
-
-struct Atlas {
-    modified: Option<SystemTime>,
-    size: u64,
-    pixels: Bitmap<RGBA>,
-    meta: Metadata,
-}
-
-#[derive(Clone)]
-struct CachedTile {
-    bytes: Arc<[u8]>,
-    version: Arc<str>,
-}
-
-struct TileCache {
-    entries: lru::LruCache<TileKey, CachedTile>,
-    bytes: usize,
-    limit: usize,
-}
-
-impl TileCache {
-    fn new(entries: usize, limit: usize) -> Self {
-        Self {
-            entries: lru::LruCache::new(NonZeroUsize::new(entries).unwrap()),
-            bytes: 0,
-            limit,
-        }
-    }
-
-    fn get(&mut self, key: &TileKey) -> Option<CachedTile> {
-        self.entries.get(key).cloned()
-    }
-
-    fn insert(&mut self, key: TileKey, tile: CachedTile) {
-        let len = tile.bytes.len();
-        if len > self.limit {
-            return;
-        }
-        if let Some(previous) = self.entries.pop(&key) {
-            self.bytes -= previous.bytes.len();
-        }
-        while self.bytes + len > self.limit || self.entries.len() == self.entries.cap().get() {
-            let Some((_, evicted)) = self.entries.pop_lru() else {
-                break;
-            };
-            self.bytes -= evicted.bytes.len();
-        }
-        self.bytes += len;
-        self.entries.put(key, tile);
-    }
-}
-
-struct FrameCache {
-    atlases: lru::LruCache<PathBuf, Arc<Atlas>>,
-    tiles: TileCache,
-}
-
-impl FrameCache {
-    fn new() -> Self {
-        Self {
-            atlases: lru::LruCache::new(NonZeroUsize::new(ATLAS_CACHE_CAP).unwrap()),
-            tiles: TileCache::new(TILE_CACHE_CAP, TILE_CACHE_MAX_BYTES),
-        }
-    }
-}
-
-/// Some TGUI retry helpers (e.g. `tgui-core/Image.js`) append `?attempt=N` onto
-/// URLs that already have a query string, yielding `frame=1?attempt=0`. Treat
-/// any stray `?` inside the query string as a `&` separator.
-fn sanitize_query(query: &str) -> Cow<'_, str> {
-    if query.contains('?') {
-        Cow::Owned(query.replace('?', "&"))
-    } else {
-        Cow::Borrowed(query)
-    }
-}
-
-fn frame_index(meta: &Metadata, query: &str) -> Option<usize> {
-    let query = sanitize_query(query);
-    let query = query.as_ref();
-    // Goon explicitly sends state= for its cursor. An omitted parameter has
-    // different semantics when the empty-named state is not first.
-    let name = query
-        .split('&')
-        .find_map(|part| part.strip_prefix("state="))
-        .map(super::percent_decode);
-    let parameter = |key| query.split('&')
-        .map(|part| part.split_once('=').unwrap_or((part, "")))
-        .find_map(|(name, value)| (name == key).then(|| super::percent_decode(value)));
-    let frame = match parameter("frame") {
-        Some(raw) => {
-            let frame = raw.parse::<usize>().ok()?.checked_sub(1)?;
-            if frame >= dm::dmi::MAX_DMI_SPRITES { return None; }
-            frame
-        }
-        None => 0,
-    };
-    let dir = match parameter("dir") {
-        Some(raw) => dm::dmi::Dir::from_int(raw.parse().ok()?)?.to_int(),
-        None => 2,
-    };
-    let moving = matches!(super::query_param(query, "movement").as_str(), "true" | "1");
-    let Some(first) = meta.states.first() else {
-        return (name.as_deref().unwrap_or_default().is_empty() && frame == 0).then_some(0);
-    };
-    let state = match name {
-        None => first,
-        Some(name) => {
-            let state = meta
-                .states
-                .iter()
-                .find(|s| s.name == name && s.movement == moving)
-                .or_else(|| meta.states.iter().find(|s| s.name == name && !s.movement));
-            // DreamSeeker returns the first tile for a missing name, even
-            // when dir and frame would select another tile of the first state.
-            let Some(state) = state else { return Some(0) };
-            state
-        }
-    };
-    if frame >= state.frames.count() {
-        return None;
-    }
-    let dirs = state.dirs.count();
-    let face = crate::icons::dir_index(dir);
-    state
-        .offset
-        .checked_add(frame.checked_mul(dirs)?)?
-        .checked_add(if face < dirs { face } else { 0 })
-}
-
-impl Atlas {
-    fn encode_frame(&self, index: usize) -> Option<Vec<u8>> {
-        let (w, h) = (self.meta.width as usize, self.meta.height as usize);
-        let cols = self.pixels.width.checked_div(w)?;
-        let x = index.checked_rem(cols)?.checked_mul(w)?;
-        let y = index.checked_div(cols)?.checked_mul(h)?;
-        if h == 0 || y.checked_add(h)? > self.pixels.height {
-            return None;
-        }
-        let mut tile = Vec::with_capacity(w.checked_mul(h)?);
-        for row in y..y + h {
-            let offset = row.checked_mul(self.pixels.width)?.checked_add(x)?;
-            tile.extend_from_slice(self.pixels.buffer.get(offset..offset.checked_add(w)?)?);
-        }
-        lodepng::encode32(&tile, w, h).ok()
-    }
-}
-
-fn render(cache: &Mutex<FrameCache>, path: &Path, query: &str) -> Option<CachedTile> {
-    let info = path.metadata().ok()?;
-    let modified = info.modified().ok();
-    let size = info.len();
-
-    let atlas = if modified.is_some() {
-        let mut guard = cache.lock().unwrap();
-        guard
-            .atlases
-            .get(path)
-            .filter(|a| a.modified == modified && a.size == size)
-            .cloned()
-    } else {
-        None
-    };
-
-    let atlas = match atlas {
-        Some(atlas) => atlas,
-        None => {
-            let bytes = super::CachedFile::from(path.to_owned())
-                .read_vec(dm::dmi::MAX_PNG_BYTES)
-                .ok()?;
-            let (pixels, meta) = Metadata::from_bytes(&bytes).ok()?;
-            let atlas = Arc::new(Atlas {
-                modified,
-                size,
-                pixels,
-                meta,
-            });
-            if modified.is_some() {
-                cache
-                    .lock()
-                    .unwrap()
-                    .atlases
-                    .put(path.to_owned(), Arc::clone(&atlas));
-            }
-            atlas
-        }
-    };
-
-    let index = frame_index(&atlas.meta, query)?;
-    let tile_key = (path.to_owned(), modified, size, index);
-    if modified.is_some() {
-        if let Some(tile) = cache.lock().unwrap().tiles.get(&tile_key) {
-            return Some(tile);
-        }
-    }
-
-    let png = atlas.encode_frame(index)?;
-    let version: Arc<str> = super::http_asset::digest(&png).into();
-    let tile = CachedTile {
-        bytes: png.into(),
-        version,
-    };
-    if modified.is_some() {
-        cache.lock().unwrap().tiles.insert(tile_key, tile.clone());
-    }
-    Some(tile)
-}
 
 fn serve_request(req: Request, path: &Path, cache: &Mutex<FrameCache>, trace_cache: bool) {
     let query = req.url().split_once('?').map_or("", |(_, q)| q);
@@ -262,6 +49,7 @@ pub(super) fn worker(trace_cache: bool) -> SyncSender<(Request, PathBuf)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dm::dmi::Metadata;
     use std::io::{Read, Write};
     use std::net::TcpStream;
 
@@ -330,8 +118,8 @@ mod tests {
         let b1 = render(&cache, &copy_b, "state=body&dir=2&frame=1").unwrap();
         {
             let guard = cache.lock().unwrap();
-            assert_eq!(guard.atlases.len(), 2, "alternating .dmi files must both stay cached");
-            assert_eq!(guard.tiles.entries.len(), 2);
+            assert_eq!(guard.atlas_count(), 2, "alternating .dmi files must both stay cached");
+            assert_eq!(guard.tile_count(), 2);
         }
         let a2 = render(&cache, &copy_a, "state=floor&dir=2&frame=1").unwrap();
         let b2 = render(&cache, &copy_b, "state=body&dir=2&frame=1").unwrap();
@@ -346,9 +134,9 @@ mod tests {
         assert!(bounded.get(&k(1)).is_some());
         bounded.insert(k(3), tile(b"6"));
         assert!(bounded.get(&k(2)).is_none());
-        assert_eq!(bounded.bytes, 3);
+        assert_eq!(bounded.bytes(), 3);
         bounded.insert(k(4), tile(b"123456"));
-        assert_eq!(bounded.bytes, 3);
+        assert_eq!(bounded.bytes(), 3);
         assert!(bounded.get(&k(4)).is_none());
     }
 

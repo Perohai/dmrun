@@ -1,4 +1,4 @@
-use super::{json, le_u16, notify, WsOut};
+use super::{json, le_u16, notify, BridgeOut};
 
 #[derive(Default)]
 pub(super) struct Entry {
@@ -30,7 +30,7 @@ impl Entry {
     }
 
     /// A self-mob assignment confirms world entry, once per upstream socket.
-    pub(super) fn enter(&mut self, out: &WsOut) -> bool {
+    pub(super) fn enter(&mut self, out: &BridgeOut) -> bool {
         if self.entered {
             return false;
         }
@@ -40,7 +40,7 @@ impl Entry {
         true
     }
 
-    pub(super) fn quit(&self, body: &[u8], out: &WsOut) {
+    pub(super) fn quit(&self, body: &[u8], out: &BridgeOut) {
         if !self.entered && body == [10, 0] {
             let mut denial = json!({"t":"denied","reason":"world_ban"});
             if let Some(message) = &self.notice {
@@ -63,7 +63,7 @@ mod tests {
     #[test]
     fn stock_banned_quit_delivers_login_notice_as_text() {
         let (tx, rx) = channel();
-        let out = WsOut::from_channel(tx);
+        let out = BridgeOut::from_channel(tx);
         let mut entry = Entry::default();
         entry.notice("Banned by host: <img onerror='x'> 房间已关闭。\n\0".as_bytes());
         assert!(rx.try_recv().is_err());
@@ -77,7 +77,7 @@ mod tests {
     #[test]
     fn bare_or_malformed_notice_uses_generic_world_denial() {
         let (tx, rx) = channel();
-        let out = WsOut::from_channel(tx);
+        let out = BridgeOut::from_channel(tx);
         let oversized = [vec![b'a'; 16_385], vec![0]].concat();
         for body in [None, Some(&b"\n\0"[..]), Some(b"missing terminator"),
             Some(b"first\0tail\0"), Some(oversized.as_slice())] {
@@ -95,7 +95,7 @@ mod tests {
     #[test]
     fn other_quit_and_in_world_disconnect_keep_their_original_behavior() {
         let (tx, rx) = channel();
-        let out = WsOut::from_channel(tx);
+        let out = BridgeOut::from_channel(tx);
         let mut entry = Entry::default();
         entry.notice(b"login notice\0");
         for quit in [&[6, 0][..], &[10], &[10, 0, 0]] {
