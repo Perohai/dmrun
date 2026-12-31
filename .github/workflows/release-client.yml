@@ -137,13 +137,12 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-  package-windows:
-    name: Build & package Windows x86_64
-    needs: [metadata, prepare]
-    if: "!cancelled() && needs.prepare.result == 'success'"
+  build-engine-windows:
+    name: Build Windows x86_64 engine (dmrun.exe)
+    needs: [metadata]
+    if: "!cancelled() && needs.metadata.result == 'success'"
     runs-on: windows-latest
     env:
-      # Strip debug info/symbols for bundled dmrun.exe & avoid multi-hundred-MB MSVC PDBs in CI.
       CARGO_PROFILE_RELEASE_DEBUG: '0'
       CARGO_PROFILE_RELEASE_STRIP: 'symbols'
     steps:
@@ -152,30 +151,12 @@ jobs:
         run: |
           try {
             Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE, (Join-Path $env:USERPROFILE '.cargo'), $env:RUNNER_TEMP -ErrorAction Stop
-            Write-Output 'Added Windows Defender exclusions for Cargo & workspace paths.'
           } catch {
             Write-Output "Skipping Defender exclusions: $($_.Exception.Message)"
           }
 
       - name: Checkout repository
         uses: actions/checkout@v4
-
-      - name: Download built frontend bundles
-        uses: actions/download-artifact@v4
-        with:
-          name: frontend-assets
-          path: .
-
-      - name: Verify frontend bundles extracted
-        shell: pwsh
-        run: |
-          foreach ($f in @('client\dist\entry.js', 'client\dist\atlas-inflate.js', 'client\dist\hero-station.webp',
-                           'client\dist\native-shell\index.html', 'client\dist\native-shell\app.js', 'client\dist\native-shell\style.css',
-                           'studio\dist\index.html', 'studio\dist\app.js', 'studio\dist\app.css')) {
-            if (!(Test-Path -LiteralPath $f -PathType Leaf)) {
-              throw "Missing extracted frontend bundle file: $f"
-            }
-          }
 
       - name: Setup Rust toolchain (MSVC)
         uses: dtolnay/rust-toolchain@stable
@@ -199,14 +180,164 @@ jobs:
             Write-Output "Using fast linker: $lld"
           }
 
-      - name: Cache Cargo builds
+      - name: Restore Cargo engine cache from main
         uses: Swatinem/rust-cache@v2
         with:
-          key: win-msvc-release
+          shared-key: release-engine-win-msvc
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-on-failure: true
-          workspaces: |
-            .
-            native-client
+
+      - name: Build Windows dmrun.exe (release + jit)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo build --locked --manifest-path server/Cargo.toml --profile release --bin dmrun --features jit
+          if ($LASTEXITCODE -ne 0) { throw "cargo build dmrun exited $LASTEXITCODE" }
+          if (!(Test-Path -LiteralPath 'target\release\dmrun.exe' -PathType Leaf)) {
+            throw 'Missing built target\release\dmrun.exe'
+          }
+
+      - name: Upload Windows engine binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-engine-bin
+          path: target/release/dmrun.exe
+          if-no-files-found: error
+          retention-days: 1
+
+  build-client-windows:
+    name: Build Windows x86_64 client & delta
+    needs: [metadata]
+    if: "!cancelled() && needs.metadata.result == 'success'"
+    runs-on: windows-latest
+    env:
+      CARGO_PROFILE_RELEASE_DEBUG: '0'
+      CARGO_PROFILE_RELEASE_STRIP: 'symbols'
+    steps:
+      - name: Exclude build directories from Windows Defender real-time scanning
+        shell: pwsh
+        run: |
+          try {
+            Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE, (Join-Path $env:USERPROFILE '.cargo'), $env:RUNNER_TEMP -ErrorAction Stop
+          } catch {
+            Write-Output "Skipping Defender exclusions: $($_.Exception.Message)"
+          }
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain (MSVC)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Setup MSVC Developer Command Prompt (cl, link, rc, dumpbin)
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Use lld-link when available
+        shell: pwsh
+        run: |
+          $candidates = @('C:\Program Files\LLVM\bin\lld-link.exe')
+          $cmd = Get-Command lld-link.exe -ErrorAction SilentlyContinue
+          if ($cmd) { $candidates = @($cmd.Source) + $candidates }
+          $lld = $candidates | Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Leaf) } | Select-Object -First 1
+          if ($lld) {
+            Add-Content -Path $env:GITHUB_ENV -Value "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=$lld"
+            Write-Output "Using fast linker: $lld"
+          }
+
+      - name: Restore Cargo client cache from main
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release-client-win-msvc
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: true
+          workspaces: native-client
+
+      - name: Build Windows dmrun-client.exe & dmrun-delta.exe in one pass
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo build --locked --manifest-path native-client/Cargo.toml --profile release --bin dmrun-client --bin dmrun-delta
+          if ($LASTEXITCODE -ne 0) { throw "cargo build native-client exited $LASTEXITCODE" }
+          New-Item -ItemType Directory -Path 'built-win-client' -Force | Out-Null
+          Copy-Item -LiteralPath 'native-client\target\release\dmrun-client.exe' -Destination 'built-win-client\'
+          Copy-Item -LiteralPath 'native-client\target\release\dmrun-delta.exe' -Destination 'built-win-client\'
+          $loader = Get-ChildItem -LiteralPath 'native-client\target\release\build' -Recurse -Filter 'WebView2Loader.dll' -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -match '\\x64\\WebView2Loader\.dll$' } |
+            Sort-Object LastWriteTimeUtc -Descending |
+            Select-Object -First 1
+          if ($loader) {
+            Copy-Item -LiteralPath $loader.FullName -Destination 'built-win-client\WebView2Loader.dll'
+            Write-Output "Staged WebView2Loader.dll from $($loader.FullName)"
+          }
+
+      - name: Upload Windows client binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-client-bins
+          path: built-win-client/*
+          if-no-files-found: error
+          retention-days: 1
+
+  package-windows:
+    name: Build & package Windows x86_64
+    needs: [metadata, prepare, build-engine-windows, build-client-windows]
+    if: >-
+      !cancelled() && needs.prepare.result == 'success' &&
+      needs.build-engine-windows.result == 'success' &&
+      needs.build-client-windows.result == 'success'
+    runs-on: windows-latest
+    steps:
+      - name: Exclude build directories from Windows Defender real-time scanning
+        shell: pwsh
+        run: |
+          try {
+            Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE, $env:RUNNER_TEMP -ErrorAction Stop
+          } catch {
+            Write-Output "Skipping Defender exclusions: $($_.Exception.Message)"
+          }
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download built frontend bundles
+        uses: actions/download-artifact@v4
+        with:
+          name: frontend-assets
+          path: .
+
+      - name: Download prebuilt Windows client & engine binaries
+        uses: actions/download-artifact@v4
+        with:
+          name: windows-client-bins
+          path: prebuilt-win-client
+
+      - name: Download prebuilt Windows engine binary
+        uses: actions/download-artifact@v4
+        with:
+          name: windows-engine-bin
+          path: prebuilt-win-engine
+
+      - name: Verify frontend bundles and binaries extracted
+        shell: pwsh
+        run: |
+          foreach ($f in @('client\dist\entry.js', 'client\dist\atlas-inflate.js', 'client\dist\hero-station.webp',
+                           'client\dist\native-shell\index.html', 'client\dist\native-shell\app.js', 'client\dist\native-shell\style.css',
+                           'studio\dist\index.html', 'studio\dist\app.js', 'studio\dist\app.css',
+                           'prebuilt-win-client\dmrun-client.exe', 'prebuilt-win-client\dmrun-delta.exe',
+                           'prebuilt-win-engine\dmrun.exe')) {
+            if (!(Test-Path -LiteralPath $f -PathType Leaf)) {
+              throw "Missing extracted release build input: $f"
+            }
+          }
+
+      - name: Setup MSVC Developer Command Prompt (dumpbin)
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
 
       - name: Ensure NSIS makensis is installed
         shell: pwsh
@@ -249,7 +380,7 @@ jobs:
             }
           }
 
-      - name: Build Windows portable ZIP, NSIS setup installer & delta patch
+      - name: Package Windows portable ZIP, NSIS setup installer & delta patch
         shell: pwsh
         env:
           PREV_EXE: ${{ steps.prev_win.outputs.exe }}
@@ -259,7 +390,10 @@ jobs:
           $pkgArgs = @{
             OutDir          = 'dist\client-windows'
             Profile         = 'release'
-            BuildEngine     = $true
+            Target          = 'x86_64-pc-windows-msvc'
+            Exe             = 'prebuilt-win-client\dmrun-client.exe'
+            EngineExe       = 'prebuilt-win-engine\dmrun.exe'
+            DeltaTool       = 'prebuilt-win-client\dmrun-delta.exe'
             BuildInstaller  = $true
             InstallerOutDir = 'dist\installers'
             DeltaOutDir     = 'dist\installers'
@@ -300,10 +434,111 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
+  build-engine-linux:
+    name: Build Linux x86_64 engine (dmrun)
+    needs: [metadata]
+    if: "!cancelled() && needs.metadata.result == 'success'"
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Restore Cargo engine cache from main (shared with release-engine)
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release-engine-linux
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: true
+
+      - name: Build Linux dmrun engine (release + jemalloc,jit)
+        env:
+          CARGO_PROFILE_RELEASE_DEBUG: '0'
+          CARGO_PROFILE_RELEASE_STRIP: 'symbols'
+        run: |
+          set -euo pipefail
+          cargo build --locked --release -p dmrun --bin dmrun --features jemalloc,jit
+          test -x target/release/dmrun
+
+      - name: Upload Linux engine binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-engine-bin
+          path: target/release/dmrun
+          if-no-files-found: error
+          retention-days: 1
+
+  build-client-linux:
+    name: Build Linux x86_64 client, webview-host & delta
+    needs: [metadata]
+    if: "!cancelled() && needs.metadata.result == 'success'"
+    runs-on: ubuntu-latest
+    env:
+      RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
+      CARGO_PROFILE_RELEASE_DEBUG: '0'
+      CARGO_PROFILE_RELEASE_STRIP: 'symbols'
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux client build dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libwebkit2gtk-4.1-dev \
+            libgtk-3-dev \
+            libsoup-3.0-dev \
+            libasound2-dev \
+            mold
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Restore Cargo client cache from main
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release-client-linux
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: true
+          workspaces: native-client
+
+      - name: Build dmrun-client, dmrun-webview-host & dmrun-delta in one pass
+        run: |
+          set -euo pipefail
+          cargo build \
+            --locked \
+            --manifest-path native-client/Cargo.toml \
+            --profile release \
+            --no-default-features \
+            --features audio,webview \
+            --bin dmrun-client \
+            --bin dmrun-webview-host \
+            --bin dmrun-delta
+          mkdir -p built-linux-client
+          cp -f native-client/target/release/dmrun-client \
+                native-client/target/release/dmrun-webview-host \
+                native-client/target/release/dmrun-delta \
+                built-linux-client/
+
+      - name: Upload Linux client binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-client-bins
+          path: built-linux-client/*
+          if-no-files-found: error
+          retention-days: 1
+
   package-linux:
     name: Build & package Linux x86_64
-    needs: [metadata, prepare]
-    if: "!cancelled() && needs.prepare.result == 'success'"
+    needs: [metadata, prepare, build-engine-linux, build-client-linux]
+    if: >-
+      !cancelled() && needs.prepare.result == 'success' &&
+      needs.build-engine-linux.result == 'success' &&
+      needs.build-client-linux.result == 'success'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -315,26 +550,37 @@ jobs:
           name: frontend-assets
           path: .
 
-      - name: Verify frontend bundles extracted
+      - name: Download prebuilt Linux client binaries
+        uses: actions/download-artifact@v4
+        with:
+          name: linux-client-bins
+          path: prebuilt-linux-client
+
+      - name: Download prebuilt Linux engine binary
+        uses: actions/download-artifact@v4
+        with:
+          name: linux-engine-bin
+          path: prebuilt-linux-engine
+
+      - name: Verify frontend bundles and binaries extracted
         run: |
+          set -euo pipefail
+          chmod +x prebuilt-linux-client/dmrun-client prebuilt-linux-client/dmrun-webview-host prebuilt-linux-client/dmrun-delta prebuilt-linux-engine/dmrun
           for file in client/dist/{entry.js,atlas-inflate.js,hero-station.webp} \
                       client/dist/native-shell/{index.html,app.js,style.css} \
-                      studio/dist/{index.html,app.js,app.css}; do
-            test -f "$file" || { echo "::error::Missing extracted frontend bundle file: $file"; exit 1; }
+                      studio/dist/{index.html,app.js,app.css} \
+                      prebuilt-linux-client/{dmrun-client,dmrun-webview-host,dmrun-delta} \
+                      prebuilt-linux-engine/dmrun; do
+            test -f "$file" || { echo "::error::Missing extracted release build input: $file"; exit 1; }
           done
 
-      - name: Install Linux build & packaging dependencies
+      - name: Install Linux packaging & runtime check dependencies
         run: |
           set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            pkg-config \
-            libwebkit2gtk-4.1-dev \
-            libgtk-3-dev \
-            libsoup-3.0-dev \
-            libasound2-dev \
+            libwebkit2gtk-4.1-0 \
             patchelf \
-            mold \
             rpm \
             rpm2cpio \
             cpio \
@@ -343,23 +589,8 @@ jobs:
       - name: Check package inventories after Linux ELF and installer changes
         run: bash tests/linux-installer-checksums.sh
 
-      - name: Setup Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Cache Cargo builds
-        uses: Swatinem/rust-cache@v2
-        with:
-          key: linux-release
-          cache-on-failure: true
-          workspaces: |
-            .
-            native-client
-
-      - name: Build Linux portable bundle & installers (.tar.gz, .run, .deb, .rpm)
+      - name: Package Linux portable bundle & installers (.tar.gz, .run, .deb, .rpm)
         env:
-          RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
-          CARGO_PROFILE_RELEASE_DEBUG: '0'
-          CARGO_PROFILE_RELEASE_STRIP: 'symbols'
           GZIP: '-9'
         run: |
           set -euo pipefail
@@ -367,7 +598,9 @@ jobs:
             --out dist/client-linux \
             --profile release \
             --features audio,webview \
-            --build-engine
+            --prebuilt prebuilt-linux-client/dmrun-client \
+            --prebuilt-webview-host prebuilt-linux-client/dmrun-webview-host \
+            --prebuilt-engine prebuilt-linux-engine/dmrun
 
           bash tools/build-installer-linux.sh \
             --formats run,deb,rpm,tar \
@@ -393,13 +626,7 @@ jobs:
             NEW_BIN="$NEW_DIR/bin/dmrun-client"
             if [[ -f "$PREV_BIN" && -f "$NEW_BIN" ]]; then
               PREV_VER="${PREV_TAG#[vV]}"
-              cargo build \
-                --locked \
-                --manifest-path native-client/Cargo.toml \
-                --no-default-features \
-                --profile release \
-                --bin dmrun-delta
-              DELTA_BIN="native-client/target/release/dmrun-delta"
+              DELTA_BIN="prebuilt-linux-client/dmrun-delta"
               PATCH_NAME="dmrun-client-linux-x86_64-${PREV_VER}-to-${CUR_VER}.dmrpatch"
               PATCH_PATH="dist/installers/${PATCH_NAME}"
               DELTA_JSON=$("$DELTA_BIN" create "$PREV_BIN" "$NEW_BIN" "$PATCH_PATH")

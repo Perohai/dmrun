@@ -1,0 +1,159 @@
+name: Warm Release Rust Caches
+
+# GitHub Actions scopes caches by git ref: tag builds (`refs/tags/v*`) can ONLY
+# restore caches written on `refs/heads/main`, never caches written by older tags.
+# Keeping the 4 release caches warm on `main` guarantees every new `v*` tag build
+# starts with pre-compiled dependencies instead of compiling 500+ crates from scratch.
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'Cargo.lock'
+      - 'native-client/Cargo.lock'
+      - '.github/workflows/warm-release-caches.yml'
+  schedule:
+    # Refresh every 4 days so caches never expire under GitHub's 7-day unused TTL.
+    - cron: '17 3 */4 * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: warm-release-caches-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  warm-engine-linux:
+    name: Warm Linux engine release cache
+    if: github.event_name != 'push' || !startsWith(github.event.head_commit.message, 'release: v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release-engine-linux
+          cache-on-failure: true
+      - env:
+          CARGO_PROFILE_RELEASE_DEBUG: '0'
+          CARGO_PROFILE_RELEASE_STRIP: 'symbols'
+        run: cargo build --locked --release -p dmrun --bin dmrun --features jemalloc,jit
+
+  warm-client-linux:
+    name: Warm Linux client release cache
+    if: github.event_name != 'push' || !startsWith(github.event.head_commit.message, 'release: v')
+    runs-on: ubuntu-latest
+    env:
+      RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
+      CARGO_PROFILE_RELEASE_DEBUG: '0'
+      CARGO_PROFILE_RELEASE_STRIP: 'symbols'
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Linux client build dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libwebkit2gtk-4.1-dev \
+            libgtk-3-dev \
+            libsoup-3.0-dev \
+            libasound2-dev \
+            mold
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release-client-linux
+          cache-on-failure: true
+          workspaces: native-client
+      - run: >-
+          cargo build --locked --manifest-path native-client/Cargo.toml
+          --profile release --no-default-features --features audio,webview
+          --bin dmrun-client --bin dmrun-webview-host --bin dmrun-delta
+
+  warm-engine-windows:
+    name: Warm Windows engine release cache
+    if: github.event_name != 'push' || !startsWith(github.event.head_commit.message, 'release: v')
+    runs-on: windows-latest
+    env:
+      CARGO_PROFILE_RELEASE_DEBUG: '0'
+      CARGO_PROFILE_RELEASE_STRIP: 'symbols'
+    steps:
+      - name: Exclude build directories from Windows Defender real-time scanning
+        shell: pwsh
+        run: |
+          try {
+            Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE, (Join-Path $env:USERPROFILE '.cargo'), $env:RUNNER_TEMP -ErrorAction Stop
+          } catch {
+            Write-Output "Skipping Defender exclusions: $($_.Exception.Message)"
+          }
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+      - name: Use lld-link when available
+        shell: pwsh
+        run: |
+          $candidates = @('C:\Program Files\LLVM\bin\lld-link.exe')
+          $cmd = Get-Command lld-link.exe -ErrorAction SilentlyContinue
+          if ($cmd) { $candidates = @($cmd.Source) + $candidates }
+          $lld = $candidates | Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Leaf) } | Select-Object -First 1
+          if ($lld) {
+            Add-Content -Path $env:GITHUB_ENV -Value "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=$lld"
+            Write-Output "Using fast linker: $lld"
+          }
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release-engine-win-msvc
+          cache-on-failure: true
+      - shell: pwsh
+        run: cargo build --locked --manifest-path server/Cargo.toml --profile release --bin dmrun --features jit
+
+  warm-client-windows:
+    name: Warm Windows client release cache
+    if: github.event_name != 'push' || !startsWith(github.event.head_commit.message, 'release: v')
+    runs-on: windows-latest
+    env:
+      CARGO_PROFILE_RELEASE_DEBUG: '0'
+      CARGO_PROFILE_RELEASE_STRIP: 'symbols'
+    steps:
+      - name: Exclude build directories from Windows Defender real-time scanning
+        shell: pwsh
+        run: |
+          try {
+            Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE, (Join-Path $env:USERPROFILE '.cargo'), $env:RUNNER_TEMP -ErrorAction Stop
+          } catch {
+            Write-Output "Skipping Defender exclusions: $($_.Exception.Message)"
+          }
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+      - name: Use lld-link when available
+        shell: pwsh
+        run: |
+          $candidates = @('C:\Program Files\LLVM\bin\lld-link.exe')
+          $cmd = Get-Command lld-link.exe -ErrorAction SilentlyContinue
+          if ($cmd) { $candidates = @($cmd.Source) + $candidates }
+          $lld = $candidates | Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Leaf) } | Select-Object -First 1
+          if ($lld) {
+            Add-Content -Path $env:GITHUB_ENV -Value "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=$lld"
+            Write-Output "Using fast linker: $lld"
+          }
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release-client-win-msvc
+          cache-on-failure: true
+          workspaces: native-client
+      - shell: pwsh
+        run: cargo build --locked --manifest-path native-client/Cargo.toml --profile release --bin dmrun-client --bin dmrun-delta

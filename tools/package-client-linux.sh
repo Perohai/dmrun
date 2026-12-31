@@ -237,7 +237,7 @@ case "$FEATURES_ARG" in
             feat_trimmed=$(echo "$feat" | tr -d '[:space:]')
             case "$feat_trimmed" in
                 webview)
-                    if ! check_pkg_config webkit2gtk-4.1 gtk+-3.0 libsoup-3.0; then
+                    if [[ -z "$PREBUILT" ]] && ! check_pkg_config webkit2gtk-4.1 gtk+-3.0 libsoup-3.0; then
                         cat >&2 <<'EOF'
 error: --features webview requires pkg-config metadata for webkit2gtk-4.1, gtk+-3.0, and libsoup-3.0.
   Debian/Ubuntu: sudo apt install pkg-config libwebkit2gtk-4.1-dev libgtk-3-dev libsoup-3.0-dev
@@ -249,7 +249,7 @@ EOF
                     fi
                     ;;
                 audio)
-                    if ! check_pkg_config alsa; then
+                    if [[ -z "$PREBUILT" ]] && ! check_pkg_config alsa; then
                         cat >&2 <<'EOF'
 error: --features audio requires pkg-config metadata for alsa (libasound).
   Debian/Ubuntu: sudo apt install pkg-config libasound2-dev

@@ -31,6 +31,7 @@ env:
 jobs:
   client-core:
     name: Shared client core and Wasm ABI (${{ matrix.os }})
+    if: github.event_name != 'push' || github.ref != 'refs/heads/main' || !startsWith(github.event.head_commit.message, 'release: v')
     strategy:
       fail-fast: false
       matrix:
@@ -41,6 +42,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ci-client-core-wasm
+          save-if: ${{ github.ref == 'refs/heads/main' || github.event_name == 'pull_request' }}
+          cache-on-failure: true
       - uses: actions/setup-node@v4
         with:
           node-version: '24'
@@ -50,6 +56,7 @@ jobs:
 
   rust-workspace:
     name: Full runtime, workspace and deployment checks
+    if: github.event_name != 'push' || github.ref != 'refs/heads/main' || !startsWith(github.event.head_commit.message, 'release: v')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -61,8 +68,8 @@ jobs:
           cache-dependency-path: client/package-lock.json
       - uses: Swatinem/rust-cache@v2
         with:
-          key: ci-workspace
           shared-key: ci-workspace-dev-fast
+          save-if: ${{ github.ref == 'refs/heads/main' || github.event_name == 'pull_request' }}
           cache-on-failure: true
       - run: npm ci --prefix client
       - name: Run full local gate including cargo test --workspace --locked
@@ -83,6 +90,7 @@ jobs:
 
   isolated-e2e:
     name: Isolated loopback gameplay, editor and role release checks
+    if: github.event_name != 'push' || github.ref != 'refs/heads/main' || !startsWith(github.event.head_commit.message, 'release: v')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -94,8 +102,8 @@ jobs:
           cache-dependency-path: client/package-lock.json
       - uses: Swatinem/rust-cache@v2
         with:
-          key: ci-isolated
           shared-key: ci-workspace-dev-fast
+          save-if: false
           cache-on-failure: true
       - run: npm ci --prefix client
       - name: Build engine and equipment test binary before entering isolated loopback namespace
@@ -116,13 +124,15 @@ jobs:
 
   native-client:
     name: Native library, protocol, live view and shader checks
+    if: github.event_name != 'push' || github.ref != 'refs/heads/main' || !startsWith(github.event.head_commit.message, 'release: v')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
-          key: ci-native-client
+          shared-key: ci-native-client
+          save-if: ${{ github.ref == 'refs/heads/main' || github.event_name == 'pull_request' }}
           cache-on-failure: true
           workspaces: |
             .
@@ -131,6 +141,7 @@ jobs:
 
   windows-server:
     name: Windows MSVC server, Studio and tools
+    if: github.event_name != 'push' || github.ref != 'refs/heads/main' || !startsWith(github.event.head_commit.message, 'release: v')
     runs-on: windows-latest
     env:
       CARGO_BUILD_JOBS: '4'
@@ -167,8 +178,8 @@ jobs:
           }
       - uses: Swatinem/rust-cache@v2
         with:
-          key: ci-windows-server-dev-fast
-          shared-key: ci-windows-dev-fast
+          shared-key: ci-windows-server-dev-fast
+          save-if: ${{ github.ref == 'refs/heads/main' || github.event_name == 'pull_request' }}
           cache-on-failure: true
       - name: Test DM parser and streaming packer
         run: cargo test --locked --profile dev-fast -p dmrun-lang -p dmrun-pack
@@ -179,6 +190,7 @@ jobs:
 
   windows-native:
     name: Windows MSVC native client, WGSL and delta
+    if: github.event_name != 'push' || github.ref != 'refs/heads/main' || !startsWith(github.event.head_commit.message, 'release: v')
     runs-on: windows-latest
     env:
       CARGO_BUILD_JOBS: '4'
@@ -215,8 +227,8 @@ jobs:
           }
       - uses: Swatinem/rust-cache@v2
         with:
-          key: ci-windows-native-dev-fast
-          shared-key: ci-windows-dev-fast
+          shared-key: ci-windows-native-dev-fast
+          save-if: ${{ github.ref == 'refs/heads/main' || github.event_name == 'pull_request' }}
           cache-on-failure: true
           workspaces: |
             .
@@ -240,18 +252,21 @@ jobs:
 
   jit:
     name: Interpreter, bytecode and Cranelift parity
+    if: github.event_name != 'push' || github.ref != 'refs/heads/main' || !startsWith(github.event.head_commit.message, 'release: v')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
-          key: ci-jit
+          shared-key: ci-jit
+          save-if: ${{ github.ref == 'refs/heads/main' || github.event_name == 'pull_request' }}
           cache-on-failure: true
       - run: bash tools/release-check.sh jit
 
   web-and-services:
     name: Web, shell, Studio, CF Hub, extension and registry
+    if: github.event_name != 'push' || github.ref != 'refs/heads/main' || !startsWith(github.event.head_commit.message, 'release: v')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -276,6 +291,7 @@ jobs:
 
   windows-web:
     name: Windows web client, shell and Studio
+    if: github.event_name != 'push' || github.ref != 'refs/heads/main' || !startsWith(github.event.head_commit.message, 'release: v')
     runs-on: windows-latest
     steps:
       - run: git config --global core.autocrlf false
