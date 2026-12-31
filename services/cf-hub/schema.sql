@@ -163,3 +163,11 @@ CREATE TABLE IF NOT EXISTS external_auth_sessions (
 
 CREATE INDEX IF NOT EXISTS idx_external_auth_sessions_expiry
     ON external_auth_sessions (expires_at_ms);
+
+-- Cross-PoP snapshot cache for GET /api/v1/byond-hub so edge PoPs blocked by
+-- upstream WAF (e.g. HTTP 403) transparently serve the latest healthy snapshot.
+CREATE TABLE IF NOT EXISTS byond_hub_cache (
+    hub_path TEXT PRIMARY KEY,
+    payload_json TEXT NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+);

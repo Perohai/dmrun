@@ -5215,11 +5215,30 @@ fill_live = function() { return "trailing js ignored"; };
       assert.equal(body.servers[0].id, "byond-555");
     }
 
-    // Mirror Worker does not cache 502 error responses and rejects POST with 405
+    // Cross-PoP D1 fallback serves the latest healthy snapshot even when local edge cache is cold and upstream fails.
     shouldFailUpstream = true;
-    const mErr = await mirrorWorker.fetch(
+    const d1Recovered = await mirrorWorker.fetch(
       new Request("https://mirror.example.org/api/v1/byond-hub"),
       mirrorEnv,
+      mirrorCtx,
+    );
+    await mirrorCtx.flush();
+    assert.equal(d1Recovered.status, 200);
+    const d1RecoveredJson = await d1Recovered.json();
+    assert.equal(d1RecoveredJson.servers[0].id, "byond-555");
+
+    // Mirror Worker does not cache 502 error responses from a cold failing upstream and rejects POST with 405
+    const coldMirrorEnv = {
+      UPSTREAM_HUB_ORIGIN: "https://dmrun.org",
+      fetchUpstream: async (url, init) => {
+        const res = await worker.fetch(new Request(String(url), init), hFail.env, hFail.ctx);
+        await hFail.ctx.flush();
+        return res;
+      },
+    };
+    const mErr = await mirrorWorker.fetch(
+      new Request("https://mirror.example.org/api/v1/byond-hub"),
+      coldMirrorEnv,
       mirrorCtx,
     );
     await mirrorCtx.flush();

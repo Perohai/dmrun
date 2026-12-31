@@ -1120,6 +1120,68 @@ export function requestWantsAdultFilter(request: Request): boolean {
   }
 }
 
+const BYOND_HUB_D1_FRESH_MS = 180_000;
+const BYOND_HUB_D1_MAX_STALE_MS = 6 * 60 * 60 * 1000;
+
+const byondHubCacheSchemaReady = new WeakSet<object>();
+
+async function ensureByondHubCacheTable(env: HubEnv): Promise<boolean> {
+  if (!env.DB) return false;
+  if (byondHubCacheSchemaReady.has(env.DB as object)) return true;
+  try {
+    await env.DB.prepare(
+      "CREATE TABLE IF NOT EXISTS byond_hub_cache (hub_path TEXT PRIMARY KEY, payload_json TEXT NOT NULL, updated_at_ms INTEGER NOT NULL)",
+    ).run();
+    byondHubCacheSchemaReady.add(env.DB as object);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function writeD1ByondHubCache(
+  env: HubEnv,
+  gamePath: string,
+  payloadJson: string,
+  nowMs: number,
+): Promise<void> {
+  if (!(await ensureByondHubCacheTable(env))) return;
+  try {
+    await env.DB.prepare(
+      "INSERT INTO byond_hub_cache (hub_path, payload_json, updated_at_ms) VALUES (?, ?, ?) ON CONFLICT(hub_path) DO UPDATE SET payload_json = excluded.payload_json, updated_at_ms = excluded.updated_at_ms",
+    )
+      .bind(gamePath, payloadJson, nowMs)
+      .run();
+  } catch {
+    // Best-effort cross-PoP cache write.
+  }
+}
+
+async function readD1ByondHubCache(
+  env: HubEnv,
+  gamePath: string,
+  nowMs: number,
+): Promise<{ body: ByondHubResponse; updatedAtMs: number } | null> {
+  if (!(await ensureByondHubCacheTable(env))) return null;
+  try {
+    const row = await env.DB.prepare(
+      "SELECT payload_json, updated_at_ms FROM byond_hub_cache WHERE hub_path = ?",
+    )
+      .bind(gamePath)
+      .first<{ payload_json?: string; updated_at_ms?: number }>();
+    if (!row || typeof row.payload_json !== "string") return null;
+    const updatedAtMs = Number(row.updated_at_ms ?? 0);
+    if (!Number.isFinite(updatedAtMs) || nowMs - updatedAtMs > BYOND_HUB_D1_MAX_STALE_MS) {
+      return null;
+    }
+    const parsed = JSON.parse(row.payload_json) as ByondHubResponse;
+    if (!parsed || !Array.isArray(parsed.servers)) return null;
+    return { body: parsed, updatedAtMs };
+  } catch {
+    return null;
+  }
+}
+
 export async function handleByondHub(
   request: Request,
   env: HubEnv,
@@ -1244,9 +1306,42 @@ export async function handleByondHub(
             );
           }
         } catch {
-          // Ignore corrupted stale cache entry and fall through to 502.
+          // Ignore corrupted stale cache entry and fall through.
         }
       }
+    }
+
+    // Cross-PoP D1 fallback: if this edge PoP was blocked by upstream WAF (e.g. HTTP 403),
+    // serve the latest snapshot written by a healthy PoP and warm this PoP's edge cache.
+    const d1Cached = await readD1ByondHubCache(env, gamePath, nowMs);
+    if (d1Cached) {
+      const d1Servers = hideAdult
+        ? d1Cached.body.servers.filter((s) => !s.adult)
+        : d1Cached.body.servers;
+      const isFresh = nowMs - d1Cached.updatedAtMs <= BYOND_HUB_D1_FRESH_MS;
+      const d1Payload: ByondHubResponse = {
+        ...d1Cached.body,
+        ...(hideAdult ? { adult_filtered: true } : {}),
+        servers: d1Servers,
+        stale: !isFresh,
+        ...(isFresh ? {} : { error: lastError }),
+      };
+      const d1Json = JSON.stringify(d1Payload);
+      const d1Headers = {
+        "Content-Type": "application/json; charset=utf-8",
+        "Cache-Control": isFresh ? BYOND_HUB_CACHE_CONTROL : BYOND_HUB_STALE_CACHE_CONTROL,
+        "Access-Control-Allow-Origin": "*",
+        "X-DMRun-Cache": isFresh ? "d1-shared" : "d1-stale",
+        ...(hideAdult ? { "X-DMRun-Adult-Filtered": "1" } : {}),
+      };
+      if (edgeCache) {
+        ctx.waitUntil(
+          edgeCache
+            .put(freshCacheKey, new Response(d1Json, { status: 200, headers: d1Headers }))
+            .catch(() => {}),
+        );
+      }
+      return new Response(d1Json, { status: 200, headers: d1Headers });
     }
 
     return jsonResponse(
@@ -1267,8 +1362,7 @@ export async function handleByondHub(
   }
 
   const allServers = mapWorldsToDirectoryServers(feed.worlds, gamePath, nowMs);
-  const servers = hideAdult ? allServers.filter((s) => !s.adult) : allServers;
-  const body: ByondHubResponse = {
+  const unfilteredBody: ByondHubResponse = {
     schema_version: 1,
     generated_at: nowMs,
     hub_name: feed.hubName || "BYOND Hub",
@@ -1276,10 +1370,13 @@ export async function handleByondHub(
     hub_path: gamePath,
     upstream_format: upstreamFormat,
     stale: false,
-    ...(hideAdult ? { adult_filtered: true } : {}),
-    servers,
+    servers: allServers,
     mirrors: [],
   };
+  const servers = hideAdult ? allServers.filter((s) => !s.adult) : allServers;
+  const body: ByondHubResponse = hideAdult
+    ? { ...unfilteredBody, adult_filtered: true, servers }
+    : unfilteredBody;
 
   const serialized = JSON.stringify(body);
   const makeResponse = (cacheControl: string): Response =>
@@ -1294,16 +1391,16 @@ export async function handleByondHub(
     });
   const response = makeResponse(BYOND_HUB_CACHE_CONTROL);
 
+  const bgWrites: Array<Promise<unknown>> = [
+    writeD1ByondHubCache(env, gamePath, JSON.stringify(unfilteredBody), nowMs),
+  ];
   if (edgeCache) {
     const freshCopy = makeResponse(BYOND_HUB_CACHE_CONTROL);
     const staleBackup = makeResponse(`public, max-age=${BYOND_HUB_BACKUP_TTL_SECS}`);
-    ctx.waitUntil(
-      Promise.all([
-        edgeCache.put(freshCacheKey, freshCopy),
-        edgeCache.put(staleCacheKey, staleBackup),
-      ]).catch(() => {}),
-    );
+    bgWrites.push(edgeCache.put(freshCacheKey, freshCopy));
+    bgWrites.push(edgeCache.put(staleCacheKey, staleBackup));
   }
+  ctx.waitUntil(Promise.all(bgWrites).catch(() => {}));
 
   return response;
 }
