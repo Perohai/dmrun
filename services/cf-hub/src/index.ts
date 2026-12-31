@@ -26,6 +26,7 @@ import {
 } from "./external-sso.ts";
 import { loadSigningKeyMaterial } from "./crypto.ts";
 import type { HubEnv, WorkerExecutionContextLike } from "./crypto.ts";
+import { handleByondHub } from "./byond-hub.ts";
 import { handleClaimServer, handleHeartbeat, handleListServers } from "./directory.ts";
 import {
   handleDeleteMirror,
@@ -251,6 +252,13 @@ async function routeRequest(
       return jsonResponse({ error: "method_not_allowed" }, 405, "no-store");
     }
     return handleListServers(request, env, ctx, true);
+  }
+
+  if (path === "/api/v1/byond-hub") {
+    if (method !== "GET" && method !== "HEAD") {
+      return jsonResponse({ error: "method_not_allowed" }, 405, "no-store");
+    }
+    return handleByondHub(request, env, ctx);
   }
 
   if (path === "/api/v1/servers/claim") {

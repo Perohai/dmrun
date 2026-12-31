@@ -47,7 +47,9 @@
     "DEFAULT_DOWNLOAD_MIRROR": "cn",
     "MIRROR_REGION": "CN",
     "MIRROR_BRAND_NAME": "DMRun Community Mirror",
-    "MIRROR_PORTAL_URL": "https://mirror.example.org"
+    "MIRROR_PORTAL_URL": "https://mirror.example.org",
+    // Set to "1" if this mirror should strip 18+ servers from directory APIs and hide the Web Launcher 18+ toggle.
+    "HIDE_ADULT_SERVERS": "0"
   },
 
   "routes": [

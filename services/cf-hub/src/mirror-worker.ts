@@ -6,7 +6,7 @@
 // - Strips optional `/hub` prefix (`/hub/api/v1/*` -> `/api/v1/*`) so BOTH
 //   `/api/v1/servers` and `/hub/api/v1/servers` work seamlessly.
 // - Edge-caches read-only Hub endpoints (`/api/v1/servers`, `/servers.json`,
-//   `/api/v1/pubkey`, `/.well-known/jwks.json`, `/api/v1/mirrors`, `/api/v1/releases`)
+//   `/api/v1/byond-hub`, `/api/v1/pubkey`, `/.well-known/jwks.json`, `/api/v1/mirrors`, `/api/v1/releases`)
 //   with `stale-while-revalidate`.
 // - Rewrites `/api/v1/releases` default mirror to the configured regional mirror origin.
 // - Transparently streams uncached write/auth calls (`POST /api/v1/servers/heartbeat`,
@@ -14,7 +14,8 @@
 // - Streams `/releases/*` and `/dl/*` binaries without buffering in memory.
 // - Serves Web Launcher static assets on `/` and `/assets/*` with regional `/launcher-presets.json`.
 
-import { readBoundedJson, RELEASE_JSON_LIMIT } from "./bounded.ts";
+import { readBoundedBytes, readBoundedJson, RELEASE_JSON_LIMIT } from "./bounded.ts";
+import { isAdultByondServer } from "./byond-hub.ts";
 import type {
   AssetsFetcherLike,
   R2BucketLike,
@@ -43,6 +44,8 @@ export interface MirrorWorkerEnv {
   MIRROR_BRAND_NAME?: string;
   MIRROR_PORTAL_URL?: string;
   MIRROR_FORWARD_SECRET?: string;
+  // Optional operator-controlled policy ("1"/"true"/"yes" strips 18+ servers on this mirror).
+  HIDE_ADULT_SERVERS?: string;
   // Test-only hooks (never set in production).
   fetchUpstream?: typeof fetch;
   fetchReleaseUpstream?: typeof fetch;
@@ -55,10 +58,57 @@ const DEFAULT_CN_DL_ORIGIN = "https://dmrun.org";
 const READONLY_CACHE_TTLS: Readonly<Record<string, { maxAge: number; swr: number }>> = {
   "/api/v1/servers": { maxAge: 15, swr: 60 },
   "/servers.json": { maxAge: 15, swr: 60 },
+  "/api/v1/byond-hub": { maxAge: 60, swr: 300 },
   "/api/v1/pubkey": { maxAge: 60, swr: 300 },
   "/.well-known/jwks.json": { maxAge: 60, swr: 300 },
   "/api/v1/mirrors": { maxAge: 60, swr: 300 },
 };
+
+const DIRECTORY_ADULT_FILTER_PATHS = new Set<string>([
+  "/api/v1/servers",
+  "/servers.json",
+  "/api/v1/byond-hub",
+]);
+
+const UTF8_TEXT_DECODER = new TextDecoder("utf-8", { fatal: true });
+
+export function shouldHideAdultServers(env: MirrorWorkerEnv): boolean {
+  const hide = env.HIDE_ADULT_SERVERS?.trim().toLowerCase();
+  return hide === "1" || hide === "true" || hide === "yes";
+}
+
+function isServerEntryAdult(entry: unknown): boolean {
+  if (!entry || typeof entry !== "object" || Array.isArray(entry)) return false;
+  const rec = entry as Record<string, unknown>;
+  if (rec.adult === true || rec.nsfw === true) return true;
+  const name = typeof rec.name === "string" ? rec.name : "";
+  const description = typeof rec.description === "string"
+    ? rec.description
+    : (typeof rec.tagline === "string" ? rec.tagline : "");
+  const statusText = typeof rec.status_text === "string"
+    ? rec.status_text
+    : (typeof rec.statusText === "string" ? rec.statusText : "");
+  const tags = Array.isArray(rec.tags)
+    ? rec.tags.filter((t): t is string => typeof t === "string")
+    : [];
+  return isAdultByondServer(name, description, statusText, tags);
+}
+
+export function filterAdultDirectoryPayload(raw: unknown): unknown {
+  if (Array.isArray(raw)) {
+    return raw.filter((item) => !isServerEntryAdult(item));
+  }
+  if (!raw || typeof raw !== "object") return raw;
+  const obj = raw as Record<string, unknown>;
+  if (!Array.isArray(obj.servers)) {
+    return { ...obj, adult_filtered: true };
+  }
+  return {
+    ...obj,
+    adult_filtered: true,
+    servers: obj.servers.filter((item) => !isServerEntryAdult(item)),
+  };
+}
 
 interface CloudflareCacheStorage {
   default?: Cache;
@@ -164,6 +214,7 @@ function handleMirrorPresets(request: Request, env: MirrorWorkerEnv): Response {
     portalUrl === upstreamOrigin
       ? [`${upstreamOrigin}/api/v1/servers`]
       : [`${portalUrl}/api/v1/servers`, `${upstreamOrigin}/api/v1/servers`];
+  const hideAdult = shouldHideAdultServers(env);
   return jsonResponse(
     {
       schema_version: 1,
@@ -184,6 +235,7 @@ function handleMirrorPresets(request: Request, env: MirrorWorkerEnv): Response {
         global: globalDl,
       },
       releases_url: "/api/v1/releases",
+      ...(hideAdult ? { hide_adult_servers: true, hideAdultServers: true } : {}),
       ssoProviders: [],
       sso_providers: [],
     },
@@ -207,9 +259,13 @@ async function proxyReadonlyHubEndpoint(
   const ttl = READONLY_CACHE_TTLS[normalizedPath] ?? { maxAge: 15, swr: 60 };
   const upstreamOrigin = cleanOrigin(env.UPSTREAM_HUB_ORIGIN, DEFAULT_UPSTREAM_HUB_ORIGIN);
   const upstreamUrl = `${upstreamOrigin}${normalizedPath}${search}`;
+  const filterAdult = shouldHideAdultServers(env) && DIRECTORY_ADULT_FILTER_PATHS.has(normalizedPath);
 
   const edgeCache = getEdgeCache();
-  const cacheKey = new Request(upstreamUrl, { method: "GET" });
+  const cacheUrl = filterAdult
+    ? `${upstreamUrl}${search ? "&" : "?"}__dmrun_adult_filtered=1`
+    : upstreamUrl;
+  const cacheKey = new Request(cacheUrl, { method: "GET" });
   if (edgeCache && request.method === "GET") {
     const cached = await edgeCache.match(cacheKey);
     if (cached) {
@@ -255,6 +311,27 @@ async function proxyReadonlyHubEndpoint(
       ? `public, max-age=${ttl.maxAge}, stale-while-revalidate=${ttl.swr}`
       : "no-store",
   );
+
+  if (filterAdult && upstreamResp.status === 200) {
+    headers.set("X-DMRun-Adult-Filtered", "1");
+    const rawBytes = await readBoundedBytes(upstreamResp, RELEASE_JSON_LIMIT);
+    if (!rawBytes) {
+      return jsonResponse({ error: "upstream_payload_too_large" }, 502, "no-store");
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(UTF8_TEXT_DECODER.decode(rawBytes));
+    } catch {
+      return jsonResponse({ error: "upstream_invalid_json" }, 502, "no-store");
+    }
+    const bodyText = JSON.stringify(filterAdultDirectoryPayload(parsed));
+    headers.set("Content-Type", "application/json; charset=utf-8");
+    const response = new Response(bodyText, { status: 200, headers });
+    if (edgeCache && request.method === "GET" && cacheable) {
+      ctx.waitUntil(edgeCache.put(cacheKey, new Response(bodyText, { status: 200, headers })));
+    }
+    return response;
+  }
 
   const response = new Response(upstreamResp.body, {
     status: upstreamResp.status,

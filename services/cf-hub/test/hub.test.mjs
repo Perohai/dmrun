@@ -18,6 +18,17 @@ import {
   verifyPassport,
   verifyReleaseManifestSignature,
 } from "../src/crypto.ts";
+import {
+  BYOND_HUB_CACHE_CONTROL,
+  decodeHtmlEntities,
+  decodeLatin1,
+  extractStatusFields,
+  parseByondFormatText,
+  parseByondLiveInfo,
+  stripHtmlToText,
+  unwrapByondAddress,
+  validateByondGamePath,
+} from "../src/byond-hub.ts";
 import { consumeWindow, readBoundedJson } from "../src/bounded.ts";
 import { validateClaimAddress } from "../src/directory.ts";
 import { validateMirrorUrl } from "../src/mirrors.ts";
@@ -1954,10 +1965,85 @@ describe("6. China Edge Mirror Worker (dmrun-cn-mirror)", () => {
     const presets = await presetResp.json();
     assert.equal(presets.preset_id, "dmrun-cn-mirror");
     assert.equal(presets.download_mirror, "cn");
+    // Unconfigured mirrors keep 18+ filtering off by default (each operator opts in via HIDE_ADULT_SERVERS=1).
+    assert.equal(presets.hide_adult_servers, undefined);
+    assert.equal(presets.hideAdultServers, undefined);
     assert.deepEqual(presets.directory_mirrors, [
       "https://mirror.example.org/api/v1/servers",
       "https://dmrun.org/api/v1/servers",
     ]);
+
+    // 5a. Operator opt-in HIDE_ADULT_SERVERS=1 strips 18+ servers on /api/v1/byond-hub, /api/v1/servers, and /servers.json
+    const makeFilterEnv = (hideAdult) => ({
+      MIRROR_REGION: "cn",
+      UPSTREAM_HUB_ORIGIN: "https://dmrun.org",
+      ...(hideAdult !== undefined ? { HIDE_ADULT_SERVERS: hideAdult } : {}),
+      fetchUpstream: async (url) => {
+        const u = String(url);
+        if (u.endsWith("/api/v1/byond-hub")) {
+          return new Response(JSON.stringify({
+            schema_version: 1,
+            source: "byond_hub",
+            servers: [
+              { id: "byond-1", name: "Ratwood Keep 2.0", description: "18+ medieval RP", adult: true, players: 140 },
+              { id: "byond-2", name: "Goonstation 4", description: "Classic SS13", adult: false, players: 34 },
+              { id: "byond-3", name: "Unflagged [18+] Lounge", description: "NSFW server", players: 20 },
+            ],
+          }), { status: 200, headers: { "Content-Type": "application/json; charset=utf-8" } });
+        }
+        return new Response(JSON.stringify({
+          schema_version: 1,
+          servers: [
+            { id: "cn-1", name: "[CN][MRP] TianGuan13-SPLURT", tagline: "天关13", tags: ["CN", "MRP", "SPLURT"], players: 21 },
+            { id: "adult-1", name: "Nightclub", tagline: "成人向 18+ 空间站", tags: ["18+"], players: 50 },
+          ],
+        }), { status: 200, headers: { "Content-Type": "application/json; charset=utf-8" } });
+      },
+    });
+
+    // Without HIDE_ADULT_SERVERS, mirror passes upstream servers through unfiltered even when MIRROR_REGION=cn.
+    const unfilteredResp = await mirrorWorker.fetch(
+      new Request("https://mirror.example.org/hub/api/v1/byond-hub"),
+      makeFilterEnv(undefined),
+      mirrorCtx,
+    );
+    assert.equal(unfilteredResp.status, 200);
+    assert.equal(unfilteredResp.headers.get("X-DMRun-Adult-Filtered"), null);
+    const unfilteredJson = await unfilteredResp.json();
+    assert.equal(unfilteredJson.servers.length, 3);
+
+    // With HIDE_ADULT_SERVERS=1, mirror advertises hide_adult_servers and strips all 18+ entries.
+    const cnFilterEnv = makeFilterEnv("1");
+    const optInPresetResp = await mirrorWorker.fetch(
+      new Request("https://mirror.example.org/launcher-presets.json"),
+      cnFilterEnv,
+      mirrorCtx,
+    );
+    const optInPresets = await optInPresetResp.json();
+    assert.equal(optInPresets.hide_adult_servers, true);
+    assert.equal(optInPresets.hideAdultServers, true);
+
+    const byondFilteredResp = await mirrorWorker.fetch(
+      new Request("https://mirror.example.org/hub/api/v1/byond-hub"),
+      cnFilterEnv,
+      mirrorCtx,
+    );
+    assert.equal(byondFilteredResp.status, 200);
+    assert.equal(byondFilteredResp.headers.get("X-DMRun-Adult-Filtered"), "1");
+    const byondFilteredJson = await byondFilteredResp.json();
+    assert.equal(byondFilteredJson.adult_filtered, true);
+    assert.deepEqual(byondFilteredJson.servers.map((s) => s.id), ["byond-2"]);
+
+    const dirFilteredResp = await mirrorWorker.fetch(
+      new Request("https://mirror.example.org/api/v1/servers"),
+      cnFilterEnv,
+      mirrorCtx,
+    );
+    assert.equal(dirFilteredResp.status, 200);
+    assert.equal(dirFilteredResp.headers.get("X-DMRun-Adult-Filtered"), "1");
+    const dirFilteredJson = await dirFilteredResp.json();
+    assert.equal(dirFilteredJson.adult_filtered, true);
+    assert.deepEqual(dirFilteredJson.servers.map((s) => s.id), ["cn-1"]);
 
     // 5b. POST /api/v1/servers/claim transparently proxied uncached to upstream Hub
     const claimViaMirror = await mirrorWorker.fetch(
@@ -4639,5 +4725,509 @@ describe("14. Passwordless Email OTP Login+Register, Deferred Username & Optiona
     ]);
     assert.equal(singleRow.banner_url, "https://cdn.example.org/only.webp");
     assert.equal("banner_urls" in singleRow, false);
+  });
+});
+
+describe("15. BYOND Hub Directory Endpoint (GET /api/v1/byond-hub)", () => {
+  function encodeLatin1Bytes(str) {
+    const out = new Uint8Array(str.length);
+    for (let i = 0; i < str.length; i++) {
+      out[i] = str.charCodeAt(i) & 0xff;
+    }
+    return out;
+  }
+
+  it("decodes ISO-8859-1 / Latin-1 bytes (0xe9, 0xa0, 0xfc, 0xe7) that would fail strict UTF-8", async () => {
+    const rawBytes = Uint8Array.of(0x43, 0x61, 0x66, 0xe9, 0xa0, 0x53, 0x74, 0x61, 0x74, 0x69, 0x6f, 0x6e, 0x20, 0xfc, 0xe7);
+    assert.throws(() => new TextDecoder("utf-8", { fatal: true }).decode(rawBytes));
+    assert.equal(decodeLatin1(rawBytes), "Caf\u00e9\u00a0Station \u00fc\u00e7");
+
+    // End-to-end Latin-1 bytes served directly from mocked BYOND live_info upstream.
+    const jsPrefix =
+      "live_games = { hub: { name: 'Space Station 13' }, worlds: [{ id: 99, url: 'pager://autologin?url=byond%3A%2F%2FBYOND%2Eworld%2E2028636207', status: '<b>Caf";
+    const jsSuffix =
+      "Station</b> &amp; Gr\u00fc\u00dfe<br>Map: <b>Box&nbsp;Station</b>', total_players: 18, guests: 5 }] };";
+    const payload = new Uint8Array([
+      ...encodeLatin1Bytes(jsPrefix),
+      0xe9,
+      0xa0,
+      ...encodeLatin1Bytes(jsSuffix),
+    ]);
+
+    const h = await createTestHarness({
+      fetchByondHub: async () =>
+        new Response(payload, {
+          status: 200,
+          headers: { "Content-Type": "text/javascript; charset=ISO-8859-1" },
+        }),
+    });
+
+    const res = await h.req("GET", "/api/v1/byond-hub");
+    assert.equal(res.status, 200);
+    assert.equal(res.json.servers.length, 1);
+    assert.equal(res.json.servers[0].name, "Caf\u00e9 Station");
+    assert.equal(res.json.servers[0].description, "& Gr\u00fc\u00dfe \u00b7 Map: Box Station");
+    assert.equal(res.json.servers[0].status_text, "Caf\u00e9 Station & Gr\u00fc\u00dfe\nMap: Box Station");
+  });
+
+  it("parses live_info JS wrapper, unwraps pager://autologin URLs, strips HTML/entities, and maps v1 DirectoryServer entries", async () => {
+    assert.equal(
+      unwrapByondAddress("pager://autologin?url=byond%3A%2F%2FBYOND%2Eworld%2E2028636207"),
+      "byond://BYOND.world.2028636207",
+    );
+    assert.equal(
+      unwrapByondAddress("pager://autologin?url=byond%3A%2F%2FPlay.Example.ORG%3A1337%2F&foo=1"),
+      "byond://play.example.org:1337",
+    );
+    assert.equal(unwrapByondAddress("byond://BYOND.WORLD.12345/"), "byond://BYOND.world.12345");
+    assert.equal(unwrapByondAddress("javascript:alert(1)"), null);
+    assert.equal(unwrapByondAddress("https://evil.example/"), null);
+    assert.equal(unwrapByondAddress("pager://autologin?url=https%3A%2F%2Fevil.example"), null);
+    assert.equal(unwrapByondAddress("byond://play.example.org:99999"), null);
+
+    assert.equal(
+      decodeHtmlEntities("A &amp; B &lt;tag&gt; &quot;q&quot; &#39;s&#39; &nbsp; &#8212; &mdash; &#x2605;"),
+      "A & B <tag> \"q\" 's'   \u2014 \u2014 \u2605",
+    );
+    assert.equal(
+      stripHtmlToText("<b>Title</b><script>alert(1)</script><br>Line&nbsp;2 &lt;ok&gt;"),
+      "Title\nLine 2 <ok>",
+    );
+
+    // Leading <b> extracts server name; mid-status <b> is NOT mistaken for server name.
+    assert.deepEqual(extractStatusFields("<b>Alpha &amp; Omega</b> &#8212; MRP<br>Round: <b>01:20</b>", undefined, "1"), {
+      name: "Alpha & Omega",
+      description: "MRP \u00b7 Round: 01:20",
+      statusText: "Alpha & Omega \u2014 MRP\nRound: 01:20",
+    });
+    assert.deepEqual(extractStatusFields("Plain Server<br>Players: <b>42</b>", "Fallback Title", "2"), {
+      name: "Fallback Title",
+      description: "Plain Server \u00b7 Players: 42",
+      statusText: "Plain Server\nPlayers: 42",
+    });
+    assert.deepEqual(extractStatusFields("", undefined, "2028636207"), {
+      name: "BYOND World 2028636207",
+      description: "",
+      statusText: "",
+    });
+
+    const liveInfoFixture = `
+
+live_games = {
+\thub: {
+\t\tname: 'Space Station 13',
+\t\tauthor: 'Exadv1',
+\t\tpath: 'Exadv1.SpaceStation13',
+\t},
+\tcount: 3,
+\ttitle: '3 Games Live!',
+\tworlds: [
+\t\t{id: 111111,
+\t\turl: 'pager://autologin?url=byond%3A%2F%2FBYOND%2Eworld%2E2028636207',
+\t\tstatus: '<b><a href=\\"https://goonhub.com\\" rel=\\"nofollow\\">Goonstation &amp; Friends</a></b> &mdash; Classic &quot;SS13&quot; &#39;RP&#39;<br>\\nMap: <b>Cogmap</b>&nbsp;|&nbsp;Players: <b>64&lt;</b>',
+\t\ttotal_players: 64,
+\t\tplayers: ['Alice','Bob'],
+\t\tguests: 62},
+\t\t{id: 222222,
+\t\turl: 'pager://autologin?url=byond%3A%2F%2Fstation.example.org%3A1337',
+\t\tstatus: '<a rel=\\"nofollow\\"><b>[CN] Starlight Station</b></a><br>\\n\\u4e2d\\u6587\\u7a7a\\u95f4\\u7ad9',
+\t\thost: 'StarlightHost',
+\t\tplayers: ['Pilot1','Pilot2','Pilot3'],
+\t\tguests: 10},
+\t\t{id: 333333,
+\t\turl: 'javascript:alert(1)',
+\t\tstatus: '<b>Should Be Skipped</b>',
+\t\ttotal_players: 999},
+\t],
+};
+
+try {
+\twindow.location = "pager://hubinfo?ok=1";
+} catch(e) {}
+if (typeof(fill_live) == 'undefined')
+fill_live = function() { return "trailing js ignored"; };
+`;
+
+    // Also verify parser accepts strict JSON variant without semicolon.
+    const strictJsonFeed = parseByondLiveInfo(
+      'live_games = {"hub": {"name": "SS13"}, "worlds": [{"id": 7, "url": "byond://BYOND.world.7", "status": "<b>Strict</b>", "players": 5}]}',
+    );
+    assert.ok(strictJsonFeed);
+    assert.equal(strictJsonFeed.worlds.length, 1);
+    assert.equal(strictJsonFeed.worlds[0].players, 5);
+
+    const fetchedUrls = [];
+    const h = await createTestHarness({
+      fetchByondHub: async (url) => {
+        fetchedUrls.push(String(url));
+        return new Response(encodeLatin1Bytes(liveInfoFixture), {
+          status: 200,
+          headers: { "Content-Type": "text/javascript; charset=ISO-8859-1" },
+        });
+      },
+    });
+
+    const res = await h.req("GET", "/api/v1/byond-hub");
+    assert.equal(res.status, 200);
+    assert.equal(res.headers.get("Cache-Control"), BYOND_HUB_CACHE_CONTROL);
+    assert.equal(res.headers.get("Access-Control-Allow-Origin"), "*");
+    assert.deepEqual(fetchedUrls, [
+      "https://www.byond.com/games/Exadv1/SpaceStation13/?command=live_info&format=json&pager=1",
+    ]);
+
+    assert.equal(res.json.schema_version, 1);
+    assert.equal(res.json.generated_at, h.getNow());
+    assert.equal(res.json.hub_name, "Space Station 13");
+    assert.equal(res.json.source, "byond_hub");
+    assert.equal(res.json.hub_path, "Exadv1/SpaceStation13");
+    assert.equal(res.json.upstream_format, "live_info");
+    assert.equal(res.json.stale, false);
+    assert.deepEqual(res.json.mirrors, []);
+    assert.equal(res.json.servers.length, 2);
+
+    // Sorted by players DESC; invalid javascript: entry skipped.
+    assert.deepEqual(res.json.servers[0], {
+      id: "byond-2028636207",
+      name: "Goonstation & Friends",
+      address: "byond://BYOND.world.2028636207",
+      connect_url: "byond://BYOND.world.2028636207",
+      web_url: null,
+      tagline: "Classic \"SS13\" 'RP' \u00b7 Map: Cogmap | Players: 64<",
+      description: "Classic \"SS13\" 'RP' \u00b7 Map: Cogmap | Players: 64<",
+      status_text: "Goonstation & Friends \u2014 Classic \"SS13\" 'RP'\nMap: Cogmap | Players: 64<",
+      banner_url: null,
+      codebase: "ss13",
+      language: "en",
+      tags: ["BYOND", "SS13"],
+      players: 64,
+      guests: 62,
+      max_players: 0,
+      auth_mode: "byond",
+      pubkey_auth: false,
+      sso_label: null,
+      online: true,
+      adult: false,
+      last_seen_ms: h.getNow(),
+      source: "byond_hub",
+      hub_path: "Exadv1/SpaceStation13",
+      world_id: "2028636207",
+    });
+
+    assert.deepEqual(res.json.servers[1], {
+      id: "byond-222222",
+      name: "[CN] Starlight Station",
+      address: "byond://station.example.org:1337",
+      connect_url: "byond://station.example.org:1337",
+      web_url: null,
+      tagline: "\u4e2d\u6587\u7a7a\u95f4\u7ad9",
+      description: "\u4e2d\u6587\u7a7a\u95f4\u7ad9",
+      status_text: "[CN] Starlight Station\n\u4e2d\u6587\u7a7a\u95f4\u7ad9",
+      banner_url: null,
+      codebase: "ss13",
+      language: "zh-Hans",
+      tags: ["BYOND", "SS13"],
+      players: 13,
+      guests: 10,
+      max_players: 0,
+      auth_mode: "byond",
+      pubkey_auth: false,
+      sso_label: null,
+      online: true,
+      adult: false,
+      last_seen_ms: h.getNow(),
+      source: "byond_hub",
+      hub_path: "Exadv1/SpaceStation13",
+      world_id: "222222",
+      host: "StarlightHost",
+    });
+  });
+
+  it("falls back to ?format=text when live_info fails or returns unparseable content", async () => {
+    const formatTextFixture = [
+      "general",
+      "\ttype = \"game\"",
+      "\ttitle = \"Space Station 13\"",
+      "\tpath = \"Exadv1.SpaceStation13\"",
+      "world/1",
+      "\turl = \"byond://BYOND.world.613355885\"",
+      "\tserver_version = 516",
+      "\tstatus = \"<b>\\[RU] Bluemoon &mdash; Ice Box</b><br>\\nCaf\u00e9 RP\"",
+      "\tplayers = list(\"Alice\",\"Bob, Jr.\",\"Escaped \\\"Quote\\\"\")",
+      "world/2",
+      "\turl = \"byond://BYOND.world.1055231323\"",
+      "\tserver_version = 516",
+      "\tstatus = \"<b>Empty Station</b><br>\\nWaiting for crew\"",
+      "\tplayers = list()",
+      "world/998877",
+      "\turl = \"byond://direct.ss13.example:7777\"",
+      "\tstatus = \"<b>Direct Host</b>\"",
+      "\tplayers = 17",
+      "\thost = \"DirectOwner\"",
+    ].join("\r\n");
+
+    // Direct parser rejects Cloudflare HTML challenge pages cleanly.
+    assert.equal(parseByondFormatText("<!DOCTYPE html><html><body>Just a moment...</body></html>"), null);
+
+    const calls = [];
+    const h = await createTestHarness({
+      fetchByondHub: async (url) => {
+        const u = String(url);
+        calls.push(u);
+        if (u.includes("command=live_info")) {
+          return new Response("<html>503 Service Unavailable</html>", { status: 503 });
+        }
+        return new Response(encodeLatin1Bytes(formatTextFixture), {
+          status: 200,
+          headers: { "Content-Type": "text/plain; charset=ISO-8859-1" },
+        });
+      },
+    });
+
+    const res = await h.req("GET", "/api/v1/byond-hub");
+    assert.equal(res.status, 200);
+    assert.deepEqual(calls, [
+      "https://www.byond.com/games/Exadv1/SpaceStation13/?command=live_info&format=json&pager=1",
+      "https://www.byond.com/games/Exadv1/SpaceStation13?format=text",
+    ]);
+    assert.equal(res.json.upstream_format, "text");
+    assert.equal(res.json.hub_name, "Space Station 13");
+    assert.equal(res.json.stale, false);
+    assert.equal(res.json.servers.length, 3);
+
+    // Ordered by players DESC: Direct Host (17), Bluemoon (3), Empty Station (0).
+    assert.equal(res.json.servers[0].id, "byond-998877");
+    assert.equal(res.json.servers[0].world_id, "998877");
+    assert.equal(res.json.servers[0].address, "byond://direct.ss13.example:7777");
+    assert.equal(res.json.servers[0].players, 17);
+    assert.equal(res.json.servers[0].host, "DirectOwner");
+
+    assert.equal(res.json.servers[1].id, "byond-613355885");
+    assert.equal(res.json.servers[1].world_id, "613355885");
+    assert.equal(res.json.servers[1].name, "[RU] Bluemoon \u2014 Ice Box");
+    assert.equal(res.json.servers[1].language, "ru");
+    assert.equal(res.json.servers[1].description, "Caf\u00e9 RP");
+    assert.equal(res.json.servers[1].players, 3);
+    assert.equal(res.json.servers[1].server_version, 516);
+
+    assert.equal(res.json.servers[2].id, "byond-1055231323");
+    assert.equal(res.json.servers[2].players, 0);
+  });
+
+  it("strictly validates ?game query param and blocks path traversal / SSRF without calling upstream", async () => {
+    assert.equal(validateByondGamePath("Exadv1/SpaceStation13"), "Exadv1/SpaceStation13");
+    assert.equal(validateByondGamePath("Author_1/Game-2.0"), "Author_1/Game-2.0");
+
+    const badPaths = [
+      "",
+      "   ",
+      "../foo",
+      "foo/..",
+      "Exadv1/a..b",
+      "a..b/SpaceStation13",
+      "./SpaceStation13",
+      "Exadv1/.",
+      "Exadv1",
+      "/Exadv1/SpaceStation13",
+      "Exadv1/SpaceStation13/extra",
+      "https://evil.example/foo",
+      "http://127.0.0.1:8080/foo",
+      "Exadv1/SpaceStation13?format=text",
+      "Exadv1/SpaceStation13#frag",
+      "Exadv1/Space Station 13",
+    ];
+    for (const bad of badPaths) {
+      assert.equal(validateByondGamePath(bad), null, `expected invalid: ${JSON.stringify(bad)}`);
+    }
+
+    let upstreamCalls = 0;
+    const fetchedUrls = [];
+    const h = await createTestHarness({
+      fetchByondHub: async (url) => {
+        upstreamCalls++;
+        fetchedUrls.push(String(url));
+        return new Response(
+          "live_games = { hub: { name: 'Custom Game' }, worlds: [] };",
+          { status: 200 },
+        );
+      },
+    });
+
+    for (const bad of ["../foo", "https://evil.example/x", "Exadv1/a..b", ""]) {
+      const res = await h.req("GET", `/api/v1/byond-hub?game=${encodeURIComponent(bad)}`);
+      assert.equal(res.status, 400);
+      assert.equal(res.headers.get("Cache-Control"), "no-store");
+      assert.equal(res.headers.get("Access-Control-Allow-Origin"), "*");
+      assert.equal(res.json.error, "invalid_game_path");
+      assert.deepEqual(res.json.servers, []);
+      assert.equal(res.json.stale, false);
+    }
+    assert.equal(upstreamCalls, 0, "invalid ?game must never trigger outbound fetch");
+
+    const validCustom = await h.req("GET", "/api/v1/byond-hub?game=MyAuthor/My_Game-1.2");
+    assert.equal(validCustom.status, 200);
+    assert.equal(validCustom.json.hub_path, "MyAuthor/My_Game-1.2");
+    assert.equal(validCustom.json.hub_name, "Custom Game");
+    assert.deepEqual(fetchedUrls, [
+      "https://www.byond.com/games/MyAuthor/My_Game-1.2/?command=live_info&format=json&pager=1",
+    ]);
+  });
+
+  it("handles OPTIONS/HEAD/405, returns 502 on cold upstream error, uses caches.default, serves stale on outage, and integrates with mirror-worker TTL", async () => {
+    const hFail = await createTestHarness({
+      fetchByondHub: async () => {
+        throw new Error("network down");
+      },
+    });
+
+    // OPTIONS preflight
+    const opt = await hFail.req("OPTIONS", "/api/v1/byond-hub");
+    assert.equal(opt.status, 204);
+    assert.equal(opt.headers.get("Access-Control-Allow-Origin"), "*");
+
+    // POST -> 405
+    const post = await hFail.req("POST", "/api/v1/byond-hub", {});
+    assert.equal(post.status, 405);
+    assert.equal(post.json.error, "method_not_allowed");
+
+    // Cold upstream failure -> clean 502 JSON without crashing
+    const errRes = await hFail.req("GET", "/api/v1/byond-hub");
+    assert.equal(errRes.status, 502);
+    assert.equal(errRes.headers.get("Cache-Control"), "no-store");
+    assert.equal(errRes.headers.get("Access-Control-Allow-Origin"), "*");
+    assert.deepEqual(errRes.json.servers, []);
+    assert.equal(errRes.json.stale, false);
+    assert.equal(errRes.json.error, "upstream_network_error");
+
+    // Verify Cloudflare caches.default fresh hit + stale fallback when upstream later fails
+    const cacheStore = new Map();
+    const mockCache = {
+      async match(req) {
+        const key = typeof req === "string" ? req : req.url;
+        const stored = cacheStore.get(key);
+        return stored
+          ? new Response(stored.body.slice(0), { status: stored.status, headers: stored.headers })
+          : undefined;
+      },
+      async put(req, resp) {
+        const key = typeof req === "string" ? req : req.url;
+        const body = await resp.arrayBuffer();
+        cacheStore.set(key, {
+          status: resp.status,
+          headers: new Headers(resp.headers),
+          body,
+        });
+      },
+    };
+
+    const originalCaches = globalThis.caches;
+    let shouldFailUpstream = false;
+    let upstreamFetchCount = 0;
+    const hCached = await createTestHarness({
+      fetchByondHub: async () => {
+        upstreamFetchCount++;
+        if (shouldFailUpstream) {
+          return new Response("upstream down", { status: 503 });
+        }
+        return new Response(
+          "live_games = { hub: { name: 'Space Station 13' }, worlds: [{ id: 1, url: 'pager://autologin?url=byond%3A%2F%2FBYOND%2Eworld%2E555', status: '<b>Cached Station</b><br>Online', total_players: 42 }] };",
+          { status: 200 },
+        );
+      },
+    });
+
+    try {
+      globalThis.caches = { default: mockCache };
+
+      // 1. First GET populates fresh + stale cache
+      const first = await hCached.req("GET", "/api/v1/byond-hub");
+      assert.equal(first.status, 200);
+      assert.equal(first.json.stale, false);
+      assert.equal(first.json.servers.length, 1);
+      assert.equal(first.json.servers[0].id, "byond-555");
+      assert.equal(upstreamFetchCount, 1);
+
+      // 2. Second GET hits fresh edge cache without touching upstream
+      const second = await hCached.req("GET", "/api/v1/byond-hub");
+      assert.equal(second.status, 200);
+      assert.equal(second.json.servers[0].id, "byond-555");
+      assert.equal(upstreamFetchCount, 1);
+
+      // 3. HEAD returns 200 with empty body and cache/CORS headers
+      const headReq = new Request("https://hub.dmrun.org/api/v1/byond-hub", { method: "HEAD" });
+      const headResp = await worker.fetch(headReq, hCached.env, hCached.ctx);
+      await hCached.ctx.flush();
+      assert.equal(headResp.status, 200);
+      assert.equal(headResp.headers.get("Cache-Control"), BYOND_HUB_CACHE_CONTROL);
+      assert.equal(headResp.headers.get("Access-Control-Allow-Origin"), "*");
+      assert.equal(await headResp.text(), "");
+
+      // 4. Expire fresh cache entry while keeping stale backup; upstream outage serves stale 200!
+      const freshKey = "https://byond-hub-cache.dmrun.internal/v1/Exadv1%2FSpaceStation13";
+      assert.equal(cacheStore.delete(freshKey), true);
+      shouldFailUpstream = true;
+
+      const staleRes = await hCached.req("GET", "/api/v1/byond-hub");
+      assert.equal(staleRes.status, 200);
+      assert.equal(staleRes.headers.get("X-DMRun-Cache"), "stale");
+      assert.equal(staleRes.json.stale, true);
+      assert.equal(staleRes.json.error, "upstream_http_503");
+      assert.equal(staleRes.json.servers.length, 1);
+      assert.equal(staleRes.json.servers[0].id, "byond-555");
+    } finally {
+      if (originalCaches === undefined) {
+        delete globalThis.caches;
+      } else {
+        globalThis.caches = originalCaches;
+      }
+    }
+
+    // Mirror Worker integration: proxies /api/v1/byond-hub and /hub/api/v1/byond-hub with 60s/300s TTL
+    const mirrorCtx = createTestContext();
+    const mirrorEnv = {
+      UPSTREAM_HUB_ORIGIN: "https://dmrun.org",
+      fetchUpstream: async (url, init) => {
+        const res = await worker.fetch(new Request(String(url), init), hCached.env, hCached.ctx);
+        await hCached.ctx.flush();
+        return res;
+      },
+    };
+
+    shouldFailUpstream = false;
+    for (const mirrorPath of [
+      "/api/v1/byond-hub",
+      "/hub/api/v1/byond-hub?game=Exadv1/SpaceStation13",
+    ]) {
+      const mResp = await mirrorWorker.fetch(
+        new Request(`https://mirror.example.org${mirrorPath}`),
+        mirrorEnv,
+        mirrorCtx,
+      );
+      await mirrorCtx.flush();
+      assert.equal(mResp.status, 200);
+      assert.equal(mResp.headers.get("Cache-Control"), "public, max-age=60, stale-while-revalidate=300");
+      assert.equal(mResp.headers.get("Access-Control-Allow-Origin"), "*");
+      assert.equal(mResp.headers.get("X-DMRun-Mirror"), "cn");
+      const body = await mResp.json();
+      assert.equal(body.source, "byond_hub");
+      assert.equal(body.servers[0].id, "byond-555");
+    }
+
+    // Mirror Worker does not cache 502 error responses and rejects POST with 405
+    shouldFailUpstream = true;
+    const mErr = await mirrorWorker.fetch(
+      new Request("https://mirror.example.org/api/v1/byond-hub"),
+      mirrorEnv,
+      mirrorCtx,
+    );
+    await mirrorCtx.flush();
+    assert.equal(mErr.status, 502);
+    assert.equal(mErr.headers.get("Cache-Control"), "no-store");
+
+    const mPost = await mirrorWorker.fetch(
+      new Request("https://mirror.example.org/api/v1/byond-hub", { method: "POST" }),
+      mirrorEnv,
+      mirrorCtx,
+    );
+    assert.equal(mPost.status, 405);
   });
 });
