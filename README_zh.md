@@ -12,6 +12,7 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="License: MIT" /></a>
   <a href="https://dmrun.org"><img src="https://img.shields.io/badge/官网-dmrun.org-f59e0b.svg" alt="官网: dmrun.org" /></a>
   <a href="https://marketplace.visualstudio.com/items?itemName=DMRun.vscode-dmrun"><img src="https://vsmarketplacebadges.dev/version-short/DMRun.vscode-dmrun.svg?color=2b67d5&amp;label=VS%20Code" alt="VS Code 插件商店" /></a>
+  <a href="https://open-vsx.org/extension/dmrun/vscode-dmrun"><img src="https://img.shields.io/open-vsx/v/dmrun/vscode-dmrun?color=a60ee5&amp;label=Open%20VSX" alt="Open VSX 插件商店" /></a>
 </p>
 
 <p align="center">
@@ -72,7 +73,7 @@ DMRun 可以直接运行**未经修改的 DreamMaker（`.dme`）项目**（如 `
 
 基于同一套 Rust 引擎内核（`dmrun-lang`、`dmrun-atelier`、`dmrun-lsp`、`dmrun-dap`），DMRun 为人类开发者与 AI 编程助手提供开箱即用的工具链：
 
-- **VS Code / Cursor / Windsurf / VSCodium**：在 Visual Studio Marketplace 一键安装 [**DMRun（`DMRun.vscode-dmrun`）**](https://marketplace.visualstudio.com/items?itemName=DMRun.vscode-dmrun)——自带跨平台 `dmrun` / `dmrun-lsp` / `dmrun-dap`、完整图标渲染 `.dmm` 地图预览、无损 `.dmi` 精灵编辑器、一键启动世界/热重载/打开 Studio 侧边栏、SS13 `-D CBT` 自动探测、引擎 Rust 源码悬停速查以及 8 语言本地化。详见 [`tools/vscode-dmrun/README.md`](tools/vscode-dmrun/README.md)。
+- **VS Code / Cursor / Windsurf / VSCodium**：在 Visual Studio Marketplace 安装 [**DMRun（`DMRun.vscode-dmrun`）**](https://marketplace.visualstudio.com/items?itemName=DMRun.vscode-dmrun)，或在 [**Open VSX（`dmrun.vscode-dmrun`）**](https://open-vsx.org/extension/dmrun/vscode-dmrun) 一键安装——自带跨平台 `dmrun` / `dmrun-lsp` / `dmrun-dap`、完整图标渲染 `.dmm` 地图预览、无损 `.dmi` 精灵编辑器、一键启动世界/热重载/打开 Studio 侧边栏、SS13 `-D CBT` 自动探测、引擎 Rust 源码悬停速查以及 8 语言本地化。详见 [`tools/vscode-dmrun/README.md`](tools/vscode-dmrun/README.md)。
 - **Zed 编辑器**：原生 DM 扩展（`tools/zed-dmrun`），集成 Tree-sitter 与 `dmrun-lsp`。
 - **AI Agent（Antigravity / Claude Code / Cursor / Codex / OpenCode）**：
   - **统一 MCP 服务（`dmrun-lsp --mcp` / `npx -y @dmrun/mcp@latest`）**：一次暴露 19 个工具，覆盖 DM 语义查询与编译/`icon_state` 诊断、DMRun 引擎源码速查、SS13 `.dmm` 工程检查器与原子无损地图修补、`.dmi`/GAGS 检查与 PNG 渲染、实机世界 View-Variables/性能分析/快照、`.dmreplay`/`.dmsnap` 录像快照检查、无头跑服验错、实机热重载以及交互式 `dmrun-dap` 断点/变量/表达式求值调试。

@@ -12,6 +12,7 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="License: MIT" /></a>
   <a href="https://dmrun.org"><img src="https://img.shields.io/badge/website-dmrun.org-f59e0b.svg" alt="Website: dmrun.org" /></a>
   <a href="https://marketplace.visualstudio.com/items?itemName=DMRun.vscode-dmrun"><img src="https://vsmarketplacebadges.dev/version-short/DMRun.vscode-dmrun.svg?color=2b67d5&amp;label=VS%20Code" alt="VS Code Marketplace" /></a>
+  <a href="https://open-vsx.org/extension/dmrun/vscode-dmrun"><img src="https://img.shields.io/open-vsx/v/dmrun/vscode-dmrun?color=a60ee5&amp;label=Open%20VSX" alt="Open VSX Registry" /></a>
 </p>
 
 <p align="center">
@@ -73,7 +74,7 @@ Browse community servers, launch desktop or browser sessions in one click, and o
 
 DMRun ships first-class developer tooling powered by the same Rust engine (`dmrun-lang`, `dmrun-atelier`, `dmrun-lsp`, `dmrun-dap`):
 
-- **VS Code / Cursor / Windsurf / VSCodium**: Install [**DMRun (`DMRun.vscode-dmrun`)**](https://marketplace.visualstudio.com/items?itemName=DMRun.vscode-dmrun) from the Visual Studio Marketplace (bundles `dmrun`, `dmrun-lsp`, `dmrun-dap`, full icon-rendered `.dmm` viewer, lossless `.dmi` pixel studio, Control Center with one-click Launch/Studio/Hot Reload, auto SS13 `-D CBT` detection, Rust engine source peek, and 8-language UI). See [`tools/vscode-dmrun/README.md`](tools/vscode-dmrun/README.md).
+- **VS Code / Cursor / Windsurf / VSCodium**: Install [**DMRun (`DMRun.vscode-dmrun`)**](https://marketplace.visualstudio.com/items?itemName=DMRun.vscode-dmrun) from the Visual Studio Marketplace or [**Open VSX (`dmrun.vscode-dmrun`)**](https://open-vsx.org/extension/dmrun/vscode-dmrun) (bundles `dmrun`, `dmrun-lsp`, `dmrun-dap`, full icon-rendered `.dmm` viewer, lossless `.dmi` pixel studio, Control Center with one-click Launch/Studio/Hot Reload, auto SS13 `-D CBT` detection, Rust engine source peek, and 8-language UI). See [`tools/vscode-dmrun/README.md`](tools/vscode-dmrun/README.md).
 - **Zed**: Native DM language extension (`tools/zed-dmrun`) backed by `dmrun-lsp` and Tree-sitter.
 - **AI Coding Agents (Antigravity, Claude Code, Cursor, Codex, OpenCode)**:
   - **Unified MCP Server (`dmrun-lsp --mcp` / `npx -y @dmrun/mcp@latest`)**: Exposes 19 tools across LSP semantics & diagnostics, DMRun Rust engine source peek, SS13 DMM engineering linter & atomic lossless map patcher, DMI/GAGS inspection & PNG rendering, live world View-Variables/profiling/snapshots, `.dmreplay`/`.dmsnap` artifact inspection, headless world verification, live `/admin/reload`, and interactive `dmrun-dap` breakpoint/variable/eval debugging.
