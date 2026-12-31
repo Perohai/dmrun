@@ -1324,3 +1324,187 @@ var/datum/shuttle_sys/SSshuttle
         "must not spawn a doomed warm standby when sources changed:\n{stderr}"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn a_connection_made_during_shutdown_is_answered_by_the_next_world() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    fs::write(
+        d.join("game.dme"),
+        r#"
+/world
+    maxx = 1
+    maxy = 1
+    maxz = 1
+/world/New()
+    ..()
+    text2file("up", "boots")
+    spawn(1)
+        while(!fexists("go"))
+            sleep(1)
+        fdel("go")
+        text2file("down", "closing")
+        var/end = world.timeofday + 10
+        while(world.timeofday < end)
+            continue
+        world.Reboot()
+/world/Topic(T)
+    return "boot [length(splittext(trimtext(file2text("boots")), "\n"))]"
+"#,
+    )
+    .unwrap();
+    let (http, native) = (test_port().to_string(), test_port());
+    let shared = native.to_string();
+    let args = ["--bind", "127.0.0.1", "--http", &http, "--byond-native", &shared, "--byond-topic", &shared];
+    let _server = launch(d, "off", &args);
+    wait(d, |_| TcpStream::connect(("127.0.0.1", native)).is_ok());
+    assert!(ask(native).contains("boot 1"));
+    fs::write(d.join("go"), "").unwrap();
+    wait(d, |_| d.join("closing").exists());
+    assert!(ask(native).contains("boot 2"));
+}
+
+#[cfg(unix)]
+fn ask(port: u16) -> String {
+    let mut topic = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    topic.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    topic.write_all(b"\0\x83\0\x0b\0\0\0\0\0?boot\0").unwrap();
+    let mut answer = [0; 64];
+    let n = topic.read(&mut answer).unwrap();
+    String::from_utf8_lossy(&answer[..n]).into_owned()
+}
+
+#[cfg(unix)]
+#[test]
+fn reboot_restores_cloexec_before_world_new_and_handles_multiple_reboots() {
+    struct KillPid(Option<i32>);
+    impl Drop for KillPid {
+        fn drop(&mut self) {
+            if let Some(pid) = self.0.take() {
+                unsafe {
+                    libc::kill(pid, libc::SIGKILL);
+                }
+            }
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    fs::write(
+        d.join("game.dme"),
+        r#"
+/world
+    maxx = 1
+    maxy = 1
+    maxz = 1
+/world/New()
+    ..()
+    text2file("up", "boots")
+    var/n = length(splittext(trimtext(file2text("boots")), "\n"))
+    if(n == 2)
+        shell("printf '%s' \"${DMRUN_INHERITED_NATIVE_LISTENER:-unset}\" > child_env.txt; sleep 30 >/dev/null 2>&1 </dev/null & echo $! > child.pid")
+    spawn(1)
+        while(!fexists("go"))
+            sleep(1)
+        fdel("go")
+        world.Reboot()
+/world/Topic(T)
+    return "boot [length(splittext(trimtext(file2text("boots")), "\n"))]"
+"#,
+    )
+    .unwrap();
+    let (http, native) = (test_port().to_string(), test_port());
+    let shared = native.to_string();
+    let args = [
+        "--trusted",
+        "--bind",
+        "127.0.0.1",
+        "--http",
+        &http,
+        "--byond-native",
+        &shared,
+        "--byond-topic",
+        &shared,
+    ];
+    let server = launch(d, "off", &args);
+    let mut child_guard = KillPid(None);
+    wait(d, |_| TcpStream::connect(("127.0.0.1", native)).is_ok());
+    assert!(ask(native).contains("boot 1"));
+
+    // Reboot 1 -> 2: child spawned during /world/New() must see neither the env var nor the fd.
+    fs::write(d.join("go"), "").unwrap();
+    wait(d, |_| d.join("child.pid").exists() && d.join("child_env.txt").exists());
+    let pid: i32 = fs::read_to_string(d.join("child.pid")).unwrap().trim().parse().unwrap();
+    child_guard.0 = Some(pid);
+    assert_eq!(fs::read_to_string(d.join("child_env.txt")).unwrap(), "unset");
+    assert!(ask(native).contains("boot 2"));
+
+    // Reboot 2 -> 3: consecutive handover continues cleanly.
+    fs::write(d.join("go"), "").unwrap();
+    wait(d, |_| fs::read_to_string(d.join("boots")).unwrap_or_default().lines().count() >= 3);
+    assert!(ask(native).contains("boot 3"));
+
+    // Stopping dmrun while the /world/New() child is still alive must immediately free the port.
+    drop(server);
+    assert_eq!(unsafe { libc::kill(pid, 0) }, 0, "background child should still be alive");
+    let rebound = TcpListener::bind(("127.0.0.1", native))
+        .expect("native game port must not leak into child processes spawned during /world/New()");
+    drop(rebound);
+}
+
+#[cfg(unix)]
+#[test]
+fn reboot_closes_inherited_native_port_when_config_changes_port() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let (http, port_a, port_b) = (test_port().to_string(), test_port(), test_port());
+    fs::write(
+        d.join("dmrun.toml"),
+        format!(
+            "[server]\nbyond_native = {port_a}\nbyond_topic = {port_a}\n"
+        ),
+    )
+    .unwrap();
+    fs::write(
+        d.join("game.dme"),
+        r#"
+/world
+    maxx = 1
+    maxy = 1
+    maxz = 1
+/world/New()
+    ..()
+    text2file("up", "boots")
+    spawn(1)
+        while(!fexists("go"))
+            sleep(1)
+        fdel("go")
+        world.Reboot()
+/world/Topic(T)
+    return "boot [length(splittext(trimtext(file2text("boots")), "\n"))]"
+"#,
+    )
+    .unwrap();
+    let args = ["--bind", "127.0.0.1", "--http", &http];
+    let _server = launch(d, "off", &args);
+    wait(d, |_| TcpStream::connect(("127.0.0.1", port_a)).is_ok());
+    assert!(ask(port_a).contains("boot 1"));
+
+    // Change the configured native port before world.Reboot().
+    fs::write(
+        d.join("dmrun.toml"),
+        format!(
+            "[server]\nbyond_native = {port_b}\nbyond_topic = {port_b}\n"
+        ),
+    )
+    .unwrap();
+    fs::write(d.join("go"), "").unwrap();
+    wait(d, |_| TcpStream::connect(("127.0.0.1", port_b)).is_ok());
+    assert!(ask(port_b).contains("boot 2"));
+
+    // The old inherited port must have been closed, not left bound as a zombie listener.
+    let rebound = TcpListener::bind(("127.0.0.1", port_a))
+        .expect("old native port must be closed after config port change across reboot");
+    drop(rebound);
+}
