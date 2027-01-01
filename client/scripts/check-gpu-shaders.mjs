@@ -90,6 +90,21 @@ const bundle = await build({
         for (let i = 0; i < 16; i++) near(stripBytes[i * 4], Math.round(((i + 1) / 16) * 255), '16-slot sprite #' + i);
         gpu.destroy(strip16);
         for (const s of slots16) gpu.destroy(s);
+        // Verify consecutive partial >=480x480 planes keep independent contentBounds when relayed.
+        const partA = gpu.create(512, 512), partB = gpu.create(512, 512), partOut = gpu.create(512, 512);
+        const red1 = gpu.create(1, 1), green1 = gpu.create(1, 1);
+        gpu.clear(red1, [1, 0, 0, 1]);
+        gpu.clear(green1, [0, 1, 0, 1]);
+        gpu.sprites(partA, [{image: red1, x: 64, y: 64, width: 64, height: 64, alpha: 1, blend: 0}], true);
+        gpu.sprites(partB, [{image: green1, x: 384, y: 384, width: 32, height: 32, alpha: 1, blend: 0}], true);
+        gpu.sprites(partOut, [
+          {image: partA, x: 0, y: 0, width: 512, height: 512, alpha: 1, blend: 0},
+          {image: partB, x: 0, y: 0, width: 512, height: 512, alpha: 1, blend: 0},
+        ], true);
+        const partBytes = await gpu.readAsync(partOut);
+        near(partBytes[(96 * 512 + 96) * 4], 255, 'partial plane A red preserved after plane B draw');
+        near(partBytes[(400 * 512 + 400) * 4 + 1], 255, 'partial plane B green preserved');
+        for (const s of [partA, partB, partOut, red1, green1]) gpu.destroy(s);
         // Verify paired-tap blur parity across WebGL2 and WebGPU for both straight and premultiplied inputs.
         const blurSrc = gpu.create(16, 16), blurPrem = gpu.create(16, 16), blurMid = gpu.create(16, 16), blurOut1 = gpu.create(16, 16), blurOut2 = gpu.create(16, 16);
         const edgePx = new Uint8Array(16 * 16 * 4);

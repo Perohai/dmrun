@@ -3116,3 +3116,65 @@ test('coalesceNonOverlappingSpriteBlends collapses flooded liquid+shine runs and
     'overlapping sprites behind an oversized barrier must preserve exact order',
   );
 });
+
+test('WebGPUCompositor.sprites stores unaliased per-surface contentBounds so later planes never clobber earlier planes', () => {
+  globalThis.GPUBufferUsage ??= { STORAGE: 0x80, COPY_DST: 0x08 };
+  const pass = {
+    setPipeline() {}, setBindGroup() {}, setScissorRect() {},
+    draw() {}, end() {},
+  };
+  const comp = Object.assign(Object.create(WebGPUCompositor.prototype), {
+    device: {
+      createCommandEncoder: () => ({ beginRenderPass: () => pass, finish: () => ({}) }),
+      createBindGroup: () => ({}),
+      createBuffer: ({ size }) => ({ size, destroy() {} }),
+      queue: { writeBuffer() {}, submit() {} },
+    },
+    spriteSlots: 16,
+    spriteGroups: [{}, {}],
+    slots: [],
+    vertexBuffer: { size: 16384 * 80, destroy() {} },
+    vertexStaging: new Float32Array(16384 * 20),
+    vertexBytes: 0,
+    recordBuffer: { size: 8192 * 40 * 4, destroy() {} },
+    records: new Float32Array(8192 * 40),
+    recordFloats: 0,
+    persistentRecordFloats: 0,
+    clipRecordFloats: 4096 * 20,
+    uploadedRecordFloats: 0,
+    matrixIds: new Map(),
+    uniformBuffer: { size: 1024 * 256 },
+    uniformStaging: new Float32Array(1024 * 64),
+    uniformOffset: 0,
+    spritePipelines: new Map([[0, {}]]),
+    spriteBgl: {},
+    nearestSampler: {},
+    linearSampler: {},
+    dummyView: {},
+    encoderSurfaces: new Set(),
+    pendingDestroy: [],
+    regionLighting: false,
+    writes: new WeakMap(),
+    nextContentRevision: 0,
+    scissor: [0, 0, 0, 0],
+    timestampWrites: () => undefined,
+  });
+
+  const tex = { tex: { id: 's' }, view: { id: 'vs' }, width: 32, height: 32, premultiplied: false };
+  const planeA = { tex: { id: 'a' }, view: { id: 'va' }, width: 512, height: 512, premultiplied: true };
+  const planeB = { tex: { id: 'b' }, view: { id: 'vb' }, width: 512, height: 512, premultiplied: true };
+  const planeC = { tex: { id: 'c' }, view: { id: 'vc' }, width: 512, height: 512, premultiplied: true };
+
+  comp.sprites(planeA, [{ image: tex, x: 32, y: 64, width: 128, height: 96, alpha: 1, blend: 0 }], true);
+  assert.deepEqual(planeA.contentBounds, [31, 63, 161, 161]);
+
+  // Drawing a disjoint partial plane B and a non-clearing pass on C must never mutate planeA.contentBounds.
+  comp.sprites(planeB, [{ image: tex, x: 400, y: 400, width: 32, height: 32, alpha: 1, blend: 0 }], true);
+  assert.deepEqual(planeB.contentBounds, [399, 399, 433, 433]);
+  assert.deepEqual(planeA.contentBounds, [31, 63, 161, 161], 'planeB must not overwrite planeA.contentBounds');
+  assert.notEqual(planeA.contentBounds, planeB.contentBounds);
+
+  comp.sprites(planeC, [{ image: tex, x: 0, y: 0, width: 32, height: 32, alpha: 1, blend: 0 }], false);
+  assert.deepEqual(planeA.contentBounds, [31, 63, 161, 161], 'non-clear pass on planeC must not zero planeA.contentBounds');
+  assert.deepEqual(planeB.contentBounds, [399, 399, 433, 433], 'non-clear pass on planeC must not zero planeB.contentBounds');
+});

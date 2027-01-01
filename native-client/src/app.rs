@@ -19026,13 +19026,24 @@ mod tests {
             assert_eq!(app.server_cache.bridge_root_override(), None);
         }
 
-        // 5. Async CacheSizeComputed updates cache_size_bytes for matching sequence.
+        // 5. Async CacheSizeComputed updates cache_size_bytes for matching sequence while ignoring
+        //    stale background scan results spawned by step 4 above.
+        let stale_seq = app.cache_size_seq;
+        app.cache_size_seq = stale_seq.wrapping_add(1).max(1);
+        app.cache_size_scanning = true;
         let cur_seq = app.cache_size_seq;
         app.web_launcher
             .bg_tx
             .send(WebLauncherBgMsg::CacheSizeComputed {
                 seq: cur_seq,
                 bytes: 4096,
+            })
+            .unwrap();
+        app.web_launcher
+            .bg_tx
+            .send(WebLauncherBgMsg::CacheSizeComputed {
+                seq: stale_seq,
+                bytes: 0,
             })
             .unwrap();
         app.poll_web_launcher_bg();

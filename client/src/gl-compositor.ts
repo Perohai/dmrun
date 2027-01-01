@@ -86,6 +86,7 @@ export class GLCompositor implements GPUBackend {
   private recordUploadedRows = 0;
   private clipBandRows = 4;
   private clipBandIndex = 0;
+  private clipBandStartRow = CLIP_BASE_ROW;
   private clipCount = 0;
   private usedClipsThisFrame = false;
   private inFrame = false;
@@ -1199,6 +1200,7 @@ export class GLCompositor implements GPUBackend {
     // never rotate recordTexture or force a full float-texture re-upload.
     if (this.usedClipsThisFrame) {
       this.clipBandIndex = (this.clipBandIndex + 1) % CLIP_BANDS;
+      this.clipBandStartRow = CLIP_BASE_ROW + this.clipBandIndex * this.clipBandRows;
       this.clipCount = 0;
       this.usedClipsThisFrame = false;
     }
@@ -1211,6 +1213,7 @@ export class GLCompositor implements GPUBackend {
       }
       this.recordCount = 0;
       this.recordUploadedRows = 0;
+      this.clipBandStartRow = CLIP_BASE_ROW + this.clipBandIndex * this.clipBandRows;
       this.clipCount = 0;
       this.matrixIds?.clear();
     }
@@ -1360,10 +1363,12 @@ export class GLCompositor implements GPUBackend {
     if (neededClips > this.clipBandRows * RECORD_ROW_RECORDS) {
       while (this.clipBandRows * RECORD_ROW_RECORDS < neededClips) this.clipBandRows *= 2;
     }
-    const totalNeeded = (CLIP_BASE_ROW + CLIP_BANDS * this.clipBandRows) * RECORD_ROW_RECORDS;
+    const totalNeeded = Math.max(
+      CLIP_BASE_ROW + CLIP_BANDS * this.clipBandRows,
+      this.clipBandStartRow + this.clipBandRows,
+    ) * RECORD_ROW_RECORDS;
     this.ensureRecordCap(totalNeeded);
-    const bandBase = (CLIP_BASE_ROW + this.clipBandIndex * this.clipBandRows) * RECORD_ROW_RECORDS;
-    const index = bandBase + this.clipCount++;
+    const index = this.clipBandStartRow * RECORD_ROW_RECORDS + this.clipCount++;
     this.usedClipsThisFrame = true;
     const offset = index * RECORD_FLOATS;
     const ux = clip[6] * sx, uy = clip[7] * sy, vx = clip[8] * sx, vy = clip[9] * sy;
@@ -1443,6 +1448,7 @@ export class GLCompositor implements GPUBackend {
     if (!this.inFrame) {
       this.recordCount = 0;
       this.recordUploadedRows = 0;
+      this.clipBandStartRow = CLIP_BASE_ROW + this.clipBandIndex * this.clipBandRows;
       this.clipCount = 0;
       this.usedClipsThisFrame = false;
       this.matrixIds.clear();
@@ -1609,7 +1615,7 @@ export class GLCompositor implements GPUBackend {
       if (this.inFrame) this.recordCount = endRows * RECORD_ROW_RECORDS;
     }
     if (clipEndRows > 0 && (this.clipCount > clipStart || !wasAllocated)) {
-      const bandStartRow = CLIP_BASE_ROW + this.clipBandIndex * this.clipBandRows;
+      const bandStartRow = this.clipBandStartRow;
       const firstDirtyRel = wasAllocated ? (clipStart >> 6) : 0;
       const rowCount = clipEndRows - firstDirtyRel;
       if (rowCount > 0) {

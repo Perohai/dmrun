@@ -1109,7 +1109,12 @@ export class WebGPUCompositor implements GPUBackend {
     if (relayBounds) relayBounds.length = 0;
     this.vertexBytes = floatPos * 4;
     if (boundsSaturated) wt.contentBounds = [0, 0, targetW, targetH];
-    else if (canTrackBounds) wt.contentBounds = finishSpriteBounds(paintedBounds, targetW, targetH);
+    else if (canTrackBounds) {
+      const finished = finishSpriteBounds(paintedBounds, targetW, targetH);
+      wt.contentBounds = finished === paintedBounds
+        ? [finished[0], finished[1], finished[2], finished[3]]
+        : finished;
+    }
     if (clear) wt.opaque = false;
     wt.premultiplied = true;
   }
