@@ -29,6 +29,7 @@ const bundle = await build({
         const {messages} = await device.createShaderModule({code}).getCompilationInfo();
         for (const m of messages) if (m.type === 'error') throw Error(m.lineNum + ' ' + m.message);
       }
+      const blurResults = {};
       for (const gpu of [gl, wg]) {
         const near = (actual, expected, description) => {
           if (!Number.isFinite(actual) || Math.abs(actual - expected) > 1)
@@ -60,6 +61,48 @@ const bundle = await build({
         gpu.color(intermediate,black,bias(-.2));
         gpu.color(restored,intermediate,bias(.2));
         near((await gpu.readAsync(restored))[0],51,'intermediate color clamp');
+        // Verify 2-stage fused colorPair matches 2 separate RGBA8 color() passes bit-for-bit.
+        for (const preserve of [false,true]) {
+          gpu.colorPair(restored,gray,{values:hide,space:0,preserveTransparent:preserve},{values:show,space:0,preserveTransparent:false});
+          const value = await gpu.readAsync(restored);
+          near(value[0],preserve ? 128 : 0,'colorPair transparent RGB preservation');
+          near(value[3],255,'colorPair restored alpha');
+        }
+        gpu.colorPair(restored,black,{values:bias(-.2),space:0,preserveTransparent:true},{values:bias(.2),space:0,preserveTransparent:false});
+        near((await gpu.readAsync(restored))[0],51,'colorPair intermediate color clamp');
+        const hsvShift = [1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1, 1/3,0,0,0]; // +120 deg hue shift
+        const tintColor = gpu.create(1,1);
+        gpu.upload(tintColor, new Uint8Array([220, 60, 40, 255]));
+        gpu.color(intermediate, tintColor, hsvShift, undefined, true, 1);
+        gpu.color(restored, intermediate, bias(.1), undefined, false, 0);
+        const refHsv = await gpu.readAsync(restored);
+        const fusedHsvSurf = gpu.create(1,1);
+        gpu.colorPair(fusedHsvSurf, tintColor, {values:hsvShift,space:1,preserveTransparent:true}, {values:bias(.1),space:0,preserveTransparent:false});
+        const fusedHsv = await gpu.readAsync(fusedHsvSurf);
+        for (let ch = 0; ch < 4; ch++) near(fusedHsv[ch], refHsv[ch], 'colorPair HSV+RGB ch '+ch);
+        gpu.destroy(tintColor);
+        gpu.destroy(fusedHsvSurf);
+        // Verify 16 distinct textures render accurately in a single batch (16-slot WebGPU & WebGL2).
+        const slots16 = Array.from({length: 16}, (_, i) => solid(1, 1, (i + 1) / 16));
+        const strip16 = gpu.create(16, 1);
+        gpu.sprites(strip16, slots16.map((image, i) => ({image, x: i, y: 0, width: 1, height: 1, alpha: 1, blend: 0})), true);
+        const stripBytes = await gpu.readAsync(strip16);
+        for (let i = 0; i < 16; i++) near(stripBytes[i * 4], Math.round(((i + 1) / 16) * 255), '16-slot sprite #' + i);
+        gpu.destroy(strip16);
+        for (const s of slots16) gpu.destroy(s);
+        // Verify paired-tap blur parity across WebGL2 and WebGPU for both straight and premultiplied inputs.
+        const blurSrc = gpu.create(16, 16), blurPrem = gpu.create(16, 16), blurMid = gpu.create(16, 16), blurOut1 = gpu.create(16, 16), blurOut2 = gpu.create(16, 16);
+        const edgePx = new Uint8Array(16 * 16 * 4);
+        for (let y = 0; y < 16; y++) for (let x = 0; x < 8; x++) {
+          const idx = (y * 16 + x) * 4;
+          edgePx[idx] = 240; edgePx[idx+1] = 80; edgePx[idx+2] = 40; edgePx[idx+3] = 200;
+        }
+        gpu.upload(blurSrc, edgePx);
+        gpu.premultiply(blurPrem, blurSrc);
+        gpu.blur(blurOut1, blurMid, blurSrc, 4);
+        gpu.blur(blurOut2, blurMid, blurPrem, 4);
+        blurResults[gpu.kind] = { straight: await gpu.readAsync(blurOut1), premul: await gpu.readAsync(blurOut2) };
+        for (const s of [blurSrc, blurPrem, blurMid, blurOut1, blurOut2]) gpu.destroy(s);
         const world = new UltraWorld(gpu);
         world.shade(result, base, lamp, qualityPreset('ultra'));
         const pixels = await gpu.readAsync(result);
@@ -241,6 +284,17 @@ const bundle = await build({
         gpu.present(base);
         if (gpu === wg) await device.queue.onSubmittedWorkDone();
         if (gpu === gl && gl.gl.getError()) throw Error('WebGL error');
+      }
+      for (const mode of ['straight', 'premul']) {
+        const a = blurResults.webgl[mode], b = blurResults.webgpu[mode];
+        for (let p = 0; p < a.length; p += 4) {
+          if (Math.abs(a[p + 3] - b[p + 3]) > 2) throw Error('blur ' + mode + ' alpha mismatch at ' + p + ': ' + a[p + 3] + ' vs ' + b[p + 3]);
+          for (let c = 0; c < 3; c++) {
+            const pa = (a[p + c] * a[p + 3]) / 255, pb = (b[p + c] * b[p + 3]) / 255;
+            if (Math.abs(pa - pb) > 2) throw Error('blur ' + mode + ' premul RGB mismatch at ' + (p + c) + ': ' + pa.toFixed(1) + ' vs ' + pb.toFixed(1));
+            if (a[p + 3] >= 64 && Math.abs(a[p + c] - b[p + c]) > 3) throw Error('blur ' + mode + ' straight RGB mismatch at ' + (p + c) + ' (a=' + a[p + 3] + '): ' + a[p + c] + ' vs ' + b[p + c]);
+          }
+        }
       }
       const error = await device.popErrorScope();
       if (error || wg.deviceLost || errors.length) throw Error(error?.message || wg.lossReason || errors.join(', '));

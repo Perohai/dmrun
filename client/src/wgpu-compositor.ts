@@ -13,6 +13,7 @@ import {
   packSpriteInstance,
   sameSpriteClip,
   spriteScissor,
+  type GPUColorStage,
   type GPUBackend,
   type GPUPlaneFilter,
   type GPUSprite,
@@ -21,13 +22,16 @@ import {
 import { WebGPULocalFilters, type LocalFilterEntry } from './wgpu-local-filters.js';
 import { CASCADE_WGSL, postModuleWGSL } from './ultra-wgsl.js';
 import { buildFogPolarMap, FOG_POLAR_BINS, FOG_POLAR_H, FOG_POLAR_W } from './sight-shade.js';
-import { COMPOSITE_WGSL, COMPUTE_WGSL, SPRITE_WGSL } from './wgpu-shaders.js';
+import { buildSpriteWGSL, COMPOSITE_WGSL, COMPUTE_WGSL, SPRITE_WGSL } from './wgpu-shaders.js';
 import {
   expandSpriteBounds, finishSpriteBounds, isEmptyBounds, relayBoundsClip, relayContentBounds, scaledRelayContentBounds,
   type SurfaceBounds,
 } from './gpu-sprite-bounds.js';
 
 const INSTANCE_FLOATS = 20;
+const INITIAL_VERTEX_CAPACITY = 16384;
+const ZERO_RGBA: [number, number, number, number] = [0, 0, 0, 0];
+const ZERO_WRITE: SurfaceWrite = { revision: 0, previous: 0 };
 interface SpriteBindings { next?: WeakMap<GPUTextureView, SpriteBindings>; group?: GPUBindGroup }
 
 export interface WGPUSurface extends GPUSurface {
@@ -82,7 +86,7 @@ export class WebGPUCompositor implements GPUBackend {
   private regionClearPipeline?: GPURenderPipeline;
 
   surfaceWrite(surface: GPUSurface): SurfaceWrite {
-    return this.writes.get(surface) ?? { revision: 0, previous: 0 };
+    return this.writes.get(surface) ?? ZERO_WRITE;
   }
 
   surfaceBounds(surface: GPUSurface): SurfaceBounds | undefined {
@@ -91,7 +95,15 @@ export class WebGPUCompositor implements GPUBackend {
 
   private markWritten(surface: GPUSurface, region?: SurfaceBounds): void {
     if (!this.regionLighting) return;
-    this.writes.set(surface, { revision: ++this.nextContentRevision, previous: this.surfaceWrite(surface).revision, region });
+    const rev = ++this.nextContentRevision;
+    const entry = this.writes.get(surface);
+    if (entry) {
+      entry.previous = entry.revision;
+      entry.revision = rev;
+      entry.region = region;
+    } else {
+      this.writes.set(surface, { revision: rev, previous: 0, region });
+    }
   }
 
   private spritePipelines = new Map<number, GPURenderPipeline>();
@@ -122,13 +134,17 @@ export class WebGPUCompositor implements GPUBackend {
   private spriteBgl: GPUBindGroupLayout;
   private compBgl: GPUBindGroupLayout;
   private computeBgl: GPUBindGroupLayout;
+  private spriteSlots = 16;
   private spriteGroups: SpriteBindings[] = [{}, {}];
   private readonly slots: GPUTextureView[] = [];
+  private relayBoundsScratch?: (SurfaceBounds | undefined)[];
+  private paintedBoundsScratch?: SurfaceBounds;
   private static readonly MAX_PERSISTENT_MATRIX_FLOATS = 4096 * 20;
   private recordBuffer: GPUBuffer;
   private records = new Float32Array(8192 * 40);
   private recordFloats = 0;
   private persistentRecordFloats = 0;
+  private clipRecordFloats = WebGPUCompositor.MAX_PERSISTENT_MATRIX_FLOATS;
   private uploadedRecordFloats = 0;
   private matrixIds = new Map<readonly number[], number>();
   private transientMatrixIds?: Map<readonly number[], number>;
@@ -146,13 +162,13 @@ export class WebGPUCompositor implements GPUBackend {
   private vertexBuffer: GPUBuffer;
   private readonly scissor: [number, number, number, number] = [0, 0, 0, 0];
   private vertexBytes = 0;
-  private vertexStaging = new Float32Array(8192 * INSTANCE_FLOATS);
+  private vertexStaging = new Float32Array(INITIAL_VERTEX_CAPACITY * INSTANCE_FLOATS);
 
   private uniformBuffer: GPUBuffer;
   private uniformOffset = 0;
   private uniformCapacity = 1024 * FILTER_UNIFORM_STRIDE;
   private uniformStaging = new Float32Array(this.uniformCapacity >> 2);
-  private paramFloats = new Float32Array(44);
+  private paramFloats = new Float32Array(64);
   private paramInts = new Int32Array(this.paramFloats.buffer);
 
   private scratchPool: WGPUSurface[] = [];
@@ -188,7 +204,7 @@ export class WebGPUCompositor implements GPUBackend {
     this.dummyView = this.dummyTex.createView();
 
     this.vertexBuffer = device.createBuffer({
-      size: 8192 * INSTANCE_FLOATS * 4,
+      size: INITIAL_VERTEX_CAPACITY * INSTANCE_FLOATS * 4,
       usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
     });
     this.recordBuffer = device.createBuffer({size:this.records.byteLength, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST});
@@ -197,13 +213,14 @@ export class WebGPUCompositor implements GPUBackend {
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
     });
 
-    const spriteMod = device.createShaderModule({ code: SPRITE_WGSL });
+    this.spriteSlots = Math.min(16, Math.max(8, device.limits?.maxSampledTexturesPerShaderStage ?? 16));
+    const spriteMod = device.createShaderModule({ code: this.spriteSlots === 16 ? SPRITE_WGSL : buildSpriteWGSL(this.spriteSlots) });
     const spriteBgl = device.createBindGroupLayout({
       entries: [
         { binding: 0, visibility: 1, buffer: { type:'read-only-storage' } },
         { binding: 1, visibility: 2, buffer: { type:'read-only-storage' } },
         { binding: 2, visibility: 2, sampler: { type:'filtering' } },
-        ...Array.from({length:8}, (_,i) => ({binding:3+i, visibility:2, texture:{sampleType:'float'}})),
+        ...Array.from({length:this.spriteSlots}, (_,i) => ({binding:3+i, visibility:2, texture:{sampleType:'float'}})),
       ],
     });
     this.spriteBgl = spriteBgl;
@@ -408,16 +425,27 @@ export class WebGPUCompositor implements GPUBackend {
     if (!this.encoder) return;
     this.endComputeBatchPass();
     const uploaded = this.uploadedRecordFloats ?? 0;
-    const persistent = this.persistentRecordFloats ?? 0;
-    if (this.recordFloats > uploaded) {
+    const persistent = this.persistentRecordFloats ?? this.recordFloats;
+    const clipBase = WebGPUCompositor.MAX_PERSISTENT_MATRIX_FLOATS;
+    const clipEnd = this.clipRecordFloats ?? clipBase;
+    if (persistent > uploaded) {
       this.device.queue.writeBuffer(
         this.recordBuffer,
         uploaded * 4,
         this.records,
         uploaded,
-        this.recordFloats - uploaded,
+        persistent - uploaded,
       );
       this.uploadedRecordFloats = persistent;
+    }
+    if (clipEnd > clipBase) {
+      this.device.queue.writeBuffer(
+        this.recordBuffer,
+        clipBase * 4,
+        this.records,
+        clipBase,
+        clipEnd - clipBase,
+      );
     }
     if (this.vertexBytes > 0) {
       this.device.queue.writeBuffer(this.vertexBuffer, 0, this.vertexStaging, 0, this.vertexBytes >> 2);
@@ -432,7 +460,8 @@ export class WebGPUCompositor implements GPUBackend {
     this.uniformOffset = 0;
     this.encoderSurfaces.clear();
     this.transientMatrixIds?.clear();
-    if (persistent >= WebGPUCompositor.MAX_PERSISTENT_MATRIX_FLOATS) {
+    this.clipRecordFloats = clipBase;
+    if (persistent >= clipBase) {
       this.matrixIds.clear();
       this.persistentRecordFloats = 0;
       this.uploadedRecordFloats = 0;
@@ -459,13 +488,12 @@ export class WebGPUCompositor implements GPUBackend {
         {binding:0, resource:{buffer:this.vertexBuffer}},
         {binding:1, resource:{buffer:this.recordBuffer}},
         {binding:2, resource:smooth ? this.linearSampler : this.nearestSampler},
-        ...Array.from({length:8}, (_,i) => ({binding:3+i, resource:this.slots[i] ?? this.dummyView})),
+        ...Array.from({length:this.spriteSlots ?? 16}, (_,i) => ({binding:3+i, resource:this.slots[i] ?? this.dummyView})),
       ],
     });
   }
 
-  private ensureRecordCapacity(extraFloats: number): void {
-    const needed = this.recordFloats + extraFloats;
+  private ensureRecordCapacity(needed: number): void {
     if (needed <= this.records.length) return;
     let nextLen = this.records.length;
     while (nextLen < needed) nextLen *= 2;
@@ -475,10 +503,18 @@ export class WebGPUCompositor implements GPUBackend {
     if (this.recordBuffer && this.records.byteLength > this.recordBuffer.size) {
       const oldBuf = this.recordBuffer;
       const uploaded = this.uploadedRecordFloats ?? 0;
+      const persistent = this.persistentRecordFloats ?? this.recordFloats;
+      const clipBase = WebGPUCompositor.MAX_PERSISTENT_MATRIX_FLOATS;
+      const clipEnd = this.clipRecordFloats ?? clipBase;
       if (this.encoder) {
-        const stagedFloats = Math.min(this.recordFloats, oldBuf.size >> 2);
-        if (stagedFloats > uploaded) {
-          this.device.queue.writeBuffer(oldBuf, uploaded * 4, this.records, uploaded, stagedFloats - uploaded);
+        const capFloats = oldBuf.size >> 2;
+        const stagedPersistent = Math.min(persistent, capFloats);
+        if (stagedPersistent > uploaded) {
+          this.device.queue.writeBuffer(oldBuf, uploaded * 4, this.records, uploaded, stagedPersistent - uploaded);
+        }
+        const stagedClip = Math.min(clipEnd, capFloats);
+        if (stagedClip > clipBase) {
+          this.device.queue.writeBuffer(oldBuf, clipBase * 4, this.records, clipBase, stagedClip - clipBase);
         }
         this.pendingDestroy.push(oldBuf);
       } else {
@@ -501,25 +537,33 @@ export class WebGPUCompositor implements GPUBackend {
       index = transient.get(matrix);
       if (index !== undefined) return index;
     }
-    this.ensureRecordCapacity(20);
-    index = this.recordFloats / 20;
-    this.records.set(matrix, this.recordFloats);
-    this.recordFloats += 20;
-    const persistent = this.persistentRecordFloats ?? 0;
-    if (this.recordFloats - 20 === persistent && this.recordFloats <= WebGPUCompositor.MAX_PERSISTENT_MATRIX_FLOATS) {
-      this.persistentRecordFloats = this.recordFloats;
+    const persistent = this.persistentRecordFloats ?? this.recordFloats;
+    const clipBase = WebGPUCompositor.MAX_PERSISTENT_MATRIX_FLOATS;
+    if (persistent + 20 <= clipBase) {
+      this.ensureRecordCapacity(persistent + 20);
+      index = persistent / 20;
+      this.records.set(matrix, persistent);
+      this.persistentRecordFloats = persistent + 20;
+      if (this.recordFloats < this.persistentRecordFloats) this.recordFloats = this.persistentRecordFloats;
       this.matrixIds.set(matrix, index);
-    } else {
-      (this.transientMatrixIds ??= new Map()).set(matrix, index);
+      return index;
     }
+    const offset = this.clipRecordFloats ?? clipBase;
+    this.ensureRecordCapacity(offset + 20);
+    index = offset / 20;
+    this.records.set(matrix, offset);
+    this.clipRecordFloats = offset + 20;
+    if (this.recordFloats < this.clipRecordFloats) this.recordFloats = this.clipRecordFloats;
+    (this.transientMatrixIds ??= new Map()).set(matrix, index);
     return index;
   }
 
   private clipRecord(clip: NonNullable<GPUSprite['clip']>, sx:number, sy:number): number {
     if (clip.length !== 10) return -1;
-    this.ensureRecordCapacity(20);
-    const offset = this.recordFloats;
-    this.recordFloats += 20;
+    const offset = this.clipRecordFloats ?? WebGPUCompositor.MAX_PERSISTENT_MATRIX_FLOATS;
+    this.ensureRecordCapacity(offset + 20);
+    this.clipRecordFloats = offset + 20;
+    if (this.recordFloats < this.clipRecordFloats) this.recordFloats = this.clipRecordFloats;
     const ux = clip[6]*sx, uy = clip[7]*sy, vx = clip[8]*sx, vy = clip[9]*sy;
     const det = ux*vy-uy*vx;
     this.records[offset] = (clip[0]+clip[4])*sx;
@@ -544,7 +588,7 @@ export class WebGPUCompositor implements GPUBackend {
           { binding: 1, resource: dstView },
           { binding: 2, resource: this.nearestSampler },
           { binding: 3, resource: this.linearSampler },
-          { binding: 4, resource: { buffer: this.uniformBuffer, offset: 0, size: 176 } },
+          { binding: 4, resource: { buffer: this.uniformBuffer, offset: 0, size: 256 } },
         ],
       });
       byDst.set(dstView, bg);
@@ -640,11 +684,11 @@ export class WebGPUCompositor implements GPUBackend {
     else ws.tex.destroy();
   }
 
-  clear(surface: GPUSurface, rgba: [number, number, number, number] = [0, 0, 0, 0]): void {
+  clear(surface: GPUSurface, rgba: [number, number, number, number] = ZERO_RGBA): void {
     const ws = surface as WGPUSurface;
     this.markWritten(ws);
     ws.pendingClear = rgba;
-    ws.contentBounds = rgba.every(v => v === 0) ? [0, 0, 0, 0] : undefined;
+    ws.contentBounds = rgba[0] === 0 && rgba[1] === 0 && rgba[2] === 0 && rgba[3] === 0 ? [0, 0, 0, 0] : undefined;
     ws.premultiplied = false;
     ws.opaque = rgba[3] >= 1;
   }
@@ -824,7 +868,7 @@ export class WebGPUCompositor implements GPUBackend {
 
     const count = sprites.length;
     if (!count && !damage) {
-      if (clear) this.clear(target, [0, 0, 0, 0]);
+      if (clear) this.clear(target, ZERO_RGBA);
       wt.premultiplied = true;
       return;
     }
@@ -869,11 +913,17 @@ export class WebGPUCompositor implements GPUBackend {
     // describe empty margins in higher-density HUD targets.
     const native = sx === 1 && sy === 1;
     const cropRelays = count <= 12 && wt.width >= 480 && wt.height >= 480 && sx >= 1 && sy >= 1;
-    const relayBounds = cropRelays ? sprites.map(sprite => {
-      const bounds = (sprite.image as WGPUSurface).contentBounds;
-      return native ? relayContentBounds(sprite, bounds)
-        : scaledRelayContentBounds(sprite, bounds, sx, sy, wt.width, wt.height);
-    }) : undefined;
+    let relayBounds: (SurfaceBounds | undefined)[] | undefined;
+    if (cropRelays) {
+      relayBounds = (this.relayBoundsScratch ??= []);
+      relayBounds.length = count;
+      for (let i = 0; i < count; i++) {
+        const sprite = sprites[i];
+        const bounds = (sprite.image as WGPUSurface).contentBounds;
+        relayBounds[i] = native ? relayContentBounds(sprite, bounds)
+          : scaledRelayContentBounds(sprite, bounds, sx, sy, wt.width, wt.height);
+      }
+    }
     let lastSim: WGPUSurface | undefined;
     let hasPendingClear = false;
     for (let index = 0; index < count; index++) {
@@ -890,17 +940,19 @@ export class WebGPUCompositor implements GPUBackend {
     }
     if (hasPendingClear) {
       for (let index = 0; index < count; index++) {
-        const bound = relayBounds?.[index];
+        const bound = relayBounds ? relayBounds[index] : undefined;
         if (bound && isEmptyBounds(bound)) continue;
         const sim = sprites[index].image as WGPUSurface;
         if (sim.pendingClear) this.flushClear(sim);
       }
     }
     this.markWritten(wt, damage);
-    const clearRgba = clear && !damage ? ([0, 0, 0, 0] as const) : wt.pendingClear;
-    let canTrackBounds = !damage && !!clearRgba && clearRgba.every(v => v === 0);
+    const clearRgba = clear && !damage ? ZERO_RGBA : wt.pendingClear;
+    let canTrackBounds = !damage && !!clearRgba && clearRgba[0] === 0 && clearRgba[1] === 0 && clearRgba[2] === 0 && clearRgba[3] === 0;
     let boundsSaturated = false;
-    const paintedBounds: SurfaceBounds = [wt.width, wt.height, 0, 0];
+    const targetW = wt.width, targetH = wt.height;
+    const paintedBounds = (this.paintedBoundsScratch ??= [0, 0, 0, 0]);
+    paintedBounds[0] = targetW; paintedBounds[1] = targetH; paintedBounds[2] = 0; paintedBounds[3] = 0;
     wt.contentBounds = undefined;
 
     wt.pendingClear = null;
@@ -919,8 +971,11 @@ export class WebGPUCompositor implements GPUBackend {
     });
 
     const setClip = (clip?: GPUSprite['clip']) => {
-      const [x, y, w, h] = clip ? spriteScissor(clip, wt.width, wt.height, sx, sy, this.scissor)
-        : [0, 0, wt.width, wt.height];
+      let x = 0, y = 0, w = targetW, h = targetH;
+      if (clip) {
+        const sc = spriteScissor(clip, targetW, targetH, sx, sy, this.scissor);
+        x = sc[0]; y = sc[1]; w = sc[2]; h = sc[3];
+      }
       if (!damage) {
         pass.setScissorRect(x, y, w, h);
         return;
@@ -951,8 +1006,8 @@ export class WebGPUCompositor implements GPUBackend {
       pass.draw(4);
     }
     const slots = this.slots;
+    const maxSlots = this.spriteSlots ?? 16;
     slots.length = 0;
-    const targetW = wt.width, targetH = wt.height;
     const invW2 = 2 / targetW, invH2 = 2 / targetH;
     let floatPos = this.vertexBytes >> 2;
     let runStart = floatPos;
@@ -998,10 +1053,11 @@ export class WebGPUCompositor implements GPUBackend {
         }
       }
       if (damage && !sprite.transform && !sprite.corners && sprite.width >= 0 && sprite.height >= 0) {
-        const coverage = bound ?? [Math.floor(sprite.x * sx) - 1, Math.floor(sprite.y * sy) - 1,
-          Math.ceil((sprite.x + sprite.width) * sx) + 1, Math.ceil((sprite.y + sprite.height) * sy) + 1];
-        if (coverage[2] <= damage[0] || coverage[3] <= damage[1] ||
-            coverage[0] >= damage[2] || coverage[1] >= damage[3]) continue;
+        const c0 = bound ? bound[0] : Math.floor(sprite.x * sx) - 1;
+        const c1 = bound ? bound[1] : Math.floor(sprite.y * sy) - 1;
+        const c2 = bound ? bound[2] : Math.ceil((sprite.x + sprite.width) * sx) + 1;
+        const c3 = bound ? bound[3] : Math.ceil((sprite.y + sprite.height) * sy) + 1;
+        if (c2 <= damage[0] || c3 <= damage[1] || c0 >= damage[2] || c1 >= damage[3]) continue;
       }
       const clipChanged = (hasClip || !!nextClip) && !sameSpriteClip(curClip, nextClip);
       const mode = sprite.blend === 2 || sprite.blend === 3 || sprite.blend === 4 || sprite.blend === 5 ? sprite.blend : 0;
@@ -1017,7 +1073,7 @@ export class WebGPUCompositor implements GPUBackend {
         }
       }
       const simgSmooth = !!simg.smooth;
-      if (curBlend !== mode || smooth !== simgSmooth || clipChanged || (slot < 0 && slots.length === 8)) {
+      if (curBlend !== mode || smooth !== simgSmooth || clipChanged || (slot < 0 && slots.length === maxSlots)) {
         emitBatch();
         slot = -1;
       }
@@ -1050,6 +1106,7 @@ export class WebGPUCompositor implements GPUBackend {
     }
     emitBatch();
     pass.end();
+    if (relayBounds) relayBounds.length = 0;
     this.vertexBytes = floatPos * 4;
     if (boundsSaturated) wt.contentBounds = [0, 0, targetW, targetH];
     else if (canTrackBounds) wt.contentBounds = finishSpriteBounds(paintedBounds, targetW, targetH);
@@ -1104,7 +1161,7 @@ export class WebGPUCompositor implements GPUBackend {
     this.markWritten(target, damage);
     target.pendingClear = null;
     target.contentBounds = undefined;
-    const uOff = this.allocUniform(44);
+    const uOff = this.allocUniform(op === 0 && mode !== 0 ? 64 : 44);
     this.encoderSurfaces.add(source);
     this.encoderSurfaces.add(destination);
     this.encoderSurfaces.add(target);
@@ -1137,7 +1194,7 @@ export class WebGPUCompositor implements GPUBackend {
     damage?: SurfaceBounds,
   ): void {
     if (values.length !== 20) throw new Error('Invalid color matrix');
-    this.paramFloats.fill(0);
+    this.paramFloats.fill(0, 0, 44);
     this.setMatrix(values);
     this.paramFloats[20] = bounds[0];
     this.paramFloats[21] = bounds[1];
@@ -1146,8 +1203,38 @@ export class WebGPUCompositor implements GPUBackend {
     this.runFilter(target as WGPUSurface, source as WGPUSurface, source as WGPUSurface, 0, 0, preserveTransparent ? 1 : 0, space, 0, 0, damage);
   }
 
-  blend(target: GPUSurface, source: GPUSurface, destination: GPUSurface, mode: number, alpha = 1): void {
+  colorPair(
+    target: GPUSurface,
+    source: GPUSurface,
+    first: GPUColorStage,
+    second: GPUColorStage,
+    bounds: [number, number, number, number] = [0, 0, 1, 1],
+    damage?: SurfaceBounds,
+  ): void {
+    if (first.values.length !== 20 || second.values.length !== 20) throw new Error('Invalid color matrix');
     this.paramFloats.fill(0);
+    this.setMatrix(first.values);
+    this.paramFloats[20] = bounds[0];
+    this.paramFloats[21] = bounds[1];
+    this.paramFloats[22] = bounds[2] - bounds[0];
+    this.paramFloats[23] = bounds[3] - bounds[1];
+    for (let i = 0; i < 20; i++) this.paramFloats[44 + i] = second.values[i];
+    this.runFilter(
+      target as WGPUSurface,
+      source as WGPUSurface,
+      source as WGPUSurface,
+      0,
+      1,
+      second.preserveTransparent ? 1 : 0,
+      first.space ?? 0,
+      first.preserveTransparent ? 1 : 0,
+      second.space ?? 0,
+      damage,
+    );
+  }
+
+  blend(target: GPUSurface, source: GPUSurface, destination: GPUSurface, mode: number, alpha = 1): void {
+    this.paramFloats.fill(0, 0, 44);
     this.paramFloats[36] = alpha;
     this.runFilter(target as WGPUSurface, source as WGPUSurface, destination as WGPUSurface, 1, mode);
   }
@@ -1157,6 +1244,13 @@ export class WebGPUCompositor implements GPUBackend {
     // the destination and avoids a second full-screen texture and sample.
     target.premultiplied = true;
     this.sprites(target, [{ image: source, x: 0, y: 0, width: target.width, height: target.height, alpha: 1, blend: mode }], false);
+    target.premultiplied = false;
+  }
+
+  blendOpaqueBatch(target: GPUSurface, sprites: readonly GPUSprite[]): void {
+    if (!sprites.length) return;
+    target.premultiplied = true;
+    this.sprites(target, sprites, false);
     target.premultiplied = false;
   }
 
@@ -1440,11 +1534,15 @@ export class WebGPUCompositor implements GPUBackend {
       // (avoiding pool leaks and Intel ANV CCS fast-clear desync on reused render targets).
       const ownScratch = typeof this.takeOutlineScratch === 'function';
       const scratch = ownScratch ? this.takeOutlineScratch(ws.width, ws.height) : (intermediate as WGPUSurface);
-      try {
+      const encode = () => {
         this.paramInts[13] = 2;
         this.dispatchCompute('outline_main', ws, ws, scratch);
         this.paramInts[13] = 3;
         this.dispatchCompute('outline_main', ws, scratch, wt);
+      };
+      try {
+        if (this.computeSequence) this.computeSequence(encode);
+        else encode();
       } finally { if (ownScratch) this.releaseOutlineScratch(scratch); }
       return;
     }
@@ -1521,22 +1619,31 @@ export class WebGPUCompositor implements GPUBackend {
     let temp: WGPUSurface | null = null;
     if (growOffset > 0) {
       temp = (scratch2 as WGPUSurface | undefined) ?? this.takeScratch(ws.width, ws.height);
-      this.paramFloats.fill(0);
-      this.paramInts[13] = growOffset;
-      this.dispatchCompute('shadow_grow_alpha', ws, ws, temp);
       alphaSrc = temp;
     }
-    this.paramFloats.fill(0);
-    this.paramFloats[0] = color[0]; this.paramFloats[1] = color[1]; this.paramFloats[2] = color[2]; this.paramFloats[3] = color[3];
-    this.paramFloats[8] = x; this.paramFloats[9] = y; this.paramFloats[11] = gaussianRatio(sigma);
-    this.paramInts[12] = radius;
-    this.paramInts[14] = ws.premultiplied ? 1 : 0;
-    this.paramInts[13] = 1; // Horizontal taps always land on texel centers.
-    this.dispatchCompute('shadow_alpha_grow_h', alphaSrc, ws, w1);
-    this.paramInts[15] = Number(fieldOnly);
-    this.paramInts[13] = Number(Number.isInteger(x) && Number.isInteger(y));
-    this.dispatchCompute('shadow_comp_v', w1, ws, wt);
-    if (temp && temp !== scratch2) this.releaseScratch(temp);
+    const encodeFull = () => {
+      if (temp) {
+        this.paramFloats.fill(0);
+        this.paramInts[13] = growOffset;
+        this.dispatchCompute('shadow_grow_alpha', ws, ws, temp);
+      }
+      this.paramFloats.fill(0);
+      this.paramFloats[0] = color[0]; this.paramFloats[1] = color[1]; this.paramFloats[2] = color[2]; this.paramFloats[3] = color[3];
+      this.paramFloats[8] = x; this.paramFloats[9] = y; this.paramFloats[11] = gaussianRatio(sigma);
+      this.paramInts[12] = radius;
+      this.paramInts[14] = ws.premultiplied ? 1 : 0;
+      this.paramInts[13] = 1; // Horizontal taps always land on texel centers.
+      this.dispatchCompute('shadow_alpha_grow_h', alphaSrc, ws, w1);
+      this.paramInts[15] = Number(fieldOnly);
+      this.paramInts[13] = Number(Number.isInteger(x) && Number.isInteger(y));
+      this.dispatchCompute('shadow_comp_v', w1, ws, wt);
+    };
+    try {
+      if (this.computeSequence) this.computeSequence(encodeFull);
+      else encodeFull();
+    } finally {
+      if (temp && temp !== scratch2) this.releaseScratch(temp);
+    }
   }
 
   blur(target: GPUSurface, scratch: GPUSurface, source: GPUSurface, size: number): void {
@@ -1557,7 +1664,7 @@ export class WebGPUCompositor implements GPUBackend {
       this.paramInts[14] = 0; // w1 is straight
       this.dispatchCompute(specialized ? 'blur_rgba_v_radius_one' : 'blur_rgba_v', w1, w1, wt);
     };
-    if (specialized) this.computeSequence(encode);
+    if (this.computeSequence) this.computeSequence(encode);
     else encode();
   }
 
@@ -1642,7 +1749,7 @@ export class WebGPUCompositor implements GPUBackend {
       this.paramInts[15] = Number(fieldOnly);
       this.dispatchCompute('bloom_add_main', ws, glow, wt);
     };
-    if (specialized) this.computeSequence(encode);
+    if (this.computeSequence) this.computeSequence(encode);
     else encode();
   }
 
@@ -1728,30 +1835,41 @@ export class WebGPUCompositor implements GPUBackend {
       });
     }
     const pipeline = this.cascadePipeline;
-    for (const coarse of [true,false]) {
-      const dst = (coarse ? far : target) as WGPUSurface;
-      const sources = [plate,distance,coarse ? plate : far,history,world] as WGPUSurface[];
-      this.paramFloats.set([tile,Number(coarse),shift?.[0] ?? 2,shift?.[1] ?? 2]);
-      const offset = this.allocUniform(4);
-      for (const source of sources) {
-        this.flushClear(source);
-        this.encoderSurfaces.add(source);
-      }
-      this.markWritten(dst);
-      dst.pendingClear = null;
-      dst.contentBounds = undefined;
-      dst.premultiplied = false;
-      dst.opaque = false;
-      this.encoderSurfaces.add(dst);
-      const group = this.getCascadeBindGroup([
-        sources[0].view, sources[1].view, sources[2].view, sources[3].view, sources[4].view, dst.view,
-      ]);
-      const pass = this.getEncoder().beginComputePass({timestampWrites:this.timestampWrites()});
-      pass.setPipeline(pipeline);
-      pass.setBindGroup(0, group, [offset]);
-      pass.dispatchWorkgroups(Math.ceil(dst.width/8),Math.ceil(dst.height/8));
-      pass.end();
-    }
+    const wsPlate = plate as WGPUSurface;
+    const wsDist = distance as WGPUSurface;
+    const wsFar = far as WGPUSurface;
+    const wsHist = history as WGPUSurface;
+    const wsWorld = world as WGPUSurface;
+    const wsTarget = target as WGPUSurface;
+    this.flushClear(wsPlate);
+    this.flushClear(wsDist);
+    this.flushClear(wsHist);
+    this.flushClear(wsWorld);
+    this.encoderSurfaces.add(wsPlate);
+    this.encoderSurfaces.add(wsDist);
+    this.encoderSurfaces.add(wsHist);
+    this.encoderSurfaces.add(wsWorld);
+    this.encoderSurfaces.add(wsFar);
+    this.encoderSurfaces.add(wsTarget);
+    const sxShift = shift?.[0] ?? 2, syShift = shift?.[1] ?? 2;
+    this.paramFloats[0] = tile; this.paramFloats[1] = 1; this.paramFloats[2] = sxShift; this.paramFloats[3] = syShift;
+    const offsetCoarse = this.allocUniform(4);
+    this.paramFloats[0] = tile; this.paramFloats[1] = 0; this.paramFloats[2] = sxShift; this.paramFloats[3] = syShift;
+    const offsetFine = this.allocUniform(4);
+    const groupCoarse = this.getCascadeBindGroup([wsPlate.view, wsDist.view, wsPlate.view, wsHist.view, wsWorld.view, wsFar.view]);
+    const groupFine = this.getCascadeBindGroup([wsPlate.view, wsDist.view, wsFar.view, wsHist.view, wsWorld.view, wsTarget.view]);
+    this.markWritten(wsFar);
+    wsFar.pendingClear = null; wsFar.contentBounds = undefined; wsFar.premultiplied = false; wsFar.opaque = false;
+    this.markWritten(wsTarget);
+    wsTarget.pendingClear = null; wsTarget.contentBounds = undefined; wsTarget.premultiplied = false; wsTarget.opaque = false;
+    this.endComputeBatchPass();
+    const pass = this.getEncoder().beginComputePass({ timestampWrites: this.timestampWrites() });
+    pass.setPipeline(pipeline);
+    pass.setBindGroup(0, groupCoarse, [offsetCoarse]);
+    pass.dispatchWorkgroups(Math.ceil(wsFar.width / 8), Math.ceil(wsFar.height / 8));
+    pass.setBindGroup(0, groupFine, [offsetFine]);
+    pass.dispatchWorkgroups(Math.ceil(wsTarget.width / 8), Math.ceil(wsTarget.height / 8));
+    pass.end();
   }
 
   post(target: GPUSurface, source: GPUSurface, auxiliary: GPUSurface, pass: PostPass, flags = 0, giScale?: number, walls?: import('./gpu-types.js').WallTransform, elapsedSeconds?: number): void {

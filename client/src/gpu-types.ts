@@ -260,6 +260,12 @@ export interface GPUPlane {
   target?: string;
 }
 
+export interface GPUColorStage {
+  values: readonly number[];
+  space?: number;
+  preserveTransparent?: boolean;
+}
+
 export interface GPUBackend {
   readonly kind: GPUBackendKind;
   readonly hardware: boolean;
@@ -306,9 +312,13 @@ export interface GPUBackend {
   /** Scale logical coordinates at vertex packing time, including the scissor. */
   sprites(target: GPUSurface, sprites: readonly GPUSprite[], clear?: boolean, sx?: number, sy?: number, damage?: SurfaceBounds): void;
   color(target: GPUSurface, source: GPUSurface, values: readonly number[], bounds?: [number, number, number, number], preserveTransparent?: boolean, space?: number, damage?: SurfaceBounds): void;
+  /** Fuse two consecutive color filter stages into one RenderPass with exact RGBA8 intermediate rounding. */
+  colorPair?(target: GPUSurface, source: GPUSurface, first: GPUColorStage, second: GPUColorStage, bounds?: [number, number, number, number], damage?: SurfaceBounds): void;
   blend(target: GPUSurface, source: GPUSurface, destination: GPUSurface, mode: number, alpha?: number): void;
   /** Blend a straight-alpha plane directly into an opaque world surface. */
   blendOpaque?(target: GPUSurface, source: GPUSurface, mode: number): void;
+  /** Batch consecutive opaque-target plane composites into a single RenderPass. */
+  blendOpaqueBatch?(target: GPUSurface, sprites: readonly GPUSprite[]): void;
   unpremultiply(target: GPUSurface, source: GPUSurface): void;
   premultiply(target: GPUSurface, source: GPUSurface): void;
   mask(target: GPUSurface, mask: GPUSurface, destination: GPUSurface, x?: number, y?: number, inverse?: boolean, swap?: boolean, damage?: SurfaceBounds): void;

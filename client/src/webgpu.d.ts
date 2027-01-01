@@ -30,6 +30,7 @@ type GPUTextureFormat = 'rgba8unorm' | 'bgra8unorm' | 'rgba16float';
 interface GPUDevice {
   readonly queue: GPUQueue;
   readonly features: ReadonlySet<string>;
+  readonly limits?: { readonly maxSampledTexturesPerShaderStage?: number };
   onuncapturederror: ((event: Event & { error: { message: string } }) => void) | null;
   readonly lost: Promise<{ reason: string; message: string }>;
   createBuffer(desc: { size: number; usage: number; mappedAtCreation?: boolean }): GPUBuffer;

@@ -21,6 +21,34 @@ export function gpuBlendFallback(blend = 0): GPUFallback | null {
   return Number.isInteger(blend) && blend >= 0 && blend <= 5 ? null : { code: 'unsupported_blend', detail: String(blend) };
 }
 
+const validatedFilters = new WeakSet<GPUPlaneFilter>();
+const validatedColorMatrices = new WeakSet<readonly number[]>();
+const DATA_PLANE_RE = /mask|light|emissive|shadow|ambient|specular/i;
+const dataPlaneTargetCache = new Map<string, boolean>();
+const filterSigCache = new WeakMap<GPUPlaneFilter, string>();
+const preflightById = new Map<number, GPUPlane>();
+const preflightState = new Map<number, number>();
+
+export function isDataPlaneTarget(target: string | undefined): boolean {
+  if (!target) return false;
+  let hit = dataPlaneTargetCache.get(target);
+  if (hit === undefined) {
+    hit = DATA_PLANE_RE.test(target);
+    if (dataPlaneTargetCache.size >= 512) dataPlaneTargetCache.clear();
+    dataPlaneTargetCache.set(target, hit);
+  }
+  return hit;
+}
+
+function cachedFilterSig(f: GPUPlaneFilter, extra?: boolean): string {
+  let base = filterSigCache.get(f);
+  if (base === undefined) {
+    base = structuralKey(f);
+    filterSigCache.set(f, base);
+  }
+  return extra === undefined ? base : `${base}|${extra ? 1 : 0}`;
+}
+
 function numericFallback<T extends object>(value: T, label: string): GPUFallback | null {
   for (const key in value) {
     const v = value[key];
@@ -33,33 +61,105 @@ function numericFallback<T extends object>(value: T, label: string): GPUFallback
 }
 
 function filterFallback(f: GPUPlaneFilter): GPUFallback | null {
-  const numeric = numericFallback(f, f.type);
-  if (numeric) return numeric;
+  if (validatedFilters.has(f)) return null;
+  let reason: GPUFallback | null = null;
   switch (f.type) {
     case 'outline':
-      if (Number.isInteger(f.radius) && f.radius >= 1 && f.radius <= 16 && f.color.length === 4) return null;
+      if (!Number.isFinite(f.radius) || !finiteVector(f.color)) {
+        reason = { code: 'non_finite_param', detail: 'outline' };
+      } else if (!(Number.isInteger(f.radius) && f.radius >= 1 && f.radius <= 16 && f.color.length === 4)) {
+        reason = { code: 'unsupported_filter', detail: `outline radius ${f.radius} (1..16) or color` };
+      }
       break;
     case 'shadow':
-      if (f.blur >= 0 && f.blur <= 32 && (f.offset ?? 0) <= 16 && f.color.length === 4) return null;
+      if (!Number.isFinite(f.blur) || !Number.isFinite(f.x) || !Number.isFinite(f.y)
+          || (f.offset !== undefined && !Number.isFinite(f.offset)) || !finiteVector(f.color)) {
+        reason = { code: 'non_finite_param', detail: 'shadow' };
+      } else if (!(f.blur >= 0 && f.blur <= 32 && (f.offset ?? 0) <= 16 && f.color.length === 4)) {
+        reason = { code: 'unsupported_filter', detail: `shadow blur ${f.blur} (0..32), offset ${f.offset ?? 0} (max 16) or color` };
+      }
       break;
     case 'bloom':
-      if (f.offset <= 32 && f.size <= 64) return null; // 3 sigma fits the 96-tap radius
+      if (!Number.isFinite(f.size) || !Number.isFinite(f.offset) || !Number.isFinite(f.alpha) || !finiteVector(f.threshold)) {
+        reason = { code: 'non_finite_param', detail: 'bloom' };
+      } else if (!(f.offset <= 32 && f.size <= 64)) {
+        reason = { code: 'unsupported_filter', detail: `bloom size ${f.size} (max 64), offset ${f.offset} (max 32)` };
+      }
       break;
     case 'color':
-      if (f.matrix.length === 20) return null;
+      if ((f.space !== undefined && !Number.isFinite(f.space)) || !finiteVector(f.matrix)) {
+        reason = { code: 'non_finite_param', detail: 'color' };
+      } else if (f.matrix.length !== 20) {
+        reason = { code: 'unsupported_filter', detail: 'color' };
+      }
       break;
     case 'layer':
-      if ((!f.matrix || f.matrix.length === 20) && (!f.transform || f.transform.length === 6)) return gpuBlendFallback(f.blend);
+      if (!Number.isFinite(f.source) || !Number.isFinite(f.x) || !Number.isFinite(f.y)
+          || !Number.isFinite(f.blend) || !finiteVector(f.matrix) || !finiteVector(f.transform)) {
+        reason = { code: 'non_finite_param', detail: 'layer' };
+      } else if ((!f.matrix || f.matrix.length === 20) && (!f.transform || f.transform.length === 6)) {
+        reason = gpuBlendFallback(f.blend);
+      } else {
+        reason = { code: 'unsupported_filter', detail: 'layer' };
+      }
       break;
-    case 'displace': case 'mask': case 'rays': case 'wave': case 'ripple': case 'blur':
-    case 'angular_blur': case 'radial_blur': case 'motion_blur':
-      return null;
+    case 'displace':
+      if (!Number.isFinite(f.x) || !Number.isFinite(f.y) || !Number.isFinite(f.size) || !Number.isFinite(f.flags)
+          || (f.source !== undefined && !Number.isFinite(f.source))) {
+        reason = { code: 'non_finite_param', detail: 'displace' };
+      }
+      break;
+    case 'mask':
+      if (!Number.isFinite(f.source) || (f.x !== undefined && !Number.isFinite(f.x)) || (f.y !== undefined && !Number.isFinite(f.y))) {
+        reason = { code: 'non_finite_param', detail: 'mask' };
+      }
+      break;
+    case 'rays':
+      if (!Number.isFinite(f.x) || !Number.isFinite(f.y) || !Number.isFinite(f.size) || !Number.isFinite(f.offset)
+          || !Number.isFinite(f.density) || !Number.isFinite(f.threshold) || !Number.isFinite(f.factor)
+          || !Number.isFinite(f.flags) || !finiteVector(f.color)) {
+        reason = { code: 'non_finite_param', detail: 'rays' };
+      }
+      break;
+    case 'wave':
+      if (!Number.isFinite(f.x) || !Number.isFinite(f.y) || !Number.isFinite(f.size) || !Number.isFinite(f.offset) || !Number.isFinite(f.flags)) {
+        reason = { code: 'non_finite_param', detail: 'wave' };
+      }
+      break;
+    case 'ripple':
+      if (!Number.isFinite(f.x) || !Number.isFinite(f.y) || !Number.isFinite(f.size) || !Number.isFinite(f.repeat)
+          || !Number.isFinite(f.radius) || !Number.isFinite(f.falloff) || !Number.isFinite(f.flags)) {
+        reason = { code: 'non_finite_param', detail: 'ripple' };
+      }
+      break;
+    case 'blur':
+      if (!Number.isFinite(f.size)) reason = { code: 'non_finite_param', detail: 'blur' };
+      break;
+    case 'angular_blur':
+    case 'radial_blur':
+      if (!Number.isFinite(f.x) || !Number.isFinite(f.y) || !Number.isFinite(f.size)) {
+        reason = { code: 'non_finite_param', detail: f.type };
+      }
+      break;
+    case 'motion_blur':
+      if (!Number.isFinite(f.x) || !Number.isFinite(f.y)) {
+        reason = { code: 'non_finite_param', detail: 'motion_blur' };
+      }
+      break;
+    default:
+      reason = { code: 'unsupported_filter', detail: String((f as { type?: unknown }).type) };
+      break;
   }
-  const detail = f.type === 'outline' ? `outline radius ${f.radius} (1..16) or color`
-    : f.type === 'shadow' ? `shadow blur ${f.blur} (0..32), offset ${f.offset ?? 0} (max 16) or color`
-    : f.type === 'bloom' ? `bloom size ${f.size} (max 64), offset ${f.offset} (max 32)`
-    : f.type;
-  return { code: 'unsupported_filter', detail };
+  if (!reason) validatedFilters.add(f);
+  return reason;
+}
+
+function colorMatrixFallback(matrix: readonly number[]): GPUFallback | null {
+  if (validatedColorMatrices.has(matrix)) return null;
+  if (!finiteVector(matrix)) return { code: 'non_finite_param', detail: 'color.matrix' };
+  if (matrix.length !== 20) return { code: 'unsupported_filter', detail: 'color' };
+  validatedColorMatrices.add(matrix);
+  return null;
 }
 
 function filterColor(color: Color | number | undefined): Color | undefined {
@@ -175,58 +275,71 @@ type IconResolver = (path: string) => GPUTextureRegion | null | undefined;
 /** Return the first frame-local failure before drawing or caching any plane. */
 export function preflightGPUGraph(planes: readonly GPUPlane[], iconReady?: (path: string) => boolean,
   checkedBatches?: ReadonlySet<GPUPlaneOperation>): GPUFallback | null {
-  const byId = new Map<number, GPUPlane>();
-  for (const plane of planes) byId.set(plane.id, plane);
-  const state = new Map<number, 'active' | 'done'>();
-  function checkFilters(filters?: readonly GPUPlaneFilter[]): GPUFallback | null {
-    if (!filters) return null;
-    for (const f of filters) {
-      const reason = filterFallback(f);
-      if (reason) return reason;
-      if (f.type === 'displace' && f.icon !== undefined) {
-        if (!iconReady?.(f.icon)) return { code: 'missing_resource', detail: f.icon };
-      } else if (f.type === 'mask' || f.type === 'displace' || f.type === 'layer') {
-        const dependency = visit(f.source);
-        if (dependency) return dependency;
-      }
+  preflightById.clear();
+  preflightState.clear();
+  try {
+    for (let i = 0; i < planes.length; i++) {
+      const plane = planes[i];
+      preflightById.set(plane.id, plane);
     }
-    return null;
-  }
-  function checkOps(operations: readonly GPUPlaneOperation[]): GPUFallback | null {
-    for (const op of operations) {
-      if (op.type === 'sprites') {
-        if (checkedBatches?.has(op)) continue;
-        for (const sprite of op.sprites) {
-          const reason = gpuBlendFallback(sprite.blend) ?? geometryFallback(sprite);
+    const checkFilters = (filters?: readonly GPUPlaneFilter[]): GPUFallback | null => {
+      if (!filters || !filters.length) return null;
+      for (let i = 0; i < filters.length; i++) {
+        const f = filters[i];
+        const reason = filterFallback(f);
+        if (reason) return reason;
+        if (f.type === 'displace' && f.icon !== undefined) {
+          if (!iconReady?.(f.icon)) return { code: 'missing_resource', detail: f.icon };
+        } else if (f.type === 'mask' || f.type === 'displace' || f.type === 'layer') {
+          const dependency = visit(f.source);
+          if (dependency) return dependency;
+        }
+      }
+      return null;
+    };
+    const checkOps = (operations: readonly GPUPlaneOperation[]): GPUFallback | null => {
+      for (let i = 0; i < operations.length; i++) {
+        const op = operations[i];
+        if (op.type === 'sprites') {
+          if (checkedBatches?.has(op)) continue;
+          const sprites = op.sprites;
+          for (let j = 0; j < sprites.length; j++) {
+            const sprite = sprites[j];
+            const reason = gpuBlendFallback(sprite.blend) ?? geometryFallback(sprite);
+            if (reason) return reason;
+          }
+        } else {
+          const reason = gpuBlendFallback(op.blend) ?? geometryFallback(op) ?? (op.type === 'relay'
+            ? visit(op.source) ?? (op.lightSource !== undefined ? visit(op.lightSource) : null)
+            : checkFilters(op.filters) ?? checkOps(op.operations));
           if (reason) return reason;
         }
-      } else {
-        const reason = gpuBlendFallback(op.blend) ?? geometryFallback(op) ?? (op.type === 'relay'
-          ? visit(op.source) ?? (op.lightSource !== undefined ? visit(op.lightSource) : null)
-          : checkFilters(op.filters) ?? checkOps(op.operations));
-        if (reason) return reason;
       }
+      return null;
+    };
+    const visit = (id: number): GPUFallback | null => {
+      const status = preflightState.get(id);
+      if (status === 2) return null;
+      if (status === 1) return { code: 'cycle_detected', detail: String(id), plane: id };
+      const plane = preflightById.get(id);
+      if (!plane) return { code: 'missing_resource', detail: `plane ${id}` };
+      preflightState.set(id, 1);
+      const reason = gpuBlendFallback(plane.blend) ?? geometryFallback(plane)
+        ?? (plane.color ? colorMatrixFallback(plane.color) : null) ?? checkFilters(plane.filters) ?? checkOps(plane.operations);
+      preflightState.set(id, 2);
+      return reason && { plane: id, ...reason };
+    };
+    for (let i = 0; i < planes.length; i++) {
+      const plane = planes[i];
+      if (plane.target?.startsWith('*')) continue;
+      const reason = visit(plane.id);
+      if (reason) return reason;
     }
     return null;
+  } finally {
+    preflightById.clear();
+    preflightState.clear();
   }
-  function visit(id: number): GPUFallback | null {
-    const status = state.get(id);
-    if (status === 'done') return null;
-    if (status === 'active') return { code: 'cycle_detected', detail: String(id), plane: id };
-    const plane = byId.get(id);
-    if (!plane) return { code: 'missing_resource', detail: `plane ${id}` };
-    state.set(id, 'active');
-    const reason = gpuBlendFallback(plane.blend) ?? geometryFallback(plane)
-      ?? (plane.color ? filterFallback({ type: 'color', matrix: plane.color }) : null) ?? checkFilters(plane.filters) ?? checkOps(plane.operations);
-    state.set(id, 'done');
-    return reason && { plane: id, ...reason };
-  }
-  for (const plane of planes) {
-    if (plane.target?.startsWith('*')) continue;
-    const reason = visit(plane.id);
-    if (reason) return reason;
-  }
-  return null;
 }
 
 const ALPHA_MATRIX = (alpha: number) => [1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,alpha, 0,0,0,0];
@@ -236,12 +349,12 @@ export function colorMatrixHasOffset(matrix?: readonly number[]): boolean {
 }
 
 export function filterCanMaterialize(filter: GPUPlaneFilter): boolean {
-  return filter.type === 'layer' || (filter.type === 'color' && colorMatrixHasOffset(filter.matrix));
+  return filter.type === 'layer' || filter.type === 'rays' || (filter.type === 'color' && colorMatrixHasOffset(filter.matrix));
 }
 
 /** Fuse consecutive RGB color matrices when the first cannot exceed [0, 1],
  * making the intermediate clamp a mathematical no-op. */
-function composeColorMatricesIfSafe(m1: readonly number[], m2: readonly number[]): number[] | null {
+export function composeColorMatricesIfSafe(m1: readonly number[], m2: readonly number[]): number[] | null {
   for (let k = 0; k < 4; k++) {
     let minY = m1[16 + k], maxY = m1[16 + k];
     for (let j = 0; j < 4; j++) {
@@ -265,7 +378,73 @@ function composeColorMatricesIfSafe(m1: readonly number[], m2: readonly number[]
   return out;
 }
 
+function opsAllBlendAtMost1(operations: readonly GPUPlaneOperation[]): boolean {
+  for (let i = 0; i < operations.length; i++) {
+    const op = operations[i];
+    if (op.type === 'sprites') {
+      const list = op.sprites;
+      for (let j = 0; j < list.length; j++) if (list[j].blend > 1) return false;
+    } else if ((op.blend ?? 0) > 1) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function opsAllBlend0124(operations: readonly GPUPlaneOperation[]): boolean {
+  for (let i = 0; i < operations.length; i++) {
+    const op = operations[i];
+    if (op.type === 'sprites') {
+      const list = op.sprites;
+      for (let j = 0; j < list.length; j++) {
+        const b = list[j].blend;
+        if (b > 2 && b !== 4) return false;
+      }
+    } else {
+      const b = op.blend ?? 0;
+      if (b > 2 && b !== 4) return false;
+    }
+  }
+  return true;
+}
+
+function isPureRelayOps(operations: readonly GPUPlaneOperation[]): boolean {
+  if (!operations.length) return false;
+  for (let i = 0; i < operations.length; i++) {
+    if (operations[i].type !== 'relay') return false;
+  }
+  return true;
+}
+
+function collapseColorMatrices(colors: readonly (readonly number[])[]): (readonly number[])[] {
+  const out: (readonly number[])[] = [];
+  for (let i = 0; i < colors.length; i++) {
+    let cur = colors[i];
+    while (i + 1 < colors.length) {
+      const composed = composeColorMatricesIfSafe(cur, colors[i + 1]);
+      if (!composed) break;
+      cur = composed;
+      i++;
+    }
+    out.push(cur);
+  }
+  return out;
+}
+
 type PlaneSize = (id: number) => MapSize;
+type InlineCandidate = (
+  op: Extract<GPUPlaneOperation, { type: 'relay' }>,
+  consumerId: number | undefined,
+  consumerIsStar: boolean,
+  w: number,
+  h: number,
+  logicalW: number,
+  logicalH: number,
+  sx: number,
+  sy: number,
+  directTarget: GPUSurface | undefined,
+  firstLiveOp: boolean,
+) => GPUPlane | null;
 
 function scaleFilter(filter: GPUPlaneFilter, sx: number, sy: number): GPUPlaneFilter {
   if (sx === 1 && sy === 1) return filter;
@@ -418,6 +597,18 @@ export class GLPlaneGraph {
   private groupCache = new Map<string, { epoch: number; surface: GPUSurface; bytes: number }>();
   private groupCacheBytes = 0;
   private directSpriteScratch: GPUSprite[] = [];
+  private prevRevisions = new Map<number, number>();
+  private readonly byIdScratch = new Map<number, GPUPlane>();
+  private readonly doneScratch = new Map<number, GPUSurface | null>();
+  private readonly activeScratch = new Set<number>();
+  private readonly relayRefCountScratch = new Map<number, number>();
+  private readonly nonInlineableScratch = new Set<number>();
+  private readonly pathsScratch = new Set<string>();
+  private readonly iconsScratch = new Map<string, GPUTextureRegion>();
+  private readonly sortedPlanesScratch: GPUPlane[] = [];
+  private readonly pendingOpaqueScratch: GPUSprite[] = [];
+  private readonly pendingOpaqueTempsScratch: GPUSurface[] = [];
+  private readonly backingCacheScratch = new Map<number, MapSize>();
   private epoch = 0;
   private highlights = new Map<string, { half: GPUSurface; blur: GPUSurface }>();
   private readonly ultra: UltraWorld;
@@ -730,6 +921,7 @@ export class GLPlaneGraph {
     this.regionPointwise.clear();
     this.regionBytes = 0;
     this.cache.clear(); this.references.clear(); this.cacheBytes = 0;
+    this.prevRevisions.clear();
     for (const entry of this.groupCache.values()) this.gpu.destroy(entry.surface);
     this.groupCache.clear(); this.groupCacheBytes = 0;
   }
@@ -761,7 +953,7 @@ export class GLPlaneGraph {
     const { webglFast, reconstruct, scaled, physical, motionDensity, worldSize } = metrics;
     // Lighting, mask, emissive, and specular data planes never benefit from
     // supersampling to display resolution and run heavy spatial passes.
-    const dataPlane = !!plane.lighting || /mask|light|emissive|shadow|ambient|specular/i.test(plane.target ?? '');
+    const dataPlane = !!plane.lighting || isDataPlaneTarget(plane.target);
     const isPadded = !!(plane.width && plane.height);
     // Synthetic sprite and displacement inputs retain their authored texel size.
     let density: MapSize | undefined;
@@ -817,7 +1009,7 @@ export class GLPlaneGraph {
     if (key !== undefined && this.gpu.regionLighting && this.gpu.regionSpatial && this.gpu.surfaceWrite &&
         width * height >= 256 * 256 && (filter.type !== 'blur' || filter.size > 0)) {
       const cacheKey = `${key}/${width}x${height}`;
-      const signature = structuralKey([filter, fieldOnly]);
+      const signature = cachedFilterSig(filter, fieldOnly);
       const old = this.regionFilters.get(cacheKey);
       const count = filter.type === 'bloom' ? 4 : 3;
       const bytes = width * height * 4 * count;
@@ -969,6 +1161,8 @@ export class GLPlaneGraph {
         } else if (authored.type === 'layer') {
           if (!resolvePlane(authored.source)) continue;
           materializeEmpty();
+        } else if (authored.type === 'rays') {
+          materializeEmpty();
         } else if (authored.type === 'mask') {
           if (!authored.swap || !resolvePlane(authored.source)) continue;
           materializeEmpty();
@@ -1003,6 +1197,33 @@ export class GLPlaneGraph {
             matrix = composed;
             i++;
           }
+        }
+        if (i + 1 < filters.length && filters[i + 1].type === 'color' && this.gpu.colorPair) {
+          i++;
+          const secondAuthored = filters[i] as Extract<GPUPlaneFilter, { type: 'color' }>;
+          let matrix2 = secondAuthored.matrix;
+          const space2 = secondAuthored.space ?? 0;
+          if (space2 === 0) {
+            while (i + 1 < filters.length) {
+              const nextFilter = filters[i + 1];
+              if (nextFilter.type !== 'color' || (nextFilter.space ?? 0) !== 0) break;
+              const composed = composeColorMatricesIfSafe(matrix2, nextFilter.matrix);
+              if (!composed) break;
+              matrix2 = composed;
+              i++;
+            }
+          }
+          const preserve2 = filters[i + 1]?.type === 'color';
+          const stage1 = { values: matrix, space, preserveTransparent: true };
+          const stage2 = { values: matrix2, space: space2, preserveTransparent: preserve2 };
+          const draw = (surface: GPUSurface, damage?: SurfaceBounds) =>
+            this.gpu.colorPair!(surface, current, stage1, stage2, [0, 0, 1, 1], damage);
+          const next = key === undefined ? this.takeFor(w, h)
+            : this.pointwisePlane(current, [current], structuralKey([matrix, space, matrix2, space2, preserve2]), draw, key);
+          if (key === undefined) draw(next);
+          if (owned) this.release(current);
+          output = next; owned = true;
+          continue;
         }
         const preserve = filters[i + 1]?.type === 'color';
         const draw = (surface: GPUSurface, damage?: SurfaceBounds) =>
@@ -1070,7 +1291,7 @@ export class GLPlaneGraph {
         const draw = (target: GPUSurface, damage?: SurfaceBounds) =>
           this.gpu.mask(target, mask, base, x, y, inverse, swap, damage);
         const local = key !== undefined && !x && !y && w === mask.width && h === mask.height;
-        const next = local ? this.pointwisePlane(base, [mask, base], structuralKey([filter]), draw, key)
+        const next = local ? this.pointwisePlane(base, [mask, base], cachedFilterSig(filter), draw, key)
           : this.takeFor(w, h);
         if (!local) draw(next);
         if (mask !== source) this.release(mask);
@@ -1093,12 +1314,10 @@ export class GLPlaneGraph {
           alpha: 1, blend: 0, matrix: filter.matrix, transform: filter.transform };
         const sprites = filter.underlay ? [second, base] : [base, second];
         sprites[1].blend = filter.blend;
-        const premultiplied = this.takeFor(w, h), next = this.takeFor(w, h);
+        const premultiplied = this.takeFor(w, h);
         this.gpu.sprites(premultiplied, sprites);
-        this.gpu.unpremultiply(next, premultiplied);
-        this.release(premultiplied);
         if (owned) this.release(current);
-        output = next; owned = true;
+        output = premultiplied; owned = true;
       } else if (filter.type === 'displace') {
         let map: GPUSurface, uv: GPUTextureRegion['uv'] | undefined;
         if (filter.icon !== undefined) {
@@ -1138,6 +1357,63 @@ export class GLPlaneGraph {
     return { surface: output, owned };
   }
 
+  private applyColorChain(
+    source: GPUSurface,
+    matrices: readonly (readonly number[])[],
+    w: number,
+    h: number,
+    extraAlpha?: number,
+  ): GPUSurface {
+    const collapsed = matrices.length > 1 ? collapseColorMatrices(matrices) : matrices;
+    const hasAlpha = extraAlpha !== undefined && extraAlpha !== 1;
+    let rendered = source;
+    const count = collapsed.length;
+    for (let i = 0; i < count; i++) {
+      const isLastColor = i === count - 1;
+      if (!isLastColor && this.gpu.colorPair) {
+        const next = this.takeFor(w, h);
+        this.gpu.colorPair(
+          next,
+          rendered,
+          { values: collapsed[i], space: 0, preserveTransparent: true },
+          { values: collapsed[i + 1], space: 0, preserveTransparent: i + 1 < count - 1 },
+        );
+        if (rendered !== source) this.release(rendered);
+        rendered = next;
+        i++;
+      } else if (isLastColor && hasAlpha && this.gpu.colorPair) {
+        const alphaMat = ALPHA_MATRIX(extraAlpha!);
+        const composed = composeColorMatricesIfSafe(collapsed[i], alphaMat);
+        const next = this.takeFor(w, h);
+        if (composed) {
+          this.gpu.color(next, rendered, composed, [0, 0, 1, 1], false);
+        } else {
+          this.gpu.colorPair(
+            next,
+            rendered,
+            { values: collapsed[i], space: 0, preserveTransparent: false },
+            { values: alphaMat, space: 0, preserveTransparent: false },
+          );
+        }
+        if (rendered !== source) this.release(rendered);
+        rendered = next;
+        return rendered;
+      } else {
+        const next = this.takeFor(w, h);
+        this.gpu.color(next, rendered, collapsed[i], [0, 0, 1, 1], !isLastColor);
+        if (rendered !== source) this.release(rendered);
+        rendered = next;
+      }
+    }
+    if (hasAlpha) {
+      const next = this.takeFor(w, h);
+      this.gpu.color(next, rendered, ALPHA_MATRIX(extraAlpha!));
+      if (rendered !== source) this.release(rendered);
+      rendered = next;
+    }
+    return rendered;
+  }
+
   private renderOperations(
     w: number,
     h: number,
@@ -1148,6 +1424,11 @@ export class GLPlaneGraph {
     planeSize: PlaneSize, sx: number, sy: number, text = false, planeId?: number,
     directTarget?: GPUSurface,
     allowNativeSize = false,
+    consumerIsStar = false,
+    logicalW = w / sx,
+    logicalH = h / sy,
+    inlineCandidate?: InlineCandidate,
+    inlineActive?: Set<number>,
   ): { surface: GPUSurface | null; owned: boolean; culled: boolean } {
     let output: GPUSurface | null = null, owned = false;
     const only = operations.length === 1 ? operations[0] : undefined;
@@ -1157,29 +1438,16 @@ export class GLPlaneGraph {
     }
     if (only?.type === 'relay') {
       if (only.alpha !== undefined && only.alpha <= 0) return { surface: null, owned: false, culled: true };
-      const fastSource = resolvePlane(only.source);
-      if (!fastSource) return { surface: null, owned: false, culled: true };
-      if (allowRelayFastPath && !only.enhance && !only.smoothLight && !only.fog && !only.transform && !only.x && !only.y
+      const fastSource = !directTarget ? resolvePlane(only.source) : null;
+      if (!directTarget && !fastSource) return { surface: null, owned: false, culled: true };
+      if (fastSource && allowRelayFastPath && !only.enhance && !only.smoothLight && !only.fog && !only.transform && !only.x && !only.y
         && (!only.uv || (only.uv[0] === 0 && only.uv[1] === 0 && only.uv[2] === 1 && only.uv[3] === 1))
         && (only.width === undefined || Math.round(only.width * sx) === w)
         && (only.height === undefined || Math.round(only.height * sy) === h)
         && !only.grid && !only.tiles?.length && !only.clip
         && Math.round(planeSize(only.source).width * sx) === w && Math.round(planeSize(only.source).height * sy) === h
         && fastSource.width === w && fastSource.height === h) {
-        let rendered = fastSource;
-        const colors = only.colors ?? [];
-        for (let i = 0; i < colors.length; i++) {
-          const next = this.takeFor(w, h);
-          this.gpu.color(next, rendered, colors[i], [0, 0, 1, 1], i < colors.length - 1);
-          if (rendered !== fastSource) this.release(rendered);
-          rendered = next;
-        }
-        if (only.alpha !== undefined && only.alpha !== 1) {
-          const next = this.takeFor(w, h);
-          this.gpu.color(next, rendered, ALPHA_MATRIX(only.alpha));
-          if (rendered !== fastSource) this.release(rendered);
-          rendered = next;
-        }
+        const rendered = this.applyColorChain(fastSource, only.colors ?? [], w, h, only.alpha);
         if (only.blend !== 4 && only.blend !== 5) {
           output = rendered; owned = rendered !== fastSource;
         } else if (rendered !== fastSource) {
@@ -1190,184 +1458,197 @@ export class GLPlaneGraph {
     }
 
     const sprites: GPUSprite[] = [], temporary: GPUSurface[] = [];
-    for (let oi = 0; oi < operations.length; oi++) {
-      const operation = operations[oi];
-      if (operation.type === 'sprites') {
-        const list = operation.sprites;
-        for (let si = 0; si < list.length; si++) sprites.push(list[si]);
-        continue;
-      }
-      if (operation.type === 'group') {
-        if (operation.alpha !== undefined && operation.alpha <= 0) continue;
-        const gw = Math.max(1, Math.round(operation.width * sx)), gh = Math.max(1, Math.round(operation.height * sy));
-        const gx = gw / operation.width, gy = gh / operation.height;
-        const groupKey = operation.cacheKey && `${operation.cacheKey}|${gw}x${gh}|${text}`;
-        let groupSurf: GPUSurface | undefined;
-        if (groupKey) {
-          const hit = this.groupCache.get(groupKey);
-          if (hit) {
-            if (hit.epoch !== this.epoch) {
-              hit.epoch = this.epoch;
-              this.groupCache.delete(groupKey);
-              this.groupCache.set(groupKey, hit);
+    const processOps = (ops: readonly GPUPlaneOperation[], curConsumerId: number | undefined, curIsStar: boolean): void => {
+      for (let oi = 0; oi < ops.length; oi++) {
+        const operation = ops[oi];
+        if (operation.type === 'sprites') {
+          const list = operation.sprites;
+          for (let si = 0; si < list.length; si++) sprites.push(list[si]);
+          continue;
+        }
+        if (operation.type === 'group') {
+          if (operation.alpha !== undefined && operation.alpha <= 0) continue;
+          const gw = Math.max(1, Math.round(operation.width * sx)), gh = Math.max(1, Math.round(operation.height * sy));
+          const gx = gw / operation.width, gy = gh / operation.height;
+          const groupKey = operation.cacheKey && `${operation.cacheKey}|${gw}x${gh}|${text}`;
+          let groupSurf: GPUSurface | undefined;
+          if (groupKey) {
+            const hit = this.groupCache.get(groupKey);
+            if (hit) {
+              if (hit.epoch !== this.epoch) {
+                hit.epoch = this.epoch;
+                this.groupCache.delete(groupKey);
+                this.groupCache.set(groupKey, hit);
+              }
+              groupSurf = hit.surface;
             }
-            groupSurf = hit.surface;
+          }
+          if (!groupSurf) {
+            const rendered = this.renderOperations(gw, gh, operation.operations, resolvePlane, filterIcon, false, planeSize, gx, gy, text);
+            let surf = rendered.surface, surfOwned = rendered.owned;
+            if (!surf && rendered.culled && !operation.filters?.some(filterCanMaterialize)) continue;
+            if (operation.filters?.length) {
+              const filtered = this.applyFilters(surf, surfOwned, gw, gh, operation.filters, false, resolvePlane, filterIcon, planeSize, gx, gy, false, false, undefined, rendered.culled);
+              surf = filtered.surface; surfOwned = filtered.owned;
+              if (!surf) continue;
+            }
+            if (!surf) { surf = this.takeFor(gw, gh); this.gpu.clear(surf); surfOwned = true; }
+            groupSurf = text ? this.smoothText(surf, surfOwned) : surf;
+            if (groupKey && surfOwned) {
+              this.usedSized.delete(groupSurf);
+              this.used.delete(groupSurf);
+              const bytes = groupSurf.width * groupSurf.height * 4;
+              this.groupCache.set(groupKey, { epoch: this.epoch, surface: groupSurf, bytes });
+              this.groupCacheBytes += bytes;
+            } else if (surfOwned) {
+              temporary.push(groupSurf);
+            }
+          }
+          sprites.push({
+            image: groupSurf,
+            x: operation.x,
+            y: operation.y,
+            width: operation.width,
+            height: operation.height,
+            alpha: operation.alpha ?? 1,
+            blend: operation.blend ?? 0,
+            transform: operation.transform,
+            pivot: operation.pivot,
+            clip: operation.clip,
+          });
+          continue;
+        }
+
+        if (operation.alpha !== undefined && operation.alpha <= 0) continue;
+        const inlined = inlineCandidate?.(
+          operation, curConsumerId, curIsStar, w, h, logicalW, logicalH, sx, sy, directTarget, sprites.length === 0,
+        );
+        if (inlined) {
+          inlineActive?.add(inlined.id);
+          try {
+            processOps(inlined.operations, inlined.id, true);
+          } finally {
+            inlineActive?.delete(inlined.id);
+          }
+          continue;
+        }
+        const source = resolvePlane(operation.source);
+        if (!source) continue;
+        const rawColors = operation.colors ?? [];
+        const colors = rawColors.length > 1 ? collapseColorMatrices(rawColors) : rawColors;
+        const size = planeSize(operation.source);
+        let image = source;
+        let relayUv = operation.uv;
+        let relayX = operation.x ?? 0, relayY = operation.y ?? 0;
+        let relayW = operation.width ?? size.width, relayH = operation.height ?? size.height;
+        const canCropOverscan = !!(operation.enhance && (sx > 1 || sy > 1)
+          && relayUv && !operation.transform && !operation.clip
+          && !operation.tiles?.length && !operation.grid
+          && source.width === size.width && source.height === size.height
+          && relayW === this.width && relayH === this.height
+          && (size.width > this.width || size.height > this.height)
+          && relayUv[0] >= 0 && relayUv[1] >= 0 && relayUv[2] <= 1 && relayUv[3] <= 1
+          && Math.abs((relayUv[2] - relayUv[0]) * size.width - this.width) < 1e-3
+          && Math.abs((relayUv[3] - relayUv[1]) * size.height - this.height) < 1e-3
+          && Math.abs(relayUv[0] * size.width - Math.round(relayUv[0] * size.width)) < 1e-3
+          && Math.abs(relayUv[1] * size.height - Math.round(relayUv[1] * size.height)) < 1e-3);
+        const deferSmaa = canCropOverscan && this.quality.antiAliasing === 'smaa' && !(this.gpu.kind === 'webgl' && this.ultra.adaptiveFast) && !colors.length && !operation.fog;
+        if (operation.smoothLight && !this.lightInputs.has(operation.source) && !this.smoothedLights.has(operation.source)) image = this.lightPass(source, operation.source);
+        else if (operation.enhance) {
+          // Resolving the producer may capture its pre-cutout light for the first time.
+          const resolved = operation.lightSource === undefined ? undefined : (resolvePlane(operation.lightSource) ?? undefined);
+          const light = operation.lightSource === undefined ? undefined : this.lightInputs.get(operation.lightSource) ?? resolved;
+          const version = this.worldVersion(operation.source);
+          const lamp = operation.lightSource === undefined ? '' : this.worldVersion(operation.lightSource);
+          const gradeMap = deferSmaa ? this.relayGradesNoSmaa : this.relayGrades;
+          let grades = gradeMap.get(source);
+          if (!grades) gradeMap.set(source, grades = new Map());
+          const cached = grades.get(light);
+          if (cached) image = cached;
+          else {
+            image = this.worldPass(source, light, version !== undefined && lamp !== undefined ? `relay/${version}/${lamp}` : undefined, operation.source, deferSmaa, lamp);
+            grades.set(light, image);
+            if (image !== source) this.pinnedGrades.add(image);
           }
         }
-        if (!groupSurf) {
-          const rendered = this.renderOperations(gw, gh, operation.operations, resolvePlane, filterIcon, false, planeSize, gx, gy, text);
-          let surf = rendered.surface, surfOwned = rendered.owned;
-          if (!surf && rendered.culled && !operation.filters?.some(filterCanMaterialize)) continue;
-          if (operation.filters?.length) {
-            const filtered = this.applyFilters(surf, surfOwned, gw, gh, operation.filters, false, resolvePlane, filterIcon, planeSize, gx, gy, false, false, undefined, rendered.culled);
-            surf = filtered.surface; surfOwned = filtered.owned;
-            if (!surf) continue;
-          }
-          if (!surf) { surf = this.takeFor(gw, gh); this.gpu.clear(surf); surfOwned = true; }
-          groupSurf = text ? this.smoothText(surf, surfOwned) : surf;
-          if (groupKey && surfOwned) {
-            this.usedSized.delete(groupSurf);
-            this.used.delete(groupSurf);
-            const bytes = groupSurf.width * groupSurf.height * 4;
-            this.groupCache.set(groupKey, { epoch: this.epoch, surface: groupSurf, bytes });
-            this.groupCacheBytes += bytes;
-          } else if (surfOwned) {
-            temporary.push(groupSurf);
+        if (colors.length > 1) {
+          const colored = this.applyColorChain(image, colors, image.width, image.height);
+          if (image !== source && colored !== image) this.release(image);
+          image = colored;
+        }
+        if (operation.fog && this.gpu.fogOfWar) {
+          const fogged = this.takeFor(image.width, image.height);
+          this.gpu.fogOfWar(fogged, image, { ...operation.fog, logicalWidth: size.width, logicalHeight: size.height });
+          if (image !== source) this.release(image);
+          image = fogged;
+        }
+        if (image !== source && source.smooth) image = this.smoothText(image, true);
+        // Scale a world relay before blending the higher-density HUD siblings.
+        // When the active AA mode uses nearest scaling (SMAA / Off) and the source
+        // is crisp pixel art, skip the redundant full-display copy and let the final
+        // sprite draw / blendOpaque sample the logical surface directly.
+        if (operation.enhance && (sx > 1 || sy > 1)) {
+          const nearestUpscale = !image.smooth && upscalerMode(this.quality.antiAliasing) === 0;
+          // When relaying an overscanned world plate via a viewport UV crop, crop to the
+          // visible logical viewport first so offscreen overscan margins do not burn fillrate
+          // or allocate giant off-pool FBOs (and run SMAA on the cropped logical viewport).
+          if (canCropOverscan && image.width === size.width && image.height === size.height) {
+            if (deferSmaa || !nearestUpscale || !directTarget) {
+              let cropped = this.takeFor(this.width, this.height);
+              this.gpu.color(cropped, image, IDENTITY_COLOR, relayUv);
+              if (image !== source) this.release(image);
+              if (deferSmaa) {
+                const aa = this.smaaPass(cropped, !!source.smooth);
+                this.release(cropped);
+                cropped = aa;
+              }
+              if (!nearestUpscale) {
+                const upscaled = this.upscale(cropped, Math.max(1, Math.round(this.width * sx)), Math.max(1, Math.round(this.height * sy)));
+                if (upscaled !== cropped) this.release(cropped);
+                image = upscaled;
+              } else {
+                image = cropped;
+              }
+              relayUv = undefined;
+            }
+          } else if (!nearestUpscale) {
+            const upscaled = this.upscale(image, Math.max(1, Math.round(size.width * sx)), Math.max(1, Math.round(size.height * sy)));
+            if (image !== source && upscaled !== image) this.release(image);
+            image = upscaled;
           }
         }
-        sprites.push({
-          image: groupSurf,
-          x: operation.x,
-          y: operation.y,
-          width: operation.width,
-          height: operation.height,
-          alpha: operation.alpha ?? 1,
-          blend: operation.blend ?? 0,
+        if (image !== source) temporary.push(image);
+        const matrix = colors.length === 1 ? colors[0] : undefined;
+        const alpha = operation.alpha ?? 1;
+        const baseProps = {
+          image,
+          uv: relayUv,
+          width: relayW,
+          height: relayH,
+          alpha,
+          blend: operation.blend,
+          matrix,
           transform: operation.transform,
           pivot: operation.pivot,
           clip: operation.clip,
-        });
-        continue;
-      }
-
-      if (operation.alpha !== undefined && operation.alpha <= 0) continue;
-      const source = resolvePlane(operation.source);
-      if (!source) continue;
-      const colors = operation.colors ?? [];
-      const size = planeSize(operation.source);
-      let image = source;
-      let relayUv = operation.uv;
-      let relayX = operation.x ?? 0, relayY = operation.y ?? 0;
-      let relayW = operation.width ?? size.width, relayH = operation.height ?? size.height;
-      const canCropOverscan = !!(operation.enhance && (sx > 1 || sy > 1)
-        && relayUv && !operation.transform && !operation.clip
-        && !operation.tiles?.length && !operation.grid
-        && source.width === size.width && source.height === size.height
-        && relayW === this.width && relayH === this.height
-        && (size.width > this.width || size.height > this.height)
-        && relayUv[0] >= 0 && relayUv[1] >= 0 && relayUv[2] <= 1 && relayUv[3] <= 1
-        && Math.abs((relayUv[2] - relayUv[0]) * size.width - this.width) < 1e-3
-        && Math.abs((relayUv[3] - relayUv[1]) * size.height - this.height) < 1e-3
-        && Math.abs(relayUv[0] * size.width - Math.round(relayUv[0] * size.width)) < 1e-3
-        && Math.abs(relayUv[1] * size.height - Math.round(relayUv[1] * size.height)) < 1e-3);
-      const deferSmaa = canCropOverscan && this.quality.antiAliasing === 'smaa' && !(this.gpu.kind === 'webgl' && this.ultra.adaptiveFast) && !colors.length && !operation.fog;
-      if (operation.smoothLight && !this.lightInputs.has(operation.source) && !this.smoothedLights.has(operation.source)) image = this.lightPass(source, operation.source);
-      else if (operation.enhance) {
-        // Resolving the producer may capture its pre-cutout light for the first time.
-        const resolved = operation.lightSource === undefined ? undefined : (resolvePlane(operation.lightSource) ?? undefined);
-        const light = operation.lightSource === undefined ? undefined : this.lightInputs.get(operation.lightSource) ?? resolved;
-        const version = this.worldVersion(operation.source);
-        const lamp = operation.lightSource === undefined ? '' : this.worldVersion(operation.lightSource);
-        const gradeMap = deferSmaa ? this.relayGradesNoSmaa : this.relayGrades;
-        let grades = gradeMap.get(source);
-        if (!grades) gradeMap.set(source, grades = new Map());
-        const cached = grades.get(light);
-        if (cached) image = cached;
-        else {
-          image = this.worldPass(source, light, version !== undefined && lamp !== undefined ? `relay/${version}/${lamp}` : undefined, operation.source, deferSmaa, lamp);
-          grades.set(light, image);
-          if (image !== source) this.pinnedGrades.add(image);
-        }
-      }
-      if (colors.length > 1) {
-        for (let i = 0; i < colors.length; i++) {
-          const next = this.takeFor(image.width, image.height);
-          this.gpu.color(next, image, colors[i], [0, 0, 1, 1], i < colors.length - 1);
-          if (image !== source) this.release(image);
-          image = next;
-        }
-      }
-      if (operation.fog && this.gpu.fogOfWar) {
-        const fogged = this.takeFor(image.width, image.height);
-        this.gpu.fogOfWar(fogged, image, { ...operation.fog, logicalWidth: size.width, logicalHeight: size.height });
-        if (image !== source) this.release(image);
-        image = fogged;
-      }
-      if (image !== source && source.smooth) image = this.smoothText(image, true);
-      // Scale a world relay before blending the higher-density HUD siblings.
-      // When the active AA mode uses nearest scaling (SMAA / Off) and the source
-      // is crisp pixel art, skip the redundant full-display copy and let the final
-      // sprite draw / blendOpaque sample the logical surface directly.
-      if (operation.enhance && (sx > 1 || sy > 1)) {
-        const nearestUpscale = !image.smooth && upscalerMode(this.quality.antiAliasing) === 0;
-        // When relaying an overscanned world plate via a viewport UV crop, crop to the
-        // visible logical viewport first so offscreen overscan margins do not burn fillrate
-        // or allocate giant off-pool FBOs (and run SMAA on the cropped logical viewport).
-        if (canCropOverscan && image.width === size.width && image.height === size.height) {
-          if (deferSmaa || !nearestUpscale || !directTarget) {
-            let cropped = this.takeFor(this.width, this.height);
-            this.gpu.color(cropped, image, IDENTITY_COLOR, relayUv);
-            if (image !== source) this.release(image);
-            if (deferSmaa) {
-              const aa = this.smaaPass(cropped, !!source.smooth);
-              this.release(cropped);
-              cropped = aa;
-            }
-            if (!nearestUpscale) {
-              const upscaled = this.upscale(cropped, Math.max(1, Math.round(this.width * sx)), Math.max(1, Math.round(this.height * sy)));
-              if (upscaled !== cropped) this.release(cropped);
-              image = upscaled;
-            } else {
-              image = cropped;
-            }
-            relayUv = undefined;
+        };
+        if (operation.tiles?.length) {
+          for (const [tx, ty] of operation.tiles) {
+            sprites.push({ ...baseProps, x: tx, y: ty });
           }
-        } else if (!nearestUpscale) {
-          const upscaled = this.upscale(image, Math.max(1, Math.round(size.width * sx)), Math.max(1, Math.round(size.height * sy)));
-          if (image !== source && upscaled !== image) this.release(image);
-          image = upscaled;
-        }
-      }
-      if (image !== source) temporary.push(image);
-      const matrix = colors.length === 1 ? colors[0] : undefined;
-      const alpha = operation.alpha ?? 1;
-      const baseProps = {
-        image,
-        uv: relayUv,
-        width: relayW,
-        height: relayH,
-        alpha,
-        blend: operation.blend,
-        matrix,
-        transform: operation.transform,
-        pivot: operation.pivot,
-        clip: operation.clip,
-      };
-      if (operation.tiles?.length) {
-        for (const [tx, ty] of operation.tiles) {
-          sprites.push({ ...baseProps, x: tx, y: ty });
-        }
-      } else if (operation.grid && operation.grid[0] > 0 && operation.grid[1] > 0) {
-        const [cols, rows] = operation.grid;
-        for (let row = 0; row < rows; row++) {
-          for (let col = 0; col < cols; col++) {
-            sprites.push({ ...baseProps, x: relayX + col * 32, y: relayY + row * 32 });
+        } else if (operation.grid && operation.grid[0] > 0 && operation.grid[1] > 0) {
+          const [cols, rows] = operation.grid;
+          for (let row = 0; row < rows; row++) {
+            for (let col = 0; col < cols; col++) {
+              sprites.push({ ...baseProps, x: relayX + col * 32, y: relayY + row * 32 });
+            }
           }
+        } else {
+          sprites.push({ ...baseProps, x: relayX, y: relayY });
         }
-      } else {
-        sprites.push({ ...baseProps, x: relayX, y: relayY });
       }
-    }
+    };
+    processOps(operations, planeId, consumerIsStar);
     if (sprites.length) {
       if (directTarget) {
         directTarget.premultiplied = true;
@@ -1400,13 +1681,20 @@ export class GLPlaneGraph {
       }
     }
     for (const surface of temporary) this.release(surface);
-    return { surface: output, owned, culled: operations.length > 0 && output === null };
+    return { surface: output, owned, culled: output === null };
   }
 
   /** The frame starts opaque black. Over it, source-over accumulates exactly the
    * same premultiplied RGB as a transparent plane. Over other colors, only
    * binary coverage is associative after RGBA8 quantization. */
-  private directSprites(plane: GPUPlane, output: GPUSurface, backing: MapSize, logical: MapSize, black: boolean): boolean {
+  private directSprites(
+    plane: GPUPlane,
+    output: GPUSurface,
+    backing: MapSize,
+    logical: MapSize,
+    black: boolean,
+    pendingOpaque?: GPUSprite[],
+  ): boolean {
     if (plane.target || plane.hiDpi || plane.filters?.length || plane.transform || plane.color ||
         (plane.alpha ?? 1) !== 1 || (plane.blend ?? 0) > 1 || this.cache.has(plane.id) ||
         output.width !== backing.width || output.height !== backing.height) return false;
@@ -1431,6 +1719,21 @@ export class GLPlaneGraph {
     }
     if (nonEmptyOps === 0) return true;
     const sx = output.width / logical.width, sy = output.height / logical.height;
+    if (pendingOpaque && sx === 1 && sy === 1) {
+      if (nonEmptyOps === 1) {
+        const list = singleSprites!;
+        for (let j = 0; j < list.length; j++) pendingOpaque.push(list[j]);
+      } else {
+        for (let i = 0; i < plane.operations.length; i++) {
+          const op = plane.operations[i];
+          if (op.type === 'sprites') {
+            const list = op.sprites;
+            for (let j = 0; j < list.length; j++) pendingOpaque.push(list[j]);
+          }
+        }
+      }
+      return true;
+    }
     output.premultiplied = true;
     if (nonEmptyOps === 1) {
       this.gpu.sprites(output, singleSprites!, false, sx, sy);
@@ -1458,11 +1761,13 @@ export class GLPlaneGraph {
     checkedBatches?: ReadonlySet<GPUPlaneOperation>): GPUResult<GPUSurface> {
     const lost = (): GPUResult<GPUSurface> => ({ ok: false, reason: { code: 'device_lost', detail: this.gpu.kind } });
     if (this.gpu.deviceLost) return lost();
-    const paths = new Set<string>();
-    const reason = preflightGPUGraph(planes, path => { paths.add(path); return true; }, checkedBatches);
-    if (reason) return { ok: false, reason };
-    const icons = new Map<string, GPUTextureRegion>();
+    const paths = this.pathsScratch;
+    const icons = this.iconsScratch;
+    paths.clear();
+    icons.clear();
     try {
+      const reason = preflightGPUGraph(planes, path => { paths.add(path); return true; }, checkedBatches);
+      if (reason) return { ok: false, reason };
       for (const path of paths) {
         const region = resolveIcon?.(path);
         if (!region) return { ok: false, reason: { code: 'missing_resource', detail: path } };
@@ -1472,6 +1777,9 @@ export class GLPlaneGraph {
     } catch (error) {
       if (this.gpu.deviceLost) return lost();
       throw error;
+    } finally {
+      paths.clear();
+      icons.clear();
     }
   }
 
@@ -1487,24 +1795,93 @@ export class GLPlaneGraph {
     if (this.gpu.focusedLighting) this.focusedPlanes = this.shadowDependencies(planes);
     if (this.regionBytes) this.releaseRegions(REGION_IDLE_FRAMES);
     this.ultra.beginFrame();
-    this.authoredBloom = planes.some(plane => plane.authoredBloom || hasAuthoredBloom(plane.filters, plane.target));
-    const byId = new Map<number, GPUPlane>();
+    this.authoredBloom = false;
+    const byId = this.byIdScratch;
+    const done = this.doneScratch;
+    const active = this.activeScratch;
+    const relayRefCount = this.relayRefCountScratch;
+    const nonInlineable = this.nonInlineableScratch;
+    const backingCache = this.backingCacheScratch;
+    const pendingOpaque = this.pendingOpaqueScratch;
+    const pendingOpaqueTemps = this.pendingOpaqueTempsScratch;
+    const sortedPlanes = this.sortedPlanesScratch;
+    byId.clear();
+    done.clear();
+    active.clear();
+    relayRefCount.clear();
+    nonInlineable.clear();
+    backingCache.clear();
+    pendingOpaque.length = 0;
+    pendingOpaqueTemps.length = 0;
+    sortedPlanes.length = 0;
     this.planeVersions.clear();
     this.emissivePlanes.clear();
     this.specularMaskPlanes.clear();
     this.padded.clear();
-    for (const plane of planes) {
-      if (plane.target?.includes('RENDER_PLANE_EMISSIVE')) this.emissivePlanes.add(plane.id);
-      if (plane.target?.includes('RENDER_PLANE_SPECULAR_MASK')) this.specularMaskPlanes.add(plane.id);
+    let hasGameRelay = false;
+    const trackVersions = this.quality.gi2d || this.quality.volumetric;
+    for (let i = 0; i < planes.length; i++) {
+      const plane = planes[i];
+      if (!this.authoredBloom && (plane.authoredBloom || hasAuthoredBloom(plane.filters, plane.target))) this.authoredBloom = true;
+      if (plane.gameRelay) hasGameRelay = true;
+      if (plane.target?.includes('RENDER_PLANE_EMISSIVE')) {
+        this.emissivePlanes.add(plane.id);
+        nonInlineable.add(plane.id);
+      }
+      if (plane.target?.includes('RENDER_PLANE_SPECULAR_MASK')) {
+        this.specularMaskPlanes.add(plane.id);
+        nonInlineable.add(plane.id);
+      }
+      if (plane.lighting || this.tracksRegions(plane.id)) nonInlineable.add(plane.id);
       if (plane.width && plane.height) this.padded.set(plane.id, {width:plane.width, height:plane.height});
-      if ((this.quality.gi2d || this.quality.volumetric) && plane.revision !== undefined) this.planeVersions.set(plane.id, plane.revision);
+      if (trackVersions && plane.revision !== undefined) this.planeVersions.set(plane.id, plane.revision);
       if (byId.has(plane.id)) throw new Error('Duplicate plane');
       byId.set(plane.id, plane);
+      sortedPlanes.push(plane);
+    }
+    const countFilterRefs = (filters?: readonly GPUPlaneFilter[]) => {
+      if (!filters) return;
+      for (let i = 0; i < filters.length; i++) {
+        const f = filters[i];
+        if ((f.type === 'mask' || f.type === 'layer') || (f.type === 'displace' && f.source !== undefined)) {
+          nonInlineable.add(f.source);
+        }
+      }
+    };
+    const countOpRefs = (ops: readonly GPUPlaneOperation[]) => {
+      for (let i = 0; i < ops.length; i++) {
+        const op = ops[i];
+        if (op.type === 'relay') {
+          if (op.alpha !== undefined && op.alpha <= 0) continue;
+          relayRefCount.set(op.source, (relayRefCount.get(op.source) ?? 0) + 1);
+          if (op.lightSource !== undefined) nonInlineable.add(op.lightSource);
+        } else if (op.type === 'group') {
+          if (op.alpha !== undefined && op.alpha <= 0) continue;
+          countFilterRefs(op.filters);
+          countOpRefs(op.operations);
+        }
+      }
+    };
+    for (let i = 0; i < planes.length; i++) {
+      const plane = planes[i];
+      if (plane.empty || (plane.alpha !== undefined && plane.alpha <= 0)) continue;
+      countFilterRefs(plane.filters);
+      countOpRefs(plane.operations);
     }
     const metrics = this.backingMetrics(display);
     const { scaled, physical, worldSize } = metrics;
-    const planeSize: PlaneSize = id => ({ width: byId.get(id)?.width ?? this.width, height: byId.get(id)?.height ?? this.height });
-    const backing = (id: number): MapSize => this.computeBacking(byId.get(id), display, metrics);
+    const planeSize: PlaneSize = id => {
+      const p = byId.get(id);
+      return p?.width && p.height ? this.padded.get(id)! : { width: p?.width ?? this.width, height: p?.height ?? this.height };
+    };
+    const backing = (id: number): MapSize => {
+      let sz = backingCache.get(id);
+      if (!sz) {
+        sz = this.computeBacking(byId.get(id), display, metrics);
+        backingCache.set(id, sz);
+      }
+      return sz;
+    };
     for (const [id, entry] of this.cache) {
       const plane = byId.get(id);
       const { width: pw, height: ph } = backing(id);
@@ -1524,8 +1901,43 @@ export class GLPlaneGraph {
         else this.releaseSizedForce(surface);
       }
     }
-    const done = new Map<number, GPUSurface | null>(), active = new Set<number>();
-    const renderPlane = (id: number): GPUSurface | null => {
+    const inlineCandidate: InlineCandidate = (
+      op, consumerId, consumerIsStar, cw, ch, cLogicalW, cLogicalH, sx, sy, directTarget, firstLiveOp,
+    ) => {
+      if (op.enhance || op.smoothLight || op.fog || op.transform || op.x || op.y
+          || op.clip || op.grid || op.tiles?.length || op.colors?.length
+          || (op.alpha !== undefined && op.alpha !== 1)
+          || (op.uv && (op.uv[0] !== 0 || op.uv[1] !== 0 || op.uv[2] !== 1 || op.uv[3] !== 1))
+          || (op.width !== undefined && Math.round(op.width * sx) !== cw)
+          || (op.height !== undefined && Math.round(op.height * sy) !== ch)) {
+        return null;
+      }
+      if (consumerId !== undefined && this.tracksRegions(consumerId)) return null;
+      const producer = byId.get(op.source);
+      if (!producer || !producer.target?.startsWith('*') || producer.empty
+          || (producer.alpha !== undefined && producer.alpha !== 1)
+          || producer.color || producer.filters?.length || producer.transform
+          || producer.hiDpi || producer.operationsElided || !producer.operations.length
+          || active.has(producer.id) || done.has(producer.id)
+          || nonInlineable.has(producer.id) || relayRefCount.get(producer.id) !== 1) {
+        return null;
+      }
+      const pBacking = backing(producer.id);
+      if (pBacking.width !== cw || pBacking.height !== ch) return null;
+      const pSize = planeSize(producer.id);
+      if (pSize.width !== cLogicalW || pSize.height !== cLogicalH) return null;
+      const isPureRelay = isPureRelayOps(producer.operations)
+        && (producer.operations.length === 1 || !this.cache.has(producer.id));
+      const isDirtyOrUncached = producer.revision === undefined
+        || (!this.cache.has(producer.id) && this.prevRevisions.has(producer.id) && this.prevRevisions.get(producer.id) !== producer.revision);
+      if (!isPureRelay && !isDirtyOrUncached) return null;
+      const caseA = op.blend <= 1 && opsAllBlendAtMost1(producer.operations);
+      const caseB = firstLiveOp && op.blend <= 2
+        && ((!directTarget && consumerIsStar) || (!!directTarget && opsAllBlend0124(producer.operations)));
+      if (!caseA && !caseB) return null;
+      return producer;
+    };
+    const renderPlane = (id: number, skipAlphaBake = false): GPUSurface | null => {
       if (done.has(id)) return done.get(id)!;
       if (active.has(id)) throw new Error('Cyclic render graph');
       const plane = byId.get(id);
@@ -1542,15 +1954,25 @@ export class GLPlaneGraph {
         done.set(id, cached.surface); return cached.surface;
       }
       active.add(id);
+      const hasPlaneAlpha = !skipAlphaBake && !plane.transform && plane.alpha !== undefined && plane.alpha !== 1;
       const filters: GPUPlaneFilter[] = plane.color ? [{ type: 'color', matrix: plane.color }, ...(plane.filters ?? [])] : [...(plane.filters ?? [])];
+      const foldAlphaIntoColor = hasPlaneAlpha && filters.length > 0 && filters[filters.length - 1].type === 'color';
+      if (foldAlphaIntoColor) {
+        filters.push({ type: 'color', matrix: ALPHA_MATRIX(plane.alpha!), space: 0 });
+      }
       if (filters.length && this.isMaskedEmpty(filters, renderPlane)) {
         active.delete(id); done.set(id, null);
         if (plane.revision !== undefined && !plane.operationsElided) this.cacheSurface(id, plane.revision, null);
         return null;
       }
-      const rendered = this.renderOperations(pw, ph, plane.operations, renderPlane, filterIcon, true, planeSize, sx, sy, plane.hiDpi, plane.hiDpi ? undefined : id);
+      const rendered = this.renderOperations(
+        pw, ph, plane.operations, renderPlane, filterIcon, true, planeSize, sx, sy, plane.hiDpi,
+        plane.hiDpi ? undefined : id, undefined, false, !!plane.target?.startsWith('*'),
+        size.width, size.height, inlineCandidate, active,
+      );
       let output = rendered.surface, owned = rendered.owned;
-      if (!output && rendered.culled && !filters.some(filterCanMaterialize)) {
+      const planeCulled = rendered.culled && (plane.operations.length > 0 || !!plane.empty);
+      if (!output && planeCulled && !filters.some(filterCanMaterialize)) {
         active.delete(id); done.set(id, null);
         if (plane.revision !== undefined && !plane.operationsElided) this.cacheSurface(id, plane.revision, null);
         return null;
@@ -1558,7 +1980,7 @@ export class GLPlaneGraph {
       if (filters.length) {
         const logicalPlane = !plane.hiDpi && ((plane.width === undefined && plane.height === undefined) || this.padded.has(id));
         const filtered = this.applyFilters(output, owned, pw, ph, filters, true, renderPlane, filterIcon, planeSize, sx, sy,
-          logicalPlane, !plane.overlay, id, rendered.culled);
+          logicalPlane, !plane.overlay, id, planeCulled);
         output = filtered.surface; owned = filtered.owned;
         if (!output) {
           active.delete(id); done.set(id, null);
@@ -1586,26 +2008,28 @@ export class GLPlaneGraph {
         }]);
         if (owned) this.release(output);
         output = premultiplied;
-        if (!plane.hiDpi) {
-          output = this.takeFor(pw, ph);
-          this.gpu.unpremultiply(output, premultiplied);
-          this.release(premultiplied);
-        }
         owned = true;
-      } else if (plane.alpha !== undefined && plane.alpha !== 1) {
+      } else if (hasPlaneAlpha && !foldAlphaIntoColor) {
         const next = this.takeFor(pw, ph);
-        this.gpu.color(next, output, ALPHA_MATRIX(plane.alpha));
+        this.gpu.color(next, output, ALPHA_MATRIX(plane.alpha!));
         if (owned) this.release(output);
         output = next; owned = true;
       }
       if (plane.hiDpi) output = this.smoothText(output, owned);
       active.delete(id); done.set(id, output);
-      if (plane.revision !== undefined && !plane.operationsElided) this.cacheSurface(id, plane.revision, output);
+      if (plane.revision !== undefined && !plane.operationsElided && !skipAlphaBake) this.cacheSurface(id, plane.revision, output);
       return output;
     };
     try {
-      const sortedPlanes = [...planes].sort((a, b) => a.id - b.id);
-      const firstVisible = sortedPlanes.find(p => !p.empty && (p.alpha === undefined || p.alpha > 0) && !p.target?.startsWith('*'));
+      sortedPlanes.sort((a, b) => a.id - b.id);
+      let firstVisible: GPUPlane | undefined;
+      for (let i = 0; i < sortedPlanes.length; i++) {
+        const p = sortedPlanes[i];
+        if (!p.empty && (p.alpha === undefined || p.alpha > 0) && !p.target?.startsWith('*')) {
+          firstVisible = p;
+          break;
+        }
+      }
       const firstDisplaySize = firstVisible
         ? (firstVisible.hiDpi || firstVisible.displayBacking ? physical : scaled && firstVisible.overlay ? display : undefined)
         : undefined;
@@ -1614,7 +2038,7 @@ export class GLPlaneGraph {
       // A visible mixed master already grades the lit game at its relay.
       // Backdrops and additive effects outside that master composite directly.
       const grade = worldEffects(this.quality);
-      const gradeVisible = grade && !planes.some(plane => plane.gameRelay);
+      const gradeVisible = grade && !hasGameRelay;
       const protect = protectPresentation(this.quality);
       const needsFinalGuard = protect && (this.quality.sharpening > 0 || this.quality.atmosphere || !display);
       this.hudGuard = undefined;
@@ -1635,11 +2059,11 @@ export class GLPlaneGraph {
         this.gpu.post(next, base, image, PostPass.Coverage, Number(screen));
         if (coverage) this.release(coverage);
         if (coverageSingle) {
-          if (coverageSingleOwned) this.release(coverageSingle);
+          if (coverageSingleOwned) { flushOpaque(); this.release(coverageSingle); }
           coverageSingle = undefined;
           coverageSingleOwned = false;
         }
-        if (takeOwnership) this.release(image);
+        if (takeOwnership) { flushOpaque(); this.release(image); }
         coverage = next;
       };
       let worldRevision: string | undefined = '';
@@ -1656,24 +2080,51 @@ export class GLPlaneGraph {
       let worldPrefix = false, encounteredOverlay = false;
       const foreground: GPUSprite[] = [];
       const lightSurfaces: GPUSurface[] = [];
-      const composite = (image: GPUSurface, mode: number, upscaleWorld = false) => {
+      const flushOpaque = () => {
+        if (!pendingOpaque.length) return;
+        this.gpu.blendOpaqueBatch!(output, pendingOpaque);
+        pendingOpaque.length = 0;
+        for (let i = 0; i < pendingOpaqueTemps.length; i++) this.release(pendingOpaqueTemps[i]);
+        pendingOpaqueTemps.length = 0;
+      };
+      const composite = (image: GPUSurface, mode: number, upscaleWorld = false, alpha = 1, takeOwnership = false) => {
         if (!grade && !protect && !image.smooth && this.gpu.blendOpaque) {
-          this.gpu.blendOpaque(output, image, mode);
+          if (this.gpu.blendOpaqueBatch) {
+            pendingOpaque.push({ image, x: 0, y: 0, width: output.width, height: output.height, alpha, blend: mode });
+            if (takeOwnership) pendingOpaqueTemps.push(image);
+          } else {
+            this.gpu.blendOpaque(output, image, mode);
+            if (takeOwnership) this.release(image);
+          }
           return;
         }
         const source = upscaleWorld || image.smooth ? this.upscale(image, output.width, output.height) : image;
         if (this.gpu.blendOpaque && source.width === output.width && source.height === output.height) {
-          this.gpu.blendOpaque(output, source, mode);
-          if (source !== image) this.release(source);
+          if (this.gpu.blendOpaqueBatch) {
+            pendingOpaque.push({ image: source, x: 0, y: 0, width: output.width, height: output.height, alpha, blend: mode });
+            if (source !== image) {
+              pendingOpaqueTemps.push(source);
+              if (takeOwnership) this.release(image);
+            } else if (takeOwnership) {
+              pendingOpaqueTemps.push(image);
+            }
+          } else {
+            this.gpu.blendOpaque(output, source, mode);
+            if (source !== image) this.release(source);
+            if (takeOwnership) this.release(image);
+          }
           return;
         }
+        flushOpaque();
         const next = this.takeFor(output.width, output.height);
-        this.gpu.blend(next, source, output, mode);
+        this.gpu.blend(next, source, output, mode, alpha);
         if (source !== image) this.release(source);
+        if (takeOwnership) this.release(image);
         this.release(output); output = next;
       };
       const finishWorld = () => {
         if (worldPrefix) {
+          flushOpaque();
           const enhanced = this.worldPass(output, worldLight, plateVersion('prefix'), undefined, false, lightRevision);
           if (enhanced !== output) this.release(output);
           output = enhanced;
@@ -1693,8 +2144,7 @@ export class GLPlaneGraph {
         this.release(premultiplied);
         const enhanced = this.worldPass(straight, worldLight, plateVersion('foreground'), undefined, false, lightRevision);
         if (enhanced !== straight) this.release(straight);
-        composite(enhanced, 0, true);
-        this.release(enhanced);
+        composite(enhanced, 0, true, 1, true);
         foreground.length = 0;
         worldRevision = '';
         for (const light of lightSurfaces) this.release(light);
@@ -1705,6 +2155,7 @@ export class GLPlaneGraph {
         const desired = displaySize ?? (black ? worldSize : undefined);
         if (desired && (output.width !== desired.width || output.height !== desired.height)) {
           if (plane.overlay) finishWorld();
+          flushOpaque();
           if (black) {
             this.release(output);
             output = this.takeFor(desired.width, desired.height);
@@ -1716,43 +2167,60 @@ export class GLPlaneGraph {
           }
         }
       };
-      for (const plane of sortedPlanes) {
+      for (let pi = 0; pi < sortedPlanes.length; pi++) {
+        const plane = sortedPlanes[pi];
         if (plane.empty || (plane.alpha !== undefined && plane.alpha <= 0) || plane.target?.startsWith('*')) continue;
         const mode = plane.blend ?? 0;
         const displaySize = plane.hiDpi || plane.displayBacking ? physical : scaled && plane.overlay ? display : undefined;
         const targetSize = displaySize ?? (black ? worldSize : output);
-        if (direct && plane.operations.every(op => op.type === 'sprites')) {
-          const hasSprites = plane.operations.some(op => op.type === 'sprites' && op.sprites.length > 0);
-          if (plane.operations.length > 0 && !hasSprites) continue;
-          const planeBacking = backing(plane.id);
-          if (!plane.target && !plane.hiDpi && !plane.filters?.length && !plane.transform && !plane.color &&
-              (plane.alpha ?? 1) === 1 && mode <= 1 && !this.cache.has(plane.id) &&
-              targetSize.width === planeBacking.width && targetSize.height === planeBacking.height) {
-            ensureOutputSize(plane);
-            if (this.directSprites(plane, output, planeBacking, planeSize(plane.id), black)) {
-              if (hasSprites) black = false;
-              continue;
+        if (direct) {
+          let allSprites = true;
+          let hasSprites = false;
+          for (let oi = 0; oi < plane.operations.length; oi++) {
+            const op = plane.operations[oi];
+            if (op.type !== 'sprites') { allSprites = false; break; }
+            if (op.sprites.length > 0) hasSprites = true;
+          }
+          if (allSprites) {
+            if (plane.operations.length > 0 && !hasSprites) continue;
+            const planeBacking = backing(plane.id);
+            if (!plane.target && !plane.hiDpi && !plane.filters?.length && !plane.transform && !plane.color &&
+                (plane.alpha ?? 1) === 1 && mode <= 1 && !this.cache.has(plane.id) &&
+                targetSize.width === planeBacking.width && targetSize.height === planeBacking.height) {
+              ensureOutputSize(plane);
+              const logicalSize = planeSize(plane.id);
+              const canQueueOpaque = !!this.gpu.blendOpaqueBatch
+                && output.width === logicalSize.width && output.height === logicalSize.height;
+              if (!canQueueOpaque) flushOpaque();
+              if (this.directSprites(plane, output, planeBacking, logicalSize, black, canQueueOpaque ? pendingOpaque : undefined)) {
+                if (hasSprites) black = false;
+                continue;
+              }
             }
           }
         }
         const light = plane.lighting && mode === 4;
         const needCoverage = protect && (needsFinalGuard || targetSize.width < physical.width || targetSize.height < physical.height);
-        // Fast path for the root visible master plane on High/Custom (no coverage mask needed):
-        // composite its world relay + HUD directly onto the opaque black output surface instead of
-        // allocating a full-display intermediate FBO and copying 2M+ pixels a second time.
+        // Fast path for the root visible master plane on Original/High/Custom (no coverage mask needed):
+        // composite its world relay + lighting + additive + HUD directly onto the opaque black output surface
+        // instead of allocating a full-display intermediate FBO and copying 2M+ pixels a second time.
         const canDirectRoot = black && !needCoverage && !light && (direct || plane.overlay) && !plane.target && !plane.transform
           && !plane.filters?.length && !plane.color && (plane.alpha === undefined || plane.alpha === 1) && mode <= 1
           && !!this.gpu.blendOpaque && !this.cache.has(plane.id) && !done.has(plane.id)
           && !foreground.length && !worldPrefix
           && plane.operations.length > 0
-          && plane.operations.every(op => op.type === 'sprites' ? op.sprites.every(s => s.blend <= 1) : (op.blend ?? 0) <= 1);
+          && opsAllBlend0124(plane.operations);
         if (canDirectRoot) {
           const { width: pw, height: ph } = backing(plane.id), size = planeSize(plane.id);
           if (pw === targetSize.width && ph === targetSize.height) {
             ensureOutputSize(plane);
+            flushOpaque();
             const sx = pw / size.width, sy = ph / size.height;
-            const rendered = this.renderOperations(pw, ph, plane.operations, renderPlane, filterIcon,
-              false, planeSize, sx, sy, plane.hiDpi, undefined, output);
+            const rendered = this.renderOperations(
+              pw, ph, plane.operations, renderPlane, filterIcon,
+              false, planeSize, sx, sy, plane.hiDpi, undefined, output, false, false,
+              size.width, size.height, inlineCandidate, active,
+            );
             if (rendered.surface) {
               black = false;
               encounteredOverlay = true;
@@ -1767,11 +2235,11 @@ export class GLPlaneGraph {
           (plane.alpha === undefined || plane.alpha === 1) &&
           plane.operations[0]?.type === 'relay' && plane.operations[0].enhance;
         const canSplitHud = mixed && !done.has(plane.id) && !plane.target && plane.operations.length > 1
-          && plane.operations.slice(1).every(op =>
-            op.type === 'sprites' ? op.sprites.every(s => s.blend <= 1) : (op.blend ?? 0) <= 1);
+          && opsAllBlendAtMost1(plane.operations.slice(1));
         let raw: GPUSurface | null;
         let hudSurface: GPUSurface | null | undefined;
         let hudOwned = false;
+        let compositeAlpha = 1;
         if (canSplitHud) {
           const { width: pw, height: ph } = backing(plane.id), size = planeSize(plane.id);
           const sx = pw / size.width, sy = ph / size.height;
@@ -1797,11 +2265,20 @@ export class GLPlaneGraph {
             ensureOutputSize(plane);
             black = false;
             if (world.surface) {
-              this.gpu.blendOpaque(output, world.surface, 0);
-              if (world.owned) this.release(world.surface);
+              if (this.gpu.blendOpaqueBatch) {
+                pendingOpaque.push({ image: world.surface, x: 0, y: 0, width: output.width, height: output.height, alpha: 1, blend: 0 });
+                if (world.owned) pendingOpaqueTemps.push(world.surface);
+              } else {
+                this.gpu.blendOpaque(output, world.surface, 0);
+                if (world.owned) this.release(world.surface);
+              }
             }
             if (hud.surface) {
-              this.gpu.blendOpaque(output, hud.surface, 0);
+              if (this.gpu.blendOpaqueBatch) {
+                pendingOpaque.push({ image: hud.surface, x: 0, y: 0, width: output.width, height: output.height, alpha: 1, blend: 0 });
+              } else {
+                this.gpu.blendOpaque(output, hud.surface, 0);
+              }
               updateCoverage(hud.surface, true, hud.owned);
             }
             encounteredOverlay = true;
@@ -1848,8 +2325,14 @@ export class GLPlaneGraph {
             black = false;
           }
         } else {
-          raw = renderPlane(plane.id);
+          const canDeferPlaneAlpha = plane.alpha !== undefined && plane.alpha !== 1
+            && !plane.transform && !needCoverage && !light && !gradeVisible
+            && !this.cache.has(plane.id) && !done.has(plane.id)
+            && !relayRefCount.get(plane.id) && !nonInlineable.has(plane.id)
+            && (!!this.gpu.blendOpaqueBatch || !this.gpu.blendOpaque);
+          raw = renderPlane(plane.id, canDeferPlaneAlpha);
           if (!raw) continue;
+          if (canDeferPlaneAlpha) compositeAlpha = plane.alpha!;
           ensureOutputSize(plane);
           black = false;
         }
@@ -1876,8 +2359,8 @@ export class GLPlaneGraph {
         // the same attenuation to both, preserving translucent sprite edges.
         if (encounteredOverlay && gradeVisible && (plane.world && mode <= 1 || light && foreground.length)) {
           appendWorld(plane);
-          foreground.push({ image, x: 0, y: 0, width: this.width, height: this.height, blend: mode, alpha: 1 });
-          if (light) composite(image, mode);
+          foreground.push({ image, x: 0, y: 0, width: this.width, height: this.height, blend: mode, alpha: compositeAlpha });
+          if (light) composite(image, mode, false, compositeAlpha);
           if (image !== raw) lightSurfaces.push(image);
           continue;
         }
@@ -1885,10 +2368,10 @@ export class GLPlaneGraph {
         if (plane.overlay) encounteredOverlay = true;
         if ((this.quality.gi2d || this.quality.volumetric) && !encounteredOverlay) appendWorld(plane);
         if (gradeVisible && plane.world && !encounteredOverlay) worldPrefix = true;
-        composite(image, mode, plane.world && !light);
-        if (image !== raw) this.release(image);
+        composite(image, mode, plane.world && !light, compositeAlpha, image !== raw);
       }
       finishWorld();
+      flushOpaque();
       const covSource = coverage ?? coverageSingle;
       if (covSource) {
         this.hudGuard = this.takeFor(output.width, output.height);
@@ -1903,11 +2386,34 @@ export class GLPlaneGraph {
         this.release(image);
       }
       for (const image of done.values()) if (image) this.release(image);
-      this.trim(display ? physical.width * physical.height * 4 : 0, done.size);
+      const doneSize = done.size;
+      this.prevRevisions.clear();
+      for (let i = 0; i < planes.length; i++) {
+        const p = planes[i];
+        if (p.revision !== undefined) this.prevRevisions.set(p.id, p.revision);
+      }
+      byId.clear();
+      done.clear();
+      active.clear();
+      relayRefCount.clear();
+      nonInlineable.clear();
+      backingCache.clear();
+      sortedPlanes.length = 0;
+      this.trim(display ? physical.width * physical.height * 4 : 0, doneSize);
       return output;
     } catch (error) {
+      pendingOpaque.length = 0;
+      pendingOpaqueTemps.length = 0;
+      const doneSize = done.size;
+      byId.clear();
+      done.clear();
+      active.clear();
+      relayRefCount.clear();
+      nonInlineable.clear();
+      backingCache.clear();
+      sortedPlanes.length = 0;
       this.reset();
-      this.trim(display ? physical.width * physical.height * 4 : 0, done.size);
+      this.trim(display ? physical.width * physical.height * 4 : 0, doneSize);
       throw error;
     }
   }

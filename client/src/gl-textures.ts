@@ -737,23 +737,47 @@ export class GLTextures {
     return { image: surface, uv: [x / size, y / size, (x + edge) / size, (y + edge) / size] };
   }
 
+  /** Cache colors applied to a completed render target (or atlas sub-region), after its alpha and transform. */
+  tintRegion(region: GLTextureRegion, width: number, height: number, matrices: readonly (readonly number[])[]): GPUSurface {
+    if (!matrices.length) return region.image;
+    const isFull = region.uv[0] === 0 && region.uv[1] === 0 && region.uv[2] === 1 && region.uv[3] === 1
+      && region.image.width === width && region.image.height === height;
+    const key = isFull
+      ? cacheKey(['target-colors', this.id(region.image), matrices])
+      : cacheKey(['target-colors', this.id(region.image), region.uv, width, height, matrices]);
+    let surface = this.get(key);
+    if (surface) return surface;
+    let input = region.image;
+    let bounds: [number, number, number, number] = isFull ? [0, 0, 1, 1] : region.uv;
+    try {
+      for (let i = 0; i < matrices.length; i++) {
+        const output = this.gpu.create(width, height);
+        try {
+          if (i + 1 < matrices.length && this.gpu.colorPair) {
+            this.gpu.colorPair(
+              output,
+              input,
+              { values: matrices[i], space: 0, preserveTransparent: true },
+              { values: matrices[i + 1], space: 0, preserveTransparent: i + 1 < matrices.length - 1 },
+              bounds,
+            );
+            i++;
+          } else {
+            this.gpu.color(output, input, matrices[i], bounds, i < matrices.length - 1);
+          }
+        } catch (error) { this.gpu.destroy(output); throw error; }
+        if (input !== region.image) this.gpu.destroy(input);
+        input = output;
+        bounds = [0, 0, 1, 1];
+      }
+    } catch (error) { if (input !== region.image) this.gpu.destroy(input); throw error; }
+    surface = input; this.put(key, surface); return surface;
+  }
+
   /** Cache colors applied to a completed render target, after its alpha and transform. */
   tintSurface(source: GPUSurface, matrices: readonly (readonly number[])[]): GPUSurface {
     if (!matrices.length) return source;
-    const key = cacheKey(['target-colors', this.id(source), matrices]);
-    let surface = this.get(key);
-    if (surface) return surface;
-    let input = source;
-    try {
-      for (let i = 0; i < matrices.length; i++) {
-        const output = this.gpu.create(source.width, source.height);
-        try { this.gpu.color(output, input, matrices[i], [0,0,1,1], i < matrices.length - 1); }
-        catch (error) { this.gpu.destroy(output); throw error; }
-        if (input !== source) this.gpu.destroy(input);
-        input = output;
-      }
-    } catch (error) { if (input !== source) this.gpu.destroy(input); throw error; }
-    surface = input; this.put(key, surface); return surface;
+    return this.tintRegion({ image: source, uv: [0, 0, 1, 1] }, source.width, source.height, matrices);
   }
 
   frame(image: HTMLImageElement | HTMLCanvasElement, raw: GLRawPixels | null | undefined,

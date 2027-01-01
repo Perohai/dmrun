@@ -2,7 +2,8 @@ import { BLOOM_COVERAGE_WGSL } from './wgpu-local-filters.js';
 // WGSL render and compute shaders for WebGPUCompositor.
 // Offscreen textures store row 0 at the bottom (+Y up, matching BYOND & WebGL).
 
-export const SPRITE_WGSL = /* wgsl */ `
+export function buildSpriteWGSL(slots = 16): string {
+  return /* wgsl */ `
 struct Instance {
   corners: array<f32,12>,
   uv: vec4f,
@@ -17,7 +18,7 @@ struct VertexOut {
 @group(0) @binding(0) var<storage,read> instances: array<Instance>;
 @group(0) @binding(1) var<storage,read> records: array<Record>;
 @group(0) @binding(2) var spriteSamp: sampler;
-${Array.from({length:8}, (_,i) => `@group(0) @binding(${3+i}) var tex${i}: texture_2d<f32>;`).join('\n')}
+${Array.from({length:slots}, (_,i) => `@group(0) @binding(${3+i}) var tex${i}: texture_2d<f32>;`).join('\n')}
 
 @vertex
 fn vs_main(@builtin(vertex_index) vertex: u32, @builtin(instance_index) idx: u32) -> VertexOut {
@@ -43,7 +44,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4f {
   let flags = u32(in.params.y);
   var c: vec4f;
   switch (flags >> 2u) {
-    ${Array.from({length:8}, (_,i) => `case ${i}u: { c = textureSampleLevel(tex${i}, spriteSamp, in.uv, 0.0); }`).join('\n')}
+    ${Array.from({length:slots}, (_,i) => `case ${i}u: { c = textureSampleLevel(tex${i}, spriteSamp, in.uv, 0.0); }`).join('\n')}
     default: { discard; }
   }
   let premul = (flags & 2u) != 0u;
@@ -63,6 +64,9 @@ fn fs_main(in: VertexOut) -> @location(0) vec4f {
   return vec4<f32>(c.rgb * a, a);
 }
 `;
+}
+
+export const SPRITE_WGSL = buildSpriteWGSL(16);
 
 export const POST_BINDINGS_WGSL = /* wgsl */ `
 struct FilterParams {
@@ -80,6 +84,12 @@ struct FilterParams {
   // f0 = [p0, p1, p2, p3], f1 = [p4, p5, p6, p7]
   f0: vec4<f32>,
   f1: vec4<f32>,
+  // Optional 2nd color filter stage (16 vec4 = 256B = FILTER_UNIFORM_STRIDE)
+  n0: vec4<f32>,
+  n1: vec4<f32>,
+  n2: vec4<f32>,
+  n3: vec4<f32>,
+  no: vec4<f32>,
 }
 
 @group(0) @binding(0) var srcTex: texture_2d<f32>;
@@ -282,19 +292,30 @@ fn fs_post(in: VsOut) -> @location(0) vec4<f32> {
       let stepUV = 1.0 / vec2<f32>(textureDimensions(srcTex));
       var sum = vec4f(0.0);
       if (op == 24) {
-        var weight = 0.0;
-        let wall = wallAt(in.uv);
-        for (var y=-1; y<=1; y++) {
-          for (var x=-1; x<=1; x++) {
-            let q = in.uv + vec2f(f32(x),f32(y))*stepUV*2.0;
-            if (mode != 0 && (wallAt(q) != wall || wallAt(vec2f(q.x,in.uv.y)) != wall || wallAt(vec2f(in.uv.x,q.y)) != wall)) { continue; }
-            let c = sampleStraight(srcTex,q,u.i0.z);
-            let w = f32((2-abs(x))*(2-abs(y)));
-            sum += vec4f(srgbToLinear(c.rgb)*c.a,c.a)*w;
-            weight += w;
-          }
+        // Wall-aware 5-tap cardinal smoothing kernel (+-2px) in fast gamma-2.0 space:
+        // early-outs uniform/dark pixels and avoids diagonal wall checks and 30 pow() calls/px
+        // while keeping exact wall boundaries (matching WebGL2 PostPass.Lighting).
+        let dims = vec2i(textureDimensions(srcTex));
+        let hi = dims - vec2i(1);
+        let base = vec2i(floor(in.uv * vec2f(dims)));
+        let c0 = straightTexel(textureLoad(srcTex, clamp(base, vec2i(0), hi), 0), u.i0.z);
+        let l = straightTexel(textureLoad(srcTex, clamp(base + vec2i(-2, 0), vec2i(0), hi), 0), u.i0.z);
+        let r = straightTexel(textureLoad(srcTex, clamp(base + vec2i(2, 0), vec2i(0), hi), 0), u.i0.z);
+        let d = straightTexel(textureLoad(srcTex, clamp(base + vec2i(0, -2), vec2i(0), hi), 0), u.i0.z);
+        let up = straightTexel(textureLoad(srcTex, clamp(base + vec2i(0, 2), vec2i(0), hi), 0), u.i0.z);
+        if (all(c0 == l) && all(c0 == r) && all(c0 == d) && all(c0 == up)) {
+          return c0;
         }
-        return vec4f(linearToSrgb(sum.rgb/max(sum.a,0.00001)),sum.a/weight);
+        let checkWall = mode != 0;
+        let wall = select(0.0, wallAt(in.uv), checkWall);
+        let step2 = stepUV * 2.0;
+        sum = vec4f(c0.rgb * c0.rgb * c0.a, c0.a) * 4.0;
+        var weight = 4.0;
+        if (!checkWall || wallAt(vec2f(in.uv.x - step2.x, in.uv.y)) == wall) { sum += vec4f(l.rgb * l.rgb * l.a, l.a); weight += 1.0; }
+        if (!checkWall || wallAt(vec2f(in.uv.x + step2.x, in.uv.y)) == wall) { sum += vec4f(r.rgb * r.rgb * r.a, r.a); weight += 1.0; }
+        if (!checkWall || wallAt(vec2f(in.uv.x, in.uv.y - step2.y)) == wall) { sum += vec4f(d.rgb * d.rgb * d.a, d.a); weight += 1.0; }
+        if (!checkWall || wallAt(vec2f(in.uv.x, in.uv.y + step2.y)) == wall) { sum += vec4f(up.rgb * up.rgb * up.a, up.a); weight += 1.0; }
+        return vec4f(sqrt(sum.rgb / max(sum.a, 0.00001)), sum.a / weight);
       }
       for (var i=0; i<4; i++) {
         let q = in.uv + (vec2f(f32(i & 1),f32(i >> 1))-0.5)*stepUV;
@@ -329,7 +350,7 @@ fn fs_post(in: VsOut) -> @location(0) vec4<f32> {
     let coverage = clamp((p - edge) * u.f0.xy, vec2<f32>(-0.5), vec2<f32>(0.5));
     return sampleStraight(srcTex, (edge + coverage) / dims, u.i0.z);
   }
-  return unpremul(textureSample(srcTex, samp, in.uv), u.i0.z != 0);
+  return unpremul(textureSampleLevel(srcTex, samp, in.uv, 0.0), u.i0.z != 0);
 }
 
 // Analytic 1D polar shadow map lookup (2048x2 RGBA8 = 4096 bins in dstTex):
@@ -385,6 +406,21 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
       let cvec = vec4<f32>(rgbToSpace(s.rgb, space), s.a);
       let res = mat * cvec + u.mo;
       out = vec4<f32>(clamp(spaceToRgb(res.rgb, space), vec3<f32>(0.0), vec3<f32>(1.0)), clamp(res.a, 0.0, 1.0));
+    }
+    if (mode != 0) {
+      if (out.a < (0.5 / 255.0) && u.i1.z == 0) {
+        out = vec4<f32>(0.0);
+      }
+      let mid = floor(out * 255.0 + 0.5) / 255.0;
+      let mat2 = mat4x4<f32>(u.n0, u.n1, u.n2, u.n3);
+      let space2 = u.i1.w;
+      if (space2 == 0) {
+        out = clamp(mat2 * mid + u.no, vec4<f32>(0.0), vec4<f32>(1.0));
+      } else {
+        let cvec2 = vec4<f32>(rgbToSpace(mid.rgb, space2), mid.a);
+        let res2 = mat2 * cvec2 + u.no;
+        out = vec4<f32>(clamp(spaceToRgb(res2.rgb, space2), vec3<f32>(0.0), vec3<f32>(1.0)), clamp(res2.a, 0.0, 1.0));
+      }
     }
   } else if (op == 1) {
     let s = unpremul(textureSampleLevel(srcTex, samp, in.uv, 0.0), srcPremul);

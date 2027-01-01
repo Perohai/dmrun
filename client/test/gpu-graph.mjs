@@ -2687,3 +2687,384 @@ test('UltraWorld invalidates GI cadence cache and skips stale Reproject on dynam
 
   ultra.dispose();
 });
+
+test('GLPlaneGraph single-consumer * plane inlining handles Case A, Case B, pure-relay wrappers, and preserves exclusions', () => {
+  const gpu = backend();
+  const spriteCalls = [];
+  gpu.sprites = (t, sp, clear = true) => {
+    t.premultiplied = true;
+    spriteCalls.push({ target: t, clear, count: sp.length, xs: sp.map(s => s.x), blends: sp.map(s => s.blend) });
+  };
+  gpu.color = t => { t.premultiplied = false; };
+  gpu.mask = t => { t.premultiplied = false; };
+  gpu.blendOpaque = () => {};
+  gpu.blendOpaqueBatch = (t, list) => {
+    spriteCalls.push({ target: t, clear: false, count: list.length, batch: true, blends: list.map(s => s.blend) });
+  };
+
+  const graph = new GLPlaneGraph(gpu, 64, 64);
+  const img = surface(16, 16);
+  const sp = (x, blend = 0) => ({ image: img, x, y: 0, width: 16, height: 16, alpha: 1, blend });
+  const tint = [0.8,0,0,0, 0,0.8,0,0, 0,0,0.8,0, 0,0,0,1, 0,0,0,0];
+
+  // 1) Case A (associative blend<=1) + pure-relay wrapper + exclusion of cached static, multi-consumer, filtered, filter-referenced.
+  const makeScene = (rev) => [
+    // Cached static plane (revision stays 1): must cache on frame 1 and NOT inline on frame 2.
+    { id: 1, target: '*static', revision: 1, operations: [{ type: 'sprites', sprites: [sp(1), sp(2)] }] },
+    // Dirty dynamic plane (revision bumps on frame 2): must inline into consumer on frame 2!
+    { id: 2, target: '*dynamic', revision: rev, operations: [{ type: 'sprites', sprites: [sp(10), sp(11)] }] },
+    // Lightweight pure-relay wrapper over dirty plane 3 -> both inline!
+    { id: 3, target: '*nested', revision: rev, operations: [{ type: 'sprites', sprites: [sp(20)] }] },
+    { id: 4, target: '*wrap', revision: rev, operations: [{ type: 'relay', source: 3, blend: 0 }] },
+    // Multi-consumer plane (relayed twice): must NOT inline!
+    { id: 5, target: '*shared', operations: [{ type: 'sprites', sprites: [sp(30)] }] },
+    // Filtered plane: must NOT inline!
+    { id: 6, target: '*filtered', operations: [{ type: 'sprites', sprites: [sp(40)] }], filters: [{ type: 'color', matrix: tint }] },
+    // Filter-referenced plane (mask source): must NOT inline!
+    { id: 7, target: '*mask_src', operations: [{ type: 'sprites', sprites: [sp(50)] }] },
+    // Consumer * plane with mask filter referencing plane 7 (prevents consumer itself from inlining)
+    { id: 10, target: '*consumer', revision: rev, filters: [{ type: 'mask', source: 7, inverse: true }], operations: [
+      { type: 'relay', source: 1, blend: 0 },
+      { type: 'relay', source: 2, blend: 0 },
+      { type: 'relay', source: 4, blend: 0 },
+      { type: 'relay', source: 5, blend: 0 },
+      { type: 'relay', source: 6, blend: 0 },
+    ] },
+    // Second consumer of *shared + consumer of *consumer
+    { id: 20, operations: [{ type: 'relay', source: 10, blend: 0 }, { type: 'relay', source: 5, blend: 0 }] },
+  ];
+
+  // Frame 1 (warmup populates static cache for id=1).
+  assert.ok(graph.tryRender(makeScene(1)).ok);
+  assert.ok(graph.cache.has(1), 'static plane cached on frame 1');
+  spriteCalls.length = 0;
+
+  // Frame 2 (dynamic revisions bump; static plane 1 stays cached at rev=1).
+  assert.ok(graph.tryRender(makeScene(2)).ok);
+  // Expect sprite passes ONLY for: *shared (30), *filtered (40), *mask_src (50), *consumer (inlined 2+4+3 plus quads for 1,5,6), and root 20.
+  const consumerCall = spriteCalls.find(c => c.xs?.includes(10) && c.xs?.includes(20));
+  assert.ok(consumerCall, 'dirty *dynamic (10,11) and pure-relay *wrap->*nested (20) inlined into *consumer');
+  assert.ok(!consumerCall.xs.includes(1), 'cached static plane 1 reused as single cached quad, not re-drawn inline');
+  assert.ok(!consumerCall.xs.includes(30), 'multi-consumer plane 5 not inlined');
+  assert.ok(!consumerCall.xs.includes(40), 'filtered plane 6 not inlined');
+  assert.equal(spriteCalls.filter(c => c.xs?.includes(50)).length, 1, 'filter-referenced plane 7 rendered separately');
+
+  // 2) Case B: first live op on fresh transparent * plane with relay.blend <= 2 inlines producer even when producer has blend === 4.
+  spriteCalls.length = 0;
+  const caseB = [
+    { id: 100, target: '*lit_inner', operations: [{ type: 'sprites', sprites: [sp(7, 0), sp(8, 4)] }] },
+    { id: 101, target: '*outer_star', filters: [{ type: 'color', matrix: tint }], operations: [
+      { type: 'relay', source: 100, blend: 2 },
+      { type: 'sprites', sprites: [sp(9, 0)] },
+    ] },
+    { id: 102, operations: [{ type: 'relay', source: 101, blend: 0 }] },
+  ];
+  assert.ok(graph.tryRender(caseB).ok);
+  const outerStarCall = spriteCalls.find(c => c.xs?.includes(7) && c.xs?.includes(8) && c.xs?.includes(9));
+  assert.ok(outerStarCall, 'Case B inlined producer with blend=4 into fresh transparent * plane as first live op (relay.blend=2)');
+  assert.deepEqual(outerStarCall.xs, [7, 8, 9], 'exact Z-order preserved');
+  assert.deepEqual(outerStarCall.blends, [0, 4, 0], 'exact blend modes preserved');
+  graph.dispose();
+});
+
+test('GLPlaneGraph batches visible blendOpaque planes, relaxes canDirectRoot for blend=2/4, and culls empty groups unless filterCanMaterialize', () => {
+  const gpu = backend();
+  const batches = [];
+  const directDraws = [];
+  const effects = [];
+  const colorCalls = [];
+  const blurCalls = [];
+  gpu.sprites = (t, list, clear = true) => {
+    t.premultiplied = true;
+    directDraws.push({ target: t, clear, count: list.length, blends: list.map(s => s.blend), alphas: list.map(s => s.alpha) });
+  };
+  gpu.blendOpaque = () => assert.fail('must use blendOpaqueBatch when available');
+  gpu.blendOpaqueBatch = (t, list) => {
+    batches.push({ target: t, count: list.length, blends: list.map(s => s.blend), alphas: list.map(s => s.alpha) });
+  };
+  gpu.effect = (t, _s, filter) => { t.premultiplied = false; effects.push(filter.type); };
+  gpu.color = (t, _s, m) => { t.premultiplied = false; colorCalls.push(m); };
+  gpu.blur = t => { t.premultiplied = false; blurCalls.push(true); };
+
+  const graph = new GLPlaneGraph(gpu, 64, 64);
+  const img = surface(16, 16);
+  const sp = (blend = 0) => ({ image: img, x: 0, y: 0, width: 16, height: 16, alpha: 1, blend });
+
+  // 1) Relaxed canDirectRoot handles blend=2 and blend=4 directly onto fresh opaque black output,
+  //    and consecutive visible planes (including unreferenced plane.alpha !== 1) batch into 1 blendOpaqueBatch!
+  const res1 = graph.tryRender([
+    { id: 1, operations: [{ type: 'sprites', sprites: [sp(0), sp(4), sp(2)] }] }, // directRoot on black!
+    { id: 2, target: 'hudA', operations: [{ type: 'sprites', sprites: [sp(0)] }] }, // visible cached/target -> blendOpaqueBatch
+    { id: 3, target: 'hudB', blend: 2, operations: [{ type: 'sprites', sprites: [sp(0)] }] }, // batched with hudA
+    { id: 4, alpha: 0.5, operations: [{ type: 'sprites', sprites: [sp(0)] }] }, // alpha folded into blendOpaqueBatch (zero ALPHA_MATRIX!)
+  ]);
+  assert.ok(res1.ok);
+  assert.ok(directDraws.some(d => d.target === res1.value && d.clear === false && d.blends.join(',') === '0,4,2'),
+    'canDirectRoot composites blend 0, 4, 2 directly onto fresh black output');
+  assert.equal(batches.length, 1, 'consecutive visible planes batch into 1 blendOpaqueBatch RenderPass');
+  assert.equal(batches[0].count, 3);
+  assert.deepEqual(batches[0].blends, [0, 2, 0]);
+  assert.deepEqual(batches[0].alphas, [1, 1, 0.5]);
+  assert.equal(colorCalls.length, 0, 'unreferenced visible plane.alpha=0.5 folded without ALPHA_MATRIX color pass');
+
+  // 2) Empty groups (operations: []) are culled unless filterCanMaterialize (rays or offset color).
+  directDraws.length = 0;
+  batches.length = 0;
+  effects.length = 0;
+  colorCalls.length = 0;
+  blurCalls.length = 0;
+  const offsetColor = [1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1, 0,0,0,0.5];
+  const raysFilter = { type: 'rays', x: 0, y: 0, size: 16, color: [1, 1, 0, 1], offset: 0, density: 10, threshold: 0.5, factor: 0, flags: 3 };
+  const res2 = graph.tryRender([
+    { id: 10, target: 'host', operations: [
+      { type: 'group', x: 0, y: 0, width: 32, height: 32, operations: [] },
+      { type: 'group', x: 0, y: 0, width: 32, height: 32, operations: [], filters: [{ type: 'blur', size: 2 }] },
+      { type: 'group', x: 0, y: 0, width: 32, height: 32, operations: [], filters: [raysFilter] },
+      { type: 'group', x: 0, y: 0, width: 32, height: 32, operations: [], filters: [{ type: 'color', matrix: offsetColor, space: 0 }] },
+    ] },
+  ]);
+  assert.ok(res2.ok);
+  assert.equal(blurCalls.length, 0, 'empty group with non-materializing blur filter is culled completely');
+  assert.deepEqual(effects, ['rays'], 'empty group with rays filter materializes');
+  assert.equal(colorCalls.length, 1, 'empty group with non-zero alpha offset color filter materializes');
+  const hostDraw = directDraws.find(d => d.count === 2);
+  assert.ok(hostDraw, 'only the 2 materializing groups emit sprites into host plane');
+  graph.dispose();
+});
+
+test('GLPlaneGraph fuses 2-stage color filters & multi-matrix relays via colorPair and skips redundant unpremultiply', () => {
+  const gpu = backend();
+  const colorCalls = [];
+  const colorPairCalls = [];
+  let unpremCalls = 0;
+  gpu.color = (t, _s, values, _b, preserve, space) => {
+    t.premultiplied = false;
+    colorCalls.push({ values, preserve, space });
+  };
+  gpu.colorPair = (t, _s, first, second) => {
+    t.premultiplied = false;
+    colorPairCalls.push({ first, second });
+  };
+  gpu.unpremultiply = () => { unpremCalls++; };
+
+  const graph = new GLPlaneGraph(gpu, 32, 32);
+  const img = surface(16, 16);
+  const sp = [{ type: 'sprites', sprites: [{ image: img, x: 0, y: 0, width: 16, height: 16, alpha: 1, blend: 0 }] }];
+  const cutoff1 = [1.5,0,0,0, 0,1.5,0,0, 0,0,1.5,0, 0,0,0,1, -0.25,-0.25,-0.25,0];
+  const cutoff2 = [1.2,0,0,0, 0,1.2,0,0, 0,0,1.2,0, 0,0,0,1, 0.1,0.1,0.1,0];
+  const hsv = [1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1, 0.25,0,0,0];
+
+  // 1) plane.color + non-composable color filter -> 1 colorPair call.
+  // 2) HSV + RGB color filters -> 1 colorPair call.
+  // 3) Multi-matrix non-composable relay -> 1 colorPair call.
+  // 4) layer filter + plane.transform -> 0 unpremultiply calls!
+  const res = graph.tryRender([
+    { id: 1, target: '*src', operations: sp },
+    { id: 2, target: '*plane_plus_filter', color: cutoff1, filters: [{ type: 'color', matrix: cutoff2, space: 0 }], operations: sp },
+    { id: 3, target: '*hsv_pair', filters: [{ type: 'color', matrix: hsv, space: 1 }, { type: 'color', matrix: cutoff2, space: 0 }], operations: sp },
+    { id: 4, target: '*layer_xf', transform: [1, 0, 2, 0, 1, 0], filters: [{ type: 'layer', source: 1, x: 0, y: 0, underlay: false, blend: 0 }], operations: sp },
+    { id: 5, operations: [
+      { type: 'relay', source: 1, blend: 0, colors: [cutoff1, cutoff2] },
+      { type: 'relay', source: 2, blend: 0 },
+      { type: 'relay', source: 3, blend: 0 },
+      { type: 'relay', source: 4, blend: 0 },
+    ] },
+  ]);
+  assert.ok(res.ok);
+  assert.equal(colorCalls.length, 0, 'all 3 non-composable color pairs fuse without falling back to separate color() passes');
+  assert.equal(colorPairCalls.length, 3, 'plane.color+filter, HSV+RGB filter, and 2-matrix relay each invoke colorPair once');
+  assert.equal(colorPairCalls[0].first.preserveTransparent, true);
+  assert.equal(colorPairCalls[0].second.preserveTransparent, false);
+  assert.equal(colorPairCalls[2].first.space, 1);
+  assert.equal(colorPairCalls[2].second.space, 0);
+  assert.equal(unpremCalls, 0, 'layer filter and plane.transform skip redundant fullscreen unpremultiply');
+  graph.dispose();
+});
+
+test('WebGPUCompositor batches 16 texture slots, keeps clipRecord isolated from persistent matrices, and batches ComputePasses', () => {
+  globalThis.GPUBufferUsage ??= { STORAGE: 0x80, COPY_DST: 0x08 };
+  const drawCalls = [];
+  const pass = {
+    setPipeline() {}, setBindGroup() {}, setScissorRect() {},
+    draw(v, inst) { drawCalls.push({ v, inst }); }, end() {},
+  };
+  const writeEvents = [];
+  const comp = Object.assign(Object.create(WebGPUCompositor.prototype), {
+    device: {
+      createCommandEncoder: () => ({ beginRenderPass: () => pass, finish: () => ({}) }),
+      createBindGroup: () => ({}),
+      createBuffer: ({ size }) => ({ size, destroy() {} }),
+      queue: {
+        writeBuffer(_b, offset, _d, _do, size) { writeEvents.push({ offset, floats: size }); },
+        submit() {},
+      },
+    },
+    spriteSlots: 16,
+    spriteGroups: [{}, {}],
+    slots: [],
+    vertexBuffer: { size: 16384 * 80, destroy() {} },
+    vertexStaging: new Float32Array(16384 * 20),
+    vertexBytes: 0,
+    recordBuffer: { size: 8192 * 40 * 4, destroy() {} },
+    records: new Float32Array(8192 * 40),
+    recordFloats: 0,
+    persistentRecordFloats: 0,
+    clipRecordFloats: 4096 * 20,
+    uploadedRecordFloats: 0,
+    matrixIds: new Map(),
+    uniformBuffer: { size: 1024 * 256 },
+    uniformStaging: new Float32Array(1024 * 64),
+    uniformOffset: 0,
+    spritePipelines: new Map([[0, {}]]),
+    spriteBgl: {},
+    nearestSampler: {},
+    linearSampler: {},
+    dummyView: {},
+    encoderSurfaces: new Set(),
+    pendingDestroy: [],
+    regionLighting: false,
+    writes: new WeakMap(),
+    nextContentRevision: 0,
+    scissor: [0, 0, 0, 0],
+    timestampWrites: () => undefined,
+  });
+
+  // 16 distinct textures draw in ONE single instanced draw call!
+  const target = { tex: { id: 't' }, view: { id: 'vt' }, width: 256, height: 256, premultiplied: true };
+  const m1 = Array(20).fill(0.25), m2 = Array(20).fill(0.75);
+  const orientedClip = [0, 0, 32, 32, 0, 0, 32, 0, 0, 32];
+  const sprites = Array.from({ length: 16 }, (_, i) => ({
+    image: { tex: { id: i }, view: { id: 'v' + i }, width: 16, height: 16, premultiplied: false },
+    x: i * 16, y: 0, width: 16, height: 16, alpha: 1, blend: 0,
+    matrix: i === 0 ? m1 : i === 2 ? m2 : undefined,
+    clip: i === 1 ? orientedClip : undefined,
+  }));
+  // Draw 16 sprites with NO clip first -> 1 draw call for all 16 distinct textures!
+  comp.sprites(target, sprites.map(s => ({ ...s, clip: undefined })), true);
+  assert.equal(drawCalls.length, 1, '16 distinct textures batch into 1 WebGPU draw call');
+  assert.equal(drawCalls[0].inst, 16);
+
+  // Now verify clipRecord does NOT demote subsequent persistent matrixRecord!
+  comp.matrixIds.clear();
+  comp.persistentRecordFloats = 0;
+  comp.uploadedRecordFloats = 0;
+  comp.clipRecordFloats = 4096 * 20;
+  comp.recordFloats = 0;
+  const idx1 = comp.matrixRecord(m1);
+  const clipIdx = comp.clipRecord(orientedClip, 1, 1);
+  const idx2 = comp.matrixRecord(m2);
+  assert.equal(idx1, 0);
+  assert.equal(clipIdx, 4096, 'clipRecord allocates in dedicated upper clip tail');
+  assert.equal(idx2, 1, 'matrixRecord after clipRecord stays persistent at index 1');
+  assert.equal(comp.matrixIds.get(m2), 1, 'm2 retained in persistent matrixIds');
+
+  // Verify blur() and shadow() batch consecutive dispatches inside computeSequence.
+  let sequences = 0;
+  const dispatches = [];
+  const floats = new Float32Array(64);
+  const batchCtx = {
+    paramFloats: floats,
+    paramInts: new Int32Array(floats.buffer),
+    efficientPostFX: true,
+    computeSequence(fn) { sequences++; fn(); },
+    dispatchCompute(entry) { dispatches.push(entry); },
+  };
+  WebGPUCompositor.prototype.blur.call(batchCtx, surface(64, 64), surface(64, 64), surface(64, 64), 6);
+  assert.equal(sequences, 1, 'general blur wraps H+V dispatches in one computeSequence');
+  assert.deepEqual(dispatches, ['blur_rgba_h', 'blur_rgba_v']);
+});
+
+test('GLCompositor isolates oriented clips in rotating tail without re-uploading persistent matrices, caches GL state, and pairs blur taps', t => {
+  const recordUploads = [];
+  let useProgramCalls = 0;
+  let bindFboCalls = 0;
+  const samplerBinds = [];
+  const gl = new Proxy({
+    TEXTURE0: 100, MAX_TEXTURE_IMAGE_UNITS: 200, ARRAY_BUFFER: 300, TRIANGLE_STRIP: 303,
+    FRAMEBUFFER_COMPLETE: 36053,
+    getParameter: key => key === 200 ? 32 : 'Test adapter',
+    getExtension: () => null, isContextLost: () => false,
+    checkFramebufferStatus: () => 36053,
+    createTexture: () => ({ id: Math.random() }),
+    createFramebuffer: () => ({ id: Math.random() }),
+    createProgram: () => ({ id: Math.random() }),
+    useProgram: () => { useProgramCalls++; },
+    bindFramebuffer: () => { bindFboCalls++; },
+    bindSampler: (unit, sampler) => { if (unit === 0) samplerBinds.push(sampler); },
+    texSubImage2D: (_target, _level, xoff, yoff, width, height) => {
+      recordUploads.push({ xoff, yoff, width, height });
+    },
+  }, { get: (obj, key) => obj[key] ?? (() => ({})) });
+  const old = globalThis.document;
+  globalThis.document = { createElement: () => ({ getContext: () => gl }) };
+  t.after(() => { if (old) globalThis.document = old; else delete globalThis.document; });
+  const gpu = new GLCompositor();
+  const src = gpu.create(64, 64), dst = gpu.create(64, 64), scratch = gpu.create(64, 64);
+  const m1 = Array(20).fill(0.5);
+  const clip10 = [0, 0, 32, 32, 0, 0, 32, 0, 0, 32];
+
+  // Frame 1: upload persistent matrix m1 + 1 oriented clip.
+  gpu.beginFrame(false);
+  gpu.sprites(dst, [
+    { image: src, x: 0, y: 0, width: 16, height: 16, alpha: 1, blend: 0, matrix: m1 },
+    { image: src, x: 16, y: 0, width: 16, height: 16, alpha: 1, blend: 0, clip: clip10 },
+  ]);
+  gpu.endFrame();
+
+  // Frame 2 & Frame 3: same persistent m1 + active oriented clip -> MUST upload ONLY the 1 clip row (yoff >= 128), NEVER row 0!
+  recordUploads.length = 0;
+  gpu.beginFrame(false);
+  gpu.sprites(dst, [
+    { image: src, x: 0, y: 0, width: 16, height: 16, alpha: 1, blend: 0, matrix: m1 },
+    { image: src, x: 16, y: 0, width: 16, height: 16, alpha: 1, blend: 0, clip: clip10 },
+  ]);
+  gpu.endFrame();
+  assert.equal(recordUploads.length, 1, 'only clip band uploads when persistent matrix m1 is unchanged');
+  assert.ok(recordUploads[0].yoff >= 128, `clip uploaded to rotating tail row >=128, got yoff=${recordUploads[0].yoff}`);
+  const bandFrame2 = recordUploads[0].yoff;
+
+  recordUploads.length = 0;
+  gpu.beginFrame(false);
+  gpu.sprites(dst, [
+    { image: src, x: 0, y: 0, width: 16, height: 16, alpha: 1, blend: 0, matrix: m1 },
+    { image: src, x: 16, y: 0, width: 16, height: 16, alpha: 1, blend: 0, clip: clip10 },
+  ]);
+  gpu.endFrame();
+  assert.equal(recordUploads.length, 1);
+  assert.notEqual(recordUploads[0].yoff, bandFrame2, 'consecutive frames rotate across disjoint clip bands');
+
+  // Verify GL state caching: two consecutive color() calls to same target reuse program & FBO with 0 redundant binds.
+  gpu.color(dst, src, m1);
+  useProgramCalls = 0;
+  bindFboCalls = 0;
+  gpu.color(dst, src, m1);
+  assert.equal(useProgramCalls, 0, 'cached GL program skips duplicate useProgram inside color/draw');
+  assert.equal(bindFboCalls, 0, 'cached GL FBO skips duplicate bindFramebuffer');
+
+  // Verify paired linear-tap blur binds linearSampler on unit 0 and unbinds cleanly.
+  samplerBinds.length = 0;
+  src.premultiplied = true;
+  gpu.blur(dst, scratch, src, 4);
+  assert.equal(samplerBinds.length, 2);
+  assert.ok(samplerBinds[0] !== null && samplerBinds[1] === null, 'blur binds linearSampler for paired taps and unbinds');
+
+  // Verify GLTextures.tintRegion crops atlas UV directly and fuses 2 matrices via colorPair!
+  const pairCalls = [];
+  const fakeGpu = {
+    create: (w, h) => surface(w, h),
+    destroy() {},
+    colorPair: (t, s, first, second, bounds) => { pairCalls.push({ w: t.width, h: t.height, s, first, second, bounds }); },
+    color() { assert.fail('2-matrix tintRegion must use colorPair when available'); },
+  };
+  const textures = new GLTextures(fakeGpu);
+  textures.beginFrame();
+  const atlas = surface(2048, 2048);
+  const uv = [0, 0, 32 / 2048, 32 / 2048];
+  const tinted = textures.tintRegion({ image: atlas, uv }, 32, 32, [m1, m1]);
+  assert.deepEqual([tinted.width, tinted.height], [32, 32]);
+  assert.equal(pairCalls.length, 1);
+  assert.deepEqual(pairCalls[0].bounds, uv, 'tintRegion passes atlas UV directly to colorPair without slate() copy');
+  textures.endFrame();
+  textures.dispose();
+  gpu.dispose();
+});

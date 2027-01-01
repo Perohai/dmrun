@@ -56,8 +56,8 @@ import { canvasGpuInfo, WebGPUUnavailable, type GpuInfo, type WebGPUStatus } fro
 import type {
   GPUBackend, GPUFallback, GPUFogSpec, GPUPlane, GPUPlaneFilter, GPUPlaneOperation, GPUSprite, GPUSurface, SurfaceClip,
 } from './gpu-types.js';
-import { colorMatrixHasOffset, compileGPUFilters, filterCanMaterialize, finiteVector, GLPlaneGraph, gpuBlendFallback } from './gl-graph.js';
-import { GLTextures, type CpuBakedFilter, type TexturePinToken } from './gl-textures.js';
+import { colorMatrixHasOffset, compileGPUFilters, composeColorMatricesIfSafe, filterCanMaterialize, finiteVector, GLPlaneGraph, gpuBlendFallback, isDataPlaneTarget } from './gl-graph.js';
+import { GLTextures, type CpuBakedFilter, type GLTextureRegion, type TexturePinToken } from './gl-textures.js';
 import { SoundPlayer } from './sound.js';
 import { CameraFollow, FrameClock, FramePacer, MapFeedback, PerformanceMeter, reducedMotion, wireBytes } from './game-feel.js';
 import {
@@ -217,6 +217,14 @@ interface CachedPlaneSprites {
   camY: number;
   snapCamX: number;
   snapCamY: number;
+  originTileX: number;
+  originTileY: number;
+  eyeId: number | undefined;
+  eyeMount: number | undefined;
+  hasSteps: boolean;
+  hasMaptexts: boolean;
+  boundAnimCount: number;
+  staticWorldIds: Set<number> | null;
   scaleX: number;
   scaleY: number;
   assets: number;
@@ -504,6 +512,7 @@ class Game extends InGameShellController {
   private structuralAnimationEnd = -Infinity;
   private bindings: AnimationBinding[] = [];
   private boundAnimOps = new Set<DrawOp>();
+  private boundAnimPlanes = new Map<number, number>();
   private particlePlanes = new Set<number>();
   private dirtyPlanes = new Set<number>();
   private animationRevisions = new Map<number, number>();
@@ -718,7 +727,7 @@ class Game extends InGameShellController {
   private readonly gpuGameColorInputsScratch = new Set<string>();
   private readonly gpuInactiveGameInputsScratch = new Set<string>();
   private readonly gpuMastersWithGameRelayScratch = new Set<number>();
-  private readonly gpuSpriteImagesScratch = new Map<string, GPUSurface | null>();
+  private readonly gpuSpriteImagesScratch = new Map<string, { region: GLTextureRegion; width: number; height: number } | null>();
   private readonly gpuSynthOffsetsScratch = new Map<string, [number, number]>();
   private readonly gpuCheckedBatchesScratch = new Set<GPUPlaneOperation>();
   private readonly gpuDeferredMasksScratch = new Set<number>();
@@ -1356,6 +1365,7 @@ class Game extends InGameShellController {
     this.pendingMouseOpsSentinel = null;
     this.bindings = [];
     this.boundAnimOps.clear();
+    this.boundAnimPlanes.clear();
     this.particlePlanes.clear();
     this.pickGroups.clear();
     this.planeHitModes.clear();
@@ -2562,6 +2572,7 @@ class Game extends InGameShellController {
     this.structuralAnimationEnd = -Infinity;
     this.bindings.length = 0;
     this.boundAnimOps.clear();
+    this.boundAnimPlanes.clear();
     this.particlePlanes.clear();
     this.animationRevisions.clear();
     const atoms = this.departingAtoms.length ? [...this.departingAtoms, ...m.atoms] : m.atoms;
@@ -2646,7 +2657,11 @@ class Game extends InGameShellController {
         this.bindings.push({ end, update: wt => binding.update(wt, secondaryPlanes) });
       } else if (binding) {
         this.bindings.push(binding);
-        for (let k = start; k < target.length; k++) this.boundAnimOps.add(target[k]);
+        for (let k = start; k < target.length; k++) {
+          const bop = target[k];
+          this.boundAnimOps.add(bop);
+          this.boundAnimPlanes.set(bop.plane, (this.boundAnimPlanes.get(bop.plane) ?? 0) + 1);
+        }
       } else this.structuralAnimationEnd = Math.max(this.structuralAnimationEnd, end);
     };
     const revision = assetRevision();
@@ -5908,7 +5923,7 @@ class Game extends InGameShellController {
       plane.hiDpi = quality.hidpiMaptext && textSurfaces.has(`plane:${id}`) && !plane.world && !overscanPlanes.has(id);
       const node = nodes.get(`plane:${id}`);
       if (!node) continue;
-      const dataPlane = !!plane.lighting || /mask|light|emissive|shadow|ambient|specular/i.test(plane.target ?? '');
+      const dataPlane = !!plane.lighting || isDataPlaneTarget(plane.target);
       const usesPhysical = !!plane.hiDpi || !!plane.displayBacking;
       const usesMotion = !usesPhysical && physicalMotion && !adaptiveFast && !dataPlane && !reconstruct
         && (quality.resolutionScale === 'auto-integer' || quality.resolutionScale === '100%')
@@ -6189,8 +6204,36 @@ class Game extends InGameShellController {
           sw = source.width; sh = source.height;
           const ic = icon(op.icon);
           pivotW = ic?.meta.w ?? sw; pivotH = ic?.meta.h ?? sh;
-          const matrices = RESOLVE_COLOR_MATRICES(op.colors);
-          region = { image: textures.tintSurface(source, matrices), uv: [0, 0, 1, 1] };
+          const rawMatrices = RESOLVE_COLOR_MATRICES(op.colors);
+          let matrices: readonly (readonly number[])[] = rawMatrices;
+          if (rawMatrices.length > 1) {
+            const collapsed: (readonly number[])[] = [];
+            for (let mi = 0; mi < rawMatrices.length; mi++) {
+              let cur = rawMatrices[mi];
+              while (mi + 1 < rawMatrices.length) {
+                const merged = composeColorMatricesIfSafe(cur, rawMatrices[mi + 1]);
+                if (!merged) break;
+                cur = merged;
+                mi++;
+              }
+              collapsed.push(cur);
+            }
+            matrices = collapsed;
+          }
+          if (matrices.length === 0) {
+            region = source.region;
+          } else if (matrices.length === 1) {
+            if (op.colors.some(Array.isArray) && !walking && !this.atlasPrefetch.hasPending()) {
+              const targetOp = spriteTargets.get(op.source);
+              const targetIc = targetOp ? icon(targetOp.icon) : null;
+              if (targetIc) requestRawPixels(targetIc.img);
+            }
+            region = source.region;
+            spriteMatrix = matrices[0] as Matrix;
+            spriteMatrixFinite = finiteVector(spriteMatrix);
+          } else {
+            region = { image: textures.tintRegion(source.region, sw, sh, matrices), uv: [0, 0, 1, 1] };
+          }
         } else {
           const leaf = this.leafIcon(op, true);
           if (!leaf) return;
@@ -6952,7 +6995,7 @@ class Game extends InGameShellController {
         };
       };
 
-      const spriteSource = (name: string): GPUSurface | null => {
+      const spriteSource = (name: string): { region: GLTextureRegion; width: number; height: number } | null => {
         if (spriteImages.has(name)) return spriteImages.get(name)!;
         const op = spriteTargets.get(name);
         if (!op) return null;
@@ -6976,6 +7019,7 @@ class Game extends InGameShellController {
                 height: gh,
                 target: `*${name}`,
                 operations: ops,
+                empty: ops.length === 0,
                 revision: revisions.get(`sprite:${name}`),
               });
             } else {
@@ -6994,6 +7038,7 @@ class Game extends InGameShellController {
                 target: `*${name}`,
                 operations: synthOps,
                 filters,
+                empty: synthOps.length === 0 && !filters?.some(filterCanMaterialize),
                 revision: revisions.get(`sprite:${name}`),
               });
             }
@@ -7006,8 +7051,11 @@ class Game extends InGameShellController {
         const { w: sw, h: sh, cols } = ic.meta, frame = this.cachedOpFrame(op, state, animNow, now);
         const region = textures.frame(ic.img, rawPixels.get(ic.img), (frame % cols) * sw, Math.floor(frame / cols) * sh, sw, sh, op.colors, op.icon);
         if (!region) return null;
-        const result = textures.slate(region, sw, sh, op.alpha, op.transform);
-        spriteImages.set(name, result); return result;
+        const resolved = !op.transform && op.alpha === 1
+          ? { region, width: sw, height: sh }
+          : { region: { image: textures.slate(region, sw, sh, op.alpha, op.transform), uv: [0, 0, 1, 1] as [number, number, number, number] }, width: sw, height: sh };
+        spriteImages.set(name, resolved);
+        return resolved;
       };
 
       gpu.beginFrame?.(this.devtools?.isTelemetryOpen);
@@ -7061,6 +7109,7 @@ class Game extends InGameShellController {
           }
           planes.set(maskId, {
             id: maskId, width: sw, height: sh, operations: ops, target: '*' + iconPath,
+            empty: ops.length === 0,
             revision: revisions.get(`icon:${iconPath}`),
           });
         }
@@ -7164,16 +7213,40 @@ class Game extends InGameShellController {
           let reusedPlane = false;
           const exactCamDelta = (rScaleX === 1 || rScaleX === 2 || rScaleX === 4 || rScaleX === 0.5 || rScaleX === 0.25)
             && (rScaleY === 1 || rScaleY === 2 || rScaleY === 4 || rScaleY === 0.5 || rScaleY === 0.25);
+          const planeBoundAnims = this.boundAnimPlanes.get(id) ?? 0;
           if (allowPlaneCache) {
             const cached = this.planeSpriteCache.get(id);
             const commonMatch = !!cached && cached.textures === textures
               && cached.opsLen === ops.length && cached.os === os
               && cached.assets === assets && cached.deferredRev === deferred && cached.rawRev === rawRev
               && (!this.particlePlanes.has(id) || cached.animationRev === planeAnimRev);
+            let glidesCompatible = cached ? cached.glideIdsVersion === this.glideIdsVersion : false;
+            if (cached && !glidesCompatible) {
+              glidesCompatible = true;
+              const staticIds = cached.staticWorldIds;
+              if (staticIds && hasGlides) {
+                for (const gid of this.glides.keys()) {
+                  if (staticIds.has(gid)) { glidesCompatible = false; break; }
+                }
+              }
+            }
             const geomMatch = commonMatch && (cached.cameraDependent
-              ? cached.scene === scene && cached.view === curView
+              ? (
+                  (cached.scene === scene && cached.view === curView)
+                  || (
+                    planeLayoutRev >= 0
+                    && cached.layoutRev === planeLayoutRev
+                    && cached.canvasW === w && cached.canvasH === h
+                    && !!cached.view === !!curView
+                    && cached.eyeId === vEyeId
+                    && cached.eyeMount === vEyeMount
+                    && !cached.hasSteps && !hasSteps
+                    && !cached.hasMaptexts
+                    && cached.boundAnimCount === 0 && planeBoundAnims === 0
+                  )
+                )
                 && (os || (cached.scaleX === rScaleX && cached.scaleY === rScaleY))
-                && cached.glideIdsVersion === this.glideIdsVersion
+                && glidesCompatible
               : cached.layoutRev === planeLayoutRev && cached.canvasW === w && cached.canvasH === h);
             if (geomMatch && textures.touchPinTokens(cached.pinTokens)) {
               if (cached.pendingRawImages && !walking && !this.atlasPrefetch.hasPending()) {
@@ -7182,10 +7255,13 @@ class Game extends InGameShellController {
               }
               const opsChanged = cached.ops !== ops;
               const animChanged = cached.animationRev !== planeAnimRev || opsChanged;
-              const dCamX = !os ? snapCamX - cached.snapCamX : 0;
-              const dCamY = !os ? snapCamY - cached.snapCamY : 0;
+              const dOriginX = (originTileX - cached.originTileX) * TILE;
+              const dOriginY = (originTileY - cached.originTileY) * TILE;
+              const originShifted = dOriginX !== 0 || dOriginY !== 0;
+              const dCamX = (!os ? snapCamX - cached.snapCamX : 0) + dOriginX;
+              const dCamY = (!os ? snapCamY - cached.snapCamY : 0) + dOriginY;
               const camShifted = dCamX !== 0 || dCamY !== 0;
-              const finiteCam = !camShifted || (Number.isFinite(snapCamX) && Number.isFinite(snapCamY));
+              const finiteCam = !camShifted || (Number.isFinite(snapCamX) && Number.isFinite(snapCamY) && Number.isFinite(dOriginX) && Number.isFinite(dOriginY));
               const { before, after, tail } = cached.maptextSlots;
               let ok = true;
               const segs = cached.segments;
@@ -7197,10 +7273,22 @@ class Game extends InGameShellController {
                     const list = seg.batch.sprites;
                     const baseXY = seg.baseXY;
                     if (baseXY) {
-                      for (let i = 0; i < list.length; i++) {
-                        const sp = list[i];
-                        sp.x = baseXY[i * 2] + snapCamX;
-                        sp.y = baseXY[i * 2 + 1] + snapCamY;
+                      if (originShifted) {
+                        for (let i = 0; i < list.length; i++) {
+                          const bx = baseXY[i * 2] + dOriginX;
+                          const by = baseXY[i * 2 + 1] + dOriginY;
+                          baseXY[i * 2] = bx;
+                          baseXY[i * 2 + 1] = by;
+                          const sp = list[i];
+                          sp.x = bx + snapCamX;
+                          sp.y = by + snapCamY;
+                        }
+                      } else {
+                        for (let i = 0; i < list.length; i++) {
+                          const sp = list[i];
+                          sp.x = baseXY[i * 2] + snapCamX;
+                          sp.y = baseXY[i * 2 + 1] + snapCamY;
+                        }
                       }
                     } else {
                       for (let i = 0; i < list.length; i++) {
@@ -7302,6 +7390,9 @@ class Game extends InGameShellController {
                 cached.camY = camY;
                 cached.snapCamX = snapCamX;
                 cached.snapCamY = snapCamY;
+                cached.originTileX = originTileX;
+                cached.originTileY = originTileY;
+                cached.glideIdsVersion = this.glideIdsVersion;
                 cached.animationRev = planeAnimRev;
                 this.planeSpriteCacheHits++;
                 reusedPlane = true;
@@ -7318,6 +7409,7 @@ class Game extends InGameShellController {
           if (allowPlaneCache) {
             const segments: PlaneCacheSegment[] = [];
             const pinTokenSet = new Set<TexturePinToken>();
+            let staticWorldIds: Set<number> | null = null;
             let pendingRawSet: Set<HTMLImageElement> | null = null;
             let currentStaticSeg: Extract<PlaneCacheSegment, { kind: 'static-batch' }> | null = null;
             let currentBaseXY: number[] | null = null;
@@ -7403,6 +7495,7 @@ class Game extends InGameShellController {
                       || (hasSteps && stepMap!.has(op.id)));
                     const isBoundAnim = this.boundAnimOps.has(op);
                     if (isAnimated || isGliding || isBoundAnim) {
+                      if (!isGliding && !op.abs) (staticWorldIds ??= new Set()).add(op.id);
                       currentStaticSeg.dynamicSlots.push({
                         opIndex, batchIdx, op, sprite, animated: isAnimated, gliding: isGliding, boundAnim: isBoundAnim,
                         image: old.image, state: old.state, cols: old.cols,
@@ -7415,6 +7508,7 @@ class Game extends InGameShellController {
                         else canSaveCache = false;
                       }
                     } else {
+                      if (!op.abs) (staticWorldIds ??= new Set()).add(op.id);
                       if (!Number.isFinite(sprite.alpha) || !old.matrixFinite || !old.transformFinite) {
                         currentStaticSeg.staticChecked = false;
                       }
@@ -7477,7 +7571,12 @@ class Game extends InGameShellController {
               this.planeSpriteCache.set(id, {
                 scene, view: curView, layoutRev: planeLayoutRev, ops, cameraDependent,
                 canvasW: w, canvasH: h, textures, opsLen: ops.length, os,
-                camX, camY, snapCamX, snapCamY, scaleX: rScaleX, scaleY: rScaleY,
+                camX, camY, snapCamX, snapCamY, originTileX, originTileY,
+                eyeId: vEyeId, eyeMount: vEyeMount, hasSteps,
+                hasMaptexts: before.size > 0 || after.size > 0 || tail.length > 0,
+                boundAnimCount: planeBoundAnims,
+                staticWorldIds,
+                scaleX: rScaleX, scaleY: rScaleY,
                 assets, deferredRev: deferred, rawRev,
                 glideIdsVersion: this.glideIdsVersion, animationRev: planeAnimRev,
                 segments, pinTokens: Array.from(pinTokenSet),

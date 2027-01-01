@@ -730,4 +730,57 @@ test('lazy mouseOps on SIDE_MAP avoids duplicate orderOps when unused and matche
   game.planeSpriteCache.clear();
   game.draw(t0 + 400);
   assert.equal(mtSlotsCalls, 1, 'cachedMaptextSlots reuses memoized slots even after planeSpriteCache rebuild');
+
+  // --- Cross-view_delta planeSpriteCache preservation & simple sprite-target inlining ---
+  let slateCalls = 0, tintCalls = 0;
+  const origSlate = game.gpuTextures.slate.bind(game.gpuTextures);
+  const origTint = game.gpuTextures.tintSurface.bind(game.gpuTextures);
+  const origTintRegion = game.gpuTextures.tintRegion.bind(game.gpuTextures);
+  game.gpuTextures.slate = (...args) => { slateCalls++; return origSlate(...args); };
+  game.gpuTextures.tintSurface = (...args) => { tintCalls++; return origTint(...args); };
+  game.gpuTextures.tintRegion = (...args) => { tintCalls++; return origTintRegion(...args); };
+
+  // Two planes: plane 0 (world static floor tiles) and plane 2 (dynamic mob + simple render_target sprite + tinted consumer).
+  ws.receive({
+    t: 'view', cx: 5, cy: 5, rx: 2, ry: 2, tl: 0.5, pipeline: true, wt: 100,
+    mobId: 99, eyeId: 99,
+    atoms: [
+      [1, 4, 5, 0, 'floorA', { i: sheetPath, s: 'floor', p: 0, l: 2, m: 0 }],
+      [2, 5, 5, 0, 'floorB', { i: sheetPath, s: 'floor', p: 0, l: 2, m: 0 }],
+      [3, 6, 5, 0, 'floorC', { i: sheetPath, s: 'floor', p: 0, l: 2, m: 0 }],
+      [40, 5, 5, 1, 'rt-src', { i: sheetPath, s: 'mob', p: 2, l: 4, rt: '*simple_target' }],
+      [41, 6, 5, 1, 'rt-use', { p: 2, l: 4, rs: '*simple_target', c: '#ff8040' }],
+      [99, 5, 5, 2, 'mob', { i: sheetPath, s: 'mob', p: 2, l: 4 }],
+    ],
+    screen: [],
+  });
+  game.planeSpriteCache.clear();
+  game.planeSpriteCacheBuilds = 0;
+  game.planeSpriteCacheHits = 0;
+  gpu.spriteCalls.length = 0;
+  game.draw(t0 + 500);
+  assert.equal(slateCalls, 0, 'simple unit-alpha untransformed render_target sprite skips textures.slate()');
+  assert.equal(tintCalls, 0, 'single-matrix tinted sprite target passes GPUSprite.matrix directly without tintSurface/tintRegion');
+  const tintedRelayDraw = gpu.spriteCalls.flatMap(c => c.sprites).find(s => s.matrix && s.matrix[0] === 1 && Math.abs(s.matrix[5] - 128 / 255) < 0.01);
+  assert.ok(tintedRelayDraw, 'consumer of simple render_target sprite receives color matrix directly on GPUSprite');
+  const floorCached = game.planeSpriteCache.get(0);
+  assert.ok(floorCached, 'world plane 0 cached in planeSpriteCache');
+  const floorA_x0 = floorCached.segments[0].batch.sprites[0].x;
+
+  // Send a 20 Hz view_delta that moves camera cx 5 -> 6 (shifting tile origin) while keeping plane 0's ops identical!
+  game.planeSpriteCacheBuilds = 0;
+  game.planeSpriteCacheHits = 0;
+  ws.receive({
+    t: 'view_delta', cx: 6, cy: 5, rx: 2, ry: 2, tl: 0.5, pipeline: true, wt: 101,
+    mobId: 99, eyeId: 99,
+    atom_order: [1, 2, 3, 40, 41, 99],
+    screen_order: [],
+    atoms: [[99, 6, 5, 2, 'mob', { i: sheetPath, s: 'mob', p: 2, l: 4 }]],
+    screen: [],
+  });
+  game.glides.clear();
+  game.cameraOffset = [0, 0];
+  game.draw(t0 + 550);
+  assert.equal(game.planeSpriteCacheHits >= 1, true, 'unchanged world plane 0 preserves planeSpriteCache across view_delta tick');
+  assert.equal(floorCached.segments[0].batch.sprites[0].x, floorA_x0 - 32, 'world plane 0 sprite X shifts by exact -32px tile delta');
 });

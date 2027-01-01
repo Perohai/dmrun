@@ -10,7 +10,7 @@ import { classifyGpuTier, type GpuInfo } from './gpu-info.js';
 import {
   blurKernel, gaussianRatio, postEncoding, PostPass, ultraEntry, IDENTITY_COLOR, hardwareAdapter,
   displacementRegion, type GPUTextureRegion, packSpriteInstance, sameSpriteClip, spriteScissor, type GPUBackend,
-  type GPUPlaneFilter, type GPUSprite, type GPUSurface,
+  type GPUColorStage, type GPUPlaneFilter, type GPUSprite, type GPUSurface,
 } from './gpu-types.js';
 
 /** A GPU surface records whether its RGB channels are premultiplied by alpha.
@@ -28,6 +28,10 @@ const GL_INSTANCE_BYTES = GL_INSTANCE_FLOATS * Float32Array.BYTES_PER_ELEMENT;
 const RECORD_FLOATS = 20;
 const RECORD_ROW_RECORDS = 64;
 const RECORD_TEX_WIDTH = RECORD_ROW_RECORDS * 5;
+const PERSISTENT_RECORD_LIMIT = 8192;
+const CLIP_BASE_ROW = PERSISTENT_RECORD_LIMIT / RECORD_ROW_RECORDS;
+const CLIP_BANDS = 3;
+const ZERO_WRITE: SurfaceWrite = { revision: 0, previous: 0 };
 
 type Uniform = WebGLUniformLocation | null;
 
@@ -80,11 +84,22 @@ export class GLCompositor implements GPUBackend {
   private recordCap = 256;
   private recordCount = 0;
   private recordUploadedRows = 0;
+  private clipBandRows = 4;
+  private clipBandIndex = 0;
+  private clipCount = 0;
+  private usedClipsThisFrame = false;
   private inFrame = false;
   private recordTexAllocated = false;
-  private clipResetCount = -1;
   private records = new Float32Array(256 * RECORD_FLOATS);
   private matrixIds = new Map<readonly number[], number>();
+  private curProgram: WebGLProgram | null = null;
+  private curCompositeKind = -1;
+  private curVao: WebGLVertexArrayObject | null = null;
+  private curFbo: WebGLFramebuffer | null | undefined = undefined;
+  private curVpW = -1;
+  private curVpH = -1;
+  private blendEnabled = false;
+  private comp0HasSecond = 0;
   private boundSpriteBase = -1;
   private readonly textureSlots: number;
   private readonly samplerUnits: WebGLUniformLocation | null;
@@ -171,7 +186,13 @@ export class GLCompositor implements GPUBackend {
 
 `;
     const programs = [
-      `      vec3 hueToRgb(float hNorm) {
+      `      uniform int u_hasSecond;
+      uniform mat4 u_matrix2;
+      uniform vec4 u_offset2;
+      uniform int u_space2;
+      uniform int u_preserveTransparent2;
+
+      vec3 hueToRgb(float hNorm) {
         float h = (hNorm - floor(hNorm)) * 6.0;
         return vec3(
           clamp(abs(h - 3.0) - 1.0, 0.0, 1.0),
@@ -241,6 +262,19 @@ export class GLCompositor implements GPUBackend {
             vec4 cv = vec4(rgbToSpace(s.rgb, space), s.a);
             vec4 res = matrix * cv + offset;
             result = vec4(clamp(spaceToRgb(res.rgb, space), 0.0, 1.0), clamp(res.a, 0.0, 1.0));
+          }
+          if (u_hasSecond != 0) {
+            if (result.a < (0.5 / 255.0) && preserveTransparent == 0) result = vec4(0.0);
+            vec4 mid = floor(result * 255.0 + 0.5) / 255.0;
+            if (u_space2 == 0) {
+              result = clamp(u_matrix2 * mid + u_offset2, 0.0, 1.0);
+            } else {
+              vec4 cv2 = vec4(rgbToSpace(mid.rgb, u_space2), mid.a);
+              vec4 res2 = u_matrix2 * cv2 + u_offset2;
+              result = vec4(clamp(spaceToRgb(res2.rgb, u_space2), 0.0, 1.0), clamp(res2.a, 0.0, 1.0));
+            }
+            if (result.a < (0.5 / 255.0) && u_preserveTransparent2 == 0) result = vec4(0.0);
+            return;
           }
         } else if (operation == 1) {
           vec4 s = unprem(texture(src, uv), srcPremultiplied);
@@ -766,6 +800,7 @@ export class GLCompositor implements GPUBackend {
 
     ];
     this.useComposite = kind => {
+      if (this.curCompositeKind === kind) return;
       let pass = this.programs.get(kind);
       if (!pass) {
         const fragment = compile(gl.FRAGMENT_SHADER, header + programs[kind]);
@@ -777,14 +812,21 @@ export class GLCompositor implements GPUBackend {
         gl.deleteShader(fragment);
         if (!gl.getProgramParameter(program, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(program) ?? 'Shader link failed');
         const uniforms: Record<string,Uniform> = {};
-        for (const name of ['src', 'dst', 'operation', 'mode', 'matrix', 'offset', 'maskBounds', 'sourceBounds', 'preserveTransparent', 'space', 'flags', 'isPlane', 'effectColor', 'filterParams0', 'filterParams1', 'radius', 'gaussianRatio', 'totalWeight', 'shadowOffset', 'srcPremultiplied', 'dstPremultiplied']) uniforms[name] = gl.getUniformLocation(program,name);
-        gl.useProgram(program);
+        const names = ['src', 'dst', 'operation', 'mode', 'matrix', 'offset', 'maskBounds', 'sourceBounds', 'preserveTransparent', 'space', 'flags', 'isPlane', 'effectColor', 'filterParams0', 'filterParams1', 'radius', 'gaussianRatio', 'totalWeight', 'shadowOffset', 'srcPremultiplied', 'dstPremultiplied'];
+        if (kind === 0) names.push('u_hasSecond', 'u_matrix2', 'u_offset2', 'u_space2', 'u_preserveTransparent2');
+        for (const name of names) uniforms[name] = gl.getUniformLocation(program,name);
+        this.bindProgram(program);
         gl.uniform1i(uniforms.src,0);
         gl.uniform1i(uniforms.dst,1);
+        if (kind === 0) {
+          gl.uniform1i(uniforms.u_hasSecond, 0);
+          this.comp0HasSecond = 0;
+        }
         this.programs.set(kind, pass = {program, uniforms});
       }
       this.uniforms = pass.uniforms;
-      gl.useProgram(pass.program);
+      this.bindProgram(pass.program);
+      this.curCompositeKind = kind;
     };
     this.useComposite(0);
     const program = this.programs.get(0)!.program;
@@ -1015,6 +1057,8 @@ export class GLCompositor implements GPUBackend {
     this.recordTexAllocated = true;
     gl.activeTexture(gl.TEXTURE0);
     gl.useProgram(spriteProgram);
+    this.curProgram = spriteProgram;
+    this.curCompositeKind = -1;
     gl.uniform1i(gl.getUniformLocation(spriteProgram, 'u_records'), this.textureSlots);
     this.samplerUnits = gl.getUniformLocation(spriteProgram, 'u_tex[0]');
     // Unused sampler elements must never alias an attachment left bound by a previous pass.
@@ -1026,6 +1070,46 @@ export class GLCompositor implements GPUBackend {
     gl.samplerParameteri(this.linearSampler, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
     gl.samplerParameteri(this.linearSampler, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
     gl.disable(gl.BLEND); gl.disable(gl.DITHER);
+    this.blendEnabled = false;
+    this.curVao = null;
+  }
+
+  private bindProgram(program: WebGLProgram): void {
+    if (this.curProgram !== program) {
+      this.gl.useProgram(program);
+      this.curProgram = program;
+      this.curCompositeKind = -1;
+    }
+  }
+
+  private bindVao(vao: WebGLVertexArrayObject | null): void {
+    if (this.curVao !== vao) {
+      this.gl.bindVertexArray(vao);
+      this.curVao = vao;
+    }
+  }
+
+  private bindFbo(fbo: WebGLFramebuffer | null): void {
+    if (this.curFbo !== fbo) {
+      this.gl.bindFramebuffer(this.gl.FRAMEBUFFER, fbo);
+      this.curFbo = fbo;
+    }
+  }
+
+  private setViewport(w: number, h: number): void {
+    if (this.curVpW !== w || this.curVpH !== h) {
+      this.gl.viewport(0, 0, w, h);
+      this.curVpW = w;
+      this.curVpH = h;
+    }
+  }
+
+  private setBlend(enabled: boolean): void {
+    if (this.blendEnabled !== enabled) {
+      if (enabled) this.gl.enable(this.gl.BLEND);
+      else this.gl.disable(this.gl.BLEND);
+      this.blendEnabled = enabled;
+    }
   }
 
   regionLighting = false;
@@ -1035,7 +1119,7 @@ export class GLCompositor implements GPUBackend {
   private regionBloomGlow?: GLSurface;
 
   surfaceWrite(surface: GPUSurface): SurfaceWrite {
-    return this.writes.get(surface) ?? { revision: 0, previous: 0 };
+    return this.writes.get(surface) ?? ZERO_WRITE;
   }
 
   surfaceBounds(surface: GPUSurface): SurfaceBounds | undefined {
@@ -1044,7 +1128,15 @@ export class GLCompositor implements GPUBackend {
 
   private markWritten(surface: GPUSurface, region?: SurfaceBounds): void {
     if (!this.regionLighting) return;
-    this.writes.set(surface, { revision: ++this.nextContentRevision, previous: this.surfaceWrite(surface).revision, region });
+    const rev = ++this.nextContentRevision;
+    const entry = this.writes.get(surface);
+    if (entry) {
+      entry.previous = entry.revision;
+      entry.revision = rev;
+      entry.region = region;
+    } else {
+      this.writes.set(surface, { revision: rev, previous: 0, region });
+    }
   }
 
   create(width: number, height: number, hdr = false): GLSurface {
@@ -1067,11 +1159,12 @@ export class GLCompositor implements GPUBackend {
     const gl = this.gl;
     const framebuffer = gl.createFramebuffer();
     if (!framebuffer) throw new Error('Cannot allocate framebuffer');
-    gl.bindFramebuffer(gl.FRAMEBUFFER, framebuffer);
+    this.bindFbo(framebuffer);
     gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, surface.texture, 0);
     if (!this.fboChecked) {
       if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) {
         gl.deleteFramebuffer(framebuffer);
+        this.curFbo = undefined;
         throw new Error('Incomplete framebuffer');
       }
       this.fboChecked = true;
@@ -1082,6 +1175,7 @@ export class GLCompositor implements GPUBackend {
 
   destroy(surface: GLSurface): void {
     if (surface.framebuffer) {
+      if (this.curFbo === surface.framebuffer) this.curFbo = undefined;
       this.gl.deleteFramebuffer(surface.framebuffer);
       surface.framebuffer = null;
     }
@@ -1090,43 +1184,35 @@ export class GLCompositor implements GPUBackend {
 
   clear(surface: GLSurface, rgba: [number, number, number, number] = [0, 0, 0, 0]): void {
     const gl = this.gl;
-    gl.bindFramebuffer(gl.FRAMEBUFFER, this.fbo(surface));
-    gl.clearColor(...rgba); gl.clear(gl.COLOR_BUFFER_BIT);
+    this.bindFbo(this.fbo(surface));
+    gl.clearColor(rgba[0], rgba[1], rgba[2], rgba[3]); gl.clear(gl.COLOR_BUFFER_BIT);
     surface.premultiplied = false;
     surface.opaque = rgba[3] >= 1;
     this.markWritten(surface);
-    surface.contentBounds = rgba.every(v => v === 0) ? [0, 0, 0, 0] : undefined;
+    surface.contentBounds = rgba[0] === 0 && rgba[1] === 0 && rgba[2] === 0 && rgba[3] === 0 ? [0, 0, 0, 0] : undefined;
   }
 
   beginFrame(timing: boolean): void {
     this.inFrame = true;
-    // Keep color-matrix rows persistent in recordTexture across frames (up to 64 rows = 320 KB)
-    // so dense scenes (e.g. Lavaland + Persistence Ship lighting_objects) do not wipe & re-upload
-    // every 1-2s.
-    const rotateRecordTexture = () => {
-      if (!this.recordRing?.length) return;
-      this.recordRingIndex = (this.recordRingIndex + 1) % this.recordRing.length;
-      const slot = this.recordRing[this.recordRingIndex];
-      this.recordTexture = slot.texture;
-      this.recordTexAllocated = slot.allocatedCap === this.recordCap;
-      this.recordUploadedRows = 0;
-    };
-    if (this.recordCount >= 4096) {
-      rotateRecordTexture();
+    // Keep persistent color-matrix rows resident in recordTexture across frames (up to 128 rows)
+    // and isolate per-frame oriented clips in a 3-band rotating tail so active particle clips
+    // never rotate recordTexture or force a full float-texture re-upload.
+    if (this.usedClipsThisFrame) {
+      this.clipBandIndex = (this.clipBandIndex + 1) % CLIP_BANDS;
+      this.clipCount = 0;
+      this.usedClipsThisFrame = false;
+    }
+    if (this.recordCount >= PERSISTENT_RECORD_LIMIT) {
+      if (this.recordRing?.length) {
+        this.recordRingIndex = (this.recordRingIndex + 1) % this.recordRing.length;
+        const slot = this.recordRing[this.recordRingIndex];
+        this.recordTexture = slot.texture;
+        this.recordTexAllocated = slot.allocatedCap === this.recordCap;
+      }
       this.recordCount = 0;
       this.recordUploadedRows = 0;
-      this.clipResetCount = -1;
+      this.clipCount = 0;
       this.matrixIds?.clear();
-    } else if (this.clipResetCount >= 0) {
-      const keep = this.clipResetCount;
-      rotateRecordTexture();
-      this.recordCount = keep;
-      this.clipResetCount = -1;
-      if (this.matrixIds) {
-        for (const [m, idx] of this.matrixIds) {
-          if (idx >= keep) this.matrixIds.delete(m);
-        }
-      }
     }
     if (!timing) return;
     const gl = this.gl;
@@ -1241,17 +1327,20 @@ export class GLCompositor implements GPUBackend {
     this.boundSpriteBase = baseInstance;
   }
 
+  private ensureRecordCap(neededRecords: number): void {
+    if (neededRecords <= this.recordCap) return;
+    let nextCap = this.recordCap;
+    while (nextCap < neededRecords) nextCap *= 2;
+    const grown = new Float32Array(nextCap * RECORD_FLOATS);
+    grown.set(this.records);
+    this.records = grown;
+    this.recordCap = nextCap;
+    this.recordTexAllocated = false;
+  }
+
   private allocRecord(): number {
     const index = this.recordCount++;
-    if (this.recordCount > this.recordCap) {
-      let nextCap = this.recordCap;
-      while (nextCap < this.recordCount) nextCap *= 2;
-      const grown = new Float32Array(nextCap * RECORD_FLOATS);
-      grown.set(this.records);
-      this.records = grown;
-      this.recordCap = nextCap;
-      this.recordTexAllocated = false;
-    }
+    this.ensureRecordCap(this.recordCount);
     return index;
   }
 
@@ -1267,13 +1356,15 @@ export class GLCompositor implements GPUBackend {
 
   private clipRecord(clip: NonNullable<GPUSprite['clip']>, sx: number, sy: number): number {
     if (clip.length !== 10) return -1;
-    if (this.inFrame && this.clipResetCount < 0) {
-      // Align clip tail to the next disjoint row so persistent matrix rows stay intact.
-      const nextRow = (this.recordCount + RECORD_ROW_RECORDS - 1) >> 6;
-      this.recordCount = nextRow * RECORD_ROW_RECORDS;
-      this.clipResetCount = this.recordCount;
+    const neededClips = this.clipCount + 1;
+    if (neededClips > this.clipBandRows * RECORD_ROW_RECORDS) {
+      while (this.clipBandRows * RECORD_ROW_RECORDS < neededClips) this.clipBandRows *= 2;
     }
-    const index = this.allocRecord();
+    const totalNeeded = (CLIP_BASE_ROW + CLIP_BANDS * this.clipBandRows) * RECORD_ROW_RECORDS;
+    this.ensureRecordCap(totalNeeded);
+    const bandBase = (CLIP_BASE_ROW + this.clipBandIndex * this.clipBandRows) * RECORD_ROW_RECORDS;
+    const index = bandBase + this.clipCount++;
+    this.usedClipsThisFrame = true;
     const offset = index * RECORD_FLOATS;
     const ux = clip[6] * sx, uy = clip[7] * sy, vx = clip[8] * sx, vy = clip[9] * sy;
     const det = ux * vy - uy * vx;
@@ -1335,8 +1426,8 @@ export class GLCompositor implements GPUBackend {
       gt.premultiplied = true;
       return;
     }
-    gl.useProgram(this.spriteProgram);
-    gl.bindVertexArray(this.spriteVao);
+    this.bindProgram(this.spriteProgram);
+    this.bindVao(this.spriteVao);
     gl.bindBuffer(gl.ARRAY_BUFFER, this.spriteBuffer);
     if (needed > this.spriteCap) {
       this.spriteCap = Math.max(needed, this.spriteCap * 2);
@@ -1352,20 +1443,25 @@ export class GLCompositor implements GPUBackend {
     if (!this.inFrame) {
       this.recordCount = 0;
       this.recordUploadedRows = 0;
-      this.clipResetCount = -1;
+      this.clipCount = 0;
+      this.usedClipsThisFrame = false;
       this.matrixIds.clear();
     }
     const recordStart = this.recordCount;
+    const clipStart = this.clipCount;
     let floatPos = 0;
     const invW2 = 2 / gt.width, invH2 = 2 / gt.height;
     const baseOffset = this.spriteOffset;
     this.spriteOffset += needed;
 
-    gl.bindFramebuffer(gl.FRAMEBUFFER, this.fbo(gt)); gl.viewport(0, 0, gt.width, gt.height);
+    this.bindFbo(this.fbo(gt)); this.setViewport(gt.width, gt.height);
     this.markWritten(gt, damage);
     const setClip = (clip?: GPUSprite['clip']) => {
-      const [x, y, w, h] = clip ? spriteScissor(clip, gt.width, gt.height, sx, sy, this.scissor)
-        : [0, 0, gt.width, gt.height];
+      let x = 0, y = 0, w = gt.width, h = gt.height;
+      if (clip) {
+        const sc = spriteScissor(clip, gt.width, gt.height, sx, sy, this.scissor);
+        x = sc[0]; y = sc[1]; w = sc[2]; h = sc[3];
+      }
       if (damage) {
         const left = Math.max(x, damage[0]), bottom = Math.max(y, damage[1]);
         const rw = Math.max(0, Math.min(x + w, damage[2]) - left);
@@ -1379,7 +1475,7 @@ export class GLCompositor implements GPUBackend {
     };
     setClip();
     if (clear) { gl.clearColor(0, 0, 0, 0); gl.clear(gl.COLOR_BUFFER_BIT); }
-    gl.enable(gl.BLEND); gl.blendEquation(gl.FUNC_ADD);
+    this.setBlend(true); gl.blendEquation(gl.FUNC_ADD);
     const targetW = gt.width, targetH = gt.height;
     const content: SurfaceBounds = [targetW, targetH, 0, 0];
     let trackBounds = clear;
@@ -1491,25 +1587,37 @@ export class GLCompositor implements GPUBackend {
     gl.bindTexture(gl.TEXTURE_2D, this.recordTexture);
     gl.bindSampler(this.textureSlots, null);
     const endRows = (this.recordCount + RECORD_ROW_RECORDS - 1) >> 6;
-    if (this.recordCount > 0 && (this.recordCount > recordStart || !this.recordTexAllocated || endRows > this.recordUploadedRows)) {
-      if (endRows > 0) {
-        if (!this.recordTexAllocated) {
-          gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, RECORD_TEX_WIDTH, this.recordCap / RECORD_ROW_RECORDS, 0, gl.RGBA, gl.FLOAT, null);
-          this.recordTexAllocated = true;
-          if (this.recordRing?.length) this.recordRing[this.recordRingIndex].allocatedCap = this.recordCap;
-          this.recordUploadedRows = 0;
-        }
-        const startRow = this.recordUploadedRows;
-        if (endRows > startRow) {
-          gl.texSubImage2D(
-            gl.TEXTURE_2D, 0, 0, startRow, RECORD_TEX_WIDTH, endRows - startRow,
-            gl.RGBA, gl.FLOAT, this.records, startRow * RECORD_ROW_RECORDS * RECORD_FLOATS,
-          );
-          this.recordUploadedRows = endRows;
-        }
-        // Advance to the next full row boundary so later sprites() calls in this
-        // frame write disjoint rows and never stall earlier draws on row 0.
-        if (this.inFrame) this.recordCount = endRows * RECORD_ROW_RECORDS;
+    const clipEndRows = (this.clipCount + RECORD_ROW_RECORDS - 1) >> 6;
+    const wasAllocated = this.recordTexAllocated;
+    if (!wasAllocated && (endRows > 0 || clipEndRows > 0)) {
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, RECORD_TEX_WIDTH, this.recordCap / RECORD_ROW_RECORDS, 0, gl.RGBA, gl.FLOAT, null);
+      this.recordTexAllocated = true;
+      if (this.recordRing?.length) this.recordRing[this.recordRingIndex].allocatedCap = this.recordCap;
+      this.recordUploadedRows = 0;
+    }
+    if (endRows > 0 && (this.recordCount > recordStart || !wasAllocated || endRows > this.recordUploadedRows)) {
+      const startRow = this.recordUploadedRows;
+      if (endRows > startRow) {
+        gl.texSubImage2D(
+          gl.TEXTURE_2D, 0, 0, startRow, RECORD_TEX_WIDTH, endRows - startRow,
+          gl.RGBA, gl.FLOAT, this.records, startRow * RECORD_ROW_RECORDS * RECORD_FLOATS,
+        );
+        this.recordUploadedRows = endRows;
+      }
+      // Advance to the next full row boundary so later sprites() calls in this
+      // frame write disjoint rows and never stall earlier draws on row 0.
+      if (this.inFrame) this.recordCount = endRows * RECORD_ROW_RECORDS;
+    }
+    if (clipEndRows > 0 && (this.clipCount > clipStart || !wasAllocated)) {
+      const bandStartRow = CLIP_BASE_ROW + this.clipBandIndex * this.clipBandRows;
+      const firstDirtyRel = wasAllocated ? (clipStart >> 6) : 0;
+      const rowCount = clipEndRows - firstDirtyRel;
+      if (rowCount > 0) {
+        const uploadRow = bandStartRow + firstDirtyRel;
+        gl.texSubImage2D(
+          gl.TEXTURE_2D, 0, 0, uploadRow, RECORD_TEX_WIDTH, rowCount,
+          gl.RGBA, gl.FLOAT, this.records, uploadRow * RECORD_ROW_RECORDS * RECORD_FLOATS,
+        );
       }
     }
     let dirtySamplers = 0;
@@ -1565,7 +1673,7 @@ export class GLCompositor implements GPUBackend {
     textures.length = 0;
     gl.blendEquation(gl.FUNC_ADD);
     gl.disable(gl.SCISSOR_TEST);
-    gl.disable(gl.BLEND);
+    this.setBlend(false);
     if (boundsSaturated) gt.contentBounds = [0, 0, targetW, targetH];
     else if (trackBounds) gt.contentBounds = finishSpriteBounds(content, targetW, targetH);
     if (clear) target.opaque = false;
@@ -1589,8 +1697,8 @@ export class GLCompositor implements GPUBackend {
     if (target.texture === source.texture || target.texture === destination.texture) throw new Error('Cannot sample the render target');
     const gl = this.gl;
     if (gl.isContextLost()) throw new Error('WebGL context lost');
-    gl.disable(gl.BLEND); this.useComposite(operation <= 3 || operation === 7 ? 0 : operation === 19 ? 2 : 1); gl.bindVertexArray(this.quadVao);
-    gl.bindFramebuffer(gl.FRAMEBUFFER, this.fbo(target)); gl.viewport(0, 0, target.width, target.height);
+    this.setBlend(false); this.useComposite(operation <= 3 || operation === 7 ? 0 : operation === 19 ? 2 : 1); this.bindVao(this.quadVao);
+    this.bindFbo(this.fbo(target)); this.setViewport(target.width, target.height);
     gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, source.texture);
     gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, destination.texture);
     gl.uniform1i(this.uniforms.operation, operation); gl.uniform1i(this.uniforms.mode, mode);
@@ -1616,6 +1724,10 @@ export class GLCompositor implements GPUBackend {
     if (values.length !== 20) throw new Error('Invalid color matrix');
     const gl = this.gl;
     this.useComposite(0);
+    if (this.comp0HasSecond !== 0) {
+      gl.uniform1i(this.uniforms.u_hasSecond, 0);
+      this.comp0HasSecond = 0;
+    }
     for (let i = 0; i < 16; i++) this.tmpMat4[i] = values[i];
     for (let i = 0; i < 4; i++) this.tmpVec4[i] = values[16 + i];
     gl.uniformMatrix4fv(this.uniforms.matrix, false, this.tmpMat4);
@@ -1623,6 +1735,37 @@ export class GLCompositor implements GPUBackend {
     gl.uniform4f(this.uniforms.sourceBounds, bounds[0], bounds[1], bounds[2] - bounds[0], bounds[3] - bounds[1]);
     gl.uniform1i(this.uniforms.preserveTransparent, preserveTransparent ? 1 : 0);
     this.draw(target as GLSurface, source as GLSurface, source as GLSurface, 0, 0, space, 0, 0, damage);
+  }
+
+  /** Fuse two consecutive color filter stages in composite program 0 with exact RGBA8 intermediate rounding. */
+  colorPair(
+    target: GPUSurface,
+    source: GPUSurface,
+    first: GPUColorStage,
+    second: GPUColorStage,
+    bounds: [number, number, number, number] = [0, 0, 1, 1],
+    damage?: SurfaceBounds,
+  ): void {
+    if (first.values.length !== 20 || second.values.length !== 20) throw new Error('Invalid color matrix');
+    const gl = this.gl;
+    this.useComposite(0);
+    if (this.comp0HasSecond !== 1) {
+      gl.uniform1i(this.uniforms.u_hasSecond, 1);
+      this.comp0HasSecond = 1;
+    }
+    for (let i = 0; i < 16; i++) this.tmpMat4[i] = first.values[i];
+    for (let i = 0; i < 4; i++) this.tmpVec4[i] = first.values[16 + i];
+    gl.uniformMatrix4fv(this.uniforms.matrix, false, this.tmpMat4);
+    gl.uniform4fv(this.uniforms.offset, this.tmpVec4);
+    gl.uniform4f(this.uniforms.sourceBounds, bounds[0], bounds[1], bounds[2] - bounds[0], bounds[3] - bounds[1]);
+    gl.uniform1i(this.uniforms.preserveTransparent, first.preserveTransparent ? 1 : 0);
+    for (let i = 0; i < 16; i++) this.tmpMat4[i] = second.values[i];
+    for (let i = 0; i < 4; i++) this.tmpVec4[i] = second.values[16 + i];
+    gl.uniformMatrix4fv(this.uniforms.u_matrix2, false, this.tmpMat4);
+    gl.uniform4fv(this.uniforms.u_offset2, this.tmpVec4);
+    gl.uniform1i(this.uniforms.u_space2, second.space ?? 0);
+    gl.uniform1i(this.uniforms.u_preserveTransparent2, second.preserveTransparent ? 1 : 0);
+    this.draw(target as GLSurface, source as GLSurface, source as GLSurface, 0, 0, first.space ?? 0, 0, 0, damage);
   }
 
   blend(target: GPUSurface, source: GPUSurface, destination: GPUSurface, mode: number, alpha = 1): void {
@@ -1637,6 +1780,13 @@ export class GLCompositor implements GPUBackend {
     // blending can keep this target bound without sampling it as a texture.
     target.premultiplied = true;
     this.sprites(target, [{ image: source, x: 0, y: 0, width: target.width, height: target.height, alpha: 1, blend: mode }], false);
+    target.premultiplied = false;
+  }
+
+  blendOpaqueBatch(target: GPUSurface, sprites: readonly GPUSprite[]): void {
+    if (!sprites.length) return;
+    target.premultiplied = true;
+    this.sprites(target, sprites, false);
     target.premultiplied = false;
   }
 
@@ -1793,8 +1943,23 @@ export class GLCompositor implements GPUBackend {
     gl.uniform1f(this.uniforms.gaussianRatio, ratio);
     gl.uniform1f(this.uniforms.totalWeight, total);
     gl.uniform1i(this.uniforms.radius, radius);
-    this.draw(g1, gs, gs, 9, 0);
-    this.draw(gt, g1, gs, 9, 1);
+    if (gs.premultiplied || gs.opaque) {
+      gl.bindSampler(0, this.linearSampler);
+      try {
+        this.draw(g1, gs, gs, 9, 0, 0, 3);
+        this.draw(gt, g1, gs, 9, 1, 0, 1);
+      } finally {
+        gl.bindSampler(0, null);
+      }
+    } else {
+      this.draw(g1, gs, gs, 9, 0, 0, 2);
+      gl.bindSampler(0, this.linearSampler);
+      try {
+        this.draw(gt, g1, gs, 9, 1, 0, 1);
+      } finally {
+        gl.bindSampler(0, null);
+      }
+    }
   }
 
   bloom(target: GPUSurface, source: GPUSurface, scratchA: GPUSurface, scratchB: GPUSurface, threshold: readonly [number, number, number], size: number, offset: number, alpha: number, fieldOnly = false): void {
@@ -1905,7 +2070,7 @@ export class GLCompositor implements GPUBackend {
   private drawPost(target: WebGLFramebuffer | null, size: MapSize, source: GLSurface, auxiliary: GLSurface, operation: number, flags: number, giScale?: number, walls?: import('./gpu-types.js').WallTransform, elapsedSeconds?: number): void {
     const gl = this.gl;
     if (gl.isContextLost()) throw new Error('WebGL context lost');
-    gl.disable(gl.BLEND);
+    this.setBlend(false);
     let program = this.qualityProgram, uniforms = this.qualityUniforms;
     const entry = ultraEntry[operation as PostPass];
     if (entry) {
@@ -1914,7 +2079,7 @@ export class GLCompositor implements GPUBackend {
         program = this.makeUltraProgram(entry);
         uniforms = {};
         for (const name of ['src', 'dst', 'mode', 'operation', 'premultiplied', 'auxPremultiplied', 'pixelScale', 'wallTransform']) uniforms[name] = gl.getUniformLocation(program, name);
-        gl.useProgram(program);
+        this.bindProgram(program);
         gl.uniform1i(uniforms.src, 0);
         gl.uniform1i(uniforms.dst, 1);
         post = { program, uniforms };
@@ -1922,10 +2087,10 @@ export class GLCompositor implements GPUBackend {
       }
       ({ program, uniforms } = post);
     }
-    gl.useProgram(program);
-    gl.bindVertexArray(this.quadVao);
-    gl.bindFramebuffer(gl.FRAMEBUFFER, target);
-    gl.viewport(0, 0, size.width, size.height);
+    this.bindProgram(program);
+    this.bindVao(this.quadVao);
+    this.bindFbo(target);
+    this.setViewport(size.width, size.height);
     gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, source.texture);
     gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, auxiliary.texture);
     gl.uniform1i(uniforms.operation, operation);
@@ -2063,7 +2228,7 @@ export class GLCompositor implements GPUBackend {
   read(surface: GPUSurface): Uint8Array {
     const gs = surface as GLSurface;
     const gl = this.gl, pixels = new Uint8Array(gs.width * gs.height * 4);
-    gl.bindFramebuffer(gl.FRAMEBUFFER, this.fbo(gs));
+    this.bindFbo(this.fbo(gs));
     gl.readPixels(0, 0, gs.width, gs.height, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
     return pixels;
   }
