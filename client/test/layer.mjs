@@ -722,15 +722,33 @@ assert.equal(sideMapRow(10 * 32 - 32), 9);
     ['item.dmi', 0], ['floor.dmi', 2], ['owner.dmi', 3], ['item.dmi', 3],
   ]);
 
-  function rootLayer(rank, abs, loc) {
+  function rootLayer(rank, abs, loc, app = item) {
     const ops = [];
-    flatten([4, 2, 2, rank, 'item', item, 0, loc], ops, { n: 1 }, abs);
+    flatten([4, 2, 2, rank, 'item', app, 0, loc], ops, { n: 1 }, abs);
     return ops[0].layer;
   }
   assert.equal(rootLayer(2), 0);
   assert.equal(rootLayer(0), 2);
-  assert.equal(rootLayer(1, [0, 0]), 3);
+  assert.equal(rootLayer(1, [0, 0]), 0);
+  assert.equal(rootLayer(3, [0, 0]), 0);
+  assert.equal(rootLayer(3, [0, 0], undefined, { i: 'screen.dmi' }), 4);
   assert.equal(rootLayer(1, undefined, 3), 3);
+
+  // Nuke cinematic regression: /atom/movable/screen/fullscreen/cinematic_backdrop
+  // sets layer = CINEMATIC_LAYER (-1) on SPLASHSCREEN_PLANE (42) while
+  // /atom/movable/screen/cinematic inherits OBJ_LAYER (3). The negative-layer
+  // standalone screen backdrop must sort at layer 0 (behind the 512x512 animation),
+  // never at rank-3 baseLayer 4 (which painted solid black over the explosion).
+  {
+    const cinOps = [], cinSeq = { n: 1 };
+    flatten([10, 0, 0, 3, 'cinematic', { i: 'icons/effects/station_explosion.dmi', s: 'intro_nuke', p: 42, l: 3 }], cinOps, cinSeq, [48, 0]);
+    flatten([11, 0, 0, 3, 'cinematic_backdrop', { i: 'icons/hud/screen_gen.dmi', s: 'flash', p: 42, l: -1, c: '#000000' }], cinOps, cinSeq, [0, 0]);
+    sortDrawOps(cinOps);
+    assert.deepEqual(cinOps.map(op => [op.state, op.layer]), [
+      ['flash', 0],
+      ['intro_nuke', 3],
+    ]);
+  }
 }
 
 // Wide-span 2D sparse grid fallback (>16384 cells) and zero-backward-edge early exit

@@ -427,10 +427,11 @@ export function flatten(atom: Atom, ops: DrawOp[], seq: { n: number }, abs?: [nu
   const rgy = !abs && sideMap ? Math.round(glideY) : 0;
   const glideRowDelta = rgy === 0 ? 0 : sideMapGlideRowDelta(rgy);
   const rootSideY = !abs && sideMap ? ty * TILE + anchorY + rgy : undefined;
-  // A floating map movable draws at layer zero on its own, but floats in
-  // its owner's stack in vis_contents. A missing layer keeps the rank default.
+  // A floating standalone movable (map or client.screen) draws at layer zero
+  // on its own, but floats in its owner's stack in vis_contents / overlays.
+  // A missing layer keeps the rank default.
   walk(atom[5], 2, {
-    layer: (rank === 1 || rank === 2) && atom[7] == null && !abs ? 0 : baseLayer,
+    layer: (rank !== 0 || !!abs) && atom[7] == null ? 0 : baseLayer,
     stack: { seq: 0, nextSub: 0 },
   }, atom[11] ?? 0, anchorX, anchorY, anchorX, anchorY, rootSideY, ty + glideRowDelta, ty, anchorY, undefined, rootSideY, false, inheritedAlpha, [], 0, undefined, true, []);
 }

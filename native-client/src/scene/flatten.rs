@@ -1212,10 +1212,10 @@ pub fn flatten_atom_with_side_map_glide_alpha(
     } else {
         None
     };
-    // BYOND gives a floating map movable layer zero when drawn on its own.
-    // The same appearance in vis_contents floats in its owner's stack.
-    // An omitted layer still uses the default for the atom's rank.
-    let root_float_layer = if matches!(atom.rank, 1 | 2) && atom.loc.is_none() && abs.is_none() {
+    // BYOND gives a floating standalone movable (map or client.screen) layer zero
+    // when drawn on its own. The same appearance in vis_contents floats in its
+    // owner's stack. An omitted layer still uses the default for the atom's rank.
+    let root_float_layer = if (matches!(atom.rank, 1 | 2) || abs.is_some()) && atom.loc.is_none() {
         0.0
     } else {
         base_layer
@@ -3222,10 +3222,53 @@ mod tests {
         };
         assert_eq!(layer(row(4, 2, child.clone()), None), 0.0);
         assert_eq!(layer(row(5, 0, child.clone()), None), 2.0);
-        assert_eq!(layer(row(6, 1, child.clone()), Some([0.0, 0.0])), 3.0);
+        assert_eq!(layer(row(6, 1, child.clone()), Some([0.0, 0.0])), 0.0);
+        assert_eq!(layer(row(6, 2, child.clone()), Some([0.0, 0.0])), 0.0);
+        assert_eq!(
+            layer(
+                row(8, 2, App { i: Some("screen.dmi".into()), ..Default::default() }),
+                Some([0.0, 0.0]),
+            ),
+            4.0
+        );
         let mut image = row(7, 1, child);
         image.loc = Some(parent.id);
         assert_eq!(layer(image, None), 3.0);
+
+        // Nuke cinematic regression: cinematic_backdrop (CINEMATIC_LAYER = -1) must draw
+        // at layer 0 behind /atom/movable/screen/cinematic (OBJ_LAYER = 3) on SPLASHSCREEN_PLANE.
+        let cinematic = row(
+            10,
+            2,
+            App {
+                i: Some("icons/effects/station_explosion.dmi".into()),
+                s: Some("intro_nuke".into()),
+                p: Some(42),
+                l: Some(3.0),
+                ..Default::default()
+            },
+        );
+        let backdrop = row(
+            11,
+            2,
+            App {
+                i: Some("icons/hud/screen_gen.dmi".into()),
+                s: Some("flash".into()),
+                p: Some(42),
+                l: Some(-1.0),
+                ..Default::default()
+            },
+        );
+        let mut cin_ops = Vec::new();
+        let mut cin_seq = 1;
+        flatten_atom(&cinematic, &mut cin_ops, &mut Vec::new(), &mut cin_seq, Some([48.0, 0.0]));
+        flatten_atom(&backdrop, &mut cin_ops, &mut Vec::new(), &mut cin_seq, Some([0.0, 0.0]));
+        let cin_ordered = order_grouped_ops(cin_ops);
+        let cin_layers: Vec<_> = cin_ordered
+            .iter()
+            .map(|op| (op.state.as_str(), op.layer))
+            .collect();
+        assert_eq!(cin_layers, [("flash", 0.0), ("intro_nuke", 3.0)]);
     }
 
     #[test]

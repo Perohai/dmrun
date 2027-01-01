@@ -501,13 +501,17 @@ impl Vm {
             Some(Kind::Mob) => 4.0,
             _ => 3.0,
         };
-        let abs_layer = |id: ObjId| {
+        let raw_layer = |id: ObjId| {
             self.obj(id)
                 .and_then(|o| o.vars.get_sym(sym::LAYER))
                 .and_then(Value::as_num)
-                .filter(|&l| l >= 0.0)
         };
-        let mut layer = abs_layer(host).unwrap_or_else(|| default_layer(host));
+        let abs_layer = |id: ObjId| raw_layer(id).filter(|&l| l >= 0.0);
+        let mut layer = match raw_layer(host) {
+            Some(l) if l >= 0.0 => l,
+            Some(_) if self.obj(host).is_some_and(|o| o.kind.is_movable()) => 0.0,
+            _ => default_layer(host),
+        };
         for &node in &chain[1..] {
             let inherit = self.obj(node)
                 .and_then(|o| o.vars.get_sym(sym::VIS_FLAGS))
