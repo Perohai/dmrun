@@ -5442,6 +5442,7 @@ describe("16. Edge-Rendered SEO, Sitemap, Robots & Mirror Anti-Duplication", () 
     assert.match(xml, /<loc>https:\/\/dmrun\.org\/games<\/loc>/);
     assert.match(xml, /<loc>https:\/\/dmrun\.org\/games\/Exadv1\/SpaceStation13<\/loc>/);
     assert.match(xml, /<loc>https:\/\/dmrun\.org\/download<\/loc>/);
+    assert.match(xml, /<loc>https:\/\/dmrun\.org\/changelog<\/loc>/);
     assert.match(xml, /<loc>https:\/\/dmrun\.org\/mirrors<\/loc>/);
     assert.match(xml, /<loc>https:\/\/dmrun\.org\/servers\/tianguan13-sfw<\/loc>/);
     assert.doesNotMatch(xml, /erp-secret/);
@@ -5467,6 +5468,7 @@ describe("16. Edge-Rendered SEO, Sitemap, Robots & Mirror Anti-Duplication", () 
         schema_version: 1,
         version: "0.2.4",
         published_at: "2026-12-30T10:00:00Z",
+        release_notes: "## Highlights\n\n- **WebGPU 64-bit** rendering & `dmrun-lsp`\n- Safe [docs](https://dmrun.org/download) & <script>alert(1)</script>",
         default_mirror: "global",
         mirrors: {
           global: { label: "Global", base_url: "https://dmrun.org/releases", baseUrl: "https://dmrun.org/releases", files: [] },
@@ -5595,12 +5597,23 @@ describe("16. Edge-Rendered SEO, Sitemap, Robots & Mirror Anti-Duplication", () 
     assert.equal(emptyGameResp.status, 200);
     assert.equal(emptyGameResp.headers.get("X-Robots-Tag"), "noindex, follow");
 
-    // 5. /download & /mirrors
+    // 5. /download, /changelog (with XSS-safe Markdown) & /mirrors
     const dlResp = await worker.fetch(new Request("https://dmrun.org/download"), h.env, h.ctx);
     assert.equal(dlResp.status, 200);
     const dlHtml = await dlResp.text();
     assert.match(dlHtml, /DMRun-0\.2\.4-Setup\.exe/);
     assert.match(dlHtml, /SoftwareApplication/);
+    assert.match(dlHtml, /What&apos;s New in v0\.2\.4/);
+    assert.doesNotMatch(dlHtml, /<script>alert\(1\)<\/script>/);
+
+    const clResp = await worker.fetch(new Request("https://dmrun.org/changelog"), h.env, h.ctx);
+    assert.equal(clResp.status, 200);
+    const clHtml = await clResp.text();
+    assert.match(clHtml, /DMRun v0\.2\.4/);
+    assert.match(clHtml, /<strong>WebGPU 64-bit<\/strong>/);
+    assert.match(clHtml, /<code>dmrun-lsp<\/code>/);
+    assert.match(clHtml, /&lt;script&gt;alert\(1\)&lt;\/script&gt;/);
+    assert.doesNotMatch(clHtml, /<script>alert\(1\)<\/script>/);
 
     const mirResp = await worker.fetch(new Request("https://dmrun.org/mirrors"), h.env, h.ctx);
     assert.equal(mirResp.status, 200);
@@ -5626,5 +5639,9 @@ describe("16. Edge-Rendered SEO, Sitemap, Robots & Mirror Anti-Duplication", () 
     const mServers = await mirrorWorker.fetch(new Request("https://dmrun.spacestation14cn.com/servers"), mirrorEnv, mirrorCtx);
     assert.equal(mServers.status, 301);
     assert.equal(mServers.headers.get("Location"), "https://dmrun.org/servers");
+
+    const mChangelog = await mirrorWorker.fetch(new Request("https://dmrun.spacestation14cn.com/changelog"), mirrorEnv, mirrorCtx);
+    assert.equal(mChangelog.status, 301);
+    assert.equal(mChangelog.headers.get("Location"), "https://dmrun.org/changelog");
   });
 });

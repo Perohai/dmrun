@@ -42,6 +42,7 @@ import {
 import {
   enhanceHomeHtmlResponse,
   handleRobotsTxt,
+  handleSeoChangelogPage,
   handleSeoDownloadPage,
   handleSeoGameDetailPage,
   handleSeoGamesIndexPage,
@@ -292,6 +293,13 @@ async function routeRequest(
       return jsonResponse({ error: "method_not_allowed" }, 405, "no-store");
     }
     return handleSeoDownloadPage(request, env, ctx);
+  }
+
+  if (path === "/changelog" || path === "/changelog/") {
+    if (method !== "GET" && method !== "HEAD") {
+      return jsonResponse({ error: "method_not_allowed" }, 405, "no-store");
+    }
+    return handleSeoChangelogPage(request, env, ctx);
   }
 
   if (path === "/mirrors" || path === "/mirrors/") {

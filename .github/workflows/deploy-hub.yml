@@ -115,6 +115,7 @@ jobs:
                 "/games",
                 "/games/*",
                 "/download",
+                "/changelog",
                 "/mirrors",
                 "/api/*",
                 "/releases/*",
@@ -165,8 +166,8 @@ jobs:
             echo "Refreshed release manifest cache on ${ORIGIN}"
           fi
           if [[ -n "$ORIGIN" && -n "$CF_ZONE_ID" ]]; then
-            PAYLOAD=$(printf '{"files":["%s/","%s/app.js","%s/style.css","%s/favicon.ico","%s/robots.txt","%s/sitemap.xml","%s/site.webmanifest","%s/servers","%s/games","%s/games/Exadv1/SpaceStation13","%s/download","%s/mirrors","%s/api/v1/releases","%s/api/v1/releases?prefer=global","%s/api/v1/releases?prefer=cn","%s/api/v1/releases/history","%s/api/v1/releases/history?prefer=global","%s/api/v1/releases/history?prefer=cn","%s/releases/latest.json"]}' \
-              "$ORIGIN" "$ORIGIN" "$ORIGIN" "$ORIGIN" "$ORIGIN" "$ORIGIN" "$ORIGIN" "$ORIGIN" "$ORIGIN" "$ORIGIN" "$ORIGIN" "$ORIGIN" "$ORIGIN" "$ORIGIN" "$ORIGIN" "$ORIGIN" "$ORIGIN" "$ORIGIN" "$ORIGIN")
+            PAYLOAD=$(printf '{"files":["%s/","%s/app.js","%s/style.css","%s/favicon.ico","%s/robots.txt","%s/sitemap.xml","%s/site.webmanifest","%s/servers","%s/games","%s/games/Exadv1/SpaceStation13","%s/download","%s/changelog","%s/mirrors","%s/api/v1/releases","%s/api/v1/releases?prefer=global","%s/api/v1/releases?prefer=cn","%s/api/v1/releases/history","%s/api/v1/releases/history?prefer=global","%s/api/v1/releases/history?prefer=cn","%s/releases/latest.json"]}' \
+              "$ORIGIN" "$ORIGIN" "$ORIGIN" "$ORIGIN" "$ORIGIN" "$ORIGIN" "$ORIGIN" "$ORIGIN" "$ORIGIN" "$ORIGIN" "$ORIGIN" "$ORIGIN" "$ORIGIN" "$ORIGIN" "$ORIGIN" "$ORIGIN" "$ORIGIN" "$ORIGIN" "$ORIGIN" "$ORIGIN")
             curl -fsS -X POST "https://api.cloudflare.com/client/v4/zones/${CF_ZONE_ID}/purge_cache" \
               -H "Authorization: Bearer ${CF_TOKEN}" \
               -H "Content-Type: application/json" \
@@ -251,6 +252,7 @@ jobs:
                 "/games",
                 "/games/*",
                 "/download",
+                "/changelog",
                 "/mirrors",
                 "/api/*",
                 "/hub/*",

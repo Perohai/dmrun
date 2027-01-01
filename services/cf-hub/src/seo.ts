@@ -14,8 +14,8 @@ import { handleListServers } from "./directory.ts";
 import type { DirectoryResponse, DirectoryServer } from "./directory.ts";
 import { listHealthyMirrors } from "./mirrors.ts";
 import type { PublicMirrorEntry } from "./mirrors.ts";
-import { handleListReleases } from "./releases.ts";
-import type { ReleaseArtifact, ReleaseManifest } from "./releases.ts";
+import { handleListReleaseHistory, handleListReleases } from "./releases.ts";
+import type { ReleaseArtifact, ReleaseHistoryEntry, ReleaseManifest } from "./releases.ts";
 
 const DEFAULT_CANONICAL_ORIGIN = "https://dmrun.org";
 const SEO_PAGE_CACHE_CONTROL = "public, max-age=120, stale-while-revalidate=300";
@@ -188,12 +188,87 @@ async function fetchByondHubSnapshot(
   return (await resp.json()) as ByondHubResponse;
 }
 
+export function renderSafeMarkdown(raw: string): string {
+  const lines = raw.replace(/\r\n?/g, "\n").split("\n");
+  const out: string[] = [];
+  let inList = false;
+  let para: string[] = [];
+
+  const renderInline = (text: string): string => {
+    const escaped = escapeHtml(text);
+    // Replace inline code spans first so bold/link patterns don't touch code contents.
+    const tokens: string[] = [];
+    let withCode = escaped.replace(/`([^`\n]+)`/g, (_m, inner: string) => {
+      const idx = tokens.length;
+      tokens.push(`<code>${inner}</code>`);
+      return `\u0000CODE${idx}\u0000`;
+    });
+    withCode = withCode.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (_m, label: string, rawUrl: string) => {
+      const unescapedUrl = rawUrl.replace(/&amp;/g, "&");
+      const href = safeHref(unescapedUrl);
+      if (!href) return label;
+      return `<a href="${escapeHtml(href)}" rel="noopener">${label}</a>`;
+    });
+    withCode = withCode.replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>");
+    return withCode.replace(/\u0000CODE(\d+)\u0000/g, (_m, idxStr: string) => tokens[Number(idxStr)] ?? "");
+  };
+
+  const flushPara = () => {
+    if (para.length === 0) return;
+    out.push(`<p>${renderInline(para.join(" "))}</p>`);
+    para = [];
+  };
+  const closeList = () => {
+    if (!inList) return;
+    out.push("</ul>");
+    inList = false;
+  };
+
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line) {
+      flushPara();
+      closeList();
+      continue;
+    }
+    if (/^-{3,}$|^\*{3,}$/.test(line)) {
+      flushPara();
+      closeList();
+      out.push("<hr>");
+      continue;
+    }
+    const heading = /^(#{1,6})\s+(.+)$/.exec(line);
+    if (heading) {
+      flushPara();
+      closeList();
+      const level = Math.min(5, Math.max(3, heading[1]!.length + 1));
+      out.push(`<h${level}>${renderInline(heading[2]!)}</h${level}>`);
+      continue;
+    }
+    const bullet = /^[-*•]\s+(.+)$/.exec(line);
+    if (bullet) {
+      flushPara();
+      if (!inList) {
+        out.push("<ul>");
+        inList = true;
+      }
+      out.push(`<li>${renderInline(bullet[1]!)}</li>`);
+      continue;
+    }
+    closeList();
+    para.push(line);
+  }
+  flushPara();
+  closeList();
+  return out.join("\n");
+}
+
 interface SeoPageOptions {
   canonicalOrigin: string;
   canonicalPath: string;
   title: string;
   description: string;
-  activeNav: "home" | "servers" | "games" | "download" | "mirrors";
+  activeNav: "home" | "servers" | "games" | "download" | "changelog" | "mirrors";
   robots: string;
   ogImage?: string;
   ogType?: string;
@@ -246,6 +321,16 @@ tr:last-child td{border-bottom:0}
 code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12.5px;background:var(--surface-2);padding:2px 6px;border-radius:6px;word-break:break-all}
 form.lookup{display:flex;gap:10px;flex-wrap:wrap;margin-top:12px}
 form.lookup input{flex:1 1 260px;padding:9px 12px;border-radius:9px;border:1px solid var(--line);background:var(--bg);color:var(--fg);font:inherit}
+.notes{color:var(--fg);font-size:14.5px;line-height:1.65}
+.notes h3,.notes h4,.notes h5{margin:16px 0 6px;color:var(--fg)}
+.notes h3{font-size:16.5px}
+.notes h4{font-size:15px}
+.notes p{margin:0 0 10px;color:var(--muted)}
+.notes ul{margin:0 0 12px;padding-left:20px;color:var(--muted)}
+.notes li{margin:4px 0}
+.notes li strong,.notes p strong{color:var(--fg)}
+.notes hr{border:0;border-top:1px solid var(--line);margin:14px 0}
+.stack{display:flex;flex-direction:column;gap:18px}
 footer{border-top:1px solid var(--line);padding:24px 0 36px;color:var(--muted);font-size:13px}
 .foot{display:flex;justify-content:space-between;gap:16px;flex-wrap:wrap}
 .foot a{color:var(--muted)}
@@ -260,6 +345,7 @@ function renderSeoLayout(opts: SeoPageOptions): string {
     { id: "servers", href: "/servers", label: "Servers" },
     { id: "games", href: "/games", label: "Games" },
     { id: "download", href: "/download", label: "Download" },
+    { id: "changelog", href: "/changelog", label: "Changelog" },
     { id: "mirrors", href: "/mirrors", label: "Mirrors" },
   ];
   const navHtml = navItems
@@ -321,7 +407,7 @@ ${opts.bodyHtml}
 <footer>
   <div class="wrap foot">
     <span>DMRun — Open-source Space Station 13 &amp; DreamMaker engine, web client, and live server directory. Independent project, not affiliated with BYOND.</span>
-    <span><a href="/">Launcher</a> · <a href="/servers">Servers</a> · <a href="/games">Games</a> · <a href="/download">Download</a> · <a href="/mirrors">Mirrors</a> · <a href="/sitemap.xml">Sitemap</a></span>
+    <span><a href="/">Launcher</a> · <a href="/servers">Servers</a> · <a href="/games">Games</a> · <a href="/download">Download</a> · <a href="/changelog">Changelog</a> · <a href="/mirrors">Mirrors</a> · <a href="/sitemap.xml">Sitemap</a></span>
   </div>
 </footer>
 </body>
@@ -407,6 +493,7 @@ export async function handleSitemapXml(
     { loc: `${canonical}/games`, changefreq: "daily", priority: "0.9", lastmod: today },
     { loc: `${canonical}/games/${DEFAULT_BYOND_GAME_PATH}`, changefreq: "hourly", priority: "0.9", lastmod: today },
     { loc: `${canonical}/download`, changefreq: "weekly", priority: "0.9", lastmod: today },
+    { loc: `${canonical}/changelog`, changefreq: "daily", priority: "0.8", lastmod: today },
     { loc: `${canonical}/mirrors`, changefreq: "daily", priority: "0.7", lastmod: today },
   ];
 
@@ -984,11 +1071,22 @@ export async function handleSeoDownloadPage(
           .join("\n")}</div>`
       : `<p class="muted">Direct installers are available on <a href="https://github.com/sernseek/dmrun/releases">GitHub Releases</a> or inside the <a href="/">DMRun Web Launcher</a>.</p>`;
 
+  const latestNotesHtml = manifest?.release_notes?.trim()
+    ? `<section>
+  <h2>What&apos;s New in v${escapeHtml(version)}</h2>
+  <article class="card">
+    <div class="notes">${renderSafeMarkdown(manifest.release_notes)}</div>
+    <div class="actions"><a class="btn" href="/changelog">View Full Release History &amp; Changelog</a></div>
+  </article>
+</section>`
+    : "";
+
   const bodyHtml = `<section class="hero">
   <h1>Download DMRun Desktop Client &amp; Engine</h1>
   <p>Free, open-source (MIT) 64-bit Space Station 13 &amp; DreamMaker client for Windows and Linux — featuring native Vulkan/DX12/OpenGL GPU rendering, soft shadows, built-in replays, multi-language UI, and zero-install WebGPU browser play. 免费开源的 SS13 / DreamMaker 现代客户端下载。</p>
   <div class="actions">
     <a class="btn primary" href="/">Launch in Browser (Zero Install)</a>
+    <a class="btn" href="/changelog">Release Notes (v${escapeHtml(version)})</a>
     <a class="btn" href="https://github.com/sernseek/dmrun/releases" rel="noopener">GitHub Releases</a>
     <a class="btn" href="/mirrors">Regional Download Mirrors</a>
   </div>
@@ -1003,6 +1101,8 @@ export async function handleSeoDownloadPage(
   <h2>Desktop Client Installers (v${escapeHtml(version)})</h2>
   ${artifactCards}
 </section>
+
+${latestNotesHtml}
 
 <section>
   <h2>Developer &amp; Creator Tooling</h2>
@@ -1048,6 +1148,7 @@ export async function handleSeoDownloadPage(
           operatingSystem: "Windows 10/11 (x64), Linux (x64)",
           url: `${canonical}/download`,
           downloadUrl: `${canonical}/download`,
+          releaseNotes: `${canonical}/changelog`,
           image: `${canonical}/brand/og-cover.png`,
           license: "https://github.com/sernseek/dmrun/blob/main/LICENSE",
           offers: { "@type": "Offer", price: "0", priceCurrency: "USD" },
@@ -1058,6 +1159,146 @@ export async function handleSeoDownloadPage(
   });
 
   const makeResp = () => makeSeoHtmlResponse(html, 200, SEO_DOWNLOAD_CACHE_CONTROL, `${canonical}/download`, secondary);
+  const resp = makeResp();
+  if (edgeCache) {
+    ctx.waitUntil(edgeCache.put(cacheKey, makeResp()).catch(() => {}));
+  }
+  return resp;
+}
+
+export async function handleSeoChangelogPage(
+  request: Request,
+  env: HubEnv,
+  ctx: WorkerExecutionContextLike,
+): Promise<Response> {
+  const url = new URL(request.url);
+  const canonical = resolveCanonicalOrigin(env);
+  const secondary = isSecondaryDmrunHost(url.hostname);
+  const cacheKey = new Request(
+    `https://seo-cache.dmrun.internal/v1/changelog?o=${encodeURIComponent(canonical)}&s=${secondary ? "1" : "0"}`,
+    { method: "GET" },
+  );
+  const edgeCache = getEdgeCache();
+  if (edgeCache && (request.method === "GET" || request.method === "HEAD")) {
+    const cached = await edgeCache.match(cacheKey);
+    if (cached) return cached;
+  }
+
+  let latestVersion = env.RELEASE_VERSION || "latest";
+  let releases: ReleaseHistoryEntry[] = [];
+  try {
+    const histResp = await handleListReleaseHistory(
+      new Request(`${canonical}/api/v1/releases/history`, { method: "GET" }),
+      env,
+      ctx,
+    );
+    if (histResp.ok) {
+      const payload = (await histResp.json()) as {
+        latest_version?: string;
+        releases?: ReleaseHistoryEntry[];
+      };
+      if (payload.latest_version) latestVersion = payload.latest_version;
+      if (Array.isArray(payload.releases)) releases = payload.releases;
+    }
+  } catch {
+    releases = [];
+  }
+
+  const tocHtml =
+    releases.length > 0
+      ? `<div class="meta" style="margin-top:14px">${releases
+          .map((rel) => {
+            const anchor = `v${rel.version.replace(/[^A-Za-z0-9._-]/g, "")}`;
+            return `<a class="pill${rel.is_latest ? " ok" : ""}" href="#${escapeHtml(anchor)}">v${escapeHtml(rel.version)}</a>`;
+          })
+          .join("")}</div>`
+      : "";
+
+  const entriesHtml =
+    releases.length > 0
+      ? `<div class="stack">${releases
+          .map((rel) => {
+            const anchor = `v${rel.version.replace(/[^A-Za-z0-9._-]/g, "")}`;
+            const date = formatIsoDate(rel.published_at);
+            const tag = rel.tag || `v${rel.version}`;
+            const notesHtml = rel.release_notes?.trim()
+              ? `<div class="notes">${renderSafeMarkdown(rel.release_notes)}</div>`
+              : `<p class="muted">Release v${escapeHtml(rel.version)} published${date ? ` on ${escapeHtml(date)}` : ""}.</p>`;
+            const ghTagUrl = `https://github.com/sernseek/dmrun/releases/tag/${encodeURIComponent(tag)}`;
+            const dlButtons = (rel.artifacts || [])
+              .slice(0, 4)
+              .map((art) => {
+                const href = safeHref(art.urls?.global || art.url);
+                if (!href) return "";
+                return `<a class="btn" style="padding:6px 11px;font-size:12.5px" href="${escapeHtml(href)}">${escapeHtml(art.label || art.filename)}</a>`;
+              })
+              .filter(Boolean)
+              .join("");
+
+            return `<article class="card" id="${escapeHtml(anchor)}">
+  <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap">
+    <h2 style="margin:0;font-size:21px">DMRun v${escapeHtml(rel.version)}</h2>
+    <div class="meta">
+      ${rel.is_latest ? '<span class="pill ok">Latest</span>' : ""}
+      ${date ? `<span class="pill">${escapeHtml(date)}</span>` : ""}
+      <a class="pill" href="${escapeHtml(ghTagUrl)}" rel="noopener">${escapeHtml(tag)}</a>
+    </div>
+  </div>
+  ${notesHtml}
+  ${dlButtons ? `<div class="actions">${dlButtons}</div>` : ""}
+</article>`;
+          })
+          .join("\n")}</div>`
+      : `<p class="muted">See full release history on <a href="https://github.com/sernseek/dmrun/releases" rel="noopener">GitHub Releases</a>.</p>`;
+
+  const bodyHtml = `<section class="hero">
+  <h1>DMRun Changelog &amp; Release Notes</h1>
+  <p>Latest engine performance improvements, GPU rendering updates, Space Station 13 &amp; BYOND 516 compatibility fixes, and desktop/web client releases. DMRun 引擎、桌面客户端与网页客户端最新更新日志。</p>
+  <div class="actions">
+    <a class="btn primary" href="/download">Download v${escapeHtml(latestVersion)}</a>
+    <a class="btn" href="/">Open Web Launcher</a>
+    <a class="btn" href="https://github.com/sernseek/dmrun/releases" rel="noopener">All GitHub Releases</a>
+  </div>
+  ${tocHtml}
+</section>
+
+<section>
+  <h2>Recent Releases (${releases.length})</h2>
+  ${entriesHtml}
+</section>`;
+
+  const html = renderSeoLayout({
+    canonicalOrigin: canonical,
+    canonicalPath: "/changelog",
+    title: `DMRun Changelog & Release Notes (Latest v${latestVersion}) — Space Station 13 Engine`,
+    description: truncateText(
+      `DMRun release notes and changelog (latest v${latestVersion}): 64-bit Space Station 13 engine optimizations, BYOND 516 compatibility, WebGPU & Vulkan client updates. DMRun 最新版本更新日志。`,
+      160,
+    ),
+    activeNav: "changelog",
+    robots: secondary ? "noindex, follow" : "index, follow",
+    jsonLd: {
+      "@context": "https://schema.org",
+      "@graph": [
+        {
+          "@type": "BreadcrumbList",
+          itemListElement: [
+            { "@type": "ListItem", position: 1, name: "DMRun", item: `${canonical}/` },
+            { "@type": "ListItem", position: 2, name: "Changelog", item: `${canonical}/changelog` },
+          ],
+        },
+        {
+          "@type": "CollectionPage",
+          name: "DMRun Changelog & Release Notes",
+          url: `${canonical}/changelog`,
+          description: `Release notes and update history for DMRun (latest v${latestVersion}).`,
+        },
+      ],
+    },
+    bodyHtml,
+  });
+
+  const makeResp = () => makeSeoHtmlResponse(html, 200, SEO_DOWNLOAD_CACHE_CONTROL, `${canonical}/changelog`, secondary);
   const resp = makeResp();
   if (edgeCache) {
     ctx.waitUntil(edgeCache.put(cacheKey, makeResp()).catch(() => {}));

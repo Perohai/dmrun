@@ -34,6 +34,7 @@
       "/games",
       "/games/*",
       "/download",
+      "/changelog",
       "/mirrors",
       "/api/*",
       "/hub/*",

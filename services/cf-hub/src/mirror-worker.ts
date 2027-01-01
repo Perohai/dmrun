@@ -621,6 +621,8 @@ async function routeMirrorRequest(
     path.startsWith("/games/") ||
     path === "/download" ||
     path === "/download/" ||
+    path === "/changelog" ||
+    path === "/changelog/" ||
     path === "/mirrors" ||
     path === "/mirrors/"
   ) {
