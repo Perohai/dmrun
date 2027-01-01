@@ -17610,6 +17610,11 @@ mod tests {
             "background init must prewarm fs_clear_transparent pipeline"
         );
         assert!(
+            bg_comp.plane_color_blend_pipelines[0].is_some()
+                && bg_comp.color_filter_pipeline.is_some(),
+            "background init must prewarm fused plane-color src-over and color-filter pipelines"
+        );
+        assert!(
             bg_comp.fog_vis_pipeline.is_none() && bg_comp.fog_composite_pipeline.is_none(),
             "background init must keep fog pipelines lazy when prewarm_fog is false"
         );

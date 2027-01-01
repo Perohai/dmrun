@@ -5960,30 +5960,43 @@ impl DmrunApp {
         }
     }
 
-    /// Rate-limit `about_to_wait` WebView2 `Move` forwarding to 250 Hz (4 ms) so 1 kHz gaming
-    /// mice do not saturate synchronous COM IPC; returns the next trailing-edge flush deadline
-    /// when a move is deferred so the final cursor position is never dropped.
+    /// Rate-limit WebView2 `Move` forwarding to 250 Hz (4 ms) so 1 kHz gaming mice and
+    /// uncapped 300–700 FPS render loops do not saturate synchronous cross-process COM IPC;
+    /// returns `Some(next_due)` when deferred so `about_to_wait` schedules the trailing edge.
+    #[inline]
+    fn webview_move_flush_due(&self, now: Instant) -> Option<Instant> {
+        let last = self.last_webview_move_flushed_at?;
+        let next_due = last + WEBVIEW_MOVE_FLUSH_INTERVAL;
+        (now < next_due).then_some(next_due)
+    }
+
     fn flush_pending_webview_move_throttled(&mut self, now: Instant) -> Option<Instant> {
         self.pending_webview_move?;
-        if let Some(last) = self.last_webview_move_flushed_at {
-            let next_due = last + WEBVIEW_MOVE_FLUSH_INTERVAL;
-            if now < next_due {
-                return Some(next_due);
-            }
+        if let Some(next_due) = self.webview_move_flush_due(now) {
+            return Some(next_due);
         }
         self.flush_pending_webview_move();
         None
     }
 
-    fn flush_pending_webview_move_with_state(&mut self, state: &mut GpuSurfaceState) {
+    fn flush_pending_webview_move_throttled_with_state(
+        &mut self,
+        state: &mut GpuSurfaceState,
+        now: Instant,
+    ) -> Option<Instant> {
+        self.pending_webview_move?;
+        if let Some(next_due) = self.webview_move_flush_due(now) {
+            return Some(next_due);
+        }
         if let Some((x, y, mods)) = self.pending_webview_move.take() {
-            self.last_webview_move_flushed_at = Some(Instant::now());
+            self.last_webview_move_flushed_at = Some(now);
             if let Some(host) = state.native_webview.as_mut() {
                 if host.is_visible() {
                     let _ = host.forward_mouse_input(WebViewMouseEventKind::Move, x, y, mods);
                 }
             }
         }
+        None
     }
 
     /// Flush deferred WebView2 `MoveFocus` cleanly outside synchronous `WM_SETFOCUS` WndProc.
@@ -8675,8 +8688,9 @@ impl DmrunApp {
         now_ms: f64,
         time_ds: f64,
     ) {
-        // 0. Flush any coalesced WebView2 pointer-move event and poll async lifecycle / cursor events.
-        self.flush_pending_webview_move_with_state(state);
+        // 0. Flush any coalesced WebView2 pointer-move event (throttled to 250 Hz so uncapped
+        //    300-700 FPS frames never saturate synchronous Windows COM IPC) and poll host events.
+        self.flush_pending_webview_move_throttled_with_state(state, Instant::now());
         let mut window_state_dirty = false;
         let mut need_bounds_sync = false;
         let mut need_gpu_health_probe = false;
@@ -18623,14 +18637,17 @@ mod tests {
         assert_eq!(app.flush_pending_webview_move_throttled(t0), None);
         assert!(app.pending_webview_move.is_none());
 
-        // Second move 1 ms later is deferred until `last + 4 ms` so 1 kHz mice coalesce.
+        // Second move 1 ms later is deferred until `last + 4 ms` so 1 kHz mice and uncapped
+        // render frames coalesce instead of spamming synchronous WebView2 COM IPC.
         let last = app.last_webview_move_flushed_at.expect("recorded flush");
         app.pending_webview_move = Some((12.0, 22.0, WebViewModifierKeys::default()));
+        assert!(app.webview_move_flush_due(last + Duration::from_millis(1)).is_some());
         let due = app.flush_pending_webview_move_throttled(last + Duration::from_millis(1));
         assert!(due.is_some());
         assert!(app.pending_webview_move.is_some());
 
         // Once 4 ms elapses, the trailing move flushes cleanly.
+        assert_eq!(app.webview_move_flush_due(last + WEBVIEW_MOVE_FLUSH_INTERVAL), None);
         assert_eq!(
             app.flush_pending_webview_move_throttled(last + WEBVIEW_MOVE_FLUSH_INTERVAL),
             None

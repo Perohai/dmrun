@@ -676,6 +676,17 @@ impl WgpuCompositor {
             return None;
         }
         comp.ensure_clear_transparent_pipeline_entry(device);
+        if should_abort() {
+            return None;
+        }
+        // Prewarm src-over fused plane-color relay and 2-stage color-filter pipelines on the
+        // background init thread so Windows DX12 (which lacks `PIPELINE_CACHE` and compiles HLSL
+        // via FXC) never incurs a Frame #1 UI-thread shader-compile stutter.
+        comp.ensure_plane_color_blend_pipeline(device, 0);
+        if should_abort() {
+            return None;
+        }
+        comp.ensure_color_filter_pipeline(device);
         if prewarm_fog {
             if should_abort() {
                 return None;
