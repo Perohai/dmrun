@@ -8022,7 +8022,6 @@ export function bootWebLauncher(doc: Document = document): { app: LauncherApp; s
   const initialLocale: Locale = link.locale ?? normalizeLocale(typeof navigator !== 'undefined' ? navigator.language : 'zh-Hans');
   const mount = doc.getElementById('launcher-root') ?? doc.body;
   const settingsMount = doc.getElementById('settings-overlay-root') ?? doc.body;
-  mount.querySelector('[data-ssr-shell]')?.remove();
 
   const adapter = new WebLauncherAdapter();
   let appRef: LauncherApp | null = null;
