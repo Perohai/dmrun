@@ -43,10 +43,42 @@ const svgSrc = resolve(clientDir, 'src/brand/dmrun-icon.svg');
 if (existsSync(svgSrc)) {
   iconTasks.push(copyFile(svgSrc, resolve(brandOut, 'dmrun-icon.svg')));
 }
+for (const [srcRel, dstRel] of [
+  ['brand/favicon.ico', 'favicon.ico'],
+  ['brand/apple-touch-icon.png', 'apple-touch-icon.png'],
+  ['brand/dmrun-icon-48.png', 'brand/dmrun-icon-48.png'],
+  ['brand/dmrun-icon-192.png', 'brand/dmrun-icon-192.png'],
+  ['brand/dmrun-mark.png', 'brand/dmrun-mark.png'],
+  ['brand/og-cover.png', 'brand/og-cover.png'],
+]) {
+  const src = resolve(clientDir, srcRel);
+  if (existsSync(src)) {
+    iconTasks.push(copyFile(src, resolve(outdir, dstRel)));
+  }
+}
 const heroWebpSrc = resolve(clientDir, 'src/brand/hero-station.webp');
 if (existsSync(heroWebpSrc)) {
   iconTasks.push(copyFile(heroWebpSrc, resolve(brandOut, 'hero-station.webp')));
 }
+const webManifest = JSON.stringify(
+  {
+    name: 'DMRun — Space Station 13 & DreamMaker Client',
+    short_name: 'DMRun',
+    description: 'Modern cross-platform engine, web client, and live server directory for Space Station 13 & DreamMaker worlds.',
+    start_url: '/',
+    display: 'standalone',
+    background_color: '#181818',
+    theme_color: '#181818',
+    icons: [
+      { src: '/brand/dmrun-icon-48.png', sizes: '48x48', type: 'image/png' },
+      { src: '/brand/dmrun-icon-192.png', sizes: '192x192', type: 'image/png', purpose: 'any' },
+      { src: '/brand/dmrun-mark.png', sizes: '512x512', type: 'image/png', purpose: 'any' },
+    ],
+  },
+  null,
+  2,
+);
+iconTasks.push(writeFile(resolve(outdir, 'site.webmanifest'), `${webManifest}\n`, 'utf8'));
 
 await Promise.all([
   build({

@@ -1,24 +1,91 @@
 <!doctype html>
-<html lang="zh-Hans" data-style="flat" data-theme="dark">
+<html lang="en" data-style="flat" data-theme="dark">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="dark light">
-<meta name="description" content="DMRun — 探索并直连 DM / SS13 世界，下载原生 GPU 加速桌面客户端。">
-<title>DMRun Launcher</title>
-<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20viewBox='0%200%201024%201024'%3E%3Crect%20x='64'%20y='64'%20width='896'%20height='896'%20rx='208'%20fill='%233a3d42'/%3E%3Crect%20x='80'%20y='80'%20width='864'%20height='864'%20rx='192'%20fill='%23181818'/%3E%3Cpath%20fill='%23585d66'%20d='M192%20588%20512%20768%20832%20588V684L512%20864%20192%20684Z'/%3E%3Cpath%20fill='%237e8490'%20d='M192%20428%20512%20608%20832%20428V524L512%20704%20192%20524Z'/%3E%3Cpath%20fill='%23d4d9e1'%20d='M192%20364%20320%20292%20512%20400%20704%20292%20832%20364%20512%20544Z'/%3E%3Cpath%20fill='%235c94ff'%20d='M352%20246%20512%20156%20672%20246%20512%20336Z'/%3E%3C/svg%3E">
-<link rel="alternate icon" type="image/png" sizes="256x256" href="./brand/dmrun-icon.png">
+<meta name="theme-color" content="#181818">
+<title>DMRun — Space Station 13 &amp; DreamMaker Client, Live Server List &amp; Web Launcher</title>
+<meta name="description" content="Play Space Station 13 (SS13) and DreamMaker worlds in your browser or with the GPU-accelerated DMRun desktop client. Browse live SS13 &amp; BYOND Hub servers, community mirrors, and downloads. 探索并直连 SS13 / DreamMaker 世界，免安装网页游玩或下载原生 GPU 加速桌面客户端。">
+<meta name="robots" content="index, follow">
+<link rel="canonical" href="https://dmrun.org/">
+<link rel="icon" href="/favicon.ico" sizes="48x48 32x32 16x16">
+<link rel="icon" type="image/svg+xml" href="/brand/dmrun-icon.svg">
+<link rel="icon" type="image/png" sizes="48x48" href="/brand/dmrun-icon-48.png">
+<link rel="icon" type="image/png" sizes="192x192" href="/brand/dmrun-icon-192.png">
+<link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png">
+<link rel="manifest" href="/site.webmanifest">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="DMRun">
+<meta property="og:title" content="DMRun — Space Station 13 &amp; DreamMaker Client, Server List &amp; Web Launcher">
+<meta property="og:description" content="Modern 64-bit engine, zero-install WebGPU/WebGL2 browser client, GPU desktop app, and live Space Station 13 &amp; DreamMaker server directory.">
+<meta property="og:url" content="https://dmrun.org/">
+<meta property="og:image" content="https://dmrun.org/brand/og-cover.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="DMRun running Space Station 13 with real-time soft shadows and native GPU acceleration">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="DMRun — Space Station 13 &amp; DreamMaker Client &amp; Server List">
+<meta name="twitter:description" content="Play Space Station 13 &amp; DreamMaker worlds in the browser or native desktop client. Browse live servers, games, and downloads.">
+<meta name="twitter:image" content="https://dmrun.org/brand/og-cover.png">
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@graph": [
+    {
+      "@type": "WebSite",
+      "@id": "https://dmrun.org/#website",
+      "name": "DMRun",
+      "alternateName": ["DMRun Launcher", "DMRun Hub"],
+      "url": "https://dmrun.org/",
+      "description": "Modern open-source Space Station 13 and DreamMaker engine, browser client, desktop launcher, and live server directory."
+    },
+    {
+      "@type": "SoftwareApplication",
+      "@id": "https://dmrun.org/#software",
+      "name": "DMRun",
+      "applicationCategory": "GameApplication",
+      "operatingSystem": "Windows, Linux, Web",
+      "url": "https://dmrun.org/download",
+      "downloadUrl": "https://dmrun.org/download",
+      "image": "https://dmrun.org/brand/og-cover.png",
+      "softwareRequirements": "WebGPU/WebGL2 browser or Windows / Linux 64-bit",
+      "license": "https://github.com/sernseek/dmrun/blob/main/LICENSE",
+      "offers": {
+        "@type": "Offer",
+        "price": "0",
+        "priceCurrency": "USD"
+      }
+    }
+  ]
+}
+</script>
 <link rel="stylesheet" href="./style.css">
 <script type="module" src="./app.js"></script>
 </head>
 <body data-launcher-mode="web">
-<div id="launcher-root"></div>
+<div id="launcher-root">
+  <main data-ssr-shell style="max-width:760px;margin:48px auto;padding:24px;font-family:system-ui,-apple-system,sans-serif;color:#e6e8ee;background:#181818;border:1px solid #2e3138;border-radius:12px;">
+    <h1 style="margin:0 0 8px;font-size:26px;">DMRun — Space Station 13 &amp; DreamMaker Launcher</h1>
+    <p style="margin:0 0 16px;color:#a5abb8;line-height:1.6;">
+      Play Space Station 13 (SS13) and DreamMaker worlds directly in your browser or with the native 64-bit GPU desktop client. 探索并直连 SS13 / DreamMaker 社区服务器，下载原生客户端或浏览实时在线大厅。
+    </p>
+    <nav aria-label="DMRun Directory" style="display:flex;flex-wrap:wrap;gap:12px;margin:0 0 16px;">
+      <a href="/servers" style="color:#5c94ff;">Live Server List (服务器列表)</a>
+      <a href="/games" style="color:#5c94ff;">Games Directory (游戏目录)</a>
+      <a href="/games/Exadv1/SpaceStation13" style="color:#5c94ff;">Space Station 13 Servers</a>
+      <a href="/download" style="color:#5c94ff;">Download Desktop Client (客户端下载)</a>
+      <a href="/mirrors" style="color:#5c94ff;">Regional Mirrors (镜像节点)</a>
+      <a href="https://github.com/sernseek/dmrun" style="color:#5c94ff;">GitHub</a>
+    </nav>
+    <!--DMRUN_SEO_LIVE_SERVERS-->
+  </main>
+</div>
 <div id="settings-overlay-root"></div>
 <noscript>
-  <main style="max-width:520px;margin:64px auto;padding:20px;font-family:system-ui,sans-serif;color:#f5f6fa;background:#222630;border:1px solid #3e4456;border-radius:12px;">
-    <h1>DMRun Launcher</h1>
-    <p>请启用 JavaScript 以加载 DMRun 启动器。 / Please enable JavaScript to load the DMRun Launcher.</p>
-  </main>
+  <p style="max-width:760px;margin:16px auto;padding:0 24px;font-family:system-ui,sans-serif;color:#a5abb8;">
+    Enable JavaScript for the interactive Web Launcher, or browse the <a href="/servers" style="color:#5c94ff;">Server Directory</a>, <a href="/games" style="color:#5c94ff;">Games Hub</a>, <a href="/download" style="color:#5c94ff;">Downloads</a>, and <a href="/mirrors" style="color:#5c94ff;">Mirrors</a>.
+  </p>
 </noscript>
 </body>
 </html>

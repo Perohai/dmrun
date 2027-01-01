@@ -26,6 +26,7 @@ import {
   handleReleaseDownload,
   normalizeReleaseManifest,
 } from "./releases.ts";
+import { handleRobotsTxt } from "./seo.ts";
 
 export interface MirrorWorkerEnv {
   ASSETS?: AssetsFetcherLike;
@@ -512,6 +513,23 @@ async function proxyUncachedWriteEndpoint(
   });
 }
 
+function attachMirrorSeoHeaders(
+  resp: Response,
+  upstreamOrigin: string,
+  canonicalPath: string,
+): Response {
+  const ct = resp.headers.get("Content-Type") || "";
+  if (!ct.toLowerCase().includes("text/html")) {
+    return resp;
+  }
+  const headers = new Headers(resp.headers);
+  const cleanPath = canonicalPath === "/index.html" ? "/" : canonicalPath;
+  headers.set("X-Robots-Tag", "noindex, follow");
+  headers.set("Link", `<${upstreamOrigin}${cleanPath}>; rel="canonical"`);
+  headers.set("X-DMRun-Mirror", "cn");
+  return new Response(resp.body, { status: resp.status, headers });
+}
+
 async function serveMirrorWebAssets(
   request: Request,
   env: MirrorWorkerEnv,
@@ -520,20 +538,21 @@ async function serveMirrorWebAssets(
   if (request.method !== "GET" && request.method !== "HEAD") {
     return null;
   }
+  const upstreamOrigin = cleanOrigin(env.UPSTREAM_HUB_ORIGIN, DEFAULT_UPSTREAM_HUB_ORIGIN);
   if (env.ASSETS) {
     const assetUrl = new URL(request.url);
     assetUrl.pathname = normalizedPath;
     const assetReq = new Request(assetUrl.toString(), request);
     const resp = await env.ASSETS.fetch(assetReq);
     if (resp.status !== 404) {
-      return resp;
+      return attachMirrorSeoHeaders(resp, upstreamOrigin, normalizedPath);
     }
     const lastSeg = normalizedPath.split("/").pop() || "";
     if (!lastSeg.includes(".") && !normalizedPath.startsWith("/api/")) {
       const rootUrl = new URL("/", request.url);
       const spaResp = await env.ASSETS.fetch(new Request(rootUrl.toString(), request));
       if (spaResp.status !== 404) {
-        return spaResp;
+        return attachMirrorSeoHeaders(spaResp, upstreamOrigin, normalizedPath);
       }
     }
   }
@@ -545,6 +564,8 @@ async function serveMirrorWebAssets(
         "Cache-Control": "public, max-age=60",
         "Access-Control-Allow-Origin": "*",
         "X-DMRun-Mirror": "cn",
+        "X-Robots-Tag": "noindex, follow",
+        "Link": `<${upstreamOrigin}/>; rel="canonical"`,
       },
     });
   }
@@ -577,6 +598,37 @@ async function routeMirrorRequest(
       200,
       "no-store",
     );
+  }
+
+  if (path === "/robots.txt") {
+    if (method !== "GET" && method !== "HEAD") {
+      return jsonResponse({ error: "method_not_allowed" }, 405, "no-store");
+    }
+    return handleRobotsTxt(
+      request,
+      { GLOBAL_DL_ORIGIN: cleanOrigin(env.UPSTREAM_HUB_ORIGIN, DEFAULT_UPSTREAM_HUB_ORIGIN) },
+      { isMirror: true },
+    );
+  }
+
+  if (
+    path === "/sitemap.xml" ||
+    path === "/servers" ||
+    path === "/servers/" ||
+    path.startsWith("/servers/") ||
+    path === "/games" ||
+    path === "/games/" ||
+    path.startsWith("/games/") ||
+    path === "/download" ||
+    path === "/download/" ||
+    path === "/mirrors" ||
+    path === "/mirrors/"
+  ) {
+    if (method !== "GET" && method !== "HEAD") {
+      return jsonResponse({ error: "method_not_allowed" }, 405, "no-store");
+    }
+    const upstreamOrigin = cleanOrigin(env.UPSTREAM_HUB_ORIGIN, DEFAULT_UPSTREAM_HUB_ORIGIN);
+    return Response.redirect(`${upstreamOrigin}${path}${url.search}`, 301);
   }
 
   // 1. Read-only cached Hub endpoints

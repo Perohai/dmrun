@@ -39,6 +39,18 @@ import {
   handleListReleases,
   handleReleaseDownload,
 } from "./releases.ts";
+import {
+  enhanceHomeHtmlResponse,
+  handleRobotsTxt,
+  handleSeoDownloadPage,
+  handleSeoGameDetailPage,
+  handleSeoGamesIndexPage,
+  handleSeoMirrorsPage,
+  handleSeoServerDetailPage,
+  handleSeoServersPage,
+  handleSitemapXml,
+  maybeRedirectWwwToCanonical,
+} from "./seo.ts";
 
 export type { HubEnv, WorkerExecutionContextLike };
 
@@ -122,15 +134,17 @@ function handleLauncherPresets(env: HubEnv): Response {
 async function serveWebLauncherAssets(
   request: Request,
   env: HubEnv,
+  ctx: WorkerExecutionContextLike,
   path: string,
 ): Promise<Response | null> {
   if (request.method !== "GET" && request.method !== "HEAD") {
     return null;
   }
+  const isHomePath = path === "/" || path === "/index.html";
   if (env.ASSETS) {
     const assetResp = await env.ASSETS.fetch(request);
     if (assetResp.status !== 404) {
-      return assetResp;
+      return isHomePath ? enhanceHomeHtmlResponse(request, env, ctx, assetResp) : assetResp;
     }
     const lastSeg = path.split("/").pop() || "";
     const looksLikeFile = lastSeg.includes(".");
@@ -138,11 +152,11 @@ async function serveWebLauncherAssets(
       const rootUrl = new URL("/", request.url);
       const spaResp = await env.ASSETS.fetch(new Request(rootUrl.toString(), request));
       if (spaResp.status !== 404) {
-        return spaResp;
+        return enhanceHomeHtmlResponse(request, env, ctx, spaResp);
       }
     }
   }
-  if (path === "/" || path === "/index.html") {
+  if (isHomePath) {
     return new Response(renderFallbackLandingHtml(env), {
       status: 200,
       headers: {
@@ -218,6 +232,74 @@ async function routeRequest(
   const url = new URL(request.url);
   const path = url.pathname;
   const method = request.method;
+
+  const wwwRedirect = maybeRedirectWwwToCanonical(request, env);
+  if (wwwRedirect) {
+    return wwwRedirect;
+  }
+
+  if (path === "/robots.txt") {
+    if (method !== "GET" && method !== "HEAD") {
+      return jsonResponse({ error: "method_not_allowed" }, 405, "no-store");
+    }
+    return handleRobotsTxt(request, env);
+  }
+
+  if (path === "/sitemap.xml") {
+    if (method !== "GET" && method !== "HEAD") {
+      return jsonResponse({ error: "method_not_allowed" }, 405, "no-store");
+    }
+    return handleSitemapXml(request, env, ctx);
+  }
+
+  if (path === "/servers" || path === "/servers/") {
+    if (method !== "GET" && method !== "HEAD") {
+      return jsonResponse({ error: "method_not_allowed" }, 405, "no-store");
+    }
+    return handleSeoServersPage(request, env, ctx);
+  }
+
+  if (path.startsWith("/servers/")) {
+    const rawId = path.slice("/servers/".length).replace(/\/+$/, "");
+    if (rawId && !rawId.includes("/")) {
+      if (method !== "GET" && method !== "HEAD") {
+        return jsonResponse({ error: "method_not_allowed" }, 405, "no-store");
+      }
+      return handleSeoServerDetailPage(request, env, ctx, rawId);
+    }
+  }
+
+  if (path === "/games" || path === "/games/") {
+    if (method !== "GET" && method !== "HEAD") {
+      return jsonResponse({ error: "method_not_allowed" }, 405, "no-store");
+    }
+    return handleSeoGamesIndexPage(request, env, ctx);
+  }
+
+  if (path.startsWith("/games/")) {
+    const rel = path.slice("/games/".length).replace(/\/+$/, "");
+    const parts = rel.split("/");
+    if (parts.length === 2 && parts[0] && parts[1]) {
+      if (method !== "GET" && method !== "HEAD") {
+        return jsonResponse({ error: "method_not_allowed" }, 405, "no-store");
+      }
+      return handleSeoGameDetailPage(request, env, ctx, parts[0], parts[1]);
+    }
+  }
+
+  if (path === "/download" || path === "/download/") {
+    if (method !== "GET" && method !== "HEAD") {
+      return jsonResponse({ error: "method_not_allowed" }, 405, "no-store");
+    }
+    return handleSeoDownloadPage(request, env, ctx);
+  }
+
+  if (path === "/mirrors" || path === "/mirrors/") {
+    if (method !== "GET" && method !== "HEAD") {
+      return jsonResponse({ error: "method_not_allowed" }, 405, "no-store");
+    }
+    return handleSeoMirrorsPage(request, env, ctx);
+  }
 
   if (path === "/healthz") {
     if (method !== "GET" && method !== "HEAD") {
@@ -501,7 +583,7 @@ async function routeRequest(
 
   // Serve Web Launcher static assets on `/`, `/assets/*`, and SPA routes.
   if (!path.startsWith("/api/")) {
-    const assetResponse = await serveWebLauncherAssets(request, env, path);
+    const assetResponse = await serveWebLauncherAssets(request, env, ctx, path);
     if (assetResponse) {
       return assetResponse;
     }

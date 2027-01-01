@@ -176,16 +176,23 @@ test('favicons, login and titlebar marks match the World Stack master', () => {
       'var(--brand-top, #6fa0ff)',
     ], source);
   };
-  for (const page of ['index.html', 'src/launcher-web.html']) {
-    const doc = JSDOM.fragment(read(page));
+  {
+    const doc = JSDOM.fragment(read('index.html'));
     const favicon = doc.querySelector('link[rel="icon"][type="image/svg+xml"]').getAttribute('href');
     assert.match(favicon, /^data:image\/svg\+xml,/);
     const svg = decodeURIComponent(favicon.slice(favicon.indexOf(',') + 1));
-    checkBoxed(JSDOM.fragment(svg).querySelector('svg'), page);
-    if (page === 'index.html') {
-      assert.equal(doc.querySelector('.wordmark').textContent.trim(), 'DMRun');
-      checkBare(doc.querySelector('.wordmark svg'), 'login');
-    }
+    checkBoxed(JSDOM.fragment(svg).querySelector('svg'), 'index.html');
+    assert.equal(doc.querySelector('.wordmark').textContent.trim(), 'DMRun');
+    checkBare(doc.querySelector('.wordmark svg'), 'login');
+  }
+  {
+    // Launcher Web uses crawlable HTTPS favicon URLs (/favicon.ico + /brand/dmrun-icon.svg + PNGs) for Search engines.
+    const doc = JSDOM.fragment(read('src/launcher-web.html'));
+    assert.equal(doc.querySelector('link[rel="icon"][href="/favicon.ico"]')?.getAttribute('href'), '/favicon.ico');
+    assert.equal(doc.querySelector('link[rel="icon"][type="image/svg+xml"]')?.getAttribute('href'), '/brand/dmrun-icon.svg');
+    assert.equal(doc.querySelector('link[rel="icon"][sizes="48x48"]')?.getAttribute('href'), '/brand/dmrun-icon-48.png');
+    assert.equal(doc.querySelector('link[rel="canonical"]')?.getAttribute('href'), 'https://dmrun.org/');
+    checkBoxed(JSDOM.fragment(read('dist/launcher-web/brand/dmrun-icon.svg')).querySelector('svg'), 'dist/launcher-web/brand/dmrun-icon.svg');
   }
   checkBare(JSDOM.fragment(read('src/native-shell.html')).querySelector('#game-titlebar .gtb-mark'), 'native');
   checkBare(JSDOM.fragment(ICONS.orbit).querySelector('svg'), 'launcher');

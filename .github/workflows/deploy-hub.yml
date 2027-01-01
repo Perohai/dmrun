@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
     paths:
+      - 'client/brand/**'
       - 'client/src/**'
       - 'client/dist/launcher-web/**'
       - 'client/build-launcher-web.mjs'
@@ -105,6 +106,16 @@ jobs:
               "directory": "${GITHUB_WORKSPACE}/client/dist/launcher-web",
               "binding": "ASSETS",
               "run_worker_first": [
+                "/",
+                "/index.html",
+                "/robots.txt",
+                "/sitemap.xml",
+                "/servers",
+                "/servers/*",
+                "/games",
+                "/games/*",
+                "/download",
+                "/mirrors",
                 "/api/*",
                 "/releases/*",
                 "/dl/*",
@@ -154,8 +165,8 @@ jobs:
             echo "Refreshed release manifest cache on ${ORIGIN}"
           fi
           if [[ -n "$ORIGIN" && -n "$CF_ZONE_ID" ]]; then
-            PAYLOAD=$(printf '{"files":["%s/","%s/app.js","%s/style.css","%s/api/v1/releases","%s/api/v1/releases?prefer=global","%s/api/v1/releases?prefer=cn","%s/api/v1/releases/history","%s/api/v1/releases/history?prefer=global","%s/api/v1/releases/history?prefer=cn","%s/releases/latest.json"]}' \
-              "$ORIGIN" "$ORIGIN" "$ORIGIN" "$ORIGIN" "$ORIGIN" "$ORIGIN" "$ORIGIN" "$ORIGIN" "$ORIGIN" "$ORIGIN")
+            PAYLOAD=$(printf '{"files":["%s/","%s/app.js","%s/style.css","%s/favicon.ico","%s/robots.txt","%s/sitemap.xml","%s/site.webmanifest","%s/servers","%s/games","%s/games/Exadv1/SpaceStation13","%s/download","%s/mirrors","%s/api/v1/releases","%s/api/v1/releases?prefer=global","%s/api/v1/releases?prefer=cn","%s/api/v1/releases/history","%s/api/v1/releases/history?prefer=global","%s/api/v1/releases/history?prefer=cn","%s/releases/latest.json"]}' \
+              "$ORIGIN" "$ORIGIN" "$ORIGIN" "$ORIGIN" "$ORIGIN" "$ORIGIN" "$ORIGIN" "$ORIGIN" "$ORIGIN" "$ORIGIN" "$ORIGIN" "$ORIGIN" "$ORIGIN" "$ORIGIN" "$ORIGIN" "$ORIGIN" "$ORIGIN" "$ORIGIN" "$ORIGIN")
             curl -fsS -X POST "https://api.cloudflare.com/client/v4/zones/${CF_ZONE_ID}/purge_cache" \
               -H "Authorization: Bearer ${CF_TOKEN}" \
               -H "Content-Type: application/json" \
@@ -231,6 +242,16 @@ jobs:
               "directory": "${GITHUB_WORKSPACE}/client/dist/launcher-web",
               "binding": "ASSETS",
               "run_worker_first": [
+                "/",
+                "/index.html",
+                "/robots.txt",
+                "/sitemap.xml",
+                "/servers",
+                "/servers/*",
+                "/games",
+                "/games/*",
+                "/download",
+                "/mirrors",
                 "/api/*",
                 "/hub/*",
                 "/releases/*",
@@ -268,8 +289,8 @@ jobs:
           set -euo pipefail
           ORIGIN="${MIRROR_ORIGIN%/}"
           if [[ -n "$ORIGIN" && -n "$CF_ZONE_ID" ]]; then
-            PAYLOAD=$(printf '{"files":["%s/","%s/app.js","%s/style.css","%s/api/v1/releases","%s/api/v1/releases?prefer=cn","%s/api/v1/releases/history","%s/releases/latest.json"]}' \
-              "$ORIGIN" "$ORIGIN" "$ORIGIN" "$ORIGIN" "$ORIGIN" "$ORIGIN" "$ORIGIN")
+            PAYLOAD=$(printf '{"files":["%s/","%s/app.js","%s/style.css","%s/favicon.ico","%s/robots.txt","%s/site.webmanifest","%s/api/v1/releases","%s/api/v1/releases?prefer=cn","%s/api/v1/releases/history","%s/releases/latest.json"]}' \
+              "$ORIGIN" "$ORIGIN" "$ORIGIN" "$ORIGIN" "$ORIGIN" "$ORIGIN" "$ORIGIN" "$ORIGIN" "$ORIGIN" "$ORIGIN")
             curl -fsS -X POST "https://api.cloudflare.com/client/v4/zones/${CF_ZONE_ID}/purge_cache" \
               -H "Authorization: Bearer ${CF_TOKEN}" \
               -H "Content-Type: application/json" \

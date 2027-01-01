@@ -5352,3 +5352,279 @@ fill_live = function() { return "trailing js ignored"; };
     assert.equal(redeemed.json.user.byond_display_key, "C.C.I.A");
   });
 });
+
+describe("16. Edge-Rendered SEO, Sitemap, Robots & Mirror Anti-Duplication", () => {
+  it("serves robots.txt, dynamic SFW sitemap.xml, www 301 redirect, and secondary host noindex", async () => {
+    const h = await createTestHarness({
+      HUB_ISSUER: "https://dmrun.org",
+      GLOBAL_DL_ORIGIN: "https://dmrun.org",
+    });
+
+    // Insert one SFW community server and one 18+ adult server directly into D1
+    const now = h.env.now();
+    await h.env.DB.prepare(
+      `INSERT INTO servers (id, name, address, web_url, tagline, banner_url, codebase, language, tags_json, players, max_players, auth_mode, pubkey_auth, sso_label, online, last_seen_ms, expires_at_ms)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    )
+      .bind(
+        "tianguan13-sfw",
+        "[CN] TianGuan13 Station",
+        "https://spacestation14cn.com/play/",
+        "https://spacestation14cn.com/play/",
+        "Chinese SS13 station running on DMRun",
+        "https://spacestation14cn.com/banners/main.webp",
+        "NovaSector",
+        "zh-CN",
+        JSON.stringify(["CN", "MRP"]),
+        42,
+        200,
+        "email-verify",
+        0,
+        null,
+        1,
+        now,
+        now + 180_000,
+      )
+      .run();
+
+    await h.env.DB.prepare(
+      `INSERT INTO servers (id, name, address, web_url, tagline, banner_url, codebase, language, tags_json, players, max_players, auth_mode, pubkey_auth, sso_label, online, last_seen_ms, expires_at_ms)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    )
+      .bind(
+        "erp-secret",
+        "[18+] NSFW ERP Station",
+        "https://erp.example.org/play/",
+        "https://erp.example.org/play/",
+        "18+ adult ERP server",
+        null,
+        "SS13",
+        "en",
+        JSON.stringify(["18+", "ERP"]),
+        99,
+        200,
+        "open",
+        0,
+        null,
+        1,
+        now,
+        now + 180_000,
+      )
+      .run();
+
+    // Primary host robots.txt
+    const robotsResp = await worker.fetch(new Request("https://dmrun.org/robots.txt"), h.env, h.ctx);
+    assert.equal(robotsResp.status, 200);
+    const robotsTxt = await robotsResp.text();
+    assert.match(robotsTxt, /User-agent: \*/);
+    assert.match(robotsTxt, /Disallow: \/api\//);
+    assert.match(robotsTxt, /Sitemap: https:\/\/dmrun\.org\/sitemap\.xml/);
+
+    // Secondary host robots.txt omits duplicate sitemap
+    const hubRobotsResp = await worker.fetch(new Request("https://hub.dmrun.org/robots.txt"), h.env, h.ctx);
+    assert.equal(hubRobotsResp.status, 200);
+    const hubRobotsTxt = await hubRobotsResp.text();
+    assert.doesNotMatch(hubRobotsTxt, /Sitemap:/);
+
+    // www.dmrun.org 301 canonical redirect
+    const wwwResp = await worker.fetch(new Request("https://www.dmrun.org/servers?ref=1"), h.env, h.ctx);
+    assert.equal(wwwResp.status, 301);
+    assert.equal(wwwResp.headers.get("Location"), "https://dmrun.org/servers?ref=1");
+
+    // Dynamic sitemap.xml includes core pages + SFW server, excludes 18+ server
+    const sitemapResp = await worker.fetch(new Request("https://dmrun.org/sitemap.xml"), h.env, h.ctx);
+    await h.ctx.flush();
+    assert.equal(sitemapResp.status, 200);
+    assert.match(sitemapResp.headers.get("Content-Type") || "", /application\/xml/);
+    const xml = await sitemapResp.text();
+    assert.match(xml, /<loc>https:\/\/dmrun\.org\/<\/loc>/);
+    assert.match(xml, /<loc>https:\/\/dmrun\.org\/servers<\/loc>/);
+    assert.match(xml, /<loc>https:\/\/dmrun\.org\/games<\/loc>/);
+    assert.match(xml, /<loc>https:\/\/dmrun\.org\/games\/Exadv1\/SpaceStation13<\/loc>/);
+    assert.match(xml, /<loc>https:\/\/dmrun\.org\/download<\/loc>/);
+    assert.match(xml, /<loc>https:\/\/dmrun\.org\/mirrors<\/loc>/);
+    assert.match(xml, /<loc>https:\/\/dmrun\.org\/servers\/tianguan13-sfw<\/loc>/);
+    assert.doesNotMatch(xml, /erp-secret/);
+  });
+
+  it("renders SFW SSR pages for /servers, /servers/:id, /games, /games/:a/:g, /download, /mirrors, and enhances /", async () => {
+    const sampleByondPayload =
+      `live_games = { "hub": "Space Station 13", "worlds": [` +
+      `{ "id": 1001, "url": "byond://ss13-sfw.example.org:1337", "status": "<b>TGStation Sybil</b><br>Classic SS13 MRP<br>Players: 88", "players": 88 },` +
+      `{ "id": 1002, "url": "byond://ss13-erp.example.org:1338", "status": "<b>[18+] Adult ERP Keep</b><br>18+ NSFW ERP<br>Players: 140", "players": 140 }` +
+      `] };`;
+
+    const builtHtml = fs.readFileSync(
+      new URL("../../../client/src/launcher-web.html", import.meta.url),
+      "utf8",
+    );
+
+    const h = await createTestHarness({
+      HUB_ISSUER: "https://dmrun.org",
+      GLOBAL_DL_ORIGIN: "https://dmrun.org",
+      RELEASE_VERSION: "0.2.4",
+      RELEASES_MANIFEST_JSON: JSON.stringify({
+        schema_version: 1,
+        version: "0.2.4",
+        published_at: "2026-12-30T10:00:00Z",
+        default_mirror: "global",
+        mirrors: {
+          global: { label: "Global", base_url: "https://dmrun.org/releases", baseUrl: "https://dmrun.org/releases", files: [] },
+          cn: { label: "China", base_url: "https://dmrun.spacestation14cn.com/releases", baseUrl: "https://dmrun.spacestation14cn.com/releases", files: [] },
+        },
+        artifacts: [
+          {
+            id: "win-x64",
+            platform: "windows",
+            arch: "x64",
+            format: "exe",
+            label: "Windows Installer (x64)",
+            label_zh: "Windows 安装包",
+            filename: "DMRun-0.2.4-Setup.exe",
+            sha256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            size_bytes: 25_000_000,
+            url: "https://dmrun.org/releases/DMRun-0.2.4-Setup.exe",
+            urls: {
+              global: "https://dmrun.org/releases/DMRun-0.2.4-Setup.exe",
+              cn: "https://dmrun.spacestation14cn.com/releases/DMRun-0.2.4-Setup.exe",
+            },
+          },
+        ],
+      }),
+      ASSETS: {
+        async fetch(req) {
+          const u = new URL(req.url);
+          if (u.pathname === "/" || u.pathname === "/index.html") {
+            return new Response(builtHtml, {
+              status: 200,
+              headers: { "Content-Type": "text/html; charset=utf-8" },
+            });
+          }
+          return new Response("Not Found", { status: 404 });
+        },
+      },
+      fetchByondHub: async (url) => {
+        const s = String(url);
+        if (s.includes("Exadv1/SpaceStation13")) {
+          return new Response(sampleByondPayload, { status: 200 });
+        }
+        return new Response(`live_games = { "hub": "Empty World", "worlds": [] };`, { status: 200 });
+      },
+    });
+
+    const now = h.env.now();
+    await h.env.DB.prepare(
+      `INSERT INTO servers (id, name, address, web_url, tagline, banner_url, codebase, language, tags_json, players, max_players, auth_mode, pubkey_auth, sso_label, online, last_seen_ms, expires_at_ms)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    )
+      .bind(
+        "tianguan13",
+        "TianGuan13",
+        "https://spacestation14cn.com/play/",
+        "https://spacestation14cn.com/play/",
+        "天关13 社区服",
+        null,
+        "NovaSector",
+        "zh-CN",
+        JSON.stringify(["CN"]),
+        25,
+        200,
+        "email-verify",
+        0,
+        null,
+        1,
+        now,
+        now + 180_000,
+      )
+      .run();
+
+    // 1. Homepage enhances SSR shell with live SFW servers and keeps standard /favicon.ico links
+    const homeResp = await worker.fetch(new Request("https://dmrun.org/"), h.env, h.ctx);
+    await h.ctx.flush();
+    assert.equal(homeResp.status, 200);
+    assert.equal(homeResp.headers.get("Link"), '<https://dmrun.org/>; rel="canonical"');
+    const homeHtml = await homeResp.text();
+    assert.match(homeHtml, /href="\/favicon\.ico"/);
+    assert.match(homeHtml, /TianGuan13/);
+    assert.match(homeHtml, /TGStation Sybil/);
+    assert.doesNotMatch(homeHtml, /Adult ERP Keep/);
+    assert.doesNotMatch(homeHtml, /<!--DMRUN_SEO_LIVE_SERVERS-->/);
+
+    // 2. /servers page lists SFW DMRun + BYOND servers, excludes 18+
+    const serversResp = await worker.fetch(new Request("https://dmrun.org/servers"), h.env, h.ctx);
+    await h.ctx.flush();
+    assert.equal(serversResp.status, 200);
+    const serversHtml = await serversResp.text();
+    assert.match(serversHtml, /TianGuan13/);
+    assert.match(serversHtml, /TGStation Sybil/);
+    assert.doesNotMatch(serversHtml, /Adult ERP Keep/);
+    assert.match(serversHtml, /<link rel="canonical" href="https:\/\/dmrun\.org\/servers">/);
+    assert.match(serversHtml, /application\/ld\+json/);
+
+    // Secondary host hub.dmrun.org gets noindex header
+    const hubServersResp = await worker.fetch(new Request("https://hub.dmrun.org/servers"), h.env, h.ctx);
+    assert.equal(hubServersResp.status, 200);
+    assert.equal(hubServersResp.headers.get("X-Robots-Tag"), "noindex, follow");
+
+    // 3. /servers/:id detail & 404
+    const srvDetail = await worker.fetch(new Request("https://dmrun.org/servers/tianguan13"), h.env, h.ctx);
+    assert.equal(srvDetail.status, 200);
+    assert.match(await srvDetail.text(), /天关13 社区服/);
+
+    const srvMissing = await worker.fetch(new Request("https://dmrun.org/servers/does-not-exist"), h.env, h.ctx);
+    assert.equal(srvMissing.status, 404);
+    assert.equal(srvMissing.headers.get("X-Robots-Tag"), "noindex, follow");
+
+    // 4. /games index, query redirect, /games/Exadv1/SpaceStation13, empty game noindex, invalid 404
+    const gamesResp = await worker.fetch(new Request("https://dmrun.org/games"), h.env, h.ctx);
+    assert.equal(gamesResp.status, 200);
+    assert.match(await gamesResp.text(), /Space Station 13/);
+
+    const gamesQuery = await worker.fetch(new Request("https://dmrun.org/games?game=Exadv1/SpaceStation13"), h.env, h.ctx);
+    assert.equal(gamesQuery.status, 302);
+    assert.equal(gamesQuery.headers.get("Location"), "https://dmrun.org/games/Exadv1/SpaceStation13");
+
+    const ss13Resp = await worker.fetch(new Request("https://dmrun.org/games/Exadv1/SpaceStation13"), h.env, h.ctx);
+    assert.equal(ss13Resp.status, 200);
+    assert.equal(ss13Resp.headers.get("X-Robots-Tag"), null);
+    const ss13Html = await ss13Resp.text();
+    assert.match(ss13Html, /TGStation Sybil/);
+    assert.doesNotMatch(ss13Html, /Adult ERP Keep/);
+
+    const emptyGameResp = await worker.fetch(new Request("https://dmrun.org/games/Nobody/EmptyWorld"), h.env, h.ctx);
+    assert.equal(emptyGameResp.status, 200);
+    assert.equal(emptyGameResp.headers.get("X-Robots-Tag"), "noindex, follow");
+
+    // 5. /download & /mirrors
+    const dlResp = await worker.fetch(new Request("https://dmrun.org/download"), h.env, h.ctx);
+    assert.equal(dlResp.status, 200);
+    const dlHtml = await dlResp.text();
+    assert.match(dlHtml, /DMRun-0\.2\.4-Setup\.exe/);
+    assert.match(dlHtml, /SoftwareApplication/);
+
+    const mirResp = await worker.fetch(new Request("https://dmrun.org/mirrors"), h.env, h.ctx);
+    assert.equal(mirResp.status, 200);
+    assert.match(await mirResp.text(), /DMRun Primary Hub/);
+
+    // 6. Mirror Worker prevents duplicate indexing & redirects SEO pages to canonical dmrun.org
+    const mirrorCtx = createTestContext();
+    const mirrorEnv = {
+      UPSTREAM_HUB_ORIGIN: "https://dmrun.org",
+      ASSETS: h.env.ASSETS,
+    };
+    const mHome = await mirrorWorker.fetch(new Request("https://dmrun.spacestation14cn.com/"), mirrorEnv, mirrorCtx);
+    assert.equal(mHome.status, 200);
+    assert.equal(mHome.headers.get("X-Robots-Tag"), "noindex, follow");
+    assert.equal(mHome.headers.get("Link"), '<https://dmrun.org/>; rel="canonical"');
+
+    const mRobots = await mirrorWorker.fetch(new Request("https://dmrun.spacestation14cn.com/robots.txt"), mirrorEnv, mirrorCtx);
+    assert.equal(mRobots.status, 200);
+    const mRobotsTxt = await mRobots.text();
+    assert.match(mRobotsTxt, /Disallow: \/hub\//);
+    assert.doesNotMatch(mRobotsTxt, /Sitemap:/);
+
+    const mServers = await mirrorWorker.fetch(new Request("https://dmrun.spacestation14cn.com/servers"), mirrorEnv, mirrorCtx);
+    assert.equal(mServers.status, 301);
+    assert.equal(mServers.headers.get("Location"), "https://dmrun.org/servers");
+  });
+});
