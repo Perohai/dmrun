@@ -6,7 +6,7 @@ import { WebGPUCompositor } from '../dist/wgpu-compositor.js';
 import { GLTextures } from '../dist/gl-textures.js';
 import { displacementRegion, scaleGPUSprite } from '../dist/gpu-types.js';
 import { classifyGpuTier } from '../dist/gpu-info.js';
-import { scaledRelayContentBounds, relayBoundsClip } from '../dist/gpu-sprite-bounds.js';
+import { coalesceNonOverlappingSpriteBlends, scaledRelayContentBounds, relayBoundsClip } from '../dist/gpu-sprite-bounds.js';
 import { filterSources, RenderRevisions } from '../dist/render-cache.js';
 import { icons, rawPixels, SceneAtlasPrefetch } from '../dist/sprites.js';
 
@@ -3067,4 +3067,52 @@ test('GLCompositor isolates oriented clips in rotating tail without re-uploading
   textures.endFrame();
   textures.dispose();
   gpu.dispose();
+});
+
+test('coalesceNonOverlappingSpriteBlends collapses flooded liquid+shine runs and preserves overlap Z-order', () => {
+  const img = surface(32, 32);
+  const flooded = [];
+  for (let i = 0; i < 200; i++) {
+    const x = (i % 20) * 32;
+    const y = Math.floor(i / 20) * 32;
+    flooded.push({ image: img, x, y, width: 32, height: 32, alpha: 1, blend: 0 });
+    flooded.push({ image: img, x, y, width: 32, height: 32, alpha: 0.125, blend: 2 });
+  }
+  const compacted = coalesceNonOverlappingSpriteBlends(flooded);
+  assert.equal(compacted.length, 400);
+  let runs = 1;
+  for (let i = 1; i < compacted.length; i++) {
+    if (compacted[i].blend !== compacted[i - 1].blend) runs++;
+  }
+  assert.equal(runs, 2, '400 alternating non-overlapping liquid+shine sprites must collapse to 2 blend runs');
+  assert.equal(compacted[0].blend, 0);
+  assert.equal(compacted[199].blend, 0);
+  assert.equal(compacted[200].blend, 2);
+  assert.equal(compacted[399].blend, 2);
+
+  // Overlapping sprite on tile A after tile A's BLEND_ADD shine must remain after shine!
+  const a0 = { image: img, x: 0, y: 0, width: 32, height: 32, alpha: 1, blend: 0 };
+  const a1 = { image: img, x: 0, y: 0, width: 32, height: 32, alpha: 0.2, blend: 2 };
+  const b0 = { image: img, x: 32, y: 0, width: 32, height: 32, alpha: 1, blend: 0 };
+  const b1 = { image: img, x: 32, y: 0, width: 32, height: 32, alpha: 0.2, blend: 2 };
+  const aTop = { image: img, x: 0, y: 0, width: 32, height: 32, alpha: 1, blend: 0 };
+  const ordered = coalesceNonOverlappingSpriteBlends([a0, a1, b0, b1, aTop]);
+  assert.deepEqual(ordered, [a0, b0, a1, b1, aTop]);
+
+  // Oversized sprite (> 16 cells) must act as a full Z-order barrier: `c0` (blend 0) cannot
+  // move before `big` (blend 2), while disjoint `c1` (blend 2) can safely append after `big`,
+  // and overlapping `c1Overlap` (at `c0`'s tile) must stay strictly after `c0`.
+  const big = { image: img, x: 0, y: 0, width: 512, height: 512, alpha: 0.2, blend: 2 };
+  const c0 = { image: img, x: 256, y: 0, width: 32, height: 32, alpha: 1, blend: 0 };
+  const c1 = { image: img, x: 288, y: 0, width: 32, height: 32, alpha: 0.2, blend: 2 };
+  const barrierOut = coalesceNonOverlappingSpriteBlends([a0, big, c0, c1]);
+  assert.deepEqual(barrierOut, [a0, big, c1, c0], 'c0 must stay after oversized big while disjoint c1 batches after big');
+
+  const c1Overlap = { image: img, x: 256, y: 0, width: 32, height: 32, alpha: 0.2, blend: 2 };
+  const overlapBarrierIn = [a0, big, c0, c1Overlap];
+  assert.equal(
+    coalesceNonOverlappingSpriteBlends(overlapBarrierIn),
+    overlapBarrierIn,
+    'overlapping sprites behind an oversized barrier must preserve exact order',
+  );
 });

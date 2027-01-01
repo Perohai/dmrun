@@ -1617,6 +1617,8 @@ struct MultiPlaneScratch {
     pending_scene_composites: Vec<(usize, usize, u32)>,
     /// Reusable scratch maps/sets for zero-copy `inline_simple_sprite_targets`.
     inline_scratch: planes::InlineTargetScratch,
+    /// Reusable scratch tables for non-overlapping alternating `blend_bucket` sprite compaction.
+    sprite_bucket_scratch: planes::SpriteBucketScratch,
     /// Zero-copy identity relay aliases (`pid -> root_src_pid`) resolved before liveness coloring.
     identity_aliases: HashMap<i32, i32>,
     /// Single-consumer `*` planes inlined directly into their unique consumer's RenderPass (`src_pid -> dst_pid`).
@@ -3442,6 +3444,7 @@ impl WgpuCompositor {
 
         if needs_plane_pipeline {
             self.inline_simple_sprite_targets();
+            self.coalesce_non_overlapping_sprite_buckets();
         }
 
         // Grow persistent GPU storage buffers only if needed (zero per-frame allocations!).

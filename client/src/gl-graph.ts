@@ -1,6 +1,6 @@
 import { cacheKey as structuralKey } from './render-cache.js';
 import { spriteDamage, unionDamage } from './plane-damage.js';
-import { isEmptyBounds, type SurfaceBounds } from './gpu-sprite-bounds.js';
+import { coalesceNonOverlappingSpriteBlends, isEmptyBounds, type SurfaceBounds } from './gpu-sprite-bounds.js';
 import { hasBeams, UltraWorld, upscalerMode } from './ultra-pipeline.js';
 import { qualityPreset, worldBackingSize, worldEffects, protectPresentation, reconstructsWorldPixels, type MapSize, type GraphicsQuality } from './graphics-quality.js';
 import { IDENTITY_COLOR, displacementRegion, PostPass, scaleGPUTransform } from './gpu-types.js';
@@ -571,7 +571,7 @@ export class GLPlaneGraph {
           image => this.gpu.surfaceWrite!(image), image => this.gpu.surfaceBounds!(image), old?.snapshots);
         if (!region || !isEmptyBounds(region)) {
           const area = region && (region[2] - region[0]) * (region[3] - region[1]);
-          this.gpu.sprites(surface, sprites, true, 1, 1, area !== undefined && area < w * h * 0.8 ? region : undefined);
+          this.gpu.sprites(surface, coalesceNonOverlappingSpriteBlends(sprites), true, 1, 1, area !== undefined && area < w * h * 0.8 ? region : undefined);
         }
         if (!old) {
           this.retainedSurfaces.add(surface);
@@ -582,7 +582,7 @@ export class GLPlaneGraph {
       }
     }
     const surface = this.takeFor(w, h);
-    this.gpu.sprites(surface, sprites, true, sx, sy);
+    this.gpu.sprites(surface, coalesceNonOverlappingSpriteBlends(sprites), true, sx, sy);
     return { surface, owned: true };
   }
 
@@ -1652,7 +1652,7 @@ export class GLPlaneGraph {
     if (sprites.length) {
       if (directTarget) {
         directTarget.premultiplied = true;
-        this.gpu.sprites(directTarget, sprites, false, sx, sy);
+        this.gpu.sprites(directTarget, coalesceNonOverlappingSpriteBlends(sprites), false, sx, sy);
         directTarget.premultiplied = false;
         output = directTarget;
         owned = false;

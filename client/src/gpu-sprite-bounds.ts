@@ -86,3 +86,123 @@ export function relayBoundsClip(bounds: SurfaceBounds, sprite: GPUSprite, sx = 1
   }
   return undefined;
 }
+
+const CELL_SIZE = 32;
+const MAX_SPRITE_CELLS = 16;
+const CELL_BIAS = 1_048_576;
+const CELL_STRIDE = 2_097_152;
+
+function spriteClipKey(clip: GPUSprite['clip']): string {
+  return clip ? `${clip[0]},${clip[1]},${clip[2]},${clip[3]}` : '';
+}
+
+function spriteCellBounds(sprite: GPUSprite): [number, number, number, number] | null {
+  if (sprite.transform || sprite.corners) return null;
+  let x0 = Math.min(sprite.x, sprite.x + sprite.width);
+  let x1 = Math.max(sprite.x, sprite.x + sprite.width);
+  let y0 = Math.min(sprite.y, sprite.y + sprite.height);
+  let y1 = Math.max(sprite.y, sprite.y + sprite.height);
+  if (sprite.clip) {
+    const [cx, cy, cw, ch] = sprite.clip;
+    x0 = Math.max(x0, cx);
+    y0 = Math.max(y0, cy);
+    x1 = Math.max(x0, Math.min(x1, cx + cw));
+    y1 = Math.max(y0, Math.min(y1, cy + ch));
+  }
+  if (!Number.isFinite(x0) || !Number.isFinite(y0) || !Number.isFinite(x1) || !Number.isFinite(y1)) {
+    return null;
+  }
+  const cx0 = Math.floor(x0 / CELL_SIZE);
+  const cy0 = Math.floor(y0 / CELL_SIZE);
+  const cx1 = Math.floor(Math.max(x0, x1 - 5e-4) / CELL_SIZE);
+  const cy1 = Math.floor(Math.max(y0, y1 - 5e-4) / CELL_SIZE);
+  if (cx1 < cx0 || cy1 < cy0) return null;
+  if ((cx1 - cx0 + 1) * (cy1 - cy0 + 1) > MAX_SPRITE_CELLS) return null;
+  if (cx0 < -CELL_BIAS || cy0 < -CELL_BIAS || cx1 >= CELL_BIAS || cy1 >= CELL_BIAS) return null;
+  return [cx0, cy0, cx1, cy1];
+}
+
+/**
+ * Compact alternating non-overlapping sprite blend runs (e.g. per-tile liquid base + `BLEND_ADD`
+ * shine overlays) into minimal same-blend batches while strictly preserving Painter's Algorithm
+ * Z-order across any overlapping sprites. Zero-allocation O(N) fast path when fewer than 2
+ * blend/clip transitions occur.
+ */
+export function coalesceNonOverlappingSpriteBlends(sprites: readonly GPUSprite[]): readonly GPUSprite[] {
+  const n = sprites.length;
+  if (n < 3) return sprites;
+
+  let runs = 1;
+  let prevBlend = sprites[0].blend;
+  let prevClip = spriteClipKey(sprites[0].clip);
+  for (let i = 1; i < n; i++) {
+    const b = sprites[i].blend;
+    const c = spriteClipKey(sprites[i].clip);
+    if (b !== prevBlend || c !== prevClip) {
+      runs++;
+      prevBlend = b;
+      prevClip = c;
+    }
+  }
+  if (runs < 3) return sprites;
+
+  const cellLastBucket = new Map<number, number>();
+  const buckets: { blend: number; clipKey: string; list: GPUSprite[] }[] = [];
+  let globalBarrier = -1;
+
+  for (let i = 0; i < n; i++) {
+    const sprite = sprites[i];
+    const b = sprite.blend;
+    const clipKey = spriteClipKey(sprite.clip);
+    const cells = spriteCellBounds(sprite);
+    let minBucket = 0;
+    if (cells) {
+      let blocker = globalBarrier;
+      const [cx0, cy0, cx1, cy1] = cells;
+      for (let cy = cy0; cy <= cy1; cy++) {
+        for (let cx = cx0; cx <= cx1; cx++) {
+          const hit = cellLastBucket.get((cx + CELL_BIAS) * CELL_STRIDE + (cy + CELL_BIAS));
+          if (hit !== undefined && hit > blocker) blocker = hit;
+        }
+      }
+      minBucket = blocker >= 0 ? blocker : 0;
+    } else {
+      minBucket = Math.max(0, buckets.length - 1);
+    }
+
+    let chosen = -1;
+    for (let k = minBucket; k < buckets.length; k++) {
+      if (buckets[k].blend === b && buckets[k].clipKey === clipKey) {
+        chosen = k;
+        break;
+      }
+    }
+    if (chosen >= 0) {
+      buckets[chosen].list.push(sprite);
+    } else {
+      chosen = buckets.length;
+      buckets.push({ blend: b, clipKey, list: [sprite] });
+    }
+
+    if (cells) {
+      const [cx0, cy0, cx1, cy1] = cells;
+      for (let cy = cy0; cy <= cy1; cy++) {
+        for (let cx = cx0; cx <= cx1; cx++) {
+          cellLastBucket.set((cx + CELL_BIAS) * CELL_STRIDE + (cy + CELL_BIAS), chosen);
+        }
+      }
+    } else if (chosen > globalBarrier) {
+      globalBarrier = chosen;
+    }
+  }
+
+  if (buckets.length >= runs) return sprites;
+
+  const out: GPUSprite[] = new Array(n);
+  let cursor = 0;
+  for (let k = 0; k < buckets.length; k++) {
+    const list = buckets[k].list;
+    for (let j = 0; j < list.length; j++) out[cursor++] = list[j];
+  }
+  return out;
+}

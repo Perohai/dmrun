@@ -1673,8 +1673,18 @@ fn validate_inline_relays_in_items(
                     };
                     let ok = existing_stages + run.as_slice().len() <= 4096
                         && run.as_slice().iter().all(|cm| {
-                            cm.cm_offset[3].abs() <= 1e-5
-                                && (src_alpha >= 0.999 || cm_commutes_with_alpha(cm))
+                            // Positive alpha offsets materialize opaque pixels outside the sprite
+                            // silhouette on an offscreen texture, whereas zero or negative alpha
+                            // offsets (such as TG13 `partially_block_emissives` glass floor alpha
+                            // thresholding) clamp transparent pixels back to `a = 0` — provided
+                            // RGB offsets are also non-positive so subsequent color stages see
+                            // `(0, 0, 0, 0)` just like after premultiplied offscreen round-trip.
+                            let alpha_safe = cm.cm_offset[3] <= 1e-5
+                                && (cm.cm_offset[3] >= -1e-5
+                                    || (cm.cm_offset[0] <= 1e-5
+                                        && cm.cm_offset[1] <= 1e-5
+                                        && cm.cm_offset[2] <= 1e-5));
+                            alpha_safe && (src_alpha >= 0.999 || cm_commutes_with_alpha(cm))
                         });
                     if !ok {
                         candidates.remove(source_target);
@@ -2052,17 +2062,258 @@ pub(super) fn inline_simple_sprite_targets_impl(
     rewrote
 }
 
+#[derive(Default)]
+pub(super) struct SpriteBucketScratch {
+    cell_last_bucket: FastHashMap<(i32, i32), usize>,
+    buckets: Vec<(u8, Vec<u32>)>,
+    bucket_count: usize,
+    pids: Vec<i32>,
+}
+
+/// Compute the conservative 32×32 logical-pixel cell range covered by a sprite instance,
+/// matching `vs_sprite_atlas` (`shaders.wgsl`). Returns `None` for oversized (> 16 cells) or
+/// non-finite sprites so they act as full Z-order barriers.
+#[inline]
+fn sprite_instance_cells(inst: &SpriteInstanceCompact) -> Option<(i32, i32, i32, i32)> {
+    let [x, y, w, h] = inst.pos_size;
+    let [a, b, d, e] = inst.affine_abcd;
+    let (mut x0, mut y0, mut x1, mut y1) = if a == 1.0 && b == 0.0 && d == 0.0 && e == 1.0 {
+        (x.min(x + w), y.min(y + h), x.max(x + w), y.max(y + h))
+    } else {
+        let cx = x + w * 0.5;
+        let cy = y + h * 0.5;
+        let hx = w.abs() * 0.5;
+        let hy = h.abs() * 0.5;
+        let rx = a.abs() * hx + b.abs() * hy;
+        let ry = d.abs() * hx + e.abs() * hy;
+        (cx - rx, cy - ry, cx + rx, cy + ry)
+    };
+    if inst.clip_rect[2] > inst.clip_rect[0] && inst.clip_rect[3] > inst.clip_rect[1] {
+        x0 = x0.max(inst.clip_rect[0]);
+        y0 = y0.max(inst.clip_rect[1]);
+        x1 = x1.min(inst.clip_rect[2]).max(x0);
+        y1 = y1.min(inst.clip_rect[3]).max(y0);
+    }
+    if !x0.is_finite() || !y0.is_finite() || !x1.is_finite() || !y1.is_finite() {
+        return None;
+    }
+    const CELL_SIZE: f32 = 32.0;
+    const MAX_SPRITE_CELLS: i64 = 16;
+    let cx0 = (x0 / CELL_SIZE).floor() as i32;
+    let cy0 = (y0 / CELL_SIZE).floor() as i32;
+    let cx1 = ((x1 - 5e-4).max(x0) / CELL_SIZE).floor() as i32;
+    let cy1 = ((y1 - 5e-4).max(y0) / CELL_SIZE).floor() as i32;
+    if cx1 < cx0 || cy1 < cy0 {
+        return None;
+    }
+    let span_x = (cx1 as i64) - (cx0 as i64) + 1;
+    let span_y = (cy1 as i64) - (cy0 as i64) + 1;
+    if span_x.saturating_mul(span_y) > MAX_SPRITE_CELLS {
+        return None;
+    }
+    Some((cx0, cy0, cx1, cy1))
+}
+
+fn coalesce_sprite_items_in_vec(
+    items: &mut Vec<PlaneDrawItem>,
+    instances: &mut Vec<SpriteInstanceCompact>,
+    scratch: &mut SpriteBucketScratch,
+) -> bool {
+    let mut changed = false;
+    // Recurse into any nested groups first.
+    for item in items.iter_mut() {
+        if let PlaneDrawItem::Group(g) = item {
+            if coalesce_sprite_items_in_vec(&mut g.items, instances, scratch) {
+                changed = true;
+            }
+        }
+    }
+
+    // Fast path: skip allocation unless there is at least one contiguous run of >= 3 `Sprites` items
+    // (i.e., alternating `blend_bucket` transitions such as per-tile `liquid_turf` base + `BLEND_ADD` shine).
+    let mut has_candidate_run = false;
+    let mut run_len = 0usize;
+    for item in items.iter() {
+        if matches!(item, PlaneDrawItem::Sprites { .. }) {
+            run_len += 1;
+            if run_len >= 3 {
+                has_candidate_run = true;
+                break;
+            }
+        } else {
+            run_len = 0;
+        }
+    }
+    if !has_candidate_run {
+        return changed;
+    }
+
+    let old = std::mem::take(items);
+    items.reserve(old.len());
+    let mut i = 0usize;
+    while i < old.len() {
+        if !matches!(old[i], PlaneDrawItem::Sprites { .. }) {
+            items.push(old[i].clone());
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < old.len() && matches!(old[i], PlaneDrawItem::Sprites { .. }) {
+            i += 1;
+        }
+        let count = i - start;
+        if count < 3 {
+            items.extend_from_slice(&old[start..i]);
+            continue;
+        }
+
+        scratch.cell_last_bucket.clear();
+        for b in scratch.buckets.iter_mut().take(scratch.bucket_count) {
+            b.1.clear();
+        }
+        scratch.bucket_count = 0;
+        let mut global_barrier: Option<usize> = None;
+
+        for item in &old[start..i] {
+            let PlaneDrawItem::Sprites {
+                blend_bucket,
+                range,
+            } = item
+            else {
+                unreachable!();
+            };
+            let bb = *blend_bucket;
+            for idx in range.clone() {
+                let Some(inst) = instances.get(idx as usize) else {
+                    continue;
+                };
+                let cell_bounds = sprite_instance_cells(inst);
+                let min_bucket = match cell_bounds {
+                    Some((cx0, cy0, cx1, cy1)) => {
+                        let mut blocker = global_barrier;
+                        for cy in cy0..=cy1 {
+                            for cx in cx0..=cx1 {
+                                if let Some(&b_idx) = scratch.cell_last_bucket.get(&(cx, cy)) {
+                                    blocker = Some(blocker.map_or(b_idx, |cur| cur.max(b_idx)));
+                                }
+                            }
+                        }
+                        blocker.unwrap_or(0)
+                    }
+                    None => scratch.bucket_count.saturating_sub(1),
+                };
+
+                let chosen = (min_bucket..scratch.bucket_count)
+                    .find(|&k| scratch.buckets[k].0 == bb);
+                let target = match chosen {
+                    Some(k) => {
+                        scratch.buckets[k].1.push(idx);
+                        k
+                    }
+                    None => {
+                        let k = scratch.bucket_count;
+                        scratch.bucket_count += 1;
+                        if k < scratch.buckets.len() {
+                            scratch.buckets[k].0 = bb;
+                            scratch.buckets[k].1.clear();
+                            scratch.buckets[k].1.push(idx);
+                        } else {
+                            scratch.buckets.push((bb, vec![idx]));
+                        }
+                        k
+                    }
+                };
+
+                match cell_bounds {
+                    Some((cx0, cy0, cx1, cy1)) => {
+                        for cy in cy0..=cy1 {
+                            for cx in cx0..=cx1 {
+                                scratch.cell_last_bucket.insert((cx, cy), target);
+                            }
+                        }
+                    }
+                    None => {
+                        global_barrier = Some(global_barrier.map_or(target, |cur| cur.max(target)));
+                    }
+                }
+            }
+        }
+
+        if scratch.bucket_count < count {
+            changed = true;
+            for k in 0..scratch.bucket_count {
+                let bb = scratch.buckets[k].0;
+                let new_start = instances.len() as u32;
+                let len = scratch.buckets[k].1.len();
+                instances.reserve(len);
+                for &src_idx in &scratch.buckets[k].1 {
+                    let inst = instances[src_idx as usize];
+                    instances.push(inst);
+                }
+                let new_end = instances.len() as u32;
+                if new_end > new_start {
+                    items.push(PlaneDrawItem::Sprites {
+                        blend_bucket: bb,
+                        range: new_start..new_end,
+                    });
+                }
+            }
+        } else {
+            items.extend_from_slice(&old[start..i]);
+        }
+    }
+    changed
+}
+
+pub(super) fn coalesce_non_overlapping_sprite_buckets_impl(
+    plane_items: &mut HashMap<i32, Vec<PlaneDrawItem>>,
+    instances: &mut Vec<SpriteInstanceCompact>,
+    scratch: &mut SpriteBucketScratch,
+) -> bool {
+    scratch.pids.clear();
+    scratch.pids.extend(plane_items.keys().copied());
+    scratch.pids.sort_unstable();
+    let mut changed = false;
+    for i in 0..scratch.pids.len() {
+        let pid = scratch.pids[i];
+        if let Some(items) = plane_items.get_mut(&pid) {
+            if coalesce_sprite_items_in_vec(items, instances, scratch) {
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
 impl WgpuCompositor {
     pub(super) fn inline_simple_sprite_targets(&mut self) {
         let mut scratch = std::mem::take(&mut self.mp_scratch.inline_scratch);
-        inline_simple_sprite_targets_impl(
-            &self.cached_plane_masters,
+        // Iterate up to 4 fixed-point passes so chained single-sprite targets (such as TG13's
+        // 3-step `partially_block_emissives` chain on glass floors: `partial_emissive_block_*` ->
+        // `*emissive_block_alpha_down_*` -> `*emissive_block_alpha_up_*` -> `EMISSIVE_PLANE`)
+        // collapse completely into 1 batched sprite instance with zero offscreen RenderPasses.
+        for _ in 0..4 {
+            if !inline_simple_sprite_targets_impl(
+                &self.cached_plane_masters,
+                &mut self.scratch_plane_items,
+                &mut self.scratch_instances,
+                &mut self.scratch_cms,
+                &mut scratch,
+            ) {
+                break;
+            }
+        }
+        self.mp_scratch.inline_scratch = scratch;
+    }
+
+    pub(super) fn coalesce_non_overlapping_sprite_buckets(&mut self) {
+        let mut scratch = std::mem::take(&mut self.mp_scratch.sprite_bucket_scratch);
+        coalesce_non_overlapping_sprite_buckets_impl(
             &mut self.scratch_plane_items,
             &mut self.scratch_instances,
-            &mut self.scratch_cms,
             &mut scratch,
         );
-        self.mp_scratch.inline_scratch = scratch;
+        self.mp_scratch.sprite_bucket_scratch = scratch;
     }
 
     fn ensure_clear_transparent_pipeline(&mut self, device: &wgpu::Device) -> wgpu::RenderPipeline {
@@ -3856,6 +4107,7 @@ impl WgpuCompositor {
 
                 let mut atlas_bg_bound = false;
                 let mut cur_linear: Option<bool> = None;
+                let mut cur_pipe_idx: Option<usize> = None;
                 let mut relay_cursor = 0usize;
                 for (offset_idx, item) in items[start..i].iter().enumerate() {
                     let abs_idx = start + offset_idx;
@@ -3879,7 +4131,10 @@ impl WgpuCompositor {
                                 );
                                 cur_linear = Some(want_linear);
                             }
-                            rpass.set_pipeline(&self.atlas_pipelines[pipe_idx]);
+                            if cur_pipe_idx != Some(pipe_idx) {
+                                rpass.set_pipeline(&self.atlas_pipelines[pipe_idx]);
+                                cur_pipe_idx = Some(pipe_idx);
+                            }
                             rpass.draw(0..6, range.clone());
                             *draw_calls += 1;
                             *sprite_draw_calls += 1;
@@ -3892,6 +4147,7 @@ impl WgpuCompositor {
                                 relay_cursor += 1;
                                 atlas_bg_bound = false;
                                 cur_linear = None;
+                                cur_pipe_idx = None;
                                 match rel.kind {
                                     PreparedRelayKind::DirectFullscreen => {
                                         let bg = &self.cached_post_bgs[&(rel.src_key, rel.src_key)];
@@ -8383,5 +8639,354 @@ mod tests {
                 "fallback lighting lookup must iterate sorted mp.live and pick lowest plane ID deterministically"
             );
         }
+    }
+
+    #[test]
+    fn coalesce_non_overlapping_sprite_buckets_collapses_flooded_liquid_shine_draws() {
+        let mut instances = Vec::new();
+        let mut items = Vec::new();
+        // Simulate 200 flooded `liquid_turf` tiles on `FLOOR_PLANE`: each tile emits a base
+        // `BLEND_DEFAULT` (bucket 0) sprite followed by an additive `shine` (bucket 1) sprite.
+        for tile in 0..200 {
+            let tx = (tile % 20) as f32 * 32.0;
+            let ty = (tile / 20) as f32 * 32.0;
+            let base_idx = instances.len() as u32;
+            instances.push(dummy_sprite(tx, ty));
+            items.push(PlaneDrawItem::Sprites {
+                blend_bucket: 0,
+                range: base_idx..(base_idx + 1),
+            });
+            let shine_idx = instances.len() as u32;
+            instances.push(dummy_sprite(tx, ty));
+            items.push(PlaneDrawItem::Sprites {
+                blend_bucket: 1,
+                range: shine_idx..(shine_idx + 1),
+            });
+        }
+        assert_eq!(items.len(), 400);
+
+        let mut plane_items = HashMap::new();
+        plane_items.insert(-4, items);
+        let mut scratch = SpriteBucketScratch::default();
+        assert!(coalesce_non_overlapping_sprite_buckets_impl(
+            &mut plane_items,
+            &mut instances,
+            &mut scratch,
+        ));
+
+        let compacted = &plane_items[&-4];
+        assert_eq!(
+            compacted.len(),
+            2,
+            "400 alternating non-overlapping liquid+shine draws must collapse into 2 instanced batches"
+        );
+        match (&compacted[0], &compacted[1]) {
+            (
+                PlaneDrawItem::Sprites {
+                    blend_bucket: b0,
+                    range: r0,
+                },
+                PlaneDrawItem::Sprites {
+                    blend_bucket: b1,
+                    range: r1,
+                },
+            ) => {
+                assert_eq!(*b0, 0);
+                assert_eq!(r0.len(), 200);
+                assert_eq!(*b1, 1);
+                assert_eq!(r1.len(), 200);
+            }
+            _ => panic!("expected 2 Sprites items"),
+        }
+    }
+
+    #[test]
+    fn coalesce_non_overlapping_sprite_buckets_preserves_overlap_and_barrier_z_order() {
+        // Tile A (0,0): base(0), shine(1), decal_on_top(0) — decal MUST stay after shine!
+        // Tile B (32,0): base(0), shine(1) — joins buckets 0 & 1 without crossing tile A's decal.
+        let mut instances = vec![
+            dummy_sprite(0.0, 0.0),  // 0: A base (bucket 0)
+            dummy_sprite(0.0, 0.0),  // 1: A shine (bucket 1)
+            dummy_sprite(32.0, 0.0), // 2: B base (bucket 0)
+            dummy_sprite(32.0, 0.0), // 3: B shine (bucket 1)
+            dummy_sprite(0.0, 0.0),  // 4: A decal on top (bucket 0)
+        ];
+        // Tag tint_rgba so we can verify exact per-instance ordering.
+        for (i, inst) in instances.iter_mut().enumerate() {
+            inst.tint_rgba = 0x1000_0000 + i as u32;
+        }
+        let mut plane_items = HashMap::new();
+        plane_items.insert(
+            -4,
+            vec![
+                PlaneDrawItem::Sprites { blend_bucket: 0, range: 0..1 },
+                PlaneDrawItem::Sprites { blend_bucket: 1, range: 1..2 },
+                PlaneDrawItem::Sprites { blend_bucket: 0, range: 2..3 },
+                PlaneDrawItem::Sprites { blend_bucket: 1, range: 3..4 },
+                PlaneDrawItem::Sprites { blend_bucket: 0, range: 4..5 },
+            ],
+        );
+        let mut scratch = SpriteBucketScratch::default();
+        assert!(coalesce_non_overlapping_sprite_buckets_impl(
+            &mut plane_items,
+            &mut instances,
+            &mut scratch,
+        ));
+        let out = &plane_items[&-4];
+        assert_eq!(out.len(), 3, "must yield [bucket 0: A,B], [bucket 1: A,B], [bucket 0: A decal]");
+        let tags: Vec<(u8, Vec<u32>)> = out
+            .iter()
+            .map(|it| match it {
+                PlaneDrawItem::Sprites {
+                    blend_bucket,
+                    range,
+                } => (
+                    *blend_bucket,
+                    range
+                        .clone()
+                        .map(|idx| instances[idx as usize].tint_rgba - 0x1000_0000)
+                        .collect(),
+                ),
+                _ => unreachable!(),
+            })
+            .collect();
+        assert_eq!(tags, vec![(0, vec![0, 2]), (1, vec![1, 3]), (0, vec![4])]);
+
+        // Oversized (> 16 cells) sprite must act as a full Z-order barrier: sprite 2 (bucket 0)
+        // cannot move before `big` (bucket 1), while disjoint sprite 3 (bucket 1) can batch after
+        // `big`, and an overlapping sprite behind `big` stays at 4 draws.
+        let mut big = dummy_sprite(0.0, 0.0);
+        big.pos_size = [0.0, 0.0, 512.0, 512.0];
+        big.tint_rgba = 0x2000_0001;
+        let mut instances2 = vec![
+            dummy_sprite(0.0, 0.0),   // 0 (bucket 0)
+            big,                       // 1 oversized (bucket 1)
+            dummy_sprite(256.0, 0.0), // 2 (bucket 0) — covered by big, must NOT move before 1
+            dummy_sprite(288.0, 0.0), // 3 (bucket 1) — disjoint from 2, validly appends after 1
+        ];
+        for (i, inst) in instances2.iter_mut().enumerate() {
+            inst.tint_rgba = 0x2000_0000 + i as u32;
+        }
+        let mut pm2 = HashMap::new();
+        pm2.insert(
+            -4,
+            vec![
+                PlaneDrawItem::Sprites { blend_bucket: 0, range: 0..1 },
+                PlaneDrawItem::Sprites { blend_bucket: 1, range: 1..2 },
+                PlaneDrawItem::Sprites { blend_bucket: 0, range: 2..3 },
+                PlaneDrawItem::Sprites { blend_bucket: 1, range: 3..4 },
+            ],
+        );
+        assert!(coalesce_non_overlapping_sprite_buckets_impl(
+            &mut pm2,
+            &mut instances2,
+            &mut scratch,
+        ));
+        let tags2: Vec<(u8, Vec<u32>)> = pm2[&-4]
+            .iter()
+            .map(|it| match it {
+                PlaneDrawItem::Sprites {
+                    blend_bucket,
+                    range,
+                } => (
+                    *blend_bucket,
+                    range
+                        .clone()
+                        .map(|idx| instances2[idx as usize].tint_rgba - 0x2000_0000)
+                        .collect(),
+                ),
+                _ => unreachable!(),
+            })
+            .collect();
+        assert_eq!(tags2, vec![(0, vec![0]), (1, vec![1, 3]), (0, vec![2])]);
+
+        // Overlapping sprite at (256, 0) behind `big` must stay strictly after sprite 2 (4 draws).
+        let mut instances3 = vec![
+            dummy_sprite(0.0, 0.0),   // 0 (bucket 0)
+            big,                       // 1 oversized (bucket 1)
+            dummy_sprite(256.0, 0.0), // 2 (bucket 0)
+            dummy_sprite(256.0, 0.0), // 3 (bucket 1) — overlaps 2!
+        ];
+        let mut pm3 = HashMap::new();
+        pm3.insert(
+            -4,
+            vec![
+                PlaneDrawItem::Sprites { blend_bucket: 0, range: 0..1 },
+                PlaneDrawItem::Sprites { blend_bucket: 1, range: 1..2 },
+                PlaneDrawItem::Sprites { blend_bucket: 0, range: 2..3 },
+                PlaneDrawItem::Sprites { blend_bucket: 1, range: 3..4 },
+            ],
+        );
+        assert!(!coalesce_non_overlapping_sprite_buckets_impl(
+            &mut pm3,
+            &mut instances3,
+            &mut scratch,
+        ));
+        assert_eq!(pm3[&-4].len(), 4);
+    }
+
+    #[test]
+    fn inline_simple_sprite_targets_collapses_glass_floor_partial_emissive_chain() {
+        let masters: HashMap<i32, Arc<PlaneMasterInfo>> = HashMap::new();
+        let mut instances = vec![dummy_sprite(64.0, 96.0)]; // 0: glass floor tile
+        let mut cms = vec![ColorMatrixGpu::identity()];
+        let mut scratch = InlineTargetScratch::default();
+
+        // Exact TG13 `partially_block_emissives` 3-stage color chain:
+        let mut alpha_down = ColorMatrixGpu::identity();
+        alpha_down.cm_offset = [0.0, 0.0, 0.0, -254.0 / 255.0];
+        let mut alpha_up = ColorMatrixGpu::identity();
+        alpha_up.cm3 = [0.0, 0.0, 0.0, 255.0];
+        let mut em_block = ColorMatrixGpu::identity();
+        em_block.cm0 = [0.0; 4];
+        em_block.cm1 = [0.0; 4];
+        em_block.cm2 = [0.0; 4];
+        em_block.cm3 = [0.0, 0.0, 0.0, 1.0];
+
+        let mut plane_items: HashMap<i32, Vec<PlaneDrawItem>> = HashMap::new();
+        plane_items.insert(
+            -4,
+            vec![
+                PlaneDrawItem::Group(Box::new(PlaneGroupItem {
+                    alpha: 1.0,
+                    blend: 0,
+                    composed_cm: None,
+                    transform: None,
+                    pivot: [80.0, 112.0],
+                    filters: None,
+                    target: Some("partial_emissive_block_1".into()),
+                    origin_xy: [64.0, 96.0],
+                    items: vec![PlaneDrawItem::Sprites {
+                        blend_bucket: 0,
+                        range: 0..1,
+                    }],
+                })),
+                PlaneDrawItem::Group(Box::new(PlaneGroupItem {
+                    alpha: 1.0,
+                    blend: 0,
+                    composed_cm: None,
+                    transform: None,
+                    pivot: [80.0, 112.0],
+                    filters: None,
+                    target: Some("*emissive_block_alpha_down_1".into()),
+                    origin_xy: [64.0, 96.0],
+                    items: vec![PlaneDrawItem::Relay {
+                        source_target: "partial_emissive_block_1".into(),
+                        blend: 0,
+                        alpha: 1.0,
+                        composed_cm: Some(ColorRun::one(alpha_down)),
+                        offset_xy: [64.0, 96.0],
+                        pivot: [80.0, 112.0],
+                        transform: None,
+                        is_fullscreen: false,
+                    }],
+                })),
+                PlaneDrawItem::Group(Box::new(PlaneGroupItem {
+                    alpha: 1.0,
+                    blend: 0,
+                    composed_cm: None,
+                    transform: None,
+                    pivot: [80.0, 112.0],
+                    filters: None,
+                    target: Some("*emissive_block_alpha_up_1".into()),
+                    origin_xy: [64.0, 96.0],
+                    items: vec![PlaneDrawItem::Relay {
+                        source_target: "*emissive_block_alpha_down_1".into(),
+                        blend: 0,
+                        alpha: 1.0,
+                        composed_cm: Some(ColorRun::one(alpha_up)),
+                        offset_xy: [64.0, 96.0],
+                        pivot: [80.0, 112.0],
+                        transform: None,
+                        is_fullscreen: false,
+                    }],
+                })),
+            ],
+        );
+        plane_items.insert(
+            -46,
+            vec![PlaneDrawItem::Relay {
+                source_target: "*emissive_block_alpha_up_1".into(),
+                blend: 0,
+                alpha: 1.0,
+                composed_cm: Some(ColorRun::one(em_block)),
+                offset_xy: [64.0, 96.0],
+                pivot: [80.0, 112.0],
+                transform: None,
+                is_fullscreen: false,
+            }],
+        );
+
+        let mut passes = 0;
+        for _ in 0..4 {
+            if !inline_simple_sprite_targets_impl(
+                &masters,
+                &mut plane_items,
+                &mut instances,
+                &mut cms,
+                &mut scratch,
+            ) {
+                break;
+            }
+            passes += 1;
+        }
+        assert_eq!(passes, 3, "3-stage glass floor target chain must fully collapse in 3 passes");
+        assert_eq!(plane_items[&-4].len(), 1);
+        assert!(matches!(plane_items[&-4][0], PlaneDrawItem::Sprites { .. }));
+        assert_eq!(plane_items[&-46].len(), 1);
+        let PlaneDrawItem::Sprites { range, .. } = &plane_items[&-46][0] else {
+            panic!("EMISSIVE_PLANE relay must inline to a direct Sprites draw");
+        };
+        let em_inst = &instances[range.start as usize];
+        let stages = ((em_inst.cm_index >> 20) as usize) + 1;
+        assert_eq!(stages, 3, "inlined emissive blocker must carry all 3 color matrix stages");
+
+        // Positive alpha offset (`cm_offset[3] > 0`) MUST still be rejected because it fills
+        // transparent pixels outside the sprite bounds on an offscreen render target.
+        let mut pos_alpha = ColorMatrixGpu::identity();
+        pos_alpha.cm_offset = [0.0, 0.0, 0.0, 0.25];
+        let mut instances_pos = vec![dummy_sprite(0.0, 0.0)];
+        let mut cms_pos = vec![ColorMatrixGpu::identity()];
+        let mut pm_pos = HashMap::new();
+        pm_pos.insert(
+            -4,
+            vec![PlaneDrawItem::Group(Box::new(PlaneGroupItem {
+                alpha: 1.0,
+                blend: 0,
+                composed_cm: None,
+                transform: None,
+                pivot: [16.0, 16.0],
+                filters: None,
+                target: Some("*pos_alpha_tgt".into()),
+                origin_xy: [0.0, 0.0],
+                items: vec![PlaneDrawItem::Sprites {
+                    blend_bucket: 0,
+                    range: 0..1,
+                }],
+            }))],
+        );
+        pm_pos.insert(
+            -46,
+            vec![PlaneDrawItem::Relay {
+                source_target: "*pos_alpha_tgt".into(),
+                blend: 0,
+                alpha: 1.0,
+                composed_cm: Some(ColorRun::one(pos_alpha)),
+                offset_xy: [0.0, 0.0],
+                pivot: [16.0, 16.0],
+                transform: None,
+                is_fullscreen: false,
+            }],
+        );
+        assert!(
+            !inline_simple_sprite_targets_impl(
+                &masters,
+                &mut pm_pos,
+                &mut instances_pos,
+                &mut cms_pos,
+                &mut scratch,
+            ),
+            "positive cm_offset[3] must not inline because it materializes alpha outside sprite bounds"
+        );
     }
 }
