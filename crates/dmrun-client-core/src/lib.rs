@@ -85,7 +85,8 @@ pub use midi::{
 };
 pub use screen_loc::{
     TILE_SIZE_PX, format_click_screen_loc, format_click_screen_loc_with_tile,
-    is_secondary_map_screen_loc, parse_screen_loc, parse_screen_positions,
+    is_secondary_map_screen_loc, parse_screen_loc, parse_screen_loc_for_icon,
+    parse_screen_positions, parse_screen_positions_for_icon, screen_loc_uses_edge_alignment,
 };
 
 pub use acoustic_hud::{

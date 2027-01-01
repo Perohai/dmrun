@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { screenCoord, screenPositions } from '../dist/view.js';
+import { screenCoord, screenLocUsesEdgeAlignment, screenPositions } from '../dist/view.js';
 
 test('screenCoord and screenPositions support chained and double-signed BYOND offsets', () => {
   // Nova/tg right-hand HUD slot: ui_hand_position(2) -> "CENTER+-1:16,SOUTH+0:5"
@@ -63,6 +63,46 @@ test('screenPositions expands full 29x17 WEST,SOUTH to EAST,NORTH without trunca
   // Pathological spans remain capped at 4096.
   const capped = screenPositions('WEST,SOUTH to EAST,NORTH', 100, 100);
   assert.equal(capped.length, 4096);
+});
+
+test('screenPositions supports percentage offsets, edge-alignment icon sizes, MIDDLE, and corners', () => {
+  assert.equal(screenLocUsesEdgeAlignment('BOTTOM,LEFT+50%'), true);
+  assert.equal(screenLocUsesEdgeAlignment('WEST,SOUTH to EAST,NORTH'), false);
+  assert.equal(screenLocUsesEdgeAlignment('CENTER+-1:16,SOUTH+0:5'), false);
+  assert.equal(screenLocUsesEdgeAlignment('left_map:1,1'), false);
+  assert.equal(screenLocUsesEdgeAlignment('map:TOP,LEFT'), true);
+
+  // TG/TianGuan13 nuke explosion cinematic: 512x512 sprite at "BOTTOM,LEFT+50%"
+  assert.deepStrictEqual(screenPositions('BOTTOM,LEFT+50%', 19, 15, 512, 512), [[48, 0]]);
+  assert.deepStrictEqual(screenPositions('BOTTOM,LEFT+50%', 15, 15, 512, 512), [[-16, 0]]);
+  // Default 32x32 icon matches existing behavior
+  assert.deepStrictEqual(screenPositions('TOP,LEFT', 15, 15), [[0, 448]]);
+  assert.deepStrictEqual(screenPositions('BOTTOM,LEFT+50%', 15, 15), [[224, 0]]);
+  // Lobby background (151x123) at "TOP,CENTER:-61" on 15x15
+  assert.deepStrictEqual(screenPositions('TOP,CENTER:-61', 15, 15, 151, 123), [[163, 357]]);
+  // Edge alignment RIGHT, LEFT+100%, MIDDLE, and compound corners
+  assert.deepStrictEqual(screenPositions('RIGHT,TOP', 15, 15, 64, 48), [[416, 432]]);
+  assert.deepStrictEqual(screenPositions('LEFT+100%,BOTTOM+100%', 15, 15, 64, 48), [[416, 432]]);
+  assert.deepStrictEqual(screenPositions('MIDDLE', 15, 15, 64, 48), [[208, 216]]);
+  assert.deepStrictEqual(screenPositions('TOPRIGHT', 15, 15, 64, 48), [[416, 432]]);
+  assert.deepStrictEqual(screenPositions('BOTTOMLEFT', 15, 15, 64, 48), [[0, 0]]);
+  assert.deepStrictEqual(screenPositions('NORTHEAST', 15, 15, 64, 48), [[448, 448]]);
+  // Grid keywords & bare percentages ignore icon size
+  assert.deepStrictEqual(screenPositions('WEST+50%,SOUTH+50%', 15, 15, 512, 512), [[224, 224]]);
+  assert.deepStrictEqual(screenPositions('50%,100%', 15, 15, 512, 512), [[224, 448]]);
+  assert.deepStrictEqual(screenPositions('0%,0%', 15, 15, 512, 512), [[0, 0]]);
+
+  for (const bad of [
+    'LEFT50%,BOTTOM',
+    'LEFT+%,BOTTOM',
+    'LEFT+50%%,BOTTOM',
+    '50%1,BOTTOM',
+    'CENTER:50%,SOUTH',
+    'MIDDLEED,SOUTH',
+    'TOPLEFTED',
+  ]) {
+    assert.deepStrictEqual(screenPositions(bad, 15, 15), [], `expected empty for ${bad}`);
+  }
 });
 
 test('screenLoc handles NaN/non-finite and negative coordinates via Euclidean modulo (#312)', async () => {

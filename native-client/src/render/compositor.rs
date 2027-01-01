@@ -57,6 +57,7 @@ use crate::scene::{
     sample_core_tracks_for_app_with_base, sample_filter_at, sample_loc_effective_alpha,
     sampled_color_to_wire, select_active_game_color_plate, side_map_offset_row, side_map_step_row,
 };
+use dmrun_client_core::{parse_screen_positions_for_icon, screen_loc_uses_edge_alignment};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::cmp::Ordering;
@@ -1025,6 +1026,8 @@ struct StaticScreenCacheKey {
     rows: i32,
     is_carrier: bool,
     plane_id: i32,
+    icon_w: u32,
+    icon_h: u32,
 }
 
 impl StaticScreenCacheKey {
@@ -1035,6 +1038,8 @@ impl StaticScreenCacheKey {
         rows: i32,
         is_carrier: bool,
         plane_id: i32,
+        icon_w: u32,
+        icon_h: u32,
     ) -> Self {
         Self {
             id: scr.id,
@@ -1045,6 +1050,8 @@ impl StaticScreenCacheKey {
             rows,
             is_carrier,
             plane_id,
+            icon_w,
+            icon_h,
         }
     }
 }
@@ -1895,6 +1902,9 @@ pub struct WgpuCompositor {
     incoming_view_rev: u64,
     cached_view_rev: u64,
     cached_flick_rev: u64,
+    /// Icon paths referenced by edge-aligned `screen_loc` objects that were not yet decoded
+    /// during the last view partition; triggers a partition rebuild as soon as any finishes loading.
+    pub(super) pending_edge_screen_icons: Vec<String>,
     cached_fog_setting: bool,
     cached_sight_flags: u32,
     cached_view_pipeline: bool,
@@ -2187,6 +2197,7 @@ impl WgpuCompositor {
         self.sprite_particles.clear();
         self.particles = None;
         self.cached_view_rev = 0;
+        self.pending_edge_screen_icons.clear();
         self.fog_uploaded_rev = 0;
         self.fog_polar_cache_key = None;
         self.fog_vis_cache_key = None;
@@ -2245,6 +2256,7 @@ impl WgpuCompositor {
         if self.map_format != fmt {
             self.map_format = fmt;
             self.cached_view_rev = 0;
+        self.pending_edge_screen_icons.clear();
             self.prepared_static_dirty = true;
             self.last_frame_sig = None;
         }
@@ -2766,6 +2778,12 @@ impl WgpuCompositor {
         if self.animate_dust
             || self.incoming_view_rev == 0
             || self.prepared_static_dirty
+            || self.anim.has_pending_flicks()
+            || (!self.pending_edge_screen_icons.is_empty()
+                && self
+                    .pending_edge_screen_icons
+                    .iter()
+                    .any(|p| assets.get_or_request(p).is_some() || assets.is_failed(p)))
             || self.sprite_particles.needs_step_or_live(now_ms)
             || !extras.extra_planes.is_empty()
             || !extras.extra_emitters.is_empty()
@@ -2868,6 +2886,7 @@ impl WgpuCompositor {
         let world_time = self
             .anim
             .resolve_frame_world_time(view_wt, view_tl, now_ms, time_ds);
+        let _flicks_resolved = self.anim.resolve_pending_flicks(assets, now_sec);
         let _flicks_pruned = self.anim.prune_expired_flicks(now_sec);
         let cur_flick_rev = self.anim.flick_rev();
         let cam_off = camera.camera_offset_at(now_ms, world_time);
@@ -2878,13 +2897,19 @@ impl WgpuCompositor {
         let want_fog_grid = settings.smooth_lighting
             || settings.radiance_cascades
             || (settings.fog_of_war && !view.is_some_and(|v| is_full_xray(v.sight_flags)));
+        let edge_screen_ready = !self.pending_edge_screen_icons.is_empty()
+            && self
+                .pending_edge_screen_icons
+                .iter()
+                .any(|p| assets.get_or_request(p).is_some() || assets.is_failed(p));
         let need_rebuild_ops = self.incoming_view_rev == 0
             || self.incoming_view_rev != self.cached_view_rev
             || self.cached_flick_rev != cur_flick_rev
-            || self.cached_fog_setting != want_fog_grid;
+            || self.cached_fog_setting != want_fog_grid
+            || edge_screen_ready;
 
         if need_rebuild_ops {
-            self.rebuild_view_partition(view, camera, want_fog_grid, cur_flick_rev);
+            self.rebuild_view_partition(view, camera, assets, want_fog_grid, cur_flick_rev);
         }
 
         // 3. Maintain pre-resolved static sprite table:
@@ -3851,9 +3876,11 @@ impl WgpuCompositor {
         &mut self,
         view: Option<&DecodedView>,
         camera: &CameraFollow,
+        assets: &AssetManager,
         fog_of_war: bool,
         cur_flick_rev: u64,
     ) {
+        self.pending_edge_screen_icons.clear();
         let cap = view.map_or(64, |v| v.atoms.len().saturating_mul(2) + v.screen.len());
         let mut static_ops: Vec<StaticOpEntry> = Vec::with_capacity(cap);
         let mut maptext: Vec<MaptextOp> = Vec::new();
@@ -4020,7 +4047,34 @@ impl WgpuCompositor {
                         || scr.app.u.as_ref().is_some_and(|l| !l.is_empty())
                         || scr.app.particles.is_some();
                     if has_carrier {
-                        let key = StaticScreenCacheKey::from_screen(scr, cols, rows, true, plane_id);
+                        let loc_spec = if scr.screen_loc.trim().is_empty() {
+                            "CENTER,CENTER"
+                        } else {
+                            &scr.screen_loc
+                        };
+                        let (icon_w, icon_h) = if screen_loc_uses_edge_alignment(loc_spec) {
+                            if let Some(path) = scr.app.i.as_deref() {
+                                if let Some(sheet) = assets.get_or_request(path) {
+                                    let w = if sheet.meta.width > 0 { sheet.meta.width } else { sheet.width.max(1) };
+                                    let h = if sheet.meta.height > 0 { sheet.meta.height } else { sheet.height.max(1) };
+                                    (w, h)
+                                } else {
+                                    if !assets.is_failed(path)
+                                        && !self.pending_edge_screen_icons.iter().any(|p| p == path)
+                                    {
+                                        self.pending_edge_screen_icons.push(path.to_string());
+                                    }
+                                    (32, 32)
+                                }
+                            } else {
+                                (32, 32)
+                            }
+                        } else {
+                            (32, 32)
+                        };
+                        let key = StaticScreenCacheKey::from_screen(
+                            scr, cols, rows, true, plane_id, icon_w, icon_h,
+                        );
                         if let Some(had_pa) = self.static_atom_cache.try_reuse_screen(
                             key,
                             &mut seq,
@@ -4045,12 +4099,13 @@ impl WgpuCompositor {
                             ..Default::default()
                         });
                         let carrier_dynamic = app_has_any_tracks(&carrier_app);
-                        let loc_spec = if scr.screen_loc.trim().is_empty() {
-                            "CENTER,CENTER"
-                        } else {
-                            &scr.screen_loc
-                        };
-                        let positions = parse_screen_positions(loc_spec, cols, rows);
+                        let positions = parse_screen_positions_for_icon(
+                            loc_spec,
+                            cols,
+                            rows,
+                            icon_w as f32,
+                            icon_h as f32,
+                        );
                         if !carrier_dynamic {
                             let had_pa = self.static_atom_cache.flatten_and_cache_screen(
                                 scr,
@@ -4125,7 +4180,33 @@ impl WgpuCompositor {
 
                 let has_override = (has_any_flicks && self.anim.has_flick_for(scr.id))
                     || self.anim.has_standalone_for(scr.id);
-                let screen_key = StaticScreenCacheKey::from_screen(scr, cols, rows, false, 0);
+                let (icon_w, icon_h) = if screen_loc_uses_edge_alignment(&scr.screen_loc) {
+                    let icon_path = self
+                        .anim
+                        .flick_icon_for(scr.id)
+                        .or(scr.app.i.as_deref());
+                    if let Some(path) = icon_path {
+                        if let Some(sheet) = assets.get_or_request(path) {
+                            let w = if sheet.meta.width > 0 { sheet.meta.width } else { sheet.width.max(1) };
+                            let h = if sheet.meta.height > 0 { sheet.meta.height } else { sheet.height.max(1) };
+                            (w, h)
+                        } else {
+                            if !assets.is_failed(path)
+                                && !self.pending_edge_screen_icons.iter().any(|p| p == path)
+                            {
+                                self.pending_edge_screen_icons.push(path.to_string());
+                            }
+                            (32, 32)
+                        }
+                    } else {
+                        (32, 32)
+                    }
+                } else {
+                    (32, 32)
+                };
+                let screen_key = StaticScreenCacheKey::from_screen(
+                    scr, cols, rows, false, 0, icon_w, icon_h,
+                );
                 if !has_override {
                     if let Some(had_pa) = self.static_atom_cache.try_reuse_screen(
                         screen_key,
@@ -4141,7 +4222,13 @@ impl WgpuCompositor {
                     }
                 }
 
-                let positions = parse_screen_positions(&scr.screen_loc, cols, rows);
+                let positions = parse_screen_positions_for_icon(
+                    &scr.screen_loc,
+                    cols,
+                    rows,
+                    icon_w as f32,
+                    icon_h as f32,
+                );
                 if positions.is_empty() {
                     continue;
                 }
@@ -19177,7 +19264,7 @@ mod tests {
                 }
             }
             for scr in screens {
-                let key = StaticScreenCacheKey::from_screen(scr, 15, 15, false, 0);
+                let key = StaticScreenCacheKey::from_screen(scr, 15, 15, false, 0, 32, 32);
                 if cache
                     .try_reuse_screen(key, &mut seq, &mut ops, &mut mt, &mut pa)
                     .is_none()

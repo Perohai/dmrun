@@ -1300,6 +1300,7 @@ impl WgpuCompositor {
             incoming_view_rev: 0,
             cached_view_rev: 0,
             cached_flick_rev: u64::MAX,
+            pending_edge_screen_icons: Vec::new(),
             cached_fog_setting: true,
             cached_sight_flags: 0,
             cached_view_pipeline: true,

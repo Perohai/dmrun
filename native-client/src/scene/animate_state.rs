@@ -18,6 +18,9 @@ use std::sync::Arc;
 
 /// Default fallback duration (seconds) for a `flick()` when DMI metadata is not yet loaded.
 pub const DEFAULT_FLICK_DURATION_SEC: f64 = 0.6;
+/// Maximum time (seconds) a `flick()` waits for an in-flight DMI sheet to finish loading
+/// (e.g. TG/TianGuan13's 6144×6144 `station_explosion.dmi`) before timing out.
+pub const PENDING_FLICK_TIMEOUT_SEC: f64 = 15.0;
 /// WAN arrival jitter deadband in deciseconds (`±0.25 ds` = `±25 ms`) so 20 Hz packet timing
 /// jitter never steps short `animate()` / recoil timelines backward.
 pub const CLOCK_SYNC_JITTER_DEADBAND_DS: f64 = 0.25;
@@ -35,17 +38,34 @@ pub struct ActiveFlick {
     pub started_sec: f64,
     /// One-shot playback duration (seconds) after which the original appearance resumes.
     pub duration_sec: f64,
+    /// True while waiting for `pending_icon_path` to finish downloading/decoding so large DMIs
+    /// (e.g. nuke cinematics) start from frame 0 with their exact duration instead of expiring
+    /// prematurely at `DEFAULT_FLICK_DURATION_SEC`.
+    pub pending_asset: bool,
+    /// Client monotonic timestamp (seconds) when the flick was first queued.
+    pub queued_sec: f64,
+    /// Icon path being awaited while `pending_asset == true` (may come from the atom's view
+    /// appearance when `msg.icon` was omitted).
+    pub pending_icon_path: Option<String>,
+    /// True for whole-icon flicks (`kind == "icon"`), false for state flicks (`kind == "state"`).
+    pub is_icon_flick: bool,
 }
 
 impl ActiveFlick {
     #[inline]
     pub fn is_active(&self, now_sec: f64) -> bool {
+        if self.pending_asset {
+            return now_sec < self.queued_sec + PENDING_FLICK_TIMEOUT_SEC;
+        }
         now_sec < self.started_sec + self.duration_sec
     }
 
     /// Elapsed playback time in deciseconds since the flick began.
     #[inline]
     pub fn elapsed_ds(&self, now_sec: f64) -> f64 {
+        if self.pending_asset {
+            return 0.0;
+        }
         (now_sec - self.started_sec).max(0.0) * 10.0
     }
 }
@@ -270,7 +290,8 @@ impl AnimationState {
         let duration_sec = dmi_duration_sec
             .filter(|d| d.is_finite() && *d > 0.0)
             .unwrap_or(DEFAULT_FLICK_DURATION_SEC);
-        let (icon, state) = if msg.kind.eq_ignore_ascii_case("icon") {
+        let is_icon_flick = msg.kind.eq_ignore_ascii_case("icon");
+        let (icon, state) = if is_icon_flick {
             (
                 (!msg.value.is_empty()).then(|| msg.value.clone()),
                 String::new(),
@@ -288,6 +309,10 @@ impl AnimationState {
                 state,
                 started_sec: now_sec,
                 duration_sec,
+                pending_asset: false,
+                queued_sec: now_sec,
+                pending_icon_path: None,
+                is_icon_flick,
             },
         );
         self.flick_rev = self.flick_rev.wrapping_add(1);
@@ -295,6 +320,10 @@ impl AnimationState {
 
     /// Convenience helper that resolves the flicked DMI state's exact duration from `assets`
     /// (falling back to the atom's current icon in `view` when `msg.icon` is omitted).
+    ///
+    /// When the target DMI is still downloading/decoding, playback is deferred (`pending_asset`)
+    /// until [`Self::resolve_pending_flicks`] observes the loaded sheet so multi-second animations
+    /// (such as TG/TianGuan13's `station_explosion.dmi`) never get truncated to `0.6s`.
     pub fn apply_flick_with_assets(
         &mut self,
         msg: &FlickMsg,
@@ -302,7 +331,11 @@ impl AnimationState {
         assets: &AssetManager,
         now_sec: f64,
     ) {
-        let icon_path: Option<String> = if msg.kind.eq_ignore_ascii_case("icon") {
+        if msg.id == 0 {
+            return;
+        }
+        let is_icon_flick = msg.kind.eq_ignore_ascii_case("icon");
+        let icon_path: Option<String> = if is_icon_flick {
             (!msg.value.is_empty()).then(|| msg.value.clone())
         } else {
             msg.icon
@@ -323,7 +356,6 @@ impl AnimationState {
                     })
                 })
         };
-        let is_icon_flick = msg.kind.eq_ignore_ascii_case("icon");
         let state_name = if is_icon_flick {
             ""
         } else {
@@ -332,6 +364,32 @@ impl AnimationState {
         let sheet = icon_path
             .as_deref()
             .and_then(|path| assets.get_or_request(path));
+        if sheet.is_none() {
+            if let Some(ref path) = icon_path {
+                if !assets.is_failed(path) {
+                    let (icon, state) = if is_icon_flick {
+                        ((!msg.value.is_empty()).then(|| msg.value.clone()), String::new())
+                    } else {
+                        (msg.icon.clone().filter(|s| !s.is_empty()), msg.value.clone())
+                    };
+                    self.flicks.insert(
+                        msg.id,
+                        ActiveFlick {
+                            icon,
+                            state,
+                            started_sec: now_sec,
+                            duration_sec: PENDING_FLICK_TIMEOUT_SEC,
+                            pending_asset: true,
+                            queued_sec: now_sec,
+                            pending_icon_path: Some(path.clone()),
+                            is_icon_flick,
+                        },
+                    );
+                    self.flick_rev = self.flick_rev.wrapping_add(1);
+                    return;
+                }
+            }
+        }
         if !is_icon_flick {
             if let Some(ref s) = sheet {
                 // BYOND treats state flicks for states absent from a loaded DMI as a no-op
@@ -345,6 +403,68 @@ impl AnimationState {
             .as_deref()
             .and_then(|s| dmi_state_duration_sec(s, state_name));
         self.apply_flick(msg, now_sec, dmi_dur);
+    }
+
+    /// Resolve any `pending_asset` flicks whose DMI sheet has finished loading (or failed/timed out).
+    /// Returns `true` if any flick transitioned or was removed.
+    pub fn resolve_pending_flicks(&mut self, assets: &AssetManager, now_sec: f64) -> bool {
+        if !self.has_pending_flicks() {
+            return false;
+        }
+        let mut changed = false;
+        let mut to_remove = Vec::new();
+        for (&id, flick) in &mut self.flicks {
+            if !flick.pending_asset {
+                continue;
+            }
+            let Some(path) = flick.pending_icon_path.as_deref() else {
+                flick.pending_asset = false;
+                flick.started_sec = now_sec;
+                flick.duration_sec = DEFAULT_FLICK_DURATION_SEC;
+                changed = true;
+                continue;
+            };
+            if let Some(sheet) = assets.get_or_request(path) {
+                let state_name = if flick.is_icon_flick {
+                    ""
+                } else {
+                    flick.state.as_str()
+                };
+                if !flick.is_icon_flick
+                    && !sheet.meta.states.is_empty()
+                    && dmi_state_duration_sec(&sheet, state_name).is_none()
+                {
+                    to_remove.push(id);
+                    changed = true;
+                    continue;
+                }
+                let dur = dmi_state_duration_sec(&sheet, state_name)
+                    .filter(|d| d.is_finite() && *d > 0.0)
+                    .unwrap_or(DEFAULT_FLICK_DURATION_SEC);
+                flick.pending_asset = false;
+                flick.pending_icon_path = None;
+                flick.started_sec = now_sec;
+                flick.duration_sec = dur;
+                changed = true;
+            } else if assets.is_failed(path)
+                || now_sec >= flick.queued_sec + PENDING_FLICK_TIMEOUT_SEC
+            {
+                to_remove.push(id);
+                changed = true;
+            }
+        }
+        for id in to_remove {
+            self.flicks.remove(&id);
+        }
+        if changed {
+            self.flick_rev = self.flick_rev.wrapping_add(1);
+        }
+        changed
+    }
+
+    #[inline]
+    pub fn has_pending_flicks(&self) -> bool {
+        self.flicks.values().any(|f| f.pending_asset)
     }
 
     /// Apply a standalone `ServerPacket::Animate(Value)` packet if received outside `view.atoms`.
@@ -398,6 +518,12 @@ impl AnimationState {
     #[inline]
     pub fn has_flick_for(&self, atom_id: u64) -> bool {
         self.flicks.contains_key(&atom_id)
+    }
+
+    /// Replacement icon path of any flick currently attached to `atom_id` (including pending flicks).
+    #[inline]
+    pub fn flick_icon_for(&self, atom_id: u64) -> Option<&str> {
+        self.flicks.get(&atom_id).and_then(|f| f.icon.as_deref())
     }
 
     #[inline]
@@ -1161,5 +1287,119 @@ mod tests {
         };
         let s_replaced = sample_app_at(&replaced, 5.0).expect("sampled replaced app");
         assert!((s_replaced.pixel_x.unwrap() - 50.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn deferred_flick_waits_for_slow_dmi_and_plays_full_duration() {
+        use crate::scene::assets::{AssetManager, DecodedSpriteSheet};
+        use crate::scene::dmi::{DmiMetadata, DmiState};
+
+        let assets = AssetManager::new(8);
+        let mut anim = AnimationState::new();
+        let flick_msg = FlickMsg {
+            id: 42,
+            kind: "state".into(),
+            value: "station_explode_fade_red".into(),
+            icon: Some("icons/effects/station_explosion.dmi".into()),
+        };
+
+        // Flick arrives at t = 10.0s before the 6144x6144 DMI sheet finishes loading.
+        anim.apply_flick_with_assets(&flick_msg, None, &assets, 10.0);
+        assert!(anim.has_pending_flicks());
+        assert!(anim.has_flick_for(42));
+        // Must NOT expire at DEFAULT_FLICK_DURATION_SEC (0.6s) while downloading!
+        assert!(!anim.prune_expired_flicks(11.5));
+        let pending = anim.active_flick(42, 11.5).expect("pending flick must remain active");
+        assert!(pending.pending_asset);
+        assert_eq!(pending.elapsed_ds(11.5), 0.0);
+
+        // DMI finishes decoding at t = 12.0s with 8.2s total frame delay (82 ds).
+        let mut states = HashMap::new();
+        states.insert(
+            "station_explode_fade_red".into(),
+            DmiState {
+                name: "station_explode_fade_red".into(),
+                dirs: 1,
+                frames: 4,
+                delays: vec![20.0, 20.0, 20.0, 22.0],
+                loop_count: 1,
+                rewind: false,
+                movement: false,
+                first_frame: 0,
+            },
+        );
+        assets.insert_sheet(DecodedSpriteSheet {
+            path: "icons/effects/station_explosion.dmi".into(),
+            width: 1024,
+            height: 1024,
+            rgba: vec![0; 4],
+            meta: DmiMetadata {
+                version: "4.0".into(),
+                width: 512,
+                height: 512,
+                states,
+                total_frames: 4,
+            },
+        });
+
+        assert!(anim.resolve_pending_flicks(&assets, 12.0));
+        assert!(!anim.has_pending_flicks());
+        let active = anim.active_flick(42, 12.0).expect("resolved flick must be active");
+        assert!(!active.pending_asset);
+        assert!((active.duration_sec - 8.2).abs() < 1e-6);
+        assert_eq!(active.started_sec, 12.0);
+        // Still playing 5 seconds into the 8.2s explosion animation, expires after 8.2s.
+        assert!(anim.active_flick(42, 17.0).is_some());
+        assert!((anim.active_flick(42, 17.0).unwrap().elapsed_ds(17.0) - 50.0).abs() < 1e-6);
+        assert!(anim.prune_expired_flicks(20.25));
+        assert!(!anim.has_flick_for(42));
+    }
+
+    #[test]
+    fn deferred_flick_drops_nonexistent_state_once_dmi_loads() {
+        use crate::scene::assets::{AssetManager, DecodedSpriteSheet};
+        use crate::scene::dmi::{DmiMetadata, DmiState};
+
+        let assets = AssetManager::new(8);
+        let mut anim = AnimationState::new();
+        let flick_msg = FlickMsg {
+            id: 7,
+            kind: "state".into(),
+            value: "dnr_anim".into(),
+            icon: Some("icons/hud/ghost.dmi".into()),
+        };
+        anim.apply_flick_with_assets(&flick_msg, None, &assets, 1.0);
+        assert!(anim.has_pending_flicks());
+
+        let mut states = HashMap::new();
+        states.insert(
+            "dnr".into(),
+            DmiState {
+                name: "dnr".into(),
+                dirs: 1,
+                frames: 1,
+                delays: vec![1.0],
+                loop_count: 0,
+                rewind: false,
+                movement: false,
+                first_frame: 0,
+            },
+        );
+        assets.insert_sheet(DecodedSpriteSheet {
+            path: "icons/hud/ghost.dmi".into(),
+            width: 32,
+            height: 32,
+            rgba: vec![0; 4],
+            meta: DmiMetadata {
+                version: "4.0".into(),
+                width: 32,
+                height: 32,
+                states,
+                total_frames: 1,
+            },
+        });
+
+        assert!(anim.resolve_pending_flicks(&assets, 1.2));
+        assert!(!anim.has_flick_for(7));
     }
 }

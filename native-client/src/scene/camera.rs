@@ -16,6 +16,7 @@ use crate::scene::layer::{
 use crate::scene::transform::inverse_point;
 use crate::scene::units::{LogicalPx, LogicalVec2, TILE_LOGICAL};
 use dmrun_client_core::animate::{CoreAnimTrack, tracks_end_time};
+use dmrun_client_core::{parse_screen_positions_for_icon, screen_loc_uses_edge_alignment};
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
@@ -1257,6 +1258,8 @@ fn app_needs_wide_hit_bucket(
 pub struct HitTestCache {
     /// Revision key `(view_rev, flick_rev)` for the coarse spatial tile index + screen HUD cache.
     spatial_key: Option<(u64, u64)>,
+    /// Edge-aligned screen icon paths that had not finished decoding during the last spatial rebuild.
+    pending_edge_screen_icons: Vec<String>,
     grid_min_x: i32,
     grid_min_y: i32,
     grid_w: usize,
@@ -1321,6 +1324,7 @@ impl HitTestCache {
 
     pub fn clear(&mut self) {
         self.spatial_key = None;
+        self.pending_edge_screen_icons.clear();
         self.grid_w = 0;
         self.grid_h = 0;
         self.bucket_heads.clear();
@@ -1366,13 +1370,27 @@ impl HitTestCache {
 
     /// Build the lightweight O(N) tile-bucket spatial index + HUD screen cache once per
     /// `(view_rev, flick_rev)` with ZERO flattening of `view.atoms`.
-    fn ensure_spatial_index(&mut self, view: &DecodedView, view_rev: u64, anim: &AnimationState) {
+    fn ensure_spatial_index<F>(
+        &mut self,
+        view: &DecodedView,
+        view_rev: u64,
+        anim: &AnimationState,
+        mut sheet_dims: F,
+    ) where
+        F: FnMut(&str) -> Option<(u32, u32)>,
+    {
         let key = (view_rev, anim.flick_rev());
-        if self.spatial_key == Some(key) {
+        let edge_ready = !self.pending_edge_screen_icons.is_empty()
+            && self
+                .pending_edge_screen_icons
+                .iter()
+                .any(|p| sheet_dims(p).is_some());
+        if self.spatial_key == Some(key) && !edge_ready {
             return;
         }
         self.rebuild_count = self.rebuild_count.wrapping_add(1);
         self.spatial_key = Some(key);
+        self.pending_edge_screen_icons.clear();
         self.local_tile_key = None;
         self.local_dynamic_time_key = None;
         self.full_cached_key = None;
@@ -1446,7 +1464,30 @@ impl HitTestCache {
             {
                 self.dynamic_plane_modes = true;
             }
-            let positions = parse_screen_positions(&scr.screen_loc, cols, rows);
+            let (icon_w, icon_h) = if screen_loc_uses_edge_alignment(&scr.screen_loc) {
+                let icon_path = anim.flick_icon_for(scr.id).or(scr.app.i.as_deref());
+                if let Some(path) = icon_path {
+                    if let Some((w, h)) = sheet_dims(path) {
+                        (w.max(1), h.max(1))
+                    } else {
+                        if !self.pending_edge_screen_icons.iter().any(|p| p == path) {
+                            self.pending_edge_screen_icons.push(path.to_string());
+                        }
+                        (32, 32)
+                    }
+                } else {
+                    (32, 32)
+                }
+            } else {
+                (32, 32)
+            };
+            let positions = parse_screen_positions_for_icon(
+                &scr.screen_loc,
+                cols,
+                rows,
+                icon_w as f32,
+                icon_h as f32,
+            );
             if positions.is_empty() {
                 continue;
             }
@@ -1653,7 +1694,7 @@ impl HitTestCache {
     }
 
     fn ensure_full_static(&mut self, view: &DecodedView, view_rev: u64, anim: &AnimationState) {
-        self.ensure_spatial_index(view, view_rev, anim);
+        self.ensure_spatial_index(view, view_rev, anim, |_| None);
         let key = (view_rev, anim.flick_rev());
         if self.full_cached_key != Some(key) {
             self.rebuild_full_static(view, anim);
@@ -1772,7 +1813,12 @@ impl HitTestCache {
         S: HitTestSpriteSheet,
         F: FnMut(&str) -> Option<S>,
     {
-        self.ensure_spatial_index(view, view_rev, anim);
+        self.ensure_spatial_index(view, view_rev, anim, |path| {
+            sheet_lookup(path).map(|s| {
+                let meta = s.meta();
+                (meta.width.max(1), meta.height.max(1))
+            })
+        });
 
         let tile = TILE_LOGICAL.get();
         let cam_off = camera.camera_offset_at(now_ms, time_ds);

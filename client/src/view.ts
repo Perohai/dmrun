@@ -77,14 +77,20 @@ export function departingViewEdge(
 }
 
 /** Parse one or more chained signed numeric terms ("+-1", "--1", "-2-1", "-2+0.5", "3").
- * Mirrors `crates/dmrun-client-core/src/screen_loc.rs::parse_signed_sum`. */
-function parseSignedSum(input: string, requireLeadingSign: boolean): number | null {
+ * Mirrors `crates/dmrun-client-core/src/screen_loc.rs::parse_signed_axis_terms`. */
+function parseSignedAxisTerms(
+  input: string,
+  requireLeadingSign: boolean,
+  allowPct: boolean,
+): { tile: number; pct: number; firstIsPct: boolean } | null {
   const len = input.length;
   let i = 0;
   while (i < len && input.charCodeAt(i) <= 32) i++;
   if (i === len) return null;
 
-  let total = 0;
+  let tileTotal = 0;
+  let pctTotal = 0;
+  let firstIsPct = false;
   let termIdx = 0;
   while (i < len) {
     let sign = 1;
@@ -118,15 +124,47 @@ function parseSignedSum(input: string, requireLeadingSign: boolean): number | nu
     if (digits === 0) return null;
     const num = Number(input.slice(numStart, i));
     if (!Number.isFinite(num)) return null;
-    total += sign * num;
+    if (allowPct && i < len && input[i] === '%') {
+      i++;
+      if (termIdx === 0) firstIsPct = true;
+      pctTotal += sign * (num * 0.01);
+    } else {
+      tileTotal += sign * num;
+    }
     termIdx++;
 
     while (i < len && input.charCodeAt(i) <= 32) i++;
   }
-  return termIdx > 0 ? total : null;
+  return termIdx > 0 ? { tile: tileTotal, pct: pctTotal, firstIsPct } : null;
 }
 
-const SCREEN_KEYWORDS = ['CENTER', 'WEST', 'EAST', 'NORTH', 'SOUTH', 'LEFT', 'RIGHT', 'TOP', 'BOTTOM'] as const;
+function parseSignedSum(input: string, requireLeadingSign: boolean): number | null {
+  const parsed = parseSignedAxisTerms(input, requireLeadingSign, false);
+  return parsed ? parsed.tile : null;
+}
+
+const SCREEN_KEYWORDS = [
+  'TOPLEFT', 'TOPRIGHT', 'BOTTOMLEFT', 'BOTTOMRIGHT',
+  'NORTHWEST', 'NORTHEAST', 'SOUTHWEST', 'SOUTHEAST',
+  'CENTER', 'MIDDLE', 'BOTTOM', 'NORTH', 'SOUTH', 'RIGHT',
+  'WEST', 'EAST', 'LEFT', 'TOP',
+] as const;
+
+const EDGE_ALIGNMENT_KEYWORDS = [
+  'TOPLEFT', 'TOPRIGHT', 'BOTTOMLEFT', 'BOTTOMRIGHT',
+  'BOTTOM', 'MIDDLE', 'RIGHT', 'LEFT', 'TOP',
+] as const;
+
+const CORNER_EXPANSIONS: readonly [string, string, string][] = [
+  ['TOPLEFT', 'LEFT', 'TOP'],
+  ['TOPRIGHT', 'RIGHT', 'TOP'],
+  ['BOTTOMLEFT', 'LEFT', 'BOTTOM'],
+  ['BOTTOMRIGHT', 'RIGHT', 'BOTTOM'],
+  ['NORTHWEST', 'WEST', 'NORTH'],
+  ['NORTHEAST', 'EAST', 'NORTH'],
+  ['SOUTHWEST', 'WEST', 'SOUTH'],
+  ['SOUTHEAST', 'EAST', 'SOUTH'],
+];
 
 function startsWithWord(upper: string, words: readonly string[]): boolean {
   return words.some((w) => {
@@ -151,9 +189,30 @@ function classifyMapPrefix(piece: string): { kind: 'none' } | { kind: 'primary';
   return { kind: 'secondary' };
 }
 
-/** One coordinate of a screen_loc ("CENTER+-1:16", "NORTH-2-1:20", "WEST", "3:-4") as pixels
- * from the left/bottom edge of a view `tiles` wide. */
-export function screenCoord(part: string, tiles: number, horizontal: boolean): number | null {
+/** True when `loc` uses any BYOND edge-alignment keyword (`LEFT`, `RIGHT`, `TOP`, `BOTTOM`,
+ * `MIDDLE`, `TOPLEFT`, `TOPRIGHT`, `BOTTOMLEFT`, `BOTTOMRIGHT`) whose placement depends on
+ * the object's rendered icon dimensions. */
+export function screenLocUsesEdgeAlignment(loc: string): boolean {
+  const trimmed = loc.trim();
+  if (!trimmed) return false;
+  for (const rawPiece of trimmed.split(/\s*(?:;|\s{2,})\s*/)) {
+    const piece = rawPiece.trim();
+    if (!piece) continue;
+    const pref = classifyMapPrefix(piece);
+    if (pref.kind === 'secondary') continue;
+    const effective = pref.kind === 'primary' ? pref.rest : piece;
+    for (const part of effective.split(/\s+to\s+/i)) {
+      for (const axis of part.split(',')) {
+        if (startsWithWord(axis.trim().toUpperCase(), EDGE_ALIGNMENT_KEYWORDS)) return true;
+      }
+    }
+  }
+  return false;
+}
+
+/** One coordinate of a screen_loc ("CENTER+-1:16", "LEFT+50%", "NORTH-2-1:20", "WEST", "3:-4")
+ * as pixels from the left/bottom edge of a view `tiles` wide. */
+export function screenCoord(part: string, tiles: number, horizontal: boolean, iconDim = TILE): number | null {
   const colon = part.indexOf(':');
   let tileExpr: string;
   let px = 0;
@@ -169,41 +228,61 @@ export function screenCoord(part: string, tiles: number, horizontal: boolean): n
   }
   if (!tileExpr) return null;
 
-  const upper = tileExpr.toUpperCase();
-  let anchor: [number, string] | null = null;
-  if (startsWithWord(upper, ['CENTER'])) anchor = [(tiles + 1) / 2, tileExpr.slice(6)];
-  else if (horizontal && startsWithWord(upper, ['WEST'])) anchor = [1, tileExpr.slice(4)];
-  else if (horizontal && startsWithWord(upper, ['LEFT'])) anchor = [1, tileExpr.slice(4)];
-  else if (horizontal && startsWithWord(upper, ['EAST'])) anchor = [tiles, tileExpr.slice(4)];
-  else if (horizontal && startsWithWord(upper, ['RIGHT'])) anchor = [tiles, tileExpr.slice(5)];
-  else if (!horizontal && startsWithWord(upper, ['SOUTH'])) anchor = [1, tileExpr.slice(5)];
-  else if (!horizontal && startsWithWord(upper, ['BOTTOM'])) anchor = [1, tileExpr.slice(6)];
-  else if (!horizontal && startsWithWord(upper, ['NORTH'])) anchor = [tiles, tileExpr.slice(5)];
-  else if (!horizontal && startsWithWord(upper, ['TOP'])) anchor = [tiles, tileExpr.slice(3)];
+  const effIcon = Number.isFinite(iconDim) && iconDim > 0 ? iconDim : TILE;
+  const gridSpan = (tiles - 1) * TILE;
+  const edgeSpan = tiles * TILE - effIcon;
 
-  let tile: number;
+  const upper = tileExpr.toUpperCase();
+  let anchor: [number, number, string] | null = null;
+  if (startsWithWord(upper, ['CENTER'])) anchor = [gridSpan * 0.5, gridSpan, tileExpr.slice(6)];
+  else if (startsWithWord(upper, ['MIDDLE'])) anchor = [edgeSpan * 0.5, edgeSpan, tileExpr.slice(6)];
+  else if (horizontal && startsWithWord(upper, ['WEST'])) anchor = [0, gridSpan, tileExpr.slice(4)];
+  else if (horizontal && startsWithWord(upper, ['LEFT'])) anchor = [0, edgeSpan, tileExpr.slice(4)];
+  else if (horizontal && startsWithWord(upper, ['EAST'])) anchor = [gridSpan, gridSpan, tileExpr.slice(4)];
+  else if (horizontal && startsWithWord(upper, ['RIGHT'])) anchor = [edgeSpan, edgeSpan, tileExpr.slice(5)];
+  else if (!horizontal && startsWithWord(upper, ['SOUTH'])) anchor = [0, gridSpan, tileExpr.slice(5)];
+  else if (!horizontal && startsWithWord(upper, ['BOTTOM'])) anchor = [0, edgeSpan, tileExpr.slice(6)];
+  else if (!horizontal && startsWithWord(upper, ['NORTH'])) anchor = [gridSpan, gridSpan, tileExpr.slice(5)];
+  else if (!horizontal && startsWithWord(upper, ['TOP'])) anchor = [edgeSpan, edgeSpan, tileExpr.slice(3)];
+
+  let totalPx: number;
   if (anchor !== null) {
-    const [baseTile, rest] = anchor;
+    const [basePx, pctSpan, rest] = anchor;
     const restTrimmed = rest.trim();
     if (!restTrimmed) {
-      tile = baseTile;
+      totalPx = basePx + px;
     } else {
-      const offset = parseSignedSum(restTrimmed, true);
+      const offset = parseSignedAxisTerms(restTrimmed, true, true);
       if (offset === null) return null;
-      tile = baseTile + offset;
+      totalPx = basePx + offset.tile * TILE + offset.pct * pctSpan + px;
     }
   } else {
-    const parsed = parseSignedSum(tileExpr, false);
+    const parsed = parseSignedAxisTerms(tileExpr, false, true);
     if (parsed === null) return null;
-    tile = parsed;
+    totalPx = parsed.firstIsPct
+      ? parsed.tile * TILE + parsed.pct * gridSpan + px
+      : (parsed.tile - 1) * TILE + parsed.pct * gridSpan + px;
   }
-  const rounded = Math.round((tile - 1) * TILE + px);
+  const rounded = Math.round(totalPx);
   return rounded === 0 ? 0 : rounded;
+}
+
+function expandSingleTokenPoint(trimmed: string): [string, string] | null {
+  const upper = trimmed.toUpperCase();
+  if (startsWithWord(upper, ['CENTER'])) return [trimmed, 'CENTER'];
+  if (startsWithWord(upper, ['MIDDLE'])) return [trimmed, 'MIDDLE'];
+  for (const [kw, xKw, yKw] of CORNER_EXPANSIONS) {
+    if (startsWithWord(upper, [kw])) {
+      const rest = trimmed.slice(kw.length);
+      return [rest.trim() ? `${xKw}${rest}` : xKw, yKw];
+    }
+  }
+  return null;
 }
 
 /** Every bottom-left pixel position a screen_loc puts its object at
  * ("x,y", "x1,y1 to x2,y2" fills the range; "map:x,y" targets the main map; other "id:x,y" is skipped). */
-export function screenPositions(loc: string, w: number, h: number): [number, number][] {
+export function screenPositions(loc: string, w: number, h: number, iconW = TILE, iconH = TILE): [number, number][] {
   const out: [number, number][] = [];
   for (const rawPiece of loc.split(/\s*(?:;|\s{2,})\s*/)) {
     const piece = rawPiece.trim();
@@ -219,8 +298,9 @@ export function screenPositions(loc: string, w: number, h: number): [number, num
       let x: string;
       let y: string;
       if (comma < 0) {
-        if (startsWithWord(trimmed.toUpperCase(), ['CENTER'])) [x, y] = [trimmed, 'CENTER'];
-        else return null;
+        const single = expandSingleTokenPoint(trimmed);
+        if (!single) return null;
+        [x, y] = single;
       } else {
         x = trimmed.slice(0, comma).trim();
         y = trimmed.slice(comma + 1).trim();
@@ -230,8 +310,8 @@ export function screenPositions(loc: string, w: number, h: number): [number, num
           || startsWithWord(y.toUpperCase(), ['EAST', 'WEST', 'LEFT', 'RIGHT'])) {
         [x, y] = [y, x];
       }
-      const px = screenCoord(x, w, true);
-      const py = screenCoord(y, h, false);
+      const px = screenCoord(x, w, true, iconW);
+      const py = screenCoord(y, h, false, iconH);
       return px === null || py === null ? null : ([px, py] as [number, number]);
     };
     const p1 = xy(a);
@@ -260,7 +340,7 @@ export function subMapOps(screen: ScreenObj[], append = flatten): Map<string, Dr
   for (const obj of screen) {
     // tg's map ids carry refs: "character_preview_[0x2001234]:1,1".
     const m = /^([a-z_][^:,\s]*):(.*)$/i.exec(obj[1].trim());
-    if (!m || /^(CENTER|WEST|EAST|NORTH|SOUTH|LEFT|RIGHT|TOP|BOTTOM)([+-]|$)/i.test(m[1])) continue;
+    if (!m || /^(TOPLEFT|TOPRIGHT|BOTTOMLEFT|BOTTOMRIGHT|NORTHWEST|NORTHEAST|SOUTHWEST|SOUTHEAST|CENTER|MIDDLE|WEST|EAST|NORTH|SOUTH|LEFT|RIGHT|TOP|BOTTOM)([+-]|$)/i.test(m[1])) continue;
     const id = m[1].toLowerCase();
     const parts: MapParts = maps.get(id) ?? { objs: [], targets: new Map(), relays: [] };
     maps.set(id, parts);

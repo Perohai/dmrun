@@ -10,20 +10,100 @@ pub const TILE_SIZE_PX: f32 = 32.0;
 /// guarding against pathological full-map spans.
 const MAX_SCREEN_POSITIONS: usize = 4096;
 
-const SCREEN_KEYWORDS: [&str; 9] = [
-    "CENTER", "WEST", "EAST", "NORTH", "SOUTH", "LEFT", "RIGHT", "TOP", "BOTTOM",
+const SCREEN_KEYWORDS: [&str; 18] = [
+    "TOPLEFT",
+    "TOPRIGHT",
+    "BOTTOMLEFT",
+    "BOTTOMRIGHT",
+    "NORTHWEST",
+    "NORTHEAST",
+    "SOUTHWEST",
+    "SOUTHEAST",
+    "CENTER",
+    "MIDDLE",
+    "BOTTOM",
+    "NORTH",
+    "SOUTH",
+    "RIGHT",
+    "WEST",
+    "EAST",
+    "LEFT",
+    "TOP",
 ];
 
+const EDGE_ALIGNMENT_KEYWORDS: [&str; 9] = [
+    "TOPLEFT",
+    "TOPRIGHT",
+    "BOTTOMLEFT",
+    "BOTTOMRIGHT",
+    "BOTTOM",
+    "MIDDLE",
+    "RIGHT",
+    "LEFT",
+    "TOP",
+];
+
+/// Returns `true` when `loc` uses any BYOND edge-alignment keyword (`LEFT`, `RIGHT`,
+/// `TOP`, `BOTTOM`, `MIDDLE`, `TOPLEFT`, `TOPRIGHT`, `BOTTOMLEFT`, `BOTTOMRIGHT`) whose
+/// pixel placement depends on the rendered icon's `(width, height)`.
+pub fn screen_loc_uses_edge_alignment(loc: &str) -> bool {
+    let trimmed = loc.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    for raw_piece in trimmed.split(';') {
+        let piece = raw_piece.trim();
+        if piece.is_empty() {
+            continue;
+        }
+        let effective = match classify_map_prefix(piece) {
+            MapPrefix::Secondary => continue,
+            MapPrefix::Primary(rest) => rest,
+            MapPrefix::None => piece,
+        };
+        let (part_a, part_b) = split_screen_range(effective);
+        for part in [Some(part_a), part_b].into_iter().flatten() {
+            for axis in part.split(',') {
+                let up = axis.trim().to_ascii_uppercase();
+                if starts_with_word(&up, &EDGE_ALIGNMENT_KEYWORDS) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 /// Parse a BYOND `screen_loc` string into ALL bottom-left logical pixel positions it occupies
-/// on the primary map viewport (`cols × rows` tiles).
+/// on the primary map viewport (`cols × rows` tiles), using the default 32×32 icon size.
 ///
 /// Semantics match BYOND 516 & `client/src/view.ts::screenPositions`:
 /// - Skips secondary map targets (`"mapid:1,1"` where the prefix is not a BYOND directional
 ///   keyword or the primary `map` / `*.map` control).
 /// - Splits `;`-separated coordinate lists.
 /// - Expands `"A to B"` inclusive tile ranges (e.g. `"WEST,SOUTH to EAST,NORTH"`, `"1,1 to 15,15"`).
-/// - Resolves swapped axis keywords (`"NORTH-0,1"`, `"SOUTH:6,CENTER-3"`) and single `"CENTER"`.
+/// - Resolves swapped axis keywords (`"NORTH-0,1"`, `"SOUTH:6,CENTER-3"`), percentage offsets
+///   (`"BOTTOM,LEFT+50%"`, `"WEST+50%"`), single `"CENTER"` / `"MIDDLE"`, and corner keywords.
 pub fn parse_screen_positions(loc: &str, cols: i32, rows: i32) -> Vec<[f32; 2]> {
+    parse_screen_positions_for_icon(loc, cols, rows, TILE_SIZE_PX, TILE_SIZE_PX)
+}
+
+/// Parse a BYOND `screen_loc` string into ALL bottom-left logical pixel positions it occupies
+/// on the primary map viewport (`cols × rows` tiles) for an object whose icon measures
+/// `(icon_w, icon_h)` pixels.
+///
+/// Per the BYOND DM reference, edge-alignment keywords (`LEFT`, `RIGHT`, `TOP`, `BOTTOM`,
+/// `MIDDLE`, and `TOPLEFT`/`TOPRIGHT`/`BOTTOMLEFT`/`BOTTOMRIGHT`) align the icon inside
+/// `(view_px - icon_dim)` and scale `%` offsets against that available span, whereas grid
+/// keywords (`WEST`, `EAST`, `NORTH`, `SOUTH`, `CENTER`, numeric tiles, and bare `%`) ignore
+/// icon size and operate on the 32px tile grid (`(span - 1) * 32`).
+pub fn parse_screen_positions_for_icon(
+    loc: &str,
+    cols: i32,
+    rows: i32,
+    icon_w: f32,
+    icon_h: f32,
+) -> Vec<[f32; 2]> {
     let mut out = Vec::new();
     let trimmed = loc.trim();
     if trimmed.is_empty() {
@@ -45,10 +125,11 @@ pub fn parse_screen_positions(loc: &str, cols: i32, rows: i32) -> Vec<[f32; 2]> 
 
         // Case-insensitive `" to "` range split.
         let (part_a, part_b) = split_screen_range(effective);
-        let Some(p1) = parse_screen_point(part_a, cols, rows) else {
+        let Some(p1) = parse_screen_point(part_a, cols, rows, icon_w, icon_h) else {
             continue;
         };
-        let Some(p2) = part_b.and_then(|b| parse_screen_point(b, cols, rows)) else {
+        let Some(p2) = part_b.and_then(|b| parse_screen_point(b, cols, rows, icon_w, icon_h))
+        else {
             out.push(p1);
             continue;
         };
@@ -71,9 +152,23 @@ pub fn parse_screen_positions(loc: &str, cols: i32, rows: i32) -> Vec<[f32; 2]> 
 }
 
 /// Parse a BYOND `screen_loc` string into its first bottom-left logical pixel coordinate
-/// for a viewport of `cols × rows` tiles.
+/// for a viewport of `cols × rows` tiles (default 32×32 icon size).
 pub fn parse_screen_loc(loc: &str, cols: i32, rows: i32) -> Option<[f32; 2]> {
     parse_screen_positions(loc, cols, rows).into_iter().next()
+}
+
+/// Parse a BYOND `screen_loc` string into its first bottom-left logical pixel coordinate
+/// for an object whose icon measures `(icon_w, icon_h)` pixels.
+pub fn parse_screen_loc_for_icon(
+    loc: &str,
+    cols: i32,
+    rows: i32,
+    icon_w: f32,
+    icon_h: f32,
+) -> Option<[f32; 2]> {
+    parse_screen_positions_for_icon(loc, cols, rows, icon_w, icon_h)
+        .into_iter()
+        .next()
 }
 
 /// Returns `true` when every piece of `spec` targets a secondary map control (e.g. Nova's
@@ -165,20 +260,54 @@ fn split_screen_range(piece: &str) -> (&str, Option<&str>) {
     (piece, None)
 }
 
-fn parse_screen_point(part: &str, view_cols: i32, view_rows: i32) -> Option<[f32; 2]> {
+fn expand_single_token_point(trimmed: &str) -> Option<(String, &'static str)> {
+    let up = trimmed.to_ascii_uppercase();
+    if starts_with_word(&up, &["CENTER"]) {
+        return Some((trimmed.to_string(), "CENTER"));
+    }
+    if starts_with_word(&up, &["MIDDLE"]) {
+        return Some((trimmed.to_string(), "MIDDLE"));
+    }
+    const CORNERS: [(&str, &str, &str); 8] = [
+        ("TOPLEFT", "LEFT", "TOP"),
+        ("TOPRIGHT", "RIGHT", "TOP"),
+        ("BOTTOMLEFT", "LEFT", "BOTTOM"),
+        ("BOTTOMRIGHT", "RIGHT", "BOTTOM"),
+        ("NORTHWEST", "WEST", "NORTH"),
+        ("NORTHEAST", "EAST", "NORTH"),
+        ("SOUTHWEST", "WEST", "SOUTH"),
+        ("SOUTHEAST", "EAST", "SOUTH"),
+    ];
+    for (kw, x_kw, y_kw) in CORNERS {
+        if starts_with_word(&up, &[kw]) {
+            let rest = &trimmed[kw.len()..];
+            if rest.trim().is_empty() {
+                return Some((x_kw.to_string(), y_kw));
+            }
+            return Some((format!("{x_kw}{rest}"), y_kw));
+        }
+    }
+    None
+}
+
+fn parse_screen_point(
+    part: &str,
+    view_cols: i32,
+    view_rows: i32,
+    icon_w: f32,
+    icon_h: f32,
+) -> Option<[f32; 2]> {
     let trimmed = part.trim();
     if trimmed.is_empty() {
         return None;
     }
+    let expanded: Option<(String, &'static str)>;
     let (mut raw_x, mut raw_y) = match trimmed.split_once(',') {
         Some((a, b)) => (a.trim(), b.trim()),
         None => {
-            let up = trimmed.to_ascii_uppercase();
-            if starts_with_word(&up, &["CENTER"]) {
-                (trimmed, "CENTER")
-            } else {
-                return None;
-            }
+            expanded = expand_single_token_point(trimmed);
+            let (ex, ey) = expanded.as_ref()?;
+            (ex.as_str(), *ey)
         }
     };
 
@@ -191,8 +320,8 @@ fn parse_screen_point(part: &str, view_cols: i32, view_rows: i32) -> Option<[f32
         std::mem::swap(&mut raw_x, &mut raw_y);
     }
 
-    let x = parse_screen_axis(raw_x, view_cols, true)?;
-    let y = parse_screen_axis(raw_y, view_rows, false)?;
+    let x = parse_screen_axis(raw_x, view_cols, true, icon_w)?;
+    let y = parse_screen_axis(raw_y, view_rows, false, icon_h)?;
     Some([x, y])
 }
 
@@ -212,6 +341,18 @@ fn starts_with_word(up: &str, words: &[&str]) -> bool {
 ///   must start with at least one explicit `+`/`-` so `"CENTER1"` is rejected.
 /// - Every subsequent term must start with at least one explicit `+`/`-` so `"1 2"` is rejected.
 fn parse_signed_sum(input: &str, require_leading_sign: bool) -> Option<f32> {
+    let (tile_sum, pct_sum, _) = parse_signed_axis_terms(input, require_leading_sign, false)?;
+    debug_assert_eq!(pct_sum, 0.0);
+    Some(tile_sum)
+}
+
+/// Parse chained signed terms where individual terms may optionally end in `%` when `allow_pct`
+/// is `true`. Returns `(tile_sum, pct_fraction_sum, first_term_was_pct)`.
+fn parse_signed_axis_terms(
+    input: &str,
+    require_leading_sign: bool,
+    allow_pct: bool,
+) -> Option<(f32, f32, bool)> {
     let bytes = input.as_bytes();
     let len = bytes.len();
     let mut i = 0usize;
@@ -222,7 +363,9 @@ fn parse_signed_sum(input: &str, require_leading_sign: bool) -> Option<f32> {
         return None;
     }
 
-    let mut total = 0.0_f32;
+    let mut tile_total = 0.0_f32;
+    let mut pct_total = 0.0_f32;
+    let mut first_is_pct = false;
     let mut term_idx = 0usize;
     while i < len {
         let mut sign = 1.0_f32;
@@ -268,7 +411,20 @@ fn parse_signed_sum(input: &str, require_leading_sign: bool) -> Option<f32> {
         if !num.is_finite() {
             return None;
         }
-        total += sign * num;
+        let is_pct = if allow_pct && i < len && bytes[i] == b'%' {
+            i += 1;
+            true
+        } else {
+            false
+        };
+        if is_pct {
+            if term_idx == 0 {
+                first_is_pct = true;
+            }
+            pct_total += sign * (num * 0.01);
+        } else {
+            tile_total += sign * num;
+        }
         term_idx += 1;
 
         while i < len && bytes[i].is_ascii_whitespace() {
@@ -276,10 +432,10 @@ fn parse_signed_sum(input: &str, require_leading_sign: bool) -> Option<f32> {
         }
     }
 
-    (term_idx > 0).then_some(total)
+    (term_idx > 0).then_some((tile_total, pct_total, first_is_pct))
 }
 
-fn parse_screen_axis(part: &str, span_tiles: i32, is_x: bool) -> Option<f32> {
+fn parse_screen_axis(part: &str, span_tiles: i32, is_x: bool, icon_dim: f32) -> Option<f32> {
     let (tile_expr, px) = match part.split_once(':') {
         Some((t, p)) => {
             if p.contains(':') {
@@ -293,41 +449,57 @@ fn parse_screen_axis(part: &str, span_tiles: i32, is_x: bool) -> Option<f32> {
         return None;
     }
 
+    let eff_icon = if icon_dim.is_finite() && icon_dim > 0.0 {
+        icon_dim
+    } else {
+        TILE_SIZE_PX
+    };
+    let grid_span = (span_tiles as f32 - 1.0) * TILE_SIZE_PX;
+    let edge_span = (span_tiles as f32) * TILE_SIZE_PX - eff_icon;
+
     let upper = tile_expr.to_ascii_uppercase();
-    let anchor: Option<(f32, &str)> = if starts_with_word(&upper, &["CENTER"]) {
-        Some(((span_tiles as f32 + 1.0) * 0.5, &tile_expr[6..]))
+    // `(base_px, pct_span_px, rest_after_keyword)`
+    let anchor: Option<(f32, f32, &str)> = if starts_with_word(&upper, &["CENTER"]) {
+        Some((grid_span * 0.5, grid_span, &tile_expr[6..]))
+    } else if starts_with_word(&upper, &["MIDDLE"]) {
+        Some((edge_span * 0.5, edge_span, &tile_expr[6..]))
     } else if is_x && starts_with_word(&upper, &["WEST"]) {
-        Some((1.0, &tile_expr[4..]))
+        Some((0.0, grid_span, &tile_expr[4..]))
     } else if is_x && starts_with_word(&upper, &["LEFT"]) {
-        Some((1.0, &tile_expr[4..]))
+        Some((0.0, edge_span, &tile_expr[4..]))
     } else if is_x && starts_with_word(&upper, &["EAST"]) {
-        Some((span_tiles as f32, &tile_expr[4..]))
+        Some((grid_span, grid_span, &tile_expr[4..]))
     } else if is_x && starts_with_word(&upper, &["RIGHT"]) {
-        Some((span_tiles as f32, &tile_expr[5..]))
+        Some((edge_span, edge_span, &tile_expr[5..]))
     } else if !is_x && starts_with_word(&upper, &["SOUTH"]) {
-        Some((1.0, &tile_expr[5..]))
+        Some((0.0, grid_span, &tile_expr[5..]))
     } else if !is_x && starts_with_word(&upper, &["BOTTOM"]) {
-        Some((1.0, &tile_expr[6..]))
+        Some((0.0, edge_span, &tile_expr[6..]))
     } else if !is_x && starts_with_word(&upper, &["NORTH"]) {
-        Some((span_tiles as f32, &tile_expr[5..]))
+        Some((grid_span, grid_span, &tile_expr[5..]))
     } else if !is_x && starts_with_word(&upper, &["TOP"]) {
-        Some((span_tiles as f32, &tile_expr[3..]))
+        Some((edge_span, edge_span, &tile_expr[3..]))
     } else {
         None
     };
 
-    let tile = if let Some((base_tile, rest)) = anchor {
+    let total_px = if let Some((base_px, pct_span, rest)) = anchor {
         let rest_trimmed = rest.trim();
-        let offset = if rest_trimmed.is_empty() {
-            0.0
+        if rest_trimmed.is_empty() {
+            base_px + px
         } else {
-            parse_signed_sum(rest_trimmed, true)?
-        };
-        base_tile + offset
+            let (tile_off, pct_off, _) = parse_signed_axis_terms(rest_trimmed, true, true)?;
+            base_px + tile_off * TILE_SIZE_PX + pct_off * pct_span + px
+        }
     } else {
-        parse_signed_sum(tile_expr, false)?
+        let (tile_sum, pct_sum, first_is_pct) = parse_signed_axis_terms(tile_expr, false, true)?;
+        if first_is_pct {
+            tile_sum * TILE_SIZE_PX + pct_sum * grid_span + px
+        } else {
+            (tile_sum - 1.0) * TILE_SIZE_PX + pct_sum * grid_span + px
+        }
     };
-    let res = ((tile - 1.0) * TILE_SIZE_PX + px).round();
+    let res = total_px.round();
     Some(if res == 0.0 { 0.0 } else { res })
 }
 
@@ -466,5 +638,91 @@ mod tests {
         assert_eq!(format_click_screen_loc(0.0, 0.0), "1:1,1:1");
         assert_eq!(format_click_screen_loc(31.9, 32.0), "1:32,2:1");
         assert_eq!(format_click_screen_loc(64.5, 95.2), "3:1,3:32");
+    }
+
+    #[test]
+    fn parses_percentage_offsets_edge_alignment_and_corners() {
+        // TG/TianGuan13 nuke explosion cinematic: 512x512 sprite with "BOTTOM,LEFT+50%"
+        assert!(screen_loc_uses_edge_alignment("BOTTOM,LEFT+50%"));
+        assert!(!screen_loc_uses_edge_alignment("WEST,SOUTH to EAST,NORTH"));
+        assert!(!screen_loc_uses_edge_alignment("CENTER+-1:16,SOUTH+0:5"));
+        assert!(!screen_loc_uses_edge_alignment("left_map:1,1"));
+        assert!(screen_loc_uses_edge_alignment("map:TOP,LEFT"));
+
+        // 19x15 (608x480) viewport with 512x512 icon -> x = (608 - 512) * 0.5 = 48, y = 0
+        assert_eq!(
+            parse_screen_positions_for_icon("BOTTOM,LEFT+50%", 19, 15, 512.0, 512.0),
+            vec![[48.0, 0.0]]
+        );
+        // 15x15 (480x480) viewport with 512x512 icon -> x = (480 - 512) * 0.5 = -16, y = 0
+        assert_eq!(
+            parse_screen_positions_for_icon("BOTTOM,LEFT+50%", 15, 15, 512.0, 512.0),
+            vec![[-16.0, 0.0]]
+        );
+        // Default 32x32 icon: TOP,LEFT -> [0, 448], BOTTOM,LEFT+50% -> [224, 0]
+        assert_eq!(parse_screen_positions("TOP,LEFT", 15, 15), vec![[0.0, 448.0]]);
+        assert_eq!(parse_screen_positions("BOTTOM,LEFT+50%", 15, 15), vec![[224.0, 0.0]]);
+
+        // Lobby background (151x123) at "TOP,CENTER:-61" on 15x15: y = 480 - 123 = 357
+        assert_eq!(
+            parse_screen_positions_for_icon("TOP,CENTER:-61", 15, 15, 151.0, 123.0),
+            vec![[163.0, 357.0]]
+        );
+
+        // RIGHT / LEFT+100% / MIDDLE with 64x48 icon on 15x15 (480x480)
+        assert_eq!(
+            parse_screen_positions_for_icon("RIGHT,TOP", 15, 15, 64.0, 48.0),
+            vec![[416.0, 432.0]]
+        );
+        assert_eq!(
+            parse_screen_positions_for_icon("LEFT+100%,BOTTOM+100%", 15, 15, 64.0, 48.0),
+            vec![[416.0, 432.0]]
+        );
+        assert_eq!(
+            parse_screen_positions_for_icon("MIDDLE", 15, 15, 64.0, 48.0),
+            vec![[208.0, 216.0]]
+        );
+        assert_eq!(
+            parse_screen_positions_for_icon("TOPRIGHT", 15, 15, 64.0, 48.0),
+            vec![[416.0, 432.0]]
+        );
+        assert_eq!(
+            parse_screen_positions_for_icon("BOTTOMLEFT", 15, 15, 64.0, 48.0),
+            vec![[0.0, 0.0]]
+        );
+        assert_eq!(
+            parse_screen_positions_for_icon("NORTHEAST", 15, 15, 64.0, 48.0),
+            vec![[448.0, 448.0]]
+        );
+
+        // Grid keywords & bare percentages ignore icon size
+        assert_eq!(
+            parse_screen_positions_for_icon("WEST+50%,SOUTH+50%", 15, 15, 512.0, 512.0),
+            vec![[224.0, 224.0]]
+        );
+        assert_eq!(
+            parse_screen_positions_for_icon("50%,100%", 15, 15, 512.0, 512.0),
+            vec![[224.0, 448.0]]
+        );
+        assert_eq!(
+            parse_screen_positions_for_icon("0%,0%", 15, 15, 512.0, 512.0),
+            vec![[0.0, 0.0]]
+        );
+
+        // Reject malformed percentage expressions
+        for bad in [
+            "LEFT50%,BOTTOM",
+            "LEFT+%,BOTTOM",
+            "LEFT+50%%,BOTTOM",
+            "50%1,BOTTOM",
+            "CENTER:50%,SOUTH",
+            "MIDDLEED,SOUTH",
+            "TOPLEFTED",
+        ] {
+            assert!(
+                parse_screen_positions(bad, 15, 15).is_empty(),
+                "expected malformed screen_loc `{bad}` to be rejected"
+            );
+        }
     }
 }

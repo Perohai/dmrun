@@ -90,8 +90,8 @@ import {
   SpriteTimelines, tint, TILE, type ClipAnchor, type DrawOp, type LoadedIcon, type MaptextOp, type SpritePlayback,
 } from './sprites.js';
 import {
-  computePlaneHitModes, departingViewEdge, glideAt, isSecondaryMapScreenLoc, screenPositions, subMapOps,
-  type PlaneHitMode,
+  computePlaneHitModes, departingViewEdge, glideAt, isSecondaryMapScreenLoc, screenLocUsesEdgeAlignment,
+  screenPositions, subMapOps, type PlaneHitMode,
 } from './view.js';
 import { cacheResourceUrl } from './sanitize.js';
 import { parseWinsetParams, skinCommandLines, skinFlag, type Skin } from './skin.js';
@@ -384,6 +384,8 @@ class Game extends InGameShellController {
   private subMapEmitters = new Set<ParticleEmitter>();
   private dirtyParticleEmitters = new Set<ParticleEmitter>();
   private particleAssetRevision = -1;
+  private hasEdgeAlignedScreen = false;
+  private edgeScreenAssetRevision = -1;
   replayMode = false;
   private _replayRate = 0;
   private replayAnimTime = 0;
@@ -524,7 +526,8 @@ class Game extends InGameShellController {
     revision: number; sequence: number; count: number; ops: DrawOp[]; noMouseOps?: DrawOp[]; hits: DrawOp[]; texts: MaptextOp[]; relocatable: boolean; sideMap: boolean; inheritedAlpha: number;
   }>();
   private screenRows = new WeakMap<ViewMsg['screen'][number], {
-    rx: number; ry: number; pipeline: ViewMsg['pipeline']; positions: [number, number][]; rows: Atom[]; grid: [number, number] | null;
+    rx: number; ry: number; pipeline: ViewMsg['pipeline']; iconW: number; iconH: number;
+    positions: [number, number][]; rows: Atom[]; grid: [number, number] | null;
   }>();
   private orderSlots: DrawOp[] = [];
   /** Only relocatable static slots can have a different rank in this layout. */
@@ -1335,6 +1338,8 @@ class Game extends InGameShellController {
     this.hoverPoint = this.priorPick = undefined;
     this.hoverPending = false;
     this.layoutDirty = false;
+    this.hasEdgeAlignedScreen = false;
+    this.edgeScreenAssetRevision = -1;
     this.pendingPings.clear();
     this.lastPongAt = null;
     this.devtools.setNetworkRtt(null);
@@ -2736,6 +2741,7 @@ class Game extends InGameShellController {
       addStatic(row, undefined, noMouse ? undefined : hitBoxes, noMouse);
     }
     // The HUD joins the same plane/layer order (it sits on high planes).
+    this.hasEdgeAlignedScreen = false;
     for (const screen of m.screen ?? []) {
       const [id, loc, name, app] = screen;
       if ((app.f ?? 0) & 128) {
@@ -2780,8 +2786,20 @@ class Game extends InGameShellController {
         if (app.o?.length || app.u?.length || app.particles) {
           // Plane masters can host weather/visual holders in vis_contents (e.g. TG's ash_storm).
           // Cache the synthesized carrier placement per screen row so staticRows can reuse it.
+          const locSpec = loc || 'CENTER,CENTER';
+          let iconW = TILE;
+          let iconH = TILE;
+          if (screenLocUsesEdgeAlignment(locSpec)) {
+            this.hasEdgeAlignedScreen = true;
+            const loaded = app.i ? icon(app.i) : null;
+            if (loaded) {
+              iconW = loaded.meta.w || TILE;
+              iconH = loaded.meta.h || TILE;
+            }
+          }
           let placement = this.screenRows.get(screen);
-          if (!placement || placement.rx !== m.rx || placement.ry !== m.ry || placement.pipeline !== m.pipeline) {
+          if (!placement || placement.rx !== m.rx || placement.ry !== m.ry || placement.pipeline !== m.pipeline
+              || placement.iconW !== iconW || placement.iconH !== iconH) {
             const carrier: App = {
               p: plane,
               m: 0,
@@ -2793,8 +2811,8 @@ class Game extends InGameShellController {
               ...(app.u && { u: app.u }),
               ...(app.particles && { particles: app.particles }),
             };
-            const positions = screenPositions(loc || 'CENTER,CENTER', m.rx * 2 + 1, m.ry * 2 + 1);
-            placement = { rx: m.rx, ry: m.ry, pipeline: m.pipeline, positions, grid: null,
+            const positions = screenPositions(locSpec, m.rx * 2 + 1, m.ry * 2 + 1, iconW, iconH);
+            placement = { rx: m.rx, ry: m.ry, pipeline: m.pipeline, iconW, iconH, positions, grid: null,
               rows: positions.map(() => [id, 0, 0, 3, name, carrier]) };
             this.screenRows.set(screen, placement);
           }
@@ -2807,14 +2825,27 @@ class Game extends InGameShellController {
         }
         continue;
       }
+      let iconW = TILE;
+      let iconH = TILE;
+      if (screenLocUsesEdgeAlignment(loc)) {
+        this.hasEdgeAlignedScreen = true;
+        const flickIcon = this.flicks.get(id)?.icon;
+        const iconPath = flickIcon || app.i;
+        const loaded = iconPath ? icon(iconPath) : null;
+        if (loaded) {
+          iconW = loaded.meta.w || TILE;
+          iconH = loaded.meta.h || TILE;
+        }
+      }
       let placement = this.screenRows.get(screen);
-      if (!placement || placement.rx !== m.rx || placement.ry !== m.ry || placement.pipeline !== m.pipeline) {
-        const positions = screenPositions(loc, m.rx * 2 + 1, m.ry * 2 + 1);
+      if (!placement || placement.rx !== m.rx || placement.ry !== m.ry || placement.pipeline !== m.pipeline
+          || placement.iconW !== iconW || placement.iconH !== iconH) {
+        const positions = screenPositions(loc, m.rx * 2 + 1, m.ry * 2 + 1, iconW, iconH);
         const grid = m.pipeline && app.i && !app.an && !app.particles && app.m === 0 && !app.tr && !app.rs && !app.rt && !(app.o?.length || app.u?.length) && (!app.b || app.b === 1)
           ? tileGrid(positions, TILE) : null;
         const top = { p: 0, ...app };
         const slots = grid ? positions.slice(0, 1) : positions;
-        placement = { rx: m.rx, ry: m.ry, pipeline: m.pipeline, positions: slots, grid,
+        placement = { rx: m.rx, ry: m.ry, pipeline: m.pipeline, iconW, iconH, positions: slots, grid,
           rows: slots.map(() => [id, 0, 0, 3, name, top]) };
         this.screenRows.set(screen, placement);
       }
@@ -2824,6 +2855,7 @@ class Game extends InGameShellController {
         if (placement.grid && ops.length === start + 1) ops[start].grid = placement.grid;
       }
     }
+    this.edgeScreenAssetRevision = assetRevision();
     flattenState.maptext = null;
     this.subOps = subMapOps(m.screen, add);
     flattenState.sprite = null;
@@ -4197,6 +4229,9 @@ class Game extends InGameShellController {
     const worldCamY = v.cy * TILE - this.cameraOffset[1];
     let didLayout = false;
     let preAdvancedEmitters: Set<ParticleEmitter> | undefined;
+    if (this.hasEdgeAlignedScreen && this.edgeScreenAssetRevision !== assetRevision()) {
+      this.layoutDirty = true;
+    }
     if (this.layoutDirty) {
       // Advance existing particle emitters BEFORE layout() so layout populates fresh
       // particle slots in a single pass instead of triggering a second layout() right after.
