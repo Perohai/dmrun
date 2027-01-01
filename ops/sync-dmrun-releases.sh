@@ -1324,6 +1324,15 @@ sync_web_launcher() {
     "dist/atlas-inflate.js"
     "dist/hero-station.webp"
   )
+  local -a seo_icon_files=(
+    "favicon.ico"
+    "apple-touch-icon.png"
+    "site.webmanifest"
+    "brand/dmrun-icon-48.png"
+    "brand/dmrun-icon-192.png"
+    "brand/dmrun-mark.png"
+    "brand/og-cover.png"
+  )
 
   if [[ "$DRY_RUN" == "1" ]]; then
     log "[dry-run] would sync $((${#web_files[@]} + ${#replay_files[@]})) Web Launcher & replay assets from ${UPSTREAM_HUB_ORIGIN} -> ${web_dir} (preserving launcher-presets.json)"
@@ -1421,6 +1430,21 @@ PY
   else
     log "WARN: replay player assets unavailable or invalid from ${UPSTREAM_HUB_ORIGIN}; skipping replay bundle sync"
   fi
+
+  for rel in "${seo_icon_files[@]}"; do
+    url="${UPSTREAM_HUB_ORIGIN}/${rel}"
+    dst="${stage_dir}/${rel}"
+    if curl --fail --silent --show-error --location \
+      --retry 2 --retry-delay 2 \
+      --connect-timeout "$CURL_CONNECT_TIMEOUT" \
+      --max-time 60 \
+      -H "Cache-Control: no-cache" \
+      -H "User-Agent: dmrun-cn-mirror-sync/1.0" \
+      -o "$dst" \
+      "$url" && [[ -s "$dst" ]]; then
+      sync_files+=("$rel")
+    fi
+  done
 
   local updated=0
   for rel in "${sync_files[@]}"; do
