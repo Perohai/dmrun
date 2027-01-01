@@ -70,11 +70,16 @@ jobs:
           cache: npm
           cache-dependency-path: client/package-lock.json
 
-      - name: Test CF Hub & build Web Launcher bundle
+      - name: Test CF Hub, validate WebGL2/WebGPU shaders & build Web Launcher bundle
         if: steps.creds.outputs.ready == 'true' && github.event.action != 'edited' && inputs.cache_only != true
         run: |
           set -euo pipefail
           npm ci --prefix client
+          npm --prefix client run typecheck
+          CHROME_PATH="$(command -v chromium || command -v chromium-browser || command -v google-chrome)"
+          test -n "$CHROME_PATH"
+          CHROME_PATH="$CHROME_PATH" node client/scripts/check-gpu-shaders.mjs
+          CHROME_PATH="$CHROME_PATH" npm --prefix client test
           npm --prefix client run build:launcher-web
           client/node_modules/.bin/tsc -p services/cf-hub/tsconfig.json --noEmit
           node --test services/cf-hub/test/hub.test.mjs

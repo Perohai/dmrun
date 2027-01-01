@@ -191,11 +191,16 @@ jobs:
         if: steps.plan.outputs.build_web == 'true' || steps.plan.outputs.build_engine == 'true'
         run: npm ci --prefix client
 
-      - name: Build & package Web Client bundle
+      - name: Test Web Client, validate WebGL2/WebGPU shaders & package bundle
         id: web
         if: steps.plan.outputs.build_web == 'true'
         run: |
           set -euo pipefail
+          npm --prefix client run typecheck
+          CHROME_PATH="$(command -v chromium || command -v chromium-browser || command -v google-chrome)"
+          test -n "$CHROME_PATH"
+          CHROME_PATH="$CHROME_PATH" node client/scripts/check-gpu-shaders.mjs
+          CHROME_PATH="$CHROME_PATH" npm --prefix client test
           npm --prefix client run build
           test -s client/index.html
           test -s client/dist/entry.js

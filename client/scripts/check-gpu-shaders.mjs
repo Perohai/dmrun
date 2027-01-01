@@ -1,9 +1,20 @@
 import { build } from 'esbuild';
 import { chromium } from 'playwright-core';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+
+const clientDir = fileURLToPath(new URL('..', import.meta.url));
+const findChrome = () => {
+  if (process.env.CHROME_PATH) return process.env.CHROME_PATH;
+  for (const bin of ['chromium', 'chromium-browser', 'google-chrome']) {
+    const out = spawnSync('which', [bin], { encoding: 'utf8' }).stdout?.trim();
+    if (out) return out;
+  }
+  throw new Error('No Chromium/Chrome binary found (set CHROME_PATH)');
+};
 
 const bundle = await build({
-  stdin: { resolveDir: process.cwd(), contents: `
+  stdin: { resolveDir: clientDir, contents: `
     import {GLCompositor} from './src/gl-compositor.ts';
     import {WebGPUCompositor} from './src/wgpu-compositor.ts';
     import {GLPlaneGraph} from './src/gl-graph.ts';
@@ -105,6 +116,105 @@ const bundle = await build({
         near(partBytes[(96 * 512 + 96) * 4], 255, 'partial plane A red preserved after plane B draw');
         near(partBytes[(400 * 512 + 400) * 4 + 1], 255, 'partial plane B green preserved');
         for (const s of [partA, partB, partOut, red1, green1]) gpu.destroy(s);
+        // Multi-frame TG13/SPLURT 512x512 plane-graph stability check (exercises cropRelays,
+        // permuted sprite texture canonicalization, empty-sibling additive pass-through,
+        // per-plane surface recycling, emissive inverse-mask lighting, shadow filter, and HUD).
+        for (const preset of ['high', 'ultra']) {
+          const graph = new GLPlaneGraph(gpu, 512, 512, undefined, undefined, qualityPreset(preset));
+          const mkTex = rgba => { const s = gpu.create(32, 32); gpu.clear(s, rgba); return s; };
+          const texA = mkTex([0.55, 0.55, 0.55, 1]);
+          const texB = mkTex([0.45, 0.50, 0.60, 1]);
+          const texC = mkTex([0.60, 0.45, 0.45, 1]);
+          const texEmis = mkTex([0.95, 0.90, 0.25, 1]);
+          const texOver = mkTex([0.20, 0.50, 0.95, 1]);
+          const texLight = mkTex([0.65, 0.65, 0.65, 1]);
+          const texHudA = mkTex([0.95, 0.15, 0.15, 1]);
+          const texHudB = mkTex([0.15, 0.95, 0.20, 1]);
+          const ownedTex = [texA, texB, texC, texEmis, texOver, texLight, texHudA, texHudB];
+          const emisMat = colorMatrix('#ffe080');
+          const overMat = colorMatrix('#60a0ff');
+          let refFrame = null;
+          let prevFrame = null;
+          try {
+            for (let frame = 0; frame < 6; frame++) {
+              const rev = frame + 1;
+              const floorSprites = [];
+              const order = frame % 2 === 0 ? [texA, texB, texC] : [texC, texA, texB];
+              for (let ty = 0; ty < 16; ty++) {
+                for (let tx = 0; tx < 16; tx++) {
+                  const idx = (tx + ty) % 3;
+                  const chosen = frame % 2 === 0 ? order[idx] : (idx === 0 ? order[1] : idx === 1 ? order[2] : order[0]);
+                  floorSprites.push({ image: chosen, x: tx * 32, y: ty * 32, width: 32, height: 32, alpha: 1, blend: 0 });
+                }
+              }
+              const out = graph.render([
+                { id: -10, target: '*Floor', revision: rev, operations: [{ type: 'sprites', sprites: floorSprites }] },
+                { id: -5, target: '*WallShadow', revision: rev,
+                  operations: [{ type: 'sprites', sprites: [{ image: texB, x: 64, y: 64, width: 96, height: 96, alpha: 1, blend: 0 }] }],
+                  filters: [{ type: 'shadow', x: 2, y: -2, blur: 4, color: [0, 0, 0, 0.5] }] },
+                { id: 11, target: '*EmptyOverlight', empty: true, revision: rev, operations: [] },
+                { id: 15, target: '*RENDER_PLANE_EMISSIVE', revision: rev,
+                  operations: [{ type: 'sprites', sprites: [{ image: texEmis, x: 200, y: 200, width: 64, height: 64, alpha: 1, blend: 0 }] }],
+                  filters: [{ type: 'color', matrix: emisMat }] },
+                { id: 16, target: '*OverlightSrc', revision: rev,
+                  operations: [{ type: 'sprites', sprites: [{ image: texOver, x: 320, y: 120, width: 64, height: 64, alpha: 1, blend: 0 }] }],
+                  filters: [{ type: 'color', matrix: overMat }] },
+                { id: 21, target: '*OverlightPlate', revision: rev,
+                  operations: [{ type: 'relay', source: 11, blend: 2 }, { type: 'relay', source: 16, blend: 2 }] },
+                { id: 20, target: '*Lighting', lighting: true, revision: rev,
+                  operations: [{ type: 'sprites', sprites: [{ image: texLight, x: 0, y: 0, width: 512, height: 512, alpha: 1, blend: 0 }] }],
+                  filters: [{ type: 'mask', source: 15, inverse: true }] },
+                { id: 0, target: '*GameMaster', world: true, revision: rev, operations: [
+                  { type: 'relay', source: -10, blend: 0 },
+                  { type: 'relay', source: -5, blend: 0 },
+                  { type: 'relay', source: 15, blend: 0 },
+                  { type: 'relay', source: 20, blend: 4 },
+                  { type: 'relay', source: 21, blend: 2 },
+                ] },
+                { id: 50, target: '*HudA', overlay: true, revision: rev,
+                  operations: [{ type: 'sprites', sprites: [{ image: texHudA, x: 16, y: 16, width: 64, height: 32, alpha: 1, blend: 0 }] }] },
+                { id: 51, target: '*HudB', overlay: true, revision: rev,
+                  operations: [{ type: 'sprites', sprites: [{ image: texHudB, x: 420, y: 420, width: 48, height: 48, alpha: 1, blend: 0 }] }] },
+                { id: 100, overlay: true, revision: rev, operations: [
+                  { type: 'relay', source: 0, blend: 0, enhance: true, lightSource: 20 },
+                  { type: 'relay', source: 50, blend: 0 },
+                  { type: 'relay', source: 51, blend: 0 },
+                ] },
+              ]);
+              const rgba = await gpu.readAsync(out);
+              const px = (x, y) => { const o = (y * 512 + x) * 4; return [rgba[o], rgba[o + 1], rgba[o + 2], rgba[o + 3]]; };
+              const floorPx = px(280, 380);
+              const emisPx = px(232, 232);
+              const overPx = px(352, 152);
+              const hudAPx = px(40, 28);
+              const hudBPx = px(444, 444);
+              if (floorPx[0] < 40 || emisPx[0] < 180 || overPx[2] < 140 || hudAPx[0] < 200 || hudBPx[1] < 200) {
+                throw Error(gpu.kind + ' ' + preset + ' frame ' + frame + ' dropped layer: floor=' + floorPx + ' emis=' + emisPx + ' over=' + overPx + ' hudA=' + hudAPx + ' hudB=' + hudBPx);
+              }
+              // WebGPU Ultra runs multi-bounce Radiance Cascades GI whose bounce field
+              // converges smoothly over the first few frames (never dropping/flickering).
+              if (frame === 0) refFrame = rgba;
+              else if (gpu === wg && preset === 'ultra') {
+                for (let k = 0; k < rgba.length; k++) {
+                  if (Math.abs(rgba[k] - prevFrame[k]) > 6 || Math.abs(rgba[k] - refFrame[k]) > 20) {
+                    throw Error(gpu.kind + ' ' + preset + ' frame ' + frame + ' GI instability at byte ' + k + ': ' + rgba[k] + ' (prev ' + prevFrame[k] + ', f0 ' + refFrame[k] + ')');
+                  }
+                }
+              } else {
+                for (let k = 0; k < rgba.length; k++) {
+                  if (Math.abs(rgba[k] - refFrame[k]) > 1) {
+                    throw Error(gpu.kind + ' ' + preset + ' frame ' + frame + ' flicker/drift at byte ' + k + ': ' + rgba[k] + ' vs ' + refFrame[k]);
+                  }
+                }
+              }
+              prevFrame = rgba;
+            }
+            report.push(gpu.kind + ' ' + preset + ' 6-frame 512x512 TG13 multi-plane stability passed');
+          } finally {
+            graph.dispose();
+            for (const s of ownedTex) gpu.destroy(s);
+          }
+        }
         // Verify paired-tap blur parity across WebGL2 and WebGPU for both straight and premultiplied inputs.
         const blurSrc = gpu.create(16, 16), blurPrem = gpu.create(16, 16), blurMid = gpu.create(16, 16), blurOut1 = gpu.create(16, 16), blurOut2 = gpu.create(16, 16);
         const edgePx = new Uint8Array(16 * 16 * 4);
@@ -318,7 +428,7 @@ const bundle = await build({
   ` }, bundle: true, write: false,
 });
 const browser = await chromium.launch({
-  executablePath: process.env.CHROME_PATH || execFileSync('which', ['chromium'], { encoding: 'utf8' }).trim(),
+  executablePath: findChrome(),
   args: ['--enable-unsafe-swiftshader', '--enable-unsafe-webgpu', '--use-angle=swiftshader','--enable-features=Vulkan','--use-vulkan=swiftshader','--disable-vulkan-surface'],
 });
 try {

@@ -137,6 +137,12 @@ export class WebGPUCompositor implements GPUBackend {
   private spriteSlots = 16;
   private spriteGroups: SpriteBindings[] = [{}, {}];
   private readonly slots: GPUTextureView[] = [];
+  private viewIds = new WeakMap<GPUTextureView, number>();
+  private nextViewId = 1;
+  private slotIdsScratch?: Int32Array;
+  private slotOrderScratch?: Int32Array;
+  private slotRemapScratch?: Int32Array;
+  private slotsSortedScratch?: GPUTextureView[];
   private relayBoundsScratch?: (SurfaceBounds | undefined)[];
   private paintedBoundsScratch?: SurfaceBounds;
   private static readonly MAX_PERSISTENT_MATRIX_FLOATS = 4096 * 20;
@@ -472,6 +478,18 @@ export class WebGPUCompositor implements GPUBackend {
     while (this.pendingDestroy.length) {
       this.pendingDestroy.pop()!.destroy();
     }
+  }
+
+  private viewId(view: GPUTextureView): number {
+    let map = this.viewIds;
+    if (!map) map = this.viewIds = new WeakMap();
+    let id = map.get(view);
+    if (id === undefined) {
+      id = this.nextViewId ?? 1;
+      this.nextViewId = id + 1;
+      map.set(view, id);
+    }
+    return id;
   }
 
   private getSpriteBindGroup(smooth: boolean): GPUBindGroup {
@@ -1025,6 +1043,44 @@ export class WebGPUCompositor implements GPUBackend {
     const emitBatch = () => {
       const verts = floatPos - runStart;
       if (verts <= 0) return;
+      const slen = slots.length;
+      if (slen > 1) {
+        const ids = (this.slotIdsScratch ??= new Int32Array(16));
+        let prevId = ids[0] = this.viewId(slots[0]);
+        let sorted = true;
+        for (let k = 1; k < slen; k++) {
+          const id = ids[k] = this.viewId(slots[k]);
+          if (id < prevId) sorted = false;
+          prevId = id;
+        }
+        if (!sorted) {
+          const order = (this.slotOrderScratch ??= new Int32Array(16));
+          const remap = (this.slotRemapScratch ??= new Int32Array(16));
+          const tmp = (this.slotsSortedScratch ??= []);
+          for (let k = 0; k < slen; k++) order[k] = k;
+          for (let k = 1; k < slen; k++) {
+            const cur = order[k];
+            const curId = ids[cur];
+            let j = k - 1;
+            while (j >= 0 && ids[order[j]] > curId) {
+              order[j + 1] = order[j];
+              j--;
+            }
+            order[j + 1] = cur;
+          }
+          for (let k = 0; k < slen; k++) {
+            const oldIdx = order[k];
+            remap[oldIdx] = k;
+            tmp[k] = slots[oldIdx];
+          }
+          for (let k = 0; k < slen; k++) slots[k] = tmp[k];
+          tmp.length = 0;
+          for (let p = runStart + 17; p < floatPos; p += INSTANCE_FLOATS) {
+            const flags = vdata[p];
+            vdata[p] = (remap[flags >> 2] << 2) | (flags & 3);
+          }
+        }
+      }
       if (curBlend !== boundBlend) {
         pass.setPipeline(this.spritePipelines.get(curBlend)!);
         boundBlend = curBlend;

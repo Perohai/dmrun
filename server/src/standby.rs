@@ -629,6 +629,8 @@ pub enum OverlayRead {
     Real,
 }
 
+const STANDBY_OVERLAY_PARENT: &str = "data/.dmrun-standby";
+
 struct StandbyOverlay {
     root: PathBuf,
     written: HashSet<PathBuf>,
@@ -640,13 +642,37 @@ struct StandbyOverlay {
 
 impl StandbyOverlay {
     fn create(generation: u64) -> Result<Self> {
+        Self::create_in_base(Path::new("."), generation)
+    }
+
+    /// Prefer staging inside `<base>/data/.dmrun-standby/` when `data/` exists so
+    /// promotion uses O(1) same-filesystem `fs::rename` instead of slow cross-mount
+    /// copies (e.g. tmpfs `/tmp` -> ext4 `/var/lib/dmrun`). Falls back to `temp_dir()`.
+    fn create_in_base(base: &Path, generation: u64) -> Result<Self> {
         let seq = OVERLAY_SEQ.fetch_add(1, Relaxed);
-        let root = std::env::temp_dir().join(format!(
-            "dmrun-standby-{}-{generation}-{seq}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&root)
-            .with_context(|| format!("create standby overlay {}", root.display()))?;
+        let pid = std::process::id();
+        let data_dir = base.join("data");
+        let root = if data_dir.is_dir() {
+            let local = base
+                .join(STANDBY_OVERLAY_PARENT)
+                .join(format!("gen-{pid}-{generation}-{seq}"));
+            match fs::create_dir_all(&local) {
+                Ok(()) => local,
+                Err(_) => {
+                    let fallback =
+                        std::env::temp_dir().join(format!("dmrun-standby-{pid}-{generation}-{seq}"));
+                    fs::create_dir_all(&fallback)
+                        .with_context(|| format!("create standby overlay {}", fallback.display()))?;
+                    fallback
+                }
+            }
+        } else {
+            let fallback =
+                std::env::temp_dir().join(format!("dmrun-standby-{pid}-{generation}-{seq}"));
+            fs::create_dir_all(&fallback)
+                .with_context(|| format!("create standby overlay {}", fallback.display()))?;
+            fallback
+        };
         Ok(Self {
             root,
             written: HashSet::new(),
@@ -796,27 +822,42 @@ impl StandbyOverlay {
     }
 
     /// Promote safe staged files (round logs, generated tmp/rsc/spritesheet caches) to the real game
-    /// directory once the previous round has exited cleanly, then clean up the overlay.
+    /// directory once the previous round has exited cleanly, then clean up the overlay asynchronously.
     fn promote(&mut self) {
-        let mut promoted = 0usize;
+        self.promote_into(Path::new("."));
+    }
+
+    fn promote_into(&mut self, live_base: &Path) -> (usize, usize, usize) {
+        let mut renamed = 0usize;
+        let mut copied = 0usize;
         let mut skipped = 0usize;
         let mut seen = HashSet::new();
+        let mut created_parents = HashSet::new();
         let mut promote_one = |src: &Path, rel: &Path| {
+            let dest = if live_base == Path::new(".") {
+                rel.to_path_buf()
+            } else {
+                live_base.join(rel)
+            };
             // Content-addressed resource caches never change for the same filename; skip
             // re-copying when an identical-sized file already exists in the live directory.
             if rel.starts_with("data/dmrun-rsc") {
-                if let (Ok(sm), Ok(dm)) = (fs::metadata(src), fs::metadata(rel)) {
+                if let (Ok(sm), Ok(dm)) = (fs::metadata(src), fs::metadata(&dest)) {
                     if dm.is_file() && dm.len() == sm.len() {
                         skipped += 1;
                         return;
                     }
                 }
             }
-            if let Some(parent) = rel.parent() {
-                let _ = fs::create_dir_all(parent);
+            if let Some(parent) = dest.parent() {
+                if !parent.as_os_str().is_empty() && created_parents.insert(parent.to_path_buf()) {
+                    let _ = fs::create_dir_all(parent);
+                }
             }
-            if fs::rename(src, rel).is_ok() || fs::copy(src, rel).is_ok() {
-                promoted += 1;
+            if fs::rename(src, &dest).is_ok() {
+                renamed += 1;
+            } else if fs::copy(src, &dest).is_ok() {
+                copied += 1;
             }
         };
         for rel in std::mem::take(&mut self.promote_paths) {
@@ -850,18 +891,61 @@ impl StandbyOverlay {
                 }
             }
         }
+        let promoted = renamed + copied;
         if promoted > 0 || skipped > 0 {
             eprintln!(
-                "[standby] promoted {promoted} staged overlay files to live round (skipped {skipped} existing cache files)"
+                "[standby] promoted {promoted} staged overlay files to live round (renamed {renamed}, copied {copied}, skipped {skipped} existing cache files)"
             );
         }
-        let _ = fs::remove_dir_all(&self.root);
+        let root = std::mem::take(&mut self.root);
+        if !root.as_os_str().is_empty() {
+            let root_bg = root.clone();
+            if thread::Builder::new()
+                .name("dmrun-overlay-clean".into())
+                .spawn(move || {
+                    let _ = fs::remove_dir_all(&root_bg);
+                })
+                .is_err()
+            {
+                let _ = fs::remove_dir_all(&root);
+            }
+        }
+        (renamed, copied, skipped)
     }
 }
 
 impl Drop for StandbyOverlay {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.root);
+        if !self.root.as_os_str().is_empty() {
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+}
+
+fn prepare_overlay_parent(mode: Mode) {
+    if !Path::new("data").is_dir() {
+        return;
+    }
+    let parent = Path::new(STANDBY_OVERLAY_PARENT);
+    if parent.is_dir() {
+        let stale: Vec<PathBuf> = fs::read_dir(parent)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .collect();
+        if !stale.is_empty() {
+            let _ = thread::Builder::new()
+                .name("dmrun-overlay-gc".into())
+                .spawn(move || {
+                    for p in stale {
+                        let _ = fs::remove_dir_all(&p);
+                    }
+                });
+        }
+    } else if mode == Mode::RoundEnd {
+        // Pre-create before BootReadTracker runs so `data/` mtime never changes during prewarm.
+        let _ = fs::create_dir_all(parent);
     }
 }
 
@@ -1109,6 +1193,8 @@ fn is_volatile_runtime_path_with(path: &Path, extra_volatile: &[String]) -> bool
         || rel == "cache"
         || rel.starts_with("data/dmrun-rsc/")
         || rel == "data/dmrun-rsc"
+        || rel.starts_with("data/.dmrun-standby/")
+        || rel == "data/.dmrun-standby"
     {
         return true;
     }
@@ -1856,6 +1942,7 @@ impl Planner {
 /// Open the listener gate only after resetting the resource cache, status
 /// document, replay checkpoints and per-round host state.
 pub(crate) fn admit_promoted(vm: &mut Vm, start: Instant) {
+    let _ = invoke_post_promote_hook(vm);
     let m = metrics::global();
     let boot = crate::BOOT_TIME.load(Acquire);
     vm.ext.sf.io_flush_all();
@@ -1877,7 +1964,6 @@ pub(crate) fn admit_promoted(vm: &mut Vm, start: Instant) {
         elapsed.as_micros(),
         m.round_number.load(Relaxed)
     );
-    let _ = invoke_post_promote_hook(vm);
 }
 
 impl WorldBaton {
@@ -1928,18 +2014,17 @@ impl WorldBaton {
             if let Err(e) = replay::finish_for_reboot(&vm) {
                 eprintln!("[replay] deterministic finalize failed during reboot: {e:#}");
             }
-            if let Err(e) = crate::replay_visual::finish(&mut vm) {
-                eprintln!("[replay] visual finalize failed during reboot: {e:#}");
-            }
+            let visual_finalizer = crate::replay_visual::stop_for_warm_swap(&mut vm);
             vm.finish_world();
             vm.flush_extension_audit();
             vm.flush_savefiles_at_exit().map_err(|e| anyhow::anyhow!(e.msg))?;
+            vm.ext.sf.io_flush_all_on_drop();
+            crate::natives::rust_g::reset_round();
             crate::profiler::detach_round(&mut vm);
+            vm.clients.clear();
             let resources = vm.compiled_resources.clone();
             let cache = vm.ext.rsc_cache.clone();
             let native = vm.ext.native_resources.clone();
-            drop(vm);
-            reset_thread_round_caches();
             self.planner.poll();
             let p = &mut self.planner;
             let sources_ok = p.sources.valid();
@@ -1954,11 +2039,24 @@ impl WorldBaton {
                             drop((resources, cache, native));
                             match c.baton.send(self) {
                                 Ok(()) => {
-                                    let _ = crate::purge_allocator();
+                                    // The promoted round thread is now live. Drop the old
+                                    // 1-2 GB VM and finish flushing/publishing the old visual
+                                    // replay archive on this retiring thread in parallel so
+                                    // client pings never stall across the round swap.
+                                    drop(vm);
+                                    if let Err(e) = visual_finalizer.finish() {
+                                        eprintln!("[replay] visual finalize failed during reboot: {e:#}");
+                                    }
+                                    reset_thread_round_caches();
                                     return Ok(Exit::Next(worker));
                                 }
                                 Err(e) => self = e.0,
                             }
+                            if let Err(e) = visual_finalizer.finish() {
+                                eprintln!("[replay] visual finalize failed during reboot: {e:#}");
+                            }
+                            drop(vm);
+                            reset_thread_round_caches();
                             crate::begin_reboot();
                             notify_reboot(self.closing.into_iter(), false);
                             crate::reboot()
@@ -1981,6 +2079,11 @@ impl WorldBaton {
                         }
                     }
                 }
+                if let Err(e) = visual_finalizer.finish() {
+                    eprintln!("[replay] visual finalize failed during reboot: {e:#}");
+                }
+                drop(vm);
+                reset_thread_round_caches();
                 // Ensure any discarded/cancelled standby VM has finished dropping before
                 // restoring a snapshot VM on this thread.
                 p.join_retiring();
@@ -1999,19 +2102,26 @@ impl WorldBaton {
                         }
                     }
                 }
-            } else if p.mode != Mode::Off && !sources_ok {
-                let changed: Vec<String> = p
-                    .sources
-                    .stamps
-                    .changed_paths(5)
-                    .into_iter()
-                    .map(|path| path.display().to_string())
-                    .collect();
-                eprintln!(
-                    "[standby] sources changed (staged_bin={}): {}",
-                    crate::staged_binary_pending(),
-                    changed.join(", ")
-                );
+            } else {
+                if let Err(e) = visual_finalizer.finish() {
+                    eprintln!("[replay] visual finalize failed during reboot: {e:#}");
+                }
+                drop(vm);
+                reset_thread_round_caches();
+                if p.mode != Mode::Off && !sources_ok {
+                    let changed: Vec<String> = p
+                        .sources
+                        .stamps
+                        .changed_paths(5)
+                        .into_iter()
+                        .map(|path| path.display().to_string())
+                        .collect();
+                    eprintln!(
+                        "[standby] sources changed (staged_bin={}): {}",
+                        crate::staged_binary_pending(),
+                        changed.join(", ")
+                    );
+                }
             }
             if p.mode != Mode::Off {
                 m.warm_standby_invalidations_total.fetch_add(1, Relaxed);
@@ -2036,6 +2146,7 @@ pub(super) fn serve(
 ) -> Result<()> {
     let m = metrics::global();
     let start = Instant::now();
+    prepare_overlay_parent(mode);
     let ready = !vm.startup_maps.pending()?
         && !crate::world::mapping_mode::world_subsystems_initializing(&vm)
         && crate::readiness::Signal::configured(&vm)?
@@ -2422,5 +2533,45 @@ var/promoted_calls = 0
 ",
         );
         assert_eq!(invoke_post_promote_hook(&mut vm2), None);
+    }
+
+    #[test]
+    fn standby_overlay_stages_under_data_for_atomic_same_fs_rename_promotion() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        fs::create_dir_all(data_dir.join("dmrun-rsc")).unwrap();
+        // Existing identical-size content-addressed resource should be skipped.
+        fs::write(data_dir.join("dmrun-rsc/icon-aaa.png"), b"same-size").unwrap();
+
+        let mut ov = StandbyOverlay::create_in_base(dir.path(), 7).unwrap();
+        assert!(
+            ov.root.starts_with(dir.path().join(STANDBY_OVERLAY_PARENT)),
+            "expected overlay under data/.dmrun-standby, got {}",
+            ov.root.display()
+        );
+        assert!(is_volatile_runtime_path_with(
+            Path::new("data/.dmrun-standby/gen-1-7-0/data/logs/a.log"),
+            &[]
+        ));
+
+        let staged_log = ov.write_path(Path::new("data/logs/round.log")).unwrap();
+        fs::write(&staged_log, b"hello round").unwrap();
+        let staged_sheet = ov.write_path(Path::new("data/spritesheets/ui_32x32.png")).unwrap();
+        fs::write(&staged_sheet, b"png-bytes").unwrap();
+        let staged_rsc = ov.write_path(Path::new("data/dmrun-rsc/icon-aaa.png")).unwrap();
+        fs::write(&staged_rsc, b"same-size").unwrap();
+
+        let (renamed, copied, skipped) = ov.promote_into(dir.path());
+        assert_eq!(renamed, 2, "same-filesystem promotion should use atomic fs::rename");
+        assert_eq!(copied, 0, "same-filesystem promotion must not fall back to fs::copy");
+        assert_eq!(skipped, 1, "identical-size data/dmrun-rsc file should be skipped");
+        assert_eq!(
+            fs::read(dir.path().join("data/logs/round.log")).unwrap(),
+            b"hello round"
+        );
+        assert_eq!(
+            fs::read(dir.path().join("data/spritesheets/ui_32x32.png")).unwrap(),
+            b"png-bytes"
+        );
     }
 }

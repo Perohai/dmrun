@@ -173,7 +173,7 @@ impl Watch {
                     }
                     if !matches!(
                         e.file_name().to_str(),
-                        Some(".git" | "node_modules" | "target" | "dmrun-cache" | "dmrun-rsc")
+                        Some(".git" | "node_modules" | "target" | "dmrun-cache" | "dmrun-rsc" | ".dmrun-standby")
                     ) {
                         dirs.push(path);
                     }

@@ -168,7 +168,7 @@ impl Vm {
                 let mut raw_names: Vec<String> = std::fs::read_dir(dir).into_iter().flatten().flatten()
                     .filter_map(|entry| {
                         let mut name = entry.file_name().to_string_lossy().into_owned();
-                        if !name.starts_with(prefix) {
+                        if name == ".dmrun-standby" || !name.starts_with(prefix) {
                             return None;
                         }
                         if entry.path().is_dir() {

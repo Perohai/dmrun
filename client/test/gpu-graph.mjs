@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { GLPlaneGraph, compileGPUFilters, gpuBlendFallback, preflightGPUGraph } from '../dist/gl-graph.js';
+import { colorMatrix } from '../dist/color.js';
 import { GLCompositor, displaceCanvas } from '../dist/gl-compositor.js';
 import { WebGPUCompositor } from '../dist/wgpu-compositor.js';
 import { GLTextures } from '../dist/gl-textures.js';
@@ -1033,7 +1034,13 @@ test('square outlines dispatch two axes only for radii of at least two', () => {
 test('validate emitted GLSL and WGSL with offline compilers or a local Chromium GPU', { timeout: 240000 }, async t => {
   const { execFileSync, spawnSync } = await import('node:child_process');
   if (!process.env.GLSLANG_VALIDATOR || !process.env.NAGA) {
-    const chromium = process.env.CHROME_PATH || spawnSync('which', ['chromium'], {encoding:'utf8'}).stdout?.trim();
+    let chromium = process.env.CHROME_PATH;
+    if (!chromium) {
+      for (const bin of ['chromium', 'chromium-browser', 'google-chrome']) {
+        const found = spawnSync('which', [bin], {encoding:'utf8'}).stdout?.trim();
+        if (found) { chromium = found; break; }
+      }
+    }
     if (!chromium) return t.skip('set GLSLANG_VALIDATOR and NAGA or CHROME_PATH for shader validation');
     const { fileURLToPath } = await import('node:url');
     execFileSync(process.execPath, ['scripts/check-gpu-shaders.mjs'], {
@@ -3177,4 +3184,154 @@ test('WebGPUCompositor.sprites stores unaliased per-surface contentBounds so lat
   comp.sprites(planeC, [{ image: tex, x: 0, y: 0, width: 32, height: 32, alpha: 1, blend: 0 }], false);
   assert.deepEqual(planeA.contentBounds, [31, 63, 161, 161], 'non-clear pass on planeC must not zero planeA.contentBounds');
   assert.deepEqual(planeB.contentBounds, [399, 399, 433, 433], 'non-clear pass on planeC must not zero planeB.contentBounds');
+});
+
+test('WebGPUCompositor.sprites canonicalizes texture slot order so permuted batches reuse one GPUBindGroup', () => {
+  globalThis.GPUBufferUsage ??= { STORAGE: 0x80, COPY_DST: 0x08 };
+  const createdGroups = [];
+  const boundGroups = [];
+  const pass = {
+    setPipeline() {},
+    setBindGroup(_idx, bg) { boundGroups.push(bg); },
+    setScissorRect() {},
+    draw() {},
+    end() {},
+  };
+  const comp = Object.assign(Object.create(WebGPUCompositor.prototype), {
+    device: {
+      createCommandEncoder: () => ({ beginRenderPass: () => pass, finish: () => ({}) }),
+      createBindGroup: desc => {
+        const bg = { id: createdGroups.length, entries: desc.entries };
+        createdGroups.push(bg);
+        return bg;
+      },
+      createBuffer: ({ size }) => ({ size, destroy() {} }),
+      queue: { writeBuffer() {}, submit() {} },
+    },
+    spriteSlots: 16,
+    spriteGroups: [{}, {}],
+    slots: [],
+    vertexBuffer: { size: 16384 * 80, destroy() {} },
+    vertexStaging: new Float32Array(16384 * 20),
+    vertexBytes: 0,
+    recordBuffer: { size: 8192 * 40 * 4, destroy() {} },
+    records: new Float32Array(8192 * 40),
+    recordFloats: 0,
+    persistentRecordFloats: 0,
+    clipRecordFloats: 4096 * 20,
+    uploadedRecordFloats: 0,
+    matrixIds: new Map(),
+    uniformBuffer: { size: 1024 * 256 },
+    uniformStaging: new Float32Array(1024 * 64),
+    uniformOffset: 0,
+    spritePipelines: new Map([[0, {}]]),
+    spriteBgl: {},
+    nearestSampler: {},
+    linearSampler: {},
+    dummyView: { id: 'dummy' },
+    encoderSurfaces: new Set(),
+    pendingDestroy: [],
+    regionLighting: false,
+    writes: new WeakMap(),
+    nextContentRevision: 0,
+    scissor: [0, 0, 0, 0],
+    timestampWrites: () => undefined,
+  });
+
+  const tA = { tex: { id: 'a' }, view: { id: 'va' }, width: 32, height: 32, premultiplied: false };
+  const tB = { tex: { id: 'b' }, view: { id: 'vb' }, width: 32, height: 32, premultiplied: true };
+  const tC = { tex: { id: 'c' }, view: { id: 'vc' }, width: 32, height: 32, premultiplied: false };
+  const dst = { tex: { id: 'dst' }, view: { id: 'vdst' }, width: 256, height: 256, premultiplied: true };
+  const mat = colorMatrix('#ff8844');
+
+  // Batch 1 encounters [tA, tB, tC].
+  comp.sprites(dst, [
+    { image: tA, x: 0, y: 0, width: 32, height: 32, alpha: 1, blend: 0 },
+    { image: tB, x: 32, y: 0, width: 32, height: 32, alpha: 1, blend: 0 },
+    { image: tC, x: 64, y: 0, width: 32, height: 32, alpha: 1, blend: 0, matrix: mat },
+  ], true);
+  // Batch 2 encounters the exact same textures in reversed order [tC, tA, tB].
+  const start2 = comp.vertexBytes >> 2;
+  comp.sprites(dst, [
+    { image: tC, x: 0, y: 0, width: 32, height: 32, alpha: 1, blend: 0, matrix: mat },
+    { image: tA, x: 32, y: 0, width: 32, height: 32, alpha: 1, blend: 0 },
+    { image: tB, x: 64, y: 0, width: 32, height: 32, alpha: 1, blend: 0 },
+  ], true);
+
+  assert.equal(createdGroups.length, 1, 'permuted texture orders must share one cached GPUBindGroup');
+  assert.equal(boundGroups.length, 2);
+  assert.equal(boundGroups[0], boundGroups[1]);
+  // Verify canonical slot order [va, vb, vc] and remapped instance flags in batch 2:
+  // inst 0 = tC (slot 2, coloredFlag = 1 -> 2*4 + 1 = 9)
+  // inst 1 = tA (slot 0, coloredFlag = 0 -> 0*4 + 0 = 0)
+  // inst 2 = tB (slot 1, coloredFlag = 2 (premul) -> 1*4 + 2 = 6)
+  assert.equal(comp.vertexStaging[start2 + 17], 9, 'tC remapped to canonical slot 2 with matrix bit');
+  assert.equal(comp.vertexStaging[start2 + 20 + 17], 0, 'tA remapped to canonical slot 0');
+  assert.equal(comp.vertexStaging[start2 + 40 + 17], 6, 'tB remapped to canonical slot 1 with premul bit');
+});
+
+test('GLPlaneGraph passes through empty-sibling additive relays zero-copy and preserves per-plane surfaces across revisions', () => {
+  const spritesCalls = [];
+  const colorTargets = new Map();
+  let nextId = 1;
+  const gpu = {
+    kind: 'webgpu',
+    create(width, height, hdr = false) { return { id: nextId++, width, height, hdr, premultiplied: false }; },
+    destroy() {},
+    clear(s) { s.premultiplied = false; },
+    upload() {},
+    sprites(target, list) {
+      spritesCalls.push({ target, count: list.length, blends: list.map(s => s.blend) });
+      target.premultiplied = true;
+    },
+    color(target, source) {
+      colorTargets.set(target, source);
+      target.premultiplied = false;
+    },
+    blend(target) { target.premultiplied = false; },
+    blendOpaque() {},
+    premultiply(target) { target.premultiplied = true; },
+    unpremultiply(target) { target.premultiplied = false; },
+    mask(target) { target.premultiplied = false; },
+    displace(target) { target.premultiplied = false; },
+    blur(target) { target.premultiplied = false; },
+    shadow(target) { target.premultiplied = false; },
+    bloom(target) { target.premultiplied = false; },
+    outline(target) { target.premultiplied = false; },
+    effect(target) { target.premultiplied = false; },
+    post(target) { target.premultiplied = false; },
+    present() {},
+  };
+  const graph = new GLPlaneGraph(gpu, 128, 128);
+  const icon = gpu.create(32, 32);
+  const redTint = colorMatrix('#ff0000');
+  const blueTint = colorMatrix('#0000ff');
+  const makePlanes = rev => [
+    { id: 11, target: '*Empty', empty: true, revision: rev, operations: [] },
+    { id: 15, target: '*Emissive', revision: rev, operations: [{ type: 'sprites', sprites: [{ image: icon, x: 0, y: 0, width: 32, height: 32, alpha: 1, blend: 0 }] }], filters: [{ type: 'color', matrix: redTint }] },
+    { id: 16, target: '*OverlightSrc', revision: rev, operations: [{ type: 'sprites', sprites: [{ image: icon, x: 32, y: 0, width: 32, height: 32, alpha: 1, blend: 0 }] }], filters: [{ type: 'color', matrix: blueTint }] },
+    { id: 21, target: '*OverlightPlate', revision: rev, operations: [{ type: 'relay', source: 11, blend: 2 }, { type: 'relay', source: 16, blend: 2 }] },
+    { id: 0, operations: [{ type: 'relay', source: 15, blend: 0 }, { type: 'relay', source: 21, blend: 2 }] },
+  ];
+
+  graph.render(makePlanes(1));
+  const surf15Rev1 = graph.cache.get(15)?.surface;
+  const surf16Rev1 = graph.cache.get(16)?.surface;
+  const surf21Rev1 = graph.cache.get(21)?.surface;
+  assert.ok(surf15Rev1 && surf16Rev1);
+  assert.equal(surf21Rev1, surf16Rev1, 'empty-sibling [R(empty,b=2), R(16,b=2)] must pass through plane 16 zero-copy');
+  const drawsFrame1 = spritesCalls.length;
+  // Expected sprites() draws: plane 15 sprites, plane 16 sprites, plane 0 composite (NO extra draw for plane 21!).
+  assert.equal(drawsFrame1, 3, 'plane 21 empty-sibling relay must not allocate an extra sprites() pass');
+
+  // Re-render with bumped revisions on all planes simultaneously.
+  graph.render(makePlanes(2));
+  const surf15Rev2 = graph.cache.get(15)?.surface;
+  const surf16Rev2 = graph.cache.get(16)?.surface;
+  const surf21Rev2 = graph.cache.get(21)?.surface;
+  assert.equal(surf15Rev2, surf15Rev1, 'plane 15 must retain its exact GPUSurface identity across revisions');
+  assert.equal(surf16Rev2, surf16Rev1, 'plane 16 must retain its exact GPUSurface identity across revisions');
+  assert.equal(surf21Rev2, surf16Rev2, 'plane 21 must keep passing through plane 16 zero-copy across revisions');
+  assert.equal(spritesCalls.length - drawsFrame1, 3);
+  graph.dispose();
 });

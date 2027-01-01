@@ -127,6 +127,7 @@ pub fn set_source(maps: &[PathBuf], args: &[String]) {
 
 static CONFIG_STATE: RwLock<Option<Config>> = RwLock::new(None);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
+static ACTIVE_GENERATION: AtomicU64 = AtomicU64::new(0);
 static INCLUDE_CHAT: AtomicBool = AtomicBool::new(true);
 static INCLUDE_STATPANEL: AtomicBool = AtomicBool::new(true);
 static INCLUDE_INPUTS: AtomicBool = AtomicBool::new(false);
@@ -2436,6 +2437,7 @@ fn start(vm: &mut Vm) -> Result<()> {
     let dir = cfg.dir.clone();
     let include_admin = cfg.include_admin_track;
     let initial_cfg_for_io = cfg.clone();
+    let worker_gen = ACTIVE_GENERATION.fetch_add(1, AcqRel) + 1;
     CURRENT_TICKS.store(0, Relaxed);
     CURRENT_BYTES.store(0, Relaxed);
     CURRENT_STARTED_MS.store(started_ms, Relaxed);
@@ -3049,8 +3051,10 @@ fn start(vm: &mut Vm) -> Result<()> {
                         }
                     }
 
-                    CURRENT_TICKS.store(sample.tick, Relaxed);
-                    CURRENT_BYTES.store(written_bytes, Relaxed);
+                    if ACTIVE_GENERATION.load(Acquire) == worker_gen {
+                        CURRENT_TICKS.store(sample.tick, Relaxed);
+                        CURRENT_BYTES.store(written_bytes, Relaxed);
+                    }
                     progress.fetch_add(1, Release);
 
                     // Enforce disk quota live during recording: prune old archives/recovered
@@ -3066,7 +3070,9 @@ fn start(vm: &mut Vm) -> Result<()> {
                                     "[replay] active recording reached disk quota ({} MiB); sealing round cleanly",
                                     live_cfg.max_disk_mib
                                 );
-                                ACTIVE.store(false, Release);
+                                if ACTIVE_GENERATION.load(Acquire) == worker_gen {
+                                    ACTIVE.store(false, Release);
+                                }
                                 break;
                             }
                         }
@@ -3114,7 +3120,9 @@ fn start(vm: &mut Vm) -> Result<()> {
             })();
             if let Err(ref e) = result {
                 eprintln!("[replay] worker error: {e:#}");
-                ACTIVE.store(false, Release);
+                if ACTIVE_GENERATION.load(Acquire) == worker_gen {
+                    ACTIVE.store(false, Release);
+                }
             }
             result
         })?;
@@ -4821,28 +4829,52 @@ fn stop(vm: &mut Vm) {
     drop(c.tx);
     drop(c.terminal);
     FINISHING.with_borrow_mut(|v| v.push(c.io));
+    ACTIVE_GENERATION.fetch_add(1, AcqRel);
     ACTIVE.store(false, Release);
 }
 
-pub fn finish(vm: &mut Vm) -> Result<()> {
+/// Detached visual replay handles from an exiting round so a warm standby swap
+/// can hand control to the promoted round immediately while the retiring thread
+/// finishes joining the I/O worker, publishing tracks, and pruning old archives.
+pub struct WarmReplayFinalizer {
+    workers: Vec<Worker>,
+    deferred: Vec<Pending>,
+    deterministic: bool,
+}
+
+impl WarmReplayFinalizer {
+    pub fn finish(self) -> Result<()> {
+        let mut deferred = self.deferred;
+        for io in self.workers {
+            deferred.extend(finalize_worker(io)?);
+        }
+        let published_deferred = !deferred.is_empty();
+        if published_deferred {
+            publish_pending_tracks(deferred)?;
+        }
+        if self.deterministic || published_deferred {
+            if let Some(cfg) = current_config() {
+                prune(&cfg);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Flush the final visual sample, detach the I/O worker, and reset the active
+/// capture flag without waiting for disk finalization.
+pub fn stop_for_warm_swap(vm: &mut Vm) -> WarmReplayFinalizer {
     tick(vm);
     stop(vm);
-    let workers = FINISHING.take();
-    let deterministic = DETERMINISTIC.swap(false, AcqRel);
-    let mut deferred = SEALED_UNTIL_ROUND_END.take();
-    for io in workers {
-        deferred.extend(finalize_worker(io)?);
+    WarmReplayFinalizer {
+        workers: FINISHING.take(),
+        deferred: SEALED_UNTIL_ROUND_END.take(),
+        deterministic: DETERMINISTIC.swap(false, AcqRel),
     }
-    let published_deferred = !deferred.is_empty();
-    if published_deferred {
-        publish_pending_tracks(deferred)?;
-    }
-    if deterministic || published_deferred {
-        if let Some(cfg) = current_config() {
-            prune(&cfg);
-        }
-    }
-    Ok(())
+}
+
+pub fn finish(vm: &mut Vm) -> Result<()> {
+    stop_for_warm_swap(vm).finish()
 }
 
 fn prune(cfg: &Config) {
