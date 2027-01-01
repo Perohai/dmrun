@@ -210,6 +210,9 @@ pub struct LoopbackConfig {
     /// Optional root directory override for the on-disk static resource cache
     /// (`DMRUN_BRIDGE_CACHE_DIR` still takes precedence when set).
     pub static_cache_dir: Option<PathBuf>,
+    /// Skip the BYOND ad splash gate when reconnecting within an already-open
+    /// desktop session on the same BYOND server.
+    pub same_session_reconnect: bool,
 }
 
 impl LoopbackConfig {
@@ -222,6 +225,7 @@ impl LoopbackConfig {
             cooldown: None,
             static_cache: true,
             static_cache_dir: None,
+            same_session_reconnect: false,
         }
     }
 }
@@ -234,6 +238,7 @@ struct SharedState {
     ad_policy: AdPolicy,
     cooldown: Option<Arc<AdCooldownTracker>>,
     ad_active: Arc<AtomicBool>,
+    same_session_reconnect: bool,
     preload_rsc: Option<url::Url>,
     packages: Arc<Packages>,
     static_cache: Option<StaticCache>,
@@ -293,6 +298,7 @@ impl LoopbackBridge {
             ad_policy: config.ad_policy,
             cooldown: config.cooldown,
             ad_active: Arc::clone(&ad_active),
+            same_session_reconnect: config.same_session_reconnect,
             preload_rsc: config.preload_rsc,
             packages: Arc::new(Packages::default()),
             static_cache,
@@ -839,6 +845,12 @@ impl BridgeSink for TokioWsSink {
         let mut q = self.queue.inner.lock().unwrap();
         std::mem::take(&mut q.needs_full_resync)
     }
+
+    fn notify_cache(&self) {
+        if let Some(cn) = &self.queue.cache_notify {
+            cn.notify_waiters();
+        }
+    }
 }
 
 fn is_atlas_path(path: &Path) -> bool {
@@ -1024,6 +1036,29 @@ async fn handle_connection(
                 b"",
                 keep_alive,
                 true,
+            )
+            .await?;
+            if !keep_alive {
+                return Ok(());
+            }
+            continue;
+        }
+
+        if (req.method.eq_ignore_ascii_case("GET") || head_only)
+            && req.path == "/dmrun-storage-iframe"
+        {
+            let extra = vec![
+                ("Cache-Control", "public, max-age=3600".to_owned()),
+                ("Access-Control-Allow-Origin", "*".to_owned()),
+            ];
+            write_response(
+                &mut stream,
+                "200 OK",
+                "text/html; charset=utf-8",
+                &extra,
+                dmrun_protocol::byond_ui::TGUI_STORAGE_IFRAME_HTML.as_bytes(),
+                keep_alive,
+                head_only,
             )
             .await?;
             if !keep_alive {
@@ -1352,7 +1387,7 @@ async fn handle_connection(
             }
         } else if let Some(rest) = req.path.strip_prefix("/cache/") {
             let decoded_rest = path_decode(rest);
-            let deadline = Instant::now() + Duration::from_secs(5);
+            let deadline = Instant::now() + Duration::from_secs(20);
             let mut wait_ms = 2u64;
             let entry = loop {
                 let notified = state.cache_notify.notified();
@@ -1577,6 +1612,8 @@ async fn handle_websocket(
         cooldown: state.cooldown.clone(),
         ad_active: Some(Arc::clone(&state.ad_active)),
         is_member_override: None,
+        same_session_reconnect: state.same_session_reconnect,
+        http_preload_use_env_proxy: true,
         ..SessionOptions::default()
     };
 

@@ -2811,6 +2811,10 @@ export abstract class InGameShellController {
     const known: Record<string, Element | null> = {
       map: this.viewEl,
       mapwindow: this.stageEl,
+      map_screen: this.stageEl,
+      lobby_screen: this.stageEl,
+      map_lobby_selector: this.stageEl,
+      lobby_menu: this.stageEl,
       mainwindow: this.doc.documentElement,
       split: this.gameEl,
       mainwindow_split: this.gameEl,
@@ -2880,7 +2884,10 @@ export abstract class InGameShellController {
     const out: Record<string, unknown> = {};
     const lower = control.toLowerCase();
     if (lower !== 'input' && lower !== 'inputwindow.input' && this.skinWindows?.has(control)) {
-      for (const prop of props) {
+      const expandedProps = props.flatMap((p) =>
+        p === '*' ? ['pos', 'size', 'is-visible', 'is-checked', 'is-disabled', 'focus', 'text'] : [p],
+      );
+      for (const prop of expandedProps) {
         const val = this.skinWindows.get(control, prop) ?? '';
         if (prop === 'pos' || prop === 'size' || prop === 'inner-size' || prop === 'outer-size') {
           const [x, y] = val.split(prop === 'pos' ? ',' : 'x').map(Number);
@@ -2908,6 +2915,27 @@ export abstract class InGameShellController {
           Object.assign(out, expanded);
           continue;
         }
+      }
+      if (prop === '*') {
+        // BYOND `winget(control, null)` queries all properties (`property="*"`),
+        // used e.g. by /tg/station `tgui-lobby` (`mapwindow.map_lobby_selector`)
+        // and `tgui-panel` (`output_browser`) to read `.size` and `.pos`.
+        const defaults = this.controlProps(this.browserControlId(control)) ?? this.controlProps(leaf);
+        if (defaults) {
+          for (const [k, v] of Object.entries(defaults)) {
+            if (k === 'id') continue;
+            if (k === 'is-visible' || k === 'is-checked' || k === 'is-disabled') {
+              out[k] = v === 'true' || v === '1';
+            } else {
+              out[k] = v;
+            }
+          }
+        }
+        const expanded = this.winget(control, [
+          'pos', 'size', 'is-visible', 'is-minimized', 'is-maximized', 'focus',
+        ]);
+        Object.assign(out, expanded);
+        continue;
       }
       const macroVal = skinMacroProperty(this.macroState, control, prop);
       if (macroVal !== undefined) {
@@ -2949,6 +2977,21 @@ export abstract class InGameShellController {
         if (prop === 'focus') { out[prop] = popBounds ? !!w.popout!.popup.document?.hasFocus?.() : this.doc.activeElement === w.frame; continue; }
         if (prop === 'pos' && (popBounds || box)) { out.pos = popBounds ? { x: popBounds.x, y: popBounds.y } : { x: box!.x, y: box!.y }; continue; }
         if (prop === 'size' && (popBounds || box)) { out.size = popBounds ? { x: popBounds.width, y: popBounds.height } : { x: box!.width, y: box!.height }; continue; }
+      } else if (prop === 'pos' || prop === 'size') {
+        const raw = this.skinWinget(control, prop);
+        if (raw) {
+          const [x, y] = raw.split(prop === 'pos' ? ',' : 'x').map(Number);
+          if (Number.isFinite(x) && Number.isFinite(y)) {
+            out[prop] = { x, y };
+            continue;
+          }
+        }
+      } else if (prop === 'is-minimized' || prop === 'is-maximized' || prop === 'focus') {
+        const raw = this.skinWinget(control, prop);
+        if (raw) {
+          out[prop] = raw === 'true';
+          continue;
+        }
       }
       const fallback = this.controlProps(this.browserControlId(control))?.[prop] ?? this.controlProps(leaf)?.[prop];
       if (fallback !== undefined) {

@@ -2055,4 +2055,63 @@ assert.equal(takePosted().dmrunLog.message, 'unhandled rejection: bad value');
   }
 }
 
+// Local /dmrun-storage-iframe rewrite & __dmrunStorageReq bridge must route
+// TGUI iframe storage straight through window.hubStorage without falling back
+// to the red "Chat storage problem" warning banner.
+{
+  const raw = '<!doctype html><html><head><meta id="tgui:storagecdn" content="https://cdn.example/iframe.html" /></head><body></body></html>';
+  const prepared = prepareDocument(raw, { id: 'browseroutput', selfManaged: true, docked: 'chat' }, 41, 'scope-1', {});
+  assert.ok(
+    prepared.includes('<meta id="tgui:storagecdn" content="http://127.0.0.1/dmrun-storage-iframe" />'),
+    `expected local storage iframe URL, got: ${prepared.slice(0, 400)}`,
+  );
+  const store = new Map([['panel-settings', JSON.stringify({ theme: 'light' })]]);
+  const dom = new JSDOM(prepared, {
+    url: 'http://127.0.0.1/',
+    runScripts: 'dangerously',
+    beforeParse(w) {
+      w.parent = {
+        postMessage(msg) {
+          if (msg && msg.dmrunStorage) {
+            const { id, op, key, value } = msg.dmrunStorage;
+            let replyVal = null;
+            if (op === 'get') replyVal = store.has(key) ? store.get(key) : null;
+            else if (op === 'set') store.set(key, value);
+            else if (op === 'remove') store.delete(key);
+            else if (op === 'clear') store.clear();
+            w.dispatchEvent(new w.MessageEvent('message', {
+              source: w.parent,
+              data: { dmrunStorageReply: { id, value: replyVal }, generation: 41 },
+            }));
+          }
+        },
+      };
+    },
+  });
+  try {
+    const replies = [];
+    const childSource = { postMessage(msg) { replies.push(msg); } };
+    dom.window.dispatchEvent(new dom.window.MessageEvent('message', {
+      source: childSource,
+      data: { __dmrunStorageReq: true, id: 7, type: 'get', key: 'panel-settings' },
+    }));
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(JSON.parse(JSON.stringify(replies)), [{ __dmrunStorageReply: true, id: 7, value: { theme: 'light' } }]);
+    dom.window.dispatchEvent(new dom.window.MessageEvent('message', {
+      source: childSource,
+      data: { __dmrunStorageReq: true, type: 'set', key: 'telemetry', value: { connections: [1] } },
+    }));
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(store.get('telemetry'), '{"connections":[1]}');
+    // byondstorage-migrated must not clutter hubStorage.
+    dom.window.dispatchEvent(new dom.window.MessageEvent('message', {
+      source: childSource,
+      data: { __dmrunStorageReq: true, type: 'set', key: 'byondstorage-migrated', value: true },
+    }));
+    assert.equal(store.has('byondstorage-migrated'), false);
+  } finally {
+    dom.window.close();
+  }
+}
+
 console.log('PASS browse bridge routing, callbacks, cookies, scripts, and error reporting');

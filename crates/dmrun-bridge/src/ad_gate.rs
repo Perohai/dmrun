@@ -353,6 +353,28 @@ impl ReadyGate {
         }
     }
 
+    /// Construct a pre-skipped gate for an in-session BYOND reconnect or round
+    /// reboot on the same server (matching official DreamSeeker behavior where
+    /// reconnecting inside an already-open session does not replay the ad).
+    pub fn for_same_session_reconnect(ad_active: Option<Arc<AtomicBool>>) -> Self {
+        if let Some(flag) = &ad_active {
+            flag.store(false, Ordering::Release);
+        }
+        Self {
+            decision: AdDecision::Skip {
+                reason: "same_session_reconnect",
+            },
+            started_at: None,
+            resources_done: false,
+            client_ad_done: false,
+            released: false,
+            member_checked: false,
+            is_member: false,
+            cooldown: None,
+            ad_active,
+        }
+    }
+
     pub fn decision(&self) -> &AdDecision {
         &self.decision
     }
@@ -736,5 +758,25 @@ mod tests {
         let t2 = AdCooldownTracker::with_file(file);
         assert!(t2.is_in_cooldown_at(1179, 180));
         assert!(!t2.is_in_cooldown_at(1180, 180));
+    }
+
+    #[test]
+    fn same_session_reconnect_gate_skips_ad_and_releases_on_resources() {
+        let ad_active = Arc::new(AtomicBool::new(true));
+        let mut gate = ReadyGate::for_same_session_reconnect(Some(Arc::clone(&ad_active)));
+        assert!(!gate.requires_ad());
+        assert!(!ad_active.load(Ordering::Acquire));
+        assert_eq!(
+            gate.decision(),
+            &AdDecision::Skip {
+                reason: "same_session_reconnect"
+            }
+        );
+        let t0 = Instant::now();
+        assert!(gate.activate(t0).is_none());
+        assert!(gate.try_release(t0).is_none());
+        gate.mark_resources_done();
+        assert_eq!(gate.try_release(t0), Some(None));
+        assert!(gate.is_released());
     }
 }

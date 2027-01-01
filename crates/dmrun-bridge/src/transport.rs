@@ -33,6 +33,9 @@ pub trait BridgeSink: Send + Sync + 'static {
     fn take_needs_full_resync(&self) -> bool {
         false
     }
+
+    /// Wake any HTTP `/cache/` requests awaiting newly downloaded browser resources.
+    fn notify_cache(&self) {}
 }
 
 /// Cheaply cloneable outbound bridge channel handle.
@@ -92,6 +95,11 @@ impl BridgeOut {
     #[inline]
     pub fn take_needs_full_resync(&self) -> bool {
         self.0.take_needs_full_resync()
+    }
+
+    #[inline]
+    pub fn notify_cache(&self) {
+        self.0.notify_cache();
     }
 }
 

@@ -4,6 +4,52 @@ use serde_json::{json, Value};
 
 /// DreamDaemon 516.1689 requests a new world session on the existing connection.
 pub const WORLD_REBOOT: u16 = 0x001e;
+
+/// Lightweight local storage iframe served at `/dmrun-storage-iframe` so modern
+/// TGUI (`Byond.storageCdn`) connects instantaneously without hitting external
+/// CDNs, waiting 5 seconds, or displaying the red "Chat storage problem" box.
+/// All storage operations bridge straight to the parent frame's `window.hubStorage`.
+pub const TGUI_STORAGE_IFRAME_HTML: &str = r#"<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>DMRun Storage</title></head>
+<body><script>
+(function () {
+  var seq = 0;
+  var pending = Object.create(null);
+  window.addEventListener('message', function (ev) {
+    var d = ev.data;
+    if (!d || typeof d !== 'object') return;
+    if (d.__dmrunStorageReply) {
+      var cb = pending[d.id];
+      if (cb) {
+        delete pending[d.id];
+        cb(d.value);
+      }
+      return;
+    }
+    if (ev.source !== window.parent) return;
+    if (d.type === 'get' && typeof d.key === 'string') {
+      if (d.key === 'byondstorage-migrated') {
+        window.parent.postMessage({ key: d.key, value: true }, '*');
+        return;
+      }
+      var id = ++seq;
+      pending[id] = function (val) {
+        window.parent.postMessage({ key: d.key, value: val }, '*');
+      };
+      window.parent.postMessage({ __dmrunStorageReq: true, id: id, type: 'get', key: d.key }, '*');
+    } else if (d.type === 'set' && typeof d.key === 'string') {
+      window.parent.postMessage({ __dmrunStorageReq: true, type: 'set', key: d.key, value: d.value }, '*');
+    } else if (d.type === 'remove' && typeof d.key === 'string') {
+      window.parent.postMessage({ __dmrunStorageReq: true, type: 'remove', key: d.key }, '*');
+    } else if (d.type === 'clear') {
+      window.parent.postMessage({ __dmrunStorageReq: true, type: 'clear' }, '*');
+    }
+  });
+  window.parent.postMessage('ready', '*');
+})();
+</script></body>
+</html>"#;
 pub const RESOURCE_ANNOUNCE: u16 = 14;
 pub const MSG: u16 = 39;
 pub const RESOURCE_UPLOAD: u16 = 40;

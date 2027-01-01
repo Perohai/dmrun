@@ -100,8 +100,14 @@ impl SessionCache {
         let Some(sources) = sessions.lock().unwrap().get(scope).cloned() else {
             return Ok(None);
         };
-        if let Some(file) = sources.files.lock().unwrap().open(alias)? {
-            return Ok(Some(BridgeCacheEntry::File(file)));
+        {
+            let mut files = sources.files.lock().unwrap();
+            if let Some(file) = files.open(alias)? {
+                return Ok(Some(BridgeCacheEntry::File(file)));
+            }
+            // Promote any actively requested pending browser alias so visible
+            // UI images download ahead of off-screen icons.
+            files.prioritize_alias(alias);
         }
         if let Some(digits) = alias.strip_prefix("[0xc").and_then(|s| s.strip_suffix(']')) {
             if digits.len() == 6 {
@@ -142,6 +148,12 @@ pub struct SessionOptions {
     pub cooldown: Option<Arc<AdCooldownTracker>>,
     pub ad_active: Option<Arc<AtomicBool>>,
     pub is_member_override: Option<bool>,
+    /// Skip the BYOND ad splash gate when reconnecting inside an already-open
+    /// session (e.g. in-game Reconnect button or round reboot on the same server).
+    pub same_session_reconnect: bool,
+    /// Allow HTTP `preload_rsc` downloads to honor system/environment proxies
+    /// (enabled for desktop `LoopbackBridge`, disabled for server-side bridge).
+    pub http_preload_use_env_proxy: bool,
     #[cfg(test)]
     pub(crate) force_public_for_test: bool,
 }
@@ -155,6 +167,8 @@ impl Default for SessionOptions {
             cooldown: None,
             ad_active: None,
             is_member_override: None,
+            same_session_reconnect: false,
+            http_preload_use_env_proxy: false,
             #[cfg(test)]
             force_public_for_test: false,
         }
@@ -338,39 +352,41 @@ pub fn run_session(
     #[cfg(not(test))]
     let is_public = is_public_byond_target(&connect_host, peer);
 
-    let (is_byond_member, member_checked) = if let Some(m) =
-        opts.is_member_override.or_else(|| auth.is_member())
-    {
-        (m, true)
-    } else if auth.is_guest() {
-        (false, true)
-    } else if is_public && opts.ad_policy.enabled {
-        match auth.ckey() {
-            Some(ckey) => {
-                match dmrun_protocol::byond_auth::fetch_byond_member_status(
-                    &ckey,
-                    Duration::from_secs(5),
-                ) {
-                    Ok(info) => (info.is_member, true),
-                    Err(_) => (false, false),
-                }
-            }
-            None => (false, false),
-        }
-    } else {
-        (false, false)
-    };
-
     let ready_sent = Arc::new(AtomicBool::new(false));
-    let ready_gate = Arc::new(Mutex::new(ReadyGate::new(
-        opts.ad_policy,
-        is_public,
-        is_byond_member,
-        member_checked,
-        original_target_url,
-        opts.cooldown,
-        opts.ad_active,
-    )));
+    let ready_gate = Arc::new(Mutex::new(if opts.same_session_reconnect {
+        ReadyGate::for_same_session_reconnect(opts.ad_active)
+    } else {
+        let (is_byond_member, member_checked) =
+            if let Some(m) = opts.is_member_override.or_else(|| auth.is_member()) {
+                (m, true)
+            } else if auth.is_guest() {
+                (false, true)
+            } else if is_public && opts.ad_policy.enabled {
+                match auth.ckey() {
+                    Some(ckey) => {
+                        match dmrun_protocol::byond_auth::fetch_byond_member_status(
+                            &ckey,
+                            Duration::from_secs(5),
+                        ) {
+                            Ok(info) => (info.is_member, true),
+                            Err(_) => (false, false),
+                        }
+                    }
+                    None => (false, false),
+                }
+            } else {
+                (false, false)
+            };
+        ReadyGate::new(
+            opts.ad_policy,
+            is_public,
+            is_byond_member,
+            member_checked,
+            original_target_url,
+            opts.cooldown,
+            opts.ad_active,
+        )
+    }));
 
     let (reader, writer) = client.split();
     let writer = Arc::new(Mutex::new(writer));
@@ -411,6 +427,7 @@ pub fn run_session(
     let preload = PreloadContext {
         packages,
         explicit_url: opts.preload_rsc,
+        use_env_proxy: opts.http_preload_use_env_proxy,
         peer,
         closing: closing.clone(),
     };
@@ -1120,6 +1137,7 @@ struct NativeState {
 struct PreloadContext {
     packages: Arc<http_preload::Packages>,
     explicit_url: Option<url::Url>,
+    use_env_proxy: bool,
     peer: Option<std::net::IpAddr>,
     closing: Arc<AtomicBool>,
 }
@@ -1509,8 +1527,25 @@ fn read_loop(
             }
         }
         // A page can synchronously request its script or style as soon as
-        // the browser receives it. Keep subsequent UI calls in wire order.
-        if waiting_for_ui && is_deferred_ui_frame(frame.kind) {
+        // the browser receives it. Keep subsequent UI calls in wire order,
+        // while allowing independent WINGET/MEASURE_TEXT probes through when
+        // no window mutation is deferred ahead of them.
+        let defer_this = waiting_for_ui
+            && is_deferred_ui_frame(frame.kind)
+            && (!matches!(
+                frame.kind,
+                dmrun_protocol::byond_ui::WINGET | dmrun_protocol::byond_ui::MEASURE_TEXT
+            ) || deferred_ui.iter().any(|f| {
+                matches!(
+                    f.kind,
+                    dmrun_protocol::byond_ui::WINSET
+                        | dmrun_protocol::byond_ui::WINCLONE
+                        | dmrun_protocol::byond_ui::WINSHOW
+                        | dmrun_protocol::byond_ui::BROWSE
+                        | 0x00af
+                )
+            }));
+        if defer_this {
             deferred_bytes += frame.body.len();
             if deferred_bytes > MAX_DEFERRED_UI_BYTES || deferred_ui.len() >= MAX_DEFERRED_UI_FRAMES {
                 notify(&out, "native UI exceeded its pending resource queue");
@@ -2023,9 +2058,12 @@ fn read_loop(
                         None => icons.browser_media_path(slot).map(|path| (slot, Some(path))),
                     }
                 });
+                let static_cache = session.icons.as_ref().and_then(|icons| icons.static_cache().cloned());
                 let mut files = cache.files.lock().unwrap();
                 if let Some((slot, path)) = preloaded {
                     files.reuse_preloaded(slot, path);
+                } else if let (Some(slot), Some(sc)) = (slot_opt, static_cache.as_ref()) {
+                    files.restore_from_static_cache(slot, sc);
                 }
                 if let Err(error) = files.handle(frame.kind, &frame.body) {
                     notify(&out, &format!("invalid native browser resource alias: {error}"));
@@ -2033,6 +2071,7 @@ fn read_loop(
                 }
                 drop(files);
                 if session.publish_completed_previews(&cache.files) {
+                    out.notify_cache();
                     publish_map(&mut session, &out, &mut map_notices, &cache.files);
                 }
             }
@@ -2044,10 +2083,21 @@ fn read_loop(
                         if !send_native(&writer, &out, |w| w.send(0x009f, &ack)) { break; }
                     }
                     Ok(None) => {
-                        let (media, png) = {
+                        let (media, png, cacheable) = {
                             let mut files = cache.files.lock().unwrap();
-                            (files.take_media(), files.take_png())
+                            (files.take_media(), files.take_png(), files.take_cacheable_file())
                         };
+                        if let Some((kind, id, path)) = cacheable {
+                            let sc = state
+                                .lock()
+                                .unwrap()
+                                .icons
+                                .as_ref()
+                                .and_then(|icons| icons.static_cache().cloned());
+                            if let Some(sc) = sc {
+                                resources::store_live_in_cache(&sc, (kind, id), &path);
+                            }
+                        }
                         if let Some((id, path)) = png {
                             let mut session = state.lock().unwrap();
                             let used_by_map = session.icons.as_mut().unwrap().register_png(id, path);
@@ -2058,6 +2108,7 @@ fn read_loop(
                                 publish_map(&mut session, &out, &mut map_notices, &cache.files);
                             }
                         }
+                        out.notify_cache();
                         if let Some(browser_resources::MediaDownload { kind, id, sound_ext, file }) = media {
                             let target = state.lock().unwrap().icons.as_ref().unwrap().live_target();
                             if kind == resources::SOUND {
@@ -2078,6 +2129,7 @@ fn read_loop(
                                         }
                                     };
                                     cache.files.lock().unwrap().publish_sound(id, path);
+                                    out.notify_cache();
                                     flush_cues(&mut session, &out);
                                     to_store
                                 };
@@ -2118,6 +2170,7 @@ fn read_loop(
                                 session.map.resources_changed();
                                 if let Some(path) = session.icons.as_ref().unwrap().path_for_key((kind, id)) {
                                     cache.files.lock().unwrap().publish_preloaded(kind, id, path);
+                                    out.notify_cache();
                                 }
                             } else if kind == resources::DYNAMIC_ICON
                                 && session.icons.as_ref().unwrap().dynamic_icon_omitted(id)
@@ -2126,6 +2179,7 @@ fn read_loop(
                                 notify(&out, "some generated icons use unsupported native operations or sources");
                             }
                             if session.publish_completed_previews(&cache.files) || installed {
+                                out.notify_cache();
                                 publish_map(&mut session, &out, &mut map_notices, &cache.files);
                             }
                         }
@@ -2352,7 +2406,8 @@ fn start_http_preload(url: url::Url, state: &Arc<Mutex<NativeState>>, writer: &A
     let Some(peer) = preload.peer else { return; };
     let (root, wanted, static_cache) = {
         let mut state = state.lock().unwrap();
-        let plan = state.icons.as_ref().unwrap().http_plan();
+        let expected_slots = state.expected_slots;
+        let plan = state.icons.as_ref().unwrap().http_plan(expected_slots, &url);
         state.http_pending = !plan.1.is_empty();
         plan
     };
@@ -2361,7 +2416,7 @@ fn start_http_preload(url: url::Url, state: &Arc<Mutex<NativeState>>, writer: &A
     thread::spawn(move || {
         let result = (|| {
             if trace_enabled() { eprintln!("[bridge-trace] HTTP preload from {}", url.origin().ascii_serialization()); }
-            let (package, bytes, reused) = preload.packages.get(&url, peer, preload.explicit_url.is_some(), &preload.closing)?;
+            let (package, bytes, reused) = preload.packages.get(&url, peer, preload.explicit_url.is_some(), preload.use_env_proxy, &preload.closing)?;
             let imported = http_preload::Imported::read(package, bytes, &root, &wanted, &preload.closing)?;
             if trace_enabled() {
                 eprintln!("[bridge-trace] HTTP preload: {bytes} archive bytes (reused={reused}), {} installed, {} unavailable in archive", imported.paths.len(), wanted.len() - imported.paths.len());
@@ -2377,6 +2432,7 @@ fn start_http_preload(url: url::Url, state: &Arc<Mutex<NativeState>>, writer: &A
                 if stored > 0 {
                     let _ = cache.flush_index();
                 }
+                cache.record_imported_http_preload(url.as_str());
                 let _ = cache.prune();
             }
             Ok::<_, anyhow::Error>(imported)
@@ -2399,6 +2455,8 @@ fn start_http_preload(url: url::Url, state: &Arc<Mutex<NativeState>>, writer: &A
                             files.publish_preloaded(kind, id, path);
                         }
                     }
+                    drop(files);
+                    out.notify_cache();
                     session.map.resources_changed();
                     true
                 }
@@ -4186,6 +4244,7 @@ mod tests {
             ad_active: Some(Arc::clone(&ad_active)),
             is_member_override: Some(false),
             force_public_for_test: true,
+            ..SessionOptions::default()
         };
         let worker_root = root.path().to_path_buf();
         let worker = thread::spawn(move || {

@@ -138,6 +138,7 @@ pub fn run(config: BridgeConfig) -> anyhow::Result<()> {
                 cooldown: Some(Arc::clone(&cooldown)),
                 ad_active: None,
                 is_member_override: None,
+                ..SessionOptions::default()
             };
             let session_input = tx.clone();
             let bridge_out = BridgeOut::new(NetWsSink(out));

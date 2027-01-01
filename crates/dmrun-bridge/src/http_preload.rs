@@ -64,6 +64,7 @@ impl Packages {
         url: &Url,
         upstream: IpAddr,
         explicit: bool,
+        use_env_proxy: bool,
         closing: &AtomicBool,
     ) -> Result<(File, u64, bool)> {
         let mut recent = self.recent.lock().unwrap();
@@ -73,7 +74,7 @@ impl Packages {
                 return Ok((file.reopen()?, *size, true));
             }
         }
-        let (file, size) = download(url, upstream, explicit, closing)?;
+        let (file, size) = download(url, upstream, explicit, use_env_proxy, closing)?;
         let reader = file.reopen()?;
         *recent = Some((url.clone(), file, size));
         Ok((reader, size, false))
@@ -102,15 +103,17 @@ fn download(
     url: &Url,
     upstream: IpAddr,
     explicit: bool,
+    use_env_proxy: bool,
     closing: &AtomicBool,
 ) -> Result<(NamedTempFile, u64)> {
-    let agent = ureq::AgentBuilder::new()
-        .try_proxy_from_env(false)
+    let mut builder = ureq::AgentBuilder::new()
+        .try_proxy_from_env(use_env_proxy)
         .redirects(0)
         .timeout_connect(Duration::from_secs(8))
         .timeout_read(Duration::from_secs(15))
-        .timeout(Duration::from_secs(900))
-        .resolver(move |address: &str| {
+        .timeout(Duration::from_secs(900));
+    if !use_env_proxy {
+        builder = builder.resolver(move |address: &str| {
             let allowed: Vec<_> = address
                 .to_socket_addrs()?
                 .filter(|addr| {
@@ -126,8 +129,9 @@ fn download(
                 ));
             }
             Ok(allowed)
-        })
-        .build();
+        });
+    }
+    let agent = builder.build();
     let mut url = url.clone();
     for _ in 0..5 {
         ensure!(!closing.load(Ordering::Acquire), "bridge session closed");

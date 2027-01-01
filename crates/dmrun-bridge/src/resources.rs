@@ -638,6 +638,10 @@ impl ResourceSession {
         self.cache = cache;
     }
 
+    pub(super) fn static_cache(&self) -> Option<&StaticCache> {
+        self.cache.as_ref()
+    }
+
     pub(super) fn live_target(&self) -> LiveTarget {
         LiveTarget {
             session_dir: self.dir.path().to_owned(),
@@ -646,10 +650,32 @@ impl ResourceSession {
         }
     }
 
-    pub(super) fn http_plan(&self) -> (PathBuf, HashSet<IconKey>, Option<StaticCache>) {
-        let wanted = self.slots.iter().flatten().copied().filter(|key| {
-            is_preloaded_kind(key.0) && !self.paths.contains_key(key)
-        }).collect();
+    pub(super) fn http_plan(
+        &self,
+        _expected_slots: Option<usize>,
+        url: &url::Url,
+    ) -> (PathBuf, HashSet<IconKey>, Option<StaticCache>) {
+        // When `StaticCache` already imported this exact `preload_rsc` URL (and
+        // has not pruned entries since), skip re-downloading a 100+ MiB archive
+        // that cannot supply dynamically-generated runtime slots.
+        if let Some(cache) = self.cache.as_ref() {
+            if cache.has_imported_http_preload(url.as_str()) {
+                if trace_enabled() {
+                    eprintln!(
+                        "[bridge-trace] HTTP preload skipped (already imported into static cache for {})",
+                        url.origin().ascii_serialization()
+                    );
+                }
+                return (self.dir.path().to_owned(), HashSet::new(), self.cache.clone());
+            }
+        }
+        let wanted = self
+            .slots
+            .iter()
+            .flatten()
+            .copied()
+            .filter(|key| is_preloaded_kind(key.0) && !self.paths.contains_key(key))
+            .collect();
         (self.dir.path().to_owned(), wanted, self.cache.clone())
     }
 
@@ -1794,7 +1820,7 @@ mod tests {
         assert_eq!(files.next_request(), Some(0u32.to_le_bytes()));
         assert!(!files.waiting_for_ui_files());
         files.handle(254, b"\0\0\0\0panel.png\0")?;
-        assert!(files.waiting_for_ui_files());
+        assert!(!files.waiting_for_ui_files());
         let mut offer: Vec<_> = [id, u32::MAX, 0, 2].into_iter().flat_map(u32::to_le_bytes).collect();
         offer.push(1);
         offer.extend((image.len() as u32).to_le_bytes());

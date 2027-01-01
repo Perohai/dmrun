@@ -2690,6 +2690,29 @@ async fn dispatch_http_request(
     // Allow read-only GET/HEAD asset proxy routes cleanly while keeping strict `dmrun_tok`
     // auth on `/`, `/native-shell.*`, `/api/storage`, `/studio-proxy/*`, `/api/v1/*`, `/ws`,
     // and all mutating methods.
+    if is_read_only && req.path == "/dmrun-storage-iframe" {
+        let bytes = dmrun_protocol::byond_ui::TGUI_STORAGE_IFRAME_HTML.as_bytes();
+        let is_head = req.method.eq_ignore_ascii_case("HEAD");
+        let extra = [
+            ("Cache-Control", "public, max-age=3600"),
+            ("Access-Control-Allow-Origin", "*"),
+            ("X-Content-Type-Options", "nosniff"),
+        ];
+        let body = if is_head { &[][..] } else { bytes };
+        return write_http_response_len(
+            stream,
+            200,
+            "OK",
+            "text/html; charset=utf-8",
+            &extra,
+            body,
+            bytes.len(),
+            keep_alive,
+        )
+        .await
+        .is_ok();
+    }
+
     if is_read_only && is_hero_station_route(&req.path) {
         return handle_hero_station_request(stream, &req, shared, keep_alive).await;
     }

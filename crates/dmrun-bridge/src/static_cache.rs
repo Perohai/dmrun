@@ -28,6 +28,8 @@ use dmrun_protocol::byond_resources::update_content_id;
 
 const MAX_BYTES: u64 = 1 << 30;
 const INDEX_FILE: &str = "index.v2";
+const HTTP_PRELOAD_MARKER_FILE: &str = "http_preloads.txt";
+const MAX_HTTP_PRELOAD_MARKERS: usize = 16;
 const INDEX_MAGIC: &[u8; 8] = b"DMSC\x02\0\0\0";
 const INDEX_RECORD_LEN: usize = 34;
 
@@ -468,6 +470,7 @@ impl StaticCache {
                 index.remove(&key);
             }
             drop(index);
+            let _ = fs::remove_file(self.dir.join(HTTP_PRELOAD_MARKER_FILE));
             let _ = self.flush_index();
         }
         Ok(())
@@ -484,6 +487,41 @@ impl StaticCache {
                 .spawn(move || {
                     let _ = cache.prune();
                 });
+        }
+    }
+
+    pub(super) fn has_imported_http_preload(&self, url: &str) -> bool {
+        let Ok(content) = fs::read_to_string(self.dir.join(HTTP_PRELOAD_MARKER_FILE)) else {
+            return false;
+        };
+        content.lines().any(|line| line.trim() == url)
+    }
+
+    pub(super) fn record_imported_http_preload(&self, url: &str) {
+        if url.is_empty() || url.contains(['\r', '\n']) {
+            return;
+        }
+        let path = self.dir.join(HTTP_PRELOAD_MARKER_FILE);
+        let mut urls: Vec<String> = fs::read_to_string(&path)
+            .ok()
+            .map(|s| {
+                s.lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty() && *l != url)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        urls.push(url.to_owned());
+        if urls.len() > MAX_HTTP_PRELOAD_MARKERS {
+            let drop_count = urls.len() - MAX_HTTP_PRELOAD_MARKERS;
+            urls.drain(..drop_count);
+        }
+        let payload = urls.join("\n") + "\n";
+        if let Ok(mut staged) = NamedTempFile::new_in(&self.dir) {
+            if staged.write_all(payload.as_bytes()).is_ok() {
+                let _ = staged.persist(path);
+            }
         }
     }
 }
@@ -505,7 +543,7 @@ fn parse_cache_filename(name: Option<&str>) -> Option<(u8, u32)> {
         return None;
     }
     let kind = u8::from_str_radix(kind_hex, 16).ok()?;
-    if !is_preloaded_kind(kind) {
+    if kind != 0 && !is_preloaded_kind(kind) {
         return None;
     }
     let id_hex = if kind == SOUND {

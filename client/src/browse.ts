@@ -1609,6 +1609,32 @@ window.__dmrunSeen = {};
     removeItem: function (k) { ask('remove', k); },
     clear: function () { ask('clear'); },
   };
+  // Bridge local /dmrun-storage-iframe requests straight to window.hubStorage so
+  // modern TGUI's iframe storage initializes instantly without external CDNs or
+  // the red "Chat storage problem" fallback warning.
+  window.addEventListener('message', function (e) {
+    var d = e.data;
+    if (!d || typeof d !== 'object' || !d.__dmrunStorageReq || !e.source || e.source === window || e.source === parent) return;
+    var reply = function (val) {
+      try { e.source.postMessage({ __dmrunStorageReply: true, id: d.id, value: val }, '*'); } catch (_) {}
+    };
+    try {
+      if (d.type === 'get' && typeof d.key === 'string') {
+        Promise.resolve(window.hubStorage.getItem(d.key)).then(function (raw) {
+          if (typeof raw !== 'string') { reply(undefined); return; }
+          try { reply(JSON.parse(raw)); } catch (_) { reply(undefined); }
+        }, function () { reply(undefined); });
+      } else if (d.type === 'set' && typeof d.key === 'string') {
+        if (d.key !== 'byondstorage-migrated') window.hubStorage.setItem(d.key, JSON.stringify(d.value));
+      } else if (d.type === 'remove' && typeof d.key === 'string') {
+        window.hubStorage.removeItem(d.key);
+      } else if (d.type === 'clear') {
+        window.hubStorage.clear();
+      }
+    } catch (_) {
+      if (d.type === 'get') reply(undefined);
+    }
+  });
 })();
 // A BYOND browser can issue a one-way Topic using a query-only XHR as well as
 // an anchor. Scoped cache reads can precede the first publication.
@@ -2916,11 +2942,14 @@ addEventListener('message', function(e) {
   // tgui's helpers only talk to the game when served from BYOND's local
   // web server; our bridge stands in for it.
   html = html.replace('location.hostname==="127.0.0.1"', 'true');
-  // tgui prefers a third-party iframe storage (Byond.storageCdn) and falls
-  // back to hubStorage after a 5 s timeout. Our frames have an opaque origin
-  // and get hubStorage from this page, so skip the iframe storage entirely:
-  // otherwise every tgui window and the chat panel wait out that timeout.
-  html = html.replace(/(<meta id="tgui:storagecdn" content=")[^"]*"/, '$1"');
+  // tgui prefers iframe storage (Byond.storageCdn) and displays a red
+  // "Chat storage problem" warning when storageCdn is blank or unreachable.
+  // Point it at our lightweight local /dmrun-storage-iframe shim, which replies
+  // "ready" immediately and delegates all reads/writes to window.hubStorage.
+  const storageCdn = /^https?:\/\//i.test(origin)
+    ? `${origin}${serverPath('/dmrun-storage-iframe')}`
+    : '';
+  html = html.replace(/(<meta id="tgui:storagecdn" content=")[^"]*"/, `$1${storageCdn}"`);
   return /<head\b[^>]*>/i.test(html) ? html.replace(/<head\b[^>]*>/i, (m) => m + head) : head + html;
 }
 

@@ -2366,6 +2366,11 @@ pub struct DmrunApp {
     active_endpoint: Option<ServerEndpoint>,
     byond_bridge: Option<(String, dmrun_bridge::loopback::LoopbackBridge)>,
     byond_connect_target: Option<(String, String, Option<ByondAccountStdin>)>,
+    /// BYOND target URL for which this open game window already satisfied the
+    /// initial BYOND ad splash gate (entered live gameplay/lobby). Same-session
+    /// in-game Reconnect / round-reboot reconnects to this exact target skip
+    /// replaying the ad, matching official DreamSeeker behavior.
+    byond_ad_satisfied_for: Option<String>,
     ad_frame_active: Arc<AtomicBool>,
     pending_ad_frame_active: Option<Arc<AtomicBool>>,
     ws: Option<WsHandle>,
@@ -2701,6 +2706,7 @@ impl DmrunApp {
             active_endpoint: None,
             byond_bridge: None,
             byond_connect_target: None,
+            byond_ad_satisfied_for: None,
             ad_frame_active: Arc::new(AtomicBool::new(false)),
             pending_ad_frame_active: None,
             ws: None,
@@ -4866,6 +4872,7 @@ impl DmrunApp {
     ) {
         self.disconnect_inner(false);
         self.byond_connect_target = None;
+        self.byond_ad_satisfied_for = None;
         self.start_session(endpoint, player_name, session_token, title);
     }
 
@@ -4874,6 +4881,35 @@ impl DmrunApp {
         upstream_byond_url: &str,
         title: String,
         account: Option<ByondAccountStdin>,
+    ) {
+        self.byond_ad_satisfied_for = None;
+        self.connect_byond_inner(upstream_byond_url, title, account, false);
+    }
+
+    fn connect_byond_reconnect(
+        &mut self,
+        upstream_byond_url: &str,
+        title: String,
+        account: Option<ByondAccountStdin>,
+    ) {
+        let same_session = self.byond_ad_satisfied_for.as_deref() == Some(upstream_byond_url);
+        self.connect_byond_inner(upstream_byond_url, title, account, same_session);
+    }
+
+    fn mark_byond_session_live(&mut self) {
+        if !self.ad_frame_active.load(Ordering::Acquire) {
+            if let Some((ref byond_url, _, _)) = self.byond_connect_target {
+                self.byond_ad_satisfied_for = Some(byond_url.clone());
+            }
+        }
+    }
+
+    fn connect_byond_inner(
+        &mut self,
+        upstream_byond_url: &str,
+        title: String,
+        account: Option<ByondAccountStdin>,
+        same_session_reconnect: bool,
     ) {
         let locale = UiLocale::from_code(&self.config.locale);
         self.disconnect_inner(false);
@@ -4894,6 +4930,7 @@ impl DmrunApp {
             default_byond_ad_cooldown_path(),
         ));
         cfg.static_cache_dir = self.server_cache.bridge_root_override();
+        cfg.same_session_reconnect = same_session_reconnect;
 
         match dmrun_bridge::loopback::LoopbackBridge::start(cfg) {
             Ok(bridge) => {
@@ -5822,6 +5859,7 @@ impl DmrunApp {
             }
         }
         if send_launcher_mode {
+            self.byond_ad_satisfied_for = None;
             self.screen = AppScreen::Launcher;
             if self.ui_bridge.is_some() {
                 // Always initialize & push launcher data when entering Launcher mode so a
@@ -6398,7 +6436,7 @@ impl DmrunApp {
         if self.retry_at.is_some_and(|t| Instant::now() >= t) {
             self.retry_at = None;
             if let Some((byond_url, title, account)) = self.byond_connect_target.clone() {
-                self.connect_byond(&byond_url, title, account);
+                self.connect_byond_reconnect(&byond_url, title, account);
             } else if let Some((ep, name, token, title)) = self.last_connect_params.clone() {
                 if self.warm_rejoin.is_some() {
                     self.start_session(ep, name, token, title);
@@ -6531,6 +6569,7 @@ impl DmrunApp {
                 }
                 SessionEvent::View(view) => {
                     self.retry_count = 0;
+                    self.mark_byond_session_live();
                     if self
                         .stage_pointer
                         .drag_ghost
@@ -6611,6 +6650,7 @@ impl DmrunApp {
                     self.next_redraw_at = None;
                 }
                 SessionEvent::ChatOutput { control, text } => {
+                    self.mark_byond_session_live();
                     if !self.replay.status.is_null() {
                         if let Some(bridge) = &self.ui_bridge {
                             bridge.send_server_packet(&serde_json::json!({"t":"chat","text":text}));
@@ -6626,6 +6666,7 @@ impl DmrunApp {
                     }
                 }
                 SessionEvent::Browse { options, html } => {
+                    self.mark_byond_session_live();
                     let parsed_opts = crate::webview::parse_browse_options(&options);
                     let is_display_zero = parsed_opts.get("display").map(String::as_str) == Some("0");
                     if is_display_zero {
@@ -8291,7 +8332,7 @@ impl DmrunApp {
             self.pending_reconnect = false;
             visual_dirty = true;
             if let Some((byond_url, title, account)) = self.byond_connect_target.clone() {
-                self.connect_byond(&byond_url, title, account);
+                self.connect_byond_reconnect(&byond_url, title, account);
             } else if let Some((ep, player, token, title)) = self.last_connect_params.clone() {
                 self.connect(ep, player, token, title);
             }

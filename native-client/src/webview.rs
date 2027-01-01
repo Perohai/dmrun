@@ -2370,24 +2370,62 @@ pub fn detect_tgui_document(html: &str) -> bool {
         || lower.contains("tgui-bundle")
 }
 
+/// Extract the HTTP(S) base prefix (preserving reverse-proxy subpaths before
+/// `/cache/`) from `base_url` to build the local `/dmrun-storage-iframe` URL
+/// for TGUI's `<meta id="tgui:storagecdn">`.
+fn local_storage_iframe_url(base_url: &str) -> String {
+    let trimmed = base_url.trim();
+    let scheme_end = if trimmed.starts_with("http://") {
+        7
+    } else if trimmed.starts_with("https://") {
+        8
+    } else {
+        return String::new();
+    };
+    let rest = &trimmed[scheme_end..];
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    if authority_end == 0 {
+        return String::new();
+    }
+    let path_start = scheme_end + authority_end;
+    let path_end = trimmed[path_start..]
+        .find(['?', '#'])
+        .map_or(trimmed.len(), |i| path_start + i);
+    let path = &trimmed[path_start..path_end];
+    let prefix = if let Some(idx) = path.find("/cache/") {
+        &path[..idx]
+    } else if let Some(idx) = path.find("/rsc/") {
+        &path[..idx]
+    } else {
+        ""
+    };
+    format!(
+        "{}{}/dmrun-storage-iframe",
+        &trimmed[..path_start],
+        prefix.trim_end_matches('/')
+    )
+}
+
 /// Patch TGUI HTML for embedded WebView execution (matching `client/src/browse.ts::prepareDocument`):
 /// - Forces `location.hostname==="127.0.0.1"` checks inside TGUI `helpers.min.js` to `true` so
 ///   `Byond.IS_BYOND` is enabled even under `about:blank` / `dmrun://` origins.
-/// - Clears `<meta id="tgui:storagecdn" content="...">` so TGUI uses `window.hubStorage`
-///   immediately instead of waiting 5 seconds for an external storage iframe timeout.
-fn patch_tgui_html_compat(raw_html: &str) -> String {
+/// - Rewrites `<meta id="tgui:storagecdn" content="...">` to the local `/dmrun-storage-iframe`
+///   endpoint when an HTTP(S) base URL is available (or clears it for custom `dmrun://` bases)
+///   so TGUI connects instantaneously without hitting external CDNs or displaying the red
+///   "Chat storage problem" warning.
+fn patch_tgui_html_compat(raw_html: &str, storage_cdn_url: &str) -> String {
     let mut html = raw_html
         .replace(r#"location.hostname==="127.0.0.1""#, "true")
         .replace(r#"location.hostname === "127.0.0.1""#, "true")
         .replace("location.hostname==='127.0.0.1'", "true")
         .replace("location.hostname === '127.0.0.1'", "true");
 
-    // Clear `<meta id="tgui:storagecdn" content="...">` without pulling in a regex crate.
+    // Rewrite `<meta id="tgui:storagecdn" content="...">` without pulling in a regex crate.
     let needle = r#"<meta id="tgui:storagecdn" content=""#;
     if let Some(pos) = html.find(needle) {
         let val_start = pos + needle.len();
         if let Some(end_rel) = html[val_start..].find('"') {
-            html.replace_range(val_start..val_start + end_rel, "");
+            html.replace_range(val_start..val_start + end_rel, storage_cdn_url);
         }
     }
     html
@@ -2425,7 +2463,8 @@ pub fn prepare_browse_html_with_base(
     light_legacy_bg: bool,
     base_url: &str,
 ) -> (String, bool) {
-    let patched_html = patch_tgui_html_compat(raw_html);
+    let storage_cdn = local_storage_iframe_url(base_url);
+    let patched_html = patch_tgui_html_compat(raw_html, &storage_cdn);
     let is_tgui = detect_tgui_document(&patched_html);
     let lower = patched_html.to_ascii_lowercase();
     let has_base = lower.contains("<base ");
@@ -2515,6 +2554,25 @@ try{{
     removeItem:function(k){{var ls=__getLs();var key="dmrun_hub_"+String(k);if(ls)ls.removeItem(key);else __mem.delete(key);return Promise.resolve();}},
     clear:function(){{var ls=__getLs();if(ls){{Object.keys(ls).forEach(function(k){{if(k.indexOf("dmrun_hub_")===0)ls.removeItem(k);}});}}__mem.clear();return Promise.resolve();}}
   }};
+  window.addEventListener("message",function(e){{
+    var d=e.data;
+    if(!d||typeof d!=="object"||!d.__dmrunStorageReq||!e.source||e.source===window)return;
+    var reply=function(val){{try{{e.source.postMessage({{__dmrunStorageReply:true,id:d.id,value:val}},"*");}}catch(_e){{}}}};
+    try{{
+      if(d.type==="get"&&typeof d.key==="string"){{
+        Promise.resolve(window.hubStorage.getItem(d.key)).then(function(raw){{
+          if(typeof raw!=="string"){{reply(undefined);return;}}
+          try{{reply(JSON.parse(raw));}}catch(_e){{reply(undefined);}}
+        }},function(){{reply(undefined);}});
+      }}else if(d.type==="set"&&typeof d.key==="string"){{
+        if(d.key!=="byondstorage-migrated")window.hubStorage.setItem(d.key,JSON.stringify(d.value));
+      }}else if(d.type==="remove"&&typeof d.key==="string"){{
+        window.hubStorage.removeItem(d.key);
+      }}else if(d.type==="clear"){{
+        window.hubStorage.clear();
+      }}
+    }}catch(_e){{if(d.type==="get")reply(undefined);}}
+  }});
 }})();
 function dmrunResolveOutput(root,path){{
   if(typeof path!=="string")return;
@@ -3514,7 +3572,10 @@ mod tests {
         assert!(html.contains("Dropdown__menu--wrapper"));
         assert!(html.contains("document.documentElement.style.zoom"));
         assert!(html.contains("&&true;"));
-        assert!(html.contains(r#"<meta id="tgui:storagecdn" content="" />"#));
+        assert!(html.contains(
+            r#"<meta id="tgui:storagecdn" content="https://station.example.org/play/dmrun-storage-iframe" />"#
+        ));
+        assert!(html.contains("__dmrunStorageReq"));
 
         // Verify `byond://winset?...`, `byond://winget?...`, `byond://?_src_=...`, and JSON IPC forms
         assert_eq!(

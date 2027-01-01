@@ -3532,3 +3532,21 @@ test('feat-379: native cache settings UI renders, emits actions, protects focus,
   webOverlay.open('general');
   assert.equal(webMount.querySelector('#dm-cache-settings-group'), null, 'Web Launcher must not render native cache controls');
 });
+
+test('wildcard winget("*") returns geometry for /tg/station lobby and chat panes', (t) => {
+  const { document, shell } = createHarness(t);
+  const stage = document.getElementById('stage');
+  const chat = document.getElementById('chat-pane') ?? document.getElementById('out');
+  stage.getBoundingClientRect = () => ({ left: 0, top: 0, width: 960, height: 720, right: 960, bottom: 720 });
+  if (chat) chat.getBoundingClientRect = () => ({ left: 960, top: 200, width: 320, height: 520, right: 1280, bottom: 720 });
+
+  const lobbyInfo = shell.winget('mapwindow.map_lobby_selector', ['*']);
+  assert.deepEqual(lobbyInfo.size, { x: 960, y: 720 });
+  assert.deepEqual(lobbyInfo.pos, { x: 0, y: 0 });
+  assert.equal(lobbyInfo['is-visible'], true);
+
+  const chatInfo = shell.winget('output_browser', ['*']);
+  assert.ok(chatInfo.size && typeof chatInfo.size === 'object', 'output_browser wildcard winget must return size');
+  assert.equal(typeof chatInfo.size.x, 'number');
+  assert.equal(typeof chatInfo.size.y, 'number');
+});
