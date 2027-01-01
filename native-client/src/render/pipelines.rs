@@ -228,6 +228,52 @@ impl WgpuCompositor {
         }
     }
 
+    pub(super) fn ensure_plane_color_blend_pipeline(
+        &mut self,
+        device: &wgpu::Device,
+        pipe_idx: usize,
+    ) {
+        let idx = pipe_idx.min(self.plane_color_blend_pipelines.len() - 1);
+        if self.plane_color_blend_pipelines[idx].is_some() {
+            return;
+        }
+        let disk_cache = crate::render::pipeline::pipeline_cache_for_device(device);
+        let blend = Self::BLEND_STATES[idx];
+        self.plane_color_blend_pipelines[idx] = Some(device.create_render_pipeline(
+            &wgpu::RenderPipelineDescriptor {
+                label: Some("plane_color_blend_pipeline"),
+                layout: Some(&self.plane_color_layout),
+                vertex: wgpu::VertexState {
+                    module: &self.shader_module,
+                    entry_point: Some("vs_quad"),
+                    buffers: &[],
+                    compilation_options: Default::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &self.shader_module,
+                    entry_point: Some("fs_plane_color"),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: TARGET_FORMAT,
+                        blend: Some(blend),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: Default::default(),
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleStrip,
+                    ..Default::default()
+                },
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                multiview: None,
+                cache: disk_cache.as_ref().map(|c| c.wgpu_cache()),
+            },
+        ));
+        if let Some(c) = disk_cache.as_ref() {
+            c.persist_async();
+        }
+    }
+
     pub(super) fn ensure_color_filter_pipeline(&mut self, device: &wgpu::Device) {
         if self.color_filter_pipeline.is_some() {
             return;
@@ -836,7 +882,7 @@ impl WgpuCompositor {
                         ty: wgpu::BufferBindingType::Uniform,
                         has_dynamic_offset: true,
                         min_binding_size: wgpu::BufferSize::new(std::mem::size_of::<
-                            ColorFilterUniformRaw,
+                            ColorFilterPairUniformRaw,
                         >() as u64),
                     },
                     count: None,
@@ -1134,6 +1180,7 @@ impl WgpuCompositor {
             fog_vis_pipeline: None,
             fog_composite_pipeline: None,
             plane_color_pipeline,
+            plane_color_blend_pipelines: std::array::from_fn(|_| None),
             color_filter_pipeline: None,
             blur_pipeline: None,
             drop_shadow_pipeline: None,
@@ -1152,6 +1199,7 @@ impl WgpuCompositor {
             plane_color_bgl,
             color_filter_bgl,
             post_layout,
+            plane_color_layout,
             color_filter_layout,
             viewport_buf,
             instance_buf,
@@ -1256,6 +1304,7 @@ impl WgpuCompositor {
             cached_anim_plane_masters: Vec::new(),
             cached_plane_masters: HashMap::new(),
             cached_plane_specs: Vec::new(),
+            cached_plane_specs_dirty: true,
             cached_fog_grid: None,
             cached_has_view_particles: false,
             cached_has_static_relays: false,

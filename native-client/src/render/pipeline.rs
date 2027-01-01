@@ -1027,6 +1027,41 @@ pub struct ColorFilterUniformRaw {
 
 const _: () = assert!(std::mem::size_of::<ColorFilterUniformRaw>() == 96);
 
+/// Two-stage packed BYOND color filter uniform (192 bytes <= 256-byte uniform slot stride),
+/// allowing two consecutive `"color"` filter stages (or a leading plane matrix + `"color"` filter)
+/// to execute in a single fullscreen pass with exact RGBA8 intermediate clamping/quantization.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+pub struct ColorFilterPairUniformRaw {
+    pub first: ColorFilterUniformRaw,
+    pub second: ColorFilterUniformRaw,
+}
+
+const _: () = assert!(std::mem::size_of::<ColorFilterPairUniformRaw>() == 192);
+
+impl ColorFilterPairUniformRaw {
+    #[inline]
+    pub fn single(first: ColorFilterUniformRaw) -> Self {
+        Self {
+            first,
+            second: ColorFilterUniformRaw {
+                cm0: [0.0; 4],
+                cm1: [0.0; 4],
+                cm2: [0.0; 4],
+                cm3: [0.0; 4],
+                cm_offset: [0.0; 4],
+                params: [0.0; 4],
+            },
+        }
+    }
+
+    #[inline]
+    pub fn pair(first: ColorFilterUniformRaw, mut second: ColorFilterUniformRaw) -> Self {
+        second.params[3] = 1.0;
+        Self { first, second }
+    }
+}
+
 impl ColorFilterUniformRaw {
     pub fn from_byond_matrix(cm: &[f32; 20], space: u32) -> Self {
         let m = ColorMatrixGpu::from_byond_matrix(cm);

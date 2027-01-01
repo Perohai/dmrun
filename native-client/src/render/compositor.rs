@@ -23,8 +23,8 @@ use crate::render::maptext::{
     LOW_VRAM_MAPTEXT_GLYPH_ATLAS_SIZE, MaptextEngine,
 };
 use crate::render::pipeline::{
-    ColorFilterUniformRaw, ColorMatrixGpu, GpuMemoryTier, PostUniformRaw, SpriteInstanceCompact,
-    ViewportUniformRaw, pack_rgba8_unorm,
+    ColorFilterPairUniformRaw, ColorFilterUniformRaw, ColorMatrixGpu, GpuMemoryTier,
+    PostUniformRaw, SpriteInstanceCompact, ViewportUniformRaw, pack_rgba8_unorm,
 };
 use crate::render::radiance_cascades::{
     OccluderRect2D, PointLight2D, RadianceCascadesPass, build_radiance_scene_grid,
@@ -61,7 +61,63 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::cmp::Ordering;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::hash::{BuildHasherDefault, Hasher};
 use std::ops::Range;
+
+/// Lightweight non-cryptographic Fx-style hasher for internal integer/pointer maps
+/// (zero extra dependencies, ~10× faster than SipHash on hot per-tick/per-frame tables).
+#[derive(Default)]
+struct FastFxHasher(u64);
+
+impl Hasher for FastFxHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, mut bytes: &[u8]) {
+        const K: u64 = 0x517c_c1b7_2722_0a95;
+        let mut h = self.0;
+        while bytes.len() >= 8 {
+            let word = u64::from_ne_bytes(bytes[..8].try_into().unwrap());
+            h = (h.rotate_left(5) ^ word).wrapping_mul(K);
+            bytes = &bytes[8..];
+        }
+        if bytes.len() >= 4 {
+            let word = u64::from(u32::from_ne_bytes(bytes[..4].try_into().unwrap()));
+            h = (h.rotate_left(5) ^ word).wrapping_mul(K);
+            bytes = &bytes[4..];
+        }
+        for &b in bytes {
+            h = (h.rotate_left(5) ^ u64::from(b)).wrapping_mul(K);
+        }
+        self.0 = h;
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.0 = (self.0.rotate_left(5) ^ u64::from(i)).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.0 = (self.0.rotate_left(5) ^ (i as u64)).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+
+    #[inline]
+    fn write_i32(&mut self, i: i32) {
+        self.write_u32(i as u32);
+    }
+}
+
+type FastHashMap<K, V> = HashMap<K, V, BuildHasherDefault<FastFxHasher>>;
+type FastHashSet<K> = HashSet<K, BuildHasherDefault<FastFxHasher>>;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -449,6 +505,7 @@ enum BgTexKey {
     FogVis,
 }
 
+#[derive(Clone)]
 enum PlaneDrawItem {
     Sprites {
         blend_bucket: u8,
@@ -467,6 +524,7 @@ enum PlaneDrawItem {
     Group(Box<PlaneGroupItem>),
 }
 
+#[derive(Clone)]
 struct PlaneGroupItem {
     alpha: f32,
     blend: u8,
@@ -1019,11 +1077,11 @@ struct CachedStaticAtomEntry {
 struct StaticAtomCache {
     interner: StrInterner,
     entries: Vec<Option<CachedStaticAtomEntry>>,
-    atom_map: HashMap<StaticAtomCacheKey, u32>,
-    screen_map: HashMap<StaticScreenCacheKey, u32>,
+    atom_map: FastHashMap<StaticAtomCacheKey, u32>,
+    screen_map: FastHashMap<StaticScreenCacheKey, u32>,
     prev_entries: Vec<Option<CachedStaticAtomEntry>>,
-    prev_atom_map: HashMap<StaticAtomCacheKey, u32>,
-    prev_screen_map: HashMap<StaticScreenCacheKey, u32>,
+    prev_atom_map: FastHashMap<StaticAtomCacheKey, u32>,
+    prev_screen_map: FastHashMap<StaticScreenCacheKey, u32>,
     tmp_ops: Vec<DrawOp>,
     tmp_mt: Vec<MaptextOp>,
     tmp_pa: Vec<ParticleAnchorEntry>,
@@ -1040,11 +1098,11 @@ impl StaticAtomCache {
         Self {
             interner: StrInterner::new(),
             entries: Vec::with_capacity(2048),
-            atom_map: HashMap::with_capacity(2048),
-            screen_map: HashMap::with_capacity(256),
+            atom_map: FastHashMap::with_capacity_and_hasher(2048, Default::default()),
+            screen_map: FastHashMap::with_capacity_and_hasher(256, Default::default()),
             prev_entries: Vec::with_capacity(2048),
-            prev_atom_map: HashMap::with_capacity(2048),
-            prev_screen_map: HashMap::with_capacity(256),
+            prev_atom_map: FastHashMap::with_capacity_and_hasher(2048, Default::default()),
+            prev_screen_map: FastHashMap::with_capacity_and_hasher(256, Default::default()),
             tmp_ops: Vec::with_capacity(16),
             tmp_mt: Vec::with_capacity(4),
             tmp_pa: Vec::with_capacity(4),
@@ -1561,6 +1619,10 @@ struct MultiPlaneScratch {
     inline_scratch: planes::InlineTargetScratch,
     /// Zero-copy identity relay aliases (`pid -> root_src_pid`) resolved before liveness coloring.
     identity_aliases: HashMap<i32, i32>,
+    /// Single-consumer `*` planes inlined directly into their unique consumer's RenderPass (`src_pid -> dst_pid`).
+    inlined_planes: HashMap<i32, i32>,
+    /// Reusable buffer for expanding inlined producer items into a consumer plane's draw stream.
+    expanded_items: Vec<PlaneDrawItem>,
     /// Cached multi-plane DAG topology + register-allocated slot plan across identical glide frames.
     dag_cache_key: Option<planes::PlaneDagCacheKey>,
     dag_cached_plan: Option<planes::CachedPlaneDagPlan>,
@@ -1706,6 +1768,7 @@ pub struct WgpuCompositor {
     fog_vis_pipeline: Option<wgpu::RenderPipeline>,
     fog_composite_pipeline: Option<wgpu::RenderPipeline>,
     plane_color_pipeline: wgpu::RenderPipeline,
+    plane_color_blend_pipelines: [Option<wgpu::RenderPipeline>; 5],
     color_filter_pipeline: Option<wgpu::RenderPipeline>,
     blur_pipeline: Option<wgpu::RenderPipeline>,
     drop_shadow_pipeline: Option<wgpu::RenderPipeline>,
@@ -1725,6 +1788,7 @@ pub struct WgpuCompositor {
     plane_color_bgl: wgpu::BindGroupLayout,
     color_filter_bgl: wgpu::BindGroupLayout,
     post_layout: wgpu::PipelineLayout,
+    plane_color_layout: wgpu::PipelineLayout,
     color_filter_layout: wgpu::PipelineLayout,
 
     viewport_buf: wgpu::Buffer,
@@ -1842,6 +1906,7 @@ pub struct WgpuCompositor {
     cached_anim_plane_masters: Vec<(i32, Arc<App>)>,
     cached_plane_masters: HashMap<i32, Arc<PlaneMasterInfo>>,
     cached_plane_specs: Vec<PlaneSpec>,
+    cached_plane_specs_dirty: bool,
     cached_fog_grid: Option<FogGrid>,
     cached_has_view_particles: bool,
     cached_has_static_relays: bool,
@@ -2145,6 +2210,7 @@ impl WgpuCompositor {
         self.cached_anim_plane_masters.clear();
         self.cached_plane_masters.clear();
         self.cached_plane_specs.clear();
+        self.cached_plane_specs_dirty = true;
         self.cached_fog_grid = None;
         self.prepared_static_ops.clear();
         self.unresolved_static_indices.clear();
@@ -3221,6 +3287,11 @@ impl WgpuCompositor {
                 || self.cached_compiled_graph.is_none());
 
         if need_compile_graph {
+            if self.cached_plane_specs_dirty {
+                self.cached_plane_specs =
+                    extract_plane_specs(&self.cached_static_ops, &self.cached_base_plane_masters);
+                self.cached_plane_specs_dirty = false;
+            }
             let mut plane_specs = self.cached_plane_specs.clone();
             if !self.scratch_dynamic_ops.is_empty() {
                 augment_plane_specs(&mut plane_specs, &self.scratch_dynamic_ops);
@@ -3783,16 +3854,20 @@ impl WgpuCompositor {
 
         let fog_grid: Option<FogGrid> = if let Some(v) = view {
             let eye_or_mob = v.eye_id.or(v.mob_id);
-            // Index only visible world atoms with custom static/animated alpha so non-override
-            // `client.images` without `RESET_ALPHA` inherit their `loc`'s live alpha (BYOND).
-            let mut loc_apps: HashMap<u64, Arc<App>> = HashMap::new();
-            for atom in &v.atoms {
-                if atom.loc.is_none()
-                    && (atom.app.a.is_some()
-                        || app_has_root_alpha_tracks(&atom.app)
-                        || self.anim.has_standalone_for(atom.id))
-                {
-                    loc_apps.insert(atom.id, Arc::clone(&atom.app));
+            // Index only visible world atoms with custom static/animated alpha when any atom
+            // carries `loc.is_some()` so non-override `client.images` without `RESET_ALPHA`
+            // inherit their `loc`'s live alpha (BYOND).
+            let any_atom_has_loc = v.atoms.iter().any(|a| a.loc.is_some());
+            let mut loc_apps: FastHashMap<u64, Arc<App>> = FastHashMap::default();
+            if any_atom_has_loc {
+                for atom in &v.atoms {
+                    if atom.loc.is_none()
+                        && (atom.app.a.is_some()
+                            || app_has_root_alpha_tracks(&atom.app)
+                            || self.anim.has_standalone_for(atom.id))
+                    {
+                        loc_apps.insert(atom.id, Arc::clone(&atom.app));
+                    }
                 }
             }
             for atom in &v.atoms {
@@ -4140,7 +4215,6 @@ impl WgpuCompositor {
         self.cached_sight_flags = view.map_or(0, |v| v.sight_flags);
 
         let ordered_static = order_grouped_static_ops(static_ops, !side_map);
-        let plane_specs = extract_plane_specs(&ordered_static, &base_masters);
         let has_static_relays = ordered_static.iter().any(|op| op.source.is_some());
         let has_static_groups_or_targets = ordered_static.iter().any(|op| {
             op.group_anchor
@@ -4180,7 +4254,7 @@ impl WgpuCompositor {
         self.cached_base_plane_masters = base_masters.clone();
         self.cached_anim_plane_masters = anim_masters;
         self.cached_plane_masters = base_masters;
-        self.cached_plane_specs = plane_specs;
+        self.cached_plane_specs_dirty = true;
         if self.cached_fog_grid != fog_grid {
             self.cached_fog_grid = fog_grid;
             self.fog_data_rev = self.fog_data_rev.wrapping_add(1).max(1);
@@ -6078,6 +6152,7 @@ impl WgpuCompositor {
 
         // Departing smooth-camera edge atoms are cached per `view_rev` and read directly as a
         // separate read-only 4th stream alongside `scratch_dynamic_ops` (zero `DrawOp::clone`!).
+        let prepared_static = std::mem::take(&mut self.prepared_static_ops);
         let dyn_ops_vec = std::mem::take(&mut self.scratch_dynamic_ops);
         let dyn_keys_vec = std::mem::take(&mut self.scratch_dynamic_keys);
         let (dep_ops_vec, dep_keys_vec) = if use_cached_departing {
@@ -6093,10 +6168,20 @@ impl WgpuCompositor {
         let dep_ops_slice: &[DrawOp] = &dep_ops_vec;
         let dep_keys_slice: &[OpSortKey] = &dep_keys_vec;
 
+        let est_total =
+            prepared_static.len() + dyn_ops_slice.len() + dep_ops_slice.len() + ungrouped_extras.len();
+        self.scratch_instances.reserve(est_total);
+        self.scratch_instance_gens.reserve(est_total);
+
         // Active nested `KEEP_TOGETHER` / filtered group stack.
         let mut group_stack = std::mem::take(&mut self.group_stack);
         group_stack.clear();
-        let mut last_plane: Option<i32> = None;
+        // 1-entry active plane cursor eliminating ~99.5% of per-sprite HashMap/HashSet lookups
+        // (since `prepared_static` is already sorted by `plane`).
+        let mut cur_plane_id: Option<i32> = None;
+        let mut cur_plane_items: Vec<PlaneDrawItem> = Vec::new();
+        let mut cur_plane_has_world = false;
+        let mut cur_plane_has_screen = false;
 
         fn push_sprite_item(
             items: &mut Vec<PlaneDrawItem>,
@@ -6219,7 +6304,10 @@ impl WgpuCompositor {
                         push_sprite_item(&mut frame.group.items, pt.blend_bucket, idx);
                     }
                 }
-                if frame.group.items.is_empty() && frame.group.filters_slice().is_empty() {
+                if frame.group.items.is_empty()
+                    && frame.group.target.is_none()
+                    && !planes::group_can_generate_on_empty(&frame.group)
+                {
                     continue;
                 }
                 // Fast-path inline flattening for trivial / pure-RGB-tint `KEEP_TOGETHER` groups
@@ -6280,26 +6368,61 @@ impl WgpuCompositor {
             }
         };
 
+        macro_rules! flush_active_plane {
+            () => {
+                if let Some(prev_pl) = cur_plane_id.take() {
+                    if cur_plane_has_world {
+                        self.scratch_plane_has_world.insert(prev_pl);
+                    }
+                    if cur_plane_has_screen {
+                        self.scratch_plane_has_screen.insert(prev_pl);
+                    }
+                    self.scratch_plane_items
+                        .insert(prev_pl, std::mem::take(&mut cur_plane_items));
+                }
+            };
+        }
+
+        macro_rules! select_active_plane {
+            ($pl:expr) => {
+                let target_pl: i32 = $pl;
+                if cur_plane_id != Some(target_pl) {
+                    flush_active_plane!();
+                    cur_plane_id = Some(target_pl);
+                    self.scratch_planes_seen.insert(target_pl);
+                    cur_plane_items = self.scratch_plane_items.remove(&target_pl).unwrap_or_default();
+                    cur_plane_has_world = self.scratch_plane_has_world.contains(&target_pl);
+                    cur_plane_has_screen = self.scratch_plane_has_screen.contains(&target_pl);
+                }
+            };
+        }
+
         macro_rules! flush_groups {
             ($keep_gid:expr) => {
-                flush_group_stack(
-                    &mut group_stack,
-                    $keep_gid,
-                    &mut grouped_mt,
-                    &mut grouped_pt,
-                    &mut self.scratch_instances,
-                    &mut self.scratch_instance_gens,
-                    &mut frame_layers_mask,
-                    &mut self.scratch_cms,
-                    &mut self.scratch_plane_items,
-                    &mut self.scratch_planes_seen,
-                    &mut self.mega_atlas,
-                    &self.atlas_tex_bgl,
-                    &self.nearest_sampler,
-                    &self.linear_sampler,
-                    &mut self.cpu_filter_masks,
-                    &mut self.displaced_sprite_cache,
-                )
+                if !group_stack.is_empty() {
+                    let keep = $keep_gid;
+                    if group_stack.last().is_some_and(|top| Some(top.gid) != keep) {
+                        flush_active_plane!();
+                        flush_group_stack(
+                            &mut group_stack,
+                            keep,
+                            &mut grouped_mt,
+                            &mut grouped_pt,
+                            &mut self.scratch_instances,
+                            &mut self.scratch_instance_gens,
+                            &mut frame_layers_mask,
+                            &mut self.scratch_cms,
+                            &mut self.scratch_plane_items,
+                            &mut self.scratch_planes_seen,
+                            &mut self.mega_atlas,
+                            &self.atlas_tex_bgl,
+                            &self.nearest_sampler,
+                            &self.linear_sampler,
+                            &mut self.cpu_filter_masks,
+                            &mut self.displaced_sprite_cache,
+                        );
+                    }
+                }
             };
         }
 
@@ -6307,21 +6430,18 @@ impl WgpuCompositor {
             ($plane:expr, $blend_bucket:expr, $idx:expr, $target:expr, $origin:expr, $size:expr, $is_screen:expr) => {{
                 let pl = $plane;
                 let is_scr = $is_screen;
+                select_active_plane!(pl);
                 if is_scr {
-                    self.scratch_plane_has_screen.insert(pl);
+                    cur_plane_has_screen = true;
                 } else {
-                    self.scratch_plane_has_world.insert(pl);
-                }
-                if last_plane != Some(pl) {
-                    self.scratch_planes_seen.insert(pl);
-                    last_plane = Some(pl);
+                    cur_plane_has_world = true;
                 }
                 if needs_plane_pipeline {
                     let is_mixed_hud_split = split_world_hud
                         && is_scr
                         && $target.is_none()
                         && group_stack.is_empty()
-                        && self.scratch_plane_has_world.contains(&pl)
+                        && cur_plane_has_world
                         && !self.cached_plane_masters.get(&pl).is_some_and(|m| {
                             m.blend_mode >= 2
                                 || m.render_target.is_some()
@@ -6369,25 +6489,15 @@ impl WgpuCompositor {
                             if let Some(top) = group_stack.last_mut() {
                                 top.group.items.push(PlaneDrawItem::Group(Box::new(wrap)));
                             } else {
-                                self.scratch_plane_items
-                                    .entry(pl)
-                                    .or_default()
-                                    .push(PlaneDrawItem::Group(Box::new(wrap)));
+                                cur_plane_items.push(PlaneDrawItem::Group(Box::new(wrap)));
                             }
                         } else {
-                            self.scratch_plane_items
-                                .entry(pl)
-                                .or_default()
-                                .push(PlaneDrawItem::Group(Box::new(wrap)));
+                            cur_plane_items.push(PlaneDrawItem::Group(Box::new(wrap)));
                         }
                     } else if let Some(top) = group_stack.last_mut() {
                         push_sprite_item(&mut top.group.items, $blend_bucket, $idx);
                     } else {
-                        push_sprite_item(
-                            self.scratch_plane_items.entry(pl).or_default(),
-                            $blend_bucket,
-                            $idx,
-                        );
+                        push_sprite_item(&mut cur_plane_items, $blend_bucket, $idx);
                     }
                 } else {
                     let target_runs = if split_world_hud && is_scr {
@@ -6453,355 +6563,267 @@ impl WgpuCompositor {
         macro_rules! emit_static_op {
             ($si:expr) => {{
                 let si: usize = $si;
-                let plane = self.prepared_static_ops[si].plane;
-                // Handle GroupAnchor, Relay, Sprite, or skipped Pending/Empty from `prepared_static_ops[si]`.
-                let op_tag = match &self.prepared_static_ops[si].kind {
-                    PreparedStaticKind::GroupAnchor { .. } => 0u8,
-                    PreparedStaticKind::Relay { .. } => 1u8,
-                    PreparedStaticKind::Sprite { .. } => 2u8,
+                let op_row = &prepared_static[si];
+                let plane = op_row.plane;
+                match &op_row.kind {
                     PreparedStaticKind::PendingSprite { .. }
-                    | PreparedStaticKind::Empty { .. } => 3u8,
-                };
-                match op_tag {
-                        3 => {}
-                        0 => {
-                            if needs_plane_pipeline {
-                                if let PreparedStaticKind::GroupAnchor {
-                                    gid,
-                                    parent_group,
-                                    id,
-                                    tx,
-                                    ty,
-                                    px,
-                                    py,
-                                    abs,
-                                    alpha,
-                                    blend,
-                                    composed_cm,
-                                    transform,
-                                    filters,
-                                    target,
-                                    icon_size,
-                                    ..
-                                } = &self.prepared_static_ops[si].kind
-                                {
-                                    let gid = *gid;
-                                    let parent_group = *parent_group;
-                                    let pos = compute_pos(*id, *tx, *ty, *px, *py, *abs);
-                                    let is_star_target = target
-                                        .as_deref()
-                                        .is_some_and(|t| t.starts_with('*'));
-                                    flush_groups!(parent_group);
-                                    let (parent_shift, parent_translate) = group_stack
-                                        .last()
-                                        .map_or(([0.0, 0.0], [0.0, 0.0]), |f| {
-                                            (f.star_shift, f.group_translate)
-                                        });
-                                    let (star_shift, group_translate, baked_transform, origin_xy) =
-                                        if is_star_target {
-                                            (pos, [0.0, 0.0], *transform, [0.0, 0.0])
-                                        } else {
-                                            let (own_tr_xy, rem_tr) =
-                                                split_group_translation(*transform);
-                                            let total_tr = [
-                                                parent_translate[0] + own_tr_xy[0],
-                                                parent_translate[1] + own_tr_xy[1],
-                                            ];
-                                            let origin_xy = [
-                                                pos[0] - parent_shift[0] + total_tr[0],
-                                                pos[1] - parent_shift[1] + total_tr[1],
-                                            ];
-                                            (parent_shift, total_tr, rem_tr, origin_xy)
-                                        };
-                                    let half = icon_size
-                                        .map_or([16.0, 16.0], |[w, h]| [w * 0.5, h * 0.5]);
-                                    let has_filters = filters.as_deref().is_some_and(|f| !f.is_empty());
-                                    let can_cpu_bake = target.is_none()
-                                        && filters
-                                            .as_deref()
-                                            .map_or(true, is_static_icon_displace_chain);
-                                    group_stack.push(OpenGroupFrame {
-                                        gid,
-                                        plane,
-                                        star_shift,
-                                        group_translate,
-                                        can_cpu_bake,
-                                        has_filters,
-                                        displace_srcs: Vec::new(),
-                                        group: PlaneGroupItem {
-                                            alpha: *alpha,
-                                            blend: *blend,
-                                            composed_cm: composed_cm.clone(),
-                                            transform: baked_transform,
-                                            pivot: [
-                                                origin_xy[0] + half[0],
-                                                origin_xy[1] + half[1],
-                                            ],
-                                            filters: filters.clone(),
-                                            target: target.as_deref().map(str::to_owned),
-                                            origin_xy,
-                                            items: Vec::new(),
-                                        },
-                                    });
-                                }
-                            }
-                        }
-                        1 => {
-                            if needs_plane_pipeline {
-                                if let PreparedStaticKind::Relay {
-                                    id,
-                                    tx,
-                                    ty,
-                                    px,
-                                    py,
-                                    abs,
-                                    source_target,
-                                    blend,
-                                    alpha,
-                                    composed_cm,
-                                    transform,
-                                    group,
-                                } = &self.prepared_static_ops[si].kind
-                                {
-                                    let pos = compute_pos(*id, *tx, *ty, *px, *py, *abs);
-                                    let grp = *group;
-                                    flush_groups!(grp);
-                                    let (shift, translate) = group_stack
-                                        .last()
-                                        .map_or(([0.0, 0.0], [0.0, 0.0]), |f| {
-                                            (f.star_shift, f.group_translate)
-                                        });
-                                    let adj_pos = [
-                                        pos[0] - shift[0] + translate[0],
-                                        pos[1] - shift[1] + translate[1],
-                                    ];
-                                    let item = build_relay_draw_item(
-                                        source_target.as_ref().to_owned(),
-                                        *blend,
-                                        *alpha,
-                                        composed_cm.clone(),
-                                        adj_pos,
-                                        *transform,
-                                        logical_size,
-                                    );
-                                    if let Some(top) = group_stack.last_mut() {
-                                        top.group.items.push(item);
-                                    } else {
-                                        if last_plane != Some(plane) {
-                                            self.scratch_planes_seen.insert(plane);
-                                            last_plane = Some(plane);
-                                        }
-                                        self.scratch_plane_items
-                                            .entry(plane)
-                                            .or_default()
-                                            .push(item);
-                                    }
-                                }
-                            }
-                        }
-                        _ => {
-                            // Extract lightweight metadata before any mutable borrow on `self`.
-                            let (
-                                id,
-                                tx,
-                                ty,
-                                px,
-                                py,
-                                abs,
-                                affine_abcd,
-                                affine_cf,
-                                tint_rgba,
-                                color_matrix,
-                                alpha_bits,
-                                blend_bucket,
-                                group,
-                                needs_dynamic_cell,
-                                target_opt,
-                            ) = match &self.prepared_static_ops[si].kind {
-                                PreparedStaticKind::Sprite {
-                                    id,
-                                    tx,
-                                    ty,
-                                    px,
-                                    py,
-                                    abs,
-                                    affine_abcd,
-                                    affine_cf,
-                                    tint_rgba,
-                                    color_matrix,
-                                    alpha_bits,
-                                    blend_bucket,
-                                    group,
-                                    target,
-                                    has_movement_state,
-                                    has_finite_loop,
-                                    oversized_sheet,
-                                    ..
-                                } => (
-                                    *id,
-                                    *tx,
-                                    *ty,
-                                    *px,
-                                    *py,
-                                    *abs,
-                                    *affine_abcd,
-                                    *affine_cf,
-                                    *tint_rgba,
-                                    color_matrix.clone(),
-                                    *alpha_bits,
-                                    *blend_bucket,
-                                    *group,
-                                    *oversized_sheet
-                                        || *has_finite_loop
-                                        || (*has_movement_state
-                                            && is_atom_moving_cached(*id, *abs)),
-                                    target.clone(),
-                                ),
-                                _ => unreachable!(),
-                            };
-
-                            if needs_plane_pipeline {
-                                flush_groups!(group);
-                            }
-
-                            let resolved = if needs_dynamic_cell {
-                                let (icon, state, dir, has_finite) =
-                                    match &self.prepared_static_ops[si].kind {
-                                        PreparedStaticKind::Sprite {
-                                            icon,
-                                            state,
-                                            dir,
-                                            has_finite_loop,
-                                            ..
-                                        } => (icon.clone(), state.clone(), *dir, *has_finite_loop),
-                                        _ => unreachable!(),
-                                    };
-                                let moving = is_atom_moving_cached(id, abs);
-                                let elapsed = if has_finite {
-                                    Some(self.dmi_timelines.elapsed_ds(id, &icon, &state, time_ds))
+                    | PreparedStaticKind::Empty { .. } => {}
+                    PreparedStaticKind::GroupAnchor {
+                        gid,
+                        parent_group,
+                        id,
+                        tx,
+                        ty,
+                        px,
+                        py,
+                        abs,
+                        alpha,
+                        blend,
+                        composed_cm,
+                        transform,
+                        filters,
+                        target,
+                        icon_size,
+                        ..
+                    } => {
+                        if needs_plane_pipeline {
+                            let pos = compute_pos(*id, *tx, *ty, *px, *py, *abs);
+                            let is_star_target =
+                                target.as_deref().is_some_and(|t| t.starts_with('*'));
+                            flush_groups!(*parent_group);
+                            let (parent_shift, parent_translate) = group_stack
+                                .last()
+                                .map_or(([0.0, 0.0], [0.0, 0.0]), |f| {
+                                    (f.star_shift, f.group_translate)
+                                });
+                            let (star_shift, group_translate, baked_transform, origin_xy) =
+                                if is_star_target {
+                                    (pos, [0.0, 0.0], *transform, [0.0, 0.0])
                                 } else {
-                                    None
+                                    let (own_tr_xy, rem_tr) =
+                                        split_group_translation(*transform);
+                                    let total_tr = [
+                                        parent_translate[0] + own_tr_xy[0],
+                                        parent_translate[1] + own_tr_xy[1],
+                                    ];
+                                    let origin_xy = [
+                                        pos[0] - parent_shift[0] + total_tr[0],
+                                        pos[1] - parent_shift[1] + total_tr[1],
+                                    ];
+                                    (parent_shift, total_tr, rem_tr, origin_xy)
                                 };
-                                self.resolve_sprite_cell(
-                                    device, queue, assets, &icon, &state, dir, time_ds, elapsed,
-                                    None, moving,
-                                )
-                            } else {
-                                match &self.prepared_static_ops[si].kind {
-                                    PreparedStaticKind::Sprite {
-                                        atlas_layer,
-                                        atlas_gen,
-                                        static_uv,
-                                        size,
-                                        dmi_anim,
-                                        ..
-                                    } => {
-                                        let uv_rect = match dmi_anim {
-                                            Some(anim) => anim.uv_at(time_ds, None),
-                                            None => *static_uv,
-                                        };
-                                        Some((uv_rect, *atlas_layer, *atlas_gen, *size))
-                                    }
-                                    _ => unreachable!(),
-                                }
-                            };
-
-                            if let Some((uv_rect, atlas_layer, atlas_gen, size)) = resolved {
-                                // Skip standalone `*` sprite targets when plane pipeline is off.
-                                let is_star_standalone = target_opt
+                            let half =
+                                icon_size.map_or([16.0, 16.0], |[w, h]| [w * 0.5, h * 0.5]);
+                            let has_filters =
+                                filters.as_deref().is_some_and(|f| !f.is_empty());
+                            let can_cpu_bake = target.is_none()
+                                && filters
                                     .as_deref()
-                                    .is_some_and(|t| t.starts_with('*'));
-                                if !(is_star_standalone && !needs_plane_pipeline) {
-                                    let raw_pos = compute_pos(id, tx, ty, px, py, abs);
-                                    let (shift, translate) = if is_star_standalone {
-                                        (raw_pos, [0.0, 0.0])
-                                    } else {
-                                        group_stack
-                                            .last()
-                                            .map_or(([0.0, 0.0], [0.0, 0.0]), |f| {
-                                                (f.star_shift, f.group_translate)
-                                            })
-                                    };
-                                    let sx = raw_pos[0] - shift[0] + translate[0];
-                                    let sy = raw_pos[1] - shift[1] + translate[1];
-                                    let cm_index = if let Some(cm) = color_matrix {
-                                        cm.upload(&mut self.scratch_cms)
-                                    } else {
-                                        0
-                                    };
-                                    let idx = self.scratch_instances.len() as u32;
-                                    self.scratch_instances.push(SpriteInstanceCompact {
-                                        pos_size: [
-                                            sx + affine_cf[0],
-                                            sy + affine_cf[1],
-                                            size[0],
-                                            size[1],
-                                        ],
-                                        uv_rect,
-                                        affine_abcd,
-                                        clip_rect: [0.0; 4],
-                                        tint_rgba,
-                                        atlas_layer,
-                                        cm_index,
-                                        alpha_bits,
-                                    });
-                                    self.scratch_instance_gens.push(atlas_gen);
-                                    if atlas_layer < 64 {
-                                        frame_layers_mask |= 1u64 << atlas_layer;
-                                    }
-                                    if target_opt.is_none() {
-                                        if let Some(top) = group_stack.last_mut() {
-                                            if top.can_cpu_bake {
-                                                let max_srcs = if top.has_filters { 16 } else { 8 };
-                                                if top.displace_srcs.len() >= max_srcs {
-                                                    top.can_cpu_bake = false;
-                                                    top.displace_srcs.clear();
-                                                } else if let PreparedStaticKind::Sprite {
-                                                    icon,
-                                                    state,
-                                                    dir,
-                                                    has_finite_loop,
-                                                    ..
-                                                } = &self.prepared_static_ops[si].kind
-                                                {
-                                                    let moving = is_atom_moving_cached(id, abs);
-                                                    let elapsed = if *has_finite_loop {
-                                                        Some(self.dmi_timelines.elapsed_ds(
-                                                            id, icon, state, time_ds,
-                                                        ))
-                                                    } else {
-                                                        None
-                                                    };
-                                                    top.displace_srcs.push((
-                                                        idx,
-                                                        DisplaceSpriteSource {
-                                                            icon: Arc::clone(icon),
-                                                            state: Arc::clone(state),
-                                                            dir: *dir,
-                                                            time_ds,
-                                                            elapsed_ds: elapsed,
-                                                            flick_ds: None,
-                                                            moving,
-                                                        },
-                                                    ));
-                                                }
-                                            }
-                                        }
-                                    }
-                                    push_packed_sprite!(
-                                        plane,
-                                        blend_bucket,
-                                        idx,
-                                        target_opt.as_deref().map(str::to_owned),
-                                        [sx, sy],
-                                        size,
-                                        abs.is_some()
-                                    );
-                                }
+                                    .map_or(true, is_static_icon_displace_chain);
+                            group_stack.push(OpenGroupFrame {
+                                gid: *gid,
+                                plane,
+                                star_shift,
+                                group_translate,
+                                can_cpu_bake,
+                                has_filters,
+                                displace_srcs: Vec::new(),
+                                group: PlaneGroupItem {
+                                    alpha: *alpha,
+                                    blend: *blend,
+                                    composed_cm: composed_cm.clone(),
+                                    transform: baked_transform,
+                                    pivot: [origin_xy[0] + half[0], origin_xy[1] + half[1]],
+                                    filters: filters.clone(),
+                                    target: target.as_deref().map(str::to_owned),
+                                    origin_xy,
+                                    items: Vec::new(),
+                                },
+                            });
+                        }
+                    }
+                    PreparedStaticKind::Relay {
+                        id,
+                        tx,
+                        ty,
+                        px,
+                        py,
+                        abs,
+                        source_target,
+                        blend,
+                        alpha,
+                        composed_cm,
+                        transform,
+                        group,
+                    } => {
+                        if needs_plane_pipeline {
+                            let pos = compute_pos(*id, *tx, *ty, *px, *py, *abs);
+                            flush_groups!(*group);
+                            let (shift, translate) = group_stack
+                                .last()
+                                .map_or(([0.0, 0.0], [0.0, 0.0]), |f| {
+                                    (f.star_shift, f.group_translate)
+                                });
+                            let adj_pos = [
+                                pos[0] - shift[0] + translate[0],
+                                pos[1] - shift[1] + translate[1],
+                            ];
+                            let item = build_relay_draw_item(
+                                source_target.as_ref().to_owned(),
+                                *blend,
+                                *alpha,
+                                composed_cm.clone(),
+                                adj_pos,
+                                *transform,
+                                logical_size,
+                            );
+                            if let Some(top) = group_stack.last_mut() {
+                                top.group.items.push(item);
+                            } else {
+                                select_active_plane!(plane);
+                                cur_plane_items.push(item);
                             }
                         }
                     }
-                }};
+                    PreparedStaticKind::Sprite {
+                        id,
+                        icon,
+                        state,
+                        dir,
+                        tx,
+                        ty,
+                        px,
+                        py,
+                        abs,
+                        affine_abcd,
+                        affine_cf,
+                        tint_rgba,
+                        color_matrix,
+                        atlas_layer,
+                        atlas_gen,
+                        static_uv,
+                        size,
+                        alpha_bits,
+                        blend_bucket,
+                        group,
+                        target,
+                        dmi_anim,
+                        has_movement_state,
+                        has_finite_loop,
+                        oversized_sheet,
+                        ..
+                    } => {
+                        if needs_plane_pipeline {
+                            flush_groups!(*group);
+                        }
+                        let needs_dynamic_cell = *oversized_sheet
+                            || *has_finite_loop
+                            || (*has_movement_state && is_atom_moving_cached(*id, *abs));
+                        let resolved = if needs_dynamic_cell {
+                            let moving = is_atom_moving_cached(*id, *abs);
+                            let elapsed = if *has_finite_loop {
+                                Some(self.dmi_timelines.elapsed_ds(*id, icon, state, time_ds))
+                            } else {
+                                None
+                            };
+                            self.resolve_sprite_cell(
+                                device, queue, assets, icon, state, *dir, time_ds, elapsed,
+                                None, moving,
+                            )
+                        } else {
+                            let uv_rect = match dmi_anim {
+                                Some(anim) => anim.uv_at(time_ds, None),
+                                None => *static_uv,
+                            };
+                            Some((uv_rect, *atlas_layer, *atlas_gen, *size))
+                        };
+
+                        if let Some((uv_rect, atlas_layer, atlas_gen, size)) = resolved {
+                            let is_star_standalone =
+                                target.as_deref().is_some_and(|t| t.starts_with('*'));
+                            if !(is_star_standalone && !needs_plane_pipeline) {
+                                let raw_pos = compute_pos(*id, *tx, *ty, *px, *py, *abs);
+                                let (shift, translate) = if is_star_standalone {
+                                    (raw_pos, [0.0, 0.0])
+                                } else {
+                                    group_stack
+                                        .last()
+                                        .map_or(([0.0, 0.0], [0.0, 0.0]), |f| {
+                                            (f.star_shift, f.group_translate)
+                                        })
+                                };
+                                let sx = raw_pos[0] - shift[0] + translate[0];
+                                let sy = raw_pos[1] - shift[1] + translate[1];
+                                let cm_index = match color_matrix {
+                                    Some(cm) => cm.upload(&mut self.scratch_cms),
+                                    None => 0,
+                                };
+                                let idx = self.scratch_instances.len() as u32;
+                                self.scratch_instances.push(SpriteInstanceCompact {
+                                    pos_size: [
+                                        sx + affine_cf[0],
+                                        sy + affine_cf[1],
+                                        size[0],
+                                        size[1],
+                                    ],
+                                    uv_rect,
+                                    affine_abcd: *affine_abcd,
+                                    clip_rect: [0.0; 4],
+                                    tint_rgba: *tint_rgba,
+                                    atlas_layer,
+                                    cm_index,
+                                    alpha_bits: *alpha_bits,
+                                });
+                                self.scratch_instance_gens.push(atlas_gen);
+                                if atlas_layer < 64 {
+                                    frame_layers_mask |= 1u64 << atlas_layer;
+                                }
+                                if target.is_none() {
+                                    if let Some(top) = group_stack.last_mut() {
+                                        if top.can_cpu_bake {
+                                            let max_srcs = if top.has_filters { 16 } else { 8 };
+                                            if top.displace_srcs.len() >= max_srcs {
+                                                top.can_cpu_bake = false;
+                                                top.displace_srcs.clear();
+                                            } else {
+                                                let moving = is_atom_moving_cached(*id, *abs);
+                                                let elapsed = if *has_finite_loop {
+                                                    Some(self.dmi_timelines.elapsed_ds(
+                                                        *id, icon, state, time_ds,
+                                                    ))
+                                                } else {
+                                                    None
+                                                };
+                                                top.displace_srcs.push((
+                                                    idx,
+                                                    DisplaceSpriteSource {
+                                                        icon: Arc::clone(icon),
+                                                        state: Arc::clone(state),
+                                                        dir: *dir,
+                                                        time_ds,
+                                                        elapsed_ds: elapsed,
+                                                        flick_ds: None,
+                                                        moving,
+                                                    },
+                                                ));
+                                            }
+                                        }
+                                    }
+                                }
+                                push_packed_sprite!(
+                                    plane,
+                                    *blend_bucket,
+                                    idx,
+                                    target.as_deref().map(str::to_owned),
+                                    [sx, sy],
+                                    size,
+                                    abs.is_some()
+                                );
+                            }
+                        }
+                    }
+                }
+            }};
         }
 
         macro_rules! emit_dynamic_op {
@@ -6905,14 +6927,8 @@ impl WgpuCompositor {
                                 if let Some(top) = group_stack.last_mut() {
                                     top.group.items.push(item);
                                 } else {
-                                    if last_plane != Some(op.plane) {
-                                        self.scratch_planes_seen.insert(op.plane);
-                                        last_plane = Some(op.plane);
-                                    }
-                                    self.scratch_plane_items
-                                        .entry(op.plane)
-                                        .or_default()
-                                        .push(item);
+                                    select_active_plane!(op.plane);
+                                    cur_plane_items.push(item);
                                 }
                             }
                         } else if !op.icon.is_empty() {
@@ -7136,7 +7152,7 @@ impl WgpuCompositor {
 
         // 4-way depth-ordered merge: static prepared ops + dynamic ops + cached departing ops + ungrouped maptext/particles!
         // Note: We clone nothing in any path by indexing each pre-sorted slice directly.
-        let s_len = self.prepared_static_ops.len();
+        let s_len = prepared_static.len();
         let d_len = dyn_ops_slice.len();
         let p_len = dep_ops_slice.len();
         let e_len = ungrouped_extras.len();
@@ -7146,54 +7162,61 @@ impl WgpuCompositor {
             let mut cur_di = 0usize;
             let mut cur_pi = 0usize;
             let mut cur_ei = 0usize;
-            while cur_si < s_len || cur_di < d_len || cur_pi < p_len || cur_ei < e_len {
-                // Choose smallest sort_key among the 4 streams (static <= dynamic <= departing <= extra).
-                let pick: u8 = {
-                    let sk = (cur_si < s_len).then(|| self.prepared_static_ops[cur_si].sort_key);
-                    let dk = (cur_di < d_len).then(|| dyn_keys_slice[cur_di]);
-                    let pk = (cur_pi < p_len).then(|| dep_keys_slice[cur_pi]);
-                    let ek = (cur_ei < e_len).then(|| ungrouped_extras[cur_ei].sort_key());
-                    let mut best_kind = 0u8;
-                    let mut best_key: Option<OpSortKey> = None;
-                    if let Some(k) = sk {
-                        best_key = Some(k);
-                        best_kind = 0;
+            if d_len == 0 && p_len == 0 && e_len == 0 {
+                while cur_si < s_len {
+                    emit_static_op!(cur_si);
+                    cur_si += 1;
+                }
+            } else {
+                while cur_si < s_len || cur_di < d_len || cur_pi < p_len || cur_ei < e_len {
+                    // Find the smallest non-static key ONCE, then stream all static ops `<= next_other`
+                    // in a tight inner loop without 4-way Option comparisons per static sprite!
+                    let mut next_other_kind = 0u8;
+                    let mut next_other_key: Option<OpSortKey> = None;
+                    if cur_di < d_len {
+                        next_other_key = Some(dyn_keys_slice[cur_di]);
+                        next_other_kind = 1;
                     }
-                    if let Some(k) = dk {
-                        if best_key.map_or(true, |bk| k.cmp_depth(&bk) == Ordering::Less) {
-                            best_key = Some(k);
-                            best_kind = 1;
+                    if cur_pi < p_len {
+                        let k = dep_keys_slice[cur_pi];
+                        if next_other_key.map_or(true, |bk| k.cmp_depth(&bk) == Ordering::Less) {
+                            next_other_key = Some(k);
+                            next_other_kind = 2;
                         }
                     }
-                    if let Some(k) = pk {
-                        if best_key.map_or(true, |bk| k.cmp_depth(&bk) == Ordering::Less) {
-                            best_key = Some(k);
-                            best_kind = 2;
+                    if cur_ei < e_len {
+                        let k = ungrouped_extras[cur_ei].sort_key();
+                        if next_other_key.map_or(true, |bk| k.cmp_depth(&bk) == Ordering::Less) {
+                            next_other_key = Some(k);
+                            next_other_kind = 3;
                         }
                     }
-                    if let Some(k) = ek {
-                        if best_key.map_or(true, |bk| k.cmp_depth(&bk) == Ordering::Less) {
-                            best_kind = 3;
+                    if let Some(nk) = next_other_key {
+                        while cur_si < s_len
+                            && prepared_static[cur_si].sort_key.cmp_depth(&nk) != Ordering::Greater
+                        {
+                            emit_static_op!(cur_si);
+                            cur_si += 1;
                         }
-                    }
-                    best_kind
-                };
-                match pick {
-                    0 => {
-                        emit_static_op!(cur_si);
-                        cur_si += 1;
-                    }
-                    1 => {
-                        emit_dynamic_op!(dyn_ops_slice, cur_di);
-                        cur_di += 1;
-                    }
-                    2 => {
-                        emit_dynamic_op!(dep_ops_slice, cur_pi);
-                        cur_pi += 1;
-                    }
-                    _ => {
-                        emit_extra_op!(cur_ei);
-                        cur_ei += 1;
+                        match next_other_kind {
+                            1 => {
+                                emit_dynamic_op!(dyn_ops_slice, cur_di);
+                                cur_di += 1;
+                            }
+                            2 => {
+                                emit_dynamic_op!(dep_ops_slice, cur_pi);
+                                cur_pi += 1;
+                            }
+                            _ => {
+                                emit_extra_op!(cur_ei);
+                                cur_ei += 1;
+                            }
+                        }
+                    } else {
+                        while cur_si < s_len {
+                            emit_static_op!(cur_si);
+                            cur_si += 1;
+                        }
                     }
                 }
             }
@@ -7358,6 +7381,8 @@ impl WgpuCompositor {
                 );
             }
         }
+        flush_active_plane!();
+        self.prepared_static_ops = prepared_static;
         self.grouped_mt = grouped_mt;
         self.grouped_pt = grouped_pt;
         self.ungrouped_extras = ungrouped_extras;
@@ -7597,6 +7622,29 @@ impl WgpuCompositor {
         straight_in: bool,
         straight_out: bool,
     ) -> u32 {
+        self.stage_plane_color_slot_alpha(
+            device,
+            queue,
+            cursor,
+            cm,
+            straight_in,
+            straight_out,
+            1.0,
+        )
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn stage_plane_color_slot_alpha(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        cursor: &mut usize,
+        cm: ColorMatrixGpu,
+        straight_in: bool,
+        straight_out: bool,
+        alpha: f32,
+    ) -> u32 {
         self.stage_color_filter_slot(
             device,
             queue,
@@ -7611,7 +7659,7 @@ impl WgpuCompositor {
                     0.,
                     u8::from(straight_in) as f32,
                     u8::from(straight_out) as f32,
-                    0.,
+                    1.0 - alpha.clamp(0.0, 1.0),
                 ],
             },
         )
@@ -7624,6 +7672,34 @@ impl WgpuCompositor {
         queue: &wgpu::Queue,
         cursor: &mut usize,
         u: ColorFilterUniformRaw,
+    ) -> u32 {
+        self.stage_color_filter_pair_raw(device, queue, cursor, ColorFilterPairUniformRaw::single(u))
+    }
+
+    #[inline]
+    fn stage_color_filter_pair_slot(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        cursor: &mut usize,
+        first: ColorFilterUniformRaw,
+        second: ColorFilterUniformRaw,
+    ) -> u32 {
+        self.stage_color_filter_pair_raw(
+            device,
+            queue,
+            cursor,
+            ColorFilterPairUniformRaw::pair(first, second),
+        )
+    }
+
+    #[inline]
+    fn stage_color_filter_pair_raw(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        cursor: &mut usize,
+        pair: ColorFilterPairUniformRaw,
     ) -> u32 {
         let needed = (*cursor).saturating_add(1);
         if needed > self.plane_color_capacity {
@@ -7642,7 +7718,7 @@ impl WgpuCompositor {
         };
         *cursor = (*cursor).saturating_add(1);
         let byte_offset = slot * (UNIFORM_SLOT_STRIDE as usize);
-        let src = bytemuck::bytes_of(&u);
+        let src = bytemuck::bytes_of(&pair);
         self.plane_color_staging[byte_offset..byte_offset + src.len()].copy_from_slice(src);
         byte_offset as u32
     }
@@ -8831,9 +8907,10 @@ fn order_grouped_static_ops(
         }
     }
 
-    let mut group_nodes: HashMap<u64, GroupNode> = HashMap::new();
+    let total_ops = ops.len();
+    let mut group_nodes: FastHashMap<u64, GroupNode> = FastHashMap::default();
     let mut group_order: Vec<u64> = Vec::new();
-    let mut plain: Vec<StaticOpEntry> = Vec::new();
+    let mut plain: Vec<StaticOpEntry> = Vec::with_capacity(total_ops);
 
     for op in ops {
         let Some(gid) = op.group else {
@@ -8856,7 +8933,7 @@ fn order_grouped_static_ops(
         }
     }
 
-    let mut children_of: HashMap<u64, Vec<u64>> = HashMap::new();
+    let mut children_of: FastHashMap<u64, Vec<u64>> = FastHashMap::default();
     for &gid in &group_order {
         if let Some(parent) = group_nodes.get(&gid).and_then(|n| n.parent) {
             children_of.entry(parent).or_default().push(gid);
@@ -8865,9 +8942,9 @@ fn order_grouped_static_ops(
 
     fn build_group(
         gid: u64,
-        nodes: &mut HashMap<u64, GroupNode>,
-        children_of: &HashMap<u64, Vec<u64>>,
-        built: &mut HashSet<u64>,
+        nodes: &mut FastHashMap<u64, GroupNode>,
+        children_of: &FastHashMap<u64, Vec<u64>>,
+        built: &mut FastHashSet<u64>,
     ) -> Option<Unit> {
         if built.contains(&gid) {
             return None;
@@ -8891,8 +8968,11 @@ fn order_grouped_static_ops(
         Some(Unit::Group { anchor, items })
     }
 
-    let mut built: HashSet<u64> = HashSet::new();
-    let mut root_units: Vec<Unit> = plain.into_iter().map(Unit::Leaf).collect();
+    let mut built: FastHashSet<u64> = FastHashSet::default();
+    let mut root_units: Vec<Option<Unit>> = Vec::with_capacity(plain.len() + group_order.len());
+    for op in plain {
+        root_units.push(Some(Unit::Leaf(op)));
+    }
 
     for &gid in &group_order {
         let is_top = group_nodes.get(&gid).is_some_and(|n| n.parent.is_none());
@@ -8900,10 +8980,10 @@ fn order_grouped_static_ops(
             continue;
         }
         if let Some(unit) = build_group(gid, &mut group_nodes, &children_of, &mut built) {
-            root_units.push(unit);
+            root_units.push(Some(unit));
         } else if let Some(node) = group_nodes.remove(&gid) {
             for op in node.members {
-                root_units.push(Unit::Leaf(op));
+                root_units.push(Some(Unit::Leaf(op)));
             }
         }
     }
@@ -8913,22 +8993,36 @@ fn order_grouped_static_ops(
             continue;
         }
         if let Some(unit) = build_group(gid, &mut group_nodes, &children_of, &mut built) {
-            root_units.push(unit);
+            root_units.push(Some(unit));
         } else if let Some(node) = group_nodes.remove(&gid) {
             for op in node.members {
-                root_units.push(Unit::Leaf(op));
+                root_units.push(Some(Unit::Leaf(op)));
             }
         }
     }
 
-    root_units.sort_by(|a, b| compare_static_ops(a.key(), b.key()));
-    if apply_side_map_overlaps && root_units.iter().any(|u| u.key().side_y.is_some()) {
-        resolve_side_map_overlaps(&mut root_units, |u| u.key().overlap_key());
+    // Sort compact `(index, OpSortKey)` pairs instead of swapping bulky `Unit` structs!
+    let mut order: Vec<(usize, OpSortKey)> = root_units
+        .iter()
+        .enumerate()
+        .map(|(i, u)| (i, OpSortKey::from_static_op(u.as_ref().unwrap().key())))
+        .collect();
+    order.sort_by(|a, b| a.1.cmp_depth(&b.1));
+    if apply_side_map_overlaps
+        && root_units
+            .iter()
+            .any(|u| u.as_ref().unwrap().key().side_y.is_some())
+    {
+        resolve_side_map_overlaps(&mut order, |&(i, _)| {
+            root_units[i].as_ref().unwrap().key().overlap_key()
+        });
     }
 
-    let mut result = Vec::new();
-    for unit in root_units {
-        unit.expand(&mut result);
+    let mut result = Vec::with_capacity(total_ops);
+    for (idx, _) in order {
+        if let Some(unit) = root_units[idx].take() {
+            unit.expand(&mut result);
+        }
     }
     result
 }
@@ -9942,8 +10036,9 @@ fn try_inline_trivial_group(
                 })
             }
         }
-        Some(ColorRun::Many(_)) => false,
-        Some(ColorRun::One(cm)) => {
+        Some(run) if run.as_slice().len() != 1 => false,
+        Some(run) => {
+            let cm = &run.as_slice()[0];
             if !is_pure_linear_rgb_tint_cm(cm) {
                 return false;
             }
@@ -10118,7 +10213,7 @@ fn fold_filtered_group_pre_passes(
     // - Pure linear RGB tint `ColorRun::One` distributes across std src-over children by linearity.
     // - `transform` folds directly into all leaf sprites (when no child has `clip_rect`, or pure translation).
     // - `alpha < 0.999` stays at group level to preserve flat `KEEP_TOGETHER` opacity across overlaps!
-    if let Some(ColorRun::One(cm)) = &group.composed_cm {
+    if let Some(cm) = group.composed_cm.as_ref().and_then(ColorRun::single) {
         if is_pure_linear_rgb_tint_cm(cm) {
             let can_distribute = group.items.iter().all(|it| match it {
                 PlaneDrawItem::Sprites {
@@ -11297,12 +11392,28 @@ fn blend_mode_pipeline_index(blend: u8) -> u8 {
     }
 }
 
+/// Compact 16-byte handle to 1+ BYOND 4×5 color matrices (`Option<ColorRun>` = 16 bytes
+/// instead of 96 bytes inline, cutting `StaticOpEntry` and `PreparedStaticOp` cache footprints!).
 #[derive(Clone, Debug)]
-enum ColorRun {
-    One(ColorMatrixGpu),
-    Many(Arc<[ColorMatrixGpu]>),
-}
+struct ColorRun(Arc<[ColorMatrixGpu]>);
+
 impl ColorRun {
+    #[inline]
+    fn one(cm: ColorMatrixGpu) -> Self {
+        Self(Arc::from([cm]))
+    }
+
+    #[inline]
+    #[cfg(test)]
+    fn many(ms: Arc<[ColorMatrixGpu]>) -> Self {
+        Self(ms)
+    }
+
+    #[inline]
+    fn single(&self) -> Option<&ColorMatrixGpu> {
+        (self.0.len() == 1).then(|| &self.0[0])
+    }
+
     fn parse(colors: &[WireColor]) -> Option<Self> {
         let mut iter = colors
             .iter()
@@ -11310,16 +11421,15 @@ impl ColorRun {
             .map(|m| ColorMatrixGpu::from_byond_matrix(&m));
         let first = iter.next()?;
         Some(if let Some(second) = iter.next() {
-            Self::Many([first, second].into_iter().chain(iter).collect())
+            Self([first, second].into_iter().chain(iter).collect())
         } else {
-            Self::One(first)
+            Self::one(first)
         })
     }
+
+    #[inline]
     fn as_slice(&self) -> &[ColorMatrixGpu] {
-        match self {
-            Self::One(m) => std::slice::from_ref(m),
-            Self::Many(ms) => ms,
-        }
+        &self.0
     }
     // Low 20 bits hold the one-based index. Upper bits count additional matrices.
     fn upload(&self, cms: &mut Vec<ColorMatrixGpu>) -> u32 {
@@ -11410,7 +11520,7 @@ fn create_color_filter_bg(
                     buffer: cm_buf,
                     offset: 0,
                     size: wgpu::BufferSize::new(
-                        std::mem::size_of::<ColorFilterUniformRaw>() as u64,
+                        std::mem::size_of::<ColorFilterPairUniformRaw>() as u64,
                     ),
                 }),
             },
@@ -13374,7 +13484,7 @@ mod tests {
         let mut blood_group = PlaneGroupItem {
             alpha: 1.0,
             blend: 0,
-            composed_cm: Some(ColorRun::One(blood_cm)),
+            composed_cm: Some(ColorRun::one(blood_cm)),
             transform: None,
             pivot: [16.0, 16.0],
             origin_xy: [0.0, 0.0],
@@ -13451,7 +13561,7 @@ mod tests {
         let mut single_group = PlaneGroupItem {
             alpha: 0.5,
             blend: 2, // BLEND_ADD -> pipeline index 1
-            composed_cm: Some(ColorRun::One(blood_cm)),
+            composed_cm: Some(ColorRun::one(blood_cm)),
             transform: Some([0.0, -1.0, 10.0, 1.0, 0.0, -4.0]),
             pivot: [16.0, 16.0],
             origin_xy: [0.0, 0.0],
@@ -16124,7 +16234,9 @@ mod tests {
         let mut screen: Vec<crate::protocol::ScreenObjRow> = Vec::new();
         let mut next_id = 100u64;
 
-        // 13 simultaneously live planes (-46..-34): each has an atom so it is non-empty and gets a slot.
+        // 13 simultaneously live planes (-46..-34): each has an atom and (for non-mob aux planes)
+        // a plane-level color matrix so single-consumer plane inlining keeps all 13 materialized
+        // simultaneously, exercising Low-tier slot pressure (`scratch_base >= 13`) + `depth_cap >= 2`.
         for pid in -46..=-34 {
             let rt = format!("*TG_CORE_{pid}");
             screen.push(crate::protocol::ScreenObjRow {
@@ -16135,6 +16247,7 @@ mod tests {
                     f: Some(PLANE_MASTER),
                     p: Some(pid),
                     rt: Some(rt.clone()),
+                    c: (pid != MOB_PLANE).then(|| WireColor::Hex("#fefefe".into())),
                     ..Default::default()
                 }),
             });
@@ -16553,7 +16666,7 @@ mod tests {
         let mut s_group = PlaneGroupItem {
             alpha: 0.6,
             blend: 0,
-            composed_cm: Some(ColorRun::Many(vec![tint_red, tint_blue].into())),
+            composed_cm: Some(ColorRun::many(vec![tint_red, tint_blue].into())),
             transform: Some([1.0, 0.0, 5.0, 0.0, 1.0, -3.0]),
             pivot: [16.0, 16.0],
             origin_xy: [0.0, 0.0],
@@ -16602,7 +16715,7 @@ mod tests {
         let mut m_group = PlaneGroupItem {
             alpha: 1.0,
             blend: 0,
-            composed_cm: Some(ColorRun::One(tint_red)),
+            composed_cm: Some(ColorRun::one(tint_red)),
             transform: Some([0.0, -1.0, 4.0, 1.0, 0.0, -2.0]),
             pivot: [16.0, 16.0],
             origin_xy: [0.0, 0.0],
@@ -16655,7 +16768,7 @@ mod tests {
         let mut bullet = PlaneGroupItem {
             alpha: 0.5,
             blend: 0,
-            composed_cm: Some(ColorRun::One(tint_red)),
+            composed_cm: Some(ColorRun::one(tint_red)),
             transform: Some([0.0, -1.0, 10.0, 1.0, 0.0, -4.0]),
             pivot: [16.0, 16.0],
             origin_xy: [0.0, 0.0],
@@ -16707,7 +16820,7 @@ mod tests {
         let mut mob = PlaneGroupItem {
             alpha: 0.5,
             blend: 0,
-            composed_cm: Some(ColorRun::One(tint_red)),
+            composed_cm: Some(ColorRun::one(tint_red)),
             transform: Some([0.0, -1.0, 0.0, 1.0, 0.0, 0.0]),
             pivot: [16.0, 16.0],
             origin_xy: [0.0, 0.0],
@@ -18060,7 +18173,12 @@ mod tests {
             color: Some(WireColor::Hex("#ff6600".into())),
             ..Default::default()
         };
+        // 4 consecutive color filters fuse into 2 `ColorFilterPairUniformRaw` slots per sprite
+        // (600 * 2 = 1,200 > INITIAL_PLANE_COLOR_SLOTS = 1,024), verifying both 2-stage fusion
+        // and mid-frame `plane_color_buf` growth + split-submit pixel parity.
         let heavy_filters = vec![
+            tint_a.clone(),
+            tint_b.clone(),
             tint_a,
             tint_b,
             outline_filter.clone(),
@@ -18593,9 +18711,9 @@ mod tests {
         };
         let (device, queue) = (&gpu.device, &gpu.queue);
 
-        // 2. Zero-draw empty groups with unresolved alpha masks still open
-        //    `dmrun_ss13_empty_group_clear` render passes; pass-based counting MUST track and
-        //    chunk them so Metal cannot deadlock even when `draw_calls == 0`.
+        // 2. Zero-draw empty groups with a generative filter (`layer`) gated by an unresolved
+        //    alpha mask open `dmrun_ss13_empty_group_clear` render passes without emitting draw
+        //    calls; pass-based counting MUST track and chunk them so Metal cannot deadlock.
         let empty_group_atoms: Vec<AtomRow> = (0..20u64)
             .map(|idx| AtomRow {
                 id: 500 + idx,
@@ -18607,11 +18725,18 @@ mod tests {
                     i: Some("unstreamed_missing.dmi".into()),
                     p: Some(0),
                     l: Some(2.0),
-                    filters: Some(vec![AppearanceFilter {
-                        filter_type: Some("alpha".into()),
-                        render_source: Some("*unresolved_mask".into()),
-                        ..Default::default()
-                    }]),
+                    filters: Some(vec![
+                        AppearanceFilter {
+                            filter_type: Some("alpha".into()),
+                            render_source: Some("*unresolved_mask".into()),
+                            ..Default::default()
+                        },
+                        AppearanceFilter {
+                            filter_type: Some("layer".into()),
+                            icon: Some("unstreamed_missing.dmi".into()),
+                            ..Default::default()
+                        },
+                    ]),
                     ..Default::default()
                 }),
                 glide: None,
@@ -18762,7 +18887,12 @@ mod tests {
             color: Some(WireColor::Hex("#ff00ff".into())),
             ..Default::default()
         };
+        // 4 consecutive color filters fuse into 2 `ColorFilterPairUniformRaw` slots per sprite
+        // (600 * 2 = 1,200 > INITIAL_PLANE_COLOR_SLOTS = 1,024), exercising mid-frame
+        // `plane_color_buf` growth while testing both 2-stage fusion and buffer reallocation.
         let heavy_filters = vec![
+            identity_color_filter.clone(),
+            identity_color_filter.clone(),
             identity_color_filter.clone(),
             identity_color_filter,
             outline_filter.clone(),

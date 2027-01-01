@@ -385,11 +385,12 @@ fn fs_composite(in: QuadOut) -> @location(0) vec4<f32> {
 @fragment
 fn fs_plane_color(in: QuadOut) -> @location(0) vec4<f32> {
     let raw = textureSample(cm_src_tex, cm_samp, in.uv);
-    let c = select(unpremul(raw),raw,cm_u.params.y > 0.5);
+    let c = select(unpremul(raw), raw, cm_u.params.y > 0.5);
     let mat = mat4x4<f32>(cm_u.cm0, cm_u.cm1, cm_u.cm2, cm_u.cm3);
     let mapped = clamp(mat * c + cm_u.cm_offset, vec4<f32>(0.0), vec4<f32>(1.0));
-    if (cm_u.params.z > 0.5) {return mapped;}
-    return vec4<f32>(mapped.rgb * mapped.a, mapped.a);
+    if (cm_u.params.z > 0.5) { return mapped; }
+    let alpha_scale = clamp(1.0 - cm_u.params.w, 0.0, 1.0);
+    return vec4<f32>(mapped.rgb * mapped.a, mapped.a) * alpha_scale;
 }
 
 struct ColorFilterUniform {
@@ -401,7 +402,12 @@ struct ColorFilterUniform {
     params: vec4<f32>,
 }
 
-@group(0) @binding(2) var<uniform> cf_u: ColorFilterUniform;
+struct ColorFilterPairUniform {
+    first: ColorFilterUniform,
+    second: ColorFilterUniform,
+}
+
+@group(0) @binding(2) var<uniform> cf_u: ColorFilterPairUniform;
 
 fn hue_to_rgb(h_norm: f32) -> vec3<f32> {
     let h = (h_norm - floor(h_norm)) * 6.0;
@@ -479,24 +485,33 @@ fn color_space_to_rgb(hsv: vec3<f32>, sp: i32) -> vec3<f32> {
     return (hue - vec3<f32>(py)) * c + vec3<f32>(v);
 }
 
+fn eval_color_filter_stage(c: vec4<f32>, u: ColorFilterUniform) -> vec4<f32> {
+    let mat = mat4x4<f32>(u.cm0, u.cm1, u.cm2, u.cm3);
+    let sp = i32(u.params.x + 0.5);
+    if (sp <= 0) {
+        return clamp(mat * c + u.cm_offset, vec4<f32>(0.0), vec4<f32>(1.0));
+    }
+    let cv = vec4<f32>(rgb_to_color_space(c.rgb, sp), c.a);
+    let res = mat * cv + u.cm_offset;
+    return vec4<f32>(
+        clamp(color_space_to_rgb(res.rgb, sp), vec3<f32>(0.0), vec3<f32>(1.0)),
+        clamp(res.a, 0.0, 1.0),
+    );
+}
+
 @fragment
 fn fs_color_filter(in: QuadOut) -> @location(0) vec4<f32> {
     let raw = textureSample(cm_src_tex, cm_samp, in.uv);
-    let c = select(unpremul(raw),raw,cf_u.params.y > 0.5);
-    let mat = mat4x4<f32>(cf_u.cm0, cf_u.cm1, cf_u.cm2, cf_u.cm3);
-    let sp = i32(cf_u.params.x + 0.5);
-    var mapped: vec4<f32>;
-    if (sp <= 0) {
-        mapped = clamp(mat * c + cf_u.cm_offset, vec4<f32>(0.0), vec4<f32>(1.0));
-    } else {
-        let cv = vec4<f32>(rgb_to_color_space(c.rgb, sp), c.a);
-        let res = mat * cv + cf_u.cm_offset;
-        mapped = vec4<f32>(
-            clamp(color_space_to_rgb(res.rgb, sp), vec3<f32>(0.0), vec3<f32>(1.0)),
-            clamp(res.a, 0.0, 1.0),
-        );
+    let c = select(unpremul(raw), raw, cf_u.first.params.y > 0.5);
+    var mapped = eval_color_filter_stage(c, cf_u.first);
+    var straight_out = cf_u.first.params.z > 0.5;
+    if (cf_u.second.params.w > 0.5) {
+        // Match the intermediate RGBA8 quantization between two separate filter passes.
+        let mid = floor(mapped * 255.0 + 0.5) / 255.0;
+        mapped = eval_color_filter_stage(mid, cf_u.second);
+        straight_out = cf_u.second.params.z > 0.5;
     }
-    if (cf_u.params.z > 0.5) { return mapped; }
+    if (straight_out) { return mapped; }
     return vec4<f32>(mapped.rgb * mapped.a, mapped.a);
 }
 
