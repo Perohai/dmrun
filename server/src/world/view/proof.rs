@@ -558,7 +558,6 @@ impl<T> ObjTable<T> {
         self.free.push(slot as u32);
     }
 
-    #[cfg(test)]
     pub(in crate::world) fn len(&self) -> usize {
         self.entries.len().saturating_sub(1) - self.free.len()
     }
