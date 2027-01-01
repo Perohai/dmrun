@@ -149,3 +149,61 @@ test('WebGPU sprite record is 80 bytes including homogeneous corners, UV and sep
   assert.equal(count * 4, 80);
   assert.deepEqual([...bytes.slice(12)], [0,0,1,1,1,29,5,8]);
 });
+
+test('tooltip hides stay closed when a stale async updateCallback winset arrives late', t => {
+  const dom = new JSDOM(readFileSync(new URL('../index.html', import.meta.url), 'utf8'), { virtualConsole: new VirtualConsole(), url: 'https://example.test/' });
+  const saved = {
+    document: globalThis.document,
+    window: globalThis.window,
+    AbortController: globalThis.AbortController,
+    innerWidth: globalThis.innerWidth,
+    innerHeight: globalThis.innerHeight,
+    location: globalThis.location,
+  };
+  globalThis.document = dom.window.document;
+  globalThis.window = dom.window;
+  globalThis.AbortController = dom.window.AbortController;
+  globalThis.innerWidth = 1280;
+  globalThis.innerHeight = 720;
+  globalThis.location = dom.window.location;
+  t.after(() => {
+    for (const [k, v] of Object.entries(saved)) globalThis[k] = v;
+    dom.window.close();
+  });
+  const host = new WebGameHostAdapter(dom.window.document, () => {});
+  class TestShell extends InGameShellController {
+    send() {}
+    runCommand() {}
+    focusMap() {}
+    setSidebarWidth() {}
+    setSidebarCollapsed() {}
+    releaseFrameWalk() {}
+    refreshInputMode() {}
+    focusPanelControl() {}
+    canSendLine() { return true; }
+    fontsReady = () => {};
+    appendChat = () => {};
+    connected = true;
+    fullscreen = false;
+    muted = false;
+    mode = 'ingame';
+  }
+  const controller = new TestShell(host);
+  controller.browse('window=tooltip;is-visible=false', '<html><body><div id="content"></div></body></html>');
+  const tipWin = controller.findWindow('tooltip');
+  assert.ok(tipWin);
+
+  // 1. Server sends tooltip.update, then immediately hides tooltip before winget callback finishes.
+  controller.output('tooltip:tooltip.update', 'title=Box');
+  controller.winset('tooltip', { 'is-visible': 'false' }, false);
+  assert.equal(controller.shown(tipWin), false);
+
+  // 2. Late in-flight tooltip.updateCallback tries to show tooltip -> MUST stay hidden!
+  controller.windowCall(tipWin, 'byond://winset?id=tooltip;size=120x40;pos=10,10;is-visible=true');
+  assert.equal(controller.shown(tipWin), false);
+
+  // 3. A subsequent server tooltip.update re-enables showing.
+  controller.output('tooltip:tooltip.update', 'title=NewBox');
+  controller.windowCall(tipWin, 'byond://winset?id=tooltip;size=120x40;pos=10,10;is-visible=true');
+  assert.equal(controller.shown(tipWin), true);
+});

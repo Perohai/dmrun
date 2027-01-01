@@ -1275,12 +1275,84 @@ impl Vm {
             // (MouseExited), or over the same one (MouseMove).
             Some(kind @ ("mouse_entered" | "mouse_exited" | "mouse_move")) => {
                 let id = ObjId(msg["id"].as_u64().unwrap_or(0) as u32);
-                let Some((object, location)) = self.mouse_target(client, mob, id) else { return false };
+                let params = Self::mouse_params(msg);
+                let control = Self::mouse_control(msg);
+                let (object, location) = match kind {
+                    "mouse_entered" => {
+                        let Some((object, location)) = self.mouse_target(client, mob, id) else {
+                            return false;
+                        };
+                        let resolved_obj = object.as_ref();
+                        let resolved_loc = location.as_ref();
+                        let prev = self.clients.get_mut(&client).and_then(|c| {
+                            let prev = c.ws_hover;
+                            c.ws_hover = resolved_obj.map(|obj_id| crate::interp::WsHover {
+                                raw_id: id,
+                                object: obj_id,
+                                location: resolved_loc,
+                            });
+                            prev
+                        });
+                        if let Some(prev) = prev {
+                            if Some(prev.object) != resolved_obj && self.obj(prev.object).is_some() {
+                                let prev_loc = prev
+                                    .location
+                                    .filter(|&lid| self.obj(lid).is_some())
+                                    .map_or(Value::Null, Value::Ref);
+                                let exit_args = vec![
+                                    (None, Value::Ref(prev.object)),
+                                    (None, prev_loc),
+                                    (None, control.clone()),
+                                    (None, Value::str(&params)),
+                                ];
+                                let exit_usr = usr.clone();
+                                self.top_level(move |vm| {
+                                    vm.call_proc(Value::Ref(client), "MouseExited", exit_args, exit_usr)
+                                });
+                            }
+                        }
+                        (object, location)
+                    }
+                    "mouse_exited" => {
+                        if let Some((object, location)) = self.mouse_target(client, mob, id) {
+                            let resolved_obj = object.as_ref();
+                            if let Some(c) = self.clients.get_mut(&client) {
+                                if c.ws_hover.is_some_and(|h| {
+                                    h.raw_id == id || h.object == id || resolved_obj == Some(h.object)
+                                }) {
+                                    c.ws_hover = None;
+                                }
+                            }
+                            (object, location)
+                        } else {
+                            let prev = self.clients.get_mut(&client).and_then(|c| {
+                                if c.ws_hover.is_some_and(|h| h.raw_id == id || h.object == id) {
+                                    c.ws_hover.take()
+                                } else {
+                                    None
+                                }
+                            });
+                            let Some(prev) = prev else { return false };
+                            if self.obj(prev.object).is_none() {
+                                return false;
+                            }
+                            let loc = prev
+                                .location
+                                .filter(|&lid| self.obj(lid).is_some())
+                                .map_or(Value::Null, Value::Ref);
+                            (Value::Ref(prev.object), loc)
+                        }
+                    }
+                    _ => {
+                        let Some(pair) = self.mouse_target(client, mob, id) else {
+                            return false;
+                        };
+                        pair
+                    }
+                };
                 // Web/Native-shell emits synthetic mouse_entered/mouse_exited when sprites pass
                 // under a stationary cursor; do not let those reset AFK timers.
                 counts_as_action = kind == "mouse_move";
-                let params = Self::mouse_params(msg);
-                let control = Self::mouse_control(msg);
                 let name = match kind {
                     "mouse_entered" => "MouseEntered",
                     "mouse_exited" => "MouseExited",
@@ -4704,6 +4776,104 @@ world/var/pre_wg = "unset"
             resolved_turf.map(|(id, ..)| id),
             Some(Some(turf_z2)),
             "remote-Z camera/AI turf click must resolve on eye/window Z=2, not mob Z=1"
+        );
+    }
+
+    #[test]
+    fn ws_mouse_exited_fires_after_hud_item_removed_and_mob_switched() {
+        // Reproduces stuck hover tooltips when a player hovers an inventory/storage item on
+        // `client.screen`, then dies & ghosts (switching `client.mob` and clearing the old
+        // inventory HUD while the hovered item remains alive inside the corpse's backpack).
+        let src = r#"
+/client/var/log = ""
+/obj/ammo_box
+    name = "Ammo Box"
+    screen_loc = "CENTER,SOUTH"
+    MouseEntered()
+        usr.client.log += "enter:[usr.name]:[name];"
+    MouseExited()
+        usr.client.log += "exit:[usr.name]:[name];"
+
+/obj/secret_box
+    name = "Secret Box"
+    MouseExited()
+        usr.client.log += "spoofed;"
+
+/mob/human
+    name = "Human"
+
+/mob/ghost
+    name = "Ghost"
+
+/world
+    maxx = 5
+    maxy = 5
+    maxz = 1
+    mob = /mob/human
+"#;
+        let mut vm = test_vm(src);
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let client = vm.connect(
+            &Login {
+                key: "Alice".into(),
+                locale: "en".into(),
+                token: String::new(),
+                cid: String::new(),
+                address: "127.0.0.1".into(),
+                view_delta: false,
+            },
+            crate::net::WsOut::from_channel(tx),
+        );
+        let human = vm.client_mob(client).unwrap();
+        let box_ty = vm.find_type("/obj/ammo_box").unwrap();
+        let ammo_box = vm.instantiate(box_ty).unwrap();
+        // Ammo box sits inside the human's inventory (not on a turf) and is shown on client.screen.
+        vm.relocate(ammo_box, Some(human));
+        if let Ok(Value::List(screen)) = vm.get_var(&Value::Ref(client), "screen") {
+            screen.borrow_mut().items.push(Value::Ref(ammo_box));
+        }
+
+        let secret_ty = vm.find_type("/obj/secret_box").unwrap();
+        let secret_box = vm.instantiate(secret_ty).unwrap();
+        vm.relocate(secret_box, Some(human));
+
+        // 1. Hover ammo_box while alive.
+        vm.handle_input(
+            client,
+            &json!({"t": "mouse_entered", "id": ammo_box.0, "ix": 16, "iy": 16}).to_string(),
+        );
+        // 2. Player dies & becomes a ghost: HUD clears and client.mob switches to /mob/ghost,
+        //    while ammo_box stays alive inside the corpse (not in client.screen, not on a turf).
+        if let Ok(Value::List(screen)) = vm.get_var(&Value::Ref(client), "screen") {
+            screen.borrow_mut().items.clear();
+        }
+        let ghost_ty = vm.find_type("/mob/ghost").unwrap();
+        let ghost = vm.instantiate(ghost_ty).unwrap();
+        let start_turf = *vm.grid.get(&(2, 2, 1)).unwrap();
+        vm.relocate(ghost, Some(start_turf));
+        vm.set_var(&Value::Ref(client), "mob", Value::Ref(ghost)).unwrap();
+
+        // 3. Client sends mouse_exited for the vanished HUD item -> MUST still fire MouseExited!
+        vm.handle_input(
+            client,
+            &json!({"t": "mouse_exited", "id": ammo_box.0, "ix": 16, "iy": 16}).to_string(),
+        );
+        // 4. Spoofed mouse_exited for an unhovered hidden object MUST still be rejected.
+        vm.handle_input(
+            client,
+            &json!({"t": "mouse_exited", "id": secret_box.0, "ix": 16, "iy": 16}).to_string(),
+        );
+        // 5. Duplicate mouse_exited after hover state was cleared MUST be rejected.
+        vm.handle_input(
+            client,
+            &json!({"t": "mouse_exited", "id": ammo_box.0, "ix": 16, "iy": 16}).to_string(),
+        );
+
+        let log = vm.get_var(&Value::Ref(client), "log").unwrap();
+        assert_eq!(
+            vm.flat(&log).as_ref(),
+            "enter:Alice:Ammo Box;exit:Ghost:Ammo Box;",
+            "MouseExited must still fire after hovered HUD item leaves client.screen on death/ghostize"
         );
     }
 

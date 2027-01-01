@@ -357,6 +357,9 @@ export abstract class InGameShellController {
   protected skinFontsReady: Promise<unknown> = Promise.resolve();
   protected tooltipFontDefaults = '';
   protected tooltipFontFamily = '';
+  /** Guards against an async `tooltip.update` -> `winget` -> `winset(is-visible=true)` callback
+   * resurrecting the tooltip window after the server already hid it via `winshow(..., FALSE)`. */
+  protected tooltipShowAllowed = true;
   protected cacheScope = '';
   protected inputCommand = '';
   verbs: string[] = [];
@@ -1794,6 +1797,7 @@ export abstract class InGameShellController {
     const w = this.findWindow(control);
     if (func) {
       if (!w) return;
+      if (w.id === 'tooltip') this.tooltipShowAllowed = true;
       const item: FrameOutput = { func, text: content, ...(single && { single }) };
       if (this.canPopOut(w)) {
         (w.replayBuffer ??= new WindowOutputReplayBuffer()).record(item);
@@ -2567,7 +2571,11 @@ export abstract class InGameShellController {
     if (id !== leaf && !this.browserControlAliases.has(control) && !this.windows.has(id)) {
       this.controlOverrides.set(leaf, { ...this.controlOverrides.get(leaf), ...p });
     }
-    if (p['is-visible'] !== undefined) this.controlVisible.set(id, skinFlag(p['is-visible'], true));
+    if (p['is-visible'] !== undefined) {
+      const visible = skinFlag(p['is-visible'], true);
+      this.controlVisible.set(id, visible);
+      if (!syncToHost && id === 'tooltip') this.tooltipShowAllowed = visible;
+    }
     if (isSkinActionPropertyUpdate(p)) this.renderSkinActionButtons();
     if (p.left !== undefined || p.right !== undefined) {
       this.syncOverlayPanes();
@@ -2976,6 +2984,11 @@ export abstract class InGameShellController {
           }
           if (!Object.keys(props).length) return;
         }
+      }
+      if (from.id === 'tooltip' && this.findWindow(id) === from && props['is-visible'] !== undefined &&
+          skinFlag(props['is-visible'], true) && !this.tooltipShowAllowed) {
+        delete props['is-visible'];
+        if (!Object.keys(props).length) return;
       }
       if (state && from.selfManaged && this.findWindow(id) === from && typeof geometrySequence === 'number' &&
           Number.isSafeInteger(geometrySequence) && (props.pos || props.size)) {

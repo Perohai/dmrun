@@ -2050,6 +2050,19 @@ pub(crate) fn current_light_rev() -> u64 {
 pub(crate) fn bump_light_rev() {
     LIGHT_REV.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
+/// Last validated hover target reported by a WebSocket / DMRun client via `mouse_entered`.
+///
+/// Retained so a subsequent `mouse_exited` still dispatches `MouseExited` even after the
+/// previously hovered object leaves `client.screen` or view (e.g. closing storage, dropping
+/// an item, dying/ghosting, or switching mobs), while still blocking spoofed `mouse_exited`
+/// packets targeting arbitrary never-hovered objects.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct WsHover {
+    pub(crate) raw_id: ObjId,
+    pub(crate) object: ObjId,
+    pub(crate) location: Option<ObjId>,
+}
+
 pub struct ClientConn {
     pub(crate) extent_cache:std::cell::RefCell<Option<(String,(i32,i32))>>,
     pub(crate) last_input_seq:Option<u32>,
@@ -2085,6 +2098,8 @@ pub struct ClientConn {
     /// `screen` / `eye` are configured, bounded by `client_new_deadline`.
     pub(crate) client_new_pending: bool,
     pub(crate) client_new_deadline: f32,
+    /// Last validated hover target for WebSocket/DMRun clients (`mouse_entered` / `mouse_exited`).
+    pub(crate) ws_hover: Option<WsHover>,
     /// Present only for a native DreamSeeker session (`WsOut::is_native`).
     /// The browser JSON path never touches it.
     pub native: Option<crate::world::native_view::NativeView>,

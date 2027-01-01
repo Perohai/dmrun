@@ -6361,6 +6361,39 @@ impl DmrunApp {
             });
     }
 
+    fn app_contains_hover_id(app: &crate::protocol::App, target_id: u64) -> bool {
+        if app.vi == Some(target_id) {
+            return true;
+        }
+        if let Some(overlays) = app.o.as_ref() {
+            if overlays
+                .iter()
+                .any(|child| Self::app_contains_hover_id(child, target_id))
+            {
+                return true;
+            }
+        }
+        if let Some(underlays) = app.u.as_ref() {
+            if underlays
+                .iter()
+                .any(|child| Self::app_contains_hover_id(child, target_id))
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn view_contains_hover_id(view: &DecodedView, target_id: u64) -> bool {
+        view.screen
+            .iter()
+            .any(|s| s.id == target_id || Self::app_contains_hover_id(&s.app, target_id))
+            || view
+                .atoms
+                .iter()
+                .any(|a| a.id == target_id || Self::app_contains_hover_id(&a.app, target_id))
+    }
+
     fn drain_network_events(&mut self, now_ms: f64) {
         if self.retry_at.is_some_and(|t| Instant::now() >= t) {
             self.retry_at = None;
@@ -6505,6 +6538,30 @@ impl DmrunApp {
                         .is_some_and(|g| g.should_cancel_for_view(&view))
                     {
                         self.stage_pointer.drag_ghost = None;
+                    }
+                    if self.stage_pointer.hover_id != 0
+                        && self.stage_pointer.active_button.is_none()
+                        && !Self::view_contains_hover_id(&view, self.stage_pointer.hover_id)
+                    {
+                        let prev = self.stage_pointer.hover_id;
+                        self.stage_pointer.hover_id = 0;
+                        self.stage_pointer.last_move_sent = None;
+                        self.stage_pointer.pending_move = None;
+                        if let Some(ws) = self.ws.as_ref() {
+                            ws.send(ClientPacket::MouseExited {
+                                id: prev,
+                                ix: 16,
+                                iy: 16,
+                                vx: None,
+                                vy: None,
+                                button: "left",
+                                shift: false,
+                                ctrl: false,
+                                alt: false,
+                                sl: String::new(),
+                                control: None,
+                            });
+                        }
                     }
                     if let Some(wt) = view.wt {
                         self.server_wt = wt;
