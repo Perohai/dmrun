@@ -3800,6 +3800,13 @@ test('game entry integrates the shell, iframe bridge and wire protocol', async t
     assert.equal(tooltip.frame.tabIndex, -1);
     assert.equal(game.shown(tooltip), true);
     assert.deepEqual(game.winget('mainwindow.tooltip', ['pos', 'size']), { pos: { x: 32, y: 32 }, size: { x: 160, y: 40 } });
+    // Tooltip box clips to the requested bounds while the inner iframe keeps at least
+    // 999x999 layout room so subsequent synchronous DOM measurements never ratchet narrow.
+    assert.equal(tooltip.box.style.width, '160px');
+    assert.equal(tooltip.box.style.height, '40px');
+    assert.equal(tooltip.box.style.overflow, 'hidden');
+    assert.equal(tooltip.frame.style.width, '999px');
+    assert.equal(tooltip.frame.style.height, '999px');
     assert.ok(Number(tooltip.box.style.zIndex) > 5);
     assert.equal(document.activeElement, active);
     get('btn-center-windows').onclick();

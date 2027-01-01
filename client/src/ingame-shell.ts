@@ -745,6 +745,13 @@ export abstract class InGameShellController {
       if (!w.overlay) continue;
       const [x, y, width, height] = controlBox(w.overlay, stageW, stageH, this.controlOverrides.get(w.id));
       Object.assign(w.box.style, floatingPosition(x, y), { width: `${width}px`, height: `${height}px` });
+      if (w.id === 'tooltip') {
+        if (w.box.style.overflow !== 'hidden') w.box.style.overflow = 'hidden';
+        const frameW = `${Math.max(width, w.overlay.size[0], 999)}px`;
+        const frameH = `${Math.max(height, w.overlay.size[1], 999)}px`;
+        if (w.frame.style.width !== frameW) w.frame.style.width = frameW;
+        if (w.frame.style.height !== frameH) w.frame.style.height = frameH;
+      }
       this.postBox(w);
       this.syncSubMaps(w);
       const covering = stageW > 0 && stageH > 0 && x <= 0 && y <= 0 && x + width >= stageW && y + height >= stageH;
@@ -1941,7 +1948,9 @@ export abstract class InGameShellController {
     const mapOnly = this.isMapOnlyWindow(w) && !w.docked && !w.overlay && !w.selfManaged;
     const canResize = mapOnly ? true : skinCanResize;
     const framelessSelfManaged = w.selfManaged && !titlebar;
-    w.chrome = framelessSelfManaged ? undefined : { width: box.offsetWidth - frame.offsetWidth, height: box.offsetHeight - frame.offsetHeight };
+    w.chrome = (framelessSelfManaged || id === 'tooltip')
+      ? undefined
+      : { width: box.offsetWidth - frame.offsetWidth, height: box.offsetHeight - frame.offsetHeight };
     const bounds = this.floating.getPreferredBounds(id) ??
       { x: box.offsetLeft, y: box.offsetTop, width: box.offsetWidth, height: box.offsetHeight };
     this.floating.register(id, bounds, {
@@ -1978,10 +1987,30 @@ export abstract class InGameShellController {
 
   protected applyWindowBounds(w: GameWindow, bounds: WindowBounds): void {
     Object.assign(w.box.style, floatingPosition(bounds.x, bounds.y));
-    const nextW = Math.max(0, bounds.width - (w.chrome?.width ?? 0)) + 'px';
-    const nextH = Math.max(0, bounds.height - (w.chrome?.height ?? 0)) + 'px';
-    if (w.frame.style.width !== nextW) w.frame.style.width = nextW;
-    if (w.frame.style.height !== nextH) w.frame.style.height = nextH;
+    const innerW = Math.max(0, bounds.width - (w.chrome?.width ?? 0));
+    const innerH = Math.max(0, bounds.height - (w.chrome?.height ?? 0));
+    if (w.id === 'tooltip') {
+      // BYOND tooltip scripts send `winset(tooltip, "size=999x999")` and immediately
+      // measure DOM outerWidth/outerHeight synchronously in the same turn. Because
+      // iframe postMessage winset is async, shrinking the iframe viewport to the
+      // previous tooltip's width traps subsequent tooltips in a narrow column ratchet.
+      // Clip the outer box to the requested bounds while keeping the iframe viewport
+      // at least 999x999 so synchronous DOM measurement always has full room.
+      const boxW = `${innerW}px`;
+      const boxH = `${innerH}px`;
+      if (w.box.style.width !== boxW) w.box.style.width = boxW;
+      if (w.box.style.height !== boxH) w.box.style.height = boxH;
+      if (w.box.style.overflow !== 'hidden') w.box.style.overflow = 'hidden';
+      const frameW = `${Math.max(innerW, 999)}px`;
+      const frameH = `${Math.max(innerH, 999)}px`;
+      if (w.frame.style.width !== frameW) w.frame.style.width = frameW;
+      if (w.frame.style.height !== frameH) w.frame.style.height = frameH;
+    } else {
+      const nextW = `${innerW}px`;
+      const nextH = `${innerH}px`;
+      if (w.frame.style.width !== nextW) w.frame.style.width = nextW;
+      if (w.frame.style.height !== nextH) w.frame.style.height = nextH;
+    }
     this.syncSubMaps(w);
     if (this.activeIframeDrag?.windowId === w.id) return;
     this.postBox(w);

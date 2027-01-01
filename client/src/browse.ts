@@ -2734,7 +2734,7 @@ export function floatingPosition(x: number, y: number): { left: string; top: str
 /** Where a window sits in the page, as its document sees "the screen". */
 export function windowBox(w: Win, bounds?: WindowBounds, preferred = bounds, top = 0) {
   const rect = bounds ? { left: bounds.x, top: bounds.y } : w.box.getBoundingClientRect();
-  const frame = bounds ?? w.frame.getBoundingClientRect();
+  const frame = bounds ?? (w.overlay ? w.box.getBoundingClientRect() : w.frame.getBoundingClientRect());
   const width = frame.width - (bounds ? w.chrome?.width ?? 0 : 0);
   const height = frame.height - (bounds ? w.chrome?.height ?? 0 : 0);
   return {

@@ -652,6 +652,21 @@ test('asset_cache_browser probe, passive Tooltip, tgui-window clone/winset/winge
   assert.ok(tip);
   assert.equal(tip.box.inert, true);
   assert.equal(tip.box.style.pointerEvents, 'none');
+  assert.equal(tip.box.style.width, '220px');
+  assert.equal(tip.box.style.height, '80px');
+  assert.equal(tip.box.style.overflow, 'hidden');
+  assert.equal(tip.frame.style.width, '999px');
+  assert.equal(tip.frame.style.height, '999px');
+  shell.handleHostMessage({ t: 'winset', control: 'tooltip', params: 'size=75x30' });
+  assert.equal(tip.box.style.width, '75px');
+  assert.equal(tip.box.style.height, '30px');
+  assert.equal(tip.frame.style.width, '999px');
+  assert.equal(tip.frame.style.height, '999px');
+  shell.handleHostMessage({ t: 'winset', control: 'tooltip', params: 'size=1100x400' });
+  assert.equal(tip.box.style.width, '1100px');
+  assert.equal(tip.box.style.height, '400px');
+  assert.equal(tip.frame.style.width, '1100px');
+  assert.equal(tip.frame.style.height, '999px');
   postFromFrame(tip.frame, { dmrunDocumentLoaded: 1 });
   assert.ok(frameMessages.get(tip.frame).some((m) => typeof m.dmrunTooltipFonts === 'string'));
 
