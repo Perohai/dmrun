@@ -91,6 +91,7 @@ fn rounds(mode: &str) {
             .filter(|l| l.contains("[standby] promoted") && l.contains("round="))
             .count()
             >= 2
+            && s.lines().filter(|l| l.contains("[replay] saved ")).count() >= 2
     });
     drop(server);
     let mut last = 0;
