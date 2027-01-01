@@ -350,17 +350,21 @@ pub(super) fn compile_or_reuse_plane_dag(
     }
 
     // 2b. Identify the active Z-level's `*Game rendering plate`, lighting plane, and emissive plane.
+    //     Compute `active_game_plate` when `want_world_fx || smooth_lighting` so multi-Z maps
+    //     deterministically select the active deck's lighting plane even when GI/Fog/Post are off,
+    //     while still running GI/Fog/Post passes strictly when `want_world_fx` is true.
     let want_world_fx = gi_enabled || has_fog || post_enabled;
-    let active_game_plate: Option<i32> = if want_world_fx && has_game_plate {
-        mp.relays.clear();
-        for (&pid, items) in plane_items {
-            collect_plate_relay_ops(pid, items, &mut mp.relays);
-        }
-        select_active_game_color_plate(&mp.target_to_plane, &mp.relays, &mp.plate_masters)
-            .filter(|pid| mp.live.contains(pid))
-    } else {
-        None
-    };
+    let active_game_plate: Option<i32> =
+        if (want_world_fx || smooth_lighting) && has_game_plate {
+            mp.relays.clear();
+            for (&pid, items) in plane_items {
+                collect_plate_relay_ops(pid, items, &mut mp.relays);
+            }
+            select_active_game_color_plate(&mp.target_to_plane, &mp.relays, &mp.plate_masters)
+                .filter(|pid| mp.live.contains(pid))
+        } else {
+            None
+        };
 
     let (lighting_plane_id, emissive_plane_id) =
         find_lighting_and_emissive_planes(active_game_plate, mp, masters, plane_items);
@@ -461,7 +465,7 @@ pub(super) fn compile_or_reuse_plane_dag(
     for (pos, &pid) in world_order.iter().chain(hud_order.iter()).enumerate() {
         if !mp.referenced_targets.contains(&pid)
             || prod_pos.get(&pid) != Some(&pos)
-            || active_game_plate == Some(pid)
+            || (want_world_fx && active_game_plate == Some(pid))
             || (smooth_lighting
                 && (lighting_plane_id == Some(pid) || specular_plane_id == Some(pid)))
         {
@@ -624,7 +628,7 @@ pub(super) fn compile_or_reuse_plane_dag(
                 || prod_pos.get(&src_pid) != Some(&pos)
                 || mp.identity_aliases.contains_key(&src_pid)
                 || alias_roots.contains(&src_pid)
-                || active_game_plate == Some(src_pid)
+                || (want_world_fx && active_game_plate == Some(src_pid))
                 || ((gi_enabled || post_enabled)
                     && (lighting_plane_id == Some(src_pid) || emissive_plane_id == Some(src_pid)))
                 || (smooth_lighting
@@ -2505,7 +2509,7 @@ impl WgpuCompositor {
                     &mut unused_fog,
                 );
             }
-        } else if active_game_plate.is_some() {
+        } else if (gi_enabled || has_fog || settings.post_enabled()) && active_game_plate.is_some() {
             // Active game plate path writes directly into `BgTexKey::Output`; prevent fallback
             // passes from running on top of HUD even if the plate had zero items this frame.
             world_fx_applied = true;
@@ -2551,6 +2555,7 @@ impl WgpuCompositor {
         rc_encode_ms: &mut f32,
         fog_active: &mut bool,
     ) {
+        let want_world_fx = gi_enabled || has_fog || settings.post_enabled();
         let reduce_plane_filters =
             settings.reduce_plane_filters || settings.preset == GraphicsPreset::Performance;
         let mut pending_composites = std::mem::take(&mut mp.pending_scene_composites);
@@ -2577,7 +2582,7 @@ impl WgpuCompositor {
             }
             let pid = plane_slice[idx];
             let is_simple = |p: i32| -> bool {
-                if active_game_plate == Some(p)
+                if (want_world_fx && active_game_plate == Some(p))
                     || mp.referenced_targets.contains(&p)
                     || (settings.smooth_lighting
                         && (lighting_plane_id == Some(p) || specular_plane_id == Some(p)))
@@ -2829,7 +2834,7 @@ impl WgpuCompositor {
                     continue;
                 }
 
-                let is_active_game_plate = active_game_plate == Some(pid);
+                let is_active_game_plate = want_world_fx && active_game_plate == Some(pid);
                 let ded_slot = mp.target_slot_map.get(&pid).copied();
                 let has_post = pm.as_ref().is_some_and(|m| {
                     plane_has_active_filters(&m.filters, reduce_plane_filters)
@@ -8211,5 +8216,172 @@ mod tests {
         assert_eq!(pair.second.cm_offset, b.cm_offset);
         assert_eq!(pair.second.params[0], b.params[0]);
         assert_eq!(pair.second.params[3], 1.0);
+    }
+
+    #[test]
+    fn multiz_smooth_lighting_without_world_fx_selects_active_deck_lighting_deterministically() {
+        let mk_master = |plane_id: i32, rt: Option<&str>, blend_mode: u8| {
+            Arc::new(PlaneMasterInfo {
+                plane_id,
+                transform: None,
+                alpha: 1.0,
+                blend_mode,
+                color: None,
+                render_target: rt.map(str::to_owned),
+                filters: Vec::new(),
+            })
+        };
+        let mk_relay = |src: &str, blend: u8| PlaneDrawItem::Relay {
+            source_target: src.to_string(),
+            blend,
+            alpha: 1.0,
+            composed_cm: None,
+            offset_xy: [0.0, 0.0],
+            pivot: [0.0, 0.0],
+            transform: None,
+            is_fullscreen: true,
+        };
+
+        // 3-deck multi-Z Tramstation-style DAG:
+        // - Deck 0 (lower floor): Master #0 relays upward (`*Master #0`), lighting #0 = 15.
+        // - Deck 1 (active floor): Master #1 draws to screen (rt = None, plane 100), lighting #1 = 115.
+        // - Deck 2 (upper unused floor): Master #2 draws to screen at higher plane (plane 200), lighting #2 = 215.
+        let mut masters = HashMap::new();
+        masters.insert(15, mk_master(15, Some("*lighting_plane #0"), 4));
+        masters.insert(-2, mk_master(-2, Some("*Game rendering plate #0: AUTOGENERATED RENDER TGT #0"), 0));
+        masters.insert(-1, mk_master(-1, Some("*Non-Game rendering plate #0: AUTOGENERATED RENDER TGT #0"), 0));
+        masters.insert(0, mk_master(0, Some("*Master #0"), 0));
+
+        masters.insert(115, mk_master(115, Some("*lighting_plane #1"), 4));
+        masters.insert(98, mk_master(98, Some("*Game rendering plate #1: AUTOGENERATED RENDER TGT #1"), 0));
+        masters.insert(99, mk_master(99, Some("*Non-Game rendering plate #1: AUTOGENERATED RENDER TGT #1"), 0));
+        masters.insert(100, mk_master(100, None, 0));
+
+        masters.insert(215, mk_master(215, Some("*lighting_plane #2"), 4));
+        masters.insert(198, mk_master(198, Some("*Game rendering plate #2: AUTOGENERATED RENDER TGT #2"), 0));
+        masters.insert(199, mk_master(199, Some("*Non-Game rendering plate #2: AUTOGENERATED RENDER TGT #2"), 0));
+        masters.insert(200, mk_master(200, None, 0));
+
+        let mut plane_items = HashMap::new();
+        plane_items.insert(15, vec![PlaneDrawItem::Sprites { blend_bucket: 0, range: 0..2 }]);
+        plane_items.insert(
+            -2,
+            vec![
+                PlaneDrawItem::Sprites { blend_bucket: 0, range: 2..4 },
+                mk_relay("*lighting_plane #0", 4),
+            ],
+        );
+        plane_items.insert(-1, vec![PlaneDrawItem::Sprites { blend_bucket: 0, range: 4..5 }]);
+        plane_items.insert(
+            0,
+            vec![
+                mk_relay("*Game rendering plate #0: AUTOGENERATED RENDER TGT #0", 0),
+                mk_relay("*Non-Game rendering plate #0: AUTOGENERATED RENDER TGT #0", 0),
+            ],
+        );
+
+        plane_items.insert(115, vec![PlaneDrawItem::Sprites { blend_bucket: 0, range: 5..7 }]);
+        plane_items.insert(
+            98,
+            vec![
+                mk_relay("*Master #0", 0),
+                PlaneDrawItem::Sprites { blend_bucket: 0, range: 7..9 },
+                mk_relay("*lighting_plane #1", 4),
+            ],
+        );
+        plane_items.insert(99, vec![PlaneDrawItem::Sprites { blend_bucket: 0, range: 9..10 }]);
+        plane_items.insert(
+            100,
+            vec![
+                mk_relay("*Game rendering plate #1: AUTOGENERATED RENDER TGT #1", 0),
+                mk_relay("*Non-Game rendering plate #1: AUTOGENERATED RENDER TGT #1", 0),
+            ],
+        );
+
+        plane_items.insert(215, vec![PlaneDrawItem::Sprites { blend_bucket: 0, range: 10..12 }]);
+        plane_items.insert(
+            198,
+            vec![
+                PlaneDrawItem::Sprites { blend_bucket: 0, range: 12..14 },
+                mk_relay("*lighting_plane #2", 4),
+            ],
+        );
+        plane_items.insert(199, vec![PlaneDrawItem::Sprites { blend_bucket: 0, range: 14..15 }]);
+        plane_items.insert(
+            200,
+            vec![
+                mk_relay("*Game rendering plate #2: AUTOGENERATED RENDER TGT #2", 0),
+                mk_relay("*Non-Game rendering plate #2: AUTOGENERATED RENDER TGT #2", 0),
+            ],
+        );
+
+        let plane_has_world: HashSet<i32> = plane_items.keys().copied().collect();
+        let plane_has_screen: HashSet<i32> = HashSet::new();
+
+        // Run repeatedly across fresh MultiPlaneScratch instances (fresh HashSet/HashMap seeds)
+        // with `smooth_lighting = true` and `want_world_fx = false` (gi=false, fog=false, post=false).
+        for run in 0..8u64 {
+            let mut mp = MultiPlaneScratch::default();
+            for (&pid, pm) in &masters {
+                if let Some(rt) = pm.render_target.as_deref() {
+                    mp.target_to_plane.insert(rt.to_string(), pid);
+                }
+                mp.plate_masters.insert(
+                    pid,
+                    crate::scene::PlateMasterInfo {
+                        alpha: pm.alpha,
+                        rt: pm.render_target.clone(),
+                        ..Default::default()
+                    },
+                );
+            }
+            let (plan, hit) = compile_or_reuse_plane_dag(
+                &mut mp,
+                &plane_items,
+                &plane_has_world,
+                &plane_has_screen,
+                &masters,
+                run + 1,
+                (912, 720),
+                GpuMemoryTier::High,
+                4,
+                true,  // has_game_plate
+                GraphicsPreset::High,
+                false, // reduce_plane_filters
+                true,  // smooth_lighting = true
+                false, // gi_enabled = false
+                false, // has_fog = false
+                false, // post_enabled = false
+            );
+            assert!(!hit);
+            assert_eq!(
+                plan.active_game_plate,
+                Some(98),
+                "run {run}: active deck must resolve to Deck 1's game plate (98)"
+            );
+            assert_eq!(
+                plan.lighting_plane_id,
+                Some(115),
+                "run {run}: smooth_lighting without world FX must deterministically pick Deck 1's lighting plane (115)"
+            );
+            assert!(
+                !plan.use_world_hud_split,
+                "want_world_fx = false must not activate world/HUD split"
+            );
+        }
+
+        // Also verify `find_lighting_and_emissive_planes(None, ...)` fallback is 100% deterministic
+        // (always picks the lowest sorted live lighting plane ID regardless of HashSet iteration order).
+        for _ in 0..8 {
+            let mut mp = MultiPlaneScratch::default();
+            mp.live.extend([215, 115, 15, 100]);
+            let (lp, _ep) =
+                find_lighting_and_emissive_planes(None, &mp, &masters, &plane_items);
+            assert_eq!(
+                lp,
+                Some(15),
+                "fallback lighting lookup must iterate sorted mp.live and pick lowest plane ID deterministically"
+            );
+        }
     }
 }

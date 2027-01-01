@@ -1325,6 +1325,7 @@ impl WgpuCompositor {
             unresolved_static_indices: Vec::new(),
             prepared_dmi_anim_indices: Vec::new(),
             prepared_used_layers: Vec::new(),
+            prepared_sliced_icons: Vec::new(),
             last_frame_used_layers_mask: 0,
             resolved_sheets: Vec::new(),
             next_sheet_serial: 1,

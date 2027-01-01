@@ -1649,6 +1649,8 @@ struct ResolvedSheet {
     sliced: bool,
     /// Precomputed flag indicating whether any `movement = 1` state (`"\0move\0*"`) exists in `meta`.
     has_movement_states: bool,
+    /// Last compositor `frame_id` when this sliced sheet was touched in `AssetManager` CPU RAM LRU.
+    last_ram_touch_frame: u64,
 }
 
 #[path = "planes.rs"]
@@ -1918,6 +1920,9 @@ pub struct WgpuCompositor {
     unresolved_static_indices: Vec<usize>,
     prepared_dmi_anim_indices: Vec<usize>,
     prepared_used_layers: Vec<u32>,
+    /// Deduplicated active `sliced = true` mega-DMI icon paths referenced by `prepared_static_ops`,
+    /// kept touched in `AssetManager` CPU RAM LRU so turning/equipping never drops sprites.
+    prepared_sliced_icons: Vec<Arc<str>>,
     last_frame_used_layers_mask: u64,
     resolved_sheets: Vec<ResolvedSheet>,
     next_sheet_serial: u64,
@@ -2122,6 +2127,7 @@ impl WgpuCompositor {
         self.unresolved_static_indices.clear();
         self.mp_scratch.sliced_cell_cache.clear();
         self.prepared_used_layers.clear();
+        self.prepared_sliced_icons.clear();
         self.last_frame_used_layers_mask = 0;
         self.filter_icon_textures.clear();
         self.filter_icon_map.clear();
@@ -2158,6 +2164,7 @@ impl WgpuCompositor {
         self.free_sheet_slots.clear();
         self.baked_cell_cache.clear();
         self.unresolved_static_indices.clear();
+        self.prepared_sliced_icons.clear();
         self.mp_scratch.sliced_cell_cache.clear();
         self.fog_tex = None;
         self.fog_polar_tex = None;
@@ -2836,6 +2843,7 @@ impl WgpuCompositor {
             self.resolved_sheets.clear();
             self.free_sheet_slots.clear();
             self.baked_cell_cache.clear();
+            self.prepared_sliced_icons.clear();
             self.mp_scratch.sliced_cell_cache.clear();
             self.prepared_static_dirty = true;
         } else if self.mp_scratch.sliced_cell_cache.len() > MAX_SLICED_CELL_CACHE {
@@ -2886,6 +2894,9 @@ impl WgpuCompositor {
         //    - Selective per-layer eviction when Mega-Atlas evicted specific layer(s).
         //    - Incremental O(unresolved) resolution when `assets_rev` bumped during streaming HTTP downloads!
         self.touch_active_atlas_layers();
+        if !self.prepared_static_dirty && !self.prepared_sliced_icons.is_empty() {
+            assets.touch_paths(self.prepared_sliced_icons.iter().map(Arc::as_ref));
+        }
         match assets.take_invalidation_delta(&mut self.last_assets_invalidation_gen) {
             crate::scene::AssetInvalidationDelta::None => {}
             crate::scene::AssetInvalidationDelta::Paths(paths) => {
@@ -3418,6 +3429,13 @@ impl WgpuCompositor {
                     // Only off-screen sheets from a previous room were evicted; zero live static
                     // ops were affected so no next-frame full rebuild is required!
                     self.last_atlas_evictions = self.mega_atlas.evictions();
+                }
+            } else if self.mega_atlas.peek_evicted_layers() != (false, 0) {
+                let (evicted_all, evicted_mask) = self.mega_atlas.take_evicted_layers();
+                let unresolved_before = self.unresolved_static_indices.len();
+                self.invalidate_evicted_atlas_layers(evicted_all, evicted_mask);
+                if evicted_all || self.unresolved_static_indices.len() > unresolved_before {
+                    self.prepared_static_dirty = true;
                 }
             }
         }
@@ -4346,6 +4364,7 @@ impl WgpuCompositor {
             self.resolved_sheets.clear();
             self.free_sheet_slots.clear();
             self.baked_cell_cache.clear();
+            self.prepared_sliced_icons.clear();
             self.mp_scratch.sliced_cell_cache.clear();
             self.displaced_sprite_cache.clear();
             self.fallback_particle_dot_uploaded = false;
@@ -4536,6 +4555,7 @@ impl WgpuCompositor {
             region_gen,
             sliced,
             has_movement_states,
+            last_ram_touch_frame: self.frame_id,
         };
         let idx = loop {
             if let Some(slot) = self.free_sheet_slots.pop() {
@@ -4638,6 +4658,10 @@ impl WgpuCompositor {
         let col = (slot % cols) as u32;
         let row = (slot / cols) as u32;
         if sliced {
+            if self.resolved_sheets[sheet_idx].last_ram_touch_frame != self.frame_id {
+                self.resolved_sheets[sheet_idx].last_ram_touch_frame = self.frame_id;
+                assets.touch_path(icon);
+            }
             if let Some(&(cached_reg, cached_gen)) =
                 self.mp_scratch.sliced_cell_cache.get(&(sheet_idx, slot))
             {
@@ -5983,6 +6007,27 @@ impl WgpuCompositor {
 
             finalized_cleanly = true;
             break;
+        }
+
+        // Keep active `sliced = true` mega-DMIs (hair/clothing/inhands/machines) warm in
+        // `AssetManager` CPU RAM LRU so turning or equipping never drops sprites for 1-5 frames.
+        self.prepared_sliced_icons.clear();
+        checked_sheets.clear();
+        checked_sheets.resize(self.resolved_sheets.len(), false);
+        for i in 0..ops_len {
+            let sidx = op_sheets[i];
+            if sidx == usize::MAX || sidx >= self.resolved_sheets.len() || checked_sheets[sidx] {
+                continue;
+            }
+            if self.resolved_sheets[sidx].sliced {
+                checked_sheets[sidx] = true;
+                self.resolved_sheets[sidx].last_ram_touch_frame = self.frame_id;
+                self.prepared_sliced_icons
+                    .push(Arc::clone(&self.cached_static_ops[i].icon));
+            }
+        }
+        if !self.prepared_sliced_icons.is_empty() {
+            assets.touch_paths(self.prepared_sliced_icons.iter().map(Arc::as_ref));
         }
 
         self.scratch_static_keys = static_keys;
@@ -12123,8 +12168,11 @@ fn find_lighting_and_emissive_planes(
     });
 
     if lighting_pid.is_none() {
-        // Fallback for non-tg or single-Z maps: find dedicated lighting master or BLEND_MULTIPLY light plane.
-        for &pid in &mp.live {
+        // Fallback for non-tg or single-Z maps: iterate live planes in deterministic ascending
+        // order so multi-Z scenes never pick a random deck's lighting plane via HashSet iteration.
+        let mut live_sorted: Vec<i32> = mp.live.iter().copied().collect();
+        live_sorted.sort_unstable();
+        for &pid in &live_sorted {
             let Some(m) = masters.get(&pid) else {
                 continue;
             };
@@ -12148,27 +12196,27 @@ fn find_lighting_and_emissive_planes(
                 break;
             }
         }
-    }
-    if lighting_pid.is_none() {
-        for &pid in &mp.live {
-            let Some(m) = masters.get(&pid) else {
-                continue;
-            };
-            if m.alpha > 0.0
-                && m.blend_mode == 4
-                && !m
-                    .render_target
-                    .as_deref()
-                    .is_some_and(|rt| rt.to_ascii_lowercase().contains("mask"))
-            {
-                lighting_pid = Some(pid);
-                break;
+        if lighting_pid.is_none() {
+            for &pid in &live_sorted {
+                let Some(m) = masters.get(&pid) else {
+                    continue;
+                };
+                if m.alpha > 0.0
+                    && m.blend_mode == 4
+                    && !m
+                        .render_target
+                        .as_deref()
+                        .is_some_and(|rt| rt.to_ascii_lowercase().contains("mask"))
+                {
+                    lighting_pid = Some(pid);
+                    break;
+                }
             }
         }
     }
 
     // Prefer the exact emissive plane referenced by the lighting plane's filters (tg's
-    // `RENDER_PLANE_EMISSIVE`), falling back to any live `*emissive*` render target.
+    // `RENDER_PLANE_EMISSIVE`), falling back deterministically to the lowest live `*emissive*` target.
     let mut emissive_pid = lighting_pid.and_then(|lpid| {
         masters.get(&lpid).and_then(|m| {
             m.filters.iter().find_map(|f| {
@@ -12194,8 +12242,7 @@ fn find_lighting_and_emissive_planes(
                 && mp.live.contains(&pid)
                 && Some(pid) != lighting_pid
             {
-                emissive_pid = Some(pid);
-                break;
+                emissive_pid = Some(emissive_pid.map_or(pid, |best| best.min(pid)));
             }
         }
     }
@@ -12212,6 +12259,7 @@ fn find_specular_plane(
     masters: &HashMap<i32, Arc<PlaneMasterInfo>>,
     lighting_plane_id: Option<i32>,
 ) -> Option<i32> {
+    let mut best: Option<i32> = None;
     for &pid in &mp.live {
         if Some(pid) == lighting_plane_id {
             continue;
@@ -12238,10 +12286,10 @@ fn find_specular_plane(
                 .iter()
                 .any(|f| f.filter_type.as_deref() == Some("alpha"));
         if has_specular_mask || is_named_specular {
-            return Some(pid);
+            best = Some(best.map_or(pid, |cur| cur.min(pid)));
         }
     }
-    None
+    best
 }
 
 /// Pure world-space Radiance Cascades glide-reprojection check (30 Hz / `33.3 ms` cadence).
@@ -13823,6 +13871,7 @@ mod tests {
             region_gen: 0,
             sliced: true,
             has_movement_states: false,
+            last_ram_touch_frame: 0,
         };
         let mut icon_to_sheet = HashMap::new();
         icon_to_sheet.insert("icons/effects/96x96.dmi".to_string(), 0usize);
@@ -13927,6 +13976,7 @@ mod tests {
             region_gen: 1,
             sliced: false,
             has_movement_states: true,
+            last_ram_touch_frame: 0,
         });
         let mover = AtomRow {
             id: 77,
@@ -14023,6 +14073,7 @@ mod tests {
             region_gen: 1,
             sliced: false,
             has_movement_states: false,
+            last_ram_touch_frame: 0,
         });
         let finite_anim = PreparedDmiAnim {
             sheet_w: 96.0,
@@ -14121,6 +14172,7 @@ mod tests {
             self.mp_scratch.prepared_static_units.clear();
             self.mp_scratch.prepared_static_unit_order.clear();
             self.prepared_used_layers.clear();
+            self.prepared_sliced_icons.clear();
             self.last_frame_used_layers_mask = 0;
             self.prepared_static_dirty = true;
             self.last_atlas_evictions = self.mega_atlas.evictions();
@@ -15544,6 +15596,7 @@ mod tests {
             region_gen: 1,
             sliced: false,
             has_movement_states: false,
+            last_ram_touch_frame: 0,
         }];
         let prepared_ops = vec![PreparedStaticOp {
             plane: 0,
@@ -19817,6 +19870,7 @@ mod tests {
             region_gen: 1,
             sliced: false,
             has_movement_states: false,
+            last_ram_touch_frame: 0,
         }];
 
         let wt_a = anim_state.world_time_at(100.0, 10.5);
@@ -20377,6 +20431,7 @@ mod tests {
             region_gen: 1,
             sliced: false,
             has_movement_states: false,
+            last_ram_touch_frame: 0,
         }];
         let cam = CameraFollow::new(false);
         let hash_at = |wt: f64| {

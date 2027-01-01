@@ -90,6 +90,22 @@ pub fn next_atlas_layer_count(
 pub const ATLAS_GUTTER_PX: u32 = 1;
 /// Reserved key for the built-in placeholder tile stored inside layer 0.
 pub const FALLBACK_KEY: &str = "__dmrun_fallback_placeholder__";
+/// Maximum width/height for whole tiny sheets (`<= 64×64`, e.g. `icons/effects/lighting_object.dmi`)
+/// routed preferentially onto pinned layer 0 when `max_layers >= 4`.
+const PINNED_TINY_SHEET_MAX_DIM: u32 = 64;
+
+/// Whether a persistent atlas entry qualifies for pinned layer-0 residency when `max_layers >= 4`:
+/// includes the fallback placeholder and whole tiny `<= 64×64` sheets (such as `lighting_object.dmi`),
+/// excluding transient `#cell:` sliced subrects so mega-DMI churn cannot fill up pinned layer 0.
+#[inline]
+fn is_pinned_tiny_sheet(key: &str, w: u32, h: u32) -> bool {
+    key == FALLBACK_KEY
+        || (w <= PINNED_TINY_SHEET_MAX_DIM
+            && h <= PINNED_TINY_SHEET_MAX_DIM
+            && !key.contains("#cell:")
+            && !key.starts_with(EPHEMERAL_MAPTEXT_PREFIX)
+            && !key.starts_with(EPHEMERAL_DISPLACED_PREFIX))
+}
 
 /// Normalized location of a packed sprite sheet inside the `Texture2DArray` Mega-Atlas.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -531,8 +547,17 @@ impl ShelfAtlasAllocator {
         }
 
         // 1. Try placing into any active non-ephemeral page.
+        //    When `max_layers >= 4` and layer 0 is pinned, keep pinned layer 0 reserved for
+        //    whole tiny critical sheets (`<= 64×64`, e.g. `icons/effects/lighting_object.dmi`)
+        //    so large sheets and transient `#cell:` subrects never crowd them onto evictable layers.
+        let reserve_layer0_for_tiny =
+            self.max_layers >= 4 && self.pages.first().is_some_and(|p| p.pinned);
+        let is_tiny = is_pinned_tiny_sheet(key, w, h);
         for (layer_idx, page) in self.pages.iter_mut().enumerate() {
             if page.is_ephemeral() {
+                continue;
+            }
+            if layer_idx == 0 && reserve_layer0_for_tiny && !is_tiny {
                 continue;
             }
             if let Some((px, py)) = page.try_place(self.page_size, padded_w, padded_h) {
@@ -886,7 +911,7 @@ impl GpuMegaAtlas {
         self.allocator.layer_generation(layer)
     }
 
-    /// Drain the durable Mega-Atlas layers evicted since the last drain.
+    /// Drain Mega-Atlas layers evicted (durable or ephemeral page recycles) since the last drain.
     /// Returns `(evicted_all, layer_bitmask)` where bit `L` indicates layer `L` was evicted.
     #[inline]
     pub fn take_evicted_layers(&mut self) -> (bool, u64) {
@@ -897,7 +922,7 @@ impl GpuMegaAtlas {
         (all, mask)
     }
 
-    /// Inspect currently pending evicted durable layers without draining.
+    /// Inspect currently pending evicted layers (durable or ephemeral) without draining.
     #[inline]
     pub fn peek_evicted_layers(&self) -> (bool, u64) {
         (self.evicted_all_layers, self.evicted_layers_mask)
@@ -1075,10 +1100,13 @@ impl GpuMegaAtlas {
             };
 
         let evictions_before = self.allocator.evictions();
+        let eph_evictions_before = self.allocator.ephemeral_evictions();
         let Some(outcome) = self.allocator.allocate(key, eff_w, eff_h, frame_id) else {
             return self.fallback_region;
         };
-        if self.allocator.evictions() != evictions_before {
+        if self.allocator.evictions() != evictions_before
+            || self.allocator.ephemeral_evictions() != eph_evictions_before
+        {
             match outcome.evicted_layer {
                 Some(layer) if layer < 64 => {
                     self.evicted_layers_mask |= 1u64 << layer;
@@ -1611,6 +1639,128 @@ mod tests {
             alloc.ephemeral_entry_count(),
             1,
             "ephemeral_entry_count tracks maptext only so maptext pruning spares displaced pages"
+        );
+    }
+
+    #[test]
+    fn tiny_critical_sheets_stay_pinned_on_layer_zero_under_heavy_eviction() {
+        let mut alloc = ShelfAtlasAllocator::new(256, 6);
+        alloc.pin_layer(0, true);
+        let _ = alloc.allocate(FALLBACK_KEY, 2, 2, 0).expect("fallback");
+
+        // Upload large room sheets AND transient `#cell:` subrects first: none may crowd pinned layer 0.
+        for i in 0..8u64 {
+            let out = alloc
+                .allocate(&format!("icons/turf/room_{i}.dmi"), 200, 200, i + 1)
+                .expect("large room sheet");
+            assert_ne!(
+                out.region.layer, 0,
+                "large sheet must not occupy pinned layer 0 when max_layers >= 4"
+            );
+        }
+        let cell = alloc
+            .allocate("icons/mob/human_hair.dmi#cell:7", 32, 32, 10)
+            .expect("sliced cell");
+        assert_ne!(
+            cell.region.layer, 0,
+            "sliced #cell: subrect must not occupy pinned layer 0"
+        );
+
+        // Late-arriving tiny lighting sheet lands directly on pinned layer 0 and survives further eviction.
+        let light = alloc
+            .allocate("icons/effects/lighting_object.dmi", 32, 32, 11)
+            .expect("lighting sheet");
+        assert_eq!(
+            light.region.layer, 0,
+            "tiny <= 64x64 critical lighting sheet must land on pinned layer 0"
+        );
+        for i in 0..16u64 {
+            let _ = alloc
+                .allocate(&format!("icons/turf/churn_{i}.dmi"), 200, 200, 12 + i)
+                .expect("churn sheet");
+        }
+        assert!(alloc.evictions() >= 10);
+        assert_eq!(
+            alloc.peek("icons/effects/lighting_object.dmi"),
+            Some(light.region),
+            "pinned tiny lighting sheet must survive heavy LRU eviction untouched"
+        );
+    }
+
+    #[test]
+    fn gpu_mega_atlas_records_evicted_layers_mask_on_ephemeral_page_recycle() {
+        let Ok(gpu) = crate::render::GpuContext::initialize_headless() else {
+            return;
+        };
+        let bgl = gpu
+            .device
+            .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("test_atlas_bgl"),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                            view_dimension: wgpu::TextureViewDimension::D2Array,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                        count: None,
+                    },
+                ],
+            });
+        let nearest = gpu.device.create_sampler(&wgpu::SamplerDescriptor::default());
+        let linear = gpu.device.create_sampler(&wgpu::SamplerDescriptor::default());
+
+        let mut atlas =
+            GpuMegaAtlas::new_with_budget(&gpu.device, &gpu.queue, &bgl, &nearest, &linear, 256, 4, true);
+        let rgba_120 = vec![255u8; 120 * 120 * 4];
+        let mut eph_layers = std::collections::HashSet::new();
+        let mut recycled_layer = None;
+        for i in 0..16u64 {
+            let key = format!("{EPHEMERAL_MAPTEXT_PREFIX}recycle_{i}");
+            let eph_before = atlas.ephemeral_evictions();
+            let reg = atlas.ensure_uploaded(
+                &gpu.device,
+                &gpu.queue,
+                &bgl,
+                &nearest,
+                &linear,
+                &key,
+                120,
+                120,
+                &rgba_120,
+                i + 1,
+            );
+            eph_layers.insert(reg.layer);
+            if atlas.ephemeral_evictions() > eph_before {
+                recycled_layer = Some(reg.layer);
+                break;
+            }
+        }
+        let recycled_layer = recycled_layer.expect("must trigger an ephemeral maptext page recycle");
+        assert_eq!(
+            atlas.evictions(),
+            0,
+            "ephemeral page recycle must not increment durable evictions"
+        );
+        let (evicted_all, evicted_mask) = atlas.take_evicted_layers();
+        assert!(!evicted_all);
+        assert_ne!(
+            evicted_mask & (1u64 << recycled_layer),
+            0,
+            "evicted_layers_mask ({evicted_mask:#x}) must include recycled ephemeral layer {recycled_layer} (seen layers: {eph_layers:?})"
+        );
+        assert_eq!(
+            atlas.peek_evicted_layers(),
+            (false, 0),
+            "take_evicted_layers must drain pending evicted mask"
         );
     }
 }

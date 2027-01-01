@@ -49,6 +49,13 @@ const MAX_ASSET_DISK_CACHE_BYTES: u64 = 512 * 1024 * 1024;
 pub const DEFAULT_ASSET_RAM_BYTES: usize = 128 * 1024 * 1024;
 /// Tighter decoded-RGBA RAM budget for `GpuMemoryTier::Low` devices (`64 MiB`).
 pub const LOW_VRAM_ASSET_RAM_BYTES: usize = 64 * 1024 * 1024;
+/// Sheets at or below this decoded RGBA byte size (`64 KiB`, e.g. 1.5 KiB `lighting_object.dmi`
+/// or `<= 128×128` effect/lighting DMIs) stay protected from CPU RAM LRU eviction while larger
+/// sheets can satisfy the budget and total tiny-sheet bytes stay under `TINY_SHEET_EXEMPT_BUDGET_BYTES`.
+const TINY_SHEET_EXEMPT_MAX_BYTES: usize = 64 * 1024;
+/// Upper cap on total CPU RAM bytes protected for tiny sheets (`8 MiB`) so pathological scenes
+/// with thousands of tiny sheets cannot OOM.
+const TINY_SHEET_EXEMPT_BUDGET_BYTES: usize = 8 * 1024 * 1024;
 /// Default RAM budget for compact 1-bit alpha hit-test masks retained after RGBA eviction (`16 MiB`).
 pub const DEFAULT_HIT_MASK_RAM_BYTES: usize = 16 * 1024 * 1024;
 /// Tighter 1-bit hit-test mask RAM budget for `GpuMemoryTier::Low` devices (`8 MiB`).
@@ -950,6 +957,7 @@ struct AssetCacheInner {
     // entries under the writer lock, in the order established by the LRU.
     sheets: LruCache<String, (Arc<DecodedSpriteSheet>, SheetCacheMeta, AtomicBool)>,
     sheets_bytes: usize,
+    tiny_sheets_bytes: usize,
     max_ram_bytes: usize,
     hit_masks: LruCache<String, (Arc<SpriteHitMask>, AtomicBool)>,
     hit_masks_bytes: usize,
@@ -1017,6 +1025,7 @@ impl AssetCacheInner {
             removed.push(sheet);
         }
         self.sheets_bytes = 0;
+        self.tiny_sheets_bytes = 0;
         self.hit_masks.clear();
         self.hit_masks_bytes = 0;
         self.cache_epoch = self.cache_epoch.wrapping_add(1);
@@ -1069,10 +1078,19 @@ impl AssetCacheInner {
         }
     }
 
+    #[inline]
+    fn is_tiny_sheet(sheet: &DecodedSpriteSheet) -> bool {
+        sheet.rgba.len() <= TINY_SHEET_EXEMPT_MAX_BYTES
+    }
+
     fn pop_sheet(&mut self, key: &str) -> Option<Arc<DecodedSpriteSheet>> {
         self.pop_hit_mask(key);
         if let Some((removed, _, _)) = self.sheets.pop(key) {
-            self.sheets_bytes = self.sheets_bytes.saturating_sub(removed.rgba.len());
+            let len = removed.rgba.len();
+            self.sheets_bytes = self.sheets_bytes.saturating_sub(len);
+            if Self::is_tiny_sheet(&removed) {
+                self.tiny_sheets_bytes = self.tiny_sheets_bytes.saturating_sub(len);
+            }
             Some(removed)
         } else {
             None
@@ -1100,24 +1118,51 @@ impl AssetCacheInner {
         evicted: &mut Vec<Arc<DecodedSpriteSheet>>,
     ) {
         let added = sheet.rgba.len();
+        let added_tiny = Self::is_tiny_sheet(&sheet);
         if let Some(prev) = self.pop_sheet(&key) {
             evicted.push(prev);
         } else if self.sheets.len() == self.sheets.cap().get() {
-            if let Some(cold) = self.evict_cold_sheet() {
+            let protect_tiny = self.tiny_sheets_bytes
+                <= TINY_SHEET_EXEMPT_BUDGET_BYTES.min(self.max_ram_bytes)
+                && self.sheets_bytes > self.tiny_sheets_bytes;
+            let cold = if protect_tiny {
+                self.evict_cold_sheet(true)
+                    .or_else(|| self.evict_cold_sheet(false))
+            } else {
+                self.evict_cold_sheet(false)
+            };
+            if let Some(cold) = cold {
                 evicted.push(cold);
             }
         }
         self.sheets.put(key, (sheet, meta, AtomicBool::new(false)));
         self.sheets_bytes = self.sheets_bytes.saturating_add(added);
+        if added_tiny {
+            self.tiny_sheets_bytes = self.tiny_sheets_bytes.saturating_add(added);
+        }
         if enforce_byte_budget {
             self.evict_to_ram_budget(evicted);
         }
     }
 
-    fn evict_cold_sheet(&mut self) -> Option<Arc<DecodedSpriteSheet>> {
-        while let Some((key, (sheet, meta, mut touched))) = self.sheets.pop_lru() {
+    fn evict_cold_sheet(&mut self, protect_tiny: bool) -> Option<Arc<DecodedSpriteSheet>> {
+        let max_steps = self.sheets.len().saturating_mul(2);
+        for _ in 0..max_steps {
+            let Some((key, (sheet, meta, mut touched))) = self.sheets.pop_lru() else {
+                return None;
+            };
+            let is_tiny = Self::is_tiny_sheet(&sheet);
+            if protect_tiny && is_tiny {
+                *touched.get_mut() = false;
+                self.sheets.put(key, (sheet, meta, touched));
+                continue;
+            }
             if !*touched.get_mut() {
-                self.sheets_bytes = self.sheets_bytes.saturating_sub(sheet.rgba.len());
+                let len = sheet.rgba.len();
+                self.sheets_bytes = self.sheets_bytes.saturating_sub(len);
+                if is_tiny {
+                    self.tiny_sheets_bytes = self.tiny_sheets_bytes.saturating_sub(len);
+                }
                 return Some(sheet);
             }
             *touched.get_mut() = false;
@@ -1128,7 +1173,10 @@ impl AssetCacheInner {
 
     fn evict_to_ram_budget(&mut self, evicted: &mut Vec<Arc<DecodedSpriteSheet>>) {
         while self.sheets_bytes > self.max_ram_bytes && self.sheets.len() > 8 {
-            if let Some(cold) = self.evict_cold_sheet() {
+            let protect_tiny = self.tiny_sheets_bytes
+                <= TINY_SHEET_EXEMPT_BUDGET_BYTES.min(self.max_ram_bytes)
+                && self.sheets_bytes > self.tiny_sheets_bytes;
+            if let Some(cold) = self.evict_cold_sheet(protect_tiny) {
                 evicted.push(cold);
             } else {
                 break;
@@ -1344,6 +1392,7 @@ impl AssetManager {
                 attached_http_base: None,
                 sheets: LruCache::new(cap),
                 sheets_bytes: 0,
+                tiny_sheets_bytes: 0,
                 max_ram_bytes: DEFAULT_ASSET_RAM_BYTES,
                 hit_masks: LruCache::new(NonZeroUsize::new(2048).expect("non-zero hit mask cap")),
                 hit_masks_bytes: 0,
@@ -1951,6 +2000,33 @@ impl AssetManager {
 
     pub fn revision(&self) -> u64 {
         self.revision.load(Ordering::Relaxed)
+    }
+
+    /// Mark a resident CPU-RAM sprite sheet as recently used without cloning its `Arc` or
+    /// enqueuing any fetch if absent (zero allocation, read-lock only).
+    #[inline]
+    pub fn touch_path(&self, path: &str) {
+        if path.is_empty() {
+            return;
+        }
+        let guard = self.inner.read();
+        if let Some((_, _, touched)) = guard.sheets.peek(path) {
+            touched.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Mark a batch of resident CPU-RAM sprite sheets as recently used under a single read lock
+    /// without cloning or triggering fetches (zero allocation).
+    pub fn touch_paths<'a>(&self, paths: impl IntoIterator<Item = &'a str>) {
+        let guard = self.inner.read();
+        for path in paths {
+            if path.is_empty() {
+                continue;
+            }
+            if let Some((_, _, touched)) = guard.sheets.peek(path) {
+                touched.store(true, Ordering::Relaxed);
+            }
+        }
     }
 
     /// Look up a sprite sheet or compact 1-bit hit-test mask for pointer hit-testing.
@@ -3521,4 +3597,105 @@ fn evicted_sheet_retains_compact_hit_mask_until_invalidated() {
     // Explicit invalidation clears the retained hit mask cleanly.
     mgr.invalidate_paths(&[hud_path.to_string()]);
     assert!(mgr.inner.read().hit_masks.peek(hud_path).is_none());
+}
+
+#[test]
+fn tiny_sheets_survive_ram_budget_eviction_while_large_sheets_evict() {
+    let mgr = AssetManager::new(64);
+    let make_sheet = |path: &str, w: u32, h: u32| DecodedSpriteSheet {
+        path: path.into(),
+        width: w,
+        height: h,
+        rgba: vec![255u8; (w as usize) * (h as usize) * 4],
+        meta: DmiMetadata {
+            version: "4.0".into(),
+            width: w.min(32),
+            height: h.min(32),
+            states: Default::default(),
+            total_frames: 1,
+        },
+    };
+
+    // 1. Insert tiny critical lighting sheet (~1.5 KiB <= 64 KiB) FIRST so it sits at the LRU tail.
+    let light_path = "icons/effects/lighting_object.dmi";
+    mgr.insert_sheet(DecodedSpriteSheet {
+        path: light_path.into(),
+        width: 32,
+        height: 12,
+        rgba: vec![255u8; 32 * 12 * 4], // 1,536 bytes
+        meta: DmiMetadata {
+            version: "4.0".into(),
+            width: 32,
+            height: 12,
+            states: Default::default(),
+            total_frames: 1,
+        },
+    });
+    // Also insert a 128x128 (64 KiB exact boundary) tiny effect sheet.
+    let boundary_path = "icons/effects/boundary_64k.dmi";
+    mgr.insert_sheet(make_sheet(boundary_path, 128, 128));
+
+    // Insert a large active sliced mega-DMI that we will keep warm via `touch_path`.
+    let hair_path = "icons/mob/human_hair.dmi";
+    mgr.insert_sheet(make_sheet(hair_path, 512, 512)); // 1 MiB
+
+    // Insert 12 large 512x512 sheets (12 MiB total) to overflow a 4 MiB RAM budget.
+    for i in 0..12 {
+        mgr.insert_sheet(make_sheet(&format!("icons/large/room_{i}.dmi"), 512, 512));
+    }
+    mgr.touch_path(hair_path);
+    mgr.touch_paths(["icons/nonexistent_never_queued.dmi"]);
+    assert!(
+        !mgr.inner.read().in_flight.contains("icons/nonexistent_never_queued.dmi"),
+        "touch_paths must never enqueue fetches for absent paths"
+    );
+
+    // Enforce tight 4 MiB budget: old large room sheets must evict, while tiny sheets and the
+    // touched active sliced hair mega-DMI must remain resident in CPU RAM.
+    mgr.set_ram_budget_bytes(4 * 1024 * 1024);
+    {
+        let guard = mgr.inner.read();
+        assert!(
+            guard.sheets.peek(light_path).is_some(),
+            "1.5 KiB lighting_object.dmi must survive CPU RAM eviction"
+        );
+        assert!(
+            guard.sheets.peek(boundary_path).is_some(),
+            "<= 64 KiB boundary sheet must survive CPU RAM eviction"
+        );
+        assert!(
+            guard.sheets.peek(hair_path).is_some(),
+            "touched active sliced mega-DMI must survive eviction before cold large sheets"
+        );
+        assert!(
+            guard.sheets.peek("icons/large/room_0.dmi").is_none(),
+            "cold large sheet must evict under RAM pressure"
+        );
+    }
+
+    // 2. Bounded safety cap: when total tiny-sheet bytes exceed `min(8 MiB, max_ram_bytes)`,
+    //    tiny sheets MUST evict so pathological scenes cannot OOM.
+    let mgr_cap = AssetManager::new(256);
+    {
+        let mut cache = mgr_cap.inner.write();
+        cache.max_ram_bytes = 512 * 1024; // 512 KiB budget
+        let mut evicted = Vec::new();
+        for i in 0..20 {
+            let s = Arc::new(make_sheet(&format!("icons/tiny/t_{i}.dmi"), 128, 128)); // 64 KiB each
+            cache.put_sheet_deferred(
+                format!("icons/tiny/t_{i}.dmi"),
+                s,
+                SheetCacheMeta::default(),
+                true,
+                &mut evicted,
+            );
+        }
+        assert!(
+            cache.sheets_bytes <= 512 * 1024,
+            "tiny sheets must evict once exceeding the bounded tiny-sheet cap (got {} bytes)",
+            cache.sheets_bytes
+        );
+        assert_eq!(cache.tiny_sheets_bytes, cache.sheets_bytes);
+        assert!(!evicted.is_empty());
+    }
 }
