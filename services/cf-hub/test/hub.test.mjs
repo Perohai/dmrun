@@ -5320,10 +5320,11 @@ fill_live = function() { return "trailing js ignored"; };
     assert.deepEqual(dirFiltered.json.servers.map((s) => s.id), ["normal-srv"]);
   });
 
-  it("sanitizes dotted BYOND display keys in emitted Passport claims while preserving D1 verbatim (TEMP_COMPAT)", async () => {
+  it("emits verbatim dotted BYOND display keys in Passport claims and derives a clean default DMRun key on bind", async () => {
     const h = await createTestHarness({
       BYOND_AUTH_URL: "byond://auth.dmrun.org:8382",
       BYOND_VERIFIER_SECRET: "test-verifier-secret",
+      ALLOW_DEV_CODES: "1",
     });
     const complete = await h.req(
       "POST",
@@ -5346,10 +5347,29 @@ fill_live = function() { return "trailing js ignored"; };
     assert.equal(redeemed.status, 200);
     assert.equal(redeemed.json.claims.ckey, "ccia");
     assert.equal(redeemed.json.claims.byond_ckey, "ccia");
-    assert.equal(redeemed.json.claims.key, "CCIA");
-    assert.equal(redeemed.json.claims.byond_display_key, "CCIA");
-    // Verbatim BYOND key remains preserved in D1 user record.
+    assert.equal(redeemed.json.claims.key, "C.C.I.A");
+    assert.equal(redeemed.json.claims.byond_display_key, "C.C.I.A");
     assert.equal(redeemed.json.user.byond_display_key, "C.C.I.A");
+
+    // Binding a DMRun account with omitted key still derives a valid KEY_ALLOWED_RE default ("CCIA").
+    const codeReq = await h.req("POST", "/api/v1/auth/send-code", {
+      email: "ccia@example.com",
+      purpose: "bind",
+    });
+    assert.equal(codeReq.status, 200);
+    const bound = await h.req(
+      "POST",
+      "/api/v1/auth/byond/bind-dmrun",
+      {
+        email: "ccia@example.com",
+        code: codeReq.json.dev_code,
+      },
+      { Authorization: `Bearer ${redeemed.json.passport}` },
+    );
+    assert.equal(bound.status, 200);
+    assert.equal(bound.json.claims.ckey, "ccia");
+    assert.equal(bound.json.claims.key, "CCIA");
+    assert.equal(bound.json.claims.byond_display_key, "C.C.I.A");
   });
 });
 

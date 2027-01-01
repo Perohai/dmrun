@@ -300,13 +300,10 @@ export function buildAuthUser(row: UserRow): AuthUserSummary {
   };
 }
 
-// TEMP_COMPAT(byond-dot-key): Deployed DMRun game servers built before the
-// `dmrun-ops` `byond_display_key` '.'/' fix reject Passport `key` /
-// `byond_display_key` values containing characters outside `[\p{L}\p{N} _-]`
-// (e.g. `C.C.I.A`) with 401 `invalid_credentials`. Keep the verbatim BYOND key
-// intact in D1 and sanitize ONLY the emitted Passport claims until game servers
-// roll out the new binary, then remove this helper.
-function sanitizePassportKeyForLegacyServerCompat(raw: string, fallbackCkey: string): string {
+// Derives a valid default DMRun registered key (matching `KEY_ALLOWED_RE`) from
+// a BYOND display key that may contain punctuation such as `.` or `'` (e.g. `C.C.I.A`)
+// when a BYOND-only user binds a DMRun account without typing a custom display key.
+function defaultRegisteredKeyFromByond(raw: string, fallbackCkey: string): string {
   const trimmed = raw.trim();
   if (trimmed.length > 0 && Array.from(trimmed).length <= 24 && KEY_ALLOWED_RE.test(trimmed)) {
     return trimmed;
@@ -336,17 +333,10 @@ export async function issueUserPassport(
   const signingKey = await loadSigningKeyMaterial(env.HUB_SIGNING_KEY_PKCS8_B64, getKeyId(env));
   const ttlSecs = parsePositiveInt(env.PASSPORT_TTL_SECS, DEFAULT_PASSPORT_TTL_SECS);
   const iat = Math.floor(nowMs / 1000);
-  const compatKey = user.byond_verified
-    ? sanitizePassportKeyForLegacyServerCompat(user.key, user.ckey)
-    : user.key;
-  const compatByondDisplayKey =
-    user.byond_display_key && user.byond_ckey
-      ? sanitizePassportKeyForLegacyServerCompat(user.byond_display_key, user.byond_ckey)
-      : user.byond_display_key;
   const claims: PassportClaims = {
     iss: getIssuer(env),
     sub: user.id,
-    key: compatKey,
+    key: user.key,
     ckey: user.ckey,
     email: user.email,
     email_verified: user.email_verified,
@@ -354,7 +344,7 @@ export async function issueUserPassport(
     exp: iat + ttlSecs,
     namespace: "dmrun",
     ...(user.byond_ckey ? { byond_ckey: user.byond_ckey } : {}),
-    ...(compatByondDisplayKey ? { byond_display_key: compatByondDisplayKey } : {}),
+    ...(user.byond_display_key ? { byond_display_key: user.byond_display_key } : {}),
     byond_verified: user.byond_verified,
     has_dmrun_account: user.has_dmrun_account,
     has_password: user.has_password,
@@ -1797,7 +1787,7 @@ export async function handleByondBindDmrun(request: Request, env: HubEnv): Promi
   }
 
   const rawKey = body["key"];
-  const fallbackKey = sanitizePassportKeyForLegacyServerCompat(
+  const fallbackKey = defaultRegisteredKeyFromByond(
     userRow.byond_display_key ?? userRow.display_key,
     userRow.byond_ckey ?? userRow.ckey ?? "",
   );
