@@ -35,7 +35,7 @@ const MAX_PCM_DECODED_BYTES: usize = 2 * 1024 * 1024;
 #[cfg_attr(not(feature = "audio"), allow(dead_code))]
 const MAX_PCM_DECODED_SAMPLES: usize = MAX_PCM_DECODED_BYTES / std::mem::size_of::<f32>();
 /// Bounded persistent on-disk audio cache budget (`<cache_dir>/dmrun-audio/`, 256 MiB).
-const MAX_AUDIO_DISK_CACHE_BYTES: u64 = 256 * 1024 * 1024;
+pub const MAX_AUDIO_DISK_CACHE_BYTES: u64 = 256 * 1024 * 1024;
 /// Maximum concurrent audio HTTP downloads so sound bursts don't open dozens of TCP sockets.
 const MAX_CONCURRENT_AUDIO_HTTP: usize = 4;
 
@@ -2217,6 +2217,24 @@ impl AudioHost {
         Self::with_disk_cache_inner(disk_cache)
     }
 
+    /// Hot-swap the persistent on-disk audio cache directory (or disable it with `None`).
+    /// Bumps the previous `DiskCache`'s invalidation epoch so in-flight HTTP downloads drop
+    /// stale writes to the old directory cleanly.
+    pub fn set_disk_cache_dir(&mut self, cache_dir: Option<PathBuf>, max_disk_bytes: u64) {
+        let next = cache_dir.map(|dir| Arc::new(DiskCache::new(dir, max_disk_bytes)));
+        if let Some(old) = std::mem::replace(&mut self.disk_cache, next) {
+            old.bump_invalidation_epoch();
+        }
+        if let (Some(dc), Some(rt)) = (&self.disk_cache, &self.rt) {
+            dc.maybe_schedule_prune(rt, true);
+        }
+    }
+
+    /// Currently configured on-disk audio cache directory, if enabled.
+    pub fn disk_cache_dir(&self) -> Option<PathBuf> {
+        self.disk_cache.as_ref().map(|dc| dc.root().to_path_buf())
+    }
+
     fn with_disk_cache_inner(disk_cache: Option<Arc<DiskCache>>) -> Self {
         let (fetch_tx, fetch_rx) = mpsc::channel();
         #[cfg(feature = "audio")]
@@ -2609,6 +2627,7 @@ impl AudioHost {
             let tx = self.fetch_tx.clone();
             let sem = Arc::clone(&self.http_sem);
             let disk = self.disk_cache.clone();
+            let disk_epoch = disk.as_ref().map(|dc| dc.invalidation_epoch());
             let manifest_handle = self.rsc_manifest.clone();
             let rt_handle = rt.clone();
             rt.spawn(async move {
@@ -2665,14 +2684,16 @@ impl AudioHost {
                         manifest_handle.expected_ver(&ep.http_base, &cache_subpath)
                     };
                     if let (Ok(raw), Some(dc)) = (bytes.as_ref(), disk.as_ref()) {
-                        if dc.put_with_version(
-                            &ep.http_base,
-                            disk_kind,
-                            &cache_subpath,
-                            is_cache_ep,
-                            write_ver,
-                            raw,
-                        ) {
+                        if disk_epoch == Some(dc.invalidation_epoch())
+                            && dc.put_with_version(
+                                &ep.http_base,
+                                disk_kind,
+                                &cache_subpath,
+                                is_cache_ep,
+                                write_ver,
+                                raw,
+                            )
+                        {
                             dc.maybe_schedule_prune(&rt_handle, false);
                         }
                     }
@@ -5254,5 +5275,33 @@ mod tests {
                 .any(|c| c.file == "sound/sfx/whisper_victim.wav"),
             "quietest ephemeral voice should be stolen first"
         );
+    }
+
+    #[test]
+    fn set_disk_cache_dir_hot_swaps_and_bumps_old_epoch() {
+        let base = std::env::temp_dir().join(format!(
+            "dmrun_test_audio_hotswap_{}",
+            std::process::id()
+        ));
+        let dir_a = base.join("a");
+        let dir_b = base.join("b");
+        let _ = std::fs::remove_dir_all(&base);
+
+        let mut host = AudioHost::with_disk_cache_dir(Some(dir_a.clone()), 8 * 1024 * 1024);
+        assert_eq!(host.disk_cache_dir().as_deref(), Some(dir_a.as_path()));
+        let old_dc = Arc::clone(host.disk_cache.as_ref().unwrap());
+        let old_epoch = old_dc.invalidation_epoch();
+
+        host.set_disk_cache_dir(Some(dir_b.clone()), 8 * 1024 * 1024);
+        assert_eq!(host.disk_cache_dir().as_deref(), Some(dir_b.as_path()));
+        assert!(
+            old_dc.invalidation_epoch() > old_epoch,
+            "hot-swapping audio disk cache must bump old invalidation_epoch"
+        );
+
+        host.set_disk_cache_dir(None, 0);
+        assert_eq!(host.disk_cache_dir(), None);
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

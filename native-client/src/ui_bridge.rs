@@ -966,7 +966,7 @@ struct BridgeShared {
     token: String,
     port: u16,
     shell_bundle_dir: Option<PathBuf>,
-    cache_dir: PathBuf,
+    cache_dir: RwLock<PathBuf>,
     remote_server_url: RwLock<Option<String>>,
     cache_scope: RwLock<Option<String>>,
     rsc_manifest: RwLock<Option<(String, Arc<crate::scene::RscManifest>)>>,
@@ -1158,6 +1158,7 @@ impl BridgeShared {
         let server_hash = self.current_server_hash();
         let key_hash = sha256_hex(req_path.as_bytes());
         self.cache_dir
+            .read()
             .join(server_hash)
             .join(&key_hash[..2])
             .join(format!("{key_hash}.bin"))
@@ -1262,7 +1263,8 @@ impl BridgeShared {
             }
         }
 
-        scan_dir(&self.cache_dir, 0, now, &mut files, &mut total_bytes);
+        let cache_dir = self.cache_dir.read().clone();
+        scan_dir(&cache_dir, 0, now, &mut files, &mut total_bytes);
         if total_bytes <= max_bytes {
             return;
         }
@@ -1700,7 +1702,7 @@ impl UiBridgeServer {
             token,
             port,
             shell_bundle_dir: config.shell_bundle_dir,
-            cache_dir,
+            cache_dir: RwLock::new(cache_dir),
             remote_server_url: RwLock::new(remote_norm),
             cache_scope: RwLock::new(None),
             rsc_manifest: RwLock::new(None),
@@ -2302,6 +2304,28 @@ impl UiBridgeHandle {
         }
     }
 
+    /// Hot-swap the persistent on-disk WebView proxy asset cache directory.
+    ///
+    /// Invalidates in-flight disk writes atomically under `disk_publish.write()`, clears
+    /// cached path indices, and swaps `cache_dir` so all subsequent requests use `new_dir`.
+    pub fn set_cache_dir(&self, new_dir: PathBuf) {
+        self.shared.disk_write_gen.fetch_add(1, Ordering::AcqRel);
+        let _publish_guard = self.shared.disk_publish.write();
+        self.shared.pending_disk_writes.write().clear();
+        self.shared.disk_index.write().clear();
+        self.shared.disk_last_access.lock().clear();
+        self.shared.created_cache_dirs.lock().clear();
+        self.shared
+            .disk_written_since_prune
+            .store(0, Ordering::Relaxed);
+        *self.shared.cache_dir.write() = new_dir;
+    }
+
+    /// Currently active on-disk WebView proxy cache directory.
+    pub fn cache_dir(&self) -> PathBuf {
+        self.shared.cache_dir.read().clone()
+    }
+
     /// Clear all in-memory and persistent on-disk WebView proxy asset caches across all servers.
     pub fn clear_all_disk_cache(&self) {
         self.shared.memory_assets.write().clear();
@@ -2312,7 +2336,8 @@ impl UiBridgeHandle {
         self.shared.disk_index.write().clear();
         self.shared.disk_last_access.lock().clear();
         self.shared.created_cache_dirs.lock().clear();
-        if let Ok(entries) = std::fs::read_dir(&self.shared.cache_dir) {
+        let cache_dir = self.shared.cache_dir.read().clone();
+        if let Ok(entries) = std::fs::read_dir(&cache_dir) {
             for entry in entries.flatten() {
                 let path = entry.path();
                 if path.is_dir() {
@@ -7654,6 +7679,96 @@ mod tests {
         assert_eq!(resp3.header("cache-control"), Some("no-store"));
         assert_eq!(resp3.into_string().unwrap(), r#"{"rev":2}"#);
         assert_eq!(hits.load(Ordering::SeqCst), 2, "asset_data.json must never be served from disk cache");
+
+        bridge.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn set_cache_dir_hot_swaps_ui_bridge_disk_cache() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let root = std::env::temp_dir().join(format!(
+            "dmrun_uibridge_hotswap_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let cache_a = root.join("cache_a");
+        let cache_b = root.join("cache_b");
+
+        let mock_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        mock_listener.set_nonblocking(true).unwrap();
+        let mock_port = mock_listener.local_addr().unwrap().port();
+        rt.spawn(async move {
+            let listener = TcpListener::from_std(mock_listener).unwrap();
+            for _ in 0..4 {
+                let Ok((mut s, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let _ = s.read(&mut buf).await;
+                    let body = b"/* cached stylesheet */";
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/css\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                    let _ = s.write_all(body).await;
+                });
+            }
+        });
+
+        let bridge = UiBridgeServer::start(
+            rt.handle(),
+            UiBridgeConfig {
+                shell_bundle_dir: None,
+                cache_dir: Some(cache_a.clone()),
+                storage_dir: Some(root.join("storage")),
+                remote_server_url: Some(format!("http://127.0.0.1:{mock_port}")),
+            },
+        )
+        .unwrap();
+        assert_eq!(bridge.cache_dir(), cache_a);
+
+        // Fetch first asset -> persisted into cache_a
+        let remote_base = format!("http://127.0.0.1:{mock_port}");
+        let key_a = format!("{remote_base}|/rsc/theme_a.css");
+        let url_a = format!("{}/rsc/theme_a.css", bridge.base_url());
+        let resp_a = ureq::get(&url_a).call().expect("fetch theme_a.css");
+        assert_eq!(resp_a.status(), 200);
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while !bridge.shared.disk_cache_path(&key_a).is_file()
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let path_a = bridge.shared.disk_cache_path(&key_a);
+        assert!(path_a.starts_with(&cache_a));
+        assert!(path_a.is_file());
+
+        // Hot-swap cache_dir -> cache_b
+        bridge.set_cache_dir(cache_b.clone());
+        assert_eq!(bridge.cache_dir(), cache_b);
+        assert!(bridge.shared.disk_index.read().is_empty());
+
+        // Fetch second asset -> persisted into cache_b, not cache_a
+        let key_b = format!("{remote_base}|/rsc/theme_b.css");
+        let url_b = format!("{}/rsc/theme_b.css", bridge.base_url());
+        let resp_b = ureq::get(&url_b).call().expect("fetch theme_b.css");
+        assert_eq!(resp_b.status(), 200);
+        let deadline2 = std::time::Instant::now() + Duration::from_secs(3);
+        while !bridge.shared.disk_cache_path(&key_b).is_file()
+            && std::time::Instant::now() < deadline2
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let path_b = bridge.shared.disk_cache_path(&key_b);
+        assert!(path_b.starts_with(&cache_b));
+        assert!(path_b.is_file());
 
         bridge.shutdown();
         let _ = std::fs::remove_dir_all(&root);

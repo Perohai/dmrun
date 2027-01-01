@@ -1089,6 +1089,9 @@ impl DmrunApp {
                                 self.start_local_dme(&picked_str, port, lenient, &defines);
                                 self.push_launcher_state();
                             }
+                            "cache_dir" => {
+                                let _ = self.apply_cache_dir_change(&picked_str, true);
+                            }
                             _ => {}
                         }
                     }
@@ -2017,6 +2020,13 @@ impl DmrunApp {
                     );
                     // Allow ~300ms for the WebView to render the `installing` state before clean exit.
                     self.updater_quit_at = Some(Instant::now() + Duration::from_millis(300));
+                }
+                WebLauncherBgMsg::CacheSizeComputed { seq, bytes } => {
+                    if seq == self.cache_size_seq {
+                        self.cache_size_bytes = Some(bytes);
+                        self.cache_size_scanning = false;
+                        self.push_settings_state();
+                    }
                 }
             }
         }

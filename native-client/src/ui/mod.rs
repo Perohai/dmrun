@@ -16,7 +16,7 @@ pub use motion::{
     AnimatedTabPill, CardHoverLift, PulseGlow, SmoothCollapse, SpringConfig, SpringF32, Toast,
     ToastSeverity, ToastStack,
 };
-pub use settings::SettingsDrawerState;
+pub use settings::{CacheSettingsView, SettingsDrawerState};
 pub use skin_controls::{ClientSkinControl, ClientSkinTree, SkinControlAction, parse_winset_params};
 pub use theme::{Palette, apply_obsidian_violet_theme};
 pub use workspace::{WorkspaceAction, WorkspaceState};

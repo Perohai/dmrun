@@ -42,7 +42,19 @@ pub enum AssetInvalidationDelta {
 }
 
 /// Default persistent on-disk cache budget for sprites & fonts (`<cache_dir>/dmrun-assets/`).
-const MAX_ASSET_DISK_CACHE_BYTES: u64 = 512 * 1024 * 1024;
+pub const MAX_ASSET_DISK_CACHE_BYTES: u64 = 512 * 1024 * 1024;
+
+/// Returns `true` when `DMRUN_DISK_CACHE` is explicitly set to `0`, `false`, `off`, or `no`.
+pub fn is_disk_cache_disabled_by_env() -> bool {
+    if let Ok(v) = std::env::var("DMRUN_DISK_CACHE") {
+        let trimmed = v.trim();
+        return trimmed == "0"
+            || trimmed.eq_ignore_ascii_case("false")
+            || trimmed.eq_ignore_ascii_case("off")
+            || trimmed.eq_ignore_ascii_case("no");
+    }
+    false
+}
 /// Default decoded-RGBA RAM budget for live streamed sprite sheets (`128 MiB`, down from `256 MiB`).
 /// Sheets already uploaded into the GPU Mega-Atlas remain resident on GPU, and evicted sheets
 /// reload in <2 ms from the persistent local disk cache if a new sub-cell is ever needed.
@@ -232,15 +244,8 @@ pub(crate) struct DiskCache {
 impl DiskCache {
     /// Resolve `<cache_dir>/<subdir>` honoring `DMRUN_DISK_CACHE=0` opt-out.
     pub(crate) fn default_for_subdir(subdir: &str, max_bytes: u64) -> Option<Self> {
-        if let Ok(v) = std::env::var("DMRUN_DISK_CACHE") {
-            let trimmed = v.trim();
-            if trimmed == "0"
-                || trimmed.eq_ignore_ascii_case("false")
-                || trimmed.eq_ignore_ascii_case("off")
-                || trimmed.eq_ignore_ascii_case("no")
-            {
-                return None;
-            }
+        if is_disk_cache_disabled_by_env() {
+            return None;
         }
         let base = dirs::cache_dir()
             .or_else(|| std::env::var_os("LOCALAPPDATA").map(PathBuf::from))
@@ -258,6 +263,18 @@ impl DiskCache {
             created_dirs: Mutex::new(HashSet::new()),
             invalidation_epoch: AtomicU64::new(0),
         }
+    }
+
+    pub(crate) fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub(crate) fn invalidation_epoch(&self) -> u64 {
+        self.invalidation_epoch.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn bump_invalidation_epoch(&self) {
+        self.invalidation_epoch.fetch_add(1, Ordering::AcqRel);
     }
 
     fn ensure_dir(&self, dir: &Path) -> std::io::Result<()> {
@@ -1344,6 +1361,18 @@ impl DiskWriteQueue {
     }
 }
 
+struct DiskCacheSlot {
+    cache: Arc<DiskCache>,
+    writer: Arc<DiskWriteQueue>,
+}
+
+impl DiskCacheSlot {
+    fn from_cache(cache: Arc<DiskCache>) -> Arc<Self> {
+        let writer = Arc::new(DiskWriteQueue::new(Arc::clone(&cache)));
+        Arc::new(Self { cache, writer })
+    }
+}
+
 #[derive(Clone)]
 pub struct AssetManager {
     inner: Arc<RwLock<AssetCacheInner>>,
@@ -1354,8 +1383,7 @@ pub struct AssetManager {
     font_req_tx: Arc<Mutex<Option<mpsc::UnboundedSender<FontFetchJob>>>>,
     http: HttpClient,
     http_sem: Arc<Semaphore>,
-    disk_cache: Option<Arc<DiskCache>>,
-    disk_writer: Option<Arc<DiskWriteQueue>>,
+    disk_slot: Arc<RwLock<Option<Arc<DiskCacheSlot>>>>,
 }
 
 impl Default for AssetManager {
@@ -1384,9 +1412,7 @@ impl AssetManager {
 
     fn with_disk_cache_inner(capacity: usize, disk_cache: Option<Arc<DiskCache>>) -> Self {
         let cap = NonZeroUsize::new(capacity.max(16)).expect("non-zero cache capacity");
-        let disk_writer = disk_cache
-            .as_ref()
-            .map(|dc| Arc::new(DiskWriteQueue::new(Arc::clone(dc))));
+        let slot = disk_cache.map(DiskCacheSlot::from_cache);
         Self {
             inner: Arc::new(RwLock::new(AssetCacheInner {
                 attached_http_base: None,
@@ -1419,15 +1445,36 @@ impl AssetManager {
             font_req_tx: Arc::new(Mutex::new(None)),
             http: HttpClient::new(),
             http_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_ASSET_HTTP)),
-            disk_cache,
-            disk_writer,
+            disk_slot: Arc::new(RwLock::new(slot)),
         }
+    }
+
+    /// Hot-swap the persistent on-disk sprite & font cache directory (or disable it with `None`).
+    /// Bumps the previous `DiskCache`'s invalidation epoch so any queued writes to the old
+    /// directory are dropped cleanly without touching the old path.
+    pub fn set_disk_cache_dir(&self, cache_dir: Option<PathBuf>, max_disk_bytes: u64) {
+        let next = cache_dir.map(|dir| DiskCacheSlot::from_cache(Arc::new(DiskCache::new(dir, max_disk_bytes))));
+        let prev = {
+            let mut guard = self.disk_slot.write();
+            std::mem::replace(&mut *guard, next)
+        };
+        if let Some(old) = prev {
+            old.cache.bump_invalidation_epoch();
+        }
+    }
+
+    /// Currently configured on-disk cache root directory, if enabled.
+    pub fn disk_cache_dir(&self) -> Option<PathBuf> {
+        self.disk_slot
+            .read()
+            .as_ref()
+            .map(|slot| slot.cache.root().to_path_buf())
     }
 
     #[cfg(test)]
     pub(crate) fn flush_disk_writes(&self) {
-        if let Some(writer) = &self.disk_writer {
-            writer.flush();
+        if let Some(slot) = self.disk_slot.read().clone() {
+            slot.writer.flush();
         }
     }
 
@@ -1465,8 +1512,8 @@ impl AssetManager {
         }
         drop(cleared_sheets);
 
-        if let Some(dc) = &self.disk_cache {
-            dc.maybe_schedule_prune(rt, true);
+        if let Some(slot) = self.disk_slot.read().clone() {
+            slot.cache.maybe_schedule_prune(rt, true);
         }
 
         let (tx, mut rx) = mpsc::unbounded_channel::<SpriteFetchReq>();
@@ -1479,8 +1526,7 @@ impl AssetManager {
         let http_sprites = self.http.clone();
         let ep_sprites = endpoint.clone();
         let sem_sprites = Arc::clone(&self.http_sem);
-        let dc_sprites = self.disk_cache.clone();
-        let dw_sprites = self.disk_writer.clone();
+        let disk_slot_sprites = Arc::clone(&self.disk_slot);
         let rt_sprites = rt.clone();
 
         rt.spawn(async move {
@@ -1504,10 +1550,13 @@ impl AssetManager {
                     }
                 }
 
+                let current_slot = disk_slot_sprites.read().clone();
+
                 // Serve persistent disk-cache hits first without consuming an HTTP permit.
-                let mut missed = if let (Some(dc), false) =
-                    (dc_sprites.clone(), disk_candidates.is_empty())
+                let mut missed = if let (Some(slot), false) =
+                    (current_slot.as_ref(), disk_candidates.is_empty())
                 {
+                    let dc = Arc::clone(&slot.cache);
                     let ep_disk = ep_sprites.clone();
                     let inner_disk = Arc::clone(&inner);
                     let rev_disk = Arc::clone(&revision);
@@ -1543,7 +1592,10 @@ impl AssetManager {
                 let ep_cl = ep_sprites.clone();
                 let inner_cl = Arc::clone(&inner);
                 let rev_cl = Arc::clone(&revision);
-                let dw_cl = dw_sprites.clone();
+                let dw_cl = disk_slot_sprites
+                    .read()
+                    .as_ref()
+                    .map(|s| Arc::clone(&s.writer));
                 let rt_cl = rt_sprites.clone();
 
                 tokio::task::spawn_blocking(move || {
@@ -1566,12 +1618,13 @@ impl AssetManager {
         let ready_fonts_flag = Arc::clone(&self.has_ready_fonts);
         let http_fonts = self.http.clone();
         let sem_fonts = Arc::clone(&self.http_sem);
-        let dc_fonts = self.disk_cache.clone();
-        let dw_fonts = self.disk_writer.clone();
+        let disk_slot_fonts = Arc::clone(&self.disk_slot);
         let rt_fonts = rt.clone();
         rt.spawn(async move {
             while let Some(job) = font_rx.recv().await {
-                if let Some(dc) = dc_fonts.clone() {
+                let font_slot = disk_slot_fonts.read().clone();
+                if let Some(slot) = font_slot {
+                    let dc = Arc::clone(&slot.cache);
                     let ep_disk = endpoint.clone();
                     let inner_disk = Arc::clone(&inner_fonts);
                     let rev_disk = Arc::clone(&revision_fonts);
@@ -1601,7 +1654,10 @@ impl AssetManager {
                 let inner_cl = Arc::clone(&inner_fonts);
                 let rev_cl = Arc::clone(&revision_fonts);
                 let flag_cl = Arc::clone(&ready_fonts_flag);
-                let dw_cl = dw_fonts.clone();
+                let dw_cl = disk_slot_fonts
+                    .read()
+                    .as_ref()
+                    .map(|s| Arc::clone(&s.writer));
                 let rt_cl = rt_fonts.clone();
                 tokio::task::spawn_blocking(move || {
                     load_font_http_blocking(
@@ -1657,8 +1713,8 @@ impl AssetManager {
             guard.attached_http_base.clone()
         };
         self.clear();
-        if let (Some(dc), Some(base)) = (&self.disk_cache, base) {
-            dc.remove_server(&base);
+        if let (Some(slot), Some(base)) = (self.disk_slot.read().clone(), base) {
+            slot.cache.remove_server(&base);
         }
     }
 
@@ -1671,8 +1727,8 @@ impl AssetManager {
             guard.invalidated_manifest_hashes.clear();
         }
         self.clear();
-        if let Some(dc) = &self.disk_cache {
-            dc.clear_all();
+        if let Some(slot) = self.disk_slot.read().clone() {
+            slot.cache.clear_all();
         }
     }
 
@@ -1734,11 +1790,11 @@ impl AssetManager {
             guard.attached_http_base.clone()
         };
         drop(dropped_sheets);
-        if let (Some(dc), Some(base)) = (&self.disk_cache, base) {
+        if let (Some(slot), Some(base)) = (self.disk_slot.read().clone(), base) {
             for raw in paths {
-                dc.remove(&base, "rsc", raw);
-                dc.remove(&base, "font_rsc", raw);
-                dc.remove(&base, "font_cache", raw);
+                slot.cache.remove(&base, "rsc", raw);
+                slot.cache.remove(&base, "font_rsc", raw);
+                slot.cache.remove(&base, "font_cache", raw);
             }
         }
     }
@@ -1861,12 +1917,12 @@ impl AssetManager {
         }
 
         drop(dropped_sheets);
-        if let Some(dc) = &self.disk_cache {
+        if let Some(slot) = self.disk_slot.read().clone() {
             for path in &stale_paths {
-                dc.remove(base_url, "rsc", path);
+                slot.cache.remove(base_url, "rsc", path);
             }
             for font_path in &stale_fonts {
-                dc.remove(base_url, "font_rsc", font_path);
+                slot.cache.remove(base_url, "font_rsc", font_path);
             }
         }
         if !stale_paths.is_empty() {
@@ -1931,8 +1987,8 @@ impl AssetManager {
             (dropped, guard.attached_http_base.clone())
         };
         drop(dropped);
-        if let (Some(dc), Some(base)) = (&self.disk_cache, base) {
-            dc.remove(&base, "rsc", path);
+        if let (Some(slot), Some(base)) = (self.disk_slot.read().clone(), base) {
+            slot.cache.remove(&base, "rsc", path);
         }
         if let Some(tx) = self.req_tx.lock().as_ref() {
             let _ = tx.send(SpriteFetchReq {
@@ -1950,12 +2006,12 @@ impl AssetManager {
         endpoint: &ServerEndpoint,
         bypass_etag: bool,
     ) -> Option<Arc<RscManifest>> {
+        let slot = self.disk_slot.read().clone();
         let cached = if bypass_etag {
             None
         } else {
-            self.disk_cache
-                .as_ref()
-                .and_then(|dc| dc.load_manifest(&endpoint.http_base))
+            slot.as_ref()
+                .and_then(|s| s.cache.load_manifest(&endpoint.http_base))
         };
         let cached_etag = cached.as_ref().and_then(|(_, etag)| etag.as_deref());
         match self.http.fetch_rsc_manifest(endpoint, cached_etag) {
@@ -1964,8 +2020,9 @@ impl AssetManager {
                 .map(Arc::new),
             Ok(RscManifestFetch::Updated { bytes, etag }) => {
                 let parsed = RscManifest::parse(&bytes)?;
-                if let Some(dc) = &self.disk_cache {
-                    dc.save_manifest(&endpoint.http_base, &bytes, etag.as_deref());
+                if let Some(s) = self.disk_slot.read().clone() {
+                    s.cache
+                        .save_manifest(&endpoint.http_base, &bytes, etag.as_deref());
                 }
                 Some(Arc::new(parsed))
             }
@@ -2844,7 +2901,7 @@ mod tests {
         assert_eq!(mgr.loaded_font_count(), 0);
     }
 
-    fn tiny_valid_png() -> Vec<u8> {
+    pub(super) fn tiny_valid_png() -> Vec<u8> {
         let img = image::RgbaImage::from_pixel(2, 2, image::Rgba([255, 0, 128, 255]));
         let mut out = std::io::Cursor::new(Vec::new());
         image::DynamicImage::ImageRgba8(img)
@@ -3698,4 +3755,100 @@ fn tiny_sheets_survive_ram_budget_eviction_while_large_sheets_evict() {
         assert_eq!(cache.tiny_sheets_bytes, cache.sheets_bytes);
         assert!(!evicted.is_empty());
     }
+}
+
+#[test]
+fn set_disk_cache_dir_hot_swaps_live_workers_and_bumps_old_epoch() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let dir_a = tests::unique_temp_dir("asset_hotswap_a");
+    let dir_b = tests::unique_temp_dir("asset_hotswap_b");
+    let png_bytes = tests::tiny_valid_png();
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let png_srv = png_bytes.clone();
+    let srv = std::thread::spawn(move || {
+        for _ in 0..4 {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            let mut req_buf = [0u8; 1024];
+            let _ = stream.read(&mut req_buf);
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                png_srv.len()
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.write_all(&png_srv);
+        }
+    });
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let ep = ServerEndpoint {
+        http_base: format!("http://{addr}/"),
+        ws_base: format!("ws://{addr}/"),
+        ws_port_override: None,
+        display_host: format!("{addr}"),
+        secure: false,
+    };
+    let mgr = AssetManager::with_disk_cache_dir(32, Some(dir_a.clone()), 8 * 1024 * 1024);
+    assert_eq!(mgr.disk_cache_dir().as_deref(), Some(dir_a.as_path()));
+    let old_cache = Arc::clone(&mgr.disk_slot.read().as_ref().unwrap().cache);
+    let old_epoch = old_cache.invalidation_epoch();
+
+    mgr.attach_endpoint(rt.handle(), ep.clone());
+    assert!(mgr.get_or_request("icons/first.dmi").is_none());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while mgr.get_or_request("icons/first.dmi").is_none() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(mgr.get_or_request("icons/first.dmi").is_some());
+    mgr.flush_disk_writes();
+    assert!(
+        old_cache
+            .get(&ep.http_base, "rsc", "icons/first.dmi", false)
+            .is_some(),
+        "initial fetch must persist into dir_a"
+    );
+
+    // Hot-swap disk cache directory WITHOUT re-attaching endpoint!
+    mgr.set_disk_cache_dir(Some(dir_b.clone()), 8 * 1024 * 1024);
+    assert_eq!(mgr.disk_cache_dir().as_deref(), Some(dir_b.as_path()));
+    assert!(
+        old_cache.invalidation_epoch() > old_epoch,
+        "hot-swap must bump old DiskCache invalidation_epoch"
+    );
+
+    assert!(mgr.get_or_request("icons/second.dmi").is_none());
+    let deadline2 = Instant::now() + Duration::from_secs(5);
+    while mgr.get_or_request("icons/second.dmi").is_none() && Instant::now() < deadline2 {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(mgr.get_or_request("icons/second.dmi").is_some());
+    mgr.flush_disk_writes();
+
+    let new_cache = DiskCache::new(dir_b.clone(), 8 * 1024 * 1024);
+    assert!(
+        new_cache
+            .get(&ep.http_base, "rsc", "icons/second.dmi", false)
+            .is_some(),
+        "post-swap fetch must persist into dir_b"
+    );
+    assert!(
+        old_cache
+            .get(&ep.http_base, "rsc", "icons/second.dmi", false)
+            .is_none(),
+        "post-swap fetch must NOT write into old dir_a"
+    );
+
+    mgr.detach();
+    drop(srv);
+    let _ = fs::remove_dir_all(dir_a);
+    let _ = fs::remove_dir_all(dir_b);
 }

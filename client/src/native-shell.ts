@@ -789,6 +789,15 @@ export class NativeShell extends InGameShellController {
         onClearAssetCache: () => {
           this.send({ t: 'native_action', action: 'clear_asset_cache' });
         },
+        onPickCacheDir: () => {
+          this.send({ t: 'native_action', action: 'pick_cache_dir' });
+        },
+        onSetCacheDir: (path) => {
+          this.send({ t: 'native_action', action: 'set_cache_dir', payload: { path } });
+        },
+        onOpenCacheDir: () => {
+          this.send({ t: 'native_action', action: 'open_cache_dir' });
+        },
         onSaveSsoProviders: (providers) => {
           this.lastSettingsState = { ...this.lastSettingsState, ssoProviders: providers };
           this._launcher?.applySettingsState({ ssoProviders: providers });

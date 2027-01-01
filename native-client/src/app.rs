@@ -1,6 +1,7 @@
 #[cfg(test)]
 use crate::render::MapScalingMode;
 use crate::audio::{AudioEngine, AudioHost, BackgroundAudio};
+use crate::cache_paths::ResolvedServerCachePaths;
 use crate::config::{
     AppConfig, FavoriteServer, SsoDomainSession, SsoProviderConfig, canonical_sso_domain_key,
     decode_hub_passport_summary, default_directory_mirrors, effective_max_fps,
@@ -52,8 +53,8 @@ use crate::studio_bridge::{
 };
 use crate::ui::launcher::NavSection;
 use crate::ui::{
-    LauncherAction, LauncherState, Palette, SettingsDrawerState, ToastSeverity, ToastStack,
-    UiLocale, WorkspaceAction, WorkspaceState, localize_auth_error,
+    CacheSettingsView, LauncherAction, LauncherState, Palette, SettingsDrawerState, ToastSeverity,
+    ToastStack, UiLocale, WorkspaceAction, WorkspaceState, localize_auth_error,
 };
 use crate::ui_bridge::{
     NativeMode, NativeStatusPayload, UiBridgeConfig, UiBridgeEvent, UiBridgeHandle, UiBridgeServer,
@@ -520,6 +521,10 @@ enum WebLauncherBgMsg {
         toast_error: Option<String>,
     },
     UpdaterInstallLaunched,
+    CacheSizeComputed {
+        seq: u64,
+        bytes: u64,
+    },
 }
 
 #[derive(Default)]
@@ -952,61 +957,6 @@ fn stage_dir_for_async_delete(dir: &Path) -> Option<PathBuf> {
     } else {
         None
     }
-}
-
-fn disk_cache_base_dir() -> Option<PathBuf> {
-    dirs::cache_dir()
-        .or_else(|| std::env::var_os("LOCALAPPDATA").map(PathBuf::from))
-        .or_else(|| std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from))
-}
-
-fn sanitize_disk_cache_base_url(base_url: &str) -> String {
-    if let Ok(mut u) = url::Url::parse(base_url.trim()) {
-        let _ = u.set_username("");
-        let _ = u.set_password(None);
-        u.set_query(None);
-        u.set_fragment(None);
-        return u.to_string();
-    }
-    base_url
-        .split(['?', '#'])
-        .next()
-        .unwrap_or(base_url)
-        .trim()
-        .to_ascii_lowercase()
-}
-
-fn disk_cache_server_dir_key(base_url: &str) -> String {
-    let clean = sanitize_disk_cache_base_url(base_url);
-    let digest = ring::digest::digest(&ring::digest::SHA256, clean.as_bytes());
-    let mut hex = String::with_capacity(16);
-    for b in &digest.as_ref()[..8] {
-        use std::fmt::Write as _;
-        let _ = write!(&mut hex, "{b:02x}");
-    }
-    hex
-}
-
-fn local_asset_cache_root_dirs() -> Vec<PathBuf> {
-    let mut dirs_out = Vec::with_capacity(3);
-    if let Some(base) = disk_cache_base_dir() {
-        dirs_out.push(base.join("dmrun-assets"));
-        dirs_out.push(base.join("dmrun-audio"));
-    }
-    let ui_base = dirs::cache_dir().unwrap_or_else(std::env::temp_dir);
-    dirs_out.push(ui_base.join("dmrun-client").join("asset_cache"));
-    dirs_out
-}
-
-fn local_server_cache_subdirs(base_url: &str) -> Vec<PathBuf> {
-    let Some(base) = disk_cache_base_dir() else {
-        return Vec::new();
-    };
-    let key = disk_cache_server_dir_key(base_url);
-    vec![
-        base.join("dmrun-assets").join(&key),
-        base.join("dmrun-audio").join(&key),
-    ]
 }
 
 fn app_contains_vis_id(app: &App, hit_id: u64, depth: u8) -> bool {
@@ -2422,6 +2372,10 @@ pub struct DmrunApp {
     current_view: Option<Arc<DecodedView>>,
     view_rev: u64,
     camera: CameraFollow,
+    server_cache: ResolvedServerCachePaths,
+    cache_size_bytes: Option<u64>,
+    cache_size_scanning: bool,
+    cache_size_seq: u64,
     assets: AssetManager,
     audio: AudioHost,
     webview: WebViewHost,
@@ -2725,6 +2679,16 @@ impl DmrunApp {
         } else {
             AppScreen::Launcher
         };
+        let server_cache = ResolvedServerCachePaths::resolve(&config.cache_dir);
+        let assets = AssetManager::with_disk_cache_dir(
+            384,
+            server_cache.assets_disk_dir(),
+            crate::scene::assets::MAX_ASSET_DISK_CACHE_BYTES,
+        );
+        let audio = AudioHost::with_disk_cache_dir(
+            server_cache.audio_disk_dir(),
+            crate::audio::MAX_AUDIO_DISK_CACHE_BYTES,
+        );
         let mut app = Self {
             rt: BoundedRuntime::new(rt),
             launch_opts: launch_opts.clone(),
@@ -2743,8 +2707,12 @@ impl DmrunApp {
             current_view: None,
             view_rev: 0,
             camera: CameraFollow::new(smooth_camera),
-            assets: AssetManager::new(384),
-            audio: AudioHost::new(),
+            server_cache,
+            cache_size_bytes: None,
+            cache_size_scanning: false,
+            cache_size_seq: 0,
+            assets,
+            audio,
             webview,
             studio_bridge: Arc::new(parking_lot::Mutex::new(StudioBridge::new())),
             pending_studio_deep_link: launch_opts.initial_studio_persona.clone(),
@@ -4427,6 +4395,7 @@ impl DmrunApp {
             let bridge = UiBridgeServer::start(
                 self.rt.handle(),
                 UiBridgeConfig {
+                    cache_dir: Some(self.server_cache.ui_dir.clone()),
                     remote_server_url: remote.clone(),
                     ..Default::default()
                 },
@@ -4924,6 +4893,7 @@ impl DmrunApp {
         cfg.cooldown = Some(dmrun_bridge::ad_gate::AdCooldownTracker::with_file(
             default_byond_ad_cooldown_path(),
         ));
+        cfg.static_cache_dir = self.server_cache.bridge_root_override();
 
         match dmrun_bridge::loopback::LoopbackBridge::start(cfg) {
             Ok(bridge) => {
@@ -6953,7 +6923,9 @@ impl DmrunApp {
                 SessionEvent::ReloadAssets { paths, .. } => {
                     if paths.is_empty() {
                         if let Some(ep) = self.active_endpoint.as_ref() {
-                            let staged: Vec<PathBuf> = local_server_cache_subdirs(&ep.http_base)
+                            let staged: Vec<PathBuf> = self
+                                .server_cache
+                                .server_subdirs(&ep.http_base)
                                 .into_iter()
                                 .filter_map(|dir| stage_dir_for_async_delete(&dir))
                                 .collect();
@@ -7042,8 +7014,10 @@ impl DmrunApp {
     pub(super) fn clear_local_asset_caches(&mut self) {
         // O(1) rename cache roots aside on the main thread before clearing in-memory caches,
         // then delete the renamed `*.deleting.*` trees asynchronously off the UI thread.
+        // ONLY touches the 4 dedicated `dmrun-*` subdirs (and `<bridge_dir>/v2`) — NEVER
+        // the user's parent custom root or `<bridge_dir>/sessions`.
         let mut staged = Vec::new();
-        for dir in local_asset_cache_root_dirs() {
+        for dir in self.server_cache.clearable_root_dirs() {
             if let Some(renamed) = stage_dir_for_async_delete(&dir) {
                 let _ = std::fs::create_dir_all(&dir);
                 staged.push(renamed);
@@ -7057,8 +7031,190 @@ impl DmrunApp {
         self.spawn_async_delete_dirs(staged);
         self.pending_compositor_invalidate_assets = true;
         self.pending_invalidate_paths.clear();
+        self.cache_size_bytes = Some(0);
+        self.cache_size_scanning = false;
+        self.push_settings_state();
+        self.refresh_cache_size_async();
         if let Some(ep) = self.active_endpoint.clone() {
             self.spawn_rsc_manifest_sync(ep, true);
+        }
+    }
+
+    pub(super) fn hot_swap_server_caches(&mut self, next: ResolvedServerCachePaths) {
+        self.assets.set_disk_cache_dir(
+            next.assets_disk_dir(),
+            crate::scene::assets::MAX_ASSET_DISK_CACHE_BYTES,
+        );
+        self.audio.set_disk_cache_dir(
+            next.audio_disk_dir(),
+            crate::audio::MAX_AUDIO_DISK_CACHE_BYTES,
+        );
+        if let Some(bridge) = self.ui_bridge.as_ref() {
+            bridge.set_cache_dir(next.ui_dir.clone());
+        }
+        self.server_cache = next;
+        self.cache_size_bytes = None;
+        self.refresh_cache_size_async();
+    }
+
+    pub(super) fn refresh_cache_size_async(&mut self) {
+        if self.server_cache.disk_cache_disabled {
+            self.cache_size_bytes = Some(0);
+            self.cache_size_scanning = false;
+            return;
+        }
+        self.cache_size_seq = self.cache_size_seq.wrapping_add(1).max(1);
+        let seq = self.cache_size_seq;
+        self.cache_size_scanning = true;
+        let dirs = self.server_cache.measurable_dirs();
+        let tx = self.web_launcher.bg_tx.clone();
+        self.rt.spawn_blocking(move || {
+            let bytes = crate::cache_paths::compute_cache_size_bytes(&dirs);
+            let _ = tx.send(WebLauncherBgMsg::CacheSizeComputed { seq, bytes });
+        });
+    }
+
+    pub(super) fn sync_cache_dir_from_config_if_changed(&mut self) {
+        if self.config.cache_dir != self.server_cache.configured_dir {
+            let next = ResolvedServerCachePaths::resolve(&self.config.cache_dir);
+            self.hot_swap_server_caches(next);
+        }
+    }
+
+    pub(super) fn apply_cache_dir_change(
+        &mut self,
+        raw_path: &str,
+        emit_feedback: bool,
+    ) -> Result<(), String> {
+        let locale = UiLocale::from_code(&self.config.locale);
+        match crate::cache_paths::validate_and_prepare_cache_dir(raw_path) {
+            Ok(Some(clean_path)) => {
+                let clean_str = clean_path.display().to_string();
+                let save_str = clean_str.clone();
+                let _ = self.mutate_config_persisted(|cfg| {
+                    cfg.cache_dir = save_str;
+                });
+                let next = ResolvedServerCachePaths::resolve(&self.config.cache_dir);
+                self.hot_swap_server_caches(next);
+                self.push_settings_state();
+                if emit_feedback {
+                    if self.server_cache.env_override {
+                        self.emit_toast(
+                            locale.tr(
+                                "缓存路径已保存，但当前由环境变量 DMRUN_CACHE_DIR 优先接管。",
+                                "Saved cache directory, but DMRUN_CACHE_DIR currently overrides it.",
+                            ),
+                            ToastSeverity::Warning,
+                            5.0,
+                        );
+                    } else {
+                        self.emit_toast(
+                            format!(
+                                "{} {}",
+                                locale.tr(
+                                    "已更新服务器缓存目录：",
+                                    "Updated server cache directory:",
+                                ),
+                                clean_str
+                            ),
+                            ToastSeverity::Success,
+                            4.5,
+                        );
+                    }
+                }
+                Ok(())
+            }
+            Ok(None) => {
+                let _ = self.mutate_config_persisted(|cfg| {
+                    cfg.cache_dir.clear();
+                });
+                let next = ResolvedServerCachePaths::resolve(&self.config.cache_dir);
+                self.hot_swap_server_caches(next);
+                self.push_settings_state();
+                if emit_feedback {
+                    if self.server_cache.env_override {
+                        self.emit_toast(
+                            locale.tr(
+                                "缓存路径已恢复默认配置，但当前由环境变量 DMRUN_CACHE_DIR 优先接管。",
+                                "Saved cache directory, but DMRUN_CACHE_DIR currently overrides it.",
+                            ),
+                            ToastSeverity::Warning,
+                            5.0,
+                        );
+                    } else {
+                        self.emit_toast(
+                            locale.tr(
+                                "已恢复默认服务器缓存目录。",
+                                "Reset server cache directory to default.",
+                            ),
+                            ToastSeverity::Success,
+                            4.0,
+                        );
+                    }
+                }
+                Ok(())
+            }
+            Err(err) => {
+                let msg = err.localized(locale);
+                if emit_feedback {
+                    self.emit_toast(msg.clone(), ToastSeverity::Error, 6.0);
+                }
+                self.push_settings_state();
+                Err(msg)
+            }
+        }
+    }
+
+    pub(super) fn trigger_pick_cache_dir(&mut self, initial_dir: Option<PathBuf>) {
+        if self.is_automated_run() {
+            return;
+        }
+        let locale = UiLocale::from_code(&self.config.locale);
+        let init = initial_dir.or_else(|| Some(self.server_cache.open_dir.clone()));
+        let title = locale
+            .tr("选择服务器缓存目录", "Select Server Cache Directory")
+            .to_string();
+        let tx = self.web_launcher.bg_tx.clone();
+        self.rt.spawn_blocking(move || {
+            let result = pick_native_path("folder", init.as_deref(), Some(&title));
+            let _ = tx.send(WebLauncherBgMsg::PathPicked {
+                target: "cache_dir".to_string(),
+                port: None,
+                lenient: false,
+                defines: Vec::new(),
+                result,
+            });
+        });
+    }
+
+    pub(super) fn trigger_open_cache_dir(&mut self) {
+        let locale = UiLocale::from_code(&self.config.locale);
+        let dir = self.server_cache.open_dir.clone();
+        if self.is_automated_run() {
+            return;
+        }
+        match crate::cache_paths::open_directory_in_os(&dir) {
+            Ok(()) => {
+                self.emit_toast(
+                    format!(
+                        "{} {}",
+                        locale.tr("已打开缓存目录：", "Opened cache directory:"),
+                        dir.display()
+                    ),
+                    ToastSeverity::Info,
+                    3.5,
+                );
+            }
+            Err(err) => {
+                self.emit_toast(
+                    format!(
+                        "{} {err}",
+                        locale.tr("无法打开缓存目录：", "Failed to open cache directory:")
+                    ),
+                    ToastSeverity::Error,
+                    5.0,
+                );
+            }
         }
     }
 
@@ -7346,6 +7502,7 @@ impl DmrunApp {
                         }
                     }
                     self.push_window_state();
+                    self.refresh_cache_size_async();
                     self.push_settings_state();
                     self.push_updater_state();
                     if !self.replay.status.is_null() {
@@ -7994,6 +8151,7 @@ impl DmrunApp {
                         // and push authoritative state.
                         if !self.is_automated_run() {
                             self.config.refresh_shared_from_default();
+                            self.sync_cache_dir_from_config_if_changed();
                             self.workspace.locale = UiLocale::from_code(&self.config.locale);
                             self.camera.smooth_camera = self.config.render.smooth_camera;
                             self.workspace
@@ -8005,6 +8163,7 @@ impl DmrunApp {
                             }
                             self.audio.update_mixer(&self.config.audio);
                         }
+                        self.refresh_cache_size_async();
                         self.push_settings_state();
                     }
                     "update_settings" => {
@@ -10155,6 +10314,25 @@ impl DmrunApp {
 
             let mut locale = UiLocale::from_code(&self.config.locale);
             self.workspace.locale = locale;
+            let cache_effective_str = self.server_cache.open_dir.display().to_string();
+            let cache_default_str = self.server_cache.default_dir.display().to_string();
+            let cache_fallback_str = self
+                .server_cache
+                .fallback_error
+                .as_ref()
+                .map(|e| e.localized(locale))
+                .or_else(|| self.server_cache.fallback_reason.clone());
+            let cache_view = CacheSettingsView {
+                configured_dir: &self.config.cache_dir,
+                effective_dir: &cache_effective_str,
+                default_dir: &cache_default_str,
+                is_custom: self.server_cache.is_custom,
+                env_override: self.server_cache.env_override,
+                disk_cache_disabled: self.server_cache.disk_cache_disabled,
+                fallback_reason: cache_fallback_str.as_deref(),
+                size_bytes: self.cache_size_bytes,
+                size_scanning: self.cache_size_scanning,
+            };
             let outcome = self.settings_drawer.show(
                 ctx,
                 dt,
@@ -10169,6 +10347,7 @@ impl DmrunApp {
                 &telemetry,
                 audio_backend,
                 webview_backend,
+                &cache_view,
             );
             if locale.as_code() != self.config.locale {
                 self.config.locale = locale.as_code().to_string();
@@ -10183,6 +10362,15 @@ impl DmrunApp {
             }
             if outcome.clear_asset_cache {
                 launcher_actions.push(LauncherAction::ClearAssetCache);
+            }
+            if outcome.pick_cache_dir {
+                launcher_actions.push(LauncherAction::PickCacheDir);
+            }
+            if outcome.open_cache_dir {
+                launcher_actions.push(LauncherAction::OpenCacheDir);
+            }
+            if let Some(raw_dir) = outcome.set_cache_dir {
+                launcher_actions.push(LauncherAction::SetCacheDir(raw_dir));
             }
             self.toasts.render_overlay(ctx);
         });
@@ -10433,8 +10621,20 @@ impl DmrunApp {
                         4.5,
                     );
                 }
+                LauncherAction::PickCacheDir => {
+                    self.trigger_pick_cache_dir(None);
+                }
+                LauncherAction::OpenCacheDir => {
+                    self.trigger_open_cache_dir();
+                }
+                LauncherAction::SetCacheDir(raw_dir) => {
+                    let _ = self.apply_cache_dir_change(&raw_dir, true);
+                }
                 LauncherAction::ToggleSettingsDrawer => {
                     self.settings_drawer.toggle();
+                    if self.settings_drawer.is_open() {
+                        self.refresh_cache_size_async();
+                    }
                 }
                 LauncherAction::OpenStudio {
                     persona,
@@ -12870,6 +13070,26 @@ impl HeadlessAgentRuntime {
 
             let mut locale = UiLocale::from_code(&self.app.config.locale);
             self.app.workspace.locale = locale;
+            let cache_effective_str = self.app.server_cache.open_dir.display().to_string();
+            let cache_default_str = self.app.server_cache.default_dir.display().to_string();
+            let cache_fallback_str = self
+                .app
+                .server_cache
+                .fallback_error
+                .as_ref()
+                .map(|e| e.localized(locale))
+                .or_else(|| self.app.server_cache.fallback_reason.clone());
+            let cache_view = CacheSettingsView {
+                configured_dir: &self.app.config.cache_dir,
+                effective_dir: &cache_effective_str,
+                default_dir: &cache_default_str,
+                is_custom: self.app.server_cache.is_custom,
+                env_override: self.app.server_cache.env_override,
+                disk_cache_disabled: self.app.server_cache.disk_cache_disabled,
+                fallback_reason: cache_fallback_str.as_deref(),
+                size_bytes: self.app.cache_size_bytes,
+                size_scanning: self.app.cache_size_scanning,
+            };
             let outcome = self.app.settings_drawer.show(
                 ctx,
                 dt,
@@ -12884,6 +13104,7 @@ impl HeadlessAgentRuntime {
                 &telemetry,
                 audio_backend,
                 webview_backend,
+                &cache_view,
             );
             if locale.as_code() != self.app.config.locale {
                 self.app.config.locale = locale.as_code().to_string();
@@ -12898,6 +13119,15 @@ impl HeadlessAgentRuntime {
             }
             if outcome.clear_asset_cache {
                 launcher_actions.push(LauncherAction::ClearAssetCache);
+            }
+            if outcome.pick_cache_dir {
+                launcher_actions.push(LauncherAction::PickCacheDir);
+            }
+            if outcome.open_cache_dir {
+                launcher_actions.push(LauncherAction::OpenCacheDir);
+            }
+            if let Some(raw_dir) = outcome.set_cache_dir {
+                launcher_actions.push(LauncherAction::SetCacheDir(raw_dir));
             }
             self.app.toasts.render_overlay(ctx);
         });
@@ -13020,6 +13250,15 @@ impl HeadlessAgentRuntime {
                 }
                 LauncherAction::ClearAssetCache => {
                     self.app.clear_local_asset_caches();
+                }
+                LauncherAction::PickCacheDir => {
+                    self.app.trigger_pick_cache_dir(None);
+                }
+                LauncherAction::OpenCacheDir => {
+                    self.app.trigger_open_cache_dir();
+                }
+                LauncherAction::SetCacheDir(raw_dir) => {
+                    let _ = self.app.apply_cache_dir_change(&raw_dir, true);
                 }
                 LauncherAction::SaveConfig | LauncherAction::RegisterOsProtocol => {}
             }
@@ -18712,5 +18951,94 @@ mod tests {
             },
         );
         assert!(!st.has_in_flight_probes());
+    }
+
+    #[test]
+    fn set_cache_dir_action_validates_hot_swaps_and_resets_safely() {
+        let mut opts = LaunchOptions::default();
+        opts.headless_gpu = true; // Keep config.json untouched on disk.
+        let mut app = DmrunApp::new(opts).expect("create DmrunApp");
+        let _ = app.start_ui_bridge_if_needed().expect("start UiBridge");
+
+        let seq = CACHE_DELETE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_base = std::env::temp_dir().join(format!(
+            "dmrun_app_cache_dir_test_{}_{seq}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_base);
+        let custom_dir = tmp_base.join("custom-server-cache");
+
+        // 1. Setting a valid custom cache directory hot-swaps assets, audio, ui_bridge, and bridge_root_override.
+        assert!(app.handle_launcher_native_action(
+            "set_cache_dir",
+            &serde_json::json!({ "path": custom_dir.display().to_string() }),
+        ));
+        let canon = crate::cache_paths::canonicalize_clean(&custom_dir);
+        assert_eq!(app.config.cache_dir, canon.display().to_string());
+        if !app.server_cache.env_override {
+            assert!(app.server_cache.is_custom);
+            assert_eq!(app.server_cache.open_dir, canon);
+            assert_eq!(
+                app.server_cache.bridge_root_override(),
+                Some(canon.join("dmrun-bridge"))
+            );
+            assert_eq!(
+                app.ui_bridge.as_ref().unwrap().cache_dir(),
+                canon.join("dmrun-ui-cache")
+            );
+            if !app.server_cache.disk_cache_disabled {
+                assert_eq!(
+                    app.assets.disk_cache_dir(),
+                    Some(canon.join("dmrun-assets"))
+                );
+                assert_eq!(
+                    app.audio.disk_cache_dir(),
+                    Some(canon.join("dmrun-audio"))
+                );
+            }
+        }
+
+        // 2. Clearing local asset caches MUST NOT delete user files sitting directly inside `custom_dir`.
+        let user_file = canon.join("user-important.txt");
+        std::fs::write(&user_file, b"keep-me").unwrap();
+        let asset_file = canon.join("dmrun-assets").join("srv").join("sprite.bin");
+        std::fs::create_dir_all(asset_file.parent().unwrap()).unwrap();
+        std::fs::write(&asset_file, b"cached-sprite").unwrap();
+        assert!(app.handle_launcher_native_action("clear_asset_cache", &serde_json::json!({})));
+        assert!(user_file.is_file(), "clear_asset_cache must never delete user files in custom root");
+        assert!(!asset_file.exists(), "clear_asset_cache must remove cached assets");
+
+        // 3. Invalid relative path is rejected without clobbering existing valid cache_dir.
+        assert!(app.handle_launcher_native_action(
+            "set_cache_dir",
+            &serde_json::json!({ "path": "relative/not/allowed" }),
+        ));
+        assert_eq!(app.config.cache_dir, canon.display().to_string());
+
+        // 4. Empty path resets back to OS defaults cleanly.
+        assert!(app.handle_launcher_native_action(
+            "set_cache_dir",
+            &serde_json::json!({ "path": "" }),
+        ));
+        assert_eq!(app.config.cache_dir, "");
+        if !app.server_cache.env_override {
+            assert!(!app.server_cache.is_custom);
+            assert_eq!(app.server_cache.bridge_root_override(), None);
+        }
+
+        // 5. Async CacheSizeComputed updates cache_size_bytes for matching sequence.
+        let cur_seq = app.cache_size_seq;
+        app.web_launcher
+            .bg_tx
+            .send(WebLauncherBgMsg::CacheSizeComputed {
+                seq: cur_seq,
+                bytes: 4096,
+            })
+            .unwrap();
+        app.poll_web_launcher_bg();
+        assert_eq!(app.cache_size_bytes, Some(4096));
+        assert!(!app.cache_size_scanning);
+
+        let _ = std::fs::remove_dir_all(&tmp_base);
     }
 }

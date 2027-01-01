@@ -4,6 +4,7 @@
 //! probes local or remote VPS Studio instances over `/api/v1/instances`, computes direct
 //! persona URLs for `studio/dist`, and performs bounded local workspace asset scans.
 
+use crate::cache_paths::{canonicalize_clean, strip_windows_verbatim_prefix};
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -2270,85 +2271,6 @@ fn resolve_persona_route(persona: &str) -> (&'static str, Option<&'static str>) 
         other if other.starts_with("atelier-") => ("atelier", None),
         _ => ("overview", None),
     }
-}
-
-fn strip_windows_verbatim_prefix(path: PathBuf) -> PathBuf {
-    let Some(raw) = path.to_str() else {
-        return path;
-    };
-    let stripped = if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
-        if rest.is_empty() {
-            return path;
-        }
-        format!(r"\\{rest}")
-    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
-        let bytes = rest.as_bytes();
-        if bytes.len() < 3
-            || !bytes[0].is_ascii_alphabetic()
-            || bytes[1] != b':'
-            || (bytes[2] != b'\\' && bytes[2] != b'/')
-        {
-            return path;
-        }
-        rest.to_owned()
-    } else {
-        return path;
-    };
-    if stripped.len() > 248 {
-        return path;
-    }
-    let tail: Vec<&str> = if let Some(unc) = stripped.strip_prefix(r"\\") {
-        let mut parts = unc.split(['\\', '/']);
-        let server = parts.next().unwrap_or("");
-        let share = parts.next().unwrap_or("");
-        if server.is_empty() || share.is_empty() {
-            return path;
-        }
-        parts.collect()
-    } else {
-        stripped[3..].split(['\\', '/']).collect()
-    };
-    for seg in tail {
-        if seg.is_empty() {
-            continue;
-        }
-        if seg == "." || seg == ".." || seg.ends_with(' ') || seg.ends_with('.') {
-            return path;
-        }
-        let stem = seg.split('.').next().unwrap_or(seg).to_ascii_uppercase();
-        if matches!(
-            stem.as_str(),
-            "CON"
-                | "PRN"
-                | "AUX"
-                | "NUL"
-                | "COM1"
-                | "COM2"
-                | "COM3"
-                | "COM4"
-                | "COM5"
-                | "COM6"
-                | "COM7"
-                | "COM8"
-                | "COM9"
-                | "LPT1"
-                | "LPT2"
-                | "LPT3"
-                | "LPT4"
-                | "LPT5"
-                | "LPT6"
-                | "LPT7"
-                | "LPT8"
-                | "LPT9"
-        ) {
-            return path;
-        }
-    }
-    PathBuf::from(stripped)
-}
-
-fn canonicalize_clean(path: &Path) -> PathBuf {
-    strip_windows_verbatim_prefix(std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()))
 }
 
 fn normalize_workspace_path(workspace: &str) -> PathBuf {

@@ -39,6 +39,13 @@ impl DmrunApp {
             _ => "dark",
         };
         let display_refresh_hz = self.current_display_refresh_hz();
+        let locale_for_cache = UiLocale::from_code(&self.config.locale);
+        let cache_fallback_reason = self
+            .server_cache
+            .fallback_error
+            .as_ref()
+            .map(|e| e.localized(locale_for_cache))
+            .or_else(|| self.server_cache.fallback_reason.clone());
         let payload = serde_json::json!({
             "t": "native_settings_state",
             "themeMode": self.config.theme_mode.as_str(),
@@ -50,6 +57,18 @@ impl DmrunApp {
             "autoSaveReplayOnExit": self.config.auto_save_replay_on_exit,
             "standaloneGameWindows": self.config.standalone_game_windows,
             "developerMode": self.config.developer_mode,
+            "cache": {
+                "configuredDir": self.config.cache_dir,
+                "effectiveDir": self.server_cache.open_dir.display().to_string(),
+                "defaultDir": self.server_cache.default_dir.display().to_string(),
+                "isCustom": self.server_cache.is_custom,
+                "envOverride": self.server_cache.env_override,
+                "diskCacheDisabled": self.server_cache.disk_cache_disabled,
+                "fallbackActive": self.server_cache.fallback_reason.is_some(),
+                "fallbackReason": cache_fallback_reason,
+                "sizeBytes": self.cache_size_bytes,
+                "sizeScanning": self.cache_size_scanning,
+            },
             "render": {
                 "preset": self.config.render.preset,
                 "resolutionScale": self.config.render.resolution_scale,
@@ -122,6 +141,14 @@ impl DmrunApp {
         // and `--game-window` processes never clobber each other's render/audio/favorites/SSO edits.
         if !self.is_automated_run() {
             self.config.refresh_all_from_default();
+        }
+        let patched_cache_dir = payload
+            .get("cacheDir")
+            .or_else(|| payload.get("cache_dir"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string);
+        if patched_cache_dir.is_none() {
+            self.sync_cache_dir_from_config_if_changed();
         }
 
         if let Some(theme_str) = payload
@@ -527,7 +554,11 @@ impl DmrunApp {
             self.sync_native_host_preferences(&mut state);
             self.gpu_state = Some(state);
         }
-        self.push_settings_state();
+        if let Some(raw_cache_dir) = patched_cache_dir {
+            let _ = self.apply_cache_dir_change(&raw_cache_dir, true);
+        } else {
+            self.push_settings_state();
+        }
         if binary_view_toggled && matches!(self.screen, AppScreen::Workspace) && self.ws.is_some() {
             let loc = UiLocale::from_code(&self.config.locale);
             let (msg, action_lbl) = match loc {

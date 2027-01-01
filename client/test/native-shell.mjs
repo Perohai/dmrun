@@ -13,6 +13,8 @@ import {
   sanitizeTguiStorageValue,
 } from '../dist/native-shell.js';
 import { flatten, flattenState, icons } from '../dist/sprites.js';
+import { SettingsOverlay } from '../dist/settings-overlay.js';
+import { SUPPORTED_LOCALES } from '../dist/i18n-locales.js';
 
 const testDir = dirname(fileURLToPath(import.meta.url));
 const clientDir = resolve(testDir, '..');
@@ -3304,4 +3306,214 @@ test('late world_cache_scope re-renders docked browseroutput with scoped base hr
   const queued = shell.frameOutput.get(chatWin.frame)?.queue ?? [];
   assert.equal(queued.length, 1, 'early queued browseroutput:update must be preserved across scope upgrade');
   assert.equal(queued[0].func, 'update');
+});
+
+test('feat-379: native cache settings UI renders, emits actions, protects focus, and supports fallback/envOverride/7 locales', (t) => {
+  const { window, document, shell, sent } = createHarness(t);
+  shell.handleHostMessage({ t: 'native_mode', mode: 'launcher' });
+
+  // 1. Seed native_settings_state with cache metadata and open General settings tab.
+  shell.handleHostMessage({
+    t: 'native_settings_state',
+    themeMode: 'dark',
+    locale: 'en',
+    cache: {
+      configuredDir: '',
+      effectiveDir: '/home/user/.cache/dmrun-assets',
+      defaultDir: '/home/user/.cache/dmrun-assets',
+      isCustom: false,
+      envOverride: false,
+      diskCacheDisabled: false,
+      fallbackActive: false,
+      fallbackReason: null,
+      sizeBytes: null,
+      sizeScanning: true,
+    },
+  });
+  shell.settingsOverlay.open('general');
+
+  const group = document.getElementById('dm-cache-settings-group');
+  const input = document.getElementById('dm-cache-dir-input');
+  const badge = document.getElementById('dm-cache-size-badge');
+  const browseBtn = document.getElementById('dm-cache-browse-btn');
+  const applyBtn = document.getElementById('dm-cache-apply-btn');
+  const openBtn = document.getElementById('dm-cache-open-btn');
+  const resetBtn = document.getElementById('dm-cache-reset-btn');
+  const clearBtn = document.getElementById('dm-opt-clear-asset-cache');
+  const meta = document.getElementById('dm-cache-status-meta');
+  assert.ok(group && input && badge && browseBtn && applyBtn && openBtn && resetBtn && clearBtn && meta);
+  assert.equal(badge.textContent, 'Scanning…');
+  assert.equal(input.placeholder, '/home/user/.cache/dmrun-assets');
+  assert.equal(resetBtn.disabled, true, 'reset button disabled when already on default');
+
+  // 2. Focus input & type unsaved path; async size update AND structural update must not steal focus or wipe text!
+  input.focus();
+  input.value = 'D:\\Games\\DMRunCache';
+  shell.handleHostMessage({
+    t: 'native_settings_state',
+    locale: 'en',
+    cache: {
+      configuredDir: '',
+      effectiveDir: '/home/user/.cache/dmrun-assets',
+      defaultDir: '/home/user/.cache/dmrun-assets',
+      isCustom: false,
+      envOverride: false,
+      diskCacheDisabled: false,
+      fallbackActive: false,
+      fallbackReason: null,
+      sizeBytes: 15 * 1024 * 1024,
+      sizeScanning: false,
+    },
+  });
+  assert.equal(document.getElementById('dm-cache-dir-input'), input, 'in-place size update must keep input node');
+  assert.equal(document.activeElement, input, 'in-place size update must not steal focus');
+  assert.equal(input.value, 'D:\\Games\\DMRunCache', 'unsaved text must not be wiped');
+  assert.equal(badge.textContent, '15.0 MB');
+
+  // Even a structural settings change (directoryMirrors) defers while #dm-cache-dir-input is focused (isInlineFormInput).
+  shell.handleHostMessage({
+    t: 'native_settings_state',
+    locale: 'en',
+    directoryMirrors: ['https://mirror.example/api/v1/servers'],
+  });
+  assert.equal(document.getElementById('dm-cache-dir-input'), input, 'isInlineFormInput must defer structural rebuild');
+  assert.equal(input.value, 'D:\\Games\\DMRunCache');
+
+  // 3. Emit Apply, Browse, Open Folder, Clear Cache, and Reset actions.
+  sent.length = 0;
+  input.closest('form').dispatchEvent(new window.Event('submit', { bubbles: true, cancelable: true }));
+  browseBtn.click();
+  openBtn.click();
+  clearBtn.click();
+  assert.deepEqual(
+    sent.filter((m) => m.t === 'native_action'),
+    [
+      { t: 'native_action', action: 'set_cache_dir', payload: { path: 'D:\\Games\\DMRunCache' } },
+      { t: 'native_action', action: 'pick_cache_dir' },
+      { t: 'native_action', action: 'open_cache_dir' },
+      { t: 'native_action', action: 'clear_asset_cache' },
+    ],
+  );
+
+  // Blur input, then receive confirmed custom path from Rust -> updates input & enables Reset.
+  input.blur();
+  shell.handleHostMessage({
+    t: 'native_settings_state',
+    locale: 'en',
+    cache: {
+      configuredDir: '/mnt/ssd/dmrun-cache',
+      effectiveDir: '/mnt/ssd/dmrun-cache',
+      defaultDir: '/home/user/.cache/dmrun-assets',
+      isCustom: true,
+      envOverride: false,
+      diskCacheDisabled: false,
+      fallbackActive: false,
+      fallbackReason: null,
+      sizeBytes: 0,
+      sizeScanning: false,
+    },
+  });
+  const inputAfter = document.getElementById('dm-cache-dir-input');
+  const resetAfter = document.getElementById('dm-cache-reset-btn');
+  const badgeAfter = document.getElementById('dm-cache-size-badge');
+  assert.equal(inputAfter.value, '/mnt/ssd/dmrun-cache');
+  assert.equal(resetAfter.disabled, false);
+  assert.equal(badgeAfter.textContent, '0 B');
+
+  sent.length = 0;
+  resetAfter.click();
+  assert.deepEqual(
+    sent.filter((m) => m.t === 'native_action'),
+    [{ t: 'native_action', action: 'set_cache_dir', payload: { path: '' } }],
+  );
+
+  // 4. Fallback warning state & envOverride disabled state & diskCacheDisabled badge.
+  shell.handleHostMessage({
+    t: 'native_settings_state',
+    locale: 'en',
+    cache: {
+      configuredDir: '/mnt/missing-drive/cache',
+      effectiveDir: '/home/user/.cache/dmrun-assets',
+      defaultDir: '/home/user/.cache/dmrun-assets',
+      isCustom: false,
+      envOverride: false,
+      diskCacheDisabled: false,
+      fallbackActive: true,
+      fallbackReason: 'Permission denied',
+      sizeBytes: 2048,
+      sizeScanning: false,
+    },
+  });
+  const metaFallback = document.getElementById('dm-cache-status-meta');
+  assert.ok(metaFallback.classList.contains('warn'), 'fallbackActive must style meta as warning');
+  assert.ok(metaFallback.textContent.includes('Permission denied'));
+  assert.equal(document.getElementById('dm-cache-size-badge').textContent, '2.0 KB');
+
+  shell.handleHostMessage({
+    t: 'native_settings_state',
+    locale: 'en',
+    cache: {
+      configuredDir: '',
+      effectiveDir: '/env/override/cache',
+      defaultDir: '/home/user/.cache/dmrun-assets',
+      isCustom: true,
+      envOverride: true,
+      diskCacheDisabled: true,
+      fallbackActive: false,
+      fallbackReason: null,
+      sizeBytes: 0,
+      sizeScanning: false,
+    },
+  });
+  assert.equal(document.getElementById('dm-cache-dir-input').disabled, true, 'envOverride disables path input');
+  assert.equal(document.getElementById('dm-cache-browse-btn').disabled, true, 'envOverride disables browse');
+  assert.equal(document.getElementById('dm-cache-apply-btn').disabled, true, 'envOverride disables apply');
+  assert.equal(document.getElementById('dm-cache-reset-btn').disabled, true, 'envOverride disables reset');
+  assert.ok(document.getElementById('dm-cache-status-meta').classList.contains('accent'));
+  assert.ok(document.getElementById('dm-cache-size-badge').textContent.includes('DMRUN_DISK_CACHE'));
+
+  // 5. All 7 locales render non-empty localized cache copy.
+  for (const loc of SUPPORTED_LOCALES) {
+    shell.handleHostMessage({
+      t: 'native_settings_state',
+      locale: loc.code,
+      cache: {
+        configuredDir: '',
+        effectiveDir: '/cache/dmrun-assets',
+        defaultDir: '/cache/dmrun-assets',
+        isCustom: false,
+        envOverride: false,
+        diskCacheDisabled: false,
+        fallbackActive: false,
+        fallbackReason: null,
+        sizeBytes: 1024,
+        sizeScanning: false,
+      },
+    });
+    const lbl = document.querySelector('#dm-cache-settings-group .dm-cache-label')?.textContent?.trim();
+    const brw = document.getElementById('dm-cache-browse-btn')?.textContent?.trim();
+    const apl = document.getElementById('dm-cache-apply-btn')?.textContent?.trim();
+    const opn = document.getElementById('dm-cache-open-btn')?.textContent?.trim();
+    const rst = document.getElementById('dm-cache-reset-btn')?.textContent?.trim();
+    assert.ok(lbl && brw && apl && opn && rst, `all cache labels must be non-empty for locale ${loc.code}`);
+  }
+
+  // 6. Web Launcher mode (no native cache callbacks) MUST hide #dm-cache-settings-group.
+  const webMount = document.createElement('div');
+  document.body.append(webMount);
+  const webOverlay = new SettingsOverlay({
+    doc: document,
+    mount: webMount,
+    isNative: false,
+    locale: 'en',
+    callbacks: {
+      onUpdateSettings: () => {},
+      onSetTelemetryStream: () => {},
+      onSaveSsoProviders: () => {},
+      onSaveDirectoryMirrors: () => {},
+    },
+  });
+  t.after(() => webOverlay.dispose());
+  webOverlay.open('general');
+  assert.equal(webMount.querySelector('#dm-cache-settings-group'), null, 'Web Launcher must not render native cache controls');
 });

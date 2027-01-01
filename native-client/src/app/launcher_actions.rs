@@ -1963,6 +1963,31 @@ impl DmrunApp {
                 );
                 true
             }
+            "pick_cache_dir" => {
+                let initial_dir = payload
+                    .get("initialDir")
+                    .or_else(|| payload.get("initial_dir"))
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(PathBuf::from);
+                self.trigger_pick_cache_dir(initial_dir);
+                true
+            }
+            "set_cache_dir" => {
+                let raw = payload
+                    .get("path")
+                    .or_else(|| payload.get("cacheDir"))
+                    .or_else(|| payload.get("cache_dir"))
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("");
+                let _ = self.apply_cache_dir_change(raw, true);
+                true
+            }
+            "open_cache_dir" => {
+                self.trigger_open_cache_dir();
+                true
+            }
             _ => false,
         }
     }

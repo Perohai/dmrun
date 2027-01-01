@@ -207,6 +207,9 @@ pub struct LoopbackConfig {
     pub cooldown: Option<Arc<AdCooldownTracker>>,
     /// Whether to enable the on-disk static resource cache (default `true`).
     pub static_cache: bool,
+    /// Optional root directory override for the on-disk static resource cache
+    /// (`DMRUN_BRIDGE_CACHE_DIR` still takes precedence when set).
+    pub static_cache_dir: Option<PathBuf>,
 }
 
 impl LoopbackConfig {
@@ -218,6 +221,7 @@ impl LoopbackConfig {
             ad_policy: AdPolicy::compiled(),
             cooldown: None,
             static_cache: true,
+            static_cache_dir: None,
         }
     }
 }
@@ -266,7 +270,8 @@ impl LoopbackBridge {
             .unwrap_or(0);
 
         let static_cache = if config.static_cache {
-            StaticCache::for_upstream(&config.upstream).unwrap_or(None)
+            StaticCache::for_upstream_in(config.static_cache_dir.as_deref(), &config.upstream)
+                .unwrap_or(None)
         } else {
             None
         };

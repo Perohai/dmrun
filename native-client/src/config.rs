@@ -650,6 +650,11 @@ pub struct AppConfig {
     /// Runtime-only brand overrides loaded from `launcher-presets.json`.
     #[serde(skip)]
     pub preset_brand: PresetBrand,
+    /// Optional custom root directory for persistent server resource caches
+    /// (`dmrun-assets`, `dmrun-audio`, `dmrun-ui-cache`, `dmrun-bridge`).
+    /// Empty string uses the platform-default OS cache directories.
+    #[serde(default, alias = "cacheDir")]
+    pub cache_dir: String,
     /// Default local project workspace directory for embedded DMRun Studio / Atelier.
     #[serde(default)]
     pub studio_workspace: String,
@@ -735,6 +740,7 @@ impl Default for AppConfig {
             low_vram_auto_tuned_v5: false,
             vsync_fps_parity_v6_migrated: true,
             preset_brand: PresetBrand::default(),
+            cache_dir: String::new(),
             studio_workspace: String::new(),
             studio_remote_url: String::new(),
             studio_remote_token: String::new(),
@@ -1054,6 +1060,7 @@ impl AppConfig {
             self.name_tokens = disk.name_tokens;
             self.favorites = disk.favorites;
             self.recent_addresses = disk.recent_addresses;
+            self.cache_dir = disk.cache_dir;
             self.studio_workspace = disk.studio_workspace;
             self.studio_remote_url = disk.studio_remote_url;
             self.studio_remote_token = disk.studio_remote_token;
@@ -2120,6 +2127,48 @@ mod tests {
         assert!(manual.vsync_fps_parity_v6_migrated);
         assert!(!manual.render.vsync);
         assert_eq!(manual.render.max_fps, 120);
+    }
+
+    #[test]
+    fn cache_dir_defaults_aliases_and_syncs_across_windows() {
+        let legacy: AppConfig = serde_json::from_str(r#"{"player_name":"Engineer"}"#).unwrap();
+        assert_eq!(legacy.cache_dir, "");
+
+        let aliased: AppConfig =
+            serde_json::from_str(r#"{"cacheDir":"/data/dmrun-cache"}"#).unwrap();
+        assert_eq!(aliased.cache_dir, "/data/dmrun-cache");
+
+        let seq = ATOMIC_SAVE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "dmrun-cache-dir-cfg-{}-{seq}",
+            std::process::id()
+        ));
+        let path = dir.join("config.json");
+
+        let mut proc_a = AppConfig::default();
+        proc_a.save_to(&path).unwrap();
+
+        let mut proc_b = AppConfig::load_from(&path).unwrap();
+        proc_b
+            .update_file_merged(&path, |cfg| {
+                cfg.cache_dir = "/mnt/ssd/dmrun-cache".to_string();
+            })
+            .unwrap();
+
+        // Concurrent save of unrelated field in proc_a preserves proc_b's cache_dir.
+        proc_a
+            .update_file_merged(&path, |cfg| {
+                cfg.record_recent("https://station.example/");
+            })
+            .unwrap();
+        assert_eq!(proc_a.cache_dir, "/mnt/ssd/dmrun-cache");
+
+        // refresh_shared_from propagates cache_dir cleanly.
+        let mut stale = AppConfig::default();
+        assert!(stale.refresh_shared_from(&path));
+        assert_eq!(stale.cache_dir, "/mnt/ssd/dmrun-cache");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

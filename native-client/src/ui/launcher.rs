@@ -68,6 +68,9 @@ pub enum LauncherAction {
     SaveConfig,
     RegisterOsProtocol,
     ClearAssetCache,
+    PickCacheDir,
+    OpenCacheDir,
+    SetCacheDir(String),
     ToggleSettingsDrawer,
     OpenStudio {
         persona: String,

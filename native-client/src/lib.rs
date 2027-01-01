@@ -1,6 +1,7 @@
 pub mod agent_api;
 pub mod app;
 pub mod audio;
+pub mod cache_paths;
 pub mod config;
 pub mod delta_update;
 pub mod native_webview;

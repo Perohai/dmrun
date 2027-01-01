@@ -86,6 +86,19 @@ export interface NativeBackendsInfo {
   gpuDeviceType: string;
 }
 
+export interface NativeCacheSettingsInfo {
+  configuredDir: string;
+  effectiveDir: string;
+  defaultDir: string;
+  isCustom: boolean;
+  envOverride: boolean;
+  diskCacheDisabled: boolean;
+  fallbackActive: boolean;
+  fallbackReason?: string | null;
+  sizeBytes?: number | null;
+  sizeScanning?: boolean;
+}
+
 export interface WindowStateMsg {
   t: 'window_state';
   maximized: boolean;
@@ -105,6 +118,7 @@ export interface NativeSettingsStateMsg {
   autoSaveReplayOnExit?: boolean;
   standaloneGameWindows?: boolean;
   developerMode?: boolean;
+  cache?: NativeCacheSettingsInfo;
   render: NativeRenderSettings;
   audio: NativeAudioSettings;
   directoryMirrors: string[];
@@ -642,6 +656,9 @@ export type NativeActionKind =
   | 'set_telemetry_stream'
   | 'register_protocol'
   | 'clear_asset_cache'
+  | 'pick_cache_dir'
+  | 'set_cache_dir'
+  | 'open_cache_dir'
   | 'save_sso_providers'
   | 'save_directory_mirrors'
   | 'launcher_refresh_directory'

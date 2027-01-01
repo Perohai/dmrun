@@ -93,21 +93,45 @@ pub struct StaticCache {
 }
 
 impl StaticCache {
-    pub fn for_upstream(upstream: &str) -> io::Result<Option<Self>> {
-        let root = dmrun_core::settings::env_var_os("DMRUN_BRIDGE_CACHE_DIR")
+    pub fn default_root() -> Option<PathBuf> {
+        let os_cache = std::env::var_os(if cfg!(windows) {
+            "LOCALAPPDATA"
+        } else {
+            "XDG_CACHE_HOME"
+        })
+        .filter(|p| !p.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::home_dir().map(|home| home.join(".cache")))?;
+        Some(os_cache.join("dmrun").join("bridge"))
+    }
+
+    fn resolve_root(
+        env_override: Option<std::ffi::OsString>,
+        root_override: Option<&Path>,
+    ) -> Option<PathBuf> {
+        env_override
             .filter(|p| !p.is_empty())
             .map(PathBuf::from)
             .or_else(|| {
-                let os_cache = std::env::var_os(if cfg!(windows) {
-                    "LOCALAPPDATA"
-                } else {
-                    "XDG_CACHE_HOME"
-                })
-                .filter(|p| !p.is_empty())
-                .map(PathBuf::from)
-                .or_else(|| std::env::home_dir().map(|home| home.join(".cache")))?;
-                Some(os_cache.join("dmrun").join("bridge"))
-            });
+                root_override
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .map(Path::to_path_buf)
+            })
+            .or_else(Self::default_root)
+    }
+
+    pub fn for_upstream(upstream: &str) -> io::Result<Option<Self>> {
+        Self::for_upstream_in(None, upstream)
+    }
+
+    pub fn for_upstream_in(
+        root_override: Option<&Path>,
+        upstream: &str,
+    ) -> io::Result<Option<Self>> {
+        let root = Self::resolve_root(
+            dmrun_core::settings::env_var_os("DMRUN_BRIDGE_CACHE_DIR"),
+            root_override,
+        );
         let Some(root) = root else { return Ok(None) };
         let address = upstream
             .trim()
@@ -115,6 +139,10 @@ impl StaticCache {
             .to_ascii_lowercase();
         let namespace = format!("{:x}", Sha256::digest(address));
         Self::open(root.join("v2").join(namespace)).map(Some)
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
     }
 
     pub fn open(dir: PathBuf) -> io::Result<Self> {
@@ -673,5 +701,59 @@ mod tests {
         assert_eq!(parse_cache_filename(Some("index.v2")), None);
         assert_eq!(parse_cache_filename(Some("02-deadbeef.exe")), None);
         assert_eq!(parse_cache_filename(Some("02-deadbeef")), None);
+    }
+
+    #[test]
+    fn root_resolution_precedence_and_for_upstream_in_namespace_layout() -> io::Result<()> {
+        let base = tempfile::tempdir()?;
+        let env_dir = base.path().join("env-bridge");
+        let override_dir = base.path().join("override-bridge");
+
+        // Precedence: env > root_override > default_root()
+        assert_eq!(
+            StaticCache::resolve_root(
+                Some(env_dir.as_os_str().to_owned()),
+                Some(override_dir.as_path()),
+            ),
+            Some(env_dir.clone())
+        );
+        assert_eq!(
+            StaticCache::resolve_root(
+                Some(std::ffi::OsString::new()),
+                Some(override_dir.as_path()),
+            ),
+            Some(override_dir.clone())
+        );
+        assert_eq!(
+            StaticCache::resolve_root(None, Some(Path::new(""))),
+            StaticCache::default_root()
+        );
+        assert_eq!(
+            StaticCache::resolve_root(None, None),
+            StaticCache::default_root()
+        );
+
+        // When DMRUN_BRIDGE_CACHE_DIR is unset, for_upstream_in places v2/<sha256> and sessions/ under override_dir.
+        if dmrun_core::settings::env_var_os("DMRUN_BRIDGE_CACHE_DIR")
+            .filter(|p| !p.is_empty())
+            .is_none()
+        {
+            let cache = StaticCache::for_upstream_in(
+                Some(override_dir.as_path()),
+                "byond://Station.Example:1337",
+            )?
+            .expect("static cache opens under override dir");
+            let expected_ns = format!("{:x}", Sha256::digest("station.example:1337"));
+            assert_eq!(cache.dir(), override_dir.join("v2").join(&expected_ns));
+            assert!(cache.dir().is_dir());
+
+            let session_tmp = cache.sessions_tempdir()?;
+            assert!(
+                session_tmp.path().starts_with(override_dir.join("sessions")),
+                "sessions_tempdir must sit under <root>/sessions, got {}",
+                session_tmp.path().display()
+            );
+        }
+        Ok(())
     }
 }

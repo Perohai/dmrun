@@ -12,6 +12,7 @@ import type {
   GraphicsPresetId,
   NativeAudioSettings,
   NativeBackendsInfo,
+  NativeCacheSettingsInfo,
   NativeRenderSettings,
   NativeSettingsStateMsg,
   NativeTelemetryMsg,
@@ -105,6 +106,7 @@ export interface SettingsOverlayState {
   autoSaveReplayOnExit: boolean;
   standaloneGameWindows: boolean;
   developerMode: boolean;
+  cache?: NativeCacheSettingsInfo;
   render: OverlayRenderSettings;
   audio: OverlayAudioSettings;
   directoryMirrors: string[];
@@ -118,6 +120,9 @@ export interface SettingsOverlayCallbacks {
   onSetTelemetryStream: (enabled: boolean) => void;
   onRegisterProtocol?: () => void;
   onClearAssetCache?: () => void;
+  onPickCacheDir?: () => void;
+  onSetCacheDir?: (path: string) => void;
+  onOpenCacheDir?: () => void;
   onSaveSsoProviders: (providers: SsoProviderConfig[]) => void;
   onSaveDirectoryMirrors: (mirrors: string[], restoreDefaults?: boolean) => void;
   onCheckUpdate?: () => void;
@@ -243,6 +248,19 @@ const COPY = {
     tipRegisterProtocol: '在操作系统中注册 dmrun:// 与 dmruns:// 深度链接，点击网页服务器链接可直接唤起桌面客户端。',
     clearAssetCache: '清除本地资源缓存',
     tipClearAssetCache: '清除本地磁盘缓存的贴图、字体与音频资源并重新从服务器拉取，可用于排查贴图隐身或陈旧缓存。',
+    cacheDirTitle: '服务器资源缓存目录',
+    tipCacheDir: '自定义贴图、音频、界面资源与 BYOND 桥接缓存的保存位置（会在所选目录内自动创建 dmrun-* 子目录，清除缓存不会影响其他文件）。',
+    cacheDirPh: '默认系统缓存目录',
+    cacheBrowse: '浏览…',
+    cacheApply: '应用',
+    cacheOpenFolder: '打开目录',
+    cacheResetDefault: '恢复默认',
+    cacheScanning: '统计中…',
+    cacheDisabled: '已禁用 (DMRUN_DISK_CACHE)',
+    cacheEnvOverride: '当前由环境变量 DMRUN_CACHE_DIR 接管',
+    cacheFallbackWarn: '自定义缓存路径不可用，已临时回退至默认目录',
+    cacheActivePath: '当前目录',
+    cacheSubdirHint: '将在所选目录内自动创建 dmrun-* 子目录，清除缓存不会影响其他文件。',
     developerMode: '开发者模式',
     tipDeveloperMode: '开启后显示实时空间声学遥测、音频与 TGUI 后端信息、显卡与 Mega-Atlas 硬件性能诊断面板。',
     rendererQuality: '渲染与网络',
@@ -443,6 +461,19 @@ const COPY = {
     tipRegisterProtocol: 'Register dmrun:// and dmruns:// OS URL handlers so web server links open directly in the desktop client.',
     clearAssetCache: 'Clear Resource Cache',
     tipClearAssetCache: 'Clear cached sprites, fonts, and audio on disk and re-fetch fresh assets from the server.',
+    cacheDirTitle: 'Server Resource Cache',
+    tipCacheDir: 'Choose where downloaded sprites, audio, UI assets, and BYOND bridge caches are stored. Dedicated dmrun-* subfolders are created inside so clearing cache never touches other files.',
+    cacheDirPh: 'Default system cache directory',
+    cacheBrowse: 'Browse…',
+    cacheApply: 'Apply',
+    cacheOpenFolder: 'Open Folder',
+    cacheResetDefault: 'Reset to Default',
+    cacheScanning: 'Scanning…',
+    cacheDisabled: 'Disabled (DMRUN_DISK_CACHE)',
+    cacheEnvOverride: 'Overridden by DMRUN_CACHE_DIR',
+    cacheFallbackWarn: 'Custom cache path unavailable; using default directory',
+    cacheActivePath: 'Active path',
+    cacheSubdirHint: 'Dedicated dmrun-* subfolders are created inside; clearing cache never touches other files.',
     developerMode: 'Developer Mode',
     tipDeveloperMode: 'Show internal diagnostics including live spatial acoustics telemetry, audio/TGUI backend info, and GPU & Mega-Atlas metrics.',
     rendererQuality: 'Renderer & Network',
@@ -643,6 +674,19 @@ const COPY = {
     tipRegisterProtocol: '在作業系統中註冊 dmrun:// 與 dmruns:// 深度連結，點擊網頁伺服器連結即可直接喚起桌面用戶端。',
     clearAssetCache: '清除本機資源快取',
     tipClearAssetCache: '清除本機磁碟快取的貼圖、字型與音訊資源並重新從伺服器拉取，可用於排除貼圖異常或舊快取。',
+    cacheDirTitle: '伺服器資源快取目錄',
+    tipCacheDir: '自訂貼圖、音訊、介面資源與 BYOND 橋接快取的儲存位置（會在所選目錄內自動建立 dmrun-* 子目錄，清除快取不會影響其他檔案）。',
+    cacheDirPh: '預設系統快取目錄',
+    cacheBrowse: '瀏覽…',
+    cacheApply: '套用',
+    cacheOpenFolder: '開啟目錄',
+    cacheResetDefault: '還原預設',
+    cacheScanning: '統計中…',
+    cacheDisabled: '已停用 (DMRUN_DISK_CACHE)',
+    cacheEnvOverride: '目前由環境變數 DMRUN_CACHE_DIR 接管',
+    cacheFallbackWarn: '自訂快取路徑無法使用，已暫時回退至預設目錄',
+    cacheActivePath: '目前目錄',
+    cacheSubdirHint: '會在所選目錄內自動建立 dmrun-* 子目錄，清除快取不會影響其他檔案。',
     developerMode: '開發者模式',
     tipDeveloperMode: '開啟後顯示即時空間聲學遙測、音訊與 TGUI 後端資訊、顯示卡與 Mega-Atlas 硬體效能診斷面板。',
     rendererQuality: '算繪與網路',
@@ -843,6 +887,19 @@ const COPY = {
     tipRegisterProtocol: 'OS に dmrun:// と dmruns:// の URL ハンドラを登録し、Web のサーバーリンクから直接クライアントを起動できるようにします。',
     clearAssetCache: 'ローカルリソースキャッシュを削除',
     tipClearAssetCache: 'ディスクにキャッシュされたスプライト・フォント・音声を削除し、サーバーから再取得します。',
+    cacheDirTitle: 'サーバーリソースキャッシュ',
+    tipCacheDir: 'スプライト・音声・UI アセット・BYOND ブリッジのキャッシュ保存先を指定します（専用の dmrun-* サブフォルダを作成するため、削除時に他のファイルへ影響しません）。',
+    cacheDirPh: '既定のシステムキャッシュフォルダ',
+    cacheBrowse: '参照…',
+    cacheApply: '適用',
+    cacheOpenFolder: 'フォルダを開く',
+    cacheResetDefault: '既定に戻す',
+    cacheScanning: '計算中…',
+    cacheDisabled: '無効 (DMRUN_DISK_CACHE)',
+    cacheEnvOverride: '環境変数 DMRUN_CACHE_DIR で上書き中',
+    cacheFallbackWarn: 'カスタムキャッシュパスが無効なため既定フォルダを使用中',
+    cacheActivePath: '現在のパス',
+    cacheSubdirHint: '選択したフォルダ内に dmrun-* サブフォルダを作成します。キャッシュ削除で他のファイルは消えません。',
     developerMode: '開発者モード',
     tipDeveloperMode: 'リアルタイム空間音響テレメトリ、オーディオ／TGUI バックエンド情報、GPU と Mega-Atlas の診断パネルを表示します。',
     rendererQuality: 'レンダリングと通信',
@@ -1043,6 +1100,19 @@ const COPY = {
     tipRegisterProtocol: '운영체제에 dmrun:// 및 dmruns:// URL 핸들러를 등록해 웹 링크로 데스크톱 클라이언트를 바로 실행합니다.',
     clearAssetCache: '로컬 리소스 캐시 지우기',
     tipClearAssetCache: '디스크에 캐시된 스프라이트·글꼴·오디오를 삭제하고 서버에서 새로 불러옵니다.',
+    cacheDirTitle: '서버 리소스 캐시 경로',
+    tipCacheDir: '스프라이트·오디오·UI 리소스·BYOND 브리지 캐시 저장 위치를 변경합니다(전용 dmrun-* 하위 폴더가 생성되며 캐시 삭제 시 다른 파일에 영향을 주지 않습니다).',
+    cacheDirPh: '기본 시스템 캐시 폴더',
+    cacheBrowse: '찾아보기…',
+    cacheApply: '적용',
+    cacheOpenFolder: '폴더 열기',
+    cacheResetDefault: '기본값 복원',
+    cacheScanning: '계산 중…',
+    cacheDisabled: '비활성화 (DMRUN_DISK_CACHE)',
+    cacheEnvOverride: '환경 변수 DMRUN_CACHE_DIR 로 재정의됨',
+    cacheFallbackWarn: '사용자 지정 캐시 경로를 사용할 수 없어 기본 폴더를 사용 중',
+    cacheActivePath: '활성 경로',
+    cacheSubdirHint: '선택한 폴더 안에 전용 dmrun-* 하위 폴더가 생성되며, 캐시 삭제 시 다른 파일은 건드리지 않습니다.',
     developerMode: '개발자 모드',
     tipDeveloperMode: '실시간 공간 음향 텔레메트리, 오디오/TGUI 백엔드 정보, GPU 및 Mega-Atlas 성능 진단 패널을 표시합니다.',
     rendererQuality: '렌더링 및 네트워크',
@@ -1243,6 +1313,19 @@ const COPY = {
     tipRegisterProtocol: 'Зарегистрировать обработчики dmrun:// и dmruns:// в ОС, чтобы ссылки серверов открывались прямо в клиенте.',
     clearAssetCache: 'Очистить кэш ресурсов',
     tipClearAssetCache: 'Удалить локальный кэш спрайтов, шрифтов и аудио на диске и заново загрузить их с сервера.',
+    cacheDirTitle: 'Папка кэша ресурсов сервера',
+    tipCacheDir: 'Выберите папку для хранения кэша спрайтов, аудио, UI и моста BYOND (внутри создаются отдельные подпапки dmrun-*, очистка не затрагивает другие файлы).',
+    cacheDirPh: 'Системная папка кэша по умолчанию',
+    cacheBrowse: 'Обзор…',
+    cacheApply: 'Применить',
+    cacheOpenFolder: 'Открыть папку',
+    cacheResetDefault: 'По умолчанию',
+    cacheScanning: 'Подсчёт…',
+    cacheDisabled: 'Отключено (DMRUN_DISK_CACHE)',
+    cacheEnvOverride: 'Переопределено через DMRUN_CACHE_DIR',
+    cacheFallbackWarn: 'Пользовательский путь кэша недоступен; используется папка по умолчанию',
+    cacheActivePath: 'Активный путь',
+    cacheSubdirHint: 'Внутри выбранной папки создаются подпапки dmrun-*; очистка кэша не затрагивает другие файлы.',
     developerMode: 'Режим разработчика',
     tipDeveloperMode: 'Показать диагностику: живую пространственную акустику, аудио/TGUI бэкенды, GPU и статистику Mega-Atlas.',
     rendererQuality: 'Рендер и сеть',
@@ -1443,6 +1526,19 @@ const COPY = {
     tipRegisterProtocol: 'Registra dmrun:// y dmruns:// en el sistema para abrir enlaces de servidores directamente en el cliente de escritorio.',
     clearAssetCache: 'Limpiar caché de recursos',
     tipClearAssetCache: 'Elimina la caché local de sprites, fuentes y audio en disco y vuelve a descargarlos del servidor.',
+    cacheDirTitle: 'Caché de recursos del servidor',
+    tipCacheDir: 'Elige dónde guardar la caché de sprites, audio, UI y puente BYOND (se crean subcarpetas dmrun-* dedicadas; limpiar la caché nunca toca otros archivos).',
+    cacheDirPh: 'Carpeta de caché predeterminada del sistema',
+    cacheBrowse: 'Examinar…',
+    cacheApply: 'Aplicar',
+    cacheOpenFolder: 'Abrir carpeta',
+    cacheResetDefault: 'Restablecer',
+    cacheScanning: 'Calculando…',
+    cacheDisabled: 'Desactivado (DMRUN_DISK_CACHE)',
+    cacheEnvOverride: 'Anulado por DMRUN_CACHE_DIR',
+    cacheFallbackWarn: 'Ruta de caché personalizada no disponible; usando carpeta predeterminada',
+    cacheActivePath: 'Ruta activa',
+    cacheSubdirHint: 'Se crean subcarpetas dmrun-* dedicadas; limpiar la caché nunca toca otros archivos.',
     developerMode: 'Modo desarrollador',
     tipDeveloperMode: 'Muestra diagnósticos internos: telemetría acústica espacial, backends de audio/TGUI y métricas de GPU y Mega-Atlas.',
     rendererQuality: 'Renderizado y red',
@@ -1762,6 +1858,50 @@ function normalizeSsoProvider(raw: Record<string, unknown>): SsoProviderConfig {
   };
 }
 
+function normalizeCacheSettings(
+  raw: unknown,
+  prev?: NativeCacheSettingsInfo,
+): NativeCacheSettingsInfo | undefined {
+  if (!raw || typeof raw !== 'object') return prev;
+  const m = raw as Record<string, unknown>;
+  const hasSize = 'sizeBytes' in m || 'size_bytes' in m;
+  const rawSize = 'sizeBytes' in m ? m.sizeBytes : m.size_bytes;
+  const parsedSize = rawSize === null || rawSize === undefined || rawSize === '' || typeof rawSize === 'boolean'
+    ? null
+    : (Number.isFinite(Number(rawSize)) && Number(rawSize) >= 0 ? Number(rawSize) : null);
+  const rawFallbackReason = m.fallbackReason ?? m.fallback_reason;
+  return {
+    configuredDir: typeof (m.configuredDir ?? m.configured_dir) === 'string'
+      ? String(m.configuredDir ?? m.configured_dir)
+      : (prev?.configuredDir ?? ''),
+    effectiveDir: typeof (m.effectiveDir ?? m.effective_dir) === 'string'
+      ? String(m.effectiveDir ?? m.effective_dir)
+      : (prev?.effectiveDir ?? ''),
+    defaultDir: typeof (m.defaultDir ?? m.default_dir) === 'string'
+      ? String(m.defaultDir ?? m.default_dir)
+      : (prev?.defaultDir ?? ''),
+    isCustom: typeof (m.isCustom ?? m.is_custom) === 'boolean'
+      ? Boolean(m.isCustom ?? m.is_custom)
+      : Boolean(prev?.isCustom),
+    envOverride: typeof (m.envOverride ?? m.env_override) === 'boolean'
+      ? Boolean(m.envOverride ?? m.env_override)
+      : Boolean(prev?.envOverride),
+    diskCacheDisabled: typeof (m.diskCacheDisabled ?? m.disk_cache_disabled) === 'boolean'
+      ? Boolean(m.diskCacheDisabled ?? m.disk_cache_disabled)
+      : Boolean(prev?.diskCacheDisabled),
+    fallbackActive: typeof (m.fallbackActive ?? m.fallback_active) === 'boolean'
+      ? Boolean(m.fallbackActive ?? m.fallback_active)
+      : Boolean(prev?.fallbackActive),
+    fallbackReason: rawFallbackReason === null
+      ? null
+      : (typeof rawFallbackReason === 'string' ? rawFallbackReason : (prev?.fallbackReason ?? null)),
+    sizeBytes: hasSize ? parsedSize : (prev?.sizeBytes ?? null),
+    sizeScanning: typeof (m.sizeScanning ?? m.size_scanning) === 'boolean'
+      ? Boolean(m.sizeScanning ?? m.size_scanning)
+      : Boolean(prev?.sizeScanning),
+  };
+}
+
 export class SettingsOverlay {
   readonly doc: Document;
   readonly win: Window;
@@ -1796,6 +1936,7 @@ export class SettingsOverlay {
   private composing = false;
   private composingTarget: Element | null = null;
   private pendingRender: { resetScroll: boolean } | null = null;
+  private lastSyncedCacheDir = '';
   private readonly sliderRefs = new Map<string, MountedSliderRef>();
   private readonly inFlightSliderValues = new Map<string, number[]>();
   private readonly supersededSliderValues = new Map<string, number[]>();
@@ -2254,6 +2395,7 @@ export class SettingsOverlay {
       developerMode: typeof (msg.developerMode ?? msg.developer_mode) === 'boolean'
         ? Boolean(msg.developerMode ?? msg.developer_mode)
         : prevState.developerMode,
+      cache: normalizeCacheSettings(msg.cache, prevState.cache),
       render: {
         preset,
         resolutionScale: resolutionFactor(rawRender.resolutionScale ?? rawRender.resolution_scale ?? prevState.render.resolutionScale),
@@ -2639,7 +2781,7 @@ export class SettingsOverlay {
 
   private isInlineFormInput(el: Element | null): boolean {
     if (!el || !this.drawer.contains(el)) return false;
-    if (el.id === 'dm-mirror-input') return true;
+    if (el.id === 'dm-mirror-input' || el.id === 'dm-cache-dir-input') return true;
     return Boolean(
       el.closest('.dm-form-grid') &&
       (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.tagName === 'SELECT'),
@@ -2747,6 +2889,83 @@ export class SettingsOverlay {
     for (const id of this.sliderRefs.keys()) {
       if (this.activeDragSliderId === id) continue;
       this.syncSliderInPlace(id);
+    }
+
+    // Server cache controls (never steal focus or wipe unsaved path input)
+    this.syncCacheControlsInPlace();
+  }
+
+  private formatCacheSizeBadge(cache?: NativeCacheSettingsInfo): string {
+    if (cache?.diskCacheDisabled) return this.t('cacheDisabled');
+    if (typeof cache?.sizeBytes === 'number' && Number.isFinite(cache.sizeBytes)) {
+      return cache.sizeBytes <= 0 ? '0 B' : formatByteSize(cache.sizeBytes);
+    }
+    if (cache?.sizeScanning) return this.t('cacheScanning');
+    return this.t('cacheScanning');
+  }
+
+  private syncCacheControlsInPlace(forceInputSync = false): void {
+    const group = this.bodyEl.querySelector<HTMLElement>('#dm-cache-settings-group');
+    if (!group) return;
+    const cache = this.state.cache;
+    const envLocked = Boolean(cache?.envOverride);
+    const configuredDir = cache?.configuredDir ?? '';
+
+    const badge = group.querySelector<HTMLElement>('#dm-cache-size-badge');
+    if (badge) {
+      badge.textContent = this.formatCacheSizeBadge(cache);
+      badge.className = cache?.diskCacheDisabled
+        ? 'dm-updater-badge bad'
+        : cache?.sizeScanning && (cache.sizeBytes === null || cache.sizeBytes === undefined)
+          ? 'dm-updater-badge accent'
+          : 'dm-updater-badge';
+    }
+
+    const input = group.querySelector<HTMLInputElement>('#dm-cache-dir-input');
+    if (input) {
+      input.placeholder = cache?.defaultDir || this.t('cacheDirPh');
+      input.disabled = envLocked;
+      if (forceInputSync) {
+        input.value = configuredDir;
+        this.lastSyncedCacheDir = configuredDir;
+      } else if (this.doc.activeElement !== input && configuredDir !== this.lastSyncedCacheDir) {
+        input.value = configuredDir;
+        this.lastSyncedCacheDir = configuredDir;
+      }
+    }
+
+    const browseBtn = group.querySelector<HTMLButtonElement>('#dm-cache-browse-btn');
+    if (browseBtn) browseBtn.disabled = envLocked;
+
+    const applyBtn = group.querySelector<HTMLButtonElement>('#dm-cache-apply-btn');
+    if (applyBtn) applyBtn.disabled = envLocked;
+
+    const resetBtn = group.querySelector<HTMLButtonElement>('#dm-cache-reset-btn');
+    if (resetBtn) {
+      resetBtn.disabled = envLocked || (!cache?.isCustom && !configuredDir.trim());
+    }
+
+    const meta = group.querySelector<HTMLElement>('#dm-cache-status-meta');
+    if (meta) {
+      meta.className = 'dm-setting-meta dm-cache-meta';
+      if (cache?.fallbackActive) {
+        meta.classList.add('warn');
+        const reasonPart = cache.fallbackReason ? ` (${cache.fallbackReason})` : '';
+        const activePart = cache.effectiveDir ? ` · ${this.t('cacheActivePath')}: ${cache.effectiveDir}` : '';
+        meta.textContent = `${this.t('cacheFallbackWarn')}${reasonPart}${activePart}`;
+      } else if (cache?.envOverride) {
+        meta.classList.add('accent');
+        meta.textContent = cache.effectiveDir
+          ? `${this.t('cacheEnvOverride')} · ${cache.effectiveDir}`
+          : this.t('cacheEnvOverride');
+      } else if (cache?.diskCacheDisabled) {
+        meta.classList.add('warn');
+        meta.textContent = this.t('cacheDisabled');
+      } else if (cache?.effectiveDir) {
+        meta.textContent = `${this.t('cacheActivePath')}: ${cache.effectiveDir}`;
+      } else {
+        meta.textContent = this.t('cacheSubdirHint');
+      }
     }
   }
 
@@ -3190,7 +3409,115 @@ export class SettingsOverlay {
       card.append(regRow);
     }
 
-    if (this.callbacks.onClearAssetCache) {
+    const hasCacheDirControls = Boolean(
+      this.callbacks.onPickCacheDir || this.callbacks.onSetCacheDir || this.callbacks.onOpenCacheDir,
+    );
+    if (hasCacheDirControls) {
+      const group = this.el('div', 'dm-cache-group');
+      group.id = 'dm-cache-settings-group';
+
+      const header = this.el('div', 'dm-cache-header');
+      const label = this.attachTooltip(
+        this.el('span', 'dm-cache-label', this.t('cacheDirTitle')),
+        this.t('tipCacheDir'),
+      );
+      const badge = this.el('span', 'dm-updater-badge', this.formatCacheSizeBadge(this.state.cache));
+      badge.id = 'dm-cache-size-badge';
+      header.append(label, badge);
+
+      const form = this.el('form', 'dm-form-row dm-cache-input-row');
+      const input = this.el('input', 'dm-setting-input');
+      input.id = 'dm-cache-dir-input';
+      input.type = 'text';
+      input.autocomplete = 'off';
+      input.spellcheck = false;
+      input.setAttribute('aria-label', this.t('cacheDirTitle'));
+      form.append(input);
+
+      if (this.callbacks.onPickCacheDir) {
+        const browseBtn = this.el('button', 'dm-setting-btn', this.t('cacheBrowse'));
+        browseBtn.id = 'dm-cache-browse-btn';
+        browseBtn.type = 'button';
+        browseBtn.addEventListener('click', () => this.callbacks.onPickCacheDir?.());
+        form.append(browseBtn);
+      }
+
+      if (this.callbacks.onSetCacheDir) {
+        const applyBtn = this.el('button', 'dm-setting-btn primary', this.t('cacheApply'));
+        applyBtn.id = 'dm-cache-apply-btn';
+        applyBtn.type = 'submit';
+        form.append(applyBtn);
+        form.addEventListener('submit', (e) => {
+          e.preventDefault();
+          if (input.disabled) return;
+          this.callbacks.onSetCacheDir?.(input.value);
+        });
+      }
+
+      const meta = this.el('div', 'dm-setting-meta dm-cache-meta');
+      meta.id = 'dm-cache-status-meta';
+
+      const actions = this.el('div', 'dm-form-row dm-cache-actions');
+      if (this.callbacks.onOpenCacheDir) {
+        const openBtn = this.el('button', 'dm-setting-btn', this.t('cacheOpenFolder'));
+        openBtn.id = 'dm-cache-open-btn';
+        openBtn.type = 'button';
+        openBtn.addEventListener('click', () => this.callbacks.onOpenCacheDir?.());
+        actions.append(openBtn);
+      }
+      if (this.callbacks.onSetCacheDir) {
+        const resetBtn = this.el('button', 'dm-setting-btn', this.t('cacheResetDefault'));
+        resetBtn.id = 'dm-cache-reset-btn';
+        resetBtn.type = 'button';
+        resetBtn.addEventListener('click', () => this.callbacks.onSetCacheDir?.(''));
+        actions.append(resetBtn);
+      }
+      if (this.callbacks.onClearAssetCache) {
+        const cacheBtn = this.attachTooltip(
+          this.el('button', 'dm-setting-btn', this.t('clearAssetCache')),
+          this.t('tipClearAssetCache'),
+        );
+        cacheBtn.id = 'dm-opt-clear-asset-cache';
+        cacheBtn.type = 'button';
+        cacheBtn.addEventListener('click', () => this.callbacks.onClearAssetCache?.());
+        actions.append(cacheBtn);
+      }
+
+      group.append(header, form, meta, actions);
+      card.append(group);
+
+      // Populate live values onto the newly mounted group nodes directly.
+      const configuredDir = this.state.cache?.configuredDir ?? '';
+      input.value = configuredDir;
+      this.lastSyncedCacheDir = configuredDir;
+      input.placeholder = this.state.cache?.defaultDir || this.t('cacheDirPh');
+      const envLocked = Boolean(this.state.cache?.envOverride);
+      input.disabled = envLocked;
+      const browseBtnEl = group.querySelector<HTMLButtonElement>('#dm-cache-browse-btn');
+      if (browseBtnEl) browseBtnEl.disabled = envLocked;
+      const applyBtnEl = group.querySelector<HTMLButtonElement>('#dm-cache-apply-btn');
+      if (applyBtnEl) applyBtnEl.disabled = envLocked;
+      const resetBtnEl = group.querySelector<HTMLButtonElement>('#dm-cache-reset-btn');
+      if (resetBtnEl) resetBtnEl.disabled = envLocked || (!this.state.cache?.isCustom && !configuredDir.trim());
+      if (this.state.cache?.fallbackActive) {
+        meta.classList.add('warn');
+        const reasonPart = this.state.cache.fallbackReason ? ` (${this.state.cache.fallbackReason})` : '';
+        const activePart = this.state.cache.effectiveDir ? ` · ${this.t('cacheActivePath')}: ${this.state.cache.effectiveDir}` : '';
+        meta.textContent = `${this.t('cacheFallbackWarn')}${reasonPart}${activePart}`;
+      } else if (this.state.cache?.envOverride) {
+        meta.classList.add('accent');
+        meta.textContent = this.state.cache.effectiveDir
+          ? `${this.t('cacheEnvOverride')} · ${this.state.cache.effectiveDir}`
+          : this.t('cacheEnvOverride');
+      } else if (this.state.cache?.diskCacheDisabled) {
+        meta.classList.add('warn');
+        meta.textContent = this.t('cacheDisabled');
+      } else if (this.state.cache?.effectiveDir) {
+        meta.textContent = `${this.t('cacheActivePath')}: ${this.state.cache.effectiveDir}`;
+      } else {
+        meta.textContent = this.t('cacheSubdirHint');
+      }
+    } else if (this.callbacks.onClearAssetCache) {
       const cacheRow = this.el('div', 'dm-form-row');
       const cacheBtn = this.attachTooltip(
         this.el('button', 'dm-setting-btn', this.t('clearAssetCache')),

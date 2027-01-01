@@ -8,13 +8,42 @@ use std::collections::VecDeque;
 
 const MAX_SPARKLINE_SAMPLES: usize = 120;
 
+/// Snapshot of server resource cache settings passed to [`SettingsDrawerState::show`].
+#[derive(Debug, Clone, Default)]
+pub struct CacheSettingsView<'a> {
+    pub configured_dir: &'a str,
+    pub effective_dir: &'a str,
+    pub default_dir: &'a str,
+    pub is_custom: bool,
+    pub env_override: bool,
+    pub disk_cache_disabled: bool,
+    pub fallback_reason: Option<&'a str>,
+    pub size_bytes: Option<u64>,
+    pub size_scanning: bool,
+}
+
+fn format_cache_bytes(bytes: u64) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else if bytes < 1024 * 1024 * 1024 {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    } else {
+        format!("{:.2} GB", bytes as f64 / (1024.0 * 1024.0 * 1024.0))
+    }
+}
+
 /// Result returned by [`SettingsDrawerState::show`].
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct SettingsDrawerOutcome {
     pub changed: bool,
     pub animating: bool,
     pub register_protocol: bool,
     pub clear_asset_cache: bool,
+    pub pick_cache_dir: bool,
+    pub open_cache_dir: bool,
+    pub set_cache_dir: Option<String>,
 }
 
 /// Slide-over Glassmorphic Settings & Telemetry Drawer state.
@@ -23,6 +52,8 @@ pub struct SettingsDrawerState {
     frame_times_ms: VecDeque<f32>,
     pub last_fps: f32,
     pub acoustic_telemetry: AcousticTelemetry,
+    cache_dir_draft: String,
+    last_synced_cache_dir: String,
 }
 
 impl Default for SettingsDrawerState {
@@ -38,6 +69,8 @@ impl SettingsDrawerState {
             frame_times_ms: VecDeque::with_capacity(MAX_SPARKLINE_SAMPLES),
             last_fps: 60.0,
             acoustic_telemetry: AcousticTelemetry::default(),
+            cache_dir_draft: String::new(),
+            last_synced_cache_dir: String::new(),
         }
     }
 
@@ -108,6 +141,7 @@ impl SettingsDrawerState {
         telemetry: &RenderTelemetry,
         audio_backend: &str,
         webview_backend: &str,
+        cache: &CacheSettingsView<'_>,
     ) -> SettingsDrawerOutcome {
         let colors = crate::ui::theme::ThemeColors::for_ctx(ctx);
         let (t, animating) = self.drawer.step(dt);
@@ -117,12 +151,23 @@ impl SettingsDrawerState {
                 animating,
                 register_protocol: false,
                 clear_asset_cache: false,
+                pick_cache_dir: false,
+                open_cache_dir: false,
+                set_cache_dir: None,
             };
+        }
+
+        if cache.configured_dir != self.last_synced_cache_dir {
+            self.cache_dir_draft = cache.configured_dir.to_string();
+            self.last_synced_cache_dir = cache.configured_dir.to_string();
         }
 
         let mut changed = false;
         let mut register_protocol = false;
         let mut clear_asset_cache = false;
+        let mut pick_cache_dir = false;
+        let mut open_cache_dir = false;
+        let mut set_cache_dir: Option<String> = None;
         let cur_locale = *locale;
         let drawer_w = ctx.screen_rect().width().min(396.0);
         let screen = ctx.screen_rect();
@@ -257,19 +302,145 @@ impl SettingsDrawerState {
                                         {
                                             register_protocol = true;
                                         }
-                                        if ui
-                                            .button(locale.tr(
-                                                "清除本地资源缓存",
-                                                "Clear Resource Cache",
-                                            ))
-                                            .on_hover_text(locale.tr(
-                                                "清除本地磁盘缓存的贴图、字体与音频资源并重新从服务器拉取，可用于排查贴图异常或陈旧缓存。",
-                                                "Clear cached sprites, fonts, and audio on disk and re-fetch fresh assets from the server.",
-                                            ))
-                                            .clicked()
-                                        {
-                                            clear_asset_cache = true;
+                                        ui.add_space(4.0);
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                egui::RichText::new(locale.tr(
+                                                    "服务器资源缓存",
+                                                    "Server Resource Cache",
+                                                ))
+                                                .size(12.0)
+                                                .color(colors.text_primary),
+                                            );
+                                            ui.with_layout(
+                                                egui::Layout::right_to_left(egui::Align::Center),
+                                                |ui| {
+                                                    let badge = if cache.disk_cache_disabled {
+                                                        locale.tr("已禁用", "Disabled").to_string()
+                                                    } else if let Some(b) = cache.size_bytes {
+                                                        format_cache_bytes(b)
+                                                    } else if cache.size_scanning {
+                                                        locale.tr("计算中…", "Scanning…").to_string()
+                                                    } else {
+                                                        "0 B".to_string()
+                                                    };
+                                                    ui.label(
+                                                        egui::RichText::new(badge)
+                                                            .monospace()
+                                                            .size(10.5)
+                                                            .color(colors.text_muted),
+                                                    );
+                                                },
+                                            );
+                                        });
+                                        let editable = !cache.env_override;
+                                        ui.horizontal(|ui| {
+                                            let te = ui.add_enabled(
+                                                editable,
+                                                egui::TextEdit::singleline(
+                                                    &mut self.cache_dir_draft,
+                                                )
+                                                .desired_width((ui.available_width() - 120.0).max(110.0))
+                                                .hint_text(cache.default_dir),
+                                            );
+                                            if te.lost_focus()
+                                                && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                                            {
+                                                set_cache_dir = Some(self.cache_dir_draft.clone());
+                                            }
+                                            if ui
+                                                .add_enabled(
+                                                    editable,
+                                                    egui::Button::new(locale.tr("浏览…", "Browse…")),
+                                                )
+                                                .clicked()
+                                            {
+                                                pick_cache_dir = true;
+                                            }
+                                            if ui
+                                                .add_enabled(
+                                                    editable,
+                                                    egui::Button::new(locale.tr("应用", "Apply")),
+                                                )
+                                                .clicked()
+                                            {
+                                                set_cache_dir = Some(self.cache_dir_draft.clone());
+                                            }
+                                        });
+                                        if let Some(reason) = cache.fallback_reason {
+                                            ui.label(
+                                                egui::RichText::new(format!(
+                                                    "{} ({reason})",
+                                                    locale.tr(
+                                                        "自定义缓存路径不可用，已临时回退至默认目录",
+                                                        "Custom cache path unavailable; using default directory",
+                                                    )
+                                                ))
+                                                .size(10.5)
+                                                .color(colors.status_amber),
+                                            );
+                                        } else if cache.env_override {
+                                            ui.label(
+                                                egui::RichText::new(format!(
+                                                    "{}: {}",
+                                                    locale.tr(
+                                                        "当前由环境变量 DMRUN_CACHE_DIR 接管",
+                                                        "Overridden by DMRUN_CACHE_DIR",
+                                                    ),
+                                                    cache.effective_dir
+                                                ))
+                                                .monospace()
+                                                .size(10.5)
+                                                .color(colors.accent_cyan),
+                                            );
+                                        } else if !cache.effective_dir.is_empty() {
+                                            ui.label(
+                                                egui::RichText::new(format!(
+                                                    "{}: {}",
+                                                    locale.tr("当前目录", "Active path"),
+                                                    cache.effective_dir
+                                                ))
+                                                .monospace()
+                                                .size(10.5)
+                                                .color(colors.text_muted),
+                                            );
                                         }
+                                        ui.horizontal_wrapped(|ui| {
+                                            if ui
+                                                .button(locale.tr("打开目录", "Open Folder"))
+                                                .clicked()
+                                            {
+                                                open_cache_dir = true;
+                                            }
+                                            let can_reset = editable
+                                                && (cache.is_custom
+                                                    || !cache.configured_dir.is_empty());
+                                            if ui
+                                                .add_enabled(
+                                                    can_reset,
+                                                    egui::Button::new(locale.tr(
+                                                        "恢复默认",
+                                                        "Reset to Default",
+                                                    )),
+                                                )
+                                                .clicked()
+                                            {
+                                                set_cache_dir = Some(String::new());
+                                            }
+                                            if ui
+                                                .button(locale.tr(
+                                                    "清除本地资源缓存",
+                                                    "Clear Resource Cache",
+                                                ))
+                                                .on_hover_text(locale.tr(
+                                                    "清除本地磁盘缓存的贴图、字体与音频资源并重新从服务器拉取，可用于排查贴图异常或陈旧缓存。",
+                                                    "Clear cached sprites, fonts, and audio on disk and re-fetch fresh assets from the server.",
+                                                ))
+                                                .clicked()
+                                            {
+                                                clear_asset_cache = true;
+                                            }
+                                        });
                                         changed |= settings_checkbox(
                                             ui,
                                             developer_mode,
@@ -773,6 +944,9 @@ impl SettingsDrawerState {
             animating,
             register_protocol,
             clear_asset_cache,
+            pick_cache_dir,
+            open_cache_dir,
+            set_cache_dir,
         }
     }
 
@@ -1046,6 +1220,7 @@ mod tests {
                         &Default::default(),
                         "Rodio + Symphonia",
                         "windows-directcomposition-webview",
+                        &CacheSettingsView::default(),
                     );
                 },
             )
@@ -1109,6 +1284,7 @@ mod tests {
                         &Default::default(),
                         "audio",
                         "webview",
+                        &CacheSettingsView::default(),
                     );
                 },
             )
