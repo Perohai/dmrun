@@ -449,6 +449,7 @@ impl InputQueue {
 
     fn push(&mut self, queued: Instant, event: net::NetEvent) {
         use net::NetEvent::*;
+        #[cfg(unix)]
         if matches!(event, Turn(_)) {
             self.priority.push_back((queued, event));
             return;
@@ -4150,18 +4151,24 @@ address = "toml.example.com:8382"
         for conn in 21..=70u64 {
             q.push(now, net::NetEvent::Input { conn, text: r#"{"t":"move","dir":4}"#.into() });
         }
-        let (turn_tx, _turn_rx) = std::sync::mpsc::channel();
-        q.push(now, net::NetEvent::Turn(turn_tx));
+        #[cfg(unix)]
+        {
+            let (turn_tx, _turn_rx) = std::sync::mpsc::channel();
+            q.push(now, net::NetEvent::Turn(turn_tx));
+        }
 
         let mut slice = InputSlice::new(now, Duration::from_millis(50), 70, 70);
         let mut sim_now = now;
+        #[cfg(unix)]
         let mut turn_pop_idx: Option<usize> = None;
         let mut moves_served = 0usize;
         let mut topics_served = 0usize;
+        #[cfg_attr(not(unix), allow(unused_variables, unused_assignments))]
         let mut pops = 0usize;
         while let Some(ev) = q.pop(&mut slice, sim_now) {
             pops += 1;
             match ev {
+                #[cfg(unix)]
                 net::NetEvent::Turn(_) => turn_pop_idx = Some(pops),
                 net::NetEvent::Input { text, .. } if text.contains("\"t\":\"topic\"") => {
                     topics_served += 1;
@@ -4174,6 +4181,7 @@ address = "toml.example.com:8382"
                 _ => {}
             }
         }
+        #[cfg(unix)]
         assert_eq!(turn_pop_idx, Some(1), "NetEvent::Turn accept gate must pop before player lanes");
         assert_eq!(moves_served, 70, "all 70 player moves must be served without topic-storm starvation");
         assert!(topics_served > 0 && topics_served <= 16);
