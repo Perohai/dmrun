@@ -5146,6 +5146,7 @@ fn native_view_pixel_step_zero_t38_cache_stability_and_slow_socket_pacing() {
 
     // Initial warmup view for every client.
     vm.tick_count += 1;
+    vm.tick_start = Instant::now();
     vm.send_views();
     for rx in &rxs {
         while rx.try_recv().is_ok() {}
@@ -5160,6 +5161,7 @@ fn native_view_pixel_step_zero_t38_cache_stability_and_slow_socket_pacing() {
     for step in 1..=4i32 {
         vm.tick_count += 1;
         vm.time += 0.5;
+        vm.tick_start = Instant::now();
         let tmp = create(&mut vm, "/datum/ephemeral");
         vm.destroy_without_del(tmp);
         for &m in &mobs {
