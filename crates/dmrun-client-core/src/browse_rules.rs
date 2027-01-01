@@ -146,18 +146,64 @@ fn is_headless_background_lower(id_lower: &str) -> bool {
     )
 }
 
-fn is_docked_skin_lower(id_lower: &str) -> bool {
+/// Returns `true` when a browser control ID / leaf identifies a standard docked chat panel
+/// (`browseroutput`, Paradise's `chat_panel` / `output_browser`, `chatbrowser`, `tgui_panel`, etc.).
+pub fn is_docked_chat_browser_leaf(id: &str) -> bool {
+    let lower = id.trim().to_ascii_lowercase();
+    let leaf = lower.rsplit('.').next().unwrap_or(&lower);
     matches!(
-        id_lower,
+        leaf,
         "browseroutput"
-            | "statbrowser"
-            | "statusbrowser"
-            | "infobrowser"
-            | "output_browser.browseroutput"
-            | "outputwindow.browseroutput"
-            | "statwindow.statbrowser"
-    ) || id_lower.starts_with("outputwindow.")
+            | "chat_panel"
+            | "chatpanel"
+            | "chat_browser"
+            | "chatbrowser"
+            | "chat_output"
+            | "chatoutput"
+            | "output_browser"
+            | "outputbrowser"
+            | "tgui_panel"
+            | "tguipanel"
+    )
+}
+
+fn is_chat_window_name(win_lower: &str) -> bool {
+    matches!(
+        win_lower,
+        "output"
+            | "outputwindow"
+            | "output_window"
+            | "outputbrowser"
+            | "output_browser"
+            | "outputpane"
+            | "output_pane"
+            | "outputpanel"
+            | "output_panel"
+            | "chat"
+            | "chatwindow"
+            | "chat_window"
+            | "chatbrowser"
+            | "chat_browser"
+            | "chatpane"
+            | "chat_pane"
+            | "chatpanel"
+            | "chat_panel"
+    )
+}
+
+fn is_docked_skin_lower(id_lower: &str) -> bool {
+    is_docked_chat_browser_leaf(id_lower)
+        || matches!(
+            id_lower,
+            "statbrowser"
+                | "statusbrowser"
+                | "infobrowser"
+                | "statwindow.statbrowser"
+        )
+        || id_lower.starts_with("outputwindow.")
         || id_lower.starts_with("output_browser.")
+        || id_lower.starts_with("chatwindow.")
+        || id_lower.starts_with("chat_browser.")
         || id_lower.starts_with("statwindow.")
         || id_lower.starts_with("statuswindow.")
         || id_lower.starts_with("infowindow.")
@@ -192,7 +238,10 @@ pub fn is_initially_hidden_control(id: &str) -> bool {
 pub fn is_known_docked_panel(leaf: &str, win: &str) -> bool {
     let leaf_lower = leaf.trim().to_ascii_lowercase();
     let win_lower = win.trim().to_ascii_lowercase();
-    if matches!(leaf_lower.as_str(), "browseroutput" | "statbrowser") {
+    if is_docked_chat_browser_leaf(&leaf_lower)
+        || is_chat_window_name(&win_lower)
+        || leaf_lower == "statbrowser"
+    {
         return true;
     }
     let is_status_name = |s: &str| {
@@ -483,6 +532,9 @@ mod tests {
         // 2. Docked skin browsers -> real side-panel iframes (NOT always-hidden utilities)
         for id in [
             "browseroutput",
+            "chat_panel",
+            "output_browser",
+            "output_browser.chat_panel",
             "OutputWindow.BrowserOutput",
             "output_browser.browseroutput",
             "statbrowser",
@@ -493,6 +545,11 @@ mod tests {
             assert!(!is_utility_browser_id(id), "{id} must not be always-hidden utility");
             assert!(!is_always_hidden_utility(id), "{id} must not be always-hidden utility");
         }
+        assert!(is_docked_chat_browser_leaf("chat_panel"));
+        assert!(is_docked_chat_browser_leaf("output_browser.chat_panel"));
+        assert!(is_known_docked_panel("chat_panel", "output_browser"));
+        assert!(is_known_docked_panel("browser", "output_browser"));
+        assert!(!is_known_docked_panel("browser", "tgui_say"));
 
         // 3. Map overlay browsers -> real transparent/anchored iframes over #stage
         for id in [

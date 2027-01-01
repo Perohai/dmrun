@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { activeSkinMacros, controlBox, editSkinMacros, isDetachedParent, loadSkinMacros, mapOverlayControls, mapPaneShown, parseWinsetParams, runtimeMapControl, skinMacroProperty, skinMacroWildcardProperties, skinTopActionButtons, skinWindowOptions } from '../dist/skin.js';
+import { activeSkinMacros, controlBox, dockedBrowserPanel, editSkinMacros, isDetachedParent, loadSkinMacros, mapOverlayControls, mapPaneShown, parseWinsetParams, runtimeMapControl, skinBrowserAliases, skinMacroProperty, skinMacroWildcardProperties, skinTopActionButtons, skinWindowOptions } from '../dist/skin.js';
 import { clampBounds, FloatingWindowManager, raiseWindow, resizeBounds, snapBounds } from '../dist/window-manager.js';
 
 const bounds = { x: 40, y: 50, width: 300, height: 200 };
@@ -431,4 +431,82 @@ test('skinTopActionButtons projects embedded toolbar panes, filters input pushbo
       { id: 'reconnect', label: 'Reconnect', checked: false, bg: undefined, tip: undefined },
     ],
   );
+});
+
+test('dockedBrowserPanel and skinBrowserAliases dock Paradise output_browser.chat_panel without colliding with tgui_say', () => {
+  const paradiseSkin = {
+    windows: {
+      outputwindow: {
+        elems: [
+          { id: 'outputwindow', type: 'MAIN', 'is-pane': 'true' },
+          { id: 'legacy_output_selector', type: 'CHILD', left: 'output_legacy' },
+        ],
+      },
+      output_legacy: {
+        elems: [
+          { id: 'output_legacy', type: 'MAIN', 'is-pane': 'true' },
+          { id: 'output', type: 'OUTPUT', 'is-default': 'true' },
+        ],
+      },
+      output_browser: {
+        elems: [
+          { id: 'output_browser', type: 'MAIN', pos: '0,0', size: '640x456', 'is-pane': 'true' },
+          { id: 'chat_panel', type: 'BROWSER', pos: '0,0', size: '640x456' },
+        ],
+      },
+      infowindow: {
+        elems: [
+          { id: 'infowindow', type: 'MAIN', 'is-pane': 'true' },
+          { id: 'statbrowser', type: 'BROWSER' },
+        ],
+      },
+      tgui_say: {
+        elems: [
+          { id: 'tgui_say', type: 'MAIN', 'is-visible': 'false' },
+          { id: 'browser', type: 'BROWSER' },
+        ],
+      },
+    },
+  };
+
+  assert.equal(dockedBrowserPanel('chat_panel', paradiseSkin), 'chat');
+  assert.equal(dockedBrowserPanel('output_browser', paradiseSkin), 'chat');
+  assert.equal(dockedBrowserPanel('output_browser.chat_panel', paradiseSkin), 'chat');
+  assert.equal(dockedBrowserPanel('chat_panel', null), 'chat');
+  assert.equal(dockedBrowserPanel('statbrowser', paradiseSkin), 'stat');
+  assert.equal(dockedBrowserPanel('tgui_say', paradiseSkin), undefined);
+  assert.equal(dockedBrowserPanel('tgui_say.browser', paradiseSkin), undefined);
+
+  const aliases = skinBrowserAliases(paradiseSkin, new Map());
+  assert.equal(aliases.get('output_browser.chat_panel'), 'chat_panel');
+  assert.equal(aliases.get('output_browser'), 'chat_panel');
+  assert.equal(aliases.get('chat_panel'), 'chat_panel');
+  assert.equal(aliases.get('tgui_say.browser'), 'tgui_say');
+  assert.equal(aliases.get('tgui_say'), 'tgui_say');
+
+  // Generic `browser` leaf inside `output_browser` alongside `tgui_say.browser` must dock without aliasing `tgui_say`!
+  const genericChatSkin = {
+    windows: {
+      output_browser: {
+        elems: [
+          { id: 'output_browser', type: 'MAIN', 'is-pane': 'true' },
+          { id: 'browser', type: 'BROWSER' },
+        ],
+      },
+      tgui_say: {
+        elems: [
+          { id: 'tgui_say', type: 'MAIN', 'is-visible': 'false' },
+          { id: 'browser', type: 'BROWSER' },
+        ],
+      },
+    },
+  };
+  assert.equal(dockedBrowserPanel('output_browser.browser', genericChatSkin), 'chat');
+  assert.equal(dockedBrowserPanel('output_browser', genericChatSkin), 'chat');
+  assert.equal(dockedBrowserPanel('tgui_say.browser', genericChatSkin), undefined);
+  assert.equal(dockedBrowserPanel('browser', genericChatSkin), undefined);
+  const genericAliases = skinBrowserAliases(genericChatSkin, new Map());
+  assert.equal(genericAliases.get('output_browser.browser'), 'output_browser');
+  assert.equal(genericAliases.get('output_browser'), 'output_browser');
+  assert.equal(genericAliases.get('tgui_say.browser'), 'tgui_say');
 });

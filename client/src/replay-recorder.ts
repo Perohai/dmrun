@@ -1,6 +1,7 @@
 import type { ServerMsg, ViewMsg } from './protocol.js';
 import { encodeReplay, FLAG_POV_SINGLE_VIEW, type ReplayAssets, type ReplaySegmentBody, type ReplayStatSnapshot, type ReplayTick } from './replay-format.js';
 import { deflateSync, inflateSync } from 'fflate';
+import { isDockedChatBrowserName } from './skin.js';
 
 const utf8 = new TextEncoder(), decoder = new TextDecoder();
 const PERIOD = 50;
@@ -85,7 +86,7 @@ export function extractReplayChatMessages(control: string | undefined, text: str
     if (colon >= 0) {
       const target = ctrl.slice(0, colon).trim().toLowerCase();
       const leaf = target.split('.').pop() ?? target;
-      if (leaf === 'browseroutput') {
+      if (isDockedChatBrowserName(target)) {
         try {
           const decoded = decodeURIComponent(text.replace(/\+/g, ' '));
           const parsed = JSON.parse(decoded);
@@ -106,7 +107,7 @@ export function extractReplayChatMessages(control: string | undefined, text: str
     const lower = ctrl.toLowerCase();
     const leaf = lower.split('.').pop() ?? lower;
     if (
-      leaf === 'browseroutput' || leaf === 'statbrowser' || leaf === 'asset_cache_browser' ||
+      isDockedChatBrowserName(lower) || leaf === 'statbrowser' || leaf === 'asset_cache_browser' ||
       leaf === 'tooltip' || leaf === 'tgui_say' || leaf === 'commandbar_spy' ||
       leaf === 'escape_menu' || leaf === 'nova_title_browser' || leaf.startsWith('tgui-window-')
     ) {

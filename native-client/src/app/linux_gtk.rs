@@ -702,7 +702,8 @@ impl DmrunApp {
         let mut last_vsync: Option<Instant> = None;
         let mut last_sample: Option<Instant> = None;
         let mut last_render = Instant::now() - Duration::from_millis(20);
-        let mut last_fps_sample = Instant::now();
+        let mut cairo_frame_tracker = FrameTimeTracker::new();
+        let mut last_cairo_submit: Option<Instant> = None;
         let mut next_present_at: Option<Instant> = None;
         let mut feedback_samples: Vec<f32> = Vec::with_capacity(64);
         let poll_interval = linux_gtk_poll_interval(is_game_window, is_wayland_threaded);
@@ -776,9 +777,25 @@ impl DmrunApp {
                     }
                 }
                 if presented_async {
-                    let sample_ms = (now - last_fps_sample).as_secs_f32() * 1000.0;
-                    last_fps_sample = now;
-                    if sample_ms > 0.25 {
+                    let is_sw = app.cached_gpu_info.is_software();
+                    let eff_max = effective_max_fps(app.config.render.max_fps, is_sw);
+                    let eff_vsync = effective_swapchain_vsync(app.config.render.vsync, eff_max);
+                    let tgt_iv = compute_target_frame_interval(
+                        eff_max,
+                        eff_vsync,
+                        app.cached_gpu_info.is_low_vram(),
+                        app.window_focused,
+                    );
+                    let work_ms = last_cairo_submit
+                        .map_or(dt * 1000.0, |t0| now.saturating_duration_since(t0).as_secs_f32() * 1000.0);
+                    cairo_frame_tracker.sync_pacing_state(now, eff_vsync, tgt_iv, app.window_focused);
+                    if let Some(sample_ms) = cairo_frame_tracker.on_frame_presented(
+                        now,
+                        work_ms,
+                        from_vsync,
+                        eff_vsync,
+                        tgt_iv,
+                    ) {
                         app.record_frame_sample(sample_ms);
                     }
                 }
@@ -1300,6 +1317,15 @@ impl DmrunApp {
                             from_vsync,
                             app.window_focused,
                         );
+                        cairo_frame_tracker.sync_pacing_state(
+                            now,
+                            effective_vsync,
+                            target_interval,
+                            app.window_focused,
+                        );
+                        if skip_occluded {
+                            cairo_frame_tracker.on_idle_or_occlusion(now);
+                        }
                         let edge = timing.map_or(now, |tick| tick.edge);
                         let should_draw = cairo_vsync_ok
                             && !skip_occluded
@@ -1441,11 +1467,13 @@ impl DmrunApp {
                                     DpiScale::new(gtk_scale as f32),
                                 )
                             {
-                                if from_vsync && !presented_async {
-                                    let sample_ms =
-                                        (now - last_fps_sample).as_secs_f32() * 1000.0;
-                                    last_fps_sample = now;
-                                    if sample_ms > 0.25 {
+                                if !presented_async {
+                                    if let Some(sample_ms) = cairo_frame_tracker.on_static_skip(
+                                        now,
+                                        from_vsync,
+                                        effective_vsync,
+                                        target_interval,
+                                    ) {
                                         app.record_frame_sample(sample_ms);
                                     }
                                 }
@@ -1484,15 +1512,18 @@ impl DmrunApp {
                                         .encode_async_readback(&gpu.device, &mut encoder);
                                     gpu.queue.submit(Some(encoder.finish()));
                                     if let Some(slot_idx) = slot {
+                                        last_cairo_submit = Some(now);
                                         compositor.begin_async_readback_map(slot_idx);
                                         *presented_size = Some((present_size[0], present_size[1]));
                                         *stage_changed_since_present = false;
                                     }
-                                } else if from_vsync && !presented_async {
-                                    let sample_ms =
-                                        (now - last_fps_sample).as_secs_f32() * 1000.0;
-                                    last_fps_sample = now;
-                                    if sample_ms > 0.25 {
+                                } else if !presented_async {
+                                    if let Some(sample_ms) = cairo_frame_tracker.on_static_skip(
+                                        now,
+                                        from_vsync,
+                                        effective_vsync,
+                                        target_interval,
+                                    ) {
                                         app.record_frame_sample(sample_ms);
                                     }
                                 }

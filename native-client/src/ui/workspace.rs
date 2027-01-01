@@ -747,7 +747,7 @@ impl WorkspaceState {
             if let Some((target, _func)) = ctrl.split_once(':') {
                 let target_lower = target.trim().to_ascii_lowercase();
                 let leaf = target_lower.rsplit('.').next().unwrap_or(&target_lower);
-                if leaf == "browseroutput" {
+                if dmrun_client_core::browse_rules::is_docked_chat_browser_leaf(leaf) {
                     self.tgui_chat_ready = true;
                     for html in decode_tgui_chat_messages(text) {
                         self.push_chat_dedup(true, &html);
@@ -765,17 +765,18 @@ impl WorkspaceState {
 
             let ctrl_lower = ctrl.to_ascii_lowercase();
             let leaf = ctrl_lower.rsplit('.').next().unwrap_or(&ctrl_lower);
-            if matches!(
-                leaf,
-                "browseroutput"
-                    | "statbrowser"
-                    | "asset_cache_browser"
-                    | "tooltip"
-                    | "tgui_say"
-                    | "commandbar_spy"
-                    | "escape_menu"
-                    | "nova_title_browser"
-            ) || leaf.starts_with("tgui-window-")
+            if dmrun_client_core::browse_rules::is_docked_chat_browser_leaf(leaf)
+                || matches!(
+                    leaf,
+                    "statbrowser"
+                        | "asset_cache_browser"
+                        | "tooltip"
+                        | "tgui_say"
+                        | "commandbar_spy"
+                        | "escape_menu"
+                        | "nova_title_browser"
+                )
+                || leaf.starts_with("tgui-window-")
             {
                 return;
             }
@@ -973,7 +974,7 @@ impl WorkspaceState {
         let mut actions = Vec::new();
         let mut animating = false;
 
-        if webview.is_docked_browser_ready("browseroutput") {
+        if webview.is_any_docked_chat_ready() {
             self.tgui_chat_ready = true;
         }
         // Apply any `.winset` and `.output` mutations emitted by local macros to the WebView host too.

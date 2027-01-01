@@ -762,6 +762,12 @@ impl WebViewHost {
         self.docked_ready.contains(&lower) || self.docked_ready.contains(leaf)
     }
 
+    pub fn is_any_docked_chat_ready(&self) -> bool {
+        self.docked_ready
+            .iter()
+            .any(|id| dmrun_client_core::browse_rules::is_docked_chat_browser_leaf(id))
+    }
+
     /// Enable or disable the out-of-process native `dmrun-webview-host` companion.
     /// Automated/headless runs keep this `false` so zero OS windows are ever created.
     pub fn set_native_host_enabled(&mut self, enabled: bool) {
@@ -1526,15 +1532,16 @@ impl WebViewHost {
             return;
         }
 
-        // 2. Docked chat browser (`browseroutput` / TG `tgui_panel` or legacy `chatOutput`)
-        if leaf == "browseroutput" {
+        // 2. Docked chat browser (`browseroutput`, Paradise `chat_panel`, etc.)
+        if dmrun_client_core::browse_rules::is_docked_chat_browser_leaf(leaf) {
             if is_tgui {
-                self.docked_ready.insert("browseroutput".to_string());
-                let _ = self.ipc_tx.send(WebViewAction::Topic(
-                    "?tgui=1&window_id=browseroutput&type=ready".to_string(),
-                ));
+                self.docked_ready.insert(leaf.to_string());
+                let wire_id = extract_tgui_window_id_meta(html).unwrap_or_else(|| leaf.to_string());
+                let _ = self.ipc_tx.send(WebViewAction::Topic(format!(
+                    "?tgui=1&window_id={wire_id}&type=ready"
+                )));
             } else if html.contains("chatOutput") && html.contains("doneLoading") {
-                self.docked_ready.insert("browseroutput".to_string());
+                self.docked_ready.insert(leaf.to_string());
                 let _ = self.ipc_tx.send(WebViewAction::Topic(
                     "?action=ehjax&type=datum&datum=chatOutput&proc=doneLoading".to_string(),
                 ));

@@ -217,7 +217,7 @@ pub(crate) fn extract_replay_chat_messages(control: Option<&str>, text: &str) ->
         if let Some((target, _func)) = ctrl.split_once(':') {
             let target_lower = target.trim().to_ascii_lowercase();
             let leaf = target_lower.rsplit('.').next().unwrap_or(&target_lower);
-            if leaf == "browseroutput" {
+            if dmrun_client_core::browse_rules::is_docked_chat_browser_leaf(leaf) {
                 return crate::ui::workspace::decode_tgui_chat_messages(text)
                     .into_iter()
                     .filter(|m| !is_raw_tgui_ipc_payload(m))
@@ -227,17 +227,18 @@ pub(crate) fn extract_replay_chat_messages(control: Option<&str>, text: &str) ->
         }
         let ctrl_lower = ctrl.to_ascii_lowercase();
         let leaf = ctrl_lower.rsplit('.').next().unwrap_or(&ctrl_lower);
-        if matches!(
-            leaf,
-            "browseroutput"
-                | "statbrowser"
-                | "asset_cache_browser"
-                | "tooltip"
-                | "tgui_say"
-                | "commandbar_spy"
-                | "escape_menu"
-                | "nova_title_browser"
-        ) || leaf.starts_with("tgui-window-")
+        if dmrun_client_core::browse_rules::is_docked_chat_browser_leaf(leaf)
+            || matches!(
+                leaf,
+                "statbrowser"
+                    | "asset_cache_browser"
+                    | "tooltip"
+                    | "tgui_say"
+                    | "commandbar_spy"
+                    | "escape_menu"
+                    | "nova_title_browser"
+            )
+            || leaf.starts_with("tgui-window-")
         {
             return Vec::new();
         }

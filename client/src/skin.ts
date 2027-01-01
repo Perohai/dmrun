@@ -323,14 +323,48 @@ export function controlBox(c: MapControl, width: number, height: number, live?: 
   return [left, top, Math.max(0, right - left), Math.max(0, bottom - top)];
 }
 
-/** Dock the traditional browser outputs and browser controls in status panes. */
+const STATUS_BROWSER_NAME = /^(?:stat|status|info)(?:[_-]?(?:browser|window|pane|panel))?$/i;
+const CHAT_BROWSER_NAME = /^(?:browseroutput|chat[_-]?(?:panel|browser|output)|output[_-]?browser|tgui[_-]?panel)$/i;
+const CHAT_WINDOW_NAME = /^(?:output|chat)(?:[_-]?(?:browser|window|pane|panel))?$/i;
+const GENERIC_BROWSER_LEAF = /^(?:browser|main)$/i;
+
+/** True when a browser control leaf/name identifies a standard docked chat panel (e.g. TG `browseroutput`, Paradise `chat_panel` / `output_browser`). */
+export function isDockedChatBrowserName(id: string): boolean {
+  const lower = id.trim().toLowerCase();
+  if (!lower) return false;
+  const leaf = lower.split('.').at(-1)!;
+  return CHAT_BROWSER_NAME.test(leaf) || CHAT_BROWSER_NAME.test(lower);
+}
+
+/** Dock the traditional browser outputs and browser controls in status and chat panes. */
 export function dockedBrowserPanel(id: string, skin: Skin | null): 'stat' | 'chat' | undefined {
-  if (id === 'browseroutput') return 'chat';
-  if (id === 'statbrowser') return 'stat';
-  const statusName = /^(?:stat|status|info)(?:browser|window|pane)?$/i;
+  const lower = id.trim().toLowerCase();
+  if (!lower) return undefined;
+  const dot = lower.lastIndexOf('.');
+  const prefix = dot >= 0 ? lower.slice(0, dot) : '';
+  const leaf = dot >= 0 ? lower.slice(dot + 1) : lower;
+  if (CHAT_BROWSER_NAME.test(leaf)) return 'chat';
+  if (leaf === 'statbrowser') return 'stat';
+  if (!skin && prefix && CHAT_WINDOW_NAME.test(prefix) && GENERIC_BROWSER_LEAF.test(leaf)) return 'chat';
   for (const [name, { elems }] of Object.entries(skin?.windows ?? {})) {
-    if (elems.some(e => e.type?.toUpperCase() === 'BROWSER' && e.id.toLowerCase() === id &&
-      (statusName.test(e.id) || statusName.test(name)))) return 'stat';
+    const winLower = name.toLowerCase();
+    if (prefix && winLower !== prefix) continue;
+    const browsers = elems.filter(e => e.type?.toUpperCase() === 'BROWSER');
+    if (browsers.length === 0) continue;
+    const dedicated = browsers.length === 1 &&
+      elems.some(e => e.type?.toUpperCase() === 'MAIN') &&
+      !elems.some(e => ['CHILD', 'MAP', 'OUTPUT'].includes(e.type?.toUpperCase()));
+    for (const e of browsers) {
+      const eid = e.id.toLowerCase();
+      const eleaf = eid.split('.').at(-1)!;
+      const qualified = qualifiedControl(winLower, eid);
+      const matched = prefix
+        ? (qualified === lower || eleaf === leaf)
+        : ((!GENERIC_BROWSER_LEAF.test(lower) && (eid === lower || eleaf === lower)) || (dedicated && winLower === lower));
+      if (!matched) continue;
+      if (STATUS_BROWSER_NAME.test(eleaf) || STATUS_BROWSER_NAME.test(winLower)) return 'stat';
+      if (CHAT_BROWSER_NAME.test(eleaf) || CHAT_WINDOW_NAME.test(winLower)) return 'chat';
+    }
   }
 }
 
@@ -360,11 +394,15 @@ export function skinBrowserAliases(skin: Skin, overlays: ReadonlyMap<string, Map
       const qualified = qualifiedControl(window, browser.id);
       const leaf = qualified.slice(qualified.lastIndexOf('.') + 1);
       const overlay = overlays.has(qualified) ? qualified : overlays.has(leaf) ? leaf : undefined;
-      const conventional = dockedBrowserPanel(leaf, skin) || (window === 'mainwindow' && leaf === 'tooltip');
+      const conventional = dockedBrowserPanel(qualified, skin) || (window === 'mainwindow' && leaf === 'tooltip');
       let id = overlay ?? leaf;
-      if (!overlay && !conventional) {
-        if (dedicated) id = window;
-        else if (duplicateIds.has(leaf)) id = qualified;
+      if (!overlay) {
+        if (!conventional) {
+          if (dedicated) id = window;
+          else if (duplicateIds.has(leaf)) id = qualified;
+        } else if (duplicateIds.has(leaf) || GENERIC_BROWSER_LEAF.test(leaf)) {
+          id = dedicated ? window : qualified;
+        }
       }
       aliases.set(qualified, id);
       if (dedicated) aliases.set(window, id);

@@ -1921,6 +1921,8 @@ fn collect_webviews(
         "escape_menu",
         "browser",
         "browseroutput",
+        "chat_panel",
+        "output_browser",
         "statbrowser",
         "asset_cache_browser",
         "Tooltip",

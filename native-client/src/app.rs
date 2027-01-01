@@ -1757,6 +1757,189 @@ pub fn check_and_advance_frame_deadline(
     }
 }
 
+/// Tracks real rendering frame-time samples while filtering out intentional static-skip,
+/// occlusion, and focus-transition power-saving sleep intervals.
+///
+/// Without this filter, on-demand static frame skipping (`can_skip_present()`) causes uncapped
+/// or high-FPS modes to record alternating `1.8 ms ↔ 16 ms / 50 ms` sleep intervals whenever
+/// 20 Hz server ticks or 10 Hz animated DMIs settle, producing wild `500 ↔ 100 ↔ 60 FPS` swings
+/// and fake `33–50 ms` p99 spikes even while the GPU is completely idle.
+#[derive(Debug, Clone)]
+pub(crate) struct FrameTimeTracker {
+    last_sample_at: Option<Instant>,
+    last_vsync_at: Option<Instant>,
+    observed_vsync_ms: f32,
+    last_steady_sample_ms: Option<f32>,
+    skipped_since_last_present: bool,
+    last_pacing_key: Option<(bool, Option<u64>, bool)>,
+}
+
+impl Default for FrameTimeTracker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FrameTimeTracker {
+    pub(crate) fn new() -> Self {
+        Self {
+            last_sample_at: None,
+            last_vsync_at: None,
+            observed_vsync_ms: 16.666_7,
+            last_steady_sample_ms: None,
+            skipped_since_last_present: false,
+            last_pacing_key: None,
+        }
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.last_sample_at = None;
+        self.last_vsync_at = None;
+        self.last_steady_sample_ms = None;
+        self.skipped_since_last_present = false;
+        self.last_pacing_key = None;
+    }
+
+    /// Detect VSync / `max_fps` / window-focus transitions so the first frame under a new pacing
+    /// regime never records the elapsed transition gap as a frame-time spike.
+    pub(crate) fn sync_pacing_state(
+        &mut self,
+        now: Instant,
+        effective_vsync: bool,
+        target_interval: Option<Duration>,
+        window_focused: bool,
+    ) {
+        let key = (
+            effective_vsync,
+            target_interval.map(|d| d.as_micros() as u64),
+            window_focused,
+        );
+        if self.last_pacing_key != Some(key) {
+            if self.last_pacing_key.is_some() {
+                self.skipped_since_last_present = true;
+                self.last_sample_at = Some(now);
+                self.last_steady_sample_ms = None;
+                self.last_vsync_at = None;
+            }
+            self.last_pacing_key = Some(key);
+        }
+    }
+
+    /// Mark an occlusion, unmapped, Launcher-idle, or surface-recovery sleep gap.
+    pub(crate) fn on_idle_or_occlusion(&mut self, now: Instant) {
+        self.skipped_since_last_present = true;
+        self.last_sample_at = Some(now);
+        self.last_vsync_at = None;
+    }
+
+    /// Handle a `can_skip_present()` hit (zero GPU work because the rendered frame is unchanged).
+    ///
+    /// - Under steady VSync (`effective_vsync && from_vsync && target_interval.is_none()`), the
+    ///   compositor is still refreshing at true monitor cadence (60 / 120 / 144 / 165 Hz), so
+    ///   continuous VBlank ticks emit that steady refresh cadence.
+    /// - Otherwise (uncapped, explicit `max_fps` sleeping 16–50 ms, or non-VSync 50 ms static
+    ///   sleep), no synthetic sleep sample is recorded and the next active frame uses its real
+    ///   render work time instead of the idle sleep gap.
+    pub(crate) fn on_static_skip(
+        &mut self,
+        now: Instant,
+        from_vsync: bool,
+        effective_vsync: bool,
+        target_interval: Option<Duration>,
+    ) -> Option<f32> {
+        if effective_vsync && from_vsync && target_interval.is_none() {
+            if let Some(prev_v) = self.last_vsync_at {
+                let v_ms = now.saturating_duration_since(prev_v).as_secs_f32() * 1000.0;
+                if (2.0..=40.0).contains(&v_ms) {
+                    self.observed_vsync_ms = self.observed_vsync_ms * 0.8 + v_ms * 0.2;
+                }
+            }
+            self.last_vsync_at = Some(now);
+
+            if !self.skipped_since_last_present {
+                if let Some(prev) = self.last_sample_at {
+                    let dt_ms = now.saturating_duration_since(prev).as_secs_f32() * 1000.0;
+                    self.last_sample_at = Some(now);
+                    if dt_ms > 0.25 && dt_ms <= 45.0 {
+                        let clamped = dt_ms.clamp(0.5, 250.0);
+                        self.last_steady_sample_ms = Some(clamped);
+                        return Some(clamped);
+                    }
+                    return None;
+                }
+            }
+            self.last_sample_at = Some(now);
+            self.skipped_since_last_present = false;
+            return None;
+        }
+
+        self.skipped_since_last_present = true;
+        self.last_sample_at = Some(now);
+        None
+    }
+
+    /// Record a genuinely rendered & presented frame.
+    ///
+    /// - Consecutive active frames measure true inter-frame cadence (`now - last_sample_at`),
+    ///   capturing both GPU work and real VSync/compositor stalls.
+    /// - The first frame waking from a static-skip / occlusion sleep reports its actual render
+    ///   work duration (`work_ms`, floored by the active pacing interval / display refresh when
+    ///   capped or VSynced) so intentional idle sleeps never appear as lag spikes while real
+    ///   heavy frames (e.g. 35 ms under 70-player load) are reported immediately.
+    pub(crate) fn on_frame_presented(
+        &mut self,
+        now: Instant,
+        work_ms: f32,
+        from_vsync: bool,
+        effective_vsync: bool,
+        target_interval: Option<Duration>,
+    ) -> Option<f32> {
+        if from_vsync {
+            if let Some(prev_v) = self.last_vsync_at {
+                let v_ms = now.saturating_duration_since(prev_v).as_secs_f32() * 1000.0;
+                if (2.0..=40.0).contains(&v_ms) {
+                    self.observed_vsync_ms = self.observed_vsync_ms * 0.8 + v_ms * 0.2;
+                }
+            }
+            self.last_vsync_at = Some(now);
+        }
+
+        if !self.skipped_since_last_present {
+            if let Some(prev) = self.last_sample_at {
+                let dt_ms = now.saturating_duration_since(prev).as_secs_f32() * 1000.0;
+                self.last_sample_at = Some(now);
+                if dt_ms > 0.25 {
+                    let clamped = dt_ms.clamp(0.5, 250.0);
+                    self.last_steady_sample_ms = Some(clamped);
+                    return Some(clamped);
+                }
+                return None;
+            }
+        }
+
+        self.skipped_since_last_present = false;
+        self.last_sample_at = Some(now);
+        let work = if work_ms.is_finite() && work_ms > 0.0 {
+            work_ms
+        } else {
+            0.5
+        };
+        let sample = if let Some(interval) = target_interval {
+            work.max(interval.as_secs_f32() * 1000.0)
+        } else if effective_vsync {
+            work.max(self.observed_vsync_ms)
+        } else if let Some(prev_steady) = self.last_steady_sample_ms {
+            // Avoid an artificial 1-frame spike to 1500+ FPS when async swapchain submit
+            // finishes before the GPU executes on a woken frame, while still letting both
+            // genuine slow frames (`work > prev_steady`) and fast recovery after lag win.
+            work.max(prev_steady.min(work * 2.5).min(4.0))
+        } else {
+            work
+        };
+        Some(sample.clamp(0.5, 250.0))
+    }
+}
+
 /// Bounded phase/period display presentation clock (mirroring `client/src/game-feel.ts::FrameClock`).
 ///
 /// Smooths swapchain VBlank wake jitter (e.g. DX12/Vulkan `AutoVsync` on 165 Hz displays) so
@@ -2355,6 +2538,7 @@ pub struct DmrunApp {
     next_redraw_at: Option<Instant>,
     frame_deadline: Option<Instant>,
     last_rendered_at: Option<Instant>,
+    frame_time_tracker: FrameTimeTracker,
     window_maximized: bool,
     window_fullscreen: bool,
     was_maximized_before_fullscreen: bool,
@@ -2678,6 +2862,7 @@ impl DmrunApp {
             next_redraw_at: None,
             frame_deadline: None,
             last_rendered_at: None,
+            frame_time_tracker: FrameTimeTracker::new(),
             window_maximized: false,
             window_fullscreen: false,
             was_maximized_before_fullscreen: false,
@@ -4528,6 +4713,7 @@ impl DmrunApp {
         self.swapchain_dirty = true;
         self.static_present_count = 0;
         self.last_rendered_at = None;
+        self.frame_time_tracker.reset();
         self.frame_clock.reset();
         self.pending_viewport_config = Some(self.effective_viewport_config());
         if let Some(css) = self.workspace.map_text_style() {
@@ -5413,11 +5599,50 @@ impl DmrunApp {
     }
 
     fn record_frame_sample(&mut self, frame_ms: f32) {
-        self.settings_drawer.record_frame_time(frame_ms);
+        if !frame_ms.is_finite() || frame_ms <= 0.0 {
+            return;
+        }
+        let clamped = frame_ms.clamp(0.5, 250.0);
+        self.settings_drawer.record_frame_time(clamped);
         if self.frame_history_ms.len() >= MAX_FRAME_HISTORY_SAMPLES {
             self.frame_history_ms.pop_front();
         }
-        self.frame_history_ms.push_back(frame_ms);
+        self.frame_history_ms.push_back(clamped);
+    }
+
+    fn reset_frame_telemetry(&mut self) {
+        self.frame_history_ms.clear();
+        self.frame_time_tracker.reset();
+        let seed_fps = if self.config.render.max_fps > 0 {
+            self.config.render.max_fps as f32
+        } else {
+            60.0
+        };
+        self.settings_drawer.reset_frame_times(seed_fps);
+    }
+
+    /// Single source of truth for `(fps, avg_ms, p99_ms)` shared by the window title bar
+    /// (`push_status_telemetry`) and the Settings/F3 telemetry drawer (`push_telemetry_if_enabled`).
+    fn frame_telemetry_summary(&self) -> (f32, f32, f32) {
+        if self.frame_history_ms.is_empty() {
+            let fps = self.settings_drawer.last_fps;
+            let avg_ms = if fps > 0.01 { 1000.0 / fps } else { 0.0 };
+            return (fps, avg_ms, avg_ms);
+        }
+        let sum: f32 = self.frame_history_ms.iter().sum();
+        let avg_ms = sum / self.frame_history_ms.len() as f32;
+        let mut sorted: Vec<f32> = self.frame_history_ms.iter().copied().collect();
+        sorted.sort_by(f32::total_cmp);
+        let idx = ((sorted.len() as f32 * 0.99).ceil() as usize)
+            .saturating_sub(1)
+            .min(sorted.len() - 1);
+        let p99_ms = sorted[idx];
+        let fps = if avg_ms > 1e-4 {
+            1000.0 / avg_ms
+        } else {
+            self.settings_drawer.last_fps
+        };
+        (fps, avg_ms, p99_ms)
     }
 
     fn push_window_state(&self) {
@@ -5459,26 +5684,7 @@ impl DmrunApp {
         };
 
         let samples: Vec<f32> = self.frame_history_ms.iter().copied().collect();
-        let avg_ms = if samples.is_empty() {
-            0.0f32
-        } else {
-            samples.iter().sum::<f32>() / samples.len() as f32
-        };
-        let p99_ms = if samples.is_empty() {
-            0.0f32
-        } else {
-            let mut sorted = samples.clone();
-            sorted.sort_by(f32::total_cmp);
-            let idx = ((sorted.len() as f32 * 0.99).ceil() as usize)
-                .saturating_sub(1)
-                .min(sorted.len() - 1);
-            sorted[idx]
-        };
-        let fps = if avg_ms > 1e-4 {
-            1000.0 / avg_ms
-        } else {
-            self.settings_drawer.last_fps
-        };
+        let (fps, avg_ms, p99_ms) = self.frame_telemetry_summary();
 
         let default_tel = RenderTelemetry::default();
         let tel = render_tel.unwrap_or(&default_tel);
@@ -6370,7 +6576,7 @@ impl DmrunApp {
                             bridge.send_server_packet(&serde_json::json!({"t":"chat","text":text}));
                         }
                     }
-                    if self.ui_bridge.is_none() {
+                    if self.ui_bridge.is_none() || !self.replay.status.is_null() {
                         let dispatched_to_webview = control
                             .as_deref()
                             .is_some_and(|ctrl| self.webview.dispatch_window_js(ctrl, &text));
@@ -6394,12 +6600,19 @@ impl DmrunApp {
                             .next()
                             .unwrap_or(win_id)
                             .to_ascii_lowercase();
-                        if matches!(leaf.as_str(), "browseroutput" | "statbrowser") {
+                        let slot_key = if dmrun_client_core::browse_rules::is_docked_chat_browser_leaf(&leaf) {
+                            Some("browseroutput")
+                        } else if leaf == "statbrowser" {
+                            Some("statbrowser")
+                        } else {
+                            None
+                        };
+                        if let Some(slot) = slot_key {
                             if html.trim().is_empty() {
-                                self.last_docked_browse.remove(&leaf);
+                                self.last_docked_browse.remove(slot);
                             } else {
                                 self.last_docked_browse
-                                    .insert(leaf, (options.clone(), html.clone()));
+                                    .insert(slot.to_string(), (options.clone(), html.clone()));
                             }
                         }
                     }
@@ -6954,8 +7167,9 @@ impl DmrunApp {
             2000
         } else if cfg!(target_os = "linux") {
             // Each titlebar DOM mutation triggers a full-window GTK3 WebView SHM composite;
-            // keep F3 HUD snappy at 500 ms while calming background titlebar updates to 1000 ms.
-            if self.workspace.show_perf_hud {
+            // keep F3 HUD and open Settings telemetry synchronized at 500 ms while calming
+            // background titlebar updates to 1000 ms.
+            if self.workspace.show_perf_hud || self.telemetry_stream_enabled {
                 500
             } else {
                 1000
@@ -6979,10 +7193,10 @@ impl DmrunApp {
         } else {
             "JSON"
         };
-        let avg_frame_ms = self.settings_drawer.average_frame_ms();
+        let (fps, avg_frame_ms, _p99_ms) = self.frame_telemetry_summary();
         let status = NativeStatusPayload {
             connected: self.workspace.connected,
-            fps: self.settings_drawer.last_fps,
+            fps,
             gpu: gpu_info.adapter_name.clone(),
             backend: gpu_info.backend.clone(),
             frame_ms: if avg_frame_ms > 0.05 {
@@ -9047,6 +9261,7 @@ impl DmrunApp {
                     self.static_present_count = 0;
                     self.egui_needs_repaint = true;
                     self.last_rendered_at = None;
+                    self.frame_time_tracker.on_idle_or_occlusion(Instant::now());
                 } else {
                     let mut acts = Vec::new();
                     self.workspace.release_all_keys(&mut acts);
@@ -9145,15 +9360,12 @@ impl DmrunApp {
             .as_secs_f32()
             .clamp(0.0005, 0.1);
         self.last_sim_at = frame_start;
-        if let Some(last_at) = self.last_rendered_at {
-            let rendered_ms = frame_start
-                .saturating_duration_since(last_at)
-                .as_secs_f32()
-                * 1000.0;
-            self.record_frame_sample(rendered_ms.clamp(0.5, 250.0));
-        } else {
-            self.record_frame_sample(sim_dt * 1000.0);
-        }
+        self.frame_time_tracker.sync_pacing_state(
+            frame_start,
+            effective_vsync,
+            target_frame_interval,
+            self.window_focused,
+        );
 
         let mut live_extras = self
             .bench
@@ -9220,6 +9432,7 @@ impl DmrunApp {
                     && self.static_present_count >= 2
                     && (self.pending_initial_reveal.is_some() || self.revealed_frame_presented)
                 {
+                    self.frame_time_tracker.on_idle_or_occlusion(frame_start);
                     if self.maybe_reveal_initial_window(state) {
                         return;
                     }
@@ -9486,6 +9699,14 @@ impl DmrunApp {
                     state.gpu.device.poll(wgpu::Maintain::Poll);
                 }
                 self.last_rendered_at = Some(frame_start);
+                if let Some(sample_ms) = self.frame_time_tracker.on_static_skip(
+                    frame_start,
+                    false,
+                    effective_vsync,
+                    target_frame_interval,
+                ) {
+                    self.record_frame_sample(sample_ms);
+                }
                 // Enforce >= 16 ms static-skip sleep even when `max_fps` is 144/240 (and >= 50 ms
                 // when the scene has zero animated DMIs, animate tracks, or in-flight fetches),
                 // avoiding 144-240 Hz idle spin while waking immediately on new views or edits.
@@ -9615,6 +9836,16 @@ impl DmrunApp {
             );
             let visible_before_present = self.pending_initial_reveal.is_none();
             surface_texture.present();
+            let work_ms = frame_start.elapsed().as_secs_f32() * 1000.0;
+            if let Some(sample_ms) = self.frame_time_tracker.on_frame_presented(
+                frame_start,
+                work_ms,
+                effective_vsync,
+                effective_vsync,
+                target_frame_interval,
+            ) {
+                self.record_frame_sample(sample_ms);
+            }
             self.gpu_recovery.record_present_success(Instant::now());
             self.mark_dark_frame_presented(visible_before_present);
             state.gpu.device.poll(wgpu::Maintain::Poll);
@@ -9681,6 +9912,14 @@ impl DmrunApp {
                     state.gpu.device.poll(wgpu::Maintain::Poll);
                 }
                 self.last_rendered_at = Some(frame_start);
+                if let Some(sample_ms) = self.frame_time_tracker.on_static_skip(
+                    frame_start,
+                    false,
+                    effective_vsync,
+                    target_frame_interval,
+                ) {
+                    self.record_frame_sample(sample_ms);
+                }
                 let idle_sleep = if matches!(self.screen, AppScreen::Launcher) {
                     self.launcher_idle_interval()
                 } else if is_software_gpu {
@@ -10018,6 +10257,16 @@ impl DmrunApp {
         let just_revealed = self.maybe_reveal_initial_window(state);
         self.swapchain_dirty = false;
         self.last_rendered_at = Some(frame_start);
+        let work_ms = frame_start.elapsed().as_secs_f32() * 1000.0;
+        if let Some(sample_ms) = self.frame_time_tracker.on_frame_presented(
+            frame_start,
+            work_ms,
+            effective_vsync,
+            effective_vsync,
+            target_frame_interval,
+        ) {
+            self.record_frame_sample(sample_ms);
+        }
         if !self.egui_needs_repaint && egui_scene_cache_hit {
             self.static_present_count = self.static_present_count.saturating_add(1);
         } else {
@@ -11257,6 +11506,7 @@ impl ApplicationHandler<AppWakeup> for DmrunApp {
                     self.static_present_count = 0;
                     self.next_redraw_at = None;
                     self.last_rendered_at = None;
+                    self.frame_time_tracker.on_idle_or_occlusion(Instant::now());
                 }
                 if focused {
                     // Defer `MoveFocus` out of synchronous `WM_SETFOCUS` WndProc to avoid
@@ -15699,6 +15949,116 @@ mod tests {
         assert!(!effective_swapchain_vsync(true, 120));
         assert!(!effective_swapchain_vsync(false, 0));
         assert!(!effective_swapchain_vsync(false, 60));
+    }
+
+    #[test]
+    fn frame_time_tracker_eliminates_uncapped_static_skip_sawtooth() {
+        let mut tracker = FrameTimeTracker::new();
+        let t0 = Instant::now();
+        tracker.sync_pacing_state(t0, false, None, true);
+
+        // Active uncapped gliding at ~1.8 ms/frame (~555 FPS).
+        let s0 = tracker.on_frame_presented(t0, 1.8, false, false, None).unwrap();
+        let s1 = tracker
+            .on_frame_presented(t0 + Duration::from_micros(1_800), 1.8, false, false, None)
+            .unwrap();
+        let s2 = tracker
+            .on_frame_presented(t0 + Duration::from_micros(3_600), 1.8, false, false, None)
+            .unwrap();
+        assert!((s0 - 1.8).abs() < 0.05);
+        assert!((s1 - 1.8).abs() < 0.05);
+        assert!((s2 - 1.8).abs() < 0.05);
+
+        // Scene pauses between 20 Hz ticks: immediate static skip + 16 ms / 50 ms sleeps MUST NOT emit samples.
+        assert_eq!(
+            tracker.on_static_skip(t0 + Duration::from_micros(5_400), false, false, None),
+            None
+        );
+        assert_eq!(
+            tracker.on_static_skip(t0 + Duration::from_millis(21), false, false, None),
+            None
+        );
+        assert_eq!(
+            tracker.on_static_skip(t0 + Duration::from_millis(71), false, false, None),
+            None
+        );
+
+        // Next 20 Hz server tick wakes after 50 ms sleep and renders in 1.7 ms -> reports ~1.8 ms, NOT 50 ms!
+        let wake_sample = tracker
+            .on_frame_presented(t0 + Duration::from_millis(75), 1.7, false, false, None)
+            .unwrap();
+        assert!(
+            wake_sample <= 2.5,
+            "woken uncapped frame must not include static-skip sleep duration, got {wake_sample}"
+        );
+
+        // Genuine heavy 70-player frame (38 ms) immediately after static sleep is faithfully reported!
+        assert_eq!(
+            tracker.on_static_skip(t0 + Duration::from_millis(95), false, false, None),
+            None
+        );
+        let heavy_sample = tracker
+            .on_frame_presented(t0 + Duration::from_millis(145), 38.0, false, false, None)
+            .unwrap();
+        assert!((heavy_sample - 38.0).abs() < 0.05, "got {heavy_sample}");
+    }
+
+    #[test]
+    fn frame_time_tracker_keeps_steady_vsync_and_capped_fps_without_sleep_spikes() {
+        let mut tracker = FrameTimeTracker::new();
+        let t0 = Instant::now();
+        tracker.sync_pacing_state(t0, true, None, true);
+
+        // 144 Hz VSync (~6.94 ms) steady presents and VBlank static skips.
+        let mut t = t0;
+        let _ = tracker.on_frame_presented(t, 1.4, true, true, None);
+        for _ in 0..8 {
+            t += Duration::from_micros(6_944);
+            let s = tracker
+                .on_frame_presented(t, 1.4, true, true, None)
+                .unwrap();
+            assert!((s - 6.944).abs() < 0.2, "expected ~6.94ms, got {s}");
+        }
+        // Static skip on VBlank stays smooth at ~6.94 ms.
+        t += Duration::from_micros(6_944);
+        let vsync_skip = tracker.on_static_skip(t, true, true, None).unwrap();
+        assert!((vsync_skip - 6.944).abs() < 0.2, "got {vsync_skip}");
+
+        // Pure static 50 ms non-VSync sleep emits None, and the woken frame floors to observed VSync (~6.94 ms).
+        t += Duration::from_millis(50);
+        assert_eq!(tracker.on_static_skip(t, false, true, None), None);
+        t += Duration::from_millis(50);
+        let woken_vsync = tracker
+            .on_frame_presented(t, 1.2, true, true, None)
+            .unwrap();
+        assert!(
+            woken_vsync >= 6.0 && woken_vsync <= 12.0,
+            "expected woken VSync frame near observed refresh, got {woken_vsync}"
+        );
+
+        // Fixed 60 FPS cap waking from 50 ms static sleep reports 16.67 ms (60 FPS), not 1.2 ms (833 FPS) or 50 ms (20 FPS)!
+        let cap60 = Some(Duration::from_micros(16_667));
+        tracker.sync_pacing_state(t, false, cap60, true);
+        t += Duration::from_millis(50);
+        let woken_cap = tracker
+            .on_frame_presented(t, 1.2, false, false, cap60)
+            .unwrap();
+        assert!((woken_cap - 16.667).abs() < 0.1, "got {woken_cap}");
+    }
+
+    #[test]
+    fn frame_telemetry_summary_unifies_titlebar_and_settings_including_slow_frames() {
+        let mut app = DmrunApp::new(LaunchOptions::default()).expect("app");
+        for ms in [2.0_f32, 2.0, 2.0, 150.0] {
+            app.record_frame_sample(ms);
+        }
+        let (fps, avg_ms, p99_ms) = app.frame_telemetry_summary();
+        assert!((avg_ms - 39.0).abs() < 0.01, "avg_ms={avg_ms}");
+        assert!((p99_ms - 150.0).abs() < 0.01, "p99_ms={p99_ms}");
+        assert!((fps - (1000.0 / 39.0)).abs() < 0.05, "fps={fps}");
+        // SettingsDrawerState now uses the exact same [0.5, 250.0] clamp as frame_history_ms.
+        assert!((app.settings_drawer.average_frame_ms() - avg_ms).abs() < 0.01);
+        assert!((app.settings_drawer.last_fps - fps).abs() < 0.05);
     }
 
     #[test]

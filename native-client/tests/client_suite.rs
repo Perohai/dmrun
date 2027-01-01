@@ -210,12 +210,12 @@ fn address_parser_handles_all_schemes_and_preserves_mount_paths() {
         ("byond://[::1]:80?join", 80),
         ("byond://[::1]", 1337),
     ] {
-        assert!(matches!(parse_address(address), Ok(ParsedAddress::Byond { port, .. }) if port == expected));
+        assert!(matches!(parse_address(address), Ok(ParsedAddress::Byond { port, .. }) if port == Some(expected)));
     }
     assert!(matches!(
         byond,
         ParsedAddress::Byond {
-            port: 2500,
+            port: Some(2500),
             ..
         }
     ));

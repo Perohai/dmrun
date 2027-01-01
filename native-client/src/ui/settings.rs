@@ -54,7 +54,7 @@ impl SettingsDrawerState {
     }
 
     pub fn record_frame_time(&mut self, dt_ms: f32) {
-        let clamped = dt_ms.clamp(0.5, 100.0);
+        let clamped = dt_ms.clamp(0.5, 250.0);
         if self.frame_times_ms.len() >= MAX_SPARKLINE_SAMPLES {
             self.frame_times_ms.pop_front();
         }

@@ -656,6 +656,10 @@ export abstract class InGameShellController {
     if (parent) return parent;
     const leaf = name.split('.').at(-1)!;
     if (this.windows.has(name)) return name;
+    if (dockedBrowserPanel(lower, this.skin)) {
+      if (this.windows.has(leaf)) return leaf;
+      if (this.windows.has(lower)) return lower;
+    }
     if (this.windows.has(leaf) || this.mapControls.has(leaf) || dockedBrowserPanel(leaf, this.skin)) return leaf;
     return name;
   }
@@ -2280,6 +2284,32 @@ export abstract class InGameShellController {
     if (!this.host.native && ready && w.docked === 'stat') showInitialStatusPanel();
   }
 
+  /** Sync docked chat visibility when a skin CHILD (e.g. Paradise's `legacy_output_selector`) switches between a docked chat pane (`output_browser`) and a legacy `OUTPUT` pane (`output_legacy`). */
+  protected syncDockedChatSelector(props: Record<string, string>): void {
+    if (!this.skin) return;
+    const rawTarget = (props.left ?? props.right ?? '').trim().toLowerCase();
+    if (!rawTarget) return;
+    const targetWin = Object.entries(this.skin.windows).find(([name]) => name.toLowerCase() === rawTarget)?.[1];
+    if (!targetWin) return;
+    const targetHasOutput = targetWin.elems.some((e) => e.type?.toUpperCase() === 'OUTPUT');
+    const targetHasBrowser = targetWin.elems.some((e) => e.type?.toUpperCase() === 'BROWSER');
+    const targetChatId = targetHasBrowser ? this.browserControlId(rawTarget) : undefined;
+    const targetIsDockedChat = !!targetChatId && dockedBrowserPanel(targetChatId, this.skin) === 'chat';
+    if (!targetIsDockedChat && !(targetHasOutput && !targetHasBrowser)) return;
+    for (const w of this.windows.values()) {
+      if (w.docked !== 'chat') continue;
+      if (targetIsDockedChat) {
+        if (w.id === targetChatId) {
+          this.controlVisible.set(w.id, true);
+          this.showDocked(w);
+        }
+      } else if (this.frameOutput.get(w.frame)?.dockReady) {
+        this.controlVisible.set(w.id, false);
+        this.showDocked(w);
+      }
+    }
+  }
+
   protected blurWindowFrame(w: GameWindow): void {
     const state = this.frameOutput.get(w.frame);
     if (!state || (!state.ready && !state.dockReady)) return;
@@ -2539,7 +2569,10 @@ export abstract class InGameShellController {
     }
     if (p['is-visible'] !== undefined) this.controlVisible.set(id, skinFlag(p['is-visible'], true));
     if (isSkinActionPropertyUpdate(p)) this.renderSkinActionButtons();
-    if (p.left !== undefined || p.right !== undefined) this.syncOverlayPanes();
+    if (p.left !== undefined || p.right !== undefined) {
+      this.syncOverlayPanes();
+      this.syncDockedChatSelector(p);
+    }
 
     let w = this.windows.get(id);
     const runtimeOverlay = !w && p.type?.toLowerCase() === 'browser' && this.skin && !this.mapControls.has(id)
@@ -2748,10 +2781,13 @@ export abstract class InGameShellController {
       statwindow: this.statPaneEl,
       output: this.chatPaneEl,
       outputwindow: this.chatPaneEl,
+      output_browser: this.chatPaneEl,
       browseroutput: this.chatPaneEl,
+      chat_panel: this.chatPaneEl,
       input: this.cmdEl,
     };
-    const el = known[leaf];
+    const dockedRole = dockedBrowserPanel(control, this.skin) ?? dockedBrowserPanel(id, this.skin);
+    const el = known[leaf] ?? (dockedRole === 'chat' ? this.chatPaneEl : dockedRole === 'stat' ? this.statPaneEl : null);
     switch (prop) {
       case 'type':
         return (this.controlProps(lower)?.type ?? this.controlProps(id)?.type ?? this.controlProps(leaf)?.type ??

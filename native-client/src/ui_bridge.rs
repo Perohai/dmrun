@@ -429,7 +429,7 @@ fn classify_docked_browse_slot(val: &Value) -> Option<DockedBrowseSlot> {
     }
     let win_id = parsed.get("window").map(String::as_str)?;
     let leaf = win_id.rsplit('.').next().unwrap_or(win_id);
-    if leaf.eq_ignore_ascii_case("browseroutput") {
+    if dmrun_client_core::browse_rules::is_docked_chat_browser_leaf(leaf) {
         Some(DockedBrowseSlot::BrowserOutput)
     } else if leaf.eq_ignore_ascii_case("statbrowser") {
         Some(DockedBrowseSlot::StatBrowser)
@@ -1872,7 +1872,7 @@ impl UiBridgeHandle {
     /// connect / session reset.
     pub fn has_delivered_docked_browse_to_shell(&self, leaf: &str) -> bool {
         let out = self.shared.outbound.read();
-        if leaf.eq_ignore_ascii_case("browseroutput") {
+        if dmrun_client_core::browse_rules::is_docked_chat_browser_leaf(leaf) {
             out.browseroutput_sent_on_current_ws
         } else if leaf.eq_ignore_ascii_case("statbrowser") {
             out.statbrowser_sent_on_current_ws

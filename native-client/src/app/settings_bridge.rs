@@ -109,6 +109,7 @@ impl DmrunApp {
     ) {
         let mut launcher_dirty = false;
         let prev_vsync = self.config.render.vsync;
+        let prev_max_fps = self.config.render.max_fps;
         let prev_effective_vsync =
             effective_swapchain_vsync(self.config.render.vsync, self.config.render.max_fps);
         let prev_prefer_binary = self.config.prefer_binary_view;
@@ -503,6 +504,13 @@ impl DmrunApp {
             .set_drag_ghost_enabled(self.config.render.drag_ghost);
         if !self.config.render.drag_ghost && self.stage_pointer.drag_ghost.take().is_some() {
             self.swapchain_dirty = true;
+        }
+        if self.config.render.vsync != prev_vsync
+            || self.config.render.max_fps != prev_max_fps
+            || effective_swapchain_vsync(self.config.render.vsync, self.config.render.max_fps)
+                != prev_effective_vsync
+        {
+            self.reset_frame_telemetry();
         }
         if self.config.render.vsync != prev_vsync
             || effective_swapchain_vsync(self.config.render.vsync, self.config.render.max_fps)

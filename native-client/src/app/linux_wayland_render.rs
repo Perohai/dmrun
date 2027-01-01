@@ -321,7 +321,7 @@ fn wayland_render_thread_main(
     let mut saw_vsync = false;
 
     let mut last_render = Instant::now() - Duration::from_millis(20);
-    let mut last_fps_sample = Instant::now();
+    let mut frame_tracker = FrameTimeTracker::new();
     let mut last_frame_step = Instant::now();
     let mut next_present_at: Option<Instant> = None;
     let mut last_telemetry_publish = Instant::now() - Duration::from_secs(1);
@@ -502,6 +502,7 @@ fn wayland_render_thread_main(
         compositor.set_render_graph_telemetry_enabled(telemetry_stream_enabled);
 
         if clock.is_unmapped() {
+            frame_tracker.on_idle_or_occlusion(now);
             next_poll_timeout = Duration::from_millis(50);
             continue;
         }
@@ -700,6 +701,10 @@ fn wayland_render_thread_main(
             window_focused,
             callback_pending,
         );
+        frame_tracker.sync_pacing_state(now, effective_vsync, target_interval, window_focused);
+        if skip_occluded {
+            frame_tracker.on_idle_or_occlusion(now);
+        }
 
         let should_draw = !skip_occluded
             && current_view.is_some()
@@ -824,13 +829,13 @@ fn wayland_render_thread_main(
                 }
                 static_skip_hit = true;
                 static_skip_has_anim = has_time_driven_anim;
-                let sample_ms = (now - last_fps_sample).as_secs_f32() * 1000.0;
-                last_fps_sample = now;
                 skip_count = skip_count.saturating_add(1);
                 if from_vsync {
                     vsync_count = vsync_count.saturating_add(1);
                 }
-                if sample_ms > 0.25 {
+                if let Some(sample_ms) =
+                    frame_tracker.on_static_skip(now, from_vsync, effective_vsync, target_interval)
+                {
                     if perf_debug {
                         perf_gaps_ms.push(sample_ms);
                     }
@@ -842,6 +847,7 @@ fn wayland_render_thread_main(
             } else {
                 // Acquire swapchain image FIRST, then sample `frame_clock.at(...)` AFTER
                 // `get_current_texture()` returns so any compositor wait never skews glide motion!
+                let frame_work_start = Instant::now();
                 let t_acq = perf_debug.then(Instant::now);
                 let tex_res = surface.get_current_texture();
                 if let Some(t0) = t_acq {
@@ -913,6 +919,7 @@ fn wayland_render_thread_main(
                         }
                         frame.present();
                         clock.flush();
+                        let work_ms = frame_work_start.elapsed().as_secs_f32() * 1000.0;
                         if let Some(t0) = t_vk {
                             sum_vk_present_us =
                                 sum_vk_present_us.saturating_add(t0.elapsed().as_micros() as u64);
@@ -923,22 +930,31 @@ fn wayland_render_thread_main(
                         if newly_revealed {
                             revealed = true;
                         }
-                        let sample_ms = (now - last_fps_sample).as_secs_f32() * 1000.0;
-                        last_fps_sample = now;
                         present_count = present_count.saturating_add(1);
                         if from_vsync {
                             vsync_count = vsync_count.saturating_add(1);
                         }
-                        if sample_ms > 0.25 || newly_revealed {
-                            if perf_debug && sample_ms > 0.25 {
-                                perf_gaps_ms.push(sample_ms);
+                        let sample_opt = frame_tracker.on_frame_presented(
+                            now,
+                            work_ms,
+                            from_vsync,
+                            effective_vsync,
+                            target_interval,
+                        );
+                        if sample_opt.is_some() || newly_revealed {
+                            if let Some(sample_ms) = sample_opt {
+                                if perf_debug {
+                                    perf_gaps_ms.push(sample_ms);
+                                }
                             }
                             let mut fb = feedback.lock();
                             if newly_revealed {
                                 fb.revealed = true;
                             }
-                            if sample_ms > 0.25 && fb.frame_samples_ms.len() < 256 {
-                                fb.frame_samples_ms.push(sample_ms);
+                            if let Some(sample_ms) = sample_opt {
+                                if fb.frame_samples_ms.len() < 256 {
+                                    fb.frame_samples_ms.push(sample_ms);
+                                }
                             }
                         }
                     }

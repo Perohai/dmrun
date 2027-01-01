@@ -574,6 +574,34 @@ test('game entry integrates the shell, iframe bridge and wire protocol', async t
     assert.equal(game.skinWinget('inputwindow.input', 'text'), 'Look');
   });
 
+  await t.test('Paradise output_browser.chat_panel docks into #chat-pane, hides fallback #out, and toggles via legacy_output_selector', () => {
+    ws.receive({ t: 'skin', skin: { windows: {
+      outputwindow: { elems: [{ id: 'outputwindow', type: 'MAIN', 'is-pane': 'true' }, { id: 'legacy_output_selector', type: 'CHILD', left: 'output_legacy' }] },
+      output_legacy: { elems: [{ id: 'output_legacy', type: 'MAIN', 'is-pane': 'true' }, { id: 'output', type: 'OUTPUT', 'is-default': 'true' }] },
+      output_browser: { elems: [{ id: 'output_browser', type: 'MAIN', pos: '0,0', size: '640x456', 'is-pane': 'true' }, { id: 'chat_panel', type: 'BROWSER', pos: '0,0', size: '640x456' }] },
+    } } });
+    const out = get('out');
+    const framelessBar = get('frameless-actions');
+    ws.receive({ t: 'browse', options: 'window=chat_panel;file=tgui-panel.html;size=640x456', html: '<main>Paradise Chat</main>' });
+    const chat = game.findWindow('output_browser.chat_panel');
+    assert.ok(chat);
+    assert.equal(chat.docked, 'chat');
+    assert.equal(chat.box.parentElement, get('chat-pane'));
+    assert.equal(framelessBar.hidden, true);
+    assert.equal(out.style.display, '');
+    frameMessage(chat, { dmrunCall: 'byond://?tgui=1&window_id=chat_panel&type=ready' });
+    assert.equal(chat.box.style.display, '');
+    assert.equal(out.style.display, 'none');
+    assert.equal(framelessBar.hidden, true);
+    // Switching Paradise's CHILD selector back to output_legacy restores #out and back to output_browser re-docks fancy chat.
+    winset('outputwindow.legacy_output_selector', 'left=output_legacy');
+    assert.equal(out.style.display, '');
+    winset('outputwindow.legacy_output_selector', 'left=output_browser');
+    assert.equal(out.style.display, 'none');
+    ws.receive({ t: 'browse', options: 'window=chat_panel', html: '' });
+    assert.equal(out.style.display, '');
+  });
+
   await t.test('floating windows share focus, retain minimized documents and detach submaps', () => {
     game.browse('window=a;size=250x120', 'a');
     game.browse('window=b;size=230x110', 'b');
