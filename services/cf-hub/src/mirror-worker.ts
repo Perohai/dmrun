@@ -26,7 +26,7 @@ import {
   handleReleaseDownload,
   normalizeReleaseManifest,
 } from "./releases.ts";
-import { handleRobotsTxt } from "./seo.ts";
+import { extractSeoLocaleRoute, handleRobotsTxt } from "./seo.ts";
 
 export interface MirrorWorkerEnv {
   ASSETS?: AssetsFetcherLike;
@@ -611,20 +611,25 @@ async function routeMirrorRequest(
     );
   }
 
+  const mirrorLocRoute = extractSeoLocaleRoute(path);
+  const mirrorSeoBase = mirrorLocRoute.basePath;
   if (
     path === "/sitemap.xml" ||
-    path === "/servers" ||
-    path === "/servers/" ||
-    path.startsWith("/servers/") ||
-    path === "/games" ||
-    path === "/games/" ||
-    path.startsWith("/games/") ||
-    path === "/download" ||
-    path === "/download/" ||
-    path === "/changelog" ||
-    path === "/changelog/" ||
-    path === "/mirrors" ||
-    path === "/mirrors/"
+    mirrorLocRoute.explicitLocale !== null ||
+    mirrorLocRoute.redirectToSlug !== null ||
+    mirrorSeoBase === "/servers" ||
+    mirrorSeoBase === "/servers/" ||
+    mirrorSeoBase.startsWith("/servers/") ||
+    mirrorSeoBase === "/games" ||
+    mirrorSeoBase === "/games/" ||
+    mirrorSeoBase.startsWith("/games/") ||
+    mirrorSeoBase === "/download" ||
+    mirrorSeoBase === "/download/" ||
+    mirrorSeoBase === "/changelog" ||
+    mirrorSeoBase === "/changelog/" ||
+    mirrorSeoBase.startsWith("/changelog/") ||
+    mirrorSeoBase === "/mirrors" ||
+    mirrorSeoBase === "/mirrors/"
   ) {
     if (method !== "GET" && method !== "HEAD") {
       return jsonResponse({ error: "method_not_allowed" }, 405, "no-store");

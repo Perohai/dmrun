@@ -41,7 +41,9 @@ import {
 } from "./releases.ts";
 import {
   enhanceHomeHtmlResponse,
+  extractSeoLocaleRoute,
   handleRobotsTxt,
+  handleSeoChangelogDetailPage,
   handleSeoChangelogPage,
   handleSeoDownloadPage,
   handleSeoGameDetailPage,
@@ -253,60 +255,91 @@ async function routeRequest(
     return handleSitemapXml(request, env, ctx);
   }
 
-  if (path === "/servers" || path === "/servers/") {
+  const locRoute = extractSeoLocaleRoute(path);
+  if (locRoute.redirectToSlug) {
     if (method !== "GET" && method !== "HEAD") {
       return jsonResponse({ error: "method_not_allowed" }, 405, "no-store");
     }
-    return handleSeoServersPage(request, env, ctx);
+    const targetPath =
+      locRoute.basePath === "/"
+        ? `/${locRoute.redirectToSlug}/`
+        : `/${locRoute.redirectToSlug}${locRoute.basePath}`;
+    return Response.redirect(`${url.origin}${targetPath}${url.search}`, 301);
+  }
+  const seoLocale = locRoute.explicitLocale;
+  const seoBase = locRoute.basePath;
+
+  if (seoLocale && (seoBase === "/" || seoBase === "")) {
+    if (method !== "GET" && method !== "HEAD") {
+      return jsonResponse({ error: "method_not_allowed" }, 405, "no-store");
+    }
+    return Response.redirect(`${url.origin}/?lang=${encodeURIComponent(seoLocale)}`, 302);
   }
 
-  if (path.startsWith("/servers/")) {
-    const rawId = path.slice("/servers/".length).replace(/\/+$/, "");
+  if (seoBase === "/servers" || seoBase === "/servers/") {
+    if (method !== "GET" && method !== "HEAD") {
+      return jsonResponse({ error: "method_not_allowed" }, 405, "no-store");
+    }
+    return handleSeoServersPage(request, env, ctx, seoLocale);
+  }
+
+  if (seoBase.startsWith("/servers/")) {
+    const rawId = seoBase.slice("/servers/".length).replace(/\/+$/, "");
     if (rawId && !rawId.includes("/")) {
       if (method !== "GET" && method !== "HEAD") {
         return jsonResponse({ error: "method_not_allowed" }, 405, "no-store");
       }
-      return handleSeoServerDetailPage(request, env, ctx, rawId);
+      return handleSeoServerDetailPage(request, env, ctx, rawId, seoLocale);
     }
   }
 
-  if (path === "/games" || path === "/games/") {
+  if (seoBase === "/games" || seoBase === "/games/") {
     if (method !== "GET" && method !== "HEAD") {
       return jsonResponse({ error: "method_not_allowed" }, 405, "no-store");
     }
-    return handleSeoGamesIndexPage(request, env, ctx);
+    return handleSeoGamesIndexPage(request, env, ctx, seoLocale);
   }
 
-  if (path.startsWith("/games/")) {
-    const rel = path.slice("/games/".length).replace(/\/+$/, "");
+  if (seoBase.startsWith("/games/")) {
+    const rel = seoBase.slice("/games/".length).replace(/\/+$/, "");
     const parts = rel.split("/");
     if (parts.length === 2 && parts[0] && parts[1]) {
       if (method !== "GET" && method !== "HEAD") {
         return jsonResponse({ error: "method_not_allowed" }, 405, "no-store");
       }
-      return handleSeoGameDetailPage(request, env, ctx, parts[0], parts[1]);
+      return handleSeoGameDetailPage(request, env, ctx, parts[0], parts[1], seoLocale);
     }
   }
 
-  if (path === "/download" || path === "/download/") {
+  if (seoBase === "/download" || seoBase === "/download/") {
     if (method !== "GET" && method !== "HEAD") {
       return jsonResponse({ error: "method_not_allowed" }, 405, "no-store");
     }
-    return handleSeoDownloadPage(request, env, ctx);
+    return handleSeoDownloadPage(request, env, ctx, seoLocale);
   }
 
-  if (path === "/changelog" || path === "/changelog/") {
+  if (seoBase === "/changelog" || seoBase === "/changelog/") {
     if (method !== "GET" && method !== "HEAD") {
       return jsonResponse({ error: "method_not_allowed" }, 405, "no-store");
     }
-    return handleSeoChangelogPage(request, env, ctx);
+    return handleSeoChangelogPage(request, env, ctx, seoLocale);
   }
 
-  if (path === "/mirrors" || path === "/mirrors/") {
+  if (seoBase.startsWith("/changelog/")) {
+    const rawTag = seoBase.slice("/changelog/".length).replace(/\/+$/, "");
+    if (rawTag && !rawTag.includes("/")) {
+      if (method !== "GET" && method !== "HEAD") {
+        return jsonResponse({ error: "method_not_allowed" }, 405, "no-store");
+      }
+      return handleSeoChangelogDetailPage(request, env, ctx, rawTag, seoLocale);
+    }
+  }
+
+  if (seoBase === "/mirrors" || seoBase === "/mirrors/") {
     if (method !== "GET" && method !== "HEAD") {
       return jsonResponse({ error: "method_not_allowed" }, 405, "no-store");
     }
-    return handleSeoMirrorsPage(request, env, ctx);
+    return handleSeoMirrorsPage(request, env, ctx, seoLocale);
   }
 
   if (path === "/healthz") {

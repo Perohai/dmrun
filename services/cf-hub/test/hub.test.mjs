@@ -5358,6 +5358,7 @@ describe("16. Edge-Rendered SEO, Sitemap, Robots & Mirror Anti-Duplication", () 
     const h = await createTestHarness({
       HUB_ISSUER: "https://dmrun.org",
       GLOBAL_DL_ORIGIN: "https://dmrun.org",
+      fetchGithubReleases: async () => new Response("[]", { status: 200 }),
     });
 
     // Insert one SFW community server and one 18+ adult server directly into D1
@@ -5603,7 +5604,12 @@ describe("16. Edge-Rendered SEO, Sitemap, Robots & Mirror Anti-Duplication", () 
     const dlHtml = await dlResp.text();
     assert.match(dlHtml, /DMRun-0\.2\.4-Setup\.exe/);
     assert.match(dlHtml, /SoftwareApplication/);
-    assert.match(dlHtml, /What&apos;s New in v0\.2\.4/);
+    assert.match(dlHtml, /What&#39;s New \(v0\.2\.4\)/);
+    assert.match(dlHtml, /data-style="flat"/);
+    assert.match(dlHtml, /dmrun-web-launcher:themeMode/);
+    assert.match(dlHtml, /hreflang="zh-Hans"/);
+    assert.match(dlHtml, /hreflang="ru"/);
+    assert.match(dlHtml, /hreflang="ja"/);
     assert.doesNotMatch(dlHtml, /<script>alert\(1\)<\/script>/);
 
     const clResp = await worker.fetch(new Request("https://dmrun.org/changelog"), h.env, h.ctx);
@@ -5643,5 +5649,124 @@ describe("16. Edge-Rendered SEO, Sitemap, Robots & Mirror Anti-Duplication", () 
     const mChangelog = await mirrorWorker.fetch(new Request("https://dmrun.spacestation14cn.com/changelog"), mirrorEnv, mirrorCtx);
     assert.equal(mChangelog.status, 301);
     assert.equal(mChangelog.headers.get("Location"), "https://dmrun.org/changelog");
+
+    const mLocalized = await mirrorWorker.fetch(new Request("https://dmrun.spacestation14cn.com/zh-hans/changelog/v0.1.77"), mirrorEnv, mirrorCtx);
+    assert.equal(mLocalized.status, 301);
+    assert.equal(mLocalized.headers.get("Location"), "https://dmrun.org/zh-hans/changelog/v0.1.77");
+  });
+
+  it("supports 7-language Accept-Language/localized routes, paginated full GitHub changelog, and /changelog/:tag pages", async () => {
+    const mockReleases = [
+      ...Array.from({ length: 13 }, (_, i) => {
+        const num = 77 - i;
+        return {
+          tag_name: `v0.1.${num}`,
+          name: `DMRun v0.1.${num}`,
+          body: `## 更新亮点 v0.1.${num}\n\n- Improved **SS13 64-bit** tick rate and \`WebGPU\` shadows.`,
+          draft: false,
+          prerelease: false,
+          published_at: `2026-12-${String(Math.max(1, 31 - i)).padStart(2, "0")}T10:00:00Z`,
+          html_url: `https://github.com/sernseek/dmrun/releases/tag/v0.1.${num}`,
+          assets: [
+            {
+              name: `DMRun-0.1.${num}-Setup.exe`,
+              size: 26_000_000,
+              browser_download_url: `https://github.com/sernseek/dmrun/releases/download/v0.1.${num}/DMRun-0.1.${num}-Setup.exe`,
+            },
+          ],
+        };
+      }),
+      {
+        tag_name: "vscode-v0.2.4",
+        name: "DMRun VS Code Extension & LSP v0.2.4",
+        body: "### IDE & MCP\n- Updated Graphite Accent icon and `dmrun-lsp`.",
+        draft: false,
+        prerelease: false,
+        published_at: "2026-12-30T11:00:00Z",
+        html_url: "https://github.com/sernseek/dmrun/releases/tag/vscode-v0.2.4",
+        assets: [],
+      },
+      {
+        tag_name: "engine-stable",
+        name: "Rolling Tag (should be skipped)",
+        body: "rolling",
+        draft: false,
+        prerelease: true,
+        published_at: "2026-12-20T00:00:00Z",
+        html_url: "https://github.com/sernseek/dmrun/releases/tag/engine-stable",
+        assets: [],
+      },
+    ];
+
+    const h = await createTestHarness({
+      HUB_ISSUER: "https://dmrun.org",
+      GLOBAL_DL_ORIGIN: "https://dmrun.org",
+      fetchGithubReleases: async () => new Response(JSON.stringify(mockReleases), { status: 200 }),
+    });
+
+    // 1. Accept-Language: zh-CN automatically renders Chinese Flat UI on /changelog with Vary: Accept-Language
+    const zhAuto = await worker.fetch(
+      new Request("https://dmrun.org/changelog", { headers: { "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8" } }),
+      h.env,
+      h.ctx,
+    );
+    assert.equal(zhAuto.status, 200);
+    assert.equal(zhAuto.headers.get("Vary"), "Accept-Language");
+    const zhHtml = await zhAuto.text();
+    assert.match(zhHtml, /<html lang="zh-Hans"/);
+    assert.match(zhHtml, /更新日志与版本历史/);
+    assert.match(zhHtml, /rel="next" href="https:\/\/dmrun\.org\/changelog\?page=2"/);
+    assert.match(zhHtml, /DMRun v0\.1\.77/);
+    assert.doesNotMatch(zhHtml, /Rolling Tag/);
+
+    // 2. Page 2 shows remaining releases (14 total -> 12 on page 1, 2 on page 2) + rel="prev"
+    const page2 = await worker.fetch(new Request("https://dmrun.org/zh-hans/changelog?page=2"), h.env, h.ctx);
+    assert.equal(page2.status, 200);
+    assert.equal(page2.headers.get("Vary"), null);
+    const page2Html = await page2.text();
+    assert.match(page2Html, /<link rel="canonical" href="https:\/\/dmrun\.org\/zh-hans\/changelog\?page=2">/);
+    assert.match(page2Html, /rel="prev" href="https:\/\/dmrun\.org\/zh-hans\/changelog"/);
+    assert.match(page2Html, /vscode-v0\.2\.4/);
+
+    // 3. Kind filter (?kind=tooling) filters to IDE/MCP releases and marks noindex
+    const toolingOnly = await worker.fetch(new Request("https://dmrun.org/changelog?kind=tooling"), h.env, h.ctx);
+    assert.equal(toolingOnly.status, 200);
+    assert.equal(toolingOnly.headers.get("X-Robots-Tag"), "noindex, follow");
+    const toolingHtml = await toolingOnly.text();
+    assert.match(toolingHtml, /vscode-v0\.2\.4/);
+    assert.doesNotMatch(toolingHtml, /id="v0\.1\.77"/);
+
+    // 4. Individual release detail page (/changelog/:tag) & localized (/ru/changelog/:tag) & 404
+    const relDetail = await worker.fetch(new Request("https://dmrun.org/ru/changelog/v0.1.76"), h.env, h.ctx);
+    assert.equal(relDetail.status, 200);
+    const relHtml = await relDetail.text();
+    assert.match(relHtml, /<html lang="ru"/);
+    assert.match(relHtml, /TechArticle/);
+    assert.match(relHtml, /\/ru\/changelog\/v0\.1\.77/);
+    assert.match(relHtml, /\/ru\/changelog\/v0\.1\.75/);
+    assert.match(relHtml, /DMRun-0\.1\.76-Setup\.exe/);
+
+    const missingTag = await worker.fetch(new Request("https://dmrun.org/changelog/v9.9.9"), h.env, h.ctx);
+    assert.equal(missingTag.status, 404);
+    assert.equal(missingTag.headers.get("X-Robots-Tag"), "noindex, follow");
+
+    // 5. Convenience alias /zh/changelog redirects 301 -> /zh-hans/changelog, and /ja/ redirects -> /?lang=ja
+    const zhAlias = await worker.fetch(new Request("https://dmrun.org/zh/changelog"), h.env, h.ctx);
+    assert.equal(zhAlias.status, 301);
+    assert.equal(zhAlias.headers.get("Location"), "https://dmrun.org/zh-hans/changelog");
+
+    const jaRoot = await worker.fetch(new Request("https://dmrun.org/ja/"), h.env, h.ctx);
+    assert.equal(jaRoot.status, 302);
+    assert.equal(jaRoot.headers.get("Location"), "https://dmrun.org/?lang=ja");
+
+    // 6. Sitemap includes xhtml:link hreflang alternates, localized pages, and individual release pages
+    const smResp = await worker.fetch(new Request("https://dmrun.org/sitemap.xml"), h.env, h.ctx);
+    assert.equal(smResp.status, 200);
+    const smXml = await smResp.text();
+    assert.match(smXml, /xmlns:xhtml="http:\/\/www\.w3\.org\/1999\/xhtml"/);
+    assert.match(smXml, /<loc>https:\/\/dmrun\.org\/zh-hans\/changelog<\/loc>/);
+    assert.match(smXml, /<loc>https:\/\/dmrun\.org\/ru\/servers<\/loc>/);
+    assert.match(smXml, /<loc>https:\/\/dmrun\.org\/changelog\/v0\.1\.77<\/loc>/);
+    assert.match(smXml, /<loc>https:\/\/dmrun\.org\/changelog\/vscode-v0\.2\.4<\/loc>/);
   });
 });
