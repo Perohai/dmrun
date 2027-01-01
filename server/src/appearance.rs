@@ -2385,7 +2385,7 @@ impl Vm {
                                 if let Some(contents) = turf_contents {
                                     for cid in contents {
                                         let Some(co) = self.obj(cid) else { continue };
-                                        if !co.kind.is_movable() {
+                                        if !co.kind.is_movable() || co.loc != Some(it) {
                                             continue;
                                         }
                                         let cflags = co.vars.get_sym(sym::VIS_FLAGS).and_then(Value::as_num).unwrap_or(0.0) as i32;
@@ -3811,6 +3811,65 @@ mod tests {
         let live_json = vm.appearance_json(&Value::Ref(live1), None, 0).unwrap();
         assert_eq!(live_json["o"][0]["s"], "kept");
         assert_eq!(live_json["o"][0]["o"][0]["s"], "kept_child");
+    }
+
+    #[test]
+    fn vis_contents_multiz_openspace_serializes_multitile_movable_only_on_anchor_turf() {
+        let dir = tempfile::tempdir().unwrap();
+        let dme = dir.path().join("bsa_openspace.dme");
+        std::fs::write(
+            &dme,
+            r#"
+/turf/floor
+    icon = 'floor.dmi'
+    icon_state = "steel"
+/turf/openspace
+    icon = 'space.dmi'
+    icon_state = "open"
+/obj/machinery/bsa/full
+    icon = 'bsa.dmi'
+    icon_state = "cannon"
+    bound_width = 96
+    bound_x = -32
+/world
+    maxx = 6
+    maxy = 5
+    maxz = 2
+/world/New()
+    ..()
+    for(var/x = 2 to 5)
+        var/turf/below = new /turf/floor(locate(x, 3, 1))
+        var/turf/above = new /turf/openspace(locate(x, 3, 2))
+        above.vis_contents += below
+    var/obj/machinery/bsa/full/B = new(locate(3, 3, 1))
+    B.tag = "bsa"
+"#,
+        )
+        .unwrap();
+        let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+        let mut vm = Vm::new(ctx, tree, dir.path().into(), Default::default());
+        vm.boot(&[]).unwrap();
+
+        let bsa = vm.tags["bsa"];
+        let t2_z1 = *vm.grid.get(&(2, 3, 1)).unwrap();
+        let t3_z1 = *vm.grid.get(&(3, 3, 1)).unwrap();
+        let t4_z1 = *vm.grid.get(&(4, 3, 1)).unwrap();
+        assert_eq!(vm.obj(bsa).unwrap().loc, Some(t3_z1));
+        // Confirm multi-tile bound_locs actually populates both neighbor z=1 turfs' contents.
+        assert!(vm.obj(t2_z1).unwrap().contents.iter().any(|id| id == bsa));
+        assert!(vm.obj(t3_z1).unwrap().contents.iter().any(|id| id == bsa));
+        assert!(vm.obj(t4_z1).unwrap().contents.iter().any(|id| id == bsa));
+
+        let count_bsa = |vm: &mut Vm, x: i32| -> usize {
+            let above = *vm.grid.get(&(x, 3, 2)).unwrap();
+            let json = vm.appearance_json(&Value::Ref(above), None, 0).unwrap();
+            json["o"]
+                .as_array()
+                .map_or(0, |arr| arr.iter().filter(|c| c["i"] == "bsa.dmi" && c["s"] == "cannon").count())
+        };
+        assert_eq!(count_bsa(&mut vm, 2), 0, "left overlapped openspace turf must not duplicate BSA");
+        assert_eq!(count_bsa(&mut vm, 3), 1, "anchor openspace turf must serialize BSA once");
+        assert_eq!(count_bsa(&mut vm, 4), 0, "right overlapped openspace turf must not duplicate BSA");
     }
 
 }

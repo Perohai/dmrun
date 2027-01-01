@@ -92,9 +92,13 @@ impl TurfChildDep {
     pub(super) fn current(&self, vm: &Vm) -> bool {
         vm.obj(self.id).is_some_and(|o| {
             self.stamp.current_non_turf(o)
-                && o.contents.len() == self.contents.len()
-                && (self.contents.is_empty()
-                    || o.contents.iter().eq(self.contents.iter().copied()))
+                && o.contents
+                    .iter()
+                    .filter(|&cid| {
+                        vm.obj(cid)
+                            .is_some_and(|co| co.kind.is_movable() && co.loc == Some(self.id))
+                    })
+                    .eq(self.contents.iter().copied())
         })
     }
 }
@@ -255,7 +259,15 @@ impl Dependencies {
         if !stamp.reusable() {
             return None;
         }
-        let contents: Rc<[ObjId]> = obj.contents.iter().collect::<Vec<_>>().into();
+        let contents: Rc<[ObjId]> = obj
+            .contents
+            .iter()
+            .filter(|&cid| {
+                vm.obj(cid)
+                    .is_some_and(|co| co.kind.is_movable() && co.loc == Some(id))
+            })
+            .collect::<Vec<_>>()
+            .into();
         if self.children.len() + self.interned.len() + self.turf_children.len() + 1 + contents.len() > MAX_INPUTS {
             return None;
         }
@@ -271,10 +283,8 @@ impl Dependencies {
         }
         for &cid in contents.iter() {
             let co = vm.obj(cid)?;
-            if !co.kind.is_movable() {
-                continue;
-            }
-            // Watch every movable in `contents` (even currently hidden ones) so
+            // `contents` is already filtered to anchored movables (`co.kind.is_movable() && co.loc == Some(id)`).
+            // Watch every anchored movable in `contents` (even currently hidden ones) so
             // toggling `invisibility` or `VIS_HIDE` invalidates the parent tile.
             self.child(vm, cid)?;
             let invis = co.vars.get_sym(sym::INVISIBILITY).and_then(Value::as_num).unwrap_or(0.0);

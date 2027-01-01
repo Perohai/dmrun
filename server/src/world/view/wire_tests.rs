@@ -6094,3 +6094,139 @@ fn client_images_float_layer_inherits_loc_layer_and_updates_dynamically() {
         "explicit-layer image still tracks updated placement cleanly"
     );
 }
+
+#[test]
+fn multiz_openspace_vis_contents_deduplicates_multitile_movable_and_invalidates_on_anchor_move() {
+    let dir = tempfile::tempdir().unwrap();
+    let dme = dir.path().join("multiz_bsa_proof.dme");
+    std::fs::write(
+        &dme,
+        r#"
+/world
+    maxx = 7
+    maxy = 5
+    maxz = 2
+    view = 3
+/turf/floor
+    icon = 'floor.dmi'
+    icon_state = "steel"
+/turf/openspace
+    icon = 'space.dmi'
+    icon_state = "open"
+/obj/machinery/bsa/full
+    icon = 'bsa.dmi'
+    icon_state = "cannon"
+    bound_width = 96
+    bound_x = -32
+/mob/viewer
+    icon = 'human.dmi'
+    icon_state = "observer"
+/world/New()
+    ..()
+    for(var/x = 2 to 6)
+        var/turf/below = new /turf/floor(locate(x, 3, 1))
+        var/turf/above = new /turf/openspace(locate(x, 3, 2))
+        above.vis_contents += below
+    var/obj/machinery/bsa/full/B = new(locate(3, 3, 1))
+    B.tag = "bsa"
+/client/New()
+    mob = new /mob/viewer(locate(4, 3, 2))
+"#,
+    )
+    .unwrap();
+    let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+    let mut vm = Vm::new(ctx, tree, dir.path().into(), Default::default());
+    vm.boot(&[]).unwrap();
+
+    let bsa = vm.tags["bsa"];
+    let t2_z1 = *vm.grid.get(&(2, 3, 1)).unwrap();
+    let t3_z1 = *vm.grid.get(&(3, 3, 1)).unwrap();
+    let t4_z1 = *vm.grid.get(&(4, 3, 1)).unwrap();
+    let t5_z1 = *vm.grid.get(&(5, 3, 1)).unwrap();
+    let t2_z2 = *vm.grid.get(&(2, 3, 2)).unwrap();
+    let t3_z2 = *vm.grid.get(&(3, 3, 2)).unwrap();
+    let t4_z2 = *vm.grid.get(&(4, 3, 2)).unwrap();
+    assert_eq!(vm.obj(bsa).unwrap().loc, Some(t3_z1));
+    assert!(vm.ext.bound_locs[&bsa].contains(&t2_z1));
+    assert!(vm.ext.bound_locs[&bsa].contains(&t4_z1));
+
+    // Capture `Proof::Revision` (with `TurfChildDep`) for all three overlapped z=2 openspace turfs.
+    let mut scratch = Vec::new();
+    let p2 = proof::Proof::capture(&mut vm, t2_z2, &mut scratch).expect("proof for left openspace");
+    let p3 = proof::Proof::capture(&mut vm, t3_z2, &mut scratch).expect("proof for anchor openspace");
+    let p4 = proof::Proof::capture(&mut vm, t4_z2, &mut scratch).expect("proof for right openspace");
+    assert!(matches!(p2, proof::Proof::Revision(_, Some(_))));
+    assert!(matches!(p3, proof::Proof::Revision(_, Some(_))));
+    assert!(matches!(p4, proof::Proof::Revision(_, Some(_))));
+    assert!(p2.matches(&mut vm, t2_z2, &mut scratch));
+    assert!(p3.matches(&mut vm, t3_z2, &mut scratch));
+    assert!(p4.matches(&mut vm, t4_z2, &mut scratch));
+
+    // Connect a delta-enabled client on z=2 and verify BSA is serialized ONLY ONCE (on `(3,3,2)`).
+    let peer = join(&mut vm, "DeckWatcher", true);
+    let next_msg = |vm: &mut Vm| -> serde_json::Value {
+        vm.send_views();
+        let wire = peer.rx.try_iter().find(|w| w.starts_with("{\"t\":\"view")).unwrap();
+        serde_json::from_str(&wire).unwrap()
+    };
+    let count_bsa_in_app = |app: &serde_json::Value| -> usize {
+        app["o"]
+            .as_array()
+            .map_or(0, |arr| arr.iter().filter(|c| c["i"] == "bsa.dmi" && c["s"] == "cannon").count())
+    };
+    let row_by_id = |v: &serde_json::Value, id: ObjId| -> Option<serde_json::Value> {
+        v["atoms"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|r| r[0].as_u64() == Some(u64::from(id.0)))
+            .cloned()
+    };
+
+    let v0 = next_msg(&mut vm);
+    assert_eq!(count_bsa_in_app(&row_by_id(&v0, t2_z2).unwrap()[5]), 0);
+    assert_eq!(count_bsa_in_app(&row_by_id(&v0, t3_z2).unwrap()[5]), 1);
+    assert_eq!(count_bsa_in_app(&row_by_id(&v0, t4_z2).unwrap()[5]), 0);
+    let total_v0: usize = v0["atoms"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| count_bsa_in_app(&r[5]))
+        .sum();
+    assert_eq!(total_v0, 1, "BSA must appear exactly once across all z=2 openspace turfs: {v0}");
+
+    // Relocate BSA east from `(3,3,1)` to `(4,3,1)`. Both `t3_z1` and `t4_z1` STILL have `bsa`
+    // in `contents` via `bound_locs` (`bound_x = -32`, `bound_width = 96` spans `x=3..=5`), so
+    // only an anchor-aware `TurfChildDep::current()` detects the anchor shift!
+    vm.relocate(bsa, Some(t4_z1));
+    assert_eq!(vm.obj(bsa).unwrap().loc, Some(t4_z1));
+    assert!(vm.obj(t3_z1).unwrap().contents.iter().any(|id| id == bsa));
+    assert!(vm.obj(t4_z1).unwrap().contents.iter().any(|id| id == bsa));
+    assert!(vm.obj(t5_z1).unwrap().contents.iter().any(|id| id == bsa));
+
+    assert!(
+        p2.matches(&mut vm, t2_z2, &mut scratch),
+        "unaffected left openspace turf stays valid when non-anchored bound_locs entry leaves"
+    );
+    assert!(
+        !p3.matches(&mut vm, t3_z2, &mut scratch),
+        "old anchor openspace turf must invalidate even though BSA remains in t3_z1.contents via bound_locs"
+    );
+    assert!(
+        !p4.matches(&mut vm, t4_z2, &mut scratch),
+        "new anchor openspace turf must invalidate even though BSA was already in t4_z1.contents via bound_locs"
+    );
+
+    // Next delta view must clear BSA from `(3,3,2)` and emit BSA on `(4,3,2)`.
+    let v1 = next_msg(&mut vm);
+    assert_eq!(
+        count_bsa_in_app(&row_by_id(&v1, t3_z2).expect("old anchor row must resend")[5]),
+        0,
+        "old anchor openspace turf must no longer serialize BSA"
+    );
+    assert_eq!(
+        count_bsa_in_app(&row_by_id(&v1, t4_z2).expect("new anchor row must resend")[5]),
+        1,
+        "new anchor openspace turf must serialize BSA once"
+    );
+}
