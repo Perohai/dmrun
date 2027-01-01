@@ -5059,3 +5059,198 @@ fn a_visual_scene_outlives_changes_it_does_not_show() {
     assert_eq!(collected(&vm), before + 4);
     assert!(view(&mut vm, client, &rx).is_empty());
 }
+
+#[test]
+fn native_view_pixel_step_zero_t38_cache_stability_and_slow_socket_pacing() {
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::Arc;
+    use std::time::Instant;
+
+    let (_root, mut vm) = room_from(
+        r#"/world
+    maxx = 15
+    maxy = 15
+    maxz = 1
+    view = 5
+    mob = /mob/crew
+/turf
+    icon = 'equipment.dmi'
+    icon_state = "floor"
+/obj/item
+    icon = 'equipment.dmi'
+    icon_state = "body"
+/obj/hud
+    icon = 'equipment.dmi'
+    icon_state = "body"
+    screen_loc = "1,1"
+/mob/crew
+    icon = 'equipment.dmi'
+    icon_state = "body"
+/mob/crew/Login()
+    ..()
+    loc = locate(8, 8, 1)
+/datum/ephemeral
+    var/x = 1
+"#,
+    );
+
+    // 1. Connect 4 healthy DreamSeeker clients + 1 browser client (to check atom_app_cache isolation).
+    let mut healthy = Vec::new();
+    let mut rxs = Vec::new();
+    let mut mobs = Vec::new();
+    for i in 0..4usize {
+        let (c, rx) = connect(&mut vm, &format!("healthy_{i}"));
+        let mob = vm.get_var(&Value::Ref(c), "mob").unwrap().as_ref().unwrap();
+        let turf = *vm.grid.get(&(7 + i as i32, 8, 1)).unwrap();
+        vm.relocate(mob, Some(turf));
+        let hud = create(&mut vm, "/obj/hud");
+        vm.set_var(&Value::Ref(c), "screen", Value::list(vec![Value::Ref(hud)])).unwrap();
+        healthy.push(c);
+        rxs.push(rx);
+        mobs.push(mob);
+    }
+    let item = create(&mut vm, "/obj/item");
+    vm.relocate(item, Some(*vm.grid.get(&(8, 7, 1)).unwrap()));
+
+    let img = create(&mut vm, "/image");
+    vm.set_var(&Value::Ref(img), "loc", Value::Ref(mobs[0])).unwrap();
+    vm.set_var(&Value::Ref(img), "maptext", Value::str("<span>hello</span>")).unwrap();
+    for &c in &healthy {
+        vm.set_var(&Value::Ref(c), "images", Value::list(vec![Value::Ref(img)])).unwrap();
+    }
+
+    // 2. Connect 2 slow DreamSeeker clients backed by real NativeSender::socket_channel.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut slow_clients = Vec::new();
+    let mut _slow_rxs = Vec::new();
+    let mut _peers = Vec::new();
+    for i in 0..2usize {
+        let sock = TcpStream::connect(addr).unwrap();
+        let (peer, _) = listener.accept().unwrap();
+        let (sender, out_rx) = crate::net::NativeSender::socket_channel(Arc::new(sock));
+        let out = WsOut::with_native_catalog(sender, Default::default());
+        let login = Login {
+            key: format!("slow_{i}"),
+            locale: "en".into(),
+            token: String::new(),
+            cid: String::new(),
+            address: "127.0.0.1".into(),
+            view_delta: false,
+        };
+        let c = vm.connect(&login, out);
+        slow_clients.push(c);
+        _slow_rxs.push(out_rx);
+        _peers.push(peer);
+    }
+
+    // Initial warmup view for every client.
+    vm.tick_count += 1;
+    vm.send_views();
+    for rx in &rxs {
+        while rx.try_recv().is_ok() {}
+    }
+
+    let img_before: Vec<u32> = healthy.iter().map(|&c| vm.clients[&c].native.as_ref().unwrap().images_cache.collected).collect();
+    let vis_before: Vec<u32> = healthy.iter().map(|&c| vm.clients[&c].native.as_ref().unwrap().visual_cache.collected).collect();
+
+    // 3. Pure sub-tile pixel_x / step_x updates + unrelated /datum deletion:
+    //    must emit ZERO T_APPEARANCE (38) frames and ZERO ImagesCache/VisualCache recollects,
+    //    while still delivering updated type 7/8 Placed offsets (verified by audit.rs).
+    for step in 1..=4i32 {
+        vm.tick_count += 1;
+        vm.time += 0.5;
+        let tmp = create(&mut vm, "/datum/ephemeral");
+        vm.destroy_without_del(tmp);
+        for &m in &mobs {
+            vm.set_var(&Value::Ref(m), "pixel_x", Value::Num((step * 2) as f32)).unwrap();
+            vm.set_var(&Value::Ref(m), "step_x", Value::Num(step as f32)).unwrap();
+        }
+        vm.set_var(&Value::Ref(item), "pixel_x", Value::Num((step * 3) as f32)).unwrap();
+        vm.send_views();
+
+        let mut t38_count = 0usize;
+        let mut t7_or_8_count = 0usize;
+        for rx in &rxs {
+            while let Ok(msg) = rx.try_recv() {
+                match msg {
+                    WsPayload::Native(t, _) => {
+                        if t == T_APPEARANCE { t38_count += 1; }
+                        if t == T_MOB_POSITION || t == T_OBJ_POSITION { t7_or_8_count += 1; }
+                    }
+                    WsPayload::NativeBatch(frames) => {
+                        for (t, _) in frames {
+                            if t == T_APPEARANCE { t38_count += 1; }
+                            if t == T_MOB_POSITION || t == T_OBJ_POSITION { t7_or_8_count += 1; }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert_eq!(t38_count, 0, "movable pixel_x/step_x must not emit T_APPEARANCE (38)");
+        assert!(t7_or_8_count > 0, "movable pixel_x/step_x must still emit type 7/8 Placed updates");
+    }
+
+    // Check browser appearance_json_str still includes `"x":12` on `item` (no own_look atom_app_cache poisoning!).
+    let browser_json = vm.appearance_json_str(&Value::Ref(item), None, 0).unwrap();
+    assert!(
+        browser_json.contains("\"x\":12"),
+        "browser appearance_json_str must retain movable pixel_x after native own_look: {browser_json}"
+    );
+    let native_json = vm.own_appearance_json(item, None, 0).unwrap();
+    assert!(
+        !native_json.contains("\"x\":"),
+        "native own_appearance_json must omit movable pixel_x: {native_json}"
+    );
+
+    let img_after: Vec<u32> = healthy.iter().map(|&c| vm.clients[&c].native.as_ref().unwrap().images_cache.collected).collect();
+    let vis_after: Vec<u32> = healthy.iter().map(|&c| vm.clients[&c].native.as_ref().unwrap().visual_cache.collected).collect();
+    assert_eq!(img_after, img_before, "unrelated /datum deletion & pixel steps must not bust ImagesCache");
+    assert_eq!(vis_after, vis_before, "unrelated /datum deletion & pixel steps must not bust VisualCache");
+
+    // 4. Multi-tick skip (5 mirror passes while item mutates): ImagesCache & VisualCache still hit via pass_history!
+    for step in 5..=9i32 {
+        vm.tick_count += 1;
+        vm.set_var(&Value::Ref(item), "pixel_x", Value::Num((step * 2) as f32)).unwrap();
+        let mut mirror = std::mem::take(&mut vm.caches.native_mirror);
+        mirror.open(&vm);
+        mirror.close();
+        vm.caches.native_mirror = mirror;
+    }
+    vm.send_native_view(healthy[0]);
+    assert_eq!(
+        vm.clients[&healthy[0]].native.as_ref().unwrap().images_cache.collected,
+        img_before[0],
+        "multi-tick NativePace skip must keep ImagesCache incremental hit"
+    );
+    assert_eq!(
+        vm.clients[&healthy[0]].native.as_ref().unwrap().visual_cache.collected,
+        vis_before[0],
+        "multi-tick NativePace skip must keep VisualCache incremental hit"
+    );
+
+    // 5. Slow clients paused at MAX_UNSENT_VIEWS must NEVER steal due_native_views() pacing slots!
+    for &sc in &slow_clients {
+        while vm.clients[&sc].out.queued_native_views() < crate::world::view::MAX_UNSENT_VIEWS {
+            assert!(vm.clients[&sc].out.send_native_frames(vec![(T_MOB_POSITION, vec![0u8; 8])]));
+        }
+    }
+    vm.caches.native_pace = crate::world::view::NativePace::with_cost(30_000.0); // tight capacity (< 4)
+    let mut healthy_served = 0usize;
+    let mut slow_selected = 0usize;
+    for _ in 0..8 {
+        vm.tick_start = Instant::now();
+        if let Some(batch) = vm.due_native_views() {
+            for c in batch {
+                if slow_clients.contains(&c) {
+                    slow_selected += 1;
+                } else {
+                    healthy_served += 1;
+                }
+            }
+        }
+    }
+    assert_eq!(slow_selected, 0, "paused slow-TCP clients must never steal NativePace turns");
+    assert!(healthy_served > 0, "healthy clients must receive pacing turns");
+}

@@ -1650,6 +1650,11 @@ impl Vm {
             return None;
         }
         let o = self.obj(id)?;
+        // `own_look` omits movable pixel/step offsets for DreamSeeker (`Mirror` caches
+        // its own records), so never share `atom_app_cache` with browser views.
+        if self.caches.own_look && o.kind.is_movable() {
+            return None;
+        }
         if o.vars.rev() == crate::interp::VarStore::LAST_REV { return None; }
         if o.kind == Kind::Turf && o.loc.is_some_and(|aid| self.area_has_visuals(aid)) {
             return None;
@@ -2078,7 +2083,15 @@ impl Vm {
                     write_field(out, start_len, "dp");
                     out.push('1');
                 }
-                let step = if (depth == 0 || vis.is_some_and(|v| v.from_turf)) && o.kind.is_movable() {
+                // DreamSeeker ignores movable pixel_*/step_* inside type-38 appearances
+                // (they travel via type 7/8 Placed offsets). Omitting them from root
+                // `own_look` JSON keeps `Record::key` & `view.looks` warm across sub-tile motion.
+                let omit_movable_offsets =
+                    self.caches.own_look && depth == 0 && o.kind.is_movable();
+                let step = if !omit_movable_offsets
+                    && (depth == 0 || vis.is_some_and(|v| v.from_turf))
+                    && o.kind.is_movable()
+                {
                     [num(sym::STEP_X).unwrap_or(0.0), num(sym::STEP_Y).unwrap_or(0.0)]
                 } else { [0.0; 2] };
                 let vis_off = vis.map_or([0.0, 0.0], |v| v.offset);
@@ -2120,6 +2133,11 @@ impl Vm {
                     (sym::PIXEL_W, "w"),
                     (sym::PIXEL_Z, "z"),
                 ] {
+                    if omit_movable_offsets
+                        && matches!(k, sym::PIXEL_X | sym::PIXEL_Y | sym::PIXEL_W | sym::PIXEL_Z)
+                    {
+                        continue;
+                    }
                     let n = match k {
                         sym::LAYER => layer,
                         sym::PLANE => plane_var,

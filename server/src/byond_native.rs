@@ -1004,6 +1004,12 @@ fn command_line(data: &[u8]) -> Option<serde_json::Value> {
     Some(serde_json::json!({"t": "command", "text": line}))
 }
 
+pub(crate) fn native_ui_stats() -> bool {
+    static ENABLED: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| crate::settings::env_var_os("DMRUN_NATIVE_UI_STATS").is_some());
+    *ENABLED
+}
+
 enum JsonOutputAction {
     Close,
     Ignore,
@@ -1045,7 +1051,7 @@ fn encode_json_output(
             uploads.lock().unwrap().register_prompt(id, token.to_owned(), max_bytes);
         }
     }
-    if kind == crate::byond_ui::BROWSE && crate::settings::env_var_os("DMRUN_NATIVE_UI_STATS").is_some() {
+    if kind == crate::byond_ui::BROWSE && native_ui_stats() {
         let window = msg["options"].as_str().unwrap_or("").split(';')
             .find_map(|part| part.trim().strip_prefix("window="))
             .filter(|id| id.len() <= 100 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)));
@@ -1139,6 +1145,20 @@ fn enqueue_outbound_payload(
         crate::net::WsPayload::Native(kind, body) => {
             write_plain_encrypted_into(batch_buf, kind, &body, key)?;
         }
+        crate::net::WsPayload::NativeShared(kind, body) => {
+            if !*interface_ready && is_pre_ready_deferrable_ui(kind) {
+                if pre_ready_ui.len() < MAX_PRE_VIEW_UI_FRAMES {
+                    pre_ready_ui.push((kind, body.to_vec()));
+                } else {
+                    for (ui_kind, ui_body) in pre_ready_ui.drain(..) {
+                        write_plain_encrypted_into(batch_buf, ui_kind, &ui_body, key)?;
+                    }
+                    write_plain_encrypted_into(batch_buf, kind, &body, key)?;
+                }
+            } else {
+                write_plain_encrypted_into(batch_buf, kind, &body, key)?;
+            }
+        }
         crate::net::WsPayload::NativeBatch(frames) => {
             for (kind, body) in &frames {
                 write_plain_encrypted_into(batch_buf, *kind, body, key)?;
@@ -1148,23 +1168,27 @@ fn enqueue_outbound_payload(
     Ok(true)
 }
 
-fn run_outbound_loop<W: Write>(
+fn run_outbound_loop<W: Write, G>(
     writer: &mut W,
     key: u32,
     lists: &Mutex<ListOffers>,
     uploads: Option<&Mutex<NativeUploads>>,
     browser_resources: &mut browser_resource::Session,
-    mut recv_next: impl FnMut() -> Option<crate::net::WsPayload>,
-    mut try_recv_next: impl FnMut() -> Option<crate::net::WsPayload>,
+    mut recv_next: impl FnMut() -> Option<(crate::net::WsPayload, G)>,
+    mut try_recv_next: impl FnMut() -> Option<(crate::net::WsPayload, G)>,
 ) -> io::Result<()> {
     let mut batch_buf = Vec::new();
+    // Hold queue-accounting guards until `flush_batch_buf` finishes writing to TCP so
+    // `queued_native_views` and `queued_bytes` stay accurate while a slow socket blocks.
+    let mut batch_guards: Vec<G> = Vec::with_capacity(16);
     // DreamSeeker 516.1689 silently drops WINSET macro creations (`parent=...`)
     // that arrive before it completes skin instantiation and sends C->S kind=25.
     // Buffer pre-ready WINSET/WINGET/WINCLONE frames and flush them right after
     // handling C->S kind=25.
     let mut interface_ready = false;
     let mut pre_ready_ui: Vec<(u16, Vec<u8>)> = Vec::new();
-    while let Some(first) = recv_next() {
+    while let Some((first, first_guard)) = recv_next() {
+        batch_guards.push(first_guard);
         let mut keep_open = enqueue_outbound_payload(
             first,
             key,
@@ -1180,9 +1204,10 @@ fn run_outbound_loop<W: Write>(
             && drained < MAX_COALESCED_MESSAGES
             && batch_buf.len() < MAX_COALESCED_BYTES
         {
-            let Some(next) = try_recv_next() else {
+            let Some((next, next_guard)) = try_recv_next() else {
                 break;
             };
+            batch_guards.push(next_guard);
             drained += 1;
             keep_open = enqueue_outbound_payload(
                 next,
@@ -1196,6 +1221,7 @@ fn run_outbound_loop<W: Write>(
             )?;
         }
         flush_batch_buf(writer, &mut batch_buf)?;
+        batch_guards.clear();
         if !keep_open {
             break;
         }
@@ -1612,7 +1638,7 @@ fn native_session(mut stream: TcpStream, handshake: crate::net::admission::Hands
     write_frame(&mut stream, 62, &initial_view, key).map_err(|e| phase_err("world_entry", e))?;
     let world_name = WORLD_NAME.read().unwrap_or_else(|e| e.into_inner()).clone();
     send_world_entry(&mut stream, key, &world_name, &skin).map_err(|e| phase_err("world_entry", e))?;
-    if crate::settings::env_var_os("DMRUN_NATIVE_UI_STATS").is_some() {
+    if native_ui_stats() {
         use sha2::{Digest, Sha256};
         eprintln!("[native-ui] skin bytes={} sha256={:x} custom={} map={}",
             skin.definition.len(), Sha256::digest(&skin.definition), skin.custom, skin.map_control.as_deref().unwrap_or(""));
@@ -1750,7 +1776,7 @@ fn native_session(mut stream: TcpStream, handshake: crate::net::admission::Hands
                 Ok(packet) => {
                     if let Some(reply) = reader_lists.lock().unwrap().handle(packet.kind, &packet.data) {
                         match reply {
-                            crate::net::WsPayload::Native(..) | crate::net::WsPayload::NativeBatch(..) | crate::net::WsPayload::BrowserResource(..) => if reply_tx.send(reply).is_err() { break; },
+                            crate::net::WsPayload::Native(..) | crate::net::WsPayload::NativeShared(..) | crate::net::WsPayload::NativeBatch(..) | crate::net::WsPayload::BrowserResource(..) => if reply_tx.send(reply).is_err() { break; },
                             crate::net::WsPayload::Json(text) => if input_events.send(NetEvent::Input { conn, text }).is_err() { break; },
                         }
                         continue;
@@ -1788,8 +1814,8 @@ fn native_session(mut stream: TcpStream, handshake: crate::net::admission::Hands
         &lists,
         Some(&uploads),
         &mut browser_resources,
-        || out_rx.recv().ok().map(|item| item.payload),
-        || out_rx.try_recv().ok().map(|item| item.payload),
+        || out_rx.recv().ok().map(crate::net::NativeQueueItem::into_parts),
+        || out_rx.try_recv().ok().map(crate::net::NativeQueueItem::into_parts),
     );
     // The cloned reader owns the disconnect event. Wake it even when a
     // write fails or times out while the peer still holds its end open.
@@ -3746,8 +3772,8 @@ var/entered = 0
                 &lists,
                 None,
                 &mut br,
-                || rx.recv().ok(),
-                || rx.try_recv().ok(),
+                || rx.recv().ok().map(|p| (p, ())),
+                || rx.try_recv().ok().map(|p| (p, ())),
             )
             .unwrap();
             assert_eq!(writer.writes, 1, "expected all ready payloads coalesced into 1 write_all");
@@ -3775,8 +3801,8 @@ var/entered = 0
                 &lists,
                 None,
                 &mut br,
-                || rx.recv().ok(),
-                || rx.try_recv().ok(),
+                || rx.recv().ok().map(|p| (p, ())),
+                || rx.try_recv().ok().map(|p| (p, ())),
             )
             .unwrap();
             let mut slice = writer.bytes.as_slice();
@@ -3802,8 +3828,8 @@ var/entered = 0
                 &lists,
                 None,
                 &mut br,
-                || rx.recv().ok(),
-                || rx.try_recv().ok(),
+                || rx.recv().ok().map(|p| (p, ())),
+                || rx.try_recv().ok().map(|p| (p, ())),
             )
             .unwrap();
             let mut slice = writer.bytes.as_slice();
@@ -3886,5 +3912,103 @@ var/entered = 0
         assert_eq!(vm.get_var(&Value::Ref(c2), "last_pp_member_name").unwrap().as_num(), Some(0.0));
         assert_eq!(vm.get_var(&Value::Ref(c2), "last_pp_custom").unwrap().as_num(), Some(0.0));
         assert_eq!(vm.get_var(&Value::Ref(c2), "last_pp_missing").unwrap().as_num(), Some(0.0));
+    }
+
+    #[test]
+    fn outbound_loop_defers_native_shared_winset_and_holds_guards_across_flush() {
+        use crate::net::{NativeSender, WsPayload};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // 1. NativeShared respects pre-InterfaceReady deferral for OUTPUT/BROWSE/WINSET while passing MSG immediately.
+        {
+            let key = 0x5151_7777u32;
+            let (tx, rx) = channel();
+            let output_body: Arc<[u8]> =
+                crate::byond_ui::encode_output_body("hello crowd", "browseroutput:update").into();
+            let msg_body: Arc<[u8]> = crate::byond_ui::encode_msg_body("early system notice").into();
+            tx.send(WsPayload::NativeShared(crate::byond_ui::OUTPUT, output_body)).unwrap();
+            tx.send(WsPayload::NativeShared(crate::byond_ui::MSG, msg_body)).unwrap();
+            tx.send(WsPayload::BrowserResource(browser_resource::Event::InterfaceReady)).unwrap();
+            drop(tx);
+            let lists = Mutex::new(ListOffers::default());
+            let mut br = browser_resource::Session::default();
+            let mut wire = Vec::new();
+            run_outbound_loop(
+                &mut wire,
+                key,
+                &lists,
+                None,
+                &mut br,
+                || rx.recv().ok().map(|p| (p, ())),
+                || rx.try_recv().ok().map(|p| (p, ())),
+            )
+            .unwrap();
+            let mut slice = wire.as_slice();
+            let mut kinds = Vec::new();
+            while !slice.is_empty() {
+                kinds.push(read_frame(&mut slice, false, Some(key)).unwrap().kind);
+            }
+            assert_eq!(
+                kinds,
+                vec![crate::byond_ui::MSG, crate::byond_ui::OUTPUT],
+                "pre-ready NativeShared OUTPUT must wait until InterfaceReady while MSG emits immediately"
+            );
+        }
+
+        // 2. QueuedBytesGuard must remain alive DURING writer.write() and drop only AFTER flush completes.
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let client = TcpStream::connect(addr).unwrap();
+            let (_server, _) = listener.accept().unwrap();
+            let (sender, out_rx) = NativeSender::socket_channel(Arc::new(client));
+            let out = WsOut::with_native_catalog(sender.clone(), Default::default());
+            assert!(out.send_native_frames(vec![(7, vec![1, 2, 3, 4])]));
+            out.close_with_reason("test");
+            assert_eq!(out.queued_native_views(), 1);
+
+            let observed_during_write = Arc::new(AtomicUsize::new(0));
+            struct GuardProbeWriter {
+                out: WsOut,
+                observed: Arc<AtomicUsize>,
+            }
+            impl Write for GuardProbeWriter {
+                fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                    self.observed.store(self.out.queued_native_views(), Ordering::Release);
+                    Ok(buf.len())
+                }
+                fn flush(&mut self) -> io::Result<()> {
+                    Ok(())
+                }
+            }
+            let mut writer = GuardProbeWriter {
+                out: out.clone(),
+                observed: Arc::clone(&observed_during_write),
+            };
+            drop(sender);
+            drop(out);
+            let lists = Mutex::new(ListOffers::default());
+            let mut br = browser_resource::Session::default();
+            run_outbound_loop(
+                &mut writer,
+                0x9988_7766,
+                &lists,
+                None,
+                &mut br,
+                || out_rx.recv().ok().map(crate::net::NativeQueueItem::into_parts),
+                || out_rx.try_recv().ok().map(crate::net::NativeQueueItem::into_parts),
+            )
+            .unwrap();
+            assert_eq!(
+                observed_during_write.load(Ordering::Acquire),
+                1,
+                "QueuedBytesGuard must stay held across flush_batch_buf write_all"
+            );
+            assert_eq!(
+                writer.out.queued_native_views(),
+                0,
+                "QueuedBytesGuard must drop immediately after flush completes"
+            );
+        }
     }
 }

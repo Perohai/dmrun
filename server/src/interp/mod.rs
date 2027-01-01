@@ -3126,6 +3126,11 @@ pub struct Vm {
     /// Monotonically incremented whenever any `ObjId` becomes dead/removed from `objs`,
     /// allowing `/alist` dead-ref pruning to short-circuit in O(1).
     pub(crate) obj_del_epoch: u64,
+    /// Monotonically incremented only when an atom or `/image` is removed from `objs`,
+    /// so unrelated `/datum` deletions never bust native `ImagesCache` / `VisualCache`.
+    pub(crate) atom_del_epoch: u64,
+    /// Bounded recent `(atom_del_epoch, ObjId)` log for O(deleted) cache validation.
+    pub(crate) atom_del_log: std::collections::VecDeque<(u64, ObjId)>,
     pub(crate) interned_appearance_changes: u64,
     /// Number of live atom instances (`Kind::is_atom()`), kept in O(1) for `world.contents.len`.
     pub(crate) world_atom_count: usize,

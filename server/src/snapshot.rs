@@ -3007,6 +3007,7 @@ fn rebuild_appearance_cache(vm: &mut Vm, appearance_ids: &[ObjId]) -> Result<()>
         }
         vm.objs.truncate(saved_objs_len);
         vm.obj_del_epoch = vm.obj_del_epoch.wrapping_add(1).max(1);
+        vm.note_atom_or_image_deleted(None);
     }
 
     vm.appearance_cache = rebuilt;

@@ -14,6 +14,7 @@
 //!   the native WebView can scope HTTPS subframe allowance strictly to when the
 //!   BYOND ad gate is active.
 
+use std::collections::VecDeque;
 use std::fmt;
 use std::io::Read as _;
 use std::net::{SocketAddr, TcpListener as StdTcpListener};
@@ -28,7 +29,7 @@ use futures_util::{SinkExt, StreamExt};
 use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc as tokio_mpsc, watch};
+use tokio::sync::{mpsc as tokio_mpsc, watch, Notify};
 use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
 use tokio_tungstenite::tungstenite::protocol::Role;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
@@ -43,6 +44,21 @@ use crate::{run_session, CacheSessions, InputCmd, SessionCache, SessionOptions, 
 
 const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
 const AUTH_COOKIE_NAME: &str = "dmrun_bridge_token";
+const MAX_KEEPALIVE_REQUESTS: usize = 256;
+const KEEPALIVE_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_BATCH_QUERY: usize = 7000;
+const MAX_META_BATCH_PATHS: usize = 256;
+const MAX_ATLAS_BATCH_PATHS: usize = 48;
+const MAX_ATLAS_BATCH_BYTES: usize = 8 * 1024 * 1024;
+const MAX_META_BATCH_BYTES: usize = 4 * 1024 * 1024;
+const ATLAS_BATCH_MIME: &str = "application/vnd.dmrun.atlas-batch";
+const MAX_QUEUED_VIEWS: usize = 4;
+const MAX_UI_BULK_MSGS: usize = 2048;
+const MAX_UI_BULK_BYTES: usize = 16 * 1024 * 1024;
+const WS_BATCH_MAX_FRAMES: usize = 32;
+const WS_BATCH_MAX_BYTES: usize = 128 * 1024;
+const WS_BULK_SLICE_MSGS: usize = 16;
+const WS_BULK_SLICE_BYTES: usize = 64 * 1024;
 
 /// In-memory BYOND credentials for [`LoopbackBridge`].
 ///
@@ -219,6 +235,7 @@ struct SharedState {
     static_cache: Option<StaticCache>,
     resource_root: PathBuf,
     caches: CacheSessions,
+    cache_notify: Arc<Notify>,
     frame_cache: Arc<Mutex<FrameCache>>,
     shutdown: Arc<AtomicBool>,
     _resource_tempdir: tempfile::TempDir,
@@ -276,6 +293,7 @@ impl LoopbackBridge {
             static_cache,
             resource_root,
             caches: CacheSessions::default(),
+            cache_notify: Arc::new(Notify::new()),
             frame_cache: Arc::new(Mutex::new(FrameCache::new())),
             shutdown: Arc::clone(&shutdown),
             _resource_tempdir: resource_tempdir,
@@ -425,10 +443,29 @@ struct ParsedRequest {
     target: String,
     path: String,
     query: String,
+    http_11: bool,
     headers: Vec<(String, String)>,
 }
 
 impl ParsedRequest {
+    fn wants_keep_alive(&self) -> bool {
+        if let Some(conn) = self.header("connection") {
+            if conn
+                .split(',')
+                .any(|tok| tok.trim().eq_ignore_ascii_case("close"))
+            {
+                return false;
+            }
+            if conn
+                .split(',')
+                .any(|tok| tok.trim().eq_ignore_ascii_case("keep-alive"))
+            {
+                return true;
+            }
+        }
+        self.http_11
+    }
+
     fn header(&self, name: &str) -> Option<&str> {
         self.headers
             .iter()
@@ -486,15 +523,12 @@ impl ParsedRequest {
     }
 }
 
-async fn read_http_request(stream: &mut TcpStream) -> std::io::Result<Option<ParsedRequest>> {
-    let mut buf = Vec::with_capacity(1024);
+async fn read_http_request(
+    stream: &mut TcpStream,
+    buf: &mut Vec<u8>,
+) -> std::io::Result<Option<ParsedRequest>> {
     let mut chunk = [0u8; 1024];
     let header_end = loop {
-        let n = stream.read(&mut chunk).await?;
-        if n == 0 {
-            return Ok(None);
-        }
-        buf.extend_from_slice(&chunk[..n]);
         if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
             break pos;
         }
@@ -504,6 +538,11 @@ async fn read_http_request(stream: &mut TcpStream) -> std::io::Result<Option<Par
                 "HTTP header exceeds limit",
             ));
         }
+        let n = stream.read(&mut chunk).await?;
+        if n == 0 {
+            return Ok(None);
+        }
+        buf.extend_from_slice(&chunk[..n]);
     };
 
     let head = std::str::from_utf8(&buf[..header_end]).map_err(|_| {
@@ -516,6 +555,8 @@ async fn read_http_request(stream: &mut TcpStream) -> std::io::Result<Option<Par
     let mut parts = request_line.split_whitespace();
     let method = parts.next().unwrap_or("").to_owned();
     let target = parts.next().unwrap_or("/").to_owned();
+    let version = parts.next().unwrap_or("HTTP/1.1");
+    let http_11 = version.eq_ignore_ascii_case("HTTP/1.1");
     let (path, query) = match target.split_once('?') {
         Some((p, q)) => (p.to_owned(), q.to_owned()),
         None => (target.clone(), String::new()),
@@ -527,12 +568,14 @@ async fn read_http_request(stream: &mut TcpStream) -> std::io::Result<Option<Par
             headers.push((k.trim().to_owned(), v.trim().to_owned()));
         }
     }
+    buf.drain(..header_end + 4);
 
     Ok(Some(ParsedRequest {
         method,
         target,
         path,
         query,
+        http_11,
         headers,
     }))
 }
@@ -543,14 +586,17 @@ async fn write_response(
     content_type: &str,
     extra_headers: &[(&str, String)],
     body: &[u8],
+    keep_alive: bool,
+    head_only: bool,
 ) -> std::io::Result<()> {
+    let conn = if keep_alive { "keep-alive" } else { "close" };
     let mut head = format!(
         "HTTP/1.1 {status}\r\n\
          Content-Type: {content_type}\r\n\
          Content-Length: {}\r\n\
          X-Content-Type-Options: nosniff\r\n\
          Access-Control-Allow-Origin: *\r\n\
-         Connection: close\r\n",
+         Connection: {conn}\r\n",
         body.len()
     );
     for (k, v) in extra_headers {
@@ -561,10 +607,333 @@ async fn write_response(
     }
     head.push_str("\r\n");
     stream.write_all(head.as_bytes()).await?;
-    if !body.is_empty() {
+    if !head_only && !body.is_empty() {
         stream.write_all(body).await?;
     }
     stream.flush().await
+}
+
+fn parse_loopback_ws_caps(req: &ParsedRequest) -> (BridgeWireCaps, bool) {
+    let caps = BridgeWireCaps {
+        compact_views: req.query_param("appearances").as_deref() == Some("cache")
+            || req.query_param("compact").as_deref() == Some("1"),
+        layer_cache: req.query_param("layers").as_deref() == Some("cache")
+            || req.query_param("layer_cache").as_deref() == Some("1"),
+        order_runs: req.query_param("order").as_deref() == Some("runs")
+            || req.query_param("order_runs").as_deref() == Some("1"),
+        pose_deltas: req.query_param("poses").as_deref() == Some("1")
+            || req.query_param("pose_deltas").as_deref() == Some("1"),
+    };
+    let view = req.query_param("view");
+    let view_fallback = req.query_param("view_fallback");
+    let allow_deltas = view.as_deref() == Some("delta")
+        || view_fallback.as_deref() == Some("delta")
+        || req.query_param("view_delta").as_deref() == Some("1");
+    (caps, allow_deltas)
+}
+
+/// Fast zero-allocation extractor for the `"t":"<kind>"` field on outbound bridge JSON.
+fn fast_msg_type(msg: &str) -> Option<&str> {
+    let idx = msg.find("\"t\"")?;
+    let after = msg[idx + 3..].trim_start().strip_prefix(':')?.trim_start();
+    let rest = after.strip_prefix('"')?;
+    let end = rest.find('"')?;
+    Some(&rest[..end])
+}
+
+#[derive(Default)]
+struct LoopbackQueueInner {
+    events: VecDeque<String>,
+    views: VecDeque<String>,
+    latest_statpanels: Option<String>,
+    latest_verbs: Option<String>,
+    ui_bulk: VecDeque<String>,
+    ui_bulk_bytes: usize,
+    waiting_for_full: bool,
+    needs_full_resync: bool,
+    closed: bool,
+}
+
+impl LoopbackQueueInner {
+    fn has_pending(&self) -> bool {
+        !self.events.is_empty()
+            || !self.views.is_empty()
+            || self.latest_statpanels.is_some()
+            || self.latest_verbs.is_some()
+            || !self.ui_bulk.is_empty()
+    }
+
+    /// Pop one prioritized batch (events -> views -> latest statpanels/verbs -> sliced UI bulk)
+    /// so heavy chat/statpanel bursts never starve map updates or prompt/winget replies.
+    fn drain_batch(&mut self, out: &mut Vec<String>) -> bool {
+        out.clear();
+        let mut bytes = 0usize;
+        while let Some(msg) = self.events.pop_front() {
+            if msg == CLOSE {
+                out.push(msg);
+                return true;
+            }
+            bytes += msg.len();
+            out.push(msg);
+            if out.len() >= WS_BATCH_MAX_FRAMES || bytes >= WS_BATCH_MAX_BYTES {
+                return false;
+            }
+        }
+        while let Some(msg) = self.views.pop_front() {
+            bytes += msg.len();
+            out.push(msg);
+            if out.len() >= WS_BATCH_MAX_FRAMES || bytes >= WS_BATCH_MAX_BYTES {
+                return false;
+            }
+        }
+        if let Some(msg) = self.latest_statpanels.take() {
+            bytes += msg.len();
+            out.push(msg);
+        }
+        if let Some(msg) = self.latest_verbs.take() {
+            bytes += msg.len();
+            out.push(msg);
+        }
+        let mut bulk_msgs = 0usize;
+        let mut bulk_bytes = 0usize;
+        while bulk_msgs < WS_BULK_SLICE_MSGS
+            && bulk_bytes < WS_BULK_SLICE_BYTES
+            && out.len() < WS_BATCH_MAX_FRAMES
+            && bytes < WS_BATCH_MAX_BYTES
+        {
+            let Some(msg) = self.ui_bulk.pop_front() else {
+                break;
+            };
+            self.ui_bulk_bytes = self.ui_bulk_bytes.saturating_sub(msg.len());
+            bulk_msgs += 1;
+            bulk_bytes += msg.len();
+            bytes += msg.len();
+            out.push(msg);
+        }
+        false
+    }
+}
+
+struct LoopbackWsQueue {
+    inner: Mutex<LoopbackQueueInner>,
+    notify: Notify,
+    cache_notify: Option<Arc<Notify>>,
+}
+
+impl LoopbackWsQueue {
+    fn new(cache_notify: Option<Arc<Notify>>) -> Arc<Self> {
+        Arc::new(Self {
+            inner: Mutex::default(),
+            notify: Notify::new(),
+            cache_notify,
+        })
+    }
+
+    fn close(&self) {
+        let mut q = self.inner.lock().unwrap();
+        q.closed = true;
+        drop(q);
+        self.notify.notify_waiters();
+    }
+
+    async fn next_batch(&self, out: &mut Vec<String>) -> Option<bool> {
+        loop {
+            let notified = self.notify.notified();
+            {
+                let mut q = self.inner.lock().unwrap();
+                if q.has_pending() {
+                    let is_close = q.drain_batch(out);
+                    return Some(is_close);
+                }
+                if q.closed {
+                    return None;
+                }
+            }
+            notified.await;
+        }
+    }
+}
+
+struct TokioWsSink {
+    queue: Arc<LoopbackWsQueue>,
+    caps: BridgeWireCaps,
+}
+
+impl BridgeSink for TokioWsSink {
+    fn send(&self, msg: String) -> Result<(), std::sync::mpsc::SendError<String>> {
+        let mut q = self.queue.inner.lock().unwrap();
+        if q.closed {
+            return Err(std::sync::mpsc::SendError(msg));
+        }
+        if msg == CLOSE {
+            q.events.push_back(msg);
+        } else {
+            match fast_msg_type(&msg) {
+                Some("view") => {
+                    q.waiting_for_full = false;
+                    q.needs_full_resync = false;
+                    q.views.clear();
+                    q.views.push_back(msg);
+                }
+                Some("view_delta") => {
+                    if !q.waiting_for_full {
+                        if q.views.len() >= MAX_QUEUED_VIEWS {
+                            q.views.clear();
+                            q.waiting_for_full = true;
+                            q.needs_full_resync = true;
+                        } else {
+                            q.views.push_back(msg);
+                        }
+                    }
+                }
+                Some("statpanels") => {
+                    q.latest_statpanels = Some(msg);
+                }
+                Some("verbs") => {
+                    q.latest_verbs = Some(msg);
+                }
+                Some("browse" | "output" | "msg") => {
+                    let len = msg.len();
+                    while !q.ui_bulk.is_empty()
+                        && (q.ui_bulk.len() >= MAX_UI_BULK_MSGS
+                            || q.ui_bulk_bytes.saturating_add(len) > MAX_UI_BULK_BYTES)
+                    {
+                        if let Some(dropped) = q.ui_bulk.pop_front() {
+                            q.ui_bulk_bytes = q.ui_bulk_bytes.saturating_sub(dropped.len());
+                        }
+                    }
+                    q.ui_bulk_bytes = q.ui_bulk_bytes.saturating_add(len);
+                    q.ui_bulk.push_back(msg);
+                }
+                Some("winset" | "winclone") if !q.ui_bulk.is_empty() => {
+                    q.ui_bulk_bytes = q.ui_bulk_bytes.saturating_add(msg.len());
+                    q.ui_bulk.push_back(msg);
+                }
+                _ => {
+                    q.events.push_back(msg);
+                }
+            }
+        }
+        drop(q);
+        self.queue.notify.notify_one();
+        if let Some(cn) = &self.queue.cache_notify {
+            cn.notify_waiters();
+        }
+        Ok(())
+    }
+
+    fn wire_caps(&self) -> BridgeWireCaps {
+        self.caps
+    }
+
+    fn waiting_for_full(&self) -> bool {
+        self.queue.inner.lock().unwrap().waiting_for_full
+    }
+
+    fn take_needs_full_resync(&self) -> bool {
+        let mut q = self.queue.inner.lock().unwrap();
+        std::mem::take(&mut q.needs_full_resync)
+    }
+}
+
+fn is_atlas_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("dmi") || e.eq_ignore_ascii_case("png"))
+}
+
+fn parse_batch_paths(query: &str, max_paths: usize) -> Result<Vec<String>, u16> {
+    if query.len() > MAX_BATCH_QUERY {
+        return Err(413);
+    }
+    let mut paths = Vec::new();
+    for part in query.split('&') {
+        if part.is_empty() {
+            continue;
+        }
+        if part.starts_with("token=") {
+            continue;
+        }
+        let Some(raw) = part.strip_prefix("path=") else {
+            return Err(400);
+        };
+        if paths.len() >= max_paths {
+            return Err(413);
+        }
+        let path = path_decode(raw);
+        if path.split('/').any(|seg| matches!(seg, "" | "." | ".."))
+            || path.contains(['\\', ':'])
+            || path.chars().any(char::is_control)
+            || !is_atlas_path(Path::new(&path))
+        {
+            return Err(400);
+        }
+        paths.push(path);
+    }
+    if paths.is_empty() {
+        return Err(400);
+    }
+    Ok(paths)
+}
+
+fn build_atlas_batch(root: &Path, paths: Vec<String>) -> Vec<u8> {
+    let mut out = Vec::new();
+    for rel in paths {
+        let start = out.len();
+        out.extend_from_slice(&[0u8; 4]);
+        let Some(path) = dmrun_core::media_path::safe_join(root, &rel, true)
+            .filter(|p| is_atlas_path(p) && p.is_file())
+        else {
+            continue;
+        };
+        let Ok(bytes) = std::fs::read(&path) else {
+            continue;
+        };
+        if out.len().saturating_add(bytes.len()) > MAX_ATLAS_BATCH_BYTES {
+            continue;
+        }
+        let Ok(len) = u32::try_from(bytes.len()) else {
+            continue;
+        };
+        out[start..start + 4].copy_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(&bytes);
+    }
+    out
+}
+
+fn build_meta_batch(root: &Path, paths: Vec<String>) -> Vec<u8> {
+    let mut out = vec![b'{'];
+    let mut seen = dmrun_core::fast::HashSet::default();
+    for rel in paths {
+        if !seen.insert(rel.clone()) {
+            continue;
+        }
+        let Some(path) = dmrun_core::media_path::safe_join(root, &rel, true)
+            .filter(|p| is_atlas_path(p) && p.is_file())
+        else {
+            continue;
+        };
+        let Ok(bytes) = std::fs::read(&path) else {
+            continue;
+        };
+        let Ok(meta) = icon_frame::dmi_meta_bytes(&bytes) else {
+            continue;
+        };
+        let Ok(key) = serde_json::to_vec(&rel) else {
+            continue;
+        };
+        if out.len() + key.len() + meta.len() + 3 > MAX_META_BATCH_BYTES {
+            continue;
+        }
+        if out.len() > 1 {
+            out.push(b',');
+        }
+        out.extend_from_slice(&key);
+        out.push(b':');
+        out.extend_from_slice(meta.as_bytes());
+    }
+    out.push(b'}');
+    out
 }
 
 fn content_type_for_path(path: &str) -> &'static str {
@@ -603,23 +972,6 @@ fn path_decode(raw: &str) -> String {
         .join("/")
 }
 
-struct TokioWsSink {
-    tx: tokio_mpsc::UnboundedSender<String>,
-    caps: BridgeWireCaps,
-}
-
-impl BridgeSink for TokioWsSink {
-    fn send(&self, msg: String) -> Result<(), std::sync::mpsc::SendError<String>> {
-        self.tx
-            .send(msg)
-            .map_err(|err| std::sync::mpsc::SendError(err.0))
-    }
-
-    fn wire_caps(&self) -> BridgeWireCaps {
-        self.caps
-    }
-}
-
 async fn read_file_async(path: PathBuf) -> std::io::Result<Vec<u8>> {
     tokio::task::spawn_blocking(move || std::fs::read(&path))
         .await
@@ -632,352 +984,525 @@ async fn handle_connection(
     shutdown_rx: &mut watch::Receiver<bool>,
 ) -> std::io::Result<()> {
     let _ = stream.set_nodelay(true);
-    let Some(req) = tokio::time::timeout(Duration::from_secs(10), read_http_request(&mut stream))
+    let mut read_buf = Vec::with_capacity(1024);
+
+    for _ in 0..MAX_KEEPALIVE_REQUESTS {
+        let req = match tokio::time::timeout(
+            KEEPALIVE_IDLE_TIMEOUT,
+            read_http_request(&mut stream, &mut read_buf),
+        )
         .await
-        .ok()
-        .transpose()?
-        .flatten()
-    else {
-        return Ok(());
-    };
-
-    if req.method.eq_ignore_ascii_case("OPTIONS") {
-        let extra = vec![
-            (
-                "Access-Control-Allow-Methods",
-                "GET, OPTIONS".to_owned(),
-            ),
-            (
-                "Access-Control-Allow-Headers",
-                "Authorization, Content-Type, X-DMRun-Token".to_owned(),
-            ),
-            ("Cache-Control", "no-store".to_owned()),
-        ];
-        return write_response(&mut stream, "204 No Content", "text/plain", &extra, b"").await;
-    }
-
-    if !req.is_authorized(&state.auth_token) {
-        let extra = vec![("Cache-Control", "no-store".to_owned())];
-        return write_response(
-            &mut stream,
-            "401 Unauthorized",
-            "application/json",
-            &extra,
-            br#"{"error":"unauthorized"}"#,
-        )
-        .await;
-    }
-
-    let is_ws_upgrade = req
-        .header("upgrade")
-        .is_some_and(|v| v.eq_ignore_ascii_case("websocket"));
-    if is_ws_upgrade && (req.path == "/ws" || req.path == "/") {
-        return handle_websocket(stream, req, state, shutdown_rx).await;
-    }
-
-    if !req.method.eq_ignore_ascii_case("GET") && !req.method.eq_ignore_ascii_case("HEAD") {
-        return write_response(
-            &mut stream,
-            "405 Method Not Allowed",
-            "text/plain",
-            &[("Allow", "GET, OPTIONS".to_owned())],
-            b"method not allowed",
-        )
-        .await;
-    }
-
-    let auth_cookie = format!(
-        "{AUTH_COOKIE_NAME}={}; Path=/; HttpOnly; SameSite=Lax",
-        state.auth_token
-    );
-
-    if req.path == "/status" {
-        let body = json!({
-            "name": state.upstream,
-            "upstream": state.upstream,
-            "boot": state.boot_ms,
-            "bridge": true,
-            "ad_active": state.ad_active.load(Ordering::Acquire),
-        })
-        .to_string();
-        let extra = vec![
-            ("Cache-Control", "no-cache".to_owned()),
-            ("Set-Cookie", auth_cookie),
-        ];
-        return write_response(
-            &mut stream,
-            "200 OK",
-            "application/json",
-            &extra,
-            body.as_bytes(),
-        )
-        .await;
-    }
-
-    if req.path == "/skin" {
-        let extra = vec![
-            ("Cache-Control", "no-cache".to_owned()),
-            ("Set-Cookie", auth_cookie),
-        ];
-        return write_response(
-            &mut stream,
-            "200 OK",
-            "application/json",
-            &extra,
-            EMPTY_SKIN.as_bytes(),
-        )
-        .await;
-    }
-
-    if let Some(rest) = req.path.strip_prefix("/rsc/") {
-        let rel = path_decode(rest);
-        let Some(path) = dmrun_core::media_path::safe_join(&state.resource_root, &rel, true)
-            .filter(|p| p.is_file())
-        else {
-            return write_response(
-                &mut stream,
-                "404 Not Found",
-                "text/plain",
-                &[("Cache-Control", "no-store".to_owned())],
-                b"not found",
-            )
-            .await;
+        {
+            Ok(Ok(Some(req))) => req,
+            Ok(Ok(None)) => return Ok(()),
+            Ok(Err(err)) => return Err(err),
+            Err(_) => return Ok(()),
         };
-        let bytes = read_file_async(path).await?;
-        let extra = vec![
-            ("Cache-Control", "private, max-age=3600".to_owned()),
-            ("Set-Cookie", auth_cookie),
-        ];
-        return write_response(&mut stream, "200 OK", content_type_for_path(&rel), &extra, &bytes)
-            .await;
-    }
 
-    if let Some(rest) = req.path.strip_prefix("/meta/") {
-        if icon_frame::selects_icon_frame(&req.target) {
+        let keep_alive = req.wants_keep_alive() && !state.shutdown.load(Ordering::Acquire);
+        let head_only = req.method.eq_ignore_ascii_case("HEAD");
+
+        if req.method.eq_ignore_ascii_case("OPTIONS") {
+            let extra = vec![
+                ("Access-Control-Allow-Methods", "GET, OPTIONS".to_owned()),
+                (
+                    "Access-Control-Allow-Headers",
+                    "Authorization, Content-Type, X-DMRun-Token".to_owned(),
+                ),
+                ("Cache-Control", "no-store".to_owned()),
+            ];
+            write_response(
+                &mut stream,
+                "204 No Content",
+                "text/plain",
+                &extra,
+                b"",
+                keep_alive,
+                true,
+            )
+            .await?;
+            if !keep_alive {
+                return Ok(());
+            }
+            continue;
+        }
+
+        if !req.is_authorized(&state.auth_token) {
+            let extra = vec![("Cache-Control", "no-store".to_owned())];
             return write_response(
                 &mut stream,
-                "400 Bad Request",
-                "text/plain",
-                &[("Cache-Control", "no-store".to_owned())],
-                b"frame selector not allowed on /meta",
+                "401 Unauthorized",
+                "application/json",
+                &extra,
+                br#"{"error":"unauthorized"}"#,
+                false,
+                head_only,
             )
             .await;
         }
-        let rel = path_decode(rest);
-        let Some(path) = dmrun_core::media_path::safe_join(&state.resource_root, &rel, true)
-            .filter(|p| p.is_file())
-        else {
-            return write_response(
-                &mut stream,
-                "404 Not Found",
-                "text/plain",
-                &[("Cache-Control", "no-store".to_owned())],
-                b"not found",
-            )
-            .await;
-        };
-        let bytes = read_file_async(path).await?;
-        return match icon_frame::dmi_meta_bytes(&bytes) {
-            Ok(meta_json) => {
-                write_response(
-                    &mut stream,
-                    "200 OK",
-                    "application/json",
-                    &[("Cache-Control", "private, max-age=3600".to_owned())],
-                    meta_json.as_bytes(),
-                )
-                .await
-            }
-            Err(_) => {
-                write_response(
-                    &mut stream,
-                    "404 Not Found",
-                    "text/plain",
-                    &[("Cache-Control", "no-store".to_owned())],
-                    b"not found",
-                )
-                .await
-            }
-        };
-    }
 
-    if let Some(rest) = req.path.strip_prefix("/rgba/") {
-        if icon_frame::selects_icon_frame(&req.target) {
+        let is_ws_upgrade = req
+            .header("upgrade")
+            .is_some_and(|v| v.eq_ignore_ascii_case("websocket"));
+        if is_ws_upgrade && (req.path == "/ws" || req.path == "/") {
+            return handle_websocket(stream, req, state, shutdown_rx).await;
+        }
+
+        if !req.method.eq_ignore_ascii_case("GET") && !head_only {
             return write_response(
                 &mut stream,
-                "400 Bad Request",
+                "405 Method Not Allowed",
                 "text/plain",
-                &[("Cache-Control", "no-store".to_owned())],
-                b"frame selector not allowed on /rgba",
+                &[("Allow", "GET, OPTIONS".to_owned())],
+                b"method not allowed",
+                false,
+                head_only,
             )
             .await;
         }
-        let rel = path_decode(rest);
-        let Some(path) = dmrun_core::media_path::safe_join(&state.resource_root, &rel, true)
-            .filter(|p| p.is_file())
-        else {
-            return write_response(
+
+        let auth_cookie = format!(
+            "{AUTH_COOKIE_NAME}={}; Path=/; HttpOnly; SameSite=Lax",
+            state.auth_token
+        );
+
+        if req.path == "/status" {
+            let body = json!({
+                "name": state.upstream,
+                "upstream": state.upstream,
+                "boot": state.boot_ms,
+                "bridge": true,
+                "ad_active": state.ad_active.load(Ordering::Acquire),
+            })
+            .to_string();
+            let extra = vec![
+                ("Cache-Control", "no-cache".to_owned()),
+                ("Set-Cookie", auth_cookie),
+            ];
+            write_response(
                 &mut stream,
-                "404 Not Found",
-                "text/plain",
-                &[("Cache-Control", "no-store".to_owned())],
-                b"not found",
+                "200 OK",
+                "application/json",
+                &extra,
+                body.as_bytes(),
+                keep_alive,
+                head_only,
             )
-            .await;
-        };
-        let bytes = read_file_async(path).await?;
-        return match icon_frame::raw_rgba_bytes(&bytes) {
-            Ok(raw) => {
-                write_response(
-                    &mut stream,
-                    "200 OK",
-                    "application/octet-stream",
-                    &[("Cache-Control", "private, max-age=3600".to_owned())],
-                    &raw,
-                )
-                .await
-            }
-            Err(_) => {
-                write_response(
-                    &mut stream,
-                    "404 Not Found",
-                    "text/plain",
-                    &[("Cache-Control", "no-store".to_owned())],
-                    b"not found",
-                )
-                .await
-            }
-        };
-    }
-
-    if let Some(rest) = req.path.strip_prefix("/cache/") {
-        let decoded_rest = path_decode(rest);
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let entry = loop {
-            match SessionCache::open(&state.caches, &decoded_rest) {
-                Ok(Some(BridgeCacheEntry::Unpublished)) => {
-                    if state.shutdown.load(Ordering::Acquire) || Instant::now() >= deadline {
-                        break None;
-                    }
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                }
-                Ok(entry) => break entry,
-                Err(_) => break None,
-            }
-        };
-
-        return match entry {
-            Some(BridgeCacheEntry::Icon(path)) => {
-                if icon_frame::selects_icon_frame(&req.target) {
-                    let frame_cache = Arc::clone(&state.frame_cache);
-                    let query = req.query.clone();
-                    let tile = tokio::task::spawn_blocking(move || {
-                        icon_frame::render_frame(&frame_cache, &path, &query)
-                    })
-                    .await
-                    .ok()
-                    .flatten();
-                    match tile {
-                        Some(tile) => {
-                            let etag = format!("\"{}\"", tile.version);
-                            if req.header("if-none-match").is_some_and(|v| v.trim() == etag) {
-                                let extra = vec![
-                                    ("ETag", etag),
-                                    ("Cache-Control", "private, max-age=3600".to_owned()),
-                                ];
-                                write_response(
-                                    &mut stream,
-                                    "304 Not Modified",
-                                    "image/png",
-                                    &extra,
-                                    b"",
-                                )
-                                .await
-                            } else {
-                                let extra = vec![
-                                    ("ETag", etag),
-                                    ("Cache-Control", "private, max-age=3600".to_owned()),
-                                ];
-                                write_response(
-                                    &mut stream,
-                                    "200 OK",
-                                    "image/png",
-                                    &extra,
-                                    &tile.bytes,
-                                )
-                                .await
-                            }
-                        }
-                        None => {
-                            write_response(
-                                &mut stream,
-                                "404 Not Found",
-                                "text/plain",
-                                &[("Cache-Control", "no-store".to_owned())],
-                                b"not found",
-                            )
-                            .await
-                        }
-                    }
-                } else {
-                    let bytes = read_file_async(path).await?;
+            .await?;
+        } else if req.path == "/skin" {
+            let extra = vec![
+                ("Cache-Control", "no-cache".to_owned()),
+                ("Set-Cookie", auth_cookie),
+            ];
+            write_response(
+                &mut stream,
+                "200 OK",
+                "application/json",
+                &extra,
+                EMPTY_SKIN.as_bytes(),
+                keep_alive,
+                head_only,
+            )
+            .await?;
+        } else if req.path == "/rsc-batch" {
+            match parse_batch_paths(&req.query, MAX_ATLAS_BATCH_PATHS) {
+                Ok(paths) => {
+                    let root = state.resource_root.clone();
+                    let body = tokio::task::spawn_blocking(move || build_atlas_batch(&root, paths))
+                        .await
+                        .map_err(std::io::Error::other)?;
                     write_response(
                         &mut stream,
                         "200 OK",
-                        "image/png",
-                        &[("Cache-Control", "private, max-age=3600".to_owned())],
-                        &bytes,
+                        ATLAS_BATCH_MIME,
+                        &[("Cache-Control", "no-cache".to_owned())],
+                        &body,
+                        keep_alive,
+                        head_only,
                     )
-                    .await
+                    .await?;
+                }
+                Err(code) => {
+                    let status = if code == 413 {
+                        "413 Payload Too Large"
+                    } else {
+                        "400 Bad Request"
+                    };
+                    write_response(
+                        &mut stream,
+                        status,
+                        "text/plain",
+                        &[("Cache-Control", "no-store".to_owned())],
+                        b"invalid batch request",
+                        keep_alive,
+                        head_only,
+                    )
+                    .await?;
                 }
             }
-            Some(BridgeCacheEntry::File(mut file)) => {
-                let bytes = tokio::task::spawn_blocking(move || {
-                    let mut data = Vec::new();
-                    file.read_to_end(&mut data)?;
-                    Ok::<_, std::io::Error>(data)
-                })
-                .await
-                .map_err(std::io::Error::other)??;
-                let cache_ctl = if decoded_rest
-                    .rsplit('/')
-                    .next()
-                    .is_some_and(|leaf| leaf.eq_ignore_ascii_case("asset_data.json"))
-                {
-                    "no-store"
-                } else {
-                    "private, max-age=3600"
-                };
-                write_response(
-                    &mut stream,
-                    "200 OK",
-                    content_type_for_path(&decoded_rest),
-                    &[("Cache-Control", cache_ctl.to_owned())],
-                    &bytes,
-                )
-                .await
+        } else if req.path == "/meta-batch" {
+            match parse_batch_paths(&req.query, MAX_META_BATCH_PATHS) {
+                Ok(paths) => {
+                    let root = state.resource_root.clone();
+                    let body = tokio::task::spawn_blocking(move || build_meta_batch(&root, paths))
+                        .await
+                        .map_err(std::io::Error::other)?;
+                    write_response(
+                        &mut stream,
+                        "200 OK",
+                        "application/json",
+                        &[("Cache-Control", "no-cache".to_owned())],
+                        &body,
+                        keep_alive,
+                        head_only,
+                    )
+                    .await?;
+                }
+                Err(code) => {
+                    let status = if code == 413 {
+                        "413 Payload Too Large"
+                    } else {
+                        "400 Bad Request"
+                    };
+                    write_response(
+                        &mut stream,
+                        status,
+                        "text/plain",
+                        &[("Cache-Control", "no-store".to_owned())],
+                        b"invalid batch request",
+                        keep_alive,
+                        head_only,
+                    )
+                    .await?;
+                }
             }
-            _ => {
+        } else if let Some(rest) = req.path.strip_prefix("/rsc/") {
+            let rel = path_decode(rest);
+            let Some(path) = dmrun_core::media_path::safe_join(&state.resource_root, &rel, true)
+                .filter(|p| p.is_file())
+            else {
                 write_response(
                     &mut stream,
                     "404 Not Found",
                     "text/plain",
                     &[("Cache-Control", "no-store".to_owned())],
                     b"not found",
+                    keep_alive,
+                    head_only,
                 )
+                .await?;
+                if !keep_alive {
+                    return Ok(());
+                }
+                continue;
+            };
+            let bytes = read_file_async(path).await?;
+            let extra = vec![
+                ("Cache-Control", "private, max-age=3600".to_owned()),
+                ("Set-Cookie", auth_cookie),
+            ];
+            write_response(
+                &mut stream,
+                "200 OK",
+                content_type_for_path(&rel),
+                &extra,
+                &bytes,
+                keep_alive,
+                head_only,
+            )
+            .await?;
+        } else if let Some(rest) = req.path.strip_prefix("/meta/") {
+            if icon_frame::selects_icon_frame(&req.target) {
+                write_response(
+                    &mut stream,
+                    "400 Bad Request",
+                    "text/plain",
+                    &[("Cache-Control", "no-store".to_owned())],
+                    b"frame selector not allowed on /meta",
+                    keep_alive,
+                    head_only,
+                )
+                .await?;
+            } else {
+                let rel = path_decode(rest);
+                let Some(path) =
+                    dmrun_core::media_path::safe_join(&state.resource_root, &rel, true)
+                        .filter(|p| p.is_file())
+                else {
+                    write_response(
+                        &mut stream,
+                        "404 Not Found",
+                        "text/plain",
+                        &[("Cache-Control", "no-store".to_owned())],
+                        b"not found",
+                        keep_alive,
+                        head_only,
+                    )
+                    .await?;
+                    if !keep_alive {
+                        return Ok(());
+                    }
+                    continue;
+                };
+                // Decode DMI metadata on the blocking pool so Tokio workers stay responsive.
+                let meta = tokio::task::spawn_blocking(move || {
+                    let bytes = std::fs::read(&path).ok()?;
+                    icon_frame::dmi_meta_bytes(&bytes).ok()
+                })
                 .await
+                .map_err(std::io::Error::other)?;
+                match meta {
+                    Some(meta_json) => {
+                        write_response(
+                            &mut stream,
+                            "200 OK",
+                            "application/json",
+                            &[("Cache-Control", "private, max-age=3600".to_owned())],
+                            meta_json.as_bytes(),
+                            keep_alive,
+                            head_only,
+                        )
+                        .await?;
+                    }
+                    None => {
+                        write_response(
+                            &mut stream,
+                            "404 Not Found",
+                            "text/plain",
+                            &[("Cache-Control", "no-store".to_owned())],
+                            b"not found",
+                            keep_alive,
+                            head_only,
+                        )
+                        .await?;
+                    }
+                }
             }
-        };
-    }
+        } else if let Some(rest) = req.path.strip_prefix("/rgba/") {
+            if icon_frame::selects_icon_frame(&req.target) {
+                write_response(
+                    &mut stream,
+                    "400 Bad Request",
+                    "text/plain",
+                    &[("Cache-Control", "no-store".to_owned())],
+                    b"frame selector not allowed on /rgba",
+                    keep_alive,
+                    head_only,
+                )
+                .await?;
+            } else {
+                let rel = path_decode(rest);
+                let Some(path) =
+                    dmrun_core::media_path::safe_join(&state.resource_root, &rel, true)
+                        .filter(|p| p.is_file())
+                else {
+                    write_response(
+                        &mut stream,
+                        "404 Not Found",
+                        "text/plain",
+                        &[("Cache-Control", "no-store".to_owned())],
+                        b"not found",
+                        keep_alive,
+                        head_only,
+                    )
+                    .await?;
+                    if !keep_alive {
+                        return Ok(());
+                    }
+                    continue;
+                };
+                // Decode PNG pixels on the blocking pool so Tokio workers stay responsive.
+                let raw = tokio::task::spawn_blocking(move || {
+                    let bytes = std::fs::read(&path).ok()?;
+                    icon_frame::raw_rgba_bytes(&bytes).ok()
+                })
+                .await
+                .map_err(std::io::Error::other)?;
+                match raw {
+                    Some(raw) => {
+                        write_response(
+                            &mut stream,
+                            "200 OK",
+                            "application/octet-stream",
+                            &[("Cache-Control", "private, max-age=3600".to_owned())],
+                            &raw,
+                            keep_alive,
+                            head_only,
+                        )
+                        .await?;
+                    }
+                    None => {
+                        write_response(
+                            &mut stream,
+                            "404 Not Found",
+                            "text/plain",
+                            &[("Cache-Control", "no-store".to_owned())],
+                            b"not found",
+                            keep_alive,
+                            head_only,
+                        )
+                        .await?;
+                    }
+                }
+            }
+        } else if let Some(rest) = req.path.strip_prefix("/cache/") {
+            let decoded_rest = path_decode(rest);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut wait_ms = 2u64;
+            let entry = loop {
+                let notified = state.cache_notify.notified();
+                match SessionCache::open(&state.caches, &decoded_rest) {
+                    Ok(Some(BridgeCacheEntry::Unpublished)) => {
+                        let now = Instant::now();
+                        if state.shutdown.load(Ordering::Acquire) || now >= deadline {
+                            break None;
+                        }
+                        let rem = deadline.saturating_duration_since(now);
+                        let step = Duration::from_millis(wait_ms).min(rem);
+                        tokio::select! {
+                            _ = notified => {}
+                            _ = tokio::time::sleep(step) => {
+                                wait_ms = (wait_ms * 2).min(25);
+                            }
+                        }
+                    }
+                    Ok(entry) => break entry,
+                    Err(_) => break None,
+                }
+            };
 
-    write_response(
-        &mut stream,
-        "404 Not Found",
-        "text/plain",
-        &[("Cache-Control", "no-store".to_owned())],
-        b"not found",
-    )
-    .await
+            match entry {
+                Some(BridgeCacheEntry::Icon(path)) => {
+                    if icon_frame::selects_icon_frame(&req.target) {
+                        let frame_cache = Arc::clone(&state.frame_cache);
+                        let query = req.query.clone();
+                        let tile = tokio::task::spawn_blocking(move || {
+                            icon_frame::render_frame(&frame_cache, &path, &query)
+                        })
+                        .await
+                        .ok()
+                        .flatten();
+                        match tile {
+                            Some(tile) => {
+                                let etag = format!("\"{}\"", tile.version);
+                                if req.header("if-none-match").is_some_and(|v| v.trim() == etag) {
+                                    let extra = vec![
+                                        ("ETag", etag),
+                                        ("Cache-Control", "private, max-age=3600".to_owned()),
+                                    ];
+                                    write_response(
+                                        &mut stream,
+                                        "304 Not Modified",
+                                        "image/png",
+                                        &extra,
+                                        b"",
+                                        keep_alive,
+                                        true,
+                                    )
+                                    .await?;
+                                } else {
+                                    let extra = vec![
+                                        ("ETag", etag),
+                                        ("Cache-Control", "private, max-age=3600".to_owned()),
+                                    ];
+                                    write_response(
+                                        &mut stream,
+                                        "200 OK",
+                                        "image/png",
+                                        &extra,
+                                        &tile.bytes,
+                                        keep_alive,
+                                        head_only,
+                                    )
+                                    .await?;
+                                }
+                            }
+                            None => {
+                                write_response(
+                                    &mut stream,
+                                    "404 Not Found",
+                                    "text/plain",
+                                    &[("Cache-Control", "no-store".to_owned())],
+                                    b"not found",
+                                    keep_alive,
+                                    head_only,
+                                )
+                                .await?;
+                            }
+                        }
+                    } else {
+                        let bytes = read_file_async(path).await?;
+                        write_response(
+                            &mut stream,
+                            "200 OK",
+                            "image/png",
+                            &[("Cache-Control", "private, max-age=3600".to_owned())],
+                            &bytes,
+                            keep_alive,
+                            head_only,
+                        )
+                        .await?;
+                    }
+                }
+                Some(BridgeCacheEntry::File(mut file)) => {
+                    let bytes = tokio::task::spawn_blocking(move || {
+                        let mut data = Vec::new();
+                        file.read_to_end(&mut data)?;
+                        Ok::<_, std::io::Error>(data)
+                    })
+                    .await
+                    .map_err(std::io::Error::other)??;
+                    let cache_ctl = if decoded_rest
+                        .rsplit('/')
+                        .next()
+                        .is_some_and(|leaf| leaf.eq_ignore_ascii_case("asset_data.json"))
+                    {
+                        "no-store"
+                    } else {
+                        "private, max-age=3600"
+                    };
+                    write_response(
+                        &mut stream,
+                        "200 OK",
+                        content_type_for_path(&decoded_rest),
+                        &[("Cache-Control", cache_ctl.to_owned())],
+                        &bytes,
+                        keep_alive,
+                        head_only,
+                    )
+                    .await?;
+                }
+                _ => {
+                    write_response(
+                        &mut stream,
+                        "404 Not Found",
+                        "text/plain",
+                        &[("Cache-Control", "no-store".to_owned())],
+                        b"not found",
+                        keep_alive,
+                        head_only,
+                    )
+                    .await?;
+                }
+            }
+        } else {
+            write_response(
+                &mut stream,
+                "404 Not Found",
+                "text/plain",
+                &[("Cache-Control", "no-store".to_owned())],
+                b"not found",
+                keep_alive,
+                head_only,
+            )
+            .await?;
+        }
+
+        if !keep_alive {
+            return Ok(());
+        }
+    }
+    Ok(())
 }
 
 async fn handle_websocket(
@@ -993,6 +1518,8 @@ async fn handle_websocket(
             "text/plain",
             &[("Cache-Control", "no-store".to_owned())],
             b"missing Sec-WebSocket-Key",
+            false,
+            false,
         )
         .await;
     };
@@ -1012,14 +1539,7 @@ async fn handle_websocket(
     let ws = WebSocketStream::from_raw_socket(stream, Role::Server, None).await;
     let (mut ws_sink, mut ws_stream) = ws.split();
 
-    let caps = BridgeWireCaps {
-        compact_views: req.query_param("compact").as_deref() == Some("1"),
-        layer_cache: req.query_param("layer_cache").as_deref() == Some("1"),
-        order_runs: req.query_param("order_runs").as_deref() == Some("1"),
-        pose_deltas: req.query_param("pose_deltas").as_deref() == Some("1"),
-    };
-    let allow_deltas = req.query_param("view").as_deref() == Some("delta")
-        || req.query_param("view_delta").as_deref() == Some("1");
+    let (caps, allow_deltas) = parse_loopback_ws_caps(&req);
 
     let lease = match state.auth.build_lease() {
         Ok(lease) => lease,
@@ -1032,8 +1552,11 @@ async fn handle_websocket(
         }
     };
 
-    let (out_tx, mut out_rx) = tokio_mpsc::unbounded_channel::<String>();
-    let bridge_out = BridgeOut::new(TokioWsSink { tx: out_tx, caps });
+    let queue = LoopbackWsQueue::new(Some(Arc::clone(&state.cache_notify)));
+    let bridge_out = BridgeOut::new(TokioWsSink {
+        queue: Arc::clone(&queue),
+        caps,
+    });
     let (in_tx, in_rx) = channel::<InputCmd>();
     let session_wake = in_tx.clone();
 
@@ -1069,24 +1592,71 @@ async fn handle_websocket(
             );
         });
 
+    // Split inbound reader and outbound writer into independent tasks so heavy
+    // outbound bursts can never starve incoming player clicks, movement, or topics.
+    let (pong_tx, mut pong_rx) = tokio_mpsc::channel::<Vec<u8>>(8);
+    let mut reader_shutdown = shutdown_rx.clone();
+    let reader_in_tx = in_tx.clone();
+    let reader_queue = Arc::clone(&queue);
+    let reader_task = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = reader_shutdown.changed() => {
+                    if *reader_shutdown.borrow() {
+                        break;
+                    }
+                }
+                inbound = ws_stream.next() => {
+                    match inbound {
+                        Some(Ok(WsMessage::Text(text))) => {
+                            if reader_in_tx.send(InputCmd::Message(text.to_string())).is_err() {
+                                break;
+                            }
+                        }
+                        Some(Ok(WsMessage::Ping(payload))) => {
+                            let _ = pong_tx.try_send(payload.to_vec());
+                        }
+                        Some(Ok(WsMessage::Close(_))) | Some(Err(_)) | None => {
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        let _ = reader_in_tx.send(InputCmd::Close);
+        reader_queue.close();
+    });
+
+    let mut batch = Vec::with_capacity(WS_BATCH_MAX_FRAMES);
     loop {
         tokio::select! {
-            biased;
             _ = shutdown_rx.changed() => {
                 if *shutdown_rx.borrow() {
-                    let _ = in_tx.send(InputCmd::Close);
                     let _ = ws_sink.send(WsMessage::Close(None)).await;
                     break;
                 }
             }
-            outbound = out_rx.recv() => {
-                match outbound {
-                    Some(msg) if msg == CLOSE => {
-                        let _ = ws_sink.send(WsMessage::Close(None)).await;
-                        break;
-                    }
-                    Some(msg) => {
-                        if ws_sink.send(WsMessage::Text(msg.into())).await.is_err() {
+            Some(payload) = pong_rx.recv() => {
+                if ws_sink.send(WsMessage::Pong(payload.into())).await.is_err() {
+                    break;
+                }
+            }
+            next = queue.next_batch(&mut batch) => {
+                match next {
+                    Some(is_close) => {
+                        let mut failed = false;
+                        for msg in batch.drain(..) {
+                            if msg == CLOSE {
+                                let _ = ws_sink.feed(WsMessage::Close(None)).await;
+                                break;
+                            }
+                            if ws_sink.feed(WsMessage::Text(msg.into())).await.is_err() {
+                                failed = true;
+                                break;
+                            }
+                        }
+                        if failed || ws_sink.flush().await.is_err() || is_close {
                             break;
                         }
                     }
@@ -1096,29 +1666,12 @@ async fn handle_websocket(
                     }
                 }
             }
-            inbound = ws_stream.next() => {
-                match inbound {
-                    Some(Ok(WsMessage::Text(text))) => {
-                        if in_tx.send(InputCmd::Message(text.to_string())).is_err() {
-                            break;
-                        }
-                    }
-                    Some(Ok(WsMessage::Ping(payload))) => {
-                        if ws_sink.send(WsMessage::Pong(payload)).await.is_err() {
-                            break;
-                        }
-                    }
-                    Some(Ok(WsMessage::Close(_))) | Some(Err(_)) | None => {
-                        let _ = in_tx.send(InputCmd::Close);
-                        break;
-                    }
-                    _ => {}
-                }
-            }
         }
     }
 
+    queue.close();
     let _ = in_tx.send(InputCmd::Close);
+    reader_task.abort();
     Ok(())
 }
 
@@ -1263,5 +1816,65 @@ mod tests {
 
         server.join().unwrap();
         bridge.shutdown();
+    }
+
+    #[test]
+    fn loopback_ws_caps_and_bounded_backpressure_preserve_events_and_trigger_resync() {
+        let make_req = |query: &str| ParsedRequest {
+            method: "GET".to_owned(),
+            target: format!("/ws?{query}"),
+            path: "/ws".to_owned(),
+            query: query.to_owned(),
+            http_11: true,
+            headers: Vec::new(),
+        };
+        let d_req = make_req("token=abc&view=delta&appearances=cache&layers=cache&order=runs&poses=1");
+        let w_req = make_req("token=abc&view=bin&view_fallback=delta&appearances=cache&layers=cache&order=runs&poses=1");
+        let (dc, dd) = parse_loopback_ws_caps(&d_req);
+        let (wc, wd) = parse_loopback_ws_caps(&w_req);
+        assert!(dd && dc.compact_views && dc.layer_cache && dc.order_runs && dc.pose_deltas);
+        assert!(wd && wc.compact_views && wc.layer_cache && wc.order_runs && wc.pose_deltas);
+
+        // Stalled client backpressure: drop excess views -> waiting_for_full + resync,
+        // coalesce statpanels latest-wins, and preserve 100% of chat/output messages.
+        let queue = LoopbackWsQueue::new(None);
+        let out = BridgeOut::new(TokioWsSink {
+            queue: Arc::clone(&queue),
+            caps: dc,
+        });
+        for tick in 0..12usize {
+            let _ = out.send(format!(r#"{{"t":"view_delta","tick":{tick},"atoms":[]}}"#));
+            for s in 0..2 {
+                let _ = out.send(format!(r#"{{"t":"statpanels","tick":{tick},"sub":{s}}}"#));
+            }
+            for c in 0..3 {
+                let _ = out.send(format!(r#"{{"t":"output","text":"chat_{tick}_{c}"}}"#));
+            }
+        }
+        let mut views = 0usize;
+        let mut stats = Vec::new();
+        let mut chats = 0usize;
+        let mut batch = Vec::new();
+        {
+            let mut inner = queue.inner.lock().unwrap();
+            while inner.has_pending() {
+                let _ = inner.drain_batch(&mut batch);
+                for msg in batch.drain(..) {
+                    if msg.contains("\"view_delta\"") {
+                        views += 1;
+                    } else if msg.contains("\"statpanels\"") {
+                        stats.push(msg);
+                    } else if msg.contains("\"output\"") {
+                        chats += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(views, 0, "overflowed view deltas must drop into waiting_for_full");
+        assert_eq!(stats.len(), 1, "statpanels must coalesce latest-wins");
+        assert!(stats[0].contains("\"tick\":11") && stats[0].contains("\"sub\":1"));
+        assert_eq!(chats, 36, "reliable output/chat messages must never be dropped");
+        assert!(out.take_needs_full_resync(), "draining after view overflow must request a full resync");
+        assert!(!out.take_needs_full_resync(), "take_needs_full_resync must clear the flag");
     }
 }

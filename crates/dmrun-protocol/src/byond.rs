@@ -486,9 +486,9 @@ pub fn read_native_header(reader: &mut impl Read) -> io::Result<(u16, usize)> {
     Ok((kind, len))
 }
 
-/// Grow the buffer with received bytes rather than trusting the declared size.
+/// Grow the buffer with received bytes rather than trusting large declared sizes.
 pub fn read_body(reader: &mut impl Read, len: usize) -> io::Result<Vec<u8>> {
-    let mut body = Vec::new();
+    let mut body = Vec::with_capacity(len.min(64 * 1024));
     reader.take(len as u64).read_to_end(&mut body)?;
     if body.len() != len {
         return Err(io::ErrorKind::UnexpectedEof.into());
@@ -498,8 +498,9 @@ pub fn read_body(reader: &mut impl Read, len: usize) -> io::Result<Vec<u8>> {
 
 /// Read and RUNSUB-decrypt one frame from an encrypted world-to-world stream.
 pub fn read_encrypted_frame(stream: &mut impl Read, session_key: u32) -> io::Result<(u16, Vec<u8>)> {
-    let (kind, body) = read_wire_frame(stream)?;
-    Ok((kind, runsub_decrypt(&body, session_key)?))
+    let (kind, mut body) = read_wire_frame(stream)?;
+    runsub_decrypt_in_place(&mut body, session_key)?;
+    Ok((kind, body))
 }
 
 pub fn read_wire_frame(stream: &mut impl Read) -> io::Result<(u16, Vec<u8>)> {
@@ -679,20 +680,23 @@ pub fn request_encrypted(address: &str, request: WorldExport, timeout: Duration)
 }
 
 /// RUNSUB-encrypt `data` directly into `out`, appending `data.len() + 1` bytes
-/// (ciphertext plus trailing clear checksum) with zero intermediate allocation.
+/// (ciphertext plus trailing clear checksum) in a single pass with zero intermediate allocation.
 /// The key is an unsigned u32: real 516 high-bit captures require a logical shift.
 pub fn runsub_encrypt_into(out: &mut Vec<u8>, data: &[u8], key: u32) {
     out.reserve(data.len() + 1);
     let start = out.len();
-    out.extend_from_slice(data);
+    let dst = out.spare_capacity_mut();
     let mut checksum = 0u8;
-    for byte in &mut out[start..] {
-        let plain = *byte;
-        let round = checksum.wrapping_add((key >> (checksum % 32)) as u8);
+    for (slot, &plain) in dst[..data.len()].iter_mut().zip(data.iter()) {
+        let round = checksum.wrapping_add((key >> (checksum & 31)) as u8);
         checksum = checksum.wrapping_add(plain);
-        *byte = plain.wrapping_add(round);
+        slot.write(plain.wrapping_add(round));
     }
-    out.push(checksum);
+    dst[data.len()].write(checksum);
+    // SAFETY: We reserved `data.len() + 1` bytes and initialized `dst[..=data.len()]`.
+    unsafe {
+        out.set_len(start + data.len() + 1);
+    }
 }
 
 /// RUNSUB encrypts a plaintext body and appends its clear checksum byte.
@@ -703,6 +707,26 @@ pub fn runsub_encrypt(data: &[u8], key: u32) -> Vec<u8> {
     out
 }
 
+/// RUNSUB-decrypt `data` in place, validate its trailing checksum, and truncate
+/// the checksum byte. Empty unencrypted control bodies remain valid.
+pub fn runsub_decrypt_in_place(data: &mut Vec<u8>, key: u32) -> io::Result<()> {
+    let Some((&mut expected, payload)) = data.split_last_mut() else {
+        return Ok(());
+    };
+    let mut checksum = 0u8;
+    for byte in payload {
+        let round = checksum.wrapping_add((key >> (checksum & 31)) as u8);
+        let plain = byte.wrapping_sub(round);
+        *byte = plain;
+        checksum = checksum.wrapping_add(plain);
+    }
+    if checksum != expected {
+        return Err(invalid("RUNSUB checksum mismatch"));
+    }
+    data.pop();
+    Ok(())
+}
+
 /// RUNSUB-decrypt one body, validate its checksum, and omit the checksum from
 /// the returned plaintext. Empty unencrypted control bodies remain valid.
 pub fn runsub_decrypt(data: &[u8], key: u32) -> io::Result<Vec<u8>> {
@@ -710,16 +734,7 @@ pub fn runsub_decrypt(data: &[u8], key: u32) -> io::Result<Vec<u8>> {
         return Ok(Vec::new());
     }
     let mut out = data.to_vec();
-    let mut checksum = 0u8;
-    for i in 0..data.len() - 1 {
-        let round = checksum.wrapping_add((key >> (checksum % 32)) as u8);
-        out[i] = out[i].wrapping_sub(round);
-        checksum = checksum.wrapping_add(out[i]);
-    }
-    if checksum != data[data.len() - 1] {
-        return Err(invalid("RUNSUB checksum mismatch"));
-    }
-    out.truncate(data.len() - 1);
+    runsub_decrypt_in_place(&mut out, key)?;
     Ok(out)
 }
 
@@ -968,5 +983,33 @@ mod tests {
             TopicResult::Text(b"zero-ok".to_vec())
         );
         server.join().unwrap();
+    }
+
+    #[test]
+    fn runsub_encrypt_into_and_decrypt_in_place_roundtrip_and_reject_corrupt_checksum() {
+        for key in [0u32, 0x1234_5678, 0x8000_0001, 0xCAFE_BABE, u32::MAX] {
+            for len in [0usize, 1, 7, 63, 2048] {
+                let plain: Vec<u8> = (0..len).map(|i| ((i * 37 + 13) & 0xff) as u8).collect();
+                let expected = runsub_encrypt(&plain, key);
+                let mut buf = vec![0xAA, 0xBB];
+                runsub_encrypt_into(&mut buf, &plain, key);
+                assert_eq!(&buf[..2], &[0xAA, 0xBB]);
+                assert_eq!(&buf[2..], expected.as_slice());
+
+                let mut dec = expected.clone();
+                runsub_decrypt_in_place(&mut dec, key).unwrap();
+                assert_eq!(dec, plain);
+
+                if !expected.is_empty() {
+                    let mut bad = expected;
+                    *bad.last_mut().unwrap() ^= 0x01;
+                    assert!(runsub_decrypt_in_place(&mut bad, key).is_err());
+                }
+            }
+        }
+        // Empty unencrypted control body remains valid.
+        let mut empty = Vec::new();
+        runsub_decrypt_in_place(&mut empty, 0xDEAD_BEEF).unwrap();
+        assert!(empty.is_empty());
     }
 }

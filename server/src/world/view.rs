@@ -37,7 +37,7 @@ fn eye_shift_limit(radius: i32) -> i32 {
 /// `LOS_CACHE`, churn outer-ring tiles, or clear `departing_ground`.
 const EYE_PIXEL_SHIFT_DEADZONE_FRAC: f32 = 0.25;
 const MAX_CLIENT_ANIM_BYTES: usize = 65_536;
-const MAX_UNSENT_VIEWS: usize = 4;
+pub(crate) const MAX_UNSENT_VIEWS: usize = 4;
 
 fn byond_dir_to_deg(dir: i32) -> i16 {
     match dir {
@@ -1091,7 +1091,14 @@ impl NativePace {
     fn record(&mut self, views: usize, spent: Duration) {
         if views == 0 { return; }
         let each = spent.as_secs_f32() * 1e6 / views as f32;
-        self.view_us = if self.view_us == 0.0 { each } else { self.view_us * 0.95 + each * 0.05 };
+        self.view_us = if self.view_us == 0.0 {
+            each
+        } else if each > self.view_us {
+            // Rise faster than decay so crowd/shuttle spikes engage pacing within a few ticks.
+            self.view_us * 0.75 + each * 0.25
+        } else {
+            self.view_us * 0.95 + each * 0.05
+        };
     }
 }
 
@@ -4833,12 +4840,17 @@ impl Vm {
     }
 
     /// Whose turn it is, or None for everyone. Players who act or move go first and nobody waits past `MAX_WAIT` passes.
-    fn due_native_views(&mut self) -> Option<crate::fast::HashSet<ObjId>> {
+    pub(super) fn due_native_views(&mut self) -> Option<crate::fast::HashSet<ObjId>> {
         const MAX_WAIT: u8 = 8;
         let tick = Duration::from_secs_f32((self.tick_lag() * 0.1).max(0.001));
         let capacity = self.caches.native_pace.capacity(tick, self.tick_start.elapsed());
         let shown: Vec<ObjId> = self.clients.iter()
-            .filter(|(_, c)| c.native.as_ref().is_some_and(|n| n.has_view())).map(|(&id, _)| id).collect();
+            .filter(|(_, c)| {
+                c.native.as_ref().is_some_and(|n| n.has_view())
+                    && c.out.queued_native_views() < MAX_UNSENT_VIEWS
+            })
+            .map(|(&id, _)| id)
+            .collect();
         if shown.len() <= capacity { return None; }
         let mut queue: Vec<_> = shown.into_iter().map(|id| {
             let center = self.view_window(id).map(|(_, _, center, _)| center);

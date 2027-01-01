@@ -16,6 +16,9 @@ pub(in crate::world) const ALL: u8 = TURF | OBJ | MOB;
 const IDLE_TICKS: u64 = 1200;
 /// Sentinel for `Record::polled_slot` when the atom is not in `Mirror::polled_atoms`.
 const NO_POLL: u32 = u32::MAX;
+/// Recent pass dirty history depth so `NativePace`-skipped clients keep incremental cache hits.
+const DIRTY_HISTORY_PASSES: usize = 16;
+const DIRTY_HISTORY_MAX_IDS: usize = 4096;
 
 #[derive(Default)]
 pub(crate) struct Mirror {
@@ -29,12 +32,15 @@ pub(crate) struct Mirror {
     swept: u64,
     /// Monotonically incremented whenever any cached `Record` becomes stale or is evicted.
     pub(super) stale_rev: u64,
-    /// Monotonically incremented whenever `sweep()` runs and may evict idle records.
+    /// Monotonically incremented whenever `sweep()` actually evicts idle records/tiles.
     pub(super) sweep_rev: u64,
-    /// Pass number of the latest global invalidation (`doubt_everything` / `sweep`).
+    /// Pass number of the latest global invalidation (`doubt_everything` / `sweep` eviction / history overflow).
     pub(super) global_invalidation_pass: u32,
     /// Atoms whose cached `Record` became stale during the current `open()` pass.
     pub(super) pass_dirty_ids: Vec<ObjId>,
+    /// Bounded recent `(pass, dirty_ids)` history covering multi-tick `NativePace` skips.
+    pass_history: std::collections::VecDeque<(u32, Vec<ObjId>)>,
+    history_id_count: usize,
     levels: Vec<Level>,
     records: ObjTable<Record>,
     /// Atoms whose watches are `Watch::Polled` or `Watch::Unknown`, checked
@@ -74,9 +80,9 @@ pub(super) struct TileRow {
 
 /// Everything about one atom that no client has a say in.
 pub(super) struct Record {
-    /// Covers the encoded appearance and the placement.
+    /// Covers the encoded type-38 appearance (movable pixel/step offsets live in `offset`/`step`).
     pub key: u64,
-    /// `key` and everything else in here.
+    /// `key` and everything else in here, including movable `offset`/`step`.
     pub stamp: u64,
     pub kind: Kind,
     pub ty: NodeIndex,
@@ -85,11 +91,15 @@ pub(super) struct Record {
     pub drawable: bool,
     pub has_visuals: bool,
     pub animated: bool,
-    pub own_verbs: bool,
+    pub has_particles: bool,
+    pub verbs_hash: Option<u64>,
+    pub offset: [i16; 4],
+    pub step: ([i16; 2], u32),
     mouse: (bool, u8),
     pub screen_loc: ScreenLoc,
     json: Rc<str>,
     parsed: std::cell::OnceCell<Rc<Parsed>>,
+    image_parsed: std::cell::OnceCell<Rc<NativeAppearance>>,
     watch: Watch,
     polled_slot: u32,
     fresh: bool,
@@ -109,8 +119,6 @@ pub(super) struct Parsed {
     pub app: NativeAppearance,
     pub name: String,
     pub flags: u8,
-    pub offset: [i16; 4],
-    pub step: ([i16; 2], u32),
 }
 
 impl Mirror {
@@ -136,14 +144,78 @@ impl Mirror {
         if changed.all { self.doubt_everything(); }
         self.icon_size = vm.world_icon_size();
         self.open = true;
+        // Archive previous pass's dirty IDs before starting the next pass so paced
+        // clients skipped for 1..=DIRTY_HISTORY_PASSES ticks keep incremental cache hits.
+        let prev_pass = self.pass;
+        if prev_pass != 0 {
+            let mut reusable = if self.pass_history.len() >= DIRTY_HISTORY_PASSES {
+                if let Some((evicted_pass, vec)) = self.pass_history.pop_front() {
+                    self.history_id_count = self.history_id_count.saturating_sub(vec.len());
+                    if evicted_pass > self.global_invalidation_pass {
+                        self.global_invalidation_pass = evicted_pass;
+                    }
+                    vec
+                } else {
+                    Vec::new()
+                }
+            } else {
+                Vec::new()
+            };
+            reusable.clear();
+            let prev_dirty = std::mem::replace(&mut self.pass_dirty_ids, reusable);
+            self.history_id_count += prev_dirty.len();
+            self.pass_history.push_back((prev_pass, prev_dirty));
+            while self.history_id_count > DIRTY_HISTORY_MAX_IDS {
+                let Some((evicted_pass, vec)) = self.pass_history.pop_front() else {
+                    break;
+                };
+                self.history_id_count = self.history_id_count.saturating_sub(vec.len());
+                if evicted_pass > self.global_invalidation_pass {
+                    self.global_invalidation_pass = evicted_pass;
+                }
+            }
+        } else {
+            self.pass_dirty_ids.clear();
+        }
         self.pass = self.pass.wrapping_add(1).max(1);
-        self.pass_dirty_ids.clear();
         self.tracks.get_mut().clear();
         for id in changed.ids { self.forget(vm, id); }
         for id in changed.tiles { self.touch(vm, id); }
         self.follow_animations(vm);
         self.poll_watches(vm);
         self.sweep(vm);
+    }
+
+    /// Returns an iterator over every `ObjId` whose cached `Record` became stale
+    /// in passes strictly after `since_pass`, or `None` if a global invalidation
+    /// occurred or `since_pass` fell out of the bounded pass history window.
+    pub(super) fn dirty_ids_since(&self, since_pass: u32) -> Option<impl Iterator<Item = ObjId> + '_> {
+        let (hist_start, current) = if since_pass == self.pass {
+            (self.pass_history.len(), &self.pass_dirty_ids[..0])
+        } else {
+            if self.global_invalidation_pass > since_pass || since_pass > self.pass {
+                return None;
+            }
+            let gap = self.pass.wrapping_sub(since_pass) as usize;
+            if gap == 1 {
+                (self.pass_history.len(), self.pass_dirty_ids.as_slice())
+            } else {
+                let &(oldest_pass, _) = self.pass_history.front()?;
+                if oldest_pass > since_pass.wrapping_add(1) {
+                    return None;
+                }
+                let start = self
+                    .pass_history
+                    .partition_point(|&(p, _)| p <= since_pass);
+                (start, self.pass_dirty_ids.as_slice())
+            }
+        };
+        Some(
+            self.pass_history
+                .range(hist_start..)
+                .flat_map(|(_, ids)| ids.iter().copied())
+                .chain(current.iter().copied()),
+        )
     }
 
     pub(crate) fn close(&mut self) {
@@ -311,22 +383,30 @@ impl Mirror {
         let now = vm.tick_count;
         if now.saturating_sub(self.swept) < IDLE_TICKS { return; }
         self.swept = now;
-        self.sweep_rev = self.sweep_rev.wrapping_add(1);
-        self.stale_rev = self.stale_rev.wrapping_add(1);
-        self.global_invalidation_pass = self.pass;
         let recent = |used: u64| now.saturating_sub(used) < IDLE_TICKS;
+        let mut evicted = false;
         for level in &mut self.levels {
             for (version, tile) in level.versions.iter_mut().zip(&mut level.tiles) {
                 if tile.as_ref().is_some_and(|tile| !recent(tile.used)) {
                     *tile = None;
                     *version = 0;
+                    evicted = true;
                 }
             }
         }
         // A tile kept for its version has to keep hearing from what stands on it.
         let standing: HashSet<ObjId> = self.levels.iter().flat_map(|level| level.tiles.iter().flatten())
             .flat_map(|tile| tile.rows.iter().map(|row| row.id)).collect();
+        let before_records = self.records.len();
         self.records.retain(|id, record| vm.obj(id).is_some() && (recent(record.used) || standing.contains(&id)));
+        if self.records.len() != before_records {
+            evicted = true;
+        }
+        if evicted {
+            self.sweep_rev = self.sweep_rev.wrapping_add(1);
+            self.stale_rev = self.stale_rev.wrapping_add(1);
+            self.global_invalidation_pass = self.pass;
+        }
         let mut i = 0;
         while i < self.polled_atoms.len() {
             let id = self.polled_atoms[i];
@@ -459,6 +539,7 @@ impl Mirror {
         let existing_slot = if let Some(old) = self.records.get_mut(id) {
             if old.key == record.key {
                 record.parsed = std::mem::take(&mut old.parsed);
+                record.image_parsed = std::mem::take(&mut old.image_parsed);
             }
             old.polled_slot
         } else {
@@ -502,16 +583,27 @@ impl Record {
             _ => ScreenLoc::Bad,
         };
         let vis_flags = obj.vars.get_sym(sym::VIS_FLAGS).and_then(Value::as_num).map(f32::to_bits);
+        let has_particles = obj.vars.get_sym(sym::PARTICLES).is_some_and(|v| !matches!(v, Value::Null));
         let (glide, movement) = native_motion(vm, id);
+        let (offset, step) = if kind.is_movable() {
+            let off = native_raw_pixel_offsets(vm, id)
+                .map_or([0; 4], |o| o.map(|v| v.clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16));
+            let st = native_step(vm, id, f32::from(vm.world_icon_size().0));
+            (off, st)
+        } else {
+            ([0; 4], streams::DEFAULT_STEP)
+        };
+        // Movable pixel_*/step_* travel in type 7/8 Placed records, not type 38, so they
+        // stay out of `key` (preserving `view.looks` & `Record::parsed` across sub-tile steps)
+        // while still hashing into `stamp` so tile/change tracking emits type 7/8 updates.
         let key = hash_of((
             (json.as_bytes(), vm.view_name(id, None).as_ref(), vis_flags, glide.to_bits(), movement),
             (native_cursors(vm, id), vm.filter_numbers(id), native_luminosity(vm, id), vm.appearance_has_explicit_dir(id)),
-            (native_step(vm, id, f32::from(vm.world_icon_size().0)), native_raw_pixel_offsets(vm, id).map(|o| o.map(f32::to_bits))),
             (mouse, flags, invisibility as u8, kind == Kind::Area, kind.is_movable()),
         ));
-        let stamp = hash_of((key, kind as u8, ty, invisibility.to_bits(), drawable, has_visuals, animated, verbs, &screen_loc));
-        Self { key, stamp, kind, ty, flags, invisibility, drawable, has_visuals, animated, own_verbs: verbs.is_some(), mouse, screen_loc,
-            json, parsed: Default::default(), watch, polled_slot: NO_POLL, fresh: true, checked: 0, used: vm.tick_count }
+        let stamp = hash_of((key, offset, step, has_particles, kind as u8, ty, invisibility.to_bits(), drawable, has_visuals, animated, verbs, &screen_loc));
+        Self { key, stamp, kind, ty, flags, invisibility, drawable, has_visuals, animated, has_particles, verbs_hash: verbs, offset, step, mouse, screen_loc,
+            json, parsed: Default::default(), image_parsed: Default::default(), watch, polled_slot: NO_POLL, fresh: true, checked: 0, used: vm.tick_count }
     }
 
     /// Whether the client needs it once the player may see it.
@@ -535,21 +627,19 @@ impl Record {
             (app.mouse_track, app.mouse_flags) = self.mouse;
             app.cursors = native_cursors(vm, id);
             (app.glide_size, app.movement_flags) = native_motion(vm, id);
-            let mut parsed = Parsed { name: vm.view_name(id, None).into_owned(), flags: self.flags, offset: [0; 4], step: streams::DEFAULT_STEP, app };
+            let mut parsed = Parsed { name: vm.view_name(id, None).into_owned(), flags: self.flags, app };
             if parsed.app.invisibility != 0 { parsed.flags &= !4; }
-            if self.kind.is_movable() {
-                if let Some([x, y, w, z]) = native_raw_pixel_offsets(vm, id) {
-                    (parsed.app.pixel_x, parsed.app.pixel_y, parsed.app.pixel_w, parsed.app.pixel_z) = (x, y, w, z);
-                }
-                parsed.offset = pixel_offsets(&parsed.app);
-                parsed.step = native_step(vm, id, f32::from(icon_size.0));
-            }
             Rc::new(parsed)
         })
     }
 
-    pub(super) fn json(&self) -> &str {
-        &self.json
+    /// Cached child-default appearance parse shared across all clients showing this private `/image`.
+    pub(super) fn parsed_image(&self, vm: &Vm, id: ObjId) -> &Rc<NativeAppearance> {
+        self.image_parsed.get_or_init(|| {
+            let mut app = parse_appearance_with_defaults(&self.json, true, vm.world_icon_size());
+            set_filter_numbers(&mut app, &vm.filter_numbers(id));
+            Rc::new(app)
+        })
     }
 
     #[cfg(test)]

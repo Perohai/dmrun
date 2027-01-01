@@ -21,11 +21,25 @@ pub const RESOURCE_ICON: u8 = 3;
 pub const RESOURCE_FONT: u8 = 14;
 
 pub fn resource_kind_for_path(path: &str) -> Option<u8> {
-    match Path::new(path).extension()?.to_str()?.to_ascii_lowercase().as_str() {
-        "dmi" => Some(RESOURCE_ICON),
-        "wav" | "ogg" | "mp3" | "mid" | "midi" | "mod" | "xm" | "s3m" | "it" | "raw" => Some(RESOURCE_SOUND),
-        "ttf" | "otf" => Some(RESOURCE_FONT),
-        _ => None,
+    let ext = Path::new(path).extension()?.to_str()?;
+    if ext.eq_ignore_ascii_case("dmi") {
+        Some(RESOURCE_ICON)
+    } else if ext.eq_ignore_ascii_case("ogg")
+        || ext.eq_ignore_ascii_case("wav")
+        || ext.eq_ignore_ascii_case("mp3")
+        || ext.eq_ignore_ascii_case("mid")
+        || ext.eq_ignore_ascii_case("midi")
+        || ext.eq_ignore_ascii_case("mod")
+        || ext.eq_ignore_ascii_case("xm")
+        || ext.eq_ignore_ascii_case("s3m")
+        || ext.eq_ignore_ascii_case("it")
+        || ext.eq_ignore_ascii_case("raw")
+    {
+        Some(RESOURCE_SOUND)
+    } else if ext.eq_ignore_ascii_case("ttf") || ext.eq_ignore_ascii_case("otf") {
+        Some(RESOURCE_FONT)
+    } else {
+        None
     }
 }
 
@@ -1072,5 +1086,18 @@ mod tests {
             !batch2.same_bundle(&resources.transfer(&req(&[2, 3, 4])).unwrap()),
             "LRU entry should have been evicted once cache exceeded {BUNDLE_CACHE_CAP}"
         );
+    }
+
+    #[test]
+    fn resource_kind_for_path_matches_case_insensitively() {
+        assert_eq!(resource_kind_for_path("icons/mob/human.dmi"), Some(RESOURCE_ICON));
+        assert_eq!(resource_kind_for_path("ICONS/MOB/HUMAN.DMI"), Some(RESOURCE_ICON));
+        assert_eq!(resource_kind_for_path("sound/beep.OGG"), Some(RESOURCE_SOUND));
+        assert_eq!(resource_kind_for_path("sound/track.Mp3"), Some(RESOURCE_SOUND));
+        assert_eq!(resource_kind_for_path("fonts/Mono.TTF"), Some(RESOURCE_FONT));
+        assert_eq!(resource_kind_for_path("fonts/Mono.OTF"), Some(RESOURCE_FONT));
+        assert_eq!(resource_kind_for_path("ui/Logo.PNG"), None);
+        assert_eq!(resource_kind_for_path("no_extension"), None);
+        assert_eq!(resource_kind_for_path("code/game.dm"), None);
     }
 }

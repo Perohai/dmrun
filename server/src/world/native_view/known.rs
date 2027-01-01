@@ -7,8 +7,6 @@ use crate::fast::HashSet;
 pub(super) struct Look {
     pub appearance: u32,
     pub dir: u8,
-    pub offset: [i16; 4],
-    pub step: ([i16; 2], u32),
     pub unsupported: u32,
     /// Everything `appearance` is made of has to stay in the table along with it.
     pub pins: smallvec::SmallVec<[u32; 2]>,
@@ -79,6 +77,8 @@ pub(super) struct Known {
     owners: HashSet<ObjId>,
     owners_rev: u64,
     on_map_rev: u64,
+    /// Bumped only when window, cell area, or turf on-map presence changes (not mob/item moves).
+    turf_area_rev: u64,
     pub animated: HashSet<ObjId>,
     /// Icons the client could not get yet.
     pub unsettled: HashSet<ObjId>,
@@ -141,6 +141,11 @@ impl Known {
     #[inline]
     pub(super) fn on_map_rev(&self) -> u64 {
         self.on_map_rev
+    }
+
+    #[inline]
+    pub(super) fn turf_area_rev(&self) -> u64 {
+        self.turf_area_rev
     }
 
     pub(super) fn extra(&self, id: ObjId) -> Option<&Extra> {
@@ -212,9 +217,10 @@ impl Known {
 
     /// Takes every tile out again, as if the window had moved away.
     pub(super) fn leave(&mut self, mob: ObjId) {
-        for cell in std::mem::take(&mut self.cells) { self.replace(&cell, &Cell::default(), mob); }
+        for cell in std::mem::take(&mut self.cells) { let _ = self.replace(&cell, &Cell::default(), mob); }
         self.window = None;
         self.grid_dirty = true;
+        self.turf_area_rev = self.turf_area_rev.wrapping_add(1);
     }
 
     /// Goes over the window and picks up every tile that is not as it was.
@@ -249,9 +255,13 @@ impl Known {
                     let old = std::mem::replace(&mut self.cells[index], new.clone());
                     if (old.turf, old.area) != (new.turf, new.area) {
                         self.grid_dirty = true;
+                        if old.area != new.area || (old.turf == 0) != (new.turf == 0) {
+                            self.turf_area_rev = self.turf_area_rev.wrapping_add(1);
+                        }
                     }
-                    self.replace(&old, &new, mob);
-                    self.piles.push(index as u32);
+                    if self.replace(&old, &new, mob) {
+                        self.piles.push(index as u32);
+                    }
                 }
                 index += 1;
             }
@@ -260,6 +270,7 @@ impl Known {
 
     fn move_window(&mut self, window: &grid_window::GridWindow, mob: ObjId) {
         self.grid_dirty = true;
+        self.turf_area_rev = self.turf_area_rev.wrapping_add(1);
         let mut old = std::mem::take(&mut self.cells);
         self.cells = vec![Cell::default(); window.len()];
         if let Some(previous) = self.window.replace(window.clone()) {
@@ -268,14 +279,26 @@ impl Known {
                 let cell = std::mem::take(cell);
                 match window.index(x, y).filter(|_| previous.origin[2] == window.origin[2]) {
                     Some(at) => self.cells[at as usize] = cell,
-                    None => self.replace(&cell, &Cell::default(), mob),
+                    None => { let _ = self.replace(&cell, &Cell::default(), mob); }
                 }
             }
         }
     }
 
-    fn replace(&mut self, old: &Cell, new: &Cell, mob: ObjId) {
+    /// Updates tile-membership counts and notes changed atoms. Returns `true` if
+    /// the ordered sequence of shown atom IDs on this tile changed (requiring pile relink).
+    fn replace(&mut self, old: &Cell, new: &Cell, mob: ObjId) -> bool {
         let (old, new): (Rows, Rows) = (old.shown(mob).copied().collect(), new.shown(mob).copied().collect());
+        let order_changed = old.len() != new.len()
+            || old.iter().zip(&new).any(|(a, b)| a.id != b.id);
+        if !order_changed {
+            for (a, b) in old.iter().zip(&new) {
+                if a.stamp != b.stamp {
+                    self.note(a.id);
+                }
+            }
+            return false;
+        }
         let mut near = 0;
         for row in &old {
             match find(&new, &mut near, row.id) {
@@ -293,6 +316,7 @@ impl Known {
             self.note(row.id);
             self.atoms.get_mut(&row.id).unwrap().tiles += 1;
         }
+        true
     }
 
     /// DreamSeeker draws a pile in the order of these links, without them upside down.
@@ -350,6 +374,11 @@ impl Known {
             if atom.on_map != new_on_map {
                 atom.on_map = new_on_map;
                 self.on_map_rev = self.on_map_rev.wrapping_add(1);
+                if record.is_some_and(|r| r.kind == Kind::Turf)
+                    || vm.obj(id).is_some_and(|o| o.kind == Kind::Turf)
+                {
+                    self.turf_area_rev = self.turf_area_rev.wrapping_add(1);
+                }
             }
             let owns = atom.on_map && (seen || id == mob) && record.is_some_and(|r| r.has_visuals);
             let owner_changed = if owns { self.owners.insert(id) } else { self.owners.remove(&id) };

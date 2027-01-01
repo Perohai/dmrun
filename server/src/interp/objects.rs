@@ -2013,6 +2013,7 @@ impl Vm {
         let mut obj = self.objs.take(from.0 as usize)
             .expect("source ObjId must exist for test relocation");
         self.obj_del_epoch = self.obj_del_epoch.wrapping_add(1).max(1);
+        self.note_atom_or_image_deleted(None);
         obj.birth = to;
         self.test_high_objs.insert(to, obj);
         self.gc_invalidate();
@@ -3643,6 +3644,9 @@ impl Vm {
                 self.grid.bump_chunk_light_rev(pos);
             }
         }
+        let affects_view_cache = self
+            .obj(id)
+            .is_some_and(|o| o.kind.is_atom() || self.has_type_flag(o.ty, tflags::IMAGE));
         if let Some(kind) = self.obj(id).map(|o| o.kind).filter(|k| k.is_atom()) {
             self.world_by_kind[kind as usize].remove(id);
             self.world_atom_count = self.world_atom_count.saturating_sub(1);
@@ -3666,6 +3670,9 @@ impl Vm {
             }
         }
         self.obj_del_epoch = self.obj_del_epoch.wrapping_add(1).max(1);
+        if affects_view_cache {
+            self.note_atom_or_image_deleted(Some(id));
+        }
         // Outgoing variables and containment edges are released below. Keep
         // the cache live so a deletion storm does not rebuild it per object.
         // These side tables own native resources, which otherwise outlive the
@@ -3699,6 +3706,42 @@ impl Vm {
             self.disconnect_in_del(client);
         }
         detached
+    }
+
+    pub(crate) fn note_atom_or_image_deleted(&mut self, id: Option<ObjId>) {
+        const MAX_LOG: usize = 256;
+        self.atom_del_epoch = self.atom_del_epoch.wrapping_add(1).max(1);
+        match id {
+            Some(id) => {
+                if self.atom_del_log.len() >= MAX_LOG {
+                    self.atom_del_log.pop_front();
+                }
+                self.atom_del_log.push_back((self.atom_del_epoch, id));
+            }
+            None => {
+                self.atom_del_log.clear();
+            }
+        }
+    }
+
+    /// Returns an iterator over atom/image `ObjId`s deleted strictly after `since_epoch`,
+    /// or `None` if a bulk invalidation occurred or more than 256 atoms were deleted since then.
+    pub(crate) fn deleted_atoms_since(
+        &self,
+        since_epoch: u64,
+    ) -> Option<impl Iterator<Item = ObjId> + '_> {
+        let start = if since_epoch == self.atom_del_epoch {
+            self.atom_del_log.len()
+        } else {
+            let &(first_ep, _) = self.atom_del_log.front()?;
+            let next_expected = since_epoch.wrapping_add(1).max(1);
+            if first_ep > next_expected {
+                return None;
+            }
+            self.atom_del_log
+                .partition_point(|&(ep, _)| ep <= since_epoch)
+        };
+        Some(self.atom_del_log.range(start..).map(|&(_, id)| id))
     }
 
     /// Adds in order up to the first item that does not fit. An area runs Enter(), so the rest is rooted.

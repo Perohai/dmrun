@@ -587,12 +587,12 @@ const MAX_WINGET_QUERIES: usize = 512;
 const MAX_MEASURE_QUERIES: usize = 256;
 const MAX_DEFERRED_UI_BYTES: usize = 32 << 20;
 const MAX_DEFERRED_UI_FRAMES: usize = 4096;
-const MAX_COALESCED_VIEW_FRAMES: usize = 512;
+const MAX_COALESCED_VIEW_FRAMES: usize = 2048;
 const VIEW_COALESCE_POLL_WAIT: Duration = Duration::from_millis(2);
 const MAX_VIEW_COALESCE_BATCH_WAIT: Duration = Duration::from_millis(3);
 const BRIDGE_APP_SLOTS: usize = 1024;
 const BRIDGE_LAYER_SLOTS: usize = 2048;
-const BRIDGE_CACHE_WAYS: usize = 4;
+const BRIDGE_CACHE_WAYS: usize = 16;
 
 #[derive(Clone, Copy, Default)]
 struct ViewWireCaps {
@@ -615,7 +615,8 @@ impl ViewWireCaps {
 
 #[derive(Default)]
 struct JsonSlotCache {
-    entries: Vec<Option<String>>,
+    entries: Vec<Option<Box<[u8]>>>,
+    hashes: Vec<u64>,
     epochs: Vec<u32>,
     clock: u32,
 }
@@ -624,15 +625,17 @@ impl JsonSlotCache {
     fn reset(&mut self, slots: usize) {
         if self.entries.len() != slots {
             self.entries = vec![None; slots];
+            self.hashes = vec![0; slots];
             self.epochs = vec![0; slots];
         } else {
             self.entries.fill(None);
+            self.hashes.fill(0);
             self.epochs.fill(0);
         }
         self.clock = 1;
     }
 
-    fn lookup_or_insert(&mut self, key: String, slots: usize) -> (usize, bool) {
+    fn lookup_or_insert_bytes(&mut self, key: &[u8], slots: usize) -> (usize, bool) {
         if self.entries.len() != slots {
             self.reset(slots);
         }
@@ -645,11 +648,14 @@ impl JsonSlotCache {
             self.clock = 2;
         }
         let sets = slots / BRIDGE_CACHE_WAYS;
-        let hash = foldhash::fast::FixedState::default().hash_one(key.as_bytes());
+        let hash = foldhash::fast::FixedState::default().hash_one(key);
         let base = ((hash as usize) & (sets - 1)) * BRIDGE_CACHE_WAYS;
         for way in 0..BRIDGE_CACHE_WAYS {
             let idx = base + way;
-            if self.entries[idx].as_deref() == Some(key.as_str()) {
+            if self.epochs[idx] != 0
+                && self.hashes[idx] == hash
+                && self.entries[idx].as_deref() == Some(key)
+            {
                 self.clock = self.clock.wrapping_add(1).max(2);
                 self.epochs[idx] = self.clock;
                 return (idx, true);
@@ -671,7 +677,8 @@ impl JsonSlotCache {
             }
         }
         self.clock = self.clock.wrapping_add(1).max(2);
-        self.entries[victim] = Some(key);
+        self.entries[victim] = Some(key.into());
+        self.hashes[victim] = hash;
         self.epochs[victim] = self.clock;
         (victim, false)
     }
@@ -685,17 +692,23 @@ struct BridgeViewCompressor {
     layers: JsonSlotCache,
     atom_order: Vec<u64>,
     screen_order: Vec<u64>,
+    key_buf: Vec<u8>,
+    order_pos: dmrun_core::fast::HashMap<u64, usize>,
 }
 
-fn encode_order_runs(prev: &[u64], next: &[u64]) -> Value {
+fn encode_order_runs(
+    prev: &[u64],
+    next: &[u64],
+    prev_pos: &mut dmrun_core::fast::HashMap<u64, usize>,
+) -> Value {
     if prev == next {
         return Value::Null;
     }
     if prev.is_empty() {
         return Value::Array(next.iter().map(|&id| json!(id)).collect());
     }
-    let mut prev_pos: dmrun_core::fast::HashMap<u64, usize> =
-        dmrun_core::fast::HashMap::with_capacity_and_hasher(prev.len(), Default::default());
+    prev_pos.clear();
+    prev_pos.reserve(prev.len());
     for (idx, &id) in prev.iter().enumerate() {
         prev_pos.insert(id, idx);
     }
@@ -789,8 +802,13 @@ impl BridgeViewCompressor {
         if !val.is_object() {
             return;
         }
-        let Ok(key) = serde_json::to_string(val) else { return };
-        let (slot, hit) = self.apps.lookup_or_insert(key, BRIDGE_APP_SLOTS);
+        self.key_buf.clear();
+        if serde_json::to_writer(&mut self.key_buf, val).is_err() {
+            return;
+        }
+        let (slot, hit) = self
+            .apps
+            .lookup_or_insert_bytes(&self.key_buf, BRIDGE_APP_SLOTS);
         if hit {
             *val = json!(slot);
             return;
@@ -807,8 +825,13 @@ impl BridgeViewCompressor {
                             if !item.is_object() {
                                 continue;
                             }
-                            let Ok(lkey) = serde_json::to_string(item) else { continue };
-                            let (lslot, lhit) = self.layers.lookup_or_insert(lkey, BRIDGE_LAYER_SLOTS);
+                            self.key_buf.clear();
+                            if serde_json::to_writer(&mut self.key_buf, item).is_err() {
+                                continue;
+                            }
+                            let (lslot, lhit) = self
+                                .layers
+                                .lookup_or_insert_bytes(&self.key_buf, BRIDGE_LAYER_SLOTS);
                             layered = true;
                             if lhit {
                                 *item = json!(lslot);
@@ -857,14 +880,16 @@ impl BridgeViewCompressor {
         if is_full {
             self.apps.reset(BRIDGE_APP_SLOTS);
             self.layers.reset(BRIDGE_LAYER_SLOTS);
-            self.atom_order = msg["atoms"]
-                .as_array()
-                .map(|rows| rows.iter().filter_map(|r| r.get(0).and_then(Value::as_u64)).collect())
-                .unwrap_or_default();
-            self.screen_order = msg["screen"]
-                .as_array()
-                .map(|rows| rows.iter().filter_map(|r| r.get(0).and_then(Value::as_u64)).collect())
-                .unwrap_or_default();
+            self.atom_order.clear();
+            if let Some(rows) = msg["atoms"].as_array() {
+                self.atom_order
+                    .extend(rows.iter().filter_map(|r| r.get(0).and_then(Value::as_u64)));
+            }
+            self.screen_order.clear();
+            if let Some(rows) = msg["screen"].as_array() {
+                self.screen_order
+                    .extend(rows.iter().filter_map(|r| r.get(0).and_then(Value::as_u64)));
+            }
         } else {
             let new_atom_order: Vec<u64> = msg["atom_order"]
                 .as_array()
@@ -877,9 +902,19 @@ impl BridgeViewCompressor {
             if caps.order_runs {
                 if let Some(obj) = msg.as_object_mut() {
                     obj.remove("atom_order");
-                    obj.insert("atom_runs".into(), encode_order_runs(&self.atom_order, &new_atom_order));
+                    let atom_runs = encode_order_runs(
+                        &self.atom_order,
+                        &new_atom_order,
+                        &mut self.order_pos,
+                    );
+                    obj.insert("atom_runs".into(), atom_runs);
                     obj.remove("screen_order");
-                    obj.insert("screen_runs".into(), encode_order_runs(&self.screen_order, &new_screen_order));
+                    let screen_runs = encode_order_runs(
+                        &self.screen_order,
+                        &new_screen_order,
+                        &mut self.order_pos,
+                    );
+                    obj.insert("screen_runs".into(), screen_runs);
                 }
             }
             self.atom_order = new_atom_order;
@@ -922,10 +957,11 @@ struct CachedView {
     mob_id: Option<Value>,
     eye_pixel: Option<Value>,
     pipeline: bool,
-    atoms: BTreeMap<u64, Value>,
+    atoms: dmrun_core::fast::HashMap<u64, Value>,
     atom_order: Vec<u64>,
-    screen: BTreeMap<u64, Value>,
+    screen: dmrun_core::fast::HashMap<u64, Value>,
     screen_order: Vec<u64>,
+    keep_scratch: dmrun_core::fast::HashSet<u64>,
 }
 
 impl CachedView {
@@ -958,10 +994,23 @@ impl CachedView {
         }
         if !is_full {
             if let Some(order) = msg["atom_order"].as_array() {
-                self.atom_order = order.iter().filter_map(Value::as_u64).collect();
-                let keep: std::collections::HashSet<u64> =
-                    self.atom_order.iter().copied().collect();
-                self.atoms.retain(|id, _| keep.contains(id));
+                let order_unchanged = order.len() == self.atom_order.len()
+                    && order
+                        .iter()
+                        .zip(&self.atom_order)
+                        .all(|(v, &id)| v.as_u64() == Some(id));
+                if !order_unchanged {
+                    self.atom_order.clear();
+                    self.atom_order.extend(order.iter().filter_map(Value::as_u64));
+                    if self.atoms.len() > self.atom_order.len()
+                        || self.atom_order.iter().any(|id| !self.atoms.contains_key(id))
+                    {
+                        self.keep_scratch.clear();
+                        self.keep_scratch.extend(self.atom_order.iter().copied());
+                        let keep = &self.keep_scratch;
+                        self.atoms.retain(|id, _| keep.contains(id));
+                    }
+                }
             }
         }
         if let Some(rows) = msg["screen"].as_array() {
@@ -976,10 +1025,21 @@ impl CachedView {
         }
         if !is_full {
             if let Some(order) = msg["screen_order"].as_array() {
-                self.screen_order = order.iter().filter_map(Value::as_u64).collect();
-                let keep: std::collections::HashSet<u64> =
-                    self.screen_order.iter().copied().collect();
-                self.screen.retain(|id, _| keep.contains(id));
+                let order_unchanged = order.len() == self.screen_order.len()
+                    && order
+                        .iter()
+                        .zip(&self.screen_order)
+                        .all(|(v, &id)| v.as_u64() == Some(id));
+                if !order_unchanged {
+                    self.screen_order.clear();
+                    self.screen_order.extend(order.iter().filter_map(Value::as_u64));
+                    if self.screen.len() > self.screen_order.len() {
+                        self.keep_scratch.clear();
+                        self.keep_scratch.extend(self.screen_order.iter().copied());
+                        let keep = &self.keep_scratch;
+                        self.screen.retain(|id, _| keep.contains(id));
+                    }
+                }
             }
         }
     }
@@ -1461,33 +1521,21 @@ fn read_loop(
         }
 
         if is_view_frame(frame.kind) {
-            let mut session = state.lock().unwrap();
+            // Coalesce raw view frames BEFORE locking `state`, so `input_loop`
+            // clicks/moves/topics never wait on socket coalescing polls.
+            let mut batch = vec![frame];
             let mut read_error: Option<io::Error> = None;
-            if session.map_version == 516 {
-                let mut current = frame;
-                let mut coalesced = 0usize;
+            if !from_deferred && !preload.closing.load(Ordering::Acquire) {
                 let mut wait_deadline: Option<Instant> = None;
-                loop {
-                    if current.kind == 0x0007 {
-                        bump_ping_count(&mut ping_count, &mut ping_outstanding, &writer);
-                    }
-                    if let Err(reason) = session.map.apply(current.kind, &current.body) {
-                        if map_notices.insert((current.kind, reason)) {
-                            notify(&out, &format!("native map type {}: {reason}", current.kind));
-                        }
-                    }
-                    if from_deferred
-                        || coalesced >= MAX_COALESCED_VIEW_FRAMES
-                        || preload.closing.load(Ordering::Acquire)
-                    {
-                        break;
-                    }
+                while batch.len() <= MAX_COALESCED_VIEW_FRAMES {
+                    let last = batch.last().unwrap();
                     let next_kind = reader.next_available_kind().or_else(|| {
-                        if !is_partial_tick_view_frame(current.kind, &current.body) {
+                        if !is_partial_tick_view_frame(last.kind, &last.body) {
                             return None;
                         }
                         let now = Instant::now();
-                        let deadline = *wait_deadline.get_or_insert(now + MAX_VIEW_COALESCE_BATCH_WAIT);
+                        let deadline =
+                            *wait_deadline.get_or_insert(now + MAX_VIEW_COALESCE_BATCH_WAIT);
                         let remaining = deadline.saturating_duration_since(now);
                         if remaining.is_zero() {
                             return None;
@@ -1498,28 +1546,50 @@ fn read_loop(
                         break;
                     }
                     match reader.recv() {
-                        Ok(next_frame) => {
-                            current = next_frame;
-                            coalesced += 1;
-                        }
+                        Ok(next_frame) => batch.push(next_frame),
                         Err(error) => {
                             read_error = Some(error);
                             break;
                         }
                     }
                 }
-                publish_map(&mut session, &out, &mut map_notices, &cache.files);
-                flush_cues(&mut session, &out);
-            } else {
-                if frame.kind == 0x0007 {
-                    bump_ping_count(&mut ping_count, &mut ping_outstanding, &writer);
-                }
-                if map_notices.insert((0, "version")) {
-                    notify(&out, "map decoding requires a 516 upstream");
-                }
-                flush_cues(&mut session, &out);
             }
-            drop(session);
+            let need_drain = {
+                let mut session = state.lock().unwrap();
+                if session.map_version == 516 {
+                    for current in batch {
+                        if current.kind == 0x0007 {
+                            bump_ping_count(&mut ping_count, &mut ping_outstanding, &writer);
+                        }
+                        if let Err(reason) = session.map.apply(current.kind, &current.body) {
+                            if map_notices.insert((current.kind, reason)) {
+                                notify(
+                                    &out,
+                                    &format!("native map type {}: {reason}", current.kind),
+                                );
+                            }
+                        }
+                    }
+                    let need_drain =
+                        publish_map_inner(&mut session, &out, &mut map_notices, &cache.files, false);
+                    flush_cues(&mut session, &out);
+                    need_drain
+                } else {
+                    for current in batch {
+                        if current.kind == 0x0007 {
+                            bump_ping_count(&mut ping_count, &mut ping_outstanding, &writer);
+                        }
+                    }
+                    if map_notices.insert((0, "version")) {
+                        notify(&out, "map decoding requires a 516 upstream");
+                    }
+                    flush_cues(&mut session, &out);
+                    false
+                }
+            };
+            if need_drain {
+                drain_and_republish(&state, &out, &mut map_notices, &cache.files);
+            }
             if let Some(error) = read_error {
                 if !preload.closing.load(Ordering::Acquire) {
                     if error.kind() == io::ErrorKind::UnexpectedEof {
@@ -1539,36 +1609,54 @@ fn read_loop(
                     notify(&out, &format!("invalid native browser resource table: {error}"));
                     break;
                 }
-                let mut session = state.lock().unwrap();
-                if session.init_complete {
-                    let (slots, reused) = match session.icons.as_mut().unwrap().announce_late(&frame.body) {
-                        Ok(slots) => slots,
-                        Err(error) => {
-                            notify(&out, &format!("invalid late native resource table: {error}"));
-                            break;
+                let need_drain = {
+                    let mut session = state.lock().unwrap();
+                    if session.init_complete {
+                        let (slots, reused) = match session.icons.as_mut().unwrap().announce_late(&frame.body) {
+                            Ok(slots) => slots,
+                            Err(error) => {
+                                notify(&out, &format!("invalid late native resource table: {error}"));
+                                break;
+                            }
+                        };
+                        let mut relevant_icon = false;
+                        let mut files = cache.files.lock().unwrap();
+                        for slot in slots {
+                            if session.icons.as_ref().unwrap().is_icon_slot(slot) {
+                                if session.map.uses_slot(slot) {
+                                    relevant_icon = true;
+                                }
+                            } else if !session.demand_load {
+                                files.queue_media(slot);
+                            }
                         }
-                    };
-                    let mut new_icons = false;
-                    let mut files = cache.files.lock().unwrap();
-                    for slot in slots {
-                        if session.icons.as_ref().unwrap().is_icon_slot(slot) {
-                            new_icons = true;
-                        } else if !session.demand_load {
-                            files.queue_media(slot);
+                        drop(files);
+                        // Only rebuild/republish when a reused slot or an icon referenced
+                        // by our current view appeared; ignore unrelated players' late slots.
+                        if reused || relevant_icon {
+                            session.map.resources_changed();
                         }
+                        let need_drain = if session.publish_completed_previews(&cache.files)
+                            || reused
+                            || relevant_icon
+                        {
+                            publish_map_inner(&mut session, &out, &mut map_notices, &cache.files, false)
+                        } else {
+                            false
+                        };
+                        flush_cues(&mut session, &out);
+                        Some(need_drain)
+                    } else {
+                        None
                     }
-                    drop(files);
-                    // Decode a new slot when the current view refers to it.
-                    // Stock can announce other clients' generated icon IDs.
-                    if reused || new_icons {
-                        session.map.resources_changed();
+                };
+                if let Some(need_drain) = need_drain {
+                    if need_drain {
+                        drain_and_republish(&state, &out, &mut map_notices, &cache.files);
                     }
-                    if session.publish_completed_previews(&cache.files) || reused || new_icons {
-                        publish_map(&mut session, &out, &mut map_notices, &cache.files);
-                    }
-                    flush_cues(&mut session, &out);
                     continue;
                 }
+                let mut session = state.lock().unwrap();
                 let icons = session.icons.as_mut().unwrap();
                 if let Err(error) = icons.announce(&frame.body) {
                     notify(&out, &format!("unsupported native resource table: {error}"));
@@ -2414,7 +2502,41 @@ fn merge_view_deltas(mut first: Value, second: Value) -> Value {
     out
 }
 
-fn publish_map(session: &mut NativeState, out: &BridgeOut, notices: &mut std::collections::HashSet<(u16, &'static str)>, files: &Mutex<BrowserResources>) {
+fn drain_and_republish(
+    state: &Arc<Mutex<NativeState>>,
+    out: &BridgeOut,
+    notices: &mut std::collections::HashSet<(u16, &'static str)>,
+    files: &Mutex<BrowserResources>,
+) {
+    if let Err(error) = drain_ready_recipes(state) {
+        if notices.insert((38, "unsupported sprite image")) {
+            notify(out, &format!("cannot render native sprite: {error}"));
+        }
+    }
+    let mut session = state.lock().unwrap();
+    if session.publish_completed_previews(files) {
+        session.map.resources_changed();
+        let _ = publish_map_inner(&mut session, out, notices, files, false);
+        flush_cues(&mut session, out);
+    }
+}
+
+fn publish_map(
+    session: &mut NativeState,
+    out: &BridgeOut,
+    notices: &mut std::collections::HashSet<(u16, &'static str)>,
+    files: &Mutex<BrowserResources>,
+) {
+    let _ = publish_map_inner(session, out, notices, files, true);
+}
+
+fn publish_map_inner(
+    session: &mut NativeState,
+    out: &BridgeOut,
+    notices: &mut std::collections::HashSet<(u16, &'static str)>,
+    files: &Mutex<BrowserResources>,
+    sync_replay: bool,
+) -> bool {
     if out.take_needs_full_resync() {
         session.pending_full_resync = true;
     }
@@ -2447,6 +2569,7 @@ fn publish_map(session: &mut NativeState, out: &BridgeOut, notices: &mut std::co
     if entered && !session.downloading {
         if let Some(icons) = icons { missing_icons.extend(icons.recipe_source_slots()); }
     }
+    let mut has_ready_recipes = false;
     if !missing_icons.is_empty() {
         missing_icons.sort_unstable();
         missing_icons.dedup();
@@ -2455,9 +2578,18 @@ fn publish_map(session: &mut NativeState, out: &BridgeOut, notices: &mut std::co
         let mut rendered = false;
         for slot in missing_icons {
             if let Some((id, path)) = files.png_path(slot) {
-                icons.register_png(id, path);
+                if sync_replay {
+                    icons.register_png(id, path);
+                } else {
+                    icons.register_png_no_replay(id, path);
+                }
             }
-            match icons.prepare_sprite(slot) {
+            let prep = if sync_replay {
+                icons.prepare_sprite(slot)
+            } else {
+                icons.prepare_sprite_no_replay(slot)
+            };
+            match prep {
                 Ok(None) => files.queue_media(slot),
                 Ok(Some(installed)) => rendered |= installed,
                 Err(error) => {
@@ -2467,6 +2599,7 @@ fn publish_map(session: &mut NativeState, out: &BridgeOut, notices: &mut std::co
                 }
             }
         }
+        has_ready_recipes = !sync_replay && icons.has_ready_recipes();
         let ids = icons.take_completed_previews();
         rendered |= !ids.is_empty();
         files.publish_previews(ids, icons);
@@ -2514,6 +2647,7 @@ fn publish_map(session: &mut NativeState, out: &BridgeOut, notices: &mut std::co
             let _ = out.send(full.to_string());
         }
     }
+    has_ready_recipes
 }
 
 fn is_deferred_ui_frame(kind: u16) -> bool {
@@ -4101,5 +4235,84 @@ mod tests {
         assert!(ready_wait >= Duration::from_millis(800), "0x00b7 READY arrived too early: {ready_wait:?}");
         let _ = in_tx.send(InputCmd::Close);
         worker.join().unwrap();
+    }
+
+    #[test]
+    fn bridge_view_compressor_16way_lru_reuses_slots_and_emits_poses_and_order_runs() {
+        let caps = ViewWireCaps {
+            compact_views: true,
+            layer_cache: true,
+            order_runs: true,
+            pose_deltas: true,
+        };
+        let make_layers = |base: usize| -> Value {
+            Value::Array(
+                (0..12usize)
+                    .map(|oi| json!({"i": "clothing.dmi", "s": format!("suit_{}", base + oi), "d": 2, "l": 4.0 + oi as f64 * 0.01}))
+                    .collect(),
+            )
+        };
+        let mut cached = CachedView::default();
+        let mut comp = BridgeViewCompressor::default();
+
+        // Tick 0: full view with 12 distinct overlay layers and 3 atoms.
+        let mut full = json!({
+            "t": "view", "cx": 50, "cy": 50, "rx": 7, "ry": 7,
+            "atoms": [
+                [100, 50, 50, 0, "floor", {"i": "turfs.dmi", "s": "floor", "d": 2, "p": -1, "l": 2.0}, 0],
+                [1000, 50, 50, 2, "Crew", {"i": "human.dmi", "s": "body", "d": 2, "p": 0, "l": 4.0, "o": make_layers(0)}, 8],
+                [2000, 51, 50, 1, "Item", {"i": "items.dmi", "s": "wrench", "d": 2, "p": 0, "l": 3.0}, 8]
+            ],
+            "screen": []
+        });
+        cached.update(&full);
+        comp.compress(&mut full, Vec::new(), caps);
+        assert_eq!(full["ac"], json!(1));
+        let crew_full_app = &full["atoms"][1][5];
+        assert!(crew_full_app.is_array() && crew_full_app.as_array().unwrap().len() == 3);
+        let full_overlays = crew_full_app[1]["o"].as_array().unwrap();
+        assert_eq!(full_overlays.len(), 12);
+        assert!(
+            full_overlays.iter().all(|entry| entry.is_array()),
+            "first tick should define all 12 overlay layer slots"
+        );
+
+        // Tick 1: move Crew (pure pose delta) with identical atom_order -> pose delta + compact atom_runs!
+        let mut delta = json!({
+            "t": "view_delta", "cx": 50, "cy": 50, "rx": 7, "ry": 7,
+            "atoms": [
+                [1000, 51, 50, 2, "Crew", {"i": "human.dmi", "s": "body", "d": 2, "p": 0, "l": 4.0, "o": make_layers(0)}, 8]
+            ],
+            "atom_order": [100, 1000, 2000],
+            "screen": [],
+            "screen_order": []
+        });
+        let poses = collect_pose_deltas(Some(&cached), &delta);
+        assert_eq!(poses.len(), 1, "pure position change should emit 1 pose delta");
+        cached.update(&delta);
+        comp.compress(&mut delta, poses, caps);
+        assert_eq!(delta["poses"].as_array().map(Vec::len), Some(1));
+        assert!(delta["atoms"].as_array().unwrap().is_empty());
+        assert!(delta.get("atom_runs").is_some() && delta.get("atom_order").is_none());
+
+        // Tick 2: Crew changes icon_state ("body_alt") while keeping the same 12 overlays -> all 12 overlay slots must hit as integer IDs!
+        let mut turn = json!({
+            "t": "view_delta", "cx": 50, "cy": 50, "rx": 7, "ry": 7,
+            "atoms": [
+                [1000, 51, 50, 2, "Crew", {"i": "human.dmi", "s": "body_alt", "d": 4, "p": 0, "l": 4.0, "o": make_layers(0)}, 8]
+            ],
+            "atom_order": [100, 1000, 2000],
+            "screen": [],
+            "screen_order": []
+        });
+        let poses2 = collect_pose_deltas(Some(&cached), &turn);
+        cached.update(&turn);
+        comp.compress(&mut turn, poses2, caps);
+        let turn_overlays = turn["atoms"][0][5][1]["o"].as_array().unwrap();
+        assert_eq!(turn_overlays.len(), 12);
+        assert!(
+            turn_overlays.iter().all(|entry| entry.is_u64()),
+            "16-way layer cache must hit all 12 overlays as integer slot refs: {turn_overlays:?}"
+        );
     }
 }

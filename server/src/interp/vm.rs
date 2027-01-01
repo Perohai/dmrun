@@ -55,6 +55,8 @@ impl Vm {
             empty_name: Text::plain(""),
             deleted_count: 0,
             obj_del_epoch: 1,
+            atom_del_epoch: 1,
+            atom_del_log: std::collections::VecDeque::new(),
             interned_appearance_changes: 0,
             world_atom_count: 0,
             world_by_kind: Default::default(),

@@ -325,6 +325,16 @@ impl Vm {
                         continue;
                     }
                     if let Some(packet) = &mut native_sound {
+                        // Drop ephemeral one-shot SFX while a slow DreamSeeker TCP socket is
+                        // paused on map views; keep SOUND_UPDATE (bit 16), channel stops (empty
+                        // file), and looping ambience/music reliable.
+                        if (packet.status & 16 == 0)
+                            && !packet.repeat
+                            && !path.is_empty()
+                            && cl.out.queued_native_views() >= crate::world::view::MAX_UNSENT_VIEWS
+                        {
+                            continue;
+                        }
                         let slot = preload.or_else(|| crate::byond_native::browser_resource::late_sound_slot(
                             &cl.out, &self.rsc_root, &path,
                         )).or_else(|| (packet.status & 16 != 0).then_some(crate::byond_media::NULL_SLOT));
@@ -370,8 +380,7 @@ impl Vm {
                         }
                         if !hidden {
                             let html = self.read_resource_text(&source).unwrap_or_default();
-                            let message = serde_json::json!({ "t": "browse", "options": argument, "html": html }).to_string();
-                            for id in clients { self.send_raw(id, &message); }
+                            self.send_ui_broadcast(&clients, "browse", argument, &html);
                         }
                     }
                     return;
@@ -388,14 +397,23 @@ impl Vm {
                         self.cache_browser_resource(browsers, alias, CachedFile::from(Arc::from(body.as_bytes())), None, None);
                     }
                     let hidden = browse_option(options, "display") == Some("0");
-                    let mut message = None;
+                    let mut browser_msg: Option<Arc<str>> = None;
+                    let mut native_body: Option<Arc<[u8]>> = None;
                     for id in clients {
+                        let Some(cl) = self.clients.get(&id) else { continue };
                         // DreamSeeker handles the text and its file option in BROWSE.
-                        if !hidden || self.clients.get(&id).is_some_and(|client| client.out.is_native()) {
-                            let message = message.get_or_insert_with(|| {
-                                serde_json::json!({ "t": "browse", "options": options, "html": body }).to_string()
+                        if cl.out.is_native() {
+                            let bytes = native_body.get_or_insert_with(|| {
+                                crate::byond_ui::encode_browse_body(body, options).into()
                             });
-                            self.send_raw(id, message);
+                            cl.out.send_native_shared(crate::byond_ui::BROWSE, Arc::clone(bytes));
+                        } else if !hidden {
+                            let message = browser_msg.get_or_insert_with(|| {
+                                serde_json::json!({ "t": "browse", "options": options, "html": body })
+                                    .to_string()
+                                    .into()
+                            });
+                            cl.out.broadcast_event(message);
                         }
                     }
                     return;
@@ -445,20 +463,52 @@ impl Vm {
                     let pos = origin.or_else(|| target.as_ref().and_then(|id| self.coords(id)));
                     crate::replay_visual::record_output_directive(arg1, body, public, pos);
                 }
-                for c in clients {
-                    let m = match kind {
-                        "browse" => serde_json::json!({ "t": "browse", "options": arg1, "html": body }),
-                        "link" => serde_json::json!({ "t": "link", "url": body }),
-                        _ => serde_json::json!({ "t": "output", "control": arg1, "text": body }),
-                    };
-                    self.send(c, m);
-                }
+                self.send_ui_broadcast(&clients, kind, arg1, body);
                 return;
             }
         }
-        for c in clients {
+        if clients.len() == 1 {
+            let c = clients[0];
             let rendered = self.render_for(c, msg);
-            self.send(c, serde_json::json!({ "t": "msg", "text": rendered }));
+            if let Some(cl) = self.clients.get(&c) {
+                if cl.out.is_native() {
+                    let body: Arc<[u8]> = crate::byond_ui::encode_msg_body(&rendered).into();
+                    cl.out.send_native_shared(crate::byond_ui::MSG, body);
+                } else {
+                    let _ = cl.out.send(serde_json::json!({ "t": "msg", "text": rendered }).to_string());
+                }
+            }
+            return;
+        }
+        // Cache rendered text, browser JSON, and native BYOND body per distinct i18n catalog
+        // pointer so 70-player chat broadcasts render and encode once per active locale.
+        let mut by_catalog: smallvec::SmallVec<[(usize, String, Option<Arc<str>>, Option<Arc<[u8]>>); 4]> =
+            smallvec::SmallVec::new();
+        for c in clients {
+            let Some(cl) = self.clients.get(&c) else { continue };
+            let cat_key = self.catalog_for(c).map_or(0, |cat| cat as *const _ as usize);
+            let idx = match by_catalog.iter().position(|(k, _, _, _)| *k == cat_key) {
+                Some(i) => i,
+                None => {
+                    let rendered = self.render_for(c, msg);
+                    by_catalog.push((cat_key, rendered, None, None));
+                    by_catalog.len() - 1
+                }
+            };
+            let entry = &mut by_catalog[idx];
+            if cl.out.is_native() {
+                let body = entry
+                    .3
+                    .get_or_insert_with(|| crate::byond_ui::encode_msg_body(&entry.1).into());
+                cl.out.send_native_shared(crate::byond_ui::MSG, Arc::clone(body));
+            } else {
+                let json_msg = entry.2.get_or_insert_with(|| {
+                    serde_json::json!({ "t": "msg", "text": &entry.1 })
+                        .to_string()
+                        .into()
+                });
+                cl.out.broadcast_event(json_msg);
+            }
         }
     }
 
@@ -810,6 +860,55 @@ impl Vm {
                 _ => self.to_text(msg).render(cat),
             },
             other => self.to_text(other).render(cat),
+        }
+    }
+
+    fn send_ui_broadcast(&self, clients: &[ObjId], kind: &str, arg1: &str, body: &str) {
+        let mut browser_msg: Option<Arc<str>> = None;
+        let mut native_frame: Option<(u16, Arc<[u8]>)> = None;
+        let log_browse = kind == "browse" && crate::byond_native::native_ui_stats();
+        for &c in clients {
+            let Some(cl) = self.clients.get(&c) else { continue };
+            if cl.out.is_native() {
+                if log_browse {
+                    let window = arg1
+                        .split(';')
+                        .find_map(|part| part.trim().strip_prefix("window="))
+                        .filter(|id| {
+                            id.len() <= 100
+                                && id.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+                        });
+                    if let Some(window) = window {
+                        eprintln!("[native-ui] browse window={window} html_bytes={}", body.len());
+                    }
+                }
+                let (wire_kind, wire_body) = native_frame.get_or_insert_with(|| match kind {
+                    "browse" => (
+                        crate::byond_ui::BROWSE,
+                        crate::byond_ui::encode_browse_body(body, arg1).into(),
+                    ),
+                    "link" => (
+                        crate::byond_ui::LINK,
+                        crate::byond_ui::encode_link_body(body).into(),
+                    ),
+                    _ => (
+                        crate::byond_ui::OUTPUT,
+                        crate::byond_ui::encode_output_body(body, arg1).into(),
+                    ),
+                });
+                cl.out.send_native_shared(*wire_kind, Arc::clone(wire_body));
+            } else {
+                let msg = browser_msg.get_or_insert_with(|| {
+                    match kind {
+                        "browse" => serde_json::json!({ "t": "browse", "options": arg1, "html": body }),
+                        "link" => serde_json::json!({ "t": "link", "url": body }),
+                        _ => serde_json::json!({ "t": "output", "control": arg1, "text": body }),
+                    }
+                    .to_string()
+                    .into()
+                });
+                cl.out.broadcast_event(msg);
+            }
         }
     }
 

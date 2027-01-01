@@ -105,6 +105,9 @@ pub(crate) fn client_dir() -> PathBuf {
 pub enum WsPayload {
     Json(String),
     Native(u16, Vec<u8>),
+    /// Shared pre-encoded native BYOND frame body (e.g. broadcast chat/output/browse/link)
+    /// so many DreamSeeker connections reuse one encoded body without per-client JSON parsing.
+    NativeShared(u16, Arc<[u8]>),
     /// Takes one slot of the bounded socket queue however many frames it holds
     NativeBatch(Vec<(u16, Vec<u8>)>),
     BrowserResource(crate::byond_native::browser_resource::Event),
@@ -116,6 +119,7 @@ impl WsPayload {
         match self {
             Self::Json(text) => text.len(),
             Self::Native(_, body) => body.len().saturating_add(16),
+            Self::NativeShared(_, body) => body.len().saturating_add(16),
             Self::NativeBatch(frames) => frames.iter().fold(
                 frames
                     .len()
@@ -164,6 +168,12 @@ impl Drop for QueuedBytesGuard {
 pub(crate) struct NativeQueueItem {
     pub(crate) payload: WsPayload,
     _guard: QueuedBytesGuard,
+}
+
+impl NativeQueueItem {
+    pub(crate) fn into_parts(self) -> (WsPayload, QueuedBytesGuard) {
+        (self.payload, self._guard)
+    }
 }
 
 #[derive(Clone)]
@@ -606,6 +616,13 @@ impl WsOut {
     pub fn send_native(&self, kind: u16, body: Vec<u8>) -> bool {
         let OutSink::Payload(tx) = &self.sink else { return false };
         tx.send(WsPayload::Native(kind, body)).is_ok()
+    }
+
+    /// Queue one shared pre-encoded native BYOND message body.
+    #[inline]
+    pub(crate) fn send_native_shared(&self, kind: u16, body: Arc<[u8]>) -> bool {
+        let OutSink::Payload(tx) = &self.sink else { return false };
+        tx.send(WsPayload::NativeShared(kind, body)).is_ok()
     }
 
     /// Queue an ordered run of native bodies, such as one map view update

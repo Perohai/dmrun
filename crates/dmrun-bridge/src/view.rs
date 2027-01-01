@@ -193,7 +193,12 @@ impl Grid {
         Ok(apps)
     }
 
-    fn patch(&mut self, r: &mut Reader, geo: Geometry) -> Result<Vec<(u32, u32)>> {
+    fn patch(
+        &mut self,
+        r: &mut Reader,
+        geo: Geometry,
+        is_turf_opaque: impl Fn(u32) -> bool,
+    ) -> Result<(Vec<(u32, u32)>, bool)> {
         let n = usize::from(r.word()?);
         if n > usize::from(MAX_SIDE).pow(2) {
             return Err("too many changed turfs");
@@ -214,13 +219,18 @@ impl Grid {
         let apps = runs(r, n)?;
         let areas = runs(r, n)?;
         let area_apps = if r.0.is_empty() { Vec::new() } else { area_apps(r)? };
+        let mut opacity_changed = false;
         for ((pos, app), area) in coords.into_iter().zip(apps).zip(areas) {
             if let Some(i) = pos.and_then(|(x, y)| self.index(x, y)) {
+                let prev = self.cells[i];
+                if prev != app && !opacity_changed && is_turf_opaque(prev) != is_turf_opaque(app) {
+                    opacity_changed = true;
+                }
                 self.cells[i] = app;
                 self.areas[i] = Some(area);
             }
         }
-        Ok(area_apps)
+        Ok((area_apps, opacity_changed))
     }
 
     fn at(&self, x: u16, y: u16) -> Option<u32> {
@@ -1069,7 +1079,19 @@ impl MapView {
 
     pub(super) fn resources_changed(&mut self) {
         self.dirty = true;
-        self.bump_opacity();
+    }
+
+    /// True if any appearance currently known to this view references `slot`
+    /// directly or inside a filter. Used to avoid redundant `publish_map` calls
+    /// when stock BYOND announces another player's unrelated late `0x000e` icon.
+    pub(super) fn uses_slot(&self, slot: u32) -> bool {
+        self.apps.values().any(|app| {
+            app.slot == slot
+                || app
+                    .filters
+                    .iter()
+                    .any(|f| f.icon_slot == Some(slot))
+        })
     }
 
     pub(super) fn icon_size(&self) -> [u16; 2] {
@@ -1092,9 +1114,9 @@ impl MapView {
         self.opacity_gen = self.opacity_gen.wrapping_add(1);
     }
 
-    fn is_app_opaque(&self, app: Option<u32>) -> bool {
+    fn is_entity_opaque(&self, app: Option<u32>) -> bool {
         app.and_then(|id| self.apps.get(&id))
-            .is_none_or(|a| a.opaque)
+            .is_some_and(|a| a.opaque)
     }
 
     fn eye_pixel(&self) -> [i32; 2] {
@@ -1322,15 +1344,24 @@ impl MapView {
             }
             241 => {
                 self.dirty = true;
-                self.bump_opacity();
+                let geo = self.geometry.ok_or("missing map geometry")?;
+                let apps_ref = &self.apps;
                 let grid = self
                     .grid
                     .as_mut()
                     .ok_or("turf patch arrived without a grid")?;
-                match grid.patch(&mut r, self.geometry.ok_or("missing map geometry")?) {
-                    Ok(apps) => self.update_areas(apps)?,
+                match grid.patch(&mut r, geo, |id| {
+                    apps_ref.get(&id).is_none_or(|a| a.opaque)
+                }) {
+                    Ok((apps, opacity_changed)) => {
+                        if opacity_changed {
+                            self.bump_opacity();
+                        }
+                        self.update_areas(apps)?;
+                    }
                     Err(e) => {
                         self.grid = None;
+                        self.bump_opacity();
                         return Err(e);
                     }
                 }
@@ -1430,16 +1461,21 @@ impl MapView {
                     self.dirty |= self.see_invisible != see_invisible;
                     self.see_invisible = see_invisible;
                 }
-                let mut opacity_dirty = false;
+                // Snapshot pre-frame opaque positions per touched key so multi-section
+                // spawns (Section 1 pos -> Section 4 non-opaque app) do not spuriously
+                // invalidate `los_cache`.
+                let mut touched_opacity: dmrun_core::fast::HashMap<(u8, u32), Option<[u16; 3]>> =
+                    Default::default();
                 for (id, serial, field) in update.fields {
                     let key = (actor, id);
                     if matches!(field, Field::Remove) {
                         if self.entities.get(&key).is_some_and(|e| e.serial == serial) {
-                            if let Some(removed) = self.entities.remove(&key) {
-                                if removed.pos.is_some() && self.is_app_opaque(removed.app) {
-                                    opacity_dirty = true;
-                                }
-                            }
+                            touched_opacity.entry(key).or_insert_with(|| {
+                                self.entities.get(&key).and_then(|e| {
+                                    e.pos.filter(|_| self.is_entity_opaque(e.app))
+                                })
+                            });
+                            self.entities.remove(&key);
                             self.animations.remove(&(actor + 1, id));
                         }
                         continue;
@@ -1453,50 +1489,40 @@ impl MapView {
                             return Err("visible entity cache limit reached");
                         }
                     }
-                    let existing_opaque = self
-                        .entities
-                        .get(&key)
-                        .map(|e| (e.serial, e.pos, self.is_app_opaque(e.app)));
+                    if matches!(field, Field::Position(_) | Field::Appearance(_))
+                        || self.entities.get(&key).is_some_and(|e| e.serial != serial)
+                    {
+                        touched_opacity.entry(key).or_insert_with(|| {
+                            self.entities.get(&key).and_then(|e| {
+                                e.pos.filter(|_| self.is_entity_opaque(e.app))
+                            })
+                        });
+                    }
                     let e = self.entities.entry(key).or_default();
                     if e.serial != serial {
-                        if existing_opaque.is_some_and(|(_, pos, opq)| pos.is_some() && opq) {
-                            opacity_dirty = true;
-                        }
                         *e = Entity {
                             serial,
                             ..Default::default()
                         };
                     }
-                    let cur_pos = e.pos;
-                    let cur_app = e.app;
                     match field {
                         Field::Remove => unreachable!(),
-                        Field::Position(p) => {
-                            if cur_pos != Some(p) {
-                                e.pos = Some(p);
-                                if self.is_app_opaque(cur_app) {
-                                    opacity_dirty = true;
-                                }
-                            }
-                        }
+                        Field::Position(p) => e.pos = Some(p),
                         Field::Location(l) => e.loc = Some(l),
                         Field::Direction(d) => e.dir = Some(d),
-                        Field::Appearance(a) => {
-                            if cur_app != Some(a) {
-                                e.app = Some(a);
-                                if cur_pos.is_some()
-                                    && self.is_app_opaque(cur_app) != self.is_app_opaque(Some(a))
-                                {
-                                    opacity_dirty = true;
-                                }
-                            }
-                        }
+                        Field::Appearance(a) => e.app = Some(a),
                         Field::Pixel(pixel) => e.pixel = Some(pixel),
                         Field::Step(step) => e.step = step,
                         Field::Visual(visual) => e.visual = visual,
                         Field::Particles(particles) => e.particles = particles,
                     }
                 }
+                let opacity_dirty = touched_opacity.into_iter().any(|(key, before)| {
+                    let after = self.entities.get(&key).and_then(|e| {
+                        e.pos.filter(|_| self.is_entity_opaque(e.app))
+                    });
+                    before != after
+                });
                 if opacity_dirty {
                     self.bump_opacity();
                 }
@@ -1511,10 +1537,10 @@ impl MapView {
                     return Err("unsupported mob binding");
                 }
                 r.end()?;
-                let new_opaque = self.is_app_opaque(Some(app));
+                let new_opaque = self.is_entity_opaque(Some(app));
                 let mut opacity_dirty = false;
                 if let Some((old_app, has_pos)) = self.entities.get(&(2, id)).map(|e| (e.app, e.pos.is_some())) {
-                    if has_pos && self.is_app_opaque(old_app) != new_opaque {
+                    if has_pos && self.is_entity_opaque(old_app) != new_opaque {
                         opacity_dirty = true;
                     }
                 }
@@ -1795,18 +1821,20 @@ impl MapView {
         let mut sprite = layers.render(*app_id, a, e.dir.unwrap_or(a.dir));
         e.place_sprite(a, &mut sprite);
         e.append_particles(&mut sprite, &mut layers.icon);
-        let placement = visual::Placement {
-            host: browser_id(kind, e.serial, reference),
-            location: Some([x + 1, y + 1]),
-        };
-        self.append_visual(
-            layers,
-            &e.visual,
-            &mut sprite,
-            &mut vec![visual::Member::Entity(kind, reference)],
-            placement,
-            &mut snap.visual_picks,
-        );
+        if !e.visual.is_empty() {
+            let placement = visual::Placement {
+                host: browser_id(kind, e.serial, reference),
+                location: Some([x + 1, y + 1]),
+            };
+            self.append_visual(
+                layers,
+                &e.visual,
+                &mut sprite,
+                &mut vec![visual::Member::Entity(kind, reference)],
+                placement,
+                &mut snap.visual_picks,
+            );
+        }
         self.append_animation((kind + 1, reference), e.step, &mut sprite, layers);
         snap.push(kind, e.serial, reference, x, y, a, sprite);
     }
@@ -1964,14 +1992,82 @@ fn order_pile(
     entities: &BTreeMap<(u8, u32), Entity>,
 ) -> Vec<u32> {
     let n = pile.len();
-    let index_of: HashMap<u32, usize> = pile
+    let max_hops = entities.len().min(4096);
+    if n <= 16 {
+        let mut succ = [None; 16];
+        let mut in_deg = [0usize; 16];
+        for i in 0..n {
+            let start_ref = pile[i].3;
+            let mut cur = entities.get(&(kind, start_ref)).and_then(|e| e.loc);
+            let mut hops = 0;
+            let mut seen_invisible: Option<HashSet<u32>> = None;
+            while let Some(next_ref) = cur {
+                if next_ref == 0xffff || next_ref == start_ref || hops >= max_hops {
+                    break;
+                }
+                if let Some(j) = pile.iter().position(|&(_, _, _, r)| r == next_ref) {
+                    succ[i] = Some(j);
+                    in_deg[j] += 1;
+                    break;
+                }
+                let Some(next_ent) = entities.get(&(kind, next_ref)) else {
+                    break;
+                };
+                if next_ent.pos != Some(tile) {
+                    break;
+                }
+                if !seen_invisible.get_or_insert_with(HashSet::new).insert(next_ref) {
+                    break;
+                }
+                cur = next_ent.loc;
+                hops += 1;
+            }
+        }
+        let mut ordered = Vec::with_capacity(n);
+        let mut emitted = [false; 16];
+        let mut ready: VecDeque<usize> = (0..n).filter(|&i| in_deg[i] == 0).collect();
+        loop {
+            while let Some(u) = ready.pop_front() {
+                if emitted[u] {
+                    continue;
+                }
+                emitted[u] = true;
+                ordered.push(pile[u].3);
+                if let Some(v) = succ[u] {
+                    if !emitted[v] {
+                        in_deg[v] -= 1;
+                        if in_deg[v] == 0 {
+                            ready.push_front(v);
+                        }
+                    }
+                }
+            }
+            if ordered.len() == n {
+                break;
+            }
+            let Some(u) = (0..n).find(|&i| !emitted[i]) else {
+                break;
+            };
+            emitted[u] = true;
+            ordered.push(pile[u].3);
+            if let Some(v) = succ[u] {
+                if !emitted[v] {
+                    in_deg[v] -= 1;
+                    if in_deg[v] == 0 {
+                        ready.push_front(v);
+                    }
+                }
+            }
+        }
+        return ordered;
+    }
+    let index_of: dmrun_core::fast::HashMap<u32, usize> = pile
         .iter()
         .enumerate()
         .map(|(idx, &(_, _, _, r))| (r, idx))
         .collect();
     let mut succ = vec![None; n];
     let mut in_deg = vec![0usize; n];
-    let max_hops = entities.len().min(4096);
     for i in 0..n {
         let start_ref = pile[i].3;
         let mut cur = entities.get(&(kind, start_ref)).and_then(|e| e.loc);
@@ -3142,9 +3238,14 @@ pub(super) mod tests {
         let _ = map.publish(true, icon).unwrap();
         assert_eq!(map.los_cache.as_ref().unwrap().key.opacity_gen, gen0);
 
-        // Changing a turf via Type 241 MUST bump opacity_gen.
-        map.apply(241, &hex("0100350000000000000000000000")).unwrap();
+        // Changing a non-opaque floor turf (cell 0x10) to opaque void (0) via Type 241 MUST bump opacity_gen.
+        map.apply(241, &hex("0100100000000000000000000000")).unwrap();
         assert_ne!(map.opacity_gen, gen0);
+        let gen1 = map.opacity_gen;
+
+        // Patching an opaque turf (cell 0x35) to another opaque value (0) does NOT change opacity_gen.
+        map.apply(241, &hex("0100350000000000000000000000")).unwrap();
+        assert_eq!(map.opacity_gen, gen1);
     }
 
     #[test]
@@ -3187,6 +3288,43 @@ pub(super) mod tests {
         // All 70 visible on-map entities + 15x15 turfs remain present in the published snapshot.
         let atoms = snap["atoms"].as_array().unwrap();
         assert!(atoms.len() >= 70 + 15 * 15, "got {} atoms", atoms.len());
+    }
+
+    #[test]
+    fn new_non_opaque_entity_spawn_preserves_los_cache_while_opaque_invalidates() {
+        let mut map = hello();
+        let _ = map.publish(true, icon).unwrap();
+        let non_opaque_app = *map.apps.iter().find(|(_, a)| !a.opaque).unwrap().0;
+        let opaque_app = *map.apps.iter().find(|(_, a)| a.opaque).unwrap().0;
+
+        let build_type8_spawn = |id: u32, pos: [u16; 3], app: u32| -> Vec<u8> {
+            let mut b = vec![1u8]; // header flags = 1 (no scroll change)
+            b.push(0); // section 0: removed = 0
+            b.push(1); // section 1: position = 1
+            b.extend_from_slice(&id.to_le_bytes());
+            b.extend_from_slice(&1u16.to_le_bytes()); // serial
+            for coord in pos {
+                b.extend_from_slice(&coord.to_le_bytes());
+            }
+            b.push(0); // section 2: next = 0
+            b.push(0); // section 3: dir = 0
+            b.push(1); // section 4: appearance = 1
+            b.extend_from_slice(&id.to_le_bytes());
+            b.extend_from_slice(&1u16.to_le_bytes());
+            b.extend_from_slice(&app.to_le_bytes());
+            b.extend_from_slice(&[0; 5]); // sections 5..9 = 0
+            b.push(0); // more = 0
+            b
+        };
+
+        let gen0 = map.opacity_gen;
+        // Spawning a brand-new non-opaque entity (Section 1 + Section 4 in the same frame) must NOT bump opacity_gen.
+        map.apply(8, &build_type8_spawn(7001, [7, 3, 0], non_opaque_app)).unwrap();
+        assert_eq!(map.opacity_gen, gen0, "non-opaque entity spawn must preserve LOS cache");
+
+        // Spawning a brand-new opaque entity MUST bump opacity_gen.
+        map.apply(8, &build_type8_spawn(7002, [7, 4, 0], opaque_app)).unwrap();
+        assert_ne!(map.opacity_gen, gen0, "opaque entity spawn must invalidate LOS cache");
     }
 }
 

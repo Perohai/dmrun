@@ -1,8 +1,12 @@
 //! Bounded DDMI replay for source selections and pixel operations observed on
 //! DreamDaemon 516.1689. Unknown recipes are omitted as a whole.
+use dmrun_dmi::dmi::Metadata;
 use dmrun_dmi::icons::{self, Blend, ColorMatrix, Icon, Sprite, RGBA};
-use anyhow::{ensure, Context, Result};
+use anyhow::{ensure, Result};
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::{Arc, LazyLock, Mutex};
 
 use super::resources::MAX_DIMENSION;
 
@@ -10,7 +14,210 @@ pub(super) const MAX_RECIPE_BYTES: usize = 64 << 10;
 const MAX_ATLAS_PIXELS: usize = 4 << 20;
 const MAX_CELL_PIXELS: usize = 256 << 10;
 const MAX_WORK_PIXELS: usize = 4 << 20;
+const MAX_ATLAS_CACHE_BYTES: usize = 48 << 20;
+const MAX_ATLAS_CACHE_ENTRIES: usize = 256;
 const ALL: u8 = 0xff;
+const CLEAR_PIXEL: RGBA = RGBA::new(0, 0, 0, 0);
+
+struct DecodedAtlas {
+    bitmap: lodepng::Bitmap<RGBA>,
+    meta: Metadata,
+    approx_bytes: usize,
+}
+
+#[derive(Default)]
+struct AtlasCache {
+    entries: HashMap<(usize, [u8; 32]), (Arc<DecodedAtlas>, u64)>,
+    total_bytes: usize,
+    clock: u64,
+}
+
+static ATLAS_CACHE: LazyLock<Mutex<AtlasCache>> = LazyLock::new(Mutex::default);
+
+fn cached_decode_atlas(bytes: &[u8]) -> Result<Option<Arc<DecodedAtlas>>> {
+    let digest: [u8; 32] = Sha256::digest(bytes).into();
+    let key = (bytes.len(), digest);
+    {
+        let mut cache = ATLAS_CACHE.lock().unwrap();
+        let next_clock = cache.clock.wrapping_add(1);
+        if let Some((atlas, stamp)) = cache.entries.get_mut(&key) {
+            let atlas = Arc::clone(atlas);
+            *stamp = next_clock;
+            cache.clock = next_clock;
+            return Ok(Some(atlas));
+        }
+    }
+    // Enforce the pixel bound before running a full PNG decompression.
+    let (w, h) = lodepng::Decoder::new().inspect(bytes)?;
+    let pixels = w.saturating_mul(h);
+    if pixels > MAX_ATLAS_PIXELS {
+        return Ok(None);
+    }
+    let (bitmap, meta) = Metadata::from_bytes(bytes)?;
+    let approx_bytes = bitmap
+        .buffer
+        .len()
+        .saturating_mul(std::mem::size_of::<RGBA>())
+        .saturating_add(meta.states.len() * 96);
+    let atlas = Arc::new(DecodedAtlas {
+        bitmap,
+        meta,
+        approx_bytes,
+    });
+    if approx_bytes <= MAX_ATLAS_CACHE_BYTES / 2 {
+        let mut cache = ATLAS_CACHE.lock().unwrap();
+        if !cache.entries.contains_key(&key) {
+            while !cache.entries.is_empty()
+                && (cache.entries.len() >= MAX_ATLAS_CACHE_ENTRIES
+                    || cache.total_bytes.saturating_add(approx_bytes) > MAX_ATLAS_CACHE_BYTES)
+            {
+                let Some(victim) = cache
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, (_, stamp))| *stamp)
+                    .map(|(&k, _)| k)
+                else {
+                    break;
+                };
+                if let Some((evicted, _)) = cache.entries.remove(&victim) {
+                    cache.total_bytes = cache.total_bytes.saturating_sub(evicted.approx_bytes);
+                }
+            }
+            cache.clock = cache.clock.wrapping_add(1);
+            let stamp = cache.clock;
+            cache.total_bytes = cache.total_bytes.saturating_add(approx_bytes);
+            cache.entries.insert(key, (Arc::clone(&atlas), stamp));
+        }
+    }
+    Ok(Some(atlas))
+}
+
+fn slice_state_from_atlas(
+    bitmap: &lodepng::Bitmap<RGBA>,
+    meta: &Metadata,
+    cols: u32,
+    st: &dmrun_dmi::dmi::State,
+    decoded: &mut dmrun_core::fast::HashMap<u64, Rc<Vec<RGBA>>>,
+) -> Sprite {
+    let (w, h) = (meta.width, meta.height);
+    let dirs = st.dirs.count();
+    let frames = st.frames.count();
+    let mut images = Vec::with_capacity(dirs * frames);
+    for i in 0..dirs * frames {
+        let idx = (st.offset + i) as u32;
+        let (x0, y0) = ((idx % cols) * w, (idx / cols) * h);
+        let mut img = Vec::with_capacity((w * h) as usize);
+        for y in 0..h {
+            let row = (y0 + y) as usize;
+            let count = if row < bitmap.height {
+                bitmap.width.saturating_sub(x0 as usize).min(w as usize)
+            } else {
+                0
+            };
+            if count > 0 {
+                let start = row * bitmap.width + x0 as usize;
+                img.extend_from_slice(&bitmap.buffer[start..start + count]);
+            }
+            img.resize(img.len() + w as usize - count, CLEAR_PIXEL);
+        }
+        use std::hash::BuildHasher;
+        let hash = decoded
+            .hasher()
+            .hash_one(lodepng::bytemuck::cast_slice::<RGBA, u8>(&img));
+        let frame = match decoded.get(&hash) {
+            Some(hit) if hit.as_slice() == img.as_slice() => hit.clone(),
+            _ => {
+                let frame = Rc::new(img);
+                decoded.insert(hash, frame.clone());
+                frame
+            }
+        };
+        images.push(frame);
+    }
+    let delays = if frames > 1 || st.frames.delay(0) != 1.0 {
+        (0..frames).map(|i| st.frames.delay(i)).collect()
+    } else {
+        Vec::new()
+    };
+    Sprite {
+        w,
+        h,
+        dirs,
+        frames,
+        delays,
+        images,
+        movement: st.movement,
+        rewind: st.rewind,
+        loop_count: st.loop_,
+    }
+}
+
+fn decode_icon_ref(
+    bitmap: &lodepng::Bitmap<RGBA>,
+    meta: &Metadata,
+    state_filter: Option<&str>,
+    generated_delays: Option<&[(usize, f32)]>,
+) -> Result<Icon> {
+    if meta.states.is_empty() {
+        if generated_delays.is_some() {
+            if let Some(delays) = generated_delays {
+                if !delays.is_empty() {
+                    anyhow::bail!("missing generated delay state");
+                }
+            }
+            return Ok(Icon {
+                w: meta.width,
+                h: meta.height,
+                states: Vec::new(),
+            });
+        }
+        let (w, h) = (bitmap.width as u32, bitmap.height as u32);
+        let sp = Sprite {
+            w,
+            h,
+            dirs: 1,
+            frames: 1,
+            movement: false,
+            loop_count: 0,
+            rewind: false,
+            delays: Vec::new(),
+            images: vec![Rc::new(bitmap.buffer.clone())],
+        };
+        return Ok(Icon {
+            w,
+            h,
+            states: vec![(String::new(), sp)],
+        });
+    }
+    if let Some(delays) = generated_delays {
+        for &(state, _) in delays {
+            ensure!(state < meta.states.len(), "missing generated delay state");
+        }
+    }
+    let (w, h) = (meta.width, meta.height);
+    let cols = (bitmap.width as u32 / w.max(1)).max(1);
+    let mut decoded: dmrun_core::fast::HashMap<u64, Rc<Vec<RGBA>>> = Default::default();
+    let mut states = Vec::with_capacity(if state_filter.is_some() {
+        2
+    } else {
+        meta.states.len()
+    });
+    for (state_idx, st) in meta.states.iter().enumerate() {
+        if state_filter.is_some_and(|name| st.name != name) {
+            continue;
+        }
+        let mut sprite = slice_state_from_atlas(bitmap, meta, cols, st, &mut decoded);
+        if let Some(delays) = generated_delays {
+            for &(target, delay) in delays {
+                if target == state_idx {
+                    sprite.delays = vec![delay];
+                }
+            }
+        }
+        states.push((st.name.clone(), sprite));
+    }
+    Ok(Icon { w, h, states })
+}
 
 // Compact direction indices follow the DMI cell order.
 const DIRECTIONS: [i32; 8] = [2, 1, 4, 8, 6, 10, 5, 9];
@@ -349,7 +556,9 @@ impl<'a> IconRecipe<'a> {
     ) -> Result<Option<Icon>> {
         let mut stack = Vec::new();
         let mut budget = MAX_WORK_PIXELS;
-        for op in &self.operations {
+        let mut idx = 0usize;
+        while idx < self.operations.len() {
+            let op = &self.operations[idx];
             match *op {
                 Operation::Blank => {
                     let (w, h) = blank_size;
@@ -357,38 +566,58 @@ impl<'a> IconRecipe<'a> {
                         return Ok(None);
                     }
                     stack.push(Icon { w, h, states: Vec::new() });
+                    idx += 1;
                 }
                 Operation::Source(slot) => {
                     let (bytes, generated_delays) = source(slot)?;
-                    let (w, h) = lodepng::Decoder::new().inspect(&bytes)?;
-                    let pixels = w.saturating_mul(h);
+                    let Some(atlas) = cached_decode_atlas(&bytes)? else {
+                        return Ok(None);
+                    };
+                    let pixels = atlas.bitmap.width.saturating_mul(atlas.bitmap.height);
                     if pixels > MAX_ATLAS_PIXELS || consume(&mut budget, pixels).is_none() {
                         return Ok(None);
                     }
-                    let (atlas, meta) = dmrun_dmi::dmi::Metadata::from_bytes(&bytes)?;
-                    if !dimensions(meta.width, meta.height) {
+                    if !dimensions(atlas.meta.width, atlas.meta.height) {
                         return Ok(None);
                     }
-                    let (width, height) = (meta.width, meta.height);
-                    let empty = meta.states.is_empty() && generated_delays.is_some();
-                    let mut icon = if empty {
-                        Icon {
-                            w: width,
-                            h: height,
-                            states: Vec::new(),
+                    // Fast path: `Source(slot)` immediately followed by `Select(Some(name), sel)`.
+                    // Decode only the matching state(s) instead of slicing the entire 100+ state atlas,
+                    // while charging the exact same work-pixel budget.
+                    if let Some(&Operation::Select(Some(state_name), sel)) =
+                        self.operations.get(idx + 1)
+                    {
+                        if !atlas.meta.states.is_empty()
+                            && atlas.meta.states.iter().any(|s| s.name == state_name)
+                        {
+                            let total_cells: usize = atlas
+                                .meta
+                                .states
+                                .iter()
+                                .map(|s| s.dirs.count().saturating_mul(s.frames.count()))
+                                .sum();
+                            if consume(&mut budget, total_cells).is_none() {
+                                return Ok(None);
+                            }
+                            let filtered = decode_icon_ref(
+                                &atlas.bitmap,
+                                &atlas.meta,
+                                Some(state_name),
+                                generated_delays,
+                            )?;
+                            stack.push(filtered.select(
+                                Some(state_name),
+                                sel.dir,
+                                sel.frame,
+                                sel.moving,
+                            ));
+                            idx += 2;
+                            continue;
                         }
-                    } else {
-                        icons::decode_icon(atlas, meta)
-                    };
-                    for &(state, delay) in generated_delays.unwrap_or_default() {
-                        let sprite = &mut icon
-                            .states
-                            .get_mut(state)
-                            .context("missing generated delay state")?
-                            .1;
-                        sprite.delays = vec![delay];
                     }
+                    let icon =
+                        decode_icon_ref(&atlas.bitmap, &atlas.meta, None, generated_delays)?;
                     stack.push(icon);
+                    idx += 1;
                 }
                 Operation::Select(name, sel) => {
                     let icon = stack.last_mut().unwrap();
@@ -396,6 +625,7 @@ impl<'a> IconRecipe<'a> {
                         return Ok(None);
                     }
                     *icon = icon.select(name, sel.dir, sel.frame, sel.moving);
+                    idx += 1;
                 }
                 Operation::Blend(mode, x, y) => {
                     let other = stack.pop().unwrap();
@@ -413,6 +643,7 @@ impl<'a> IconRecipe<'a> {
                         }
                     }
                     icon.blend_icon(&other, mode, x, y);
+                    idx += 1;
                 }
                 Operation::Insert(name, sel, delay) => {
                     let other = stack.pop().unwrap();
@@ -420,6 +651,7 @@ impl<'a> IconRecipe<'a> {
                     let name = name.unwrap_or("");
                     let moving = sel.moving.unwrap_or(false);
                     let Some((_, src)) = other.states.first() else {
+                        idx += 1;
                         continue;
                     };
                     if (icon.w, icon.h) != (other.w, other.h) {
@@ -450,6 +682,7 @@ impl<'a> IconRecipe<'a> {
                         return Ok(None);
                     }
                     icon.insert(&other, name, sel.dir, sel.frame, moving, delay);
+                    idx += 1;
                 }
                 _ => {
                     let icon = stack.last_mut().unwrap();
@@ -477,6 +710,7 @@ impl<'a> IconRecipe<'a> {
                     } else {
                         icon.sync_size();
                     }
+                    idx += 1;
                 }
             }
         }
@@ -788,5 +1022,91 @@ mod tests {
         let recipe = IconRecipe::parse(&data).unwrap().unwrap();
         let icon = recipe.replay(&source).unwrap().unwrap();
         assert_eq!((icon.w, icon.h), (w, h));
+    }
+
+    #[test]
+    fn ddmi_single_state_select_fast_path_matches_full_decode_and_caches_atlas() {
+        let mut states = Vec::with_capacity(16);
+        for i in 0..16usize {
+            let mut sp = Sprite::empty(32, 32);
+            let r = ((i * 53 + 29) & 255) as u8;
+            let g = ((i * 97 + 71) & 255) as u8;
+            let b = ((i * 149 + 113) & 255) as u8;
+            for px in std::rc::Rc::make_mut(&mut sp.images[0]) {
+                *px = dmrun_dmi::RGBA::new(r, g, b, 255);
+            }
+            if i == 7 {
+                // Multi-frame animated state with non-uniform delays to verify metadata preservation.
+                let mut frame2 = vec![dmrun_dmi::RGBA::new(b, r, g, 255); 32 * 32];
+                frame2[0] = dmrun_dmi::RGBA::new(10, 20, 30, 255);
+                sp.frames = 2;
+                sp.images.push(std::rc::Rc::new(frame2));
+                sp.delays = vec![2.5, 4.0];
+            }
+            states.push((format!("suit_{i}"), sp));
+        }
+        let atlas_bytes = dmrun_dmi::icons::encode_dmi(&Icon { w: 32, h: 32, states }).unwrap();
+
+        let make_recipe = |state_name: &str, tint: [u8; 4]| -> Vec<u8> {
+            let mut ops = Vec::new();
+            ops.push(1u8); // Source(slot=1)
+            ops.extend_from_slice(&1u32.to_le_bytes());
+            ops.push(8u8);
+            ops.push(5u8); // Select(Some(state_name), ALL)
+            ops.extend_from_slice(state_name.as_bytes());
+            ops.push(0);
+            ops.push(0x40);
+            ops.extend_from_slice(&[0xff, 0xff, 0xff]);
+            ops.push(3u8); // ColorBlend(tint, Multiply=4)
+            ops.extend_from_slice(&tint);
+            ops.push(0x42);
+            ops.push(4);
+            let mut raw = Vec::with_capacity(8 + ops.len());
+            raw.extend_from_slice(b"DDMI");
+            raw.extend_from_slice(&(ops.len() as u32).to_le_bytes());
+            raw.extend_from_slice(&ops);
+            raw
+        };
+
+        let raw = make_recipe("suit_7", [128, 200, 220, 255]);
+        let recipe = IconRecipe::parse(&raw).unwrap().unwrap();
+        let fast = recipe.replay(&atlas_bytes).unwrap().unwrap();
+        // Second replay hits the bounded decoded-atlas cache and produces bit-for-bit identical output.
+        let cached = recipe.replay(&atlas_bytes).unwrap().unwrap();
+        assert_eq!(fast.states.len(), 1);
+        assert_eq!(cached.states.len(), 1);
+        assert_eq!(fast.states[0].0, "");
+        assert_eq!(fast.states[0].1.frames, 2);
+        assert_eq!(fast.states[0].1.delays, vec![2.5, 4.0]);
+        assert_eq!(fast.states[0].1.images, cached.states[0].1.images);
+
+        // Compare bit-for-bit against unfused `Source -> ColorBlend -> Select("suit_7")` (full decode path).
+        let mut unfused_ops = Vec::new();
+        unfused_ops.push(1u8); // Source(slot=1)
+        unfused_ops.extend_from_slice(&1u32.to_le_bytes());
+        unfused_ops.push(8u8);
+        unfused_ops.push(3u8); // ColorBlend BEFORE Select so Source+Select fusion does not trigger.
+        unfused_ops.extend_from_slice(&[128, 200, 220, 255]);
+        unfused_ops.push(0x42);
+        unfused_ops.push(4);
+        unfused_ops.push(5u8); // Select("suit_7", ALL)
+        unfused_ops.extend_from_slice(b"suit_7\0");
+        unfused_ops.push(0x40);
+        unfused_ops.extend_from_slice(&[0xff, 0xff, 0xff]);
+        let mut unfused_raw = Vec::with_capacity(8 + unfused_ops.len());
+        unfused_raw.extend_from_slice(b"DDMI");
+        unfused_raw.extend_from_slice(&(unfused_ops.len() as u32).to_le_bytes());
+        unfused_raw.extend_from_slice(&unfused_ops);
+        let unfused = IconRecipe::parse(&unfused_raw)
+            .unwrap()
+            .unwrap()
+            .replay(&atlas_bytes)
+            .unwrap()
+            .unwrap();
+        assert_eq!(fast.states.len(), unfused.states.len());
+        assert_eq!(fast.states[0].0, unfused.states[0].0);
+        assert_eq!(fast.states[0].1.frames, unfused.states[0].1.frames);
+        assert_eq!(fast.states[0].1.delays, unfused.states[0].1.delays);
+        assert_eq!(fast.states[0].1.images, unfused.states[0].1.images);
     }
 }

@@ -133,9 +133,9 @@ fn record(body: &mut Vec<u8>, ty: u8, data: &[u8]) -> Option<()> {
     Some(())
 }
 
-fn choices(v: &Json, icon: bool, slot: &impl Fn(&str) -> Option<u32>) -> Option<(u8, Vec<u8>)> {
+fn choices(v: &Json, icon: bool, slot: &mut impl FnMut(&str) -> Option<u32>) -> Option<(u8, Vec<u8>)> {
     let mut data = vec![0];
-    let entry = |buf: &mut Vec<u8>, v: &Json, weight| -> Option<()> {
+    let mut entry = |buf: &mut Vec<u8>, v: &Json, weight| -> Option<()> {
         let s = v.as_str()?;
         if icon {
             push_u32(buf, slot(s)?);
@@ -205,7 +205,7 @@ fn gradient(v: &Json) -> Option<Vec<u8>> {
     Some(data)
 }
 
-pub(super) fn definition(p: &Json, slot: impl Fn(&str) -> Option<u32>) -> Option<(Vec<u8>, bool)> {
+pub(super) fn definition(p: &Json, mut slot: impl FnMut(&str) -> Option<u32>) -> Option<(Vec<u8>, bool)> {
     let mut fixed = Vec::new();
     for key in ["width", "height", "count"] {
         push_u16(&mut fixed, number(&p[key]).unwrap_or(100.) as u16);
@@ -261,7 +261,7 @@ pub(super) fn definition(p: &Json, slot: impl Fn(&str) -> Option<u32>) -> Option
             continue;
         }
         let field = if matches!(key, "icon" | "icon_state") {
-            choices(v, key == "icon", &slot)
+            choices(v, key == "icon", &mut slot)
         } else {
             generator(v)
         };
@@ -419,7 +419,7 @@ pub(super) mod tests {
     fn stock_weighted_states_gradient_flags_and_generator_arithmetic() {
         let value = json!({"choices":[["a",2],["be",3]]});
         assert_eq!(
-            choices(&value, false, &|_| None),
+            choices(&value, false, &mut |_| None),
             Some((6, hex("00020061000000004062650000004040")))
         );
         let gradient_spec = json!({"stops":[2,"#abcd",7,"#fff","loop"],"space":2.0});

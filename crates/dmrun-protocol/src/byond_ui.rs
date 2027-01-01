@@ -54,8 +54,55 @@ fn string(bytes: &mut &[u8]) -> Option<String> {
 }
 
 fn put(body: &mut Vec<u8>, text: &str) {
-    body.extend(text.bytes().filter(|&byte| byte != 0));
+    body.reserve(text.len() + 1);
+    if text.as_bytes().contains(&0) {
+        body.extend(text.bytes().filter(|&byte| byte != 0));
+    } else {
+        body.extend_from_slice(text.as_bytes());
+    }
     body.push(0);
+}
+
+fn put_line(body: &mut Vec<u8>, text: &str) {
+    body.reserve(text.len() + 2);
+    if text.as_bytes().contains(&0) {
+        body.extend(text.bytes().filter(|&byte| byte != 0));
+    } else {
+        body.extend_from_slice(text.as_bytes());
+    }
+    body.push(b'\n');
+    body.push(0);
+}
+
+/// Encode a `MSG` (`39`) body directly without an intermediate JSON value.
+pub fn encode_msg_body(text: &str) -> Vec<u8> {
+    let mut body = Vec::with_capacity(text.len() + 2);
+    put_line(&mut body, text);
+    body
+}
+
+/// Encode an `OUTPUT` (`167`) body directly without an intermediate JSON value.
+pub fn encode_output_body(text: &str, control: &str) -> Vec<u8> {
+    let mut body = Vec::with_capacity(text.len() + control.len() + 3);
+    put_line(&mut body, text);
+    put(&mut body, control);
+    body
+}
+
+/// Encode a `LINK` (`121`) body directly without an intermediate JSON value.
+pub fn encode_link_body(url: &str) -> Vec<u8> {
+    let mut body = Vec::with_capacity(url.len() + 1);
+    put(&mut body, url);
+    body
+}
+
+/// Encode a `BROWSE` (`132`) body directly without an intermediate JSON value.
+pub fn encode_browse_body(html: &str, options: &str) -> Vec<u8> {
+    let mut body = Vec::with_capacity(html.len() + options.len() + 3);
+    put(&mut body, html);
+    put(&mut body, options);
+    body.push(html.is_empty() as u8);
+    body
 }
 
 fn word(bytes: &mut &[u8]) -> Option<u32> {
@@ -258,15 +305,12 @@ pub fn encode_display(msg: &Value) -> Option<(u16, Vec<u8>)> {
     let kind = match msg["t"].as_str()? {
         "reboot" => WORLD_REBOOT,
         name @ ("msg" | "output" | "denied") => {
-            put(
-                &mut body,
-                &format!(
-                    "{}\n",
-                    if name == "denied" && text("reason") == "world_ban" {
-                        msg["message"].as_str().filter(|s| !s.is_empty()).unwrap_or("The game server denied this connection.")
-                    } else { text(if name == "denied" { "reason" } else { "text" }) }
-                ),
-            );
+            let line = if name == "denied" && text("reason") == "world_ban" {
+                msg["message"].as_str().filter(|s| !s.is_empty()).unwrap_or("The game server denied this connection.")
+            } else {
+                text(if name == "denied" { "reason" } else { "text" })
+            };
+            put_line(&mut body, line);
             if name == "output" {
                 put(&mut body, text("control"));
                 OUTPUT
@@ -671,5 +715,32 @@ mod tests {
         );
         assert_eq!(decode_display(WINSHOW, b"mainwindow.authfailed\0"), None);
         assert_eq!(decode_display(WINSHOW, b"mainwindow.authfailed\0\x01\x00"), None);
+    }
+
+    #[test]
+    fn direct_body_encoders_match_encode_display_bit_for_bit() {
+        let samples = [
+            "Hello world",
+            "穿梭机起飞!\0ignored-nul",
+            "",
+        ];
+        for text in samples {
+            assert_eq!(
+                encode_display(&json!({"t": "msg", "text": text})),
+                Some((MSG, encode_msg_body(text)))
+            );
+            assert_eq!(
+                encode_display(&json!({"t": "output", "text": text, "control": "browseroutput:update"})),
+                Some((OUTPUT, encode_output_body(text, "browseroutput:update")))
+            );
+            assert_eq!(
+                encode_display(&json!({"t": "link", "url": text})),
+                Some((LINK, encode_link_body(text)))
+            );
+            assert_eq!(
+                encode_display(&json!({"t": "browse", "html": text, "options": "window=tgui;size=400x300"})),
+                Some((BROWSE, encode_browse_body(text, "window=tgui;size=400x300")))
+            );
+        }
     }
 }

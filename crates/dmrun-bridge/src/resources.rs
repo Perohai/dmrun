@@ -244,7 +244,7 @@ impl ReadyRecipeJob {
             let bytes = dmrun_dmi::icons::encode_dmi(&icon).map_err(anyhow::Error::msg)?;
             let delays: Box<[_]> = icon.single_frame_delays().collect();
             let private_bytes = std::mem::size_of_val(delays.as_ref());
-            if bytes.len() + private_bytes > self.max_bytes || validate_dmi(&bytes).is_err() {
+            if bytes.len() + private_bytes > self.max_bytes {
                 return Ok(None);
             }
             let dir = self.dir.join("dynamic");
@@ -368,8 +368,51 @@ impl LiveTarget {
 
 pub(super) fn store_live_in_cache(cache: &StaticCache, key: IconKey, path: &Path) {
     if cache.store_verified(key, path).unwrap_or(false) {
-        let _ = cache.flush_index();
+        let _ = cache.flush_index_debounced();
         cache.prune_live();
+    }
+}
+
+/// Transfers up to this threshold stay in memory to avoid creating an OS tempfile
+/// for every small live icon/sound/browser asset.
+const IN_MEMORY_TRANSFER_LIMIT: usize = 256 * 1024;
+
+pub(super) enum TransferStorage {
+    Memory(io::Cursor<Vec<u8>>),
+    File(fs::File),
+}
+
+impl Read for TransferStorage {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Memory(cur) => cur.read(buf),
+            Self::File(file) => file.read(buf),
+        }
+    }
+}
+
+impl Write for TransferStorage {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            Self::Memory(cur) => cur.write(buf),
+            Self::File(file) => file.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Self::Memory(cur) => cur.flush(),
+            Self::File(file) => file.flush(),
+        }
+    }
+}
+
+impl Seek for TransferStorage {
+    fn seek(&mut self, pos: io::SeekFrom) -> io::Result<u64> {
+        match self {
+            Self::Memory(cur) => cur.seek(pos),
+            Self::File(file) => file.seek(pos),
+        }
     }
 }
 
@@ -380,7 +423,7 @@ pub(super) struct Transfer {
     pub(super) raw_len: usize,
     packed_len: usize,
     received: usize,
-    pub(super) file: fs::File,
+    pub(super) file: TransferStorage,
 }
 
 impl Transfer {
@@ -410,6 +453,11 @@ impl Transfer {
                 word(body, 0)?
             );
         }
+        let file = if packed_len <= IN_MEMORY_TRANSFER_LIMIT {
+            TransferStorage::Memory(io::Cursor::new(Vec::with_capacity(packed_len)))
+        } else {
+            TransferStorage::File(tempfile::tempfile_in(dir)?)
+        };
         Ok(Self {
             id: word(body, 0)?,
             parts,
@@ -417,7 +465,7 @@ impl Transfer {
             raw_len,
             packed_len,
             received: 0,
-            file: tempfile::tempfile_in(dir)?,
+            file,
         })
     }
 
@@ -520,6 +568,14 @@ pub struct ResourceSession {
     png_sources: HashMap<u32, PathBuf>,
     png_sprites: HashMap<u32, Option<String>>,
     waiting_png: HashSet<u32>,
+}
+
+impl Drop for ResourceSession {
+    fn drop(&mut self) {
+        if let Some(cache) = &self.cache {
+            cache.flush_if_dirty();
+        }
+    }
 }
 
 pub(super) fn is_browser_media(kind: u8) -> bool {
@@ -1064,6 +1120,28 @@ impl ResourceSession {
             self.resume_recipes(vec![id])?;
         }
         Ok(self.dynamic_status(slot))
+    }
+
+    /// Like [`Self::prepare_sprite`], but schedules dynamic DDMI recipes without
+    /// synchronously executing pixel replay inside `NativeState`'s lock.
+    pub(super) fn prepare_sprite_no_replay(&mut self, slot: u32) -> Result<Option<bool>> {
+        let Some(Some((PNG, _))) = self.slots.get(slot as usize).copied() else {
+            return self.prepare_dynamic_no_replay(slot);
+        };
+        self.prepare_sprite(slot)
+    }
+
+    pub(super) fn has_ready_recipes(&self) -> bool {
+        !self.ready_recipes.is_empty()
+    }
+
+    pub(super) fn register_png_no_replay(&mut self, id: u32, source: PathBuf) -> bool {
+        self.png_sources.insert(id, source);
+        let requested = self.waiting_png.remove(&id);
+        let mut ready = Vec::new();
+        self.wake(Dependency::Resource((PNG, id)), &mut ready);
+        self.ready_recipes.extend(ready);
+        requested
     }
 
     /// Browser aliases retain their original payloads. Publish a PNG as a

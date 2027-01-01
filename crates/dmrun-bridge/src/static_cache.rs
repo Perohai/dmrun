@@ -75,11 +75,21 @@ impl IndexEntry {
     }
 }
 
+#[derive(Default)]
+struct IndexFlushState {
+    dirty: usize,
+    last_flush: Option<Instant>,
+}
+
+const LIVE_INDEX_FLUSH_BATCH: usize = 16;
+const LIVE_INDEX_FLUSH_INTERVAL: Duration = Duration::from_millis(500);
+
 #[derive(Clone)]
 pub struct StaticCache {
     dir: PathBuf,
     index: Arc<Mutex<HashMap<(u8, u32), IndexEntry>>>,
     last_live_prune: Arc<Mutex<Option<Instant>>>,
+    index_flush: Arc<Mutex<IndexFlushState>>,
 }
 
 impl StaticCache {
@@ -114,6 +124,7 @@ impl StaticCache {
             dir,
             index: Arc::new(Mutex::new(index)),
             last_live_prune: Arc::default(),
+            index_flush: Arc::default(),
         })
     }
 
@@ -337,6 +348,29 @@ impl StaticCache {
         Some((ext_idx, limit))
     }
 
+    /// Debounce index rewrites for bursty live resource stores.
+    pub(super) fn flush_index_debounced(&self) -> io::Result<()> {
+        let should_flush = {
+            let mut state = self.index_flush.lock().unwrap();
+            state.dirty += 1;
+            state.dirty >= LIVE_INDEX_FLUSH_BATCH
+                || state
+                    .last_flush
+                    .is_none_or(|t| t.elapsed() >= LIVE_INDEX_FLUSH_INTERVAL)
+        };
+        if should_flush {
+            self.flush_index()?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn flush_if_dirty(&self) {
+        let dirty = self.index_flush.lock().unwrap().dirty > 0;
+        if dirty {
+            let _ = self.flush_index();
+        }
+    }
+
     /// Atomically persist the verified metadata index so subsequent sessions
     /// can restore via fast metadata + `hard_link` without re-hashing.
     pub(super) fn flush_index(&self) -> io::Result<()> {
@@ -360,6 +394,9 @@ impl StaticCache {
         let mut staged = NamedTempFile::new_in(&self.dir)?;
         staged.write_all(&buf)?;
         staged.persist(self.dir.join(INDEX_FILE))?;
+        let mut state = self.index_flush.lock().unwrap();
+        state.dirty = 0;
+        state.last_flush = Some(Instant::now());
         Ok(())
     }
 

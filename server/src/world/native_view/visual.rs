@@ -112,6 +112,11 @@ pub(super) struct Scene {
 
 impl Scene {
     #[inline]
+    pub(super) fn is_empty(&self) -> bool {
+        self.children.is_empty() && self.childless.is_empty()
+    }
+
+    #[inline]
     pub(super) fn has_owner(&self, id: ObjId) -> bool {
         self.children.contains_key(&id) || self.referenced_turfs.contains(&id)
     }

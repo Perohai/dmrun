@@ -119,49 +119,80 @@ fn changes<'a>(
     step: [i16; 2],
     icon: &mut impl FnMut(u32) -> Option<&'a str>,
 ) -> Vec<(&'static str, Value, Value)> {
-    let offset = |app: &Appearance, i: usize| {
-        i32::from(app.offset[i]) + i32::from(*step.get(i).unwrap_or(&0))
-    };
-    let color = |app: &Appearance| {
-        if let Some(matrix) = &app.matrix {
-            json!(matrix)
-        } else {
-            let [r, g, b, _] = app.rgba;
-            json!(format!("#{r:02x}{g:02x}{b:02x}"))
+    let mut out = Vec::with_capacity(4);
+    if from.slot != to.slot {
+        let a = icon(from.slot).unwrap_or_default();
+        let b = icon(to.slot).unwrap_or_default();
+        if a != b {
+            out.push(("i", json!(a), json!(b)));
         }
+    }
+    if from.state != to.state {
+        out.push(("s", json!(from.state), json!(to.state)));
+    }
+    if from.dir != to.dir {
+        out.push(("d", json!(from.dir), json!(to.dir)));
+    }
+    if from.maptext != to.maptext {
+        out.push(("mt", json!(from.maptext), json!(to.maptext)));
+    }
+    if from.maptext_size[0] != to.maptext_size[0] {
+        out.push(("mw", json!(from.maptext_size[0]), json!(to.maptext_size[0])));
+    }
+    if from.maptext_size[1] != to.maptext_size[1] {
+        out.push(("mh", json!(from.maptext_size[1]), json!(to.maptext_size[1])));
+    }
+    if from.maptext_pos[0] != to.maptext_pos[0] {
+        out.push(("mx", json!(from.maptext_pos[0]), json!(to.maptext_pos[0])));
+    }
+    if from.maptext_pos[1] != to.maptext_pos[1] {
+        out.push(("my", json!(from.maptext_pos[1]), json!(to.maptext_pos[1])));
+    }
+    for (idx, field) in ["x", "y", "w", "z"].into_iter().enumerate() {
+        if from.offset[idx] != to.offset[idx] {
+            let s = i32::from(*step.get(idx).unwrap_or(&0));
+            out.push((
+                field,
+                json!(i32::from(from.offset[idx]) + s),
+                json!(i32::from(to.offset[idx]) + s),
+            ));
+        }
+    }
+    if from.rgba[3] != to.rgba[3] {
+        out.push(("a", json!(from.rgba[3]), json!(to.rgba[3])));
+    }
+    let color_same = match (&from.matrix, &to.matrix) {
+        (Some(a), Some(b)) => a == b,
+        (None, None) => from.rgba[..3] == to.rgba[..3],
+        _ => false,
     };
+    if !color_same {
+        let color = |app: &Appearance| {
+            if let Some(matrix) = &app.matrix {
+                json!(matrix)
+            } else {
+                let [r, g, b, _] = app.rgba;
+                json!(format!("#{r:02x}{g:02x}{b:02x}"))
+            }
+        };
+        let a = color(from);
+        let b = color(to);
+        if a != b {
+            out.push(("c", a, b));
+        }
+    }
+    if from.layer != to.layer {
+        let a = json!(from.layer);
+        let b = json!(to.layer);
+        if a != b {
+            out.push(("l", a, b));
+        }
+    }
     let identity = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
-    let icons = if from.slot == to.slot {
-        (Value::Null, Value::Null)
-    } else {
-        (
-            json!(icon(from.slot).unwrap_or_default()),
-            json!(icon(to.slot).unwrap_or_default()),
-        )
-    };
-    [
-        ("i", icons.0, icons.1),
-        ("s", json!(from.state), json!(to.state)),
-        ("d", json!(from.dir), json!(to.dir)),
-        ("mt", json!(from.maptext), json!(to.maptext)),
-        ("mw", json!(from.maptext_size[0]), json!(to.maptext_size[0])),
-        ("mh", json!(from.maptext_size[1]), json!(to.maptext_size[1])),
-        ("mx", json!(from.maptext_pos[0]), json!(to.maptext_pos[0])),
-        ("my", json!(from.maptext_pos[1]), json!(to.maptext_pos[1])),
-        ("x", json!(offset(from, 0)), json!(offset(to, 0))),
-        ("y", json!(offset(from, 1)), json!(offset(to, 1))),
-        ("w", json!(offset(from, 2)), json!(offset(to, 2))),
-        ("z", json!(offset(from, 3)), json!(offset(to, 3))),
-        ("a", json!(from.rgba[3]), json!(to.rgba[3])),
-        ("c", color(from), color(to)),
-        ("l", json!(from.layer), json!(to.layer)),
-        (
-            "tr",
-            json!(from.transform.unwrap_or(identity)),
-            json!(to.transform.unwrap_or(identity)),
-        ),
-    ]
-    .into_iter()
-    .filter(|(_, from, to)| from != to)
-    .collect()
+    let tr_from = from.transform.unwrap_or(identity);
+    let tr_to = to.transform.unwrap_or(identity);
+    if tr_from != tr_to {
+        out.push(("tr", json!(tr_from), json!(tr_to)));
+    }
+    out
 }

@@ -8,6 +8,7 @@ pub(super) struct Image {
     pub id: ObjId,
     pub host_kind: u8,
     pub host: u32,
+    pub host_obj: Option<ObjId>,
     pub image_override: bool,
     pub invisibility: u8,
     pub explicit_dir: bool,
@@ -19,7 +20,7 @@ pub(super) struct ImagesCache {
     list_ptr: usize,
     list_valid: Option<Rc<std::cell::Cell<bool>>>,
     world_dims: (i32, i32),
-    obj_del_epoch: u64,
+    atom_del_epoch: u64,
     mirror_epoch: u32,
     mirror_sweep_rev: u64,
     mirror_stale_rev: u64,
@@ -27,9 +28,13 @@ pub(super) struct ImagesCache {
     pub(super) images: Vec<Image>,
     pub(super) omitted: u32,
     image_ids: HashSet<ObjId>,
+    host_ids: HashSet<ObjId>,
+    pub(super) has_animated: bool,
     pub(super) bindings_valid: bool,
     pub(super) bindings_wire_rev: u64,
     pub(super) all_settled: bool,
+    #[cfg(test)]
+    pub(super) collected: u32,
 }
 
 impl ImagesCache {
@@ -42,41 +47,51 @@ impl ImagesCache {
         let empty_now = list_opt.as_ref().is_none_or(|l| l.borrow().items.is_empty());
         if empty_now {
             if self.initialized && self.images.is_empty() && self.omitted == 0 {
+                self.atom_del_epoch = vm.atom_del_epoch;
                 self.mirror_epoch = mirror.epoch;
                 self.mirror_sweep_rev = mirror.sweep_rev;
                 self.mirror_stale_rev = mirror.stale_rev;
                 self.mirror_pass = mirror.pass();
                 return true;
             }
+            #[cfg(test)]
+            let collected = self.collected;
             *self = Self {
                 initialized: true,
                 world_dims: (vm.maxx, vm.maxy),
-                obj_del_epoch: vm.obj_del_epoch,
+                atom_del_epoch: vm.atom_del_epoch,
                 mirror_epoch: mirror.epoch,
                 mirror_sweep_rev: mirror.sweep_rev,
                 mirror_stale_rev: mirror.stale_rev,
                 mirror_pass: mirror.pass(),
                 all_settled: true,
+                #[cfg(test)]
+                collected,
                 ..Self::default()
             };
             return false;
         }
         let list = list_opt.unwrap();
         let list_ptr = Rc::as_ptr(&list) as usize;
+        let deletions_clean = self.atom_del_epoch == vm.atom_del_epoch
+            || vm.deleted_atoms_since(self.atom_del_epoch).is_some_and(|mut ids| {
+                !ids.any(|id| self.image_ids.contains(&id) || self.host_ids.contains(&id))
+            });
         let mirror_clean = self.mirror_stale_rev == mirror.stale_rev
-            || (self.mirror_pass.wrapping_add(1) == mirror.pass()
-                && mirror.global_invalidation_pass <= self.mirror_pass
-                && !mirror.pass_dirty_ids.iter().any(|id| self.image_ids.contains(id)));
+            || mirror.dirty_ids_since(self.mirror_pass).is_some_and(|mut ids| {
+                !ids.any(|id| self.image_ids.contains(&id))
+            });
         if self.initialized
             && self.omitted == 0
             && self.list_ptr == list_ptr
             && self.list_valid.as_ref().is_some_and(|v| v.get())
             && self.world_dims == (vm.maxx, vm.maxy)
-            && self.obj_del_epoch == vm.obj_del_epoch
+            && deletions_clean
             && self.mirror_epoch == mirror.epoch
             && self.mirror_sweep_rev == mirror.sweep_rev
             && mirror_clean
         {
+            self.atom_del_epoch = vm.atom_del_epoch;
             self.mirror_stale_rev = mirror.stale_rev;
             self.mirror_pass = mirror.pass();
             return true;
@@ -84,8 +99,12 @@ impl ImagesCache {
 
         let (images, omitted) = collect(vm, client, mirror);
         let mut image_ids = HashSet::with_capacity_and_hasher(images.len(), Default::default());
+        let mut host_ids = HashSet::with_capacity_and_hasher(images.len(), Default::default());
         for img in &images {
             image_ids.insert(img.id);
+            if let Some(host_obj) = img.host_obj {
+                host_ids.insert(host_obj);
+            }
         }
         let list_valid = if omitted == 0 {
             let valid = Rc::new(std::cell::Cell::new(true));
@@ -102,7 +121,7 @@ impl ImagesCache {
         self.list_ptr = list_ptr;
         self.list_valid = list_valid;
         self.world_dims = (vm.maxx, vm.maxy);
-        self.obj_del_epoch = vm.obj_del_epoch;
+        self.atom_del_epoch = vm.atom_del_epoch;
         self.mirror_epoch = mirror.epoch;
         self.mirror_sweep_rev = mirror.sweep_rev;
         self.mirror_stale_rev = mirror.stale_rev;
@@ -110,8 +129,14 @@ impl ImagesCache {
         self.images = images;
         self.omitted = omitted;
         self.image_ids = image_ids;
+        self.host_ids = host_ids;
+        self.has_animated = false;
         self.bindings_valid = false;
         self.all_settled = false;
+        #[cfg(test)]
+        {
+            self.collected += 1;
+        }
         false
     }
 }
@@ -162,6 +187,7 @@ pub(super) fn collect(vm: &mut Vm, client: ObjId, mirror: &mut mirror::Mirror) -
             id,
             host_kind,
             host: host_id,
+            host_obj: loc,
             invisibility,
             image_override,
             explicit_dir,

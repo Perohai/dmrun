@@ -110,6 +110,7 @@ impl MapView {
                     }
                     let [cx, cy] = snap.camera;
                     let [rx, ry] = snap.radius;
+                    let mut cached_base: Option<Value> = None;
                     for y in cy.saturating_sub(ry)..=cy.saturating_add(ry).min(world[1] - 1) {
                         for x in cx.saturating_sub(rx)..=cx.saturating_add(rx).min(world[0] - 1) {
                             if grid.index(x, y).and_then(|i| grid.areas[i]) != Some(area_id) {
@@ -124,8 +125,16 @@ impl MapView {
                                 overridden.insert(browser_id(7, z, turf_ref));
                             }
                             let id = browser_id(9, (reference & 0xffff) as u16, turf_ref);
-                            let mut sprite = layers.render(image.appearance, app, app.dir);
-                            if !image.visual.is_empty() {
+                            let sprite = if image.visual.is_empty() {
+                                cached_base
+                                    .get_or_insert_with(|| {
+                                        let mut base = layers.render(image.appearance, app, app.dir);
+                                        self.append_animation((13, reference), [0; 2], &mut base, layers);
+                                        base
+                                    })
+                                    .clone()
+                            } else {
+                                let mut sprite = layers.render(image.appearance, app, app.dir);
                                 let placement = visual::Placement {
                                     host: turf_host,
                                     location: Some([x + 1, y + 1]),
@@ -138,8 +147,9 @@ impl MapView {
                                     placement,
                                     &mut snap.visual_picks,
                                 );
-                            }
-                            self.append_animation((13, reference), [0; 2], &mut sprite, layers);
+                                self.append_animation((13, reference), [0; 2], &mut sprite, layers);
+                                sprite
+                            };
                             snap.insert_row(
                                 id,
                                 json!([id, x + 1, y + 1, 0u8, "", sprite, 0, turf_host]),

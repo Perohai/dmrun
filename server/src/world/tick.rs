@@ -423,6 +423,12 @@ impl Vm {
             let phase = self.tick_count % per_second;
             let ids: smallvec::SmallVec<[ObjId; 16]> = self.clients.keys().copied().filter(|id| u64::from(id.0) % per_second == phase).collect();
             for c in ids {
+                if self.clients.get(&c).is_some_and(|cl| {
+                    cl.native.as_ref().is_some_and(|n| n.has_view())
+                        && cl.out.queued_native_views() >= crate::world::view::MAX_UNSENT_VIEWS
+                }) {
+                    continue;
+                }
                 self.refresh_stat(c);
             }
         }
@@ -479,7 +485,10 @@ impl Vm {
                     continue;
                 }
                 if let Some(native) = &client.native {
-                    if !is_movable {
+                    if !is_movable
+                        || (native.has_view()
+                            && client.out.queued_native_views() >= crate::world::view::MAX_UNSENT_VIEWS)
+                    {
                         continue;
                     }
                     let Some((atom_id, serial)) = native.wire_ref(id) else {

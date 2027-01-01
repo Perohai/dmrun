@@ -26,7 +26,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Context as _};
 
-use crate::byond::{read_body, read_native_header, runsub_decrypt, runsub_encrypt};
+use crate::byond::{
+    read_body, read_native_header, runsub_decrypt, runsub_decrypt_in_place, runsub_encrypt,
+    runsub_encrypt_into,
+};
 
 /// Read buffer capacity for `NativeReader` (512 KiB). Large enough to absorb
 /// multi-object eruption ticks in one kernel read without splitting `publish_map`.
@@ -184,6 +187,37 @@ pub fn encode_plain_frame(kind: u16, body: &[u8]) -> io::Result<Vec<u8>> {
     encode_frame(None, kind, body)
 }
 
+/// Encode one encrypted, sequenced client frame into `out`, avoiding intermediate
+/// plaintext/ciphertext allocations.
+pub fn encode_client_frame_into(
+    out: &mut Vec<u8>,
+    sequence: u16,
+    kind: u16,
+    body: &[u8],
+    key: u32,
+) -> io::Result<()> {
+    if body.len() > MAX_FRAME {
+        return Err(invalid("native client frame body is too large"));
+    }
+    let payload_len = body.len() + 1;
+    if payload_len > MAX_EXT_FRAME {
+        return Err(invalid("native client frame exceeds the protocol length cap"));
+    }
+    out.reserve(12 + payload_len);
+    out.extend_from_slice(&sequence.to_be_bytes());
+    if payload_len > u16::MAX as usize {
+        out.extend_from_slice(&EXTENDED.to_be_bytes());
+        out.extend_from_slice(&6u16.to_be_bytes());
+        out.extend_from_slice(&kind.to_be_bytes());
+        out.extend_from_slice(&(payload_len as u32).to_be_bytes());
+    } else {
+        out.extend_from_slice(&kind.to_be_bytes());
+        out.extend_from_slice(&(payload_len as u16).to_be_bytes());
+    }
+    runsub_encrypt_into(out, body, key);
+    Ok(())
+}
+
 /// Encode one encrypted, sequenced client frame.
 pub fn encode_client_frame(
     sequence: u16,
@@ -191,11 +225,9 @@ pub fn encode_client_frame(
     body: &[u8],
     key: u32,
 ) -> io::Result<Vec<u8>> {
-    if body.len() > MAX_FRAME {
-        return Err(invalid("native client frame body is too large"));
-    }
-    let payload = runsub_encrypt(body, key);
-    encode_frame(Some(sequence), kind, &payload)
+    let mut out = Vec::new();
+    encode_client_frame_into(&mut out, sequence, kind, body, key)?;
+    Ok(out)
 }
 
 fn encode_frame(sequence: Option<u16>, kind: u16, payload: &[u8]) -> io::Result<Vec<u8>> {
@@ -229,9 +261,7 @@ pub fn read_server_frame<R: Read>(reader: &mut R, key: Option<u32>) -> io::Resul
     }
     let mut body = read_body(reader, len)?;
     if let Some(key) = key {
-        if !body.is_empty() {
-            body = runsub_decrypt(&body, key)?;
-        }
+        runsub_decrypt_in_place(&mut body, key)?;
     }
     Ok(Frame { kind, body })
 }
@@ -495,6 +525,7 @@ impl NativeClient {
                 key,
                 sequence,
                 wide: reply.flags[2] & 2 != 0,
+                tx_buf: Vec::with_capacity(256),
             },
             server_version: reply.version,
             server_build: reply.build,
@@ -626,13 +657,72 @@ impl SocketBuf {
                 FillStatus::WouldBlock
             }
         }
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawSocket;
+
+            #[repr(C)]
+            struct WsaPollFd {
+                fd: usize,
+                events: i16,
+                revents: i16,
+            }
+
+            const FIONREAD: i32 = 0x4004_667f;
+            const POLLRDNORM: i16 = 0x0100;
+            const POLLERR: i16 = 0x0001;
+            const POLLHUP: i16 = 0x0002;
+            const POLLNVAL: i16 = 0x0004;
+
+            #[link(name = "ws2_32")]
+            extern "system" {
+                fn ioctlsocket(s: usize, cmd: i32, argp: *mut u32) -> i32;
+                fn WSAPoll(fd_array: *mut WsaPollFd, fds: u32, timeout: i32) -> i32;
+                fn recv(s: usize, buf: *mut u8, len: i32, flags: i32) -> i32;
+            }
+
+            let sock = self.stream.as_raw_socket() as usize;
+            let mut avail: u32 = 0;
+            // SAFETY: `sock` is a valid TCP socket owned by `self` and `avail` is a valid `u32`.
+            if unsafe { ioctlsocket(sock, FIONREAD, &mut avail) } != 0 {
+                return FillStatus::WouldBlock;
+            }
+            if avail == 0 {
+                let mut pfd = WsaPollFd {
+                    fd: sock,
+                    events: POLLRDNORM,
+                    revents: 0,
+                };
+                // SAFETY: `pfd` is a valid stack-allocated `WSAPOLLFD` with `fds = 1`.
+                let rc = unsafe { WSAPoll(&mut pfd, 1, 0) };
+                if rc > 0 && (pfd.revents & (POLLHUP | POLLERR | POLLNVAL)) != 0 {
+                    return FillStatus::Eof;
+                }
+                return FillStatus::WouldBlock;
+            }
+            let dst = &mut self.buf[self.filled..];
+            let to_read = (avail as usize).min(dst.len()).min(i32::MAX as usize) as i32;
+            // SAFETY: `avail > 0` bytes are already queued in the kernel receive buffer, so
+            // reading at most `to_read <= avail` bytes returns immediately without blocking or
+            // mutating `FIONBIO` on the socket cloned by `NativeWriter`.
+            let n = unsafe { recv(sock, dst.as_mut_ptr(), to_read, 0) };
+            if n > 0 {
+                self.filled += n as usize;
+                FillStatus::Read(n as usize)
+            } else if n == 0 {
+                FillStatus::Eof
+            } else {
+                FillStatus::WouldBlock
+            }
+        }
         #[cfg(not(any(
             target_os = "linux",
             target_os = "android",
             target_os = "macos",
             target_os = "freebsd",
             target_os = "netbsd",
-            target_os = "openbsd"
+            target_os = "openbsd",
+            windows
         )))]
         {
             FillStatus::WouldBlock
@@ -700,13 +790,45 @@ impl SocketBuf {
                 return rc > 0;
             }
         }
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawSocket;
+
+            #[repr(C)]
+            struct WsaPollFd {
+                fd: usize,
+                events: i16,
+                revents: i16,
+            }
+
+            const POLLRDNORM: i16 = 0x0100;
+
+            #[link(name = "ws2_32")]
+            extern "system" {
+                fn WSAPoll(fd_array: *mut WsaPollFd, fds: u32, timeout: i32) -> i32;
+            }
+
+            let timeout_ms = if timeout.is_zero() {
+                0
+            } else {
+                timeout.as_millis().clamp(1, i32::MAX as u128) as i32
+            };
+            let mut pfd = WsaPollFd {
+                fd: self.stream.as_raw_socket() as usize,
+                events: POLLRDNORM,
+                revents: 0,
+            };
+            // SAFETY: `pfd` is a valid stack-allocated `WSAPOLLFD` with `fds = 1`.
+            unsafe { WSAPoll(&mut pfd, 1, timeout_ms) > 0 }
+        }
         #[cfg(not(any(
             target_os = "linux",
             target_os = "android",
             target_os = "macos",
             target_os = "freebsd",
             target_os = "netbsd",
-            target_os = "openbsd"
+            target_os = "openbsd",
+            windows
         )))]
         {
             let _ = timeout;
@@ -844,6 +966,7 @@ pub struct NativeWriter {
     key: u32,
     sequence: u16,
     wide: bool,
+    tx_buf: Vec<u8>,
 }
 
 impl NativeWriter {
@@ -858,9 +981,13 @@ impl NativeWriter {
     }
 
     pub fn send(&mut self, kind: u16, body: &[u8]) -> io::Result<()> {
-        let frame = encode_client_frame(self.sequence, kind, body, self.key)?;
-        self.stream.write_all(&frame)?;
+        self.tx_buf.clear();
+        encode_client_frame_into(&mut self.tx_buf, self.sequence, kind, body, self.key)?;
+        self.stream.write_all(&self.tx_buf)?;
         self.sequence = next_sequence(self.sequence);
+        if self.tx_buf.capacity() > 64 * 1024 {
+            self.tx_buf = Vec::with_capacity(256);
+        }
         Ok(())
     }
 
@@ -1736,6 +1863,7 @@ mod tests {
             key: base_key,
             sequence: 1,
             wide: false,
+            tx_buf: Vec::with_capacity(256),
         };
 
         let cert_ack = reader.recv().unwrap();
